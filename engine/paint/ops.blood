@@ -54,6 +54,8 @@ pub const OP_STROKE_RRECT: u32 = 18
 pub const CLIP_ANTIALIAS: u32 = 1
 /// Keeps what is outside the shape.
 pub const CLIP_OUT: u32 = 2
+/// The path of a clip uses the even-odd rule.
+pub const CLIP_EVEN_ODD: u32 = 4
 
 /// Fill rules.
 pub const FILL_NONZERO: u32 = 0
@@ -73,9 +75,14 @@ pub const OP_SHADOW_PATH: u32 = 20
 pub const OP_SHADOW_GLYPHS: u32 = 21
 /// 28 words, then the stops: target x y w h and radii, tile x y w h, step x y, kind, 1 to repeat the
 /// stops, color space, hue path, and six numbers of geometry. Each stop is offset, r g b a.
+/// Kinds: 0 linear, 1 radial, 2 conic. Color spaces: in the order of `nt.css.ColorSpace`, from 0. Hue
+/// paths: 0 shorter, 1 longer, 2 increasing, 3 decreasing.
 ///
 /// The geometry is relative to the tile's corner. Linear: x1 y1 x2 y2. Radial: center x y, first and
 /// second radius, width / height. Conic: center x y, rotation, first and last angle, in degrees.
+/// Kind: 0 linear, 1 radial, 2 conic. Color space: the order of `nt.css.ColorSpace`, 0 being sRGB.
+/// Hue path: 0 shorter, 1 longer, 2 increasing, 3 decreasing. Stops ascend within 0 to 1. The replayer
+/// adds those missing at both ends, as Gradient::FillSkiaStops does.
 /// A step of 0 0 draws one tile. Otherwise tiles repeat every step, in both directions.
 ///
 /// Colors are sRGB, not premultiplied, and can lie outside 0 to 1. The replayer mixes them
@@ -152,6 +159,8 @@ pub struct List { priv bytes: std.bytes.Bytes }
 
 pub fn List.new() -> List { List { bytes: std.bytes.Bytes.new() } }
 pub fn List.clear(mut l: List) { l.bytes.clear() }
+/// Adds what `other` draws.
+pub fn List.append(mut l: List, other: List) { l.bytes.push_bytes(other.bytes.view_of()) }
 pub fn List.view_of(l: List) -> [u8] { l.bytes.view_of() }
 
 priv fn head(mut l: List, op: u32, words: u32) { l.bytes.push_u32_le(op | words << 8) }
@@ -290,6 +299,54 @@ pub fn List.box_shadow(mut l: List, r: RRect, offset: PointF, sigma: f32, color:
     put_word(mut l, color.rgba)
 }
 
+/// Fills `target` with tiles of a gradient. `tile` is one of them on the page.
+pub fn List.gradient(mut l: List, target: RRect, tile: RectF, step: PointF, g: Gradient) {
+    let words: u64 = 28 + 5 * g.stops.len()
+    if words > 0xff_ffff { return }
+    head(mut l, OP_GRADIENT, words.to_u32())
+    put_rrect(mut l, target)
+    put_rect(mut l, tile)
+    put(mut l, step.x)
+    put(mut l, step.y)
+    put_word(mut l, match g.ramp {
+        .Linear => 0
+        .Radial => 1
+        .Conic => 2
+    })
+    put_word(mut l, if g.repeats { 1 } else { 0 })
+    put_word(mut l, space_number(g.space))
+    put_word(mut l, match g.hue {
+        .Shorter => 0
+        .Longer => 1
+        .Increasing => 2
+        .Decreasing => 3
+    })
+    for v in g.geometry { put(mut l, v) }
+    for s in g.stops {
+        for v in [s.at, s.color.r, s.color.g, s.color.b, s.color.a] { put(mut l, v) }
+    }
+}
+
+priv fn space_number(s: nt.css.ColorSpace) -> u32 {
+    match s {
+        .Srgb => 0
+        .SrgbLinear => 1
+        .DisplayP3 => 2
+        .DisplayP3Linear => 3
+        .A98Rgb => 4
+        .ProphotoRgb => 5
+        .Rec2020 => 6
+        .XyzD50 => 7
+        .XyzD65 => 8
+        .Lab => 9
+        .Oklab => 10
+        .Lch => 11
+        .Oklch => 12
+        .Hsl => 13
+        .Hwb => 14
+    }
+}
+
 /// More glyphs than this in one operation would overflow its length. Callers split longer runs.
 pub const MAX_GLYPHS: u64 = 1_000_000
 
@@ -372,6 +429,41 @@ priv fn put_poly(mut l: List, points: [PointF]) {
     }
 }
 
+/// Starts a layer whose content goes through the filters when it is restored.
+pub fn List.filter_layer(mut l: List, bounds: RectF, filters: [Filter]) {
+    let words: u32 = 6
+    for f in filters {
+        words += match f {
+            .Matrix(_) => 21
+            .Blur(_) => 2
+            .DropShadow { .. } => 5
+        }
+    }
+    head(mut l, OP_FILTER_LAYER, words)
+    put(mut l, 1.0)
+    put_word(mut l, BLEND_NORMAL)
+    put_rect(mut l, bounds)
+    for f in filters {
+        match f {
+            .Matrix(m) => {
+                put_word(mut l, FILTER_MATRIX)
+                for v in m { put(mut l, v) }
+            }
+            .Blur(sigma) => {
+                put_word(mut l, FILTER_BLUR)
+                put(mut l, sigma)
+            }
+            .DropShadow { offset, sigma, color } => {
+                put_word(mut l, FILTER_DROP_SHADOW)
+                put(mut l, offset.x)
+                put(mut l, offset.y)
+                put(mut l, sigma)
+                put_word(mut l, color.rgba)
+            }
+        }
+    }
+}
+
 pub fn List.clip_polygon(mut l: List, points: [PointF], flags: u32) {
     head(mut l, OP_CLIP_PATH, 1 + poly_words(points))
     put_word(mut l, flags)
@@ -412,7 +504,20 @@ pub fn List.stroke_outline(mut l: List, r: RRect, s: Stroke, color: nt.base.Colo
     put_rrect(mut l, r)
 }
 
-/// The rectangle of the page that one buffer covers, in device pixels.
+/// Strokes the curves through `points`: a start, then two control points and an end for each curve.
+pub fn List.stroke_curves(mut l: List, points: [PointF], s: Stroke, color: nt.base.Color) {
+    if points.len() == 0 { return }
+    let curves = (points.len() - 1) / 3
+    head(mut l, OP_STROKE_PATH, (5 + 3 + 7 * curves).to_u32())
+    put_stroke(mut l, s, color)
+    for i in 0..1 + 3 * curves {
+        if i == 0 { put_word(mut l, PATH_MOVE) } else if i % 3 == 1 { put_word(mut l, PATH_CUBIC) }
+        put(mut l, points[i].x)
+        put(mut l, points[i].y)
+    }
+}
+
+/// The rectangle of the page that one buffer covers, in pixels of that buffer, so after `scale`.
 @derive(Copy, Eq, Show)
 @repr(C)
 pub struct Tile { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub scale: f32 }
@@ -422,8 +527,8 @@ pub struct ImageInfo { pub id: nt.base.ImageId, pub width: u32, pub height: u32,
 
 /// Pixels. `native/skia` answers with Skia's CPU backend, the one the reference Chromium uses.
 pub shareable service Raster {
-    /// Draws the part of `list` inside `tile` into premultiplied sRGB, 4 bytes a pixel in B G R A
-    /// order, rows `stride` bytes apart. Returns false, leaving `pixels` alone, for a malformed list.
+    /// Draws the part of `list` inside `tile` into premultiplied sRGB, 4 bytes a pixel in R G B A
+    /// order (Skia's fast paths exist only for its native order), rows `stride` bytes apart. Returns false, leaving `pixels` alone, for a malformed list.
     fn replay(list: [u8], tile: Tile, mut pixels: [u8], stride: u32) -> bool
     /// Reads the size now and may decode later, on the first replay that needs it.
     fn add_image(bytes: [u8]) -> Option<ImageInfo>
