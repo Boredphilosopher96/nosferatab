@@ -1,8 +1,7 @@
 /// Shaping with font fallback. Ported from Blink's HarfBuzzShaper, FontFallbackIterator, ShapeResult and
 /// ShapeResultSpacing (platform/fonts/).
 ///
-/// Not done yet: `font-variant-caps`, `text-spacing-trim` at the edges of lines, `unicode-range` and
-/// vertical text.
+/// Not done yet: `font-variant-caps`, `text-spacing-trim` at the edges of lines and vertical text.
 namespace nt.text
 
 @derive(Copy, Eq, Show)
@@ -18,7 +17,10 @@ pub struct ShapeOptions {
 @derive(Copy, Eq, Show)
 pub struct ShapedRun {
     pub font: nt.base.FontId
+    /// What `size-adjust` made of the size that the page asks for.
     pub size: f32
+    /// For [[Text.run_metrics]].
+    pub adjust: u32
     /// ICU script code.
     pub script: u8
     /// The bytes of the text that this run covers.
@@ -159,7 +161,6 @@ pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segment
 fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u64, segment: Segment, options: ShapeOptions, mut out: Shaped) needs { Shaper } {
     let b: [u8] = text
     let latin1 = nt.text.unicode.is_latin1(b[start..end])
-    let size = t.sets[set].size
     let spaced = options.letter_spacing != 0.0
     let fallback = Fallback { stage: .Families, index: 0, first: .None }
     let vs: VsMode = .Strict
@@ -169,7 +170,7 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
     t.scratch.returned.clear()
     t.scratch.queue.push(Item { work: .NextFont, start: 0, end: 0 })
     t.scratch.queue.push(Item { work: .Range, start, end })
-    let font: Candidate = Candidate { font: nt.base.FontId { raw: 0 }, generic: false }
+    let font = Candidate.whole(nt.base.FontId { raw: 0 })
     let marked = false
     while head < t.scratch.queue.len() {
         let item = t.scratch.queue[head]
@@ -182,7 +183,7 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
                 vs = .Ignore
             }
             let found: Option<Candidate> = .None
-            if pending_hint(b, t.scratch.queue.view_of()[head..]) is .Some(hint) { found = t.next_font(set, segment.kind, mut fallback, hint) }
+            if pending_hint(b, t.scratch.queue.view_of()[head..]) is .Some(hint) { found = t.next_font(set, segment.kind, mut fallback, hint, b, head) }
             if found is .Some(c) { font = c } else { break }
             marked = false
             // Drop finished work, so the queue doesn't grow with each font.
@@ -194,12 +195,13 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
         }
         let last = fallback.stage == .Done
         t.scratch.glyphs.clear()
+        let size = t.adjusted(t.sets[set].size, font.adjust)
         let run = Run { font: font.font, size, rtl: options.rtl, script: nt.text.unicode.script_tag(segment.script) }
         Shaper.shape(
             run, text, Span { start: item.start, end: item.end, ignore_vs: vs == .Ignore }, t.sets[set].locale
             if spaced { t.sets[set].spaced.view_of() } else { t.sets[set].features.view_of() }, mut t.scratch.glyphs
         )
-        let space = if latin1 { MISSING } else { t.font_info(font.font, size).space_glyph }
+        let space = if latin1 { MISSING } else { t.font_info(font.font, size, font.adjust).space_glyph }
         // `ExtractShapeResults`: keep what the font has, queue the rest.
         if vs == .Strict { for g in t.scratch.glyphs { if g.id == MISSING_VARIATION { vs = .Reported } } }
         let keep_all = last && vs != .Reported
@@ -213,19 +215,20 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             while i < n {
                 let cluster = t.scratch.glyphs[i].cluster
                 let ok = true
+                let spaces = false
+                let first = i
                 while i < n && t.scratch.glyphs[i].cluster == cluster {
                     let id = t.scratch.glyphs[i].id
                     if id == MISSING || id == MISSING_VARIATION { ok = false }
-                    if !latin1 && (id == space || font.generic) {
-                        let c = nt.text.unicode.char_at(b, cluster.to_u64()).c
-                        // A font that draws U+3000 with its space has the wrong width for it.
-                        if id == space && c == nt.text.unicode.IDEOGRAPHIC_SPACE { ok = false }
-                        if font.generic && c >= 0xe000 && nt.text.unicode.props(c).is_private_use() {
-                            ok = false
-                            t.scratch.glyphs[i].id = MISSING
-                        }
-                    }
+                    if id == space { spaces = true }
                     i += 1
+                }
+                if ok && (spaces && !latin1 || font.is_partial()) {
+                    let end = item.end
+                    if options.rtl { if first > 0 { end = t.scratch.glyphs[first - 1].cluster.to_u64() } }
+                    else if i < n { end = t.scratch.glyphs[i].cluster.to_u64() }
+                    ok = t.serves(font, b[cluster.to_u64()..end], spaces)
+                    if !ok { for j in first..i { t.scratch.glyphs[j].id = MISSING } }
                 }
                 if to == from { shaped = ok } else if ok != shaped && !keep_all { break }
                 to = i
@@ -238,7 +241,7 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             if shaped || keep_all {
                 let at = out.glyphs.len()
                 for j in from..to { out.glyphs.push(t.scratch.glyphs[j]) }
-                out.runs.push(ShapedRun { font: font.font, size, script: segment.script, start: lo, end: hi, glyph_start: at, glyph_end: at + to - from, width: 0.0 })
+                out.runs.push(ShapedRun { font: font.font, size, adjust: font.adjust, script: segment.script, start: lo, end: hi, glyph_start: at, glyph_end: at + to - from, width: 0.0 })
             } else {
                 if !marked { t.scratch.queue.push(Item { work: if last { .Reset } else { .NextFont }, start: 0, end: 0 }) }
                 marked = true
@@ -247,6 +250,37 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
             from = to
         }
     }
+}
+
+/// Whether the font may draw all of these characters, all of which it has. `spaces` says that it uses
+/// its space glyph for one of them.
+priv fn Text.serves(t: Text, font: Candidate, b: [u8], spaces: bool) -> bool {
+    let at: u64 = 0
+    while at < b.len() {
+        let c = nt.text.unicode.char_at(b, at)
+        at += c.len
+        // A font that draws U+3000 with its space has the wrong width for it.
+        if spaces && c.c == nt.text.unicode.IDEOGRAPHIC_SPACE { return false }
+        if font.generic && c.c >= 0xe000 && nt.text.unicode.props(c.c).is_private_use() { return false }
+        if font.face != NO_FACE && !t.faces[font.face.to_u64()].covers(c.c) && !nt.text.unicode.props(c.c).is_default_ignorable() { return false }
+    }
+    true
+}
+
+/// `RangeSetContributesForHint`: whether a character that waits for a font is in the face's range.
+priv fn Text.is_wanted(t: Text, face: u64, b: [u8], head: u64) -> bool {
+    if t.faces[face].rule.ranges.is_empty() { return true }
+    for i in head..t.scratch.queue.len() {
+        let item = t.scratch.queue[i]
+        if item.work == .NextFont { break }
+        let at = item.start
+        while at < item.end {
+            let c = nt.text.unicode.char_at(b, at)
+            at += c.len
+            if t.faces[face].covers(c.c) { return true }
+        }
+    }
+    false
 }
 
 /// `CollectFallbackHintChars` and `ChooseHintIndex`, over the work up to the next marker.
@@ -271,13 +305,20 @@ priv fn pending_hint(b: [u8], queue: [Item]) -> Option<Hint> {
 }
 
 /// `FontFallbackIterator::Next`
-priv fn Text.next_font(mut t: Text, set: u64, kind: EmojiKind, mut f: Fallback, hint: Hint) -> Option<Candidate> needs { Shaper } {
+priv fn Text.next_font(mut t: Text, set: u64, kind: EmojiKind, mut f: Fallback, hint: Hint, b: [u8], head: u64) -> Option<Candidate> needs { Shaper } {
     while true {
         let found: Option<Candidate> = .None
         match f.stage {
             .Families => {
                 found = t.candidate(set, f.index)
                 f.index += 1
+                if found is .Some(c) && c.face != NO_FACE {
+                    if !t.is_wanted(c.face.to_u64(), b, head) { continue }
+                    if !c.loaded {
+                        t.request_face(c.face.to_u64())
+                        continue
+                    }
+                }
                 if found is .None { f.stage = if kind == .Text { .System } else { .Priority } }
             }
             .Priority => {
@@ -295,7 +336,7 @@ priv fn Text.next_font(mut t: Text, set: u64, kind: EmojiKind, mut f: Fallback, 
                     let style = t.sets[set].style
                     let font = t.match_name("Times", style)
                     if font is .None { font = t.match_name("Lucida Grande", style) }
-                    if font is .Some(x) { found = .Some(Candidate { font: x, generic: false }) }
+                    if font is .Some(x) { found = .Some(Candidate.whole(x)) }
                 }
             }
             .FirstCandidate => {
@@ -307,7 +348,7 @@ priv fn Text.next_font(mut t: Text, set: u64, kind: EmojiKind, mut f: Fallback, 
         }
         if found is .Some(c) {
             if t.scratch.returned.contains(c.font) { continue }
-            if !c.generic { t.scratch.returned.push(c.font) }
+            if !c.is_partial() { t.scratch.returned.push(c.font) }
             if f.first is .None { f.first = found }
             return found
         }
@@ -319,7 +360,7 @@ priv fn Text.system_font(mut t: Text, set: u64, c: u32, emoji: bool) -> Option<C
     if nt.text.unicode.props(c).is_private_use() || nt.text.unicode.is_noncharacter(c) { return .None }
     let base = t.primary_font(FontSetId { raw: set.to_u32() })?
     let font = Shaper.match_fallback(c, base, t.sets[set].style, t.sets[set].size, emoji, t.sets[set].locale)?
-    .Some(Candidate { font, generic: false })
+    .Some(Candidate.whole(font))
 }
 
 /// Later rounds of shaping fill the gaps of earlier ones, so runs come in any order. Blink inserts each
