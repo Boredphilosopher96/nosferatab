@@ -196,7 +196,7 @@ constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
     SkBlendMode::kExclusion, SkBlendMode::kHue, SkBlendMode::kSaturation, SkBlendMode::kColor, SkBlendMode::kLuminosity,
-    SkBlendMode::kPlus, SkBlendMode::kDstIn};
+    SkBlendMode::kPlus, SkBlendMode::kDstIn, SkBlendMode::kXor, SkBlendMode::kSrcOut};
 
 using Mix = SkGradient::Interpolation;
 // In the order of nt.css.ColorSpace. Mixing in a linear space does not depend on its primaries.
