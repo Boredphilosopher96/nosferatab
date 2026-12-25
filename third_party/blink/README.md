@@ -7,5 +7,5 @@ Generators in `tools/` read them. Chromium's BSD license is in `LICENSE`.
 | `svg_tag_names.json5`, `svg_attribute_names.json5` | `svg/` |
 | `mathml_tag_names.json5`, `mathml_attribute_names.json5` | `mathml/` |
 | `html.css` (the user agent style sheet), `quirks.css` (added to it in quirks mode) | `html/resources/` |
-| `svg.css` | `css/` |
+| `svg.css`, `marker.css` (for list markers) | `css/` |
 | `css_properties.json5`, `css_value_keywords.json5` | `css/` |
