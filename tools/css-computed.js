@@ -37,7 +37,9 @@ const names = linesOf("tools/css-grammar.txt").filter(l => /^-?[a-z]/.test(l)).f
       }
       return element.style.length ? [c + " => " + computed.getPropertyValue(name)] : [];
     });
-    return [[...bare].map(n => n + ": " + bare.getPropertyValue(n)), lines];
+    // Some that aren't listed answer too, such as background-position-x.
+    const known = [...new Set([...bare, ...names.filter(n => bare.getPropertyValue(n) != "" && (element.style.cssText = n + ": initial", element.style.length == 1))])];
+    return [known.map(n => n + ": " + bare.getPropertyValue(n)), lines];
   }, [cases, names]);
   fs.writeFileSync("tools/css-initial.txt", `# Computed values where nothing is set, from Chromium ${browser.version()}. Written by tools/css-computed.js.
 ${initial.join("\n")}
