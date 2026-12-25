@@ -1,0 +1,239 @@
+/// The service that compresses video, and a plain encoder for machines without VideoToolbox.
+namespace nt.capture
+
+@derive(Copy, Eq, Show)
+pub struct EncoderId { pub raw: u64 }
+
+/// One compressed frame, H.264 with a length before each unit, as MP4 stores it.
+@derive(Copy, Eq, Show)
+pub struct Coded {
+    /// When the frame appears, in [[TICKS]] of a second since the recording began.
+    pub at: u64
+    /// Decoding can start here.
+    pub key: bool
+}
+
+/// The clock of a recording. Divisible by every usual frame rate.
+pub const TICKS: u64 = 90_000
+
+/// H.264. `native/video` answers with the encoder in Apple's media hardware.
+pub shareable service VideoEncoder {
+    /// Answers at once and may still be starting. `None` when this size can't be encoded.
+    fn open(width: u32, height: u32, fps: u32) -> Option<EncoderId>
+    /// Copies the frame and returns before it is encoded. Answers false, and has done nothing, while
+    /// too many frames are waiting. `at` must grow from frame to frame.
+    fn submit(id: EncoderId, planes: Planes, at: u64) -> bool
+    /// The next finished frame, whose bytes go to the end of `out`. With `wait`, `None` means that
+    /// everything submitted has been taken; without it, that nothing is ready.
+    fn take(id: EncoderId, wait: bool, mut out: Vec<u8>) -> Option<Coded>
+    /// The decoder configuration (`avcC`), known once the first frame has been taken.
+    fn header(id: EncoderId, mut out: Vec<u8>) -> bool
+    /// True once an error has ended the recording early.
+    fn is_broken(id: EncoderId) -> bool
+    fn close(id: EncoderId)
+}
+
+/// Writes bits, highest first, and keeps start codes from appearing inside a unit.
+priv struct Bits { out: Vec<u8>, hold: u32, count: u32, zeros: u32 }
+
+priv fn Bits.new(kind: u8) -> Bits { Bits { out: [0u8, 0, 0, 0, kind], hold: 0, count: 0, zeros: 0 } }
+priv fn Bits.byte(mut b: Bits, v: u8) {
+    if b.zeros == 2 && v <= 3 {
+        b.out.push(3)
+        b.zeros = 0
+    }
+    b.zeros = if v == 0 { b.zeros + 1 } else { 0 }
+    b.out.push(v)
+}
+priv fn Bits.put(mut b: Bits, v: u32, n: u32) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        b.hold = b.hold << 1 | (v >> i & 1)
+        b.count += 1
+        if b.count == 8 {
+            b.byte(b.hold.to_u8())
+            b.hold = 0
+            b.count = 0
+        }
+    }
+}
+/// Exp-Golomb, `ue(v)`.
+priv fn Bits.golomb(mut b: Bits, v: u32) {
+    let n = 32 - (v + 1).leading_zeros()
+    b.put(0, n - 1)
+    b.put(v + 1, n)
+}
+priv fn Bits.align(mut b: Bits) { while b.count != 0 { b.put(0, 1) } }
+/// Ends the unit and fills in its length.
+priv fn Bits.finish(move b: Bits) -> Vec<u8> {
+    b.put(1, 1)
+    b.align()
+    let out = std.mem.take(mut b.out)
+    out.put_u32_be(0, (out.len() - 4).to_u32())
+    out
+}
+
+priv struct Plain {
+    width: u32
+    height: u32
+    /// The frame before, to tell which blocks changed.
+    before: Vec<u8>
+    frames: u32
+    /// Finished frames, oldest first.
+    ready: Vec<(Coded, Vec<u8>)>
+}
+
+priv fn Plain.add(mut s: Plain, planes: Planes, at: u64) -> bool {
+    if planes.width != s.width || planes.height != s.height { return false }
+    s.ready.push((Coded { at, key: s.frames == 0 }, slice_of(planes, s.before, s.frames)))
+    s.before = planes.bytes.clone()
+    s.frames += 1
+    true
+}
+priv fn Plain.next(mut s: Plain) -> Option<(Coded, Vec<u8>)> {
+    let first: Result<(Coded, Vec<u8>), std.NotFound> = try s.ready.remove(0)
+    match move first { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn sequence(width: u32, height: u32) -> Vec<u8> {
+    let across = (width + 15) / 16
+    let down = (height + 15) / 16
+    let b = Bits.new(0x67)
+    // Baseline, level 5.1.
+    b.put(66, 8)
+    b.put(0xc0, 8)
+    b.put(51, 8)
+    b.golomb(0)
+    // Four bits of frame number; order of display is order of decoding; one reference.
+    b.golomb(0)
+    b.golomb(2)
+    b.golomb(1)
+    b.put(0, 1)
+    b.golomb(across - 1)
+    b.golomb(down - 1)
+    // Whole frames, direct 8x8.
+    b.put(1, 1)
+    b.put(1, 1)
+    let right = (across * 16 - width) / 2
+    let bottom = (down * 16 - height) / 2
+    b.put(1, 1)
+    b.golomb(0)
+    b.golomb(right)
+    b.golomb(0)
+    b.golomb(bottom)
+    b.put(0, 1)
+    b.finish()
+}
+
+priv fn picture_set() -> Vec<u8> {
+    let b = Bits.new(0x68)
+    b.golomb(0)
+    b.golomb(0)
+    // CAVLC, one slice group, one reference, no weights.
+    b.put(0, 2)
+    b.golomb(0)
+    b.golomb(0)
+    b.golomb(0)
+    b.put(0, 3)
+    b.golomb(0)
+    b.golomb(0)
+    b.golomb(0)
+    // The slice may turn the deblocking filter off.
+    b.put(1, 1)
+    b.put(0, 2)
+    b.finish()
+}
+
+/// The 384 samples of one 16 by 16 block. Blocks that reach over the edge repeat its last samples.
+priv fn block(p: Planes, bytes: [u8], bx: u32, by: u32, mut out: [u8; 384]) {
+    let i: u64 = 0
+    for y in 0..16u32 {
+        let row = p.luma_row(std.num.min(by * 16 + y, p.height - 1))
+        for x in 0..16u32 {
+            out[i] = bytes[row + std.num.min(bx * 16 + x, p.width - 1).to_u64()]
+            i += 1
+        }
+    }
+    for c in 0..2u64 {
+        for y in 0..8u32 {
+            let row = p.chroma_row(std.num.min(by * 8 + y, p.height / 2 - 1))
+            for x in 0..8u32 {
+                out[i] = bytes[row + std.num.min(bx * 8 + x, p.width / 2 - 1).to_u64() * 2 + c]
+                i += 1
+            }
+        }
+    }
+}
+
+/// Changed blocks as plain samples, the rest as "same as before". Nothing is lost.
+priv fn slice_of(p: Planes, before: [u8], frames: u32) -> Vec<u8> {
+    let whole = frames == 0
+    let b = Bits.new(if whole { 0x65 } else { 0x41 })
+    b.golomb(0)
+    b.golomb(if whole { 7 } else { 5 })
+    b.golomb(0)
+    b.put(frames & 15, 4)
+    if whole {
+        b.golomb(0)
+        b.put(0, 2)
+    } else {
+        // One reference as set, in the usual order, sliding window.
+        b.put(0, 3)
+    }
+    b.golomb(0)
+    b.golomb(1)
+    let new = [0u8; 384]
+    let old = [0u8; 384]
+    let skipped: u32 = 0
+    for by in 0..(p.height + 15) / 16 {
+        for bx in 0..(p.width + 15) / 16 {
+            block(p, p.bytes, bx, by, mut new)
+            if !whole {
+                block(p, before, bx, by, mut old)
+                if new == old {
+                    skipped += 1
+                    continue
+                }
+                b.golomb(skipped)
+                skipped = 0
+            }
+            // I_PCM, whose number is 5 higher among predicted blocks.
+            b.golomb(if whole { 25 } else { 30 })
+            b.align()
+            for v in new { b.byte(v) }
+        }
+    }
+    if skipped > 0 { b.golomb(skipped) }
+    b.finish()
+}
+
+/// H.264 in plain Blood. It keeps every sample and its files are large, so it is for tests and for
+/// machines without a hardware encoder.
+pub layer VideoEncoder.Plain: VideoEncoder {
+    fn open(width: u32, height: u32, _fps: u32) -> Option<EncoderId> {
+        if width < 2 || height < 2 || width > 4096 || height > 4096 || (width | height) & 1 != 0 { return .None }
+        .Some(EncoderId { raw: std.hot.box_new(Plain { width, height, before: [], frames: 0, ready: [] }) })
+    }
+    fn submit(id: EncoderId, planes: Planes, at: u64) -> bool { std.hot.with_box_mut<Plain, bool>(id.raw, |mut s| s.add(planes, at)) }
+    fn take(id: EncoderId, _wait: bool, mut out: Vec<u8>) -> Option<Coded> {
+        let next: Option<(Coded, Vec<u8>)> = std.hot.with_box_mut<Plain, Option<(Coded, Vec<u8>)>>(id.raw, |mut s| s.next())
+        let .Some((c, unit)) = move next else { return .None }
+        out.push_bytes(unit)
+        .Some(c)
+    }
+    fn header(id: EncoderId, mut out: Vec<u8>) -> bool {
+        let (w, h) = std.hot.with_box<Plain, (u32, u32)>(id.raw, |s| (s.width, s.height))
+        let sps = sequence(w, h)
+        let pps = picture_set()
+        out.push_bytes([1u8, 66, 0xc0, 51, 0xff, 0xe1])
+        out.push_u16_be((sps.len() - 4).to_u16())
+        out.push_bytes(sps[4..])
+        out.push(1)
+        out.push_u16_be((pps.len() - 4).to_u16())
+        out.push_bytes(pps[4..])
+        true
+    }
+    fn is_broken(_id: EncoderId) -> bool { false }
+    fn close(id: EncoderId) { let _ = std.hot.try_box_drop<Plain>(id.raw) }
+}

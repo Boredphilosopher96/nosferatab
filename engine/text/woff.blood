@@ -1,0 +1,466 @@
+/// Unpacks web fonts: WOFF (https://www.w3.org/TR/WOFF/) and WOFF2 (https://www.w3.org/TR/WOFF2/)
+/// become plain OpenType files, as google/woff2 writes them.
+namespace nt.text
+
+/// Chromium refuses larger fonts too.
+pub const MAX_FONT_BYTES: u64 = 128 << 20
+
+/// Real fonts have a few dozen.
+priv const MAX_TABLES: u32 = 1024
+
+/// The file is not a font of a known format, or it is damaged.
+@derive(Eq, Show)
+pub struct BadFont { }
+
+priv struct Reader { src: [u8], at: u64 }
+
+priv fn Reader.u8(mut r: Reader) -> u32 fails { BadFont } {
+    if r.at >= r.src.len() { fail BadFont { } }
+    r.at += 1
+    r.src[r.at - 1].to_u32()
+}
+priv fn Reader.u16(mut r: Reader) -> u32 fails { BadFont } {
+    let high = r.u8()?
+    (high << 8) | r.u8()?
+}
+priv fn Reader.u32(mut r: Reader) -> u32 fails { BadFont } {
+    let high = r.u16()?
+    (high << 16) | r.u16()?
+}
+/// Where the next `n` bytes start. Skips them.
+priv fn Reader.skip(mut r: Reader, n: u64) -> u64 fails { BadFont } {
+    if n > r.src.len() - r.at { fail BadFont { } }
+    r.at += n
+    r.at - n
+}
+/// WOFF2's `UIntBase128`.
+priv fn Reader.base128(mut r: Reader) -> u32 fails { BadFont } {
+    let v: u32 = 0
+    for i in 0..5u64 {
+        let c = r.u8()?
+        if i == 0 && c == 0x80 || v & 0xfe00_0000 != 0 { fail BadFont { } }
+        v = (v << 7) | (c & 0x7f)
+        if c & 0x80 == 0 { return v }
+    }
+    fail BadFont { }
+}
+/// WOFF2's `255UInt16`.
+priv fn Reader.short(mut r: Reader) -> u32 fails { BadFont } {
+    match r.u8()? {
+        253 => r.u16()?
+        254 => r.u8()? + 506
+        255 => r.u8()? + 253
+        c => c
+    }
+}
+
+priv fn put16(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 8 & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+priv fn put32(mut out: Vec<u8>, v: u32) {
+    put16(mut out, v >> 16)
+    put16(mut out, v & 0xffff)
+}
+priv fn set32(mut out: Vec<u8>, at: u64, v: u32) {
+    for i in 0..4u64 { out[at + i] = (v >> (24 - i.to_u32() * 8) & 0xff).to_u8() }
+}
+
+priv struct Table { tag: u32, bytes: Vec<u8> }
+
+priv const HEAD: u32 = 0x68656164
+priv const HHEA: u32 = 0x68686561
+priv const HMTX: u32 = 0x686d7478
+priv const GLYF: u32 = 0x676c7966
+priv const LOCA: u32 = 0x6c6f6361
+priv const WOFF: u32 = 0x774f4646
+priv const WOFF2: u32 = 0x774f4632
+priv const COLLECTION: u32 = 0x74746366
+
+/// The font as an OpenType file. `None` when it already is one, or is of no format known here.
+pub fn unpack_font(src: [u8]) -> Option<Vec<u8>> fails { BadFont } {
+    if src.len() < 4 { return .None }
+    let r = Reader { src, at: 0 }
+    match r.u32()? {
+        WOFF => .Some(unpack_woff(src)?)
+        WOFF2 => .Some(unpack_woff2(src)?)
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn checksum(b: [u8]) -> u32 {
+    let sum: u32 = 0
+    for i in 0..b.len() { sum += b[i].to_u32() << (24 - (i & 3).to_u32() * 8) }
+    sum
+}
+
+/// Writes the file: a header, the directory sorted by tag, and the tables at multiples of 4.
+@overflow(wrap)
+priv fn assemble(flavor: u32, mut tables: Vec<Table>) -> Vec<u8> fails { BadFont } {
+    tables.sort_unstable_by({ a, b => a.tag.cmp(b.tag) })
+    let total: u64 = 12 + 16 * tables.len()
+    for i in 0..tables.len() {
+        if i > 0 && tables[i - 1].tag == tables[i].tag { fail BadFont { } }
+        total += (tables[i].bytes.len() + 3) / 4 * 4
+    }
+    if total > MAX_FONT_BYTES { fail BadFont { } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    let n = tables.len().to_u32()
+    let log = 31 - n.leading_zeros()
+    put32(mut out, flavor)
+    put16(mut out, n)
+    put16(mut out, 16 << log)
+    put16(mut out, log)
+    put16(mut out, n * 16 - (16 << log))
+    let at = 12 + 16 * tables.len()
+    let head: u64 = 0
+    for t in mut tables {
+        if t.tag == HEAD {
+            if t.bytes.len() < 12 { fail BadFont { } }
+            set32(mut t.bytes, 8, 0)
+            head = at
+        }
+        put32(mut out, t.tag)
+        put32(mut out, checksum(t.bytes))
+        put32(mut out, at.to_u32())
+        put32(mut out, t.bytes.len().to_u32())
+        at += (t.bytes.len() + 3) / 4 * 4
+    }
+    for t in tables {
+        out.push_bytes(t.bytes)
+        while out.len() & 3 != 0 { out.push(0) }
+    }
+    if head != 0 { set32(mut out, head + 8, 0xb1b0_afba - checksum(out)) }
+    out
+}
+
+priv fn unpack_woff(src: [u8]) -> Vec<u8> fails { BadFont } {
+    let r = Reader { src, at: 4 }
+    let flavor = r.u32()?
+    let _length = r.u32()?
+    let count = r.u16()?
+    if count == 0 || count > MAX_TABLES || flavor == COLLECTION { fail BadFont { } }
+    r.at = 44
+    let tables: Vec<Table> = []
+    let total: u64 = 0
+    for _i in 0..count {
+        let tag = r.u32()?
+        let from = r.u32()?.to_u64()
+        let packed = r.u32()?.to_u64()
+        let size = r.u32()?.to_u64()
+        let _checksum = r.u32()?
+        total += size
+        if packed > size || from > src.len() || packed > src.len() - from || total > MAX_FONT_BYTES { fail BadFont { } }
+        let body = src[from..from + packed]
+        let bytes = if packed == size { body.to_vec() } else {
+            std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options { max_out: size }) ?? []
+        }
+        if bytes.len() != size { fail BadFont { } }
+        tables.push(Table { tag, bytes })
+    }
+    assemble(flavor, mut tables)?
+}
+
+/// WOFF2's numbers for common tables.
+priv const KNOWN: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+@derive(Copy)
+priv struct Entry { tag: u32, transformed: bool, at: u64, size: u64, original: u32 }
+
+priv fn unpack_woff2(src: [u8]) -> Vec<u8> fails { BadFont } {
+    let r = Reader { src, at: 4 }
+    let flavor = r.u32()?
+    let _length = r.u32()?
+    let count = r.u16()?
+    let _reserved = r.u16()?
+    let _total = r.u32()?
+    let packed = r.u32()?.to_u64()
+    r.at = 48
+    if count == 0 || count > MAX_TABLES { fail BadFont { } }
+    let known: [u8] = KNOWN
+    let names = Reader { src: known, at: 0 }
+    let entries: Vec<Entry> = []
+    let total: u64 = 0
+    for _i in 0..count {
+        let flags = r.u8()?
+        let which = flags & 63
+        names.at = which.to_u64() * 4
+        let tag = if which == 63 { r.u32()? } else { names.u32()? }
+        let original = r.base128()?
+        let version = flags >> 6
+        let transformed = if tag == GLYF || tag == LOCA { version != 3 } else { version != 0 }
+        let size = if transformed { r.base128()? } else { original }
+        if transformed && tag == LOCA && size != 0 { fail BadFont { } }
+        entries.push(Entry { tag, transformed, at: total, size: size.to_u64(), original })
+        total += size.to_u64()
+        if total > MAX_FONT_BYTES { fail BadFont { } }
+    }
+    let chosen: Vec<Entry> = []
+    if flavor == COLLECTION {
+        // Pages can't name a font of a collection, so it is the first one.
+        let _version = r.u32()?
+        let fonts = r.short()?
+        if fonts == 0 { fail BadFont { } }
+        for f in 0..fonts {
+            let n = r.short()?
+            let own = r.u32()?
+            if f == 0 { flavor = own }
+            for _i in 0..n {
+                let which = r.short()?.to_u64()
+                if which >= entries.len() { fail BadFont { } }
+                if f == 0 { chosen.push(entries[which]) }
+            }
+        }
+        if chosen.is_empty() { fail BadFont { } }
+    } else { chosen = entries.clone() }
+    let from = r.skip(packed)?
+    let all = nt.brotli.decode(src[from..from + packed], total) ?? []
+    if all.len() != total { fail BadFont { } }
+
+    let tables: Vec<Table> = []
+    let lefts: Vec<u32> = []
+    let metrics: u32 = 0
+    for e in chosen {
+        let body = all.view_of()[e.at..e.at + e.size]
+        if e.tag == HHEA {
+            let h = Reader { src: body, at: 0 }
+            let _skipped = h.skip(34)?
+            metrics = h.u16()?
+        }
+        if !e.transformed { tables.push(Table { tag: e.tag, bytes: body.to_vec() }) }
+        else if e.tag == GLYF {
+            let want: u32 = 0
+            for l in chosen { if l.tag == LOCA && l.transformed { want = l.original } }
+            let glyf: Vec<u8> = []
+            let loca: Vec<u8> = []
+            rebuild_glyphs(body, want, mut glyf, mut loca, mut lefts)?
+            tables.push(Table { tag: GLYF, bytes: glyf })
+            tables.push(Table { tag: LOCA, bytes: loca })
+        }
+        else if e.tag != LOCA && e.tag != HMTX { fail BadFont { } }
+    }
+    // It needs the glyphs, which may come later.
+    for e in chosen {
+        if e.tag == HMTX && e.transformed {
+            tables.push(Table { tag: HMTX, bytes: rebuild_metrics(all.view_of()[e.at..e.at + e.size], metrics, lefts)? })
+        }
+    }
+    assemble(flavor, mut tables)?
+}
+
+/// The horizontal metrics without the left side bearings that equal the glyph's left edge.
+priv fn rebuild_metrics(body: [u8], metrics: u32, lefts: [u32]) -> Vec<u8> fails { BadFont } {
+    let flags = Reader { src: body, at: 0 }
+    let f = flags.u8()?
+    let glyphs = lefts.len().to_u32()
+    if f & 0xfc != 0 || f & 3 == 0 || metrics > glyphs || metrics < 1 { fail BadFont { } }
+    let widths = Reader { src: body, at: 1 }
+    let bearings = Reader { src: body, at: 1 + metrics.to_u64() * 2 }
+    if bearings.at > body.len() { fail BadFont { } }
+    let out: Vec<u8> = []
+    for i in 0..glyphs {
+        if i < metrics { put16(mut out, widths.u16()?) }
+        let left_out = if i < metrics { f & 1 != 0 } else { f & 2 != 0 }
+        put16(mut out, if left_out { lefts[i.to_u64()] } else { bearings.u16()? })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Point { x: i32, y: i32, on: bool }
+
+/// Section 5.1: undoes the transform of `glyf` and `loca`. `lefts` gets the left edge of each glyph.
+priv fn rebuild_glyphs(body: [u8], loca_size: u32, mut glyf: Vec<u8>, mut loca: Vec<u8>, mut lefts: Vec<u32>) fails { BadFont } {
+    let r = Reader { src: body, at: 0 }
+    let _version = r.u16()?
+    let options = r.u16()?
+    let count = r.u16()?.to_u64()
+    let long = r.u16()? != 0
+    if loca_size.to_u64() != (count + 1) * (if long { 4 } else { 2 }) { fail BadFont { } }
+    let sizes: [u64; 7] = [0; 7]
+    for i in 0..7u64 { sizes[i] = r.u32()?.to_u64() }
+    let starts: [u64; 7] = [0; 7]
+    for i in 0..7u64 { starts[i] = r.skip(sizes[i])? }
+    let contours = Reader { src: body[starts[0]..starts[0] + sizes[0]], at: 0 }
+    let points = Reader { src: body[starts[1]..starts[1] + sizes[1]], at: 0 }
+    let flags = Reader { src: body[starts[2]..starts[2] + sizes[2]], at: 0 }
+    let glyphs = Reader { src: body[starts[3]..starts[3] + sizes[3]], at: 0 }
+    let composites = Reader { src: body[starts[4]..starts[4] + sizes[4]], at: 0 }
+    let boxes = Reader { src: body[starts[5]..starts[5] + sizes[5]], at: 0 }
+    let programs = Reader { src: body[starts[6]..starts[6] + sizes[6]], at: 0 }
+    let overlaps: Option<u64> = if options & 1 != 0 { .Some(r.skip((count + 7) / 8)?) } else { .None }
+    let _bitmap = boxes.skip((count + 31) / 32 * 4)?
+
+    let outline: Vec<Point> = []
+    let ends: Vec<u32> = []
+    for i in 0..count {
+        put_offset(mut loca, glyf.len(), long)
+        let start = glyf.len()
+        let n = contours.u16()?
+        let has_box = boxes.src[i / 8] >> (7 - (i & 7)).to_u8() & 1 != 0
+        if n == 0 {
+            // An empty glyph has no box.
+            if has_box { fail BadFont { } }
+            lefts.push(0)
+            continue
+        }
+        put16(mut glyf, n)
+        if n == 0xffff {
+            if !has_box { fail BadFont { } }
+            let at = boxes.skip(8)?
+            glyf.push_bytes(boxes.src[at..at + 8])
+            let from = composites.at
+            let with_program = skip_composite(mut composites)?
+            glyf.push_bytes(composites.src[from..composites.at])
+            if with_program {
+                let size = glyphs.short()?
+                put16(mut glyf, size)
+                let p = programs.skip(size.to_u64())?
+                glyf.push_bytes(programs.src[p..p + size.to_u64()])
+            }
+        } else {
+            ends.clear()
+            let total: u32 = 0
+            for _c in 0..n {
+                total += points.short()?
+                // Point numbers have 16 bits.
+                if total > 65536 || total == 0 { fail BadFont { } }
+                ends.push(total - 1)
+            }
+            read_outline(mut flags, mut glyphs, total, mut outline)?
+            if has_box {
+                let at = boxes.skip(8)?
+                glyf.push_bytes(boxes.src[at..at + 8])
+            } else { put_box(mut glyf, outline) }
+            for e in ends { put16(mut glyf, e) }
+            let size = glyphs.short()?
+            put16(mut glyf, size)
+            let p = programs.skip(size.to_u64())?
+            glyf.push_bytes(programs.src[p..p + size.to_u64()])
+            let overlap = if overlaps is .Some(at) { body[at + i / 8] >> (7 - (i & 7)).to_u8() & 1 != 0 } else { false }
+            put_outline(mut glyf, outline, overlap)
+        }
+        lefts.push((glyf[start + 2].to_u32() << 8) | glyf[start + 3].to_u32())
+        while glyf.len() & 3 != 0 { glyf.push(0) }
+        if glyf.len() > MAX_FONT_BYTES { fail BadFont { } }
+    }
+    put_offset(mut loca, glyf.len(), long)
+}
+
+priv fn put_offset(mut loca: Vec<u8>, at: u64, long: bool) {
+    if long { put32(mut loca, at.to_u32()) } else { put16(mut loca, (at / 2 & 0xffff).to_u32()) }
+}
+
+/// Passes over the parts of a composite glyph. Answers whether a program follows.
+priv fn skip_composite(mut r: Reader) -> bool fails { BadFont } {
+    let program = false
+    while true {
+        let flags = r.u16()?
+        if flags & 0x100 != 0 { program = true }
+        let size: u64 = if flags & 1 != 0 { 6 } else { 4 }
+        if flags & 8 != 0 { size += 2 } else if flags & 0x40 != 0 { size += 4 } else if flags & 0x80 != 0 { size += 8 }
+        let _part = r.skip(size)?
+        if flags & 0x20 == 0 { return program }
+    }
+    program
+}
+
+@inline priv fn signed(flag: u32, v: u32) -> i32 { if flag & 1 != 0 { v.to_i32() } else { -(v.to_i32()) } }
+
+/// Section 5.2: each point is a flag and one to four bytes.
+priv fn read_outline(mut flags: Reader, mut data: Reader, count: u32, mut out: Vec<Point>) fails { BadFont } {
+    out.clear()
+    let x: i32 = 0
+    let y: i32 = 0
+    for _i in 0..count {
+        let raw = flags.u8()?
+        let f = raw & 0x7f
+        let b0 = data.u8()?
+        if f < 10 { y += signed(f, ((f & 14) << 7) + b0) }
+        else if f < 20 { x += signed(f, (((f - 10) & 14) << 7) + b0) }
+        else if f < 84 {
+            let k = f - 20
+            x += signed(f, 1 + (k & 0x30) + (b0 >> 4))
+            y += signed(f >> 1, 1 + ((k & 0x0c) << 2) + (b0 & 0x0f))
+        } else if f < 120 {
+            let k = f - 84
+            x += signed(f, 1 + ((k / 12) << 8) + b0)
+            y += signed(f >> 1, 1 + (((k % 12) >> 2) << 8) + data.u8()?)
+        } else if f < 124 {
+            let b1 = data.u8()?
+            x += signed(f, (b0 << 4) + (b1 >> 4))
+            y += signed(f >> 1, ((b1 & 0x0f) << 8) + data.u8()?)
+        } else {
+            x += signed(f, (b0 << 8) + data.u8()?)
+            y += signed(f >> 1, data.u16()?)
+        }
+        // Coordinates have 16 bits, so a larger one is damage. It must not overflow here.
+        if x > 0x10_0000 || x < -0x10_0000 || y > 0x10_0000 || y < -0x10_0000 { fail BadFont { } }
+        out.push(Point { x, y, on: raw & 0x80 == 0 })
+    }
+}
+
+/// The low 16 bits, as fonts store negative numbers.
+@inline priv fn low16(v: i32) -> u32 { (v & 0xffff).to_u32() }
+
+priv fn put_box(mut out: Vec<u8>, points: [Point]) {
+    let a = points[0]
+    let b = points[0]
+    for p in points {
+        a.x = std.num.min(a.x, p.x)
+        a.y = std.num.min(a.y, p.y)
+        b.x = std.num.max(b.x, p.x)
+        b.y = std.num.max(b.y, p.y)
+    }
+    put16(mut out, low16(a.x))
+    put16(mut out, low16(a.y))
+    put16(mut out, low16(b.x))
+    put16(mut out, low16(b.y))
+}
+
+/// The flags, then all x, then all y, in the shortest form.
+priv fn put_outline(mut out: Vec<u8>, points: [Point], overlap: bool) {
+    let last: u8 = 0
+    let repeats: u8 = 0
+    let before = Point { x: 0, y: 0, on: false }
+    for i in 0..points.len() {
+        let p = points[i]
+        let dx = p.x - before.x
+        let dy = p.y - before.y
+        let f: u8 = if p.on { 1 } else { 0 }
+        if i == 0 && overlap { f |= 0x40 }
+        if dx == 0 { f |= 0x10 } else if dx > -256 && dx < 256 { f |= if dx > 0 { 0x12 } else { 2 } }
+        if dy == 0 { f |= 0x20 } else if dy > -256 && dy < 256 { f |= if dy > 0 { 0x24 } else { 4 } }
+        if i > 0 && f == last && repeats < 255 {
+            if repeats == 0 {
+                let at = out.len() - 1
+                out[at] = f | 8
+                out.push(0)
+            }
+            repeats += 1
+            let at = out.len() - 1
+            out[at] = repeats
+        } else {
+            out.push(f)
+            repeats = 0
+        }
+        last = f
+        before = p
+    }
+    let x: i32 = 0
+    for p in points {
+        put_delta(mut out, p.x - x)
+        x = p.x
+    }
+    let y: i32 = 0
+    for p in points {
+        put_delta(mut out, p.y - y)
+        y = p.y
+    }
+}
+
+priv fn put_delta(mut out: Vec<u8>, d: i32) {
+    if d == 0 { return }
+    if d > -256 && d < 256 { out.push((if d < 0 { -d } else { d }).to_u8()) } else { put16(mut out, low16(d)) }
+}
