@@ -1,8 +1,3 @@
-#include <stdlib.h>
-#ifdef __APPLE__
-#include <pthread.h>
-#include <pthread/qos.h>
-#endif
 #include "nt_sk.h"
 
 #include <cmath>
@@ -751,10 +746,6 @@ void nt_sk_image_drop(uint32_t id) {
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words)) return 0;
-#ifdef __APPLE__
-  static const bool fast = getenv("NT_QOS") != nullptr;
-  if (fast && qos_class_self() != QOS_CLASS_USER_INTERACTIVE) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
