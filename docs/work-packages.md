@@ -146,7 +146,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `inspect-style` | `engine/inspect` | M | `style-cascade` | Winning and losing rules; box model; why this size; what covers it |
 | `a11y` | `engine/inspect` | M | `script-dom` | Roles, names and states; outline with references |
 | `visual-diff` | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
-| `broker` | `app` | M | `cdp` | Up to six worker processes and then sharing, `--contexts-per-worker`, warm spare, crash reports, sandbox |
+| `broker` | `app` | M | `cdp` | Up to four worker processes, then sharing, up to sixteen contexts each, `--contexts-per-worker`, warm spare, crash reports, sandbox |
 | `lazy-interfaces` | `native/v8` | M | `script-dom` | Interface templates built on first use. Measured to beat a startup snapshot |
 
 ## Wave 3: depth and speed
