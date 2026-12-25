@@ -89,6 +89,8 @@ struct Import {
   v8::Global<v8::Promise::Resolver> promise;
 };
 
+struct Place { std::string url, function; };
+
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
@@ -136,6 +138,7 @@ struct nt_v8_rt {
   Failure failure;
   Report taken;
   std::string lent;
+  Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
 };

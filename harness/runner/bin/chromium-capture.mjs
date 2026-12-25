@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { Chromium } from '../lib/chromium.mjs';
+import { pinFontRendering } from '../lib/fonts.mjs';
 import { writeCapture } from '../lib/refs.mjs';
 
 let options, url;
@@ -27,7 +28,8 @@ try {
 } catch (e) { console.error(e.message); process.exit(2); }
 
 const css = options['inject-css'] && fs.readFileSync(options['inject-css'], 'utf8');
-const browser = await Chromium.launch(options.dpr);
+pinFontRendering();
+const browser = await Chromium.launch();
 try {
   const { png, snapshot, problems } = await browser.capture({ url, ...options }, { css });
   for (const p of problems) console.error(p);

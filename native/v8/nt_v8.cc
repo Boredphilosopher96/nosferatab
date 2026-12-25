@@ -975,6 +975,46 @@ void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   rt->iso->GetHeapStatistics(&h);
   *o = {h.used_heap_size(), h.total_physical_size(), h.external_memory()};
 }
+static void lend_place(nt_v8_rt *rt, int i, Local<Value> url, Local<Value> name, int line, int column, nt_v8_site *o) {
+  Place &p = rt->places[i];
+  p.url = !url.IsEmpty() && url->IsString() ? utf8(rt->iso, url.As<v8::String>()) : "";
+  p.function = !name.IsEmpty() && name->IsString() ? utf8(rt->iso, name.As<v8::String>()) : "";
+  *o = {{p.url.data(), p.url.size()}, {p.function.data(), p.function.size()}, line > 0 ? uint32_t(line) : 0, column > 0 ? uint32_t(column) : 0};
+}
+int32_t nt_v8_caller(nt_v8_rt *rt, nt_v8_text *member, nt_v8_site *at, nt_v8_site *from) {
+  *member = {}; *at = {}; *from = {};
+  if (!rt->frame) return 0;
+  Enter e(rt);
+  if (const Method *m = rt->frame->method) *member = {m->name.data(), m->name.size()};
+  Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(rt->iso, 16, v8::StackTrace::kDetailed);
+  int n = trace->GetFrameCount();
+  if (!n) return 0;
+  Local<v8::StackFrame> top = trace->GetFrame(rt->iso, 0);
+  int file = top->GetScriptId();
+  lend_place(rt, 0, top->GetScriptNameOrSourceURL(), top->GetFunctionName(), top->GetLineNumber(), top->GetColumn(), at);
+  for (int i = 1; i < n; i++) {
+    Local<v8::StackFrame> f = trace->GetFrame(rt->iso, uint32_t(i));
+    if (f->GetScriptId() == file || !f->IsUserJavaScript()) continue;
+    lend_place(rt, 1, f->GetScriptNameOrSourceURL(), f->GetFunctionName(), f->GetLineNumber(), f->GetColumn(), from);
+    break;
+  }
+  return 1;
+}
+int32_t nt_v8_site_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_site *o) {
+  *o = {};
+  Enter e(rt);
+  Local<Value> v = value(rt, function);
+  while (v->IsFunction()) {
+    Local<v8::Function> f = v.As<v8::Function>();
+    Local<Value> inner = f->GetBoundFunction();
+    if (inner->IsFunction()) { v = inner; continue; }
+    int line = f->GetScriptLineNumber();
+    if (line < 0) return 0;
+    lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), line + 1, f->GetScriptColumnNumber() + 1, o);
+    return 1;
+  }
+  return 0;
+}
 size_t nt_v8_copy(const nt_v8_text *from, uint8_t *o, size_t cap) {
   size_t n = std::min(from->len, cap);
   if (n) memcpy(o, from->data, n);
