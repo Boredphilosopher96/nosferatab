@@ -148,7 +148,7 @@ carries the bytes and nothing else.
 |---|---|---|
 | Page, one per context | The page, V8, style, layout, building the display list | Calls |
 | Raster, one per performance core, shared by the worker | One band of pixels. Each reads the finished display list, draws a band and compresses it | `PoolTasks`, disjoint slices |
-| Network | libcurl's handles | A channel of `nt.net.Event` |
+| Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 | Encode, only for video | The video encoder | A channel of frames |
 
 **No full frame exists** unless a command compares or records. Drawing and compressing one band at a
@@ -322,7 +322,7 @@ instead of corrupting memory.
 | Page handle | A `u64` from `std.hot`, checked for type, thread and reuse. It costs about 20 ns a call on our Linux test machine |
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
-| TLS and HTTP | macOS's own libcurl with the system's trust store. Blood's TLS is unaudited, so page traffic never uses it |
+| TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
 | Assembly | `native/asm`, arm64, C calling convention. Each routine has a Blood version that tests compare it with, and a benchmark that justifies it |

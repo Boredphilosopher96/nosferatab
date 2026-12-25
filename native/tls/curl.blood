@@ -1,0 +1,111 @@
+/// libcurl as the `Fetcher` service. The C side, nt_net.c, describes how it works.
+namespace nt.tls
+
+/// One set of connections with its network thread. Copies name the same one.
+@derive(Copy)
+@repr(transparent)
+pub struct Transport { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+struct Lent { data: u64, len: u64 }
+
+@derive(Copy)
+@repr(C)
+struct Raw {
+    kind: u32
+    id: u32
+    status: u32
+    http: u32
+    dns: f64
+    connect: f64
+    tls: f64
+    send: f64
+    first_byte: f64
+    finished: f64
+    received: u64
+    bytes: Lent
+}
+
+const RESPONSE: u32 = 0
+const DATA: u32 = 1
+const FINISHED: u32 = 2
+
+const ANY_CERTIFICATE: u32 = 1
+
+/// More events than this wait for the next poll, so that a fast download can't hold up the page.
+const EVENTS_PER_POLL: u64 = 256
+
+pub extern service Native {
+    fn open(ca_file: [u8]) -> Transport = "nt_net_open"
+    fn close(t: Transport) = "nt_net_close"
+    fn start(t: Transport, id: u32, method: [u8], url: [u8], headers: [u8], body: [u8], flags: u32) = "nt_net_start"
+    fn cancel(t: Transport, id: u32) = "nt_net_cancel"
+    fn take(t: Transport, wait_ns: u64, mut out: Raw) -> i32 = "nt_net_take"
+    fn copy(move from: Lent, mut out: [u8]) = "nt_net_copy"
+}
+
+/// `ca_file` names a PEM file with certificates to trust, for servers that the system doesn't know.
+/// Empty for the system's own.
+pub fn Transport.open(ca_file: view str) -> Transport needs { Native } { Native.open(ca_file) }
+
+/// Stops all requests. No copy of the transport may be used afterwards.
+pub fn Transport.close(t: Transport) needs { Native } { Native.close(t) }
+
+fn taken(from: Lent) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(from.len, 0)
+    Native.copy(from, mut out)
+    out
+}
+
+/// Pairs of name and value, each ended by a zero.
+fn read_headers(b: [u8]) -> Vec<nt.net.Header> {
+    let out: Vec<nt.net.Header> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let name_end = b.find_byte(at, b.len(), 0)
+        if name_end == b.len() { return out }
+        let value_end = b.find_byte(name_end + 1, b.len(), 0)
+        out.push(nt.net.Header { name: std.text.from_utf8_lossy(b[at..name_end]), value: std.text.from_utf8_lossy(b[name_end + 1..value_end]) })
+        at = std.num.min(value_end + 1, b.len())
+    }
+    out
+}
+
+pub layer Curl(t: Transport): nt.net.Fetcher needs { Native } {
+    fn start(move request: nt.net.Request) {
+        let headers = std.bytes.Bytes.new()
+        for h in request.headers {
+            headers.push_str(h.name)
+            headers.push_byte(0)
+            // A zero would end the value early and turn the rest into another header.
+            for c in std.bytes.of_str(h.value) { headers.push_byte(if c == 0 { ' ' } else { c }) }
+            headers.push_byte(0)
+        }
+        Native.start(t, request.id.raw, request.method, request.url, headers, request.body, if request.any_certificate { ANY_CERTIFICATE } else { 0 })
+    }
+    fn cancel(id: nt.net.RequestId) { Native.cancel(t, id.raw) }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let e = Raw { kind: 0, id: 0, status: 0, http: 0, dns: 0.0, connect: 0.0, tls: 0.0, send: 0.0, first_byte: 0.0, finished: 0.0, received: 0, bytes: Lent { data: 0, len: 0 } }
+        let wait = wait_ns
+        for _ in 0..EVENTS_PER_POLL {
+            if Native.take(t, wait, mut e) == 0 { return }
+            wait = 0
+            let id = nt.net.RequestId { raw: e.id }
+            let bytes = taken(e.bytes)
+            out.push(match e.kind {
+                RESPONSE => .Response { id, status: e.status.to_u16(), http: e.http.to_u8(), headers: read_headers(bytes) }
+                DATA => .Data { id, bytes: move bytes }
+                FINISHED => .Finished {
+                    id, received: e.received
+                    timing: nt.net.Timing { dns: e.dns, connect: e.connect, tls: e.tls, send: e.send, first_byte: e.first_byte, finished: e.finished }
+                }
+                _ => {
+                    let all = std.text.from_utf8_lossy(bytes)
+                    let colon = all.find(": ") ?? all.len()
+                    .Failed { id, reason: all[0..colon].clone(), detail: all[std.num.min(colon + 2, all.len())..].clone() }
+                }
+            })
+        }
+    }
+}
