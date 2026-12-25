@@ -1,0 +1,206 @@
+/// Where scripts spend time and memory, from V8's sampling profilers. V8 answers with a tree of calls
+/// and thousands of samples. This makes a short list of functions of it.
+namespace nt.inspect
+
+/// Of our own inspector sessions, one per group, counted down from here. Drivers count up from 1.
+pub const PROFILE_SESSION: u32 = 0xffff_ffff
+
+/// Between samples. V8's own 1 ms misses most of what a short interaction does.
+priv const CPU_STEP_US: u32 = 200
+/// One allocation is noted in about this many bytes.
+priv const HEAP_STEP: u32 = 16_384
+
+/// Callers further out don't matter for a list of functions, and each makes the answer nest deeper.
+priv const HEAP_DEPTH: u32 = 16
+
+/// `name` is empty for code outside of functions.
+@derive(Eq, Show)
+pub struct Function { pub name: str, pub url: str, pub line: u32 }
+
+pub struct Hot {
+    pub function: Function
+    /// In the function itself, and in what it called that isn't script.
+    pub self_ms: f64
+    /// The part of `self_ms` in the DOM and other built-in functions. V8 can't tell which, since all of
+    /// ours go through one C++ function.
+    pub native_ms: f64
+    /// With all that it called.
+    pub total_ms: f64
+}
+pub struct Allocator { pub function: Function, pub bytes: u64 }
+
+pub struct Profile {
+    pub ms: f64
+    /// The part in which no script ran, nor the garbage collector.
+    pub idle_ms: f64
+    pub collector_ms: f64
+    /// Most time of their own first.
+    pub hot: Vec<Hot>
+    /// Bytes that each allocated, also those freed since. Estimated from samples.
+    pub allocators: Vec<Allocator>
+}
+
+priv fn session_of(h: nt.script.Host) -> u32 { PROFILE_SESSION - h.group }
+
+priv fn send(h: nt.script.Host, id: u32, method: view str, params: view str) needs { nt.script.Js } {
+    nt.script.inspect(h, session_of(h), std.bytes.of_str("{\"id\":$id,\"method\":\"$method\",\"params\":{$params}}"))
+}
+
+/// Starts to sample. All pages that share the runtime are seen.
+pub fn start_profile(h: nt.script.Host) needs { nt.script.Js } {
+    send(h, 1, "Profiler.enable", "")
+    send(h, 2, "Profiler.setSamplingInterval", "\"interval\":$CPU_STEP_US")
+    send(h, 3, "HeapProfiler.startSampling", "\"samplingInterval\":$HEAP_STEP,\"stackDepth\":$HEAP_DEPTH,\"includeObjectsCollectedByMajorGC\":true,\"includeObjectsCollectedByMinorGC\":true")
+    send(h, 4, "Profiler.start", "")
+}
+
+/// None when nothing was started, or V8's answer can't be read.
+pub fn stop_profile(h: nt.script.Host) -> Option<Profile> needs { nt.script.Js } {
+    send(h, 5, "Profiler.stop", "")
+    send(h, 6, "HeapProfiler.stopSampling", "")
+    let answers: Vec<str> = []
+    nt.script.Js.take_inspected(session_of(h), mut answers)
+    nt.script.Js.close_session(session_of(h))
+    let made: Option<Profile> = .None
+    for a in answers {
+        if a.starts_with("{\"id\":5,") { made = read_cpu(a) }
+    }
+    let .Some(p) = move made else { return .None }
+    for a in answers { if a.starts_with("{\"id\":6,") { p.allocators = read_heap(a) } }
+    .Some(p)
+}
+
+/// Forgets a profile that nobody will ask for, because the page closes.
+pub fn drop_profile(h: nt.script.Host) needs { nt.script.Js } { nt.script.Js.close_session(session_of(h)) }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CallFrame { function_name: str, script_id: str, url: str, line_number: i32, column_number: i32 }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CpuNode { id: u32, call_frame: CallFrame, children: Option<Vec<u32>> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CpuProfile { nodes: Vec<CpuNode>, start_time: f64, end_time: f64, samples: Option<Vec<u32>>, time_deltas: Option<Vec<f64>> }
+@derive(std.Json)
+priv struct CpuResult { profile: CpuProfile }
+@derive(std.Json)
+priv struct CpuAnswer { result: CpuResult }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HeapNode { call_frame: CallFrame, self_size: f64, children: Vec<HeapNode> }
+@derive(std.Json)
+priv struct HeapProfile { head: HeapNode }
+@derive(std.Json)
+priv struct HeapResult { profile: HeapProfile }
+@derive(std.Json)
+priv struct HeapAnswer { result: HeapResult }
+
+/// Where a function begins, which names it.
+@derive(Copy, Eq)
+priv struct Key { script: u64, line: i32, column: i32 }
+
+priv fn key_of(f: CallFrame) -> Key {
+    Key { script: std.num.parse_u64(f.script_id) ?? 0, line: f.line_number, column: f.column_number }
+}
+/// The index of `key`, which a new one gets at the end. There are few functions, and a page chooses
+/// where they are, so this is no hash map.
+priv fn index_of(mut keys: Vec<Key>, key: Key) -> u64 {
+    for i in 0..keys.len() { if keys[i] == key { return i } }
+    keys.push(key)
+    keys.len() - 1
+}
+priv fn function_of(f: CallFrame) -> Function {
+    Function { name: f.function_name.clone(), url: f.url.clone(), line: std.num.max(f.line_number + 1, 0).to_u32() }
+}
+/// Built-in functions, the engine's, and V8's own entries such as `(idle)` have no script.
+priv fn is_script(f: CallFrame) -> bool { f.script_id != "0" }
+
+/// V8's nodes in one row each: the script function that a node's time belongs to, and the node above.
+priv struct Row { parent: u64, owner: Option<u64>, self_us: f64, all_us: f64 }
+
+pub fn read_cpu(text: view str) -> Option<Profile> {
+    let got: Result<CpuAnswer, std.json.Bad> = try std.json.decode<CpuAnswer>(text)
+    let .Ok(answer) = move got else { return .None }
+    let p = answer.result.profile
+    if p.nodes.is_empty() { return .None }
+    let out = Profile { ms: (p.end_time - p.start_time) / 1000.0, idle_ms: 0.0, collector_ms: 0.0, hot: [], allocators: [] }
+    let at: std.Map<u32, u64> = std.Map.new()
+    for i in 0..p.nodes.len() { at.insert(p.nodes[i].id, i) }
+    let rows: Vec<Row> = [Row { parent: std.u64.MAX, owner: .None, self_us: 0.0, all_us: 0.0 } for _n in p.nodes]
+    let functions: Vec<Key> = []
+    // A node comes before its children.
+    for i in 0..p.nodes.len() {
+        let f = p.nodes[i].call_frame
+        if is_script(f) {
+            let k = index_of(mut functions, key_of(f))
+            if k == out.hot.len() { out.hot.push(Hot { function: function_of(f), self_ms: 0.0, native_ms: 0.0, total_ms: 0.0 }) }
+            rows[i].owner = .Some(k)
+        } else if rows[i].parent != std.u64.MAX { rows[i].owner = rows[rows[i].parent].owner }
+        if p.nodes[i].children is .Some(all) {
+            for c in all {
+                let k = at.get(c) ?? 0
+                if k > i { rows[k].parent = i }
+            }
+        }
+    }
+    let samples = p.samples ?? []
+    let deltas = p.time_deltas ?? []
+    for i in 0..std.num.min(samples.len(), deltas.len()) {
+        // V8 sorts samples late, so a few steps go back in time.
+        rows[at.get(samples[i]) ?? 0].self_us += deltas[i].max(0.0)
+    }
+    for back in 0..rows.len() {
+        let i = rows.len() - 1 - back
+        let own = rows[i].self_us
+        rows[i].all_us += own
+        let f = p.nodes[i].call_frame
+        match f.function_name {
+            "(idle)" => { out.idle_ms += own / 1000.0 }
+            "(garbage collector)" => { out.collector_ms += own / 1000.0 }
+            _ => ()
+        }
+        if rows[i].owner is .Some(k) {
+            out.hot[k].self_ms += own / 1000.0
+            if is_script(f) {
+                if !is_inside(rows, p.nodes, i, k) { out.hot[k].total_ms += rows[i].all_us / 1000.0 }
+            } else { out.hot[k].native_ms += own / 1000.0 }
+        }
+        if rows[i].parent != std.u64.MAX { rows[rows[i].parent].all_us += rows[i].all_us }
+    }
+    out.hot.sort_by({ a, b => (b.self_ms * 1000.0).to_u64().cmp((a.self_ms * 1000.0).to_u64()) })
+    .Some(out)
+}
+
+/// Whether a function is also further up the stack, so that recursion doesn't count twice.
+priv fn is_inside(rows: [Row], nodes: [CpuNode], i: u64, owner: u64) -> bool {
+    let at = rows[i].parent
+    while at != std.u64.MAX {
+        if rows[at].owner == .Some(owner) && is_script(nodes[at].call_frame) { return true }
+        at = rows[at].parent
+    }
+    false
+}
+
+pub fn read_heap(text: view str) -> Vec<Allocator> {
+    let got: Result<HeapAnswer, std.json.Bad> = try std.json.decode<HeapAnswer>(text)
+    let .Ok(answer) = move got else { return [] }
+    let out: Vec<Allocator> = []
+    let functions: Vec<Key> = []
+    add_heap(answer.result.profile.head, .None, mut functions, mut out)
+    out.retain({ a => a.bytes > 0 })
+    out.sort_by({ a, b => b.bytes.cmp(a.bytes) })
+    out
+}
+
+priv fn add_heap(n: HeapNode, above: Option<u64>, mut functions: Vec<Key>, mut out: Vec<Allocator>) {
+    let owner = above
+    if is_script(n.call_frame) {
+        let k = index_of(mut functions, key_of(n.call_frame))
+        if k == out.len() { out.push(Allocator { function: function_of(n.call_frame), bytes: 0 }) }
+        owner = .Some(k)
+    }
+    if owner is .Some(k) { out[k].bytes += n.self_size.max(0.0).to_u64() }
+    for c in n.children { add_heap(c, owner, mut functions, mut out) }
+}
