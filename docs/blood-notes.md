@@ -58,6 +58,12 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   `--release`.
 - `row.split("|")` gives views of a `const` text: take them with `[p.clone() for p in ...]`, not `.collect()`.
 - `Vec.insert` can fail with `std.NotFound`, unlike `push`. A function that calls a service says `needs { ... }`, and lint reports one that says so in vain.
+- **A constant needs its full name outside its own namespace,** as in `nt.inspect.role.LINK`. There is
+  no way to shorten it, also not in a `match` pattern.
+- **A struct that holds a `view` can't be changed while something read through that view is in use.**
+  Keep what changes in a second struct and pass both, as `Source` and `Tree` in `engine/inspect/ax.blood`.
+- **A loop variable is borrowed.** Text cut from it that has to live longer needs `"${part[a..b]}"`.
+- **Source files can't be symbolic links.**
 - **`priv fn T.f` can be called only in its own file,** even when `T` is `priv` to the namespace, and
   the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
 - **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.

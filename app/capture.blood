@@ -11,21 +11,45 @@ pub enum CaptureError {
 /// Larger pages are cut off here, in device px, with a ledger entry.
 priv const MAX_PAGE_HEIGHT: i32 = 32_767
 
-pub fn capture(a: CaptureArgs, url: str) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { CaptureError } {
+/// Loads the page, runs its scripts, and writes the files. `false` when the page did not get as far as
+/// `a.until` in time: the files then show it as it was.
+pub fn capture(a: CaptureArgs, url: str) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster } fails { CaptureError }
+{
     let started = std.perf.now_ns()
     let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
     let .Ok(sip) = move key else { fail .Load { reason: "no random numbers from the system" } }
-    let dpr = a.dpr.to_f32()
-    let size = nt.base.Size { w: device_px(a.width, dpr), h: device_px(a.height, dpr) }
-    let p = nt.page.Page.new(sip, nt.page.Options { viewport: nt.layout.Viewport { size, dpr }, virtual_time: true })
-    let loaded: Result<(), nt.page.LoadFailed> = try p.load_static(url)
-    if loaded is .Err(e) { fail .Load { reason: e.reason.clone() } }
-    p.update()
+    let size = nt.base.Size { w: nt.base.Lu.from_px(a.width.to_i32()), h: nt.base.Lu.from_px(a.height.to_i32()) }
+    let viewport = nt.layout.Viewport { size, dpr: a.dpr.to_f32() }
+    let page = nt.page.Page.new(sip, nt.page.Options { viewport, virtual_time: true })
+    let s = Scripting.open()
+    defer s.close()
+    provide { nt.v8.V8(s.runtime) } {
+        let host = nt.script.Host.open(move page, s.hosts, s.hosts.reserve())
+        defer host.close(s.hosts)
+        let opened = std.perf.now_ns()
+        let until: nt.script.Until = match a.until { .Load => .Load, .Idle | .Stable => .Idle }
+        let loaded = nt.script.load(host, url, until, a.timeout_ms.to_f64())
+        if !loaded.error.is_empty() { fail .Load { reason: loaded.error.clone() } }
+        let before = [("open", ms(started, opened)), ("run", ms(opened, std.perf.now_ns()))]
+        let drawn: Option<Result<(), CaptureError>> = host.page.with({ mut p => try capture_page(mut p, a, before, started) })
+        (drawn ?? .Err(.Draw { reason: "the page is busy" }))?
+        loaded.reached
+    }
+}
 
-    let width = size.w.round()
-    let height = size.h.round()
+/// Draws the page as it is, and writes the files.
+priv fn capture_page(mut p: nt.page.Page, a: CaptureArgs, before: [(str, f64)], started: u64)
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { CaptureError }
+{
+    p.load_fonts()
+    p.update()
+    let size = p.options.viewport.size
+    let dpr = p.options.viewport.dpr
+    let width = device_px(size.w, dpr)
+    let height = device_px(size.h, dpr)
     if a.full_page {
-        height = std.num.max(height, p.fragments.fragments[0].scrollable.h.round())
+        height = std.num.max(height, device_px(p.fragments.fragments[0].scrollable.h, dpr))
         if height > MAX_PAGE_HEIGHT {
             p.ledger.note(.Paint, .Visual, "capture.page-height", nt.dom.ROOT)
             height = MAX_PAGE_HEIGHT
@@ -34,7 +58,7 @@ pub fn capture(a: CaptureArgs, url: str) needs { std.sys.Fs, std.sys.Random, std
     let stride = width.to_u32() * 4
     let pixels: Vec<u8> = Vec.filled<u8>(stride.to_u64() * height.to_u64(), 0)
     let t0 = std.perf.now_ns()
-    if !nt.paint.raster_page(p.display, width.to_u32(), height.to_u32(), 1.0, mut pixels, stride) {
+    if !nt.paint.raster_page(p.display, width.to_u32(), height.to_u32(), dpr, mut pixels, stride) {
         fail .Draw { reason: "the raster refused the display list" }
     }
     let t1 = std.perf.now_ns()
@@ -48,31 +72,17 @@ pub fn capture(a: CaptureArgs, url: str) needs { std.sys.Fs, std.sys.Random, std
     let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(a.out)
     if made is .Err(_) { fail .Write { path: a.out.clone() } }
     write(a.out, "screenshot.png", png)?
-    let marks = ""
-    for i in 0..p.fragments.fragments.len() {
-        let g = p.fragments.fragments[i]
-        if g.pseudo == .Marker && g.kind == .Box {
-            let r = g.rect
-            let at = g.parent.raw.to_u64()
-            while at != 0 {
-                r.x = r.x.add(p.fragments.fragments[at].rect.x)
-                r.y = r.y.add(p.fragments.fragments[at].rect.y)
-                at = p.fragments.fragments[at].parent.raw.to_u64()
-            }
-            marks = "$marks${g.node.at()} ${r.x.raw} ${r.y.raw} ${r.w.raw} ${r.h.raw}\n"
-        }
-    }
-    write(a.out, "markers.txt", std.bytes.of_str(marks))?
     let s = nt.inspect.snapshot(mut p)
     write(a.out, "geometry.json", s.geometry.into_vec())?
     write(a.out, "styles.json", s.styles.into_vec())?
     let t3 = std.perf.now_ns()
-    let more = [("raster", ms(t0, t1)), ("encode", ms(t1, t2)), ("snapshot", ms(t2, t3)), ("total", ms(started, t3))]
+    let more: Vec<(str, f64)> = [("raster", ms(t0, t1)), ("encode", ms(t1, t2)), ("snapshot", ms(t2, t3)), ("total", ms(started, t3))]
+    for t in before { more.push((t.0.clone(), t.1)) }
     write(a.out, "report.json", report(p, more).into_vec())?
 }
 
 /// Chromium rounds the scaled viewport to whole device px.
-priv fn device_px(css: u32, dpr: f32) -> nt.base.Lu { nt.base.Lu.from_px((css.to_f32() * dpr).round().to_i32()) }
+priv fn device_px(css: nt.base.Lu, dpr: f32) -> i32 { (css.to_f64() * dpr.to_f64()).round().to_i32() }
 
 priv fn ms(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1_000_000.0 }
 
