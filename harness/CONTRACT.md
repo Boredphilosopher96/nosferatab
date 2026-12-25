@@ -14,6 +14,7 @@ BROWSER capture URL --viewport WIDTHxHEIGHT --dpr N --out DIR
 | `screenshot.png` | The viewport at the scroll position the page left it in: `WIDTH*N` x `HEIGHT*N` pixels, 8 bits per channel, sRGB, not interlaced |
 | `geometry.json` | The box of every element |
 | `styles.json` | The computed style of every element |
+| `report.json` | Optional. What the browser knows it got wrong: `{ "exact": false, "gaps": [{ "what": "css.property.quotes", "impact": "visual" }] }` |
 
 A file may be left out while the engine can't produce it. The harness reports that check as `missing`, which fails the case
 unless the run leaves the check out with `--require`. Other files in `DIR` are ignored.
