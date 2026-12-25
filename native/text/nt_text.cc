@@ -78,16 +78,17 @@ hb_bool_t variation(hb_font_t *font, void *data, hb_codepoint_t c, hb_codepoint_
   *glyph = kMissingVariation;
   return true;
 }
-hb_font_funcs_t *funcs() {
-  static hb_font_funcs_t *f = [] {
+hb_font_funcs_t *funcs(bool own_advances) {
+  auto make = [](bool own) {
     hb_font_funcs_t *f = hb_font_funcs_create();
-    hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
+    if (!own) hb_font_funcs_set_glyph_h_advances_func(f, advances, nullptr, nullptr);
     hb_font_funcs_set_glyph_extents_func(f, extents, nullptr, nullptr);
     hb_font_funcs_set_variation_glyph_func(f, variation, nullptr, nullptr);
     hb_font_funcs_make_immutable(f);
     return f;
-  }();
-  return f;
+  };
+  static hb_font_funcs_t *skia = make(false), *font = make(true);
+  return own_advances ? font : skia;
 }
 
 // One face per font, which also caches the shaping plans.
@@ -142,7 +143,14 @@ SizedFont &font_of(uint32_t font, float size) {
   auto made = std::make_unique<SizedFont>();
   made->sized = {font, size, false};
   made->font.reset(hb_font_create_sub_font(base.get()));
-  hb_font_set_funcs(made->font.get(), funcs(), &made->sized, nullptr);
+#ifdef __APPLE__
+  // HarfBuzzSkiaFontFuncs::GetFunctions: CoreText's advances have the tracking of the `trak` table in
+  // them already, and HarfBuzz adds it itself.
+  bool tracked = nt_sk_font_table(font, HB_TAG('t', 'r', 'a', 'k'), nullptr, 0) && !nt_sk_font_table(font, HB_TAG('s', 'b', 'i', 'x'), nullptr, 0);
+#else
+  bool tracked = false;
+#endif
+  hb_font_set_funcs(made->font.get(), funcs(tracked), &made->sized, nullptr);
   return *(cache[key] = std::move(made));
 }
 
