@@ -838,7 +838,8 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
 Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   v8::Isolate *iso = rt->iso;
   Local<v8::ObjectTemplate> t = rt->window < 0 ? v8::ObjectTemplate::New(iso) : template_of(rt, size_t(rt->window))->InstanceTemplate();
-  if (!rt->worlds.empty() && rt->window >= 0) return t;
+  if (rt->has_global && rt->window >= 0) return t;
+  rt->has_global = true;
   bool has_dom_exception = false;
   for (size_t i = 0; i < rt->interfaces.size(); i++) {
     has_dom_exception |= rt->interfaces[i].name == "DOMException";
@@ -846,6 +847,11 @@ Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   }
   if (!has_dom_exception) t->SetLazyDataProperty(literal(iso, "DOMException"), interface_wanted, v8::Integer::New(iso, -1), v8::DontEnum);
   return t;
+}
+Local<v8::Context> new_context(nt_v8_rt *rt) {
+  Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, global_template(rt));
+  if (cx.IsEmpty()) nt_die("no memory for another world");
+  return cx;
 }
 
 }  // namespace
@@ -976,11 +982,17 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
+int32_t nt_v8_prepare(nt_v8_rt *rt) {
+  if (!rt->spare.IsEmpty()) return 0;
+  Enter e(rt);
+  rt->spare.Reset(rt->iso, new_context(rt));
+  return 1;
+}
 uint32_t nt_v8_world_open(nt_v8_rt *rt, const uint8_t *name, size_t len) {
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
-  Local<v8::Context> cx = v8::Context::New(iso, nullptr, global_template(rt));
-  if (cx.IsEmpty()) nt_die("no memory for another world");
+  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
+  rt->spare.Reset();
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
