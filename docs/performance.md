@@ -8,8 +8,28 @@ start, a few loads, and many small updates with a look after each. So the number
 
 ## The goal
 
-**Ten times faster than headless Chromium, in a tenth of its memory, and level with Lightpanda on work
-that needs no rendering.** A benchmark that misses is a bug or is explained in this file.
+**Twice as fast as Lightpanda in half its memory, and ten times faster than headless Chromium in a tenth
+of its memory.** Where both apply, the stricter one is the gate. Speed means latency: every moment an agent
+waits, not only screenshots. Video is part of it. A benchmark that misses is a bug or is explained in this file.
+
+### Where can twice Lightpanda come from?
+
+**What if the browser took no time at all?** We measured that, with a server that answers every command at
+once. A session of seven steps (connect, open, navigate, evaluate, click, read a style, close) takes 7.1 ms with
+Lightpanda and still 2.2 ms with no browser. The shop page, 11 commands and 5 requests, takes 4.0 ms and 1.7 ms.
+So half of Lightpanda's total leaves us 1.4 ms of the session and 0.3 ms of the shop page.
+
+That gives three rules:
+
+1. **Have the page ready before it is asked for.** Opening is 3.2 of Lightpanda's 7.1 ms. A pool of finished blank
+   pages, refilled while idle, makes it a lookup.
+2. **Remove round trips.** Each costs an agent 0.1 ms before anyone works. One native command that opens, waits,
+   acts and answers replaces 11, and there the browser's own time is all that counts. Playwright's CDP can't be
+   shortened, so over CDP we approach the floor and publish it beside our figure.
+3. **Never make a page wait for housekeeping.** Collecting garbage and refilling pools happen while idle.
+
+**Memory comes from sharing V8.** Fifty small scripted pages cost V8 110 MB with an isolate each, 83 MB with
+compressed pointers, and 26 MB when eight pages also share an isolate and garbage is collected after loading.
 
 ### Where can a factor of ten come from?
 
@@ -43,12 +63,12 @@ of them. With many pages open, the Mac figures below give about `(38 + H) / (2.5
 | 10 MB, a mid-sized app | 4x |
 | 40 MB | 1.8x |
 
-**One page with script has a floor.** A process with V8 and one small script takes 5.8 MB, and the first
-system font 1 to 3 MB. Chromium's tenth is 6.7 MB. We expect 10 to 12 MB there, which is 6x and level
-with Lightpanda's 11.6 MB. A page without script never starts V8 and can meet the tenth.
+**One page with script has a floor.** With compressed pointers, a process with V8 and one small page of script
+takes 5.3 MB, and the first system font 1 to 3 MB. Chromium's tenth is 6.7 MB and half of Lightpanda is 5.8 MB. We
+expect 8 to 9 MB, about 8x and 1.4x smaller. A page without script never starts V8 and can meet both.
 
 **Work inside the DOM is already fast in Chromium.** Selecting, walking and building there cost 2 to 7
-times less than in Lightpanda. Chromium is the one to match, and matching is the goal.
+times less than in Lightpanda. Matching Chromium is the goal, and it is already more than twice Lightpanda's speed.
 
 So the tenth is a gate for time from command to picture, and for memory with several pages open. For
 script-heavy pages it covers everything outside V8's heap, and we publish the total beside it.
@@ -63,14 +83,17 @@ summed over all processes.
 |---|---|---|---|
 | Launch to a screenshot on disk, blank page | 230 ms | cannot | 23 ms |
 | The same, page with web font, shadow, rounded corners | 259 ms | cannot | 26 ms |
-| Launch, load a scripted page, print its DOM, exit | 235 ms | 26.7 ms | 23 ms |
-| Load a scripted page in a new context | 74 ms | 3.2 ms | 3.2 ms |
-| Crawl 939 pages, 10 at a time, per page | 3.4 ms | 0.45 ms | 0.45 ms |
+| Launch, load a scripted page, print its DOM, exit | 235 ms | 26.7 ms | 13 ms |
+| Load a scripted page in a new context, 11 commands | 74 ms | 3.2 to 4.0 ms | 2.0 ms. The floor is 1.7 ms |
+| The same as one native command | cannot | cannot | 1 ms |
+| Seven-step session over CDP | 65 ms | 7.1 ms | 3.6 ms. The floor is 2.2 ms |
+| Change to the video frame that shows it | 16.6 ms | cannot | 2.5 ms |
+| Crawl 939 pages, 10 at a time, per page | 3.4 ms | 0.45 ms | 0.23 ms |
 | Change a class and take a screenshot, 1,000 elements | 50 ms | cannot | 5 ms |
-| Change a class and read a box, over CDP | 0.30 ms | 0.11 ms | 0.11 ms |
-| Memory, one scripted page | 67 MB | 11.6 MB | 11.6 MB, see above |
-| Memory, 10 pages | 432 MB | 35 MB | 43 MB, then 35 |
-| Memory, 50 pages | 1,974 MB | 136 MB | 136 MB |
+| Change a class and read a box, over CDP | 0.30 ms | 0.11 ms | as near the floor of about 0.1 ms as we can |
+| Memory, one scripted page | 67 MB | 11.6 MB | 8 MB. Half is 5.8 MB, and V8 alone takes 5.3 |
+| Memory, 10 pages | 432 MB | 35 MB | 17.5 MB, which needs a single worker |
+| Memory, 50 pages | 1,974 MB | 136 MB | 68 MB |
 | Build, walk, select, parse 20,000 rows in the page | 37 ms | 119 ms | 37 ms |
 
 **Lightpanda does draw something now.** Since version 1 it has a layout engine and writes PNG files, but
