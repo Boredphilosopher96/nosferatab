@@ -1,0 +1,606 @@
+/// Evaluates `@media` and `@supports`, and reads `@import` and `@layer`. Conditions are read from the
+/// source each time, which is cheap next to the style pass that needs the answer.
+namespace nt.css
+
+/// The answers of media queries follow Kleene's three-valued logic, so that `not (unknown)` is
+/// still not a match.
+@derive(Copy, Eq, Show)
+pub enum Truth { False, Unknown, True }
+
+priv fn Truth.not(t: Truth) -> Truth { match t { .True => .False, .False => .True, .Unknown => .Unknown } }
+priv fn Truth.both(a: Truth, b: Truth) -> Truth {
+    if a == .False || b == .False { .False } else if a == .True && b == .True { .True } else { .Unknown }
+}
+priv fn Truth.either(a: Truth, b: Truth) -> Truth {
+    if a == .True || b == .True { .True } else if a == .False && b == .False { .False } else { .Unknown }
+}
+priv fn truth(b: bool) -> Truth { if b { .True } else { .False } }
+
+/// What media queries can ask. The defaults are headless Chromium's.
+@derive(Copy, Eq, Show)
+pub struct Media {
+    /// CSS pixels, scrollbars included.
+    pub width: f64
+    pub height: f64
+    pub dppx: f64 = 1.0
+    pub print: bool = false
+    pub dark: bool = false
+    pub reduced_motion: bool = false
+    pub more_contrast: bool = false
+    pub forced_colors: bool = false
+    /// A touch screen instead of a mouse.
+    pub touch: bool = false
+    pub scripting: bool = true
+}
+
+/// Whether a media query list matches. An empty list does. An invalid query in it doesn't.
+pub fn media_matches(text: view str, span: Span, media: Media) -> bool {
+    let c = Cursor.over(text, span)
+    c.skip_space()
+    if c.kind() == .Eof { return true }
+    while true {
+        let any = media_query(mut c, media)
+        c.skip_space()
+        // Anything left before the comma makes the query invalid.
+        let clean = c.kind() == .Comma || c.kind() == .Eof
+        if any is .Some(.True) && clean { return true }
+        while c.kind() != .Comma && c.kind() != .Eof { c.skip_value() }
+        if c.kind() == .Eof { return false }
+        c.step()
+    }
+    false
+}
+
+priv fn media_query(mut c: Cursor, media: Media) -> Option<Truth> {
+    c.skip_space()
+    if c.kind() != .Ident { return condition(mut c, 0, true, .Media(media)) }
+    let negated = is_keyword(c, ["not"])
+    if negated || is_keyword(c, ["only"]) {
+        c.step()
+        c.skip_space()
+        if negated && (c.kind() == .LParen || c.kind() == .Function) {
+            return negate(group(mut c, 0, .Media(media)))
+        }
+    }
+    if c.kind() != .Ident || is_keyword(c, ["and", "or", "not", "only", "layer"]) { return .None }
+    let r = truth(is_keyword(c, ["all"]) || is_keyword(c, if media.print { ["print"] } else { ["screen"] }))
+    c.step()
+    c.skip_space()
+    if is_keyword(c, ["and"]) {
+        c.step()
+        if c.kind() != .Whitespace { return .None }
+        c.skip_space()
+        let .Some(rest) = condition(mut c, 0, false, .Media(media)) else { return .None }
+        r = r.both(rest)
+    }
+    .Some(if negated { r.not() } else { r })
+}
+
+priv fn negate(t: Option<Truth>) -> Option<Truth> { if t is .Some(x) { .Some(x.not()) } else { .None } }
+
+/// Whose condition is being read.
+@derive(Copy)
+priv enum Asked { Media(Media), Supports }
+
+/// Judges what stands in one pair of parentheses, or a function, and moves past it.
+priv fn leaf(mut c: Cursor, ask: Asked) -> Option<Truth> {
+    match ask {
+        .Media(m) => media_feature(mut c, m)
+        .Supports => supports_leaf(mut c)
+    }
+}
+
+/// Reads `not X`, `X and Y ...` or `X or Y ...`. `None` is a
+/// syntax error.
+priv fn condition(mut c: Cursor, depth: u32, with_or: bool, ask: Asked) -> Option<Truth> {
+    if depth > MAX_DEPTH { return .None }
+    c.skip_space()
+    if is_keyword(c, ["not"]) {
+        c.step()
+        if c.kind() != .Whitespace { return .None }
+        c.skip_space()
+        return negate(group(mut c, depth, ask))
+    }
+    let .Some(r) = group(mut c, depth, ask) else { return .None }
+    c.skip_space()
+    let all = is_keyword(c, ["and"])
+    if !all && !(with_or && is_keyword(c, ["or"])) { return .Some(r) }
+    while true {
+        let more = if all { is_keyword(c, ["and"]) } else { is_keyword(c, ["or"]) }
+        if !more { return .Some(r) }
+        c.step()
+        if c.kind() != .Whitespace { return .None }
+        c.skip_space()
+        let .Some(next) = group(mut c, depth, ask) else { return .None }
+        r = if all { r.both(next) } else { r.either(next) }
+        c.skip_space()
+    }
+    .None
+}
+
+priv fn group(mut c: Cursor, depth: u32, ask: Asked) -> Option<Truth> {
+    if c.kind() == .Function { return leaf(mut c, ask) }
+    if c.kind() != .LParen { return .None }
+    let start = c.spot()
+    c.step()
+    c.skip_space()
+    let nested = c.kind() == .LParen || c.kind() == .Function || is_keyword(c, ["not"])
+    if nested {
+        let r = condition(mut c, depth + 1, true, ask)
+        c.skip_space()
+        if r.is_some() && c.at_close() {
+            c.step()
+            return r
+        }
+    }
+    c.go(start)
+    leaf(mut c, ask)
+}
+
+/// A value in a media feature.
+@derive(Copy, Eq)
+priv enum Quantity { Length(f64), Number(f64), Ratio(f64), Resolution(f64) }
+
+/// Judges `(width >= 600px)` and its like. Everything unknown is `Unknown`, never an error.
+priv fn media_feature(mut c: Cursor, media: Media) -> Option<Truth> {
+    let start = c.spot()
+    c.skip_value()
+    let end = c.spot()
+    c.go(start)
+    let r = if c.kind() == .Function { Truth.Unknown } else {
+        c.step()
+        c.skip_space()
+        feature(mut c, media)
+    }
+    if r != .Unknown {
+        c.skip_space()
+        if !c.at_close() { r = .Unknown }
+    }
+    c.go(end)
+    .Some(r)
+}
+
+@derive(Copy, Eq)
+priv enum Relation { Less, LessEqual, Equal, GreaterEqual, Greater }
+
+priv fn relation(mut c: Cursor) -> Option<Relation> {
+    c.skip_space()
+    let r: Relation = if c.is_delim('<') { .Less } else if c.is_delim('>') { .Greater } else if c.is_delim('=') { .Equal } else { return .None }
+    c.step()
+    if r != .Equal && c.is_delim('=') {
+        c.step()
+        r = if r == .Less { .LessEqual } else { .GreaterEqual }
+    }
+    c.skip_space()
+    .Some(r)
+}
+
+priv fn holds_for(a: f64, r: Relation, b: f64) -> Truth {
+    truth(match r { .Less => a < b, .LessEqual => a <= b, .Equal => a == b, .GreaterEqual => a >= b, .Greater => a > b })
+}
+
+priv fn feature(mut c: Cursor, media: Media) -> Truth {
+    if c.kind() != .Ident {
+        // `400px <= width < 900px`
+        let .Some(a) = quantity(mut c, media) else { return .Unknown }
+        let .Some(left) = relation(mut c) else { return .Unknown }
+        if c.kind() != .Ident { return .Unknown }
+        let name = std.text.ascii_lower_str(c.value())
+        c.step()
+        let .Some(have) = measure(name, media, a) else { return .Unknown }
+        let r = holds_for(amount(a), left, have)
+        c.skip_space()
+        if c.at_close() { return r }
+        let .Some(right) = relation(mut c) else { return .Unknown }
+        let rising = left is .Less | .LessEqual
+        if left == .Equal || right == .Equal || rising != (right is .Less | .LessEqual) { return .Unknown }
+        let .Some(b) = quantity(mut c, media) else { return .Unknown }
+        let .Some(again) = measure(name, media, b) else { return .Unknown }
+        return r.both(holds_for(again, right, amount(b)))
+    }
+    let name = std.text.ascii_lower_str(c.value())
+    c.step()
+    c.skip_space()
+    if c.at_close() { return presence(name, media) }
+    if c.kind() != .Colon {
+        let .Some(r) = relation(mut c) else { return .Unknown }
+        let .Some(v) = quantity(mut c, media) else { return .Unknown }
+        let .Some(have) = measure(name, media, v) else { return .Unknown }
+        return holds_for(have, r, amount(v))
+    }
+    c.step()
+    c.skip_space()
+    if c.kind() == .Ident {
+        let word = std.text.ascii_lower_str(c.value())
+        c.step()
+        let .Some(have) = keyword_of(name, media) else { return .Unknown }
+        if !is_known_word(name, word) { return .Unknown }
+        return truth(have == word || name == "prefers-contrast" && word == "custom" && media.forced_colors && !media.more_contrast)
+    }
+    let .Some(v) = quantity(mut c, media) else { return .Unknown }
+    let (base, r) = if name.starts_with("min-") { (name[4..].clone(), Relation.GreaterEqual) } else if name.starts_with("max-") { (name[4..].clone(), Relation.LessEqual) } else if name == "-webkit-min-device-pixel-ratio" { ("-webkit-device-pixel-ratio", Relation.GreaterEqual) } else if name == "-webkit-max-device-pixel-ratio" { ("-webkit-device-pixel-ratio", Relation.LessEqual) } else { (name.clone(), Relation.Equal) }
+    if r != .Equal && !name.starts_with("-") && (base.starts_with("-") || is_exact(base)) { return .Unknown }
+    let .Some(have) = measure(base, media, v) else { return .Unknown }
+    holds_for(have, r, amount(v))
+}
+
+/// Features with a number that take no `min-` or `max-`.
+priv fn is_exact(name: view str) -> bool {
+    name == "grid" || name == "horizontal-viewport-segments" || name == "vertical-viewport-segments"
+}
+
+priv fn amount(q: Quantity) -> f64 { match q { .Length(x) => x, .Number(x) => x, .Ratio(x) => x, .Resolution(x) => x } }
+
+/// The measured value of a range feature, when `like` has the type it is compared with.
+priv fn measure(name: view str, media: Media, like: Quantity) -> Option<f64> {
+    let zero = like == .Number(0.0)
+    if like is .Length(_) || zero {
+        if name == "width" || name == "device-width" { return .Some(media.width) }
+        if name == "height" || name == "device-height" { return .Some(media.height) }
+    }
+    if like is .Ratio(_) | .Number(_) && (name == "aspect-ratio" || name == "device-aspect-ratio") {
+        return .Some(media.width / std.num.max(media.height, 1.0))
+    }
+    if like is .Resolution(_) && name == "resolution" { return .Some(media.dppx) }
+    if like is .Number(_) {
+        if name == "-webkit-device-pixel-ratio" { return .Some(media.dppx) }
+        if name == "color" { return .Some(8.0) }
+        if name == "color-index" || name == "monochrome" || name == "grid" { return .Some(0.0) }
+        if name == "-webkit-transform-3d" || is_exact(name) { return .Some(1.0) }
+    }
+    .None
+}
+
+priv struct Words { name: str, words: [str; 5] }
+
+/// Every keyword that Chromium knows for each feature.
+priv const WORDS: [Words; 20] = [
+    Words { name: "orientation", words: ["portrait", "landscape", "", "", ""] }
+    Words { name: "prefers-color-scheme", words: ["light", "dark", "", "", ""] }
+    Words { name: "prefers-reduced-motion", words: ["no-preference", "reduce", "", "", ""] }
+    Words { name: "prefers-reduced-transparency", words: ["no-preference", "reduce", "", "", ""] }
+    Words { name: "prefers-contrast", words: ["no-preference", "more", "less", "custom", ""] }
+    Words { name: "forced-colors", words: ["none", "active", "", "", ""] }
+    Words { name: "hover", words: ["none", "hover", "", "", ""] }
+    Words { name: "any-hover", words: ["none", "hover", "", "", ""] }
+    Words { name: "pointer", words: ["none", "coarse", "fine", "", ""] }
+    Words { name: "any-pointer", words: ["none", "coarse", "fine", "", ""] }
+    Words { name: "color-gamut", words: ["srgb", "p3", "rec2020", "", ""] }
+    Words { name: "dynamic-range", words: ["standard", "high", "", "", ""] }
+    Words { name: "display-mode", words: ["browser", "standalone", "fullscreen", "minimal-ui", "window-controls-overlay"] }
+    Words { name: "scripting", words: ["none", "initial-only", "enabled", "", ""] }
+    Words { name: "update", words: ["none", "slow", "fast", "", ""] }
+    Words { name: "overflow-block", words: ["none", "scroll", "paged", "", ""] }
+    Words { name: "overflow-inline", words: ["none", "scroll", "", "", ""] }
+    Words { name: "device-posture", words: ["continuous", "folded", "", "", ""] }
+    Words { name: "scan", words: ["interlace", "progressive", "", "", ""] }
+    Words { name: "", words: ["", "", "", "", ""] }
+]
+
+priv fn is_known_word(name: view str, word: view str) -> bool {
+    for w in WORDS {
+        if w.name == name {
+            for x in w.words {
+                if x == word { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn keyword_of(name: view str, media: Media) -> Option<str> {
+    let is_known = false
+    for w in WORDS {
+        if w.name == name { is_known = true }
+    }
+    if !is_known { return .None }
+    .Some(match name {
+        "orientation" => if media.height >= media.width { "portrait" } else { "landscape" }
+        "prefers-color-scheme" => if media.dark { "dark" } else { "light" }
+        "prefers-reduced-motion" => if media.reduced_motion { "reduce" } else { "no-preference" }
+        "prefers-contrast" => if media.more_contrast { "more" } else { "no-preference" }
+        "forced-colors" => if media.forced_colors { "active" } else { "none" }
+        "hover" | "any-hover" => if media.touch { "none" } else { "hover" }
+        "pointer" | "any-pointer" => if media.touch { "coarse" } else { "fine" }
+        "color-gamut" => "srgb"
+        "dynamic-range" => "standard"
+        "display-mode" => "browser"
+        "scripting" => if media.scripting { "enabled" } else { "none" }
+        "update" => if media.print { "none" } else { "fast" }
+        "overflow-block" => if media.print { "paged" } else { "scroll" }
+        "overflow-inline" => if media.print { "none" } else { "scroll" }
+        "device-posture" => "continuous"
+        "scan" => ""
+        _ => "no-preference"
+    })
+}
+
+/// `(hover)`: whether the feature has any value but its empty one.
+priv fn presence(name: view str, media: Media) -> Truth {
+    if keyword_of(name, media) is .Some(w) { return truth(w != "none" && w != "no-preference" && w != "") }
+    for q in [Quantity.Length(0.0), Quantity.Resolution(0.0), Quantity.Number(0.0)] {
+        if measure(name, media, q) is .Some(v) { return truth(v != 0.0) }
+    }
+    .Unknown
+}
+
+priv fn quantity(mut c: Cursor, media: Media) -> Option<Quantity> {
+    let .Some(q) = calc_leaf(mut c, media, 0) else { return .None }
+    let after = c.clone()
+    after.skip_space()
+    if q is .Number(a) && after.is_delim('/') {
+        after.step()
+        after.skip_space()
+        c.go(after.spot())
+        let .Some(.Number(b)) = calc_leaf(mut c, media, 0) else { return .None }
+        if a < 0.0 || b < 0.0 { return .None }
+        return .Some(.Ratio(if b == 0.0 { std.f64.MAX } else { a / b }))
+    }
+    .Some(q)
+}
+
+/// A number, a dimension, or `calc()` over them.
+priv fn calc_leaf(mut c: Cursor, media: Media, depth: u32) -> Option<Quantity> {
+    if depth > MAX_DEPTH { return .None }
+    let k = c.k
+    if k.kind == .Function && text_is(c.t.src, k, "calc") || k.kind == .LParen && depth > 0 {
+        c.step()
+        let r = calc_sum(mut c, media, depth + 1)
+        c.skip_space()
+        if !c.at_close() { return .None }
+        c.step()
+        return r
+    }
+    if k.kind != .Number && k.kind != .Dimension { return .None }
+    let unit = if k.kind == .Dimension { std.text.ascii_lower_str(c.value()) } else { "" }
+    c.step()
+    if k.kind == .Number { return .Some(.Number(k.num)) }
+    if unit == "dppx" || unit == "x" { return .Some(.Resolution(k.num)) }
+    if unit == "dpi" { return .Some(.Resolution(k.num / 96.0)) }
+    // Blink rounds these to 1/100.
+    if unit == "dpcm" { return .Some(.Resolution((k.num * 254.0 / 96.0 + 0.5).floor() / 100.0)) }
+    if unit_px(unit, media) is .Some(px) { .Some(.Length(k.num * px)) } else { .None }
+}
+
+/// Font-relative units use the initial font, 16px and half that for `ex` and `ch`.
+priv fn unit_px(unit: view str, media: Media) -> Option<f64> {
+    let w = media.width / 100.0
+    let h = media.height / 100.0
+    let v: f64 = match unit {
+        "px" => 1.0
+        "em" | "rem" => 16.0
+        "ex" | "ch" | "rex" | "rch" => 8.0
+        "ic" | "ric" => 16.0
+        "in" => 96.0
+        "cm" => 96.0 / 2.54
+        "mm" => 96.0 / 25.4
+        "q" => 96.0 / 101.6
+        "pt" => 96.0 / 72.0
+        "pc" => 16.0
+        "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => w
+        "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => h
+        "vmin" | "svmin" | "lvmin" | "dvmin" => std.num.min(w, h)
+        "vmax" | "svmax" | "lvmax" | "dvmax" => std.num.max(w, h)
+        _ => return .None
+    }
+    .Some(v)
+}
+
+priv fn calc_sum(mut c: Cursor, media: Media, depth: u32) -> Option<Quantity> {
+    c.skip_space()
+    let .Some(r) = calc_product(mut c, media, depth) else { return .None }
+    while true {
+        c.skip_space()
+        let plus = c.is_delim('+')
+        if !plus && !c.is_delim('-') { return .Some(r) }
+        c.step()
+        if c.kind() != .Whitespace { return .None }
+        c.skip_space()
+        let .Some(x) = calc_product(mut c, media, depth) else { return .None }
+        let sign: f64 = if plus { 1.0 } else { -1.0 }
+        r = match (r, x) {
+            (.Length(a), .Length(b)) => .Length(a + sign * b)
+            (.Number(a), .Number(b)) => .Number(a + sign * b)
+            (.Resolution(a), .Resolution(b)) => .Resolution(a + sign * b)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn scaled(q: Quantity, by: f64) -> Quantity {
+    match q { .Length(a) => .Length(a * by), .Number(a) => .Number(a * by), .Ratio(a) => .Ratio(a * by), .Resolution(a) => .Resolution(a * by) }
+}
+
+priv fn calc_product(mut c: Cursor, media: Media, depth: u32) -> Option<Quantity> {
+    let .Some(r) = calc_leaf(mut c, media, depth) else { return .None }
+    while true {
+        let after = c.clone()
+        after.skip_space()
+        let times = after.is_delim('*')
+        if !times && !after.is_delim('/') { return .Some(r) }
+        after.step()
+        after.skip_space()
+        c.go(after.spot())
+        let .Some(x) = calc_leaf(mut c, media, depth) else { return .None }
+        r = match (r, x) {
+            (a, .Number(b)) if times => scaled(a, b)
+            (.Number(a), b) if times => scaled(b, a)
+            (a, .Number(b)) if b != 0.0 => scaled(a, 1.0 / b)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+// @supports
+
+/// Judges a `@supports` condition. `None` is a syntax error, which drops the rule.
+pub fn supports_condition(text: view str, span: Span) -> Option<bool> {
+    let c = Cursor.over(text, span)
+    let r = condition(mut c, 0, true, .Supports)
+    c.skip_space()
+    if c.kind() != .Eof { return .None }
+    if r is .Some(t) { .Some(t == .True) } else { .None }
+}
+
+/// In `@supports` the unknown is simply false, so `not (unknown)` is true.
+priv fn supports_leaf(mut c: Cursor) -> Option<Truth> {
+    let start = c.spot()
+    c.skip_value()
+    let end = c.spot()
+    c.go(start)
+    let ok = false
+    let stop = end.k.start
+    while stop > c.k.end && c.t.src[stop.to_u64() - 1] != ')' { stop -= 1 }
+    if stop > c.k.end { stop -= 1 }
+    let inner = Span { start: c.k.end, end: stop }
+    if c.kind() == .Function {
+        if text_is(c.t.src, c.k, "selector") {
+            let names = nt.base.Atoms.new(std.crypto.SipKey.from_bytes([0; 16]))
+            ok = Query.parse_strict(mut names, c.text, inner)
+        } else if text_is(c.t.src, c.k, "font-format") {
+            c.step()
+            c.skip_space()
+            ok = is_keyword(c, ["woff", "woff2", "truetype", "opentype", "collection"])
+        } else if text_is(c.t.src, c.k, "font-tech") {
+            c.step()
+            c.skip_space()
+            ok = is_keyword(c, ["features-opentype", "features-aat", "variations", "color-colrv0", "color-colrv1", "color-sbix", "color-cbdt", "palettes"])
+        }
+    } else {
+        c.step()
+        c.skip_space()
+        if c.kind() == .Ident {
+            let name = c.value()
+            c.step()
+            c.skip_space()
+            if c.kind() == .Colon {
+                let from = c.k.end
+                let value = trimmed(c.t.src, Span { start: from, end: stop })
+                ok = if name.starts_with("--") { name.len() > 2 } else { !value.is_empty() && declares(c.t.src, name, value) }
+            }
+        }
+    }
+    c.go(end)
+    .Some(truth(ok))
+}
+
+/// Whether the property `name` accepts `value`. Until property values are parsed, a known name is
+/// enough.
+priv fn declares(_src: [u8], name: view str, _value: Span) -> bool { prop_find(name).is_some() }
+
+/// The span without outer white space, comments and `!important`.
+priv fn trimmed(src: [u8], span: Span) -> Span {
+    let t = Tokenizer.over(src, span)
+    let r = Span { start: span.end, end: span.end }
+    let empty = true
+    while true {
+        let k = t.next()
+        if k.kind == .Eof || k.kind == .Delim && k.delim == '!' { return r }
+        if k.kind == .Whitespace { continue }
+        if empty { r.start = k.start }
+        empty = false
+        r.end = k.end
+    }
+    r
+}
+
+/// Whether `text` is one valid selector, as `@supports selector()` asks.
+pub fn Query.parse_strict(mut names: nt.base.Atoms, text: view str, span: Span) -> bool {
+    let b = SelectorBuilder.new(Options {})
+    if b.parse(mut names, text, span, .None) is .Some(l) { l.to - l.from == 1 } else { false }
+}
+
+// @layer and @import
+
+/// The names in a `@layer` rule, such as `base` and `theme.dark`. An anonymous block has none.
+pub fn Sheet.layer_names(s: Sheet, rule: u32) -> Vec<str> {
+    let r = s.rules[rule.to_u64()]
+    if !(r.kind is .LayerBlock | .LayerStatement) { return [] }
+    layer_list(s.text, r.prelude)
+}
+
+priv fn layer_list(text: view str, span: Span) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = Cursor.over(text, span)
+    let name = ""
+    while c.kind() != .Eof {
+        if c.kind() == .Comma { out.push(std.mem.take(mut name)) } else if c.kind() == .Ident { name.push(c.value()) } else if c.is_delim('.') { name.push(".") }
+        c.step()
+    }
+    if !name.is_empty() { out.push(move name) }
+    out
+}
+
+@derive(Eq, Show)
+pub enum ImportLayer { None, Anonymous, Named(str) }
+
+pub struct Import {
+    pub url: str
+    pub layer: ImportLayer
+    /// The condition in `supports()`, or empty.
+    pub supports: Span
+    pub media: Span
+}
+
+/// What an `@import` rule asks for.
+pub fn Sheet.import_of(s: Sheet, rule: u32) -> Option<Import> {
+    let r = s.rules[rule.to_u64()]
+    if r.kind != .Import { return .None }
+    let c = Cursor.over(s.text, r.prelude)
+    let .Some(url) = read_url(mut c) else { return .None }
+    c.skip_space()
+    let layer: ImportLayer = .None
+    if is_keyword(c, ["layer"]) {
+        layer = .Anonymous
+        c.step()
+    } else if c.kind() == .Function && text_is(s.text, c.k, "layer") {
+        let inner = inside(mut c)
+        if is_layer_list(Cursor.over(s.text, inner), false) {
+            let names = layer_list(s.text, inner)
+            layer = .Named(names[0].clone())
+        }
+    }
+    c.skip_space()
+    let supports = Span { start: 0, end: 0 }
+    if c.kind() == .Function && text_is(s.text, c.k, "supports") {
+        supports = inside(mut c)
+        c.skip_space()
+    }
+    .Some(Import { url: move url, layer: move layer, supports, media: Span { start: c.k.start, end: r.prelude.end } })
+}
+
+/// Whether `supports(...)`, if an `@import` has one, holds a condition or a declaration.
+priv fn is_import_valid(from: Cursor) -> bool {
+    let c = from.clone()
+    let .Some(_) = read_url(mut c) else { return false }
+    c.skip_space()
+    if is_keyword(c, ["layer"]) || c.kind() == .Function && text_is(c.t.src, c.k, "layer") { c.skip_value() }
+    c.skip_space()
+    if c.kind() != .Function || !text_is(c.t.src, c.k, "supports") { return true }
+    let span = inside(mut c)
+    if supports_condition(c.text, span).is_some() { return true }
+    let d = Cursor.over(c.text, span)
+    d.skip_space()
+    if d.kind() != .Ident { return false }
+    d.step()
+    d.skip_space()
+    d.kind() == .Colon
+}
+
+/// The text inside the function at the cursor, which moves past it.
+priv fn inside(mut c: Cursor) -> Span {
+    let start = c.k.end
+    c.skip_value()
+    let end = c.k.start
+    while end > start && c.t.src[end.to_u64() - 1] != ')' { end -= 1 }
+    if end > start { end -= 1 }
+    Span { start, end }
+}
+
+/// The name in `@keyframes`, `@property`, `@counter-style` and the like, or empty.
+pub fn Sheet.name_of(s: Sheet, rule: u32) -> str {
+    let c = Cursor.over(s.text, s.rules[rule.to_u64()].prelude)
+    if c.kind() is .Ident | .String | .Function { c.value() } else { "" }
+}

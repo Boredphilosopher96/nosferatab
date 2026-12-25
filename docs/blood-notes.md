@@ -23,6 +23,11 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   formats.
 - **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
   that hold a view are refused with `view_escapes` and would have to copy.
+- **A cursor that holds a view is hard to rewind.** Copying it and assigning the copy back is refused
+  as `LenderKilled`. Save its plain fields instead, as `nt.css.Cursor.spot` and `go` do.
+- **A `mut` parameter can't be passed on inside a loop when the same function also takes a closure
+  of type `(mut T) -> R`:** the checker calls it a read parameter. An enum in place of the closure works.
+- **A failed `assert` cuts long text short.** Print it with `dbg` first and run with `--show-output`.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
 - **`match` and `is` hand out copies of what they bind,** so a payload can't be changed through them.
   Keep the part that changes in a struct field beside the enum, or assign a new variant.
@@ -43,3 +48,8 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   function (`engine/html/tags.blood` fills 996 entries), which reads better than generated literals.
 - **A fresh clone needs `blood pkg fetch` before `blood check`** once `package.lock` lists a package.
   Otherwise `check` refuses with "cannot be verified against repository workspace.blood".
+- **`f32.to_i32` traps when the value doesn't fit,** and pages choose sizes and spacing. Clamp first or
+  use `to_i32_sat`.
+- **Closures that capture can't be stored,** only passed to a call. Use a private function.
+- **Private items are private to their file,** not to the namespace. Leave `priv` off what a sibling
+  file needs.
