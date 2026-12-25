@@ -2,8 +2,8 @@
 namespace nt.layout
 
 /// What inline layout keeps between calls, such as collapsed and shaped text per block.
-pub struct InlineState { priv unused: u32 }
-pub fn InlineState.new() -> InlineState { InlineState { unused: 0 } }
+pub struct InlineState { pub looks: Looks, pub paragraphs: Paragraphs }
+pub fn InlineState.new() -> InlineState { InlineState { looks: Looks.new(), paragraphs: Paragraphs.new() } }
 
 /// Where lines go.
 @derive(Copy, Eq, Show)
@@ -40,21 +40,245 @@ pub struct LinesOut {
     pub cursor: LineCursor
 }
 
+/// `text-align` as an offset from the left of the room. Ports LineOffsetForTextAlign.
+priv fn align_offset(align: nt.style.TextAlign, rtl: bool, space: nt.base.Lu) -> nt.base.Lu {
+    let zero = nt.base.Lu.zero()
+    let right = match align {
+        .Center | .WebkitCenter => {
+            // A line that is too wide spills out at its end.
+            if space.raw > 0 { return nt.base.Lu { raw: space.raw / 2 } }
+            return if rtl { space } else { zero }
+        }
+        .Start | .Justify => rtl
+        .End => !rtl
+        .Left | .WebkitLeft => false
+        .Right | .WebkitRight => true
+    }
+    if right { if rtl { space } else { space.max(zero) } } else { if rtl { space.min(zero) } else { zero } }
+}
+
+/// The alignment of a line, which differs on the last one and before forced breaks.
+priv fn align_of(text: nt.style.TextGroup, last: bool) -> nt.style.TextAlign {
+    if !last { return text.align }
+    match text.align_last {
+        .Auto => if text.align == .Justify { .Start } else { text.align }
+        .Start => .Start
+        .End => .End
+        .Left => .Left
+        .Right => .Right
+        .Center => .Center
+        .Justify => .Justify
+    }
+}
+
+/// `text-indent` of the first line. Text that an anonymous block wraps has none when something comes
+/// before it. Ports InlineNode::CanContainFirstFormattedLine.
+priv fn first_indent(input: Input, container: BoxId, width: nt.base.Lu) -> nt.base.Lu {
+    let row = input.boxes.get(container)
+    if row.has(ANONYMOUS) && input.boxes.get(row.parent).first != container { return nt.base.Lu.zero() }
+    input.styles.resolve(input.styles.text_of(row.style).indent, width) ?? nt.base.Lu.zero()
+}
+
+/// Places a float among lines. It moves along with the elements around it that are `position: relative`.
+pub fn place_line_float(mut w: Work, input: Input, container: BoxId, box: BoxId, space: FloatSpace) -> u8 needs { nt.text.Shaper } {
+    let side = place_float(mut w, input, box, space)
+    let last = w.open.len() - 1
+    let around = input.boxes.get(box).parent
+    while around != container && !around.is_none() {
+        let row = input.boxes.get(around)
+        let by = relative_offset(input, row.style, space.width, space.percent_block, input.styles.text_of(input.boxes.get(container).style).rtl)
+        w.open[last].at = nt.base.Point { x: w.open[last].at.x.add(by.x), y: w.open[last].at.y.add(by.y) }
+        around = row.parent
+    }
+    side
+}
+
 /// Lays out the inline content of `container` from `from` on. Puts lines and floats as children of
-/// the box being built.
-pub fn layout_lines(mut w: Work, _input: Input, container: BoxId, _space: LineSpace, from: LineCursor) -> LinesOut needs { nt.text.Shaper } {
-    w.ledger.note(.Layout, .Visual, "layout.inline", nt.base.NodeId.none())
-    let _ = container
+/// the box being built. Ports InlineLayoutAlgorithm::Layout.
+pub fn layout_lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, from: LineCursor) -> LinesOut needs { nt.text.Shaper } {
+    let s = take_paragraph(mut w, input, container)
+    let out = lines(mut w, input, container, space, from, s)
+    give_paragraph(mut w, container, move s)
+    out
+}
+
+priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, from: LineCursor, s: Prepared) -> LinesOut needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    let style = input.boxes.get(container).style
+    let root = w.inlines.looks.find(input.styles, style)
+    let text = input.styles.text_of(style)
+    // Limited quirks keep the old line heights too.
+    let quirks = input.doc.mode() != .NoQuirks
+    let b = LineBreaker.new(.Content, container, space, root, s.rtl, quirks)
+    let m = LineMaker.new(w.inlines.looks.at(root), space, quirks)
+    let count = s.p.items.len()
+    if from.item.to_u64() < count && from.item > 0 {
+        let next = s.p.items[from.item.to_u64()]
+        let around = if next.kind == .Close { next.box } else { input.boxes.get(next.box).parent }
+        m.reopen(input, w.inlines.looks, container, around)
+        if around != container { b.resume(w.inlines.looks.find(input.styles, input.boxes.get(around).style)) }
+    }
+    let top = space.flow.y
+    let at = from
+    let first: Option<nt.base.Lu> = .None
+    let last: Option<nt.base.Lu> = .None
+    let empty = true
+    let block = BoxId.none()
+    while at.item.to_u64() < count {
+        let next = s.p.items[at.item.to_u64()]
+        if next.kind == .BlockInside {
+            block = next.box
+            at = LineCursor { item: at.item + 1, byte: next.end, line: at.line + 1 }
+            break
+        }
+        let indent = if at.line == 0 { first_indent(input, container, space.width) } else { zero }
+        let start = nt.base.Point { x: space.flow.x, y: top }
+        let room = w.floats.find(start, space.width, s.rtl, nt.base.Size { w: zero, h: zero })
+        let height = Height { over: zero, under: zero }
+        let shown = false
+        m.save()
+        while true {
+            b.begin(w.inlines.looks, at.item, at.byte, room, w.floats.is_last(room), indent)
+            b.next_line(s, mut w, input)
+            shown = b.makes_line()
+            // Floats within the line shrink its room, but which room it gets was decided before them.
+            room = b.opening
+            let narrow = b.has_overflow && room.width().raw < space.width.raw && w.inlines.looks.at(root).wraps()
+            if !narrow || b.opening_is_last {
+                height = m.build(b, s, w, input, !shown)
+                if !shown || b.opening_is_last || height.sum().raw <= room.bottom.sub(room.top).raw { break }
+            }
+            // Too wide or too tall for the room between the floats. Try the next one.
+            b.undo_floats(mut w)
+            m.restore()
+            room = w.floats.after(room, start, space.width, s.rtl)
+        }
+        let hang = b.hang(s, w.inlines.looks)
+        let spare = b.room.width().sub(b.position.sub(hang))
+        let align = align_of(text, b.last_line)
+        if align == .Justify && !m.justify(s, spare) { align = .Start }
+        let mark = w.begin()
+        let end = m.write(s, mut w, input, if s.rtl { zero.sub(hang) } else { zero }, height.over)
+        let bottom = if shown { b.room.top.add(height.sum()) } else { top }
+        if shown || w.begin() > mark {
+            let content = zero.max(if s.rtl { end } else { end.sub(hang) })
+            let offset = if align == .Justify && spare.raw > 0 { zero } else { align_offset(align, s.rtl, spare) }
+            if !s.rtl { offset = offset.add(indent) }
+            let place = nt.base.Point {
+                x: space.inside.x.add(b.room.left.sub(space.flow.x)).add(offset)
+                y: space.inside.y.add((if shown { b.room.top } else { top }).sub(space.flow.y))
+            }
+            let line = Item.new(.Line, BoxId.none(), nt.base.Size { w: content, h: height.sum() })
+            if shown {
+                line.first_baseline = .Some(height.over)
+                line.last_baseline = .Some(height.over)
+                let baseline = place.y.sub(space.inside.y).add(height.over)
+                if first.is_none() { first = .Some(baseline) }
+                last = .Some(baseline)
+            }
+            let result = w.finish(mark, line)
+            w.put(result, place)
+        }
+        if shown { empty = false }
+        top = bottom
+        // Floats that did not fit beside the text go below it.
+        for i in 0..b.pieces.len() {
+            let piece = b.pieces[i]
+            let item = s.p.items[piece.item.to_u64()]
+            if item.kind == .Float && !piece.placed && piece.item >= b.leading {
+                let side = place_line_float(mut w, input, container, item.box, b.float_space(bottom))
+                b.placed_floats = b.placed_floats | side
+            }
+        }
+        if b.pieces.len() > 0 {
+            let item = s.p.items[b.pieces[b.pieces.len() - 1].item.to_u64()]
+            if item.kind == .NewLine && input.boxes.get(item.box).kind == .Break {
+                top = top.max(w.floats.clearance(clear_of(input, style, input.boxes.get(item.box).style)))
+            }
+        }
+        if b.item == at.item && b.byte == at.byte {
+            // Every line takes something in. If one ever does not, skip an item rather than hang.
+            w.ledger.note(.Layout, .Visual, "layout.inline.stuck", nt.base.NodeId.none())
+            b.item += 1
+            b.byte = next.end
+        }
+        at = LineCursor { item: b.item, byte: b.byte, line: at.line + (if shown { 1 } else { 0 }) }
+    }
     LinesOut {
-        height: nt.base.Lu.zero(), first_baseline: .None, last_baseline: .None, is_empty: true, floats: 0
-        block: BoxId.none(), cursor: from
+        height: top.sub(space.flow.y), first_baseline: first, last_baseline: last, is_empty: empty
+        floats: b.placed_floats, block, cursor: at
     }
 }
 
 /// Content widths of the inline content of `container`, without its own padding and border.
 /// `floats` are the widths of floats just before it that share its first line, left and right.
-pub fn inline_min_max(mut w: Work, _input: Input, container: BoxId, floats: (nt.base.Lu, nt.base.Lu)) -> MinMax needs { nt.text.Shaper } {
-    let _ = w.begin()
-    let _ = container
-    MinMax { min: nt.base.Lu.zero(), max: floats.0.add(floats.1) }
+/// Ports InlineNode::ComputeMinMaxSizes.
+pub fn inline_min_max(mut w: Work, input: Input, container: BoxId, floats: (nt.base.Lu, nt.base.Lu)) -> MinMax needs { nt.text.Shaper } {
+    let s = take_paragraph(mut w, input, container)
+    let min = widest(mut w, input, container, .Min, nt.base.Lu.zero(), s)
+    let max = widest(mut w, input, container, .Max, floats.0.add(floats.1), s)
+    give_paragraph(mut w, container, move s)
+    MinMax { min, max: max.max(min) }
+}
+
+/// The widest line when lines break everywhere or nowhere.
+priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, floats: nt.base.Lu, s: Prepared) -> nt.base.Lu needs { nt.text.Shaper } {
+    let zero = nt.base.Lu.zero()
+    let style = input.boxes.get(container).style
+    let root = w.inlines.looks.find(input.styles, style)
+    let space = LineSpace {
+        width: zero, flow: nt.base.Point { x: zero, y: zero }, inside: nt.base.Point { x: zero, y: zero }, percent_block: .None
+    }
+    let b = LineBreaker.new(mode, container, space, root, s.rtl, input.doc.mode() != .NoQuirks)
+    // One less than the largest length, so that the epsilon does not overflow.
+    let right = if mode == .Max { nt.base.Lu { raw: FAR.raw - 1 } } else { zero }
+    let room = Opening { left: zero, top: zero, right, bottom: FAR, is_closed: false }
+    let best = zero
+    let beside = floats
+    let item: u32 = 0
+    let byte: u32 = 0
+    let count = s.p.items.len()
+    // Percentages count as zero here.
+    let indent = first_indent(input, container, zero)
+    while item.to_u64() < count {
+        let next = s.p.items[item.to_u64()]
+        if next.kind == .BlockInside {
+            best = best.max(outer_width(mut w, input, next.box, mode))
+            item += 1
+            byte = next.end
+            indent = zero
+            continue
+        }
+        b.begin(w.inlines.looks, item, byte, room, true, indent)
+        b.next_line(s, mut w, input)
+        for i in 0..b.pieces.len() {
+            let piece = s.p.items[b.pieces[i].item.to_u64()]
+            if piece.kind != .Float { continue }
+            let width = outer_width(mut w, input, piece.box, mode)
+            if mode == .Min { best = best.max(width) } else {
+                if input.styles.box_of(input.boxes.get(piece.box).style).clear != .None {
+                    best = best.max(beside)
+                    beside = zero
+                }
+                beside = beside.add(zero.max(width))
+            }
+        }
+        best = best.max(b.position.sub(b.hang(s, w.inlines.looks)).add(beside))
+        beside = zero
+        indent = zero
+        if b.item == item && b.byte == byte {
+            b.item += 1
+            b.byte = next.end
+        }
+        item = b.item
+        byte = b.byte
+    }
+    best.max(beside)
+}
+
+/// Content width of a box with its margins.
+priv fn outer_width(mut w: Work, input: Input, box: BoxId, mode: BreakMode) -> nt.base.Lu needs { nt.text.Shaper } {
+    let sizes = min_max_of(mut w, input, box, .None)
+    let margin = margins_of(input, input.boxes.get(box).style, nt.base.Lu.zero())
+    (if mode == .Min { sizes.min } else { sizes.max }).add(margin.left).add(margin.right)
 }
