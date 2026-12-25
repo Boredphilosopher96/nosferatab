@@ -1,0 +1,275 @@
+/// The event loop: which task runs next, animation frames, and waiting. Also the functions of the
+/// window that feed it. One queue serves all sources, in the order in which work became ready.
+namespace nt.script
+
+/// A task waiting for its turn.
+pub enum Job {
+    Timer { tick: Tick }
+    /// From `nt.page.Page.later`.
+    Page { task: nt.page.Task }
+    /// A loaded `async` or in-order script.
+    Script { script: ReadyScript }
+    /// `load` or `error` at a script element.
+    Fire { target: Target, name: nt.base.Atom }
+    Rejection { uncaught: Uncaught }
+}
+
+/// Adds a task behind the others.
+pub fn queue(h: Host, move job: Job) {
+    let slot = Option.Some(move job)
+    let _ = h.realm() { mut r =>
+        if std.mem.replace(mut slot, .None) is .Some(j) { r.jobs.push_back(j) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    Ran
+    /// Nothing is ready. `until` is the page time at which something will be, if anything waits.
+    Wait { until: Option<u64> }
+}
+
+/// Runs one task, one animation frame or one step of loading.
+pub fn turn(h: Host) -> Turn needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock } {
+    let clock = std.sys.Clock.now()
+    let later = h.page.with({ mut p => std.mem.take(mut p.later) }) ?? []
+    let frame = h.realm() { mut r =>
+        let now = r.time.read(clock)
+        for t in move std.mem.take(mut later) { r.jobs.push_back(.Page { task: t }) }
+        let due: Vec<Tick> = []
+        r.timers.take_due(now, mut due)
+        for tick in due { r.jobs.push_back(.Timer { tick }) }
+        r.frames.is_wanted() && next_frame(r) <= now
+    }
+    // A page that never runs out of tasks must still draw.
+    if frame == .Some(true) {
+        run_frame(h)
+        return .Ran
+    }
+    let job = h.realm({ mut r => r.jobs.pop_front() })
+    if job is .Some(.Some(j)) {
+        run_job(h, j)
+        return .Ran
+    }
+    if advance_load(h) { return .Ran }
+    if h.page.with({ mut p => p.pump() }) == .Some(true) { return .Ran }
+    let until = h.realm() { mut r =>
+        let at = r.timers.next_due()
+        if r.frames.is_wanted() {
+            let f = next_frame(r)
+            at = .Some(std.num.min(at ?? f, f))
+        }
+        at
+    }
+    .Wait { until: until ?? .None }
+}
+
+priv fn next_frame(r: Realm) -> u64 { frame_after(r.last_frame, r.time.now) }
+
+/// Runs turns until page time `limit`, or until nothing is left to wait for, or `done` says so.
+/// Virtual time jumps over the waits. Answers whether `done` did.
+pub fn run_until(h: Host, limit: u64, done: Host -> bool) -> bool needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock } {
+    while true {
+        if done(h) { return true }
+        let .Wait { until } = turn(h) else {
+            // Tasks can keep each other going for ever in real time.
+            let over = h.realm({ mut r => !r.time.stepped && r.time.now >= limit })
+            if over == .Some(true) { return done(h) }
+            continue
+        }
+        let now = h.realm({ mut r => r.time.now }) ?? limit
+        let target = std.num.min(until ?? limit, limit)
+        let stepped = h.realm() { mut r =>
+            r.time.jump(target)
+            r.time.stepped
+        }
+        if until.is_none() || now >= limit { return done(h) }
+        if stepped != .Some(true) && target > now {
+            std.sys.Clock.sleep(std.time.Duration { ns: (target - now).to_i64() })
+        }
+    }
+    false
+}
+
+priv fn run_job(h: Host, move job: Job) needs { Js, nt.text.Shaper } {
+    match move job {
+        .Timer { tick } => run_timer(h, tick)
+        .Page { task } => run_page_task(h, task)
+        .Script { script } => execute(h, script)
+        .Fire { target, name } => { let _ = fire(h, target, EVENT, name, Init {}) }
+        .Rejection { uncaught } => run_rejection(h, uncaught)
+    }
+}
+
+priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shaper } {
+    match move task {
+        .RunScript { node } => run_inserted(h, node)
+        .Dispatch { target, name, bubbles, cancelable } => {
+            let _ = fire(h, .Node { node: target }, EVENT, name, Init { bubbles, cancelable })
+        }
+        .Loaded { id, bytes, ok, .. } => script_loaded(h, id, if ok { .Some(bytes) } else { .None })
+    }
+}
+
+priv fn window_of(h: Host, world: World) -> Value needs { Js } { wrap_target(h, world, .Window) }
+
+priv fn run_timer(h: Host, tick: Tick) needs { Js } {
+    let shot = h.realm({ mut r => r.timers.fire(r.time.now, tick) })
+    let .Some(.Some(s)) = move shot else { return }
+    let world = s.action.world
+    let result: Option<Value> = .None
+    if s.action.source is .Some(text) {
+        result = run_script(h, world, text, "", 1)
+    } else {
+        let this = window_of(h, world)
+        result = invoke(h, world, s.action.function, this, s.action.args)
+        Js.drop_value(this)
+    }
+    if result is .Some(v) { Js.drop_value(v) }
+    let _ = h.realm({ mut r => r.timers.finish() })
+    if s.last { drop_action(s.action) }
+}
+
+priv fn drop_action(a: Action) needs { Js } {
+    if a.source.is_none() { Js.drop_value(a.function) }
+    for v in a.args { Js.drop_value(v) }
+}
+
+/// Every callback of a frame gets the same time.
+priv fn run_frame(h: Host) needs { Js } {
+    let time = h.realm() { mut r =>
+        r.last_frame = r.time.now / FRAME * FRAME
+        r.frames.begin()
+        r.now_ms()
+    }
+    while true {
+        let next = h.realm({ mut r => r.frames.next() })
+        let .Some(.Some(c)) = next else { return }
+        let stamp = Js.number(time ?? 0.0)
+        let this = Js.undefined()
+        if invoke(h, c.world, c.function, this, [stamp]) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(this)
+        Js.drop_value(stamp)
+        Js.drop_value(c.function)
+    }
+}
+
+/// `unhandledrejection`, which hides the rejection from agents when it is canceled, and
+/// `rejectionhandled`.
+priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
+    let first = u.kind == .Rejected
+    let name = h.page.with({ mut p => p.names.intern(if first { "unhandledrejection" } else { "rejectionhandled" }) })
+    let about = h.realm() { mut r =>
+        let id = r.events.create(PROMISE_REJECTION_EVENT, name ?? nt.base.Atom.none(), Init { cancelable: first }, r.now_ms())
+        r.events.set_trusted(id, true)
+        (id, if r.worlds.is_empty() { World { raw: 0 } } else { r.worlds[0].world })
+    }
+    if about is .Some(a) {
+        let (id, world) = a
+        let wrapper = wrap_event(h, world, id)
+        let promise = Js.keep_on(wrapper, u.promise)
+        let reason = Js.keep_on(wrapper, u.exception.value)
+        set_event_field(h, id, field_key(PROMISE_REJECTION_EVENT, "promise"), .Held { value: promise })
+        set_event_field(h, id, field_key(PROMISE_REJECTION_EVENT, "reason"), .Held { value: reason })
+        let canceled = dispatch(h, id, .Window)
+        Js.drop_value(wrapper)
+        if first && !canceled { keep_problem(h, u.exception) }
+    }
+    Js.drop_value(u.promise)
+    Js.drop_value(u.exception.value)
+}
+
+/// What a binding does after it changed the document, with the page put back and before its call
+/// returns: runs scripts it inserted, notices handler attributes, and queues mutation records.
+/// Call it once per binding call, so that one call gives one set of records.
+pub fn settle(c: Call) needs { Js, nt.text.Shaper } {
+    let work = c.host.page.with() { mut p =>
+        p.settle()
+        std.mem.take(mut p.now)
+    }
+    if work is .Some(tasks) { for t in move tasks { run_page_task(c.host, t) } }
+}
+
+// The window's functions
+
+const SET_TIMEOUT: u32 = 0x4800
+const SET_INTERVAL: u32 = 0x4801
+const CLEAR_TIMER: u32 = 0x4802
+const REQUEST_FRAME: u32 = 0x4803
+const CANCEL_FRAME: u32 = 0x4804
+const QUEUE_MICROTASK: u32 = 0x4805
+const GET_PERFORMANCE: u32 = 0x4806
+const PERFORMANCE_NOW: u32 = 0x4807
+const PERFORMANCE_ORIGIN: u32 = 0x4808
+
+pub fn loop_members() -> Vec<Member> {
+    [
+        method("setTimeout", SET_TIMEOUT, "o|lo*"), method("setInterval", SET_INTERVAL, "o|lo*")
+        method("clearTimeout", CLEAR_TIMER, "|l"), method("clearInterval", CLEAR_TIMER, "|l")
+        method("requestAnimationFrame", REQUEST_FRAME, "f"), method("cancelAnimationFrame", CANCEL_FRAME, "l")
+        method("queueMicrotask", QUEUE_MICROTASK, "f"), getter("performance", GET_PERFORMANCE)
+    ]
+}
+
+pub fn performance_members() -> Vec<Member> {
+    [method("now", PERFORMANCE_NOW, ""), getter("timeOrigin", PERFORMANCE_ORIGIN)]
+}
+
+/// Answers every operation from [[EVENT_OPS]] up.
+pub fn loop_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    if is_event_op(c.op) { return event_call(c, args, text) }
+    let h = c.host
+    match c.op {
+        SET_TIMEOUT => set_timer(c, false, args, text)
+        SET_INTERVAL => set_timer(c, true, args, text)
+        CLEAR_TIMER => {
+            let id = arg(args, 0).number.to_i64()
+            if id > 0 {
+                let gone = h.realm({ mut r => r.timers.remove(id.to_u32()) })
+                if gone is .Some(.Some(a)) { drop_action(a) }
+            }
+            Js.ret_undefined()
+        }
+        REQUEST_FRAME => {
+            let function = Js.keep(Value { raw: arg(args, 0).handle })
+            let id = h.realm({ mut r => r.frames.request(Callback { world: c.world, function }) })
+            Js.ret_number((id ?? 0).to_f64())
+        }
+        CANCEL_FRAME => {
+            let gone = h.realm({ mut r => r.frames.cancel(arg(args, 0).number.to_i64().to_u32()) })
+            if gone is .Some(.Some(f)) { Js.drop_value(f.function) }
+            Js.ret_undefined()
+        }
+        QUEUE_MICROTASK => {
+            Js.enqueue(c.world, Value { raw: arg(args, 0).handle })
+            Js.ret_undefined()
+        }
+        GET_PERFORMANCE => ret_owned(Js.object(c.world, ObjectRef { interface: PERFORMANCE, id: 0 }))
+        PERFORMANCE_NOW => Js.ret_number(h.realm({ mut r => r.now_ms() }) ?? 0.0)
+        PERFORMANCE_ORIGIN => Js.ret_number(h.realm({ mut r => r.started_ms }) ?? 0.0)
+        _ => Js.ret_undefined()
+    }
+}
+
+priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { Js } {
+    let first = arg(args, 0)
+    let action = Action { world: c.world, function: Value { raw: 0 }, args: [], source: .None }
+    if is_a(first, .Function) {
+        action.function = Js.keep(Value { raw: first.handle })
+        for i in 2..args.len() { action.args.push(own_arg(args[i], text)) }
+    } else {
+        let source = text_of(first, text)
+        // Blink sets no timer for an empty string.
+        if source.is_empty() { return Js.ret_number(0.0) }
+        action.source = .Some(source)
+    }
+    let delay = to_long(arg(args, 1).number)
+    let slot = Option.Some(move action)
+    let id = c.host.realm() { mut r =>
+        let .Some(a) = std.mem.replace(mut slot, .None) else { return 0u32 }
+        let added = r.timers.add(r.time.now, delay, repeats, a)
+        if added.ready is .Some(tick) { r.jobs.push_back(.Timer { tick }) }
+        added.id
+    }
+    Js.ret_number((id ?? 0).to_f64())
+}

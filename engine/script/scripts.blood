@@ -1,0 +1,473 @@
+/// Script elements: whether each runs, when, and in which order with parsing, `DOMContentLoaded` and
+/// `load`. Follows Blink's core/script/script_loader.cc, script_runner.cc and
+/// html_parser_script_runner.cc.
+namespace nt.script
+
+@derive(Copy, Eq, Show)
+pub enum ScriptKind { Classic, Module, ImportMap, Other }
+
+/// Blink's ScriptSchedulingType.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// At once, inside whatever inserted it.
+    Now
+    /// The parser waits for it.
+    Blocking
+    /// After parsing, in document order.
+    Defer
+    /// When loaded, but after those inserted before it.
+    InOrder
+    /// When loaded.
+    Async
+}
+
+/// A script whose source is here.
+pub struct ReadyScript {
+    pub node: nt.base.NodeRef
+    /// `None` when it failed to load.
+    pub source: Option<str>
+    pub url: str
+    pub line: u32
+    /// External scripts fire `load` or `error`.
+    pub external: bool
+}
+
+priv struct Waiting { id: nt.net.RequestId, order: Order, script: ReadyScript, loaded: bool }
+
+@derive(Copy, Eq, Show)
+pub enum LoadPhase { Idle, Parsing, Deferred, Resources, Done }
+
+/// Where the page's load has got to.
+pub struct Loader {
+    priv phase: LoadPhase
+    /// Scripts that have started, or are known never to.
+    priv started: Map<nt.base.NodeRef, bool>
+    /// The script that the parser waits for.
+    priv blocking: Option<Waiting>
+    /// Deferred, in-order and async scripts that have not run, in document order.
+    priv waiting: Vec<Waiting>
+    /// Scripts whose `async` property a page set to false.
+    priv ordered: Map<nt.base.NodeRef, bool>
+    /// `document.currentScript`.
+    pub current: Option<nt.base.NodeRef>
+}
+
+pub fn Loader.new() -> Loader {
+    Loader { phase: .Idle, started: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None }
+}
+
+/// https://mimesniff.spec.whatwg.org/#javascript-mime-type
+priv const SCRIPT_TYPES: [str; 16] = [
+    "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript"
+    "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2"
+    "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript"
+    "text/x-ecmascript", "text/x-javascript"
+]
+
+pub fn script_kind(type_attr: Option<str>, language: Option<str>) -> ScriptKind {
+    let name = ""
+    match type_attr {
+        .Some(t) => {
+            if t.is_empty() { return .Classic }
+            name = std.text.ascii_lower_str(t.trim())
+        }
+        .None => {
+            let l = language ?? ""
+            if l.is_empty() { return .Classic }
+            name = std.text.ascii_lower_str("text/$l")
+        }
+    }
+    if is_in(SCRIPT_TYPES, name) { return .Classic }
+    if type_attr.is_none() { return .Other }
+    match type_attr ?? "" {
+        t if t.eq_ignore_ascii_case("module") => .Module
+        t if t.eq_ignore_ascii_case("importmap") => .ImportMap
+        _ => .Other
+    }
+}
+
+/// When a script runs, by ScriptLoader::GetScriptSchedulingTypePerSpec.
+pub fn script_order(external: bool, by_parser: bool, is_async: bool, defer: bool) -> Order {
+    if !external { return .Now }
+    if is_async { return .Async }
+    if !by_parser { return .InOrder }
+    if defer { .Defer } else { .Blocking }
+}
+
+priv enum Prepared {
+    /// It doesn't run, now or ever, or not until it changes.
+    Nothing
+    /// It has a source that can't be loaded.
+    Bad
+    Inline { script: ReadyScript }
+    External { waiting: Waiting }
+}
+
+/// ScriptLoader::PrepareScript.
+priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_parser: bool) -> Prepared {
+    if l.started.contains(node) { return .Nothing }
+    let .Some(n) = p.doc.resolve(node) else { return .Nothing }
+    let info = p.doc.node(n)
+    if info.name != nt.base.names.SCRIPT || info.flags & nt.dom.CONNECTED == 0 { return .Nothing }
+    let text = ""
+    let at = info.first
+    while !at.is_none() {
+        if p.doc.kind(at) == .Text { text.push(p.doc.text(at)) }
+        at = p.doc.node(at).next
+    }
+    let src = attribute(p, n, nt.base.names.SRC)
+    if src.is_none() && text.is_empty() { return .Nothing }
+    let kind = script_kind(attribute(p, n, nt.base.names.TYPE), attribute(p, n, nt.base.names.LANGUAGE))
+    if kind == .Other { return .Nothing }
+    l.started.insert(node, true)
+    if kind == .Classic && p.doc.attr(n, nt.base.names.NOMODULE).is_some() { return .Nothing }
+    if kind != .Classic {
+        let gap = if kind == .Module { "js.module-script" } else { "js.import-map" }
+        p.ledger.note(.Script, .Behavior, gap, n)
+        return .Nothing
+    }
+    let page_url = p.url.href()
+    let .Some(source) = src else {
+        return .Inline { script: ReadyScript { node, source: .Some(text), url: page_url, line: 1, external: false } }
+    }
+    let trimmed = source.trim()
+    if trimmed.is_empty() { return .Bad }
+    let .Some(url) = nt.net.Url.parse(trimmed, .Some(p.base_url.clone())) else { return .Bad }
+    // A script that JavaScript made is async until a page says otherwise.
+    let is_async = p.doc.attr(n, nt.base.names.ASYNC).is_some() || (!by_parser && !l.ordered.contains(node))
+    let order = script_order(true, by_parser, is_async, p.doc.attr(n, nt.base.names.DEFER).is_some())
+    let href = url.href()
+    let id = p.request(href, .Script, node)
+    .External {
+        waiting: Waiting { id, order, loaded: false, script: ReadyScript { node, source: .None, url: href, line: 1, external: true } }
+    }
+}
+
+priv fn attribute(p: nt.page.Page, n: nt.base.NodeId, name: nt.base.Atom) -> Option<str> {
+    match p.doc.attr(n, name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+/// `script.async`, which is true for elements that JavaScript made, with or without the attribute.
+/// The DOM bindings also set or remove the attribute.
+pub fn set_script_async(h: Host, node: nt.base.NodeRef, on: bool) {
+    if !on { let _ = h.realm({ mut r => r.loader.ordered.insert(node, true) }) }
+}
+
+priv fn prepare_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Prepared {
+    let got = h.page.with({ mut p => h.realm({ mut r => prepare(mut p, mut r.loader, node, by_parser) }) })
+    match move got {
+        .Some(.Some(x)) => x
+        _ => .Nothing
+    }
+}
+
+priv fn main_world(h: Host) -> World {
+    h.realm({ mut r => if r.worlds.is_empty() { World { raw: 0 } } else { r.worlds[0].world } }) ?? World { raw: 0 }
+}
+
+/// Runs a script whose source is here, then fires its `load` or `error`.
+priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
+    let target = Target.Node { node: s.node }
+    if s.source is .Some(text) {
+        let outer = h.realm({ mut r => std.mem.replace(mut r.loader.current, .Some(s.node)) })
+        if run_script(h, main_world(h), text, s.url, s.line) is .Some(v) { Js.drop_value(v) }
+        let _ = h.realm({ mut r => r.loader.current = outer ?? .None })
+        if s.external { let _ = fire(h, target, EVENT, nt.base.names.LOAD, Init {}) }
+    } else {
+        let _ = fire(h, target, EVENT, nt.base.names.ERROR, Init {})
+    }
+}
+
+priv fn wait_for(h: Host, move w: Waiting) {
+    let slot = Option.Some(move w)
+    let _ = h.realm() { mut r =>
+        if std.mem.replace(mut slot, .None) is .Some(x) { r.loader.waiting.push(x) }
+    }
+}
+
+/// A script element that JavaScript connected or completed.
+pub fn run_inserted(h: Host, node: nt.base.NodeRef) needs { Js } {
+    match prepare_script(h, node, false) {
+        .Nothing => {}
+        .Bad => queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR })
+        .Inline { script } => execute(h, script)
+        .External { waiting } => wait_for(h, waiting)
+    }
+}
+
+/// The answer to a request, if it was for a script.
+priv fn script_loaded(h: Host, id: nt.net.RequestId, bytes: Option<Vec<u8>>) {
+    let text: Option<str> = .None
+    if bytes is .Some(b) {
+        let all = b.view_of()
+        let from: u64 = if all.len() >= 3 && all[0] == 0xef && all[1] == 0xbb && all[2] == 0xbf { 3 } else { 0 }
+        text = .Some(std.text.from_utf8_lossy(all[from..]))
+    }
+    let _ = h.realm() { mut r =>
+        if r.loader.blocking is .Some(b) && b.id == id {
+            if std.mem.replace(mut r.loader.blocking, .None) is .Some(w) {
+                w.loaded = true
+                w.script.source = std.mem.replace(mut text, .None)
+                r.loader.blocking = .Some(w)
+            }
+        }
+        for w in mut r.loader.waiting {
+            if w.id == id {
+                w.loaded = true
+                w.script.source = std.mem.replace(mut text, .None)
+            }
+        }
+        // Async scripts run as they arrive, in-order ones only behind those before them.
+        let kept: Vec<Waiting> = []
+        let held = false
+        for w in move std.mem.take(mut r.loader.waiting) {
+            let ready = w.loaded && (w.order == .Async || (w.order == .InOrder && !held))
+            if ready {
+                let Waiting { script, .. } = move w
+                r.jobs.push_back(.Script { script })
+                continue
+            }
+            if w.order == .InOrder { held = true }
+            kept.push(w)
+        }
+        r.loader.waiting = move kept
+    }
+}
+
+priv fn set_ready(h: Host, ready: nt.page.Ready) needs { Js } {
+    let document = h.page.with() { mut p =>
+        p.ready = ready
+        p.doc.handle(nt.dom.ROOT)
+    }
+    if document is .Some(node) { let _ = fire(h, .Node { node }, EVENT, nt.base.names.READYSTATECHANGE, Init {}) }
+}
+
+/// Takes the load one step further when no task is ready. False when it waits for something.
+priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
+    match h.realm({ mut r => r.loader.phase }) ?? LoadPhase.Idle {
+        .Idle | .Done => false
+        .Parsing => advance_parser(h)
+        .Deferred => advance_deferred(h)
+        .Resources => {
+            let open = h.page.with({ mut p => p.loads_pending() }) ?? 0
+            let waiting = h.realm({ mut r => r.loader.waiting.len() }) ?? 0
+            if open > 0 || waiting > 0 { return false }
+            let _ = h.realm({ mut r => r.loader.phase = .Done })
+            set_ready(h, .Complete)
+            let _ = fire(h, .Window, EVENT, nt.base.names.LOAD, Init {})
+            let _ = fire(h, .Window, PAGE_TRANSITION_EVENT, nt.base.names.PAGESHOW, Init {})
+            true
+        }
+    }
+}
+
+priv fn sheets_pending(h: Host) -> bool { h.page.with({ mut p => p.sheets_pending() }) ?? false }
+
+priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
+    let state = h.realm() { mut r =>
+        match r.loader.blocking {
+            .Some(b) => if b.loaded { 2u8 } else { 1u8 }
+            .None => 0u8
+        }
+    }
+    if state == .Some(1) || (state == .Some(2) && sheets_pending(h)) { return false }
+    let blocked = h.realm({ mut r => std.mem.replace(mut r.loader.blocking, .None) })
+    if blocked is .Some(.Some(w)) {
+        checkpoint(h)
+        execute(h, w.script)
+    }
+    while true {
+        let got = h.page.with() { mut p =>
+            let progress = p.advance()
+            (progress, std.mem.take(mut p.now))
+        }
+        let .Some((progress, tasks)) = move got else { return false }
+        for t in move tasks { run_page_task(h, t) }
+        match progress {
+            .NeedInput => return false
+            .Parsed => {
+                let _ = h.realm({ mut r => r.loader.phase = .Deferred })
+                set_ready(h, .Interactive)
+                return true
+            }
+            .Script { node } => { if !run_parsed(h, node, true) { return true } }
+        }
+    }
+    false
+}
+
+/// A script element that the parser finished. False when the parser has to wait for it.
+priv fn run_parsed(h: Host, node: nt.base.NodeRef, may_wait: bool) -> bool needs { Js } {
+    checkpoint(h)
+    match prepare_script(h, node, true) {
+        .Nothing => {}
+        .Bad => queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR })
+        .Inline { script } => {
+            // A script can ask for styles, so it waits for the sheets before it.
+            if may_wait && sheets_pending(h) {
+                block(h, Waiting { id: nt.net.RequestId { raw: 0 }, order: .Now, loaded: true, script })
+                return false
+            }
+            execute(h, script)
+        }
+        .External { waiting } => {
+            if waiting.order == .Blocking {
+                if may_wait {
+                    block(h, waiting)
+                    return false
+                }
+                let _ = h.page.with() { mut p =>
+                    p.ledger.note(.Script, .Behavior, "js.document.write.external-script", node.node)
+                }
+                waiting.order = .Async
+            }
+            wait_for(h, waiting)
+        }
+    }
+    true
+}
+
+priv fn block(h: Host, move w: Waiting) {
+    let slot = Option.Some(move w)
+    let _ = h.realm({ mut r => r.loader.blocking = std.mem.replace(mut slot, .None) })
+}
+
+priv fn advance_deferred(h: Host) -> bool needs { Js } {
+    let first = h.realm() { mut r =>
+        match r.loader.waiting.find_index({ w => w.order == .Defer }) {
+            .Some(i) => if r.loader.waiting[i].loaded { 2u8 } else { 1u8 }
+            .None => 0u8
+        }
+    }
+    if first == .Some(0) {
+        let _ = h.realm({ mut r => r.loader.phase = .Resources })
+        let document = h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) })
+        if document is .Some(node) {
+            let _ = fire(h, .Node { node }, EVENT, nt.base.names.DOMCONTENT_LOADED, Init { bubbles: true })
+        }
+        return true
+    }
+    if first != .Some(2) || sheets_pending(h) { return false }
+    let next = h.realm() { mut r =>
+        let taken: Option<ReadyScript> = .None
+        let kept: Vec<Waiting> = []
+        for w in move std.mem.take(mut r.loader.waiting) {
+            if taken.is_none() && w.order == .Defer {
+                let Waiting { script, .. } = move w
+                taken = .Some(script)
+            } else { kept.push(w) }
+        }
+        r.loader.waiting = move kept
+        taken
+    }
+    checkpoint(h)
+    if next is .Some(.Some(s)) { execute(h, s) }
+    true
+}
+
+/// `document.write` while the parser is in a script. Scripts in the text run before this returns.
+pub fn write_document(h: Host, text: view str) needs { Js, nt.text.Shaper } {
+    if h.realm({ mut r => r.loader.phase }) != .Some(.Parsing) {
+        let _ = h.page.with({ mut p => p.ledger.note(.Script, .Visual, "js.document.write.after-load", nt.dom.ROOT) })
+        return
+    }
+    let got = h.page.with() { mut p =>
+        let progress = p.write(text)
+        (progress, std.mem.take(mut p.now))
+    }
+    while true {
+        let .Some((progress, tasks)) = move got else { return }
+        for t in move tasks { run_page_task(h, t) }
+        let .Script { node } = progress else { return }
+        let _ = run_parsed(h, node, false)
+        got = h.page.with() { mut p =>
+            let more = p.advance()
+            (more, std.mem.take(mut p.now))
+        }
+    }
+}
+
+// Loading a page
+
+@derive(Copy, Eq, Show)
+pub enum Until {
+    /// `DOMContentLoaded` has fired.
+    Parsed
+    /// `load` has fired.
+    Load
+    /// And nothing is loading or ready to run.
+    Idle
+}
+
+pub struct LoadResult {
+    /// Whether the page got as far as was asked, in time.
+    pub reached: bool
+    /// Why the document did not load, as Chromium names it, or empty.
+    pub error: str
+    /// Page time in ms.
+    pub time: f64
+}
+
+priv fn has_reached(h: Host, until: Until) -> bool {
+    let busy = h.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
+    h.realm() { mut r =>
+        match until {
+            .Parsed => r.loader.phase == .Resources || r.loader.phase == .Done
+            .Load => r.loader.phase == .Done
+            .Idle => r.loader.phase == .Done && !busy && r.jobs.is_empty()
+        }
+    } ?? true
+}
+
+/// Starts loading a document that is here already.
+pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str) {
+    let slot = Option.Some(move url)
+    let _ = h.page.with() { mut p =>
+        if std.mem.replace(mut slot, .None) is .Some(u) { p.begin(u, bytes, charset) }
+    }
+    let _ = h.realm() { mut r =>
+        r.loader = Loader.new()
+        r.loader.phase = .Parsing
+    }
+}
+
+/// Loads a page and runs it until it is where `until` says, or until `timeout_ms` of page time
+/// passed. The page needs an open world: see [[add_world]].
+pub fn load(h: Host, url: view str, until: Until, timeout_ms: f64) -> LoadResult needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock } {
+    let .Some(full) = nt.net.Url.parse(url, .None) else {
+        return LoadResult { reached: false, error: "net::ERR_INVALID_URL", time: 0.0 }
+    }
+    let file = match nt.net.load_local(full) {
+        .Some(.Ok(f)) => f
+        .Some(.Err(reason)) => { return LoadResult { reached: false, error: reason, time: 0.0 } }
+        .None => { return LoadResult { reached: false, error: "net::ERR_UNKNOWN_URL_SCHEME", time: 0.0 } }
+    }
+    begin_load(h, move full, file.bytes, file.charset)
+    let clock = std.sys.Clock.now()
+    let start = h.realm({ mut r => r.time.read(clock) }) ?? 0
+    let limit = start + (std.num.clamp(timeout_ms, 0.0, 86_400_000.0) * 1_000_000.0).to_u64()
+    let reached = run_until(h, limit, { x => has_reached(x, until) })
+    LoadResult { reached, error: "", time: h.realm({ mut r => r.now_ms() }) ?? 0.0 }
+}
+
+/// Opens the state for [[Host.events]] of a page.
+pub fn open_events(page: nt.page.Handle) -> Option<u64> needs { std.sys.Clock } {
+    let clock = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+    page.with() { mut p =>
+        let r = Realm.new(mut p.names, Timeline.new(p.options.virtual_time, clock))
+        r.started_ms = wall
+        Realm.open(move r)
+    }
+}
+
+/// Makes a world known to the event loop. The first one is the page's own. Do it before any script
+/// of the page runs.
+pub fn add_world(h: Host, world: World) needs { Js } {
+    if run_script(h, world, "globalThis", "", 1) is .Some(global) {
+        let _ = h.realm({ mut r => r.worlds.push(OpenWorld { world, global }) })
+    }
+}
