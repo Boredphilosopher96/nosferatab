@@ -1,0 +1,650 @@
+/// The rule and declaration parser, after css-syntax-3 and Blink's `css_parser_impl.cc`.
+namespace nt.css
+
+@derive(Copy, Eq)
+priv enum Content {
+    /// Rules at the top of the sheet or in a group rule outside any style rule.
+    Rules
+    /// Declarations and nested rules: style rules, and group rules inside them.
+    Style
+    /// Descriptors only.
+    Descriptors
+    Keyframes
+    Page
+}
+
+/// How far the sheet has come, since `@import` and `@namespace` are allowed only early.
+@derive(Copy, Eq, Ord)
+priv enum Phase { Layers, Imports, Namespaces, Body }
+
+/// Where a block's content goes.
+@derive(Copy)
+priv struct Place {
+    parent: u32
+    content: Content
+    nest: Nest
+    depth: u32
+    /// At the top of the sheet, where a stray `}` is part of a rule.
+    top: bool
+}
+
+priv struct Builder {
+    rules: Vec<Rule>
+    decls: Vec<Decl>
+    selectors: SelectorBuilder
+    offsets: Vec<f32>
+    dropped: Vec<Dropped>
+    /// Open brackets of the prelude or value being read.
+    open: Vec<Tok>
+    phase: Phase
+}
+
+priv fn Builder.new(options: Options) -> Builder {
+    Builder {
+        rules: [], decls: [], selectors: SelectorBuilder.new(options), offsets: [], dropped: []
+        open: [], phase: .Layers
+    }
+}
+
+/// Parses a style sheet. Every input gives a sheet: what is wrong is left out and listed in `dropped`.
+pub fn Sheet.parse(mut names: nt.base.Atoms, move text: str, options: Options) -> Sheet {
+    let b = Builder.new(options)
+    let t = Tokenizer.new(text)
+    if text.starts_with("\u{feff}") { t.at = 3 }
+    read_block(mut b, mut names, text, mut t, Place { parent: NO_RULE, content: .Rules, nest: .None, depth: 0, top: true })
+    let Builder { rules, decls, selectors, offsets, dropped, .. } = move b
+    let SelectorBuilder { set, .. } = move selectors
+    Sheet { text: move text, rules: move rules, decls: move decls, selectors: move set, offsets: move offsets, dropped: move dropped }
+}
+
+/// Parses the value of a `style` attribute.
+pub fn Block.parse(mut names: nt.base.Atoms, move text: str) -> Block {
+    let b = Builder.new(Options {})
+    let t = Tokenizer.new(text)
+    let at_rule = Place { parent: NO_RULE, content: .Descriptors, nest: .None, depth: 0, top: true }
+    read_block(mut b, mut names, text, mut t, at_rule)
+    let Builder { decls, .. } = move b
+    Block { text: move text, decls: move decls }
+}
+
+/// A selector list on its own, for `querySelector()` and `matches()`.
+pub struct Query { pub set: SelectorSet, pub list: List }
+
+pub fn Query.parse(mut names: nt.base.Atoms, text: view str, quirks: bool) -> Option<Query> {
+    let b = SelectorBuilder.new(Options { quirks })
+    let l = b.parse(mut names, text, Span { start: 0, end: text.len().to_u32() }, .None)
+    let SelectorBuilder { set, .. } = move b
+    match l {
+        .Some(list) => .Some(Query { set: move set, list })
+        .None => .None
+    }
+}
+
+priv fn drop_at(mut b: Builder, why: Why, start: u64, end: u64) {
+    if b.dropped.len() < MAX_DROPPED { b.dropped.push(Dropped { why, at: Span { start: start.to_u32(), end: end.to_u32() } }) }
+}
+
+priv fn closer(k: Tok) -> Tok {
+    match k {
+        .LParen | .Function => .RParen
+        .LBracket => .RBracket
+        .LBrace => .RBrace
+        _ => .Eof
+    }
+}
+
+/// Tracks brackets while tokens go by. A closer that doesn't fit the innermost opener is plain text.
+priv fn track(mut open: Vec<Tok>, k: Tok) {
+    let close = closer(k)
+    if close != .Eof { open.push(close) } else if open.len() > 0 && open[open.len() - 1] == k { open.truncate(open.len() - 1) }
+}
+
+/// Skips to the end of the block whose `{` has just been read.
+priv fn skip_block(mut b: Builder, mut t: Tokenizer) {
+    b.open.clear()
+    b.open.push(.RBrace)
+    while b.open.len() > 0 {
+        let k = t.next()
+        if k.kind == .Eof { return }
+        track(mut b.open, k.kind)
+    }
+}
+
+/// Reads the content of a block up to and with its `}`, or the whole sheet.
+priv fn read_block(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut t: Tokenizer, p: Place) {
+    let described = p.content == .Style || p.content == .Descriptors || p.content == .Page
+    // The rule that collects declarations now. A rule between them ends its turn, so that the
+    // declarations of one rule stay together and in order.
+    let direct = p.parent != NO_RULE && (p.content != .Style || b.rules[p.parent.to_u64()].kind == .Style)
+    let into = if direct { p.parent } else { NO_RULE }
+    let seen = b.rules.len()
+    while true {
+        let before = t.at
+        let k = t.next()
+        match k.kind {
+            .Whitespace => continue
+            .Semicolon if described => continue
+            .Eof => return
+            .RBrace if !p.top => return
+            .Cdo | .Cdc if p.top && !described => continue
+            .AtKeyword => {
+                at_rule(mut b, mut names, text, mut t, k, p)
+                continue
+            }
+            _ => {}
+        }
+        if described && k.kind == .Ident {
+            let first = b.decls.len()
+            if declaration(mut b, mut names, text, mut t, k, p) {
+                if b.decls.len() == first || p.parent == NO_RULE { continue }
+                if into == NO_RULE || b.rules.len() != seen {
+                    let here = Span { start: k.start, end: k.start }
+                    into = open_rule(mut b, .NestedDecls, p, k.start, here)
+                    b.rules[into.to_u64()].decls.start = first.to_u32()
+                    b.rules[into.to_u64()].selectors = if p.nest is .Rule(l) { l } else { b.selectors.scope_list() }
+                    seen = b.rules.len()
+                }
+                b.rules[into.to_u64()].decls.end = b.decls.len().to_u32()
+                continue
+            }
+        }
+        t.at = before
+        if described && p.content != .Style { skip_declaration(mut b, mut t, p.top) } else { qualified_rule(mut b, mut names, text, mut t, p) }
+    }
+}
+
+/// Skips what isn't a declaration, up to its `;` or the end of the block.
+priv fn skip_declaration(mut b: Builder, mut t: Tokenizer, top: bool) {
+    let start = t.at
+    b.open.clear()
+    while true {
+        let before = t.at
+        let k = t.next()
+        if k.kind == .Eof { break }
+        if b.open.len() == 0 {
+            if k.kind == .Semicolon { break }
+            if k.kind == .RBrace && !top {
+                t.at = before
+                break
+            }
+        }
+        track(mut b.open, k.kind)
+    }
+    drop_at(mut b, .BadDeclaration, start, t.at)
+}
+
+priv fn substitutes(src: [u8], k: Token) -> bool {
+    let known: [str; 6] = ["var", "env", "attr", "if", "inherit", "random-item"]
+    for n in known {
+        if text_is(src, k, n) { return true }
+    }
+    k.text_end - k.text > 2 && src[k.text.to_u64()] == '-' && src[k.text.to_u64() + 1] == '-'
+}
+
+/// Reads a declaration whose name `name` has just been read, with its `;`. When it isn't one, the
+/// answer is false and the position is unspecified.
+priv fn declaration(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut t: Tokenizer, name: Token, p: Place) -> bool {
+    let k = t.next()
+    while k.kind == .Whitespace { k = t.next() }
+    if k.kind != .Colon { return false }
+    let coded = name.flags & ESCAPED != 0
+    let decoded = if coded { text_of(t.src, name) } else { "" }
+    let raw: view str = if coded { decoded } else { text[name.start.to_u64()..name.end.to_u64()] }
+    if raw == "--" { return false }
+    let prop = prop_find(raw) ?? PropId.unknown()
+    let custom = prop == PropId.custom()
+    let flags: u8 = if custom { CUSTOM } else { 0 }
+    let from = t.at
+    let start: u32 = 0
+    let end: u32 = 0
+    let empty = true
+    // 1 after a top-level `!`, 2 after `!important`.
+    let bang = 0u8
+    let bad = false
+    b.open.clear()
+    while true {
+        let before = t.at
+        k = t.next()
+        if k.kind == .Eof { break }
+        if k.kind == .Whitespace { continue }
+        if b.open.len() == 0 {
+            if k.kind == .Semicolon { break }
+            if k.kind == .RBrace {
+                // A `style` attribute has no block that this could close.
+                if p.top { bad = true; continue }
+                t.at = before
+                break
+            }
+            if k.kind == .LBrace && !custom { return false }
+            if k.kind == .RParen || k.kind == .RBracket { bad = true }
+            if bang != 0 || k.kind == .Delim && k.delim == '!' {
+                if bang == 0 { bang = 1 } else if bang == 1 && k.kind == .Ident && text_is(t.src, k, "important") { bang = 2 } else { bad = true }
+                continue
+            }
+        }
+        if k.kind == .BadString || k.kind == .BadUrl { bad = true }
+        if k.kind == .Function && substitutes(t.src, k) { flags = flags | SUBSTITUTES }
+        // A closer inside a bracket of another kind is an error too.
+        let closes = k.kind == .RParen || k.kind == .RBracket || k.kind == .RBrace
+        if closes && b.open.len() > 0 && b.open[b.open.len() - 1] != k.kind { bad = true }
+        track(mut b.open, k.kind)
+        if empty { start = k.start }
+        empty = false
+        end = k.end
+    }
+    if bang == 1 || empty && !custom { bad = true }
+    if bad {
+        drop_at(mut b, .BadDeclaration, name.start.to_u64(), t.at)
+        return true
+    }
+    if bang == 2 { flags = flags | IMPORTANT }
+    // `!important` means nothing in a keyframe, and Chromium drops the declaration.
+    if bang == 2 && p.parent != NO_RULE && b.rules[p.parent.to_u64()].kind == .Keyframe {
+        drop_at(mut b, .BadDeclaration, name.start.to_u64(), t.at)
+        return true
+    }
+    if empty {
+        start = from.to_u32()
+        end = start
+    }
+    let n = if custom { names.intern(raw) } else { nt.base.Atom.none() }
+    b.decls.push(Decl { prop, name: n, start: name.start, value: Span { start, end }, flags })
+    true
+}
+
+/// What ended a prelude.
+@derive(Copy, Eq)
+priv enum Stop { Block, Semicolon, End }
+
+/// Reads up to a top-level `{`, or where `nested` or `statement` allow it a `;` or `}`. Answers with
+/// the text between, without outer white space.
+priv fn prelude(mut b: Builder, mut t: Tokenizer, nested: bool, statement: bool) -> (Stop, Span) {
+    let start = t.at.to_u32()
+    let end = start
+    let empty = true
+    b.open.clear()
+    while true {
+        let before = t.at
+        let k = t.next()
+        if k.kind == .Eof { return (.End, Span { start, end }) }
+        if b.open.len() == 0 {
+            if k.kind == .LBrace { return (.Block, Span { start, end }) }
+            if k.kind == .Semicolon && statement { return (.Semicolon, Span { start, end }) }
+            if k.kind == .RBrace && nested {
+                t.at = before
+                return (.End, Span { start, end })
+            }
+        }
+        track(mut b.open, k.kind)
+        if k.kind == .Whitespace { continue }
+        if empty { start = k.start }
+        empty = false
+        end = k.end
+    }
+    (.End, Span { start, end })
+}
+
+priv fn open_rule(mut b: Builder, kind: RuleKind, p: Place, start: u32, prelude: Span) -> u32 {
+    let id = b.rules.len().to_u32()
+    let d = b.decls.len().to_u32()
+    b.rules.push(Rule {
+        kind, parent: p.parent, end: id + 1, start, prelude, decls: Span { start: d, end: d }, selectors: List.none(), limits: List.none()
+    })
+    id
+}
+
+/// Reads the block of rule `id`, or skips it when it nests too deep.
+priv fn fill_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut t: Tokenizer, id: u32, content: Content, nest: Nest, p: Place) {
+    if p.depth >= MAX_NESTING {
+        let start = t.at
+        skip_block(mut b, mut t)
+        drop_at(mut b, .TooDeep, start, t.at)
+    } else { read_block(mut b, mut names, text, mut t, Place { parent: id, content, nest, depth: p.depth + 1, top: false }) }
+    b.rules[id.to_u64()].end = b.rules.len().to_u32()
+}
+
+priv fn qualified_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut t: Tokenizer, p: Place) {
+    let nested = !p.top
+    let (stop, span) = prelude(mut b, mut t, nested, p.content == .Style)
+    if stop != .Block {
+        drop_at(mut b, if p.content == .Style { .BadDeclaration } else { .BadSelector }, span.start.to_u64(), span.end.to_u64())
+        return
+    }
+    if p.content == .Keyframes {
+        let from = b.offsets.len().to_u32()
+        if keyframe_offsets(mut b.offsets, text, span) {
+            let id = open_rule(mut b, .Keyframe, p, span.start, span)
+            b.rules[id.to_u64()].limits = List { from, to: b.offsets.len().to_u32() }
+            fill_rule(mut b, mut names, text, mut t, id, .Descriptors, .None, p)
+            return
+        }
+        b.offsets.truncate(from.to_u64())
+    } else if !looks_custom(text, span) {
+        if b.selectors.parse(mut names, text, span, p.nest) is .Some(l) {
+            if p.top || p.nest == .None { b.phase = .Body }
+            let id = open_rule(mut b, .Style, p, span.start, span)
+            b.rules[id.to_u64()].selectors = l
+            fill_rule(mut b, mut names, text, mut t, id, .Style, .Rule(l), p)
+            return
+        }
+    }
+    skip_block(mut b, mut t)
+    drop_at(mut b, .BadSelector, span.start.to_u64(), span.end.to_u64())
+}
+
+/// `--x:hover { }` is a broken custom property, not a rule.
+priv fn looks_custom(text: view str, span: Span) -> bool {
+    let c = Cursor.over(text, span)
+    if c.kind() != .Ident || !c.value().starts_with("--") { return false }
+    c.step()
+    c.skip_space()
+    c.kind() == .Colon
+}
+
+/// `from`, `to` and percentages. A position in a named timeline range is kept as -1.
+priv fn keyframe_offsets(mut out: Vec<f32>, text: view str, span: Span) -> bool {
+    let c = Cursor.over(text, span)
+    while true {
+        c.skip_space()
+        let ranged = false
+        if c.kind() == .Ident {
+            if text_is(c.t.src, c.k, "from") { out.push(0.0) } else if text_is(c.t.src, c.k, "to") { out.push(1.0) } else {
+                let ranges: [str; 6] = ["cover", "contain", "entry", "exit", "entry-crossing", "exit-crossing"]
+                for r in ranges {
+                    if text_is(c.t.src, c.k, r) { ranged = true }
+                }
+                if !ranged { return false }
+                c.step()
+                c.skip_space()
+            }
+        }
+        if ranged || c.kind() == .Percentage {
+            if c.kind() != .Percentage { return false }
+            if ranged { out.push(-1.0) } else {
+                if c.k.num < 0.0 || c.k.num > 100.0 { return false }
+                out.push((c.k.num / 100.0).to_f32())
+            }
+        } else if c.kind() != .Ident { return false }
+        c.step()
+        c.skip_space()
+        if c.kind() == .Eof { return true }
+        if c.kind() != .Comma { return false }
+        c.step()
+    }
+    false
+}
+
+priv struct AtRule { name: str, kind: RuleKind }
+
+priv const AT_RULES: [AtRule; 19] = [
+    AtRule { name: "media", kind: .Media }, AtRule { name: "supports", kind: .Supports }
+    AtRule { name: "container", kind: .Container }, AtRule { name: "layer", kind: .LayerBlock }
+    AtRule { name: "scope", kind: .Scope }, AtRule { name: "starting-style", kind: .StartingStyle }
+    AtRule { name: "import", kind: .Import }, AtRule { name: "namespace", kind: .Namespace }
+    AtRule { name: "font-face", kind: .FontFace }, AtRule { name: "keyframes", kind: .Keyframes }
+    AtRule { name: "-webkit-keyframes", kind: .Keyframes }, AtRule { name: "page", kind: .Page }
+    AtRule { name: "property", kind: .Property }, AtRule { name: "counter-style", kind: .CounterStyle }
+    AtRule { name: "font-palette-values", kind: .FontPaletteValues }
+    AtRule { name: "font-feature-values", kind: .FontFeatureValues }
+    AtRule { name: "view-transition", kind: .ViewTransition }, AtRule { name: "position-try", kind: .PositionTry }
+    AtRule { name: "function", kind: .Function }
+]
+
+priv const MARGIN_BOXES: [str; 16] = [
+    "top-left-corner", "top-left", "top-center", "top-right", "top-right-corner", "bottom-left-corner"
+    "bottom-left", "bottom-center", "bottom-right", "bottom-right-corner", "left-top", "left-middle"
+    "left-bottom", "right-top", "right-middle", "right-bottom"
+]
+
+priv fn is_group(k: RuleKind) -> bool { k is .Media | .Supports | .Container | .LayerBlock | .Scope | .StartingStyle }
+
+priv fn find_at_rule(src: [u8], k: Token, stop: Stop, p: Place) -> Option<RuleKind> {
+    if p.content == .Page {
+        for m in MARGIN_BOXES {
+            if text_is(src, k, m) { return .Some(.PageMargin) }
+        }
+        return .None
+    }
+    for r in AT_RULES {
+        if text_is(src, k, r.name) { return .Some(if r.kind == .LayerBlock && stop != .Block { .LayerStatement } else { r.kind }) }
+    }
+    .None
+}
+
+priv fn at_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut t: Tokenizer, k: Token, p: Place) {
+    let (stop, span) = prelude(mut b, mut t, !p.top, true)
+    let why: Why = .UnknownAtRule
+    if find_at_rule(t.src, k, stop, p) is .Some(kind) {
+        let statement = kind is .Import | .Namespace | .LayerStatement
+        why = .BadPrelude
+        if !is_allowed(b, kind, p) { why = .Misplaced } else if statement == (stop != .Block) {
+            if start_at_rule(mut b, mut names, text, kind, k.start, span, p) is .Some(id) {
+                if !statement { fill_at_rule(mut b, mut names, text, mut t, id, kind, p) }
+                return
+            }
+        }
+    }
+    if stop == .Block { skip_block(mut b, mut t) }
+    if !text_is(t.src, k, "charset") { drop_at(mut b, why, k.start.to_u64(), span.end.to_u64()) }
+}
+
+priv fn is_allowed(b: Builder, kind: RuleKind, p: Place) -> bool {
+    if kind == .Import { return p.top && b.phase <= .Imports }
+    if kind == .Namespace { return p.top && b.phase <= .Namespaces }
+    match p.content {
+        .Page => kind == .PageMargin
+        .Rules => true
+        .Style => is_group(kind) || p.nest == .Scope
+        _ => false
+    }
+}
+
+/// Checks the prelude and adds the rule. `None` when the prelude is invalid.
+priv fn start_at_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, kind: RuleKind, start: u32, span: Span, p: Place) -> Option<u32> {
+    let roots = List.none()
+    let limits = List.none()
+    let c = Cursor.over(text, span)
+    let ok = match kind {
+        .LayerStatement => is_layer_list(c, true)
+        .LayerBlock => span.is_empty() || is_layer_list(c, false)
+        .Keyframes => is_keyframes_name(c)
+        .FontFace | .StartingStyle | .ViewTransition | .PageMargin => span.is_empty()
+        .Property | .PositionTry | .FontPaletteValues => c.kind() == .Ident && c.value().starts_with("--") && is_single(c)
+        .CounterStyle => c.kind() == .Ident && is_single(c) && !is_reserved_counter(c)
+        .Import => is_import_valid(c)
+        .Namespace => add_namespace(mut b, mut names, c)
+        .Container => !span.is_empty() && !is_keyword(c, ["and", "or", "none"])
+        .Supports => supports_condition(text, span).is_some()
+        .Function => c.kind() == .Function
+        .Page => is_page_selector(c)
+        .Scope => {
+            match scope_spans(text, span) {
+                .Some((from, to)) => scope_selectors(mut b, mut names, text, from, to, p, mut roots, mut limits)
+                .None => false
+            }
+        }
+        _ => true
+    }
+    if !ok { return .None }
+    if p.top {
+        b.phase = match kind {
+            .Import => .Imports
+            .Namespace => .Namespaces
+            .LayerStatement => if b.phase == .Layers { .Layers } else { .Body }
+            _ => .Body
+        }
+    }
+    let id = open_rule(mut b, kind, p, start, span)
+    b.rules[id.to_u64()].selectors = roots
+    b.rules[id.to_u64()].limits = limits
+    .Some(id)
+}
+
+priv fn fill_at_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, mut t: Tokenizer, id: u32, kind: RuleKind, p: Place) {
+    let nest: Nest = if kind == .Scope { .Scope } else { p.nest }
+    let content: Content = match kind {
+        .Scope => .Style
+        // Inside a style rule a group rule may hold declarations. Inside `@scope` it may not.
+        .Media | .Supports | .Container | .LayerBlock | .StartingStyle => if p.nest is .Rule(_) { .Style } else { .Rules }
+        .Keyframes => .Keyframes
+        .Page => .Page
+        _ => .Descriptors
+    }
+    fill_rule(mut b, mut names, text, mut t, id, content, nest, p)
+}
+
+priv fn is_keyword(c: Cursor, words: [str]) -> bool {
+    if c.kind() != .Ident { return false }
+    for w in words {
+        if text_is(c.t.src, c.k, w) { return true }
+    }
+    false
+}
+
+/// Whether the token at the cursor is the last one.
+priv fn is_single(c: Cursor) -> bool {
+    let n = c.clone()
+    n.step()
+    n.skip_space()
+    n.kind() == .Eof
+}
+
+priv fn is_reserved_counter(c: Cursor) -> bool {
+    is_keyword(c, ["none", "decimal", "disc", "square", "circle", "disclosure-open", "disclosure-closed", "initial", "inherit", "unset", "revert", "revert-layer", "default"])
+}
+
+priv fn is_keyframes_name(c: Cursor) -> bool {
+    if c.kind() == .String { return is_single(c) }
+    c.kind() == .Ident && is_single(c) && !is_keyword(c, ["none", "initial", "inherit", "unset", "revert", "revert-layer", "default"])
+}
+
+/// `a.b, c`, where no white space may stand around the dots.
+priv fn is_layer_list(from: Cursor, many: bool) -> bool {
+    let c = from.clone()
+    while true {
+        c.skip_space()
+        if c.kind() != .Ident { return false }
+        c.step()
+        while c.is_delim('.') {
+            c.step()
+            if c.kind() != .Ident { return false }
+            c.step()
+        }
+        c.skip_space()
+        if c.kind() == .Eof { return true }
+        if c.kind() != .Comma || !many { return false }
+        c.step()
+    }
+    false
+}
+
+/// `name? [:pseudo]*`, in a list.
+priv fn is_page_selector(from: Cursor) -> bool {
+    let c = from.clone()
+    if c.kind() == .Eof { return true }
+    while true {
+        c.skip_space()
+        let some = c.kind() == .Ident
+        if some { c.step() }
+        while c.kind() == .Colon {
+            c.step()
+            if !is_keyword(c, ["first", "left", "right", "blank"]) { return false }
+            some = true
+            c.step()
+        }
+        c.skip_space()
+        if !some { return false }
+        if c.kind() == .Eof { return true }
+        if c.kind() != .Comma { return false }
+        c.step()
+    }
+    false
+}
+
+/// Reads `url(x)`, `url("x")` or `"x"`.
+priv fn read_url(mut c: Cursor) -> Option<str> {
+    let out = ""
+    if c.kind() == .Function && text_is(c.t.src, c.k, "url") {
+        c.step()
+        c.skip_space()
+        if c.kind() != .String { return .None }
+        out = c.value()
+        c.step()
+        c.skip_space()
+        if c.kind() != .RParen && c.kind() != .Eof { return .None }
+    } else if c.kind() == .String || c.kind() == .Url { out = c.value() } else { return .None }
+    c.step()
+    .Some(move out)
+}
+
+priv fn namespace_id(uri: view str) -> u32 {
+    if uri == "http://www.w3.org/1999/xhtml" { return NS_HTML }
+    if uri == "http://www.w3.org/2000/svg" { return NS_SVG }
+    if uri == "http://www.w3.org/1998/Math/MathML" { return NS_MATHML }
+    NS_NEVER
+}
+
+priv fn add_namespace(mut b: Builder, mut names: nt.base.Atoms, from: Cursor) -> bool {
+    let c = from.clone()
+    let prefix = nt.base.Atom.none()
+    if c.kind() == .Ident {
+        prefix = c.atom(mut names)
+        c.step()
+        c.skip_space()
+    }
+    let .Some(uri) = read_url(mut c) else { return false }
+    c.skip_space()
+    if c.kind() != .Eof { return false }
+    let ns = namespace_id(uri)
+    if prefix.is_none() { b.selectors.default_ns = ns } else {
+        for x in mut b.selectors.prefixes {
+            if x.name == prefix { x.ns = ns; return true }
+        }
+        b.selectors.prefixes.push(Prefix { name: prefix, ns })
+    }
+    true
+}
+
+/// The text inside the parentheses at the cursor, which moves past them.
+priv fn read_group(mut c: Cursor) -> Option<Span> {
+    if c.kind() != .LParen { return .None }
+    let start = c.k.end
+    c.skip_value()
+    let end = c.k.start
+    // `end` is where the next token starts. Go back to the parenthesis.
+    while end > start && c.t.src[end.to_u64() - 1] != ')' { end -= 1 }
+    if end > start { end -= 1 }
+    .Some(Span { start, end })
+}
+
+/// Splits `(roots)? [to (limits)]?`.
+priv fn scope_spans(text: view str, span: Span) -> Option<(Option<Span>, Option<Span>)> {
+    let c = Cursor.over(text, span)
+    let from: Option<Span> = .None
+    let to: Option<Span> = .None
+    if c.kind() == .LParen {
+        from = read_group(mut c)
+        c.skip_space()
+    }
+    if is_keyword(c, ["to"]) {
+        c.step()
+        c.skip_space()
+        to = read_group(mut c)
+        if to.is_none() { return .None }
+        c.skip_space()
+    }
+    if c.kind() != .Eof { return .None }
+    .Some((from, to))
+}
+
+priv fn scope_selectors(mut b: Builder, mut names: nt.base.Atoms, text: view str, from: Option<Span>, to: Option<Span>, p: Place, mut roots: List, mut limits: List) -> bool {
+    if from is .Some(s) {
+        let .Some(l) = b.selectors.parse_scope(mut names, text, s, p.nest) else { return false }
+        roots = l
+    }
+    if to is .Some(s) {
+        let .Some(l) = b.selectors.parse_scope(mut names, text, s, .Scope) else { return false }
+        limits = l
+    }
+    true
+}
