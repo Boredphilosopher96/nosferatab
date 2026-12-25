@@ -39,8 +39,11 @@ NT_API uint32_t nt_sk_font_add(const uint8_t *bytes, size_t len);
 /* The installed font with this full name or PostScript name. Always 0 on Linux. */
 NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
 /* A web font as an element asks for it: `nt.text.Instance`, with NT_SK_* in `flags`. */
-enum { NT_SK_WEIGHT_AUTO = 1, NT_SK_STRETCH_AUTO = 2, NT_SK_SLOPE_AUTO = 4, NT_SK_ITALIC = 8, NT_SK_EMBOLDEN = 16, NT_SK_SKEW = 32 };
-NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, uint32_t flags);
+enum { NT_SK_WEIGHT_AUTO = 1, NT_SK_STRETCH_AUTO = 2, NT_SK_SLOPE_AUTO = 4, NT_SK_ITALIC = 8, NT_SK_EMBOLDEN = 16, NT_SK_SKEW = 32, NT_SK_OPTICAL = 64, NT_SK_NO_EMBOLDEN = 128, NT_SK_NO_SKEW = 256 };
+typedef struct { uint32_t tag; float value; } nt_sk_setting;
+NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
+/* An installed font at an optical size and with the page's settings. */
+NT_API uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
 NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
@@ -57,8 +60,9 @@ NT_API int32_t nt_sk_image_add(const uint8_t *bytes, size_t len, nt_sk_image_inf
 NT_API void nt_sk_image_drop(uint32_t image);
 
 /* Draws a display list as described in engine/paint/ops.blood. `stride` is in bytes. Returns 0,
- * without having touched the pixels, when the list is malformed or the pixels are too few. */
-NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint8_t *pixels, size_t pixels_len, uint32_t stride);
+ * when the list is malformed or the pixels are too few, and then leaves the pixels alone. With `across`,
+ * it starts from nothing and draws tiles of that width, which overlap by 2 px, as Chromium does. */
+NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 
 /* Encodes pixels as PNG, with zlib level 0..9. Returns the size of the file. When that is more than
  * `cap`, only the start was written. 0 is a failure. */
