@@ -761,7 +761,7 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
 }
 
 nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
-  if (!g_platform) nt_die("nt_v8_init was not called");
+  nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   if (heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(heap_limit));
