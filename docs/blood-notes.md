@@ -18,6 +18,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   argument that is not a place"), as in `f(mut p[0])`. Without `@inline` it compiles.
 - **Enums can't set discriminants.** Variants count from 0 in order. Use `pub const` numbers for wire
   formats.
-- **A parameter that is only read from a slice of a `str` should be `view str`,** or callers that
-  hold a view are refused with `view_escapes`.
+- **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
+  that hold a view are refused with `view_escapes` and would have to copy.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
