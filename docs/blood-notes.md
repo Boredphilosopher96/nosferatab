@@ -43,3 +43,8 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   function (`engine/html/tags.blood` fills 996 entries), which reads better than generated literals.
 - **A fresh clone needs `blood pkg fetch` before `blood check`** once `package.lock` lists a package.
   Otherwise `check` refuses with "cannot be verified against repository workspace.blood".
+- **`f32.to_i32` traps when the value doesn't fit,** and pages choose sizes and spacing. Clamp first or
+  use `to_i32_sat`.
+- **Closures that capture can't be stored,** only passed to a call. Use a private function.
+- **Private items are private to their file,** not to the namespace. Leave `priv` off what a sibling
+  file needs.
