@@ -123,12 +123,83 @@ SkFontStyle font_style(uint32_t weight, float stretch, uint32_t slant) {
     if (std::fabs(kWidths[i] - stretch) < std::fabs(kWidths[width - 1] - stretch)) width = i + 1;
   return SkFontStyle(int(std::clamp(weight, 1u, 1000u)), width, slant == 1 ? SkFontStyle::kItalic_Slant : slant == 2 ? SkFontStyle::kOblique_Slant : SkFontStyle::kUpright_Slant);
 }
-// As FontCache::CreateFontPlatformData: bold from 600 on, when the face is lighter than that.
+// As FontCache::CreateFontPlatformData: drawn bolder above 500, when the face isn't bold itself.
 uint32_t with_style(sk_sp<SkTypeface> face, uint32_t weight, uint32_t slant) {
   if (!face) return 0;
   SkFontStyle has = face->fontStyle();
-  bool bold = weight >= 600 && has.weight() < 600, slanted = slant != 0 && has.slant() == SkFontStyle::kUpright_Slant;
+  bool bold = weight > 500 && has.weight() < 600, slanted = slant != 0 && has.slant() == SkFontStyle::kUpright_Slant;
   return number_of(std::move(face), bold, slanted);
+}
+#ifdef __APPLE__
+// MatchSystemUIFont in font_matcher_mac.mm.
+sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
+  constexpr CGFloat kSize = 16;  // nt_sk_font_tune sets the optical size.
+  CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, kSize, nullptr);
+  if (!font) return nullptr;
+  CTFontSymbolicTraits traits = (slant ? kCTFontItalicTrait : 0) | (weight >= 600 ? kCTFontBoldTrait : 0);
+  if (traits) {
+    if (CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(font, kSize, nullptr, traits, traits)) {
+      CFRelease(font);
+      font = styled;
+    }
+  }
+  if (weight != 400 || stretch != 100) {
+    struct Wanted { uint32_t tag; double value, usual; } wanted[] = {{SkSetFourByteTag('w', 'g', 'h', 't'), double(weight), 400}, {SkSetFourByteTag('w', 'd', 't', 'h'), double(stretch), 100}};
+    CFMutableDictionaryRef values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef axes = CTFontCopyVariationAxes(font);
+    for (Wanted &w : wanted) {
+      for (CFIndex i = 0; axes && i < CFArrayGetCount(axes); i++) {
+        auto axis = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(axes, i));
+        auto number = [&](CFStringRef key) {
+          double v = 0;
+          auto n = static_cast<CFNumberRef>(CFDictionaryGetValue(axis, key));
+          if (n) CFNumberGetValue(n, kCFNumberDoubleType, &v);
+          return v;
+        };
+        if (uint32_t(number(kCTFontVariationAxisIdentifierKey)) != w.tag) continue;
+        double low = number(kCTFontVariationAxisMinimumValueKey), high = number(kCTFontVariationAxisMaximumValueKey);
+        if (low <= high) w.value = std::clamp(w.value, low, high);
+      }
+      if (w.value == w.usual) continue;
+      int64_t tag = w.tag;
+      CFNumberRef key = CFNumberCreate(nullptr, kCFNumberSInt64Type, &tag), value = CFNumberCreate(nullptr, kCFNumberDoubleType, &w.value);
+      CFDictionarySetValue(values, key, value);
+      CFRelease(key);
+      CFRelease(value);
+    }
+    if (axes) CFRelease(axes);
+    const void *names[] = {kCTFontVariationAttribute}, *entries[] = {values};
+    CFDictionaryRef attributes = CFDictionaryCreate(nullptr, names, entries, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTFontDescriptorRef wish = CTFontDescriptorCreateWithAttributes(attributes);
+    if (CTFontRef varied = CTFontCreateCopyWithAttributes(font, kSize, nullptr, wish)) {
+      CFRelease(font);
+      font = varied;
+    }
+    CFRelease(wish);
+    CFRelease(attributes);
+    CFRelease(values);
+  }
+  sk_sp<SkTypeface> face = SkMakeTypefaceFromCTFont(font);
+  CFRelease(font);
+  return face;
+}
+#else
+sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
+  return system_fonts()->legacyMakeTypeface(nullptr, font_style(weight, stretch, slant));
+}
+#endif
+// Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers.
+using Position = std::vector<SkFontArguments::VariationPosition::Coordinate>;
+sk_sp<SkTypeface> moved(uint32_t font, const Font &f, const Position &at) {
+  std::string key(reinterpret_cast<const char *>(&font), sizeof font);
+  key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
+  static std::mutex lock;
+  static auto *known = new std::unordered_map<std::string, sk_sp<SkTypeface>>;
+  std::lock_guard l(lock);
+  sk_sp<SkTypeface> &face = (*known)[key];
+  if (!face) face = f.face->makeClone(SkFontArguments().setVariationDesignPosition({at.data(), int(at.size())}));
+  if (!face) face = f.face;
+  return face;
 }
 // The system takes milliseconds to answer, so every answer is kept, also the ones that say no.
 uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32_t slant) {
@@ -144,7 +215,7 @@ uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32
   SkFontStyle want = font_style(weight, stretch, slant);
   uint32_t id = 0;
   if (family == "system-ui") {
-    id = with_style(system_fonts()->legacyMakeTypeface(nullptr, want), weight, slant);
+    id = with_style(system_ui(weight, stretch, slant), weight, slant);
   } else if (sk_sp<SkFontStyleSet> set = system_fonts()->matchFamily(family.c_str()); set && set->count()) {
     // Some systems answer every name with something, but matchFamily tells whether the family exists.
     id = with_style(set->matchStyle(want), weight, slant);
@@ -160,6 +231,12 @@ struct Early {
   int loading = 0;
 };
 Early &early() { static auto *e = new Early; return *e; }
+// The files of web fonts with the faces made from them. Faces last as long as the process.
+struct WebFonts {
+  std::mutex lock;
+  std::vector<std::pair<sk_sp<SkData>, uint32_t>> rows;
+};
+WebFonts &web_fonts() { static auto *w = new WebFonts; return *w; }
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
@@ -818,7 +895,23 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
   const char *tags[] = {tag.c_str()};
   return with_style(system_fonts()->matchFamilyStyleCharacter(name.isEmpty() ? nullptr : name.c_str(), want, tags, locale_len ? 1 : 0, SkUnichar(cp)), weight, slant);
 }
-uint32_t nt_sk_font_add(const uint8_t *p, size_t n) { return number_of(system_fonts()->makeFromData(SkData::MakeWithCopy(p, n)), false, false); }
+uint32_t nt_sk_font_known(const uint8_t *file, size_t n) {
+  WebFonts &w = web_fonts();
+  std::lock_guard l(w.lock);
+  for (const auto &[bytes, id] : w.rows) if (bytes->size() == n && !memcmp(bytes->data(), file, n)) return id;
+  return 0;
+}
+uint32_t nt_sk_font_add(const uint8_t *file, size_t n, const uint8_t *plain, size_t plain_len) {
+  sk_sp<SkData> served = SkData::MakeWithCopy(file, n);
+  bool same = file == plain && n == plain_len;
+  uint32_t id = number_of(system_fonts()->makeFromData(same ? served : SkData::MakeWithCopy(plain, plain_len)), false, false);
+  if (id) {
+    WebFonts &w = web_fonts();
+    std::lock_guard l(w.lock);
+    w.rows.emplace_back(std::move(served), id);
+  }
+  return id;
+}
 uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
 #ifdef __APPLE__
   // As MatchUniqueFont in font_matcher_mac.mm. CoreText always answers with something.
@@ -840,7 +933,7 @@ uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
   return 0;
 #endif
 }
-uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, uint32_t flags) {
+uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n) {
   auto f = fonts().get(font);
   if (!f) return 0;
   using Axis = SkFontParameters::Variation::Axis;
@@ -879,16 +972,36 @@ uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope
     }
     at.push_back({slnt->tag, angle});
   }
-  // Equal positions must give equal numbers, and every clone is a new typeface to Skia.
-  std::string key(reinterpret_cast<const char *>(&font), sizeof font);
-  key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
-  static std::mutex lock;
-  static auto *known = new std::unordered_map<std::string, sk_sp<SkTypeface>>;
-  std::lock_guard l(lock);
-  sk_sp<SkTypeface> &face = (*known)[key];
-  if (!face) face = f->face->makeClone(SkFontArguments().setVariationDesignPosition({at.data(), int(at.size())}));
-  if (!face) face = f->face;
-  return number_of(face, bold, slanted);
+  if (const Axis *a = find(SkSetFourByteTag('o', 'p', 's', 'z'))) at.push_back({a->tag, flags & NT_SK_OPTICAL ? optical : a->def});
+  // `font-variation-settings` wins. Skia ignores axes that the font doesn't have, but the key should too.
+  for (size_t i = 0; i < n; i++) {
+    if (!find(settings[i].tag)) continue;
+    auto same = std::find_if(at.begin(), at.end(), [&](const auto &c) { return c.axis == settings[i].tag; });
+    if (same == at.end()) at.push_back({settings[i].tag, settings[i].value}); else same->value = settings[i].value;
+  }
+  return number_of(moved(font, *f, at), bold, slanted);
+}
+uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n) {
+  auto f = fonts().get(font);
+  if (!f) return 0;
+  // FontPlatformDataFromCTFont in font_platform_data_mac.mm.
+  bool bold = f->bold && !(flags & NT_SK_NO_EMBOLDEN), slanted = f->slanted && !(flags & NT_SK_NO_SKEW);
+  int count = f->face->getVariationDesignPosition({});
+  Position at(size_t(std::max(count, 0)));
+  if (at.empty() || f->face->getVariationDesignPosition(at) != count) return number_of(f->face, bold, slanted);
+  std::vector<SkFontParameters::Variation::Axis> axes(size_t(std::max(f->face->getVariationDesignParameters({}), 0)));
+  if (!axes.empty()) f->face->getVariationDesignParameters(axes);
+  bool changed = false;
+  auto set = [&](auto &c, float v) {
+    for (const auto &a : axes) if (a.tag == c.axis) v = std::max(std::min(v, a.max), a.min);
+    changed |= c.value != v;
+    c.value = v;
+  };
+  for (auto &c : at) {
+    if (c.axis == SkSetFourByteTag('o', 'p', 's', 'z') && flags & NT_SK_OPTICAL) set(c, optical);
+    for (size_t i = 0; i < n; i++) if (settings[i].tag == c.axis) set(c, settings[i].value);
+  }
+  return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
 }
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);

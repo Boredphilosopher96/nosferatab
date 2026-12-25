@@ -75,3 +75,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`--emit staticlib` refuses packages that name libraries to link.** `tools/build.sh` builds a copy
   without the names and links them itself.
 - **An exported function has no `needs`,** so it provides its services itself.
+- **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
+- **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
+  a `priv fn px`.
