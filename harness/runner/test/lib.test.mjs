@@ -1,0 +1,64 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadCases, parseMeta } from '../lib/cases.mjs';
+import { quantile } from '../lib/bench.mjs';
+import { browserArgv, run, splitCommand } from '../lib/exec.mjs';
+import { FIXTURES } from '../lib/paths.mjs';
+import { decodePng, encodePng } from '../lib/png.mjs';
+import { checkExpectations } from '../lib/runner.mjs';
+
+test('PNG survives a round trip and damaged files are rejected', () => {
+  const data = Buffer.from(Array.from({ length: 5 * 3 * 4 }, (_, i) => (i * 37) % 256));
+  const png = encodePng({ width: 5, height: 3, data });
+  assert.deepEqual(decodePng(png), { width: 5, height: 3, data });
+  assert.throws(() => decodePng(png.subarray(0, png.length - 4)), /truncated/);
+  assert.throws(() => decodePng(Buffer.from('hello')), /not a PNG/);
+});
+
+test('commands split like a shell would, without running one', () => {
+  assert.deepEqual(splitCommand(`a "b c" 'd "e' f\\ g ""`), ['a', 'b c', 'd "e', 'f g', '']);
+  assert.throws(() => splitCommand('a "b'), /unclosed/);
+});
+
+test('a plain command gets the contract arguments and a template is filled in', () => {
+  const c = { url: 'file:///x.html', width: 8, height: 6, dpr: 2 };
+  assert.deepEqual(browserArgv('nosferatab', c, '/o'), ['nosferatab', 'capture', 'file:///x.html', '--viewport', '8x6', '--dpr', '2', '--out', '/o']);
+  assert.deepEqual(browserArgv('b --shot={screenshot} {width} {url}', c, '/o'), ['b', '--shot=/o/screenshot.png', '8', 'file:///x.html']);
+});
+
+test('a command that hangs is stopped, and one that does not exist is an error', async () => {
+  const hung = await run(['sh', '-c', 'sleep 30 & sleep 30'], { timeout: 100 });
+  assert.equal(hung.timedOut, true);
+  assert.ok(hung.ms < 5000);
+  const failed = await run(['sh', '-c', 'echo why >&2; exit 3'], { timeout: 5000 });
+  assert.deepEqual([failed.code, failed.log], [3, 'why']);
+  assert.match((await run(['/no/such/browser'], { timeout: 1000 })).error, /ENOENT/);
+});
+
+test('fixture metadata', () => {
+  assert.deepEqual(parseMeta('<meta name="harness" content="viewport=10x20,30x40; dpr=1,2">'),
+    { viewports: ['10x20', '30x40'], dprs: [1, 2], benchOnly: false });
+  assert.throws(() => parseMeta('<meta name="harness" content="dpi=2">'), /bad harness meta/);
+});
+
+test('fixtures have unique ids, no network access and no time or random input', () => {
+  const ids = loadCases({ bench: true }).map((c) => c.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const c of loadCases({ bench: true })) {
+    const html = fs.readFileSync(c.file, 'utf8').replaceAll('http://www.w3.org/', '');
+    assert.doesNotMatch(html, /https?:|Math\.random|Date\.now|new Date/, c.id);
+    for (const [, ref] of html.matchAll(/\.\.\/(assets\/[\w./-]+)/g)) assert.ok(fs.existsSync(path.join(FIXTURES, ref)), `${c.id}: ${ref}`);
+  }
+});
+
+test('expectations report regressions and improvements', () => {
+  const report = { cases: [{ id: 'a', status: 'fail' }, { id: 'b', status: 'pass' }] };
+  assert.deepEqual(checkExpectations(report, ['a', 'not-run']), { regressions: ['a'], improvements: ['b'] });
+});
+
+test('quantiles interpolate', () => {
+  assert.equal(quantile([1, 2, 3, 4], 0.5), 2.5);
+  assert.equal(quantile([7], 0.9), 7);
+});
