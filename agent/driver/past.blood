@@ -1,0 +1,153 @@
+/// The session history of a page: which documents came before and after the one that is there. A
+/// document knows its own entries, those of fragments and `pushState`, as long as it lives. After
+/// Blink's and content's NavigationController.
+namespace nt.driver
+
+/// The entries of one document. `trail` is current only for documents that are not there.
+struct Stop { key: u32, trail: nt.script.Trail }
+
+struct Past {
+    /// Oldest first.
+    stops: Vec<Stop>
+    at: u64
+    last_key: u32
+}
+
+/// More than a document can have entries, so that a document's key and an index make one number.
+priv const KEY_STEP: u32 = 64
+/// Chromium keeps this many entries. Here it bounds the documents.
+priv const MAX_STOPS: u64 = 50
+
+fn Past.new() -> Past { Past { stops: [Stop { key: 1, trail: nt.script.Trail { urls: ["about:blank"], at: 0 } }], at: 0, last_key: 1 } }
+
+priv fn Past.count(p: Past, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for k in from..to { n += p.stops[k].trail.urls.len() }
+    n
+}
+
+/// Tells the document how many entries are around its own.
+priv fn Browser.place(mut b: Browser, i: u64) {
+    let p = b.tabs[i].past.clone()
+    let (before, after) = (p.count(0, p.at), p.count(p.at + 1, p.stops.len()))
+    nt.script.set_trail(b.tabs[i].host, p.stops[p.at].trail, before, after)
+}
+
+/// Goes to a URL as the address bar does. Answers 0 when only the fragment changed, which keeps the
+/// document.
+fn Browser.start_going(mut b: Browser, i: u64, url: view str) -> Result<u32, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.script.Js } fails { nt.proto.Failure }
+{
+    let h = b.tabs[i].host
+    if nt.net.Url.parse(url, .None) is .Some(to) && !to.fragment.is_empty() {
+        let within = h.page.with({ mut p => p.url.without_fragment() == to.without_fragment() && p.url != to }) ?? false
+        if within {
+            nt.script.follow(h, to)
+            return .Ok(0)
+        }
+    }
+    b.go_to(i, url, false)?
+}
+
+/// Loads a URL in a new entry, or in the current one.
+fn Browser.go_to(mut b: Browser, i: u64, url: view str, replaces: bool) -> Result<u32, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.script.Js } fails { nt.proto.Failure }
+{
+    let left = nt.script.trail(b.tabs[i].host)
+    // Loading the URL that is there adds no entry, as in Chromium.
+    let same = left.urls[left.at] == url
+    let done = b.navigate(i, url)?
+    if done is .Err(_) { return done }
+    let p = b.tabs[i].past.clone()
+    p.last_key += 1
+    let stop = Stop { key: p.last_key, trail: nt.script.Trail { urls: [b.tabs[i].url.href()], at: 0 } }
+    left.urls.truncate(left.at + 1)
+    p.stops.truncate(p.at + 1)
+    if replaces || same {
+        // Entries that the old document had before this one can't come back without it.
+        p.stops[p.at] = stop
+    } else {
+        p.stops[p.at].trail = left
+        p.stops.push(stop)
+        if p.stops.len() > MAX_STOPS { let _ = p.stops.try_remove(0) }
+        p.at = p.stops.len() - 1
+    }
+    b.tabs[i].past = p
+    b.place(i)
+    done
+}
+
+fn Browser.reload(mut b: Browser, i: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.script.Js } fails { nt.proto.Failure } {
+    let trail = nt.script.trail(b.tabs[i].host)
+    let done = b.navigate(i, trail.urls[trail.at])?
+    if done is .Err(_) { return }
+    let at = b.tabs[i].past.at
+    b.tabs[i].past.stops[at].trail = trail
+    b.place(i)
+}
+
+fn Browser.history(b: Browser, i: u64) -> nt.proto.Answer {
+    let p = b.tabs[i].past.clone()
+    let entries: Vec<nt.proto.Visited> = []
+    let current: u32 = 0
+    for k in 0..p.stops.len() {
+        let is_here = k == p.at
+        let trail = if is_here { nt.script.trail(b.tabs[i].host) } else { p.stops[k].trail.clone() }
+        for j in 0..trail.urls.len() {
+            let title = ""
+            if is_here && j == trail.at {
+                current = entries.len().to_u32()
+                title = b.tabs[i].host.page.with({ mut q => nt.inspect.title(q) }) ?? ""
+            }
+            entries.push(nt.proto.Visited { entry: p.stops[k].key * KEY_STEP + j.to_u32(), url: trail.urls[j].clone(), title })
+        }
+    }
+    .History { at: current, entries }
+}
+
+/// Goes to an entry by its number.
+fn Browser.visit(mut b: Browser, i: u64, entry: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.script.Js } fails { nt.proto.Failure } {
+    let index = (entry % KEY_STEP).to_u64()
+    let here = nt.script.trail(b.tabs[i].host)
+    for k in 0..b.tabs[i].past.stops.len() {
+        if b.tabs[i].past.stops[k].key != entry / KEY_STEP { continue }
+        if k == b.tabs[i].past.at {
+            if index >= here.urls.len() { break }
+            nt.script.go_within(b.tabs[i].host, index.to_i32() - here.at.to_i32())
+            return
+        }
+        let trail = b.tabs[i].past.stops[k].trail.clone()
+        if index >= trail.urls.len() { break }
+        trail.at = index
+        let done = b.navigate(i, trail.urls[index])?
+        // The page stays where it was, as when a file is gone.
+        if done is .Err(_) { return }
+        let old = b.tabs[i].past.at
+        b.tabs[i].past.stops[old].trail = here
+        b.tabs[i].past.stops[k].trail = trail
+        b.tabs[i].past.at = k
+        b.place(i)
+        return
+    }
+    fail failure("bad_argument", "No entry with passed id", "")
+}
+
+/// Does what the page asked for by itself: another document, or a new URL for this one. Answers
+/// whether there was another document to load.
+fn Browser.follow_page(mut b: Browser, i: u64) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.script.Js } {
+    let h = b.tabs[i].host
+    let seen = b.tabs[i].url
+    let now = h.page.with({ mut p => if p.url == seen { Option.None } else { Option.Some(p.url.clone()) } })
+    if now is .Some(.Some(url)) {
+        b.tabs[i].url = url.clone()
+        b.tell(b.tabs[i].id, .Moved { url: url.href() })
+    }
+    let .Some(n) = nt.script.take_navigation(h) else { return false }
+    if n.delta != 0 {
+        if b.history(i) is .History { at, entries } {
+            let to = at.to_i64() + n.delta.to_i64()
+            if to >= 0 && to < entries.len().to_i64() { let _ = try b.visit(i, entries[to.to_u64()].entry) }
+        }
+    } else if n.reloads { let _ = try b.reload(i) } else { let _ = try b.go_to(i, n.url, n.replaces) }
+    true
+}
