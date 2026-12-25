@@ -113,8 +113,17 @@ SkFontStyle font_style(uint32_t weight, float stretch, uint32_t slant) {
 // As FontCache::CreateFontPlatformData: drawn bolder above 500, when the face isn't bold itself.
 uint32_t with_style(sk_sp<SkTypeface> face, uint32_t weight, uint32_t slant) {
   if (!face) return 0;
+#ifdef __APPLE__
+  // FontCache::CreateFontPlatformData in font_cache_mac.mm asks for the traits. Skia's style goes by the
+  // angle, which some italic fonts give as 0.
+  CTFontRef font = SkTypeface_GetCTFontRef(face.get());
+  CTFontSymbolicTraits has = font ? CTFontGetSymbolicTraits(font) : 0;
+  bool is_bold = has & kCTFontBoldTrait, is_italic = has & kCTFontItalicTrait;
+#else
   SkFontStyle has = face->fontStyle();
-  bool bold = weight > 500 && has.weight() < 600, slanted = slant != 0 && has.slant() == SkFontStyle::kUpright_Slant;
+  bool is_bold = has.weight() >= 600, is_italic = has.slant() != SkFontStyle::kUpright_Slant;
+#endif
+  bool bold = weight > 500 && !is_bold, slanted = slant != 0 && !is_italic;
   return number_of(std::move(face), bold, slanted);
 }
 #ifdef __APPLE__
