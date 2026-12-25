@@ -1,0 +1,139 @@
+/// Fetching the document of a page, and what a tab shows for documents that are not HTML.
+namespace nt.page
+
+@derive(Eq, Show)
+pub struct LoadFailed { pub reason: str }
+
+/// A document as the parser takes it.
+pub struct Fetched {
+    /// Where it came from, after redirects.
+    pub url: nt.net.Url
+    pub bytes: Vec<u8>
+    pub charset: str
+    pub status: u16
+}
+
+/// How long a server may take when nobody says otherwise, as in Playwright.
+pub const PATIENCE_MS: u64 = 30_000
+
+/// Starts to load the document at `url` for this page. [[Page.take_document]] has the answer.
+pub fn Page.navigate(mut p: Page, url: nt.net.Url) -> nt.net.RequestId {
+    p.start(nt.net.Ask.get(url, .Document, p.net_owner, nt.net.Url.blank()))
+}
+
+/// The answer to [[Page.navigate]], once it is here. Waits up to `wait_ns` for the network.
+pub fn Page.take_document(mut p: Page, id: nt.net.RequestId, wait_ns: u64) -> Option<Fetched> needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } fails { LoadFailed } {
+    let owner = p.net_owner
+    let news = p.net.with() { mut s =>
+        let _ = s.step(wait_ns)
+        s.take_news(owner)
+    } ?? []
+    for n in move news {
+        match move n {
+            .Loaded { id: at, head, body } => { if at == id { return .Some(p.shown(head, move body)?) } }
+            .Failed { id: at, reason, detail: _ } => { if at == id { fail LoadFailed { reason } } }
+            .Began { .. } | .Piece { .. } | .Ended { .. } => {}
+        }
+    }
+    .None
+}
+
+/// Loads a document and waits for it.
+pub fn Page.fetch_document(mut p: Page, url: nt.net.Url, patience_ms: u64) -> Fetched needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } fails { LoadFailed } {
+    let start = std.perf.now_ns()
+    let id = p.navigate(url)
+    let end = start + patience_ms * 1_000_000
+    while true {
+        let now = std.perf.now_ns()
+        if now >= end { break }
+        if p.take_document(id, end - now)? is .Some(d) {
+            count(mut p.times.load, start)
+            return Fetched { bytes: d.bytes.clone(), url: d.url.clone(), charset: d.charset.clone(), status: d.status }
+        }
+    }
+    let _ = p.net.with({ mut s => s.cancel(id) })
+    fail LoadFailed { reason: "net::ERR_TIMED_OUT" }
+}
+
+/// Turns an answer into HTML, as Blink's text_document.cc and image_document.cc do.
+priv fn Page.shown(mut p: Page, head: nt.net.Head, move body: Vec<u8>) -> Fetched fails { LoadFailed } {
+    if head.status == 204 || head.status == 205 { fail LoadFailed { reason: "net::ERR_ABORTED" } }
+    if head.status >= 400 && body.is_empty() { fail LoadFailed { reason: "net::ERR_HTTP_RESPONSE_CODE_FAILURE" } }
+    let url = nt.net.Url.parse(head.url, .None) ?? nt.net.Url.blank()
+    let mime = head.mime()
+    if mime.is_empty() { mime = sniffed(body) }
+    let charset = head.charset()
+    let html = match mime {
+        "text/html" => { return Fetched { url: move url, bytes: move body, charset: move charset, status: head.status } }
+        "application/xhtml+xml" | "application/xml" | "text/xml" | "image/svg+xml" => {
+            p.ledger.note(.Html, .Visual, "html.document.$mime", nt.dom.ROOT)
+            return Fetched { url: move url, bytes: move body, charset: move charset, status: head.status }
+        }
+        m if m.starts_with("image/") => IMAGE_START
+        m if m.starts_with("text/") || m == "application/json" || m.ends_with("+json") || m == "application/javascript" => TEXT_START
+        // Chromium would download it.
+        _ => { fail LoadFailed { reason: "net::ERR_ABORTED" } }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 512)
+    out.push_str(html)
+    if mime.starts_with("image/") {
+        push_escaped(mut out, std.bytes.of_str(head.url))
+        out.push_str("\"></body></html>")
+        charset = "utf-8"
+    } else {
+        push_escaped(mut out, body)
+        out.push_str("</pre></body></html>")
+    }
+    Fetched { url: move url, bytes: out.into_vec(), charset: move charset, status: head.status }
+}
+
+/// The parser drops the first line break of a `pre`, so one is put in front.
+priv const TEXT_START: str = "<!DOCTYPE html><html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><pre style=\"word-wrap: break-word; white-space: pre-wrap;\">\n"
+priv const IMAGE_START: str = "<!DOCTYPE html><html style=\"height: 100%;\"><head><meta name=\"viewport\" content=\"width=device-width, minimum-scale=0.1\"></head><body style=\"margin: 0px; height: 100%; background-color: rgb(14, 14, 14);\"><img style=\"display: block;-webkit-user-select: none;margin: auto;background-color: hsl(0, 0%, 90%);\" src=\""
+
+priv fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    for c in text {
+        match c {
+            '<' => { out.push_str("&lt;") }
+            '&' => { out.push_str("&amp;") }
+            '"' => { out.push_str("&quot;") }
+            _ => { out.push_byte(c) }
+        }
+    }
+}
+
+/// What a document without a type is, by the parts of https://mimesniff.spec.whatwg.org/ that matter
+/// for pages.
+priv fn sniffed(b: [u8]) -> str {
+    let at: u64 = 0
+    while at < b.len() && (b[at] == ' ' || b[at] == '\t' || b[at] == '\n' || b[at] == '\r' || b[at] == 12) { at += 1 }
+    let tags = ["<!doctype html", "<html", "<head", "<script", "<iframe", "<h1", "<div", "<font", "<table", "<a", "<style", "<title", "<b", "<body", "<br", "<p", "<!--"]
+    for t in tags {
+        let end = at + t.len()
+        if end <= b.len() && std.text.from_utf8_lossy(b[at..end]).eq_ignore_ascii_case(t) && (t == "<!--" || end < b.len() && (b[end] == ' ' || b[end] == '>')) { return "text/html" }
+    }
+    for i in 0..std.num.min(b.len(), 512) {
+        let c = b[i]
+        if c < 9 || c == 11 || c >= 14 && c < 27 || c > 27 && c < 32 { return "application/octet-stream" }
+    }
+    "text/plain"
+}
+
+/// Loads a page without running scripts, which it reports in the ledger. `nt.script` has the real
+/// driver; this one serves tests and engine parts that need no JavaScript.
+pub fn Page.load_static(mut p: Page, url: view str) needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } fails { LoadFailed } {
+    let .Some(full) = nt.net.Url.parse(url, .None) else { fail LoadFailed { reason: "net::ERR_INVALID_URL" } }
+    let end = std.perf.now_ns() + PATIENCE_MS * 1_000_000
+    let doc = p.fetch_document(full, PATIENCE_MS)?
+    p.begin(with_fragment(doc.url, full), doc.bytes, doc.charset)
+    while p.advance() is .Script { node, line: _ } { p.ledger.note(.Script, .Behavior, "js.not-run", node.node) }
+    p.ready = .Interactive
+    while p.loads_pending() > 0 && std.perf.now_ns() < end { let _ = p.wait(100_000_000) }
+    p.later.clear()
+    p.ready = .Complete
+}
+
+/// The fragment never goes to a server, and stays when it redirects without one.
+pub fn with_fragment(url: nt.net.Url, from: nt.net.Url) -> nt.net.Url {
+    if url.fragment.is_empty() { nt.net.Url { fragment: from.fragment.clone(), ..url.clone() } } else { url.clone() }
+}
