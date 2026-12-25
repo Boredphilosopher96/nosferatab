@@ -18,6 +18,22 @@ pub enum Trouble {
     OffScreen
     /// Another element is in front of its middle.
     Covered
+    ReadOnly
+    /// It is nothing that takes text.
+    NotEditable
+    /// The field doesn't accept this value, or the `select` has no such option.
+    BadValue
+}
+
+/// What the element must be, besides visible.
+@derive(Copy, Eq, Show)
+pub enum Need {
+    /// Still, and in front of everything else at its middle.
+    Hover
+    /// That, and enabled.
+    Click
+    /// Enabled, and a field that takes text.
+    Fill
 }
 
 @derive(Copy, Eq, Show)
@@ -36,7 +52,7 @@ pub struct Spot { pub node: nt.base.NodeRef, pub x: f64, pub y: f64 }
 priv struct Look { trouble: Option<Trouble>, by: nt.base.NodeRef, x: f64, y: f64, box: nt.page.CssRect }
 
 /// One look at the element. Brings layout up to date, and scrolls to an element that could be used.
-priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, enabled: bool) -> Look needs { nt.text.Shaper } {
+priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, need: Need) -> Look needs { nt.text.Shaper } {
     let look = Look { trouble: .Some(.Missing), by: no_node(), x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
     // Also when the element is missing, or [[has_changed]] would find the page changed for ever.
     p.bring_to(.Paint)
@@ -46,7 +62,11 @@ priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, enabled: bool) -> Lo
     if box.w <= 0.0 || box.h <= 0.0 || !p.is_visible(n) { return look }
     look.box = box
     look.trouble = .Some(.Disabled)
-    if enabled && is_out_of_use(p, n) { return look }
+    if need != .Hover && is_out_of_use(p, n) { return look }
+    if need == .Fill {
+        look.trouble = if !is_fillable(p, n) { .Some(.NotEditable) } else if is_read_only(p, n) { .Some(.ReadOnly) } else { .None }
+        return look
+    }
     look.trouble = .Some(.OffScreen)
     if p.reveal(n, nt.page.CENTER_IF_HIDDEN, nt.page.CENTER_IF_HIDDEN, false, true) { look.box = p.border_box(n) ?? box }
     let boxes: Vec<nt.page.CssRect> = []
@@ -90,6 +110,19 @@ priv fn is_out_of_use(p: nt.page.Page, n: nt.base.NodeId) -> bool {
     false
 }
 
+priv fn is_fillable(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if p.is_text_field(n) || p.is_html(n, nt.base.names.SELECT) || p.is_editing_host(n) { return true }
+    p.doc.input_type(n) is .Some(t) && is_picked(t)
+}
+
+/// The types whose value is set at once, because they have no text to type into.
+priv fn is_picked(t: nt.dom.InputType) -> bool {
+    match t {
+        .Color | .Date | .DatetimeLocal | .Month | .Range | .Time | .Week => true
+        _ => false
+    }
+}
+
 /// Whether a click that lands on `hit` counts as one on `n`: inside it, inside the button or link
 /// that `n` is part of, or on the label of `n`.
 priv fn is_reached(p: nt.page.Page, n: nt.base.NodeId, hit: nt.base.NodeId) -> bool {
@@ -131,64 +164,141 @@ priv fn has_changed(h: Host, m: Mark) -> bool {
     h.page.with({ mut p => p.stale > .Paint || p.doc.version() != m.version }) ?? true
 }
 
-/// Runs the page until the element that `find` names can be used, or until page time `limit` in ns.
-/// `find` is asked again after each change, because pages replace elements. With `hover` the pointer
-/// goes there, and the element must still be in front afterwards.
-pub fn wait_until_usable(h: Host, limit: u64, enabled: bool, hover: bool, modifiers: u32, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
-    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
+/// What an agent asks for.
+pub enum Gesture {
+    /// Clicks `count` times, as Playwright's `click` and `dblclick` do.
+    Click { button: i32, count: u32 }
+    Hover
+    /// Turns the wheel over the element.
+    Scroll { dx: f64, dy: f64 }
+    /// Gives a field a new value with the events that a user would cause: focus, one input, and
+    /// `change` when the field loses focus. A `select` gets the option with this value or label. For
+    /// the label of a field it fills the field.
+    Fill { text: str }
+}
+
+/// An action that waits for its element. While [[Attempt.is_due]], find the element and call
+/// [[Attempt.step]]. In between the page must run.
+@derive(Copy)
+pub struct Attempt { priv last: Option<nt.page.CssRect>, priv mark: Option<Mark>, priv stuck: Stuck }
+
+pub fn Attempt.new() -> Attempt { Attempt { last: .None, mark: .None, stuck: Stuck { why: .Missing, node: no_node(), by: no_node() } } }
+
+/// What it is waiting for.
+pub fn Attempt.stuck(a: Attempt) -> Stuck { a.stuck }
+
+/// Whether anything changed since the last step. Nothing else can make the action possible.
+pub fn Attempt.is_due(t: Attempt, h: Host) -> bool {
+    match t.mark { .Some(m) => has_changed(h, m), .None => true }
+}
+
+/// Acts if the element can be used now, and answers where. `None` means not yet. Look the element up
+/// again for each step, because pages replace elements. The pointer goes to the element first, and the
+/// element must still be in front afterwards, except to fill it.
+pub fn Attempt.step(mut t: Attempt, h: Host, action: Gesture, modifiers: u32, target: nt.base.NodeRef) -> Option<Result<Spot, Stuck>>
+    needs { Js, nt.text.Shaper }
 {
-    let last: Option<nt.page.CssRect> = .None
-    loop {
-        let node = find(h)
-        let look = h.page.with({ mut p => examine(mut p, node, enabled) })
-        let .Some(l) = look else { return .Err(Stuck { why: .Missing, node, by: no_node() }) }
+    let need = match action { .Click { .. } => Need.Click, .Fill { .. } => Need.Fill, _ => Need.Hover }
+    // Hovering can move the element, so its new place is worth another look at once.
+    let node = if need == .Fill { field_behind(h, target) } else { target }
+    for _ in 0..3 {
+        let l = h.page.with({ mut p => examine(mut p, node, need) })?
         // Only animation frames move a box from one frame to the next.
         let animated = h.realm({ mut r => r.frames.is_wanted() }) == .Some(true)
-        let still = !animated || last == .Some(l.box)
-        last = if l.trouble.is_none() || l.trouble == .Some(.Covered) { .Some(l.box) } else { .None }
-        let trouble = l.trouble
-        let by = l.by
-        if trouble.is_none() && !still { trouble = .Some(.Moving) }
-        if trouble.is_none() {
-            if !hover { return .Ok(Spot { node, x: l.x, y: l.y }) }
-            mouse(h, Mouse { kind: .Move, x: l.x, y: l.y, modifiers })
-            let again = h.page.with({ mut p => examine(mut p, node, enabled) })
-            let .Some(a) = again else { return .Err(Stuck { why: .Missing, node, by: no_node() }) }
-            if a.trouble.is_none() && a.x == l.x && a.y == l.y { return .Ok(Spot { node, x: l.x, y: l.y }) }
-            trouble = if a.trouble.is_none() { .Some(.Moving) } else { a.trouble }
-            by = a.by
-            // Hovering moved it, so the new place is worth another look at once.
-            if a.trouble.is_none() && last != .Some(a.box) { continue }
+        let still = need == .Fill || !animated || t.last == .Some(l.box)
+        t.last = if l.trouble.is_none() || l.trouble == .Some(.Covered) { .Some(l.box) } else { .None }
+        t.stuck = Stuck { why: l.trouble ?? .Moving, node, by: l.by }
+        if l.trouble.is_some() || !still { break }
+        let spot = Spot { node, x: l.x, y: l.y }
+        if action is .Fill { text } { return .Some(if fill_now(h, node, text) { .Ok(spot) } else { .Err(Stuck { why: .BadValue, node, by: no_node() }) }) }
+        mouse(h, Mouse { kind: .Move, x: l.x, y: l.y, modifiers })
+        let again = h.page.with({ mut p => examine(mut p, node, need) })?
+        if again.trouble.is_none() && again.x == l.x && again.y == l.y {
+            do_at(h, l.x, l.y, action, modifiers)
+            return .Some(.Ok(spot))
         }
-        let mark = mark_of(h, trouble == .Some(.Moving))
-        if !run_while_busy(h, limit, { x => has_changed(x, mark) }) { return .Err(Stuck { why: trouble ?? .Moving, node, by }) }
+        t.stuck = Stuck { why: again.trouble ?? .Moving, node, by: again.by }
+        if again.trouble.is_some() || t.last == .Some(again.box) { break }
+    }
+    t.mark = .Some(mark_of(h, t.stuck.why == .Moving))
+    .None
+}
+
+/// Does it at a point, whatever is there. Only an element can be filled.
+pub fn gesture_at(h: Host, x: f64, y: f64, action: Gesture, modifiers: u32) needs { Js, nt.text.Shaper } {
+    mouse(h, Mouse { kind: .Move, x, y, modifiers })
+    do_at(h, x, y, action, modifiers)
+}
+
+priv fn do_at(h: Host, x: f64, y: f64, action: Gesture, modifiers: u32) needs { Js, nt.text.Shaper } {
+    match action {
+        .Click { button, count } => {
+            for i in 0..count {
+                for kind in [MouseKind.Down, MouseKind.Up] { mouse(h, Mouse { kind, x, y, button, clicks: i + 1, modifiers }) }
+            }
+        }
+        .Scroll { dx, dy } => wheel(h, Wheel { x, y, dx, dy, modifiers })
+        .Hover | .Fill { .. } => {}
     }
 }
 
-/// Clicks `count` times, as Playwright's `click` and `dblclick` do.
-pub fn click_when_ready(h: Host, limit: u64, button: i32, count: u32, modifiers: u32, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+/// Runs the page until the action could be done, or until page time `limit` in ns.
+pub fn act_when_ready(h: Host, limit: u64, action: Gesture, modifiers: u32, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
     needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
 {
-    let ready = wait_until_usable(h, limit, true, true, modifiers, find)
-    if ready is .Ok(s) {
-        for i in 0..count {
-            for kind in [MouseKind.Down, MouseKind.Up] { mouse(h, Mouse { kind, x: s.x, y: s.y, button, clicks: i + 1, modifiers }) }
+    let t = Attempt.new()
+    loop {
+        if t.step(h, action, modifiers, find(h)) is .Some(done) { return done }
+        let now = t
+        if !run_while_busy(h, limit, { x => now.is_due(x) }) { return .Err(t.stuck) }
+    }
+}
+
+/// Answers whether the field takes this value.
+priv fn fill_now(h: Host, node: nt.base.NodeRef, text: view str) -> bool needs { Js, nt.text.Shaper } {
+    focus_from_script(h, node)
+    let kind = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return Fill.Refused }
+        if p.is_text_field(n) { return Fill.Typed }
+        if p.is_editing_host(n) { return Fill.Region }
+        if p.is_html(n, nt.base.names.SELECT) {
+            for o in p.doc.options_of(n) {
+                if p.doc.option_value(o) != text && p.doc.option_label(o).trim() != text.trim() { continue }
+                p.choose(n, [o])
+                return Fill.Picked
+            }
+            return Fill.Refused
+        }
+        let .Some(t) = p.doc.input_type(n) else { return Fill.Refused }
+        // Chromium turns a value it can't read into another one or into nothing.
+        if p.doc.clean_value(n, t, text) != text.trim() { return Fill.Refused }
+        p.set_value(n, text.trim())
+        Fill.Picked
+    } ?? Fill.Refused
+    match kind {
+        .Refused => { return false }
+        .Picked => fire_change(h, node, true)
+        .Region => {
+            let _ = h.page.with({ mut p => p.input.region_selected = true })
+            insert_text(h, text)
+        }
+        .Typed => {
+            let _ = select_all(h, node)
+            if text.is_empty() { let _ = press_keys(h, "Delete") } else { insert_text(h, text) }
         }
     }
-    ready
+    true
 }
 
-pub fn hover_when_ready(h: Host, limit: u64, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
-    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
-{
-    wait_until_usable(h, limit, false, true, 0, find)
-}
+@derive(Copy, Eq)
+priv enum Fill { Refused, Picked, Region, Typed }
 
-/// Turns the wheel over an element.
-pub fn scroll_when_ready(h: Host, limit: u64, dx: f64, dy: f64, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
-    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
-{
-    let ready = wait_until_usable(h, limit, false, true, 0, find)
-    if ready is .Ok(s) { wheel(h, Wheel { x: s.x, y: s.y, dx, dy }) }
-    ready
+/// The field that a label is for, and any other element itself.
+priv fn field_behind(h: Host, node: nt.base.NodeRef) -> nt.base.NodeRef {
+    h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return node }
+        if !p.is_html(n, nt.base.names.LABEL) { return node }
+        let c = p.labeled_control(n)
+        if c.is_none() { node } else { p.doc.handle(c) }
+    } ?? node
 }
