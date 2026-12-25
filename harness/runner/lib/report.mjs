@@ -20,11 +20,19 @@ export function detail(r) {
   else if (p.reason === 'size') parts.push(`screenshot is ${p.actual.join('x')}, expected ${p.expected.join('x')}`);
   else if (p.status === 'fail') parts.push(`pixels: ${p.differing} differ (${(p.ratio * 100).toFixed(2)}%)`);
   if (s.status === 'missing') parts.push('styles not reported');
+  else if (s.status === 'unknown') parts.push(`styles: ${s.excused} values wait for the right layout`);
   else if (s.status === 'fail') {
     const top = Object.entries(s.properties).slice(0, 3).map(([k, n]) => `${k} x${n}`).join(', ');
     parts.push(`styles: ${s.differing}/${s.elements} elements${top ? ` (${top})` : ''}`);
   }
   return parts.join('; ');
+}
+
+// One row of the results table that shows progress over time.
+export function resultRow(report, commit, date) {
+  const s = report.summary;
+  const cell = (t) => `${t.passed} (${Math.round(t.rate * 100)}%)`;
+  return `| ${date} | ${commit} | ${report.platform} | ${s.total} | ${ASPECTS.map((a) => cell(s[a])).join(' | ')} | ${cell(s)} | ${report.honesty?.unreported.length ?? ''} |\n`;
 }
 
 export function markdown(report, expectations) {
@@ -37,6 +45,9 @@ export function markdown(report, expectations) {
   for (const [g, t] of Object.entries(s.groups)) out.push(`| ${g} | ${t.passed}/${t.total} | ${pct(t)} |`);
   if (expectations?.regressions.length) out.push('', '**Regressions**', '', ...expectations.regressions.map((id) => `- ${id}`));
   if (expectations?.improvements.length) out.push('', '**Newly passing**', '', ...expectations.improvements.map((id) => `- ${id}`));
+  const { unreported = [], falseAlarms = [] } = report.honesty ?? {};
+  if (unreported.length) out.push('', '**Wrong, but the browser reported no gap that explains it**', '', ...unreported.map((id) => `- ${id}`));
+  if (falseAlarms.length) out.push('', '**Gaps reported in cases that match**', '', ...falseAlarms.map((g) => `- ${g}`));
   const failing = report.cases.filter((r) => r.status !== 'pass');
   if (failing.length) {
     out.push('', '<details><summary>Failing cases</summary>', '');
