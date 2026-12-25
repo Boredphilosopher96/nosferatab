@@ -139,7 +139,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
-| 2 | `nt.proto` | `agent/proto/commands.blood` | Commands and results |
+| 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
@@ -149,7 +149,12 @@ list dependencies.
 | 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
-| 10 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+| 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
+| 11 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+
+The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
+They can't name `nt.driver`; `app` connects the two, and later the broker does. `Browser.submit` never
+waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
