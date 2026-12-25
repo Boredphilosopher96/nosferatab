@@ -1,0 +1,298 @@
+/// `border-collapse: collapse`: which border is drawn on each edge between cells, after
+/// table_borders.cc in Blink.
+///
+/// Half of each edge belongs to the cells on either side of it, so the widths have to be known
+/// before layout. The boxes of the table then get styles with exactly the border they use. That way
+/// neither the layout of their content nor any reader of the result has to know about collapsing.
+namespace nt.layout
+
+@derive(Copy, Eq, Show)
+pub enum BoxSide { Top, Right, Bottom, Left }
+
+/// One edge of a grid square. The border comes from `side` of the box with style `style`.
+@derive(Copy, Eq, Show)
+pub struct CollapsedEdge {
+    /// 0 when nothing is drawn.
+    pub style: nt.base.StyleId
+    /// Side in the lowest two bits, then whether the edge is inside a cell and must stay empty, then
+    /// where the box came in the order of precedence.
+    priv bits: u32
+}
+
+priv const INSIDE_CELL: u32 = 4
+/// More squares than this keep their borders apart, so that a page can't use up the memory.
+priv const MAX_EDGES: u64 = 16_000_000
+
+@inline pub fn CollapsedEdge.is_empty(e: CollapsedEdge) -> bool { e.style.raw == 0 }
+pub fn CollapsedEdge.side(e: CollapsedEdge) -> BoxSide {
+    match e.bits & 3 { 0 => .Top, 1 => .Right, 2 => .Bottom, _ => .Left }
+}
+/// Where edges meet, the one with the lowest number goes over the others of its width.
+@inline pub fn CollapsedEdge.order(e: CollapsedEdge) -> u32 { e.bits >> 3 }
+
+pub fn border_at(styles: nt.style.Styles, style: nt.base.StyleId, side: BoxSide) -> nt.style.Border {
+    let b = styles.border_of(style)
+    match side { .Top => b.top, .Right => b.right, .Bottom => b.bottom, .Left => b.left }
+}
+
+/// Edges row by row. Each square has two: the one before it in reading order, then the one above it.
+/// There is one more square than there are columns, and one more row, for the last edges.
+@derive(Eq, Show)
+pub struct CollapsedBorders {
+    pub edges: Vec<CollapsedEdge>
+    pub columns: u32
+    pub rows: u32
+    /// How many squares of a row Blink keeps edges for. See [[CollapsedBorders.last_edge]].
+    fitted: u32
+}
+
+@inline pub fn CollapsedBorders.before(b: CollapsedBorders, row: u32, column: u32) -> CollapsedEdge { b.edges[b.at(row, column)] }
+@inline pub fn CollapsedBorders.above(b: CollapsedBorders, row: u32, column: u32) -> CollapsedEdge { b.edges[b.at(row, column) + 1] }
+@inline fn CollapsedBorders.at(b: CollapsedBorders, row: u32, column: u32) -> u64 {
+    (row.to_u64() * (b.columns + 1).to_u64() + column.to_u64()) * 2
+}
+
+/// A part of the grid whose outline a box may draw.
+@derive(Copy)
+struct Squares { row: u32, column: u32, rows: u32, columns: u32 }
+
+/// How strong a style is when widths are equal. EBorderStyle in Blink, after CollapsedBorderStyle.
+priv fn strength(s: nt.style.LineStyle) -> u8 {
+    match s {
+        .None => 0
+        .Hidden => 1
+        .Outset | .Groove => 3
+        .Inset | .Ridge => 5
+        .Dotted => 6
+        .Dashed => 7
+        .Solid => 8
+        .Double => 9
+    }
+}
+
+struct Collapser { rtl: bool, order: u32, out: CollapsedBorders }
+
+/// MergeBorders in Blink.
+fn Collapser.draw(mut c: Collapser, styles: nt.style.Styles, style: nt.base.StyleId, s: Squares) {
+    if s.rows == 0 || s.columns == 0 || c.out.edges.is_empty() || !has_border(styles, style) { return }
+    let b = styles.border_of(style)
+    let end_style = if c.rtl { b.left.style } else { b.right.style }
+    let reaches_end = end_style != .None || b.top.style != .None || b.bottom.style != .None
+    c.out.fitted = std.num.max(c.out.fitted, s.column + 1 + (if reaches_end { s.columns } else { 1 }))
+    let step: u64 = 2
+    let down_ = (c.out.columns + 1).to_u64() * 2
+    let first = c.out.at(s.row, s.column)
+    c.draw_line(styles, style, .Top, first + 1, step, s.columns)
+    c.draw_line(styles, style, .Bottom, first + 1 + s.rows.to_u64() * down_, step, s.columns)
+    c.draw_line(styles, style, if c.rtl { .Right } else { .Left }, first, down_, s.rows)
+    c.draw_line(styles, style, if c.rtl { .Left } else { .Right }, first + s.columns.to_u64() * 2, down_, s.rows)
+}
+
+priv fn has_border(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
+    if styles.style(style).border == 0 { return false }
+    let b = styles.border_of(style)
+    b.top.style != .None || b.right.style != .None || b.bottom.style != .None || b.left.style != .None
+}
+
+fn Collapser.draw_line(mut c: Collapser, styles: nt.style.Styles, style: nt.base.StyleId, side: BoxSide, first: u64, step: u64, count: u32) {
+    let b = border_at(styles, style, side)
+    if b.style == .None { return }
+    let edge = CollapsedEdge { style, bits: c.order << 3 | match side { .Top => 0, .Right => 1, .Bottom => 2, .Left => 3 } }
+    let at = first
+    for _ in 0..count {
+        // Neighbors often have the same style, and the first of equals stays.
+        let old = c.out.edges[at]
+        if old.bits & INSIDE_CELL == 0 && (old.is_empty() || wins(b, border_at(styles, old.style, old.side()))) { c.out.edges[at] = edge }
+        at += step
+    }
+}
+
+/// IsSourceMoreSpecificThanEdge in Blink.
+priv fn wins(b: nt.style.Border, old: nt.style.Border) -> bool {
+    if b.style == .Hidden { return true }
+    if old.style == .Hidden { return false }
+    if b.width != old.width { return b.width.raw > old.width.raw }
+    strength(b.style) > strength(old.style)
+}
+
+/// Nothing may be drawn inside a cell. MarkInnerBordersAsDoNotFill in Blink.
+fn Collapser.keep_inside_empty(mut c: Collapser, s: Squares) {
+    c.out.fitted = std.num.max(c.out.fitted, s.column + s.columns + 1)
+    for row in s.row..s.row + s.rows {
+        for column in s.column..s.column + s.columns {
+            let at = c.out.at(row, column)
+            if column > s.column && c.out.edges[at].is_empty() { c.out.edges[at].bits = INSIDE_CELL }
+            if row > s.row && c.out.edges[at + 1].is_empty() { c.out.edges[at + 1].bits = INSIDE_CELL }
+        }
+    }
+}
+
+/// Finds every edge's border. The first boxes win a tie: cells, then rows, sections, columns, column
+/// groups and the table. ComputeTableBorders in Blink.
+priv fn collapse_borders(input: Input, mut ledger: nt.base.Ledger, g: TableGrid) -> CollapsedBorders {
+    let styles = input.styles
+    let columns = std.num.max(g.column_count, needed_columns(input, g))
+    let rows = g.rows.len().to_u32()
+    let c = Collapser { rtl: g.rtl, order: 0, out: CollapsedBorders { edges: [], columns, rows, fitted: 0 } }
+    let draws = has_border(styles, input.style_of(g.box))
+    for cell in g.cells { draws = draws || has_border(styles, input.style_of(cell.box)) }
+    for row in g.rows { draws = draws || has_border(styles, input.style_of(row.box)) }
+    for section in g.sections { draws = draws || has_border(styles, input.style_of(section.box)) }
+    for column in g.column_boxes { draws = draws || draws_below(input, column) }
+    if !draws || columns == 0 || rows == 0 { return c.out }
+    let count = (columns + 1).to_u64() * (rows + 1).to_u64() * 2
+    if count > MAX_EDGES {
+        ledger.note(.Layout, .Visual, "layout.collapsed-borders", input.boxes.get(g.box).node)
+        return c.out
+    }
+    c.out.edges = Vec.filled(count, CollapsedEdge { style: nt.style.INITIAL, bits: 0 })
+    for r in 0..rows {
+        for k in g.rows[r.to_u64()].first_cell..g.rows[r.to_u64()].end_cell {
+            let cell = g.cells[k.to_u64()]
+            let s = Squares { row: r, column: cell.column, rows: cell.rows, columns: std.num.min(cell.columns, columns - cell.column) }
+            c.order += 1
+            c.draw(styles, input.style_of(cell.box), s)
+            if s.rows > 1 || s.columns > 1 { c.keep_inside_empty(s) }
+        }
+    }
+    for r in 0..rows {
+        c.order += 1
+        c.draw(styles, input.style_of(g.rows[r.to_u64()].box), Squares { row: r, column: 0, rows: 1, columns })
+    }
+    for section in g.sections {
+        c.order += 1
+        c.draw(styles, input.style_of(section.box), Squares { row: section.first_row, column: 0, rows: section.end_row - section.first_row, columns })
+    }
+    c.order += 1
+    let spans = column_spans(input, g, columns)
+    for s in spans {
+        if s.is_group { continue }
+        for k in s.first..s.end { c.draw(styles, input.style_of(s.box), Squares { row: 0, column: k, rows, columns: 1 }) }
+    }
+    c.order += 1
+    for s in spans { if s.is_group { c.draw(styles, input.style_of(s.box), Squares { row: 0, column: s.first, rows, columns: s.end - s.first }) } }
+    c.order += 1
+    c.draw(styles, input.style_of(g.box), Squares { row: 0, column: 0, rows, columns })
+    c.out
+}
+
+priv fn draws_below(input: Input, column: BoxId) -> bool {
+    let row = input.boxes.get(column)
+    if has_border(input.styles, row.style) { return true }
+    let at = row.first
+    while !at.is_none() {
+        if has_border(input.styles, input.boxes.get(at).style) { return true }
+        at = input.boxes.get(at).next
+    }
+    false
+}
+
+/// The columns that `<col>` elements need for themselves. ComputeMaximumNonMergeableColumnCount in Blink.
+priv fn needed_columns(input: Input, g: TableGrid) -> u32 {
+    let columns = columns_of_elements(input, g)
+    while columns.len() > 0 && columns[columns.len() - 1].is_mergeable { let _ = try columns.pop() }
+    columns.len().to_u32()
+}
+
+/// The columns that a `<col>` or `<colgroup>` stands for, cut to those that exist.
+@derive(Copy)
+struct ColumnSpan { box: BoxId, first: u32, end: u32, is_group: bool }
+
+/// In reading order, groups before their columns. VisitLayoutTableColumn in Blink.
+priv fn column_spans(input: Input, g: TableGrid, columns: u32) -> Vec<ColumnSpan> {
+    let out: Vec<ColumnSpan> = []
+    let next: u32 = 0
+    for id in g.column_boxes {
+        let row = input.boxes.get(id)
+        let first = next
+        let is_group = part_of(input.styles, row) == .Colgroup
+        let at = out.len()
+        out.push(ColumnSpan { box: id, first, end: first, is_group })
+        if row.first.is_none() { next = std.num.min(next + column_span(input, row), columns) }
+        let child = row.first
+        while !child.is_none() {
+            let c = input.boxes.get(child)
+            let end = std.num.min(next + column_span(input, c), columns)
+            if end > next { out.push(ColumnSpan { box: child, first: next, end, is_group: false }) }
+            next = end
+            child = c.next
+        }
+        out[at].end = next
+    }
+    out.retain({ (s: ColumnSpan) -> bool => s.end > s.first })
+    out
+}
+
+/// Widest border along each side of some squares, halved. GetCellBorders in Blink.
+fn CollapsedBorders.halves(b: CollapsedBorders, styles: nt.style.Styles, rtl: bool, s: Squares) -> nt.style.Sides<nt.base.Lu> {
+    if b.edges.is_empty() || s.rows == 0 || s.columns == 0 { return no_sides() }
+    if s.column >= b.fitted { return no_sides() }
+    let start = zero()
+    let end = zero()
+    let top = zero()
+    let bottom = zero()
+    for row in s.row..s.row + s.rows {
+        start = start.max(b.before(row, s.column).width(styles))
+        end = end.max(b.last_edge(row, s.column + s.columns).width(styles))
+    }
+    for column in s.column..s.column + s.columns {
+        top = top.max(b.above(s.row, column).width(styles))
+        bottom = bottom.max(b.above(s.row + s.rows, column).width(styles))
+    }
+    nt.style.Sides { top: half(top), right: half(if rtl { start } else { end }), bottom: half(bottom), left: half(if rtl { end } else { start }) }
+}
+
+/// The edge before a column, as Blink finds it for the end of a cell. It has no room for columns
+/// after the last one with a border, and looks at a later row instead, which can be seen in the
+/// widths of tables that have borders in some columns only.
+fn CollapsedBorders.last_edge(b: CollapsedBorders, row: u32, column: u32) -> CollapsedEdge {
+    let at_row = row + column / b.fitted
+    if at_row > b.rows { CollapsedEdge { style: nt.style.INITIAL, bits: 0 } } else { b.before(at_row, column % b.fitted) }
+}
+
+fn CollapsedEdge.width(e: CollapsedEdge, styles: nt.style.Styles) -> nt.base.Lu {
+    if e.is_empty() { zero() } else { border_width(border_at(styles, e.style, e.side())) }
+}
+
+/// Gives each part of a table a style with the borders and the padding that it uses. Rows, sections
+/// and tables with collapsed borders have no padding, and rows and sections no border of their own.
+priv fn use_borders(mut styles: nt.style.Styles, mut boxes: Boxes, g: TableGrid) {
+    for s in g.sections { use_sides(mut styles, mut boxes, s.box, no_sides(), true) }
+    for r in g.rows { use_sides(mut styles, mut boxes, r.box, no_sides(), true) }
+    let .Some(b) = g.borders else { return }
+    use_sides(mut styles, mut boxes, g.box, b.halves(styles, g.rtl, Squares { row: 0, column: 0, rows: b.rows, columns: b.columns }), true)
+    for r in 0..b.rows {
+        for k in g.rows[r.to_u64()].first_cell..g.rows[r.to_u64()].end_cell {
+            let c = g.cells[k.to_u64()]
+            let s = Squares { row: r, column: c.column, rows: c.rows, columns: std.num.min(c.columns, b.columns - c.column) }
+            use_sides(mut styles, mut boxes, c.box, b.halves(styles, g.rtl, s), false)
+        }
+    }
+}
+
+@inline fn Input.style_of(input: Input, box: BoxId) -> nt.base.StyleId { input.boxes.get(box).style }
+
+/// A border that takes room and paints nothing.
+priv fn unseen(width: nt.base.Lu) -> nt.style.Border {
+    nt.style.Border { width, style: if width.raw == 0 { .None } else { .Solid }, color: .Rgba(nt.base.TRANSPARENT) }
+}
+
+priv fn use_sides(mut styles: nt.style.Styles, mut boxes: Boxes, box: BoxId, w: nt.style.Sides<nt.base.Lu>, drops_padding: bool) {
+    let style = styles.style(boxes.get(box).style)
+    if style.border == 0 && w == no_sides() && (!drops_padding || style.surround == 0) { return }
+    if style.border != 0 || w != no_sides() {
+        let old = styles.border_of(boxes.get(box).style)
+        style.border = styles.add_border(nt.style.BorderGroup {
+            top: unseen(w.top), right: unseen(w.right), bottom: unseen(w.bottom), left: unseen(w.left)
+            top_left: old.top_left, top_right: old.top_right, bottom_right: old.bottom_right, bottom_left: old.bottom_left
+        })
+    }
+    if drops_padding && style.surround != 0 {
+        let old = styles.surround_of(boxes.get(box).style)
+        let none: nt.css.Length = .Px(zero())
+        style.surround = styles.add_surround(nt.style.SurroundGroup {
+            margin: old.margin, inset: old.inset, padding: nt.style.Sides { top: none, right: none, bottom: none, left: none }, quirky: old.quirky
+        })
+    }
+    boxes.rows[box.at()].style = styles.add(style)
+}
