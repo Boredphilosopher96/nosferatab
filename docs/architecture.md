@@ -124,8 +124,10 @@ most pages can't have their own isolate either.
 | *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
 | *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
-Our figures add up measured parts, with 0.3 MB for a page of 1,000 elements and 1.5 MB for fonts.
-They become a promise only when `lanes` measures them.
+Our figures add up measured parts, with 0.3 MB for a page of 1,000 elements and 1.5 MB for fonts. V8's
+own part of `shared` was then measured on the M1 Max, with a collection when a page has loaded and
+compressed pointers: 5.2 MB for 1 context, 10.1 for 10 and 32 for 50. That leaves us about 6 MB at 10 and
+24 MB at 50 for everything else. The totals become a promise only when `lanes` measures them.
 
 A **lane** is one thread with one V8 isolate and at most four contexts. A context stays in its lane,
 since V8 objects can't move between isolates.
@@ -154,8 +156,8 @@ opened (`exclusive`), which is right for measuring a page's performance.
 
 **How can a trap end only one context?** In a program, a failed check ends the process. In a *library*,
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
-this on Linux: 200 of 200 traps were caught, also inside the thread pool and under a C callback, while
-other threads kept working. So nosferatab is a small C `main` linked with Blood built as a library, and
+this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
+callback, while other threads kept working. So nosferatab is a small C `main` linked with Blood built as a library, and
 every entry into a lane is an exported function.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
