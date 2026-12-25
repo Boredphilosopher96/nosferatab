@@ -1,0 +1,322 @@
+/// `MessageChannel`, `window.postMessage`, `structuredClone` and `requestIdleCallback`. After Blink's
+/// core/messaging/message_port.cc and core/scheduler/scripted_idle_task_controller.cc.
+namespace nt.script
+
+const NEW_CHANNEL: u32 = 0x5400
+const CHANNEL_FIRST: u32 = 0x5401
+const CHANNEL_SECOND: u32 = 0x5402
+const POST_TO_PORT: u32 = 0x5403
+const START_PORT: u32 = 0x5404
+const CLOSE_PORT: u32 = 0x5405
+const POST_TO_WINDOW: u32 = 0x5406
+const STRUCTURED_CLONE: u32 = 0x5407
+const REQUEST_IDLE: u32 = 0x5410
+const CANCEL_IDLE: u32 = 0x5411
+const TIME_REMAINING: u32 = 0x5412
+const DID_TIME_OUT: u32 = 0x5413
+
+/// An idle period is at most this long, in ms.
+priv const IDLE_MS: f64 = 50.0
+
+/// More than any page moves at once. Keeps a made-up `length` from holding up the engine.
+priv const TRANSFER_MAX: u64 = 10_000
+
+priv struct Port {
+    peer: u32
+    is_live: bool
+    is_started: bool
+    is_closed: bool
+    /// Messages that came before the port was started.
+    early: Vec<Value>
+    /// Keeps the wrapper while it has listeners.
+    held: Value
+}
+
+pub struct Ports { priv rows: Vec<Port>, priv free: Vec<u32> }
+
+pub fn Ports.new() -> Ports { Ports { rows: [], free: [] } }
+
+priv fn Ports.add(mut s: Ports) -> u32 {
+    let port = Port { peer: 0, is_live: true, is_started: false, is_closed: false, early: [], held: Value { raw: 0 } }
+    if (try s.free.pop()).ok() is .Some(id) {
+        s.rows[id.to_u64()] = move port
+        return id
+    }
+    s.rows.push(move port)
+    (s.rows.len() - 1).to_u32()
+}
+pub fn Ports.held(s: Ports, id: u32) -> Option<Value> { if id.to_u64() < s.rows.len() { .Some(s.rows[id.to_u64()].held) } else { .None } }
+pub fn Ports.hold(mut s: Ports, id: u32, v: Value) { s.rows[id.to_u64()].held = v }
+
+/// A pair of ports is freed when neither has a wrapper left, because each names the other.
+/// Messages that no one will read are added to `gone`.
+pub fn Ports.release(mut s: Ports, id: u32, mut gone: Vec<Value>) {
+    let at = id.to_u64()
+    if at >= s.rows.len() || !s.rows[at].is_live { return }
+    s.rows[at].is_live = false
+    for v in std.mem.take(mut s.rows[at].early) { gone.push(v) }
+    s.rows[at].is_closed = true
+    let peer = s.rows[at].peer
+    if s.rows[peer.to_u64()].is_live { return }
+    s.free.push(id)
+    s.free.push(peer)
+}
+
+priv struct IdleCallback { id: u32, world: World, function: Value, due: Option<f64> }
+
+pub struct Idle {
+    priv waiting: Vec<IdleCallback>
+    priv last: u32
+    /// Page time at which the running callback should stop, and whether its timeout called it.
+    priv deadline: f64
+    priv timed_out: bool
+}
+
+pub fn Idle.new() -> Idle { Idle { waiting: [], last: 0, deadline: 0.0, timed_out: false } }
+
+priv fn channel_members() -> Vec<Member> {
+    let t: Vec<Member> = [row("", .Constructor, NEW_CHANNEL, "")]
+    g(mut t, "port1", CHANNEL_FIRST)
+    g(mut t, "port2", CHANNEL_SECOND)
+    t
+}
+
+priv fn port_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    m(mut t, "postMessage", "o|o", POST_TO_PORT)
+    m(mut t, "start", "", START_PORT)
+    m(mut t, "close", "", CLOSE_PORT)
+    handler_pair(mut t, "message")
+    handler_pair(mut t, "messageerror")
+    t
+}
+
+priv fn idle_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    g(mut t, "didTimeout", DID_TIME_OUT)
+    m(mut t, "timeRemaining", "", TIME_REMAINING)
+    t
+}
+
+/// A structured clone, or `None` after throwing. `transfer` is the array of what to move instead of
+/// copying, or an object with a property of that name. For now the receiver gets a copy of these
+/// too, and the sender keeps its own. Runs JavaScript.
+priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { Js } {
+    let moved = transfer_list(c, transfer)?
+    if !moved.is_empty() { note_transfer(c) }
+    match try Js.clone(c.world, v) {
+        .Ok(copy) => .Some(copy)
+        .Err(e) => {
+            rethrow(move e)
+            .None
+        }
+    }
+}
+
+priv fn note_transfer(c: Call) {
+    let _ = c.host.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.api.transfer", nt.base.NodeId.none()) }
+}
+
+priv fn transfer_list(c: Call, given: Arg) -> Option<Vec<Value>> needs { Js } {
+    let out: Vec<Value> = []
+    if given.handle == 0 { return .Some(out) }
+    let bytes = std.bytes.Bytes.new()
+    let list = given
+    let length = option(c, list, "length", mut bytes)?
+    if length.kind != NUMBER {
+        list = option(c, given, "transfer", mut bytes)?
+        if list.handle == 0 { return .Some(out) }
+        length = option(c, list, "length", mut bytes)?
+    }
+    let i: u64 = 0
+    while i < TRANSFER_MAX && i.to_f64() < length.number {
+        let v = option(c, list, "$i", mut bytes)?
+        if v.kind == OBJECT && v.len != 0 {
+            note_transfer(c)
+        } else if v.handle != 0 { out.push(Value { raw: v.handle }) }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    match c.op {
+        NEW_CHANNEL => {
+            let id = c.host.with_web() { mut w =>
+                let a = w.ports.add()
+                let b = w.ports.add()
+                w.ports.rows[a.to_u64()].peer = b
+                w.ports.rows[b.to_u64()].peer = a
+                a
+            } ?? 0
+            // The channel object keeps both of its ports, and shares its id with the first.
+            let channel = Js.object(c.world, ObjectRef { interface: MESSAGE_CHANNEL, id })
+            for port in [id, peer_of(c.host, id)] {
+                let v = Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: port })
+                let _ = Js.keep_on(channel, v)
+                Js.drop_value(v)
+            }
+            ret_own(channel)
+        }
+        CHANNEL_FIRST => ret_own(Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: c.this.at }))
+        CHANNEL_SECOND => ret_own(Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: peer_of(c.host, c.this.at) }))
+        POST_TO_PORT => {
+            let given = own_arg(arg(args, 0), text)
+            let copy = clone_value(c, given, arg(args, 1))
+            Js.drop_value(given)
+            if copy is .Some(data) { post_to(c.host, peer_of(c.host, c.this.at), data) }
+        }
+        START_PORT => start_port(c.host, c.this.at)
+        CLOSE_PORT => close_port(c.host, c.this.at)
+        POST_TO_WINDOW => post_to_window(c, args, text)
+        STRUCTURED_CLONE => {
+            let given = own_arg(arg(args, 0), text)
+            if clone_value(c, given, arg(args, 1)) is .Some(copy) { ret_own(copy) }
+            Js.drop_value(given)
+        }
+        REQUEST_IDLE => request_idle(c, args)
+        CANCEL_IDLE => {
+            let id = arg(args, 0).number
+            let gone = c.host.with_web() { mut w =>
+                let .Some(i) = w.idle.waiting.find_index({ x => x.id.to_f64() == id }) else { return Value { raw: 0 } }
+                if w.idle.waiting.try_remove(i) is .Some(x) { x.function } else { Value { raw: 0 } }
+            } ?? Value { raw: 0 }
+            if gone.raw != 0 { Js.drop_value(gone) }
+        }
+        TIME_REMAINING => {
+            let now = c.host.realm({ mut r => r.now_ms() }) ?? 0.0
+            // Page time can stand still while a script runs. A callback that works until its time is
+            // up must end all the same.
+            let deadline = c.host.with_web() { mut w =>
+                w.idle.deadline -= 0.005
+                w.idle.deadline
+            } ?? 0.0
+            Js.ret_number(std.num.max(deadline - now, 0.0))
+        }
+        DID_TIME_OUT => Js.ret_bool(c.host.with_web({ mut w => w.idle.timed_out }) ?? false)
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+priv fn peer_of(h: Host, id: u32) -> u32 {
+    h.with_web({ mut w => if id.to_u64() < w.ports.rows.len() { w.ports.rows[id.to_u64()].peer } else { 0 } }) ?? 0
+}
+
+/// Queues a message for a port. The port owns `data` from here on.
+priv fn post_to(h: Host, port: u32, data: Value) needs { Js } {
+    let state = h.with_web() { mut w =>
+        let at = port.to_u64()
+        if at >= w.ports.rows.len() || w.ports.rows[at].is_closed { return 0u8 }
+        if w.ports.rows[at].is_started { return 2u8 }
+        w.ports.rows[at].early.push(data)
+        1u8
+    }
+    if state == .Some(2) { queue(h, .Web { job: .PortMessage { port, data } }) }
+    else if state != .Some(1) { Js.drop_value(data) }
+}
+
+pub fn start_port(h: Host, id: u32) {
+    let early = h.with_web() { mut w =>
+        let at = id.to_u64()
+        if at >= w.ports.rows.len() || w.ports.rows[at].is_started { return Vec.new<Value>() }
+        w.ports.rows[at].is_started = true
+        std.mem.take(mut w.ports.rows[at].early)
+    } ?? []
+    for data in early { queue(h, .Web { job: .PortMessage { port: id, data } }) }
+}
+
+priv fn close_port(h: Host, id: u32) needs { Js } {
+    let gone: Vec<Value> = []
+    let _ = h.with_web() { mut w =>
+        if id.to_u64() >= w.ports.rows.len() { return }
+        for at in [id.to_u64(), w.ports.rows[id.to_u64()].peer.to_u64()] {
+            // Messages on their way to the other port still arrive.
+            if at == id.to_u64() { for v in std.mem.take(mut w.ports.rows[at].early) { gone.push(v) } }
+            w.ports.rows[at].is_closed = true
+            if w.ports.rows[at].held.raw != 0 {
+                gone.push(w.ports.rows[at].held)
+                w.ports.rows[at].held = Value { raw: 0 }
+            }
+        }
+    }
+    for v in gone { Js.drop_value(v) }
+}
+
+priv fn deliver_to_port(h: Host, id: u32, data: Value) needs { Js } {
+    fire_message(h, .Object { object: ObjectRef { interface: MESSAGE_PORT, id } }, data, "")
+}
+
+/// Fires `message` and lets go of `data`.
+priv fn fire_message(h: Host, target: Target, data: Value, origin: view str) needs { Js } {
+    if prepare_event(h, MESSAGE_EVENT, "message") is .Some(e) {
+        hold_field(h, e, MESSAGE_EVENT, "data", data)
+        if origin.len() > 0 {
+            set_event_field(h, e.id, field_key(MESSAGE_EVENT, "origin"), .Text { text: origin.to_owned() })
+            set_event_field(h, e.id, field_key(MESSAGE_EVENT, "source"), .Target { target: .Window })
+        }
+        send_event(h, e, target)
+    }
+    Js.drop_value(data)
+}
+
+/// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin })`.
+priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } {
+    let second = arg(args, 1)
+    let wanted = "/"
+    if second.kind == OBJECT {
+        let bytes = std.bytes.Bytes.new()
+        let .Some(found) = option(c, second, "targetOrigin", mut bytes) else { return }
+        if found.kind == TEXT { wanted = property_text(bytes) }
+    } else if second.kind != UNDEFINED { wanted = arg_string(args, 1, text) }
+    let own = c.host.page.with({ mut p => origin_of(p.url) }) ?? "null"
+    if wanted != "*" && wanted != "/" {
+        let .Some(u) = nt.net.Url.parse(wanted, .None) else {
+            return Js.throw_dom("SyntaxError", "Invalid target origin '$wanted' in a call to 'postMessage'.")
+        }
+        // Meant for another page, as when a frame navigated away.
+        if origin_of(u) != own || own == "null" { return }
+    }
+    let given = own_arg(arg(args, 0), text)
+    let copy = clone_value(c, given, if second.kind == OBJECT { second } else { arg(args, 2) })
+    Js.drop_value(given)
+    // A document without an origin says "null", and so does a local file.
+    let origin = if own == "file://" { "null" } else { own }
+    if copy is .Some(data) { queue(c.host, .Web { job: .WindowMessage { data, origin } }) }
+}
+
+// Idle callbacks
+
+priv fn request_idle(c: Call, args: [Arg]) needs { Js } {
+    let bytes = std.bytes.Bytes.new()
+    let .Some(timeout) = option(c, arg(args, 1), "timeout", mut bytes) else { return }
+    let function = Js.keep(Value { raw: arg(args, 0).handle })
+    let now = c.host.realm({ mut r => r.now_ms() }) ?? 0.0
+    let due: Option<f64> = if timeout.kind == NUMBER && timeout.number > 0.0 { .Some(now + timeout.number) } else { .None }
+    let id = c.host.with_web() { mut w =>
+        w.idle.last += 1
+        w.idle.waiting.push(IdleCallback { id: w.idle.last, world: c.world, function, due })
+        w.idle.last
+    }
+    Js.ret_number((id ?? 0).to_f64())
+}
+
+/// Runs the oldest idle callback, because nothing else is ready. Or with `overdue`, one whose
+/// timeout has passed. Answers whether there was one.
+pub fn run_idle(h: Host, overdue: bool) -> bool needs { Js } {
+    let now = h.realm({ mut r => r.now_ms() }) ?? 0.0
+    let next = h.with_web() { mut w =>
+        let .Some(i) = w.idle.waiting.find_index({ x => !overdue || (x.due ?? 1.0e300) <= now }) else { return Option.None }
+        let .Some(one) = w.idle.waiting.try_remove(i) else { return Option.None }
+        w.idle.timed_out = overdue
+        w.idle.deadline = if overdue { now } else { now + IDLE_MS }
+        Option.Some((one.world, one.function))
+    }
+    let .Some(.Some(one)) = next else { return false }
+    let deadline = Js.object(one.0, ObjectRef { interface: IDLE_DEADLINE, id: 0 })
+    let this = Js.undefined()
+    if invoke(h, one.0, one.1, this, [deadline]) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(deadline)
+    Js.drop_value(one.1)
+    true
+}
