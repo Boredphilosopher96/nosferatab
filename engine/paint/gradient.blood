@@ -1,0 +1,425 @@
+/// CSS gradients: a port of Blink's css_gradient_value.cc and of the stop handling in gradient.cc.
+namespace nt.paint
+
+@derive(Copy, Eq, Show)
+priv enum Ramp { Linear, Radial, Conic }
+
+/// `placed` is false until the stop has a position. A hint has no color of its own.
+@derive(Copy, Eq, Show)
+priv struct Stop { at: f32, color: ColorF, placed: bool, hint: bool }
+
+/// Ready for [[List.gradient]]. `geometry` is described at [[OP_GRADIENT]].
+@derive(Eq, Show)
+pub struct Gradient {
+    ramp: Ramp
+    repeats: bool
+    space: nt.css.ColorSpace
+    hue: Hue
+    geometry: [f32; 6]
+    stops: Vec<Stop>
+    /// Some color had to be mixed in sRGB although the gradient asks for another space.
+    mixed_roughly: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum Hue { Shorter, Longer, Increasing, Decreasing }
+
+/// What precedes the stops: direction, shape, position and color space.
+@derive(Copy)
+priv struct Setup {
+    angle: Option<f64>
+    /// -1 for left or top, 1 for right or bottom, 0 if not named.
+    side_x: i32
+    side_y: i32
+    circle: bool
+    size: u16
+    radius_x: Option<f32>
+    radius_y: Option<f32>
+    center: PointF
+    space: Option<nt.css.ColorSpace>
+    hue: Hue
+}
+
+priv fn is_gradient(v: nt.css.Value) -> bool { v is .Func { name, .. } && ramp_of(name.raw) is .Some(_) }
+
+priv fn ramp_of(name: u16) -> Option<Ramp> {
+    match name {
+        nt.css.kw.LINEAR_GRADIENT | nt.css.kw.REPEATING_LINEAR_GRADIENT | nt.css.kw.WEBKIT_LINEAR_GRADIENT
+            | nt.css.kw.WEBKIT_REPEATING_LINEAR_GRADIENT => .Some(.Linear)
+        nt.css.kw.RADIAL_GRADIENT | nt.css.kw.REPEATING_RADIAL_GRADIENT => .Some(.Radial)
+        nt.css.kw.CONIC_GRADIENT | nt.css.kw.REPEATING_CONIC_GRADIENT => .Some(.Conic)
+        _ => .None
+    }
+}
+
+/// Whether every px of a tile is covered. Gradient::KnownToBeOpaque.
+priv fn is_opaque_gradient(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value) -> bool {
+    let .Func { name, args } = v else { return false }
+    if ramp_of(name.raw) is .None { return false }
+    for i in 0..args.len() {
+        if i == 0 && is_setup(args[0]) || is_hint(args[i]) { continue }
+        let .Some(c) = color_in(styles, id, part(args[i], 0)) else { return false }
+        if c.a != 1.0 { return false }
+    }
+    true
+}
+
+/// The first argument if it is not a stop. A stop starts with its color, and the first can't be a hint.
+priv fn is_setup(v: nt.css.Value) -> bool {
+    match part(v, 0) {
+        .Num { .. } => true
+        .Kw(k) => k.raw != nt.css.kw.CURRENTCOLOR
+        .Func { name, .. } => name.raw is nt.css.kw.CALC | nt.css.kw.MIN | nt.css.kw.MAX | nt.css.kw.CLAMP
+        _ => false
+    }
+}
+
+/// A place between two stops where their colors are mixed evenly.
+priv fn is_hint(v: nt.css.Value) -> bool {
+    part_count(v) == 1 && (length_in(v, 1.0) is .Some(_) || degrees_in(v) is .Some(_))
+}
+
+/// The gradient `v` for a tile of `w` by `h` px, or `None` if `v` is something else.
+priv fn gradient_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value, w: f32, h: f32) -> Option<Gradient> {
+    let .Func { name, args } = v else { return .None }
+    let ramp = ramp_of(name.raw)?
+    let repeats = name.raw is nt.css.kw.REPEATING_LINEAR_GRADIENT | nt.css.kw.REPEATING_RADIAL_GRADIENT
+        | nt.css.kw.REPEATING_CONIC_GRADIENT | nt.css.kw.WEBKIT_REPEATING_LINEAR_GRADIENT
+    let prefixed = name.raw is nt.css.kw.WEBKIT_LINEAR_GRADIENT | nt.css.kw.WEBKIT_REPEATING_LINEAR_GRADIENT
+    let has_setup = args.len() > 0 && is_setup(args[0])
+    let s = Setup {
+        angle: .None, side_x: 0, side_y: 0, circle: false, size: nt.css.kw.FARTHEST_CORNER, radius_x: .None, radius_y: .None
+        center: PointF { x: w / 2.0, y: h / 2.0 }, space: .None, hue: .Shorter
+    }
+    if has_setup { read_setup(mut s, args[0], w, h) }
+    let g = Gradient { ramp, repeats, space: .Srgb, hue: s.hue, geometry: [0.0f32; 6], stops: [], mixed_roughly: false }
+    // Stop positions in px refer to this length.
+    let long: f32 = 1.0
+    match ramp {
+        .Linear => {
+            let (a, b) = if prefixed { prefixed_ends(s, w, h) } else { ends(s, w, h) }
+            g.geometry = [a.x, a.y, b.x, b.y, 0.0, 0.0]
+            long = std.f32.hypot(b.x - a.x, b.y - a.y)
+        }
+        .Radial => {
+            let r = radii_of(s, w, h)
+            let flat = r.x == 0.0 || r.y == 0.0
+            long = if flat { 0.0 } else { r.x }
+            g.geometry = [s.center.x, s.center.y, 0.0, long, if flat { 1.0 } else { r.x / r.y }, 0.0]
+        }
+        .Conic => { g.geometry = [s.center.x, s.center.y, (s.angle ?? 0.0).to_f32(), 0.0, 360.0, 0.0] }
+    }
+    let legacy = true
+    for i in (if has_setup { 1u64 } else { 0u64 })..args.len() {
+        if !is_hint(args[i]) && part(args[i], 0) is .WideColor(_) { legacy = false }
+        g.stops.push(stop_in(styles, id, args[i], ramp == .Conic, long))
+    }
+    if g.stops.len() == 0 { return .None }
+    // Gradient::CreateShaderInternal and Color::GetColorInterpolationSpace.
+    g.space = s.space ?? (if legacy { .Srgb } else { .Oklab })
+    g.place_stops()
+    g.replace_hints()
+    g.normalize()
+    .Some(g)
+}
+
+priv fn stop_in(styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value, conic: bool, long: f32) -> Stop {
+    let hint = is_hint(v)
+    let clear = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let s = Stop { at: 0.0, color: if hint { clear } else { color_in(styles, id, part(v, 0)) ?? clear }, placed: false, hint }
+    if !hint && part_count(v) < 2 { return s }
+    let at = part(v, if hint { 0 } else { 1 })
+    s.placed = true
+    if at is .Num { value, unit } && unit == .Percent { s.at = value.to_f32() / 100.0 }
+    else if conic { s.at = (degrees_in(at).map({ move d => (d / 360.0).to_f32() })) ?? (length_in(at, 1.0) ?? 0.0) }
+    else if long > 0.0 { s.at = (length_in(at, long) ?? 0.0) / long }
+    s
+}
+
+priv fn read_setup(mut s: Setup, v: nt.css.Value, w: f32, h: f32) {
+    let n = part_count(v)
+    let i: u64 = 0
+    while i < n {
+        let p = part(v, i)
+        i += 1
+        let .Kw(k) = p else {
+            if degrees_in(p) is .Some(d) && !(p is .Num { unit: .Number, .. }) { s.angle = .Some(d) }
+            else if s.radius_x is .None { s.radius_x = length_in(p, w).map({ move r => maxf(r, 0.0) }) }
+            else { s.radius_y = length_in(p, h).map({ move r => maxf(r, 0.0) }) }
+            continue
+        }
+        match k.raw {
+            nt.css.kw.LEFT => { s.side_x = -1 }
+            nt.css.kw.RIGHT => { s.side_x = 1 }
+            nt.css.kw.TOP => { s.side_y = -1 }
+            nt.css.kw.BOTTOM => { s.side_y = 1 }
+            nt.css.kw.CIRCLE => { s.circle = true }
+            nt.css.kw.CLOSEST_SIDE | nt.css.kw.CLOSEST_CORNER | nt.css.kw.FARTHEST_SIDE | nt.css.kw.FARTHEST_CORNER => { s.size = k.raw }
+            nt.css.kw.AT => {
+                let end = i
+                while end < n && !part(v, end).is_kw(nt.css.kw.IN) { end += 1 }
+                s.center = point_in(v, i, end, w, h)
+                i = end
+            }
+            nt.css.kw.LONGER => { s.hue = .Longer }
+            nt.css.kw.INCREASING => { s.hue = .Increasing }
+            nt.css.kw.DECREASING => { s.hue = .Decreasing }
+            _ => if color_space(k.raw) is .Some(c) { s.space = .Some(c) }
+        }
+    }
+}
+
+priv fn color_space(name: u16) -> Option<nt.css.ColorSpace> {
+    match name {
+        nt.css.kw.SRGB => .Some(.Srgb)
+        nt.css.kw.SRGB_LINEAR => .Some(.SrgbLinear)
+        nt.css.kw.DISPLAY_P3 => .Some(.DisplayP3)
+        nt.css.kw.DISPLAY_P3_LINEAR => .Some(.DisplayP3Linear)
+        nt.css.kw.A98_RGB => .Some(.A98Rgb)
+        nt.css.kw.PROPHOTO_RGB => .Some(.ProphotoRgb)
+        nt.css.kw.REC2020 => .Some(.Rec2020)
+        nt.css.kw.XYZ | nt.css.kw.XYZ_D65 => .Some(.XyzD65)
+        nt.css.kw.XYZ_D50 => .Some(.XyzD50)
+        nt.css.kw.LAB => .Some(.Lab)
+        nt.css.kw.OKLAB => .Some(.Oklab)
+        nt.css.kw.LCH => .Some(.Lch)
+        nt.css.kw.OKLCH => .Some(.Oklch)
+        nt.css.kw.HSL => .Some(.Hsl)
+        nt.css.kw.HWB => .Some(.Hwb)
+        _ => .None
+    }
+}
+
+/// A `<position>` in parts `from` to `end` of `v`.
+priv fn point_in(v: nt.css.Value, from: u64, end: u64, w: f32, h: f32) -> PointF {
+    let out = PointF { x: w / 2.0, y: h / 2.0 }
+    // Three or four parts pair an edge with the distance from it.
+    let pairs = end - from > 2
+    let vertical = false
+    let i = from
+    while i < end {
+        let p = part(v, i)
+        i += 1
+        let far = p.is_kw(nt.css.kw.RIGHT) || p.is_kw(nt.css.kw.BOTTOM)
+        if far || p.is_kw(nt.css.kw.LEFT) || p.is_kw(nt.css.kw.TOP) {
+            let on_y = p.is_kw(nt.css.kw.TOP) || p.is_kw(nt.css.kw.BOTTOM)
+            let whole = if on_y { h } else { w }
+            let by: f32 = 0.0
+            if pairs && i < end && length_in(part(v, i), whole) is .Some(d) {
+                by = d
+                i += 1
+            }
+            let at = if far { whole - by } else { by }
+            if on_y { out.y = at } else { out.x = at }
+        } else if length_in(p, if vertical { h } else { w }) is .Some(d) {
+            if vertical { out.y = d } else { out.x = d }
+        }
+        vertical = true
+    }
+    out
+}
+
+/// CSSLinearGradientValue::CreateGradient.
+priv fn ends(s: Setup, w: f32, h: f32) -> (PointF, PointF) {
+    if s.angle is .Some(a) { return ends_from_angle(a.to_f32(), w, h) }
+    if s.side_x != 0 && s.side_y != 0 {
+        // "Magic" corners, so the 50% line touches two corners.
+        let rise = if s.side_y > 0 { -w } else { w }
+        let run = if s.side_x < 0 { -h } else { h }
+        return ends_from_angle((90.0 - std.f64.atan2(rise.to_f64(), run.to_f64()) * 180.0 / std.f64.PI).to_f32(), w, h)
+    }
+    if s.side_x != 0 { return if s.side_x > 0 { (at(0.0, 0.0), at(w, 0.0)) } else { (at(w, 0.0), at(0.0, 0.0)) } }
+    if s.side_y < 0 { (at(0.0, h), at(0.0, 0.0)) } else { (at(0.0, 0.0), at(0.0, h)) }
+}
+
+priv fn at(x: f32, y: f32) -> PointF { PointF { x, y } }
+
+/// `-webkit-linear-gradient` names the side to start from, and counts angles from the x axis upward.
+priv fn prefixed_ends(s: Setup, w: f32, h: f32) -> (PointF, PointF) {
+    if s.angle is .Some(a) { return ends_from_angle(90.0 - a.to_f32(), w, h) }
+    let a = at(if s.side_x > 0 { w } else { 0.0 }, if s.side_y > 0 { h } else { 0.0 })
+    let b = at(if s.side_x != 0 { w - a.x } else { 0.0 }, if s.side_y != 0 || s.side_x == 0 { h - a.y } else { 0.0 })
+    (a, b)
+}
+
+/// EndPointsFromAngle.
+priv fn ends_from_angle(degrees: f32, w: f32, h: f32) -> (PointF, PointF) {
+    let d = std.f32.rem_euclid(degrees, 360.0)
+    if d == 0.0 { return (at(0.0, h), at(0.0, 0.0)) }
+    if d == 90.0 { return (at(0.0, 0.0), at(w, 0.0)) }
+    if d == 180.0 { return (at(0.0, 0.0), at(0.0, h)) }
+    if d == 270.0 { return (at(w, 0.0), at(0.0, 0.0)) }
+    let slope = std.f64.tan((90.0 - d).to_f64() * std.f64.PI / 180.0).to_f32()
+    let across = -1.0 / slope
+    let half_w = w / 2.0
+    let half_h = h / 2.0
+    // The corner that the line's end lies level with, with y upward.
+    let corner = at(if d < 180.0 { half_w } else { -half_w }, if d < 90.0 || d >= 270.0 { half_h } else { -half_h })
+    let c = corner.y - across * corner.x
+    let x = c / (slope - across)
+    let y = across * x + c
+    (at(half_w - x, half_h + y), at(half_w + x, half_h - y))
+}
+
+/// The sizes of CSSRadialGradientValue::CreateGradient.
+priv fn radii_of(s: Setup, w: f32, h: f32) -> PointF {
+    if s.radius_x is .Some(x) { return at(x, s.radius_y ?? x) }
+    let closest = s.size is nt.css.kw.CLOSEST_SIDE | nt.css.kw.CLOSEST_CORNER
+    let left = absf(s.center.x)
+    let right = absf(s.center.x - w)
+    let top = absf(s.center.y)
+    let bottom = absf(s.center.y - h)
+    let x = if closest { minf(left, right) } else { maxf(left, right) }
+    let y = if closest { minf(top, bottom) } else { maxf(top, bottom) }
+    if s.size is nt.css.kw.CLOSEST_SIDE | nt.css.kw.FARTHEST_SIDE {
+        if !s.circle { return at(x, y) }
+        let r = if closest { minf(x, y) } else { maxf(x, y) }
+        return at(r, r)
+    }
+    // The corner that is nearest or farthest is so in both directions.
+    if s.circle {
+        let r = std.f32.hypot(x, y)
+        return at(r, r)
+    }
+    // An ellipse through the corner, as wide for its height as the one that touches the sides.
+    if x == 0.0 || y == 0.0 { return at(0.0, 0.0) }
+    let ratio = x / y
+    let a = std.f32.sqrt(x * x + y * y * ratio * ratio)
+    at(a, a / ratio)
+}
+
+/// The first half of CSSGradientValue::AddStops: gives every stop a position, none before its
+/// predecessor.
+priv fn Gradient.place_stops(mut g: Gradient) {
+    let n = g.stops.len()
+    if !g.stops[0].placed { g.stops[0].placed = true }
+    if n > 1 && !g.stops[n - 1].placed {
+        g.stops[n - 1].placed = true
+        g.stops[n - 1].at = 1.0
+    }
+    let last: u64 = 0
+    for i in 1..n {
+        if !g.stops[i].placed { continue }
+        g.stops[i].at = maxf(g.stops[i].at, g.stops[last].at)
+        let step = (g.stops[i].at - g.stops[last].at) / (i - last).to_f32()
+        for j in last + 1..i { g.stops[j].at = g.stops[last].at + (j - last).to_f32() * step }
+        last = i
+    }
+}
+
+/// ReplaceColorHintsWithColorStops: nine stops follow the curve that a hint asks for.
+priv fn Gradient.replace_hints(mut g: Gradient) {
+    let any = false
+    for s in g.stops { any = any || s.hint }
+    if !any { return }
+    let old = std.mem.replace(mut g.stops, [])
+    for i in 0..old.len() {
+        let s = old[i]
+        if !s.hint || i == 0 || i + 1 == old.len() {
+            g.stops.push(s)
+            continue
+        }
+        let from = old[i - 1]
+        let to = old[i + 1]
+        let left = s.at - from.at
+        let right = to.at - s.at
+        let whole = to.at - from.at
+        if near_zero(left - right) { continue }
+        if near_zero(left) || near_zero(right) {
+            g.stops.push(Stop { color: if near_zero(left) { to.color } else { from.color }, hint: false, ..s })
+            continue
+        }
+        let power = std.f32.ln(0.5) / std.f32.ln(left / whole)
+        for k in 0..9u32 {
+            let x = k.to_f32()
+            let place = if left > right {
+                if k < 7 { from.at + left * ((7.0 + x) / 13.0) } else { s.at + right * ((x - 6.0) / 3.0) }
+            } else if k < 2 { from.at + left * ((x + 1.0) / 3.0) } else { s.at + right * ((x - 2.0) / 13.0) }
+            let color = g.mix(from.color, to.color, std.f32.pow((place - from.at) / whole, power))
+            g.stops.push(Stop { at: place, color, placed: true, hint: false })
+        }
+    }
+}
+
+/// WebCoreFloatNearlyEqual to 0.
+priv fn near_zero(v: f32) -> bool { absf(v) < 0.000001 }
+
+/// Color::InterpolateColors, but always in sRGB.
+priv fn Gradient.mix(mut g: Gradient, a: ColorF, b: ColorF, t: f32) -> ColorF {
+    if g.space != .Srgb { g.mixed_roughly = true }
+    if !(t >= 0.0 && t <= 1.0) { return ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    let alpha = a.a + (b.a - a.a) * t
+    if alpha == 0.0 { return ColorF { a: 0.0, ..a } }
+    ColorF {
+        r: blended(a.r * a.a, b.r * b.a, t) / alpha, g: blended(a.g * a.a, b.g * b.a, t) / alpha
+        b: blended(a.b * a.a, b.b * b.a, t) / alpha, a: alpha
+    }
+}
+priv fn blended(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The second half of CSSGradientValue::AddStops. Moves the geometry instead of having stops outside
+/// 0 to 1, and makes one period of a repeating gradient fill that range.
+priv fn Gradient.normalize(mut g: Gradient) {
+    let n = g.stops.len()
+    if !g.repeats && g.stops[0].at >= 0.0 && g.stops[n - 1].at <= 1.0 { return }
+    if g.ramp == .Radial && !g.repeats { g.clamp_negative() }
+    let first = g.stops[0].at
+    let last = g.stops[n - 1].at
+    let span = maxf(last - first, 0.0)
+    let coincident = span < 1.1920929e-7
+    if coincident {
+        // One color, or one on each side.
+        let at = minf(maxf(first, 0.0), 1.0)
+        let end = Stop { at, ..g.stops[n - 1] }
+        let begin = Stop { at, ..g.stops[0] }
+        g.stops.clear()
+        if !g.repeats { g.stops.push(begin) }
+        g.stops.push(end)
+    } else {
+        for i in 0..n { g.stops[i].at = (g.stops[i].at - first) / span }
+    }
+    let v = g.geometry
+    match g.ramp {
+        .Linear => {
+            if coincident { return }
+            let dx = v[2] - v[0]
+            let dy = v[3] - v[1]
+            g.geometry = [v[0] + dx * first, v[1] + dy * first, v[0] + dx * last, v[1] + dy * last, 0.0, 0.0]
+        }
+        .Radial => {
+            if coincident && g.repeats { return }
+            let r0 = v[3] * first
+            let r1 = v[3] * last
+            if r0 < 0.0 {
+                // Radii can't be negative, but a whole number of periods further out looks the same.
+                let shift = (r1 - r0) * (-r0 / (r1 - r0)).ceil()
+                r0 += shift
+                r1 += shift
+            }
+            g.geometry[2] = r0
+            g.geometry[3] = r1
+        }
+        .Conic => {
+            if coincident { return }
+            g.geometry[3] = 360.0 * first
+            g.geometry[4] = 360.0 * last
+        }
+    }
+}
+
+/// ClampNegativeOffsets.
+priv fn Gradient.clamp_negative(mut g: Gradient) {
+    let before: f32 = 0.0
+    for i in 0..g.stops.len() {
+        let here = g.stops[i].at
+        if here >= 0.0 {
+            if i > 0 {
+                let color = g.mix(g.stops[i - 1].color, g.stops[i].color, -before / (here - before))
+                g.stops[i - 1].color = color
+            }
+            return
+        }
+        g.stops[i].at = 0.0
+        before = here
+    }
+}
