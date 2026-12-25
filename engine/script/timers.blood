@@ -1,0 +1,249 @@
+/// Page time, timers and animation frame callbacks as data: what is due, and in which order.
+/// `loop.blood` runs them. Follows Blink's core/scheduler/dom_timer.cc and
+/// core/dom/frame_request_callback_collection.cc.
+namespace nt.script
+
+pub const MS: u64 = 1_000_000
+
+/// What Chromium assumes between frames when no display tells it otherwise.
+pub const FRAME: u64 = 16_666_000
+
+/// Blink counts from 1 and raises the level before it compares, so this is the standard's 5.
+priv const MAX_NESTING: u32 = 6
+priv const NESTED_MIN: u64 = 4 * MS
+
+/// Nanoseconds since the page began. Real time follows the system clock. Virtual time stands still
+/// until the event loop moves it, so that a run repeats exactly.
+@derive(Copy, Eq, Show)
+pub struct Timeline { pub stepped: bool, pub origin: u64, pub now: u64 }
+
+pub fn Timeline.new(stepped: bool, clock: u64) -> Timeline { Timeline { stepped, origin: clock, now: 0 } }
+
+/// Takes a reading of the system clock and answers the page's time.
+pub fn Timeline.read(mut t: Timeline, clock: u64) -> u64 {
+    if !t.stepped && clock > t.origin { t.now = std.num.max(t.now, clock - t.origin) }
+    t.now
+}
+
+/// Moves virtual time forward to `at`. Real time can't be moved.
+pub fn Timeline.jump(mut t: Timeline, at: u64) {
+    if t.stepped && at > t.now { t.now = at }
+}
+
+/// What a timer runs: a function with its extra arguments, or source text when `source` is set.
+pub struct Action { pub function: Value, pub args: Vec<Value>, pub source: Option<str> }
+
+/// One arming of a timer. It is void once the timer was cleared or armed again.
+@derive(Copy, Eq, Show)
+pub struct Tick { pub id: u32, pub turn: u64 }
+
+@derive(Copy)
+priv struct Due { at: u64, tick: Tick }
+
+/// The heap hands out its greatest entry, so earlier compares as greater. Equal times keep the
+/// order in which the timers were armed.
+impl std.Ord for Due {
+    fn cmp(a: Due, b: Due) -> Ordering { b.at.cmp(a.at).then(b.tick.turn.cmp(a.tick.turn)) }
+    fn unordered(_v: Due) -> bool { false }
+}
+
+priv struct Timer { tick: Tick, due: u64, every: u64, repeats: bool, nesting: u32, action: Action }
+
+pub struct Timers {
+    priv rows: Map<u32, Timer>
+    priv waiting: std.BinaryHeap<Due>
+    priv last_id: u32
+    priv turns: u64
+    /// Nesting level of the timer whose callback is running, or 0.
+    priv nesting: u32
+}
+
+pub fn Timers.new() -> Timers {
+    Timers { rows: Map.new(), waiting: std.BinaryHeap.new(), last_id: 0, turns: 0, nesting: 0 }
+}
+
+pub fn Timers.len(t: Timers) -> u64 { t.rows.len() }
+
+/// Ids are positive `long`s and start over at 1, skipping those in use.
+priv fn next_id(mut t: Timers) -> u32 {
+    while true {
+        t.last_id = if t.last_id >= std.i32.MAX.to_u32() { 1 } else { t.last_id + 1 }
+        if !t.rows.contains(t.last_id) { return t.last_id }
+    }
+    0
+}
+
+priv fn arm(mut t: Timers, id: u32, at: u64) -> Tick {
+    t.turns += 1
+    let tick = Tick { id, turn: t.turns }
+    t.waiting.push(Due { at, tick })
+    tick
+}
+
+/// Cleared timers leave their heap entry behind. A page that keeps setting and clearing long timers,
+/// as debouncing does, must not grow the heap.
+priv fn sweep(mut t: Timers) {
+    if t.waiting.len() <= t.rows.len() * 2 + 64 { return }
+    let live: Vec<Due> = []
+    for d in move std.mem.replace(mut t.waiting, std.BinaryHeap.new()).into_vec() {
+        if is_live(t, d.tick) { live.push(d) }
+    }
+    t.waiting = std.BinaryHeap.from_vec(move live)
+}
+
+priv fn is_live(t: Timers, tick: Tick) -> bool {
+    match t.rows.get_view(tick.id) {
+        .Some(row) => row.tick == tick
+        .None => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Added {
+    pub id: u32
+    /// Set for a timer without delay. It goes to the task queue at once, ahead of timers that are
+    /// overdue but were not yet looked at, as in Chromium.
+    pub ready: Option<Tick>
+}
+
+/// `setTimeout` and `setInterval`. `delay` is in ms, already converted to a `long`.
+pub fn Timers.add(mut t: Timers, now: u64, delay: i32, repeats: bool, move action: Action) -> Added {
+    let wait = std.num.max(delay, 0).to_u64() * MS
+    let nesting = t.nesting + 1
+    if nesting > MAX_NESTING { wait = std.num.max(wait, NESTED_MIN) }
+    if repeats { wait = std.num.max(wait, MS) }
+    let id = next_id(mut t)
+    let tick = Tick { id, turn: 0 }
+    if wait == 0 {
+        t.turns += 1
+        tick.turn = t.turns
+    } else {
+        tick = arm(mut t, id, now + wait)
+    }
+    t.rows.insert(id, Timer { tick, due: now + wait, every: wait, repeats, nesting, action: move action })
+    Added { id, ready: if wait == 0 { .Some(tick) } else { .None } }
+}
+
+/// `clearTimeout` and `clearInterval`, which are the same. Returns what to release.
+pub fn Timers.remove(mut t: Timers, id: u32) -> Option<Action> {
+    let row = t.rows.remove(id)
+    sweep(mut t)
+    match move row {
+        .Some(r) => {
+            let Timer { action, .. } = move r
+            .Some(move action)
+        }
+        .None => .None
+    }
+}
+
+/// When the next delayed timer is due.
+pub fn Timers.next_due(mut t: Timers) -> Option<u64> {
+    while t.waiting.peek_view() is .Some(d) {
+        let top = d.to_owned()
+        if is_live(t, top.tick) { return .Some(top.at) }
+        let _ = t.waiting.pop()
+    }
+    .None
+}
+
+/// Appends the timers that are due, in order, for the task queue.
+pub fn Timers.take_due(mut t: Timers, now: u64, mut out: Vec<Tick>) {
+    while t.next_due() is .Some(at) {
+        if at > now { return }
+        if t.waiting.pop() is .Some(d) { out.push(d.tick) }
+    }
+}
+
+/// What to call for a timer whose turn has come.
+pub struct Shot {
+    pub action: Action
+    /// The timer is gone, so release the action's values after the call.
+    pub last: bool
+}
+
+/// Starts a timer's callback: timers set until [[Timers.finish]] count as nested in it. An interval
+/// is armed again first, on its original grid. `None` when the timer was cleared in the meantime.
+pub fn Timers.fire(mut t: Timers, now: u64, tick: Tick) -> Option<Shot> {
+    if !is_live(t, tick) { return .None }
+    let .Some(row) = t.rows.remove(tick.id) else { return .None }
+    t.nesting = row.nesting
+    if !row.repeats {
+        let Timer { action, .. } = move row
+        return .Some(Shot { action: move action, last: true })
+    }
+    row.nesting = std.num.min(row.nesting + 1, MAX_NESTING + 1)
+    let late = if now > row.due { (now - row.due) % row.every } else { 0 }
+    let next = now + row.every - late
+    if row.nesting > MAX_NESTING && row.every < NESTED_MIN {
+        next += NESTED_MIN - row.every
+        row.every = NESTED_MIN
+    }
+    row.due = next
+    row.tick = arm(mut t, tick.id, next)
+    let copy = Action { function: row.action.function, args: row.action.args.clone(), source: row.action.source.clone() }
+    t.rows.insert(tick.id, move row)
+    .Some(Shot { action: move copy, last: false })
+}
+
+pub fn Timers.finish(mut t: Timers) { t.nesting = 0 }
+
+@derive(Copy)
+priv struct FrameCallback { id: u32, function: Value }
+
+/// `requestAnimationFrame` callbacks. Those added while a frame runs wait for the next one.
+pub struct Frames {
+    priv waiting: Vec<FrameCallback>
+    /// Callbacks of the frame that is running, last first.
+    priv running: Vec<FrameCallback>
+    priv last_id: u32
+}
+
+pub fn Frames.new() -> Frames { Frames { waiting: [], running: [], last_id: 0 } }
+
+pub fn Frames.is_wanted(f: Frames) -> bool { !f.waiting.is_empty() }
+
+@overflow(wrap)
+pub fn Frames.request(mut f: Frames, function: Value) -> u32 {
+    f.last_id = f.last_id + 1
+    f.waiting.push(FrameCallback { id: f.last_id, function })
+    f.last_id
+}
+
+priv fn take_callback(mut list: Vec<FrameCallback>, id: u32) -> Option<Value> {
+    match list.find_index({ c => c.id == id }) {
+        .Some(i) => {
+            let c = list[i]
+            list.retain({ x => x.id != id })
+            .Some(c.function)
+        }
+        .None => .None
+    }
+}
+
+/// Also works on a callback of the running frame that has not been called yet. Returns the value to
+/// release.
+pub fn Frames.cancel(mut f: Frames, id: u32) -> Option<Value> {
+    if take_callback(mut f.waiting, id) is .Some(v) { return .Some(v) }
+    take_callback(mut f.running, id)
+}
+
+/// Starts a frame. A frame that is still running keeps its callbacks, and the new ones wait.
+pub fn Frames.begin(mut f: Frames) {
+    if !f.running.is_empty() { return }
+    std.mem.swap(mut f.running, mut f.waiting)
+    f.running.reverse()
+}
+
+/// The next callback of the running frame. The caller releases it after the call.
+pub fn Frames.next(mut f: Frames) -> Option<Value> {
+    match (try f.running.pop()).ok() {
+        .Some(c) => .Some(c.function)
+        .None => .None
+    }
+}
+
+/// The first instant after `last` on the 60 Hz grid that is not in the past.
+pub fn frame_after(last: u64, now: u64) -> u64 {
+    std.num.max(last / FRAME + 1, (now + FRAME - 1) / FRAME) * FRAME
+}
