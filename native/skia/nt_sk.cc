@@ -1,10 +1,13 @@
 #include "nt_sk.h"
 
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -17,6 +20,7 @@
 #include "include/codec/SkWebpDecoder.h"
 #include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
+#include "include/core/SkColorFilter.h"
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
@@ -28,12 +32,17 @@
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPathBuilder.h"
+#include "include/core/SkPictureRecorder.h"
+#include "include/core/SkPicture.h"
 #include "include/core/SkPixmap.h"
 #include "include/core/SkRRect.h"
+#include "include/core/SkShader.h"
 #include "include/core/SkStream.h"
 #include "include/core/SkSurface.h"
 #include "include/core/SkTypeface.h"
 #include "include/effects/SkDashPathEffect.h"
+#include "include/effects/SkGradient.h"
+#include "include/effects/SkImageFilters.h"
 #include "include/encode/SkPngEncoder.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
@@ -105,6 +114,36 @@ uint32_t with_style(sk_sp<SkTypeface> face, uint32_t weight, uint32_t slant) {
   bool bold = weight >= 600 && has.weight() < 600, slanted = slant != 0 && has.slant() == SkFontStyle::kUpright_Slant;
   return number_of(std::move(face), bold, slanted);
 }
+// The system takes milliseconds to answer, so every answer is kept, also the ones that say no.
+uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32_t slant) {
+  static std::shared_mutex lock;
+  static auto *known = new std::unordered_map<std::string, uint32_t>;
+  std::string key = family;
+  key += '\0';
+  for (uint32_t v : {weight, uint32_t(std::lround(stretch * 10)), slant}) key.append(reinterpret_cast<const char *>(&v), sizeof v);
+  {
+    std::shared_lock l(lock);
+    if (auto k = known->find(key); k != known->end()) return k->second;
+  }
+  SkFontStyle want = font_style(weight, stretch, slant);
+  uint32_t id = 0;
+  if (family == "system-ui") {
+    id = with_style(system_fonts()->legacyMakeTypeface(nullptr, want), weight, slant);
+  } else if (sk_sp<SkFontStyleSet> set = system_fonts()->matchFamily(family.c_str()); set && set->count()) {
+    // Some systems answer every name with something, but matchFamily tells whether the family exists.
+    id = with_style(set->matchStyle(want), weight, slant);
+  }
+  std::unique_lock l(lock);
+  known->emplace(std::move(key), id);
+  return id;
+}
+// Loads of nt_sk_font_prepare that are under way. Never destroyed, like the tables.
+struct Early {
+  std::mutex lock;
+  std::condition_variable done;
+  int loading = 0;
+};
+Early &early() { static auto *e = new Early; return *e; }
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
@@ -139,16 +178,27 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
 // The numbers of engine/paint/ops.blood.
 enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
-  kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk, kOps
+  kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
+  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6};
+enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
+constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12};
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
-    SkBlendMode::kExclusion, SkBlendMode::kHue, SkBlendMode::kSaturation, SkBlendMode::kColor, SkBlendMode::kLuminosity};
+    SkBlendMode::kExclusion, SkBlendMode::kHue, SkBlendMode::kSaturation, SkBlendMode::kColor, SkBlendMode::kLuminosity,
+    SkBlendMode::kPlus, SkBlendMode::kDstIn};
+
+using Mix = SkGradient::Interpolation;
+// In the order of nt.css.ColorSpace. Mixing in a linear space does not depend on its primaries.
+constexpr Mix::ColorSpace kSpaces[] = {
+    Mix::ColorSpace::kSRGB, Mix::ColorSpace::kSRGBLinear, Mix::ColorSpace::kDisplayP3, Mix::ColorSpace::kSRGBLinear, Mix::ColorSpace::kA98RGB,
+    Mix::ColorSpace::kProphotoRGB, Mix::ColorSpace::kRec2020, Mix::ColorSpace::kSRGBLinear, Mix::ColorSpace::kSRGBLinear, Mix::ColorSpace::kLab,
+    Mix::ColorSpace::kOKLab, Mix::ColorSpace::kLCH, Mix::ColorSpace::kOKLCH, Mix::ColorSpace::kHSL, Mix::ColorSpace::kHWB};
 
 uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4); return v; }
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
@@ -161,6 +211,14 @@ bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
   }
   return true;
 }
+bool filters_are_sound(const uint8_t *p, size_t i, size_t n) {
+  while (i < n) {
+    uint32_t f = word(p, i++);
+    if (f >= kFilters || kFilterWords[f] > n - i) return false;
+    i += kFilterWords[f];
+  }
+  return true;
+}
 // Checks everything that drawing relies on, so that a bad list leaves no trace.
 bool list_is_sound(const uint8_t *list, size_t words) {
   size_t depth = 0;
@@ -169,13 +227,17 @@ bool list_is_sound(const uint8_t *list, size_t words) {
     size_t n = head >> 8;
     if (op == 0 || op >= kOps || n > words - at) return false;
     const uint8_t *p = list + at * 4;
-    bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath;
+    bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
+                op == kGradient || op == kFilterLayer;
     if (open ? n < kWords[op] : n != kWords[op]) return false;
     switch (op) {
       case kSave: depth++; break;
       case kRestore: if (!depth--) return false; break;
       case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
-      case kGlyphs: case kClipInk: if ((n - kWords[op]) % 3) return false; break;
+      case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n)) return false; depth++; break;
+      case kGradient: if ((n - kWords[op]) % 5 || word(p, 18) > 2 || word(p, 20) >= std::size(kSpaces) || word(p, 21) > 3) return false; break;
+      case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
+      case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kImage: if (word(p, 9) > 2) return false; break;
       case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
@@ -214,10 +276,25 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
   return b.detach();
 }
 
+// A list holds alpha as a byte, while Blink keeps the 0.3 that a page wrote. A byte stands for at most
+// one number of two decimals, and pages write those far more often than others.
+struct Alphas {
+  float of[256];
+  constexpr Alphas() : of() {
+    for (int i = 0; i < 256; i++) of[i] = float(i) / 255;
+    for (int n = 0; n <= 100; n++) of[(n * 255 + 50) / 100] = float(n) / 100;
+  }
+};
+constexpr Alphas kAlphas;
+SkColor4f color_of(uint32_t rgba) {
+  SkColor4f c = SkColor4f::FromColor(rgba >> 8 | 0xff000000);
+  c.fA = kAlphas.of[rgba & 0xff];
+  return c;
+}
 SkPaint fill(uint32_t rgba) {
   SkPaint p;
   p.setAntiAlias(true);
-  p.setColor(rgba >> 8 | rgba << 24);
+  p.setColor4f(color_of(rgba));
   return p;
 }
 SkPaint stroke(float width, uint32_t rgba) {
@@ -296,6 +373,91 @@ void draw_image(SkCanvas &canvas, const uint8_t *p) {
   canvas.drawImageRect(i->image.get(), from, to, how[word(p, 9)], &paint, whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
 }
 
+SkPaint shadow(uint32_t rgba, float sigma) {
+  SkPaint p = fill(rgba);
+  if (sigma > 0) p.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma));
+  return p;
+}
+void draw_glyph_shadow(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  auto f = fonts().get(word(p, 0));
+  const Glyphs &g = glyphs_at(p, 6, n);
+  if (f && !g.ids.empty())
+    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1)), shadow(word(p, 2), number(p, 5)));
+}
+// As gradient.cc. `to` moves the geometry, which is relative to the tile's corner.
+sk_sp<SkShader> gradient_at(const uint8_t *p, size_t n, SkMatrix to) {
+  std::vector<SkColor4f> colors;
+  std::vector<float> at;
+  auto stop = [&](float offset, size_t i) {
+    at.push_back(offset);
+    colors.push_back({number(p, i + 1), number(p, i + 2), number(p, i + 3), number(p, i + 4)});
+  };
+  Mix mix{Mix::InPremul::kYes, kSpaces[word(p, 20)], static_cast<Mix::HueMethod>(word(p, 21))};
+  // Blink repeats the outer stops at 0 and 1 itself, except along the longer ways around the hues.
+  bool pad = mix.fHueMethod == Mix::HueMethod::kShorter;
+  if (n < 33) return SkShaders::Color(SK_ColorTRANSPARENT);
+  if (number(p, 28) > 0 && pad) stop(0, 28);
+  for (size_t i = 28; i < n; i += 5) stop(number(p, i), i);
+  if (at.back() < 1 && pad) stop(1, n - 5);
+  SkGradient g({{colors.data(), colors.size()}, {at.data(), at.size()}, word(p, 19) ? SkTileMode::kRepeat : SkTileMode::kClamp}, mix);
+  float v[6];
+  memcpy(v, p + 22 * 4, sizeof v);
+  switch (word(p, 18)) {
+    case 0: {
+      SkPoint ends[] = {{v[0], v[1]}, {v[2], v[3]}};
+      return SkShaders::LinearGradient(ends, g, &to);
+    }
+    case 1:
+      if (v[4] != 1) to.preScale(1, 1 / v[4], v[0], v[1]);
+      return SkShaders::TwoPointConicalGradient({v[0], v[1]}, std::max(v[2], 0.f), {v[0], v[1]}, std::max(v[3], 0.f), g, &to);
+    default:
+      // Skia counts angles from the x axis, and CSS from the y axis.
+      to.preRotate(v[2] - 90, v[0], v[1]);
+      return SkShaders::SweepGradient({v[0], v[1]}, v[3], v[4], g, &to);
+  }
+}
+void draw_gradient(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  SkRect tile = rect_at(p, 12);
+  float step_x = number(p, 16), step_y = number(p, 17);
+  SkPaint paint = fill(0xff);
+  paint.setDither(true);
+  if (step_x == 0 && step_y == 0) {
+    paint.setShader(gradient_at(p, n, SkMatrix::Translate(tile.x(), tile.y())));
+  } else {
+    // As GeneratedImage::DrawPattern: one tile is recorded, with the space up to the next one.
+    if (!(step_x > 0) || !(step_y > 0)) return;
+    paint.setShader(gradient_at(p, n, SkMatrix::I()));
+    SkPictureRecorder recorder;
+    recorder.beginRecording(tile.width(), tile.height())->drawRect(SkRect::MakeWH(tile.width(), tile.height()), paint);
+    SkMatrix to = SkMatrix::Translate(tile.x(), tile.y());
+    SkRect repeats = SkRect::MakeWH(step_x, step_y);
+    paint = fill(0xff);
+    paint.setShader(recorder.finishRecordingAsPicture()->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat, SkFilterMode::kLinear, &to, &repeats));
+  }
+  // Without a shader, such as for a gradient of no length, there is nothing to draw.
+  if (paint.getShader()) canvas.drawRRect(rrect_at(p, 0), paint);
+}
+// As cc's render_surface_filters.cc.
+sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
+  sk_sp<SkImageFilter> f;
+  while (i < n) {
+    uint32_t kind = word(p, i++);
+    float v[20];
+    memcpy(v, p + i * 4, kFilterWords[kind] * 4);
+    switch (kind) {
+      case kMatrix: f = SkImageFilters::ColorFilter(SkColorFilters::Matrix(v), std::move(f)); break;
+      case kBlur: f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f)); break;
+      default: {
+        auto make = [&](auto shadow_of) { f = shadow_of(v[0], v[1], v[2], v[2], color_of(word(p, i + 3)), nullptr, std::move(f)); };
+        if (kind == kDropShadow) make([](auto... a) { return SkImageFilters::DropShadow(std::move(a)...); });
+        else make([](auto... a) { return SkImageFilters::DropShadowOnly(std::move(a)...); });
+      }
+    }
+    i += kFilterWords[kind];
+  }
+  return f;
+}
+
 void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     case kSave: canvas.save(); break;
@@ -317,20 +479,31 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kGlyphs: draw_glyphs(canvas, p, n); break;
     case kClipInk: clip_ink(canvas, p, n); break;
     case kImage: draw_image(canvas, p); break;
-    case kLayer: {
+    case kTransform3d: {
+      float m[9];
+      memcpy(m, p, sizeof m);
+      canvas.concat(SkMatrix::MakeAll(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]));
+      break;
+    }
+    case kShadowPath: {
+      SkAutoCanvasRestore restore(&canvas, true);
+      canvas.translate(number(p, 0), number(p, 1));
+      canvas.drawPath(path_at(p, 5, n, word(p, 4)), shadow(word(p, 3), number(p, 2)));
+      break;
+    }
+    case kShadowGlyphs: draw_glyph_shadow(canvas, p, n); break;
+    case kGradient: draw_gradient(canvas, p, n); break;
+    case kLayer: case kFilterLayer: {
+      // The bounds tell how much to keep, not what to cut off: Skia grows them for the filters.
       SkRect bounds = rect_at(p, 2);
       SkPaint paint;
+      if (op == kFilterLayer) paint.setImageFilter(filters_at(p, 6, n));
       paint.setAlphaf(number(p, 0));
       paint.setBlendMode(kBlends[word(p, 1)]);
       canvas.saveLayer(&bounds, &paint);
       break;
     }
-    case kBoxShadow: {
-      SkPaint paint = fill(word(p, 16));
-      if (float sigma = number(p, 14); sigma > 0) paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma));
-      canvas.drawRRect(spread_by(rrect_at(p, 0), number(p, 15)).makeOffset(number(p, 12), number(p, 13)), paint);
-      break;
-    }
+    case kBoxShadow: canvas.drawRRect(spread_by(rrect_at(p, 0), number(p, 15)).makeOffset(number(p, 12), number(p, 13)), shadow(word(p, 16), number(p, 14))); break;
   }
 }
 
@@ -357,13 +530,33 @@ class Capped final : public SkWStream {
 extern "C" {
 
 uint32_t nt_sk_font_match(const uint8_t *family, size_t len, uint32_t weight, float stretch, uint32_t slant) {
-  SkString name = string(family, len);
-  SkFontStyle want = font_style(weight, stretch, slant);
-  if (name.equals("system-ui")) return with_style(system_fonts()->legacyMakeTypeface(nullptr, want), weight, slant);
-  // Some systems answer every name with something, so ask first whether the family exists.
-  sk_sp<SkFontStyleSet> set = system_fonts()->matchFamily(name.c_str());
-  if (!set || !set->count()) return 0;
-  return with_style(set->matchStyle(want), weight, slant);
+  std::string name(reinterpret_cast<const char *>(family), len);
+  {
+    std::unique_lock l(early().lock);
+    early().done.wait(l, [] { return early().loading == 0; });
+  }
+  return match(name, weight, stretch, slant);
+}
+void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t weight, float stretch, uint32_t slant) {
+  std::string names(reinterpret_cast<const char *>(families), len);
+  {
+    std::lock_guard l(early().lock);
+    early().loading++;
+  }
+  std::thread([names = std::move(names), weight, stretch, slant] {
+    uint32_t id = 0;
+    for (size_t at = 0; at < names.size() && !id;) {
+      size_t end = std::min(names.find('\0', at), names.size());
+      id = match(names.substr(at, end - at), weight, stretch, slant);
+      at = end + 1;
+    }
+    // The first look at a font reads its tables.
+    nt_sk_metrics m;
+    if (id) nt_sk_font_metrics(id, 16, &m);
+    std::lock_guard l(early().lock);
+    early().loading--;
+    early().done.notify_all();
+  }).detach();
 }
 uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float, int32_t emoji, const uint8_t *locale, size_t locale_len) {
   SkFontStyle want = font_style(weight, stretch, slant);
@@ -449,8 +642,13 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words)) return 0;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
-  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same.
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry);
+  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
+  // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
+#ifdef __APPLE__
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
+#else
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
+#endif
   // Pixels outside the tile's own size exist only as padding of the rows.
   std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride, &props);
   if (!canvas) return 0;
