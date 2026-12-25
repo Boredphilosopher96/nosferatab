@@ -393,8 +393,8 @@ void draw_image(SkCanvas &canvas, const uint8_t *p) {
   canvas.drawImageRect(i->image.get(), from, to, how[word(p, 9)], &paint, whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
 }
 
-SkPaint shadow(uint32_t rgba, float sigma) {
-  SkPaint p = fill(rgba);
+SkPaint shadow(uint32_t rgba, float sigma, SkPaint (*base)(uint32_t) = fill) {
+  SkPaint p = base(rgba);
   if (sigma > 0) p.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma));
   return p;
 }
@@ -402,7 +402,7 @@ void draw_glyph_shadow(SkCanvas &canvas, const uint8_t *p, size_t n) {
   auto f = fonts().get(word(p, 0));
   const Glyphs &g = glyphs_at(p, 6, n);
   if (f && !g.ids.empty())
-    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1)), shadow(word(p, 2), number(p, 5)));
+    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1)), shadow(word(p, 2), number(p, 5), ink));
 }
 // As gradient.cc. `to` moves the geometry, which is relative to the tile's corner.
 sk_sp<SkShader> gradient_at(const uint8_t *p, size_t n, SkMatrix to) {
