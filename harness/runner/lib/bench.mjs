@@ -80,9 +80,9 @@ async function chromiumSubject() {
   const exe = await fetchChromium('chrome-headless-shell');
   return {
     name: `chrome-headless-shell ${PIN.version}`,
-    argv: (c, dir) => [exe, ...chromiumFlags(path.join(dir, 'profile'), c.dpr), `--window-size=${c.width},${c.height}`,
+    argv: (c, dir) => [exe, ...chromiumFlags(path.join(dir, 'profile')), `--force-device-scale-factor=${c.dpr}`, `--window-size=${c.width},${c.height}`,
       `--screenshot=${path.join(dir, 'screenshot.png')}`, c.url],
-    startArgv: (dir) => [exe, ...chromiumFlags(path.join(dir, 'profile'), 1), '--remote-debugging-port=0'],
+    startArgv: (dir) => [exe, ...chromiumFlags(path.join(dir, 'profile')), '--remote-debugging-port=0'],
     ready: 'DevTools listening on',
   };
 }

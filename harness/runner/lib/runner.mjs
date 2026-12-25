@@ -5,7 +5,7 @@ import { compareGeometry, comparePixels, compareStyles, diffImage } from './comp
 import { browserArgv, pool, run } from './exec.mjs';
 import { decodePng, encodePng } from './png.mjs';
 import { osVersion, readManifest, staleCases } from './refs.mjs';
-import { PLATFORM, refsDir } from './paths.mjs';
+import { OWN_REFS, refsDir } from './paths.mjs';
 
 export const ASPECTS = ['geometry', 'pixels', 'styles'];
 const EXIT_MEANING = { 2: 'bad arguments', 3: 'load failure', 4: 'timeout' };
@@ -83,9 +83,8 @@ export async function runSuite(cases, options) {
     throw new Error(`${stale.length} case(s) have no current ${platform} reference:\n${shown}\nSee "References" in harness/README.md.`);
   }
   const manifest = readManifest(platform);
-  const major = (v) => v.split('.')[0];
-  if (process.platform === 'darwin' && platform === PLATFORM && major(manifest.os) !== major(osVersion())) {
-    console.error(`warning: references are from macOS ${manifest.os} and this is ${osVersion()}. Cases that use system fonts or default controls may differ.`);
+  if (process.platform === 'darwin' && platform !== OWN_REFS) {
+    console.error(`warning: references are from macOS ${manifest.os} and this is ${osVersion()}. Text is drawn differently in each version. Make your own set with: harness.mjs refs`);
   }
   fs.rmSync(path.join(out, 'cases'), { recursive: true, force: true });
   const results = await pool(cases, jobs, async (c) => {
