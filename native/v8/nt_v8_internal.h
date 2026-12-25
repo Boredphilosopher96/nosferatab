@@ -43,17 +43,14 @@ struct Method {
   std::string args;  // one letter per declared argument
   uint32_t required;
   bool rest;
-};
-struct Accessor {
-  std::string name;
-  v8::Global<v8::FunctionTemplate> get, set;
+  double constant;
 };
 struct Interface {
   std::string name;
   int32_t parent;
-  v8::Global<v8::FunctionTemplate> tmpl;
+  v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
   Method *construct = nullptr;
-  std::deque<Accessor> accessors;
+  std::vector<Method *> members;  // everything but the constructor and the traps
   Method *traps[NT_V8_NAMED_KEYS + 1] = {};
 };
 
