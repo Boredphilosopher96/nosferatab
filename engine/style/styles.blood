@@ -3,20 +3,21 @@ namespace nt.style
 
 /// A `calc()` of lengths and percentages: `px + percent% of the base`.
 @derive(Copy, Eq, Hash, Show)
-pub struct Calc { pub px: f32, pub percent: f32 }
+pub struct Calc {
+    pub px: f32
+    pub percent: f32
+    /// Not 0 for something more than a sum, which only [[Styles.resolve]] can work out.
+    pub expr: u32 = 0
+}
 
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum Pseudo { None, Marker, Before, After, Placeholder }
 
-/// What `:hover`, `:active` and `:focus` refer to. A node that is none matches nothing.
-@derive(Copy, Eq, Show)
-pub struct State { pub hovered: nt.base.NodeId, pub active: nt.base.NodeId, pub focused: nt.base.NodeId }
-
 @derive(Copy, Eq, Show)
 pub enum ResourceKind { Import, Font }
 
-/// Something a sheet refers to and needs fetched. `url` is absolute when the sheet's own URL is.
-pub struct Wanted { pub kind: ResourceKind, pub owner: nt.base.NodeId, pub url: str }
+/// Something a sheet refers to and needs fetched. `url` is as written, relative to `base`.
+pub struct Wanted { pub kind: ResourceKind, pub owner: nt.base.NodeId, pub url: str, pub base: str }
 
 /// A generated box. There is an entry only when the box exists, so `content: none` has none.
 pub struct PseudoStyle { pub node: nt.base.NodeId, pub kind: Pseudo, pub style: nt.base.StyleId, pub content: str }
@@ -27,6 +28,8 @@ pub const INITIAL: nt.base.StyleId = nt.base.StyleId { raw: 0 }
 pub const HIDDEN: nt.base.StyleId = nt.base.StyleId { raw: 1 }
 
 pub struct Styles {
+    /// The page's fonts. Style needs them for `ex` and `ch`, layout for everything else.
+    pub text: nt.text.Text
     priv boxes: Table<BoxGroup>
     priv surrounds: Table<SurroundGroup>
     priv borders: Table<BorderGroup>
@@ -36,26 +39,33 @@ pub struct Styles {
     priv paints: Table<PaintGroup>
     /// Both the inherited and the other rare groups.
     priv rares: Table<RareGroup>
-    priv calcs: Table<Calc>
+    priv calcs: Calcs
     priv styles: Table<Style>
     /// By node id.
     priv nodes: Vec<nt.base.StyleId>
     /// Sorted by node, then kind.
     priv pseudos: Vec<PseudoStyle>
-    priv state: State
+    /// The state that the styles show.
+    priv shown: Shown
     priv wanted: Vec<Wanted>
+    priv tracking: Tracking
+    priv engine: Engine
+    /// There has been an update.
+    priv styled: bool
 }
 
-pub fn Styles.new(mut _names: nt.base.Atoms) -> Styles {
+pub fn Styles.new(mut names: nt.base.Atoms) -> Styles {
     let first = Style { box: 0, surround: 0, border: 0, flex: 0, font: 0, text: 0, paint: 0, rare: 0, rare_inherited: 0 }
+    let none = nt.base.NodeId.none()
     let s = Styles {
+        text: nt.text.Text.new(names.key())
         boxes: Table.new(BoxGroup.initial()), surrounds: Table.new(SurroundGroup.initial())
         borders: Table.new(BorderGroup.initial()), flexes: Table.new(FlexGroup.initial())
         fonts: Table.new(FontGroup.initial()), texts: Table.new(TextGroup.initial())
-        paints: Table.new(PaintGroup.initial()), rares: Table.new(RareGroup.initial()), calcs: Table.new(Calc { px: 0.0, percent: 0.0 })
+        paints: Table.new(PaintGroup.initial()), rares: Table.new(RareGroup.initial()), calcs: Calcs.new()
         styles: Table.new(first), nodes: [], pseudos: []
-        state: State { hovered: nt.base.NodeId.none(), active: nt.base.NodeId.none(), focused: nt.base.NodeId.none() }
-        wanted: []
+        shown: Shown { hover: none, active: none, focus: none, focus_visible: false, target: none }, wanted: []
+        tracking: Tracking.new(), engine: Engine.new(mut names), styled: false
     }
     let _hidden = s.anonymous(INITIAL, .None)
     s
@@ -79,7 +89,11 @@ pub fn Styles.new(mut _names: nt.base.Atoms) -> Styles {
 @inline pub fn Styles.paint_of(s: Styles, id: nt.base.StyleId) -> view PaintGroup { s.paints.row(s.style(id).paint) }
 @inline pub fn Styles.rare_of(s: Styles, id: nt.base.StyleId) -> view RareGroup { s.rares.row(s.style(id).rare) }
 @inline pub fn Styles.rare_inherited_of(s: Styles, id: nt.base.StyleId) -> view RareGroup { s.rares.row(s.style(id).rare_inherited) }
-pub fn Styles.calc(s: Styles, row: u32) -> Calc { s.calcs.row(row) }
+/// The rare groups made so far. The number only grows, unless the tables are made again.
+pub fn Styles.rare_count(s: Styles) -> u32 { s.rares.len().to_u32() }
+/// Row 0 is empty.
+pub fn Styles.rare_row(s: Styles, i: u32) -> view RareGroup { s.rares.row(i) }
+pub fn Styles.calc(s: Styles, row: u32) -> Calc { s.calcs.rows.row(row) }
 
 /// A length against the size that percentages refer to, as Blink's MinimumValueForLength. `None`
 /// for `auto` and the other keywords, whose meaning depends on the property.
@@ -88,10 +102,7 @@ pub fn Styles.resolve(s: Styles, length: nt.css.Length, base: nt.base.Lu) -> Opt
     match length {
         .Px(v) => .Some(v)
         .Percent(p) => .Some(nt.base.Lu.from_f64((whole * p / 100.0).to_f64()))
-        .Calc(row) => {
-            let c = s.calc(row)
-            .Some(nt.base.Lu.from_f64((c.px + whole * c.percent / 100.0).to_f64()))
-        }
+        .Calc(row) => .Some(nt.base.Lu.from_f64(s.calcs.resolve(row, whole).to_f64()))
         .Auto | .None | .MinContent | .MaxContent | .FitContent | .Flex(_) => .None
     }
 }
@@ -115,7 +126,7 @@ pub fn Styles.pseudo_of(s: Styles, node: nt.base.NodeId, which: Pseudo) -> Optio
 }
 
 /// The first entry whose node is `node` or later.
-priv fn lower_bound(list: [PseudoStyle], node: u32) -> u64 {
+pub fn lower_bound(list: [PseudoStyle], node: u32) -> u64 {
     let lo: u64 = 0
     let hi = list.len()
     while lo < hi {
@@ -127,31 +138,8 @@ priv fn lower_bound(list: [PseudoStyle], node: u32) -> u64 {
 
 // Keeping current
 
-/// Adds the sheet of a `style` or `link` element, or replaces the one it had. Sheets apply in the
-/// tree order of their owners.
-pub fn Styles.put_sheet(
-    mut _s: Styles, mut _names: nt.base.Atoms, mut ledger: nt.base.Ledger
-    owner: nt.base.NodeId, _text: view str, _url: view str, _media: view str
-) {
-    ledger.note(.Css, .Visual, "css.cascade", owner)
-}
-
-pub fn Styles.drop_sheet(mut _s: Styles, _owner: nt.base.NodeId) { }
-
-/// Takes effect in the next [[Styles.update]].
-pub fn Styles.set_state(mut s: Styles, state: State) { s.state = state }
-
 /// Hands over what sheets asked for since the last call.
 pub fn Styles.take_wanted(mut s: Styles) -> Vec<Wanted> { std.mem.take(mut s.wanted) }
-
-/// Brings every style up to date with the document. The first call styles everything.
-pub fn Styles.update(
-    mut _s: Styles, _doc: nt.dom.Doc, mut _names: nt.base.Atoms, _changes: [nt.dom.Change]
-    _size: nt.base.Size, _dpr: f32, mut _ledger: nt.base.Ledger
-) -> Damage needs { nt.text.Shaper } { .None }
-
-/// What `getComputedStyle` answers. Empty for an unknown property.
-pub fn Styles.value(_s: Styles, _doc: nt.dom.Doc, _names: nt.base.Atoms, _node: nt.base.NodeId, _property: view str) -> str { "" }
 
 // Writing
 
@@ -163,7 +151,7 @@ pub fn Styles.add_font(mut s: Styles, move g: FontGroup) -> u32 { s.fonts.put(mo
 pub fn Styles.add_text(mut s: Styles, g: TextGroup) -> u32 { s.texts.put(g) }
 pub fn Styles.add_paint(mut s: Styles, g: PaintGroup) -> u32 { s.paints.put(g) }
 pub fn Styles.add_rare(mut s: Styles, move g: RareGroup) -> u32 { s.rares.put(move g) }
-pub fn Styles.add_calc(mut s: Styles, c: Calc) -> u32 { s.calcs.put(c) }
+pub fn Styles.add_calc(mut s: Styles, c: Calc) -> u32 { s.calcs.rows.put(c) }
 pub fn Styles.add(mut s: Styles, style: Style) -> nt.base.StyleId { nt.base.StyleId { raw: s.styles.put(style) } }
 
 pub fn Styles.set_node(mut s: Styles, node: nt.base.NodeId, id: nt.base.StyleId) {

@@ -165,7 +165,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `workers` | `engine/script` | M | `fetch-api` | Web workers, message channels, structured clone |
 | `reference-check` | `agent/capture`, `app` | L | `cdp` | `compare --reference chromium` |
 | `hot-spots` | `native/asm` | M | `incremental` | Assembly where a profile shows it pays |
-| `fuzzing` | all parsers | L | Wave 1 | Fuzz tests for HTML, CSS, display list, CDP input |
+| `fuzzing` (started) | all parsers | L | Wave 1 | Fuzz tests for HTML, CSS, display list, CDP input |
 
 ## How the work is run
 
