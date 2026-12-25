@@ -1,0 +1,254 @@
+/// The rows and cells of a table and which columns each cell covers, after TableGroupedChildren and
+/// ColspanCellTabulator in Blink. None of it depends on the space the table gets, so it is worked
+/// out once per table.
+namespace nt.layout
+
+// The limits of HTMLTableCellElement and HTMLTableColElement in Blink.
+priv const MAX_COLSPAN: u32 = 1000
+priv const MAX_ROWSPAN: u32 = 65534
+/// Later columns are cut off, so that a few spanning cells can't use up the memory.
+priv const MAX_COLUMNS: u32 = 65536
+
+@derive(Copy)
+struct TableCell {
+    box: BoxId
+    /// First column, counted in reading order: from the right in a right-to-left table.
+    column: u32
+    columns: u32
+    /// Rows of the same section that it covers.
+    rows: u32
+}
+
+@derive(Copy)
+struct TableRow { box: BoxId, first_cell: u32, end_cell: u32 }
+
+@derive(Copy)
+struct TableSection {
+    box: BoxId
+    first_row: u32
+    end_row: u32
+    /// Neither the first header nor the first footer.
+    is_body: bool
+}
+
+/// One table. Sections are in the order they are shown: header, bodies, footer.
+pub struct TableGrid {
+    box: BoxId
+    rtl: bool
+    /// `table-layout: fixed`, where only the first row and the columns decide the widths.
+    is_fixed: bool
+    /// Whether percentage widths of columns count while the table's container is being measured.
+    /// TableNode::AllowColumnPercentages in Blink.
+    counts_percent: bool
+    /// `border-spacing`, zero with collapsed borders.
+    spacing: nt.base.Size
+    captions: Vec<BoxId>
+    /// `<col>` and `<colgroup>`
+    column_boxes: Vec<BoxId>
+    sections: Vec<TableSection>
+    rows: Vec<TableRow>
+    cells: Vec<TableCell>
+    /// How many columns the cells ask for.
+    column_count: u32
+    /// `None` unless `border-collapse` is `collapse`.
+    borders: Option<CollapsedBorders>
+}
+
+/// Reads every table, and gives the parts of tables the borders that they use. `BoxNode.text` of a
+/// table is its row in `Boxes.tables` plus one.
+priv fn read_tables(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut boxes: Boxes, viewport: Viewport, mut ledger: nt.base.Ledger) {
+    for i in 1..boxes.rows.len() {
+        let id = BoxId { raw: i.to_u32() }
+        let row = boxes.get(id)
+        if row.kind != .Block || !is_table(styles, row) { continue }
+        let g = read_table(Input { doc, styles, images, boxes, viewport }, mut ledger, id)
+        use_borders(mut styles, mut boxes, g)
+        boxes.tables.push(move g)
+        boxes.rows[i].text = boxes.tables.len().to_u32()
+    }
+}
+
+@inline priv fn is_table(styles: nt.style.Styles, row: BoxNode) -> bool {
+    styles.box_of(row.style).display is .Table | .InlineTable && row.kind == .Block
+}
+
+/// The value of a keyword property that is kept among the rare ones.
+priv fn has_keyword(g: nt.style.RareGroup, prop: u16, word: u16) -> bool {
+    if g.get(prop) is .Some(v) { v.is_kw(word) } else { false }
+}
+
+priv fn px_value(g: nt.style.RareGroup, prop: u16) -> nt.base.Lu {
+    if g.get(prop) is .Some(v) && v is .Num { value, .. } { nt.base.Lu.from_f64(value) } else { zero() }
+}
+
+/// Whether percentages of columns count before the container's width is known. AllowColumnPercentages
+/// in Blink, which walks up the containing blocks. Boxes deeper than [[MAX_DEPTH]] are not laid out,
+/// so the walk needn't go further.
+priv fn allows_percent(input: Input, table: BoxNode) -> bool {
+    if input.styles.box_of(table.style).width is .MaxContent { return false }
+    let row = table
+    // What the next box has to hold to be the containing block.
+    let wanted: u16 = 0
+    for _ in 0..MAX_DEPTH {
+        if wanted == 0 && row.has(OUT_OF_FLOW) {
+            wanted = if input.styles.box_of(row.style).position == .Fixed { HOLDS_FIXED } else { HOLDS_ABSOLUTE }
+        }
+        if row.parent.is_none() { return true }
+        row = input.boxes.get(row.parent)
+        if wanted != 0 && !row.has(wanted) { continue }
+        wanted = 0
+        if input.styles.box_of(row.style).display is .TableCell | .Flex | .InlineFlex | .Grid | .InlineGrid && row.kind == .Block { return false }
+    }
+    true
+}
+
+/// Columns that a cell from a row above still covers, up to the row before `end_row`.
+@derive(Copy)
+struct Spanned { column: u32, end: u32, end_row: u32 }
+
+/// Finds the free columns of each row.
+struct Tabulator {
+    /// Sorted by column up to `sorted`. Those of the current row come after that, and can't be in
+    /// the way of the cells that follow them.
+    covered: Vec<Spanned>
+    sorted: u64
+    next: u64
+    column: u32
+    /// The first row in which something in `covered` ends.
+    soonest: u32
+}
+
+fn Tabulator.start_row(mut t: Tabulator, row: u32) {
+    if row >= t.soonest { t.covered.retain({ (c: Spanned) -> bool => c.end_row > row }) }
+    if row >= t.soonest || t.sorted != t.covered.len() {
+        t.covered.sort_by({ (a: Spanned, b: Spanned) -> Ordering => a.column.cmp(b.column) })
+        t.soonest = std.u32.MAX
+        for c in t.covered { t.soonest = std.num.min(t.soonest, c.end_row) }
+    }
+    t.sorted = t.covered.len()
+    t.next = 0
+    t.column = 0
+}
+
+fn Tabulator.find_free(mut t: Tabulator) {
+    while t.next < t.sorted && t.covered[t.next].column <= t.column {
+        t.column = std.num.max(t.column, t.covered[t.next].end)
+        t.next += 1
+    }
+}
+
+fn Tabulator.place(mut t: Tabulator, columns: u32, row: u32, rows: u32) {
+    let end = t.column + columns
+    if rows > 1 { t.covered.push(Spanned { column: t.column, end, end_row: row + rows }) }
+    t.column = end
+}
+
+/// A number as HTML reads it from an attribute: `None` when it has no digits or is negative.
+/// ParseHTMLClampedNonNegativeInteger in Blink.
+priv fn attr_number(input: Input, node: nt.base.NodeId, name: nt.base.Atom, most: u32) -> Option<u32> {
+    let .Some(text) = input.doc.attr(node, name) else { return .None }
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) is ' ' | '\t' | '\n' | '\r' | 12 { i += 1 }
+    if i < text.len() && text.byte(i) == '+' { i += 1 }
+    let start = i
+    let n: u32 = 0
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        n = std.num.min(n * 10 + (text.byte(i) - '0').to_u32(), most)
+        i += 1
+    }
+    if i == start { .None } else { .Some(n) }
+}
+
+priv fn is_html(input: Input, box: BoxNode, a: nt.base.Atom, b: nt.base.Atom) -> bool {
+    if box.node.is_none() || box.pseudo != .None { return false }
+    let n = input.doc.node(box.node)
+    n.ns == .Html && (n.name == a || n.name == b)
+}
+
+/// Columns that a `<col>`, or a `<colgroup>` without any, stands for.
+priv fn column_span(input: Input, box: BoxNode) -> u32 {
+    if !is_html(input, box, nt.base.names.COL, nt.base.names.COLGROUP) { return 1 }
+    std.num.max(attr_number(input, box.node, nt.base.names.SPAN, MAX_COLSPAN) ?? 1, 1)
+}
+
+priv fn read_table(input: Input, mut ledger: nt.base.Ledger, table: BoxId) -> TableGrid {
+    let own = input.boxes.get(table)
+    let inherited = input.styles.rare_inherited_of(own.style)
+    let is_collapsed = has_keyword(inherited, nt.css.prop.BORDER_COLLAPSE, nt.css.kw.COLLAPSE)
+    // IsFixedTableLayout in Blink.
+    let is_fixed = has_keyword(input.styles.rare_of(own.style), nt.css.prop.TABLE_LAYOUT, nt.css.kw.FIXED)
+        && !(input.styles.box_of(own.style).width is .Auto | .MaxContent)
+    let g = TableGrid {
+        box: table, rtl: input.styles.text_of(own.style).rtl, is_fixed, counts_percent: allows_percent(input, own)
+        spacing: if is_collapsed { nt.base.Size { w: zero(), h: zero() } } else {
+            nt.base.Size {
+                w: px_value(inherited, nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING)
+                h: px_value(inherited, nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING)
+            }
+        }
+        captions: [], column_boxes: [], sections: [], rows: [], cells: [], column_count: 0, borders: .None
+    }
+    let header = BoxId.none()
+    let footer = BoxId.none()
+    let bodies: Vec<BoxId> = []
+    let at = input.boxes.get(table).first
+    while !at.is_none() {
+        let c = input.boxes.get(at)
+        match input.styles.box_of(c.style).display {
+            .TableCaption => g.captions.push(at)
+            .TableColumn | .TableColumnGroup => g.column_boxes.push(at)
+            .TableHeaderGroup => if header.is_none() { header = at } else { bodies.push(at) }
+            .TableFooterGroup => if footer.is_none() { footer = at } else { bodies.push(at) }
+            _ => bodies.push(at)
+        }
+        at = c.next
+    }
+    if !header.is_none() { add_section(input, mut ledger, mut g, header, false) }
+    for b in bodies { add_section(input, mut ledger, mut g, b, true) }
+    if !footer.is_none() { add_section(input, mut ledger, mut g, footer, false) }
+    if is_collapsed { g.borders = .Some(collapse_borders(input, mut ledger, g)) }
+    g
+}
+
+priv fn add_section(input: Input, mut ledger: nt.base.Ledger, mut g: TableGrid, box: BoxId, is_body: bool) {
+    let first_row = g.rows.len().to_u32()
+    let at = input.boxes.get(box).first
+    while !at.is_none() {
+        let row = input.boxes.get(at)
+        g.rows.push(TableRow { box: at, first_cell: 0, end_cell: 0 })
+        at = row.next
+    }
+    let end_row = g.rows.len().to_u32()
+    let t = Tabulator { covered: [], sorted: 0, next: 0, column: 0, soonest: std.u32.MAX }
+    for r in first_row..end_row {
+        t.start_row(r)
+        let first_cell = g.cells.len().to_u32()
+        let id = input.boxes.get(g.rows[r.to_u64()].box).first
+        while !id.is_none() {
+            let c = input.boxes.get(id)
+            t.find_free()
+            let columns: u32 = 1
+            let rows: u32 = 1
+            if is_html(input, c, nt.base.names.TD, nt.base.names.TH) {
+                columns = std.num.max(attr_number(input, c.node, nt.base.names.COLSPAN, MAX_COLSPAN) ?? 1, 1)
+                rows = attr_number(input, c.node, nt.base.names.ROWSPAN, MAX_ROWSPAN) ?? 1
+            }
+            // `rowspan=0` reaches to the end of the section.
+            rows = if rows == 0 { end_row - r } else { std.num.min(rows, end_row - r) }
+            if t.column + columns > MAX_COLUMNS {
+                ledger.note(.Layout, .Visual, "layout.table-columns", c.node)
+                t.column = std.num.min(t.column, MAX_COLUMNS - 1)
+                columns = std.num.min(columns, MAX_COLUMNS - t.column)
+            }
+            g.cells.push(TableCell { box: id, column: t.column, columns, rows })
+            // ComputeMaxColumn in Blink: columns that only a spanning cell reaches don't exist,
+            // unless `table-layout` is `fixed`.
+            g.column_count = std.num.max(g.column_count, t.column + (if g.is_fixed { columns } else { 1 }))
+            t.place(columns, r, rows)
+            id = c.next
+        }
+        g.rows[r.to_u64()].first_cell = first_cell
+        g.rows[r.to_u64()].end_cell = g.cells.len().to_u32()
+    }
+    g.sections.push(TableSection { box, first_row, end_row, is_body })
+}

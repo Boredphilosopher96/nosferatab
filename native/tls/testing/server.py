@@ -1,0 +1,73 @@
+"""A server for tests over http and https. It starts listening in the background and prints a folder with
+its certificates and three ports: http, https with a certificate for localhost, and https with a
+certificate for another name. After two minutes it ends and deletes the folder."""
+import gzip, http.server, json, os, shutil, socket, ssl, subprocess, tempfile, threading, time
+
+BIG = 20 << 20
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    # Headers and body are separate writes, and waiting for an acknowledgment between them costs 40 ms.
+    disable_nagle_algorithm = True
+
+    def log_message(self, *_): pass
+
+    def answer(self, body, status=200, headers=()):
+        self.send_response(status)
+        for name, value in headers: self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+
+    def handle_any(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        path = self.path.split("?")[0]
+        if path == "/echo":
+            sent = {"method": self.command, "path": self.path, "headers": [[k.lower(), v] for k, v in self.headers.items()], "body": body.decode("latin-1")}
+            self.answer(json.dumps(sent).encode(), headers=[("Content-Type", "application/json")])
+        elif path == "/redirect": self.answer(b"moved", 302, [("Location", "/hello"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
+        elif path == "/gzip": self.answer(gzip.compress(b"x" * 10000), headers=[("Content-Encoding", "gzip")])
+        elif path == "/big": self.answer(b"0123456789abcdef" * (BIG // 16))
+        elif path == "/slow":
+            time.sleep(1)
+            self.answer(b"slow")
+        elif path == "/nothing":
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+        elif path == "/short":
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"only this")
+            self.close_connection = True
+        else: self.answer(b"hello", headers=[("Content-Type", "text/plain"), ("X-Name", "caf\u00e9")])
+
+    do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_OPTIONS = handle_any
+
+def certificate(folder, name, alt):
+    config = os.path.join(folder, name + ".cnf")
+    with open(config, "w") as f:
+        f.write(f"[req]\ndistinguished_name=d\nx509_extensions=x\nprompt=no\n[d]\nCN={name}\n[x]\nsubjectAltName={alt}\nbasicConstraints=critical,CA:TRUE\n")
+    pem = os.path.join(folder, name + ".pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-config", config, "-keyout", pem + ".key", "-out", pem], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return pem
+
+def serve(pem=None):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    if pem:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(pem, pem + ".key")
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    return server
+
+folder = tempfile.mkdtemp(prefix="nt-tls")
+servers = [serve(), serve(certificate(folder, "localhost", "DNS:localhost,IP:127.0.0.1")), serve(certificate(folder, "elsewhere", "DNS:elsewhere.test"))]
+print(folder, *[s.server_address[1] for s in servers], flush=True)
+if os.fork(): os._exit(0)
+os.setsid()
+quiet = os.open(os.devnull, os.O_RDWR)
+for fd in range(3): os.dup2(quiet, fd)
+for s in servers: threading.Thread(target=s.serve_forever, daemon=True).start()
+time.sleep(120)
+shutil.rmtree(folder)
