@@ -27,7 +27,9 @@ GROUPS = {
     "Border": " ".join([f"border-{s}-width border-{s}-style border-{s}-color" for s in SIDES]
                        + [f"border-{v}-{h}-radius" for v in ("top", "bottom") for h in ("left", "right")]),
     "Flex": "flex-direction flex-wrap flex-grow flex-shrink flex-basis order align-items align-self "
-            "align-content justify-content justify-items justify-self row-gap column-gap",
+            "align-content justify-content justify-items justify-self row-gap column-gap -webkit-box-align "
+            "-webkit-box-pack -webkit-box-orient -webkit-box-direction -webkit-box-flex "
+            "-webkit-box-ordinal-group -webkit-line-clamp",
     "Font": "-webkit-locale font-family font-size font-weight font-stretch font-style font-feature-settings "
             "font-kerning font-variant-caps font-variant-ligatures font-variant-numeric font-variant-east-asian "
             "font-variant-position font-synthesis-small-caps font-synthesis-weight font-synthesis-style "
