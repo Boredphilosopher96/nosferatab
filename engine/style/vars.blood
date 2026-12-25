@@ -28,7 +28,14 @@ pub struct VarDecl { pub name: nt.base.Atom, pub text: u32, pub substitutes: boo
 priv enum Progress { Waiting, Running, Valid, Invalid }
 
 @derive(Copy)
-priv struct OwnVar { decl: VarDecl, progress: Progress, text: u32, position: u32 }
+priv struct OwnVar {
+    decl: VarDecl
+    progress: Progress
+    text: u32
+    position: u32
+    /// Where the property is in the registry.
+    known: Option<u64>
+}
 
 /// Blink's CSSVariableData::kMaxVariableBytes. A value that grows past it is invalid, which stops
 /// properties that double each other.
@@ -42,7 +49,19 @@ pub fn Joined.new() -> Joined { Joined { text: "", last: .None } }
 
 /// Resolves the custom properties of one element, and then `var()` in its other declarations.
 pub struct Substitution {
+    /// What the element starts from, as [[Registry.passed_on]] gives it.
     priv parent: Vars
+    /// What the parent has, for `inherit`.
+    priv whole: Vars
+    /// What the values of registered properties are relative to.
+    pub font: FontGroup
+    pub line: LineHeight
+    pub env: Env
+    /// The font above is the parent's until the element has its own. Values that need it are invalid
+    /// until then, as Blink makes them when `font-size` refers to one.
+    pub has_font: bool
+    /// Some value waits for the font.
+    pub waits: bool
     /// Sorted by name.
     priv own: Vec<OwnVar>
     /// How many own properties are being resolved.
@@ -55,11 +74,16 @@ pub struct Substitution {
 priv const NO_CYCLE: u32 = 0xffff_ffff
 
 /// `decls` has at most one entry per name.
-pub fn Substitution.new(move parent: Vars, decls: [VarDecl]) -> Substitution {
+pub fn Substitution.new(
+    move parent: Vars, move whole: Vars, decls: [VarDecl], known: Registry, move font: FontGroup, line: LineHeight, env: Env
+) -> Substitution {
     let own: Vec<OwnVar> = []
-    for d in decls { own.push(OwnVar { decl: d, progress: .Waiting, text: 0, position: 0 }) }
+    for d in decls { own.push(OwnVar { decl: d, progress: .Waiting, text: 0, position: 0, known: known.find(d.name) }) }
     own.sort_by({ (a: OwnVar, b: OwnVar) -> Ordering => a.decl.name.raw.cmp(b.decl.name.raw) })
-    Substitution { parent: move parent, own: move own, running: 0, attrs: [], cycle: NO_CYCLE }
+    Substitution {
+        parent: move parent, whole: move whole, font: move font, line, env, has_font: false, waits: false
+        own: move own, running: 0, attrs: [], cycle: NO_CYCLE
+    }
 }
 
 priv fn find_own(s: Substitution, name: nt.base.Atom) -> Option<u64> {
@@ -72,9 +96,18 @@ priv fn find_own(s: Substitution, name: nt.base.Atom) -> Option<u64> {
     if lo < s.own.len() && s.own[lo].decl.name == name { .Some(lo) } else { .None }
 }
 
+/// Starts over with the element's own font.
+pub fn Substitution.set_font(mut s: Substitution, move font: FontGroup, line: LineHeight, env: Env) {
+    s.font = move font
+    s.line = line
+    s.env = env
+    s.has_font = true
+    for i in 0..s.own.len() { s.own[i].progress = .Waiting }
+}
+
 /// Everything the element ends up with: its own properties over the inherited ones.
-pub fn Substitution.finish(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>) -> Vars {
-    for i in 0..s.own.len() { resolve_own(mut s, names, mut texts, i, 0) }
+pub fn Substitution.finish(mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>) -> Vars needs { nt.text.Shaper } {
+    for i in 0..s.own.len() { resolve_own(mut s, names, known, mut texts, i, 0) }
     let out = Vars.initial()
     let p: u64 = 0
     for o in s.own {
@@ -97,7 +130,7 @@ pub fn Substitution.finish(mut s: Substitution, names: nt.base.Atoms, mut texts:
     out
 }
 
-priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, i: u64, depth: u32) {
+priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, i: u64, depth: u32) needs { nt.text.Shaper } {
     if s.own[i].progress != .Waiting { return }
     let decl = s.own[i].decl
     let position = s.running
@@ -108,7 +141,7 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<
     if decl.substitutes {
         let raw = texts.row(decl.text).to_owned()
         let joined = Joined.new()
-        row = if s.substitute(names, mut texts, raw, mut joined, depth + 1) {
+        row = if s.substitute(names, known, mut texts, raw, mut joined, depth + 1) {
             .Some(texts.put(std.mem.take(mut joined.text)))
         } else { .None }
     }
@@ -118,14 +151,31 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<
         row = .None
         if s.cycle == position { s.cycle = NO_CYCLE }
     }
+    let at = s.own[i].known
+    let is_typed = if at is .Some(k) { known.all[k].syntax.is_some() } else { false }
+    let waiting = false
     if row is .Some(r) {
         match wide_keyword(texts.row(r)) {
-            .None => { }
-            .Some(.Initial) => { row = .None }
+            .None => {
+                if at is .Some(k) && is_typed {
+                    let before = s.waits
+                    s.waits = false
+                    row = s.typed(known, k, mut texts, r)
+                    waiting = s.waits
+                    s.waits = before || waiting
+                }
+            }
+            .Some(.Initial) => {
+                row = if at is .Some(k) { known.all[k].row } else { .None }
+                is_typed = false
+            }
+            .Some(.Inherit) => { row = s.whole.get(decl.name) }
             // The cascade has dealt with a `revert` that was written out.
-            .Some(.Inherit | .Unset | .Revert | .RevertLayer | .RevertRule) => { row = s.parent.get(decl.name) }
+            .Some(.Unset | .Revert | .RevertLayer | .RevertRule) => { row = s.parent.get(decl.name) }
         }
     }
+    // An invalid value counts as `unset` once the property has a type. One that waits is just missing.
+    if is_typed && row.is_none() && !waiting { row = s.parent.get(decl.name) }
     match row {
         .Some(r) => {
             s.own[i].text = r
@@ -135,22 +185,33 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<
     }
 }
 
+/// The computed value of a property with a type. `None` when the value doesn't fit.
+priv fn Substitution.typed(mut s: Substitution, known: Registry, at: u64, mut texts: Table<str>, row: u32) -> Option<u32> needs { nt.text.Shaper } {
+    let .Some(syntax) = known.all[at].syntax else { return .Some(row) }
+    let value = syntax.read(texts.row(row))?
+    if !s.has_font && needs_font(value, s.env.is_root) {
+        s.waits = true
+        return .None
+    }
+    .Some(texts.put(computed_text(syntax, value, s.font, s.line, s.env)))
+}
+
 /// The value `var(name)` stands for.
-priv fn lookup(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> {
+priv fn lookup(mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> needs { nt.text.Shaper } {
     let .Some(i) = find_own(s, name) else { return s.parent.get(name) }
     if s.own[i].progress == .Running {
         s.cycle = std.num.min(s.cycle, s.own[i].position)
         return .None
     }
-    resolve_own(mut s, names, mut texts, i, depth)
+    resolve_own(mut s, names, known, mut texts, i, depth)
     if s.own[i].progress == .Valid { .Some(s.own[i].text) } else { .None }
 }
 
 /// Appends `source` with every `var()` replaced. False when the declaration is invalid at
 /// computed-value time, and then `out` is of no use.
 pub fn Substitution.substitute(
-    mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, source: view str, mut out: Joined, depth: u32
-) -> bool {
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, mut out: Joined, depth: u32
+) -> bool needs { nt.text.Shaper } {
     if depth > MAX_DEPTH { return false }
     let src: [u8] = source
     let t = nt.css.Tokenizer.new(src)
@@ -161,7 +222,7 @@ pub fn Substitution.substitute(
         if k.kind == .Eof { return ok }
         if k.kind == .Function && is_substitution(src, k) {
             let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
-            if !s.replace(names, mut texts, source, k, args, mut out, depth) { ok = false }
+            if !s.replace(names, known, mut texts, source, k, args, mut out, depth) { ok = false }
         } else if !append(mut out, source, k) { return false }
     }
     false
@@ -169,12 +230,12 @@ pub fn Substitution.substitute(
 
 /// Appends what one substitution function stands for.
 priv fn Substitution.replace(
-    mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, source: view str, k: nt.css.Token
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, k: nt.css.Token
     span: nt.css.Span, mut out: Joined, depth: u32
-) -> bool {
+) -> bool needs { nt.text.Shaper } {
     let src: [u8] = source
     let is_var = nt.css.text_is(src, k, "var")
-    if nt.css.text_is(src, k, "attr") { return s.replace_attr(names, mut texts, source, span, mut out, depth) }
+    if nt.css.text_is(src, k, "attr") { return s.replace_attr(names, known, mut texts, source, span, mut out, depth) }
     // `env()` has nothing to offer on a desktop, so its fallback is all it can give. `if()` is not
     // built, and counts as invalid.
     if !is_var && !nt.css.text_is(src, k, "env") { return false }
@@ -184,7 +245,7 @@ priv fn Substitution.replace(
     if is_var {
         let name = nt.css.text_of(src, first)
         if names.find(name) is .Some(atom) {
-            let value = lookup(mut s, names, mut texts, atom, depth)
+            let value = lookup(mut s, names, known, mut texts, atom, depth)
             // Inside a cycle not even a fallback helps. Outside it, the property that started the
             // cycle has already closed it.
             if s.cycle != NO_CYCLE { return false }
@@ -195,15 +256,15 @@ priv fn Substitution.replace(
     while !is_var && comma.kind == .Number { comma = next_solid(mut args) }
     if comma.kind != .Comma { return false }
     let fallback = Joined.new()
-    if !s.substitute(names, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
+    if !s.substitute(names, known, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
     append_all(mut out, fallback.text)
 }
 
 /// `attr(name type?, fallback?)`. A value for `type()` goes in as it is, without a check of its syntax.
 priv fn Substitution.replace_attr(
-    mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, source: view str, span: nt.css.Span
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span
     mut out: Joined, depth: u32
-) -> bool {
+) -> bool needs { nt.text.Shaper } {
     let src: [u8] = source
     let args = nt.css.Tokenizer.over(src, span)
     let first = next_solid(mut args)
@@ -232,7 +293,7 @@ priv fn Substitution.replace_attr(
     }
     if comma.kind == .Eof { return as_text && append_all(mut out, "\"\"") }
     let fallback = Joined.new()
-    if !s.substitute(names, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
+    if !s.substitute(names, known, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
     append_all(mut out, fallback.text)
 }
 
@@ -245,6 +306,17 @@ priv fn quoted(text: view str) -> str {
     }
     out.push("\"")
     out
+}
+
+/// Whether some part of `text` is still to be replaced.
+pub fn has_substitution(text: view str) -> bool {
+    let t = nt.css.Tokenizer.new(text)
+    while true {
+        let k = t.next()
+        if k.kind == .Eof { return false }
+        if k.kind == .Function && is_substitution(text, k) { return true }
+    }
+    false
 }
 
 priv fn is_substitution(src: [u8], k: nt.css.Token) -> bool {
