@@ -42,13 +42,20 @@ export function run(argv, { timeout }) {
     child.stderr.on('data', append);
     const killGroup = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
     const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeout);
-    const done = (code, error) => {
+    const finish = (code, error) => {
       clearTimeout(timer);
-      if (child.pid) killGroup();
-      resolve({ code, error, timedOut, log: log.trim(), ms: Math.round(performance.now() - start) });
+      resolve({ code, error, timedOut, log: log.trim(), ms });
     };
-    child.on('error', (e) => done(null, e.message));
-    child.on('exit', (code, signal) => done(code, code === null && !timedOut ? `killed by ${signal}` : null));
+    let ms = 0;
+    child.on('error', (e) => finish(null, e.message));
+    child.on('exit', (code, signal) => {
+      ms = Math.round(performance.now() - start);
+      const error = code === null && !timedOut ? `killed by ${signal}` : null;
+      killGroup();
+      // The last output can arrive after the exit. Don't wait long: an escaped child may hold the pipe open.
+      const late = setTimeout(() => finish(code, error), 500);
+      child.on('close', () => { clearTimeout(late); finish(code, error); });
+    });
   });
 }
 

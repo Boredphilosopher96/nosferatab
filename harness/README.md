@@ -25,8 +25,12 @@ A fixture can ask for several captures with a tag such as
 pixel ratio of 1. `bench-only` leaves a fixture out of comparisons.
 
 A fixture must render the same way every time: no network, no clock, no random numbers. Text uses the bundled fonts, except
-in `11-fonts/system`, `11-fonts/fallback-scripts` and the default controls in `10-forms`. A script that reads or scrolls
-laid-out text has to wait for its font first.
+in `11-fonts/system`, `11-fonts/fallback-scripts` and the default controls in `10-forms`. Two things to avoid, because Chromium
+itself renders them in one of two ways depending on timing:
+
+- A script that reads or scrolls laid-out text before its font has loaded. Wait for `document.fonts.load()` first.
+- A background color behind a rounded, opaque image. Chromium skips the background only if the image was already decoded
+  when it painted, which changes the pixels along the edge.
 
 ## Results
 
@@ -50,21 +54,23 @@ code 1. `--update-expectations` rewrites the list with what passes now.
 ## References
 
 `refs/macos-arm64` holds the authoritative references. They are made on GitHub's `macos-15` Apple silicon runner with the
-Chromium that `chromium.json` pins. `refs/linux-x64` is for working on the harness itself on Linux. Git ignores it,
+Chromium that `chromium.json` pins. The full Chrome for Testing build makes them, not `chrome-headless-shell`, because the
+two differ where a page uses the default monospace font, and full Chrome is what people see. `refs/linux-x64` is for working on the harness itself on Linux. Git ignores it,
 because Linux fonts and text rendering differ from the product's.
 
 The manifest records the Chromium version and a hash of each fixture with its assets, and `run` refuses a reference that no
 longer matches. After changing a fixture, an asset, `snapshot.js` or the pinned version, regenerate:
 
-- macOS: push the change to a branch named `harness-refs/<anything>`. CI regenerates the references and commits them to
-  that branch. A commit made by CI doesn't start other workflows, so push once more to get a full check.
+- macOS: push the change to a branch named `harness-refs/<anything>`. If any reference is out of date, CI regenerates them on
+  an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-arm64` shows whether it will. A commit made by CI doesn't start other workflows, so push once more to get a full check.
 - Linux: `node runner/bin/harness.mjs refs`
 
 A case becomes a reference only if two captures of it are identical and the page had no script error or failed load.
 
 ## Benchmarks
 
-`bench` runs each page many times and reports the median:
+`bench` runs each page many times and reports the median. The baseline is the pinned `chrome-headless-shell`, which is
+lighter than full Chrome and what Playwright uses by default for headless runs:
 
 - **startup**: from launch until the browser is ready for commands. For another browser, give the command that keeps it running
   and the text it prints when it is ready: `--start-command 'nosferatab serve' --ready 'listening'`.

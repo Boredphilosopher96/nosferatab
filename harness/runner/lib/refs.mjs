@@ -29,12 +29,18 @@ export function readManifest(platform) {
 }
 
 // Why a reference can't be trusted for this case, or null when it is current.
-export function staleReason(manifest, c, hash) {
+function staleReason(manifest, c, hash) {
   if (!manifest) return 'no references for this platform';
   if (manifest.chromium !== PIN.version) return `references are from Chromium ${manifest.chromium}, the pin is ${PIN.version}`;
   if (!manifest.cases[c.id]) return 'no reference for this case';
   if (manifest.cases[c.id] !== hash(c)) return 'fixture changed after its reference was made';
   return null;
+}
+
+export function staleCases(cases, platform) {
+  const manifest = readManifest(platform);
+  const hash = sourceHasher();
+  return cases.map((c) => [c.id, staleReason(manifest, c, hash)]).filter(([, why]) => why);
 }
 
 // Regenerates the given cases. With `all`, references of deleted fixtures are removed too.
@@ -61,7 +67,7 @@ export async function generate(cases, { all, log = () => {} }) {
       log(`wrote ${c.id}`);
     }
   } finally { await browser.close(); }
-  if (broken.length) throw new Error(`${broken.length} fixture(s) can't be used as references`);
+  if (broken.length) throw new Error(`these fixtures can't be used as references: ${broken.map((b) => b.id).join(', ')}`);
   if (all) {
     for (const id of Object.keys(previous?.cases ?? {})) {
       if (!entries[id]) fs.rmSync(path.join(dir, id), { recursive: true, force: true });

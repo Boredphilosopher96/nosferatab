@@ -32,6 +32,8 @@ test('a command that hangs is stopped, and one that does not exist is an error',
   const hung = await run(['sh', '-c', 'sleep 30 & sleep 30'], { timeout: 100 });
   assert.equal(hung.timedOut, true);
   assert.ok(hung.ms < 5000);
+  const failed = await run(['sh', '-c', 'echo why >&2; exit 3'], { timeout: 5000 });
+  assert.deepEqual([failed.code, failed.log], [3, 'why']);
   assert.match((await run(['/no/such/browser'], { timeout: 1000 })).error, /ENOENT/);
 });
 

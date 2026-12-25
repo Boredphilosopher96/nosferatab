@@ -5,10 +5,10 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { bench, benchTable } from '../lib/bench.mjs';
 import { loadCases } from '../lib/cases.mjs';
-import { fetchChromium } from '../lib/chromium.mjs';
+import { fetchChromium, PIN } from '../lib/chromium.mjs';
 import { DEFAULT_TOLERANCE } from '../lib/compare.mjs';
 import { OUT, PLATFORM } from '../lib/paths.mjs';
-import { generate } from '../lib/refs.mjs';
+import { generate, staleCases } from '../lib/refs.mjs';
 import { detail, markdown, writeReport } from '../lib/report.mjs';
 import { ASPECTS, checkExpectations, runSuite } from '../lib/runner.mjs';
 
@@ -17,6 +17,7 @@ const USAGE = `usage: harness.mjs COMMAND [options]
   fetch                 download the pinned Chromium
   list                  list the cases
   refs                  regenerate this platform's references
+  stale                 list cases whose reference is missing or out of date
   run                   compare a browser with the references
   bench                 measure a browser next to Chromium
 
@@ -63,11 +64,16 @@ const out = path.resolve(o.out ?? OUT);
 const ciSummary = (md) => { if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md); };
 
 const commands = {
-  async fetch() { console.log(await fetchChromium()); },
+  async fetch() { for (const product in PIN.builds) console.log(await fetchChromium(product)); },
   list() { for (const c of cases()) console.log(c.id); },
   async refs() {
     const dir = await generate(cases(), { all: !o.filter, log: console.log });
     console.log(`references are in ${path.relative(process.cwd(), dir) || dir}`);
+  },
+  stale() {
+    const stale = staleCases(cases(), o.platform ?? PLATFORM);
+    for (const [id, why] of stale) console.log(`${id}: ${why}`);
+    if (stale.length) process.exitCode = 1;
   },
   async run() {
     if (!o.browser) throw new Error('run needs --browser');

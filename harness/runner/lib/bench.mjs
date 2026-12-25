@@ -77,9 +77,9 @@ async function measure({ name, argv, startArgv, ready }, pages, { runs, exe, tim
 
 // Headless Chromium driven directly, without the harness's own Node process in the measurement.
 async function chromiumSubject() {
-  const exe = await fetchChromium();
+  const exe = await fetchChromium('chrome-headless-shell');
   return {
-    name: `chromium ${PIN.version}`,
+    name: `chrome-headless-shell ${PIN.version}`,
     argv: (c, dir) => [exe, ...chromiumFlags(path.join(dir, 'profile')), `--window-size=${c.width},${c.height}`,
       `--force-device-scale-factor=${c.dpr}`, `--screenshot=${path.join(dir, 'screenshot.png')}`, c.url],
     startArgv: (dir) => [exe, ...chromiumFlags(path.join(dir, 'profile')), '--remote-debugging-port=0'],

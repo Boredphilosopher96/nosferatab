@@ -8,19 +8,21 @@ import { CACHE, HARNESS, PLATFORM, SNAPSHOT_SCRIPT } from './paths.mjs';
 
 export const PIN = JSON.parse(fs.readFileSync(path.join(HARNESS, 'chromium.json'), 'utf8'));
 
-export function chromiumPath() {
-  if (process.env.HARNESS_CHROMIUM) return process.env.HARNESS_CHROMIUM;
-  const target = PIN.platforms[PLATFORM];
-  if (!target) throw new Error(`no pinned Chromium for ${PLATFORM}`);
-  return path.join(CACHE, `${PIN.product}-${PIN.version}`, `${PIN.product}-${target.archive}`, PIN.product);
+// The two builds of the pin: `chrome` is what people use and makes the references. The smaller and
+// faster `chrome-headless-shell` is the harder opponent, so it is the baseline of the benchmarks.
+function locate(product) {
+  const build = PIN.builds[product][PLATFORM];
+  if (!build) throw new Error(`no pinned Chromium for ${PLATFORM}`);
+  const dir = path.join(CACHE, `${product}-${PIN.version}`);
+  return { ...build, dir, exe: path.join(dir, `${product}-${build.archive}`, build.executable) };
 }
 
-export async function fetchChromium() {
-  const exe = chromiumPath();
+// Returns the path of a pinned build, downloading it first if needed.
+export async function fetchChromium(product = 'chrome') {
+  if (product === 'chrome' && process.env.HARNESS_CHROMIUM) return process.env.HARNESS_CHROMIUM;
+  const { archive, sha256, dir, exe } = locate(product);
   if (fs.existsSync(exe)) return exe;
-  if (process.env.HARNESS_CHROMIUM) throw new Error(`HARNESS_CHROMIUM does not exist: ${exe}`);
-  const { archive, sha256 } = PIN.platforms[PLATFORM];
-  const url = `${PIN.source}/${PIN.version}/${archive}/${PIN.product}-${archive}.zip`;
+  const url = `${PIN.source}/${PIN.version}/${archive}/${product}-${archive}.zip`;
   fs.mkdirSync(CACHE, { recursive: true });
   const work = fs.mkdtempSync(path.join(CACHE, 'download-'));
   try {
@@ -30,7 +32,7 @@ export async function fetchChromium() {
     if (actual !== sha256) throw new Error(`checksum mismatch for ${url}\n  expected ${sha256}\n  actual   ${actual}`);
     const unpacked = path.join(work, 'unpacked');
     execFileSync('unzip', ['-q', zip, '-d', unpacked]);
-    fs.renameSync(unpacked, path.join(CACHE, `${PIN.product}-${PIN.version}`));
+    fs.renameSync(unpacked, dir);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
@@ -43,6 +45,8 @@ export function chromiumFlags(profileDir) {
     '--headless', '--disable-gpu', '--force-color-profile=srgb', '--disable-lcd-text', '--hide-scrollbars',
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync',
     '--disable-background-networking', '--disable-component-update', '--disable-breakpad', '--mute-audio',
+    '--disable-default-apps', '--disable-search-engine-choice-screen', '--metrics-recording-only',
+    '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND', // nothing the harness loads needs a network
     '--password-store=basic', '--use-mock-keychain', `--user-data-dir=${profileDir}`,
   ];
   // Hinting exists only on Linux, and hosted Linux runners and containers block Chromium's sandbox.

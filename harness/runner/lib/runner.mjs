@@ -4,8 +4,7 @@ import path from 'node:path';
 import { compareGeometry, comparePixels, compareStyles, diffImage } from './compare.mjs';
 import { browserArgv, pool, run } from './exec.mjs';
 import { decodePng, encodePng } from './png.mjs';
-import { readManifest, staleReason } from './refs.mjs';
-import { sourceHasher } from './cases.mjs';
+import { readManifest, staleCases } from './refs.mjs';
 import { refsDir } from './paths.mjs';
 
 export const ASPECTS = ['geometry', 'pixels', 'styles'];
@@ -78,9 +77,7 @@ export function summarize(results) {
 
 export async function runSuite(cases, options) {
   const { platform, out, jobs, log = () => {} } = options;
-  const manifest = readManifest(platform);
-  const hash = sourceHasher();
-  const stale = cases.map((c) => [c.id, staleReason(manifest, c, hash)]).filter(([, why]) => why);
+  const stale = staleCases(cases, platform);
   if (stale.length) {
     const shown = stale.slice(0, 5).map(([id, why]) => `  ${id}: ${why}`).join('\n');
     throw new Error(`${stale.length} case(s) have no current ${platform} reference:\n${shown}\nSee "References" in harness/README.md.`);
@@ -92,7 +89,7 @@ export async function runSuite(cases, options) {
     return r;
   });
   return {
-    format: 1, platform, chromium: manifest.chromium, command: options.command, require: options.require,
+    format: 1, platform, chromium: readManifest(platform).chromium, command: options.command, require: options.require,
     tolerance: options.tolerance, summary: summarize(results), cases: results,
   };
 }
