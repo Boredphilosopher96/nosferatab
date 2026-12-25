@@ -175,13 +175,14 @@ list dependencies.
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
-| 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
-| 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
-| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
-| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
-| 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
-| 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
-| 11 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+| 5 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
+| 6 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
+| 7 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
+| 8 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
+| 9 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
+| 10 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
+| 11 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
+| 12 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
 
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two, and later the broker does. `Browser.submit` never
