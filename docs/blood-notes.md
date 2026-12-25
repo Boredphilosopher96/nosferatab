@@ -24,3 +24,5 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **A parameter that is only read from a slice of a `str` should be `view str`,** or callers that
   hold a view are refused with `view_escapes`.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
+- **A fresh clone needs `blood pkg fetch` before `blood check`** once `package.lock` lists a package.
+  Otherwise `check` refuses with "cannot be verified against repository workspace.blood".
