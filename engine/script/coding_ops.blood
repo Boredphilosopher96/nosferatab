@@ -1,0 +1,172 @@
+/// `TextEncoder`, `TextDecoder` and `reportError`. The objects are written in JavaScript on these
+/// operations. After https://encoding.spec.whatwg.org/.
+namespace nt.script
+
+const ENCODE: u32 = 0x5910
+const ENCODE_INTO: u32 = 0x5911
+const ENCODING_OF: u32 = 0x5912
+const DECODE: u32 = 0x5913
+const DECODE_TAIL: u32 = 0x5914
+
+priv fn coding_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let first = arg(args, 0)
+    match c.op {
+        ENCODE => ret_own(Js.bytes(c.world, std.bytes.of_str(arg_text(args, 0, text))))
+        ENCODE_INTO => {
+            let source = arg_text(args, 0, text)
+            let room = arg(args, 2).number.to_u64()
+            let end = if source.len() <= room { source.len() } else { std.bytes.utf8_safe_prefix_len(std.bytes.of_str(source), room) }
+            let _ = Js.write_bytes(Value { raw: arg(args, 1).handle }, std.bytes.of_str(source[..end]))
+            ret_numbers(c, [utf16_len(source[..end]).to_f64(), end.to_f64()])
+        }
+        ENCODING_OF => {
+            let found = c.host.page.with({ mut p => nt.html.charset_of(arg_text(args, 0, text), mut p.ledger) }) ?? .None
+            Js.ret_number(match found { .Some(.Utf8) => 0.0, .Some(.Windows1252) => 1.0, .Some(.Utf16Le) => 2.0, .Some(.Utf16Be) => 3.0, .None => -1.0 })
+        }
+        DECODE => {
+            let bytes: Vec<u8> = []
+            let _ = Js.read_bytes(Value { raw: arg(args, 1).handle }, mut bytes)
+            match decoded(first.number.to_u32(), bytes, arg(args, 2).number != 0.0, arg(args, 3).number != 0.0) {
+                .Some(s) => Js.ret_text(s)
+                .None => Js.ret_null()
+            }
+        }
+        DECODE_TAIL => {
+            let bytes: Vec<u8> = []
+            let _ = Js.read_bytes(Value { raw: arg(args, 1).handle }, mut bytes)
+            Js.ret_number(unfinished(first.number.to_u32(), bytes).to_f64())
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// How many bytes at the end are the start of a character that needs more. `kind` is what
+/// `__encoding` answered.
+priv fn unfinished(kind: u32, bytes: [u8]) -> u64 {
+    if kind == 0 { return bytes.len() - std.bytes.utf8_safe_prefix_len(bytes, bytes.len()) }
+    if kind == 1 { return 0 }
+    let odd = bytes.len() % 2
+    let end = bytes.len() - odd
+    let high = if kind == 2 { 1u64 } else { 2u64 }
+    if end >= 2 && bytes[end - high] & 0xfc == 0xd8 { odd + 2 } else { odd }
+}
+
+/// `None` for input that isn't valid, when `fatal`.
+priv fn decoded(kind: u32, bytes: [u8], fatal: bool, skips_mark: bool) -> Option<str> {
+    if kind == 1 { return .Some(std.text.from_windows_1252(bytes)) }
+    if kind == 0 {
+        let start: u64 = if skips_mark && bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+        return match try std.bytes.to_str(bytes[start..]) {
+            .Ok(s) => .Some(s)
+            .Err(_) => if fatal { .None } else { .Some(std.text.from_utf8_lossy(bytes[start..])) }
+        }
+    }
+    let units = Vec.with_capacity<u16>(bytes.len() / 2 + 1)
+    let low: u64 = if kind == 2 { 0 } else { 1 }
+    let at: u64 = 0
+    while at + 1 < bytes.len() {
+        units.push(bytes[at + low].to_u16() | (bytes[at + 1 - low].to_u16() << 8))
+        at += 2
+    }
+    if at < bytes.len() {
+        if fatal { return .None }
+        units.push(0xfffd)
+    }
+    if fatal && !is_paired(units) { return .None }
+    let start: u64 = if skips_mark && units.len() > 0 && units[0] == 0xfeff { 1 } else { 0 }
+    .Some(std.utf16.utf16_to_utf8_lossy(units[start..]))
+}
+
+/// Whether every surrogate has its other half.
+priv fn is_paired(units: [u16]) -> bool {
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i] & 0xfc00
+        if u == 0xdc00 { return false }
+        if u == 0xd800 {
+            if i + 1 == units.len() || units[i + 1] & 0xfc00 != 0xdc00 { return false }
+            i += 1
+        }
+        i += 1
+    }
+    true
+}
+
+pub const CODING_SETUP: str = r#"(() => {
+  const proto = Document.prototype;
+  const [encode, encodeInto, encoding, decode, tail, tell] = ['__encode', '__encodeInto', '__encoding', '__decode', '__tail', '__tell']
+    .map(name => { const f = proto[name]; return (...args) => f.apply(document, args); });
+  const define = (type, name) => {
+    for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
+      if (member !== 'constructor') Object.defineProperty(type.prototype, member, { ...d, enumerable: true });
+    }
+    Object.defineProperty(type.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    Reflect.defineProperty(globalThis, name, { value: type, writable: true, configurable: true, enumerable: false });
+  };
+
+  class TextEncoder {
+    get encoding() { return 'utf-8'; }
+    encode(text = '') { return encode(text); }
+    encodeInto(source, destination) {
+      if (arguments.length < 2) throw new TypeError(`Failed to execute 'encodeInto' on 'TextEncoder': 2 arguments required, but only ${arguments.length} present.`);
+      if (!(destination instanceof Uint8Array)) throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.");
+      const [read, written] = encodeInto(source, destination, destination.length);
+      return { read, written };
+    }
+  }
+
+  const NAMES = ['utf-8', 'windows-1252', 'utf-16le', 'utf-16be'];
+  const NOTHING = new Uint8Array();
+  class TextDecoder {
+    #kind; #fatal; #ignoreBOM; #held = NOTHING; #isInside = false;
+    constructor(label = 'utf-8', options) {
+      this.#kind = encoding(label);
+      if (this.#kind < 0) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+      this.#fatal = !!options?.fatal;
+      this.#ignoreBOM = !!options?.ignoreBOM;
+    }
+    get encoding() { return NAMES[this.#kind]; }
+    get fatal() { return this.#fatal; }
+    get ignoreBOM() { return this.#ignoreBOM; }
+    decode(input, options) {
+      let bytes = input === undefined ? NOTHING : input;
+      if (!ArrayBuffer.isView(bytes) && !(bytes instanceof ArrayBuffer) && !(globalThis.SharedArrayBuffer && bytes instanceof SharedArrayBuffer)) {
+        throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
+      }
+      if (this.#held.length) {
+        const size = bytes.byteLength;
+        const all = new Uint8Array(this.#held.length + size);
+        all.set(this.#held);
+        all.set(ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, size) : new Uint8Array(bytes), this.#held.length);
+        bytes = all;
+        this.#held = NOTHING;
+      }
+      const isStream = !!options?.stream;
+      if (isStream) {
+        const rest = tail(this.#kind, bytes);
+        if (rest) {
+          const all = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+          this.#held = all.slice(all.length - rest);
+          bytes = all.subarray(0, all.length - rest);
+        }
+      }
+      const text = decode(this.#kind, bytes, this.#fatal, !this.#ignoreBOM && !this.#isInside);
+      this.#isInside = isStream && (this.#isInside || bytes.byteLength > 0);
+      if (text === null) {
+        this.#held = NOTHING;
+        this.#isInside = false;
+        throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
+      }
+      return text;
+    }
+  }
+  define(TextEncoder, 'TextEncoder');
+  define(TextDecoder, 'TextDecoder');
+
+  const raise = (_, e) => { throw e.e; };
+  Reflect.defineProperty(globalThis, 'reportError', { value: { reportError(e) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.");
+    const box = { e };
+    tell(raise, box, box);
+  } }.reportError, writable: true, configurable: true, enumerable: true });
+})()"#

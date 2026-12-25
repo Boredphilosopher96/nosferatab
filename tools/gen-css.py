@@ -30,9 +30,12 @@ GROUPS = {
             "align-content justify-content justify-items justify-self row-gap column-gap -webkit-box-align "
             "-webkit-box-pack -webkit-box-orient -webkit-box-direction -webkit-box-flex "
             "-webkit-box-ordinal-group -webkit-line-clamp",
-    "Font": "font-family font-size font-weight font-stretch font-style font-feature-settings",
+    "Font": "-webkit-locale font-family font-size font-weight font-stretch font-style font-feature-settings "
+            "font-kerning font-variant-caps font-variant-ligatures font-variant-numeric font-variant-east-asian "
+            "font-variant-position font-synthesis-small-caps font-synthesis-weight font-synthesis-style "
+            "font-variation-settings font-optical-sizing",
     "Text": "color line-height text-align white-space-collapse text-wrap-mode letter-spacing word-spacing "
-            "text-indent direction visibility text-transform word-break overflow-wrap tab-size text-align-last "
+            "text-indent direction visibility text-transform word-break overflow-wrap line-break hyphens tab-size text-align-last "
             "text-underline-offset",
     "Paint": "background-color opacity z-index text-decoration-line text-decoration-style text-decoration-color "
              "text-decoration-thickness outline-width outline-style outline-color outline-offset",
@@ -121,6 +124,9 @@ for p in props:
     if g and g["resolver"] in PHYSICAL: physical.setdefault(g["name"], []).append((PHYSICAL.index(g["resolver"]), p["name"]))
 physical = {g: [n for _, n in sorted(v)] for g, v in physical.items()} | EXTRA_PHYSICAL
 
+# Keywords that only a comment in css_properties.json5 or the parser's code names.
+MORE_KEYWORDS = {"text-align": ["-webkit-match-parent"]}
+
 flags, group, resolver, links, link_at, kws, kw_at = [0, 1], ["Rare"] * 2, [0, 0], [], [0, 0], [], [0, 0]
 for n in names:
     p, f = by_name[n], 0
@@ -136,6 +142,7 @@ for n in names:
     if logical: f |= 32
     if surrogate: f |= 64
     if n in GROUP_OF: f |= 128
+    if p.get("valid_for_marker"): f |= 256
     flags.append(f)
     group.append(GROUP_OF.get(n, "RareInherited" if p.get("inherited") else "Rare"))
     resolver.append(RESOLVERS.index(g["resolver"]) if logical else 0)
@@ -144,7 +151,7 @@ for n in names:
     kw_at.append(len(kws))
     if p.get("field_template") == "keyword":
         on = [w for flag, ws in p.get("runtime_enabled_keywords", {}).items() if flag not in OFF for w in ws]
-        kws += sorted({kw_id[k] for k in p.get("keywords", []) + on})
+        kws += sorted({kw_id[k] for k in p.get("keywords", []) + on + MORE_KEYWORDS.get(n, [])})
 link_at.append(len(links))
 kw_at.append(len(kws))
 
@@ -289,7 +296,7 @@ out = [f"/// The property and keyword tables behind `PropId` and `Kw`. {HEAD}", 
        *(f"priv const G_{const(n)}: u64 = {at}" for n, at in named.items()), ""]
 out += array("By id, then the aliases.", "PROP_NAMES", "str", quoted(["", "--*"] + names + aliases))
 out += array("What each alias stands for.", "PROP_ALIASES", "u16", nums(ident[by_name[a]["alias_for"]] for a in aliases))
-out += array("Bits as in `PropId.is_inherited` and the functions after it.", "PROP_FLAGS", "u8", nums(flags))
+out += array("Bits as in `PropId.is_inherited` and the functions after it.", "PROP_FLAGS", "u16", nums(flags))
 out += array("Where the computed value lives.", "PROP_GROUPS", "Group", ["." + g for g in group])
 out += array("How a logical property finds its physical one, as in `PropId.to_physical`.", "PROP_RESOLVERS", "u8", nums(resolver))
 out += array("Start of each property's part of `PROP_LINKS`.", "PROP_LINK_AT", "u16", nums(link_at))
