@@ -1,0 +1,192 @@
+/// What an agent does to an element: click, hover, press. Before each, the element must be visible,
+/// enabled, still, and not covered, which are Playwright's rules. Where Playwright polls a page from
+/// outside, this looks again only when the page changed, and gives up as soon as the page is idle,
+/// since then nothing can change any more.
+namespace nt.script
+
+/// Why an element can't be used.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// Nothing matches, or it left the document.
+    Missing
+    /// It has no box, an empty one, or `visibility: hidden`.
+    Hidden
+    Disabled
+    /// Its box still moves from frame to frame.
+    Moving
+    /// It is outside the viewport.
+    OffScreen
+    /// Another element is in front of its middle.
+    Covered
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stuck {
+    pub why: Trouble
+    pub node: nt.base.NodeRef
+    /// What covers it, or none.
+    pub by: nt.base.NodeRef
+}
+
+/// An element that can be used, and the point to use it at, in CSS px of the viewport.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub node: nt.base.NodeRef, pub x: f64, pub y: f64 }
+
+@derive(Copy)
+priv struct Look { trouble: Option<Trouble>, by: nt.base.NodeRef, x: f64, y: f64, box: nt.page.CssRect }
+
+/// One look at the element. Brings layout up to date.
+priv fn examine(mut p: nt.page.Page, node: nt.base.NodeRef, enabled: bool) -> Look needs { nt.text.Shaper } {
+    let look = Look { trouble: .Some(.Missing), by: no_node(), x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
+    // Also when the element is missing, or [[has_changed]] would find the page changed for ever.
+    p.bring_to(.Paint)
+    let .Some(n) = p.connected(node) else { return look }
+    look.trouble = .Some(.Hidden)
+    let .Some(box) = p.border_box(n) else { return look }
+    if box.w <= 0.0 || box.h <= 0.0 || !p.is_visible(n) { return look }
+    look.box = box
+    look.trouble = .Some(.Disabled)
+    if enabled && is_out_of_use(p, n) { return look }
+    look.trouble = .Some(.OffScreen)
+    let boxes: Vec<nt.page.CssRect> = []
+    p.boxes(n, mut boxes)
+    let view = p.options.viewport.size
+    let found = false
+    for b in boxes {
+        let left = std.num.max(b.x, 0.0)
+        let top = std.num.max(b.y, 0.0)
+        let right = std.num.min(b.x + b.w, view.w.to_f64())
+        let bottom = std.num.min(b.y + b.h, view.h.to_f64())
+        // Playwright leaves out parts smaller than this.
+        if right <= left || bottom <= top || (right - left) * (bottom - top) <= 0.99 { continue }
+        look.x = (left + right) / 2.0
+        look.y = (top + bottom) / 2.0
+        found = true
+        break
+    }
+    if !found { return look }
+    let hit = p.element_at(look.x, look.y)
+    if is_reached(p, n, hit) { look.trouble = .None } else {
+        look.trouble = .Some(.Covered)
+        look.by = ref_of(p, hit)
+    }
+    look
+}
+
+/// Disabled as a form control, or by `aria-disabled` on it or around it.
+priv fn is_out_of_use(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if p.is_in_disabled(n) { return true }
+    let name = p.names.find("aria-disabled") ?? nt.base.Atom.none()
+    if name.is_none() { return false }
+    let at = n
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element {
+            if p.doc.attr(at, name) is .Some(v) { return v.eq_ignore_ascii_case("true") }
+        }
+        at = p.doc.parent_or_host(at)
+    }
+    false
+}
+
+/// Whether a click that lands on `hit` counts as one on `n`: inside it, inside the button or link
+/// that `n` is part of, or on the label of `n`.
+priv fn is_reached(p: nt.page.Page, n: nt.base.NodeId, hit: nt.base.NodeId) -> bool {
+    if hit.is_none() { return false }
+    if p.doc.is_within_host(hit, n) { return true }
+    let up = n
+    if !p.is_text_field(n) && !p.is_html(n, nt.base.names.INPUT) && !p.is_html(n, nt.base.names.SELECT) {
+        let role = p.names.find("role") ?? nt.base.Atom.none()
+        while !up.is_none() {
+            if p.is_html(up, nt.base.names.BUTTON) || p.is_html(up, nt.base.names.A) { return p.doc.is_within_host(hit, up) }
+            if !role.is_none() && p.doc.kind(up) == .Element {
+                let part = p.doc.attr(up, role) ?? ""
+                if part == "button" || part == "link" { return p.doc.is_within_host(hit, up) }
+            }
+            up = p.doc.parent_or_host(up)
+        }
+        return false
+    }
+    let at = hit
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.LABEL) { return p.labeled_control(at) == n }
+        at = p.doc.parent_or_host(at)
+    }
+    false
+}
+
+/// What the page was like at the last look, to tell whether another look is worth it.
+@derive(Copy, Eq)
+priv struct Mark { version: u64, frame: u64, moving: bool }
+
+priv fn mark_of(h: Host, moving: bool) -> Mark {
+    let version = h.page.with({ mut p => p.doc.version() }) ?? 0
+    let frame = h.realm({ mut r => r.last_frame }) ?? 0
+    Mark { version, frame, moving }
+}
+
+priv fn has_changed(h: Host, m: Mark) -> bool {
+    if m.moving && h.realm({ mut r => r.last_frame != m.frame }) == .Some(true) { return true }
+    h.page.with({ mut p => p.stale > .Paint || p.doc.version() != m.version }) ?? true
+}
+
+/// Runs the page until the element that `find` names can be used, or until page time `limit` in ns.
+/// `find` is asked again after each change, because pages replace elements. With `hover` the pointer
+/// goes there, and the element must still be in front afterwards.
+pub fn wait_until_usable(h: Host, limit: u64, enabled: bool, hover: bool, modifiers: u32, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock }
+{
+    let last: Option<nt.page.CssRect> = .None
+    loop {
+        let node = find(h)
+        let look = h.page.with({ mut p => examine(mut p, node, enabled) })
+        let .Some(l) = look else { return .Err(Stuck { why: .Missing, node, by: no_node() }) }
+        // Only animation frames move a box from one frame to the next.
+        let animated = h.realm({ mut r => r.frames.is_wanted() }) == .Some(true)
+        let still = !animated || last == .Some(l.box)
+        last = if l.trouble.is_none() || l.trouble == .Some(.Covered) { .Some(l.box) } else { .None }
+        let trouble = l.trouble
+        let by = l.by
+        if trouble.is_none() && !still { trouble = .Some(.Moving) }
+        if trouble.is_none() {
+            if !hover { return .Ok(Spot { node, x: l.x, y: l.y }) }
+            mouse(h, Mouse { kind: .Move, x: l.x, y: l.y, modifiers })
+            let again = h.page.with({ mut p => examine(mut p, node, enabled) })
+            let .Some(a) = again else { return .Err(Stuck { why: .Missing, node, by: no_node() }) }
+            if a.trouble.is_none() && a.x == l.x && a.y == l.y { return .Ok(Spot { node, x: l.x, y: l.y }) }
+            trouble = if a.trouble.is_none() { .Some(.Moving) } else { a.trouble }
+            by = a.by
+            // Hovering moved it, so the new place is worth another look at once.
+            if a.trouble.is_none() && last != .Some(a.box) { continue }
+        }
+        let mark = mark_of(h, trouble == .Some(.Moving))
+        if !run_while_busy(h, limit, { x => has_changed(x, mark) }) { return .Err(Stuck { why: trouble ?? .Moving, node, by }) }
+    }
+}
+
+/// Clicks `count` times, as Playwright's `click` and `dblclick` do.
+pub fn click_when_ready(h: Host, limit: u64, button: i32, count: u32, modifiers: u32, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock }
+{
+    let ready = wait_until_usable(h, limit, true, true, modifiers, find)
+    if ready is .Ok(s) {
+        for i in 0..count {
+            for kind in [MouseKind.Down, MouseKind.Up] { mouse(h, Mouse { kind, x: s.x, y: s.y, button, clicks: i + 1, modifiers }) }
+        }
+    }
+    ready
+}
+
+pub fn hover_when_ready(h: Host, limit: u64, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock }
+{
+    wait_until_usable(h, limit, false, true, 0, find)
+}
+
+/// Turns the wheel over an element.
+pub fn scroll_when_ready(h: Host, limit: u64, dx: f64, dy: f64, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock }
+{
+    let ready = wait_until_usable(h, limit, false, true, 0, find)
+    if ready is .Ok(s) { wheel(h, Wheel { x: s.x, y: s.y, dx, dy }) }
+    ready
+}
