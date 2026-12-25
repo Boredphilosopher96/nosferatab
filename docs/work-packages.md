@@ -28,7 +28,7 @@ margins, padding, borders, colors and font properties:
 |---|---|---|---|---|
 | `native-libs` (in progress) | `native/*` | M | — | V8, Skia, HarfBuzz, ICU and libcurl linked. Implements `Js`, `Raster`, `Shaper`, `Fetcher` |
 | `harness` (in progress) | `harness` | M | — | Fixtures, Chromium references, runner, benchmarks |
-| `html-parser` (in progress) | `engine/html` | M | — | Tokenizer, tree builder, fragments, serializer. Check with html5lib-tests |
+| `html-parser` (merged) | `engine/html` | M | — | Tokenizer, tree builder, fragments, serializer. Check with html5lib-tests |
 | `css-parser` (in progress) | `engine/css` | M | — | Tokenizer, rules, `@media`, selectors: parse, specificity, match |
 | `capture` (in progress) | `agent/capture` | L | — | PNG, exact and tolerant compare, changed regions |
 | `style-properties` | `engine/css`, `engine/style` | M | — | [Notes](#style-properties) |
