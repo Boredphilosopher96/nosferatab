@@ -238,6 +238,7 @@ list dependencies.
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
+| 3 | `nt.canvas` | `engine/canvas/context.blood` | What 2D contexts are set to and have recorded |
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
@@ -280,6 +281,34 @@ flowchart LR
   js[JavaScript] <-->|nt.script| doc
   doc -.change log.-> style
 ```
+
+### Canvas
+
+**When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
+line of script, and a chart makes thousands of them between two pictures. Keeping all calls until
+someone looks costs memory without end. So a context records its calls as a list, as Blink does, and
+Skia runs the list over the canvas's bitmap when something needs the pixels: a picture of the page,
+`getImageData`, `drawImage` from that canvas, or a list that grew past 8 MB.
+
+```mermaid
+flowchart LR
+  js["fillRect, arc, fillText"] -->|nt.script| rec["List in nt.canvas"]
+  rec -->|"draw_canvas"| bmp[Bitmap in Skia]
+  bmp -->|"as an image"| list[Display list]
+  bmp --> read["getImageData, toDataURL"]
+```
+
+- The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
+- A bitmap gets a new image id each time it changes. A display list that shows it then differs by
+  itself, and the strips that video compares by hash are drawn again.
+- Bitmaps are B G R A while pages are R G B A. Skia rounds differently in its native order, and
+  Chromium's canvases go through the other path. That order made the harness's canvas page exact.
+- `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
+  while a display list is replayed.
+- The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
+  script first meets the interface, because running it for every page added 0.6 ms to each.
+
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
 
 ### Device pixels
 

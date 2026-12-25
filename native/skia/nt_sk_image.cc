@@ -37,6 +37,7 @@
 #include "include/core/SkRRect.h"
 #include "include/core/SkShader.h"
 #include "nt_sk.h"
+#include "nt_sk_canvas.h"
 
 namespace {
 
@@ -235,9 +236,20 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
   return scale_down(part, out.pixmap()) ? finished(out) : nullptr;
 }
 
+// The pixels of a canvas are there already, and scaling them is quicker than keeping another copy.
+sk_sp<SkImage> pixels_of_canvas(const Key &key) {
+  sk_sp<SkImage> all = nt_sk_canvas_pixels(key.id);
+  if (!all || (key.level == 0 && key.part == all->bounds())) return all;
+  SkPixmap from, part;
+  SkBitmap out;
+  if (!all->peekPixels(&from) || !from.extractSubset(&part, key.part) || !allocate(out, at_level(key.part.size(), key.level), from.alphaType())) return nullptr;
+  return scale_down(part, out.pixmap()) ? finished(out) : nullptr;
+}
+
 // Threads that ask for the same pixels at once share one decode. With `ahead`, only starts one that
 // nobody has, as long as what comes of it will still be there when it is drawn.
 sk_sp<SkImage> pixels_of(Key key, bool ahead) {
+  if (is_canvas(key.id)) return ahead ? nullptr : pixels_of_canvas(key);
   Store &s = store();
   std::unique_lock l(s.lock);
   auto file = s.files.find(key.id);
@@ -278,6 +290,21 @@ void drop(Store &s, uint32_t id) {
   s.files.erase(id);
 }
 
+bool find(uint32_t id, SkISize *size, SkEncodedOrigin *turn) {
+  if (is_canvas(id)) {
+    sk_sp<SkImage> c = nt_sk_canvas_image(id);
+    if (c) *size = c->dimensions();
+    *turn = kTopLeft_SkEncodedOrigin;
+    return c != nullptr;
+  }
+  std::lock_guard l(store().lock);
+  auto f = store().files.find(id);
+  if (f == store().files.end()) return false;
+  *size = f->second->size;
+  *turn = f->second->origin;
+  return true;
+}
+
 // The pixels to draw `from` with, and the size of one of them in pixels of the image.
 struct Ready {
   sk_sp<SkImage> image;
@@ -288,13 +315,7 @@ struct Ready {
 std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool tiles, bool ahead = false) {
   SkISize size;
   SkEncodedOrigin turn;
-  {
-    std::lock_guard l(store().lock);
-    auto f = store().files.find(id);
-    if (f == store().files.end()) return {};
-    size = f->second->size;
-    turn = f->second->origin;
-  }
+  if (!find(id, &size, &turn)) return {};
   SkIRect all = SkIRect::MakeSize(size), part = from.roundOut();
   if (!part.intersect(all)) return {};
   SkSize scale;
@@ -338,6 +359,11 @@ void fill_with(SkCanvas &canvas, const SkRRect &shape, const SkPixmap &from, con
 
 thread_local SkIPoint drawing_corner;
 
+sk_sp<SkImage> picture_of(uint32_t id) {
+  SkISize size;
+  SkEncodedOrigin turn;
+  return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0}) : nullptr;
+}
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
   if (!canvas.quickReject(to)) ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false, true);
 }
@@ -352,6 +378,11 @@ void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const
 
 // As cc's DrawImageRectOp::RasterWithFlags.
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
+  if (is_canvas(id)) {
+    // Chromium scales canvases without alpha with exact weights, and others as images.
+    sk_sp<SkImage> image = nt_sk_canvas_image(id);
+    if (image && image->isOpaque()) return canvas.drawImageRect(image, from, to, sampler(sampling != 0), nullptr, SkCanvas::kFast_SrcRectConstraint);
+  }
   auto r = ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false);
   if (!r) return;
   SkRect source = SkRect::MakeXYWH((from.x() - r->corner.x()) * r->scale.x(), (from.y() - r->corner.y()) * r->scale.y(), from.width() * r->scale.x(), from.height() * r->scale.y());
@@ -380,12 +411,8 @@ void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect 
 void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
   if (!(scale.x() > 0) || !(scale.y() > 0) || !(room.x() >= 0) || !(room.y() >= 0)) return;
   SkISize size;
-  {
-    std::lock_guard l(store().lock);
-    auto f = store().files.find(id);
-    if (f == store().files.end()) return;
-    size = f->second->size;
-  }
+  SkEncodedOrigin turn;
+  if (!find(id, &size, &turn)) return;
   SkRect whole = SkRect::Make(size), dest = target.rect();
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());

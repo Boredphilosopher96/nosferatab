@@ -52,6 +52,7 @@ struct Accessor {
 struct Interface {
   std::string name;
   int32_t parent;
+  std::string setup;
   v8::Global<v8::FunctionTemplate> tmpl;
   Method *construct = nullptr;
   std::deque<Accessor> accessors;
@@ -75,6 +76,7 @@ struct World {
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  std::vector<bool> ready;  // interfaces that were set up here
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
   std::unordered_map<uint64_t, Tree *> trees;

@@ -1,4 +1,5 @@
 #include "nt_sk.h"
+#include "nt_sk_canvas.h"
 #include "nt_sk_image.h"
 
 #include <cmath>
@@ -825,6 +826,13 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
 
 }  // namespace
 
+bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
+  auto f = fonts().get(font);
+  if (f) *out = sized(*f, size);
+  return f != nullptr;
+}
+void nt_sk_glyph_ink(SkPaint *p) { p->setPathEffect(ink(0xff).refPathEffect()); }
+
 extern "C" {
 
 uint32_t nt_sk_font_match(const uint8_t *family, size_t len, uint32_t weight, float stretch, uint32_t slant) {
@@ -960,8 +968,17 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   // As SimpleFontData, which measures the glyph instead of trusting the font's table.
   float x = 0;
   if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+  // SimpleFontData::NormalizedTypoAscentAndDescent.
+  uint8_t t[4];
+  float up = 0, all = 0;
+  if (f->face->getTableData(SkSetFourByteTag('O', 'S', '/', '2'), 68, 4, t) == 4) {
+    up = int16_t(t[0] << 8 | t[1]);
+    all = up - int16_t(t[2] << 8 | t[3]);
+  }
+  if (up <= 0 || up > all) up = -m.fAscent, all = up + m.fDescent;
   *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
-        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier")};
+        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"),
+        all > 0 ? up / all : 0};
 }
 void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n, float *o) {
   auto f = fonts().get(font);
