@@ -30,8 +30,8 @@ All of them translate to `nt.proto.Command`.
 ## Commands for agents
 
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
-`claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` and `video` follow
-as the engine learns them.
+`claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
+as the engine learns it.
 
 | Tool | Answer |
 |---|---|
@@ -44,7 +44,7 @@ as the engine learns them.
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
 | `perf` | Time in script, style, layout, paint; layouts forced by scripts, with their call sites; heap |
-| `video` | An MP4, plus a contact sheet of key frames, because an agent can read a sheet and not a video |
+| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
 | `advance` | Moves page time on, for timers and animations. Replies as `act` does |
