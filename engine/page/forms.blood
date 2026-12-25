@@ -1,0 +1,188 @@
+/// What the user and scripts do to form controls: values, the selection in a text field, choosing
+/// options, resetting. No events here; `nt.script` fires them around these calls.
+namespace nt.page
+
+/// The `value` of any control, as scripts read it.
+pub fn Page.value_of(p: Page, n: nt.base.NodeId) -> str {
+    if p.doc.is_html(n, nt.base.names.SELECT) {
+        let on = p.selected_options(n)
+        return if on.is_empty() { "" } else { p.doc.option_value(on[0]) }
+    }
+    if p.doc.is_html(n, nt.base.names.OPTION) { return p.doc.option_value(n) }
+    if p.doc.is_html(n, nt.base.names.INPUT) || p.doc.is_html(n, nt.base.names.TEXTAREA) { return p.doc.value_of(n) }
+    if p.doc.attr(n, nt.base.names.VALUE) is .Some(v) { v.to_owned() } else { "" }
+}
+
+/// Sets the value as a script's `x.value = text` does. A changed text puts the caret at its end. For a
+/// `select` it chooses the first option with that value, or none. For types whose value is their
+/// attribute, such as buttons, the caller sets the attribute.
+pub fn Page.set_value(mut p: Page, n: nt.base.NodeId, text: view str) {
+    if p.doc.is_html(n, nt.base.names.SELECT) {
+        for o in p.doc.options_of(n) {
+            if p.doc.option_value(o) == text {
+                p.choose(n, [o])
+                return
+            }
+        }
+        p.choose(n, [])
+        return
+    }
+    let clean = if p.doc.input_type(n) is .Some(t) { p.doc.clean_value(n, t, text) } else { nt.dom.one_kind_of_newline(text) }
+    let changed = p.doc.shown_text(n) != clean
+    let end = clean.len().to_u32()
+    store(mut p, n, move clean)
+    if changed { p.select(n, nt.dom.Selection.at(end)) }
+}
+
+/// Keeps `text` as the edited value and tells style and layout.
+priv fn store(mut p: Page, n: nt.base.NodeId, move text: str) {
+    let is_empty = text.is_empty()
+    p.doc.set_control_value(n, move text)
+    p.set_states({ mut s =>
+        let f = s.get(n) & ~nt.css.VALUE_EMPTY | nt.css.VALUE_DIRTY
+        s.set(n, if is_empty { f | nt.css.VALUE_EMPTY } else { f })
+    })
+    p.invalidate(.Layout)
+}
+
+/// The selection in a text control, in bytes of the text it shows.
+pub fn Page.selection_of(p: Page, n: nt.base.NodeId) -> nt.dom.Selection {
+    if p.doc.control(n) is .Some(c) { c.selection } else { nt.dom.Selection.at(0) }
+}
+
+/// Ends beyond the text move to its end.
+pub fn Page.select(mut p: Page, n: nt.base.NodeId, s: nt.dom.Selection) {
+    let shown = p.doc.shown_text(n)
+    p.doc.set_control_selection(n, shown, s)
+    p.invalidate(.Paint)
+}
+
+/// Types or pastes `text` over the selection and puts the caret after it, as far as `maxlength`
+/// allows. Answers whether the value changed.
+pub fn Page.replace_selection(mut p: Page, n: nt.base.NodeId, text: view str) -> bool {
+    let old = p.doc.shown_text(n)
+    let s = p.selection_of(n)
+    // The text may have changed under the selection, with its attribute.
+    let to = old.floor_char_boundary(std.num.min(s.to.to_u64(), old.len()))
+    let from = old.floor_char_boundary(std.num.min(s.from.to_u64(), to))
+    let one_line = p.doc.is_html(n, nt.base.names.INPUT)
+    let clean = nt.dom.one_kind_of_newline(text)
+    if one_line { clean = clean.replace("\n", " ") }
+    let room = p.room_left(n, old, from, to)
+    let fits = clean[0..units_within(clean, room)]
+    if fits.is_empty() && from == to { return false }
+    let after = "${old[0..from]}$fits${old[to..old.len()]}"
+    let changed = after != old
+    let caret = (from + fits.len()).to_u32()
+    store(mut p, n, move after)
+    p.select(n, nt.dom.Selection.at(caret))
+    changed
+}
+
+/// How many UTF-16 units `maxlength` leaves once `from..to` is gone.
+priv fn Page.room_left(p: Page, n: nt.base.NodeId, old: view str, from: u64, to: u64) -> u64 {
+    if p.doc.input_type(n) is .Some(.Number) { return std.u64.MAX }
+    let .Some(v) = p.doc.attr(n, nt.base.names.MAXLENGTH) else { return std.u64.MAX }
+    let .Some(most) = (try std.num.parse_u64(v.trim())).ok() else { return std.u64.MAX }
+    let kept = utf16_len(old[0..from]) + utf16_len(old[to..old.len()])
+    if kept >= most { 0 } else { most - kept }
+}
+
+pub fn utf16_len(s: view str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2u64 } else { 1 } }
+    n
+}
+
+/// How many bytes of `s` hold at most `room` UTF-16 units.
+priv fn units_within(s: view str, room: u64) -> u64 {
+    if s.len() <= room { return s.len() }
+    let bytes: u64 = 0
+    let units: u64 = 0
+    for c in s.chars() {
+        units += if c > 0xffff { 2u64 } else { 1 }
+        if units > room { return bytes }
+        bytes += if c < 0x80 { 1u64 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    bytes
+}
+
+// Select
+
+/// The options of a `select` that are on, in tree order. Agrees with `:checked`.
+pub fn Page.selected_options(p: Page, select: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = []
+    let many = p.doc.attr(select, nt.base.names.MULTIPLE).is_some()
+    for o in p.doc.options_of(select) {
+        let f = p.states.get(o)
+        if f & nt.css.CHECKED_DIRTY != 0 { if f & nt.css.CHECKED != 0 { out.push(o) } }
+        else if many && p.doc.attr(o, nt.base.names.SELECTED).is_some() { out.push(o) }
+    }
+    if many || !out.is_empty() { return out }
+    let usual = p.doc.default_option(select)
+    if usual.is_none() || p.states.get(usual) & nt.css.CHECKED_DIRTY != 0 { return out }
+    // A list box starts without a choice.
+    if p.doc.is_list_box(select) && p.doc.attr(usual, nt.base.names.SELECTED).is_none() { return out }
+    [usual]
+}
+
+/// Turns exactly these options of a `select` on.
+pub fn Page.choose(mut p: Page, select: nt.base.NodeId, on: [nt.base.NodeId]) {
+    let all = p.doc.options_of(select)
+    p.set_states({ mut s =>
+        for o in all {
+            let f = s.get(o) & ~nt.css.CHECKED | nt.css.CHECKED_DIRTY
+            let is_on = false
+            for x in on { if x == o { is_on = true } }
+            s.set(o, if is_on { f | nt.css.CHECKED } else { f })
+        }
+    })
+    let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+    let shown = if on.len() == 0 { none } else { p.doc.handle(on[0]) }
+    p.doc.set_chosen(select, .Some(shown))
+    p.invalidate(.Layout)
+}
+
+// Forms
+
+/// The controls that belong to a form, in tree order, also those outside it that name it with their
+/// `form` attribute. What `form.elements` lists, and image buttons too.
+pub fn Page.controls_of(p: Page, form: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = []
+    let top = form
+    while !p.doc.node(top).parent.is_none() { top = p.doc.node(top).parent }
+    let at = p.doc.next_in(top, top)
+    while !at.is_none() {
+        let node = p.doc.node(at)
+        let listed = node.kind == .Element && node.ns == .Html && is_listed(node.name)
+        if listed && p.form_of(at) == form { out.push(at) }
+        at = p.doc.next_in(at, top)
+    }
+    out
+}
+
+priv fn is_listed(name: nt.base.Atom) -> bool {
+    name == nt.base.names.INPUT || name == nt.base.names.BUTTON || name == nt.base.names.SELECT || name == nt.base.names.TEXTAREA
+        || name == nt.base.names.FIELDSET || name == nt.base.names.OUTPUT || name == nt.base.names.OBJECT
+}
+
+/// Puts one control back to its attributes. HTMLFormControlElement::Reset.
+pub fn Page.reset_control(mut p: Page, n: nt.base.NodeId) {
+    let options: Vec<nt.base.NodeId> = []
+    if p.doc.is_html(n, nt.base.names.SELECT) {
+        options = p.doc.options_of(n)
+        if p.doc.control(n).is_some() { p.doc.set_chosen(n, .None) }
+    }
+    p.doc.clear_control_value(n)
+    let own = nt.css.CHECKED | nt.css.CHECKED_DIRTY | nt.css.VALUE_DIRTY | nt.css.VALUE_EMPTY | nt.css.USER_INTERACTED | nt.css.AUTOFILLED
+    p.set_states({ mut s =>
+        if s.get(n) != 0 { s.set(n, s.get(n) & ~own) }
+        for o in options { if s.get(o) != 0 { s.set(o, s.get(o) & ~own) } }
+    })
+    p.invalidate(.Layout)
+}
+
+/// Puts every control of the form back. The caller has fired `reset` and it was not canceled.
+pub fn Page.reset_form(mut p: Page, form: nt.base.NodeId) {
+    for n in p.controls_of(form) { p.reset_control(n) }
+}
