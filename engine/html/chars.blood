@@ -1,0 +1,180 @@
+/// Character references, byte classes and the scans that every token starts with.
+namespace nt.html
+
+priv const LEGACY_ENTITY: u32 = 0x400000
+/// Longest name that is valid without a semicolon.
+priv const LEGACY_MAX: u64 = 6
+priv const ENTITY_MAX: u64 = 31
+
+@inline priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == 12 || c == '\r' }
+@inline @overflow(wrap) priv fn is_alpha(c: u8) -> bool { ((c | 32) - 'a') < 26 }
+@inline @overflow(wrap) priv fn is_digit(c: u8) -> bool { (c - '0') < 10 }
+@inline priv fn is_alnum(c: u8) -> bool { is_alpha(c) || is_digit(c) }
+@inline @overflow(wrap) priv fn lower(c: u8) -> u8 { if (c - 'A') < 26 { c + 32 } else { c } }
+
+/// Whether `b[at..]` starts with `word`, which is lowercase, in any ASCII case. False if `b` ends first.
+priv fn starts_with_word(b: [u8], at: u64, word: view str) -> bool {
+    let w: [u8] = word
+    if at > b.len() || b.len() - at < w.len() { return false }
+    for i in 0..w.len() {
+        if lower(b[at + i]) != w[i] { return false }
+    }
+    true
+}
+
+priv fn eq_ignore_case(a: view str, lowercase: view str) -> bool {
+    a.len() == lowercase.len() && starts_with_word(a, 0, lowercase)
+}
+
+priv fn find(b: [u8], from: u64, c: u8) -> u64 { std.bytes.find_byte(b, from, b.len(), c) }
+
+/// First `<`, `&` or NUL at or after `from`, or the end.
+@overflow(wrap)
+priv fn find_text_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    let n = b.len()
+    while at + 16 <= n {
+        let v = std.simd.u8x16.load(b, at)
+        let hit = (v == std.simd.u8x16.splat('<')) | (v == std.simd.u8x16.splat('&')) | (v == std.simd.u8x16.splat(0))
+        let bits = hit.bitmask()
+        if bits != 0 { return at + bits.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < n {
+        let c = b[at]
+        if c == '<' || c == '&' || c == 0 { return at }
+        at += 1
+    }
+    n
+}
+
+/// First `a` or `c` at or after `from`, or the end.
+@overflow(wrap)
+priv fn find_either(b: [u8], from: u64, a: u8, c: u8) -> u64 {
+    let at = from
+    let n = b.len()
+    while at + 16 <= n {
+        let v = std.simd.u8x16.load(b, at)
+        let bits = ((v == std.simd.u8x16.splat(a)) | (v == std.simd.u8x16.splat(c))).bitmask()
+        if bits != 0 { return at + bits.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < n {
+        if b[at] == a || b[at] == c { return at }
+        at += 1
+    }
+    n
+}
+
+/// Index of an entity by its exact name.
+priv fn find_entity(name: [u8]) -> Option<u64> {
+    let all: [u8] = ENTITY_NAMES
+    if name.len() == 0 { return .None }
+    if name[0] >= 127 { return .None }
+    let lo = ENTITY_FIRST[name[0].to_u64()].to_u64()
+    let hi = ENTITY_FIRST[name[0].to_u64() + 1].to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = all[ENTITY_START[mid].to_u64()..ENTITY_START[mid + 1].to_u64()]
+        match std.bytes.cmp(row, name) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return .Some(mid) }
+        }
+    }
+    .None
+}
+
+/// Where in the list the names that start with each letter begin.
+priv const ENTITY_FIRST: [u32; 128] = entity_first()
+
+priv fn entity_first() -> [u32; 128] {
+    let all: [u8] = ENTITY_NAMES
+    let out: [u32; 128] = [0; 128]
+    let at: u64 = 0
+    for c in 0..128 {
+        while at < ENTITY_VALUE.len() {
+            if all[ENTITY_START[at].to_u64()].to_u64() >= c { break }
+            at += 1
+        }
+        out[c] = at.to_u32()
+    }
+    out
+}
+
+/// What a character reference at an `&` came to.
+@derive(Copy, Eq)
+priv enum Reference {
+    /// The `&` stands for itself.
+    Literal
+    /// More input could change the answer.
+    Incomplete
+    /// `second` is 0 for all but 93 names. `end` is where the text goes on.
+    Found { first: u32, second: u32, end: u64 }
+}
+
+/// Reads the reference at `b[at]`, which is `&`. `closed` says that no input follows `b`.
+priv fn read_reference(b: [u8], at: u64, closed: bool, in_attr: bool) -> Reference {
+    let n = b.len()
+    let start = at + 1
+    if start >= n { return if closed { .Literal } else { .Incomplete } }
+    if b[start] == '#' { return read_numeric(b, start + 1, closed) }
+    let end = start
+    while end < n && end - start <= ENTITY_MAX && is_alnum(b[end]) { end += 1 }
+    if end == start || end - start > ENTITY_MAX { return if end == start { .Literal } else { read_legacy(b, start, end, in_attr) } }
+    if end == n && !closed { return .Incomplete }
+    if end < n && b[end] == ';' {
+        if find_entity(b[start..end]) is .Some(i) { return entity_at(i, end + 1) }
+    }
+    read_legacy(b, start, end, in_attr)
+}
+
+priv fn entity_at(i: u64, end: u64) -> Reference {
+    let v = ENTITY_VALUE[i]
+    let second = v >> 24
+    .Found { first: v & 0x1FFFFF, second: if second == 0 { 0 } else { ENTITY_SECOND[second.to_u64() - 1] }, end }
+}
+
+/// The longest name at `start` that needs no semicolon.
+priv fn read_legacy(b: [u8], start: u64, end: u64, in_attr: bool) -> Reference {
+    let len = std.num.min(end - start, LEGACY_MAX)
+    while len >= 2 {
+        if find_entity(b[start..start + len]) is .Some(i) {
+            if ENTITY_VALUE[i] & LEGACY_ENTITY != 0 {
+                let next = start + len
+                // In an attribute, `&copy=1` is most likely part of a URL.
+                if in_attr && next < b.len() && (b[next] == '=' || is_alnum(b[next])) { return .Literal }
+                return entity_at(i, next)
+            }
+        }
+        len -= 1
+    }
+    .Literal
+}
+
+priv const WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]
+
+priv fn read_numeric(b: [u8], from: u64, closed: bool) -> Reference {
+    let n = b.len()
+    let at = from
+    let hex = at < n && (b[at] | 32) == 'x'
+    if hex { at += 1 }
+    let digits = at
+    let value: u32 = 0
+    while at < n {
+        let c = b[at]
+        let d: u32 = if is_digit(c) { (c - '0').to_u32() } else if hex && is_alpha(c) && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { break }
+        // Stays above the largest character once it is past it.
+        if value < 0x110000 { value = value * (if hex { 16 } else { 10 }) + d }
+        at += 1
+    }
+    if at == n && !closed { return .Incomplete }
+    if at == digits { return .Literal }
+    if at < n && b[at] == ';' { at += 1 }
+    if value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) { value = 0xFFFD }
+    if value >= 0x80 && value < 0xA0 { value = WINDOWS_1252[(value - 0x80).to_u64()] }
+    .Found { first: value, second: 0, end: at }
+}

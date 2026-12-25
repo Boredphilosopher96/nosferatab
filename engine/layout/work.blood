@@ -1,0 +1,146 @@
+/// What every layout algorithm shares: the inputs it reads, the arena it writes results into, and
+/// the calls that algorithms make on each other.
+///
+/// To build a box, note [[Work.begin]], `put` each finished child, then `finish`. A result never
+/// changes afterwards, so it can be used again when the same box meets the same [[Space]].
+namespace nt.layout
+
+/// Read by every algorithm, changed by none.
+pub struct Input {
+    pub doc: view nt.dom.Doc
+    pub styles: view nt.style.Styles
+    pub boxes: view Boxes
+    pub viewport: Viewport
+}
+
+/// A row in the result arena. `0` means none.
+@derive(Copy, Eq, Show)
+pub struct ResultId { pub raw: u32 }
+pub fn ResultId.none() -> ResultId { ResultId { raw: 0 } }
+@inline pub fn ResultId.is_none(r: ResultId) -> bool { r.raw == 0 }
+@inline pub fn ResultId.at(r: ResultId) -> u64 { r.raw.to_u64() }
+
+/// A finished box, line or piece of text. Sizes are border-box sizes.
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub kind: FragmentKind
+    /// None for lines.
+    pub box: BoxId
+    pub size: nt.base.Size
+    /// From the top of the border box. None when nothing inside has a baseline.
+    pub first_baseline: Option<nt.base.Lu>
+    pub last_baseline: Option<nt.base.Lu>
+    /// Row in `Work.pieces`, for `Text`.
+    pub text: u32
+    /// As in `Fragment.edges`.
+    pub edges: u8
+    /// Set by [[Work.finish]].
+    pub first_child: u32
+    pub child_count: u32
+}
+
+pub fn Item.new(kind: FragmentKind, box: BoxId, size: nt.base.Size) -> Item {
+    Item { kind, box, size, first_baseline: .None, last_baseline: .None, text: 0, edges: ALL_EDGES, first_child: 0, child_count: 0 }
+}
+
+/// A finished child at its place in the parent's border box.
+@derive(Copy, Eq, Show)
+pub struct Placed { pub result: ResultId, pub at: nt.base.Point }
+
+/// Smallest and largest useful width, as border-box sizes.
+@derive(Copy, Eq, Show)
+pub struct MinMax { pub min: nt.base.Lu, pub max: nt.base.Lu }
+
+/// The last result of a box that starts a formatting context, which depends on `space` alone.
+@derive(Copy)
+priv struct Cached { space: Space, result: ResultId }
+
+/// Content widths of a box's children, measured for one container height.
+@derive(Copy)
+priv struct Widths { percent_block: Option<nt.base.Lu>, sizes: MinMax }
+
+pub struct Work {
+    pub items: Vec<Item>
+    pub placed: Vec<Placed>
+    /// Children of the boxes being built, innermost last.
+    pub open: Vec<Placed>
+    pub pieces: Vec<TextPiece>
+    pub glyphs: Vec<nt.text.Glyph>
+    pub floats: Exclusions
+    pub inlines: InlineState
+    pub ledger: nt.base.Ledger
+    /// By box.
+    priv cache: Vec<Option<Cached>>
+    priv widths: Vec<Option<Widths>>
+    priv depth: u32
+}
+
+/// Boxes nested deeper than this are left empty and recorded, so that a page can't exhaust the stack.
+pub const MAX_DEPTH: u32 = 400
+
+pub fn Work.new(boxes: u64, move ledger: nt.base.Ledger) -> Work {
+    let zero = nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }
+    Work {
+        items: [Item.new(.Box, BoxId.none(), zero)], placed: [], open: [], pieces: [], glyphs: []
+        floats: Exclusions.new(), inlines: InlineState.new(), ledger: move ledger
+        cache: Vec.filled(boxes, .None), widths: Vec.filled(boxes, .None), depth: 0
+    }
+}
+
+@inline pub fn Work.begin(w: Work) -> u64 { w.open.len() }
+
+/// Adds a child to the box being built. `at` is relative to that box's border box.
+@inline pub fn Work.put(mut w: Work, result: ResultId, at: nt.base.Point) { w.open.push(Placed { result, at }) }
+
+/// Drops what was put since `mark`, to lay the same children out again.
+pub fn Work.reset(mut w: Work, mark: u64) { w.open.truncate(mark) }
+
+/// Closes the box begun at `mark` with everything put since then as its children.
+pub fn Work.finish(mut w: Work, mark: u64, item: Item) -> ResultId {
+    let done = item
+    done.first_child = w.placed.len().to_u32()
+    done.child_count = (w.open.len() - mark).to_u32()
+    for i in mark..w.open.len() { w.placed.push(w.open[i]) }
+    w.open.truncate(mark)
+    w.items.push(done)
+    ResultId { raw: (w.items.len() - 1).to_u32() }
+}
+
+/// A result without children.
+pub fn Work.leaf(mut w: Work, item: Item) -> ResultId {
+    let mark = w.begin()
+    w.finish(mark, item)
+}
+
+@inline pub fn Work.item(w: Work, r: ResultId) -> Item { w.items[r.at()] }
+
+/// The finished layout of a formatting context root, if it was laid out in this very space.
+pub fn Work.known(w: Work, box: BoxId, space: Space) -> Option<ResultId> {
+    match w.cache[box.at()] {
+        .Some(c) => if c.space == space { .Some(c.result) } else { .None }
+        .None => .None
+    }
+}
+pub fn Work.keep(mut w: Work, box: BoxId, space: Space, result: ResultId) { w.cache[box.at()] = .Some(Cached { space, result }) }
+
+pub fn Work.known_widths(w: Work, box: BoxId, percent_block: Option<nt.base.Lu>) -> Option<MinMax> {
+    match w.widths[box.at()] {
+        .Some(m) => if m.percent_block == percent_block { .Some(m.sizes) } else { .None }
+        .None => .None
+    }
+}
+pub fn Work.keep_widths(mut w: Work, box: BoxId, percent_block: Option<nt.base.Lu>, sizes: MinMax) {
+    w.widths[box.at()] = .Some(Widths { percent_block, sizes })
+}
+
+/// Counts one more level of nesting. `false` means too deep: treat the box as empty, and don't call
+/// [[Work.come_back]].
+pub fn Work.go_deeper(mut w: Work, node: nt.base.NodeId) -> bool {
+    if w.depth >= MAX_DEPTH {
+        w.ledger.note(.Layout, .Visual, "layout.depth", node)
+        return false
+    }
+    w.depth += 1
+    true
+}
+pub fn Work.come_back(mut w: Work) { w.depth -= 1 }
