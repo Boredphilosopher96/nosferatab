@@ -58,6 +58,7 @@ reach() {
 check() {
   blood pkg fetch
   blood check || stop "blood check fails with the newest main merged in"
+  blood lint > /dev/null 2>&1 || stop "blood lint finds something: run it and see the lines without \"advice\""
 }
 tests() {
   local all
