@@ -219,8 +219,7 @@ void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const ui
   Wide text(rt->iso, message, len), from(rt->iso, url, url_len);
   Local<v8::StackTrace> stack = v8::Exception::GetStackTrace(v);
   void *trace = stack.IsEmpty() ? nullptr : v8_inspector__V8Inspector__createStackTrace(i->inspector, *static_cast<const v8::StackTrace *>(raw(stack)));
-  static const char kUncaught[] = "Uncaught";
-  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), view(kUncaught, 8), *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, 0);
+  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), view("Uncaught", 8), *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, 0);
 }
 
 // Callbacks of rusty_v8's channel and client.
@@ -241,7 +240,16 @@ void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, 
   nt_v8_node node;
   return nt_node_of(v, &node) ? v8_inspector__StringBuffer__create(view("node", 4)) : nullptr;
 }
-void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *, const void *, const void *) { return nullptr; }
+// The inspector ignores the subtype of an object without a description. Chromium's is like `div#id.class`.
+void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *self, const void *, const Value *v) {
+  nt_v8_node node;
+  if (!nt_node_of(v, &node)) return nullptr;
+  Local<Value> l;
+  memcpy(static_cast<void *>(&l), &v, sizeof v);
+  v8::Isolate *iso = static_cast<Inspector *>(self)->rt->iso;
+  v8::String::Utf8Value name(iso, l.As<v8::Object>()->GetConstructorName());
+  return v8_inspector__StringBuffer__create(view(*name, *name ? size_t(name.length()) : 0));
+}
 const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int group) {
   nt_v8_rt *rt = static_cast<Inspector *>(self)->rt;
   for (auto &w : rt->worlds)
