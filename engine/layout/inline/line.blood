@@ -113,12 +113,10 @@ pub struct LineMaker {
     priv frames: Vec<LineFrame>
     priv percent_block: Option<nt.base.Lu>
     priv width: nt.base.Lu
-    /// Room to add per gap in justified text, in 1/65536 px, the gaps left, and what is left.
-    priv gap: i64
-    priv gaps: u64
-    priv spare: i64
-    /// Text from here on is not justified.
-    priv gap_end: u32
+    /// The room that justified text still has to spread.
+    priv gaps: Gaps
+    /// What each bit starts with. Empty when the line isn't justified.
+    priv spread: Vec<Gaps>
     /// Boxes get height only from text in them, or from padding or borders before and after it.
     priv quirks: bool
     /// Lines of a list item have at least the height of the item's own text even in quirks mode.
@@ -135,7 +133,7 @@ pub struct LineMaker {
 pub fn LineMaker.new(root: Look, space: LineSpace, quirks: bool, is_list_item: bool) -> LineMaker {
     LineMaker {
         root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: []
-        percent_block: space.percent_block, width: space.width, gap: 0, gaps: 0, spare: 0, gap_end: 0, quirks, is_list_item, shaped: nt.text.Shaped.new()
+        percent_block: space.percent_block, width: space.width, gaps: NO_GAPS, spread: [], quirks, is_list_item, shaped: nt.text.Shaped.new()
         notes_spots: false, spots: [], hidden: [], left: .None
     }
 }
@@ -218,6 +216,7 @@ priv fn LineMaker.start_box(mut m: LineMaker, at: u64, looks: Looks, starts: boo
 /// Builds the line that `b` has broken and returns its extent. `empty` lines have no height.
 pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, input: Input, empty: bool) -> Height {
     m.bits.clear()
+    m.spread.clear()
     m.boxes.clear()
     m.pending.clear()
     if m.stack.len() == 0 { m.push_root() }
@@ -451,45 +450,6 @@ priv fn LineMaker.height_for_edges(m: LineMaker, at: u64) -> Height {
 
 // Horizontal
 
-/// Spaces that widen in justified text.
-@inline priv fn is_gap(text: view str, at: u64) -> bool {
-    text.byte(at) == ' ' || text.byte(at) == 0xC2 && at + 1 < text.len() && text.byte(at + 1) == 0xA0
-}
-
-/// Spreads `space` over the gaps between words. Answers whether there are any.
-pub fn LineMaker.justify(mut m: LineMaker, s: Prepared, space: nt.base.Lu) -> bool {
-    let text: view str = s.p.text
-    let end: u32 = 0
-    for i in 0..m.bits.len() {
-        let bit = m.bits[i]
-        if bit.kind != .Text && bit.kind != .Result { continue }
-        let e = bit.end
-        while bit.kind == .Text && e > bit.start && text.byte(e.to_u64() - 1) == ' ' { e -= 1 }
-        if bit.kind == .Result { end = s.p.items[bit.item.to_u64()].end } else if e > bit.start { end = e }
-    }
-    let count: u64 = 0
-    for i in 0..m.bits.len() {
-        let bit = m.bits[i]
-        if bit.kind != .Text { continue }
-        for at in bit.start.to_u64()..bit.end.to_u64() { if at < end.to_u64() && is_gap(text, at) { count += 1 } }
-    }
-    if count == 0 || space.raw <= 0 { return false }
-    m.gaps = count
-    m.gap_end = end
-    m.spare = space.raw.to_i64() << 10
-    m.gap = m.spare / count.to_i64()
-    true
-}
-
-/// The room to add after the gap at byte `at`.
-priv fn LineMaker.take_gap(mut m: LineMaker, text: view str, at: u32) -> i64 {
-    if m.gaps == 0 || at >= m.gap_end || !is_gap(text, at.to_u64()) { return 0 }
-    m.gaps -= 1
-    let add = if m.gaps == 0 { m.spare } else { m.gap }
-    m.spare -= add
-    add
-}
-
 /// Orders bits as they appear, from left to right. Ports BidiReorder and UAX 9 rule L2.
 priv fn LineMaker.reorder(mut m: LineMaker, bidi: bool, rtl: bool) {
     m.order.clear()
@@ -565,7 +525,6 @@ pub fn LineMaker.write_cut(
 ) -> nt.base.Lu needs { nt.text.Shaper } {
     m.reorder(s.p.bidi, s.rtl)
     let (mark, piece, glyph) = (w.begin(), w.pieces.len(), w.glyphs.len())
-    let (gaps, spare) = (m.gaps, m.spare)
     m.notes_spots = true
     m.spots.clear()
     for _ in 0..m.bits.len() { m.spots.push(BitSpot { x: nt.base.Lu.zero(), width: nt.base.Lu.zero(), first: 0, end: 0 }) }
@@ -582,8 +541,6 @@ pub fn LineMaker.write_cut(
         w.open.truncate(mark)
         w.pieces.truncate(piece)
         w.glyphs.truncate(glyph)
-        m.gaps = gaps
-        m.spare = spare
         for i in 0..m.boxes.len() { m.boxes[i].done = 0 }
         let _ = m.write_bits(b, s, mut w, input, start, baseline)
     }
@@ -732,7 +689,10 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
                         w.put(w.leaf(Item.new(.Marker, item.box, nt.base.Size { w: r.w, h: r.h })), nt.base.Point { x: at.x.add(r.x), y: at.y.add(r.y) })
                     }
                     x = x.add(bit.width)
-                } else { x = x.add(m.write_text(b, s, mut w, bit, at)) }
+                } else {
+                    m.gaps = if which < m.spread.len() { m.spread[which] } else { NO_GAPS }
+                    x = x.add(m.write_text(b, s, mut w, bit, at))
+                }
             }
             .Hyphen => {
                 let look = w.inlines.looks.at(s.p.items[bit.item.to_u64()].look)
@@ -912,10 +872,11 @@ priv fn LineMaker.write_runs(
             let glyph = glyphs[g]
             let cluster = glyph.cluster
             t.width += to_fixed(glyph.advance)
-            if m.gaps > 0 && (g + 1 == hi || glyphs[g + 1].cluster != cluster) {
-                let add = m.take_gap(text, cluster)
-                glyph.advance += (add.to_f64() / 65536.0).to_f32()
-                t.width += add
+            if m.gaps.count > 0 && (g + 1 == hi || glyphs[g + 1].cluster != cluster) {
+                let (before, after) = m.gaps.take(text, cluster)
+                glyph.dx += (before.to_f64() / 65536.0).to_f32()
+                glyph.advance += ((before + after).to_f64() / 65536.0).to_f32()
+                t.width += before + after
             }
             // Clusters mostly stay within one stretch of the source.
             let o = s.p.origins.view_of()
