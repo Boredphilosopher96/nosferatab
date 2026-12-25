@@ -25,13 +25,12 @@ pub struct Prepared {
     /// Where each byte starts, in 1/65536 px from the start of the paragraph and in logical order,
     /// with one more entry for the end. Bytes inside a cluster have the position of its end.
     pub pos: Vec<i64>
-    /// Break opportunities, ascending.
-    pub breaks: Vec<nt.text.BreakAt>
+    pub breaks: nt.text.LineBreaks
     pub rtl: bool
 }
 
 pub fn Prepared.empty() -> Prepared {
-    Prepared { p: Paragraph { text: "", items: [], origins: [], bidi: false }, runs: [], glyphs: [], pos: [0], breaks: [], rtl: false }
+    Prepared { p: Paragraph { text: "", items: [], origins: [], bidi: false }, runs: [], glyphs: [], pos: [0], breaks: nt.text.LineBreaks.new(""), rtl: false }
 }
 
 /// 1/65536 px, as HarfBuzz positions. Bounded, so that sums over a paragraph can't overflow.
@@ -70,81 +69,6 @@ pub fn Prepared.offset_at(s: Prepared, base: u32, start: u32, end: u32, room: nt
     // Only with negative letter spacing, where positions go back and forth, can this be needed.
     while lo > start.to_u64() && lo < s.p.text.len() && !s.p.text.is_char_boundary(lo) { lo -= 1 }
     lo.to_u32()
-}
-
-/// Which places count as break opportunities, after Blink's LineBreakType and BreakSpaceType.
-@derive(Copy, Eq, Show)
-pub enum BreakKind { Normal, BreakAll, KeepAll, Character }
-
-@derive(Copy, Eq, Show)
-pub struct BreakRule { pub kind: BreakKind, pub every_space: bool }
-
-@inline priv fn is_letter(c: u8) -> bool {
-    let lower = c | 32
-    lower >= 'a' && lower <= 'z' || c >= '0' && c <= '9' || c >= 128
-}
-
-/// Whether a line may end right before byte `at`.
-pub fn Prepared.breakable(s: Prepared, at: u32, rule: BreakRule) -> bool {
-    let i = at.to_u64()
-    let text: view str = s.p.text
-    if i == 0 { return false }
-    if i >= text.len() { return true }
-    if !text.is_char_boundary(i) { return false }
-    let before = text.byte(i - 1)
-    let after = text.byte(i)
-    if rule.every_space {
-        if before == ' ' { return true }
-        if after == ' ' { return false }
-    }
-    match rule.kind {
-        .Character => {
-            if after == ' ' || after == '\t' { return false }
-            if before < 128 && after < 128 { return true }
-            text.next_grapheme(text.prev_grapheme(i)) == i
-        }
-        .BreakAll => is_letter(before) && is_letter(after) || s.listed(at)
-        // Words of Chinese and Japanese stay together too, which leaves spaces and punctuation.
-        .KeepAll => !(before >= 128 && after >= 128) && s.listed(at)
-        .Normal => s.listed(at)
-    }
-}
-
-/// The index of the first listed break at or after `at`.
-priv fn Prepared.lower(s: Prepared, at: u32) -> u64 {
-    let lo: u64 = 0
-    let hi = s.breaks.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if s.breaks[mid].at < at { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-priv fn Prepared.listed(s: Prepared, at: u32) -> bool {
-    let i = s.lower(at)
-    i < s.breaks.len() && s.breaks[i].at == at
-}
-
-/// The first opportunity at or after `from`, or `end`.
-pub fn Prepared.next_break(s: Prepared, from: u32, end: u32, rule: BreakRule) -> u32 {
-    if rule.kind == .Normal && !rule.every_space {
-        let i = s.lower(from)
-        return if i < s.breaks.len() && s.breaks[i].at < end { s.breaks[i].at } else { end }
-    }
-    let at = from
-    while at < end && !s.breakable(at, rule) { at += 1 }
-    at
-}
-
-/// The last opportunity at or before `from`, or `least`.
-pub fn Prepared.previous_break(s: Prepared, from: u32, least: u32, rule: BreakRule) -> u32 {
-    if rule.kind == .Normal && !rule.every_space {
-        let i = s.lower(from + 1)
-        return if i > 0 && s.breaks[i - 1].at > least { s.breaks[i - 1].at } else { least }
-    }
-    let at = from
-    while at > least && !s.breakable(at, rule) { at -= 1 }
-    at
 }
 
 /// The first run that ends after `at`.
@@ -232,11 +156,11 @@ priv fn segment_bidi(mut p: Paragraph, rtl: bool) needs { nt.text.Shaper } {
 }
 
 priv fn same_font(a: Look, b: Look) -> bool {
-    a.font == b.font && a.size == b.size && a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing
+    a.set == b.set && a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing
 }
 
-/// Shapes a paragraph and finds its break opportunities.
-pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, styles: nt.style.Styles) -> Prepared needs { nt.text.Shaper } {
+/// Shapes a paragraph.
+pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, mut fonts: nt.text.Text) -> Prepared needs { nt.text.Shaper } {
     let p = move paragraph
     if rtl || p.bidi || has_rtl(p.text) {
         p.bidi = true
@@ -245,6 +169,8 @@ pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, styles: nt.st
     let runs: Vec<ShapedRun> = []
     let glyphs: Vec<nt.text.Glyph> = []
     let pos = Vec.filled<i64>(p.text.len() + 1, 0)
+    let segments = nt.text.Segments.new(p.text)
+    let shaped = nt.text.Shaped.new()
     let i: u64 = 0
     while i < p.items.len() {
         let item = p.items[i]
@@ -262,34 +188,30 @@ pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, styles: nt.st
             end = next.end
             i = scan
         }
-        let first = glyphs.len()
-        let run = nt.text.Run { font: look.font, size: look.size, rtl: item.level & 1 == 1, script: LATIN }
-        let text: view str = p.text
-        nt.text.Shaper.shape(run, text, nt.text.Span { start: item.start.to_u64(), end: end.to_u64() }, "", styles.font_of(look.style).features.view_of(), mut glyphs)
-        for g in first..glyphs.len() {
-            let cluster = glyphs[g].cluster
-            let at = cluster.to_u64()
-            // Spacing goes after the last glyph of each cluster.
-            let ends = if run.rtl { g == first || glyphs[g - 1].cluster != cluster } else { g + 1 == glyphs.len() || glyphs[g + 1].cluster != cluster }
-            if ends {
-                let extra = look.letter_spacing
-                let c = text.byte(at)
-                if look.word_spacing != 0.0 && (c == ' ' && at > 0 || c == 0xC2 && text.byte(at + 1) == 0xA0) { extra += look.word_spacing }
-                glyphs[g].advance += extra
-            }
-            pos[at + 1] += to_fixed(glyphs[g].advance)
+        let options = nt.text.ShapeOptions {
+            rtl: item.level & 1 == 1, letter_spacing: look.letter_spacing, word_spacing: look.word_spacing
+            preserve_spaces: !look.collapses()
         }
-        runs.push(ShapedRun {
-            run, start: item.start, end, first_glyph: first.to_u32(), glyph_count: (glyphs.len() - first).to_u32()
-            ascent: look.ascent, descent: look.descent, line_spacing: look.line_spacing
-        })
+        fonts.shape(look.set, p.text, segments, item.start.to_u64(), end.to_u64(), options, mut shaped)
+        let first = glyphs.len()
+        glyphs.append_copy(shaped.glyphs)
+        for g in first..glyphs.len() { pos[glyphs[g].cluster.to_u64() + 1] += to_fixed(glyphs[g].advance) }
+        // Runs go in the order of the text here, while shaping gives them from left to right.
+        for k in 0..shaped.runs.len() {
+            let r = shaped.runs[if options.rtl { shaped.runs.len() - 1 - k } else { k }]
+            let m = fonts.font_metrics(r.font, r.size)
+            runs.push(ShapedRun {
+                run: nt.text.Run { font: r.font, size: r.size, rtl: options.rtl, script: nt.text.unicode.script_tag(r.script) }
+                start: r.start.to_u32(), end: r.end.to_u32()
+                first_glyph: (first + r.glyph_start).to_u32(), glyph_count: (r.glyph_end - r.glyph_start).to_u32()
+                ascent: nt.base.Lu.from_px(m.ascent), descent: nt.base.Lu.from_px(m.descent), line_spacing: nt.base.Lu.from_px(m.line_spacing)
+            })
+        }
     }
     let sum: i64 = 0
     for p in mut pos {
         sum += p
         p = sum
     }
-    let breaks: Vec<nt.text.BreakAt> = []
-    nt.text.Shaper.breaks(p.text, "", mut breaks)
-    Prepared { p: move p, runs: move runs, glyphs: move glyphs, pos: move pos, breaks: move breaks, rtl }
+    Prepared { p: move p, runs: move runs, glyphs: move glyphs, pos: move pos, breaks: nt.text.LineBreaks.new(""), rtl }
 }
