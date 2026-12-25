@@ -1,0 +1,398 @@
+/// One block's inline content as a single string with items, after Blink's InlineItemsBuilder
+/// (core/layout/inline/inline_items_builder.cc). White space collapses here, across elements, so
+/// that shaping and line breaking see the text as the reader does.
+namespace nt.layout
+
+@derive(Copy, Eq, Show)
+pub enum InlineKind {
+    Text
+    /// Preserved tabs. Their width depends on where they land.
+    Tab
+    /// `<br>` or a preserved newline.
+    NewLine
+    /// `<wbr>`, or a break opportunity that collapsing would have lost.
+    BreakHint
+    /// Preserved control characters without width.
+    Ignored
+    Open
+    Close
+    /// Direction marks around an element whose direction differs.
+    Bidi
+    /// Inline block or replaced element.
+    Atomic
+    Float
+    OutOfFlow
+    /// A block inside an inline element, which ends the line before it.
+    BlockInside
+}
+
+/// How the end of an item takes part in collapsing.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Solid
+    /// Ends with a collapsible space, or is a line break after which spaces vanish.
+    Space
+    /// As `Space`, where the run held a newline.
+    SpaceWithNewline
+    /// Its space was removed again.
+    Removed
+    /// Does not take part, such as a float.
+    Opaque
+}
+
+@derive(Copy, Eq, Show)
+pub struct InlineItem {
+    pub kind: InlineKind
+    pub ending: Ending
+    /// Bidi embedding level.
+    pub level: u8
+    /// A break opportunity that no element asked for.
+    pub generated: bool
+    /// Bytes in the paragraph's text.
+    pub start: u32
+    pub end: u32
+    /// Row in [[Looks]]. For `Close` it is the look of the box that ends.
+    pub look: u32
+    /// The text, element or box this came from.
+    pub box: BoxId
+}
+
+@inline pub fn InlineItem.len(i: InlineItem) -> u32 { i.end - i.start }
+
+/// From here to the next origin, text byte `at + n` is byte `source + n` of the text node.
+@derive(Copy, Eq, Show)
+pub struct Origin { pub at: u32, pub source: u32 }
+
+pub struct Paragraph {
+    pub text: str
+    pub items: Vec<InlineItem>
+    pub origins: Vec<Origin>
+    /// Something in it may run right to left.
+    pub bidi: bool
+}
+
+/// The byte in the text node that text byte `at` came from.
+pub fn Paragraph.source(p: Paragraph, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = p.origins.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.origins[mid].at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return at }
+    let o = p.origins[lo - 1]
+    o.source + (at - o.at)
+}
+
+/// Longest text of one paragraph in bytes. Offsets are 32 bits and a page must not trap on them.
+priv const MAX_PARAGRAPH: u64 = 1 << 30
+priv const OBJECT: u32 = 0xFFFC
+priv const ZERO_WIDTH_SPACE: u32 = 0x200B
+
+pub struct ItemsBuilder {
+    priv text: std.bytes.Bytes
+    priv items: Vec<InlineItem>
+    priv origins: Vec<Origin>
+    /// The last item that takes part in collapsing, plus one.
+    priv last: u64
+    priv bidi: bool
+    /// A new text node has begun, so its first bytes need an origin.
+    priv fresh: bool
+}
+
+pub fn ItemsBuilder.new() -> ItemsBuilder {
+    ItemsBuilder { text: std.bytes.Bytes.new(), items: [], origins: [], last: 0, bidi: false, fresh: true }
+}
+
+/// Spaces at the end of a block go away as if a line break followed.
+pub fn ItemsBuilder.finish(move b: ItemsBuilder) -> Paragraph {
+    b.drop_trailing_space()
+    let ItemsBuilder { text, items, origins, bidi, .. } = b
+    Paragraph { text: text.into_str_lossy(), items: move items, origins: move origins, bidi }
+}
+
+@inline priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn ItemsBuilder.at(b: ItemsBuilder) -> u32 { b.text.len().to_u32() }
+
+priv fn ItemsBuilder.add(mut b: ItemsBuilder, kind: InlineKind, start: u32, ending: Ending, box: BoxId, look: u32) {
+    b.items.push(InlineItem { kind, ending, level: 0, generated: false, start, end: b.at(), look, box })
+    if ending != .Opaque { b.last = b.items.len() }
+}
+
+/// One character that stands for something that is not text.
+priv fn ItemsBuilder.add_mark(mut b: ItemsBuilder, kind: InlineKind, c: u32, ending: Ending, box: BoxId, look: u32) {
+    let start = b.at()
+    let _ = b.text.push_scalar(c)
+    b.add(kind, start, ending, box, look)
+}
+
+/// Records that the next bytes of the text come from `source`, unless the last origin says so.
+priv fn ItemsBuilder.map(mut b: ItemsBuilder, source: u64) {
+    let count = b.origins.len()
+    if count > 0 {
+        let o = b.origins[count - 1]
+        if o.source.to_u64() + (b.text.len() - o.at.to_u64()) == source && !b.fresh { return }
+    }
+    b.origins.push(Origin { at: b.at(), source: source.to_u32() })
+    b.fresh = false
+}
+
+pub fn ItemsBuilder.open(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.Open, b.at(), .Opaque, box, look) }
+pub fn ItemsBuilder.close(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.Close, b.at(), .Opaque, box, look) }
+
+/// Around the content of an element that runs the other way than its parent. The user agent sheet
+/// isolates every element with a `dir` attribute.
+pub fn ItemsBuilder.isolate(mut b: ItemsBuilder, rtl: bool, box: BoxId, look: u32) {
+    b.bidi = true
+    b.add_mark(.Bidi, if rtl { 0x2067 } else { 0x2066 }, .Opaque, box, look)
+}
+pub fn ItemsBuilder.end_isolate(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add_mark(.Bidi, 0x2069, .Opaque, box, look) }
+pub fn ItemsBuilder.set_bidi(mut b: ItemsBuilder) { b.bidi = true }
+
+pub fn ItemsBuilder.atomic(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add_mark(.Atomic, OBJECT, .Solid, box, look) }
+pub fn ItemsBuilder.float(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.Float, b.at(), .Opaque, box, look) }
+pub fn ItemsBuilder.out_of_flow(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.OutOfFlow, b.at(), .Opaque, box, look) }
+pub fn ItemsBuilder.word_break(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add_mark(.BreakHint, ZERO_WIDTH_SPACE, .Opaque, box, look) }
+
+pub fn ItemsBuilder.block_inside(mut b: ItemsBuilder, box: BoxId, look: u32) {
+    b.drop_trailing_space()
+    b.add_mark(.BlockInside, OBJECT, .Space, box, look)
+}
+
+/// `<br>`. Spaces around it vanish: before it here, after it because it counts as a space.
+pub fn ItemsBuilder.line_break(mut b: ItemsBuilder, box: BoxId, look: u32) {
+    b.drop_trailing_space()
+    b.add_mark(.NewLine, '\n', .Space, box, look)
+}
+
+priv fn ItemsBuilder.drop_trailing_space(mut b: ItemsBuilder) {
+    if b.last == 0 { return }
+    let ending = b.items[b.last - 1].ending
+    if ending == .Space || ending == .SpaceWithNewline { b.drop_space(b.last - 1) }
+}
+
+/// Removes the collapsible space that ends item `at`. Only opaque items can follow it.
+priv fn ItemsBuilder.drop_space(mut b: ItemsBuilder, at: u64) {
+    if b.items[at].kind != .Text { return }
+    let gone = b.items[at].end - 1
+    let from = gone.to_u64()
+    let after = b.text.len() - from - 1
+    if after > 0 { b.text.copy_within(from, from + 1, after) }
+    b.text.truncate(from + after)
+    b.items[at].end = gone
+    b.items[at].ending = .Removed
+    for i in at + 1..b.items.len() {
+        b.items[i].start -= 1
+        b.items[i].end -= 1
+    }
+    let i = b.origins.len()
+    while i > 0 && b.origins[i - 1].at > gone {
+        i -= 1
+        b.origins[i].at -= 1
+    }
+}
+
+/// A newline next to a zero width space disappears instead of becoming a space. `before` is where
+/// the space is or would go, and `next` the source right after the run.
+priv fn ItemsBuilder.removes_newline(b: ItemsBuilder, before: u64, source: view str, next: u64) -> bool {
+    let t = b.text.view_of()
+    if before >= 3 && t[before - 3] == 0xE2 && t[before - 2] == 0x80 && t[before - 1] == 0x8B { return true }
+    next + 3 <= source.len() && source.byte(next) == 0xE2 && source.byte(next + 1) == 0x80 && source.byte(next + 2) == 0x8B
+}
+
+/// The end of the run of spaces that starts at `from`, and whether it holds a newline.
+priv fn space_run(s: view str, from: u64, to: u64) -> (u64, bool) {
+    let at = from
+    let newline = false
+    while at < to && is_space(s.byte(at)) {
+        if s.byte(at) == '\n' { newline = true }
+        at += 1
+    }
+    (at, newline)
+}
+
+/// Adds the text of one text node.
+pub fn ItemsBuilder.text(mut b: ItemsBuilder, source: view str, looks: Looks, box: BoxId, look: u32) {
+    if source.len() == 0 || b.text.len() + source.len() > MAX_PARAGRAPH { return }
+    b.fresh = true
+    match looks.at(look).space {
+        .Normal | .NoWrap => b.collapsed(source, 0, source.len(), looks, box, look)
+        .PreLine => b.lines(source, looks, box, look)
+        .Pre | .PreWrap | .BreakSpaces => b.preserved(source, looks, box, look)
+    }
+}
+
+/// `white-space: pre-line`: newlines break, everything else collapses.
+priv fn ItemsBuilder.lines(mut b: ItemsBuilder, source: view str, looks: Looks, box: BoxId, look: u32) {
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' {
+            b.drop_trailing_space()
+            b.map(at)
+            b.add_mark(.NewLine, '\n', .Space, box, look)
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < source.len() && source.byte(end) != '\n' { end += 1 }
+        b.collapsed(source, at, end, looks, box, look)
+        at = end
+    }
+}
+
+/// Ports AppendCollapseWhitespace.
+priv fn ItemsBuilder.collapsed(mut b: ItemsBuilder, source: view str, from: u64, to: u64, looks: Looks, box: BoxId, look: u32) {
+    let me = looks.at(look)
+    let at = from
+    let ending: Ending = .Solid
+    let start: u32 = 0
+    if is_space(source.byte(from)) {
+        let (end, newline) = space_run(source, from, to)
+        at = end
+        // Leading spaces of the paragraph vanish.
+        let insert = false
+        if b.last != 0 {
+            let before = b.last - 1
+            let item = b.items[before]
+            match item.ending {
+                .Solid | .Removed => insert = true
+                .Space | .SpaceWithNewline | .Opaque => {
+                    let broken = newline || item.ending == .SpaceWithNewline
+                    if broken && item.kind == .Text && b.removes_newline(item.end.to_u64() - 1, source, at) {
+                        b.drop_space(before)
+                        newline = false
+                    } else if !looks.at(item.look).wraps() && me.wraps() && item.kind != .NewLine {
+                        // The space stays in the part that can't wrap, but it is still a place to break.
+                        b.add_mark(.BreakHint, ZERO_WIDTH_SPACE, .Opaque, box, look)
+                        b.items[b.items.len() - 1].generated = true
+                    }
+                }
+            }
+        }
+        if newline && b.removes_newline(b.text.len(), source, at) {
+            insert = false
+            newline = false
+        }
+        start = b.at()
+        if insert {
+            b.map(from)
+            b.text.push_byte(' ')
+        }
+        if at == to { ending = if newline { .SpaceWithNewline } else { .Space } }
+    } else {
+        if b.last != 0 {
+            let before = b.last - 1
+            let item = b.items[before]
+            if item.ending == .SpaceWithNewline && item.kind == .Text && b.removes_newline(item.end.to_u64() - 1, source, from) {
+                b.drop_space(before)
+            }
+        }
+        start = b.at()
+    }
+    while at < to {
+        let word = at
+        at += 1
+        while at < to && !is_space(source.byte(at)) { at += 1 }
+        b.map(word)
+        b.push_text(source, word, at, me.transform)
+        ending = .Solid
+        if at == to { break }
+        let run = at
+        let (end, newline) = space_run(source, run, to)
+        at = end
+        if newline && b.removes_newline(b.text.len(), source, at) { continue }
+        b.map(run)
+        b.text.push_byte(' ')
+        ending = if newline { .SpaceWithNewline } else { .Space }
+    }
+    // Nothing left of it: the space of an earlier item stands for this one.
+    if b.at() == start { return }
+    b.add(.Text, start, ending, box, look)
+}
+
+/// Whether a break opportunity is needed after preserved spaces that start a line, since breaks are
+/// otherwise found only between a word and what follows it.
+priv fn ItemsBuilder.leads(b: ItemsBuilder, source: view str, at: u64, look: Look) -> bool {
+    if !look.wraps() || at >= source.len() || source.byte(at) != ' ' { return false }
+    if at > 0 { return source.byte(at - 1) == '\n' }
+    b.text.len() == 0 || b.text.byte(b.text.len() - 1) == '\n'
+}
+
+priv fn ItemsBuilder.leading_spaces(mut b: ItemsBuilder, source: view str, at: u64, me: Look, box: BoxId, look: u32) -> u64 {
+    if !b.leads(source, at, me) { return at }
+    let end = at + 1
+    while end < source.len() && source.byte(end) == ' ' { end += 1 }
+    b.plain(source, at, end, me, box, look)
+    b.add_mark(.BreakHint, ZERO_WIDTH_SPACE, .Opaque, box, look)
+    b.items[b.items.len() - 1].generated = true
+    end
+}
+
+priv fn ItemsBuilder.plain(mut b: ItemsBuilder, source: view str, from: u64, to: u64, me: Look, box: BoxId, look: u32) {
+    let start = b.at()
+    b.map(from)
+    b.push_text(source, from, to, me.transform)
+    b.add(.Text, start, .Solid, box, look)
+}
+
+/// Ports AppendPreserveWhitespace: control characters get items of their own.
+priv fn ItemsBuilder.preserved(mut b: ItemsBuilder, source: view str, looks: Looks, box: BoxId, look: u32) {
+    let me = looks.at(look)
+    let at = b.leading_spaces(source, 0, me, box, look)
+    while at < source.len() {
+        let c = source.byte(at)
+        if c == '\n' {
+            b.map(at)
+            b.add_mark(.NewLine, '\n', .Space, box, look)
+            at = b.leading_spaces(source, at + 1, me, box, look)
+        } else if c == '\t' {
+            let start = b.at()
+            b.map(at)
+            while at < source.len() && source.byte(at) == '\t' {
+                b.text.push_byte('\t')
+                at += 1
+            }
+            b.add(.Tab, start, .Solid, box, look)
+        } else if c == '\r' || c == 12 {
+            b.map(at)
+            b.add_mark(.Ignored, c.to_u32(), .Solid, box, look)
+            at += 1
+        } else {
+            let end = at + 1
+            while end < source.len() && source.byte(end) != '\n' && source.byte(end) != '\t' && source.byte(end) != '\r' && source.byte(end) != 12 { end += 1 }
+            b.plain(source, at, end, me, box, look)
+            at = end
+        }
+    }
+}
+
+priv fn ItemsBuilder.push_text(mut b: ItemsBuilder, source: view str, from: u64, to: u64, transform: nt.style.TextTransform) {
+    if transform == .None {
+        b.text.push_str_range(source, from, to - from)
+        return
+    }
+    let at = from
+    // Capitals go to the first letter of each word. Blink asks ICU for words. This rule agrees with
+    // it on letters, digits and apostrophes.
+    let inside = transform == .Capitalize && at > 0 && is_word_byte(source.byte(at - 1))
+    while at < to {
+        let c = std.text.decode_char(source, at)
+        let out = match transform {
+            .Uppercase => std.text.upper_char(c.c)
+            .Lowercase => std.text.lower_char(c.c)
+            .Capitalize => if inside { c.c } else { std.text.upper_char(c.c) }
+            .None => c.c
+        }
+        inside = is_word_byte(source.byte(at))
+        let before = b.text.len()
+        if transform == .Uppercase && c.c == 0xDF { b.text.push_str("SS") } else { let _ = b.text.push_scalar(out) }
+        at += c.len
+        if b.text.len() - before != c.len { b.map(at) }
+    }
+}
+
+@inline priv fn is_word_byte(c: u8) -> bool {
+    let lower = c | 32
+    lower >= 'a' && lower <= 'z' || c >= '0' && c <= '9' || c >= 128 || c == '_' || c == '\''
+}
