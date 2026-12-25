@@ -17,11 +17,13 @@ struct Candidate {
     face: u32
     /// Whether `font` is there. A web font may still have to arrive.
     loaded: bool
+    /// Row in `Text.adjusts`.
+    adjust: u32
 }
 
 const NO_FACE: u32 = 0xffff_ffff
 
-fn Candidate.whole(font: nt.base.FontId) -> Candidate { Candidate { font, generic: false, face: NO_FACE, loaded: true } }
+fn Candidate.whole(font: nt.base.FontId) -> Candidate { Candidate { font, generic: false, face: NO_FACE, loaded: true, adjust: 0 } }
 
 /// Some characters must not use this font even if it has them.
 @inline fn Candidate.is_partial(c: Candidate) -> bool { c.generic || c.face != NO_FACE }
@@ -38,7 +40,7 @@ struct FontSet {
     /// Fonts found so far. Families are looked up when a character needs them.
     fonts: Vec<Candidate>
     next_family: u64
-    primary: Option<nt.base.FontId>
+    primary: Option<Candidate>
 }
 
 /// What line layout needs of a font, rounded as in Blink's SimpleFontData.
@@ -60,12 +62,24 @@ pub struct LineMetrics {
 @derive(Copy)
 struct FontInfo { metrics: LineMetrics, space_glyph: u32 }
 
+/// `adjust` is a row of `Text.adjusts`.
+@derive(Copy, Eq)
+priv struct InfoKey { font: u32, size: u32, adjust: u32 }
+impl std.SipHash for InfoKey {
+    fn sip_hash(x: InfoKey, key: std.crypto.SipKey) -> u64 {
+        // Fonts are numbered from 1, so the upper bits of a number are free for the adjustment.
+        std.SipHash.sip_hash((((x.font ^ (x.adjust << 20)).to_u64()) << 32) | x.size.to_u64(), key)
+    }
+}
+
 /// Fonts, shaped words and font metrics of one page.
 pub struct Text {
     sets: Vec<FontSet>
     priv set_ids: std.SecureMap<Vec<u8>, u32>
     priv matches: std.SecureMap<Vec<u8>, Option<nt.base.FontId>>
-    priv infos: std.SecureMap<u64, FontInfo>
+    priv infos: std.SecureMap<InfoKey, FontInfo>
+    /// How web fonts are adjusted. Row 0 adjusts nothing.
+    adjusts: Vec<Adjust>
     words: Words
     /// The page's `@font-face` rules, in the order of the cascade.
     faces: Vec<Face>
@@ -84,7 +98,7 @@ priv const MAX_FAMILIES: u64 = 256
 
 pub fn Text.new(key: std.crypto.SipKey) -> Text {
     Text {
-        sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key)
+        sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
         words: Words.new(key), faces: [], next_face: 1, wanted: [], scratch: Scratch.new(), prepared: false
     }
 }
@@ -320,7 +334,7 @@ fn Text.candidate(mut t: Text, set: u64, i: u64) -> Option<Candidate> needs { Sh
             if found is .None { found = t.match_name("Times", style) }
             if found is .None { found = t.match_name("Lucida Grande", style) }
         }
-        if found is .Some(font) { t.sets[set].fonts.push(Candidate { font, generic, face: NO_FACE, loaded: true }) }
+        if found is .Some(font) { t.sets[set].fonts.push(Candidate { font, generic, face: NO_FACE, loaded: true, adjust: 0 }) }
     }
     .Some(t.sets[set].fonts[i])
 }
@@ -333,35 +347,54 @@ priv fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt
 /// `PrimarySimpleFontDataWithSpace`: the first font with a space, which gives lines their metrics.
 /// `None` when the system has no fonts at all.
 pub fn Text.primary_font(mut t: Text, set: FontSetId) -> Option<nt.base.FontId> needs { Shaper } {
+    if t.primary(set) is .Some(c) { .Some(c.font) } else { .None }
+}
+
+priv fn Text.primary(mut t: Text, set: FontSetId) -> Option<Candidate> needs { Shaper } {
     let s = set.raw.to_u64()
-    if t.sets[s].primary is .Some(f) { return .Some(f) }
+    if t.sets[s].primary is .Some(c) { return .Some(c) }
     let i: u64 = 0
     while t.candidate(s, i) is .Some(c) {
         if c.loaded && (c.face == NO_FACE || t.faces[c.face.to_u64()].covers(0x20)) && Shaper.has_char(c.font, 0x20) {
-            t.sets[s].primary = .Some(c.font)
-            return .Some(c.font)
+            t.sets[s].primary = .Some(c)
+            return .Some(c)
         }
         i += 1
     }
-    for c in t.sets[s].fonts { if c.loaded { return .Some(c.font) } }
+    for c in t.sets[s].fonts { if c.loaded { return .Some(c) } }
     .None
 }
 
 pub fn Text.line_metrics(mut t: Text, set: FontSetId) -> LineMetrics needs { Shaper } {
     let size = t.sets[set.raw.to_u64()].size
-    if t.primary_font(set) is .Some(font) { return t.font_metrics(font, size) }
+    if t.primary(set) is .Some(c) { return t.font_info(c.font, t.adjusted(size, c.adjust), c.adjust).metrics }
     LineMetrics { ascent: 0, descent: 0, line_spacing: 0, x_height: 0.0, cap_height: 0.0, zero_width: 0.0, space_width: 0.0, underline_offset: 0.0, underline_thickness: 0.0 }
 }
 
-/// Metrics of any font, such as one that a run fell back to.
-pub fn Text.font_metrics(mut t: Text, font: nt.base.FontId, size: f32) -> LineMetrics needs { Shaper } { t.font_info(font, size).metrics }
+/// Metrics of the font of a run, which may be one that the text fell back to.
+pub fn Text.run_metrics(mut t: Text, r: ShapedRun) -> LineMetrics needs { Shaper } { t.font_info(r.font, r.size, r.adjust).metrics }
 
-fn Text.font_info(mut t: Text, font: nt.base.FontId, size: f32) -> FontInfo needs { Shaper } {
-    let key = (font.raw.to_u64() << 32) | size.to_bits().to_u64()
+/// The size at which a font is drawn when the page asks for `size`.
+fn Text.adjusted(t: Text, size: f32, adjust: u32) -> f32 { if adjust == 0 { size } else { size * t.adjusts[adjust.to_u64()].size } }
+
+/// No run that was shaped before may be asked about after this.
+fn Text.forget_adjusts(mut t: Text) {
+    t.adjusts.truncate(1)
+    t.infos.clear()
+}
+
+/// `size` is adjusted already.
+fn Text.font_info(mut t: Text, font: nt.base.FontId, size: f32, adjust: u32) -> FontInfo needs { Shaper } {
+    let key = InfoKey { font: font.raw, size: size.to_bits(), adjust }
     if t.infos.get_cloned(key) is .Some(i) { return i }
     let space: Vec<Glyph> = []
     Shaper.shape(Run { font, size, rtl: false, script: nt.text.unicode.script_tag(nt.text.unicode.SCRIPT_LATIN) }, " ", Span { start: 0, end: 1 }, "en-US", [], mut space)
-    let info = FontInfo { metrics: round_metrics(Shaper.metrics(font, size)), space_glyph: MISSING }
+    let raw = Shaper.metrics(font, size)
+    let a = t.adjusts[adjust.to_u64()]
+    if a.ascent is .Some(x) { raw.ascent = x * size }
+    if a.descent is .Some(x) { raw.descent = x * size }
+    if a.line_gap is .Some(x) { raw.line_gap = x * size }
+    let info = FontInfo { metrics: round_metrics(raw), space_glyph: MISSING }
     if space.len() > 0 {
         info.space_glyph = space[0].id
         info.metrics.space_width = space[0].advance
