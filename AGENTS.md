@@ -57,8 +57,9 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 - **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
   waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't
   run on a broken `main`.
-- Linux always runs. macOS arm64 runs for `native/`, `app/`, `tools/`, manifest and workflow changes,
-  for any pull request labeled `macos`, and on `main`. A newer push cancels the older run of the
+- Linux always runs. macOS arm64 runs for changes to `native/`, `.github/`, `workspace.blood` and the
+  Blood installer, for any pull request labeled `macos`, and on `main`. Its runners are scarce, so
+  everything else is confirmed on macOS after the merge. A newer push cancels the older run of the
   same pull request.
 - On `main`, Linux runs for every merge. macOS runs one job at a time, always finishes it, and tests
   the newest `main` at the moment it starts, which its summary names. So one macOS run can cover
