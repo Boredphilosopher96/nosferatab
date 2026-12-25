@@ -1,0 +1,147 @@
+/// The one entry from JavaScript into the engine. The shim converts arguments, calls [[host_call]],
+/// and takes the answer from the one `Js.ret_*` or `Js.throw_*` that the operation used.
+///
+/// Every DOM operation runs while the page is taken and must not run JavaScript. What it caused,
+/// such as an inserted script, runs in [[settle]] after the page is back.
+namespace nt.script
+
+/// What the C++ side carries for one page: handles, so that nested calls can claim them in turn.
+@derive(Copy, Eq, Show)
+pub struct Host {
+    pub page: nt.page.Handle
+    /// [[Objects]], in `std.hot`.
+    pub objects: u64
+    /// The event loop's state, in `std.hot`.
+    pub events: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Call { pub host: Host, pub world: World, pub op: u32, pub this: Arg }
+
+pub const UNDEFINED: u32 = 0
+pub const NULL: u32 = 1
+pub const BOOL: u32 = 2
+pub const NUMBER: u32 = 3
+pub const TEXT: u32 = 4
+pub const NODE: u32 = 5
+pub const OBJECT: u32 = 6
+pub const FUNCTION: u32 = 7
+
+pub fn Arg.undefined() -> Arg { Arg { kind: UNDEFINED, at: 0, len: 0, pad: 0, number: 0.0, handle: 0 } }
+
+pub fn host_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    if c.op & REFLECTED == 0 && c.op & ~SETS >= EVENT_OPS {
+        loop_call(c, args, text)
+        return
+    }
+    // Reading the options runs getters, so it happens before the page is taken.
+    let shadow_flags = if c.op == ATTACH_SHADOW { read_shadow_options(c, args) } else { Option.Some(0u16) }
+    let .Some(flags) = shadow_flags else { return }
+    let changed = c.host.page.with() { mut p => 
+        if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else { dom_call(mut p, c, args, text) }
+    }
+    match changed {
+        .Some(true) => settle(c)
+        .Some(false) => {}
+        .None => Js.throw_dom("InvalidStateError", "The page is busy or closed.")
+    }
+}
+
+/// Runs one DOM operation and says whether it changed the document.
+priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> bool needs { Js, nt.text.Shaper } {
+    let before = p.doc.version()
+    if c.op & REFLECTED != 0 { reflect_call(mut p, c, args, text) } else {
+        match (c.op & ~SETS) >> 8 {
+            0 => node_call(mut p, c, args, text)
+            1 => text_call(mut p, c, args, text)
+            2 => element_call(mut p, c, args, text)
+            3 => document_call(mut p, c, args, text)
+            4 => list_call(mut p, c, args, text)
+            6 => geometry_call(mut p, c, args)
+            7 => window_call(mut p, c, args, text)
+            _ => Js.throw_type("Illegal invocation")
+        }
+    }
+    let changed = p.doc.version() != before
+    if changed { p.settle() }
+    changed
+}
+
+/// The `SHADOW_*` flags of `attachShadow({mode, ...})`, or `None` after throwing. Runs JavaScript.
+priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<u16> needs { Js } {
+    let flags: u16 = 0
+    let bytes = std.bytes.Bytes.new()
+    let options = Value { raw: arg(args, 0).handle }
+    if arg(args, 0).kind != OBJECT {
+        Js.throw_type("The provided value is not of type 'ShadowRootInit'.")
+        return .None
+    }
+    try {
+        let mode = Js.get(c.world, options, "mode", mut bytes)?
+        let word = bytes.to_str() ?? ""
+        if mode.kind != TEXT || word != "open" && word != "closed" {
+            Js.throw_type("Failed to read the 'mode' property from 'ShadowRootInit': The provided value is not a valid enum value of type ShadowRootMode.")
+            return .None
+        }
+        if word == "closed" { flags |= nt.dom.SHADOW_CLOSED }
+        let more = [("delegatesFocus", nt.dom.SHADOW_DELEGATES_FOCUS), ("clonable", nt.dom.SHADOW_CLONABLE), ("serializable", nt.dom.SHADOW_SERIALIZABLE)]
+        for (name, flag) in more {
+            let v = Js.get(c.world, options, name, mut bytes)?
+            if v.number != 0.0 { flags |= flag }
+        }
+    } catch {
+        // The page's own getter threw, and its exception goes on to the caller.
+        e => {
+            Js.throw_value(e.value)
+            return .None
+        }
+    }
+    .Some(flags)
+}
+
+priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16) -> bool needs { Js } {
+    let n = arg_node(p, c.this)
+    if !can_have_shadow(p, n) {
+        Js.throw_dom("NotSupportedError", "This element does not support attachShadow")
+        return false
+    }
+    if !p.doc.shadow(n).is_none() {
+        Js.throw_dom("NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree.")
+        return false
+    }
+    let made = p.doc.attach_shadow(n, flags) ?? nt.base.NodeId.none()
+    if made.is_none() { throw_full() } else { ret_node(mut p, c, made) }
+    p.settle()
+    true
+}
+
+// Arguments
+
+pub fn arg_text(args: [Arg], i: u64, text: view str) -> view str from { text } {
+    let a = arg(args, i)
+    if a.kind != TEXT { return text[0..0] }
+    text[a.at.to_u64()..a.at.to_u64() + a.len.to_u64()]
+}
+
+pub fn arg_bool(args: [Arg], i: u64) -> bool { arg(args, i).number != 0.0 }
+
+/// The node an argument names, or none. A wrapper keeps its node alive, so a stale one is a bug in
+/// the shim, and answering none is the safe way to meet it.
+pub fn arg_node(p: nt.page.Page, a: Arg) -> nt.base.NodeId {
+    if a.kind != NODE { return nt.base.NodeId.none() }
+    let r = nt.base.NodeRef { node: nt.base.NodeId { raw: a.at }, generation: a.len }
+    p.doc.resolve(r) ?? nt.base.NodeId.none()
+}
+
+/// A primitive as JavaScript's `String()` shows it, for arguments that take a node or text.
+pub fn arg_string(args: [Arg], i: u64, text: view str) -> str {
+    let a = arg(args, i)
+    match a.kind {
+        TEXT => arg_text(args, i, text).to_owned()
+        NUMBER => number_text(a.number)
+        BOOL => if a.number != 0.0 { "true" } else { "false" }
+        NULL => "null"
+        UNDEFINED => "undefined"
+        _ => "[object Object]"
+    }
+}

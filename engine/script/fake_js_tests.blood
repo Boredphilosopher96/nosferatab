@@ -1,0 +1,240 @@
+/// A stand-in for V8. Functions are numbers. Calling one writes a line to a log and then does what
+/// the test scripted for it with [[FakeControl.script]].
+namespace nt.script
+
+pub enum Thing {
+    Undefined, Null, Bool { on: bool }, Number { number: f64 }, Text { text: str }
+    Function { number: u32 }, Node { node: nt.base.NodeRef }, Object { object: ObjectRef }
+    Plain { props: Vec<(str, u64)> }, Array { items: Vec<u64> }
+}
+
+/// What a scripted function does when it is called.
+@derive(Copy)
+pub enum Act {
+    Stop, StopNow, Cancel, Throw
+    Return { value: Value }
+    /// Queues a microtask.
+    Enqueue { number: u32 }
+}
+
+pub struct FakeState {
+    things: Vec<Thing>
+    log: Vec<str>
+    acts: Vec<(u32, Act)>
+    queue: Vec<Value>
+    answer: str
+    last_event: u32
+    host: Host
+}
+
+pub service FakeControl {
+    fn attach(host: Host)
+    fn make(move thing: Thing) -> Value
+    fn script(number: u32, act: Act)
+    fn take_log() -> Vec<str>
+    /// What the last host call answered, as text.
+    fn answer() -> str
+}
+
+priv fn add_thing(mut s: FakeState, move t: Thing) -> Value {
+    s.things.push(move t)
+    Value { raw: s.things.len() - 1 }
+}
+
+priv fn describe(s: FakeState, v: Value) -> str {
+    match s.things[v.raw] {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Bool { on } => if on { "true" } else { "false" }
+        .Number { number } => number_text(number)
+        .Text { text } => text.clone()
+        .Function { number } => "f$number"
+        .Node { node } => "node${node.node.raw}"
+        .Object { object } => if object.interface == WINDOW { "window" } else { "object${object.interface}" }
+        .Plain { .. } => "{}"
+        .Array { items } => {
+            let parts = [describe(s, Value { raw: i }) for i in items]
+            let text = std.text.join(parts, ",")
+            "[$text]"
+        }
+    }
+}
+
+priv fn to_arg(s: FakeState, v: Value, mut text: std.bytes.Bytes) -> Arg {
+    let a = Arg { kind: 0, at: 0, len: 0, pad: 0, number: 0.0, handle: 0 }
+    match s.things[v.raw] {
+        .Undefined => {}
+        .Null => { a.kind = 1 }
+        .Bool { on } => { a.kind = 2; a.number = if on { 1.0 } else { 0.0 } }
+        .Number { number } => { a.kind = 3; a.number = number }
+        .Text { text: t } => {
+            a.kind = 4
+            a.at = text.len().to_u32()
+            a.len = t.len().to_u32()
+            text.push_str(t)
+        }
+        .Node { node } => { a.kind = 5; a.at = node.node.raw; a.len = node.generation; a.handle = v.raw }
+        .Object { object } => { a.kind = 6; a.at = object.id; a.len = object.interface + 1; a.handle = v.raw }
+        .Plain { .. } | .Array { .. } => { a.kind = 6; a.handle = v.raw }
+        .Function { .. } => { a.kind = 7; a.handle = v.raw }
+    }
+    a
+}
+
+@derive(Copy)
+priv enum Outcome { Value { value: Value }, Threw }
+
+priv fn run_call(state: std.sync.Shared<std.sync.Mutex<FakeState>>, function: Value, this: Value, args: [Value]) -> Outcome {
+    std.sync.Shared.with_mutex<FakeState, Outcome>(state, |mut s: FakeState| -> Outcome {
+        let number: u32 = 0
+        if s.things[function.raw] is .Function { number: n } { number = n }
+        let parts = [describe(s, a) for a in args]
+        let list = std.text.join(parts, ",")
+        let on = describe(s, this)
+        s.log.push("f$number($on;$list)")
+        let result = Outcome.Value { value: Value { raw: 0 } }
+        let event: Option<u32> = .None
+        if args.len() > 0 && s.things[args[0].raw] is .Object { object } { event = .Some(object.id) }
+        for i in 0..s.acts.len() {
+            let (who, act) = s.acts[i]
+            if who != number { continue }
+            match act {
+                .Stop => { if event is .Some(e) { let _ = s.host.realm({ mut r => r.events.stop(e, false) }) } }
+                .StopNow => { if event is .Some(e) { let _ = s.host.realm({ mut r => r.events.stop(e, true) }) } }
+                .Cancel => { if event is .Some(e) { let _ = s.host.realm({ mut r => r.events.cancel(e) }) } }
+                .Throw => { result = .Threw }
+                .Return { value } => { result = .Value { value } }
+                .Enqueue { number: n } => {
+                    let f = add_thing(mut s, .Function { number: n })
+                    s.queue.push(f)
+                }
+            }
+        }
+        result
+    })
+}
+
+priv fn boom() -> Exception {
+    Exception { value: Value { raw: 1 }, message: "Uncaught Error: boom", url: "a.js", line: 3, column: 7, stack: "" }
+}
+
+priv fn put(state: std.sync.Shared<std.sync.Mutex<FakeState>>, move t: Thing) -> Value {
+    let slot = Option.Some(move t)
+    std.sync.Shared.with_mutex<FakeState, Value>(state, |mut s: FakeState| -> Value {
+        if std.mem.replace(mut slot, .None) is .Some(thing) { add_thing(mut s, thing) } else { Value { raw: 0 } }
+    })
+}
+
+priv fn set_answer(state: std.sync.Shared<std.sync.Mutex<FakeState>>, text: view str) {
+    std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.answer = text.to_owned() })
+}
+
+/// Value 0 is `undefined` and value 1 is `null`.
+pub layer Js.Fake: Js, FakeControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
+        things: [Thing.Undefined, Thing.Null], log: [], acts: [], queue: [], answer: "", last_event: 0
+        host: Host { page: nt.page.Handle { raw: 0 }, objects: 0, events: 0 }
+    })
+
+    fn attach(host: Host) { std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.host = host }) }
+    fn make(move thing: Thing) -> Value { put(state, move thing) }
+    fn script(number: u32, act: Act) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.acts.push((number, act)) })
+    }
+    fn take_log() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, |mut s: FakeState| -> Vec<str> { std.mem.take(mut s.log) })
+    }
+    fn answer() -> str {
+        std.sync.Shared.with_mutex<FakeState, str>(state, |mut s: FakeState| -> str { s.answer.clone() })
+    }
+
+    fn install(_table: [Interface]) {}
+    fn open_world(_name: view str) -> World { World { raw: 0 } }
+    fn close_world(_world: World) {}
+    /// The source `!7` calls function 7 on `undefined`. Any other yields function 99, so that compiled
+    /// attributes have something to call.
+    fn run(_world: World, source: view str, _url: view str, _line: u32) -> Value fails { Exception } {
+        if source.starts_with("!") {
+            let f = put(state, .Function { number: std.num.parse_u32(source[1..]) ?? 0 })
+            match run_call(state, f, Value { raw: 0 }, []) {
+                .Value { value } => { return value }
+                .Threw => fail boom()
+            }
+        }
+        put(state, .Function { number: 99 })
+    }
+    fn call(_world: World, function: Value, this: Value, args: [Value]) -> Value fails { Exception } {
+        match run_call(state, function, this, args) {
+            .Value { value } => value
+            .Threw => fail boom()
+        }
+    }
+    fn checkpoint() {
+        while true {
+            let next = std.sync.Shared.with_mutex<FakeState, Option<Value>>(state, |mut s: FakeState| -> Option<Value> {
+                if s.queue.is_empty() { .None } else {
+                    let v = s.queue[0]
+                    let _ = s.queue.remove(0) ?? v
+                    .Some(v)
+                }
+            })
+            let .Some(f) = next else { return }
+            let _ = run_call(state, f, Value { raw: 0 }, [])
+        }
+    }
+    fn enqueue(_world: World, function: Value) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.queue.push(function) })
+    }
+    fn take_uncaught(mut _out: Vec<Uncaught>) {}
+    fn host_function(_world: World, op: u32, _data: f64) -> Value { put(state, .Function { number: op }) }
+    fn to_json(_world: World, _value: Value) -> str fails { Exception } { "" }
+    fn get(_world: World, object: Value, name: view str, mut text: std.bytes.Bytes) -> Arg fails { Exception } {
+        text.clear()
+        std.sync.Shared.with_mutex<FakeState, Arg>(state, |mut s: FakeState| -> Arg {
+            let found = Value { raw: 0 }
+            if s.things[object.raw] is .Plain { props } {
+                for p in props { if p.0 == name { found = Value { raw: p.1 } } }
+            }
+            to_arg(s, found, mut text)
+        })
+    }
+    fn compile_module(_world: World, _source: view str, _url: view str) -> Value fails { Exception } { Value { raw: 0 } }
+    fn module_requests(_module: Value, mut _out: Vec<str>) {}
+    fn link_module(_module: Value, _resolved: [Value]) {}
+    fn evaluate_module(_world: World, _root: Value) -> Value fails { Exception } { Value { raw: 0 } }
+
+    fn text(value: view str) -> Value { put(state, .Text { text: value.to_owned() }) }
+    fn number(value: f64) -> Value { put(state, .Number { number: value }) }
+    fn boolean(value: bool) -> Value { put(state, .Bool { on: value }) }
+    fn undefined() -> Value { Value { raw: 0 } }
+    fn null() -> Value { Value { raw: 1 } }
+    fn array(_world: World, items: [Value]) -> Value { put(state, .Array { items: [v.raw for v in items] }) }
+    fn same(a: Value, b: Value) -> bool {
+        std.sync.Shared.with_mutex<FakeState, bool>(state, |mut s: FakeState| -> bool { describe(s, a) == describe(s, b) })
+    }
+    fn node(_world: World, node: nt.base.NodeRef, _interface: u32, _root: nt.base.NodeRef) -> Value { put(state, .Node { node }) }
+    fn object(_world: World, object: ObjectRef) -> Value { put(state, .Object { object }) }
+    fn take_dead_objects(mut _out: Vec<ObjectRef>) {}
+    fn regroup(_nodes: [nt.base.NodeRef], _root: nt.base.NodeRef) {}
+    fn take_dead(mut _out: Vec<nt.base.NodeRef>) {}
+    fn keep(value: Value) -> Value { value }
+    fn keep_on(_owner: Value, value: Value) -> Value { value }
+    fn is_alive(_value: Value) -> bool { true }
+    fn drop_value(_value: Value) {}
+
+    fn ret_undefined() { set_answer(state, "undefined") }
+    fn ret_null() { set_answer(state, "null") }
+    fn ret_bool(value: bool) { set_answer(state, if value { "true" } else { "false" }) }
+    fn ret_number(value: f64) { set_answer(state, number_text(value)) }
+    fn ret_text(value: view str) { set_answer(state, value) }
+    fn ret_value(value: Value) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| { s.answer = describe(s, value) })
+    }
+    fn ret_missing() { set_answer(state, "missing") }
+    fn throw_dom(name: view str, message: view str) { set_answer(state, "$name: $message") }
+    fn throw_type(message: view str) { set_answer(state, "TypeError: $message") }
+    fn throw_value(_value: Value) { set_answer(state, "thrown") }
+    fn heap() -> HeapStats { HeapStats { used: 0, committed: 0, external: 0 } }
+    fn inspect(_session: u32, _message: [u8]) {}
+    fn take_inspected(_session: u32, mut _out: Vec<str>) {}
+}

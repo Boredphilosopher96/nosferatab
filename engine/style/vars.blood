@@ -1,0 +1,299 @@
+/// Custom properties and `var()`, ported from Blink's `style_cascade.cc`: ResolveTokensInto,
+/// ResolveVarInto and AppendDataWithFallback.
+namespace nt.style
+
+/// The custom properties an element has after inheritance, sorted by name. `texts` are rows of the
+/// page's table of values. A property that is invalid has no entry.
+@derive(Eq, Hash)
+pub struct Vars { pub names: Vec<nt.base.Atom>, pub texts: Vec<u32> }
+
+pub fn Vars.initial() -> Vars { Vars { names: [], texts: [] } }
+
+/// The row of the property's value.
+pub fn Vars.get(v: Vars, name: nt.base.Atom) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = v.names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v.names[mid].raw < name.raw { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.names.len() && v.names[lo] == name { .Some(v.texts[lo]) } else { .None }
+}
+
+/// The winning declaration of one custom property on one element.
+@derive(Copy)
+pub struct VarDecl { pub name: nt.base.Atom, pub text: u32, pub substitutes: bool }
+
+@derive(Copy, Eq)
+priv enum Progress { Waiting, Running, Valid, Invalid }
+
+@derive(Copy)
+priv struct OwnVar { decl: VarDecl, progress: Progress, text: u32, position: u32 }
+
+/// Blink's CSSVariableData::kMaxVariableBytes. A value that grows past it is invalid, which stops
+/// properties that double each other.
+priv const MAX_BYTES: u64 = 2_097_152
+/// `var()` inside fallbacks and through other properties. Past this a value counts as invalid.
+priv const MAX_DEPTH: u32 = 128
+
+/// Tokens put together from several places.
+pub struct Joined { pub text: str, priv last: Option<nt.css.Token> }
+pub fn Joined.new() -> Joined { Joined { text: "", last: .None } }
+
+/// Resolves the custom properties of one element, and then `var()` in its other declarations.
+pub struct Substitution {
+    priv parent: Vars
+    /// Sorted by name.
+    priv own: Vec<OwnVar>
+    /// How many own properties are being resolved.
+    priv running: u32
+    /// The lowest position of the cycles found so far that are not closed, or `NO_CYCLE`.
+    priv cycle: u32
+}
+priv const NO_CYCLE: u32 = 0xffff_ffff
+
+/// `decls` has at most one entry per name.
+pub fn Substitution.new(move parent: Vars, decls: [VarDecl]) -> Substitution {
+    let own: Vec<OwnVar> = []
+    for d in decls { own.push(OwnVar { decl: d, progress: .Waiting, text: 0, position: 0 }) }
+    own.sort_by({ (a: OwnVar, b: OwnVar) -> Ordering => a.decl.name.raw.cmp(b.decl.name.raw) })
+    Substitution { parent: move parent, own: move own, running: 0, cycle: NO_CYCLE }
+}
+
+priv fn find_own(s: Substitution, name: nt.base.Atom) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = s.own.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.own[mid].decl.name.raw < name.raw { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.own.len() && s.own[lo].decl.name == name { .Some(lo) } else { .None }
+}
+
+/// Everything the element ends up with: its own properties over the inherited ones.
+pub fn Substitution.finish(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>) -> Vars {
+    for i in 0..s.own.len() { resolve_own(mut s, names, mut texts, i, 0) }
+    let out = Vars.initial()
+    let p: u64 = 0
+    for o in s.own {
+        while p < s.parent.names.len() && s.parent.names[p].raw < o.decl.name.raw {
+            out.names.push(s.parent.names[p])
+            out.texts.push(s.parent.texts[p])
+            p += 1
+        }
+        if p < s.parent.names.len() && s.parent.names[p] == o.decl.name { p += 1 }
+        if o.progress == .Valid {
+            out.names.push(o.decl.name)
+            out.texts.push(o.text)
+        }
+    }
+    while p < s.parent.names.len() {
+        out.names.push(s.parent.names[p])
+        out.texts.push(s.parent.texts[p])
+        p += 1
+    }
+    out
+}
+
+priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, i: u64, depth: u32) {
+    if s.own[i].progress != .Waiting { return }
+    let decl = s.own[i].decl
+    let position = s.running
+    s.own[i].progress = .Running
+    s.own[i].position = position
+    s.running += 1
+    let row: Option<u32> = .Some(decl.text)
+    if decl.substitutes {
+        let raw = texts.row(decl.text).to_owned()
+        let joined = Joined.new()
+        row = if s.substitute(names, mut texts, raw, mut joined, depth + 1) {
+            .Some(texts.put(std.mem.take(mut joined.text)))
+        } else { .None }
+    }
+    s.running = position
+    // Every property from the start of a cycle up to here is part of it, and all are invalid.
+    if s.cycle <= position {
+        row = .None
+        if s.cycle == position { s.cycle = NO_CYCLE }
+    }
+    if row is .Some(r) {
+        match wide_keyword(texts.row(r)) {
+            .None => { }
+            .Some(.Initial) => { row = .None }
+            // The cascade has dealt with a `revert` that was written out.
+            .Some(.Inherit | .Unset | .Revert | .RevertLayer) => { row = s.parent.get(decl.name) }
+        }
+    }
+    match row {
+        .Some(r) => {
+            s.own[i].text = r
+            s.own[i].progress = .Valid
+        }
+        .None => { s.own[i].progress = .Invalid }
+    }
+}
+
+/// The value `var(name)` stands for.
+priv fn lookup(mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> {
+    let .Some(i) = find_own(s, name) else { return s.parent.get(name) }
+    if s.own[i].progress == .Running {
+        s.cycle = std.num.min(s.cycle, s.own[i].position)
+        return .None
+    }
+    resolve_own(mut s, names, mut texts, i, depth)
+    if s.own[i].progress == .Valid { .Some(s.own[i].text) } else { .None }
+}
+
+/// Appends `source` with every `var()` replaced. False when the declaration is invalid at
+/// computed-value time, and then `out` is of no use.
+pub fn Substitution.substitute(
+    mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, source: view str, mut out: Joined, depth: u32
+) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let src: [u8] = source
+    let t = nt.css.Tokenizer.new(src)
+    // A failure does not end the loop, since a later var() may close another cycle.
+    let ok = true
+    while true {
+        let k = t.next()
+        if k.kind == .Eof { return ok }
+        if k.kind == .Function && is_substitution(src, k) {
+            let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
+            if !s.replace(names, mut texts, source, k, args, mut out, depth) { ok = false }
+        } else if !append(mut out, source, k) { return false }
+    }
+    false
+}
+
+/// Appends what one substitution function stands for.
+priv fn Substitution.replace(
+    mut s: Substitution, names: nt.base.Atoms, mut texts: Table<str>, source: view str, k: nt.css.Token
+    span: nt.css.Span, mut out: Joined, depth: u32
+) -> bool {
+    let src: [u8] = source
+    let is_var = nt.css.text_is(src, k, "var")
+    // `env()` has nothing to offer on a desktop, so its fallback is all it can give. `attr()` and
+    // `if()` are not built, and count as invalid.
+    if !is_var && !nt.css.text_is(src, k, "env") { return false }
+    let args = nt.css.Tokenizer.over(src, span)
+    let first = next_solid(mut args)
+    if first.kind != .Ident { return false }
+    if is_var {
+        let name = nt.css.text_of(src, first)
+        if names.find(name) is .Some(atom) {
+            let value = lookup(mut s, names, mut texts, atom, depth)
+            // Inside a cycle not even a fallback helps. Outside it, the property that started the
+            // cycle has already closed it.
+            if s.cycle != NO_CYCLE { return false }
+            if value is .Some(row) { return append_all(mut out, texts.row(row)) }
+        }
+    }
+    let comma = next_solid(mut args)
+    while !is_var && comma.kind == .Number { comma = next_solid(mut args) }
+    if comma.kind != .Comma { return false }
+    let fallback = Joined.new()
+    if !s.substitute(names, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
+    append_all(mut out, fallback.text)
+}
+
+priv fn is_substitution(src: [u8], k: nt.css.Token) -> bool {
+    nt.css.text_is(src, k, "var") || nt.css.text_is(src, k, "env") || nt.css.text_is(src, k, "attr")
+        || nt.css.text_is(src, k, "if")
+}
+
+priv fn next_solid(mut t: nt.css.Tokenizer) -> nt.css.Token {
+    let k = t.next()
+    while k.kind == .Whitespace { k = t.next() }
+    k
+}
+
+/// Steps over the rest of a block that has just been opened. Answers where its content ends.
+priv fn skip_block(mut t: nt.css.Tokenizer) -> u32 {
+    let level: u32 = 0
+    while true {
+        let k = t.next()
+        match k.kind {
+            .Eof => { return k.start }
+            .Function | .LParen | .LBracket | .LBrace => { level += 1 }
+            .RParen | .RBracket | .RBrace => {
+                if level == 0 { return k.start }
+                level -= 1
+            }
+            _ => { }
+        }
+    }
+    0
+}
+
+priv fn trim(text: view str, from: u32, to: u32) -> view str {
+    let b: [u8] = text
+    let a = from.to_u64()
+    let z = to.to_u64()
+    while a < z && is_space(b[a]) { a += 1 }
+    while z > a && is_space(b[z - 1]) { z -= 1 }
+    text[a..z]
+}
+
+@inline priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+priv fn append(mut out: Joined, source: view str, k: nt.css.Token) -> bool {
+    let piece: view str = source[k.start.to_u64()..k.end.to_u64()]
+    if out.text.len() + piece.len() > MAX_BYTES { return false }
+    if out.last is .Some(before) && needs_comment(before, k) { out.text.push("/**/") }
+    out.text.push(piece)
+    out.last = .Some(k)
+    true
+}
+
+/// Only the seam between two texts can join tokens by accident.
+priv fn append_all(mut out: Joined, text: view str) -> bool {
+    let t = nt.css.Tokenizer.new(text)
+    let first = t.next()
+    if first.kind == .Eof { return true }
+    if out.text.len() + text.len() > MAX_BYTES { return false }
+    if out.last is .Some(before) && needs_comment(before, first) { out.text.push("/**/") }
+    out.text.push(text)
+    let last = first
+    while true {
+        let k = t.next()
+        if k.kind == .Eof { break }
+        last = k
+    }
+    out.last = .Some(last)
+    true
+}
+
+/// Blink's NeedsInsertedComment in `css_variable_data.cc`, the table of css-syntax "serialization".
+priv fn needs_comment(a: nt.css.Token, b: nt.css.Token) -> bool {
+    let dash = b.kind == .Delim && b.delim == '-'
+    let name = b.kind is .Ident | .Function | .Url | .BadUrl | .Cdc
+    let number = b.kind is .Number | .Percentage | .Dimension
+    match a.kind {
+        .Ident | .AtKeyword | .Hash | .Dimension => {
+            name || number || dash || a.kind == .Ident && b.kind == .LParen
+        }
+        .Number => name || number || b.kind == .Delim && b.delim == '%'
+        .Delim => {
+            if a.delim == '#' || a.delim == '-' { return name || number || dash }
+            if a.delim == '@' { return name || dash }
+            if a.delim == '.' || a.delim == '+' { return number }
+            a.delim == '/' && b.kind == .Delim && b.delim == '*'
+        }
+        _ => false
+    }
+}
+
+/// Which CSS-wide keyword is the whole of `text`.
+pub fn wide_keyword(text: view str) -> Option<nt.css.Wide> {
+    let src: [u8] = text
+    if src.len() < 5 || src.len() > 256 { return .None }
+    let t = nt.css.Tokenizer.new(src)
+    let k = next_solid(mut t)
+    if k.kind != .Ident || next_solid(mut t).kind != .Eof { return .None }
+    if nt.css.text_is(src, k, "inherit") { return .Some(.Inherit) }
+    if nt.css.text_is(src, k, "initial") { return .Some(.Initial) }
+    if nt.css.text_is(src, k, "unset") { return .Some(.Unset) }
+    if nt.css.text_is(src, k, "revert") { return .Some(.Revert) }
+    if nt.css.text_is(src, k, "revert-layer") { return .Some(.RevertLayer) }
+    .None
+}
