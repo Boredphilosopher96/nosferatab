@@ -946,8 +946,8 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, siz
   nt_inspector_world(rt, w, true);
   return id;
 }
-// Values that a page still held when it closed. Numbers of slots are not reused, so whoever drops one
-// later does no harm.
+// Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
+// drops one later does no harm.
 static void drop_values(nt_v8_rt *rt, World *w) {
   Local<v8::Context> own = w->context.Get(rt->iso);
   for (uint32_t i = 0; i < rt->slots.size(); i++) {
