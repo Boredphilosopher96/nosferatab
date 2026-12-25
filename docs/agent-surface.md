@@ -30,8 +30,7 @@ All of them translate to `nt.proto.Command`.
 ## Commands for agents
 
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
-`claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
-as the engine learns it.
+`claude mcp add nosferatab -- /path/to/nosferatab mcp`.
 
 | Tool | Answer |
 |---|---|
