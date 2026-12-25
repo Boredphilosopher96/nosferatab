@@ -487,7 +487,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kClipRect: canvas.clipRect(rect_at(p, 0), clip_op(word(p, 4)), word(p, 4) & 1); break;
     case kClipRRect: canvas.clipRRect(rrect_at(p, 0), clip_op(word(p, 12)), word(p, 12) & 1); break;
-    case kClipPath: canvas.clipPath(path_at(p, 1, n, 0), clip_op(word(p, 0)), word(p, 0) & 1); break;
+    case kClipPath: canvas.clipPath(path_at(p, 1, n, word(p, 0) >> 2 & 1), clip_op(word(p, 0)), word(p, 0) & 1); break;
     case kFillRect: canvas.drawRect(rect_at(p, 0), fill(word(p, 4))); break;
     case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
     case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
