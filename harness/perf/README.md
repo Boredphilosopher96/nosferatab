@@ -53,6 +53,20 @@ many pages share an isolate.
 - Versions are pinned by checksum in `versions.json` and `../chromium.json`.
 - Lightpanda's telemetry is switched off.
 
+## Video
+
+```sh
+node harness/perf/video.mjs --browser out/nosferatab                  # both parts, about 30 seconds
+node harness/perf/video.mjs --browser out/nosferatab --only memory    # or --only latency
+```
+
+- **Latency:** the time from sending a script that changes a color until the screencast frame that shows
+  it has arrived, over `--remote-debugging-pipe`, as JPEG and as PNG. Chromium does the same unless
+  `--no-chrome` is given. The `video` suite measures the same as PNG over a socket.
+- **Memory:** the peak of one process while 5 seconds of page time pass with a change every 40 ms: with
+  nothing drawn, after one screenshot, and while recording an MP4 file. Page time is virtual, so `Real ms`
+  is what those 5 seconds took. Only macOS records in hardware, so only its figures count.
+
 ## Cost on shared machines
 
 Times on a CI runner mean nothing, but instruction counts repeat within 0.1%. `cost.mjs` counts them for
