@@ -212,7 +212,10 @@ with disjoint strips, whose `y` and height are multiples of 16.
   costs nothing and a video under virtual time plays at the right speed.
 - Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
   never waits for it.
-- Screencasts and contact sheets are drawn at their own scale from the display list.
+- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- A contact sheet is made from the video's own frames while recording, by averaging only the strips that
+  changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
+  from the display list.
 
 ### What moves without a script?
 
@@ -221,6 +224,13 @@ a second whether something moved. Here the page's clock is the only input. `Page
 the document's timeline. `nt.style` works out from the time alone where each transition and animation
 is, and marks only the elements whose moment differs from the one they show. The next update styles
 those. So the same times give the same pictures, in any steps, and a page that rests costs nothing.
+
+The event loop runs a frame when a script asked for one, when a style changed on a page with moving
+styles, and when a transition or animation begins, ends or starts over with someone listening. It does
+not run one for a spinner that nobody watches. A recording asks for every frame that looks different
+(`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
+`requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
+same between frames, without callbacks, after each command of an agent.
 
 Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
 cache shares, and then puts them on top, below `!important` for animations and above everything for
@@ -242,6 +252,7 @@ list dependencies.
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
+| 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
 | 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
