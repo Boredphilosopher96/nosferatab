@@ -30,6 +30,8 @@ pub struct ReadyScript {
     pub line: u32
     /// External scripts fire `load` or `error`.
     pub external: bool
+    /// The root of a module script, in [[Modules]].
+    pub module: Option<u32>
 }
 
 priv struct Waiting { id: nt.net.RequestId, order: Order, script: ReadyScript, loaded: bool }
@@ -40,7 +42,7 @@ pub enum LoadPhase { Idle, Parsing, Deferred, Resources, Done }
 /// Where the page's load has got to.
 pub struct Loader {
     priv phase: LoadPhase
-    /// Scripts that have started, or are known never to.
+    /// Scripts that have started, or are known never to, and whether the parser made them.
     priv started: Map<nt.base.NodeRef, bool>
     /// The script that the parser waits for.
     priv blocking: Option<Waiting>
@@ -103,6 +105,9 @@ priv enum Prepared {
     Bad
     Inline { script: ReadyScript }
     External { waiting: Waiting }
+    /// `source` is set for an inline one.
+    Module { node: nt.base.NodeRef, source: Option<str>, url: str, order: Order }
+    ImportMap { text: str }
 }
 
 /// ScriptLoader::PrepareScript.
@@ -121,27 +126,29 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
     if src.is_none() && text.is_empty() { return .Nothing }
     let kind = script_kind(attribute(p, n, nt.base.names.TYPE), attribute(p, n, nt.base.names.LANGUAGE))
     if kind == .Other { return .Nothing }
-    l.started.insert(node, true)
+    l.started.insert(node, by_parser)
     if kind == .Classic && p.doc.attr(n, nt.base.names.NOMODULE).is_some() { return .Nothing }
-    if kind != .Classic {
-        let gap = if kind == .Module { "js.module-script" } else { "js.import-map" }
-        p.ledger.note(.Script, .Behavior, gap, n)
-        return .Nothing
+    if kind == .ImportMap {
+        if src.is_none() { return .ImportMap { text } }
+        p.ledger.note(.Script, .Behavior, "js.import-map.external", n)
+        return .Bad
     }
     let page_url = p.url.href()
+    // A script that JavaScript made is async until a page says otherwise.
+    let is_async = p.doc.attr(n, nt.base.names.ASYNC).is_some() || (!by_parser && !l.ordered.contains(node))
+    let order = script_order(true, by_parser, is_async, kind == .Module || p.doc.attr(n, nt.base.names.DEFER).is_some())
     let .Some(source) = src else {
-        return .Inline { script: ReadyScript { node, source: .Some(text), url: page_url, line: 1, external: false } }
+        if kind == .Module { return .Module { node, source: .Some(text), url: page_url, order } }
+        return .Inline { script: ReadyScript { node, source: .Some(text), url: page_url, line: 1, external: false, module: .None } }
     }
     let trimmed = source.trim()
     if trimmed.is_empty() { return .Bad }
     let .Some(url) = nt.net.Url.parse(trimmed, .Some(p.base_url.clone())) else { return .Bad }
-    // A script that JavaScript made is async until a page says otherwise.
-    let is_async = p.doc.attr(n, nt.base.names.ASYNC).is_some() || (!by_parser && !l.ordered.contains(node))
-    let order = script_order(true, by_parser, is_async, p.doc.attr(n, nt.base.names.DEFER).is_some())
     let href = url.href()
+    if kind == .Module { return .Module { node, source: .None, url: href, order } }
     let id = p.request(href, .Script, node)
     .External {
-        waiting: Waiting { id, order, loaded: false, script: ReadyScript { node, source: .None, url: href, line: 1, external: true } }
+        waiting: Waiting { id, order, loaded: false, script: ReadyScript { node, source: .None, url: href, line: 1, external: true, module: .None } }
     }
 }
 
@@ -152,11 +159,11 @@ priv fn attribute(p: nt.page.Page, n: nt.base.NodeId, name: nt.base.Atom) -> Opt
     }
 }
 
-/// `script.async`, which is true for elements that JavaScript made, with or without the attribute.
-/// The DOM bindings also set or remove the attribute.
-pub fn set_script_async(h: Host, node: nt.base.NodeRef, on: bool) {
-    if !on { let _ = h.realm({ mut r => r.loader.ordered.insert(node, true) }) }
+/// `script.async` is true for elements that JavaScript made, until it is set.
+pub fn Loader.is_async_by_birth(l: Loader, node: nt.base.NodeRef) -> bool {
+    !l.ordered.contains(node) && !(l.started.get(node) ?? false)
 }
+pub fn Loader.set_async(mut l: Loader, node: nt.base.NodeRef) { l.ordered.insert(node, true) }
 
 priv fn prepare_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Prepared {
     let got = h.page.with({ mut p => h.realm({ mut r => prepare(mut p, mut r.loader, node, by_parser) }) })
@@ -173,6 +180,11 @@ priv fn main_world(h: Host) -> World {
 /// Runs a script whose source is here, then fires its `load` or `error`.
 priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
     let target = Target.Node { node: s.node }
+    if s.module is .Some(root) {
+        let name = if run_module(h, root) { nt.base.names.LOAD } else { nt.base.names.ERROR }
+        if s.external || name == nt.base.names.ERROR { let _ = fire(h, target, EVENT, name, Init {}) }
+        return
+    }
     if s.source is .Some(text) {
         let outer = h.realm({ mut r => std.mem.replace(mut r.loader.current, .Some(s.node)) })
         if run_script(h, main_world(h), text, s.url, s.line) is .Some(v) { Js.drop_value(v) }
@@ -190,6 +202,15 @@ priv fn wait_for(h: Host, move w: Waiting) {
     }
 }
 
+/// Module scripts always wait, if only for their turn.
+priv fn wait_for_module(h: Host, node: nt.base.NodeRef, source: Option<str>, move url: str, order: Order) needs { Js } {
+    let external = source.is_none()
+    let root = start_module(h, node, source, url)
+    let script = ReadyScript { node, source: .None, url, line: 1, external, module: .Some(root) }
+    wait_for(h, Waiting { id: nt.net.RequestId { raw: 0 }, order, loaded: false, script })
+    release_ready(h)
+}
+
 /// A script element that JavaScript connected or completed.
 pub fn run_inserted(h: Host, node: nt.base.NodeRef) needs { Js } {
     match prepare_script(h, node, false) {
@@ -197,17 +218,20 @@ pub fn run_inserted(h: Host, node: nt.base.NodeRef) needs { Js } {
         .Bad => queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR })
         .Inline { script } => execute(h, script)
         .External { waiting } => wait_for(h, waiting)
+        .Module { node: at, source, url, order } => wait_for_module(h, at, source, url, order)
+        .ImportMap { text } => add_import_map(h, text)
     }
 }
 
 /// The answer to a request, if it was for a script.
-priv fn script_loaded(h: Host, id: nt.net.RequestId, bytes: Option<Vec<u8>>) {
+priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, bytes: Option<Vec<u8>>) needs { Js } {
     let text: Option<str> = .None
     if bytes is .Some(b) {
         let all = b.view_of()
         let from: u64 = if all.len() >= 3 && all[0] == 0xef && all[1] == 0xbb && all[2] == 0xbf { 3 } else { 0 }
         text = .Some(std.text.from_utf8_lossy(all[from..]))
     }
+    module_loaded(h, id, node, text)
     let _ = h.realm() { mut r =>
         if r.loader.blocking is .Some(b) && b.id == id {
             if std.mem.replace(mut r.loader.blocking, .None) is .Some(w) {
@@ -221,6 +245,16 @@ priv fn script_loaded(h: Host, id: nt.net.RequestId, bytes: Option<Vec<u8>>) {
                 w.loaded = true
                 w.script.source = std.mem.replace(mut text, .None)
             }
+        }
+    }
+    release_ready(h)
+}
+
+/// Queues the scripts whose turn has come.
+priv fn release_ready(h: Host) {
+    let _ = h.realm() { mut r =>
+        for w in mut r.loader.waiting {
+            if w.script.module is .Some(root) { w.loaded = w.loaded || r.modules.is_complete(root) }
         }
         // Async scripts run as they arrive, in-order ones only behind those before them.
         let kept: Vec<Waiting> = []
@@ -337,6 +371,8 @@ priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, may_wait: bool) ->
             }
             wait_for(h, waiting)
         }
+        .Module { node: at, source, url, order } => wait_for_module(h, at, source, url, order)
+        .ImportMap { text } => add_import_map(h, text)
     }
     true
 }
