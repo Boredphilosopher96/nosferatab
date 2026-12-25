@@ -60,8 +60,8 @@ two differ where a page uses the default monospace font, and full Chrome is what
 `refs/linux-x64` is for working on the harness itself on Linux. Git ignores it, because Linux fonts and text rendering
 differ from the product's.
 
-The manifest records the Chromium version and a hash of each fixture with its assets, and `run` refuses a reference that no
-longer matches. After changing a fixture, an asset, `snapshot.js` or the pinned version, regenerate:
+The manifest records the Chromium version and a hash of each fixture with its assets and the capture code, and `run` refuses a reference that no
+longer matches. After changing a fixture, an asset, `snapshot.js`, `chromium.mjs` or the pinned version, regenerate:
 
 - macOS: push the change to a branch named `harness-refs/<anything>`. If any reference is out of date, CI regenerates them on
   an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-arm64` shows whether it will.

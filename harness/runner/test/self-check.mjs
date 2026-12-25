@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { HARNESS, OUT } from '../lib/paths.mjs';
+import { detail } from '../lib/report.mjs';
 
 const adapter = path.join(HARNESS, 'runner', 'bin', 'chromium-capture.mjs');
 const suite = (name, command) => {
@@ -16,7 +17,7 @@ const suite = (name, command) => {
   console.log(`${name}: ${report.summary.passed}/${report.summary.total} match, exit code ${status}`);
   return { status, report };
 };
-const failed = (report) => report.cases.filter((r) => r.status !== 'pass').map((r) => r.id).join(', ');
+const failed = (report) => report.cases.filter((r) => r.status !== 'pass').map((r) => `${r.id}: ${detail(r)}`).join('\n');
 
 const same = suite('self', `"${process.execPath}" "${adapter}"`);
 assert.equal(failed(same.report), '', 'Chromium does not match its own references');

@@ -92,7 +92,7 @@ summed over all processes.
 | Change a class and take a screenshot, 1,000 elements | 50 ms | cannot | 5 ms |
 | Change a class and read a box, over CDP | 0.30 ms | 0.11 ms | as near the floor of about 0.1 ms as we can |
 | Memory, one scripted page | 67 MB | 11.6 MB | 8 MB. Half is 5.8 MB, and V8 alone takes 5.3 |
-| Memory, 10 pages | 432 MB | 35 MB | 17.5 MB, which needs a single worker |
+| Memory, 10 pages | 432 MB | 35 MB | 17.5 MB |
 | Memory, 50 pages | 1,974 MB | 136 MB | 68 MB |
 | Build, walk, select, parse 20,000 rows in the page | 37 ms | 119 ms | 37 ms |
 
@@ -128,27 +128,28 @@ changed here, with the measurement that showed it.
 |---|---|
 | Command start to PNG on disk, page without script | 11 ms. The gate is 23 ms |
 | The same with script | 15 ms at first, then 11 ms. V8's own 5 ms must overlap fetch and parse |
-| New context, from the spare worker or a running one | 2.5 ms |
+| New context, with a blank page ready | 2.5 ms |
 | `evaluate 1`, measured at the socket | 0.06 ms |
 | Simple DOM getter from JavaScript | 10 ns |
 | Script time of a page | No slower than Chromium |
 
 ### Memory
 
-| Part | One context | Each more, up to 25 |
-|---|---|---|
-| Broker | 1.5 MB | |
-| Code and constant data, shared by all processes | 11 MB | |
-| V8 | 2.6 MB | 1.5 MB on average |
-| Document, styles, fragments, display list of 1,000 elements | 0.22 MB | 0.22 MB |
-| Fonts, glyphs, network, thread stacks | 1.5 MB | 0.4 MB |
-| **Sum** | **16.8 MB** | **2.1 MB** |
+[Architecture](architecture.md) sets the budget for a whole process: 16 MB with 10 contexts and 56 MB with 50.
+V8's share is measured on the Mac, four contexts to an isolate, with empty stand-ins for the DOM:
 
-That gives 67 MB for 25 contexts. These are Linux figures, where shared code counts. Footprint on the Mac
-leaves shared code out but charges each process about 8 MB before its first page: 5.8 for V8 with a
-script, and 1 to 3 for fonts. So on the Mac the number of worker processes decides whether we meet the
-goal. A band buffer is not
-in the table because it is freed when the picture is done.
+| V8's footprint | 1 context | 10 contexts | 50 contexts |
+|---|---|---|---|
+| Four to an isolate, garbage collected after each load | 5.2 MB | 10.1 MB | 32 MB |
+| The same without that collection | | 13.2 MB | |
+| An isolate each | 5.3 MB | 19.8 MB | 83 MB |
+
+| Ours | One context | Each more |
+|---|---|---|
+| Document, styles, fragments, display list of 1,000 elements | 0.22 MB | 0.22 MB |
+| Fonts, glyphs, network, thread stacks | 1.5 MB | 0.25 MB at most |
+
+A band buffer is not in the table because it is freed when the picture is done.
 
 **The 220 bytes of an element:** node 32, its text 24, style reference 4, layout result and cache 100,
 display list 40, everything else 20. Each package tests its own share.
@@ -170,7 +171,7 @@ display list 40, everything else 20. Each package tests its own share.
 |---|---|
 | Starting V8 | Only when a page has script or an agent evaluates some, on its own thread, with each interface built when first used |
 | Starting system fonts | Only when a page uses one, on its own thread while the page loads |
-| Starting anything | A warm spare worker |
+| Opening a page | An idle lane keeps the next blank page ready |
 | Reading the DOM from script | V8 fast calls that read the node table directly, for the getters a profile shows |
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
 | Recomputing after a change | Invalidation sets built from the selectors, so that `.open` touches only what it can affect |
