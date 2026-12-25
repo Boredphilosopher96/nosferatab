@@ -6,7 +6,8 @@
 # It merges the newest main into the branch, checks and tests the result, pushes it and waits for CI.
 # If main moved meanwhile, it checks the new combination here, which takes seconds, and tests it again
 # only when main changed a package that this branch changes or builds on. Then it merges at once and
-# waits until Linux is green on main. Several threads can run it at the same time.
+# waits until Linux is green on main. Several threads can run it at the same time. It pushes only to the
+# branch it is run on.
 #
 # Run it again after fixing whatever it stops at. It takes about 4 minutes, and longer when the pull
 # request needs a macOS runner, so run it in the background.
@@ -66,8 +67,10 @@ tests() {
     blood test $all || stop "tests fail with the newest main merged in"
   fi
 }
+# Another checkout of the same clone may be fetching too, so try again.
+fetch_main() { git fetch -q origin main || { sleep 2; git fetch -q origin main; }; }
 merge_main() {
-  git fetch -q origin main
+  fetch_main
   git merge -q --no-edit origin/main || stop "conflicts with main: resolve them, commit, and run this again"
 }
 # checks COMMIT [NAME]: waits until every check of a commit, or only NAME, is done. Fails when one failed.
@@ -98,7 +101,7 @@ checks "$(git rev-parse HEAD)" || stop "CI is red on #$number"
 merged=
 for round in 1 2 3 4 5 6 7 8; do
   tested=$(git rev-parse origin/main)
-  git fetch -q origin main
+  fetch_main
   if [ "$tested" != "$(git rev-parse origin/main)" ]; then
     say "main moved, so checking the new combination"
     news=$(packages "$tested..origin/main")

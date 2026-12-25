@@ -53,6 +53,7 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   checks the new combination before it merges. Then it waits until `main` is green. It takes about 4
   minutes, so run it in the background. Two pull requests that each pass alone can break `main`
   together, which is what it prevents.
+- **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
   waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't
   run on a broken `main`.
