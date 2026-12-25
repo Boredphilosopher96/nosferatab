@@ -14,8 +14,9 @@ screen: many processes, a compositor that produces frames nobody looks at, and d
 for a DevTools window. The agent waits, spends memory per page, and gets a picture without an
 explanation.
 
-Tools like Lightpanda go the other way and drop rendering. That is fast, and it can't answer the
-question, because there is nothing to look at.
+Lightpanda goes the other way and drops nearly all rendering. It lays out and draws text, but no
+backgrounds, borders, images or page fonts. That is fast, and it can't answer the question, because
+what it draws is not what a person would see.
 
 So we need Chromium's *result* without Chromium's *machinery*. Everything below follows from that.
 
@@ -105,29 +106,37 @@ flowchart LR
 ```
 
 **How many contexts should share a process?** A failed bounds check in Blood ends its process, and
-`defer` does not run. So in one shared process, one bad page would end every test. With a process for
-each context, 25 contexts spend 66 MB on V8 alone, which is Chromium's whole memory divided by ten.
+`defer` does not run. So in one shared process, one bad page would end every test. But on the Mac a
+worker costs about 8 MB before its first page (V8 with a script 5.8, fonts 1 to 3), while one more
+context inside it costs about 2.3 MB.
 
-| Layout, 25 contexts | V8's private memory | One crash ends |
-|---|---|---|
-| A process each | 66 MB | 1 context |
-| **Six processes, about four each** | **37 MB** | **4 or 5 contexts** |
-| One process | 29 MB | All 25 |
+| Estimated memory | 10 contexts | 50 contexts | One crash ends, of 10 |
+|---|---|---|---|
+| A process each | 80 MB | 400 MB | 1 |
+| Six processes | 57 MB | 149 MB | 1 or 2 |
+| **Four processes** | **46 MB** | **138 MB** | **2 or 3** |
+| One process | 29 MB | 121 MB | All 10 |
+| *Chromium, measured* | *432 MB* | *1,974 MB* | |
+| *Lightpanda, measured* | *35 MB* | *136 MB* | |
 
-We take the middle. The broker starts a new worker for each context until six are running, then uses
-the least loaded one, and starts more when all have eight. So up to six parallel agents are fully
+We take four. The broker starts a new worker for each context until four are running, then uses the
+least loaded one, and starts more when all have sixteen. So up to four parallel agents are fully
 isolated. After a crash the broker answers `crashed` to each context of that worker, with the trap and
 the command that caused it, and names the one at fault. `--contexts-per-worker 1` restores full
-isolation at the price in the table.
+isolation at the price in the table. These are sums of measured parts, not measurements of our worker.
+When those exist, they decide the number.
 
 Inside a worker each context has its own thread and its own V8 isolate, so contexts run in parallel
 and one that loops forever does not stop its neighbors. Font data, glyphs and the network cache's
 immutable parts are shared. A browser context is what Playwright isolates tests by, so pages within
-one context share its isolate. The numbers are from a Linux machine and are in
-[performance](performance.md); the Mac's decide.
+one context share its isolate. The measured parts are in [performance](performance.md).
 
-**V8 starts late.** A worker starts V8 when a page has script or an agent evaluates some. A static page
-never pays for it. The broker keeps one spare worker with V8 warm, so a new context does not wait.
+**V8 and the system's fonts start late.** A worker starts V8 when a page has script or an agent
+evaluates some, and builds each interface when a script first names it. A static page never pays for
+it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
+loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
+
+Until four workers run, the broker keeps one spare with V8 warm, so a new context does not wait.
 
 Milestone 1 runs everything in one process. That works because commands are plain data
 (`agent/proto/commands.blood`) from the first day, so moving a page to another process changes who
@@ -161,7 +170,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
-| 2 | `nt.proto` | `agent/proto/commands.blood` | Commands and results |
+| 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
@@ -171,7 +180,12 @@ list dependencies.
 | 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
-| 10 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+| 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
+| 11 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+
+The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
+They can't name `nt.driver`; `app` connects the two, and later the broker does. `Browser.submit` never
+waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
