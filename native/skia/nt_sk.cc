@@ -20,6 +20,7 @@
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
+#include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkGraphics.h"
@@ -112,7 +113,6 @@ SkFont sized(const Font &f, float size) {
   r.setEdging(SkFont::Edging::kSubpixelAntiAlias);
   r.setHinting(SkFontHinting::kNone);
   r.setSubpixel(true);
-  r.setLinearMetrics(true);
   r.setEmbeddedBitmaps(false);
   r.setEmbolden(f.bold);
   return r;
@@ -139,10 +139,10 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
 // The numbers of engine/paint/ops.blood.
 enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
-  kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kOps
+  kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12};
 constexpr SkBlendMode kBlends[] = {
@@ -169,13 +169,13 @@ bool list_is_sound(const uint8_t *list, size_t words) {
     size_t n = head >> 8;
     if (op == 0 || op >= kOps || n > words - at) return false;
     const uint8_t *p = list + at * 4;
-    bool open = op == kGlyphs || op == kClipPath || op == kFillPath || op == kStrokePath;
+    bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath;
     if (open ? n < kWords[op] : n != kWords[op]) return false;
     switch (op) {
       case kSave: depth++; break;
       case kRestore: if (!depth--) return false; break;
       case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
-      case kGlyphs: if (n % 3) return false; break;
+      case kGlyphs: case kClipInk: if ((n - kWords[op]) % 3) return false; break;
       case kImage: if (word(p, 9) > 2) return false; break;
       case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
@@ -253,21 +253,36 @@ SkRRect spread_by(const SkRRect &r, float spread) {
   return out;
 }
 
-void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
-  if (!f) return;
-  thread_local std::vector<SkGlyphID> ids;
-  thread_local std::vector<SkPoint> at;
-  ids.clear();
-  at.clear();
-  for (size_t i = 3; i < n; i += 3) {
+struct Glyphs {
+  std::vector<SkGlyphID> ids;
+  std::vector<SkPoint> at;
+};
+const Glyphs &glyphs_at(const uint8_t *p, size_t i, size_t n) {
+  thread_local Glyphs g;
+  g.ids.clear();
+  g.at.clear();
+  for (; i < n; i += 3) {
     uint32_t id = word(p, i);
     if (id > 0xffff) continue;  // the marker of a missing variation
-    ids.push_back(SkGlyphID(id));
-    at.push_back({number(p, i + 1), number(p, i + 2)});
+    g.ids.push_back(SkGlyphID(id));
+    g.at.push_back({number(p, i + 1), number(p, i + 2)});
   }
-  if (ids.empty()) return;
-  canvas.drawGlyphs({ids.data(), ids.size()}, {at.data(), at.size()}, {0, 0}, sized(*f, number(p, 1)), fill(word(p, 2)));
+  return g;
+}
+void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  auto f = fonts().get(word(p, 0));
+  const Glyphs &g = glyphs_at(p, 3, n);
+  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), fill(word(p, 2)));
+}
+// As TextPainter::ClipDecorationLine: a line leaves room around the glyphs that it crosses.
+void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  auto f = fonts().get(word(p, 0));
+  const Glyphs &g = glyphs_at(p, 5, n);
+  if (!f || g.ids.empty()) return;
+  float top = number(p, 2), bottom = number(p, 3), reach = number(p, 4);
+  std::vector<SkScalar> x = sized(*f, number(p, 1)).getIntercepts({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, top, bottom);
+  for (size_t i = 0; i + 1 < x.size(); i += 2)
+    canvas.clipRect({x[i] - reach, top - 1, x[i + 1] + reach, bottom + 1}, SkClipOp::kDifference, false);
 }
 void draw_image(SkCanvas &canvas, const uint8_t *p) {
   auto i = images().get(word(p, 0));
@@ -300,6 +315,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
     case kGlyphs: draw_glyphs(canvas, p, n); break;
+    case kClipInk: clip_ink(canvas, p, n); break;
     case kImage: draw_image(canvas, p); break;
     case kLayer: {
       SkRect bounds = rect_at(p, 2);
@@ -393,6 +409,13 @@ void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *g, size_t n, n
   static_assert(sizeof(nt_sk_rect) == sizeof(SkRect));
   auto f = fonts().get(font);
   if (f && n) sized(*f, size).getWidthsBounds({g, n}, {}, {reinterpret_cast<SkRect *>(o), n}, nullptr); else std::fill_n(o, n, nt_sk_rect{});
+}
+size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *o, size_t cap) {
+  using Axis = SkFontArguments::VariationPosition::Coordinate;
+  static_assert(sizeof(nt_sk_axis) == sizeof(Axis));
+  auto f = fonts().get(font);
+  int n = f ? f->face->getVariationDesignPosition({reinterpret_cast<Axis *>(o), cap}) : 0;
+  return n > 0 && size_t(n) <= cap ? size_t(n) : 0;
 }
 size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *o, size_t cap) {
   auto f = fonts().get(font);

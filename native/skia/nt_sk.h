@@ -17,6 +17,7 @@ extern "C" {
 typedef struct { float ascent, descent, leading, x_height, cap_height, underline_position, underline_thickness;
                  uint32_t units_per_em, tall_ascent; } nt_sk_metrics;
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
+typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
 typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
 typedef struct { uint32_t id, width, height, frames; } nt_sk_image_info;
@@ -37,6 +38,8 @@ NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
 NT_API void nt_sk_font_advances(uint32_t font, float size, const uint16_t *glyphs, size_t n, float *out);
 NT_API void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *glyphs, size_t n, nt_sk_rect *out);
+/* Where a variable font stands on its axes. Returns their number, or 0 for more than `cap`. */
+NT_API size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *out, size_t cap);
 /* Copies a table of the font to `out` and returns its size, or 0 when the font has none. */
 NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t cap);
 
