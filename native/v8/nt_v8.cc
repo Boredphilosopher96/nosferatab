@@ -49,6 +49,7 @@ nt_v8_val make(nt_v8_rt *rt, Local<v8::Data> v) {
   if (rt->free_slots.empty()) {
     i = uint32_t(rt->slots.size());
     rt->slots.emplace_back();
+    rt->slots.back().index = i;
   } else {
     i = rt->free_slots.back();
     rt->free_slots.pop_back();
@@ -89,22 +90,29 @@ Local<v8::Module> module_at(nt_v8_rt *rt, nt_v8_val v) {
   Local<v8::Data> d = find(rt, v);
   return d.IsEmpty() || !d->IsModule() ? Local<v8::Module>() : d.As<v8::Module>();
 }
+void free_slot(nt_v8_rt *rt, uint32_t i) {
+  Slot &s = rt->slots[i];
+  if (s.root) rt->roots--;
+  s.owner.Reset();
+  s.value.Reset();
+  s.live = false;
+  if (++s.uses < 0x7fffffff) rt->free_slots.push_back(i);
+}
+// The object that a value was kept on is gone, so the slot is of no use to anyone.
+void owner_died(const v8::WeakCallbackInfo<Slot> &info) {
+  free_slot(static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0)), info.GetParameter()->index);
+}
 void drop(nt_v8_rt *rt, nt_v8_val v) {
   Slot *s = slot_of(rt, v);
   if (!s) return;
   uint32_t i = uint32_t(v) - 1;
-  if (s->root) {
-    rt->roots--;
-  } else if (!s->owner.IsEmpty()) {
+  if (!s->root && !s->owner.IsEmpty()) {
     Enter e(rt);
     Local<v8::Map> held = s->owner.Get(rt->iso);
     Local<v8::Context> cx;
     if (held->GetCreationContext(rt->iso).ToLocal(&cx)) (void)held->Delete(cx, v8::Integer::NewFromUnsigned(rt->iso, i));
   }
-  s->owner.Reset();
-  s->value.Reset();
-  s->live = false;
-  if (++s->uses < 0x7fffffff) rt->free_slots.push_back(i);
+  free_slot(rt, i);
 }
 
 // ---- wrappers and trees
@@ -143,22 +151,21 @@ size_t take_dead(std::unordered_map<uint64_t, Holders> &all, std::vector<uint64_
 void tree_died(const v8::WeakCallbackInfo<Tree> &info) {
   Tree *t = info.GetParameter();
   t->members.Reset();
-  nt_v8_rt *rt = t->world->rt;
+  Group *g = t->world->group;
   t->world->trees.erase(t->root);
-  let_go(rt->tree_holders, rt->dead_trees, t->root);
+  let_go(g->tree_holders, g->dead_trees, t->root);
   delete t;
 }
 // The set holds the wrapper and the wrapper's field holds the set, so they live and die together.
 void join(World *w, Local<v8::Object> o, uint64_t root) {
-  nt_v8_rt *rt = w->rt;
-  v8::Isolate *iso = rt->iso;
+  v8::Isolate *iso = w->rt->iso;
   Local<v8::Context> cx = w->context.Get(iso);
   Local<v8::Data> old = o->GetInternalField(kTree);
   Tree *&t = w->trees[root];
   if (!t) {
     t = new Tree{v8::Global<v8::Set>(iso, v8::Set::New(iso)), w, root, 0};
     t->members.SetWeak(t, tree_died, v8::WeakCallbackType::kParameter);
-    hold(rt->tree_holders, root);
+    hold(w->group->tree_holders, root);
   }
   Local<v8::Set> set = t->members.Get(iso);
   if (old->IsValue() && old.As<Value>()->IsSet()) {
@@ -170,8 +177,8 @@ void join(World *w, Local<v8::Object> o, uint64_t root) {
       // reported as a dead one.
       for (auto i = w->trees.begin(); i != w->trees.end(); ++i) {
         if (i->second == t || i->second->members != from) continue;
-        Holders &h = rt->tree_holders[i->first];
-        if (!--h.worlds && !h.queued) rt->tree_holders.erase(i->first);
+        Holders &h = w->group->tree_holders[i->first];
+        if (!--h.worlds && !h.queued) w->group->tree_holders.erase(i->first);
         delete i->second;
         w->trees.erase(i);
         break;
@@ -188,7 +195,7 @@ void forget(Wrapper *w) {
   } else {
     uint64_t key = key_of(nt_v8_object{w->extra, w->id});
     world->objects.erase(key);
-    let_go(world->rt->object_holders, world->rt->dead_objects, key);
+    let_go(world->group->object_holders, world->group->dead_objects, key);
   }
 }
 void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
@@ -232,7 +239,7 @@ Local<v8::Object> wrap(World *w, nt_v8_object x) {
   Local<v8::Object> o = new_object(w, x.iface);
   if (o.IsEmpty()) return o;
   w->objects[key] = bind(w, o, x.iface, false, x.id, x.iface);
-  hold(w->rt->object_holders, key);
+  hold(w->group->object_holders, key);
   return o;
 }
 
@@ -384,11 +391,12 @@ struct Borrowed {
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   Frame f{m, w, rv, fresh, iface, false, rt->frame};
-  nt_v8_call call{rt, rt->user, w->id, op, {}};
+  nt_v8_call call{rt, rt->user, w->group->id, w->id, op, 0, {}};
   if (describe(rt->iso, self, call.self)) call.self.handle = lend(rt, self);
   rt->frame = &f;
   rt->host(&call, args, argc, text.data(), text.size());
   rt->frame = f.outer;
+  for (nt_v8_val v : f.read) drop(rt, v);
   return f.answered;
 }
 
@@ -579,14 +587,13 @@ void uncaught_error(Local<v8::Message> m, Local<Value> thrown) {
   Report r;
   r.world = w->id;
   describe_failure(rt, cx, thrown, m, r.failure);
-  rt->reports.push_back(std::move(r));
+  w->group->reports.push_back(std::move(r));
 }
 void rejected(v8::PromiseRejectMessage m) {
   v8::PromiseRejectEvent e = m.GetEvent();
   if (e != v8::kPromiseRejectWithNoHandler && e != v8::kPromiseHandlerAddedAfterReject) return;
   v8::Isolate *iso = v8::Isolate::GetCurrent();
   v8::HandleScope hs(iso);
-  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   Local<v8::Promise> p = m.GetPromise();
   Local<v8::Context> cx;
   if (!p->GetCreationContext(iso).ToLocal(&cx)) return;
@@ -597,8 +604,9 @@ void rejected(v8::PromiseRejectMessage m) {
   r.promise.Reset(iso, p);
   if (e == v8::kPromiseHandlerAddedAfterReject) {
     // Still in the queue: it never went unhandled.
-    for (auto i = rt->reports.rbegin(); i != rt->reports.rend(); ++i)
-      if (i->kind == 1 && i->promise == p) { rt->reports.erase(std::next(i).base()); return; }
+    std::deque<Report> &all = w->group->reports;
+    for (auto i = all.rbegin(); i != all.rend(); ++i)
+      if (i->kind == 1 && i->promise == p) { all.erase(std::next(i).base()); return; }
     r.kind = 2;
     r.failure.value.Reset(iso, p->Result());
   } else {
@@ -606,7 +614,7 @@ void rejected(v8::PromiseRejectMessage m) {
     Local<Value> reason = m.GetValue();
     r.failure.value.Reset(iso, reason.IsEmpty() ? Local<Value>(v8::Undefined(iso)) : reason);
   }
-  rt->reports.push_back(std::move(r));
+  w->group->reports.push_back(std::move(r));
 }
 
 // ---- modules
@@ -632,11 +640,10 @@ void import_meta(Local<v8::Context> cx, Local<v8::Module> module, Local<v8::Obje
 }
 v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data>, Local<Value> referrer, Local<v8::String> specifier, Local<v8::FixedArray>) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
-  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   Local<v8::Promise::Resolver> d;
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return {};
   if (World *w = world_of(cx))
-    rt->imports.push_back({w->id, utf8(iso, specifier), referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "", v8::Global<v8::Promise::Resolver>(iso, d)});
+    w->group->imports.push_back({w->id, utf8(iso, specifier), referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "", v8::Global<v8::Promise::Resolver>(iso, d)});
   else
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The page of this script is gone")));
   return d->GetPromise();
@@ -673,15 +680,43 @@ Local<Value> dom_error(nt_v8_rt *rt, World *w, const char *name, const std::stri
   if (!dom_exception(w).ToLocal(&make_one) || !make_one->NewInstance(w->context.Get(iso), 2, args).ToLocal(&e)) return {};
   return e;
 }
-// Wrappers have internal fields, so V8 asks the delegate to write them, which refuses by default.
-struct CloneErrors final : v8::ValueSerializer::Delegate {
+void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
+  Local<Value> e = dom_error(rt, w, "DataCloneError", what);
+  // When there is none, for example without stack left, that exception is already pending.
+  if (!e.IsEmpty()) rt->iso->ThrowException(e);
+}
+// Both halves of a clone happen in one isolate, so shared memory and compiled WebAssembly are
+// passed on by their place in a list. V8 lends them only for the call.
+template <class T>
+uint32_t place_of(v8::Isolate *iso, std::vector<v8::Global<T>> &all, Local<T> one) {
+  auto i = std::find(all.begin(), all.end(), one);
+  if (i == all.end()) i = all.insert(i, v8::Global<T>(iso, one));
+  return uint32_t(i - all.begin());
+}
+struct Shared {
+  std::vector<v8::Global<v8::SharedArrayBuffer>> memory;
+  std::vector<v8::Global<v8::WasmModuleObject>> modules;
+};
+struct CloneWriter final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
-  CloneErrors(nt_v8_rt *r, World *in) : rt(r), w(in) {}
-  void ThrowDataCloneError(Local<v8::String> message) override {
-    Local<Value> e = dom_error(rt, w, "DataCloneError", utf8(rt->iso, message));
-    if (!e.IsEmpty()) rt->iso->ThrowException(e);
+  Shared &shared;
+  CloneWriter(nt_v8_rt *r, World *in, Shared &s) : rt(r), w(in), shared(s) {}
+  void ThrowDataCloneError(Local<v8::String> message) override { throw_uncloneable(rt, w, utf8(rt->iso, message)); }
+  // Wrappers have internal fields, so V8 asks here for them.
+  v8::Maybe<bool> WriteHostObject(v8::Isolate *, Local<v8::Object> o) override {
+    uint32_t k = is_wrapper(o) ? field(o, kClass) >> 1 : 0;
+    throw_uncloneable(rt, w, (k ? rt->interfaces[k - 1].name : "Object") + " object could not be cloned.");
+    return v8::Nothing<bool>();
   }
+  v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *, Local<v8::SharedArrayBuffer> b) override { return v8::Just(place_of(rt->iso, shared.memory, b)); }
+  v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate *, Local<v8::WasmModuleObject> m) override { return v8::Just(place_of(rt->iso, shared.modules, m)); }
+};
+struct CloneReader final : v8::ValueDeserializer::Delegate {
+  Shared &shared;
+  explicit CloneReader(Shared &s) : shared(s) {}
+  v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate *iso, uint32_t i) override { return shared.memory[i].Get(iso); }
+  v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override { return shared.modules[i].Get(iso); }
 };
 // The memory of a buffer or a view of one. Bytes of a detached buffer are none.
 bool memory_of(Local<Value> v, uint8_t **at, size_t *len) {
@@ -804,6 +839,10 @@ void nt_die(const char *text) {
 World *nt_world(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) nt_die("the world is not open");
   return rt->worlds[id].get();
+}
+Group *group_at(nt_v8_rt *rt, uint32_t id) {
+  auto g = rt->groups.find(id);
+  return g == rt->groups.end() ? nullptr : g->second.get();
 }
 
 // What every operation that can throw starts with.
@@ -976,7 +1015,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
-uint32_t nt_v8_world_open(nt_v8_rt *rt, const uint8_t *name, size_t len) {
+uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, size_t len) {
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
   Local<v8::Context> cx = v8::Context::New(iso, nullptr, global_template(rt));
@@ -984,8 +1023,15 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const uint8_t *name, size_t len) {
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
+  std::unique_ptr<Group> &g = rt->groups[group];
+  if (!g) {
+    g = std::make_unique<Group>();
+    g->id = group;
+  }
   w->rt = rt;
+  w->group = g.get();
   w->id = id;
+  w->main = !g->open++;
   w->name.assign(reinterpret_cast<const char *>(name), len);
   w->context.Reset(iso, cx);
   cx->SetAlignedPointerInEmbedderData(kWorldSlot, w, kTag);
@@ -1001,6 +1047,25 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const uint8_t *name, size_t len) {
   nt_inspector_world(rt, w, true);
   return id;
 }
+// Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
+// drops one later does no harm.
+static void drop_values(nt_v8_rt *rt, World *w) {
+  Local<v8::Context> own = w->context.Get(rt->iso);
+  for (uint32_t i = 0; i < rt->slots.size(); i++) {
+    if (!rt->slots[i].live) continue;
+    v8::HandleScope hs(rt->iso);
+    Local<v8::Data> d = rt->slots[i].value.Get(rt->iso);
+    Local<v8::Context> cx;
+    bool dead = d.IsEmpty();
+    if (!dead && d->IsModule()) {
+      Module *m = module_info(rt, d.As<v8::Module>());
+      dead = m && m->world == w->id;
+    } else if (!dead && d->IsValue() && d.As<Value>()->IsObject()) {
+      dead = d.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx) && cx == own;
+    }
+    if (dead) free_slot(rt, i);
+  }
+}
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
   Enter e(rt);
@@ -1008,6 +1073,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
+  drop_values(rt, w);
   // Scripts of another world may still hold functions of this one. They then find no host.
   w->context.Get(rt->iso)->SetAlignedPointerInEmbedderData(kWorldSlot, nullptr, kTag);
   for (Wrapper *&n : w->nodes) { delete n; n = nullptr; }
@@ -1017,11 +1083,12 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
     delete o;
   }
   for (auto &[root, t] : w->trees) {
-    let_go(rt->tree_holders, rt->dead_trees, root);
+    let_go(w->group->tree_holders, w->group->dead_trees, root);
     delete t;
   }
   std::erase_if(rt->modules, [&](const auto &m) { return m.second.world == id; });
-  std::erase_if(rt->imports, [&](const auto &m) { return m.world == id; });
+  std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
+  if (!--w->group->open) rt->groups.erase(w->group->id);
   rt->worlds[id].reset();
 }
 
@@ -1058,11 +1125,12 @@ void nt_v8_enqueue(nt_v8_rt *rt, uint32_t world, nt_v8_val function) {
   Local<Value> f = value(rt, function);
   if (f->IsFunction()) rt->iso->EnqueueMicrotask(f.As<v8::Function>());
 }
-int32_t nt_v8_take_uncaught(nt_v8_rt *rt, nt_v8_uncaught *o) {
-  if (rt->reports.empty()) return 0;
+int32_t nt_v8_take_uncaught(nt_v8_rt *rt, uint32_t group, nt_v8_uncaught *o) {
+  Group *g = group_at(rt, group);
+  if (!g || g->reports.empty()) return 0;
   Enter e(rt);
-  rt->taken = std::move(rt->reports.front());
-  rt->reports.pop_front();
+  rt->taken = std::move(g->reports.front());
+  g->reports.pop_front();
   Report &r = rt->taken;
   if (r.kind && r.world < rt->worlds.size() && rt->worlds[r.world]) {
     Local<v8::Context> cx = rt->worlds[r.world]->context.Get(rt->iso);
@@ -1102,6 +1170,7 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   if (!target->Get(cx, nt_str(iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked()).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
   if (describe(iso, v, *o)) {
     o->handle = make(rt, v);
+    if (rt->frame) rt->frame->read.push_back(o->handle);
   } else if (o->kind == NT_V8_TEXT) {
     rt->lent = utf8(iso, v.As<v8::String>());
     o->len = uint32_t(rt->lent.size());
@@ -1160,11 +1229,12 @@ nt_v8_val nt_v8_module_evaluate(nt_v8_rt *rt, uint32_t world, nt_v8_val v) {
   return make(rt, r);
 }
 
-int32_t nt_v8_take_import(nt_v8_rt *rt, nt_v8_import *o) {
-  if (rt->imports.empty()) return 0;
+int32_t nt_v8_take_import(nt_v8_rt *rt, uint32_t group, nt_v8_import *o) {
+  Group *g = group_at(rt, group);
+  if (!g || g->imports.empty()) return 0;
   Enter e(rt);
-  rt->import = std::move(rt->imports.front());
-  rt->imports.pop_front();
+  rt->import = std::move(g->imports.front());
+  g->imports.pop_front();
   Import &i = rt->import;
   *o = {i.world, 0, make(rt, i.promise.Get(rt->iso)), {i.specifier.data(), i.specifier.size()}, {i.referrer.data(), i.referrer.size()}};
   i.promise.Reset();
@@ -1206,16 +1276,48 @@ void nt_v8_fail_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val error) {
 
 // ---- data
 
-nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v) {
+nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_val *transfer, size_t count) {
   NT_TRY(rt, world);
-  CloneErrors errors(rt, w);
-  v8::ValueSerializer out(iso, &errors);
+  Shared shared;
+  CloneWriter writer(rt, w, shared);
+  CloneReader reader(shared);
+  v8::ValueSerializer out(iso, &writer);
+  std::vector<Local<v8::ArrayBuffer>> moved;
+  for (size_t i = 0; i < count; i++) {
+    Local<Value> from = value(rt, transfer[i]);
+    std::string at = std::to_string(i);
+    std::string problem;
+    if (!from->IsArrayBuffer()) problem = "Value at index " + at + " does not have a transferable type.";
+    else if (std::find(moved.begin(), moved.end(), from) != moved.end()) problem = "ArrayBuffer at index " + at + " is a duplicate of an earlier ArrayBuffer.";
+    else if (from.As<v8::ArrayBuffer>()->WasDetached()) problem = "ArrayBuffer at index " + at + " is already detached.";
+    else if (!from.As<v8::ArrayBuffer>()->IsDetachable()) problem = "ArrayBuffer at index " + at + " is not detachable and could not be transferred.";
+    if (!problem.empty()) {
+      throw_uncloneable(rt, w, problem);
+      return caught(rt, cx, tc);
+    }
+    moved.push_back(from.As<v8::ArrayBuffer>());
+    out.TransferArrayBuffer(uint32_t(i), moved.back());
+  }
   out.WriteHeader();
   if (!out.WriteValue(cx, value(rt, v)).FromMaybe(false)) return caught(rt, cx, tc);
   auto [bytes, len] = out.Release();
-  v8::ValueDeserializer in(iso, bytes, len);
+  v8::ValueDeserializer in(iso, bytes, len, &reader);
   Local<Value> r;
-  bool ok = in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
+  bool ok = true;
+  // The memory is copied: handing it over needs a std type of the archive's own C++ library.
+  for (size_t i = 0; ok && i < moved.size(); i++) {
+    size_t n = moved[i]->ByteLength();
+    Local<v8::ArrayBuffer> to;
+    if (v8::ArrayBuffer::MaybeNew(iso, n).ToLocal(&to)) {
+      if (n) memcpy(to->Data(), moved[i]->Data(), n);
+      in.TransferArrayBuffer(uint32_t(i), to);
+      ok = !moved[i]->Detach(Local<Value>()).IsNothing();
+    } else {
+      throw_uncloneable(rt, w, "There is no memory for an ArrayBuffer.");
+      ok = false;
+    }
+  }
+  ok = ok && in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
   free(bytes);
   return ok ? make(rt, r) : caught(rt, cx, tc);
 }
@@ -1278,9 +1380,11 @@ nt_v8_val nt_v8_wrap_object(nt_v8_rt *rt, uint32_t world, nt_v8_object object) {
   return o.IsEmpty() ? nt_v8_undefined(rt) : make(rt, o);
 }
 void nt_v8_regroup(nt_v8_rt *rt, const nt_v8_node *nodes, size_t len, nt_v8_node root) {
+  if (!rt->frame) nt_die("nodes were regrouped outside of a host call");
   Enter e(rt);
+  Group *g = rt->frame->world->group;
   for (auto &w : rt->worlds) {
-    if (!w) continue;
+    if (!w || w->group != g) continue;
     v8::Context::Scope cs(w->context.Get(rt->iso));
     for (size_t i = 0; i < len; i++) {
       Wrapper *n = nodes[i].id < w->nodes.size() ? w->nodes[nodes[i].id] : nullptr;
@@ -1288,11 +1392,13 @@ void nt_v8_regroup(nt_v8_rt *rt, const nt_v8_node *nodes, size_t len, nt_v8_node
     }
   }
 }
-size_t nt_v8_take_dead_trees(nt_v8_rt *rt, nt_v8_node *o, size_t cap) {
-  return take_dead(rt->tree_holders, rt->dead_trees, cap, [&](size_t i, uint64_t k) { o[i] = {uint32_t(k), uint32_t(k >> 32)}; });
+size_t nt_v8_take_dead_trees(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t cap) {
+  Group *g = group_at(rt, group);
+  return !g ? 0 : take_dead(g->tree_holders, g->dead_trees, cap, [&](size_t i, uint64_t k) { o[i] = {uint32_t(k), uint32_t(k >> 32)}; });
 }
-size_t nt_v8_take_dead_objects(nt_v8_rt *rt, nt_v8_object *o, size_t cap) {
-  return take_dead(rt->object_holders, rt->dead_objects, cap, [&](size_t i, uint64_t k) { o[i] = {uint32_t(k >> 32), uint32_t(k)}; });
+size_t nt_v8_take_dead_objects(nt_v8_rt *rt, uint32_t group, nt_v8_object *o, size_t cap) {
+  Group *g = group_at(rt, group);
+  return !g ? 0 : take_dead(g->object_holders, g->dead_objects, cap, [&](size_t i, uint64_t k) { o[i] = {uint32_t(k >> 32), uint32_t(k)}; });
 }
 
 nt_v8_val nt_v8_keep(nt_v8_rt *rt, nt_v8_val v) {
@@ -1330,7 +1436,7 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   s.root = false;
   (void)held->Set(cx, v8::Integer::NewFromUnsigned(iso, uint32_t(r) - 1), kept);
   s.owner.Reset(iso, held);
-  s.owner.SetWeak();
+  s.owner.SetWeak(&s, owner_died, v8::WeakCallbackType::kParameter);
   s.value.SetWeak();
   return r;
 }

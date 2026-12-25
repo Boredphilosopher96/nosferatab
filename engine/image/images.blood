@@ -1,0 +1,170 @@
+/// The images that one page uses. Only their headers are read here. The file goes to the raster
+/// layer before the first drawing and is then gone from here, and pixels exist only there, while they
+/// are being drawn or fit the raster's limit.
+namespace nt.image
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// A row to use again.
+    Free
+    Loading
+    Ready
+    /// Missing or damaged.
+    Broken
+    /// Whole, as far as can be told, but of a format that has no decoder yet.
+    Unsupported
+}
+
+pub struct Image {
+    pub state: State
+    /// Meaningful once `Ready`.
+    pub info: Info
+    /// The file until the raster layer has it.
+    priv bytes: Vec<u8>
+    priv is_sent: bool
+    priv key: u64
+    /// Elements that get an event when the file arrives.
+    priv waiting: Vec<nt.base.NodeRef>
+}
+
+/// Which image an element shows, and how many of its pixels make a CSS px.
+@derive(Copy, Eq, Show)
+pub struct Shown { pub row: u32, pub density: f32 }
+
+pub struct Images {
+    /// Row 0 stays empty, so that 0 can mean none.
+    priv rows: Vec<Image>
+    /// Row by the keyed hash of its URL. URLs with the image inside can have megabytes, and nobody
+    /// who lacks the key can make two that collide.
+    priv by_url: std.SecureMap<u64, u32>
+    priv by_node: std.SecureMap<u64, Shown>
+    priv free: Vec<u32>
+    /// Images that the raster layer has and the page no longer needs.
+    priv dropped: Vec<nt.base.ImageId>
+    /// Upper half of every image id, to tell apart pages that share a raster. The host sets it before
+    /// the page loads anything.
+    pub page: u16
+}
+
+/// More images than this in one page are treated as broken. Ids have 16 bits for the row.
+pub const MAX_IMAGES: u64 = 65_535
+
+priv fn no_info() -> Info { Info { format: .Png, width: 0, height: 0, orientation: 1, shown_width: 0, shown_height: 0 } }
+priv fn free_row() -> Image { Image { state: .Free, info: no_info(), bytes: [], is_sent: false, key: 0, waiting: [] } }
+
+pub fn Images.new(key: std.crypto.SipKey) -> Images {
+    Images { rows: [free_row()], by_url: std.SecureMap.with_key(key), by_node: std.SecureMap.with_key(key), free: [], dropped: [], page: 0 }
+}
+
+priv fn node_key(n: nt.base.NodeRef) -> u64 { n.generation.to_u64() << 32 | n.node.raw.to_u64() }
+
+pub fn Images.get(s: Images, row: u32) -> view Image { s.rows[row.to_u64()] }
+pub fn Images.count(s: Images) -> u64 { s.rows.len() - 1 - s.free.len() }
+pub fn Images.id(s: Images, row: u32) -> nt.base.ImageId { nt.base.ImageId { raw: s.page.to_u32() << 16 | row } }
+
+/// The row for a URL given by its hash.
+pub fn Images.find(s: Images, key: u64) -> Option<u32> {
+    let got: Result<u32, std.NotFound> = try s.by_url.get(key)
+    match got { .Ok(row) => .Some(row), .Err(_) => .None }
+}
+
+/// A new row in state `Loading`, or `None` when there are too many.
+pub fn Images.add(mut s: Images, key: u64) -> Option<u32> {
+    let fresh = Image { state: .Loading, key, ..free_row() }
+    let row = s.free.pop() ?? 0
+    if row != 0 { s.rows[row.to_u64()] = move fresh } else {
+        if s.rows.len() > MAX_IMAGES { return .None }
+        row = s.rows.len().to_u32()
+        s.rows.push(move fresh)
+    }
+    s.by_url.insert(key, row)
+    .Some(row)
+}
+
+/// Asks that `node` be in the answer of [[Images.arrived]].
+pub fn Images.wait(mut s: Images, row: u32, node: nt.base.NodeRef) {
+    let waiting = s.rows[row.to_u64()].waiting.view_of_mut()
+    for n in waiting {
+        if n == node { return }
+    }
+    s.rows[row.to_u64()].waiting.push(node)
+}
+
+/// Takes in a file, or its absence, and answers who waited for it.
+pub fn Images.arrived(mut s: Images, row: u32, move bytes: Vec<u8>, is_svg: bool, ok: bool) -> Vec<nt.base.NodeRef> {
+    let state = State.Broken
+    let info = no_info()
+    if ok {
+        let format = sniff(bytes, is_svg)
+        if format is .Some(.Avif) || format is .Some(.Svg) { state = .Unsupported }
+        else if probe(bytes) is .Some(i) {
+            info = i
+            state = .Ready
+        }
+    }
+    let i = row.to_u64()
+    s.rows[i].state = state
+    s.rows[i].info = info
+    if state == .Ready { s.rows[i].bytes = move bytes }
+    std.mem.take(mut s.rows[i].waiting)
+}
+
+pub fn Images.show(mut s: Images, node: nt.base.NodeRef, what: Shown) { s.by_node.insert(node_key(node), what) }
+pub fn Images.hide(mut s: Images, node: nt.base.NodeRef) { let _ = s.by_node.remove(node_key(node)) }
+pub fn Images.shown(s: Images, node: nt.base.NodeRef) -> Option<Shown> {
+    let got: Result<Shown, std.NotFound> = try s.by_node.get(node_key(node))
+    match got { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+/// Natural size of an element's image in CSS px, or `None` while there is no usable image.
+pub fn Images.natural(s: Images, node: nt.base.NodeRef) -> Option<(f64, f64)> {
+    let .Some(v) = s.shown(node) else { return .None }
+    let image = s.rows[v.row.to_u64()]
+    if image.state != .Ready { return .None }
+    let (w, h) = image.info.natural()
+    // Infinite where `sizes` is 0. A candidate of `0x` changes nothing.
+    if v.density <= 0.0 { return .Some((w.to_f64(), h.to_f64())) }
+    .Some(((w.to_f32() / v.density).to_f64(), (h.to_f32() / v.density).to_f64()))
+}
+
+/// Forgets elements that `is_alive` refuses and images that no element shows, no element waits for and
+/// `is_used` refuses.
+pub fn Images.sweep(mut s: Images, is_alive: |nt.base.NodeRef| -> bool, is_used: |u32| -> bool) {
+    s.by_node.retain({ k, _v => is_alive(nt.base.NodeRef { node: nt.base.NodeId { raw: (k & 0xffff_ffff).to_u32() }, generation: (k >> 32).to_u32() }) })
+    let used: Vec<bool> = Vec.filled(s.rows.len(), false)
+    s.by_node.retain() { _k, v =>
+        used[v.row.to_u64()] = true
+        true
+    }
+    for i in 1..s.rows.len() {
+        let state = s.rows[i].state
+        if used[i] || state == .Free || state == .Loading || is_used(i.to_u32()) { continue }
+        if s.rows[i].is_sent { s.dropped.push(s.id(i.to_u32())) }
+        let _ = s.by_url.remove(s.rows[i].key)
+        s.rows[i] = free_row()
+        s.free.push(i.to_u32())
+    }
+}
+
+/// Everything the raster layer must forget, before it gets anything new: rows are used again.
+pub fn Images.take_dropped(mut s: Images) -> Vec<nt.base.ImageId> { std.mem.take(mut s.dropped) }
+
+/// The files that the raster layer doesn't have yet. They are its own from here on.
+pub fn Images.take_unsent(mut s: Images) -> Vec<(nt.base.ImageId, Vec<u8>)> {
+    let out: Vec<(nt.base.ImageId, Vec<u8>)> = []
+    for i in 1..s.rows.len() {
+        if s.rows[i].state != .Ready || s.rows[i].is_sent { continue }
+        s.rows[i].is_sent = true
+        out.push((s.id(i.to_u32()), std.mem.take(mut s.rows[i].bytes)))
+    }
+    out
+}
+
+/// Every image that the raster layer has, for when the page goes away.
+pub fn Images.sent(s: Images) -> Vec<nt.base.ImageId> {
+    let out: Vec<nt.base.ImageId> = []
+    for i in 1..s.rows.len() {
+        if s.rows[i].is_sent { out.push(s.id(i.to_u32())) }
+    }
+    out
+}

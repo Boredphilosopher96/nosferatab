@@ -212,7 +212,10 @@ with disjoint strips, whose `y` and height are multiples of 16.
   costs nothing and a video under virtual time plays at the right speed.
 - Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
   never waits for it.
-- Screencasts and contact sheets are drawn at their own scale from the display list.
+- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- A contact sheet is made from the video's own frames while recording, by averaging only the strips that
+  changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
+  from the display list.
 
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
@@ -228,6 +231,7 @@ list dependencies.
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
+| 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
 | 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
@@ -301,6 +305,13 @@ the finished size of its containing block. So layout of the flow only leaves a p
 static position (`Work.put_positioned`), and one walk afterwards sizes and places each box
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
 children. `Fragment.order` keeps the document order that painting needs.
+
+**Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
+(`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
+testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
+its content stays at its place in the document and the window moves over it, because a full page
+picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
+boxes are placed again after each scroll.
 
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their

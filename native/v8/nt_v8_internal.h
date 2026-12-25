@@ -19,6 +19,7 @@ using v8::Local;
 using v8::Value;
 
 struct World;
+struct Group;
 struct Inspector;
 
 struct Wrapper {
@@ -60,14 +61,16 @@ struct Interface {
 struct Slot {
   v8::Global<v8::Data> value;
   v8::Global<v8::Map> owner;  // weak; what holds a value of keep_on
-  uint32_t uses = 1;
+  uint32_t uses = 1, index = 0;
   bool live = false, root = true;
 };
 struct Temp { uint32_t serial; const void *where; };
 
 struct World {
   nt_v8_rt *rt;
+  Group *group;
   uint32_t id;
+  bool main;  // the first of its group
   std::string name;
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
@@ -82,6 +85,21 @@ struct Failure {
   uint32_t line = 0, column = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+// A call of import() that waits for its module.
+struct Import {
+  uint32_t world;
+  std::string specifier, referrer;
+  v8::Global<v8::Promise::Resolver> promise;
+};
+
+// The worlds of one page. Node and object ids mean something only within one.
+struct Group {
+  uint32_t id, open = 0;
+  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
+  std::vector<uint64_t> dead_objects, dead_trees;
+  std::deque<Report> reports;
+  std::deque<Import> imports;
+};
 struct Frame {
   const Method *method;  // or NULL for a plain function
   World *world;
@@ -90,19 +108,13 @@ struct Frame {
   uint32_t fresh_iface = 0;
   bool answered = false;
   Frame *outer = nullptr;
+  std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
 };
 struct Module {
   v8::Global<v8::Module> handle;
   uint32_t world;
   std::string url;                          // for import.meta
   std::vector<v8::Global<v8::Module>> to;  // until it is linked
-};
-
-// A call of import() that waits for its module.
-struct Import {
-  uint32_t world;
-  std::string specifier, referrer;
-  v8::Global<v8::Promise::Resolver> promise;
 };
 
 struct nt_v8_rt {
@@ -119,13 +131,10 @@ struct nt_v8_rt {
   std::vector<Temp> temps;
   uint32_t serial = 0;
   Frame *frame = nullptr;
-  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
-  std::vector<uint64_t> dead_objects, dead_trees;
+  std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
-  std::deque<Import> imports;
   Import import;  // the one taken last, for its texts
   Failure failure;
-  std::deque<Report> reports;
   Report taken;
   std::string lent;
   Inspector *inspector = nullptr;
