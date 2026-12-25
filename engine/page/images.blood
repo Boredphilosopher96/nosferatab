@@ -78,7 +78,7 @@ priv fn choose_images(mut p: Page) -> bool {
         if p.doc.resolve(m.node) is .Some(node) && !is_in_template(p.doc, node) { choose_image(mut p, node, m, media) }
     }
     if p.images.count() >= p.sweep_at {
-        sweep(mut p.images, p.doc)
+        sweep(mut p.images, p.doc, p.styles)
         p.sweep_at = std.num.max(SWEEP_AT, p.images.count() * 2)
     }
     true
@@ -96,7 +96,73 @@ priv fn is_in_template(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
     false
 }
 
-priv fn sweep(mut images: nt.image.Images, doc: nt.dom.Doc) { images.sweep({ n => doc.resolve(n).is_some() }, { _row => false }) }
+priv fn sweep(mut images: nt.image.Images, doc: nt.dom.Doc, styles: nt.style.Styles) {
+    let used: Vec<bool> = []
+    for i in 1..styles.rare_count() {
+        let .Some(v) = styles.rare_row(i).get(nt.css.prop.BACKGROUND_IMAGE) else { continue }
+        for k in 0..layer_count(v) {
+            let .Some(address) = address_in(v, k) else { continue }
+            let .Some(row) = images.find(images.key_of(address)) else { continue }
+            while used.len() <= row.to_u64() { used.push(false) }
+            used[row.to_u64()] = true
+        }
+    }
+    images.sweep({ n => doc.resolve(n).is_some() }, { row => row.to_u64() < used.len() && used[row.to_u64()] })
+}
+
+priv fn layer_count(v: nt.css.Value) -> u64 { if v is .List { items, .. } { items.len() } else { 1 } }
+
+/// The URL of layer `i`, if it is one that loads something.
+priv fn address_in(v: nt.css.Value, i: u64) -> Option<view str> {
+    if v is .List { items, .. } { return if items[i] is .Url(a) && !a.is_empty() && !a.starts_with("#") { .Some(a) } else { .None } }
+    if v is .Url(a) && !a.is_empty() && !a.starts_with("#") { .Some(a) } else { .None }
+}
+
+/// Asks for the images that elements and styles turned out to need, and answers whether there were any.
+/// The `load` event waits for those, so call this before it.
+pub fn Page.find_images(mut p: Page) -> bool needs { nt.text.Shaper } {
+    let chose = choose_images(mut p)
+    // Before the document is whole, styles would only be computed twice.
+    if p.ready == .Loading || p.sheets_pending() { return chose }
+    p.settle()
+    if p.stale == .Style { restyle(mut p) }
+    find_backgrounds(mut p) || chose
+}
+
+/// Asks for the background images of styles that are new since the last call. Answers whether there
+/// were any.
+priv fn find_backgrounds(mut p: Page) -> bool {
+    let count = p.styles.rare_count()
+    // The style tables were made again.
+    if count < p.seen_rare { p.seen_rare = 1 }
+    let wanted: Vec<str> = []
+    for i in p.seen_rare..count {
+        let .Some(v) = p.styles.rare_row(i).get(nt.css.prop.BACKGROUND_IMAGE) else { continue }
+        for k in 0..layer_count(v) {
+            if address_in(v, k) is .Some(a) { wanted.push(a.to_owned()) }
+        }
+    }
+    p.seen_rare = std.num.max(count, 1)
+    let asked = false
+    for address in wanted {
+        let key = p.images.key_of(address)
+        if p.images.find(key).is_some() { continue }
+        if ask_image(mut p, key, address, nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }) == 0 { break }
+        asked = true
+    }
+    asked
+}
+
+/// Starts loading an image that is not here. Answers its row, or 0 when there are too many.
+priv fn ask_image(mut p: Page, key: u64, url: view str, node: nt.base.NodeRef) -> u32 {
+    let row = p.images.add(key) ?? 0
+    if row == 0 {
+        p.ledger.note(.Media, .Visual, "image.too-many", node.node)
+        return 0
+    }
+    let _id = ask(mut p, url, .Image, node, .Image { row })
+    row
+}
 
 priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css.Media) {
     let had = p.images.shown(m.node)
@@ -116,7 +182,7 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
     }
     // A URL that doesn't parse fails like a file that isn't there.
     let full = nt.net.Url.parse(c.url, .Some(p.base_url.clone())) ?? missing_url()
-    let key = url_key(p, full)
+    let key = p.images.key_of(full.href())
     let row = p.images.find(key) ?? 0
     if had is .Some(h) && row != 0 && h.row == row && !m.anew {
         if h.density != c.density {
@@ -126,16 +192,12 @@ priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css
         return
     }
     if row == 0 {
-        let .Some(fresh) = p.images.add(key) else {
-            p.ledger.note(.Media, .Visual, "image.too-many", node)
+        row = ask_image(mut p, key, c.url, m.node)
+        if row == 0 {
             no_image(mut p, m.node)
             tell(mut p, m.node, false)
             return
         }
-        row = fresh
-        let id = nt.net.RequestId { raw: p.next_request }
-        p.next_request += 1
-        p.pending.push(Pending { id, node: m.node, url: move full, purpose: .Image, goal: .Image { row } })
     }
     p.images.show(m.node, nt.image.Shown { row, density: c.density })
     p.invalidate(.Layout)
@@ -152,12 +214,6 @@ priv fn no_image(mut p: Page, node: nt.base.NodeRef) {
 priv fn tell(mut p: Page, node: nt.base.NodeRef, ok: bool) {
     let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
     p.later.push(.Dispatch { target: node, name, bubbles: false, cancelable: false })
-}
-
-priv fn url_key(p: Page, u: nt.net.Url) -> u64 {
-    // The fragment doesn't matter, except inside SVG images.
-    let href = u.href()
-    p.image_key.hash24(std.bytes.of_str(href[0..href.len() - u.fragment.len()]))
 }
 
 /// HTMLImageElement::SelectSourceURL.
@@ -193,7 +249,7 @@ priv fn candidate_of_source(p: Page, node: nt.base.NodeId, media: nt.css.Media) 
 priv fn pick(p: Page, src: Option<view str>, srcset: view str, sizes: view str, media: nt.css.Media) -> Option<nt.image.Candidate> {
     nt.image.choose(src, srcset, source_size(sizes, media), media.dppx.to_f32()) { url =>
         let .Some(full) = nt.net.Url.parse(url, .Some(p.base_url.clone())) else { return false }
-        match p.images.find(url_key(p, full)) { .Some(row) => p.images.get(row).state != .Loading, .None => false }
+        match p.images.find(p.images.key_of(full.href())) { .Some(row) => p.images.get(row).state != .Loading, .None => false }
     }
 }
 
@@ -210,15 +266,30 @@ priv fn is_image_type(kind: view str) -> bool {
 }
 
 /// The file of an image is here, or can't be had.
-priv fn image_arrived(mut p: Page, row: u32, move file: nt.net.Local, ok: bool, node: nt.base.NodeId) {
-    let waiting = p.images.arrived(row, move file.bytes, file.mime == "image/svg+xml", ok)
+priv fn image_arrived(mut p: Page, row: u32, move bytes: Vec<u8>, mime: view str, ok: bool, node: nt.base.NodeId) {
+    let waiting = p.images.arrived(row, move bytes, mime == "image/svg+xml", ok)
     let state = p.images.get(row).state
     if state == .Unsupported { p.ledger.note(.Media, .Visual, "image.format", node) }
     // Chromium shows the `alt` text and an icon.
     if state == .Broken && !waiting.is_empty() { p.ledger.note(.Layout, .Visual, "layout.image-fallback", node) }
-    p.invalidate(.Layout)
+    // A background changes no sizes.
+    p.invalidate(if waiting.is_empty() { .Paint } else { .Layout })
     for n in waiting {
         // One that shows something else by now waits for that.
         if p.images.shown(n) is .Some(s) && s.row == row { tell(mut p, n, state != .Broken) }
     }
 }
+
+/// Gives the raster layer the image files that it lacks and takes back what the page no longer shows.
+/// Call it before every drawing.
+pub fn Page.send_images(mut p: Page) needs { nt.paint.Raster } {
+    // Ids are used again, so what is gone goes first.
+    for id in p.images.take_dropped() { nt.paint.Raster.drop_image(id) }
+    for f in p.images.take_unsent() {
+        // The header was sound, so a refusal means damage further on. Chromium draws nothing then either.
+        let _ = nt.paint.Raster.put_image(f.id, f.bytes, f.orientation)
+    }
+}
+
+/// Tells the raster layer that the page is gone, and its images with it.
+pub fn Page.close_images(p: Page) needs { nt.paint.Raster } { nt.paint.Raster.close_page(p.images.page) }
