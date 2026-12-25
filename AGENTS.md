@@ -9,7 +9,7 @@ in [docs/work-packages.md](docs/work-packages.md).
 |---|---|
 | `engine/*` | The browser engine, one Blood package per directory, all pure Blood |
 | `agent/*` | How agents drive it: commands, CDP, MCP, capture |
-| `native/*` | The only place for C, C++, Objective-C and assembly, with their Blood bindings |
+| `native/*` | The only place for C, C++, Objective-C and assembly, with their Blood bindings. Run `native/deps/build.sh` once before testing or building a package that needs them |
 | `app` | The executable: broker, workers, command line |
 | `harness` | Comparison with Chromium: fixtures, references, runner |
 | `docs`, repository root | Design and shared configuration |

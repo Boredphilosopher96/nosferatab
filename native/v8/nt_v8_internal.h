@@ -18,85 +18,130 @@
 using v8::Local;
 using v8::Value;
 
-template <class T>
-inline nt_v8_val out(Local<T> v) {
-  static_assert(sizeof(Local<T>) == sizeof(nt_v8_val));
-  nt_v8_val p;
-  memcpy(&p, &v, sizeof p);
-  return p;
-}
-template <class T>
-inline nt_v8_val out(v8::MaybeLocal<T> v) {
-  Local<T> l;
-  return v.ToLocal(&l) ? out(l) : nullptr;
-}
-template <class T = Value>
-inline Local<T> in(nt_v8_val p) {
-  Local<T> v;
-  memcpy(static_cast<void *>(&v), &p, sizeof p);
-  return v;
-}
+struct World;
+struct Inspector;
 
 struct Wrapper {
   v8::Global<v8::Object> handle;
-  nt_v8_ctx *ctx;
-  uint64_t self;
-  uint32_t cls;
+  World *world;
+  bool is_node;
+  uint32_t id, extra;  // a node's generation, or an object's interface
 };
 struct Tree {
-  v8::Global<v8::Set> members;  // weak unless pinned
-  nt_v8_ctx *ctx;
-  uint64_t id;
-  bool pinned;
+  v8::Global<v8::Set> members;  // weak
+  World *world;
+  uint64_t root;
+  uint32_t size;
 };
+// How many worlds hold something, and whether its death was already queued.
+struct Holders { uint32_t worlds; bool queued; };
+
 struct Method {
   nt_v8_rt *rt;
-  uint32_t op;
-  uint32_t cls;  // the class constructed, or 0
-  uint64_t self;
+  uint32_t kind, op, iface;
   std::string name;
-  std::vector<uint8_t> params;
+  std::string args;  // one letter per declared argument
   uint32_t required;
+  bool rest;
 };
 struct Accessor {
   std::string name;
-  bool is_static;
   v8::Global<v8::FunctionTemplate> get, set;
 };
-struct Class {
+struct Interface {
+  std::string name;
+  int32_t parent;
   v8::Global<v8::FunctionTemplate> tmpl;
-  std::vector<Accessor> accessors;
-  uint32_t traps[NT_V8_TRAPS] = {};
+  Method *construct = nullptr;
+  std::deque<Accessor> accessors;
+  Method *traps[NT_V8_NAMED_KEYS + 1] = {};
 };
-struct ScopeSlot;
+
+struct Slot {
+  v8::Global<v8::Data> value;
+  v8::Global<v8::Map> owner;  // weak; what holds a value of keep_on
+  uint32_t uses = 1;
+  bool live = false, root = true;
+};
+struct Temp { uint32_t serial; const void *where; };
+
+struct World {
+  nt_v8_rt *rt;
+  uint32_t id;
+  std::string name;
+  v8::Global<v8::Context> context;
+  v8::Global<v8::Map> held;  // what the global object holds
+  v8::Global<v8::Function> dom_exception;
+  std::vector<Wrapper *> nodes;  // by node id
+  std::unordered_map<uint64_t, Wrapper *> objects;
+  std::unordered_map<uint64_t, Tree *> trees;
+};
+struct Failure {
+  v8::Global<Value> value;
+  std::string message, url, stack;
+  uint32_t line = 0, column = 0;
+};
+struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+struct Frame {
+  const Method *method;  // or NULL for a plain function
+  World *world;
+  v8::ReturnValue<Value> *rv;
+  Local<v8::Object> fresh = {};  // the object under construction, until it has an identity
+  uint32_t fresh_iface = 0;
+  bool answered = false;
+  Frame *outer = nullptr;
+};
+struct Module {
+  v8::Global<v8::Module> handle;
+  uint32_t world;
+  std::string url;                          // for import.meta
+  std::vector<v8::Global<v8::Module>> to;  // until it is linked
+};
 
 struct nt_v8_rt {
   v8::Isolate *iso;
   nt_v8_host host;
-  int depth = 0;
-  std::unique_ptr<ScopeSlot[]> scopes;
-  std::deque<Method> methods;  // stable addresses
-  std::deque<Class> classes;   // class id - 1
-  std::vector<nt_v8_dead> dead;
-  size_t contexts = 0;
-  uint32_t rejection_op = 0, import_op = 0;
-  std::string text, stack, source;  // the last failure
-  uint32_t line = 0, column = 0;
-  bool terminated = false;
-};
-struct nt_v8_ctx {
-  nt_v8_rt *rt;
   uint64_t user;
-  v8::Global<v8::Context> handle;
-  std::unordered_map<uint64_t, Wrapper *> wrappers;
-  std::unordered_map<uint64_t, Tree *> trees;
+  std::deque<Method> methods;  // stable addresses
+  std::deque<Interface> interfaces;
+  int32_t window = -1;
+  std::vector<std::unique_ptr<World>> worlds;
+  std::deque<Slot> slots;
+  std::vector<uint32_t> free_slots;
+  uint64_t roots = 0;
+  std::vector<Temp> temps;
+  uint32_t serial = 0;
+  Frame *frame = nullptr;
+  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
+  std::vector<uint64_t> dead_objects, dead_trees;
+  std::unordered_multimap<int, Module> modules;  // by identity hash
+  Failure failure;
+  std::deque<Report> reports;
+  Report taken;
+  std::string lent;
+  Inspector *inspector = nullptr;
+  nt_v8_pause pause = nullptr;
 };
 
-std::string nt_utf8(v8::Isolate *, Local<Value>);
-nt_v8_val nt_fail(nt_v8_rt *, v8::TryCatch &);
-void nt_fail_text(nt_v8_rt *, const char *);
-[[noreturn]] void nt_die(const char *);
-inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const char *s, size_t n, v8::NewStringType t = v8::NewStringType::kNormal) {
-  if (n > size_t(v8::String::kMaxLength)) return {};
-  return v8::String::NewFromUtf8(iso, n ? s : "", t, int(n));
+// Entered around everything that is not already inside a host call of the right world.
+struct Enter {
+  v8::Isolate::Scope isolate;
+  v8::HandleScope handles;
+  explicit Enter(nt_v8_rt *rt) : isolate(rt->iso), handles(rt->iso) {}
+};
+
+template <class T>
+inline const void *raw(Local<T> v) {
+  static_assert(sizeof(Local<T>) == sizeof(void *));
+  const void *p;
+  memcpy(&p, &v, sizeof p);
+  return p;
 }
+[[noreturn]] void nt_die(const char *);
+World *nt_world(nt_v8_rt *, uint32_t);
+inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t n, v8::NewStringType t = v8::NewStringType::kNormal) {
+  if (n > size_t(v8::String::kMaxLength)) return {};
+  return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
+}
+void nt_inspector_world(nt_v8_rt *, World *, bool open);
+void nt_inspector_free(nt_v8_rt *);

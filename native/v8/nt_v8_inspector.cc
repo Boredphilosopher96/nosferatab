@@ -23,17 +23,20 @@ void v8_inspector__StringBuffer__DELETE(vi::StringBuffer *);
 Words3 v8_inspector__StringBuffer__string(const vi::StringBuffer &);
 }
 
-// The channel and the client are C++ objects of one pointer (their vtable) that rusty_v8
-// constructs in place. They come first, so that a callback can get back to the session.
-struct nt_v8_inspector {
-  void *channel;
-  void *client;
-  nt_v8_ctx *ctx;
-  vi::V8Inspector *inspector;
-  vi::V8InspectorSession *session;
-  nt_v8_inspector_out out;
-  nt_v8_inspector_pause pause;
-  uint64_t user;
+// A channel or client is a C++ object of one pointer (its vtable) that rusty_v8 constructs in
+// place. It comes first in its struct, so that a callback can get back to the struct.
+struct Session {
+  void *channel = nullptr;
+  vi::V8InspectorSession *session = nullptr;
+  std::deque<std::string> replies;
+  std::string taken;
+};
+struct Inspector {
+  void *client = nullptr;
+  nt_v8_rt *rt = nullptr;
+  vi::V8Inspector *inspector = nullptr;
+  bool paused = false;
+  std::unordered_map<uint32_t, std::unique_ptr<Session>> sessions;
 };
 
 namespace {
@@ -41,9 +44,7 @@ constexpr int kGroup = 1;
 static_assert(sizeof(vi::V8Inspector::Channel) == sizeof(void *));
 static_assert(sizeof(vi::V8InspectorClient) == sizeof(void *));
 
-nt_v8_inspector *of_channel(void *p) { return reinterpret_cast<nt_v8_inspector *>(p); }
-nt_v8_inspector *of_client(void *p) { return reinterpret_cast<nt_v8_inspector *>(static_cast<void **>(p) - 1); }
-vi::StringView view(const char *s, size_t n) { return {reinterpret_cast<const uint8_t *>(s), n}; }
+vi::StringView view(const void *s, size_t n) { return {static_cast<const uint8_t *>(s), n}; }
 
 void append(std::string &r, uint32_t c) {
   if (c < 0x80) { r += char(c); return; }
@@ -55,7 +56,7 @@ void append(std::string &r, uint32_t c) {
   }
   r += char(0x80 | (c & 63));
 }
-void deliver(nt_v8_inspector *i, vi::StringBuffer *b) {
+void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
   static_assert(sizeof v == sizeof raw);
@@ -72,68 +73,100 @@ void deliver(nt_v8_inspector *i, vi::StringBuffer *b) {
     append(r, c);
   }
   v8_inspector__StringBuffer__DELETE(b);
-  i->out(i->user, r.data(), r.size());
+  static_cast<Session *>(channel)->replies.push_back(std::move(r));
 }
 }  // namespace
 
-extern "C" {
-
-nt_v8_inspector *nt_v8_inspector_new(nt_v8_ctx *c, const char *name, size_t len, nt_v8_inspector_out out_fn, nt_v8_inspector_pause pause, uint64_t user) {
-  v8::Isolate *iso = c->rt->iso;
-  v8::Isolate::Scope is(iso);
-  v8::HandleScope hs(iso);
-  auto *i = new nt_v8_inspector{nullptr, nullptr, c, nullptr, nullptr, out_fn, pause, user};
-  v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&i->channel);
-  v8_inspector__V8InspectorClient__BASE__CONSTRUCT(&i->client);
-  i->inspector = v8_inspector__V8Inspector__create(iso, reinterpret_cast<vi::V8InspectorClient *>(&i->client));
-  Local<v8::Context> cx = c->handle.Get(iso);
-  auto *raw = static_cast<const v8::Context *>(out(cx));
-  v8_inspector__V8Inspector__contextCreated(i->inspector, *raw, kGroup, view(name, len), view("{\"isDefault\":true}", 18));
-  i->session = v8_inspector__V8Inspector__connect(i->inspector, kGroup, reinterpret_cast<vi::V8Inspector::Channel *>(&i->channel), {}, vi::V8Inspector::kFullyTrusted);
-  return i;
-}
-void nt_v8_inspector_send(nt_v8_inspector *i, const char *json, size_t len) {
-  v8::Isolate *iso = i->ctx->rt->iso;
-  v8::Isolate::Scope is(iso);
-  v8::HandleScope hs(iso);
-  // An 8-bit view is Latin-1, so text beyond ASCII goes over as UTF-16.
-  bool ascii = true;
-  for (size_t k = 0; k < len; k++) ascii &= uint8_t(json[k]) < 0x80;
-  if (ascii) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(i->session, view(json, len));
-  Local<v8::String> s;
-  if (!nt_str(iso, json, len).ToLocal(&s)) return;
-  std::vector<uint16_t> wide(size_t(s->Length()));
-  s->Write(iso, 0, uint32_t(wide.size()), wide.data());
-  v8_inspector__V8InspectorSession__dispatchProtocolMessage(i->session, {wide.data(), wide.size()});
-}
-void nt_v8_inspector_free(nt_v8_inspector *i) {
+void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
+  Inspector *i = rt->inspector;
   if (!i) return;
-  v8::Isolate *iso = i->ctx->rt->iso;
-  {
-    v8::Isolate::Scope is(iso);
-    v8::HandleScope hs(iso);
-    v8_inspector__V8InspectorSession__DELETE(i->session);
-    Local<v8::Context> cx = i->ctx->handle.Get(iso);
-    v8_inspector__V8Inspector__contextDestroyed(i->inspector, *static_cast<const v8::Context *>(out(cx)));
-    v8_inspector__V8Inspector__DELETE(i->inspector);
-  }
+  Local<v8::Context> cx = w->context.Get(rt->iso);
+  auto &c = *static_cast<const v8::Context *>(raw(cx));
+  if (!open) return v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
+  std::string aux = std::string("{\"isDefault\":") + (w->id ? "false" : "true") + ",\"type\":\"" + (w->id ? "isolated" : "default") + "\"}";
+  v8_inspector__V8Inspector__contextCreated(i->inspector, c, kGroup, view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
+}
+void nt_inspector_free(nt_v8_rt *rt) {
+  Inspector *i = rt->inspector;
+  if (!i) return;
+  Enter e(rt);
+  for (auto &[id, s] : i->sessions) v8_inspector__V8InspectorSession__DELETE(s->session);
+  v8_inspector__V8Inspector__DELETE(i->inspector);
+  rt->inspector = nullptr;
   delete i;
 }
 
+extern "C" {
+
+void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
+void nt_v8_inspect(nt_v8_rt *rt, uint32_t id, const uint8_t *json, size_t len) {
+  Enter e(rt);
+  v8::Isolate *iso = rt->iso;
+  if (!rt->inspector) {
+    Inspector *i = rt->inspector = new Inspector;
+    i->rt = rt;
+    v8_inspector__V8InspectorClient__BASE__CONSTRUCT(&i->client);
+    i->inspector = v8_inspector__V8Inspector__create(iso, reinterpret_cast<vi::V8InspectorClient *>(&i->client));
+    for (auto &w : rt->worlds)
+      if (w) nt_inspector_world(rt, w.get(), true);
+  }
+  Inspector *i = rt->inspector;
+  std::unique_ptr<Session> &s = i->sessions[id];
+  if (!s) {
+    s = std::make_unique<Session>();
+    v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
+    s->session = v8_inspector__V8Inspector__connect(i->inspector, kGroup, reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
+  }
+  // An 8-bit view is Latin-1, so text beyond ASCII goes over as UTF-16.
+  bool ascii = true;
+  for (size_t k = 0; k < len; k++) ascii &= json[k] < 0x80;
+  if (ascii) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(json, len));
+  Local<v8::String> text;
+  if (!nt_str(iso, json, len).ToLocal(&text)) return;
+  std::vector<uint16_t> wide(size_t(text->Length()));
+  text->Write(iso, 0, uint32_t(wide.size()), wide.data());
+  v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, {wide.data(), wide.size()});
+}
+void nt_v8_inspect_close(nt_v8_rt *rt, uint32_t id) {
+  if (!rt->inspector) return;
+  auto s = rt->inspector->sessions.find(id);
+  if (s == rt->inspector->sessions.end()) return;
+  Enter e(rt);
+  v8_inspector__V8InspectorSession__DELETE(s->second->session);
+  rt->inspector->sessions.erase(s);
+}
+int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
+  *o = {nullptr, 0};
+  if (!rt->inspector) return 0;
+  auto s = rt->inspector->sessions.find(id);
+  if (s == rt->inspector->sessions.end() || s->second->replies.empty()) return 0;
+  s->second->taken = std::move(s->second->replies.front());
+  s->second->replies.pop_front();
+  *o = {s->second->taken.data(), s->second->taken.size()};
+  return 1;
+}
+
 // Callbacks of rusty_v8's channel and client.
-void v8_inspector__V8Inspector__Channel__BASE__sendResponse(void *self, int, vi::StringBuffer *b) { deliver(of_channel(self), b); }
-void v8_inspector__V8Inspector__Channel__BASE__sendNotification(void *self, vi::StringBuffer *b) { deliver(of_channel(self), b); }
+void v8_inspector__V8Inspector__Channel__BASE__sendResponse(void *self, int, vi::StringBuffer *b) { deliver(self, b); }
+void v8_inspector__V8Inspector__Channel__BASE__sendNotification(void *self, vi::StringBuffer *b) { deliver(self, b); }
 void v8_inspector__V8Inspector__Channel__BASE__flushProtocolNotifications(void *) {}
 int64_t v8_inspector__V8InspectorClient__BASE__generateUniqueId(void *) { static int64_t next; return ++next; }
-void v8_inspector__V8InspectorClient__BASE__runMessageLoopOnPause(void *self, int) { if (auto *i = of_client(self); i->pause) i->pause(i->user, 1); }
-void v8_inspector__V8InspectorClient__BASE__quitMessageLoopOnPause(void *self) { if (auto *i = of_client(self); i->pause) i->pause(i->user, 0); }
+void v8_inspector__V8InspectorClient__BASE__runMessageLoopOnPause(void *self, int) {
+  auto *i = static_cast<Inspector *>(self);
+  if (i->paused || !i->rt->pause) return;
+  i->paused = true;
+  while (i->paused) i->rt->pause(i->rt->user);
+}
+void v8_inspector__V8InspectorClient__BASE__quitMessageLoopOnPause(void *self) { static_cast<Inspector *>(self)->paused = false; }
 void v8_inspector__V8InspectorClient__BASE__runIfWaitingForDebugger(void *, int) {}
 void v8_inspector__V8InspectorClient__BASE__consoleAPIMessage(void *, int, int, const vi::StringView &, const vi::StringView &, unsigned, unsigned, void *) {}
 void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, const void *) { return nullptr; }
 void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *, const void *, const void *) { return nullptr; }
 const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int) {
-  nt_v8_inspector *i = of_client(self);
-  return out(i->ctx->handle.Get(i->ctx->rt->iso));
+  nt_v8_rt *rt = static_cast<Inspector *>(self)->rt;
+  for (auto &w : rt->worlds)
+    if (w) return raw(w->context.Get(rt->iso));
+  return nullptr;
 }
 void *v8_inspector__V8InspectorClient__BASE__resourceNameToUrl(void *, const vi::StringView &) { return nullptr; }
 
