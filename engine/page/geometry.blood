@@ -45,6 +45,8 @@ priv fn Page.shown_as(p: Page, at: nt.base.FragmentId, plain: nt.base.Rect) -> C
         i = up
     }
     if !moved { return out }
+    // Blink keeps these as floats, which scripts can see in the last digits.
+    for k in 0..4 { corners[k] = (corners[k].0.to_f32().to_f64(), corners[k].1.to_f32().to_f64()) }
     let (x0, y0) = corners[0]
     let (x1, y1) = corners[0]
     for c in corners {
@@ -68,7 +70,8 @@ pub fn Page.first_fragment(p: Page, node: nt.base.NodeId) -> Option<nt.base.Frag
     .Some(at)
 }
 
-/// Appends one rectangle for each fragment of a node, as `getClientRects` does.
+/// Appends one rectangle for each fragment of a node, as `getClientRects` does: the one around the
+/// fragment where a transform turned it.
 pub fn Page.boxes(p: Page, node: nt.base.NodeId, mut out: Vec<CssRect>) {
     let .Some(first) = p.first_fragment(node) else { return }
     let all = p.fragments.fragments.view_of()
@@ -131,6 +134,11 @@ priv fn Page.text_rect(p: Page, first: u64) -> nt.base.Rect {
 pub fn Page.border_box(p: Page, node: nt.base.NodeId) -> Option<CssRect> {
     let all: Vec<CssRect> = []
     p.boxes(node, mut all)
+    union_of(all)
+}
+
+/// The union of the boxes, leaving out empty ones unless all are.
+pub fn union_of(all: [CssRect]) -> Option<CssRect> {
     if all.is_empty() { return .None }
     let u = all[0]
     let real = u.w > 0.0 || u.h > 0.0
@@ -216,4 +224,80 @@ priv fn is_viewport_element(p: Page, node: nt.base.NodeId) -> bool {
     let n = p.doc.node(node)
     if p.doc.mode() == .Quirks { return n.name == nt.base.names.BODY && p.doc.node(n.parent).parent == nt.dom.ROOT }
     n.parent == nt.dom.ROOT
+}
+
+/// Appends the boxes of a range as `Range.getClientRects` lists them: elements that are in it as a
+/// whole and whose parent isn't, and the selected part of each text. After `Range::GetBorderAndTextQuads`.
+pub fn Page.range_boxes(p: Page, start: nt.dom.Point, end: nt.dom.Point, mut out: Vec<CssRect>) {
+    let d = p.doc
+    let is_text = d.kind(start.node) == .Text
+    // A place inside an element has no box.
+    if start == end && !is_text { return }
+    let top = nt.dom.ROOT
+    let at = if is_text || d.child_at(start.node, start.offset).is_none() && d.node(start.node).first.is_none() { start.node }
+        else if d.child_at(start.node, start.offset).is_none() { d.next_after(start.node, top) }
+        else { d.child_at(start.node, start.offset) }
+    let stop = if d.kind(end.node) == .Text || d.child_at(end.node, end.offset).is_none() { d.next_after(end.node, top) } else { d.child_at(end.node, end.offset) }
+    let whole: Vec<nt.base.NodeId> = []
+    while !at.is_none() && at != stop {
+        if d.kind(at) == .Text {
+            let from = if at == start.node { start.offset } else { 0 }
+            let to = if at == end.node { end.offset } else { std.u32.MAX }
+            text_boxes(p, at, from, to, mut out)
+        } else if !d.is_within(start.node, at) && !d.is_within(end.node, at) {
+            let above = d.node(at).parent
+            // Parents come first, so the nearest whole one is enough.
+            let covered = false
+            for w in whole { if w == above { covered = true } }
+            whole.push(at)
+            if !covered { p.boxes(at, mut out) }
+        }
+        at = d.next_in(at, top)
+    }
+}
+
+/// The boxes of units `from..to` of a text, one for each piece on a line. A caret has no width.
+priv fn text_boxes(p: Page, n: nt.base.NodeId, from: u32, to: u32, mut out: Vec<CssRect>) {
+    let .Some(first) = p.first_fragment(n) else { return }
+    let text = p.doc.text(n)
+    let start = byte_at(text, from)
+    let end = byte_at(text, to)
+    let all = p.fragments.fragments.view_of()
+    for i in first.raw.to_u64()..all.len() {
+        let f = all[i]
+        if f.node != n || f.kind != .Text { continue }
+        let piece = p.fragments.pieces[f.text.to_u64()]
+        let (lo, hi) = (std.num.max(start, piece.start), std.num.min(end, piece.end))
+        if lo > hi || lo == hi && start != end { continue }
+        let r = p.css_rect(p.document_rect(nt.base.FragmentId { raw: i.to_u32() }))
+        let a = place_in(p, piece, lo, f.rect.w)
+        let b = place_in(p, piece, hi, f.rect.w)
+        out.push(CssRect { x: r.x + std.num.min(a, b), y: r.y, w: (b - a).abs(), h: r.h })
+        if start == end { return }
+    }
+}
+
+/// How far from the left edge of a piece the character at a byte starts, on the 1/64 px grid.
+priv fn place_in(p: Page, piece: nt.layout.TextPiece, at: u32, width: nt.base.Lu) -> f64 {
+    let rtl = piece.run.rtl
+    if at >= piece.end { return if rtl { 0.0 } else { width.to_f64() } }
+    if at <= piece.start { return if rtl { width.to_f64() } else { 0.0 } }
+    let x: f64 = 0.0
+    for g in p.fragments.glyphs[piece.first_glyph.to_u64()..(piece.first_glyph + piece.glyph_count).to_u64()] {
+        if (g.cluster < at) != rtl { x += g.advance.to_f64() }
+    }
+    (x * 64.0).floor() / 64.0
+}
+
+/// The byte where a UTF-16 unit starts.
+priv fn byte_at(text: view str, units: u32) -> u32 {
+    if std.text.is_ascii(text) { return std.num.min(units.to_u64(), text.len()).to_u32() }
+    let left = units.to_i64()
+    let at: u64 = 0
+    while at < text.len() && left > 0 {
+        let b = text.byte(at)
+        left -= if b >= 0xf0 { 2 } else { 1 }
+        at += std.text.scalar_len(b)
+    }
+    at.to_u32()
 }
