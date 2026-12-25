@@ -31,7 +31,7 @@ All of them translate to `nt.proto.Command`.
 
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
 `claude mcp add nosferatab -- /path/to/nosferatab mcp`. So far it has `open`, `screenshot`, `style`,
-`layout`, `diff`, `perf` and `close`; the rest of this table follows as the engine learns it.
+`layout`, `diff`, `perf`, `run` and `close`; the rest of this table follows as the engine learns it.
 
 | Tool | Answer |
 |---|---|
@@ -46,7 +46,22 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 | `perf` | Time in script, style, layout, paint; layouts forced by scripts, with their call sites; heap |
 | `video` | An MP4, plus a contact sheet of key frames, because an agent can read a sheet and not a video |
 | `evaluate` | Runs JavaScript in the page |
+| `run` | Several of these in one call, in order, up to the first failure |
 | `advance` | Moves virtual time, for animations and timers |
+
+`snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
+only states that matter are told. Its roles, names and states are Chromium's, so what it calls
+`button "Pay"` is what Playwright's `getByRole('button', { name: 'Pay' })` finds. `nt.inspect.outline`
+writes it:
+
+```text
+form "Payment" e27
+  textbox "Email" e32 value="a@b" required
+  combobox "Country" e43 value="Sweden" options=["Norway", *"Sweden"]
+  button "Pay" e58 disabled
+paragraph e61: No account yet?
+  link "Join" e63 url=/join
+```
 
 `diff` is the one that no other tool can answer well, because only the engine knows both the pixels
 and their cause:
