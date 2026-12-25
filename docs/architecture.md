@@ -89,71 +89,128 @@ prove slow, Metal can be added behind the `Raster` service.
 ```mermaid
 flowchart LR
   A[Agent or Playwright] -->|MCP, CDP or command line| B
-  subgraph B[Broker process]
-    P[Protocol front ends] --> R[Router]
+  subgraph P[One process]
+    direction LR
+    B[Front door: protocols, router, watchdog] -->|nt.proto| L1
+    B --> L2
+    subgraph L1[Lane: thread and V8 isolate]
+      direction TB
+      C1[Context] ~~~ C2[Context]
+    end
+    subgraph L2[Lane]
+      C3[Context]
+    end
+    L1 --> RT[Raster threads]
+    L2 --> RT
+    RT --> K[Sinks: PNG, JPEG, video]
+    N[Network thread] --> L1
+    N --> L2
+    F[Fonts, glyphs, style sheet cache: shared]
   end
-  R -->|nt.proto over a socket| W1
-  R --> W2
-  R --> S
-  subgraph W1[Worker: one or more browser contexts]
-    direction TB
-    M[Page thread per context: page, V8, style, layout] --> RT[Raster threads]
-    N[Network thread] --> M
-    RT --> E[Encode thread]
-  end
-  W2[Worker: other contexts]
-  S[Spare worker, already warm]
 ```
 
-**How many contexts should share a process?** A failed bounds check in Blood ends its process, and
-`defer` does not run. So in one shared process, one bad page would end every test. But on the Mac a
-worker costs about 8 MB before its first page (V8 with a script 5.8, fonts 1 to 3), while one more
-context inside it costs about 2.3 MB.
+### What must two pages share?
 
-| Estimated memory | 10 contexts | 50 contexts | One crash ends, of 10 |
-|---|---|---|---|
-| A process each | 80 MB | 400 MB | 1 |
-| Six processes | 57 MB | 149 MB | 1 or 2 |
-| **Four processes** | **46 MB** | **138 MB** | **2 or 3** |
-| One process | 29 MB | 121 MB | All 10 |
-| *Chromium, measured* | *432 MB* | *1,974 MB* | |
-| *Lightpanda, measured* | *35 MB* | *136 MB* | |
+**The goal is half of Lightpanda's memory: 17 MB for 10 pages, 68 MB for 50.** On the M1 Max, a process
+that has run one script takes 5.8 MB. Another V8 isolate takes 1.7 to 2.0 MB, and another context
+inside an isolate about 0.3 MB (that one measured on Linux). So a page can't have its own process, and
+most pages can't have their own isolate either.
 
-We take four. The broker starts a new worker for each context until four are running, then uses the
-least loaded one, and starts more when all have sixteen. So up to four parallel agents are fully
-isolated. After a crash the broker answers `crashed` to each context of that worker, with the trap and
-the command that caused it, and names the one at fault. `--contexts-per-worker 1` restores full
-isolation at the price in the table. These are sums of measured parts, not measurements of our worker.
-When those exist, they decide the number.
+| `--isolation` | What a context has to itself | 10 contexts | 50 contexts | A crash in our code ends | A page stuck in a loop stalls |
+|---|---|---|---|---|---|
+| `process` | Process, thread, isolate | 83 MB | 415 MB | Itself | Nobody |
+| `thread` | Thread, isolate | 27 MB | 113 MB | Itself | Nobody |
+| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | Up to three neighbors |
+| *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
+| *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
-Inside a worker each context has its own thread and its own V8 isolate, so contexts run in parallel
-and one that loops forever does not stop its neighbors. Font data, glyphs and the network cache's
-immutable parts are shared. A browser context is what Playwright isolates tests by, so pages within
-one context share its isolate. The measured parts are in [performance](performance.md).
+Our figures add up measured parts, with 0.3 MB for a page of 1,000 elements and 1.5 MB for fonts.
+They become a promise only when `lanes` measures them.
 
-**V8 and the system's fonts start late.** A worker starts V8 when a page has script or an agent
+A **lane** is one thread with one V8 isolate and at most four contexts. A context stays in its lane,
+since V8 objects can't move between isolates.
+
+**Which lane does a new context get?** One that is idle, has room, and has not run a task longer than
+50 ms lately. If there is none, a new lane. So ten agents that mostly think share three lanes, and
+ten that load pages at once get ten. Under full load we use more memory to stay fast.
+
+### What if one page misbehaves?
+
+Sharing must not change a test's result. Each way to misbehave has its own answer:
+
+| A page | What happens | Neighbors in the lane |
+|---|---|---|
+| Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
+| Loops forever | The front door notices. Its script is terminated when its own command times out or its context closes, never earlier | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
+| Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
+| Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
+
+The last row is the real price of one process. V8 and Skia are the most tested code here, but someone
+who tests hostile pages, or needs a run that nothing can end, uses `process`. Then a small front door
+starts one child process for each context. Timing is steadiest with `thread`, because no neighbor's
+script or garbage collection can delay a page. A single context can ask for a lane of its own when it is
+opened (`exclusive`), which is right for measuring a page's performance.
+
+**How can a trap end only one context?** In a program, a failed check ends the process. In a *library*,
+Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
+this on Linux: 200 of 200 traps were caught, also inside the thread pool and under a C callback, while
+other threads kept working. So nosferatab is a small C `main` linked with Blood built as a library, and
+every entry into a lane is an exported function.
+
+- Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
+  C++ frame is skipped.
+- `defer` does not run, so the memory of the interrupted call leaks. The page itself lives in a
+  `std.hot` slot, marked as broken and never opened again. A process that has leaked 64 MB takes no
+  new contexts and is replaced when its last one closes.
+- Entering costs about 6 ns.
+
+**V8 and the system's fonts start late.** A lane starts V8 when a page has script or an agent
 evaluates some, and builds each interface when a script first names it. A static page never pays for
 it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
 loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
 
-Until four workers run, the broker keeps one spare with V8 warm, so a new context does not wait.
+**Where does the latency of a new page go?** The front door accepts connections before anything else
+starts. V8 starts on the first lane right after. An idle lane keeps one finished blank page, globals
+included, so that opening a page finds it ready. It also collects V8's garbage then, when nobody waits.
+One command can carry a list of commands and answer once: a CDP client spends more time on its eleven
+round trips than the engine spends on a small page. Style sheets and scripts that several
+contexts load are parsed and compiled once: the parsed sheet is shared by all lanes, the compiled
+script by its lane.
 
-Milestone 1 runs everything in one process. That works because commands are plain data
-(`agent/proto/commands.blood`) from the first day, so moving a page to another process changes who
-carries the bytes and nothing else.
-
-### Threads inside a worker
+### Threads
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Page, one per context | The page, V8, style, layout, building the display list | Calls |
-| Raster, one per performance core, shared by the worker | One band of pixels. Each reads the finished display list, draws a band and compresses it | `PoolTasks`, disjoint slices |
+| Front door | Sockets, sessions, the list of lanes, the watchdog | Commands and replies |
+| Lane, up to four contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network | libcurl's handles | A channel of `nt.net.Event` |
-| Encode, only for video | The video encoder | A channel of frames |
 
-**No full frame exists** unless a command compares or records. Drawing and compressing one band at a
-time keeps a 1280x720 picture (3.7 MB of pixels) down to one small band per thread, and the data is
-still in the processor's cache when the encoder reads it.
+### Frames: pictures, video and live view
+
+**How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
+would copy it at least twice. So there is no full frame. Raster threads draw a strip into a small
+buffer and lend it to a **sink**: `band(y, rows, pixels, stride)`, called from several threads at once
+with disjoint strips, whose `y` and height are multiples of 16.
+
+| Sink | What it does with a strip | What it keeps |
+|---|---|---|
+| PNG | Compresses it as its own block | Compressed strips |
+| Video | Converts it to NV12, straight into the memory of a `CVPixelBuffer`, which VideoToolbox reads | Two or three pixel buffers of 1.4 MB, only while recording |
+| JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
+| Compare | Compares it with the same rows of the baseline | The differences |
+
+- **Unchanged strips are found before drawing.** Each strip has a hash of the operations that touch it.
+  Equal hashes mean the sink reuses what it has. If all are equal, there is no new frame.
+- A video sink has several pixel buffers, and each holds an older frame. So it asks for the strips that
+  changed since *that buffer* was last written, not since the last frame.
+- The driver asks for a frame after a turn that changed the page, at most `fps` times a second of the
+  page's own clock, and once for the last state. Frames carry that clock's time, so a page that rests
+  costs nothing and a video under virtual time plays at the right speed.
+- Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
+  never waits for it.
+- Screencasts and contact sheets are drawn at their own scale from the display list.
 
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
@@ -181,10 +238,10 @@ list dependencies.
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
-| 11 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+| 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
 
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
-They can't name `nt.driver`; `app` connects the two, and later the broker does. `Browser.submit` never
+They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
 waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
@@ -351,12 +408,12 @@ Order of authority: the pinned Chromium, then the standard, then our taste.
 
 Pages under test are mostly the user's own, but they load third-party code, so treat them as hostile.
 
-- Workers run in a macOS sandbox: network, their socket, fonts and the output folder.
+- The process runs in a macOS sandbox: network, its socket, fonts and the output folder.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
-- Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the worker.
+- Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the context.
 - V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
-  process boundary is the defense. A hostile page can therefore reach the other contexts of its
-  worker, so contexts that must not trust each other need `--contexts-per-worker 1`.
+  process boundary is the only strong defense. A hostile page can reach the other contexts of its
+  process, so contexts that must not trust each other need `--isolation process`.
 - Blood is pre-alpha with known gaps in its ownership checker. CI pins one version, and the risky
   pieces, parsers and the page handle, get fuzz tests.
 
