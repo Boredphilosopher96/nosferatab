@@ -1,0 +1,577 @@
+/// The tracks of a grid in one direction, and the algorithm that sizes them, after Blink's
+/// grid_track_collection.cc and grid_track_sizing_algorithm.cc.
+///
+/// Tracks are not kept one by one, since `repeat(10000, 1fr)` is cheap to write. A [[Range]] is a
+/// stretch of tracks that no item starts or ends in, so all its tracks of one definition get the same
+/// treatment and make up one [[TrackSet]].
+namespace nt.layout
+
+// What a set, a range or all tracks that an item covers have among them.
+priv const AUTO_MIN: u16 = 1
+priv const FIXED_MIN: u16 = 2
+/// `min-content` or `max-content`.
+priv const CONTENT_MIN: u16 = 4
+priv const MAX_CONTENT_MIN: u16 = 8
+priv const AUTO_MAX: u16 = 16
+priv const FIXED_MAX: u16 = 32
+priv const FLEX_MAX: u16 = 64
+priv const MIN_CONTENT_MAX: u16 = 128
+priv const MAX_CONTENT_MAX: u16 = 256
+/// `fit-content()`
+priv const LIMITED: u16 = 512
+/// The size is not known from the style alone.
+priv const UNSETTLED: u16 = 1024
+/// The size changes with the container's.
+priv const BY_SPACE: u16 = 2048
+/// Empty `auto-fit` tracks, which have no size and no gaps.
+priv const COLLAPSED: u16 = 4096
+priv const IMPLICIT: u16 = 8192
+
+priv const INTRINSIC_MIN: u16 = AUTO_MIN | CONTENT_MIN
+priv const INTRINSIC_MAX: u16 = AUTO_MAX | MIN_CONTENT_MAX | MAX_CONTENT_MAX
+
+@derive(Copy)
+priv struct Range {
+    start: u32
+    count: u32
+    first_set: u32
+    sets: u32
+    /// The run of the track list that defines it, `NO_RUN` for `auto` tracks.
+    run: u32
+    /// Where in that run the range begins.
+    into: u32
+    flags: u16
+}
+
+priv const NO_RUN: u32 = 4294967295
+
+/// All tracks of one definition within a range. Sizes are sums over them.
+@derive(Copy)
+pub struct TrackSet {
+    count: u32
+    size: nt.style.TrackSize
+    flags: u16
+    base: nt.base.Lu
+    /// `None` is infinity.
+    growth: Option<nt.base.Lu>
+    /// The argument of `fit-content()`.
+    limit: Option<nt.base.Lu>
+    /// `None` when no item asked for more.
+    planned: Option<nt.base.Lu>
+    incurred: nt.base.Lu
+    grows_freely: bool
+}
+
+pub struct Tracks {
+    ranges: Vec<Range>
+    sets: Vec<TrackSet>
+    /// Where each set starts, and the end of the last one, all with the gap that follows.
+    offsets: Vec<nt.base.Lu>
+    /// For each offset, how many sets before it end with one whose size is unknown: spans that begin
+    /// before that have no known size. Empty when every size is known.
+    unknown: Vec<u32>
+    gap: nt.base.Lu
+    flags: u16
+    has_baselines: bool
+    /// Distance of the shared baseline from the start of each set, and from the end.
+    first_baselines: Vec<Option<nt.base.Lu>>
+    last_baselines: Vec<Option<nt.base.Lu>>
+}
+
+pub fn Tracks.new() -> Tracks {
+    Tracks {
+        ranges: [], sets: [], offsets: [], unknown: [], gap: zero(), flags: 0
+        has_baselines: false, first_baselines: [], last_baselines: []
+    }
+}
+
+@inline priv fn clamped(raw: i64) -> nt.base.Lu { nt.base.Lu { raw: std.num.clamp(raw, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() } }
+@inline priv fn times(v: nt.base.Lu, n: u32) -> nt.base.Lu { clamped(v.raw.to_i64() * n.to_i64()) }
+@inline priv fn divided(v: nt.base.Lu, n: u32) -> nt.base.Lu { clamped(v.raw.to_i64() / n.to_i64()) }
+priv fn is_saturated(v: nt.base.Lu) -> bool { v.raw == std.i32.MAX || v.raw == std.i32.MIN }
+
+// Ranges
+
+/// Cuts the grid into ranges at the lines where items or parts of the template begin or end.
+/// GridRangeBuilder in Blink.
+priv fn build_ranges(g: nt.style.GridGroup, d: u64, explicit: Explicit, before: u32, items: Vec<GridItem>) -> Vec<Range> {
+    let list = track_list(g, d)
+    let implicit = if d == COLUMNS { g.auto_columns.len() } else { g.auto_rows.len() }.to_u32()
+    let starts: Vec<u32> = Vec.with_capacity(items.len() + list.runs.len() + 1)
+    let ends: Vec<u32> = Vec.with_capacity(items.len() + list.runs.len() + 1)
+    let line = before
+    for r in list.runs {
+        let n = times_of(r, explicit) * r.count.to_u64()
+        if n == 0 { continue }
+        starts.push(line)
+        line = std.num.min(line.to_u64() + n, (before + nt.style.MAX_TRACKS).to_u64()).to_u32()
+        ends.push(line)
+    }
+    let area_end = before + if d == COLUMNS { g.area_columns } else { g.area_rows }
+    if line < area_end {
+        starts.push(line)
+        ends.push(area_end)
+    }
+    for item in items {
+        let s = item.axes[d].span
+        starts.push(s.start.to_u32())
+        ends.push(s.end.to_u32())
+    }
+    starts.sort()
+    ends.sort()
+
+    let ranges: Vec<Range> = []
+    let at: u32 = 0
+    let set: u32 = 0
+    let next_start: u64 = 0
+    let next_end: u64 = 0
+    let open: u64 = 0
+    // The run that `at` is in, where it starts and where the next one does.
+    let run = NO_RUN
+    let upcoming: u64 = 0
+    let run_start = before
+    let run_end = before
+    while true {
+        while next_start < starts.len() && at >= starts[next_start] {
+            next_start += 1
+            open += 1
+        }
+        while next_end < ends.len() && at >= ends[next_end] {
+            next_end += 1
+            open -= 1
+        }
+        if next_end >= ends.len() { break }
+        while at == run_end && upcoming <= list.runs.len() {
+            run_start = run_end
+            if upcoming == list.runs.len() {
+                run = NO_RUN
+                upcoming += 1
+                break
+            }
+            let r = list.runs[upcoming]
+            run = upcoming.to_u32()
+            upcoming += 1
+            run_end = std.num.min(run_end.to_u64() + times_of(r, explicit) * r.count.to_u64(), (before + nt.style.MAX_TRACKS).to_u64()).to_u32()
+        }
+        let end = if next_start < starts.len() { std.num.min(starts[next_start], ends[next_end]) } else { ends[next_end] }
+        let r = Range { start: at, count: end - at, first_set: set, sets: 1, run, into: 0, flags: 0 }
+        let size: u32 = 1
+        if run != NO_RUN {
+            let from = list.runs[run.to_u64()]
+            size = from.count
+            r.into = (at - run_start) % size
+            if from.repeat == .AutoFit && open == 1 { r.flags = COLLAPSED }
+        } else {
+            r.flags = IMPLICIT
+            if implicit != 0 {
+                size = implicit
+                r.run = 0
+                // Tracks before the explicit grid count backwards from its first line.
+                r.into = (at + size - run_start % size) % size
+            }
+        }
+        r.sets = if r.flags & COLLAPSED != 0 { 0 } else { std.num.min(size, r.count) }
+        set += r.sets
+        at = end
+        ranges.push(r)
+    }
+    ranges
+}
+
+priv fn times_of(r: nt.style.TrackRun, explicit: Explicit) -> u64 {
+    match r.repeat { .Times(n) => n.to_u64(), _ => explicit.repetitions.to_u64() }
+}
+
+/// The range that has the track after `line`.
+pub fn Tracks.range_at(t: Tracks, line: u32) -> u64 {
+    let low: u64 = 0
+    let high = t.ranges.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if t.ranges[mid].start <= line { low = mid } else { high = mid }
+    }
+    low
+}
+
+// Sets
+
+/// The size with everything replaced that means something else here. GridSet::GridSet in Blink.
+priv fn normalized(s: nt.style.TrackSize, is_known: bool) -> nt.style.TrackSize {
+    if s.limit != .None {
+        if !is_known && refers_to_container(s.limit) { return nt.style.TrackSize { min: .Auto, max: .MaxContent, limit: .None } }
+        return s
+    }
+    nt.style.TrackSize {
+        min: if s.min is .Flex(_) || !is_known && refers_to_container(s.min) { .Auto } else { s.min }
+        max: if !is_known && refers_to_container(s.max) { .Auto } else { s.max }
+        limit: .None
+    }
+}
+
+priv fn flags_of(s: nt.style.TrackSize) -> u16 {
+    let min = match s.min {
+        .MinContent => CONTENT_MIN
+        .MaxContent => CONTENT_MIN | MAX_CONTENT_MIN
+        .Px(_) | .Percent(_) | .Calc(_) => FIXED_MIN
+        _ => AUTO_MIN
+    }
+    let max = match s.max {
+        .MinContent => MIN_CONTENT_MAX
+        .MaxContent => MAX_CONTENT_MAX
+        .Px(_) | .Percent(_) | .Calc(_) => FIXED_MAX
+        .Flex(_) => FLEX_MAX
+        _ => AUTO_MAX
+    }
+    let is_settled = min == FIXED_MIN && max == FIXED_MAX && s.min == s.max
+    min | max | if is_settled { 0 } else { UNSETTLED } | if s.limit != .None { LIMITED } else { 0 } | if max == FLEX_MAX { BY_SPACE } else { 0 }
+}
+
+/// Makes the sets with the sizes they start from. `space` is the container's size, if known.
+/// GridSizingTrackCollection::BuildSets and InitializeSets in Blink.
+priv fn build_sets(mut t: Tracks, styles: nt.style.Styles, g: nt.style.GridGroup, d: u64, gap: nt.base.Lu, space: Option<nt.base.Lu>) {
+    let list = track_list(g, d)
+    t.sets.clear()
+    t.flags = 0
+    t.gap = gap
+    for i in 0..t.ranges.len() {
+        let r = t.ranges[i]
+        r.flags = r.flags & (COLLAPSED | IMPLICIT)
+        for k in 0..r.sets {
+            let size = nt.style.TrackSize.of(.Auto)
+            let count = r.count
+            if r.run != NO_RUN {
+                let all = if r.flags & IMPLICIT != 0 { if d == COLUMNS { g.auto_columns.len() } else { g.auto_rows.len() }.to_u32() } else { list.runs[r.run.to_u64()].count }
+                let at = ((r.into + k) % all).to_u64()
+                size = if r.flags & IMPLICIT != 0 { if d == COLUMNS { g.auto_columns[at] } else { g.auto_rows[at] } } else { list.sizes[list.runs[r.run.to_u64()].first.to_u64() + at] }
+                count = r.count / all + if k < r.count % all { 1 } else { 0 }
+                if refers_to_container(size.min) || refers_to_container(size.max) || refers_to_container(size.limit) { r.flags = r.flags | BY_SPACE }
+            }
+            let used = normalized(size, space.is_some())
+            let flags = flags_of(used)
+            let known = space ?? zero()
+            let base = if flags & FIXED_MIN != 0 { times(at_least_zero(styles.resolve(used.min, known) ?? zero()), count) } else { zero() }
+            let growth: Option<nt.base.Lu> = if flags & FIXED_MAX != 0 {
+                .Some(times(at_least_zero(styles.resolve(used.max, known) ?? zero()), count).max(base))
+            } else { .None }
+            let limit: Option<nt.base.Lu> = if flags & LIMITED != 0 { .Some(times(at_least_zero(styles.resolve(used.limit, known) ?? zero()), count)) } else { .None }
+            t.sets.push(TrackSet { count, size: used, flags, base, growth, limit, planned: .None, incurred: zero(), grows_freely: false })
+            r.flags = r.flags | flags
+        }
+        t.ranges[i] = r
+        t.flags = t.flags | r.flags
+    }
+}
+
+pub fn TrackSet.set_base(mut s: TrackSet, v: nt.base.Lu) {
+    s.base = v
+    if s.growth is .Some(g) && g.raw < v.raw { s.growth = .Some(v) }
+}
+
+/// The growth limit, where infinity counts as the base size.
+@inline pub fn TrackSet.used_growth(s: TrackSet) -> nt.base.Lu { s.growth ?? s.base }
+
+@inline pub fn TrackSet.factor(s: TrackSet) -> f32 { match s.size.max { .Flex(f) => f * s.count.to_f32(), _ => 0.0 } }
+
+// Positions
+
+/// Offsets from the sizes known before any item is measured, which are what items are measured in.
+/// CacheInitializedSetsGeometry in Blink.
+pub fn Tracks.note_limits(mut t: Tracks, start: nt.base.Lu) {
+    t.offsets.clear()
+    t.unknown.clear()
+    t.offsets.push(start)
+    t.unknown.push(0)
+    let at = start
+    let unknown: u32 = 0
+    for i in 0..t.sets.len() {
+        let s = t.sets[i]
+        if s.growth is .Some(g) { at = at.add(g).add(times(t.gap, s.count)) } else { unknown = (i + 1).to_u32() }
+        t.offsets.push(at)
+        t.unknown.push(unknown)
+    }
+}
+
+/// Offsets from the final sizes. FinalizeSetsGeometry in Blink.
+pub fn Tracks.settle(mut t: Tracks, start: nt.base.Lu, gap: nt.base.Lu) {
+    t.gap = gap
+    t.offsets.clear()
+    t.unknown.clear()
+    t.offsets.push(start)
+    let at = start
+    for s in t.sets {
+        at = at.add(s.base).add(times(gap, s.count))
+        t.offsets.push(at)
+    }
+}
+
+/// Size from the start of one set to the end of another, `None` if not known yet.
+pub fn Tracks.size_of(t: Tracks, first: u32, end: u32) -> Option<nt.base.Lu> {
+    if first == end { return .Some(zero()) }
+    if !t.unknown.is_empty() && first < t.unknown[end.to_u64()] { return .None }
+    .Some(at_least_zero(t.offsets[end.to_u64()].sub(t.gap).sub(t.offsets[first.to_u64()])))
+}
+
+pub fn Tracks.total(t: Tracks) -> nt.base.Lu { t.size_of(0, t.sets.len().to_u32()) ?? zero() }
+
+/// Sum of the base sizes with the gaps between them.
+pub fn Tracks.used(t: Tracks) -> nt.base.Lu {
+    if t.sets.is_empty() { return zero() }
+    let sum = zero()
+    for s in t.sets { sum = sum.add(s.base).add(times(t.gap, s.count)) }
+    sum.sub(t.gap)
+}
+
+pub fn Tracks.count(t: Tracks) -> u32 {
+    let n: u32 = 0
+    for s in t.sets { n += s.count }
+    n
+}
+
+/// Applies `justify-content` or `align-content` and fixes the offsets. `start` is the container's
+/// padding and border. ComputeFirstSetGeometry in Blink.
+pub fn Tracks.align(mut t: Tracks, how: nt.style.Align, rtl: bool, space: Option<nt.base.Lu>, start: nt.base.Lu) {
+    let at = start
+    let gap = t.gap
+    if space is .Some(v) {
+        let free = v.sub(t.used())
+        let count = t.count()
+        match how {
+            .SpaceBetween => if count >= 2 && free.raw >= 0 { gap = gap.add(divided(free, count - 1)) }
+            .SpaceAround => if free.raw >= 0 {
+                if count == 0 { at = at.add(half(free)) } else {
+                    let share = divided(free, count)
+                    at = at.add(half(share))
+                    gap = gap.add(share)
+                }
+            }
+            .SpaceEvenly => if free.raw >= 0 {
+                let share = divided(free, count + 1)
+                at = at.add(share)
+                gap = gap.add(share)
+            }
+            .Center => { at = at.add(half(free)) }
+            .End | .FlexEnd => { at = at.add(free) }
+            .Left => if rtl { at = at.add(free) }
+            .Right => if !rtl { at = at.add(free) }
+            _ => {}
+        }
+    }
+    t.settle(at, gap)
+}
+
+// Sizing
+
+/// Which of an item's sizes a step of the algorithm goes by, after GridItemContributionType.
+@derive(Copy, Eq)
+priv enum Step { IntrinsicMin, ContentMin, MaxContentMin, IntrinsicMax, MaxContentMax, FreeSpace }
+
+/// Whether the step raises growth limits instead of base sizes.
+@inline priv fn raises_limits(k: Step) -> bool { k == .IntrinsicMax || k == .MaxContentMax }
+
+priv fn applies(s: TrackSet, k: Step) -> bool {
+    let wanted = match k {
+        .IntrinsicMin => INTRINSIC_MIN
+        .ContentMin => CONTENT_MIN
+        .MaxContentMin => MAX_CONTENT_MIN
+        .IntrinsicMax => INTRINSIC_MAX
+        .MaxContentMax => MAX_CONTENT_MAX | AUTO_MAX
+        .FreeSpace => return true
+    }
+    s.flags & wanted != 0
+}
+
+priv fn grows_beyond_limit(s: TrackSet, k: Step) -> bool {
+    match k {
+        .IntrinsicMin | .ContentMin => s.flags & INTRINSIC_MAX != 0
+        .MaxContentMin => s.flags & (MAX_CONTENT_MAX | AUTO_MAX) != 0
+        _ => false
+    }
+}
+
+/// How much a set may still grow, `None` for infinity. `ignores_mark` counts sets that may not
+/// grow freely as if they might. GrowthPotentialForSet in Blink.
+priv fn room_in(s: TrackSet, k: Step, ignores_mark: bool) -> Option<nt.base.Lu> {
+    if raises_limits(k) {
+        if !ignores_mark && s.growth.is_some() && !s.grows_freely { return .Some(zero()) }
+        return if s.limit is .Some(l) { .Some(at_least_zero(l.sub(s.used_growth()).sub(s.incurred))) } else { .None }
+    }
+    let .Some(g) = s.growth else { return .None }
+    .Some(if k == .FreeSpace { g.sub(s.base) } else { g.sub(s.base).sub(s.incurred) })
+}
+
+@inline priv fn has_room(v: Option<nt.base.Lu>) -> bool { if v is .Some(x) { x.raw != 0 } else { true } }
+
+/// Space that is being shared out. Each taker leaves the rest to those after it, which spreads the
+/// rounding as Blink does.
+@derive(Copy)
+priv struct Sharing { left: nt.base.Lu, tracks: u32, factors: f32, by_factor: bool }
+
+priv const TINY: f32 = 0.00000011920929
+
+/// What the set gets of the space left. ExtraSpaceShare in Blink.
+priv fn Sharing.take(mut h: Sharing, s: TrackSet, room: Option<nt.base.Lu>) -> nt.base.Lu {
+    if !has_room(room) { return zero() }
+    let share = h.left
+    let tracks = std.num.min(s.count, h.tracks)
+    let factor: f32 = 0.0
+    if h.by_factor {
+        factor = s.factor().min(h.factors)
+        if (h.factors - factor).abs() < TINY { tracks = h.tracks } else {
+            share = clamped((h.left.raw.to_f32() * factor / h.factors).to_i64())
+        }
+    } else if tracks != h.tracks {
+        share = clamped(h.left.raw.to_i64() * tracks.to_i64() / h.tracks.to_i64())
+    }
+    if room is .Some(v) { share = share.min(v) }
+    h.tracks -= tracks
+    h.factors -= factor
+    h.left = h.left.sub(share)
+    share
+}
+
+/// Shares `extra` among the sets in `grow` as their `incurred` increase, first up to their limits,
+/// then among those in `beyond` past them. Shares go by flex factor if `factors` isn't 0. `None`
+/// for infinite space. DistributeExtraSpaceToSets in Blink.
+priv fn share_space(mut sets: Vec<TrackSet>, extra: Option<nt.base.Lu>, factors: f32, k: Step, mut grow: Vec<u32>, beyond: [u32], goes_beyond: bool) {
+    let .Some(space) = extra else {
+        for i in grow { sets[i.to_u64()].incurred = room_in(sets[i.to_u64()], k, false) ?? zero() }
+        return
+    }
+    let h = Sharing { left: space, tracks: 0, factors, by_factor: factors != 0.0 }
+    for i in grow {
+        sets[i.to_u64()].incurred = zero()
+        if has_room(room_in(sets[i.to_u64()], k, false)) { h.tracks += sets[i.to_u64()].count }
+    }
+    if !h.by_factor && grow.len() > 1 && (h.tracks != 0 || raises_limits(k)) {
+        grow.sort_by({ (a: u32, b: u32) -> Ordering =>
+            match (room_in(sets[a.to_u64()], k, true), room_in(sets[b.to_u64()], k, true)) {
+                (.Some(x), .Some(y)) => x.raw.cmp(y.raw)
+                (.Some(_), .None) => .Less
+                (.None, .Some(_)) => .Greater
+                (.None, .None) => .Equal
+            }
+        })
+    }
+    for i in grow {
+        if h.tracks == 0 { break }
+        let s = sets[i.to_u64()]
+        sets[i.to_u64()].incurred = h.take(s, room_in(s, k, false))
+    }
+    if !goes_beyond || h.left.raw == 0 { return }
+    let limited = raises_limits(k)
+    h.tracks = 0
+    // Growth limits are shared among the same sets, in the order just found.
+    let others: [u32] = if limited { grow.view_of() } else { beyond }
+    for i in others {
+        let s = sets[i.to_u64()]
+        if !limited || has_room(room_in(s, k, true)) { h.tracks += s.count }
+    }
+    for i in others {
+        if h.tracks == 0 { break }
+        let s = sets[i.to_u64()]
+        let more = h.take(s, if limited { room_in(s, k, true) } else { .None })
+        sets[i.to_u64()].incurred = s.incurred.add(more)
+    }
+}
+
+/// The largest size of `1fr` with which the sets `first..end` fit in `space`.
+/// FindFrSize in ExpandFlexibleTracks in Blink.
+priv fn fr_size(t: Tracks, first: u64, end: u64, space: nt.base.Lu, mut order: Vec<u32>) -> f32 {
+    let left = space
+    let factors: f32 = 0.0
+    let count: u32 = 0
+    order.clear()
+    for i in first..end {
+        let s = t.sets[i]
+        if s.flags & FLEX_MAX != 0 && s.factor() >= TINY {
+            factors += s.factor()
+            order.push(i.to_u32())
+        } else {
+            left = left.sub(s.base)
+        }
+        count += s.count
+    }
+    if count > 0 { left = left.sub(times(t.gap, count - 1)) }
+    if left.raw < 0 || order.is_empty() { return 0.0 }
+    // A set that would get less than its base size keeps that instead. Going from the largest ratio
+    // of base size to factor down, the first that gets enough ends the search.
+    if order.len() > 1 {
+        order.sort_by({ (a: u32, b: u32) -> Ordering =>
+            let x = t.sets[a.to_u64()]
+            let y = t.sets[b.to_u64()]
+            let p = x.base.raw.to_f32() * y.factor()
+            let q = y.base.raw.to_f32() * x.factor()
+            if p > q { .Less } else if p < q { .Greater } else { .Equal }
+        })
+    }
+    let at: u64 = 0
+    while left.raw > 0 && at < order.len() {
+        factors = factors.max(1.0)
+        let next = at
+        while next < order.len() {
+            let s = t.sets[order[next].to_u64()]
+            if s.factor() * left.raw.to_f32() >= s.base.raw.to_f32() * factors { break }
+            next += 1
+        }
+        if next == at { return left.raw.to_f32() / factors }
+        for i in at..next {
+            let s = t.sets[order[i].to_u64()]
+            factors -= s.factor()
+            left = left.sub(s.base)
+        }
+        at = next
+    }
+    0.0
+}
+
+/// Gives each flexible set its share for this size of `1fr`. What rounding takes from one goes to
+/// the next.
+pub fn Tracks.expand(mut t: Tracks, fr: f32) {
+    let over: f32 = 0.0
+    for i in 0..t.sets.len() {
+        let s = t.sets[i]
+        if s.flags & FLEX_MAX == 0 { continue }
+        let share = fr * s.factor() + over
+        let size = clamped((share + TINY).to_i64())
+        if is_saturated(size) || size.raw < s.base.raw { continue }
+        s.set_base(size)
+        t.sets[i] = s
+        over = (share - size.raw.to_f32()).max(0.0)
+    }
+}
+
+/// How many times the automatic run fits. CalculateAutomaticRepetitions in Blink.
+priv fn repetitions(styles: nt.style.Styles, list: nt.style.TrackList, gap: nt.base.Lu, space: Option<nt.base.Lu>, least: nt.base.Lu, most: Option<nt.base.Lu>) -> u32 {
+    if list.auto_run().is_none() { return 0 }
+    let known = space ?? least
+    let auto_size = zero()
+    let rest = zero()
+    for r in list.runs {
+        let size = zero()
+        for i in 0..r.count {
+            let s = list.sizes[(r.first + i).to_u64()]
+            let min: Option<nt.base.Lu> = styles.resolve(s.min, known)
+            let max: Option<nt.base.Lu> = styles.resolve(s.max, known)
+            let one = match (min, max) {
+                (.Some(a), .Some(b)) => at_least_zero(a).max(b)
+                (.Some(a), .None) => at_least_zero(a)
+                (.None, .Some(b)) => at_least_zero(b)
+                (.None, .None) => zero()
+            }
+            if r.repeat is .AutoFill | .AutoFit { one = one.max(nt.base.Lu.from_px(1)) }
+            size = size.add(one).add(gap)
+        }
+        match r.repeat {
+            .Times(n) => { rest = rest.add(times(size, n)) }
+            _ => { auto_size = size }
+        }
+    }
+    rest = rest.sub(gap)
+    let limit: Option<nt.base.Lu> = if space.is_some() { space } else { most }
+    // As many as fit if the size has a limit, otherwise enough to fill the smallest size.
+    let n = match limit {
+        .Some(v) => (v.sub(rest).raw.to_i64() * 64 / auto_size.raw.to_i64()) >> 6
+        .None => ((known.sub(rest).raw.to_i64() * 64 / auto_size.raw.to_i64()) + 63) >> 6
+    }
+    std.num.clamp(n, 1, nt.style.MAX_TRACKS.to_i64()).to_u32()
+}

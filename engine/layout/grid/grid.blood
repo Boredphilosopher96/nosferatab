@@ -1,13 +1,762 @@
-/// Grid layout. Work package `layout-grid`. Until it is written, items are laid out as blocks.
+/// Grid layout, after Blink's grid_layout_algorithm.cc and grid_item.cc.
+///
+/// Columns are sized first, from the widths of the items, then rows, from the heights that items have
+/// in those columns. Where a column depends on a height, both are done once more. Everything is
+/// worked out from the start edge and turned around at the end for `direction: rtl`.
+///
+/// Not there yet: `subgrid`, whose axis counts as having no template.
 namespace nt.layout
 
-/// Lays out a grid container.
-priv fn layout_grid(mut w: Work, input: Input, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
-    layout_block(mut w, input, box, space, Flow.fresh()).result
+/// Where an item goes within its area, after Blink's AxisEdge.
+@derive(Copy, Eq)
+priv enum Edge { Start, Center, End, Baseline, LastBaseline }
+
+/// An item in one direction.
+@derive(Copy)
+priv struct ItemAxis {
+    span: Span
+    /// The sets it covers.
+    first_set: u32
+    end_set: u32
+    /// What the tracks it covers have among them.
+    flags: u16
+    /// As the style asks for, and what it comes to: baselines can't always be shared.
+    asked: Edge
+    edge: Edge
+    /// `auto` margins never push an item out over the start edge, nor does the end edge that stands
+    /// in for a last baseline.
+    is_safe: bool
+    auto_size: AutoSize
 }
 
-/// Content widths of a grid container, without its own padding and border. Limits on its own height
+@derive(Copy)
+priv struct GridItem {
+    box: BoxId
+    order: i32
+    axes: [ItemAxis; 2]
+    /// The widths found for it may change with the height of its rows.
+    by_height: bool
+    /// Smallest and largest size in the direction being sized, once measured.
+    sizes: Option<MinMax>
+}
+
+/// What the widths are worked out for.
+@derive(Copy, Eq)
+priv enum Pass { Layout, MinContent, MaxContent }
+
+priv struct Grid {
+    style: nt.base.StyleId
+    /// Padding and border at the start of each direction.
+    start: [nt.base.Lu; 2]
+    /// Content size of the container where it is known, and otherwise its limits.
+    space: [Option<nt.base.Lu>; 2]
+    least: [nt.base.Lu; 2]
+    most: [Option<nt.base.Lu>; 2]
+    items: Vec<GridItem>
+    axes: [Tracks; 2]
+    /// Scratch lists of sets and items.
+    grow: Vec<u32>
+    beyond: Vec<u32>
+    queue: Vec<u32>
+}
+
+// Setting up
+
+priv fn edge_of(input: Input, item: nt.base.StyleId, container: nt.base.StyleId, d: u64, is_replaced: bool) -> (Edge, AutoSize, bool) {
+    let own = input.styles.flex_of(item)
+    let parent = input.styles.flex_of(container)
+    let rtl = input.styles.text_of(container).rtl
+    let margin = input.styles.surround_of(item).margin
+    let (before, after) = if d == ROWS { (margin.top, margin.bottom) } else if rtl { (margin.right, margin.left) } else { (margin.left, margin.right) }
+    // Auto margins come before any alignment.
+    match (is_auto(before), is_auto(after)) {
+        (true, true) => return (.Center, .Fit, true)
+        (true, false) => return (.End, .Fit, true)
+        (false, true) => return (.Start, .Fit, true)
+        _ => {}
+    }
+    let how = if d == COLUMNS { own.justify_self } else { own.align_self }
+    if how == .Auto { how = if d == COLUMNS { parent.justify_items } else { parent.align_items } }
+    let turned = d == COLUMNS && input.styles.text_of(item).rtl != rtl
+    match how {
+        .Center => (.Center, .Fit, false)
+        .End | .FlexEnd => (.End, .Fit, false)
+        .Stretch => (.Start, .Stretch, false)
+        .Baseline => (.Baseline, .Fit, false)
+        .LastBaseline => (.LastBaseline, .Fit, true)
+        .SelfStart => (if turned { .End } else { .Start }, .Fit, false)
+        .SelfEnd => (if turned { .Start } else { .End }, .Fit, false)
+        .Left => (if rtl { .End } else { .Start }, .Fit, false)
+        .Right => (if rtl { .Start } else { .End }, .Fit, false)
+        .Normal | .Auto => (.Start, if is_replaced { .Fit } else { .Fill }, false)
+        _ => (.Start, .Fit, false)
+    }
+}
+
+priv fn item_axis(input: Input, c: BoxNode, container: nt.base.StyleId, d: u64) -> ItemAxis {
+    let (edge, auto_size, is_safe) = edge_of(input, c.style, container, d, c.kind == .Replaced)
+    ItemAxis { span: open_span(1), first_set: 0, end_set: 0, flags: 0, asked: edge, edge, is_safe, auto_size }
+}
+
+/// Finds the items, their places and the tracks. `space` and the limits have to be known before,
+/// since they decide how often `auto-fill` repeats.
+priv fn Grid.set_up(mut g: Grid, mut w: Work, input: Input, box: BoxId) {
+    let group = input.styles.grid_of(g.style)
+    let flex = input.styles.flex_of(g.style)
+    let is_ordered = true
+    let last_order: i32 = std.i32.MIN
+    let at = input.boxes.get(box).first
+    while !at.is_none() {
+        let id = at
+        let c = input.boxes.get(id)
+        at = c.next
+        if c.has(OUT_OF_FLOW) {
+            w.ledger.note(.Layout, .Visual, "css.position.absolute", c.node)
+            continue
+        }
+        let order = if c.has(ANONYMOUS) { 0 } else { input.styles.flex_of(c.style).order }
+        if order < last_order { is_ordered = false }
+        last_order = order
+        let axes: [ItemAxis; 2] = [item_axis(input, c, g.style, COLUMNS), item_axis(input, c, g.style, ROWS)]
+        g.items.push(GridItem { box: id, order, axes, by_height: false, sizes: .None })
+    }
+    if !is_ordered { g.items.sort_by({ (a: GridItem, b: GridItem) -> Ordering => a.order.cmp(b.order) }) }
+
+    let repeats: [u32; 2] = [0, 0]
+    for d in 0..2 {
+        let gap = gap_of(input.styles, flex, d, g.space[d])
+        repeats[d] = repetitions(input.styles, track_list(group, d), gap, g.space[d], g.least[d], g.most[d])
+    }
+    let grids: [Explicit; 2] = [explicit_grid(group, COLUMNS, repeats[COLUMNS]), explicit_grid(group, ROWS, repeats[ROWS])]
+    for i in 0..g.items.len() {
+        let place = input.styles.place_of(input.boxes.get(g.items[i].box).style)
+        for d in 0..2 { g.items[i].axes[d].span = span_of(group, d, grids[d], place) }
+    }
+    let before = place_items(mut g.items, grids, group.by_column, group.dense)
+    for d in 0..2 {
+        g.axes[d].ranges = build_ranges(group, d, grids[d], before[d], g.items)
+        for i in 0..g.items.len() {
+            if is_baseline(g.items[i].axes[d].asked) { g.axes[d].has_baselines = true }
+        }
+    }
+}
+
+@inline priv fn is_baseline(e: Edge) -> bool { e == .Baseline || e == .LastBaseline }
+
+priv fn gap_of(styles: nt.style.Styles, flex: nt.style.FlexGroup, d: u64, space: Option<nt.base.Lu>) -> nt.base.Lu {
+    styles.resolve(if d == COLUMNS { flex.column_gap } else { flex.row_gap }, space ?? zero()) ?? zero()
+}
+
+priv fn content_alignment(flex: nt.style.FlexGroup, d: u64) -> nt.style.Align { if d == COLUMNS { flex.justify_content } else { flex.align_content } }
+
+priv fn Grid.make_sets(mut g: Grid, input: Input, d: u64) {
+    build_sets(mut g.axes[d], input.styles, input.styles.grid_of(g.style), d, gap_of(input.styles, input.styles.flex_of(g.style), d, g.space[d]), g.space[d])
+}
+
+priv fn Grid.align(mut g: Grid, input: Input, d: u64) {
+    g.axes[d].align(content_alignment(input.styles.flex_of(g.style), d), input.styles.text_of(g.style).rtl, g.space[d], g.start[d])
+}
+
+/// Starts one direction over. InitializeTrackSizes in Blink.
+priv fn Grid.start_axis(mut g: Grid, input: Input, d: u64) {
+    g.make_sets(input, d)
+    for i in 0..g.items.len() {
+        let a = g.items[i].axes[d]
+        let first = g.axes[d].range_at(a.span.start.to_u32())
+        let last = first
+        a.flags = 0
+        while true {
+            a.flags = a.flags | g.axes[d].ranges[last].flags
+            let r = g.axes[d].ranges[last]
+            if r.start + r.count >= a.span.end.to_u32() { break }
+            last += 1
+        }
+        a.first_set = g.axes[d].ranges[first].first_set
+        a.end_set = g.axes[d].ranges[last].first_set + g.axes[d].ranges[last].sets
+        g.items[i].axes[d] = a
+    }
+    if g.axes[d].flags & UNSETTLED == 0 { g.align(input, d) } else { g.axes[d].note_limits(g.start[d]) }
+    g.forget_baselines(d)
+}
+
+priv fn Grid.forget_baselines(mut g: Grid, d: u64) {
+    if !g.axes[d].has_baselines { return }
+    g.axes[d].first_baselines = Vec.filled(g.axes[d].sets.len(), .None)
+    g.axes[d].last_baselines = Vec.filled(g.axes[d].sets.len(), .None)
+}
+
+// Measuring items
+
+/// Size of the item's area in one direction, if known.
+priv fn Grid.area(g: Grid, i: u64, d: u64) -> Option<nt.base.Lu> {
+    let a = g.items[i].axes[d]
+    match g.axes[d].size_of(a.first_set, a.end_set) {
+        .Some(v) => .Some(if is_saturated(v) { zero() } else { v })
+        .None => .None
+    }
+}
+
+priv fn item_space(item: GridItem, width: Option<nt.base.Lu>, height: Option<nt.base.Lu>) -> Space {
+    Space {
+        available_inline: width ?? zero(), percent_inline: width, available_block: height, percent_block: height
+        auto_inline: if width.is_some() { item.axes[COLUMNS].auto_size } else { .Fit }, auto_block: item.axes[ROWS].auto_size, ..Space.new()
+    }
+}
+
+/// The space for sizing tracks in one direction, where only the other is known.
+/// CreateConstraintSpaceForMeasure in Blink.
+priv fn Grid.measure_space(g: Grid, i: u64, d: u64) -> Space {
+    if d == COLUMNS { item_space(g.items[i], .None, g.area(i, ROWS)) } else { item_space(g.items[i], g.area(i, COLUMNS), .None) }
+}
+
+/// An item's margins from the start of the direction, in a container that wide.
+priv fn Grid.margins(g: Grid, input: Input, i: u64, d: u64, width: Option<nt.base.Lu>) -> (nt.base.Lu, nt.base.Lu) {
+    let m = margins_of(input, input.boxes.get(g.items[i].box).style, width ?? zero())
+    if d == ROWS { (m.top, m.bottom) } else if input.styles.text_of(g.style).rtl { (m.right, m.left) } else { (m.left, m.right) }
+}
+
+/// Smallest and largest size of an item without margins. Heights have only one.
+priv fn Grid.sizes(mut g: Grid, mut w: Work, input: Input, i: u64, d: u64) -> MinMax needs { nt.text.Shaper } {
+    if g.items[i].sizes is .Some(m) { return m }
+    let box = g.items[i].box
+    let space = g.measure_space(i, d)
+    let m = if d == COLUMNS {
+        let widths = min_max_in(mut w, input, box, space)
+        if widths.by_height { g.items[i].by_height = true }
+        widths
+    } else {
+        let h = w.item(layout_box(mut w, input, box, space, Flow.fresh()).result).size.h
+        MinMax { min: h, max: h }
+    }
+    g.items[i].sizes = .Some(m)
+    m
+}
+
+/// The size that an item needs at least in tracks with an automatic minimum.
+@derive(Copy)
+priv struct Minimum {
+    size: nt.base.Lu
+    /// It comes from the content or the box's own size, not from `min-width` or `min-height`.
+    is_content: bool
+    /// It may not exceed the largest size of the tracks.
+    is_limited: bool
+}
+
+/// CalculateIntrinsicMinimumContribution in Blink.
+priv fn Grid.minimum(mut g: Grid, mut w: Work, input: Input, i: u64, d: u64) -> Minimum needs { nt.text.Shaper } {
+    let a = g.items[i].axes[d]
+    let box = g.items[i].box
+    let row = input.boxes.get(box)
+    let s = input.styles.box_of(row.style)
+    match if d == COLUMNS { s.width } else { s.height } {
+        .Px(_) | .MinContent => return Minimum { size: g.sizes(mut w, input, i, d).min, is_content: true, is_limited: false }
+        .MaxContent => return Minimum { size: g.sizes(mut w, input, i, d).max, is_content: true, is_limited: false }
+        _ => {}
+    }
+    let least = if d == COLUMNS { s.min_width } else { s.min_height }
+    let overflow = if d == COLUMNS { s.overflow_x } else { s.overflow_y }
+    let scrolls = overflow != .Visible && overflow != .Clip
+    let may_vanish = a.flags & AUTO_MIN == 0 || a.flags & FLEX_MAX != 0 && a.span.size() > 1
+    if is_auto(least) && !scrolls && !may_vanish {
+        return Minimum { size: g.sizes(mut w, input, i, d).min, is_content: true, is_limited: true }
+    }
+    let space = g.measure_space(i, d)
+    let edges = edges_of(input, row.style, space.percent_inline ?? zero())
+    let f = Frame { edges: if d == COLUMNS { across(edges) } else { down(edges) }, border_box: s.box_sizing == .BorderBox }
+    // What a replaced element has for a content width is its width.
+    let v: Option<nt.base.Lu> = if d == COLUMNS && row.kind == .Replaced && is_keyword(least) { .Some(min_max_in(mut w, input, box, space).max) }
+        else if d == COLUMNS { width_for(mut w, input, box, space, edges, least, .Min, f, .None) }
+        else { fixed_size(input, least, space.percent_block, .Min, f) }
+    Minimum { size: v ?? f.edges, is_content: false, is_limited: false }
+}
+
+/// What the item asks of its tracks, margins included. ContributionSizeForGridItem in Blink.
+priv fn Grid.contribution(mut g: Grid, mut w: Work, input: Input, i: u64, d: u64, k: Step) -> nt.base.Lu needs { nt.text.Shaper } {
+    let width: Option<nt.base.Lu> = if d == COLUMNS { .None } else { g.area(i, COLUMNS) }
+    let (before, after) = g.margins(input, i, d, width)
+    let margins = before.add(after)
+    if k == .IntrinsicMin {
+        let m = g.minimum(mut w, input, i, d)
+        if !m.is_content { return at_least_zero(m.size.add(margins)) }
+        let shim = g.shim(mut w, input, i, d, m.size, before, after)
+        let size = m.size.add(shim).add(margins)
+        if m.is_limited && g.axes[d].size_of(g.items[i].axes[d].first_set, g.items[i].axes[d].end_set) is .Some(most) {
+            let edges = edges_of(input, input.boxes.get(g.items[i].box).style, width ?? zero())
+            size = size.min(most.max(margins.add(shim).add(if d == COLUMNS { across(edges) } else { down(edges) })))
+        }
+        return at_least_zero(size)
+    }
+    let m = g.sizes(mut w, input, i, d)
+    let size = if k == .ContentMin || k == .IntrinsicMax { m.min } else { m.max }
+    at_least_zero(size.add(g.shim(mut w, input, i, d, size, before, after)).add(margins))
+}
+
+// Baselines
+
+/// From the start of the item to its baseline, or for the last one, from there to the end. Text runs
+/// along columns, so there only an edge of the box can serve as the baseline.
+priv fn own_baseline(input: Input, g: Grid, i: u64, d: u64, item: Item, width: nt.base.Lu) -> nt.base.Lu {
+    let is_last = g.items[i].axes[d].asked == .LastBaseline
+    if d == COLUMNS {
+        let v = if input.styles.text_of(g.style).rtl { width } else { zero() }
+        return if is_last { width.sub(v) } else { v }
+    }
+    let v = baseline_of(item, is_last)
+    if is_last { item.size.h.sub(v) } else { v }
+}
+
+/// The first or last baseline, or else the bottom edge.
+priv fn baseline_of(item: Item, is_last: bool) -> nt.base.Lu {
+    (if is_last { item.last_baseline } else { item.first_baseline }) ?? item.size.h
+}
+
+priv fn Grid.shared_baseline(g: Grid, i: u64, d: u64) -> Option<nt.base.Lu> {
+    let a = g.items[i].axes[d]
+    if a.first_set == a.end_set { return .None }
+    if a.asked == .LastBaseline { g.axes[d].last_baselines[(a.end_set - 1).to_u64()] } else { g.axes[d].first_baselines[a.first_set.to_u64()] }
+}
+
+/// Room that an item needs before itself to bring its baseline to the shared one.
+priv fn Grid.shim(mut g: Grid, mut w: Work, input: Input, i: u64, d: u64, size: nt.base.Lu, before: nt.base.Lu, after: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
+    let a = g.items[i].axes[d]
+    if !is_baseline(a.edge) { return zero() }
+    let .Some(shared) = g.shared_baseline(i, d) else { return zero() }
+    let item = if d == COLUMNS { w.item(ResultId.none()) } else {
+        w.item(layout_box(mut w, input, g.items[i].box, g.measure_space(i, d), Flow.fresh()).result)
+    }
+    shared.sub(own_baseline(input, g, i, d, item, size)).sub(if a.asked == .LastBaseline { after } else { before })
+}
+
+/// Finds the baselines that items share in each set. Before the tracks are sized, only the other
+/// direction of the area is known; at the end, both are. ComputeGridItemBaselines in Blink.
+priv fn Grid.find_baselines(mut g: Grid, mut w: Work, input: Input, d: u64, is_final: bool) needs { nt.text.Shaper } {
+    if !g.axes[d].has_baselines { return }
+    g.forget_baselines(d)
+    for i in 0..g.items.len() {
+        let a = g.items[i].axes[d]
+        if !is_baseline(a.asked) || a.first_set == a.end_set { continue }
+        let box = g.items[i].box
+        let style = input.boxes.get(box).style
+        let s = input.styles.box_of(style)
+        let space = if is_final { item_space(g.items[i], g.area(i, COLUMNS), g.area(i, ROWS)) } else { g.measure_space(i, d) }
+        let item = w.item(ResultId.none())
+        let width = zero()
+        if space.percent_inline.is_some() {
+            item = w.item(layout_box(mut w, input, box, space, Flow.fresh()).result)
+            width = item.size.w
+        } else {
+            width = if input.boxes.get(box).kind == .Replaced { min_max_in(mut w, input, box, space).max } else { least_width(mut w, input, box, space) }
+        }
+        let is_made_up = d == COLUMNS || item.first_baseline.is_none()
+        a.edge = a.asked
+        if is_made_up && a.flags & (INTRINSIC_MIN | INTRINSIC_MAX | FLEX_MAX) != 0 && follows_area(s, d) {
+            a.edge = if a.asked == .LastBaseline { .End } else { .Start }
+        }
+        g.items[i].axes[d] = a
+        if !is_baseline(a.edge) { continue }
+        let (before, after) = g.margins(input, i, d, space.percent_inline)
+        let own = own_baseline(input, g, i, d, item, width)
+        if a.asked == .LastBaseline {
+            let at = (a.end_set - 1).to_u64()
+            g.axes[d].last_baselines[at] = .Some(raised(g.axes[d].last_baselines[at], own.add(after)))
+        } else {
+            let at = a.first_set.to_u64()
+            g.axes[d].first_baselines[at] = .Some(raised(g.axes[d].first_baselines[at], own.add(before)))
+        }
+    }
+}
+
+/// The width of a box in a container of unknown width: an automatic one is the smallest, and one that
+/// can't be resolved is as small as its limits allow. ComputeInlineSizeForFragment in Blink.
+priv fn least_width(mut w: Work, input: Input, box: BoxId, space: Space) -> nt.base.Lu needs { nt.text.Shaper } {
+    let style = input.boxes.get(box).style
+    let s = input.styles.box_of(style)
+    let edges = edges_of(input, style, zero())
+    let f = Frame { edges: across(edges), border_box: s.box_sizing == .BorderBox }
+    let wanted: nt.css.Length = if is_auto(s.width) { .MinContent } else { s.width }
+    let known = width_for(mut w, input, box, space, edges, wanted, .Main, f, .None)
+    let has_ratio_width = s.aspect_ratio > 0.0 && is_keyword(wanted) && !clips(s) && (!is_auto(s.height) || space.auto_block == .Stretch)
+        && height_of(input, style, space, edges, .None, .None).is_some()
+    let natural_least: Option<nt.base.Lu> = if has_ratio_width { .Some(plain_content_widths(mut w, input, box, space, edges).min) } else { .None }
+    let (least, most) = width_limits(mut w, input, box, space, edges, .None, natural_least)
+    clamp_to(known ?? least, least, most)
+}
+
+@inline priv fn raised(v: Option<nt.base.Lu>, by: nt.base.Lu) -> nt.base.Lu { if v is .Some(x) { x.max(by) } else { by } }
+
+/// Whether the item's own size refers to that of its area.
+priv fn follows_area(s: nt.style.BoxGroup, d: u64) -> bool {
+    if d == COLUMNS { refers_to_container(s.width) || refers_to_container(s.min_width) || refers_to_container(s.max_width) }
+        else { refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height) }
+}
+
+// Sizing tracks
+
+/// Raises the sizes that `k` stands for until the items in `queue[from..to]` fit.
+/// IncreaseTrackSizesToAccommodateGridItems in Blink.
+priv fn Grid.accommodate(mut g: Grid, mut w: Work, input: Input, d: u64, from: u64, to: u64, k: Step, is_flexible: bool) needs { nt.text.Shaper } {
+    let is_needed = false
+    for i in 0..g.axes[d].sets.len() {
+        g.axes[d].sets[i].planned = .None
+        if applies(g.axes[d].sets[i], k) { is_needed = true }
+    }
+    if !is_needed && k != .IntrinsicMax { return }
+    for q in from..to {
+        let i = g.queue[q].to_u64()
+        let a = g.items[i].axes[d]
+        g.grow.clear()
+        g.beyond.clear()
+        let factors: f32 = 0.0
+        let covered = times(g.axes[d].gap, a.span.size() - 1)
+        for n in a.first_set..a.end_set {
+            let s = g.axes[d].sets[n.to_u64()]
+            covered = covered.add(if raises_limits(k) { s.used_growth() } else { s.base })
+            if is_flexible && s.flags & FLEX_MAX == 0 || !applies(s, k) { continue }
+            if s.planned.is_none() { g.axes[d].sets[n.to_u64()].planned = .Some(zero()) }
+            if is_flexible { factors += s.factor() }
+            g.grow.push(n)
+            if grows_beyond_limit(s, k) { g.beyond.push(n) }
+        }
+        if g.grow.is_empty() { continue }
+        let extra = at_least_zero(g.contribution(mut w, input, i, d, k).sub(covered))
+        if extra.raw == 0 { continue }
+        if g.grow.len() == 1 {
+            // One set takes everything, whatever its limit.
+            g.beyond.clear()
+            g.beyond.push(g.grow[0])
+        } else if g.beyond.is_empty() {
+            for n in g.grow { g.beyond.push(n) }
+        }
+        let by_factor = is_flexible && factors.abs() >= TINY
+        share_space(mut g.axes[d].sets, .Some(extra), if by_factor { factors } else { 0.0 }, k, mut g.grow, g.beyond, !by_factor)
+        for n in g.grow {
+            let s = g.axes[d].sets[n.to_u64()]
+            g.axes[d].sets[n.to_u64()].planned = .Some(raised(s.planned, s.incurred))
+        }
+    }
+    for i in 0..g.axes[d].sets.len() {
+        let s = g.axes[d].sets[i]
+        s.grows_freely = false
+        if s.planned is .Some(more) {
+            if raises_limits(k) {
+                s.grows_freely = k == .IntrinsicMax && s.growth.is_none()
+                s.growth = .Some(s.used_growth().add(more))
+            } else { s.set_base(s.base.add(more)) }
+        }
+        g.axes[d].sets[i] = s
+    }
+}
+
+/// Place of an item in the order that intrinsic sizes are resolved in.
+priv fn Grid.rank(g: Grid, d: u64, i: u32) -> u32 {
+    let a = g.items[i.to_u64()].axes[d]
+    if a.flags & FLEX_MAX != 0 { std.u32.MAX } else { a.span.size() }
+}
+
+/// ResolveIntrinsicTrackSizes in Blink.
+priv fn Grid.fit_items(mut g: Grid, mut w: Work, input: Input, d: u64) needs { nt.text.Shaper } {
+    g.queue.clear()
+    for i in 0..g.items.len() {
+        if g.items[i].axes[d].flags & (INTRINSIC_MIN | INTRINSIC_MAX) != 0 { g.queue.push(i.to_u32()) }
+    }
+    // Small spans first, so that large ones only add what is still missing. All items over a
+    // flexible track come last and together.
+    let is_sorted = true
+    for q in 1..std.num.max(g.queue.len(), 1) { if g.rank(d, g.queue[q]) < g.rank(d, g.queue[q - 1]) { is_sorted = false } }
+    if !is_sorted {
+        let ranks: Vec<(u32, u32)> = [(g.rank(d, i), i) for i in g.queue]
+        ranks.sort()
+        for q in 0..ranks.len() { g.queue[q] = ranks[q].1 }
+    }
+    let from: u64 = 0
+    while from < g.queue.len() {
+        let size = g.rank(d, g.queue[from])
+        let to = from
+        while to < g.queue.len() && g.rank(d, g.queue[to]) == size { to += 1 }
+        let is_flexible = size == std.u32.MAX
+        for k in [Step.IntrinsicMin, .ContentMin, .MaxContentMin] { g.accommodate(mut w, input, d, from, to, k, is_flexible) }
+        if !is_flexible {
+            for k in [Step.IntrinsicMax, .MaxContentMax] { g.accommodate(mut w, input, d, from, to, k, false) }
+        }
+        from = to
+    }
+}
+
+/// Space not used yet, `None` for infinite. DetermineFreeSpace in Blink.
+priv fn Grid.free_space(g: Grid, d: u64, pass: Pass) -> Option<nt.base.Lu> {
+    if d == COLUMNS {
+        if pass == .MaxContent { return .None }
+        if pass == .MinContent { return .Some(zero()) }
+    }
+    if g.space[d] is .Some(v) { .Some(at_least_zero(v.sub(g.axes[d].used()))) } else { .None }
+}
+
+/// Sizes all tracks of one direction. ComputeUsedTrackSizes in Blink.
+priv fn Grid.size_tracks(mut g: Grid, mut w: Work, input: Input, d: u64, pass: Pass) needs { nt.text.Shaper } {
+    g.make_sets(input, d)
+    for i in 0..g.items.len() { g.items[i].sizes = .None }
+    let flags = g.axes[d].flags
+    if flags & (INTRINSIC_MIN | INTRINSIC_MAX) != 0 { g.fit_items(mut w, input, d) }
+    g.grow.clear()
+    for i in 0..g.axes[d].sets.len() {
+        let s = g.axes[d].sets[i]
+        g.axes[d].sets[i].growth = .Some(s.used_growth())
+        g.grow.push(i.to_u32())
+    }
+
+    // Grow all tracks up to their limits.
+    let free = g.free_space(d, pass)
+    if has_room(free) {
+        share_space(mut g.axes[d].sets, free, 0.0, .FreeSpace, mut g.grow, g.beyond, false)
+        for i in 0..g.axes[d].sets.len() {
+            let s = g.axes[d].sets[i]
+            s.set_base(s.base.add(s.incurred))
+            g.axes[d].sets[i] = s
+        }
+    }
+
+    if flags & FLEX_MAX != 0 { g.expand_flexible(mut w, input, d, pass) }
+
+    // Stretch the automatic ones. StretchAutoTracks in Blink.
+    let how = content_alignment(input.styles.flex_of(g.style), d)
+    if flags & AUTO_MAX == 0 || how != .Normal && how != .Stretch { return }
+    g.grow.clear()
+    for i in 0..g.axes[d].sets.len() {
+        if g.axes[d].sets[i].flags & (AUTO_MAX | LIMITED) == AUTO_MAX { g.grow.push(i.to_u32()) }
+    }
+    let rest = g.free_space(d, pass) ?? g.least[d].sub(g.axes[d].used())
+    if g.grow.is_empty() || rest.raw <= 0 { return }
+    g.beyond.clear()
+    for n in g.grow { g.beyond.push(n) }
+    share_space(mut g.axes[d].sets, .Some(rest), 0.0, .FreeSpace, mut g.grow, g.beyond, true)
+    for n in g.grow {
+        let s = g.axes[d].sets[n.to_u64()]
+        s.set_base(s.base.add(s.incurred))
+        g.axes[d].sets[n.to_u64()] = s
+    }
+}
+
+/// ExpandFlexibleTracks in Blink.
+priv fn Grid.expand_flexible(mut g: Grid, mut w: Work, input: Input, d: u64, pass: Pass) needs { nt.text.Shaper } {
+    let free = g.free_space(d, pass)
+    if !has_room(free) { return }
+    let fr: f32 = 0.0
+    if free.is_some() {
+        fr = fr_size(g.axes[d], 0, g.axes[d].sets.len(), g.space[d] ?? zero(), mut g.queue)
+    } else {
+        // Without a size to fill, 1fr is as large as the item that needs most asks for.
+        for i in 0..g.items.len() {
+            let a = g.items[i].axes[d]
+            if a.flags & FLEX_MAX == 0 { continue }
+            let wanted = g.contribution(mut w, input, i, d, .MaxContentMax)
+            fr = fr.max(fr_size(g.axes[d], a.first_set.to_u64(), a.end_set.to_u64(), wanted, mut g.queue))
+        }
+        for s in g.axes[d].sets {
+            if s.flags & FLEX_MAX != 0 { fr = fr.max(s.base.raw.to_f32() / s.factor().max(s.count.to_f32())) }
+        }
+    }
+    g.axes[d].expand(fr)
+}
+
+/// Brings one direction to its final sizes. With `watches` set, returns whether that changed the
+/// area of an item whose width depends on it. CompleteTrackSizingAlgorithm in Blink.
+priv fn Grid.complete_axis(mut g: Grid, mut w: Work, input: Input, d: u64, pass: Pass, watches: bool) -> bool needs { nt.text.Shaper } {
+    g.find_baselines(mut w, input, d, false)
+    if g.axes[d].flags & UNSETTLED == 0 { return false }
+    g.size_tracks(mut w, input, d, pass)
+    let before: Vec<Option<nt.base.Lu>> = if watches { [if x.by_height { g.axes[d].size_of(x.axes[d].first_set, x.axes[d].end_set) } else { .None } for x in g.items] } else { [] }
+    g.align(input, d)
+    if !watches { return false }
+    for i in 0..g.items.len() {
+        let x = g.items[i]
+        if x.by_height && before[i] != g.axes[d].size_of(x.axes[d].first_set, x.axes[d].end_set) { return true }
+    }
+    false
+}
+
+// Entry points
+
+priv fn new_grid(style: nt.base.StyleId, start: [nt.base.Lu; 2]) -> Grid {
+    Grid {
+        style, start, space: [.None, .None], least: [zero(), zero()], most: [.None, .None]
+        items: [], axes: [Tracks.new(), Tracks.new()], grow: [], beyond: [], queue: []
+    }
+}
+
+/// `min-height` and `max-height` as content sizes.
+priv fn Grid.limit_height(mut g: Grid, input: Input, space: Space, edges: nt.style.Sides<nt.base.Lu>) {
+    let s = input.styles.box_of(g.style)
+    let f = Frame { edges: down(edges), border_box: s.box_sizing == .BorderBox }
+    let least = fixed_size(input, s.min_height, space.percent_block, .Min, f) ?? f.edges
+    g.least[ROWS] = at_least_zero(least.sub(f.edges))
+    if fixed_size(input, s.max_height, space.percent_block, .Max, f) is .Some(v) { g.most[ROWS] = .Some(at_least_zero(v.max(least).sub(f.edges))) }
+}
+
+/// Lays out a grid container. ComputeGridGeometry and PlaceGridItems in Blink.
+priv fn layout_grid(mut w: Work, input: Input, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
+    let style = input.boxes.get(box).style
+    let edges = edges_of(input, style, space.percent_inline ?? zero())
+    let width = width_of(mut w, input, box, space, edges)
+    let rtl = input.styles.text_of(style).rtl
+    let flex = input.styles.flex_of(style)
+    let known = height_of(input, style, space, edges, .None, .Some(width))
+    let g = new_grid(style, [if rtl { edges.right } else { edges.left }, edges.top])
+    g.space[COLUMNS] = .Some(at_least_zero(width.sub(across(edges))))
+    if known is .Some(h) && !space.indefinite_block { g.space[ROWS] = .Some(at_least_zero(h.sub(down(edges)))) }
+    g.limit_height(input, space, edges)
+    g.set_up(mut w, input, box)
+
+    g.start_axis(input, COLUMNS)
+    g.start_axis(input, ROWS)
+    let _none = g.complete_axis(mut w, input, COLUMNS, .Layout, false)
+    let again = g.complete_axis(mut w, input, ROWS, .Layout, true)
+    let content = g.axes[ROWS].total().add(down(edges))
+    let height = height_of(input, style, space, edges, .Some(content), .Some(width)) ?? content
+    let s = input.styles.box_of(style)
+    if g.space[ROWS].is_none() || s.aspect_ratio > 0.0 && !clips(s) && is_auto(s.min_height) {
+        // The height is settled now, which may be more or less than the rows need.
+        let inner = at_least_zero(height.sub(down(edges)))
+        g.space[ROWS] = .Some(inner)
+        g.least[ROWS] = inner
+        g.most[ROWS] = .Some(inner)
+        if refers_to_container(flex.row_gap) || g.axes[ROWS].flags & BY_SPACE != 0 || space.indefinite_block && known.is_some() { again = true }
+        if !again && flex.align_content != .Normal { g.align(input, ROWS) }
+    }
+    if again {
+        for d in 0..2 {
+            g.start_axis(input, d)
+            let _done = g.complete_axis(mut w, input, d, .Layout, false)
+        }
+    }
+    g.find_baselines(mut w, input, COLUMNS, true)
+    g.find_baselines(mut w, input, ROWS, true)
+    g.place(mut w, input, box, width, height)
+}
+
+/// Lays out every item in its area and closes the box.
+priv fn Grid.place(mut g: Grid, mut w: Work, input: Input, box: BoxId, width: nt.base.Lu, height: nt.base.Lu) -> ResultId needs { nt.text.Shaper } {
+    let rtl = input.styles.text_of(g.style).rtl
+    let mark = w.begin()
+    let ends = Ends { first: .None, last: .None }
+    for i in 0..g.items.len() {
+        let x = g.items[i]
+        let c = input.boxes.get(x.box)
+        let area = nt.base.Size { w: g.area(i, COLUMNS) ?? zero(), h: g.area(i, ROWS) ?? zero() }
+        let result = layout_box(mut w, input, x.box, item_space(x, .Some(area.w), .Some(area.h)), Flow.fresh()).result
+        let item = w.item(result)
+        let across_ = g.offset(input, i, COLUMNS, area.w, item.size.w, area.w, item)
+        let y = g.offset(input, i, ROWS, area.h, item.size.h, area.w, item)
+        ends.see(input, x, item, y)
+        let at = nt.base.Point { x: if rtl { width.sub(across_).sub(item.size.w) } else { across_ }, y }
+        if c.has(RELATIVE) {
+            let moved = relative_offset(input, c.style, area.w, .Some(area.h))
+            at = nt.base.Point { x: at.x.add(moved.x), y: at.y.add(moved.y) }
+        }
+        w.put(result, at)
+    }
+    let item = Item.new(.Box, box, nt.base.Size { w: width, h: height })
+    item.first_baseline = g.container_baseline(ends.first, false)
+    item.last_baseline = g.container_baseline(ends.last, true)
+    if clips(input.styles.box_of(g.style)) { item.keep_baselines_inside() }
+    w.finish(mark, item)
+}
+
+/// Where the item's border box starts in the container. AlignmentOffset in Blink.
+priv fn Grid.offset(g: Grid, input: Input, i: u64, d: u64, room: nt.base.Lu, size: nt.base.Lu, width: nt.base.Lu, item: Item) -> nt.base.Lu {
+    let a = g.items[i].axes[d]
+    let start = g.axes[d].offsets[a.first_set.to_u64()]
+    let (before, after) = g.margins(input, i, d, .Some(width))
+    let free = room.sub(size).sub(before).sub(after)
+    if a.is_safe { free = at_least_zero(free) }
+    start.add(match a.edge {
+        .Start => before
+        .Center => before.add(half(free))
+        .End => before.add(free)
+        .Baseline | .LastBaseline => {
+            let shift = (g.shared_baseline(i, d) ?? zero()).sub(own_baseline(input, g, i, d, item, size))
+            if a.asked == .LastBaseline { room.sub(shift).sub(size) } else { shift }
+        }
+    })
+}
+
+/// The container's own baselines when no item shares one in its first or last row: those of the
+/// items that come first and last in the grid. GridBaselineAccumulator in Blink.
+@derive(Copy)
+priv struct Ends { first: Option<(ItemPlace, nt.base.Lu)>, last: Option<(ItemPlace, nt.base.Lu)> }
+
+@derive(Copy)
+priv struct ItemPlace { rows: Span, columns: Span }
+
+priv fn Ends.see(mut e: Ends, input: Input, x: GridItem, item: Item, y: nt.base.Lu) {
+    let at = ItemPlace { rows: x.axes[ROWS].span, columns: x.axes[COLUMNS].span }
+    let is_first = match e.first {
+        .Some((p, _)) => (at.rows.start, at.columns.start) < (p.rows.start, p.columns.start)
+        .None => true
+    }
+    if is_first { e.first = .Some((at, y.add(baseline_of(item, false)))) }
+    let is_last = match e.last {
+        .Some((p, _)) => (at.rows.end, at.columns.end) >= (p.rows.end, p.columns.end)
+        .None => true
+    }
+    if is_last { e.last = .Some((at, y.add(baseline_of(item, true)))) }
+}
+
+priv fn Grid.container_baseline(g: Grid, fallback: Option<(ItemPlace, nt.base.Lu)>, is_last: bool) -> Option<nt.base.Lu> {
+    let t = g.axes[ROWS]
+    if t.has_baselines && !g.items.is_empty() {
+        let set = if is_last { 0 } else { std.u32.MAX }
+        for x in g.items { set = if is_last { std.num.max(set, x.axes[ROWS].end_set) } else { std.num.min(set, x.axes[ROWS].first_set) } }
+        if is_last && set > 0 { set -= 1 }
+        if set.to_u64() < t.sets.len() {
+            let first: Option<nt.base.Lu> = if t.first_baselines[set.to_u64()] is .Some(v) { .Some(t.offsets[set.to_u64()].add(v)) } else { .None }
+            let last: Option<nt.base.Lu> = if t.last_baselines[set.to_u64()] is .Some(v) {
+                .Some(t.offsets[set.to_u64()].add(t.size_of(set, set + 1) ?? zero()).sub(v))
+            } else { .None }
+            let found = if is_last { or_else(last, first) } else { or_else(first, last) }
+            if found.is_some() { return found }
+        }
+    }
+    match fallback { .Some((_, v)) => .Some(v), .None => .None }
+}
+
+/// Content widths of a grid container, without its own padding and border. Limits on its own size
 /// resolve in `space`, and percentage heights of the items refer to `inner_height`.
-priv fn grid_widths(mut w: Work, input: Input, box: BoxId, _space: Space, inner_height: Option<nt.base.Lu>) -> MinMax needs { nt.text.Shaper } {
-    children_widths(mut w, input, box, inner_height, (zero(), zero()))
+/// GridLayoutAlgorithm::ComputeMinMaxSizes in Blink.
+priv fn grid_widths(mut w: Work, input: Input, box: BoxId, space: Space, inner_height: Option<nt.base.Lu>) -> MinMax needs { nt.text.Shaper } {
+    let style = input.boxes.get(box).style
+    let edges = edges_of(input, style, space.percent_inline ?? zero())
+    let g = new_grid(style, [zero(), zero()])
+    g.space[ROWS] = inner_height
+    g.limit_height(input, space, edges)
+    let s = input.styles.box_of(style)
+    let f = Frame { edges: across(edges), border_box: s.box_sizing == .BorderBox }
+    let least = fixed_size(input, s.min_width, space.percent_inline, .Min, f) ?? f.edges
+    let most = fixed_size(input, s.max_width, space.percent_inline, .Max, f)
+    if s.aspect_ratio > 0.0 && is_auto(s.width) && space.auto_inline != .Stretch {
+        let (from_min, from_max) = limits_from_heights(input, style, space, edges)
+        least = least.max(capped(from_min, most))
+        if from_max is .Some(v) { most = .Some(capped(v, most)) }
+    }
+    g.least[COLUMNS] = at_least_zero(least.sub(f.edges))
+    if most is .Some(v) { g.most[COLUMNS] = .Some(at_least_zero(v.max(least).sub(f.edges))) }
+    g.set_up(mut w, input, box)
+
+    let large = g.total_width(mut w, input, .MaxContent)
+    let small = g.total_width(mut w, input, .MinContent)
+    let by_height = false
+    for x in g.items { if x.by_height { by_height = true } }
+    MinMax { min: small.min(large), max: large.max(small), by_height }
+}
+
+priv fn Grid.total_width(mut g: Grid, mut w: Work, input: Input, pass: Pass) -> nt.base.Lu needs { nt.text.Shaper } {
+    g.start_axis(input, COLUMNS)
+    g.start_axis(input, ROWS)
+    let _none = g.complete_axis(mut w, input, COLUMNS, pass, false)
+    let needs_rows = false
+    for x in g.items { if x.by_height { needs_rows = true } }
+    if needs_rows && g.complete_axis(mut w, input, ROWS, pass, true) {
+        g.start_axis(input, COLUMNS)
+        let _done = g.complete_axis(mut w, input, COLUMNS, pass, false)
+    }
+    g.axes[COLUMNS].total()
 }
