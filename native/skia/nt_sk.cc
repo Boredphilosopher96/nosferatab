@@ -1,5 +1,6 @@
 #include "nt_sk.h"
 #include "nt_sk_canvas.h"
+#include "nt_sk_image.h"
 
 #include <cmath>
 #include <condition_variable>
@@ -12,13 +13,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "include/codec/SkBmpDecoder.h"
-#include "include/codec/SkCodec.h"
-#include "include/codec/SkGifDecoder.h"
-#include "include/codec/SkIcoDecoder.h"
-#include "include/codec/SkJpegDecoder.h"
-#include "include/codec/SkPngDecoder.h"
-#include "include/codec/SkWebpDecoder.h"
 #include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorFilter.h"
@@ -30,7 +24,6 @@
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkFontParameters.h"
 #include "include/core/SkGraphics.h"
-#include "include/core/SkImage.h"
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPathBuilder.h"
@@ -165,16 +158,8 @@ SkFont sized(const Font &f, float size) {
   return r;
 }
 
-// ---- images
+// ---- pixels
 
-struct Image { sk_sp<SkImage> image; };
-Table<Image> &images() { static auto *t = new Table<Image>; return *t; }
-
-SkImageInfo pixel_info(uint32_t w, uint32_t h) {
-  static_assert(kN32_SkColorType == kRGBA_8888_SkColorType, "Skia's fast paths and the documented order must agree");
-  static SkColorSpace *srgb = SkColorSpace::MakeSRGB().release();
-  return SkImageInfo::Make(int(w), int(h), kN32_SkColorType, kPremul_SkAlphaType, sk_ref_sp(srgb));
-}
 bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
   constexpr int64_t kMax = 1 << 20;
   return uintptr_t(p) % 4 == 0 && w > 0 && h > 0 && w <= kMax && h <= kMax && stride >= w * 4 && stride % 4 == 0 &&
@@ -187,10 +172,11 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
 enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
-  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kOps
+  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer,
+  kImageTiles = 40, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kVerbs };
@@ -233,7 +219,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at++), op = head & 0xff;
     size_t n = head >> 8;
-    if (op == 0 || op >= kOps || n > words - at) return false;
+    if (op == 0 || op >= kOps || (op > kFilterLayer && op < kImageTiles) || n > words - at) return false;
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
                 op == kGradient || op == kFilterLayer;
@@ -247,6 +233,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kImage: if (word(p, 9) > 2) return false; break;
+      case kImageTiles: if (word(p, 1) > 2) return false; break;
       case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
       default: break;
@@ -384,18 +371,6 @@ void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
   for (size_t i = 0; i + 1 < x.size(); i += 2)
     canvas.clipRect({x[i] - reach, top - 1, x[i + 1] + reach, bottom + 1}, SkClipOp::kDifference, false);
 }
-void draw_image(SkCanvas &canvas, const uint8_t *p) {
-  sk_sp<SkImage> i = nt_sk_canvas_image(word(p, 0));
-  if (!i) i = nt_sk_picture(word(p, 0));
-  if (!i) return;
-  SkRect from = rect_at(p, 1), to = rect_at(p, 5);
-  SkSamplingOptions how[] = {SkSamplingOptions(SkFilterMode::kNearest), SkSamplingOptions(SkFilterMode::kLinear),
-                             SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNearest)};
-  // Only a part of an image must not blend with the pixels around that part.
-  bool whole = from.contains(SkRect::Make(i->bounds()));
-  SkPaint paint = fill(0xff);
-  canvas.drawImageRect(i.get(), from, to, how[word(p, 9)], &paint, whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
-}
 
 SkPaint shadow(uint32_t rgba, float sigma) {
   SkPaint p = fill(rgba);
@@ -502,7 +477,10 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
     case kGlyphs: draw_glyphs(canvas, p, n); break;
     case kClipInk: clip_ink(canvas, p, n); break;
-    case kImage: draw_image(canvas, p); break;
+    case kImage: draw_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5), word(p, 9)); break;
+    case kImageTiles:
+      draw_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)});
+      break;
     case kTransform3d: {
       float m[9];
       memcpy(m, p, sizeof m);
@@ -557,10 +535,6 @@ bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   return f != nullptr;
 }
 void nt_sk_glyph_ink(SkPaint *p) { p->setPathEffect(ink(0xff).refPathEffect()); }
-sk_sp<SkImage> nt_sk_picture(uint32_t id) {
-  auto i = images().get(id);
-  return i ? i->image : nullptr;
-}
 
 extern "C" {
 
@@ -724,25 +698,6 @@ size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *o, size_t cap) {
   return n;
 }
 
-int32_t nt_sk_image_add(const uint8_t *p, size_t n, nt_sk_image_info *o) {
-  static constexpr SkCodecs::Decoder kDecoders[] = {
-      SkPngDecoder::Decoder(), SkJpegDecoder::Decoder(), SkWebpDecoder::Decoder(),
-      SkGifDecoder::Decoder(), SkBmpDecoder::Decoder(), SkIcoDecoder::Decoder()};
-  *o = {};
-  std::unique_ptr<SkCodec> codec = SkCodec::MakeFromData(SkData::MakeWithCopy(p, n), kDecoders);
-  if (!codec) return 0;
-  uint32_t frames = uint32_t(std::max(1, codec->getFrameCount()));
-  sk_sp<SkImage> image = SkCodecs::DeferredImage(std::move(codec));
-  if (!image) return 0;
-  uint32_t w = uint32_t(image->width()), h = uint32_t(image->height());
-  *o = {images().add({std::move(image)}), w, h, frames};
-  return 1;
-}
-void nt_sk_image_drop(uint32_t id) {
-  std::unique_lock l(images().lock);
-  images().rows.erase(id);
-}
-
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words)) return 0;
@@ -756,8 +711,9 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8
   SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
 #endif
   // Pixels outside the tile's own size exist only as padding of the rows.
-  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride, &props);
+  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(pixel_info(t->w, t->h), pixels, stride, &props);
   if (!canvas) return 0;
+  drawing_corner = {t->x, t->y};
   canvas->translate(SkIntToScalar(-t->x), SkIntToScalar(-t->y));
   canvas->scale(t->scale, t->scale);
   for (size_t at = 0; at < words;) {

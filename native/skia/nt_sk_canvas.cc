@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorFilter.h"
@@ -26,6 +27,7 @@
 #include "include/encode/SkJpegEncoder.h"
 #include "include/encode/SkPngEncoder.h"
 #include "nt_sk.h"
+#include "nt_sk_image.h"
 
 namespace {
 
@@ -79,7 +81,7 @@ struct State {
 struct Canvas {
   std::recursive_mutex lock;  // a canvas can be drawn into itself
   sk_sp<SkSurface> surface;
-  sk_sp<SkImage> now;  // dropped before drawing, or Skia would copy the pixels first
+  sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
   sk_sp<SkImage> still;  // a copy, which has no surface
   bool opaque = false;
   std::vector<State> states{State{}};
@@ -220,10 +222,36 @@ SkSamplingOptions sampling(uint32_t quality) {
     default: return SkSamplingOptions(SkCubicResampler::Mitchell());
   }
 }
-sk_sp<SkImage> picture(uint32_t id) {
-  if (sk_sp<SkImage> c = nt_sk_canvas_image(id)) return c;
-  return nt_sk_picture(id);
-}
+// How `drawImage` samples. Unlike images on a page, those on a canvas are not scaled down beforehand.
+class Resampler {
+ public:
+  Resampler(SkImage &image, uint32_t quality, const SkMatrix &all) : image_(image), how_(sampling(quality)), blends_(quality != 0), old_(quality < 2) {
+    if (quality < 2) return;
+    float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
+    // The cubic filter is only for making images larger, and smaller copies only for making them smaller.
+    if (area < 1) how_ = sampling(2); else if (quality == 2 || all.getMinScale() <= 1) how_ = sampling(1);
+  }
+  void draw(SkCanvas &k, const SkRect &from, const SkRect &to, const SkPaint &paint) const {
+    SkMatrix local = SkMatrix::RectToRectOrIdentity(from, to), ctm = k.getTotalMatrix(), back;
+    SkIRect area = ctm.mapRect(to).roundOut();
+    SkPixmap px;
+    if (old_ && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
+      if (!area.intersect(k.getDeviceClipBounds())) return;
+      if (sk_sp<SkImage> ready = sampled(px, SkMatrix::Concat(ctm, local), area, {0, 0}, kTopLeft_SkEncodedOrigin, blends_, false)) {
+        back.preTranslate(float(area.left()), float(area.top()));
+        SkPaint p = paint;
+        p.setShader(ready->makeShader(SkSamplingOptions(SkFilterMode::kNearest), back));
+        return k.drawRect(to, p);
+      }
+    }
+    k.drawImageRect(&image_, from, to, how_, &paint, SkCanvas::kFast_SrcRectConstraint);
+  }
+
+ private:
+  SkImage &image_;
+  SkSamplingOptions how_;
+  bool blends_, old_;
+};
 // which, kind, six numbers, then offset r g b a of every stop. Linear: x0 y0 x1 y1. Radial: x0 y0 r0
 // x1 y1 r1. Conic: angle, x, y.
 Style gradient_at(const uint8_t *p, size_t n) {
@@ -260,7 +288,7 @@ Style gradient_at(const uint8_t *p, size_t n) {
 }
 Style pattern_at(const uint8_t *p, uint32_t smoothing) {  // which, image, 1 repeats x + 2 repeats y, matrix
   Style s;
-  sk_sp<SkImage> i = picture(word(p, 1));
+  sk_sp<SkImage> i = picture_of(word(p, 1));
   uint32_t repeat = word(p, 2);
   SkMatrix m = matrix_at(p, 3);
   if (i) s.shader = i->makeShader(repeat & 1 ? SkTileMode::kRepeat : SkTileMode::kDecal, repeat & 2 ? SkTileMode::kRepeat : SkTileMode::kDecal, sampling(std::min(smoothing, 1u)), &m);
@@ -456,22 +484,16 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       break;
     }
     case kImage: {
-      c.now = nullptr;
-      sk_sp<SkImage> i = picture(word(p, 0));
+      c.now = c.pixels = nullptr;
+      sk_sp<SkImage> i = picture_of(word(p, 0));
       if (!i) break;
       SkRect from = rect_at(p, 1), to = rect_at(p, 5);
       SkPaint q = paint_of(s, Style{});
       SkMatrix m = k.getTotalMatrix();
       // Whole pixels, unless the image is turned or thinner than one.
       if (m.isScaleTranslate() && std::fabs(to.width() * m.getScaleX()) >= 1 && std::fabs(to.height() * m.getScaleY()) >= 1) q.setAntiAlias(false);
-      uint32_t quality = s.smoothing;
-      if (quality == 3) {  // the cubic filter is only for making images larger
-        SkMatrix all = SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to));
-        if (all.getMinScale() < 1) quality = 2;
-      }
-      shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) {
-        k.drawImageRect(i.get(), from, to, sampling(quality), &q, SkCanvas::kFast_SrcRectConstraint);
-      });
+      Resampler how(*i, s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
+      shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { how.draw(k, from, to, q); });
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
@@ -508,6 +530,20 @@ sk_sp<SkImage> nt_sk_canvas_image(uint32_t id) {
   return c->now;
 }
 
+sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t id) {
+  auto c = canvas_of(id);
+  sk_sp<SkImage> now = nt_sk_canvas_image(id);
+  if (!now) return nullptr;
+  std::lock_guard l(c->lock);
+  if (!c->pixels) {
+    SkBitmap b;
+    if (!b.tryAllocPixels(pixel_info(now->width(), now->height()).makeAlphaType(now->alphaType())) || !now->readPixels(nullptr, b.pixmap(), 0, 0)) return nullptr;
+    b.setImmutable();
+    c->pixels = b.asImage();
+  }
+  return c->pixels;
+}
+
 extern "C" {
 
 uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque) {
@@ -517,7 +553,7 @@ uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque) {
   return add(std::move(c));
 }
 uint32_t nt_sk_canvas_copy(uint32_t id) {
-  sk_sp<SkImage> now = nt_sk_canvas_image(id);
+  sk_sp<SkImage> now = picture_of(id);
   if (!now) return 0;
   auto c = std::make_shared<Canvas>();
   c->still = std::move(now);
@@ -533,13 +569,13 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
   if (!c || !c->surface || len % 4 || !list_is_sound(list, words)) return 0;
   {
     std::lock_guard l(c->lock);
-    c->now = nullptr;
+    c->now = c->pixels = nullptr;
     for (size_t at = 0; at < words;) {
       uint32_t head = word(list, at++);
       run(*c, head & 0xff, list + at * 4, head >> 8);
       at += head >> 8;
     }
-    c->now = nullptr;
+    c->now = c->pixels = nullptr;
   }
   uint32_t next = add(std::move(c));
   nt_sk_canvas_close(id);
@@ -580,8 +616,8 @@ int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x
   if (len % 4 || !path_is_sound(path, 0, len / 4)) return 0;
   return path_at(path, 0, len / 4, rule ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding).contains(x, y);
 }
-int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, const float *dash, size_t dashes, float x, float y) {
-  if (len % 4 || !path_is_sound(path, 0, len / 4) || !(line[1] >= 0 && line[1] <= 2) || !(line[2] >= 0 && line[2] <= 2)) return 0;
+int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y) {
+  if (numbers != 5 || len % 4 || !path_is_sound(path, 0, len / 4) || !(line[1] >= 0 && line[1] <= 2) || !(line[2] >= 0 && line[2] <= 2)) return 0;
   State s;
   s.width = line[0];
   s.cap = SkPaint::Cap(int(line[1]));
@@ -592,6 +628,26 @@ int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line
   SkPathBuilder outline;
   skpathutils::FillPathWithPaint(path_at(path, 0, len / 4, SkPathFillType::kWinding), line_of(s), &outline);
   return outline.detach().contains(x, y);
+}
+
+void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t numbers) {
+  SkRect all = SkRect::MakeEmpty();
+  if (numbers == 4 && len % 4 == 0 && list_is_sound(list, len / 4)) {
+    for (size_t at = 0; at < len / 4;) {
+      uint32_t head = word(list, at++);
+      size_t n = head >> 8;
+      const uint8_t *p = list + at * 4;
+      at += n;
+      SkFont f;
+      if ((head & 0xff) != kGlyphs || !nt_sk_glyph_font(word(p, 1), number(p, 2), &f)) continue;
+      for (size_t i = 3; i < n; i += 3) {
+        if (word(p, i) > 0xffff) continue;
+        SkRect r = f.getBounds(SkGlyphID(word(p, i)), nullptr);
+        if (!r.isEmpty()) all.join(r.makeOffset(number(p, i + 1), number(p, i + 2)));
+      }
+    }
+  }
+  if (numbers == 4) memcpy(out, &all, sizeof all);
 }
 
 }  // extern "C"
