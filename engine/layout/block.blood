@@ -40,6 +40,8 @@ priv struct Block {
     natural_height: nt.base.Lu
     first_baseline: Option<nt.base.Lu>
     last_baseline: Option<nt.base.Lu>
+    /// `y` where `-webkit-line-clamp` cuts the box off.
+    clamped: Option<nt.base.Lu>
     /// As [[fills_viewport]] and [[is_quirky_container]] say.
     fills: bool
     is_quirky: bool
@@ -164,7 +166,27 @@ priv fn layout_deeper(mut w: Work, input: Input, box: BoxId, space: Space, flow:
     laid
 }
 
+/// How many lines `-webkit-line-clamp` leaves of this box, or 0. Style resolution makes such a box
+/// a block that starts a formatting context.
+@inline priv fn clamp_of(input: Input, style: nt.base.StyleId) -> i32 {
+    if !input.styles.box_of(style).is_webkit_box { return 0 }
+    std.num.max(input.styles.flex_of(style).line_clamp, 0)
+}
+
 priv fn layout_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
+    let clamp = if space.new_context { clamp_of(input, input.boxes.get(box).style) } else { 0 }
+    if clamp == 0 { return try_block(mut w, input, box, space, flow) }
+    w.floats.clamp_after(clamp)
+    let laid = try_block(mut w, input, box, space, flow)
+    // Nothing came after the last line, so nothing is cut off. ShouldRelayoutWithNoForcedTruncate in Blink.
+    if w.floats.lines_left() == 0 {
+        w.floats.clamp_after(ANY_LINES)
+        laid = try_block(mut w, input, box, space, flow)
+    }
+    laid
+}
+
+priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
     let row = input.boxes.get(box)
     // An anonymous flex or grid item has a size of its own, like any other item.
     let is_anonymous = row.has(ANONYMOUS) && !space.new_context
@@ -183,7 +205,7 @@ priv fn layout_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: 
         box, mark, style: row.style, space, flow, edges, width, inner_width: at_least_zero(width.sub(across(edges)))
         inner_height, percent_block: if is_anonymous || inner_height.is_none() && passes_percentages(input, row) { space.percent_block } else { inner_height }
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
-        y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), first_baseline: .None, last_baseline: .None
+        y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
         fills, is_quirky: is_quirky_container(input, row)
     }
     let start = f
@@ -236,7 +258,9 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         while true {
             let .Some(out) = add_lines(mut w, input, mut f, cursor) else { return false }
             if out.block.is_none() { return true }
+            let lines = w.floats.lines_left()
             if !add_child(mut w, input, mut f, out.block) { return false }
+            f.clamp_child(mut w, lines)
             cursor = out.cursor
         }
     }
@@ -245,6 +269,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         let id = at
         let c = input.boxes.get(id)
         at = c.next
+        let lines = w.floats.lines_left()
         let is_fine = if c.pseudo == .Placeholder {
             add_placeholder(mut w, input, mut f, id)
             true
@@ -260,8 +285,18 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
             add_child(mut w, input, mut f, id)
         }
         if !is_fine { return false }
+        if c.in_flow() { f.clamp_child(mut w, lines) }
     }
     true
+}
+
+/// Notes where the lines ran out, after a child that started with `before` lines left.
+/// BlockLineClampData::UpdateAfterLayout in Blink.
+@inline priv fn Block.clamp_child(mut f: Block, mut w: Work, before: i32) {
+    if !w.floats.is_clamped() { return }
+    // A block without lines after the last line is still something that is cut off.
+    if before == 0 && w.floats.lines_left() == 0 { w.floats.count_line() }
+    if f.clamped.is_none() { f.clamped = .Some(f.y) }
 }
 
 /// The height, with the last margins either kept inside or left in `f.strut` for the parent.
@@ -271,8 +306,11 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     if f.last_baseline.is_none() && row.first.is_none() && has_empty_line(input, row) { add_empty_line(mut w, input, mut f) }
     let content = f.edges.top
     let last = f.strut
-    if f.edges.bottom.raw != 0 || f.collapsed_after_clear || f.space.new_context {
-        if f.space.new_context { content = content.max(w.floats.clearance(.Both)) }
+    if f.clamped is .Some(y) {
+        content = y.add(f.edges.bottom)
+        last = MarginStrut.new()
+    } else if f.edges.bottom.raw != 0 || f.collapsed_after_clear || f.space.new_context {
+        if f.space.new_context && clamp_of(input, f.style) == 0 { content = content.max(w.floats.clearance(.Both)) }
         if f.top.is_none() {
             if !f.fix_top_here() { return .None }
         } else {
@@ -333,7 +371,7 @@ priv fn margins_around(input: Input, f: Block, last: MarginStrut) -> nt.base.Lu 
 /// Lays out lines from `from` on. `None` when the attempt was given up.
 priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> Option<LinesOut> needs { nt.text.Shaper } {
     let mark = w.begin()
-    let floats = w.floats.mark()
+    let floats = w.floats.save()
     let is_fixed = f.top.is_some()
     let inside = if is_fixed { f.y.add(f.strut.sum()) } else { zero() }
     let edge = if is_fixed { f.next_edge() } else { f.flow.forced ?? f.next_edge() }
@@ -350,13 +388,14 @@ priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> 
         if !f.fix_top(edge) { return .None }
         if f.top != .Some(edge) {
             w.reset(mark)
-            w.floats.reset(floats)
+            w.floats.restore(floats)
             out = lines_at(mut w, input, f, from, f.top ?? edge, inside)
         }
     }
     if f.first_baseline.is_none() && out.first_baseline is .Some(b) { f.first_baseline = .Some(b.add(inside)) }
     if out.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(inside)) }
     f.y = inside.add(out.height)
+    if f.clamped.is_none() && out.clamped is .Some(y) { f.clamped = .Some(inside.add(y)) }
     f.strut = MarginStrut.new()
     f.collapsed_after_clear = false
     .Some(out)
@@ -398,8 +437,9 @@ priv fn child_space(input: Input, f: Block, c: BoxNode) -> Space {
 }
 
 /// Puts a finished child at a place in the border box, moved by `position: relative`. `end_margin`
-/// is `bottom_margin` with the margins that reach through the child's bottom edge.
-priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: ResultId, at: nt.base.Point, bottom_margin: nt.base.Lu, end_margin: nt.base.Lu) {
+/// is `bottom_margin` with the margins that reach through the child's bottom edge. `is_cut` says that
+/// it comes after the last line of `-webkit-line-clamp`.
+priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: ResultId, at: nt.base.Point, bottom_margin: nt.base.Lu, end_margin: nt.base.Lu, is_cut: bool) {
     let moved = if c.has(RELATIVE) { relative_offset(input, c.style, f.inner_width, f.percent_block, input.styles.text_of(f.style).rtl) } else { nt.base.Point { x: zero(), y: zero() } }
     w.put(result, nt.base.Point { x: at.x.add(moved.x), y: at.y.add(moved.y) })
     if (end_margin != bottom_margin || moved.x.raw != 0 || moved.y.raw != 0) && clips(input.styles.box_of(f.style)) {
@@ -407,6 +447,7 @@ priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: R
     }
     let item = w.item(result)
     // PropagateBaselineFromBlockChild in Blink.
+    if is_cut { return }
     let s = input.styles.box_of(c.style)
     if f.space.inline_block && s.display == .Table { return }
     if f.first_baseline.is_none() && item_baseline(input, item, false) is .Some(b) { f.first_baseline = .Some(b.add(at.y)) }
@@ -504,7 +545,8 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         pushed_by_floats: is_past_floats
         clears_adjoining: is_past_floats || (was_open && f.flow.clears_adjoining)
     }
-    let before = w.floats.mark()
+    let is_cut = w.floats.is_clamped()
+    let before = w.floats.save()
     let laid = layout_box(mut w, input, id, space, flow)
 
     let top = laid.top
@@ -544,12 +586,12 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         }
     }
     if again && top.is_some() {
-        w.floats.reset(before)
+        w.floats.restore(before)
         let retry = Flow { strut, forced: top, pushed_by_floats: laid.pushed_by_floats, clears_adjoining: false, adjoining: 0, ..flow }
         laid = layout_box(mut w, input, id, space, retry)
         if laid.aborted {
             top = laid.top
-            w.floats.reset(before)
+            w.floats.restore(before)
             laid = layout_box(mut w, input, id, space, Flow { forced: top, ..retry })
         }
     }
@@ -568,7 +610,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     let end = laid.strut.with(margins.bottom, bottom_quirk || laid.self_collapsing && top_quirk).sum()
     put_child(
         mut w, input, mut f, c, laid.result, nt.base.Point { x: f.edges.left.add(shift).add(margins.left), y }, margins.bottom
-        if laid.self_collapsing { end.sub(laid.strut.sum()) } else { end }
+        if laid.self_collapsing { end.sub(laid.strut.sum()) } else { end }, is_cut
     )
 
     // ComputeInflowPosition in Blink.
@@ -631,7 +673,7 @@ priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool 
     }
     let .Some(s) = spot else { return false }
     let y = s.at.y.sub(f.top ?? zero())
-    put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom, margins.bottom)
+    put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom, margins.bottom, w.floats.is_clamped())
     f.y = y.add(w.item(s.result).size.h)
     f.strut = MarginStrut.new().with(margins.bottom, has_quirk(input, c.style, nt.style.QUIRKY_BOTTOM))
     f.collapsed_after_clear = false
