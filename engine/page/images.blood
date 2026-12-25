@@ -1,0 +1,211 @@
+/// Which image each `img` shows, after Blink's ImageLoader and HTMLImageElement. A change marks the
+/// element, and the choice is made once no script is ready to run, as `src`, `srcset` and `sizes`
+/// usually change together.
+namespace nt.page
+
+@derive(Copy)
+priv struct Marked {
+    node: nt.base.NodeRef
+    /// Load again and fire events even if the choice stays the same, as setting `src` does.
+    anew: bool
+}
+
+/// The sweep for unused images starts at this many and then whenever the count has doubled.
+priv const SWEEP_AT: u64 = 64
+
+priv fn mark_image(mut p: Page, node: nt.base.NodeId, anew: bool) {
+    let r = p.doc.handle(node)
+    let last = p.marked.len()
+    // Attributes of one element are mostly set in a row.
+    if last > 0 && p.marked[last - 1].node == r {
+        p.marked[last - 1].anew = p.marked[last - 1].anew || anew
+        return
+    }
+    p.marked.push(Marked { node: r, anew })
+}
+
+/// Follows an inserted or removed node, or one whose attribute changed.
+priv fn image_changed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId, attribute: Option<nt.base.Atom>) {
+    let n = p.doc.node(node)
+    if n.kind != .Element || n.ns != .Html { return }
+    if n.name == nt.base.names.IMG {
+        match attribute {
+            .Some(a) => {
+                if a == nt.base.names.SRC || a == nt.base.names.SRCSET || a == nt.base.names.SIZES || a == nt.base.names.CROSSORIGIN || a == nt.base.names.REFERRERPOLICY {
+                    mark_image(mut p, node, a == nt.base.names.SRC)
+                }
+            }
+            .None => mark_image(mut p, node, false)
+        }
+        return
+    }
+    if n.name != nt.base.names.SOURCE || parent.is_none() || p.doc.node(parent).name != nt.base.names.PICTURE { return }
+    if attribute is .Some(a) && a != nt.base.names.SRCSET && a != nt.base.names.SIZES && a != nt.base.names.MEDIA && a != nt.base.names.TYPE { return }
+    let at = p.doc.node(parent).first
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.IMG { mark_image(mut p, at, false) }
+        at = p.doc.node(at).next
+    }
+}
+
+/// A different viewport can change the choice of every image that has one.
+priv fn mark_responsive(mut p: Page) {
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.IMG {
+            let parent = p.doc.node(at).parent
+            if p.doc.attr(at, nt.base.names.SRCSET).is_some() || !parent.is_none() && p.doc.node(parent).name == nt.base.names.PICTURE {
+                mark_image(mut p, at, false)
+            }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+}
+
+/// What media queries see.
+priv fn media_of(p: Page) -> nt.css.Media {
+    let v = p.options.viewport
+    let dpr = v.dpr.to_f64()
+    nt.css.Media { width: v.size.w.to_f64() / dpr, height: v.size.h.to_f64() / dpr, dppx: dpr }
+}
+
+/// Chooses images for the marked elements and asks for those that are not here. Answers whether any
+/// element was marked.
+priv fn choose_images(mut p: Page) -> bool {
+    let marked = std.mem.take(mut p.marked)
+    if marked.is_empty() { return false }
+    let media = media_of(p)
+    for m in marked {
+        if p.doc.resolve(m.node) is .Some(node) { choose_image(mut p, node, m, media) }
+    }
+    if p.images.count() >= p.sweep_at {
+        sweep(mut p.images, p.doc)
+        p.sweep_at = std.num.max(SWEEP_AT, p.images.count() * 2)
+    }
+    true
+}
+
+priv fn sweep(mut images: nt.image.Images, doc: nt.dom.Doc) { images.sweep({ n => doc.resolve(n).is_some() }, { _row => false }) }
+
+priv fn choose_image(mut p: Page, node: nt.base.NodeId, m: Marked, media: nt.css.Media) {
+    let had = p.images.shown(m.node)
+    let choice = candidate_of(p, node, media)
+    let is_empty = false
+    if choice is .Some(c) { is_empty = c.url.trim().is_empty() }
+    let .Some(c) = move choice else {
+        if had.is_some() { no_image(mut p, m.node) }
+        return
+    }
+    if is_empty {
+        if m.anew || had.is_some() {
+            no_image(mut p, m.node)
+            tell(mut p, m.node, false)
+        }
+        return
+    }
+    // A URL that doesn't parse fails like a file that isn't there.
+    let full = nt.net.Url.parse(c.url, .Some(p.base_url.clone())) ?? missing_url()
+    let key = url_key(p, full)
+    let row = p.images.find(key) ?? 0
+    if had is .Some(h) && row != 0 && h.row == row && !m.anew {
+        if h.density != c.density {
+            p.images.show(m.node, nt.image.Shown { row, density: c.density })
+            p.invalidate(.Layout)
+        }
+        return
+    }
+    if row == 0 {
+        let .Some(fresh) = p.images.add(key) else {
+            p.ledger.note(.Media, .Visual, "image.too-many", node)
+            no_image(mut p, m.node)
+            tell(mut p, m.node, false)
+            return
+        }
+        row = fresh
+        let id = nt.net.RequestId { raw: p.next_request }
+        p.next_request += 1
+        p.pending.push(Pending { id, node: m.node, url: move full, purpose: .Image, goal: .Image { row } })
+    }
+    p.images.show(m.node, nt.image.Shown { row, density: c.density })
+    p.invalidate(.Layout)
+    let state = p.images.get(row).state
+    if state == .Loading { p.images.wait(row, m.node) } else { tell(mut p, m.node, state != .Broken) }
+}
+
+priv fn no_image(mut p: Page, node: nt.base.NodeRef) {
+    p.images.hide(node)
+    p.invalidate(.Layout)
+}
+
+/// Queues `load` or `error`.
+priv fn tell(mut p: Page, node: nt.base.NodeRef, ok: bool) {
+    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
+    p.later.push(.Dispatch { target: node, name, bubbles: false, cancelable: false })
+}
+
+priv fn url_key(p: Page, u: nt.net.Url) -> u64 {
+    // The fragment doesn't matter, except inside SVG images.
+    let href = u.href()
+    p.image_key.hash24(std.bytes.of_str(href[0..href.len() - u.fragment.len()]))
+}
+
+/// HTMLImageElement::SelectSourceURL.
+priv fn candidate_of(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> Option<nt.image.Candidate> {
+    let parent = p.doc.node(node).parent
+    if !parent.is_none() && p.doc.node(parent).name == nt.base.names.PICTURE && p.doc.node(parent).ns == .Html {
+        let at = p.doc.node(parent).first
+        while !at.is_none() && at != node {
+            if p.doc.node(at).name == nt.base.names.SOURCE {
+                let got = candidate_of_source(p, at, media)
+                if got.is_some() { return got }
+            }
+            at = p.doc.node(at).next
+        }
+    }
+    let srcset = p.doc.attr(node, nt.base.names.SRCSET)
+    let src = p.doc.attr(node, nt.base.names.SRC)
+    // Without candidates `src` counts even when it is empty.
+    let best = pick(p, src, srcset ?? "", p.doc.attr(node, nt.base.names.SIZES) ?? "", media)
+    if best.is_none() && src is .Some(s) { return .Some(nt.image.Candidate { url: s.to_owned(), density: 1.0 }) }
+    best
+}
+
+priv fn candidate_of_source(p: Page, node: nt.base.NodeId, media: nt.css.Media) -> Option<nt.image.Candidate> {
+    let .Some(srcset) = p.doc.attr(node, nt.base.names.SRCSET) else { return .None }
+    if p.doc.attr(node, nt.base.names.TYPE) is .Some(kind) && !kind.is_empty() && !is_image_type(kind) { return .None }
+    if p.doc.attr(node, nt.base.names.MEDIA) is .Some(query) {
+        if !nt.css.media_matches(query, nt.css.Span { start: 0, end: query.len().to_u32() }, media) { return .None }
+    }
+    pick(p, .None, srcset, p.doc.attr(node, nt.base.names.SIZES) ?? "", media)
+}
+
+priv fn pick(p: Page, src: Option<view str>, srcset: view str, sizes: view str, media: nt.css.Media) -> Option<nt.image.Candidate> {
+    nt.image.choose(src, srcset, source_size(sizes, media), media.dppx.to_f32()) { url =>
+        let .Some(full) = nt.net.Url.parse(url, .Some(p.base_url.clone())) else { return false }
+        match p.images.find(url_key(p, full)) { .Some(row) => p.images.get(row).state != .Loading, .None => false }
+    }
+}
+
+/// The types that Chromium decodes, whether or not this engine does, so that `picture` chooses alike.
+priv fn is_image_type(kind: view str) -> bool {
+    let essence = kind[0..kind.find(";") ?? kind.len()].trim()
+    for t in [
+        "image/png", "image/apng", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"
+        "image/bmp", "image/x-ms-bmp", "image/x-xbitmap", "image/x-xbm", "image/x-icon", "image/vnd.microsoft.icon", "image/x-png"
+    ] {
+        if essence.eq_ignore_ascii_case(t) { return true }
+    }
+    false
+}
+
+/// The file of an image is here, or can't be had.
+priv fn image_arrived(mut p: Page, row: u32, move file: nt.net.Local, ok: bool, node: nt.base.NodeId) {
+    let waiting = p.images.arrived(row, move file.bytes, file.mime == "image/svg+xml", ok)
+    let state = p.images.get(row).state
+    if state == .Unsupported { p.ledger.note(.Media, .Visual, "image.format", node) }
+    p.invalidate(.Layout)
+    for n in waiting {
+        // One that shows something else by now waits for that.
+        if p.images.shown(n) is .Some(s) && s.row == row { tell(mut p, n, state != .Broken) }
+    }
+}

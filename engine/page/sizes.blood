@@ -1,0 +1,176 @@
+/// The `sizes` attribute, after Blink's sizes_attribute_parser.cc and sizes_math_function_parser.cc.
+namespace nt.page
+
+priv struct Sizes { src: view str, tokens: nt.css.Tokenizer, now: nt.css.Token, media: nt.css.Media }
+
+/// Nested deeper than this, a math function is invalid.
+priv const MAX_SIZES_DEPTH: u32 = 32
+
+/// The width that an image is said to take, in CSS px: that of the first entry whose condition holds,
+/// or the viewport's.
+priv fn source_size(text: view str, media: nt.css.Media) -> f32 {
+    let b: [u8] = text
+    let from: u64 = 0
+    while from < b.len() {
+        let t = nt.css.Tokenizer.over(b, nt.css.Span { start: from.to_u32(), end: b.len().to_u32() })
+        // The last component value before the comma is the size, and what comes before is the condition.
+        let depth: u32 = 0
+        let size = from
+        let end = b.len()
+        let next = b.len()
+        while true {
+            let k = t.next()
+            if k.kind == .Eof { break }
+            if k.kind == .Comma && depth == 0 {
+                end = k.start.to_u64()
+                next = k.end.to_u64()
+                break
+            }
+            if depth == 0 && k.kind != .Whitespace { size = k.start.to_u64() }
+            if k.kind == .Function || k.kind == .LParen || k.kind == .LBracket || k.kind == .LBrace { depth += 1 }
+            else if (k.kind == .RParen || k.kind == .RBracket || k.kind == .RBrace) && depth > 0 { depth -= 1 }
+        }
+        if condition_holds(text, b, from, size, media) {
+            if length_px(text, size, end, media) is .Some(v) { return v.to_f32() }
+        }
+        from = next
+    }
+    media.width.to_f32()
+}
+
+priv fn condition_holds(text: view str, b: [u8], from: u64, end: u64, media: nt.css.Media) -> bool {
+    let at = from
+    while at < end && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r' || b[at] == 12) { at += 1 }
+    if at == end { return true }
+    // A media type is no condition.
+    if b[at] != '(' && !(at + 3 < end && std.text.eq_ignore_ascii_case(text[at..at + 3], "not")) { return false }
+    nt.css.media_matches(text, nt.css.Span { start: at.to_u32(), end: end.to_u32() }, media)
+}
+
+/// A number with or without a unit.
+@derive(Copy)
+priv struct Amount { value: f64, is_length: bool }
+
+priv fn length_px(text: view str, from: u64, end: u64, media: nt.css.Media) -> Option<f64> {
+    let b: [u8] = text
+    let tokens = nt.css.Tokenizer.over(b, nt.css.Span { start: from.to_u32(), end: end.to_u32() })
+    let now = tokens.next()
+    let s = Sizes { src: text, tokens, now, media }
+    let is_math = now.kind == .Function
+    let .Some(v) = factor(mut s, 0) else { return .None }
+    skip(mut s)
+    if s.now.kind != .Eof || !v.is_length && (is_math || v.value != 0.0) { return .None }
+    // Math functions stop at 0, and a plain negative length is invalid.
+    if v.value < 0.0 && !is_math { return .None }
+    .Some(std.num.clamp(v.value, 0.0, std.f32.MAX.to_f64()))
+}
+
+priv fn step_on(mut s: Sizes) { s.now = s.tokens.next() }
+priv fn skip(mut s: Sizes) { while s.now.kind == .Whitespace { step_on(mut s) } }
+priv fn is_delim(s: Sizes, c: u8) -> bool { s.now.kind == .Delim && s.now.delim == c }
+
+priv fn sum(mut s: Sizes, depth: u32) -> Option<Amount> {
+    if depth > MAX_SIZES_DEPTH { return .None }
+    let .Some(total) = product(mut s, depth) else { return .None }
+    while true {
+        // `+` and `-` need white space on both sides.
+        if s.now.kind != .Whitespace { return .Some(total) }
+        skip(mut s)
+        if !is_delim(s, '+') && !is_delim(s, '-') { return .Some(total) }
+        let minus = is_delim(s, '-')
+        step_on(mut s)
+        if s.now.kind != .Whitespace { return .None }
+        let .Some(more) = product(mut s, depth) else { return .None }
+        if more.is_length != total.is_length { return .None }
+        total.value = if minus { total.value - more.value } else { total.value + more.value }
+    }
+    .None
+}
+
+priv fn product(mut s: Sizes, depth: u32) -> Option<Amount> {
+    skip(mut s)
+    let .Some(total) = factor(mut s, depth) else { return .None }
+    while true {
+        let before = (s.tokens.at, s.now)
+        skip(mut s)
+        let divides = is_delim(s, '/')
+        if !divides && !is_delim(s, '*') {
+            s.tokens.at = before.0
+            s.now = before.1
+            return .Some(total)
+        }
+        step_on(mut s)
+        skip(mut s)
+        let .Some(by) = factor(mut s, depth) else { return .None }
+        if divides {
+            if by.is_length || by.value == 0.0 { return .None }
+            total.value = total.value / by.value
+        } else {
+            if by.is_length && total.is_length { return .None }
+            total = Amount { value: total.value * by.value, is_length: by.is_length || total.is_length }
+        }
+    }
+    .None
+}
+
+priv fn factor(mut s: Sizes, depth: u32) -> Option<Amount> {
+    let k = s.now
+    if k.kind == .Number {
+        step_on(mut s)
+        return .Some(Amount { value: k.num, is_length: false })
+    }
+    if k.kind == .Dimension {
+        let .Some(px) = unit_px(s, k) else { return .None }
+        step_on(mut s)
+        return .Some(Amount { value: k.num * px, is_length: true })
+    }
+    if k.kind != .Function && k.kind != .LParen { return .None }
+    let is_min = false
+    let is_max = false
+    let is_clamp = false
+    if k.kind == .Function {
+        is_min = nt.css.text_is(s.src, k, "min")
+        is_max = nt.css.text_is(s.src, k, "max")
+        is_clamp = nt.css.text_is(s.src, k, "clamp")
+        if !is_min && !is_max && !is_clamp && !nt.css.text_is(s.src, k, "calc") { return .None }
+    }
+    step_on(mut s)
+    let args: Vec<Amount> = []
+    while true {
+        let .Some(v) = sum(mut s, depth + 1) else { return .None }
+        if args.len() > 0 && v.is_length != args[0].is_length { return .None }
+        args.push(v)
+        skip(mut s)
+        // The end of the text closes everything that is open.
+        if s.now.kind == .RParen || s.now.kind == .Eof {
+            step_on(mut s)
+            break
+        }
+        if s.now.kind != .Comma || !(is_min || is_max || is_clamp) { return .None }
+        step_on(mut s)
+    }
+    let out = args[0]
+    if is_clamp {
+        if args.len() != 3 { return .None }
+        out.value = std.num.max(args[0].value, std.num.min(args[1].value, args[2].value))
+    } else {
+        for a in args { out.value = if is_max { std.num.max(out.value, a.value) } else { std.num.min(out.value, a.value) } }
+    }
+    .Some(out)
+}
+
+/// px in one of the token's unit. Relative ones use the initial font, since `sizes` stands outside of
+/// the document's styles.
+priv fn unit_px(s: Sizes, k: nt.css.Token) -> Option<f64> {
+    let w = s.media.width / 100.0
+    let h = s.media.height / 100.0
+    let units: [(view str, f64); 23] = [
+        ("px", 1.0), ("vw", w), ("svw", w), ("lvw", w), ("dvw", w), ("vi", w), ("vh", h), ("svh", h), ("lvh", h), ("dvh", h), ("vb", h)
+        ("vmin", std.num.min(w, h)), ("vmax", std.num.max(w, h)), ("em", 16.0), ("rem", 16.0), ("ex", 8.0), ("ch", 8.0)
+        ("in", 96.0), ("cm", 96.0 / 2.54), ("mm", 96.0 / 25.4), ("q", 96.0 / 101.6), ("pt", 96.0 / 72.0), ("pc", 16.0)
+    ]
+    for u in units {
+        if nt.css.text_is(s.src, k, u.0) { return .Some(u.1) }
+    }
+    .None
+}
