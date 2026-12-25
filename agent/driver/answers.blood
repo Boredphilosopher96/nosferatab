@@ -13,9 +13,7 @@ priv fn resolve(mut p: nt.page.Page, target: nt.proto.Target) -> nt.base.NodeId 
         .Selector { css } => {
             let quirks = p.doc.mode() == .Quirks
             let .Some(q) = nt.css.Query.parse(mut p.names, css, quirks) else { fail failure("bad_argument", "$css is not a valid CSS selector", "") }
-            // The page holds no hover, focus or form state yet, so selectors that ask for it find nothing.
-            let states = nt.css.States.new()
-            let m = nt.css.Matcher.new(p.doc, p.names, states, quirks)
+            let m = nt.css.Matcher.new(p.doc, p.names, p.states, quirks)
             let found = m.query(q.set, q.list, nt.dom.ROOT, true)
             if m.gave_up { fail failure("too_costly", "matching $css took too long", "use a simpler selector") }
             if found.is_empty() { fail failure("not_found", "nothing matches $css", "") }
@@ -47,13 +45,83 @@ priv fn styles(mut p: nt.page.Page, target: nt.proto.Target, properties: Vec<str
         while !root.is_none() && p.doc.kind(root) != .Element { root = p.doc.node(root).next }
         for name in std.text.split_whitespace(nt.inspect.SNAPSHOT_PROPERTIES) {
             let value = p.resolved_value(node, .None, name)
-            if node == root || value != p.resolved_value(root, .None, name) { values.push(nt.proto.StyleValue { property: name.clone(), value: move value }) }
+            if node == root || value != p.resolved_value(root, .None, name) { values.push(nt.proto.StyleValue { property: name.clone(), value: move value, from: "", beaten: [] }) }
         }
     } else {
-        for name in properties { values.push(nt.proto.StyleValue { property: name.clone(), value: p.resolved_value(node, .None, name) }) }
+        for name in properties { explain(mut p, node, name, mut values) }
     }
     .Styles { element: describe(p, node), values: move values }
 }
+
+/// More losing declarations than this are left out. The strongest come first.
+priv const MAX_BEATEN: u64 = 4
+
+/// One entry for a longhand and one for each longhand of a shorthand, with where the value comes from.
+priv fn explain(mut p: nt.page.Page, node: nt.base.NodeId, name: str, mut out: Vec<nt.proto.StyleValue>) needs { nt.text.Shaper } {
+    let stories = nt.inspect.why(mut p, node, .None, [name.clone()])
+    if stories.is_empty() { out.push(nt.proto.StyleValue { property: name.clone(), value: p.resolved_value(node, .None, name), from: "", beaten: [] }) }
+    for s in stories {
+        let from = match s.cause { .Declared | .Inherited { .. } => "", .Initial => "initial" }
+        if s.cause is .Inherited { from: up } { from.push("inherited from ${nt.inspect.label(p, up)}, ") }
+        let beaten: Vec<str> = []
+        for i in 0..s.contenders.len() {
+            let c = s.contenders[i]
+            let at = near(p, nt.inspect.place(p, c))
+            if i == 0 {
+                from.push(at)
+                if c.important { from.push(" !important") }
+                continue
+            }
+            // Nearly every rule beats a default, so that says nothing.
+            if c.origin == .UserAgent { continue }
+            if beaten.len() == MAX_BEATEN { break }
+            let by = match c.beaten {
+                .Some(.Importance) => "not important"
+                .Some(.Origin) => "weaker origin"
+                .Some(.StyleAttribute) => "weaker than the style attribute"
+                .Some(.Layer) => "weaker layer"
+                .Some(.Specificity) => "less specific"
+                .Some(.Order) => "earlier"
+                .None => ""
+            }
+            beaten.push("${c.value} at $at ($by)")
+        }
+        out.push(nt.proto.StyleValue { property: s.property.clone(), value: p.resolved_value(node, .None, s.property), from: move from, beaten: move beaten })
+    }
+}
+
+/// Addresses in the page's own folder become relative, which saves most of their length.
+priv fn near(p: nt.page.Page, move text: str) -> str {
+    let folder = match nt.net.Url.parse(".", .Some(p.url.clone())) { .Some(u) => u.href(), .None => "" }
+    if folder.is_empty() || !folder.ends_with("/") { return text }
+    text.replace(folder, "")
+}
+
+priv fn notes(mut p: nt.page.Page, node: nt.base.NodeId) -> Vec<str> needs { nt.text.Shaper } {
+    let size = nt.inspect.why_this_size(mut p, node)
+    let out: Vec<str> = []
+    // Without a box, both sides give the same reason.
+    if size.box.is_none() { out.push(near(p, std.text.join(size.width, " "))) } else {
+        out.push(side(near(p, std.text.join(size.width, " ")), "width: "))
+        out.push(side(near(p, std.text.join(size.height, " ")), "height: "))
+    }
+    let cover = nt.inspect.what_covers(mut p, node)
+    for c in cover.by {
+        let top = describe(p, c.0)
+        out.push("covered at ${c.1} of ${cover.tested} points by ${top.name} ${reference(top)}")
+    }
+    for c in cover.clipped_by {
+        let around = describe(p, c)
+        out.push("cut off by ${around.name} ${reference(around)}")
+    }
+    out
+}
+
+/// Many explanations start with the declaration, which names the side already.
+priv fn side(why: str, name: str) -> str { if why.starts_with(name) { why.clone() } else { "$name$why" } }
+
+/// As agents write it: `e12`, or `e12.3` for a reused slot.
+priv fn reference(e: nt.proto.ElementInfo) -> str { if e.generation == 0 { "e${e.id}" } else { "e${e.id}.${e.generation}" } }
 
 priv fn sides(mut p: nt.page.Page, node: nt.base.NodeId, before: view str, after: view str) -> Vec<str> needs { nt.text.Shaper } {
     let out: Vec<str> = []
@@ -69,7 +137,7 @@ priv fn layout(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answer 
     let scroll = p.scroll_box(node)
     let display = p.resolved_value(node, .None, "display")
     let position = p.resolved_value(node, .None, "position")
-    .Layout { element: describe(p, node), bounds, edges, scroll_width: scroll.w, scroll_height: scroll.h, display, position }
+    .Layout { element: describe(p, node), bounds, edges, scroll_width: scroll.w, scroll_height: scroll.h, display, position, notes: notes(mut p, node) }
 }
 
 priv fn stage(name: view str, t: nt.page.StageTime) -> nt.proto.Stage {
