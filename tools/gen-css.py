@@ -299,6 +299,9 @@ out += array("Open addressing by the hash of the lowercase name.", "PROP_SLOTS",
              nums(hash_table([(ident[n], n) for n in names] + [(n_props + i, a) for i, a in enumerate(aliases)], 2048)))
 out += array("Longhands in the order getComputedStyle lists them.", "COMPUTED_PROPS", "PropId",
              [f"PropId {{ raw: {ident[n]} }}" for n in computable])
+initial = dict(l.split(": ", 1) for l in pathlib.Path("tools/css-initial.txt").read_text().splitlines() if l[0] != "#")
+out += array("The computed initial value of longhands, by id. Empty for the ones that no script can read.", "PROP_INITIAL", "str",
+             quoted(["", ""] + [initial.get(n, "").replace('"', '\\"') for n in names]))
 out += array("By id.", "KW_NAMES", "str", quoted([""] + keywords))
 out += array("Open addressing by the hash of the lowercase name.", "KW_SLOTS", "u16",
              nums(hash_table([(i, k.lower()) for k, i in kw_id.items()], 4096)))
