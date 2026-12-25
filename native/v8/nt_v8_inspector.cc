@@ -21,6 +21,19 @@ void v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(void *);
 void v8_inspector__V8InspectorClient__BASE__CONSTRUCT(void *);
 void v8_inspector__StringBuffer__DELETE(vi::StringBuffer *);
 Words3 v8_inspector__StringBuffer__string(const vi::StringBuffer &);
+vi::StringBuffer *v8_inspector__StringBuffer__create(vi::StringView);
+bool v8_inspector__V8InspectorSession__unwrapObject(vi::V8InspectorSession *, vi::StringBuffer **error, vi::StringView id, const Value **, const v8::Context **, vi::StringBuffer **group);
+void *v8_inspector__V8InspectorSession__wrapObject(vi::V8InspectorSession *, const v8::Context *, const Value *, vi::StringView group, bool preview);
+void *v8_inspector__RemoteObject__toBytes(const void *);
+void v8_inspector__RemoteObject__DELETE(void *);
+unsigned v8_inspector__V8Inspector__exceptionThrown(vi::V8Inspector *, const v8::Context &, vi::StringView message, const Value &, vi::StringView detailed, vi::StringView url, unsigned line, unsigned column, void *stack, int script);
+void *v8_inspector__V8Inspector__createStackTrace(vi::V8Inspector *, const v8::StackTrace &);
+// Byte vectors of V8's own C++ library.
+void *crdtp__vec_u8__new();
+void crdtp__vec_u8__DELETE(void *);
+size_t crdtp__vec_u8__size(const void *);
+void crdtp__vec_u8__copy(const void *, uint8_t *to);
+bool crdtp__json__ConvertCBORToJSON(const uint8_t *cbor, size_t len, void *json);
 }
 
 // A channel or client is a C++ object of one pointer (its vtable) that rusty_v8 constructs in
@@ -57,6 +70,32 @@ void append(std::string &r, uint32_t c) {
   }
   r += char(0x80 | (c & 63));
 }
+std::string bytes_of(void *v) {
+  std::string r(crdtp__vec_u8__size(v), '\0');
+  if (!r.empty()) crdtp__vec_u8__copy(v, reinterpret_cast<uint8_t *>(r.data()));
+  crdtp__vec_u8__DELETE(v);
+  return r;
+}
+Session *session_of(nt_v8_rt *rt, uint32_t id) {
+  if (!rt->inspector) return nullptr;
+  auto s = rt->inspector->sessions.find(id);
+  return s == rt->inspector->sessions.end() ? nullptr : s->second.get();
+}
+// The text for the inspector. An 8-bit view is Latin-1, so text beyond ASCII goes over as UTF-16.
+struct Wide {
+  std::vector<uint16_t> units;
+  vi::StringView text;
+  Wide(v8::Isolate *iso, const uint8_t *s, size_t len) {
+    bool ascii = true;
+    for (size_t k = 0; k < len; k++) ascii &= s[k] < 0x80;
+    if (ascii) { text = view(s, len); return; }
+    Local<v8::String> t;
+    if (!nt_str(iso, s, len).ToLocal(&t)) return;
+    units.resize(size_t(t->Length()));
+    t->Write(iso, 0, uint32_t(units.size()), units.data());
+    text = {units.data(), units.size()};
+  }
+};
 void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
@@ -118,15 +157,8 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
-  // An 8-bit view is Latin-1, so text beyond ASCII goes over as UTF-16.
-  bool ascii = true;
-  for (size_t k = 0; k < len; k++) ascii &= json[k] < 0x80;
-  if (ascii) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(json, len));
-  Local<v8::String> text;
-  if (!nt_str(iso, json, len).ToLocal(&text)) return;
-  std::vector<uint16_t> wide(size_t(text->Length()));
-  text->Write(iso, 0, uint32_t(wide.size()), wide.data());
-  v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, {wide.data(), wide.size()});
+  Wide text(iso, json, len);
+  v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, text.text);
 }
 void nt_v8_inspect_close(nt_v8_rt *rt, uint32_t id) {
   if (!rt->inspector) return;
@@ -138,13 +170,57 @@ void nt_v8_inspect_close(nt_v8_rt *rt, uint32_t id) {
 }
 int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   *o = {nullptr, 0};
-  if (!rt->inspector) return 0;
-  auto s = rt->inspector->sessions.find(id);
-  if (s == rt->inspector->sessions.end() || s->second->replies.empty()) return 0;
-  s->second->taken = std::move(s->second->replies.front());
-  s->second->replies.pop_front();
-  *o = {s->second->taken.data(), s->second->taken.size()};
+  Session *s = session_of(rt, id);
+  if (!s || s->replies.empty()) return 0;
+  s->taken = std::move(s->replies.front());
+  s->replies.pop_front();
+  *o = {s->taken.data(), s->taken.size()};
   return 1;
+}
+int32_t nt_v8_inspected_node(nt_v8_rt *rt, uint32_t session, const uint8_t *id, size_t len, nt_v8_node *o) {
+  Session *s = session_of(rt, session);
+  if (!s) return 0;
+  Enter e(rt);
+  Wide text(rt->iso, id, len);
+  const Value *v = nullptr;
+  const v8::Context *cx = nullptr;
+  vi::StringBuffer *error = nullptr, *group = nullptr;
+  bool found = v8_inspector__V8InspectorSession__unwrapObject(s->session, &error, text.text, &v, &cx, &group);
+  if (error) v8_inspector__StringBuffer__DELETE(error);
+  if (group) v8_inspector__StringBuffer__DELETE(group);
+  return found && nt_node_of(v, o);
+}
+int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *o) {
+  *o = {nullptr, 0};
+  Session *s = session_of(rt, session);
+  if (!s) return 0;
+  Enter e(rt);
+  Local<v8::Context> cx = nt_world(rt, world)->context.Get(rt->iso);
+  v8::Context::Scope cs(cx);
+  Wide text(rt->iso, group, len);
+  void *made = v8_inspector__V8InspectorSession__wrapObject(s->session, static_cast<const v8::Context *>(raw(cx)), static_cast<const Value *>(raw(nt_value(rt, value))), text.text, false);
+  if (!made) return 0;
+  std::string cbor = bytes_of(v8_inspector__RemoteObject__toBytes(made));
+  v8_inspector__RemoteObject__DELETE(made);
+  void *json = crdtp__vec_u8__new();
+  bool ok = crdtp__json__ConvertCBORToJSON(reinterpret_cast<const uint8_t *>(cbor.data()), cbor.size(), json);
+  rt->lent = bytes_of(json);
+  if (!ok) return 0;
+  *o = {rt->lent.data(), rt->lent.size()};
+  return 1;
+}
+void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column) {
+  Inspector *i = rt->inspector;
+  if (!i) return;
+  Enter e(rt);
+  Local<v8::Context> cx = nt_world(rt, world)->context.Get(rt->iso);
+  v8::Context::Scope cs(cx);
+  Local<Value> v = nt_value(rt, error);
+  Wide text(rt->iso, message, len), from(rt->iso, url, url_len);
+  Local<v8::StackTrace> stack = v8::Exception::GetStackTrace(v);
+  void *trace = stack.IsEmpty() ? nullptr : v8_inspector__V8Inspector__createStackTrace(i->inspector, *static_cast<const v8::StackTrace *>(raw(stack)));
+  static const char kUncaught[] = "Uncaught";
+  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), view(kUncaught, 8), *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, 0);
 }
 
 // Callbacks of rusty_v8's channel and client.
@@ -161,7 +237,10 @@ void v8_inspector__V8InspectorClient__BASE__runMessageLoopOnPause(void *self, in
 void v8_inspector__V8InspectorClient__BASE__quitMessageLoopOnPause(void *self) { static_cast<Inspector *>(self)->paused = false; }
 void v8_inspector__V8InspectorClient__BASE__runIfWaitingForDebugger(void *, int) {}
 void v8_inspector__V8InspectorClient__BASE__consoleAPIMessage(void *, int, int, const vi::StringView &, const vi::StringView &, unsigned, unsigned, void *) {}
-void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, const void *) { return nullptr; }
+void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, const Value *v) {
+  nt_v8_node node;
+  return nt_node_of(v, &node) ? v8_inspector__StringBuffer__create(view("node", 4)) : nullptr;
+}
 void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *, const void *, const void *) { return nullptr; }
 const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int group) {
   nt_v8_rt *rt = static_cast<Inspector *>(self)->rt;
