@@ -16,7 +16,6 @@ It aims to render what Chromium renders. It is not built for scraping.
 ```sh
 tools/install-blood.sh                 # Blood 0.0.23 into ~/.local/blood, checksum verified
 export PATH="$HOME/.local/blood:$PATH"
-blood pkg fetch                        # dependencies pinned in package.lock
 blood check && blood test
 blood build nosferatab.main -o out/nosferatab && out/nosferatab --version
 ```
