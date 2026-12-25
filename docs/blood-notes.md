@@ -56,3 +56,5 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **AddressSanitizer works on Linux** once `libclang-rt-18-dev` is installed: `blood test -k TEXT --release
   --asan --seeds 0:200`. It also reports leaks, which plain tests can't see. `dbg` prints nothing with
   `--release`.
+- `row.split("|")` gives views of a `const` text: take them with `[p.clone() for p in ...]`, not `.collect()`.
+- `Vec.insert` can fail with `std.NotFound`, unlike `push`. A function that calls a service says `needs { ... }`, and lint reports one that says so in vain.
