@@ -41,32 +41,61 @@ Each case has three checks. Look at them in this order, because each one can cau
 1. **geometry**: elements whose boxes are wrong. `own: true` marks an element that is wrong itself, and not only moved
    along with its parent.
 2. **pixels**: how many differ, where, and which elements they fall on.
-3. **styles**: properties whose computed value is wrong. Layout-dependent values such as `width` are skipped on elements
-   with wrong geometry.
+3. **styles**: properties whose computed value is wrong. Layout-dependent values such as `width` on elements with
+   wrong geometry are not counted as wrong, but the check doesn't pass until they match.
 
 The defaults allow no differing pixel and a geometry error of 1/64 px, which is one unit of Chromium's layout precision.
-The `--tolerance-*` options loosen that.
+The `--tolerance-*` options loosen that. Numbers inside `oklab()`, `lch()` and similar colors may differ by 0.000002, because
+their last digits depend on the processor.
 
-The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the harness couldn't run. For an engine that
-isn't finished, `--expectations FILE` takes a JSON list of the cases that must pass, and then only a regression gives exit
-code 1. `--update-expectations` rewrites the list with what passes now.
+The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the harness couldn't run. With
+`--expectations FILE`, only a regression gives exit code 1: a check that the file lists for a case and that no longer
+passes. `--update-expectations` rewrites the file with what passes now.
+
+## Wrong without saying so
+
+A browser can say in `report.json` what it doesn't support. A case that differs from Chromium although the browser called its
+result exact, or named no gap that could be the cause, is worse than other mismatches, because an agent then trusts a wrong
+page. `run` lists these cases separately. A gap that is also reported in three or more matching cases counts as a false alarm
+and doesn't explain anything.
+
+## Holding ground
+
+CI compares every pull request that touches the browser with Chromium on Linux, and fails if a check listed in
+[expected/linux-x64.json](expected/linux-x64.json) stops matching. When a pull request makes more checks match, record them
+in the same pull request:
+
+```sh
+node harness/runner/bin/harness.mjs refs                     # once, and after fixtures change
+node harness/runner/bin/harness.mjs run --browser out/nosferatab --tolerance-channel 2 \
+  --expectations harness/expected/linux-x64.json --update-expectations
+```
+
+Removing a check from that file needs a reason in the pull request. [RESULTS.md](RESULTS.md) shows the totals over time.
 
 ## References
 
-`refs/macos-arm64` holds the authoritative references. They are made on GitHub's `macos-15` Apple silicon runner with the
+`refs/macos-15-arm64` holds the committed references. They are made on GitHub's `macos-15` Apple silicon runner with the
 Chromium that `chromium.json` pins. The full Chrome for Testing build makes them, not `chrome-headless-shell`, because the
 two differ where a page uses the default monospace font, and full Chrome is what people see.
 
-`refs/linux-x64` is for working on the harness itself on Linux. Git ignores it, because Linux fonts and text rendering
-differ from the product's.
+Chromium draws text differently on each macOS version, though boxes stay the same. On a Mac with another version, make its
+own set once with `node runner/bin/harness.mjs refs`. It goes to `refs/macos-<version>-arm64`, and `run` then uses it. Until
+then `run` compares with the committed set and warns. `refs/linux-x64` is for working on Linux. Git ignores both, so make them
+again when `run` says they are out of date. On Linux the harness overrides the system's font hinting, which
+differs between distributions.
+
+A device pixel ratio of 2 is emulated in a browser that runs at 1x, as Playwright does for `deviceScaleFactor`. Layout then
+works in CSS px and only the picture is scaled. A browser started with `--force-device-scale-factor=2` lays out in device px
+instead, and its pages look slightly different.
 
 The manifest records the Chromium version and a hash of each fixture with its assets and the capture code, and `run` refuses a reference that no
 longer matches. After changing a fixture, an asset, `snapshot.js`, `chromium.mjs` or the pinned version, regenerate:
 
 - macOS: push the change to a branch named `harness-refs/<anything>`. If any reference is out of date, CI regenerates them on
-  an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-arm64` shows whether it will.
+  an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-15-arm64` shows whether it will.
   A commit made by CI doesn't start other workflows, so push once more to get a full check.
-- Linux: `node runner/bin/harness.mjs refs`
+- Linux, or a Mac's own set: `node runner/bin/harness.mjs refs`
 
 A case becomes a reference only if two captures of it are identical and the page had no script error or failed load.
 
