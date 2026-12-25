@@ -29,6 +29,10 @@ All of them translate to `nt.proto.Command`.
 
 ## Commands for agents
 
+To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
+`claude mcp add nosferatab -- /path/to/nosferatab mcp`. So far it has `open`, `screenshot`, `style`,
+`layout`, `diff`, `perf` and `close`; the rest of this table follows as the engine learns it.
+
 | Tool | Answer |
 |---|---|
 | `open` | Status, title, console errors, failed requests, time to load, ledger |
