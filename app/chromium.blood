@@ -1,0 +1,166 @@
+/// An installed Chromium that opens one page, for `compare --reference chromium`. It is told what to do
+/// over its debugging pipe.
+namespace nosferatab
+
+pub struct ReferenceFailed { pub message: str, pub hint: str, pub code: str = "reference_failed" }
+
+/// What Chromium showed. `record` is JSON for `nt.inspect.Record.from_script`.
+pub struct Reference { pub png: Vec<u8>, pub record: str, pub product: str }
+
+/// Where macOS and Linux keep it, best first.
+priv const PLACES: [str; 5] = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    "/Applications/Chromium.app/Contents/MacOS/Chromium"
+    "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    "/usr/bin/google-chrome"
+    "/usr/bin/chromium"
+]
+
+/// The same as the comparison harness uses: software raster, sRGB, gray text edges, no scrollbars.
+priv const FLAGS: [str; 19] = [
+    "--headless", "--disable-gpu", "--force-color-profile=srgb", "--disable-lcd-text", "--hide-scrollbars", "--no-first-run"
+    "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking"
+    "--disable-component-update", "--disable-breakpad", "--mute-audio", "--disable-default-apps"
+    "--disable-search-engine-choice-screen", "--metrics-recording-only", "--password-store=basic", "--use-mock-keychain"
+    "--remote-debugging-pipe"
+]
+
+/// Waits for fonts, images and two frames, as the harness does.
+priv const SETTLE: str = r#"(async () => {
+  const frame = () => new Promise((r) => requestAnimationFrame(r));
+  await document.fonts.ready;
+  await Promise.all([...document.images].map((i) => i.decode().catch(() => {})));
+  await frame(); await frame();
+})()"#
+
+/// A screenshot may be large, but not this large.
+priv const MAX_MESSAGE: u64 = 536_870_912
+
+priv struct Chromium { child: std.sys.IoChild, read: std.bytes.Bytes, seen: u64, next_id: u64, until: u64, loaded: bool }
+
+pub fn find_chromium() -> Option<str> needs { std.sys.Fs } {
+    for p in PLACES { if (std.sys.Fs.exists(p) ?? false) { return .Some(p.clone()) } }
+    .None
+}
+
+/// Opens `url` in the Chromium at `program`, with a fresh profile in `folder` that is deleted after.
+pub fn ask_chromium(program: str, a: CaptureArgs, url: str, folder: str) -> Reference
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ReferenceFailed }
+{
+    // The shell joins Chromium's descriptors 3 and 4 to the pipes that a child process can have.
+    let cmd = std.sys.command("/bin/sh")
+    for part in ["-c", "exec \"$0\" \"$@\" 3<&0 4>&1 </dev/null >/dev/null"] { std.sys.arg(mut cmd, part) }
+    std.sys.arg(mut cmd, program)
+    for f in FLAGS { std.sys.arg(mut cmd, f) }
+    std.sys.arg(mut cmd, "--user-data-dir=$folder")
+    std.sys.arg(mut cmd, "--force-device-scale-factor=${a.dpr}")
+    // Hinting and another default font exist only there, and containers block the sandbox. This runs only in our own CI.
+    if std.os.target() is .Linux {
+        std.sys.arg(mut cmd, "--font-render-hinting=none")
+        std.sys.arg(mut cmd, "--no-sandbox")
+        let prefs: Vec<u8> = []
+        prefs.push_bytes(std.bytes.of_str(r#"{"webkit":{"webprefs":{"fonts":{"standard":{"Zyyy":"Times"}}}}}"#))
+        // On macOS the default font is Times, as here.
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all("$folder/Default")
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.write("$folder/Default/Preferences", prefs)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    let .Ok(child) = move started else { fail ReferenceFailed { message: "can't start $program", hint: "" } }
+    let c = Chromium { child: move child, read: std.bytes.Bytes.new(), seen: 0, next_id: 0, until: std.sys.Clock.now() + a.timeout_ms.to_u64() * 1_000_000, loaded: false }
+    let got: Result<Reference, ReferenceFailed> = try c.visit(a, url)
+    c.stop()
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(folder)
+    got?
+}
+
+priv fn Chromium.visit(mut c: Chromium, a: CaptureArgs, url: str) -> Reference needs { std.sys.Clock } fails { ReferenceFailed } {
+    let version = c.call("Browser.getVersion", "{}", "")?
+    let target = text_at(c.call("Target.createTarget", "{\"url\":\"about:blank\"}", "")?, "targetId")
+    let session = text_at(c.call("Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}", "")?, "sessionId")
+    let _ = c.call("Page.enable", "{}", session)?
+    let _ = c.call("Emulation.setDeviceMetricsOverride", "{\"width\":${a.width},\"height\":${a.height},\"deviceScaleFactor\":${a.dpr},\"mobile\":false}", session)?
+    c.loaded = false
+    let gone = text_at(c.call("Page.navigate", "{\"url\":${quoted(url)}}", session)?, "errorText")
+    if !gone.is_empty() { fail ReferenceFailed { message: "Chromium can't open $url: $gone", hint: "", code: "load_failed" } }
+    while !c.loaded { let _ = c.receive()? }
+    let _ = c.evaluate(SETTLE, session)?
+    let shot = c.call("Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":${a.full_page}${if a.full_page { c.whole_page(a, session)? } else { "" }}}", session)?
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(text_at(shot, "data")), .Standard)
+    let .Ok(png) = move decoded else { fail ReferenceFailed { message: "Chromium sent no picture", hint: "" } }
+    Reference { png, record: c.evaluate(nt.inspect.record_script(), session)?, product: text_at(version, "product") }
+}
+
+/// The `clip` for a picture as tall as the page.
+priv fn Chromium.whole_page(mut c: Chromium, a: CaptureArgs, session: str) -> str needs { std.sys.Clock } fails { ReferenceFailed } {
+    let height = std.num.parse_u64(c.evaluate("String(Math.max(innerHeight, document.documentElement.scrollHeight))", session)?) ?? a.height.to_u64()
+    ",\"clip\":{\"x\":0,\"y\":0,\"width\":${a.width},\"height\":$height,\"scale\":1}"
+}
+
+/// The string that `source` gives, or an empty one for other values.
+priv fn Chromium.evaluate(mut c: Chromium, source: str, session: str) -> str needs { std.sys.Clock } fails { ReferenceFailed } {
+    let r = c.call("Runtime.evaluate", "{\"expression\":${quoted(source)},\"awaitPromise\":true,\"returnByValue\":true}", session)?
+    if r.get_view("exceptionDetails").is_some() { fail ReferenceFailed { message: "the page stopped the script that reads it in Chromium", hint: "" } }
+    match r.get_view("result") { .Some(v) => text_at(v, "value"), .None => "" }
+}
+
+/// Sends a command and waits for its result.
+priv fn Chromium.call(mut c: Chromium, method: str, params: str, session: str) -> std.json.Value needs { std.sys.Clock } fails { ReferenceFailed } {
+    c.next_id += 1
+    let id = c.next_id
+    let line = "{\"id\":$id,\"method\":\"$method\",\"params\":$params"
+    if !session.is_empty() { line.push(",\"sessionId\":${quoted(session)}") }
+    line.push("}\0")
+    let sent: Result<(), std.sys.IoError> = try c.child.write_all(std.bytes.of_str(line))
+    if sent is .Err(_) { fail stopped() }
+    while true {
+        let m = c.receive()?
+        if (match m.get_view("id") { .Some(v) => v.as_u64() ?? 0, .None => 0 }) != id { continue }
+        if m.get_view("error") is .Some(e) { fail ReferenceFailed { message: "Chromium refused $method: ${text_at(e, "message")}", hint: "" } }
+        let result: Result<std.json.Value, std.NotFound> = try m.get("result")
+        return match move result { .Ok(v) => v, .Err(_) => .Null }
+    }
+    .Null
+}
+
+/// The next message, which may be an event.
+priv fn Chromium.receive(mut c: Chromium) -> std.json.Value needs { std.sys.Clock } fails { ReferenceFailed } {
+    while true {
+        let all = c.read.view_of()
+        if std.bytes.find_byte_opt(all[c.seen..], 0) is .Some(n) {
+            let end = c.seen + n
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(all[0..end])
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(all[end + 1..])
+            c.read = move rest
+            c.seen = 0
+            let .Ok(m) = move parsed else { fail ReferenceFailed { message: "Chromium sent something that isn't JSON", hint: "" } }
+            if text_at(m, "method") == "Page.loadEventFired" { c.loaded = true }
+            return m
+        }
+        c.seen = c.read.len()
+        let now = std.sys.Clock.now()
+        if now >= c.until { fail ReferenceFailed { message: "Chromium was not done in time", hint: "raise --timeout", code: "timeout" } }
+        let got: Result<u64, std.sys.IoError> = try c.child.read_stdout_within(mut c.read, c.until - now)
+        match got {
+            .Ok(0) => { fail stopped() }
+            .Ok(_) => { if c.read.len() > MAX_MESSAGE { fail ReferenceFailed { message: "Chromium's answer is too large", hint: "" } } }
+            .Err(e) => { if e.kind != .TimedOut { fail stopped() } }
+        }
+    }
+    .Null
+}
+
+priv fn Chromium.stop(move c: Chromium) needs { std.sys.Process } {
+    let Chromium { child, .. } = move c
+    child.abort()
+}
+
+priv fn stopped() -> ReferenceFailed { ReferenceFailed { message: "Chromium stopped", hint: "check that it starts on its own" } }
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
