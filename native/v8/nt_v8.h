@@ -57,10 +57,11 @@ typedef struct {
 /* `kind` is the order of nt.script.UncaughtKind. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
 
-/* Starts V8 once per process. `workers` <= 0 picks one per core. */
+/* Starts V8 once per process, for flags or a number of workers other than the default (one per
+ * core). The first runtime starts it otherwise. */
 NT_API void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers);
 
-/* `user` comes back in every call. `heap_limit` 0 leaves V8's own. */
+/* A process can have many runtimes, each on a thread of its own. `user` comes back in every call. `heap_limit` 0 leaves V8's own. */
 NT_API nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit);
 NT_API void nt_v8_rt_free(nt_v8_rt *);
 NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
