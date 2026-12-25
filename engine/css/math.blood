@@ -154,7 +154,7 @@ priv fn math_function(mut r: Reader) -> Option<Value> {
             r.step()
         } else { args.push(math_sum(mut r)?) }
         if r.now.kind != .Comma { break }
-        if args.len() >= 1024 { return .None }
+        if args.len().to_u32() >= MAX_TERMS { return .None }
         r.step()
     }
     if !r.close() { return .None }
@@ -174,20 +174,41 @@ priv fn math_function(mut r: Reader) -> Option<Value> {
         _ => false
     }
     if !good { return .None }
-    let all_plain = true
+    // Arguments in the same fixed unit fold at once, as in Blink. A font-relative length or a
+    // percentage can turn out negative or zero, so those keep the function.
+    let known = true
     for a in args {
-        if a is .Num { .. } { continue }
-        if !(a is .Kw(_)) { all_plain = false }
+        known = known && match a {
+            .Num { unit, .. } => unit.scale() != 0.0 && unit != .Percent
+            .Kw(_) => true
+            _ => false
+        }
     }
+    if name == nt.css.kw.CLAMP && !known { return .Some(simpler_clamp(move args)) }
     let v = Value.func(name, move args)
-    // Plain numbers and angles fold at once, as in Blink. Lengths keep the function for printing.
-    if all_plain && !(k is .Length | .Percent | .LengthPercent) { return .Some(fold_math(v)) }
-    .Some(move v)
+    .Some(if known { fold_math(v) } else { move v })
 }
+
+/// `clamp()` with a bound of `none` is `min()` or `max()`.
+priv fn simpler_clamp(move args: Vec<Value>) -> Value {
+    let low = !args[0].is_kw(nt.css.kw.NONE)
+    let high = !args[2].is_kw(nt.css.kw.NONE)
+    if low && high { return Value.func(nt.css.kw.CLAMP, move args) }
+    let middle = args[1].clone()
+    if high { return Value.func(nt.css.kw.MIN, [move middle, args[2].clone()]) }
+    if low { return Value.func(nt.css.kw.MAX, [args[0].clone(), move middle]) }
+    middle
+}
+
+/// Adding a term compares it with every other, so a longer sum or product is refused.
+priv const MAX_TERMS: u32 = 1024
 
 priv fn math_sum(mut r: Reader) -> Option<Value> {
     let v = math_product(mut r)?
+    let terms: u32 = 1
     while r.is_delim('+') || r.is_delim('-') {
+        terms += 1
+        if terms > MAX_TERMS { return .None }
         // The operators need white space on both sides. `1 -2` reads as a signed number instead.
         let at = r.now.start.to_u64()
         let spaced = at > 0 && is_blank(r.src[at - 1]) && at + 1 < r.src.len() && is_blank(r.src[at + 1])
@@ -205,7 +226,10 @@ priv fn math_sum(mut r: Reader) -> Option<Value> {
 
 priv fn math_product(mut r: Reader) -> Option<Value> {
     let v = math_term(mut r)?
+    let factors: u32 = 1
     while r.is_delim('*') || r.is_delim('/') {
+        factors += 1
+        if factors > MAX_TERMS { return .None }
         let divide = r.is_delim('/')
         r.step()
         let b = math_term(mut r)?
@@ -224,7 +248,17 @@ priv fn plain_number(v: Value) -> Option<f64> {
 priv fn product(move a: Value, move b: Value) -> Option<Value> {
     if plain_number(b) is .Some(k) { return .Some(times(move a, k)) }
     if plain_number(a) is .Some(k) { return .Some(times(move b, k)) }
-    let v = Value.List { sep: .Times, items: [move a, move b] }
+    // One flat list, since page content must not decide how deep values nest.
+    let items: Vec<Value> = []
+    for side in [move a, move b] {
+        match side {
+            .List { sep, items: parts } if sep == .Times => {
+                for p in parts { items.push(p.clone()) }
+            }
+            _ => items.push(side.clone())
+        }
+    }
+    let v = Value.List { sep: .Times, items }
     if kind_of(v) == .Invalid { .None } else { .Some(move v) }
 }
 
@@ -283,6 +317,15 @@ pub fn times(move v: Value, k: f64) -> Value {
             let out: Vec<Value> = []
             for i in move items { out.push(times(move i, k)) }
             .List { sep: .Plus, items: out }
+        }
+        .List { sep, items } if sep == .Times => {
+            let before = plain_number(items[0])
+            let out: Vec<Value> = [Value.num(k * (before ?? 1.0), .Number)]
+            let first = before is .Some(_)
+            for i in move items {
+                if first { first = false } else { out.push(move i) }
+            }
+            .List { sep: .Times, items: out }
         }
         other => if k == 1.0 { move other } else { .List { sep: .Times, items: [Value.num(k, .Number), move other] } }
     }
@@ -351,26 +394,25 @@ pub fn fold_math(v: Value) -> Value {
 priv fn fold_function(name: u16, move args: Vec<Value>) -> Value {
     let nums: Vec<f64> = []
     let unit = Unit.Number
-    let words: u64 = 0
+    let have_unit = false
     let first_word: u16 = 0
     for i in 0..args.len() {
         match args[i] {
             .Num { value, unit: u } => {
                 let u = if u == .Integer { Unit.Number } else { u }
-                if nums.len() > 0 && u != unit { return Value.func(name, move args) }
+                if have_unit && u != unit { return Value.func(name, move args) }
                 unit = u
+                have_unit = true
                 nums.push(value)
             }
             .Kw(k) => {
                 if i == 0 { first_word = k.raw }
-                words += 1
                 // `none` as a bound of clamp() is no bound.
                 if name == nt.css.kw.CLAMP { nums.push(if i == 0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }) }
             }
             _ => return Value.func(name, move args)
         }
     }
-    if name == nt.css.kw.CLAMP && first_word != 0 && nums.len() == 3 && args[1] is .Num { unit: u, .. } { unit = u }
     let a = if nums.len() > 0 { nums[0] } else { 0.0 }
     let b = if nums.len() > 1 { nums[1] } else { 1.0 }
     let radians = if unit == .Deg { a * std.f64.PI / 180.0 } else { a }
@@ -407,9 +449,9 @@ priv fn fold_function(name: u16, move args: Vec<Value>) -> Value {
     }
 }
 
-priv fn round_to(a: f64, step: f64, how: u16) -> f64 {
-    if step == 0.0 { return 0.0 }
-    let step = std.f64.abs(step)
+priv fn round_to(a: f64, by: f64, how: u16) -> f64 {
+    if by == 0.0 { return 0.0 }
+    let step = std.f64.abs(by)
     let q = a / step
     let n = match how {
         nt.css.kw.UP => std.f64.ceil(q)

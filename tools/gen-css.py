@@ -149,7 +149,7 @@ kw_at.append(len(kws))
 # number followed by its operands; children are given by their position in the array.
 TYPES = """length lengthq lp lpq lpu lpn ln pct num np int alpha ap angle angle0 time resolution flex ratio
 weight color colorq url string ident dashed family tag counter names display any""".split()
-KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA = range(1, 17)
+KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA, WRITTEN = range(1, 18)
 code, nodes = [0], {}
 
 
@@ -167,7 +167,7 @@ def keyword(w):
 
 class Grammar:
     def __init__(self, text, rules):
-        self.t, self.i, self.rules, self.text = re.findall(r"<[^>]*>|[-@~=]?[@A-Za-z][-\w]*\(?|[~=],|\{[\d,]+\}|\|\||&&|\S", text), 0, rules, text
+        self.t, self.i, self.rules, self.text = re.findall(r"<[^>]*>|[-@~=]?[@A-Za-z][-\w]*\(?|[~=],|\{[\d,]+\}|\|\|\||\|\||&&|\S", text), 0, rules, text
 
     def peek(self): return self.t[self.i] if self.i < len(self.t) else None
     def take(self):
@@ -182,12 +182,13 @@ class Grammar:
     def level(self, k):
         if k == 3:
             parts = []
-            while self.peek() not in (None, "]", ")", "|", "||", "&&"): parts.append(self.factor())
+            while self.peek() not in (None, "]", ")", "|", "||", "|||", "&&"): parts.append(self.factor())
             if not parts: raise SystemExit(f"grammar: nothing where a term should be in {self.text!r}")
             return parts[0] if len(parts) == 1 else emit(SEQ, len(parts), *parts)
         parts = [self.level(k + 1)]
-        while self.peek() == ("|", "||", "&&")[k]:
-            self.take()
+        written = False
+        while self.peek() in (("|",), ("||", "|||"), ("&&",))[k]:
+            written = self.take() == "|||"
             parts.append(self.level(k + 1))
         if len(parts) == 1: return parts[0]
         if k == 0:
@@ -199,7 +200,7 @@ class Grammar:
                     merged.append(emit(KWS, len(ks), *ks))
                 else: merged.append(p)
             return merged[0] if len(merged) == 1 else emit(ALT, len(merged), *merged)
-        return emit((ANY, ALL)[k - 1], len(parts), *parts)
+        return emit(WRITTEN if written else (ANY, ALL)[k - 1], len(parts), *parts)
 
     def factor(self):
         n = self.atom()
@@ -250,7 +251,7 @@ for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
         for n in left.split(", "):
             if n not in ident: raise SystemExit(f"grammar: no property {n!r}")
             grammar[ident[n]] = SHORT[right] if right[0] == "!" else Grammar(right, rules).whole()
-named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "position", "bg-size", "tracks", "lines", "track")}
+named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track")}
 grammar_at = [0, 0]
 for n in names:
     i = ident[n]
