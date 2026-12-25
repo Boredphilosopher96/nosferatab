@@ -64,6 +64,8 @@ typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure;
 NT_API void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers);
 
 /* A process can have many runtimes, each on a thread of its own. `user` comes back in every call. `heap_limit` 0 leaves V8's own. */
+/* V8 starts with the first operation that needs it. Until then a runtime only notes its interfaces and worlds,
+ * which costs next to nothing. */
 NT_API nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit);
 NT_API void nt_v8_rt_free(nt_v8_rt *);
 NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);

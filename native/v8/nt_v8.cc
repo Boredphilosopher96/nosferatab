@@ -900,13 +900,20 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
 }
 
 nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
-  nt_v8_init(nullptr, 0, 0);
-  v8::Isolate::CreateParams params;
-  params.array_buffer_allocator = g_allocator;
-  if (heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(heap_limit));
   auto *rt = new nt_v8_rt;
   rt->host = host;
   rt->user = user;
+  rt->heap_limit = heap_limit;
+  return rt;
+}
+}  // extern "C"
+
+static void fill_world(nt_v8_rt *rt, World *w);
+void nt_wake(nt_v8_rt *rt) {
+  nt_v8_init(nullptr, 0, 0);
+  v8::Isolate::CreateParams params;
+  params.array_buffer_allocator = g_allocator;
+  if (rt->heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(rt->heap_limit));
   rt->iso = v8::Isolate::New(params);
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
@@ -917,8 +924,12 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   rt->iso->AddMessageListener(uncaught_error);
   rt->iso->SetHostImportModuleDynamicallyCallback(import_dynamic);
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
-  return rt;
+  for (auto &w : rt->worlds)
+    if (w) fill_world(rt, w.get());
 }
+
+extern "C" {
+
 void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!rt) return;
   if (rt->frame) nt_die("a runtime was freed inside a host call");
@@ -927,23 +938,28 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   // Every handle goes before the isolate.
   v8::Isolate *iso = rt->iso;
   delete rt;
+  if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
+  if (!rt->iso) return 0;
   Enter e(rt);
   int32_t n = 0;
   while (n < max && v8__Platform__PumpMessageLoop(g_platform, rt->iso, false)) n++;
   return n;
 }
 int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
-void nt_v8_terminate(nt_v8_rt *rt) { rt->iso->TerminateExecution(); }
+void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
+  if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
+  *o = {0, 0, 0};
+  if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   v8::HeapStatistics h;
   rt->iso->GetHeapStatistics(&h);
@@ -1002,10 +1018,6 @@ int32_t nt_v8_prepare(nt_v8_rt *rt) {
   return 1;
 }
 uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, size_t len) {
-  Enter e(rt);
-  v8::Isolate *iso = rt->iso;
-  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
-  rt->spare.Reset();
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
@@ -1019,6 +1031,16 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, siz
   w->id = id;
   w->main = !g->open++;
   w->name.assign(reinterpret_cast<const char *>(name), len);
+  if (rt->iso) fill_world(rt, w);
+  return id;
+}
+// Gives a world its globals.
+static void fill_world(nt_v8_rt *rt, World *w) {
+  Enter e(rt);
+  v8::Isolate *iso = rt->iso;
+  uint32_t id = w->id;
+  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
+  rt->spare.Reset();
   w->context.Reset(iso, cx);
   cx->SetAlignedPointerInEmbedderData(kWorldSlot, w, kTag);
   v8::Context::Scope cs(cx);
@@ -1031,7 +1053,6 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, siz
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(inner.As<v8::Object>(), uint32_t(rt->window), false, id, uint32_t(rt->window));
   }
   nt_inspector_world(rt, w, true);
-  return id;
 }
 // Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
 // drops one later does no harm.
@@ -1054,8 +1075,13 @@ static void drop_values(nt_v8_rt *rt, World *w) {
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
-  Enter e(rt);
   World *w = rt->worlds[id].get();
+  if (!rt->iso) {
+    if (!--w->group->open) rt->groups.erase(w->group->id);
+    rt->worlds[id].reset();
+    return;
+  }
+  Enter e(rt);
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
@@ -1101,6 +1127,7 @@ nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_v
   return make(rt, r);
 }
 void nt_v8_checkpoint(nt_v8_rt *rt) {
+  if (!rt->iso) return;
   Enter e(rt);
   rt->iso->PerformMicrotaskCheckpoint();
   if (!rt->frame && rt->iso->IsExecutionTerminating()) rt->iso->CancelTerminateExecution();
@@ -1393,7 +1420,11 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   s.value.SetWeak();
   return r;
 }
-int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) { Enter e(rt); return !find(rt, v).IsEmpty(); }
+int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) {
+  if (!rt->iso) return 0;
+  Enter e(rt);
+  return !find(rt, v).IsEmpty();
+}
 void nt_v8_drop(nt_v8_rt *rt, nt_v8_val v) { drop(rt, v); }
 uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
 

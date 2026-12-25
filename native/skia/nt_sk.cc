@@ -65,7 +65,18 @@ struct Font {
 SkFontMgr *system_fonts() {
   static SkFontMgr *mgr = [] {
 #ifdef __APPLE__
-    return SkFontMgr_New_CoreText(nullptr).release();
+    // Skia's manager begins by listing the families of its collection, only to number them. For all
+    // installed fonts that takes 18 ms, so it gets a collection of one. Matching by name and falling
+    // back ask the system either way.
+    CFStringRef key = kCTFontFamilyNameAttribute, family = CFSTR("Helvetica");
+    CFDictionaryRef named = CFDictionaryCreate(nullptr, reinterpret_cast<const void **>(&key), reinterpret_cast<const void **>(&family), 1,
+                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTFontDescriptorRef one = CTFontDescriptorCreateWithAttributes(named);
+    CFArrayRef all = CFArrayCreate(nullptr, reinterpret_cast<const void **>(&one), 1, &kCFTypeArrayCallBacks);
+    CTFontCollectionRef collection = CTFontCollectionCreateWithFontDescriptors(all, nullptr);
+    SkFontMgr *mgr = SkFontMgr_New_CoreText(collection).release();
+    for (CFTypeRef r : {CFTypeRef(named), CFTypeRef(one), CFTypeRef(all), CFTypeRef(collection)}) CFRelease(r);
+    return mgr;
 #else
     return SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType()).release();
 #endif

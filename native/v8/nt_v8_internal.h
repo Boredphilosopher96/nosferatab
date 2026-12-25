@@ -115,7 +115,8 @@ struct Module {
 };
 
 struct nt_v8_rt {
-  v8::Isolate *iso;
+  v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
+  uint64_t heap_limit = 0;
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
@@ -141,11 +142,18 @@ struct nt_v8_rt {
   nt_v8_pause pause = nullptr;
 };
 
+// Starts V8 for a runtime that has only noted its worlds so far.
+void nt_wake(nt_v8_rt *);
+inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
+  if (!rt->iso) nt_wake(rt);
+  return rt->iso;
+}
+
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
-  explicit Enter(nt_v8_rt *rt) : isolate(rt->iso), handles(rt->iso) {}
+  explicit Enter(nt_v8_rt *rt) : isolate(nt_awake(rt)), handles(rt->iso) {}
 };
 
 template <class T>
