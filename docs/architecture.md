@@ -148,12 +148,23 @@ list dependencies.
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
 | 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
-| 9 | `nt.inspect` | set by its first package | Answers for agents |
+| 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
 `Shaper.Boxes`, whose characters are all squares. Expected layouts can then be worked out by hand.
+
+The calls between the stages, in the order a page makes them:
+
+| Stage | Call | File |
+|---|---|---|
+| Parse | `nt.html.Parser.step` | `engine/html` |
+| Style | `nt.style.Styles.put_sheet`, `update` | `engine/style/styles.blood` |
+| Layout | `nt.layout.layout_page` | `engine/layout/page.blood` |
+| Paint | `nt.paint.paint_page`, `raster_page` | `engine/paint/page.blood` |
+| Frame | `nt.page.Page.update`, or `bring_to` for only part of it | `engine/page/page.blood` |
+| Load | `nt.page.Page.begin`, `advance`, `pump`; driven by `nt.script` | `engine/page/load.blood` |
 
 ### From bytes to pixels
 
