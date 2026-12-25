@@ -86,6 +86,7 @@ priv struct Bit {
     item: u32
     start: u32
     end: u32
+    ends: Ends
     /// Top relative to the baseline of the line.
     y: nt.base.Lu
     height: nt.base.Lu
@@ -120,12 +121,13 @@ pub struct LineMaker {
     priv gap_end: u32
     /// Boxes get height only from text in them.
     priv quirks: bool
+    priv shaped: nt.text.Shaped
 }
 
 pub fn LineMaker.new(root: Look, space: LineSpace, quirks: bool) -> LineMaker {
     LineMaker {
         root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: []
-        percent_block: space.percent_block, width: space.width, gap: 0, gaps: 0, spare: 0, gap_end: 0, quirks
+        percent_block: space.percent_block, width: space.width, gap: 0, gaps: 0, spare: 0, gap_end: 0, quirks, shaped: nt.text.Shaped.new()
     }
 }
 
@@ -176,7 +178,7 @@ priv fn LineMaker.push_root(mut m: LineMaker) {
 
 priv fn LineMaker.add_bit(mut m: LineMaker, kind: BitKind, item: u32, level: u8) -> u64 {
     let zero = nt.base.Lu.zero()
-    m.bits.push(Bit { kind, level, owner: m.owner(), item, start: 0, end: 0, y: zero, height: zero, ascent: zero, width: zero, left: zero, result: ResultId.none() })
+    m.bits.push(Bit { kind, level, owner: m.owner(), item, start: 0, end: 0, ends: NO_ENDS, y: zero, height: zero, ascent: zero, width: zero, left: zero, result: ResultId.none() })
     m.bits.len() - 1
 }
 
@@ -221,11 +223,14 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
                 if piece.len() == 0 || item.generated { continue }
                 let look = m.stack[top].look
                 if m.quirks { m.stack[top].metrics = m.stack[top].metrics.with(text_height(look)) }
+                // `<wbr>` has no box that scripts can see.
+                if item.kind == .BreakHint { continue }
                 let kind = if item.kind == .Text { BitKind.Text } else { BitKind.Blank }
                 let at = m.add_bit(kind, piece.item, item.level)
                 let hyphen = if b.hyphen == i { w.inlines.looks.at(item.look).hyphen_width } else { nt.base.Lu.zero() }
                 m.bits[at].start = piece.start
                 m.bits[at].end = piece.end
+                m.bits[at].ends = piece.ends
                 m.bits[at].y = nt.base.Lu.zero().sub(look.ascent)
                 m.bits[at].ascent = look.ascent
                 m.bits[at].height = font_height(look).sum()
@@ -270,7 +275,7 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
 
 /// With `line-height: normal`, fallback fonts can make the line taller. Ports AccumulateUsedFonts.
 priv fn LineMaker.use_fonts(mut m: LineMaker, s: Prepared, piece: LinePiece, look: Look, top: u64) {
-    let r = s.run_at(piece.start)
+    let r = run_at(s.runs, piece.start)
     while r < s.runs.len() && s.runs[r].start < piece.end {
         let run = s.runs[r]
         if run.run.font != look.font { m.stack[top].metrics = m.stack[top].metrics.with((Height { over: run.ascent, under: run.descent }).led(run.line_spacing)) }
@@ -515,7 +520,7 @@ priv fn LineMaker.contains(m: LineMaker, outer: u32, inner: u32) -> bool {
 
 /// Writes the line's content as children of the box being built, starting at `x`. The line's top
 /// left is the origin and its baseline is at `baseline`. Returns where the content ends.
-pub fn LineMaker.write(mut m: LineMaker, s: Prepared, mut w: Work, input: Input, start: nt.base.Lu, baseline: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
+pub fn LineMaker.write(mut m: LineMaker, b: LineBreaker, s: Prepared, mut w: Work, input: Input, start: nt.base.Lu, baseline: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
     m.reorder(s.p.bidi, s.rtl)
     let zero = nt.base.Lu.zero()
     let x = start
@@ -528,13 +533,14 @@ pub fn LineMaker.write(mut m: LineMaker, s: Prepared, mut w: Work, input: Input,
         let frame = m.frames[m.frames.len() - 1]
         let at = nt.base.Point { x: x.sub(frame.x), y: bit.y.sub(frame.y) }
         match bit.kind {
-            .Text => x = x.add(m.write_text(s, mut w, bit, at))
+            .Text => x = x.add(m.write_text(b, s, mut w, bit, at))
             .Hyphen => {
                 let look = w.inlines.looks.at(s.p.items[bit.item.to_u64()].look)
                 let run = nt.text.Run { font: look.font, size: look.size, rtl: bit.level & 1 == 1, script: LATIN }
                 let first = w.glyphs.len()
                 let hyphen = std.text.from_scalar(look.hyphen)
-                nt.text.Shaper.shape(run, hyphen, nt.text.Span { start: 0, end: hyphen.len() }, "", [], mut w.glyphs)
+                w.text.shape(look.set, hyphen, nt.text.Segments.new(hyphen), 0, hyphen.len(), nt.text.ShapeOptions { rtl: run.rtl }, mut m.shaped)
+                w.glyphs.append_copy(m.shaped.glyphs)
                 let source = s.p.source(bit.end - 1) + 1
                 for g in first..w.glyphs.len() { w.glyphs[g].cluster = source }
                 m.write_piece(mut w, s, bit, at, run, first, source, source, bit.width)
@@ -637,33 +643,72 @@ priv fn LineMaker.write_piece(mut _m: LineMaker, mut w: Work, s: Prepared, bit: 
     w.put(w.leaf(item), at)
 }
 
-/// Writes text, one fragment per shaped run. Returns the width.
-priv fn LineMaker.write_text(mut m: LineMaker, s: Prepared, mut w: Work, bit: Bit, at: nt.base.Point) -> nt.base.Lu {
-    let text: view str = s.p.text
-    let first_run = s.run_at(bit.start)
-    if first_run >= s.runs.len() { return bit.width }
-    let end_run = first_run + 1
-    while end_run < s.runs.len() && s.runs[end_run].start < bit.end { end_run += 1 }
+/// A fragment of text that is being written.
+@derive(Copy)
+priv struct Writing { x: i64, width: i64, first: u64, start: u32, end: u32, run: Option<nt.text.Run> }
+
+/// Writes a fragment for each font. Returns the width.
+priv fn LineMaker.write_text(mut m: LineMaker, b: LineBreaker, s: Prepared, mut w: Work, bit: Bit, at: nt.base.Point) -> nt.base.Lu {
+    let e = bit.ends
+    let from = if e.head != 0 { e.head_end } else { bit.start }
+    let to = if e.tail != 0 { e.tail_start } else { bit.end }
     let rtl = bit.level & 1 == 1
-    // From the left edge, in 1/65536 px.
-    let x: i64 = 0
+    let t = Writing { x: 0, width: 0, first: w.glyphs.len(), start: 0, end: 0, run: .None }
+    for i in 0..3 {
+        let part = if rtl { 2 - i } else { i }
+        if part == 1 {
+            if from < to { m.write_runs(s, s.runs, s.glyphs, from, to, rtl, mut w, bit, at, mut t) }
+            continue
+        }
+        let row = if part == 0 { e.head } else { e.tail }
+        if row == 0 { continue }
+        let a = b.again[(row - 1).to_u64()]
+        let start = if part == 0 { bit.start } else { to }
+        let end = if part == 0 { from } else { bit.end }
+        m.write_runs(s, b.runs[a.first.to_u64()..a.end.to_u64()], b.glyphs, start, end, rtl, mut w, bit, at, mut t)
+    }
+    m.end_writing(s, mut w, bit, at, t)
+    if t.run is .None { return bit.width }
+    nt.base.Lu.zero().max(ceil_lu(t.x + t.width))
+}
+
+priv fn LineMaker.end_writing(mut m: LineMaker, s: Prepared, mut w: Work, bit: Bit, at: nt.base.Point, t: Writing) {
+    let .Some(run) = t.run else { return }
+    let place = nt.base.Point { x: at.x.add(nt.base.Lu { raw: std.num.clamp(t.x >> 10, -(1 << 30), 1 << 30).to_i32() }), y: at.y }
+    m.write_piece(mut w, s, bit, place, run, t.first, s.p.source(t.start), s.p.source(t.end - 1) + 1, nt.base.Lu.zero().max(ceil_lu(t.width)))
+}
+
+priv fn LineMaker.write_runs(
+    mut m: LineMaker, s: Prepared, runs: [ShapedRun], glyphs: [nt.text.Glyph], from: u32, to: u32, rtl: bool
+    mut w: Work, bit: Bit, at: nt.base.Point, mut t: Writing
+) {
+    let text: view str = s.p.text
+    let first_run = run_at(runs, from)
+    let end_run = first_run
+    while end_run < runs.len() && runs[end_run].start < to { end_run += 1 }
     for n in 0..end_run - first_run {
-        let r = s.runs[if rtl { end_run - 1 - n } else { first_run + n }]
-        let start = std.num.max(r.start, bit.start)
-        let end = std.num.min(r.end, bit.end)
-        let (lo, hi) = s.glyph_range(r, start, end)
-        let first = w.glyphs.len()
+        let r = runs[if rtl { end_run - 1 - n } else { first_run + n }]
+        let start = std.num.max(r.start, from)
+        let end = std.num.min(r.end, to)
+        if t.run == .Some(r.run) {
+            t.start = std.num.min(t.start, start)
+            t.end = std.num.max(t.end, end)
+        } else {
+            m.end_writing(s, mut w, bit, at, t)
+            t = Writing { x: t.x + t.width, width: 0, first: w.glyphs.len(), start, end, run: .Some(r.run) }
+        }
+        let (lo, hi) = glyph_range(glyphs, r, start, end)
         // A fragment starts at a multiple of 1/64 px, and its glyphs keep what that leaves out.
-        let rest = ((x & 1023).to_f64() / 65536.0).to_f32()
-        let width = s.fixed(start, end)
+        let rest = ((t.x & 1023).to_f64() / 65536.0).to_f32()
         let origin: u64 = 0
         for g in lo..hi {
-            let glyph = s.glyphs[g]
+            let glyph = glyphs[g]
             let cluster = glyph.cluster
-            if m.gaps > 0 && (g + 1 == hi || s.glyphs[g + 1].cluster != cluster) {
+            t.width += to_fixed(glyph.advance)
+            if m.gaps > 0 && (g + 1 == hi || glyphs[g + 1].cluster != cluster) {
                 let add = m.take_gap(text, cluster)
                 glyph.advance += (add.to_f64() / 65536.0).to_f32()
-                width += add
+                t.width += add
             }
             // Clusters mostly stay within one stretch of the source.
             let o = s.p.origins.view_of()
@@ -672,9 +717,5 @@ priv fn LineMaker.write_text(mut m: LineMaker, s: Prepared, mut w: Work, bit: Bi
             glyph.dx += rest
             w.glyphs.push(glyph)
         }
-        let place = nt.base.Point { x: at.x.add(nt.base.Lu { raw: std.num.clamp(x >> 10, -(1 << 30), 1 << 30).to_i32() }), y: at.y }
-        m.write_piece(mut w, s, bit, place, r.run, first, s.p.source(start), s.p.source(end - 1) + 1, nt.base.Lu.zero().max(ceil_lu(width)))
-        x += width
     }
-    nt.base.Lu.zero().max(ceil_lu(x))
 }
