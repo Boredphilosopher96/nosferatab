@@ -47,7 +47,7 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves virtual time, for animations and timers |
+| `advance` | Moves virtual time, for animations and timers, or jumps to the end of all animations |
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
