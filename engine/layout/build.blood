@@ -1,5 +1,6 @@
 /// Box generation: which boxes the document's elements make, after Blink's LayoutTreeBuilder,
-/// LayoutBlockFlow::AddChild and LayoutInline::AddChild.
+/// LayoutBlockFlow::AddChild and LayoutInline::AddChild. The boxes that CSS adds around loose table
+/// parts are in table/wrap.blood.
 namespace nt.layout
 
 /// Elements nested deeper than this get no boxes, and the ledger says so.
@@ -34,8 +35,9 @@ priv fn has_only_spaces(s: view str) -> bool {
 
 /// Whether white space alone makes a box here. Text::TextLayoutObjectIsNeeded in Blink.
 priv fn keeps_space(b: Builder, doc: nt.dom.Doc, styles: nt.style.Styles, white_space: nt.style.WhiteSpace, parent: BoxId) -> bool {
-    // Between items it matters only as the end of a run of text.
-    if makes_items(b, styles, parent) && (b.previous.is_none() || b.boxes.get(b.previous).kind != .Text) { return false }
+    // Between items and between table parts it matters only as the end of a run of text.
+    let is_apart = makes_items(b, styles, parent) || holder_of(styles, b.boxes.get(parent)) != .Any
+    if is_apart && (b.previous.is_none() || b.boxes.get(b.previous).kind != .Text) { return false }
     match white_space {
         .Pre | .PreWrap | .PreLine | .BreakSpaces | .PreLineNoWrap | .BreakSpacesNoWrap => return true
         .Normal | .NoWrap => {}
@@ -77,13 +79,29 @@ priv fn attach_item(mut b: Builder, mut styles: nt.style.Styles, row: BoxNode, p
     id
 }
 
-/// Adds a box under `parent`, or under an anonymous block where the parent's children would mix
-/// block-level and inline-level boxes.
+/// Adds a box under `parent`, or under the anonymous boxes that belong between the two. None for
+/// what a table can't hold, such as text in a `<colgroup>`.
 priv fn attach(mut b: Builder, mut styles: nt.style.Styles, row: BoxNode, parent: BoxId) -> BoxId {
     if makes_items(b, styles, parent) { return attach_item(mut b, mut styles, row, parent) }
+    let home = parent
+    // Most boxes neither are table parts nor sit in one.
+    if holder_of(styles, b.boxes.get(parent)) != .Any || part_of(styles, row) != .None {
+        home = table_home(mut b, mut styles, row, parent)
+        if home.is_none() { return home }
+    }
+    if holder_of(styles, b.boxes.get(home)) == .Any { return attach_flow(mut b, mut styles, row, home) }
+    let id = b.boxes.add(BoxNode { parent: home, ..row })
+    b.previous = id
+    id
+}
+
+/// Adds a box to a block container or an inline element, under an anonymous block where the
+/// parent's children would mix block-level and inline-level boxes.
+priv fn attach_flow(mut b: Builder, mut styles: nt.style.Styles, row: BoxNode, parent: BoxId) -> BoxId {
     let p = b.boxes.get(parent)
     let last = p.last
-    let after_anonymous = !last.is_none() && b.boxes.get(last).has(ANONYMOUS)
+    // An anonymous block, not an anonymous table, which starts a formatting context.
+    let after_anonymous = !last.is_none() && b.boxes.get(last).has(ANONYMOUS) && !b.boxes.get(last).has(NEW_CONTEXT)
     let is_block = row.in_flow() && !row.has(INLINE_LEVEL)
     let home = parent
     if p.kind == .Inline {
@@ -190,6 +208,7 @@ priv fn add_generated(
     row.pseudo = which
     if styles.box_of(style).display == .None { return }
     let id = attach(mut b, mut styles, row, parent)
+    if id.is_none() { return }
     let content = ""
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
@@ -209,7 +228,7 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
     match s.position {
         .Absolute | .Fixed => { flags = flags | OUT_OF_FLOW | NEW_CONTEXT }
         .Relative => { flags = flags | RELATIVE }
-        .Sticky => ledger.note(.Layout, .Visual, "css.position.sticky", node)
+        .Sticky => if s.display == .Inline { ledger.note(.Layout, .Visual, "css.position.sticky.inline", node) }
         .Static => {}
     }
     if s.float != .None && flags & OUT_OF_FLOW == 0 { flags = flags | FLOATING | NEW_CONTEXT }
@@ -223,12 +242,11 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
         .FlowRoot => { flags = flags | NEW_CONTEXT }
         .Flex | .Grid => {
             flags = flags | NEW_CONTEXT
-            if s.display == .Grid { ledger.note(.Layout, .Visual, "css.display.grid", node) }
         }
         .InlineFlex | .InlineGrid => {
             flags = flags | NEW_CONTEXT | INLINE_LEVEL
-            if s.display == .InlineGrid { ledger.note(.Layout, .Visual, "css.display.grid", node) }
         }
+        // Until table layout itself lands, these still lay out as plain blocks.
         .Table | .TableCell | .TableCaption => {
             flags = flags | NEW_CONTEXT
             ledger.note(.Layout, .Visual, "css.display.table", node)
@@ -241,12 +259,13 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
     }
     if is_loose { flags = flags & ~INLINE_LEVEL }
     flags = flags | holding_flags(styles, style, row.kind == .Inline, false)
-    if row.kind == .Block && clips(s) { flags = flags | NEW_CONTEXT }
+    row.flags = flags
+    let can_clip = match part_of(styles, row) { .Section | .Row | .Col | .Colgroup => false, _ => row.kind == .Block }
+    if can_clip && clips(s) { flags = flags | NEW_CONTEXT }
     let inset = styles.surround_of(style).inset
     // The size of an out-of-flow box is settled when all in flow is done.
-    if flags & OUT_OF_FLOW != 0 { row.flags = flags; return row }
-    if refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height)
-        || s.position == .Relative && (refers_to_container(inset.top) || refers_to_container(inset.bottom)) {
+    if flags & OUT_OF_FLOW == 0 && (refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height)
+        || s.position == .Relative && (refers_to_container(inset.top) || refers_to_container(inset.bottom))) {
         flags = flags | PERCENT_HEIGHT
     }
     row.flags = flags
@@ -298,8 +317,9 @@ priv fn add_element(
         attach(mut b, mut styles, row, parent)
         return
     }
-    if n.ns == .Html && (n.name == nt.base.names.INPUT || n.name == nt.base.names.SELECT || n.name == nt.base.names.TEXTAREA) {
-        ledger.note(.Layout, .Visual, "layout.form-control", node)
+    if n.ns == .Html {
+        let widget = widget_of(doc, styles, mut ledger, node, style)
+        if widget != .None { seal(mut row, widget) }
     }
     // `overflow` on the root element, or else on `body`, scrolls the page instead of the element.
     if parent == VIEWPORT_BOX {
@@ -313,7 +333,10 @@ priv fn add_element(
     }
     let before = b.previous
     let id = attach(mut b, mut styles, row, parent)
+    if id.is_none() { return }
     b.previous = BoxId.none()
-    add_children(mut b, doc, mut styles, mut ledger, node, style, id, depth)
+    if row.widget.has_editor() { add_editor(mut b, doc, mut styles, node, style, id) }
+    else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
+    else { add_children(mut b, doc, mut styles, mut ledger, node, style, id, depth) }
     b.previous = if b.boxes.get(id).in_flow() { id } else { before }
 }
