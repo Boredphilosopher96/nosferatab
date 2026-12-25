@@ -8,6 +8,8 @@ priv const SELF: u8 = 1
 priv const TREE: u8 = 2
 /// Something below it is marked.
 priv const PATH: u8 = 4
+/// It is new in its place since the last update.
+priv const NEW: u8 = 8
 
 @derive(Copy)
 priv struct NodeState { inline: u32, hints: u32, flags: u32, reach: u8, marks: u8 }
@@ -24,8 +26,18 @@ pub struct Shown {
 }
 
 /// Per-node facts that only updates need, by node id.
-pub struct Tracking { priv nodes: Vec<NodeState> }
-pub fn Tracking.new() -> Tracking { Tracking { nodes: [] } }
+pub struct Tracking {
+    priv nodes: Vec<NodeState>
+    /// Some element takes its direction from its text.
+    priv has_auto_dir: bool
+    /// Elements that the last update styled.
+    priv restyled: u64
+}
+pub fn Tracking.new() -> Tracking { Tracking { nodes: [], has_auto_dir: false, restyled: 0 } }
+
+/// How many elements the last update worked out again. A slow page often has a selector that makes this
+/// far more than what changed.
+pub fn Styles.restyled(s: Styles) -> u64 { s.tracking.restyled }
 
 pub fn Styles.inline_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].inline } else { 0 } }
 pub fn Styles.hint_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].hints } else { 0 } }
@@ -41,8 +53,9 @@ priv fn Tracking.mark(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, marks
 }
 
 /// Marks what a name of this reach can change when it comes or goes on `n`.
-priv fn Tracking.mark_reach(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, reach: u8) {
+priv fn Tracking.mark_reach(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId, reach: u8) {
     if reach == 0 { return }
+    if reach & REACH_HAS != 0 { t.mark_anchors(doc, f, n) }
     if reach & REACH_ALL != 0 {
         t.mark(doc, nt.dom.ROOT, TREE)
         return
@@ -50,6 +63,48 @@ priv fn Tracking.mark_reach(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId,
     if reach & (REACH_SELF | REACH_BELOW) != 0 { t.mark(doc, n, if reach & REACH_BELOW != 0 { TREE } else { SELF }) }
     if reach & (REACH_NEXT | REACH_NEXT_BELOW) != 0 {
         t.mark_from(doc, doc.node(n).next, if reach & REACH_NEXT_BELOW != 0 { TREE } else { SELF })
+    }
+}
+
+/// How many siblings to look at for `:has(+ x)` before giving up and styling everything.
+priv const MAX_SIBLINGS: u32 = 256
+
+/// Marks what can change because of `:has()` when something about `n`, or in it, does.
+priv fn Tracking.mark_anchors(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId) {
+    if f.anchors.is_empty() { return }
+    let up = n
+    while !up.is_none() && up != nt.dom.ROOT && t.nodes[nt.dom.ROOT.at()].marks & TREE == 0 {
+        for a in f.anchors { if is_anchor(doc, a, up) { t.mark_reach(doc, f, up, a.reach) } }
+        t.mark_anchors_before(doc, f, doc.node(up).prev)
+        up = doc.node(up).parent
+    }
+}
+
+/// Marks the elements at `n` and before it whose `:has()` looks at their later siblings.
+priv fn Tracking.mark_anchors_before(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId) {
+    if !f.looks_ahead { return }
+    let at = n
+    for _ in 0..MAX_SIBLINGS {
+        if at.is_none() { return }
+        for a in f.anchors { if a.looks_ahead && is_anchor(doc, a, at) { t.mark_reach(doc, f, at, a.reach) } }
+        at = doc.node(at).prev
+    }
+    if !at.is_none() { t.mark(doc, nt.dom.ROOT, TREE) }
+}
+
+/// Whether an element has the name that the compound asks for.
+priv fn is_anchor(doc: nt.dom.Doc, a: Anchor, n: nt.base.NodeId) -> bool {
+    if doc.kind(n) != .Element { return false }
+    // Names may differ in case there.
+    if doc.mode() == .Quirks || doc.node(n).ns != .Html { return true }
+    match a.kind {
+        .Tag => doc.node(n).name == a.name
+        .Id => doc.id_name(n) == a.name
+        .Class => {
+            for c in doc.classes(n) { if c == a.name { return true } }
+            false
+        }
+        _ => true
     }
 }
 
@@ -69,13 +124,39 @@ priv fn Styles.read_attrs(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Ato
     state.inline = 0
     state.hints = 0
     state.reach = s.reach_of(doc, names, n)
-    let tag = doc.node(n).name
-    if doc.attrs(n).len() != 0 || tag == nt.base.names.TD || tag == nt.base.names.TH || tag == nt.base.names.BDI {
+    if doc.attrs(n).len() != 0 || takes_hints(doc.node(n).name) {
         push_hints(doc, n, mut space)
+        if nt.css.dir_of(doc, n) == .Auto { s.tracking.has_auto_dir = true }
         if space.len() != 0 { state.hints = s.engine.hint_block(space, mut names) }
         if doc.attr(n, nt.base.names.STYLE) is .Some(text) { state.inline = s.engine.inline_block(text, mut names) }
     }
     s.tracking.nodes[n.at()] = state
+}
+
+/// Whether an element without attributes can have hints: cells take them from their table, and a `bdi`
+/// from its text.
+priv fn takes_hints(tag: nt.base.Atom) -> bool { tag == nt.base.names.TD || tag == nt.base.names.TH || tag == nt.base.names.BDI }
+
+/// Reads the direction again of an element that takes it from its text, after a change in `parent`.
+priv fn Styles.text_changed(
+    mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, parent: nt.base.NodeId, mut space: str
+) {
+    if !s.tracking.has_auto_dir { return }
+    let at = parent
+    while !at.is_none() && doc.kind(at) == .Element {
+        let dir = nt.css.dir_of(doc, at)
+        if dir == .Auto {
+            let before = s.tracking.nodes[at.at()].hints
+            s.read_attrs(doc, mut names, at, mut space)
+            // `:dir()` looks at ancestors.
+            if s.tracking.nodes[at.at()].hints != before {
+                s.tracking.mark(doc, at, TREE)
+                s.tracking.mark_reach(doc, s.engine.features, at, s.engine.features.of_pseudo(.Dir))
+            }
+        }
+        if dir != .Inherit { return }
+        at = doc.node(at).parent
+    }
 }
 
 /// How far the id and the classes of an element reach.
@@ -116,13 +197,14 @@ pub fn Styles.fonts_changed(mut s: Styles) -> bool {
 
 /// Brings every style up to date with the document. The first call styles everything. Damage counts
 /// what the document's own changes do to boxes too. `size` is the viewport in CSS px.
-/// `dpr` counts for media queries and for the width of lines.
+/// `dpr` counts only for media queries.
 pub fn Styles.update(
     mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, changes: [nt.dom.Change]
     states: view nt.css.States, size: nt.base.Size, dpr: f32, mut ledger: nt.base.Ledger
 ) -> Damage needs { nt.text.Shaper } {
     while s.tracking.nodes.len() < doc.bound() { s.tracking.nodes.push(CLEAN) }
     while s.nodes.len() < doc.bound() { s.nodes.push(HIDDEN) }
+    s.tracking.restyled = 0
     let damage: Damage = .None
     if (doc.mode() == .Quirks) != s.engine.quirks { s.engine.set_quirks(doc.mode() == .Quirks, mut names) }
     let env = s.engine.env
@@ -151,6 +233,13 @@ pub fn Styles.update(
         s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
         s.tracking.mark(doc, nt.dom.ROOT, TREE)
     }
+    if !fresh {
+        for c in changes {
+            if c is .Inserted { node } && doc.kind(node) != .Free && doc.is_within(node, nt.dom.ROOT) { s.tracking.mark(doc, node, if doc.kind(node) == .Element { TREE | NEW } else { TREE }) }
+        }
+    }
+    // The last parent whose children were all marked, so that emptying a long list does it only once.
+    let spread = nt.base.NodeId.none()
     for c in changes {
         match c {
             .Inserted { node } => {
@@ -159,20 +248,30 @@ pub fn Styles.update(
                 if doc.kind(node) == .Element || doc.kind(node) == .Text { damage = .Rebuild }
                 if fresh { continue }
                 s.read_tree(doc, mut names, node, mut space)
-                s.tracking.mark(doc, node, TREE)
-                s.mark_children(doc, parent, doc.node(node).next, doc.kind(node) == .Element)
+                if doc.kind(node) == .Element { s.mark_children(doc, parent, doc.node(node).prev, doc.node(node).next, true, doc.node(node).name) }
+                else { s.mark_empty(doc, parent) }
+                s.text_changed(doc, mut names, parent, mut space)
             }
-            .Removed { parent, next, .. } => {
+            .Removed { parent, node, next } => {
                 damage = .Rebuild
                 if fresh || doc.kind(parent) == .Free || !doc.is_within(parent, nt.dom.ROOT) { continue }
-                let after = if !next.is_none() && doc.kind(next) != .Free && doc.node(next).parent == parent { next } else { doc.node(parent).first }
-                s.mark_children(doc, parent, if next.is_none() { next } else { after }, true)
+                // Where it was is known only while its next sibling is still in place.
+                let tag = if doc.kind(node) == .Element { doc.node(node).name } else { nt.base.Atom.none() }
+                let known = doc.kind(node) == .Element && (next.is_none() || doc.node(next).parent == parent && s.tracking.nodes[next.at()].marks & NEW == 0)
+                let prev = if !known { next } else if next.is_none() { doc.node(parent).last } else { doc.node(next).prev }
+                if !known && doc.kind(node) != .Element && doc.kind(node) != .Free { s.mark_empty(doc, parent) } else if known || parent != spread {
+                    s.mark_children(doc, parent, prev, next, known, tag)
+                    if !known { spread = parent }
+                }
+                s.text_changed(doc, mut names, parent, mut space)
             }
             .TextSet { node } => {
                 if doc.kind(node) != .Text || !doc.is_within(node, nt.dom.ROOT) { continue }
                 // Text that becomes blank, or stops being blank, can lose or gain its box.
                 damage = .Rebuild
-                if !fresh { s.mark_children(doc, doc.node(node).parent, nt.base.NodeId.none(), false) }
+                if fresh { continue }
+                s.mark_empty(doc, doc.node(node).parent)
+                s.text_changed(doc, mut names, doc.node(node).parent, mut space)
             }
             .AttrSet { node, name } => {
                 if fresh || doc.kind(node) != .Element || !doc.is_within(node, nt.dom.ROOT) { continue }
@@ -182,19 +281,75 @@ pub fn Styles.update(
         }
     }
     s.mark_states(doc, states, !fresh)
-    std.num.max(damage, s.walk(doc, names, states, mut ledger))
+    damage = std.num.max(damage, s.walk(doc, names, states, mut ledger))
+    if s.limit == 0 { s.set_limit() }
+    if s.row_count() <= s.limit { return damage }
+    // Only now, so that what looks at the old and the new style of an element has seen this change.
+    s.renew()
+    s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
+    s.tracking.mark(doc, nt.dom.ROOT, TREE)
+    let _all = s.walk(doc, names, states, mut ledger)
+    s.set_limit()
+    .Rebuild
 }
 
-/// Marks what depends on the list of children of `parent`: positions among siblings and `:empty`.
-/// `after` is the first child that follows the change.
-priv fn Styles.mark_children(mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId, after: nt.base.NodeId, element: bool) {
+/// Marks what depends on the list of children of `parent`: places among siblings, `:empty` and
+/// `:has()`. The change is between `prev` and `next`, or anywhere when `known` is false. `tag` is the
+/// tag of the element that came or went, or none.
+priv fn Styles.mark_children(
+    mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId, prev: nt.base.NodeId, next: nt.base.NodeId, known: bool, tag: nt.base.Atom
+) {
     let f = s.engine.features
-    let (has, empty, before, later) = (f.has, f.empty, f.before, f.after)
-    if has { s.tracking.mark(doc, nt.dom.ROOT, TREE) }
-    if empty && doc.kind(parent) == .Element { s.tracking.mark_reach(doc, parent, s.engine.features.of_pseudo(.Empty)) }
-    if !element { return }
-    if later { s.tracking.mark_from(doc, doc.node(parent).first, TREE) }
-    else if before { s.tracking.mark_from(doc, after, TREE) }
+    s.tracking.mark_anchors(doc, f, parent)
+    s.tracking.mark_anchors_before(doc, f, if known { prev } else { doc.node(parent).last })
+    if doc.kind(parent) == .Element { s.tracking.mark_reach(doc, f, parent, f.of_pseudo(.Empty)) }
+    let p = f.places
+    if !known {
+        let reach = p.after_change | p.later | p.before_change | p.earlier
+        for x in p.firsts { reach |= x.reach }
+        for x in p.lasts { reach |= x.reach }
+        if reach != 0 { s.tracking.mark_places(doc, f, doc.node(parent).first, true, reach) }
+        return
+    }
+    let after = next
+    while !after.is_none() && doc.kind(after) != .Element { after = doc.node(after).next }
+    let before = prev
+    while !before.is_none() && doc.kind(before) != .Element { before = doc.node(before).prev }
+    if !after.is_none() { s.tracking.mark_reach(doc, f, after, p.after_change) }
+    if !before.is_none() { s.tracking.mark_reach(doc, f, before, p.before_change) }
+    if p.later != 0 { s.tracking.mark_places(doc, f, after, true, p.later) }
+    if p.earlier != 0 { s.tracking.mark_places(doc, f, before, false, p.earlier) }
+    for x in p.firsts { if x.tag == tag { s.tracking.mark_twin(doc, f, after, true, x) } }
+    for x in p.lasts { if x.tag == tag { s.tracking.mark_twin(doc, f, before, false, x) } }
+}
+
+/// Marks what `reach` leads to from `n` and from each sibling after or before it.
+priv fn Tracking.mark_places(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId, forward: bool, reach: u8) {
+    let at = n
+    while !at.is_none() {
+        if doc.kind(at) == .Element { t.mark_reach(doc, f, at, reach & (REACH_SELF | REACH_BELOW | REACH_ALL)) }
+        at = if forward { doc.node(at).next } else { doc.node(at).prev }
+    }
+    if reach & (REACH_NEXT | REACH_NEXT_BELOW) == 0 || n.is_none() { return }
+    // Once from the first one reaches as far as once from each.
+    t.mark_reach(doc, f, if forward { n } else { doc.node(doc.node(n).parent).first }, reach & (REACH_NEXT | REACH_NEXT_BELOW))
+}
+
+/// The nearest sibling with this tag was the first or last of its type, or is now.
+priv fn Tracking.mark_twin(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId, forward: bool, x: Typed) {
+    let at = n
+    while !at.is_none() {
+        if doc.kind(at) == .Element && doc.node(at).name == x.tag {
+            t.mark_reach(doc, f, at, x.reach)
+            return
+        }
+        at = if forward { doc.node(at).next } else { doc.node(at).prev }
+    }
+}
+
+/// Text came, went or changed in `parent`.
+priv fn Styles.mark_empty(mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId) {
+    if doc.kind(parent) == .Element { s.tracking.mark_reach(doc, s.engine.features, parent, s.engine.features.of_pseudo(.Empty)) }
 }
 
 priv fn Styles.attr_changed(
@@ -203,8 +358,10 @@ priv fn Styles.attr_changed(
     let before = s.tracking.nodes[n.at()]
     s.read_attrs(doc, mut names, n, mut space)
     let now = s.tracking.nodes[n.at()]
-    if name == nt.base.names.CLASS || name == nt.base.names.ID { s.tracking.mark_reach(doc, n, before.reach | now.reach) }
-    s.tracking.mark_reach(doc, n, s.engine.features.of_attr(name))
+    // Any first change of the element reads the classes that a later entry of the log is about.
+    let renamed = name == nt.base.names.CLASS || name == nt.base.names.ID || before.reach != now.reach
+    if renamed { s.tracking.mark_reach(doc, s.engine.features, n, before.reach | now.reach) }
+    s.tracking.mark_reach(doc, s.engine.features, n, s.engine.features.of_attr(name))
     if before.inline != now.inline || before.hints != now.hints || s.engine.uses_attr || name == nt.base.names.PLACEHOLDER {
         s.tracking.mark(doc, n, SELF)
     }
@@ -215,7 +372,7 @@ priv fn Styles.attr_changed(
         s.tracking.mark(doc, n, TREE)
     }
     if name != nt.base.names.STYLE && name != nt.base.names.CLASS && name != nt.base.names.ID {
-        s.tracking.mark_reach(doc, n, s.engine.features.of_states())
+        s.tracking.mark_reach(doc, s.engine.features, n, s.engine.features.of_states())
         // A fieldset disables what is in it, and a select or a radio group has a say about others.
         if name == nt.base.names.DISABLED { s.tracking.mark(doc, n, TREE) }
         if name == nt.base.names.CHECKED || name == nt.base.names.NAME || name == nt.base.names.TYPE {
@@ -237,7 +394,7 @@ priv fn Styles.mark_states(mut s: Styles, doc: nt.dom.Doc, states: nt.css.States
         let flags = states.get(n)
         if flags == s.tracking.nodes[i].flags { continue }
         s.tracking.nodes[i].flags = flags
-        if mark && forms != 0 && lives(doc, n) { s.tracking.mark_reach(doc, n, forms) }
+        if mark && forms != 0 && lives(doc, n) { s.tracking.mark_reach(doc, s.engine.features, n, forms) }
     }
     if !mark || old == now { return }
     s.mark_chains(doc, old.hover, now.hover, .Hover)
@@ -245,11 +402,11 @@ priv fn Styles.mark_states(mut s: Styles, doc: nt.dom.Doc, states: nt.css.States
     s.mark_chains(doc, old.focus, now.focus, .FocusWithin)
     if old.focus != now.focus || old.focus_visible != now.focus_visible {
         let reach = s.engine.features.of_pseudo(.Focus) | s.engine.features.of_pseudo(.FocusVisible)
-        for n in [old.focus, now.focus] { if lives(doc, n) { s.tracking.mark_reach(doc, n, reach) } }
+        for n in [old.focus, now.focus] { if lives(doc, n) { s.tracking.mark_reach(doc, s.engine.features, n, reach) } }
     }
     if old.target != now.target {
         let reach = s.engine.features.of_pseudo(.Target)
-        for n in [old.target, now.target] { if lives(doc, n) { s.tracking.mark_reach(doc, n, reach) } }
+        for n in [old.target, now.target] { if lives(doc, n) { s.tracking.mark_reach(doc, s.engine.features, n, reach) } }
     }
 }
 
@@ -266,7 +423,7 @@ priv fn Styles.mark_chains(mut s: Styles, doc: nt.dom.Doc, a: nt.base.NodeId, b:
         if !lives(doc, from) { continue }
         let n = from
         while !n.is_none() && doc.kind(n) == .Element && !(lives(doc, other) && doc.is_within(other, n)) {
-            s.tracking.mark_reach(doc, n, reach)
+            s.tracking.mark_reach(doc, s.engine.features, n, reach)
             n = doc.node(n).parent
         }
     }
@@ -305,6 +462,7 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
         let new = old
         let force = (marks | up.force) & TREE
         if (marks | up.force) & (SELF | TREE) != 0 {
+            s.tracking.restyled += 1
             let is_root = up.node == nt.dom.ROOT
             new = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, Above { parent: up.style, blockify: up.blockify, is_root })
             s.nodes[n.at()] = new
