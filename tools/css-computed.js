@@ -7,8 +7,8 @@ const { chromium } = require("playwright");
 const fs = require("fs");
 
 const linesOf = file => fs.readFileSync(file, "utf8").split("\n").filter(l => l && l[0] != "#");
-// `transform` prints a matrix, which needs a box. Colors made from other colors aren't worked out yet.
-const later = /^transform\||color-mix|contrast-color|\(from /;
+// `transform` prints a matrix, which needs a box.
+const later = /^transform\|/;
 const cases = [...linesOf("tools/css-golden.txt"), ...linesOf("tools/css-computed.txt")].filter(l => !later.test(l));
 
 (async () => {
