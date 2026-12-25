@@ -1,0 +1,355 @@
+/// Loading: parsing step by step, and turning changes of the document into style sheets, requests
+/// and script tasks.
+namespace nt.page
+
+/// A request whose answer has not arrived.
+priv struct Pending {
+    id: nt.net.RequestId
+    node: nt.base.NodeRef
+    url: nt.net.Url
+    purpose: nt.net.Purpose
+    /// A sheet of this page, which the page consumes itself.
+    sheet: bool
+}
+
+/// Why parsing stopped.
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// The parser finished this script element. Prepare it, run it if it must run now, with the page
+    /// put back, and call [[Page.advance]] again, which also tells the parser that the script ended.
+    Script { node: nt.base.NodeRef }
+    /// Everything given so far is parsed. Only [[Page.write]] answers this, as a document arrives whole.
+    NeedInput
+    /// The document is complete. Answered once.
+    Parsed
+}
+
+/// Starts parsing a document. `charset` is what the server said, or empty.
+pub fn Page.begin(mut p: Page, move url: nt.net.Url, bytes: [u8], charset: view str) {
+    p.base_url = url.clone()
+    p.url = move url
+    p.ready = .Loading
+    let parser = nt.html.Parser.new(nt.html.Options { charset: charset.to_owned(), scripting: true })
+    parser.push(bytes)
+    parser.close()
+    p.parser = .Some(move parser)
+    p.open_scripts = 0
+}
+
+/// Parses on to the next script or the end. Ends the script that an earlier call handed out, if any.
+pub fn Page.advance(mut p: Page) -> Progress {
+    if p.open_scripts > 0 {
+        p.open_scripts -= 1
+        if std.mem.replace(mut p.parser, .None) is .Some(parser) {
+            parser.end_script()
+            p.parser = .Some(move parser)
+        }
+    }
+    step(mut p)
+}
+
+/// `document.write` while a parser-inserted script runs. A `Script` answer is a nested script:
+/// handle it like one from [[Page.advance]].
+pub fn Page.write(mut p: Page, text: view str) -> Progress {
+    match std.mem.replace(mut p.parser, .None) {
+        .Some(parser) => {
+            parser.insert(text)
+            p.parser = .Some(move parser)
+            step(mut p)
+        }
+        .None => .Parsed
+    }
+}
+
+priv fn step(mut p: Page) -> Progress {
+    let .Some(parser) = std.mem.replace(mut p.parser, .None) else { return .Parsed }
+    let start = std.perf.now_ns()
+    // Changes that scripts made since the last step are theirs, not the parser's.
+    p.settle()
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let got: Result<nt.html.Step, nt.dom.Error> = try parser.step(mut sink)
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    settle(mut p, true)
+    count(mut p.times.parse, start)
+    match got {
+        .Ok(.Script { node }) => {
+            p.open_scripts += 1
+            p.parser = .Some(move parser)
+            .Script { node: p.doc.handle(node) }
+        }
+        .Ok(.NeedInput) => {
+            p.parser = .Some(move parser)
+            .NeedInput
+        }
+        .Ok(.Done) => .Parsed
+        .Err(_) => {
+            p.ledger.note(.Html, .Visual, "html.document-too-large", nt.dom.ROOT)
+            .Parsed
+        }
+    }
+}
+
+/// Turns the document's change log into work. Call it after every change made for JavaScript, while
+/// the page is still taken, then put the page back and run what is in `now`.
+pub fn Page.settle(mut p: Page) { settle(mut p, false) }
+
+priv fn settle(mut p: Page, from_parser: bool) {
+    let log = p.doc.take_log()
+    if !p.unfinished.is_empty() {
+        for n in std.mem.take(mut p.unfinished) { refresh_style(mut p, n) }
+    }
+    if log.is_empty() { return }
+    // The parser logs each node it inserts, so walking below them would take quadratic time. Only when
+    // it moved something, as misnested tags make it do, can a node arrive with others below it.
+    let moved = false
+    for c in log {
+        if c is .Removed { .. } { moved = true }
+    }
+    for c in log { apply(mut p, c, from_parser, !from_parser || moved) }
+    if p.observed {
+        for c in log { p.mutations.push(c) }
+    }
+    if p.changes.is_empty() { p.changes = move log } else {
+        for c in log { p.changes.push(c) }
+    }
+    p.invalidate(.Style)
+}
+
+priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
+    match c {
+        .Inserted { node } => {
+            let n = p.doc.node(node)
+            if n.kind == .Text { refresh_parent(mut p, n.parent) }
+            if n.kind != .Element && n.kind != .ShadowRoot || n.flags & nt.dom.CONNECTED == 0 { return }
+            let at = node
+            while !at.is_none() {
+                if p.doc.kind(at) == .Element { connected(mut p, at, from_parser) }
+                if !deep { return }
+                at = p.doc.next_in(at, node)
+            }
+        }
+        .Removed { parent, node, .. } => {
+            if p.doc.kind(node) == .Text { refresh_parent(mut p, parent) }
+            let at = node
+            while !at.is_none() {
+                let name = p.doc.node(at).name
+                if name == nt.base.names.STYLE || name == nt.base.names.LINK {
+                    p.styles.drop_sheet(at)
+                    p.pending.retain({ x => !(x.sheet && x.node.node == at) })
+                }
+                at = p.doc.next_in(at, node)
+            }
+        }
+        .AttrSet { node, name } => {
+            let n = p.doc.node(node)
+            if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
+            if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
+            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
+            if n.name == nt.base.names.SCRIPT && name == nt.base.names.SRC && !from_parser { queue_script(mut p, node) }
+            if n.name == nt.base.names.BASE { find_base(mut p) }
+        }
+        .TextSet { node } => { refresh_parent(mut p, p.doc.node(node).parent) }
+    }
+}
+
+/// An element that is now in the document.
+priv fn connected(mut p: Page, node: nt.base.NodeId, from_parser: bool) {
+    let n = p.doc.node(node)
+    if n.ns != .Html {
+        if n.ns == .Svg && n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
+        return
+    }
+    if n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
+    else if n.name == nt.base.names.LINK { refresh_link(mut p, node) }
+    else if n.name == nt.base.names.BASE { find_base(mut p) }
+    else if n.name == nt.base.names.SCRIPT {
+        // The parser hands its own scripts out through `Progress.Script`.
+        if !from_parser { queue_script(mut p, node) }
+    }
+}
+
+/// Several changes in one log can name the same script.
+priv fn queue_script(mut p: Page, node: nt.base.NodeId) {
+    let r = p.doc.handle(node)
+    for t in p.now {
+        if t is .RunScript { node: queued } && queued == r { return }
+    }
+    p.now.push(.RunScript { node: r })
+}
+
+/// Text below a `style` element changed.
+priv fn refresh_parent(mut p: Page, parent: nt.base.NodeId) {
+    if parent.is_none() { return }
+    let n = p.doc.node(parent)
+    if n.kind == .Element && n.name == nt.base.names.STYLE && n.flags & nt.dom.CONNECTED != 0 { refresh_style(mut p, parent) }
+}
+
+priv fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
+    match p.doc.attr(node, name) { .Some(v) => v.to_owned(), .None => "" }
+}
+
+/// Reads the text of a `style` element into a sheet. Does it later while the parser is inside it.
+priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
+    let n = p.doc.node(node)
+    if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
+    if n.flags & nt.dom.PARSING != 0 {
+        if !p.unfinished.contains(node) { p.unfinished.push(node) }
+        return
+    }
+    let kind = attr_or_empty(p, node, nt.base.names.TYPE)
+    if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+        p.styles.drop_sheet(node)
+        return
+    }
+    let text = ""
+    let at = n.first
+    while !at.is_none() {
+        if p.doc.kind(at) == .Text { text.push(p.doc.text(at)) }
+        at = p.doc.node(at).next
+    }
+    let media = attr_or_empty(p, node, nt.base.names.MEDIA)
+    put_sheet(mut p, node, text, p.base_url.href(), media)
+}
+
+priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
+    p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
+    for w in p.styles.take_wanted() {
+        p.ledger.note(.Css, .Visual, match w.kind { .Import => "css.import", .Font => "css.font-face" }, w.owner)
+    }
+    p.invalidate(.Style)
+}
+
+/// Requests the sheet of a `link` element when it asks for one.
+priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
+    p.pending.retain({ x => !(x.sheet && x.node.node == node) })
+    let rel = attr_or_empty(p, node, nt.base.names.REL)
+    let sheet = false
+    let alternate = false
+    for word in std.text.split_whitespace(rel) {
+        if word.eq_ignore_ascii_case("stylesheet") { sheet = true }
+        if word.eq_ignore_ascii_case("alternate") { alternate = true }
+    }
+    let kind = attr_or_empty(p, node, nt.base.names.TYPE)
+    let href = attr_or_empty(p, node, nt.base.names.HREF)
+    let disabled = p.doc.attr(node, nt.base.names.DISABLED).is_some()
+    if !sheet || alternate || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+        p.styles.drop_sheet(node)
+        return
+    }
+    let _id = ask(mut p, href, .Style, p.doc.handle(node), true)
+}
+
+/// The first `base` element with a usable `href` decides.
+priv fn find_base(mut p: Page) {
+    let base = p.url.clone()
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.BASE {
+            if p.doc.attr(at, nt.base.names.HREF) is .Some(href) {
+                if nt.net.Url.parse(href, .Some(p.url.clone())) is .Some(u) { base = u.clone() }
+                break
+            }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    p.base_url = move base
+}
+
+/// Asks for a resource. `url` resolves against the document's base URL. The answer arrives in `later`
+/// as `Task.Loaded`, after a [[Page.pump]]. `node` may name nothing.
+pub fn Page.request(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef) -> nt.net.RequestId {
+    ask(mut p, url, purpose, node, false)
+}
+
+priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef, sheet: bool) -> nt.net.RequestId {
+    let id = nt.net.RequestId { raw: p.next_request }
+    p.next_request += 1
+    // A URL that doesn't parse fails like a file that isn't there.
+    let full = nt.net.Url.parse(url, .Some(p.base_url.clone())) ?? nt.net.Url { path: "invalid", ..nt.net.Url.blank() }
+    p.pending.push(Pending { id, node, url: move full, purpose, sheet })
+    id
+}
+
+/// Performs the pending loads that need no network and queues their results. Answers whether there
+/// were any. Call it when no task is ready.
+pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs } {
+    let work = std.mem.take(mut p.pending)
+    if work.is_empty() { return false }
+    for job in move work {
+        let start = std.perf.now_ns()
+        let loaded: Option<Result<nt.net.Local, str>> = if job.url.scheme == "about" { .None } else { nt.net.load_local(job.url) }
+        count(mut p.times.load, start)
+        match move loaded {
+            .Some(.Ok(file)) => { finish(mut p, job, move file, true) }
+            .Some(.Err(_)) => { finish(mut p, job, no_file(), false) }
+            .None => {
+                if job.url.scheme != "about" { p.ledger.note(.Net, .Visual, "net.${job.url.scheme}", job.node.node) }
+                finish(mut p, job, no_file(), false)
+            }
+        }
+    }
+    true
+}
+
+priv fn no_file() -> nt.net.Local { nt.net.Local { bytes: [], mime: "", charset: "" } }
+
+priv fn finish(mut p: Page, job: Pending, move file: nt.net.Local, ok: bool) {
+    if !job.sheet {
+        p.later.push(.Loaded { id: job.id, node: job.node, bytes: move file.bytes, ok })
+        return
+    }
+    let .Some(node) = p.doc.resolve(job.node) else { return }
+    if ok {
+        let media = attr_or_empty(p, node, nt.base.names.MEDIA)
+        let text = css_text(mut p, file, node)
+        put_sheet(mut p, node, text, job.url.href(), media)
+    } else { p.styles.drop_sheet(node) }
+    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
+    p.later.push(.Dispatch { target: job.node, name, bubbles: false, cancelable: false })
+}
+
+/// https://drafts.csswg.org/css-syntax/#input-byte-stream, for UTF-8 and what it contains.
+priv fn css_text(mut p: Page, file: nt.net.Local, node: nt.base.NodeId) -> str {
+    let b = file.bytes.view_of()
+    let from: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+    if b.len() >= 2 && (b[0] == 0xff && b[1] == 0xfe || b[0] == 0xfe && b[1] == 0xff) {
+        p.ledger.note(.Css, .Visual, "css.encoding.utf-16", node)
+    }
+    std.text.from_utf8_lossy(b[from..])
+}
+
+/// Whether a sheet that scripts must wait for is still loading.
+pub fn Page.sheets_pending(p: Page) -> bool {
+    for x in p.pending {
+        if x.sheet { return true }
+    }
+    false
+}
+
+/// Requests that hold back the `load` event.
+pub fn Page.loads_pending(p: Page) -> u64 { p.pending.len() }
+
+/// Loads a page without running scripts, which it reports in the ledger. `nt.script` has the real
+/// driver; this one serves tests and engine parts that need no JavaScript.
+pub fn Page.load_static(mut p: Page, url: view str) needs { std.sys.Fs } fails { LoadFailed } {
+    let .Some(full) = nt.net.Url.parse(url, .None) else { fail LoadFailed { reason: "net::ERR_INVALID_URL" } }
+    let start = std.perf.now_ns()
+    let file = match nt.net.load_local(full) {
+        .Some(.Ok(f)) => f
+        .Some(.Err(reason)) => { fail LoadFailed { reason } }
+        .None => { fail LoadFailed { reason: "net::ERR_UNKNOWN_URL_SCHEME" } }
+    }
+    count(mut p.times.load, start)
+    p.begin(move full, file.bytes, file.charset)
+    while p.advance() is .Script { node } { p.ledger.note(.Script, .Behavior, "js.not-run", node.node) }
+    p.ready = .Interactive
+    while p.pump() { }
+    p.later.clear()
+    p.ready = .Complete
+}
+
+@derive(Eq, Show)
+pub struct LoadFailed { pub reason: str }
