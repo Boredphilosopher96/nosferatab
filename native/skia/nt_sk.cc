@@ -46,6 +46,7 @@
 #include "include/effects/SkDashPathEffect.h"
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkImageFilters.h"
+#include "include/effects/SkLumaColorFilter.h"
 #include "include/encode/SkPngEncoder.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
@@ -193,8 +194,8 @@ enum Op : uint32_t {
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
 constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11};
-enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
-constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
+enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kFilters };
+constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kUnion, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1};
 constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16;
@@ -587,6 +588,7 @@ sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
     switch (kind) {
       case kMatrix: f = SkImageFilters::ColorFilter(SkColorFilters::Matrix(v), std::move(f)); break;
       case kBlur: f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f)); break;
+      case kLightness: f = SkImageFilters::ColorFilter(SkLumaColorFilter::Make(), std::move(f)); break;
       default: {
         auto make = [&](auto shadow_of) { f = shadow_of(v[0], v[1], v[2], v[2], color_of(word(p, i + 3)), nullptr, std::move(f)); };
         if (kind == kDropShadow) make([](auto... a) { return SkImageFilters::DropShadow(std::move(a)...); });
