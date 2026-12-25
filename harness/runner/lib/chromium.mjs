@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { CACHE, HARNESS, PLATFORM, SNAPSHOT_SCRIPT } from './paths.mjs';
+import { pathToFileURL } from 'node:url';
+import { CACHE, FIXTURES, HARNESS, PLATFORM, SNAPSHOT_SCRIPT } from './paths.mjs';
 
 export const PIN = JSON.parse(fs.readFileSync(path.join(HARNESS, 'chromium.json'), 'utf8'));
 
@@ -40,22 +41,30 @@ export async function fetchChromium(product = 'chrome') {
 }
 
 // Flags that remove machine-dependent rendering: software raster, sRGB, grayscale text, no scrollbars.
-// The scale is set for the whole browser and not only emulated per page. Font metrics depend on a
-// process-wide scale, and emulation alone can reach a new process after its first layout.
-export function chromiumFlags(profileDir, dpr) {
+export function chromiumFlags(profileDir) {
   const flags = [
     '--headless', '--disable-gpu', '--force-color-profile=srgb', '--disable-lcd-text', '--hide-scrollbars',
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync',
     '--disable-background-networking', '--disable-component-update', '--disable-breakpad', '--mute-audio',
     '--disable-default-apps', '--disable-search-engine-choice-screen', '--metrics-recording-only',
     '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND', // nothing the harness loads needs a network
-    '--password-store=basic', '--use-mock-keychain', `--user-data-dir=${profileDir}`, `--force-device-scale-factor=${dpr}`,
+    '--password-store=basic', '--use-mock-keychain', `--user-data-dir=${profileDir}`,
   ];
   // Hinting exists only on Linux, and hosted Linux runners and containers block Chromium's sandbox.
   // Only the harness's own local fixtures are ever loaded.
   if (process.platform === 'linux') flags.push('--font-render-hinting=none', '--no-sandbox');
   return flags;
 }
+
+const MEDIA = [
+  { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' },
+  { name: 'forced-colors', value: 'none' }, { name: 'prefers-contrast', value: 'no-preference' },
+];
+
+// A page's scale is emulated, as Playwright does it, so layout works in CSS px. Font metrics also depend
+// on the scale, and it can reach a new process after the first layout. So each capture first opens this
+// page, and the fixture then loads in a process that already has the scale.
+const WARM_UP = pathToFileURL(path.join(FIXTURES, '00-bench', 'blank.html')).href;
 
 const SETTLE = `(async () => {
   const frame = () => new Promise((r) => requestAnimationFrame(r));
@@ -66,12 +75,10 @@ const SETTLE = `(async () => {
 })()`;
 
 export class Chromium {
-  // Every capture of one browser must use the device pixel ratio it was launched with.
-  static async launch(dpr) {
+  static async launch() {
     const self = new Chromium();
-    self.dpr = dpr;
     self.profile = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-profile-'));
-    self.child = spawn(await fetchChromium(), [...chromiumFlags(self.profile, dpr), '--remote-debugging-pipe'],
+    self.child = spawn(await fetchChromium(), [...chromiumFlags(self.profile), '--remote-debugging-pipe'],
       { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
     self.pending = new Map();
     self.listeners = new Set();
@@ -120,14 +127,12 @@ export class Chromium {
 
   // Returns { png, snapshot, problems }. Problems are page errors and failed loads, which mean a broken fixture.
   async capture({ url, width, height, dpr }, { css, timeout = 20000 } = {}) {
-    if (dpr !== this.dpr) throw new Error(`this browser runs at ${this.dpr}x, not ${dpr}x`);
     const { browserContextId } = await this.send('Target.createBrowserContext');
     const { targetId } = await this.send('Target.createTarget', { url: 'about:blank', browserContextId });
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true });
     const call = (m, p) => this.send(m, p, sessionId);
     const problems = [];
     let loaded;
-    const load = new Promise((r) => { loaded = r; });
     const listener = (msg) => {
       if (msg.sessionId !== sessionId) return;
       if (msg.method === 'Page.loadEventFired') loaded();
@@ -141,9 +146,16 @@ export class Chromium {
     const work = async () => {
       await Promise.all([call('Page.enable'), call('Runtime.enable'), call('Network.enable'),
         call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false })]);
-      const nav = await call('Page.navigate', { url });
-      if (nav.errorText) throw new Error(`cannot open ${url}: ${nav.errorText}`);
-      await load;
+      // What Playwright sets by default, so that the machine's own appearance settings don't matter.
+      await call('Emulation.setEmulatedMedia', { features: MEDIA });
+      const open = async (page) => {
+        const load = new Promise((r) => { loaded = r; });
+        const nav = await call('Page.navigate', { url: page });
+        if (nav.errorText) throw new Error(`cannot open ${page}: ${nav.errorText}`);
+        await load;
+      };
+      await open(WARM_UP);
+      await open(url);
       const run = async (expression) => {
         const r = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
         if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
