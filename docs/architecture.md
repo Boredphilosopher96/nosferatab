@@ -190,6 +190,11 @@ A reference is an index.
 - Ids can go stale. Inside one step they can't, because slots are freed only after the change log is
   drained. Across steps, code holds a `NodeRef`, whose generation is checked.
 
+**Trees inside trees.** Template contents and shadow roots are separate trees that point to their host
+element, and the host points back. Plain walks (`next_in`, `next_after`) never cross that link, so
+style and layout follow it on purpose. Whatever is about lifetime does cross it: `free`,
+`has_wrapper`, the cycle check in `insert`, and `group_root`, the node that names a wrapper group.
+
 Styles use the same idea. A `Style` is eight ids of interned groups, so equal groups exist once, and
 comparing two styles is comparing eight numbers.
 
