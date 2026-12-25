@@ -119,7 +119,7 @@ flags, group, resolver, links, link_at, kws, kw_at = [0, 1], ["Rare"] * 2, [0, 0
 for n in names:
     p, f = by_name[n], 0
     g, internal, shorthand = p.get("logical_property_group"), n.startswith("-internal-"), n in short
-    logical = bool(g) and g["resolver"] in RESOLVERS
+    logical = bool(g) and g["resolver"] in RESOLVERS and not shorthand
     surrogate = p.get("surrogate_for")
     if surrogate and surrogate not in ident: surrogate = None
     if p.get("inherited"): f |= 1

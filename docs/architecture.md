@@ -170,6 +170,17 @@ flowchart LR
   doc -.change log.-> style
 ```
 
+### Device pixels
+
+**At a device pixel ratio of 2, where does a 0.5 px border go?** If layout works in CSS px and the
+raster scales by 2, boxes snap to whole CSS px and that border disappears or doubles. Chromium
+applies the ratio first, so a CSS px is just another unit, and snapping happens on real pixels.
+
+We do the same. Style multiplies lengths and font sizes by the ratio as it computes them. Layout,
+paint and raster know only device px. Whatever answers in CSS px divides on the way out:
+`getBoundingClientRect`, `getComputedStyle`, input coordinates, `geometry.json`, and the agent
+commands. That conversion belongs to `nt.page`, in one place. At a ratio of 1, nothing changes.
+
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
 new styles give a `Damage`, and the damage says which arrows run again.
@@ -205,6 +216,10 @@ live and die together, listeners and closures included, and V8's collector sees 
 
 - The anchor of the document's tree is held by the global object.
 - Attaching or detaching a subtree moves its wrappers to the other anchor (`Js.regroup`).
+- Listeners hang on the wrapper they were added to (`Js.keep_on`), never on a root handle
+  (`Js.keep`). A root would keep a detached tree alive through its own listener.
+- Events, lists and other objects that are not nodes work the same way without an anchor: V8 reports
+  a dead wrapper, and Blood frees the row (`Js.take_dead_objects`).
 - When an anchor dies, V8 queues the tree's root, and Blood frees it later (`Js.take_dead`).
 - A detached tree that no script ever touched has no wrapper and is freed at once.
 
