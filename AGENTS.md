@@ -10,7 +10,7 @@ in [docs/work-packages.md](docs/work-packages.md).
 | `engine/*` | The browser engine, one Blood package per directory, all pure Blood |
 | `agent/*` | How agents drive it: commands, CDP, MCP, capture |
 | `native/*` | The only place for C, C++, Objective-C and assembly, with their Blood bindings. Run `native/deps/build.sh` once before testing or building a package that needs them |
-| `app` | The executable: broker, workers, command line |
+| `app` | The executable: front door, lanes, command line |
 | `harness` | Comparison with Chromium: fixtures, references, runner |
 | `docs`, repository root | Design and shared configuration |
 
@@ -31,8 +31,8 @@ Work inside your package's directory. To change another package's public types, 
 6. **Dependencies only point down** the list in the architecture document. Engine packages reach the
    system only through services, so every engine test runs on Linux without V8 or Skia.
 7. **Page content is hostile.** Use `std.SecureMap` for keys that come from a page. Bound recursion
-   and sizes. Use `@overflow(wrap)` or `Lu` for arithmetic on page data, since an overflow trap stops
-   the worker. `std.Unsafe` belongs in `native/` only.
+   and sizes. Use `@overflow(wrap)` or `Lu` for arithmetic on page data, since an overflow trap ends
+   the context. `std.Unsafe` belongs in `native/` only.
 8. **Hot loops do not allocate.** Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper. Add
    assembly only with a benchmark that shows the gain, and keep a Blood version that tests compare
    it against.
