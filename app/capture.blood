@@ -1,0 +1,106 @@
+/// `nosferatab capture`: one page, one frame, four files.
+namespace nosferatab
+
+pub enum CaptureError {
+    Load { reason: str }
+    Write { path: str }
+    /// The page is too large to draw, or the raster refused the display list.
+    Draw { reason: str }
+}
+
+/// Larger pages are cut off here, in device px, with a ledger entry.
+priv const MAX_PAGE_HEIGHT: i32 = 32_767
+
+pub fn capture(a: CaptureArgs, url: str) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { CaptureError } {
+    let started = std.perf.now_ns()
+    let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
+    let .Ok(sip) = move key else { fail .Load { reason: "no random numbers from the system" } }
+    let dpr = a.dpr.to_f32()
+    let size = nt.base.Size { w: device_px(a.width, dpr), h: device_px(a.height, dpr) }
+    let p = nt.page.Page.new(sip, nt.page.Options { viewport: nt.layout.Viewport { size, dpr }, virtual_time: true })
+    let loaded: Result<(), nt.page.LoadFailed> = try p.load_static(url)
+    if loaded is .Err(e) { fail .Load { reason: e.reason.clone() } }
+    p.update()
+
+    let width = size.w.round()
+    let height = size.h.round()
+    if a.full_page {
+        height = std.num.max(height, p.fragments.fragments[0].scrollable.h.round())
+        if height > MAX_PAGE_HEIGHT {
+            p.ledger.note(.Paint, .Visual, "capture.page-height", nt.dom.ROOT)
+            height = MAX_PAGE_HEIGHT
+        }
+    }
+    let stride = width.to_u32() * 4
+    let pixels: Vec<u8> = Vec.filled<u8>(stride.to_u64() * height.to_u64(), 0)
+    let t0 = std.perf.now_ns()
+    if !nt.paint.raster_page(p.display, width.to_u32(), height.to_u32(), 1.0, mut pixels, stride) {
+        fail .Draw { reason: "the raster refused the display list" }
+    }
+    let t1 = std.perf.now_ns()
+    let png: Vec<u8> = []
+    let encoder = nt.capture.Encoder.new()
+    let frame = nt.capture.Frame { pixels, width: width.to_u32(), height: height.to_u32(), stride }
+    let encoded: Result<(), nt.capture.Error> = try encoder.png(frame, mut png)
+    if encoded is .Err(_) { fail .Draw { reason: "the frame can't be a PNG" } }
+    let t2 = std.perf.now_ns()
+
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(a.out)
+    if made is .Err(_) { fail .Write { path: a.out.clone() } }
+    write(a.out, "screenshot.png", png)?
+    let s = nt.inspect.snapshot(mut p)
+    write(a.out, "geometry.json", s.geometry.into_vec())?
+    write(a.out, "styles.json", s.styles.into_vec())?
+    let t3 = std.perf.now_ns()
+    let more = [("raster", ms(t0, t1)), ("encode", ms(t1, t2)), ("snapshot", ms(t2, t3)), ("total", ms(started, t3))]
+    write(a.out, "report.json", report(p, more).into_vec())?
+}
+
+/// Chromium rounds the scaled viewport to whole device px.
+priv fn device_px(css: u32, dpr: f32) -> nt.base.Lu { nt.base.Lu.from_px((css.to_f32() * dpr).round().to_i32()) }
+
+priv fn ms(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1_000_000.0 }
+
+priv fn write(dir: str, name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CaptureError } {
+    let path = std.path.join(dir, name)
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    if done is .Err(_) { fail .Write { path: move path } }
+}
+
+@derive(std.Json)
+priv struct Gap { area: str, impact: str, what: str, count: u32 }
+
+@derive(std.Json)
+priv struct Report {
+    format: u32
+    url: str
+    /// Nothing the engine lacks can have changed the pixels.
+    exact: bool
+    gaps: Vec<Gap>
+    /// Milliseconds by stage.
+    times: Map<str, f64>
+}
+
+priv fn report(p: nt.page.Page, more: [(str, f64)]) -> std.bytes.Bytes {
+    let gaps: Vec<Gap> = []
+    for g in p.ledger.gaps() {
+        gaps.push(Gap { area: area_name(g.area), impact: impact_name(g.impact), what: g.what.clone(), count: g.count })
+    }
+    let times: Map<str, f64> = Map.new()
+    times.insert("load", p.times.load.total_ms)
+    times.insert("parse", p.times.parse.total_ms)
+    times.insert("style", p.times.style.total_ms)
+    times.insert("layout", p.times.layout.total_ms)
+    times.insert("paint", p.times.paint.total_ms)
+    for m in more { times.insert(m.0.clone(), m.1) }
+    let r = Report { format: 1, url: p.url.href(), exact: p.ledger.is_exact(), gaps: move gaps, times: move times }
+    std.bytes.Bytes.from_vec(std.bytes.of_str(std.json.encode(r)))
+}
+
+priv fn area_name(a: nt.base.Area) -> str {
+    match a { .Html => "html", .Css => "css", .Layout => "layout", .Paint => "paint", .Text => "text", .Script => "script", .Net => "net", .Media => "media" }
+}
+
+priv fn impact_name(i: nt.base.Impact) -> str {
+    match i { .Visual => "visual", .Behavior => "behavior", .Harmless => "harmless" }
+}
