@@ -104,6 +104,23 @@ NT_API void nt_v8_module_request(nt_v8_rt *, nt_v8_val module, uint32_t index, n
 NT_API int32_t nt_v8_module_link(nt_v8_rt *, nt_v8_val module, const nt_v8_val *resolved, size_t len);
 NT_API nt_v8_val nt_v8_module_evaluate(nt_v8_rt *, uint32_t world, nt_v8_val root); /* (js) */
 
+/* Calls of import(), in order. Returns 0 when there is none. The texts are lent until the next call.
+ * `request` is a value that the next two take over: link the module's graph and finish, or fail. */
+typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text specifier, referrer; } nt_v8_import;
+NT_API int32_t nt_v8_take_import(nt_v8_rt *, nt_v8_import *out);
+NT_API void nt_v8_finish_import(nt_v8_rt *, nt_v8_val request, nt_v8_val module); /* (js) */
+NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
+
+/* A structured clone, without transfers. Inside a host call, its error names that operation. */
+NT_API nt_v8_val nt_v8_clone(nt_v8_rt *, uint32_t world, nt_v8_val); /* (js) */
+/* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
+ * for any other value. */
+NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
+/* Copies to the start of such a value. Returns 0 when it is none or is too small. */
+NT_API int32_t nt_v8_write_bytes(nt_v8_rt *, nt_v8_val, const uint8_t *bytes, size_t len);
+/* A new Uint8Array. */
+NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *bytes, size_t len);
+
 /* Text longer than V8 allows (about 512 MB) becomes `undefined`. */
 NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API nt_v8_val nt_v8_from_number(nt_v8_rt *, double);
