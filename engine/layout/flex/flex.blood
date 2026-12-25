@@ -1,13 +1,653 @@
-/// Flexbox layout. Work package `layout-flex`. Until it is written, items are laid out as blocks.
+/// Flexbox layout, after Blink's FlexLayoutAlgorithm.
+///
+/// The main axis is the one items follow each other on. Positions are worked out from the start of
+/// each axis, and only [[Flexbox.place]] knows that the start is on the right in right-to-left text.
 namespace nt.layout
+
+/// `align-self` with everything that does not depend on the item's size already decided. `Start` and
+/// `End` are the ends of the line as `wrap-reverse` leaves them.
+@derive(Copy, Eq)
+priv enum CrossAlign { Start, End, Center, Stretch, Baseline, LastBaseline }
+
+/// A flex container being laid out or measured.
+priv struct Flexbox {
+    style: nt.base.StyleId
+    space: Space
+    edges: nt.style.Sides<nt.base.Lu>
+    /// `None` while its content widths are measured.
+    width: Option<nt.base.Lu>
+    inner_width: Option<nt.base.Lu>
+    /// The content height where it is known in advance, which is what percentages refer to.
+    inner_height: Option<nt.base.Lu>
+    is_column: bool
+    wraps: bool
+    /// `flex-direction: row-reverse` or `column-reverse`.
+    is_reversed: bool
+    is_wrap_reversed: bool
+    rtl: bool
+    /// Between the items of a line, and between lines.
+    gap: nt.base.Lu
+    line_gap: nt.base.Lu
+}
+
+/// Larger than every real size, as LayoutUnit::Max in Blink.
+priv const UNLIMITED: nt.base.Lu = nt.base.Lu { raw: std.i32.MAX }
+
+priv fn Flexbox.new(
+    input: Input, style: nt.base.StyleId, space: Space, edges: nt.style.Sides<nt.base.Lu>
+    width: Option<nt.base.Lu>, inner_height: Option<nt.base.Lu>
+) -> Flexbox {
+    let s = input.styles.flex_of(style)
+    let is_column = s.direction == .Column || s.direction == .ColumnReverse
+    let inner_width: Option<nt.base.Lu> = match width {
+        .Some(v) => .Some(at_least_zero(v.sub(across(edges))))
+        .None => .None
+    }
+    let row_gap = at_least_zero(input.styles.resolve(s.row_gap, inner_height ?? zero()) ?? zero())
+    let column_gap = at_least_zero(input.styles.resolve(s.column_gap, inner_width ?? zero()) ?? zero())
+    Flexbox {
+        style, space, edges, width, inner_width, inner_height, is_column, wraps: s.wrap != .NoWrap
+        is_reversed: s.direction == .RowReverse || s.direction == .ColumnReverse, is_wrap_reversed: s.wrap == .WrapReverse
+        rtl: input.styles.text_of(style).rtl
+        gap: if is_column { row_gap } else { column_gap }, line_gap: if is_column { column_gap } else { row_gap }
+    }
+}
 
 /// Lays out a flex container.
 priv fn layout_flex(mut w: Work, input: Input, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
-    layout_block(mut w, input, box, space, Flow.fresh()).result
+    let style = input.boxes.get(box).style
+    let edges = edges_of(input, style, space.percent_inline ?? zero())
+    let width = width_of(mut w, input, box, space, edges)
+    let known = height_of(input, style, space, edges, .None, .Some(width))
+    let inner_height: Option<nt.base.Lu> = if known is .Some(h) && !space.indefinite_block { .Some(at_least_zero(h.sub(down(edges)))) } else { .None }
+    let f = Flexbox.new(input, style, space, edges, .Some(width), inner_height)
+    let items = f.make_items(mut w, input, box, false)
+    let lines = f.make_lines(mut w, input, mut items)
+
+    let content = zero()
+    if f.is_column {
+        for line in lines { content = content.max(line.wanted) }
+    } else {
+        for line in lines { content = content.add(line.cross) }
+        if lines.len() > 1 { content = content.add(times(f.line_gap, lines.len() - 1)) }
+    }
+    content = content.add(down(edges))
+    let height = height_of(input, style, space, edges, .Some(content), .Some(width)) ?? content
+    let mark = w.begin()
+    let item = Item.new(.Box, box, nt.base.Size { w: width, h: height })
+    item.natural_height = content
+    f.place(mut w, input, items, mut lines, mut item)
+    w.spare_flex(move items, move lines)
+    if input.boxes.get(box).has(POSITIONED_BELOW) { f.place_positioned(mut w, input, item) }
+    // An inline flex container sits on the baseline of its first line, not its last.
+    if space.inline_block { item.last_baseline = item.first_baseline }
+    w.finish(mark, item)
+}
+
+priv fn times(v: nt.base.Lu, by: u64) -> nt.base.Lu {
+    nt.base.Lu.from_f64(v.to_f64() * by.to_f64())
+}
+
+/// The boxes that become items, in the order of their `order` property.
+priv fn flex_children(mut w: Work, input: Input, box: BoxId) -> Vec<BoxId> {
+    let found = w.spare.boxes.pop() ?? []
+    let is_sorted = true
+    let at = input.boxes.get(box).first
+    while !at.is_none() {
+        let c = input.boxes.get(at)
+        if !c.has(OUT_OF_FLOW) {
+            if input.styles.flex_of(c.style).order != 0 { is_sorted = false }
+            found.push(at)
+        }
+        at = c.next
+    }
+    if is_sorted { return found }
+    let keyed: Vec<(i32, u64)> = []
+    for i in 0..found.len() { keyed.push((input.styles.flex_of(input.boxes.get(found[i]).style).order, i)) }
+    keyed.sort()
+    let sorted: Vec<BoxId> = [found[k.1] for k in keyed]
+    w.spare_boxes(move found)
+    sorted
+}
+
+priv fn Work.spare_boxes(mut w: Work, move boxes: Vec<BoxId>) {
+    boxes.clear()
+    w.spare.boxes.push(move boxes)
+}
+
+priv fn Work.spare_items(mut w: Work, move items: Vec<FlexItem>) {
+    items.clear()
+    w.spare.items.push(move items)
+}
+
+priv fn Work.spare_flex(mut w: Work, move items: Vec<FlexItem>, move lines: Vec<FlexLine>) {
+    w.spare_items(move items)
+    lines.clear()
+    w.spare.lines.push(move lines)
+}
+
+/// ResolvedAlignSelf in Blink.
+priv fn Flexbox.align_of(f: Flexbox, input: Input, style: nt.base.StyleId) -> CrossAlign {
+    let m = input.styles.surround_of(style).margin
+    if if f.is_column { is_auto(m.left) || is_auto(m.right) } else { is_auto(m.top) || is_auto(m.bottom) } { return .Start }
+    f.wanted_align(input, style)
+}
+
+/// The same for a box whose margins don't matter.
+priv fn Flexbox.wanted_align(f: Flexbox, input: Input, style: nt.base.StyleId) -> CrossAlign {
+    let align = input.styles.flex_of(style).align_self
+    if align == .Auto { align = input.styles.flex_of(f.style).align_items }
+    let is_opposed = f.is_column && input.styles.text_of(style).rtl != f.rtl
+    match align {
+        .Start | .Left => .Start
+        .End | .Right => .End
+        .SelfStart => if is_opposed { .End } else { .Start }
+        .SelfEnd => if is_opposed { .Start } else { .End }
+        .FlexStart => if f.is_wrap_reversed { .End } else { .Start }
+        .FlexEnd => if f.is_wrap_reversed { .Start } else { .End }
+        .Center => .Center
+        .Baseline => .Baseline
+        .LastBaseline => .LastBaseline
+        _ => .Stretch
+    }
+}
+
+/// The space an item is laid out in. `main` is its final main size and `line` the line's cross size,
+/// as far as they are known. BuildSpaceForLayout in Blink.
+priv fn Flexbox.item_space(
+    f: Flexbox, align: CrossAlign, indefinite: bool, trial_width: Option<nt.base.Lu>
+    main: Option<nt.base.Lu>, line: Option<nt.base.Lu>
+) -> Space {
+    let s = Space {
+        available_inline: f.inner_width ?? zero(), available_block: f.inner_height
+        percent_inline: f.inner_width, percent_block: f.inner_height, ..Space.new()
+    }
+    let is_line_known = line.is_some() || !f.wraps && (f.is_column || f.inner_height.is_some())
+    let fills = is_line_known && align == .Stretch
+    if f.is_column {
+        if trial_width is .Some(v) {
+            s.available_inline = v
+            s.fixed_inline = true
+        } else if line is .Some(v) { s.available_inline = v }
+        if main.is_some() {
+            s.available_block = main
+            s.fixed_block = true
+        }
+        if fills { s.auto_inline = .Stretch }
+        if indefinite {
+            s.indefinite_block = true
+            if main.is_none() {
+                s.available_block = .None
+                s.percent_block = .None
+            }
+        }
+    } else {
+        if line.is_some() { s.available_block = line }
+        if main is .Some(v) {
+            s.available_inline = v
+            s.fixed_inline = true
+        }
+        if fills { s.auto_block = .Stretch }
+    }
+    s
+}
+
+/// The space in which an item's part in the container's content widths is measured.
+/// BuildSpaceForIntrinsicInlineSize in Blink.
+priv fn Flexbox.measuring_space(f: Flexbox, align: CrossAlign) -> Space {
+    let s = measuring(f.inner_height)
+    if !f.is_column && !f.wraps && align == .Stretch { s.auto_block = .Stretch }
+    s
+}
+
+/// Room on the main axis inside the container, given the size its content wants if that is known.
+/// `None` when nothing limits it. MainAxisContentExtent in Blink.
+priv fn Flexbox.main_room(f: Flexbox, input: Input, content: Option<nt.base.Lu>) -> Option<nt.base.Lu> {
+    if !f.is_column { return f.inner_width }
+    let own = down(f.edges)
+    let outer: Option<nt.base.Lu> = match content {
+        .Some(v) => .Some(v.add(own))
+        .None => .None
+    }
+    if height_of(input, f.style, f.space, f.edges, outer, f.width) is .Some(h) { return .Some(at_least_zero(h.sub(own))) }
+    let s = input.styles.box_of(f.style)
+    let frame = Frame { edges: own, border_box: s.box_sizing == .BorderBox }
+    let .Some(most) = fixed_size(input, s.max_height, f.space.percent_block, .Max, frame) else { return .None }
+    let least = fixed_size(input, s.min_height, f.space.percent_block, .Min, frame) ?? own
+    .Some(at_least_zero(most.max(least).sub(own)))
+}
+
+/// Base sizes and limits of all items. ConstructAndAppendFlexItems in Blink. `is_trial` is for the
+/// width of a column container that wraps, which takes a layout to find out.
+priv fn Flexbox.make_items(f: Flexbox, mut w: Work, input: Input, box: BoxId, is_trial: bool) -> Vec<FlexItem> needs { nt.text.Shaper } {
+    let children = flex_children(mut w, input, box)
+    let is_alone = children.len() == 1
+    let early_room = f.main_room(input, .None)
+    let out = w.spare.items.pop() ?? []
+    for id in children {
+        let align = f.align_of(input, input.boxes.get(id).style)
+        let trial: Option<nt.base.Lu> = if is_trial { .Some(min_max_in(mut w, input, id, f.measuring_space(align)).max) } else { .None }
+        out.push(f.make_item(mut w, input, id, align, trial, early_room, is_alone))
+    }
+    w.spare_boxes(move children)
+    out
+}
+
+/// The parts of an item that its main size is worked out from.
+@derive(Copy)
+priv struct Sizing {
+    box: BoxId
+    style: nt.base.StyleId
+    space: Space
+    edges: nt.style.Sides<nt.base.Lu>
+    is_replaced: bool
+    /// Room for the item on the inline axis without its margins, where it is known.
+    room: Option<nt.base.Lu>
+}
+
+priv fn Flexbox.make_item(
+    f: Flexbox, mut w: Work, input: Input, id: BoxId, align: CrossAlign, trial_width: Option<nt.base.Lu>
+    early_room: Option<nt.base.Lu>, is_alone: bool
+) -> FlexItem needs { nt.text.Shaper } {
+    let c = input.boxes.get(id)
+    let s = input.styles.box_of(c.style)
+    let flex = input.styles.flex_of(c.style)
+    let raw = input.styles.surround_of(c.style).margin
+    let base_width = f.inner_width ?? zero()
+    let margins = margins_of(input, c.style, base_width)
+    let edges = edges_of(input, c.style, base_width)
+    let own = if f.is_column { down(edges) } else { across(edges) }
+    let main_margins = if f.is_column { down(margins) } else { across(margins) }
+    let frame = Frame { edges: own, border_box: s.box_sizing == .BorderBox }
+    let size = Sizing {
+        box: id, style: c.style, space: f.item_space(align, f.is_column, trial_width, .None, .None), edges
+        is_replaced: c.kind == .Replaced, room: if f.inner_width is .Some(v) { .Some(v.sub(across(margins))) } else { .None }
+    }
+    let specified = if f.is_column { s.height } else { s.width }
+    let basis = if is_auto(flex.basis) { specified } else { flex.basis }
+    let from_content = false
+    let base = f.main_length(input, basis, frame) ?? {
+        from_content = true
+        f.content_length(mut w, input, size, basis, frame)
+    }
+
+    let min_length = if f.is_column { s.min_height } else { s.min_width }
+    let max_length = if f.is_column { s.max_height } else { s.max_width }
+    let scrolls = if f.is_column { s.overflow_y } else { s.overflow_x }
+    let most = f.limit(mut w, input, size, max_length, .Max, frame) ?? UNLIMITED
+    let least = own
+    if !is_auto(min_length) { least = f.limit(mut w, input, size, min_length, .Min, frame) ?? own }
+    else if scrolls == .Visible || scrolls == .Clip {
+        // The automatic minimum: no smaller than the content, unless a size was asked for.
+        let suggested = UNLIMITED
+        if !is_auto(specified) {
+            suggested = f.main_length(input, specified, frame) ?? f.content_length(mut w, input, size, specified, frame)
+        }
+        // An item that can't shrink never needs to know its content, which costs a layout.
+        let never_shrinks = suggested.raw <= base.raw && (flex.shrink == 0.0
+            || (f.wraps || is_alone) && early_room is .Some(r) && suggested.add(main_margins).raw <= r.raw)
+        least = if never_shrinks { suggested } else { suggested.min(f.content_minimum(mut w, input, size)) }
+        least = least.min(most).max(own)
+    }
+    most = most.max(least)
+    base = at_least_zero(base.sub(own))
+    least = at_least_zero(least.sub(own))
+    if most != UNLIMITED { most = at_least_zero(most.sub(own)) }
+    let hypothetical = base.min(most).max(least)
+    let has_ratio_height = s.aspect_ratio > 0.0 && c.kind != .Replaced
+    let autos = if f.is_column { (is_auto(raw.top), is_auto(raw.bottom)) } else { (is_auto(raw.left), is_auto(raw.right)) }
+    FlexItem {
+        box: id, edges: own, base, least, most, hypothetical, size: hypothetical, margins, main_margins
+        auto_margins: (if autos.0 { 1 } else { 0 }) + (if autos.1 { 1 } else { 0 })
+        grow: flex.grow, shrink: flex.shrink, align, from_content
+        indefinite: f.is_column && f.inner_height.is_none() && from_content && !has_ratio_height
+        trial_width, share: 0.0, state: .Free
+    }
+}
+
+/// A main size that does not need the content. `None` for keywords and for percentages of nothing.
+priv fn Flexbox.main_length(f: Flexbox, input: Input, l: nt.css.Length, frame: Frame) -> Option<nt.base.Lu> {
+    fixed_size(input, l, if f.is_column { f.inner_height } else { f.inner_width }, .Main, frame)
+}
+
+/// A main size that does need the content.
+priv fn Flexbox.content_length(f: Flexbox, mut w: Work, input: Input, size: Sizing, l: nt.css.Length, frame: Frame) -> nt.base.Lu needs { nt.text.Shaper } {
+    if f.is_column { return content_height(mut w, input, size, false) }
+    let known: Option<nt.base.Lu> = if is_keyword(l) { width_for(mut w, input, size.box, size.space, size.edges, l, .Main, frame, size.room) } else { .None }
+    known ?? content_widths(mut w, input, size.box, size.space, size.edges).max
+}
+
+/// `min-*` or `max-*` on the main axis.
+priv fn Flexbox.limit(f: Flexbox, mut w: Work, input: Input, size: Sizing, l: nt.css.Length, role: Role, frame: Frame) -> Option<nt.base.Lu> needs { nt.text.Shaper } {
+    if is_keyword(l) {
+        if f.is_column { return .Some(content_height(mut w, input, size, false)) }
+        return width_for(mut w, input, size.box, size.space, size.edges, l, role, frame, size.room)
+    }
+    fixed_size(input, l, if f.is_column { f.inner_height } else { f.inner_width }, role, frame)
+}
+
+/// The content size suggestion of the automatic minimum. With a ratio, the content itself still
+/// has to fit.
+priv fn Flexbox.content_minimum(f: Flexbox, mut w: Work, input: Input, size: Sizing) -> nt.base.Lu needs { nt.text.Shaper } {
+    let has_ratio = !size.is_replaced && input.styles.box_of(size.style).aspect_ratio > 0.0
+    if f.is_column {
+        let h = content_height(mut w, input, size, false)
+        return if has_ratio { h.max(content_height(mut w, input, size, true)) } else { h }
+    }
+    let least = content_widths(mut w, input, size.box, size.space, size.edges).min
+    if has_ratio && early_height(input, size.style, size.space, size.edges).is_some() {
+        least = least.max(plain_content_widths(mut w, input, size.box, size.space, size.edges).min)
+    }
+    least
+}
+
+/// The height an item's content gives it, with padding and border. `ignores_ratio` asks for the
+/// content alone where the item has a ratio. BlockSizeFunc in Blink.
+priv fn content_height(mut w: Work, input: Input, size: Sizing, ignores_ratio: bool) -> nt.base.Lu needs { nt.text.Shaper } {
+    if size.is_replaced { return replaced_content_height(input, size.box, size.space, size.edges) }
+    let s = input.styles.box_of(size.style)
+    let is_border_box = s.box_sizing == .BorderBox
+    let (x, y) = (across(size.edges), down(size.edges))
+    if s.aspect_ratio > 0.0 && !ignores_ratio {
+        return height_from_width(s.aspect_ratio, is_border_box, x, y, width_of(mut w, input, size.box, size.space, size.edges))
+    }
+    let natural = w.item(layout_box(mut w, input, size.box, size.space, Flow.fresh()).result).natural_height
+    if s.aspect_ratio <= 0.0 { return natural }
+    // Limits on the width carry over to the height.
+    let frame = Frame { edges: x, border_box: is_border_box }
+    let least = width_for(mut w, input, size.box, size.space, size.edges, s.min_width, .Min, frame, size.room) ?? x
+    let most = width_for(mut w, input, size.box, size.space, size.edges, s.max_width, .Max, frame, size.room)
+    if most is .Some(v) { natural = natural.min(height_from_width(s.aspect_ratio, is_border_box, x, y, v.max(least))) }
+    if least.raw > 0 { natural = natural.max(height_from_width(s.aspect_ratio, is_border_box, x, y, least)) }
+    natural
+}
+
+/// The cross size of a container with one line, where it is known before its items are laid out.
+priv fn Flexbox.known_cross(f: Flexbox, input: Input) -> Option<nt.base.Lu> {
+    if f.wraps { return .None }
+    if f.is_column { return f.inner_width }
+    let s = input.styles.box_of(f.style)
+    if s.aspect_ratio > 0.0 && is_auto(s.min_height) && (s.overflow_y == .Visible || s.overflow_y == .Clip) { return .None }
+    if is_keyword(s.min_height) || is_keyword(s.max_height) { return .None }
+    f.inner_height
+}
+
+/// Breaks items into lines, flexes them and measures the lines. PlaceFlexItems in Blink.
+priv fn Flexbox.make_lines(f: Flexbox, mut w: Work, input: Input, mut items: Vec<FlexItem>) -> Vec<FlexLine> needs { nt.text.Shaper } {
+    let lines = w.spare.lines.pop() ?? []
+    break_lines(mut lines, items.view_of(), if f.wraps { f.main_room(input, .None) } else { .None }, f.gap)
+    let widest = zero()
+    for line in lines { widest = widest.max(line.wanted) }
+    let room = f.main_room(input, .Some(widest)) ?? UNLIMITED
+    let known = f.known_cross(input)
+    for n in 0..lines.len() {
+        let line = lines[n]
+        flex_line(mut items.items.slice_mut(line.first, line.end), room, line.wanted, f.gap)
+        let free = room.sub(times(f.gap, line.end - line.first - 1))
+        // Ascent and descent from the shared baselines, major and minor.
+        let up: (Option<nt.base.Lu>, Option<nt.base.Lu>) = (.None, .None)
+        let under = (zero(), zero())
+        let cross = zero()
+        for k in line.first..line.end {
+            let i = items[k]
+            free = free.sub(i.outer(i.size))
+            line.auto_margins += i.auto_margins
+            let has_baseline = i.align == .Baseline || i.align == .LastBaseline
+            if known.is_some() && !has_baseline { continue }
+            let (size, baseline) = f.measure_cross(mut w, input, i)
+            let outer = size.add(if f.is_column { across(i.margins) } else { down(i.margins) })
+            if has_baseline {
+                let ascent = f.ascent(i, size, baseline)
+                let descent = outer.sub(ascent)
+                if f.is_major(i) {
+                    under.0 = if up.0.is_some() { under.0.max(descent) } else { descent }
+                    let v = if up.0 is .Some(a) { a.max(ascent) } else { ascent }
+                    up.0 = .Some(v)
+                    outer = v.add(under.0)
+                } else {
+                    under.1 = if up.1.is_some() { under.1.max(descent) } else { descent }
+                    let v = if up.1 is .Some(a) { a.max(ascent) } else { ascent }
+                    up.1 = .Some(v)
+                    outer = v.add(under.1)
+                }
+            }
+            cross = cross.max(outer)
+        }
+        line.free = free
+        line.cross = known ?? cross
+        line.major = up.0
+        line.minor = up.1
+        lines[n] = line
+    }
+    lines
+}
+
+/// Cross size of an item's border box at its final main size, and the baseline it aligns by.
+priv fn Flexbox.measure_cross(f: Flexbox, mut w: Work, input: Input, i: FlexItem) -> (nt.base.Lu, Option<nt.base.Lu>) needs { nt.text.Shaper } {
+    let c = input.boxes.get(i.box)
+    let space = f.item_space(i.align, i.indefinite, i.trial_width, .Some(i.border_box()), .None)
+    if c.kind == .Replaced || f.is_column {
+        let edges = edges_of(input, c.style, f.inner_width ?? zero())
+        if c.kind != .Replaced { return (width_of(mut w, input, i.box, space, edges), .None) }
+        let size = replaced_size(input, i.box, space, edges)
+        return (if f.is_column { size.w } else { size.h }, .None)
+    }
+    let item = w.item(layout_box(mut w, input, i.box, space, Flow.fresh()).result)
+    (item.size.h, item_baseline(input, item, i.align == .LastBaseline))
+}
+
+/// The baseline of a box as its container sees it. That of a scroll container stays inside it.
+priv fn item_baseline(input: Input, item: Item, last: bool) -> Option<nt.base.Lu> {
+    let .Some(b) = (if last { item.last_baseline } else { item.first_baseline }) else { return .None }
+    if clips(input.styles.box_of(input.boxes.get(item.box).style)) { return .Some(b.min(item.size.h).max(zero())) }
+    .Some(b)
+}
+
+/// Whether an item's baseline is counted from the start of the line, not its end.
+@inline priv fn Flexbox.is_major(f: Flexbox, i: FlexItem) -> bool { (i.align == .LastBaseline) == f.is_wrap_reversed }
+
+/// From the item's outer edge to its baseline. BaselineAscent in Blink.
+priv fn Flexbox.ascent(f: Flexbox, i: FlexItem, size: nt.base.Lu, baseline: Option<nt.base.Lu>) -> nt.base.Lu {
+    // Side by side in a column there is no text baseline to share, so the left edges line up.
+    let from_top = if f.is_column { if f.rtl { size } else { zero() } } else { baseline ?? size }
+    if f.is_wrap_reversed != (i.align == .LastBaseline) { from_top = size.sub(from_top) }
+    let (start, end) = f.cross_margins(i.margins)
+    from_top.add(if f.is_major(i) { start } else { end })
+}
+
+priv fn Flexbox.cross_margins(f: Flexbox, m: nt.style.Sides<nt.base.Lu>) -> (nt.base.Lu, nt.base.Lu) {
+    if !f.is_column { (m.top, m.bottom) } else if f.rtl { (m.right, m.left) } else { (m.left, m.right) }
+}
+
+/// Puts every item at its place. GiveItemsFinalPositionAndSize in Blink.
+priv fn Flexbox.place(f: Flexbox, mut w: Work, input: Input, items: [FlexItem], mut lines: Vec<FlexLine>, mut own: Item) needs { nt.text.Shaper } {
+    if lines.is_empty() { return }
+    // From here on lines go from the top or the left, also when rounding is spread over them.
+    if f.is_wrap_reversed { lines.reverse() }
+    let s = input.styles.flex_of(f.style)
+    let count = lines.len().to_i64()
+    let inner = nt.base.Size { w: at_least_zero(own.size.w.sub(across(f.edges))), h: at_least_zero(own.size.h.sub(down(f.edges))) }
+    let room = if f.is_column { inner.w } else { inner.h }
+    let free = room.sub(times(f.line_gap, lines.len() - 1))
+    for line in lines { free = free.sub(line.cross) }
+    if !f.wraps {
+        lines[0].cross = room
+        free = zero()
+    } else if free.raw >= 0 && (s.align_content == .Stretch || s.align_content == .Normal || s.align_content == .Auto) {
+        let extra = Spread.new(free, count)
+        for n in 0..lines.len() { lines[n].cross = lines[n].cross.add(extra.next()) }
+        free = zero()
+    }
+    let start_edge = if f.rtl { f.edges.right } else { f.edges.left }
+    let line_at = (if f.is_column { start_edge } else { f.edges.top }).add(space_before(s.align_content, free, count, f.is_wrap_reversed))
+    let between_lines = space_between(s.align_content, free, count)
+    // Baselines of the container: shared ones win over those of its first and last item.
+    let shared_first: Option<nt.base.Lu> = .None
+    let shared_last: Option<nt.base.Lu> = .None
+    let justify = f.justify(s.justify_content)
+    for n in 0..lines.len() {
+        let line = lines[n]
+        if !f.is_column {
+            let major: Option<nt.base.Lu> = if line.major is .Some(b) { .Some(line_at.add(b)) } else { .None }
+            let minor: Option<nt.base.Lu> = if line.minor is .Some(b) { .Some(line_at.add(line.cross).sub(b)) } else { .None }
+            if n == 0 { shared_first = or_else(major, minor) }
+            if n + 1 == lines.len() { shared_last = or_else(minor, major) }
+        }
+        let size = (line.end - line.first).to_i64()
+        let has_auto = line.auto_margins > 0 && line.free.raw > 0
+        let autos = if has_auto { Spread.new(line.free, line.auto_margins.to_i64()) } else { Spread.none() }
+        let left_over = if has_auto { zero() } else { line.free }
+        let between = space_between(justify, left_over, size)
+        let at = (if f.is_column { f.edges.top } else { start_edge }).add(space_before(justify, left_over, size, f.is_reversed))
+        for k in line.first..line.end {
+            let i = items[if f.is_reversed { line.end - 1 - (k - line.first) } else { k }]
+            let c = input.boxes.get(i.box)
+            let space = f.item_space(i.align, i.indefinite, .None, .Some(i.border_box()), .Some(line.cross))
+            let result = layout_box(mut w, input, i.box, space, Flow.fresh()).result
+            let item = w.item(result)
+            let cross = if f.is_column { item.size.w } else { item.size.h }
+            let (start, end) = f.cross_margins(i.margins)
+            let spare = line.cross.sub(start).sub(cross).sub(end)
+            let raw = input.styles.surround_of(c.style).margin
+            let (first_auto, second_auto) = if !f.is_column { (is_auto(raw.top), is_auto(raw.bottom)) }
+                else if f.rtl { (is_auto(raw.right), is_auto(raw.left)) } else { (is_auto(raw.left), is_auto(raw.right)) }
+            if first_auto { start = if second_auto { half(at_least_zero(spare)) } else { at_least_zero(spare) } }
+            let shift = match i.align {
+                .Start => zero()
+                .End => spare
+                .Center => half(spare)
+                .Stretch => if f.is_wrap_reversed { spare } else { zero() }
+                .Baseline | .LastBaseline => {
+                    let is_major = f.is_major(i)
+                    let ascent = f.ascent(i, cross, item_baseline(input, item, i.align == .LastBaseline))
+                    let by = ((if is_major { line.major } else { line.minor }) ?? ascent).sub(ascent)
+                    if is_major { by } else { spare.sub(by) }
+                }
+            }
+            let cross_at = line_at.add(shift).add(start)
+            let (before, after) = if f.is_column { (i.margins.top, i.margins.bottom) }
+                else if f.rtl { (i.margins.right, i.margins.left) } else { (i.margins.left, i.margins.right) }
+            let (before_auto, after_auto) = if f.is_column { (is_auto(raw.top), is_auto(raw.bottom)) }
+                else if f.rtl { (is_auto(raw.right), is_auto(raw.left)) } else { (is_auto(raw.left), is_auto(raw.right)) }
+            if before_auto { before = autos.next() }
+            if after_auto { after = autos.next() }
+            at = at.add(before)
+            let x = if f.is_column { cross_at } else { at }
+            let y = if f.is_column { at } else { cross_at }
+            if f.rtl { x = own.size.w.sub(x).sub(item.size.w) }
+            let moved = if c.has(RELATIVE) { relative_offset(input, c.style, inner.w, f.inner_height, f.rtl) } else { nt.base.Point { x: zero(), y: zero() } }
+            w.put(result, nt.base.Point { x: x.add(moved.x), y: y.add(moved.y) })
+            if n == 0 && own.first_baseline.is_none() { own.first_baseline = .Some(y.add(item_baseline(input, item, false) ?? item.size.h)) }
+            if n + 1 == lines.len() { own.last_baseline = .Some(y.add(item_baseline(input, item, true) ?? item.size.h)) }
+            at = at.add(i.border_box()).add(after).add(between.next()).add(f.gap)
+        }
+        line_at = line_at.add(line.cross).add(between_lines.next()).add(f.line_gap)
+    }
+    own.first_baseline = or_else(shared_first, own.first_baseline)
+    own.last_baseline = or_else(shared_last, own.last_baseline)
+}
+
+/// Leaves the placeholders of out-of-flow children, each where it would be as the only item.
+/// HandleOutOfFlowPositionedItems in Blink.
+priv fn Flexbox.place_positioned(f: Flexbox, mut w: Work, input: Input, own: Item) {
+    let main = main_edge(f.justify(input.styles.flex_of(f.style).justify_content), f.is_reversed)
+    let inner = nt.base.Size { w: at_least_zero(own.size.w.sub(across(f.edges))), h: at_least_zero(own.size.h.sub(down(f.edges))) }
+    let at = input.boxes.get(own.box).first
+    while !at.is_none() {
+        let c = input.boxes.get(at)
+        let id = at
+        at = c.next
+        if !c.has(OUT_OF_FLOW) { continue }
+        let cross = match f.wanted_align(input, c.style) {
+            .Center => Edge.Middle
+            .End | .LastBaseline => Edge.End
+            .Stretch => if f.is_wrap_reversed { Edge.End } else { Edge.Start }
+            .Start | .Baseline => Edge.Start
+        }
+        let (x, y) = if f.is_column { (cross, main) } else { (main, cross) }
+        let from_start = along(x, inner.w)
+        let edge = if !f.rtl { x } else { match x { .Start => Edge.End, .Middle => Edge.Middle, .End => Edge.Start } }
+        w.put_positioned(id, nt.base.Point {
+            x: f.edges.left.add(if f.rtl { inner.w.sub(from_start) } else { from_start }), y: f.edges.top.add(along(y, inner.h))
+        }, StaticEdges { x: edge, y })
+    }
+}
+
+priv fn along(e: Edge, size: nt.base.Lu) -> nt.base.Lu { match e { .Start => zero(), .Middle => half(size), .End => size } }
+
+/// MainAxisStaticPositionEdge in Blink.
+priv fn main_edge(justify: nt.style.Align, reversed: bool) -> Edge {
+    match justify {
+        .Center | .SpaceAround | .SpaceEvenly => .Middle
+        .Start => .Start
+        .End => .End
+        .FlexEnd => if reversed { .Start } else { .End }
+        _ => if reversed { .End } else { .Start }
+    }
+}
+
+/// `justify-content` with `left` and `right` turned into ends of the main axis.
+priv fn Flexbox.justify(f: Flexbox, a: nt.style.Align) -> nt.style.Align {
+    match a {
+        .Left => if f.is_column || !f.rtl { .Start } else { .End }
+        .Right => if f.is_column || f.rtl { .Start } else { .End }
+        _ => a
+    }
 }
 
 /// Content widths of a flex container, without its own padding and border. Limits on its own height
 /// resolve in `space`, and percentage heights of the items refer to `inner_height`.
-priv fn flex_widths(mut w: Work, input: Input, box: BoxId, _space: Space, inner_height: Option<nt.base.Lu>) -> MinMax needs { nt.text.Shaper } {
-    children_widths(mut w, input, box, inner_height, (zero(), zero()))
+/// FlexLayoutAlgorithm::ComputeMinMaxSizes in Blink.
+priv fn flex_widths(mut w: Work, input: Input, box: BoxId, space: Space, inner_height: Option<nt.base.Lu>) -> MinMax needs { nt.text.Shaper } {
+    let style = input.boxes.get(box).style
+    let f = Flexbox.new(input, style, space, edges_of(input, style, space.percent_inline ?? zero()), .None, inner_height)
+    if !f.is_column { return f.row_widths(mut w, input, box) }
+    let least = zero()
+    let most = zero()
+    let children = flex_children(mut w, input, box)
+    for id in children {
+        let c = input.boxes.get(id).style
+        let m = min_max_in(mut w, input, id, f.measuring_space(f.align_of(input, c)))
+        let margins = across(margins_of(input, c, zero()))
+        least = least.max(m.min.add(margins))
+        most = most.max(m.max.add(margins))
+    }
+    w.spare_boxes(move children)
+    if f.wraps {
+        // Only laying the items out tells how many columns there are.
+        let items = f.make_items(mut w, input, box, true)
+        let lines = f.make_lines(mut w, input, mut items)
+        most = zero()
+        for line in lines { most = most.add(line.cross) }
+        if lines.len() > 1 { most = most.add(times(f.line_gap, lines.len() - 1)) }
+        w.spare_flex(move items, move lines)
+    }
+    MinMax { min: least, max: most.max(least) }
+}
+
+/// ComputeMinMaxSizeOfRowContainer in Blink.
+priv fn Flexbox.row_widths(f: Flexbox, mut w: Work, input: Input, box: BoxId) -> MinMax needs { nt.text.Shaper } {
+    let items = f.make_items(mut w, input, box, false)
+    let least = zero()
+    let most = zero()
+    let widest = zero()
+    for i in items {
+        let m = min_max_in(mut w, input, i.box, f.measuring_space(i.align))
+        let base = i.base.add(i.edges)
+        let hypothetical = i.hypothetical.add(i.edges)
+        let is_stuck_min = m.min.raw > base.raw && i.grow == 0.0 || m.min.raw < base.raw && i.shrink == 0.0
+        let is_stuck_max = m.max.raw > base.raw && i.grow == 0.0 || m.max.raw < base.raw && i.shrink == 0.0
+        widest = widest.max(m.min.add(i.main_margins))
+        least = least.add(if is_stuck_min && !i.from_content { hypothetical } else { m.min }).add(i.main_margins)
+        most = most.add(if is_stuck_max && !i.from_content { hypothetical } else { m.max }).add(i.main_margins)
+    }
+    if items.len() > 1 {
+        let gaps = times(f.gap, items.len() - 1)
+        least = least.add(gaps)
+        most = most.add(gaps)
+    }
+    w.spare_items(move items)
+    // Items that wrap may each have a line of their own.
+    if f.wraps { least = widest }
+    MinMax { min: at_least_zero(least), max: at_least_zero(most.max(least)) }
 }
