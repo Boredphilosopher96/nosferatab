@@ -214,6 +214,20 @@ with disjoint strips, whose `y` and height are multiples of 16.
   never waits for it.
 - Screencasts and contact sheets are drawn at their own scale from the display list.
 
+### What moves without a script?
+
+How can a transition run when nobody calls anything? In a browser with a screen, a timer asks 60 times
+a second whether something moved. Here the page's clock is the only input. `Page.set_time(ms)` moves
+the document's timeline. `nt.style` works out from the time alone where each transition and animation
+is, and marks only the elements whose moment differs from the one they show. The next update styles
+those. So the same times give the same pictures, in any steps, and a page that rests costs nothing.
+
+Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
+cache shares, and then puts them on top, below `!important` for animations and above everything for
+transitions. Both kinds need the style of the element *without* them again and again, which is why the
+two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
+when 2048 have piled up, so a long recording takes no more memory than a short one.
+
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
