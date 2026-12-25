@@ -107,7 +107,7 @@ const commands = {
     const s = report.summary;
     console.log(`\n${s.passed}/${s.total} cases match: ${ASPECTS.map((a) => `${a} ${s[a].passed}`).join(', ')}, errors ${s.errors}`);
     if (report.honesty) console.log(`wrong without a reported gap: ${report.honesty.unreported.length} (${report.honesty.unreported.join(', ')})`);
-    if (expectations?.regressions.length) console.log(`regressions: ${expectations.regressions.join(', ')}`);
+    if (expectations?.regressions.length) console.log(`regressions: ${expectations.regressions.join(', ')}\nThese checks matched Chromium before. See "Holding ground" in harness/README.md.`);
     console.log(`report: ${path.join(out, 'index.html')}`);
     if (expectations ? expectations.regressions.length : s.passed < s.total) process.exitCode = 1;
   },
