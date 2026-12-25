@@ -6,14 +6,10 @@ priv extern service DomSym {
     fn host() -> std.ffi.CFn<fn(Call, [nt.script.Arg], [u8])>
 }
 
-/// What `Call.user` names.
-priv struct HostSlot { host: nt.script.Host }
-
+/// `Call.user` is the [[nt.script.Hosts]] of the runtime.
 @c_fn("nt_v8_dom_host")
 pub fn dom_host(call: Call, args: [nt.script.Arg], bytes: [u8]) needs { Native } {
-    let slot = std.hot.box_take<HostSlot>(call.user)
-    let host = slot.host
-    std.hot.box_put(call.user, move slot)
+    let .Some(host) = nt.script.Hosts { raw: call.user }.find(call.group) else { return }
     provide { V8(call.runtime), nt.text.Shaper.Boxes } {
         let c = nt.script.Call { host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
         nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
@@ -21,22 +17,20 @@ pub fn dom_host(call: Call, args: [nt.script.Arg], bytes: [u8]) needs { Native }
 }
 
 /// Loads `html` and compares the JSON of what each script returns.
-priv fn check(html: str, scripts: [(str, str)]) needs { Native, DomSym } {
+priv fn check(html: str, scripts: [(str, str)]) needs { Native, DomSym, std.sys.Clock } {
     start("", 1)
     let size = nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }
     let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
     page.begin(nt.net.Url.blank(), std.bytes.of_str(html), "utf-8")
     while !(page.advance() is .Parsed) {}
     let table = nt.script.interface_table(page.names)
-    let events = nt.script.Realm.open(nt.script.Realm.new(mut page.names, nt.script.Timeline.new(true, 0)))
-    let host = nt.script.Host { page: nt.page.Handle.open(move page), objects: nt.script.Objects.open(), events }
-    let user = std.hot.box_new(HostSlot { host })
-    let rt = Runtime.open(DomSym.host(), user, 0)
+    let hosts = nt.script.Hosts.open()
+    let rt = Runtime.open(DomSym.host(), hosts.raw, 0)
     provide { V8(rt) } {
         nt.script.Js.install(table)
-        let w = nt.script.Js.open_world("page")
-        assert !eval(w, nt.script.WORLD_SETUP).contains("Error")
-        let _ = host.realm({ mut r => r.worlds.push(nt.script.OpenWorld { world: w, global: nt.script.Js.undefined() }) })
+        let host = nt.script.Host.open(move page, hosts, hosts.reserve())
+        let w = host.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+        let before = rt.roots()
         let bad: u32 = 0
         for (source, wanted) in scripts {
             let got = eval(w, source)
@@ -46,21 +40,20 @@ priv fn check(html: str, scripts: [(str, str)]) needs { Native, DomSym } {
             }
         }
         assert bad == 0
-        // The world's own, and the function that runs custom elements once a page has them.
+        // The function that runs custom elements stays once a page has them.
         let is_custom = nt.script.with_objects(host.objects, { mut o => o.react.is_some() }) == .Some(true)
-        assert rt.roots() == if is_custom { 2 } else { 1 }
+        assert rt.roots() == before + if is_custom { 1 } else { 0 }
         rt.collect()
         nt.script.free_unreachable(host)
+        host.close(hosts)
+        assert rt.roots() == 0
     }
     rt.close()
-    host.page.close()
-    nt.script.Objects.close(host.objects)
-    nt.script.Realm.close(events)
-    let _ = std.hot.try_box_drop<HostSlot>(user)
+    hosts.close()
 }
 
 test "scripts read and change the document" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<!doctype html><title> A  page </title><body><ul id=list><li class='on a'>1<li>2</ul>", [
             ("document.title", "\"A page\"")
             ("[document.body.tagName, document.documentElement === document.body.parentNode, document.compatMode, document.nodeType]", "[\"BODY\",true,\"CSS1Compat\",9]")
@@ -77,7 +70,7 @@ test "scripts read and change the document" {
 }
 
 test "attributes, classes and data" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<div id=d class='a b' data-user-id=7></div><input type=TEXT maxlength=5>", [
             ("d = document.getElementById('d'); [d.className, d.classList.length, d.classList.contains('b'), [...d.classList]]", "[\"a b\",2,true,[\"a\",\"b\"]]")
             ("d.classList.add('c', 'a'); d.classList.toggle('b'); [d.className, d.classList === d.classList, `$${d.classList}`]", "[\"a c\",true,\"a c\"]")
@@ -92,7 +85,7 @@ test "attributes, classes and data" {
 }
 
 test "markup and styles" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<div id=d></div>", [
             ("d = document.getElementById('d'); d.innerHTML = '<p>a<b>b</b></p><script>globalThis.ran = 1</script>'; [d.children.length, d.firstChild.innerHTML, typeof ran]", "[2,\"a<b>b</b>\",\"undefined\"]")
             ("d.insertAdjacentHTML('afterbegin', '<i></i>'); d.firstChild.outerHTML = 'text'; d.firstChild.nodeName", "\"#text\"")
@@ -110,7 +103,7 @@ test "markup and styles" {
 }
 
 test "events reach listeners through the tree" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<div id=d><b></b></div>", [
             ("log = []; d = document.getElementById('d'); d.addEventListener('x', e => log.push(e.type, e.target.tagName, e.currentTarget === d)); d.firstChild.dispatchEvent(new Event('x', {bubbles: true})); log", "[\"x\",\"B\",true]")
         ])
@@ -118,7 +111,7 @@ test "events reach listeners through the tree" {
 }
 
 test "names on window and document" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<div id=menu></div>", [
             ("[menu === document.getElementById('menu'), typeof nothing, 'fetch' in window, typeof WebSocket, window.menu === menu]", "[true,\"undefined\",false,\"undefined\",true]")
             ("var menu = 5; [menu, window.menu]", "[5,5]")
@@ -129,7 +122,7 @@ test "names on window and document" {
 }
 
 test "geometry follows the layout" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<!doctype html><body style='margin: 8px'><div id=a style='width: 100px; height: 50px; padding: 5px; border: 1px solid'></div><div id=b style='height: 20px'></div>", [
             ("a = document.getElementById('a'); r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height]", "[8,8,112,62]")
             ("[a.offsetWidth, a.clientWidth, a.clientHeight, a.clientLeft, a.offsetTop, document.getElementById('b').offsetTop]", "[112,110,60,1,8,70]")
@@ -140,7 +133,7 @@ test "geometry follows the layout" {
 }
 
 test "custom elements" {
-    provide { Native, DomSym } {
+    provide { Native, DomSym, std.sys.Host } {
         check("<!doctype html><my-a x=1 y=2><b></b></my-a><my-late></my-late>", [
             ("log = []; class A extends HTMLElement { static observedAttributes = ['x']; field = 3; constructor() { super(); log.push('new') } connectedCallback() { log.push('in', this.isConnected) } disconnectedCallback() { log.push('out') } attributeChangedCallback(...a) { log.push(a.join()) } }; a = document.querySelector('my-a'); a instanceof A", "false")
             ("customElements.define('my-a', A); [a instanceof A, a.field, a.children.length, ...log]", "[true,3,1,\"new\",\"x,,1,\",\"in\",true]")
