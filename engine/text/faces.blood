@@ -1,0 +1,313 @@
+/// The web fonts of a page: which `@font-face` rule serves which text, and which files that needs.
+/// Ported from Blink's FontFaceCache, FontSelectionAlgorithm, CSSSegmentedFontFace and
+/// FontCustomPlatformData.
+///
+/// A file is fetched only when text needs it, as in Blink. The page asks with
+/// [[Text.take_face_requests]] after each layout, and lays out again when [[Text.face_loaded]] says so.
+///
+/// Not done yet: `font-display`, whose timing only shows while fonts load, the descriptors that adjust
+/// metrics, and `font-synthesis`.
+namespace nt.text
+
+@derive(Copy, Eq, Show)
+pub struct CharRange { pub from: u32, pub to: u32 }
+
+/// The weights, widths or slants that a face serves.
+@derive(Copy, Eq, Show)
+pub struct FaceRange {
+    pub from: f32
+    pub to: f32
+    /// `auto`: the axis of the font decides.
+    pub auto: bool = false
+}
+
+@derive(Eq, Show)
+pub enum FaceSource {
+    /// Absolute.
+    Url { url: str }
+    Local { name: str }
+}
+
+/// One `@font-face` rule.
+@derive(Eq, Show)
+pub struct FaceRule {
+    pub family: str
+    /// Tried in order until one works. Those in formats that Chromium doesn't know are left out.
+    pub sources: Vec<FaceSource>
+    pub weight: FaceRange
+    /// In percent.
+    pub stretch: FaceRange
+    /// In degrees.
+    pub slope: FaceRange
+    /// Empty means every character.
+    pub ranges: Vec<CharRange>
+}
+
+/// A file that text on the page needs.
+pub struct FaceRequest { pub face: u32, pub url: str }
+
+@derive(Copy, Eq, Show)
+pub enum FaceState {
+    /// Nothing has needed it.
+    Unused
+    Loading
+    Loaded
+    /// None of its sources works.
+    Failed
+}
+
+struct Face {
+    rule: FaceRule
+    /// Names the face in requests, also when the rules around it change.
+    id: u32
+    state: FaceState
+    /// The source to try next, or the one in use.
+    source: u64
+    font: nt.base.FontId
+    /// The ways that the page uses it.
+    styled: Vec<Styled>
+}
+
+@derive(Copy)
+struct Styled { how: Instance, font: nt.base.FontId }
+
+/// More rules than this are ignored.
+priv const MAX_FACES: u64 = 4096
+/// More animation steps of a variable font than this start over.
+priv const MAX_STYLED: u64 = 64
+
+fn Face.covers(f: Face, c: u32) -> bool {
+    if f.rule.ranges.is_empty() { return true }
+    for r in f.rule.ranges { if c >= r.from && c <= r.to { return true } }
+    false
+}
+
+/// Replaces the page's `@font-face` rules. They come in the order of the cascade. Rules that were
+/// there before keep what they have loaded. Everything must be laid out again.
+pub fn Text.set_faces(mut t: Text, move rules: Vec<FaceRule>) {
+    let old = std.mem.take(mut t.faces)
+    let used = Vec.filled(old.len(), false)
+    let next: u64 = 0
+    for rule in move rules {
+        if t.faces.len() >= MAX_FACES { break }
+        // Rules mostly keep their order, so look on from the last one that was found.
+        let found: Option<u64> = .None
+        for k in 0..old.len() {
+            let i = (next + k) % old.len()
+            if !used[i] && old[i].rule == rule {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(i) {
+            used[i] = true
+            next = i + 1
+            let empty = Face { rule: FaceRule.new("", []), id: 0, state: .Failed, source: 0, font: nt.base.FontId { raw: 0 }, styled: [] }
+            t.faces.push(std.mem.replace(mut old[i], move empty))
+        } else {
+            t.faces.push(Face { rule: move rule, id: t.next_face, state: .Unused, source: 0, font: nt.base.FontId { raw: 0 }, styled: [] })
+            t.next_face += 1
+        }
+    }
+    t.forget_fonts()
+}
+
+/// A rule with every other descriptor at its initial value.
+pub fn FaceRule.new(family: view str, move sources: Vec<FaceSource>) -> FaceRule {
+    FaceRule {
+        family: family.to_owned(), sources, weight: FaceRange { from: 400.0, to: 400.0 }, stretch: FaceRange { from: 100.0, to: 100.0 }
+        slope: FaceRange { from: 0.0, to: 0.0 }, ranges: []
+    }
+}
+
+/// Font sets look their fonts up again. Their ids stay valid.
+priv fn Text.forget_fonts(mut t: Text) {
+    for i in 0..t.sets.len() {
+        t.sets[i].fonts.clear()
+        t.sets[i].next_family = 0
+        t.sets[i].primary = .None
+    }
+    t.words.clear()
+}
+
+/// The files that text laid out since the last call needs.
+pub fn Text.take_face_requests(mut t: Text) -> Vec<FaceRequest> {
+    let out: Vec<FaceRequest> = []
+    for i in std.mem.take(mut t.wanted) {
+        for f in t.faces {
+            if f.id == i && f.source < f.rule.sources.len() && f.rule.sources[f.source] is .Url { url } { out.push(FaceRequest { face: f.id, url: url.clone() }) }
+        }
+    }
+    out
+}
+
+/// Takes the file of a request. Answers whether the page must be laid out again. When the file is no
+/// usable font, the next source is tried, so look for requests again.
+pub fn Text.face_loaded(mut t: Text, face: u32, bytes: [u8]) -> bool needs { Shaper } {
+    let at: Option<u64> = .None
+    for i in 0..t.faces.len() { if t.faces[i].id == face && t.faces[i].state == .Loading { at = .Some(i) } }
+    // The rule may be gone by now.
+    let .Some(i) = at else { return false }
+    let font: Option<nt.base.FontId> = match try unpack_font(bytes) {
+        .Ok(.Some(plain)) => Shaper.add_font(plain)
+        .Ok(.None) => Shaper.add_font(bytes)
+        .Err(_) => .None
+    }
+    if font is .Some(x) {
+        t.faces[i].font = x
+        t.faces[i].state = .Loaded
+        t.forget_fonts()
+        return true
+    }
+    t.faces[i].source += 1
+    t.faces[i].state = .Unused
+    t.request_face(i)
+    if t.faces[i].state != .Loaded { return false }
+    t.forget_fonts()
+    true
+}
+
+/// The file of a request could not be loaded. Answers as [[Text.face_loaded]] does.
+pub fn Text.face_failed(mut t: Text, face: u32) -> bool needs { Shaper } { t.face_loaded(face, []) }
+
+/// For `document.fonts`: the rules in order.
+pub fn Text.face_count(t: Text) -> u64 { t.faces.len() }
+pub fn Text.face_rule(t: Text, i: u64) -> view FaceRule { t.faces[i].rule }
+pub fn Text.face_state(t: Text, i: u64) -> FaceState { t.faces[i].state }
+
+/// Asks for the file of a face that text needs.
+fn Text.request_face(mut t: Text, i: u64) needs { Shaper } {
+    t.try_local(i)
+    if t.faces[i].state != .Unused { return }
+    t.faces[i].state = .Loading
+    t.wanted.push(t.faces[i].id)
+}
+
+/// Adds the faces that serve `family` to a font set, the last rule first. Answers whether there are
+/// any (`CSSSegmentedFontFace::GetFontData`).
+fn Text.add_faces(mut t: Text, set: u64, family: view str) -> bool needs { Shaper } {
+    let style = t.sets[set].style
+    let want = Wanted {
+        weight: style.weight.to_f32(), stretch: style.stretch * 100.0
+        slope: if style.slant == .Upright { 0.0 } else { ITALIC }
+    }
+    let best: Option<u64> = .None
+    let bounds = Bounds { weight: EMPTY, stretch: EMPTY, slope: EMPTY }
+    for f in t.faces {
+        if !std.text.eq_ignore_ascii_case(f.rule.family, family) { continue }
+        bounds.weight = widen(bounds.weight, f.rule.weight)
+        bounds.stretch = widen(bounds.stretch, f.rule.stretch)
+        bounds.slope = widen(bounds.slope, f.rule.slope)
+    }
+    let nearest: [f32; 3] = [0.0; 3]
+    for i in 0..t.faces.len() {
+        if !std.text.eq_ignore_ascii_case(t.faces[i].rule.family, family) { continue }
+        let d = distances(want, t.faces[i].rule, bounds)
+        if best is .None || is_nearer(d, nearest) {
+            best = .Some(i)
+            nearest = d
+        }
+    }
+    let .Some(chosen) = best else { return false }
+    let weight = t.faces[chosen].rule.weight
+    let stretch = t.faces[chosen].rule.stretch
+    let slope = t.faces[chosen].rule.slope
+    let how = Instance {
+        weight: if weight.auto { want.weight } else { want.weight.clamp(weight.from, weight.to) }
+        stretch: if stretch.auto { want.stretch } else { want.stretch.clamp(stretch.from, stretch.to) }
+        slope: if slope.auto { want.slope } else { want.slope.clamp(slope.from, slope.to) }
+        weight_auto: weight.auto, stretch_auto: stretch.auto, slope_auto: slope.auto, italic: style.slant == .Italic
+        embolden: weight.to < BOLD && want.weight >= BOLD, skew: slope.to < ITALIC && want.slope >= ITALIC
+    }
+    let any = false
+    let i = t.faces.len()
+    while i > 0 {
+        i -= 1
+        let r = t.faces[i].rule
+        let same = r.weight == weight && r.stretch == stretch && r.slope == slope && std.text.eq_ignore_ascii_case(r.family, family)
+        if !same { continue }
+        // A local font needs no request, so it is there for the first layout.
+        t.try_local(i)
+        if t.faces[i].state == .Failed { continue }
+        any = true
+        let loaded = t.faces[i].state == .Loaded
+        let font = if loaded { t.styled_face(i, how) } else { nt.base.FontId { raw: 0 } }
+        t.sets[set].fonts.push(Candidate { font, generic: false, face: i.to_u32(), loaded })
+    }
+    any
+}
+
+/// Goes to the next source that is a URL, or stops at a local one that is installed.
+priv fn Text.try_local(mut t: Text, i: u64) needs { Shaper } {
+    if t.faces[i].state != .Unused { return }
+    while t.faces[i].source < t.faces[i].rule.sources.len() {
+        let source = t.faces[i].rule.sources[t.faces[i].source].clone()
+        let .Local { name } = source else { return }
+        if Shaper.match_local(name) is .Some(font) {
+            t.faces[i].font = font
+            t.faces[i].state = .Loaded
+            return
+        }
+        t.faces[i].source += 1
+    }
+    t.faces[i].state = .Failed
+}
+
+priv fn Text.styled_face(mut t: Text, i: u64, how: Instance) -> nt.base.FontId needs { Shaper } {
+    for s in t.faces[i].styled { if s.how == how { return s.font } }
+    let font = Shaper.vary_font(t.faces[i].font, how)
+    if t.faces[i].styled.len() >= MAX_STYLED { t.faces[i].styled.clear() }
+    t.faces[i].styled.push(Styled { how, font })
+    font
+}
+
+// `font_selection_types.h`
+priv const ITALIC: f32 = 14.0
+priv const BOLD: f32 = 600.0
+
+@derive(Copy)
+priv struct Wanted { weight: f32, stretch: f32, slope: f32 }
+/// What all faces of a family cover together.
+@derive(Copy)
+priv struct Bounds { weight: FaceRange, stretch: FaceRange, slope: FaceRange }
+priv const EMPTY: FaceRange = FaceRange { from: 1.0e9, to: -1.0e9 }
+
+priv fn widen(a: FaceRange, b: FaceRange) -> FaceRange { FaceRange { from: a.from.min(b.from), to: a.to.max(b.to) } }
+
+/// `IsBetterMatchForRequest`: width counts first, then slant, then weight.
+priv fn is_nearer(a: [f32; 3], b: [f32; 3]) -> bool {
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+priv fn distances(want: Wanted, r: FaceRule, all: Bounds) -> [f32; 3] {
+    [stretch_distance(want.stretch, r.stretch, all.stretch), slope_distance(want.slope, r.slope, all.slope), weight_distance(want.weight, r.weight, all.weight)]
+}
+
+/// How far a face is when it lies on the side that is searched last: farther than all on the other.
+priv fn above(want: f32, r: FaceRange, all: FaceRange) -> f32 { r.from - want.min(all.from) }
+priv fn below(want: f32, r: FaceRange, all: FaceRange) -> f32 { want.max(all.to) - r.to }
+
+priv fn stretch_distance(want: f32, r: FaceRange, all: FaceRange) -> f32 {
+    if want >= r.from && want <= r.to { return 0.0 }
+    if want > 100.0 { return if r.from > want { r.from - want } else { below(want, r, all) } }
+    if r.to < want { want - r.to } else { above(want, r, all) }
+}
+
+/// `want` is 0 or [[ITALIC]], as styles know no other angles yet.
+priv fn slope_distance(want: f32, r: FaceRange, all: FaceRange) -> f32 {
+    if want >= r.from && want <= r.to { return 0.0 }
+    if want >= ITALIC { return if r.from > want { r.from - want } else { below(want, r, all) } }
+    if r.to >= 0.0 && r.to < want { return want - r.to }
+    if r.from > want { r.from } else { below(want, r, all) }
+}
+
+priv fn weight_distance(want: f32, r: FaceRange, all: FaceRange) -> f32 {
+    if want >= r.from && want <= r.to { return 0.0 }
+    if want >= 400.0 && want <= 500.0 {
+        if r.from > want && r.from <= 500.0 { return r.from - want }
+        return if r.to < want { 500.0 - r.to } else { above(want, r, all) }
+    }
+    if want < 400.0 { return if r.to < want { want - r.to } else { above(want, r, all) } }
+    if r.from > want { r.from - want } else { below(want, r, all) }
+}
