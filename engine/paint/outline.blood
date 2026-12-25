@@ -1,0 +1,540 @@
+/// Outlines and focus rings, after Blink's outline_painter.cc, and AddOutlineRects in
+/// physical_box_fragment.cc.
+///
+/// The pieces of an inline box that is broken over lines share one outline, around their union. A
+/// focus ring also goes around what sticks out of its box.
+namespace nt.paint
+
+priv fn paint_own_outline(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64
+) {
+    let id = tree.fragments[i].style
+    if i == 0 || tree.fragments[i].kind == .Line || styles.paint_of(id).outline.width.raw == 0 || styles.text_of(id).visibility != .Visible { return }
+    let o = styles.paint_of(id).outline
+    let at = rect_at(p.places[i], tree.fragments[i].rect)
+    let whole = tree.fragments[i].kind != .Inline || tree.fragments[i].edges == nt.layout.ALL_EDGES
+    // The first piece paints for all.
+    if !whole && !is_first_piece(styles, tree, i) { return }
+    switch_clip(mut l, mut open, p, p.places[i].clip)
+    let color = color_of(styles, id, o.color)
+    let offset = outline_offset(o.offset)
+    if o.auto {
+        paint_focus_ring(mut l, border_box(styles, id, at, nt.layout.ALL_EDGES), ring_rects(doc, styles, tree, p, i, whole), offset, color)
+        return
+    }
+    let box = border_box(styles, id, at, nt.layout.ALL_EDGES).outer
+    let edge = Edge { width: o.width.round(), color, style: o.style, present: true }
+    if !whole {
+        let rects: Vec<nt.base.PxRect> = []
+        for k in pieces(tree, i) { rects.push(rect_at(p.places[k.to_u64()], tree.fragments[k.to_u64()].rect).pixel_snapped()) }
+        if !holds_all(rects) {
+            paint_joined_outline(mut l, box, rects, offset, edge, tree.fragments[i].node, mut ledger)
+            return
+        }
+    }
+    let by = clamped_offset(at.pixel_snapped(), offset)
+    paint_outline(mut l, box, by.0, by.1, edge)
+}
+
+/// ConvertOutlineOffset: whole px, but never 0 for a length that isn't.
+priv fn outline_offset(v: nt.base.Lu) -> i32 {
+    let px = v.raw / nt.base.LU_ONE
+    if px != 0 || v.raw == 0 { px } else if v.raw > 0 { 1 } else { -1 }
+}
+
+/// AdjustedOutlineOffset: a negative offset can't turn the outline inside out. Across, then down.
+priv fn clamped_offset(r: nt.base.PxRect, offset: i32) -> (i32, i32) { (maxi(offset, -(r.w / 2)), maxi(offset, -(r.h / 2))) }
+
+/// Whether the first rectangle covers the others.
+priv fn holds_all(rects: Vec<nt.base.PxRect>) -> bool {
+    for r in rects {
+        if !holds(rects[0], r) { return false }
+    }
+    true
+}
+
+priv fn holds(a: nt.base.PxRect, b: nt.base.PxRect) -> bool {
+    b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h
+}
+
+// Which rectangles to go around
+
+/// An inline box has its starting edge on its first piece only.
+priv fn is_first_piece(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> bool {
+    let start: u8 = if styles.text_of(tree.fragments[i].style).rtl { 2 } else { 8 }
+    tree.fragments[i].edges & start != 0
+}
+
+/// The pieces of the inline box that starts with fragment `i`, on this line and those that follow.
+priv fn pieces(tree: nt.layout.Tree, i: u64) -> Vec<u32> {
+    let out: Vec<u32> = [i.to_u32()]
+    let line = i
+    while line != 0 && tree.fragments[line].kind != .Line { line = tree.fragments[line].parent.raw.to_u64() }
+    if line == 0 { return out }
+    let block = tree.fragments[line].parent.raw.to_u64()
+    let end = tree.fragments[block].first_child.to_u64() + tree.fragments[block].child_count.to_u64()
+    let node = tree.fragments[i].node
+    let pseudo = tree.fragments[i].pseudo
+    let sides = tree.fragments[i].edges
+    let todo: Vec<u32> = []
+    for k in line..end {
+        // Both ends are found.
+        if sides & 10 == 10 { return out }
+        if tree.fragments[k].kind != .Line { continue }
+        todo.push(k.to_u32())
+        while todo.len() > 0 {
+            let at = (todo.pop() ?? 0).to_u64()
+            let kind = tree.fragments[at].kind
+            if kind != .Line && kind != .Inline { continue }
+            if kind == .Inline && at != i && tree.fragments[at].node == node && tree.fragments[at].pseudo == pseudo {
+                out.push(at.to_u32())
+                sides |= tree.fragments[at].edges
+                continue
+            }
+            push_children(mut todo, tree, at)
+        }
+    }
+    out
+}
+
+/// So that the first child is taken first.
+priv fn push_children(mut todo: Vec<u32>, tree: nt.layout.Tree, i: u64) {
+    let first = tree.fragments[i].first_child
+    let n = tree.fragments[i].child_count
+    for back in 0..n { todo.push(first + n - 1 - back) }
+}
+
+/// A fragment to look at, how its surroundings map to those of the ring, and whether it is in a
+/// link, whose ring also goes around what is positioned in it.
+@derive(Eq, Show)
+priv struct Around { fragment: u32, by: Matrix, link: bool }
+
+priv fn is_link(doc: nt.dom.Doc, tree: nt.layout.Tree, i: u64) -> bool {
+    let node = tree.fragments[i].node
+    !node.is_none() && doc.is_html(node, nt.base.names.A)
+}
+
+/// The boxes of fragment `i`, first, and those of the text and boxes in it, short of what it clips.
+priv fn ring_rects(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, whole: bool) -> Vec<nt.base.PxRect> {
+    let out: Vec<nt.base.PxRect> = []
+    let todo: Vec<Around> = []
+    let link = is_link(doc, tree, i)
+    let own: Vec<u32> = if whole { [i.to_u32()] } else { pieces(tree, i) }
+    for k in own { add_ring_rect(mut out, rect_at(p.places[k.to_u64()], tree.fragments[k.to_u64()].rect).pixel_snapped()) }
+    for k in own { look_inside(mut todo, styles, tree, Around { fragment: k, by: Matrix.identity(), link }) }
+    while todo.len() > 0 {
+        let a = todo.pop() ?? Around { fragment: 0, by: Matrix.identity(), link }
+        let k = a.fragment.to_u64()
+        let kind = tree.fragments[k].kind
+        if kind == .Marker { continue }
+        if kind == .Line || kind == .Inline {
+            look_inside(mut todo, styles, tree, a)
+            continue
+        }
+        let at = rect_at(p.places[k], tree.fragments[k].rect)
+        if kind == .Text {
+            add_ring_rect(mut out, mapped(a.by, at))
+            continue
+        }
+        let position = styles.box_of(tree.fragments[k].style).position
+        if (position == .Absolute || position == .Fixed) && !a.link { continue }
+        let row = p.places[k].layer
+        if row != 0 && p.layers[row.to_u64()].matrix != 0 { a.by = a.by.then(p.matrices[p.layers[row.to_u64()].matrix.to_u64()]) }
+        a.link = a.link || is_link(doc, tree, k)
+        add_ring_rect(mut out, mapped(a.by, at))
+        look_inside(mut todo, styles, tree, a)
+    }
+    out
+}
+
+priv fn look_inside(mut todo: Vec<Around>, styles: nt.style.Styles, tree: nt.layout.Tree, a: Around) {
+    let k = a.fragment.to_u64()
+    if tree.fragments[k].kind == .Box {
+        let box = styles.box_of(tree.fragments[k].style)
+        if box.overflow_x != .Visible || box.overflow_y != .Visible { return }
+    }
+    let first = tree.fragments[k].first_child
+    for c in first..first + tree.fragments[k].child_count { todo.push(Around { fragment: c, by: a.by.clone(), link: a.link }) }
+}
+
+priv fn mapped(by: Matrix, r: nt.base.Rect) -> nt.base.PxRect {
+    if by == Matrix.identity() { return r.pixel_snapped() }
+    let b = by.bounds(RectF { x: r.x.to_f64().to_f32(), y: r.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() })
+    nt.base.Rect {
+        x: nt.base.Lu.from_f64(b.x.to_f64()), y: nt.base.Lu.from_f64(b.y.to_f64())
+        w: nt.base.Lu.from_f64(b.w.to_f64()), h: nt.base.Lu.from_f64(b.h.to_f64())
+    }.pixel_snapped()
+}
+
+priv fn add_ring_rect(mut out: Vec<nt.base.PxRect>, r: nt.base.PxRect) {
+    if r.w > 0 && r.h > 0 { out.push(r) }
+}
+
+// The line around several rectangles
+
+/// Corners of closed lines whose sides are all horizontal or vertical, clockwise around what is
+/// inside.
+priv struct Contours { all: Vec<Vec<PointF>> }
+
+/// Left and right end of the covered part of a band, and its top and bottom.
+@derive(Copy, Eq, Show)
+priv struct Block { left: i32, right: i32, top: i32, bottom: i32 }
+
+/// The blocks of one band.
+@derive(Copy, Eq, Show)
+priv struct Band { start: u64, end: u64 }
+
+/// ComputeRightAnglePath: the edge of the union of the rectangles, each grown by `offset` and `more`.
+/// Lines start and run as SkRegion::getBoundaryPath has them.
+priv fn union_edge(rects: Vec<nt.base.PxRect>, offset: i32, more: i32) -> Contours {
+    let boxes: Vec<Block> = []
+    let ys: Vec<i32> = []
+    for r in rects {
+        let by = clamped_offset(r, offset)
+        let b = Block { left: r.x - by.0 - more, right: r.x + r.w + by.0 + more, top: r.y - by.1 - more, bottom: r.y + r.h + by.1 + more }
+        if b.left >= b.right || b.top >= b.bottom { continue }
+        // Mostly text and boxes that lie within the first box.
+        if boxes.len() > 0 && (is_within(b, boxes[0]) || is_within(b, boxes[boxes.len() - 1])) { continue }
+        boxes.push(b)
+        ys.push(b.top)
+        ys.push(b.bottom)
+    }
+    boxes.sort_unstable_by({ a, b => a.top.cmp(b.top) })
+    ys.sort_unstable()
+    // Bands of rows with the same parts covered, as rows of `blocks`.
+    let blocks: Vec<Block> = []
+    let last = Band { start: 0, end: 0 }
+    let active: Vec<Block> = []
+    let taken: u64 = 0
+    let links: Vec<u32> = []
+    for k in 1..ys.len() {
+        let top = ys[k - 1]
+        let bottom = ys[k]
+        if top == bottom { continue }
+        active.retain({ b => b.bottom > top })
+        while taken < boxes.len() && boxes[taken].top <= top {
+            active.push(boxes[taken])
+            taken += 1
+        }
+        active.sort_unstable_by({ a, b => a.left.cmp(b.left) })
+        let start = blocks.len()
+        for b in active {
+            let n = blocks.len()
+            if n > start && b.left <= blocks[n - 1].right { blocks[n - 1].right = maxi(blocks[n - 1].right, b.right) }
+            else { blocks.push(Block { left: b.left, right: b.right, top, bottom }) }
+        }
+        if same_parts(blocks, last, start) {
+            blocks.truncate(start)
+            for i in last.start..last.end { blocks[i].bottom = bottom }
+            continue
+        }
+        while links.len() < blocks.len() * 2 { links.push(0) }
+        link_bands(mut links, blocks, last, Band { start, end: blocks.len() })
+        last = Band { start, end: blocks.len() }
+    }
+    link_bands(mut links, blocks, last, Band { start: 0, end: 0 })
+    trace(blocks, links)
+}
+
+priv fn is_within(a: Block, b: Block) -> bool { a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom }
+
+priv fn same_parts(blocks: Vec<Block>, last: Band, start: u64) -> bool {
+    if last.end - last.start != blocks.len() - start { return false }
+    for i in 0..last.end - last.start {
+        if blocks[last.start + i].left != blocks[start + i].left || blocks[last.start + i].right != blocks[start + i].right { return false }
+    }
+    true
+}
+
+// Side 2k of a block k is its left, which runs up, and 2k + 1 its right, which runs down.
+priv fn side_x(blocks: Vec<Block>, side: u64) -> i32 { if side % 2 == 0 { blocks[side / 2].left } else { blocks[side / 2].right } }
+priv fn side_from(blocks: Vec<Block>, side: u64) -> i32 { if side % 2 == 0 { blocks[side / 2].bottom } else { blocks[side / 2].top } }
+priv fn side_to(blocks: Vec<Block>, side: u64) -> i32 { if side % 2 == 0 { blocks[side / 2].top } else { blocks[side / 2].bottom } }
+
+/// Links the sides that meet where one band ends and the next begins. From left to right, what one
+/// band covers and the other doesn't lies between the first and second side, the third and fourth,
+/// and so on.
+priv fn link_bands(mut links: Vec<u32>, blocks: Vec<Block>, above: Band, below: Band) {
+    let a = above.start * 2
+    let b = below.start * 2
+    let waiting: Option<(u64, bool)> = .None
+    while a < above.end * 2 || b < below.end * 2 {
+        let has_a = a < above.end * 2
+        let has_b = b < below.end * 2
+        if has_a && has_b && a % 2 == b % 2 && side_x(blocks, a) == side_x(blocks, b) {
+            // One straight side.
+            if a % 2 == 0 { links[b] = a.to_u32() } else { links[a] = b.to_u32() }
+            a += 1
+            b += 1
+            continue
+        }
+        let first = has_a && (!has_b || side_x(blocks, a) <= side_x(blocks, b))
+        let side = if first { a } else { b }
+        // A side of the upper band ends here when it runs down, one of the lower when it runs up.
+        let ends = first == (side % 2 == 1)
+        if waiting is .Some(w) {
+            if w.1 { links[w.0] = side.to_u32() } else { links[side] = w.0.to_u32() }
+            waiting = .None
+        } else { waiting = .Some((side, ends)) }
+        if first { a += 1 } else { b += 1 }
+    }
+}
+
+priv fn trace(blocks: Vec<Block>, links: Vec<u32>) -> Contours {
+    let order: Vec<u32> = []
+    for side in 0..links.len() { order.push(side.to_u32()) }
+    order.sort_unstable_by({ a, b =>
+        let x = side_x(blocks, a.to_u64()).cmp(side_x(blocks, b.to_u64()))
+        if x == .Equal { blocks[a.to_u64() / 2].top.cmp(blocks[b.to_u64() / 2].top) } else { x }
+    })
+    let seen = Vec.filled<bool>(links.len(), false)
+    let out: Vec<Vec<PointF>> = []
+    for start in order {
+        if seen[start.to_u64()] { continue }
+        let corners: Vec<PointF> = []
+        let side = start.to_u64()
+        while !seen[side] {
+            seen[side] = true
+            let next = links[side].to_u64()
+            if side_x(blocks, next) != side_x(blocks, side) {
+                corners.push(corner_px(side_x(blocks, side), side_to(blocks, side)))
+                corners.push(corner_px(side_x(blocks, next), side_from(blocks, next)))
+            }
+            side = next
+        }
+        if corners.len() < 4 { continue }
+        // The first line is the one that the walk began on, so its start goes first.
+        let line: Vec<PointF> = [corners[corners.len() - 1]]
+        for k in 0..corners.len() - 1 { line.push(corners[k]) }
+        out.push(move line)
+    }
+    Contours { all: move out }
+}
+
+priv fn corner_px(x: i32, y: i32) -> PointF { PointF { x: x.to_f32(), y: y.to_f32() } }
+
+/// Unit vector from one corner to the next.
+priv fn heading(a: PointF, b: PointF) -> PointF {
+    PointF { x: if b.x > a.x { 1.0 } else if b.x < a.x { -1.0 } else { 0.0 }, y: if b.y > a.y { 1.0 } else if b.y < a.y { -1.0 } else { 0.0 } }
+}
+
+/// ShrinkRightAnglePath: every side moves inwards, which is to the right of where it runs.
+priv fn Contours.shrunk(c: Contours, by: i32) -> Contours {
+    let out: Vec<Vec<PointF>> = []
+    let d = by.to_f32()
+    for line in c.all {
+        let n = line.len()
+        let moved: Vec<PointF> = []
+        for i in 0..n {
+            let from = heading(line[(i + n - 1) % n], line[i])
+            let to = heading(line[i], line[(i + 1) % n])
+            moved.push(PointF { x: line[i].x - (from.y + to.y) * d, y: line[i].y + (from.x + to.x) * d })
+        }
+        out.push(move moved)
+    }
+    Contours { all: move out }
+}
+
+priv fn Contours.bounds(c: Contours) -> RectF {
+    let out: Option<RectF> = .None
+    for line in c.all {
+        for p in line {
+            let r = RectF { x: p.x, y: p.y, w: 0.0, h: 0.0 }
+            out = .Some(if out is .Some(o) { o.union(r) } else { r })
+        }
+    }
+    out ?? RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// GetRadiiCorner: which corner of a box a turn looks like. A turn to the left is the inside of one.
+priv fn turn_radius(from: PointF, to: PointF, convex: [PointF; 4], concave: [PointF; 4]) -> PointF {
+    if from.y < 0.0 { return if to.x > 0.0 { convex[0] } else { concave[1] } }
+    if from.y > 0.0 { return if to.x > 0.0 { concave[3] } else { convex[2] } }
+    if from.x > 0.0 { return if to.y > 0.0 { convex[1] } else { concave[2] } }
+    if to.y > 0.0 { concave[0] } else { convex[3] }
+}
+
+/// The lines as a path, with round corners if radii are given, and its length.
+priv fn path_around(c: Contours, radii: Option<([PointF; 4], [PointF; 4])>, mut length: f32) -> Path {
+    let out = Path.new()
+    length = 0.0
+    for line in c.all {
+        let n = line.len()
+        // Each side's start and end, short of the curves.
+        let ends: Vec<(PointF, PointF)> = []
+        for i in 0..n {
+            let a = line[i]
+            let b = line[(i + 1) % n]
+            let r1 = PointF { x: 0.0, y: 0.0 }
+            let r2 = r1
+            let along = heading(a, b)
+            if radii is .Some(r) {
+                r1 = turn_radius(heading(line[(i + n - 1) % n], a), along, r.0, r.1)
+                r2 = turn_radius(along, heading(b, line[(i + 2) % n]), r.0, r.1)
+            }
+            let long = absf(b.x - a.x) + absf(b.y - a.y)
+            let d1 = if along.x == 0.0 { r1.y } else { r1.x }
+            let d2 = if along.x == 0.0 { r2.y } else { r2.x }
+            if d1 + d2 > long {
+                let k = long / (d1 + d2)
+                d1 = (d1 * k).floor()
+                d2 = (d2 * k).floor()
+            }
+            length += long - d1 - d2
+            ends.push((PointF { x: a.x + along.x * d1, y: a.y + along.y * d1 }, PointF { x: b.x - along.x * d2, y: b.y - along.y * d2 }))
+        }
+        out.move_to(ends[n - 1].1)
+        for i in 0..n {
+            let from = ends[(i + n - 1) % n].1
+            let to = ends[i].0
+            let at = line[i]
+            if from != at && to != at {
+                out.arc_to(at, to)
+                length += quarter_length(absf(to.x - from.x), absf(to.y - from.y))
+            } else {
+                if from != at { out.line_to(at) }
+                if to != at { out.line_to(to) }
+            }
+            if ends[i].1 != to { out.line_to(ends[i].1) }
+        }
+        out.close()
+    }
+    out
+}
+
+/// SkCornerPathEffect, which rounds corners with parabolas that take at most half of each side.
+priv fn Contours.rounded(c: Contours, radius: f32) -> Path {
+    let out = Path.new()
+    for line in c.all {
+        let n = line.len()
+        for i in 0..n + 1 {
+            let a = line[i % n]
+            let b = line[(i + 1) % n]
+            let long = absf(b.x - a.x) + absf(b.y - a.y)
+            let cut = if long <= radius * 2.0 { long / 2.0 } else { radius }
+            let along = heading(a, b)
+            let start = PointF { x: a.x + along.x * cut, y: a.y + along.y * cut }
+            if i == 0 { out.move_to(start) } else { out.quad_to(a, start) }
+            if i < n && long > radius * 2.0 { out.line_to(PointF { x: b.x - along.x * cut, y: b.y - along.y * cut }) }
+        }
+    }
+    out
+}
+
+// Drawing
+
+/// Radii of the box's corners, further out.
+priv fn radii_at(box: RRect, by: i32) -> [PointF; 4] { box.outset(inset_by(-by, -by, -by, -by)).radii }
+
+/// ComplexOutlinePainter.
+priv fn paint_joined_outline(
+    mut l: List, box: RRect, rects: Vec<nt.base.PxRect>, offset: i32, edge: Edge, node: nt.base.NodeId, mut ledger: nt.base.Ledger
+) {
+    if !edge.should_render() { return }
+    let w = edge.width
+    let style = effective(edge.style, w)
+    let outer = union_edge(rects, offset, w)
+    if outer.all.len() == 0 { return }
+    let bounds = outer.bounds()
+    let color = edge.color
+    // The straight pieces of a broken line overlap at the corners.
+    let grouped = alpha(color) != 255 && is_broken(style)
+    if grouped {
+        l.layer(alpha(color).to_f32() / 255.0, BLEND_NORMAL, bounds)
+        color = nt.base.Color { rgba: color.rgba | 255 }
+    }
+    let round = box.is_rounded()
+    let far = radii_at(box, offset + w)
+    let near = radii_at(box, offset)
+    let length: f32 = 0.0
+    l.save()
+    l.clip_path(path_around(outer, if round { .Some((far, near)) } else { .None }, mut length), CLIP_ANTIALIAS)
+    l.clip_path(path_around(outer.shrunk(w), if round { .Some((near, far)) } else { .None }, mut length), CLIP_ANTIALIAS | CLIP_OUT)
+    match style {
+        .Double => {
+            let third = (w.to_f32() / 3.0).round().to_i32()
+            let a = radii_at(box, offset + third)
+            let b = radii_at(box, offset + w - third)
+            l.fill_path(path_around(outer.shrunk(w - third), if round { .Some((a, b)) } else { .None }, mut length), color)
+            l.clip_path(path_around(outer.shrunk(third), if round { .Some((b, a)) } else { .None }, mut length), CLIP_ANTIALIAS | CLIP_OUT)
+            l.fill_rect(bounds, color)
+        }
+        .Dotted | .Dashed => {
+            // Wide enough to reach both edges from a middle that is on whole px.
+            let thick = if w % 2 != 0 && (style == .Dashed || w <= 3) { w + 2 } else { w }
+            let half = (w + 1) / 2
+            let middle = outer.shrunk(w - half)
+            if round {
+                let r = radii_at(box, offset + half)
+                let path = path_around(middle, .Some((r, r)), mut length)
+                l.stroke_path(path, Stroke { width: thick.to_f32(), ..dashes(length.floor(), w.to_f32(), style == .Dashed, true) }, color)
+            } else {
+                for line in middle.all {
+                    for i in 0..line.len() { straight_side(mut l, line[i], line[(i + 1) % line.len()], half, thick, style == .Dashed, color) }
+                }
+            }
+        }
+        _ => {
+            if style != .Solid { ledger.note(.Paint, .Visual, "paint.outline-over-lines", node) }
+            l.fill_rect(bounds, color)
+        }
+    }
+    l.restore()
+    if grouped { l.restore() }
+}
+
+/// PaintStraightEdge.
+priv fn straight_side(mut l: List, a: PointF, b: PointF, longer: i32, width: i32, dashed: bool, color: nt.base.Color) {
+    let x1 = minf(a.x, b.x).to_i32()
+    let y1 = minf(a.y, b.y).to_i32()
+    let x2 = maxf(a.x, b.x).to_i32()
+    let y2 = maxf(a.y, b.y).to_i32()
+    if x1 == x2 { styled_line(mut l, x1, y1 - longer, x2, y2 + longer, width, dashed, color) }
+    else { styled_line(mut l, x1 - longer, y1, x2 + longer, y2, width, dashed, color) }
+}
+
+priv const RING_RADIUS: f32 = 3.0
+/// Both rings are drawn this wide. The inner one covers half of the outer one.
+priv const RING_WIDTH: f32 = 2.0
+
+/// PaintFocusRing: a white line around one in the outline's color, whatever the outline's width.
+/// The white one would be dark in a dark color scheme, which style doesn't have yet.
+priv fn paint_focus_ring(mut l: List, box: BorderBox, rects: Vec<nt.base.PxRect>, offset: i32, color: nt.base.Color) {
+    if rects.len() == 0 { return }
+    // The ring goes over one px of the border.
+    let thinnest = std.i32.MAX
+    for e in box.edges {
+        if e.width < thinnest { thinnest = e.width }
+    }
+    let at = offset - (if thinnest > 0 { 1 } else { 0 })
+    let inner: [PointF; 4] = [PointF { x: RING_RADIUS, y: RING_RADIUS }; 4]
+    if box.outer.is_rounded() {
+        let own = radii_at(box.outer, at)
+        for i in 0..4 { inner[i] = PointF { x: maxf(own[i].x, RING_RADIUS), y: maxf(own[i].y, RING_RADIUS) } }
+    }
+    let outer = inner
+    for i in 0..4 {
+        let more = maxf(0.0, minf(minf(inner[i].x, inner[i].y) - RING_RADIUS, 1.0))
+        outer[i] = PointF { x: inner[i].x + more, y: inner[i].y + more }
+    }
+    paint_ring(mut l, rects, at + 1, outer, nt.base.WHITE)
+    paint_ring(mut l, rects, at, inner, color)
+}
+
+/// PaintSingleFocusRing.
+priv fn paint_ring(mut l: List, rects: Vec<nt.base.PxRect>, offset: i32, radii: [PointF; 4], color: nt.base.Color) {
+    let around = union_edge(rects, offset, 0)
+    if around.all.len() == 0 { return }
+    if around.all.len() == 1 && around.all[0].len() == 4 {
+        l.stroke_rrect(RRect { rect: around.bounds(), radii }.constrain(), RING_WIDTH, color)
+        return
+    }
+    let r = radii[0]
+    if r.x == r.y && radii[1] == r && radii[2] == r && radii[3] == r {
+        l.stroke_path(around.rounded(r.x), Stroke.solid(RING_WIDTH), color)
+        return
+    }
+    let length: f32 = 0.0
+    l.stroke_path(path_around(around, .Some((radii, radii)), mut length), Stroke.solid(RING_WIDTH), color)
+}
