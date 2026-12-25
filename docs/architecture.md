@@ -300,8 +300,9 @@ flowchart LR
 - The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
 - A bitmap gets a new image id each time it changes. A display list that shows it then differs by
   itself, and the strips that video compares by hash are drawn again.
-- Bitmaps are B G R A while pages are R G B A. Skia rounds differently in its native order, and
-  Chromium's canvases go through the other path. That order made the harness's canvas page exact.
+- Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
+  older drawing code takes only that order and rounds otherwise than its raster pipeline, and
+  Chromium's canvases go through the older code.
 - `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
   while a display list is replayed.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
