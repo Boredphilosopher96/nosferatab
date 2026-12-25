@@ -134,7 +134,9 @@ one context share its isolate. The measured parts are in [performance](performan
 **V8 and the system's fonts start late.** A worker starts V8 when a page has script or an agent
 evaluates some, and builds each interface when a script first names it. A static page never pays for
 it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
-loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms. The broker keeps one spare worker with V8 warm, so a new context does not wait.
+loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
+
+Until four workers run, the broker keeps one spare with V8 warm, so a new context does not wait.
 
 Milestone 1 runs everything in one process. That works because commands are plain data
 (`agent/proto/commands.blood`) from the first day, so moving a page to another process changes who
