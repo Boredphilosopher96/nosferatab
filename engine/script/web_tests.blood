@@ -1,0 +1,158 @@
+namespace nt.script
+
+/// A page at `url` whose members tests call by name.
+priv fn page_at(fake: u64, url: str) -> Rig needs { Js } {
+    let r = open_rig(fake, "")
+    let _ = r.host.page.with() { mut p =>
+        p.url = nt.net.Url.parse(url, .None).unwrap_or(nt.net.Url.blank())
+        p.base_url = p.url.clone()
+    }
+    r
+}
+
+priv fn set_cookie(r: Rig, text: str) needs { Js, nt.text.Shaper } { let _ = r.set(r.document(), "cookie", .Text(text.clone())) }
+
+test "storage keeps text for each origin" {
+    let fake = open_dom()
+    provide { Js.Dom(fake), nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        let r = page_at(fake, "https://a.test/x")
+        let s = r.get(r.window(), "localStorage")
+        assert r.call(s, "getItem", [text_val("a")]) == .Null
+        let _ = r.call(s, "setItem", [text_val("a"), text_val("1")])
+        let _ = r.send(s, "", .NamedSet, [text_val("b"), text_val("2")])
+        assert r.call(s, "getItem", [text_val("a")]) == text_val("1") && r.send(s, "", .Named, [text_val("b")]) == text_val("2")
+        assert r.send(s, "", .Named, [text_val("c")]) == .Missing && r.get(s, "length") == .Number(2.0)
+        assert r.call(s, "key", [.Number(1.0)]) == text_val("b") && r.call(s, "key", [.Number(2.0)]) == .Null
+        assert r.send(s, "", .NamedKeys, []) == .Array([text_val("a"), text_val("b")])
+        assert r.get(r.get(r.window(), "sessionStorage"), "length") == .Number(0.0)
+        // Another origin sees nothing of it.
+        let _ = r.host.page.with({ mut p => p.url = nt.net.Url.parse("https://b.test/", .None).unwrap_or(nt.net.Url.blank()) })
+        assert r.get(r.get(r.window(), "localStorage"), "length") == .Number(0.0)
+        let _ = r.call(s, "removeItem", [text_val("a")])
+        assert r.get(s, "length") == .Number(1.0)
+        let _ = r.call(s, "clear", [])
+        assert r.get(s, "length") == .Number(0.0)
+        r.close()
+    }
+}
+
+test "storage has a limit" {
+    let s = Stores.new(std.crypto.SipKey.from_bytes([5; 16]))
+    let a = s.areas[s.area("https://a.test", false).to_u64()]
+    let big = "x".repeat(3 * 1024 * 1024)
+    assert a.set("k", big) && !a.set("m", big)
+    // Replacing counts only the difference.
+    assert a.set("k", big) && a.set("m", "y")
+    a.remove("k")
+    assert a.set("m", big)
+}
+
+test "scripts read and write cookies" {
+    let fake = open_dom()
+    provide { Js.Dom(fake), nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        let r = page_at(fake, "https://a.test/x/y")
+        set_cookie(r, "a=1")
+        set_cookie(r, "b=2; path=/z")
+        set_cookie(r, "c=3; path=/; max-age=60")
+        assert r.get(r.document(), "cookie") == text_val("a=1; c=3")
+        set_cookie(r, "a=; max-age=0")
+        assert r.get(r.document(), "cookie") == text_val("c=3")
+        r.close()
+    }
+}
+
+test "location names the parts of the URL" {
+    let fake = open_dom()
+    provide { Js.Dom(fake), nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        let r = page_at(fake, "https://a.test:8080/x/y?q=1#top")
+        let l = r.get(r.window(), "location")
+        for (name, wanted) in [
+            ("href", "https://a.test:8080/x/y?q=1#top"), ("protocol", "https:"), ("host", "a.test:8080"), ("hostname", "a.test")
+            ("port", "8080"), ("pathname", "/x/y"), ("search", "?q=1"), ("hash", "#top"), ("origin", "https://a.test:8080")
+        ] { assert r.get(l, name) == text_val(wanted) }
+        r.close()
+    }
+}
+
+test "pushState changes the URL and history walks back" {
+    let fake = open_dom()
+    provide { Js.Dom(fake), nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        let r = page_at(fake, "https://a.test/one")
+        let l = r.get(r.window(), "location")
+        let past = r.get(r.window(), "history")
+        assert r.get(past, "length") == .Number(1.0) && r.get(past, "state") == .Null
+        let _ = r.call(past, "pushState", [text_val("s"), text_val(""), text_val("two?x=1")])
+        assert r.get(l, "href") == text_val("https://a.test/two?x=1")
+        assert r.get(past, "length") == .Number(2.0) && r.get(past, "state") == text_val("s")
+        let _ = r.call(past, "replaceState", [text_val("t"), text_val(""), text_val("/three")])
+        assert r.get(l, "pathname") == text_val("/three") && r.get(past, "length") == .Number(2.0)
+        assert is_threw(r.call(past, "pushState", [.Null, text_val(""), text_val("https://b.test/")]), "SecurityError")
+        traverse(r.host, -1)
+        assert r.get(l, "pathname") == text_val("/one") && r.get(past, "state") == .Null
+        // Beyond the end nothing happens.
+        traverse(r.host, 5)
+        assert r.get(l, "pathname") == text_val("/one")
+        // A new entry replaces what lay ahead.
+        let _ = r.call(past, "pushState", [.Null, text_val(""), text_val("/four")])
+        assert r.get(past, "length") == .Number(2.0) && take_navigation(r.host).is_none()
+        r.close()
+    }
+}
+
+test "a new fragment stays in the document and another address leaves it" {
+    let fake = open_dom()
+    provide { Js.Dom(fake), nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        let r = page_at(fake, "https://a.test/one")
+        let l = r.get(r.window(), "location")
+        let part = r.child(r.body(), "p")
+        let _ = r.set(part.clone(), "id", text_val("a b"))
+        let _ = r.set(l.clone(), "hash", text_val("a%20b"))
+        assert r.get(l, "href") == text_val("https://a.test/one#a%20b") && take_navigation(r.host).is_none()
+        assert r.host.page.with({ mut p => p.states.target }) == .Some(node_of(part).node)
+        let _ = r.set(l.clone(), "href", text_val("/two"))
+        let n = take_navigation(r.host).unwrap_or(Navigation { url: "", replaces: true, reloads: true })
+        assert n.url == "https://a.test/two" && !n.replaces && take_navigation(r.host).is_none()
+        // The page stays where it is until someone loads the other one.
+        assert r.get(l, "pathname") == text_val("/one")
+        assert is_threw(r.set(l, "href", text_val("http://a:99999/")), "SyntaxError")
+        r.close()
+    }
+}
+
+test "base64 as btoa and atob do it" {
+    assert to_base64("hi\u{ff}") == .Some("aGn/") && to_base64("\u{100}").is_none()
+    assert from_base64(" aG n/ ") == .Some("hi\u{ff}") && from_base64("aGk=") == .Some("hi") && from_base64("aGk") == .Some("hi")
+    assert from_base64("a").is_none() && from_base64("aGk==").is_none() && from_base64("a*==").is_none()
+}
+
+test "CSS.escape and CSS.supports" {
+    assert css_escaped("0a") == "\\30 a" && css_escaped("-1") == "-\\31 " && css_escaped("-") == "\\-"
+    assert css_escaped("a.b c") == "a\\.b\\ c" && css_escaped("\u{1f}é") == "\\1f é"
+    assert css_supports("display", .Some("flex")) && css_supports("(display: flex)", .None) && css_supports("display: flex", .None)
+    assert !css_supports("display", .Some("flex) or (color: red")) && !css_supports("nonsense", .Some("1"))
+}
+
+test "random bytes don't repeat and a UUID has version 4" {
+    let d = Dice.new(std.crypto.SipKey.from_bytes([5; 16]))
+    let a: [u8; 40] = [0; 40]
+    let b: [u8; 40] = [0; 40]
+    d.fill(mut a)
+    d.fill(mut b)
+    assert a != b && a[39] != 0
+    assert uuid([0xff; 16]) == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+}
+
+test "matchMedia follows the viewport" {
+    let fake = open_dom()
+    provide { Js.Dom(fake), nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        let r = page_at(fake, "https://a.test/")
+        let q = r.call(r.window(), "matchMedia", [text_val("(min-width:900px)")])
+        assert r.get(q, "media") == text_val("(min-width: 900px)") && r.get(q, "matches") == .Bool(false)
+        assert !web_wants_frame(r.host)
+        let _ = r.host.page.with({ mut p => p.options.viewport.size.w = nt.base.Lu.from_px(1000) })
+        assert r.get(q, "matches") == .Bool(true) && web_wants_frame(r.host)
+        before_frame(r.host)
+        assert !web_wants_frame(r.host)
+        r.close()
+    }
+}
