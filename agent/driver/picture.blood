@@ -10,31 +10,34 @@ pub fn Shot.frame(s: Shot) -> nt.capture.Frame {
     nt.capture.Frame { pixels: s.pixels, width: s.width, height: s.height, stride: s.width * 4 }
 }
 
-/// Draws the part of the page inside `area`, in device px.
-pub fn shoot(p: nt.page.Page, area: nt.base.PxRect) -> Shot needs { std.tasks.Tasks, nt.paint.Raster } fails { nt.proto.Failure } {
+/// Draws the part of the page inside `area`, in device px times `scale`.
+pub fn shoot(p: nt.page.Page, area: nt.base.PxRect, scale: f64) -> Shot needs { std.tasks.Tasks, nt.paint.Raster } fails { nt.proto.Failure } {
     if area.w > nt.capture.MAX_SIDE.to_i32() || area.w.to_i64() * area.h.to_i64() > nt.capture.MAX_PIXELS.to_i64() {
         fail failure("too_large", "a picture of ${area.w}x${area.h} device px is too large", "use a smaller viewport or dpr, or one element")
     }
+    let ratio = (p.options.viewport.dpr.to_f64() * scale).to_f32()
     let width = area.w.to_u32()
     let height = area.h.to_u32()
     let pixels: Vec<u8> = Vec.filled<u8>(width.to_u64() * 4 * height.to_u64(), 0)
     let drawn = if area.x == 0 && area.y == 0 {
-        nt.paint.raster_page(p.display, width, height, 1.0, mut pixels, width * 4)
+        nt.paint.raster_page(p.display, width, height, ratio, mut pixels, width * 4)
     } else {
-        nt.paint.Raster.replay(p.display.view_of(), nt.paint.Tile { x: area.x, y: area.y, w: area.w, h: area.h, scale: 1.0 }, mut pixels, width * 4)
+        nt.paint.Raster.replay(p.display.view_of(), nt.paint.Tile { x: area.x, y: area.y, w: area.w, h: area.h, scale: ratio }, mut pixels, width * 4)
     }
     if !drawn { fail failure("internal", "the raster refused the display list", "") }
     Shot { pixels: move pixels, width, height }
 }
 
 pub fn view_area(p: nt.page.Page) -> nt.base.PxRect {
-    let v = p.options.viewport.size
-    nt.base.PxRect { x: 0, y: 0, w: v.w.round(), h: v.h.round() }
+    let v = p.options.viewport
+    let k = v.dpr.to_f64()
+    // Chromium rounds the scaled viewport to whole device px.
+    nt.base.PxRect { x: 0, y: 0, w: px(v.size.w.to_f64() * k), h: px(v.size.h.to_f64() * k) }
 }
 
 pub fn page_area(mut p: nt.page.Page) -> nt.base.PxRect {
     let a = view_area(p)
-    a.h = std.num.max(a.h, p.fragments.fragments[0].scrollable.h.round())
+    a.h = std.num.max(a.h, px(p.fragments.fragments[0].scrollable.h.to_f64() * p.options.viewport.dpr.to_f64()))
     if a.h > MAX_HEIGHT {
         p.ledger.note(.Paint, .Visual, "capture.page-height", nt.dom.ROOT)
         a.h = MAX_HEIGHT
@@ -72,60 +75,130 @@ priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { nt.proto.Fa
     if made is .Err(_) || done is .Err(_) { fail failure("write_failed", "can't write $path", "") }
 }
 
+/// What was drawn, with the ledger as it was then. `note` goes into the file and may be empty.
+priv struct Drawn { shot: Shot, note: Vec<u8>, gaps: Vec<nt.proto.Gap> }
+
 priv fn screenshot(mut b: Browser, i: u64, path: str, full_page: bool, target: Option<nt.proto.Target>, mut blob: Vec<u8>) -> nt.proto.Answer
     needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
-    b.tabs[i].page.update()
-    let area = match target {
-        .Some(t) => element_area(mut b.tabs[i].page, t)?
-        .None => if full_page { page_area(mut b.tabs[i].page) } else { view_area(b.tabs[i].page) }
-    }
-    let shot = shoot(b.tabs[i].page, area)?
-    let note: Vec<u8> = if path.is_empty() || target.is_some() { [] } else { record_of(mut b.tabs[i].page) }
-    let png = b.png(shot, note)?
+    let d = found(b.tabs[i].host.page.with({ mut p => try draw(mut p, full_page, target, !path.is_empty()) }))?
+    let png = b.png(d.shot, d.note)?
     let full = ""
     if path.is_empty() { blob = move png } else {
-        full = file_of(path, b.cwd)
+        full = file_of(path, b.options.cwd)
         save(full, png)?
     }
-    .Image { path: move full, width: shot.width, height: shot.height, gaps: gaps(b.tabs[i].page) }
+    .Image { path: move full, width: d.shot.width, height: d.shot.height, gaps: d.gaps }
 }
+
+/// `keep` is for a picture that may become a baseline.
+priv fn draw(mut p: nt.page.Page, full_page: bool, target: Option<nt.proto.Target>, keep: bool) -> Drawn
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    p.load_fonts()
+    p.update()
+    let area = match target {
+        .Some(t) => element_area(mut p, t)?
+        .None => if full_page { page_area(mut p) } else { view_area(p) }
+    }
+    let note: Vec<u8> = if keep && target.is_none() { record_of(mut p) } else { [] }
+    Drawn { shot: shoot(p, area, 1.0)?, note, gaps: gaps(p) }
+}
+
+/// `clip` is in CSS px of the document, and the viewport when there is none.
+priv fn capture(mut b: Browser, i: u64, clip: Option<nt.proto.Box>, scale: f64, mut blob: Vec<u8>) -> nt.proto.Answer
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    if !(scale > 0.0 && scale <= 8.0) { fail failure("bad_argument", "scale must be above 0 and at most 8, not $scale", "") }
+    let d = found(b.tabs[i].host.page.with({ mut p => try draw_clip(mut p, clip, scale) }))?
+    blob = b.png(d.shot, [])?
+    .Image { path: "", width: d.shot.width, height: d.shot.height, gaps: d.gaps }
+}
+
+priv fn draw_clip(mut p: nt.page.Page, clip: Option<nt.proto.Box>, scale: f64) -> Drawn
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    p.load_fonts()
+    p.update()
+    let whole = view_area(p)
+    let area = match clip {
+        .Some(c) => {
+            let k = p.options.viewport.dpr.to_f64() * scale
+            nt.base.PxRect { x: px(c.x * k), y: px(c.y * k), w: px(c.w * k), h: px(c.h * k) }
+        }
+        .None => nt.base.PxRect { x: 0, y: 0, w: (whole.w.to_f64() * scale).round().to_i32(), h: (whole.h.to_f64() * scale).round().to_i32() }
+    }
+    if area.w <= 0 || area.h <= 0 { fail failure("bad_argument", "the area to draw is empty", "") }
+    Drawn { shot: shoot(p, area, scale)?, note: [], gaps: gaps(p) }
+}
+
+/// The nearest whole px, within what a picture can hold.
+priv fn px(v: f64) -> i32 { std.num.clamp(v.round(), -1_000_000.0, 1_000_000.0).to_i32() }
+
+priv fn metrics(mut p: nt.page.Page) -> nt.proto.Answer needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let dpr = p.options.viewport.dpr.to_f64()
+    let v = view_area(p)
+    let c = page_area(mut p)
+    .Metrics { viewport: in_css_px(v, dpr), content: in_css_px(c, dpr), dpr }
+}
+
+priv fn in_css_px(a: nt.base.PxRect, dpr: f64) -> nt.proto.Box { nt.proto.Box { x: 0.0, y: 0.0, w: a.w.to_f64() / dpr, h: a.h.to_f64() / dpr } }
+
+/// A second picture and what changed since the first.
+priv struct Compared { shot: Shot, comparison: nt.capture.Comparison, regions: Vec<nt.proto.Region>, explained: bool, note: Vec<u8> }
 
 priv fn compare(mut b: Browser, i: u64, baseline: str, path: str) -> nt.proto.Answer
     needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
-    let from = file_of(baseline, b.cwd)
+    let from = file_of(baseline, b.options.cwd)
     let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(from)
     let .Ok(bytes) = move read else { fail failure("not_found", "there is no baseline at $from", "save one with a screenshot to that path") }
     let decoded: Result<nt.capture.Picture, image.Error> = try nt.capture.Picture.from_png(bytes)
     let .Ok(before) = move decoded else { fail failure("bad_argument", "$from is not a PNG file that can be read", "") }
 
-    b.tabs[i].page.update()
-    let area = view_area(b.tabs[i].page)
-    // A baseline of another height was taken of the full page.
-    if before.height != area.h.to_u32() { area = page_area(mut b.tabs[i].page) }
-    let after = shoot(b.tabs[i].page, area)?
-    let found: Result<nt.capture.Comparison, nt.capture.Error> = try nt.capture.compare(before.frame(), after.frame(), .{ max_areas: 20 })
-    let .Ok(c) = move found else { fail failure("internal", "the pictures can't be compared", "") }
-    if !path.is_empty() { save(file_of(path, b.cwd), b.png(after, record_of(mut b.tabs[i].page))?)? }
-    let regions: Vec<nt.proto.Region> = []
-    for a in c.areas {
-        regions.push(nt.proto.Region { x: a.rect.x, y: a.rect.y, w: a.rect.w, h: a.rect.h, pixels: a.pixels, element: holder(b.tabs[i].page, a.rect), changes: [], more: 0 })
-    }
-    let explained = explain_regions(mut b.tabs[i].page, bytes, mut regions)
-    .Compared { explained, width: after.width, height: after.height, same_size: c.same_size, pixels: c.pixels, max_delta: c.max_delta, regions: move regions, dropped: c.areas_dropped }
+    let d = found(b.tabs[i].host.page.with({ mut p => try draw_against(mut p, before, bytes, !path.is_empty()) }))?
+    if !path.is_empty() { save(file_of(path, b.options.cwd), b.png(d.shot, d.note)?)? }
+    let c = d.comparison
+    .Compared { explained: d.explained, width: d.shot.width, height: d.shot.height, same_size: c.same_size, pixels: c.pixels, max_delta: c.max_delta, regions: d.regions, dropped: c.areas_dropped }
 }
 
-/// The innermost element whose box holds all of `r`. Of equal boxes, the one deeper in the tree.
+/// `file` is the PNG that `before` came from.
+priv fn draw_against(mut p: nt.page.Page, before: nt.capture.Picture, file: [u8], keep: bool) -> Compared
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    p.load_fonts()
+    p.update()
+    let area = view_area(p)
+    // A baseline of another height was taken of the full page.
+    if before.height != area.h.to_u32() { area = page_area(mut p) }
+    let after = shoot(p, area, 1.0)?
+    let found: Result<nt.capture.Comparison, nt.capture.Error> = try nt.capture.compare(before.frame(), after.frame(), .{ max_areas: 20 })
+    let .Ok(c) = move found else { fail failure("internal", "the pictures can't be compared", "") }
+    let regions: Vec<nt.proto.Region> = []
+    for a in c.areas {
+        regions.push(nt.proto.Region { x: a.rect.x, y: a.rect.y, w: a.rect.w, h: a.rect.h, pixels: a.pixels, element: holder(p, a.rect), changes: [], more: 0 })
+    }
+    let explained = explain_regions(mut p, file, mut regions)
+    let note: Vec<u8> = if keep { record_of(mut p) } else { [] }
+    Compared { shot: move after, comparison: move c, regions: move regions, explained, note }
+}
+
+/// The innermost element whose box holds all of `r`, which is in device px. Of equal boxes, the one deeper in the tree.
 priv fn holder(p: nt.page.Page, r: nt.base.PxRect) -> Option<nt.proto.ElementInfo> {
     let best = nt.base.NodeId.none()
     let best_size: i64 = std.i64.MAX
+    let dpr = p.options.viewport.dpr.to_f64()
     for i in 0..p.fragments.fragments.len() {
         let f = p.fragments.fragments[i]
         if f.node.is_none() || p.doc.kind(f.node) != .Element { continue }
-        let q = p.document_rect(nt.base.FragmentId { raw: i.to_u32() }).pixel_snapped()
-        let inside = q.x <= r.x && q.y <= r.y && q.x.to_i64() + q.w.to_i64() >= r.x.to_i64() + r.w.to_i64() && q.y.to_i64() + q.h.to_i64() >= r.y.to_i64() + r.h.to_i64()
-        let size = q.w.to_i64() * q.h.to_i64()
+        let box = p.document_rect(nt.base.FragmentId { raw: i.to_u32() })
+        let x0 = px(box.x.to_f64() * dpr)
+        let y0 = px(box.y.to_f64() * dpr)
+        let x1 = px((box.x.to_f64() + box.w.to_f64()) * dpr)
+        let y1 = px((box.y.to_f64() + box.h.to_f64()) * dpr)
+        let inside = x0 <= r.x && y0 <= r.y && x1 >= r.x + r.w && y1 >= r.y + r.h
+        let size = (x1 - x0).to_i64() * (y1 - y0).to_i64()
         if inside && size <= best_size {
             best = f.node
             best_size = size
