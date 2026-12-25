@@ -1,0 +1,352 @@
+/// What to know about a fragment tree before painting it: where each fragment is on the page, what
+/// clips it, which text decorations reach it, and which fragments paint out of tree order.
+///
+/// Blink spreads this over PaintLayer, PaintLayerStackingNode and the paint property trees. One walk
+/// over the fragments finds it all here, so painting itself never searches.
+namespace nt.paint
+
+/// Page position, clip and decorations of a fragment.
+@derive(Copy, Eq, Show)
+priv struct Place {
+    x: nt.base.Lu
+    y: nt.base.Lu
+    /// Row in `Plan.clips` that applies to the fragment's own drawing.
+    clip: u32
+    /// Row that applies to what is below it. Differs when the box clips its overflow.
+    inner: u32
+    /// Row in `Plan.layers` if the fragment starts a layer, or 0. The page itself is row 0.
+    layer: u32
+    /// Row in `Plan.decors` of the innermost decoration, or 0.
+    decor: u32
+    /// Page y of the baseline of the line's own text.
+    baseline: Option<nt.base.Lu>
+    /// What the fragments below hold, up to the next layer. Lets a walk skip whole subtrees.
+    below: u8
+}
+
+priv const FLOATS: u8 = 1
+priv const OUTLINES: u8 = 2
+
+/// A clip and the one it lies in. Row 0 clips nothing.
+@derive(Copy, Eq, Show)
+priv struct Clip { parent: u32, depth: u32, shape: RRect }
+
+/// A fragment that paints in z-order instead of tree order: Blink's self-painting PaintLayer.
+@derive(Copy, Eq, Show)
+priv struct Layer {
+    fragment: u32
+    /// The stacking context whose list it is in.
+    context: u32
+    z: i32
+    /// Whether the layer is itself a stacking context.
+    stacks: bool
+    /// The innermost clip around everything in it. Descendants can escape the clip of the fragment.
+    clip: u32
+}
+
+/// One element's `text-decoration`, and its place in the chain of those around it.
+@derive(Copy, Eq, Show)
+priv struct Decor {
+    outer: u32
+    style: nt.base.StyleId
+    /// Page y of the decorating box, for an inline box. A block decorates each line's root.
+    top: Option<nt.base.Lu>
+}
+
+priv struct Plan {
+    places: Vec<Place>
+    clips: Vec<Clip>
+    layers: Vec<Layer>
+    decors: Vec<Decor>
+    /// Layer rows in paint order: by context, then z-index, then tree order.
+    order: Vec<u32>
+    /// For each layer, where its list starts in `order`. One longer than `layers`.
+    lists: Vec<u32>
+    /// The element that paints its background on the canvas instead of its box, or none.
+    canvas: nt.base.NodeId
+    /// The root element, or none.
+    root: nt.base.NodeId
+}
+
+priv fn style_paints_alone(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    let rare = styles.style(id).rare
+    if rare == 0 { return false }
+    let g = styles.rare_of(id)
+    // ComputedStyle::HasStackingGroupingProperty and the transform properties.
+    for p in [
+        nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE, nt.css.prop.FILTER
+        nt.css.prop.BACKDROP_FILTER, nt.css.prop.CLIP_PATH, nt.css.prop.MASK_IMAGE, nt.css.prop.PERSPECTIVE
+        nt.css.prop.MIX_BLEND_MODE, nt.css.prop.ISOLATION
+    ] {
+        if g.get(p) is .Some(v) && !v.is_kw(nt.css.kw.NONE) && !v.is_kw(nt.css.kw.NORMAL) && !v.is_kw(nt.css.kw.AUTO) { return true }
+    }
+    false
+}
+
+/// Whether a box is laid out like one but painted as a unit, as if it were a layer without z-index.
+priv fn is_atomic(display: nt.style.Display) -> bool {
+    match display {
+        .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => true
+        _ => false
+    }
+}
+
+priv fn is_flex_or_grid(display: nt.style.Display) -> bool {
+    match display {
+        .Flex | .InlineFlex | .Grid | .InlineGrid => true
+        _ => false
+    }
+}
+
+priv fn rect_at(p: Place, r: nt.base.Rect) -> nt.base.Rect { nt.base.Rect { x: p.x, y: p.y, w: r.w, h: r.h } }
+
+/// The nearest clip that contains both.
+priv fn common_clip(clips: Vec<Clip>, a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while x != y {
+        if clips[x.to_u64()].depth >= clips[y.to_u64()].depth { x = clips[x.to_u64()].parent }
+        else { y = clips[y.to_u64()].parent }
+    }
+    x
+}
+
+/// The stacking context that an out-of-flow box belongs to. Its fragment hangs off its containing
+/// block, but its stacking context is found through the document, and can be closer.
+priv fn context_in_document(doc: nt.dom.Doc, tree: nt.layout.Tree, p: Plan, from: nt.base.NodeId, near: u32) -> u32 {
+    let at = from
+    while !at.is_none() {
+        if at.at() < tree.by_node.len() {
+            let f = tree.by_node[at.at()].raw.to_u64()
+            if f != 0 && f < p.places.len() {
+                let row = p.places[f].layer
+                if row != 0 && p.layers[row.to_u64()].stacks { return row }
+            }
+        }
+        at = doc.parent_or_host(at)
+    }
+    near
+}
+
+priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut ledger: nt.base.Ledger) -> Plan {
+    let zero = nt.base.Lu.zero()
+    let nowhere = Place { x: zero, y: zero, clip: 0, inner: 0, layer: 0, decor: 0, baseline: .None, below: 0 }
+    let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let p = Plan {
+        places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
+        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0 }]
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None }], order: [], lists: [], canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+    }
+    let root = nt.base.NodeId.none()
+    if tree.fragments.len() > 1 { root = tree.fragments[tree.fragments[0].first_child.to_u64()].node }
+    let viewport = viewport_scroller(doc, styles, root)
+    // Tree order matters, for z-index ties and because places build on the parent's. The stack holds
+    // a fragment and the stacking context around it; one with the top bit set is on its way out.
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while stack.len() > 0 {
+        let (raw, context) = stack.pop() ?? (0, 0)
+        if raw & LEAVING != 0 {
+            let i = (raw & ~LEAVING).to_u64()
+            let up = tree.fragments[i].parent.raw.to_u64()
+            if i != 0 && p.places[i].layer == 0 { p.places[up].below |= p.places[i].below }
+            continue
+        }
+        let i = raw.to_u64()
+        let within = context
+        if i != 0 { within = p.place(doc, styles, tree, mut ledger, i, context, root, viewport) }
+        let count = tree.fragments[i].child_count
+        if count == 0 && p.places[i].below == 0 { continue }
+        stack.push((raw | LEAVING, 0))
+        let first = tree.fragments[i].first_child
+        for k in 0..count { stack.push((first + count - 1 - k, within)) }
+    }
+    p.root = root
+    p.canvas = canvas_source(doc, styles, root)
+    p.sort_layers()
+    p
+}
+
+/// Finds everything about fragment `i`, whose parent is done. Answers the stacking context for what
+/// is below it.
+priv fn Plan.place(
+    mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut ledger: nt.base.Ledger
+    i: u64, context: u32, root: nt.base.NodeId, viewport: nt.base.NodeId
+) -> u32 {
+    let parent = tree.fragments[i].parent.raw.to_u64()
+    let up = p.places[parent]
+    let rect = tree.fragments[i].rect
+    let kind = tree.fragments[i].kind
+    let node = tree.fragments[i].node
+    let own = node.is_none() == false && tree.fragments[i].pseudo == .None
+    let id = tree.fragments[i].style
+    let here = Place {
+        x: up.x.add(rect.x), y: up.y.add(rect.y), clip: up.inner, inner: up.inner, layer: 0, decor: up.decor
+        baseline: up.baseline, below: 0
+    }
+    if kind == .Line {
+        here.baseline = line_baseline(tree, i, here.y)
+        p.places[i] = here
+        return context
+    }
+    if kind == .Text {
+        p.places[i] = here
+        return context
+    }
+    note_gaps(styles, id, node, mut ledger)
+    let box = styles.box_of(id)
+    let look = styles.paint_of(id)
+    let within = context
+    let positioned = box.position != .Static
+    let has_z = look.z_index is .Some(_) && (positioned || is_flex_or_grid(styles.box_of(tree.fragments[parent].style).display))
+    let stacks = own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
+        || style_paints_alone(styles, id)
+    if positioned || stacks {
+        let row = p.layers.len().to_u32()
+        if box.position == .Absolute || box.position == .Fixed {
+            // A generated box hangs below its own element.
+            within = context_in_document(doc, tree, p, if own { doc.parent_or_host(node) } else { node }, context)
+        }
+        let z = if has_z { look.z_index ?? 0 } else { 0 }
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip })
+        p.widen_clips(within, here.clip)
+        here.layer = row
+        if stacks { within = row }
+    }
+    // StopPropagateTextDecorations.
+    if box.float != .None || box.position == .Absolute || box.position == .Fixed || is_atomic(box.display) { here.decor = 0 }
+    if look.decoration.lines != 0 {
+        let top: Option<nt.base.Lu> = .None
+        if kind == .Inline {
+            let pad = styles.resolve(styles.surround_of(id).padding.top, tree.fragments[parent].rect.w) ?? nt.base.Lu.zero()
+            top = .Some(here.y.add(styles.border_of(id).top.width).add(pad))
+        }
+        p.decors.push(Decor { outer: here.decor, style: id, top })
+        here.decor = (p.decors.len() - 1).to_u32()
+    }
+    let clips = (box.overflow_x != .Visible || box.overflow_y != .Visible) && kind != .Inline && can_clip(box.display)
+    if clips && !(own && node == viewport) {
+        let shape = border_box(styles, id, rect_at(here, rect), tree.fragments[i].edges).inner()
+        // `clip` can apply to one axis alone.
+        if box.overflow_x == .Visible { shape = RRect.sharp(RectF { x: -FAR, w: 2.0 * FAR, ..shape.rect }) }
+        if box.overflow_y == .Visible { shape = RRect.sharp(RectF { y: -FAR, h: 2.0 * FAR, ..shape.rect }) }
+        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
+        here.inner = (p.clips.len() - 1).to_u32()
+    }
+    if box.float != .None { here.below |= FLOATS }
+    if look.outline.width.raw != 0 { here.below |= OUTLINES }
+    p.places[i] = here
+    within
+}
+
+priv const FAR: f32 = 16777216.0
+
+priv fn can_clip(display: nt.style.Display) -> bool {
+    match display {
+        .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup => false
+        .None | .Contents | .Inline => false
+        _ => true
+    }
+}
+
+/// Where the text that sits directly on the line has its baseline.
+priv fn line_baseline(tree: nt.layout.Tree, line: u64, y: nt.base.Lu) -> Option<nt.base.Lu> {
+    let first = tree.fragments[line].first_child.to_u64()
+    for k in first..first + tree.fragments[line].child_count.to_u64() {
+        if tree.fragments[k].kind == .Text {
+            return .Some(y.add(tree.fragments[k].rect.y).add(tree.pieces[tree.fragments[k].text.to_u64()].baseline))
+        }
+    }
+    .None
+}
+
+/// A stacking context is drawn inside the clip that all of it shares.
+priv fn Plan.widen_clips(mut p: Plan, context: u32, clip: u32) {
+    let at = context.to_u64()
+    while true {
+        let shared = common_clip(p.clips, p.layers[at].clip, clip)
+        if shared == p.layers[at].clip { return }
+        p.layers[at].clip = shared
+        at = p.layers[at].context.to_u64()
+    }
+}
+
+/// Lists the layers of every stacking context by z-index, and by tree order where that is equal.
+priv fn Plan.sort_layers(mut p: Plan) {
+    let keys: Vec<(u64, u32)> = []
+    for i in 1..p.layers.len() {
+        let l = p.layers[i]
+        keys.push((l.context.to_u64() << 32 | (l.z.to_i64() + 0x8000_0000).to_u64(), i.to_u32()))
+    }
+    keys.sort()
+    let row: u64 = 0
+    for i in 0..p.layers.len() {
+        p.lists.push(row.to_u32())
+        while row < keys.len() && keys[row].0 >> 32 == i {
+            p.order.push(keys[row].1)
+            row += 1
+        }
+    }
+    p.lists.push(row.to_u32())
+}
+
+/// Whose background covers the canvas: the root's, or the body's if the root has none.
+priv fn canvas_source(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeId) -> nt.base.NodeId {
+    if root.is_none() || has_background(styles, styles.of(root)) { return root }
+    body_of(doc, root)
+}
+
+priv fn has_background(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    let image = styles.rare_of(id).get(nt.css.prop.BACKGROUND_IMAGE)
+    alpha(color_of(styles, id, styles.paint_of(id).background)) != 0 || image is .Some(v) && !v.is_kw(nt.css.kw.NONE)
+}
+
+/// Properties that change pixels and that nothing here draws yet.
+priv fn note_gaps(styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, mut ledger: nt.base.Ledger) {
+    let style = styles.style(id)
+    if style.rare != 0 { note_group(styles.rare_of(id), node, mut ledger) }
+    if style.rare_inherited != 0 { note_group(styles.rare_inherited_of(id), node, mut ledger) }
+}
+
+priv fn note_group(g: nt.style.RareGroup, node: nt.base.NodeId, mut ledger: nt.base.Ledger) {
+    for v in g.values {
+        if !is_gap(v.prop.raw) || v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL) || v.value.is_kw(nt.css.kw.AUTO) { continue }
+        ledger.note(.Paint, .Visual, "paint.property.${v.prop.name()}", node)
+    }
+}
+
+priv fn is_gap(property: u16) -> bool {
+    for p in [
+        nt.css.prop.BACKDROP_FILTER, nt.css.prop.BACKGROUND_CLIP, nt.css.prop.BACKGROUND_IMAGE
+        nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.BOX_SHADOW, nt.css.prop.CLIP, nt.css.prop.CLIP_PATH
+        nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
+        nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE, nt.css.prop.FILTER, nt.css.prop.LIST_STYLE_IMAGE, nt.css.prop.MASK_IMAGE
+        nt.css.prop.MIX_BLEND_MODE, nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.PERSPECTIVE, nt.css.prop.ROTATE
+        nt.css.prop.SCALE, nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_SHADOW, nt.css.prop.TEXT_UNDERLINE_POSITION
+        nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.WEBKIT_TEXT_FILL_COLOR, nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
+    ] {
+        if p == property { return true }
+    }
+    false
+}
+
+priv const LEAVING: u32 = 0x8000_0000
+
+/// The element whose `overflow` the viewport takes over: the root, or the body when the root's is
+/// `visible`. Its own box doesn't clip. ViewportScrollingElement and PropagateStyleToViewport.
+priv fn viewport_scroller(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeId) -> nt.base.NodeId {
+    if root.is_none() { return root }
+    let b = styles.box_of(styles.of(root))
+    if b.overflow_x != .Visible || b.overflow_y != .Visible { return root }
+    body_of(doc, root)
+}
+
+/// The body element, if the root is `html`.
+priv fn body_of(doc: nt.dom.Doc, root: nt.base.NodeId) -> nt.base.NodeId {
+    if root.is_none() || doc.node(root).name != nt.base.names.HTML { return nt.base.NodeId.none() }
+    let at = doc.node(root).first
+    while !at.is_none() {
+        if doc.kind(at) == .Element && doc.node(at).name == nt.base.names.BODY { return at }
+        at = doc.node(at).next
+    }
+    at
+}
