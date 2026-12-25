@@ -36,6 +36,8 @@ GROUPS = {
             "text-underline-offset",
     "Paint": "background-color opacity z-index text-decoration-line text-decoration-style text-decoration-color "
              "text-decoration-thickness outline-width outline-style outline-color outline-offset",
+    "Grid": "grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow",
+    "Place": "grid-row-start grid-row-end grid-column-start grid-column-end",
 }
 GROUP_OF = {n: g for g, ns in GROUPS.items() for n in ns.split()}
 

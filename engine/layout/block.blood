@@ -15,6 +15,8 @@ pub fn Input.text(input: Input, b: BoxNode) -> view str {
 /// A block being laid out.
 priv struct Block {
     box: BoxId
+    /// Where its children start in `Work.open`.
+    mark: u64
     style: nt.base.StyleId
     space: Space
     flow: Flow
@@ -40,6 +42,9 @@ priv struct Block {
     last_baseline: Option<nt.base.Lu>
     /// `y` where `-webkit-line-clamp` cuts the box off.
     clamped: Option<nt.base.Lu>
+    /// As [[fills_viewport]] and [[is_quirky_container]] say.
+    fills: bool
+    is_quirky: bool
 }
 
 /// The origin of `y` in the formatting context.
@@ -108,6 +113,7 @@ priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<Res
     let s = input.styles.box_of(row.style)
     // Their children follow the height of the container even without percentages.
     let deals_height = s.display is .Flex | .InlineFlex | .Grid | .InlineGrid | .Table | .InlineTable
+    let has_percents = row.has(PERCENT_INSIDE) || is_quirks(input)
     while at != 0 {
         let (old, result, next) = w.answer(at)
         at = next
@@ -116,15 +122,17 @@ priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<Res
         if old.percent_inline != space.percent_inline && edges_of(input, row.style, old.percent_inline ?? zero()) != edges { continue }
         if row.has(ANONYMOUS) && old.percent_block != space.percent_block { continue }
         let was_known = !old.indefinite_block && height_of(input, row.style, old, edges, .None, .Some(width)).is_some()
-        if is_known != was_known && (deals_height || row.has(PERCENT_INSIDE)) { continue }
+        if is_known != was_known && (deals_height || has_percents) { continue }
         if deals_height && !is_known {
             // The old content height may itself come from a height that was given.
             if old.fixed_block || old.auto_block != .Fit && old.available_block.is_some() && is_auto(s.height) { continue }
             if row.has(PERCENT_HEIGHT) && old.percent_block != space.percent_block { continue }
         }
+        // In quirks mode more boxes look at the container's height.
+        if (passes_percentages(input, row) || fills_viewport(input, row)) && (old.percent_block != space.percent_block || old.available_block != space.available_block) { continue }
         let height = height_of(input, row.style, space, edges, .Some(item.natural_height), .Some(width)) ?? item.natural_height
         if height == item.size.h { return .Some(result) }
-        if !deals_height && !row.has(PERCENT_INSIDE) && row.widget == .None { return .Some(w.with_height(result, height)) }
+        if !deals_height && !aligns_content(input, row) && !has_percents && row.widget == .None { return .Some(w.with_height(result, height)) }
     }
     .None
 }
@@ -175,13 +183,20 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     let edges = edges_of(input, row.style, space.percent_inline ?? zero())
     let width = if is_anonymous { space.available_inline } else { width_of(mut w, input, box, space, edges) }
     let known = height_of(input, row.style, space, edges, .None, .Some(width))
-    let inner_height: Option<nt.base.Lu> = if known is .Some(h) && !space.indefinite_block { .Some(at_least_zero(h.sub(down(edges)))) } else { .None }
+    let fills = fills_viewport(input, row)
+    // A quirky `body` counts as this high for its children, even if it ends up higher.
+    let early = if fills && known.is_none() && space.available_block is .Some(h) {
+        let least = at_least_zero(h.sub(down(margins_of(input, row.style, space.percent_inline ?? zero())))).max(down(edges))
+        height_of(input, row.style, space, edges, .Some(least), .Some(width))
+    } else { known }
+    let inner_height: Option<nt.base.Lu> = if early is .Some(h) && !space.indefinite_block { .Some(at_least_zero(h.sub(down(edges)))) } else { .None }
     let mark = w.begin()
     let f = Block {
-        box, style: row.style, space, flow, edges, width, inner_width: at_least_zero(width.sub(across(edges)))
-        inner_height, percent_block: if is_anonymous { space.percent_block } else { inner_height }
+        box, mark, style: row.style, space, flow, edges, width, inner_width: at_least_zero(width.sub(across(edges)))
+        inner_height, percent_block: if is_anonymous || inner_height.is_none() && passes_percentages(input, row) { space.percent_block } else { inner_height }
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
         y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
+        fills, is_quirky: is_quirky_container(input, row)
     }
     let start = f
     let is_done = layout_children(mut w, input, mut f, row)
@@ -227,6 +242,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         if !f.fix_top_here() { return false }
         f.y = f.edges.top
     }
+    if f.is_quirky { f.strut.drops_quirky = true }
     if row.has(INLINE_CHILDREN) {
         let cursor = LineCursor.start()
         while true {
@@ -288,7 +304,7 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
         if f.top.is_none() {
             if !f.fix_top_here() { return .None }
         } else {
-            content = content.max(f.y.add(last.sum()))
+            content = content.max(f.y.add(if f.is_quirky { last.plain_sum() } else { last.sum() }))
         }
         content = content.add(f.edges.bottom)
         last = MarginStrut.new()
@@ -296,6 +312,10 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
         content = content.max(f.y)
     }
     if row.widget != .None && control_height(mut w, input, row) is .Some(own) { content = own.add(down(f.edges)) }
+    let unaligned = content
+    if f.fills && is_auto(input.styles.box_of(f.style).height) && f.space.available_block is .Some(room) {
+        content = content.max(at_least_zero(room.sub(margins_around(input, f, last))))
+    }
     f.natural_height = content
     let height = height_of(input, f.style, f.space, f.edges, .Some(content), .Some(f.width)) ?? content
     if f.top.is_none() && height.raw != 0 {
@@ -304,7 +324,38 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     // A height of its own keeps the last child's margin away from what follows.
     if f.top.is_some() && (height != content || known.is_some()) { last = MarginStrut.new() }
     f.strut = last
+    if aligns_content(input, input.boxes.get(f.box)) { align_content(mut w, input, mut f, height.sub(unaligned)) }
     .Some(height)
+}
+
+/// `align-content` works on a plain block too, which then keeps its margins and floats inside.
+priv fn aligns_content(input: Input, row: BoxNode) -> bool {
+    let is_plain = input.styles.box_of(row.style).display is .Block | .FlowRoot | .InlineBlock | .ListItem
+    is_plain && row.kind == .Block && !row.has(ANONYMOUS | VIEWPORT) && input.styles.flex_of(row.style).align_content != .Normal
+}
+
+/// Moves the finished children down in the free room. AlignBlockContent in Blink.
+priv fn align_content(mut w: Work, input: Input, mut f: Block, free: nt.base.Lu) {
+    let by = match input.styles.flex_of(f.style).align_content {
+        .Center | .SpaceAround | .SpaceEvenly => half(at_least_zero(free))
+        .End | .LastBaseline => at_least_zero(free)
+        _ => zero()
+    }
+    if by.raw == 0 { return }
+    w.shift(f.mark, by)
+    if f.first_baseline is .Some(b) { f.first_baseline = .Some(b.add(by)) }
+    if f.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(by)) }
+}
+
+/// The room above and below a quirky `body` or root. The margins of `body` may have joined others.
+/// CalculateQuirkyBodyMarginBlockSum in Blink.
+priv fn margins_around(input: Input, f: Block, last: MarginStrut) -> nt.base.Lu {
+    let margins = margins_of(input, f.style, f.space.percent_inline ?? zero())
+    if f.space.new_context { return down(margins) }
+    match f.top {
+        .Some(top) => top.sub(f.flow.at.y).add(last.with(margins.bottom, has_quirk(input, f.style, nt.style.QUIRKY_BOTTOM)).sum())
+        .None => last.sum().add(margins.bottom)
+    }
 }
 
 /// Lays out lines from `from` on. `None` when the attempt was given up.
@@ -456,6 +507,8 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     }
     let space = child_space(input, f, c)
     let margins = margins_of(input, c.style, f.inner_width)
+    let top_quirk = has_quirk(input, c.style, nt.style.QUIRKY_TOP)
+    let bottom_quirk = has_quirk(input, c.style, nt.style.QUIRKY_BOTTOM)
     let raw = input.styles.surround_of(c.style).margin
     let rtl = input.styles.text_of(f.style).rtl
     let shift = zero()
@@ -472,7 +525,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     if !f.space.new_context && f.flow.clearance is .Some(v) { limit = limit.max(v) }
     let flow = Flow {
         at: nt.base.Point { x: f.flow.at.x.add(f.edges.left).add(shift).add(margins.left), y: f.origin().add(f.y) }
-        strut: f.strut.with(margins.top)
+        strut: f.strut.with(margins.top, top_quirk)
         forced: if forced.is_some() { forced } else if was_open { f.flow.forced } else { .None }
         clearance: if limit == NEVER { .None } else { .Some(limit) }
         adjoining: if was_open { f.adjoining } else { 0 }
@@ -513,7 +566,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     }
     let strut = flow.strut
     if collapsed_by_clear {
-        let own = MarginStrut.new().with(margins.top)
+        let own = MarginStrut.new().with(margins.top, top_quirk)
         if own != strut {
             strut = own
             again = true
@@ -541,7 +594,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         (.Some(a), .Some(b)) => a.sub(b)
         _ => zero()
     }
-    let end = laid.strut.with(margins.bottom).sum()
+    let end = laid.strut.with(margins.bottom, bottom_quirk || laid.self_collapsing && top_quirk).sum()
     put_child(
         mut w, input, mut f, c, laid.result, nt.base.Point { x: f.edges.left.add(shift).add(margins.left), y }, margins.bottom
         if laid.self_collapsing { end.sub(laid.strut.sum()) } else { end }, is_cut
@@ -559,7 +612,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         f.y = y.add(w.item(laid.result).size.h)
         f.collapsed_after_clear = false
     }
-    f.strut = laid.strut.with(margins.bottom)
+    f.strut = laid.strut.with(margins.bottom, bottom_quirk || laid.self_collapsing && top_quirk)
     true
 }
 
@@ -570,7 +623,7 @@ priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool 
     let clear = clear_of(input, f.style, c.style)
     let margins = margins_of(input, c.style, f.inner_width)
     let start = f.origin().add(f.y)
-    let joined = start.add(f.strut.with(margins.top).sum())
+    let joined = start.add(f.strut.with(margins.top, has_quirk(input, c.style, nt.style.QUIRKY_TOP)).sum())
     let separate = start.add(f.strut.sum())
     let edge = joined
     let was_forced = false
@@ -609,7 +662,7 @@ priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool 
     let y = s.at.y.sub(f.top ?? zero())
     put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom, margins.bottom, w.floats.is_clamped())
     f.y = y.add(w.item(s.result).size.h)
-    f.strut = MarginStrut.new().with(margins.bottom)
+    f.strut = MarginStrut.new().with(margins.bottom, has_quirk(input, c.style, nt.style.QUIRKY_BOTTOM))
     f.collapsed_after_clear = false
     true
 }
