@@ -1,5 +1,6 @@
-/// URLs as the WHATWG URL standard parses them: https://url.spec.whatwg.org/#url-parsing.
-/// Hosts that need IDNA are refused, since only ASCII domains are handled.
+/// URLs as Chromium parses them on macOS: the WHATWG URL standard
+/// (https://url.spec.whatwg.org/#url-parsing) with the differences of Chromium's `url/`
+/// directory, such as no drive letters in `file:` URLs and spaces allowed in hosts.
 namespace nt.net
 
 @derive(Eq, Show)
@@ -9,8 +10,8 @@ pub struct Url {
     /// `user:password@` as written, percent-encoded, or empty.
     pub credentials: str
     pub host: str
-    /// 0 when it is the scheme's default.
-    pub port: u16
+    /// None when it is the scheme's default.
+    pub port: Option<u16>
     /// Percent-encoded. Starts with `/` unless [[Url.opaque]].
     pub path: str
     /// With its `?`, or empty when there is none.
@@ -24,7 +25,7 @@ pub struct Url {
 
 /// `about:blank`.
 pub fn Url.blank() -> Url {
-    Url { scheme: "about", credentials: "", host: "", port: 0, path: "blank", query: "", fragment: "", opaque: true, has_host: false }
+    Url { scheme: "about", credentials: "", host: "", port: .None, path: "blank", query: "", fragment: "", opaque: true, has_host: false }
 }
 
 /// The longest URL Chromium accepts.
@@ -43,17 +44,21 @@ priv fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 @derive(Copy)
-priv enum Encode { Path, OpaquePath, Query, SpecialQuery, Fragment }
+priv enum Encode { Path, OpaquePath, UserInfo, Query, Fragment }
 
 priv fn must_encode(c: u8, set: Encode) -> bool {
     if c < 0x20 || c > 0x7e { return true }
     match set {
         .OpaquePath => false
         .Fragment => c == ' ' || c == '"' || c == '<' || c == '>' || c == '`'
-        .Query => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>'
-        .SpecialQuery => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>' || c == '\''
-        .Path => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>' || c == '?' || c == '^' || c == '`' || c == '{' || c == '}'
+        .Query => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>' || c == '\''
+        .Path => is_path_escape(c)
+        .UserInfo => is_path_escape(c) || c == '\'' || c == '/' || c == ':' || c == ';' || c == '=' || c == '@' || c == '[' || c == '\\' || c == ']'
     }
+}
+
+priv fn is_path_escape(c: u8) -> bool {
+    c == ' ' || c == '"' || c == '#' || c == '<' || c == '>' || c == '?' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}'
 }
 
 priv fn push_encoded(mut out: std.bytes.Bytes, text: [u8], set: Encode) {
@@ -72,16 +77,23 @@ priv fn encoded(text: [u8], set: Encode) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Strips controls and spaces at both ends, and tabs and newlines everywhere.
+priv fn is_removed(c: u8) -> bool { c == '\t' || c == '\n' || c == '\r' }
+
+/// Strips controls and spaces at both ends, and tabs and newlines everywhere but in `data:` URLs,
+/// where Chromium keeps them.
 priv fn cleaned(input: view str) -> std.bytes.Bytes {
     let from: u64 = 0
     let to = input.len()
     while from < to && input.byte(from) <= 0x20 { from += 1 }
     while to > from && input.byte(to - 1) <= 0x20 { to -= 1 }
     let out = std.bytes.Bytes.with_capacity(to - from)
-    for i in from..to {
-        let c = input.byte(i)
-        if c != '\t' && c != '\n' && c != '\r' { out.push_byte(c) }
+    let text = std.bytes.of_str(input)[from..to]
+    if text.len() > 5 && lower(text[0..5]) == "data:" {
+        out.push_bytes(text)
+        return out
+    }
+    for c in text {
+        if !is_removed(c) { out.push_byte(c) }
     }
     out
 }
@@ -119,20 +131,21 @@ priv fn is_dot_dot(s: [u8]) -> bool {
     dots == 2
 }
 
-/// `C:` or `C|`, which `..` never removes from a `file:` path.
-priv fn is_drive(s: [u8]) -> bool { s.len() == 2 && is_alpha(s[0]) && (s[1] == ':' || s[1] == '|') }
-
 /// Appends the segments of `text` to `path`, resolving `.` and `..`. `path` holds whole segments,
 /// each with its leading slash.
-priv fn add_segments(mut path: std.bytes.Bytes, text: [u8], special: bool, is_file: bool) {
+priv fn add_segments(mut path: std.bytes.Bytes, text: [u8], special: bool) {
     let at: u64 = 0
-    while true {
+    loop {
         let start = at
-        while at < text.len() && text[at] != '/' && !(special && text[at] == '\\') { at += 1 }
+        while at < text.len() && !is_slash(text[at], true) { at += 1 }
+        // Without a special scheme a backslash is an ordinary character, except after dots.
+        if !special && !is_dot(text[start..at]) && !is_dot_dot(text[start..at]) {
+            while at < text.len() && text[at] != '/' { at += 1 }
+        }
         let last = at >= text.len()
         let part = text[start..at]
         if is_dot_dot(part) {
-            pop_segment(mut path, is_file)
+            pop_segment(mut path)
             if last { path.push_byte('/') }
         } else if is_dot(part) {
             if last { path.push_byte('/') }
@@ -145,51 +158,176 @@ priv fn add_segments(mut path: std.bytes.Bytes, text: [u8], special: bool, is_fi
     }
 }
 
-priv fn pop_segment(mut path: std.bytes.Bytes, is_file: bool) {
-    let n = path.len()
-    if n == 0 { return }
-    let at = n - 1
-    while at > 0 && path.view_of()[at] != '/' { at -= 1 }
-    if is_file && at == 0 && is_drive(path.view_of()[1..n]) { return }
+priv fn pop_segment(mut path: std.bytes.Bytes) {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        if path.view_of()[at] == '/' { break }
+    }
     path.truncate(at)
 }
 
-priv struct Host { name: str, port: u16 }
+/// Splits `host:port` at the colon, unless that is inside the brackets of an IPv6 address.
+/// The port is None when absent, empty or the scheme's default; the whole is None for a bad port.
+priv struct HostPort { end: u64, port: Option<u16> }
 
-priv fn parse_host(s: [u8], scheme: view str) -> Option<Host> {
-    let end = s.len()
-    let port: u32 = 0
-    let bracket = s.len() > 0 && s[0] == '['
+priv fn split_port(s: [u8], scheme: view str) -> Option<HostPort> {
     let i = s.len()
     while i > 0 {
         i -= 1
         if s[i] == ']' { break }
-        if s[i] == ':' {
-            for k in i + 1..s.len() {
-                if !is_digit(s[k]) { return .None }
-                port = port * 10 + (s[k] - '0').to_u32()
-                if port > 65535 { return .None }
-            }
-            end = i
-            break
+        if s[i] != ':' { continue }
+        if i + 1 == s.len() { return .Some(HostPort { end: i, port: .None }) }
+        let port: u32 = 0
+        for c in s[i + 1..s.len()] {
+            if !is_digit(c) { return .None }
+            port = port * 10 + (c - '0').to_u32()
+            if port > 65535 { return .None }
         }
+        let known = default_port(scheme)
+        return .Some(HostPort { end: i, port: if known != 0 && port == known { .None } else { .Some(port.to_u16()) } })
     }
-    if port == default_port(scheme) { port = 0 }
-    let name = lower(s[0..end])
-    if name.contains("%") {
-        let plain = ""
-        std.enc.push_percent_decode_lossy(mut plain, name)
-        name = move plain
-    }
-    if name.is_empty() && is_special(scheme) && scheme != "file" { return .None }
-    for c in std.bytes.of_str(name) {
-        if c <= 0x20 || c >= 0x7f || c == '#' || c == '/' || c == '<' || c == '>' || c == '?' || c == '@' || c == '\\' || c == '^' || c == '|' || c == '%' { return .None }
-        if !bracket && (c == ':' || c == '[' || c == ']') { return .None }
-    }
-    .Some(Host { name: move name, port: port.to_u16() })
+    .Some(HostPort { end: s.len(), port: .None })
 }
 
-/// Parses `input` against `base`. `None` when the standard calls it a failure.
+/// The host of a scheme that isn't special: kept as written, with only controls and non-ASCII
+/// characters encoded.
+priv fn opaque_host(s: [u8]) -> Option<str> {
+    if s.len() > 0 && s[0] == '[' { return ipv6(std.text.from_utf8_lossy(s)) }
+    for c in s {
+        if c == 0 || is_removed(c) || c == ' ' || c == '#' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|' { return .None }
+    }
+    .Some(encoded(s, .OpaquePath))
+}
+
+/// The host of a special scheme: percent-decoded, lowercase, in Punycode, and with IP addresses
+/// in their normal form.
+priv fn domain(s: [u8]) -> Option<str> {
+    let raw = std.bytes.Bytes.with_capacity(s.len())
+    let ascii = true
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = std.enc.HEX_VALUES[s[i + 1].to_u64()]
+            let lo = std.enc.HEX_VALUES[s[i + 2].to_u64()]
+            if hi > 15 || lo > 15 { return .None }
+            c = hi * 16 + lo
+            i += 2
+        }
+        if c >= 0x80 { ascii = false }
+        raw.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        i += 1
+    }
+    if raw.len() > 0 && raw.view_of()[0] == '[' { return ipv6(std.text.from_utf8_lossy(raw.view_of())) }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.view_of() {
+        if c < 0x20 || c == 0x7f || c == '#' || c == '%' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|' { return .None }
+        if c == ' ' { out.push_str("%20") } else if c == '*' { out.push_str("%2A") } else { out.push_byte(c) }
+    }
+    if !ascii {
+        let name = std.text.from_utf8(out.view_of().to_vec()) catch { _ => return .None }
+        let .Some(plain) = to_ascii(name) else { return .None }
+        out = std.bytes.Bytes.new()
+        out.push_str(plain)
+    }
+    if ends_in_number(out.view_of()) { return ipv4(out.view_of()) }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Punycode for the labels of a domain that need it, as UTS #46 has it.
+/// ICU, which Chromium uses, also checks the order of right-to-left and joining characters.
+priv fn to_ascii(name: str) -> Option<str> {
+    let labels: Vec<str> = []
+    for label in name.split(".") {
+        if std.text.is_ascii(label) && !label.starts_with("xn--") { labels.push(label.clone()); continue }
+        let .Some(plain) = label_to_ascii(label) else { return .None }
+        labels.push(move plain)
+    }
+    let out = std.text.join(labels, ".")
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn label_to_ascii(label: str) -> Option<str> {
+    // std refuses percent signs, but Punycode copies ASCII characters in order whatever they are,
+    // so another character can stand in for them.
+    let stand_in = "%"
+    if label.contains("%") {
+        for c in ["~", "`", "{", "}", "!", "$", "&", "(", ")", "+", ",", ";", "=", "_"] {
+            if !label.contains(c) { stand_in = c.clone(); break }
+        }
+    }
+    let options = std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false }
+    let out = std.url.domain_to_ascii_with(label.replace("%", stand_in), options) catch { _ => return .None }
+    if stand_in == "%" { return .Some(move out) }
+    .Some(out.replace(stand_in, "%").replace("%2a", "%2A"))
+}
+
+/// The shortest form of an IPv6 address in brackets.
+priv fn ipv6(host: str) -> Option<str> {
+    if (host.find("]") ?? 0) + 1 != host.len() || host.contains("\t") || host.contains("\n") || host.contains("\r") { return .None }
+    let url = std.url.parse("http://${host}/") catch { _ => return .None }
+    if url.path != "/" || !url.userinfo.is_empty() { return .None }
+    .Some(url.host.clone())
+}
+
+/// Reads decimal, octal (`0`) or hexadecimal (`0x`) digits. Too large numbers stop at 2^32.
+priv fn ipv4_number(s: [u8]) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let from: u64 = 0
+    let radix: u64 = 10
+    if s.len() > 1 && s[0] == '0' {
+        from = if s[1] == 'x' { 2 } else { 1 }
+        radix = if s[1] == 'x' { 16 } else { 8 }
+    }
+    let n: u64 = 0
+    for c in s[from..s.len()] {
+        let digit = std.enc.HEX_VALUES[c.to_u64()].to_u64()
+        if digit >= radix { return .None }
+        n = std.num.min(n * radix + digit, 0x1_0000_0000)
+    }
+    .Some(n)
+}
+
+/// Whether the last label makes the host an IPv4 address, or a failure.
+priv fn ends_in_number(s: [u8]) -> bool {
+    let end = s.len()
+    if end > 0 && s[end - 1] == '.' { end -= 1 }
+    let start = end
+    while start > 0 && s[start - 1] != '.' { start -= 1 }
+    if start == end { return false }
+    let digits = true
+    for c in s[start..end] {
+        if !is_digit(c) { digits = false }
+    }
+    digits || ipv4_number(s[start..end]).is_some()
+}
+
+priv fn ipv4(s: [u8]) -> Option<str> {
+    let end = if s[s.len() - 1] == '.' { s.len() - 1 } else { s.len() }
+    let address: u64 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let dot = s.find_byte(at, end, '.')
+        let .Some(n) = ipv4_number(s[at..dot]) else { return .None }
+        count += 1
+        if count > 4 { return .None }
+        if dot == end {
+            // The last number fills all the bytes that are left.
+            if n >= 1 << (8 * (5 - count)) { return .None }
+            address += n
+            break
+        }
+        if n > 255 { return .None }
+        address += n << (8 * (4 - count))
+        at = dot + 1
+    }
+    .Some("${address >> 24}.${address >> 16 & 255}.${address >> 8 & 255}.${address & 255}")
+}
+
+/// Parses `input` against `base`. `None` when Chromium calls the URL invalid.
 pub fn Url.parse(input: view str, base: Option<Url>) -> Option<Url> {
     if input.len() > MAX_URL { return .None }
     let text = cleaned(input)
@@ -202,7 +340,7 @@ pub fn Url.parse(input: view str, base: Option<Url>) -> Option<Url> {
     if n > 0 && !is_special(scheme) && !(rest.len() > 0 && rest[0] == '/') {
         let q = rest.find_byte(0, rest.len(), '?')
         return .Some(Url {
-            scheme: move scheme, credentials: "", host: "", port: 0, path: encoded(rest[0..q], .OpaquePath)
+            scheme: move scheme, credentials: "", host: "", port: .None, path: encoded(rest[0..q], .OpaquePath)
             query: encoded(rest[q..], .Query), fragment: move fragment, opaque: true, has_host: false
         })
     }
@@ -226,66 +364,96 @@ pub fn Url.parse(input: view str, base: Option<Url>) -> Option<Url> {
 
 priv fn is_slash(c: u8, special: bool) -> bool { c == '/' || special && c == '\\' }
 
+/// `user:password@` from the text before the `@`, without empty parts.
+priv fn credentials_of(s: [u8]) -> str {
+    let colon = s.find_byte(0, s.len(), ':')
+    let out = encoded(s[0..colon], .UserInfo)
+    if colon + 1 < s.len() {
+        out.push(":")
+        out.push(encoded(s[colon + 1..], .UserInfo))
+    }
+    if !out.is_empty() { out.push("@") }
+    out
+}
+
+/// `/C:` or `/C|`, the second with its bar encoded, as a whole segment.
+priv fn starts_with_drive(path: [u8]) -> bool {
+    if path.len() < 3 || !is_alpha(path[1]) { return false }
+    let end: u64 = if path[2] == ':' { 3 } else if path.len() >= 5 && path[2..5] == b"%7C" { 5 } else { return false }
+    path.len() == end || path[end] == '/'
+}
+
+/// A URL from what follows the colon of its scheme.
 priv fn absolute_url(move scheme: str, rest: [u8], move fragment: str) -> Option<Url> {
     let special = is_special(scheme)
     let is_file = scheme == "file"
     let q = rest.find_byte(0, rest.len(), '?')
-    let at: u64 = 0
-    // Special schemes other than file take any number of slashes before the host.
-    while at < q && is_slash(rest[at], special) && (at < 2 || special && !is_file) { at += 1 }
-    let query = encoded(rest[q..], if special { Encode.SpecialQuery } else { Encode.Query })
-    let path = std.bytes.Bytes.new()
-    let has_host = at >= 2 || special && !is_file
-    if !has_host {
-        add_segments(mut path, rest[at..q], special, is_file)
-        return .Some(Url {
-            scheme: move scheme, credentials: "", host: "", port: 0, path: std.text.from_utf8_lossy(path.view_of())
-            query: move query, fragment: move fragment, opaque: false, has_host: is_file
-        })
+    let slashes: u64 = 0
+    while slashes < q && is_slash(rest[slashes], special) { slashes += 1 }
+    let url = Url {
+        scheme: move scheme, credentials: "", host: "", port: .None, path: "", query: encoded(rest[q..], .Query)
+        fragment: move fragment, opaque: false, has_host: true
     }
+    let path = std.bytes.Bytes.new()
+    // A file URL has a host after exactly two slashes, others that aren't special after two or
+    // more, and the rest always.
+    if is_file && slashes != 2 || !special && slashes < 2 {
+        url.has_host = is_file
+        add_segments(mut path, rest[slashes..q], special)
+        url.path = std.text.from_utf8_lossy(path.view_of())
+        return .Some(move url)
+    }
+    let at = if special { slashes } else { 2 }
     let end = at
     while end < q && !is_slash(rest[end], special) { end += 1 }
     let authority = rest[at..end]
-    let host_at: u64 = 0
-    for i in 0..authority.len() {
-        if authority[i] == '@' { host_at = i + 1 }
+    if is_file {
+        // Chromium looks for the slash behind a file URL's host past any `?` and `#`, which no host may have.
+        if end == q && (q < rest.len() || !url.fragment.is_empty()) { return .None }
+        if authority.len() > 0 {
+            let .Some(host) = domain(authority) else { return .None }
+            url.host = move host
+        }
+    } else {
+        let host_at: u64 = 0
+        for i in 0..authority.len() {
+            if authority[i] == '@' { host_at = i + 1 }
+        }
+        let .Some(split) = split_port(authority[host_at..], url.scheme) else { return .None }
+        let host = authority[host_at..host_at + split.end]
+        if host.len() == 0 && authority.len() > 0 { return .None }
+        if host_at > 0 { url.credentials = credentials_of(authority[0..host_at - 1]) }
+        let .Some(name) = if special { domain(host) } else { opaque_host(host) } else { return .None }
+        if special && name.is_empty() { return .None }
+        url.host = move name
+        url.port = split.port
     }
-    let host = Host { name: "", port: 0 }
-    if is_file && is_drive(authority) { end = at } else {
-        let .Some(h) = parse_host(authority[host_at..], scheme) else { return .None }
-        host = move h
-    }
-    if is_file && host.name == "localhost" { host.name = "" }
-    if end < q { add_segments(mut path, rest[if is_slash(rest[end], special) { end + 1 } else { end }..q], special, is_file) }
-    else if special { path.push_byte('/') }
-    .Some(Url {
-        scheme: move scheme, credentials: encoded(authority[0..host_at], .Path), host: move host.name, port: host.port
-        path: std.text.from_utf8_lossy(path.view_of()), query: move query, fragment: move fragment
-        opaque: false, has_host: true
-    })
+    if end < q { add_segments(mut path, rest[end + 1..q], special) } else if special { path.push_byte('/') }
+    if is_file && url.host == "localhost" && starts_with_drive(path.view_of()) { url.host = "" }
+    url.path = std.text.from_utf8_lossy(path.view_of())
+    .Some(move url)
 }
 
-/// A reference without a scheme.
+/// A reference without a scheme. Chromium takes backslashes for slashes here for any scheme.
 priv fn resolve(rest: [u8], move fragment: str, base: Url) -> Option<Url> {
-    let special = is_special(base.scheme)
-    let is_file = base.scheme == "file"
-    if rest.len() > 1 && is_slash(rest[0], special) && is_slash(rest[1], special) {
+    if rest.len() > 1 && is_slash(rest[0], true) && is_slash(rest[1], true) {
         return absolute_url(base.scheme.clone(), rest, move fragment)
     }
     let q = rest.find_byte(0, rest.len(), '?')
-    let query = encoded(rest[q..], if special { Encode.SpecialQuery } else { Encode.Query })
     let url = Url { fragment: move fragment, ..base.clone() }
     if rest.len() == 0 { return .Some(move url) }
-    url.query = move query
+    url.query = encoded(rest[q..], .Query)
     if q == 0 { return .Some(move url) }
     let path = std.bytes.Bytes.new()
     let from: u64 = 0
-    if is_slash(rest[0], special) { from = 1 } else {
+    if is_slash(rest[0], true) { from = 1 } else {
         path.push_str(base.path)
-        pop_segment(mut path, false)
+        pop_segment(mut path)
     }
-    add_segments(mut path, rest[from..q], special, is_file)
+    add_segments(mut path, rest[from..q], true)
     url.path = std.text.from_utf8_lossy(path.view_of())
+    // Chromium guards such a path here, but not in a file URL that is written out in full.
+    if url.scheme == "file" && url.host.is_empty() && url.path.starts_with("//") { url.path = "/.${url.path}" }
     .Some(move url)
 }
 
@@ -297,7 +465,10 @@ pub fn Url.href(u: Url) -> str {
         out.push("//")
         out.push(u.credentials)
         out.push(u.host)
-        if u.port != 0 { out.push(":${u.port}") }
+        if u.port is .Some(port) { out.push(":$port") }
+    } else if u.path.starts_with("//") {
+        // Otherwise the path would read as a host.
+        out.push("/.")
     }
     out.push(u.path)
     out.push(u.query)
