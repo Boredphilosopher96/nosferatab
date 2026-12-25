@@ -40,3 +40,15 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 - A suite waits for the page's own data, not only for the load event.
 - Versions are pinned by checksum in `versions.json` and `../chromium.json`.
 - Lightpanda's telemetry is switched off.
+
+## Cost on shared machines
+
+Times on a CI runner mean nothing, but instruction counts repeat within 0.1%. `cost.mjs` counts them for
+`nosferatab capture` in two release builds and shows the change:
+
+```sh
+node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
+```
+
+It only reports while the engine is still gaining features, because replacing a stand-in with real work
+costs instructions. `--max-growth 5` turns it into a gate.
