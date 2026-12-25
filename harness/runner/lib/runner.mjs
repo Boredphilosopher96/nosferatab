@@ -28,6 +28,31 @@ function readStyles(dir, platform) {
   return doc;
 }
 
+// What the browser itself says it got wrong. Gaps that it calls harmless can't explain a difference.
+function readOwnReport(file) {
+  const { exact, gaps } = readJson(file);
+  if (!Array.isArray(gaps)) throw new Error('report.json is not in the format CONTRACT.md defines');
+  return { exact: exact === true, gaps: [...new Set(gaps.filter((g) => g.impact !== 'harmless').map((g) => g.what))] };
+}
+
+const matches = (r) => ASPECTS.every((a) => r[a]?.status === 'pass');
+
+// Gaps that the browser reports in this many matching cases are false alarms, and explain nothing elsewhere.
+const FALSE_ALARM = 3;
+
+// Cases that differ from Chromium although the browser said its result was exact, or named no gap that could
+// be the cause. Someone who trusts the browser's word is misled there, so these come first.
+export function honesty(results) {
+  const reporting = results.filter((r) => r.own);
+  if (!reporting.length) return null;
+  const seen = {};
+  for (const r of reporting) if (matches(r)) for (const g of r.own.gaps) seen[g] = (seen[g] ?? 0) + 1;
+  const falseAlarms = Object.keys(seen).filter((g) => seen[g] >= FALSE_ALARM).sort();
+  const unreported = reporting.filter((r) => !matches(r)
+    && (r.own.exact || r.own.gaps.every((g) => falseAlarms.includes(g)))).map((r) => r.id);
+  return { unreported, falseAlarms };
+}
+
 async function runCase(c, { command, platform, out, timeout, tolerance, require }) {
   const dir = path.join(out, 'cases', c.id);
   const refDir = path.join(refsDir(platform), c.id);
@@ -57,6 +82,8 @@ async function runCase(c, { command, platform, out, timeout, tolerance, require 
 
     const styles = readStyles(dir, platform);
     result.styles = styles ? compareStyles(readStyles(refDir, platform), styles, result.geometry, tolerance) : { status: 'missing' };
+    const own = path.join(dir, 'report.json');
+    if (fs.existsSync(own)) result.own = readOwnReport(own);
     result.status = require.every((a) => result[a].status === 'pass') ? 'pass' : 'fail';
   } catch (e) {
     result.status = 'error';
@@ -102,7 +129,7 @@ export async function runSuite(cases, options) {
   });
   return {
     format: 1, platform, chromium: manifest.chromium, command: options.command, require: options.require,
-    tolerance: options.tolerance, summary: summarize(results), cases: results,
+    tolerance: options.tolerance, summary: summarize(results), honesty: honesty(results), cases: results,
   };
 }
 

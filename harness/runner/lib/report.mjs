@@ -31,7 +31,7 @@ export function detail(r) {
 export function resultRow(report, commit, date) {
   const s = report.summary;
   const cell = (t) => `${t.passed} (${Math.round(t.rate * 100)}%)`;
-  return `| ${date} | ${commit} | ${report.platform} | ${s.total} | ${ASPECTS.map((a) => cell(s[a])).join(' | ')} | ${cell(s)} |\n`;
+  return `| ${date} | ${commit} | ${report.platform} | ${s.total} | ${ASPECTS.map((a) => cell(s[a])).join(' | ')} | ${cell(s)} | ${report.honesty?.unreported.length ?? ''} |\n`;
 }
 
 export function markdown(report, expectations) {
@@ -44,6 +44,9 @@ export function markdown(report, expectations) {
   for (const [g, t] of Object.entries(s.groups)) out.push(`| ${g} | ${t.passed}/${t.total} | ${pct(t)} |`);
   if (expectations?.regressions.length) out.push('', '**Regressions**', '', ...expectations.regressions.map((id) => `- ${id}`));
   if (expectations?.improvements.length) out.push('', '**Newly passing**', '', ...expectations.improvements.map((id) => `- ${id}`));
+  const { unreported = [], falseAlarms = [] } = report.honesty ?? {};
+  if (unreported.length) out.push('', '**Wrong, but the browser reported no gap that explains it**', '', ...unreported.map((id) => `- ${id}`));
+  if (falseAlarms.length) out.push('', '**Gaps reported in cases that match**', '', ...falseAlarms.map((g) => `- ${g}`));
   const failing = report.cases.filter((r) => r.status !== 'pass');
   if (failing.length) {
     out.push('', '<details><summary>Failing cases</summary>', '');

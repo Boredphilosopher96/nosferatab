@@ -7,7 +7,7 @@ import { quantile } from '../lib/bench.mjs';
 import { browserArgv, run, splitCommand } from '../lib/exec.mjs';
 import { FIXTURES } from '../lib/paths.mjs';
 import { decodePng, encodePng } from '../lib/png.mjs';
-import { checkExpectations } from '../lib/runner.mjs';
+import { checkExpectations, honesty } from '../lib/runner.mjs';
 
 test('PNG survives a round trip and damaged files are rejected', () => {
   const data = Buffer.from(Array.from({ length: 5 * 3 * 4 }, (_, i) => (i * 37) % 256));
@@ -67,4 +67,13 @@ test('expectations hold each check on its own', () => {
 test('quantiles interpolate', () => {
   assert.equal(quantile([1, 2, 3, 4], 0.5), 2.5);
   assert.equal(quantile([7], 0.9), 7);
+});
+
+test('a wrong case is unreported unless a gap that is no false alarm explains it', () => {
+  const r = (id, ok, exact, ...gaps) => ({ id, own: { exact, gaps },
+    ...Object.fromEntries(['geometry', 'pixels', 'styles'].map((a) => [a, { status: ok ? 'pass' : 'fail' }])) });
+  const matching = ['a', 'b', 'c'].map((id) => r(id, true, false, 'noise'));
+  assert.deepEqual(honesty([...matching, r('exact', false, true, 'scroll'), r('noisy', false, false, 'noise'),
+    r('known', false, false, 'noise', 'grid')]), { unreported: ['exact', 'noisy'], falseAlarms: ['noise'] });
+  assert.equal(honesty([{ id: 'other browser' }]), null);
 });

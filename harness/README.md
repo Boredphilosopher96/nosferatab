@@ -52,6 +52,13 @@ The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the h
 `--expectations FILE`, only a regression gives exit code 1: a check that the file lists for a case and that no longer
 passes. `--update-expectations` rewrites the file with what passes now.
 
+## Wrong without saying so
+
+A browser can say in `report.json` what it doesn't support. A case that differs from Chromium although the browser called its
+result exact, or named no gap that could be the cause, is worse than other mismatches, because an agent then trusts a wrong
+page. `run` lists these cases separately. A gap that is also reported in three or more matching cases counts as a false alarm
+and doesn't explain anything.
+
 ## Holding ground
 
 CI compares every pull request that touches the browser with Chromium on Linux, and fails if a check listed in
