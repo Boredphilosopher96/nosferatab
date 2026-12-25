@@ -145,7 +145,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `actions` | `engine/page` | M | `input` | Click, fill and the rest, with checks for visible, enabled, stable and not covered |
 | `inspect-style` | `engine/inspect` | M | `style-cascade` | Winning and losing rules; box model; why this size; what covers it |
 | `a11y` | `engine/inspect` | M | `script-dom` | Roles, names and states; outline with references |
-| `visual-diff` | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
+| `visual-diff` (done) | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
 | `lanes` | `app` | M | `cdp`, `mcp` | One process built as a C `main` plus the Blood library; lanes with up to four contexts; `--isolation`; watchdog, `stalled_ms`, `crashed`; sandbox. Measures 1, 10 and 50 contexts |
 | `video-out` | `agent/capture`, `engine/paint`, `native` | M | `paint` | Frame sinks, strip hashes, H.264 through VideoToolbox into fragmented MP4, contact sheets, CDP screencast |
 | `snapshot-start` | `native/v8` | M | `script-dom` | V8 startup snapshot with interfaces installed |

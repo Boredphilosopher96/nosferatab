@@ -52,11 +52,20 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 and their cause:
 
 ```text
-diff vs baseline/checkout.png: 1 region, 1,204 px
-  [312,480 148x36]  button#pay  e12
-    padding-top   12px -> 10px     styles/button.css:14  .btn
-    y             480 -> 478       follows from padding-top
+1204 px differ, by up to 201 of 255
+[312,478 148x38] 1204 px in div.cart e9
+  button#pay e12
+    padding-top 12px -> 10px, styles/button.css:14 .btn
+    size 148x36 -> 148x34
+  p.total e15
+    y 516 -> 514, follows from padding of button#pay
 ```
+
+**How can a PNG file know that?** `screenshot` with a path also saves a record of the page: each
+element's name, box, text and computed styles. It sits in a private chunk (`ntRD`) of the PNG, so a
+baseline stays one file that every viewer opens. `diff` pairs the elements of both pages, keeps what the
+author changed, and leaves out what only followed from it, such as inherited values. A baseline without
+a record, such as one from another browser, still gives the regions and the element around each.
 
 ## Playwright
 

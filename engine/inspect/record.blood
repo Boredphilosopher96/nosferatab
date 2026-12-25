@@ -1,0 +1,191 @@
+/// What a page consists of at one moment: its elements, their boxes and their styles. A baseline
+/// picture carries one, so that a later comparison can say what changed and not only where.
+namespace nt.inspect
+
+/// Changes with the layout of [[Record]]. Records of another version are ignored.
+const RECORD_VERSION: u32 = 1
+/// What a record may take once unpacked. Larger pages get none.
+const MAX_RECORD: u64 = 67_108_864
+const MAX_ITEMS: u64 = 200_000
+/// Characters of an element's own text that are kept. The rest counts through its hash.
+const MAX_TEXT: u64 = 60
+
+/// A border box in 1/64 CSS px, from the top left of the document.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Place { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+/// An element, or a generated box such as `::before`, which counts as a child of its element.
+@derive(bind.Pack)
+pub struct Item {
+    /// Row of the element around it, always an earlier one. The root names itself.
+    pub parent: u32
+    /// The node in the page that the record was made of, and which use of its slot.
+    pub node: u32
+    pub generation: u32
+    /// Such as `div` or `::before`.
+    pub name: str
+    pub id: str
+    pub class: str
+    /// The start of the text directly inside, white space collapsed, and a hash of all of it.
+    pub text: str
+    pub text_hash: u64
+    /// What an image shows.
+    pub source: str
+    /// `None` without a box.
+    pub place: Option<Place>
+    /// Row in `Record.styles`.
+    pub style: u32
+}
+
+@derive(bind.Pack)
+pub struct Record {
+    /// In document order.
+    pub items: Vec<Item>
+    /// The names of the properties that each style has a value for.
+    pub properties: Vec<str>
+    /// For each style, a row in `values` per property.
+    pub styles: Vec<Vec<u32>>
+    pub values: Vec<str>
+}
+
+/// Brings layout up to date first. Styles are written once for all elements that share them.
+pub fn record(mut p: nt.page.Page) -> Record needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let names = std.text.split_whitespace(SNAPSHOT_PROPERTIES)
+    let r = Record { items: [], properties: move names, styles: [], values: [] }
+    let w = Writer { props: [], style_rows: Map.new(), value_rows: std.SecureMap.with_key(p.names.key()), text: "" }
+    for n in r.properties { w.props.push(nt.css.prop_find(n) ?? nt.css.PropId.unknown()) }
+    let places = node_places(p)
+    // The row of each open ancestor.
+    let rows: Vec<u32> = Vec.filled(p.doc.bound(), std.u32.MAX)
+    let at = nt.dom.ROOT
+    while !at.is_none() && r.items.len() < MAX_ITEMS {
+        let n = p.doc.node(at)
+        let skip = n.kind == .Element && is_left_out(n.name)
+        if n.kind == .Element && !skip {
+            let row = r.items.len().to_u32()
+            rows[at.at()] = row
+            let up = if n.parent.is_none() { std.u32.MAX } else { rows[n.parent.at()] }
+            let style = w.style(mut r, p, p.styles.of(at))
+            let text = own_text(p, at)
+            r.items.push(Item {
+                parent: if up == std.u32.MAX { 0 } else { up }, node: at.raw, generation: p.doc.handle(at).generation
+                name: p.names.text(n.name).to_owned(), id: attribute(p, at, nt.base.names.ID), class: attribute(p, at, nt.base.names.CLASS)
+                text: first_units(text, MAX_TEXT), text_hash: std.hash.xxh64(text, 0), source: attribute(p, at, nt.base.names.SRC)
+                place: places[at.at()], style
+            })
+            for made in p.styles.pseudos_of(at) {
+                let name = match made.kind { .Before => "::before", .After => "::after", .Marker => "::marker", _ => { continue } }
+                let s = w.style(mut r, p, made.style)
+                r.items.push(Item { parent: row, node: at.raw, generation: 0, name, id: "", class: "", text: first_units(made.content, MAX_TEXT), text_hash: std.hash.xxh64(made.content, 0), source: "", place: .None, style: s })
+            }
+        }
+        at = if skip { p.doc.next_after(at, nt.dom.ROOT) } else { p.doc.next_in(at, nt.dom.ROOT) }
+    }
+    r
+}
+
+priv struct Writer { props: Vec<nt.css.PropId>, style_rows: Map<u32, u32>, value_rows: std.SecureMap<str, u32>, text: str }
+
+priv fn Writer.style(mut w: Writer, mut r: Record, p: nt.page.Page, id: nt.base.StyleId) -> u32 {
+    if w.style_rows.lookup(id.raw) is .Some(row) { return row }
+    let values: Vec<u32> = Vec.with_capacity<u32>(w.props.len())
+    for prop in w.props {
+        let text = ""
+        p.styles.write_computed(id, prop, mut text)
+        if w.value_rows.get_view(text) is .Some(row) { values.push(row.to_owned()) } else {
+            let row = r.values.len().to_u32()
+            values.push(row)
+            r.values.push(text.clone())
+            w.value_rows.insert(move text, row)
+        }
+    }
+    let row = r.styles.len().to_u32()
+    r.styles.push(move values)
+    w.style_rows.insert(id.raw, row)
+    row
+}
+
+/// The union of each node's boxes, by node id.
+priv fn node_places(p: nt.page.Page) -> Vec<Option<Place>> {
+    let out: Vec<Option<Place>> = Vec.filled(p.doc.bound(), .None)
+    let all = p.fragments.fragments.view_of()
+    for i in 0..all.len() {
+        let node = all[i].node
+        if node.is_none() || all[i].pseudo != .None || node.at() >= out.len() { continue }
+        let q = p.document_rect(nt.base.FragmentId { raw: i.to_u32() })
+        let here = Place { x: q.x.raw, y: q.y.raw, w: q.w.raw, h: q.h.raw }
+        out[node.at()] = .Some(if out[node.at()] is .Some(old) { old.union(here) } else { here })
+    }
+    out
+}
+
+/// Leaves out empty boxes unless both are.
+pub fn Place.union(a: Place, b: Place) -> Place {
+    if b.w == 0 && b.h == 0 { return a }
+    if a.w == 0 && a.h == 0 { return b }
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    Place { x, y, w: std.num.max(a.right(), b.right()).wrapping_sub(x), h: std.num.max(a.bottom(), b.bottom()).wrapping_sub(y) }
+}
+@overflow(wrap) @inline pub fn Place.right(a: Place) -> i32 { a.x + a.w }
+@overflow(wrap) @inline pub fn Place.bottom(a: Place) -> i32 { a.y + a.h }
+
+priv fn attribute(p: nt.page.Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
+    match p.doc.attr(node, name) { .Some(v) => v.to_owned(), .None => "" }
+}
+
+/// The text nodes directly inside, with white space collapsed.
+priv fn own_text(p: nt.page.Page, node: nt.base.NodeId) -> str {
+    let raw = ""
+    let at = p.doc.node(node).first
+    while !at.is_none() {
+        if p.doc.kind(at) == .Text {
+            raw.push(p.doc.text(at))
+            raw.push(" ")
+        }
+        at = p.doc.node(at).next
+    }
+    std.text.join(std.text.split_whitespace(raw), " ")
+}
+
+/// `None` when the page is too large to record.
+pub fn Record.to_bytes(r: Record) -> Option<Vec<u8>> {
+    let raw: Vec<u8> = []
+    raw.push_u32_le(RECORD_VERSION)
+    bind.Pack.pack(r, mut raw.items)
+    if raw.len() > MAX_RECORD { return .None }
+    .Some(std.compress.deflate.deflate_zlib_level(raw, 1))
+}
+
+/// `None` for bytes that [[Record.to_bytes]] of this version didn't make.
+pub fn Record.from_bytes(bytes: [u8]) -> Option<Record> {
+    let options = std.compress.deflate.Options { max_out: MAX_RECORD, ..std.compress.deflate.Options.default() }
+    let inflated: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(bytes, options)
+    let .Ok(raw) = move inflated else { return .None }
+    if raw.len() < 4 || std.bytes.load_u32_le(raw, 0) != RECORD_VERSION { return .None }
+    let body = raw.view_of()[4..]
+    let r: Record = try {
+        let reader = bind.reader(body)?
+        let r = bind.Pack.unpack<Record>(body, mut reader)?
+        bind.finished(body, reader)?
+        r
+    } catch {
+        bind.TooLarge => return .None
+        std.Malformed => return .None
+    }
+    if r.is_sound() { .Some(move r) } else { .None }
+}
+
+/// Whether every row number leads somewhere, since a baseline is a file that anyone may have edited.
+priv fn Record.is_sound(r: Record) -> bool {
+    for i in 0..r.items.len() {
+        let up = r.items[i].parent.to_u64()
+        if up > i || up == i && i != 0 || r.items[i].style.to_u64() >= r.styles.len() { return false }
+    }
+    for s in r.styles {
+        if s.len() != r.properties.len() { return false }
+        for v in s { if v.to_u64() >= r.values.len() { return false } }
+    }
+    r.items.len() <= MAX_ITEMS
+}
