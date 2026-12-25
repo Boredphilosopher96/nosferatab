@@ -85,12 +85,20 @@ struct Failure {
   uint32_t line = 0, column = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+// A call of import() that waits for its module.
+struct Import {
+  uint32_t world;
+  std::string specifier, referrer;
+  v8::Global<v8::Promise::Resolver> promise;
+};
+
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
   std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
   std::vector<uint64_t> dead_objects, dead_trees;
   std::deque<Report> reports;
+  std::deque<Import> imports;
 };
 struct Frame {
   const Method *method;  // or NULL for a plain function
@@ -124,6 +132,7 @@ struct nt_v8_rt {
   Frame *frame = nullptr;
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
+  Import import;  // the one taken last, for its texts
   Failure failure;
   Report taken;
   std::string lent;
