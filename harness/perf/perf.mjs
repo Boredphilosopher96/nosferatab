@@ -12,7 +12,7 @@ import { env, fetchDemo, freePort, Page, Server, subjects } from './browsers.mjs
 
 const { values: o } = parseArgs({
   options: {
-    browsers: { type: 'string', default: 'chrome,lightpanda' }, browser: { type: 'string' },
+    browsers: { type: 'string', default: 'chrome,lightpanda,none' }, browser: { type: 'string' },
     only: { type: 'string' }, runs: { type: 'string', default: '15' }, out: { type: 'string', default: path.join(OUT, 'perf.json') },
   },
 });
@@ -76,6 +76,8 @@ async function campfire(page, base) {
   const r = JSON.parse(await page.eval(CAMPFIRE_READ));
   if (r.price !== '$244.99' || r.related.length !== 3 || r.reviews.length !== 3) throw new Error(`wrong page: ${JSON.stringify(r)}`);
 }
+
+const spread = (t) => { const s = [...t].sort((a, b) => a - b); return [round(quantile(s, 0.5)), round(quantile(s, 0.95))]; };
 
 const DOM_WORK = `(() => {
   const time = (f) => { const t = performance.now(); f(); return performance.now() - t; };
@@ -144,7 +146,7 @@ const suites = {
     }
     const peak = await stop();
     page.close();
-    return { loadMs: round(median(t)), meanMs: round(t.reduce((a, b) => a + b) / t.length), peakMB: MB(peak.bytes), privateMB: MB(peak.privateBytes), cpuMsPerLoad: round(peak.cpuMs / 100), processes: peak.processes };
+    return { loadMs: round(median(t)), loadP95Ms: spread(t)[1], meanMs: round(t.reduce((a, b) => a + b) / t.length), peakMB: MB(peak.bytes), privateMB: MB(peak.privateBytes), cpuMsPerLoad: round(peak.cpuMs / 100), processes: peak.processes };
   }),
   // Lightpanda's published crawl, on the local copy: every page of the site, several at a time.
   async crawl(s, base) {
@@ -205,6 +207,54 @@ const suites = {
     page.close();
     return out;
   }),
+  // Everything an agent waits for, one step at a time, as median and 95th percentile.
+  steps: (s, base) => withServer(s, async (server) => {
+    const t = {}, n = runs * 10;
+    const step = async (name, f) => { const t0 = performance.now(); const r = await f(); (t[name] ??= []).push(performance.now() - t0); return r; };
+    const url = `${base}/fixtures/00-bench/card.html`;
+    const real = s.id !== 'none';
+    for (let i = -5; i < n; i++) {
+      if (i === 0) for (const k in t) delete t[k]; // the first five warm up
+      const page = await step('connect', () => Page.open(server));
+      await step('open', () => page.create());
+      await step('navigate', () => page.goto(url));
+      await step('evaluate', () => page.eval('1'));
+      await page.eval("document.querySelector('button').addEventListener('click', (e) => { e.target.textContent = 'Opened'; e.target.closest('.card').style.width = '300px' }); 1");
+      const at = real ? JSON.parse(await page.eval("(() => { const r = document.querySelector('button').getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]) })()")) : [1, 1];
+      await step('clickToResult', async () => {
+        const mouse = (type) => page.send('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 });
+        await Promise.all([mouse('mousePressed'), mouse('mouseReleased')]);
+        const r = await page.eval("document.querySelector('button').textContent");
+        if (real && r !== 'Opened') throw new Error(`the click did not arrive: ${r}`);
+      });
+      await step('styleLookup', () => page.eval("(() => { const c = getComputedStyle(document.querySelector('button')); return [c.color, c.padding, c.width, c.fontSize].join() })()"));
+      await step('close', () => page.destroy());
+      page.close();
+    }
+    return Object.fromEntries(Object.entries(t).flatMap(([k, v]) => { const [m, p] = spread(v); return [[`${k}Ms`, m], [`${k}P95Ms`, p]]; }));
+  }),
+  // Video: change the page, and wait until the frame that shows it has arrived over the screencast.
+  video: (s, base) => (s.pixels ? withServer(s, async (server) => {
+    const page = await Page.open(server), t = [];
+    await page.create();
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+    await page.goto(`${base}/fixtures/00-bench/card.html`);
+    let frame = page.event('Page.screencastFrame');
+    await page.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
+    const ack = async () => { const f = await frame; frame = page.event('Page.screencastFrame'); await page.send('Page.screencastFrameAck', { sessionId: f.sessionId }); };
+    await ack();
+    // Frames that show nothing new may follow the first one.
+    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 120; i++) {
+      const t0 = performance.now();
+      await page.eval(`document.querySelector('.card').style.background = 'rgb(${i + 1}, 200, 200)'`);
+      await ack();
+      t.push(performance.now() - t0);
+    }
+    page.close();
+    const [m, p] = spread(t);
+    return { frameMs: m, frameP95Ms: p, framesPerSecond: round(1000 / m) };
+  }) : null),
   // DOM and script work inside the page, with nothing drawn. Best of 5.
   dom: (s, base) => withServer(s, async (server) => {
     const page = await Page.open(server);
@@ -223,6 +273,7 @@ const result = { platform: PLATFORM, cpu: os.cpus()[0]?.model, cores: os.cpus().
 for (const s of await subjects(o.browsers.split(','), o.browser)) {
   const r = (result.browsers[s.name] = {});
   for (const name of wanted) {
+    if (s.only && !s.only.includes(name)) continue;
     try { r[name] = await suites[name](s, web.url); } catch (e) { r[name] = { error: e.message }; }
     console.error(s.id, name, JSON.stringify(r[name]));
   }

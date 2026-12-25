@@ -86,6 +86,15 @@ export async function subjects(names, own) {
         pixels: false,
       };
     },
+    // The floor: a server that answers without doing anything. See null-browser.mjs.
+    async none() {
+      return {
+        name: 'no browser',
+        serve: (port) => [process.execPath, path.join(HERE, 'null-browser.mjs'), '--port', String(port)],
+        only: ['steps', 'campfire'],
+        pixels: false,
+      };
+    },
     async nosferatab() {
       if (!own) throw new Error('nosferatab needs --browser PATH');
       return {

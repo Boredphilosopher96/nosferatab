@@ -24,7 +24,19 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `crawl` | Lightpanda's published crawl of 939 pages, over 1 and 10 connections, from a local copy | both |
 | `many` | Memory with 0, 1, 10 and 50 pages open, 2 seconds after loading | both |
 | `update` | Change a class on an open page of 1,000 elements, then read a box or take a screenshot | both, pixels only Chromium |
+| `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
+| `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
 | `dom` | Building, walking, selecting and parsing 20,000 rows, and a loop without DOM, timed in the page | both |
+
+## The floor
+
+`--browsers none` starts `null-browser.mjs`, which answers every command at once and makes the same
+requests as the page would. It shows what the test client, the sockets and the web server take, which no
+browser can remove. A browser's own time is roughly its figure minus this one. For a page opened, loaded and read in 11
+commands, that floor is a large part of Lightpanda's whole time.
+
+`floor/pages.cc` answers the same question for memory: what one more page with script costs V8, by how
+many pages share an isolate.
 
 ## Fairness
 

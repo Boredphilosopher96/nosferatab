@@ -4,43 +4,13 @@
 //   lazy    the same, each built when a script first names it. The script here uses 10
 //   snap    the interfaces come out of a startup snapshot
 // Memory is what the process adds: phys_footprint on macOS, anonymous memory on Linux.
-#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <string>
-#include "v8.h"
-#include "v8-snapshot.h"
-#ifdef __APPLE__
-#include <mach/mach.h>
-static double megabytes() {
-  task_vm_info_data_t i;
-  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-  task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n);
-  return double(i.phys_footprint) / 1048576;
-}
-#else
-static double megabytes() {
-  FILE *f = fopen("/proc/self/smaps_rollup", "r");
-  char l[256];
-  unsigned long kb = 0;
-  while (fgets(l, sizeof l, f) && sscanf(l, "Anonymous: %lu", &kb) != 1) {}
-  fclose(f);
-  return double(kb) / 1024;
-}
-#endif
-extern "C" {
-v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int, bool);
-v8::ArrayBuffer::Allocator *v8__ArrayBuffer__Allocator__NewDefaultAllocator();
-}
+#include "common.h"
 using namespace v8;
 
-static double now() {
-  timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
-}
 static double start, last_time, last_mb, spent_measuring;
 static void mark(const char *stage) {
   double t = now(), m = megabytes();
