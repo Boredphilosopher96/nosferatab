@@ -23,23 +23,27 @@ pub fn give_paragraph(mut w: Work, container: BoxId, move s: Prepared) {
     w.inlines.paragraphs.rows[(row - 1).to_u64()] = move s
 }
 
+/// An open inline element.
+@derive(Copy)
+priv struct Around { look: u32, style: nt.base.StyleId }
+
 /// Walks the container's content in tree order. Ports InlineNode::CollectInlines.
 priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs { nt.text.Shaper } {
     let root = w.inlines.looks.find(input.styles, mut w.text, input.boxes.get(container).style)
     let rtl = w.inlines.looks.at(root).rtl
     let b = ItemsBuilder.new()
     let at = input.boxes.get(container).first
-    // Rows of the looks of the open elements.
-    let around: Vec<u32> = [root]
+    let around: Vec<Around> = [Around { look: root, style: input.boxes.get(container).style }]
     while !at.is_none() {
         let row = input.boxes.get(at)
         let look = w.inlines.looks.find(input.styles, mut w.text, row.style)
         let mark = InlineKind.Atomic
         if row.has(FLOATING) { mark = .Float }
+        else if row.has(OUTSIDE_MARKER) { mark = .Ignored }
         else if row.has(OUT_OF_FLOW) { mark = .OutOfFlow }
         else {
             match row.kind {
-                .Text => mark = .Text
+                .Text | .Symbol => mark = .Text
                 .Break => mark = .NewLine
                 .WordBreak => mark = .BreakHint
                 .Inline => mark = .Open
@@ -47,7 +51,15 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
             }
         }
         match mark {
-            .Text => b.text(input.text(row), w.inlines.looks, at, look)
+            .Text => {
+                let marks = text_marks(input.styles, row.style, around[around.len() - 1].style)
+                b.enter_bidi(marks, at, look)
+                b.text(input.text(row), w.inlines.looks, at, look)
+                if row.kind == .Symbol { b.mark_symbol() }
+                b.exit_bidi(marks, at, look)
+            }
+            // The marker beside a list item is not in its lines.
+            .Ignored => ()
             .NewLine => b.line_break(at, look)
             .BreakHint => b.word_break(at, look)
             .Float => b.float(at, look)
@@ -55,21 +67,22 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
             .BlockInside => b.block_inside(at, look)
             .Open => {
                 if around.len() < MAX_DEPTH.to_u64() {
+                    let marks = bidi_marks(input.styles, row.style)
+                    b.enter_bidi(marks, at, look)
                     b.open(at, look)
-                    if flips(w.inlines.looks, look, around[around.len() - 1]) { b.isolate(w.inlines.looks.at(look).rtl, at, look) }
                 } else { w.ledger.note(.Layout, .Visual, "layout.inline.depth", row.node) }
-                around.push(look)
+                around.push(Around { look, style: row.style })
                 if !row.first.is_none() {
                     at = row.first
                     continue
                 }
-                end_inline(mut b, w.inlines.looks, mut around, at)
+                end_inline(mut b, input.styles, mut around, at)
             }
             _ => b.atomic(at, look)
         }
         while !at.is_none() && input.boxes.get(at).next.is_none() {
             at = input.boxes.get(at).parent
-            if at == container { at = BoxId.none() } else { end_inline(mut b, w.inlines.looks, mut around, at) }
+            if at == container { at = BoxId.none() } else { end_inline(mut b, input.styles, mut around, at) }
         }
         if !at.is_none() { at = input.boxes.get(at).next }
     }
@@ -78,13 +91,37 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
     done
 }
 
-/// The element runs the other way than what is around it.
-priv fn flips(looks: Looks, inner: u32, outer: u32) -> bool { looks.at(inner).rtl != looks.at(outer).rtl }
+/// What stands around an element in the bidi algorithm: up to two characters before it and as many
+/// after it, or 0. Ports EnterInline, which follows the table in CSS Writing Modes.
+priv fn bidi_marks(styles: nt.style.Styles, id: nt.base.StyleId) -> [u32; 4] {
+    let none: [u32; 4] = [0, 0, 0, 0]
+    if styles.style(id).rare == 0 { return none }
+    let .Some(.Kw(k)) = styles.rare_of(id).get(nt.css.prop.UNICODE_BIDI) else { return none }
+    let rtl: u32 = if styles.text_of(id).rtl { 1 } else { 0 }
+    match k.raw {
+        nt.css.kw.EMBED => [0x202a + rtl, 0, 0x202c, 0]
+        nt.css.kw.BIDI_OVERRIDE => [0x202d + rtl, 0, 0x202c, 0]
+        nt.css.kw.ISOLATE => [0x2066 + rtl, 0, 0x2069, 0]
+        nt.css.kw.PLAINTEXT => [0x2068, 0, 0x2069, 0]
+        nt.css.kw.ISOLATE_OVERRIDE => [0x2068, 0x202d + rtl, 0x202c, 0x2069]
+        _ => none
+    }
+}
 
-priv fn end_inline(mut b: ItemsBuilder, looks: Looks, mut around: Vec<u32>, box: BoxId) {
-    let look = around[around.len() - 1]
+/// Text in a `display: contents` element that changes inherited properties stands in an anonymous
+/// inline box, which keeps `unicode-bidi`. Ports CreateInlineWrapperStyleForDisplayContentsIfNeeded.
+priv fn text_marks(styles: nt.style.Styles, id: nt.base.StyleId, around: nt.base.StyleId) -> [u32; 4] {
+    let none: [u32; 4] = [0, 0, 0, 0]
+    if id == around || styles.box_of(id).display != .Contents { return none }
+    let (a, b) = (styles.style(id), styles.style(around))
+    if a.font == b.font && a.text == b.text && a.rare_inherited == b.rare_inherited && a.vars == b.vars { return none }
+    bidi_marks(styles, id)
+}
+
+priv fn end_inline(mut b: ItemsBuilder, styles: nt.style.Styles, mut around: Vec<Around>, box: BoxId) {
+    let a = around[around.len() - 1]
     around.truncate(around.len() - 1)
     if around.len() >= MAX_DEPTH.to_u64() { return }
-    if flips(looks, look, around[around.len() - 1]) { b.end_isolate(box, look) }
-    b.close(box, look)
+    b.close(box, a.look)
+    b.exit_bidi(bidi_marks(styles, a.style), box, a.look)
 }

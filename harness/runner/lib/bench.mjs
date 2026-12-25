@@ -69,6 +69,7 @@ async function measure({ name, argv, startArgv, ready }, pages, { runs, exe, tim
         exitMs: stats(timed.map((m) => m.exitMs)),
         peakBytes: stats(sampled.map((m) => m.peakBytes)),
         processes: Math.max(...sampled.map((m) => m.processes)),
+        unreadable: Math.max(...sampled.map((m) => m.unreadable)),
       };
     }
     return result;
@@ -80,9 +81,9 @@ async function chromiumSubject() {
   const exe = await fetchChromium('chrome-headless-shell');
   return {
     name: `chrome-headless-shell ${PIN.version}`,
-    argv: (c, dir) => [exe, ...chromiumFlags(path.join(dir, 'profile'), c.dpr), `--window-size=${c.width},${c.height}`,
+    argv: (c, dir) => [exe, ...chromiumFlags(path.join(dir, 'profile')), `--force-device-scale-factor=${c.dpr}`, `--window-size=${c.width},${c.height}`,
       `--screenshot=${path.join(dir, 'screenshot.png')}`, c.url],
-    startArgv: (dir) => [exe, ...chromiumFlags(path.join(dir, 'profile'), 1), '--remote-debugging-port=0'],
+    startArgv: (dir) => [exe, ...chromiumFlags(path.join(dir, 'profile')), '--remote-debugging-port=0'],
     ready: 'DevTools listening on',
   };
 }
@@ -108,15 +109,19 @@ export async function bench(pages, { command, startCommand, ready, runs, timeout
 export function benchTable({ baseline, candidate }) {
   const ms = (s) => (s ? `${s.median.toFixed(1)} ms` : '-');
   const mb = (s) => (s ? `${(s.median / 1048576).toFixed(1)} MB` : '-');
+  // A process whose memory the system refused to report makes the total too low, so say so.
+  const memory = (p) => (p ? `${mb(p.peakBytes)} in ${p.processes} process${p.processes === 1 ? '' : 'es'}${
+    p.unreadable ? ` (${p.unreadable} unreadable)` : ''}` : '-');
   const rows = [['Metric', baseline.name, ...(candidate ? [candidate.name, 'Chromium / candidate'] : [])]];
-  const add = (label, format, base, cand) => rows.push([label, format(base),
-    ...(candidate ? [format(cand), base && cand ? `${(base.median / cand.median).toFixed(2)}x` : '-'] : [])]);
+  const row = (label, a, b, base, cand) => rows.push([label, a,
+    ...(candidate ? [b, base && cand ? `${(base.median / cand.median).toFixed(2)}x` : '-'] : [])]);
+  const add = (label, format, base, cand) => row(label, format(base), format(cand), base, cand);
   add('startup', ms, baseline.startup, candidate?.startup);
   for (const id in baseline.pages) {
     const b = baseline.pages[id], c = candidate?.pages[id];
     add(`${id}: time to screenshot`, ms, b.screenshotMs, c?.screenshotMs);
     add(`${id}: time to exit`, ms, b.exitMs, c?.exitMs);
-    add(`${id}: peak memory`, mb, b.peakBytes, c?.peakBytes);
+    row(`${id}: peak memory`, memory(b), memory(c), b.peakBytes, c?.peakBytes);
   }
   const line = (r) => `| ${r.join(' | ')} |`;
   return [line(rows[0]), line(rows[0].map((_, i) => (i ? '---:' : '---'))), ...rows.slice(1).map(line)].join('\n');
