@@ -46,6 +46,7 @@
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkImageFilters.h"
 #include "include/encode/SkPngEncoder.h"
+#include "include/utils/SkNoDrawCanvas.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
 #include "include/ports/SkTypeface_mac.h"
@@ -605,6 +606,127 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
   }
 }
 
+// Skips what lies outside of the part of the page that is being drawn, before anything is made for Skia.
+// Most of a page does, and each part goes through the whole list.
+class Cull {
+ public:
+  explicit Cull(const SkCanvas &canvas) : canvas_(canvas) {}
+  bool skips(uint32_t op, const uint8_t *p, size_t n) {
+    SkRect r;
+    switch (op) {
+      case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: r = rect_at(p, 0); break;
+      case kStrokeRect: r = grown(rect_at(p, 0), number(p, 4)); break;
+      case kStrokeRRect: r = grown(rect_at(p, 0), number(p, 12)); break;
+      case kImage: r = rect_at(p, 5); break;
+      case kGlyphs: r = glyphs(p, n); break;
+      default:
+        moved_ = true;
+        return false;
+    }
+    if (moved_) shown_ = canvas_.getLocalClipBounds();
+    moved_ = false;
+    return r.fRight <= shown_.fLeft || r.fLeft >= shown_.fRight || r.fBottom <= shown_.fTop || r.fTop >= shown_.fBottom;
+  }
+
+ private:
+  static SkRect grown(SkRect r, float by) { return r.makeOutset(std::abs(by), std::abs(by)); }
+  // Glyphs reach out of their font size, but not further than GLYPH_REACH in engine/paint/strips.blood.
+  static SkRect glyphs(const uint8_t *p, size_t n) {
+    if (n < 6) return SkRect::MakeEmpty();
+    float left = number(p, 4), top = number(p, 5), right = left, bottom = top;
+    for (size_t i = 6; i < n; i += 3) {
+      float x = number(p, i + 1), y = number(p, i + 2);
+      left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
+    }
+    return grown(SkRect::MakeLTRB(left, top, right, bottom), number(p, 1) * 3.0f);
+  }
+  const SkCanvas &canvas_;
+  SkRect shown_;
+  bool moved_ = true;
+};
+
+// Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
+// start at these words.
+bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, float scale, const std::vector<uint32_t> *kept) {
+  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
+  // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
+#ifdef __APPLE__
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
+#else
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
+#endif
+  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
+  if (!canvas) return false;
+  canvas->translate(SkScalar(-x), SkScalar(-y));
+  canvas->scale(scale, scale);
+  Cull cull(*canvas);
+  auto play = [&](size_t at) {
+    uint32_t head = word(list, at), op = head & 0xff;
+    const uint8_t *p = list + (at + 1) * 4;
+    if (!cull.skips(op, p, head >> 8)) draw(*canvas, op, p, head >> 8);
+    return at + 1 + (head >> 8);
+  };
+  if (kept) {
+    for (uint32_t at : *kept) play(at);
+  } else {
+    for (size_t at = 0; at < words;) at = play(at);
+  }
+  canvas->restoreToCount(1);
+  return true;
+}
+
+// The operations that matter to `area` of the page, by the words where they start.
+void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, std::vector<uint32_t> &kept) {
+  SkNoDrawCanvas canvas(area.width(), area.height());
+  canvas.translate(SkIntToScalar(-area.x()), SkIntToScalar(-area.y()));
+  canvas.scale(scale, scale);
+  Cull cull(canvas);
+  kept.clear();
+  // Filters bring in what is drawn elsewhere, so nothing in such a layer is left out. This is how many
+  // layers and saves are open, counted from the filter.
+  size_t filtered = 0;
+  for (size_t at = 0; at < words;) {
+    uint32_t head = word(list, at), op = head & 0xff;
+    const uint8_t *p = list + (at + 1) * 4;
+    size_t n = head >> 8;
+    if (filtered) {
+      kept.push_back(uint32_t(at));
+      if (op == kSave || op == kLayer || op == kFilterLayer) filtered++;
+      if (op == kRestore) filtered--;
+    } else if (!cull.skips(op, p, n)) {
+      kept.push_back(uint32_t(at));
+      switch (op) {
+        case kSave: case kRestore: case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); break;
+        case kLayer: canvas.save(); break;
+        case kFilterLayer: filtered = 1; break;
+        default: break;
+      }
+    }
+    at += 1 + n;
+  }
+}
+
+void copy_rows(const SkPixmap &from, int32_t x, int32_t y, uint8_t *to, uint32_t stride, int32_t w, int32_t h) {
+  for (int32_t i = 0; i < h; i++) memcpy(to + size_t(i) * stride, from.addr32(x, y + i), size_t(w) * 4);
+}
+
+// Draws one row of tiles like Chromium's compositor (cc/tiles/picture_layer_tiling.cc): each tile by
+// itself, and each overlaps its neighbors by 2 px, of which it shows one. Skia draws a curve a little
+// differently when the edge of the canvas cuts it, so this gives the same pixels where tiles meet.
+bool draw_tiles(const uint8_t *list, size_t words, const nt_sk_tile &t, int32_t across, uint8_t *pixels, uint32_t stride) {
+  std::vector<uint32_t> kept, edge(static_cast<size_t>(t.h));
+  keep_near(list, words, SkIRect::MakeXYWH(t.x, t.y, t.w, t.h), t.scale, kept);
+  for (int32_t x = 0; x == 0 || x + 1 < t.w; x += across - 2) {
+    SkPixmap part(pixel_info(uint32_t(std::min(across, t.w - x)), uint32_t(t.h)), pixels + size_t(x) * 4, stride);
+    // The first column is the last one that the tile before shows.
+    for (int32_t y = 0; x && y < t.h; y++) edge[size_t(y)] = *part.addr32(0, y);
+    part.erase(SK_ColorTRANSPARENT);
+    if (!draw_part(list, words, part, int64_t(t.x) + x, t.y, t.scale, &kept)) return false;
+    for (int32_t y = 0; x && y < t.h; y++) *part.writable_addr32(0, y) = edge[size_t(y)];
+  }
+  return true;
+}
+
 SkString string(const uint8_t *p, size_t n) { return SkString(reinterpret_cast<const char *>(p), n); }
 
 // Counts everything, and keeps what fits.
@@ -806,43 +928,27 @@ void nt_sk_image_drop(uint32_t id) {
   images().rows.erase(id);
 }
 
-int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
+int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   bool looks = false;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words, looks)) return 0;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
-  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
-  // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
-#ifdef __APPLE__
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
-#else
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
-#endif
-  // Pixels outside the tile's own size exist only as padding of the rows.
+  // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
+  if (!looks && across > 2) return draw_tiles(list, words, *t, int32_t(std::min(across, 1u << 20)), pixels, stride);
+  if (across) SkPixmap(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride).erase(SK_ColorTRANSPARENT);
   int64_t top = t->y, bottom = top + t->h;
   if (looks) add_seen_rows(list, words, *t, top, bottom);
-  std::unique_ptr<SkCanvas> canvas;
-  SkBitmap taller;
   if (bottom - top == t->h) {
-    canvas = SkCanvas::MakeRasterDirect(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride, &props);
-  } else {
-    if (!taller.tryAllocPixels(pixel_info(uint32_t(t->w), uint32_t(bottom - top)))) return 0;
-    taller.eraseColor(SK_ColorTRANSPARENT);
-    canvas = std::make_unique<SkCanvas>(taller, props);
+    // Pixels outside the tile's own size exist only as padding of the rows.
+    SkPixmap out(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride);
+    return draw_part(list, words, out, t->x, top, t->scale, nullptr);
   }
-  if (!canvas) return 0;
-  canvas->translate(SkIntToScalar(-t->x), SkScalar(-top));
-  canvas->scale(t->scale, t->scale);
-  for (size_t at = 0; at < words;) {
-    uint32_t head = word(list, at++);
-    draw(*canvas, head & 0xff, list + at * 4, head >> 8);
-    at += head >> 8;
-  }
-  canvas->restoreToCount(1);
-  if (!taller.drawsNothing()) {
-    for (int32_t y = 0; y < t->h; y++) memcpy(pixels + size_t(y) * stride, taller.getAddr32(0, int(t->y - top + y)), size_t(t->w) * 4);
-  }
+  SkBitmap taller;
+  if (!taller.tryAllocPixels(pixel_info(uint32_t(t->w), uint32_t(bottom - top)))) return 0;
+  taller.eraseColor(SK_ColorTRANSPARENT);
+  if (!draw_part(list, words, taller.pixmap(), t->x, top, t->scale, nullptr)) return 0;
+  copy_rows(taller.pixmap(), 0, int32_t(t->y - top), pixels, stride, t->w, t->h);
   return 1;
 }
 

@@ -399,26 +399,50 @@ priv fn paint_symbol(mut l: List, styles: nt.style.Styles, id: nt.base.StyleId, 
     l.fill_rrect(disc, color)
 }
 
-/// Strips of at least this many rows. Every strip reads the whole list, so thin ones waste time.
-priv const STRIP_ROWS: u32 = 128
-/// A tall page gets taller strips instead of more of them.
-priv const MAX_STRIPS: u32 = 64
+/// Chromium's tiles for a page of this size: cc/layers/tile_size_calculator.cc, without a GPU. A small
+/// page is one tile, and a narrow or low one has longer tiles.
+priv fn raster_tile(width: u32, height: u32) -> (u32, u32) {
+    if width < 512 && height < 512 { return (512, 512) }
+    (if height < 256 { 512 } else { 256 }, if width < 256 { 512 } else { 256 })
+}
 
 /// Draws the top left `width` by `height` px of the page. Answers false when the raster refused, or
-/// `pixels` is too small. Strips of rows are drawn at the same time, each straight into its place, so
-/// there is nothing to join.
+/// `pixels` is too small. The px come from the same tiles as in Chromium, which overlap: a row of tiles
+/// starts 2 px above the end of the one before, and of those 2 px each row shows its own. So every other
+/// row of tiles is drawn at the same time, straight into its place, and the rest after that.
 pub fn raster_page(list: List, width: u32, height: u32, scale: f32, mut pixels: [u8], stride: u32) -> bool needs { Raster, std.tasks.Tasks } {
     if width == 0 || height == 0 { return true }
     let line = width.to_u64() * 4
     let need = (height.to_u64() - 1) * stride.to_u64() + line
     if stride.to_u64() < line || pixels.len() < need || width > 0x7fff_ffff || height > 0x7fff_ffff { return false }
-    let rows = std.num.max(STRIP_ROWS, (height - 1) / MAX_STRIPS + 1)
     let bytes = list.view_of()
+    let (across, down) = raster_tile(width, height)
+    let step = down - 2
     let refused = std.sync.Atomic.new(false)
-    std.tasks.par_for_chunks_mut(mut pixels[0..need], rows.to_u64() * stride.to_u64(), |k, mut strip| {
-        let y = k.to_u32() * rows
-        let tile = Tile { x: 0, y: y.to_i32(), w: width.to_i32(), h: std.num.min(rows, height - y).to_i32(), scale }
-        if !Raster.replay(bytes, tile, mut strip, stride) { refused.store(true, .Relaxed) }
-    })
+    for turn in 0..2u32 {
+        let first = turn * step
+        // The last row of tiles shows its lower edge too, so 1 px more doesn't need another.
+        if turn > 0 && first + 1 >= height { break }
+        std.tasks.par_for_chunks_mut(mut pixels[first.to_u64() * stride.to_u64()..need], (2 * step).to_u64() * stride.to_u64(), |k, mut strip| {
+            let y = first + k.to_u32() * 2 * step
+            if y > 0 && y + 1 >= height { return }
+            let h = std.num.min(down, height - y)
+            // The rows that the tiles above and below show.
+            let above: Vec<u8> = if turn > 0 { row_of(strip, 0, line) } else { [] }
+            let below: Vec<u8> = if turn > 0 && y + down <= height { row_of(strip, (down - 1).to_u64() * stride.to_u64(), line) } else { [] }
+            let tile = Tile { x: 0, y: y.to_i32(), w: width.to_i32(), h: h.to_i32(), scale }
+            if !Raster.replay_tiles(bytes, tile, across, mut strip, stride) { refused.store(true, .Relaxed) }
+            for i in 0..above.len() { strip[i] = above[i] }
+            let at = (down - 1).to_u64() * stride.to_u64()
+            for i in 0..below.len() { strip[at + i] = below[i] }
+        })
+    }
     !refused.load(.Relaxed)
+}
+
+priv fn row_of(pixels: [u8], at: u64, line: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(line)
+    for i in at..at + line { out.push(pixels[i]) }
+    out
 }
