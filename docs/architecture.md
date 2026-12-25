@@ -94,22 +94,40 @@ flowchart LR
   R -->|nt.proto over a socket| W1
   R --> W2
   R --> S
-  subgraph W1[Worker: one browser context]
+  subgraph W1[Worker: one or more browser contexts]
     direction TB
-    M[Main thread: page, V8, style, layout] --> RT[Raster threads]
+    M[Page thread per context: page, V8, style, layout] --> RT[Raster threads]
     N[Network thread] --> M
     RT --> E[Encode thread]
   end
-  W2[Worker: another context]
+  W2[Worker: other contexts]
   S[Spare worker, already warm]
 ```
 
-**Why processes, when one would be smaller?** A failed bounds check in Blood ends its process, and
-`defer` does not run. In a single process, one bad page would end every test. With a worker per
-browser context, the broker answers `crashed`, with the trap and the command that caused it, and
-starts another. A browser context is also what Playwright isolates tests by. The binary and V8's
-startup snapshot are shared, so a worker costs its heaps, not a whole browser. The broker keeps one
-spare worker warm, so a new context does not wait for a start.
+**How many contexts should share a process?** A failed bounds check in Blood ends its process, and
+`defer` does not run. So in one shared process, one bad page would end every test. With a process for
+each context, 25 contexts spend 66 MB on V8 alone, which is Chromium's whole memory divided by ten.
+
+| Layout, 25 contexts | V8's private memory | One crash ends |
+|---|---|---|
+| A process each | 66 MB | 1 context |
+| **Six processes, about four each** | **37 MB** | **4 or 5 contexts** |
+| One process | 29 MB | All 25 |
+
+We take the middle. The broker starts a new worker for each context until six are running, then uses
+the least loaded one, and starts more when all have eight. So up to six parallel agents are fully
+isolated. After a crash the broker answers `crashed` to each context of that worker, with the trap and
+the command that caused it, and names the one at fault. `--contexts-per-worker 1` restores full
+isolation at the price in the table.
+
+Inside a worker each context has its own thread and its own V8 isolate, so contexts run in parallel
+and one that loops forever does not stop its neighbors. Font data, glyphs and the network cache's
+immutable parts are shared. A browser context is what Playwright isolates tests by, so pages within
+one context share its isolate. The numbers are from a Linux machine and are in
+[performance](performance.md); the Mac's decide.
+
+**V8 starts late.** A worker starts V8 when a page has script or an agent evaluates some. A static page
+never pays for it. The broker keeps one spare worker with V8 warm, so a new context does not wait.
 
 Milestone 1 runs everything in one process. That works because commands are plain data
 (`agent/proto/commands.blood`) from the first day, so moving a page to another process changes who
@@ -119,10 +137,14 @@ carries the bytes and nothing else.
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Main | The page, V8, style, layout, building the display list | Calls |
-| Raster, one per performance core | Nothing. Each reads the finished display list and writes its own tile | `PoolTasks`, disjoint slices |
+| Page, one per context | The page, V8, style, layout, building the display list | Calls |
+| Raster, one per performance core, shared by the worker | One band of pixels. Each reads the finished display list, draws a band and compresses it | `PoolTasks`, disjoint slices |
 | Network | libcurl's handles | A channel of `nt.net.Event` |
 | Encode, only for video | The video encoder | A channel of frames |
+
+**No full frame exists** unless a command compares or records. Drawing and compressing one band at a
+time keeps a 1280x720 picture (3.7 MB of pixels) down to one small band per thread, and the data is
+still in the processor's cache when the encoder reads it.
 
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
@@ -271,7 +293,7 @@ instead of corrupting memory.
 
 | Topic | Decision |
 |---|---|
-| Bindings | A table of interfaces and members, one C++ callback, one Blood `match`. No C++ per method. Hot getters can get a V8 fast call later |
+| Bindings | A table of interfaces and members, one C++ callback, one Blood `match`. No C++ per method. Hot getters read the node table through a V8 fast call: 7 ns against 10 for a plain callback, before the page handle's 20 |
 | Strings | UTF-8 in Blood. ASCII, the common case, copies straight into V8. A lone surrogate becomes U+FFFD and is recorded in the ledger |
 | Offsets | The DOM counts UTF-16 units, so bindings convert. ASCII text needs no conversion |
 | Page handle | A `u64` from `std.hot`, checked for type, thread and reuse. It costs about 20 ns a call on our Linux test machine |
@@ -303,8 +325,9 @@ Pages under test are mostly the user's own, but they load third-party code, so t
 - Workers run in a macOS sandbox: network, their socket, fonts and the output folder.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the worker.
-- V8 comes prebuilt without its own sandbox or pointer compression. The process boundary is the
-  defense, and uncompressed pointers cost memory. Building V8 ourselves is a later option.
+- V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
+  process boundary is the defense. A hostile page can therefore reach the other contexts of its
+  worker, so contexts that must not trust each other need `--contexts-per-worker 1`.
 - Blood is pre-alpha with known gaps in its ownership checker. CI pins one version, and the risky
   pieces, parsers and the page handle, get fuzz tests.
 
