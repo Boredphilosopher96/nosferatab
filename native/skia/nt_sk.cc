@@ -1,4 +1,5 @@
 #include "nt_sk.h"
+#include "nt_sk_canvas.h"
 
 #include <cmath>
 #include <condition_variable>
@@ -384,15 +385,16 @@ void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
     canvas.clipRect({x[i] - reach, top - 1, x[i + 1] + reach, bottom + 1}, SkClipOp::kDifference, false);
 }
 void draw_image(SkCanvas &canvas, const uint8_t *p) {
-  auto i = images().get(word(p, 0));
+  sk_sp<SkImage> i = nt_sk_canvas_image(word(p, 0));
+  if (!i) i = nt_sk_picture(word(p, 0));
   if (!i) return;
   SkRect from = rect_at(p, 1), to = rect_at(p, 5);
   SkSamplingOptions how[] = {SkSamplingOptions(SkFilterMode::kNearest), SkSamplingOptions(SkFilterMode::kLinear),
                              SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNearest)};
   // Only a part of an image must not blend with the pixels around that part.
-  bool whole = from.contains(SkRect::Make(i->image->bounds()));
+  bool whole = from.contains(SkRect::Make(i->bounds()));
   SkPaint paint = fill(0xff);
-  canvas.drawImageRect(i->image.get(), from, to, how[word(p, 9)], &paint, whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
+  canvas.drawImageRect(i.get(), from, to, how[word(p, 9)], &paint, whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
 }
 
 SkPaint shadow(uint32_t rgba, float sigma) {
@@ -548,6 +550,17 @@ class Capped final : public SkWStream {
 };
 
 }  // namespace
+
+bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
+  auto f = fonts().get(font);
+  if (f) *out = sized(*f, size);
+  return f != nullptr;
+}
+void nt_sk_glyph_ink(SkPaint *p) { p->setPathEffect(ink(0xff).refPathEffect()); }
+sk_sp<SkImage> nt_sk_picture(uint32_t id) {
+  auto i = images().get(id);
+  return i ? i->image : nullptr;
+}
 
 extern "C" {
 
