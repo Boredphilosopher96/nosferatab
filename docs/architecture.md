@@ -219,6 +219,12 @@ paint and raster know only device px. Whatever answers in CSS px divides on the 
 `getBoundingClientRect`, `getComputedStyle`, input coordinates, `geometry.json`, and the agent
 commands. That conversion belongs to `nt.page`, in one place. At a ratio of 1, nothing changes.
 
+**Out-of-flow boxes come last.** An absolutely positioned box can't move anything in flow, but it needs
+the finished size of its containing block. So layout of the flow only leaves a placeholder at its
+static position (`Work.put_positioned`), and one walk afterwards sizes and places each box
+(`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
+children. `Fragment.order` keeps the document order that painting needs.
+
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
 new styles give a `Damage`, and the damage says which arrows run again.

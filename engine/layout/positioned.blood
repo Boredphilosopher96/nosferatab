@@ -68,6 +68,7 @@ priv fn walk_results(mut w: Work, input: Input, mut s: Walk, result: ResultId, a
         } else { owns = !row.has(ANONYMOUS) }
     }
     if owns { s.owners.push(Owner { box: item.box, result, at, first: 0, last: 0 }) }
+    let inlines = s.inlines.len()
     let inner_line = if item.kind == .Line { result } else { line }
     for k in item.first_child..item.first_child + item.child_count {
         let p = w.placed[k.to_u64()]
@@ -85,6 +86,7 @@ priv fn walk_results(mut w: Work, input: Input, mut s: Walk, result: ResultId, a
         i = s.waiting[i.to_u64()].next
     }
     s.owners.truncate(me)
+    s.inlines.truncate(inlines)
 }
 
 /// Adds a placeholder to the list of the box that will own it.
@@ -136,7 +138,7 @@ priv fn around(a: nt.base.Rect, b: nt.base.Rect) -> nt.base.Rect {
 @derive(Copy)
 priv struct Containing { rect: nt.base.Rect, rtl: bool, scrolls: bool }
 
-priv fn Walk.containing(s: Walk, input: Input, owner: Owner, size: nt.base.Size, inline: BoxId) -> Containing {
+priv fn Walk.containing(s: Walk, input: Input, owner: Owner, size: nt.base.Size, inline: BoxId, is_fixed: bool) -> Containing {
     let row = input.boxes.get(owner.box)
     let rtl = if owner.box == VIEWPORT_BOX { page_is_rtl(input) } else { input.styles.text_of(row.style).rtl }
     for c in s.inlines {
@@ -163,7 +165,7 @@ priv fn Walk.containing(s: Walk, input: Input, owner: Owner, size: nt.base.Size,
             x: owner.at.x.add(b.left), y: owner.at.y.add(b.top)
             w: at_least_zero(size.w.sub(across(b))), h: at_least_zero(size.h.sub(down(b)))
         }
-        rtl, scrolls: owner.box == VIEWPORT_BOX || row.has(NEW_CONTEXT) && clips(input.styles.box_of(row.style))
+        rtl, scrolls: owner.box == VIEWPORT_BOX && !is_fixed || owner.box != VIEWPORT_BOX && row.has(NEW_CONTEXT) && clips(input.styles.box_of(row.style))
     }
 }
 
@@ -185,7 +187,7 @@ priv fn page_is_rtl(input: Input) -> bool {
 /// Sizes, lays out and places one box, then walks through it for more.
 priv fn place_one(mut w: Work, input: Input, mut s: Walk, owner: u64, it: Waiting) needs { nt.text.Shaper } {
     let o = s.owners[owner]
-    let c = s.containing(input, o, w.item(o.result).size, it.inline)
+    let c = s.containing(input, o, w.item(o.result).size, it.inline, input.styles.box_of(input.boxes.get(it.box).style).position == .Fixed)
     let from = nt.base.Point { x: it.at.x.sub(c.rect.x), y: it.at.y.sub(c.rect.y) }
     let (result, inset) = layout_positioned(mut w, input, it.box, c, from, it.edges)
     let at = nt.base.Point { x: c.rect.x.add(inset.x), y: c.rect.y.add(inset.y) }
@@ -350,12 +352,20 @@ priv fn layout_positioned(
         space.fixed_block = true
         space.available_block = .Some(filled)
     }
+    if is_auto(s.height) && high != .Fit { w.stretched = .Some(Stretched { box, inner_height: at_least_zero(filled.sub(down(pads))) }) }
     if row.kind != .Replaced {
         space.available_inline = if wide == .Stretch && is_auto(s.width) {
             let (least, most) = width_limits(mut w, input, box, space, pads, .Some(x.size().sub(across(margins))), .None)
             clamp_to(x.size().sub(across(margins)), least, most)
         } else { width_of(mut w, input, box, space, pads) }
         space.fixed_inline = true
+        // A ratio may not make the box narrower than its content, unless the content can scroll.
+        let height_known = if is_auto(s.height) { high == .Stretch || high == .StretchUnlessRatio && wide == .Fit } else { !is_keyword(s.height) }
+        if has_ratio && height_known && wide != .Stretch && is_auto(s.min_width) && !clips(s) {
+            let least = plain_content_widths(mut w, input, box, space.percent_block, pads).min
+            let (_, most) = width_limits(mut w, input, box, space, pads, .Some(x.size().sub(across(margins))), .None)
+            space.available_inline = space.available_inline.max(capped(least, most))
+        }
         // With a ratio the height follows the width again, which the limits may have changed.
         if has_ratio && high == .StretchUnlessRatio && space.fixed_block {
             space.fixed_block = false
@@ -365,6 +375,7 @@ priv fn layout_positioned(
         space.available_inline = x.size().sub(across(margins)).max(across(pads))
         space.fixed_inline = true
     }
+    w.stretched = .None
     let result = layout_box(mut w, input, box, space, Flow.fresh()).result
     let size = w.item(result).size
     let m_left = unless_auto(input, around_.margin.left, c.rect.w)
@@ -378,7 +389,9 @@ priv fn layout_positioned(
         y, unless_auto(input, around_.margin.top, c.rect.w), unless_auto(input, around_.margin.bottom, c.rect.w), size.h, true, true
         !is_normal(flex.align_self), (false, c.scrolls)
     )
-    (result, nt.base.Point { x: if rtl { inset_end } else { inset_start }, y: inset_top })
+    // Free space that doesn't divide evenly goes to the end of the containing block's direction.
+    let (inset_left, inset_right) = if rtl { (inset_end, inset_start) } else { (inset_start, inset_end) }
+    (result, nt.base.Point { x: if c.rtl { c.rect.w.sub(inset_right).sub(size.w) } else { inset_left }, y: inset_top })
 }
 
 priv fn auto_size(a: nt.style.Align, has_auto_inset: bool, never_stretches: bool) -> AutoSize {
@@ -466,7 +479,11 @@ priv fn add_positioned(mut w: Work, input: Input, mut f: Block, id: BoxId) {
     let own_rtl = input.styles.text_of(c.style).rtl
     if asked == .SelfStart { edge = if own_rtl { .End } else { .Start } }
     if asked == .SelfEnd { edge = if own_rtl { .Start } else { .End } }
-    let x = f.edges.left.add(match edge { .Start => zero(), .Middle => half(f.inner_width), .End => f.inner_width })
+    let x = f.edges.left.add(match edge {
+        .Start => zero()
+        .Middle => if text.rtl { f.inner_width.sub(half(f.inner_width)) } else { half(f.inner_width) }
+        .End => f.inner_width
+    })
     let down_edge = match input.styles.flex_of(c.style).align_self { .Center => Edge.Middle, .End | .FlexEnd | .LastBaseline | .SelfEnd => Edge.End, _ => Edge.Start }
     w.put_positioned(id, nt.base.Point { x, y }, StaticEdges { x: edge, y: down_edge })
 }
