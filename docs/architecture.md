@@ -232,7 +232,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, interception, request log. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
@@ -289,10 +289,7 @@ and the border is two pixels wide.
 
 Chromium does both. A window on a real 2x display multiplies first. Under
 `Emulation.setDeviceMetricsOverride`, which Playwright and Puppeteer use for `deviceScaleFactor`, it
-lays out in CSS px and scales the raster. Our references are made that way, and 17 of the 20 fixtures
-with a 2x variant have the same boxes at both ratios. In one of the others `srcset` picks another
-image. In the other two some form controls, or the lines around them, differ by 1 to 6 px; why is not
-known yet.
+lays out in CSS px and scales the raster. Our references are made that way.
 
 So every length from style to the display list is in CSS px, and `raster_page` takes the ratio as its
 scale. Besides the raster, the ratio matters only to media queries, `devicePixelRatio` and the choice

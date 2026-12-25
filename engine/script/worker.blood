@@ -11,6 +11,9 @@ const POST_TO_CREATOR: u32 = 0x5f03
 const CLOSE_WORKER: u32 = 0x5f04
 const IMPORT_SCRIPTS: u32 = 0x5f05
 
+/// The longest single wait of `importScripts` for the network, in ns.
+priv const IMPORT_STEP: u64 = 1_000_000_000
+
 /// Requests of a worker's page go out under this number plus its group, away from those of pages.
 priv const FIRST_OWNER: u32 = 0x8000_0000
 
@@ -65,6 +68,7 @@ pub struct Duty {
     /// The `Worker` object.
     pub worker: u32
     pub name: str
+    priv is_module: bool
     priv phase: DutyPhase
     /// `close()` was called or the script is missing, so no task runs any more.
     priv is_over: bool
@@ -92,7 +96,7 @@ priv fn with_duty<R>(h: Host, f: (mut Duty) -> R from { f }) -> Option<R> {
 /// Whether this host is a worker's.
 pub fn is_worker(h: Host) -> bool { h.with_web({ mut w => w.duty.is_some() }) ?? false }
 
-priv fn worker_call(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn worker_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
     match c.op {
         NEW_WORKER => new_worker(c, args, text)
         POST_TO_WORKER => {
@@ -106,7 +110,48 @@ priv fn worker_call(c: Call, args: [Arg], text: view str) needs { Js } {
             post_through(c, end, arg(args, 1), arg(args, 2), text)
         }
         CLOSE_WORKER => { let _ = with_duty(c.host, { mut d => d.is_over = true }) }
+        IMPORT_SCRIPTS => import_script(c, arg_text(args, 1, text))
         _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// Loads one script while the worker waits, and runs it.
+priv fn import_script(c: Call, word: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    if with_duty(c.host, { mut d => d.is_module }) == .Some(true) {
+        return Js.throw_type("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().")
+    }
+    let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+    let .Some(url) = nt.net.Url.parse(word, .Some(base)) else { return Js.throw_dom("SyntaxError", "The URL '$word' is invalid.") }
+    let href = url.href()
+    let id = c.host.page.with({ mut p => p.request(href, .Script, p.doc.handle(nt.dom.ROOT)) }) ?? nt.net.RequestId { raw: 0 }
+    let source: Option<str> = .None
+    // Answers to other requests stay where they are, for the event loop.
+    while true {
+        let found = c.host.page.with() { mut p =>
+            let answer: Option<Option<str>> = .None
+            let kept: Vec<nt.page.Task> = []
+            for t in move std.mem.take(mut p.later) {
+                match move t {
+                    .Loaded { id: got, node, bytes, ok } => {
+                        if got == id { answer = .Some(if ok { .Some(script_text(bytes)) } else { .None }) } else { kept.push(.Loaded { id: got, node, bytes, ok }) }
+                    }
+                    other => kept.push(other)
+                }
+            }
+            p.later = move kept
+            if answer.is_none() { let _ = p.wait(IMPORT_STEP) }
+            answer
+        }
+        let .Some(answer) = found else { break }
+        if answer is .Some(text) {
+            source = text
+            break
+        }
+    }
+    let .Some(code) = source else { return Js.throw_dom("NetworkError", "The script at '$href' failed to load.") }
+    match try Js.run(c.world, code, href, 1) {
+        .Ok(v) => Js.drop_value(v)
+        .Err(e) => rethrow(move e)
     }
 }
 
@@ -269,7 +314,7 @@ priv fn open_worker(h: Host, id: u32, move birth: Birth) needs { Js, std.sys.Clo
     let request = nt.net.RequestId { raw: 0 }
     let none = page.doc.handle(nt.dom.ROOT)
     if !is_module { request = page.request(href, .Script, none) }
-    let duty = Duty { end, creator, worker: id, name, phase: .Loading { request }, is_over: false }
+    let duty = Duty { end, creator, worker: id, name, is_module, phase: .Loading { request }, is_over: false }
     let host = open_host(move page, hosts, group, .Some(duty))
     let _ = h.with_web() { mut w =>
         w.workers.rows[id.to_u64()].host = .Some(host)
@@ -508,7 +553,7 @@ priv const WORKER_SETUP: str = r#"((poster, closer, importer, name, gone) => {
     named(what, () => poster(message, options));
   }, close() { closer(); }, importScripts() {
     const urls = [...arguments].map(String);
-    for (const url of urls) importer(url);
+    named("'importScripts' on 'WorkerGlobalScope'", () => { for (const url of urls) importer(url); });
   } };
   put(globalThis, 'postMessage', fresh.postMessage);
   put(globalThis, 'close', fresh.close);
