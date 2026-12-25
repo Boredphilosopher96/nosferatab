@@ -2,7 +2,10 @@
 
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "include/codec/SkBmpDecoder.h"
@@ -14,11 +17,9 @@
 #include "include/codec/SkWebpDecoder.h"
 #include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
-#include "include/core/SkColorFilter.h"
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
-#include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkGraphics.h"
@@ -32,9 +33,6 @@
 #include "include/core/SkSurface.h"
 #include "include/core/SkTypeface.h"
 #include "include/effects/SkDashPathEffect.h"
-#include "include/effects/SkGradient.h"
-#include "include/effects/SkImageFilters.h"
-#include "include/encode/SkJpegEncoder.h"
 #include "include/encode/SkPngEncoder.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
@@ -43,16 +41,16 @@
 #include "include/ports/SkFontScanner_FreeType.h"
 #endif
 
-// Handles start with a mark, so that a wrong number in a display list is refused.
-struct nt_sk_face { uint32_t mark; sk_sp<SkTypeface> tf; };
-struct nt_sk_image { uint32_t mark; sk_sp<SkImage> image; uint32_t frames; };
-struct nt_sk_blob { sk_sp<SkData> data; };
-
 namespace {
 
-constexpr uint32_t kFace = 0x6e744661, kImage = 0x6e74496d;
+// ---- fonts
 
-SkFontMgr *fonts() {
+struct Font {
+  sk_sp<SkTypeface> face;
+  bool bold, slanted;  // drawn by Skia, because the family has no such face
+};
+
+SkFontMgr *system_fonts() {
   static SkFontMgr *mgr = [] {
 #ifdef __APPLE__
     return SkFontMgr_New_CoreText(nullptr).release();
@@ -62,436 +60,396 @@ SkFontMgr *fonts() {
   }();
   return mgr;
 }
-nt_sk_face *face(sk_sp<SkTypeface> tf) { return tf ? new nt_sk_face{kFace, std::move(tf)} : nullptr; }
-nt_sk_blob *blob(sk_sp<SkData> d) { return d ? new nt_sk_blob{std::move(d)} : nullptr; }
-SkFontStyle style(int32_t weight, int32_t width, int32_t slant) {
-  return SkFontStyle(weight, width, slant == 1 ? SkFontStyle::kItalic_Slant : slant == 2 ? SkFontStyle::kOblique_Slant : SkFontStyle::kUpright_Slant);
+
+template <class T>
+struct Table {
+  std::shared_mutex lock;
+  std::unordered_map<uint32_t, std::shared_ptr<const T>> rows;
+  uint32_t next = 1;
+  std::shared_ptr<const T> get(uint32_t id) {
+    std::shared_lock l(lock);
+    auto r = rows.find(id);
+    return r == rows.end() ? nullptr : r->second;
+  }
+  uint32_t add(T row) {
+    std::unique_lock l(lock);
+    rows.emplace(next, std::make_shared<const T>(std::move(row)));
+    return next++;
+  }
+};
+// Never destroyed, because threads may still draw while the process exits.
+Table<Font> &fonts() { static auto *t = new Table<Font>; return *t; }
+
+uint32_t number_of(sk_sp<SkTypeface> face, bool bold, bool slanted) {
+  if (!face) return 0;
+  static std::mutex lock;
+  static auto *known = new std::unordered_map<uint64_t, uint32_t>;
+  std::lock_guard l(lock);
+  uint32_t &id = (*known)[uint64_t(face->uniqueID()) << 2 | uint64_t(bold) << 1 | uint64_t(slanted)];
+  if (!id) id = fonts().add({std::move(face), bold, slanted});
+  return id;
 }
-SkFont font(const nt_sk_face *f, float size, uint32_t flags, float scale_x = 1, float skew = 0) {
-  SkFont r(f->tf, size, scale_x, skew);
-  r.setEdging(static_cast<SkFont::Edging>(std::min(flags & 3, 2u)));
-  r.setHinting(static_cast<SkFontHinting>(flags >> 2 & 3));
-  r.setSubpixel(flags & NT_SK_SUBPIXEL);
-  r.setEmbolden(flags & NT_SK_EMBOLDEN);
-  r.setLinearMetrics(flags & NT_SK_LINEAR_METRICS);
+SkFontStyle font_style(uint32_t weight, float stretch, uint32_t slant) {
+  // The nine widths of OS/2, by the percentages that CSS gives them.
+  static constexpr float kWidths[] = {50, 62.5f, 75, 87.5f, 100, 112.5f, 125, 150, 200};
+  int width = 1;
+  for (int i = 1; i < 9; i++)
+    if (std::fabs(kWidths[i] - stretch) < std::fabs(kWidths[width - 1] - stretch)) width = i + 1;
+  return SkFontStyle(int(std::clamp(weight, 1u, 1000u)), width, slant == 1 ? SkFontStyle::kItalic_Slant : slant == 2 ? SkFontStyle::kOblique_Slant : SkFontStyle::kUpright_Slant);
+}
+// As FontCache::CreateFontPlatformData: bold from 600 on, when the face is lighter than that.
+uint32_t with_style(sk_sp<SkTypeface> face, uint32_t weight, uint32_t slant) {
+  if (!face) return 0;
+  SkFontStyle has = face->fontStyle();
+  bool bold = weight >= 600 && has.weight() < 600, slanted = slant != 0 && has.slant() == SkFontStyle::kUpright_Slant;
+  return number_of(std::move(face), bold, slanted);
+}
+// The one place that decides how glyphs look, for measuring and for drawing.
+SkFont sized(const Font &f, float size) {
+  SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
+  // Without a pixel geometry this draws gray, but on macOS with the weight that LCD text has there,
+  // which is what Chromium shows.
+  r.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+  r.setHinting(SkFontHinting::kNone);
+  r.setSubpixel(true);
+  r.setLinearMetrics(true);
+  r.setEmbeddedBitmaps(false);
+  r.setEmbolden(f.bold);
   return r;
 }
+
+// ---- images
+
+struct Image { sk_sp<SkImage> image; };
+Table<Image> &images() { static auto *t = new Table<Image>; return *t; }
+
 SkImageInfo pixel_info(uint32_t w, uint32_t h) {
-  return SkImageInfo::Make(int(w), int(h), kN32_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  static_assert(kN32_SkColorType == kRGBA_8888_SkColorType, "Skia's fast paths and the documented order must agree");
+  static SkColorSpace *srgb = SkColorSpace::MakeSRGB().release();
+  return SkImageInfo::Make(int(w), int(h), kN32_SkColorType, kPremul_SkAlphaType, sk_ref_sp(srgb));
 }
-bool fits(size_t len, uint32_t w, uint32_t h, size_t stride) {
-  constexpr uint32_t kMax = 1 << 20;
-  return w && h && w <= kMax && h <= kMax && stride >= size_t(w) * 4 && stride % 4 == 0 && stride <= size_t(kMax) * 16 &&
-         len >= stride * (h - 1) + size_t(w) * 4;
+bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
+  constexpr int64_t kMax = 1 << 20;
+  return uintptr_t(p) % 4 == 0 && w > 0 && h > 0 && w <= kMax && h <= kMax && stride >= w * 4 && stride % 4 == 0 &&
+         len >= size_t(stride) * size_t(h - 1) + size_t(w) * 4;
 }
 
-// Reads the words of one operation. Reading past the end clears `ok` and yields zeros.
-class Reader {
- public:
-  Reader(const uint8_t *p, size_t words) : p_(p), left_(words) {}
-  bool ok = true;
-  uint32_t u() {
-    uint32_t v = 0;
-    if (const uint8_t *q = take(1)) memcpy(&v, q, 4);
-    return v;
-  }
-  float f() {
-    float v = 0;
-    if (const uint8_t *q = take(1)) memcpy(&v, q, 4);
-    return v;
-  }
-  void floats(float *out, size_t n) {
-    if (const uint8_t *q = take(n)) memcpy(out, q, n * 4); else memset(out, 0, n * 4);
-  }
-  SkRect rect() { float v[4]; floats(v, 4); return {v[0], v[1], v[2], v[3]}; }
-  SkColor4f color() { float v[4]; floats(v, 4); return {v[0], v[1], v[2], v[3]}; }
-  SkRRect rrect() {
-    SkRect r = rect();
-    SkVector radii[4];
-    floats(reinterpret_cast<float *>(radii), 8);
-    SkRRect rr;
-    rr.setRectRadii(r, radii);
-    return rr;
-  }
-  // Lends `n` words. The list may be unaligned only when the caller's buffer is.
-  const uint8_t *take(size_t n) {
-    if (n > left_) { ok = false; left_ = 0; return nullptr; }
-    const uint8_t *q = p_;
-    p_ += n * 4;
-    left_ -= n;
-    return q;
-  }
-  size_t left() const { return left_; }
- private:
-  const uint8_t *p_;
-  size_t left_;
+// ---- display lists
+
+// The numbers of engine/paint/ops.blood.
+enum Op : uint32_t {
+  kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
+  kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kOps
 };
+// Words of each operation. The ones that end in a path or in glyphs have at least this many.
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12};
+constexpr SkBlendMode kBlends[] = {
+    SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
+    SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
+    SkBlendMode::kExclusion, SkBlendMode::kHue, SkBlendMode::kSaturation, SkBlendMode::kColor, SkBlendMode::kLuminosity};
 
-SkTileMode tile(uint32_t t) { return static_cast<SkTileMode>(std::min(t, 3u)); }
-SkBlendMode blend(uint32_t b) { return static_cast<SkBlendMode>(std::min(b, uint32_t(SkBlendMode::kLastMode))); }
-SkSamplingOptions sampling(uint32_t s) {
-  switch (s) {
-    case 0: return SkSamplingOptions(SkFilterMode::kNearest);
-    case 2: return SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear);
-    case 3: return SkSamplingOptions(SkCubicResampler::Mitchell());
-    default: return SkSamplingOptions(SkFilterMode::kLinear);
+uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4); return v; }
+float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
+
+bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
+  while (i < n) {
+    uint32_t v = word(p, i++);
+    if (v >= kVerbs || kVerbWords[v] > n - i) return false;
+    i += kVerbWords[v];
   }
+  return true;
 }
-SkMatrix matrix(Reader &r) {
-  float v[9];
-  r.floats(v, 9);
-  return SkMatrix::MakeAll(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
-}
-
-class Player {
- public:
-  Player(SkCanvas *canvas, const uint64_t *res, size_t nres) : canvas_(canvas), res_(res), nres_(nres) {}
-
-  bool play(uint32_t op, Reader &r) {
+// Checks everything that drawing relies on, so that a bad list leaves no trace.
+bool list_is_sound(const uint8_t *list, size_t words) {
+  size_t depth = 0;
+  for (size_t at = 0; at < words;) {
+    uint32_t head = word(list, at++), op = head & 0xff;
+    size_t n = head >> 8;
+    if (op == 0 || op >= kOps || n > words - at) return false;
+    const uint8_t *p = list + at * 4;
+    bool open = op == kGlyphs || op == kClipPath || op == kFillPath || op == kStrokePath;
+    if (open ? n < kWords[op] : n != kWords[op]) return false;
     switch (op) {
-      case NT_SK_SAVE: canvas_->save(); return true;
-      case NT_SK_RESTORE:
-        if (canvas_->getSaveCount() <= 2) return false;  // the caller's own state stays
-        canvas_->restore();
-        return true;
-      case NT_SK_LAYER: return layer(r);
-      case NT_SK_TRANSLATE: { float x = r.f(), y = r.f(); if (r.ok) canvas_->translate(x, y); return r.ok; }
-      case NT_SK_CONCAT: {
-        float m[16];
-        r.floats(m, 16);
-        if (r.ok) canvas_->concat(SkM44::ColMajor(m));
-        return r.ok;
-      }
-      case NT_SK_CLIP_RECT: { uint32_t f = r.u(); SkRect b = r.rect(); if (r.ok) canvas_->clipRect(b, clip(f), f & 1); return r.ok; }
-      case NT_SK_CLIP_RRECT: { uint32_t f = r.u(); SkRRect b = r.rrect(); if (r.ok) canvas_->clipRRect(b, clip(f), f & 1); return r.ok; }
-      case NT_SK_CLIP_PATH: {
-        uint32_t f = r.u();
-        SkPath p;
-        if (!path(r, p)) return false;
-        canvas_->clipPath(p, clip(f), f & 1);
-        return true;
-      }
-      case NT_SK_CLEAR: { SkColor4f c = r.color(); if (r.ok) canvas_->clear(c); return r.ok; }
-      case NT_SK_FILL: {
-        SkRect b = r.rect();
-        SkColor4f c = r.color();
-        if (r.ok) canvas_->drawRect(b, SkPaint(c, srgb()));
-        return r.ok;
-      }
-      case NT_SK_RECT: { SkPaint p = paint(r); SkRect b = r.rect(); if (r.ok) canvas_->drawRect(b, p); return r.ok; }
-      case NT_SK_RRECT: { SkPaint p = paint(r); SkRRect b = r.rrect(); if (r.ok) canvas_->drawRRect(b, p); return r.ok; }
-      case NT_SK_DRRECT: { SkPaint p = paint(r); SkRRect a = r.rrect(), b = r.rrect(); if (r.ok) canvas_->drawDRRect(a, b, p); return r.ok; }
-      case NT_SK_PATH: { SkPaint p = paint(r); SkPath q; if (!path(r, q)) return false; canvas_->drawPath(q, p); return true; }
-      case NT_SK_LINE: { SkPaint p = paint(r); SkRect b = r.rect(); if (r.ok) canvas_->drawLine(b.fLeft, b.fTop, b.fRight, b.fBottom, p); return r.ok; }
-      case NT_SK_GLYPHS: return glyphs(r);
-      case NT_SK_IMAGE: {
-        SkPaint p = paint(r);
-        const nt_sk_image *i = image(r.u());
-        SkSamplingOptions s = sampling(r.u());
-        SkRect src = r.rect(), dst = r.rect();
-        if (!r.ok || !i) return false;
-        canvas_->drawImageRect(i->image.get(), src, dst, s, &p, SkCanvas::kStrict_SrcRectConstraint);
-        return true;
-      }
-      case NT_SK_LINEAR: {
-        SkPoint p[2];
-        r.floats(reinterpret_cast<float *>(p), 4);
-        return gradient(r, [&](const SkGradient &g, const SkMatrix &m) { return SkShaders::LinearGradient(p, g, &m); });
-      }
-      case NT_SK_RADIAL: {
-        float v[6];
-        r.floats(v, 6);
-        return gradient(r, [&](const SkGradient &g, const SkMatrix &m) {
-          if (v[0] == v[3] && v[1] == v[4] && v[2] == 0) return SkShaders::RadialGradient({v[3], v[4]}, v[5], g, &m);
-          return SkShaders::TwoPointConicalGradient({v[0], v[1]}, v[2], {v[3], v[4]}, v[5], g, &m);
-        });
-      }
-      case NT_SK_SWEEP: {
-        float v[4];
-        r.floats(v, 4);
-        return gradient(r, [&](const SkGradient &g, const SkMatrix &m) { return SkShaders::SweepGradient({v[0], v[1]}, v[2], v[3], g, &m); });
-      }
-      case NT_SK_PATTERN: {
-        const nt_sk_image *i = image(r.u());
-        SkTileMode x = tile(r.u()), y = tile(r.u());
-        SkSamplingOptions s = sampling(r.u());
-        SkMatrix m = matrix(r);
-        if (!r.ok || !i) return false;
-        shader_ = i->image->makeShader(x, y, s, &m);
-        return true;
-      }
-      case NT_SK_DASH: {
-        float phase = r.f();
-        uint32_t n = r.u();
-        if (!r.ok || n > r.left() || n < 2 || n % 2) return false;
-        std::vector<float> v(n);
-        r.floats(v.data(), n);
-        dash_ = SkDashPathEffect::Make({v.data(), v.size()}, phase);
-        return true;
-      }
-      case NT_SK_FILTER_RESET: filter_ = nullptr; return true;
-      case NT_SK_FILTER_BLUR: {
-        float x = r.f(), y = r.f();
-        uint32_t t = r.u();
-        if (r.ok) filter_ = SkImageFilters::Blur(x, y, tile(t), filter_);
-        return r.ok;
-      }
-      case NT_SK_FILTER_SHADOW: {
-        float x = r.f(), y = r.f(), s = r.f();
-        SkColor4f c = r.color();
-        if (r.ok) filter_ = SkImageFilters::DropShadow(x, y, s, s, c, sk_ref_sp(srgb()), filter_);
-        return r.ok;
-      }
-      case NT_SK_FILTER_MATRIX: {
-        float m[20];
-        r.floats(m, 20);
-        if (r.ok) filter_ = SkImageFilters::ColorFilter(SkColorFilters::Matrix(m), filter_);
-        return r.ok;
-      }
-      default: return false;
+      case kSave: depth++; break;
+      case kRestore: if (!depth--) return false; break;
+      case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
+      case kGlyphs: if (n % 3) return false; break;
+      case kImage: if (word(p, 9) > 2) return false; break;
+      case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
+      case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
+      default: break;
+    }
+    at += n;
+  }
+  return true;
+}
+
+SkRect rect_at(const uint8_t *p, size_t i) { return SkRect::MakeXYWH(number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)); }
+SkRRect rrect_at(const uint8_t *p, size_t i) {
+  SkVector radii[4];
+  memcpy(static_cast<void *>(radii), p + (i + 4) * 4, sizeof radii);
+  SkRRect r;
+  r.setRectRadii(rect_at(p, i), radii);
+  return r;
+}
+SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
+  SkPathBuilder b(rule == 1 ? SkPathFillType::kEvenOdd : rule == 2 ? SkPathFillType::kInverseWinding : SkPathFillType::kWinding);
+  while (i < n) {
+    uint32_t v = word(p, i++);
+    float a[6];
+    if (v < kClose) memcpy(a, p + i * 4, kVerbWords[v] * 4);
+    switch (v) {
+      case kMove: b.moveTo(a[0], a[1]); break;
+      case kLineTo: b.lineTo(a[0], a[1]); break;
+      case kQuad: b.quadTo(a[0], a[1], a[2], a[3]); break;
+      case kCubic: b.cubicTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+      case kClose: b.close(); break;
+      case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
+      default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
+    }
+    i += kVerbWords[v];
+  }
+  return b.detach();
+}
+
+SkPaint fill(uint32_t rgba) {
+  SkPaint p;
+  p.setAntiAlias(true);
+  p.setColor(rgba >> 8 | rgba << 24);
+  return p;
+}
+SkPaint stroke(float width, uint32_t rgba) {
+  SkPaint p = fill(rgba);
+  p.setStyle(SkPaint::kStroke_Style);
+  p.setStrokeWidth(width);
+  p.setStrokeMiter(4);
+  return p;
+}
+SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
+  SkPaint r = stroke(number(p, i), word(p, i + 4));
+  if (word(p, i + 3)) r.setStrokeCap(SkPaint::kRound_Cap);
+  if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
+  return r;
+}
+SkClipOp clip_op(uint32_t flags) { return flags & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
+
+// As FloatRoundedRect::OutsetForMarginOrShadow: small radii grow less than the spread, so that
+// nearly square corners stay nearly square.
+SkRRect spread_by(const SkRRect &r, float spread) {
+  if (spread == 0) return r;
+  SkVector radii[4];
+  for (int i = 0; i < 4; i++) {
+    radii[i] = r.radii(static_cast<SkRRect::Corner>(i));
+    for (float *v : {&radii[i].fX, &radii[i].fY}) {
+      float factor = 1;
+      if (spread > 0 && *v < spread) factor = 1 + std::pow(*v / spread - 1, 3.f);
+      *v = std::max(0.f, *v + spread * factor);
     }
   }
+  SkRRect out;
+  out.setRectRadii(r.rect().makeOutset(spread, spread), radii);
+  return out;
+}
+
+void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  auto f = fonts().get(word(p, 0));
+  if (!f) return;
+  thread_local std::vector<SkGlyphID> ids;
+  thread_local std::vector<SkPoint> at;
+  ids.clear();
+  at.clear();
+  for (size_t i = 3; i < n; i += 3) {
+    uint32_t id = word(p, i);
+    if (id > 0xffff) continue;  // the marker of a missing variation
+    ids.push_back(SkGlyphID(id));
+    at.push_back({number(p, i + 1), number(p, i + 2)});
+  }
+  if (ids.empty()) return;
+  canvas.drawGlyphs({ids.data(), ids.size()}, {at.data(), at.size()}, {0, 0}, sized(*f, number(p, 1)), fill(word(p, 2)));
+}
+void draw_image(SkCanvas &canvas, const uint8_t *p) {
+  auto i = images().get(word(p, 0));
+  if (!i) return;
+  SkRect from = rect_at(p, 1), to = rect_at(p, 5);
+  SkSamplingOptions how[] = {SkSamplingOptions(SkFilterMode::kNearest), SkSamplingOptions(SkFilterMode::kLinear),
+                             SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNearest)};
+  // Only a part of an image must not blend with the pixels around that part.
+  bool whole = from.contains(SkRect::Make(i->image->bounds()));
+  SkPaint paint = fill(0xff);
+  canvas.drawImageRect(i->image.get(), from, to, how[word(p, 9)], &paint, whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
+}
+
+void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
+  switch (op) {
+    case kSave: canvas.save(); break;
+    case kRestore: canvas.restore(); break;
+    case kTransform:
+      canvas.concat(SkMatrix::MakeAll(number(p, 0), number(p, 2), number(p, 4), number(p, 1), number(p, 3), number(p, 5), 0, 0, 1));
+      break;
+    case kClipRect: canvas.clipRect(rect_at(p, 0), clip_op(word(p, 4)), word(p, 4) & 1); break;
+    case kClipRRect: canvas.clipRRect(rrect_at(p, 0), clip_op(word(p, 12)), word(p, 12) & 1); break;
+    case kClipPath: canvas.clipPath(path_at(p, 1, n, 0), clip_op(word(p, 0)), word(p, 0) & 1); break;
+    case kFillRect: canvas.drawRect(rect_at(p, 0), fill(word(p, 4))); break;
+    case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
+    case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
+    case kFillPath: canvas.drawPath(path_at(p, 2, n, word(p, 1)), fill(word(p, 0))); break;
+    case kStrokePath: canvas.drawPath(path_at(p, 5, n, 0), stroke_at(p, 0)); break;
+    case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
+    case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
+    case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
+    case kGlyphs: draw_glyphs(canvas, p, n); break;
+    case kImage: draw_image(canvas, p); break;
+    case kLayer: {
+      SkRect bounds = rect_at(p, 2);
+      SkPaint paint;
+      paint.setAlphaf(number(p, 0));
+      paint.setBlendMode(kBlends[word(p, 1)]);
+      canvas.saveLayer(&bounds, &paint);
+      break;
+    }
+    case kBoxShadow: {
+      SkPaint paint = fill(word(p, 16));
+      if (float sigma = number(p, 14); sigma > 0) paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma));
+      canvas.drawRRect(spread_by(rrect_at(p, 0), number(p, 15)).makeOffset(number(p, 12), number(p, 13)), paint);
+      break;
+    }
+  }
+}
+
+SkString string(const uint8_t *p, size_t n) { return SkString(reinterpret_cast<const char *>(p), n); }
+
+// Counts everything, and keeps what fits.
+class Capped final : public SkWStream {
+ public:
+  Capped(uint8_t *out, size_t cap) : out_(out), cap_(cap) {}
+  bool write(const void *p, size_t n) override {
+    if (size_ < cap_) memcpy(out_ + size_, p, std::min(n, cap_ - size_));
+    size_ += n;
+    return true;
+  }
+  size_t bytesWritten() const override { return size_; }
 
  private:
-  static SkClipOp clip(uint32_t f) { return f & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
-  static SkColorSpace *srgb() { static SkColorSpace *s = SkColorSpace::MakeSRGB().release(); return s; }
-
-  template <class T>
-  const T *resource(uint32_t i, uint32_t mark) {
-    if (i >= nres_ || !res_[i] || res_[i] % alignof(T)) return nullptr;
-    auto *p = reinterpret_cast<const T *>(uintptr_t(res_[i]));
-    return p->mark == mark ? p : nullptr;
-  }
-  const nt_sk_image *image(uint32_t i) { return resource<nt_sk_image>(i, kImage); }
-
-  SkPaint paint(Reader &r) {
-    uint32_t f = r.u();
-    SkColor4f c = r.color();
-    float width = r.f(), miter = r.f(), sigma = r.f();
-    SkPaint p(c, srgb());
-    p.setAntiAlias(f & NT_SK_P_AA);
-    p.setDither(f & NT_SK_P_DITHER);
-    if (f & NT_SK_P_STROKE) {
-      p.setStyle(SkPaint::kStroke_Style);
-      p.setStrokeWidth(width);
-      p.setStrokeMiter(miter);
-      p.setStrokeCap(static_cast<SkPaint::Cap>(std::min(f >> 8 & 3, 2u)));
-      p.setStrokeJoin(static_cast<SkPaint::Join>(std::min(f >> 10 & 3, 2u)));
-    }
-    p.setBlendMode(blend(f >> 16 & 0xff));
-    if (f & NT_SK_P_SHADER) p.setShader(shader_);
-    if (f & NT_SK_P_DASH) p.setPathEffect(dash_);
-    if (f & NT_SK_P_FILTER) p.setImageFilter(filter_);
-    if (sigma > 0) p.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma));
-    return p;
-  }
-
-  bool layer(Reader &r) {
-    uint32_t f = r.u();
-    float alpha = r.f();
-    uint32_t mode = r.u();
-    SkRect b = r.rect();
-    if (!r.ok) return false;
-    SkPaint p;
-    p.setAlphaf(alpha);
-    p.setBlendMode(blend(mode));
-    if (f & 2) p.setImageFilter(filter_);
-    canvas_->saveLayer(SkCanvas::SaveLayerRec(f & 1 ? &b : nullptr, &p, f & 4 ? filter_.get() : nullptr, 0));
-    return true;
-  }
-
-  bool path(Reader &r, SkPath &out) {
-    uint32_t fill = r.u(), nverbs = r.u(), nfloats = r.u();
-    if (!r.ok) return false;
-    const uint8_t *verbs = r.take((size_t(nverbs) + 3) / 4);
-    const uint8_t *points = r.take(nfloats);
-    if (!r.ok) return false;
-    static constexpr uint8_t kNeeds[] = {2, 2, 4, 5, 6, 0};
-    SkPathBuilder b(fill == 1 ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding);
-    size_t used = 0;
-    for (uint32_t i = 0; i < nverbs; i++) {
-      uint8_t v = verbs[i];
-      if (v > 5 || kNeeds[v] > nfloats - used) return false;
-      float a[6];
-      memcpy(a, points + used * 4, kNeeds[v] * 4u);
-      used += kNeeds[v];
-      switch (v) {
-        case 0: b.moveTo(a[0], a[1]); break;
-        case 1: b.lineTo(a[0], a[1]); break;
-        case 2: b.quadTo(a[0], a[1], a[2], a[3]); break;
-        case 3: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
-        case 4: b.cubicTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
-        case 5: b.close(); break;
-      }
-    }
-    out = b.detach();
-    return true;
-  }
-
-  bool glyphs(Reader &r) {
-    SkPaint p = paint(r);
-    const nt_sk_face *f = resource<nt_sk_face>(r.u(), kFace);
-    float size = r.f(), skew = r.f(), scale_x = r.f();
-    uint32_t flags = r.u(), n = r.u();
-    if (!r.ok || !f || n > r.left()) return false;
-    const uint8_t *ids = r.take((size_t(n) + 1) / 2), *at = r.take(size_t(n) * 2);
-    if (!r.ok) return false;
-    canvas_->drawGlyphs({reinterpret_cast<const SkGlyphID *>(ids), n}, {reinterpret_cast<const SkPoint *>(at), n}, {0, 0},
-                        font(f, size, flags, scale_x, skew), p);
-    return true;
-  }
-
-  template <class Make>
-  bool gradient(Reader &r, Make make) {
-    uint32_t t = r.u(), space = r.u(), hue = r.u();
-    SkMatrix m = matrix(r);
-    uint32_t n = r.u();
-    if (!r.ok || !n || n > r.left() / 5) return false;
-    std::vector<SkColor4f> colors(n);
-    std::vector<float> at(n);
-    r.floats(reinterpret_cast<float *>(colors.data()), size_t(n) * 4);
-    r.floats(at.data(), n);
-    using I = SkGradient::Interpolation;
-    I how;
-    how.fInPremul = space & 0x100 ? I::InPremul::kYes : I::InPremul::kNo;
-    how.fColorSpace = static_cast<I::ColorSpace>(std::min(space & 0xff, uint32_t(I::ColorSpace::kLastColorSpace)));
-    how.fHueMethod = static_cast<I::HueMethod>(std::min(hue, uint32_t(I::HueMethod::kLastHueMethod)));
-    shader_ = make(SkGradient(SkGradient::Colors({colors.data(), n}, {at.data(), n}, tile(t)), how), m);
-    return true;
-  }
-
-  SkCanvas *canvas_;
-  const uint64_t *res_;
-  size_t nres_;
-  sk_sp<SkShader> shader_;
-  sk_sp<SkPathEffect> dash_;
-  sk_sp<SkImageFilter> filter_;
+  uint8_t *out_;
+  size_t cap_, size_ = 0;
 };
 
 }  // namespace
 
 extern "C" {
 
-void nt_sk_init(void) {
-  static std::once_flag once;
-  std::call_once(once, [] { SkGraphics::Init(); fonts(); });
+uint32_t nt_sk_font_match(const uint8_t *family, size_t len, uint32_t weight, float stretch, uint32_t slant) {
+  SkString name = string(family, len);
+  SkFontStyle want = font_style(weight, stretch, slant);
+  if (name.equals("system-ui")) return with_style(system_fonts()->legacyMakeTypeface(nullptr, want), weight, slant);
+  // Some systems answer every name with something, so ask first whether the family exists.
+  sk_sp<SkFontStyleSet> set = system_fonts()->matchFamily(name.c_str());
+  if (!set || !set->count()) return 0;
+  return with_style(set->matchStyle(want), weight, slant);
 }
-int32_t nt_sk_bgra(void) { return kN32_SkColorType == kBGRA_8888_SkColorType; }
-
-nt_sk_face *nt_sk_face_match(const char *family, size_t len, int32_t weight, int32_t width, int32_t slant) {
-  SkString name(family, len);
-  if (!len) return face(fonts()->legacyMakeTypeface(nullptr, style(weight, width, slant)));
-#ifndef __APPLE__
-  // fontconfig answers every name with something, so ask first whether the family exists.
-  sk_sp<SkFontStyleSet> set = fonts()->matchFamily(name.c_str());
-  if (!set || !set->count()) return nullptr;
+uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float, int32_t emoji, const uint8_t *locale, size_t locale_len) {
+  SkFontStyle want = font_style(weight, stretch, slant);
+#ifdef __APPLE__
+  constexpr const char *kEmoji = "Apple Color Emoji";
+#else
+  constexpr const char *kEmoji = "Noto Color Emoji";
 #endif
-  return face(fonts()->matchFamilyStyle(name.c_str(), style(weight, width, slant)));
-}
-nt_sk_face *nt_sk_face_fallback(const char *family, size_t len, int32_t weight, int32_t width, int32_t slant, const char *lang, size_t lang_len, uint32_t cp) {
-  SkString name(family, len), tag(lang, lang_len);
+  if (emoji) {
+    sk_sp<SkTypeface> f = system_fonts()->matchFamilyStyle(kEmoji, SkFontStyle());
+    if (f && f->unicharToGlyph(SkUnichar(cp))) return number_of(std::move(f), false, false);
+  }
+  SkString name, tag = string(locale, locale_len);
+  if (auto b = fonts().get(base)) b->face->getFamilyName(&name);
   const char *tags[] = {tag.c_str()};
-  return face(fonts()->matchFamilyStyleCharacter(len ? name.c_str() : nullptr, style(weight, width, slant), tags, lang_len ? 1 : 0, SkUnichar(cp)));
+  return with_style(system_fonts()->matchFamilyStyleCharacter(name.isEmpty() ? nullptr : name.c_str(), want, tags, locale_len ? 1 : 0, SkUnichar(cp)), weight, slant);
 }
-nt_sk_face *nt_sk_face_bytes(const uint8_t *p, size_t n, int32_t index) { return face(fonts()->makeFromData(SkData::MakeWithCopy(p, n), index)); }
-nt_sk_face *nt_sk_face_vary(const nt_sk_face *f, const nt_sk_axis *axes, size_t n) {
-  static_assert(sizeof(nt_sk_axis) == sizeof(SkFontArguments::VariationPosition::Coordinate));
-  SkFontArguments args;
-  args.setVariationDesignPosition({reinterpret_cast<const SkFontArguments::VariationPosition::Coordinate *>(axes), int(n)});
-  return face(f->tf->makeClone(args));
+uint32_t nt_sk_font_add(const uint8_t *p, size_t n) { return number_of(system_fonts()->makeFromData(SkData::MakeWithCopy(p, n)), false, false); }
+uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
+  auto f = fonts().get(font);
+  return f && cp <= 0x10ffff ? f->face->unicharToGlyph(SkUnichar(cp)) : 0;
 }
-nt_sk_face *nt_sk_face_ref(const nt_sk_face *f) { return face(f->tf); }
-void nt_sk_face_free(nt_sk_face *f) { if (f) { f->mark = 0; delete f; } }
-uint32_t nt_sk_face_id(const nt_sk_face *f) { return f->tf->uniqueID(); }
-uint32_t nt_sk_face_style(const nt_sk_face *f) {
-  SkFontStyle s = f->tf->fontStyle();
-  return uint32_t(s.weight()) | uint32_t(s.width()) << 16 | uint32_t(s.slant()) << 24;
-}
-nt_sk_blob *nt_sk_face_family(const nt_sk_face *f) {
-  SkString name;
-  f->tf->getFamilyName(&name);
-  return blob(SkData::MakeWithCopy(name.c_str(), name.size()));
-}
-nt_sk_blob *nt_sk_face_table(const nt_sk_face *f, uint32_t tag) { return blob(f->tf->copyTableData(tag)); }
-uint32_t nt_sk_face_glyph(const nt_sk_face *f, uint32_t cp) { return f->tf->unicharToGlyph(SkUnichar(cp)); }
-void nt_sk_font_metrics(const nt_sk_face *f, float size, uint32_t flags, nt_sk_metrics *o) {
+void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
+  *o = {};
+  auto f = fonts().get(font);
+  if (!f) return;
   SkFontMetrics m;
-  font(f, size, flags).getMetrics(&m);
-  *o = {m.fAscent, m.fDescent, m.fLeading, m.fXHeight, m.fCapHeight, m.fAvgCharWidth, m.fMaxCharWidth,
-        m.fUnderlinePosition, m.fUnderlineThickness, m.fStrikeoutPosition, m.fStrikeoutThickness, uint32_t(f->tf->getUnitsPerEm())};
+  SkFont s = sized(*f, size);
+  s.getMetrics(&m);
+  SkString family;
+  f->face->getFamilyName(&family);
+  // As SimpleFontData, which measures the glyph instead of trusting the font's table.
+  float x = 0;
+  if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+  *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
+        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier")};
 }
-void nt_sk_advances(const nt_sk_face *f, float size, uint32_t flags, const uint16_t *g, size_t n, float *o) {
-  if (n) font(f, size, flags).getWidths({g, n}, {o, n});
+void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n, float *o) {
+  auto f = fonts().get(font);
+  if (f && n) sized(*f, size).getWidths({g, n}, {o, n}); else std::fill_n(o, n, 0.f);
 }
-void nt_sk_glyph_bounds(const nt_sk_face *f, float size, uint32_t flags, const uint16_t *g, size_t n, nt_sk_rect *o) {
+void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *g, size_t n, nt_sk_rect *o) {
   static_assert(sizeof(nt_sk_rect) == sizeof(SkRect));
-  if (n) font(f, size, flags).getWidthsBounds({g, n}, {}, {reinterpret_cast<SkRect *>(o), n}, nullptr);
+  auto f = fonts().get(font);
+  if (f && n) sized(*f, size).getWidthsBounds({g, n}, {}, {reinterpret_cast<SkRect *>(o), n}, nullptr); else std::fill_n(o, n, nt_sk_rect{});
+}
+size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *o, size_t cap) {
+  auto f = fonts().get(font);
+  if (!f) return 0;
+  size_t n = f->face->getTableSize(tag);
+  if (cap) f->face->getTableData(tag, 0, std::min(n, cap), o);
+  return n;
 }
 
-nt_sk_image *nt_sk_image_decode(const uint8_t *p, size_t n) {
+int32_t nt_sk_image_add(const uint8_t *p, size_t n, nt_sk_image_info *o) {
   static constexpr SkCodecs::Decoder kDecoders[] = {
       SkPngDecoder::Decoder(), SkJpegDecoder::Decoder(), SkWebpDecoder::Decoder(),
       SkGifDecoder::Decoder(), SkBmpDecoder::Decoder(), SkIcoDecoder::Decoder()};
+  *o = {};
   std::unique_ptr<SkCodec> codec = SkCodec::MakeFromData(SkData::MakeWithCopy(p, n), kDecoders);
-  if (!codec) return nullptr;
+  if (!codec) return 0;
   uint32_t frames = uint32_t(std::max(1, codec->getFrameCount()));
   sk_sp<SkImage> image = SkCodecs::DeferredImage(std::move(codec));
-  return image ? new nt_sk_image{kImage, std::move(image), frames} : nullptr;
+  if (!image) return 0;
+  uint32_t w = uint32_t(image->width()), h = uint32_t(image->height());
+  *o = {images().add({std::move(image)}), w, h, frames};
+  return 1;
 }
-nt_sk_image *nt_sk_image_pixels(const uint8_t *p, size_t len, uint32_t w, uint32_t h, size_t stride) {
-  if (!fits(len, w, h, stride)) return nullptr;
-  sk_sp<SkImage> image = SkImages::RasterFromPixmapCopy(SkPixmap(pixel_info(w, h), p, stride));
-  return image ? new nt_sk_image{kImage, std::move(image), 1} : nullptr;
-}
-nt_sk_image *nt_sk_image_ref(const nt_sk_image *i) { return new nt_sk_image{kImage, i->image, i->frames}; }
-void nt_sk_image_free(nt_sk_image *i) { if (i) { i->mark = 0; delete i; } }
-void nt_sk_image_describe(const nt_sk_image *i, nt_sk_image_info *o) {
-  *o = {uint32_t(i->image->width()), uint32_t(i->image->height()), i->frames, i->image->isOpaque()};
+void nt_sk_image_drop(uint32_t id) {
+  std::unique_lock l(images().lock);
+  images().rows.erase(id);
 }
 
-nt_sk_blob *nt_sk_encode(const uint8_t *p, size_t len, uint32_t w, uint32_t h, size_t stride, uint32_t format, int32_t quality) {
-  if (!fits(len, w, h, stride)) return nullptr;
-  SkPixmap pm(pixel_info(w, h), p, stride);
-  if (format == 0) {
-    SkPngEncoder::Options o;
-    o.fZLibLevel = std::clamp(quality, 0, 9);
-    // One cheap filter instead of trying all five on every row: screenshots are mostly flat.
-    o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
-    return blob(SkPngEncoder::Encode(pm, o));
-  }
-  if (format == 1) {
-    SkJpegEncoder::Options o;
-    o.fQuality = std::clamp(quality, 0, 100);
-    return blob(SkJpegEncoder::Encode(pm, o));
-  }
-  return nullptr;
-}
-const uint8_t *nt_sk_blob_data(const nt_sk_blob *b) { return b->data->bytes(); }
-size_t nt_sk_blob_len(const nt_sk_blob *b) { return b->data->size(); }
-void nt_sk_blob_free(nt_sk_blob *b) { delete b; }
-
-int64_t nt_sk_replay(const uint8_t *list, size_t len, const uint64_t *res, size_t nres, uint8_t *pixels, size_t pixels_len,
-                     uint32_t w, uint32_t h, size_t stride, float x, float y, float scale) {
-  if (len % 4 || uintptr_t(list) % 4 || uintptr_t(pixels) % 4 || !fits(pixels_len, w, h, stride) || !(scale > 0)) return -1;
+int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
+  size_t words = len / 4;
+  if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words)) return 0;
+  static std::once_flag once;
+  std::call_once(once, SkGraphics::Init);
+  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same.
   SkSurfaceProps props(0, kUnknown_SkPixelGeometry);
-  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(pixel_info(w, h), pixels, stride, &props);
-  if (!canvas) return -1;
-  canvas->save();
-  canvas->scale(scale, scale);
-  canvas->translate(-x, -y);
-  Player player(canvas.get(), res, nres);
-  size_t words = len / 4, at = 0;
-  while (at < words) {
-    uint32_t head;
-    memcpy(&head, list + at * 4, 4);
-    size_t size = head >> 8;
-    if (!size || size > words - at) break;
-    Reader r(list + at * 4 + 4, size - 1);
-    if (!player.play(head & 0xff, r)) break;
-    at += size;
+  // Pixels outside the tile's own size exist only as padding of the rows.
+  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride, &props);
+  if (!canvas) return 0;
+  canvas->translate(SkIntToScalar(-t->x), SkIntToScalar(-t->y));
+  canvas->scale(t->scale, t->scale);
+  for (size_t at = 0; at < words;) {
+    uint32_t head = word(list, at++);
+    draw(*canvas, head & 0xff, list + at * 4, head >> 8);
+    at += head >> 8;
   }
   canvas->restoreToCount(1);
-  return at == words ? 0 : int64_t(at) + 1;
+  return 1;
+}
+
+size_t nt_sk_png(const uint8_t *p, size_t len, uint32_t w, uint32_t h, uint32_t stride, int32_t level, uint8_t *out, size_t cap) {
+  if (!fits(p, len, w, h, stride)) return 0;
+  SkPngEncoder::Options o;
+  o.fZLibLevel = std::clamp(level, 0, 9);
+  // One cheap filter instead of trying all five on every row: screenshots are mostly flat.
+  o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
+  Capped to(out, cap);
+  return SkPngEncoder::Encode(&to, SkPixmap(pixel_info(w, h), p, stride), o) ? to.bytesWritten() : 0;
 }
 
 }  // extern "C"
