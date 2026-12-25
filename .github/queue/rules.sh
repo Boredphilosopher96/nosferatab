@@ -20,6 +20,9 @@ mac_problem() {
     echo "the Mac tested $1, which is not a commit of this branch"
   elif git merge-base --is-ancestor "$1" origin/main; then
     echo "the Mac tested $1, which is main, not this branch"
+  elif git diff --quiet "$1" "$2" -- "${mac_paths[@]}"; then
+    # The same files, so the same change. With two merge bases, own_change could say otherwise.
+    return
   elif ! cmp -s <(own_change "$1") <(own_change "$2"); then
     echo "the Mac tested $1, but since then the branch changed what it does in: ${mac_paths[*]}"
   fi
