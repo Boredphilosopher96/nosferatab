@@ -52,10 +52,12 @@ pub struct Loader {
     priv ordered: Map<nt.base.NodeRef, bool>
     /// `document.currentScript`.
     pub current: Option<nt.base.NodeRef>
+    /// An external script runs, whose `document.write` must not replace the document.
+    priv external: bool
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -187,8 +189,12 @@ priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
     }
     if s.source is .Some(text) {
         let outer = h.realm({ mut r => std.mem.replace(mut r.loader.current, .Some(s.node)) })
+        let was_external = h.realm({ mut r => std.mem.replace(mut r.loader.external, s.external) }) ?? false
         if run_script(h, main_world(h), text, s.url, s.line) is .Some(v) { Js.drop_value(v) }
-        let _ = h.realm({ mut r => r.loader.current = outer ?? .None })
+        let _ = h.realm() { mut r =>
+            r.loader.current = outer ?? .None
+            r.loader.external = was_external
+        }
         if s.external { let _ = fire(h, target, EVENT, nt.base.names.LOAD, Init {}) }
     } else {
         let _ = fire(h, target, EVENT, nt.base.names.ERROR, Init {})
@@ -416,10 +422,55 @@ priv fn advance_deferred(h: Host) -> bool needs { Js } {
     true
 }
 
-/// `document.write` while the parser is in a script. Scripts in the text run before this returns.
-pub fn write_document(h: Host, text: view str) needs { Js } {
-    if h.realm({ mut r => r.loader.phase }) != .Some(.Parsing) {
-        let _ = h.page.with({ mut p => p.ledger.note(.Script, .Visual, "js.document.write.after-load", nt.dom.ROOT) })
+/// `document.open`: empties the document and waits for what scripts write. Follows Blink's
+/// Document::open. While the parser is at work it does nothing.
+pub fn open_document(c: Call) needs { Js } {
+    let h = c.host
+    if h.realm({ mut r => r.loader.is_parsing() }) != .Some(false) { return }
+    let heard = h.page.with({ mut p => h.realm({ mut r => r.events.take_document(p.doc) }) })
+    if heard is .Some(.Some(all)) { for v in all { Js.drop_value(v) } }
+    let _ = h.page.with() { mut p =>
+        remove_children(mut p, c, nt.dom.ROOT)
+        p.settle()
+        p.begin_written()
+    }
+    let _ = h.realm() { mut r =>
+        r.loader.phase = .Parsing
+        r.loader.blocking = .None
+        r.loader.waiting.clear()
+    }
+    settle_page(h)
+}
+
+/// `document.close`, for a document that [[open_document]] opened. The events of a finished load
+/// fire before this returns, unless something is still loading.
+pub fn close_document(h: Host) needs { Js } {
+    if h.realm({ mut r => r.loader.is_parsing() }) != .Some(true) { return }
+    let written = h.page.with() { mut p =>
+        if p.written { p.end_written() }
+        p.written
+    }
+    // Inside a script of the text, the call that runs the script goes on to the end.
+    if written == .Some(true) && !is_inside_parser(h) { while advance_load(h) {} }
+}
+
+/// Whether a script of the parser is running, and not only waited for.
+priv fn is_inside_parser(h: Host) -> bool {
+    let waits = h.realm({ mut r => r.loader.blocking.is_some() }) ?? false
+    !waits && (h.page.with({ mut p => p.is_in_script() }) ?? false)
+}
+
+/// `document.write`. Scripts in the text run before this returns.
+pub fn write_document(c: Call, text: view str) needs { Js } {
+    let h = c.host
+    let state = h.realm({ mut r => (r.loader.is_parsing(), r.loader.external) }) ?? (true, true)
+    if !state.0 {
+        if state.1 { return }
+        open_document(c)
+    }
+    if h.page.with({ mut p => p.written }) == .Some(true) && !is_inside_parser(h) {
+        let _ = h.page.with({ mut p => p.append_written(text) })
+        let _ = advance_parser(h)
         return
     }
     let got = h.page.with({ mut p => p.write(text) })
