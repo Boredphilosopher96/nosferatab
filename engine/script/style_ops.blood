@@ -22,13 +22,17 @@ pub struct Declared { pub name: str, pub prop: nt.css.PropId, pub value: str, pu
 
 /// The declarations of a `style` attribute, the last one of each property. Unknown properties are
 /// left out, as Chromium drops them.
-pub fn declared_in(mut names: nt.base.Atoms, text: view str) -> Vec<Declared> {
+pub fn declared_in(mut names: nt.base.Atoms, text: view str) -> Vec<Declared> { read_declared(mut names, text, false) }
+
+/// With `keeps_all`, also names that are no properties, such as the descriptors of `@font-face`.
+priv fn read_declared(mut names: nt.base.Atoms, text: view str, keeps_all: bool) -> Vec<Declared> {
     let out: Vec<Declared> = []
     if text.len() == 0 { return out }
     let block = nt.css.Block.parse(mut names, text.to_owned())
     for d in block.decls {
-        if !d.is_custom() && d.prop == nt.css.PropId.unknown() { continue }
-        let name = if d.is_custom() { names.text(d.name).to_owned() } else { d.prop.name() }
+        let is_unknown = !d.is_custom() && d.prop == nt.css.PropId.unknown()
+        if is_unknown && !keeps_all { continue }
+        let name = if d.is_custom() { names.text(d.name).to_owned() } else if is_unknown { std.text.ascii_lower_str(nt.css.decl_name(block.text, d)) } else { d.prop.name() }
         let value = block.text[d.value.start.to_u64()..d.value.end.to_u64()].clone()
         declare(mut out, Declared { name: move name, prop: d.prop, value: move value, important: d.is_important() })
     }
@@ -126,13 +130,23 @@ priv fn asked_name(name: view str) -> str {
     if prop.is_internal() { "" } else { prop.name() }
 }
 
-priv fn store_declared(mut p: nt.page.Page, n: nt.base.NodeId, all: [Declared]) {
-    p.doc.set_attr(mut p.names, n, nt.base.names.STYLE, declared_text(all))
+/// What a `CSSStyleDeclaration` changes: the `style` attribute of an element, or a rule.
+@derive(Copy)
+priv enum Holder { Node { n: nt.base.NodeId }, Rule { rule: u32 } }
+
+priv fn store_declared(mut p: nt.page.Page, to: Holder, all: [Declared]) {
+    match to {
+        .Node { n } => p.doc.set_attr(mut p.names, n, nt.base.names.STYLE, declared_text(all))
+        .Rule { rule } => {
+            p.cssom.rules[rule.to_u64()].decls = declared_text(all)
+            p.touch_rule(rule)
+        }
+    }
 }
 
 /// Sets one property from script. A value that is not one plain declaration changes nothing, so a
 /// value can't smuggle in others.
-priv fn set_declared(mut p: nt.page.Page, n: nt.base.NodeId, mut all: Vec<Declared>, name: view str, value: view str, important: bool) {
+priv fn set_declared(mut p: nt.page.Page, n: Holder, mut all: Vec<Declared>, name: view str, value: view str, important: bool) {
     let words = std.text.trim(value)
     if words.len() == 0 && !name.starts_with("--") || value.len() == 0 {
         if drop_declared(mut all, name).is_some() { store_declared(mut p, n, all) }
@@ -156,13 +170,13 @@ priv fn drop_declared(mut all: Vec<Declared>, name: view str) -> Option<str> {
 
 /// The value of a property in a `style` attribute, or "". A longhand that only a shorthand sets is
 /// not split out yet.
-priv fn declared_value(mut p: nt.page.Page, n: nt.base.NodeId, all: [Declared], name: view str) -> str {
+priv fn declared_value(mut p: nt.page.Page, to: Holder, all: [Declared], name: view str) -> str {
     let prop = nt.css.prop_find(name) ?? nt.css.PropId.unknown()
     for i in 0..all.len() {
         let d = all[all.len() - 1 - i]
         if d.name == name { return d.value.clone() }
         if covers(d.prop, prop) || covers(prop, d.prop) {
-            p.ledger.note(.Script, .Behavior, "js.style.shorthand-parts", n)
+            p.ledger.note(.Script, .Behavior, "js.style.shorthand-parts", match to { .Node { n } => n, .Rule { .. } => nt.base.NodeId.none() })
             return ""
         }
     }
@@ -214,8 +228,9 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
     if c.op == STYLE { return ret_object(c, STYLE_DECLARATION, .Style { owner: p.doc.handle(arg_node(p, c.this)), computed: false, pseudo: "" }) }
     if c.op == STYLE | SETS {
         let n = arg_node(p, c.this)
+        if n.is_none() { return Js.throw_type("Illegal invocation") }
         let all = declared_in(mut p.names, word)
-        return store_declared(mut p, n, all)
+        return store_declared(mut p, .Node { n }, all)
     }
     if c.op == COMPUTED_STYLE {
         let n = arg_node(p, arg(args, 0))
@@ -232,12 +247,24 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         for k in keys { Js.drop_value(k) }
         return
     }
-    let found = with_row(c) { mut row => match row.what { .Style { owner, computed, pseudo } => Option.Some((owner, computed, pseudo.clone())), _ => Option.None } }
-    let .Some(.Some((owner, is_computed, pseudo))) = found else { return }
-    let n = p.doc.resolve(owner) ?? nt.base.NodeId.none()
-    if is_computed { return computed_call(mut p, c, n, pseudo, args, text) }
-    let old = if p.doc.attr(n, nt.base.names.STYLE) is .Some(v) { v.to_owned() } else { "" }
-    let all = declared_in(mut p.names, old)
+    let found = with_row(c) { mut row =>
+        match row.what {
+            .Style { owner, computed, pseudo } => Option.Some((owner, computed, pseudo.clone(), nt.page.NO_ROW))
+            .RuleStyle { rule } => Option.Some((nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }, false, "", rule))
+            _ => Option.None
+        }
+    }
+    let .Some(.Some((owner, is_computed, pseudo, rule))) = found else { return }
+    let node = p.doc.resolve(owner) ?? nt.base.NodeId.none()
+    if is_computed { return computed_call(mut p, c, node, pseudo, args, text) }
+    let n: Holder = if rule != nt.page.NO_ROW { .Rule { rule } } else { .Node { n: node } }
+    let all = if rule != nt.page.NO_ROW {
+        p.open_rule(rule)
+        rule_declared(mut p, rule)
+    } else {
+        let old = if p.doc.attr(node, nt.base.names.STYLE) is .Some(v) { v.to_owned() } else { "" }
+        declared_in(mut p.names, old)
+    }
     match c.op & ~SETS {
         STYLE_TEXT if c.op & SETS == 0 => Js.ret_text(declared_text(all))
         STYLE_TEXT => {
