@@ -1,0 +1,475 @@
+/// CSS tokens, as Blink's `css_tokenizer.cc` reads them. A token is a 32-byte record that points
+/// into the source, so tokenizing allocates nothing and a value can be read again at any time.
+namespace nt.css
+
+@derive(Copy, Eq, Show)
+pub enum Tok {
+    Eof, Whitespace, Ident, Function, AtKeyword, Hash, String, BadString, Url, BadUrl
+    Number, Percentage, Dimension, Delim, Cdo, Cdc, Colon, Semicolon, Comma
+    LParen, RParen, LBracket, RBracket, LBrace, RBrace
+    IncludeMatch, DashMatch, PrefixMatch, SuffixMatch, SubstringMatch, Column
+}
+
+/// The text has escapes or NULs, so its value differs from the source. Read it with [[text_of]].
+pub const ESCAPED: u8 = 1
+/// A hash that is also a valid identifier, as an id selector must be.
+pub const IS_ID: u8 = 2
+/// A number written without a fraction or exponent.
+pub const INTEGER: u8 = 4
+/// A number written with `+` or `-`. `An+B` needs to know.
+pub const SIGNED: u8 = 8
+
+/// `[start, end)` is the whole token. `[text, text_end)` is its name, unit or content.
+@derive(Copy)
+pub struct Token {
+    pub num: f64
+    pub start: u32
+    pub end: u32
+    pub text: u32
+    pub text_end: u32
+    pub kind: Tok
+    pub flags: u8
+    /// The character of a `Delim`. It is always ASCII.
+    pub delim: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u32, pub end: u32 }
+pub fn Span.is_empty(s: Span) -> bool { s.start >= s.end }
+
+/// Copying a tokenizer saves its position.
+@derive(Copy)
+pub struct Tokenizer {
+    pub src: [u8]
+    pub at: u64
+    /// Reading stops here.
+    pub end: u64
+}
+
+/// Sources past this size are cut, so that every offset fits a token.
+pub const MAX_SOURCE: u64 = 0xffff_fff0
+
+priv const NAME_START: u8 = 1
+priv const NAME: u8 = 2
+priv const DIGIT: u8 = 4
+priv const HEX: u8 = 8
+priv const SPACE: u8 = 16
+
+priv fn class_table() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        let lower = c | 32
+        let bits = 0u8
+        // Blink takes every non-ASCII character as part of a name. A NUL reads as U+FFFD.
+        if lower >= 'a' && lower <= 'z' || c == '_' || c >= 128 || c == 0 { bits = bits | NAME_START | NAME }
+        if c >= '0' && c <= '9' { bits = bits | DIGIT | NAME | HEX }
+        if c == '-' { bits = bits | NAME }
+        if lower >= 'a' && lower <= 'f' { bits = bits | HEX }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { bits = bits | SPACE }
+        t[i] = bits
+    }
+    t
+}
+priv const CLASS: [u8; 256] = class_table()
+
+@inline priv fn has(c: u8, class: u8) -> bool { CLASS[c.to_u64()] & class != 0 }
+@inline priv fn is_newline(c: u8) -> bool { c == '\n' || c == '\r' || c == 12 }
+
+pub fn Tokenizer.new(src: [u8]) -> Tokenizer {
+    Tokenizer { src, at: 0, end: std.num.min(src.len(), MAX_SOURCE) }
+}
+
+pub fn Tokenizer.over(src: [u8], span: Span) -> Tokenizer {
+    Tokenizer { src, at: span.start.to_u64(), end: std.num.min(span.end.to_u64(), src.len()) }
+}
+
+/// The byte at `i`, or a space past the end: no rule below treats a space as part of a token, and a
+/// NUL would read as a name.
+@inline priv fn peek(t: Tokenizer, i: u64) -> u8 { if i < t.end { t.src[i] } else { ' ' } }
+
+/// A backslash at `i` starts an escape unless a newline follows. At the end of input it does too.
+@inline priv fn escape_at(t: Tokenizer, i: u64) -> bool {
+    i < t.end && t.src[i] == '\\' && (i + 1 >= t.end || !is_newline(t.src[i + 1]))
+}
+
+priv fn starts_name(t: Tokenizer, i: u64) -> bool {
+    let c = peek(t, i)
+    if has(c, NAME_START) { return true }
+    if c == '-' {
+        let d = peek(t, i + 1)
+        return has(d, NAME_START) || d == '-' || escape_at(t, i + 1)
+    }
+    escape_at(t, i)
+}
+
+priv fn starts_number(t: Tokenizer, i: u64) -> bool {
+    let at = i
+    if peek(t, at) == '+' || peek(t, at) == '-' { at += 1 }
+    has(peek(t, at), DIGIT) || peek(t, at) == '.' && has(peek(t, at + 1), DIGIT)
+}
+
+/// Steps over the escape whose backslash is at `i`.
+priv fn skip_escape(t: Tokenizer, i: u64) -> u64 {
+    let at = i + 1
+    if at >= t.end { return at }
+    if !has(t.src[at], HEX) { return at + 1 }
+    let stop = std.num.min(at + 6, t.end)
+    while at < stop && has(t.src[at], HEX) { at += 1 }
+    if at + 1 < t.end && t.src[at] == '\r' && t.src[at + 1] == '\n' { return at + 2 }
+    if at < t.end && has(t.src[at], SPACE) { at += 1 }
+    at
+}
+
+/// Reads name characters from `t.at`. Answers whether the name needs decoding.
+priv fn eat_name(mut t: Tokenizer) -> bool {
+    let coded = false
+    while t.at < t.end {
+        let c = t.src[t.at]
+        if has(c, NAME) {
+            if c == 0 { coded = true }
+            t.at += 1
+        } else if c == '\\' && escape_at(t, t.at) {
+            coded = true
+            t.at = skip_escape(t, t.at)
+        } else { break }
+    }
+    coded
+}
+
+@inline priv fn make(t: Tokenizer, kind: Tok, start: u64) -> Token {
+    Token {
+        num: 0.0, start: start.to_u32(), end: t.at.to_u32(), text: start.to_u32(), text_end: t.at.to_u32()
+        kind, flags: 0, delim: 0
+    }
+}
+
+@inline priv fn single(mut t: Tokenizer, kind: Tok, len: u64) -> Token {
+    let start = t.at
+    t.at += len
+    make(t, kind, start)
+}
+
+priv fn delim(mut t: Tokenizer, c: u8) -> Token {
+    let k = single(mut t, .Delim, 1)
+    k.delim = c
+    k
+}
+
+/// `lead` characters come before the name.
+priv fn named(mut t: Tokenizer, kind: Tok, lead: u64) -> Token {
+    let start = t.at
+    t.at += lead
+    let coded = eat_name(mut t)
+    let k = make(t, kind, start)
+    k.text = (start + lead).to_u32()
+    if coded { k.flags = ESCAPED }
+    k
+}
+
+/// The next token. Comments are skipped, and at the end of input every call answers `Eof`.
+pub fn Tokenizer.next(mut t: Tokenizer) -> Token {
+    while true {
+        if t.at >= t.end { return make(t, .Eof, t.at) }
+        let c = t.src[t.at]
+        if has(c, NAME_START) { return ident_like(mut t) }
+        if has(c, SPACE) {
+            let start = t.at
+            while t.at < t.end && has(t.src[t.at], SPACE) { t.at += 1 }
+            return make(t, .Whitespace, start)
+        }
+        if has(c, DIGIT) { return number(mut t) }
+        let d = peek(t, t.at + 1)
+        if c == '/' && d == '*' {
+            skip_comment(mut t)
+            continue
+        }
+        return punctuation(mut t, c, d)
+    }
+    make(t, .Eof, t.at)
+}
+
+priv fn skip_comment(mut t: Tokenizer) {
+    let i = t.at + 2
+    while i < t.end {
+        i = std.bytes.find_byte(t.src, i, t.end, '*')
+        if i + 1 < t.end && t.src[i + 1] == '/' {
+            t.at = i + 2
+            return
+        }
+        i += 1
+    }
+    t.at = t.end
+}
+
+priv fn punctuation(mut t: Tokenizer, c: u8, d: u8) -> Token {
+    let matches_eq = d == '='
+    match c {
+        ':' => single(mut t, .Colon, 1)
+        ';' => single(mut t, .Semicolon, 1)
+        ',' => single(mut t, .Comma, 1)
+        '{' => single(mut t, .LBrace, 1)
+        '}' => single(mut t, .RBrace, 1)
+        '(' => single(mut t, .LParen, 1)
+        ')' => single(mut t, .RParen, 1)
+        '[' => single(mut t, .LBracket, 1)
+        ']' => single(mut t, .RBracket, 1)
+        '"' => string(mut t, c)
+        '\'' => string(mut t, c)
+        '#' => {
+            if !has(d, NAME) && !escape_at(t, t.at + 1) { return delim(mut t, c) }
+            let id = starts_name(t, t.at + 1)
+            let k = named(mut t, .Hash, 1)
+            if id { k.flags = k.flags | IS_ID }
+            k
+        }
+        '@' => if starts_name(t, t.at + 1) { named(mut t, .AtKeyword, 1) } else { delim(mut t, c) }
+        '\\' => if escape_at(t, t.at) { ident_like(mut t) } else { delim(mut t, c) }
+        '-' => {
+            if starts_number(t, t.at) { return number(mut t) }
+            if d == '-' && peek(t, t.at + 2) == '>' { return single(mut t, .Cdc, 3) }
+            if starts_name(t, t.at) { ident_like(mut t) } else { delim(mut t, c) }
+        }
+        '+' => if starts_number(t, t.at) { number(mut t) } else { delim(mut t, c) }
+        '.' => if starts_number(t, t.at) { number(mut t) } else { delim(mut t, c) }
+        '<' => {
+            if d == '!' && peek(t, t.at + 2) == '-' && peek(t, t.at + 3) == '-' { single(mut t, .Cdo, 4) } else { delim(mut t, c) }
+        }
+        '~' if matches_eq => single(mut t, .IncludeMatch, 2)
+        '|' if matches_eq => single(mut t, .DashMatch, 2)
+        '|' if d == '|' => single(mut t, .Column, 2)
+        '^' if matches_eq => single(mut t, .PrefixMatch, 2)
+        '$' if matches_eq => single(mut t, .SuffixMatch, 2)
+        '*' if matches_eq => single(mut t, .SubstringMatch, 2)
+        _ => delim(mut t, c)
+    }
+}
+
+priv fn string(mut t: Tokenizer, quote: u8) -> Token {
+    let start = t.at
+    t.at += 1
+    let coded = false
+    while t.at < t.end {
+        let c = t.src[t.at]
+        if c == quote {
+            t.at += 1
+            let k = make(t, .String, start)
+            k.text += 1
+            k.text_end -= 1
+            if coded { k.flags = ESCAPED }
+            return k
+        }
+        if is_newline(c) { return make(t, .BadString, start) }
+        if c == 0 { coded = true }
+        if c == '\\' {
+            coded = true
+            if t.at + 1 < t.end && is_newline(t.src[t.at + 1]) {
+                t.at += if t.src[t.at + 1] == '\r' && peek(t, t.at + 2) == '\n' { 3 } else { 2 }
+            } else { t.at = skip_escape(t, t.at) }
+        } else { t.at += 1 }
+    }
+    // The end of input closes a string.
+    t.at = t.end
+    let k = make(t, .String, start)
+    k.text += 1
+    if coded { k.flags = ESCAPED }
+    k
+}
+
+priv fn ident_like(mut t: Tokenizer) -> Token {
+    let k = named(mut t, .Ident, 0)
+    if t.at >= t.end || t.src[t.at] != '(' { return k }
+    t.at += 1
+    k.kind = .Function
+    k.end += 1
+    if !text_is(t.src, k, "url") { return k }
+    let i = t.at
+    while i < t.end && has(t.src[i], SPACE) { i += 1 }
+    let c = peek(t, i)
+    if i < t.end && (c == '"' || c == '\'') { return k }
+    t.at = i
+    url(mut t, k.start.to_u64())
+}
+
+priv fn url(mut t: Tokenizer, start: u64) -> Token {
+    let text = t.at
+    let coded = false
+    while t.at < t.end {
+        let c = t.src[t.at]
+        if c == ')' { return end_url(mut t, start, text, t.at, coded) }
+        if has(c, SPACE) {
+            let stop = t.at
+            while t.at < t.end && has(t.src[t.at], SPACE) { t.at += 1 }
+            if t.at >= t.end || t.src[t.at] == ')' { return end_url(mut t, start, text, stop, coded) }
+            return bad_url(mut t, start)
+        }
+        if c == '"' || c == '\'' || c == '(' || c >= 1 && c < 9 || c == 11 || c >= 14 && c < 32 || c == 127 {
+            return bad_url(mut t, start)
+        }
+        if c == 0 { coded = true }
+        if c == '\\' {
+            if !escape_at(t, t.at) { return bad_url(mut t, start) }
+            coded = true
+            t.at = skip_escape(t, t.at)
+        } else { t.at += 1 }
+    }
+    end_url(mut t, start, text, t.end, coded)
+}
+
+priv fn end_url(mut t: Tokenizer, start: u64, text: u64, text_end: u64, coded: bool) -> Token {
+    t.at = std.num.min(t.at + 1, t.end)
+    let k = make(t, .Url, start)
+    k.text = text.to_u32()
+    k.text_end = text_end.to_u32()
+    if coded { k.flags = ESCAPED }
+    k
+}
+
+priv fn bad_url(mut t: Tokenizer, start: u64) -> Token {
+    while t.at < t.end {
+        let c = t.src[t.at]
+        if c == ')' {
+            t.at += 1
+            break
+        }
+        t.at = if escape_at(t, t.at) { skip_escape(t, t.at) } else { t.at + 1 }
+    }
+    t.at = std.num.min(t.at, t.end)
+    make(t, .BadUrl, start)
+}
+
+priv fn number(mut t: Tokenizer) -> Token {
+    let start = t.at
+    let flags = INTEGER
+    let c = t.src[t.at]
+    let negative = c == '-'
+    if negative || c == '+' {
+        flags = flags | SIGNED
+        t.at += 1
+    }
+    let digits_from = t.at
+    let mantissa: u64 = 0
+    let places: u64 = 0
+    while t.at < t.end && has(t.src[t.at], DIGIT) {
+        mantissa = mantissa.wrapping_mul(10).wrapping_add((t.src[t.at] - '0').to_u64())
+        t.at += 1
+    }
+    let digits = t.at - digits_from
+    if peek(t, t.at) == '.' && has(peek(t, t.at + 1), DIGIT) {
+        flags = flags & ~INTEGER
+        t.at += 1
+        while t.at < t.end && has(t.src[t.at], DIGIT) {
+            mantissa = mantissa.wrapping_mul(10).wrapping_add((t.src[t.at] - '0').to_u64())
+            places += 1
+            t.at += 1
+        }
+        digits += places
+    }
+    let exponent = false
+    if peek(t, t.at) | 32 == 'e' {
+        let i = t.at + 1
+        if peek(t, i) == '+' || peek(t, i) == '-' { i += 1 }
+        if has(peek(t, i), DIGIT) {
+            exponent = true
+            flags = flags & ~INTEGER
+            while i < t.end && has(t.src[i], DIGIT) { i += 1 }
+            t.at = i
+        }
+    }
+    let num = 0.0
+    if !exponent && digits <= 15 {
+        // Both sides are exact, so one division rounds correctly.
+        num = mantissa.to_f64() / POW10[places]
+        if negative { num = -num }
+    } else { num = slow_number(t.src[start..t.at]) }
+    let unit = t.at
+    let kind: Tok = .Number
+    if t.at < t.end && t.src[t.at] == '%' {
+        t.at += 1
+        kind = .Percentage
+    } else if starts_name(t, t.at) {
+        kind = .Dimension
+        if eat_name(mut t) { flags = flags | ESCAPED }
+    }
+    let k = make(t, kind, start)
+    k.num = num
+    k.text = unit.to_u32()
+    k.flags = flags
+    k
+}
+
+priv const POW10: [f64; 16] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0
+]
+
+/// Numbers past the range of `f64` stop at its ends.
+@cold priv fn slow_number(digits: [u8]) -> f64 {
+    let from: u64 = if digits[0] == '+' { 1 } else { 0 }
+    let s = std.text.from_utf8_lossy(digits[from..])
+    let v = std.num.parse_f64(s) ?? 0.0
+    std.num.clamp(v, -std.f64.MAX, std.f64.MAX)
+}
+
+/// Whether the token's text is `lower`, ignoring ASCII case. `lower` is ASCII.
+pub fn text_is(src: [u8], k: Token, lower: view str) -> bool {
+    if k.flags & ESCAPED != 0 { return std.text.eq_ignore_ascii_case(text_of(src, k), lower) }
+    let from = k.text.to_u64()
+    let n = lower.len()
+    if k.text_end.to_u64() - from != n { return false }
+    let want: [u8] = lower
+    for i in 0..n {
+        if ascii_lower(src[from + i]) != want[i] { return false }
+    }
+    true
+}
+
+@inline priv fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 32 } else { c } }
+
+/// The token's name, unit or content with escapes resolved.
+pub fn text_of(src: [u8], k: Token) -> str { decode(src, Span { start: k.text, end: k.text_end }) }
+
+/// Resolves the escapes in a name, string or URL.
+pub fn decode(src: [u8], span: Span) -> str {
+    let t = Tokenizer.over(src, span)
+    let out = std.bytes.Bytes.with_capacity(t.end - t.at)
+    while t.at < t.end {
+        let c = t.src[t.at]
+        if c == 0 {
+            out.push_scalar(0xfffd)
+            t.at += 1
+        } else if c != '\\' {
+            out.push_byte(c)
+            t.at += 1
+        } else if t.at + 1 < t.end && is_newline(t.src[t.at + 1]) {
+            t.at += if t.src[t.at + 1] == '\r' && peek(t, t.at + 2) == '\n' { 3 } else { 2 }
+        } else if t.at + 1 >= t.end {
+            // Only the end of the source leaves a lone backslash here. In a string it means nothing.
+            if span.start == 0 || !in_string(src, span.start) { out.push_scalar(0xfffd) }
+            t.at += 1
+        } else if has(t.src[t.at + 1], HEX) {
+            let stop = skip_escape(t, t.at)
+            let cp: u32 = 0
+            for i in (t.at + 1)..stop {
+                let h = t.src[i]
+                if has(h, HEX) { cp = cp * 16 + hex_value(h) }
+            }
+            out.push_scalar(if cp == 0 || cp > 0x10ffff || cp >= 0xd800 && cp < 0xe000 { 0xfffd } else { cp })
+            t.at = stop
+        } else {
+            // The character itself. Bytes after its first one are copied above.
+            if t.src[t.at + 1] == 0 { out.push_scalar(0xfffd) } else { out.push_byte(t.src[t.at + 1]) }
+            t.at += 2
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn in_string(src: [u8], start: u32) -> bool {
+    let q = src[start.to_u64() - 1]
+    q == '"' || q == '\''
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if c <= '9' { (c - '0').to_u32() } else { ((c | 32) - 'a').to_u32() + 10 }
+}

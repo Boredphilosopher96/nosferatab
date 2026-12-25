@@ -1,0 +1,312 @@
+/// URLs as the WHATWG URL standard parses them: https://url.spec.whatwg.org/#url-parsing.
+/// Hosts that need IDNA are refused, since only ASCII domains are handled.
+namespace nt.net
+
+@derive(Eq, Show)
+pub struct Url {
+    /// Lowercase, without the colon.
+    pub scheme: str
+    /// `user:password@` as written, percent-encoded, or empty.
+    pub credentials: str
+    pub host: str
+    /// 0 when it is the scheme's default.
+    pub port: u16
+    /// Percent-encoded. Starts with `/` unless [[Url.opaque]].
+    pub path: str
+    /// With its `?`, or empty when there is none.
+    pub query: str
+    /// With its `#`, or empty when there is none.
+    pub fragment: str
+    /// `data:`, `about:` and the like, whose path has no segments.
+    pub opaque: bool
+    pub has_host: bool
+}
+
+/// `about:blank`.
+pub fn Url.blank() -> Url {
+    Url { scheme: "about", credentials: "", host: "", port: 0, path: "blank", query: "", fragment: "", opaque: true, has_host: false }
+}
+
+/// The longest URL Chromium accepts.
+pub const MAX_URL: u64 = 2_097_152
+
+priv fn default_port(scheme: view str) -> u32 {
+    if scheme == "http" || scheme == "ws" { return 80 }
+    if scheme == "https" || scheme == "wss" { return 443 }
+    if scheme == "ftp" { return 21 }
+    0
+}
+
+priv fn is_special(scheme: view str) -> bool { scheme == "file" || default_port(scheme) != 0 }
+
+priv fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@derive(Copy)
+priv enum Encode { Path, OpaquePath, Query, SpecialQuery, Fragment }
+
+priv fn must_encode(c: u8, set: Encode) -> bool {
+    if c < 0x20 || c > 0x7e { return true }
+    match set {
+        .OpaquePath => false
+        .Fragment => c == ' ' || c == '"' || c == '<' || c == '>' || c == '`'
+        .Query => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>'
+        .SpecialQuery => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>' || c == '\''
+        .Path => c == ' ' || c == '"' || c == '#' || c == '<' || c == '>' || c == '?' || c == '^' || c == '`' || c == '{' || c == '}'
+    }
+}
+
+priv fn push_encoded(mut out: std.bytes.Bytes, text: [u8], set: Encode) {
+    for c in text {
+        if must_encode(c, set) {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        } else { out.push_byte(c) }
+    }
+}
+
+priv fn encoded(text: [u8], set: Encode) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    push_encoded(mut out, text, set)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips controls and spaces at both ends, and tabs and newlines everywhere.
+priv fn cleaned(input: view str) -> std.bytes.Bytes {
+    let from: u64 = 0
+    let to = input.len()
+    while from < to && input.byte(from) <= 0x20 { from += 1 }
+    while to > from && input.byte(to - 1) <= 0x20 { to -= 1 }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        let c = input.byte(i)
+        if c != '\t' && c != '\n' && c != '\r' { out.push_byte(c) }
+    }
+    out
+}
+
+/// Length of the scheme before its colon, or 0.
+priv fn scheme_len(s: [u8]) -> u64 {
+    if s.len() == 0 || !is_alpha(s[0]) { return 0 }
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == ':' { return i }
+        if !is_alpha(c) && !is_digit(c) && c != '+' && c != '-' && c != '.' { return 0 }
+    }
+    0
+}
+
+priv fn lower(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_dot(s: [u8]) -> bool { s.len() == 1 && s[0] == '.' || s.len() == 3 && is_encoded_dot(s, 0) }
+
+priv fn is_encoded_dot(s: [u8], at: u64) -> bool {
+    at + 3 <= s.len() && s[at] == '%' && s[at + 1] == '2' && (s[at + 2] == 'e' || s[at + 2] == 'E')
+}
+
+priv fn is_dot_dot(s: [u8]) -> bool {
+    let at: u64 = 0
+    let dots: u64 = 0
+    while at < s.len() {
+        if s[at] == '.' { at += 1 } else if is_encoded_dot(s, at) { at += 3 } else { return false }
+        dots += 1
+    }
+    dots == 2
+}
+
+/// `C:` or `C|`, which `..` never removes from a `file:` path.
+priv fn is_drive(s: [u8]) -> bool { s.len() == 2 && is_alpha(s[0]) && (s[1] == ':' || s[1] == '|') }
+
+/// Appends the segments of `text` to `path`, resolving `.` and `..`. `path` holds whole segments,
+/// each with its leading slash.
+priv fn add_segments(mut path: std.bytes.Bytes, text: [u8], special: bool, is_file: bool) {
+    let at: u64 = 0
+    while true {
+        let start = at
+        while at < text.len() && text[at] != '/' && !(special && text[at] == '\\') { at += 1 }
+        let last = at >= text.len()
+        let part = text[start..at]
+        if is_dot_dot(part) {
+            pop_segment(mut path, is_file)
+            if last { path.push_byte('/') }
+        } else if is_dot(part) {
+            if last { path.push_byte('/') }
+        } else {
+            path.push_byte('/')
+            push_encoded(mut path, part, .Path)
+        }
+        if last { return }
+        at += 1
+    }
+}
+
+priv fn pop_segment(mut path: std.bytes.Bytes, is_file: bool) {
+    let n = path.len()
+    if n == 0 { return }
+    let at = n - 1
+    while at > 0 && path.view_of()[at] != '/' { at -= 1 }
+    if is_file && at == 0 && is_drive(path.view_of()[1..n]) { return }
+    path.truncate(at)
+}
+
+priv struct Host { name: str, port: u16 }
+
+priv fn parse_host(s: [u8], scheme: view str) -> Option<Host> {
+    let end = s.len()
+    let port: u32 = 0
+    let bracket = s.len() > 0 && s[0] == '['
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s[i] == ']' { break }
+        if s[i] == ':' {
+            for k in i + 1..s.len() {
+                if !is_digit(s[k]) { return .None }
+                port = port * 10 + (s[k] - '0').to_u32()
+                if port > 65535 { return .None }
+            }
+            end = i
+            break
+        }
+    }
+    if port == default_port(scheme) { port = 0 }
+    let name = lower(s[0..end])
+    if name.contains("%") {
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, name)
+        name = move plain
+    }
+    if name.is_empty() && is_special(scheme) && scheme != "file" { return .None }
+    for c in std.bytes.of_str(name) {
+        if c <= 0x20 || c >= 0x7f || c == '#' || c == '/' || c == '<' || c == '>' || c == '?' || c == '@' || c == '\\' || c == '^' || c == '|' || c == '%' { return .None }
+        if !bracket && (c == ':' || c == '[' || c == ']') { return .None }
+    }
+    .Some(Host { name: move name, port: port.to_u16() })
+}
+
+/// Parses `input` against `base`. `None` when the standard calls it a failure.
+pub fn Url.parse(input: view str, base: Option<Url>) -> Option<Url> {
+    if input.len() > MAX_URL { return .None }
+    let text = cleaned(input)
+    let s = text.view_of()
+    let n = scheme_len(s)
+    let hash = s.find_byte(0, s.len(), '#')
+    let fragment = if hash < s.len() { encoded(s[hash..], .Fragment) } else { "" }
+    let scheme = lower(s[0..n])
+    let rest = if n > 0 { s[n + 1..hash] } else { s[0..hash] }
+    if n > 0 && !is_special(scheme) && !(rest.len() > 0 && rest[0] == '/') {
+        let q = rest.find_byte(0, rest.len(), '?')
+        return .Some(Url {
+            scheme: move scheme, credentials: "", host: "", port: 0, path: encoded(rest[0..q], .OpaquePath)
+            query: encoded(rest[q..], .Query), fragment: move fragment, opaque: true, has_host: false
+        })
+    }
+    if n > 0 {
+        // `http:foo` against an http base is relative; so says the standard.
+        if base is .Some(b) {
+            let absolute = rest.len() > 1 && is_slash(rest[0], true) && is_slash(rest[1], true)
+            if is_special(scheme) && b.scheme == scheme && !b.opaque && !absolute {
+                return resolve(rest, move fragment, b)
+            }
+        }
+        return absolute_url(move scheme, rest, move fragment)
+    }
+    let .Some(b) = base else { return .None }
+    if b.opaque {
+        if rest.len() > 0 || fragment.is_empty() { return .None }
+        return .Some(Url { fragment: move fragment, ..b.clone() })
+    }
+    resolve(rest, move fragment, b)
+}
+
+priv fn is_slash(c: u8, special: bool) -> bool { c == '/' || special && c == '\\' }
+
+priv fn absolute_url(move scheme: str, rest: [u8], move fragment: str) -> Option<Url> {
+    let special = is_special(scheme)
+    let is_file = scheme == "file"
+    let q = rest.find_byte(0, rest.len(), '?')
+    let at: u64 = 0
+    // Special schemes other than file take any number of slashes before the host.
+    while at < q && is_slash(rest[at], special) && (at < 2 || special && !is_file) { at += 1 }
+    let query = encoded(rest[q..], if special { Encode.SpecialQuery } else { Encode.Query })
+    let path = std.bytes.Bytes.new()
+    let has_host = at >= 2 || special && !is_file
+    if !has_host {
+        add_segments(mut path, rest[at..q], special, is_file)
+        return .Some(Url {
+            scheme: move scheme, credentials: "", host: "", port: 0, path: std.text.from_utf8_lossy(path.view_of())
+            query: move query, fragment: move fragment, opaque: false, has_host: is_file
+        })
+    }
+    let end = at
+    while end < q && !is_slash(rest[end], special) { end += 1 }
+    let authority = rest[at..end]
+    let host_at: u64 = 0
+    for i in 0..authority.len() {
+        if authority[i] == '@' { host_at = i + 1 }
+    }
+    let host = Host { name: "", port: 0 }
+    if is_file && is_drive(authority) { end = at } else {
+        let .Some(h) = parse_host(authority[host_at..], scheme) else { return .None }
+        host = move h
+    }
+    if is_file && host.name == "localhost" { host.name = "" }
+    if end < q { add_segments(mut path, rest[if is_slash(rest[end], special) { end + 1 } else { end }..q], special, is_file) }
+    else if special { path.push_byte('/') }
+    .Some(Url {
+        scheme: move scheme, credentials: encoded(authority[0..host_at], .Path), host: move host.name, port: host.port
+        path: std.text.from_utf8_lossy(path.view_of()), query: move query, fragment: move fragment
+        opaque: false, has_host: true
+    })
+}
+
+/// A reference without a scheme.
+priv fn resolve(rest: [u8], move fragment: str, base: Url) -> Option<Url> {
+    let special = is_special(base.scheme)
+    let is_file = base.scheme == "file"
+    if rest.len() > 1 && is_slash(rest[0], special) && is_slash(rest[1], special) {
+        return absolute_url(base.scheme.clone(), rest, move fragment)
+    }
+    let q = rest.find_byte(0, rest.len(), '?')
+    let query = encoded(rest[q..], if special { Encode.SpecialQuery } else { Encode.Query })
+    let url = Url { fragment: move fragment, ..base.clone() }
+    if rest.len() == 0 { return .Some(move url) }
+    url.query = move query
+    if q == 0 { return .Some(move url) }
+    let path = std.bytes.Bytes.new()
+    let from: u64 = 0
+    if is_slash(rest[0], special) { from = 1 } else {
+        path.push_str(base.path)
+        pop_segment(mut path, false)
+    }
+    add_segments(mut path, rest[from..q], special, is_file)
+    url.path = std.text.from_utf8_lossy(path.view_of())
+    .Some(move url)
+}
+
+/// The serialized URL, as `location.href` shows it.
+pub fn Url.href(u: Url) -> str {
+    let out = u.scheme.clone()
+    out.push(":")
+    if u.has_host {
+        out.push("//")
+        out.push(u.credentials)
+        out.push(u.host)
+        if u.port != 0 { out.push(":${u.port}") }
+    }
+    out.push(u.path)
+    out.push(u.query)
+    out.push(u.fragment)
+    out
+}
+
+/// Everything but the fragment, which never reaches a server or a file.
+pub fn Url.without_fragment(u: Url) -> str {
+    let href = u.href()
+    href[0..href.len() - u.fragment.len()].clone()
+}
