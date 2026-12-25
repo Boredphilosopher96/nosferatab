@@ -26,11 +26,12 @@ pub struct Prepared {
     /// with one more entry for the end. Bytes inside a cluster have the position of its end.
     pub pos: Vec<i64>
     pub breaks: nt.text.LineBreaks
+    pub segments: nt.text.Segments
     pub rtl: bool
 }
 
 pub fn Prepared.empty() -> Prepared {
-    Prepared { p: Paragraph { text: "", items: [], origins: [], bidi: false }, runs: [], glyphs: [], pos: [0], breaks: nt.text.LineBreaks.new(""), rtl: false }
+    Prepared { p: Paragraph { text: "", items: [], origins: [], bidi: false }, runs: [], glyphs: [], pos: [0], breaks: nt.text.LineBreaks.new(""), segments: nt.text.Segments.new(""), rtl: false }
 }
 
 /// 1/65536 px, as HarfBuzz positions. Bounded, so that sums over a paragraph can't overflow.
@@ -54,6 +55,9 @@ pub fn Prepared.empty() -> Prepared {
     nt.base.Lu.zero().max(ceil_lu(s.fixed(start, end)))
 }
 
+/// Where `at` is, from the start of its item, as CachedPositionForOffset.
+@inline pub fn Prepared.place(s: Prepared, base: u32, at: u32) -> nt.base.Lu { ceil_lu(s.fixed(base, at)) }
+
 /// The last character boundary in `start..=end` that is at most `room` after `start`. `base` is
 /// where the item starts: Blink rounds positions from there.
 pub fn Prepared.offset_at(s: Prepared, base: u32, start: u32, end: u32, room: nt.base.Lu) -> u32 {
@@ -72,34 +76,59 @@ pub fn Prepared.offset_at(s: Prepared, base: u32, start: u32, end: u32, room: nt
 }
 
 /// The first run that ends after `at`.
-pub fn Prepared.run_at(s: Prepared, at: u32) -> u64 {
+pub fn run_at(runs: [ShapedRun], at: u32) -> u64 {
     let lo: u64 = 0
-    let hi = s.runs.len()
+    let hi = runs.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if s.runs[mid].end <= at { lo = mid + 1 } else { hi = mid }
+        if runs[mid].end <= at { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
 /// Glyphs of the clusters that start in `start..end`, as a range of `glyphs`.
-pub fn Prepared.glyph_range(s: Prepared, r: ShapedRun, start: u32, end: u32) -> (u64, u64) {
+pub fn glyph_range(glyphs: [nt.text.Glyph], r: ShapedRun, start: u32, end: u32) -> (u64, u64) {
     let first = r.first_glyph.to_u64()
     let last = first + r.glyph_count.to_u64()
     // Clusters ascend left to right and descend right to left.
-    if r.run.rtl { (s.split(first, last, end, true), s.split(first, last, start, true)) }
-    else { (s.split(first, last, start, false), s.split(first, last, end, false)) }
+    if r.run.rtl { (split(glyphs, first, last, end, true), split(glyphs, first, last, start, true)) }
+    else { (split(glyphs, first, last, start, false), split(glyphs, first, last, end, false)) }
 }
 
 /// The first glyph in `lo..hi` whose cluster is at or after `at`, or before it with `down`.
-priv fn Prepared.split(s: Prepared, from: u64, to: u64, at: u32, down: bool) -> u64 {
+priv fn split(glyphs: [nt.text.Glyph], from: u64, to: u64, at: u32, down: bool) -> u64 {
     let lo = from
     let hi = to
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if (s.glyphs[mid].cluster < at) != down { lo = mid + 1 } else { hi = mid }
+        if (glyphs[mid].cluster < at) != down { lo = mid + 1 } else { hi = mid }
     }
     lo
+}
+
+/// Whether the text can be cut at `at` without shaping either side again.
+priv fn Prepared.is_safe(s: Prepared, at: u32) -> bool {
+    let i = run_at(s.runs, at)
+    if i >= s.runs.len() || s.runs[i].start >= at { return true }
+    let r = s.runs[i]
+    let (lo, hi) = glyph_range(s.glyphs, r, at, r.end)
+    if lo == hi { return false }
+    // The first glyph of its cluster in the order of the text.
+    let g = if r.run.rtl { hi - 1 } else { lo }
+    while r.run.rtl && g > lo && s.glyphs[g - 1].cluster == s.glyphs[g].cluster { g -= 1 }
+    s.glyphs[g].cluster == at && s.glyphs[g].flags & nt.text.UNSAFE_TO_BREAK == 0
+}
+/// The first offset from `at` on, up to `end`, where the text can be cut.
+pub fn Prepared.next_safe(s: Prepared, at: u32, end: u32) -> u32 {
+    let i = at
+    while i < end && !s.is_safe(i) { i += 1 }
+    i
+}
+/// The last offset up to `at`, but not before `start`, where the text can be cut.
+pub fn Prepared.previous_safe(s: Prepared, at: u32, start: u32) -> u32 {
+    let i = at
+    while i > start && !s.is_safe(i) { i -= 1 }
+    i
 }
 
 /// Characters that may run right to left: Hebrew, Arabic and their neighbours, and direction marks.
@@ -159,6 +188,30 @@ priv fn same_font(a: Look, b: Look) -> bool {
     a.set == b.set && a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing
 }
 
+pub fn options_of(look: Look, item: InlineItem) -> nt.text.ShapeOptions {
+    nt.text.ShapeOptions {
+        rtl: item.level & 1 == 1, letter_spacing: look.letter_spacing, word_spacing: look.word_spacing
+        preserve_spaces: !look.collapses()
+    }
+}
+
+/// Adds what was shaped to `runs` and `glyphs`. Runs go in the order of the text, while shaping gives
+/// them from left to right.
+pub fn take_shaped(shaped: nt.text.Shaped, mut fonts: nt.text.Text, mut runs: Vec<ShapedRun>, mut glyphs: Vec<nt.text.Glyph>) needs { nt.text.Shaper } {
+    let first = glyphs.len()
+    glyphs.append_copy(shaped.glyphs)
+    for k in 0..shaped.runs.len() {
+        let r = shaped.runs[if shaped.rtl { shaped.runs.len() - 1 - k } else { k }]
+        let m = fonts.font_metrics(r.font, r.size)
+        runs.push(ShapedRun {
+            run: nt.text.Run { font: r.font, size: r.size, rtl: shaped.rtl, script: nt.text.unicode.script_tag(r.script) }
+            start: r.start.to_u32(), end: r.end.to_u32()
+            first_glyph: (first + r.glyph_start).to_u32(), glyph_count: (r.glyph_end - r.glyph_start).to_u32()
+            ascent: nt.base.Lu.from_px(m.ascent), descent: nt.base.Lu.from_px(m.descent), line_spacing: nt.base.Lu.from_px(m.line_spacing)
+        })
+    }
+}
+
 /// Shapes a paragraph.
 pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, mut fonts: nt.text.Text) -> Prepared needs { nt.text.Shaper } {
     let p = move paragraph
@@ -183,35 +236,23 @@ pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, mut fonts: nt
         while scan < p.items.len() {
             let next = p.items[scan]
             scan += 1
-            if next.kind == .Open && !looks.at(next.look).starts || next.kind == .Close && !looks.at(next.look).ends { continue }
+            // Edges and `vertical-align` keep letters apart. Ports ShouldBreakShapingBeforeBox and AfterBox.
+            let l = looks.at(next.look)
+            if l.align == .Baseline && (next.kind == .Open && !l.starts || next.kind == .Close && !l.ends) { continue }
             if next.kind != .Text || next.level != item.level || !same_font(looks.at(next.look), look) { break }
             end = next.end
             i = scan
         }
-        let options = nt.text.ShapeOptions {
-            rtl: item.level & 1 == 1, letter_spacing: look.letter_spacing, word_spacing: look.word_spacing
-            preserve_spaces: !look.collapses()
-        }
+        let options = options_of(look, item)
         fonts.shape(look.set, p.text, segments, item.start.to_u64(), end.to_u64(), options, mut shaped)
         let first = glyphs.len()
-        glyphs.append_copy(shaped.glyphs)
+        take_shaped(shaped, mut fonts, mut runs, mut glyphs)
         for g in first..glyphs.len() { pos[glyphs[g].cluster.to_u64() + 1] += to_fixed(glyphs[g].advance) }
-        // Runs go in the order of the text here, while shaping gives them from left to right.
-        for k in 0..shaped.runs.len() {
-            let r = shaped.runs[if options.rtl { shaped.runs.len() - 1 - k } else { k }]
-            let m = fonts.font_metrics(r.font, r.size)
-            runs.push(ShapedRun {
-                run: nt.text.Run { font: r.font, size: r.size, rtl: options.rtl, script: nt.text.unicode.script_tag(r.script) }
-                start: r.start.to_u32(), end: r.end.to_u32()
-                first_glyph: (first + r.glyph_start).to_u32(), glyph_count: (r.glyph_end - r.glyph_start).to_u32()
-                ascent: nt.base.Lu.from_px(m.ascent), descent: nt.base.Lu.from_px(m.descent), line_spacing: nt.base.Lu.from_px(m.line_spacing)
-            })
-        }
     }
     let sum: i64 = 0
     for p in mut pos {
         sum += p
         p = sum
     }
-    Prepared { p: move p, runs: move runs, glyphs: move glyphs, pos: move pos, breaks: nt.text.LineBreaks.new(""), rtl }
+    Prepared { p: move p, runs: move runs, glyphs: move glyphs, pos: move pos, breaks: nt.text.LineBreaks.new(""), segments: move segments, rtl }
 }
