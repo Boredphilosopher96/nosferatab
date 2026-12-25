@@ -1,0 +1,277 @@
+/// Finds what changed between two frames: how many pixels, by how much, and in which rectangles.
+namespace nt.capture
+
+@derive(Copy)
+pub struct CompareOptions {
+    /// Largest difference in any one channel that still counts as equal. 0 asks for exact equality.
+    pub tolerance: u8 = 0
+    /// Changes at most this many px apart join into one area, and so do any two in the same 16 px
+    /// cell of a fixed grid. At most `MAX_MERGE_GAP`.
+    pub merge_gap: u32 = 16
+    /// Beyond this many areas, `Comparison` keeps the ones with the most changed pixels.
+    pub max_areas: u32 = 64
+}
+
+/// Larger gaps are cut to this, because the search looks at every cell within the gap.
+pub const MAX_MERGE_GAP: u32 = 64
+
+/// One changed area. `rect` is the tightest box around its changed pixels, in device pixels.
+@derive(Copy, Eq, Show)
+pub struct Area { pub rect: nt.base.PxRect, pub pixels: u64, pub max_delta: u8 }
+
+pub struct Comparison {
+    /// Pixels outside the tolerance. If the sizes differ, every pixel that only one frame has counts.
+    pub pixels: u64
+    /// Pixels in the smallest size that holds both frames.
+    pub total: u64
+    /// Largest difference in any channel, even within the tolerance. 255 if the sizes differ.
+    pub max_delta: u8
+    pub same_size: bool
+    /// Areas from top to bottom, by the top of their first cell, then left to right.
+    pub areas: Vec<Area>
+    /// Areas that `max_areas` left out.
+    pub areas_dropped: u64
+}
+
+pub fn Comparison.is_match(c: Comparison) -> bool { c.pixels == 0 }
+
+/// Changes are collected in square cells of this many px, which are then joined into areas.
+const CELL: u64 = 16
+
+/// The changed pixels of one cell. `pixels == 0` means that the rest has no meaning.
+@derive(Copy)
+priv struct Cell { pixels: u32, x0: u32, y0: u32, x1: u32, y1: u32, delta: u8 }
+
+const NO_CHANGE: Cell = Cell { pixels: 0, x0: 0, y0: 0, x1: 0, y1: 0, delta: 0 }
+
+priv struct Grid { cells: Vec<Cell>, cols: u64, rows: u64, max_delta: u8 }
+
+/// Compares premultiplied channels, so an invisible pixel never differs in color.
+pub fn compare(before: Frame, after: Frame, options: CompareOptions) -> Comparison fails { Error } {
+    before.check()?
+    after.check()?
+    let w = std.num.max(before.width, after.width).to_u64()
+    let h = std.num.max(before.height, after.height).to_u64()
+    let both_w = std.num.min(before.width, after.width).to_u64()
+    let both_h = std.num.min(before.height, after.height).to_u64()
+    let same_size = both_w == w && both_h == h
+    let cols = (w + CELL - 1) / CELL
+    let rows = (h + CELL - 1) / CELL
+    let g = Grid { cells: Vec.filled(cols * rows, NO_CHANGE), cols, rows, max_delta: 0 }
+
+    for y in 0..both_h {
+        let a = before.row(y)[0..both_w * 4]
+        let b = after.row(y)[0..both_w * 4]
+        if !rows_equal(a, b) { compare_row(mut g, a, b, y, options.tolerance) }
+    }
+    if !same_size {
+        for y in 0..h {
+            let from = if y < both_h { both_w } else { 0u64 }
+            for x in from..w { g.mark(x, y, 1, 255) }
+        }
+    }
+    let pixels: u64 = 0
+    for c in g.cells { pixels += c.pixels.to_u64() }
+    let max_delta = g.max_delta
+    let areas = join_cells(mut g, std.num.min(options.merge_gap, MAX_MERGE_GAP).to_u64())
+    let dropped = keep_largest(mut areas, options.max_areas.to_u64())
+    Comparison { pixels, total: w * h, max_delta, same_size, areas, areas_dropped: dropped }
+}
+
+/// Adds changed pixels of the 4 px from `x`, given as a bit mask. They must lie in one cell.
+@inline priv fn Grid.mark(mut g: Grid, x: u64, y: u64, mask: u32, delta: u8) {
+    let at = y / CELL * g.cols + x / CELL
+    let x0 = x.to_u32() + mask.trailing_zeros()
+    let x1 = x.to_u32() + 32 - mask.leading_zeros()
+    let c = g.cells[at]
+    let y32 = y.to_u32()
+    g.cells[at] = if c.pixels == 0 {
+        Cell { pixels: mask.popcount(), x0, y0: y32, x1, y1: y32 + 1, delta }
+    } else {
+        Cell {
+            pixels: c.pixels + mask.popcount(),
+            x0: std.num.min(c.x0, x0), y0: c.y0,
+            x1: std.num.max(c.x1, x1), y1: y32 + 1,
+            delta: std.num.max(c.delta, delta),
+        }
+    }
+    if delta > g.max_delta { g.max_delta = delta }
+}
+
+priv fn rows_equal(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    let i: u64 = 0
+    while i + 64 <= n {
+        let d = (std.simd.u8x16.load(a, i) ^ std.simd.u8x16.load(b, i))
+            | (std.simd.u8x16.load(a, i + 16) ^ std.simd.u8x16.load(b, i + 16))
+            | (std.simd.u8x16.load(a, i + 32) ^ std.simd.u8x16.load(b, i + 32))
+            | (std.simd.u8x16.load(a, i + 48) ^ std.simd.u8x16.load(b, i + 48))
+        if (d != 0u8).any() { return false }
+        i += 64
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn compare_row(mut g: Grid, a: [u8], b: [u8], y: u64, tolerance: u8) {
+    let n = a.len()
+    let limit = std.simd.u8x16.splat(tolerance)
+    let i: u64 = 0
+    while i + 16 <= n {
+        let d = abs_diff(std.simd.u8x16.load(a, i), std.simd.u8x16.load(b, i))
+        if (d != 0u8).any() {
+            let delta = largest(d)
+            if delta > tolerance {
+                g.mark(i / 4, y, pixel_mask(std.simd.u8x16.sat_sub(d, limit)), delta)
+            } else if delta > g.max_delta {
+                g.max_delta = delta
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        let delta = pixel_delta(a, b, i)
+        if delta > tolerance { g.mark(i / 4, y, 1, delta) } else if delta > g.max_delta { g.max_delta = delta }
+        i += 4
+    }
+}
+
+@inline priv fn largest(d: simd<u8, 16>) -> u8 {
+    let v = std.simd.u8x16.to_array(d)
+    let most = 0u8
+    for x in v { if x > most { most = x } }
+    most
+}
+
+/// One bit for each pixel that has a byte other than 0.
+@inline priv fn pixel_mask(d: simd<u8, 16>) -> u32 {
+    let m = (d != 0u8).bitmask()
+    // Gather each group of 4 bits into its lowest bit, then pack those.
+    let any = (m | m >> 1 | m >> 2 | m >> 3) & 0x1111u32
+    (any | any >> 3 | any >> 6 | any >> 9) & 15
+}
+
+priv fn pixel_delta(a: [u8], b: [u8], at: u64) -> u8 {
+    let most = 0u8
+    for c in at..at + 4 {
+        let d = if a[c] > b[c] { a[c] - b[c] } else { b[c] - a[c] }
+        if d > most { most = d }
+    }
+    most
+}
+
+/// Flood fills over changed cells, joining those whose changes lie at most `gap` px apart. Empties
+/// the grid.
+priv fn join_cells(mut g: Grid, gap: u64) -> Vec<Area> {
+    let reach = gap / CELL + 1
+    let areas: Vec<Area> = []
+    let todo: Vec<Cell> = []
+    for start in 0..g.cells.len() {
+        let first = g.cells[start]
+        if first.pixels == 0 { continue }
+        g.cells[start] = NO_CHANGE
+        let all = first
+        let pixels = first.pixels.to_u64()
+        todo.push(first)
+        while !todo.is_empty() {
+            let at = todo[todo.len() - 1]
+            todo.truncate(todo.len() - 1)
+            let cx = at.x0.to_u64() / CELL
+            let cy = at.y0.to_u64() / CELL
+            for ny in cy - std.num.min(cy, reach)..std.num.min(cy + reach + 1, g.rows) {
+                for nx in cx - std.num.min(cx, reach)..std.num.min(cx + reach + 1, g.cols) {
+                    let to = ny * g.cols + nx
+                    let c = g.cells[to]
+                    if c.pixels == 0 || !is_near(at, c, gap.to_u32()) { continue }
+                    g.cells[to] = NO_CHANGE
+                    todo.push(c)
+                    pixels += c.pixels.to_u64()
+                    all = Cell {
+                        pixels: 1,
+                        x0: std.num.min(all.x0, c.x0), y0: std.num.min(all.y0, c.y0),
+                        x1: std.num.max(all.x1, c.x1), y1: std.num.max(all.y1, c.y1),
+                        delta: std.num.max(all.delta, c.delta),
+                    }
+                }
+            }
+        }
+        let rect = nt.base.PxRect {
+            x: all.x0.to_i32(), y: all.y0.to_i32(),
+            w: (all.x1 - all.x0).to_i32(), h: (all.y1 - all.y0).to_i32(),
+        }
+        areas.push(Area { rect, pixels, max_delta: all.delta })
+    }
+    areas
+}
+
+@inline priv fn is_near(a: Cell, b: Cell, gap: u32) -> bool {
+    a.x0 <= b.x1 + gap && b.x0 <= a.x1 + gap && a.y0 <= b.y1 + gap && b.y0 <= a.y1 + gap
+}
+
+/// Drops the smallest areas beyond `most`, keeps the rest in order, and returns how many it dropped.
+priv fn keep_largest(mut areas: Vec<Area>, most: u64) -> u64 {
+    let n = areas.len()
+    if n <= most { return 0 }
+    // Largest first; the earlier one wins a tie.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..n { order.push((areas[i].pixels, n - i)) }
+    order.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    for i in 0..most { keep[n - order[i].1] = true }
+    let kept: Vec<Area> = []
+    for i in 0..n { if keep[i] { kept.push(areas[i]) } }
+    areas = move kept
+    n - most
+}
+
+/// Pixels that own their storage, in the format of `Frame`, with no padding.
+pub struct Picture { pub pixels: Vec<u8>, pub width: u32, pub height: u32 }
+
+pub fn Picture.frame(p: view Picture) -> Frame from { p } {
+    Frame { pixels: p.pixels, width: p.width, height: p.height, stride: p.width * 4 }
+}
+
+/// Space between the panels of `side_by_side`, in px.
+pub const PANEL_GAP: u32 = 8
+
+/// Draws `before`, `after`, and a map of the changes next to each other. The map shows `after`
+/// faded towards white, with every pixel outside the tolerance in red.
+pub fn side_by_side(before: Frame, after: Frame, tolerance: u8) -> Picture fails { Error } {
+    before.check()?
+    after.check()?
+    let w = std.num.max(before.width, after.width).to_u64()
+    let h = std.num.max(before.height, after.height).to_u64()
+    let gap = PANEL_GAP.to_u64()
+    let width = w * 3 + gap * 2
+    if width * h > MAX_PIXELS || width > MAX_SIDE.to_u64() {
+        fail .BadSize { width: width.to_u32(), height: h.to_u32(), stride: width.to_u32().wrapping_mul(4) }
+    }
+    let out: Vec<u8> = Vec.filled(width * h * 4, 128u8)
+    for y in 0..h {
+        let line = out.slice_mut(y * width * 4, (y + 1) * width * 4)
+        for i in 0..width { line[i * 4 + 3] = 255 }
+        let a = if y < before.height.to_u64() { before.row(y) } else { before.pixels[0..0] }
+        let b = if y < after.height.to_u64() { after.row(y) } else { after.pixels[0..0] }
+        let second = (w + gap) * 4
+        let third = second * 2
+        let _ = std.slice.copy_bytes(mut line[0..a.len()], a)
+        let _ = std.slice.copy_bytes(mut line[second..second + b.len()], b)
+        for x in 0..w {
+            let i = x * 4
+            let to = third + i
+            if i >= a.len() || i >= b.len() || pixel_delta(a, b, i) > tolerance {
+                line[to] = 0
+                line[to + 1] = 0
+                line[to + 2] = 255
+            } else {
+                // Over white, then a quarter of the contrast.
+                let under = 255 - b[i + 3]
+                for c in 0..3u64 { line[to + c] = 191 + (b[i + c] + under) / 4 }
+            }
+        }
+    }
+    Picture { pixels: out, width: width.to_u32(), height: h.to_u32() }
+}

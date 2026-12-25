@@ -1,0 +1,1561 @@
+/// Tree builder: https://html.spec.whatwg.org/multipage/parsing.html#tree-construction, following
+/// Blink's html_tree_builder.cc, html_construction_site.cc, html_element_stack.cc and
+/// html_formatting_element_list.cc. Parse errors are not reported, as in Blink.
+namespace nt.html
+
+@derive(Copy, Eq, Show)
+priv enum Mode {
+    Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, Text, InTable, InTableText, InCaption
+    InColumnGroup, InTableBody, InRow, InCell, InTemplate, AfterBody, InFrameset, AfterFrameset, AfterAfterBody
+    AfterAfterFrameset
+}
+
+/// An entry of the stack of open elements.
+@derive(Copy)
+priv struct Open {
+    node: nt.base.NodeId
+    /// Where its children go: the node itself, or the contents or shadow root of a `template`.
+    into: nt.base.NodeId
+    name: nt.base.Atom
+    ns: nt.dom.Ns
+    facts: u32
+}
+
+/// An entry of the list of active formatting elements. A marker has no node.
+priv struct Active {
+    node: nt.base.NodeId
+    name: nt.base.Atom
+    /// The attributes as parsed, copied before a script gets the chance to change them.
+    saved: Option<Vec<nt.dom.Attr>>
+}
+
+@derive(Copy)
+priv struct Place { parent: nt.base.NodeId, before: nt.base.NodeId }
+
+priv struct Builder {
+    mode: Mode
+    /// Where to go on after `Text` or `InTableText`.
+    resume: Mode
+    template_modes: Vec<Mode>
+    open: Vec<Open>
+    active: Vec<Active>
+    /// How many `p` are open, because every block asks.
+    open_p: u32
+    /// The document, or the fragment that `parse_fragment` returns.
+    root: nt.base.NodeId
+    /// The element whose `innerHTML` is parsed.
+    context: Option<Open>
+    head: nt.base.NodeId
+    body: nt.base.NodeId
+    form: nt.base.NodeId
+    frameset_ok: bool
+    skip_newline: bool
+    /// Set while a table's "anything else" rule runs.
+    fostering: bool
+    scripting: bool
+    shadow_roots: bool
+    table_text: str
+    /// Asks the tokenizer to change state.
+    next_state: Option<State>
+    /// A script whose end tag was just read.
+    script: nt.base.NodeId
+    script_line: u32
+}
+
+/// Blink's kMaximumHTMLParserDOMTreeDepth. Deeper elements become siblings, so that nobody who walks
+/// the tree recursively runs out of stack.
+priv const MAX_DEPTH: u64 = 512
+
+priv fn new_builder(root: nt.base.NodeId, scripting: bool) -> Builder {
+    let none = nt.base.NodeId.none()
+    Builder {
+        mode: .Initial, resume: .Initial, template_modes: [], open: [], active: [], open_p: 0, root, context: .None
+        head: none, body: none, form: none, frameset_ok: true, skip_newline: false, fostering: false, scripting
+        shadow_roots: true, table_text: "", next_state: .None, script: none, script_line: 1
+    }
+}
+
+// The stack of open elements
+
+@inline priv fn top(b: Builder) -> Open { b.open[b.open.len() - 1] }
+@inline priv fn is_html(o: Open, name: nt.base.Atom) -> bool { o.name == name && o.ns == .Html }
+
+priv fn push(mut b: Builder, o: Open) {
+    if is_html(o, nt.base.names.P) { b.open_p += 1 }
+    b.open.push(o)
+}
+
+priv fn pop(mut b: Builder) {
+    if (try b.open.pop()).ok() is .Some(o) {
+        if is_html(o, nt.base.names.P) { b.open_p -= 1 }
+    }
+}
+
+priv fn remove_open(mut b: Builder, at: u64) {
+    if (try b.open.remove(at)).ok() is .Some(o) {
+        if is_html(o, nt.base.names.P) { b.open_p -= 1 }
+    }
+}
+
+priv fn truncate(mut b: Builder, len: u64) { while b.open.len() > len { pop(mut b) } }
+
+priv fn pop_through(mut b: Builder, name: nt.base.Atom) {
+    while b.open.len() > 0 {
+        let done = is_html(top(b), name)
+        pop(mut b)
+        if done { return }
+    }
+}
+
+/// Pops until the top has one of `facts`. The bottom entry has all of them that callers ask for.
+priv fn pop_to(mut b: Builder, facts: u32, name: nt.base.Atom) {
+    while b.open.len() > 1 {
+        let o = top(b)
+        if o.facts & facts != 0 || is_html(o, name) { return }
+        pop(mut b)
+    }
+}
+
+priv fn index_of(b: Builder, node: nt.base.NodeId) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.open[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+priv fn last_named(b: Builder, name: nt.base.Atom) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if is_html(b.open[i], name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `name` is open and no element with one of the `ends` facts is in between.
+priv fn in_scope(b: Builder, name: nt.base.Atom, ends: u32) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        if is_html(o, name) { return true }
+        if o.facts & ends != 0 { return false }
+    }
+    false
+}
+
+/// Like [[in_scope]] for any element that has one of `facts`.
+priv fn any_in_scope(b: Builder, facts: u32, ends: u32) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        if o.facts & facts != 0 { return true }
+        if o.facts & ends != 0 { return false }
+    }
+    false
+}
+
+priv fn node_in_scope(b: Builder, node: nt.base.NodeId) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.open[i].node == node { return true }
+        if b.open[i].facts & SCOPE != 0 { return false }
+    }
+    false
+}
+
+priv fn p_in_button_scope(b: Builder) -> bool { b.open_p > 0 && in_scope(b, nt.base.names.P, SCOPE | BUTTON_SCOPE) }
+
+priv fn close_implied(mut b: Builder, except: nt.base.Atom) {
+    while top(b).facts & IMPLIED_END != 0 && top(b).name != except { pop(mut b) }
+}
+
+priv fn close_implied_all(mut b: Builder) { close_implied(mut b, nt.base.Atom.none()) }
+
+priv fn close_p(mut b: Builder) {
+    if !p_in_button_scope(b) { return }
+    close_implied(mut b, nt.base.names.P)
+    pop_through(mut b, nt.base.names.P)
+}
+
+/// The node whose namespace decides how the next token is read.
+priv fn adjusted_top(b: Builder) -> Open {
+    if b.open.len() == 1 {
+        if b.context is .Some(c) { return c }
+    }
+    top(b)
+}
+
+// Inserting nodes
+
+priv fn facts_of(name: nt.base.Atom, ns: nt.dom.Ns, attrs: [nt.dom.Attr]) -> u32 {
+    match ns {
+        .Html => known_tag(name).facts
+        .Svg => {
+            if name == nt.base.names.FOREIGN_OBJECT || name == nt.base.names.DESC || name == nt.base.names.TITLE { SPECIAL | SCOPE | HTML_POINT } else { 0 }
+        }
+        .MathMl => {
+            if name == nt.base.names.MI || name == nt.base.names.MO || name == nt.base.names.MN || name == nt.base.names.MS || name == nt.base.names.MTEXT { return SPECIAL | SCOPE | MATH_TEXT_POINT }
+            if name != nt.base.names.ANNOTATION_XML { return 0 }
+            for i in 0..attrs.len() {
+                let value = attrs[i].value
+                if attrs[i].name == nt.base.names.ENCODING && (eq_ignore_case(value, "text/html") || eq_ignore_case(value, "application/xhtml+xml")) { return SPECIAL | SCOPE | HTML_POINT }
+            }
+            SPECIAL | SCOPE
+        }
+        .Other => 0
+    }
+}
+
+/// Where a node goes that belongs to `parent`'s table but may not be in it.
+priv fn foster_place(b: Builder, d: nt.dom.Doc) -> Place {
+    let none = nt.base.NodeId.none()
+    let table = last_named(b, nt.base.names.TABLE)
+    let template = last_named(b, nt.base.names.TEMPLATE)
+    if template is .Some(i) {
+        if table.is_none() || (table ?? 0) < i { return Place { parent: b.open[i].into, before: none } }
+    }
+    let .Some(at) = table else { return Place { parent: b.open[0].into, before: none } }
+    let parent = d.node(b.open[at].node).parent
+    if !parent.is_none() { return Place { parent, before: b.open[at].node } }
+    Place { parent: b.open[at - 1].into, before: none }
+}
+
+priv fn must_foster(b: Builder) -> bool { b.fostering && top(b).facts & FOSTERS != 0 }
+
+/// Where the next child goes. `depth` counts the child if it will be pushed.
+priv fn next_place(b: Builder, d: nt.dom.Doc, depth: u64) -> Place {
+    if must_foster(b) { return foster_place(b, d) }
+    let parent = top(b).into
+    if depth > MAX_DEPTH + 1 {
+        let up = d.node(top(b).node).parent
+        if !up.is_none() { parent = up }
+    }
+    Place { parent, before: nt.base.NodeId.none() }
+}
+
+/// Inserts a node. If a script has arranged the tree so that this would make a cycle, the node ends up
+/// detached, as in Blink.
+priv fn put(mut d: nt.dom.Doc, at: Place, node: nt.base.NodeId) {
+    match try d.insert(at.parent, node, at.before) {
+        .Ok(_) => {}
+        .Err(_) => { d.detach(node) }
+    }
+}
+
+priv fn opened(d: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom, ns: nt.dom.Ns) -> Open {
+    let contents = if name == nt.base.names.TEMPLATE { d.contents(node) } else { nt.base.NodeId.none() }
+    Open { node, into: if contents.is_none() { node } else { contents }, name, ns, facts: facts_of(name, ns, d.attrs(node)) }
+}
+
+/// Inserts an element for the tag, and opens it unless `is_void`.
+priv fn insert_element(mut b: Builder, mut s: Sink, mut t: Tag, ns: nt.dom.Ns, is_void: bool) -> nt.base.NodeId fails { nt.dom.Error } {
+    let at = next_place(b, s.doc, b.open.len() + (if is_void { 0 } else { 1 }))
+    let node = s.doc.create_element_with(mut s.names, t.name, ns, std.mem.take(mut t.attrs))?
+    put(mut s.doc, at, node)
+    if !is_void { push(mut b, opened(s.doc, node, t.name, ns)) }
+    node
+}
+
+priv fn insert_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    let _ = insert_element(mut b, mut s, mut t, .Html, false)?
+}
+
+priv fn insert_void(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    let _ = insert_element(mut b, mut s, mut t, .Html, true)?
+}
+
+/// Inserts an element that the source leaves out.
+priv fn insert_implied(mut b: Builder, mut s: Sink, name: nt.base.Atom) -> nt.base.NodeId fails { nt.dom.Error } {
+    let t = Tag { name, attrs: [], self_closing: false }
+    insert_element(mut b, mut s, mut t, .Html, false)?
+}
+
+priv fn insert_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
+    let at = next_place(b, s.doc, 0)
+    // Text directly in a document can't be shown and can't be in the tree.
+    if s.doc.kind(at.parent) == .Document { return }
+    let prev = if at.before.is_none() { s.doc.node(at.parent).last } else { s.doc.node(at.before).prev }
+    if !prev.is_none() && s.doc.kind(prev) == .Text { s.doc.push_text(prev, text); return }
+    let node = s.doc.create_text(.Text, text.to_owned())?
+    put(mut s.doc, at, node)
+}
+
+/// Comments and processing instructions. Neither is ever foster parented.
+priv fn insert_other(mut b: Builder, mut s: Sink, node: nt.base.NodeId) {
+    let none = nt.base.NodeId.none()
+    let at = match b.mode {
+        .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset => Place { parent: b.root, before: none }
+        .AfterBody => Place { parent: b.open[0].into, before: none }
+        _ => {
+            let was = b.fostering
+            b.fostering = false
+            let p = next_place(b, s.doc, b.open.len())
+            b.fostering = was
+            p
+        }
+    }
+    put(mut s.doc, at, node)
+}
+
+priv fn find_attr(attrs: [nt.dom.Attr], name: nt.base.Atom) -> Option<view str> {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name { return .Some(attrs[i].value) }
+    }
+    .None
+}
+
+priv fn is_hidden_input(attrs: [nt.dom.Attr]) -> bool {
+    match find_attr(attrs, nt.base.names.TYPE) {
+        .Some(v) => eq_ignore_case(v, "hidden")
+        .None => false
+    }
+}
+
+/// A second `html` or `body` tag only adds the attributes that are missing.
+priv fn merge_attrs(mut s: Sink, node: nt.base.NodeId, mut t: Tag) {
+    for a in move std.mem.take(mut t.attrs) {
+        if s.doc.attr(node, a.name).is_none() { s.doc.set_attr(mut s.names, node, a.name, move a.value) }
+    }
+}
+
+// The list of active formatting elements
+
+priv fn active_index(b: Builder, node: nt.base.NodeId) -> Option<u64> {
+    let i = b.active.len()
+    while i > 0 {
+        i -= 1
+        if b.active[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+/// The last entry for `name` after the last marker.
+priv fn active_named(b: Builder, name: nt.base.Atom) -> Option<u64> {
+    let i = b.active.len()
+    while i > 0 {
+        i -= 1
+        if b.active[i].node.is_none() { return .None }
+        if b.active[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_active(mut b: Builder, at: u64) { let _ = try b.active.remove(at) }
+priv fn add_marker(mut b: Builder) { b.active.push(Active { node: nt.base.NodeId.none(), name: nt.base.Atom.none(), saved: .None }) }
+
+priv fn clear_to_marker(mut b: Builder) {
+    while b.active.len() > 0 {
+        let was_marker = b.active[b.active.len() - 1].node.is_none()
+        remove_active(mut b, b.active.len() - 1)
+        if was_marker { return }
+    }
+}
+
+priv fn active_attrs(a: Active, d: nt.dom.Doc) -> [nt.dom.Attr] {
+    match a.saved {
+        .Some(v) => v.view_of()
+        .None => d.attrs(a.node)
+    }
+}
+
+priv fn same_attrs(x: [nt.dom.Attr], y: [nt.dom.Attr]) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        let .Some(v) = find_attr(y, x[i].name) else { return false }
+        if v != x[i].value { return false }
+    }
+    true
+}
+
+/// Adds the element on top of the stack, keeping at most three alike.
+priv fn add_active(mut b: Builder, d: nt.dom.Doc) {
+    let o = top(b)
+    let alike: u64 = 0
+    let oldest: u64 = 0
+    let i = b.active.len()
+    while i > 0 {
+        i -= 1
+        if b.active[i].node.is_none() { break }
+        if b.active[i].name == o.name && same_attrs(active_attrs(b.active[i], d), d.attrs(o.node)) {
+            alike += 1
+            oldest = i
+        }
+    }
+    if alike >= 3 { remove_active(mut b, oldest) }
+    b.active.push(Active { node: o.node, name: o.name, saved: .None })
+}
+
+priv fn insert_formatting(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    // Blink never reopens customized elements.
+    let is_custom = find_attr(t.attrs, nt.base.names.IS).is_some()
+    insert_html(mut b, mut s, mut t)?
+    if !is_custom { add_active(mut b, s.doc) }
+}
+
+/// A fresh element with the name and the original attributes of an active one.
+priv fn recreate(b: Builder, mut s: Sink, at: u64) -> Open fails { nt.dom.Error } {
+    let attrs = active_attrs(b.active[at], s.doc).to_vec()
+    let name = b.active[at].name
+    let node = s.doc.create_element_with(mut s.names, name, .Html, move attrs)?
+    opened(s.doc, node, name, .Html)
+}
+
+/// Reopens formatting that a block closed: in `<p><b>x<p>y`, `y` is bold too.
+priv fn reopen_formatting(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
+    let at = b.active.len()
+    while at > 0 {
+        let node = b.active[at - 1].node
+        if node.is_none() || index_of(b, node).is_some() { break }
+        at -= 1
+    }
+    while at < b.active.len() {
+        let o = recreate(b, mut s, at)?
+        let place = next_place(b, s.doc, b.open.len() + 1)
+        put(mut s.doc, place, o.node)
+        push(mut b, o)
+        b.active[at].node = o.node
+        at += 1
+    }
+}
+
+/// The end tag of a formatting element, which may close it in the middle of a block that stays open.
+/// https://html.spec.whatwg.org/multipage/parsing.html#adoption-agency-algorithm
+priv fn adopt(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
+    let current = top(b)
+    if current.name == name && active_index(b, current.node).is_none() { pop(mut b); return }
+    for _ in 0..8 {
+        let .Some(formatting) = active_named(b, name) else { close_other(mut b, name); return }
+        let node = b.active[formatting].node
+        let .Some(low) = index_of(b, node) else { remove_active(mut b, formatting); return }
+        if !node_in_scope(b, node) { return }
+        let block = low + 1
+        while block < b.open.len() && b.open[block].facts & SPECIAL == 0 { block += 1 }
+        if block == b.open.len() {
+            truncate(mut b, low)
+            remove_active(mut b, formatting)
+            return
+        }
+        let furthest = b.open[block]
+        let common = b.open[low - 1]
+        let bookmark = formatting
+        let last = furthest.node
+        let at = block
+        let steps: u64 = 0
+        while true {
+            steps += 1
+            at -= 1
+            if at == low { break }
+            let entry = active_index(b, b.open[at].node)
+            if steps > 3 {
+                if entry is .Some(i) {
+                    remove_active(mut b, i)
+                    if i < bookmark { bookmark -= 1 }
+                    if i < formatting { formatting -= 1 }
+                    entry = .None
+                }
+            }
+            let .Some(i) = entry else {
+                remove_open(mut b, at)
+                block -= 1
+                continue
+            }
+            let copy = recreate(b, mut s, i)?
+            b.active[i].node = copy.node
+            b.open[at] = copy
+            if last == furthest.node { bookmark = i + 1 }
+            put(mut s.doc, Place { parent: copy.node, before: nt.base.NodeId.none() }, last)
+            last = copy.node
+        }
+        let place = if common.facts & FOSTERS != 0 { foster_place(b, s.doc) } else { Place { parent: common.into, before: nt.base.NodeId.none() } }
+        put(mut s.doc, place, last)
+        let copy = recreate(b, mut s, formatting)?
+        while !s.doc.node(furthest.node).first.is_none() {
+            let child = s.doc.node(furthest.node).first
+            put(mut s.doc, Place { parent: copy.node, before: nt.base.NodeId.none() }, child)
+        }
+        put(mut s.doc, Place { parent: furthest.node, before: nt.base.NodeId.none() }, copy.node)
+        let saved = std.mem.take(mut b.active[formatting].saved)
+        remove_active(mut b, formatting)
+        if formatting < bookmark { bookmark -= 1 }
+        let _ = try b.active.insert(bookmark, Active { node: copy.node, name, saved: move saved })
+        remove_open(mut b, low)
+        // `block` has moved down by one, so this is right above it.
+        let _ = try b.open.insert(block, copy)
+    }
+}
+
+/// "Any other end tag" in body.
+priv fn close_other(mut b: Builder, name: nt.base.Atom) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        if is_html(o, name) {
+            close_implied(mut b, name)
+            truncate(mut b, i)
+            return
+        }
+        if o.facts & SPECIAL != 0 { return }
+    }
+}
+
+// Modes
+
+priv fn reset_mode(mut b: Builder) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let o = b.open[i]
+        let last = i == 0
+        if last {
+            if b.context is .Some(c) { o = c }
+        }
+        if o.ns == .Html {
+            let part = known_tag(o.name).part
+            if part == .Cell && !last { b.mode = .InCell; return }
+            if part == .Row { b.mode = .InRow; return }
+            if part == .Body { b.mode = .InTableBody; return }
+            if part == .Caption { b.mode = .InCaption; return }
+            if part == .Colgroup { b.mode = .InColumnGroup; return }
+            if o.name == nt.base.names.TABLE { b.mode = .InTable; return }
+            if o.name == nt.base.names.TEMPLATE { b.mode = if b.template_modes.len() > 0 { b.template_modes[b.template_modes.len() - 1] } else { .InBody }; return }
+            if o.name == nt.base.names.HEAD && !last { b.mode = .InHead; return }
+            if o.name == nt.base.names.BODY { b.mode = .InBody; return }
+            if o.name == nt.base.names.FRAMESET { b.mode = .InFrameset; return }
+            if o.name == nt.base.names.HTML { b.mode = if b.head.is_none() { .BeforeHead } else { .AfterHead }; return }
+        }
+    }
+    b.mode = .InBody
+}
+
+priv fn insert_raw(mut b: Builder, mut s: Sink, mut t: Tag, state: State) fails { nt.dom.Error } {
+    b.next_state = .Some(state)
+    b.resume = b.mode
+    b.mode = .Text
+    insert_html(mut b, mut s, mut t)?
+}
+
+priv fn begin_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    let node = s.doc.create_element_with(mut s.names, nt.base.names.HTML, .Html, std.mem.take(mut t.attrs))?
+    put(mut s.doc, Place { parent: b.root, before: nt.base.NodeId.none() }, node)
+    push(mut b, opened(s.doc, node, nt.base.names.HTML, .Html))
+    b.mode = .BeforeHead
+}
+
+priv fn begin_head(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    b.head = insert_element(mut b, mut s, mut t, .Html, false)?
+    b.mode = .InHead
+}
+
+priv fn begin_body(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    b.body = insert_element(mut b, mut s, mut t, .Html, false)?
+    b.mode = .InBody
+}
+
+priv fn implied(name: nt.base.Atom) -> Tag { Tag { name, attrs: [], self_closing: false } }
+
+/// Makes up what content needs around it, one mode at a time, until the mode is at least `InBody`.
+/// `false` when the current mode is none of these.
+priv fn advance(mut b: Builder, mut s: Sink) -> bool fails { nt.dom.Error } {
+    match b.mode {
+        .Initial => {
+            s.doc.set_mode(.Quirks)
+            b.mode = .BeforeHtml
+        }
+        .BeforeHtml => { begin_html(mut b, mut s, mut implied(nt.base.names.HTML))? }
+        .BeforeHead => { begin_head(mut b, mut s, mut implied(nt.base.names.HEAD))? }
+        .InHead => {
+            pop(mut b)
+            b.mode = .AfterHead
+        }
+        .InHeadNoscript => {
+            pop(mut b)
+            b.mode = .InHead
+        }
+        .AfterHead => {
+            begin_body(mut b, mut s, mut implied(nt.base.names.BODY))?
+            b.frameset_ok = true
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// Decides about text that was held back inside a table.
+priv fn end_table_text(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
+    let text = std.mem.take(mut b.table_text)
+    b.mode = b.resume
+    if text.len() == 0 { return }
+    if is_all_space(text) { insert_text(mut b, mut s, text)?; return }
+    b.fostering = true
+    reopen_formatting(mut b, mut s)?
+    insert_text(mut b, mut s, text)?
+    b.fostering = false
+    b.frameset_ok = false
+}
+
+priv fn is_all_space(text: view str) -> bool { skip_space(text, 0) == text.len() }
+
+// Start tags
+
+priv fn on_start(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    b.skip_newline = false
+    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.open.len() > 0 && adjusted_top(b).ns != .Html {
+        if start_foreign(mut b, mut s, mut t)? { return }
+    }
+    start(mut b, mut s, mut t)?
+}
+
+priv fn start(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    let name = t.name
+    let tag = known_tag(name)
+    loop {
+        match b.mode {
+            .InBody => { return start_in_body(mut b, mut s, mut t)? }
+            .Initial => {}
+            .BeforeHtml => {
+                if name == nt.base.names.HTML { return begin_html(mut b, mut s, mut t)? }
+            }
+            .BeforeHead => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                if name == nt.base.names.HEAD { return begin_head(mut b, mut s, mut t)? }
+            }
+            .InHead => {
+                if start_in_head(mut b, mut s, mut t)? { return }
+            }
+            .InHeadNoscript => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                if name == nt.base.names.HEAD || name == nt.base.names.NOSCRIPT { return }
+                if tag.opens == .HeadContent && name != nt.base.names.BASE && name != nt.base.names.SCRIPT && name != nt.base.names.TITLE && name != nt.base.names.TEMPLATE {
+                    let _ = start_in_head(mut b, mut s, mut t)?
+                    return
+                }
+            }
+            .AfterHead => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                if name == nt.base.names.HEAD { return }
+                if name == nt.base.names.BODY {
+                    b.frameset_ok = false
+                    return begin_body(mut b, mut s, mut t)?
+                }
+                if name == nt.base.names.FRAMESET {
+                    insert_html(mut b, mut s, mut t)?
+                    b.mode = .InFrameset
+                    return
+                }
+                if tag.opens == .HeadContent {
+                    // Late head content still goes into the head.
+                    push(mut b, opened(s.doc, b.head, nt.base.names.HEAD, .Html))
+                    let _ = start_in_head(mut b, mut s, mut t)?
+                    if index_of(b, b.head) is .Some(i) { remove_open(mut b, i) }
+                    return
+                }
+            }
+            .InTable => { return start_in_table(mut b, mut s, mut t)? }
+            .InTableBody => {
+                if tag.part == .Row {
+                    pop_to(mut b, TABLE_BODY | ROOT_FRAGMENT, nt.base.names.TEMPLATE)
+                    insert_html(mut b, mut s, mut t)?
+                    b.mode = .InRow
+                    return
+                }
+                if tag.part == .Cell {
+                    pop_to(mut b, TABLE_BODY | ROOT_FRAGMENT, nt.base.names.TEMPLATE)
+                    let _ = insert_implied(mut b, mut s, nt.base.names.TR)?
+                    b.mode = .InRow
+                    continue
+                }
+                if tag.part == .No { return start_in_table(mut b, mut s, mut t)? }
+                if !end_table_body(mut b) { return }
+                continue
+            }
+            .InRow => {
+                if tag.part == .Cell {
+                    pop_to(mut b, TABLE_SCOPE | ROOT_FRAGMENT, nt.base.names.TR)
+                    insert_html(mut b, mut s, mut t)?
+                    b.mode = .InCell
+                    add_marker(mut b)
+                    return
+                }
+                if tag.part == .No { return start_in_table(mut b, mut s, mut t)? }
+                if !end_row(mut b) { return }
+                continue
+            }
+            .InCell => {
+                if tag.part == .No { return start_in_body(mut b, mut s, mut t)? }
+                if !end_cell(mut b) { return }
+                continue
+            }
+            .InCaption => {
+                if tag.part == .No { return start_in_body(mut b, mut s, mut t)? }
+                if !end_caption(mut b) { return }
+                continue
+            }
+            .InColumnGroup => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                if name == nt.base.names.COL { return insert_void(mut b, mut s, mut t)? }
+                if name == nt.base.names.TEMPLATE { return start_template(mut b, mut s, mut t)? }
+                if !end_column_group(mut b) { return }
+                continue
+            }
+            .InTemplate => {
+                if name == nt.base.names.TEMPLATE || name == nt.base.names.LINK || name == nt.base.names.SCRIPT || name == nt.base.names.STYLE || name == nt.base.names.META {
+                    let _ = start_in_head(mut b, mut s, mut t)?
+                    return
+                }
+                // The first tag decides what kind of content the template holds.
+                b.mode = match tag.part {
+                    .No => .InBody
+                    .Caption | .Colgroup | .Body => .InTable
+                    .Col => .InColumnGroup
+                    .Row => .InTableBody
+                    .Cell => .InRow
+                }
+                if b.template_modes.len() > 0 { b.template_modes[b.template_modes.len() - 1] = b.mode }
+                continue
+            }
+            .AfterBody | .AfterAfterBody => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                b.mode = .InBody
+                continue
+            }
+            .InFrameset => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                if name == nt.base.names.FRAMESET { return insert_html(mut b, mut s, mut t)? }
+                if name == nt.base.names.FRAME { return insert_void(mut b, mut s, mut t)? }
+                if name == nt.base.names.NOFRAMES { let _ = start_in_head(mut b, mut s, mut t)? }
+                return
+            }
+            .AfterFrameset | .AfterAfterFrameset => {
+                if name == nt.base.names.HTML { return start_html_again(mut b, mut s, mut t) }
+                if name == nt.base.names.NOFRAMES { let _ = start_in_head(mut b, mut s, mut t)? }
+                return
+            }
+            // The tokenizer gives no start tags in raw text, and held table text is settled above.
+            .Text | .InTableText => { return }
+        }
+        let _ = advance(mut b, mut s)?
+    }
+}
+
+priv fn start_html_again(mut b: Builder, mut s: Sink, mut t: Tag) {
+    if last_named(b, nt.base.names.TEMPLATE).is_some() || b.context.is_some() { return }
+    merge_attrs(mut s, b.open[0].node, mut t)
+}
+
+/// `false` if the tag is not for the head.
+priv fn start_in_head(mut b: Builder, mut s: Sink, mut t: Tag) -> bool fails { nt.dom.Error } {
+    let name = t.name
+    if name == nt.base.names.HTML { start_html_again(mut b, mut s, mut t) }
+    else if name == nt.base.names.TITLE { insert_raw(mut b, mut s, mut t, .Rcdata)? }
+    else if name == nt.base.names.STYLE || name == nt.base.names.NOFRAMES { insert_raw(mut b, mut s, mut t, .Rawtext)? }
+    else if name == nt.base.names.SCRIPT { insert_raw(mut b, mut s, mut t, .Script)? }
+    else if name == nt.base.names.TEMPLATE { start_template(mut b, mut s, mut t)? }
+    else if name == nt.base.names.NOSCRIPT {
+        if b.scripting { insert_raw(mut b, mut s, mut t, .Rawtext)? } else {
+            insert_html(mut b, mut s, mut t)?
+            b.mode = .InHeadNoscript
+        }
+    }
+    else if name == nt.base.names.HEAD {}
+    else if known_tag(name).opens == .HeadContent { insert_void(mut b, mut s, mut t)? }
+    else { return false }
+    true
+}
+
+priv fn start_in_body(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    let name = t.name
+    match known_tag(name).opens {
+        .Ordinary => {
+            reopen_formatting(mut b, mut s)?
+            insert_html(mut b, mut s, mut t)?
+        }
+        .Block => {
+            close_p(mut b)
+            insert_html(mut b, mut s, mut t)?
+        }
+        .A => {
+            if active_named(b, name) is .Some(i) {
+                let node = b.active[i].node
+                adopt(mut b, mut s, name)?
+                if active_index(b, node) is .Some(k) { remove_active(mut b, k) }
+                if index_of(b, node) is .Some(k) { remove_open(mut b, k) }
+            }
+            reopen_formatting(mut b, mut s)?
+            insert_formatting(mut b, mut s, mut t)?
+        }
+        .Formatting => {
+            reopen_formatting(mut b, mut s)?
+            insert_formatting(mut b, mut s, mut t)?
+        }
+        .Li | .DdDt => {
+            b.frameset_ok = false
+            let i = b.open.len()
+            while i > 0 {
+                i -= 1
+                let o = b.open[i]
+                let closes = if name == nt.base.names.LI { is_html(o, name) } else { is_html(o, nt.base.names.DD) || is_html(o, nt.base.names.DT) }
+                if closes {
+                    close_implied(mut b, o.name)
+                    pop_through(mut b, o.name)
+                    break
+                }
+                if o.facts & SPECIAL != 0 && !is_html(o, nt.base.names.ADDRESS) && !is_html(o, nt.base.names.DIV) && !is_html(o, nt.base.names.P) { break }
+            }
+            close_p(mut b)
+            insert_html(mut b, mut s, mut t)?
+        }
+        .VoidInline | .Image => {
+            if name == nt.base.names.IMAGE { t.name = nt.base.names.IMG }
+            reopen_formatting(mut b, mut s)?
+            insert_void(mut b, mut s, mut t)?
+            b.frameset_ok = false
+        }
+        .Input => {
+            if in_scope(b, nt.base.names.SELECT, SCOPE) { close_select(mut b) }
+            let hidden = is_hidden_input(t.attrs)
+            reopen_formatting(mut b, mut s)?
+            insert_void(mut b, mut s, mut t)?
+            if !hidden { b.frameset_ok = false }
+        }
+        .VoidPlain => { insert_void(mut b, mut s, mut t)? }
+        .Hr => {
+            close_p(mut b)
+            if in_scope(b, nt.base.names.SELECT, SCOPE) { close_implied_all(mut b) }
+            insert_void(mut b, mut s, mut t)?
+            b.frameset_ok = false
+        }
+        .Heading => {
+            close_p(mut b)
+            if top(b).facts & HEADING != 0 { pop(mut b) }
+            insert_html(mut b, mut s, mut t)?
+        }
+        .Button => {
+            if in_scope(b, name, SCOPE) {
+                close_implied_all(mut b)
+                pop_through(mut b, name)
+            }
+            reopen_formatting(mut b, mut s)?
+            insert_html(mut b, mut s, mut t)?
+            b.frameset_ok = false
+        }
+        .Table => {
+            if s.doc.mode() != .Quirks { close_p(mut b) }
+            insert_html(mut b, mut s, mut t)?
+            b.frameset_ok = false
+            b.mode = .InTable
+        }
+        .Form => {
+            let in_template = last_named(b, nt.base.names.TEMPLATE).is_some()
+            if !b.form.is_none() && !in_template { return }
+            close_p(mut b)
+            let node = insert_element(mut b, mut s, mut t, .Html, false)?
+            if !in_template { b.form = node }
+        }
+        .Pre => {
+            close_p(mut b)
+            insert_html(mut b, mut s, mut t)?
+            b.skip_newline = true
+            b.frameset_ok = false
+        }
+        .Textarea => {
+            insert_raw(mut b, mut s, mut t, .Rcdata)?
+            b.skip_newline = true
+            b.frameset_ok = false
+        }
+        .HeadContent => { let _ = start_in_head(mut b, mut s, mut t)? }
+        .Svg | .Math => {
+            reopen_formatting(mut b, mut s)?
+            let ns: nt.dom.Ns = if name == nt.base.names.SVG { .Svg } else { .MathMl }
+            insert_foreign(mut b, mut s, mut t, ns)?
+        }
+        .Select => {
+            if b.context is .Some(c) {
+                if is_html(c, name) { return }
+            }
+            if in_scope(b, name, SCOPE) { close_select(mut b); return }
+            reopen_formatting(mut b, mut s)?
+            insert_html(mut b, mut s, mut t)?
+            b.frameset_ok = false
+        }
+        .Option | .Optgroup => {
+            if in_scope(b, nt.base.names.SELECT, SCOPE) {
+                close_implied(mut b, if name == nt.base.names.OPTION { nt.base.names.OPTGROUP } else { nt.base.Atom.none() })
+            } else if is_html(top(b), nt.base.names.OPTION) { pop(mut b) }
+            reopen_formatting(mut b, mut s)?
+            insert_html(mut b, mut s, mut t)?
+        }
+        .Nobr => {
+            reopen_formatting(mut b, mut s)?
+            if in_scope(b, name, SCOPE) {
+                adopt(mut b, mut s, name)?
+                reopen_formatting(mut b, mut s)?
+            }
+            insert_formatting(mut b, mut s, mut t)?
+        }
+        .Island => {
+            reopen_formatting(mut b, mut s)?
+            insert_html(mut b, mut s, mut t)?
+            add_marker(mut b)
+            b.frameset_ok = false
+        }
+        .Plaintext => {
+            close_p(mut b)
+            insert_html(mut b, mut s, mut t)?
+            b.next_state = .Some(.Plaintext)
+        }
+        .Xmp => {
+            close_p(mut b)
+            reopen_formatting(mut b, mut s)?
+            b.frameset_ok = false
+            insert_raw(mut b, mut s, mut t, .Rawtext)?
+        }
+        .Iframe => {
+            b.frameset_ok = false
+            insert_raw(mut b, mut s, mut t, .Rawtext)?
+        }
+        .Noembed => { insert_raw(mut b, mut s, mut t, .Rawtext)? }
+        .Noscript => {
+            if b.scripting { insert_raw(mut b, mut s, mut t, .Rawtext)? } else {
+                reopen_formatting(mut b, mut s)?
+                insert_html(mut b, mut s, mut t)?
+            }
+        }
+        .RubyBase | .RubyText => {
+            if in_scope(b, nt.base.names.RUBY, SCOPE) {
+                close_implied(mut b, if known_tag(name).opens == .RubyText { nt.base.names.RTC } else { nt.base.Atom.none() })
+            }
+            insert_html(mut b, mut s, mut t)?
+        }
+        .Html => { start_html_again(mut b, mut s, mut t) }
+        .Body => {
+            if b.body.is_none() || b.open.len() == 1 || last_named(b, nt.base.names.TEMPLATE).is_some() { return }
+            b.frameset_ok = false
+            merge_attrs(mut s, b.body, mut t)
+        }
+        .Frameset => {
+            if b.body.is_none() || b.open.len() == 1 || !b.frameset_ok { return }
+            s.doc.detach(b.body)
+            truncate(mut b, 1)
+            b.body = nt.base.NodeId.none()
+            insert_html(mut b, mut s, mut t)?
+            b.mode = .InFrameset
+        }
+        .Ignored => {}
+    }
+}
+
+priv fn close_select(mut b: Builder) {
+    close_implied_all(mut b)
+    pop_through(mut b, nt.base.names.SELECT)
+}
+
+priv fn start_in_table(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    let name = t.name
+    let part = known_tag(name).part
+    if part != .No {
+        pop_to(mut b, TABLE_SCOPE | ROOT_FRAGMENT, nt.base.names.TABLE)
+        if part == .Caption {
+            add_marker(mut b)
+            insert_html(mut b, mut s, mut t)?
+            b.mode = .InCaption
+        } else if part == .Colgroup {
+            insert_html(mut b, mut s, mut t)?
+            b.mode = .InColumnGroup
+        } else if part == .Body {
+            insert_html(mut b, mut s, mut t)?
+            b.mode = .InTableBody
+        } else if part == .Col {
+            let _ = insert_implied(mut b, mut s, nt.base.names.COLGROUP)?
+            b.mode = .InColumnGroup
+            start(mut b, mut s, mut t)?
+        } else {
+            let _ = insert_implied(mut b, mut s, nt.base.names.TBODY)?
+            b.mode = .InTableBody
+            start(mut b, mut s, mut t)?
+        }
+        return
+    }
+    if name == nt.base.names.TABLE {
+        if end_table(mut b) { start(mut b, mut s, mut t)? }
+        return
+    }
+    if name == nt.base.names.STYLE || name == nt.base.names.SCRIPT || name == nt.base.names.TEMPLATE {
+        let _ = start_in_head(mut b, mut s, mut t)?
+        return
+    }
+    if name == nt.base.names.INPUT && is_hidden_input(t.attrs) { return insert_void(mut b, mut s, mut t)? }
+    if name == nt.base.names.FORM {
+        let in_template = last_named(b, nt.base.names.TEMPLATE).is_some()
+        if !b.form.is_none() && !in_template { return }
+        let node = insert_element(mut b, mut s, mut t, .Html, true)?
+        if !in_template { b.form = node }
+        return
+    }
+    b.fostering = true
+    start_in_body(mut b, mut s, mut t)?
+    b.fostering = false
+}
+
+// Templates
+
+priv fn start_template(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    add_marker(mut b)
+    b.frameset_ok = false
+    if !start_shadow_root(mut b, mut s, mut t)? { insert_html(mut b, mut s, mut t)? }
+    b.mode = .InTemplate
+    b.template_modes.push(.InTemplate)
+}
+
+/// `<template shadowrootmode>` fills a shadow root of its parent instead of being inserted.
+priv fn start_shadow_root(mut b: Builder, mut s: Sink, mut t: Tag) -> bool fails { nt.dom.Error } {
+    if !b.shadow_roots || b.open.len() < 2 { return false }
+    let .Some(mode) = find_attr(t.attrs, nt.base.names.SHADOWROOTMODE) else { return false }
+    let flags = if eq_ignore_case(mode, "closed") { nt.dom.SHADOW_CLOSED } else if eq_ignore_case(mode, "open") { 0 } else { return false }
+    let host = top(b)
+    if !can_host_shadow(s.names, host) || !s.doc.shadow(host.node).is_none() { return false }
+    if find_attr(t.attrs, nt.base.names.SHADOWROOTDELEGATESFOCUS).is_some() { flags = flags | nt.dom.SHADOW_DELEGATES_FOCUS }
+    if find_attr(t.attrs, nt.base.names.SHADOWROOTSERIALIZABLE).is_some() { flags = flags | nt.dom.SHADOW_SERIALIZABLE }
+    if find_attr(t.attrs, nt.base.names.SHADOWROOTCLONABLE).is_some() { flags = flags | nt.dom.SHADOW_CLONABLE }
+    let shadow = s.doc.attach_shadow(host.node, flags)?
+    push(mut b, Open { node: shadow, into: shadow, name: nt.base.names.TEMPLATE, ns: .Html, facts: known_tag(nt.base.names.TEMPLATE).facts })
+    true
+}
+
+/// https://dom.spec.whatwg.org/#valid-shadow-host-name
+priv fn can_host_shadow(names: nt.base.Atoms, o: Open) -> bool {
+    if o.ns != .Html { return false }
+    let n = o.name
+    if o.facts & HEADING != 0 || n == nt.base.names.ARTICLE || n == nt.base.names.ASIDE || n == nt.base.names.BLOCKQUOTE || n == nt.base.names.BODY || n == nt.base.names.DIV || n == nt.base.names.FOOTER || n == nt.base.names.HEADER || n == nt.base.names.MAIN || n == nt.base.names.NAV || n == nt.base.names.P || n == nt.base.names.SECTION || n == nt.base.names.SPAN { return true }
+    n.raw.to_u64() >= NAMES && is_alpha(names.text(n).byte(0)) && names.text(n).contains("-")
+}
+
+/// `false` if no template is open.
+priv fn end_template(mut b: Builder) -> bool {
+    if last_named(b, nt.base.names.TEMPLATE).is_none() { return false }
+    close_implied_all(mut b)
+    pop_through(mut b, nt.base.names.TEMPLATE)
+    clear_to_marker(mut b)
+    let _ = try b.template_modes.pop()
+    reset_mode(mut b)
+    true
+}
+
+// Ends of table parts. Each is `false` if the part is not open, which only happens in fragments and
+// templates.
+
+priv fn end_table(mut b: Builder) -> bool {
+    if !in_scope(b, nt.base.names.TABLE, TABLE_SCOPE | ROOT_FRAGMENT) { return false }
+    pop_through(mut b, nt.base.names.TABLE)
+    reset_mode(mut b)
+    true
+}
+
+priv fn end_table_body(mut b: Builder) -> bool {
+    if !any_in_scope(b, TABLE_BODY, TABLE_SCOPE | ROOT_FRAGMENT) { return false }
+    pop_to(mut b, TABLE_BODY | ROOT_FRAGMENT, nt.base.names.TEMPLATE)
+    pop(mut b)
+    b.mode = .InTable
+    true
+}
+
+priv fn end_row(mut b: Builder) -> bool {
+    if !in_scope(b, nt.base.names.TR, TABLE_SCOPE | ROOT_FRAGMENT) { return false }
+    pop_through(mut b, nt.base.names.TR)
+    b.mode = .InTableBody
+    true
+}
+
+priv fn end_cell(mut b: Builder) -> bool {
+    let name = if in_scope(b, nt.base.names.TD, TABLE_SCOPE | ROOT_FRAGMENT) { nt.base.names.TD } else if in_scope(b, nt.base.names.TH, TABLE_SCOPE | ROOT_FRAGMENT) { nt.base.names.TH } else { return false }
+    end_cell_named(mut b, name)
+    true
+}
+
+priv fn end_cell_named(mut b: Builder, name: nt.base.Atom) {
+    close_implied_all(mut b)
+    pop_through(mut b, name)
+    clear_to_marker(mut b)
+    b.mode = .InRow
+}
+
+priv fn end_caption(mut b: Builder) -> bool {
+    if !in_scope(b, nt.base.names.CAPTION, TABLE_SCOPE | ROOT_FRAGMENT) { return false }
+    close_implied_all(mut b)
+    pop_through(mut b, nt.base.names.CAPTION)
+    clear_to_marker(mut b)
+    b.mode = .InTable
+    true
+}
+
+priv fn end_column_group(mut b: Builder) -> bool {
+    if !is_html(top(b), nt.base.names.COLGROUP) { return false }
+    pop(mut b)
+    b.mode = .InTable
+    true
+}
+
+// End tags
+
+priv fn on_end(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
+    b.skip_newline = false
+    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.open.len() > 0 && adjusted_top(b).ns != .Html {
+        if end_foreign(mut b, name) { return }
+    }
+    end(mut b, mut s, name)?
+}
+
+priv fn end(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
+    let part = known_tag(name).part
+    let is_outer = name == nt.base.names.BODY || name == nt.base.names.HTML
+    loop {
+        match b.mode {
+            .InBody => { return end_in_body(mut b, mut s, name)? }
+            .Text => {
+                if name == nt.base.names.SCRIPT && is_html(top(b), name) { b.script = top(b).node }
+                pop(mut b)
+                b.mode = b.resume
+                return
+            }
+            .Initial | .BeforeHtml | .BeforeHead => {
+                if b.mode != .Initial && !is_outer && name != nt.base.names.HEAD && name != nt.base.names.BR {
+                    if b.mode == .BeforeHead && name == nt.base.names.TEMPLATE { let _ = end_template(mut b) }
+                    return
+                }
+            }
+            .InHead => {
+                if name == nt.base.names.TEMPLATE { let _ = end_template(mut b); return }
+                if name != nt.base.names.HEAD && !is_outer && name != nt.base.names.BR { return }
+                if name == nt.base.names.HEAD { let _ = advance(mut b, mut s)?; return }
+            }
+            .InHeadNoscript => {
+                if name == nt.base.names.NOSCRIPT { let _ = advance(mut b, mut s)?; return }
+                if name != nt.base.names.BR { return }
+            }
+            .AfterHead => {
+                if name == nt.base.names.TEMPLATE { let _ = end_template(mut b); return }
+                if !is_outer && name != nt.base.names.BR { return }
+            }
+            .InTable => { return end_in_table(mut b, mut s, name)? }
+            .InTableBody => {
+                if part == .Body {
+                    if in_scope(b, name, TABLE_SCOPE | ROOT_FRAGMENT) {
+                        pop_to(mut b, TABLE_BODY | ROOT_FRAGMENT, nt.base.names.TEMPLATE)
+                        pop(mut b)
+                        b.mode = .InTable
+                    }
+                    return
+                }
+                if name != nt.base.names.TABLE { return end_in_table(mut b, mut s, name)? }
+                if !end_table_body(mut b) { return }
+                continue
+            }
+            .InRow => {
+                if part == .Row { let _ = end_row(mut b); return }
+                if part == .Body {
+                    if !in_scope(b, name, TABLE_SCOPE | ROOT_FRAGMENT) { return }
+                } else if name != nt.base.names.TABLE { return end_in_table(mut b, mut s, name)? }
+                if !end_row(mut b) { return }
+                continue
+            }
+            .InCell => {
+                if part == .Cell {
+                    if in_scope(b, name, TABLE_SCOPE | ROOT_FRAGMENT) { end_cell_named(mut b, name) }
+                    return
+                }
+                if is_outer || part == .Caption || part == .Col || part == .Colgroup { return }
+                if name != nt.base.names.TABLE && part == .No { return end_in_body(mut b, mut s, name)? }
+                if !in_scope(b, name, TABLE_SCOPE | ROOT_FRAGMENT) || !end_cell(mut b) { return }
+                continue
+            }
+            .InCaption => {
+                if part == .Caption { let _ = end_caption(mut b); return }
+                if is_outer || part != .No { return }
+                if name != nt.base.names.TABLE { return end_in_body(mut b, mut s, name)? }
+                if !end_caption(mut b) { return }
+                continue
+            }
+            .InColumnGroup => {
+                if part == .Colgroup { let _ = end_column_group(mut b); return }
+                if part == .Col { return }
+                if name == nt.base.names.TEMPLATE { let _ = end_template(mut b); return }
+                if !end_column_group(mut b) { return }
+                continue
+            }
+            .InTemplate => {
+                if name == nt.base.names.TEMPLATE { let _ = end_template(mut b) }
+                return
+            }
+            .AfterBody => {
+                if name == nt.base.names.HTML {
+                    if b.context.is_none() { b.mode = .AfterAfterBody }
+                    return
+                }
+                b.mode = .InBody
+                continue
+            }
+            .AfterAfterBody => {
+                b.mode = .InBody
+                continue
+            }
+            .InFrameset => {
+                if name != nt.base.names.FRAMESET || b.open.len() == 1 || last_named(b, nt.base.names.TEMPLATE).is_some() { return }
+                pop(mut b)
+                if b.context.is_none() && !is_html(top(b), name) { b.mode = .AfterFrameset }
+                return
+            }
+            .AfterFrameset => {
+                if name == nt.base.names.HTML { b.mode = .AfterAfterFrameset }
+                return
+            }
+            .AfterAfterFrameset | .InTableText => { return }
+        }
+        let _ = advance(mut b, mut s)?
+    }
+}
+
+priv fn end_in_table(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
+    if name == nt.base.names.TABLE { let _ = end_table(mut b); return }
+    if name == nt.base.names.BODY || name == nt.base.names.HTML || known_tag(name).part != .No { return }
+    b.fostering = true
+    end_in_body(mut b, mut s, name)?
+    b.fostering = false
+}
+
+priv fn end_in_body(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
+    match known_tag(name).closes {
+        .Ordinary => { close_other(mut b, name) }
+        .Block => {
+            if !in_scope(b, name, SCOPE) { return }
+            close_implied_all(mut b)
+            pop_through(mut b, name)
+        }
+        .P => {
+            if !p_in_button_scope(b) { let _ = insert_implied(mut b, mut s, name)? }
+            close_implied(mut b, name)
+            pop_through(mut b, name)
+        }
+        .Formatting => { adopt(mut b, mut s, name)? }
+        .Li | .DdDt => {
+            if !in_scope(b, name, if name == nt.base.names.LI { SCOPE | LIST_SCOPE } else { SCOPE }) { return }
+            close_implied(mut b, name)
+            pop_through(mut b, name)
+        }
+        .Heading => {
+            if !any_in_scope(b, HEADING, SCOPE) { return }
+            close_implied_all(mut b)
+            while top(b).facts & HEADING == 0 { pop(mut b) }
+            pop(mut b)
+        }
+        .Form => {
+            if last_named(b, nt.base.names.TEMPLATE).is_none() {
+                let form = b.form
+                b.form = nt.base.NodeId.none()
+                if form.is_none() || !node_in_scope(b, form) { return }
+                close_implied_all(mut b)
+                if index_of(b, form) is .Some(i) { remove_open(mut b, i) }
+            } else {
+                close_other(mut b, name)
+            }
+        }
+        .Island => {
+            if !in_scope(b, name, SCOPE) { return }
+            close_implied_all(mut b)
+            pop_through(mut b, name)
+            clear_to_marker(mut b)
+        }
+        .Br => { start_in_body(mut b, mut s, mut implied(name))? }
+        .Template => { let _ = end_template(mut b) }
+        .Body | .Html => {
+            if !in_scope(b, nt.base.names.BODY, SCOPE) { return }
+            b.mode = .AfterBody
+            if name == nt.base.names.HTML { end(mut b, mut s, name)? }
+        }
+    }
+}
+
+// Foreign content
+
+priv fn insert_foreign(mut b: Builder, mut s: Sink, mut t: Tag, ns: nt.dom.Ns) fails { nt.dom.Error } {
+    for a in mut t.attrs { a.name = fix_case(a.name, if ns == .Svg { .SvgAttr } else { .MathAttr }) }
+    let is_script = ns == .Svg && t.name == nt.base.names.SCRIPT
+    let is_void = t.self_closing
+    let node = insert_element(mut b, mut s, mut t, ns, is_void)?
+    if is_void && is_script { b.script = node }
+}
+
+@derive(Copy, Eq)
+priv enum CaseTable { SvgTag, SvgAttr, MathAttr }
+
+/// The tokenizer lowercases names, but SVG and MathML have some with capitals.
+priv fn fix_case(name: nt.base.Atom, table: CaseTable) -> nt.base.Atom {
+    let i = name.raw.to_u64()
+    if i > nt.base.names.LOWERED_COUNT { return name }
+    let fixed = match table {
+        .SvgTag => SVG_TAG_CASE[i]
+        .SvgAttr => SVG_ATTR_CASE[i]
+        .MathAttr => MATHML_ATTR_CASE[i]
+    }
+    if fixed == 0 { name } else { nt.base.Atom { raw: fixed } }
+}
+
+/// `false` if the tag goes by the rules for HTML.
+priv fn start_foreign(mut b: Builder, mut s: Sink, mut t: Tag) -> bool fails { nt.dom.Error } {
+    let at = adjusted_top(b)
+    if at.facts & HTML_POINT != 0 { return false }
+    if at.facts & MATH_TEXT_POINT != 0 && t.name != nt.base.names.MGLYPH && t.name != nt.base.names.MALIGNMARK { return false }
+    if is_annotation(at) && t.name == nt.base.names.SVG { return false }
+    let font_breaks = t.name == nt.base.names.FONT && (find_attr(t.attrs, nt.base.names.COLOR).is_some() || find_attr(t.attrs, nt.base.names.FACE).is_some() || find_attr(t.attrs, nt.base.names.SIZE).is_some())
+    if known_tag(t.name).breaks_out || font_breaks {
+        leave_foreign(mut b)
+        return false
+    }
+    if at.ns == .Svg { t.name = fix_case(t.name, .SvgTag) }
+    insert_foreign(mut b, mut s, mut t, at.ns)?
+    true
+}
+
+priv fn is_annotation(o: Open) -> bool { o.ns == .MathMl && o.name == nt.base.names.ANNOTATION_XML }
+
+priv fn leave_foreign(mut b: Builder) {
+    while b.open.len() > 1 && top(b).ns != .Html && top(b).facts & (MATH_TEXT_POINT | HTML_POINT) == 0 { pop(mut b) }
+}
+
+/// `false` if the tag goes by the rules for HTML.
+priv fn end_foreign(mut b: Builder, tag: nt.base.Atom) -> bool {
+    let name = if adjusted_top(b).ns == .Svg { fix_case(tag, .SvgTag) } else { tag }
+    let o = top(b)
+    if name == nt.base.names.SCRIPT && o.ns == .Svg && o.name == name {
+        b.script = o.node
+        pop(mut b)
+        return true
+    }
+    if name == nt.base.names.BR || name == nt.base.names.P {
+        leave_foreign(mut b)
+        return false
+    }
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.open[i].ns == .Html { return false }
+        if b.open[i].name == name {
+            truncate(mut b, i)
+            return true
+        }
+    }
+    false
+}
+
+// Other tokens
+
+priv fn on_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
+    if text.len() == 0 { return }
+    let rest: view str = text
+    if b.open.len() > 0 {
+        let at = adjusted_top(b)
+        if at.ns != .Html && at.facts & (HTML_POINT | MATH_TEXT_POINT) == 0 {
+            note_frameset(mut b, rest)
+            return insert_text(mut b, mut s, rest)?
+        }
+    }
+    if b.skip_newline {
+        b.skip_newline = false
+        if rest.byte(0) == '\n' { rest = rest[1..] }
+        if rest.len() == 0 { return }
+    }
+    loop {
+        match b.mode {
+            .InBody | .InCell | .InCaption | .InTemplate => {
+                reopen_formatting(mut b, mut s)?
+                insert_text(mut b, mut s, rest)?
+                return note_frameset(mut b, rest)
+            }
+            .Text => { return insert_text(mut b, mut s, rest)? }
+            .Initial | .BeforeHtml | .BeforeHead => {
+                rest = rest[skip_space(rest, 0)..]
+                if rest.len() == 0 { return }
+            }
+            .InHead | .InHeadNoscript | .AfterHead | .InColumnGroup | .AfterBody | .AfterAfterBody => {
+                let end = skip_space(rest, 0)
+                if end > 0 {
+                    insert_text(mut b, mut s, rest[..end])?
+                    rest = rest[end..]
+                }
+                if rest.len() == 0 { return }
+                if b.mode == .AfterBody || b.mode == .AfterAfterBody { b.mode = .InBody; continue }
+                if b.mode == .InColumnGroup {
+                    if !end_column_group(mut b) {
+                        // Only white space may stay in a template that holds columns.
+                        let from: u64 = 0
+                        while from < rest.len() && !is_space(rest.byte(from)) { from += 1 }
+                        rest = rest[from..]
+                        if rest.len() == 0 { return }
+                    }
+                    continue
+                }
+            }
+            .InTable | .InTableBody | .InRow => {
+                if top(b).facts & FOSTERS == 0 {
+                    b.fostering = true
+                    reopen_formatting(mut b, mut s)?
+                    insert_text(mut b, mut s, rest)?
+                    b.fostering = false
+                    return note_frameset(mut b, rest)
+                }
+                b.resume = b.mode
+                b.mode = .InTableText
+                b.table_text.push(rest)
+                return
+            }
+            .InTableText => { b.table_text.push(rest); return }
+            .InFrameset | .AfterFrameset | .AfterAfterFrameset => {
+                let kept = ""
+                for i in 0..rest.len() {
+                    if is_space(rest.byte(i)) { kept.push(rest[i..i + 1]) }
+                }
+                if kept.len() > 0 { insert_text(mut b, mut s, kept)? }
+                return
+            }
+        }
+        let _ = advance(mut b, mut s)?
+    }
+}
+
+/// Text that shows rules out a `frameset`.
+priv fn note_frameset(mut b: Builder, text: view str) {
+    if !b.frameset_ok { return }
+    let at: u64 = 0
+    while at < text.len() {
+        if is_space(text.byte(at)) { at += 1 } else if text[at..].starts_with("\u{FFFD}") { at += 3 } else { b.frameset_ok = false; return }
+    }
+}
+
+/// U+0000 is replaced in foreign content and dropped in HTML.
+priv fn on_nul(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
+    if b.open.len() == 0 { return }
+    let at = adjusted_top(b)
+    if at.ns != .Html && at.facts & (HTML_POINT | MATH_TEXT_POINT) == 0 { insert_text(mut b, mut s, "\u{FFFD}")? }
+}
+
+priv fn on_comment(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
+    b.skip_newline = false
+    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    let node = s.doc.create_text(.Comment, text.to_owned())?
+    insert_other(mut b, mut s, node)
+}
+
+priv fn on_instruction(mut b: Builder, mut s: Sink, target: nt.base.Atom, data: view str) fails { nt.dom.Error } {
+    b.skip_newline = false
+    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    let node = s.doc.create_instruction(target, data.to_owned())?
+    insert_other(mut b, mut s, node)
+}
+
+priv fn on_doctype(mut b: Builder, mut s: Sink, mut t: Doctype) fails { nt.dom.Error } {
+    b.skip_newline = false
+    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode != .Initial { return }
+    s.doc.set_mode(doctype_mode(t))
+    let name = s.names.intern(t.name)
+    let node = s.doc.create_doctype(name, std.mem.take(mut t.public_id), std.mem.take(mut t.system_id))?
+    put(mut s.doc, Place { parent: b.root, before: nt.base.NodeId.none() }, node)
+    b.mode = .BeforeHtml
+}
+
+/// HTMLConstructionSite::SetCompatibilityModeFromDoctype.
+priv fn doctype_mode(t: Doctype) -> nt.dom.Mode {
+    if t.force_quirks || t.name != "html" { return .Quirks }
+    let id = lowered(t.public_id)
+    let exact: [str; 3] = ["-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html"]
+    for e in exact {
+        if id == e { return .Quirks }
+    }
+    if eq_ignore_case(t.system_id, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") { return .Quirks }
+    for p in QUIRKS_PREFIXES {
+        if id.starts_with(p) { return .Quirks }
+    }
+    if id.starts_with("-//w3c//dtd xhtml 1.0 frameset//") || id.starts_with("-//w3c//dtd xhtml 1.0 transitional//") { return .LimitedQuirks }
+    if id.starts_with("-//w3c//dtd html 4.01 frameset//") || id.starts_with("-//w3c//dtd html 4.01 transitional//") {
+        return if t.system_id.len() > 0 { .LimitedQuirks } else { .Quirks }
+    }
+    .NoQuirks
+}
+
+priv const QUIRKS_PREFIXES: [str; 55] = [
+    "+//silmaril//dtd html pro v0r11 19970101//"
+    "-//as//dtd html 3.0 aswedit + extensions//"
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//"
+    "-//ietf//dtd html 2.0 level 1//"
+    "-//ietf//dtd html 2.0 level 2//"
+    "-//ietf//dtd html 2.0 strict level 1//"
+    "-//ietf//dtd html 2.0 strict level 2//"
+    "-//ietf//dtd html 2.0 strict//"
+    "-//ietf//dtd html 2.0//"
+    "-//ietf//dtd html 2.1e//"
+    "-//ietf//dtd html 3.0//"
+    "-//ietf//dtd html 3.2 final//"
+    "-//ietf//dtd html 3.2//"
+    "-//ietf//dtd html 3//"
+    "-//ietf//dtd html level 0//"
+    "-//ietf//dtd html level 1//"
+    "-//ietf//dtd html level 2//"
+    "-//ietf//dtd html level 3//"
+    "-//ietf//dtd html strict level 0//"
+    "-//ietf//dtd html strict level 1//"
+    "-//ietf//dtd html strict level 2//"
+    "-//ietf//dtd html strict level 3//"
+    "-//ietf//dtd html strict//"
+    "-//ietf//dtd html//"
+    "-//metrius//dtd metrius presentational//"
+    "-//microsoft//dtd internet explorer 2.0 html strict//"
+    "-//microsoft//dtd internet explorer 2.0 html//"
+    "-//microsoft//dtd internet explorer 2.0 tables//"
+    "-//microsoft//dtd internet explorer 3.0 html strict//"
+    "-//microsoft//dtd internet explorer 3.0 html//"
+    "-//microsoft//dtd internet explorer 3.0 tables//"
+    "-//netscape comm. corp.//dtd html//"
+    "-//netscape comm. corp.//dtd strict html//"
+    "-//o'reilly and associates//dtd html 2.0//"
+    "-//o'reilly and associates//dtd html extended 1.0//"
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//"
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//"
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//"
+    "-//spyglass//dtd html 2.0 extended//"
+    "-//sq//dtd html 2.0 hotmetal + extensions//"
+    "-//sun microsystems corp.//dtd hotjava html//"
+    "-//sun microsystems corp.//dtd hotjava strict html//"
+    "-//w3c//dtd html 3 1995-03-24//"
+    "-//w3c//dtd html 3.2 draft//"
+    "-//w3c//dtd html 3.2 final//"
+    "-//w3c//dtd html 3.2//"
+    "-//w3c//dtd html 3.2s draft//"
+    "-//w3c//dtd html 4.0 frameset//"
+    "-//w3c//dtd html 4.0 transitional//"
+    "-//w3c//dtd html experimental 19960712//"
+    "-//w3c//dtd html experimental 970421//"
+    "-//w3c//dtd w3 html//"
+    "-//w3o//dtd w3 html 3.0//"
+    "-//webtechs//dtd mozilla html 2.0//"
+    "-//webtechs//dtd mozilla html//"
+]
+
+priv fn on_eof(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
+    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    loop {
+        if b.mode == .Text {
+            pop(mut b)
+            b.mode = b.resume
+        } else if !advance(mut b, mut s)? {
+            if b.template_modes.len() == 0 || !end_template(mut b) { break }
+        }
+    }
+    truncate(mut b, 0)
+    b.active.clear()
+}

@@ -117,7 +117,7 @@ seal() {
   name=$(comm -23 "$tmp/names" "$tmp/defined")
   if [ -n "$name" ]; then echo "native/deps: not defined in $out: $name" >&2; rm -f "$out"; exit 1; fi
   # V8 functions with a std type in their signature compile here but are not in the archive.
-  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal)_' || true)
+  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal|rust)_' || true)
   if [ -n "$name" ]; then echo "native/deps: undefined in $out: $name" >&2; rm -f "$out"; exit 1; fi
 }
 
