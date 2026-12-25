@@ -1,0 +1,274 @@
+/// Where a line may break, ported from Blink's LazyLineBreakIterator (platform/text/
+/// text_break_iterator.cc). ICU decides only between characters that Blink's own rules leave open,
+/// so ASCII text never asks it.
+///
+/// `overflow-wrap` is not here: it depends on whether a line overflows, so line layout tries again
+/// with [[BreakKind.Character]], as Blink's LineBreaker does.
+namespace nt.text
+
+@derive(Copy, Eq, Show)
+pub enum BreakKind {
+    Normal
+    /// `word-break: break-all`
+    BreakAll
+    /// `word-break: keep-all`
+    KeepAll
+    /// `line-break: anywhere`, and words that overflow: between any two grapheme clusters.
+    Character
+}
+
+/// `line-break`. `anywhere` is [[BreakKind.Character]].
+@derive(Copy, Eq, Show)
+pub enum Strictness { Auto, Loose, Normal, Strict }
+
+@derive(Copy, Eq, Show)
+pub struct BreakStyle {
+    pub kind: BreakKind = .Normal
+    pub strictness: Strictness = .Auto
+    /// `white-space: break-spaces`: a break after every space, not only after a run of them.
+    pub every_space: bool = false
+    /// False for `hyphens: none`.
+    pub soft_hyphen: bool = true
+}
+
+/// Break opportunities of one string. Offsets are bytes. The caller passes the same text each time.
+pub struct LineBreaks {
+    /// Text before this is ignored, as if the string started here. Line layout sets it to the start
+    /// of the line.
+    pub start: u64
+    priv locale: str
+    /// ICU's opportunities for the whole string, for the strictness that last needed them.
+    priv icu: Vec<BreakAt>
+    priv asked: Option<Strictness>
+    /// The same for the line at `start` alone, where that can differ.
+    priv tail: Vec<BreakAt>
+    priv tail_start: u64
+}
+
+pub fn LineBreaks.new(locale: view str) -> LineBreaks {
+    LineBreaks { start: 0, locale: locale.to_owned(), icu: [], asked: .None, tail: [], tail_start: 0 }
+}
+
+@inline priv fn is_break_space(c: u32) -> bool { c == 0x20 || c == 0x09 || c == 0x0a }
+
+@inline priv fn is_digit(c: u32) -> bool { c >= 0x30 && c <= 0x39 }
+@inline priv fn is_alnum(c: u32) -> bool { is_digit(c) || (c | 0x20 >= 0x61 && c | 0x20 <= 0x7a) }
+
+@derive(Copy, Eq)
+priv enum Fast { No, Yes, Unknown }
+
+/// `Context::ShouldBreakFast`. 0 stands for no character.
+@inline priv fn fast_break(before: u32, last: u32, cur: u32, soft_hyphen: bool) -> Fast {
+    if last < 0x21 || cur < 0x21 { return .No }
+    if last == 0x2d {
+        if cur > 0x7f { return .Unknown }
+        // `-1` stays together, but `ABCD-1234` may break.
+        if is_digit(cur) { return if is_alnum(before) { .Yes } else { .No } }
+    }
+    if last <= 0xff && cur <= 0xff {
+        let row = nt.text.unicode_data.BREAK_PAIRS[last.to_u64() * 4 + (cur >> 6).to_u64()]
+        if (row >> (cur & 63).to_u64()) & 1 == 0 { return .No }
+        if last == nt.text.unicode.SOFT_HYPHEN && !soft_hyphen { return .No }
+        return .Yes
+    }
+    if cur == nt.text.unicode.RIGHT_SINGLE_QUOTE {
+        if last <= 0xff && last != 0x85 { return .No }
+    } else if last == nt.text.unicode.RIGHT_SINGLE_QUOTE && cur <= 0xff {
+        return .No
+    }
+    .Unknown
+}
+
+/// Line-break class for `break-all`, where `+` counts as a letter.
+@inline priv fn break_all_class(c: u32) -> u8 {
+    if c == 0x2b { nt.text.unicode.LB_ALPHABETIC } else { nt.text.unicode.props(c).line_break() }
+}
+
+/// `kBreakAllLineBreakClassTable`: a set of line-break classes after which `break-all` adds
+/// opportunities before the classes in the result.
+priv fn break_all_after(class: u8) -> u64 {
+    // AI, AL, BA, HY, NU and HL, which every row but three has.
+    let common: u64 = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 13) | (1 << 19) | (1 << 38)
+    let po: u64 = 1 << 21
+    let pr: u64 = 1 << 22
+    let sa: u64 = 1 << 24
+    let op: u64 = 1 << 20
+    match class {
+        1 | 2 | 4 | 19 | 24 | 27 | 38 => common | op | pr | sa  // AI AL BA NU SA SY HL
+        8 => common | pr                                        // CL
+        11 | 21 => common | po | pr                             // EX PO
+        13 => 1 << 19                                           // HY
+        16 => common                                            // IS
+        22 => po                                                // PR
+        36 => common | pr | sa                                  // CP
+        _ => 0
+    }
+}
+
+@inline priv fn breaks_all(last: u8, class: u8, cur: u32, loose: bool) -> bool {
+    if (break_all_after(last) >> class.to_u64()) & 1 == 0 { return false }
+    // LB21: no break before characters that allow one after them, such as hyphens.
+    class != nt.text.unicode.LB_BREAK_AFTER || cur == 0x7c || loose
+}
+
+/// Blink tests UTF-16 units, so characters above U+FFFF never count as letters here.
+@inline priv fn keeps(c: u32) -> bool {
+    if c >= 0x10000 { return false }
+    let p = nt.text.unicode.props(c)
+    p.is_letter_or_number() && p.line_break() != nt.text.unicode.LB_COMPLEX_CONTEXT
+}
+
+/// `ShouldKeepAfterKeepAll`
+priv fn keeps_together(before: u32, last: u32, cur: u32) -> bool {
+    let base = if last < 0x10000 && nt.text.unicode.props(last).is_mark() { before } else { last }
+    keeps(base) && keeps(cur)
+}
+
+/// The first opportunity at or after `from`, or `end`. Text from `end` on is not looked at.
+pub fn LineBreaks.next(mut l: LineBreaks, text: view str, from: u64, end: u64, style: BreakStyle) -> u64 needs { Shaper } {
+    if from >= end { return end }
+    let b: [u8] = text
+    if style.kind == .Character {
+        // As Blink does, a break at the very start of the text doesn't count.
+        let at = if from <= l.start { nt.text.unicode.next_cluster(b, l.start, l.start) } else { from }
+        while !nt.text.unicode.is_cluster_start(b, l.start, at) { at += nt.text.unicode.char_at(b, at).len }
+        return std.num.min(at, end)
+    }
+    let last: u32 = 0
+    let before: u32 = 0
+    if from > l.start {
+        let c = nt.text.unicode.char_before(b, from)
+        last = c.c
+        if from - c.len > l.start { before = nt.text.unicode.char_before(b, from - c.len).c }
+    }
+    let last_class: u8 = if style.kind == .BreakAll { break_all_class(last) } else { 0 }
+    let loose = style.strictness == .Loose
+    // ICU's first opportunity at or after `at`, once known.
+    let icu_at: u64 = 0
+    let at = from
+    while at < end {
+        let ch = nt.text.unicode.char_at(b, at)
+        let cur = ch.c
+        let found = false
+        let open = true
+        if style.every_space {
+            if is_break_space(last) || last == nt.text.unicode.IDEOGRAPHIC_SPACE { return at }
+            if (is_break_space(cur) || cur == nt.text.unicode.IDEOGRAPHIC_SPACE) && at + ch.len < end { return at + ch.len }
+        } else if is_break_space(cur) {
+            open = false
+        } else if is_break_space(last) {
+            return at
+        }
+        if open {
+            let fast = fast_break(before, last, cur, style.soft_hyphen)
+            if fast is .Yes { return at }
+            if style.kind == .BreakAll {
+                if loose && (cur == 0x2010 || cur == 0x2013) && (last_class == nt.text.unicode.LB_NUMERIC || last_class == nt.text.unicode.LB_ALPHABETIC || last_class == nt.text.unicode.LB_COMPLEX_CONTEXT || last_class == nt.text.unicode.LB_IDEOGRAPHIC) {
+                    return at
+                }
+                let class = break_all_class(cur)
+                if breaks_all(last_class, class, cur, loose) { return at }
+                if class != nt.text.unicode.LB_COMBINING_MARK { last_class = class }
+            } else if style.kind == .KeepAll && keeps_together(before, last, cur) {
+                open = false
+            }
+            if open && fast is .Unknown && at > l.start {
+                if icu_at < at { icu_at = l.icu_from(text, at, style) }
+                found = icu_at == at && !is_break_space(last)
+            }
+        }
+        if found { return at }
+        before = last
+        last = cur
+        at += ch.len
+    }
+    end
+}
+
+/// Whether a line may break at `at`.
+pub fn LineBreaks.can_break(mut l: LineBreaks, text: view str, at: u64, style: BreakStyle) -> bool needs { Shaper } {
+    if at >= text.len() { return true }
+    let b: [u8] = text
+    l.next(text, at, at + nt.text.unicode.char_at(b, at).len, style) == at
+}
+
+/// The last opportunity at or before `from`, or `min`.
+pub fn LineBreaks.prev(mut l: LineBreaks, text: view str, from: u64, min: u64, style: BreakStyle) -> u64 needs { Shaper } {
+    let at = std.num.min(from, text.len())
+    let b: [u8] = text
+    while at > min {
+        if l.can_break(text, at, style) { return at }
+        at -= nt.text.unicode.char_before(b, at).len
+    }
+    min
+}
+
+/// Bytes of a line that ICU sees again, and the part of its answer that counts: rules look a few
+/// characters ahead.
+priv const TAIL: u64 = 128
+priv const TAIL_USED: u64 = 64
+
+/// Whether ICU's rules treat a line that starts with `c` unlike the same text further on. They keep
+/// `-a` together at the start of text (LB20a), and count flags and quotes from there.
+priv fn starts_differently(c: u32) -> bool {
+    match nt.text.unicode.props(c).line_break() {
+        9 | 13 | 23 | 39 | 42 | 48 => true // CM HY QU RI ZWJ HH
+        _ => false
+    }
+}
+
+/// ICU's first opportunity at or after `at`.
+///
+/// Blink gives ICU the text from the start of the line, for every line. Here ICU sees the whole string
+/// once, and the start of a line again only where that changes the answer.
+priv fn LineBreaks.icu_from(mut l: LineBreaks, text: view str, at: u64, style: BreakStyle) -> u64 needs { Shaper } {
+    let b: [u8] = text
+    if l.asked != .Some(style.strictness) {
+        l.icu.clear()
+        l.ask(text, style.strictness, false)
+        l.asked = .Some(style.strictness)
+        l.tail_start = 0
+    }
+    let line = l.start
+    if line > 0 && at < line + TAIL_USED && starts_differently(nt.text.unicode.char_at(b, line).c) {
+        if l.tail_start != line {
+            let end = std.num.min(line + TAIL, b.len())
+            while end < b.len() && b[end] & 0xc0 == 0x80 { end -= 1 }
+            l.tail.clear()
+            l.ask(text[line..end], style.strictness, true)
+            l.tail_start = line
+        }
+        for x in l.tail {
+            let found = line + x.at.to_u64()
+            if found >= at && found < line + TAIL_USED && counts(b, found, style) { return found }
+        }
+        return l.whole_from(b, std.num.max(at, std.num.min(line + TAIL_USED, b.len())), style)
+    }
+    l.whole_from(b, at, style)
+}
+
+priv fn counts(b: [u8], at: u64, style: BreakStyle) -> bool {
+    style.soft_hyphen || at == 0 || at > b.len() || nt.text.unicode.char_before(b, at).c != nt.text.unicode.SOFT_HYPHEN
+}
+
+priv fn LineBreaks.whole_from(l: LineBreaks, b: [u8], at: u64, style: BreakStyle) -> u64 {
+    let lo: u64 = 0
+    let hi = l.icu.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.icu[mid].at.to_u64() < at { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < l.icu.len() {
+        let found = l.icu[lo].at.to_u64()
+        if counts(b, found, style) { return found }
+        lo += 1
+    }
+    b.len()
+}
+
+priv fn LineBreaks.ask(mut l: LineBreaks, text: view str, strictness: Strictness, tail: bool) needs { Shaper } {
+    // `LayoutLocale::LocaleWithBreakKeyword`
+    let keyword = match strictness { .Auto => "", .Loose => "@lb=loose", .Normal => "@lb=normal", .Strict => "@lb=strict" }
+    let locale = if l.locale.contains("@") { l.locale.clone() } else { "${l.locale}$keyword" }
+    if tail { Shaper.breaks(text, locale, mut l.tail) } else { Shaper.breaks(text, locale, mut l.icu) }
+}
