@@ -1,0 +1,431 @@
+/// Colors made from other colors: `color-mix()`, relative colors, `light-dark()` and
+/// `contrast-color()`. Follows `core/css/style_color.cc`, the interpolation in
+/// `platform/graphics/color.cc` and `ui/gfx/color_conversions.cc`.
+namespace nt.css
+
+/// A color on the way through conversions. Parts that are missing are 0.
+@derive(Copy)
+priv struct Mix { space: ColorSpace, a: f64, b: f64, c: f64, alpha: f64, missing: u8 }
+
+/// The color that `v` comes to, as `.Color` or `.WideColor`. `ink` is what `currentcolor` stands for.
+/// `None` when that is needed and not given, and when `v` is no color.
+pub fn resolve_color(v: Value, ink: Option<Value>) -> Option<Value> {
+    match v {
+        .Color(_) | .WideColor(_) => .Some(v.clone())
+        .Kw(k) => if k.raw == nt.css.kw.CURRENTCOLOR { ink.clone() } else { .Some(.Color(word_color(k.raw, false)?)) }
+        .Func { name, args } => match name.raw {
+            // Pages here prefer the light scheme.
+            nt.css.kw.LIGHT_DARK => if args.len() == 2 { resolve_color(args[0], ink) } else { .None }
+            nt.css.kw.CONTRAST_COLOR => if args.len() == 1 { .Some(.Color(contrasting(resolve_color(args[0], ink)?))) } else { .None }
+            nt.css.kw.COLOR_MIX => .Some(settled(mix_of(args, ink)?))
+            raw => .Some(settled(relative_of(raw, args, ink)?))
+        }
+        _ => .None
+    }
+}
+
+/// `rgb()`, `hsl()` and `hwb()` say what they come to in sRGB, unless a part is missing.
+priv fn settled(m: Mix) -> Value {
+    let x = if m.space is .Hsl | .Hwb && m.missing == 0 { converted(m, .Srgb) } else { m }
+    in_space(x.space, (x.a, x.missing & 1 != 0), (x.b, x.missing & 2 != 0), (x.c, x.missing & 4 != 0), (x.alpha, x.missing & 8 != 0))
+}
+
+priv fn operand(v: Value, ink: Option<Value>) -> Option<Mix> {
+    match v {
+        .Func { name, args } => match name.raw {
+            nt.css.kw.COLOR_MIX => mix_of(args, ink)
+            nt.css.kw.LIGHT_DARK | nt.css.kw.CONTRAST_COLOR => operand(resolve_color(v, ink)?, .None)
+            raw => relative_of(raw, args, ink)
+        }
+        // Chromium keeps alpha exact after `rgb(1 2 3 / 0.5)`, and has 8 bits like this after `rgba()`.
+        .Color(c) => {
+            .Some(Mix { space: .Srgb, a: channel(c, 24), b: channel(c, 16), c: channel(c, 8), alpha: channel(c, 0), missing: 0 })
+        }
+        .WideColor(w) => .Some(Mix { space: w.space, a: w.a.to_f64(), b: w.b.to_f64(), c: w.c.to_f64(), alpha: w.alpha.to_f64(), missing: w.missing })
+        _ => operand(resolve_color(v, ink)?, .None)
+    }
+}
+
+priv fn channel(c: nt.base.Color, shift: u32) -> f64 { (c.rgba >> shift & 255).to_f64() / 255.0 }
+
+// color-mix()
+
+priv fn mix_of(args: [Value], ink: Option<Value>) -> Option<Mix> {
+    let space = ColorSpace.Oklab
+    let how = nt.css.kw.SHORTER
+    let first: u64 = 0
+    if args.len() > 0 && args[0] is .List { items, .. } && items.len() >= 2 && items[0].is_kw(nt.css.kw.IN) {
+        first = 1
+        if items[1] is .Kw(k) { space = space_of(k.raw)? }
+        if items.len() > 2 && items[2] is .Kw(k) { how = k.raw }
+    }
+    let colors: Vec<Mix> = []
+    let shares: Vec<f64> = []
+    let sum = 0.0
+    let open: u64 = 0
+    for i in first..args.len() {
+        let share = -1.0
+        match args[i] {
+            .List { items, .. } if items.len() == 2 => {
+                colors.push(operand(items[0], ink)?)
+                if fold_math(items[1]) is .Num { value, .. } { share = clamp_to(value, 100.0) / 100.0 }
+            }
+            _ => colors.push(operand(args[i], ink)?)
+        }
+        if share < 0.0 { open += 1 } else { sum += share }
+        shares.push(share)
+    }
+    if colors.len() == 0 { return .None }
+    let rest = if open > 0 && sum < 1.0 { (1.0 - sum) / open.to_f64() } else { 0.0 }
+    let total = if open > 0 && sum < 1.0 { 1.0 } else { sum }
+    let out = for_mixing(colors[0], space)
+    let so_far = if shares[0] < 0.0 { rest } else { shares[0] }
+    for i in 1..colors.len() {
+        let share = if shares[i] < 0.0 { rest } else { shares[i] }
+        let both = so_far + share
+        out = between(out, for_mixing(colors[i], space), how, if both == 0.0 { 0.5 } else { share / both })
+        so_far = both
+    }
+    if total < 1.0 { out.alpha = out.alpha * total }
+    .Some(out)
+}
+
+/// Which part is a hue.
+priv fn hue_at(s: ColorSpace) -> u8 { match s { .Hsl | .Hwb => 0, .Lch | .Oklch => 2, _ => 3 } }
+
+/// `Color::InterpolateColors`.
+priv fn between(x: Mix, y: Mix, how: u16, t: f64) -> Mix {
+    let p = [x.a, x.b, x.c, x.alpha]
+    let q = [y.a, y.b, y.c, y.alpha]
+    // A part that only one color has counts for both.
+    for i in 0..4u64 {
+        let bit = 1u8 << i.to_u8()
+        if x.missing & bit != 0 { p[i] = q[i] } else if y.missing & bit != 0 { q[i] = p[i] }
+    }
+    let missing = x.missing & y.missing
+    let hue = hue_at(x.space).to_u64()
+    let clear = missing & 8 != 0
+    let ka = if clear { 1.0 } else { p[3] }
+    let kb = if clear { 1.0 } else { q[3] }
+    let alpha = p[3] + (q[3] - p[3]) * t
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        if i == hue {
+            out[i] = turn_between(p[i], q[i], how, t)
+            continue
+        }
+        let v = p[i] * ka + (q[i] * kb - p[i] * ka) * t
+        out[i] = if clear || alpha == 0.0 { v } else { v / alpha }
+    }
+    Mix { space: x.space, a: out[0], b: out[1], c: out[2], alpha, missing }
+}
+
+priv fn turn_between(from: f64, to: f64, how: u16, t: f64) -> f64 {
+    let a = from
+    let b = to
+    let d = b - a
+    match how {
+        nt.css.kw.LONGER => if d > 0.0 && d < 180.0 { a += 360.0 } else if d > -180.0 && d <= 0.0 { b += 360.0 }
+        nt.css.kw.INCREASING => if b < a { b += 360.0 }
+        nt.css.kw.DECREASING => if a < b { a += 360.0 }
+        _ => if d > 180.0 { a += 360.0 } else if d < -180.0 { b += 360.0 }
+    }
+    wrap_hue(a + (b - a) * t)
+}
+
+/// Converts a color and keeps what is missing where the new space has a part of the same kind.
+priv fn for_mixing(m: Mix, to: ColorSpace) -> Mix {
+    if m.space == to { return m }
+    let out = converted(m, to)
+    let gone = same_parts(m, to)
+    if gone & 1 != 0 { out.a = 0.0 }
+    if gone & 2 != 0 { out.b = 0.0 }
+    if gone & 4 != 0 { out.c = 0.0 }
+    Mix { missing: out.missing | gone, ..out }
+}
+
+/// `Color::GetAnalogousMissingComponents`.
+priv fn same_parts(m: Mix, to: ColorSpace) -> u8 {
+    let gone = m.missing & 7
+    if gone == 0 || gone == 7 { return gone }
+    // The first and the last two parts, when both are gone.
+    let front = gone & 3 == 3
+    let back = gone & 6 == 6
+    let turned = gone >> 2 | gone & 2 | (gone & 1) << 2
+    match m.space {
+        .Lab | .Oklab => match to {
+            .Lab | .Oklab => gone
+            .Lch | .Oklch => gone & 1 | (if back { 6 } else { 0 })
+            .Hsl => (gone & 1) << 2 | (if back { 3 } else { 0 })
+            _ => 0
+        }
+        .Lch | .Oklch => match to {
+            .Lch | .Oklch => gone
+            .Hsl => turned
+            .Hwb => gone >> 2 | (if front { 6 } else { 0 })
+            .Lab | .Oklab => gone & 1 | (if back { 6 } else { 0 })
+            _ => 0
+        }
+        .Hsl => match to {
+            .Lch | .Oklch => turned
+            .Lab | .Oklab => gone >> 2 | (if front { 6 } else { 0 })
+            .Hwb => gone & 1 | (if back { 6 } else { 0 })
+            _ => 0
+        }
+        .Hwb => match to {
+            .Hsl => gone & 1 | (if back { 6 } else { 0 })
+            .Lch | .Oklch => (gone & 1) << 2 | (if back { 3 } else { 0 })
+            _ => 0
+        }
+        _ => if to is .Lab | .Oklab | .Lch | .Oklch | .Hsl | .Hwb { 0 } else { gone }
+    }
+}
+
+// Conversions
+
+/// `Color::ConvertToColorSpace`. Hues that say nothing are missing in the result.
+priv fn converted(m: Mix, to: ColorSpace) -> Mix {
+    if m.space == to { return m }
+    let v = (m.a, m.b, m.c)
+    let missing = m.missing & 8
+    let out: (f64, f64, f64) = match (m.space, to) {
+        (.Lch, .Lab) | (.Oklch, .Oklab) => unrolled(v)
+        (.Lab, .Lch) | (.Oklab, .Oklch) => rolled(v)
+        (.Hsl, .Srgb) | (.Hsl, .Hwb) => hsl_to_srgb(m.a, m.b, m.c)
+        (.Hwb, .Srgb) | (.Hwb, .Hsl) => hwb_to_srgb(m.a, m.b, m.c)
+        (.Srgb, .Hsl) | (.Srgb, .Hwb) => v
+        _ => from_linear(to_linear(m.space, v), to)
+    }
+    match to {
+        .Hsl => {
+            out = srgb_to_hsl(out)
+            if out.1 == 0.0 { missing = missing | 1 }
+        }
+        .Hwb => {
+            let (r, g, b) = out
+            out = (srgb_to_hsl(out).0, std.f64.min(r, std.f64.min(g, b)), 1.0 - std.f64.max(r, std.f64.max(g, b)))
+            if out.1 + out.2 >= 1.0 - 1.0e-9 { missing = missing | 1 }
+        }
+        .Lch => if out.1 <= 0.02 { missing = missing | 4 }
+        .Oklch => if out.1 <= 0.00005 { missing = missing | 4 }
+        _ => { }
+    }
+    Mix { space: to, a: out.0, b: out.1, c: out.2, alpha: m.alpha, missing }
+}
+
+priv fn unrolled(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    let turn = v.2 * std.f64.PI / 180.0
+    (v.0, v.1 * std.f64.cos(turn), v.1 * std.f64.sin(turn))
+}
+priv fn rolled(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    (v.0, std.f64.sqrt(v.1 * v.1 + v.2 * v.2), wrap_hue(std.f64.atan2(v.2, v.1) * 180.0 / std.f64.PI))
+}
+
+priv fn srgb_to_hsl(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (r, g, b) = v
+    let low = std.f64.min(r, std.f64.min(g, b))
+    let high = std.f64.max(r, std.f64.max(g, b))
+    let l = (low + high) / 2.0
+    let d = high - low
+    // Conversions leave some noise in grays, which has no hue.
+    if d < 1.0e-6 { return (0.0, 0.0, l) }
+    let s = if l == 0.0 || l == 1.0 { 0.0 } else { (high - l) / std.f64.min(l, 1.0 - l) }
+    let h = 60.0 * (if high == r { (g - b) / d } else if high == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 })
+    // Far outside the gamut the saturation is negative, which is the other side of the circle.
+    if s < 0.0 { (wrap_hue(h + 180.0), -s, l) } else { (wrap_hue(h), s, l) }
+}
+
+priv fn cube_root(x: f64) -> f64 { std.f64.pow(x, 1.0 / 3.0) }
+priv fn a98_encode(x: f64) -> f64 { std.f64.pow(x, 1.0 / 2.2) }
+priv fn prophoto_encode(x: f64) -> f64 { if x < 0.001953 { x * 16.0 } else { std.f64.pow(x, 1.0 / 1.8) } }
+priv fn rec2020_encode(x: f64) -> f64 {
+    if x < 0.0180540 { x / 0.222222 } else { (std.f64.pow(x, 1.0 / 2.22222) - 0.0903276) / 0.909672 }
+}
+priv fn lab_encode(t: f64) -> f64 {
+    let limit: f64 = 24.0 / 116.0
+    if t <= limit * limit * limit { 841.0 / 108.0 * t + 16.0 / 116.0 } else { cube_root(t) }
+}
+
+/// Oklab to the cube roots of its cone responses.
+priv const FROM_OKLAB: [f64; 9] = [
+    0.99999999845051981432, 0.39633779217376785678, 0.21580375806075880339, 1.0000000088817607767, -0.1055613423236563494
+    -0.063854174771705903402, 1.0000000546724109177, -0.089484182094965759684, -1.2914855378640917399
+]
+
+/// Solves `m * x = v`.
+priv fn unapply(m: [f64; 9], v: (f64, f64, f64)) -> (f64, f64, f64) {
+    let a = m[4] * m[8] - m[5] * m[7]
+    let b = m[5] * m[6] - m[3] * m[8]
+    let c = m[3] * m[7] - m[4] * m[6]
+    let d = m[0] * a + m[1] * b + m[2] * c
+    let (x, y, z) = v
+    (
+        (a * x + (m[2] * m[7] - m[1] * m[8]) * y + (m[1] * m[5] - m[2] * m[4]) * z) / d,
+        (b * x + (m[0] * m[8] - m[2] * m[6]) * y + (m[2] * m[3] - m[0] * m[5]) * z) / d,
+        (c * x + (m[1] * m[6] - m[0] * m[7]) * y + (m[0] * m[4] - m[1] * m[3]) * z) / d
+    )
+}
+
+/// From linear sRGB. `to` is never `hsl` or `hwb`, which get sRGB for their caller to finish.
+priv fn from_linear(v: (f64, f64, f64), to: ColorSpace) -> (f64, f64, f64) {
+    match to {
+        .Srgb | .Hsl | .Hwb => each(v, srgb_encode)
+        .SrgbLinear => v
+        .DisplayP3 => each(unapply(FROM_P3, v), srgb_encode)
+        .DisplayP3Linear => unapply(FROM_P3, v)
+        .A98Rgb => each(unapply(FROM_A98, v), a98_encode)
+        .ProphotoRgb => each(unapply(FROM_PROPHOTO, v), prophoto_encode)
+        .Rec2020 => each(unapply(FROM_REC2020, v), rec2020_encode)
+        .XyzD50 => unapply(FROM_XYZ50, v)
+        .XyzD65 => unapply(FROM_XYZ65, v)
+        .Lab | .Lch => {
+            let (x, y, z) = unapply(FROM_XYZ50, v)
+            let fx = lab_encode(x / 0.9642)
+            let fy = lab_encode(y)
+            let fz = lab_encode(z / 0.8251)
+            let lab = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+            if to == .Lab { lab } else { rolled(lab) }
+        }
+        .Oklab | .Oklch => {
+            let lab = unapply(FROM_OKLAB, each(unapply(FROM_LMS, v), cube_root))
+            if to == .Oklab { lab } else { rolled(lab) }
+        }
+    }
+}
+
+// contrast-color()
+
+/// Black or white, whichever stands out more. White wins a tie.
+priv fn contrasting(v: Value) -> nt.base.Color {
+    let c = match v {
+        .Color(x) => x
+        .WideColor(w) => w.to_rgba()
+        _ => nt.base.Color { rgba: 0xff }
+    }
+    let light = 0.2126 * srgb_decode(channel(c, 24)) + 0.7152 * srgb_decode(channel(c, 16)) + 0.0722 * srgb_decode(channel(c, 8)) + 0.05
+    nt.base.Color { rgba: if light / 0.05 > 1.05 / light { 0x000000ff } else { 0xffffffff } }
+}
+
+// Relative colors
+
+/// Reads what follows `from` in a color function: `color`, the space for `color()`, and the parts,
+/// which are kept as written.
+priv fn read_relative(mut r: Reader, name: u16) -> Option<Value> {
+    r.step()
+    let items: Vec<Value> = [Value.kw(nt.css.kw.FROM), read_color(mut r, false)?]
+    let space = if name == nt.css.kw.COLOR {
+        let w = r.word()
+        let s = space_of(w)?
+        if s is .Lab | .Oklab | .Lch | .Oklch | .Hsl | .Hwb { return .None }
+        r.step()
+        items.push(Value.kw(if w == nt.css.kw.XYZ { nt.css.kw.XYZ_D65 } else { w }))
+        s
+    } else if name is nt.css.kw.RGB | nt.css.kw.RGBA { ColorSpace.Srgb } else { space_of(name)? }
+    if !match_raw(mut r, mut items) || !r.close() { return .None }
+    // Any color will do to see whether the parts make sense.
+    let sample = Mix { space, a: 0.5, b: 0.5, c: 0.5, alpha: 1.0, missing: 0 }
+    if items[items.len() - 1] is .Raw(t) { let _ = parts_from(sample, name, t)? } else { return .None }
+    .Some(Value.func(name, [.List { sep: .Space, items }]))
+}
+
+priv fn relative_of(name: u16, args: [Value], ink: Option<Value>) -> Option<Mix> {
+    if args.len() != 1 { return .None }
+    let .List { items, .. } = args[0] else { return .None }
+    let n = items.len()
+    if n < 3 || !items[0].is_kw(nt.css.kw.FROM) { return .None }
+    let space = if name is nt.css.kw.RGB | nt.css.kw.RGBA { ColorSpace.Srgb } else if n == 4 {
+        let .Kw(k) = items[2] else { return .None }
+        space_of(k.raw)?
+    } else { space_of(name)? }
+    let .Raw(text) = items[n - 1] else { return .None }
+    parts_from(for_mixing(operand(items[1], ink)?, space), name, text)
+}
+
+/// Works out the parts of a relative color: `r`, `l` and so on in them stand for the parts of `from`.
+/// They are replaced by numbers, and what comes out is read like any other color.
+priv fn parts_from(from: Mix, name: u16, text: str) -> Option<Mix> {
+    let is_rgb = name is nt.css.kw.RGB | nt.css.kw.RGBA
+    let names = if is_rgb { "rgb" } else {
+        match from.space {
+            .Hsl => "hsl"
+            .Hwb => "hwb"
+            .Lab | .Oklab => "lab"
+            .Lch | .Oklch => "lch"
+            .XyzD50 | .XyzD65 => "xyz"
+            _ => "rgb"
+        }
+    }
+    let hue = hue_at(from.space)
+    // `rgb()` counts to 255, and `hsl()` and `hwb()` in percent.
+    let ka = if is_rgb { 255.0 } else { 1.0 }
+    let kb = if is_rgb { 255.0 } else if hue == 0 { 100.0 } else { 1.0 }
+    let values = [from.a * ka, from.b * kb, from.c * kb, from.alpha]
+    let filled = ""
+    let r = Reader.over(std.bytes.of_str(text), whole_text(text), ParseOptions { })
+    let done: u64 = 0
+    let nested: u32 = 0
+    while r.now.kind != .Eof {
+        match r.now.kind {
+            .Function | .LParen => nested += 1
+            .RParen => if nested > 0 { nested -= 1 }
+            .Ident => {
+                let word = std.text.ascii_lower_str(r.text())
+                let which: u64 = if word == "alpha" { 3 } else if word.len() == 1 { std.text.find(names, word) ?? 4 } else { 4 }
+                if which < 4 {
+                    filled.push(text[done..r.now.start.to_u64()])
+                    if nested == 0 && from.missing >> which.to_u8() & 1 != 0 { filled.push("none") }
+                    else { filled.push(std.text.fmt_f64_fixed(values[which], 17)) }
+                    done = r.now.end.to_u64()
+                }
+            }
+            _ => { }
+        }
+        r.step()
+    }
+    filled.push(text[done..])
+    let p = Reader.over(std.bytes.of_str(filled), whole_text(filled), ParseOptions { })
+    // How much 100% is of each part.
+    let full: (f64, f64, f64) = if is_rgb { (255.0, 255.0, 255.0) } else {
+        match from.space {
+            .Hsl | .Hwb => (100.0, 100.0, 100.0)
+            .Lab => (100.0, 125.0, 125.0)
+            .Lch => (100.0, 150.0, 360.0)
+            .Oklab => (1.0, 0.4, 0.4)
+            .Oklch => (1.0, 0.4, 360.0)
+            _ => (1.0, 1.0, 1.0)
+        }
+    }
+    let number = M_NUMBER | M_PERCENT
+    let angle = M_NUMBER | M_ANGLE
+    let a = color_part(mut p, if hue == 0 { angle } else { number })?
+    let b = color_part(mut p, number)?
+    let c = color_part(mut p, if hue == 2 { angle } else { number })?
+    let alpha = from.alpha
+    let missing = from.missing & 8
+    if p.is_delim('/') {
+        p.step()
+        let x = color_part(mut p, number)?
+        alpha = clamp01(amount_of(x, 1.0))
+        missing = if x.none { 8 } else { 0 }
+    }
+    if !p.at_end() { return .None }
+    if a.none { missing = missing | 1 }
+    if b.none { missing = missing | 2 }
+    if c.none { missing = missing | 4 }
+    let x = amount_of(a, full.0) / ka
+    let y = amount_of(b, full.1) / kb
+    let z = amount_of(c, full.2) / kb
+    match from.space {
+        .Lab | .Lch => { x = clamp_to(x, 100.0) }
+        .Oklab | .Oklch => { x = clamp01(x) }
+        _ => { }
+    }
+    if hue == 0 { x = wrap_hue(x) }
+    if hue == 2 {
+        y = std.f64.max(y, 0.0)
+        z = wrap_hue(z)
+    }
+    .Some(Mix { space: from.space, a: x, b: y, c: z, alpha, missing })
+}
+
+priv fn whole_text(t: view str) -> Span { Span { start: 0, end: t.len().to_u32() } }

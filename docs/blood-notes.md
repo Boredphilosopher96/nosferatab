@@ -56,3 +56,7 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **AddressSanitizer works on Linux** once `libclang-rt-18-dev` is installed: `blood test -k TEXT --release
   --asan --seeds 0:200`. It also reports leaks, which plain tests can't see. `dbg` prints nothing with
   `--release`.
+- **`priv fn T.f` can be called only in its own file,** even when `T` is `priv` to the namespace, and
+  the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
+- **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.
+- **`r#"..."#` strings don't interpolate** `${x}`.
