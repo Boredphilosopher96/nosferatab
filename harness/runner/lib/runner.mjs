@@ -97,6 +97,8 @@ const tally = (results, pick) => {
   return { passed, total: results.length, rate: results.length ? passed / results.length : 0 };
 };
 
+const average = (values) => (values.length ? values.reduce((a, b) => a + b) / values.length : 0);
+
 export function summarize(results) {
   const groups = {};
   for (const g of new Set(results.map((r) => r.group))) {
@@ -106,6 +108,7 @@ export function summarize(results) {
     ...tally(results, (r) => r.status === 'pass'),
     errors: results.filter((r) => r.status === 'error' || r.status === 'timeout').length,
     ...Object.fromEntries(ASPECTS.map((a) => [a, tally(results, (r) => r[a]?.status === 'pass')])),
+    coverage: average(results.map((r) => r.styles?.coverage).filter((c) => c !== undefined)),
     groups,
   };
 }
