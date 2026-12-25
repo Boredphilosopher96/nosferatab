@@ -785,6 +785,13 @@ uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);
   return f && cp <= 0x10ffff ? f->face->unicharToGlyph(SkUnichar(cp)) : 0;
 }
+// SkFontGetBoundsForGlyph in skia_text_metrics.cc. Skia's own bounds are in whole pixels.
+static SkRect glyph_bounds(const SkFont &font, SkGlyphID g) {
+#ifdef __APPLE__
+  if (auto path = font.getPath(g)) return path->getBounds();
+#endif
+  return font.getBounds(g, nullptr);
+}
 void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   *o = {};
   auto f = fonts().get(font);
@@ -794,9 +801,11 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   s.getMetrics(&m);
   SkString family;
   f->face->getFamilyName(&family);
-  // As SimpleFontData, which measures the glyph instead of trusting the font's table.
-  float x = 0;
-  if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+  float x = m.fXHeight;
+#ifdef __APPLE__
+  // SimpleFontData measures the glyph here instead of trusting CoreText.
+  if (SkGlyphID g = x ? f->face->unicharToGlyph('x') : 0) x = -glyph_bounds(s, g).fTop;
+#endif
   *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
         family.equals("Times") || family.equals("Helvetica") || family.equals("Courier")};
 }
@@ -807,7 +816,9 @@ void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n,
 void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *g, size_t n, nt_sk_rect *o) {
   static_assert(sizeof(nt_sk_rect) == sizeof(SkRect));
   auto f = fonts().get(font);
-  if (f && n) sized(*f, size).getWidthsBounds({g, n}, {}, {reinterpret_cast<SkRect *>(o), n}, nullptr); else std::fill_n(o, n, nt_sk_rect{});
+  if (!f) return void(std::fill_n(o, n, nt_sk_rect{}));
+  SkFont s = sized(*f, size);
+  for (size_t i = 0; i < n; i++) reinterpret_cast<SkRect *>(o)[i] = glyph_bounds(s, g[i]);
 }
 size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *o, size_t cap) {
   using Axis = SkFontArguments::VariationPosition::Coordinate;
