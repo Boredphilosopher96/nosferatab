@@ -48,6 +48,14 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 
 ## CI and merging
 
+- **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It merges the
+  newest `main` into your branch, tests the result, waits for CI, takes a turn so that only one thread
+  merges at a time, and waits until `main` is green again. It takes 5 to 10 minutes, so run it in the
+  background. Two pull requests that each pass alone can break `main` together, which is what it
+  prevents.
+- **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
+  waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't
+  run on a broken `main`.
 - Linux always runs. macOS arm64 runs for `native/`, `app/`, `tools/`, manifest and workflow changes,
   for any pull request labeled `macos`, and on `main`. A newer push cancels the older run of the
   same pull request.
