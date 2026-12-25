@@ -14,6 +14,8 @@ priv enum ModuleState {
 
 priv struct Mod {
     url: str
+    /// `json`, or empty for JavaScript.
+    kind: str
     request: nt.net.RequestId
     state: ModuleState
     value: Value
@@ -34,6 +36,7 @@ priv struct OpenImport { request: Value, module: u32 }
 
 pub struct Modules {
     priv rows: Vec<Mod>
+    /// By [[key_of_module]].
     priv by_url: Map<str, u32>
     priv imports: Vec<MapEntry>
     priv scopes: Vec<MapScope>
@@ -162,26 +165,41 @@ priv fn error_value(h: Host, kind: view str, message: view str) -> Value needs {
 
 // The graph
 
-priv fn add_module(h: Host, url: str, state: ModuleState, request: nt.net.RequestId, shared: bool) -> u32 {
+/// The same file is one module as JavaScript and another as JSON.
+priv fn key_of_module(url: view str, kind: view str) -> str { if kind.is_empty() { url.to_owned() } else { "$kind $url" } }
+
+/// Why a module can't be asked for like that. `key_error` is the class for an unknown attribute.
+priv fn refused_kind(w: ModuleRequest, key_error: str) -> Option<(str, str)> {
+    if !w.unknown.is_empty() { return .Some((key_error.clone(), "Invalid attribute key \"${w.unknown}\".")) }
+    if w.kind.is_empty() || w.kind == "json" || w.kind == "css" { return .None }
+    .Some(("TypeError", "\"${w.kind}\" is not a valid module type."))
+}
+
+priv fn add_module(h: Host, url: str, kind: str, state: ModuleState, request: nt.net.RequestId, shared: bool) -> u32 {
     let id = h.realm() { mut r =>
         let id = r.modules.rows.len().to_u32()
         r.modules.rows.push(Mod {
-            url: url.clone(), request, state, value: Value { raw: 0 }, problem: .None, needs_mods: [], linked: false
+            url: url.clone(), kind: kind.clone(), request, state, value: Value { raw: 0 }, problem: .None, needs_mods: [], linked: false
         })
-        if shared { r.modules.by_url.insert(url.clone(), id) }
+        if shared { r.modules.by_url.insert(key_of_module(url, kind), id) }
         id
     }
     id ?? 0
 }
 
 /// The module at a URL, which starts to load if it is new.
-priv fn module_at(h: Host, url: str, node: nt.base.NodeRef) -> u32 {
-    let known = h.realm({ mut r => r.modules.by_url.get(url) ?? std.u32.MAX }) ?? std.u32.MAX
+priv fn module_at(h: Host, url: str, kind: str, node: nt.base.NodeRef) -> u32 {
+    let key = key_of_module(url, kind)
+    let known = h.realm({ mut r => r.modules.by_url.get(key) ?? std.u32.MAX }) ?? std.u32.MAX
     if known != std.u32.MAX { return known }
+    if kind == "css" {
+        let _ = h.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.module.css", nt.base.NodeId.none()) })
+        return add_module(h, url, kind, .Missing, nt.net.RequestId { raw: 0 }, true)
+    }
     let request = h.page.with({ mut p => p.request(url, .Script, node) })
     match request {
-        .Some(id) => add_module(h, url, .Loading, id, true)
-        .None => add_module(h, url, .Missing, nt.net.RequestId { raw: 0 }, true)
+        .Some(id) => add_module(h, url, kind, .Loading, id, true)
+        .None => add_module(h, url, kind, .Missing, nt.net.RequestId { raw: 0 }, true)
     }
 }
 
@@ -190,13 +208,17 @@ priv fn compile(h: Host, id: u32, source: view str, base: nt.net.Url, node: nt.b
     let url = h.realm({ mut r => r.modules.rows[id.to_u64()].url.clone() }) ?? ""
     match try Js.compile_module(main_world(h), source, url) {
         .Ok(value) => {
-            let wanted: Vec<str> = []
+            let wanted: Vec<ModuleRequest> = []
             Js.module_requests(value, mut wanted)
             let found: Vec<u32> = []
             for w in wanted {
-                let to = h.realm({ mut r => r.modules.resolve(w, base) }) ?? Result.Err("")
+                if refused_kind(w, "SyntaxError") is .Some((class, why)) {
+                    Js.drop_value(value)
+                    return break_module(h, id, made_error(h, class, why, url.clone()))
+                }
+                let to = h.realm({ mut r => r.modules.resolve(w.specifier, base) }) ?? Result.Err("")
                 match to {
-                    .Ok(u) => found.push(module_at(h, u, node))
+                    .Ok(u) => found.push(module_at(h, u, w.kind, node))
                     .Err(why) => {
                         Js.drop_value(value)
                         return break_module(h, id, made_error(h, "TypeError", why, url.clone()))
@@ -254,8 +276,8 @@ pub fn Modules.is_complete(m: Modules, root: u32) -> bool {
 
 /// Starts a module script. The answer names its root module.
 pub fn start_module(h: Host, node: nt.base.NodeRef, source: Option<str>, url: str) -> u32 needs { Js } {
-    let .Some(text) = source else { return module_at(h, url, node) }
-    let id = add_module(h, url, .Loading, nt.net.RequestId { raw: 0 }, false)
+    let .Some(text) = source else { return module_at(h, url, "", node) }
+    let id = add_module(h, url, "", .Loading, nt.net.RequestId { raw: 0 }, false)
     let base = h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
     compile(h, id, text, base, node)
     id
@@ -267,13 +289,28 @@ pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, 
         match r.modules.rows.find_index({ m => m.state == .Loading && m.request == request }) {
             .Some(i) => {
                 if text.is_none() { r.modules.rows[i].state = .Missing }
-                Option.Some((i.to_u32(), r.modules.rows[i].url.clone()))
+                Option.Some((i.to_u32(), r.modules.rows[i].url.clone(), r.modules.rows[i].kind == "json"))
             }
             .None => Option.None
         }
     }
-    let .Some(.Some((id, url))) = move found else { return }
+    let .Some(.Some((id, url, is_json))) = move found else { return }
     let .Some(source) = text else { return }
+    if is_json {
+        match try Js.json_module(main_world(h), source, url) {
+            .Ok(value) => {
+                let _ = h.realm() { mut r =>
+                    r.modules.rows[id.to_u64()].value = value
+                    r.modules.rows[id.to_u64()].state = .Ready
+                }
+            }
+            .Err(e) => {
+                e.url = url
+                break_module(h, id, move e)
+            }
+        }
+        return
+    }
     compile(h, id, source, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), node)
 }
 
@@ -357,14 +394,19 @@ pub fn start_imports(h: Host) -> bool needs { Js } {
         return false
     }
     for i in asked {
+        if refused_kind(i.wanted, "TypeError") is .Some((_, why)) {
+            refuse(h, i.request, why)
+            ran = true
+            continue
+        }
         // Handlers in attributes and strings given to timers have no address, or the page's.
         let own: Option<nt.net.Url> = if i.referrer.is_empty() || i.referrer == page_url { .None } else { nt.net.Url.parse(i.referrer, .None) }
         let to: Result<str, str> = if i.world == main_world(h) { 
-            h.realm({ mut r => match own { .Some(u) => r.modules.resolve(i.specifier, u), .None => r.modules.resolve(i.specifier, base_url) } }) ?? Result.Err("")
+            h.realm({ mut r => match own { .Some(u) => r.modules.resolve(i.wanted.specifier, u), .None => r.modules.resolve(i.wanted.specifier, base_url) } }) ?? Result.Err("")
         } else { Result.Err("import() works only in the page's own world") }
         match to {
             .Ok(url) => {
-                let module = module_at(h, url, document)
+                let module = module_at(h, url, i.wanted.kind, document)
                 let _ = h.realm({ mut r => r.modules.imports_open.push(OpenImport { request: i.request, module }) })
             }
             .Err(why) => {
