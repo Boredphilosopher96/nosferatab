@@ -17,11 +17,14 @@ inline SkImageInfo pixel_info(int w, int h) {
 /* Where the page's pixels that this thread draws start. */
 extern thread_local SkIPoint drawing_corner;
 
-/* `sampling` is 0 nearest, 1 linear, 2 linear with smaller copies. */
+/* `sampling` is 0 nearest, 1 linear, 2 linear with smaller copies. `id` is an image or a canvas, here and
+ * below. */
 /* Decodes what draw_image or draw_image_tiles will need, unless some thread already does. */
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling);
 void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room);
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling);
+/* All pixels, or null. */
+sk_sp<SkImage> picture_of(uint32_t id);
 /* `first` is the corner of a copy, `scale` px per pixel of the image, `room` px between copies. */
 void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room);
 

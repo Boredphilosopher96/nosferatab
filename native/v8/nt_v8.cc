@@ -204,6 +204,33 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   forget(w);
   delete w;
 }
+// Runs the setup of an interface and of its parents, before any script of this world can see it.
+// Answers what stands in for the interface, if anything.
+Local<Value> prepare(World *w, uint32_t iface) {
+  nt_v8_rt *rt = w->rt;
+  if (w->ready.size() < rt->interfaces.size()) w->ready.resize(rt->interfaces.size());
+  if (w->ready[iface]) return {};
+  w->ready[iface] = true;
+  const Interface &k = rt->interfaces[iface];
+  if (k.parent >= 0) prepare(w, uint32_t(k.parent));
+  if (k.setup.empty()) return {};
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Context> cx = w->context.Get(iso);
+  v8::Context::Scope cs(cx);
+  v8::TryCatch tc(iso);
+  Local<v8::String> source;
+  Local<v8::Script> script;
+  Local<v8::Function> own;
+  Local<Value> f, r;
+  if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && v8::Script::Compile(cx, source).ToLocal(&script) && script->Run(cx).ToLocal(&f) &&
+      f->IsFunction() && k.tmpl.Get(iso)->GetFunction(cx).ToLocal(&own)) {
+    Local<Value> args[] = {own};
+    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
+  }
+  // A page that is being stopped or has no stack left gets another chance.
+  w->ready[iface] = false;
+  return {};
+}
 // The object of a new wrapper: the one that a constructor is making, or a fresh one.
 Local<v8::Object> new_object(World *w, uint32_t iface) {
   Frame *f = w->rt->frame;
@@ -214,6 +241,7 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
   }
   Local<v8::Object> o;
   if (iface >= w->rt->interfaces.size()) nt_die("no such interface");
+  prepare(w, iface);
   (void)w->rt->interfaces[iface].tmpl.Get(w->rt->iso)->InstanceTemplate()->NewInstance(w->context.Get(w->rt->iso)).ToLocal(&o);
   return o;
 }
@@ -808,8 +836,12 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
   Local<v8::Context> cx = iso->GetCurrentContext();
   int32_t i = info.Data().As<v8::Int32>()->Value();
   Local<v8::Function> f;
-  if (i < 0) {
-    World *w = world_of(cx);
+  World *w = world_of(cx);
+  Local<Value> other;
+  if (i >= 0 && w) other = prepare(w, uint32_t(i));
+  if (!other.IsEmpty()) {
+    info.GetReturnValue().Set(other);
+  } else if (i < 0) {
     if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
   } else if (rt->interfaces[size_t(i)].tmpl.Get(iso)->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
@@ -916,6 +948,46 @@ void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   rt->iso->GetHeapStatistics(&h);
   *o = {h.used_heap_size(), h.total_physical_size(), h.external_memory()};
 }
+static void lend_place(nt_v8_rt *rt, int i, Local<Value> url, Local<Value> name, int line, int column, nt_v8_site *o) {
+  Place &p = rt->places[i];
+  p.url = !url.IsEmpty() && url->IsString() ? utf8(rt->iso, url.As<v8::String>()) : "";
+  p.function = !name.IsEmpty() && name->IsString() ? utf8(rt->iso, name.As<v8::String>()) : "";
+  *o = {{p.url.data(), p.url.size()}, {p.function.data(), p.function.size()}, line > 0 ? uint32_t(line) : 0, column > 0 ? uint32_t(column) : 0};
+}
+int32_t nt_v8_caller(nt_v8_rt *rt, nt_v8_text *member, nt_v8_site *at, nt_v8_site *from) {
+  *member = {}; *at = {}; *from = {};
+  if (!rt->frame) return 0;
+  Enter e(rt);
+  if (const Method *m = rt->frame->method) *member = {m->name.data(), m->name.size()};
+  Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(rt->iso, 16, v8::StackTrace::kDetailed);
+  int n = trace->GetFrameCount();
+  if (!n) return 0;
+  Local<v8::StackFrame> top = trace->GetFrame(rt->iso, 0);
+  int file = top->GetScriptId();
+  lend_place(rt, 0, top->GetScriptNameOrSourceURL(), top->GetFunctionName(), top->GetLineNumber(), top->GetColumn(), at);
+  for (int i = 1; i < n; i++) {
+    Local<v8::StackFrame> f = trace->GetFrame(rt->iso, uint32_t(i));
+    if (f->GetScriptId() == file || !f->IsUserJavaScript()) continue;
+    lend_place(rt, 1, f->GetScriptNameOrSourceURL(), f->GetFunctionName(), f->GetLineNumber(), f->GetColumn(), from);
+    break;
+  }
+  return 1;
+}
+int32_t nt_v8_site_of(nt_v8_rt *rt, nt_v8_val function, nt_v8_site *o) {
+  *o = {};
+  Enter e(rt);
+  Local<Value> v = value(rt, function);
+  while (v->IsFunction()) {
+    Local<v8::Function> f = v.As<v8::Function>();
+    Local<Value> inner = f->GetBoundFunction();
+    if (inner->IsFunction()) { v = inner; continue; }
+    int line = f->GetScriptLineNumber();
+    if (line < 0) return 0;
+    lend_place(rt, 0, f->GetScriptOrigin().ResourceName(), f->GetName(), line + 1, f->GetScriptColumnNumber() + 1, o);
+    return 1;
+  }
+  return 0;
+}
 size_t nt_v8_copy(const nt_v8_text *from, uint8_t *o, size_t cap) {
   size_t n = std::min(from->len, cap);
   if (n) memcpy(o, from->data, n);
@@ -944,6 +1016,9 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   t->PrototypeTemplate()->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   k.tmpl.Reset(iso, t);
   return id;
+}
+void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
+  if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_NAMED_KEYS) return -1;

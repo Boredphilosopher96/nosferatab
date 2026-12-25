@@ -52,6 +52,7 @@ struct Accessor {
 struct Interface {
   std::string name;
   int32_t parent;
+  std::string setup;
   v8::Global<v8::FunctionTemplate> tmpl;
   Method *construct = nullptr;
   std::deque<Accessor> accessors;
@@ -75,6 +76,7 @@ struct World {
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  std::vector<bool> ready;  // interfaces that were set up here
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
   std::unordered_map<uint64_t, Tree *> trees;
@@ -91,6 +93,8 @@ struct Import {
   std::string specifier, referrer;
   v8::Global<v8::Promise::Resolver> promise;
 };
+
+struct Place { std::string url, function; };
 
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
@@ -137,6 +141,7 @@ struct nt_v8_rt {
   Failure failure;
   Report taken;
   std::string lent;
+  Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
 };

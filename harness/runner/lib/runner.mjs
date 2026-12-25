@@ -5,7 +5,7 @@ import { compareGeometry, comparePixels, compareStyles, diffImage } from './comp
 import { browserArgv, pool, run } from './exec.mjs';
 import { decodePng, encodePng } from './png.mjs';
 import { osVersion, readManifest, staleCases } from './refs.mjs';
-import { PLATFORM, refsDir } from './paths.mjs';
+import { OWN_REFS, refsDir } from './paths.mjs';
 
 export const ASPECTS = ['geometry', 'pixels', 'styles'];
 const EXIT_MEANING = { 2: 'bad arguments', 3: 'load failure', 4: 'timeout' };
@@ -18,6 +18,39 @@ function readDoc(dir, name) {
   const doc = readJson(file);
   if (doc?.format !== 1 || !Array.isArray(doc.elements)) throw new Error(`${name} is not in the format CONTRACT.md defines`);
   return doc;
+}
+
+// The initial font-family is a browser preference: Times on macOS and "Times New Roman" on Linux. The
+// product answers as on macOS everywhere, so on Linux both sides are read as if they said Times.
+function readStyles(dir, platform) {
+  const doc = readDoc(dir, 'styles.json');
+  if (platform.startsWith('linux') && doc?.defaults?.['font-family'] === '"Times New Roman"') doc.defaults['font-family'] = 'Times';
+  return doc;
+}
+
+// What the browser itself says it got wrong. Gaps that it calls harmless can't explain a difference.
+function readOwnReport(file) {
+  const { exact, gaps } = readJson(file);
+  if (!Array.isArray(gaps)) throw new Error('report.json is not in the format CONTRACT.md defines');
+  return { exact: exact === true, gaps: [...new Set(gaps.filter((g) => g.impact !== 'harmless').map((g) => g.what))] };
+}
+
+const matches = (r) => ASPECTS.every((a) => r[a]?.status === 'pass');
+
+// Gaps that the browser reports in this many matching cases are false alarms, and explain nothing elsewhere.
+const FALSE_ALARM = 3;
+
+// Cases that differ from Chromium although the browser said its result was exact, or named no gap that could
+// be the cause. Someone who trusts the browser's word is misled there, so these come first.
+export function honesty(results) {
+  const reporting = results.filter((r) => r.own);
+  if (!reporting.length) return null;
+  const seen = {};
+  for (const r of reporting) if (matches(r)) for (const g of r.own.gaps) seen[g] = (seen[g] ?? 0) + 1;
+  const falseAlarms = Object.keys(seen).filter((g) => seen[g] >= FALSE_ALARM).sort();
+  const unreported = reporting.filter((r) => !matches(r)
+    && (r.own.exact || r.own.gaps.every((g) => falseAlarms.includes(g)))).map((r) => r.id);
+  return { unreported, falseAlarms };
 }
 
 async function runCase(c, { command, platform, out, timeout, tolerance, require }) {
@@ -47,8 +80,10 @@ async function runCase(c, { command, platform, out, timeout, tolerance, require 
       result.pixels = pixels;
     } else result.pixels = { status: 'missing' };
 
-    const styles = readDoc(dir, 'styles.json');
-    result.styles = styles ? compareStyles(readDoc(refDir, 'styles.json'), styles, result.geometry, tolerance) : { status: 'missing' };
+    const styles = readStyles(dir, platform);
+    result.styles = styles ? compareStyles(readStyles(refDir, platform), styles, result.geometry, tolerance) : { status: 'missing' };
+    const own = path.join(dir, 'report.json');
+    if (fs.existsSync(own)) result.own = readOwnReport(own);
     result.status = require.every((a) => result[a].status === 'pass') ? 'pass' : 'fail';
   } catch (e) {
     result.status = 'error';
@@ -62,6 +97,8 @@ const tally = (results, pick) => {
   return { passed, total: results.length, rate: results.length ? passed / results.length : 0 };
 };
 
+const average = (values) => (values.length ? values.reduce((a, b) => a + b) / values.length : 0);
+
 export function summarize(results) {
   const groups = {};
   for (const g of new Set(results.map((r) => r.group))) {
@@ -71,6 +108,7 @@ export function summarize(results) {
     ...tally(results, (r) => r.status === 'pass'),
     errors: results.filter((r) => r.status === 'error' || r.status === 'timeout').length,
     ...Object.fromEntries(ASPECTS.map((a) => [a, tally(results, (r) => r[a]?.status === 'pass')])),
+    coverage: average(results.map((r) => r.styles?.coverage).filter((c) => c !== undefined)),
     groups,
   };
 }
@@ -83,9 +121,8 @@ export async function runSuite(cases, options) {
     throw new Error(`${stale.length} case(s) have no current ${platform} reference:\n${shown}\nSee "References" in harness/README.md.`);
   }
   const manifest = readManifest(platform);
-  const major = (v) => v.split('.')[0];
-  if (process.platform === 'darwin' && platform === PLATFORM && major(manifest.os) !== major(osVersion())) {
-    console.error(`warning: references are from macOS ${manifest.os} and this is ${osVersion()}. Cases that use system fonts or default controls may differ.`);
+  if (process.platform === 'darwin' && platform !== OWN_REFS) {
+    console.error(`warning: references are from macOS ${manifest.os} and this is ${osVersion()}. Text is drawn differently in each version. Make your own set with: harness.mjs refs`);
   }
   fs.rmSync(path.join(out, 'cases'), { recursive: true, force: true });
   const results = await pool(cases, jobs, async (c) => {
@@ -95,16 +132,21 @@ export async function runSuite(cases, options) {
   });
   return {
     format: 1, platform, chromium: manifest.chromium, command: options.command, require: options.require,
-    tolerance: options.tolerance, summary: summarize(results), cases: results,
+    tolerance: options.tolerance, summary: summarize(results), honesty: honesty(results), cases: results,
   };
 }
 
-// Compares with the list of cases that are expected to pass, so CI can hold ground while the engine is partial.
+// Which cases pass each check now, in the form of an expectations file.
+export function passing(report) {
+  return Object.fromEntries(ASPECTS.map((a) => [a, report.cases.filter((r) => r[a]?.status === 'pass').map((r) => r.id)]));
+}
+
+// Compares with the checks that are expected to pass, so CI can hold ground while the engine is partial.
+// Each check counts on its own: a case whose layout matches must keep it even if its pixels never did.
 export function checkExpectations(report, expected) {
-  const passing = new Set(report.cases.filter((r) => r.status === 'pass').map((r) => r.id));
+  const now = passing(report);
   const ran = new Set(report.cases.map((r) => r.id));
-  return {
-    regressions: expected.filter((id) => ran.has(id) && !passing.has(id)),
-    improvements: [...passing].filter((id) => !expected.includes(id)),
-  };
+  const missing = (from, other) => ASPECTS.flatMap((a) => (from[a] ?? [])
+    .filter((id) => ran.has(id) && !(other[a] ?? []).includes(id)).map((id) => `${id} (${a})`));
+  return { regressions: missing(expected, now), improvements: missing(now, expected) };
 }
