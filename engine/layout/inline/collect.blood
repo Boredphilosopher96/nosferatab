@@ -69,7 +69,18 @@ pub fn drop_paragraph(mut w: Work, container: BoxId, move s: Prepared, done: boo
 
 /// An open inline element.
 @derive(Copy)
-priv struct Around { look: u32, style: nt.base.StyleId }
+priv struct Around {
+    look: u32
+    style: nt.base.StyleId
+    /// The item that opened it, or [[NO_OPEN]].
+    item: u32
+}
+priv const NO_OPEN: u32 = std.u32.MAX
+
+/// Whether an element needs a box for a child with this style. Ports ShouldCreateBoxFragmentForChild.
+priv fn needs_box(styles: nt.style.Styles, me: Look, child: Look, style: nt.base.StyleId) -> bool {
+    child.align != .Baseline || me.ascent != child.ascent || me.descent != child.descent || has_margin(styles, style)
+}
 
 /// Walks the container's content in tree order. Ports InlineNode::CollectInlines.
 priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs { nt.text.Shaper } {
@@ -80,7 +91,12 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
     let at = input.boxes.get(container).first
     let around = std.mem.take(mut w.inlines.paragraphs.around)
     around.clear()
-    around.push(Around { look: root, style: input.boxes.get(container).style })
+    around.push(Around { look: root, style: input.boxes.get(container).style, item: NO_OPEN })
+    // Of an anonymous block, the block around it decides, as Blink hands `unicode-bidi` on.
+    let owner = container
+    while input.boxes.get(owner).has(ANONYMOUS) && !input.boxes.get(owner).parent.is_none() { owner = input.boxes.get(owner).parent }
+    let marks = block_marks(input.styles, input.boxes.get(owner).style)
+    b.enter_bidi(marks, container, root)
     while !at.is_none() {
         let row = input.boxes.get(at)
         let look = w.inlines.looks.find(input.styles, mut w.text, row.style)
@@ -111,30 +127,42 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
             .BreakHint => b.word_break(at, look)
             .Float => b.float(at, look)
             .OutOfFlow => b.out_of_flow(at, look)
-            .BlockInside => b.block_inside(at, look)
+            .BlockInside => {
+                b.mark_boxed(around[around.len() - 1].item)
+                b.block_inside(at, look)
+            }
             .Open => {
+                let item = NO_OPEN
                 if around.len() < MAX_DEPTH.to_u64() {
                     let marks = bidi_marks(input.styles, row.style)
                     b.enter_bidi(marks, at, look)
+                    let up = around[around.len() - 1]
+                    if up.item != NO_OPEN && needs_box(input.styles, w.inlines.looks.at(up.look), w.inlines.looks.at(look), row.style) {
+                        b.mark_boxed(up.item)
+                    }
+                    item = b.count()
                     b.open(at, look)
                 } else { w.ledger.note(.Layout, .Visual, "layout.inline.depth", row.node) }
-                around.push(Around { look, style: row.style })
+                around.push(Around { look, style: row.style, item })
                 if !row.first.is_none() {
                     at = row.first
                     continue
                 }
-                end_inline(mut b, input.styles, mut around, at)
+                end_inline(mut b, w.inlines.looks, input.styles, mut around, at)
             }
-            _ => b.atomic(at, look)
+            _ => {
+                b.mark_boxed(around[around.len() - 1].item)
+                b.atomic(at, look)
+            }
         }
         while !at.is_none() && input.boxes.get(at).next.is_none() {
             at = input.boxes.get(at).parent
-            if at == container { at = BoxId.none() } else { end_inline(mut b, input.styles, mut around, at) }
+            if at == container { at = BoxId.none() } else { end_inline(mut b, w.inlines.looks, input.styles, mut around, at) }
         }
         if !at.is_none() { at = input.boxes.get(at).next }
     }
     w.inlines.paragraphs.around = move around
-    let done = prepare(b.finish(), move spare, w.inlines.looks, rtl, mut w.text, mut w.inlines.paragraphs.shaped)
+    let done = prepare(b.finish(marks, container, root), move spare, w.inlines.looks, rtl, mut w.text, mut w.inlines.paragraphs.shaped)
     if done.runs.is_empty() && !done.p.text.trim().is_empty() { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
     done
 }
@@ -156,6 +184,15 @@ priv fn bidi_marks(styles: nt.style.Styles, id: nt.base.StyleId) -> [u32; 4] {
     }
 }
 
+/// The same for a block, where only the overrides matter. Ports EnterBlock.
+priv fn block_marks(styles: nt.style.Styles, id: nt.base.StyleId) -> [u32; 4] {
+    let none: [u32; 4] = [0, 0, 0, 0]
+    if styles.style(id).rare == 0 { return none }
+    let .Some(.Kw(k)) = styles.rare_of(id).get(nt.css.prop.UNICODE_BIDI) else { return none }
+    if k.raw != nt.css.kw.BIDI_OVERRIDE && k.raw != nt.css.kw.ISOLATE_OVERRIDE { return none }
+    [0x202d + (if styles.text_of(id).rtl { 1 } else { 0 }), 0, 0x202c, 0]
+}
+
 /// Text in a `display: contents` element that changes inherited properties stands in an anonymous
 /// inline box, which keeps `unicode-bidi`. Ports CreateInlineWrapperStyleForDisplayContentsIfNeeded.
 priv fn text_marks(styles: nt.style.Styles, id: nt.base.StyleId, around: nt.base.StyleId) -> [u32; 4] {
@@ -166,10 +203,11 @@ priv fn text_marks(styles: nt.style.Styles, id: nt.base.StyleId, around: nt.base
     bidi_marks(styles, id)
 }
 
-priv fn end_inline(mut b: ItemsBuilder, styles: nt.style.Styles, mut around: Vec<Around>, box: BoxId) {
+priv fn end_inline(mut b: ItemsBuilder, looks: Looks, styles: nt.style.Styles, mut around: Vec<Around>, box: BoxId) {
     let a = around[around.len() - 1]
     around.truncate(around.len() - 1)
     if around.len() >= MAX_DEPTH.to_u64() { return }
+    if a.item != NO_OPEN { b.mark_empty(a.item, looks) }
     b.close(box, a.look)
     b.exit_bidi(bidi_marks(styles, a.style), box, a.look)
 }
