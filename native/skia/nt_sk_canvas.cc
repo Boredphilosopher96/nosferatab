@@ -41,8 +41,8 @@ constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 5, 8, 9, 4, 1, 1, 1, 7, 1, 4, 
 constexpr bool open_ended(uint32_t op) {
   return op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels;
 }
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRRect, kEllipse, kArcTo, kTransform, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 12, 7, 5, 6};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRRect, kEllipse, kArcTo, kTransform, kConic, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 12, 7, 5, 6, 5};
 
 // In the order of nt.canvas.BLENDS.
 constexpr SkBlendMode kBlends[] = {
@@ -194,6 +194,7 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, SkPathFillType rule) {
           }
         }
         break;
+      case kConic: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
       case kArcTo: b.arcTo({a[0], a[1]}, {a[2], a[3]}, a[4]); break;
       default: b.transform(matrix_at(p, i)); break;
     }
