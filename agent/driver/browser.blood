@@ -7,6 +7,12 @@ pub const MAX_PAGES: u64 = 64
 /// The largest side of a viewport in CSS px.
 pub const MAX_SIDE: u32 = 16_384
 
+/// A page that goes on to another by itself more often than this is left where it is, as Chromium
+/// does with redirects.
+priv const MAX_FOLLOWED: u32 = 20
+/// How long an action waits for the page that it leads to, in page time.
+priv const LOAD_MS: u64 = 30_000
+
 /// A page and what outlives its documents.
 priv struct Tab {
     id: u32
@@ -15,6 +21,8 @@ priv struct Tab {
     document: u32
     /// The number given out last.
     last_document: u32
+    /// How many times the page went on to another since the last command.
+    followed: u32
     /// How many phases of the document were reported.
     reported: u8
     worlds: Vec<NamedWorld>
@@ -190,9 +198,19 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, limi
 {
     let blob: Vec<u8> = []
     let tried = attempt
-    let done: Result<Step, nt.proto.Failure> = if gesture_of(e.command) is .Some(g) { try act(mut b, e.page, e.command, g, mut tried) } else if limit.is_some() { try resume(mut b, e.page, e.command, since) } else { try execute(mut b, e.page, e.command, mut blob) }
+    if limit.is_none() { for i in 0..b.tabs.len() { if b.tabs[i].id == e.page { b.tabs[i].followed = 0 } } }
+    let is_loading = limit.is_some() && tried.is_none()
+    let done: Result<Step, nt.proto.Failure> = if !is_loading && gesture_of(e.command) is .Some(g) { try act(mut b, e.page, e.command, g, mut tried) } else if limit.is_some() { try resume(mut b, e.page, e.command, since) } else { try execute(mut b, e.page, e.command, mut blob) }
     match move done {
-        .Ok(.Done { answer }) => b.answer(e.id, batch, answer, move blob)
+        .Ok(.Done { answer }) => {
+            // An action that leads to another page is over when that has loaded.
+            if !is_loading && (e.command is .Click { .. } | .Press { .. }) && b.follow_page(e.page) {
+                let until = b.page_time(e.page) + LOAD_MS * 1_000_000
+                b.waiting.push(Waiting { e: move e, since, limit: until, batch, attempt: .None })
+                return
+            }
+            b.answer(e.id, batch, answer, move blob)
+        }
         .Ok(.Later { within_ms }) => {
             let until = limit ?? b.page_time(e.page) + within_ms.to_u64() * 1_000_000
             b.waiting.push(Waiting { e: move e, since, limit: until, batch, attempt: tried })
@@ -238,6 +256,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     b.report_phases(i)
     let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
     if did == .Ran {
+        let _ = b.follow_page(page)
         b.retry(page, time.now)
         return .Ran
     }
@@ -422,6 +441,7 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64)
             }
             .Done { answer: opened ?? .Done }
         }
+        .Click { .. } | .Press { .. } => if nt.script.has_reached(h, .Load) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
         _ => .Done { answer: .Done }
     }
 }
@@ -454,7 +474,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     let page = b.new_page(viewport(1280, 720, 1.0)?)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
-    b.tabs.push(Tab { id, host, document: 0, last_document: 0, reported: 0, worlds: [], scripts: [], sessions: [] })
+    b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, worlds: [], scripts: [], sessions: [] })
     b.tabs.len() - 1
 }
 
@@ -479,6 +499,18 @@ priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport) -> nt.page.Page n
     let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
     let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
     nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: b.options.virtual_time })
+}
+
+/// Loads the document that a page asked for itself, by a link or a script. Answers whether one is on
+/// its way.
+priv fn Browser.follow_page(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.script.Js } {
+    let i = (try b.tab(page)).ok() ?? b.tabs.len()
+    if i == b.tabs.len() { return false }
+    let .Some(to) = nt.script.take_navigation(b.tabs[i].host) else { return false }
+    b.tabs[i].followed += 1
+    if b.tabs[i].followed > MAX_FOLLOWED { return false }
+    let gone: Result<Result<u32, str>, nt.proto.Failure> = try b.navigate(i, to.url)
+    gone is .Ok(.Ok(_))
 }
 
 /// Puts a new document in the page. Answers its number, or Chromium's name for what went wrong, which
