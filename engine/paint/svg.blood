@@ -21,6 +21,10 @@ pub struct SvgPage {
     view: nt.base.Size
 }
 
+pub fn SvgPage.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view nt.css.States, size: nt.base.Size) -> SvgPage {
+    SvgPage { doc, names, states, view: size }
+}
+
 /// What changes on the way through the elements.
 pub struct SvgWork {
     list: List
@@ -47,12 +51,27 @@ pub struct SvgWork {
     bounds: Option<nt.svg.Bounds>
     /// The view box of the next root, if it has none itself. It fills the whole of its box.
     stand_in: Option<nt.svg.ViewBox>
+    /// While measuring, the box of every element that isn't a copy.
+    boxes: Vec<SvgBox>
+    keeps_boxes: bool
+}
+
+/// The box that scripts see around an element, or a text node, inside an `svg`.
+@derive(Copy)
+pub struct SvgBox {
+    pub node: nt.base.NodeId
+    /// What `getBBox` says: fills only, without the element's own transform.
+    pub own: nt.svg.Bounds
+    /// From there to the border box of the outermost `svg`.
+    pub to_root: nt.svg.Affine
+    /// The fragment of that `svg`.
+    pub root: u32
 }
 
 pub fn SvgWork.new() -> SvgWork {
     SvgWork {
         list: List.new(), ids: std.Map.new(), has_ids: false, unseen: std.Map.new(), copies: [], next_copy: 0, in_copy: false, targets: [], left: MAX_SVG_ELEMENTS
-        around: [.None, .None], tiles: 0, measuring: false, stroked: false, bounds: .None, stand_in: .None
+        around: [.None, .None], tiles: 0, measuring: false, stroked: false, bounds: .None, stand_in: .None, boxes: [], keeps_boxes: false
     }
 }
 
@@ -82,6 +101,33 @@ priv fn draw_svgs(
     out
 }
 
+/// The boxes of everything inside the `svg` elements of a page.
+pub fn svg_boxes(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree) -> Vec<SvgBox> needs { nt.text.Shaper } {
+    let out: Vec<SvgBox> = []
+    let w = SvgWork.new()
+    w.measuring = true
+    w.keeps_boxes = true
+    // Drawing has reported what is missing.
+    let quiet = nt.base.Ledger.new()
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if f.kind != .Image || f.node.is_none() || f.pseudo != .None { continue }
+        let n = page.doc.node(f.node)
+        if n.name != nt.base.names.SVG || n.ns != .Svg { continue }
+        w.bounds = .None
+        draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
+        w.list.clear()
+        for b in std.mem.take(mut w.boxes) { out.push(SvgBox { root: i.to_u32(), ..b }) }
+    }
+    out
+}
+
+/// Notes the box of an element. Copies have none that a script could ask for.
+pub fn SvgWork.keep_box(mut w: SvgWork, node: nt.base.NodeId, own: Option<nt.svg.Bounds>, to_root: nt.svg.Affine) {
+    if w.in_copy || !w.keeps_boxes { return }
+    w.boxes.push(SvgBox { node, own: own ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }, to_root, root: 0 })
+}
+
 /// LayoutSVGRoot::BuildLocalToBorderBoxTransform. The border box moves to whole px and keeps its size.
 priv fn draw_root(
     page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, id: nt.base.StyleId
@@ -90,7 +136,7 @@ priv fn draw_root(
     let snapped = RectF.from_px(at.pixel_snapped())
     let width = at.w.to_f64()
     let height = at.h.to_f64()
-    if snapped.w <= 0.0 || snapped.h <= 0.0 { return }
+    if !w.measuring && (snapped.w <= 0.0 || snapped.h <= 0.0) { return }
     let g = styles.border_of(id)
     let s = styles.surround_of(id)
     let base = at.w
@@ -100,7 +146,7 @@ priv fn draw_root(
     for i in 0..4 { inset[i] = if edges.to_u32() >> i.to_u32() & 1 != 0 { inset[i] + (styles.resolve(pad[i], base) ?? zero).to_f64() } else { 0.0 } }
     let inner_w = width - inset[1] - inset[3]
     let inner_h = height - inset[0] - inset[2]
-    if inner_w <= 0.0 || inner_h <= 0.0 { return }
+    if !w.measuring && (inner_w <= 0.0 || inner_h <= 0.0) { return }
     let to_box = nt.svg.Affine.moving(inset[3], inset[0])
     let clips = styles.box_of(id).overflow_x != .Visible || styles.box_of(id).overflow_y != .Visible
     if clips {
@@ -127,11 +173,12 @@ priv fn draw_view(
     let inside = space
     let fit = nt.svg.IDENTITY
     if nt.svg.parse_view_box(page.doc.attr(node, nt.base.names.VIEW_BOX) ?? "") is .Some(b) {
-        // A view box without an area turns off drawing.
-        if b.w <= 0.0 || b.h <= 0.0 { return }
-        fit = nt.svg.parse_aspect_ratio(page.doc.attr(node, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").fit(b, space.w, space.h)
-        inside.w = b.w
-        inside.h = b.h
+        // A view box without an area turns off drawing, but the elements still have boxes.
+        if b.w > 0.0 && b.h > 0.0 {
+            fit = nt.svg.parse_aspect_ratio(page.doc.attr(node, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").fit(b, space.w, space.h)
+            inside.w = b.w
+            inside.h = b.h
+        } else if !w.measuring { return }
     } else if std.mem.replace(mut w.stand_in, Option<nt.svg.ViewBox>.None) is .Some(b) {
         fit = nt.svg.Affine.scaling((space.w / b.w).to_f64(), (space.h / b.h).to_f64())
         inside.w = b.w
@@ -139,7 +186,7 @@ priv fn draw_view(
     }
     inside.to_box = space.to_box.then(fit)
     let m = step.then(fit)
-    if !m.is_invertible() { return }
+    if !m.is_invertible() && !w.measuring { return }
     let moves = m != nt.svg.IDENTITY
     if moves {
         w.list.save()
@@ -217,11 +264,11 @@ priv fn draw_element(
     }
     let space = SvgSpace { depth: outer.depth + 1, ..outer }
     let shape = nt.svg.Path.new()
-    if kind == .Shape && !shape_of(page, styles, node, tag, id, space, mut shape) { return }
+    if kind == .Shape && !shape_of(page, styles, node, tag, id, space, mut shape) && !w.measuring { return }
     let saved = false
     let moved = nt.svg.IDENTITY
     if own_transform(styles, id, space, shape, mut ledger, node) is .Some(m) {
-        if !m.is_invertible() { return }
+        if !m.is_invertible() && !w.measuring { return }
         moved = m
         w.list.save()
         w.list.transform(matrix_from(m))
@@ -240,8 +287,10 @@ priv fn draw_element(
             let b = shape.bounds()
             if b is .Some(x) && w.stroked { b = .Some(with_stroke(styles, id, space, x)) }
             w.bounds = b
+            if b.is_none() && kind == .Shape { w.keep_box(node, empty_box(styles, id, tag, space), space.to_box) } else { w.keep_box(node, b, space.to_box) }
         } else { draw_inside(page, mut styles, mut w, mut ledger, node, kind, id, space) }
         let own = std.mem.replace(mut w.bounds, before)
+        if kind != .Shape && kind != .Text { w.keep_box(node, own, space.to_box) }
         if own is .Some(b) { w.reach(b, moved) }
         if saved { w.list.restore() }
         return
@@ -328,6 +377,19 @@ priv fn draw_element(
     if mask is .By(m) { draw_mask(page, mut styles, mut w, mut ledger, m, space, shape.bounds()) }
     if layered { w.list.restore() }
     if saved { w.list.restore() }
+}
+
+/// Where a shape without an area is. Containers don't count it.
+priv fn empty_box(styles: nt.style.Styles, id: nt.base.StyleId, tag: nt.base.Atom, space: SvgSpace) -> Option<nt.svg.Bounds> {
+    if tag == nt.base.names.RECT {
+        let x = geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0
+        let y = geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0
+        return .Some(nt.svg.Bounds { x0: x, y0: y, x1: x + maxf(extent(styles, id, true, space.w), 0.0), y1: y + maxf(extent(styles, id, false, space.h), 0.0) })
+    }
+    if tag != nt.base.names.CIRCLE && tag != nt.base.names.ELLIPSE { return .None }
+    let e = ellipse_of(styles, id, tag, space)
+    let (rx, ry) = (maxf(e.rx, 0.0), maxf(e.ry, 0.0))
+    .Some(nt.svg.Bounds { x0: e.cx - rx, y0: e.cy - ry, x1: e.cx + rx, y1: e.cy + ry })
 }
 
 /// Draws the elements in a container.
@@ -425,21 +487,9 @@ priv fn shape_of(
         return true
     }
     if tag == nt.base.names.CIRCLE || tag == nt.base.names.ELLIPSE {
-        let cx = geometry(styles, id, nt.css.prop.CX, space.w) ?? 0.0
-        let cy = geometry(styles, id, nt.css.prop.CY, space.h) ?? 0.0
-        let rx = 0.0f32
-        let ry = 0.0f32
-        if tag == nt.base.names.CIRCLE {
-            rx = geometry(styles, id, nt.css.prop.R, space.diagonal()) ?? 0.0
-            ry = rx
-        } else {
-            let a = geometry(styles, id, nt.css.prop.RX, space.w)
-            let b = geometry(styles, id, nt.css.prop.RY, space.h)
-            rx = a ?? (b ?? 0.0)
-            ry = b ?? (a ?? 0.0)
-        }
-        if !(rx > 0.0 && ry > 0.0) { return false }
-        out.oval(cx - rx, cy - ry, rx * 2.0, ry * 2.0)
+        let e = ellipse_of(styles, id, tag, space)
+        if !(e.rx > 0.0 && e.ry > 0.0) { return false }
+        out.oval(e.cx - e.rx, e.cy - e.ry, e.rx * 2.0, e.ry * 2.0)
         return true
     }
     if tag == nt.base.names.LINE {
@@ -451,6 +501,25 @@ priv fn shape_of(
     }
     out.points(page.doc.attr(node, nt.base.names.POINTS) ?? "", tag == nt.base.names.POLYGON)
     out.verbs.len() > 1 || out.verbs.len() == 1 && has_markers(styles, id)
+}
+
+priv struct Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 }
+
+priv fn ellipse_of(styles: nt.style.Styles, id: nt.base.StyleId, tag: nt.base.Atom, space: SvgSpace) -> Ellipse {
+    let cx = geometry(styles, id, nt.css.prop.CX, space.w) ?? 0.0
+    let cy = geometry(styles, id, nt.css.prop.CY, space.h) ?? 0.0
+    let rx = 0.0f32
+    let ry = 0.0f32
+    if tag == nt.base.names.CIRCLE {
+        rx = geometry(styles, id, nt.css.prop.R, space.diagonal()) ?? 0.0
+        ry = rx
+    } else {
+        let a = geometry(styles, id, nt.css.prop.RX, space.w)
+        let b = geometry(styles, id, nt.css.prop.RY, space.h)
+        rx = a ?? (b ?? 0.0)
+        ry = b ?? (a ?? 0.0)
+    }
+    Ellipse { cx, cy, rx, ry }
 }
 
 priv fn inherited_kw(styles: nt.style.Styles, id: nt.base.StyleId, property: u16) -> u16 {
@@ -628,7 +697,7 @@ priv fn draw_inner(
     let inside = space
     inside.w = width ?? space.w
     inside.h = height ?? space.h
-    if !(inside.w > 0.0 && inside.h > 0.0) { return }
+    if !(inside.w > 0.0 && inside.h > 0.0) && !w.measuring { return }
     let x = geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0
     let y = geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0
     let step = nt.svg.Affine.moving(x.to_f64(), y.to_f64())
