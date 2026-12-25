@@ -1,0 +1,809 @@
+/// Mouse, wheel and keyboard input: which events it fires, in which order, and what the browser does
+/// itself afterwards. Follows Blink's core/input (mouse_event_manager.cc, pointer_event_manager.cc,
+/// keyboard_event_manager.cc) and core/html/forms. The sequences in the tests were recorded in
+/// Chromium.
+///
+/// Every event can run JavaScript that changes anything, so nothing here holds the page across one,
+/// and nodes are looked up again after each.
+namespace nt.script
+
+@derive(Copy, Eq, Show)
+pub enum MouseKind { Move, Down, Up }
+
+/// Modifier bits, as in the DevTools protocol.
+pub const ALT: u32 = 1
+pub const CTRL: u32 = 2
+pub const META: u32 = 4
+pub const SHIFT: u32 = 8
+
+/// One mouse input. `x` and `y` are CSS px in the viewport.
+@derive(Copy, Eq, Show)
+pub struct Mouse {
+    pub kind: MouseKind
+    pub x: f64
+    pub y: f64
+    /// As in `MouseEvent.button`: 0 left, 1 middle, 2 right, 3 back, 4 forward. Ignored for `Move`.
+    pub button: i32 = 0
+    /// 1 for a click, 2 for the second of a double click. 0 makes no click.
+    pub clicks: u32 = 1
+    pub modifiers: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Wheel { pub x: f64, pub y: f64, pub dx: f64, pub dy: f64, pub modifiers: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    /// The key and the character in `text`, if any.
+    Down
+    /// The key without its character.
+    RawDown
+    Up
+    /// Only the character.
+    Char
+}
+
+/// One key input, with the fields of the DevTools protocol's `Input.dispatchKeyEvent`.
+@derive(Eq, Show)
+pub struct Key {
+    pub kind: KeyKind
+    pub key: str
+    pub code: str
+    pub key_code: u32
+    pub location: u32
+    pub text: str
+    pub modifiers: u32
+    pub repeats: bool
+}
+
+const DETAIL: u32 = field_key(UI_EVENT, "detail")
+const VIEW: u32 = field_key(UI_EVENT, "view")
+const CLIENT_X: u32 = field_key(MOUSE_EVENT, "clientX")
+const CLIENT_Y: u32 = field_key(MOUSE_EVENT, "clientY")
+const SCREEN_X: u32 = field_key(MOUSE_EVENT, "screenX")
+const SCREEN_Y: u32 = field_key(MOUSE_EVENT, "screenY")
+const MOVEMENT_X: u32 = field_key(MOUSE_EVENT, "movementX")
+const MOVEMENT_Y: u32 = field_key(MOUSE_EVENT, "movementY")
+const BUTTON: u32 = field_key(MOUSE_EVENT, "button")
+const BUTTONS: u32 = field_key(MOUSE_EVENT, "buttons")
+const MOUSE_RELATED: u32 = field_key(MOUSE_EVENT, "relatedTarget")
+const MOUSE_ALT: u32 = field_key(MOUSE_EVENT, "altKey")
+const MOUSE_CTRL: u32 = field_key(MOUSE_EVENT, "ctrlKey")
+const MOUSE_META: u32 = field_key(MOUSE_EVENT, "metaKey")
+const MOUSE_SHIFT: u32 = field_key(MOUSE_EVENT, "shiftKey")
+const POINTER_ID: u32 = field_key(POINTER_EVENT, "pointerId")
+const POINTER_TYPE: u32 = field_key(POINTER_EVENT, "pointerType")
+const PRESSURE: u32 = field_key(POINTER_EVENT, "pressure")
+const IS_PRIMARY: u32 = field_key(POINTER_EVENT, "isPrimary")
+const DELTA_X: u32 = field_key(WHEEL_EVENT, "deltaX")
+const DELTA_Y: u32 = field_key(WHEEL_EVENT, "deltaY")
+const KEY_ALT: u32 = field_key(KEYBOARD_EVENT, "altKey")
+const KEY_CTRL: u32 = field_key(KEYBOARD_EVENT, "ctrlKey")
+const KEY_META: u32 = field_key(KEYBOARD_EVENT, "metaKey")
+const KEY_SHIFT: u32 = field_key(KEYBOARD_EVENT, "shiftKey")
+const KEY_KEY: u32 = field_key(KEYBOARD_EVENT, "key")
+const KEY_CODE_NAME: u32 = field_key(KEYBOARD_EVENT, "code")
+const KEY_NUMBER: u32 = field_key(KEYBOARD_EVENT, "keyCode")
+const KEY_CHAR: u32 = field_key(KEYBOARD_EVENT, "charCode")
+const KEY_LOCATION: u32 = field_key(KEYBOARD_EVENT, "location")
+const KEY_REPEAT: u32 = field_key(KEYBOARD_EVENT, "repeat")
+const FOCUS_RELATED: u32 = field_key(FOCUS_EVENT, "relatedTarget")
+
+/// What all mouse events of one input have in common.
+@derive(Copy)
+priv struct At {
+    x: f64
+    y: f64
+    dx: f64
+    dy: f64
+    buttons: u32
+    modifiers: u32
+}
+
+@derive(Copy, Eq)
+priv enum Family {
+    Mouse
+    Pointer
+    /// `click` and its kin: a PointerEvent that is not of the primary pointer.
+    Click
+    /// The same without a pointer, from a key or `element.click()`.
+    Synthetic
+}
+
+priv const TRAVELS: Init = Init { bubbles: true, cancelable: true, composed: true }
+
+priv fn find_name(h: Host, name: view str) -> nt.base.Atom {
+    h.page.with({ mut p => p.names.intern(name) }) ?? nt.base.Atom.none()
+}
+
+/// Fires a mouse or pointer event and says whether a listener canceled it.
+priv fn fire_at(
+    h: Host, target: Target, name: view str, class: Family, at: At, button: i32, detail: u32, related: Target, init: Init
+) -> bool needs { Js } {
+    if target == .None { return false }
+    let atom = find_name(h, name)
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let interface = if class == .Mouse { MOUSE_EVENT } else { POINTER_EVENT }
+            let id = r.events.create(interface, atom, init, r.now_ms())
+            r.events.set_trusted(id, class != .Synthetic || at.buttons & SCRIPTED == 0)
+            // Mouse events have whole coordinates, pointer events exact ones.
+            let exact = class == .Pointer || class == .Click
+            let x = if exact { at.x.to_f32().to_f64() } else { at.x.floor() }
+            let y = if exact { at.y.to_f32().to_f64() } else { at.y.floor() }
+            for pair in [
+                (CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, x), (SCREEN_Y, y), (BUTTON, button.to_f64())
+                (BUTTONS, (at.buttons & ~SCRIPTED).to_f64()), (DETAIL, detail.to_f64()), (MOVEMENT_X, at.dx), (MOVEMENT_Y, at.dy)
+            ] {
+                if pair.1 != 0.0 { r.events.set_field(id, pair.0, .Number { number: pair.1 }) }
+            }
+            for pair in [(MOUSE_ALT, ALT), (MOUSE_CTRL, CTRL), (MOUSE_META, META), (MOUSE_SHIFT, SHIFT)] {
+                if at.modifiers & pair.1 != 0 { r.events.set_field(id, pair.0, .Bool { on: true }) }
+            }
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            if related != .None { r.events.set_field(id, MOUSE_RELATED, .Target { target: related }) }
+            if class == .Pointer || class == .Click {
+                r.events.set_field(id, POINTER_ID, .Number { number: 1.0 })
+                r.events.set_field(id, POINTER_TYPE, .Text { text: "mouse" })
+            }
+            if class == .Pointer {
+                if at.buttons != 0 { r.events.set_field(id, PRESSURE, .Number { number: 0.5 }) }
+                r.events.set_field(id, IS_PRIMARY, .Bool { on: true })
+            }
+            if class == .Synthetic { r.events.set_field(id, POINTER_ID, .Number { number: -1.0 }) }
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return false }
+    let canceled = dispatch(h, id, target)
+    let _ = h.realm({ mut r => r.events.done(id) })
+    canceled
+}
+
+/// Marks `At.buttons` of a click that a script made, which is not trusted.
+priv const SCRIPTED: u32 = 0x8000_0000
+
+priv fn as_target(r: nt.base.NodeRef) -> Target { if r.node.is_none() { .None } else { .Node { node: r } } }
+
+priv fn no_node() -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 } }
+
+/// The handle of a node, where none stays none.
+priv fn ref_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeRef {
+    if n.is_none() { no_node() } else { p.doc.handle(n) }
+}
+
+// Mouse
+
+pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
+    let bit = button_bit(m.button)
+    let found = h.page.with() { mut p =>
+        let dx = m.x.floor() - p.input.x.floor()
+        let dy = m.y.floor() - p.input.y.floor()
+        p.input.x = m.x
+        p.input.y = m.y
+        let target = p.element_at(m.x, m.y)
+        if m.kind == .Down {
+            p.input.buttons |= bit
+            p.input.by_keyboard = false
+        }
+        if m.kind == .Up { p.input.buttons &= ~bit }
+        let moved = m.kind == .Move
+        let at = At {
+            x: m.x, y: m.y, dx: if moved { dx } else { 0.0 }, dy: if moved { dy } else { 0.0 }, buttons: p.input.buttons
+            modifiers: m.modifiers
+        }
+        set_pressed(mut p, target, m.kind)
+        (ref_of(p, target), at)
+    }
+    let .Some(f) = found else { return }
+    let (target, at) = f
+    cross(h, target, at)
+    match m.kind {
+        .Move => {
+            let _ = fire_at(h, as_target(target), "pointermove", .Pointer, at, -1, 0, .None, TRAVELS)
+            if !is_silenced(h) { let _ = fire_at(h, as_target(target), "mousemove", .Mouse, at, 0, 0, .None, TRAVELS) }
+        }
+        .Down => press(h, target, m, at)
+        .Up => lift(h, target, m, at)
+    }
+}
+
+/// The bit of `MouseEvent.buttons`, whose order differs from that of `button`.
+priv fn button_bit(button: i32) -> u32 {
+    match button {
+        0 => 1
+        1 => 4
+        2 => 2
+        3 => 8
+        4 => 16
+        _ => 0
+    }
+}
+
+priv fn is_silenced(h: Host) -> bool { h.page.with({ mut p => p.input.silenced }) ?? true }
+
+/// `:hover` follows the pointer, and `:active` stays where the button went down.
+priv fn set_pressed(mut p: nt.page.Page, target: nt.base.NodeId, kind: MouseKind) {
+    let active = match kind {
+        .Move => p.states.active
+        .Down => target
+        .Up => if p.input.buttons == 0 { nt.base.NodeId.none() } else { p.states.active }
+    }
+    if p.states.hover == target && p.states.active == active { return }
+    p.set_states({ mut s =>
+        s.hover = target
+        s.active = active
+    })
+}
+
+/// Tells the elements that the pointer left and entered, first with pointer events, then with mouse
+/// events. Blink's BoundaryEventDispatcher.
+priv fn cross(h: Host, to: nt.base.NodeRef, place: At) needs { Js } {
+    let at = At { dx: 0.0, dy: 0.0, ..place }
+    let paths = h.page.with() { mut p =>
+        let from = p.connected(p.input.over) ?? nt.base.NodeId.none()
+        if from == to.node { return Option.None }
+        p.input.over = to
+        let shared = if from.is_none() || to.node.is_none() { nt.base.NodeId.none() } else { p.common_ancestor(from, to.node) }
+        Option.Some((ref_of(p, from), path_below(p, from, shared), path_below(p, to.node, shared)))
+    }
+    let .Some(.Some(found)) = move paths else { return }
+    let (from, left, entered) = move found
+    for class in [Family.Pointer, Family.Mouse] {
+        let pointer = class == .Pointer
+        let button = if pointer { -1 } else { 0 }
+        let quiet = Init { bubbles: false, cancelable: false, composed: false }
+        if !from.node.is_none() {
+            let _ = fire_at(h, as_target(from), if pointer { "pointerout" } else { "mouseout" }, class, at, button, 0, as_target(to), TRAVELS)
+            for n in left {
+                let _ = fire_at(h, as_target(n), if pointer { "pointerleave" } else { "mouseleave" }, class, at, button, 0, as_target(to), quiet)
+            }
+        }
+        if !to.node.is_none() {
+            let _ = fire_at(h, as_target(to), if pointer { "pointerover" } else { "mouseover" }, class, at, button, 0, as_target(from), TRAVELS)
+            for i in 0..entered.len() {
+                let n = entered[entered.len() - 1 - i]
+                let _ = fire_at(h, as_target(n), if pointer { "pointerenter" } else { "mouseenter" }, class, at, button, 0, as_target(from), quiet)
+            }
+        }
+    }
+}
+
+/// `n` and what is around it, short of `top`. With no `top` it ends with the document.
+priv fn path_below(p: nt.page.Page, n: nt.base.NodeId, top: nt.base.NodeId) -> Vec<nt.base.NodeRef> {
+    let out: Vec<nt.base.NodeRef> = []
+    let at = n
+    while !at.is_none() && at != top {
+        if p.doc.kind(at) != .ShadowRoot { out.push(p.doc.handle(at)) }
+        at = p.doc.parent_or_host(at)
+    }
+    out
+}
+
+priv fn press(h: Host, target: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
+    let first = at.buttons == button_bit(m.button)
+    // A second button while one is down is a move of the pointer that is already active.
+    let canceled = fire_at(h, as_target(target), if first { "pointerdown" } else { "pointermove" }, .Pointer, at, m.button, 0, .None, TRAVELS)
+    let blocked = h.page.with() { mut p =>
+        p.input.pressed = target
+        p.input.pressed_button = m.button
+        if first { p.input.silenced = canceled }
+        let gone = p.connected(target).is_none()
+        let disabled = !gone && p.is_in_disabled(target.node)
+        (p.input.silenced, disabled)
+    }
+    let (silenced, disabled) = blocked ?? (true, true)
+    if silenced { return }
+    let handled = !disabled && fire_at(h, as_target(target), "mousedown", .Mouse, at, m.button, m.clicks, .None, TRAVELS)
+    if !handled { focus_by_mouse(h, target) }
+    if m.button == 2 && !disabled { let _ = fire_at(h, as_target(target), "contextmenu", .Click, at, 2, 0, .None, TRAVELS) }
+}
+
+/// A press moves focus to the nearest element that takes it, and away from the old one if there is
+/// none. MouseEventManager::HandleMouseFocus.
+priv fn focus_by_mouse(h: Host, target: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let next = h.page.with() { mut p =>
+        let .Some(n) = p.connected(target) else { return Option.None }
+        p.bring_to(.Paint)
+        p.input.start = target
+        // A label passes the click on, and its control takes focus then.
+        Option.Some(ref_of(p, p.focusable_around(n)))
+    }
+    if next is .Some(.Some(n)) { move_focus(h, n, .Mouse) }
+}
+
+priv fn lift(h: Host, target: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
+    let last = at.buttons == 0
+    let _ = fire_at(h, as_target(target), if last { "pointerup" } else { "pointermove" }, .Pointer, at, m.button, 0, .None, TRAVELS)
+    let state = h.page.with() { mut p =>
+        let silenced = p.input.silenced
+        if last { p.input.silenced = false }
+        // Another button in between took the click.
+        let clicks = if p.input.pressed_button == m.button { m.clicks } else { 0 }
+        let a = p.connected(p.input.pressed) ?? nt.base.NodeId.none()
+        p.input.pressed_button = -1
+        let disabled = !p.connected(target).is_none() && p.is_in_disabled(target.node)
+        (silenced, clicks, ref_of(p, a), disabled)
+    }
+    let .Some(s) = state else { return }
+    let (silenced, clicks, pressed, disabled) = s
+    if !silenced && !disabled { let _ = fire_at(h, as_target(target), "mouseup", .Mouse, at, m.button, clicks, .None, TRAVELS) }
+    if clicks == 0 || pressed.node.is_none() { return }
+    let place = h.page.with() { mut p =>
+        let .Some(a) = p.connected(pressed) else { return no_node() }
+        let .Some(b) = p.connected(target) else { return no_node() }
+        let n = p.common_ancestor(a, b)
+        if n.is_none() || p.is_in_disabled(n) { no_node() } else { p.doc.handle(n) }
+    }
+    let .Some(hit) = place else { return }
+    if hit.node.is_none() { return }
+    if m.button != 0 {
+        let _ = fire_at(h, as_target(hit), "auxclick", .Click, at, m.button, clicks, .None, TRAVELS)
+        return
+    }
+    click_on(h, hit, .Click, at, clicks)
+    if clicks == 2 && h.page.with({ mut p => p.connected(hit).is_some() }) == .Some(true) {
+        let _ = fire_at(h, as_target(hit), "dblclick", .Mouse, at, 0, 2, .None, TRAVELS)
+    }
+}
+
+pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
+    let found = h.page.with() { mut p =>
+        let n = p.element_at(w.x, w.y)
+        (ref_of(p, n), p.input.buttons)
+    }
+    let .Some(f) = found else { return }
+    let (target, buttons) = f
+    let atom = nt.base.names.WHEEL
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) || target.node.is_none() { Option.None } else {
+            let id = r.events.create(WHEEL_EVENT, atom, TRAVELS, r.now_ms())
+            r.events.set_trusted(id, true)
+            for pair in [
+                (CLIENT_X, w.x.floor()), (CLIENT_Y, w.y.floor()), (SCREEN_X, w.x.floor()), (SCREEN_Y, w.y.floor())
+                (BUTTONS, buttons.to_f64()), (DELTA_X, w.dx), (DELTA_Y, w.dy)
+            ] { r.events.set_field(id, pair.0, .Number { number: pair.1 }) }
+            for pair in [(MOUSE_ALT, ALT), (MOUSE_CTRL, CTRL), (MOUSE_META, META), (MOUSE_SHIFT, SHIFT)] {
+                if w.modifiers & pair.1 != 0 { r.events.set_field(id, pair.0, .Bool { on: true }) }
+            }
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            Option.Some(id)
+        }
+    }
+    if made is .Some(.Some(id)) {
+        let canceled = dispatch(h, id, as_target(target))
+        let _ = h.realm({ mut r => r.events.done(id) })
+        if canceled { return }
+    }
+    note(h, "input.scroll", target)
+}
+
+/// Something the browser would do here and we can't yet.
+priv fn note(h: Host, what: view str, node: nt.base.NodeRef) {
+    let _ = h.page.with({ mut p => p.ledger.note(.Script, .Behavior, what, node.node) })
+}
+
+// Clicks
+
+/// `element.click()`.
+pub fn click_from_script(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let ok = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return false }
+        !p.is_disabled(n)
+    }
+    if ok == .Some(true) { click_on(h, node, .Synthetic, At { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, buttons: SCRIPTED, modifiers: 0 }, 0) }
+}
+
+/// A click that a key makes.
+priv fn click_by_key(h: Host, node: nt.base.NodeRef, modifiers: u32) needs { Js, nt.text.Shaper } {
+    click_on(h, node, .Synthetic, At { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, buttons: 0, modifiers }, 0)
+}
+
+/// Fires `click` and then does what the element does when clicked. A checkbox changes before the
+/// event, so that listeners see the new state, and changes back if one cancels.
+priv fn click_on(h: Host, node: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
+    let before = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return Option.None }
+        let actor = actor_of(p, n)
+        let kind = if p.is_html(actor, nt.base.names.INPUT) { p.input_type(actor) } else { "" }
+        let was = nt.base.NodeId.none()
+        let on = false
+        if kind == "checkbox" {
+            on = p.is_checked(actor)
+            p.set_checked(actor, !on)
+        }
+        if kind == "radio" {
+            was = p.checked_radio(actor)
+            on = p.is_checked(actor)
+            if !on { p.set_checked(actor, true) }
+        }
+        Option.Some((ref_of(p, actor), kind == "checkbox" || kind == "radio" && !on, on, ref_of(p, was)))
+    }
+    let .Some(.Some(b)) = before else { return }
+    let (actor, changed, on, was) = b
+    let canceled = fire_at(h, as_target(node), "click", class, at, 0, detail, .None, TRAVELS)
+    if canceled {
+        if changed {
+            let _ = h.page.with() { mut p =>
+                if p.doc.resolve(was) is .Some(old) { p.set_checked(old, true) }
+                else if p.doc.resolve(actor) is .Some(n) { p.set_checked(n, on) }
+            }
+        }
+        return
+    }
+    if actor.node.is_none() { return }
+    if changed {
+        if h.page.with({ mut p => p.connected(actor).is_some() }) == .Some(true) { fire_change(h, actor, true) }
+        return
+    }
+    act(h, node, actor, class, at, detail)
+}
+
+priv fn fire_change(h: Host, node: nt.base.NodeRef, input_too: bool) needs { Js } {
+    if input_too { let _ = fire(h, as_target(node), EVENT, nt.base.names.INPUT, Init { bubbles: true, composed: true }) }
+    let _ = fire(h, as_target(node), EVENT, find_name(h, "change"), Init { bubbles: true })
+}
+
+/// The nearest element, from the click outward, that does something when clicked, or none.
+priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !at.is_none() {
+        let node = p.doc.node(at)
+        if node.kind == .Element {
+            if (node.name == nt.base.names.A || node.name == nt.base.names.AREA) && p.doc.attr(at, nt.base.names.HREF).is_some() { return at }
+            for name in [nt.base.names.BUTTON, nt.base.names.INPUT, nt.base.names.LABEL, nt.base.names.SELECT, nt.base.names.TEXTAREA] {
+                if p.is_html(at, name) { return at }
+            }
+            if p.is_main_summary(at) { return at }
+        }
+        at = p.doc.parent_or_host(at)
+    }
+    at
+}
+
+@derive(Copy)
+priv enum Effect { None, Control { node: nt.base.NodeRef }, Follow, Submit { form: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle }
+
+/// The element's own answer to a click that nobody canceled.
+priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
+    let effect = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(actor) else { return Effect.None }
+        let name = p.doc.node(n).name
+        if name == nt.base.names.A || name == nt.base.names.AREA { return Effect.Follow }
+        if name == nt.base.names.LABEL {
+            let c = p.labeled_control(n)
+            // A click inside the control has reached it already.
+            let inside = !c.is_none() && (p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, c))
+            return if c.is_none() || inside || p.is_disabled(c) { Effect.None } else { Effect.Control { node: p.doc.handle(c) } }
+        }
+        if p.is_main_summary(n) {
+            let details = p.doc.node(n).parent
+            if p.doc.attr(details, nt.base.names.OPEN).is_some() { p.doc.remove_attr(details, nt.base.names.OPEN) }
+            else { p.doc.set_attr(mut p.names, details, nt.base.names.OPEN, "") }
+            return Effect.Toggle
+        }
+        if p.is_disabled(n) { return Effect.None }
+        let form = p.form_of(n)
+        if form.is_none() { return Effect.None }
+        if p.is_submit_button(n) { return Effect.Submit { form: p.doc.handle(form) } }
+        let reset = p.doc.attr(n, nt.base.names.TYPE) is .Some(t) && t.eq_ignore_ascii_case("reset")
+        if reset { Effect.Reset { form: p.doc.handle(form) } } else { Effect.None }
+    }
+    match effect ?? .None {
+        .None => {}
+        .Control { node } => {
+            let can = h.page.with() { mut p =>
+                p.bring_to(.Paint)
+                p.connected(node) is .Some(n) && p.is_focusable(n)
+            }
+            if can == .Some(true) { move_focus(h, node, .Mouse) }
+            click_on(h, node, class, at, detail)
+        }
+        .Follow => note(h, "input.follow-link", actor)
+        .Submit { form } => submit(h, form, actor)
+        .Reset { form } => {
+            if !fire(h, as_target(form), EVENT, find_name(h, "reset"), Init { bubbles: true, cancelable: true }) { note(h, "input.form-reset", form) }
+        }
+        .Toggle => settle_page(h)
+    }
+}
+
+/// Asks the page with a `submit` event. Sending the form is for navigation to do.
+priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs { Js } {
+    let name = find_name(h, "submit")
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(name) { Option.None } else {
+            let id = r.events.create(SUBMIT_EVENT, name, Init { bubbles: true, cancelable: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            if !submitter.node.is_none() { r.events.set_field(id, field_key(SUBMIT_EVENT, "submitter"), .Target { target: as_target(submitter) }) }
+            Option.Some(id)
+        }
+    }
+    let canceled = false
+    if made is .Some(.Some(id)) {
+        canceled = dispatch(h, id, as_target(form))
+        let _ = h.realm({ mut r => r.events.done(id) })
+    }
+    if !canceled { note(h, "input.form-submit", form) }
+}
+
+// Focus
+
+@derive(Copy, Eq)
+pub enum FocusBy { Mouse, Keyboard, Script }
+
+/// Gives focus to a node, or takes it from the page when `to` is none, with the events of both. The
+/// caller has checked that `to` can take it.
+pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js } {
+    let old = h.page.with() { mut p =>
+        let n = p.states.focus
+        if n == to.node { return Option.None }
+        let shown = p.states.focus_visible
+        if !n.is_none() { p.set_states({ mut s => s.focus = nt.base.NodeId.none() }) }
+        p.input.space = no_node()
+        Option.Some((ref_of(p, n), n.is_none() || shown))
+    }
+    let .Some(.Some(o)) = old else { return }
+    let (from, showed) = o
+    if !from.node.is_none() {
+        fire_focus(h, from, to, "blur", false)
+        fire_focus(h, from, to, "focusout", true)
+    }
+    if to.node.is_none() { return }
+    let done = h.page.with() { mut p =>
+        // A listener may have moved focus elsewhere or removed the element.
+        let .Some(n) = p.connected(to) else { return false }
+        if !p.states.focus.is_none() { return false }
+        // Document::ShouldShowFocusRing and Element::focusVisible.
+        let show = p.is_text_field(n) || by == .Keyboard || p.input.by_keyboard || by == .Script && showed
+        p.set_states({ mut s =>
+            s.focus = n
+            s.focus_visible = show
+        })
+        p.input.start = to
+        true
+    }
+    if done != .Some(true) { return }
+    fire_focus(h, to, from, "focus", false)
+    if h.page.with({ mut p => p.states.focus == to.node }) == .Some(true) { fire_focus(h, to, from, "focusin", true) }
+}
+
+priv fn fire_focus(h: Host, target: nt.base.NodeRef, other: nt.base.NodeRef, name: view str, bubbles: bool) needs { Js } {
+    let atom = find_name(h, name)
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let id = r.events.create(FOCUS_EVENT, atom, Init { bubbles, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            if !other.node.is_none() { r.events.set_field(id, FOCUS_RELATED, .Target { target: as_target(other) }) }
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return }
+    let _ = dispatch(h, id, as_target(target))
+    let _ = h.realm({ mut r => r.events.done(id) })
+}
+
+/// `element.focus()`. Does nothing for an element that can't take focus.
+pub fn focus_from_script(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let can = h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        p.connected(node) is .Some(n) && p.is_focusable(n)
+    }
+    if can == .Some(true) { move_focus(h, node, .Script) }
+}
+
+/// `element.blur()`.
+pub fn blur_from_script(h: Host, node: nt.base.NodeRef) needs { Js } {
+    let has = h.page.with({ mut p => !node.node.is_none() && p.doc.resolve(node) == .Some(p.states.focus) })
+    if has == .Some(true) { move_focus(h, no_node(), .Script) }
+}
+
+// Keys
+
+/// Where key events go: the focused element, or the body, or the root element.
+priv fn key_target(p: nt.page.Page) -> nt.base.NodeRef {
+    if !p.states.focus.is_none() { return p.doc.handle(p.states.focus) }
+    ref_of(p, body_of(p.doc) ?? p.root_element())
+}
+
+pub fn key(h: Host, k: Key) needs { Js, nt.text.Shaper } {
+    match k.kind {
+        .Down | .RawDown => {
+            key_down(h, k)
+            if k.kind == .Down && !k.text.is_empty() { character(h, k) }
+        }
+        .Char => character(h, k)
+        .Up => key_up(h, k)
+    }
+}
+
+/// Answers whether a listener canceled the event, and where it went.
+priv fn fire_key(h: Host, name: nt.base.Atom, k: Key, char_code: u32) -> (bool, nt.base.NodeRef) needs { Js } {
+    let target = h.page.with({ mut p => key_target(p) }) ?? no_node()
+    if target.node.is_none() { return (true, target) }
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(name) { Option.None } else {
+            let id = r.events.create(KEYBOARD_EVENT, name, TRAVELS, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            r.events.set_field(id, KEY_KEY, .Text { text: k.key.clone() })
+            r.events.set_field(id, KEY_CODE_NAME, .Text { text: k.code.clone() })
+            let code = if char_code != 0 { char_code } else { k.key_code }
+            for pair in [(KEY_NUMBER, code), (KEY_CHAR, char_code), (KEY_LOCATION, k.location)] {
+                if pair.1 != 0 { r.events.set_field(id, pair.0, .Number { number: pair.1.to_f64() }) }
+            }
+            for pair in [(KEY_ALT, ALT), (KEY_CTRL, CTRL), (KEY_META, META), (KEY_SHIFT, SHIFT)] {
+                if k.modifiers & pair.1 != 0 { r.events.set_field(id, pair.0, .Bool { on: true }) }
+            }
+            if k.repeats { r.events.set_field(id, KEY_REPEAT, .Bool { on: true }) }
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return (false, target) }
+    let canceled = dispatch(h, id, as_target(target))
+    let _ = h.realm({ mut r => r.events.done(id) })
+    (canceled, target)
+}
+
+priv fn key_down(h: Host, k: Key) needs { Js, nt.text.Shaper } {
+    let _ = h.page.with() { mut p =>
+        p.input.no_character = false
+        // Shift and the like alone don't make the focus show.
+        if k.modifiers & (ALT | CTRL | META) == 0 && k.key != "Shift" { p.input.by_keyboard = true }
+    }
+    let (canceled, target) = fire_key(h, nt.base.names.KEYDOWN, k, 0)
+    let handled = canceled || key_default(h, k, target)
+    if handled { let _ = h.page.with({ mut p => p.input.no_character = true }) }
+}
+
+@derive(Copy)
+priv enum KeyEffect { None, Click, Space, Step { to: nt.base.NodeRef } }
+
+/// What the browser does on `keydown`. Answers whether that uses up the key's character.
+priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
+    let commands = k.modifiers & (ALT | CTRL | META) != 0
+    if k.key == "Tab" && !commands {
+        let next = h.page.with() { mut p =>
+            let n = p.tab_stop(k.modifiers & SHIFT != 0)
+            // Past the end focus leaves the page, and comes back in at either end.
+            if n.is_none() { p.input.start = no_node() }
+            ref_of(p, n)
+        }
+        move_focus(h, next ?? no_node(), .Keyboard)
+        return true
+    }
+    let effect = h.page.with() { mut p =>
+        let .Some(n) = p.connected(target) else { return KeyEffect.None }
+        let kind = if p.is_html(n, nt.base.names.INPUT) { p.input_type(n) } else { "" }
+        if k.key == "Enter" && p.doc.node(n).name == nt.base.names.A && p.doc.attr(n, nt.base.names.HREF).is_some() { return KeyEffect.Click }
+        if k.key == " " && (is_button(p, n) || kind == "checkbox" || kind == "radio" || p.is_main_summary(n)) { return KeyEffect.Space }
+        if kind == "radio" && !commands {
+            let forward = k.key == "ArrowRight" || k.key == "ArrowDown"
+            if forward || k.key == "ArrowLeft" || k.key == "ArrowUp" { return KeyEffect.Step { to: ref_of(p, radio_beside(mut p, n, forward)) } }
+        }
+        KeyEffect.None
+    }
+    match effect ?? .None {
+        .None => false
+        .Click => {
+            click_by_key(h, target, k.modifiers)
+            true
+        }
+        .Space => {
+            // Pressing it looks like holding the mouse button down. The click comes on release.
+            let _ = h.page.with() { mut p =>
+                p.input.space = target
+                p.set_states({ mut s => s.active = target.node })
+            }
+            false
+        }
+        .Step { to } => {
+            if !to.node.is_none() {
+                move_focus(h, to, .Keyboard)
+                click_by_key(h, to, k.modifiers)
+            }
+            true
+        }
+    }
+}
+
+priv fn is_button(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if p.is_html(n, nt.base.names.BUTTON) { return true }
+    if !p.is_html(n, nt.base.names.INPUT) { return false }
+    match p.input_type(n) {
+        "button" | "submit" | "reset" | "image" | "file" | "color" => true
+        _ => false
+    }
+}
+
+/// The next usable radio button of the group, around the end. RadioInputType::HandleKeydownEvent.
+priv fn radio_beside(mut p: nt.page.Page, n: nt.base.NodeId, forward: bool) -> nt.base.NodeId needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let group = p.radio_group(n)
+    let len = group.len()
+    let at = group.find_index({ x => x == n }) ?? 0
+    for step in 1..len {
+        let other = group[(if forward { at + step } else { at + len - step }) % len]
+        if p.is_focusable(other) { return other }
+    }
+    nt.base.NodeId.none()
+}
+
+/// `keypress` and what typing the character does.
+priv fn character(h: Host, k: Key) needs { Js, nt.text.Shaper } {
+    if k.text.is_empty() || h.page.with({ mut p => p.input.no_character }) != .Some(false) { return }
+    let code = first_char(k.text)
+    let (canceled, target) = fire_key(h, nt.base.names.KEYPRESS, k, code)
+    if canceled { return }
+    let enter = code == 13 || code == 10
+    let effect = h.page.with() { mut p =>
+        let .Some(n) = p.connected(target) else { return KeyEffect.None }
+        let clicks = enter && (is_button(p, n) || p.is_main_summary(n))
+        if clicks && !p.is_disabled(n) { KeyEffect.Click } else { KeyEffect.None }
+    }
+    if effect is .Some(.Click) {
+        click_by_key(h, target, k.modifiers)
+        return
+    }
+    if enter { press_enter(h, target, k.modifiers) } else { insert_text(h, k.text) }
+}
+
+priv fn first_char(s: str) -> u32 {
+    for c in s.chars() { return c }
+    0
+}
+
+/// Enter in a field submits its form through the default button, which gets a click. Without one, a
+/// form submits if it has no other text field. HTMLFormElement::SubmitImplicitly.
+priv fn press_enter(h: Host, target: nt.base.NodeRef, modifiers: u32) needs { Js, nt.text.Shaper } {
+    let about = h.page.with() { mut p =>
+        let .Some(n) = p.connected(target) else { return Option.None }
+        if !p.is_html(n, nt.base.names.INPUT) { return Option.None }
+        let form = p.form_of(n)
+        if form.is_none() { return Option.None }
+        let button = p.default_button(form)
+        let usable = button.is_none() || !p.is_disabled(button)
+        Option.Some((ref_of(p, form), ref_of(p, button), usable, blocking_fields(p, form)))
+    }
+    let .Some(.Some(a)) = about else { return }
+    let (form, button, usable, fields) = a
+    if !button.node.is_none() {
+        if usable { click_by_key(h, button, modifiers) }
+    } else if fields <= 1 { submit(h, form, no_node()) }
+}
+
+/// Fields that stop a form without a button from submitting on Enter when there are two of them.
+priv fn blocking_fields(p: nt.page.Page, form: nt.base.NodeId) -> u32 {
+    let count: u32 = 0
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.INPUT) && p.form_of(at) == form {
+            let t = p.input_type(at)
+            if p.is_text_field(at) || t == "date" || t == "month" || t == "week" || t == "time" || t == "datetime-local" { count += 1 }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    count
+}
+
+priv fn key_up(h: Host, k: Key) needs { Js, nt.text.Shaper } {
+    let (canceled, target) = fire_key(h, nt.base.names.KEYUP, k, 0)
+    if k.key != " " { return }
+    let held = h.page.with() { mut p =>
+        let was = p.input.space
+        p.input.space = no_node()
+        if was.node.is_none() { return false }
+        p.set_states({ mut s => s.active = nt.base.NodeId.none() })
+        was == target && p.connected(was).is_some()
+    }
+    if held == .Some(true) && !canceled { click_by_key(h, target, k.modifiers) }
+}
+
+/// Types text into the focused field, as an input method does: without key events.
+pub fn insert_text(h: Host, _text: view str) needs { Js } {
+    let target = h.page.with() { mut p =>
+        if p.states.focus.is_none() { no_node() } else { p.doc.handle(p.states.focus) }
+    } ?? no_node()
+    if !target.node.is_none() { note(h, "input.typing", target) }
+}
