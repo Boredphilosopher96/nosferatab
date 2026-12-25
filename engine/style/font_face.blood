@@ -1,0 +1,274 @@
+/// Reads `@font-face` rules, as Blink's `at_rule_descriptor_parser.cc` and `font_face.cc` do.
+namespace nt.style
+
+/// A component value: one token, or a function or block with what is in it.
+@derive(Copy)
+priv struct Part {
+    token: nt.css.Token
+    span: nt.css.Span
+    /// Between the parentheses of a function.
+    inner: nt.css.Span
+}
+
+/// The component values of a span, without white space.
+priv fn parts_of(text: view str, span: nt.css.Span) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let t = nt.css.Tokenizer.over(text, span)
+    while true {
+        let k = t.next()
+        if k.kind == .Eof { return out }
+        if k.kind == .Whitespace { continue }
+        let part = Part { token: k, span: nt.css.Span { start: k.start, end: k.end }, inner: nt.css.Span { start: k.end, end: k.end } }
+        let depth: u64 = if opens(k.kind) { 1 } else { 0 }
+        while depth > 0 {
+            let x = t.next()
+            if opens(x.kind) { depth += 1 }
+            if x.kind is .RParen | .RBracket | .RBrace | .Eof { depth -= 1 }
+            part.inner.end = x.start
+            part.span.end = x.end
+            if x.kind == .Eof { break }
+        }
+        out.push(part)
+    }
+    out
+}
+
+priv fn opens(k: nt.css.Tok) -> bool { k is .Function | .LParen | .LBracket | .LBrace }
+
+/// What an `@font-face` rule declares, or `None` for one without a family or a source. Relative
+/// addresses resolve against `base`, the address of the sheet.
+pub fn font_face(sheet: nt.css.Sheet, rule: u32, base: view str) -> Option<nt.text.FaceRule> {
+    let text: view str = sheet.text
+    let from = nt.net.Url.parse(base, .None)
+    let out = nt.text.FaceRule.new("", [])
+    let has_source = false
+    let r = sheet.rules[rule.to_u64()]
+    for i in r.decls.start.to_u64()..r.decls.end.to_u64() {
+        let d = sheet.decls[i]
+        // A value that is not valid leaves the one before it.
+        let value = parts_of(text, d.value)
+        match std.text.ascii_lower_str(nt.css.decl_name(text, d)) {
+            "font-family" => { if family_of(text, value) is .Some(name) { out.family = name.clone() } }
+            "src" => {
+                if sources_of(text, value, from) is .Some(list) {
+                    out.sources = move list
+                    has_source = true
+                }
+            }
+            "unicode-range" => { if ranges_of(text[d.value.start.to_u64()..d.value.end.to_u64()]) is .Some(list) { out.ranges = move list } }
+            "font-weight" => { if range_of(text, value, nt.css.prop.FONT_WEIGHT) is .Some(x) { out.weight = x } }
+            "font-stretch" | "font-width" => { if range_of(text, value, nt.css.prop.FONT_STRETCH) is .Some(x) { out.stretch = x } }
+            "font-style" => { if slope_of(text, value) is .Some(x) { out.slope = x } }
+            _ => {}
+        }
+    }
+    if out.family.is_empty() || !has_source { return .None }
+    .Some(out)
+}
+
+/// The descriptor's effect on a frame when the engine leaves it out, for the ledger.
+pub fn is_unread_descriptor(name: view str) -> bool {
+    match name.to_owned() {
+        "size-adjust" | "ascent-override" | "descent-override" | "line-gap-override" | "font-feature-settings"
+        | "font-variation-settings" | "font-variant" => true
+        _ => false
+    }
+}
+
+priv fn single(text: view str, span: nt.css.Span, prop: u16) -> Option<nt.css.Value> {
+    let out: Vec<nt.css.PropValue> = []
+    if !nt.css.parse_property(nt.css.PropId { raw: prop }, text, span, nt.css.ParseOptions { quirks: false }, mut out) || out.len() != 1 { return .None }
+    .Some(out[0].value.clone())
+}
+
+/// One family name. Generic families must be quoted here.
+priv fn family_of(text: view str, value: Vec<Part>) -> Option<str> {
+    if value.is_empty() { return .None }
+    let span = nt.css.Span { start: value[0].span.start, end: value[value.len() - 1].span.end }
+    match single(text, span, nt.css.prop.FONT_FAMILY) {
+        .Some(.Str(s)) => .Some(s.clone())
+        .Some(.Ident(s)) => .Some(s.clone())
+        .Some(.List { items, .. }) if items.len() == 1 => match items[0] {
+            .Str(s) => .Some(s.clone())
+            .Ident(s) => .Some(s.clone())
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `ConsumeFontFaceSrc`: an entry that is not valid or not supported is skipped, up to the next comma.
+priv fn sources_of(text: view str, value: Vec<Part>, base: Option<nt.net.Url>) -> Option<Vec<nt.text.FaceSource>> {
+    let out: Vec<nt.text.FaceSource> = []
+    let valid = false
+    let at: u64 = 0
+    while at <= value.len() {
+        let end = at
+        while end < value.len() && value[end].token.kind != .Comma { end += 1 }
+        if end > at {
+            let first = value[at]
+            if first.token.kind == .Function && nt.css.text_is(text, first.token, "local") {
+                if end == at + 1 && local_name(text, first.inner) is .Some(name) {
+                    valid = true
+                    out.push(.Local { name })
+                }
+            } else if url_text(text, first) is .Some(url) && is_supported(text, value[at + 1..end]) {
+                valid = true
+                // An address that can't be resolved fails like a file that isn't there.
+                if !url.is_empty() && nt.net.Url.parse(url, base) is .Some(full) { out.push(.Url { url: full.href() }) }
+            }
+        }
+        at = end + 1
+    }
+    if valid { .Some(out) } else { .None }
+}
+
+priv fn url_text(text: view str, p: Part) -> Option<str> {
+    if p.token.kind == .Url { return .Some(nt.css.text_of(text, p.token)) }
+    if p.token.kind != .Function || !nt.css.text_is(text, p.token, "url") { return .None }
+    let inner = parts_of(text, p.inner)
+    if inner.len() == 1 && inner[0].token.kind == .String { .Some(nt.css.text_of(text, inner[0].token)) } else { .None }
+}
+
+/// A full or PostScript name: a string, or words that count as one.
+priv fn local_name(text: view str, inner: nt.css.Span) -> Option<str> {
+    let list = parts_of(text, inner)
+    if list.is_empty() { return .None }
+    if list.len() == 1 && list[0].token.kind == .String { return .Some(nt.css.text_of(text, list[0].token)) }
+    let out = ""
+    for p in list {
+        if p.token.kind != .Ident { return .None }
+        if !out.is_empty() { out.push(" ") }
+        out.push(nt.css.text_of(text, p.token))
+    }
+    .Some(out)
+}
+
+/// What may follow a `url()`: a `format()` and then a `tech()` that Chromium supports.
+priv fn is_supported(text: view str, rest: [Part]) -> bool {
+    let at: u64 = 0
+    if at < rest.len() && is_function(text, rest[at], "format") {
+        let inner = parts_of(text, rest[at].inner)
+        if inner.len() != 1 { return false }
+        let name = std.text.ascii_lower_str(nt.css.text_of(text, inner[0].token))
+        let known = match name {
+            "collection" | "opentype" | "truetype" | "woff" | "woff2" => inner[0].token.kind is .Ident | .String
+            "woff-variations" | "truetype-variations" | "opentype-variations" | "woff2-variations" => inner[0].token.kind == .String
+            _ => false
+        }
+        if !known { return false }
+        at += 1
+    }
+    if at < rest.len() && is_function(text, rest[at], "tech") {
+        let inner = parts_of(text, rest[at].inner)
+        if inner.len() % 2 == 0 { return false }
+        for i in 0..inner.len() {
+            if i % 2 == 1 {
+                if inner[i].token.kind != .Comma { return false }
+                continue
+            }
+            let known = match std.text.ascii_lower_str(nt.css.text_of(text, inner[i].token)) {
+                "features-opentype" | "features-aat" | "variations" | "palettes" | "color-colrv0" | "color-colrv1" | "color-cbdt" | "color-sbix" => true
+                _ => false
+            }
+            if !known || inner[i].token.kind != .Ident { return false }
+        }
+        at += 1
+    }
+    at == rest.len()
+}
+
+priv fn is_function(text: view str, p: Part, name: view str) -> bool { p.token.kind == .Function && nt.css.text_is(text, p.token, name) }
+
+priv fn is_word(text: view str, p: Part, word: view str) -> bool { p.token.kind == .Ident && nt.css.text_is(text, p.token, word) }
+
+/// `font-weight` and `font-stretch`: `auto`, one value or two.
+priv fn range_of(text: view str, value: Vec<Part>, prop: u16) -> Option<nt.text.FaceRange> {
+    if value.is_empty() || value.len() > 2 { return .None }
+    let least: f32 = if prop == nt.css.prop.FONT_WEIGHT { 1.0 } else { 0.0 }
+    if value.len() == 1 && is_word(text, value[0], "auto") { return .Some(nt.text.FaceRange { from: least, to: 1000.0, auto: true }) }
+    let ends: [f32; 2] = [0.0; 2]
+    for i in 0..value.len() {
+        // The keywords have numbers only on their own.
+        if value.len() == 2 && value[i].token.kind == .Ident && prop == nt.css.prop.FONT_STRETCH { return .None }
+        let .Some(v) = single(text, value[i].span, prop) else { return .None }
+        ends[i] = match v {
+            .Num { value: n, .. } => n.to_f32()
+            .Kw(k) => if prop == nt.css.prop.FONT_STRETCH { stretch_percent(v) }
+                else if k.raw == nt.css.kw.BOLD { 700.0 } else if k.raw == nt.css.kw.NORMAL { 400.0 } else { return .None }
+            _ => { return .None }
+        }
+    }
+    if value.len() == 1 { ends[1] = ends[0] }
+    .Some(ordered(ends[0], ends[1]))
+}
+
+/// The ends of a range may come in either order.
+priv fn ordered(a: f32, b: f32) -> nt.text.FaceRange { if a <= b { nt.text.FaceRange { from: a, to: b } } else { nt.text.FaceRange { from: b, to: a } } }
+
+/// What `italic` and a plain `oblique` stand for, in degrees.
+priv const SLANT: f32 = 14.0
+
+priv fn slope_of(text: view str, value: Vec<Part>) -> Option<nt.text.FaceRange> {
+    if value.is_empty() { return .None }
+    if value.len() == 1 {
+        if is_word(text, value[0], "auto") { return .Some(nt.text.FaceRange { from: -90.0, to: 90.0, auto: true }) }
+        if is_word(text, value[0], "normal") { return .Some(ordered(0.0, 0.0)) }
+        if is_word(text, value[0], "italic") || is_word(text, value[0], "oblique") { return .Some(ordered(SLANT, SLANT)) }
+        return .None
+    }
+    if !is_word(text, value[0], "oblique") || value.len() > 3 { return .None }
+    let ends: [f32; 2] = [0.0; 2]
+    for i in 1..value.len() {
+        let one = "oblique ${text[value[i].span.start.to_u64()..value[i].span.end.to_u64()]}"
+        ends[i - 1] = match single(one, whole(one), nt.css.prop.FONT_STYLE) {
+            .Some(.List { items, .. }) if items.len() == 2 => if items[1] is .Num { value: n, unit } { (n * unit.scale()).to_f32() } else { return .None }
+            _ => { return .None }
+        }
+    }
+    if value.len() == 2 { ends[1] = ends[0] }
+    .Some(ordered(ends[0], ends[1]))
+}
+
+/// `U+26, U+0-7F, U+4??`. These are tokens of their own, which exist only in this descriptor.
+priv fn ranges_of(text: view str) -> Option<Vec<nt.text.CharRange>> {
+    let out: Vec<nt.text.CharRange> = []
+    for item in text.to_owned().split(",") {
+        let b = std.bytes.of_str(item.trim())
+        if b.len() < 3 || b[0] != 'u' && b[0] != 'U' || b[1] != '+' { return .None }
+        let from: u32 = 0
+        let to: u32 = 0
+        let at: u64 = 2
+        while at < b.len() && at < 8 && hex_digit(b[at]) is .Some(d) {
+            from = from * 16 + d
+            at += 1
+        }
+        to = from
+        let wild = false
+        while at < b.len() && at < 8 && b[at] == '?' {
+            from = from * 16
+            to = to * 16 + 15
+            wild = true
+            at += 1
+        }
+        if at == 2 { return .None }
+        if !wild && at < b.len() && b[at] == '-' {
+            at += 1
+            let start = at
+            to = 0
+            while at < b.len() && at < start + 6 && hex_digit(b[at]) is .Some(d) {
+                to = to * 16 + d
+                at += 1
+            }
+            if at == start { return .None }
+        }
+        if at != b.len() || from > to || to > 0x10ffff { return .None }
+        out.push(nt.text.CharRange { from, to })
+    }
+    .Some(out)
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) } else { .None }
+}
