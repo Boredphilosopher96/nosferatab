@@ -390,7 +390,14 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   nt_v8_call call{rt, rt->user, w->group->id, w->id, op, 0, {}};
   if (describe(rt->iso, self, call.self)) call.self.handle = lend(rt, self);
   rt->frame = &f;
-  rt->host(&call, args, argc, text.data(), text.size());
+  if (!rt->host(&call, args, argc, text.data(), text.size())) {
+    rt->broken = int64_t(w->group->id);
+    rt->iso->TerminateExecution();
+    // Scripts notice at their next loop or call. This one notices for them, before they go on.
+    Local<v8::Context> cx = w->context.Get(rt->iso);
+    Local<v8::Script> stop;
+    if (v8::Script::Compile(cx, literal(rt->iso, "for (;;);")).ToLocal(&stop)) (void)stop->Run(cx);
+  }
   rt->frame = f.outer;
   return f.answered;
 }
@@ -930,6 +937,7 @@ int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
   while (n < max && v8__Platform__PumpMessageLoop(g_platform, rt->iso, false)) n++;
   return n;
 }
+int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
 void nt_v8_terminate(nt_v8_rt *rt) { rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);

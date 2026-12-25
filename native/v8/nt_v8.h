@@ -45,8 +45,9 @@ typedef struct { uint32_t iface, id; } nt_v8_object;
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
- * undefined, or for a property handler that there is no such property. */
-typedef void (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
+ * undefined, or for a property handler that there is no such property. Returns 0 when it could not
+ * finish. The scripts that run are then stopped, up to the outermost call into V8. */
+typedef int32_t (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
 
 typedef struct { uint64_t used, committed, external; } nt_v8_heap;
 /* `value` is what was thrown; the reader drops it. */
@@ -70,6 +71,8 @@ NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
 NT_API int32_t nt_v8_pump(nt_v8_rt *, int32_t max);
 /* Stops the running script from any thread. It fails with "execution was terminated". */
 NT_API void nt_v8_terminate(nt_v8_rt *);
+/* The group whose host call returned 0 last, once. Otherwise -1. */
+NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);

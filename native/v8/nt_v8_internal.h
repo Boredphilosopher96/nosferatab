@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "nt_v8.h"
@@ -129,6 +130,7 @@ struct nt_v8_rt {
   std::vector<Temp> temps;
   uint32_t serial = 0;
   Frame *frame = nullptr;
+  int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
   Import import;  // the one taken last, for its texts
