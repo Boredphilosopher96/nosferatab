@@ -66,6 +66,9 @@ namespace nt.style
 
 pub const HTML_CSS: str = r##"{sheet("html.css")}"##
 
-/// Comes after `HTML_CSS` for a document in quirks mode.
+/// For SVG elements.
+pub const SVG_CSS: str = r##"{sheet("svg.css")}"##
+
+/// Comes after the others for a document in quirks mode.
 pub const QUIRKS_CSS: str = r##"{sheet("quirks.css")}"##
 ''')
