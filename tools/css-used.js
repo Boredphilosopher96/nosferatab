@@ -7,6 +7,7 @@ const fs = require("fs");
 const sides = ["width", "height", "inline-size", "block-size", "margin", "margin-inline", "margin-block", "margin-inline-start",
   "padding", "padding-inline", "padding-block-end", "inset", "inset-inline", "inset-block", "top", "right", "bottom", "left",
   "transform-origin", "perspective-origin"];
+const lines = ["-webkit-text-decorations-in-effect"];
 const tracks = ["grid-template-columns", "grid-template-rows"];
 
 const plain = "position: relative; width: 400px; height: 200px";
@@ -35,6 +36,13 @@ const cases = [
   [grid + "; direction: rtl", "grid-area: 1 / 1; width: 50px; height: 20px; margin: 0 auto 0 10px"],
   ["display: grid; width: 40px; height: 10px; grid: 10px / 40px", "width: 50px; height: 20px; margin: auto"],
 ].map(([box, own, more]) => [box, own, more, sides]).concat([
+  ["text-decoration: underline", "text-decoration: line-through", "", lines],
+  ["text-decoration: underline", "display: inline-block; text-decoration: overline", "", lines],
+  ["text-decoration: underline", "float: left", "", lines],
+  ["text-decoration: underline", "position: absolute", "", lines],
+  ["text-decoration: underline overline", "display: flex", "", lines],
+  ["text-decoration: underline; display: contents", "", "", lines],
+]).concat([
   ["display: grid; width: 400px; grid-template-columns: [a] 100px [b c] 1fr [d]"],
   ["display: grid; width: 400px; grid-template-columns: [a] repeat(auto-fill, [x] 100px [y z] 50px [w]) [e] 20px [f]; grid-gap: 5px"],
   ["display: grid; width: 60px; grid-template-columns: [a] repeat(auto-fit, [x] 100px [y]) [e]; grid-gap: 5px", "<p style='grid-column: 4; margin: 0'></p>"],
