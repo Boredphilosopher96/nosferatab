@@ -1,0 +1,329 @@
+/// Constraint validation of form controls, for `:invalid`, `element.validity` and form submission.
+/// After Blink's core/html/forms (listed_element.cc, input_type.cc, email_input_type.cc,
+/// step_range.cc) and the English strings of its messages.
+namespace nt.css
+
+pub const VALUE_MISSING: u32 = 1
+pub const TYPE_MISMATCH: u32 = 2
+pub const PATTERN_MISMATCH: u32 = 4
+pub const TOO_LONG: u32 = 8
+pub const TOO_SHORT: u32 = 16
+pub const RANGE_UNDERFLOW: u32 = 32
+pub const RANGE_OVERFLOW: u32 = 64
+pub const STEP_MISMATCH: u32 = 128
+pub const BAD_INPUT: u32 = 256
+pub const CUSTOM_ERROR: u32 = 512
+
+/// The types that have a least and a most value.
+pub fn has_range(t: nt.dom.InputType) -> bool {
+    match t { .Number | .Range | .Date | .Month | .Week | .Time | .DatetimeLocal => true, _ => false }
+}
+
+/// The types that `minlength`, `maxlength` and `pattern` apply to.
+priv fn has_pattern(t: nt.dom.InputType) -> bool { t.is_text() && t != .Number }
+
+/// Whether the element is validated when its form is submitted. ListedElement::WillValidate.
+pub fn will_validate(d: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    let input = d.input_type(n)
+    if input is .Some(t) {
+        match t { .Hidden | .Image | .Reset | .Button => { return false }, _ => {} }
+    } else if d.is_html(n, nt.base.names.BUTTON) {
+        if d.attr(n, nt.base.names.TYPE) is .Some(v) {
+            if std.text.eq_ignore_ascii_case(v, "button") || std.text.eq_ignore_ascii_case(v, "reset") { return false }
+        }
+    } else if !d.is_html(n, nt.base.names.SELECT) && !d.is_html(n, nt.base.names.TEXTAREA) { return false }
+    let reads_only = input.is_some() || d.is_html(n, nt.base.names.TEXTAREA)
+    if reads_only && d.attr(n, nt.base.names.READONLY).is_some() || is_control_disabled(d, n) { return false }
+    let up = d.node(n).parent
+    while !up.is_none() {
+        if d.is_html(up, nt.base.names.DATALIST) { return false }
+        up = d.node(up).parent
+    }
+    true
+}
+
+/// Everything that is wrong with a control, 0 when it is valid. A control that isn't validated can
+/// have problems too, which `element.validity` shows.
+pub fn validity_of(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> u32 {
+    let out: u32 = 0
+    if d.control(n) is .Some(c) && !c.problem.is_empty() { out |= CUSTOM_ERROR }
+    if d.is_html(n, nt.base.names.SELECT) { return if lacks_option(d, s, n) { out | VALUE_MISSING } else { out } }
+    let area = d.is_html(n, nt.base.names.TEXTAREA)
+    let input = d.input_type(n)
+    let t = input ?? .Text
+    if input.is_none() && !area { return out }
+    match t {
+        .Hidden | .Image | .Reset | .Button | .Submit | .Color => { return out }
+        .Checkbox => { return if d.attr(n, nt.base.names.REQUIRED).is_some() && !s.is_on(d, n) { out | VALUE_MISSING } else { out } }
+        .Radio => { return if lacks_radio(d, s, n) { out | VALUE_MISSING } else { out } }
+        _ => {}
+    }
+    let value = d.value_of(n)
+    if value.is_empty() {
+        // The user is in the middle of a number, such as `1e`.
+        if t == .Number && !d.shown_text(n).is_empty() { out |= BAD_INPUT }
+        let asked = d.attr(n, nt.base.names.REQUIRED).is_some() && t != .Range
+        // A disabled or read-only field can't be asked for a value.
+        return if asked && will_validate(d, n) { out | VALUE_MISSING } else { out }
+    }
+    if area || has_pattern(t) {
+        if d.control(n) is .Some(c) && c.typed {
+            let len = utf16_units(value)
+            if limit_of(d, n, nt.base.names.MAXLENGTH) is .Some(most) && len > most { out |= TOO_LONG }
+            if limit_of(d, n, nt.base.names.MINLENGTH) is .Some(least) && len < least { out |= TOO_SHORT }
+        }
+        if area { return out }
+        if t == .Url && !is_absolute_url(value) { out |= TYPE_MISMATCH }
+        if t == .Email && !email_problem(d, n, value).is_empty() { out |= TYPE_MISMATCH }
+        if d.attr(n, nt.base.names.PATTERN) is .Some(pattern) && !fits_pattern(d, n, t, pattern, value) { out |= PATTERN_MISMATCH }
+        return out
+    }
+    if !has_range(t) { return out }
+    let .Some(v) = t.number(value) else { return out }
+    let r = steps_of(d, n, t)
+    if r.is_wrapped() {
+        // `time` from evening to morning.
+        if v < (r.min ?? v) && v > (r.max ?? v) { out |= RANGE_UNDERFLOW | RANGE_OVERFLOW }
+    } else {
+        if r.min is .Some(least) && v < least { out |= RANGE_UNDERFLOW }
+        if r.max is .Some(most) && v > most { out |= RANGE_OVERFLOW }
+    }
+    if t != .Range && !r.fits(v) { out |= STEP_MISMATCH }
+    out
+}
+
+// Values that must be there
+
+/// HTMLSelectElement::ValueMissing.
+priv fn lacks_option(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> bool {
+    if d.attr(n, nt.base.names.REQUIRED).is_none() { return false }
+    let on = s.selected_options(d, n)
+    if on.is_empty() { return true }
+    // The first option of a drop-down asks for a choice when its value is empty.
+    let all = d.options_of(n)
+    on[0] == all[0] && !d.is_list_box(n) && d.node(on[0]).parent == n && d.option_value(on[0]).is_empty()
+}
+
+/// No button of the group is on, and one of them is required.
+priv fn lacks_radio(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> bool {
+    let .Some(name) = d.attr(n, nt.base.names.NAME) else { return false }
+    if name.is_empty() || s.is_on(d, n) { return false }
+    let form = form_owner(d, n)
+    let top = n
+    while !d.node(top).parent.is_none() { top = d.node(top).parent }
+    let asked = false
+    let at = top
+    while !at.is_none() {
+        if d.input_type(at) is .Some(t) && t == .Radio && d.attr(at, nt.base.names.NAME) is .Some(other) && other == name && form_owner(d, at) == form {
+            if s.is_on(d, at) { return false }
+            if d.attr(at, nt.base.names.REQUIRED).is_some() { asked = true }
+        }
+        at = d.next_in(at, top)
+    }
+    asked
+}
+
+// Text
+
+priv fn utf16_units(s: view str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2u64 } else { 1 } }
+    n
+}
+
+priv fn limit_of(d: nt.dom.Doc, n: nt.base.NodeId, name: nt.base.Atom) -> Option<u64> {
+    let .Some(v) = d.attr(n, name) else { return .None }
+    (try std.num.parse_u64(v.trim())).ok()
+}
+
+/// Each address of a list must fit by itself.
+priv fn fits_pattern(d: nt.dom.Doc, n: nt.base.NodeId, t: nt.dom.InputType, pattern: view str, value: view str) -> bool {
+    if t == .Email && d.attr(n, nt.base.names.MULTIPLE).is_some() {
+        let ok = true
+        let all = value.to_owned()
+        for part in all.split(",") { if nt.base.match_pattern(pattern, part) == .Differs { ok = false } }
+        return ok
+    }
+    nt.base.match_pattern(pattern, value) != .Differs
+}
+
+priv fn is_letter_or_digit(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// A scheme, and a host where the scheme needs one.
+priv fn is_absolute_url(s: view str) -> bool {
+    let at: u64 = 0
+    while at < s.len() && (is_letter_or_digit(s.byte(at)) || at > 0 && (s.byte(at) == '+' || s.byte(at) == '-' || s.byte(at) == '.')) { at += 1 }
+    if at == 0 || at >= s.len() || s.byte(at) != ':' || s.byte(0) <= '9' { return false }
+    let scheme = s[0..at].lower()
+    let needs_host = false
+    for x in ["http", "https", "ws", "wss", "ftp"] { if scheme == x { needs_host = true } }
+    if !needs_host { return true }
+    at += 1
+    while at < s.len() && (s.byte(at) == '/' || s.byte(at) == '\\') { at += 1 }
+    at < s.len() && s.byte(at) != '?' && s.byte(at) != '#' && s.byte(at) != ':'
+}
+
+priv fn is_local_part(c: u8) -> bool {
+    if is_letter_or_digit(c) { return true }
+    match c {
+        '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true
+        _ => false
+    }
+}
+
+/// The message about the first address that is none, or nothing. EmailInputType::TypeMismatchText.
+priv fn email_problem(d: nt.dom.Doc, n: nt.base.NodeId, value: view str) -> str {
+    if d.attr(n, nt.base.names.MULTIPLE).is_none() { return address_problem(value) }
+    for part in value.split(",") {
+        let one = part.trim()
+        if one.is_empty() { return "Please enter a non-empty email address." }
+        let p = address_problem(one)
+        if !p.is_empty() { return p }
+    }
+    ""
+}
+
+priv fn address_problem(s: view str) -> str {
+    let .Some(at) = (try s.find("@")).ok() else { return "Please include an '@' in the email address. '$s' is missing an '@'." }
+    let local = s[0..at]
+    let domain: str = s[at + 1..s.len()]
+    if local.is_empty() { return "Please enter a part followed by '@'. '$s' is incomplete." }
+    if domain.is_empty() { return "Please enter a part following '@'. '$s' is incomplete." }
+    if odd_symbol(local, { c => is_local_part(c) }) is .Some(c) { return "A part followed by '@' should not contain the symbol '$c'." }
+    if odd_symbol(domain, { c => is_letter_or_digit(c) || c == '.' || c == '-' }) is .Some(c) { return "A part following '@' should not contain the symbol '$c'." }
+    if domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") { return "'.' is used at a wrong position in '$domain'." }
+    // Each part between points is at most 63 long and has no hyphen at its ends.
+    let start: u64 = 0
+    for i in 0..domain.len() + 1 {
+        if i < domain.len() && domain.byte(i) != '.' { continue }
+        if i - start > 63 || domain.byte(start) == '-' || domain.byte(i - 1) == '-' { return "Please enter an email address." }
+        start = i + 1
+    }
+    ""
+}
+
+/// The first character that `fits` refuses.
+priv fn odd_symbol(s: view str, fits: u8 -> bool) -> Option<str> {
+    for c in s.chars() {
+        if c < 128 && fits(c.to_u8()) { continue }
+        let out = ""
+        std.text.push_scalar(mut out, c)
+        return .Some(out)
+    }
+    .None
+}
+
+// Numbers and dates
+
+/// The limits of an input, its step (0 for `any`) and where steps count from.
+@derive(Copy, Eq, Show)
+pub struct Steps { pub min: Option<f64>, pub max: Option<f64>, pub step: f64, pub base: f64, priv wraps: bool }
+
+priv fn limit_as_number(d: nt.dom.Doc, n: nt.base.NodeId, t: nt.dom.InputType, name: nt.base.Atom) -> Option<f64> {
+    if d.attr(n, name) is .Some(v) { t.number(v) } else { .None }
+}
+
+/// For the types with a range. InputType::CreateStepRange of each.
+pub fn steps_of(d: nt.dom.Doc, n: nt.base.NodeId, t: nt.dom.InputType) -> Steps {
+    let min = limit_as_number(d, n, t, nt.base.names.MIN)
+    let max = limit_as_number(d, n, t, nt.base.names.MAX)
+    // The default step, and what one unit of the attribute means.
+    let (usual, unit): (f64, f64) = match t {
+        .Date => (1.0, 86400000.0)
+        .Week => (1.0, 604800000.0)
+        .Time | .DatetimeLocal => (60.0, 1000.0)
+        _ => (1.0, 1.0)
+    }
+    let step = usual
+    if d.attr(n, nt.base.names.STEP) is .Some(v) {
+        if std.text.eq_ignore_ascii_case(v, "any") { step = 0.0 }
+        else if nt.dom.parse_number(v) is .Some(x) && x > 0.0 {
+            step = x
+            if t == .Date || t == .Week || t == .Month { step = std.num.max(x.round(), 1.0) }
+            if t == .Time || t == .DatetimeLocal { step = std.num.max((x * 1000.0).round(), 1.0) / 1000.0 }
+        }
+    }
+    let start = min ?? limit_as_number(d, n, t, nt.base.names.VALUE) ?? (if t == .Week { -259200000.0 } else { 0.0 })
+    if t == .Range { return Steps { min: .Some(min ?? 0.0), max: .Some(std.num.max(max ?? 100.0, min ?? 0.0)), step, base: start, wraps: false } }
+    Steps { min, max, step: step * unit, base: start, wraps: t == .Time }
+}
+
+priv fn Steps.is_wrapped(r: Steps) -> bool { r.wraps && r.min is .Some(a) && r.max is .Some(b) && b < a }
+
+/// Steps from the base to `v`, with what binary fractions add rounded away. Blink counts in decimals.
+priv fn Steps.count(r: Steps, v: f64) -> f64 {
+    let k = (v - r.base) / r.step
+    let near = k.round()
+    if (k - near).abs() <= 1e-9 * std.num.max(1.0, k.abs()) { near } else { k }
+}
+
+priv fn Steps.fits(r: Steps, v: f64) -> bool {
+    if r.step == 0.0 || v.abs() >= 9007199254740992.0 { return true }
+    let k = r.count(v)
+    k == k.floor()
+}
+
+/// `stepUp(count)` from `v`, or `None` when that stays put. InputType::ApplyStep.
+pub fn Steps.moved(r: Steps, v: f64, count: f64) -> Option<f64> {
+    let most = r.max ?? (if r.wraps { 86399999.0 } else { 1.7976931348623157e308 })
+    let least = r.min ?? (if r.wraps { 0.0 } else { -1.7976931348623157e308 })
+    if least > most { return .None }
+    let to = if r.fits(v) { v + count * r.step } else {
+        // The first step only goes to the nearest place that fits.
+        let k = r.count(v)
+        let near = if count < 0.0 { k.floor() } else { k.ceil() }
+        r.base + near * r.step + (if count < 0.0 { count + 1.0 } else { count - 1.0 }) * r.step
+    }
+    if to < least { to = r.base + ((least - r.base) / r.step).ceil() * r.step }
+    if to > most { to = r.base + ((most - r.base) / r.step).floor() * r.step }
+    if to < least || to > most || count < 0.0 && to > v || count > 0.0 && to < v { .None } else { .Some(to) }
+}
+
+// Messages
+
+/// What Chromium says about the control, empty when it is valid or isn't validated.
+pub fn validation_message(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> str {
+    if !will_validate(d, n) { return "" }
+    if d.control(n) is .Some(c) && !c.problem.is_empty() { return c.problem.clone() }
+    let flags = validity_of(d, s, n)
+    let t = d.input_type(n) ?? .Text
+    if flags == 0 { return "" }
+    if flags & BAD_INPUT != 0 { return "Please enter a number." }
+    if flags & VALUE_MISSING != 0 {
+        if d.is_html(n, nt.base.names.SELECT) { return "Please select an item in the list." }
+        return match t {
+            .Checkbox => "Please check this box if you want to proceed."
+            .Radio => "Please select one of these options."
+            .File => "Please select a file."
+            _ => "Please fill out this field."
+        }
+    }
+    let value = d.value_of(n)
+    if flags & TYPE_MISMATCH != 0 { return if t == .Url { "Please enter a URL." } else { email_problem(d, n, value) } }
+    if flags & PATTERN_MISMATCH != 0 { return "Please match the requested format." }
+    let len = utf16_units(value)
+    let used = "(you are currently using $len ${if len == 1 { "character" } else { "characters" }})."
+    if flags & TOO_LONG != 0 { return "Please shorten this text to ${limit_of(d, n, nt.base.names.MAXLENGTH) ?? 0} characters or less $used" }
+    if flags & TOO_SHORT != 0 { return "Please lengthen this text to ${limit_of(d, n, nt.base.names.MINLENGTH) ?? 0} characters or more $used" }
+    let r = steps_of(d, n, t)
+    let min = r.min ?? 0.0
+    let max = r.max ?? 0.0
+    if flags & (RANGE_UNDERFLOW | RANGE_OVERFLOW) != 0 {
+        if r.is_wrapped() { return "Value must be between ${t.shown(min)} and ${t.shown(max)}." }
+        if r.min.is_some() && r.max.is_some() {
+            if min == max { return "Value must be ${t.shown(min)}." }
+            if min > max { return "Minimum value (${t.shown(min)}) must be less than the maximum value (${t.shown(max)})." }
+        }
+        let under = flags & RANGE_UNDERFLOW != 0
+        let limit = t.shown(if under { min } else { max })
+        if t == .Number { return "Value must be ${if under { "greater" } else { "less" }} than or equal to $limit." }
+        return "Value must be $limit or ${if under { "later" } else { "earlier" }}."
+    }
+    let v = t.number(value) ?? 0.0
+    let low = r.base + r.count(v).floor() * r.step
+    let high = low + r.step
+    let low_fits = r.min.is_none() || low >= min
+    let high_fits = r.max.is_none() || high <= max
+    if low_fits && high_fits { return "Please enter a valid value. The two nearest valid values are ${t.shown(low)} and ${t.shown(high)}." }
+    "Please enter a valid value. The nearest valid value is ${t.shown(if low_fits { low } else { high })}."
+}
