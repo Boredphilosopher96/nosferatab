@@ -43,7 +43,7 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 | `layout` | Box model, position, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with their call sites; heap |
+| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with the lines that read and changed the page; long tasks; heap. With `profile`, also the functions that took time and memory |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page |
 | `run` | Several of these in one call, in order, up to the first failure |
