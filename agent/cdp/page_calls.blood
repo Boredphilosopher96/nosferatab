@@ -1,0 +1,352 @@
+/// The domains of a page, and what its events and answers look like to a driver.
+namespace nt.cdp
+
+/// Names a document, as `loaderId`.
+priv fn loader_of(t: Tab, document: u32) -> str {
+    "${t.id[0..14]}4C${t.id[24..32]}${hex(document.to_u64(), 8)}"
+}
+
+/// `scheme://host:port`, or `://` for what has no host.
+priv fn origin_of(url: view str) -> str {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return if url.starts_with("file:") { "file://" } else { "://" } }
+    let from: u64 = if url.starts_with("https") { 8 } else { 7 }
+    let end = from
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    url[0..end].clone()
+}
+
+priv fn frame_info(t: Tab) -> str {
+    let hash = t.url.find("#") ?? t.url.len()
+    let fragment = if hash < t.url.len() { ",\"urlFragment\":${quoted(t.url[hash..])}" } else { "" }
+    let origin = origin_of(t.url)
+    let secure = if origin.starts_with("https://") || origin == "file://" { "Secure" } else { "InsecureScheme" }
+    "{\"id\":\"${t.id}\",\"loaderId\":\"${loader_of(t, t.document)}\",\"url\":${quoted(t.url[0..hash])}$fragment,\"domainAndRegistry\":\"\",\"securityOrigin\":${quoted(origin)},\"mimeType\":${quoted(t.mime)},\"adFrameStatus\":{\"adFrameType\":\"none\"},\"secureContextType\":\"$secure\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
+}
+
+priv fn name_text(n: Name) -> str {
+    match n { .Init => "init", .Commit => "commit", .Parsed => "DOMContentLoaded", .Loaded => "load", .AlmostIdle => "networkAlmostIdle", .Idle => "networkIdle" }
+}
+
+priv fn milestone(t: Tab, m: Milestone) -> str {
+    "{\"frameId\":\"${t.id}\",\"loaderId\":\"${loader_of(t, t.document)}\",\"name\":\"${name_text(m.name)}\",\"timestamp\":${m.at}}"
+}
+
+fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -> Reply fails { Refusal } {
+    let page = s.sessions[i].page
+    let .Some(t) = s.tab_at(page) else { fail refuse_with("Target closed") }
+    let p = params_of(bytes)
+    match r.method {
+        // Pages never wait, because nothing runs in them before the driver navigates.
+        "Runtime.runIfWaitingForDebugger" => ok()
+        m if m.starts_with("Runtime.") || m.starts_with("Debugger.") || m.starts_with("Profiler.") || m.starts_with("HeapProfiler.") || m.starts_with("Console.") => {
+            // V8 answers these itself, under the driver's own id.
+            let number = s.sessions[i].number
+            s.command(page, .Inspect { session: number, message: std.text.from_utf8_slice(bytes) ?? "" })
+            .Later
+        }
+
+        "Page.enable" => {
+            s.sessions[i].page_events = true
+            ok()
+        }
+        "Page.disable" => {
+            s.sessions[i].page_events = false
+            ok()
+        }
+        "Page.getFrameTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])}}}" }
+        "Page.setLifecycleEventsEnabled" => {
+            let on = flag_or(p, "enabled", false)?
+            let was = s.sessions[i].lifecycle
+            s.sessions[i].lifecycle = on
+            if on && !was {
+                for k in 0..s.tabs[t].reached.len() {
+                    let what = milestone(s.tabs[t], s.tabs[t].reached[k])
+                    s.emit(i, "Page.lifecycleEvent", what)
+                }
+            }
+            ok()
+        }
+        "Page.addScriptToEvaluateOnNewDocument" => {
+            s.tabs[t].scripts += 1
+            let id = s.tabs[t].scripts
+            s.ask(r, link, page, .InitScript { id, source: text_param(p, "source")?, world: text_or_empty(p, "worldName")?, now: flag_or(p, "runImmediately", false)? }, .Text { result: "{\"identifier\":\"$id\"}" })
+            .Later
+        }
+        "Page.removeScriptToEvaluateOnNewDocument" => {
+            let id = std.num.parse_u64(text_param(p, "identifier")?) ?? 0
+            if id == 0 || id > s.tabs[t].scripts.to_u64() { fail refuse_with("Script not found") }
+            s.ask(r, link, page, .DropInitScript { id: id.to_u32() }, .Empty)
+            .Later
+        }
+        "Page.createIsolatedWorld" => {
+            if text_param(p, "frameId")? != s.tabs[t].id { fail refuse_with("No frame for given id found") }
+            let name = text_or_empty(p, "worldName")?
+            s.ask(r, link, page, .World { name: name.clone() }, .World { name })
+            .Later
+        }
+        "Page.navigate" => {
+            let frame = text_or_empty(p, "frameId")?
+            if !frame.is_empty() && frame != s.tabs[t].id { fail refuse_with("No frame with given id found") }
+            s.ask(r, link, page, .Navigate { url: text_param(p, "url")?, referrer: text_or_empty(p, "referrer")? }, .Navigated)
+            .Later
+        }
+        "Page.reload" => {
+            s.ask(r, link, page, .Navigate { url: s.tabs[t].url.clone(), referrer: "" }, .Empty)
+            .Later
+        }
+        "Page.close" => {
+            s.answer_with(link, r.id, r.session, "{}")
+            s.close_tab(t)
+            .Later
+        }
+        // The page is always in front.
+        "Page.bringToFront" => ok()
+        // Drivers send Chromium's own families for the platform.
+        "Page.setFontFamilies" => ok()
+        "Page.getLayoutMetrics" => {
+            s.ask(r, link, page, .Metrics, .Metrics)
+            .Later
+        }
+        "Page.captureScreenshot" => {
+            let format = text_or_empty(p, "format")?
+            if !format.is_empty() && format != "png" { fail refuse_with("Page.captureScreenshot: only the png format is supported yet, not $format") }
+            let clip: Option<nt.proto.Box> = .None
+            let scale = 1.0
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("clip")
+            if given is .Ok(.Some(c)) {
+                let b = nt.proto.Box { x: number_or(c, "x", 0.0)?, y: number_or(c, "y", 0.0)?, w: number_or(c, "width", 0.0)?, h: number_or(c, "height", 0.0)? }
+                if !(b.w > 0.0 && b.h > 0.0) { fail refuse_with("Unable to capture screenshot: the clip is empty") }
+                clip = .Some(b)
+                scale = number_or(c, "scale", 1.0)?
+            }
+            s.ask(r, link, page, .Capture { clip, scale }, .Blob)
+            .Later
+        }
+
+        "Emulation.setDeviceMetricsOverride" => {
+            let width = count_or(p, "width", 0)?
+            let height = count_or(p, "height", 0)?
+            let dpr = number_or(p, "deviceScaleFactor", 0.0)?
+            if flag_or(p, "mobile", false)? { fail refuse_with("Emulation.setDeviceMetricsOverride: mobile emulation is not supported yet") }
+            if width > 0 { s.tabs[t].width = width }
+            if height > 0 { s.tabs[t].height = height }
+            s.tabs[t].dpr = if dpr > 0.0 { dpr } else { 1.0 }
+            s.ask(r, link, page, .SetViewport { width: s.tabs[t].width, height: s.tabs[t].height, dpr: s.tabs[t].dpr }, .Empty)
+            .Later
+        }
+        "Emulation.setEmulatedMedia" => {
+            let features: Vec<nt.proto.MediaFeature> = []
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("features")
+            if given is .Ok(.Some(l)) {
+                let list = l
+                try {
+                    while list.next_elem()? is .Some(f) { features.push(nt.proto.MediaFeature { name: f.str_or("name", "")?, value: f.str_or("value", "")? }) }
+                } catch { _ => { fail bad("features") } }
+            }
+            s.ask(r, link, page, .Media { kind: text_or_empty(p, "media")?, features: move features }, .Empty)
+            .Later
+        }
+        // Pages always behave as if focused.
+        "Emulation.setFocusEmulationEnabled" => ok()
+        "Emulation.setTouchEmulationEnabled" => if flag_or(p, "enabled", false)? { fail refuse_with("Touch input is not supported yet") } else { ok() }
+        "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
+
+        "Input.dispatchMouseEvent" => {
+            s.ask(r, link, page, mouse(p)?, .Empty)
+            .Later
+        }
+        "Input.dispatchKeyEvent" => {
+            s.ask(r, link, page, key(p)?, .Empty)
+            .Later
+        }
+        "Input.insertText" => {
+            s.ask(r, link, page, .InsertText { text: text_param(p, "text")? }, .Empty)
+            .Later
+        }
+
+        // Entries for these come later. Until then there is nothing to report.
+        "Log.enable" | "Log.disable" | "Log.clear" | "Network.enable" | "Network.disable" | "Inspector.enable" => ok()
+        _ => { fail no_method(r.method) }
+    }
+}
+
+priv fn mouse(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
+    let kind: nt.proto.MouseKind = match text_param(p, "type")? {
+        "mouseMoved" => .Move
+        "mousePressed" => .Down
+        "mouseReleased" => .Up
+        "mouseWheel" => .Wheel
+        _ => { fail bad("type") }
+    }
+    let button: Option<nt.proto.MouseButton> = match text_or_empty(p, "button")? {
+        "" | "none" => .None
+        "left" => .Some(.Left)
+        "middle" => .Some(.Middle)
+        "right" => .Some(.Right)
+        "back" => .Some(.Back)
+        "forward" => .Some(.Forward)
+        _ => { fail bad("button") }
+    }
+    .Mouse {
+        kind, x: number_or(p, "x", 0.0)?, y: number_or(p, "y", 0.0)?, button, count: count_or(p, "clickCount", 0)?
+        modifiers: count_or(p, "modifiers", 0)?, dx: number_or(p, "deltaX", 0.0)?, dy: number_or(p, "deltaY", 0.0)?
+    }
+}
+
+priv fn key(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
+    let kind: nt.proto.KeyKind = match text_param(p, "type")? {
+        "keyDown" => .Down
+        "rawKeyDown" => .RawDown
+        "keyUp" => .Up
+        "char" => .Char
+        _ => { fail bad("type") }
+    }
+    .Key {
+        kind, key: text_or_empty(p, "key")?, code: text_or_empty(p, "code")?, text: text_or_empty(p, "text")?
+        key_code: count_or(p, "windowsVirtualKeyCode", 0)?, location: count_or(p, "location", 0)?
+        modifiers: count_or(p, "modifiers", 0)?, repeats: flag_or(p, "autoRepeat", false)?
+    }
+}
+
+/// The answer of a page to one of [[Server.take_commands]].
+pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
+    let at: Option<u64> = .None
+    for i in 0..s.waiting.len() { if s.waiting[i].command == r.id { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let taken: Result<Waiting, std.NotFound> = try s.waiting.remove(i)
+    let .Ok(w) = move taken else { return }
+    if r.answer is .Failed { failure } {
+        // A document that can't load is an answer of its own.
+        if w.wanted is .Navigated && failure.code == "load_failed" {
+            let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
+            return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)}}")
+        }
+        return s.refuse(w.link, w.id, w.session, refuse_with(failure.message.clone()))
+    }
+    match w.wanted {
+        .Empty | .Nothing => s.answer_with(w.link, w.id, w.session, "{}")
+        .Text { result } => s.answer_with(w.link, w.id, w.session, result)
+        .Blob => {
+            let out = std.bytes.Bytes.new()
+            write_blob(mut out, w.id, w.session, r.blob)
+            s.send(w.link, move out)
+        }
+        .Navigated => {
+            let .Some(t) = s.tab_at(s.page_of(w.link, w.session)) else { return }
+            let document = if r.answer is .Navigating { document: d } { d } else { 0 }
+            let result = "{\"frameId\":\"${s.tabs[t].id}\",\"loaderId\":\"${loader_of(s.tabs[t], document)}\",\"isDownload\":false}"
+            s.answer_with(w.link, w.id, w.session, result)
+        }
+        .World { name } => {
+            let page = s.page_of(w.link, w.session)
+            for k in s.worlds { if k.page == page && k.name == name { return s.answer_with(w.link, w.id, w.session, "{\"executionContextId\":${k.id}}") } }
+            s.refuse(w.link, w.id, w.session, refuse_with("The world is open, but its number is known only after Runtime.enable"))
+        }
+        .Metrics => {
+            if r.answer is .Metrics { viewport, content, dpr } { s.answer_with(w.link, w.id, w.session, metrics(viewport, content, dpr)) }
+        }
+    }
+}
+
+priv fn metrics(v: nt.proto.Box, c: nt.proto.Box, dpr: f64) -> str {
+    let out = "{"
+    // The names without `css` are in device px.
+    for (prefix, k) in [("l", dpr), ("cssL", 1.0)] {
+        out.push("\"${prefix}ayoutViewport\":{\"pageX\":${v.x * k},\"pageY\":${v.y * k},\"clientWidth\":${v.w * k},\"clientHeight\":${v.h * k}},")
+    }
+    for (prefix, k) in [("v", dpr), ("cssV", 1.0)] {
+        out.push("\"${prefix}isualViewport\":{\"offsetX\":0,\"offsetY\":0,\"pageX\":${v.x * k},\"pageY\":${v.y * k},\"clientWidth\":${v.w * k},\"clientHeight\":${v.h * k},\"scale\":1,\"zoom\":1},")
+    }
+    out.push("\"contentSize\":{\"x\":0,\"y\":0,\"width\":${c.w * dpr},\"height\":${c.h * dpr}},\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}}}")
+    out
+}
+
+fn Server.emit_page(mut s: Server, page: u32, method: view str, params: view str) {
+    for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].page_events { s.emit(i, method, params) } }
+}
+
+fn Server.pass(mut s: Server, t: u64, name: Name, at: f64) {
+    let m = Milestone { name, at }
+    s.tabs[t].reached.push(m)
+    let page = s.tabs[t].page
+    let what = milestone(s.tabs[t], m)
+    for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].lifecycle { s.emit(i, "Page.lifecycleEvent", what) } }
+}
+
+/// Something a page reports. Give these in order, and after the replies of the same turn.
+pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
+    let .Some(t) = s.tab_at(e.page) else { return }
+    let id = s.tabs[t].id.clone()
+    match e.kind {
+        .Navigating { document, url } => {
+            s.tabs[t].loading = document
+            let loader = loader_of(s.tabs[t], document)
+            s.emit_page(e.page, "Page.frameStartedNavigating", "{\"frameId\":\"$id\",\"url\":${quoted(url)},\"loaderId\":\"$loader\",\"navigationType\":\"differentDocument\"}")
+            s.emit_page(e.page, "Page.frameStartedLoading", "{\"frameId\":\"$id\"}")
+        }
+        .Committed { document, url, mime } => {
+            s.tabs[t].document = document
+            s.tabs[t].loading = 0
+            s.tabs[t].url = url.clone()
+            s.tabs[t].mime = mime.clone()
+            s.tabs[t].reached = []
+            s.pass(t, .Init, e.at)
+            let frame = frame_info(s.tabs[t])
+            s.emit_page(e.page, "Page.frameNavigated", "{\"frame\":$frame,\"type\":\"Navigation\"}")
+            s.pass(t, .Commit, e.at)
+            let about = target_info(s.tabs[t], s.has_session(e.page))
+            for i in 0..s.sessions.len() { if s.sessions[i].discover { s.emit(i, "Target.targetInfoChanged", "{\"targetInfo\":$about}") } }
+        }
+        .Failed { document, .. } => {
+            if s.tabs[t].loading == document {
+                s.tabs[t].loading = 0
+                s.emit_page(e.page, "Page.frameStoppedLoading", "{\"frameId\":\"$id\"}")
+            }
+        }
+        .Moved { url } => {
+            s.tabs[t].url = url.clone()
+            s.emit_page(e.page, "Page.navigatedWithinDocument", "{\"frameId\":\"$id\",\"url\":${quoted(url)},\"navigationType\":\"other\"}")
+        }
+        .Reached { document, phase } => {
+            if document != s.tabs[t].document { return }
+            match phase {
+                .Parsed => {
+                    s.emit_page(e.page, "Page.domContentEventFired", "{\"timestamp\":${e.at}}")
+                    s.pass(t, .Parsed, e.at)
+                }
+                .Loaded => {
+                    s.emit_page(e.page, "Page.loadEventFired", "{\"timestamp\":${e.at}}")
+                    s.pass(t, .Loaded, e.at)
+                    s.emit_page(e.page, "Page.frameStoppedLoading", "{\"frameId\":\"$id\"}")
+                }
+                .Idle => {
+                    s.pass(t, .AlmostIdle, e.at)
+                    s.pass(t, .Idle, e.at)
+                }
+            }
+        }
+        .Inspected { session, message } => {
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].number != session { continue }
+                if message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { s.learn_world(e.page, message) }
+                let out = std.bytes.Bytes.new()
+                write_inspected(mut out, s.sessions[i].id, message, id)
+                s.send(s.sessions[i].link, move out)
+                return
+            }
+        }
+        .Crashed { .. } => {
+            for i in 0..s.sessions.len() { if s.sessions[i].page == e.page { s.emit(i, "Inspector.targetCrashed", "{}") } }
+        }
+    }
+}
+
+fn Server.learn_world(mut s: Server, page: u32, message: view str) {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(message)).field("params")?.field("context")?
+        let name = c.str_or("name", "")?
+        let id = c.field("id")?.as_u64()?
+        s.worlds.retain({ w => w.page != page || w.name != name })
+        s.worlds.push(KnownWorld { page, name, id })
+    } catch { _ => {} }
+}
