@@ -7,24 +7,89 @@ pub const MAX_PAGES: u64 = 64
 /// The largest side of a viewport in CSS px.
 pub const MAX_SIDE: u32 = 16_384
 
-priv struct Tab { id: u32, page: nt.page.Page }
+/// A page and what outlives its documents.
+priv struct Tab {
+    id: u32
+    host: nt.script.Host
+    /// The document's number. 0 is the empty one that the page began with.
+    document: u32
+    /// The number given out last.
+    last_document: u32
+    /// How many phases of the document were reported.
+    reported: u8
+    worlds: Vec<NamedWorld>
+    scripts: Vec<InitScript>
+    /// Inspector sessions.
+    sessions: Vec<u32>
+    /// The document that is on its way.
+    loading: Option<Loading>
+    /// Why the last navigation came to nothing, or empty.
+    error: str
+    /// The system clock when the page began to wait for the network, or 0.
+    online_since: u64
+}
 
-/// One browser context. It has no global state, so a process can hold several, each on its own thread.
+/// A document whose answer has not arrived. The page keeps the old one until then.
+priv struct Loading {
+    request: nt.net.RequestId
+    /// The number that the new page will have in the network session.
+    owner: u32
+    document: u32
+    url: str
+}
+
+priv struct NamedWorld { name: str, world: nt.script.World }
+
+priv struct InitScript { id: u32, source: str, world: str }
+
+/// A command that answers once its page got somewhere. It is tried again after each turn of the page.
+priv struct Waiting {
+    e: nt.proto.Envelope
+    /// When it came, on the system clock.
+    since: u64
+    /// Page time.
+    limit: u64
+}
+
+/// What a command came to.
+enum Step {
+    Done { answer: nt.proto.Answer }
+    /// Try again after the page's next turn, until this much page time passed.
+    Later { within_ms: u32 }
+}
+
+pub struct Options {
+    /// Where relative paths start.
+    pub cwd: str
+    /// The pages of the JavaScript runtime that is provided to [[Browser.turn]].
+    pub hosts: nt.script.Hosts
+    /// Page time moves only while a command waits, and then jumps over the gaps, so that runs repeat
+    /// exactly. Otherwise it is real time.
+    pub virtual_time: bool
+    /// Collects events. Take them with [[Browser.take_events]].
+    pub events: bool
+}
+
+/// One browser context. Several can share a JavaScript runtime and its thread. Session numbers of
+/// [[nt.proto.Command.Inspect]] must then differ between them too.
 ///
 /// Give it commands with [[Browser.submit]], call [[Browser.turn]] while there is something to do, and
 /// collect the replies. No call waits, so one page that is loading never holds up another.
 pub struct Browser {
-    /// Where relative paths start.
-    priv cwd: str
-    priv tabs: Vec<Tab>
-    /// Connections, cookies and requests, which the pages of a context share.
-    priv net: nt.net.SessionRef
-    /// The number that the next page gets in `net`.
+    priv options: Options
+    /// Connections, cookies and requests, which all pages share.
+    pub net: nt.net.SessionRef
+    /// What the next document is called in `net`.
     priv next_owner: u32
+    priv tabs: Vec<Tab>
+    /// The page that runs next.
+    priv next: u64
     priv encoder: nt.capture.Encoder
     /// Oldest first.
     priv queue: Vec<nt.proto.Envelope>
+    priv waiting: Vec<Waiting>
     priv replies: Vec<nt.proto.Reply>
+    priv events: Vec<nt.proto.Event>
 }
 
 /// What [[Browser.turn]] did.
@@ -32,64 +97,359 @@ pub struct Browser {
 pub enum Turn {
     /// Something ran. There may be more, so call again.
     Ran
+    /// Nothing can happen before the next command or this time on the system clock, in ns. With
+    /// `network`, an answer from there can come earlier. See [[Browser.wait]].
+    Wait { until: u64, network: bool }
     /// Nothing can happen before the next command.
     Idle
 }
 
-pub fn Browser.new(move cwd: str) -> Browser {
-    Browser { cwd: move cwd, tabs: [], net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, encoder: nt.capture.Encoder.new(), queue: [], replies: [] }
-}
-
-/// Closes the pages and the network session.
-pub fn Browser.close(mut b: Browser) {
-    for i in 0..b.tabs.len() { b.tabs[i].page.leave() }
-    b.tabs.clear()
-    b.net.close()
+pub fn Browser.new(move options: Options) -> Browser {
+    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], replies: [], events: [] }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
 
-/// Does one piece of work.
-pub fn Browser.turn(mut b: Browser) -> Turn needs { std.sys.Fs, std.sys.Clock, std.sys.Random, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
-    let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(0)
-    let .Ok(e) = move next else { return .Idle }
-    let blob: Vec<u8> = []
-    let done: Result<nt.proto.Answer, nt.proto.Failure> = try execute(mut b, e.page, e.command, mut blob)
-    let answer: nt.proto.Answer = match move done { .Ok(a) => a, .Err(f) => .Failed { failure: f } }
-    b.replies.push(nt.proto.Reply { id: e.id, answer: move answer, blob: move blob })
-    .Ran
-}
-
 /// Hands over the replies since the last call, oldest first.
 pub fn Browser.take_replies(mut b: Browser) -> Vec<nt.proto.Reply> { std.mem.take(mut b.replies) }
 
-/// `Open` and `SetViewport` make the page if it doesn't exist.
-priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> nt.proto.Answer
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+/// Hands over the events since the last call, oldest first. They follow the replies of the same turn.
+pub fn Browser.take_events(mut b: Browser) -> Vec<nt.proto.Event> { std.mem.take(mut b.events) }
+
+/// Closes all pages. The runtime can close after this.
+pub fn Browser.close(mut b: Browser) needs { nt.script.Js } {
+    while !b.tabs.is_empty() { b.close_tab(b.tabs.len() - 1) }
+    b.net.close()
+}
+
+/// Sleeps after [[Turn.Wait]] until something can happen. For a caller that waits for nothing else.
+/// Others poll the transport's descriptor beside their own.
+pub fn Browser.wait(b: Browser, until: u64) needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let left = until.saturating_sub(std.sys.Clock.now())
+    let waited = b.net.with() { mut s =>
+        let is_waiting = s.is_waiting()
+        if is_waiting { let _ = s.step(left) }
+        is_waiting
+    }
+    if waited != .Some(true) { std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 10_000_000).to_i64() }) }
+}
+
+/// Does one piece of work: a command, or one task of one page.
+pub fn Browser.turn(mut b: Browser) -> Turn
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
+{
+    let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(0)
+    if move next is .Ok(e) {
+        let since = std.sys.Clock.now()
+        b.step(e, since, .None)
+        let _ = b.collect_inspected()
+        return .Ran
+    }
+    let wake: Option<u64> = .None
+    let network = false
+    for k in 0..b.tabs.len() {
+        let i = (b.next + k) % b.tabs.len()
+        match b.turn_tab(i) {
+            .Ran => {
+                b.next = i + 1
+                let _ = b.collect_inspected()
+                return .Ran
+            }
+            .Wait { until, network: online } => {
+                wake = .Some(std.num.min(wake ?? until, until))
+                network = network || online
+            }
+            .Idle => {}
+        }
+    }
+    // A page of another context can have settled a promise that a session here awaits.
+    if b.collect_inspected() { return .Ran }
+    match wake { .Some(until) => .Wait { until, network }, .None => .Idle }
+}
+
+/// Starts a command, or tries a waiting one again. `limit` is set for the latter.
+priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, limit: Option<u64>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
+{
+    let blob: Vec<u8> = []
+    let done: Result<Step, nt.proto.Failure> = if limit.is_some() { try resume(mut b, e.page, e.command, since) } else { try execute(mut b, e.page, e.command, mut blob) }
+    match move done {
+        .Ok(.Done { answer }) => b.replies.push(nt.proto.Reply { id: e.id, answer, blob: move blob })
+        .Ok(.Later { within_ms }) => {
+            let until = limit ?? b.page_time(e.page) + within_ms.to_u64() * 1_000_000
+            b.waiting.push(Waiting { e: move e, since, limit: until })
+        }
+        .Err(f) => b.replies.push(nt.proto.Reply { id: e.id, answer: .Failed { failure: f }, blob: [] })
+    }
+}
+
+priv fn Browser.page_time(b: Browser, page: u32) -> u64 needs { std.sys.Clock } {
+    let clock = std.sys.Clock.now()
+    for t in b.tabs { if t.id == page { return t.host.realm({ mut r => r.time.read(clock) }) ?? 0 } }
+    0
+}
+
+/// Tries every waiting command of a page again. After `now` they are out of time.
+priv fn Browser.retry(mut b: Browser, page: u32, now: u64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
+{
+    for w in move std.mem.take(mut b.waiting) {
+        if w.e.page != page {
+            b.waiting.push(move w)
+            continue
+        }
+        let before = b.waiting.len()
+        b.step(w.e, w.since, .Some(w.limit))
+        if b.waiting.len() > before && now >= w.limit {
+            let last: Result<Waiting, std.NotFound> = try b.waiting.pop()
+            if move last is .Ok(late) {
+                let why = failure("timeout", "the page did not get there in time", "wait longer, or see its logs for what it is doing")
+                b.replies.push(nt.proto.Reply { id: late.e.id, answer: .Failed { failure: why }, blob: [] })
+            }
+        }
+    }
+}
+
+/// Runs one task of a page and whatever waited for it.
+priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
+{
+    let page = b.tabs[i].id
+    let advanced: Result<bool, nt.proto.Failure> = try b.advance_document(i)
+    if advanced is .Err(e) {
+        b.drop_loading(i)
+        b.tabs[i].error = e.message.clone()
+    }
+    if advanced != .Ok(false) {
+        let now = b.tabs[i].host.realm({ mut r => r.time.now }) ?? 0
+        b.retry(page, now)
+        return .Ran
+    }
+    let h = b.tabs[i].host
+    // Nobody can jump over a server's delay, so meanwhile page time goes with the clock.
+    let since = b.tabs[i].online_since
+    if since > 0 {
+        let clock = std.sys.Clock.now()
+        let _ = h.realm({ mut r => r.time.jump(r.time.now + clock.saturating_sub(since)) })
+        b.tabs[i].online_since = clock
+    }
+    let did = nt.script.turn(h)
+    b.report_phases(i)
+    let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
+    if did == .Ran {
+        b.retry(page, time.now)
+        return .Ran
+    }
+    let .Wait { until } = did else { return .Ran }
+    let limit: Option<u64> = .None
+    for w in b.waiting { if w.e.page == page { limit = .Some(std.num.min(limit ?? w.limit, w.limit)) } }
+    let (awaited, online) = h.page.with({ mut p => (p.awaited() > 0, p.is_online()) }) ?? (false, false)
+    if b.tabs[i].loading.is_some() || awaited || online && (until.is_none() || !time.stepped) {
+        if limit is .Some(l) && time.now >= l {
+            b.retry(page, l)
+            return .Ran
+        }
+        let clock = std.sys.Clock.now()
+        b.tabs[i].online_since = clock
+        let next = std.num.min(until ?? std.u64.MAX, limit ?? std.u64.MAX)
+        return .Wait { until: clock.saturating_add(next.saturating_sub(time.now)), network: true }
+    }
+    b.tabs[i].online_since = 0
+    if limit is .Some(l) {
+        // Nothing will change any more, or time is up.
+        if time.now >= l || until.is_none() {
+            b.retry(page, l)
+            return .Ran
+        }
+    }
+    if time.stepped {
+        let .Some(l) = limit else { return .Idle }
+        let _ = h.realm({ mut r => r.time.jump(std.num.min(until ?? l, l)) })
+        return .Ran
+    }
+    let at: Option<u64> = match limit { .Some(l) => .Some(std.num.min(until ?? l, l)), .None => until }
+    match at { .Some(t) => .Wait { until: time.origin + t, network: false }, .None => .Idle }
+}
+
+// Events
+
+priv fn Browser.tell(mut b: Browser, page: u32, move kind: nt.proto.EventKind) needs { std.sys.Clock } {
+    if b.options.events { b.events.push(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind }) }
+}
+
+priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
+    let t = b.tabs[i]
+    let (page, document, host, from) = (t.id, t.document, t.host, t.reported)
+    // `document.open()` starts the document over.
+    if from > 0 && !nt.script.has_reached(host, .Parsed) {
+        b.tabs[i].reported = 0
+        return
+    }
+    let phases = [(nt.script.Until.Parsed, nt.proto.Phase.Parsed), (nt.script.Until.Load, nt.proto.Phase.Loaded), (nt.script.Until.Idle, nt.proto.Phase.Idle)]
+    for k in from.to_u64()..phases.len() {
+        if !nt.script.has_reached(host, phases[k].0) { return }
+        b.tabs[i].reported += 1
+        b.tell(page, .Reached { document, phase: phases[k].1 })
+    }
+}
+
+/// Takes what V8's inspector had to say, and whether that was anything. Any page's microtasks can
+/// answer any session of the runtime.
+priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js } {
+    let any = false
+    for i in 0..b.tabs.len() {
+        for k in 0..b.tabs[i].sessions.len() {
+            let session = b.tabs[i].sessions[k]
+            let page = b.tabs[i].id
+            let out: Vec<str> = []
+            nt.script.Js.take_inspected(session, mut out)
+            any = any || !out.is_empty()
+            for message in move out { b.tell(page, .Inspected { session, message }) }
+        }
+    }
+    any
+}
+
+// Commands
+
+/// `Open`, `Create` and `SetViewport` make the page if it doesn't exist.
+priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> Step
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
 {
     match command {
-        .Open { url, .. } => { return open(mut b, page, url_of(url, b.cwd))? }
+        .Open { url, until, timeout_ms } => {
+            let i = b.tab_or_new(page)?
+            let full = url_of(url, b.options.cwd)
+            b.navigate(i, full)?
+            // What needs no network is here already.
+            let clock = std.sys.Clock.now()
+            return resume(mut b, page, .Open { url: full, until, timeout_ms }, clock)?
+        }
         .SetViewport { width, height, dpr } => {
             let view = viewport(width, height, dpr)?
             let i = b.tab_or_new(page)?
-            b.tabs[i].page.resize(view)
-            return .Done
+            let _ = b.tabs[i].host.page.with({ mut p => p.resize(view) })
+            return .Done { answer: .Done }
+        }
+        .Navigate { url, .. } => {
+            let i = b.tab(page)?
+            b.navigate(i, url)?
+            let clock = std.sys.Clock.now()
+            return resume(mut b, page, command, clock)?
+        }
+        .Create => {
+            let _ = b.tab_or_new(page)?
+            return .Done { answer: .Done }
         }
         _ => ()
     }
     let i = b.tab(page)?
-    match command {
+    let h = b.tabs[i].host
+    let answer: nt.proto.Answer = match command {
         .Screenshot { path, full_page, target } => screenshot(mut b, i, path, full_page, target, mut blob)?
+        .Capture { clip, scale } => capture(mut b, i, clip, scale, mut blob)?
         .Compare { baseline, path } => compare(mut b, i, baseline, path)?
-        .Styles { target, properties } => styles(mut b.tabs[i].page, target, properties)?
-        .Layout { target } => layout(mut b.tabs[i].page, target)?
-        .Perf => perf(b.tabs[i].page)
+        .Styles { target, properties } => found(h.page.with({ mut p => try styles(mut p, target, properties) }))?
+        .Layout { target } => found(h.page.with({ mut p => try layout(mut p, target) }))?
+        .Metrics => h.page.with({ mut p => metrics(mut p) }) ?? .Done
+        .Perf => h.page.with({ mut p => perf(p) }) ?? .Done
+        .Inspect { session, message } => {
+            if !b.tabs[i].sessions.contains(session) { b.tabs[i].sessions.push(session) }
+            nt.script.inspect(h, session, std.bytes.of_str(message))
+            .Done
+        }
+        .Detach { session } => {
+            b.tabs[i].sessions.retain({ s => s != session })
+            nt.script.Js.close_session(session)
+            .Done
+        }
+        .World { name } => {
+            let _ = b.world(i, name)
+            .Done
+        }
+        .InitScript { id, source, world, now } => {
+            let s = InitScript { id, source: source.clone(), world: world.clone() }
+            if now { b.run_init(i, s) } else if !s.world.is_empty() { let _ = b.world(i, s.world) }
+            b.tabs[i].scripts.push(move s)
+            .Done
+        }
+        .DropInitScript { id } => {
+            b.tabs[i].scripts.retain({ s => s.id != id })
+            .Done
+        }
+        .Media { kind, features } => {
+            // Styles don't know emulated media yet.
+            if !kind.is_empty() || features.any({ f => !f.value.is_empty() }) {
+                let _ = h.page.with({ mut p => p.ledger.note(.Css, .Visual, "emulated-media", nt.dom.ROOT) })
+            }
+            .Done
+        }
+        .Mouse { kind, x, y, button, count, modifiers, dx, dy } => {
+            match kind {
+                .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers })
+                .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers })
+                .Up => nt.script.mouse(h, nt.script.Mouse { kind: .Up, x, y, button: button_number(button), clicks: count, modifiers })
+                .Wheel => nt.script.wheel(h, nt.script.Wheel { x, y, dx, dy, modifiers })
+            }
+            .Done
+        }
+        .Key { kind, key, code, text, key_code, location, modifiers, repeats } => {
+            let how: nt.script.KeyKind = match kind { .Down => .Down, .RawDown => .RawDown, .Up => .Up, .Char => .Char }
+            nt.script.key(h, nt.script.Key { kind: how, key: key.clone(), code: code.clone(), key_code, location, text: text.clone(), modifiers, repeats })
+            .Done
+        }
+        .InsertText { text } => {
+            nt.script.insert_text(h, text)
+            .Done
+        }
         .Close => {
-            b.tabs[i].page.leave()
-            b.tabs.retain({ t => t.id != page })
+            b.close_tab(i)
             .Done
         }
         _ => { fail failure("unsupported", "this command is not built yet", "") }
+    }
+    .Done { answer }
+}
+
+/// As `MouseEvent.button` numbers them.
+priv fn button_number(b: Option<nt.proto.MouseButton>) -> i32 {
+    match b { .Some(.Middle) => 1, .Some(.Right) => 2, .Some(.Back) => 3, .Some(.Forward) => 4, _ => 0 }
+}
+
+/// Tries a waiting command again.
+priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64) -> Step
+    needs { std.sys.Clock, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let i = b.tab(page)?
+    let h = b.tabs[i].host
+    match command {
+        .Navigate { .. } => {
+            if b.tabs[i].loading.is_some() { return .Later { within_ms: DOCUMENT_MS } }
+            // A failed load leaves the page that was there.
+            if !b.tabs[i].error.is_empty() { fail failure("load_failed", b.tabs[i].error.clone(), "") }
+            .Done { answer: .Navigating { document: b.tabs[i].document } }
+        }
+        .Open { url, until, timeout_ms } => {
+            if b.tabs[i].loading.is_some() { return .Later { within_ms: timeout_ms } }
+            if !b.tabs[i].error.is_empty() { fail failure("load_failed", "can't load $url: ${b.tabs[i].error}", "") }
+            if !nt.script.has_reached(h, if until == .Load { .Load } else { .Idle }) { return .Later { within_ms: timeout_ms } }
+            let ms = (std.sys.Clock.now() - since).to_f64() / 1_000_000.0
+            let opened = h.page.with() { mut p =>
+                p.update()
+                nt.proto.Answer.Opened { url: p.url.href(), title: nt.inspect.title(p), ms, gaps: gaps(p) }
+            }
+            .Done { answer: opened ?? .Done }
+        }
+        _ => .Done { answer: .Done }
+    }
+}
+
+/// Brings an answer out of a closure over the page.
+fn found<T>(move r: Option<Result<T, nt.proto.Failure>>) -> T fails { nt.proto.Failure } {
+    match move r {
+        .Some(.Ok(v)) => v
+        .Some(.Err(f)) => { fail f }
+        .None => { fail failure("internal", "the page is busy or closed", "") }
     }
 }
 
@@ -104,53 +464,175 @@ priv fn Browser.tab(b: Browser, id: u32) -> u64 fails { nt.proto.Failure } {
     fail failure("no_page", "page $id is not open", "open a URL first")
 }
 
-priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Random } fails { nt.proto.Failure } {
+priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Random, std.sys.Clock, nt.script.Js } fails { nt.proto.Failure } {
     for i in 0..b.tabs.len() {
         if b.tabs[i].id == id { return i }
     }
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
-    b.tabs.push(Tab { id, page: blank(viewport(1280, 720, 1.0)?)? })
+    let owner = b.new_owner()
+    let page = b.new_page(viewport(1280, 720, 1.0)?, owner)?
+    let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
+    nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
+    b.tabs.push(Tab { id, host, document: 0, last_document: 0, reported: 0, worlds: [], scripts: [], sessions: [], loading: .None, error: "", online_since: 0 })
     b.tabs.len() - 1
 }
 
-priv fn blank(view: nt.layout.Viewport) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
-    let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
-    let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
-    nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: true })
+priv fn Browser.close_tab(mut b: Browser, i: u64) needs { nt.script.Js } {
+    for s in b.tabs[i].sessions { nt.script.Js.close_session(s) }
+    b.drop_loading(i)
+    let host = b.tabs[i].host
+    let page = b.tabs[i].id
+    host.close(b.options.hosts)
+    b.options.hosts.release(host.group)
+    b.tabs.retain({ t => t.id != page })
+    b.waiting.retain({ w => w.e.page != page })
 }
 
-/// Chromium rounds the scaled viewport to whole device px.
+/// Forgets the document that is on its way.
+priv fn Browser.drop_loading(mut b: Browser, i: u64) {
+    let old = std.mem.replace(mut b.tabs[i].loading, .None)
+    if old is .Some(l) { let _ = b.net.with({ mut s => s.close_owner(l.owner) }) }
+}
+
+priv fn Browser.new_owner(mut b: Browser) -> u32 {
+    b.next_owner += 1
+    b.next_owner - 1
+}
+
+priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport, owner: u32) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
+    let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
+    let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
+    let p = nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: b.options.virtual_time })
+    p.join(b.net, owner)
+    p
+}
+
+/// Page time that a document may take to arrive when nobody waits for less, as Chromium gives up later.
+priv const DOCUMENT_MS: u32 = 300_000
+
+/// Asks for a new document. The page keeps the old one until the answer is here.
+priv fn Browser.navigate(mut b: Browser, i: u64, url: view str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js } fails { nt.proto.Failure }
+{
+    let page = b.tabs[i].id
+    // Whoever waits for the document before this one waits in vain.
+    if b.tabs[i].loading is .Some(l) {
+        let (document, old) = (l.document, l.url.clone())
+        b.drop_loading(i)
+        b.tell(page, .Failed { document, url: old, error: "net::ERR_ABORTED" })
+        for w in move std.mem.take(mut b.waiting) {
+            if w.e.page == page && w.e.command is .Navigate { .. } {
+                b.replies.push(nt.proto.Reply { id: w.e.id, answer: .Failed { failure: failure("load_failed", "net::ERR_ABORTED", "") }, blob: [] })
+            } else { b.waiting.push(move w) }
+        }
+    }
+    b.tabs[i].last_document += 1
+    b.tabs[i].error = ""
+    let document = b.tabs[i].last_document
+    let parsed = nt.net.Url.parse(url, .None)
+    let href = match parsed { .Some(u) => u.href(), .None => url.to_owned() }
+    b.tell(page, .Navigating { document, url: href.clone() })
+    let .Some(full) = move parsed else {
+        b.tabs[i].error = "net::ERR_INVALID_URL"
+        b.tell(page, .Failed { document, url: href, error: "net::ERR_INVALID_URL" })
+        return
+    }
+    let owner = b.new_owner()
+    let old = b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0
+    let request = b.net.with() { mut s =>
+        s.inherit(owner, old)
+        s.start(nt.net.Ask.get(full, .Document, owner, nt.net.Url.blank()))
+    }
+    b.tabs[i].loading = .Some(Loading { request: request ?? nt.net.RequestId { raw: 0 }, owner, document, url: href })
+    let _ = b.advance_document(i)?
+}
+
+/// Takes the answer for the document on its way, if it is here: puts the document in the page, or
+/// reports what went wrong and leaves the old one.
+priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js } fails { nt.proto.Failure }
+{
+    let .Some(l) = b.tabs[i].loading else { return false }
+    let (request, owner, document, url) = (l.request, l.owner, l.document, l.url.clone())
+    let news = b.net.with() { mut s =>
+        let _ = s.step(0)
+        s.take_news(owner)
+    } ?? []
+    let answer: Option<nt.net.News> = .None
+    for n in move news { if n is .Loaded { .. } || n is .Failed { .. } { answer = .Some(move n) } }
+    let reason = ""
+    match move answer {
+        .None => { return false }
+        .Some(.Loaded { id: _, head, body }) => {
+            let view = b.tabs[i].host.page.with({ mut p => p.options.viewport }) ?? viewport(1280, 720, 1.0)?
+            let next = b.new_page(view, owner)?
+            let mime = head.mime()
+            let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
+            match move shown {
+                .Ok(file) => {
+                    b.commit(i, document, move next, file, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), move mime)
+                    return true
+                }
+                .Err(e) => { reason = e.reason.clone() }
+            }
+        }
+        .Some(.Failed { id: _, reason: why, detail: _ }) => { reason = move why }
+        .Some(_) => { return false }
+    }
+    let _ = request
+    b.drop_loading(i)
+    b.tabs[i].error = reason.clone()
+    b.tell(b.tabs[i].id, .Failed { document, url, error: reason })
+    true
+}
+
+priv fn Browser.commit(mut b: Browser, i: u64, document: u32, move next: nt.page.Page, file: nt.page.Fetched, asked: nt.net.Url, move mime: str)
+    needs { std.sys.Clock, nt.script.Js }
+{
+    let page = b.tabs[i].id
+    let old = b.tabs[i].host
+    let before = old.realm({ mut r => r.time.now }) ?? 0
+    old.close(b.options.hosts)
+    let url = nt.page.with_fragment(file.url, asked)
+    b.tell(page, .Committed { document, url: url.href(), mime })
+    let host = nt.script.Host.open(move next, b.options.hosts, old.group)
+    // The new document's time starts over, and who waits has what was left.
+    let after = host.realm({ mut r => r.time.now }) ?? 0
+    for k in 0..b.waiting.len() {
+        if b.waiting[k].e.page == page { b.waiting[k].limit = after + b.waiting[k].limit.saturating_sub(before) }
+    }
+    b.tabs[i].host = host
+    b.tabs[i].document = document
+    b.tabs[i].reported = 0
+    b.tabs[i].worlds = []
+    b.tabs[i].loading = .None
+    b.tabs[i].online_since = 0
+    nt.script.begin_load(host, move url, file.bytes, file.charset)
+    for s in b.tabs[i].scripts.clone() { b.run_init(i, s) }
+}
+
+priv fn Browser.run_init(mut b: Browser, i: u64, s: InitScript) needs { nt.script.Js } {
+    let world = b.world(i, s.world)
+    if nt.script.run_script(b.tabs[i].host, world, s.source, "", 1) is .Some(v) { nt.script.Js.drop_value(v) }
+}
+
+/// The document's world with this name, which opens on first use. The page's own has none.
+priv fn Browser.world(mut b: Browser, i: u64, name: view str) -> nt.script.World needs { nt.script.Js } {
+    let h = b.tabs[i].host
+    if name.is_empty() { return h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 } }
+    for w in b.tabs[i].worlds { if w.name == name { return w.world } }
+    let world = nt.script.open_world(h, name)
+    b.tabs[i].worlds.push(NamedWorld { name: name.to_owned(), world })
+    world
+}
+
 priv fn viewport(width: u32, height: u32, dpr: f64) -> nt.layout.Viewport fails { nt.proto.Failure } {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         fail failure("bad_argument", "a viewport side must be from 1 to $MAX_SIDE CSS px, not ${width}x$height", "")
     }
     if !(dpr >= 0.25 && dpr <= 8.0) { fail failure("bad_argument", "dpr must be from 0.25 to 8, not $dpr", "") }
-    let d = dpr.to_f32()
-    let w = nt.base.Lu.from_px((width.to_f32() * d).round().to_i32())
-    let h = nt.base.Lu.from_px((height.to_f32() * d).round().to_i32())
-    nt.layout.Viewport { size: nt.base.Size { w, h }, dpr: d }
-}
-
-priv fn open(mut b: Browser, id: u32, url: str) -> nt.proto.Answer
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, nt.net.Fetcher, nt.text.Shaper } fails { nt.proto.Failure }
-{
-    let start = std.perf.now_ns()
-    let i = b.tab_or_new(id)?
-    let p = blank(b.tabs[i].page.options.viewport)?
-    p.join(b.net, b.next_owner)
-    b.next_owner += 1
-    let loaded: Result<(), nt.page.LoadFailed> = try p.load_static(url)
-    // A failed load leaves the page that was there.
-    if loaded is .Err(e) {
-        p.leave()
-        fail failure("load_failed", "can't load $url: ${e.reason}", "")
-    }
-    p.update()
-    let ms = (std.perf.now_ns() - start).to_f64() / 1_000_000.0
-    let reply = nt.proto.Answer.Opened { url: p.url.href(), title: nt.inspect.title(p), ms, gaps: gaps(p) }
-    b.tabs[i].page.leave()
-    b.tabs[i].page = move p
-    move reply
+    let size = nt.base.Size { w: nt.base.Lu.from_px(width.to_i32()), h: nt.base.Lu.from_px(height.to_i32()) }
+    nt.layout.Viewport { size, dpr: dpr.to_f32() }
 }
 
 /// A URL as typed: something without a scheme is a path from `cwd`.

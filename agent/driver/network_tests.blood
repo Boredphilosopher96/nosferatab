@@ -1,0 +1,103 @@
+/// Pages that wait for a server.
+namespace nt.driver
+
+/// Requests that have no answer yet, and how often the network was looked at.
+struct Line { requests: Box<Vec<(nt.net.RequestId, str)>>, looks: u64 }
+
+fn with_line<R>(h: u64, f: (mut Line) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Line>(h, std.hot.box_key<Line>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let r = f(mut slot)
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Answers at the fifth look. Never answers `/never`, and refuses `/refused`.
+layer Slow(h: u64): nt.net.Fetcher {
+    fn start(move request: nt.net.Request) {
+        let (id, url) = (request.id, request.url.clone())
+        let _ = with_line(h) { mut l =>
+            l.looks = 0
+            let v = l.requests.view_of_mut()
+            v[0].push((id, url.clone()))
+        }
+    }
+    fn cancel(id: nt.net.RequestId) {
+        let _ = with_line(h) { mut l =>
+            let v = l.requests.view_of_mut()
+            v[0].retain({ r => r.0 != id })
+        }
+    }
+    fn poll(_wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let ready = with_line(h) { mut l =>
+            l.looks += 1
+            if l.looks < 5 { return [] }
+            let all: Vec<(nt.net.RequestId, str)> = []
+            let v = l.requests.view_of_mut()
+            std.mem.swap(mut all, mut v[0])
+            let ready: Vec<(nt.net.RequestId, str)> = []
+            for r in move all { if r.1.ends_with("/never") { v[0].push(move r) } else { ready.push(move r) } }
+            ready
+        } ?? []
+        for (id, url) in ready {
+            if url.ends_with("/refused") {
+                out.push(.Failed { id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" })
+                continue
+            }
+            out.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "", headers: [nt.net.Header { name: "content-type", value: "text/html" }] })
+            out.push(.Data { id, bytes: std.bytes.of_str("<title>$url</title>") })
+            out.push(.Finished { id, timing: nt.net.Timing.none(), received: 0 })
+        }
+    }
+}
+
+fn send(mut b: Browser, id: u64, page: u32, move command: nt.proto.Command) { b.submit(nt.proto.Envelope { id, page, command: move command }) }
+
+fn open_of(url: str, timeout_ms: u32) -> nt.proto.Command { .Open { url: url.clone(), until: .Load, timeout_ms } }
+
+/// The next reply, as its id and a title or a failure.
+fn next_reply(mut b: Browser) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
+{
+    while b.replies.is_empty() {
+        match b.turn() {
+            .Ran => {}
+            .Wait { until, network: _ } => b.wait(until)
+            .Idle => { return "nothing" }
+        }
+    }
+    let r = b.replies.remove(0) ?? nt.proto.Reply { id: 0, answer: .Done, blob: [] }
+    match r.answer {
+        .Opened { title, .. } => "${r.id} $title"
+        .Failed { failure } => "${r.id} ${failure.code} ${failure.message}"
+        .Navigating { document } => "${r.id} document $document"
+        _ => "${r.id}"
+    }
+}
+
+test "a page that waits for a server holds up nobody" {
+    let line = std.hot.box_new(Line { requests: Box.new([]), looks: 0 })
+    provide { std.sys.Host, Slow(line), std.tasks.PoolTasks, nt.script.Js.Off, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
+        let b = a_browser("/")
+        send(mut b, 1, 1, open_of("http://shop.test/one", 5000))
+        send(mut b, 2, 2, open_of("data:text/html,<title>quick</title>", 5000))
+        assert next_reply(mut b) == "2 quick"
+        assert next_reply(mut b) == "1 http://shop.test/one"
+        // The old page stays when the new one doesn't come.
+        send(mut b, 3, 1, open_of("http://shop.test/refused", 5000))
+        assert next_reply(mut b) == "3 load_failed can't load http://shop.test/refused: net::ERR_CONNECTION_REFUSED"
+        assert b.tabs[0].host.page.with({ mut p => p.url.href() }) == .Some("http://shop.test/one")
+        send(mut b, 4, 1, open_of("http://shop.test/never", 30))
+        assert next_reply(mut b).starts_with("4 timeout")
+        // A later navigation takes the place of one on its way.
+        send(mut b, 5, 1, .Navigate { url: "http://shop.test/never", referrer: "" })
+        send(mut b, 6, 1, .Navigate { url: "http://shop.test/two", referrer: "" })
+        assert next_reply(mut b) == "5 load_failed net::ERR_ABORTED"
+        assert next_reply(mut b) == "6 document 5"
+        b.close()
+    }
+}
