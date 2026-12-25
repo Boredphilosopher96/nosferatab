@@ -219,14 +219,23 @@ flowchart LR
 
 ### Device pixels
 
-**At a device pixel ratio of 2, where does a 0.5 px border go?** If layout works in CSS px and the
-raster scales by 2, boxes snap to whole CSS px and that border disappears or doubles. Chromium
-applies the ratio first, so a CSS px is just another unit, and snapping happens on real pixels.
+**At a device pixel ratio of 2, where does a 0.5 px border go?** Two answers are possible. Style can
+multiply every length by the ratio, so that boxes snap to real pixels and the border is one pixel
+wide. Or layout can work in CSS px and only the raster scales by 2, so that boxes snap to whole CSS px
+and the border is two pixels wide.
 
-We do the same. Style multiplies lengths and font sizes by the ratio as it computes them. Layout,
-paint and raster know only device px. Whatever answers in CSS px divides on the way out:
-`getBoundingClientRect`, `getComputedStyle`, input coordinates, `geometry.json`, and the agent
-commands. That conversion belongs to `nt.page`, in one place. At a ratio of 1, nothing changes.
+Chromium does both. A window on a real 2x display multiplies first. Under
+`Emulation.setDeviceMetricsOverride`, which Playwright and Puppeteer use for `deviceScaleFactor`, it
+lays out in CSS px and scales the raster. Our references are made that way, and 17 of the 20 fixtures
+with a 2x variant have the same boxes at both ratios. In one of the others `srcset` picks another
+image. In the other two some form controls, or the lines around them, differ by 1 to 6 px; why is not
+known yet.
+
+So every length from style to the display list is in CSS px, and `raster_page` takes the ratio as its
+scale. Besides the raster, the ratio matters only to media queries, `devicePixelRatio` and the choice
+of an image from `srcset`. A change of ratio alone needs no new layout. We don't match a Chromium
+started with `--force-device-scale-factor` or run on a real 2x display, where fractional sizes snap
+differently.
 
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
