@@ -47,6 +47,13 @@ priv struct Layer {
     /// Row in `Plan.matrices` that applies to the box and all that is in it, or 0. `clip` lies
     /// outside of it; clips below `clip` are inside.
     matrix: u32
+    /// Row in `Plan.solids`: how the box maps to the page with its depth, or 0 outside of 3D scenes. It
+    /// includes the boxes around it that share the scene, and so does `matrix`.
+    solid: u32
+    /// It shares the space of the layer around it.
+    in_scene: bool
+    /// What is in it shares its space.
+    keeps_depth: bool
     /// Something in it blends with what is below, but not beyond this stacking context.
     isolates: bool
 }
@@ -74,6 +81,7 @@ priv struct Plan {
     /// How the insides of transformed boxes map to what is around them. Row 0 changes nothing. One
     /// that can't be inverted hides the box.
     matrices: Vec<Matrix>
+    solids: Vec<Matrix4>
     /// What each fragment and all it contains can draw on, inside its own transform and
     /// filters. Only for a page with groups, otherwise empty.
     inks: Vec<RectF>
@@ -168,8 +176,8 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     let p = Plan {
         places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
-        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, matrix: 0, isolates: false }]
-        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None, start: .None }], order: [], lists: [], matrices: [Matrix.identity()], inks: [], view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, dpr: 1.0, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false }]
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None, start: .None }], order: [], lists: [], matrices: [Matrix.identity()], solids: [IDENTITY], inks: [], view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, dpr: 1.0, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     let root = nt.base.NodeId.none()
     if tree.fragments.len() > 1 { root = tree.fragments[tree.fragments[0].first_child.to_u64()].node }
@@ -202,12 +210,23 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     p
 }
 
-/// The matrix of a transformed box, if it changes anything. Moves the box to whole px unless the
+/// The nearest box that holds fragment `i`, past lines.
+priv fn box_around(tree: nt.layout.Tree, i: u64) -> u64 {
+    let at = tree.fragments[i].parent.raw.to_u64()
+    while at != 0 && tree.fragments[at].kind == .Line { at = tree.fragments[at].parent.raw.to_u64() }
+    at
+}
+
+/// The matrix of a transformed box within `scene`, if it has any or `always`. Moves the box to whole px unless the
 /// transform only moves it: Blink's CanPropagateSubpixelAccumulation.
-priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, mut here: Place) -> Option<Matrix> {
+priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, mut here: Place, scene: Matrix4, always: bool) -> Option<Matrix4> {
     let id = tree.fragments[i].style
     let r = tree.fragments[i].rect
-    let own = own_matrix(styles, id, r.w.to_f64().to_f32(), r.h.to_f64().to_f32())?
+    let own = IDENTITY
+    match own_matrix(styles, id, r.w.to_f64().to_f32(), r.h.to_f64().to_f32()) {
+        .Some(m) => { own = m }
+        .None => if !always { return .None }
+    }
     let m = own.m
     let straight = m[1] == 0.0 && m[2] == 0.0 && m[4] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[12] == 0.0
         && m[13] == 0.0 && m[14] == 0.0
@@ -215,9 +234,7 @@ priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i
     if !straight || m[5] != 1.0 { here.y = nt.base.Lu.from_px(here.y.round()) }
     let up = p.places[tree.fragments[i].parent.raw.to_u64()]
     let whole = placed(styles, tree, i, own, nt.base.Point { x: here.x, y: here.y }, nt.base.Point { x: up.x, y: up.y })
-    if hides_back(styles, id) && shows_back(whole) { return .Some(Matrix { m: [0.0; 9] }) }
-    let out = flat(whole)
-    if out == Matrix.identity() { .None } else { .Some(out) }
+    .Some(scene.then(whole))
 }
 
 /// PaintLayer::HasNonIsolatedDescendantWithBlendMode. The page itself needs no mark.
@@ -230,13 +247,19 @@ priv fn Plan.find_isolation(mut p: Plan, styles: nt.style.Styles, tree: nt.layou
 
 /// The transform `own` of fragment `i` about its origin, with its parent's perspective. `at` and `up`
 /// are where the fragment and its parent are on the page.
-priv fn placed(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, own: Matrix4, at: nt.base.Point, up: nt.base.Point) -> Matrix4 {
+priv fn placed(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, own: Matrix4, at: nt.base.Point, parent_at: nt.base.Point) -> Matrix4 {
+    let up = parent_at
     let id = tree.fragments[i].style
     let r = tree.fragments[i].rect
     let (ox, oy, oz) = position_in(styles, id, nt.css.prop.TRANSFORM_ORIGIN, r.w.to_f64().to_f32(), r.h.to_f64().to_f32())
     let whole = about(own, at.x.to_f64() + ox, at.y.to_f64() + oy, oz)
-    // The parent's perspective acts on this box's depth.
-    let parent = tree.fragments[tree.fragments[i].parent.raw.to_u64()]
+    // The perspective of the box around it acts on this box's depth.
+    let k = tree.fragments[i].parent.raw.to_u64()
+    while k != 0 && tree.fragments[k].kind == .Line {
+        up = nt.base.Point { x: up.x.sub(tree.fragments[k].rect.x), y: up.y.sub(tree.fragments[k].rect.y) }
+        k = tree.fragments[k].parent.raw.to_u64()
+    }
+    let parent = tree.fragments[k]
     if rare_value(styles, parent.style, nt.css.prop.PERSPECTIVE) is .Some(v) && length_in(v, 0.0) is .Some(depth) {
         let (px, py, _) = position_in(styles, parent.style, nt.css.prop.PERSPECTIVE_ORIGIN, parent.rect.w.to_f64().to_f32(), parent.rect.h.to_f64().to_f32())
         whole = about(viewing(depth.to_f64()), up.x.to_f64() + px, up.y.to_f64() + py, 0.0).then(whole)
@@ -259,7 +282,7 @@ priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tre
     let any = false
     for l in p.layers {
         let id = tree.fragments[l.fragment.to_u64()].style
-        if l.isolates || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_) { any = true }
+        if l.keeps_depth || l.isolates || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_) { any = true }
     }
     if !any { return }
     p.inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
@@ -267,19 +290,26 @@ priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tre
     // Children come after their parents.
     for back in 1..p.places.len() {
         let i = p.places.len() - back
-        p.join_ink(styles, tree, tree.fragments[i].parent.raw.to_u64(), i)
+        p.join_ink(styles, tree, tree.fragments[i].parent.raw.to_u64(), i, false)
     }
     // A box taken out of the flow can hang elsewhere than the group that it is drawn in.
     for back in 1..p.layers.len() {
         let l = p.layers[p.layers.len() - back]
-        p.join_ink(styles, tree, p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64())
+        p.join_ink(styles, tree, p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64(), true)
     }
 }
 
-priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, to: u64, from: u64) {
-    let a = p.inks[to]
+priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, into: u64, from: u64, by_context: bool) {
+    let to = into
     let b = p.inks[from]
     let row = p.places[from].layer.to_u64()
+    if p.layers[row].in_scene {
+        // The matrix covers the whole scene, so this goes to what is around the scene.
+        while p.layers[row].in_scene { row = p.layers[row].context.to_u64() }
+        to = if by_context { p.layers[p.layers[row].context.to_u64()].fragment.to_u64() } else { tree.fragments[p.layers[row].fragment.to_u64()].parent.raw.to_u64() }
+        row = p.places[from].layer.to_u64()
+    }
+    let a = p.inks[to]
     if row != 0 { b = p.matrices[p.layers[row].matrix.to_u64()].bounds(filtered_ink(filters_of(styles, tree.fragments[from].style).view_of(), b)) }
     if !b.is_empty() { p.inks[to] = if a.is_empty() { b } else { a.union(b) } }
 }
@@ -358,11 +388,24 @@ priv fn Plan.place(
         }
         let z = if has_z { look.z_index ?? 0 } else { 0 }
         let matrix: u32 = 0
-        if transforms && p.matrix_of(styles, tree, i, mut here) is .Some(m) {
-            matrix = p.matrices.len().to_u32()
-            p.matrices.push(m)
+        let solid: u32 = 0
+        let outer = p.places[box_around(tree, i)].layer.to_u64()
+        let in_scene = transforms && p.layers[outer].keeps_depth && outer.to_u32() == within
+        let keeps_depth = kind != .Inline && !(own && node == root) && preserves_depth(styles, id)
+        if transforms && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { IDENTITY }, in_scene || keeps_depth) is .Some(m) {
+            let shown = flat(m)
+            // A box that keeps depth hides its own back alone, when it is drawn.
+            if hides_back(styles, id) && shows_back(m) && !keeps_depth { shown = Matrix { m: [0.0; 9] } }
+            if in_scene || keeps_depth {
+                solid = p.solids.len().to_u32()
+                p.solids.push(m)
+            }
+            if shown != Matrix.identity() {
+                matrix = p.matrices.len().to_u32()
+                p.matrices.push(shown)
+            }
         }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, matrix, isolates: false })
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, matrix, solid, in_scene, keeps_depth, isolates: false })
         p.widen_clips(within, here.clip)
         here.layer = row
         if stacks { within = row }
@@ -477,7 +520,6 @@ priv fn note_group(g: nt.style.RareGroup, node: nt.base.NodeId, mut ledger: nt.b
         if v.prop.raw == nt.css.prop.BACKGROUND_CLIP && has_border_area(v.value) { ledger.note(.Paint, .Visual, "paint.background-clip", node) }
         if v.prop.raw == nt.css.prop.FILTER && has_url(v.value) { ledger.note(.Paint, .Visual, "paint.filter-url", node) }
         if v.prop.raw == nt.css.prop.MASK_IMAGE && has_url(v.value) { ledger.note(.Paint, .Visual, "paint.mask-image", node) }
-        if v.prop.raw == nt.css.prop.TRANSFORM_STYLE && v.value.is_kw(nt.css.kw.PRESERVE_3D) { ledger.note(.Paint, .Visual, "paint.preserve-3d", node) }
         if !is_gap(v.prop.raw) || v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL) || v.value.is_kw(nt.css.kw.AUTO) { continue }
         ledger.note(.Paint, .Visual, "paint.property.${v.prop.name()}", node)
     }
