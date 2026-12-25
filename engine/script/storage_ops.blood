@@ -1,0 +1,171 @@
+/// `localStorage`, `sessionStorage` and `document.cookie`. After Blink's modules/storage/storage_area.cc,
+/// cached_storage_area.cc and core/loader/cookie_jar.cc.
+namespace nt.script
+
+const LOCAL_STORAGE: u32 = 0x5000
+const SESSION_STORAGE: u32 = 0x5001
+const STORAGE_LENGTH: u32 = 0x5002
+const STORAGE_KEY: u32 = 0x5003
+const STORAGE_GET: u32 = 0x5004
+const STORAGE_SET: u32 = 0x5005
+const STORAGE_REMOVE: u32 = 0x5006
+const STORAGE_CLEAR: u32 = 0x5007
+const STORAGE_NAMED: u32 = 0x5008
+const STORAGE_KEYS: u32 = 0x5009
+const STORAGE_DELETE: u32 = 0x500a
+const COOKIE: u32 = 0x5010
+const COOKIE_ENABLED: u32 = 0x5011
+
+/// Bytes of UTF-16 that one origin may store, keys included.
+pub const STORAGE_QUOTA: u64 = 10 * 1024 * 1024
+
+/// What one origin stored.
+pub struct Area { pub origin: str, pub is_session: bool, pub items: std.SecureMap<str, str>, priv used: u64 }
+
+/// The storage areas of a browser context. An area's index is the id of its `Storage` object.
+pub struct Stores { pub areas: Vec<Area>, priv key: std.crypto.SipKey }
+
+pub fn Stores.new(key: std.crypto.SipKey) -> Stores { Stores { areas: [], key } }
+
+/// The area of an origin, made on first use.
+pub fn Stores.area(mut s: Stores, origin: view str, is_session: bool) -> u32 {
+    for i in 0..s.areas.len() { if s.areas[i].is_session == is_session && s.areas[i].origin == origin { return i.to_u32() } }
+    s.areas.push(Area { origin: origin.to_owned(), is_session, items: std.SecureMap.with_key(s.key), used: 0 })
+    (s.areas.len() - 1).to_u32()
+}
+
+priv fn stored_size(s: view str) -> u64 { utf16_len(s) * 2 }
+
+/// False when the origin's quota does not allow it. Then nothing changes.
+pub fn Area.set(mut a: Area, key: view str, value: view str) -> bool {
+    let size = stored_size(value)
+    let used = a.used
+    match a.items.get_view_str(key) {
+        .Some(old) => {
+            if old == value { return true }
+            used -= stored_size(old)
+        }
+        .None => { size += stored_size(key) }
+    }
+    // Making something smaller always works, as in Chromium.
+    if used + size > STORAGE_QUOTA && used + size > a.used { return false }
+    a.used = used + size
+    a.items.insert(key.to_owned(), value.to_owned())
+    true
+}
+
+pub fn Area.remove(mut a: Area, key: view str) {
+    if a.items.remove(key.to_owned()) is .Some(old) { a.used -= stored_size(key) + stored_size(old) }
+}
+
+pub fn Area.clear(mut a: Area) {
+    a.items.clear()
+    a.used = 0
+}
+
+priv fn storage_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    g(mut t, "length", STORAGE_LENGTH)
+    m(mut t, "key", "l", STORAGE_KEY)
+    m(mut t, "getItem", "S", STORAGE_GET)
+    m(mut t, "setItem", "SS", STORAGE_SET)
+    m(mut t, "removeItem", "S", STORAGE_REMOVE)
+    m(mut t, "clear", "", STORAGE_CLEAR)
+    t.push(row("", .Named, STORAGE_NAMED, "S"))
+    t.push(row("", .NamedSet, STORAGE_SET, "SS"))
+    t.push(row("", .NamedDelete, STORAGE_DELETE, "S"))
+    t.push(row("", .NamedKeys, STORAGE_KEYS, ""))
+    t
+}
+
+priv fn open_storage(c: Call) needs { Js } {
+    let origin = c.host.page.with({ mut p => origin_of(p.url) }) ?? "null"
+    if origin == "null" { return Js.throw_dom("SecurityError", "Access is denied for this document.") }
+    let id = c.host.with_web({ mut w => w.stores.area(origin, c.op == SESSION_STORAGE) })
+    ret_single(c, STORAGE, id ?? 0)
+}
+
+/// Runs `f` on the area that `this` names.
+priv fn with_area<R>(c: Call, f: (mut Area) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<WebSlot>(c.host.web, WEB_KEY) {
+        .Claimed(ticket) => {
+            let (lease, slot) = std.hot.box_open(move ticket)
+            let s = slot.inner.view_of_mut()
+            let id = c.this.at.to_u64()
+            let r = if id < s[0].stores.areas.len() { Option.Some(f(mut s[0].stores.areas[id])) } else { Option.None }
+            std.hot.box_restore(move lease, move slot)
+            r
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+priv fn storage_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let key = arg_text(args, 0, text)
+    match c.op & ~SETS {
+        LOCAL_STORAGE | SESSION_STORAGE => open_storage(c)
+        STORAGE_LENGTH => Js.ret_number((with_area(c, { mut a => a.items.len() }) ?? 0).to_f64())
+        STORAGE_KEY => {
+            let i = arg_u32(args, 0).to_u64()
+            let _ = with_area(c) { mut a => if i < a.items.len() { Js.ret_text(a.items.keys_view()[i]) } else { Js.ret_null() } }
+        }
+        STORAGE_GET | STORAGE_NAMED => {
+            let _ = with_area(c) { mut a =>
+                match a.items.get_view_str(key) {
+                    .Some(v) => Js.ret_text(v)
+                    .None => if c.op == STORAGE_GET { Js.ret_null() } else { Js.ret_missing() }
+                }
+            }
+        }
+        STORAGE_SET => {
+            if with_area(c, { mut a => a.set(key, arg_text(args, 1, text)) }) == .Some(false) {
+                Js.throw_dom("QuotaExceededError", "Setting the value of '$key' exceeded the quota.")
+            } else { Js.ret_undefined() }
+        }
+        STORAGE_REMOVE => { let _ = with_area(c, { mut a => a.remove(key) }) }
+        STORAGE_DELETE => {
+            // A property that a script put on the object itself goes the usual way.
+            if with_area(c, { mut a => a.items.contains(key) }) != .Some(true) { return Js.ret_missing() }
+            let _ = with_area(c, { mut a => a.remove(key) })
+            Js.ret_bool(true)
+        }
+        STORAGE_CLEAR => { let _ = with_area(c, { mut a => a.clear() }) }
+        STORAGE_KEYS => {
+            let keys = with_area(c, { mut a => a.items.keys() }) ?? []
+            ret_texts(c, keys)
+        }
+        COOKIE => cookie_call(c, args, text)
+        COOKIE_ENABLED => Js.ret_bool(true)
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// Answers with an array of strings.
+priv fn ret_texts(c: Call, all: [str]) needs { Js } {
+    let items = [Js.text(s) for s in all]
+    let list = Js.array(c.world, items)
+    for v in items { Js.drop_value(v) }
+    ret_own(list)
+}
+
+/// Page time as a date, in ms since 1970.
+priv fn wall_ms(h: Host) -> f64 { h.realm({ mut r => r.started_ms + r.now_ms() }) ?? 0.0 }
+
+priv fn cookie_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let url = c.host.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank()
+    if origin_of(url) == "null" && url.scheme != "about" {
+        return Js.throw_dom("SecurityError", if url.scheme == "data" { "Cookies are disabled inside 'data:' URLs." } else { "Access is denied for this document." })
+    }
+    let now = wall_ms(c.host)
+    // Only http and https have cookies. Elsewhere writing does nothing.
+    let is_http = url.scheme == "http" || url.scheme == "https"
+    let found = c.host.with_web() { mut w =>
+        if c.op & SETS != 0 {
+            if is_http { let _ = w.cookies.set(url, arg_text(args, 0, text), now, true) }
+            return ""
+        }
+        if is_http { w.cookies.header(url, now, true) } else { "" }
+    }
+    if c.op & SETS == 0 { Js.ret_text(found ?? "") }
+}
