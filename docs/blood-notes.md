@@ -58,3 +58,7 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   `--release`.
 - `row.split("|")` gives views of a `const` text: take them with `[p.clone() for p in ...]`, not `.collect()`.
 - `Vec.insert` can fail with `std.NotFound`, unlike `push`. A function that calls a service says `needs { ... }`, and lint reports one that says so in vain.
+- **`priv fn T.f` can be called only in its own file,** even when `T` is `priv` to the namespace, and
+  the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
+- **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.
+- **`r#"..."#` strings don't interpolate** `${x}`.
