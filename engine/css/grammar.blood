@@ -1,0 +1,249 @@
+/// Matches tokens against the compiled grammar of `tools/css-grammar.txt` and builds the value. The
+/// first alternative that matches wins. A part that fails gives back its tokens and results.
+namespace nt.css
+
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Lengths without a unit and colors without `#`, in the properties that allow them.
+    pub quirks: bool = false
+    /// The user agent sheet may use `-internal-` names.
+    pub user_agent: bool = false
+}
+
+/// The tokens of one value, with white space skipped.
+@derive(Copy)
+pub struct Reader {
+    pub src: [u8]
+    priv rest: Tokenizer
+    /// The token to read next.
+    pub now: Token
+    pub options: ParseOptions
+    /// Functions and brackets around `now`.
+    priv depth: u8
+}
+
+/// Where a reader stood, to go back to.
+@derive(Copy)
+pub struct Mark { at: u64, now: Token, depth: u8 }
+
+@inline pub fn Reader.mark(r: Reader) -> Mark { Mark { at: r.rest.at, now: r.now, depth: r.depth } }
+@inline pub fn Reader.back(mut r: Reader, m: Mark) {
+    r.rest.at = m.at
+    r.now = m.now
+    r.depth = m.depth
+}
+
+/// Values that nest deeper are invalid.
+priv const MAX_DEPTH: u8 = 32
+/// Longer lists are cut off as invalid, so that a hostile sheet can't grow one value without bound.
+priv const MAX_ITEMS: u64 = 65536
+
+pub fn Reader.over(src: [u8], span: Span, options: ParseOptions) -> Reader {
+    let rest = Tokenizer.over(src, span)
+    let now = next_solid(mut rest)
+    Reader { src, rest, now, options, depth: 0 }
+}
+
+priv fn next_solid(mut t: Tokenizer) -> Token {
+    let k = t.next()
+    while k.kind == .Whitespace { k = t.next() }
+    k
+}
+
+@inline pub fn Reader.step(mut r: Reader) { r.now = next_solid(mut r.rest) }
+@inline pub fn Reader.at_end(r: Reader) -> bool { r.now.kind == .Eof }
+@inline pub fn Reader.is_delim(r: Reader, c: u8) -> bool { r.now.kind == .Delim && r.now.delim == c }
+/// The name that `now` spells.
+pub fn Reader.text(r: Reader) -> str { text_of(r.src, r.now) }
+
+/// The keyword number of an identifier or function name, or 0.
+pub fn Reader.word(r: Reader) -> u16 {
+    let k = r.now
+    if k.kind != .Ident && k.kind != .Function { return 0 }
+    let found = if k.flags & ESCAPED != 0 {
+        let t = text_of(r.src, k)
+        kw_find(t)
+    } else { kw_find(r.src[k.text.to_u64()..k.text_end.to_u64()]) }
+    match found {
+        .Some(w) => w.raw
+        .None => 0
+    }
+}
+
+@inline pub fn Reader.is_word(r: Reader, raw: u16) -> bool { r.now.kind == .Ident && r.word() == raw }
+pub fn Reader.take_word(mut r: Reader, raw: u16) -> bool {
+    if !r.is_word(raw) { return false }
+    r.step()
+    true
+}
+
+/// Enters the function or bracket at `now`. False when it nests too deep.
+pub fn Reader.open(mut r: Reader) -> bool {
+    if r.depth >= MAX_DEPTH { return false }
+    r.depth += 1
+    r.step()
+    true
+}
+
+/// Leaves a function. The end of the value closes everything, as the standard says.
+pub fn Reader.close(mut r: Reader) -> bool {
+    if r.now.kind != .RParen && r.now.kind != .Eof { return false }
+    r.depth -= 1
+    r.step()
+    true
+}
+
+// These match the numbers in tools/gen-css.py.
+priv const G_KWS: u16 = 1
+priv const G_TYPE: u16 = 2
+priv const G_SEQ: u16 = 3
+priv const G_ALT: u16 = 4
+priv const G_ANY: u16 = 5
+priv const G_ALL: u16 = 6
+priv const G_OPT: u16 = 7
+priv const G_REP: u16 = 8
+priv const G_REPC: u16 = 9
+priv const G_FUNC: u16 = 10
+priv const G_EMIT: u16 = 11
+priv const G_SKIP: u16 = 12
+priv const G_SLASH: u16 = 13
+priv const G_SKIP_COMMA: u16 = 14
+priv const G_PUT_COMMA: u16 = 15
+priv const G_COMMA: u16 = 16
+
+@inline priv fn word_at(i: u64) -> u16 { GRAMMAR[i] }
+@inline priv fn node_at(i: u64) -> u64 { GRAMMAR[i].to_u64() }
+
+/// Matches the grammar node at `node`. On failure `r` and `out` are as before.
+pub fn match_node(mut r: Reader, node: u64, mut out: Vec<Value>) -> bool {
+    let start = r.mark()
+    let had = out.len()
+    if try_node(mut r, node, mut out) && out.len() < MAX_ITEMS { return true }
+    r.back(start)
+    out.truncate(had)
+    false
+}
+
+priv fn try_node(mut r: Reader, node: u64, mut out: Vec<Value>) -> bool {
+    match word_at(node) {
+        G_KWS => {
+            let w = if r.now.kind == .Ident { r.word() } else { 0 }
+            if w == 0 { return false }
+            for i in 0..node_at(node + 1) {
+                if word_at(node + 2 + i) == w {
+                    out.push(Value.kw(w))
+                    r.step()
+                    return true
+                }
+            }
+            false
+        }
+        G_TYPE => match_type(mut r, word_at(node + 1), word_at(node + 2), mut out)
+        G_SEQ => {
+            for i in 0..node_at(node + 1) {
+                if !match_node(mut r, node_at(node + 2 + i), mut out) { return false }
+            }
+            true
+        }
+        G_ALT => {
+            for i in 0..node_at(node + 1) {
+                if match_node(mut r, node_at(node + 2 + i), mut out) { return true }
+            }
+            false
+        }
+        G_ANY => match_unordered(mut r, node, false, mut out)
+        G_ALL => match_unordered(mut r, node, true, mut out)
+        G_OPT => {
+            let _ = match_node(mut r, node_at(node + 1), mut out)
+            true
+        }
+        G_REP | G_REPC => {
+            let commas = word_at(node) == G_REPC
+            let least = node_at(node + 1)
+            let most = node_at(node + 2)
+            let most = if most == 0xffff { std.u64.MAX } else { most }
+            let n: u64 = 0
+            while n < most {
+                let before = r.mark()
+                let had = out.len()
+                if commas && n > 0 {
+                    if r.now.kind != .Comma { break }
+                    r.step()
+                    out.push(.Comma)
+                }
+                // An item that reads nothing would repeat for ever.
+                if !match_node(mut r, node_at(node + 3), mut out) || r.now.start == before.now.start {
+                    r.back(before)
+                    out.truncate(had)
+                    break
+                }
+                n += 1
+                if out.len() >= MAX_ITEMS { return false }
+            }
+            n >= least
+        }
+        G_FUNC => {
+            if r.now.kind != .Function || r.word() != word_at(node + 1) { return false }
+            if !r.open() { return false }
+            let inner: Vec<Value> = []
+            if !match_node(mut r, node_at(node + 2), mut inner) || !r.close() { return false }
+            out.push(Value.func(word_at(node + 1), split_commas(move inner)))
+            true
+        }
+        G_EMIT => {
+            out.push(Value.kw(word_at(node + 1)))
+            true
+        }
+        G_SKIP => r.take_word(word_at(node + 1))
+        G_SLASH => {
+            if !r.is_delim('/') { return false }
+            r.step()
+            out.push(.Slash)
+            true
+        }
+        G_SKIP_COMMA | G_COMMA => {
+            if r.now.kind != .Comma { return false }
+            r.step()
+            if word_at(node) == G_COMMA { out.push(.Comma) }
+            true
+        }
+        G_PUT_COMMA => {
+            out.push(.Comma)
+            true
+        }
+        _ => false
+    }
+}
+
+/// `a || b` and `a && b`: any order in, the order of the grammar out.
+priv fn match_unordered(mut r: Reader, node: u64, all: bool, mut out: Vec<Value>) -> bool {
+    let n = node_at(node + 1)
+    let found: Vec<Vec<Value>> = []
+    for _ in 0..n { found.push([]) }
+    let done: u32 = 0
+    let progress = true
+    while progress {
+        progress = false
+        for i in 0..n {
+            if done >> i.to_u32() & 1 == 1 { continue }
+            let child = node_at(node + 2 + i)
+            // An optional part matches nothing at any time, so ask for its content.
+            let child = if word_at(child) == G_OPT { node_at(child + 1) } else { child }
+            let part: Vec<Value> = []
+            if match_node(mut r, child, mut part) {
+                found[i] = move part
+                done = done | 1u32 << i.to_u32()
+                progress = true
+                break
+            }
+        }
+    }
+    if done == 0 { return false }
+    if all {
+        for i in 0..n {
+            if done >> i.to_u32() & 1 == 0 && word_at(node_at(node + 2 + i)) != G_OPT { return false }
+        }
+    }
+    for part in move found { out.append_move(move part) }
+    true
+}

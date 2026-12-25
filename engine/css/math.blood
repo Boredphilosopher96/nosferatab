@@ -1,0 +1,421 @@
+/// `calc()` and the other math functions. Sums and products are simplified while parsing: like units
+/// add up, and a factor is multiplied into a sum. What is left are lists and functions of [[Value]],
+/// which `fold_math` finishes once relative units are known. Follows `core/css/css_math_expression_node.cc`.
+namespace nt.css
+
+/// What a math expression measures.
+@derive(Copy, Eq, Show)
+pub enum Kind { Number, Length, Percent, LengthPercent, Angle, Time, Frequency, Resolution, Flex, Invalid }
+
+pub fn Unit.kind(u: Unit) -> Kind {
+    match u {
+        .Number | .Integer => .Number
+        .Percent => .Percent
+        .Deg | .Grad | .Rad | .Turn => .Angle
+        .S | .Ms => .Time
+        .Hz | .Khz => .Frequency
+        .Dppx | .X | .Dpi | .Dpcm => .Resolution
+        .Fr => .Flex
+        _ => .Length
+    }
+}
+
+/// How many of the canonical unit (px, deg, s, Hz, dppx) one `u` is, or 0 when it depends on context.
+pub fn Unit.scale(u: Unit) -> f64 {
+    match u {
+        .Px | .Number | .Integer | .Percent | .Deg | .S | .Hz | .Dppx | .X | .Fr => 1.0
+        .Cm => 96.0 / 2.54
+        .Mm => 96.0 / 25.4
+        .Q => 96.0 / 101.6
+        .In => 96.0
+        .Pt => 96.0 / 72.0
+        .Pc => 16.0
+        .Grad => 0.9
+        .Rad => 180.0 / std.f64.PI
+        .Turn => 360.0
+        .Ms => 0.001
+        .Khz => 1000.0
+        .Dpi => 1.0 / 96.0
+        .Dpcm => 2.54 / 96.0
+        _ => 0.0
+    }
+}
+
+pub fn Kind.unit(k: Kind) -> Unit {
+    match k {
+        .Length | .LengthPercent => .Px
+        .Percent => .Percent
+        .Angle => .Deg
+        .Time => .S
+        .Frequency => .Hz
+        .Resolution => .Dppx
+        .Flex => .Fr
+        .Number | .Invalid => .Number
+    }
+}
+
+/// The value in its canonical unit, if that needs no context.
+pub fn canonical(value: f64, unit: Unit) -> Value {
+    let k = unit.scale()
+    if k == 0.0 { Value.num(value, unit) } else { Value.num(value * k, unit.kind().unit()) }
+}
+
+priv fn join(a: Kind, b: Kind) -> Kind {
+    if a == b { return a }
+    let lengths = (a is .Length | .Percent | .LengthPercent) && (b is .Length | .Percent | .LengthPercent)
+    if lengths { .LengthPercent } else { .Invalid }
+}
+
+/// The kind of a math value or of a plain number.
+pub fn kind_of(v: Value) -> Kind {
+    match v {
+        .Num { unit, .. } => unit.kind()
+        .List { sep, items } => {
+            if sep == .Times {
+                let k = Kind.Number
+                for i in items {
+                    let ki = kind_of(i)
+                    if ki != .Number { k = if k == .Number { ki } else { .Invalid } }
+                }
+                return k
+            }
+            if sep != .Plus || items.len() == 0 { return .Invalid }
+            kind_of_all(items)
+        }
+        .Func { name, args } => match name.raw {
+            nt.css.kw.SIGN | nt.css.kw.SIN | nt.css.kw.COS | nt.css.kw.TAN | nt.css.kw.POW | nt.css.kw.SQRT | nt.css.kw.LOG | nt.css.kw.EXP => .Number
+            nt.css.kw.ASIN | nt.css.kw.ACOS | nt.css.kw.ATAN | nt.css.kw.ATAN2 => .Angle
+            _ => if args.len() == 0 { .Invalid } else { kind_of_all(args) }
+        }
+        _ => .Invalid
+    }
+}
+
+/// `none` in `clamp()` and the strategy of `round()` have no kind of their own.
+priv fn kind_of_all(items: [Value]) -> Kind {
+    let k: Option<Kind> = .None
+    for i in items {
+        if i is .Kw(_) { continue }
+        let next = kind_of(i)
+        k = match k {
+            .Some(a) => .Some(join(a, next))
+            .None => .Some(next)
+        }
+    }
+    k ?? .Invalid
+}
+
+/// True for a function name that starts a math expression.
+pub fn is_math(raw: u16) -> bool {
+    match raw {
+        nt.css.kw.CALC | nt.css.kw.WEBKIT_CALC | nt.css.kw.MIN | nt.css.kw.MAX | nt.css.kw.CLAMP => true
+        nt.css.kw.ROUND | nt.css.kw.MOD | nt.css.kw.REM | nt.css.kw.ABS | nt.css.kw.SIGN => true
+        nt.css.kw.SIN | nt.css.kw.COS | nt.css.kw.TAN | nt.css.kw.ASIN | nt.css.kw.ACOS | nt.css.kw.ATAN => true
+        nt.css.kw.ATAN2 | nt.css.kw.POW | nt.css.kw.SQRT | nt.css.kw.HYPOT | nt.css.kw.LOG | nt.css.kw.EXP => true
+        _ => false
+    }
+}
+
+/// Reads the math function at `r.now`. A `calc()` that comes down to one number stays wrapped, since it
+/// prints as `calc(…)` in a declaration.
+pub fn read_math(mut r: Reader) -> Option<Value> {
+    if r.now.kind != .Function || !is_math(r.word()) { return .None }
+    let is_calc = r.word() is nt.css.kw.CALC | nt.css.kw.WEBKIT_CALC
+    let v = math_function(mut r)?
+    if kind_of(v) == .Invalid { return .None }
+    let bare = match v {
+        .Func { name, .. } => name.raw == nt.css.kw.CALC
+        _ => false
+    }
+    if is_calc && !bare || !(v is .Func { .. }) { return .Some(Value.func(nt.css.kw.CALC, [move v])) }
+    .Some(move v)
+}
+
+priv fn math_function(mut r: Reader) -> Option<Value> {
+    let name = r.word()
+    if !is_math(name) || !r.open() { return .None }
+    if name is nt.css.kw.CALC | nt.css.kw.WEBKIT_CALC {
+        let v = math_sum(mut r)?
+        return if r.close() { .Some(move v) } else { .None }
+    }
+    let args: Vec<Value> = []
+    if name == nt.css.kw.ROUND {
+        let w = r.word()
+        if r.now.kind == .Ident && w is nt.css.kw.NEAREST | nt.css.kw.UP | nt.css.kw.DOWN | nt.css.kw.TO_ZERO {
+            args.push(Value.kw(w))
+            r.step()
+            if r.now.kind != .Comma { return .None }
+            r.step()
+        }
+    }
+    while true {
+        if name == nt.css.kw.CLAMP && r.is_word(nt.css.kw.NONE) {
+            args.push(Value.kw(nt.css.kw.NONE))
+            r.step()
+        } else { args.push(math_sum(mut r)?) }
+        if r.now.kind != .Comma { break }
+        if args.len() >= 1024 { return .None }
+        r.step()
+    }
+    if !r.close() { return .None }
+    let strategy: u64 = if args[0] is .Kw(_) && name == nt.css.kw.ROUND { 1 } else { 0 }
+    let n = args.len() - strategy
+    let k = kind_of_all(args)
+    let good = k != .Invalid && match name {
+        nt.css.kw.MIN | nt.css.kw.MAX | nt.css.kw.HYPOT => true
+        nt.css.kw.CLAMP => n == 3
+        nt.css.kw.ROUND => n == 2 || n == 1 && k == .Number
+        nt.css.kw.MOD | nt.css.kw.REM | nt.css.kw.ATAN2 => n == 2
+        nt.css.kw.ABS | nt.css.kw.SIGN => n == 1
+        nt.css.kw.SIN | nt.css.kw.COS | nt.css.kw.TAN => n == 1 && (k == .Number || k == .Angle)
+        nt.css.kw.ASIN | nt.css.kw.ACOS | nt.css.kw.ATAN | nt.css.kw.SQRT | nt.css.kw.EXP => n == 1 && k == .Number
+        nt.css.kw.POW => n == 2 && k == .Number
+        nt.css.kw.LOG => (n == 1 || n == 2) && k == .Number
+        _ => false
+    }
+    if !good { return .None }
+    let all_plain = true
+    for a in args {
+        if a is .Num { .. } { continue }
+        if !(a is .Kw(_)) { all_plain = false }
+    }
+    let v = Value.func(name, move args)
+    // Plain numbers and angles fold at once, as in Blink. Lengths keep the function for printing.
+    if all_plain && !(k is .Length | .Percent | .LengthPercent) { return .Some(fold_math(v)) }
+    .Some(move v)
+}
+
+priv fn math_sum(mut r: Reader) -> Option<Value> {
+    let v = math_product(mut r)?
+    while r.is_delim('+') || r.is_delim('-') {
+        // The operators need white space on both sides. `1 -2` reads as a signed number instead.
+        let at = r.now.start.to_u64()
+        let spaced = at > 0 && is_space(r.src[at - 1]) && at + 1 < r.src.len() && is_space(r.src[at + 1])
+        if !spaced { return .None }
+        let minus = r.is_delim('-')
+        r.step()
+        let b = math_product(mut r)?
+        v = add(move v, if minus { times(move b, -1.0) } else { move b })
+        if kind_of(v) == .Invalid { return .None }
+    }
+    .Some(move v)
+}
+
+@inline priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 || c == '/' }
+
+priv fn math_product(mut r: Reader) -> Option<Value> {
+    let v = math_term(mut r)?
+    while r.is_delim('*') || r.is_delim('/') {
+        let divide = r.is_delim('/')
+        r.step()
+        let b = math_term(mut r)?
+        v = if divide { quotient(move v, move b)? } else { product(move v, move b)? }
+    }
+    .Some(move v)
+}
+
+priv fn plain_number(v: Value) -> Option<f64> {
+    match v {
+        .Num { value, unit } => if unit.kind() == .Number { .Some(value) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn product(move a: Value, move b: Value) -> Option<Value> {
+    if plain_number(b) is .Some(k) { return .Some(times(move a, k)) }
+    if plain_number(a) is .Some(k) { return .Some(times(move b, k)) }
+    let v = Value.List { sep: .Times, items: [move a, move b] }
+    if kind_of(v) == .Invalid { .None } else { .Some(move v) }
+}
+
+priv fn quotient(move a: Value, move b: Value) -> Option<Value> {
+    if plain_number(b) is .Some(k) { return .Some(times(move a, 1.0 / k)) }
+    // Lengths divide by lengths when both are known.
+    if a is .Num { value: x, unit: u } && b is .Num { value: y, unit: w } && u == w {
+        return .Some(Value.num(x / y, .Number))
+    }
+    .None
+}
+
+priv fn math_term(mut r: Reader) -> Option<Value> {
+    let k = r.now
+    match k.kind {
+        .Number => {
+            r.step()
+            .Some(Value.num(k.num, .Number))
+        }
+        .Percentage => {
+            r.step()
+            .Some(Value.num(k.num, .Percent))
+        }
+        .Dimension => {
+            let unit = unit_of(r)?
+            r.step()
+            .Some(canonical(k.num, unit))
+        }
+        .Ident => {
+            let v = match r.word() {
+                nt.css.kw.PI => std.f64.PI
+                nt.css.kw.E => std.f64.E
+                nt.css.kw.INFINITY => std.f64.INFINITY
+                nt.css.kw.MINUS_INFINITY => std.f64.NEG_INFINITY
+                nt.css.kw.NAN => 0.0
+                _ => return .None
+            }
+            r.step()
+            .Some(Value.num(v, .Number))
+        }
+        .LParen => {
+            if !r.open() { return .None }
+            let v = math_sum(mut r)?
+            if r.close() { .Some(move v) } else { .None }
+        }
+        .Function => math_function(mut r)
+        _ => .None
+    }
+}
+
+/// Multiplies by a number, into the terms of a sum.
+pub fn times(move v: Value, k: f64) -> Value {
+    match move v {
+        .Num { value, unit } => Value.num(value * k, if unit == .Integer { .Number } else { unit })
+        .List { sep, items } if sep == .Plus => {
+            let out: Vec<Value> = []
+            for i in move items { out.push(times(move i, k)) }
+            .List { sep: .Plus, items: out }
+        }
+        other => if k == 1.0 { move other } else { .List { sep: .Times, items: [Value.num(k, .Number), move other] } }
+    }
+}
+
+/// Adds two math values. Terms of the same unit become one.
+pub fn add(move a: Value, move b: Value) -> Value {
+    let terms: Vec<Value> = []
+    push_terms(mut terms, move a)
+    push_terms(mut terms, move b)
+    if terms.len() == 1 { return terms.pop() ?? Value.px(0.0) }
+    .List { sep: .Plus, items: terms }
+}
+
+priv fn push_terms(mut terms: Vec<Value>, move v: Value) {
+    match move v {
+        .List { sep, items } if sep == .Plus => {
+            for i in move items { push_terms(mut terms, move i) }
+        }
+        .Num { value, unit } => {
+            for i in 0..terms.len() {
+                if terms[i] is .Num { value: old, unit: u } && u == unit {
+                    let sum = old + value
+                    terms[i] = Value.num(sum, unit)
+                    return
+                }
+            }
+            terms.push(Value.num(value, unit))
+        }
+        other => terms.push(move other)
+    }
+}
+
+/// Finishes what can be computed: functions whose arguments all have one unit. Percentages stay
+/// apart from lengths, so `min(50%, 20px)` remains.
+pub fn fold_math(v: Value) -> Value {
+    match v {
+        .List { sep, items } if sep == .Plus => {
+            let sum: Vec<Value> = []
+            for i in items { push_terms(mut sum, fold_math(i)) }
+            if sum.len() == 1 { return sum.pop() ?? Value.px(0.0) }
+            .List { sep: .Plus, items: sum }
+        }
+        .List { sep, items } if sep == .Times => {
+            let k = 1.0
+            let rest: Vec<Value> = []
+            for i in items {
+                let f = fold_math(i)
+                if plain_number(f) is .Some(x) { k = k * x } else { rest.push(move f) }
+            }
+            if rest.len() == 0 { return Value.num(k, .Number) }
+            if rest.len() > 1 { return v.clone() }
+            times(rest.pop() ?? Value.px(0.0), k)
+        }
+        .Func { name, args } => {
+            if !is_math(name.raw) { return v.clone() }
+            let done: Vec<Value> = []
+            for a in args { done.push(fold_math(a)) }
+            if name.raw == nt.css.kw.CALC { return done.pop() ?? Value.px(0.0) }
+            fold_function(name.raw, move done)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn fold_function(name: u16, move args: Vec<Value>) -> Value {
+    let nums: Vec<f64> = []
+    let unit = Unit.Number
+    let words: u64 = 0
+    let first_word: u16 = 0
+    for i in 0..args.len() {
+        match args[i] {
+            .Num { value, unit: u } => {
+                let u = if u == .Integer { Unit.Number } else { u }
+                if nums.len() > 0 && u != unit { return Value.func(name, move args) }
+                unit = u
+                nums.push(value)
+            }
+            .Kw(k) => {
+                if i == 0 { first_word = k.raw }
+                words += 1
+                // `none` as a bound of clamp() is no bound.
+                if name == nt.css.kw.CLAMP { nums.push(if i == 0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }) }
+            }
+            _ => return Value.func(name, move args)
+        }
+    }
+    if name == nt.css.kw.CLAMP && first_word != 0 && nums.len() == 3 && args[1] is .Num { unit: u, .. } { unit = u }
+    let a = if nums.len() > 0 { nums[0] } else { 0.0 }
+    let b = if nums.len() > 1 { nums[1] } else { 1.0 }
+    let radians = if unit == .Deg { a * std.f64.PI / 180.0 } else { a }
+    let degrees = 180.0 / std.f64.PI
+    match name {
+        nt.css.kw.MIN => Value.num(nums.fold(std.f64.INFINITY) { (x: f64, y: f64) -> f64 => if y < x { y } else { x } }, unit)
+        nt.css.kw.MAX => Value.num(nums.fold(std.f64.NEG_INFINITY) { (x: f64, y: f64) -> f64 => if y > x { y } else { x } }, unit)
+        nt.css.kw.CLAMP => {
+            let top = if nums[1] < nums[2] { nums[1] } else { nums[2] }
+            Value.num(if top > a { top } else { a }, unit)
+        }
+        nt.css.kw.ROUND => Value.num(round_to(a, b, first_word), unit)
+        nt.css.kw.MOD => Value.num(a - b * std.f64.floor(a / b), unit)
+        nt.css.kw.REM => Value.num(a - b * std.f64.trunc(a / b), unit)
+        nt.css.kw.ABS => Value.num(std.f64.abs(a), unit)
+        nt.css.kw.SIGN => Value.num(if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 }, .Number)
+        nt.css.kw.SIN => Value.num(std.f64.sin(radians), .Number)
+        nt.css.kw.COS => Value.num(std.f64.cos(radians), .Number)
+        nt.css.kw.TAN => Value.num(std.f64.tan(radians), .Number)
+        nt.css.kw.ASIN => Value.num(std.f64.asin(a) * degrees, .Deg)
+        nt.css.kw.ACOS => Value.num(std.f64.acos(a) * degrees, .Deg)
+        nt.css.kw.ATAN => Value.num(std.f64.atan(a) * degrees, .Deg)
+        nt.css.kw.ATAN2 => Value.num(std.f64.atan2(a, b) * degrees, .Deg)
+        nt.css.kw.POW => Value.num(std.f64.pow(a, b), .Number)
+        nt.css.kw.SQRT => Value.num(std.f64.sqrt(a), .Number)
+        nt.css.kw.EXP => Value.num(std.f64.exp(a), .Number)
+        nt.css.kw.LOG => Value.num(if nums.len() > 1 { std.f64.ln(a) / std.f64.ln(b) } else { std.f64.ln(a) }, .Number)
+        nt.css.kw.HYPOT => {
+            let sum = 0.0
+            for x in nums { sum += x * x }
+            Value.num(std.f64.sqrt(sum), unit)
+        }
+        _ => Value.func(name, move args)
+    }
+}
+
+priv fn round_to(a: f64, step: f64, how: u16) -> f64 {
+    if step == 0.0 { return 0.0 }
+    let step = std.f64.abs(step)
+    let q = a / step
+    let n = match how {
+        nt.css.kw.UP => std.f64.ceil(q)
+        nt.css.kw.DOWN => std.f64.floor(q)
+        nt.css.kw.TO_ZERO => std.f64.trunc(q)
+        _ => std.f64.floor(q + 0.5)
+    }
+    n * step
+}
