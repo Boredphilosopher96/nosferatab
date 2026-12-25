@@ -1,0 +1,256 @@
+/// Objects that Blood owns and JavaScript wraps, other than nodes and events: live and static lists,
+/// token lists, attribute maps, styles and rectangles. Rows hold ids, never wrappers, so nothing
+/// here keeps a tree alive except the nodes of a static list.
+namespace nt.script
+
+/// What a live collection selects below its root.
+pub enum Filter {
+    /// Every child, for `childNodes`.
+    ChildNodes
+    /// Child elements, for `children`.
+    Children
+    /// `getElementsByTagName`. HTML elements match `lower`, others `exact`.
+    Tag { lower: nt.base.Atom, exact: nt.base.Atom }
+    AllTags
+    /// Elements with all of these classes.
+    Classes(Vec<nt.base.Atom>)
+    /// `getElementsByName`.
+    Named(str)
+    /// HTML elements with one of these tags, for `document.forms` and its relatives.
+    AnyOf(Vec<nt.base.Atom>)
+    /// `a` and `area` with an `href`.
+    Links
+    /// Rows of a table: of the header, then of the bodies and the table itself, then of the footer.
+    TableRows
+    /// Child elements with one of these tags, for `tBodies`, `rows` of a section and `cells`.
+    ChildrenOf(Vec<nt.base.Atom>)
+}
+
+pub enum Row {
+    Free
+    Static { nodes: Vec<nt.base.NodeRef> }
+    Live { root: nt.base.NodeRef, filter: Filter, version: u64, nodes: Vec<nt.base.NodeId> }
+    /// `classList` and `relList`: an attribute seen as a set.
+    Tokens { owner: nt.base.NodeRef, attr: nt.base.Atom }
+    Attrs { owner: nt.base.NodeRef }
+    Attr { owner: nt.base.NodeRef, name: nt.base.Atom }
+    Data { owner: nt.base.NodeRef }
+    /// `computed` is what `getComputedStyle` returned, otherwise the `style` attribute.
+    Style { owner: nt.base.NodeRef, computed: bool, pseudo: str }
+    Rect { x: f64, y: f64, width: f64, height: f64 }
+    Rects { rects: Vec<[f64; 4]> }
+}
+
+/// Rows of all these interfaces share one table, so an id alone names an object.
+pub struct Objects {
+    pub rows: Vec<Row>
+    priv free: Vec<u32>
+    /// Objects that must stay the same on every read, such as `el.classList`, by owner and kind.
+    priv known: std.Map<u64, u32>
+    /// How many static lists hold a node. Such a node must not be freed.
+    priv pins: std.Map<u32, u32>
+    /// Detached trees without wrappers, to be freed between tasks.
+    pub loose: Vec<nt.base.NodeRef>
+}
+
+/// Boxed twice, like the page, so that taking it moves one word.
+pub struct ObjectsSlot { priv inner: Box<Objects> }
+
+priv const OBJECTS_KEY: std.hot.BoxKey<ObjectsSlot> = std.hot.box_key<ObjectsSlot>()
+
+pub fn Objects.open() -> u64 {
+    let empty = Objects { rows: [.Free], free: [], known: std.Map.new(), pins: std.Map.new(), loose: [] }
+    std.hot.box_new(ObjectsSlot { inner: Box.new(move empty) })
+}
+pub fn Objects.close(raw: u64) { let _ = std.hot.try_box_drop<ObjectsSlot>(raw) }
+
+pub fn with_objects<R>(raw: u64, f: (mut Objects) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<ObjectsSlot>(raw, OBJECTS_KEY) {
+        .Claimed(ticket) => {
+            let (lease, slot) = std.hot.box_open(move ticket)
+            let o = slot.inner.view_of_mut()
+            let r = f(mut o[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+pub fn Objects.add(mut o: Objects, move row: Row) -> u32 {
+    if row is .Static { nodes } {
+        for r in nodes { o.pins.insert(r.node.raw, (o.pins.get(r.node.raw) ?? 0) + 1) }
+    }
+    if (try o.free.pop()).ok() is .Some(id) {
+        o.rows[id.to_u64()] = move row
+        return id
+    }
+    o.rows.push(move row)
+    (o.rows.len() - 1).to_u32()
+}
+
+/// Forgets an object whose wrapper is gone. Its nodes may now be free to go too.
+pub fn Objects.release(mut o: Objects, id: u32) {
+    if id == 0 || id.to_u64() >= o.rows.len() || o.rows[id.to_u64()] is .Free { return }
+    let old = std.Vec.replace(mut o.rows, id.to_u64(), .Free)
+    if known_key(old) is .Some(key) { if (o.known.get(key) ?? 0) == id { let _ = o.known.remove(key) } }
+    if old is .Static { nodes } {
+        for r in nodes {
+            let left = (o.pins.get(r.node.raw) ?? 1) - 1
+            if left == 0 { let _ = o.pins.remove(r.node.raw) } else { o.pins.insert(r.node.raw, left) }
+            o.loose.push(r)
+        }
+    }
+    o.free.push(id)
+}
+
+/// The key under which an object is found again, if it is one that must stay the same.
+priv fn known_key(row: Row) -> Option<u64> {
+    let (owner, kind): (nt.base.NodeRef, u64) = match row {
+        .Live { root, filter, .. } => match filter {
+            .ChildNodes => (root, 1)
+            .Children => (root, 2)
+            .TableRows => (root, 3)
+            _ => { return .None }
+        }
+        .Tokens { owner, attr } => (owner, 16 + attr.raw.to_u64())
+        .Attrs { owner } => (owner, 4)
+        .Data { owner } => (owner, 5)
+        .Style { owner, computed, .. } => if computed { return .None } else { (owner, 6) }
+        _ => { return .None }
+    }
+    .Some(owner.node.raw.to_u64() * 0x1_0000_0000 + kind)
+}
+
+priv fn owner_of(row: Row) -> nt.base.NodeRef {
+    match row {
+        .Live { root, .. } => root
+        .Tokens { owner, .. } => owner
+        .Attrs { owner } => owner
+        .Data { owner } => owner
+        .Style { owner, .. } => owner
+        .Attr { owner, .. } => owner
+        _ => nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+    }
+}
+
+/// The object for `row`, reusing the one made before where the platform promises the same object.
+pub fn ret_object(c: Call, interface: u32, move row: Row) needs { Js } {
+    let id = with_objects(c.host.objects) { mut o =>
+        match known_key(row) {
+            .Some(key) => {
+                let old = o.known.get(key) ?? 0
+                if old != 0 && owner_of(o.rows[old.to_u64()]) == owner_of(row) { old } else {
+                    let made = o.add(move row)
+                    o.known.insert(key, made)
+                    made
+                }
+            }
+            .None => o.add(move row)
+        }
+    }
+    Js.ret_value(Js.object(c.world, ObjectRef { interface, id: id ?? 0 }))
+}
+
+pub fn ret_live(p: nt.page.Page, c: Call, root: nt.base.NodeId, move filter: Filter) needs { Js } {
+    let interface = if filter is .ChildNodes | .Named(_) { NODE_LIST } else { HTML_COLLECTION }
+    ret_object(c, interface, .Live { root: p.doc.handle(root), filter: move filter, version: std.u64.MAX, nodes: [] })
+}
+
+pub fn ret_static(p: nt.page.Page, c: Call, nodes: [nt.base.NodeId]) needs { Js } {
+    ret_object(c, NODE_LIST, .Static { nodes: [p.doc.handle(n) for n in nodes] })
+}
+
+// Filling live collections
+
+priv fn is_html(p: nt.page.Page, n: nt.base.NodeId, tags: [nt.base.Atom]) -> bool {
+    let node = p.doc.node(n)
+    node.kind == .Element && node.ns == .Html && tags.contains(node.name)
+}
+
+priv fn selects(p: nt.page.Page, filter: Filter, n: nt.base.NodeId) -> bool {
+    let node = p.doc.node(n)
+    if node.kind != .Element { return filter is .ChildNodes }
+    match filter {
+        .ChildNodes | .Children | .AllTags => true
+        .Tag { lower, exact } => node.name == (if node.ns == .Html { lower } else { exact })
+        .Classes(wanted) => {
+            let have = p.doc.classes(n)
+            for w in wanted { if !have.contains(w) { return false } }
+            wanted.len() > 0
+        }
+        .Named(name) => node.ns == .Html && p.doc.attr(n, nt.base.names.NAME) is .Some(v) && v == name
+        .AnyOf(tags) | .ChildrenOf(tags) => is_html(p, n, tags)
+        .Links => is_html(p, n, [nt.base.names.A, nt.base.names.AREA]) && p.doc.attr(n, nt.base.names.HREF).is_some()
+        .TableRows => false
+    }
+}
+
+priv fn add_table_rows(p: nt.page.Page, table: nt.base.NodeId, mut out: Vec<nt.base.NodeId>) {
+    let sections = [nt.base.names.THEAD, nt.base.names.TBODY, nt.base.names.TFOOT]
+    for pass in 0..3 {
+        let at = p.doc.node(table).first
+        while !at.is_none() {
+            let name = p.doc.node(at).name
+            if pass == 1 && is_html(p, at, [nt.base.names.TR]) { out.push(at) }
+            if is_html(p, at, sections) && name == sections[pass] {
+                let row = p.doc.node(at).first
+                while !row.is_none() {
+                    if is_html(p, row, [nt.base.names.TR]) { out.push(row) }
+                    row = p.doc.node(row).next
+                }
+            }
+            at = p.doc.node(at).next
+        }
+    }
+}
+
+/// Brings a live collection's nodes up to date. Costs nothing while the document stays the same.
+priv fn refresh(p: nt.page.Page, mut row: Row) {
+    let now = p.doc.version()
+    if row is .Live { root, filter, version, nodes } {
+        if version == now { return }
+        let fresh = std.mem.take(mut nodes)
+        fresh.clear()
+        version = now
+        if p.doc.resolve(root) is .Some(top) {
+            if filter is .TableRows { add_table_rows(p, top, mut fresh) } else {
+                let only_children = filter is .ChildNodes | .Children | .ChildrenOf(_)
+                let at = p.doc.node(top).first
+                while !at.is_none() {
+                    if selects(p, filter, at) { fresh.push(at) }
+                    at = if only_children { p.doc.node(at).next } else { p.doc.next_in(at, top) }
+                }
+            }
+        }
+        nodes = move fresh
+    }
+}
+
+/// How many nodes a list has.
+priv fn list_len(p: nt.page.Page, mut row: Row) -> u64 {
+    refresh(p, mut row)
+    match row {
+        .Live { nodes, .. } => nodes.len()
+        .Static { nodes } => nodes.len()
+        .Rects { rects } => rects.len()
+        _ => 0
+    }
+}
+
+priv fn list_at(p: nt.page.Page, mut row: Row, i: u64) -> nt.base.NodeId {
+    // `childNodes[0]` in a loop that empties the parent must not list all children each time.
+    if row is .Live { root, filter, version, .. } {
+        if i == 0 && version != p.doc.version() && filter is .ChildNodes | .Children {
+            let .Some(top) = p.doc.resolve(root) else { return nt.base.NodeId.none() }
+            return if filter is .ChildNodes { p.doc.node(top).first } else { element_child(p, top, true) }
+        }
+    }
+    refresh(p, mut row)
+    match row {
+        .Live { nodes, .. } => if i < nodes.len() { nodes[i] } else { nt.base.NodeId.none() }
+        .Static { nodes } => if i < nodes.len() { p.doc.resolve(nodes[i]) ?? nt.base.NodeId.none() } else { nt.base.NodeId.none() }
+        _ => nt.base.NodeId.none()
+    }
+}
