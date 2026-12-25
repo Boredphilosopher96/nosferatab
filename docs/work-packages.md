@@ -137,15 +137,16 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `input` | `engine/page` | M | `event-loop` | Hit testing; mouse, wheel and key events; focus; hover and active states |
 | `network` | `engine/net` | M | `native-libs` | http and https, redirects, cookies, cache, CORS, interception, timing |
 | `fetch-api` | `engine/script` | M | `network` | `fetch`, XHR, `FormData`, `Blob`, `URL`, streams, abort, WebSocket |
-| `navigation` | `engine/page`, `engine/script` | M | `network` | Links, history, `location`, frames |
+| `navigation` | `engine/page`, `engine/script` | M | `network` | Links, history and `location` across documents, frames |
 | `storage` | `engine/script` | L | `script-dom` | `localStorage`, `sessionStorage`, `document.cookie` |
-| `web-apis` | `engine/script` | M | `script-dom` | Resize, Intersection and Mutation observers, `matchMedia`, `Range`, `Selection`, `performance`, `crypto` |
+| `web-apis` | `engine/script` | M | `script-dom` | Resize, Intersection and Mutation observers, `matchMedia`, `Range`, `Selection`, `performance`, `crypto`, message channels, `location` and `history` within one document |
+| `cssom` | `engine/script` | M | `web-apis`, `style-cascade` | `document.styleSheets`, `insertRule`, `new CSSStyleSheet()`, `adoptedStyleSheets`, which Emotion and styled-components render through |
 | `cdp` | `agent/cdp` | M | `cli` | Socket and pipe transport, sessions, the domains in the agent surface. Done when plain Playwright scripts pass |
 | `mcp` | `agent/mcp` | L | `cli` | The agent tools, on Blood's `mcp` package |
 | `actions` | `engine/page` | M | `input` | Click, fill and the rest, with checks for visible, enabled, stable and not covered |
 | `inspect-style` | `engine/inspect` | M | `style-cascade` | Winning and losing rules; box model; why this size; what covers it |
 | `a11y` | `engine/inspect` | M | `script-dom` | Roles, names and states; outline with references |
-| `visual-diff` | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
+| `visual-diff` (done) | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
 | `lanes` | `app` | M | `cdp`, `mcp` | One process built as a C `main` plus the Blood library; lanes with up to four contexts; `--isolation`; watchdog, `stalled_ms`, `crashed`; sandbox. Measures 1, 10 and 50 contexts |
 | `video-out` | `agent/capture`, `engine/paint`, `native` | M | `paint` | Frame sinks, strip hashes, H.264 through VideoToolbox into fragmented MP4, contact sheets, CDP screencast |
 | `lazy-interfaces` | `native/v8` | M | `script-dom` | Interface templates built on first use. Measured to beat a startup snapshot |
@@ -162,7 +163,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `canvas-2d` | `engine/script`, `native/skia` | M | `script-dom` | The 2D context |
 | `perf-report` | `engine/inspect` | M | `incremental` | Forced layouts with call sites, long tasks, CPU profile, heap |
 | `writing-modes` | `engine/layout` | M | `layout-inline` | Vertical text, right-to-left layout, multi-column |
-| `workers` | `engine/script` | M | `fetch-api` | Web workers, message channels, structured clone |
+| `workers` | `engine/script` | M | `fetch-api` | Web workers, moving objects to them |
 | `reference-check` | `agent/capture`, `app` | L | `cdp` | `compare --reference chromium` |
 | `hot-spots` | `native/asm` | M | `incremental` | Assembly where a profile shows it pays |
 | `fuzzing` (started) | all parsers | L | Wave 1 | Fuzz tests for HTML, CSS, display list, CDP input |
