@@ -60,19 +60,22 @@ NT_API void nt_sk_image_drop(uint32_t image);
  * without having touched the pixels, when the list is malformed or the pixels are too few. */
 NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 
-/* The bitmap of a canvas element, under a number that the caller picks from those of its images, so a
- * page's display list draws it as an image. `opaque` starts it black instead of clear. Returns 0 when
- * the size is not one that Chromium allows. Opening a number again starts over. */
-NT_API int32_t nt_sk_canvas_open(uint32_t id, uint32_t w, uint32_t h, int32_t opaque);
-NT_API void nt_sk_canvas_close(uint32_t id);
-/* Runs a command list of nt.canvas. The state of the context stays for the next list. Returns 0, and
- * draws nothing, for a malformed list. */
-NT_API int32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len);
+/* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
+ * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not
+ * allow the size. */
+NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque);
+/* Another bitmap with the same pixels, which are shared until one of the two changes. */
+NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
+NT_API void nt_sk_canvas_close(uint32_t canvas);
+/* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
+ * compares display lists then sees the change. The state of the context stays for the next list. For a
+ * malformed list it does nothing and returns 0. */
+NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t len);
 /* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4. */
-NT_API int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len);
+NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len);
 /* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. */
-NT_API size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap);
+NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
 /* Whether a point is inside a path of nt.canvas, or on its line: width, cap, join, miter, dash offset. */
 NT_API int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y);
 NT_API int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, const float *dash, size_t dashes, float x, float y);

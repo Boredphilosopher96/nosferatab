@@ -80,14 +80,24 @@ struct Canvas {
   std::recursive_mutex lock;  // a canvas can be drawn into itself
   sk_sp<SkSurface> surface;
   sk_sp<SkImage> now;  // dropped before drawing, or Skia would copy the pixels first
-  bool opaque;
+  sk_sp<SkImage> still;  // a copy, which has no surface
+  bool opaque = false;
   std::vector<State> states{State{}};
 };
 struct Canvases {
   std::mutex lock;
+  uint32_t last = 0;
   std::unordered_map<uint32_t, std::shared_ptr<Canvas>> rows;
 };
 Canvases &canvases() { static auto *t = new Canvases; return *t; }
+// Images count up from 1, so the top bit is free.
+uint32_t add(std::shared_ptr<Canvas> c) {
+  std::lock_guard l(canvases().lock);
+  uint32_t id;
+  do id = ++canvases().last | 0x80000000u; while (canvases().rows.count(id));
+  canvases().rows[id] = std::move(c);
+  return id;
+}
 std::shared_ptr<Canvas> canvas_of(uint32_t id) {
   std::lock_guard l(canvases().lock);
   auto r = canvases().rows.find(id);
@@ -355,6 +365,20 @@ void reset(Canvas &c) {
   k.clear(c.opaque ? SkColors::kBlack : SkColors::kTransparent);
   c.states.assign(1, State{});
 }
+std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
+  // Blink's limits.
+  if (w == 0 || h == 0 || w > 65535 || h > 65535 || uint64_t(w) * h > 16384ull * 16384) return nullptr;
+#ifdef __APPLE__
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
+#else
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
+#endif
+  auto c = std::make_shared<Canvas>();
+  c->opaque = opaque;
+  // Not this Skia's native order: its older drawing code, which rounds otherwise, only takes that one.
+  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kBGRA_8888_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
+  return c->surface ? c : nullptr;
+}
 void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
   SkCanvas &k = *c.surface->getCanvas();
   State &s = c.states.back();
@@ -479,51 +503,51 @@ sk_sp<SkImage> nt_sk_canvas_image(uint32_t id) {
   auto c = canvas_of(id);
   if (!c) return nullptr;
   std::lock_guard l(c->lock);
+  if (c->still) return c->still;
   if (!c->now) c->now = c->surface->makeImageSnapshot();
   return c->now;
 }
 
 extern "C" {
 
-int32_t nt_sk_canvas_open(uint32_t id, uint32_t w, uint32_t h, int32_t opaque) {
-  // Blink's limits.
-  if (!id || w == 0 || h == 0 || w > 65535 || h > 65535 || uint64_t(w) * h > 16384ull * 16384) return 0;
-  auto c = std::make_shared<Canvas>();
-  c->opaque = opaque != 0;
-#ifdef __APPLE__
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
-#else
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
-#endif
-  // Not this Skia's native order: its older drawing code, which rounds otherwise, only takes that one.
-  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kBGRA_8888_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
-  if (!c->surface) return 0;
+uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque) {
+  auto c = blank(w, h, opaque != 0);
+  if (!c) return 0;
   reset(*c);
-  std::lock_guard l(canvases().lock);
-  canvases().rows[id] = std::move(c);
-  return 1;
+  return add(std::move(c));
+}
+uint32_t nt_sk_canvas_copy(uint32_t id) {
+  sk_sp<SkImage> now = nt_sk_canvas_image(id);
+  if (!now) return 0;
+  auto c = std::make_shared<Canvas>();
+  c->still = std::move(now);
+  return add(std::move(c));
 }
 void nt_sk_canvas_close(uint32_t id) {
   std::lock_guard l(canvases().lock);
   canvases().rows.erase(id);
 }
-int32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
+uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
   size_t words = len / 4;
   auto c = canvas_of(id);
-  if (!c || len % 4 || !list_is_sound(list, words)) return 0;
-  std::lock_guard l(c->lock);
-  c->now = nullptr;
-  for (size_t at = 0; at < words;) {
-    uint32_t head = word(list, at++);
-    run(*c, head & 0xff, list + at * 4, head >> 8);
-    at += head >> 8;
+  if (!c || !c->surface || len % 4 || !list_is_sound(list, words)) return 0;
+  {
+    std::lock_guard l(c->lock);
+    c->now = nullptr;
+    for (size_t at = 0; at < words;) {
+      uint32_t head = word(list, at++);
+      run(*c, head & 0xff, list + at * 4, head >> 8);
+      at += head >> 8;
+    }
+    c->now = nullptr;
   }
-  c->now = nullptr;
-  return 1;
+  uint32_t next = add(std::move(c));
+  nt_sk_canvas_close(id);
+  return next;
 }
 int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len) {
   auto c = canvas_of(id);
-  if (!c || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * 4) return 0;
+  if (!c || !c->surface || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * 4) return 0;
   std::lock_guard l(c->lock);
   memset(out, 0, len);
   SkImageInfo info = SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
@@ -533,7 +557,7 @@ int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
   auto c = canvas_of(id);
   SkPixmap px;
-  if (!c) return 0;
+  if (!c || !c->surface) return 0;
   std::lock_guard l(c->lock);
   if (!c->surface->peekPixels(&px)) return 0;
   Capped to(out, cap);
