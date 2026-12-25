@@ -1,0 +1,341 @@
+/// `filter`, `clip-path`, masks and `mix-blend-mode`, after Blink's FilterEffectBuilder,
+/// RenderSurfaceFilters, ClipPathClipper, BasicShape and CSSMaskPainter.
+namespace nt.paint
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Matrix([f32; 20])
+    Blur(f32)
+    DropShadow { offset: PointF, sigma: f32, color: nt.base.Color }
+}
+
+/// The functions of `filter`, without those that refer to SVG.
+priv fn filters_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Vec<Filter> {
+    let out: Vec<Filter> = []
+    let .Some(v) = rare_value(styles, id, nt.css.prop.FILTER) else { return out }
+    for i in 0..part_count(v) {
+        if part(v, i) is .Func { name, args } && filter_in(styles, id, name.raw, args) is .Some(f) { out.push(f) }
+    }
+    out
+}
+
+priv fn filter_in(styles: nt.style.Styles, id: nt.base.StyleId, name: u16, args: [nt.css.Value]) -> Option<Filter> {
+    if name == nt.css.kw.DROP_SHADOW {
+        if args.len() == 0 { return .None }
+        let s = shadow_in(styles, id, args[0])?
+        // The compositor takes whole px. The blur is the sigma here, not twice that as for boxes.
+        return .Some(.DropShadow { offset: PointF { x: s.offset.x.floor(), y: s.offset.y.floor() }, sigma: s.blur, color: s.color })
+    }
+    if name == nt.css.kw.BLUR { return .Some(.Blur(if args.len() > 0 { length_in(args[0], 0.0)? } else { 0.0 })) }
+    if name == nt.css.kw.HUE_ROTATE { return .Some(.Matrix(hue_matrix(if args.len() > 0 { degrees_in(args[0])? } else { 0.0 }))) }
+    let amount: f32 = if args.len() > 0 { number_in(args[0])?.to_f32() } else { 1.0 }
+    let part = minf(amount, 1.0)
+    match name {
+        nt.css.kw.BRIGHTNESS => .Some(.Matrix(slope_matrix(amount, 0.0)))
+        nt.css.kw.CONTRAST => .Some(.Matrix(slope_matrix(amount, -0.5 * amount + 0.5)))
+        nt.css.kw.INVERT => .Some(.Matrix(slope_matrix(1.0 - 2.0 * part, part)))
+        nt.css.kw.OPACITY => {
+            let m = slope_matrix(1.0, 0.0)
+            m[18] = part
+            .Some(.Matrix(m))
+        }
+        nt.css.kw.SATURATE => .Some(.Matrix(gray_matrix(amount, 0.213, 0.787, 0.715, 0.285)))
+        nt.css.kw.GRAYSCALE => .Some(.Matrix(gray_matrix(1.0 - part, 0.2126, 0.7874, 0.7152, 0.2848)))
+        nt.css.kw.SEPIA => .Some(.Matrix(sepia_matrix(1.0 - part)))
+        _ => .None
+    }
+}
+
+priv fn slope_matrix(slope: f32, add: f32) -> [f32; 20] {
+    [
+        slope, 0.0, 0.0, 0.0, add
+        0.0, slope, 0.0, 0.0, add
+        0.0, 0.0, slope, 0.0, add
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+}
+
+/// GetSaturateMatrix and GetGrayscaleMatrix. Each row adds up to 1, exactly.
+priv fn gray_matrix(a: f32, r: f32, r_rest: f32, g: f32, g_rest: f32) -> [f32; 20] {
+    let m = slope_matrix(1.0, 0.0)
+    m[0] = r + r_rest * a
+    m[1] = g - g * a
+    m[2] = 1.0 - (m[0] + m[1])
+    m[5] = r - r * a
+    m[6] = g + g_rest * a
+    m[7] = 1.0 - (m[5] + m[6])
+    m[10] = r - r * a
+    m[11] = g - g * a
+    m[12] = 1.0 - (m[10] + m[11])
+    m
+}
+
+priv fn sepia_matrix(a: f32) -> [f32; 20] {
+    [
+        0.393 + 0.607 * a, 0.769 - 0.769 * a, 0.189 - 0.189 * a, 0.0, 0.0
+        0.349 - 0.349 * a, 0.686 + 0.314 * a, 0.168 - 0.168 * a, 0.0, 0.0
+        0.272 - 0.272 * a, 0.534 - 0.534 * a, 0.131 + 0.869 * a, 0.0, 0.0
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+}
+
+priv fn hue_matrix(degrees: f64) -> [f32; 20] {
+    let (sine, cosine) = std.f64.sin_cos(degrees * std.f64.PI / 180.0)
+    let s = sine.to_f32()
+    let c = cosine.to_f32()
+    [
+        0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+}
+
+/// Where the result of the filters can be, for a picture within `r`.
+priv fn filtered_ink(filters: [Filter], r: RectF) -> RectF {
+    let out = r
+    for f in filters {
+        match f {
+            .Matrix(_) => {}
+            .Blur(sigma) => {
+                let d = (sigma * 3.0).ceil()
+                out = out.outset(EdgesF { top: d, right: d, bottom: d, left: d })
+            }
+            .DropShadow { offset, sigma, .. } => {
+                let d = (sigma * 3.0).ceil()
+                let cast = out.outset(EdgesF { top: d, right: d, bottom: d, left: d })
+                out = out.union(RectF { x: cast.x + offset.x, y: cast.y + offset.y, ..cast })
+            }
+        }
+    }
+    out
+}
+
+priv fn mix_of(styles: nt.style.Styles, id: nt.base.StyleId) -> u32 {
+    if rare_value(styles, id, nt.css.prop.MIX_BLEND_MODE) is .Some(v) && v is .Kw(k) { blend_number(k.raw) } else { BLEND_NORMAL }
+}
+
+/// The shape that `clip-path` cuts out, on the page.
+priv enum Shape {
+    Round(RRect)
+    Polygon { points: Vec<PointF>, even_odd: bool }
+}
+
+/// ClipPathClipper::PathBasedClip. `None` without a `clip-path`, or with one that is not drawn yet.
+priv fn clip_shape(styles: nt.style.Styles, g: Ground, edges: u8, mut unknown: bool) -> Option<Shape> {
+    let v = rare_value(styles, g.style, nt.css.prop.CLIP_PATH)?
+    let box: u16 = nt.css.kw.BORDER_BOX
+    let shape: Option<u64> = .None
+    for i in 0..part_count(v) {
+        match part(v, i) {
+            .Kw(k) => { box = k.raw }
+            .Func { .. } => { shape = .Some(i) }
+            _ => {
+                unknown = true
+                return .None
+            }
+        }
+    }
+    let r = RectF { x: g.at.x.to_f64().to_f32(), y: g.at.y.to_f64().to_f32(), w: g.at.w.to_f64().to_f32(), h: g.at.h.to_f64().to_f32() }
+    let by = reference_outsets(styles, g, box)
+    let .Some(i) = shape else {
+        let b = border_box(styles, g.style, g.at, edges).outer
+        return .Some(.Round(RRect { rect: r, radii: b.radii }.outset(by)))
+    }
+    let .Func { name, args } = part(v, i) else { return .None }
+    let out = basic_shape(name.raw, args, r.outset(by))
+    if out is .None { unknown = true }
+    out
+}
+
+/// GeometryBoxUtils::ReferenceBoxBorderBoxOutsets.
+priv fn reference_outsets(styles: nt.style.Styles, g: Ground, box: u16) -> EdgesF {
+    let zero = EdgesF { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+    match box {
+        nt.css.kw.PADDING_BOX => edges_in(g.border, -1.0)
+        nt.css.kw.CONTENT_BOX | nt.css.kw.FILL_BOX => edges_in(summed(g.border, g.padding), -1.0)
+        nt.css.kw.MARGIN_BOX => {
+            let m = styles.surround_of(g.style).margin
+            let none = nt.base.Lu.zero()
+            edges_in(nt.style.Sides {
+                top: styles.resolve(m.top, none) ?? none, right: styles.resolve(m.right, none) ?? none
+                bottom: styles.resolve(m.bottom, none) ?? none, left: styles.resolve(m.left, none) ?? none
+            }, 1.0)
+        }
+        _ => zero
+    }
+}
+priv fn edges_in(s: nt.style.Sides<nt.base.Lu>, by: f32) -> EdgesF {
+    EdgesF { top: s.top.to_f64().to_f32() * by, right: s.right.to_f64().to_f32() * by, bottom: s.bottom.to_f64().to_f32() * by, left: s.left.to_f64().to_f32() * by }
+}
+
+/// BasicShape::GetPath within the reference box `r`.
+priv fn basic_shape(name: u16, args: [nt.css.Value], r: RectF) -> Option<Shape> {
+    match name {
+        nt.css.kw.INSET | nt.css.kw.XYWH | nt.css.kw.RECT => {
+            if args.len() == 0 { return .None }
+            inset_shape(name, args[0], r)
+        }
+        nt.css.kw.CIRCLE | nt.css.kw.ELLIPSE => {
+            let c = at(r.w / 2.0, r.h / 2.0)
+            let sizes: [Option<f32>; 2] = [.None, .None]
+            if args.len() > 0 {
+                let v = args[0]
+                let n = part_count(v)
+                let end: u64 = 0
+                while end < n && !part(v, end).is_kw(nt.css.kw.AT) { end += 1 }
+                if end + 1 < n { c = point_in(v, end + 1, n, r.w, r.h) }
+                for i in 0..std.num.min(end, 2) { sizes[i] = shape_radius(part(v, i), name == nt.css.kw.CIRCLE, i == 1, c, r) }
+            }
+            let round = name == nt.css.kw.CIRCLE
+            let rx = sizes[0] ?? (if round { minf(side_distance(c.x, r.w, true), side_distance(c.y, r.h, true)) } else { side_distance(c.x, r.w, true) })
+            let ry = if round { rx } else { sizes[1] ?? side_distance(c.y, r.h, true) }
+            let e = at(rx, ry)
+            .Some(.Round(RRect { rect: RectF { x: r.x + c.x - rx, y: r.y + c.y - ry, w: 2.0 * rx, h: 2.0 * ry }, radii: [e, e, e, e] }))
+        }
+        nt.css.kw.POLYGON => {
+            let points: Vec<PointF> = []
+            let even_odd = false
+            for i in 0..args.len() {
+                let v = args[i]
+                if part_count(v) == 1 && v is .Kw(k) {
+                    even_odd = k.raw == nt.css.kw.EVENODD
+                    continue
+                }
+                // `round` smooths the corners, which is newer than anything pages use.
+                if part_count(v) != 2 { return .None }
+                points.push(at(r.x + length_in(part(v, 0), r.w)?, r.y + length_in(part(v, 1), r.h)?))
+            }
+            .Some(.Polygon { points, even_odd })
+        }
+        _ => .None
+    }
+}
+
+/// How far a side is from `c`, along an axis of length `long`.
+priv fn side_distance(c: f32, long: f32, closest: bool) -> f32 {
+    if closest { minf(absf(c), absf(long - c)) } else { maxf(c, absf(long - c)) }
+}
+
+priv fn shape_radius(v: nt.css.Value, circle: bool, vertical: bool, c: PointF, r: RectF) -> Option<f32> {
+    let .Kw(k) = v else {
+        return length_in(v, if circle { std.f32.hypot(r.w, r.h) / std.f32.sqrt(2.0) } else if vertical { r.h } else { r.w })
+    }
+    let closest = k.raw is nt.css.kw.CLOSEST_SIDE | nt.css.kw.CLOSEST_CORNER
+    if k.raw is nt.css.kw.CLOSEST_CORNER | nt.css.kw.FARTHEST_CORNER {
+        let dx = if closest { minf(c.x, r.w - c.x) } else { maxf(c.x, r.w - c.x) }
+        let dy = if closest { minf(c.y, r.h - c.y) } else { maxf(c.y, r.h - c.y) }
+        return .Some(std.f32.hypot(dx, dy))
+    }
+    let x = side_distance(c.x, r.w, closest)
+    let y = side_distance(c.y, r.h, closest)
+    if circle { return .Some(if closest { minf(x, y) } else { maxf(x, y) }) }
+    .Some(if vertical { y } else { x })
+}
+
+/// BasicShapeInset, which `xywh()` and `rect()` turn into as well.
+priv fn inset_shape(name: u16, v: nt.css.Value, r: RectF) -> Option<Shape> {
+    let n = part_count(v)
+    let end: u64 = 0
+    while end < n && !part(v, end).is_kw(nt.css.kw.ROUND) { end += 1 }
+    if end == 0 { return .None }
+    // Top, right, bottom, left, where missing ones repeat the opposite side.
+    let s: [f32; 4] = [0.0; 4]
+    if name == nt.css.kw.XYWH {
+        if end != 4 { return .None }
+        let x = length_in(part(v, 0), r.w)?
+        let y = length_in(part(v, 1), r.h)?
+        s = [y, r.w - x - length_in(part(v, 2), r.w)?, r.h - y - length_in(part(v, 3), r.h)?, x]
+    } else {
+        for i in 0..4u64 {
+            let k = corner_part(i, end)
+            let whole = if i % 2 == 0 { r.h } else { r.w }
+            let p = part(v, k)
+            if name == nt.css.kw.INSET { s[i] = length_in(p, whole)? }
+            // `rect()` counts all sides from the top left corner.
+            else if p.is_kw(nt.css.kw.AUTO) { s[i] = 0.0 }
+            else if i == 0 || i == 3 { s[i] = length_in(p, whole)? }
+            else { s[i] = whole - length_in(p, whole)? }
+        }
+    }
+    let rect = RectF { x: r.x + s[3], y: r.y + s[0], w: maxf(r.w - s[3] - s[1], 0.0), h: maxf(r.h - s[0] - s[2], 0.0) }
+    let out = RRect.sharp(rect)
+    if end < n { read_radii(mut out, v, end + 1, n, r.w, r.h) }
+    .Some(.Round(out.constrain()))
+}
+
+/// The parts after `round`: one to four horizontal radii, then the vertical ones after a slash.
+priv fn read_radii(mut out: RRect, v: nt.css.Value, from: u64, end: u64, w: f32, h: f32) {
+    let slash = from
+    while slash < end && !(part(v, slash) is .Slash) { slash += 1 }
+    if slash + 1 < end {
+        for i in 0..4u64 {
+            out.radii[i].x = length_in(part(v, from + corner_part(i, slash - from)), w) ?? 0.0
+            out.radii[i].y = length_in(part(v, slash + 1 + corner_part(i, end - slash - 1)), h) ?? 0.0
+        }
+        return
+    }
+    for i in 0..4u64 {
+        let p = part(v, from + corner_part(i, end - from))
+        out.radii[i] = at(length_in(p, w) ?? 0.0, length_in(p, h) ?? 0.0)
+    }
+}
+
+/// Which of `n` given values corner or side `i` takes, clockwise.
+priv fn corner_part(i: u64, n: u64) -> u64 { if i < n { i } else if i == 3 && n > 1 { 1 } else { 0 } }
+
+/// Layer `i` of the `mask-*` properties.
+priv fn mask_fill_of(g: nt.style.RareGroup, i: u64) -> Fill {
+    let start = Edgewise { at: Span.percent(0.0), from_end: false }
+    let f = Fill { x: start, y: start, size: .Lengths { w: .None, h: .None }, repeat_x: .Repeat, repeat_y: .Repeat, origin: .Border, clip: .Border, fixed: false }
+    if layer_value(g, nt.css.prop.WEBKIT_MASK_POSITION_X, i) is .Some(v) { f.x = position_of(v, 1.0) }
+    if layer_value(g, nt.css.prop.WEBKIT_MASK_POSITION_Y, i) is .Some(v) { f.y = position_of(v, 1.0) }
+    if layer_value(g, nt.css.prop.MASK_SIZE, i) is .Some(v) { f.size = size_of(v, 1.0) }
+    if layer_value(g, nt.css.prop.MASK_REPEAT, i) is .Some(v) {
+        let (x, y) = repeats_of(v)
+        f.repeat_x = x
+        f.repeat_y = y
+    }
+    if layer_value(g, nt.css.prop.MASK_ORIGIN, i) is .Some(v) { f.origin = area_of(v, .Border) }
+    if layer_value(g, nt.css.prop.MASK_CLIP, i) is .Some(v) { f.clip = if v.is_kw(nt.css.kw.NO_CLIP) { .NoClip } else { area_of(v, .Border) } }
+    f
+}
+
+/// Whether the mask is made of what can be drawn. One with an image that can't would hide the box.
+priv fn mask_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Option<view nt.css.Value> {
+    let v = rare_value(styles, id, nt.css.prop.MASK_IMAGE)?
+    for i in 0..entry_count(v) {
+        if !is_gradient(entry(v, i)) && !entry(v, i).is_kw(nt.css.kw.NONE) { return .None }
+    }
+    .Some(v)
+}
+
+/// CSSMaskPainter: keeps what is drawn so far in the current layer only where the mask is opaque.
+priv fn paint_mask(mut l: List, mut ledger: nt.base.Ledger, styles: nt.style.Styles, move ground: Ground, edges: u8, bounds: RectF, all: nt.css.Value, node: nt.base.NodeId) {
+    let id = ground.style
+    let g = styles.rare_of(id)
+    let border = border_box(styles, id, ground.at, edges)
+    ground.border_hides_nothing = true
+    let b = Backdrop { style: id, color: nt.base.TRANSPARENT, ground: move ground, border, bleed: .None, node }
+    let n = entry_count(all)
+    l.layer(1.0, BLEND_DESTINATION_IN, bounds)
+    for back in 0..n {
+        let i = n - 1 - back
+        let how = BLEND_NORMAL
+        if layer_value(g, nt.css.prop.MASK_COMPOSITE, i) is .Some(v) && back > 0 {
+            if v.is_kw(nt.css.kw.INTERSECT) { how = BLEND_DESTINATION_IN }
+            else if !v.is_kw(nt.css.kw.ADD) { ledger.note(.Paint, .Visual, "paint.mask-composite", node) }
+        }
+        if layer_value(g, nt.css.prop.MASK_MODE, i) is .Some(v) && v.is_kw(nt.css.kw.LUMINANCE) { ledger.note(.Paint, .Visual, "paint.mask-mode", node) }
+        if how == BLEND_DESTINATION_IN { l.layer(1.0, how, bounds) }
+        paint_fill(mut l, mut ledger, styles, b, .Some(entry(all, i)), Layering { fill: mask_fill_of(g, i), blend: BLEND_NORMAL, hides: false, bottom: back == 0 })
+        if how == BLEND_DESTINATION_IN { l.restore() }
+    }
+    l.restore()
+}
+
+/// Whether what is in a box is drawn aside and then put on the page as one picture. Boxes that others
+/// in them blend with are too, which [[Layer.isolates]] says.
+priv fn is_group(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    styles.paint_of(id).opacity < 1.0 || styles.style(id).rare != 0 && (mix_of(styles, id) != BLEND_NORMAL || mask_of(styles, id) is .Some(_))
+}

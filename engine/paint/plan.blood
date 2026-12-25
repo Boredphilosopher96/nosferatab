@@ -45,6 +45,8 @@ priv struct Layer {
     /// Row in `Plan.matrices` that applies to the box and all that is in it, or 0. `clip` lies
     /// outside of it; clips below `clip` are inside.
     matrix: u32
+    /// Something in it blends with what is below, but not beyond this stacking context.
+    isolates: bool
 }
 
 /// One element's `text-decoration`, and its place in the chain of those around it.
@@ -68,11 +70,14 @@ priv struct Plan {
     /// How the insides of transformed boxes map to what is around them. Row 0 changes nothing. One
     /// that can't be inverted hides the box.
     matrices: Vec<Matrix>
-    /// What each fragment and all it contains can draw on, inside its own transform. Only for a page
+    /// What each fragment and all it contains can draw on, inside its own transform and
+    /// filters. Only for a page
     /// with groups, otherwise empty.
     inks: Vec<RectF>
     /// Where the window is on the page. The caller fills it in.
     view: nt.base.Rect
+    /// All that can be scrolled to. The caller fills it in.
+    page: nt.base.Rect
     /// The element that paints its background on the canvas instead of its box, or none.
     canvas: nt.base.NodeId
     /// The root element, or none.
@@ -158,8 +163,8 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     let p = Plan {
         places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
-        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, matrix: 0 }]
-        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None }], order: [], lists: [], matrices: [Matrix.identity()], inks: [], view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, matrix: 0, isolates: false }]
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None }], order: [], lists: [], matrices: [Matrix.identity()], inks: [], view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     let root = nt.base.NodeId.none()
     if tree.fragments.len() > 1 { root = tree.fragments[tree.fragments[0].first_child.to_u64()].node }
@@ -187,6 +192,7 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     p.root = root
     p.canvas = canvas_source(doc, styles, root)
     p.sort_layers(tree)
+    p.find_isolation(styles, tree)
     p.find_inks(styles, tree)
     p
 }
@@ -219,11 +225,20 @@ priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i
     if out == Matrix.identity() { .None } else { .Some(out) }
 }
 
+/// PaintLayer::HasNonIsolatedDescendantWithBlendMode. The page itself needs no mark.
+priv fn Plan.find_isolation(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree) {
+    for i in 1..p.layers.len() {
+        let l = p.layers[i]
+        if l.context != 0 && mix_of(styles, tree.fragments[l.fragment.to_u64()].style) != BLEND_NORMAL { p.layers[l.context.to_u64()].isolates = true }
+    }
+}
+
 /// Fills [[Plan.inks]] if a group will need the bounds of what is in it.
 priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree) {
     let any = false
     for l in p.layers {
-        if is_group(styles, tree.fragments[l.fragment.to_u64()].style) { any = true }
+        let id = tree.fragments[l.fragment.to_u64()].style
+        if l.isolates || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_) { any = true }
     }
     if !any { return }
     p.inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
@@ -231,23 +246,22 @@ priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tre
     // Children come after their parents.
     for back in 1..p.places.len() {
         let i = p.places.len() - back
-        p.join_ink(tree.fragments[i].parent.raw.to_u64(), i)
+        p.join_ink(styles, tree, tree.fragments[i].parent.raw.to_u64(), i)
     }
     // A box taken out of the flow can hang elsewhere than the group that it is drawn in.
     for back in 1..p.layers.len() {
         let l = p.layers[p.layers.len() - back]
-        p.join_ink(p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64())
+        p.join_ink(styles, tree, p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64())
     }
 }
 
-priv fn Plan.join_ink(mut p: Plan, to: u64, from: u64) {
+priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, to: u64, from: u64) {
     let a = p.inks[to]
-    let b = p.matrices[p.layers[p.places[from].layer.to_u64()].matrix.to_u64()].bounds(p.inks[from])
+    let b = p.inks[from]
+    let row = p.places[from].layer.to_u64()
+    if row != 0 { b = p.matrices[p.layers[row].matrix.to_u64()].bounds(filtered_ink(filters_of(styles, tree.fragments[from].style).view_of(), b)) }
     if !b.is_empty() { p.inks[to] = if a.is_empty() { b } else { a.union(b) } }
 }
-
-/// Whether what is in a box is drawn aside and then put on the page as one picture.
-priv fn is_group(styles: nt.style.Styles, id: nt.base.StyleId) -> bool { styles.paint_of(id).opacity < 1.0 }
 
 /// What a fragment draws itself: its box with shadows and outline, or its text with room for glyphs
 /// that reach out of their line.
@@ -324,7 +338,7 @@ priv fn Plan.place(
             matrix = p.matrices.len().to_u32()
             p.matrices.push(m)
         }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, matrix })
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, matrix, isolates: false })
         p.widen_clips(within, here.clip)
         here.layer = row
         if stacks { within = row }
@@ -426,30 +440,25 @@ priv fn note_gaps(styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.No
 
 priv fn note_group(g: nt.style.RareGroup, node: nt.base.NodeId, mut ledger: nt.base.Ledger) {
     for v in g.values {
-        if has_wide_color(v.value, 0) { ledger.note(.Paint, .Visual, "paint.wide-color", node) }
+        if v.prop.raw == nt.css.prop.FILTER && has_url(v.value) { ledger.note(.Paint, .Visual, "paint.filter-url", node) }
+        if v.prop.raw == nt.css.prop.MASK_IMAGE && has_url(v.value) { ledger.note(.Paint, .Visual, "paint.mask-image", node) }
         if v.prop.raw == nt.css.prop.TRANSFORM_STYLE && v.value.is_kw(nt.css.kw.PRESERVE_3D) { ledger.note(.Paint, .Visual, "paint.preserve-3d", node) }
         if !is_gap(v.prop.raw) || v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL) || v.value.is_kw(nt.css.kw.AUTO) { continue }
         ledger.note(.Paint, .Visual, "paint.property.${v.prop.name()}", node)
     }
 }
 
-/// Whether [[color_in]] can't read a color somewhere in the value.
-priv fn has_wide_color(v: nt.css.Value, depth: u32) -> bool {
-    if depth > MAX_MATH { return false }
+/// Whether an entry of a list is not a function that painting knows.
+priv fn has_url(v: nt.css.Value) -> bool {
     match v {
-        .WideColor(c) => c.space != .Srgb
+        .Url(_) => true
         .List { items, .. } => {
             for x in items {
-                if has_wide_color(x, depth + 1) { return true }
+                if x is .Url(_) || x is .Func { name, .. } && name.raw is nt.css.kw.IMAGE_SET | nt.css.kw.WEBKIT_CROSS_FADE { return true }
             }
             false
         }
-        .Func { args, .. } => {
-            for x in args {
-                if has_wide_color(x, depth + 1) { return true }
-            }
-            false
-        }
+        .Func { name, .. } => name.raw is nt.css.kw.IMAGE_SET | nt.css.kw.WEBKIT_CROSS_FADE
         _ => false
     }
 }
@@ -457,10 +466,10 @@ priv fn has_wide_color(v: nt.css.Value, depth: u32) -> bool {
 priv fn is_gap(property: u16) -> bool {
     for p in [
         nt.css.prop.BACKDROP_FILTER
-        nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.CLIP, nt.css.prop.CLIP_PATH
+        nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.CLIP
         nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
-        nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE, nt.css.prop.FILTER, nt.css.prop.LIST_STYLE_IMAGE, nt.css.prop.MASK_IMAGE
-        nt.css.prop.MIX_BLEND_MODE, nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.OFFSET_PATH
+        nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE, nt.css.prop.LIST_STYLE_IMAGE
+        nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.OFFSET_PATH
         nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_UNDERLINE_POSITION
         nt.css.prop.WEBKIT_TEXT_FILL_COLOR, nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
     ] {

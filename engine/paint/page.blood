@@ -31,30 +31,43 @@ pub fn paint_page(
     }
     let p = plan(doc, styles, tree, mut ledger)
     p.view = nt.base.Rect { x: zero, y: zero, w: viewport.size.w, h: viewport.size.h }
+    p.page = page
     let ground = nt.base.WHITE
-    if !p.canvas.is_none() {
+    let inside = is_canvas_inside(styles, tree, p)
+    if !p.canvas.is_none() && !inside {
         let id = styles.of(p.canvas)
         ground = over_white(color_of(styles, id, styles.paint_of(id).background))
     }
     list.fill_rect(RectF.from_px(page.pixel_snapped()), ground)
     if tree.fragments.len() == 0 { return }
-    if !p.canvas.is_none() { paint_canvas_images(mut list, mut ledger, styles, tree, p, page) }
+    if !p.canvas.is_none() && !inside { paint_canvas_images(mut list, mut ledger, styles, tree, p) }
     let open = Open { rows: [], base: 0, too_deep: false }
     paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
     switch_clip(mut list, mut open, p, 0)
     if open.too_deep { ledger.note(.Paint, .Visual, "paint.depth", nt.dom.ROOT) }
 }
 
+/// Whether the canvas's background belongs to a group that the root element makes, as with `opacity`
+/// on it. White stays below the group.
+priv fn is_canvas_inside(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan) -> bool {
+    if p.canvas.is_none() || tree.fragments.len() < 2 { return false }
+    let root = tree.fragments[0].first_child.to_u64()
+    let id = tree.fragments[root].style
+    let row = p.places[root].layer.to_u64()
+    row != 0 && (p.layers[row].isolates || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_)
+        || rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(_))
+}
+
 /// ViewPainter::PaintRootElementGroup, for the images. They are placed as if they were still on the
 /// root element, and cover the whole canvas.
-priv fn paint_canvas_images(mut l: List, mut ledger: nt.base.Ledger, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, page: nt.base.Rect) {
+priv fn paint_canvas_images(mut l: List, mut ledger: nt.base.Ledger, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan) {
     let id = styles.of(p.canvas)
     if background_images(styles, id) is .None { return }
     let root = tree.fragments[0].first_child.to_u64()
     let ground = ground_of(p, styles, tree, root)
     ground.root = .Some(ground.at)
-    ground.at = page
-    let border = border_box(styles, nt.style.INITIAL, page, nt.layout.ALL_EDGES)
+    ground.at = p.page
+    let border = border_box(styles, nt.style.INITIAL, p.page, nt.layout.ALL_EDGES)
     paint_backdrop(mut l, mut ledger, styles, Backdrop { style: id, color: nt.base.TRANSPARENT, ground: move ground, border, bleed: .None, node: p.canvas })
 }
 
@@ -154,11 +167,40 @@ priv fn paint_layer(
         open.base = open.rows.len()
         groups += 1
     }
-    if opacity < 1.0 {
+    let id = tree.fragments[i].style
+    let node = tree.fragments[i].node
+    let unknown = false
+    if clip_shape(styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, mut unknown) is .Some(shape) {
         switch_clip(mut l, mut open, p, layer.clip)
-        l.layer(opacity, BLEND_NORMAL, group_bounds(p, layer))
+        l.save()
+        match shape {
+            .Round(r) => l.clip_rrect(r, CLIP_ANTIALIAS)
+            .Polygon { points, even_odd } => l.clip_polygon(points.view_of(), if even_odd { CLIP_ANTIALIAS | CLIP_EVEN_ODD } else { CLIP_ANTIALIAS })
+        }
         open.base = open.rows.len()
         groups += 1
+    }
+    if unknown { ledger.note(.Paint, .Visual, "paint.clip-path", node) }
+    let holds_canvas = node == p.root && !node.is_none() && is_canvas_inside(styles, tree, p)
+    let filters = filters_of(styles, id)
+    let bounds = if p.inks.len() > 0 { p.inks[i] } else { RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    if holds_canvas { bounds = bounds.union(snapped_rect(p.page)) }
+    let outside = whole_px(filtered_ink(filters.view_of(), bounds))
+    if layer.isolates || is_group(styles, id) {
+        switch_clip(mut l, mut open, p, layer.clip)
+        l.layer(opacity, mix_of(styles, id), outside)
+        open.base = open.rows.len()
+        groups += 1
+    }
+    if filters.len() > 0 {
+        switch_clip(mut l, mut open, p, layer.clip)
+        l.filter_layer(whole_px(bounds), filters.view_of())
+        open.base = open.rows.len()
+        groups += 1
+    }
+    if holds_canvas {
+        l.fill_rect(snapped_rect(p.page), color_of(styles, styles.of(p.canvas), styles.paint_of(styles.of(p.canvas)).background))
+        paint_canvas_images(mut l, mut ledger, styles, tree, p)
     }
     let from = p.lists[row].to_u64()
     let end = p.lists[row + 1].to_u64()
@@ -182,14 +224,20 @@ priv fn paint_layer(
             let _ = open.rows.pop() ?? 0
             l.restore()
         }
+        if filters.len() > 0 {
+            l.restore()
+            groups -= 1
+        }
+        if mask_of(styles, id) is .Some(all) {
+            paint_mask(mut l, mut ledger, styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, outside, all, node)
+        }
         for _ in 0..groups { l.restore() }
         open.base = base
     }
 }
 
-/// What a group draws on, inside its transform, in whole px.
-priv fn group_bounds(p: Plan, layer: Layer) -> RectF {
-    let r = p.inks[layer.fragment.to_u64()]
+/// The smallest rectangle of whole px around `r`.
+priv fn whole_px(r: RectF) -> RectF {
     let x = r.x.floor()
     let y = r.y.floor()
     RectF { x, y, w: r.right().ceil() - x, h: r.bottom().ceil() - y }
