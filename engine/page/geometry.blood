@@ -6,13 +6,6 @@ pub struct CssRect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 
 pub fn CssRect.zero() -> CssRect { CssRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
 
-/// The smallest rectangle around both.
-priv fn CssRect.joined(a: CssRect, b: CssRect) -> CssRect {
-    let x = std.num.min(a.x, b.x)
-    let y = std.num.min(a.y, b.y)
-    CssRect { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
-}
-
 /// A fragment's border box in the document.
 pub fn Page.document_rect(p: Page, at: nt.base.FragmentId) -> nt.base.Rect {
     let f = p.fragments.fragments[at.raw.to_u64()]
@@ -31,9 +24,11 @@ pub fn Page.document_rect(p: Page, at: nt.base.FragmentId) -> nt.base.Rect {
 
 /// The rectangle around a fragment's border box as it shows, with the transforms of everything around it.
 /// Blink's LocalToAbsoluteQuad. Unlike painting, it does not round the box to whole px first.
-pub fn Page.shown_rect(p: Page, at: nt.base.FragmentId) -> CssRect {
+pub fn Page.shown_rect(p: Page, at: nt.base.FragmentId) -> CssRect { p.shown_as(at, p.document_rect(at)) }
+
+/// The same for `plain`, a rectangle in the document that moves along with the fragment.
+priv fn Page.shown_as(p: Page, at: nt.base.FragmentId, plain: nt.base.Rect) -> CssRect {
     let all = p.fragments.fragments.view_of()
-    let plain = p.document_rect(at)
     let out = p.css_rect(plain)
     let corners = [(out.x, out.y), (out.x + out.w, out.y), (out.x + out.w, out.y + out.h), (out.x, out.y + out.h)]
     let moved = false
@@ -73,23 +68,37 @@ pub fn Page.first_fragment(p: Page, node: nt.base.NodeId) -> Option<nt.base.Frag
     .Some(at)
 }
 
-/// Appends one rectangle for each fragment of a node, as `getClientRects` does. Text whose font changes
-/// counts as one.
+/// Appends one rectangle for each fragment of a node, as `getClientRects` does.
 pub fn Page.boxes(p: Page, node: nt.base.NodeId, mut out: Vec<CssRect>) {
     let .Some(first) = p.first_fragment(node) else { return }
     let all = p.fragments.fragments.view_of()
     for i in first.raw.to_u64()..all.len() {
         if all[i].node != node || all[i].pseudo != .None { continue }
-        let r = p.shown_rect(nt.base.FragmentId { raw: i.to_u32() })
-        if all[i].kind == .Text && all[i].edges & nt.layout.LEFT_EDGE == 0 && out.len() > 0 {
-            let last = out.len() - 1
-            out[last] = out[last].joined(r)
+        if all[i].kind == .Text {
+            if all[i].edges & nt.layout.CONTINUES == 0 { out.push(p.shown_as(nt.base.FragmentId { raw: i.to_u32() }, p.text_rect(i))) }
             continue
         }
-        out.push(r)
+        out.push(p.shown_rect(nt.base.FragmentId { raw: i.to_u32() }))
         // Only inline boxes and text break into several fragments.
         if all[i].kind == .Box || all[i].kind == .Image { return }
     }
+}
+
+/// The rectangle of a stretch of text. It can take several fragments, one for each font.
+priv fn Page.text_rect(p: Page, first: u64) -> nt.base.Rect {
+    let rect = p.document_rect(nt.base.FragmentId { raw: first.to_u32() })
+    let all = p.fragments.fragments.view_of()
+    let end = first + 1
+    while end < all.len() && all[end].kind == .Text && all[end].edges & nt.layout.CONTINUES != 0 { end += 1 }
+    if end == first + 1 { return rect }
+    // Each fragment is as wide as its glyphs, rounded up, so the sum of the glyphs is what counts.
+    let width: i64 = 0
+    for f in all[first..end] {
+        let t = p.fragments.pieces[f.text.to_u64()]
+        for g in p.fragments.glyphs[t.first_glyph.to_u64()..(t.first_glyph + t.glyph_count).to_u64()] { width += nt.layout.to_fixed(g.advance) }
+    }
+    rect.w = nt.layout.ceil_lu(width)
+    rect
 }
 
 /// `getBoundingClientRect`: the union of the rectangles, leaving out empty ones unless all are.
@@ -108,7 +117,12 @@ pub fn Page.border_box(p: Page, node: nt.base.NodeId) -> Option<CssRect> {
             real = true
             continue
         }
-        u = u.joined(r)
+        let right = std.num.max(u.x + u.w, r.x + r.w)
+        let bottom = std.num.max(u.y + u.h, r.y + r.h)
+        u.x = std.num.min(u.x, r.x)
+        u.y = std.num.min(u.y, r.y)
+        u.w = right - u.x
+        u.h = bottom - u.y
     }
     .Some(u)
 }
@@ -126,7 +140,11 @@ pub fn Page.client_box(p: Page, node: nt.base.NodeId) -> CssRect {
     let b = p.styles.border_of(f.style)
     let left = edge(b.left)
     let top = edge(b.top)
-    let inner = if is_viewport_element(p, node) { p.options.viewport.size } else {
+    // The border of a table counts as inside the box that holds it and its captions.
+    // ClientWidthWithTableSpecialHandling in Blink.
+    let inner = if is_viewport_element(p, node) { p.options.viewport.size } else if is_table(p, f.style) {
+        nt.base.Size { w: f.rect.w, h: f.rect.h }
+    } else {
         nt.base.Size { w: f.rect.w.sub(left).sub(edge(b.right)), h: f.rect.h.sub(top).sub(edge(b.bottom)) }
     }
     CssRect { x: whole(left), y: whole(top), w: whole(inner.w), h: whole(inner.h) }
@@ -148,10 +166,13 @@ pub fn Page.scroll_box(p: Page, node: nt.base.NodeId) -> CssRect {
     let b = p.styles.border_of(f.style)
     let right = f.scrollable.x.add(f.scrollable.w)
     let bottom = f.scrollable.y.add(f.scrollable.h)
+    if is_table(p, f.style) { return CssRect { x: 0.0, y: 0.0, w: whole(right.max(f.rect.w).sub(edge(b.left))), h: whole(bottom.max(f.rect.h).sub(edge(b.top))) } }
     let w = if right > f.rect.w { std.num.max(c.w, whole(right.sub(edge(b.left)))) } else { c.w }
     let h = if bottom > f.rect.h { std.num.max(c.h, whole(bottom.sub(edge(b.top)))) } else { c.h }
     CssRect { x: 0.0, y: 0.0, w, h }
 }
+
+priv fn is_table(p: Page, style: nt.base.StyleId) -> bool { p.styles.box_of(style).display is .Table | .InlineTable }
 
 priv fn whole(v: nt.base.Lu) -> f64 { v.round().to_f64() }
 
