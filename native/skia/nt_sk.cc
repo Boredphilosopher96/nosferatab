@@ -27,6 +27,7 @@
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPathBuilder.h"
+#include "include/utils/SkNoDrawCanvas.h"
 #include "include/core/SkPathUtils.h"
 #include "include/core/SkPictureRecorder.h"
 #include "include/core/SkPicture.h"
@@ -540,6 +541,32 @@ class Capped final : public SkWStream {
   size_t cap_, size_ = 0;
 };
 
+// Every thread that draws a part of a page meets the images in the same order, and would wait for the
+// first one while the others lie idle. So each first decodes images that no other thread has begun.
+void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
+  bool has_image = false;
+  for (size_t at = 0; at < words && !has_image; at += 1 + (word(list, at) >> 8)) has_image = (word(list, at) & 0xff) == kImage || (word(list, at) & 0xff) == kImageTiles;
+  if (!has_image) return;
+  SkNoDrawCanvas canvas(t.w, t.h);
+  canvas.translate(SkIntToScalar(-t.x), SkIntToScalar(-t.y));
+  canvas.scale(t.scale, t.scale);
+  for (size_t at = 0; at < words;) {
+    uint32_t head = word(list, at++);
+    const uint8_t *p = list + at * 4;
+    switch (head & 0xff) {
+      case kImage: prepare_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5), word(p, 9)); break;
+      case kImageTiles:
+        prepare_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)});
+        break;
+      case kSave: case kRestore: case kTransform: case kClipRect: case kClipRRect: case kTransform3d: draw(canvas, head & 0xff, p, head >> 8); break;
+      // Their effects reach further than they draw, but where doesn't matter for the size.
+      case kLayer: case kFilterLayer: canvas.save(); break;
+      default: break;
+    }
+    at += head >> 8;
+  }
+}
+
 }  // namespace
 
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
@@ -725,6 +752,7 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words)) return 0;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
+  prepare(list, words, *t);
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
   // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
 #ifdef __APPLE__

@@ -57,34 +57,6 @@ struct Taps {
   int shift;
 };
 Taps taps(int size) { return size == 1 ? Taps{1, {1, 0, 0}, 0} : size % 2 == 0 ? Taps{2, {1, 1, 0}, 1} : Taps{3, {1, 2, 1}, 2}; }
-bool halve(const SkPixmap &from, SkBitmap *out) {
-  int w = std::max(1, from.width() / 2), h = std::max(1, from.height() / 2);
-  if (!out->tryAllocPixels(from.info().makeWH(w, h))) return false;
-  Taps across = taps(from.width()), down = taps(from.height());
-  constexpr uint32_t kHalf = 0xff00ff;
-  int shift = across.shift + down.shift;
-  size_t n = size_t(from.width());
-  std::vector<uint32_t> even(n), odd(n);
-  for (int y = 0; y < h; y++) {
-    std::fill(even.begin(), even.end(), 0);
-    std::fill(odd.begin(), odd.end(), 0);
-    for (int k = 0; k < down.n; k++) {
-      const uint32_t *row = from.addr32(0, 2 * y + k);
-      for (size_t x = 0; x < n; x++) {
-        even[x] += (row[x] & kHalf) * down.weight[k];
-        odd[x] += (row[x] >> 8 & kHalf) * down.weight[k];
-      }
-    }
-    uint32_t *to = out->getAddr32(0, y);
-    for (size_t x = 0; x < size_t(w); x++) {
-      uint32_t a = 0, b = 0;
-      for (size_t k = 0; k < size_t(across.n); k++) a += even[2 * x + k] * across.weight[k], b += odd[2 * x + k] * across.weight[k];
-      to[x] = (a >> shift & kHalf) | (b >> shift & kHalf) << 8;
-    }
-  }
-  return true;
-}
-
 bool is_near(float a, float b, float room) { return std::fabs(a - b) <= room; }
 
 }  // namespace
@@ -165,18 +137,93 @@ sk_sp<SkImage> sampled(const SkPixmap &from, const SkMatrix &to_device, const Sk
   return out.asImage();
 }
 
-bool scale_down(const SkPixmap &from, const SkPixmap &to) {
+// Halves an image once, a row at a time.
+class Halves::Step {
+ public:
+  Step(SkISize from) : across(taps(from.width())), down(taps(from.height())), size(from), low(size_t(from.width())), high(size_t(from.width())) {}
+  SkISize out() const { return {std::max(1, size.width() / 2), std::max(1, size.height() / 2)}; }
+  // Takes the next row, and answers whether `to` got one.
+  bool take(const uint32_t *row, uint32_t *to) {
+    int y = taken++;
+    if (y >= out().height() * 2 + (down.n == 3)) return false;  // not reached, as sizes agree
+    if (down.n == 1) {
+      add(row, 1);
+      finish(to);
+      return true;
+    }
+    if (y % 2) {
+      add(row, down.weight[1]);
+      if (down.n == 3) return false;
+      finish(to);
+      return true;
+    }
+    // Of three rows, the last is also the first of the next three.
+    bool ends = down.n == 3 && y > 0;
+    if (ends) {
+      add(row, 1);
+      finish(to);
+    }
+    add(row, 1);
+    return ends;
+  }
+
+ private:
+  void add(const uint32_t *row, uint32_t weight) {
+    for (size_t x = 0; x < low.size(); x++) {
+      low[x] += (row[x] & kHalf) * weight;
+      high[x] += (row[x] >> 8 & kHalf) * weight;
+    }
+  }
+  void finish(uint32_t *to) {
+    int shift = across.shift + down.shift;
+    size_t w = size_t(out().width());
+    for (size_t x = 0; x < w; x++) {
+      uint32_t a = 0, b = 0;
+      for (size_t k = 0; k < size_t(across.n); k++) a += low[2 * x + k] * across.weight[k], b += high[2 * x + k] * across.weight[k];
+      to[x] = (a >> shift & kHalf) | (b >> shift & kHalf) << 8;
+    }
+    std::fill(low.begin(), low.end(), 0);
+    std::fill(high.begin(), high.end(), 0);
+  }
+  static constexpr uint32_t kHalf = 0xff00ff;
+  Taps across, down;
+  SkISize size;
+  int taken = 0;
+  std::vector<uint32_t> low, high;
+};
+
+Halves::Halves(SkISize from, int times) {
+  for (; times > 0 && from != SkISize{1, 1}; times--) {
+    steps.emplace_back(from);
+    from = steps.back().out();
+    rows.emplace_back(size_t(from.width()));
+  }
+  size = from;
+}
+Halves::~Halves() = default;
+
+bool Halves::take(const uint32_t *row, uint32_t *to) {
+  for (size_t i = 0; i < steps.size(); i++) {
+    uint32_t *next = i + 1 == steps.size() ? to : rows[i].data();
+    if (!steps[i].take(row, next)) return false;
+    row = next;
+  }
+  return true;
+}
+
+int times_to_halve(SkISize from, SkISize to) {
   // SkMipmap::ComputeLevel with SK_SUPPORT_LEGACY_ANISOTROPIC_MIPMAP_SCALE, which Chromium defines too.
   float across = 1 / (float(from.width()) / float(to.width())), down = 1 / (float(from.height()) / float(to.height()));
   float scale = std::sqrt(across * down);
-  int times = scale > 0 && scale < 1 ? int(std::floor(std::max(-std::log2(scale) - .5f, 0.f) + .5f)) : 0;
-  SkBitmap held;
-  SkPixmap at = from;
-  for (; times > 0 && (at.width() > 1 || at.height() > 1); times--) {
-    SkBitmap next;
-    if (!halve(at, &next)) return false;
-    held = std::move(next);
-    at = held.pixmap();
-  }
-  return at.scalePixels(to, SkSamplingOptions(SkFilterMode::kLinear));
+  return scale > 0 && scale < 1 ? int(std::floor(std::max(-std::log2(scale) - .5f, 0.f) + .5f)) : 0;
+}
+
+bool scale_down(const SkPixmap &from, const SkPixmap &to) {
+  SkSamplingOptions how(SkFilterMode::kLinear);
+  Halves halves(from.dimensions(), times_to_halve(from.dimensions(), to.dimensions()));
+  if (halves.size == from.dimensions()) return from.scalePixels(to, how);
+  SkBitmap small;
+  if (!small.tryAllocPixels(from.info().makeDimensions(halves.size))) return false;
+  for (int y = 0, out = 0; y < from.height() && out < halves.size.height(); y++) out += halves.take(from.addr32(0, y), small.getAddr32(0, out));
+  return small.pixmap().scalePixels(to, how);
 }

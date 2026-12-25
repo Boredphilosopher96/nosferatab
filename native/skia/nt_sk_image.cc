@@ -171,7 +171,36 @@ std::optional<SkBitmap> decode(const File &file, int level) {
   return turned;
 }
 
-sk_sp<SkImage> pixels_of(Key key);
+// Decodes and scales in one go, a row at a time. Null where the format can't, such as WebP and
+// interlaced PNG.
+sk_sp<SkImage> shrink(const File &file, SkISize to) {
+  std::unique_ptr<SkCodec> codec = codec_of(file.bytes);
+  if (!codec) return nullptr;
+  SkISize size = codec->dimensions();
+  SkImageInfo info = pixel_info(size.width(), size.height()).makeAlphaType(codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : kPremul_SkAlphaType);
+  Halves halves(size, times_to_halve(file.size, to));
+  // As for whole images, a small file must not make the page wait for pixels without end.
+  if (halves.size == size || info.computeMinByteSize() > kLargest) return nullptr;
+  if (codec->startScanlineDecode(info) != SkCodec::kSuccess || codec->getScanlineOrder() != SkCodec::kTopDown_SkScanlineOrder) return nullptr;
+  SkBitmap small, turned, out;
+  if (!allocate(small, halves.size, info.alphaType())) return nullptr;
+  std::vector<uint32_t> row(size_t(size.width()));
+  // Rows that a damaged file lacks are filled by the codec.
+  for (int y = 0, done = 0; y < size.height() && done < halves.size.height(); y++) {
+    codec->getScanlines(row.data(), 1, row.size() * 4);
+    done += halves.take(row.data(), small.getAddr32(0, done));
+  }
+  if (file.origin != kTopLeft_SkEncodedOrigin) {
+    SkISize s = halves.size;
+    if (!allocate(turned, SkEncodedOriginSwapsWidthHeight(file.origin) ? SkISize{s.height(), s.width()} : s, small.alphaType())) return nullptr;
+    if (!SkPixmapUtils::Orient(turned.pixmap(), small.pixmap(), file.origin)) return nullptr;
+    small = std::move(turned);
+  }
+  if (!allocate(out, to, small.alphaType()) || !small.pixmap().scalePixels(out.pixmap(), SkSamplingOptions(SkFilterMode::kLinear))) return nullptr;
+  return finished(out);
+}
+
+sk_sp<SkImage> pixels_of(Key key, bool ahead = false);
 
 // SoftwareImageDecodeCache::DecodeImageIfNecessary.
 sk_sp<SkImage> make(const File &file, const Key &key) {
@@ -181,8 +210,10 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
     auto b = decode(file, 0);
     return b ? finished(*b) : nullptr;
   }
-  if (whole)
+  if (whole) {
     if (auto b = decode(file, key.level)) return finished(*b);
+    if (auto small = shrink(file, at_level(file.size, key.level))) return small;
+  }
   // Other parts of the same image probably follow, so then all of it is worth keeping.
   sk_sp<SkImage> kept;
   SkBitmap alone;
@@ -211,19 +242,22 @@ sk_sp<SkImage> pixels_of_canvas(const Key &key) {
   return scale_down(part, out.pixmap()) ? finished(out) : nullptr;
 }
 
-// Threads that ask for the same pixels at once share one decode.
-sk_sp<SkImage> pixels_of(Key key) {
-  if (is_canvas(key.id)) return pixels_of_canvas(key);
+// Threads that ask for the same pixels at once share one decode. With `ahead`, only starts one that
+// nobody has, as long as what comes of it will still be there when it is drawn.
+sk_sp<SkImage> pixels_of(Key key, bool ahead) {
+  if (is_canvas(key.id)) return ahead ? nullptr : pixels_of_canvas(key);
   Store &s = store();
   std::unique_lock l(s.lock);
   auto file = s.files.find(key.id);
   if (file == s.files.end()) return nullptr;
   if (auto known = s.entries.find(key); known != s.entries.end()) {
+    if (ahead) return nullptr;
     s.recent.splice(s.recent.begin(), s.recent, known->second);
     std::shared_ptr<Entry> e = *known->second;
     s.decoded.wait(l, [&] { return e->ready; });
     return e->image;
   }
+  if (ahead && s.kept > kKept / 2) return nullptr;
   auto e = std::make_shared<Entry>(Entry{key, false, nullptr});
   s.recent.push_front(e);
   s.entries[key] = s.recent.begin();
@@ -274,7 +308,7 @@ struct Ready {
   SkVector scale;
   SkEncodedOrigin turn;
 };
-std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool tiles) {
+std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool tiles, bool ahead = false) {
   SkISize size;
   SkEncodedOrigin turn;
   if (!find(id, &size, &turn)) return {};
@@ -289,11 +323,11 @@ std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &
   // Tiles of a turned photo are made from a turned copy, which cc doesn't scale.
   if (tiles && turn != kTopLeft_SkEncodedOrigin) level = 0;
   if (level == 0) {
-    sk_sp<SkImage> image = pixels_of({id, all, 0});
+    sk_sp<SkImage> image = pixels_of({id, all, 0}, ahead);
     if (!image) return {};
     return Ready{std::move(image), {0, 0}, {1, 1}, turn};
   }
-  sk_sp<SkImage> image = pixels_of({id, part, level});
+  sk_sp<SkImage> image = pixels_of({id, part, level}, ahead);
   if (!image) return {};
   SkVector to_copy = {float(image->width()) / float(part.width()), float(image->height()) / float(part.height())};
   return Ready{std::move(image), {float(part.x()), float(part.y())}, to_copy, turn};
@@ -325,6 +359,17 @@ sk_sp<SkImage> picture_of(uint32_t id) {
   SkISize size;
   SkEncodedOrigin turn;
   return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0}) : nullptr;
+}
+void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
+  if (!canvas.quickReject(to)) ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false, true);
+}
+void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+  if (canvas.quickReject(target.rect()) || !(scale.x() > 0) || !(scale.y() > 0)) return;
+  SkMatrix local = SkMatrix::Translate(first.x(), first.y());
+  local.preScale(scale.x(), scale.y());
+  // Copies with room between them are drawn from all pixels.
+  constexpr float kAll = 1 << 30;
+  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() ? sampling : 0, true, true);
 }
 
 // As cc's DrawImageRectOp::RasterWithFlags.
