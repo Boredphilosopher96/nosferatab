@@ -1,0 +1,136 @@
+namespace nt.cdp
+
+fn server() -> Server { Server.new(Info { chromium: "161.0.8219.4", v8: "15.8.1", id: "0123456789ABCDEF0123456789ABCDEF", address: "127.0.0.1:9222" }) }
+
+/// Sends one message and gives back what came for the driver, one message a line.
+fn say(mut s: Server, link: u32, message: str) -> Vec<str> {
+    s.receive(link, std.bytes.of_str(message))
+    heard(mut s)
+}
+fn heard(mut s: Server) -> Vec<str> { [std.text.from_utf8_lossy(o.bytes) for o in s.take_outgoing()] }
+
+fn commands(mut s: Server) -> Vec<nt.proto.Envelope> { s.take_commands() }
+
+const TAB: str = "0123456789ABCDEF01234554" // The first 22 digits of the browser's id, and `T`.
+
+fn with_page(mut s: Server) -> (u32, str, str) {
+    let link = s.connect("/devtools/browser/x") ?? 0
+    let _ = say(mut s, link, "{\"id\":1,\"method\":\"Target.setAutoAttach\",\"params\":{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}}")
+    let made = say(mut s, link, "{\"id\":2,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}")
+    assert made.len() == 2
+    // Playwright needs to hear of the session before the answer.
+    assert made[0].starts_with("{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"")
+    let tab = "${TAB}00000001"
+    assert made[1] == "{\"id\":2,\"result\":{\"targetId\":\"$tab\"}}"
+    let from = "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"".len()
+    (link, made[0][from..from + 32].clone(), tab)
+}
+
+test "a driver connects, makes a page and navigates" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let c = commands(mut s)
+    assert c.len() == 2 && c[0].page == 1 && c[0].command == .Create && c[1].command == .SetViewport { width: 1280, height: 720, dpr: 1.0 }
+
+    assert say(mut s, link, "{\"id\":3,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}") == ["{\"id\":3,\"result\":{},\"sessionId\":\"$session\"}"]
+    let _ = say(mut s, link, "{\"id\":4,\"method\":\"Page.setLifecycleEventsEnabled\",\"params\":{\"enabled\":true},\"sessionId\":\"$session\"}")
+    assert say(mut s, link, "{\"id\":5,\"method\":\"Page.navigate\",\"params\":{\"url\":\"http://a.test/x#y\",\"frameId\":\"$tab\",\"referrerPolicy\":\"unsafeUrl\"},\"sessionId\":\"$session\"}").is_empty()
+    let go = commands(mut s)
+    assert go.len() == 1 && go[0].command == .Navigate { url: "http://a.test/x#y", referrer: "" }
+    s.reply(nt.proto.Reply { id: go[0].id, answer: .Navigating { document: 1 }, blob: [] })
+    let answer = heard(mut s)
+    let loader = "0123456789ABCD4C0000000100000001"
+    assert answer == ["{\"id\":5,\"result\":{\"frameId\":\"$tab\",\"loaderId\":\"$loader\",\"isDownload\":false},\"sessionId\":\"$session\"}"]
+
+    s.event(nt.proto.Event { page: 1, at: 1.5, kind: .Committed { document: 1, url: "http://a.test/x#y", mime: "text/html" } })
+    let news = heard(mut s)
+    assert news.len() == 3
+    assert news[0].contains("\"name\":\"init\"") && news[2].contains("\"name\":\"commit\"")
+    assert news[1].contains("\"loaderId\":\"$loader\",\"url\":\"http://a.test/x\",\"urlFragment\":\"#y\"") && news[1].contains("\"securityOrigin\":\"http://a.test\"")
+    s.event(nt.proto.Event { page: 1, at: 2.0, kind: .Reached { document: 1, phase: .Loaded } })
+    let loaded = heard(mut s)
+    assert loaded.len() == 3 && loaded[1].contains("\"name\":\"load\",\"timestamp\":2")
+    // News of a document that is gone is no news.
+    s.event(nt.proto.Event { page: 1, at: 2.0, kind: .Reached { document: 7, phase: .Loaded } })
+    assert heard(mut s).is_empty()
+}
+
+test "a load that fails answers with Chromium's error text" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":5,\"method\":\"Page.navigate\",\"params\":{\"url\":\"file:///nope\"},\"sessionId\":\"$session\"}")
+    let id = commands(mut s)[0].id
+    s.reply(nt.proto.Reply { id, answer: .Failed { failure: nt.proto.Failure { code: "load_failed", message: "net::ERR_FILE_NOT_FOUND", hint: "" } }, blob: [] })
+    assert heard(mut s) == ["{\"id\":5,\"result\":{\"frameId\":\"$tab\",\"errorText\":\"net::ERR_FILE_NOT_FOUND\"},\"sessionId\":\"$session\"}"]
+}
+
+test "V8 answers its own domains, and contexts learn their frame" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let message = "{\"id\":9,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"'é'\"},\"sessionId\":\"$session\"}"
+    assert say(mut s, link, message).is_empty()
+    let c = commands(mut s)
+    let .Inspect { session: number, message: passed } = c[0].command else { fail std.NotFound {} }
+    assert passed == message
+    s.event(nt.proto.Event { page: 1, at: 0.0, kind: .Inspected { session: number, message: "{\"id\":9,\"result\":{}}" } })
+    assert heard(mut s) == ["{\"id\":9,\"result\":{},\"sessionId\":\"$session\"}"]
+
+    let _ = say(mut s, link, "{\"id\":10,\"method\":\"Page.createIsolatedWorld\",\"params\":{\"frameId\":\"$tab\",\"worldName\":\"u\"},\"sessionId\":\"$session\"}")
+    let ask = commands(mut s)[0].id
+    s.event(nt.proto.Event { page: 1, at: 0.0, kind: .Inspected { session: number, message: "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":3,\"origin\":\"\",\"name\":\"u\",\"uniqueId\":\"1.2\",\"auxData\":{\"isDefault\":false}}}}" } })
+    s.reply(nt.proto.Reply { id: ask, answer: .Done, blob: [] })
+    let news = heard(mut s)
+    assert news[0].contains("\"auxData\":{\"frameId\":\"$tab\",\"isDefault\":false}")
+    assert news[1] == "{\"id\":10,\"result\":{\"executionContextId\":3},\"sessionId\":\"$session\"}"
+}
+
+test "pictures go out as base64" {
+    let s = server()
+    let (link, session, _) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":6,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\",\"clip\":{\"x\":1,\"y\":2.5,\"width\":30,\"height\":40,\"scale\":1}},\"sessionId\":\"$session\"}")
+    let c = commands(mut s)
+    assert c[0].command == .Capture { clip: .Some(nt.proto.Box { x: 1.0, y: 2.5, w: 30.0, h: 40.0 }), scale: 1.0 }
+    s.reply(nt.proto.Reply { id: c[0].id, answer: .Image { path: "", width: 1, height: 1, gaps: [] }, blob: [1, 2, 3, 4] })
+    assert heard(mut s) == ["{\"id\":6,\"result\":{\"data\":\"AQIDBA==\"},\"sessionId\":\"$session\"}"]
+}
+
+test "closing a page answers those who wait and ends its sessions" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = say(mut s, link, "{\"id\":7,\"method\":\"Page.getLayoutMetrics\",\"sessionId\":\"$session\"}")
+    let _ = commands(mut s)
+    let news = say(mut s, link, "{\"id\":8,\"method\":\"Target.closeTarget\",\"params\":{\"targetId\":\"$tab\"}}")
+    assert news.len() == 3
+    assert news[0] == "{\"id\":8,\"result\":{\"success\":true}}"
+    assert news[1].contains("Target closed")
+    assert news[2] == "{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":\"$session\",\"targetId\":\"$tab\"}}"
+    let c = commands(mut s)
+    assert c[c.len() - 1].command == .Close
+    assert say(mut s, link, "{\"id\":9,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")[0].contains("-32001")
+}
+
+test "a lost connection takes its contexts along" {
+    let s = server()
+    let link = s.connect("/devtools/browser") ?? 0
+    let made = say(mut s, link, "{\"id\":1,\"method\":\"Target.createBrowserContext\",\"params\":{\"disposeOnDetach\":true}}")
+    let from = "{\"id\":1,\"result\":{\"browserContextId\":\"".len()
+    let context = made[0][from..from + 32].clone()
+    let _ = say(mut s, link, "{\"id\":2,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\",\"browserContextId\":\"$context\"}}")
+    let _ = commands(mut s)
+    s.disconnect(link)
+    let c = commands(mut s)
+    assert c.len() == 1 && c[0].command == .Close
+    assert s.contexts.len() == 1 && s.tabs.is_empty()
+}
+
+test "what is not supported says so by name" {
+    let s = server()
+    let link = s.connect("/devtools/browser") ?? 0
+    assert say(mut s, link, "{\"id\":1,\"method\":\"Page.printToPDF\"}") == ["{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"'Page.printToPDF' wasn't found\"}}"]
+    assert say(mut s, link, "{\"id\":1")[0].contains("-32700")
+    assert say(mut s, link, "{\"method\":\"X\"}")[0].contains("-32600")
+    assert s.connect("/devtools/page/none").is_none()
+}
