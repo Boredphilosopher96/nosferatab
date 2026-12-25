@@ -73,6 +73,8 @@ pub struct Browser {
     priv events: Vec<nt.proto.Event>
     /// Recordings, at most one per page.
     priv films: Vec<Film>
+    /// Live views, at most one per page.
+    priv casts: Vec<Cast>
 }
 
 /// What [[Browser.turn]] did.
@@ -87,7 +89,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], replies: [], events: [], films: [] }
+    Browser { options: move options, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], replies: [], events: [], films: [], casts: [] }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -116,7 +118,7 @@ pub fn Browser.turn(mut b: Browser) -> Turn
         let page = e.page
         b.step(e, since, .None)
         let still: Result<u64, nt.proto.Failure> = try b.tab(page)
-        if still is .Ok(i) { let _ = b.film(i, .None) }
+        if still is .Ok(i) { let _ = b.show(i, .None) }
         let _ = b.collect_inspected()
         return .Ran
     }
@@ -160,10 +162,12 @@ fn Browser.page_time(b: Browser, page: u32) -> u64 needs { std.sys.Clock } {
     0
 }
 
-/// Tries every waiting command of a page again. After `now` they are out of time.
-priv fn Browser.retry(mut b: Browser, page: u32, now: u64)
+/// Tries every waiting command of a page again, and shows what the page came to. After `now` they are out of time.
+priv fn Browser.retry(mut b: Browser, i: u64, now: u64)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
+    let page = b.tabs[i].id
+    let answered = b.replies.len()
     for w in move std.mem.take(mut b.waiting) {
         if w.e.page != page {
             b.waiting.push(move w)
@@ -183,6 +187,8 @@ priv fn Browser.retry(mut b: Browser, page: u32, now: u64)
             }
         }
     }
+    // The page may not run again before the next command.
+    if b.replies.len() > answered { let _ = b.show(i, .None) }
 }
 
 /// Runs one task of a page and whatever waited for it.
@@ -195,8 +201,8 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     b.report_phases(i)
     let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
     if did == .Ran {
-        if !time.stepped { let _ = b.film(i, .None) }
-        b.retry(page, time.now)
+        if !time.stepped { let _ = b.show(i, .None) }
+        b.retry(i, time.now)
         return .Ran
     }
     let .Wait { until } = did else { return .Ran }
@@ -210,26 +216,26 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     if limit is .Some(l) {
         // Nothing will change any more, or time is up.
         if time.now >= l || (until.is_none() && !advancing) {
-            b.retry(page, l)
+            b.retry(i, l)
             return .Ran
         }
     }
     if time.stepped {
         let .Some(l) = limit else { return .Idle }
         let to = std.num.min(until ?? l, l)
-        let _ = b.film(i, .Some(to))
+        let _ = b.show(i, .Some(to))
         let _ = h.realm({ mut r => r.time.jump(to) })
         return .Ran
     }
     let at: Option<u64> = match limit { .Some(l) => .Some(std.num.min(until ?? l, l)), .None => until }
-    if b.film(i, .None) is .Some(due) { at = .Some(std.num.min(at ?? due, due)) }
+    if b.show(i, .None) is .Some(due) { at = .Some(std.num.min(at ?? due, due)) }
     match at { .Some(t) => .Wait { until: time.origin + t }, .None => .Idle }
 }
 
 // Events
 
 priv fn Browser.tell(mut b: Browser, page: u32, move kind: nt.proto.EventKind) needs { std.sys.Clock } {
-    if b.options.events { b.events.push(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind }) }
+    if b.options.events { b.events.push(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind, blob: [] }) }
 }
 
 priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
@@ -363,6 +369,15 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         }
         .StartVideo { path, fps } => b.start_film(i, path, fps)?
         .StopVideo => b.end_film(i, mut blob)?
+        .StartCast { format, quality, max_width, max_height, every } => b.start_cast(page, format, quality, max_width, max_height, every)?
+        .AckCast { .. } => {
+            for k in 0..b.casts.len() { if b.casts[k].page == page { b.casts[k].unseen = b.casts[k].unseen.saturating_sub(1) } }
+            .Done
+        }
+        .StopCast => {
+            b.casts.retain({ c => c.page != page })
+            .Done
+        }
         .Close => {
             b.close_tab(i)
             .Done
@@ -442,6 +457,7 @@ priv fn Browser.close_tab(mut b: Browser, i: u64)
     b.options.hosts.release(host.group)
     b.tabs.retain({ t => t.id != page })
     b.waiting.retain({ w => w.e.page != page })
+    b.casts.retain({ c => c.page != page })
 }
 
 priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
