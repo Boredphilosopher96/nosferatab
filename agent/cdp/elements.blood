@@ -41,11 +41,108 @@ priv fn nodes_json(nodes: [nt.proto.NodeInfo], frame: view str, bound: bool) -> 
     out
 }
 
-/// Notes the nodes whose children went out with this one.
-priv fn note_shown(mut shown: Map<u64, bool>, n: nt.proto.NodeInfo) {
-    if n.nodes.len() == n.children.to_u64() { let _ = shown.insert(number_of(n.id, n.generation), true) }
+/// Notes the nodes whose children went out with this one. The children are kept without their own.
+priv fn note_shown(mut shown: Map<u64, Vec<nt.proto.NodeInfo>>, n: nt.proto.NodeInfo) {
+    if !n.nodes.is_empty() && n.nodes.len() == n.children.to_u64() { let _ = shown.insert(number_of(n.id, n.generation), [alone(c) for c in n.nodes]) }
     for c in n.nodes { note_shown(mut shown, c) }
     for c in n.inner { note_shown(mut shown, c) }
+}
+
+priv fn alone(n: nt.proto.NodeInfo) -> nt.proto.NodeInfo {
+    nt.proto.NodeInfo {
+        id: n.id, generation: n.generation, kind: n.kind, name: "", local_name: "", value: n.value.clone(), children: n.children
+        attributes: n.attributes.clone(), is_root: n.is_root, nodes: [], inner: []
+    }
+}
+
+/// Asks how the nodes that sessions of a page show are now.
+fn Server.follow(mut s: Server, page: u32) {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].page != page || !s.sessions[i].dom || s.sessions[i].shown.is_empty() { continue }
+        let targets: Vec<nt.proto.Target> = []
+        for n in s.sessions[i].shown.keys() { targets.push(numbered(n)) }
+        s.command(page, .Follow { targets })
+        s.waiting.push(Waiting { command: s.last_command, link: s.sessions[i].link, session: s.sessions[i].id.clone(), id: 0, wanted: .Changes })
+    }
+}
+
+/// Tells a session what changed since it was sent the nodes, as the events of the DOM domain.
+fn Server.compare_shown(mut s: Server, w: Waiting, answer: nt.proto.Answer) {
+    let .Some(i) = s.session_at(w.link, w.session) else { return }
+    let .Some(t) = s.tab_at(s.sessions[i].page) else { return }
+    let .Nodes { nodes } = answer else { return }
+    let frame = s.tabs[t].id.clone()
+    let events: Vec<(str, str)> = []
+    let shown: Map<u64, Vec<nt.proto.NodeInfo>> = Map.new()
+    for n in nodes {
+        let id = number_of(n.id, n.generation)
+        if !s.sessions[i].shown.contains(id) { continue }
+        let old: Vec<nt.proto.NodeInfo> = s.sessions[i].shown.get(id) ?? Vec.new()
+        compare_children(mut events, old, n, frame)
+        note_shown(mut shown, n)
+        // One that lost all its children still counts, so that new ones are reported.
+        if n.nodes.is_empty() { let _ = shown.insert(id, []) }
+    }
+    s.sessions[i].shown = move shown
+    for (method, params) in events { s.emit(i, method, params) }
+}
+
+priv fn same_node(a: nt.proto.NodeInfo, b: nt.proto.NodeInfo) -> bool { a.id == b.id && a.generation == b.generation }
+
+priv fn compare_children(mut out: Vec<(str, str)>, old: [nt.proto.NodeInfo], now: nt.proto.NodeInfo, frame: view str) {
+    let parent = number_of(now.id, now.generation)
+    // The old children that are left must be in their old order, or the whole list goes out again.
+    let kept: Vec<u64> = []
+    let known: Map<u64, u64> = Map.new()
+    for k in 0..old.len() { let _ = known.insert(number_of(old[k].id, old[k].generation), k) }
+    let last: Option<u64> = .None
+    for c in now.nodes {
+        let k = known.get(number_of(c.id, c.generation)) ?? old.len()
+        if k == old.len() { continue }
+        if last is .Some(l) && k < l {
+            out.push(("DOM.setChildNodes", "{\"parentId\":$parent,\"nodes\":${nodes_json(now.nodes, frame, true)}}"))
+            return
+        }
+        last = .Some(k)
+        kept.push(k)
+    }
+    let next: u64 = 0
+    for k in 0..old.len() {
+        if next < kept.len() && kept[next] == k { next += 1 } else {
+            out.push(("DOM.childNodeRemoved", "{\"parentNodeId\":$parent,\"nodeId\":${number_of(old[k].id, old[k].generation)}}"))
+        }
+    }
+    let before: u64 = 0
+    for c in now.nodes {
+        let id = number_of(c.id, c.generation)
+        match known.get(id) ?? old.len() {
+            k if k < old.len() => compare_node(mut out, old[k], c)
+            _ => out.push(("DOM.childNodeInserted", "{\"parentNodeId\":$parent,\"previousNodeId\":$before,\"node\":${node_json(c, frame, true)}}"))
+        }
+        before = id
+    }
+}
+
+priv fn compare_node(mut out: Vec<(str, str)>, old: nt.proto.NodeInfo, now: nt.proto.NodeInfo) {
+    let id = number_of(now.id, now.generation)
+    if old.value != now.value { out.push(("DOM.characterDataModified", "{\"nodeId\":$id,\"characterData\":${quoted(now.value)}}")) }
+    // The session counts the children of nodes that it was sent whole.
+    if old.children != now.children && now.nodes.is_empty() { out.push(("DOM.childNodeCountUpdated", "{\"nodeId\":$id,\"childNodeCount\":${now.children}}")) }
+    if old.attributes == now.attributes || now.kind != 1 { return }
+    for k in 0..now.attributes.len() / 2 {
+        let name = now.attributes[2 * k].clone()
+        if value_of(old.attributes, name) != .Some(now.attributes[2 * k + 1].clone()) {
+            out.push(("DOM.attributeModified", "{\"nodeId\":$id,\"name\":${quoted(name)},\"value\":${quoted(now.attributes[2 * k + 1])}}"))
+        }
+    }
+    for k in 0..old.attributes.len() / 2 {
+        if value_of(now.attributes, old.attributes[2 * k]).is_none() { out.push(("DOM.attributeRemoved", "{\"nodeId\":$id,\"name\":${quoted(old.attributes[2 * k])}}")) }
+    }
+}
+
+priv fn value_of(attributes: [str], name: view str) -> Option<str> {
+    for k in 0..attributes.len() / 2 { if attributes[2 * k] == name { return .Some(attributes[2 * k + 1].clone()) } }
+    .None
 }
 
 /// `depth` as drivers give it, where -1 means everything.
@@ -121,6 +218,9 @@ fn Server.elements_call(mut s: Server, link: u32, i: u64, r: Request, p: std.jso
         }
         "CSS.getPlatformFontsForNode" => .Now { result: "{\"fonts\":[]}" }
         "CSS.getEnvironmentVariables" => .Now { result: "{\"environmentVariables\":{}}" }
+        // Chromium answers this when a computed style changes. The panel also looks again after each
+        // event of the DOM domain, so this one stays open.
+        "CSS.takeComputedStyleUpdates" => .Later
         "CSS.trackComputedStyleUpdates" | "CSS.trackComputedStyleUpdatesForNode" => ok()
 
         // Highlights are for people who look at the page itself, and nobody sees this one.
@@ -143,6 +243,8 @@ fn Server.elements_reply(mut s: Server, w: Waiting, answer: nt.proto.Answer) {
         .Node { node } if w.wanted is .Document => {
             s.sessions[i].shown = Map.new()
             note_shown(mut s.sessions[i].shown, node)
+            // From here on, changes are reported.
+            s.command(s.sessions[i].page, .Follow { targets: [] })
             let root = node_json(node, frame, true)
             let url = quoted(s.tabs[t].url)
             "{\"root\":${root[0..root.len() - 1]},\"documentURL\":$url,\"baseURL\":$url,\"xmlVersion\":\"\",\"compatibilityMode\":\"NoQuirksMode\"}}"
