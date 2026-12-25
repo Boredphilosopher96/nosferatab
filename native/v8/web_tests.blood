@@ -1,0 +1,114 @@
+/// The web APIs of `nt.script`, driven by real scripts on a page whose event loop runs. What each
+/// script should give comes from Chromium.
+namespace nt.v8
+
+priv extern service WebSym {
+    @c_symbol("nt_v8_web_host")
+    fn host() -> std.ffi.CFn<fn(Call, [nt.script.Arg], [u8]) -> i32>
+}
+
+@c_fn("nt_v8_web_host")
+pub fn web_host(call: Call, args: [nt.script.Arg], bytes: [u8]) -> i32 needs { Native } {
+    let hosts = nt.script.Hosts { raw: call.user }
+    let .Some(host) = hosts.find(call.group) else { return 1 }
+    provide { V8(call.runtime), nt.text.Shaper.Boxes } {
+        let c = nt.script.Call { host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
+        nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
+    }
+    1
+}
+
+/// Runs each script on one page and compares the JSON of what it returns. The event loop runs dry
+/// after each, for at most a second of page time.
+priv fn steps(html: str, scripts: [(str, str)]) needs { Native, WebSym } {
+    start("", 1)
+    let size = nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }
+    let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
+    page.begin(nt.net.Url.parse("https://app.test/one?q=1", .None).unwrap_or(nt.net.Url.blank()), std.bytes.of_str(html), "utf-8")
+    while !(page.advance() is .Parsed) {}
+    let table = nt.script.interface_table(page.names)
+    let hosts = nt.script.Hosts.open()
+    let rt = Runtime.open(WebSym.host(), hosts.raw, 0)
+    provide { V8(rt), std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes } {
+        nt.script.Js.install(table)
+        let host = nt.script.Host.open(move page, hosts, hosts.reserve())
+        let w = host.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+        let bad: u32 = 0
+        for (source, wanted) in scripts {
+            let got = eval(w, source)
+            nt.script.Js.checkpoint()
+            if got != wanted {
+                bad += 1
+                let _ = dbg("$source\n  gave   $got\n  wanted $wanted")
+            }
+            let until = (host.realm({ mut r => r.time.now }) ?? 0) + 1_000_000_000
+            let _ = nt.script.run_until(host, until, { _ => false })
+        }
+        assert bad == 0
+        rt.collect()
+        nt.script.free_unreachable(host)
+        host.close(hosts)
+    }
+    rt.close()
+    hosts.close()
+}
+
+test "storage is an object of texts" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("localStorage.a = 1; localStorage['b c'] = {}; [localStorage.a, localStorage['b c'], localStorage.length, localStorage.none === undefined, localStorage.getItem('none')]", "[\"1\",\"[object Object]\",2,true,null]")
+            ("[Object.keys(localStorage), 'a' in localStorage, 'x' in localStorage, JSON.stringify(localStorage)]", "[[\"a\",\"b c\"],true,false,\"{\\\"a\\\":\\\"1\\\",\\\"b c\\\":\\\"[object Object]\\\"}\"]")
+            ("delete localStorage.a; [localStorage.length, localStorage === window.localStorage, localStorage instanceof Storage, sessionStorage.length]", "[1,true,true,0]")
+            ("try { localStorage.setItem('big', 'x'.repeat(6e6)) } catch (e) { [e.name, e.message, e.code] }", "[\"QuotaExceededError\",\"Failed to execute 'setItem' on 'Storage': Setting the value of 'big' exceeded the quota.\",22]")
+            ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2; domain=other.test'; document.cookie", "\"a=1\"")
+        ])
+    }
+}
+
+test "routers work on location and history" {
+    provide { Native, WebSym } {
+        steps("<body><p id=there></p></body>", [
+            ("[location.href, location.pathname, location.search, location.hash, location.origin, String(location), location === document.location]", "[\"https://app.test/one?q=1\",\"/one\",\"?q=1\",\"\",\"https://app.test\",\"https://app.test/one?q=1\",true]")
+            ("log = []; for (const t of ['popstate', 'hashchange']) addEventListener(t, e => log.push(t, e.state === undefined ? e.newURL : e.state)); state = {n: [1, new Date(0)]}; history.pushState(state, '', '/two'); [location.pathname, history.length, history.state.n[1] instanceof Date, history.state !== state, history.state === history.state]", "[\"/two\",2,true,true,true]")
+            ("history.replaceState(2, '', '?x'); history.pushState(3, ''); [location.href, document.URL, log]", "[\"https://app.test/two?x\",\"https://app.test/two?x\",[]]")
+            ("history.back(); 1", "1")
+            ("[log.splice(0), history.state]", "[[\"popstate\",2],2]")
+            ("location.hash = 'there'; [log.splice(0), location.href, history.state, document.querySelector(':target') === there]", "[[\"popstate\",null],\"https://app.test/two?x#there\",null,true]")
+            ("[log.splice(0), history.length]", "[[\"hashchange\",\"https://app.test/two?x#there\"],3]")
+            ("history.go(-2); 1", "1")
+            ("[log.splice(0), location.href]", "[[\"popstate\",null],\"https://app.test/one?q=1\"]")
+            ("try { history.pushState(null, '', 'https://b.test/') } catch (e) { [e.name, e.message] }", "[\"SecurityError\",\"Failed to execute 'pushState' on 'History': A history state object with URL 'https://b.test/' cannot be created in a document with origin 'https://app.test' and URL 'https://app.test/one?q=1'.\"]")
+            ("try { history.pushState(() => 1, '') } catch (e) { [e.name, e.message] }", "[\"DataCloneError\",\"Failed to execute 'pushState' on 'History': () => 1 could not be cloned.\"]")
+        ])
+    }
+}
+
+test "messages, clones and idle callbacks" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("log = []; c = new MessageChannel; c.port1.onmessage = e => log.push(e.data, e.origin, e.target === c.port1); c.port2.postMessage({a: [1]}); setTimeout(() => log.push('timer')); Promise.resolve().then(() => log.push('micro')); 1", "1")
+            ("[log, c.port1 === c.port1, c.port1 instanceof EventTarget]", "[[\"micro\",{\"a\":[1]},\"\",true,\"timer\"],true,true]")
+            ("log = []; onmessage = e => log.push(e.data, e.origin, e.source === window, e instanceof MessageEvent); postMessage('hi', '*'); window.postMessage('no', 'https://b.test'); log", "[]")
+            ("log", "[\"hi\",\"https://app.test\",true,true]")
+            ("a = {d: new Date(5), m: new Map([[1, 2]]), s: new Set('x')}; a.self = a; b = structuredClone(a); [b !== a, b.self === b, b.d.getTime(), b.m.get(1), b.s.has('x')]", "[true,true,5,2,true]")
+            ("try { structuredClone(document.body) } catch (e) { [e.name, e.message] }", "[\"DataCloneError\",\"Failed to execute 'structuredClone' on 'Window': HTMLBodyElement object could not be cloned.\"]")
+            ("log = []; requestIdleCallback(d => log.push('idle', d.didTimeout, d.timeRemaining() > 0, d instanceof IdleDeadline)); id = requestIdleCallback(() => log.push('never')); cancelIdleCallback(id); setTimeout(() => log.push('timer')); typeof id", "\"number\"")
+            ("log", "[\"timer\",\"idle\",false,true,true]")
+        ])
+    }
+}
+
+test "facts about the browser" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("[navigator.userAgent.includes('Chrome/161'), navigator.language, navigator.languages, navigator.onLine, navigator === clientInformation, String(navigator)]", "[true,\"en-US\",[\"en-US\"],true,true,\"[object Navigator]\"]")
+            ("m = matchMedia('(min-width:600px)'); [m.matches, m.media, m instanceof MediaQueryList, matchMedia('(min-width: 900px)').matches, typeof m.addListener]", "[true,\"(min-width: 600px)\",true,false,\"function\"]")
+            ("[btoa('hi'), atob('aGk='), CSS.escape('1a'), CSS.supports('display', 'flex'), CSS.supports('(display: flex)'), String(CSS)]", "[\"aGk=\",\"hi\",\"\\\\31 a\",true,true,\"[object CSS]\"]")
+            ("try { btoa('\\u0100') } catch (e) { [e.name, e.message] }", "[\"InvalidCharacterError\",\"Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.\"]")
+            ("u = crypto.randomUUID(); r = crypto.getRandomValues(new Uint8Array(16)); [u.length, u[14], u !== crypto.randomUUID(), r.some(x => x)]", "[36,\"4\",true,true]")
+            ("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(b => { sum = [b instanceof ArrayBuffer, Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, 0)).join('')] }); 1", "1")
+            ("sum", "[true,\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"]")
+            ("[screen.width, visualViewport.width, screen.orientation.type, screen.colorDepth]", "[800,800,\"landscape-primary\",24]")
+        ])
+    }
+}
