@@ -1,0 +1,304 @@
+/// The protocol's state: connections, sessions, browser contexts and targets. A pure machine:
+/// messages of drivers and answers of pages go in, messages for drivers and commands for pages come
+/// out.
+namespace nt.cdp
+
+/// What this browser says it is.
+pub struct Info {
+    /// The version of Chromium whose rendering and protocol this follows.
+    pub chromium: str
+    pub v8: str
+    /// 32 hexadecimal digits that differ between runs.
+    pub id: str
+    /// Host and port of the listening socket, or empty for a pipe.
+    pub address: str
+}
+
+/// A message to send on a connection.
+pub struct Outgoing { pub link: u32, pub bytes: std.bytes.Bytes }
+
+priv struct Context { id: str, link: u32, dispose_on_detach: bool }
+
+/// A page as drivers see it. Its main frame has the same id.
+priv struct Tab {
+    page: u32
+    id: str
+    context: str
+    url: str
+    title: str
+    mime: str
+    /// The document that is there, and the one that is loading or 0.
+    document: u32
+    loading: u32
+    /// The lifecycle events of the current document, for a session that asks later.
+    reached: Vec<Milestone>
+    /// The size that the driver asked for, in CSS px.
+    width: u32
+    height: u32
+    dpr: f64
+    scripts: u32
+}
+
+@derive(Copy)
+priv struct Milestone { name: Name, at: f64 }
+
+@derive(Copy, Eq)
+priv enum Name { Init, Commit, Parsed, Loaded, AlmostIdle, Idle }
+
+/// One way to reach a target. The root session of a connection has an empty id.
+priv struct Session {
+    id: str
+    link: u32
+    /// 0 for the browser.
+    page: u32
+    /// Names the session to V8's inspector.
+    number: u32
+    auto_attach: bool
+    discover: bool
+    page_events: bool
+    lifecycle: bool
+}
+
+/// Who waits for the answer to a page command.
+priv struct Waiting { command: u64, link: u32, session: str, id: u64, wanted: Wanted }
+
+/// How to word the answer.
+priv enum Wanted {
+    Empty
+    Blob
+    Metrics
+    Navigated
+    /// For createIsolatedWorld.
+    World { name: str }
+    Text { result: str }
+    /// Nobody waits.
+    Nothing
+}
+
+pub struct Server {
+    info: Info
+    contexts: Vec<Context>
+    tabs: Vec<Tab>
+    sessions: Vec<Session>
+    waiting: Vec<Waiting>
+    outgoing: Vec<Outgoing>
+    commands: Vec<nt.proto.Envelope>
+    /// The execution contexts that were announced, by page and name.
+    worlds: Vec<KnownWorld>
+    last_number: u32
+    last_page: u32
+    last_link: u32
+    last_command: u64
+    closing: bool
+}
+
+priv struct KnownWorld { page: u32, name: str, id: u64 }
+
+/// The browser context that exists from the start.
+priv const DEFAULT_CONTEXT: u32 = 1
+
+pub fn Server.new(move info: Info) -> Server {
+    let s = Server {
+        info: move info, contexts: [], tabs: [], sessions: [], waiting: [], outgoing: [], commands: [], worlds: []
+        last_number: DEFAULT_CONTEXT, last_page: 0, last_link: 0, last_command: 0, closing: false
+    }
+    let id = s.make_id('C', DEFAULT_CONTEXT)
+    s.contexts.push(Context { id, link: 0, dispose_on_detach: false })
+    s
+}
+
+/// 32 hexadecimal digits, as Chromium's ids have. `kind` keeps the number spaces apart.
+fn Server.make_id(s: Server, kind: u8, number: u32) -> str {
+    let out = ""
+    out.push(s.info.id[0..22])
+    out.push(hex(kind.to_u64(), 2))
+    out.push(hex(number.to_u64(), 8))
+    out
+}
+
+priv fn hex(value: u64, digits: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let d = ((value >> (i * 4).to_u64()) & 15).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'A' + d - 10 })
+    }
+    out.to_str() ?? ""
+}
+
+/// True after a driver asked the browser to end.
+pub fn Server.is_closing(s: Server) -> bool { s.closing }
+
+pub fn Server.take_outgoing(mut s: Server) -> Vec<Outgoing> { std.mem.take(mut s.outgoing) }
+pub fn Server.take_commands(mut s: Server) -> Vec<nt.proto.Envelope> { std.mem.take(mut s.commands) }
+
+/// Answers a plain HTTP request: status, type and body.
+pub fn Server.get(mut s: Server, path: view str) -> (u32, str, str) {
+    let end = path.find("?") ?? path.len()
+    let name = path[0..end].clone()
+    if name.ends_with("/") { name = name[0..name.len() - 1].clone() }
+    let json = "application/json"
+    match name {
+        "/json/version" => (200, json, "{\"Browser\":\"HeadlessChrome/${s.info.chromium}\",\"Protocol-Version\":\"1.3\",\"User-Agent\":${quoted(user_agent(s.info))},\"V8-Version\":\"${s.info.v8}\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://${s.info.address}/devtools/browser/${s.info.id}\"}")
+        "/json" | "/json/list" => {
+            let out = "["
+            for t in s.tabs {
+                if out.len() > 1 { out.push(",") }
+                out.push("{\"id\":\"${t.id}\",\"type\":\"page\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"webSocketDebuggerUrl\":\"ws://${s.info.address}/devtools/page/${t.id}\"}")
+            }
+            out.push("]")
+            (200, json, out)
+        }
+        _ => (404, "text/plain", "There is nothing at this address.")
+    }
+}
+
+/// Chromium's on macOS, which freezes the system version.
+priv fn user_agent(i: Info) -> str {
+    let major = i.chromium[0..i.chromium.find(".") ?? i.chromium.len()].clone()
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/$major.0.0.0 Safari/537.36"
+}
+
+/// Opens a connection for a WebSocket path, `/devtools/browser/…` or `/devtools/page/<target>`, and
+/// answers its number.
+pub fn Server.connect(mut s: Server, path: view str) -> Option<u32> {
+    let page: u32 = 0
+    if path.starts_with("/devtools/page/") {
+        let id = path["/devtools/page/".len()..]
+        for t in s.tabs { if t.id == id { page = t.page } }
+        if page == 0 { return .None }
+    } else if !path.starts_with("/devtools/browser") { return .None }
+    s.last_link += 1
+    let link = s.last_link
+    let _ = s.open_session(link, page, "")
+    .Some(link)
+}
+
+/// The driver is gone, and what belongs to it goes too.
+pub fn Server.disconnect(mut s: Server, link: u32) {
+    let i: u64 = 0
+    while i < s.sessions.len() {
+        if s.sessions[i].link == link { s.end_session(i) } else { i += 1 }
+    }
+    s.waiting.retain({ w => w.link != link })
+    let gone: Vec<str> = []
+    for c in s.contexts { if c.link == link && c.dispose_on_detach { gone.push(c.id.clone()) } }
+    for id in gone { s.dispose_context(id) }
+}
+
+fn Server.open_session(mut s: Server, link: u32, page: u32, move id: str) -> u32 {
+    s.last_number += 1
+    let number = s.last_number
+    s.sessions.push(Session { id: move id, link, page, number, auto_attach: false, discover: false, page_events: false, lifecycle: false })
+    number
+}
+
+fn Server.end_session(mut s: Server, i: u64) {
+    let page = s.sessions[i].page
+    let number = s.sessions[i].number
+    let _ = try s.sessions.remove(i)
+    if page != 0 { s.command(page, .Detach { session: number }) }
+}
+
+/// A command whose answer nobody waits for.
+fn Server.command(mut s: Server, page: u32, move c: nt.proto.Command) {
+    s.last_command += 1
+    s.commands.push(nt.proto.Envelope { id: s.last_command, page, command: move c })
+}
+
+fn Server.ask(mut s: Server, r: Request, link: u32, page: u32, move c: nt.proto.Command, move wanted: Wanted) {
+    s.command(page, move c)
+    s.waiting.push(Waiting { command: s.last_command, link, session: r.session.clone(), id: r.id, wanted: move wanted })
+}
+
+fn Server.tab_at(s: Server, page: u32) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].page == page { return .Some(i) } }
+    .None
+}
+fn Server.tab_named(s: Server, id: view str) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Server.send(mut s: Server, link: u32, move bytes: std.bytes.Bytes) { s.outgoing.push(Outgoing { link, bytes: move bytes }) }
+
+fn Server.answer_with(mut s: Server, link: u32, id: u64, session: view str, result: view str) {
+    let out = std.bytes.Bytes.new()
+    write_result(mut out, id, session, result)
+    s.send(link, move out)
+}
+
+fn Server.refuse(mut s: Server, link: u32, id: u64, session: view str, why: Refusal) {
+    let out = std.bytes.Bytes.new()
+    write_error(mut out, id, session, why)
+    s.send(link, move out)
+}
+
+fn Server.emit(mut s: Server, session: u64, method: view str, params: view str) {
+    let out = std.bytes.Bytes.new()
+    write_event(mut out, s.sessions[session].id, method, params)
+    s.send(s.sessions[session].link, move out)
+}
+
+/// One message from a driver.
+pub fn Server.receive(mut s: Server, link: u32, bytes: [u8]) {
+    let r = Request { id: 0, method: "", session: "" }
+    if read_request(bytes, mut r) is .Some(why) { return s.refuse(link, r.id, "", why) }
+    let at: Option<u64> = .None
+    for i in 0..s.sessions.len() { if s.sessions[i].link == link && s.sessions[i].id == r.session { at = .Some(i) } }
+    let .Some(i) = at else { return s.refuse(link, r.id, "", Refusal { code: NO_SESSION, message: "Session with given id not found." }) }
+    let done: Result<Reply, Refusal> = try s.dispatch(link, i, r, bytes)
+    match move done {
+        .Ok(.Now { result }) => s.answer_with(link, r.id, r.session, result)
+        .Ok(.Later) => {}
+        .Err(why) => s.refuse(link, r.id, r.session, why)
+    }
+}
+
+priv enum Reply { Now { result: str }, Later }
+
+priv fn ok() -> Reply { .Now { result: "{}" } }
+
+/// The parameters of a message that [[read_request]] accepted. A message without any stands in for
+/// them itself, since none of its names is a parameter's.
+priv fn params_of(bytes: [u8]) -> std.json.Cursor from { bytes } {
+    std.json.Cursor.new(bytes).field("params") ?? std.json.Cursor.new(bytes)
+}
+
+priv fn bad(name: view str) -> Refusal { Refusal { code: BAD_PARAMS, message: "Invalid parameters: $name" } }
+
+priv fn text_param(p: std.json.Cursor, name: str) -> str fails { Refusal } {
+    let got: Result<Option<str>, std.json.Bad> = try p.opt_str(name)
+    match move got { .Ok(.Some(v)) => v, _ => { fail bad(name) } }
+}
+priv fn text_or_empty(p: std.json.Cursor, name: str) -> str fails { Refusal } {
+    let got: Result<Option<str>, std.json.Bad> = try p.opt_str(name)
+    match move got { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(_) => { fail bad(name) } }
+}
+priv fn number_or(p: std.json.Cursor, name: str, fallback: f64) -> f64 fails { Refusal } {
+    let got: Result<Option<f64>, std.json.Bad> = try p.opt_f64(name)
+    match got { .Ok(v) => v ?? fallback, .Err(_) => { fail bad(name) } }
+}
+priv fn count_or(p: std.json.Cursor, name: str, fallback: u32) -> u32 fails { Refusal } {
+    let n = number_or(p, name, fallback.to_f64())?
+    if !(n >= 0.0 && n <= 4_294_967_295.0) { fail bad(name) }
+    n.to_u32()
+}
+priv fn flag_or(p: std.json.Cursor, name: str, fallback: bool) -> bool fails { Refusal } {
+    let got: Result<Option<bool>, std.json.Bad> = try p.opt_bool(name)
+    match got { .Ok(v) => v ?? fallback, .Err(_) => { fail bad(name) } }
+}
+
+fn Server.dispatch(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -> Reply fails { Refusal } {
+    let dot = r.method.find(".") ?? 0
+    match r.method[0..dot].clone() {
+        "Browser" | "Target" | "SystemInfo" => s.browser_call(link, i, r, params_of(bytes))?
+        _ => {
+            if s.sessions[i].page == 0 { fail no_method(r.method) }
+            s.page_call(link, i, r, bytes)?
+        }
+    }
+}
+
+priv fn no_method(name: view str) -> Refusal { Refusal { code: NO_METHOD, message: "'$name' wasn't found" } }
