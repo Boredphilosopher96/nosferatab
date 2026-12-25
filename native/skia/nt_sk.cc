@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -33,6 +34,7 @@
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPathBuilder.h"
+#include "include/core/SkPathUtils.h"
 #include "include/core/SkPictureRecorder.h"
 #include "include/core/SkPicture.h"
 #include "include/core/SkPixmap.h"
@@ -51,6 +53,7 @@
 #else
 #include "include/ports/SkFontMgr_fontconfig.h"
 #include "include/ports/SkFontScanner_FreeType.h"
+#include "include/pathops/SkPathOps.h"
 #endif
 
 namespace {
@@ -192,8 +195,8 @@ enum Op : uint32_t {
 constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kUnion, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1};
 constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
@@ -269,6 +272,7 @@ SkRRect rrect_at(const uint8_t *p, size_t i) {
   return r;
 }
 SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
+  std::optional<SkPath> before;
   SkPathBuilder b(rule == 1 ? SkPathFillType::kEvenOdd : rule == 2 ? SkPathFillType::kInverseWinding : SkPathFillType::kWinding);
   while (i < n) {
     uint32_t v = word(p, i++);
@@ -283,10 +287,16 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
       case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
       case kOval: b.addOval(rect_at(p, i), SkPathDirection::kCW, 1); break;
       case kConic: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
+      case kUnion:
+        if (before) before = ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
+        else before = b.detach();
+        b.setFillType(number(p, i) == 1 ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding);
+        break;
       default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
     }
     i += kVerbWords[v];
   }
+  if (before) return ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
   return b.detach();
 }
 
@@ -324,6 +334,18 @@ SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
   if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
   return r;
 }
+// Skia follows the edge of a dash more finely the larger the scale, without a limit, so thousands of them
+// on a curve can become millions of points. Beyond a scale of 1000 they keep the precision of 1000.
+void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
+  constexpr float kFinest = 1000;
+  SkMatrix m = canvas.getTotalMatrix();
+  if (!p.getPathEffect() || (!m.hasPerspective() && m.getMaxScale() <= kFinest)) return canvas.drawPath(path, p);
+  SkPathBuilder outline;
+  if (!skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(kFinest, kFinest))) return;
+  p.setPathEffect(nullptr);
+  p.setStyle(SkPaint::kFill_Style);
+  canvas.drawPath(outline.detach(), p);
+}
 void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
   size_t at = 11 + dashes;
@@ -345,6 +367,21 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
   }
   // Skia has its own ways to draw these two, which Blink uses.
   bool alone = at < n && at + 1 + kVerbWords[word(p, at)] == n;
+  SkMatrix m = canvas.getTotalMatrix();
+  // Skia works out anew whether a path it has scaled is convex, and rounding can change the answer with
+  // the place on the page. These shapes scale without a path.
+  bool rounded = alone && (word(p, at) == kOval || word(p, at) == kRRect);
+  if (rounded && !(flags & kShapeStroke) && m.isScaleTranslate()) {
+    SkRRect r = word(p, at) == kOval ? SkRRect::MakeOval(rect_at(p, at + 1)) : rrect_at(p, at + 1);
+    if (std::optional<SkRRect> there = r.transform(m)) {
+      canvas.save();
+      canvas.resetMatrix();
+      if (there->isOval()) canvas.drawOval(there->rect(), paint);
+      else canvas.drawRRect(*there, paint);
+      canvas.restore();
+      return;
+    }
+  }
   if (dashes) draw_stroke(canvas, path, paint);
   else if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
   else if (alone && word(p, at) == kOval) canvas.drawOval(rect_at(p, at + 1), paint);
@@ -527,7 +564,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
     case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
     case kFillPath: canvas.drawPath(path_at(p, 2, n, word(p, 1)), fill(word(p, 0))); break;
-    case kStrokePath: canvas.drawPath(path_at(p, 5, n, 0), stroke_at(p, 0)); break;
+    case kStrokePath: draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
     case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;

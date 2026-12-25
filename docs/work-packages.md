@@ -148,7 +148,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `visual-diff` | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
 | `lanes` | `app` | M | `cdp`, `mcp` | One process built as a C `main` plus the Blood library; lanes with up to four contexts; `--isolation`; watchdog, `stalled_ms`, `crashed`; sandbox. Measures 1, 10 and 50 contexts |
 | `video-out` | `agent/capture`, `engine/paint`, `native` | M | `paint` | Frame sinks, strip hashes, H.264 through VideoToolbox into fragmented MP4, contact sheets, CDP screencast |
-| `snapshot-start` | `native/v8` | M | `script-dom` | V8 startup snapshot with interfaces installed |
+| `lazy-interfaces` | `native/v8` | M | `script-dom` | Interface templates built on first use. Measured to beat a startup snapshot |
 
 ## Wave 3: depth and speed
 

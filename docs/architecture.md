@@ -303,6 +303,13 @@ static position (`Work.put_positioned`), and one walk afterwards sizes and place
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
 children. `Fragment.order` keeps the document order that painting needs.
 
+**Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
+(`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
+testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
+its content stays at its place in the document and the window moves over it, because a full page
+picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
+boxes are placed again after each scroll.
+
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
 new styles give a `Damage`, and the damage says which arrows run again.
