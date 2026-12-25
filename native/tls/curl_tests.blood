@@ -1,0 +1,229 @@
+/// Runs against testing/server.py, which needs python3 and openssl.
+namespace nt.tls
+
+struct Server { dir: str, http: str, https: str, elsewhere: str }
+
+fn start_server() -> Server needs { std.sys.Process } fails { std.sys.IoError } {
+    // The first python3 in the path can be one whose ssl module doesn't load.
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["native/tls/testing/server.py"]
+    let out = std.sys.Process.run_status(cmd)?
+    if out.stdout.is_empty() { let _ = dbg("the test server says: ${out.stderr}") }
+    let said = out.stdout.trim().split(" ")
+    Server { dir: said[0].clone(), http: "http://localhost:${said[1]}", https: "https://localhost:${said[2]}", elsewhere: "https://localhost:${said[3]}" }
+}
+
+struct Got { status: u16, said: str, remote: str, http: u8, headers: Vec<nt.net.Header>, body: Vec<u8>, reason: str, detail: str, timing: nt.net.Timing, received: u64, events: u64 }
+
+fn plain(id: u32, method: str, url: str) -> nt.net.Request {
+    nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: [], body: [], any_certificate: false }
+}
+
+/// Waits for the end of one request, for ten seconds at most.
+fn finish(id: u32) -> Got needs { nt.net.Fetcher } {
+    let got = Got { status: 0, said: "", remote: "", http: 0, headers: [], body: [], reason: "", detail: "", timing: nt.net.Timing.none(), received: 0, events: 0 }
+    let limit = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < limit {
+        let events: Vec<nt.net.Event> = []
+        nt.net.Fetcher.poll(100_000_000, mut events)
+        for e in move events {
+            got.events += 1
+            match move e {
+                .Response { id: at, status, reason, http, remote, headers } => {
+                    assert at.raw == id
+                    got.status = status
+                    got.http = http
+                    got.said = move reason
+                    got.remote = move remote
+                    got.headers = move headers
+                }
+                .Data { id: _, bytes } => { got.body.push_bytes(bytes) }
+                .Finished { id: _, timing, received } => {
+                    got.timing = timing
+                    got.received = received
+                    return got
+                }
+                .Failed { id: _, reason, detail } => {
+                    got.reason = move reason
+                    got.detail = move detail
+                    return got
+                }
+            }
+        }
+    }
+    got.reason = "the test's own timeout"
+    got
+}
+
+fn get(id: u32, url: str) -> Got needs { nt.net.Fetcher } {
+    nt.net.Fetcher.start(plain(id, "GET", url))
+    finish(id)
+}
+
+fn header(got: Got, name: str) -> str {
+    for h in got.headers {
+        if h.name.eq_ignore_ascii_case(name) { return h.value.clone() }
+    }
+    ""
+}
+
+test "http" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t) } {
+            let hello = get(1, "${server.http}/hello")
+            assert hello.reason == ""
+            assert hello.status == 200
+            assert hello.http == 11 && hello.said == "OK" && hello.remote.starts_with("127.0.0.1:")
+            assert t.wake_fd() >= 0
+            assert hello.body == std.bytes.of_str("hello")
+            assert hello.received == 5
+            assert header(hello, "x-name") == "café"
+            assert hello.timing.connect >= 0.0 && hello.timing.finished >= hello.timing.first_byte
+            // The second request reuses the connection.
+            assert get(2, "${server.http}/hello").timing.connect < 0.0
+
+            let moved = get(3, "${server.http}/redirect")
+            assert moved.status == 302
+            assert header(moved, "location") == "/hello"
+            let cookies: u64 = 0
+            for h in moved.headers { if h.name == "Set-Cookie" { cookies += 1 } }
+            assert cookies == 2
+
+            let packed = get(4, "${server.http}/gzip")
+            assert packed.body.len() == 10_000
+            assert packed.received < 1_000
+
+            let post = plain(5, "POST", "${server.http}/echo?q=1")
+            post.headers = [nt.net.Header { name: "X-Empty", value: "" }, nt.net.Header { name: "Cookie", value: "a=1; b=2" }]
+            post.body = std.bytes.of_str("some=form")
+            nt.net.Fetcher.start(move post)
+            let echo = std.text.from_utf8_lossy(finish(5).body)
+            assert echo.contains("\"method\": \"POST\"")
+            assert echo.contains("\"path\": \"/echo?q=1\"")
+            assert echo.contains("[\"x-empty\", \"\"]")
+            assert echo.contains("[\"cookie\", \"a=1; b=2\"]")
+            assert echo.contains("\"body\": \"some=form\"")
+            // Nothing that the engine did not ask for.
+            assert !echo.contains("content-type") && !echo.contains("user-agent") && !echo.contains("[\"accept\",")
+
+            nt.net.Fetcher.start(plain(6, "HEAD", "${server.http}/hello"))
+            let head = finish(6)
+            assert head.status == 200 && head.body.is_empty() && header(head, "content-length") == "5"
+
+            // More than the queue holds, so the download pauses and goes on.
+            nt.net.Fetcher.start(plain(7, "GET", "${server.http}/big"))
+            // Somebody else's request takes a second, which is enough to fill it.
+            let other = Transport.open("")
+            provide { Curl(other) } { assert get(1, "${server.http}/slow").status == 200 }
+            other.close()
+            let big = finish(7)
+            assert big.body.len() == 20 << 20
+            let same = true
+            for i in 0..big.body.len() { if big.body[i] != b"0123456789abcdef"[i % 16] { same = false } }
+            assert same
+        }
+        t.close()
+    }
+}
+
+test "failures have Chromium's names" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t) } {
+            assert get(1, "http://localhost:1/").reason == "net::ERR_CONNECTION_REFUSED"
+            assert get(2, "http://does-not-exist.invalid/").reason == "net::ERR_NAME_NOT_RESOLVED"
+            assert get(3, "${server.http}/nothing").reason == "net::ERR_EMPTY_RESPONSE"
+            let short = get(4, "${server.http}/short")
+            assert short.status == 200
+            assert short.reason == "net::ERR_CONTENT_LENGTH_MISMATCH"
+            let smuggled = plain(5, "GET", "${server.http}/hello")
+            smuggled.headers = [nt.net.Header { name: "X", value: "1\r\nY: 2" }]
+            nt.net.Fetcher.start(move smuggled)
+            assert finish(5).reason == "net::ERR_INVALID_ARGUMENT"
+            assert get(6, "ftp://localhost/").reason == "net::ERR_UNKNOWN_URL_SCHEME"
+        }
+        t.close()
+    }
+}
+
+test "a canceled request says nothing more" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t) } {
+            nt.net.Fetcher.start(plain(1, "GET", "${server.http}/slow"))
+            nt.net.Fetcher.start(plain(2, "GET", "${server.http}/big"))
+            // Wait until the second is under way.
+            let events: Vec<nt.net.Event> = []
+            while events.is_empty() { nt.net.Fetcher.poll(1_000_000_000, mut events) }
+            nt.net.Fetcher.cancel(nt.net.RequestId { raw: 1 })
+            nt.net.Fetcher.cancel(nt.net.RequestId { raw: 2 })
+            events.clear()
+            nt.net.Fetcher.poll(1_500_000_000, mut events)
+            assert events.is_empty()
+            assert get(3, "${server.http}/hello").status == 200
+            // Closing does not wait for a request that is under way.
+            nt.net.Fetcher.start(plain(4, "GET", "${server.http}/slow"))
+        }
+        let start = std.perf.now_ns()
+        t.close()
+        assert std.perf.now_ns() - start < 500_000_000
+    }
+}
+
+test "certificates are checked" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let system = Transport.open("")
+        provide { Curl(system) } {
+            // Nobody vouches for this one.
+            let refused = get(1, "${server.https}/hello")
+            assert refused.status == 0
+            assert refused.reason == "net::ERR_CERT_AUTHORITY_INVALID"
+            assert refused.body.is_empty()
+
+            let any = plain(2, "GET", "${server.https}/hello")
+            any.any_certificate = true
+            nt.net.Fetcher.start(move any)
+            assert finish(2).status == 200
+            // The connection made without a check does not serve a request that wants one.
+            assert get(3, "${server.https}/hello").reason == "net::ERR_CERT_AUTHORITY_INVALID"
+        }
+        system.close()
+
+        let trusting = Transport.open("${server.dir}/localhost.pem")
+        provide { Curl(trusting) } {
+            let accepted = get(1, "${server.https}/hello")
+            assert accepted.reason == ""
+            assert accepted.status == 200
+            assert accepted.timing.tls >= 0.0
+        }
+        trusting.close()
+
+        // Trusted, but made out to another name.
+        let wrong = Transport.open("${server.dir}/elsewhere.pem")
+        provide { Curl(wrong) } {
+            let refused = get(1, "${server.elsewhere}/hello")
+            assert refused.status == 0
+            assert refused.reason == "net::ERR_CERT_COMMON_NAME_INVALID"
+        }
+        wrong.close()
+    }
+}
+
+/// The system's own trust store has to vouch for a public server.
+@target(os: "macos")
+test "a public server is trusted" {
+    provide { Native } {
+        let t = Transport.open("")
+        provide { Curl(t) } {
+            let got = get(1, "https://github.com/robots.txt")
+            assert got.reason == ""
+            assert got.status == 200
+        }
+        t.close()
+    }
+}
