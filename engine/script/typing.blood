@@ -1,0 +1,443 @@
+/// Typing into fields: characters, deletion, the caret, and the events around them. After Blink's
+/// core/editing/editor.cc, editing_behavior.cc and core/html/forms/text_field_input_type.cc. The
+/// values and selections are kept by `nt.page`, and the sequences in the tests were recorded in
+/// Chromium.
+///
+/// Keys mean what they mean on a Mac, and Control works like Alt and Meta where a Mac has no other
+/// use for it, because tests are written on all systems.
+namespace nt.script
+
+/// How far one key goes.
+@derive(Copy, Eq)
+priv enum Reach { Character, Word, Line, All }
+
+@derive(Copy, Eq)
+priv enum Way { Back, On, Up, Down }
+
+@derive(Copy)
+priv enum Edit {
+    /// Types what the text parameter says.
+    Insert
+    Break
+    Delete { way: Way, reach: Reach }
+}
+
+// Places in text
+
+priv fn is_word_char(c: u32) -> bool {
+    let p = nt.text.unicode.props(c)
+    c == '_' || p.is_letter_or_number() || p.is_mark()
+}
+
+priv fn is_blank(c: u32) -> bool { c == ' ' || c == '\n' || c == '\t' || c == 0xa0 }
+
+/// The end of the word or sign that starts at `at`. A sign between two letters or digits, as in
+/// `don't` and `3.5`, does not end a word.
+priv fn word_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() {
+        let c = nt.text.unicode.char_at(b, i)
+        if !is_word_char(c.c) {
+            if i == at { return i + c.len }
+            let joins = c.c == '\'' || c.c == '.' || c.c == 0x2019
+            let next = i + c.len
+            if !joins || next >= b.len() || !is_word_char(nt.text.unicode.char_at(b, next).c) { return i }
+        }
+        i += c.len
+    }
+    i
+}
+
+priv fn skip_blanks(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() {
+        let c = nt.text.unicode.char_at(b, i)
+        if !is_blank(c.c) { return i }
+        i += c.len
+    }
+    i
+}
+
+/// Where the caret goes from `at` by one step, within its line for `.Line`.
+priv fn step_from(b: [u8], at: u64, way: Way, reach: Reach) -> u64 {
+    let back = way == .Back
+    match reach {
+        .All => if back { 0 } else { b.len() }
+        .Line => {
+            let i = at
+            if back { while i > 0 && b[i - 1] != '\n' { i -= 1 } } else { while i < b.len() && b[i] != '\n' { i += 1 } }
+            i
+        }
+        .Word => {
+            if !back { return word_end(b, skip_blanks(b, at)) }
+            let start: u64 = 0
+            let i = skip_blanks(b, 0)
+            while i < at {
+                start = i
+                i = skip_blanks(b, word_end(b, i))
+            }
+            start
+        }
+        .Character => {
+            if !back { return nt.text.unicode.next_cluster(b, 0, at) }
+            let i = at
+            while i > 0 {
+                i -= nt.text.unicode.char_before(b, i).len
+                if nt.text.unicode.is_cluster_start(b, 0, i) { return i }
+            }
+            0
+        }
+    }
+}
+
+/// Backspace takes one character, so that an accent goes before its letter, but an emoji made of
+/// several goes whole. Blink's BackspaceStateMachine.
+priv fn backspace_from(b: [u8], at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let whole = step_from(b, at, .Back, .Character)
+    let one = at - nt.text.unicode.char_before(b, at).len
+    if whole == one { return one }
+    let i = whole
+    while i < at {
+        let c = nt.text.unicode.char_at(b, i)
+        let p = nt.text.unicode.props(c.c)
+        // Regional indicators and what stands for a picture, also `1` with a keycap around it.
+        if p.is_pictographic() || p.cluster_break() == 12 || c.c == 0x20e3 { return whole }
+        i += c.len
+    }
+    one
+}
+
+/// The place in the line above or below at the same distance from the line's start, in characters.
+priv fn line_beside(b: [u8], at: u64, way: Way, column: u64) -> u64 {
+    let start = step_from(b, at, .Back, .Line)
+    let to: u64 = 0
+    if way == .Up {
+        if start == 0 { return 0 }
+        to = step_from(b, start - 1, .Back, .Line)
+    } else {
+        let end = step_from(b, at, .On, .Line)
+        if end == b.len() { return end }
+        to = end + 1
+    }
+    for _ in 0..column {
+        if to >= b.len() || b[to] == '\n' { return to }
+        to = nt.text.unicode.next_cluster(b, 0, to)
+    }
+    to
+}
+
+priv fn column_of(b: [u8], at: u64) -> u64 {
+    let i = step_from(b, at, .Back, .Line)
+    let n: u64 = 0
+    while i < at {
+        i = nt.text.unicode.next_cluster(b, 0, i)
+        n += 1
+    }
+    n
+}
+
+// Events
+
+/// Fires `beforeinput` or `input` and says whether a listener canceled it.
+priv fn fire_input(h: Host, node: nt.base.NodeRef, name: view str, kind: view str, data: Option<view str>, cancelable: bool) -> bool needs { Js } {
+    let atom = find_name(h, name)
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let id = r.events.create(INPUT_EVENT, atom, Init { bubbles: true, cancelable, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            r.events.set_field(id, INPUT_KIND, .Text { text: kind.to_owned() })
+            if data is .Some(d) { r.events.set_field(id, INPUT_DATA, .Text { text: d.to_owned() }) }
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return false }
+    let canceled = dispatch(h, id, as_target(node))
+    let _ = h.realm({ mut r => r.events.done(id) })
+    canceled
+}
+
+const INPUT_DATA: u32 = field_key(INPUT_EVENT, "data")
+const INPUT_KIND: u32 = field_key(INPUT_EVENT, "inputType")
+
+/// Queues `selectionchange` at a field, and `select` before it when something is selected now. For
+/// `select()` and `setSelectionRange()` too.
+pub fn selection_changed(h: Host, node: nt.base.NodeRef) {
+    let has = h.page.with() { mut p =>
+        let s = p.selection_of(node.node)
+        s.from != s.to
+    }
+    if has == .Some(true) { queue_event(h, node, "select") }
+    queue_event(h, node, "selectionchange")
+}
+
+priv fn queue_event(h: Host, node: nt.base.NodeRef, name: view str) {
+    let atom = find_name(h, name)
+    let heard = h.realm({ mut r => r.events.is_heard(atom) })
+    if heard == .Some(true) { queue(h, .Page { task: .Dispatch { target: node, name: atom, bubbles: true, cancelable: false } }) }
+}
+
+/// Fires `change` if the user changed the field since it got focus or since the last `change`.
+priv fn commit_edit(h: Host, node: nt.base.NodeRef) needs { Js } {
+    let changed = h.page.with() { mut p =>
+        if p.input.edited != node { return false }
+        p.input.edited = no_node()
+        let .Some(n) = p.connected(node) else { return false }
+        p.value_of(n) != p.input.edited_from
+    }
+    if changed == .Some(true) { fire_change(h, node, false) }
+}
+
+// Editing
+
+@derive(Copy, Eq)
+priv enum Place { Nowhere, Field, Region }
+
+/// Where typing goes: the focused element, if it can be edited.
+priv fn typing_place(h: Host) -> (nt.base.NodeRef, Place) {
+    h.page.with() { mut p =>
+        let n = p.states.focus
+        if n.is_none() { return (no_node(), Place.Nowhere) }
+        let place = if p.is_text_field(n) { Place.Field } else if p.is_editing_host(n) { Place.Region } else { Place.Nowhere }
+        (p.doc.handle(n), place)
+    } ?? (no_node(), Place.Nowhere)
+}
+
+priv fn edit_kind(e: Edit) -> str {
+    match e {
+        .Insert => "insertText"
+        .Break => "insertLineBreak"
+        .Delete { way, reach } => {
+            let what = match reach { .Character => "Content", .Word => "Word", .Line | .All => "SoftLine" }
+            "delete$what${if way == .Back { "Backward" } else { "Forward" }}"
+        }
+    }
+}
+
+/// Changes the focused field as the user does. `text` is only for `.Insert`.
+priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js } {
+    let deletes = e is .Delete { .. }
+    let locked = h.page.with({ mut p => p.is_disabled(node.node) || deletes && is_read_only(p, node.node) }) ?? true
+    if locked { return }
+    let kind = edit_kind(e)
+    let data = if e is .Insert { Option.Some(text) } else { Option<view str>.None }
+    if fire_input(h, node, "beforeinput", kind, data, true) { return }
+    let done = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return (false, false) }
+        if is_read_only(p, n) || !p.is_text_field(n) { return (false, false) }
+        let value = p.value_of(n)
+        let before = p.selection_of(n)
+        let new = match e {
+            .Insert => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
+            .Break => if p.is_html(n, nt.base.names.TEXTAREA) { "\n" } else { "" }
+            .Delete { way, reach } => {
+                if before.from == before.to {
+                    let shown = p.doc.shown_text(n)
+                    let at = before.from.to_u64()
+                    let to = if way == .Back && reach == .Character { backspace_from(shown, at) } else { step_from(shown, at, way, reach) }
+                    p.select(n, nt.dom.Selection { from: std.num.min(at, to).to_u32(), to: std.num.max(at, to).to_u32(), direction: .None })
+                }
+                ""
+            }
+        }
+        let changes = !new.is_empty() || e is .Delete { .. }
+        let changed = changes && p.replace_selection(n, new)
+        if changed && p.input.edited != node {
+            p.input.edited = node
+            p.input.edited_from = value
+        }
+        p.input.column = .None
+        (changed, p.selection_of(n) != before)
+    }
+    let (changed, moved) = done ?? (false, false)
+    if changed { let _ = fire_input(h, node, "input", kind, data, false) }
+    if moved { selection_changed(h, node) }
+}
+
+priv fn is_read_only(p: nt.page.Page, n: nt.base.NodeId) -> bool { p.doc.attr(n, nt.base.names.READONLY).is_some() }
+
+/// The characters that a number can have. The others can't be typed into a number field.
+priv fn number_part(text: view str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' { out.push_char(c) }
+    }
+    out
+}
+
+/// Moves the caret of a field, or with `extend` the loose end of its selection.
+priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, extend: bool) {
+    let moved = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return false }
+        let old = p.selection_of(n)
+        let shown = p.doc.shown_text(n)
+        let back = old.direction == .Backward
+        let fixed = (if back { old.to } else { old.from }).to_u64()
+        let loose = (if back { old.from } else { old.to }).to_u64()
+        let vertical = way == .Up || way == .Down
+        let column = if vertical { p.input.column ?? column_of(shown, loose) } else { 0 }
+        let one_line = !p.is_html(n, nt.base.names.TEXTAREA)
+        let to = if vertical {
+            if one_line { if way == .Up { 0 } else { shown.len() } } else { line_beside(shown, loose, way, column) }
+        } else if !extend && old.from != old.to && reach == .Character {
+            // An arrow first gives up the selection, on the side it points to.
+            (if way == .Back { old.from } else { old.to }).to_u64()
+        } else { step_from(shown, loose, way, reach) }
+        let new = if !extend { nt.dom.Selection.at(to.to_u32()) } else {
+            let backward = to < fixed
+            nt.dom.Selection {
+                from: std.num.min(to, fixed).to_u32(), to: std.num.max(to, fixed).to_u32()
+                direction: if to == fixed { .None } else if backward { .Backward } else { .Forward }
+            }
+        }
+        p.input.column = if vertical { .Some(column) } else { .None }
+        if new.from == old.from && new.to == old.to { return false }
+        p.select(n, new)
+        true
+    }
+    if moved == .Some(true) { selection_changed(h, node) }
+}
+
+/// Selects a field's whole text. Answers whether that changed the selection.
+pub fn select_all(h: Host, node: nt.base.NodeRef) -> bool {
+    let changed = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return false }
+        let old = p.selection_of(n)
+        let len = p.doc.shown_text(n).len().to_u32()
+        p.input.column = .None
+        if old.from == 0 && old.to == len { return false }
+        p.select(n, nt.dom.Selection { from: 0, to: len, direction: .None })
+        true
+    }
+    if changed == .Some(true) { selection_changed(h, node) }
+    changed == .Some(true)
+}
+
+/// What a key does to the text it is pressed in. Answers whether that uses the key up.
+priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
+    let (node, place) = typing_place(h)
+    if place == .Nowhere { return false }
+    let shift = k.modifiers & SHIFT != 0
+    let reach = if k.modifiers & META != 0 { Reach.Line } else if k.modifiers & (ALT | CTRL) != 0 { Reach.Word } else { Reach.Character }
+    if k.modifiers & (CTRL | META) != 0 && (k.key == "a" || k.key == "A") {
+        if place == .Field { let _ = select_all(h, node) } else { let _ = h.page.with({ mut p => p.input.region_selected = true }) }
+        return true
+    }
+    if k.modifiers & (CTRL | META) != 0 && k.key.len() == 1 {
+        let what = k.key.lower()
+        if what == "c" || what == "x" || what == "v" || what == "z" || what == "y" { note(h, "input.clipboard-and-undo", node) }
+        return false
+    }
+    let deletion: Option<Way> = match k.key {
+        "Backspace" => .Some(.Back)
+        "Delete" => .Some(.On)
+        _ => .None
+    }
+    if deletion is .Some(way) {
+        if place == .Field { edit_field(h, node, .Delete { way, reach }, "") } else { edit_region(h, node, .Delete { way, reach }, "") }
+        return true
+    }
+    let whole = if k.modifiers & (CTRL | META) != 0 { Reach.All } else { Reach.Line }
+    let vertical = if k.modifiers & META != 0 { Reach.All } else { Reach.Character }
+    let step: Option<(Way, Reach)> = match k.key {
+        "ArrowLeft" => .Some((.Back, reach))
+        "ArrowRight" => .Some((.On, reach))
+        "ArrowUp" => .Some((if vertical == .All { .Back } else { .Up }, vertical))
+        "ArrowDown" => .Some((if vertical == .All { .On } else { .Down }, vertical))
+        "Home" => .Some((.Back, whole))
+        "End" => .Some((.On, whole))
+        _ => .None
+    }
+    let .Some(s) = step else { return false }
+    if place == .Region {
+        note(h, "input.rich-text-caret", node)
+        return true
+    }
+    if s.0 == .Up || s.0 == .Down {
+        // The arrows change a number instead.
+        let spins = h.page.with({ mut p => p.doc.input_type(node.node) == .Some(.Number) })
+        if spins == .Some(true) {
+            note(h, "input.number-step", node)
+            return true
+        }
+    }
+    move_caret(h, node, s.0, s.1, shift)
+    true
+}
+
+/// Types text into the focused element, as an input method does: without key events.
+pub fn insert_text(h: Host, text: view str) needs { Js } {
+    if text.is_empty() { return }
+    let (node, place) = typing_place(h)
+    match place {
+        .Field => edit_field(h, node, .Insert, text)
+        .Region => edit_region(h, node, .Insert, text)
+        .Nowhere => {
+            // Dates, colors and the like take keys too, each in a way of its own.
+            let known = h.page.with({ mut p => p.is_html(node.node, nt.base.names.INPUT) && !is_button(p, node.node) }) ?? false
+            if known { note(h, "input.typing", node) }
+        }
+    }
+}
+
+/// Edits a `contenteditable` element. There is no selection in documents yet, so the caret counts as
+/// being at the end, or everything as selected after a select-all.
+priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js } {
+    note(h, "input.rich-text-caret", node)
+    let kind = if e is .Break { "insertParagraph" } else { edit_kind(e) }
+    let data = if e is .Insert { Option.Some(text) } else { Option<view str>.None }
+    if fire_input(h, node, "beforeinput", kind, data, true) { return }
+    let changed = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return false }
+        let before = p.doc.version()
+        let all = p.input.region_selected
+        p.input.region_selected = false
+        if all {
+            while !p.doc.node(n).first.is_none() { p.doc.detach(p.doc.node(n).first) }
+        }
+        // The last text below the element, which the caret is behind.
+        let last = nt.base.NodeId.none()
+        let home = n
+        let at = p.doc.node(n).last
+        while !at.is_none() {
+            if p.doc.kind(at) == .Text { last = at }
+            if p.doc.kind(at) == .Element { home = at }
+            at = p.doc.node(at).last
+        }
+        match e {
+            .Insert => {
+                if !last.is_none() { p.doc.set_text(last, "${p.doc.text(last)}$text") }
+                else if (try p.doc.create_text(.Text, text.to_owned())).ok() is .Some(t) {
+                    // A line that holds nothing but its `br` gets the text instead.
+                    if p.is_html(home, nt.base.names.BR) {
+                        let line = p.doc.node(home).parent
+                        p.doc.detach(home)
+                        home = line
+                    }
+                    let _ = try p.doc.append(home, t)
+                }
+            }
+            .Break => {
+                let line = p.doc.create_element(nt.base.names.DIV, .Html) ?? nt.base.NodeId.none()
+                let br = p.doc.create_element(nt.base.names.BR, .Html) ?? nt.base.NodeId.none()
+                if !line.is_none() && !br.is_none() {
+                    let _ = try p.doc.append(line, br)
+                    let _ = try p.doc.append(n, line)
+                }
+            }
+            .Delete { way, .. } => {
+                if way == .Back && !last.is_none() {
+                    let old = p.doc.text(last).to_owned()
+                    let to = backspace_from(old, old.len())
+                    if to == 0 { p.doc.detach(last) } else { p.doc.set_text(last, old[0..to].clone()) }
+                }
+            }
+        }
+        p.doc.version() != before
+    }
+    if changed == .Some(true) {
+        settle_page(h)
+        let _ = fire_input(h, node, "input", kind, data, false)
+    }
+}
