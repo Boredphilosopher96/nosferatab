@@ -14,10 +14,11 @@ priv fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
         tool("open", "Loads a URL or local file. Answers title, time and gaps. The page keeps its viewport unless width, height or dpr is given; those left out are then 1280, 720 and 1.", r#""url":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"dpr":{"type":"number"}"#, "\"url\"", false)?
         tool("screenshot", "PNG of the viewport, the full page or one element. With path it is saved there and not shown; use that to make a baseline for diff.", "$TARGET,\"full_page\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"}", "", false)?
-        tool("style", "Computed style of an element. Without properties: all that differ from the root element.", "$TARGET,\"properties\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", "\"target\"", true)?
-        tool("layout", "Position, size, margin, border, padding and scroll size of an element.", TARGET, "\"target\"", true)?
+        tool("style", "Computed style of an element. For properties asked by name, shorthands included, also the rule that won, with file and line, and those it beat. Without properties: all that differ from the root element.", "$TARGET,\"properties\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", "\"target\"", true)?
+        tool("layout", "Box, margin, border and padding of an element, why it has this size, what covers it and what cuts it off.", TARGET, "\"target\"", true)?
         tool("diff", "Compares the page with a baseline PNG: changed regions, and the elements, style values and lines of CSS behind them. Make the baseline with screenshot and its path, without target. save writes the new picture to a file.", r#""baseline":{"type":"string"},"save":{"type":"string"}"#, "\"baseline\"", false)?
         tool("perf", "Time spent loading, parsing, in style, layout and paint, and the page's size.", "", "", true)?
+        tool("run", "Runs other tools in order in one call and stops at the first failure. Fastest way to open and check a page. Example step: {\"tool\":\"open\",\"args\":{\"url\":\"a.html\"}}. page applies to all steps.", r#""steps":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"}},"required":["tool"]}}"#, "\"steps\"", false)?
         tool("close", "Closes a page and frees its memory.", "", "", false)?
     ]
 }
@@ -48,13 +49,12 @@ priv struct PageArgs { page: Option<u32> }
 
 priv const TIMEOUT_MS: u32 = 30_000
 
-/// The session has already refused names that aren't in the catalog.
-priv fn job_of(call: mcp.Tool.Call) -> Job fails { std.json.Bad } {
-    let commands: Vec<nt.proto.Command> = []
+/// Turns the arguments of one tool other than `run` into commands. The last is the one to report.
+priv fn read_tool(name: str, raw: str, mut commands: Vec<nt.proto.Command>) -> (Kind, Option<u32>) fails { std.json.Bad } {
     let page: Option<u32> = .None
-    let kind = match call.name {
+    let kind = match name {
         "open" => {
-            let a = call.decode<OpenArgs>()?
+            let a = std.json.decode<OpenArgs>(raw)?
             page = a.page
             if a.width.is_some() || a.height.is_some() || a.dpr.is_some() {
                 commands.push(.SetViewport { width: a.width ?? 1280, height: a.height ?? 720, dpr: a.dpr ?? 1.0 })
@@ -63,42 +63,97 @@ priv fn job_of(call: mcp.Tool.Call) -> Job fails { std.json.Bad } {
             Kind.Open
         }
         "screenshot" => {
-            let a = call.decode<ScreenshotArgs>()?
+            let a = std.json.decode<ScreenshotArgs>(raw)?
             page = a.page
             let target: Option<nt.proto.Target> = match a.target { .Some(t) => .Some(target_of(t)), .None => .None }
             commands.push(.Screenshot { path: a.path.clone() ?? "", full_page: a.full_page ?? false, target: move target })
             Kind.Screenshot
         }
         "style" => {
-            let a = call.decode<StyleArgs>()?
+            let a = std.json.decode<StyleArgs>(raw)?
             page = a.page
             commands.push(.Styles { target: target_of(a.target), properties: a.properties.clone() ?? [] })
             Kind.Style
         }
         "layout" => {
-            let a = call.decode<LayoutArgs>()?
+            let a = std.json.decode<LayoutArgs>(raw)?
             page = a.page
             commands.push(.Layout { target: target_of(a.target) })
             Kind.Layout
         }
         "diff" => {
-            let a = call.decode<DiffArgs>()?
+            let a = std.json.decode<DiffArgs>(raw)?
             page = a.page
             commands.push(.Compare { baseline: a.baseline.clone(), path: a.save.clone() ?? "" })
             Kind.Diff
         }
         "perf" => {
-            page = call.decode<PageArgs>()?.page
+            page = std.json.decode<PageArgs>(raw)?.page
             commands.push(.Perf)
             Kind.Perf
         }
         _ => {
-            page = call.decode<PageArgs>()?.page
+            page = std.json.decode<PageArgs>(raw)?.page
             commands.push(.Close)
             Kind.Close
         }
     }
-    Job { call: call.id, kind, page: page ?? 1, commands: move commands }
+    (kind, page)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StepArgs { tool: str, args: Option<std.json.Value> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RunArgs { steps: Vec<StepArgs>, page: Option<u32> }
+
+priv const STEP_TOOLS: str = "open screenshot style layout diff perf close"
+
+/// The session has already refused names that aren't in the catalog. An error is a sentence.
+priv fn job_of(call: mcp.Tool.Call) -> Result<Job, str> {
+    let commands: Vec<nt.proto.Command> = []
+    let steps: Vec<Step> = []
+    let page: Option<u32> = .None
+    let kind = Kind.Run
+    if call.name != "run" {
+        let got: Result<(Kind, Option<u32>), std.json.Bad> = try read_tool(call.name, call.arguments_raw, mut commands)
+        match got {
+            .Ok(r) => {
+                kind = r.0
+                page = r.1
+            }
+            .Err(bad) => { return .Err(complaint(bad)) }
+        }
+        add_steps(mut steps, commands.len(), 1, kind)
+    } else {
+        let read: Result<RunArgs, std.json.Bad> = try std.json.decode<RunArgs>(call.arguments_raw)
+        let run = match move read { .Ok(r) => r, .Err(bad) => { return .Err(complaint(bad)) } }
+        if run.steps.is_empty() { return .Err("steps is empty") }
+        page = run.page
+        let number: u32 = 0
+        for s in run.steps {
+            number += 1
+            if !std.text.split_whitespace(STEP_TOOLS).contains(s.tool) { return .Err("step $number: there is no tool ${s.tool} to run") }
+            let raw = match s.args { .Some(v) => std.json.encode(v), .None => "{}" }
+            let got: Result<(Kind, Option<u32>), std.json.Bad> = try read_tool(s.tool, raw, mut commands)
+            match got {
+                .Ok(r) => {
+                    if r.1.is_some() { return .Err("step $number: page belongs beside steps") }
+                    add_steps(mut steps, commands.len(), number, r.0)
+                }
+                .Err(bad) => { return .Err("step $number: ${complaint(bad)}") }
+            }
+        }
+    }
+    let command = if commands.len() == 1 { commands[0].clone() } else { nt.proto.Command.Batch { commands: move commands } }
+    .Ok(Job { call: call.id, kind, page: page ?? 1, command: move command, steps: move steps })
+}
+
+/// Notes who the commands up to `total` belong to. Only the last of them is not quiet.
+priv fn add_steps(mut steps: Vec<Step>, total: u64, number: u32, kind: Kind) {
+    while steps.len() < total { steps.push(Step { number, kind, quiet: steps.len() + 1 < total }) }
 }
 
 /// `e12` or `e12.3` is a reference, since HTML has no such elements. All else is a selector.
