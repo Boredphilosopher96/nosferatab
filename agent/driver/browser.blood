@@ -36,6 +36,8 @@ priv struct Waiting {
     limit: u64
     /// How far an action on an element got.
     attempt: Option<nt.script.Attempt>
+    /// The batch that this is a step of.
+    batch: Option<u64>
 }
 
 /// What a command came to.
@@ -71,6 +73,9 @@ pub struct Browser {
     /// Oldest first.
     priv queue: Vec<nt.proto.Envelope>
     priv waiting: Vec<Waiting>
+    priv batches: Vec<Batch>
+    /// The key given to a batch last. Clients choose the ids of commands, so those can repeat.
+    priv last_batch: u64
     priv replies: Vec<nt.proto.Reply>
     priv events: Vec<nt.proto.Event>
 }
@@ -87,7 +92,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], replies: [], events: [] }
+    Browser { options: move options, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [] }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -107,10 +112,23 @@ pub fn Browser.close(mut b: Browser) needs { nt.script.Js } {
 pub fn Browser.turn(mut b: Browser) -> Turn
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
 {
+    if b.turn_batch() {
+        let _ = b.collect_inspected()
+        return .Ran
+    }
     let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(0)
     if move next is .Ok(e) {
+        if e.command is .Batch { commands } {
+            b.last_batch += 1
+            let made: Result<Batch, nt.proto.Failure> = try Batch.new(b.last_batch, e.id, e.page, commands)
+            match move made {
+                .Ok(x) => { b.batches.push(move x) }
+                .Err(f) => { b.answer(e.id, .None, .Failed { failure: f }, []) }
+            }
+            return .Ran
+        }
         let since = std.sys.Clock.now()
-        b.step(e, since, .None, .None)
+        b.step(e, since, .None, .None, .None)
         let _ = b.collect_inspected()
         return .Ran
     }
@@ -132,20 +150,54 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     match wake { .Some(until) => .Wait { until }, .None => .Idle }
 }
 
+/// Runs the next step of a batch whose last one is over, or ends that batch.
+priv fn Browser.turn_batch(mut b: Browser) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
+{
+    for i in 0..b.batches.len() {
+        if b.batches[i].running { continue }
+        let (id, page, key) = (b.batches[i].id, b.batches[i].page, b.batches[i].key)
+        let next = b.batches[i].next()
+        if move next is .Some(command) {
+            let since = std.sys.Clock.now()
+            b.step(nt.proto.Envelope { id, page, command: move command }, since, .None, .Some(key), .None)
+            return true
+        }
+        let over: Result<Batch, std.NotFound> = try b.batches.remove(i)
+        if move over is .Ok(x) { b.replies.push(Batch.finish(move x)) }
+        return true
+    }
+    false
+}
+
+/// Hands an answer to the client, or to the batch that the command is a step of.
+priv fn Browser.answer(mut b: Browser, id: u64, batch: Option<u64>, move answer: nt.proto.Answer, move blob: Vec<u8>) {
+    let .Some(key) = batch else {
+        b.replies.push(nt.proto.Reply { id, answer: move answer, blob: move blob })
+        return
+    }
+    for i in 0..b.batches.len() {
+        if b.batches[i].key == key {
+            b.batches[i].take(move answer, blob)
+            return
+        }
+    }
+}
+
 /// Starts a command, or tries a waiting one again. `limit` is set for the latter.
-priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, limit: Option<u64>, move attempt: Option<nt.script.Attempt>)
+priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, limit: Option<u64>, batch: Option<u64>, move attempt: Option<nt.script.Attempt>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster }
 {
     let blob: Vec<u8> = []
     let tried = attempt
     let done: Result<Step, nt.proto.Failure> = if gesture_of(e.command) is .Some(g) { try act(mut b, e.page, e.command, g, mut tried) } else if limit.is_some() { try resume(mut b, e.page, e.command, since) } else { try execute(mut b, e.page, e.command, mut blob) }
     match move done {
-        .Ok(.Done { answer }) => b.replies.push(nt.proto.Reply { id: e.id, answer, blob: move blob })
+        .Ok(.Done { answer }) => b.answer(e.id, batch, answer, move blob)
         .Ok(.Later { within_ms }) => {
             let until = limit ?? b.page_time(e.page) + within_ms.to_u64() * 1_000_000
-            b.waiting.push(Waiting { e: move e, since, limit: until, attempt: tried })
+            b.waiting.push(Waiting { e: move e, since, limit: until, batch, attempt: tried })
         }
-        .Err(f) => b.replies.push(nt.proto.Reply { id: e.id, answer: .Failed { failure: f }, blob: [] })
+        .Err(f) => b.answer(e.id, batch, .Failed { failure: f }, [])
     }
 }
 
@@ -165,12 +217,12 @@ priv fn Browser.retry(mut b: Browser, page: u32, now: u64)
             continue
         }
         let before = b.waiting.len()
-        b.step(w.e, w.since, .Some(w.limit), w.attempt)
+        b.step(w.e, w.since, .Some(w.limit), w.batch, w.attempt)
         if b.waiting.len() > before && now >= w.limit {
             let last: Result<Waiting, std.NotFound> = try b.waiting.pop()
             if move last is .Ok(late) {
                 let why = match late.attempt { .Some(t) => b.obstacle(page, late.e.command, t.stuck()), .None => failure("timeout", "the page did not get there in time", "wait longer, or see its logs for what it is doing") }
-                b.replies.push(nt.proto.Reply { id: late.e.id, answer: .Failed { failure: why }, blob: [] })
+                b.answer(late.e.id, late.batch, .Failed { failure: why }, [])
             }
         }
     }
@@ -413,7 +465,14 @@ priv fn Browser.close_tab(mut b: Browser, i: u64) needs { nt.script.Js } {
     host.close(b.options.hosts)
     b.options.hosts.release(host.group)
     b.tabs.retain({ t => t.id != page })
-    b.waiting.retain({ w => w.e.page != page })
+    // A batch goes on after its step, so it has to hear that the step is over.
+    for w in move std.mem.take(mut b.waiting) {
+        if w.e.page != page {
+            b.waiting.push(move w)
+        } else if w.batch.is_some() {
+            b.answer(w.e.id, w.batch, .Failed { failure: failure("closed", "the page closed before this was done", "") }, [])
+        }
+    }
 }
 
 priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
