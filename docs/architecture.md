@@ -205,6 +205,10 @@ live and die together, listeners and closures included, and V8's collector sees 
 
 - The anchor of the document's tree is held by the global object.
 - Attaching or detaching a subtree moves its wrappers to the other anchor (`Js.regroup`).
+- Listeners hang on the wrapper they were added to (`Js.keep_on`), never on a root handle
+  (`Js.keep`). A root would keep a detached tree alive through its own listener.
+- Events, lists and other objects that are not nodes work the same way without an anchor: V8 reports
+  a dead wrapper, and Blood frees the row (`Js.take_dead_objects`).
 - When an anchor dies, V8 queues the tree's root, and Blood frees it later (`Js.take_dead`).
 - A detached tree that no script ever touched has no wrapper and is freed at once.
 
