@@ -1,0 +1,213 @@
+/// The transitions and animations of a page, and the moments they are at. Times are in ms on the
+/// document's timeline, which stands still between calls of [[Styles.set_time]]. After Blink's
+/// `animation.cc`, without its compositor: every moment is computed from the time alone, so the same
+/// times give the same pictures.
+namespace nt.style
+
+pub enum What {
+    /// `from` and `to` are computed values, in which `currentcolor` stays. `back` is what the value
+    /// has to become for the transition to count as reversed, and `share` how much of the way that is.
+    Transition { prop: nt.css.PropId, from: nt.css.Value, to: nt.css.Value, back: nt.css.Value, share: f64 }
+    /// A CSS animation: the `nth` with this name on its element. `set` is a row of [[Motion.sets]].
+    Frames { name: str, nth: u32, set: u32, easing: Easing, stack: Stack }
+}
+
+pub struct Running {
+    pub node: nt.base.NodeId
+    pub pseudo: Pseudo
+    pub what: What
+    pub timing: Timing
+    /// Its place in `animation-name`. Later ones win.
+    pub place: u32
+    /// The timeline's time at which its own time is 0. `None` while `hold` says what its time is.
+    pub start: Option<f64>
+    pub hold: f64
+    /// It has not started yet. It does so with the frame that shows it first.
+    pub pending: bool
+    pub paused: bool
+    /// What the styles show.
+    pub shown: Moment
+    /// The next one on the same element, or the next free row, plus one.
+    priv next: u32
+    priv used: bool
+}
+
+/// A value that is on top of what the cascade says.
+@derive(Copy)
+priv struct Overlay { prop: nt.css.PropId, name: nt.base.Atom, row: u32, track: u32, progress: f64 }
+
+pub struct Motion {
+    /// The time that the styles show.
+    pub now: f64
+    pub rows: Vec<Running>
+    /// By node id, its first row plus one. Empty until something moves.
+    priv heads: Vec<u32>
+    priv free: u32
+    priv live: u32
+    priv sets: Vec<FrameSet>
+    /// Styles made for one moment since the last [[Styles.sweep]], and how many of those there were.
+    priv made: u32 = 0
+    priv sweeps: u32 = 0
+    /// Reused from element to element.
+    priv layers: Vec<Overlay>
+    /// Only the time has changed for the element being styled, so nothing starts or ends.
+    priv only_time: bool = false
+    /// Somebody asks about a style. Nothing starts or ends, and no moment counts as shown.
+    priv quiet: bool = false
+}
+
+pub fn Motion.new() -> Motion { Motion { now: 0.0, rows: [], heads: [], free: 0, live: 0, sets: [], layers: [] } }
+
+pub fn Running.local(r: Running, now: f64) -> f64 { if r.start is .Some(s) { now - s } else { r.hold } }
+pub fn Running.moment(r: Running, now: f64) -> Moment { r.timing.at(.Some(r.local(now)), true) }
+
+/// The rows of one element and its generated boxes, as numbers for [[Motion.after]]. 0 ends them.
+@inline pub fn Motion.first(m: Motion, node: nt.base.NodeId) -> u32 { if node.at() < m.heads.len() { m.heads[node.at()] } else { 0 } }
+@inline pub fn Motion.after(m: Motion, at: u32) -> u32 { m.rows[at.to_u64() - 1].next }
+
+pub fn Motion.add(mut m: Motion, move r: Running) {
+    let n = r.node.at()
+    while m.heads.len() <= n { m.heads.push(0) }
+    r.next = m.heads[n]
+    r.used = true
+    m.live += 1
+    if m.free != 0 {
+        let at = m.free
+        m.free = m.rows[at.to_u64() - 1].next
+        m.rows[at.to_u64() - 1] = move r
+        m.heads[n] = at
+        return
+    }
+    m.rows.push(move r)
+    m.heads[n] = m.rows.len().to_u32()
+}
+
+/// Takes away the row `at`, a number as [[Motion.first]] gives.
+pub fn Motion.remove(mut m: Motion, at: u32) {
+    let i = at.to_u64() - 1
+    let n = m.rows[i].node.at()
+    let next = m.rows[i].next
+    if m.heads[n] == at { m.heads[n] = next } else {
+        let k = m.heads[n]
+        while m.after(k) != at { k = m.after(k) }
+        m.rows[k.to_u64() - 1].next = next
+    }
+    m.rows[i].used = false
+    // The values go now, not when the row is used again.
+    m.rows[i].what = .Frames { name: "", nth: 0, set: 0, easing: .Linear, stack: .Replace }
+    m.rows[i].next = m.free
+    m.free = at
+    m.live -= 1
+}
+
+/// Ends all that runs on `node`, or on one of its boxes.
+pub fn Motion.cancel(mut m: Motion, node: nt.base.NodeId, only: Option<Pseudo>) {
+    let at = m.first(node)
+    while at != 0 {
+        let next = m.after(at)
+        if only is .None || only == .Some(m.rows[at.to_u64() - 1].pseudo) { m.remove(at) }
+        at = next
+    }
+}
+
+/// Ends what runs on elements that have left the document.
+pub fn Motion.drop_dead(mut m: Motion, doc: nt.dom.Doc) {
+    for i in 0..m.rows.len() {
+        if m.rows[i].used && !lives(doc, m.rows[i].node) { m.remove(i.to_u32() + 1) }
+    }
+}
+
+/// The row of the tracks of an `@keyframes` rule.
+pub fn Engine.frame_set(e: Engine, mut m: Motion, name: view str, mode: nt.css.WritingMode, rtl: bool) -> Option<u32> {
+    let i = e.keyframes.len()
+    while i > 0 {
+        i -= 1
+        if e.keyframes[i].name != name { continue }
+        let f = e.keyframes[i]
+        let l = e.sheets[f.sheet.to_u64()]
+        for k in 0..m.sets.len() {
+            let s = m.sets[k]
+            if s.block == l.block && s.rule == f.rule && s.mode == mode && s.rtl == rtl { return .Some(k.to_u32()) }
+        }
+        m.sets.push(FrameSet.build(l, e.blocks[l.block.to_u64()], f.rule, mode, rtl))
+        return .Some((m.sets.len() - 1).to_u32())
+    }
+    .None
+}
+
+/// Every frame gives an element that moves a new style, and nobody needs the last one. This many can
+/// pile up before [[Styles.sweep]] is worth its time.
+priv const PILE: u32 = 2048
+
+pub fn Styles.wants_sweep(s: Styles) -> bool { s.motion.made >= PILE }
+pub fn Styles.sweeps(s: Styles) -> u32 { s.motion.sweeps }
+
+/// Forgets the styles that no element has and that are not in `held`, which has to name all those
+/// that anybody else will still ask about.
+pub fn Styles.sweep(mut s: Styles, held: [nt.base.StyleId]) {
+    s.motion.made = 0
+    s.motion.sweeps = if s.motion.sweeps == std.u32.MAX { 0 } else { s.motion.sweeps + 1 }
+    // Its keys are made of rows.
+    s.engine.forget()
+    let live = Vec.filled(s.styles.len(), false)
+    live[HIDDEN.raw.to_u64()] = true
+    for id in s.nodes { live[id.raw.to_u64()] = true }
+    for p in s.pseudos { live[p.style.raw.to_u64()] = true }
+    for id in held { live[id.raw.to_u64()] = true }
+    let boxes = Vec.filled(s.boxes.len(), false)
+    let surrounds = Vec.filled(s.surrounds.len(), false)
+    let borders = Vec.filled(s.borders.len(), false)
+    let flexes = Vec.filled(s.flexes.len(), false)
+    let fonts = Vec.filled(s.fonts.len(), false)
+    let texts = Vec.filled(s.texts.len(), false)
+    let paints = Vec.filled(s.paints.len(), false)
+    let rares = Vec.filled(s.rares.len(), false)
+    live[0] = true
+    for i in 0..live.len() {
+        if !live[i] { continue }
+        let x = s.styles.row(i.to_u32())
+        boxes[x.box.to_u64()] = true
+        surrounds[x.surround.to_u64()] = true
+        borders[x.border.to_u64()] = true
+        flexes[x.flex.to_u64()] = true
+        fonts[x.font.to_u64()] = true
+        texts[x.text.to_u64()] = true
+        paints[x.paint.to_u64()] = true
+        rares[x.rare.to_u64()] = true
+        rares[x.rare_inherited.to_u64()] = true
+    }
+    s.styles.keep(live)
+    s.boxes.keep(boxes)
+    s.surrounds.keep(surrounds)
+    s.borders.keep(borders)
+    s.flexes.keep(flexes)
+    s.fonts.keep(fonts)
+    s.texts.keep(texts)
+    s.paints.keep(paints)
+    s.rares.keep(rares)
+}
+
+/// Whether anything runs, waits or holds a value.
+pub fn Styles.moves(s: Styles) -> bool { s.motion.live != 0 }
+
+/// Moves the document's timeline, and answers whether a style may now be another one. What was
+/// styled since the last call starts to run at the time that was shown until now.
+pub fn Styles.set_time(mut s: Styles, doc: nt.dom.Doc, now: f64) -> bool {
+    let before = s.motion.now
+    s.motion.now = now
+    if s.motion.live == 0 { return false }
+    let changed = false
+    for i in 0..s.motion.rows.len() {
+        let r = s.motion.rows[i]
+        if !r.used { continue }
+        let (node, pending) = (r.node, r.pending)
+        if pending {
+            s.motion.rows[i].start = .Some(before - s.motion.rows[i].hold)
+            s.motion.rows[i].pending = false
+        }
+        if s.motion.rows[i].moment(now) == s.motion.rows[i].shown || !lives(doc, node) { continue }
+        s.tracking.mark(doc, node, TICK)
+        changed = true
+    }
+    changed
+}

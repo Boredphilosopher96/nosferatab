@@ -3,7 +3,8 @@
 const { chromium } = require('playwright');
 const fs = require('fs');
 const pairs = require('./pairs.js');
-const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+const scenes = require('./scenes.js');
+const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$') + '"';
 (async () => {
   const browser = await chromium.launch();
   const page = await browser.newPage();
@@ -43,6 +44,34 @@ const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
     }
     return rows;
   });
+  const played = [];
+  for (const scene of scenes) {
+    await page.setContent('<!doctype html><body>' + scene.html);
+    played.push(...await page.evaluate(({ html, watch, steps }) => {
+      const rows = ['=' + html];
+      const look = () => watch.map(([who, props]) => {
+        const [id, pseudo] = who.split('::');
+        const style = getComputedStyle(document.getElementById(id), pseudo && '::' + pseudo);
+        return who + '|' + props.split(' ').map(p => p + ': ' + style.getPropertyValue(p)).join('; ');
+      });
+      // Real time must not count, so every animation is stopped as soon as it is there.
+      const all = () => { look(); const list = document.getAnimations(); for (const a of list) a.pause(); return list; };
+      const known = new Set(all());
+      for (const a of known) a.currentTime = 0;
+      for (const step of steps) {
+        if (Array.isArray(step)) {
+          rows.push('>' + step.join('|'));
+          document.getElementById(step[0]).setAttribute(step[1], step[2]);
+        } else {
+          rows.push('>' + step);
+          for (const a of all()) a.currentTime += step;
+        }
+        for (const a of all()) if (!known.has(a)) { known.add(a); a.currentTime = 0; }
+        rows.push(...look());
+      }
+      return rows;
+    }, scene));
+  }
   const version = browser.version();
   await browser.close();
   fs.writeFileSync('engine/style/motion_data_tests.blood', [
@@ -52,5 +81,11 @@ const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
     `priv const MIXES: [str; ${mixes.length}] = [`, ...mixes.map(s => '    ' + q(s)), ']', '',
     '/// An easing and its results at 0, 0.1, 0.25, 0.5, 0.75, 0.9 and 1.',
     `priv const CURVES: [str; ${curves.length}] = [`, ...curves.map(s => '    ' + q(s)), ']', ''].join('\n'));
-  console.log(version, mixes.length, curves.length);
+  fs.writeFileSync('engine/page/motion_data_tests.blood', [
+    `/// Chromium ${version}'s styles in motion, written by tools/motion-oracle/generate.js. Do not edit.`,
+    '/// A row with `=` is a page. One with `>` moves the time by so many ms or sets an attribute, and the',
+    '/// rows after it say what the styles are then.',
+    'namespace nt.page', '',
+    `priv const SCENES: [str; ${played.length}] = [`, ...played.map(s => '    ' + q(s)), ']', ''].join('\n'));
+  console.log(version, mixes.length, curves.length, played.length);
 })();
