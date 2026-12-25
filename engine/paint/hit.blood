@@ -1,0 +1,196 @@
+/// Finding what is at a point: the paint order backwards, so that whatever was drawn last answers
+/// first. Follows PaintLayer::HitTestLayer and BoxFragmentPainter::NodeAtPoint, and Blink's
+/// HitTestLocation, which tests a square of 1 px instead of a point.
+namespace nt.paint
+
+/// Where everything on the page is, for any number of questions about one layout. Make a new one
+/// after layout or paint had something to do.
+pub struct HitMap { priv plan: Plan }
+
+pub fn HitMap.new(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree) -> HitMap {
+    // Painting reports the gaps.
+    let ledger = nt.base.Ledger.new()
+    HitMap { plan: plan(doc, styles, tree, mut ledger) }
+}
+
+priv struct Probe {
+    at: nt.base.Point
+    /// Stops at the first hit unless set.
+    all: bool
+    out: Vec<nt.base.NodeId>
+}
+
+/// The innermost node drawn at a point of the page, in device px: an element, or the text node under
+/// the point. `None` where only the canvas is.
+pub fn HitMap.at(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: nt.base.Point) -> Option<nt.base.NodeId> {
+    let found = m.run(styles, tree, at, false)
+    if found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+/// Everything at a point, front to back. A node can be in it more than once.
+pub fn HitMap.all_at(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: nt.base.Point) -> Vec<nt.base.NodeId> {
+    m.run(styles, tree, at, true)
+}
+
+priv fn HitMap.run(m: HitMap, styles: nt.style.Styles, tree: nt.layout.Tree, at: nt.base.Point, all: bool) -> Vec<nt.base.NodeId> {
+    let probe = Probe { at, all, out: [] }
+    // A map of another tree would send the walk out of bounds.
+    if tree.fragments.len() == 0 || m.plan.places.len() != tree.fragments.len() { return [] }
+    let _ = hit_layer(mut probe, styles, tree, m.plan, 0, 0)
+    probe.out
+}
+
+/// HitTestLocation::Intersects. An empty rectangle meets nothing.
+priv fn meets(at: nt.base.Point, r: nt.base.Rect) -> bool {
+    let one = nt.base.Lu.from_px(1)
+    r.w.raw > 0 && r.h.raw > 0 && r.x < at.x.add(one) && at.x < r.x.add(r.w) && r.y < at.y.add(one) && at.y < r.y.add(r.h)
+}
+
+/// FloatRoundedRect::IntersectsQuad for the square of 1 px at the point.
+priv fn meets_rrect(at: nt.base.Point, r: RRect) -> bool {
+    let x = at.x.to_f64().to_f32()
+    let y = at.y.to_f64().to_f32()
+    let right = r.rect.right()
+    let bottom = r.rect.bottom()
+    if r.rect.is_empty() || x + 1.0 <= r.rect.x || x >= right || y + 1.0 <= r.rect.y || y >= bottom { return false }
+    for i in 0..4 {
+        let c = r.radii[i]
+        if c.x <= 0.0 || c.y <= 0.0 { continue }
+        let on_left = i == 0 || i == 3
+        let on_top = i < 2
+        // Only a square that lies in the corner's own rectangle can miss the curve.
+        let cx = if on_left { r.rect.x + c.x } else { right - c.x }
+        let cy = if on_top { r.rect.y + c.y } else { bottom - c.y }
+        let beside = if on_left { x >= r.rect.x && x + 1.0 <= cx } else { x >= cx && x + 1.0 <= right }
+        let within = if on_top { y >= r.rect.y && y + 1.0 <= cy } else { y >= cy && y + 1.0 <= bottom }
+        if !beside || !within { continue }
+        // The square's corner that is nearest to the center decides.
+        let dx = (cx - if on_left { x + 1.0 } else { x }) / c.x
+        let dy = (cy - if on_top { y + 1.0 } else { y }) / c.y
+        if dx * dx + dy * dy > 1.0 { return false }
+    }
+    true
+}
+
+priv fn in_clip(p: Plan, row: u32, at: nt.base.Point) -> bool {
+    let r = row.to_u64()
+    while r != 0 {
+        if !meets_rrect(at, p.clips[r].shape) { return false }
+        r = p.clips[r].parent.to_u64()
+    }
+    true
+}
+
+/// ComputedStyle::VisibleToHitTesting.
+priv fn can_be_hit(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if styles.text_of(id).visibility != .Visible { return false }
+    if styles.style(id).rare_inherited == 0 { return true }
+    if styles.rare_inherited_of(id).get(nt.css.prop.POINTER_EVENTS) is .Some(v) { return !v.is_kw(nt.css.kw.NONE) }
+    true
+}
+
+/// Records the node of fragment `i`, or the nearest around it for a box that no element owns.
+/// Answers whether the search is over.
+priv fn found(mut probe: Probe, tree: nt.layout.Tree, i: u64) -> bool {
+    let at = i
+    while at != 0 && tree.fragments[at].node.is_none() { at = tree.fragments[at].parent.raw.to_u64() }
+    if at == 0 { return false }
+    probe.out.push(tree.fragments[at].node)
+    !probe.all
+}
+
+/// Each function below answers whether the search is over.
+priv fn hit_layer(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32) -> bool {
+    if depth >= MAX_DEPTH { return false }
+    let i = p.layers[row].fragment.to_u64()
+    let from = p.lists[row].to_u64()
+    let k = p.lists[row + 1].to_u64()
+    while k > from && p.layers[p.order[k - 1].to_u64()].z >= 0 {
+        k -= 1
+        if hit_layer(mut probe, styles, tree, p, p.order[k].to_u64(), depth + 1) { return true }
+    }
+    if hit_inside(mut probe, styles, tree, p, i, depth) { return true }
+    while k > from {
+        k -= 1
+        if hit_layer(mut probe, styles, tree, p, p.order[k].to_u64(), depth + 1) { return true }
+    }
+    in_clip(p, p.places[i].clip, probe.at) && hit_own(mut probe, styles, tree, p, i)
+}
+
+/// All phases of what is in fragment `i`, without the box itself.
+priv fn hit_inside(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, depth: u32) -> bool {
+    if !in_clip(p, p.places[i].inner, probe.at) { return false }
+    if hit_below(mut probe, styles, tree, p, i, .Foreground, depth + 1) { return true }
+    if p.places[i].below & FLOATS != 0 && hit_below(mut probe, styles, tree, p, i, .Floats, depth + 1) { return true }
+    hit_below(mut probe, styles, tree, p, i, .Backgrounds, depth + 1)
+}
+
+/// `paint_below`, backwards. The caller has checked the clip around the children.
+priv fn hit_below(
+    mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, phase: Phase, depth: u32
+) -> bool {
+    if depth >= MAX_DEPTH { return false }
+    let first = tree.fragments[i].first_child.to_u64()
+    let c = first + tree.fragments[i].child_count.to_u64()
+    while c > first {
+        c -= 1
+        let at = p.places[c]
+        if at.layer != 0 || !is_needed(phase, at.below) { continue }
+        let ink = tree.fragments[c].ink
+        if !meets(probe.at, nt.base.Rect { x: at.x.add(ink.x), y: at.y.add(ink.y), w: ink.w, h: ink.h }) { continue }
+        match tree.fragments[c].kind {
+            .Text => { if phase == .Foreground && hit_own(mut probe, styles, tree, p, c) { return true } }
+            .Line => {
+                if phase == .Backgrounds { continue }
+                if hit_below(mut probe, styles, tree, p, c, phase, depth + 1) { return true }
+                if phase == .Foreground && !on_float(probe.at, styles, tree, p, c) && hit_own(mut probe, styles, tree, p, c) { return true }
+            }
+            .Inline => {
+                if hit_below(mut probe, styles, tree, p, c, phase, depth + 1) { return true }
+                if phase == .Foreground && hit_own(mut probe, styles, tree, p, c) { return true }
+            }
+            .Box | .Image | .Marker => {
+                let box = styles.box_of(tree.fragments[c].style)
+                let floats = box.float != .None
+                if floats || is_painted_whole(styles, tree, i, box.display) {
+                    if phase != (if floats { Phase.Floats } else { Phase.Foreground }) { continue }
+                    if hit_inside(mut probe, styles, tree, p, c, depth + 1) || hit_own(mut probe, styles, tree, p, c) { return true }
+                    continue
+                }
+                let open = at.inner == at.clip || in_clip(p, at.inner, probe.at)
+                if open && hit_below(mut probe, styles, tree, p, c, phase, depth + 1) { return true }
+                if phase == .Backgrounds && hit_own(mut probe, styles, tree, p, c) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A line covers the floats that are anchored in it, but they are tested after it.
+priv fn on_float(at: nt.base.Point, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, line: u64) -> bool {
+    if p.places[line].below & FLOATS == 0 { return false }
+    let first = tree.fragments[line].first_child.to_u64()
+    for c in first..first + tree.fragments[line].child_count.to_u64() {
+        if tree.fragments[c].kind != .Text && styles.box_of(tree.fragments[c].style).float != .None
+            && meets(at, rect_at(p.places[c], tree.fragments[c].rect)) { return true }
+    }
+    false
+}
+
+/// The fragment itself: its border box with rounded corners, a line, or a piece of text.
+priv fn hit_own(mut probe: Probe, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
+    if i == 0 { return false }
+    let kind = tree.fragments[i].kind
+    // A line answers for the block it is in.
+    let shown = i
+    if kind == .Line { shown = tree.fragments[i].parent.raw.to_u64() }
+    let id = tree.fragments[shown].style
+    let r = rect_at(p.places[i], tree.fragments[i].rect)
+    if shown == 0 || !meets(probe.at, r) || !can_be_hit(styles, id) { return false }
+    if kind != .Text && styles.style(id).border != 0 {
+        let box = rect_at(p.places[shown], tree.fragments[shown].rect)
+        let shape = border_box(styles, id, box, tree.fragments[shown].edges).outer
+        if shape.is_rounded() && !meets_rrect(probe.at, shape) { return false }
+    }
+    found(mut probe, tree, i)
+}
