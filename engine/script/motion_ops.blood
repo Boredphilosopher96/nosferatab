@@ -1,0 +1,187 @@
+/// The operations under `motion_table.blood`: they put animations into the page's styles and say what
+/// is there.
+namespace nt.script
+
+pub const MOTION_LOAD: u32 = 0x6000
+/// All that [[MOTION_JS]] asks for. The number of the operation is the first argument.
+pub const MOTION_HOST: u32 = 0x6001
+
+fn set_up_motion(h: Host, world: World) needs { Js } {
+    let .Some(setup) = run_script(h, world, MOTION_SETUP, "", 1) else { return }
+    let load = Js.host_function(world, MOTION_LOAD, 0.0)
+    let this = Js.undefined()
+    if invoke(h, world, setup, this, [load]) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(load)
+    Js.drop_value(setup)
+}
+
+/// Runs [[MOTION_JS]] in the world of the call, and answers what it returns.
+priv fn load_motion(c: Call) needs { Js } {
+    let h = c.host
+    let .Some(make) = run_script(h, c.world, MOTION_JS, "", 1) else { return Js.ret_undefined() }
+    let host = Js.host_function(c.world, MOTION_HOST, 0.0)
+    let this = Js.undefined()
+    let api = invoke(h, c.world, make, this, [host])
+    Js.drop_value(this)
+    Js.drop_value(host)
+    Js.drop_value(make)
+    let .Some(made) = api else { return Js.ret_undefined() }
+    let bytes = std.bytes.Bytes.new()
+    match try Js.get(c.world, made, "frame", mut bytes) {
+        .Ok(f) => {
+            let kept = Js.keep(Value { raw: f.handle })
+            let _ = h.realm({ mut r => r.motion_frames.push((c.world, kept)) })
+        }
+        .Err(e) => report(h, move e)
+    }
+    ret_owned(made)
+}
+
+/// Whether [[MOTION_JS]] has work in this frame. `first` is at its beginning.
+fn wants_motion_call(h: Host, first: bool) -> bool {
+    h.page.with() { mut p =>
+        std.mem.replace(mut p.styles.motion.calls, false) || first && p.styles.motion.asked
+    } ?? false
+}
+
+fn call_motion(h: Host, step: f64) needs { Js } {
+    let began = h.page.with({ mut p => p.styles.motion.began }) ?? 0.0
+    let frames = h.realm({ mut r => [(f.0, Js.keep(f.1)) for f in r.motion_frames] }) ?? []
+    for f in frames {
+        let (a, b, this) = (Js.number(step), Js.number(began), Js.undefined())
+        if invoke(h, f.0, f.1, this, [a, b]) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(a)
+        Js.drop_value(b)
+        Js.drop_value(this)
+        Js.drop_value(f.1)
+    }
+}
+
+fn motion_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    if c.op == MOTION_LOAD { return load_motion(c) }
+    // The first argument is the function's own.
+    let _ = c.host.page.with({ mut p => motion_op(mut p, c, arg(args, 1).number.to_u32(), args, text) })
+}
+
+priv fn count_of(a: Arg) -> u32 { std.num.clamp(a.number, 0.0, 4_294_967_295.0).to_u32() }
+priv fn time_of(a: Arg) -> f64 { if std.f64.is_nan(a.number) { 0.0 } else { std.num.clamp(a.number, -1.0e15, 1.0e15) } }
+
+/// EffectTiming from eight arguments, in the order of `flat` in [[MOTION_JS]].
+priv fn timing_from(args: [Arg], at: u64, text: view str) -> nt.style.Timing {
+    let directions = [nt.style.Direction.Normal, .Reverse, .Alternate, .AlternateReverse]
+    let fills = [nt.style.Fill.Auto, .None, .Forwards, .Backwards, .Both]
+    let many = arg(args, at + 3).number
+    nt.style.Timing {
+        delay: time_of(arg(args, at)), end_delay: time_of(arg(args, at + 1)), duration: std.num.max(time_of(arg(args, at + 2)), 0.0)
+        iterations: if many >= 0.0 { many } else { 0.0 }, iteration_start: std.num.max(time_of(arg(args, at + 4)), 0.0)
+        direction: directions[count_of(arg(args, at + 5)).to_u64() % directions.len()], fill: fills[count_of(arg(args, at + 6)).to_u64() % fills.len()]
+        easing: easing_from(text_of(arg(args, at + 7), text)) ?? .Linear
+    }
+}
+
+/// One `<easing-function>`.
+priv fn easing_from(text: view str) -> Option<nt.style.Easing> {
+    let out: Vec<nt.css.PropValue> = []
+    let all = nt.css.Span { start: 0, end: text.len().to_u32() }
+    if !nt.css.parse_property(nt.css.PropId { raw: nt.css.prop.ANIMATION_TIMING_FUNCTION }, text, all, nt.css.ParseOptions { quirks: false }, mut out) || out.len() != 1 { return .None }
+    match out[0].value {
+        .List { sep, items } if sep == .Comma => if items.len() == 1 { .Some(nt.style.Easing.of(items[0])) } else { .None }
+        .Wide(_) => .None
+        _ => .Some(nt.style.Easing.of(out[0].value))
+    }
+}
+
+priv fn pseudo_from(text: view str) -> nt.style.Pseudo {
+    match text { "::before" => .Before, "::after" => .After, "::marker" => .Marker, "::placeholder" => .Placeholder, _ => .None }
+}
+priv fn pseudo_text(p: nt.style.Pseudo) -> str {
+    match p { .None => "", .Marker => "::marker", .Before => "::before", .After => "::after", .Placeholder => "::placeholder" }
+}
+
+priv fn or_null(x: Option<f64>) -> str { if x is .Some(v) && std.f64.is_finite(v) { "$v" } else { "null" } }
+
+/// Seven numbers, with -1 for endless iterations.
+priv fn timing_text(t: nt.style.Timing) -> str {
+    let many = if std.f64.is_finite(t.iterations) { t.iterations } else { -1.0 }
+    let direction: u32 = match t.direction { .Normal => 0, .Reverse => 1, .Alternate => 2, .AlternateReverse => 3 }
+    let fill: u32 = match t.fill { .Auto => 0, .None => 1, .Forwards => 2, .Backwards => 3, .Both => 4 }
+    "${t.delay},${t.end_delay},${t.duration},$many,${t.iteration_start},$direction,$fill"
+}
+
+/// Text as JavaScript writes it, without what a name can't be trusted with.
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+priv fn motion_op(mut p: nt.page.Page, c: Call, op: u32, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    let row = count_of(arg(args, 2))
+    let serial = count_of(arg(args, 3))
+    match op {
+        0 => {
+            let target = arg(args, 4)
+            if !is_a(target, .Node) { return Js.ret_null() }
+            let who = nt.base.NodeRef { node: nt.base.NodeId { raw: target.at }, generation: target.len }
+            if p.doc.resolve(who) is .None { return Js.ret_null() }
+            let stacks = [nt.style.Stack.Replace, .Add, .Accumulate]
+            let x = nt.style.Scripted {
+                who, pseudo: pseudo_from(text_of(arg(args, 5), text)), stack: stacks[count_of(arg(args, 7)).to_u64() % stacks.len()]
+                start: if is_a(arg(args, 8), .Number) { .Some(time_of(arg(args, 8))) } else { .None }, hold: time_of(arg(args, 9)), rate: time_of(arg(args, 10))
+                pending: arg(args, 11).is_true(), order: count_of(arg(args, 12)), timing: timing_from(args, 13, text)
+            }
+            let frames = text_of(arg(args, 6), text)
+            let kept = !is_a(arg(args, 6), .Text)
+            let (at, name) = p.styles.put_scripted(p.doc, mut p.names, row, serial, x, if kept { .None } else { .Some(frames) })
+            p.invalidate(.Style)
+            Js.ret_text("[$at,$name]")
+        }
+        1 => {
+            if p.styles.drop_scripted(p.doc, row, serial) { p.invalidate(.Style) }
+            Js.ret_undefined()
+        }
+        2 => {
+            let .Some(i) = p.styles.motion.named(row, serial) else { return Js.ret_null() }
+            let r = p.styles.motion.rows[i]
+            Js.ret_text("[${or_null(r.start)},${r.hold},${r.pending},${r.rate},${timing_text(r.timing)}]")
+        }
+        3 => {
+            if row == 0 || row.to_u64() > p.styles.motion.rows.len() { return Js.ret_null() }
+            let node = p.styles.motion.rows[row.to_u64() - 1].node
+            ret_node(mut p, c, node)
+        }
+        4 => {
+            // Styles that have changed can start and end some.
+            p.bring_to(.Layout)
+            let root = arg(args, 2)
+            if !is_a(root, .Node) { return Js.ret_text("[]") }
+            let parts: Vec<str> = []
+            for at in p.styles.list_motion(p.doc, nt.base.NodeId { raw: root.at }, arg(args, 3).is_true()) {
+                let r = p.styles.motion.rows[at.to_u64() - 1]
+                let (kind, name): (u32, str) = match r.what {
+                    .Transition { prop, .. } => (1, prop.name())
+                    .Frames { name, .. } => (if r.scripted { 0 } else { 2 }, name.clone())
+                }
+                parts.push("[$at,${r.serial},$kind,${quoted(name)},\"${pseudo_text(r.pseudo)}\",0,${timing_text(r.timing)}]")
+            }
+            Js.ret_text("[${std.text.join(parts, ",")}]")
+        }
+        5 => {
+            let start: Option<f64> = if is_a(arg(args, 4), .Number) { .Some(time_of(arg(args, 4))) } else { .None }
+            let done = p.styles.steer(p.doc, row, serial, start, time_of(arg(args, 5)), time_of(arg(args, 6)), arg(args, 7).is_true(), arg(args, 8).is_true())
+            if done { p.invalidate(.Style) }
+            Js.ret_bool(done)
+        }
+        6 => {
+            let t = timing_from(args, 2, text)
+            let local: Option<f64> = if is_a(arg(args, 10), .Number) { .Some(time_of(arg(args, 10))) } else { .None }
+            let m = t.at(local, arg(args, 11).number >= 0.0)
+            let turn = if m.iteration is .Some(i) && !std.f64.is_finite(i) { Option.Some(-1.0f64) } else { m.iteration }
+            Js.ret_text("[0,${or_null(m.progress)},${or_null(turn)}]")
+        }
+        7 => Js.ret_number(p.styles.motion.now)
+        8 => {
+            p.styles.motion.ask()
+            Js.ret_undefined()
+        }
+        9 => Js.ret_bool(easing_from(text_of(arg(args, 2), text)) is .Some(_))
+        _ => Js.ret_undefined()
+    }
+}
