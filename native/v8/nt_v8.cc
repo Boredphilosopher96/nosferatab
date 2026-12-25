@@ -449,7 +449,7 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
 void interface_called(const v8::FunctionCallbackInfo<Value> &info) {
   auto &k = *static_cast<Interface *>(info.Data().As<v8::External>()->Value(kMethodTag));
   if (k.construct) called(*k.construct, info);
-  else type_error(info.GetIsolate(), "Illegal constructor");
+  else type_error(info.GetIsolate(), (info.IsConstructCall() ? "Failed to construct '" + k.name + "': " : "") + "Illegal constructor");
 }
 
 // A function of nt_v8_host_function: its data is [op, data].
@@ -551,6 +551,16 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     f.column = uint32_t(m->GetStartColumn(cx).FromMaybe(-1) + 1);
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
+    // An error object counts as thrown where it was made, as in Chromium.
+    Local<v8::StackTrace> made;
+    if (thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) made = v8::Exception::GetStackTrace(thrown);
+    if (!made.IsEmpty() && made->GetFrameCount() > 0) {
+      Local<v8::StackFrame> top = made->GetFrame(iso, 0);
+      Local<v8::String> name = top->GetScriptName();
+      f.line = uint32_t(top->GetLineNumber());
+      f.column = uint32_t(top->GetColumn());
+      f.url = name.IsEmpty() ? "" : utf8(iso, name);
+    }
   }
   World *w = world_of(cx);
   bool ours;
