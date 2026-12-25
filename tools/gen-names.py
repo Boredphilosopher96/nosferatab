@@ -17,6 +17,10 @@ SVG_ATTRS_ONLY_PARSED = ["viewTarget"]
 # Attributes that get a namespace in foreign content: AdjustForeignAttributes in the same file.
 FOREIGN = ["xlink:actuate", "xlink:arcrole", "xlink:href", "xlink:role", "xlink:show", "xlink:title",
            "xlink:type", "xml:lang", "xml:space", "xmlns", "xmlns:xlink"]
+# Pseudo-classes, pseudo-elements and classes that only Blink's own sheets use or that stand for parts of form
+# controls. engine/style/ua_tables.blood stores those sheets parsed, so these need fixed numbers.
+VENDOR = sorted({n for f in ["html.css", "svg.css", "quirks.css"]
+                 for n in re.findall(r"(?:::?|\.)(-(?:webkit|internal)-[a-z-]+|overscroll-\w+|reveal(?:-password)?)\b", (SRC / f).read_text())})
 # Constants that would collide with another name's.
 RENAMED = {"clipPath": "CLIP_PATH_TAG"}
 
@@ -25,11 +29,15 @@ def names(path):
     data = text[text.index("data:"):]
     return re.findall(r'(?:\bname:\s*|^\s*)"([^"]+)"\s*,?', data, flags=re.M)
 
+def aria_names():
+    text = re.sub(r"//.*$", "", (SRC / "aria_properties.json5").read_text(), flags=re.M)
+    return re.findall(r'name:\s*"(aria-[^"]+)"', text[:text.index("roles: [")])
+
 def const(name):
     if name == "*": return "ANY"
     if name in RENAMED: return RENAMED[name]
     words = re.sub(r"([a-z])([A-Z])", r"\1_\2", name)
-    return re.sub(r"[^A-Za-z0-9]", "_", words).upper()
+    return re.sub(r"[^A-Za-z0-9]", "_", words).strip("_").upper()
 
 svg_tags = names("svg_tag_names.json5") + SVG_TAGS_ONLY_PARSED
 svg_attrs = names("svg_attribute_names.json5") + SVG_ATTRS_ONLY_PARSED
@@ -41,7 +49,8 @@ fixes = [mixed_case(svg_tags), mixed_case(svg_attrs), mixed_case(math_attrs)]
 # These come first, so that the parser can index its tables with the atom.
 lowered = sorted(set().union(*fixes))
 seen = dict.fromkeys(lowered + names("html_tag_names.json5") + names("html_attribute_names.json5") + EXTRA
-                     + svg_tags + svg_attrs + names("mathml_tag_names.json5") + math_attrs + FOREIGN)
+                     + svg_tags + svg_attrs + names("mathml_tag_names.json5") + math_attrs + FOREIGN
+                     + aria_names() + VENDOR)
 rows, used = [""], {}
 for n in seen:
     c = const(n)
