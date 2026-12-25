@@ -3,7 +3,7 @@
 
 Run from the repository root. Comments go, and so do the rules of `@supports blink-feature(...)`
 blocks whose feature is off, so that a page start does not parse them. `-internal-auto-base(a, b)`
-becomes `a`, which is what `appearance: base` alone would change, and `__qem` becomes `em`.
+becomes `a`, which is what `appearance: base` alone would change.
 """
 import pathlib, re
 
@@ -54,7 +54,7 @@ def native(text):
 
 def sheet(name):
     text = re.sub(r"/\*.*?\*/", " ", (SRC / name).read_text(), flags=re.S)
-    text = native(resolve(text)).replace("__qem", "em")
+    text = native(resolve(text))
     text = re.sub(r"\s*\n\s*", "\n", text).strip() + "\n"
     assert '"##' not in text and "blink-feature" not in text, name
     return text
