@@ -75,7 +75,8 @@ two differ where a page uses the default monospace font, and full Chrome is what
 Chromium draws text differently on each macOS version, though boxes stay the same. On a Mac with another version, make its
 own set once with `node runner/bin/harness.mjs refs`. It goes to `refs/macos-<version>-arm64`, and `run` then uses it. Until
 then `run` compares with the committed set and warns. `refs/linux-x64` is for working on Linux. Git ignores both, so make them
-again when `run` says they are out of date.
+again when `run` says they are out of date. On Linux the harness overrides the system's font hinting, which
+differs between distributions.
 
 A device pixel ratio of 2 is emulated in a browser that runs at 1x, as Playwright does for `deviceScaleFactor`. Layout then
 works in CSS px and only the picture is scaled. A browser started with `--force-device-scale-factor=2` lays out in device px

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Chromium, PIN } from './chromium.mjs';
 import { sourceHasher } from './cases.mjs';
+import { pinFontRendering } from './fonts.mjs';
 import { OWN_REFS, refsDir } from './paths.mjs';
 
 // One element per line keeps reference changes reviewable in a diff.
@@ -50,6 +51,7 @@ export async function generate(cases, { all, log = () => {} }) {
   const previous = readManifest(OWN_REFS);
   const broken = [];
   const entries = {};
+  pinFontRendering();
   const browser = await Chromium.launch();
   try {
     for (const c of cases) {
