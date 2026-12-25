@@ -40,6 +40,18 @@ int main(int, char **v) {
       r.sum += e; r.ink += b - a; r.max = std::max(r.max, e); r.n += e != 0;
       m[b][a]++;
     }
+    if (dump) {
+      // Which glyphs hold the differences, and where in them.
+      for (size_t g = 0; g < l.ids.size(); g++) {
+        float a = l.x + l.at[g].fX, z = g + 1 < l.ids.size() ? l.x + l.at[g + 1].fX : l.x + l.adv;
+        std::string at;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (x + x0 + .5f >= a && x + x0 + .5f < z) {
+          int o = px[(y * W + x) * 4], b = R[((y + y0) * 800 + x + x0) * 3];
+          if (std::abs(o - b) > 1) { char q[60]; snprintf(q, sizeof q, " (%.0f,%.0f %d/%d)", x + x0 - a, y + y0 - l.y, o, b); at += q; }
+        }
+        if (!at.empty()) printf("    glyph %u #%zu:%s\n", l.ids[g], g, at.c_str());
+      }
+    }
     if (dump) for (auto &[b, q] : m) { if (b % 16 < 15 && b != 0) continue; printf("    ref %d:", b); for (auto &[a, n] : q) printf(" %d x%d", a, n); puts(""); }
     return r;
   };
