@@ -98,6 +98,13 @@ struct Module {
   std::vector<v8::Global<v8::Module>> to;  // until it is linked
 };
 
+// A call of import() that waits for its module.
+struct Import {
+  uint32_t world;
+  std::string specifier, referrer;
+  v8::Global<v8::Promise::Resolver> promise;
+};
+
 struct nt_v8_rt {
   v8::Isolate *iso;
   nt_v8_host host;
@@ -115,6 +122,8 @@ struct nt_v8_rt {
   std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
   std::vector<uint64_t> dead_objects, dead_trees;
   std::unordered_multimap<int, Module> modules;  // by identity hash
+  std::deque<Import> imports;
+  Import import;  // the one taken last, for its texts
   Failure failure;
   std::deque<Report> reports;
   Report taken;
