@@ -24,5 +24,13 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
   that hold a view are refused with `view_escapes` and would have to copy.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
+- **`for` and `while` can't be a function's last value.** Use `loop { }` where every way out is a
+  `return`.
+- **Patterns can't bind `mut`,** so an `Option<T>` field can't be changed in place through `is .Some(x)`.
+  Keep such a field plain where possible.
+- **`Vec<u8>` takes slices through `push_bytes`,** `str` through `push`. `extend` wants to own its
+  argument.
+- **Tables can be computed at compile time.** A `const` array may be the result of an ordinary
+  function (`engine/html/tags.blood` fills 996 entries), which reads better than generated literals.
 - **A fresh clone needs `blood pkg fetch` before `blood check`** once `package.lock` lists a package.
   Otherwise `check` refuses with "cannot be verified against repository workspace.blood".

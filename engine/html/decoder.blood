@@ -1,0 +1,211 @@
+/// Bytes to text, with the encoding found as in Blink's text_resource_decoder.cc: a byte order mark,
+/// then the `Content-Type` header, then a `meta` tag near the start, then windows-1252.
+namespace nt.html
+
+@derive(Copy, Eq, Show)
+priv enum Charset { Utf8, Windows1252, Utf16Le, Utf16Be }
+
+priv struct Decoder {
+    /// Not known until the start of the input has been looked at.
+    charset: Option<Charset>
+    /// The charset label from the caller, or empty.
+    label: str
+    /// Read undeclared UTF-8 as UTF-8, which Chromium does for local files only.
+    is_local: bool
+    /// Bytes that can't be decoded yet: the start before the encoding is known, later the first part of
+    /// a character.
+    held: Vec<u8>
+    /// The last text ended with a carriage return, so a line feed that follows is part of it.
+    after_cr: bool
+}
+
+/// How much input to wait for before giving up on a `meta` tag.
+priv const PRESCAN: u64 = 1024
+
+priv fn new_decoder(move label: str, is_local: bool) -> Decoder {
+    Decoder { charset: .None, label, is_local, held: [], after_cr: false }
+}
+
+/// The encodings that this decoder has, by the labels of https://encoding.spec.whatwg.org/#names-and-labels.
+priv fn charset_of(label: view str, mut ledger: nt.base.Ledger) -> Option<Charset> {
+    let name = lowered(label.trim())
+    match name {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8" => .Some(.Utf8)
+        "windows-1252" | "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100" | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "x-cp1252" => .Some(.Windows1252)
+        "utf-16le" | "utf-16" | "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" => .Some(.Utf16Le)
+        "utf-16be" | "unicodefffe" => .Some(.Utf16Be)
+        "" => .None
+        _ => {
+            let what = "html.charset.other"
+            for known in OTHER_CHARSETS {
+                if name == known { what = "html.charset.${known}" }
+            }
+            ledger.note(.Html, .Visual, what, nt.base.NodeId.none())
+            .None
+        }
+    }
+}
+
+/// Encodings that pages do use and that a report should name.
+priv const OTHER_CHARSETS: [str; 9] = ["shift_jis", "euc-jp", "iso-2022-jp", "gbk", "gb2312", "gb18030", "big5", "euc-kr", "windows-1251"]
+
+/// Appends `bytes` as text to `out`, or keeps them for the next call. `last` says that no more follow.
+priv fn decode(mut d: Decoder, bytes: [u8], last: bool, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, mut out: str) {
+    if d.charset.is_none() {
+        d.held.push_bytes(bytes)
+        if d.held.len() < 3 && !last { return }
+        let (mark, skip) = byte_order_mark(d.held)
+        let charset = if mark.is_some() { mark } else { charset_of(d.label, mut ledger) }
+        if charset.is_none() {
+            if d.held.len() < PRESCAN && !last { return }
+            let declared = declared_charset(d.held, mut names, mut ledger)
+            charset = .Some(declared ?? if d.is_local && std.bytes.is_valid_utf8(d.held[..std.bytes.utf8_safe_prefix_len(d.held, d.held.len())]) { .Utf8 } else { .Windows1252 })
+        }
+        d.charset = charset
+        let start = std.mem.take(mut d.held)
+        decode_known(mut d, start[skip..], last, mut out)
+        return
+    }
+    if d.held.len() == 0 { decode_known(mut d, bytes, last, mut out); return }
+    let all = std.mem.take(mut d.held)
+    all.push_bytes(bytes)
+    decode_known(mut d, all, last, mut out)
+}
+
+priv fn byte_order_mark(b: [u8]) -> (Option<Charset>, u64) {
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { return (.Some(.Utf8), 3) }
+    if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF { return (.Some(.Utf16Be), 2) }
+    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE { return (.Some(.Utf16Le), 2) }
+    (.None, 0)
+}
+
+priv fn decode_known(mut d: Decoder, bytes: [u8], last: bool, mut out: str) {
+    match d.charset ?? .Utf8 {
+        .Utf8 => {
+            let end = if last { bytes.len() } else { std.bytes.utf8_safe_prefix_len(bytes, bytes.len()) }
+            d.held.push_bytes(bytes[end..])
+            match try std.bytes.to_str(bytes[..end]) {
+                .Ok(text) => { push_lines(mut d.after_cr, text, mut out) }
+                .Err(_) => { push_lines(mut d.after_cr, std.text.from_utf8_lossy(bytes[..end]), mut out) }
+            }
+        }
+        .Windows1252 => { push_lines(mut d.after_cr, std.text.from_windows_1252(bytes), mut out) }
+        .Utf16Le => { decode_utf16(mut d, bytes, 0, last, mut out) }
+        .Utf16Be => { decode_utf16(mut d, bytes, 1, last, mut out) }
+    }
+}
+
+/// `low` is where in each pair the low byte sits: 0 for little endian, 1 for big.
+priv fn decode_utf16(mut d: Decoder, bytes: [u8], low: u64, last: bool, mut out: str) {
+    let units: Vec<u16> = []
+    let at: u64 = 0
+    while at + 1 < bytes.len() {
+        units.push(bytes[at + low].to_u16() | (bytes[at + 1 - low].to_u16() << 8))
+        at += 2
+    }
+    if last {
+        if at < bytes.len() { units.push(0xFFFD) }
+    } else if units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) {
+        let _ = try units.pop()
+        at -= 2
+    }
+    if !last { d.held.push_bytes(bytes[at..]) }
+    push_lines(mut d.after_cr, std.utf16.utf16_to_utf8_lossy(units), mut out)
+}
+
+/// Appends `text` with every CR LF and lone CR as LF.
+priv fn push_lines(mut after_cr: bool, text: view str, mut out: str) {
+    if text.len() == 0 { return }
+    let at: u64 = if after_cr && text.byte(0) == '\n' { 1 } else { 0 }
+    after_cr = text.byte(text.len() - 1) == '\r'
+    loop {
+        let cr = find(text, at, '\r')
+        out.push(text[at..cr])
+        if cr == text.len() { return }
+        out.push("\n")
+        at = cr + 1
+        if at < text.len() && text.byte(at) == '\n' { at += 1 }
+    }
+}
+
+/// The encoding that an XML declaration or a `meta` tag names: html_meta_charset_parser.cc.
+priv fn declared_charset(bytes: [u8], mut names: nt.base.Atoms, mut ledger: nt.base.Ledger) -> Option<Charset> {
+    if bytes.len() >= 6 && bytes[0] == '<' && bytes[1] == 0 && bytes[2] == '?' && bytes[3] == 0 && bytes[4] == 'x' && bytes[5] == 0 { return .Some(.Utf16Le) }
+    if bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == '<' && bytes[2] == 0 && bytes[3] == '?' && bytes[4] == 0 && bytes[5] == 'x' { return .Some(.Utf16Be) }
+    let t = new_tokenizer()
+    let text = ""
+    let cr = false
+    push_lines(mut cr, std.text.from_windows_1252(bytes), mut text)
+    let found: Option<Charset> = .None
+    if text.starts_with("<?xml") { found = byte_based(charset_of(charset_after(text[..find(text, 0, '>')], "encoding", true), mut ledger)) }
+    feed(mut t, text)
+    let in_head = true
+    loop {
+        let token = next_token(mut t, mut names)
+        if token == .More || token == .Eof { return found }
+        if token == .Start || token == .End {
+            let name = t.tag.name
+            let is_start = token == .Start
+            if is_start {
+                if name == nt.base.names.META {
+                    let declared = byte_based(charset_of(meta_charset(t.tag.attrs), mut ledger))
+                    if declared.is_some() { return declared }
+                }
+                match known_tag(name).opens {
+                    .Xmp | .Iframe | .Noembed => { t.state = .Rawtext }
+                    .Textarea => { t.state = .Rcdata }
+                    .Plaintext => { t.state = .Plaintext }
+                    _ => {
+                        if name == nt.base.names.TITLE { t.state = .Rcdata }
+                        if name == nt.base.names.SCRIPT { t.state = .Script }
+                        if name == nt.base.names.STYLE || name == nt.base.names.NOFRAMES { t.state = .Rawtext }
+                    }
+                }
+            }
+            let is_outer = is_start && (name == nt.base.names.HTML || name == nt.base.names.HEAD)
+            let is_head = is_outer || name == nt.base.names.SCRIPT || name == nt.base.names.NOSCRIPT || name == nt.base.names.STYLE || name == nt.base.names.LINK || name == nt.base.names.META || name == nt.base.names.OBJECT || name == nt.base.names.TITLE || name == nt.base.names.BASE
+            if !is_head { in_head = false }
+        }
+        if !in_head && t.at >= PRESCAN { return found }
+    }
+}
+
+/// What was read byte by byte so far can't have been UTF-16.
+priv fn byte_based(c: Option<Charset>) -> Option<Charset> {
+    if c is .Some(k) {
+        if k == .Utf16Le || k == .Utf16Be { return .Some(.Utf8) }
+    }
+    c
+}
+
+priv fn meta_charset(attrs: [nt.dom.Attr]) -> view str {
+    if find_attr(attrs, nt.base.names.CHARSET) is .Some(v) { return v }
+    let .Some(equiv) = find_attr(attrs, nt.base.names.HTTP_EQUIV) else { return "" }
+    if !eq_ignore_case(equiv, "content-type") { return "" }
+    charset_after(find_attr(attrs, nt.base.names.CONTENT) ?? "", "charset", false)
+}
+
+/// The value in `key = value`, quoted or not. `quoted` requires the quotes.
+priv fn charset_after(text: view str, key: view str, quoted: bool) -> view str {
+    let n = text.len()
+    let at: u64 = 0
+    while at + key.len() <= n {
+        if !eq_ignore_case(text[at..at + key.len()], key) { at += 1; continue }
+        at += key.len()
+        while at < n && text.byte(at) <= ' ' { at += 1 }
+        if at == n || text.byte(at) != '=' { continue }
+        at += 1
+        while at < n && text.byte(at) <= ' ' { at += 1 }
+        if at == n { return "" }
+        let quote = text.byte(at)
+        if quote == '"' || quote == '\'' {
+            let end = find(text, at + 1, quote)
+            return if end < n { text[at + 1..end] } else { "" }
+        }
+        if quoted { return "" }
+        let end = at
+        while end < n && text.byte(end) > ' ' && text.byte(end) != ';' && text.byte(end) != '"' && text.byte(end) != '\'' { end += 1 }
+        return text[at..end]
+    }
+    ""
+}
