@@ -2,7 +2,8 @@
 """Writes engine/style/ua_css.blood from Blink's user agent style sheets.
 
 Run from the repository root. Comments go, and so do the rules of `@supports blink-feature(...)`
-blocks whose feature is off, so that a page start does not parse them.
+blocks whose feature is off, so that a page start does not parse them. `-internal-auto-base(a, b)`
+becomes `a`, which is what `appearance: base` alone would change, and `__qem` becomes `em`.
 """
 import pathlib, re
 
@@ -34,9 +35,27 @@ def resolve(text):
     return "".join(out) + text[at:]
 
 
+def native(text):
+    """The first argument of each `-internal-auto-base(..)`."""
+    out, at, start = [], 0, "-internal-auto-base("
+    while (found := text.find(start, at)) >= 0:
+        out.append(text[at:found])
+        first = i = found + len(start)
+        depth, comma = 1, None
+        while depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            if text[i] == "," and depth == 1 and comma is None:
+                comma = i
+            i += 1
+        out.append(native(text[first:comma]).strip())
+        at = i
+    return "".join(out) + text[at:]
+
+
 def sheet(name):
     text = re.sub(r"/\*.*?\*/", " ", (SRC / name).read_text(), flags=re.S)
-    text = re.sub(r"\s*\n\s*", "\n", resolve(text)).strip() + "\n"
+    text = native(resolve(text)).replace("__qem", "em")
+    text = re.sub(r"\s*\n\s*", "\n", text).strip() + "\n"
     assert '"##' not in text and "blink-feature" not in text, name
     return text
 
