@@ -222,6 +222,13 @@ the document's timeline. `nt.style` works out from the time alone where each tra
 is, and marks only the elements whose moment differs from the one they show. The next update styles
 those. So the same times give the same pictures, in any steps, and a page that rests costs nothing.
 
+The event loop runs a frame when a script asked for one, when a style changed on a page with moving
+styles, and when a transition or animation begins, ends or starts over with someone listening. It does
+not run one for a spinner that nobody watches. A recording asks for every frame that looks different
+(`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
+`requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
+same between frames, without callbacks, after each command of an agent.
+
 Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
 cache shares, and then puts them on top, below `!important` for animations and above everything for
 transitions. Both kinds need the style of the element *without* them again and again, which is why the
