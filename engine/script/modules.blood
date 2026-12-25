@@ -1,0 +1,317 @@
+/// Module scripts: the graph of modules by URL, import maps, linking and running. Follows
+/// https://html.spec.whatwg.org/#fetching-scripts and #import-maps.
+namespace nt.script
+
+@derive(Copy, Eq, Show)
+priv enum ModuleState {
+    Loading
+    Ready
+    /// It could not be loaded.
+    Missing
+    /// It doesn't compile, or asks for a module that can't be named.
+    Broken
+}
+
+priv struct Mod {
+    url: str
+    request: nt.net.RequestId
+    state: ModuleState
+    value: Value
+    /// Why it is broken, until that is reported.
+    problem: Option<Exception>
+    /// The modules it imports, in the order of its requests.
+    needs_mods: Vec<u32>
+    linked: bool
+}
+
+/// Where a specifier leads. `None` blocks it.
+priv struct MapEntry { key: str, address: Option<str> }
+priv struct MapScope { prefix: str, entries: Vec<MapEntry> }
+
+pub struct Modules {
+    priv rows: Vec<Mod>
+    priv by_url: Map<str, u32>
+    priv imports: Vec<MapEntry>
+    priv scopes: Vec<MapScope>
+    /// Promises of modules that were run. A rejection of one is an error of the page, not of a promise.
+    priv runs: Vec<Value>
+}
+
+pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], runs: [] } }
+
+// Specifiers
+
+/// A specifier that is a URL by itself or relative to one.
+priv fn as_url(text: view str, base: nt.net.Url) -> Option<str> {
+    let from: Option<nt.net.Url> = .None
+    if text.starts_with("/") || text.starts_with("./") || text.starts_with("../") { from = .Some(base.clone()) }
+    match nt.net.Url.parse(text, from) {
+        .Some(u) => .Some(u.href())
+        .None => .None
+    }
+}
+
+/// `Some(None)` when an entry blocks the specifier.
+priv fn mapped(entries: [MapEntry], key: view str) -> Option<Option<str>> {
+    for e in entries {
+        if e.key == key { return .Some(e.address.clone()) }
+        if e.key.ends_with("/") && key.starts_with(e.key) {
+            let .Some(address) = e.address else { return .Some(.None) }
+            let rest = key[e.key.len()..key.len()]
+            return .Some(.Some("$address$rest"))
+        }
+    }
+    .None
+}
+
+/// The URL of a module, or why there is none.
+pub fn Modules.resolve(m: Modules, specifier: view str, base: nt.net.Url) -> Result<str, str> {
+    let url = as_url(specifier, base)
+    let key = url.clone() ?? specifier.to_owned()
+    let from = base.href()
+    for s in m.scopes {
+        if s.prefix != from && !(s.prefix.ends_with("/") && from.starts_with(s.prefix)) { continue }
+        if mapped(s.entries, key) is .Some(found) {
+            return if found is .Some(address) { .Ok(address.clone()) } else { .Err(blocked(specifier)) }
+        }
+    }
+    if mapped(m.imports, key) is .Some(found) {
+        return if found is .Some(address) { .Ok(address.clone()) } else { .Err(blocked(specifier)) }
+    }
+    if url is .Some(u) { return .Ok(u.clone()) }
+    .Err("Failed to resolve module specifier \"$specifier\". Relative references must start with either \"/\", \"./\", or \"../\".")
+}
+
+priv fn blocked(specifier: view str) -> str { "Failed to resolve module specifier \"$specifier\"" }
+
+priv fn key_of(f: std.json.Field) -> str fails { std.json.Bad } {
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_str("\"")
+    quoted.push_bytes(f.key_raw)
+    quoted.push_str("\"")
+    let at: u64 = 0
+    std.json.get_str(quoted.view_of(), mut at)?
+}
+
+/// Longer keys first, so that the most specific one is found first.
+priv fn read_entries(at: std.json.Cursor, base: nt.net.Url) -> Vec<MapEntry> fails { std.json.Bad } {
+    let out: Vec<MapEntry> = []
+    let c = at
+    while c.next_field()? is .Some(f) {
+        let name = key_of(f)?
+        let key = as_url(name, base) ?? name.clone()
+        let address: Option<str> = .None
+        if (try f.value.as_str()).ok() is .Some(text) { address = as_url(text, base) }
+        if name.ends_with("/") && !(address.clone() ?? "/").ends_with("/") { address = .None }
+        out.push(MapEntry { key, address })
+    }
+    out.sort_by({ a, b => b.key.len().cmp(a.key.len()) })
+    out
+}
+
+/// Adds an import map to those before it. Earlier maps win, as in Chromium.
+pub fn Modules.add_map(mut m: Modules, text: str, base: nt.net.Url) fails { std.json.Bad } {
+    let top = std.json.Cursor.new(text)
+    if top.get_field("imports")? is .Some(c) {
+        for e in move read_entries(c, base)? {
+            if m.imports.find_index({ x => x.key == e.key }).is_none() { m.imports.push(e) }
+        }
+        m.imports.sort_by({ a, b => b.key.len().cmp(a.key.len()) })
+    }
+    if top.get_field("scopes")? is .Some(found) {
+        let c = found
+        while c.next_field()? is .Some(f) {
+            let name = key_of(f)?
+            if as_url(if as_url(name, base).is_some() { name } else { "./$name" }, base) is .Some(prefix) {
+                m.scopes.push(MapScope { prefix: prefix.clone(), entries: read_entries(f.value, base)? })
+            }
+        }
+        m.scopes.sort_by({ a, b => b.prefix.len().cmp(a.prefix.len()) })
+    }
+}
+
+/// `<script type=importmap>`. A map that doesn't parse is an error of the page.
+pub fn add_import_map(h: Host, text: str) needs { Js } {
+    let base = h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+    let done = h.realm({ mut r => (try r.modules.add_map(text, base)).is_ok() })
+    if done != .Some(true) { report(h, plain_error("Uncaught SyntaxError: Failed to parse import map: invalid JSON", base.href())) }
+}
+
+priv fn plain_error(move message: str, move url: str) -> Exception needs { Js } {
+    Exception { value: Js.text(message), message, url, line: 1, column: 1, stack: "" }
+}
+
+// The graph
+
+priv fn add_module(h: Host, url: str, state: ModuleState, request: nt.net.RequestId, shared: bool) -> u32 {
+    let id = h.realm() { mut r =>
+        let id = r.modules.rows.len().to_u32()
+        r.modules.rows.push(Mod {
+            url: url.clone(), request, state, value: Value { raw: 0 }, problem: .None, needs_mods: [], linked: false
+        })
+        if shared { r.modules.by_url.insert(url.clone(), id) }
+        id
+    }
+    id ?? 0
+}
+
+/// The module at a URL, which starts to load if it is new.
+priv fn module_at(h: Host, url: str, node: nt.base.NodeRef) -> u32 {
+    let known = h.realm({ mut r => r.modules.by_url.get(url) ?? std.u32.MAX }) ?? std.u32.MAX
+    if known != std.u32.MAX { return known }
+    let request = h.page.with({ mut p => p.request(url, .Script, node) })
+    match request {
+        .Some(id) => add_module(h, url, .Loading, id, true)
+        .None => add_module(h, url, .Missing, nt.net.RequestId { raw: 0 }, true)
+    }
+}
+
+/// Compiles a module whose source is here, and starts to load what it imports.
+priv fn compile(h: Host, id: u32, source: view str, base: nt.net.Url, node: nt.base.NodeRef) needs { Js } {
+    let url = h.realm({ mut r => r.modules.rows[id.to_u64()].url.clone() }) ?? ""
+    match try Js.compile_module(main_world(h), source, url) {
+        .Ok(value) => {
+            let wanted: Vec<str> = []
+            Js.module_requests(value, mut wanted)
+            let found: Vec<u32> = []
+            for w in wanted {
+                let to = h.realm({ mut r => r.modules.resolve(w, base) }) ?? Result.Err("")
+                match to {
+                    .Ok(u) => found.push(module_at(h, u, node))
+                    .Err(why) => {
+                        Js.drop_value(value)
+                        return break_module(h, id, plain_error("Uncaught TypeError: $why", url.clone()))
+                    }
+                }
+            }
+            let _ = h.realm() { mut r =>
+                let at = id.to_u64()
+                r.modules.rows[at].value = value
+                r.modules.rows[at].needs_mods = found.clone()
+                r.modules.rows[at].state = .Ready
+            }
+        }
+        .Err(e) => break_module(h, id, move e)
+    }
+}
+
+priv fn break_module(h: Host, id: u32, move e: Exception) {
+    let slot = Option.Some(move e)
+    let _ = h.realm() { mut r =>
+        r.modules.rows[id.to_u64()].state = .Broken
+        r.modules.rows[id.to_u64()].problem = std.mem.replace(mut slot, .None)
+    }
+}
+
+/// A module and all it imports, each once, what is imported first.
+priv fn Modules.graph(m: Modules, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Map<u32, bool> = Map.new()
+    let open: Vec<(u32, u64)> = [(root, 0)]
+    seen.insert(root, true)
+    while open.len() > 0 {
+        let top = open.len() - 1
+        let (id, next) = open[top]
+        if next < m.rows[id.to_u64()].needs_mods.len() {
+            open[top].1 = next + 1
+            let child = m.rows[id.to_u64()].needs_mods[next]
+            if !seen.contains(child) {
+                seen.insert(child, true)
+                open.push((child, 0))
+            }
+        } else {
+            out.push(id)
+            open.truncate(top)
+        }
+    }
+    out
+}
+
+/// Whether nothing of a module's graph is still loading.
+pub fn Modules.is_complete(m: Modules, root: u32) -> bool {
+    for id in m.graph(root) { if m.rows[id.to_u64()].state == .Loading { return false } }
+    true
+}
+
+/// Starts a module script. The answer names its root module.
+pub fn start_module(h: Host, node: nt.base.NodeRef, source: Option<str>, url: str) -> u32 needs { Js } {
+    let .Some(text) = source else { return module_at(h, url, node) }
+    let id = add_module(h, url, .Loading, nt.net.RequestId { raw: 0 }, false)
+    let base = h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+    compile(h, id, text, base, node)
+    id
+}
+
+/// The answer to a request, if it was for a module.
+pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, text: Option<str>) needs { Js } {
+    let found = h.realm() { mut r =>
+        match r.modules.rows.find_index({ m => m.state == .Loading && m.request == request }) {
+            .Some(i) => {
+                if text.is_none() { r.modules.rows[i].state = .Missing }
+                Option.Some((i.to_u32(), r.modules.rows[i].url.clone()))
+            }
+            .None => Option.None
+        }
+    }
+    let .Some(.Some((id, url))) = move found else { return }
+    let .Some(source) = text else { return }
+    compile(h, id, source, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), node)
+}
+
+/// Links and runs a module whose graph is complete. False when a part of it could not be loaded.
+pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
+    let parts = h.realm() { mut r =>
+        let problem: Option<Exception> = .None
+        let missing = false
+        let broken = false
+        let links: Vec<(Value, Vec<Value>)> = []
+        let ids = r.modules.graph(root)
+        for id in ids {
+            let at = id.to_u64()
+            match r.modules.rows[at].state {
+                .Missing | .Loading => { missing = true }
+                .Broken => {
+                    if !broken { problem = std.mem.replace(mut r.modules.rows[at].problem, .None) }
+                    broken = true
+                }
+                .Ready => {}
+            }
+        }
+        if !missing && !broken {
+            for id in ids {
+                let at = id.to_u64()
+                if r.modules.rows[at].linked { continue }
+                r.modules.rows[at].linked = true
+                links.push((r.modules.rows[at].value, [r.modules.rows[d.to_u64()].value for d in r.modules.rows[at].needs_mods]))
+            }
+        }
+        (missing, broken, problem, links, r.modules.rows[root.to_u64()].value)
+    }
+    let .Some((missing, broken, problem, links, value)) = move parts else { return false }
+    if missing { return false }
+    if broken {
+        if problem is .Some(e) { report(h, move e) }
+        return true
+    }
+    for (module, to) in links { Js.link_module(module, to) }
+    let _ = h.realm({ mut r => r.depth += 1 })
+    match try Js.evaluate_module(main_world(h), value) {
+        .Ok(promise) => { let _ = h.realm({ mut r => r.modules.runs.push(promise) }) }
+        .Err(e) => report(h, move e)
+    }
+    leave(h)
+    true
+}
+
+/// Whether a rejected promise is that of a module script.
+pub fn is_module_run(h: Host, promise: Value) -> bool needs { Js } {
+    let runs = h.realm({ mut r => r.modules.runs.clone() }) ?? []
+    for v in runs {
+        if Js.same(v, promise) {
+            let _ = h.realm({ mut r => r.modules.runs.retain({ x => x != v }) })
+            Js.drop_value(v)
+            return true
+        }
+    }
+    false
+}
