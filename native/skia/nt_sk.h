@@ -28,6 +28,9 @@ typedef struct { uint32_t id, width, height, frames; } nt_sk_image_info;
  * an installed family by name, or `system-ui`, and adds the bold and the slant that Chromium draws
  * itself when the family lacks them. */
 NT_API uint32_t nt_sk_font_match(const uint8_t *family, size_t len, uint32_t weight, float stretch, uint32_t slant);
+/* Loads the first of these families that is installed, on a thread of its own. Their names are
+ * separated by a zero byte. A match waits for loads that are under way. */
+NT_API void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t weight, float stretch, uint32_t slant);
 /* The system's choice for a character that `base` lacks. */
 NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float size, int32_t emoji,
                                     const uint8_t *locale, size_t locale_len);

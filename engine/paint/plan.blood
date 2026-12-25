@@ -42,6 +42,9 @@ priv struct Layer {
     stacks: bool
     /// The innermost clip around everything in it. Descendants can escape the clip of the fragment.
     clip: u32
+    /// Row in `Plan.matrices` that applies to the box and all that is in it, or 0. `clip` lies
+    /// outside of it; clips below `clip` are inside.
+    matrix: u32
 }
 
 /// One element's `text-decoration`, and its place in the chain of those around it.
@@ -62,6 +65,12 @@ priv struct Plan {
     order: Vec<u32>
     /// For each layer, where its list starts in `order`. One longer than `layers`.
     lists: Vec<u32>
+    /// How the insides of transformed boxes map to what is around them. Row 0 changes nothing. One
+    /// that can't be inverted hides the box.
+    matrices: Vec<Matrix>
+    /// What each fragment and all it contains can draw on, inside its own transform. Only for a page
+    /// with groups, otherwise empty.
+    inks: Vec<RectF>
     /// The element that paints its background on the canvas instead of its box, or none.
     canvas: nt.base.NodeId
     /// The root element, or none.
@@ -72,15 +81,28 @@ priv fn style_paints_alone(styles: nt.style.Styles, id: nt.base.StyleId) -> bool
     let rare = styles.style(id).rare
     if rare == 0 { return false }
     let g = styles.rare_of(id)
-    // ComputedStyle::HasStackingGroupingProperty and the transform properties.
+    // ComputedStyle::HasStackingGroupingProperty.
     for p in [
-        nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE, nt.css.prop.FILTER
-        nt.css.prop.BACKDROP_FILTER, nt.css.prop.CLIP_PATH, nt.css.prop.MASK_IMAGE, nt.css.prop.PERSPECTIVE
+        nt.css.prop.FILTER, nt.css.prop.BACKDROP_FILTER, nt.css.prop.CLIP_PATH, nt.css.prop.MASK_IMAGE
         nt.css.prop.MIX_BLEND_MODE, nt.css.prop.ISOLATION
     ] {
         if g.get(p) is .Some(v) && !v.is_kw(nt.css.kw.NONE) && !v.is_kw(nt.css.kw.NORMAL) && !v.is_kw(nt.css.kw.AUTO) { return true }
     }
     false
+}
+
+/// Properties that only a box can have, not an inline.
+priv fn is_transformed(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    if styles.style(id).rare == 0 { return false }
+    for p in [nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE, nt.css.prop.PERSPECTIVE] {
+        if rare_value(styles, id, p) is .Some(_) { return true }
+    }
+    if styles.rare_of(id).get(nt.css.prop.TRANSFORM_STYLE) is .Some(v) && v.is_kw(nt.css.kw.PRESERVE_3D) { return true }
+    hides_back(styles, id)
+}
+
+priv fn hides_back(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    styles.rare_of(id).get(nt.css.prop.BACKFACE_VISIBILITY) is .Some(v) && v.is_kw(nt.css.kw.HIDDEN)
 }
 
 /// Whether a box is laid out like one but painted as a unit, as if it were a layer without z-index.
@@ -134,8 +156,8 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     let p = Plan {
         places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
-        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0 }]
-        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None }], order: [], lists: [], canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, matrix: 0 }]
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None }], order: [], lists: [], matrices: [Matrix.identity()], inks: [], canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     let root = nt.base.NodeId.none()
     if tree.fragments.len() > 1 { root = tree.fragments[tree.fragments[0].first_child.to_u64()].node }
@@ -163,7 +185,94 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     p.root = root
     p.canvas = canvas_source(doc, styles, root)
     p.sort_layers()
+    p.find_inks(styles, tree)
     p
+}
+
+/// The matrix of a transformed box, if it changes anything. Moves the box to whole px unless the
+/// transform only moves it: Blink's CanPropagateSubpixelAccumulation.
+priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, mut here: Place) -> Option<Matrix> {
+    let id = tree.fragments[i].style
+    let r = tree.fragments[i].rect
+    let w = r.w.to_f64().to_f32()
+    let h = r.h.to_f64().to_f32()
+    let own = own_matrix(styles, id, w, h)?
+    let m = own.m
+    let straight = m[1] == 0.0 && m[2] == 0.0 && m[4] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[12] == 0.0
+        && m[13] == 0.0 && m[14] == 0.0
+    if !straight || m[0] != 1.0 { here.x = nt.base.Lu.from_px(here.x.round()) }
+    if !straight || m[5] != 1.0 { here.y = nt.base.Lu.from_px(here.y.round()) }
+    let (ox, oy, oz) = position_in(styles, id, nt.css.prop.TRANSFORM_ORIGIN, w, h)
+    let whole = about(own, here.x.to_f64() + ox, here.y.to_f64() + oy, oz)
+    // The parent's perspective acts on this box's depth.
+    let parent = tree.fragments[i].parent.raw.to_u64()
+    let up = tree.fragments[parent].style
+    if rare_value(styles, up, nt.css.prop.PERSPECTIVE) is .Some(v) && length_in(v, 0.0) is .Some(depth) {
+        let size = tree.fragments[parent].rect
+        let (px, py, _) = position_in(styles, up, nt.css.prop.PERSPECTIVE_ORIGIN, size.w.to_f64().to_f32(), size.h.to_f64().to_f32())
+        whole = about(viewing(depth.to_f64()), p.places[parent].x.to_f64() + px, p.places[parent].y.to_f64() + py, 0.0).then(whole)
+    }
+    if hides_back(styles, id) && shows_back(whole) { return .Some(Matrix { m: [0.0; 9] }) }
+    let out = flat(whole)
+    if out == Matrix.identity() { .None } else { .Some(out) }
+}
+
+/// Fills [[Plan.inks]] if a group will need the bounds of what is in it.
+priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree) {
+    let any = false
+    for l in p.layers {
+        if is_group(styles, tree.fragments[l.fragment.to_u64()].style) { any = true }
+    }
+    if !any { return }
+    p.inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    for i in 0..p.places.len() { p.inks[i] = own_ink(styles, tree, p.places[i], i) }
+    // Children come after their parents.
+    for back in 1..p.places.len() {
+        let i = p.places.len() - back
+        p.join_ink(tree.fragments[i].parent.raw.to_u64(), i)
+    }
+    // A box taken out of the flow can hang elsewhere than the group that it is drawn in.
+    for back in 1..p.layers.len() {
+        let l = p.layers[p.layers.len() - back]
+        p.join_ink(p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64())
+    }
+}
+
+priv fn Plan.join_ink(mut p: Plan, to: u64, from: u64) {
+    let a = p.inks[to]
+    let b = p.matrices[p.layers[p.places[from].layer.to_u64()].matrix.to_u64()].bounds(p.inks[from])
+    if !b.is_empty() { p.inks[to] = if a.is_empty() { b } else { a.union(b) } }
+}
+
+/// Whether what is in a box is drawn aside and then put on the page as one picture.
+priv fn is_group(styles: nt.style.Styles, id: nt.base.StyleId) -> bool { styles.paint_of(id).opacity < 1.0 }
+
+/// What a fragment draws itself: its box with shadows and outline, or its text with room for glyphs
+/// that reach out of their line.
+priv fn own_ink(styles: nt.style.Styles, tree: nt.layout.Tree, at: Place, i: u64) -> RectF {
+    let r = tree.fragments[i].rect
+    let out = RectF { x: at.x.to_f64().to_f32(), y: at.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() }
+    let id = tree.fragments[i].style
+    if tree.fragments[i].kind == .Line { return out }
+    if tree.fragments[i].kind == .Text {
+        let room = 2.0 * styles.font_of(id).size
+        out = out.outset(EdgesF { top: room, right: room, bottom: room, left: room })
+        if text_shadow_of(styles, id) is .Some(v) { return with_shadows(styles, id, v, out) }
+        return out
+    }
+    let o = styles.paint_of(id).outline
+    let more = if o.width.raw > 0 { maxf(o.width.add(o.offset).to_f64().to_f32(), 0.0) } else { 0.0 }
+    let all = out.outset(EdgesF { top: more, right: more, bottom: more, left: more })
+    if box_shadow_of(styles, id) is .Some(v) { return all.union(with_shadows(styles, id, v, out)) }
+    all
+}
+
+priv fn with_shadows(styles: nt.style.Styles, id: nt.base.StyleId, all: nt.css.Value, box: RectF) -> RectF {
+    let out = box
+    for k in 0..entry_count(all) {
+        if shadow_in(styles, id, entry(all, k)) is .Some(s) && !s.inset { out = out.union(box.outset(s.reach())) }
+    }
+    out
 }
 
 /// Finds everything about fragment `i`, whose parent is done. Answers the stacking context for what
@@ -198,7 +307,8 @@ priv fn Plan.place(
     let within = context
     let positioned = box.position != .Static
     let has_z = look.z_index is .Some(_) && (positioned || is_flex_or_grid(styles.box_of(tree.fragments[parent].style).display))
-    let stacks = own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
+    let transforms = kind != .Inline && is_transformed(styles, id)
+    let stacks = transforms || own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
         || style_paints_alone(styles, id)
     if positioned || stacks {
         let row = p.layers.len().to_u32()
@@ -207,7 +317,12 @@ priv fn Plan.place(
             within = context_in_document(doc, tree, p, if own { doc.parent_or_host(node) } else { node }, context)
         }
         let z = if has_z { look.z_index ?? 0 } else { 0 }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip })
+        let matrix: u32 = 0
+        if transforms && p.matrix_of(styles, tree, i, mut here) is .Some(m) {
+            matrix = p.matrices.len().to_u32()
+            p.matrices.push(m)
+        }
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, matrix })
         p.widen_clips(within, here.clip)
         here.layer = row
         if stacks { within = row }
@@ -309,20 +424,43 @@ priv fn note_gaps(styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.No
 
 priv fn note_group(g: nt.style.RareGroup, node: nt.base.NodeId, mut ledger: nt.base.Ledger) {
     for v in g.values {
+        if has_wide_color(v.value, 0) { ledger.note(.Paint, .Visual, "paint.wide-color", node) }
+        if v.prop.raw == nt.css.prop.TRANSFORM_STYLE && v.value.is_kw(nt.css.kw.PRESERVE_3D) { ledger.note(.Paint, .Visual, "paint.preserve-3d", node) }
         if !is_gap(v.prop.raw) || v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL) || v.value.is_kw(nt.css.kw.AUTO) { continue }
         ledger.note(.Paint, .Visual, "paint.property.${v.prop.name()}", node)
+    }
+}
+
+/// Whether [[color_in]] can't read a color somewhere in the value.
+priv fn has_wide_color(v: nt.css.Value, depth: u32) -> bool {
+    if depth > MAX_MATH { return false }
+    match v {
+        .WideColor(c) => c.space != .Srgb
+        .List { items, .. } => {
+            for x in items {
+                if has_wide_color(x, depth + 1) { return true }
+            }
+            false
+        }
+        .Func { args, .. } => {
+            for x in args {
+                if has_wide_color(x, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
     }
 }
 
 priv fn is_gap(property: u16) -> bool {
     for p in [
         nt.css.prop.BACKDROP_FILTER, nt.css.prop.BACKGROUND_CLIP, nt.css.prop.BACKGROUND_IMAGE
-        nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.BOX_SHADOW, nt.css.prop.CLIP, nt.css.prop.CLIP_PATH
+        nt.css.prop.BORDER_IMAGE_SOURCE, nt.css.prop.CLIP, nt.css.prop.CLIP_PATH
         nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
         nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE, nt.css.prop.FILTER, nt.css.prop.LIST_STYLE_IMAGE, nt.css.prop.MASK_IMAGE
-        nt.css.prop.MIX_BLEND_MODE, nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.PERSPECTIVE, nt.css.prop.ROTATE
-        nt.css.prop.SCALE, nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_SHADOW, nt.css.prop.TEXT_UNDERLINE_POSITION
-        nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.WEBKIT_TEXT_FILL_COLOR, nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
+        nt.css.prop.MIX_BLEND_MODE, nt.css.prop.OVERFLOW_CLIP_MARGIN, nt.css.prop.OFFSET_PATH
+        nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_UNDERLINE_POSITION
+        nt.css.prop.WEBKIT_TEXT_FILL_COLOR, nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
     ] {
         if p == property { return true }
     }
