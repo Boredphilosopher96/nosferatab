@@ -79,3 +79,14 @@ test('layout-dependent values are ignored only on elements with wrong geometry',
   assert.equal(compareStyles(ref, act, { diffs: [{ path: 'html' }] }).status, 'pass');
   assert.equal(compareStyles(ref, styles({ ...full, width: '10.01px' })).status, 'pass');
 });
+
+test('only the last digits of a wide color may differ', () => {
+  const style = Object.fromEntries(REQUIRED_STYLES.map((n) => [n, 'x']));
+  const doc = (color) => ({ format: 1, defaults: { ...style, color }, elements: [{ path: 'html', style: {} }] });
+  const same = (a, b) => compareStyles(doc(a), doc(b)).status;
+  assert.equal(same('oklab(0.7 -0.00448011 0.1)', 'oklab(0.7 -0.00448024 0.1)'), 'pass');
+  assert.equal(same('oklab(0.7 -0.00448011 0.1)', 'oklab(0.7 -0.00449 0.1)'), 'fail');
+  assert.equal(same('oklab(0.7 0.01 0.1) 0px 1px', 'oklab(0.7 0.011 0.1) 0px 1px'), 'fail');
+  assert.equal(same('oklab(0.7 0.01 0.1) 0px 1px', 'oklab(0.7 0.01 0.1) 0px 1.01px'), 'pass');
+  assert.equal(same('rgb(1, 2, 3)', 'rgb(1, 2, 4)'), 'fail');
+});

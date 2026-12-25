@@ -45,7 +45,8 @@ Each case has three checks. Look at them in this order, because each one can cau
    with wrong geometry.
 
 The defaults allow no differing pixel and a geometry error of 1/64 px, which is one unit of Chromium's layout precision.
-The `--tolerance-*` options loosen that.
+The `--tolerance-*` options loosen that. Numbers
+inside `oklab()`, `lch()` and similar colors may differ by 0.000002, because their last digits depend on the processor.
 
 The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the harness couldn't run. With
 `--expectations FILE`, only a regression gives exit code 1: a check that the file lists for a case and that no longer
