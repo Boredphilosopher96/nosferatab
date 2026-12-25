@@ -32,6 +32,10 @@ typedef struct {
 NT_API int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len,
                            const nt_hb_feature *features, size_t nfeatures, nt_hb_glyph *out, size_t cap);
 
+/* Whether the font has this substitution for the script, both as tags, as in Blink's
+ * OpenTypeCapsSupport. */
+NT_API int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature);
+
 enum nt_icu_break { NT_ICU_GRAPHEME, NT_ICU_WORD, NT_ICU_LINE };
 /* Boundaries, without 0 and with the end. The top bit marks a word that has letters or numbers
  * (WORD) or a forced break (LINE). */
