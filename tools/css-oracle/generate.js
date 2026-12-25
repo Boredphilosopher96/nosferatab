@@ -2,7 +2,7 @@
 // Run from the repository root with Playwright's Chromium: node tools/css-oracle/generate.js
 const { chromium } = require('playwright');
 const fs = require('fs');
-const { selectors, rules, media, trees, matching } = require('./cases.js');
+const { selectors, rules, media, trees, matching, cascades } = require('./cases.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\0/g, '\\0').replace(/\$/g, '$$$$') + '"';
 const table = (name, rows) => `priv const ${name}: [str; ${rows.length}] = [\n${rows.map(r => '    ' + q(r)).join('\n')}\n]\n`;
 (async () => {
@@ -20,11 +20,11 @@ const table = (name, rows) => `priv const ${name}: [str; ${rows.length}] = [\n${
     document.head.append(style);
     const dump = r => {
       let out = r.constructor.name.replace(/^CSS/, '').replace(/Rule$/, '');
-      if (out === 'NestedDeclarations' || out === 'FunctionDeclarations') out = 'NestedDecls';
+      if (out === 'NestedDeclarations' ) out = 'NestedDecls';
       if (out === 'Margin') out = 'PageMargin';
-      const names = r.style ? [...r.style].map(n => n + (r.style.getPropertyPriority(n) ? '!' : '')) : [];
+      const names = r.style && out !== 'FontFace' ? [...r.style].map(n => n + (r.style.getPropertyPriority(n) ? '!' : '')) : [];
       if (names.length) out += '[' + names.join() + ']';
-      const inner = r.cssRules ? [...r.cssRules].map(dump) : [];
+      const inner = r.cssRules && out !== 'Function' ? [...r.cssRules].map(dump) : [];
       return inner.length ? out + '{' + inner.join(' ') + '}' : out;
     };
     const out = [...style.sheet.cssRules].map(dump).join(' ');
@@ -54,6 +54,19 @@ const table = (name, rows) => `priv const ${name}: [str; ${rows.length}] = [\n${
     const hits = await page.evaluate(list => list.map(s => {
       try { return [...document.querySelectorAll(s)].map(n => n.__i).join() } catch (e) { return 'invalid' }
     }), matching);
+    if (i === 0) {
+      // The winner of `--w`, for every element. Only specificity, scope and order decide.
+      const wins = await page.evaluate(list => {
+        CSS.registerProperty({ name: '--w', syntax: '*', inherits: false, initialValue: '0' });
+        return list.map(text => {
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(text);
+          document.adoptedStyleSheets = [sheet];
+          return [...document.querySelectorAll('*')].map(n => getComputedStyle(n).getPropertyValue('--w')).join('');
+        });
+      }, cascades);
+      cascades.forEach((s, j) => found.push(['!' + s, wins[j]]));
+    }
     matching.forEach((s, j) => found.push(['?' + s, hits[j]]));
   }
   const version = browser.version();

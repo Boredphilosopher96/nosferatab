@@ -53,13 +53,15 @@ pub struct SelectorBuilder {
     priv simples: Vec<Simple>
     priv marks: Vec<Mark>
     priv lists: Vec<Complex>
+    /// How many `&` and `:scope` have been read.
     priv parents: u64
+    priv scopes: u64
 }
 
 pub fn SelectorBuilder.new(quirks: bool, internal: bool) -> SelectorBuilder {
     SelectorBuilder {
         set: SelectorSet.new(), quirks, internal, prefixes: [], default_ns: NS_ANY
-        simples: [], marks: [], lists: [], parents: 0
+        simples: [], marks: [], lists: [], parents: 0, scopes: 0
     }
 }
 
@@ -226,6 +228,7 @@ priv fn combinator(mut c: Cursor) -> Combinator {
 priv fn parse_complex(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode) -> bool {
     let first = b.marks.len()
     let parents = b.parents
+    let scopes = b.scopes
     let lead: Combinator = .None
     if m.relative || m.implicit {
         lead = combinator(mut c)
@@ -261,7 +264,8 @@ priv fn parse_complex(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: C
     let prefix: Option<Simple> = if m.relative { .Some(simple(.Anchor)) } else if !m.implicit { .None } else {
         match m.nest {
             .Rule(l) if lead != .None || b.parents == parents => .Some(Simple { a: l.from, b: l.to, ..simple(.Parent) })
-            .Scope if lead != .None => .Some(simple(.Parent))
+            // Chromium reads `p` in `@scope` as `:where(:scope) p`, so it never styles the root.
+            .Scope if lead != .None || b.parents == parents && b.scopes == scopes => .Some(simple(.Parent))
             _ => .None
         }
     }
@@ -292,13 +296,13 @@ priv fn simple(kind: SimpleKind) -> Simple {
     Simple { name: nt.base.Atom.none(), a: 0, b: 0, kind, comb: .None, flags: 0, pseudo: .None }
 }
 
-/// The pseudo-element a compound ends with.
+/// The pseudo-element a compound ends with. `rules` is the one whose limits apply to what follows.
 @derive(Copy)
-priv struct End { element: Pseudo, arg: nt.base.Atom }
+priv struct End { element: Pseudo, rules: Pseudo, arg: nt.base.Atom }
 
 priv fn parse_compound(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode) -> Option<End> {
     let start = b.simples.len()
-    let end = End { element: m.after, arg: nt.base.Atom.none() }
+    let end = End { element: m.after, rules: m.after, arg: nt.base.Atom.none() }
     let typed = false
     if m.after == .None {
         match type_selector(mut b, mut names, mut c) {
@@ -392,7 +396,7 @@ priv fn attribute(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Curso
     }
     if c.is_delim('|') { c.step() }
     if c.k.kind != .Ident { return false }
-    let s = Simple { name: c.lower_atom(mut names), a: c.atom(mut names).raw, ..simple(.Attr) }
+    let s = Simple { name: c.lower_atom(mut names), ..simple(.Attr) }
     c.step()
     c.skip_space()
     let op = match c.k.kind {
@@ -471,15 +475,18 @@ priv fn pseudo(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, 
     let name = names.intern(text)
     c.step()
     if !element {
-        if end.element != .None && !class_after(end.element, p) { return false }
-        return pseudo_class(mut b, mut names, mut c, m, end.element, p, name, function)
+        if end.element != .None && !class_after(end.rules, p) { return false }
+        return pseudo_class(mut b, mut names, mut c, m, end.rules, p, name, function)
     }
-    if m.no_element || !element_after(end.element, p) { return false }
+    // The old names of two pseudo-elements still follow the rules for `-webkit-` names.
+    let rules: Pseudo = if text.starts_with("-webkit-") && !text.starts_with("-webkit-scrollbar") && !(p == .WebkitResizer) { .Vendor } else { p }
+    if m.no_element || !element_after(end.rules, rules, function) { return false }
     let s = Simple { pseudo: p, ..simple(.PseudoElement) }
     let arg = if p == .Vendor { name } else { nt.base.Atom.none() }
     if function { if !element_argument(mut b, mut names, mut c, m, p, mut s, mut arg) { return false } }
     b.simples.push(s)
-    end = End { element: p, arg }
+    // `::cue(b)` allows no more than `::target-text` does.
+    end = End { element: p, rules: if p == .Cue && function { .TargetText } else { rules }, arg }
     true
 }
 
@@ -540,6 +547,7 @@ priv fn is_direction(c: Cursor) -> bool {
 priv fn pseudo_class(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode, after: Pseudo, p: Pseudo, name: nt.base.Atom, function: bool) -> bool {
     let s = Simple { pseudo: p, ..simple(.PseudoClass) }
     if p == .Internal { s.name = name }
+    if p == .Scope { b.scopes += 1 }
     if !function {
         b.simples.push(s)
         return true
@@ -601,7 +609,8 @@ priv fn pseudo_class(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cu
 /// Whether Chromium lets pseudo-class `p` follow pseudo-element `e`. Found by trying every pair.
 priv fn class_after(e: Pseudo, p: Pseudo) -> bool {
     if e == .Column { return false }
-    if p is .Is | .Where | .Not | .WebkitAny { return true }
+    if p is .Is | .Where | .Not { return true }
+    if p == .WebkitAny { return false }
     let action = p is .Hover | .Active | .Focus | .FocusVisible | .FocusWithin
     match e {
         .Cue | .FileSelectorButton | .Vendor => action
@@ -626,12 +635,12 @@ priv fn is_scrollbar_class(p: Pseudo) -> bool {
 }
 
 /// Whether pseudo-element `p` may follow pseudo-element `e`.
-priv fn element_after(e: Pseudo, p: Pseudo) -> bool {
+priv fn element_after(e: Pseudo, p: Pseudo, function: bool) -> bool {
     match e {
         .None => true
         .Before | .After => p == .Marker
         .Column => p == .ScrollMarker
-        .DetailsContent | .PermissionIcon | .Part | .Picker => !(p is .Part | .Slotted | .Cue)
+        .DetailsContent | .PermissionIcon | .Part | .Picker => !(p is .Part | .Slotted) && !(p == .Cue && function)
         .Slotted => {
             p is .After | .Backdrop | .Before | .Checkmark | .DetailsContent | .FileSelectorButton | .InterestButton | .Marker | .PermissionIcon | .PickerIcon | .Placeholder | .ScrollMarker | .ScrollMarkerGroup | .ViewTransition | .Picker | .ScrollButton || is_transition(p)
         }
