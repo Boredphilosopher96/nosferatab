@@ -618,7 +618,7 @@ uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
   return 0;
 #endif
 }
-uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, uint32_t flags) {
+uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n) {
   auto f = fonts().get(font);
   if (!f) return 0;
   using Axis = SkFontParameters::Variation::Axis;
@@ -656,6 +656,13 @@ uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope
       slanted = slanted && !(slnt->min < 0);
     }
     at.push_back({slnt->tag, angle});
+  }
+  if (const Axis *a = find(SkSetFourByteTag('o', 'p', 's', 'z'))) at.push_back({a->tag, flags & NT_SK_OPTICAL ? optical : a->def});
+  // `font-variation-settings` wins. Skia ignores axes that the font doesn't have, but the key should too.
+  for (size_t i = 0; i < n; i++) {
+    if (!find(settings[i].tag)) continue;
+    auto same = std::find_if(at.begin(), at.end(), [&](const auto &c) { return c.axis == settings[i].tag; });
+    if (same == at.end()) at.push_back({settings[i].tag, settings[i].value}); else same->value = settings[i].value;
   }
   // Equal positions must give equal numbers, and every clone is a new typeface to Skia.
   std::string key(reinterpret_cast<const char *>(&font), sizeof font);
