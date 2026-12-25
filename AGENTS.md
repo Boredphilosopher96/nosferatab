@@ -49,10 +49,11 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 ## CI and merging
 
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It merges the
-  newest `main` into your branch, tests the result, waits for CI, takes a turn so that only one thread
-  merges at a time, and waits until `main` is green again. It takes 5 to 10 minutes, so run it in the
-  background. Two pull requests that each pass alone can break `main` together, which is what it
-  prevents.
+  newest `main` into your branch, tests the result and waits for CI. If `main` moved meanwhile, it
+  checks the new combination before it merges. Then it waits until `main` is green. It takes about 4
+  minutes, so run it in the background. Two pull requests that each pass alone can break `main`
+  together, which is what it prevents.
+- **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
   waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't
   run on a broken `main`.
