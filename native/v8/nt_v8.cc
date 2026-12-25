@@ -674,7 +674,7 @@ Local<Value> dom_error(nt_v8_rt *rt, World *w, const char *name, const std::stri
   if (!dom_exception(w).ToLocal(&make_one) || !make_one->NewInstance(w->context.Get(iso), 2, args).ToLocal(&e)) return {};
   return e;
 }
-// Wrappers have internal fields, so V8 asks the delegate to write them, which refuses by default.
+// Wrappers have internal fields, so V8 asks the delegate to write them.
 struct CloneErrors final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
@@ -682,6 +682,12 @@ struct CloneErrors final : v8::ValueSerializer::Delegate {
   void ThrowDataCloneError(Local<v8::String> message) override {
     Local<Value> e = dom_error(rt, w, "DataCloneError", utf8(rt->iso, message));
     if (!e.IsEmpty()) rt->iso->ThrowException(e);
+  }
+  v8::Maybe<bool> WriteHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
+    std::string what = utf8(iso, o->GetConstructorName()) + " object could not be cloned.";
+    Local<Value> e = dom_error(rt, w, "DataCloneError", what);
+    if (!e.IsEmpty()) iso->ThrowException(e);
+    return v8::Nothing<bool>();
   }
 };
 // The memory of a buffer or a view of one. Bytes of a detached buffer are none.
