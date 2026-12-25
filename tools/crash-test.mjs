@@ -1,0 +1,64 @@
+// Checks that a failed check in the engine ends one page and nothing else:
+//
+//   node tools/crash-test.mjs out/nosferatab [TIMES]
+//
+// The program must come from tools/build.sh. chrome://crash trips a check on purpose, as it does in
+// Chromium.
+import { spawn } from 'node:child_process'
+import assert from 'node:assert/strict'
+
+const [program, times = '20'] = process.argv.slice(2)
+const server = spawn(program, ['serve', '--port', '0'], { stdio: ['ignore', 'inherit', 'pipe'] })
+const ended = new Promise((done) => server.on('exit', (code, signal) => done(signal ?? code)))
+const limit = setTimeout(() => { server.kill(); throw new Error('no end after 60 s') }, 60_000)
+let log = ''
+let isEnding = false
+ended.then((code) => { if (!isEnding) { console.error(`${log}\nended with ${code}`); process.exit(1) } })
+const address = await new Promise((done) => {
+  server.stderr.on('data', (d) => {
+    log += d
+    const m = /listening on (ws:\S+)/.exec(log)
+    if (m) done(m[1])
+  })
+})
+
+const socket = new WebSocket(address)
+await new Promise((done, fail) => { socket.onopen = done; socket.onerror = fail })
+let last = 0
+const waiting = new Map()
+const events = []
+socket.onmessage = ({ data }) => {
+  const m = JSON.parse(data)
+  if (m.id) waiting.get(m.id)(m)
+  else events.push(m)
+}
+const ask = (method, params = {}, sessionId) => new Promise((done) => {
+  waiting.set(++last, done)
+  socket.send(JSON.stringify({ id: last, method, params, sessionId }))
+})
+const newContext = async () => (await ask('Target.createBrowserContext')).result.browserContextId
+const newPage = async (browserContextId) => {
+  const { targetId } = (await ask('Target.createTarget', { url: 'about:blank', browserContextId })).result
+  return (await ask('Target.attachToTarget', { targetId, flatten: true })).result.sessionId
+}
+const evaluate = (page, expression) => ask('Runtime.evaluate', { expression, returnByValue: true }, page)
+
+const neighbor = await newPage(await newContext())
+await evaluate(neighbor, 'globalThis.kept = 41')
+for (let i = 0; i < Number(times); i++) {
+  const context = await newContext()
+  const page = await newPage(context)
+  assert.equal((await ask('Page.navigate', { url: 'chrome://crash' }, page)).error?.message, 'Target crashed')
+  assert.equal((await evaluate(page, '1')).error?.message, 'Target crashed')
+  assert(events.some((e) => e.method === 'Inspector.targetCrashed' && e.sessionId === page))
+  assert.equal((await evaluate(await newPage(context), '6 * 7')).result.result.value, 42)
+  await ask('Target.disposeBrowserContext', { browserContextId: context })
+}
+assert.equal((await evaluate(neighbor, 'kept + 1')).result.result.value, 42)
+isEnding = true
+ask('Browser.close')
+assert.equal(await ended, 0)
+clearTimeout(limit)
+assert.match(log, /crashed: trap: assertion_failed/)
+console.log(`${times} pages crashed, and their neighbor went on`)
+process.exit(0)

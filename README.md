@@ -18,7 +18,7 @@ tools/install-blood.sh                 # Blood 0.0.23 into ~/.local/blood, check
 export PATH="$HOME/.local/blood:$PATH"
 blood pkg fetch                        # dependencies pinned in package.lock
 blood check && blood test
-blood build nosferatab.main -o out/nosferatab && out/nosferatab --version
+tools/build.sh && out/nosferatab --version   # what is shipped: a crash ends one page, not the process
 ```
 
 MIT licensed.

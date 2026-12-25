@@ -66,3 +66,10 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
 - **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.
 - **`r#"..."#` strings don't interpolate** `${x}`.
+- **`std.sys.Fs.write` waits until the disk has the data,** 4 to 5 ms a file on macOS, twice. Use
+  `write_atomic`, which doesn't, unless a file must survive a power cut.
+- **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
+  call returns zero. What it had open stays behind: `defer` does not run.
+- **`--emit staticlib` refuses packages that name libraries to link.** `tools/build.sh` builds a copy
+  without the names and links them itself.
+- **An exported function has no `needs`,** so it provides its services itself.
