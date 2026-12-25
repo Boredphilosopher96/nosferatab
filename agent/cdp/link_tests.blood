@@ -1,0 +1,142 @@
+namespace nt.cdp
+
+const HELLO: str = "GET /devtools/browser/x HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+/// A client's frame. `first` has the final bit and the kind.
+fn masked(first: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    if body.len() < 126 { out.push_byte(0x80 | body.len().to_u8()) }
+    else if body.len() < 65_536 {
+        out.push_byte(0xfe)
+        out.push_u16_be(body.len().to_u16())
+    } else {
+        out.push_byte(0xff)
+        out.push_u64_be(body.len())
+    }
+    let mask = [0x12u8, 0x34, 0x56, 0x78]
+    out.push_bytes(mask)
+    for i in 0..body.len() { out.push_byte(body[i] ^ mask[i & 3]) }
+    out.into_vec()
+}
+
+fn sent(mut l: Link) -> str {
+    let all = std.mem.take(mut l.output)
+    std.text.from_utf8_lossy(all)
+}
+
+fn opened() -> Link {
+    let l = Link.socket()
+    let m = std.bytes.Bytes.new()
+    l.push(std.bytes.of_str(HELLO))
+    assert l.next(mut m) == .Upgrade { path: "/devtools/browser/x" }
+    l.accept()
+    // The key and its answer are the example of RFC 6455.
+    assert sent(mut l).contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    l
+}
+
+fn text_of(m: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(m) }
+
+test "messages of every length arrive, however the bytes are cut" {
+    for size in [0u64, 1, 7, 8, 9, 125, 126, 1000, 65_535, 65_536, 70_001] {
+        let body = Vec.filled<u8>(size, 0)
+        for i in 0..size { body[i] = 'a' + (i % 26).to_u8() }
+        let frame = masked(0x81, body)
+        for cut in [1u64, 5, 13, 4096, 100_000] {
+            if cut == 1 && size > 1000 { continue }
+            let l = opened()
+            let m = std.bytes.Bytes.new()
+            let got: u64 = 0
+            // Two in a row, so that the second starts where the first ended.
+            let both = frame.clone()
+            both.append_copy(frame)
+            let at: u64 = 0
+            while at < both.len() {
+                let end = std.num.min(at + cut, both.len())
+                l.push(both.view_of()[at..end])
+                at = end
+                while l.next(mut m) == .Message {
+                    assert m.view_of().to_vec() == body
+                    got += 1
+                }
+            }
+            assert got == 2
+        }
+    }
+}
+
+test "fragments join, with a ping in between" {
+    let l = opened()
+    let m = std.bytes.Bytes.new()
+    l.push(masked(0x01, std.bytes.of_str("one ")))
+    l.push(masked(0x89, std.bytes.of_str("hi")))
+    l.push(masked(0x00, std.bytes.of_str("two ")))
+    assert l.next(mut m) == .More
+    assert l.output.view_of().to_vec() == [0x8au8, 2, 'h', 'i']
+    l.push(masked(0x80, std.bytes.of_str("three")))
+    assert l.next(mut m) == .Message
+    assert text_of(m) == "one two three"
+    assert l.next(mut m) == .More
+}
+
+test "broken frames close the connection" {
+    let bad: Vec<Vec<u8>> = [
+        // Not masked, a reserved bit, an unknown kind, a continuation of nothing, a long ping.
+        [0x81, 1, 'x'], masked(0xc1, []), masked(0x83, []), masked(0x80, []), masked(0x89, Vec.filled<u8>(126, 0))
+        // More than the limit.
+        [0x81, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]
+    ]
+    for b in bad {
+        let l = opened()
+        let m = std.bytes.Bytes.new()
+        l.push(b)
+        assert l.next(mut m) == .Closed
+        assert l.output.view_of()[0] == 0x88 && l.is_closed()
+    }
+}
+
+test "replies carry the three frame lengths" {
+    for (size, head) in [(5u64, 2u64), (126, 4), (65_535, 4), (65_536, 10)] {
+        let l = opened()
+        l.send(Vec.filled<u8>(size, 'x'))
+        assert l.output.len() == head + size && l.output.view_of()[0] == 0x81
+    }
+}
+
+fn first_line(request: str) -> str {
+    let l = Link.socket()
+    let m = std.bytes.Bytes.new()
+    l.push(std.bytes.of_str(request))
+    match l.next(mut m) {
+        .Get { path } => "get $path"
+        .Upgrade { path } => "upgrade $path"
+        .More => "more"
+        _ => sent(mut l).split("\r\n")[0].clone()
+    }
+}
+
+test "only this machine's own programs may connect" {
+    assert first_line("GET /json/version HTTP/1.1\r\nHost: localhost:9222\r\n\r\n") == "get /json/version"
+    assert first_line("GET / HTTP/1.1\r\nHost: [::1]:9222\r\n\r\n") == "get /"
+    assert first_line("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n") == "more"
+    assert first_line("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n") == "HTTP/1.1 403 Forbidden"
+    assert first_line("GET / HTTP/1.1\r\nHost: 1.2.3.evil\r\n\r\n") == "HTTP/1.1 403 Forbidden"
+    assert first_line("GET / HTTP/1.1\r\nHost: localhost.evil.example\r\n\r\n") == "HTTP/1.1 403 Forbidden"
+    assert first_line(HELLO.replace("Connection", "Origin: http://evil.example\r\nConnection")) == "HTTP/1.1 403 Forbidden"
+    assert first_line("POST / HTTP/1.1\r\n\r\n") == "HTTP/1.1 405 Method Not Allowed"
+    assert first_line("nonsense\r\n\r\n") == "HTTP/1.1 400 Bad Request"
+}
+
+test "a pipe separates messages with a zero byte" {
+    let l = Link.pipe()
+    let m = std.bytes.Bytes.new()
+    l.push(std.bytes.of_str("{\"id\":1}"))
+    assert l.next(mut m) == .More
+    l.push([0, '{'])
+    assert l.next(mut m) == .Message && text_of(m) == "{\"id\":1}"
+    l.push(['}', 0])
+    assert l.next(mut m) == .Message && text_of(m) == "{}"
+    l.send(std.bytes.of_str("ok"))
+    assert l.output.view_of().to_vec() == ['o', 'k', 0u8]
+}

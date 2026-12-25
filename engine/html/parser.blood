@@ -6,8 +6,13 @@ namespace nt.html
 pub enum Step {
     /// Everything given so far is parsed.
     NeedInput
-    /// Parsing stopped after this `</script>`. Run it if it is parser blocking, then call again.
-    Script { node: nt.base.NodeId }
+    /// Parsing stopped after this `</script>`. Run it, or don't, then call [[Parser.end_script]] once and
+    /// step again. Until then only [[Parser.insert]] adds input to parse.
+    Script {
+        node: nt.base.NodeId
+        /// The line of the source on which the script's text starts, from 1.
+        line: u32
+    }
     Done
 }
 
@@ -16,4 +21,186 @@ pub struct Sink {
     pub doc: nt.dom.Doc
     pub names: nt.base.Atoms
     pub ledger: nt.base.Ledger
+}
+
+pub struct Options {
+    /// The charset from the `Content-Type` header, or empty.
+    pub charset: str
+    /// Whether scripts run. Without them, `noscript` content is parsed as markup.
+    pub scripting: bool
+    /// For `file:` pages, where Chromium recognizes UTF-8 that nothing declares.
+    pub is_local: bool
+}
+
+pub struct Parser {
+    priv decoder: Decoder
+    /// Bytes that no step has decoded yet.
+    priv bytes: Vec<u8>
+    priv closed: bool
+    priv tokens: Tokenizer
+    priv builder: Builder
+    /// One entry for each script that is running: the input after it, once the script has inserted
+    /// something that goes first.
+    priv after: Vec<Option<str>>
+    /// Nodes marked for the caller while no step runs.
+    priv marked: Vec<nt.base.NodeId>
+    priv is_done: bool
+}
+
+/// A parser for the document of the sink that the steps will get.
+pub fn Parser.new(move options: Options) -> Parser {
+    let scripting = options.scripting
+    Parser {
+        decoder: new_decoder(move options.charset, options.is_local), bytes: [], closed: false, tokens: new_tokenizer()
+        builder: new_builder(nt.base.NodeId.none(), scripting), after: [], marked: [], is_done: false
+    }
+}
+
+/// Adds input from the network.
+pub fn Parser.push(mut p: Parser, bytes: [u8]) { p.bytes.push_bytes(bytes) }
+
+/// Says that [[Parser.push]] won't be called again.
+pub fn Parser.close(mut p: Parser) { p.closed = true }
+
+/// `document.write`: adds text right after the script that runs, before the rest of the input.
+/// Outside of a script it goes after all input so far.
+pub fn Parser.insert(mut p: Parser, text: view str) {
+    let level = p.after.len()
+    if level > 0 {
+        if p.after[level - 1].is_none() {
+            p.after[level - 1] = .Some(p.tokens.buf[p.tokens.at..].clone())
+            // The rest is still to come, so the end of this text is not the end of the document.
+            p.tokens.closed = false
+            let _ = count_lines(mut p.tokens)
+            p.tokens.at = p.tokens.buf.len()
+        }
+    }
+    let lines = ""
+    let cr = false
+    push_lines(mut cr, text, mut lines)
+    feed(mut p.tokens, lines)
+}
+
+/// Goes on behind the script that the last [[Step.Script]] named.
+pub fn Parser.end_script(mut p: Parser) {
+    if (try p.after.pop()).ok() is .Some(level) {
+        if level is .Some(rest) {
+            // What scripts insert has no lines of its own in the source.
+            p.tokens.counted = p.tokens.at
+            feed(mut p.tokens, rest)
+        }
+    }
+}
+
+/// Parses until there is something to do for the caller.
+pub fn Parser.step(mut p: Parser, mut sink: Sink) -> Step fails { nt.dom.Error } {
+    if p.is_done { return .Done }
+    for n in move std.mem.take(mut p.marked) { sink.doc.set_flag(n, nt.dom.HELD | nt.dom.PARSING, false) }
+    if p.builder.root.is_none() { p.builder.root = nt.dom.ROOT }
+    read_input(mut p, mut sink)
+    let step = run(mut p.tokens, mut p.builder, mut sink)?
+    if step is .Script { p.after.push(.None) }
+    if step == .Done { p.is_done = true } else { mark(mut p, mut sink) }
+    step
+}
+
+priv fn read_input(mut p: Parser, mut sink: Sink) {
+    let is_split = false
+    for level in p.after {
+        if level.is_some() { is_split = true }
+    }
+    if (p.bytes.len() == 0 && !p.closed) || p.tokens.closed || is_split { return }
+    let bytes = std.mem.take(mut p.bytes)
+    drop_read(mut p.tokens)
+    decode(mut p.decoder, bytes, p.closed, mut sink.names, mut sink.ledger, mut p.tokens.buf)
+    p.tokens.closed = p.closed
+}
+
+/// Protects what the parser refers to while the caller may change the document.
+priv fn mark(mut p: Parser, mut sink: Sink) {
+    for o in p.builder.open {
+        sink.doc.set_flag(o.node, nt.dom.HELD | nt.dom.PARSING, true)
+        p.marked.push(o.node)
+    }
+    for a in mut p.builder.active {
+        if !a.node.is_none() {
+            if a.saved.is_none() { a.saved = .Some(sink.doc.attrs(a.node).to_vec()) }
+            sink.doc.set_flag(a.node, nt.dom.HELD, true)
+            p.marked.push(a.node)
+        }
+    }
+    for n in [p.builder.head, p.builder.body, p.builder.form] {
+        if !n.is_none() {
+            sink.doc.set_flag(n, nt.dom.HELD, true)
+            p.marked.push(n)
+        }
+    }
+}
+
+priv fn run(mut t: Tokenizer, mut b: Builder, mut s: Sink) -> Step fails { nt.dom.Error } {
+    loop {
+        t.allow_cdata = b.open.len() > 0 && adjusted_top(b).ns != .Html
+        match next_token(mut t, mut s.names) {
+            .More => { return .NeedInput }
+            .Eof => {
+                on_eof(mut b, mut s)?
+                return .Done
+            }
+            .Text => { on_text(mut b, mut s, token_text(t))? }
+            .Nul => { on_nul(mut b, mut s)? }
+            .Start => { on_start(mut b, mut s, mut t.tag)? }
+            .End => { on_end(mut b, mut s, t.tag.name)? }
+            .Comment => { on_comment(mut b, mut s, token_text(t))? }
+            .Instruction => { on_instruction(mut b, mut s, t.tag.name, token_text(t))? }
+            .Doctype => { on_doctype(mut b, mut s, mut t.doctype)? }
+        }
+        if b.next_state is .Some(state) {
+            t.state = state
+            if state == .Script { b.script_line = count_lines(mut t) }
+            b.next_state = .None
+        }
+        if !b.script.is_none() {
+            let node = b.script
+            b.script = nt.base.NodeId.none()
+            return .Script { node, line: b.script_line }
+        }
+    }
+}
+
+/// Parses what is set as the `innerHTML` of `context` and returns it in a detached fragment. Scripts
+/// in it are not run: the caller marks them as already started.
+pub fn parse_fragment(mut sink: Sink, context: nt.base.NodeId, text: view str, scripting: bool) -> nt.base.NodeId fails { nt.dom.Error } {
+    let root = sink.doc.create_plain(.Fragment, nt.base.Atom.none())?
+    let b = new_builder(root, scripting)
+    let around = opened(sink.doc, context, sink.doc.node(context).name, sink.doc.node(context).ns)
+    b.context = .Some(around)
+    b.shadow_roots = false
+    push(mut b, Open { node: root, into: root, name: nt.base.Atom.none(), ns: .Html, facts: SPECIAL | SCOPE | TABLE_SCOPE | ROOT_FRAGMENT })
+    if is_html(around, nt.base.names.TEMPLATE) { b.template_modes.push(.InTemplate) }
+    reset_mode(mut b)
+    let at = context
+    while !at.is_none() {
+        if sink.doc.kind(at) == .Element {
+            if sink.doc.node(at).name == nt.base.names.FORM && sink.doc.node(at).ns == .Html { b.form = at; break }
+        }
+        at = sink.doc.node(at).parent
+    }
+    let t = new_tokenizer()
+    if around.ns == .Html { t.state = content_state(around.name, scripting) }
+    let cr = false
+    push_lines(mut cr, text, mut t.buf)
+    // Blink drops U+0000 here, but replaces it in a `title` or `textarea` that the parser opened itself.
+    if t.state == .Rcdata && t.buf.contains("\0") { t.buf = t.buf.replace("<\0", "<\u{FFFD}").replace("\0", "") }
+    t.closed = true
+    while run(mut t, mut b, mut sink)? != .Done {}
+    root
+}
+
+/// How the content of an element is tokenized.
+priv fn content_state(name: nt.base.Atom, scripting: bool) -> State {
+    if name == nt.base.names.TITLE || name == nt.base.names.TEXTAREA { return .Rcdata }
+    if name == nt.base.names.SCRIPT { return .Script }
+    if name == nt.base.names.PLAINTEXT { return .Plaintext }
+    if name == nt.base.names.STYLE || name == nt.base.names.XMP || name == nt.base.names.IFRAME || name == nt.base.names.NOEMBED || name == nt.base.names.NOFRAMES || (name == nt.base.names.NOSCRIPT && scripting) { return .Rawtext }
+    .Data
 }

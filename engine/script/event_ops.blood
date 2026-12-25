@@ -26,11 +26,16 @@ pub const SUBMIT_EVENT: u32 = 19
 pub const TRANSITION_EVENT: u32 = 20
 pub const ANIMATION_EVENT: u32 = 21
 /// Other interfaces start at this index.
-pub const EVENT_INTERFACE_COUNT: u32 = 22
+pub const PERFORMANCE: u32 = 22
+pub const MUTATION_OBSERVER: u32 = 23
+pub const MUTATION_RECORD: u32 = 24
+pub const ABORT_CONTROLLER: u32 = 25
+pub const ABORT_SIGNAL: u32 = 26
+pub const EVENT_INTERFACE_COUNT: u32 = 27
 
 priv struct Class { name: str, parent: i32 }
 
-priv const CLASSES: [Class; 22] = [
+priv const CLASSES: [Class; 27] = [
     Class { name: "EventTarget", parent: -1 }
     Class { name: "Window", parent: 0 }
     Class { name: "Event", parent: -1 }
@@ -53,6 +58,11 @@ priv const CLASSES: [Class; 22] = [
     Class { name: "SubmitEvent", parent: 2 }
     Class { name: "TransitionEvent", parent: 2 }
     Class { name: "AnimationEvent", parent: 2 }
+    Class { name: "Performance", parent: 0 }
+    Class { name: "MutationObserver", parent: -1 }
+    Class { name: "MutationRecord", parent: -1 }
+    Class { name: "AbortController", parent: -1 }
+    Class { name: "AbortSignal", parent: 0 }
 ]
 
 @derive(Copy, Eq)
@@ -258,7 +268,7 @@ pub fn event_interfaces() -> Vec<Interface> {
     for i in 0..CLASSES.len() {
         let members: Vec<Member> = []
         let index = i.to_u32()
-        if index >= EVENT { members.push(constructor(EVENT_NEW + index, "S|o")) }
+        if is_kind_of(index, EVENT) { members.push(constructor(EVENT_NEW + index, "S|o")) }
         for f in 0..FIELDS.len() {
             if FIELDS[f].interface == index { members.push(getter(FIELDS[f].name, FIELD_GET + f.to_u32())) }
         }
@@ -268,7 +278,13 @@ pub fn event_interfaces() -> Vec<Interface> {
         constructor(TARGET_NEW, ""), method("addEventListener", LISTEN, "So|o")
         method("removeEventListener", UNLISTEN, "So|o"), method("dispatchEvent", DISPATCH, "o")
     ]
+    for m in move loop_members() { out[WINDOW.to_u64()].members.push(m) }
     push_handlers(mut out[WINDOW.to_u64()].members, true)
+    out[PERFORMANCE.to_u64()].members = performance_members()
+    out[MUTATION_OBSERVER.to_u64()].members = observer_members()
+    out[MUTATION_RECORD.to_u64()].members = record_members()
+    out[ABORT_CONTROLLER.to_u64()].members = controller_members()
+    out[ABORT_SIGNAL.to_u64()].members = signal_members()
     let event = [
         constant("NONE", 0.0), constant("CAPTURING_PHASE", 1.0), constant("AT_TARGET", 2.0), constant("BUBBLING_PHASE", 3.0)
         getter("type", GET_TYPE), getter("target", GET_TARGET), getter("srcElement", GET_TARGET)
@@ -555,7 +571,7 @@ priv fn get_property(c: Call, object: Arg, name: view str, mut text: std.bytes.B
     match try Js.get(c.world, Value { raw: object.handle }, name, mut text) {
         .Ok(a) => .Some(a)
         .Err(e) => {
-            Js.throw_type(e.message)
+            Js.throw_value(e.value)
             Js.drop_value(e.value)
             .None
         }
@@ -637,11 +653,11 @@ pub fn to_long(x: f64) -> i32 {
 // Listeners
 
 @derive(Copy)
-priv struct ListenOptions { capture: bool, once: bool, passive: Option<bool> }
+priv struct ListenOptions { capture: bool, once: bool, passive: Option<bool>, signal: Option<u32> }
 
 /// Reads the third argument of `addEventListener`. `None` when a getter threw.
 priv fn read_options(c: Call, a: Arg) -> Option<ListenOptions> needs { Js } {
-    let out = ListenOptions { capture: false, once: false, passive: .None }
+    let out = ListenOptions { capture: false, once: false, passive: .None, signal: .None }
     if a.handle == 0 {
         out.capture = a.is_true()
         return .Some(out)
@@ -656,8 +672,10 @@ priv fn read_options(c: Call, a: Arg) -> Option<ListenOptions> needs { Js } {
     if !is_a(passive, .Undefined) { out.passive = .Some(passive.is_true()) }
     let .Some(signal) = get_property(c, a, "signal", mut bytes) else { return .None }
     if !is_a(signal, .Undefined) {
-        let _ = c.host.page.with() { mut p =>
-            p.ledger.note(.Script, .Behavior, "js.api.addEventListener.signal", nt.base.NodeId.none())
+        out.signal = signal_id(signal)
+        if out.signal.is_none() {
+            Js.throw_type("Failed to execute 'addEventListener' on 'EventTarget': Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")
+            return .None
         }
     }
     .Some(out)
@@ -673,7 +691,8 @@ priv fn listen(c: Call, args: [Arg], text: view str) needs { Js } {
     }
     let .Some(options) = read_options(c, arg(args, 2)) else { return }
     let target = c.this.target()
-    if callback.handle == 0 || target == .None {
+    let over = if options.signal is .Some(id) { c.host.realm({ mut r => r.signals.is_aborted(id) }) ?? true } else { false }
+    if callback.handle == 0 || target == .None || over {
         Js.ret_undefined()
         return
     }
@@ -704,7 +723,10 @@ priv fn listen(c: Call, args: [Arg], text: view str) needs { Js } {
             kind: if is_function { .Function } else { .Object }, capture: options.capture, once: options.once
             passive: options.passive ?? found.1
         }
-        let _ = c.host.realm({ mut r => r.events.add(target, listener) })
+        let _ = c.host.realm() { mut r =>
+            let id = r.events.add(target, listener)
+            if options.signal is .Some(signal) { r.signals.tie(signal, target, id) }
+        }
     }
     Js.ret_undefined()
 }
@@ -857,7 +879,13 @@ pub fn free_objects(h: Host, dead: [ObjectRef]) {
     let _ = h.realm() { mut r =>
         for o in dead {
             if is_kind_of(o.interface, EVENT) { r.events.free_event(o.id) }
-            else { r.events.forget(.Object { object: o }) }
+            else if o.interface == MUTATION_OBSERVER || o.interface == MUTATION_RECORD {
+                let _ = with_objects(h.objects, { mut objects => free_mutation_object(mut r.observers, mut objects, o) })
+            }
+            else {
+                if o.interface == ABORT_CONTROLLER || o.interface == ABORT_SIGNAL { r.signals.release(o) }
+                r.events.forget(.Object { object: o })
+            }
         }
     }
 }

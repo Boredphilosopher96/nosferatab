@@ -1,0 +1,523 @@
+/// Shaping with font fallback. Ported from Blink's HarfBuzzShaper, FontFallbackIterator, ShapeResult and
+/// ShapeResultSpacing (platform/fonts/).
+///
+/// Not done yet: `font-variant-caps`, `text-spacing-trim` at the edges of lines, `unicode-range` and
+/// vertical text.
+namespace nt.text
+
+@derive(Copy, Eq, Show)
+pub struct ShapeOptions {
+    pub rtl: bool = false
+    /// In CSS px, like the font size.
+    pub letter_spacing: f32 = 0.0
+    pub word_spacing: f32 = 0.0
+    /// A space at the very start of the text gets word spacing only when spaces are preserved.
+    pub preserve_spaces: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapedRun {
+    pub font: nt.base.FontId
+    pub size: f32
+    /// ICU script code.
+    pub script: u8
+    /// The bytes of the text that this run covers.
+    pub start: u64
+    pub end: u64
+    /// Its glyphs in [[Shaped.glyphs]], in visual order.
+    pub glyph_start: u64
+    pub glyph_end: u64
+    pub width: f32
+}
+
+/// The glyphs of one piece of text in one direction. Reuse one to save allocations.
+pub struct Shaped {
+    /// The bytes of the text that were shaped.
+    pub start: u64
+    pub end: u64
+    pub rtl: bool
+    /// In visual order, left to right.
+    pub runs: Vec<ShapedRun>
+    /// Clusters are byte offsets in the text. Runs may refer to them in any order.
+    pub glyphs: Vec<Glyph>
+    width: f32
+    /// Filled by [[Shaped.index]].
+    places: Vec<Place>
+}
+
+/// Where a cluster is.
+@derive(Copy, Eq, Show)
+struct Place {
+    at: u64
+    /// Start of the last character of the cluster.
+    last: u64
+    /// Left edge.
+    x: nt.base.Lu
+    /// Whether the text can be cut here without shaping again.
+    safe: bool
+}
+
+pub fn Shaped.new() -> Shaped { Shaped { start: 0, end: 0, rtl: false, runs: [], glyphs: [], width: 0.0, places: [] } }
+
+pub fn Shaped.clear(mut s: Shaped) {
+    s.start = 0
+    s.end = 0
+    s.rtl = false
+    s.runs.clear()
+    s.glyphs.clear()
+    s.width = 0.0
+    s.places.clear()
+}
+
+/// `SnappedWidth`: layout sees widths rounded up to 1/64 px.
+pub fn Shaped.width(s: Shaped) -> nt.base.Lu { ceil_lu(s.width) }
+
+/// `LayoutUnit::FromFloatCeil`
+priv fn ceil_lu(w: f32) -> nt.base.Lu { saturate((w.to_f64() * 64.0).ceil().to_i64()) }
+@inline priv fn saturate(raw: i64) -> nt.base.Lu { nt.base.Lu { raw: std.num.max(std.num.min(raw, 0x7fffffff), -0x80000000).to_i32() } }
+
+/// HarfBuzz and Blink add advances as 16.16 fixed point. They come from there, so nothing is lost.
+@inline priv fn fixed(advance: f32) -> i64 { (advance * 65536.0).to_i64() }
+@inline priv fn unfixed(raw: i64) -> f32 { (raw.to_f64() / 65536.0).to_f32() }
+
+@inline priv fn fixed_ceil_lu(raw: i64) -> nt.base.Lu { saturate((raw + 1023) >> 10) }
+
+/// Pages choose spacing. Blink cuts it to what 16.16 holds, by truncation.
+priv fn spacing(px: f32) -> i64 { (px.clamp(-32768.0, 32767.0).to_f64() * 65536.0).to_i64() }
+
+@derive(Copy, Eq)
+enum Work { NextFont, Reset, Range }
+
+@derive(Copy)
+struct Item { work: Work, start: u64, end: u64 }
+
+/// Buffers kept between calls, so that shaping doesn't allocate.
+struct Scratch {
+    glyphs: Vec<Glyph>
+    queue: Vec<Item>
+    /// Characters already used to look for a font.
+    asked: Vec<u32>
+    returned: Vec<nt.base.FontId>
+    key: Vec<u8>
+    word: Shaped
+}
+
+fn Scratch.new() -> Scratch { Scratch { glyphs: [], queue: [], asked: [], returned: [], key: [], word: Shaped.new() } }
+
+/// `HarfBuzzShaper::FallbackFontStage`, as two flags.
+@derive(Copy, Eq)
+priv enum VsMode {
+    /// Report variation sequences that the font lacks.
+    Strict
+    /// One was reported: when fonts run out, start again without variation selectors.
+    Reported
+    Ignore
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Families, Priority, System, FirstCandidate, Done }
+
+/// `FontFallbackIterator`
+@derive(Copy)
+priv struct Fallback {
+    stage: Stage
+    index: u64
+    first: Option<Candidate>
+}
+
+/// Characters that wait for a font: the first, and the one that best tells which font to look for.
+@derive(Copy)
+priv struct Hint { first: u32, best: u32 }
+
+/// More characters than any real text needs fonts for. Each one costs another round of shaping.
+priv const MAX_HINTS: u64 = 256
+
+/// Shapes the bytes `start..end` of `text` and replaces what `out` held. `segments` are those of the
+/// whole text. Text around the range counts as context: letters join across its ends.
+pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segments, start: u64, end: u64, options: ShapeOptions, mut out: Shaped) needs { Shaper } {
+    out.clear()
+    out.start = start
+    out.end = end
+    out.rtl = options.rtl
+    if start >= end { return }
+    let i = segments.find(start)
+    let at = start
+    while at < end && i < segments.len() {
+        let segment = segments.get(i)
+        let to = std.num.min(segment.end, end)
+        t.shape_cached(set.raw.to_u64(), text, at, to, segment, options, mut out)
+        at = to
+        i += 1
+    }
+    out.sort_runs()
+    if options.letter_spacing != 0.0 || options.word_spacing != 0.0 { out.add_spacing(text, options) }
+    out.sum_runs()
+}
+
+/// `ShapeSegment`: shapes with the first font, then again with the next one wherever characters are
+/// missing, until none are or no font is left.
+fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u64, segment: Segment, options: ShapeOptions, mut out: Shaped) needs { Shaper } {
+    let b: [u8] = text
+    let latin1 = nt.text.unicode.is_latin1(b[start..end])
+    let size = t.sets[set].size
+    let spaced = options.letter_spacing != 0.0
+    let fallback = Fallback { stage: .Families, index: 0, first: .None }
+    let vs: VsMode = .Strict
+    let head: u64 = 0
+    t.scratch.queue.clear()
+    t.scratch.asked.clear()
+    t.scratch.returned.clear()
+    t.scratch.queue.push(Item { work: .NextFont, start: 0, end: 0 })
+    t.scratch.queue.push(Item { work: .Range, start, end })
+    let font: Candidate = Candidate { font: nt.base.FontId { raw: 0 }, generic: false }
+    let marked = false
+    while head < t.scratch.queue.len() {
+        let item = t.scratch.queue[head]
+        head += 1
+        if item.work != .Range {
+            if item.work == .Reset {
+                fallback = Fallback { stage: .Families, index: 0, first: .None }
+                t.scratch.asked.clear()
+                t.scratch.returned.clear()
+                vs = .Ignore
+            }
+            let found: Option<Candidate> = .None
+            if pending_hint(b, t.scratch.queue.view_of()[head..]) is .Some(hint) { found = t.next_font(set, segment.kind, mut fallback, hint) }
+            if found is .Some(c) { font = c } else { break }
+            marked = false
+            // Drop finished work, so the queue doesn't grow with each font.
+            let left = t.scratch.queue.len() - head
+            for i in 0..left { t.scratch.queue[i] = t.scratch.queue[head + i] }
+            t.scratch.queue.truncate(left)
+            head = 0
+            continue
+        }
+        let last = fallback.stage == .Done
+        t.scratch.glyphs.clear()
+        let run = Run { font: font.font, size, rtl: options.rtl, script: nt.text.unicode.script_tag(segment.script) }
+        Shaper.shape(
+            run, text, Span { start: item.start, end: item.end, ignore_vs: vs == .Ignore }, t.sets[set].locale
+            if spaced { t.sets[set].spaced.view_of() } else { t.sets[set].features.view_of() }, mut t.scratch.glyphs
+        )
+        let space = if latin1 { MISSING } else { t.font_info(font.font, size).space_glyph }
+        // `ExtractShapeResults`: keep what the font has, queue the rest.
+        if vs == .Strict { for g in t.scratch.glyphs { if g.id == MISSING_VARIATION { vs = .Reported } } }
+        let keep_all = last && vs != .Reported
+        let n = t.scratch.glyphs.len()
+        let from: u64 = 0
+        while from < n {
+            let shaped = false
+            let to = from
+            let i = from
+            // Clusters with the same answer stay together.
+            while i < n {
+                let cluster = t.scratch.glyphs[i].cluster
+                let ok = true
+                while i < n && t.scratch.glyphs[i].cluster == cluster {
+                    let id = t.scratch.glyphs[i].id
+                    if id == MISSING || id == MISSING_VARIATION { ok = false }
+                    if !latin1 && (id == space || font.generic) {
+                        let c = nt.text.unicode.char_at(b, cluster.to_u64()).c
+                        // A font that draws U+3000 with its space has the wrong width for it.
+                        if id == space && c == nt.text.unicode.IDEOGRAPHIC_SPACE { ok = false }
+                        if font.generic && c >= 0xe000 && nt.text.unicode.props(c).is_private_use() {
+                            ok = false
+                            t.scratch.glyphs[i].id = MISSING
+                        }
+                    }
+                    i += 1
+                }
+                if to == from { shaped = ok } else if ok != shaped && !keep_all { break }
+                to = i
+            }
+            // `ComputeSlice`: the characters of these glyphs.
+            let lo = t.scratch.glyphs[if options.rtl { to - 1 } else { from }].cluster.to_u64()
+            let hi = item.end
+            if options.rtl { if from > 0 { hi = t.scratch.glyphs[from - 1].cluster.to_u64() } }
+            else if to < n { hi = t.scratch.glyphs[to].cluster.to_u64() }
+            if shaped || keep_all {
+                let at = out.glyphs.len()
+                for j in from..to { out.glyphs.push(t.scratch.glyphs[j]) }
+                out.runs.push(ShapedRun { font: font.font, size, script: segment.script, start: lo, end: hi, glyph_start: at, glyph_end: at + to - from, width: 0.0 })
+            } else {
+                if !marked { t.scratch.queue.push(Item { work: if last { .Reset } else { .NextFont }, start: 0, end: 0 }) }
+                marked = true
+                t.scratch.queue.push(Item { work: .Range, start: lo, end: hi })
+            }
+            from = to
+        }
+    }
+}
+
+/// `CollectFallbackHintChars` and `ChooseHintIndex`, over the work up to the next marker.
+priv fn pending_hint(b: [u8], queue: [Item]) -> Option<Hint> {
+    let hint: Option<Hint> = .None
+    for item in queue {
+        if item.work == .NextFont { break }
+        let at = item.start
+        while at < item.end {
+            let c = nt.text.unicode.char_at(b, at)
+            at += c.len
+            let p = nt.text.unicode.props(c.c)
+            if hint is .Some(h) {
+                if p.has_likely_script() { return .Some(Hint { first: h.first, best: c.c }) }
+            } else {
+                hint = .Some(Hint { first: c.c, best: c.c })
+            }
+            if !p.is_common() { return hint }
+        }
+    }
+    hint
+}
+
+/// `FontFallbackIterator::Next`
+priv fn Text.next_font(mut t: Text, set: u64, kind: EmojiKind, mut f: Fallback, hint: Hint) -> Option<Candidate> needs { Shaper } {
+    while true {
+        let found: Option<Candidate> = .None
+        match f.stage {
+            .Families => {
+                found = t.candidate(set, f.index)
+                f.index += 1
+                if found is .None { f.stage = if kind == .Text { .System } else { .Priority } }
+            }
+            .Priority => {
+                // Only one, then the system decides.
+                f.stage = .System
+                found = t.system_font(set, hint.first, kind.is_emoji())
+            }
+            .System => {
+                if hint.best != 0 && !t.scratch.asked.contains(hint.best) && t.scratch.asked.len() < MAX_HINTS {
+                    t.scratch.asked.push(hint.best)
+                    found = t.system_font(set, hint.best, false)
+                }
+                if found is .None {
+                    f.stage = .FirstCandidate
+                    let style = t.sets[set].style
+                    let font = t.match_name("Times", style)
+                    if font is .None { font = t.match_name("Lucida Grande", style) }
+                    if font is .Some(x) { found = .Some(Candidate { font: x, generic: false }) }
+                }
+            }
+            .FirstCandidate => {
+                // It draws the box for a missing character.
+                f.stage = .Done
+                return f.first
+            }
+            .Done => { return .None }
+        }
+        if found is .Some(c) {
+            if t.scratch.returned.contains(c.font) { continue }
+            if !c.generic { t.scratch.returned.push(c.font) }
+            if f.first is .None { f.first = found }
+            return found
+        }
+    }
+    .None
+}
+
+priv fn Text.system_font(mut t: Text, set: u64, c: u32, emoji: bool) -> Option<Candidate> needs { Shaper } {
+    if nt.text.unicode.props(c).is_private_use() || nt.text.unicode.is_noncharacter(c) { return .None }
+    let base = t.primary_font(FontSetId { raw: set.to_u32() })?
+    let font = Shaper.match_fallback(c, base, t.sets[set].style, t.sets[set].size, emoji, t.sets[set].locale)?
+    .Some(Candidate { font, generic: false })
+}
+
+/// Later rounds of shaping fill the gaps of earlier ones, so runs come in any order. Blink inserts each
+/// at its place (`ShapeResult::InsertRun`), which takes quadratic time for text that keeps changing font.
+priv fn Shaped.sort_runs(mut s: Shaped) {
+    let sorted = true
+    for i in 1..s.runs.len() { if (s.runs[i - 1].start > s.runs[i].start) != s.rtl { sorted = false } }
+    if sorted { return }
+    let rtl = s.rtl
+    s.runs.sort_unstable_by({ a, b => if rtl { b.start.cmp(a.start) } else { a.start.cmp(b.start) } })
+}
+
+/// `IsCursiveScript`: letters join, so nothing goes between them.
+priv fn is_cursive(script: u8) -> bool {
+    match nt.text.unicode.script_tag(script) {
+        0x41726162 | 0x526f6867 | 0x4d616e64 | 0x4d6f6e67 | 0x4e6b6f6f | 0x50686167 | 0x53797263 => true // Arab Rohg Mand Mong Nkoo Phag Syrc
+        _ => false
+    }
+}
+
+/// `ApplySpacing`
+priv fn Shaped.add_spacing(mut s: Shaped, text: view str, options: ShapeOptions) {
+    let b: [u8] = text
+    let letter = spacing(options.letter_spacing)
+    let word = spacing(options.word_spacing)
+    for r in s.runs {
+        let cursive = is_cursive(r.script)
+        for i in r.glyph_start..r.glyph_end {
+            // Only after the last glyph of a cluster.
+            if i + 1 < r.glyph_end && s.glyphs[i].cluster == s.glyphs[i + 1].cluster { continue }
+            let at = s.glyphs[i].cluster.to_u64()
+            let c = nt.text.unicode.char_at(b, at).c
+            let space = c == 0x20 || c == 0x0a || c == nt.text.unicode.NO_BREAK_SPACE
+            let extra: i64 = 0
+            if letter != 0 && (space || !cursive) && !nt.text.unicode.is_zero_width(c) { extra += letter }
+            if space && (options.preserve_spaces || at > 0 || c == nt.text.unicode.NO_BREAK_SPACE) { extra += word }
+            if extra != 0 { s.glyphs[i].advance = unfixed(fixed(s.glyphs[i].advance) + extra) }
+        }
+    }
+}
+
+priv fn Shaped.sum_runs(mut s: Shaped) {
+    s.width = 0.0
+    for i in 0..s.runs.len() {
+        s.runs[i].width = s.sum_run(s.runs[i])
+        s.width += s.runs[i].width
+    }
+}
+
+priv fn Shaped.sum_run(s: Shaped, r: ShapedRun) -> f32 {
+    let sum: i64 = 0
+    for i in r.glyph_start..r.glyph_end { sum += fixed(s.glyphs[i].advance) }
+    unfixed(sum)
+}
+
+/// Prepares the questions below, as `EnsurePositionData` does. `text` is the text that was shaped.
+pub fn Shaped.index(mut s: Shaped, text: view str) {
+    if s.places.len() > 0 || s.start == s.end { return }
+    let sum: i64 = 0
+    for r in s.runs {
+        for i in r.glyph_start..r.glyph_end {
+            let g = s.glyphs[i]
+            let at = g.cluster.to_u64()
+            let n = s.places.len()
+            if n == 0 || s.places[n - 1].at != at {
+                s.places.push(Place { at, last: at, x: fixed_ceil_lu(sum), safe: g.flags & UNSAFE_TO_BREAK == 0 })
+            }
+            sum += fixed(g.advance)
+        }
+    }
+    if s.rtl { s.places.reverse() }
+    let b: [u8] = text
+    for i in 0..s.places.len() {
+        let next = if i + 1 < s.places.len() { s.places[i + 1].at } else { s.end }
+        if next > s.places[i].at { s.places[i].last = next - nt.text.unicode.char_before(b, next).len }
+    }
+}
+
+/// The first place that starts after `offset`.
+priv fn Shaped.place_after(s: Shaped, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.places.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.places[mid].at <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Distance from the left edge to the start edge of the character at `offset`: its left edge, or its
+/// right edge in right-to-left text. Call [[Shaped.index]] first.
+pub fn Shaped.position_at(s: Shaped, offset: u64) -> nt.base.Lu {
+    if offset >= s.end { return if s.rtl { nt.base.Lu.zero() } else { s.width() } }
+    let i = s.place_after(offset)
+    if i == 0 { return if s.rtl { s.width() } else { nt.base.Lu.zero() } }
+    if !s.rtl { return s.places[i - 1].x }
+    if i == 1 { s.width() } else { s.places[i - 2].x }
+}
+
+/// The last offset whose text fits before `x` (`CachedOffsetForPosition`). It can lie inside a
+/// ligature. Call [[Shaped.index]] first.
+pub fn Shaped.offset_at(s: Shaped, text: view str, x: nt.base.Lu) -> u64 {
+    if x.raw <= 0 { return if s.rtl { s.end } else { s.start } }
+    if x.raw.to_f64() / 64.0 >= s.width.to_f64() { return if s.rtl { s.start } else { s.end } }
+    let lo: u64 = 0
+    let hi = s.places.len()
+    if !s.rtl {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if s.places[mid].x.raw <= x.raw { lo = mid + 1 } else { hi = mid }
+        }
+        return if lo == 0 { s.start } else { s.places[lo - 1].last }
+    }
+    // Left edges fall as offsets rise.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.places[mid].x.raw <= x.raw { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == s.places.len() { return s.end }
+    let p = s.places[lo]
+    // An edge belongs to the character after it.
+    let b: [u8] = text
+    if p.x == x { p.at + nt.text.unicode.char_at(b, p.at).len } else { p.at }
+}
+
+/// The first offset from `offset` on where the text can be cut without shaping it again. Call
+/// [[Shaped.index]] first.
+pub fn Shaped.next_safe(s: Shaped, offset: u64) -> u64 {
+    let i = s.place_after(offset)
+    if i > 0 && s.places[i - 1].at == offset { i -= 1 }
+    while i < s.places.len() {
+        if s.places[i].safe { return s.places[i].at }
+        i += 1
+    }
+    s.end
+}
+
+/// The last offset up to `offset` where the text can be cut without shaping it again. Call
+/// [[Shaped.index]] first.
+pub fn Shaped.previous_safe(s: Shaped, offset: u64) -> u64 {
+    if offset >= s.end { return s.end }
+    let i = s.place_after(offset)
+    while i > 0 {
+        i -= 1
+        if s.places[i].safe { return s.places[i].at }
+    }
+    s.start
+}
+
+/// Adds the glyphs of the bytes `from..to`, as `CopyRange` does, to build a line from pieces of a
+/// paragraph. The pieces must be added in the order of the text.
+pub fn Shaped.append(mut out: Shaped, s: Shaped, from: u64, to: u64) {
+    if from >= to { return }
+    if out.start == out.end {
+        out.clear()
+        out.start = from
+        out.rtl = s.rtl
+    }
+    out.end = to
+    out.places.clear()
+    // The first run, from the left, that reaches into the range. A paragraph has many lines, so don't
+    // walk all of it for each.
+    let lo: u64 = 0
+    let hi = s.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = s.runs[mid]
+        if if s.rtl { r.start >= to } else { r.end <= from } { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < s.runs.len() {
+        let r = s.runs[lo]
+        lo += 1
+        if if s.rtl { r.end <= from } else { r.start >= to } { break }
+        let at = out.glyphs.len()
+        let i = s.first_glyph(r, from, to)
+        while i < r.glyph_end {
+            let c = s.glyphs[i].cluster.to_u64()
+            if c < from || c >= to { break }
+            out.glyphs.push(s.glyphs[i])
+            i += 1
+        }
+        if out.glyphs.len() == at { continue }
+        let run = ShapedRun { start: std.num.max(r.start, from), end: std.num.min(r.end, to), glyph_start: at, glyph_end: out.glyphs.len(), ..r }
+        run.width = out.sum_run(run)
+        out.width += run.width
+        out.runs.push(run)
+    }
+    out.sort_runs()
+}
+
+/// The leftmost glyph of `r` in the bytes `from..to`. Clusters only rise, or fall, within a run.
+priv fn Shaped.first_glyph(s: Shaped, r: ShapedRun, from: u64, to: u64) -> u64 {
+    let lo = r.glyph_start
+    let hi = r.glyph_end
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let c = s.glyphs[mid].cluster.to_u64()
+        if if s.rtl { c >= to } else { c < from } { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
