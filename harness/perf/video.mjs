@@ -95,6 +95,16 @@ async function latency(name, cmd, args, format) {
       await sleep(20);
     }
     t.sort((x, y) => x - y);
+    const file = path.join(dir, `trace-${format === 'jpeg'}.txt`);
+    if (fs.existsSync(file)) {
+      await sleep(100);
+      const lines = fs.readFileSync(file, 'utf8').trim().split('\n').slice(1);
+      const stage = {};
+      for (const l of lines) for (const [, k, v] of l.split(' [')[0].concat(/ joined \d+/.exec(l)?.[0] ?? '').matchAll(/ (\w+) ([\d.]+)/g)) (stage[k] ??= []).push(Number(v));
+      console.log(Object.entries(stage).map(([k, v]) => `${k} ${at(v.sort((x, y) => x - y), 0.5)}`).join(', '));
+      if (format === 'jpeg') for (const l of lines.slice(60, 63)) console.log(l.slice(l.indexOf(' [')));
+      fs.rmSync(file);
+    }
     console.log(`| ${name} | ${format} | ${at(t, 0.5).toFixed(2)} | ${at(t, 0.95).toFixed(2)} |`);
   } finally { await b.stop(); }
 }
