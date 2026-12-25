@@ -1,0 +1,328 @@
+/// A deflate compressor for the rows of one strip of a picture. Its output has no end mark and stops
+/// at a whole byte, so that the outputs of several strips, compressed at the same time, follow each
+/// other in one stream. `std.compress` can't end a part that way.
+///
+/// It looks for a repeat in three places: one pixel back, one row up, and wherever the same 4 bytes
+/// were seen last.
+namespace nt.capture
+
+/// A repeat reaches back at most this far.
+priv const WINDOW: u64 = 32_768
+priv const LONGEST: u64 = 258
+priv const HASH_BITS: u32 = 12
+/// How many literals and repeats share one pair of codes.
+priv const BLOCK_TOKENS: u64 = 16_384
+
+/// The end of a block, among the literals.
+priv const END: u64 = 256
+priv const LITERALS: u64 = 286
+priv const DISTANCES: u64 = 30
+
+/// Compresses `raw` to the end of `out`. One pixel is `bpp` bytes, one row `line`.
+@overflow(wrap)
+fn squeeze(raw: [u8], bpp: u64, line: u64, mut out: Vec<u8>) {
+    let n = raw.len()
+    // Positions count from 1, so that 0 is an empty place.
+    let seen = Vec.filled<u32>(1 << HASH_BITS.to_u64(), 0)
+    // A literal, or a length above 8 bits and a distance above 16.
+    let tokens: Vec<u32> = Vec.with_capacity<u32>(std.num.min(BLOCK_TOKENS, n))
+    let bits = PartBits { hold: 0, count: 0 }
+    let lits = [0u32; 286]
+    let dists = [0u32; 30]
+    let misses: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if tokens.len() >= BLOCK_TOKENS {
+            coded_block(tokens, mut lits, mut dists, mut bits, mut out)
+            tokens.clear()
+        }
+        let len: u64 = 0
+        let back: u64 = 0
+        if i + 4 <= n {
+            let here = std.bytes.load_u32_le(raw, i)
+            if i >= line && std.bytes.load_u32_le(raw, i - line) == here {
+                len = same(raw, i - line, i, n)
+                back = line
+            }
+            if len < 32 && i >= bpp && std.bytes.load_u32_le(raw, i - bpp) == here {
+                let l = same(raw, i - bpp, i, n)
+                if l >= len {
+                    len = l
+                    back = bpp
+                }
+            }
+            if len < 32 {
+                let slot = (here * 0x9e37_79b1 >> (32 - HASH_BITS)).to_u64()
+                let at = seen[slot].to_u64()
+                seen[slot] = i.to_u32() + 1
+                if at != 0 && i + 1 - at <= WINDOW && std.bytes.load_u32_le(raw, at - 1) == here {
+                    let l = same(raw, at - 1, i, n)
+                    if l > len {
+                        len = l
+                        back = i + 1 - at
+                    }
+                }
+            }
+        }
+        if len >= 4 {
+            tokens.push((len.to_u32() << 16) | back.to_u32())
+            lits[length_code(len.to_u32()).to_u64()] += 1
+            dists[distance_code(back.to_u32()).to_u64()] += 1
+            i += len
+            misses = 0
+            continue
+        }
+        // Where nothing repeats, look less often.
+        misses += 1
+        let end = std.num.min(n, i + 1 + (misses >> 6))
+        while i < end {
+            tokens.push(raw[i].to_u32())
+            lits[raw[i].to_u64()] += 1
+            i += 1
+        }
+    }
+    if !tokens.is_empty() { coded_block(tokens, mut lits, mut dists, mut bits, mut out) }
+    // An empty stored block ends at a whole byte.
+    bits.put(0, 3, mut out)
+    bits.align(mut out)
+    out.push_bytes([0u8, 0, 0xff, 0xff])
+}
+
+/// How many bytes are the same from `a` and from `b` on. The first 4 are.
+priv fn same(raw: [u8], a: u64, b: u64, n: u64) -> u64 {
+    let most = std.num.min(LONGEST, n - b)
+    let len: u64 = 4
+    while len + 16 <= most {
+        let hit = (std.simd.u8x16.load(raw, a + len) == std.simd.u8x16.load(raw, b + len)).bitmask()
+        if hit != 0xffff { return len + (~hit).trailing_zeros().to_u64() }
+        len += 16
+    }
+    while len < most && raw[a + len] == raw[b + len] { len += 1 }
+    len
+}
+
+priv struct PartBits { hold: u64, count: u32 }
+
+@inline @overflow(wrap)
+priv fn PartBits.put(mut b: PartBits, value: u32, count: u32, mut out: Vec<u8>) {
+    b.hold |= value.to_u64() << b.count.to_u64()
+    b.count += count
+    if b.count >= 32 {
+        out.push_u32_le(b.hold.to_u32())
+        b.hold = b.hold >> 32
+        b.count -= 32
+    }
+}
+@overflow(wrap)
+priv fn PartBits.align(mut b: PartBits, mut out: Vec<u8>) {
+    while b.count > 0 {
+        out.push(b.hold.to_u8())
+        b.hold = b.hold >> 8
+        b.count = b.count.saturating_sub(8)
+    }
+}
+
+@inline priv fn log2(v: u32) -> u32 { 31 - v.leading_zeros() }
+
+/// Extra bits of a length or a distance follow from how large it is.
+@inline priv fn length_extra(len: u32) -> u32 { if len < 11 || len == 258 { 0 } else { log2(len - 3) - 2 } }
+@inline priv fn length_code(len: u32) -> u32 {
+    if len < 11 { return 254 + len }
+    if len == 258 { return 285 }
+    let e = length_extra(len)
+    257 + e * 4 + 4 + ((len - 3) >> e & 3)
+}
+@inline priv fn distance_extra(back: u32) -> u32 { if back < 5 { 0 } else { log2(back - 1) - 1 } }
+@inline priv fn distance_code(back: u32) -> u32 {
+    if back < 5 { return back - 1 }
+    let e = distance_extra(back)
+    e * 2 + 2 + ((back - 1) >> e & 1)
+}
+
+/// The order in which the lengths of the code length code are stored.
+priv const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Writes one block with codes of its own, and clears the counts for the next.
+priv fn coded_block(tokens: [u32], mut lits: [u32; 286], mut dists: [u32; 30], mut bits: PartBits, mut out: Vec<u8>) {
+    lits[END] = 1
+    // Decoders want at least one distance.
+    let far: u32 = 0
+    for d in dists { far |= d }
+    if far == 0 { dists[0] = 1 }
+    let lit_sizes = [0u8; 286]
+    let lit_codes = [0u32; 286]
+    let dist_sizes = [0u8; 30]
+    let dist_codes = [0u32; 30]
+    codes_for(lits, 15, mut lit_sizes, mut lit_codes)
+    codes_for(dists, 15, mut dist_sizes, mut dist_codes)
+
+    let lit_count = LITERALS
+    while lit_count > 257 && lit_sizes[lit_count - 1] == 0 { lit_count -= 1 }
+    let dist_count = DISTANCES
+    while dist_count > 1 && dist_sizes[dist_count - 1] == 0 { dist_count -= 1 }
+    let sizes: Vec<u8> = Vec.with_capacity<u8>(lit_count + dist_count)
+    sizes.push_bytes(lit_sizes[0..lit_count])
+    sizes.push_bytes(dist_sizes[0..dist_count])
+
+    // Runs of the same size: a symbol, and how often for those that take a number.
+    let runs: Vec<(u8, u8)> = []
+    let counts = [0u32; 19]
+    let i: u64 = 0
+    while i < sizes.len() {
+        let size = sizes[i]
+        let end = i
+        while end < sizes.len() && sizes[end] == size { end += 1 }
+        let left = end - i
+        i = end
+        if size != 0 {
+            runs.push((size, 0))
+            left -= 1
+        }
+        while left > 0 {
+            let (symbol, take): (u8, u64) = if left < 3 { (size, 1) }
+                else if size != 0 { (16, std.num.min(left, 6)) }
+                else if left < 11 { (17, left) }
+                else { (18, std.num.min(left, 138)) }
+            runs.push((symbol, take.to_u8()))
+            left -= take
+        }
+    }
+    for r in runs { counts[r.0.to_u64()] += 1 }
+    let run_sizes = [0u8; 19]
+    let run_codes = [0u32; 19]
+    codes_for(counts, 7, mut run_sizes, mut run_codes)
+    let kept: u64 = 19
+    while kept > 4 && run_sizes[LENGTH_ORDER[kept - 1].to_u64()] == 0 { kept -= 1 }
+
+    // Not the last block, with codes of its own.
+    bits.put(4, 3, mut out)
+    bits.put((lit_count - 257).to_u32(), 5, mut out)
+    bits.put((dist_count - 1).to_u32(), 5, mut out)
+    bits.put((kept - 4).to_u32(), 4, mut out)
+    for k in 0..kept { bits.put(run_sizes[LENGTH_ORDER[k].to_u64()].to_u32(), 3, mut out) }
+    for r in runs {
+        let s = r.0.to_u64()
+        bits.put(run_codes[s], run_sizes[s].to_u32(), mut out)
+        match r.0 {
+            16 => bits.put(r.1.to_u32() - 3, 2, mut out)
+            17 => bits.put(r.1.to_u32() - 3, 3, mut out)
+            18 => bits.put(r.1.to_u32() - 11, 7, mut out)
+            _ => {}
+        }
+    }
+    for t in tokens {
+        if t < 256 {
+            bits.put(lit_codes[t.to_u64()], lit_sizes[t.to_u64()].to_u32(), mut out)
+            continue
+        }
+        let len = t >> 16
+        let back = t & 0xffff
+        let l = length_code(len).to_u64()
+        bits.put(lit_codes[l], lit_sizes[l].to_u32(), mut out)
+        let le = length_extra(len)
+        if le > 0 { bits.put((len - 3) & (1 << le) - 1, le, mut out) }
+        let d = distance_code(back).to_u64()
+        bits.put(dist_codes[d], dist_sizes[d].to_u32(), mut out)
+        let de = distance_extra(back)
+        if de > 0 { bits.put((back - 1) & (1 << de) - 1, de, mut out) }
+    }
+    bits.put(lit_codes[END], lit_sizes[END].to_u32(), mut out)
+    lits = [0u32; 286]
+    dists = [0u32; 30]
+}
+
+/// Huffman codes of at most `limit` bits for symbols that occur this often. A symbol that doesn't
+/// occur gets size 0. The codes are mirrored, as deflate writes them.
+priv fn codes_for(counts: [u32], limit: u64, mut sizes: [u8], mut codes: [u32]) {
+    // The count above the symbol, so that sorting sorts by count.
+    let used: Vec<u64> = []
+    for s in 0..counts.len() { if counts[s] != 0 { used.push(counts[s].to_u64() << 16 | s) } }
+    used.sort()
+    let depths = [(w >> 16).to_u32() for w in used]
+    tree_depths(mut depths)
+
+    let by_size = [0u32; 33]
+    for d in depths { by_size[std.num.min(d.to_u64(), limit)] += 1 }
+    if used.len() > 1 {
+        // Cutting long codes made too many short ones. Lengthen others until all fit.
+        let room: u32 = 1 << limit.to_u32()
+        let total: u32 = 0
+        for k in 1..limit + 1 { total += by_size[k] << (limit - k).to_u32() }
+        while total > room {
+            by_size[limit] -= 1
+            let k = limit - 1
+            while by_size[k] == 0 { k -= 1 }
+            by_size[k] -= 1
+            by_size[k + 1] += 2
+            total -= 1
+        }
+    }
+    // The rarest get the longest.
+    let next: u64 = 0
+    let k = limit
+    while k > 0 {
+        for _j in 0..by_size[k] {
+            sizes[used[next] & 0xffff] = k.to_u8()
+            next += 1
+        }
+        k -= 1
+    }
+    let first = [0u32; 17]
+    for b in 1..limit + 1 { first[b + 1] = (first[b] + by_size[b]) << 1 }
+    for s in 0..sizes.len() {
+        let size = sizes[s].to_u64()
+        if size == 0 { continue }
+        codes[s] = first[size].reverse_bits() >> (32 - size.to_u32())
+        first[size] += 1
+    }
+}
+
+/// Turns counts, smallest first, into the depths of an optimal tree, deepest first. This is the way
+/// of Moffat and Katajainen, which needs no memory for the tree.
+priv fn tree_depths(mut a: Vec<u32>) {
+    let n = a.len()
+    if n == 0 { return }
+    if n == 1 {
+        a[0] = 1
+        return
+    }
+    a[0] += a[1]
+    let root: u64 = 0
+    let leaf: u64 = 2
+    for next in 1..n - 1 {
+        for round in 0..2u32 {
+            let from_root = if round == 0 { leaf >= n || a[root] < a[leaf] } else { leaf >= n || root < next && a[root] < a[leaf] }
+            let part = if from_root { a[root] } else { a[leaf] }
+            if from_root {
+                a[root] = next.to_u32()
+                root += 1
+            } else { leaf += 1 }
+            if round == 0 { a[next] = part } else { a[next] += part }
+        }
+    }
+    // Parents become depths, from the top.
+    a[n - 2] = 0
+    let i = n - 2
+    while i > 0 {
+        i -= 1
+        a[i] = a[a[i].to_u64()] + 1
+    }
+    let free: u64 = 1
+    let depth: u32 = 0
+    let inner = n - 1
+    let next = n
+    while free > 0 {
+        let taken: u64 = 0
+        while inner > 0 && a[inner - 1] == depth {
+            taken += 1
+            inner -= 1
+        }
+        while free > taken {
+            next -= 1
+            a[next] = depth
+            free -= 1
+        }
+        free = taken * 2
+        depth += 1
+    }
+}
