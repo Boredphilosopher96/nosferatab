@@ -4,12 +4,14 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Chunks of a body are joined up to this size, so that one event carries much data. */
 #define JOIN_MAX (256u << 10)
@@ -34,7 +36,7 @@ typedef struct job {
   char *url, *method;
   uint8_t *body;
   size_t body_len;
-  buffer head;
+  buffer head, reason;
   uint32_t id, status, flags;
   int cancelled; /* under the lock */
   int answered, paused;
@@ -50,6 +52,8 @@ struct nt_net {
   job *incoming, *running;
   event *first, *last;
   size_t queued;
+  /* A pipe that holds a byte while events wait. Made when somebody asks for it. */
+  int wake[2], has_wake;
   int started, closing, full;
   /* Of the thread that takes events. */
   event *lent;
@@ -90,6 +94,13 @@ static void event_free(event *e) {
   free(e);
 }
 
+/* With the lock held. */
+static void set_wake(nt_net *net, int on) {
+  char byte = 0;
+  if (!net->has_wake) return;
+  while ((on ? write(net->wake[1], &byte, 1) : read(net->wake[0], &byte, 1)) < 0 && errno == EINTR) {}
+}
+
 /* With the lock held. Takes the buffer. */
 static event *emit(nt_net *net, uint32_t id, uint32_t kind, buffer body) {
   event *e = need(calloc(1, sizeof *e));
@@ -98,7 +109,10 @@ static event *emit(nt_net *net, uint32_t id, uint32_t kind, buffer body) {
   e->body = body;
   net->queued += body.len;
   if (net->last) net->last->next = e;
-  else net->first = e;
+  else {
+    net->first = e;
+    set_wake(net, 1);
+  }
   net->last = e;
   pthread_cond_signal(&net->ready);
   return e;
@@ -122,6 +136,7 @@ static void job_free(job *j) {
   free(j->method);
   free(j->body);
   free(j->head.data);
+  free(j->reason.data);
   free(j);
 }
 
@@ -175,9 +190,10 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
   while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
   if (len >= 5 && !memcmp(line, "HTTP/", 5)) {
     const char *p = memchr(line, ' ', len);
-    j->head.len = 0;
+    j->head.len = j->reason.len = 0;
     j->status = 0;
     for (p = p ? p + 1 : line + len; p < line + len && *p >= '0' && *p <= '9' && j->status < 1000; p++) j->status = j->status * 10 + (uint32_t)(*p - '0');
+    if (p < line + len && *p == ' ') push_latin1(&j->reason, p + 1, (size_t)(line + len - p - 1));
     return whole;
   }
   if (len) {
@@ -196,13 +212,23 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
   j->answered = 1;
   long version = 0;
   curl.easy_getinfo(j->curl, CURLINFO_HTTP_VERSION, &version);
+  char *ip = NULL;
+  long port = 0;
+  curl.easy_getinfo(j->curl, CURLINFO_PRIMARY_IP, &ip);
+  curl.easy_getinfo(j->curl, CURLINFO_PRIMARY_PORT, &port);
+  char remote[96];
+  snprintf(remote, sizeof remote, ip && strchr(ip, ':') ? "[%s]:%ld" : "%s:%ld", ip ? ip : "", port);
+  buffer all = {0};
+  push(&all, remote, strlen(remote) + 1);
+  push(&all, j->reason.data, j->reason.len);
+  push(&all, "", 1);
+  push(&all, j->head.data, j->head.len);
   pthread_mutex_lock(&j->net->lock);
   if (!j->cancelled) {
-    event *e = emit(j->net, j->id, NT_NET_RESPONSE, j->head);
+    event *e = emit(j->net, j->id, NT_NET_RESPONSE, all);
     e->e.status = j->status;
     e->e.http = version == CURL_HTTP_VERSION_2_0 ? 20 : version == CURL_HTTP_VERSION_1_0 ? 10 : 11;
-    j->head = (buffer){0};
-  }
+  } else free(all.data);
   pthread_mutex_unlock(&j->net->lock);
   return whole;
 }
@@ -478,6 +504,10 @@ void nt_net_close(nt_net *net) {
   event_free(net->lent);
   pthread_cond_destroy(&net->ready);
   pthread_mutex_destroy(&net->lock);
+  if (net->has_wake) {
+    close(net->wake[0]);
+    close(net->wake[1]);
+  }
   free(net->ca_file);
   free(net);
 }
@@ -555,6 +585,7 @@ void nt_net_cancel(nt_net *net, uint32_t id) {
     if (j->id == id) j->cancelled = 1;
   for (job *j = net->running; j; j = j->next)
     if (j->id == id) j->cancelled = 1;
+  int waiting = net->first != NULL;
   net->last = NULL;
   for (event **at = &net->first; *at;) {
     event *e = *at;
@@ -567,9 +598,22 @@ void nt_net_cancel(nt_net *net, uint32_t id) {
       at = &e->next;
     }
   }
+  if (waiting && !net->first) set_wake(net, 0);
   int started = net->started;
   pthread_mutex_unlock(&net->lock);
   if (started) curl.multi_wakeup(net->multi);
+}
+
+int32_t nt_net_wake_fd(nt_net *net) {
+  pthread_mutex_lock(&net->lock);
+  if (!net->has_wake && !pipe(net->wake)) {
+    for (int i = 0; i < 2; i++) fcntl(net->wake[i], F_SETFD, FD_CLOEXEC);
+    net->has_wake = 1;
+    if (net->first) set_wake(net, 1);
+  }
+  int fd = net->has_wake ? net->wake[0] : -1;
+  pthread_mutex_unlock(&net->lock);
+  return fd;
 }
 
 int32_t nt_net_take(nt_net *net, uint64_t wait_ns, nt_net_event *out) {
@@ -598,7 +642,10 @@ int32_t nt_net_take(nt_net *net, uint64_t wait_ns, nt_net_event *out) {
   int resume = 0;
   if (e) {
     net->first = e->next;
-    if (!net->first) net->last = NULL;
+    if (!net->first) {
+      net->last = NULL;
+      set_wake(net, 0);
+    }
     net->queued -= e->body.len;
     resume = net->full && net->queued <= QUEUE_MAX / 2;
   }

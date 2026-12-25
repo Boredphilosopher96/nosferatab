@@ -1,0 +1,291 @@
+/// What the engine asks for, and the rules of the web about it: which headers go out, and who may
+/// read the answer.
+namespace nt.net
+
+/// https://fetch.spec.whatwg.org/#concept-request-mode
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// A document for a page or frame.
+    Navigate
+    /// Anyone's, but scripts can't read it: images, classic scripts, style sheets.
+    NoCors
+    /// Another origin has to agree: `fetch`, fonts, module scripts.
+    Cors
+    SameOrigin
+}
+
+/// Whether cookies go along.
+@derive(Copy, Eq, Show)
+pub enum Credentials { Omit, SameOrigin, Include }
+
+@derive(Copy, Eq, Show)
+pub enum OnRedirect { Follow, Error, Manual }
+
+pub struct Ask {
+    pub url: Url
+    pub method: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub purpose: Purpose
+    /// The page that gets the answer.
+    pub owner: u32
+    /// The document that asks, which decides about cookies, `Referer` and CORS. Not http when
+    /// nobody does, as for an address that a driver opens.
+    pub from: Url
+    pub mode: Mode
+    pub credentials: Credentials
+    pub on_redirect: OnRedirect
+    /// Hands the answer over piece by piece instead of at its end.
+    pub stream: bool
+}
+
+pub fn Ask.get(url: Url, purpose: Purpose, owner: u32, from: Url) -> Ask {
+    Ask {
+        url: url.clone(), method: "GET", headers: [], body: [], purpose, owner, from: from.clone()
+        mode: match purpose { .Document => .Navigate, .Font | .Fetch => .Cors, _ => .NoCors }
+        credentials: match purpose { .Font | .Fetch => .SameOrigin, _ => .Include }
+        on_redirect: .Follow, stream: false
+    }
+}
+
+/// https://fetch.spec.whatwg.org/#concept-response-type
+@derive(Copy, Eq, Show)
+pub enum Access { Basic, Cors, Opaque, OpaqueRedirect }
+
+/// An answer without its body.
+@derive(Eq, Show)
+pub struct Head {
+    /// Where the answer came from, after redirects and without a fragment.
+    pub url: str
+    pub status: u16
+    /// The words after the status, which HTTP/2 doesn't have.
+    pub reason: str
+    pub headers: Vec<Header>
+    /// 10, 11 or 20, and 0 for what came from no server.
+    pub http: u8
+    /// Address and port of the server, such as `127.0.0.1:3000`.
+    pub remote: str
+    pub access: Access
+    pub redirected: bool
+}
+
+pub fn find_header(headers: [Header], name: view str) -> Option<view str> from { headers } {
+    for i in 0..headers.len() {
+        if headers[i].name.eq_ignore_ascii_case(name) { return .Some(headers[i].value) }
+    }
+    .None
+}
+
+pub fn put_header(mut headers: Vec<Header>, name: view str, value: view str) {
+    headers.retain({ h => !h.name.eq_ignore_ascii_case(name) })
+    headers.push(Header { name: name.to_owned(), value: value.to_owned() })
+}
+
+/// All values of a header, joined as one list.
+pub fn joined_header(headers: [Header], name: view str) -> Option<str> {
+    let out = ""
+    let any = false
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case(name) { continue }
+        if any { out.push(", ") }
+        out.push(h.value)
+        any = true
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// The type and subtype in lowercase, such as `text/html`. Empty when the header is missing or makes
+/// no sense.
+pub fn Head.mime(h: Head) -> str {
+    let all = find_header(h.headers, "content-type") ?? ""
+    let end = all.len()
+    for i in 0..all.len() {
+        if all.byte(i) == ';' {
+            end = i
+            break
+        }
+    }
+    let mime = std.text.ascii_lower_str(all[0..end].trim())
+    if mime.contains("/") { mime } else { "" }
+}
+
+/// The `charset` parameter, or empty.
+pub fn Head.charset(h: Head) -> str {
+    let all: str = (find_header(h.headers, "content-type") ?? "").to_owned()
+    let first = true
+    for part in all.split(";") {
+        let p: str = part.trim()
+        if !first && p.len() > 8 && p.is_char_boundary(8) && p[0..8].eq_ignore_ascii_case("charset=") {
+            let name = ""
+            for b in std.bytes.of_str(p[8..]) { if b > ' ' && b < 127 && b != '"' { name.push_byte(b) } }
+            return name
+        }
+        first = false
+    }
+    ""
+}
+
+/// The reference Chromium's. Playwright replaces it when a test asks for another device.
+pub const USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.0.0 Safari/537.36"
+
+priv fn accept_of(p: Purpose) -> str {
+    match p {
+        .Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        .Style => "text/css,*/*;q=0.1"
+        .Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        .Script | .Font | .Fetch | .Media | .Other => "*/*"
+    }
+}
+
+/// For `Sec-Fetch-Dest`.
+priv fn destination(p: Purpose) -> str {
+    match p {
+        .Document => "document"
+        .Script => "script"
+        .Style => "style"
+        .Image => "image"
+        .Font => "font"
+        .Media => "video"
+        .Fetch | .Other => "empty"
+    }
+}
+
+priv fn mode_name(m: Mode) -> str {
+    match m { .Navigate => "navigate", .NoCors => "no-cors", .Cors => "cors", .SameOrigin => "same-origin" }
+}
+
+/// Under the default policy, strict-origin-when-cross-origin.
+priv fn referrer(from: Url, to: Url) -> str {
+    if !from.is_http() || from.is_trustworthy() && !to.is_trustworthy() { return "" }
+    if !same_origin(from, to) { return "${from.origin()}/" }
+    Url { credentials: "", ..from.clone() }.without_fragment()
+}
+
+pub fn is_safe_method(m: view str) -> bool { m == "GET" || m == "HEAD" || m == "OPTIONS" }
+
+/// Whether the answer to `ask` at `url` belongs to somebody else. Once a redirect has led to a
+/// stranger, coming back doesn't help, which `strayed` tells.
+priv fn is_foreign(ask: Ask, url: Url, strayed: bool) -> bool { ask.from.scheme != "about" && (strayed || !same_origin(ask.from, url)) }
+
+/// Everything that goes out with a request but its cookies.
+priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    if ask.mode == .Navigate { out.push(Header { name: "Upgrade-Insecure-Requests", value: "1" }) }
+    out.push(Header { name: "User-Agent", value: user_agent.clone() })
+    out.push(Header { name: "Accept", value: accept_of(ask.purpose) })
+    out.push(Header { name: "Accept-Language", value: "en-US" })
+    if url.is_trustworthy() {
+        let site = if !ask.from.is_http() { if ask.mode == .Navigate { "none" } else { "cross-site" } }
+            else if !strayed && same_origin(ask.from, url) { "same-origin" }
+            else if same_site(ask.from, url) { "same-site" } else { "cross-site" }
+        out.push(Header { name: "Sec-Fetch-Site", value: move site })
+        out.push(Header { name: "Sec-Fetch-Mode", value: mode_name(ask.mode) })
+        if ask.mode == .Navigate { out.push(Header { name: "Sec-Fetch-User", value: "?1" }) }
+        out.push(Header { name: "Sec-Fetch-Dest", value: destination(ask.purpose) })
+    }
+    let referer = referrer(ask.from, url)
+    if !referer.is_empty() { out.push(Header { name: "Referer", value: move referer }) }
+    if ask.mode == .Cors && is_foreign(ask, url, strayed) || !is_safe_method(ask.method) && ask.from.is_http() {
+        out.push(Header { name: "Origin", value: origin_header(ask) })
+    }
+    for h in ask.headers { put_header(mut out, h.name, h.value) }
+    out
+}
+
+/// A file has no origin that a server could know.
+priv fn origin_header(ask: Ask) -> str { if ask.from.is_http() { ask.from.origin() } else { "null" } }
+
+/// https://fetch.spec.whatwg.org/#cors-safelisted-request-header
+priv fn is_simple_header(h: Header) -> bool {
+    let n = std.text.ascii_lower_str(h.name)
+    if h.value.len() > 128 { return false }
+    if n == "accept" || n == "accept-language" || n == "content-language" { return true }
+    if n == "range" { return h.value.starts_with("bytes=") }
+    if n != "content-type" { return false }
+    let mime: str = std.text.ascii_lower_str(h.value).split(";")[0].trim()
+    mime == "application/x-www-form-urlencoded" || mime == "multipart/form-data" || mime == "text/plain"
+}
+
+/// The names that a preflight has to ask about, in lowercase and sorted.
+priv fn unsafe_headers(ask: Ask) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in ask.headers {
+        if !is_simple_header(h) { out.push(std.text.ascii_lower_str(h.name)) }
+    }
+    out.sort()
+    out
+}
+
+priv fn needs_preflight(ask: Ask, url: Url, strayed: bool) -> bool {
+    ask.mode == .Cors && is_foreign(ask, url, strayed)
+        && (ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" || !unsafe_headers(ask).is_empty())
+}
+
+/// https://fetch.spec.whatwg.org/#cors-check. Answers what is wrong, in the words of Chromium's console,
+/// or empty.
+priv fn cors_problem(ask: Ask, headers: [Header]) -> str {
+    let origin = origin_header(ask)
+    let .Some(allowed) = joined_header(headers, "access-control-allow-origin") else {
+        return "No 'Access-Control-Allow-Origin' header is present on the requested resource."
+    }
+    let with_cookies = ask.credentials == .Include
+    if allowed == "*" {
+        if !with_cookies { return "" }
+        return "The value of the 'Access-Control-Allow-Origin' header in the response must not be the wildcard '*' when the request's credentials mode is 'include'."
+    }
+    if allowed != origin { return "The 'Access-Control-Allow-Origin' header has a value '$allowed' that is not equal to the supplied origin." }
+    if with_cookies && find_header(headers, "access-control-allow-credentials") != Option.Some("true") {
+        return "The value of the 'Access-Control-Allow-Credentials' header in the response is '' which must be 'true' when the request's credentials mode is 'include'."
+    }
+    ""
+}
+
+priv fn listed(headers: [Header], name: view str, item: view str, any_counts: bool) -> bool {
+    let all = joined_header(headers, name) ?? ""
+    for part in all.split(",") {
+        let p = part.trim()
+        if p.eq_ignore_ascii_case(item) || any_counts && p == "*" { return true }
+    }
+    false
+}
+
+/// The same for the answer to a preflight.
+priv fn preflight_problem(ask: Ask, status: u16, headers: [Header]) -> str {
+    let cors = cors_problem(ask, headers)
+    if !cors.is_empty() { return "Response to preflight request doesn't pass access control check: $cors" }
+    if status < 200 || status > 299 { return "Response to preflight request doesn't pass access control check: It does not have HTTP ok status." }
+    let any = ask.credentials != .Include
+    if ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" && !listed(headers, "access-control-allow-methods", ask.method, any) {
+        return "Method ${ask.method} is not allowed by Access-Control-Allow-Methods in preflight response."
+    }
+    for n in unsafe_headers(ask) {
+        if !listed(headers, "access-control-allow-headers", n, any && n != "authorization") {
+            return "Request header field $n is not allowed by Access-Control-Allow-Headers in preflight response."
+        }
+    }
+    ""
+}
+
+/// https://fetch.spec.whatwg.org/#port-blocking
+priv const BAD_PORTS: [u16; 82] = [
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119
+    123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080
+]
+
+/// Why `ask` may not go to `url` at all, or empty.
+priv fn refusal(ask: Ask, url: Url) -> str {
+    if url.scheme == "file" && ask.from.scheme != "file" && ask.from.scheme != "about" { return "net::ERR_ACCESS_DENIED" }
+    if ask.mode == .SameOrigin && !same_origin(ask.from, url) { return "net::ERR_FAILED" }
+    if url.is_http() && url.port is .Some(p) {
+        for b in BAD_PORTS { if b == p { return "net::ERR_UNSAFE_PORT" } }
+    }
+    ""
+}
+
+priv fn base64(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8_lossy(out[0..n])
+}
