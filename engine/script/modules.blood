@@ -17,7 +17,7 @@ priv struct Mod {
     request: nt.net.RequestId
     state: ModuleState
     value: Value
-    /// Why it is broken, until that is reported.
+    /// Why it is broken, for all that ask for it.
     problem: Option<Exception>
     /// The modules it imports, in the order of its requests.
     needs_mods: Vec<u32>
@@ -28,6 +28,10 @@ priv struct Mod {
 priv struct MapEntry { key: str, address: Option<str> }
 priv struct MapScope { prefix: str, entries: Vec<MapEntry> }
 
+/// A call of `import()` whose module is still loading.
+@derive(Copy)
+priv struct OpenImport { request: Value, module: u32 }
+
 pub struct Modules {
     priv rows: Vec<Mod>
     priv by_url: Map<str, u32>
@@ -35,9 +39,10 @@ pub struct Modules {
     priv scopes: Vec<MapScope>
     /// Promises of modules that were run. A rejection of one is an error of the page, not of a promise.
     priv runs: Vec<Value>
+    priv imports_open: Vec<OpenImport>
 }
 
-pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], runs: [] } }
+pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], runs: [], imports_open: [] } }
 
 // Specifiers
 
@@ -134,11 +139,25 @@ pub fn Modules.add_map(mut m: Modules, text: str, base: nt.net.Url) fails { std.
 pub fn add_import_map(h: Host, text: str) needs { Js } {
     let base = h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
     let done = h.realm({ mut r => (try r.modules.add_map(text, base)).is_ok() })
-    if done != .Some(true) { report(h, plain_error("Uncaught SyntaxError: Failed to parse import map: invalid JSON", base.href())) }
+    if done != .Some(true) { report(h, made_error(h, "SyntaxError", "Failed to parse import map: invalid JSON", base.href())) }
 }
 
-priv fn plain_error(move message: str, move url: str) -> Exception needs { Js } {
-    Exception { value: Js.text(message), message, url, line: 1, column: 1, stack: "" }
+/// An error that the engine found, as if a script had thrown it.
+priv fn made_error(h: Host, kind: view str, message: view str, move url: str) -> Exception needs { Js } {
+    Exception { value: error_value(h, kind, message), message: "$kind: $message", url, line: 1, column: 1, stack: "" }
+}
+
+/// A new error object of the page. The caller drops it.
+priv fn error_value(h: Host, kind: view str, message: view str) -> Value needs { Js } {
+    let world = main_world(h)
+    let text = Js.text(message)
+    defer Js.drop_value(text)
+    let made = try {
+        let make = Js.run(world, "message => new $kind(message)", "", 1)?
+        defer Js.drop_value(make)
+        Js.call(world, make, text, [text])?
+    } catch { Exception { value, .. } => value }
+    made
 }
 
 // The graph
@@ -180,7 +199,7 @@ priv fn compile(h: Host, id: u32, source: view str, base: nt.net.Url, node: nt.b
                     .Ok(u) => found.push(module_at(h, u, node))
                     .Err(why) => {
                         Js.drop_value(value)
-                        return break_module(h, id, plain_error("Uncaught TypeError: $why", url.clone()))
+                        return break_module(h, id, made_error(h, "TypeError", why, url.clone()))
                     }
                 }
             }
@@ -258,8 +277,16 @@ pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, 
     compile(h, id, source, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), node)
 }
 
-/// Links and runs a module whose graph is complete. False when a part of it could not be loaded.
-pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
+priv enum Linked {
+    Ready { module: Value }
+    /// A part of the graph could not be loaded.
+    Missing
+    /// A part of the graph doesn't compile. The caller drops the value.
+    Broken { problem: Exception }
+}
+
+/// Links all of a graph that is complete.
+priv fn link(h: Host, root: u32) -> Linked needs { Js } {
     let parts = h.realm() { mut r =>
         let problem: Option<Exception> = .None
         let missing = false
@@ -271,7 +298,9 @@ pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
             match r.modules.rows[at].state {
                 .Missing | .Loading => { missing = true }
                 .Broken => {
-                    if !broken { problem = std.mem.replace(mut r.modules.rows[at].problem, .None) }
+                    if !broken && r.modules.rows[at].problem is .Some(e) {
+                        problem = .Some(Exception { value: e.value, message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone() })
+                    }
                     broken = true
                 }
                 .Ready => {}
@@ -287,13 +316,26 @@ pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
         }
         (missing, broken, problem, links, r.modules.rows[root.to_u64()].value)
     }
-    let .Some((missing, broken, problem, links, value)) = move parts else { return false }
-    if missing { return false }
-    if broken {
-        if problem is .Some(e) { report(h, move e) }
-        return true
+    let .Some((missing, _, problem, links, module)) = move parts else { return .Missing }
+    if missing { return .Missing }
+    if problem is .Some(e) {
+        e.value = Js.keep(e.value)
+        return .Broken { problem: move e }
     }
-    for (module, to) in links { Js.link_module(module, to) }
+    for (each, to) in links { Js.link_module(each, to) }
+    .Ready { module }
+}
+
+/// Runs a module whose graph is complete. False when a part of it could not be loaded.
+pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
+    let value = match link(h, root) {
+        .Ready { module } => module
+        .Missing => { return false }
+        .Broken { problem } => {
+            report(h, move problem)
+            return true
+        }
+    }
     let _ = h.realm({ mut r => r.depth += 1 })
     match try Js.evaluate_module(main_world(h), value) {
         .Ok(promise) => { let _ = h.realm({ mut r => r.modules.runs.push(promise) }) }
@@ -301,6 +343,76 @@ pub fn run_module(h: Host, root: u32) -> bool needs { Js } {
     }
     leave(h)
     true
+}
+
+/// Takes the calls of `import()` that scripts made. Answers whether that ran JavaScript.
+pub fn start_imports(h: Host) -> bool needs { Js } {
+    let asked: Vec<Import> = []
+    Js.take_imports(h.group, mut asked)
+    if asked.is_empty() { return false }
+    let ran = false
+    let page_base = h.page.with({ mut p => (p.url.href(), p.base_url.clone(), p.doc.handle(nt.dom.ROOT)) })
+    let .Some((page_url, base_url, document)) = move page_base else {
+        for i in asked { Js.drop_value(i.request) }
+        return false
+    }
+    for i in asked {
+        // Handlers in attributes and strings given to timers have no address, or the page's.
+        let own: Option<nt.net.Url> = if i.referrer.is_empty() || i.referrer == page_url { .None } else { nt.net.Url.parse(i.referrer, .None) }
+        let to: Result<str, str> = if i.world == main_world(h) { 
+            h.realm({ mut r => match own { .Some(u) => r.modules.resolve(i.specifier, u), .None => r.modules.resolve(i.specifier, base_url) } }) ?? Result.Err("")
+        } else { Result.Err("import() works only in the page's own world") }
+        match to {
+            .Ok(url) => {
+                let module = module_at(h, url, document)
+                let _ = h.realm({ mut r => r.modules.imports_open.push(OpenImport { request: i.request, module }) })
+            }
+            .Err(why) => {
+                refuse(h, i.request, why)
+                ran = true
+            }
+        }
+    }
+    finish_imports(h) || ran
+}
+
+priv fn refuse(h: Host, request: Value, why: view str) needs { Js } {
+    let error = error_value(h, "TypeError", why)
+    Js.fail_import(request, error)
+    Js.drop_value(error)
+}
+
+/// Settles the calls of `import()` whose modules have arrived. Answers whether there were any.
+pub fn finish_imports(h: Host) -> bool needs { Js } {
+    let some = false
+    while true {
+        let next = h.realm() { mut r =>
+            match r.modules.imports_open.find_index({ i => r.modules.is_complete(i.module) }) {
+                .Some(at) => (try r.modules.imports_open.remove(at)).ok()
+                .None => Option.None
+            }
+        }
+        let .Some(.Some(i)) = next else { return some }
+        some = true
+        match link(h, i.module) {
+            .Ready { module } => {
+                let _ = h.realm({ mut r => r.depth += 1 })
+                Js.finish_import(i.request, module)
+                leave(h)
+            }
+            .Missing => {
+                let url = h.realm({ mut r => r.modules.rows[i.module.to_u64()].url.clone() }) ?? ""
+                refuse(h, i.request, "Failed to fetch dynamically imported module: $url")
+                checkpoint(h)
+            }
+            .Broken { problem } => {
+                Js.fail_import(i.request, problem.value)
+                Js.drop_value(problem.value)
+                checkpoint(h)
+            }
+        }
+    }
+    some
 }
 
 /// Whether a rejected promise is that of a module script.
@@ -314,4 +426,14 @@ pub fn is_module_run(h: Host, promise: Value) -> bool needs { Js } {
         }
     }
     false
+}
+
+/// Appends the values that must be dropped with the page.
+pub fn Modules.held(m: Modules, mut out: Vec<Value>) {
+    for row in m.rows {
+        out.push(row.value)
+        if row.problem is .Some(e) { out.push(e.value) }
+    }
+    for v in m.runs { out.push(v) }
+    for i in m.imports_open { out.push(i.request) }
 }
