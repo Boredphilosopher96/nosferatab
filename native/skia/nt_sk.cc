@@ -253,7 +253,7 @@ enum Op : uint32_t {
   kImageTiles = 40, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
@@ -683,7 +683,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kClipInk: clip_ink(canvas, p, n); break;
     case kImage: draw_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5), word(p, 9)); break;
     case kImageTiles:
-      draw_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)});
+      draw_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
       break;
     case kTransform3d: {
       float m[9];
@@ -884,7 +884,7 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
     switch (head & 0xff) {
       case kImage: prepare_image(canvas, word(p, 0), rect_at(p, 1), rect_at(p, 5), word(p, 9)); break;
       case kImageTiles:
-        prepare_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)});
+        prepare_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
         break;
       case kSave: case kRestore: case kTransform: case kClipRect: case kClipRRect: case kTransform3d: draw(canvas, head & 0xff, p, head >> 8); break;
       // Their effects reach further than they draw, but where doesn't matter for the size.

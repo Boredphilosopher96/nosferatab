@@ -1,0 +1,266 @@
+/// `border-image`, after nine_piece_image_grid.cc and nine_piece_image_painter.cc in Blink. Two corners
+/// and what lies between them make a row, so an image is cut into nine pieces.
+namespace nt.paint
+
+/// Copies of one piece of a gradient. A page could ask for one per px of a huge box.
+priv const MAX_COPIES: u32 = 10_000
+
+@derive(Copy, Eq)
+priv enum Rule { Stretch, Repeat, Round, Space }
+
+/// One side: how much of the image it takes, and how many px it is wide.
+@derive(Copy)
+priv struct Strip { slice: f32, width: i32 }
+
+priv fn Strip.shows(s: Strip) -> bool { s.slice > 0.0 && s.width > 0 }
+priv fn Strip.scale(s: Strip) -> f32 { if s.shows() { s.width.to_f32() / s.slice } else { 1.0 } }
+
+/// What the pieces are cut from.
+priv enum Sheet { Picture { x: Picture }, Gradient { g: Gradient, size: PointF } }
+
+priv struct Pieces { sheet: Sheet, how: u32 }
+
+@derive(Copy, Eq)
+priv enum Fate {
+    /// There is none, or it failed: the ordinary border shows.
+    Plain
+    /// Not here yet, so the border stays empty.
+    Waits
+    Shows
+}
+
+priv fn border_image_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Option<view nt.css.Value> { rare_value(styles, id, nt.css.prop.BORDER_IMAGE_SOURCE) }
+
+/// Value `side` of up to four, counted from the top.
+priv fn of_four(v: nt.css.Value, side: u64) -> view nt.css.Value {
+    let .List { sep: .Space, items } = v else { return v }
+    // `fill` can stand at either end of the slices.
+    let first: u64 = if items[0].is_kw(nt.css.kw.FILL) { 1 } else { 0 }
+    let n = items.len() - first
+    if n > 1 && items[items.len() - 1].is_kw(nt.css.kw.FILL) { n -= 1 }
+    let k = match side {
+        0 => 0u64
+        1 => if n > 1 { 1 } else { 0 }
+        2 => if n > 2 { 2 } else { 0 }
+        _ => if n > 3 { 3 } else if n > 1 { 1 } else { 0 }
+    }
+    items[first + k]
+}
+
+/// ComputeEdgeSlice. `one` is a CSS px in pixels of the image.
+priv fn slice_of(v: nt.css.Value, one: f32, most: f32) -> f32 {
+    let n: f32 = 1.0
+    let is_share = true
+    if v is .Num { value, unit } {
+        is_share = unit == .Percent
+        n = value.to_f32()
+    }
+    let r = minf(if is_share { n * most / 100.0 } else { n * one }, most)
+    // Through 1/64 px and back.
+    (r * 64.0).round() / 64.0
+}
+
+/// ComputeEdgeWidth. `auto` is the slice in CSS px.
+priv fn width_of(v: nt.css.Value, border: i32, auto: f32, extent: i32) -> nt.base.Lu {
+    if v is .Num { value, unit } && unit is .Number | .Integer { return nt.base.Lu.from_f64((value.to_f32() * border.to_f32()).to_f64()) }
+    if span_of(v, 1.0) is .Some(s) { return nt.base.Lu.from_f64(s.px.to_f64() + s.percent.to_f64() * extent.to_f64() / 100.0) }
+    nt.base.Lu.from_f64(auto.to_f64())
+}
+
+/// SnapEdgeWidths, for two sides that face each other.
+priv fn snapped_pair(a: nt.base.Lu, b: nt.base.Lu, extent: i32) -> (i32, i32) {
+    if nt.base.Lu.from_px(extent).sub(a.add(b)).raw <= 1 { return (a.round(), extent - a.round()) }
+    (a.floor(), b.floor())
+}
+
+priv fn rule_of(v: nt.css.Value) -> Rule {
+    if v.is_kw(nt.css.kw.REPEAT) { return .Repeat }
+    if v.is_kw(nt.css.kw.ROUND) { return .Round }
+    if v.is_kw(nt.css.kw.SPACE) { return .Space }
+    .Stretch
+}
+
+/// NinePieceImagePainter::Paint. `place` is the border box, `widths` are those of the border.
+priv fn paint_border_image(
+    mut l: List, mut ledger: nt.base.Ledger, images: nt.image.Images, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId
+    place: nt.base.Rect, widths: [i32; 4], edges: u8
+) -> Fate {
+    let .Some(source) = border_image_of(styles, id) else { return .Plain }
+    let .Some(c) = chosen(source, images.dpr) else { return .Plain }
+    let g = styles.rare_of(id)
+    let area = place
+    if g.get(nt.css.prop.BORDER_IMAGE_OUTSET) is .Some(v) {
+        let out: [nt.base.Lu; 4] = [ZERO; 4]
+        for side in 0..4u64 {
+            let x = of_four(v, side)
+            out[side] = if x is .Num { value, unit } && unit is .Number | .Integer { nt.base.Lu.from_f64((value.to_f32() * widths[side].to_f32()).to_f64()) }
+                else if span_of(x, 1.0) is .Some(s) { nt.base.Lu.from_f64(s.px.to_f64()) } else { ZERO }
+        }
+        area = nt.base.Rect { x: place.x.sub(out[3]), y: place.y.sub(out[0]), w: place.w.add(out[1]).add(out[3]), h: place.h.add(out[0]).add(out[2]) }
+    }
+    let box = area.pixel_snapped()
+    // In pixels of the image, turned upright. `one` is a CSS px in them.
+    let size = PointF { x: area.w.to_f64().to_f32(), y: area.h.to_f64().to_f32() }
+    let one: f32 = 1.0
+    let sheet = if c.image is .Url(address) {
+        let .Some(row) = images.find(images.key_of(address)) else {
+            ledger.note(.Paint, .Visual, "paint.border-image", node)
+            return .Waits
+        }
+        if images.get(row).state == .Loading { return .Waits }
+        let .Some(x) = ready_picture(images, row, c.density) else { return .Plain }
+        let (w, h) = x.info.natural()
+        size = PointF { x: w.to_f32(), y: h.to_f32() }
+        one = c.density
+        Sheet.Picture { x }
+    } else {
+        let .Some(x) = gradient_in(styles, id, c.image, size.x, size.y) else {
+            if !c.image.is_kw(nt.css.kw.NONE) { ledger.note(.Paint, .Visual, "paint.border-image", node) }
+            return .Plain
+        }
+        Sheet.Gradient { g: x, size }
+    }
+    if size.x <= 0.0 || size.y <= 0.0 || box.w <= 0 || box.h <= 0 { return .Shows }
+
+    let slices = g.get(nt.css.prop.BORDER_IMAGE_SLICE)
+    let wanted = g.get(nt.css.prop.BORDER_IMAGE_WIDTH)
+    let whole = nt.css.Value.num(100.0, .Percent)
+    let once = nt.css.Value.num(1.0, .Number)
+    let strips: [Strip; 4] = [Strip { slice: 0.0, width: 0 }; 4]
+    let used: [nt.base.Lu; 4] = [ZERO; 4]
+    for side in 0..4u64 {
+        let extent = if side % 2 == 0 { size.y } else { size.x }
+        strips[side].slice = match slices { .Some(v) => slice_of(of_four(v, side), one, extent), .None => slice_of(whole, one, extent) }
+        // The cut sides of a box that is broken over lines have no border.
+        if edges & [1u8, 2, 4, 8][side] == 0 { continue }
+        let auto = strips[side].slice / one
+        let length = if side % 2 == 0 { box.h } else { box.w }
+        used[side] = match wanted { .Some(v) => width_of(of_four(v, side), widths[side], auto, length), .None => width_of(once, widths[side], auto, length) }
+    }
+    let across = used[1].add(used[3]).to_f64().to_f32()
+    let down = used[0].add(used[2]).to_f64().to_f32()
+    let shrink = minf(if across > 0.0 { box.w.to_f32() / across } else { 1.0 }, if down > 0.0 { box.h.to_f32() / down } else { 1.0 })
+    if shrink < 1.0 { for side in 0..4u64 { used[side] = nt.base.Lu.from_f64((used[side].to_f64().to_f32() * shrink).to_f64()) } }
+    let (left, right) = snapped_pair(used[3], used[1], box.w)
+    let (top, bottom) = snapped_pair(used[0], used[2], box.h)
+    strips[0].width = top
+    strips[1].width = right
+    strips[2].width = bottom
+    strips[3].width = left
+
+    let (rule_x, rule_y) = (Rule.Stretch, Rule.Stretch)
+    if g.get(nt.css.prop.BORDER_IMAGE_REPEAT) is .Some(v) {
+        rule_x = rule_of(of_four(v, 0))
+        rule_y = rule_of(of_four(v, 1))
+    }
+    let fills = false
+    if slices is .Some(.List { items, .. }) { for x in items { if x.is_kw(nt.css.kw.FILL) { fills = true } } }
+
+    let p = Pieces { sheet: move sheet, how: sampling_of(styles, id) }
+    // The lines between the pieces, in the image and on the page. Slices of more than half overlap.
+    let (t, r, b, s) = (strips[0], strips[1], strips[2], strips[3])
+    let (x0, y0) = (box.x.to_f32(), box.y.to_f32())
+    let mid_from = PointF { x: size.x - (s.slice + r.slice), y: size.y - (t.slice + b.slice) }
+    let mid_to = PointF { x: (box.w - (left + right)).to_f32(), y: (box.h - (top + bottom)).to_f32() }
+    let (sx, sy) = (size.x - r.slice, size.y - b.slice)
+    let (dx, dy) = (x0 + (box.w - right).to_f32(), y0 + (box.h - bottom).to_f32())
+    let (tw, rw, bw, sw) = (top.to_f32(), right.to_f32(), bottom.to_f32(), left.to_f32())
+    if t.shows() && s.shows() { p.put(mut l, RectF { x: 0.0, y: 0.0, w: s.slice, h: t.slice }, RectF { x: x0, y: y0, w: sw, h: tw }) }
+    if b.shows() && s.shows() { p.put(mut l, RectF { x: 0.0, y: sy, w: s.slice, h: b.slice }, RectF { x: x0, y: dy, w: sw, h: bw }) }
+    if s.shows() && mid_from.y > 0.0 && mid_to.y > 0.0 {
+        p.tile(mut l, RectF { x: 0.0, y: t.slice, w: s.slice, h: mid_from.y }, RectF { x: x0, y: y0 + tw, w: sw, h: mid_to.y }, at(s.scale(), s.scale()), .Stretch, rule_y)
+    }
+    if t.shows() && r.shows() { p.put(mut l, RectF { x: sx, y: 0.0, w: r.slice, h: t.slice }, RectF { x: dx, y: y0, w: rw, h: tw }) }
+    if b.shows() && r.shows() { p.put(mut l, RectF { x: sx, y: sy, w: r.slice, h: b.slice }, RectF { x: dx, y: dy, w: rw, h: bw }) }
+    if r.shows() && mid_from.y > 0.0 && mid_to.y > 0.0 {
+        p.tile(mut l, RectF { x: sx, y: t.slice, w: r.slice, h: mid_from.y }, RectF { x: dx, y: y0 + tw, w: rw, h: mid_to.y }, at(r.scale(), r.scale()), .Stretch, rule_y)
+    }
+    if t.shows() && mid_from.x > 0.0 && mid_to.x > 0.0 {
+        p.tile(mut l, RectF { x: s.slice, y: 0.0, w: mid_from.x, h: t.slice }, RectF { x: x0 + sw, y: y0, w: mid_to.x, h: tw }, at(t.scale(), t.scale()), rule_x, .Stretch)
+    }
+    if b.shows() && mid_from.x > 0.0 && mid_to.x > 0.0 {
+        p.tile(mut l, RectF { x: s.slice, y: sy, w: mid_from.x, h: b.slice }, RectF { x: x0 + sw, y: dy, w: mid_to.x, h: bw }, at(b.scale(), b.scale()), rule_x, .Stretch)
+    }
+    if fills && mid_from.x > 0.0 && mid_from.y > 0.0 && mid_to.x > 0.0 && mid_to.y > 0.0 {
+        let k = at(if t.shows() { t.scale() } else { b.scale() }, if s.shows() { s.scale() } else { r.scale() })
+        if rule_x == .Stretch { k.x = mid_to.x / mid_from.x }
+        if rule_y == .Stretch { k.y = mid_to.y / mid_from.y }
+        p.tile(mut l, RectF { x: s.slice, y: t.slice, w: mid_from.x, h: mid_from.y }, RectF { x: x0 + sw, y: y0 + tw, w: mid_to.x, h: mid_to.y }, k, rule_x, rule_y)
+    }
+    .Shows
+}
+
+/// Draws `from`, a part of the sheet, over `to`.
+priv fn Pieces.put(p: Pieces, mut l: List, from: RectF, to: RectF) {
+    match p.sheet {
+        .Picture { x } => l.image(x.id, x.source(from), to, p.how)
+        .Gradient { g, size } => {
+            l.save()
+            l.clip_rect(to, 0)
+            let across = to.w.to_f64() / from.w.to_f64()
+            let down = to.h.to_f64() / from.h.to_f64()
+            l.transform(Matrix { m: [across, 0.0, to.x.to_f64() - from.x.to_f64() * across, 0.0, down, to.y.to_f64() - from.y.to_f64() * down, 0.0, 0.0, 1.0] })
+            let all = RectF { x: 0.0, y: 0.0, w: size.x, h: size.y }
+            l.gradient(RRect.sharp(all), all, at(0.0, 0.0), g)
+            l.restore()
+        }
+    }
+}
+
+/// How copies `one` long lie along `room`: their length, where the first starts, the step from one to
+/// the next. `None` when not even one fits.
+priv fn copies(rule: Rule, room: f32, one: f32) -> Option<(f32, f32, f32)> {
+    match rule {
+        .Stretch => .Some((one, 0.0, one))
+        .Round => {
+            let n = maxf((room / one).round(), 1.0)
+            .Some((room / n, 0.0, room / n))
+        }
+        // One copy sits in the middle.
+        .Repeat => {
+            let middle = (room - one) / 2.0
+            .Some((one, middle - (middle / one).ceil() * one, one))
+        }
+        .Space => {
+            let n = (room / one).floor()
+            if n < 1.0 { return .None }
+            let gap = (room - one * n) / (n + 1.0)
+            .Some((one, gap, one + gap))
+        }
+    }
+}
+
+/// PaintPieces, for what isn't a corner.
+priv fn Pieces.tile(p: Pieces, mut l: List, from: RectF, to: RectF, scale: PointF, rule_x: Rule, rule_y: Rule) {
+    if rule_x == .Stretch && rule_y == .Stretch {
+        p.put(mut l, from, to)
+        return
+    }
+    let .Some((w, x, step_x)) = copies(rule_x, to.w, if rule_x == .Stretch { to.w } else { from.w * scale.x }) else { return }
+    let .Some((h, y, step_y)) = copies(rule_y, to.h, if rule_y == .Stretch { to.h } else { from.h * scale.y }) else { return }
+    if !(step_x > 0.0) || !(step_y > 0.0) { return }
+    if p.sheet is .Picture { x: picture } {
+        let source = picture.source(from)
+        let k = at(w / source.w, h / source.h)
+        // Whole pixels are repeated, also where the slices cut through some.
+        let (left, top) = (source.x.floor(), source.y.floor())
+        let part = RectF { x: left, y: top, w: (source.x + source.w).ceil() - left, h: (source.y + source.h).ceil() - top }
+        let first = at(to.x + x + (left - source.x) * k.x, to.y + y + (top - source.y) * k.y)
+        l.image_tiles(picture.id, p.how, RRect.sharp(to), first, k, at(maxf(step_x - w, 0.0), maxf(step_y - h, 0.0)), part)
+        return
+    }
+    let columns = ((to.w - x) / step_x - 0.001).ceil()
+    let rows = ((to.h - y) / step_y - 0.001).ceil()
+    if columns * rows > MAX_COPIES.to_f32() {
+        p.put(mut l, from, to)
+        return
+    }
+    l.save()
+    l.clip_rect(to, 0)
+    for j in 0..rows.to_u32() {
+        for i in 0..columns.to_u32() {
+            p.put(mut l, from, RectF { x: to.x + x + step_x * i.to_f32(), y: to.y + y + step_y * j.to_f32(), w, h })
+        }
+    }
+    l.restore()
+}
