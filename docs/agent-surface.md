@@ -1,0 +1,100 @@
+# Agent surface
+
+## The problem
+
+**A person looks at a page and sees at once that the button is 2 px too low. What does an agent see?**
+
+A picture, some thousands of tokens, and no reason. It then guesses which rule is at fault, edits,
+and takes another picture. The surface below is built to answer the next question in the same reply:
+*what* differs, *where* it is in the document, and *which line of CSS* did it.
+
+Four rules shape every command:
+
+1. **Small by default.** Text first, pictures on request, and a `since` marker to get only news.
+2. **No sleeping.** The engine knows when nothing is left to do, so waiting is a condition and never
+   a duration.
+3. **Repeatable.** Virtual time, a fixed random seed and fixed fonts are the default for tests.
+4. **Errors say what to do.** `covered: #save is under div.modal, close it or click there`.
+
+## Four ways in, one set of commands
+
+All of them translate to `nt.proto.Command`.
+
+| Front end | For | Package |
+|---|---|---|
+| `nosferatab mcp` | Agents, over stdio | `nt.mcp` |
+| `nosferatab serve --port 9222` | Playwright and Puppeteer, over CDP | `nt.cdp` |
+| `nosferatab <command>` | Scripts and CI | `app` |
+| `nosferatab run steps.json` | A whole flow in one call | `app` |
+
+## Commands for agents
+
+| Tool | Answer |
+|---|---|
+| `open` | Status, title, console errors, failed requests, time to load, ledger |
+| `act` | One or more clicks, fills, key presses, scrolls. Waits until the target can be used, as Playwright does. Replies with what changed on the page |
+| `snapshot` | The accessibility tree as an indented outline with references such as `e12` |
+| `screenshot` | A PNG of the viewport, page or one element, with `exact` or the list of gaps |
+| `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
+| `layout` | Box model, position, what clips it, what covers it, and why it has this size |
+| `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
+| `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
+| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with their call sites; heap |
+| `video` | An MP4, plus a contact sheet of key frames, because an agent can read a sheet and not a video |
+| `evaluate` | Runs JavaScript in the page |
+| `advance` | Moves virtual time, for animations and timers |
+
+`diff` is the one that no other tool can answer well, because only the engine knows both the pixels
+and their cause:
+
+```text
+diff vs baseline/checkout.png: 1 region, 1,204 px
+  [312,480 148x36]  button#pay  e12
+    padding-top   12px -> 10px     styles/button.css:14  .btn
+    y             480 -> 478       follows from padding-top
+```
+
+## Playwright
+
+**Can an existing Playwright script run unchanged?** That is the goal, reached through CDP:
+
+```js
+const browser = await chromium.connectOverCDP('http://localhost:9222');
+```
+
+`chromium.launch({ executablePath })` should work too, once we accept Chromium's launch flags and
+`--remote-debugging-pipe`.
+
+What it needs from us, in order:
+
+1. **Targets and contexts:** `Browser`, `Target` with flat sessions, `Page` lifecycle events.
+2. **Isolated worlds.** Playwright runs its own selector engine inside the page, in a second global
+   object on the same document. That is why `Js` has worlds from the start.
+3. **`Runtime`:** V8's own inspector answers this domain, and `Debugger` and `Profiler` as well.
+4. **Input and geometry:** `Input.dispatch*`, `DOM.getContentQuads`, `DOM.scrollIntoViewIfNeeded`.
+5. **`Network` and `Fetch`** for `page.route`, then `Page.captureScreenshot`, `Emulation`,
+   `Accessibility`, `Page.startScreencast`.
+
+A command we don't support gets an error that names it, never an empty success. Success is measured
+with a set of ordinary Playwright scripts that must pass on both browsers.
+
+## Waiting
+
+| Condition | Meaning |
+|---|---|
+| `load` | The `load` event has fired |
+| `idle` | `load`, plus no request in flight, no timer due within 50 ms, and no task queued |
+| `stable` | `idle`, plus fonts and images are ready and two frames in a row are identical |
+
+With virtual time, `idle` jumps over waits instead of sitting through them, so a 300 ms transition
+costs only the frames we ask for.
+
+## Command line for milestone 1
+
+```text
+nosferatab capture URL --viewport 1280x720 --dpr 1 --out DIR [--full-page] [--wait load|idle]
+```
+
+It writes `screenshot.png`, `geometry.json`, `styles.json` and `report.json`. `harness/CONTRACT.md`
+defines the first three. `report.json` holds the ledger, console, requests and stage times. Exit codes:
+0 done, 2 bad arguments, 3 load failed, 4 timed out.
