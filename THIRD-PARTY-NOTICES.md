@@ -13,4 +13,8 @@
   `script_run_iterator_test.cc` and `symbols_iterator_test.cc`, under the same BSD license.
 - `engine/text/segment.blood` follows the emoji grammar of google/emoji-segmenter (Apache License 2.0,
   https://www.apache.org/licenses/LICENSE-2.0).
+- `engine/brotli/tables.blood` is generated from google/brotli, and `engine/text/woff.blood` follows
+  google/woff2 (both MIT, https://opensource.org/license/mit).
+- `engine/text/woff_tests.blood` has three glyphs of the Inter typeface, SIL Open Font License 1.1
+  (https://openfontlicense.org).
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.

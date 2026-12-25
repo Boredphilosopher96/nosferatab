@@ -27,6 +27,7 @@
 #include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontMgr.h"
+#include "include/core/SkFontParameters.h"
 #include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkMaskFilter.h"
@@ -46,6 +47,7 @@
 #include "include/encode/SkPngEncoder.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
+#include "include/ports/SkTypeface_mac.h"
 #else
 #include "include/ports/SkFontMgr_fontconfig.h"
 #include "include/ports/SkFontScanner_FreeType.h"
@@ -147,10 +149,15 @@ Early &early() { static auto *e = new Early; return *e; }
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
-  // Without a pixel geometry this draws gray, but on macOS with the weight that LCD text has there,
-  // which is what Chromium shows.
+#ifdef __APPLE__
+  // As font_platform_data_mac.mm. Without a pixel geometry this draws gray, but with the weight that
+  // LCD text has. Skia calls that weight hinting here.
   r.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+  r.setHinting(SkFontHinting::kNormal);
+#else
+  r.setEdging(SkFont::Edging::kAntiAlias);
   r.setHinting(SkFontHinting::kNone);
+#endif
   r.setSubpixel(true);
   r.setEmbeddedBitmaps(false);
   r.setEmbolden(f.bold);
@@ -330,6 +337,21 @@ SkRRect spread_by(const SkRRect &r, float spread) {
   return out;
 }
 
+// The paint of glyphs. Chromium on Linux reads fonts with Fontations, which fills outlines with Skia's
+// own rasterizer, and this Skia has only FreeType, whose edges differ by up to 25%. A path effect makes
+// Skia fill the outline itself. Dashes do nothing to a filled shape, so nothing else changes, and every
+// pixel is then the same as Chromium's.
+SkPaint ink(uint32_t rgba) {
+  SkPaint p = fill(rgba);
+#ifndef __APPLE__
+  static SkPathEffect *own = [] {
+    static constexpr float kDash[] = {1, 1};
+    return SkDashPathEffect::Make(kDash, 0).release();
+  }();
+  p.setPathEffect(sk_ref_sp(own));
+#endif
+  return p;
+}
 struct Glyphs {
   std::vector<SkGlyphID> ids;
   std::vector<SkPoint> at;
@@ -349,7 +371,7 @@ const Glyphs &glyphs_at(const uint8_t *p, size_t i, size_t n) {
 void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
   auto f = fonts().get(word(p, 0));
   const Glyphs &g = glyphs_at(p, 3, n);
-  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), fill(word(p, 2)));
+  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), ink(word(p, 2)));
 }
 // As TextPainter::ClipDecorationLine: a line leaves room around the glyphs that it crosses.
 void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
@@ -467,7 +489,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kClipRect: canvas.clipRect(rect_at(p, 0), clip_op(word(p, 4)), word(p, 4) & 1); break;
     case kClipRRect: canvas.clipRRect(rrect_at(p, 0), clip_op(word(p, 12)), word(p, 12) & 1); break;
-    case kClipPath: canvas.clipPath(path_at(p, 1, n, 0), clip_op(word(p, 0)), word(p, 0) & 1); break;
+    case kClipPath: canvas.clipPath(path_at(p, 1, n, word(p, 0) >> 2 & 1), clip_op(word(p, 0)), word(p, 0) & 1); break;
     case kFillRect: canvas.drawRect(rect_at(p, 0), fill(word(p, 4))); break;
     case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
     case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
@@ -575,6 +597,77 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
   return with_style(system_fonts()->matchFamilyStyleCharacter(name.isEmpty() ? nullptr : name.c_str(), want, tags, locale_len ? 1 : 0, SkUnichar(cp)), weight, slant);
 }
 uint32_t nt_sk_font_add(const uint8_t *p, size_t n) { return number_of(system_fonts()->makeFromData(SkData::MakeWithCopy(p, n)), false, false); }
+uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
+#ifdef __APPLE__
+  // As MatchUniqueFont in font_matcher_mac.mm. CoreText always answers with something.
+  CFStringRef want = CFStringCreateWithBytes(nullptr, p, CFIndex(n), kCFStringEncodingUTF8, false);
+  if (!want) return 0;
+  CTFontRef font = CTFontCreateWithName(want, 0, nullptr);
+  bool same = false;
+  for (CFStringRef name : {CTFontCopyPostScriptName(font), CTFontCopyFullName(font)}) {
+    if (!name) continue;
+    same |= CFStringCompare(name, want, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    CFRelease(name);
+  }
+  uint32_t id = same ? number_of(SkMakeTypefaceFromCTFont(font), false, false) : 0;
+  CFRelease(font);
+  CFRelease(want);
+  return id;
+#else
+  (void)p, (void)n;
+  return 0;
+#endif
+}
+uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, uint32_t flags) {
+  auto f = fonts().get(font);
+  if (!f) return 0;
+  using Axis = SkFontParameters::Variation::Axis;
+  bool bold = flags & NT_SK_EMBOLDEN, slanted = flags & NT_SK_SKEW;
+  int count = f->face->getVariationDesignParameters({});
+  std::vector<Axis> axes(size_t(std::max(count, 0)));
+  if (!axes.empty()) axes.resize(size_t(std::clamp(f->face->getVariationDesignParameters(axes), 0, count)));
+  if (axes.empty()) return number_of(f->face, bold, slanted);
+  // The first of each, as in GetTypefaceAxes.
+  auto find = [&](SkFourByteTag tag) -> const Axis * {
+    for (const Axis &a : axes) if (a.tag == tag) return &a;
+    return nullptr;
+  };
+  std::vector<SkFontArguments::VariationPosition::Coordinate> at;
+  if (const Axis *a = find(SkSetFourByteTag('w', 'g', 'h', 't')); a && a->min <= a->max) {
+    if (flags & NT_SK_WEIGHT_AUTO) {
+      bold = bold && !(a->max > 400);
+      weight = std::clamp(weight, a->min, a->max);
+    }
+    at.push_back({a->tag, weight});
+  }
+  if (const Axis *a = find(SkSetFourByteTag('w', 'd', 't', 'h')); a && a->min <= a->max)
+    at.push_back({a->tag, flags & NT_SK_STRETCH_AUTO ? std::clamp(stretch, a->min, a->max) : stretch});
+  const Axis *ital = find(SkSetFourByteTag('i', 't', 'a', 'l')), *slnt = find(SkSetFourByteTag('s', 'l', 'n', 't'));
+  bool italic = flags & NT_SK_ITALIC && ital && ital->min <= 1 && ital->max >= 1;
+  if (ital) at.push_back({ital->tag, italic ? 1.f : 0.f});
+  if (italic) slanted = false;
+  if (slnt && slnt->min <= slnt->max) {
+    // OpenType turns the other way than CSS.
+    float angle = slope == 0 ? 0 : -slope;
+    if (italic) {
+      angle = slnt->def;
+    } else if (flags & NT_SK_SLOPE_AUTO) {
+      angle = std::clamp(angle, slnt->min, slnt->max);
+      slanted = slanted && !(slnt->min < 0);
+    }
+    at.push_back({slnt->tag, angle});
+  }
+  // Equal positions must give equal numbers, and every clone is a new typeface to Skia.
+  std::string key(reinterpret_cast<const char *>(&font), sizeof font);
+  key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
+  static std::mutex lock;
+  static auto *known = new std::unordered_map<std::string, sk_sp<SkTypeface>>;
+  std::lock_guard l(lock);
+  sk_sp<SkTypeface> &face = (*known)[key];
+  if (!face) face = f->face->makeClone(SkFontArguments().setVariationDesignPosition({at.data(), int(at.size())}));
+  if (!face) face = f->face;
+  return number_of(face, bold, slanted);
+}
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);
   return f && cp <= 0x10ffff ? f->face->unicharToGlyph(SkUnichar(cp)) : 0;
