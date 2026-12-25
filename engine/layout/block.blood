@@ -35,6 +35,7 @@ priv struct Block {
     y: nt.base.Lu
     strut: MarginStrut
     collapsed_after_clear: bool
+    natural_height: nt.base.Lu
     first_baseline: Option<nt.base.Lu>
     last_baseline: Option<nt.base.Lu>
 }
@@ -72,11 +73,14 @@ pub fn layout_box(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     let result = match w.known(box, space) {
         .Some(r) => r
         .None => {
-            let outer = w.floats.enter()
-            let laid = layout_deeper(mut w, input, box, space, Flow.fresh())
-            w.floats.leave(outer)
-            w.keep(box, space, laid.result)
-            laid.result
+            let result = reuse(mut w, input, box, space) ?? {
+                let outer = w.floats.enter()
+                let laid = layout_deeper(mut w, input, box, space, Flow.fresh())
+                w.floats.leave(outer)
+                laid.result
+            }
+            w.keep(box, space, result)
+            result
         }
     }
     isolated(result, zero())
@@ -85,6 +89,42 @@ pub fn layout_box(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
 /// What a parent learns from a child whose margins and floats stay inside it.
 priv fn isolated(result: ResultId, top: nt.base.Lu) -> Laid {
     Laid { result, top: .Some(top), strut: MarginStrut.new(), adjoining: 0, self_collapsing: false, pushed_by_floats: false, aborted: false }
+}
+
+/// A result from another space that would come out the same in this one, or the same but for the
+/// height. After CalculateSizeBasedLayoutCacheStatus in Blink, whose choices can be seen: where it
+/// takes an old result, percentages keep what they referred to then.
+priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<ResultId> needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    let at = w.first_answer(box)
+    if at == 0 || row.kind == .Replaced { return .None }
+    let base = space.percent_inline ?? zero()
+    let edges = edges_of(input, row.style, base)
+    let width = width_of(mut w, input, box, space, edges)
+    let known = height_of(input, row.style, space, edges, .None, .Some(width))
+    let is_known = known.is_some() && !space.indefinite_block
+    let s = input.styles.box_of(row.style)
+    // Their children follow the height of the container even without percentages.
+    let deals_height = s.display is .Flex | .InlineFlex | .Grid | .InlineGrid | .Table | .InlineTable
+    while at != 0 {
+        let (old, result, next) = w.answer(at)
+        at = next
+        let item = w.item(result)
+        if item.size.w != width || old.inline_block != space.inline_block { continue }
+        if old.percent_inline != space.percent_inline && edges_of(input, row.style, old.percent_inline ?? zero()) != edges { continue }
+        if row.has(ANONYMOUS) && old.percent_block != space.percent_block { continue }
+        let was_known = !old.indefinite_block && height_of(input, row.style, old, edges, .None, .Some(width)).is_some()
+        if is_known != was_known && (deals_height || row.has(PERCENT_INSIDE)) { continue }
+        if deals_height && !is_known {
+            // The old content height may itself come from a height that was given.
+            if old.fixed_block || old.auto_block != .Fit && old.available_block.is_some() && is_auto(s.height) { continue }
+            if row.has(PERCENT_HEIGHT) && old.percent_block != space.percent_block { continue }
+        }
+        let height = height_of(input, row.style, space, edges, .Some(item.natural_height), .Some(width)) ?? item.natural_height
+        if height == item.size.h { return .Some(result) }
+        if !deals_height && !row.has(PERCENT_INSIDE) { return .Some(w.with_height(result, height)) }
+    }
+    .None
 }
 
 priv fn layout_deeper(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
@@ -117,7 +157,7 @@ priv fn layout_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: 
         box, style: row.style, space, flow, edges, width, inner_width: at_least_zero(width.sub(across(edges)))
         inner_height, percent_block: if is_anonymous { space.percent_block } else { inner_height }
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
-        y: zero(), strut: flow.strut, collapsed_after_clear: false, first_baseline: .None, last_baseline: .None
+        y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), first_baseline: .None, last_baseline: .None
     }
     let is_done = layout_children(mut w, input, mut f, row)
     let height: Option<nt.base.Lu> = if is_done { finish_height(mut w, input, mut f, known) } else { .None }
@@ -134,6 +174,7 @@ priv fn layout_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: 
         if flow.pushed_by_floats { f.pushed_by_floats = true }
     }
     let item = Item.new(.Box, box, nt.base.Size { w: width, h })
+    item.natural_height = f.natural_height
     // The baseline of an inline block that scrolls is its bottom margin edge, which the line works out.
     let scrolls = clips(input.styles.box_of(row.style))
     if !(space.inline_block && scrolls) {
@@ -201,6 +242,7 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     } else {
         content = content.max(f.y)
     }
+    f.natural_height = content
     let height = height_of(input, f.style, f.space, f.edges, .Some(content), .Some(f.width)) ?? content
     if f.top.is_none() && height.raw != 0 {
         if !f.fix_top_here() { return .None }
@@ -283,10 +325,10 @@ priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: R
     // PropagateBaselineFromBlockChild in Blink.
     let s = input.styles.box_of(c.style)
     if f.space.inline_block && s.display == .Table { return }
-    if f.first_baseline.is_none() && item.first_baseline is .Some(b) { f.first_baseline = .Some(b.add(at.y)) }
-    if f.space.inline_block && c.kind != .Replaced && clips(s) {
+    if f.first_baseline.is_none() && item_baseline(input, item, false) is .Some(b) { f.first_baseline = .Some(b.add(at.y)) }
+    if f.space.inline_block && c.kind != .Replaced && clips(s) && !(s.display is .Flex | .Grid) {
         f.last_baseline = .Some(at.y.add(item.size.h).add(bottom_margin))
-    } else if item.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(at.y)) }
+    } else if item_baseline(input, item, true) is .Some(b) { f.last_baseline = .Some(b.add(at.y)) }
 }
 
 /// Margins with `auto` worked out, given the free room. ResolveInlineAutoMargins in Blink.
