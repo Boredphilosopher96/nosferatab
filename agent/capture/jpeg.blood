@@ -141,25 +141,41 @@ pub fn JpegTables.strip(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut
     let chroma: Vec<u8> = Vec.filled(wide * 8, 0u8)
     // One row that is as wide as the blocks, for pictures that are not.
     let edges: Vec<u8> = Vec.filled(if wide == w { 0 } else { wide * 8 }, 0u8)
+    let flat: Vec<bool> = Vec.filled(wide / 16, false)
     let b = JpegBits { hold: 0, count: 0 }
     let part: u32 = 0
     let y: u64 = 0
     while y < h {
+        // Most of a page is plain. Such squares skip the planes, which cost more than all the rest.
+        let whole = wide == w && y + 16 <= h
+        for x in 0..flat.len() { flat[x] = whole && is_flat_square(pixels, y * w * 4 + x * 64, w * 4) }
         for i in 0..8u64 {
             // Past the bottom and right edges the last pixels repeat.
             let a = std.num.min(y + i * 2, h - 1) * w * 4
             let c = std.num.min(y + i * 2 + 1, h - 1) * w * 4
             if wide == w {
-                planes_of(pixels[a..a + w * 4], pixels[c..c + w * 4], i, wide, mut luma, mut chroma)
+                let to: u64 = 0
+                while to < flat.len() {
+                    let from = to
+                    while to < flat.len() && flat[to] == flat[from] { to += 1 }
+                    if !flat[from] { planes_of(pixels[a..a + w * 4], pixels[c..c + w * 4], i, from * 16, to * 16, wide, mut luma, mut chroma) }
+                }
             } else {
                 let both = edges.view_of_mut()
                 widen(pixels[a..a + w * 4], mut both[0..wide * 4])
                 widen(pixels[c..c + w * 4], mut both[wide * 4..wide * 8])
-                planes_of(both[0..wide * 4], both[wide * 4..wide * 8], i, wide, mut luma, mut chroma)
+                planes_of(both[0..wide * 4], both[wide * 4..wide * 8], i, 0, wide, wide, mut luma, mut chroma)
             }
         }
         let last = [0i32; 3]
-        for x in 0..wide / 16 { square(t, luma, chroma, x * 16, wide, mut last, mut b, mut out) }
+        for x in 0..flat.len() {
+            if flat[x] {
+                let at = y * w * 4 + x * 64
+                plain_square(t, color_of(pixels[at], pixels[at + 1], pixels[at + 2]), mut last, mut b, mut out)
+            } else {
+                square(t, luma, chroma, x * 16, wide, mut last, mut b, mut out)
+            }
+        }
         b.pad(mut out)
         out.push(0xff)
         out.push(0xd0 + ((strip * (STRIP_ROWS / 16) + part) % 8).to_u8())
@@ -168,10 +184,32 @@ pub fn JpegTables.strip(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut
     }
 }
 
-priv fn planes_of(top: [u8], bottom: [u8], i: u64, wide: u64, mut luma: [u8], mut chroma: [u8]) {
-    luma_line(JPEG, top, mut luma[i * 2 * wide..(i * 2 + 1) * wide])
-    luma_line(JPEG, bottom, mut luma[(i * 2 + 1) * wide..(i * 2 + 2) * wide])
-    chroma_line(JPEG, top, bottom, mut chroma[i * wide..(i + 1) * wide])
+/// Converts the pixels `from` to `to` of rows `2i` and `2i + 1`.
+priv fn planes_of(top: [u8], bottom: [u8], i: u64, from: u64, to: u64, wide: u64, mut luma: [u8], mut chroma: [u8]) {
+    luma_line(JPEG, top[from * 4..to * 4], mut luma[i * 2 * wide + from..i * 2 * wide + to])
+    luma_line(JPEG, bottom[from * 4..to * 4], mut luma[(i * 2 + 1) * wide + from..(i * 2 + 1) * wide + to])
+    chroma_line(JPEG, top[from * 4..to * 4], bottom[from * 4..to * 4], mut chroma[i * wide + from..i * wide + to])
+}
+
+/// Whether 16 by 16 pixels all look like the first one, which is at byte `at`.
+@inline priv fn is_flat_square(pixels: [u8], at: u64, stride: u64) -> bool {
+    let first = std.simd.u32x4.splat(std.simd.u32x4.lane(std.simd.u32x4.load(pixels, at), 0))
+    for r in 0..16u64 {
+        let k = at + r * stride
+        let differs = (std.simd.u32x4.load(pixels, k) ^ first) | (std.simd.u32x4.load(pixels, k + 16) ^ first)
+            | (std.simd.u32x4.load(pixels, k + 32) ^ first) | (std.simd.u32x4.load(pixels, k + 48) ^ first)
+        if std.simd.u32x4.reduce_max(differs) != 0 { return false }
+    }
+    true
+}
+
+/// What [[luma_line]] and [[chroma_line]] make of four equal pixels.
+priv fn color_of(r: u8, g: u8, b: u8) -> [u8; 3] {
+    let (x, y, z) = (r.to_i32(), g.to_i32(), b.to_i32())
+    let k = JPEG
+    let blue = k.blue.to_i32() * z - k.blue_minus[0].to_i32() * x - k.blue_minus[1].to_i32() * y
+    let red = k.red.to_i32() * x - k.red_minus[0].to_i32() * y - k.red_minus[1].to_i32() * z
+    [luma(k, r, g, b), ((blue * 4 + 131_584) >> 10).to_u8(), ((red * 4 + 131_584) >> 10).to_u8()]
 }
 
 priv fn widen(from: [u8], mut to: [u8]) {
@@ -184,21 +222,7 @@ priv fn widen(from: [u8], mut to: [u8]) {
 @overflow(wrap)
 priv fn square(t: JpegTables, luma: [u8], chroma: [u8], x: u64, wide: u64, mut last: [i32; 3], mut b: JpegBits, mut out: Vec<u8>) {
     if is_plain(luma, chroma, x, wide) {
-        // Most of a page is plain. Such a block is its average and nothing else.
-        let v = level(t.scales[0][0], luma[x])
-        dc(0, v - last[0], mut b, mut out)
-        end_block(0, mut b, mut out)
-        for _i in 0..3u32 {
-            dc(0, 0, mut b, mut out)
-            end_block(0, mut b, mut out)
-        }
-        last[0] = v
-        for c in 0..2u64 {
-            let u = level(t.scales[1][0], chroma[x + c])
-            dc(1, u - last[c + 1], mut b, mut out)
-            end_block(1, mut b, mut out)
-            last[c + 1] = u
-        }
+        plain_square(t, [luma[x], chroma[x], chroma[x + 1]], mut last, mut b, mut out)
         return
     }
     let f = [0.0f32; 64]
@@ -210,6 +234,25 @@ priv fn square(t: JpegTables, luma: [u8], chroma: [u8], x: u64, wide: u64, mut l
     for c in 0..2u64 {
         for r in 0..8u64 { for i in 0..8u64 { f[r * 8 + i] = chroma[x + r * wide + i * 2 + c].to_f32() - 128.0 } }
         block_out(t.scales[1], 1, mut f, mut last[c + 1], mut b, mut out)
+    }
+}
+
+/// A square of one color: each block is its average and nothing else.
+@overflow(wrap)
+priv fn plain_square(t: JpegTables, color: [u8; 3], mut last: [i32; 3], mut b: JpegBits, mut out: Vec<u8>) {
+    let v = level(t.scales[0][0], color[0])
+    dc(0, v - last[0], mut b, mut out)
+    end_block(0, mut b, mut out)
+    for _i in 0..3u32 {
+        dc(0, 0, mut b, mut out)
+        end_block(0, mut b, mut out)
+    }
+    last[0] = v
+    for c in 0..2u64 {
+        let u = level(t.scales[1][0], color[c + 1])
+        dc(1, u - last[c + 1], mut b, mut out)
+        end_block(1, mut b, mut out)
+        last[c + 1] = u
     }
 }
 
