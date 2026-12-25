@@ -57,12 +57,9 @@ NT_API int32_t nt_sk_image_add(const uint8_t *bytes, size_t len, nt_sk_image_inf
 NT_API void nt_sk_image_drop(uint32_t image);
 
 /* Draws a display list as described in engine/paint/ops.blood. `stride` is in bytes. Returns 0,
- * when the list is malformed or the pixels are too few, and then leaves the pixels alone. */
-NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint8_t *pixels, size_t pixels_len, uint32_t stride);
-/* Draws `tile` as a row of tiles `across` px wide that overlap by 2 px, as Chromium does. `pixels` has
- * room for the rows down to where the next row of tiles starts. The row below those goes to `next`.
- * The first row is left alone when it isn't the page's, because the tiles above show it. */
-NT_API int32_t nt_sk_replay_tiles(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride, uint8_t *next, size_t next_len);
+ * when the list is malformed or the pixels are too few, and then leaves the pixels alone. With `across`,
+ * it starts from nothing and draws tiles of that width, which overlap by 2 px, as Chromium does. */
+NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 
 /* Encodes pixels as PNG, with zlib level 0..9. Returns the size of the file. When that is more than
  * `cap`, only the start was written. 0 is a failure. */

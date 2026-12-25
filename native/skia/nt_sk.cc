@@ -723,46 +723,19 @@ void copy_rows(const SkPixmap &from, int32_t x, int32_t y, uint8_t *to, uint32_t
   for (int32_t i = 0; i < h; i++) memcpy(to + size_t(i) * stride, from.addr32(x, y + i), size_t(w) * 4);
 }
 
-// Draws the page's rows from `top` to `bottom` into a picture of their own.
-bool draw_rows(const uint8_t *list, size_t words, const nt_sk_tile &t, int64_t top, int64_t bottom, SkBitmap &out) {
-  if (!out.tryAllocPixels(pixel_info(uint32_t(t.w), uint32_t(bottom - top)))) return false;
-  out.eraseColor(SK_ColorTRANSPARENT);
-  return draw_part(list, words, out.pixmap(), t.x, top, t.scale, nullptr);
-}
-
-void start() {
-  static std::once_flag once;
-  std::call_once(once, SkGraphics::Init);
-}
-
-// Where one row of tiles goes: the first `rows` rows of the tiles to `pixels`, and the one below to
-// `next`. The first row stays out, unless it is the page's, because the tiles above show it.
-struct TileRow {
-  uint8_t *pixels;
-  uint32_t stride;
-  int32_t first, rows;
-  uint8_t *next;
-  void put(const SkPixmap &from, int32_t x, int32_t y, int32_t to_x, int32_t w) const {
-    if (rows > first) copy_rows(from, x, y + first, pixels + size_t(first) * stride + size_t(to_x) * 4, stride, w, rows - first);
-    if (next) copy_rows(from, x, y + rows, next + size_t(to_x) * 4, stride, w, 1);
-  }
-};
-
 // Draws one row of tiles like Chromium's compositor (cc/tiles/picture_layer_tiling.cc): each tile by
 // itself, and each overlaps its neighbors by 2 px, of which it shows one. Skia draws a curve a little
 // differently when the edge of the canvas cuts it, so this gives the same pixels where tiles meet.
-bool draw_tiles(const uint8_t *list, size_t words, const nt_sk_tile &t, int32_t across, const TileRow &out) {
-  std::vector<uint32_t> kept;
+bool draw_tiles(const uint8_t *list, size_t words, const nt_sk_tile &t, int32_t across, uint8_t *pixels, uint32_t stride) {
+  std::vector<uint32_t> kept, edge(static_cast<size_t>(t.h));
   keep_near(list, words, SkIRect::MakeXYWH(t.x, t.y, t.w, t.h), t.scale, kept);
-  SkBitmap one;
-  if (!one.tryAllocPixels(pixel_info(uint32_t(std::min(across, t.w)), uint32_t(t.h)))) return false;
   for (int32_t x = 0; x == 0 || x + 1 < t.w; x += across - 2) {
-    int32_t w = std::min(across, t.w - x);
-    SkPixmap part(pixel_info(uint32_t(w), uint32_t(t.h)), one.getPixels(), one.rowBytes());
+    SkPixmap part(pixel_info(uint32_t(std::min(across, t.w - x)), uint32_t(t.h)), pixels + size_t(x) * 4, stride);
+    // The first column is the last one that the tile before shows.
+    for (int32_t y = 0; x && y < t.h; y++) edge[size_t(y)] = *part.addr32(0, y);
     part.erase(SK_ColorTRANSPARENT);
     if (!draw_part(list, words, part, int64_t(t.x) + x, t.y, t.scale, &kept)) return false;
-    int32_t from = x ? 1 : 0, to = x + w < t.w ? w - 1 : w;
-    out.put(part, from, 0, x + from, to - from);
+    for (int32_t y = 0; x && y < t.h; y++) *part.writable_addr32(0, y) = edge[size_t(y)];
   }
   return true;
 }
@@ -968,11 +941,15 @@ void nt_sk_image_drop(uint32_t id) {
   images().rows.erase(id);
 }
 
-int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
+int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   bool looks = false;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words, looks)) return 0;
-  start();
+  static std::once_flag once;
+  std::call_once(once, SkGraphics::Init);
+  // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
+  if (!looks && across > 2) return draw_tiles(list, words, *t, int32_t(std::min(across, 1u << 20)), pixels, stride);
+  if (across) SkPixmap(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride).erase(SK_ColorTRANSPARENT);
   int64_t top = t->y, bottom = top + t->h;
   if (looks) add_seen_rows(list, words, *t, top, bottom);
   if (bottom - top == t->h) {
@@ -981,28 +958,10 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8
     return draw_part(list, words, out, t->x, top, t->scale, nullptr);
   }
   SkBitmap taller;
-  if (!draw_rows(list, words, *t, top, bottom, taller)) return 0;
+  if (!taller.tryAllocPixels(pixel_info(uint32_t(t->w), uint32_t(bottom - top)))) return 0;
+  taller.eraseColor(SK_ColorTRANSPARENT);
+  if (!draw_part(list, words, taller.pixmap(), t->x, top, t->scale, nullptr)) return 0;
   copy_rows(taller.pixmap(), 0, int32_t(t->y - top), pixels, stride, t->w, t->h);
-  return 1;
-}
-
-int32_t nt_sk_replay_tiles(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride, uint8_t *next, size_t next_len) {
-  size_t words = len / 4, line = size_t(std::max(t->w, 0)) * 4;
-  bool looks = false;
-  if (len % 4 || !(t->scale > 0) || across < 3 || t->h <= 0 || !stride || pixels_len < line) return 0;
-  int32_t rows = int32_t(std::min((pixels_len - line) / stride + 1, size_t(t->h)));
-  if (!fits(pixels, pixels_len, t->w, rows, stride) || !fits(pixels, pixels_len, t->w, 1, stride) || t->h > (1 << 20)) return 0;
-  if (rows < t->h && (next_len < line || uintptr_t(next) % 4)) return 0;
-  if (!list_is_sound(list, words, looks)) return 0;
-  start();
-  TileRow out{pixels, stride, t->y ? 1 : 0, rows, rows < t->h ? next : nullptr};
-  if (!looks) return draw_tiles(list, words, *t, int32_t(std::min(across, 1u << 20)), out);
-  // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
-  int64_t top = t->y, bottom = top + t->h;
-  add_seen_rows(list, words, *t, top, bottom);
-  SkBitmap taller;
-  if (!draw_rows(list, words, *t, top, bottom, taller)) return 0;
-  out.put(taller.pixmap(), 0, int32_t(t->y - top), 0, t->w);
   return 1;
 }
 
