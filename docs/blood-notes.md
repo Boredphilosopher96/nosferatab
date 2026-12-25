@@ -24,6 +24,15 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
   that hold a view are refused with `view_escapes` and would have to copy.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
+- **`match` and `is` hand out copies of what they bind,** so a payload can't be changed through them.
+  Keep the part that changes in a struct field beside the enum, or assign a new variant.
+- **A constant works as a `match` pattern only if it is one literal.** `A + 1` or a struct needs a
+  guard. That is why the operation ids in `engine/script` are written out.
+- **Array lengths must be written-out numbers.** A constant array may still come from a function,
+  which runs at compile time.
+- **A closure that returns the result of another closure can't capture anything** (`view_escapes`).
+  Claim the `std.hot` box directly, as `with_row` in `engine/script/lists.blood` does.
+- **Slices have no `contains`,** only `Vec` does.
 - **`for` and `while` can't be a function's last value.** Use `loop { }` where every way out is a
   `return`.
 - **Patterns can't bind `mut`,** so an `Option<T>` field can't be changed in place through `is .Some(x)`.
