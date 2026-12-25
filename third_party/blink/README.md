@@ -9,3 +9,6 @@ Generators in `tools/` read them. Chromium's BSD license is in `LICENSE`.
 | `html.css` (the user agent style sheet), `quirks.css` (added to it in quirks mode) | `html/resources/` |
 | `svg.css` | `css/` |
 | `css_properties.json5`, `css_value_keywords.json5` | `css/` |
+| `aria_properties.json5` | `html/` |
+
+`ax_enums.mojom` and `ax_role_properties.cc` come from `ui/accessibility/`.
