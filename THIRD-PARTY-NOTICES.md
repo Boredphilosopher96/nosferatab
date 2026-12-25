@@ -17,3 +17,4 @@
   google/woff2 (both MIT, https://opensource.org/license/mit).
 - `engine/text/woff_tests.blood` has three glyphs of the Inter typeface, SIL Open Font License 1.1
   (https://openfontlicense.org).
+- The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.
