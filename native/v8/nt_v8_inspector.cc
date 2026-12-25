@@ -40,7 +40,8 @@ struct Inspector {
 };
 
 namespace {
-constexpr int kGroup = 1;
+// The inspector takes 0 for no group.
+int number(uint32_t group) { return int(group) + 1; }
 static_assert(sizeof(vi::V8Inspector::Channel) == sizeof(void *));
 static_assert(sizeof(vi::V8InspectorClient) == sizeof(void *));
 
@@ -83,8 +84,8 @@ void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   Local<v8::Context> cx = w->context.Get(rt->iso);
   auto &c = *static_cast<const v8::Context *>(raw(cx));
   if (!open) return v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
-  std::string aux = std::string("{\"isDefault\":") + (w->id ? "false" : "true") + ",\"type\":\"" + (w->id ? "isolated" : "default") + "\"}";
-  v8_inspector__V8Inspector__contextCreated(i->inspector, c, kGroup, view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
+  std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"}";
+  v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(w->group->id), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
 }
 void nt_inspector_free(nt_v8_rt *rt) {
   Inspector *i = rt->inspector;
@@ -99,7 +100,7 @@ void nt_inspector_free(nt_v8_rt *rt) {
 extern "C" {
 
 void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
-void nt_v8_inspect(nt_v8_rt *rt, uint32_t id, const uint8_t *json, size_t len) {
+void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *json, size_t len) {
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
   if (!rt->inspector) {
@@ -115,7 +116,7 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t id, const uint8_t *json, size_t len) {
   if (!s) {
     s = std::make_unique<Session>();
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
-    s->session = v8_inspector__V8Inspector__connect(i->inspector, kGroup, reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
+    s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
   // An 8-bit view is Latin-1, so text beyond ASCII goes over as UTF-16.
   bool ascii = true;
@@ -162,10 +163,10 @@ void v8_inspector__V8InspectorClient__BASE__runIfWaitingForDebugger(void *, int)
 void v8_inspector__V8InspectorClient__BASE__consoleAPIMessage(void *, int, int, const vi::StringView &, const vi::StringView &, unsigned, unsigned, void *) {}
 void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, const void *) { return nullptr; }
 void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *, const void *, const void *) { return nullptr; }
-const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int) {
+const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int group) {
   nt_v8_rt *rt = static_cast<Inspector *>(self)->rt;
   for (auto &w : rt->worlds)
-    if (w) return raw(w->context.Get(rt->iso));
+    if (w && w->main && number(w->group->id) == group) return raw(w->context.Get(rt->iso));
   return nullptr;
 }
 void *v8_inspector__V8InspectorClient__BASE__resourceNameToUrl(void *, const vi::StringView &) { return nullptr; }
