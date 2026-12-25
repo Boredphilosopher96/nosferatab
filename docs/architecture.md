@@ -189,6 +189,55 @@ script by its lane.
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
+### Workers
+
+**How does a worker run without holding up its page, and still stay in step with a test's clock?** Pages
+use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
+"the page has settled" must mean that its workers are done, too.
+
+So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
+it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
+handle, no object number and no node:
+
+```mermaid
+flowchart LR
+    subgraph P[Page]
+        PW[Worker object] ~~~ PI[Inbox]
+    end
+    subgraph C[Channel, behind a lock]
+        Q1[Queue to the worker]
+        Q2[Queue to the page]
+    end
+    subgraph W[Worker]
+        WS[Global scope] ~~~ WI[Inbox]
+    end
+    PW -- "message: bytes and moved buffers" --> Q1 -- letter --> WI
+    WS -- message --> Q2 -- letter --> PI
+```
+
+- A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
+  `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
+  gets lost on the way.
+- Errors, the end of a worker and gaps for the feature ledger are letters as well.
+- The clock belongs to the page. With virtual time it jumps only when the page and all of its workers
+  wait.
+
+**Where does a worker run?** That changes in two steps, and only the second needs threads:
+
+| | Now: in the page's lane | Then: in a lane of its own |
+|---|---|---|
+| Thread and V8 isolate | The page's | Its own |
+| Memory for each worker | One V8 context | About 2 MB more, for pages with workers only |
+| A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
+| Turns | One task, then the other side's | Both at once |
+| `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker | V8 is told to stop it |
+| `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
+
+The step is small because `ports.blood` is already safe between threads, and `worker.blood` is the only
+place that knows that a worker's host can be called directly.
+
 ### Frames: pictures, video and live view
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
