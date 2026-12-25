@@ -36,6 +36,11 @@ NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t 
                                     const uint8_t *locale, size_t locale_len);
 /* Copies the bytes of an OpenType font. */
 NT_API uint32_t nt_sk_font_add(const uint8_t *bytes, size_t len);
+/* The installed font with this full name or PostScript name. Always 0 on Linux. */
+NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
+/* A web font as an element asks for it: `nt.text.Instance`, with NT_SK_* in `flags`. */
+enum { NT_SK_WEIGHT_AUTO = 1, NT_SK_STRETCH_AUTO = 2, NT_SK_SLOPE_AUTO = 4, NT_SK_ITALIC = 8, NT_SK_EMBOLDEN = 16, NT_SK_SKEW = 32 };
+NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, uint32_t flags);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
 NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
