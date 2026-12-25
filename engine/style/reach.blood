@@ -11,11 +11,43 @@ pub const REACH_BELOW: u8 = 2
 pub const REACH_NEXT: u8 = 4
 /// On an earlier sibling of an ancestor of the subject.
 pub const REACH_NEXT_BELOW: u8 = 8
-/// Inside `:has()`, or in `:nth-child(of ...)`, where the subject can be anywhere.
+/// In `:nth-child(of ...)` or in `@scope`, where the subject can be anywhere.
 pub const REACH_ALL: u8 = 16
+/// Inside `:has()`, which looks from an ancestor, or from an earlier sibling of one. See [[Anchor]].
+pub const REACH_HAS: u8 = 32
 
 @derive(Copy)
 priv struct PseudoReach { pseudo: nt.css.Pseudo, reach: u8 }
+
+/// A compound with `:has()` in it.
+@derive(Copy, Eq)
+pub struct Anchor {
+    /// A name that an element needs for the compound, or `Universal`.
+    pub kind: nt.css.KeyKind
+    pub name: nt.base.Atom
+    pub reach: u8
+    /// The argument starts with `+` or `~`.
+    pub looks_ahead: bool
+}
+
+/// `:first-of-type` or `:last-of-type` for one tag.
+@derive(Copy)
+pub struct Typed { pub tag: nt.base.Atom, pub reach: u8 }
+
+/// Where an element stands among its siblings, as far as selectors ask. Each field says how far
+/// selectors reach from an element for which the answer may change.
+pub struct Places {
+    /// When the element before it comes or goes: `+`, `:first-child`.
+    pub after_change: u8
+    /// When any element before it does: `~`, `:nth-child()`.
+    pub later: u8
+    /// When the element after it does: `:last-child`.
+    pub before_change: u8
+    /// When any element after it does: `:nth-last-child()`.
+    pub earlier: u8
+    pub firsts: Vec<Typed>
+    pub lasts: Vec<Typed>
+}
 
 pub struct Features {
     /// By atom.
@@ -23,18 +55,17 @@ pub struct Features {
     priv ids: Vec<u8>
     priv attrs: Vec<u8>
     priv pseudos: Vec<PseudoReach>
-    /// Some selector lets an element depend on the siblings before it: `+`, `~`, `:nth-child()`.
-    pub before: bool
-    /// Or on the siblings after it: `:last-child`.
-    pub after: bool
-    /// Selectors use `:empty`.
-    pub empty: bool
-    /// Selectors use `:has()`.
-    pub has: bool
+    pub places: Places
+    pub anchors: Vec<Anchor>
+    /// Some anchor does.
+    pub looks_ahead: bool
 }
 
 pub fn Features.new() -> Features {
-    Features { classes: [], ids: [], attrs: [], pseudos: [], before: false, after: false, empty: false, has: false }
+    Features {
+        classes: [], ids: [], attrs: [], pseudos: [], anchors: [], looks_ahead: false
+        places: Places { after_change: 0, later: 0, before_change: 0, earlier: 0, firsts: [], lasts: [] }
+    }
 }
 
 @inline priv fn at_name(v: Vec<u8>, name: nt.base.Atom) -> u8 {
@@ -70,70 +101,157 @@ pub fn Features.of_states(f: Features) -> u8 {
 /// Adds every selector of a sheet that styles something.
 pub fn Features.add(mut f: Features, sheet: nt.css.Sheet) {
     for r in sheet.rules {
-        if r.kind is .Style | .NestedDecls { f.add_list(sheet.selectors, r.selectors, REACH_SELF, 0) }
+        if r.kind is .Style | .NestedDecls { f.add_list(sheet.selectors, r.selectors, REACH_SELF, ANY, 0) }
+        if r.kind == .Scope {
+            f.add_list(sheet.selectors, r.selectors, REACH_ALL, ANY, 0)
+            f.add_list(sheet.selectors, r.limits, REACH_ALL, ANY, 0)
+        }
     }
 }
 
 /// Selector lists nest no deeper than this. The parser stops earlier.
 priv const MAX_LISTS: u32 = 256
 
-/// `reach` is the reach of the compound that the list stands in.
-priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, depth: u32) {
+/// What a compound asks of an element by name.
+@derive(Copy)
+priv struct Name { kind: nt.css.KeyKind, name: nt.base.Atom, tag: nt.base.Atom }
+priv const ANY: Name = Name { kind: .Universal, name: nt.base.Atom { raw: 0 }, tag: nt.base.Atom { raw: 0 } }
+
+/// The name in the compound that starts at `i`, on top of what is known from around it.
+priv fn name_of(set: nt.css.SelectorSet, i: u32, end: u32, around: Name) -> Name {
+    let out = around
+    for k in i..end {
+        let s = set.simples[k.to_u64()]
+        match s.kind {
+            .Id => {
+                out.kind = .Id
+                out.name = s.name
+            }
+            .Class => {
+                if out.kind != .Id {
+                    out.kind = .Class
+                    out.name = s.name
+                }
+            }
+            .Tag => {
+                out.tag = s.name
+                if out.kind == .Universal {
+                    out.kind = .Tag
+                    out.name = s.name
+                }
+            }
+            _ => { }
+        }
+        if s.flags & nt.css.LAST != 0 { break }
+    }
+    out
+}
+
+/// Any change among children leads to the elements with `:has()` around them, so places inside its
+/// argument need no record of their own.
+priv fn outside_has(reach: u8) -> u8 { if reach == REACH_HAS { 0 } else { reach } }
+
+/// A list like `:is(.a .b)` inside `:has()` can look at what is around the element with `:has()`.
+priv fn has_combinator(set: nt.css.SelectorSet, list: nt.css.List) -> bool {
+    for c in list.from..list.to {
+        let x = set.complexes[c.to_u64()]
+        for i in x.from..x.to { if set.simples[i.to_u64()].comb != .None { return true } }
+    }
+    false
+}
+
+/// `reach` is the reach of the compound that the list stands in, and `around` its name.
+priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, depth: u32) {
     if depth > MAX_LISTS { return }
     for c in list.from..list.to {
         let x = set.complexes[c.to_u64()]
         let here = reach
+        let name = name_of(set, x.from, x.to, around)
         for i in x.from..x.to {
             let s = set.simples[i.to_u64()]
-            f.add_simple(set, s, here, depth)
+            f.add_simple(set, s, here, name, depth)
             if s.flags & nt.css.LAST == 0 { continue }
-            match s.comb {
-                .Descendant | .Child => { here = if here == REACH_ALL { REACH_ALL } else { REACH_BELOW } }
-                .NextSibling | .LaterSibling => {
-                    f.before = true
-                    here = if here == REACH_ALL { REACH_ALL }
-                        else if here == REACH_SELF || here == REACH_NEXT { REACH_NEXT }
-                        else { REACH_NEXT_BELOW }
-                }
-                .None => { }
+            if s.comb == .None { continue }
+            let is_far = here == REACH_ALL || here == REACH_HAS
+            if s.comb == .NextSibling { f.places.after_change |= outside_has(here) }
+            if s.comb == .LaterSibling { f.places.later |= outside_has(here) }
+            if !is_far {
+                here = if s.comb is .Descendant | .Child { REACH_BELOW }
+                    else if here == REACH_SELF || here == REACH_NEXT { REACH_NEXT }
+                    else { REACH_NEXT_BELOW }
             }
+            name = name_of(set, i + 1, x.to, ANY)
         }
     }
 }
 
-priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, depth: u32) {
+priv fn add_typed(mut list: Vec<Typed>, tag: nt.base.Atom, reach: u8) {
+    for x in mut list {
+        if x.tag == tag {
+            x.reach |= reach
+            return
+        }
+    }
+    list.push(Typed { tag, reach })
+}
+
+/// More different ones than this count as one that can be anywhere.
+priv const MAX_ANCHORS: u64 = 64
+
+priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, name: Name) {
+    let looks_ahead = false
+    for c in list.from..list.to {
+        let x = set.complexes[c.to_u64()]
+        // The last record is the anchor, and the one before it holds the leading combinator.
+        if x.to - x.from >= 2 && set.simples[(x.to - 2).to_u64()].comb is .NextSibling | .LaterSibling { looks_ahead = true }
+    }
+    if looks_ahead { f.looks_ahead = true }
+    // Inside another `:has()`, which selectors can't say directly.
+    let far = if reach == REACH_HAS { REACH_ALL } else { reach }
+    let new = Anchor { kind: name.kind, name: name.name, reach: far, looks_ahead }
+    for a in f.anchors { if a == new { return } }
+    if f.anchors.len() == MAX_ANCHORS { new = Anchor { kind: .Universal, name: nt.base.Atom.none(), reach: REACH_ALL, looks_ahead: false } }
+    if f.anchors.len() > MAX_ANCHORS { return }
+    f.anchors.push(new)
+}
+
+priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, depth: u32) {
     match s.kind {
         .Class => { mark(mut f.classes, s.name, reach) }
         .Id => { mark(mut f.ids, s.name, reach) }
         .Attr => { mark(mut f.attrs, s.name, reach) }
-        .Parent => { f.add_list(set, nt.css.List { from: s.a, to: s.b }, reach, depth + 1) }
+        .Parent => {
+            let list = nt.css.List { from: s.a, to: s.b }
+            f.add_list(set, list, if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }, name, depth + 1)
+        }
         .PseudoClass => {
             let p = s.pseudo
             let inner = reach
+            let list = if p is .NthChild | .NthLastChild | .NthOfType | .NthLastOfType { set.nths[s.a.to_u64()].of }
+                else { nt.css.List { from: s.a, to: s.b } }
+            let has_tag = !name.tag.is_none()
+            let place = outside_has(reach)
             match p {
                 .Has => {
-                    f.has = true
-                    inner = REACH_ALL
+                    f.add_anchor(set, list, reach, name)
+                    inner = REACH_HAS
                 }
-                .Empty => { f.empty = true }
-                .FirstChild | .FirstOfType | .NthOfType => { f.before = true }
-                .LastChild | .LastOfType | .NthLastOfType => { f.after = true }
-                .OnlyChild | .OnlyOfType => {
-                    f.before = true
-                    f.after = true
+                .FirstChild => { f.places.after_change |= place }
+                .LastChild => { f.places.before_change |= place }
+                .OnlyChild => {
+                    f.places.after_change |= place
+                    f.places.before_change |= place
                 }
-                .NthChild => {
-                    f.before = true
-                    inner = REACH_ALL
+                .FirstOfType | .LastOfType | .OnlyOfType => {
+                    if p != .LastOfType { if has_tag { add_typed(mut f.places.firsts, name.tag, place) } else { f.places.later |= place } }
+                    if p != .FirstOfType { if has_tag { add_typed(mut f.places.lasts, name.tag, place) } else { f.places.earlier |= place } }
                 }
-                .NthLastChild => {
-                    f.after = true
-                    inner = REACH_ALL
-                }
+                .NthChild | .NthOfType => { f.places.later |= place }
+                .NthLastChild | .NthLastOfType => { f.places.earlier |= place }
                 _ => { }
             }
-            let list = if p is .NthChild | .NthLastChild { set.nths[s.name.raw.to_u64()].of } else { nt.css.List { from: s.a, to: s.b } }
-            if !list.is_empty() { f.add_list(set, list, inner, depth + 1) }
+            if p is .NthChild | .NthLastChild || p != .Has && reach == REACH_HAS && has_combinator(set, list) { inner = REACH_ALL }
+            if !list.is_empty() { f.add_list(set, list, inner, if p == .Has { ANY } else { name }, depth + 1) }
             for x in mut f.pseudos {
                 if x.pseudo == p {
                     x.reach |= reach
