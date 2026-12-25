@@ -149,10 +149,15 @@ Early &early() { static auto *e = new Early; return *e; }
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
-  // Without a pixel geometry this draws gray, but on macOS with the weight that LCD text has there,
-  // which is what Chromium shows.
+#ifdef __APPLE__
+  // As font_platform_data_mac.mm. Without a pixel geometry this draws gray, but with the weight that
+  // LCD text has. Skia calls that weight hinting here.
   r.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+  r.setHinting(SkFontHinting::kNormal);
+#else
+  r.setEdging(SkFont::Edging::kAntiAlias);
   r.setHinting(SkFontHinting::kNone);
+#endif
   r.setSubpixel(true);
   r.setEmbeddedBitmaps(false);
   r.setEmbolden(f.bold);
@@ -332,6 +337,21 @@ SkRRect spread_by(const SkRRect &r, float spread) {
   return out;
 }
 
+// The paint of glyphs. Chromium on Linux reads fonts with Fontations, which fills outlines with Skia's
+// own rasterizer, and this Skia has only FreeType, whose edges differ by up to 25%. A path effect makes
+// Skia fill the outline itself. Dashes do nothing to a filled shape, so nothing else changes, and every
+// pixel is then the same as Chromium's.
+SkPaint ink(uint32_t rgba) {
+  SkPaint p = fill(rgba);
+#ifndef __APPLE__
+  static SkPathEffect *own = [] {
+    static constexpr float kDash[] = {1, 1};
+    return SkDashPathEffect::Make(kDash, 0).release();
+  }();
+  p.setPathEffect(sk_ref_sp(own));
+#endif
+  return p;
+}
 struct Glyphs {
   std::vector<SkGlyphID> ids;
   std::vector<SkPoint> at;
@@ -351,7 +371,7 @@ const Glyphs &glyphs_at(const uint8_t *p, size_t i, size_t n) {
 void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
   auto f = fonts().get(word(p, 0));
   const Glyphs &g = glyphs_at(p, 3, n);
-  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), fill(word(p, 2)));
+  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), ink(word(p, 2)));
 }
 // As TextPainter::ClipDecorationLine: a line leaves room around the glyphs that it crosses.
 void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
@@ -469,7 +489,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kClipRect: canvas.clipRect(rect_at(p, 0), clip_op(word(p, 4)), word(p, 4) & 1); break;
     case kClipRRect: canvas.clipRRect(rrect_at(p, 0), clip_op(word(p, 12)), word(p, 12) & 1); break;
-    case kClipPath: canvas.clipPath(path_at(p, 1, n, 0), clip_op(word(p, 0)), word(p, 0) & 1); break;
+    case kClipPath: canvas.clipPath(path_at(p, 1, n, word(p, 0) >> 2 & 1), clip_op(word(p, 0)), word(p, 0) & 1); break;
     case kFillRect: canvas.drawRect(rect_at(p, 0), fill(word(p, 4))); break;
     case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
     case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
