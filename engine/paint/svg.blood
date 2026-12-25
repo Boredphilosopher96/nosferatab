@@ -14,7 +14,7 @@ priv const MAX_SVG_DEPTH: u32 = 200
 priv struct SvgDrawing { fragment: u32, list: List }
 
 /// The page, as drawing reads it.
-priv struct SvgPage {
+pub struct SvgPage {
     doc: view nt.dom.Doc
     names: view nt.base.Atoms
     states: view nt.css.States
@@ -22,7 +22,7 @@ priv struct SvgPage {
 }
 
 /// What changes on the way through the elements.
-priv struct SvgWork {
+pub struct SvgWork {
     list: List
     /// By name. Filled when the first reference turns up.
     ids: std.Map<u32, nt.base.NodeId>
@@ -40,10 +40,10 @@ priv struct SvgWork {
 
 /// Where an element is drawn: what percentages refer to, and the way to the border box of the `svg`.
 @derive(Copy)
-priv struct SvgSpace { w: f32, h: f32, to_box: nt.svg.Affine, depth: u32 }
+pub struct SvgSpace { w: f32, h: f32, to_box: nt.svg.Affine, depth: u32 }
 
 /// SVGViewportResolver::ResolveLength for lengths that are neither across nor down.
-priv fn SvgSpace.diagonal(s: SvgSpace) -> f32 { std.f32.sqrt((s.w * s.w + s.h * s.h) / 2.0) }
+pub fn SvgSpace.diagonal(s: SvgSpace) -> f32 { std.f32.sqrt((s.w * s.w + s.h * s.h) / 2.0) }
 
 /// Draws every `svg` of the page that has a box.
 priv fn draw_svgs(
@@ -215,8 +215,8 @@ priv fn draw_element(
     }
     let opacity = std.num.min(std.num.max(styles.paint_of(id).opacity, 0.0), 1.0)
     let blend = if rare_value(styles, id, nt.css.prop.MIX_BLEND_MODE) is .Some(.Kw(k)) { blend_number(k.raw) } else { BLEND_NORMAL }
-    let fill = if kind == .Shape { fill_of_shape(page, styles, id, node, mut w, mut ledger) } else { Option<ColorF>.None }
-    let line = if kind == .Shape { line_of_shape(page, styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgLine>.None }
+    let fill = if kind == .Shape { fill_of_shape(page, mut styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgInk>.None }
+    let line = if kind == .Shape { line_of_shape(page, mut styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgLine>.None }
     // One operation needs no layer, as cc folds them.
     let folds = blend == BLEND_NORMAL && kind == .Shape && !(fill.is_some() && line.is_some())
     let layered = blend != BLEND_NORMAL || opacity < 1.0 && !folds
@@ -238,7 +238,10 @@ priv fn draw_element(
             for part in paint_order(styles, id) {
                 if part == nt.css.kw.FILL && fill is .Some(c) {
                     let rule = if inherited_kw(styles, id, nt.css.prop.FILL_RULE) == nt.css.kw.EVENODD { SHAPE_EVEN_ODD } else { 0 }
-                    w.list.shape(shape, ColorF { a: c.a * alpha, ..c }, sharp | rule, .None)
+                    match c.gradient {
+                        .Some(g) => w.list.shape(shape, ColorF { a: c.color.a * alpha, ..c.color }, sharp | rule, .None, .Some(g))
+                        .None => w.list.shape(shape, ColorF { a: c.color.a * alpha, ..c.color }, sharp | rule, .None, .None)
+                    }
                 }
                 if part == nt.css.kw.STROKE && line is .Some(k) {
                     draw_line(mut w.list, styles, id, shape, k, alpha, sharp, space)
@@ -356,53 +359,69 @@ priv fn share(styles: nt.style.Styles, id: nt.base.StyleId, property: u16) -> f3
     } else { 1.0 }
 }
 
-/// `fill` or `stroke`: a color, or `None` for nothing to draw.
-priv fn ink_of(
-    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, v: nt.css.Value, node: nt.base.NodeId
-    mut w: SvgWork, mut ledger: nt.base.Ledger
-) -> Option<ColorF> {
-    if part(v, 0) is .Url(url) {
-        // A reference to nothing gives way to the color after it.
-        if w.find(page, url) is .Some(target) && is_server(page.doc.node(target).name) && styles.of(target) != nt.style.HIDDEN {
-            ledger.note(.Paint, .Visual, "svg.paint-server", node)
-        }
-        if part_count(v) < 2 { return .None }
-        return color_in(styles, id, part(v, 1))
-    }
-    if v.is_kw(nt.css.kw.NONE) { return .None }
-    let c = color_in(styles, id, v)
-    if c.is_none() { ledger.note(.Paint, .Visual, "svg.paint", node) }
-    c
-}
+/// What `fill` or `stroke` draws with. With a gradient only the alpha of the color counts.
+priv struct SvgInk { color: ColorF, gradient: Option<SvgGradient> }
 
-priv fn is_server(tag: nt.base.Atom) -> bool {
-    tag == nt.base.names.LINEAR_GRADIENT || tag == nt.base.names.RADIAL_GRADIENT || tag == nt.base.names.PATTERN
+/// `None` for nothing to draw.
+priv fn ink_of(
+    page: SvgPage, mut styles: nt.style.Styles, id: nt.base.StyleId, property: u16, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+    mut w: SvgWork, mut ledger: nt.base.Ledger
+) -> Option<SvgInk> needs { nt.text.Shaper } {
+    let black = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let color = Option<ColorF>.Some(black)
+    let url: Option<str> = .None
+    match styles.rare_inherited_of(id).get(property) {
+        .None => if property == nt.css.prop.STROKE { return .None }
+        .Some(v) => {
+            if part(v, 0) is .Url(u) {
+                url = .Some(u.clone())
+                color = if part_count(v) < 2 { .None } else { color_in(styles, id, part(v, 1)) }
+            } else if v.is_kw(nt.css.kw.NONE) { return .None } else {
+                color = color_in(styles, id, v)
+                if color.is_none() { ledger.note(.Paint, .Visual, "svg.paint", node) }
+            }
+        }
+    }
+    if url is .Some(u) && w.find(page, u) is .Some(target) && page.doc.node(target).ns == .Svg {
+        let shown = w.style_anywhere(page, mut styles, mut ledger, target)
+        if styles.box_of(shown).display != .None {
+            if is_svg_gradient(page.doc.node(target).name) && !lacks_box(page, mut w, target, shape) {
+                let g = gradient_for(page, mut styles, mut w, mut ledger, target, space, shape)?
+                return .Some(SvgInk { color: black, gradient: .Some(g) })
+            }
+            if page.doc.node(target).name == nt.base.names.PATTERN {
+                ledger.note(.Paint, .Visual, "svg.pattern", node)
+                return .None
+            }
+        }
+    }
+    .Some(SvgInk { color: color?, gradient: .None })
 }
 
 priv fn fill_of_shape(
-    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, mut w: SvgWork, mut ledger: nt.base.Ledger
-) -> Option<ColorF> {
+    page: SvgPage, mut styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+    mut w: SvgWork, mut ledger: nt.base.Ledger
+) -> Option<SvgInk> needs { nt.text.Shaper } {
     if page.doc.node(node).name == nt.base.names.LINE { return .None }
-    let c = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    if styles.rare_inherited_of(id).get(nt.css.prop.FILL) is .Some(v) { c = ink_of(page, styles, id, v, node, mut w, mut ledger)? }
-    c.a *= share(styles, id, nt.css.prop.FILL_OPACITY)
-    if c.a > 0.0 { .Some(c) } else { .None }
+    let ink = ink_of(page, mut styles, id, nt.css.prop.FILL, node, space, shape, mut w, mut ledger)?
+    ink.color.a *= share(styles, id, nt.css.prop.FILL_OPACITY)
+    if ink.color.a > 0.0 { .Some(ink) } else { .None }
 }
 
-/// A stroke and its color.
-priv struct SvgLine { color: ColorF, pen: Pen }
+/// A stroke and what it is drawn with.
+priv struct SvgLine { ink: SvgInk, pen: Pen }
 
 priv fn line_of_shape(
-    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
+    page: SvgPage, mut styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path
     mut w: SvgWork, mut ledger: nt.base.Ledger
-) -> Option<SvgLine> {
+) -> Option<SvgLine> needs { nt.text.Shaper } {
+    let ink = ink_of(page, mut styles, id, nt.css.prop.STROKE, node, space, shape, mut w, mut ledger)?
     let g = styles.rare_inherited_of(id)
-    let c = ink_of(page, styles, id, g.get(nt.css.prop.STROKE)?, node, mut w, mut ledger)?
-    c.a *= share(styles, id, nt.css.prop.STROKE_OPACITY)
+    ink.color.a *= share(styles, id, nt.css.prop.STROKE_OPACITY)
     let base = space.diagonal()
     let width: f32 = 1.0
     if g.get(nt.css.prop.STROKE_WIDTH) is .Some(v) { width = length_in(v, base) ?? 1.0 }
-    if !(c.a > 0.0 && width > 0.0) { return .None }
+    if !(ink.color.a > 0.0 && width > 0.0) { return .None }
     let miter: f64 = 4.0
     if g.get(nt.css.prop.STROKE_MITERLIMIT) is .Some(v) { miter = number_in(v) ?? 4.0 }
     let cap = inherited_kw(styles, id, nt.css.prop.STROKE_LINECAP)
@@ -422,7 +441,7 @@ priv fn line_of_shape(
             pen.offset *= k
         }
     }
-    .Some(SvgLine { color: c, pen: move pen })
+    .Some(SvgLine { ink: move ink, pen: move pen })
 }
 
 /// StrokeData::SetLineDash: an odd list counts twice, and one without a length is a whole line.
@@ -444,10 +463,13 @@ priv fn settle_dashes(mut pen: Pen) {
 priv fn draw_line(
     mut l: List, styles: nt.style.Styles, id: nt.base.StyleId, shape: nt.svg.Path, line: SvgLine, alpha: f32, flags: u32, space: SvgSpace
 ) {
-    let color = ColorF { a: line.color.a * alpha, ..line.color }
+    let color = ColorF { a: line.ink.color.a * alpha, ..line.ink.color }
     let fixed = if rare_value(styles, id, nt.css.prop.VECTOR_EFFECT) is .Some(v) { v.is_kw(nt.css.kw.NON_SCALING_STROKE) } else { false }
     if !fixed {
-        l.shape(shape, color, flags, .Some(line.pen))
+        match line.ink.gradient {
+            .Some(g) => l.shape(shape, color, flags, .Some(line.pen), .Some(g))
+            .None => l.shape(shape, color, flags, .Some(line.pen), .None)
+        }
         return
     }
     // The width counts in px of the page: draw the outline as it is there.
@@ -456,7 +478,13 @@ priv fn draw_line(
     there.add(shape, space.to_box)
     l.save()
     l.transform(matrix_from(back))
-    l.shape(there, color, flags, .Some(line.pen))
+    match line.ink.gradient {
+        .Some(g) => {
+            let moved = SvgGradient { radial: g.radial, spread: g.spread, linear: g.linear, geometry: g.geometry, matrix: space.to_box.then(g.matrix), stops: g.stops.clone() }
+            l.shape(there, color, flags, .Some(line.pen), .Some(moved))
+        }
+        .None => l.shape(there, color, flags, .Some(line.pen), .None)
+    }
     l.restore()
 }
 
@@ -557,7 +585,7 @@ priv fn draw_use(
 }
 
 /// The element that `#name` refers to.
-priv fn SvgWork.find(mut w: SvgWork, page: SvgPage, reference: view str) -> Option<nt.base.NodeId> {
+pub fn SvgWork.find(mut w: SvgWork, page: SvgPage, reference: view str) -> Option<nt.base.NodeId> {
     let t = reference.trim()
     if !t.starts_with("#") || t.len() < 2 { return .None }
     let name = page.names.find(t[1..])?
@@ -577,7 +605,7 @@ priv fn SvgWork.find(mut w: SvgWork, page: SvgPage, reference: view str) -> Opti
 
 /// The style of an element that something refers to. It is also there inside a `g` with `display: none`,
 /// where Blink keeps a LayoutSVGHiddenContainer, and `HIDDEN` inside anything else that has it.
-priv fn SvgWork.style_anywhere(
+pub fn SvgWork.style_anywhere(
     mut w: SvgWork, page: SvgPage, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: nt.base.NodeId
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     let id = styles.of(node)

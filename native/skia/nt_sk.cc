@@ -197,7 +197,7 @@ enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kUnion, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1};
-constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4;
+constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -251,7 +251,10 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kShape:
         if (word(p, 6) > 2 || word(p, 7) > 2 || word(p, 10) % 2 || word(p, 10) > n - kWords[op]) return false;
-        if (!path_is_sound(p, kWords[op] + word(p, 10), n)) return false;
+        if (size_t at = kWords[op] + word(p, 10); word(p, 0) & kShapeGradient) {
+          if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) > 6 || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
+          if (!path_is_sound(p, at + 15 + 5 * word(p, at + 14), n)) return false;
+        } else if (!path_is_sound(p, at, n)) return false;
         break;
       case kImage: if (word(p, 9) > 2) return false; break;
       case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
@@ -346,13 +349,44 @@ void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
   p.setStyle(SkPaint::kFill_Style);
   canvas.drawPath(outline.detach(), p);
 }
+// As gradient.cc for SVG, which mixes colors before it multiplies them by alpha.
+sk_sp<SkShader> shape_gradient(const uint8_t *p) {
+  constexpr SkTileMode modes[] = {SkTileMode::kClamp, SkTileMode::kMirror, SkTileMode::kRepeat};
+  std::vector<SkColor4f> colors;
+  std::vector<float> at;
+  auto stop = [&](float offset, size_t i) {
+    at.push_back(offset);
+    colors.push_back({number(p, i + 1), number(p, i + 2), number(p, i + 3), number(p, i + 4)});
+  };
+  size_t end = 15 + 5 * word(p, 14);
+  if (number(p, 15) > 0) stop(0, 15);
+  for (size_t i = 15; i < end; i += 5) stop(number(p, i), i);
+  if (at.back() < 1) stop(1, end - 5);
+  Mix mix;
+  mix.fInPremul = Mix::InPremul::kNo;
+  if (word(p, 1) & 4) mix.fColorSpace = Mix::ColorSpace::kSRGBLinear;
+  SkGradient g({{colors.data(), colors.size()}, {at.data(), at.size()}, modes[word(p, 1) & 3]}, mix);
+  float v[6];
+  memcpy(v, p + 2 * 4, sizeof v);
+  SkMatrix to = SkMatrix::MakeAll(number(p, 8), number(p, 10), number(p, 12), number(p, 9), number(p, 11), number(p, 13), 0, 0, 1);
+  if (word(p, 0)) return SkShaders::TwoPointConicalGradient({v[0], v[1]}, std::max(v[2], 0.f), {v[3], v[4]}, std::max(v[5], 0.f), g, &to);
+  SkPoint ends[] = {{v[0], v[1]}, {v[2], v[3]}};
+  return SkShaders::LinearGradient(ends, g, &to);
+}
 void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
-  size_t at = 11 + dashes;
+  size_t at = 11 + dashes, shades = at;
+  if (flags & kShapeGradient) at += 15 + 5 * word(p, at + 14);
   SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
   SkPaint paint;
   paint.setAntiAlias(!(flags & kShapeSharp));
   paint.setColor4f({number(p, 1), number(p, 2), number(p, 3), number(p, 4)});
+  if (flags & kShapeGradient) {
+    paint.setColor4f({0, 0, 0, number(p, 4)});
+    paint.setDither(true);
+    paint.setShader(shape_gradient(p + shades * 4));
+    if (!paint.getShader()) return;
+  }
   if (flags & kShapeStroke) {
     paint.setStyle(SkPaint::kStroke_Style);
     paint.setStrokeWidth(number(p, 5));
@@ -371,7 +405,7 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
   // Skia works out anew whether a path it has scaled is convex, and rounding can change the answer with
   // the place on the page. These shapes scale without a path.
   bool rounded = alone && (word(p, at) == kOval || word(p, at) == kRRect);
-  if (rounded && !(flags & kShapeStroke) && m.isScaleTranslate()) {
+  if (rounded && !(flags & (kShapeStroke | kShapeGradient)) && m.isScaleTranslate()) {
     SkRRect r = word(p, at) == kOval ? SkRRect::MakeOval(rect_at(p, at + 1)) : rrect_at(p, at + 1);
     if (std::optional<SkRRect> there = r.transform(m)) {
       canvas.save();
