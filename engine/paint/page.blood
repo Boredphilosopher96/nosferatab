@@ -1,18 +1,298 @@
-/// Painting a whole page.
-///
-/// Crude for now: only the white canvas. The `paint` package replaces the bodies and keeps the calls.
+/// Painting a whole page: the order of CSS 2 appendix E, as Blink's PaintLayerPainter and
+/// BoxFragmentPainter carry it out.
 namespace nt.paint
 
-/// Replaces `list` with the drawing of the whole page, in device px.
-pub fn paint_page(_doc: nt.dom.Doc, _styles: nt.style.Styles, tree: nt.layout.Tree, viewport: nt.layout.Viewport, mut list: List, mut ledger: nt.base.Ledger) {
-    list.clear()
-    ledger.note(.Paint, .Visual, "paint.stand-in", nt.dom.ROOT)
-    let h = viewport.size.h
-    if tree.fragments.len() > 0 { h = h.max(tree.fragments[0].scrollable.h) }
-    list.fill_rect(RectF { x: 0.0, y: 0.0, w: viewport.size.w.to_f64().to_f32(), h: h.to_f64().to_f32() }, nt.base.WHITE)
+/// Deeper boxes are left out and reported. Each level of painting takes some of the thread's stack.
+priv const MAX_DEPTH: u32 = 1000
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Backgrounds, Floats, Foreground, Outlines }
+
+/// Which clips are open in the list. Operations under the same clip share it.
+priv struct Open {
+    /// Clip rows, outermost first. Each took one `save`.
+    rows: Vec<u32>
+    /// Clips below this one belong to the group around the current one and stay open.
+    base: u64
+    /// Set once the tree turns out deeper than [[MAX_DEPTH]].
+    too_deep: bool
 }
 
-/// Draws the top left `width` by `height` px of the page. Answers false when the raster refused.
+/// Replaces `list` with the drawing of the whole page, in device px.
+pub fn paint_page(
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, viewport: nt.layout.Viewport, mut list: List, mut ledger: nt.base.Ledger
+) needs { nt.text.Shaper } {
+    list.clear()
+    let zero = nt.base.Lu.zero()
+    let page = nt.base.Rect { x: zero, y: zero, w: viewport.size.w, h: viewport.size.h }
+    if tree.fragments.len() > 0 {
+        let s = tree.fragments[0].scrollable
+        page = nt.base.Rect { w: page.w.max(s.x.add(s.w)), h: page.h.max(s.y.add(s.h)), ..page }
+    }
+    let p = plan(doc, styles, tree, mut ledger)
+    let ground = nt.base.WHITE
+    if !p.canvas.is_none() {
+        let id = styles.of(p.canvas)
+        ground = over_white(color_of(styles, id, styles.paint_of(id).background))
+    }
+    list.fill_rect(RectF.from_px(page.pixel_snapped()), ground)
+    if tree.fragments.len() == 0 { return }
+    let open = Open { rows: [], base: 0, too_deep: false }
+    paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
+    switch_clip(mut list, mut open, p, 0)
+    if open.too_deep { ledger.note(.Paint, .Visual, "paint.depth", nt.dom.ROOT) }
+}
+
+/// Color::Blend on an opaque white canvas.
+priv fn over_white(c: nt.base.Color) -> nt.base.Color {
+    let a = alpha(c)
+    if a == 255 { return c }
+    if a == 0 { return nt.base.WHITE }
+    let k = a.to_f32() / 255.0
+    let rgba: u32 = 255
+    for shift in [24u32, 16u32, 8u32] {
+        let v = (c.rgba >> shift & 255).to_f32() / 255.0
+        rgba |= ((v * k + (1.0 - k)) * 255.0).round().to_u32() << shift
+    }
+    nt.base.Color { rgba }
+}
+
+/// Closes and opens clips until exactly those around `to` apply.
+priv fn switch_clip(mut l: List, mut open: Open, p: Plan, to: u32) {
+    let top: u32 = if open.rows.len() > open.base { open.rows[open.rows.len() - 1] } else { 0 }
+    if top == to && (to != 0 || open.rows.len() == open.base) { return }
+    while open.rows.len() > open.base {
+        let row = open.rows[open.rows.len() - 1]
+        if common_clip(p.clips, row, to) == row { break }
+        let _ = open.rows.pop() ?? 0
+        l.restore()
+    }
+    let have = if open.rows.len() > 0 { p.clips[open.rows[open.rows.len() - 1].to_u64()].depth } else { 0 }
+    let want = p.clips[to.to_u64()].depth
+    // From the outermost missing clip inward.
+    for depth in have + 1..want + 1 {
+        let row = to
+        while p.clips[row.to_u64()].depth > depth { row = p.clips[row.to_u64()].parent }
+        l.save()
+        l.clip_rrect(p.clips[row.to_u64()].shape, CLIP_ANTIALIAS)
+        open.rows.push(row)
+    }
+}
+
+/// PaintLayerPainter::Paint. A layer that is not a stacking context has an empty list, because what
+/// is in it belongs to the context around it.
+priv fn paint_layer(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32
+) needs { nt.text.Shaper } {
+    if depth >= MAX_DEPTH {
+        open.too_deep = true
+        return
+    }
+    let layer = p.layers[row]
+    let i = layer.fragment.to_u64()
+    let opacity = styles.paint_of(tree.fragments[i].style).opacity
+    // PaintedOutputInvisible.
+    if opacity < 0.0004 { return }
+    let base = open.base
+    if opacity < 1.0 {
+        switch_clip(mut l, mut open, p, layer.clip)
+        let ink = tree.fragments[i].ink
+        let at = nt.base.Rect { x: p.places[i].x.add(ink.x), y: p.places[i].y.add(ink.y), w: ink.w, h: ink.h }
+        l.layer(opacity, 0, enclosing(at))
+        open.base = open.rows.len()
+    }
+    let from = p.lists[row].to_u64()
+    let end = p.lists[row + 1].to_u64()
+    paint_own_box(mut l, mut open, styles, tree, p, i)
+    let k = from
+    while k < end && p.layers[p.order[k].to_u64()].z < 0 {
+        paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, p.order[k].to_u64(), depth + 1)
+        k += 1
+    }
+    for phase in [Phase.Backgrounds, Phase.Floats, Phase.Foreground, Phase.Outlines] {
+        if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, styles, tree, p, i) }
+        if is_needed(phase, p.places[i].below) { paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, i, phase, depth + 1) }
+    }
+    paint_own_outline(mut l, mut open, mut ledger, styles, tree, p, i)
+    while k < end {
+        paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, p.order[k].to_u64(), depth + 1)
+        k += 1
+    }
+    if opacity < 1.0 {
+        while open.rows.len() > open.base {
+            let _ = open.rows.pop() ?? 0
+            l.restore()
+        }
+        l.restore()
+        open.base = base
+    }
+}
+
+priv fn enclosing(r: nt.base.Rect) -> RectF {
+    let x = r.x.floor()
+    let y = r.y.floor()
+    let one = nt.base.Lu { raw: 63 }
+    let w = r.x.add(r.w).add(one).floor() - x
+    let h = r.y.add(r.h).add(one).floor() - y
+    RectF { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() }
+}
+
+priv fn is_needed(phase: Phase, below: u8) -> bool {
+    match phase {
+        .Floats => below & FLOATS != 0
+        .Outlines => below & OUTLINES != 0
+        _ => true
+    }
+}
+
+/// One phase of everything in fragment `i`, short of what paints on its own.
+priv fn paint_below(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, phase: Phase, depth: u32
+) needs { nt.text.Shaper } {
+    if depth >= MAX_DEPTH {
+        open.too_deep = true
+        return
+    }
+    let first = tree.fragments[i].first_child.to_u64()
+    for c in first..first + tree.fragments[i].child_count.to_u64() {
+        let at = p.places[c]
+        if at.layer != 0 || !is_needed(phase, at.below) { continue }
+        match tree.fragments[c].kind {
+            .Text => {
+                if phase == .Foreground {
+                    switch_clip(mut l, mut open, p, at.clip)
+                    paint_text(mut l, styles, tree, p.decors, c, at, mut ledger)
+                }
+            }
+            .Line => {
+                if phase != .Backgrounds { paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, c, phase, depth + 1) }
+            }
+            .Inline => {
+                if phase == .Foreground { paint_own_box(mut l, mut open, styles, tree, p, c) }
+                paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, c, phase, depth + 1)
+                if phase == .Outlines { paint_own_outline(mut l, mut open, mut ledger, styles, tree, p, c) }
+            }
+            .Box | .Image | .Marker => {
+                let box = styles.box_of(tree.fragments[c].style)
+                if box.float != .None {
+                    if phase == .Floats { paint_whole(mut l, mut open, mut ledger, doc, styles, tree, p, c, depth + 1) }
+                    continue
+                }
+                // PhysicalFragment::IsPaintedAtomically: inline blocks, and flex and grid items.
+                let parent = tree.fragments[i].kind
+                let in_line = parent == .Line || parent == .Inline
+                let whole = in_line && !is_block_level(box.display) || is_flex_or_grid(styles.box_of(tree.fragments[i].style).display)
+                    && parent == .Box
+                if whole {
+                    if phase == .Foreground { paint_whole(mut l, mut open, mut ledger, doc, styles, tree, p, c, depth + 1) }
+                    continue
+                }
+                if phase == .Backgrounds { paint_own_box(mut l, mut open, styles, tree, p, c) }
+                if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, styles, tree, p, c) }
+                paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, c, phase, depth + 1)
+                if phase == .Outlines { paint_own_outline(mut l, mut open, mut ledger, styles, tree, p, c) }
+            }
+        }
+    }
+}
+
+/// A block inside an inline box takes part in the phases like any other block.
+priv fn is_block_level(display: nt.style.Display) -> bool {
+    match display {
+        .Block | .FlowRoot | .ListItem | .Flex | .Grid | .Table => true
+        _ => false
+    }
+}
+
+/// PaintAllPhasesAtomically.
+priv fn paint_whole(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, depth: u32
+) needs { nt.text.Shaper } {
+    paint_own_box(mut l, mut open, styles, tree, p, i)
+    for phase in [Phase.Backgrounds, Phase.Floats, Phase.Foreground, Phase.Outlines] {
+        if phase == .Foreground { paint_replaced(mut l, mut open, mut ledger, styles, tree, p, i) }
+        if is_needed(phase, p.places[i].below) { paint_below(mut l, mut open, mut ledger, doc, styles, tree, p, i, phase, depth + 1) }
+    }
+    paint_own_outline(mut l, mut open, mut ledger, styles, tree, p, i)
+}
+
+priv fn paint_own_box(mut l: List, mut open: Open, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) {
+    let id = tree.fragments[i].style
+    let kind = tree.fragments[i].kind
+    if i == 0 || kind == .Line || kind == .Text || styles.text_of(id).visibility != .Visible { return }
+    let node = tree.fragments[i].node
+    let own = !node.is_none() && tree.fragments[i].pseudo == .None
+    let fills = !(own && node == p.canvas)
+    let color = if fills { alpha(color_of(styles, id, styles.paint_of(id).background)) } else { 0 }
+    if color == 0 && styles.style(id).border == 0 { return }
+    switch_clip(mut l, mut open, p, p.places[i].clip)
+    paint_decoration(mut l, styles, id, rect_at(p.places[i], tree.fragments[i].rect), tree.fragments[i].edges, fills, kind != .Inline && !(own && node == p.root))
+}
+
+priv fn paint_own_outline(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64
+) {
+    let id = tree.fragments[i].style
+    if i == 0 || tree.fragments[i].kind == .Line || styles.paint_of(id).outline.width.raw == 0 || styles.text_of(id).visibility != .Visible { return }
+    switch_clip(mut l, mut open, p, p.places[i].clip)
+    paint_box_outline(mut l, styles, id, rect_at(p.places[i], tree.fragments[i].rect), tree.fragments[i].edges, tree.fragments[i].node, mut ledger)
+}
+
+/// What a box shows in place of children: an image, or the symbol of a list item.
+priv fn paint_replaced(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64
+) {
+    let kind = tree.fragments[i].kind
+    let id = tree.fragments[i].style
+    if kind == .Image { ledger.note(.Paint, .Visual, "paint.image", tree.fragments[i].node) }
+    if kind != .Marker || tree.fragments[i].child_count != 0 || styles.text_of(id).visibility != .Visible { return }
+    switch_clip(mut l, mut open, p, p.places[i].clip)
+    paint_symbol(mut l, styles, id, rect_at(p.places[i], tree.fragments[i].rect).pixel_snapped())
+}
+
+/// TextFragmentPainter::PaintSymbol.
+priv fn paint_symbol(mut l: List, styles: nt.style.Styles, id: nt.base.StyleId, at: nt.base.PxRect) {
+    let color = styles.text_of(id).color
+    let r = RectF.from_px(at)
+    let round = PointF { x: r.w / 2.0, y: r.h / 2.0 }
+    let disc = RRect { rect: r, radii: [round, round, round, round] }
+    if styles.rare_inherited_of(id).get(nt.css.prop.LIST_STYLE_TYPE) is .Some(v) {
+        if v.is_kw(nt.css.kw.SQUARE) {
+            l.fill_rect(r, color)
+            return
+        }
+        if v.is_kw(nt.css.kw.CIRCLE) {
+            l.stroke_rrect(disc, 1.0, color)
+            return
+        }
+        if v.is_kw(nt.css.kw.NONE) { return }
+    }
+    l.fill_rrect(disc, color)
+}
+
+/// Strips of at least this many rows. Every strip reads the whole list, so thin ones waste time.
+priv const STRIP_ROWS: u32 = 128
+/// A tall page gets taller strips instead of more of them.
+priv const MAX_STRIPS: u32 = 64
+
+/// Draws the top left `width` by `height` px of the page. Answers false when the raster refused, or
+/// `pixels` is too small. Strips of rows are drawn at the same time, each straight into its place, so
+/// there is nothing to join.
 pub fn raster_page(list: List, width: u32, height: u32, scale: f32, mut pixels: [u8], stride: u32) -> bool needs { Raster, std.tasks.Tasks } {
-    Raster.replay(list.view_of(), Tile { x: 0, y: 0, w: width.to_i32(), h: height.to_i32(), scale }, mut pixels, stride)
+    if width == 0 || height == 0 { return true }
+    let line = width.to_u64() * 4
+    let need = (height.to_u64() - 1) * stride.to_u64() + line
+    if stride.to_u64() < line || pixels.len() < need || width > 0x7fff_ffff || height > 0x7fff_ffff { return false }
+    let rows = std.num.max(STRIP_ROWS, (height - 1) / MAX_STRIPS + 1)
+    let bytes = list.view_of()
+    let refused = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut pixels[0..need], rows.to_u64() * stride.to_u64(), |k, mut strip| {
+        let y = k.to_u32() * rows
+        let tile = Tile { x: 0, y: y.to_i32(), w: width.to_i32(), h: std.num.min(rows, height - y).to_i32(), scale }
+        if !Raster.replay(bytes, tile, mut strip, stride) { refused.store(true, .Relaxed) }
+    })
+    !refused.load(.Relaxed)
 }

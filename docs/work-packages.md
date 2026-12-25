@@ -28,7 +28,7 @@ margins, padding, borders, colors and font properties:
 |---|---|---|---|---|
 | `native-libs` (in progress) | `native/*` | M | — | V8, Skia, HarfBuzz, ICU and libcurl linked. Implements `Js`, `Raster`, `Shaper`, `Fetcher` |
 | `harness` (in progress) | `harness` | M | — | Fixtures, Chromium references, runner, benchmarks |
-| `html-parser` (in progress) | `engine/html` | M | — | Tokenizer, tree builder, fragments, serializer. Check with html5lib-tests |
+| `html-parser` (merged) | `engine/html` | M | — | Tokenizer, tree builder, fragments, serializer. Check with html5lib-tests |
 | `css-parser` (in progress) | `engine/css` | M | — | Tokenizer, rules, `@media`, selectors: parse, specificity, match |
 | `capture` (in progress) | `agent/capture` | L | — | PNG, exact and tolerant compare, changed regions |
 | `style-properties` | `engine/css`, `engine/style` | M | — | [Notes](#style-properties) |
@@ -146,7 +146,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `inspect-style` | `engine/inspect` | M | `style-cascade` | Winning and losing rules; box model; why this size; what covers it |
 | `a11y` | `engine/inspect` | M | `script-dom` | Roles, names and states; outline with references |
 | `visual-diff` | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
-| `broker` | `app` | M | `cdp` | Worker processes, warm spare, crash reports, sandbox |
+| `broker` | `app` | M | `cdp` | Up to six worker processes and then sharing, `--contexts-per-worker`, warm spare, crash reports, sandbox |
 | `snapshot-start` | `native/v8` | M | `script-dom` | V8 startup snapshot with interfaces installed |
 
 ## Wave 3: depth and speed
