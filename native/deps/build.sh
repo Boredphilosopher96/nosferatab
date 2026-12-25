@@ -117,7 +117,7 @@ seal() {
   name=$(comm -23 "$tmp/names" "$tmp/defined")
   if [ -n "$name" ]; then echo "native/deps: not defined in $out: $name" >&2; rm -f "$out"; exit 1; fi
   # V8 functions with a std type in their signature compile here but are not in the archive.
-  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal|rust)_' || true)
+  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal)_' || true)
   if [ -n "$name" ]; then echo "native/deps: undefined in $out: $name" >&2; rm -f "$out"; exit 1; fi
 }
 
@@ -131,6 +131,10 @@ build_v8() {
   CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
   seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
     "$tmp/nt_v8.o" "$tmp/nt_v8_inspector.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
+  if [ $os = macos ]; then
+    clang -arch arm64 -O2 -Wall -Werror -c "$native/v8/nt_v8_rust.c" -o "$tmp/nt_v8_rust.o"
+    ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"
+  fi
 }
 skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
 build_skia() {
@@ -154,7 +158,7 @@ build_text() {
 for lib in "$@"; do
   case $lib in v8|skia|text) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$native/$lib"/*.cc "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT

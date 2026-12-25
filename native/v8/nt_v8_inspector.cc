@@ -209,10 +209,4 @@ NT_UNUSED(v8__ValueSerializer__Delegate__ReallocateBufferMemory)
 NT_UNUSED(v8__ValueSerializer__Delegate__ThrowDataCloneError)
 NT_UNUSED(v8__ValueSerializer__Delegate__WriteHostObject)
 
-#ifdef __APPLE__
-// The unwind tables of Rust's core library, which comes with V8's Temporal, name this function. No
-// Rust code here unwinds: it is built to abort on a panic.
-[[gnu::weak]] void rust_eh_personality() { nt_die("a Rust panic"); }
-#endif
-
 }  // extern "C"
