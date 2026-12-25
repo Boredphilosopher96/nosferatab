@@ -48,11 +48,16 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 
 ## CI and merging
 
-- **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It merges the
-  newest `main` into your branch, tests the result and waits for CI. If `main` moved meanwhile, it
-  checks the new combination before it merges. Then it waits until `main` is green. It takes about 4
-  minutes, so run it in the background. Two pull requests that each pass alone can break `main`
-  together, which is what it prevents.
+- **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It tests your
+  branch together with the newest `main` in a separate checkout, waits for CI, merges, and waits until
+  `main` is green. It takes a few minutes, so run it in the background. Two pull requests that each
+  pass alone can break `main` together, which is what it prevents.
+- **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
+  `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
+  A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
+- **A pass on Sam's Mac counts** in place of the runner: `tools/merge.sh --mac-tested <full commit>`.
+  Use it only when the coordinator told you that this exact commit passed there. The tool refuses when
+  the branch has a newer commit, and records the commit in the merge message.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
   waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't
@@ -60,11 +65,12 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 - Linux always runs. macOS arm64 runs for changes to `native/`, `.github/`, `workspace.blood` and the
   Blood installer, for any pull request labeled `macos`, and on `main`. Its runners are scarce, so
   everything else is confirmed on macOS after the merge. A newer push cancels the older run of the
-  same pull request.
+  same pull request, and so does merging or closing it.
 - On `main`, Linux runs for every merge. macOS runs one job at a time, always finishes it, and tests
   the newest `main` at the moment it starts, which its summary names. So one macOS run can cover
   several merges.
 - **Add the `macos` label** to an engine change that uses arm64 assembly or SIMD paths specific to
-  arm64, or whose result depends on floating-point details.
+  arm64, or whose result depends on floating-point details. The merge doesn't wait for that run, so
+  wait for it yourself before you start the tool.
 - **A macOS failure on `main` stops all other merges** until it is fixed. Whoever merged the change
   that broke it fixes or reverts it at once.
