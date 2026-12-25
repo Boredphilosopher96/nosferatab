@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Builds the native libraries that the Blood packages in native/ link:
+#
+#   native/v8/lib/libnt_v8.a       V8 with ICU and Temporal, behind nt_v8_*
+#   native/skia/lib/libnt_sk.a     Skia's CPU rasterizer and codecs, behind nt_sk_*
+#   native/text/lib/libnt_text.a   HarfBuzz and ICU, behind nt_hb_* and nt_icu_*
+#
+# Each one is a single object file whose only visible symbols are the functions in its header. V8
+# and Skia bring different C++ runtimes and two copies of ICU, and this keeps them apart.
+#
+# Usage: native/deps/build.sh [v8] [skia] [text]     (default: all)
+# Needs Clang, git, curl, unzip and, for V8, cargo. Downloads go to native/deps/cache, or to
+# $NT_DEPS_CACHE. A library is rebuilt only when something it is made from has changed.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+native=$(dirname "$here")
+cache=${NT_DEPS_CACHE:-$here/cache}
+mkdir -p "$cache"
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) os=macos; rust_target=aarch64-apple-darwin ;;
+  Linux-x86_64) os=linux; rust_target=x86_64-unknown-linux-gnu ;;
+  *) echo "native/deps: unsupported machine $(uname -sm)" >&2; exit 1 ;;
+esac
+cxx=${NT_CXX:-clang++}
+flags=(-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden -ffunction-sections -fdata-sections)
+if [ $os = macos ]; then
+  export MACOSX_DEPLOYMENT_TARGET=15.0
+  flags+=(-arch arm64)
+else
+  flags+=(-fPIC)
+fi
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+locked() { # name field
+  awk -F'|' -v n="$1" -v o=$os -v f="$2" '$1 == n && ($2 == o || $2 == "any") { print $f; exit }' "$here/lock.txt"
+}
+
+# Downloads a pinned file and prints its path.
+file() {
+  local want url out
+  want=$(locked "$1" 3) url=$(locked "$1" 4)
+  out=$cache/$want
+  if [ ! -f "$out" ]; then
+    echo "download $url" >&2
+    curl -fsSL --retry 4 --retry-all-errors -o "$out.part" "$url"
+    if [ "$(sha256 "$out.part" | cut -d' ' -f1)" != "$want" ]; then
+      echo "native/deps: checksum mismatch for $url" >&2
+      rm -f "$out.part"
+      exit 1
+    fi
+    mv "$out.part" "$out"
+  fi
+  echo "$out"
+}
+
+# Checks out some folders of a repository at a pinned commit, and prints the path.
+headers() { # name pattern...
+  local name=$1 commit url out
+  shift
+  commit=$(locked "$name" 3) url=$(locked "$name" 4)
+  out=$cache/$name-$commit
+  if [ ! -d "$out" ]; then
+    echo "fetch $url" >&2
+    rm -rf "$out.part"
+    git init -q "$out.part"
+    git -C "$out.part" config core.sparseCheckout true
+    printf '%s\n' "$@" > "$out.part/.git/info/sparse-checkout"
+    git -C "$out.part" remote add origin "$url"
+    git -C "$out.part" fetch -q --depth 1 --filter=blob:none origin "$commit" >&2
+    git -C "$out.part" -c advice.detachedHead=false checkout -q FETCH_HEAD >&2
+    mv "$out.part" "$out"
+  fi
+  echo "$out"
+}
+
+unpacked_skia() {
+  local zip dir
+  zip=$(file skia)
+  dir=$zip.d
+  if [ ! -d "$dir" ]; then
+    rm -rf "$dir.part"
+    mkdir "$dir.part"
+    unzip -q "$zip" -d "$dir.part"
+    mv "$dir.part" "$dir"
+  fi
+  echo "$dir/build"
+}
+
+compile() { # out-dir source flags...
+  local out=$1 src=$2
+  shift 2
+  "$cxx" "${flags[@]}" "$@" -c "$src" -o "$out/$(basename "$src" .cc).o"
+}
+
+# seal OUT HEADER PREFIX INPUT...: links the inputs into one object that shows only the
+# functions named in HEADER.
+seal() {
+  local out=$1 header=$2 prefix=$3 tmp name
+  shift 3
+  tmp=$(dirname "$1")
+  grep -oE "\b(${prefix})[a-z0-9_]+\(" "$header" | tr -d '(' | sort -u > "$tmp/names"
+  if [ $os = macos ]; then
+    sed 's/^/_/' "$tmp/names" > "$tmp/exports"
+    "$cxx" -arch arm64 -r -nostdlib -Wl,-exported_symbols_list,"$tmp/exports" -o "$tmp/sealed.o" "$@"
+    strip -S "$tmp/sealed.o"
+  else
+    ld -r --force-group-allocation --gc-sections $(sed 's/^/-u /' "$tmp/names") -o "$tmp/linked.o" --start-group "$@" --end-group
+    objcopy --strip-debug --keep-global-symbols="$tmp/names" "$tmp/linked.o" "$tmp/sealed.o"
+  fi
+  mkdir -p "$(dirname "$out")"
+  rm -f "$out"
+  ar rcs "$out" "$tmp/sealed.o"
+  # Every function of the header must be defined, or the failure would only show up in Blood.
+  nm -g "$out" 2>/dev/null | awk '$2 ~ /[TDS]/ { sub(/^_/, "", $3); print $3 }' | sort -u > "$tmp/defined"
+  name=$(comm -23 "$tmp/names" "$tmp/defined")
+  if [ -n "$name" ]; then echo "native/deps: not defined in $out: $name" >&2; rm -f "$out"; exit 1; fi
+}
+
+build_v8() {
+  local tmp=$1 inc lib
+  inc=$(headers v8-headers /include/ '/LICENSE*')/include
+  gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
+  compile "$tmp" "$native/v8/nt_v8.cc" -isystem "$inc"
+  compile "$tmp" "$native/v8/nt_v8_inspector.cc" -isystem "$inc"
+  # V8's Temporal is a Rust library that rusty_v8 leaves to its embedder.
+  CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
+  seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
+    "$tmp/nt_v8.o" "$tmp/nt_v8_inspector.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
+}
+skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
+build_skia() {
+  local tmp=$1 sk
+  sk=$(unpacked_skia)
+  compile "$tmp" "$native/skia/nt_sk.cc" -isystem "$sk/include"
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp/nt_sk.o" "$(skia_libs "$sk")/libskia.a"
+}
+build_text() {
+  local tmp=$1 sk hb icu
+  sk=$(unpacked_skia)
+  hb=$(headers harfbuzz-headers '/src/hb*.h' /COPYING)
+  icu=$(headers icu-headers /icu4c/source/common/unicode/ /icu4c/source/i18n/unicode/ /LICENSE)/icu4c/source
+  # Skia's build of ICU has no version suffix on its functions.
+  compile "$tmp" "$native/text/nt_text.cc" -DU_DISABLE_RENAMING=1 -isystem "$hb/src" -isystem "$icu/common" -isystem "$icu/i18n"
+  seal "$native/text/lib/libnt_text.a" "$native/text/nt_text.h" 'nt_hb_|nt_icu_' \
+    "$tmp/nt_text.o" "$(skia_libs "$sk")/libskshaper.a" "$(skia_libs "$sk")/libskunicode_icu.a"
+}
+
+[ $# -gt 0 ] || set -- v8 skia text
+for lib in "$@"; do
+  case $lib in v8|skia|text) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
+  stamp=$native/$lib/lib/stamp
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$native/$lib"/*.cc "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  build_$lib "$work"
+  rm -rf "$work"
+  echo "$want" > "$stamp"
+  echo "$lib: built"
+done
