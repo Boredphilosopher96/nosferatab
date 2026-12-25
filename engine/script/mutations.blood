@@ -1,0 +1,630 @@
+/// `MutationObserver`. The page collects changes while anything is observed. [[queue_mutations]]
+/// turns them into records, and a microtask hands the records out. Records are grouped as Blink's
+/// core/dom/child_list_mutation_scope.cc groups them.
+namespace nt.script
+
+@derive(Copy, Eq, Show)
+pub enum MutationKind { ChildList, Attributes, CharacterData }
+
+/// The options of `observe`.
+priv struct Watch {
+    observer: u32
+    kinds: [bool; 3]
+    subtree: bool
+    old_attribute: bool
+    old_text: bool
+    filter: Option<Vec<nt.base.Atom>>
+    /// Follows a removed subtree until the records are delivered.
+    transient: bool
+}
+
+priv struct Watched { generation: u32, list: Vec<Watch> }
+
+priv struct Observer {
+    live: bool
+    callback: Value
+    world: World
+    /// Keeps the object alive while it observes something.
+    held: Option<Value>
+    nodes: Vec<nt.base.NodeRef>
+    /// Record ids, oldest first.
+    records: Vec<u32>
+    /// Observers are called in the order of their creation, and ids are used again.
+    serial: u64
+}
+
+priv struct Record {
+    live: bool
+    kind: MutationKind
+    target: nt.base.NodeRef
+    /// Static lists in [[Objects]].
+    added: u32
+    removed: u32
+    /// A list that no script sees. It keeps the target and the siblings from being freed.
+    pins: u32
+    prev: Option<nt.base.NodeRef>
+    next: Option<nt.base.NodeRef>
+    name: nt.base.Atom
+    old: Option<str>
+    /// How many observers have not handed it out yet.
+    waiting: u32
+    wrapped: bool
+    /// A wrapper exists, so [[Objects]] hears of its end from V8.
+    shows_added: bool
+    shows_removed: bool
+}
+
+pub struct Observers {
+    priv rows: Vec<Observer>
+    priv free: Vec<u32>
+    priv watched: Map<u32, Watched>
+    /// Nodes that have transient registrations.
+    priv transients: Vec<u32>
+    priv records: Vec<Record>
+    priv free_records: Vec<u32>
+    priv serial: u64
+    priv scheduled: bool
+    /// Sweep dead registrations when this many nodes are watched.
+    priv sweep_at: u64
+}
+
+pub fn Observers.new() -> Observers {
+    Observers { rows: [], free: [], watched: Map.new(), transients: [], records: [], free_records: [], serial: 0, scheduled: false, sweep_at: 64 }
+}
+
+/// Records that some script or queue still holds.
+pub fn Observers.live_records(o: Observers) -> u64 { o.records.len() - o.free_records.len() }
+
+// From changes to records
+
+/// Nodes added or removed in one place by one operation.
+priv struct Group {
+    parent: nt.base.NodeId
+    added: Vec<nt.base.NodeId>
+    removed: Vec<nt.base.NodeId>
+    /// What followed the last removed node.
+    next: nt.base.NodeId
+}
+
+/// Every node from `n` up to `end` arrived in this batch.
+priv fn is_new_run(d: nt.dom.Doc, batch: [nt.page.Mutation], n: nt.base.NodeId, end: nt.base.NodeId) -> bool {
+    let at = n
+    while !at.is_none() && at != end {
+        let found = false
+        for m in batch { if m.change is .Inserted { node } && node == at { found = true } }
+        if !found { return false }
+        at = d.node(at).next
+    }
+    at == end
+}
+
+priv fn takes_added(d: nt.dom.Doc, g: Group, batch: [nt.page.Mutation], n: nt.base.NodeId) -> bool {
+    if g.added.len() > 0 { return d.node(n).prev == g.added[g.added.len() - 1] }
+    is_new_run(d, batch, n, g.next)
+}
+
+priv fn takes_removed(g: Group, n: nt.base.NodeId, next: nt.base.NodeId) -> bool {
+    // `replaceWith` adds first.
+    if g.added.len() > 0 { return g.removed.is_empty() && next == g.added[0] }
+    g.next == n
+}
+
+/// Who wants a change at `target`, and whether with the old value.
+priv fn interested(d: nt.dom.Doc, o: Observers, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom) -> Vec<(u32, bool)> {
+    let out: Vec<(u32, bool)> = []
+    let at = target
+    while !at.is_none() {
+        if o.watched.get_view(at.raw) is .Some(w) && w.generation == d.handle(at).generation {
+            for x in w.list {
+                if at != target && !x.subtree { continue }
+                let wants = match kind {
+                    .ChildList => x.kinds[0]
+                    .Attributes => x.kinds[1] && (x.filter.is_none() || has_atom(x.filter ?? [], name))
+                    .CharacterData => x.kinds[2]
+                }
+                if !wants { continue }
+                let old = (kind == .Attributes && x.old_attribute) || (kind == .CharacterData && x.old_text)
+                match out.find_index({ y => y.0 == x.observer }) {
+                    .Some(i) => { if old { out[i].1 = true } }
+                    .None => out.push((x.observer, old))
+                }
+            }
+        }
+        at = d.node(at).parent
+    }
+    out
+}
+
+priv fn put_record(mut o: Observers, move r: Record, wanted: [u32]) {
+    let id = o.records.len().to_u32()
+    if (try o.free_records.pop()).ok() is .Some(again) {
+        id = again
+        o.records[id.to_u64()] = move r
+    } else { o.records.push(move r) }
+    for i in wanted { o.rows[i.to_u64()].records.push(id) }
+}
+
+/// One record without old value and one with it, for those who asked.
+priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom, old: Option<str>, g: Option<Group>) {
+    let who = interested(p.doc, o, target, kind, name)
+    for with_old in [false, true] {
+        let wanted = [w.0 for w in who if w.1 == with_old]
+        if wanted.is_empty() { continue }
+        let r = Record {
+            live: true, kind, target: p.doc.handle(target), added: 0, removed: 0, pins: 0, prev: .None, next: .None, name
+            old: if with_old { old.clone() } else { .None }, waiting: wanted.len().to_u32(), wrapped: false
+            shows_added: false, shows_removed: false
+        }
+        let pinned: Vec<nt.base.NodeRef> = [r.target]
+        if g is .Some(x) {
+            r.added = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.added] })
+            r.removed = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.removed] })
+            let next = if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
+            if !next.is_none() && p.doc.node(next).parent != x.parent { next = nt.base.NodeId.none() }
+            let prev = if x.added.len() > 0 { p.doc.node(x.added[0]).prev } else if next.is_none() { p.doc.node(x.parent).last } else { p.doc.node(next).prev }
+            if !prev.is_none() {
+                r.prev = .Some(p.doc.handle(prev))
+                pinned.push(p.doc.handle(prev))
+            }
+            if !next.is_none() {
+                r.next = .Some(p.doc.handle(next))
+                pinned.push(p.doc.handle(next))
+            }
+        }
+        r.pins = objects.add(.Static { nodes: move pinned })
+        put_record(mut o, r, wanted)
+    }
+}
+
+/// Observers of a subtree go on observing what is removed from it, until delivery.
+priv fn follow_removed(d: nt.dom.Doc, mut o: Observers, parent: nt.base.NodeId, node: nt.base.NodeId) {
+    let more: Vec<Watch> = []
+    let at = parent
+    while !at.is_none() {
+        if o.watched.get_view(at.raw) is .Some(w) && w.generation == d.handle(at).generation {
+            for x in w.list {
+                if x.subtree { more.push(Watch { transient: true, filter: x.filter.clone(), ..x }) }
+            }
+        }
+        at = d.node(at).parent
+    }
+    let r = d.handle(node)
+    if more.len() > 0 { o.transients.push(node.raw) }
+    for x in move more {
+        o.rows[x.observer.to_u64()].nodes.push(r)
+        watch(mut o, r, x)
+    }
+}
+
+priv fn watch(mut o: Observers, r: nt.base.NodeRef, move x: Watch) {
+    let w = o.watched.remove(r.node.raw) ?? Watched { generation: r.generation, list: [] }
+    // The node that was here before is gone, and its registrations with it.
+    if w.generation != r.generation { w = Watched { generation: r.generation, list: [] } }
+    w.list.push(x)
+    o.watched.insert(r.node.raw, w)
+}
+
+priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open: Vec<Group>) {
+    for g in move std.mem.take(mut open) {
+        let parent = g.parent
+        add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move g))
+    }
+}
+
+priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, batch: [nt.page.Mutation]) {
+    // One operation can move nodes from one parent to another, one by one.
+    let open: Vec<Group> = []
+    // Where each node is taken from later in the batch, by the place of that entry, last first.
+    let left: Map<u32, Vec<(u64, nt.base.NodeId)>> = Map.new()
+    for i in 0..batch.len() {
+        let at = batch.len() - 1 - i
+        if batch[at].change is .Removed { parent, node, .. } {
+            let all = left.remove(node.raw) ?? []
+            all.push((at, parent))
+            left.insert(node.raw, all)
+        }
+    }
+    for k in 0..batch.len() {
+        let m = batch[k]
+        match m.change {
+            .AttrSet { node, name } => {
+                flush(p, mut o, mut objects, mut open)
+                add_records(p, mut o, mut objects, node, .Attributes, name, m.old, .None)
+            }
+            .TextSet { node } => {
+                flush(p, mut o, mut objects, mut open)
+                add_records(p, mut o, mut objects, node, .CharacterData, nt.base.Atom.none(), m.old, .None)
+            }
+            .Inserted { node } => {
+                let parent = p.doc.node(node).parent
+                let moved = false
+                if left.get_view(node.raw) is .Some(all) {
+                    // The nearest one after this entry says where the node was in between.
+                    for j in 0..all.len() {
+                        let x = all[j]
+                        if x.0 > k {
+                            parent = x.1
+                            moved = true
+                        }
+                    }
+                }
+                if parent.is_none() || p.doc.kind(node) == .ShadowRoot { continue }
+                let i = open_group(p.doc, mut open, parent)
+                if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) {
+                    flush(p, mut o, mut objects, mut open)
+                    i = open_group(p.doc, mut open, parent)
+                }
+                open[i].added.push(node)
+            }
+            .Removed { parent, node, next } => {
+                let i = open_group(p.doc, mut open, parent)
+                if !is_fresh(open[i]) && !takes_removed(open[i], node, next) {
+                    flush(p, mut o, mut objects, mut open)
+                    i = open_group(p.doc, mut open, parent)
+                }
+                open[i].removed.push(node)
+                open[i].next = next
+                follow_removed(p.doc, mut o, parent, node)
+            }
+            .HandlerSet { .. } => {}
+        }
+    }
+    flush(p, mut o, mut objects, mut open)
+}
+
+priv fn is_fresh(g: Group) -> bool { g.added.is_empty() && g.removed.is_empty() }
+
+/// The open group of a parent, or a new one.
+priv fn open_group(d: nt.dom.Doc, mut open: Vec<Group>, parent: nt.base.NodeId) -> u64 {
+    if open.find_index({ g => g.parent == parent }) is .Some(i) { return i }
+    let _ = d
+    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none() })
+    open.len() - 1
+}
+
+/// Turns what the page collected into records, and asks for a microtask that delivers them.
+pub fn queue_mutations(h: Host) needs { Js } {
+    let due = h.page.with() { mut p =>
+        if p.mutations.is_empty() { return Option.None }
+        let batch = std.mem.take(mut p.mutations)
+        let made = h.realm() { mut r =>
+            let _ = with_objects(h.objects) { mut objects => record_changes(p, mut r.observers, mut objects, batch) }
+            if r.observers.scheduled { return Option.None }
+            for row in r.observers.rows {
+                if row.records.len() > 0 {
+                    r.observers.scheduled = true
+                    return Option.Some(row.world)
+                }
+            }
+            Option.None
+        }
+        made ?? Option.None
+    }
+    let .Some(.Some(world)) = due else { return }
+    let deliver = Js.host_function(world, DELIVER_MUTATIONS, 0.0)
+    Js.enqueue(world, deliver)
+    Js.drop_value(deliver)
+}
+
+// From records to scripts
+
+/// Takes an observer's records as an array of wrappers.
+priv fn take_records(h: Host, world: World, id: u32) -> Vec<Value> needs { Js } {
+    let ids = h.realm() { mut r =>
+        let taken = std.mem.take(mut r.observers.rows[id.to_u64()].records)
+        for i in taken {
+            r.observers.records[i.to_u64()].waiting -= 1
+            r.observers.records[i.to_u64()].wrapped = true
+        }
+        taken
+    }
+    [Js.object(world, ObjectRef { interface: MUTATION_RECORD, id: i }) for i in ids ?? []]
+}
+
+/// https://dom.spec.whatwg.org/#notify-mutation-observers
+priv fn deliver(h: Host) needs { Js } {
+    let due = h.realm() { mut r =>
+        r.observers.scheduled = false
+        end_transient(mut r.observers)
+        let out: Vec<(u64, u32, World, Value)> = []
+        for i in 0..r.observers.rows.len() {
+            let x = r.observers.rows[i]
+            if x.records.len() > 0 { out.push((x.serial, i.to_u32(), x.world, x.callback)) }
+        }
+        out.sort_by({ a, b => a.0.cmp(b.0) })
+        out
+    }
+    for (_, id, world, callback) in due ?? [] {
+        let records = take_records(h, world, id)
+        // An observer before this one can have disconnected it.
+        if records.is_empty() { continue }
+        let list = Js.array(world, records)
+        for v in records { Js.drop_value(v) }
+        let this = Js.object(world, ObjectRef { interface: MUTATION_OBSERVER, id })
+        drop_some(invoke(h, world, callback, this, [list, this]))
+        Js.drop_value(this)
+        Js.drop_value(list)
+    }
+}
+
+priv fn end_transient(mut o: Observers) {
+    for raw in std.mem.take(mut o.transients) {
+        let .Some(w) = o.watched.remove(raw) else { continue }
+        for x in w.list {
+            let still = w.list.find_index({ y => y.observer == x.observer && !y.transient }).is_some()
+            if x.transient && !still { o.rows[x.observer.to_u64()].nodes.retain({ r => r.node.raw != raw }) }
+        }
+        w.list.retain({ x => !x.transient })
+        if w.list.len() > 0 { o.watched.insert(raw, w) }
+    }
+}
+
+// Letting go
+
+priv fn drop_record(mut o: Observers, mut objects: Objects, id: u32) {
+    let at = id.to_u64()
+    if at >= o.records.len() || !o.records[at].live { return }
+    objects.release(o.records[at].pins)
+    if !o.records[at].shows_added { objects.release(o.records[at].added) }
+    if !o.records[at].shows_removed { objects.release(o.records[at].removed) }
+    o.records[at].live = false
+    o.records[at].old = .None
+    o.free_records.push(id)
+}
+
+/// Ends all registrations of an observer and forgets its records. Returns what kept it alive.
+priv fn unwatch(mut o: Observers, mut objects: Objects, id: u32) -> Option<Value> {
+    let at = id.to_u64()
+    for r in std.mem.take(mut o.rows[at].nodes) {
+        if o.watched.remove(r.node.raw) is .Some(w) {
+            w.list.retain({ y => y.observer != id })
+            if w.list.len() > 0 { o.watched.insert(r.node.raw, w) }
+        }
+    }
+    for i in std.mem.take(mut o.rows[at].records) {
+        o.records[i.to_u64()].waiting -= 1
+        if o.records[i.to_u64()].waiting == 0 && !o.records[i.to_u64()].wrapped { drop_record(mut o, mut objects, i) }
+    }
+    std.mem.replace(mut o.rows[at].held, .None)
+}
+
+/// V8 has collected an observer or a record.
+pub fn free_mutation_object(mut o: Observers, mut objects: Objects, dead: ObjectRef) {
+    if dead.interface == MUTATION_RECORD { return drop_record(mut o, mut objects, dead.id) }
+    if dead.id.to_u64() >= o.rows.len() || !o.rows[dead.id.to_u64()].live { return }
+    let _ = unwatch(mut o, mut objects, dead.id)
+    o.rows[dead.id.to_u64()].live = false
+    o.free.push(dead.id)
+}
+
+/// Forgets registrations on nodes that are gone. An observer that has no others and no records can
+/// then be collected. Returns the values that kept such observers alive.
+priv fn sweep_dead(d: nt.dom.Doc, mut o: Observers) -> Vec<Value> {
+    let out: Vec<Value> = []
+    if o.watched.len() < o.sweep_at { return out }
+    let gone: Vec<u32> = []
+    for raw in o.watched.keys() {
+        let generation = match o.watched.get_view(raw) { .Some(w) => w.generation, .None => 0 }
+        if d.resolve(nt.base.NodeRef { node: nt.base.NodeId { raw }, generation }).is_none() { gone.push(raw) }
+    }
+    for raw in gone { let _ = o.watched.remove(raw) }
+    for row in mut o.rows {
+        row.nodes.retain({ r => d.resolve(r).is_some() })
+        if row.nodes.is_empty() && row.records.is_empty() {
+            if std.mem.replace(mut row.held, .None) is .Some(v) { out.push(v) }
+        }
+    }
+    o.sweep_at = o.watched.len() * 2 + 64
+    out
+}
+
+// The interfaces
+
+const OBSERVER_NEW: u32 = 0x4900
+const OBSERVE: u32 = 0x4901
+const DISCONNECT: u32 = 0x4902
+const TAKE_RECORDS: u32 = 0x4903
+const DELIVER_MUTATIONS: u32 = 0x4904
+const RECORD_TYPE: u32 = 0x4910
+const RECORD_TARGET: u32 = 0x4911
+const RECORD_ADDED: u32 = 0x4912
+const RECORD_REMOVED: u32 = 0x4913
+const RECORD_PREVIOUS: u32 = 0x4914
+const RECORD_NEXT: u32 = 0x4915
+const RECORD_NAME: u32 = 0x4916
+const RECORD_NAMESPACE: u32 = 0x4917
+const RECORD_OLD: u32 = 0x4918
+const MUTATION_OPS_END: u32 = 0x4a00
+
+pub fn observer_members() -> Vec<Member> {
+    [
+        constructor(OBSERVER_NEW, "f"), method("observe", OBSERVE, "N|o"), method("disconnect", DISCONNECT, "")
+        method("takeRecords", TAKE_RECORDS, "")
+    ]
+}
+
+pub fn record_members() -> Vec<Member> {
+    [
+        getter("type", RECORD_TYPE), getter("target", RECORD_TARGET), getter("addedNodes", RECORD_ADDED)
+        getter("removedNodes", RECORD_REMOVED), getter("previousSibling", RECORD_PREVIOUS), getter("nextSibling", RECORD_NEXT)
+        getter("attributeName", RECORD_NAME), getter("attributeNamespace", RECORD_NAMESPACE), getter("oldValue", RECORD_OLD)
+    ]
+}
+
+pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
+    let h = c.host
+    let id = c.this.at
+    match c.op {
+        OBSERVER_NEW => {
+            let made = h.realm() { mut r =>
+                r.observers.serial += 1
+                let row = Observer {
+                    live: true, callback: Value { raw: 0 }, world: c.world, held: .None, nodes: [], records: []
+                    serial: r.observers.serial
+                }
+                if (try r.observers.free.pop()).ok() is .Some(again) {
+                    r.observers.rows[again.to_u64()] = move row
+                    again
+                } else {
+                    r.observers.rows.push(move row)
+                    r.observers.rows.len().to_u32() - 1
+                }
+            }
+            let .Some(new) = made else { return }
+            let wrapper = Js.object(c.world, ObjectRef { interface: MUTATION_OBSERVER, id: new })
+            let callback = Js.keep_on(wrapper, Value { raw: arg(args, 0).handle })
+            let _ = h.realm({ mut r => r.observers.rows[new.to_u64()].callback = callback })
+            ret_owned(wrapper)
+        }
+        OBSERVE => observe(c, args)
+        DISCONNECT => {
+            let held = h.realm({ mut r => with_objects(h.objects, { mut objects => unwatch(mut r.observers, mut objects, id) }) })
+            if held is .Some(.Some(.Some(v))) { Js.drop_value(v) }
+            let idle = h.realm({ mut r => r.observers.watched.is_empty() })
+            if idle == .Some(true) { let _ = h.page.with({ mut p => p.observe(false) }) }
+            Js.ret_undefined()
+        }
+        TAKE_RECORDS => {
+            let records = take_records(h, c.world, id)
+            let list = Js.array(c.world, records)
+            for v in records { Js.drop_value(v) }
+            ret_owned(list)
+        }
+        DELIVER_MUTATIONS => {
+            deliver(h)
+            Js.ret_undefined()
+        }
+        _ => get_record(c, id)
+    }
+}
+
+priv enum RecordAnswer { Null, Text { text: str }, Name { name: nt.base.Atom }, Node { node: nt.base.NodeRef }, List { id: u32, first: bool } }
+
+priv fn get_record(c: Call, id: u32) needs { Js } {
+    let answer = c.host.realm() { mut r =>
+        let x = r.observers.records[id.to_u64()]
+        match c.op {
+            RECORD_TYPE => RecordAnswer.Text { text: match x.kind { .ChildList => "childList", .Attributes => "attributes", .CharacterData => "characterData" } }
+            RECORD_TARGET => RecordAnswer.Node { node: x.target }
+            RECORD_PREVIOUS => if x.prev is .Some(node) { RecordAnswer.Node { node } } else { RecordAnswer.Null }
+            RECORD_NEXT => if x.next is .Some(node) { RecordAnswer.Node { node } } else { RecordAnswer.Null }
+            RECORD_NAME => if x.kind == .Attributes { RecordAnswer.Name { name: x.name } } else { RecordAnswer.Null }
+            RECORD_OLD => if x.old is .Some(text) { RecordAnswer.Text { text: text.clone() } } else { RecordAnswer.Null }
+            RECORD_ADDED => RecordAnswer.List { id: x.added, first: !x.shows_added }
+            RECORD_REMOVED => RecordAnswer.List { id: x.removed, first: !x.shows_removed }
+            _ => RecordAnswer.Null
+        }
+    }
+    match answer ?? RecordAnswer.Null {
+        .Null => Js.ret_null()
+        .Text { text } => Js.ret_text(text)
+        .Name { name } => Js.ret_text(c.host.page.with({ mut p => p.names.text(name).to_owned() }) ?? "")
+        .Node { node } => ret_owned(wrap_node(c.host.page, c.world, node))
+        .List { id: list, first } => show_list(c, id, list, first)
+    }
+}
+
+/// `addedNodes` and `removedNodes`, which stay the same object as long as the record lives.
+priv fn show_list(c: Call, record: u32, list: u32, first: bool) needs { Js } {
+    let id = list
+    if id == 0 {
+        // Records of other kinds have empty lists, made when someone looks.
+        id = with_objects(c.host.objects, { mut o => o.add(.Static { nodes: [] }) }) ?? 0
+    }
+    let shown = Js.object(c.world, ObjectRef { interface: NODE_LIST, id })
+    if first {
+        let _ = Js.keep_on(Value { raw: c.this.handle }, shown)
+        let _ = c.host.realm() { mut r =>
+            let at = record.to_u64()
+            if c.op == RECORD_ADDED {
+                r.observers.records[at].added = id
+                r.observers.records[at].shows_added = true
+            } else {
+                r.observers.records[at].removed = id
+                r.observers.records[at].shows_removed = true
+            }
+        }
+    }
+    ret_owned(shown)
+}
+
+priv fn observe(c: Call, args: [Arg]) needs { Js } {
+    let start = "Failed to execute 'observe' on 'MutationObserver': "
+    let dict = arg(args, 1)
+    let x = Watch {
+        observer: c.this.at, kinds: [false, false, false], subtree: false, old_attribute: false, old_text: false
+        filter: .None, transient: false
+    }
+    let attributes: Option<bool> = .None
+    let text: Option<bool> = .None
+    if dict.handle != 0 {
+        // In the order of the dictionary's members, since getters can see it.
+        let bytes = std.bytes.Bytes.new()
+        let .Some(filter) = get_property(c, dict, "attributeFilter", mut bytes) else { return }
+        if filter.handle != 0 {
+            let .Some(names) = read_names(c, filter) else { return }
+            x.filter = .Some(move names)
+        }
+        let .Some(old_attribute) = get_property(c, dict, "attributeOldValue", mut bytes) else { return }
+        x.old_attribute = old_attribute.is_true()
+        let .Some(a) = get_property(c, dict, "attributes", mut bytes) else { return }
+        if !is_a(a, .Undefined) { attributes = .Some(a.is_true()) }
+        let .Some(t) = get_property(c, dict, "characterData", mut bytes) else { return }
+        if !is_a(t, .Undefined) { text = .Some(t.is_true()) }
+        let .Some(old_text) = get_property(c, dict, "characterDataOldValue", mut bytes) else { return }
+        x.old_text = old_text.is_true()
+        let .Some(children) = get_property(c, dict, "childList", mut bytes) else { return }
+        x.kinds[0] = children.is_true()
+        let .Some(subtree) = get_property(c, dict, "subtree", mut bytes) else { return }
+        x.subtree = subtree.is_true()
+        x.kinds[1] = attributes ?? (x.old_attribute || x.filter.is_some())
+        x.kinds[2] = text ?? x.old_text
+    }
+    let wrong = if !x.kinds[0] && !x.kinds[1] && !x.kinds[2] && !x.old_attribute && !x.old_text && x.filter.is_none() {
+        "The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."
+    } else if x.old_attribute && !x.kinds[1] {
+        "The options object may only set 'attributeOldValue' to true when 'attributes' is true or not present."
+    } else if x.filter.is_some() && !x.kinds[1] {
+        "The options object may only set 'attributeFilter' when 'attributes' is true or not present."
+    } else if x.old_text && !x.kinds[2] {
+        "The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present."
+    } else { "" }
+    if !wrong.is_empty() { return Js.throw_type("$start$wrong") }
+    let target = nt.base.NodeRef { node: nt.base.NodeId { raw: arg(args, 0).at }, generation: arg(args, 0).len }
+    let held = Js.keep(Value { raw: c.this.handle })
+    let slot = Option.Some(move x)
+    let loose = c.host.page.with() { mut p =>
+        p.observe(true)
+        c.host.realm() { mut r =>
+            let .Some(w) = std.mem.replace(mut slot, .None) else { return [] }
+            let id = w.observer
+            let out: Vec<Value> = []
+            let at = id.to_u64()
+            if r.observers.rows[at].held.is_some() { out.push(held) } else { r.observers.rows[at].held = .Some(held) }
+            if !r.observers.rows[at].nodes.contains(target) { r.observers.rows[at].nodes.push(target) }
+            // Observing a node again replaces the options.
+            if r.observers.watched.remove(target.node.raw) is .Some(before) {
+                before.list.retain({ y => y.observer != id || y.transient })
+                r.observers.watched.insert(target.node.raw, before)
+            }
+            watch(mut r.observers, target, w)
+            for v in sweep_dead(p.doc, mut r.observers) { out.push(v) }
+            out
+        }
+    }
+    if loose is .Some(.Some(all)) { for v in all { Js.drop_value(v) } }
+    Js.ret_undefined()
+}
+
+/// A list of attribute names. `None` when a getter threw.
+priv fn read_names(c: Call, list: Arg) -> Option<Vec<nt.base.Atom>> needs { Js } {
+    let bytes = std.bytes.Bytes.new()
+    let .Some(count) = get_property(c, list, "length", mut bytes) else { return .None }
+    let out: Vec<nt.base.Atom> = []
+    for i in 0..std.num.max(to_long(count.number), 0).to_u64() {
+        let .Some(item) = get_property(c, list, "$i", mut bytes) else { return .None }
+        let name = text_of(item, property_text(bytes))
+        out.push(c.host.page.with({ mut p => p.names.intern(name) }) ?? nt.base.Atom.none())
+    }
+    .Some(out)
+}

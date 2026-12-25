@@ -14,8 +14,9 @@ screen: many processes, a compositor that produces frames nobody looks at, and d
 for a DevTools window. The agent waits, spends memory per page, and gets a picture without an
 explanation.
 
-Tools like Lightpanda go the other way and drop rendering. That is fast, and it can't answer the
-question, because there is nothing to look at.
+Lightpanda goes the other way and drops nearly all rendering. It lays out and draws text, but no
+backgrounds, borders, images or page fonts. That is fast, and it can't answer the question, because
+what it draws is not what a person would see.
 
 So we need Chromium's *result* without Chromium's *machinery*. Everything below follows from that.
 
@@ -94,22 +95,48 @@ flowchart LR
   R -->|nt.proto over a socket| W1
   R --> W2
   R --> S
-  subgraph W1[Worker: one browser context]
+  subgraph W1[Worker: one or more browser contexts]
     direction TB
-    M[Main thread: page, V8, style, layout] --> RT[Raster threads]
+    M[Page thread per context: page, V8, style, layout] --> RT[Raster threads]
     N[Network thread] --> M
     RT --> E[Encode thread]
   end
-  W2[Worker: another context]
+  W2[Worker: other contexts]
   S[Spare worker, already warm]
 ```
 
-**Why processes, when one would be smaller?** A failed bounds check in Blood ends its process, and
-`defer` does not run. In a single process, one bad page would end every test. With a worker per
-browser context, the broker answers `crashed`, with the trap and the command that caused it, and
-starts another. A browser context is also what Playwright isolates tests by. The binary and V8's
-startup snapshot are shared, so a worker costs its heaps, not a whole browser. The broker keeps one
-spare worker warm, so a new context does not wait for a start.
+**How many contexts should share a process?** A failed bounds check in Blood ends its process, and
+`defer` does not run. So in one shared process, one bad page would end every test. But on the Mac a
+worker costs about 8 MB before its first page (V8 with a script 5.8, fonts 1 to 3), while one more
+context inside it costs about 2.3 MB.
+
+| Estimated memory | 10 contexts | 50 contexts | One crash ends, of 10 |
+|---|---|---|---|
+| A process each | 80 MB | 400 MB | 1 |
+| Six processes | 57 MB | 149 MB | 1 or 2 |
+| **Four processes** | **46 MB** | **138 MB** | **2 or 3** |
+| One process | 29 MB | 121 MB | All 10 |
+| *Chromium, measured* | *432 MB* | *1,974 MB* | |
+| *Lightpanda, measured* | *35 MB* | *136 MB* | |
+
+We take four. The broker starts a new worker for each context until four are running, then uses the
+least loaded one, and starts more when all have sixteen. So up to four parallel agents are fully
+isolated. After a crash the broker answers `crashed` to each context of that worker, with the trap and
+the command that caused it, and names the one at fault. `--contexts-per-worker 1` restores full
+isolation at the price in the table. These are sums of measured parts, not measurements of our worker.
+When those exist, they decide the number.
+
+Inside a worker each context has its own thread and its own V8 isolate, so contexts run in parallel
+and one that loops forever does not stop its neighbors. Font data, glyphs and the network cache's
+immutable parts are shared. A browser context is what Playwright isolates tests by, so pages within
+one context share its isolate. The measured parts are in [performance](performance.md).
+
+**V8 and the system's fonts start late.** A worker starts V8 when a page has script or an agent
+evaluates some, and builds each interface when a script first names it. A static page never pays for
+it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
+loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
+
+Until four workers run, the broker keeps one spare with V8 warm, so a new context does not wait.
 
 Milestone 1 runs everything in one process. That works because commands are plain data
 (`agent/proto/commands.blood`) from the first day, so moving a page to another process changes who
@@ -119,10 +146,14 @@ carries the bytes and nothing else.
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Main | The page, V8, style, layout, building the display list | Calls |
-| Raster, one per performance core | Nothing. Each reads the finished display list and writes its own tile | `PoolTasks`, disjoint slices |
+| Page, one per context | The page, V8, style, layout, building the display list | Calls |
+| Raster, one per performance core, shared by the worker | One band of pixels. Each reads the finished display list, draws a band and compresses it | `PoolTasks`, disjoint slices |
 | Network | libcurl's handles | A channel of `nt.net.Event` |
 | Encode, only for video | The video encoder | A channel of frames |
+
+**No full frame exists** unless a command compares or records. Drawing and compressing one band at a
+time keeps a 1280x720 picture (3.7 MB of pixels) down to one small band per thread, and the data is
+still in the processor's cache when the encoder reads it.
 
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
@@ -139,7 +170,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
-| 2 | `nt.proto` | `agent/proto/commands.blood` | Commands and results |
+| 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
@@ -148,12 +179,28 @@ list dependencies.
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
 | 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
-| 9 | `nt.inspect` | set by its first package | Answers for agents |
-| 10 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+| 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
+| 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
+| 11 | `nosferatab` | `app/main.blood` | Broker, workers, command line |
+
+The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
+They can't name `nt.driver`; `app` connects the two, and later the broker does. `Browser.submit` never
+waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
 `Shaper.Boxes`, whose characters are all squares. Expected layouts can then be worked out by hand.
+
+The calls between the stages, in the order a page makes them:
+
+| Stage | Call | File |
+|---|---|---|
+| Parse | `nt.html.Parser.step` | `engine/html` |
+| Style | `nt.style.Styles.put_sheet`, `update` | `engine/style/styles.blood` |
+| Layout | `nt.layout.layout_page` | `engine/layout/page.blood` |
+| Paint | `nt.paint.paint_page`, `raster_page` | `engine/paint/page.blood` |
+| Frame | `nt.page.Page.update`, or `bring_to` for only part of it | `engine/page/page.blood` |
+| Load | `nt.page.Page.begin`, `advance`, `pump`; driven by `nt.script` | `engine/page/load.blood` |
 
 ### From bytes to pixels
 
@@ -200,6 +247,11 @@ A reference is an index.
 - Freeing a page frees a few large buffers. Nothing is traced.
 - Ids can go stale. Inside one step they can't, because slots are freed only after the change log is
   drained. Across steps, code holds a `NodeRef`, whose generation is checked.
+
+**Trees inside trees.** Template contents and shadow roots are separate trees that point to their host
+element, and the host points back. Plain walks (`next_in`, `next_after`) never cross that link, so
+style and layout follow it on purpose. Whatever is about lifetime does cross it: `free`,
+`has_wrapper`, the cycle check in `insert`, and `group_root`, the node that names a wrapper group.
 
 Styles use the same idea. A `Style` is eight ids of interned groups, so equal groups exist once, and
 comparing two styles is comparing eight numbers.
@@ -255,7 +307,7 @@ instead of corrupting memory.
 
 | Topic | Decision |
 |---|---|
-| Bindings | A table of interfaces and members, one C++ callback, one Blood `match`. No C++ per method. Hot getters can get a V8 fast call later |
+| Bindings | A table of interfaces and members, one C++ callback, one Blood `match`. No C++ per method. Hot getters read the node table through a V8 fast call: 7 ns against 10 for a plain callback, before the page handle's 20 |
 | Strings | UTF-8 in Blood. ASCII, the common case, copies straight into V8. A lone surrogate becomes U+FFFD and is recorded in the ledger |
 | Offsets | The DOM counts UTF-16 units, so bindings convert. ASCII text needs no conversion |
 | Page handle | A `u64` from `std.hot`, checked for type, thread and reuse. It costs about 20 ns a call on our Linux test machine |
@@ -287,8 +339,9 @@ Pages under test are mostly the user's own, but they load third-party code, so t
 - Workers run in a macOS sandbox: network, their socket, fonts and the output folder.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the worker.
-- V8 comes prebuilt without its own sandbox or pointer compression. The process boundary is the
-  defense, and uncompressed pointers cost memory. Building V8 ourselves is a later option.
+- V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
+  process boundary is the defense. A hostile page can therefore reach the other contexts of its
+  worker, so contexts that must not trust each other need `--contexts-per-worker 1`.
 - Blood is pre-alpha with known gaps in its ownership checker. CI pins one version, and the risky
   pieces, parsers and the page handle, get fuzz tests.
 

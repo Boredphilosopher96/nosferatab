@@ -1,0 +1,325 @@
+/// Splits text into parts that one shaping call can take: one script, and either text or emoji.
+/// Ported from Blink's RunSegmenter, ScriptRunIterator and SymbolsIterator (platform/fonts/).
+namespace nt.text
+
+/// Blink's `FontFallbackPriority`: which kind of font to look for first.
+@derive(Copy, Eq, Show)
+pub enum EmojiKind {
+    Text
+    /// Drawn as text because of U+FE0E.
+    TextVs
+    Emoji
+    /// Drawn in color because of U+FE0F.
+    EmojiVs
+}
+
+@inline pub fn EmojiKind.is_emoji(k: EmojiKind) -> bool { k == .Emoji || k == .EmojiVs }
+@inline pub fn EmojiKind.has_vs(k: EmojiKind) -> bool { k == .TextVs || k == .EmojiVs }
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    /// Byte offset of the end. It starts where the one before ends.
+    pub end: u64
+    /// ICU script code. [[nt.text.unicode.script_tag]] gives the tag.
+    pub script: u8
+    pub kind: EmojiKind
+}
+
+/// The segments of a whole paragraph. Scripts of spaces and punctuation depend on what is around them,
+/// so a paragraph is split once, not word by word.
+pub struct Segments { priv list: Vec<Segment> }
+
+pub fn Segments.new(text: view str) -> Segments {
+    let b: [u8] = text
+    if b.len() == 0 { return Segments { list: [] } }
+    if nt.text.unicode.is_latin1(b) {
+        // `CachingWordShapeIterator` and HarfBuzzShaper don't segment 8-bit strings.
+        return Segments { list: [Segment { end: b.len(), script: nt.text.unicode.SCRIPT_LATIN, kind: .Text }] }
+    }
+    let scripts = script_runs(b)
+    let kinds = emoji_runs(b)
+    let list: Vec<Segment> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < scripts.len() && j < kinds.len() {
+        let s = scripts[i]
+        let k = kinds[j]
+        list.push(Segment { end: std.num.min(s.end, k.end), script: s.script, kind: k.kind })
+        if s.end <= k.end { i += 1 }
+        if k.end <= s.end { j += 1 }
+    }
+    Segments { list }
+}
+
+pub fn Segments.len(s: Segments) -> u64 { s.list.len() }
+@inline pub fn Segments.get(s: Segments, i: u64) -> Segment { s.list[i] }
+
+/// Index of the segment that holds the byte at `at`.
+pub fn Segments.find(s: Segments, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.list[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScriptRun { end: u64, script: u8 }
+
+/// Scripts that a character may take: part of a row of the generated lists, or one script.
+@derive(Copy)
+priv struct Scripts { row: u64, skip: u64, len: u64, one: u8 }
+
+@inline priv fn Scripts.at(s: Scripts, i: u64) -> u8 {
+    if s.row == NO_ROW { s.one } else { nt.text.unicode.script_at(s.row, s.skip + i) }
+}
+
+priv fn Scripts.contains(s: Scripts, script: u8) -> bool {
+    for i in 0..s.len { if s.at(i) == script { return true } }
+    false
+}
+
+priv const NO_ROW: u64 = 0xffffffff
+
+@inline priv fn scripts_of(c: u32) -> Scripts {
+    let row = nt.text.unicode.props(c).script_list()
+    Scripts { row, skip: 0, len: nt.text.unicode.script_count(row), one: 0 }
+}
+
+@inline priv fn is_han(script: u8) -> bool {
+    script == nt.text.unicode.SCRIPT_HAN || script == nt.text.unicode.SCRIPT_HIRAGANA || script == nt.text.unicode.SCRIPT_BOPOMOFO
+}
+
+@derive(Copy)
+priv struct Bracket { c: u32, script: u8 }
+
+/// Blink's `kMaxBrackets`.
+priv const MAX_BRACKETS: u64 = 32
+
+/// The state of `ScriptRunIterator`.
+priv struct Scan {
+    /// Scripts that every character of the run so far can take.
+    current: Vec<u8>
+    /// The likely script of common characters, for a run that has nothing else.
+    preferred: u8
+    brackets: Vec<Bracket>
+    /// How many brackets at the top of the stack wait for the script of this run.
+    fixup: u64
+}
+
+priv fn script_runs(b: [u8]) -> Vec<ScriptRun> {
+    let out: Vec<ScriptRun> = []
+    let s = Scan { current: [nt.text.unicode.SCRIPT_COMMON], preferred: nt.text.unicode.SCRIPT_COMMON, brackets: [], fixup: 0 }
+    let at: u64 = 0
+    let ch = nt.text.unicode.char_at(b, 0)
+    let ahead = scripts_of(ch.c)
+    while true {
+        // Look one character ahead: a mark can say which script the character before it has.
+        let next = ahead
+        let c = ch.c
+        let end = at + ch.len
+        if end < b.len() {
+            ch = nt.text.unicode.char_at(b, end)
+            ahead = scripts_of(ch.c)
+            if ahead.len > 1 && ahead.at(0) == nt.text.unicode.SCRIPT_INHERITED {
+                if next.at(0) == nt.text.unicode.SCRIPT_COMMON { next = Scripts { skip: 1, len: ahead.len - 1, ..ahead } }
+                ahead.len = 1
+            }
+        }
+        let p = nt.text.unicode.props(c)
+        if p.is_open_bracket() {
+            if s.brackets.len() == MAX_BRACKETS {
+                for i in 1..MAX_BRACKETS { s.brackets[i - 1] = s.brackets[i] }
+                s.brackets.truncate(MAX_BRACKETS - 1)
+                if s.fixup == MAX_BRACKETS { s.fixup -= 1 }
+            }
+            // `FixScriptsByEastAsianWidth`: take the scripts of U+300C.
+            if next.len == 1 && next.at(0) == nt.text.unicode.SCRIPT_COMMON && p.is_east_asian() { next = scripts_of(0x300c) }
+            s.brackets.push(Bracket { c, script: nt.text.unicode.SCRIPT_COMMON })
+            s.fixup += 1
+        } else if p.is_close_bracket() {
+            let script = s.close_bracket(c)
+            if script != nt.text.unicode.SCRIPT_COMMON { next = Scripts { row: NO_ROW, skip: 0, len: 1, one: script } }
+        }
+        if !s.merge(next) {
+            let script = s.resolve()
+            out.push(ScriptRun { end: at, script })
+            s.fix_brackets(script, p.is_open_bracket())
+            s.current.clear()
+            for i in 0..next.len { s.current.push(next.at(i)) }
+        }
+        at = end
+        if at >= b.len() { break }
+    }
+    out.push(ScriptRun { end: at, script: s.resolve() })
+    out
+}
+
+priv fn Scan.resolve(s: Scan) -> u8 {
+    if s.current[0] == nt.text.unicode.SCRIPT_COMMON { s.preferred } else { s.current[0] }
+}
+
+/// `CloseBracket`: the script of the bracket's partner, or common.
+priv fn Scan.close_bracket(mut s: Scan, c: u32) -> u8 {
+    let target = nt.text.unicode.opening_bracket(c)
+    let i = s.brackets.len()
+    while i > 0 {
+        i -= 1
+        if s.brackets[i].c != target { continue }
+        let script = s.brackets[i].script
+        if is_han(script) {
+            for x in s.current { if is_han(x) { script = x; break } }
+        }
+        // As in Blink, the partner itself stays on the stack.
+        let popped = s.brackets.len() - 1 - i
+        s.brackets.truncate(i + 1)
+        s.fixup -= std.num.min(s.fixup, popped)
+        return script
+    }
+    nt.text.unicode.SCRIPT_COMMON
+}
+
+/// `FixupStack`
+priv fn Scan.fix_brackets(mut s: Scan, script: u8, exclude_last: bool) {
+    let count = std.num.min(s.fixup, s.brackets.len())
+    if count == 0 { return }
+    let top = s.brackets.len()
+    s.fixup = 0
+    let from = top - count
+    if exclude_last {
+        top -= 1
+        s.fixup = 1
+    }
+    for i in from..top { s.brackets[i].script = script }
+}
+
+/// `MergeSets`: keeps the scripts that `next` has too. False when nothing is left, so a run ends.
+priv fn Scan.merge(mut s: Scan, next: Scripts) -> bool {
+    let priority = s.current[0]
+    let first = next.at(0)
+    if first <= nt.text.unicode.SCRIPT_INHERITED {
+        if next.len == 2 && priority <= nt.text.unicode.SCRIPT_INHERITED && s.preferred == nt.text.unicode.SCRIPT_COMMON {
+            s.preferred = next.at(1)
+        }
+        return true
+    }
+    if priority <= nt.text.unicode.SCRIPT_INHERITED {
+        s.current.clear()
+        for i in 0..next.len { s.current.push(next.at(i)) }
+        return true
+    }
+    let keep = next.contains(priority)
+    if s.current.len() == 1 { return keep }
+    let skip: u64 = 0
+    if !keep {
+        priority = first
+        skip = 1
+        for i in 1..s.current.len() { if s.current[i] == priority { keep = true; break } }
+    }
+    let rest = Scripts { skip: next.skip + skip, len: next.len - skip, ..next }
+    let old = s.current.len()
+    // Survivors go after the old list, then move to the front.
+    if keep { s.current.push(priority) }
+    for i in 1..old {
+        let x = s.current[i]
+        if rest.contains(x) { s.current.push(x) }
+    }
+    let kept = s.current.len() - old
+    if kept > 0 {
+        for i in 0..kept { s.current[i] = s.current[old + i] }
+        s.current.truncate(kept)
+        return true
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct EmojiRun { end: u64, kind: EmojiKind }
+
+/// `SymbolsIterator`
+priv fn emoji_runs(b: [u8]) -> Vec<EmojiRun> {
+    let out: Vec<EmojiRun> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let t = emoji_token(b, at)
+        at = t.end
+        let n = out.len()
+        if n > 0 && out[n - 1].kind == t.kind { out[n - 1].end = at } else { out.push(t) }
+    }
+    out
+}
+
+/// Blink's `EmojiSegmentationCategory`.
+priv const E_BASE: u8 = 3
+priv const E_MODIFIER: u8 = 4
+priv const E_REGIONAL: u8 = 6
+priv const E_KEYCAP: u8 = 7
+priv const E_ENCLOSING_KEYCAP: u8 = 8
+priv const E_NO_ENTRY: u8 = 9
+priv const E_ZWJ: u8 = 10
+priv const E_VS15: u8 = 11
+priv const E_VS16: u8 = 12
+priv const E_TAG_BASE: u8 = 13
+priv const E_TAG: u8 = 14
+priv const E_TAG_END: u8 = 15
+priv const E_OTHER: u8 = 16
+
+/// Bits of the categories that can be an emoji: `any_emoji` in the grammar.
+priv const ANY_EMOJI: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 13)
+@inline priv fn is_any(cat: u8) -> bool { (ANY_EMOJI >> cat.to_u64()) & 1 == 1 }
+
+@derive(Copy)
+priv struct Cat { cat: u8, end: u64 }
+
+@inline priv fn cat_at(b: [u8], at: u64) -> Cat {
+    if at >= b.len() { return Cat { cat: E_OTHER, end: at } }
+    let c = nt.text.unicode.char_at(b, at)
+    Cat { cat: nt.text.unicode.props(c.c).emoji(), end: at + c.len }
+}
+
+/// The longest match of the grammar in emoji-segmenter's emoji_presentation_scanner.rl, which Blink
+/// compiles with Ragel. On equal length, the text form with U+FE0E wins, then U+FE0F, then others.
+priv fn emoji_token(b: [u8], at: u64) -> EmojiRun {
+    let first = cat_at(b, at)
+    if first.cat == E_OTHER { return EmojiRun { end: first.end, kind: .Text } }
+    let second = cat_at(b, first.end)
+    if first.cat == E_REGIONAL && second.cat == E_REGIONAL { return EmojiRun { end: second.end, kind: .Emoji } }
+    if !is_any(first.cat) { return EmojiRun { end: first.end, kind: .Text } }
+    let vs15 = second.cat == E_VS15
+    let vs16 = second.cat == E_VS16
+    if first.cat == E_KEYCAP && (vs15 || vs16) {
+        let third = cat_at(b, second.end)
+        if third.cat == E_ENCLOSING_KEYCAP { return EmojiRun { end: third.end, kind: if vs15 { .TextVs } else { .EmojiVs } } }
+    }
+    if vs15 { return EmojiRun { end: second.end, kind: .TextVs } }
+    if second.cat == E_NO_ENTRY { return EmojiRun { end: second.end, kind: .Emoji } }
+    if first.cat == E_TAG_BASE && second.cat == E_TAG {
+        let t = second
+        while t.cat == E_TAG { t = cat_at(b, t.end) }
+        if t.cat == E_TAG_END { return EmojiRun { end: t.end, kind: .Emoji } }
+    }
+    // An emoji with its modifier or U+FE0F, then more of them behind U+200D.
+    let end = emoji_element(b, first)
+    let joined = false
+    while true {
+        let zwj = cat_at(b, end)
+        if zwj.cat != E_ZWJ { break }
+        let more = cat_at(b, zwj.end)
+        if !is_any(more.cat) { break }
+        end = emoji_element(b, more)
+        joined = true
+    }
+    if joined { return EmojiRun { end, kind: .Emoji } }
+    if vs16 { return EmojiRun { end, kind: .EmojiVs } }
+    // Alone, only characters that are emoji by default.
+    let shown = end > first.end || first.cat == 2 || first.cat == E_BASE || first.cat == E_TAG_BASE
+    EmojiRun { end, kind: if shown { .Emoji } else { .Text } }
+}
+
+/// `emoji_zwj_element`
+@inline priv fn emoji_element(b: [u8], base: Cat) -> u64 {
+    let next = cat_at(b, base.end)
+    if next.cat == E_VS16 || base.cat == E_BASE && next.cat == E_MODIFIER { next.end } else { base.end }
+}

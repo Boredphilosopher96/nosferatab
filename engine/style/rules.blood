@@ -1,0 +1,245 @@
+/// The rules of all sheets, arranged so that an element looks only at rules that name its id, one
+/// of its classes, its attributes or its tag. After Blink's `rule_set.cc`.
+namespace nt.style
+
+/// One selector of one style rule.
+@derive(Copy)
+pub struct Entry {
+    /// Place in the cascade among rules of equal specificity: rules in order, sheets in order.
+    pub order: u32
+    pub specificity: u32
+    pub sheet: u32
+    pub rule: u32
+    pub complex: u32
+    /// Position of the cascade layer. Later layers win, and [[UNLAYERED]] wins over all.
+    pub layer: u16
+    /// The pseudo-element it styles, or `None`.
+    pub pseudo: nt.css.Pseudo
+}
+
+pub const UNLAYERED: u16 = 0xffff
+
+/// Entries of one kind of key, grouped by name. `starts[name]..starts[name + 1]` is the group.
+priv struct Bucket { entries: Vec<Entry>, starts: Vec<u32> }
+
+@inline priv fn Bucket.of(b: Bucket, name: nt.base.Atom) -> [Entry] {
+    let n = name.raw.to_u64()
+    if n + 1 >= b.starts.len() { return b.entries.view_of()[0..0] }
+    b.entries.view_of()[b.starts[n].to_u64()..b.starts[n + 1].to_u64()]
+}
+
+/// An entry that waits to be grouped, with the name it goes under.
+@derive(Copy)
+priv struct Keyed { kind: nt.css.KeyKind, name: nt.base.Atom, entry: Entry }
+
+/// A counting sort, so entries of one name keep their order. `layers` turns a layer's number into
+/// its position.
+priv fn group(items: [Keyed], kind: nt.css.KeyKind, layers: [u16]) -> Bucket {
+    let count: u64 = 0
+    let top: u32 = 0
+    for k in items {
+        if k.kind == kind {
+            count += 1
+            top = std.num.max(top, k.name.raw)
+        }
+    }
+    if count == 0 { return Bucket { entries: [], starts: [] } }
+    let starts = Vec.filled(top.to_u64() + 2, 0u32)
+    for k in items {
+        if k.kind == kind { starts[k.name.raw.to_u64() + 1] += 1 }
+    }
+    for i in 1..starts.len() {
+        let before = starts[i - 1]
+        starts[i] += before
+    }
+    let next = starts.clone()
+    let entries = Vec.filled(count, items[0].entry)
+    for k in items {
+        if k.kind == kind {
+            let entry = k.entry
+            entry.layer = layers[entry.layer.to_u64()]
+            entries[next[k.name.raw.to_u64()].to_u64()] = entry
+            next[k.name.raw.to_u64()] += 1
+        }
+    }
+    Bucket { entries: move entries, starts: move starts }
+}
+
+/// The rules of one origin.
+pub struct Rules {
+    priv ids: Bucket
+    priv classes: Bucket
+    priv attrs: Bucket
+    priv tags: Bucket
+    priv any: Bucket
+    /// Ids and classes ignore ASCII case, and stand here in lowercase.
+    priv quirks: bool
+}
+
+/// Collects rules, which [[RulesBuilder.finish]] then groups.
+pub struct RulesBuilder { priv items: Vec<Keyed>, priv order: u32, priv layers: Layers, priv quirks: bool }
+
+pub fn RulesBuilder.new(quirks: bool) -> RulesBuilder {
+    RulesBuilder { items: [], order: 0, layers: Layers.new(), quirks }
+}
+
+/// Adds a sheet's style rules, except those inside a conditional rule, such as `@media`, that
+/// `applies` refuses. It gets the index of the rule. `number` names the sheet in the entries.
+pub fn RulesBuilder.add(
+    mut b: RulesBuilder, sheet: nt.css.Sheet, number: u32, mut names: nt.base.Atoms, applies: u32 -> bool
+) {
+    let count = sheet.rules.len().to_u32()
+    let layer_of = Vec.filled(sheet.rules.len(), 0u16)
+    let i: u32 = 0
+    while i < count {
+        let r = sheet.rules[i.to_u64()]
+        let layer: u16 = if r.parent == nt.css.NO_RULE { 0 } else { layer_of[r.parent.to_u64()] }
+        let inside = true
+        match r.kind {
+            .Style | .NestedDecls => {
+                if !r.decls.is_empty() {
+                    for c in r.selectors.from..r.selectors.to {
+                        let x = sheet.selectors.complexes[c.to_u64()]
+                        let name = x.key.name
+                        if b.quirks && x.key.kind is .Id | .Class { name = fold(mut names, name) }
+                        b.items.push(Keyed {
+                            kind: x.key.kind, name: if x.key.kind == .Universal { nt.base.Atom.none() } else { name }
+                            entry: Entry {
+                                order: b.order, specificity: x.specificity, sheet: number, rule: i, complex: c
+                                layer, pseudo: x.pseudo
+                            }
+                        })
+                    }
+                    b.order += 1
+                }
+            }
+            .LayerBlock | .LayerStatement => { layer = b.layers.declare(layer, sheet.slice(r.prelude)) }
+            .Media | .Supports | .Container | .Scope | .StartingStyle => { inside = applies(i) }
+            // Rules inside the others, such as keyframes, match no element.
+            _ => { inside = false }
+        }
+        layer_of[i.to_u64()] = layer
+        i = if inside { i + 1 } else { std.num.max(r.end, i + 1) }
+    }
+}
+
+pub fn RulesBuilder.finish(b: RulesBuilder) -> Rules {
+    let layers = b.layers.positions()
+    Rules {
+        ids: group(b.items, .Id, layers), classes: group(b.items, .Class, layers)
+        attrs: group(b.items, .Attr, layers), tags: group(b.items, .Tag, layers)
+        any: group(b.items, .Universal, layers), quirks: b.quirks
+    }
+}
+
+/// The name in lowercase, for quirks mode.
+priv fn fold(mut names: nt.base.Atoms, name: nt.base.Atom) -> nt.base.Atom {
+    let text = names.text(name).to_owned()
+    names.intern(std.text.ascii_lower_str(text))
+}
+
+/// Appends the entries whose key the element has. The rest of each selector is still to be matched.
+pub fn Rules.candidates(r: Rules, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId, mut out: Vec<Entry>) {
+    let id = doc.id_name(node)
+    if !id.is_none() {
+        let key = r.key(names, id)
+        for e in r.ids.of(key) { out.push(e) }
+    }
+    for c in doc.classes(node) {
+        let key = r.key(names, c)
+        for e in r.classes.of(key) { out.push(e) }
+    }
+    if r.attrs.entries.len() != 0 {
+        for a in doc.attrs(node) {
+            for e in r.attrs.of(a.name) { out.push(e) }
+        }
+    }
+    for e in r.tags.of(doc.node(node).name) { out.push(e) }
+    for e in r.any.of(nt.base.Atom.none()) { out.push(e) }
+}
+
+@inline priv fn Rules.key(r: Rules, names: nt.base.Atoms, name: nt.base.Atom) -> nt.base.Atom {
+    if !r.quirks { return name }
+    let lower = std.text.ascii_lower_str(names.text(name).to_owned())
+    names.find(lower) ?? nt.base.Atom.none()
+}
+
+/// The order in which the matches of one element apply, weakest first, within one origin.
+pub fn sort_matches(mut list: Vec<Entry>) {
+    list.sort_by({ (a: Entry, b: Entry) -> Ordering =>
+        if a.layer != b.layer { a.layer.cmp(b.layer) }
+        else if a.specificity != b.specificity { a.specificity.cmp(b.specificity) }
+        else { a.order.cmp(b.order) }
+    })
+}
+
+// Layers
+
+priv struct Layer { name: str, parent: u16, children: Vec<u16> }
+
+/// The tree of cascade layers. Layer 0 is everything outside layers.
+pub struct Layers { priv all: Vec<Layer> }
+
+/// A page that declares more gets them all in the last one.
+priv const MAX_LAYERS: u64 = 0xfff0
+
+pub fn Layers.new() -> Layers { Layers { all: [Layer { name: "", parent: 0, children: [] }] } }
+
+/// Declares the layers of `@layer a, b.c` inside layer `within`, and answers the last one. Without
+/// a name it is a new layer that nothing else can refer to.
+pub fn Layers.declare(mut l: Layers, within: u16, prelude: view str) -> u16 {
+    let src: [u8] = prelude
+    let t = nt.css.Tokenizer.new(src)
+    let at = within
+    let named = false
+    while true {
+        let k = t.next()
+        match k.kind {
+            .Eof => { break }
+            .Ident => {
+                named = true
+                at = l.child(at, nt.css.text_of(src, k))
+            }
+            .Comma => { at = within }
+            _ => { }
+        }
+    }
+    if named { at } else { l.child(within, "") }
+}
+
+priv fn Layers.child(mut l: Layers, parent: u16, move name: str) -> u16 {
+    if name.len() != 0 {
+        for c in l.all[parent.to_u64()].children {
+            if l.all[c.to_u64()].name == name { return c }
+        }
+    }
+    if l.all.len() >= MAX_LAYERS { return (l.all.len() - 1).to_u16() }
+    let id = l.all.len().to_u16()
+    l.all.push(Layer { name: move name, parent, children: [] })
+    l.all[parent.to_u64()].children.push(id)
+    id
+}
+
+/// By layer number, its position in the cascade. A layer comes after the layers inside it, and
+/// siblings stand in the order of their first mention.
+pub fn Layers.positions(l: Layers) -> Vec<u16> {
+    let out = Vec.filled(l.all.len(), 0u16)
+    let visited = Vec.filled(l.all.len(), 0u32)
+    let next: u16 = 0
+    let at: u16 = 0
+    while true {
+        let i = at.to_u64()
+        let seen = visited[i].to_u64()
+        if seen < l.all[i].children.len() {
+            visited[i] += 1
+            at = l.all[i].children[seen]
+            continue
+        }
+        if at == 0 { break }
+        out[i] = next
+        next += 1
+        at = l.all[i].parent
+    }
+    out[0] = UNLAYERED
+    out
+}

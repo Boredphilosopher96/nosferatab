@@ -3,50 +3,172 @@
 /// sits above, runs it after putting the page back.
 namespace nt.page
 
-/// Work that needs JavaScript or the network, in the order it must happen.
+/// Work for `nt.script`, in the order it must happen.
 pub enum Task {
-    /// Runs before the current JavaScript call returns, as the DOM standard requires.
+    /// A script element was connected or got its source. Runs before the current JavaScript call
+    /// returns, as the DOM standard requires. `nt.script` decides whether it runs at all.
     RunScript { node: nt.base.NodeRef }
+    /// The element's event handler attribute was set or removed. Read its value now.
+    Handler { node: nt.base.NodeRef, name: nt.base.Atom }
     Dispatch { target: nt.base.NodeRef, name: nt.base.Atom, bubbles: bool, cancelable: bool }
-    Fetch { request: nt.net.Request, node: nt.base.NodeRef }
-    /// `nt.script` delivers these at the next microtask checkpoint.
-    Mutations
+    /// The answer to [[Page.request]].
+    Loaded { id: nt.net.RequestId, node: nt.base.NodeRef, bytes: Vec<u8>, ok: bool }
 }
+
+/// A change for MutationObserver, with what the attribute or text was before.
+pub struct Mutation { pub change: nt.dom.Change, pub old: Option<str> }
 
 @derive(Copy, Eq, Show)
 pub struct Options {
+    /// In device px.
     pub viewport: nt.layout.Viewport
     /// Time stands still until the driver advances it, so animations and timers repeat exactly.
     pub virtual_time: bool
 }
 
-/// How far the page is behind its document. Each stage implies the ones after it.
+/// How far the page is behind its document. Each stage implies the ones before it in this list.
 @derive(Copy, Eq, Ord, Show)
 pub enum Stale { Nothing, Paint, Layout, Style }
 
-/// Milliseconds spent in each stage since the page was created, and how often it ran.
+/// `document.readyState`. `nt.script` moves it on.
+@derive(Copy, Eq, Show)
+pub enum Ready { Loading, Interactive, Complete }
+
+/// Milliseconds spent in one stage since the page was created, and how often it ran.
 @derive(Copy, Eq, Show)
 pub struct StageTime { pub total_ms: f64, pub last_ms: f64, pub runs: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Times { pub parse: StageTime, pub load: StageTime, pub style: StageTime, pub layout: StageTime, pub paint: StageTime }
 
 pub struct Page {
     pub doc: nt.dom.Doc
     pub names: nt.base.Atoms
     pub ledger: nt.base.Ledger
+    pub styles: nt.style.Styles
     pub options: Options
     pub fragments: nt.layout.Tree
     pub display: nt.paint.List
+    pub url: nt.net.Url
+    /// What relative URLs resolve against: `url`, or the first `<base href>`.
+    pub base_url: nt.net.Url
+    pub ready: Ready
     pub stale: Stale
+    pub times: Times
     /// Drained before the current call into the page returns to JavaScript.
     pub now: Vec<Task>
     /// Drained by the event loop.
     pub later: Vec<Task>
+    /// Set by [[Page.observe]], so that `mutations` collects changes.
+    priv observed: bool
+    pub mutations: Vec<Mutation>
+    /// What was already stale below style when a change made the style stale.
+    priv below: Stale
+    /// Changes that style has not seen.
+    priv changes: Vec<nt.dom.Change>
+    priv parser: Option<nt.html.Parser>
+    /// Scripts that the parser handed out and [[Page.advance]] has not ended.
+    priv open_scripts: u32
+    /// `style` elements whose end tag has not been parsed.
+    priv unfinished: Vec<nt.base.NodeId>
+    priv pending: Vec<Pending>
+    /// Detached trees that `changes` may still name.
+    priv dead: Vec<nt.base.NodeRef>
+    priv next_request: u32
 }
 
 pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
+    let names = nt.base.Atoms.new(key)
+    let styles = nt.style.Styles.new(mut names)
+    let none = StageTime { total_ms: 0.0, last_ms: 0.0, runs: 0 }
     Page {
-        doc: nt.dom.Doc.new(), names: nt.base.Atoms.new(key), ledger: nt.base.Ledger.new(), options
-        fragments: nt.layout.Tree { fragments: [], pieces: [], glyphs: [], by_node: [] }
-        display: nt.paint.List.new(), stale: .Style, now: [], later: []
+        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, options
+        fragments: nt.layout.Tree.new(), display: nt.paint.List.new()
+        url: nt.net.Url.blank(), base_url: nt.net.Url.blank(), ready: .Complete, stale: .Style
+        times: Times { parse: none, load: none, style: none, layout: none, paint: none }
+        now: [], later: [], observed: false, mutations: [], below: .Layout, changes: [], parser: .None
+        open_scripts: 0, unfinished: [], pending: [], dead: [], next_request: 1
+    }
+}
+
+priv fn count(mut t: StageTime, since_ns: u64) {
+    let ms = (std.perf.now_ns() - since_ns).to_f64() / 1_000_000.0
+    t.last_ms = ms
+    t.total_ms += ms
+    if t.runs < std.u32.MAX { t.runs += 1 }
+}
+
+/// Whether a MutationObserver watches the document.
+pub fn Page.observe(mut p: Page, on: bool) {
+    if p.observed == on { return }
+    p.settle()
+    p.observed = on
+    p.doc.keep_old(on)
+}
+
+/// Marks a stage and everything after it as out of date.
+pub fn Page.invalidate(mut p: Page, from_stage: Stale) {
+    if from_stage <= p.stale {
+        if p.stale == .Style && from_stage > p.below && from_stage != .Style { p.below = from_stage }
+        return
+    }
+    if from_stage == .Style { p.below = p.stale }
+    p.stale = from_stage
+}
+
+/// Brings the page up to date until no more than `may_stay` is stale. For computed styles pass
+/// `.Layout`, for boxes `.Paint`, for pixels `.Nothing`.
+pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
+    p.settle()
+    while p.stale > may_stay {
+        let start = std.perf.now_ns()
+        match p.stale {
+            .Style => {
+                let v = p.options.viewport
+                let changes = std.mem.take(mut p.changes)
+                let damage = p.styles.update(p.doc, mut p.names, changes, v.size, v.dpr, mut p.ledger)
+                let after = match damage { .None => Stale.Nothing, .Paint => Stale.Paint, .Layout | .Reshape | .Rebuild => Stale.Layout }
+                p.stale = if after > p.below { after } else { p.below }
+                p.below = .Nothing
+                free_dead(mut p)
+                count(mut p.times.style, start)
+            }
+            .Layout => {
+                nt.layout.layout_page(p.doc, mut p.styles, p.options.viewport, mut p.fragments, mut p.ledger)
+                p.stale = .Paint
+                count(mut p.times.layout, start)
+            }
+            .Paint => {
+                nt.paint.paint_page(p.doc, p.styles, p.fragments, p.options.viewport, mut p.display, mut p.ledger)
+                p.stale = .Nothing
+                count(mut p.times.paint, start)
+            }
+            .Nothing => { return }
+        }
+    }
+}
+
+/// One frame: styles, layout and display list are current afterwards.
+pub fn Page.update(mut p: Page) needs { nt.text.Shaper } { p.bring_to(.Nothing) }
+
+/// Changes the viewport. Media queries and viewport units can change any style.
+pub fn Page.resize(mut p: Page, viewport: nt.layout.Viewport) {
+    if viewport == p.options.viewport { return }
+    p.options.viewport = viewport
+    p.invalidate(.Layout)
+    p.invalidate(.Style)
+}
+
+/// Frees a detached tree that JavaScript can't reach, once style has seen every change that names it.
+/// Only the event loop calls this, between tasks, because a running call may still hold an id.
+pub fn Page.free_detached(mut p: Page, top: nt.base.NodeId) {
+    p.settle()
+    if p.changes.is_empty() { p.doc.free(top) } else { p.dead.push(p.doc.handle(top)) }
+}
+
+priv fn free_dead(mut p: Page) {
+    for r in std.mem.take(mut p.dead) {
+        if p.doc.resolve(r) is .Some(n) { p.doc.free(n) }
     }
 }
 

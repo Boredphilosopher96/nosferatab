@@ -1,0 +1,158 @@
+/// Runs `nt.proto` commands on the pages it holds. MCP, CDP and the command line all end here, so a
+/// command behaves the same whoever asks.
+namespace nt.driver
+
+/// Bounds the memory a forgetful driver can take.
+pub const MAX_PAGES: u64 = 64
+/// The largest side of a viewport in CSS px.
+pub const MAX_SIDE: u32 = 16_384
+
+priv struct Tab { id: u32, page: nt.page.Page }
+
+/// One browser context. It has no global state, so a process can hold several, each on its own thread.
+///
+/// Give it commands with [[Browser.submit]], call [[Browser.turn]] while there is something to do, and
+/// collect the replies. No call waits, so one page that is loading never holds up another.
+pub struct Browser {
+    /// Where relative paths start.
+    priv cwd: str
+    priv tabs: Vec<Tab>
+    priv encoder: nt.capture.Encoder
+    /// Oldest first.
+    priv queue: Vec<nt.proto.Envelope>
+    priv replies: Vec<nt.proto.Reply>
+}
+
+/// What [[Browser.turn]] did.
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    /// Something ran. There may be more, so call again.
+    Ran
+    /// Nothing can happen before the next command.
+    Idle
+}
+
+pub fn Browser.new(move cwd: str) -> Browser {
+    Browser { cwd: move cwd, tabs: [], encoder: nt.capture.Encoder.new(), queue: [], replies: [] }
+}
+
+pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
+
+/// Does one piece of work.
+pub fn Browser.turn(mut b: Browser) -> Turn needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
+    let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(0)
+    let .Ok(e) = move next else { return .Idle }
+    let blob: Vec<u8> = []
+    let done: Result<nt.proto.Answer, nt.proto.Failure> = try execute(mut b, e.page, e.command, mut blob)
+    let answer: nt.proto.Answer = match move done { .Ok(a) => a, .Err(f) => .Failed { failure: f } }
+    b.replies.push(nt.proto.Reply { id: e.id, answer: move answer, blob: move blob })
+    .Ran
+}
+
+/// Hands over the replies since the last call, oldest first.
+pub fn Browser.take_replies(mut b: Browser) -> Vec<nt.proto.Reply> { std.mem.take(mut b.replies) }
+
+/// `Open` and `SetViewport` make the page if it doesn't exist.
+priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: Vec<u8>) -> nt.proto.Answer
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    match command {
+        .Open { url, .. } => { return open(mut b, page, url_of(url, b.cwd))? }
+        .SetViewport { width, height, dpr } => {
+            let view = viewport(width, height, dpr)?
+            let i = b.tab_or_new(page)?
+            b.tabs[i].page.resize(view)
+            return .Done
+        }
+        _ => ()
+    }
+    let i = b.tab(page)?
+    match command {
+        .Screenshot { path, full_page, target } => screenshot(mut b, i, path, full_page, target, mut blob)?
+        .Compare { baseline, path } => compare(mut b, i, baseline, path)?
+        .Styles { target, properties } => styles(mut b.tabs[i].page, target, properties)?
+        .Layout { target } => layout(mut b.tabs[i].page, target)?
+        .Perf => perf(b.tabs[i].page)
+        .Close => {
+            b.tabs.retain({ t => t.id != page })
+            .Done
+        }
+        _ => { fail failure("unsupported", "this command is not built yet", "") }
+    }
+}
+
+pub fn failure(code: view str, move message: str, hint: view str) -> nt.proto.Failure {
+    nt.proto.Failure { code: code.to_owned(), message: move message, hint: hint.to_owned() }
+}
+
+priv fn Browser.tab(b: Browser, id: u32) -> u64 fails { nt.proto.Failure } {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].id == id { return i }
+    }
+    fail failure("no_page", "page $id is not open", "open a URL first")
+}
+
+priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Random } fails { nt.proto.Failure } {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].id == id { return i }
+    }
+    if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
+    b.tabs.push(Tab { id, page: blank(viewport(1280, 720, 1.0)?)? })
+    b.tabs.len() - 1
+}
+
+priv fn blank(view: nt.layout.Viewport) -> nt.page.Page needs { std.sys.Random } fails { nt.proto.Failure } {
+    let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
+    let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
+    nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: true })
+}
+
+/// Chromium rounds the scaled viewport to whole device px.
+priv fn viewport(width: u32, height: u32, dpr: f64) -> nt.layout.Viewport fails { nt.proto.Failure } {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        fail failure("bad_argument", "a viewport side must be from 1 to $MAX_SIDE CSS px, not ${width}x$height", "")
+    }
+    if !(dpr >= 0.25 && dpr <= 8.0) { fail failure("bad_argument", "dpr must be from 0.25 to 8, not $dpr", "") }
+    let d = dpr.to_f32()
+    let w = nt.base.Lu.from_px((width.to_f32() * d).round().to_i32())
+    let h = nt.base.Lu.from_px((height.to_f32() * d).round().to_i32())
+    nt.layout.Viewport { size: nt.base.Size { w, h }, dpr: d }
+}
+
+priv fn open(mut b: Browser, id: u32, url: str) -> nt.proto.Answer
+    needs { std.sys.Fs, std.sys.Random, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    let start = std.perf.now_ns()
+    let i = b.tab_or_new(id)?
+    let p = blank(b.tabs[i].page.options.viewport)?
+    let loaded: Result<(), nt.page.LoadFailed> = try p.load_static(url)
+    // A failed load leaves the page that was there.
+    if loaded is .Err(e) { fail failure("load_failed", "can't load $url: ${e.reason}", "") }
+    p.update()
+    let ms = (std.perf.now_ns() - start).to_f64() / 1_000_000.0
+    let reply = nt.proto.Answer.Opened { url: p.url.href(), title: nt.inspect.title(p), ms, gaps: gaps(p) }
+    b.tabs[i].page = move p
+    move reply
+}
+
+/// A URL as typed: something without a scheme is a path from `cwd`.
+pub fn url_of(typed: view str, cwd: view str) -> str {
+    if nt.net.Url.parse(typed, .None).is_some() { return typed.to_owned() }
+    // A path is literal, so characters that mean something in a URL are encoded.
+    "file://${file_of(typed, cwd).replace("%", "%25").replace("?", "%3F").replace("#", "%23")}"
+}
+
+priv fn file_of(typed: view str, cwd: view str) -> str {
+    if typed.starts_with("/") { typed.to_owned() } else { std.path.normalize(std.path.join(cwd.to_owned(), typed.to_owned())) }
+}
+
+/// The ledger's entries that can change an answer.
+priv fn gaps(p: nt.page.Page) -> Vec<nt.proto.Gap> {
+    let out: Vec<nt.proto.Gap> = []
+    for g in p.ledger.gaps() {
+        let impact = match g.impact { .Visual => "visual", .Behavior => "behavior", .Harmless => { continue } }
+        let area = match g.area { .Html => "html", .Css => "css", .Layout => "layout", .Paint => "paint", .Text => "text", .Script => "script", .Net => "net", .Media => "media" }
+        out.push(nt.proto.Gap { area, impact, what: g.what.clone(), count: g.count })
+    }
+    out
+}
