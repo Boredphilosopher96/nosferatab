@@ -1,0 +1,187 @@
+/// Compares the parser and matcher with Chromium's recorded answers.
+namespace nt.css
+
+priv fn names() -> nt.base.Atoms { nt.base.Atoms.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+/// Prints every difference, since a failed `assert` shows only the start.
+priv fn verdict(problems: Vec<str>) -> str {
+    let all = std.text.join(problems, "\n")
+    if !all.is_empty() { let _ = dbg(all.clone()) }
+    all
+}
+
+test "selectors are valid where Chromium says so" {
+    let n = names()
+    let wrong: Vec<str> = []
+    for row in SELECTORS {
+        let text = row[1..].clone()
+        let got = Query.parse(mut n, text, false).is_some()
+        // In a style rule a leading combinator is an error too, so the answers agree.
+        if got != row.starts_with("+") { wrong.push(row.clone()) }
+    }
+    assert verdict(wrong) == ""
+}
+
+priv fn dump_rule(s: Sheet, n: nt.base.Atoms, i: u64) -> str {
+    let r = s.rules[i]
+    let kind = "${r.kind}"
+    let out = kind["RuleKind.".len()..].clone()
+    // Descriptors are kept here, even those that their rule will refuse.
+    let shown = r.kind is .Style | .NestedDecls | .Keyframe | .PageMargin | .Page
+    let seen: Vec<str> = []
+    for d in r.decls.start.to_u64()..r.decls.end.to_u64() {
+        let name = std.text.ascii_lower_str(decl_name(s.text, s.decls[d]))
+        if s.decls[d].is_custom() { name = n.text(s.decls[d].name).to_owned() }
+        if s.decls[d].is_important() { name.push("!") }
+        seen.push(move name)
+    }
+    if shown && seen.len() > 0 {
+        let all = std.text.join(seen, ",")
+        out.push("[$all]")
+    }
+    let inner = dump_rules(s, n, i + 1, r.end.to_u64())
+    if !inner.is_empty() { out.push("{$inner}") }
+    out
+}
+
+priv fn dump_rules(s: Sheet, n: nt.base.Atoms, from: u64, to: u64) -> str {
+    let out: Vec<str> = []
+    let i = from
+    while i < to {
+        out.push(dump_rule(s, n, i))
+        i = s.rules[i].end.to_u64()
+    }
+    std.text.join(out, " ")
+}
+
+test "sheets have the rules that Chromium's have" {
+    let n = names()
+    let wrong: Vec<str> = []
+    for i in 0..RULES.len() / 2 {
+        let s = Sheet.parse(mut n, RULES[i * 2].clone(), Options {})
+        let got = dump_rules(s, n, 0, s.rules.len())
+        let want = RULES[i * 2 + 1]
+        if got != want { wrong.push("${RULES[i * 2]}\n   got  $got\n   want $want") }
+    }
+    assert verdict(wrong) == ""
+}
+
+test "media queries match where Chromium's do" {
+    let wrong: Vec<str> = []
+    let media = Media { width: 1280.0, height: 720.0 }
+    for row in MEDIA {
+        let text = row[1..].clone()
+        let got = media_matches(text, Span { start: 0, end: text.len().to_u32() }, media)
+        if got != row.starts_with("+") { wrong.push(row.clone()) }
+    }
+    assert verdict(wrong) == ""
+}
+
+/// Adds the element or text that one recorded line describes below the open elements.
+priv fn add_row(mut d: nt.dom.Doc, mut n: nt.base.Atoms, mut open: Vec<nt.base.NodeId>, mut all: Vec<nt.base.NodeId>, row: str) fails { nt.dom.Error } {
+    let cells = row.split("\t")
+    let depth = std.num.parse_u64(cells[0]) ?? 0
+    open.truncate(depth + 1)
+    let parent = open[depth]
+    if cells[1] == "#" {
+        let t = d.create_text(.Text, cells[2].clone())?
+        d.append(parent, t)?
+        all.push(t)
+        return
+    }
+    let e = d.create_element(n.intern(cells[1]), if cells[2] == "s" { .Svg } else { .Html })?
+    let i: u64 = 3
+    while i + 1 < cells.len() {
+        let name = n.intern(cells[i])
+        d.set_attr(mut n, e, name, cells[i + 1].clone())
+        i += 2
+    }
+    d.append(parent, e)?
+    open.push(e)
+    all.push(e)
+}
+
+/// The value of `--w` on every element, by a cascade of specificity, scope proximity and order.
+priv fn winners(mut n: nt.base.Atoms, d: nt.dom.Doc, states: States, quirks: bool, all: Vec<nt.base.NodeId>, move text: str) -> str {
+    let s = Sheet.parse(mut n, move text, Options { quirks })
+    let m = Matcher.new(d, n, states, quirks)
+    let media = Media { width: 1280.0, height: 720.0 }
+    let out = ""
+    for node in all {
+        if d.kind(node) != .Element { continue }
+        let best: u32 = 0
+        let near: u32 = std.u32.MAX
+        let value = "0"
+        for r in 0..s.rules.len() {
+            let rule = s.rules[r]
+            if rule.decls.is_empty() || !(rule.kind is .Style | .NestedDecls) { continue }
+            let up = rule.parent
+            let applies = true
+            while up != NO_RULE {
+                let o = s.rules[up.to_u64()]
+                if o.kind == .Media && !media_matches(s.text, o.prelude, media) { applies = false }
+                up = o.parent
+            }
+            if !applies { continue }
+            for i in rule.selectors.from..rule.selectors.to {
+                let x = s.selectors.complexes[i.to_u64()]
+                if x.pseudo != .None { continue }
+                let .Some(steps) = m.matches_rule(s, 1, r.to_u32(), i, node) else { continue }
+                if x.specificity > best || x.specificity == best && steps <= near {
+                    best = x.specificity
+                    near = steps
+                    value = s.slice(s.decls[rule.decls.end.to_u64() - 1].value).to_owned()
+                }
+            }
+        }
+        out.push(value)
+    }
+    out
+}
+
+test "selectors find the elements that Chromium finds" {
+    let n = names()
+    let d = nt.dom.Doc.new()
+    let states = States.new()
+    let wrong: Vec<str> = []
+    let open: Vec<nt.base.NodeId> = [nt.dom.ROOT]
+    let all: Vec<nt.base.NodeId> = []
+    let quirks = false
+    let i: u64 = 0
+    while i < MATCHES.len() {
+        let row = MATCHES[i]
+        i += 1
+        if row.starts_with("=") {
+            d = nt.dom.Doc.new()
+            open = [nt.dom.ROOT]
+            all = []
+            quirks = row == "=q"
+            continue
+        }
+        if row.starts_with("!") {
+            let css = row[1..].clone()
+            let got = winners(mut n, d, states, quirks, all, move css)
+            if got != MATCHES[i] { wrong.push("$row\n   got  $got\n   want ${MATCHES[i]}") }
+            i += 1
+            continue
+        }
+        if !row.starts_with("?") {
+            add_row(mut d, mut n, mut open, mut all, row)?
+            continue
+        }
+        let got = "invalid"
+        if Query.parse(mut n, row[1..].clone(), quirks) is .Some(q) {
+            let m = Matcher.new(d, n, states, quirks)
+            let hits: Vec<str> = []
+            for node in m.query(q.set, q.list, nt.dom.ROOT, false) {
+                let at = all.find_index({ x => x == node }).unwrap_or(99999)
+                hits.push("$at")
+            }
+            got = std.text.join(hits, ",")
+        }
+        let want = MATCHES[i]
+        i += 1
+        if got != want { wrong.push("$row\n   got  $got\n   want $want") }
+    }
+    assert verdict(wrong) == ""
+}
