@@ -197,7 +197,7 @@ enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kUnion, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1};
-constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8;
+constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -251,9 +251,12 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kShape:
         if (word(p, 6) > 2 || word(p, 7) > 2 || word(p, 10) % 2 || word(p, 10) > n - kWords[op]) return false;
-        if (size_t at = kWords[op] + word(p, 10); word(p, 0) & kShapeGradient) {
-          if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) > 6 || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
-          if (!path_is_sound(p, at + 15 + 5 * word(p, at + 14), n)) return false;
+        if (size_t at = kWords[op] + word(p, 10); word(p, 0) & (kShapeGradient | kShapeText)) {
+          if (word(p, 0) & kShapeGradient) {
+            if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) > 6 || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
+            at += 15 + 5 * word(p, at + 14);
+          }
+          if (word(p, 0) & kShapeText ? n - at < 2 || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
         } else if (!path_is_sound(p, at, n)) return false;
         break;
       case kImage: if (word(p, 9) > 2) return false; break;
@@ -349,6 +352,35 @@ void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
   p.setStyle(SkPaint::kFill_Style);
   canvas.drawPath(outline.detach(), p);
 }
+struct Glyphs {
+  std::vector<SkGlyphID> ids;
+  std::vector<SkPoint> at;
+};
+const Glyphs &glyphs_at(const uint8_t *p, size_t i, size_t n) {
+  thread_local Glyphs g;
+  g.ids.clear();
+  g.at.clear();
+  for (; i < n; i += 3) {
+    uint32_t id = word(p, i);
+    if (id > 0xffff) continue;  // the marker of a missing variation
+    g.ids.push_back(SkGlyphID(id));
+    g.at.push_back({number(p, i + 1), number(p, i + 2)});
+  }
+  return g;
+}
+// Chromium on Linux reads fonts with Fontations, which fills outlines with Skia's own rasterizer, and this
+// Skia has only FreeType, whose edges differ by up to 25%. A path effect makes Skia fill the outline
+// itself. Dashes do nothing to a filled shape, so nothing else changes, and every pixel is then the same
+// as Chromium's.
+void fill_outlines([[maybe_unused]] SkPaint &p) {
+#ifndef __APPLE__
+  static SkPathEffect *own = [] {
+    static constexpr float kDash[] = {1, 1};
+    return SkDashPathEffect::Make(kDash, 0).release();
+  }();
+  p.setPathEffect(sk_ref_sp(own));
+#endif
+}
 // As gradient.cc for SVG, which mixes colors before it multiplies them by alpha.
 sk_sp<SkShader> shape_gradient(const uint8_t *p) {
   constexpr SkTileMode modes[] = {SkTileMode::kClamp, SkTileMode::kMirror, SkTileMode::kRepeat};
@@ -377,7 +409,6 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
   size_t at = 11 + dashes, shades = at;
   if (flags & kShapeGradient) at += 15 + 5 * word(p, at + 14);
-  SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
   SkPaint paint;
   paint.setAntiAlias(!(flags & kShapeSharp));
   paint.setColor4f({number(p, 1), number(p, 2), number(p, 3), number(p, 4)});
@@ -399,6 +430,14 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
       paint.setPathEffect(SkDashPathEffect::Make({dash.data(), dash.size()}, number(p, 9)));
     }
   }
+  if (flags & kShapeText) {
+    auto f = fonts().get(word(p, at));
+    const Glyphs &g = glyphs_at(p, at + 2, n);
+    if (!(flags & kShapeStroke)) fill_outlines(paint);
+    if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, at + 1)), paint);
+    return;
+  }
+  SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
   // Skia has its own ways to draw these two, which Blink uses.
   bool alone = at < n && at + 1 + kVerbWords[word(p, at)] == n;
   SkMatrix m = canvas.getTotalMatrix();
@@ -441,36 +480,11 @@ SkRRect spread_by(const SkRRect &r, float spread) {
   return out;
 }
 
-// The paint of glyphs. Chromium on Linux reads fonts with Fontations, which fills outlines with Skia's
-// own rasterizer, and this Skia has only FreeType, whose edges differ by up to 25%. A path effect makes
-// Skia fill the outline itself. Dashes do nothing to a filled shape, so nothing else changes, and every
-// pixel is then the same as Chromium's.
+// The paint of glyphs.
 SkPaint ink(uint32_t rgba) {
   SkPaint p = fill(rgba);
-#ifndef __APPLE__
-  static SkPathEffect *own = [] {
-    static constexpr float kDash[] = {1, 1};
-    return SkDashPathEffect::Make(kDash, 0).release();
-  }();
-  p.setPathEffect(sk_ref_sp(own));
-#endif
+  fill_outlines(p);
   return p;
-}
-struct Glyphs {
-  std::vector<SkGlyphID> ids;
-  std::vector<SkPoint> at;
-};
-const Glyphs &glyphs_at(const uint8_t *p, size_t i, size_t n) {
-  thread_local Glyphs g;
-  g.ids.clear();
-  g.at.clear();
-  for (; i < n; i += 3) {
-    uint32_t id = word(p, i);
-    if (id > 0xffff) continue;  // the marker of a missing variation
-    g.ids.push_back(SkGlyphID(id));
-    g.at.push_back({number(p, i + 1), number(p, i + 2)});
-  }
-  return g;
 }
 void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
   auto f = fonts().get(word(p, 0));
@@ -786,9 +800,11 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   s.getMetrics(&m);
   SkString family;
   f->face->getFamilyName(&family);
-  // As SimpleFontData, which measures the glyph instead of trusting the font's table.
-  float x = 0;
+  // As SimpleFontData, which trusts the font's table except on macOS, where it measures the glyph.
+  float x = m.fXHeight;
+#ifdef __APPLE__
   if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+#endif
   *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
         family.equals("Times") || family.equals("Helvetica") || family.equals("Courier")};
 }
