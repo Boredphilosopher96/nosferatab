@@ -28,8 +28,13 @@ const names = linesOf("tools/css-grammar.txt").filter(l => /^-?[a-z]/.test(l)).f
     }).map(n => n + "|initial");
     const lines = [...cases, ...plain].flatMap(c => {
       const bar = c.indexOf("|"), name = c.slice(0, bar);
-      element.style.cssText = "";
-      element.style.setProperty(name, c.slice(bar + 1));
+      const text = c.slice(bar + 1);
+      // Some cases bring other declarations along.
+      if (text.includes(";")) element.style.cssText = `${name}: ${text}`;
+      else {
+        element.style.cssText = "";
+        element.style.setProperty(name, text);
+      }
       return element.style.length ? [c + " => " + computed.getPropertyValue(name)] : [];
     });
     return [[...bare].map(n => n + ": " + bare.getPropertyValue(n)), lines];
