@@ -1,0 +1,12 @@
+# How much of the harness matches Chromium
+
+Each row is one run of every case against `main`. A case matches fully when its layout, picture and computed styles all
+match. "Unreported" counts the cases that are wrong although the browser named no gap that explains it. Linux runs allow
+each color channel to differ by 2 of 255, because Skia blends slightly differently from one CPU to another. macOS runs
+allow nothing.
+
+| Date (UTC) | Commit | Platform | Cases | Layout | Picture | Styles | Full match | Unreported |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-25 22:46 | 2f56b98 | linux-x64 | 104 | 35 (34%) | 30 (29%) | 48 (46%) | 27 (26%) | 19 |
+| 2026-12-25 22:49 | 2f56b98 | macos-27-arm64 | 104 | 34 (33%) | 28 (27%) | | 25 (24%) | |
+| 2026-12-25 23:01 | ce91048 | linux-x64 | 104 | 50 (48%) | 34 (33%) | 51 (49%) | 29 (28%) | 30 |
