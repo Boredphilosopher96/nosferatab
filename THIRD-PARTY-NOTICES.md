@@ -10,5 +10,4 @@
   `engine/html/entities.blood` is generated from it.
 - `third_party/html5lib-tests/`: test data from html5lib-tests, MIT, see
   `third_party/html5lib-tests/LICENSE`.
-  `engine/base/names.blood` and `engine/css/{prop,kw,prop_table}.blood` are generated from them.
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.
