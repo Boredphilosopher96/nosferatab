@@ -1,0 +1,658 @@
+/// Turns the pieces of one line into fragments: baselines, `vertical-align`, nested inline boxes,
+/// alignment and visual order. Ports Blink's InlineLayoutStateStack
+/// (core/layout/inline/inline_box_state.cc) and LogicalLineBuilder (logical_line_builder.cc).
+namespace nt.layout
+
+/// Extent above and below a baseline, after Blink's FontHeight.
+@derive(Copy, Eq, Show)
+pub struct Height { pub over: nt.base.Lu, pub under: nt.base.Lu }
+
+/// Nothing there yet. It never makes anything taller.
+priv const NOTHING: Height = Height { over: NEVER, under: NEVER }
+priv const FLAT: Height = Height { over: nt.base.Lu { raw: 0 }, under: nt.base.Lu { raw: 0 } }
+
+@inline priv fn Height.is_nothing(h: Height) -> bool { h == NOTHING }
+@inline pub fn Height.sum(h: Height) -> nt.base.Lu { h.over.add(h.under) }
+@inline priv fn Height.with(a: Height, b: Height) -> Height { Height { over: a.over.max(b.over), under: a.under.max(b.under) } }
+/// Moves the box down by `by` while the baseline stays.
+@inline priv fn Height.moved(h: Height, by: nt.base.Lu) -> Height {
+    if h.is_nothing() { h } else { Height { over: h.over.sub(by), under: h.under.add(by) } }
+}
+
+/// Half of what `line_height` has beyond the font goes above, in whole pixels, the rest below.
+/// Ports CalculateLeadingSpace and FontHeight::AddLeading.
+pub fn Height.led(h: Height, line_height: nt.base.Lu) -> Height {
+    let extra = line_height.sub(h.sum())
+    let above = nt.base.Lu.from_px((nt.base.Lu { raw: extra.raw / 2 }).floor())
+    Height { over: h.over.add(above), under: h.under.add(extra.sub(above)) }
+}
+
+/// An inline box that is open at some point of the line, or the line itself at the bottom of the
+/// stack.
+@derive(Copy)
+priv struct OpenBox {
+    look: Look
+    box: BoxId
+    /// Row in `LineMaker.boxes`.
+    row: u32
+    /// First bit on this line.
+    first: u64
+    metrics: Height
+    margin: nt.style.Sides<nt.base.Lu>
+    border: nt.style.Sides<nt.base.Lu>
+    padding: nt.style.Sides<nt.base.Lu>
+}
+
+/// Bits that are aligned once the box `target` knows its height.
+@derive(Copy)
+priv struct Pending { target: u64, first: u64, end: u64, metrics: Height, align: nt.style.VerticalAlign }
+
+/// The part of an inline box that is on this line.
+@derive(Copy)
+priv struct LineBox {
+    /// Row plus one of the box around it, or 0.
+    parent: u32
+    box: BoxId
+    look: u32
+    starts: bool
+    ends: bool
+    margin: nt.style.Sides<nt.base.Lu>
+    border: nt.style.Sides<nt.base.Lu>
+    padding: nt.style.Sides<nt.base.Lu>
+    /// The bit that stands for it.
+    mark: u64
+    height: nt.base.Lu
+    closed: bool
+    /// Pieces in visual order, when text of both directions tears the box apart.
+    pieces: u32
+    done: u32
+}
+
+@derive(Copy, Eq)
+priv enum BitKind { Mark, Text, Hyphen, Blank, Result, OutOfFlow, Bidi }
+
+/// One thing on the line, after Blink's LogicalLineItem.
+@derive(Copy)
+priv struct Bit {
+    kind: BitKind
+    level: u8
+    /// Row plus one of the innermost box around it, or 0.
+    owner: u32
+    item: u32
+    start: u32
+    end: u32
+    /// Top relative to the baseline of the line.
+    y: nt.base.Lu
+    height: nt.base.Lu
+    ascent: nt.base.Lu
+    /// Room it takes, and where in that room it starts.
+    width: nt.base.Lu
+    left: nt.base.Lu
+    result: ResultId
+}
+
+/// A box being written, with its place on the line.
+@derive(Copy)
+priv struct Frame { row: u32, mark: u64, x: nt.base.Lu, y: nt.base.Lu }
+
+/// The buffers are kept from line to line, and so are the elements that stay open at a line's end.
+pub struct LineMaker {
+    priv root: Look
+    priv stack: Vec<OpenBox>
+    priv saved: Vec<OpenBox>
+    priv pending: Vec<Pending>
+    priv boxes: Vec<LineBox>
+    priv bits: Vec<Bit>
+    priv order: Vec<u32>
+    priv frames: Vec<Frame>
+    priv percent_block: Option<nt.base.Lu>
+    priv width: nt.base.Lu
+    /// Room to add per gap in justified text, in 1/65536 px, the gaps left, and what is left.
+    priv gap: i64
+    priv gaps: u64
+    priv spare: i64
+    /// Text from here on is not justified.
+    priv gap_end: u32
+}
+
+pub fn LineMaker.new(root: Look, space: LineSpace) -> LineMaker {
+    LineMaker {
+        root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: []
+        percent_block: space.percent_block, width: space.width, gap: 0, gaps: 0, spare: 0, gap_end: 0
+    }
+}
+
+@inline priv fn font_height(l: Look) -> Height { Height { over: l.ascent, under: l.descent } }
+@inline priv fn text_height(l: Look) -> Height { font_height(l).led(l.line_height) }
+
+/// Forgets the open elements and opens those around `box` again, for lines that continue after a
+/// block.
+pub fn LineMaker.reopen(mut m: LineMaker, input: Input, looks: Looks, container: BoxId, box: BoxId) {
+    m.stack.clear()
+    m.push_root()
+    let around: Vec<BoxId> = []
+    let at = input.boxes.get(box).parent
+    while at != container && !at.is_none() {
+        around.push(at)
+        at = input.boxes.get(at).parent
+    }
+    for i in 0..std.num.min(around.len(), MAX_DEPTH.to_u64() - 1) {
+        let b = around[around.len() - 1 - i]
+        let style = input.boxes.get(b).style
+        if looks.known(style) is .Some(row) {
+            m.stack.push(OpenBox {
+                look: looks.at(row), box: b, row, first: 0, metrics: NOTHING, margin: margins_of(input, style, m.width)
+                border: borders_of(input, style), padding: padding_of(input, style, m.width)
+            })
+        }
+    }
+}
+
+/// Remembers which elements are open, for [[LineMaker.restore]].
+pub fn LineMaker.save(mut m: LineMaker) {
+    m.saved.clear()
+    m.saved.append_copy(m.stack)
+}
+pub fn LineMaker.restore(mut m: LineMaker) {
+    m.stack.clear()
+    m.stack.append_copy(m.saved)
+}
+
+priv fn LineMaker.push_root(mut m: LineMaker) {
+    let zero = nt.base.Lu.zero()
+    let none = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
+    m.stack.push(OpenBox { look: m.root, box: BoxId.none(), row: 0, first: 0, metrics: NOTHING, margin: none, border: none, padding: none })
+}
+
+/// Row plus one in `boxes` of the innermost open element.
+@inline priv fn LineMaker.owner(m: LineMaker) -> u32 { if m.stack.len() > 1 { m.stack[m.stack.len() - 1].row + 1 } else { 0 } }
+
+priv fn LineMaker.add_bit(mut m: LineMaker, kind: BitKind, item: u32, level: u8) -> u64 {
+    let zero = nt.base.Lu.zero()
+    m.bits.push(Bit { kind, level, owner: m.owner(), item, start: 0, end: 0, y: zero, height: zero, ascent: zero, width: zero, left: zero, result: ResultId.none() })
+    m.bits.len() - 1
+}
+
+/// Starts the part of open box `at` that is on this line. Ports AddBoxFragmentPlaceholder.
+priv fn LineMaker.start_box(mut m: LineMaker, at: u64, looks: Looks, starts: bool, empty: bool) {
+    let row = m.boxes.len().to_u32()
+    let parent = if at > 1 { m.stack[at - 1].row + 1 } else { 0 }
+    let look = m.stack[at].look
+    let border = m.stack[at].border
+    let padding = m.stack[at].padding
+    let sides = border.top.add(padding.top)
+    let height = if empty { nt.base.Lu.zero() } else { font_height(look).sum().add(sides).add(border.bottom).add(padding.bottom) }
+    m.boxes.push(LineBox {
+        parent, box: m.stack[at].box, look: looks.known(look.style) ?? 0, starts, ends: false
+        margin: m.stack[at].margin, border, padding, mark: m.bits.len(), height, closed: false, pieces: 0, done: 0
+    })
+    m.stack[at].row = row
+    m.stack[at].first = m.bits.len()
+    m.stack[at].metrics = text_height(look)
+    let bit = m.add_bit(.Mark, 0, 0)
+    m.bits[bit].owner = row + 1
+    if !empty { m.bits[bit].y = nt.base.Lu.zero().sub(look.ascent).sub(sides) }
+    m.bits[bit].height = height
+}
+
+/// Builds the line that `b` has broken and returns its extent. `empty` lines have no height.
+pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, input: Input, empty: bool) -> Height {
+    m.bits.clear()
+    m.boxes.clear()
+    m.pending.clear()
+    if m.stack.len() == 0 { m.push_root() }
+    m.stack[0].first = 0
+    m.stack[0].metrics = text_height(m.root)
+    for i in 1..m.stack.len() { m.start_box(i, w.inlines.looks, false, empty) }
+    for i in 0..b.pieces.len() {
+        let piece = b.pieces[i]
+        let item = s.p.items[piece.item.to_u64()]
+        let top = m.stack.len() - 1
+        match item.kind {
+            .Text | .Tab | .NewLine | .BreakHint => {
+                if piece.len() == 0 || item.generated { continue }
+                let look = m.stack[top].look
+                let kind = if item.kind == .Text { BitKind.Text } else { BitKind.Blank }
+                let at = m.add_bit(kind, piece.item, item.level)
+                let hyphen = if b.hyphen == i { w.inlines.looks.at(item.look).hyphen_width } else { nt.base.Lu.zero() }
+                m.bits[at].start = piece.start
+                m.bits[at].end = piece.end
+                m.bits[at].y = nt.base.Lu.zero().sub(look.ascent)
+                m.bits[at].ascent = look.ascent
+                m.bits[at].height = font_height(look).sum()
+                m.bits[at].width = piece.width.sub(hyphen)
+                if piece.hangs { m.bits[at].level = if s.rtl { 1 } else { 0 } }
+                if b.hyphen == i {
+                    let bit = m.bits[at]
+                    bit.kind = .Hyphen
+                    bit.start = piece.end
+                    bit.width = hyphen
+                    m.bits.push(bit)
+                }
+                if item.kind == .Text && look.normal_height { m.use_fonts(s, piece, look, top) }
+            }
+            .Open => {
+                let look = w.inlines.looks.at(item.look)
+                m.stack.push(OpenBox {
+                    look, box: item.box, row: 0, first: 0, metrics: NOTHING
+                    margin: piece.margin, border: piece.border, padding: piece.padding
+                })
+                m.start_box(top + 1, w.inlines.looks, true, empty)
+            }
+            .Close => {
+                if top == 0 { continue }
+                m.boxes[m.stack[top].row.to_u64()].ends = true
+                m.end_box(top, input)
+                m.stack.truncate(top)
+            }
+            .Atomic => m.atomic(piece, item, w, input)
+            .OutOfFlow => { let _ = m.add_bit(.OutOfFlow, piece.item, 0) }
+            .Bidi => { let _ = m.add_bit(.Bidi, piece.item, item.level) }
+            .Ignored | .Float | .BlockInside => ()
+        }
+    }
+    let i = m.stack.len()
+    while i > 0 {
+        i -= 1
+        m.end_box(i, input)
+    }
+    if empty { FLAT } else { m.stack[0].metrics }
+}
+
+/// With `line-height: normal`, fallback fonts can make the line taller. Ports AccumulateUsedFonts.
+priv fn LineMaker.use_fonts(mut m: LineMaker, s: Prepared, piece: LinePiece, look: Look, top: u64) {
+    let r = s.run_at(piece.start)
+    while r < s.runs.len() && s.runs[r].start < piece.end {
+        let run = s.runs[r]
+        if run.run.font != look.font { m.stack[top].metrics = m.stack[top].metrics.with((Height { over: run.ascent, under: run.descent }).led(run.line_spacing)) }
+        r += 1
+    }
+}
+
+/// Ports PlaceAtomicInline.
+priv fn LineMaker.atomic(mut m: LineMaker, piece: LinePiece, item: InlineItem, w: Work, input: Input) {
+    let laid = w.item(piece.result)
+    let margin = piece.margin
+    // Without a baseline inside, the bottom margin edge sits on the line's baseline.
+    let metrics = if laid.last_baseline is .Some(line) {
+        Height { over: margin.top.add(line), under: laid.size.h.sub(line).add(margin.bottom) }
+    } else { Height { over: margin.top.add(laid.size.h).add(margin.bottom), under: nt.base.Lu.zero() } }
+    let at = m.add_bit(.Result, piece.item, item.level)
+    m.bits[at].y = margin.top.sub(metrics.over)
+    m.bits[at].height = laid.size.h
+    m.bits[at].width = piece.width
+    m.bits[at].left = margin.left
+    m.bits[at].result = piece.result
+    let top = m.stack.len()
+    let zero = nt.base.Lu.zero()
+    let none = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
+    m.stack.push(OpenBox { look: w.inlines.looks.at(item.look), box: item.box, row: 0, first: at, metrics, margin: none, border: none, padding: none })
+    m.align_box(top, input)
+    m.stack.truncate(top)
+}
+
+priv fn LineMaker.move_bits(mut m: LineMaker, first: u64, end: u64, by: nt.base.Lu) {
+    for i in first..end { m.bits[i].y = m.bits[i].y.add(by) }
+}
+
+priv fn LineMaker.end_box(mut m: LineMaker, at: u64, input: Input) {
+    if at > 0 { m.boxes[m.stack[at].row.to_u64()].closed = true }
+    m.align_box(at, input)
+}
+
+/// Places what waited for this box, then the box itself in its parent. Ports EndBoxState and
+/// ApplyBaselineShift.
+priv fn LineMaker.align_box(mut m: LineMaker, at: u64, input: Input) {
+    let look = m.stack[at].look
+    let edges = false
+    let waiting = false
+    for i in 0..m.pending.len() {
+        let p = m.pending[i]
+        if p.target != at { continue }
+        waiting = true
+        if p.metrics.is_nothing() { m.pending[i].metrics = FLAT }
+        let shift = match p.align {
+            .TextTop => m.pending[i].metrics.over.sub(look.ascent)
+            .TextBottom => look.descent.sub(m.pending[i].metrics.under)
+            _ => {
+                edges = true
+                continue
+            }
+        }
+        m.stack[at].metrics = m.stack[at].metrics.with(m.pending[i].metrics.moved(shift))
+        m.move_bits(p.first, p.end, shift)
+    }
+    if edges {
+        let whole = m.height_for_edges(at)
+        for i in 0..m.pending.len() {
+            let p = m.pending[i]
+            if p.target != at { continue }
+            let shift = match p.align {
+                .Top => p.metrics.over.sub(whole.over)
+                .Bottom => whole.under.sub(p.metrics.under)
+                _ => continue
+            }
+            m.stack[at].metrics = m.stack[at].metrics.with(p.metrics.moved(shift))
+            m.move_bits(p.first, p.end, shift)
+        }
+    }
+    if waiting {
+        let keep: u64 = 0
+        for i in 0..m.pending.len() {
+            if m.pending[i].target == at { continue }
+            m.pending[keep] = m.pending[i]
+            keep += 1
+        }
+        m.pending.truncate(keep)
+    }
+    if at == 0 { return }
+    let mine = m.stack[at].metrics
+    let parent = m.stack[at - 1].look
+    let zero = nt.base.Lu.zero()
+    let one = nt.base.Lu.from_px(1)
+    let size = nt.base.Lu.from_f64(parent.size.to_f64())
+    let shift = zero
+    match look.align {
+        .Baseline => ()
+        .Sub => shift = (nt.base.Lu { raw: size.raw / 5 }).add(one)
+        .Super => shift = zero.sub((nt.base.Lu { raw: size.raw / 3 }).add(one))
+        .Length(v) => shift = zero.sub(input.styles.resolve(v, look.line_height) ?? zero)
+        .Middle => {
+            let half = nt.base.Lu { raw: mine.over.sub(mine.under).raw / 2 }
+            let x = (parent.x_height.to_f64() / 2.0 * 64.0).round().to_i32()
+            shift = half.sub(nt.base.Lu { raw: x })
+        }
+        .TextTop | .TextBottom => {
+            m.pending.push(Pending { target: at - 1, first: m.stack[at].first, end: m.bits.len(), metrics: mine, align: look.align })
+            return
+        }
+        .Top | .Bottom => {
+            // Aligned with the nearest box that is itself aligned so, or with the line.
+            let target = at - 1
+            while target > 0 && m.stack[target].look.align != .Top && m.stack[target].look.align != .Bottom { target -= 1 }
+            m.pending.push(Pending { target, first: m.stack[at].first, end: m.bits.len(), metrics: mine, align: look.align })
+            return
+        }
+    }
+    if shift.raw != 0 { m.move_bits(m.stack[at].first, m.bits.len(), shift) }
+    m.stack[at - 1].metrics = m.stack[at - 1].metrics.with(mine.moved(shift))
+}
+
+/// The extent that `top` and `bottom` refer to. Ports MetricsForTopAndBottomAlign.
+priv fn LineMaker.height_for_edges(m: LineMaker, at: u64) -> Height {
+    let base = m.stack[at].metrics
+    if base.is_nothing() { base = FLAT }
+    let best = base
+    for i in 0..m.pending.len() {
+        let p = m.pending[i]
+        if p.target != at || p.metrics.sum().raw <= best.sum().raw { continue }
+        if p.align == .Top { best = Height { over: base.over, under: p.metrics.sum().sub(base.over) } }
+        else if p.align == .Bottom { best = Height { over: p.metrics.sum().sub(base.under), under: base.under } }
+    }
+    best
+}
+
+// Horizontal
+
+/// Spaces that widen in justified text.
+@inline priv fn is_gap(text: view str, at: u64) -> bool {
+    text.byte(at) == ' ' || text.byte(at) == 0xC2 && at + 1 < text.len() && text.byte(at + 1) == 0xA0
+}
+
+/// Spreads `space` over the gaps between words. Answers whether there are any.
+pub fn LineMaker.justify(mut m: LineMaker, s: Prepared, space: nt.base.Lu) -> bool {
+    let text: view str = s.p.text
+    let end: u32 = 0
+    for i in 0..m.bits.len() {
+        let bit = m.bits[i]
+        if bit.kind != .Text && bit.kind != .Result { continue }
+        let e = bit.end
+        while bit.kind == .Text && e > bit.start && text.byte(e.to_u64() - 1) == ' ' { e -= 1 }
+        if bit.kind == .Result { end = s.p.items[bit.item.to_u64()].end } else if e > bit.start { end = e }
+    }
+    let count: u64 = 0
+    for i in 0..m.bits.len() {
+        let bit = m.bits[i]
+        if bit.kind != .Text { continue }
+        for at in bit.start.to_u64()..bit.end.to_u64() { if at < end.to_u64() && is_gap(text, at) { count += 1 } }
+    }
+    if count == 0 || space.raw <= 0 { return false }
+    m.gaps = count
+    m.gap_end = end
+    m.spare = space.raw.to_i64() << 10
+    m.gap = m.spare / count.to_i64()
+    true
+}
+
+/// The room to add after the gap at byte `at`.
+priv fn LineMaker.take_gap(mut m: LineMaker, text: view str, at: u32) -> i64 {
+    if m.gaps == 0 || at >= m.gap_end || !is_gap(text, at.to_u64()) { return 0 }
+    m.gaps -= 1
+    let add = if m.gaps == 0 { m.spare } else { m.gap }
+    m.spare -= add
+    add
+}
+
+/// Orders bits as they appear, from left to right. Ports BidiReorder and UAX 9 rule L2.
+priv fn LineMaker.reorder(mut m: LineMaker, bidi: bool, rtl: bool) {
+    m.order.clear()
+    for i in 0..m.bits.len() { m.order.push(i.to_u32()) }
+    if !bidi { return }
+    // Things without direction go with what follows them.
+    let last: u8 = if rtl { 1 } else { 0 }
+    let highest: u8 = 0
+    let i = m.bits.len()
+    while i > 0 {
+        i -= 1
+        let kind = m.bits[i].kind
+        if kind == .Mark || kind == .OutOfFlow { m.bits[i].level = last } else { last = m.bits[i].level }
+        highest = std.num.max(highest, m.bits[i].level)
+    }
+    let level = highest
+    while level > 0 {
+        let from: u64 = 0
+        while from < m.order.len() {
+            if m.bits[m.order[from].to_u64()].level < level {
+                from += 1
+                continue
+            }
+            let to = from + 1
+            while to < m.order.len() && m.bits[m.order[to].to_u64()].level >= level { to += 1 }
+            let lo = from
+            let hi = to
+            while lo + 1 < hi {
+                hi -= 1
+                let swapped = m.order[lo]
+                m.order[lo] = m.order[hi]
+                m.order[hi] = swapped
+                lo += 1
+            }
+            from = to
+        }
+        level -= 1
+    }
+    // Text of both directions can tear a box into pieces. Count them, to know which is the last.
+    let at: u32 = 0
+    for i in 0..m.order.len() {
+        let owner = m.bits[m.order[i].to_u64()].owner
+        let now = owner
+        while now != 0 && !m.contains(now, at) {
+            m.boxes[(now - 1).to_u64()].pieces += 1
+            now = m.boxes[(now - 1).to_u64()].parent
+        }
+        at = owner
+    }
+}
+
+/// Whether box `outer` is `inner` or around it. Both are rows plus one, and 0 is the line.
+priv fn LineMaker.contains(m: LineMaker, outer: u32, inner: u32) -> bool {
+    let at = inner
+    // Boxes are added after those around them.
+    while at > outer { at = m.boxes[(at - 1).to_u64()].parent }
+    at == outer
+}
+
+/// Writes the line's content as children of the box being built, starting at `x`. The line's top
+/// left is the origin and its baseline is at `baseline`. Returns where the content ends.
+pub fn LineMaker.write(mut m: LineMaker, s: Prepared, mut w: Work, input: Input, start: nt.base.Lu, baseline: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
+    m.reorder(s.p.bidi, s.rtl)
+    let zero = nt.base.Lu.zero()
+    let x = start
+    m.frames.clear()
+    m.frames.push(Frame { row: 0, mark: 0, x: zero, y: zero.sub(baseline) })
+    for i in 0..m.order.len() {
+        let bit = m.bits[m.order[i].to_u64()]
+        while !m.contains(m.frames[m.frames.len() - 1].row, bit.owner) { x = m.end_frame(mut w, input, x) }
+        x = m.begin_frames(w, bit.owner, x)
+        let frame = m.frames[m.frames.len() - 1]
+        let at = nt.base.Point { x: x.sub(frame.x), y: bit.y.sub(frame.y) }
+        match bit.kind {
+            .Text => x = x.add(m.write_text(s, mut w, bit, at))
+            .Hyphen => {
+                let look = w.inlines.looks.at(s.p.items[bit.item.to_u64()].look)
+                let run = nt.text.Run { font: look.font, size: look.size, rtl: bit.level & 1 == 1, script: LATIN }
+                let first = w.glyphs.len()
+                nt.text.Shaper.shape(run, std.text.from_scalar(look.hyphen), [], mut w.glyphs)
+                let source = s.p.source(bit.end - 1) + 1
+                for g in first..w.glyphs.len() { w.glyphs[g].cluster = source }
+                m.write_piece(mut w, s, bit, at, run, first, source, source, bit.width)
+                x = x.add(bit.width)
+            }
+            .Blank => {
+                let item = s.p.items[bit.item.to_u64()]
+                let look = w.inlines.looks.at(item.look)
+                let run = nt.text.Run { font: look.font, size: look.size, rtl: s.rtl, script: LATIN }
+                let from = s.p.source(bit.start)
+                // A `<br>` has a place on the page too, though nothing to paint.
+                let to = if item.kind == .Tab { s.p.source(bit.end - 1) + 1 } else { from }
+                m.write_piece(mut w, s, bit, at, run, w.glyphs.len(), from, to, bit.width)
+                x = x.add(bit.width)
+            }
+            .Result => {
+                let place = nt.base.Point { x: at.x.add(bit.left), y: at.y }
+                w.put(bit.result, m.shifted(input, s.p.items[bit.item.to_u64()].box, place))
+                x = x.add(bit.width)
+            }
+            .OutOfFlow => w.ledger.note(.Layout, .Visual, "layout.inline.static-position", input.boxes.get(s.p.items[bit.item.to_u64()].box).node)
+            .Mark | .Bidi => ()
+        }
+    }
+    while m.frames.len() > 1 { x = m.end_frame(mut w, input, x) }
+    x
+}
+
+/// Adds the offset of `position: relative`.
+priv fn LineMaker.shifted(m: LineMaker, input: Input, box: BoxId, at: nt.base.Point) -> nt.base.Point {
+    let row = input.boxes.get(box)
+    if !row.has(RELATIVE) { return at }
+    let by = relative_offset(input, row.style, m.width, m.percent_block)
+    nt.base.Point { x: at.x.add(by.x), y: at.y.add(by.y) }
+}
+
+/// Opens the boxes between the innermost open one and `owner`.
+priv fn LineMaker.begin_frames(mut m: LineMaker, w: Work, owner: u32, from: nt.base.Lu) -> nt.base.Lu {
+    let x = from
+    let top = m.frames[m.frames.len() - 1].row
+    let base = m.frames.len()
+    let at = owner
+    while at != top {
+        m.frames.push(Frame { row: at, mark: 0, x: nt.base.Lu.zero(), y: nt.base.Lu.zero() })
+        at = m.boxes[(at - 1).to_u64()].parent
+    }
+    // They were found from the inside out.
+    let lo = base
+    let hi = m.frames.len()
+    while lo + 1 < hi {
+        hi -= 1
+        let swapped = m.frames[lo]
+        m.frames[lo] = m.frames[hi]
+        m.frames[hi] = swapped
+        lo += 1
+    }
+    for i in base..m.frames.len() {
+        let b = m.boxes[(m.frames[i].row - 1).to_u64()]
+        let left = b.done == 0 && (if w.inlines.looks.at(b.look).rtl { b.ends } else { b.starts })
+        if left { x = x.add(b.margin.left) }
+        m.frames[i].x = x
+        m.frames[i].y = m.bits[b.mark].y
+        m.frames[i].mark = w.begin()
+        if left { x = x.add(b.border.left).add(b.padding.left) }
+    }
+    x
+}
+
+/// Finishes the innermost open box.
+priv fn LineMaker.end_frame(mut m: LineMaker, mut w: Work, input: Input, from: nt.base.Lu) -> nt.base.Lu {
+    let frame = m.frames[m.frames.len() - 1]
+    m.frames.truncate(m.frames.len() - 1)
+    let outer = m.frames[m.frames.len() - 1]
+    let row = (frame.row - 1).to_u64()
+    let b = m.boxes[row]
+    m.boxes[row].done += 1
+    let rtl = w.inlines.looks.at(b.look).rtl
+    let left = b.done == 0 && (if rtl { b.ends } else { b.starts })
+    let right = b.done + 1 >= b.pieces && (if rtl { b.starts } else { b.ends })
+    let x = from
+    if right { x = x.add(b.border.right).add(b.padding.right) }
+    let edges: u8 = 5
+    if left { edges += 8 }
+    if right { edges += 2 }
+    let size = nt.base.Size { w: nt.base.Lu.zero().max(x.sub(frame.x)), h: b.height }
+    let result = w.finish(frame.mark, Item { edges, ..Item.new(.Inline, b.box, size) })
+    w.put(result, m.shifted(input, b.box, nt.base.Point { x: frame.x.sub(outer.x), y: frame.y.sub(outer.y) }))
+    if right { x.add(b.margin.right) } else { x }
+}
+
+priv fn LineMaker.write_piece(mut _m: LineMaker, mut w: Work, s: Prepared, bit: Bit, at: nt.base.Point, run: nt.text.Run, first: u64, start: u32, end: u32, width: nt.base.Lu) {
+    let row = w.pieces.len().to_u32()
+    w.pieces.push(TextPiece {
+        run, first_glyph: first.to_u32(), glyph_count: (w.glyphs.len() - first).to_u32(), baseline: bit.ascent, start, end
+    })
+    let item = Item.new(.Text, s.p.items[bit.item.to_u64()].box, nt.base.Size { w: width, h: bit.height })
+    item.text = row
+    item.first_baseline = .Some(bit.ascent)
+    item.last_baseline = .Some(bit.ascent)
+    w.put(w.leaf(item), at)
+}
+
+/// Writes text, one fragment per shaped run. Returns the width.
+priv fn LineMaker.write_text(mut m: LineMaker, s: Prepared, mut w: Work, bit: Bit, at: nt.base.Point) -> nt.base.Lu {
+    let text: view str = s.p.text
+    let first_run = s.run_at(bit.start)
+    if first_run >= s.runs.len() { return bit.width }
+    let end_run = first_run + 1
+    while end_run < s.runs.len() && s.runs[end_run].start < bit.end { end_run += 1 }
+    let rtl = bit.level & 1 == 1
+    // From the left edge, in 1/65536 px.
+    let x: i64 = 0
+    for n in 0..end_run - first_run {
+        let r = s.runs[if rtl { end_run - 1 - n } else { first_run + n }]
+        let start = std.num.max(r.start, bit.start)
+        let end = std.num.min(r.end, bit.end)
+        let (lo, hi) = s.glyph_range(r, start, end)
+        let first = w.glyphs.len()
+        // A fragment starts at a multiple of 1/64 px, and its glyphs keep what that leaves out.
+        let rest = ((x & 1023).to_f64() / 65536.0).to_f32()
+        let width = s.fixed(start, end)
+        let origin: u64 = 0
+        for g in lo..hi {
+            let glyph = s.glyphs[g]
+            let cluster = glyph.cluster
+            if m.gaps > 0 && (g + 1 == hi || s.glyphs[g + 1].cluster != cluster) {
+                let add = m.take_gap(text, cluster)
+                glyph.advance += (add.to_f64() / 65536.0).to_f32()
+                width += add
+            }
+            // Clusters mostly stay within one stretch of the source.
+            let o = s.p.origins.view_of()
+            if origin >= o.len() || o[origin].at > cluster || origin + 1 < o.len() && o[origin + 1].at <= cluster { origin = s.p.origin_of(cluster) }
+            glyph.cluster = if origin < o.len() { o[origin].source + (cluster - o[origin].at) } else { cluster }
+            glyph.dx += rest
+            w.glyphs.push(glyph)
+        }
+        let place = nt.base.Point { x: at.x.add(nt.base.Lu { raw: std.num.clamp(x >> 10, -(1 << 30), 1 << 30).to_i32() }), y: at.y }
+        m.write_piece(mut w, s, bit, place, r.run, first, s.p.source(start), s.p.source(end - 1) + 1, nt.base.Lu.zero().max(ceil_lu(width)))
+        x += width
+    }
+    nt.base.Lu.zero().max(ceil_lu(x))
+}
