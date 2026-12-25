@@ -68,3 +68,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
 - **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.
 - **`r#"..."#` strings don't interpolate** `${x}`.
+- **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
+- **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
+  a `priv fn px`.
