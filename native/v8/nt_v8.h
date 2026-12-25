@@ -45,8 +45,7 @@ typedef struct { uint32_t iface, id; } nt_v8_object;
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
- * undefined, or for a property handler that there is no such property. A write to a named property
- * is done unless the host answers nt_v8_ret_missing. */
+ * undefined, or for a property handler that there is no such property. */
 typedef void (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
 
 typedef struct { uint64_t used, committed, external; } nt_v8_heap;

@@ -390,8 +390,7 @@ struct Borrowed {
 };
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
-  // A write counts as answered, or V8 would also make an ordinary property that hides the host's.
-  Frame f{m, w, rv, fresh, iface, m && m->kind == NT_V8_NAMED_SET, rt->frame};
+  Frame f{m, w, rv, fresh, iface, false, rt->frame};
   nt_v8_call call{rt, rt->user, w->group->id, w->id, op, 0, {}};
   if (describe(rt->iso, self, call.self)) call.self.handle = lend(rt, self);
   rt->frame = &f;
