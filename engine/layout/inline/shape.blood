@@ -1,0 +1,294 @@
+/// Shaped text of one paragraph, with the position of every character. Positions are prefix sums, so
+/// the width of any range is one subtraction and line breaking never touches glyphs.
+namespace nt.layout
+
+/// A stretch of text shaped in one go. Items that share a font are shaped together, as in Blink's
+/// InlineNode::ShapeText, so kerning and ligatures cross element borders.
+@derive(Copy, Eq, Show)
+pub struct ShapedRun {
+    pub run: nt.text.Run
+    pub start: u32
+    pub end: u32
+    pub first_glyph: u32
+    pub glyph_count: u32
+    pub ascent: nt.base.Lu
+    pub descent: nt.base.Lu
+    pub line_spacing: nt.base.Lu
+}
+
+/// Everything about a paragraph that does not depend on its width.
+pub struct Prepared {
+    pub p: Paragraph
+    pub runs: Vec<ShapedRun>
+    /// `cluster` is a byte in the paragraph.
+    pub glyphs: Vec<nt.text.Glyph>
+    /// Where each byte starts, in 1/65536 px from the start of the paragraph and in logical order,
+    /// with one more entry for the end. Bytes inside a cluster have the position of its end.
+    pub pos: Vec<i64>
+    /// Break opportunities, ascending.
+    pub breaks: Vec<nt.text.BreakAt>
+    pub rtl: bool
+}
+
+pub fn Prepared.empty() -> Prepared {
+    Prepared { p: Paragraph { text: "", items: [], origins: [], bidi: false }, runs: [], glyphs: [], pos: [0], breaks: [], rtl: false }
+}
+
+/// 1/65536 px, as HarfBuzz positions. Bounded, so that sums over a paragraph can't overflow.
+@inline pub fn to_fixed(px: f32) -> i64 {
+    let v = (px.to_f64() * 65536.0).to_i64()
+    if v > (1 << 32) { 1 << 32 } else if v < -(1 << 32) { -(1 << 32) } else { v }
+}
+
+/// Rounds up to 1/64 px, as ShapeResult::SnappedWidth.
+@inline pub fn ceil_lu(fixed: i64) -> nt.base.Lu {
+    let v = (fixed + 1023) >> 10
+    if v > std.i32.MAX.to_i64() { return nt.base.Lu { raw: std.i32.MAX } }
+    if v < std.i32.MIN.to_i64() { return nt.base.Lu { raw: std.i32.MIN } }
+    nt.base.Lu { raw: v.to_i32() }
+}
+
+@inline pub fn Prepared.fixed(s: Prepared, start: u32, end: u32) -> i64 { s.pos[end.to_u64()] - s.pos[start.to_u64()] }
+
+/// Never negative, as negative letter spacing must not move a line backwards.
+@inline pub fn Prepared.width(s: Prepared, start: u32, end: u32) -> nt.base.Lu {
+    nt.base.Lu.zero().max(ceil_lu(s.fixed(start, end)))
+}
+
+/// The last character boundary in `start..=end` that is at most `room` after `start`. `base` is
+/// where the item starts: Blink rounds positions from there.
+pub fn Prepared.offset_at(s: Prepared, base: u32, start: u32, end: u32, room: nt.base.Lu) -> u32 {
+    let origin = s.pos[base.to_u64()]
+    let limit = ceil_lu(s.pos[start.to_u64()] - origin).add(room)
+    let lo = start.to_u64()
+    let hi = end.to_u64() + 1
+    // `lo` fits, `hi` does not.
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if ceil_lu(s.pos[mid] - origin).raw <= limit.raw { lo = mid } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+/// Which places count as break opportunities, after Blink's LineBreakType and BreakSpaceType.
+@derive(Copy, Eq, Show)
+pub enum BreakKind { Normal, BreakAll, KeepAll, Character }
+
+@derive(Copy, Eq, Show)
+pub struct BreakRule { pub kind: BreakKind, pub every_space: bool }
+
+@inline priv fn is_letter(c: u8) -> bool {
+    let lower = c | 32
+    lower >= 'a' && lower <= 'z' || c >= '0' && c <= '9' || c >= 128
+}
+
+/// Whether a line may end right before byte `at`.
+pub fn Prepared.breakable(s: Prepared, at: u32, rule: BreakRule) -> bool {
+    let i = at.to_u64()
+    let text: view str = s.p.text
+    if i == 0 { return false }
+    if i >= text.len() { return true }
+    if !text.is_char_boundary(i) { return false }
+    let before = text.byte(i - 1)
+    let after = text.byte(i)
+    if rule.every_space {
+        if before == ' ' { return true }
+        if after == ' ' { return false }
+    }
+    match rule.kind {
+        .Character => {
+            if after == ' ' || after == '\t' { return false }
+            if before < 128 && after < 128 { return true }
+            text.next_grapheme(text.prev_grapheme(i)) == i
+        }
+        .BreakAll => is_letter(before) && is_letter(after) || s.listed(at)
+        // Words of Chinese and Japanese stay together too, which leaves spaces and punctuation.
+        .KeepAll => !(before >= 128 && after >= 128) && s.listed(at)
+        .Normal => s.listed(at)
+    }
+}
+
+/// The index of the first listed break at or after `at`.
+priv fn Prepared.lower(s: Prepared, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.breaks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.breaks[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+priv fn Prepared.listed(s: Prepared, at: u32) -> bool {
+    let i = s.lower(at)
+    i < s.breaks.len() && s.breaks[i].at == at
+}
+
+/// The first opportunity at or after `from`, or `end`.
+pub fn Prepared.next_break(s: Prepared, from: u32, end: u32, rule: BreakRule) -> u32 {
+    if rule.kind == .Normal && !rule.every_space {
+        let i = s.lower(from)
+        return if i < s.breaks.len() && s.breaks[i].at < end { s.breaks[i].at } else { end }
+    }
+    let at = from
+    while at < end && !s.breakable(at, rule) { at += 1 }
+    at
+}
+
+/// The last opportunity at or before `from`, or `least`.
+pub fn Prepared.previous_break(s: Prepared, from: u32, least: u32, rule: BreakRule) -> u32 {
+    if rule.kind == .Normal && !rule.every_space {
+        let i = s.lower(from + 1)
+        return if i > 0 && s.breaks[i - 1].at > least { s.breaks[i - 1].at } else { least }
+    }
+    let at = from
+    while at > least && !s.breakable(at, rule) { at -= 1 }
+    at
+}
+
+/// The first run that ends after `at`.
+pub fn Prepared.run_at(s: Prepared, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.runs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.runs[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Glyphs of the clusters that start in `start..end`, as a range of `glyphs`.
+pub fn Prepared.glyph_range(s: Prepared, r: ShapedRun, start: u32, end: u32) -> (u64, u64) {
+    let first = r.first_glyph.to_u64()
+    let last = first + r.glyph_count.to_u64()
+    // Clusters ascend left to right and descend right to left.
+    if r.run.rtl { (s.split(first, last, end, true), s.split(first, last, start, true)) }
+    else { (s.split(first, last, start, false), s.split(first, last, end, false)) }
+}
+
+/// The first glyph in `lo..hi` whose cluster is at or after `at`, or before it with `down`.
+priv fn Prepared.split(s: Prepared, from: u64, to: u64, at: u32, down: bool) -> u64 {
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if (s.glyphs[mid].cluster < at) != down { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Characters that may run right to left: Hebrew, Arabic and their neighbours, and direction marks.
+priv fn has_rtl(text: view str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 0xD6 {
+            i += 1
+            continue
+        }
+        if c <= 0xDF { return true }
+        if c >= 0xE0 && i + 2 < text.len() {
+            let d = text.byte(i + 1)
+            let e = text.byte(i + 2)
+            if c == 0xE0 && d >= 0xA0 && d <= 0xA3 { return true }
+            if c == 0xE2 && d == 0x80 && (e == 0x8F || e >= 0xAA && e <= 0xAE) { return true }
+            if c == 0xE2 && d == 0x81 && e >= 0xA6 && e <= 0xA9 { return true }
+            if c == 0xEF && (d >= 0xAC && d <= 0xB7 || d >= 0xB9 && d <= 0xBB) { return true }
+            if c == 0xF0 && (d == 0x90 && e >= 0xA0 || d == 0x9E && e >= 0xA0) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Cuts items where the direction changes, as Blink's SegmentBidiRuns.
+priv fn segment_bidi(mut p: Paragraph, rtl: bool) needs { nt.text.Shaper } {
+    let levels: Vec<u8> = []
+    nt.text.Shaper.bidi(p.text, rtl, mut levels)
+    let whole = std.mem.take(mut p.items)
+    for i in 0..whole.len() {
+        let item = whole[i]
+        let at = item.start.to_u64()
+        let end = item.end.to_u64()
+        if at >= end || end > levels.len() {
+            item.level = if rtl { 1 } else { 0 }
+            p.items.push(item)
+            continue
+        }
+        while at < end {
+            let next = at + 1
+            while next < end && levels[next] == levels[at] { next += 1 }
+            let part = item
+            part.start = at.to_u32()
+            part.end = next.to_u32()
+            part.level = levels[at]
+            // Only the last part ends where the item did.
+            if next < end { part.ending = .Solid }
+            p.items.push(part)
+            at = next
+        }
+    }
+}
+
+priv fn same_font(a: Look, b: Look) -> bool {
+    a.font == b.font && a.size == b.size && a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing
+}
+
+/// Shapes a paragraph and finds its break opportunities.
+pub fn prepare(move paragraph: Paragraph, looks: Looks, rtl: bool, styles: nt.style.Styles) -> Prepared needs { nt.text.Shaper } {
+    let p = move paragraph
+    if rtl || p.bidi || has_rtl(p.text) {
+        p.bidi = true
+        segment_bidi(mut p, rtl)
+    }
+    let runs: Vec<ShapedRun> = []
+    let glyphs: Vec<nt.text.Glyph> = []
+    let pos = Vec.filled<i64>(p.text.len() + 1, 0)
+    let i: u64 = 0
+    while i < p.items.len() {
+        let item = p.items[i]
+        i += 1
+        if item.kind != .Text || item.len() == 0 { continue }
+        let look = looks.at(item.look)
+        // Take in the items that follow as long as nothing separates them.
+        let end = item.end
+        let scan = i
+        while scan < p.items.len() {
+            let next = p.items[scan]
+            scan += 1
+            if next.kind == .Open && !looks.at(next.look).starts || next.kind == .Close && !looks.at(next.look).ends { continue }
+            if next.kind != .Text || next.level != item.level || !same_font(looks.at(next.look), look) { break }
+            end = next.end
+            i = scan
+        }
+        let first = glyphs.len()
+        let run = nt.text.Run { font: look.font, size: look.size, rtl: item.level & 1 == 1, script: LATIN }
+        let text: view str = p.text
+        nt.text.Shaper.shape(run, text[item.start.to_u64()..end.to_u64()], styles.font_of(look.style).features.view_of(), mut glyphs)
+        for g in first..glyphs.len() {
+            let cluster = glyphs[g].cluster + item.start
+            let at = cluster.to_u64()
+            glyphs[g].cluster = cluster
+            // Spacing goes after the last glyph of each cluster.
+            let ends = if run.rtl { g == first || glyphs[g - 1].cluster != cluster } else { g + 1 == glyphs.len() || glyphs[g + 1].cluster + item.start != cluster }
+            if ends {
+                let extra = look.letter_spacing
+                let c = text.byte(at)
+                if look.word_spacing != 0.0 && (c == ' ' || c == 0xC2 && text.byte(at + 1) == 0xA0) { extra += look.word_spacing }
+                glyphs[g].advance += extra
+            }
+            pos[at + 1] += to_fixed(glyphs[g].advance)
+        }
+        runs.push(ShapedRun {
+            run, start: item.start, end, first_glyph: first.to_u32(), glyph_count: (glyphs.len() - first).to_u32()
+            ascent: look.ascent, descent: look.descent, line_spacing: look.line_spacing
+        })
+    }
+    let sum: i64 = 0
+    for b in 0..pos.len() {
+        sum += pos[b]
+        pos[b] = sum
+    }
+    let breaks: Vec<nt.text.BreakAt> = []
+    nt.text.Shaper.breaks(p.text, "", mut breaks)
+    Prepared { p: move p, runs: move runs, glyphs: move glyphs, pos: move pos, breaks: move breaks, rtl }
+}
