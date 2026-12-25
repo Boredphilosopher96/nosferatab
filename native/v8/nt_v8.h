@@ -5,7 +5,8 @@
  * value that a function returns is a root until nt_v8_drop. A value that arrives in an argument
  * is free of charge and lives until that host call returns; nt_v8_keep extends it. 0 is no value.
  *
- * Worlds are numbered from 0 and never reused. A runtime belongs to one thread at a time, and only
+ * Worlds are numbered from 0 and never reused. The worlds of one page form a group, whose number the
+ * caller chooses. Node and object ids are the page's own, so two groups may use the same ones. A runtime belongs to one thread at a time, and only
  * nt_v8_terminate may be called from another one.
  *
  * Functions marked (js) can run scripts, and so can re-enter the host. When they fail they return
@@ -42,7 +43,7 @@ typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
 
 /* One call from a script. `self` is `this`. */
-typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t world, op; nt_v8_arg self; } nt_v8_call;
+typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. */
 typedef void (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
@@ -80,9 +81,9 @@ NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
-NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const uint8_t *name, size_t len);
-/* Values of a closed world stay valid until they are dropped, but its functions no longer reach
- * the host. */
+NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name, size_t len);
+/* Drops every object of the world that is still held. Other worlds may keep its functions, which then
+ * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
@@ -90,8 +91,8 @@ NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, si
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */
 NT_API void nt_v8_checkpoint(nt_v8_rt *); /* (js) */
 NT_API void nt_v8_enqueue(nt_v8_rt *, uint32_t world, nt_v8_val function);
-/* Takes the oldest report. Returns 0 when there is none. */
-NT_API int32_t nt_v8_take_uncaught(nt_v8_rt *, nt_v8_uncaught *out);
+/* Takes the group's oldest report. Returns 0 when there is none. */
+NT_API int32_t nt_v8_take_uncaught(nt_v8_rt *, uint32_t group, nt_v8_uncaught *out);
 NT_API nt_v8_val nt_v8_host_function(nt_v8_rt *, uint32_t world, uint32_t op, double data);
 NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *out); /* (js) */
 /* The caller drops `out->handle` when it is not 0. */
@@ -118,10 +119,11 @@ NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
  * calls gives the object under construction its identity, so subclasses work. */
 NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root);
 NT_API nt_v8_val nt_v8_wrap_object(nt_v8_rt *, uint32_t world, nt_v8_object object);
+/* Only inside a host call, and for the nodes of its group. */
 NT_API void nt_v8_regroup(nt_v8_rt *, const nt_v8_node *nodes, size_t len, nt_v8_node root);
 /* Each moves up to `cap` entries out and returns their number. Repeat until it is 0. */
-NT_API size_t nt_v8_take_dead_trees(nt_v8_rt *, nt_v8_node *out, size_t cap);
-NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, nt_v8_object *out, size_t cap);
+NT_API size_t nt_v8_take_dead_trees(nt_v8_rt *, uint32_t group, nt_v8_node *out, size_t cap);
+NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, uint32_t group, nt_v8_object *out, size_t cap);
 
 NT_API nt_v8_val nt_v8_keep(nt_v8_rt *, nt_v8_val);
 NT_API nt_v8_val nt_v8_keep_on(nt_v8_rt *, nt_v8_val owner, nt_v8_val);
@@ -148,12 +150,12 @@ NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
 NT_API void nt_v8_throw_value(nt_v8_rt *, nt_v8_val);
 
 /* The inspector: Runtime, Debugger, Profiler, HeapProfiler and Console of the Chrome DevTools
- * Protocol. A session opens with its first message. While a breakpoint holds the script, `pause`
+ * Protocol. A session opens with its first message, and sees the worlds of that message's group. While a breakpoint holds the script, `pause`
  * is called over and over, and should wait for the next message and send it. Without a `pause`
  * function, breakpoints do not stop. */
 typedef void (*nt_v8_pause)(uint64_t user);
 NT_API void nt_v8_on_pause(nt_v8_rt *, nt_v8_pause pause);
-NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t session, const uint8_t *json, size_t len); /* (js) */
+NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const uint8_t *json, size_t len); /* (js) */
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
