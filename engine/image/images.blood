@@ -19,6 +19,8 @@ pub struct Image {
     pub state: State
     /// Meaningful once `Ready`.
     pub info: Info
+    /// Of an SVG file, which has no pixels: `info` says only the format then.
+    pub vector: Option<Vector>
     /// The file until the raster layer has it.
     priv bytes: Vec<u8>
     priv is_sent: bool
@@ -26,6 +28,10 @@ pub struct Image {
     /// Elements that get an event when the file arrives.
     priv waiting: Vec<nt.base.NodeRef>
 }
+
+/// The size that an SVG file has of its own, in CSS px, and width over height or 0.
+@derive(Copy, Eq, Show)
+pub struct Vector { pub width: Option<f64>, pub height: Option<f64>, pub ratio: f64 }
 
 /// Which image an element shows, and how many of its pixels make a CSS px.
 @derive(Copy, Eq, Show)
@@ -51,13 +57,22 @@ pub struct Images {
 pub const MAX_IMAGES: u64 = 65_535
 
 priv fn no_info() -> Info { Info { format: .Png, width: 0, height: 0, orientation: 1, shown_width: 0, shown_height: 0 } }
-priv fn free_row() -> Image { Image { state: .Free, info: no_info(), bytes: [], is_sent: false, key: 0, waiting: [] } }
+priv fn free_row() -> Image { Image { state: .Free, info: no_info(), vector: .None, bytes: [], is_sent: false, key: 0, waiting: [] } }
 
 pub fn Images.new(key: std.crypto.SipKey) -> Images {
     Images { hash_key: key, rows: [free_row()], by_url: std.SecureMap.with_key(key), by_node: std.SecureMap.with_key(key), free: [], dropped: [], page: 0 }
 }
 
 priv fn node_key(n: nt.base.NodeRef) -> u64 { n.generation.to_u64() << 32 | n.node.raw.to_u64() }
+
+pub fn Image.natural(i: Image) -> Vector {
+    if i.vector is .Some(v) { return v }
+    let (w, h) = i.info.natural()
+    Vector { width: .Some(w.to_f64()), height: .Some(h.to_f64()), ratio: if w > 0 && h > 0 { w.to_f64() / h.to_f64() } else { 0.0 } }
+}
+
+/// The text of an SVG file.
+pub fn Images.file(s: Images, id: nt.base.ImageId) -> [u8] { s.rows[(id.raw & 0xffff).to_u64()].bytes.view_of() }
 
 pub fn Images.get(s: Images, row: u32) -> view Image { s.rows[row.to_u64()] }
 pub fn Images.count(s: Images) -> u64 { s.rows.len() - 1 - s.free.len() }
@@ -99,12 +114,19 @@ pub fn Images.wait(mut s: Images, row: u32, node: nt.base.NodeRef) {
 }
 
 /// Takes in a file, or its absence, and answers who waited for it.
-pub fn Images.arrived(mut s: Images, row: u32, move bytes: Vec<u8>, is_svg: bool, ok: bool) -> Vec<nt.base.NodeRef> {
+/// `vector` reads the size of an SVG file, or finds it damaged.
+pub fn Images.arrived(mut s: Images, row: u32, move bytes: Vec<u8>, is_svg: bool, ok: bool, vector: |[u8]| -> Option<Vector>) -> Vec<nt.base.NodeRef> {
     let state = State.Broken
     let info = no_info()
+    let size: Option<Vector> = .None
     if ok {
         let format = sniff(bytes, is_svg)
-        if format is .Some(.Avif) || format is .Some(.Svg) { state = .Unsupported }
+        if format is .Some(.Avif) { state = .Unsupported }
+        else if format is .Some(.Svg) {
+            size = vector(bytes)
+            info.format = .Svg
+            if size.is_some() { state = .Ready }
+        }
         else if probe(bytes) is .Some(i) {
             info = i
             state = .Ready
@@ -113,6 +135,7 @@ pub fn Images.arrived(mut s: Images, row: u32, move bytes: Vec<u8>, is_svg: bool
     let i = row.to_u64()
     s.rows[i].state = state
     s.rows[i].info = info
+    s.rows[i].vector = size
     if state == .Ready { s.rows[i].bytes = move bytes }
     std.mem.take(mut s.rows[i].waiting)
 }
@@ -124,15 +147,19 @@ pub fn Images.shown(s: Images, node: nt.base.NodeRef) -> Option<Shown> {
     match got { .Ok(v) => .Some(v), .Err(_) => .None }
 }
 
-/// Natural size of an element's image in CSS px, or `None` while there is no usable image.
-pub fn Images.natural(s: Images, node: nt.base.NodeRef) -> Option<(f64, f64)> {
+/// Natural size of an element's image in CSS px, or `None` while there is no usable image. Only an SVG
+/// file can lack a side.
+pub fn Images.natural(s: Images, node: nt.base.NodeRef) -> Option<Vector> {
     let .Some(v) = s.shown(node) else { return .None }
     let image = s.rows[v.row.to_u64()]
     if image.state != .Ready { return .None }
-    let (w, h) = image.info.natural()
+    let n = image.natural()
     // Infinite where `sizes` is 0. A candidate of `0x` changes nothing.
-    if v.density <= 0.0 { return .Some((w.to_f64(), h.to_f64())) }
-    .Some(((w.to_f32() / v.density).to_f64(), (h.to_f32() / v.density).to_f64()))
+    if v.density > 0.0 {
+        if n.width is .Some(w) { n.width = .Some((w.to_f32() / v.density).to_f64()) }
+        if n.height is .Some(h) { n.height = .Some((h.to_f32() / v.density).to_f64()) }
+    }
+    .Some(n)
 }
 
 /// Forgets elements that `is_alive` refuses and images that no element shows, no element waits for and
@@ -163,7 +190,7 @@ pub struct Unsent { pub id: nt.base.ImageId, pub orientation: u8, pub bytes: Vec
 pub fn Images.take_unsent(mut s: Images) -> Vec<Unsent> {
     let out: Vec<Unsent> = []
     for i in 1..s.rows.len() {
-        if s.rows[i].state != .Ready || s.rows[i].is_sent { continue }
+        if s.rows[i].state != .Ready || s.rows[i].is_sent || s.rows[i].vector.is_some() { continue }
         s.rows[i].is_sent = true
         out.push(Unsent { id: s.id(i.to_u32()), orientation: s.rows[i].info.orientation, bytes: std.mem.take(mut s.rows[i].bytes) })
     }
