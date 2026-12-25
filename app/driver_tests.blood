@@ -28,7 +28,7 @@ test "a driver session follows its page through documents" {
     provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
         let s = Scripting.open()
         provide { nt.v8.V8(s.runtime) } {
-            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true })
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true, logs: false })
             for page in [1u32, 2] { send(mut b, page, .Create) }
             send(mut b, 1, .Inspect { session: 5, message: "{\"id\":1,\"method\":\"Runtime.enable\",\"params\":{}}" })
             send(mut b, 1, .InitScript { id: 1, source: "globalThis.early = document.querySelector('p')", world: "", now: false })
@@ -73,8 +73,8 @@ test "contexts share a runtime, and one can close" {
     provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
         let s = Scripting.open()
         provide { nt.v8.V8(s.runtime) } {
-            let one = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true })
-            let two = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true })
+            let one = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true, logs: false })
+            let two = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true, logs: false })
             // Both call their page 1, and both pages have a node with the same number.
             begin(mut one, 5, "first")
             begin(mut two, 6, "second")
@@ -91,11 +91,61 @@ test "contexts share a runtime, and one can close" {
     }
 }
 
-test "scripts see what an agent clicks and types" {
-    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+priv fn reply_of(mut b: nt.driver.Browser, move command: nt.proto.Command) -> nt.proto.Answer
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
+{
+    send(mut b, 1, move command)
+    let got = b.take_replies()
+    while got.is_empty() && b.turn() == .Ran { got = b.take_replies() }
+    if got.is_empty() { nt.proto.Answer.Done } else { got[0].answer.clone() }
+}
+priv fn value_of(mut b: nt.driver.Browser, source: view str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
+{
+    match reply_of(mut b, .Evaluate { source: source.to_owned() }) { .Value { text } => text, .Failed { failure } => "${failure.code} ${failure.message}", _ => "no value" }
+}
+
+test "agents run scripts and read what a page logs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
         let s = Scripting.open()
         provide { nt.v8.V8(s.runtime) } {
-            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: true })
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true })
+            let html = "data:text/html,<p id=a class=x>one</p><script>console.log('hi', 5, {a: 1, b: 'x'}, [1, 2]); console.warn(null)</script><script>\nmissing()</script>"
+            let opened = reply_of(mut b, .Open { url: html.clone(), until: .Load, timeout_ms: 1000 })
+            assert opened is .Opened { errors, .. } && errors == 1
+            let logs = reply_of(mut b, .Logs { since: 0 })
+            let .Logs { entries, next, dropped } = logs else { assert false; return }
+            assert next == 3 && dropped == 0
+            assert entries[0].level == "log" && entries[0].text == "hi 5 {a: 1, b: \"x\"} [1, 2]" && entries[0].line == 1
+            assert entries[1].level == "warning" && entries[1].text == "null"
+            assert entries[2].level == "uncaught" && entries[2].text.contains("missing is not defined") && entries[2].line == 2
+
+            assert value_of(mut b, "1 + 1") == "2"
+            assert value_of(mut b, "'é\"'") == "\"é\\\"\""
+            assert value_of(mut b, "undefined") == "undefined"
+            assert value_of(mut b, "0 / 0") == "NaN"
+            assert value_of(mut b, "({n: 1, e: document.querySelector('p'), s: new Set([1n]), u: undefined})") == "{\"n\":1,\"e\":\"<p id=\\\"a\\\" class=\\\"x\\\"></p>\",\"s\":[\"1n\"],\"u\":\"[undefined]\"}"
+            assert value_of(mut b, "document.querySelectorAll('p')") == "[\"<p id=\\\"a\\\" class=\\\"x\\\"></p>\"]"
+            assert value_of(mut b, "const o = {}; o.o = o; o") == "{\"o\":\"[circular]\"}"
+            assert value_of(mut b, "const o = await new Promise(r => setTimeout(() => r(7), 2000)); o") == "7"
+            assert value_of(mut b, "null.x").starts_with("threw TypeError: Cannot read properties of null")
+            assert value_of(mut b, "throw 5") == "threw 5"
+            assert value_of(mut b, "new Promise(() => {})").starts_with("timeout")
+            // Entries go on over documents.
+            let _ = reply_of(mut b, .Open { url: move html, until: .Load, timeout_ms: 1000 })
+            assert reply_of(mut b, .Logs { since: 3 }) is .Logs { entries, next, .. } && entries.len() == 3 && next == 6
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
+}
+
+test "scripts see what an agent clicks and types" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: true, logs: false })
             let html = """
                 <style>input,button,p{display:block;width:90px;height:20px;margin:0}</style>
                 <input id=name><button id=add disabled>Add</button><p id=out></p>
@@ -127,6 +177,38 @@ test "scripts see what an agent clicks and types" {
     }
 }
 
+priv fn outline_of(mut b: nt.driver.Browser) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
+{
+    match reply_of(mut b, .Snapshot { target: .None }) { .Outline { text } => text, _ => "no outline" }
+}
+
+test "page time passes only when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true })
+            let html = "data:text/html,<h1>one</h1><script>const h = document.querySelector('h1'); for (const [t, ms] of [['soon', 20], ['late', 3000]]) setTimeout(() => h.textContent = t, ms)</script>"
+            let _ = reply_of(mut b, .Open { url: move html, until: .Load, timeout_ms: 1000 })
+            assert outline_of(mut b).contains("\"one\"")
+            assert reply_of(mut b, .Wait { until: .Stable, timeout_ms: 50 }) == .Done
+            assert outline_of(mut b).contains("\"soon\"")
+            assert reply_of(mut b, .Advance { ms: 2000.0 }) == .Done
+            assert outline_of(mut b).contains("\"soon\"")
+            assert reply_of(mut b, .Advance { ms: 2000.0 }) == .Done
+            assert outline_of(mut b).contains("\"late\"")
+            // Time moves by the whole amount, also when nothing is due.
+            let from = value_of(mut b, "window.t = performance.now()")
+            assert reply_of(mut b, .Advance { ms: 700.0 }) == .Done
+            assert value_of(mut b, "Math.round(performance.now() - window.t)") == "700"
+            assert from != "undefined"
+            assert reply_of(mut b, .Snapshot { target: .Some(.Selector { css: "script" }) }) is .Failed { failure } && failure.code == "hidden"
+            b.close()
+        }
+        s.close()
+    }
+}
+
 /// Runs until every command is answered, and gives the last reply.
 priv fn answer(mut b: nt.driver.Browser) -> nt.proto.Reply
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
@@ -147,7 +229,7 @@ test "a recording in virtual time shows each step when the page saw it" {
         let dir = std.r#test.TempDir.with_prefix("nt-film")?
         provide { nt.v8.V8(s.runtime), nt.net.Fetcher.None } {
             for virtual in [true, false] {
-                let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path().clone(), hosts: s.hosts, virtual_time: virtual, events: false })
+                let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path().clone(), hosts: s.hosts, virtual_time: virtual, events: false, logs: false })
                 send(mut b, 1, .SetViewport { width: 320, height: 200, dpr: 1.0 })
                 send(mut b, 1, .StartVideo { path: "v$virtual.mp4", fps: 25 })
                 send(mut b, 1, .Open { url: TICKING, until: .Load, timeout_ms: 5000 })
