@@ -1,0 +1,53 @@
+/* C ABI for text: HarfBuzz shaping (nt_hb_*) and ICU segmentation (nt_icu_*).
+ *
+ * All text is UTF-8, and all offsets are byte offsets into it. Functions that fill an array take
+ * its capacity and return how many entries the full answer has, so a result larger than `cap`
+ * means: grow the array and ask again. A negative result is a failure. */
+#ifndef NT_TEXT_H
+#define NT_TEXT_H
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../skia/nt_sk.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* nt.text.Glyph. `flags` bit 0 is HarfBuzz's UNSAFE_TO_BREAK. */
+typedef struct { uint32_t id, cluster, flags; float advance, dx, dy; } nt_hb_glyph;
+/* start and end are byte offsets. UINT32_MAX as the end means the whole text. */
+typedef struct { uint32_t tag, value, start, end; } nt_hb_feature;
+typedef struct {
+  uint32_t font; /* a number of nt_sk.h */
+  float size;
+  uint32_t rtl;
+  uint32_t script; /* ISO 15924 tag */
+  uint32_t start, end;
+  uint32_t ignore_vs; /* 0 answers with glyph UINT32_MAX for a variation that the font lacks */
+} nt_hb_run;
+
+/* Shapes text[start..end]; the rest is context. Advances and bounds come from Skia, with the
+ * settings that will draw the glyphs, as in Blink. */
+NT_API int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len,
+                           const nt_hb_feature *features, size_t nfeatures, nt_hb_glyph *out, size_t cap);
+
+enum nt_icu_break { NT_ICU_GRAPHEME, NT_ICU_WORD, NT_ICU_LINE };
+/* Boundaries, without 0 and with the end. The top bit marks a word that has letters or numbers
+ * (WORD) or a forced break (LINE). */
+#define NT_ICU_MARK 0x80000000u
+NT_API int64_t nt_icu_breaks(int32_t kind, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len, uint32_t *out, size_t cap);
+typedef struct { uint32_t start, end, value; } nt_icu_run;
+/* Embedding levels in logical order. `base` is 0, 1, or -1 to take it from the text. */
+NT_API int64_t nt_icu_bidi(const uint8_t *text, size_t len, int32_t base, nt_icu_run *out, size_t cap);
+/* Runs of one script; `value` is the ISO 15924 tag. Common characters join their neighbours. */
+NT_API int64_t nt_icu_scripts(const uint8_t *text, size_t len, nt_icu_run *out, size_t cap);
+/* Case mapping: 0 lower, 1 upper, 2 title. */
+NT_API int64_t nt_icu_case(int32_t how, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len, uint8_t *out, size_t cap);
+/* The ASCII form of a host name (UTS 46, as URLs need it), or -1 when it is not valid. */
+NT_API int64_t nt_icu_host(const uint8_t *text, size_t len, uint8_t *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
