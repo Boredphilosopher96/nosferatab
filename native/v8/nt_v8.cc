@@ -630,12 +630,80 @@ void import_meta(Local<v8::Context> cx, Local<v8::Module> module, Local<v8::Obje
   Module *m = module_info(static_cast<nt_v8_rt *>(iso->GetData(0)), module);
   if (m && nt_str(iso, m->url.data(), m->url.size()).ToLocal(&url)) (void)meta->CreateDataProperty(cx, literal(iso, "url"), url);
 }
-v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data>, Local<Value>, Local<v8::String>, Local<v8::FixedArray>) {
+v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data>, Local<Value> referrer, Local<v8::String> specifier, Local<v8::FixedArray>) {
   v8::Isolate *iso = v8::Isolate::GetCurrent();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   Local<v8::Promise::Resolver> d;
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return {};
-  (void)d->Reject(cx, v8::Exception::TypeError(v8::String::NewFromUtf8Literal(iso, "import() is not available yet")));
+  if (World *w = world_of(cx))
+    rt->imports.push_back({w->id, utf8(iso, specifier), referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "", v8::Global<v8::Promise::Resolver>(iso, d)});
+  else
+    (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The page of this script is gone")));
   return d->GetPromise();
+}
+// The end of a module that import() waits for. `data` is the resolver and the module's namespace.
+void imported(const v8::FunctionCallbackInfo<Value> &info) {
+  Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
+  Local<Value> d, space;
+  if (info.Data().As<v8::Array>()->Get(cx, 0).ToLocal(&d) && info.Data().As<v8::Array>()->Get(cx, 1).ToLocal(&space)) (void)d.As<v8::Promise::Resolver>()->Resolve(cx, space);
+}
+void import_failed(const v8::FunctionCallbackInfo<Value> &info) {
+  (void)info.Data().As<v8::Promise::Resolver>()->Reject(info.GetIsolate()->GetCurrentContext(), info[0]);
+}
+// Takes the request over. Empty when it is not one.
+Local<v8::Promise::Resolver> request_of(nt_v8_rt *rt, nt_v8_val request) {
+  Local<Value> v = value(rt, request);
+  drop(rt, request);
+  return v->IsPromise() ? v.As<v8::Promise::Resolver>() : Local<v8::Promise::Resolver>();
+}
+
+// ---- structured clone
+
+v8::MaybeLocal<v8::Function> dom_exception(World *);
+
+// Makes the exception that Chromium throws, with the name of the running operation in front.
+Local<Value> dom_error(nt_v8_rt *rt, World *w, const char *name, const std::string &what) {
+  v8::Isolate *iso = rt->iso;
+  std::string text = rt->frame && rt->frame->method ? failed_to(*rt->frame->method) + what : what;
+  Local<v8::Function> make_one;
+  Local<v8::Object> e;
+  Local<v8::String> s;
+  if (!nt_str(iso, text.data(), text.size()).ToLocal(&s)) s = v8::String::Empty(iso);
+  Local<Value> args[] = {s, literal(iso, name)};
+  if (!dom_exception(w).ToLocal(&make_one) || !make_one->NewInstance(w->context.Get(iso), 2, args).ToLocal(&e)) return {};
+  return e;
+}
+// Wrappers have internal fields, so V8 asks the delegate to write them, which refuses by default.
+struct CloneErrors final : v8::ValueSerializer::Delegate {
+  nt_v8_rt *rt;
+  World *w;
+  CloneErrors(nt_v8_rt *r, World *in) : rt(r), w(in) {}
+  void ThrowDataCloneError(Local<v8::String> message) override {
+    Local<Value> e = dom_error(rt, w, "DataCloneError", utf8(rt->iso, message));
+    if (!e.IsEmpty()) rt->iso->ThrowException(e);
+  }
+};
+// The memory of a buffer or a view of one. Bytes of a detached buffer are none.
+bool memory_of(Local<Value> v, uint8_t **at, size_t *len) {
+  size_t from = 0;
+  if (v->IsArrayBufferView()) {
+    Local<v8::ArrayBufferView> view = v.As<v8::ArrayBufferView>();
+    from = view->ByteOffset();
+    *len = view->ByteLength();
+    Local<v8::ArrayBuffer> b = view->Buffer();  // moves the bytes of a small one out of V8's heap
+    *at = static_cast<uint8_t *>(b->Data());
+  } else if (v->IsArrayBuffer()) {
+    *len = v.As<v8::ArrayBuffer>()->ByteLength();
+    *at = static_cast<uint8_t *>(v.As<v8::ArrayBuffer>()->Data());
+  } else if (v->IsSharedArrayBuffer()) {
+    *len = v.As<v8::SharedArrayBuffer>()->ByteLength();
+    *at = static_cast<uint8_t *>(v.As<v8::SharedArrayBuffer>()->Data());
+  } else {
+    return false;
+  }
+  if (*at) *at += from;
+  else *len = 0;
+  return true;
 }
 
 // ---- the global object
@@ -953,6 +1021,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
     delete t;
   }
   std::erase_if(rt->modules, [&](const auto &m) { return m.second.world == id; });
+  std::erase_if(rt->imports, [&](const auto &m) { return m.world == id; });
   rt->worlds[id].reset();
 }
 
@@ -1089,6 +1158,91 @@ nt_v8_val nt_v8_module_evaluate(nt_v8_rt *rt, uint32_t world, nt_v8_val v) {
   Local<Value> r;
   if (!m->Evaluate(cx).ToLocal(&r)) return caught(rt, cx, tc);
   return make(rt, r);
+}
+
+int32_t nt_v8_take_import(nt_v8_rt *rt, nt_v8_import *o) {
+  if (rt->imports.empty()) return 0;
+  Enter e(rt);
+  rt->import = std::move(rt->imports.front());
+  rt->imports.pop_front();
+  Import &i = rt->import;
+  *o = {i.world, 0, make(rt, i.promise.Get(rt->iso)), {i.specifier.data(), i.specifier.size()}, {i.referrer.data(), i.referrer.size()}};
+  i.promise.Reset();
+  return 1;
+}
+void nt_v8_finish_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val module) {
+  Enter e(rt);
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Promise::Resolver> d = request_of(rt, request);
+  Local<v8::Context> cx;
+  if (d.IsEmpty() || !d.As<v8::Object>()->GetCreationContext(iso).ToLocal(&cx) || !world_of(cx)) return;
+  v8::Context::Scope cs(cx);
+  v8::TryCatch tc(iso);
+  Local<v8::Module> m = module_at(rt, module);
+  Local<Value> done;
+  if (m.IsEmpty()) {
+    (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The value is not a module")));
+    return;
+  }
+  if ((m->GetStatus() != v8::Module::kUninstantiated || m->InstantiateModule(cx, resolve).FromMaybe(false)) && m->Evaluate(cx).ToLocal(&done)) {
+    Local<Value> pair[] = {d, m->GetModuleNamespace()};
+    Local<v8::Function> good, bad;
+    if (v8::Function::New(cx, imported, v8::Array::New(iso, pair, 2)).ToLocal(&good) && v8::Function::New(cx, import_failed, d).ToLocal(&bad))
+      (void)done.As<v8::Promise>()->Then(cx, good, bad);
+  } else if (tc.HasTerminated()) {
+    if (!rt->frame) iso->CancelTerminateExecution();
+  } else if (tc.HasCaught()) {
+    (void)d->Reject(cx, tc.Exception());
+  }
+}
+void nt_v8_fail_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val error) {
+  Enter e(rt);
+  Local<v8::Promise::Resolver> d = request_of(rt, request);
+  Local<v8::Context> cx;
+  if (d.IsEmpty() || !d.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx) || !world_of(cx)) return;
+  v8::Context::Scope cs(cx);
+  (void)d->Reject(cx, value(rt, error));
+}
+
+// ---- data
+
+nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v) {
+  NT_TRY(rt, world);
+  CloneErrors errors(rt, w);
+  v8::ValueSerializer out(iso, &errors);
+  out.WriteHeader();
+  if (!out.WriteValue(cx, value(rt, v)).FromMaybe(false)) return caught(rt, cx, tc);
+  auto [bytes, len] = out.Release();
+  v8::ValueDeserializer in(iso, bytes, len);
+  Local<Value> r;
+  bool ok = in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
+  free(bytes);
+  return ok ? make(rt, r) : caught(rt, cx, tc);
+}
+int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
+  Enter e(rt);
+  uint8_t *at = nullptr;
+  size_t len = 0;
+  *o = {nullptr, 0};
+  if (!memory_of(value(rt, v), &at, &len)) return 0;
+  *o = {reinterpret_cast<const char *>(at), len};
+  return 1;
+}
+int32_t nt_v8_write_bytes(nt_v8_rt *rt, nt_v8_val v, const uint8_t *bytes, size_t n) {
+  Enter e(rt);
+  uint8_t *at = nullptr;
+  size_t len = 0;
+  if (!memory_of(value(rt, v), &at, &len) || n > len) return 0;
+  if (n) memcpy(at, bytes, n);
+  return 1;
+}
+nt_v8_val nt_v8_from_bytes(nt_v8_rt *rt, uint32_t world, const uint8_t *bytes, size_t n) {
+  Enter e(rt);
+  v8::Context::Scope cs(nt_world(rt, world)->context.Get(rt->iso));
+  if (n > v8::TypedArray::kMaxByteLength) return nt_v8_undefined(rt);
+  Local<v8::ArrayBuffer> b = v8::ArrayBuffer::New(rt->iso, n);
+  if (n) memcpy(b->Data(), bytes, n);
+  return make(rt, v8::Uint8Array::New(b, 0, n));
 }
 
 // ---- values
