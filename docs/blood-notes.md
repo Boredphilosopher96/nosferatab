@@ -14,3 +14,10 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`Box` lends its content for writing as a slice:** `let p = b.view_of_mut()`, then `p[0].field = x`.
 - **A trap ends the process** in an executable, also inside a C callback. `defer` does not run.
 - **C++ in `c_sources` works:** list the `.cc` file and link `stdc++` on Linux.
+- **`@inline` on a function that passes an indexed place to a closure fails** (`block_expand`: "a mut
+  argument that is not a place"), as in `f(mut p[0])`. Without `@inline` it compiles.
+- **Enums can't set discriminants.** Variants count from 0 in order. Use `pub const` numbers for wire
+  formats.
+- **A parameter that is only read from a slice of a `str` should be `view str`,** or callers that
+  hold a view are refused with `view_escapes`.
+- **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
