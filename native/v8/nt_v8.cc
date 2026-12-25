@@ -49,6 +49,7 @@ nt_v8_val make(nt_v8_rt *rt, Local<v8::Data> v) {
   if (rt->free_slots.empty()) {
     i = uint32_t(rt->slots.size());
     rt->slots.emplace_back();
+    rt->slots.back().index = i;
   } else {
     i = rt->free_slots.back();
     rt->free_slots.pop_back();
@@ -96,6 +97,10 @@ void free_slot(nt_v8_rt *rt, uint32_t i) {
   s.value.Reset();
   s.live = false;
   if (++s.uses < 0x7fffffff) rt->free_slots.push_back(i);
+}
+// The object that a value was kept on is gone, so the slot is of no use to anyone.
+void owner_died(const v8::WeakCallbackInfo<Slot> &info) {
+  free_slot(static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0)), info.GetParameter()->index);
 }
 void drop(nt_v8_rt *rt, nt_v8_val v) {
   Slot *s = slot_of(rt, v);
@@ -199,6 +204,33 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   forget(w);
   delete w;
 }
+// Runs the setup of an interface and of its parents, before any script of this world can see it.
+// Answers what stands in for the interface, if anything.
+Local<Value> prepare(World *w, uint32_t iface) {
+  nt_v8_rt *rt = w->rt;
+  if (w->ready.size() < rt->interfaces.size()) w->ready.resize(rt->interfaces.size());
+  if (w->ready[iface]) return {};
+  w->ready[iface] = true;
+  const Interface &k = rt->interfaces[iface];
+  if (k.parent >= 0) prepare(w, uint32_t(k.parent));
+  if (k.setup.empty()) return {};
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Context> cx = w->context.Get(iso);
+  v8::Context::Scope cs(cx);
+  v8::TryCatch tc(iso);
+  Local<v8::String> source;
+  Local<v8::Script> script;
+  Local<v8::Function> own;
+  Local<Value> f, r;
+  if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && v8::Script::Compile(cx, source).ToLocal(&script) && script->Run(cx).ToLocal(&f) &&
+      f->IsFunction() && k.tmpl.Get(iso)->GetFunction(cx).ToLocal(&own)) {
+    Local<Value> args[] = {own};
+    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
+  }
+  // A page that is being stopped or has no stack left gets another chance.
+  w->ready[iface] = false;
+  return {};
+}
 // The object of a new wrapper: the one that a constructor is making, or a fresh one.
 Local<v8::Object> new_object(World *w, uint32_t iface) {
   Frame *f = w->rt->frame;
@@ -209,6 +241,7 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
   }
   Local<v8::Object> o;
   if (iface >= w->rt->interfaces.size()) nt_die("no such interface");
+  prepare(w, iface);
   (void)w->rt->interfaces[iface].tmpl.Get(w->rt->iso)->InstanceTemplate()->NewInstance(w->context.Get(w->rt->iso)).ToLocal(&o);
   return o;
 }
@@ -391,6 +424,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = &f;
   rt->host(&call, args, argc, text.data(), text.size());
   rt->frame = f.outer;
+  for (nt_v8_val v : f.read) drop(rt, v);
   return f.answered;
 }
 
@@ -674,21 +708,43 @@ Local<Value> dom_error(nt_v8_rt *rt, World *w, const char *name, const std::stri
   if (!dom_exception(w).ToLocal(&make_one) || !make_one->NewInstance(w->context.Get(iso), 2, args).ToLocal(&e)) return {};
   return e;
 }
-// Wrappers have internal fields, so V8 asks the delegate to write them.
-struct CloneErrors final : v8::ValueSerializer::Delegate {
+void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
+  Local<Value> e = dom_error(rt, w, "DataCloneError", what);
+  // When there is none, for example without stack left, that exception is already pending.
+  if (!e.IsEmpty()) rt->iso->ThrowException(e);
+}
+// Both halves of a clone happen in one isolate, so shared memory and compiled WebAssembly are
+// passed on by their place in a list. V8 lends them only for the call.
+template <class T>
+uint32_t place_of(v8::Isolate *iso, std::vector<v8::Global<T>> &all, Local<T> one) {
+  auto i = std::find(all.begin(), all.end(), one);
+  if (i == all.end()) i = all.insert(i, v8::Global<T>(iso, one));
+  return uint32_t(i - all.begin());
+}
+struct Shared {
+  std::vector<v8::Global<v8::SharedArrayBuffer>> memory;
+  std::vector<v8::Global<v8::WasmModuleObject>> modules;
+};
+struct CloneWriter final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
-  CloneErrors(nt_v8_rt *r, World *in) : rt(r), w(in) {}
-  void ThrowDataCloneError(Local<v8::String> message) override {
-    Local<Value> e = dom_error(rt, w, "DataCloneError", utf8(rt->iso, message));
-    if (!e.IsEmpty()) rt->iso->ThrowException(e);
-  }
-  v8::Maybe<bool> WriteHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
-    std::string what = utf8(iso, o->GetConstructorName()) + " object could not be cloned.";
-    Local<Value> e = dom_error(rt, w, "DataCloneError", what);
-    if (!e.IsEmpty()) iso->ThrowException(e);
+  Shared &shared;
+  CloneWriter(nt_v8_rt *r, World *in, Shared &s) : rt(r), w(in), shared(s) {}
+  void ThrowDataCloneError(Local<v8::String> message) override { throw_uncloneable(rt, w, utf8(rt->iso, message)); }
+  // Wrappers have internal fields, so V8 asks here for them.
+  v8::Maybe<bool> WriteHostObject(v8::Isolate *, Local<v8::Object> o) override {
+    uint32_t k = is_wrapper(o) ? field(o, kClass) >> 1 : 0;
+    throw_uncloneable(rt, w, (k ? rt->interfaces[k - 1].name : "Object") + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
+  v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *, Local<v8::SharedArrayBuffer> b) override { return v8::Just(place_of(rt->iso, shared.memory, b)); }
+  v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate *, Local<v8::WasmModuleObject> m) override { return v8::Just(place_of(rt->iso, shared.modules, m)); }
+};
+struct CloneReader final : v8::ValueDeserializer::Delegate {
+  Shared &shared;
+  explicit CloneReader(Shared &s) : shared(s) {}
+  v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate *iso, uint32_t i) override { return shared.memory[i].Get(iso); }
+  v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override { return shared.modules[i].Get(iso); }
 };
 // The memory of a buffer or a view of one. Bytes of a detached buffer are none.
 bool memory_of(Local<Value> v, uint8_t **at, size_t *len) {
@@ -780,8 +836,12 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
   Local<v8::Context> cx = iso->GetCurrentContext();
   int32_t i = info.Data().As<v8::Int32>()->Value();
   Local<v8::Function> f;
-  if (i < 0) {
-    World *w = world_of(cx);
+  World *w = world_of(cx);
+  Local<Value> other;
+  if (i >= 0 && w) other = prepare(w, uint32_t(i));
+  if (!other.IsEmpty()) {
+    info.GetReturnValue().Set(other);
+  } else if (i < 0) {
     if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
   } else if (rt->interfaces[size_t(i)].tmpl.Get(iso)->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
@@ -916,6 +976,9 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   t->PrototypeTemplate()->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   k.tmpl.Reset(iso, t);
   return id;
+}
+void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
+  if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_NAMED_KEYS) return -1;
@@ -1142,6 +1205,7 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   if (!target->Get(cx, nt_str(iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked()).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
   if (describe(iso, v, *o)) {
     o->handle = make(rt, v);
+    if (rt->frame) rt->frame->read.push_back(o->handle);
   } else if (o->kind == NT_V8_TEXT) {
     rt->lent = utf8(iso, v.As<v8::String>());
     o->len = uint32_t(rt->lent.size());
@@ -1247,16 +1311,48 @@ void nt_v8_fail_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val error) {
 
 // ---- data
 
-nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v) {
+nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_val *transfer, size_t count) {
   NT_TRY(rt, world);
-  CloneErrors errors(rt, w);
-  v8::ValueSerializer out(iso, &errors);
+  Shared shared;
+  CloneWriter writer(rt, w, shared);
+  CloneReader reader(shared);
+  v8::ValueSerializer out(iso, &writer);
+  std::vector<Local<v8::ArrayBuffer>> moved;
+  for (size_t i = 0; i < count; i++) {
+    Local<Value> from = value(rt, transfer[i]);
+    std::string at = std::to_string(i);
+    std::string problem;
+    if (!from->IsArrayBuffer()) problem = "Value at index " + at + " does not have a transferable type.";
+    else if (std::find(moved.begin(), moved.end(), from) != moved.end()) problem = "ArrayBuffer at index " + at + " is a duplicate of an earlier ArrayBuffer.";
+    else if (from.As<v8::ArrayBuffer>()->WasDetached()) problem = "ArrayBuffer at index " + at + " is already detached.";
+    else if (!from.As<v8::ArrayBuffer>()->IsDetachable()) problem = "ArrayBuffer at index " + at + " is not detachable and could not be transferred.";
+    if (!problem.empty()) {
+      throw_uncloneable(rt, w, problem);
+      return caught(rt, cx, tc);
+    }
+    moved.push_back(from.As<v8::ArrayBuffer>());
+    out.TransferArrayBuffer(uint32_t(i), moved.back());
+  }
   out.WriteHeader();
   if (!out.WriteValue(cx, value(rt, v)).FromMaybe(false)) return caught(rt, cx, tc);
   auto [bytes, len] = out.Release();
-  v8::ValueDeserializer in(iso, bytes, len);
+  v8::ValueDeserializer in(iso, bytes, len, &reader);
   Local<Value> r;
-  bool ok = in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
+  bool ok = true;
+  // The memory is copied: handing it over needs a std type of the archive's own C++ library.
+  for (size_t i = 0; ok && i < moved.size(); i++) {
+    size_t n = moved[i]->ByteLength();
+    Local<v8::ArrayBuffer> to;
+    if (v8::ArrayBuffer::MaybeNew(iso, n).ToLocal(&to)) {
+      if (n) memcpy(to->Data(), moved[i]->Data(), n);
+      in.TransferArrayBuffer(uint32_t(i), to);
+      ok = !moved[i]->Detach(Local<Value>()).IsNothing();
+    } else {
+      throw_uncloneable(rt, w, "There is no memory for an ArrayBuffer.");
+      ok = false;
+    }
+  }
+  ok = ok && in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
   free(bytes);
   return ok ? make(rt, r) : caught(rt, cx, tc);
 }
@@ -1375,7 +1471,7 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   s.root = false;
   (void)held->Set(cx, v8::Integer::NewFromUnsigned(iso, uint32_t(r) - 1), kept);
   s.owner.Reset(iso, held);
-  s.owner.SetWeak();
+  s.owner.SetWeak(&s, owner_died, v8::WeakCallbackType::kParameter);
   s.value.SetWeak();
   return r;
 }

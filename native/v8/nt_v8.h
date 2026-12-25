@@ -80,6 +80,8 @@ NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
  * children, or is -1. The interface called Window is the class of the global objects. `args` is
  * described at nt.script.Member; a bad letter returns -1. */
 NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
+/* What nt.script.Interface.setup says. */
+NT_API void nt_v8_interface_setup(nt_v8_rt *, uint32_t iface, const uint8_t *source, size_t len);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name, size_t len);
@@ -96,7 +98,8 @@ NT_API void nt_v8_enqueue(nt_v8_rt *, uint32_t world, nt_v8_val function);
 NT_API int32_t nt_v8_take_uncaught(nt_v8_rt *, uint32_t group, nt_v8_uncaught *out);
 NT_API nt_v8_val nt_v8_host_function(nt_v8_rt *, uint32_t world, uint32_t op, double data);
 NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *out); /* (js) */
-/* The caller drops `out->handle` when it is not 0. */
+/* Inside a host call, `out->handle` lives until that call returns. Outside of one, the caller drops
+ * it when it is not 0. */
 NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *out, nt_v8_text *text); /* (js) */
 
 /* Modules. Link every module of a graph before evaluating its root. */
@@ -113,8 +116,9 @@ NT_API int32_t nt_v8_take_import(nt_v8_rt *, uint32_t group, nt_v8_import *out);
 NT_API void nt_v8_finish_import(nt_v8_rt *, nt_v8_val request, nt_v8_val module); /* (js) */
 NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
 
-/* A structured clone, without transfers. Inside a host call, its error names that operation. */
-NT_API nt_v8_val nt_v8_clone(nt_v8_rt *, uint32_t world, nt_v8_val); /* (js) */
+/* A structured clone. The ArrayBuffers in `transfer` move into it, which leaves the originals
+ * detached. Inside a host call, its error names that operation. */
+NT_API nt_v8_val nt_v8_clone(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

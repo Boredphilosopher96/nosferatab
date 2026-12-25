@@ -1,0 +1,130 @@
+/// The live view of a page, which Chromium calls a screencast. Playwright makes its videos from it.
+///
+/// A frame follows a change at once, at most 60 times a second, and only while the driver keeps up. A
+/// JPEG frame reuses the compressed strips of the one before where nothing changed.
+namespace nt.driver
+
+/// As in Chromium.
+priv const MAX_UNSEEN: u32 = 2
+priv const CAST_INTERVAL: u64 = 16_666_000
+priv const MAX_CAST_SIDE: f32 = 16_384.0
+
+priv struct Cast {
+    page: u32
+    format: nt.proto.PictureFormat
+    max_width: u32
+    max_height: u32
+    every: u32
+    sink: ToJpeg
+    drawn: nt.paint.Drawn
+    /// Compressed, one per strip.
+    strips: Vec<Vec<u8>>
+    /// The document, how often it was painted, and whether that has been sent.
+    document: u32
+    paints: u32
+    frame: u32
+    /// Frames made, of which one in `every` is sent.
+    made: u32
+    unseen: u32
+    /// System time in ns before which no other frame is sent.
+    next: u64
+}
+
+/// Compresses strips.
+priv struct ToJpeg { tables: nt.capture.JpegTables }
+impl nt.paint.Sink<Vec<u8>> for ToJpeg {
+    fn strip(s: ToJpeg, index: u32, pixels: [u8], width: u32, mut out: [Vec<u8>]) {
+        out[0].clear()
+        s.tables.strip(pixels, width, index, mut out[0])
+    }
+}
+
+fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat, quality: u32, max_width: u32, max_height: u32, every: u32) -> nt.proto.Answer
+    fails { nt.proto.Failure }
+{
+    if quality > 100 { fail failure("bad_argument", "quality must be from 0 to 100, not $quality", "") }
+    b.casts.retain({ c => c.page != page })
+    b.casts.push(Cast {
+        page, format, max_width, max_height, every: std.num.max(every, 1), sink: ToJpeg { tables: nt.capture.JpegTables.new(quality) }, drawn: nt.paint.Drawn.nothing(), strips: []
+        document: std.u32.MAX, paints: 0, frame: 0, made: 0, unseen: 0, next: 0
+    })
+    .Done
+}
+
+/// The size of the viewport within a limit, where 0 is none, and its scale.
+priv fn fitted(view: nt.base.PxRect, max_width: u32, max_height: u32) -> (u32, u32, f32) {
+    let (w, h) = (view.w.to_f32(), view.h.to_f32())
+    let scale = std.num.min(1.0f32, MAX_CAST_SIDE / std.num.max(w, h))
+    if max_width > 0 { scale = std.num.min(scale, max_width.to_f32() / w) }
+    if max_height > 0 { scale = std.num.min(scale, max_height.to_f32() / h) }
+    (std.num.max((w * scale).round().to_u32(), 1), std.num.max((h * scale).round().to_u32(), 1), scale)
+}
+
+/// Puts the file of the page as it is now into `out`. Answers `None` when it looks as before.
+priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut encoder: nt.capture.Encoder, mut out: Vec<u8>) -> Option<nt.proto.EventKind>
+    needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster }
+{
+    p.draw_canvases()
+    p.update()
+    p.send_images()
+    c.paints = p.times.paint.runs
+    let view = view_area(p)
+    let (w, h, scale) = fitted(view, c.max_width, c.max_height)
+    let area = nt.paint.Tile { x: 0, y: 0, w: w.to_i32(), h: h.to_i32(), scale }
+    if !c.drawn.compare(p.display, area, nt.capture.STRIP_ROWS) { return .None }
+    c.made += 1
+    let is_sent = (c.made - 1) % c.every == 0
+    match c.format {
+        .Jpeg => {
+            while c.strips.len() < c.drawn.changed.len() { c.strips.push([]) }
+            c.strips.truncate(c.drawn.changed.len())
+            if !nt.paint.raster_strips(p.display, area, nt.capture.STRIP_ROWS, c.drawn.changed, mut c.strips, 1, c.sink) {
+                c.drawn = nt.paint.Drawn.nothing()
+                return .None
+            }
+            if !is_sent { return .None }
+            c.sink.tables.header(w, h, mut out)
+            for s in c.strips { out.push_bytes(s) }
+            nt.capture.end_jpeg(mut out)
+        }
+        .Png => {
+            if !is_sent { return .None }
+            let shot = try shoot(mut p, nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }, scale.to_f64())
+            let .Ok(s) = move shot else { return .None }
+            let done: Result<(), nt.capture.Error> = try encoder.png(s.frame(), mut out)
+            if done is .Err(_) { return .None }
+        }
+    }
+    c.frame += 1
+    c.unseen += 1
+    let d = p.options.viewport.dpr.to_f64()
+    let scroll = p.scroll_box(nt.dom.ROOT)
+    .Some(.Shown {
+        frame: c.frame, width: view.w.to_f64() / d, height: view.h.to_f64() / d, scroll_x: scroll.x, scroll_y: scroll.y
+        wall: std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    })
+}
+
+/// Sends a frame if the page changed. When it is too early for one, answers the page time for the next
+/// try. In virtual time it is never too early.
+fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
+    let page = b.tabs[i].id
+    let at: Option<u64> = .None
+    for k in 0..b.casts.len() { if b.casts[k].page == page { at = .Some(k) } }
+    let k = at?
+    if b.casts[k].unseen >= MAX_UNSEEN { return .None }
+    let h = b.tabs[i].host.page
+    let (document, paints) = (b.casts[k].document, b.casts[k].paints)
+    let same = document == b.tabs[i].document
+    let behind = !same || (h.with({ mut p => is_behind(mut p, paints) }) ?? false)
+    if !behind { return .None }
+    let now = std.sys.Clock.now()
+    if !b.options.virtual_time && now < b.casts[k].next { return .Some(b.page_time(page) + (b.casts[k].next - now)) }
+    b.casts[k].document = b.tabs[i].document
+    let blob: Vec<u8> = []
+    let shown = h.with({ mut p => b.casts[k].draw(mut p, mut b.encoder, mut blob) }) ?? .None
+    let .Some(kind) = move shown else { return .None }
+    b.casts[k].next = now + CAST_INTERVAL
+    b.events.push(nt.proto.Event { page, at: now.to_f64() / 1_000_000_000.0, kind, blob: move blob })
+    .None
+}

@@ -31,7 +31,7 @@ All of them translate to `nt.proto.Command`.
 
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
 `claude mcp add nosferatab -- /path/to/nosferatab mcp`. So far it has `open`, `screenshot`, `style`,
-`layout`, `diff`, `perf`, `run` and `close`; the rest of this table follows as the engine learns it.
+`layout`, `diff`, `perf`, `video`, `advance`, `run` and `close`; the rest of this table follows as the engine learns it.
 
 | Tool | Answer |
 |---|---|
@@ -44,7 +44,7 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
 | `perf` | Time in script, style, layout, paint; layouts forced by scripts, with their call sites; heap |
-| `video` | An MP4, plus a contact sheet of key frames, because an agent can read a sheet and not a video |
+| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page |
 | `run` | Several of these in one call, in order, up to the first failure |
 | `advance` | Moves virtual time, for animations and timers |
@@ -67,11 +67,20 @@ paragraph e61: No account yet?
 and their cause:
 
 ```text
-diff vs baseline/checkout.png: 1 region, 1,204 px
-  [312,480 148x36]  button#pay  e12
-    padding-top   12px -> 10px     styles/button.css:14  .btn
-    y             480 -> 478       follows from padding-top
+1204 px differ, by up to 201 of 255
+[312,478 148x38] 1204 px in div.cart e9
+  button#pay e12
+    padding-top 12px -> 10px, styles/button.css:14 .btn
+    size 148x36 -> 148x34
+  p.total e15
+    y 516 -> 514, follows from padding of button#pay
 ```
+
+**How can a PNG file know that?** `screenshot` with a path also saves a record of the page: each
+element's name, box, text and computed styles. It sits in a private chunk (`ntRD`) of the PNG, so a
+baseline stays one file that every viewer opens. `diff` pairs the elements of both pages, keeps what the
+author changed, and leaves out what only followed from it, such as inherited values. A baseline without
+a record, such as one from another browser, still gives the regions and the element around each.
 
 ## Playwright
 
