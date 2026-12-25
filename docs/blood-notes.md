@@ -1,0 +1,23 @@
+# Blood notes
+
+Checked with Blood 0.0.23. Add what you learn, with how you checked it.
+
+- **A record that holds a `Vec`, `str` or `Box` can't cross to C** (`extern_signature`), not even as
+  `mut` or with `@repr(C)`. Pass a `u64` from `std.hot.box_new` as the callback context.
+- **Cache the box key.** `std.hot.with_box_mut` derives its key on each call. In a loop of 10 million
+  C-to-Blood callbacks on x86-64, that cost 83 ns a call. With `const KEY: std.hot.BoxKey<T> =
+  std.hot.box_key<T>()`, `try_box_ticket`, `box_open` and `box_restore` it cost 20 ns.
+- **Claiming a box moves its value out and back**, so box a small struct with a `Box` inside, not a
+  large struct.
+- **A claimed box is busy.** A nested callback that claims the same handle gets `.Busy`. That is why
+  the page must be put back before calling V8.
+- **`Box` lends its content for writing as a slice:** `let p = b.view_of_mut()`, then `p[0].field = x`.
+- **A trap ends the process** in an executable, also inside a C callback. `defer` does not run.
+- **C++ in `c_sources` works:** list the `.cc` file and link `stdc++` on Linux.
+- **`@inline` on a function that passes an indexed place to a closure fails** (`block_expand`: "a mut
+  argument that is not a place"), as in `f(mut p[0])`. Without `@inline` it compiles.
+- **Enums can't set discriminants.** Variants count from 0 in order. Use `pub const` numbers for wire
+  formats.
+- **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
+  that hold a view are refused with `view_escapes` and would have to copy.
+- **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.

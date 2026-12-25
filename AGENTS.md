@@ -1,0 +1,57 @@
+# Rules for contributors
+
+Read [docs/architecture.md](docs/architecture.md) before your first change, then your package's entry
+in [docs/work-packages.md](docs/work-packages.md).
+
+## Who owns what
+
+| Directory | Contents |
+|---|---|
+| `engine/*` | The browser engine, one Blood package per directory, all pure Blood |
+| `agent/*` | How agents drive it: commands, CDP, MCP, capture |
+| `native/*` | The only place for C, C++, Objective-C and assembly, with their Blood bindings |
+| `app` | The executable: broker, workers, command line |
+| `harness` | Comparison with Chromium: fixtures, references, runner |
+| `docs`, repository root | Design and shared configuration |
+
+Work inside your package's directory. To change another package's public types, change
+`docs/architecture.md` in the same pull request and say why in its description.
+
+## Rules
+
+1. **Chromium decides.** Where a spec and Chromium differ, match the Chromium version pinned in
+   `harness/chromium.json`. Port Blink's algorithm instead of inventing one, and name the Blink file
+   in a comment. Copied tables keep their BSD notice in `THIRD-PARTY-NOTICES.md`.
+2. **Never guess silently.** When the engine meets a feature it does not support, it records it in
+   the feature ledger (`nt.base.Ledger`), so that a screenshot can say what it could not honor.
+3. **Lengths are `nt.base.Lu`** in layout and paint. No `f64` for positions.
+4. **Ids, not references.** Nodes, boxes and styles are 32-bit ids into columns that one owner holds.
+5. **Never hold the page while calling V8.** Take the page, do the work, put it back, then call
+   JavaScript.
+6. **Dependencies only point down** the list in the architecture document. Engine packages reach the
+   system only through services, so every engine test runs on Linux without V8 or Skia.
+7. **Page content is hostile.** Use `std.SecureMap` for keys that come from a page. Bound recursion
+   and sizes. Use `@overflow(wrap)` or `Lu` for arithmetic on page data, since an overflow trap stops
+   the worker. `std.Unsafe` belongs in `native/` only.
+8. **Hot loops do not allocate.** Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper. Add
+   assembly only with a benchmark that shows the gain, and keep a Blood version that tests compare
+   it against.
+
+## Before you open a pull request
+
+`blood check && blood lint && blood test`, and run the harness fixtures for your area. While you
+work, re-run only the tests that failed. Keep pull requests small and self-contained. A change that
+lowers a fixture's score says so and why.
+
+Blood is pre-alpha: `blood guide` is the authority on syntax, and
+[docs/blood-notes.md](docs/blood-notes.md) lists what we learned the hard way. Add to it.
+
+## CI and merging
+
+- Linux always runs. macOS arm64 runs for `native/`, `app/`, `tools/`, manifest and workflow changes,
+  for any pull request labeled `macos`, and after every merge to `main`. A newer push cancels the
+  older run of the same pull request.
+- **Add the `macos` label** to an engine change that uses arm64 assembly or SIMD paths specific to
+  arm64, or whose result depends on floating-point details.
+- **A macOS failure on `main` stops all other merges** until it is fixed. Whoever merged the change
+  that broke it fixes or reverts it at once.
