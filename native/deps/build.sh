@@ -24,7 +24,8 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "native/deps: unsupported machine $(uname -sm)" >&2; exit 1 ;;
 esac
 cxx=${NT_CXX:-clang++}
-flags=(-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden -ffunction-sections -fdata-sections)
+# Skia and Chromium round every product and sum by itself. On arm64 the compiler would fuse them.
+flags=(-std=c++20 -O2 -ffp-contract=off -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden -ffunction-sections -fdata-sections)
 if [ $os = macos ]; then
   export MACOSX_DEPLOYMENT_TARGET=15.0
   flags+=(-arch arm64)
