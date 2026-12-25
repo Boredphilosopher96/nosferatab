@@ -66,3 +66,5 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
 - **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.
 - **`r#"..."#` strings don't interpolate** `${x}`.
+- **A nested `with` on a `std.hot` box answers `None`** and says nothing. Take what you need out of the
+  page or the realm, let go of it, and only then call what claims it again.
