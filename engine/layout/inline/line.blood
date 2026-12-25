@@ -101,6 +101,18 @@ priv struct Bit {
 @derive(Copy)
 priv struct LineFrame { row: u32, mark: u64, x: nt.base.Lu, y: nt.base.Lu }
 
+/// An out-of-flow box that was met on the line.
+@derive(Copy)
+priv struct Absent {
+    box: BoxId
+    /// Where the line is there, without what `position: relative` moves.
+    x: nt.base.Lu
+    /// What that moves it by.
+    by: nt.base.Point
+    /// Something in the line comes before it.
+    follows: bool
+}
+
 /// The buffers are kept from line to line, and so are the elements that stay open at a line's end.
 pub struct LineMaker {
     priv root: Look
@@ -111,6 +123,7 @@ pub struct LineMaker {
     priv bits: Vec<Bit>
     priv order: Vec<u32>
     priv frames: Vec<LineFrame>
+    priv absent: Vec<Absent>
     priv percent_block: Option<nt.base.Lu>
     priv width: nt.base.Lu
     /// Room to add per gap in justified text, in 1/65536 px, the gaps left, and what is left.
@@ -132,7 +145,7 @@ pub struct LineMaker {
 
 pub fn LineMaker.new(root: Look, space: LineSpace, quirks: bool) -> LineMaker {
     LineMaker {
-        root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: []
+        root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: [], absent: []
         percent_block: space.percent_block, width: space.width, gap: 0, gaps: 0, spare: 0, gap_end: 0, quirks, shaped: nt.text.Shaped.new()
         notes_spots: false, spots: [], hidden: [], left: .None
     }
@@ -267,7 +280,7 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
                 m.stack.truncate(top)
             }
             .Atomic => m.atomic(piece, item, w, input)
-            .OutOfFlow => { let _ = m.add_bit(.OutOfFlow, piece.item, 0) }
+            .OutOfFlow => { let _ = m.add_bit(.OutOfFlow, piece.item, item.level) }
             .Bidi => { let _ = m.add_bit(.Bidi, piece.item, item.level) }
             .Ignored | .Float | .BlockInside => ()
         }
@@ -481,7 +494,7 @@ priv fn LineMaker.reorder(mut m: LineMaker, bidi: bool, rtl: bool) {
     while i > 0 {
         i -= 1
         let kind = m.bits[i].kind
-        if kind == .Mark || kind == .OutOfFlow { m.bits[i].level = last } else { last = m.bits[i].level }
+        if kind == .Mark { m.bits[i].level = last } else { last = m.bits[i].level }
         highest = std.num.max(highest, m.bits[i].level)
     }
     let level = highest
@@ -692,6 +705,7 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
     let zero = nt.base.Lu.zero()
     let x = start
     m.frames.clear()
+    m.absent.clear()
     m.frames.push(LineFrame { row: 0, mark: 0, x: zero, y: zero.sub(baseline) })
     for i in 0..m.order.len() {
         let which = m.order[i].to_u64()
@@ -740,7 +754,7 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
                 w.put(bit.result, m.shifted(input, s.p.items[bit.item.to_u64()].box, place))
                 x = x.add(bit.width)
             }
-            .OutOfFlow => w.ledger.note(.Layout, .Visual, "layout.inline.static-position", input.boxes.get(s.p.items[bit.item.to_u64()].box).node)
+            .OutOfFlow => m.meet_absent(input, s.p.items[bit.item.to_u64()].box, x)
             .Mark | .Bidi => ()
         }
         if m.notes_spots { m.spots[which] = BitSpot { x: before, width: x.sub(before), first: glyph, end: w.glyphs.len() } }
@@ -751,6 +765,62 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
     }
     while m.frames.len() > 1 { x = m.end_frame(mut w, input, x) }
     x
+}
+
+priv fn LineMaker.meet_absent(mut m: LineMaker, input: Input, box: BoxId, x: nt.base.Lu) {
+    let by = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+    for f in m.frames { if f.row > 0 { by = m.shifted(input, m.boxes[(f.row - 1).to_u64()].box, by) } }
+    m.absent.push(Absent { box, x, by, follows: false })
+}
+
+/// Whether something in the flow or an element that takes room at its start stands here.
+priv fn LineMaker.is_content(m: LineMaker, bit: Bit) -> bool {
+    match bit.kind {
+        .Text | .Hyphen | .Blank | .Result => true
+        .OutOfFlow | .Bidi => false
+        .Mark => {
+            let b = m.boxes[(bit.owner - 1).to_u64()]
+            if !b.starts { return false }
+            let side = m.root.rtl
+            let own = if side { (b.margin.right, b.border.right, b.padding.right) } else { (b.margin.left, b.border.left, b.padding.left) }
+            own.0.raw != 0 || own.1.raw != 0 || own.2.raw != 0
+        }
+    }
+}
+
+pub fn LineMaker.has_absent(m: LineMaker) -> bool { !m.absent.is_empty() }
+
+/// Leaves the placeholders of the out-of-flow boxes that the last line met, in the block around it.
+/// `line` is where that line is and `block` where the block's content starts, both in the block's border
+/// box. Answers whether one of them depends on floats. Ports PlaceOutOfFlowObjects.
+pub fn LineMaker.place_absent(mut m: LineMaker, mut w: Work, input: Input, rtl: bool, line: nt.base.Point, block: nt.base.Lu, height: nt.base.Lu) -> bool {
+    if m.absent.is_empty() { return false }
+    // "Before" is by reading order, and the line is in visual order.
+    let seen = false
+    let next = if rtl { m.absent.len() } else { 0 }
+    for k in 0..m.order.len() {
+        let i = if rtl { m.order.len() - 1 - k } else { k }
+        let bit = m.bits[m.order[i].to_u64()]
+        if bit.kind == .OutOfFlow {
+            if rtl { next -= 1 }
+            m.absent[next].follows = seen
+            if !rtl { next += 1 }
+        } else if m.is_content(bit) { seen = true }
+    }
+    let was_inline = false
+    for a in m.absent {
+        let row = input.boxes.get(a.box)
+        let inline = input.styles.box_of(row.style).was_inline
+        let around = if inline { input.styles.text_of(input.boxes.get(row.parent).style).rtl } else { rtl }
+        let edges = static_edges(input, row.style, input.styles.flex_of(row.style).justify_self, around)
+        let y = line.y.add(match edges.y { .Start => nt.base.Lu.zero(), .Middle => half(height), .End => height })
+        let at = if inline { nt.base.Point { x: line.x.add(a.x), y } } else {
+            nt.base.Point { x: if rtl { block.add(m.width) } else { block }, y: if a.follows { y.add(height) } else { y } }
+        }
+        w.put_positioned(a.box, nt.base.Point { x: at.x.add(a.by.x), y: at.y.add(a.by.y) }, edges)
+        if inline { was_inline = true }
+    }
+    was_inline
 }
 
 /// Adds the offset of `position: relative`.
