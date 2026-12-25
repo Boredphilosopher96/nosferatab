@@ -1,0 +1,499 @@
+/// Tables, after TableLayoutAlgorithm in Blink. columns.blood finds the widths of the columns,
+/// rows.blood the heights of the rows, and this file ties them together and places the parts.
+namespace nt.layout
+
+/// The columns of a table, which depend on its content but not on its container.
+struct TableColumns {
+    columns: Vec<Column>
+    /// Border spacing on both sides and between the columns.
+    spacing: nt.base.Lu
+    /// Widths of the grid without the table's border and padding, while the container is measured
+    /// and once its width is known.
+    measured: MinMax
+    laid_out: MinMax
+    has_collapsed: bool
+    is_known: bool
+}
+
+/// What layout says about a table beside its fragments. Tables without captions, columns and
+/// collapsed borders have none.
+@derive(Eq, Show)
+pub struct TableFrame {
+    /// The table box without its captions, in the table's fragment. Its background and border go there.
+    pub grid: nt.base.Rect
+    /// In the order they are painted: each `<colgroup>` before the columns in it.
+    pub columns: Vec<TableColumnFrame>
+    /// The collapsed borders. Their first square is at the first of the lines.
+    pub borders: Option<CollapsedBorders>
+    /// Where each column starts, from the left edge of the fragment, and where the last one ends.
+    /// In a right-to-left table they go from right to left. Empty without collapsed borders.
+    pub column_lines: Vec<nt.base.Lu>
+    pub row_lines: Vec<nt.base.Lu>
+    /// Row in `Boxes.tables`, where the borders are until layout is done.
+    source: u32
+}
+
+/// A `<col>` or `<colgroup>`, which has no fragment.
+@derive(Copy, Eq, Show)
+pub struct TableColumnFrame { pub node: nt.base.NodeId, pub style: nt.base.StyleId, pub rect: nt.base.Rect }
+
+@inline priv fn grid_of(input: Input, box: BoxId) -> view TableGrid { input.boxes.tables[table_row(input, box)] }
+@inline priv fn table_row(input: Input, box: BoxId) -> u64 { (input.boxes.get(box).text - 1).to_u64() }
+
+/// Works out `Work.tables` for this table. ComputeColumnConstraints in Blink.
+priv fn know_columns(mut w: Work, input: Input, box: BoxId) needs { nt.text.Shaper } {
+    let at = table_row(input, box)
+    let nothing = MinMax { min: zero(), max: zero() }
+    while w.tables.len() <= at {
+        w.tables.push(TableColumns { columns: [], spacing: zero(), measured: nothing, laid_out: nothing, has_collapsed: false, is_known: false })
+    }
+    if w.tables[at].is_known { return }
+    let g = grid_of(input, box)
+    let narrow: Vec<Option<CellWidth>> = Vec.filled(g.column_count.to_u64(), .None)
+    let wide: Vec<WideCell> = []
+    for r in g.rows {
+        for k in r.first_cell..r.end_cell {
+            let c = g.cells[k.to_u64()]
+            let width = cell_width(mut w, input, c.box, g.is_fixed)
+            let i = c.column.to_u64()
+            if c.columns > 1 { wide.push(WideCell { width, column: c.column, columns: c.columns }) }
+            else if narrow[i] is .Some(old) { narrow[i] = .Some(old.with(width)) }
+            else { narrow[i] = .Some(width) }
+        }
+        if g.is_fixed { break }
+    }
+    let columns = columns_of_elements(input, g)
+    join_cells(mut columns, narrow, mut wide, g.spacing.w, g.is_fixed)
+    let count: u64 = 0
+    let has_collapsed = false
+    for c in columns {
+        if !c.is_mergeable { count += 1 }
+        has_collapsed = has_collapsed || c.is_collapsed
+    }
+    let is_max = input.styles.box_of(input.style_of(box)).width is .MaxContent
+    w.tables[at] = TableColumns {
+        spacing: many(g.spacing.w, if count > 1 { count + 1 } else { 2 })
+        measured: columns_min_max(columns, g.is_fixed, g.counts_percent)
+        laid_out: columns_min_max(columns, g.is_fixed, !is_max)
+        columns: move columns, has_collapsed, is_known: true
+    }
+}
+
+/// CreateCellInlineConstraint in Blink.
+priv fn cell_width(mut w: Work, input: Input, box: BoxId, is_fixed: bool) -> CellWidth needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    let edges = edges_of(input, row.style, zero())
+    let own = own_widths(input, row.style, across(edges))
+    let content = if is_fixed && own.width.is_some() { MinMax { min: zero(), max: zero() } }
+        else { plain_content_widths(mut w, input, box, measuring(.None), edges) }
+    let min = zero()
+    if !is_fixed {
+        min = content.min.max(own.min ?? zero())
+        // https://quirks.spec.whatwg.org/#the-table-cell-nowrap-minimum-width-calculation-quirk
+        if own.width is .Some(v) && input.doc.mode() == .Quirks && !row.node.is_none() && row.pseudo == .None
+            && input.doc.attr(row.node, nt.base.names.NOWRAP).is_some() { min = min.max(v) }
+    }
+    let max = own.width ?? content.max
+    if own.max is .Some(m) {
+        max = max.min(m)
+        min = min.min(m)
+    }
+    let is_content_box = input.styles.box_of(row.style).box_sizing == .ContentBox
+    CellWidth {
+        min, max: max.max(min), percent: own.percent, is_fixed: own.width.is_some()
+        percent_edges: if is_fixed && own.percent.is_some() && is_content_box { across(edges) } else { zero() }
+    }
+}
+
+/// Smallest width of the widest caption, with its margins. ComputeCaptionConstraint in Blink.
+priv fn captions_min(mut w: Work, input: Input, g: TableGrid) -> nt.base.Lu needs { nt.text.Shaper } {
+    let least = zero()
+    for c in g.captions {
+        let m = contribution(mut w, input, c, measuring(.None), (zero(), zero()))
+        least = least.max(m.min.add(across(margins_of(input, input.style_of(c), zero()))))
+    }
+    least
+}
+
+/// Content widths of a table without its border and padding. ComputeMinMaxSizes in Blink.
+priv fn table_widths(mut w: Work, input: Input, box: BoxId, edges: nt.base.Lu) -> MinMax needs { nt.text.Shaper } {
+    let is_final = w.sized_table == box
+    know_columns(mut w, input, box)
+    let g = grid_of(input, box)
+    let least = captions_min(mut w, input, g).sub(edges)
+    let t = table_row(input, box)
+    let m = if is_final { w.tables[t].laid_out } else { w.tables[t].measured }
+    let spacing = w.tables[t].spacing
+    let max = m.max.add(spacing).max(least)
+    if !is_final && g.is_fixed && refers_to_container(input.styles.box_of(input.style_of(box)).width) { max = WIDEST_TABLE.sub(edges) }
+    MinMax { min: m.min.add(spacing).max(least), max }
+}
+
+/// [[asked_width]] for a table in a container of known width, where percentages of its columns count.
+/// ComputeUsedInlineSizeForTableFragment in Blink.
+priv fn asked_table_width(mut w: Work, input: Input, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Lu needs { nt.text.Shaper } {
+    let outer = std.mem.replace(mut w.sized_table, box)
+    let v = asked_width(mut w, input, box, space, edges)
+    w.sized_table = outer
+    v
+}
+
+/// The widths of the columns, which add up to the table's width as far as they can.
+struct SolvedColumns { sizes: Vec<nt.base.Lu>, captions: nt.base.Lu, whole: nt.base.Lu }
+
+/// `used` is the width that the table's own properties ask for. ComputeAssignableTableInlineSize and
+/// ComputeEmptyTableInlineSize in Blink.
+priv fn solve_columns(mut w: Work, input: Input, box: BoxId, space: Space, edges: nt.base.Lu, used: nt.base.Lu) -> SolvedColumns needs { nt.text.Shaper } {
+    know_columns(mut w, input, box)
+    let g = grid_of(input, box)
+    let captions = captions_min(mut w, input, g)
+    let t = table_row(input, box)
+    let whole = if space.fixed_inline { used } else { used.max(captions) }
+    let rest = edges.add(w.tables[t].spacing)
+    let assignable = at_least_zero(whole.sub(rest))
+    let sizes: Vec<nt.base.Lu> = []
+    if w.tables[t].columns.is_empty() {
+        let s = input.styles.box_of(input.style_of(box))
+        whole = if space.fixed_inline || space.auto_inline != .Fit || !is_auto(s.width) || !is_auto(s.min_width) { assignable.add(rest) }
+            else if captions.raw != 0 { captions.max(edges) }
+            else if g.borders.is_some() { zero() }
+            else { assignable.add(edges) }
+    } else if g.is_fixed { distribute_fixed(w.tables[t].columns, assignable, mut sizes) }
+    else { distribute(w.tables[t].columns, assignable, true, mut sizes) }
+    SolvedColumns { sizes: move sizes, captions, whole }
+}
+
+/// ComputeTableSizeFromColumns in Blink.
+priv fn width_of_columns(places: [ColumnPlace], spacing: nt.base.Lu, edges: nt.base.Lu) -> nt.base.Lu {
+    let last = places[places.len() - 1]
+    last.at.add(last.width).add(edges).add(spacing)
+}
+
+/// The width of the table's border box, where collapsed columns take no room. ComputeTableInlineSize
+/// in Blink. `used` as in [[solve_columns]].
+priv fn table_width(mut w: Work, input: Input, box: BoxId, space: Space, edges: nt.base.Lu, used: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
+    let s = solve_columns(mut w, input, box, space, edges, used)
+    if s.sizes.is_empty() { return s.whole }
+    let g = grid_of(input, box)
+    let places = place_columns(w.tables[table_row(input, box)].columns, s.sizes, g.spacing.w, true)
+    width_of_columns(places, g.spacing.w, edges).max(s.captions)
+}
+
+@derive(Copy)
+struct PlacedCaption { result: ResultId, margins: nt.style.Sides<nt.base.Lu>, is_below: bool }
+
+/// ComputeCaptionFragments in Blink.
+priv fn layout_caption(mut w: Work, input: Input, g: TableGrid, id: BoxId, width: nt.base.Lu) -> PlacedCaption needs { nt.text.Shaper } {
+    let style = input.style_of(id)
+    let space = Space { available_inline: width, percent_inline: .Some(width), auto_inline: .Fill, ..Space.new() }
+    let result = layout_box(mut w, input, id, space, Flow.fresh()).result
+    let margins = auto_margins(input, input.style_of(g.box), style, margins_of(input, style, width), width, w.item(result).size.w)
+    PlacedCaption { result, margins, is_below: has_keyword(input.styles.rare_inherited_of(style), nt.css.prop.CAPTION_SIDE, nt.css.kw.BOTTOM) }
+}
+
+/// Height of all captions with their margins, which come on top of the table's own height. Flex and
+/// grid need it for tables among their items. `width` is that of the table's border box.
+pub fn captions_height(mut w: Work, input: Input, table: BoxId, width: nt.base.Lu) -> nt.base.Lu needs { nt.text.Shaper } {
+    let height = zero()
+    let g = grid_of(input, table)
+    for id in g.captions {
+        let c = layout_caption(mut w, input, g, id, width)
+        height = height.add(w.item(c.result).size.h).add(down(c.margins))
+    }
+    height
+}
+
+priv fn layout_table(mut w: Work, input: Input, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
+    let style = input.style_of(box)
+    let g = grid_of(input, box)
+    let t = table_row(input, box)
+    let edges = edges_of(input, style, space.percent_inline ?? zero())
+    let both = across(edges)
+    let used = if space.fixed_inline { space.available_inline } else { asked_table_width(mut w, input, box, space, edges) }
+    let solved = solve_columns(mut w, input, box, space, both, used)
+    let is_empty = solved.sizes.is_empty()
+    let room = CellRoom {
+        places: place_columns(w.tables[t].columns, solved.sizes, g.spacing.w, false), percent_inline: zero()
+        is_height_given: !is_auto(input.styles.box_of(style).height)
+    }
+    let whole = if is_empty { solved.whole } else { width_of_columns(room.places, g.spacing.w, both) }
+    room.percent_inline = whole.sub(both)
+    let shown = if w.tables[t].has_collapsed { place_columns(w.tables[t].columns, solved.sizes, g.spacing.w, true) } else { room.places.clone() }
+    let width = if space.fixed_inline { space.available_inline } else if is_empty { whole }
+        else { width_of_columns(shown, g.spacing.w, both).max(solved.captions) }
+
+    let captions: Vec<PlacedCaption> = []
+    let captions_total = zero()
+    for id in g.captions {
+        let c = layout_caption(mut w, input, g, id, width)
+        captions_total = captions_total.add(w.item(c.result).size.h).add(down(c.margins))
+        captions.push(c)
+    }
+    let sizes = measure_rows(mut w, input, g, room)
+    let least_height = stretch_rows(input, g, space, edges, room.percent_inline, captions_total, mut sizes)
+    room.places = move shown
+    let measured_percent = room.percent_inline
+    place_table(mut w, input, g, space, edges, width, room, measured_percent, mut sizes, captions, least_height)
+}
+
+/// Raises the rows to the height that the table asks for, and takes away collapsed ones. Returns the
+/// height of the grid with the table's edges, or zero when it follows from the rows. ComputeRows in Blink.
+priv fn stretch_rows(
+    input: Input, g: TableGrid, space: Space, edges: nt.style.Sides<nt.base.Lu>, width: nt.base.Lu, captions: nt.base.Lu, mut sizes: RowSizes
+) -> nt.base.Lu {
+    let style = input.style_of(g.box)
+    let s = input.styles.box_of(style)
+    let least = zero()
+    let asked: Option<nt.base.Lu> = if space.indefinite_block && !space.fixed_block { .None } else {
+        let min_counts = !is_auto(s.min_height) && !is_keyword(s.min_height)
+            && !(refers_to_container(s.min_height) && space.percent_block.is_none())
+        let inside = space
+        if space.available_block is .Some(v) { inside.available_block = .Some(at_least_zero(v.sub(captions))) }
+        height_of(input, style, inside, edges, if min_counts { .Some(down(edges)) } else { .None }, .Some(width))
+    }
+    if asked is .Some(h) && !(input.doc.mode() == .Quirks && g.sections.is_empty()) {
+        least = h
+        let total = zero()
+        for x in sizes.sections { total = total.add(x.height) }
+        let inner = at_least_zero(h.sub(down(edges)))
+        if inner.raw > total.raw { distribute_to_sections(mut sizes, g, inner) }
+    }
+    for i in 0..sizes.rows.len() {
+        if !sizes.rows[i].is_collapsed { continue }
+        if least.raw != 0 {
+            least = least.sub(sizes.rows[i].height)
+            if sizes.rows.len() > 1 { least = least.sub(g.spacing.h) }
+        }
+        sizes.rows[i].height = zero()
+    }
+    least
+}
+
+/// GenerateFragment in Blink.
+priv fn place_table(
+    mut w: Work, input: Input, g: TableGrid, space: Space, edges: nt.style.Sides<nt.base.Lu>, width: nt.base.Lu
+    move room_: CellRoom, measured_percent: nt.base.Lu, mut sizes: RowSizes, captions: [PlacedCaption], least_height: nt.base.Lu
+) -> ResultId needs { nt.text.Shaper } {
+    let room = move room_
+    let spacing = if room.places.is_empty() { nt.base.Size { w: zero(), h: zero() } } else { g.spacing }
+    // Percentages of relative offsets refer to a height that is known before layout.
+    let own_height: Option<nt.base.Lu> = match early_height(input, input.style_of(g.box), space, edges) {
+        .Some(h) => .Some(at_least_zero(h.sub(down(edges))))
+        .None => .None
+    }
+    let mark = w.begin()
+    let y = zero()
+    for c in captions { if !c.is_below { y = add_caption(mut w, input, g, c, y, width, own_height) } }
+    let grid_top = y
+    y = y.add(edges.top)
+    let inner = at_least_zero(width.sub(across(edges)).sub(many(spacing.w, 2)))
+    // Rows were measured before their own width was known, so percentages in the cells' padding
+    // referred to the grid with its spacing. In the end they refer to the row, but the height that
+    // came out of it stays.
+    room.percent_inline = inner
+    let first: Option<nt.base.Lu> = .None
+    let last: Option<nt.base.Lu> = .None
+    let row_lines: Vec<nt.base.Lu> = []
+    for i in 0..g.sections.len() {
+        let s = g.sections[i]
+        let has_rows = s.end_row > s.first_row
+        if has_rows { y = y.add(spacing.h) }
+        let result = place_section(mut w, input, g, spacing, inner, room, measured_percent, mut sizes, i, y, mut row_lines)
+        let item = w.item(result)
+        if first.is_none() && item.first_baseline is .Some(b) { first = .Some(y.add(b)) }
+        if item.last_baseline is .Some(b) { last = .Some(y.add(b)) }
+        w.put_part(input, result, s.box, nt.base.Point { x: (if g.rtl { edges.right } else { edges.left }).add(spacing.w), y }, width, own_height, g.rtl)
+        y = y.add(item.size.h)
+    }
+    let rows_end = y
+    y = y.add(edges.bottom)
+    if !g.sections.is_empty() { y = y.add(spacing.h) }
+    let grid_height = y.sub(grid_top)
+    let raised = at_least_zero(least_height.sub(grid_height))
+    y = y.add(raised)
+    let grid = nt.base.Rect { x: zero(), y: grid_top, w: width, h: y.sub(grid_top) }
+    for c in captions { if c.is_below { y = add_caption(mut w, input, g, c, y, width, own_height) } }
+    y = at_least_zero(y)
+    let item = Item.new(.Box, g.box, nt.base.Size { w: width, h: if space.fixed_block { space.available_block ?? y } else { y } })
+    item.natural_height = y.sub(raised)
+    item.first_baseline = first
+    item.last_baseline = last
+    let has_borders = if g.borders is .Some(b) { !b.edges.is_empty() } else { false }
+    if has_borders || !captions.is_empty() || !g.column_boxes.is_empty() {
+        let frame = TableFrame { grid, columns: [], borders: .None, column_lines: [], row_lines: [], source: table_row(input, g.box).to_u32() }
+        if has_borders {
+            if !row_lines.is_empty() { row_lines.push(rows_end) }
+            frame.row_lines = move row_lines
+            for p in room.places { frame.column_lines.push(at_left(g.rtl, width, edges, p.at)) }
+            if !room.places.is_empty() {
+                let p = room.places[room.places.len() - 1]
+                frame.column_lines.push(at_left(g.rtl, width, edges, p.at.add(p.width)))
+            }
+        }
+        let top = grid_top.add(edges.top).add(spacing.h)
+        for s in column_spans(input, g, room.places.len().to_u32()) {
+            let a = room.places[s.first.to_u64()]
+            let b = room.places[(s.end - 1).to_u64()]
+            let across_ = b.at.add(b.width).sub(a.at)
+            let x = if g.rtl { width.sub(edges.right).sub(a.at).sub(across_) } else { edges.left.add(a.at) }
+            let row = input.boxes.get(s.box)
+            frame.columns.push(TableColumnFrame { node: row.node, style: row.style, rect: nt.base.Rect { x, y: top, w: across_, h: at_least_zero(rows_end.sub(top)) } })
+        }
+        w.frames.push(move frame)
+        item.text = w.frames.len().to_u32()
+    }
+    w.finish(mark, item)
+}
+
+priv fn at_left(rtl: bool, width: nt.base.Lu, edges: nt.style.Sides<nt.base.Lu>, at: nt.base.Lu) -> nt.base.Lu {
+    if rtl { width.sub(edges.right).sub(at) } else { edges.left.add(at) }
+}
+
+/// Adds a caption at `y` and returns where it ends.
+priv fn add_caption(mut w: Work, input: Input, g: TableGrid, c: PlacedCaption, y: nt.base.Lu, width: nt.base.Lu, height: Option<nt.base.Lu>) -> nt.base.Lu {
+    let item = w.item(c.result)
+    let top = y.add(c.margins.top)
+    let x = if g.rtl { width.sub(c.margins.right).sub(item.size.w) } else { c.margins.left }
+    w.put_moved(input, c.result, item.box, nt.base.Point { x, y: top }, width, height, g.rtl)
+    top.add(item.size.h).add(c.margins.bottom)
+}
+
+/// Adds a part of a table that is `at.x` from the start edge of its container.
+fn Work.put_part(mut w: Work, input: Input, result: ResultId, box: BoxId, at: nt.base.Point, width: nt.base.Lu, height: Option<nt.base.Lu>, rtl: bool) {
+    let x = if rtl { width.sub(at.x).sub(w.item(result).size.w) } else { at.x }
+    w.put_moved(input, result, box, nt.base.Point { x, y: at.y }, width, height, rtl)
+}
+
+fn Work.put_moved(mut w: Work, input: Input, result: ResultId, box: BoxId, at: nt.base.Point, width: nt.base.Lu, height: Option<nt.base.Lu>, rtl: bool) {
+    let c = input.boxes.get(box)
+    if !c.has(RELATIVE) {
+        w.put(result, at)
+        return
+    }
+    let by = relative_offset(input, c.style, width, height, rtl)
+    w.put(result, nt.base.Point { x: at.x.add(by.x), y: at.y.add(by.y) })
+}
+
+/// TableSectionLayoutAlgorithm in Blink. `top` is where the section starts in the table.
+priv fn place_section(
+    mut w: Work, input: Input, g: TableGrid, spacing: nt.base.Size, width: nt.base.Lu, room: CellRoom, measured_percent: nt.base.Lu, mut sizes: RowSizes
+    i: u64, top: nt.base.Lu, mut row_lines: Vec<nt.base.Lu>
+) -> ResultId needs { nt.text.Shaper } {
+    let s = g.sections[i]
+    let mark = w.begin()
+    let y = zero()
+    let first: Option<nt.base.Lu> = .None
+    let last: Option<nt.base.Lu> = .None
+    let is_first = true
+    let keeps_lines = g.borders.is_some()
+    for r in s.first_row..s.end_row {
+        let is_collapsed = sizes.rows[r.to_u64()].is_collapsed
+        if !is_first && !is_collapsed { y = y.add(spacing.h) }
+        if keeps_lines { row_lines.push(top.add(y)) }
+        let result = place_row(mut w, input, g, spacing, width, room, measured_percent, mut sizes, r)
+        let item = w.item(result)
+        if first.is_none() { first = .Some(y.add(item.first_baseline ?? zero())) }
+        last = .Some(y.add(item.first_baseline ?? zero()))
+        w.put_moved(input, result, g.rows[r.to_u64()].box, nt.base.Point { x: zero(), y }, width, height_of(input, input.style_of(s.box), Space.new(), no_sides(), .None, .None), g.rtl)
+        y = y.add(item.size.h)
+        if !is_collapsed { is_first = false }
+    }
+    let height = if s.end_row == s.first_row { sizes.sections[i].height } else { y }
+    w.finish(mark, Item { first_baseline: first, last_baseline: last, ..Item.new(.Box, s.box, nt.base.Size { w: width, h: height }) })
+}
+
+/// TableRowLayoutAlgorithm in Blink.
+priv fn place_row(
+    mut w: Work, input: Input, g: TableGrid, spacing: nt.base.Size, width: nt.base.Lu, room: CellRoom, measured_percent: nt.base.Lu, mut sizes: RowSizes, r: u32
+) -> ResultId needs { nt.text.Shaper } {
+    let row = g.rows[r.to_u64()]
+    let own = sizes.rows[r.to_u64()]
+    let baseline = own.baseline
+    // Cells whose content depends on what has been settled since they were measured are laid out again.
+    // The baseline of such cells only counts now, unlike the row height that came out of it.
+    let is_late = false
+    for k in row.first_cell..row.end_cell {
+        let c = g.cells[k.to_u64()]
+        let old = sizes.cells[k.to_u64()]
+        let height = sizes.cell_height(c, r, spacing.h)
+        let has_height = old.is_fixed || height.raw > old.height.raw && room.is_height_given
+        let align = cell_align(input, input.style_of(c.box))
+        is_late = is_late || align == .Baseline && w.item(old.result).child_count > 0 && input.boxes.get(c.box).has(PERCENT_INSIDE)
+        let has_percent = has_height && input.boxes.get(c.box).has(PERCENT_INSIDE)
+        let space = room.space(input, c, if has_percent { .Some(height) } else { .None })
+        let style = input.style_of(c.box)
+        if !has_percent && space.available_inline == w.item(old.result).size.w
+            && edges_of(input, style, measured_percent) == edges_of(input, style, room.percent_inline) { continue }
+        sizes.cells[k.to_u64()].result = layout_box(mut w, input, c.box, space, Flow.fresh()).result
+    }
+    if is_late {
+        let settled = RowBaseline.new()
+        for k in row.first_cell..row.end_cell {
+            let c = g.cells[k.to_u64()]
+            settled.add(input, w.item(sizes.cells[k.to_u64()].result), c, room.percent_inline, sizes.cell_height(c, r, spacing.h))
+        }
+        baseline = settled.at(own.height)
+    }
+    let final_ = RowBaseline.new()
+    let own_height = height_of(input, input.style_of(row.box), Space.new(), no_sides(), .None, .None)
+    let mark = w.begin()
+    for k in row.first_cell..row.end_cell {
+        let c = g.cells[k.to_u64()]
+        let height = sizes.cell_height(c, r, spacing.h)
+        let style = input.style_of(c.box)
+        let is_hidden = true
+        for i in c.column.to_u64()..room.last_column(c) + 1 { is_hidden = is_hidden && room.places[i].is_collapsed }
+        let result = finish_cell(mut w, input, c, sizes.cells[k.to_u64()].result, height, baseline, room, input.styles.text_of(style).rtl != g.rtl && g.borders.is_none() && !clips(input.styles.box_of(style)), is_hidden)
+        final_.add(input, w.item(result), c, room.percent_inline, height)
+        w.put_part(input, result, c.box, nt.base.Point { x: room.places[c.column.to_u64()].at.sub(spacing.w), y: zero() }, width, own_height, g.rtl)
+    }
+    let at = final_.at(own.height)
+    let item = Item.new(.Box, row.box, nt.base.Size { w: width, h: own.height })
+    if own.is_collapsed { item.edges = item.edges | HIDDEN }
+    w.finish(mark, Item { first_baseline: .Some(at), last_baseline: .Some(at), ..item })
+}
+
+/// Height of all rows that a cell covers. ComputeCellBlockSize in Blink.
+fn RowSizes.cell_height(s: RowSizes, c: TableCell, row: u32, spacing: nt.base.Lu) -> nt.base.Lu {
+    let height = s.rows[row.to_u64()].height
+    if s.rows[row.to_u64()].is_collapsed { return zero() }
+    for r in row + 1..row + c.rows {
+        if !s.rows[r.to_u64()].is_collapsed { height = height.add(s.rows[r.to_u64()].height).add(spacing) }
+    }
+    height
+}
+
+/// Gives a cell its height and moves its content. FinalizeTableCellLayout in Blink.
+priv fn finish_cell(
+    mut w: Work, input: Input, c: TableCell, result: ResultId, height: nt.base.Lu, row_baseline: nt.base.Lu, room: CellRoom, is_mirrored: bool, is_hidden: bool
+) -> ResultId {
+    let style = input.style_of(c.box)
+    let item = w.item(result)
+    let free = height.sub(item.size.h)
+    let shift = zero()
+    match cell_align(input, style) {
+        .Start => {}
+        .Center => { shift = half(at_least_zero(free)) }
+        .End => { shift = at_least_zero(free) }
+        .Baseline => {
+            let own = item.first_baseline ?? {
+                let v = item.size.h.sub(edges_of(input, style, room.percent_inline).bottom)
+                item.last_baseline = .Some(v)
+                v
+            }
+            item.first_baseline = .Some(own)
+            if w.has_child_in_flow(result) { shift = row_baseline.sub(own) }
+        }
+    }
+    // Where a cell's text runs against the table's, Blink takes its side borders for each other, unless
+    // they are collapsed or the cell scrolls.
+    let b = input.styles.border_of(style)
+    let aside = if is_mirrored { b.right.width.sub(b.left.width) } else { zero() }
+    let width = room.places[room.last_column(c)].at.add(room.places[room.last_column(c)].width).sub(room.places[c.column.to_u64()].at)
+    if shift.raw == 0 && aside.raw == 0 && free.raw == 0 && !is_hidden && width == item.size.w { return result }
+    if item.first_baseline is .Some(b) { item.first_baseline = .Some(b.add(shift)) }
+    if item.last_baseline is .Some(b) { item.last_baseline = .Some(b.add(shift)) }
+    item.size = nt.base.Size { w: width, h: height }
+    if is_hidden { item.edges = item.edges | HIDDEN }
+    w.with_shift(item, nt.base.Point { x: aside, y: shift })
+}

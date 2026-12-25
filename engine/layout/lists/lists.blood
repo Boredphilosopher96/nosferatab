@@ -1,0 +1,379 @@
+/// What is counted in document order while boxes are made: the numbers of list items, the counters of
+/// `counter()` and the nesting of quotes. Ports ListItemOrdinal (core/html/list_item_ordinal.cc),
+/// CountersAttachmentContext (core/css/counters_attachment_context.cc) and LayoutQuote.
+namespace nt.layout
+
+/// Items that are numbered together: those of a list or, outside lists, those with the same parent.
+@derive(Copy)
+priv struct ListScope {
+    node: nt.base.NodeId
+    is_list: bool
+    /// What the item before the first would have.
+    before: i64
+    step: i64
+}
+
+/// An element or one of its generated boxes.
+@derive(Copy, Eq)
+priv struct Counted { node: nt.base.NodeId, pseudo: nt.style.Pseudo }
+
+@derive(Copy)
+priv struct CounterEntry { of: Counted, value: i32 }
+priv struct Counter { name: str, open: Vec<CounterEntry> }
+
+/// `counter-reset`, `counter-increment` and `counter-set` of one element for one counter.
+priv struct Directives { name: str, reset: Option<i64>, increment: Option<i64>, set: Option<i64> }
+
+pub struct Lists {
+    priv scopes: Vec<ListScope>
+    /// Some `content` reads counters. Without that nothing but list items is counted.
+    priv counts: bool
+    priv counters: Vec<Counter>
+    priv quotes: i32
+}
+
+priv const LIST_ITEM: str = "list-item"
+
+pub fn Lists.new(styles: nt.style.Styles) -> Lists {
+    let counts = false
+    for i in 0..styles.rare_count() {
+        if styles.rare_row(i).get(nt.css.prop.CONTENT) is .Some(v) { counts = counts || reads_counters(v) }
+    }
+    Lists { scopes: [], counts, counters: [], quotes: 0 }
+}
+
+priv fn reads_counters(v: nt.css.Value) -> bool {
+    match v {
+        .Func { name, .. } => name.raw == nt.css.kw.COUNTER || name.raw == nt.css.kw.COUNTERS
+        .List { items, .. } => {
+            for i in items { if i is .Func { name, .. } && (name.raw == nt.css.kw.COUNTER || name.raw == nt.css.kw.COUNTERS) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+@inline priv fn saturate(v: i64) -> i32 { std.num.clamp(v, -2147483648, 2147483647).to_i32() }
+
+// List items
+
+priv fn is_list(n: nt.dom.Node) -> bool {
+    n.ns == .Html && (n.name == nt.base.names.UL || n.name == nt.base.names.OL || n.name == nt.base.names.MENU)
+}
+priv fn is_reversed(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
+    doc.node(node).name == nt.base.names.OL && doc.attr(node, nt.base.names.REVERSED) is .Some(_)
+}
+priv fn integer_of(doc: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom) -> Option<i64> {
+    match doc.attr(node, name) { .Some(v) => nt.style.parse_integer(v), .None => .None }
+}
+/// `value` of a `<li>`.
+priv fn explicit_value(doc: nt.dom.Doc, node: nt.base.NodeId) -> Option<i64> {
+    let n = doc.node(node)
+    if n.ns == .Html && n.name == nt.base.names.LI { integer_of(doc, node, nt.base.names.VALUE) } else { .None }
+}
+
+/// The number that an `ol` starts from. InitialCounter in Blink.
+priv fn initial_counter(doc: nt.dom.Doc, styles: nt.style.Styles, list: nt.base.NodeId) -> i64 {
+    if integer_of(doc, list, nt.base.names.START) is .Some(v) { return v }
+    if !is_reversed(doc, list) { return 1 }
+    // A reversed list counts down from the number of its items. Lists in it count for themselves.
+    let count: i64 = 0
+    let at = doc.node(list).first
+    while !at.is_none() {
+        let n = doc.node(at)
+        let below = nt.base.NodeId.none()
+        if doc.kind(at) == .Element {
+            let display = styles.box_of(styles.of(at)).display
+            if display != .None && (display == .Contents || !is_list(n)) {
+                if display == .ListItem { count += 1 }
+                below = n.first
+            }
+        }
+        if !below.is_none() {
+            at = below
+            continue
+        }
+        while at != list && doc.node(at).next.is_none() { at = doc.node(at).parent }
+        if at == list { break }
+        at = doc.node(at).next
+    }
+    count
+}
+
+/// The number of a list item. Call this for each in document order, before what is in it.
+pub fn Lists.number(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, style: nt.base.StyleId) -> i32 {
+    let parent = doc.node(node).parent
+    if l.scopes.is_empty() || !l.scopes[l.scopes.len() - 1].is_list && l.scopes[l.scopes.len() - 1].node != parent {
+        l.scopes.push(list_scope(doc, styles, parent, false))
+    }
+    let at = l.scopes.len() - 1
+    let step = l.scopes[at].step
+    let value: Option<i64> = .None
+    if directives_of(styles, style, LIST_ITEM) is .Some(d) {
+        if d.set is .Some(v) { value = .Some(v) }
+        else if d.increment is .Some(v) { step = (d.reset ?? 0) + v }
+    }
+    if value is .None { value = explicit_value(doc, node) }
+    let number = saturate(value ?? l.scopes[at].before + step)
+    l.scopes[at].before = number.to_i64()
+    number
+}
+
+/// Enters an element that has a box. A list without one doesn't own the items in it.
+pub fn Lists.enter(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, style: nt.base.StyleId) {
+    if is_list(doc.node(node)) { l.scopes.push(list_scope(doc, styles, node, true)) }
+    if l.counts { l.enter_counters(doc, styles, Counted { node, pseudo: .None }, style) }
+}
+
+priv fn list_scope(doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, owns: bool) -> ListScope {
+    let step: i64 = if is_reversed(doc, node) { -1 } else { 1 }
+    let is_ordered = is_list(doc.node(node)) && doc.node(node).name == nt.base.names.OL
+    ListScope { node, is_list: owns, before: if is_ordered { initial_counter(doc, styles, node) - step } else { 0 }, step }
+}
+
+/// Leaves an element after all its children, whether it has a box or not.
+pub fn Lists.leave(mut l: Lists, node: nt.base.NodeId) {
+    while !l.scopes.is_empty() && l.scopes[l.scopes.len() - 1].node == node { l.scopes.truncate(l.scopes.len() - 1) }
+}
+
+// Counters
+
+priv fn name_of(v: nt.css.Value) -> Option<str> {
+    match v {
+        .Ident(t) => .Some(t.clone())
+        .Kw(k) => .Some(k.name())
+        _ => .None
+    }
+}
+
+/// Adds the entries of one property to `out`.
+priv fn read_directives(v: Option<view nt.css.Value>, mut out: Vec<Directives>, property: u16) {
+    let .Some(.List { items, .. }) = v else { return }
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let name = name_of(items[i])
+        let value: i64 = if items[i + 1] is .Num { value, .. } { std.num.clamp(value, -2147483648.0, 2147483647.0).to_i64() } else { 0 }
+        i += 2
+        let .Some(n) = name else { continue }
+        let at: u64 = 0
+        while at < out.len() && out[at].name != n { at += 1 }
+        if at == out.len() { out.push(Directives { name: move n, reset: .None, increment: .None, set: .None }) }
+        if property == nt.css.prop.COUNTER_RESET { out[at].reset = .Some(value) }
+        else if property == nt.css.prop.COUNTER_SET { out[at].set = .Some(value) }
+        else { out[at].increment = .Some((out[at].increment ?? 0) + value) }
+    }
+}
+
+priv fn all_directives(styles: nt.style.Styles, style: nt.base.StyleId) -> Vec<Directives> {
+    let out: Vec<Directives> = []
+    let rare = styles.rare_of(style)
+    for p in [nt.css.prop.COUNTER_RESET, nt.css.prop.COUNTER_INCREMENT, nt.css.prop.COUNTER_SET] {
+        read_directives(rare.get(p), mut out, p)
+    }
+    out
+}
+
+priv fn directives_of(styles: nt.style.Styles, style: nt.base.StyleId, name: view str) -> Option<Directives> {
+    if styles.style(style).rare == 0 { return .None }
+    for d in move all_directives(styles, style) { if d.name == name { return .Some(move d) } }
+    .None
+}
+
+/// The element around `c` in the box tree, which `display: contents` is not part of.
+priv fn parent_of(doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted) -> nt.base.NodeId {
+    if c.pseudo != .None { return c.node }
+    let at = doc.node(c.node).parent
+    while !at.is_none() && doc.kind(at) == .Element && styles.box_of(styles.of(at)).display == .Contents { at = doc.node(at).parent }
+    at
+}
+
+priv fn is_above(doc: nt.dom.Doc, ancestor: nt.base.NodeId, c: Counted) -> bool {
+    let at = if c.pseudo != .None { c.node } else { doc.node(c.node).parent }
+    while !at.is_none() {
+        if at == ancestor { return true }
+        at = doc.node(at).parent
+    }
+    false
+}
+
+/// Row of a counter, without the entries that `c` is out of the reach of.
+priv fn Lists.counter(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, name: view str) -> u64 {
+    let at: u64 = 0
+    while at < l.counters.len() && l.counters[at].name != name { at += 1 }
+    if at == l.counters.len() { l.counters.push(Counter { name: name.to_owned(), open: [] }) }
+    while !l.counters[at].open.is_empty() {
+        let parent = parent_of(doc, styles, l.counters[at].open[l.counters[at].open.len() - 1].of)
+        if parent.is_none() || is_above(doc, parent, c) { break }
+        l.counters[at].open.truncate(l.counters[at].open.len() - 1)
+    }
+    at
+}
+
+priv fn Lists.create(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64, value: i32) {
+    let count = l.counters[at].open.len()
+    if count > 0 && parent_of(doc, styles, l.counters[at].open[count - 1].of) == parent_of(doc, styles, c) { l.counters[at].open.truncate(count - 1) }
+    l.counters[at].open.push(CounterEntry { of: c, value })
+}
+
+/// Sets or raises the innermost counter, or makes one.
+priv fn Lists.update(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64, value: i32, sets: bool) {
+    let count = l.counters[at].open.len()
+    if count == 0 {
+        l.create(doc, styles, c, at, value)
+        return
+    }
+    let now = l.counters[at].open[count - 1].value
+    let sum = now.to_i64() + value.to_i64()
+    // A sum that does not fit leaves the counter as it is.
+    l.counters[at].open[count - 1].value = if sets { value } else if saturate(sum).to_i64() == sum { sum.to_i32() } else { now }
+}
+
+/// Whether the list around the element, which may be a list itself, counts down.
+priv fn Lists.is_reversed_around(l: Lists, node: nt.base.NodeId) -> bool {
+    let at = l.scopes.len()
+    while at > 0 && l.scopes[at - 1].node == node { at -= 1 }
+    at > 0 && l.scopes[at - 1].step < 0
+}
+
+priv fn Lists.enter_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, style: nt.base.StyleId) {
+    let counts_item = false
+    for d in all_directives(styles, style) {
+        counts_item = counts_item || d.name == LIST_ITEM
+        let at = l.counter(doc, styles, c, d.name)
+        let value = saturate(d.set ?? (d.reset ?? 0) + (d.increment ?? 0))
+        if d.reset is .Some(_) { l.create(doc, styles, c, at, value) } else { l.update(doc, styles, c, at, value, d.set is .Some(_)) }
+    }
+    if counts_item || c.pseudo != .None { return }
+    // Lists and their items count `list-item` by themselves. MaybeCreateListItemCounter.
+    let n = doc.node(c.node)
+    if n.ns != .Html { return }
+    let is_list = n.name == nt.base.names.OL || n.name == nt.base.names.UL || n.name == nt.base.names.MENU || n.name == nt.base.names.DIR
+    if !is_list && n.name != nt.base.names.LI { return }
+    if styles.box_of(style).display == .ListItem {
+        let at = l.counter(doc, styles, c, LIST_ITEM)
+        // Blink counts before `value` reaches the item's ordinal, so `value` changes the marker alone.
+        l.update(doc, styles, c, at, if l.is_reversed_around(c.node) { -1 } else { 1 }, false)
+    } else if n.name == nt.base.names.OL {
+        // Blink counts here before the items of a reversed list have boxes, and so finds none.
+        let before = if is_reversed(doc, c.node) { (integer_of(doc, c.node, nt.base.names.START) ?? 0) + 1 } else { initial_counter(doc, styles, c.node) - 1 }
+        let at = l.counter(doc, styles, c, LIST_ITEM)
+        l.create(doc, styles, c, at, saturate(before))
+    } else if is_list {
+        let at = l.counter(doc, styles, c, LIST_ITEM)
+        l.create(doc, styles, c, at, 0)
+    }
+}
+
+/// Ends the counters that following siblings would not inherit. Ports LeaveObject and
+/// RemoveCounterIfAncestorExists.
+priv fn Lists.leave_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted) {
+    for k in 0..l.counters.len() {
+        let count = l.counters[k].open.len()
+        if count < 2 || l.counters[k].open[count - 1].of != c { continue }
+        let before = l.counters[k].open[count - 2].of
+        let parent = parent_of(doc, styles, before)
+        if before.pseudo == .None && is_above(doc, before.node, c)
+            || !parent.is_none() && is_above(doc, parent, c) && parent != parent_of(doc, styles, c) {
+            l.counters[k].open.truncate(count - 1)
+        }
+    }
+}
+
+/// Leaves an element that has a box.
+pub fn Lists.leave_box(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId) {
+    if l.counts { l.leave_counters(doc, styles, Counted { node, pseudo: .None }) }
+}
+
+// Generated content
+
+/// The text of `content` where it depends on what came before in the document. `None` when it does
+/// not. Counts the counters and quotes of the generated box itself, so call it once for each.
+pub fn Lists.content(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId) -> Option<str> {
+    let c = Counted { node, pseudo: which }
+    if l.counts { l.enter_counters(doc, styles, c, style) }
+    let out: Option<str> = .None
+    if styles.rare_of(style).get(nt.css.prop.CONTENT) is .Some(v) {
+        if depends_on_order(v) {
+            let text = ""
+            l.push_content(doc, styles, c, style, v, mut text)
+            out = .Some(move text)
+        }
+    }
+    if l.counts { l.leave_counters(doc, styles, c) }
+    out
+}
+
+priv fn is_quote(k: nt.css.Kw) -> bool {
+    k.raw is nt.css.kw.OPEN_QUOTE | nt.css.kw.CLOSE_QUOTE | nt.css.kw.NO_OPEN_QUOTE | nt.css.kw.NO_CLOSE_QUOTE
+}
+
+priv fn depends_on_order(v: nt.css.Value) -> bool {
+    match v {
+        .Kw(k) => is_quote(k)
+        .List { items, .. } => {
+            for i in items { if i is .Kw(k) && is_quote(k) { return true } }
+            reads_counters(v)
+        }
+        _ => reads_counters(v)
+    }
+}
+
+priv fn Lists.push_content(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, style: nt.base.StyleId, v: nt.css.Value, mut out: str) {
+    match v {
+        .Str(text) => { out.push(text) }
+        .List { items, .. } => {
+            for i in items {
+                // What follows a slash is for screen readers.
+                if i is .Slash { return }
+                if !(i is .List { .. }) { l.push_content(doc, styles, c, style, i, mut out) }
+            }
+        }
+        .Kw(k) => {
+            if k.raw == nt.css.kw.OPEN_QUOTE { push_quote(mut out, styles, style, l.quotes, true) }
+            if k.raw == nt.css.kw.OPEN_QUOTE || k.raw == nt.css.kw.NO_OPEN_QUOTE { l.quotes = std.num.min(l.quotes + 1, 1 << 30) }
+            if k.raw == nt.css.kw.CLOSE_QUOTE && l.quotes > 0 { push_quote(mut out, styles, style, l.quotes - 1, false) }
+            if (k.raw == nt.css.kw.CLOSE_QUOTE || k.raw == nt.css.kw.NO_CLOSE_QUOTE) && l.quotes > 0 { l.quotes -= 1 }
+        }
+        .Func { name, args } if name.raw == nt.css.kw.COUNTER || name.raw == nt.css.kw.COUNTERS => {
+            l.push_counters(doc, styles, c, name.raw == nt.css.kw.COUNTERS, args, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// `counter(name, style)` or `counters(name, separator, style)`. Ports GenerateCounterText.
+priv fn Lists.push_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, all: bool, args: [nt.css.Value], mut out: str) {
+    let words: Vec<str> = []
+    let separator = ""
+    for a in args {
+        if a is .Str(t) { separator = t.clone() }
+        if name_of(a) is .Some(n) { words.push(move n) }
+    }
+    if words.is_empty() { return }
+    let style = if words.len() > 1 { words[1].clone() } else { "decimal" }
+    let at = l.counter(doc, styles, c, words[0])
+    let open = l.counters[at].open.view_of()
+    let from = if all || open.is_empty() { 0 } else { open.len() - 1 }
+    if open.is_empty() && style != "none" { push_counter(mut out, style, 0) }
+    for i in from..open.len() {
+        if i > from { out.push(separator) }
+        if style != "none" { push_counter(mut out, style, open[i].value) }
+    }
+}
+
+priv fn push_quote(mut out: str, styles: nt.style.Styles, style: nt.base.StyleId, depth: i32, opens: bool) {
+    let side: u64 = if opens { 0 } else { 1 }
+    let level = depth.to_u64()
+    match styles.rare_inherited_of(style).get(nt.css.prop.QUOTES) {
+        .Some(.List { items, .. }) if items.len() >= 2 => {
+            // The last pair stands for all deeper levels.
+            let at = std.num.min(level, items.len() / 2 - 1) * 2 + side
+            if items[at] is .Str(t) { out.push(t) }
+        }
+        .Some(.Kw(k)) if k.raw == nt.css.kw.NONE => {}
+        _ => {
+            let marks = if level == 0 { ["\u{201c}", "\u{201d}"] } else { ["\u{2018}", "\u{2019}"] }
+            out.push(marks[side])
+        }
+    }
+}
