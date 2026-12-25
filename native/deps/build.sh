@@ -138,8 +138,8 @@ skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
 build_skia() {
   local tmp=$1 sk
   sk=$(unpacked_skia)
-  compile "$tmp" "$native/skia/nt_sk.cc" -isystem "$sk/include"
-  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp/nt_sk.o" "$(skia_libs "$sk")/libskia.a"
+  for src in "$native"/skia/*.cc; do compile "$tmp" "$src" -isystem "$sk/include"; done
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$(skia_libs "$sk")/libskia.a"
 }
 build_text() {
   local tmp=$1 sk hb icu
