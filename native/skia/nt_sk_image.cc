@@ -27,7 +27,6 @@
 #include "include/codec/SkPixmapUtils.h"
 #include "include/codec/SkPngDecoder.h"
 #include "include/codec/SkWebpDecoder.h"
-#include "include/core/SkSurface.h"
 #include "include/core/SkBitmap.h"
 #include "include/core/SkData.h"
 #include "include/core/SkImage.h"
@@ -325,15 +324,7 @@ thread_local SkIPoint drawing_corner;
 sk_sp<SkImage> picture_of(uint32_t id) {
   SkISize size;
   SkEncodedOrigin turn;
-  if (!find(id, &size, &turn)) return nullptr;
-  sk_sp<SkImage> image = pixels_of({id, SkIRect::MakeSize(size), 0});
-  if (!image || turn == kTopLeft_SkEncodedOrigin) return image;
-  SkISize shown = SkEncodedOriginSwapsWidthHeight(turn) ? SkISize{size.height(), size.width()} : size;
-  sk_sp<SkSurface> upright = SkSurfaces::Raster(image->imageInfo().makeDimensions(shown));
-  if (!upright) return nullptr;
-  upright->getCanvas()->concat(SkEncodedOriginToMatrix(turn, shown.width(), shown.height()));
-  upright->getCanvas()->drawImage(image, 0, 0);
-  return upright->makeImageSnapshot();
+  return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0}) : nullptr;
 }
 
 // As cc's DrawImageRectOp::RasterWithFlags.
