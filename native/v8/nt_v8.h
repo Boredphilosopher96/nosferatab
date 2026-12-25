@@ -1,0 +1,165 @@
+/* C ABI over V8, shaped after the Js service of nt.script, which native/v8 answers with it.
+ *
+ * Values are numbers, not pointers. Each names a slot of the runtime together with the slot's use
+ * count, so a stale one is recognized and acts as `undefined` instead of touching freed memory. A
+ * value that a function returns is a root until nt_v8_drop. A value that arrives in an argument
+ * is free of charge and lives until that host call returns; nt_v8_keep extends it. 0 is no value.
+ *
+ * Worlds are numbered from 0 and never reused. A runtime belongs to one thread at a time, and only
+ * nt_v8_terminate may be called from another one.
+ *
+ * Functions marked (js) can run scripts, and so can re-enter the host. When they fail they return
+ * 0 or -1, and nt_v8_error describes the failure.
+ *
+ * Text is UTF-8 with a length. Text that a function lends out stays valid until the next call. */
+#ifndef NT_V8_H
+#define NT_V8_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define NT_API __attribute__((visibility("default")))
+
+typedef struct nt_v8_rt nt_v8_rt;
+typedef uint64_t nt_v8_val;
+typedef struct { const char *data; size_t len; } nt_v8_text;
+
+/* The order of nt.script.ArgKind. */
+enum nt_v8_kind { NT_V8_UNDEFINED, NT_V8_NULL, NT_V8_BOOL, NT_V8_NUMBER, NT_V8_TEXT, NT_V8_NODE, NT_V8_OBJECT, NT_V8_FUNCTION };
+/* The order of nt.script.MemberKind. */
+enum nt_v8_member_kind {
+  NT_V8_METHOD, NT_V8_GETTER, NT_V8_SETTER, NT_V8_STATIC, NT_V8_CONSTANT, NT_V8_CONSTRUCTOR,
+  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS
+};
+
+/* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
+ * has its id in `at` and its generation in `len`; OBJECT has its id in `at` and its interface plus
+ * 1 in `len`, or zeros for an object that scripts made. */
+typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; } nt_v8_arg;
+typedef struct { uint32_t id, generation; } nt_v8_node;
+typedef struct { uint32_t iface, id; } nt_v8_object;
+
+/* One call from a script. `self` is `this`. */
+typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t world, op; nt_v8_arg self; } nt_v8_call;
+/* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
+ * undefined, or for a property handler that there is no such property. */
+typedef void (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
+
+typedef struct { uint64_t used, committed, external; } nt_v8_heap;
+/* `value` is what was thrown; the reader drops it. */
+typedef struct {
+  nt_v8_val value;
+  nt_v8_text message, url, stack;
+  uint32_t line, column; /* from 1, or 0 when unknown */
+} nt_v8_failure;
+/* `kind` is the order of nt.script.UncaughtKind. */
+typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
+
+/* Starts V8 once per process, for flags or a number of workers other than the default (one per
+ * core). The first runtime starts it otherwise. */
+NT_API void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers);
+
+/* A process can have many runtimes, each on a thread of its own. `user` comes back in every call. `heap_limit` 0 leaves V8's own. */
+NT_API nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit);
+NT_API void nt_v8_rt_free(nt_v8_rt *);
+NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
+/* Runs up to `max` of V8's own foreground tasks and returns how many ran. */
+NT_API int32_t nt_v8_pump(nt_v8_rt *, int32_t max);
+/* Stops the running script from any thread. It fails with "execution was terminated". */
+NT_API void nt_v8_terminate(nt_v8_rt *);
+NT_API void nt_v8_collect(nt_v8_rt *);
+NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
+NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
+/* Copies lent text to `out` and returns the bytes written. */
+NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
+
+/* The table of interfaces, complete before the first world opens. A parent comes before its
+ * children, or is -1. The interface called Window is the class of the global objects. `args` is
+ * described at nt.script.Member; a bad letter returns -1. */
+NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
+NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
+
+NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const uint8_t *name, size_t len);
+/* Values of a closed world stay valid until they are dropped, but its functions no longer reach
+ * the host. */
+NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
+
+NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
+/* A value that is no longer alive is not called, and the result is `undefined`. */
+NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */
+NT_API void nt_v8_checkpoint(nt_v8_rt *); /* (js) */
+NT_API void nt_v8_enqueue(nt_v8_rt *, uint32_t world, nt_v8_val function);
+/* Takes the oldest report. Returns 0 when there is none. */
+NT_API int32_t nt_v8_take_uncaught(nt_v8_rt *, nt_v8_uncaught *out);
+NT_API nt_v8_val nt_v8_host_function(nt_v8_rt *, uint32_t world, uint32_t op, double data);
+NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *out); /* (js) */
+/* The caller drops `out->handle` when it is not 0. */
+NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *out, nt_v8_text *text); /* (js) */
+
+/* Modules. Link every module of a graph before evaluating its root. */
+NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
+NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);
+NT_API void nt_v8_module_request(nt_v8_rt *, nt_v8_val module, uint32_t index, nt_v8_text *out);
+NT_API int32_t nt_v8_module_link(nt_v8_rt *, nt_v8_val module, const nt_v8_val *resolved, size_t len);
+NT_API nt_v8_val nt_v8_module_evaluate(nt_v8_rt *, uint32_t world, nt_v8_val root); /* (js) */
+
+/* Text longer than V8 allows (about 512 MB) becomes `undefined`. */
+NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
+NT_API nt_v8_val nt_v8_from_number(nt_v8_rt *, double);
+NT_API nt_v8_val nt_v8_from_bool(nt_v8_rt *, int32_t);
+NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
+NT_API nt_v8_val nt_v8_null(nt_v8_rt *);
+NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items, size_t len);
+NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
+
+/* Wrappers. A world has one per node or object for as long as scripts can reach it. All wrappers
+ * of a tree keep each other alive. Inside a constructor of the same interface, the first of these
+ * calls gives the object under construction its identity, so subclasses work. */
+NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root);
+NT_API nt_v8_val nt_v8_wrap_object(nt_v8_rt *, uint32_t world, nt_v8_object object);
+NT_API void nt_v8_regroup(nt_v8_rt *, const nt_v8_node *nodes, size_t len, nt_v8_node root);
+/* Each moves up to `cap` entries out and returns their number. Repeat until it is 0. */
+NT_API size_t nt_v8_take_dead_trees(nt_v8_rt *, nt_v8_node *out, size_t cap);
+NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, nt_v8_object *out, size_t cap);
+
+NT_API nt_v8_val nt_v8_keep(nt_v8_rt *, nt_v8_val);
+NT_API nt_v8_val nt_v8_keep_on(nt_v8_rt *, nt_v8_val owner, nt_v8_val);
+NT_API int32_t nt_v8_is_alive(nt_v8_rt *, nt_v8_val);
+NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
+/* Values that are roots right now, for leak checks. */
+NT_API uint64_t nt_v8_roots(nt_v8_rt *);
+
+/* Answers to the innermost host call. They do nothing outside of one. */
+NT_API void nt_v8_ret_undefined(nt_v8_rt *);
+NT_API void nt_v8_ret_null(nt_v8_rt *);
+NT_API void nt_v8_ret_bool(nt_v8_rt *, int32_t);
+NT_API void nt_v8_ret_number(nt_v8_rt *, double);
+NT_API void nt_v8_ret_text(nt_v8_rt *, const uint8_t *text, size_t len);
+NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
+/* The same as returning nt_v8_wrap_*, without making a value. */
+NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root);
+NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
+NT_API void nt_v8_ret_missing(nt_v8_rt *);
+/* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
+NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
+NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
+/* Throws a value as it is, such as one that nt_v8_invoke failed with. */
+NT_API void nt_v8_throw_value(nt_v8_rt *, nt_v8_val);
+
+/* The inspector: Runtime, Debugger, Profiler, HeapProfiler and Console of the Chrome DevTools
+ * Protocol. A session opens with its first message. While a breakpoint holds the script, `pause`
+ * is called over and over, and should wait for the next message and send it. Without a `pause`
+ * function, breakpoints do not stop. */
+typedef void (*nt_v8_pause)(uint64_t user);
+NT_API void nt_v8_on_pause(nt_v8_rt *, nt_v8_pause pause);
+NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t session, const uint8_t *json, size_t len); /* (js) */
+NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
+/* Takes the session's oldest reply or event. Returns 0 when there is none. */
+NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
