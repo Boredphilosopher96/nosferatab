@@ -30,9 +30,12 @@ GROUPS = {
             "align-content justify-content justify-items justify-self row-gap column-gap -webkit-box-align "
             "-webkit-box-pack -webkit-box-orient -webkit-box-direction -webkit-box-flex "
             "-webkit-box-ordinal-group -webkit-line-clamp",
-    "Font": "font-family font-size font-weight font-stretch font-style font-feature-settings",
+    "Font": "-webkit-locale font-family font-size font-weight font-stretch font-style font-feature-settings "
+            "font-kerning font-variant-caps font-variant-ligatures font-variant-numeric font-variant-east-asian "
+            "font-variant-position font-synthesis-small-caps font-synthesis-weight font-synthesis-style "
+            "font-variation-settings font-optical-sizing",
     "Text": "color line-height text-align white-space-collapse text-wrap-mode letter-spacing word-spacing "
-            "text-indent direction visibility text-transform word-break overflow-wrap tab-size text-align-last "
+            "text-indent direction visibility text-transform word-break overflow-wrap line-break hyphens tab-size text-align-last "
             "text-underline-offset",
     "Paint": "background-color opacity z-index text-decoration-line text-decoration-style text-decoration-color "
              "text-decoration-thickness outline-width outline-style outline-color outline-offset",

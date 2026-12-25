@@ -1,0 +1,109 @@
+/// Records of pages that another browser shows, so that a comparison with it names elements and styles.
+namespace nt.inspect
+
+/// Stands for a value that the other browser doesn't tell. It never counts as a difference.
+const UNKNOWN: str = "?"
+
+/// Properties whose used value a script can't tell from the computed one, or that browsers word from
+/// the box: comparing them would only repeat a difference in size.
+const NOT_COMPARED: [str; 7] = ["grid-template-columns", "grid-template-rows", "transform", "transform-origin", "perspective-origin", "content", "cursor"]
+
+/// `getComputedStyle` gives these in px as laid out, while `computedStyleMap` keeps `auto` and `50%`.
+const USED: str = "width height top right bottom left margin-top margin-right margin-bottom margin-left padding-top padding-right padding-bottom padding-left min-width min-height"
+
+/// Runs in the other browser and returns JSON for [[Record.from_script]]. It takes transforms off to
+/// measure, as boxes are recorded without them, so take a picture first.
+pub fn record_script() -> str {
+    let names: Vec<str> = []
+    for n in std.text.split_whitespace(SNAPSHOT_PROPERTIES) {
+        let left_out = false
+        for x in NOT_COMPARED { if n == x { left_out = true } }
+        if !left_out { names.push(n.clone()) }
+    }
+    let out = "((names, used, limit) => {"
+    out.push(r#"
+  const skip = new Set(['HEAD', 'SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT']);
+  const items = [], styles = [], values = [], styleRows = new Map(), valueRows = new Map(), rows = new Map();
+  const row = (map, list, key, value) => {
+    let at = map.get(key);
+    if (at === undefined) { at = list.length; map.set(key, at); list.push(value); }
+    return at;
+  };
+  const styleOf = (el, pseudo) => {
+    const cs = getComputedStyle(el, pseudo), typed = pseudo ? null : el.computedStyleMap();
+    const out = names.map((n) => {
+      let v = used.has(n) ? (typed ? typed.get(n)?.toString() : '?') : cs.getPropertyValue(n);
+      if (v?.includes('url(')) v = '?'; // Told relative by one and absolute by the other.
+      return row(valueRows, values, v ?? '?', v ?? '?');
+    });
+    return row(styleRows, styles, out.join(), out);
+  };
+  const turned = [];
+  const add = (item) => { items.push(item); return items.length - 1; };
+  const root = document.documentElement;
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, (n) => skip.has(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+  for (let el = root; el && items.length < limit; el = walk.nextNode()) {
+    const up = rows.get(el.parentNode) ?? 0;
+    let text = '';
+    for (const n of el.childNodes) if (n.nodeType === Node.TEXT_NODE) text += n.data + ' ';
+    const at = add({ parent: up, name: el.localName, id: el.id, class: el.getAttribute('class') ?? '', text, source: el.getAttribute('src') ?? '',
+      place: [], style: styleOf(el, null) });
+    rows.set(el, at);
+    const own = getComputedStyle(el);
+    if (['transform', 'translate', 'rotate', 'scale'].some((n) => own[n] !== 'none')) turned.push(el);
+    for (const pseudo of ['::before', '::after']) {
+      const cs = getComputedStyle(el, pseudo);
+      if (['none', 'normal', ''].includes(cs.content) || cs.display === 'none') continue;
+      add({ parent: at, name: pseudo, id: '', class: '', text: '', source: '', place: [], style: styleOf(el, pseudo) });
+    }
+  }
+  for (const el of turned) {
+    // will-change keeps it the containing block that a transform makes it.
+    const without = { transition: 'none', transform: 'none', translate: 'none', rotate: 'none', scale: 'none', 'will-change': 'transform' };
+    for (const n in without) el.style.setProperty(n, without[n], 'important');
+  }
+  // Boxes are recorded as if nothing was scrolled.
+  const scrolled = new Map([[document, [scrollX, scrollY]]]);
+  for (const [el, at] of rows) {
+    const [x, y] = scrolled.get(el.parentNode) ?? [scrollX, scrollY], b = el.getBoundingClientRect();
+    scrolled.set(el, el === document.scrollingElement ? [x, y] : [x + el.scrollLeft, y + el.scrollTop]);
+    if (el.getClientRects().length) items[at].place = [b.left + x, b.top + y, b.width, b.height];
+  }
+  return JSON.stringify({ properties: names, items, styles, values });
+})"#)
+    out.push("(${std.json.encode(names)}, new Set(${std.json.encode(std.text.split_whitespace(USED))}), $MAX_ITEMS)")
+    out
+}
+
+@derive(std.Json)
+priv struct Told { properties: Vec<str>, items: Vec<ToldItem>, styles: Vec<Vec<u32>>, values: Vec<str> }
+
+/// `place` is `x`, `y`, `w` and `h` in CSS px, or empty without a box.
+@derive(std.Json)
+priv struct ToldItem { parent: u32, name: str, id: str, class: str, text: str, source: str, place: Vec<f64>, style: u32 }
+
+/// `None` for anything that [[record_script]] doesn't return.
+pub fn Record.from_script(json: str) -> Option<Record> {
+    let read: Result<Told, std.json.Bad> = try std.json.decode<Told>(json)
+    let .Ok(told) = move read else { return .None }
+    let items: Vec<Part> = []
+    for i in told.items {
+        if i.place.len() != 0 && i.place.len() != 4 { return .None }
+        let text = std.text.join(std.text.split_whitespace(i.text), " ")
+        items.push(Part {
+            parent: i.parent, node: 0, generation: 0, name: i.name.clone(), id: i.id.clone(), class: i.class.clone()
+            // What a generated box says can't be asked for.
+            text: first_units(text, MAX_TEXT), text_hash: if i.name.starts_with("::") { UNKNOWN_TEXT } else { std.hash.xxh64(text, 0) }, source: i.source.clone()
+            place: if i.place.is_empty() { .None } else { .Some(Place { x: to_raw(i.place[0]), y: to_raw(i.place[1]), w: to_raw(i.place[2]), h: to_raw(i.place[3]) }) }
+            style: i.style
+        })
+    }
+    let Told { properties, styles, values, .. } = move told
+    let r = Record { foreign: true, items: move items, properties: move properties, styles: move styles, values: move values }
+    if r.is_sound() { .Some(move r) } else { .None }
+}
+
+const UNKNOWN_TEXT: u64 = 0
+
+/// CSS px to 1/64 px, within what layout can hold.
+priv fn to_raw(v: f64) -> i32 { std.num.clamp((v * 64.0).round(), -1_000_000_000.0, 1_000_000_000.0).to_i32() }
