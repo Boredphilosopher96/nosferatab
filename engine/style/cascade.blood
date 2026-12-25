@@ -1,0 +1,190 @@
+/// Which declaration of each property wins on one element. The order is the one Blink packs into
+/// `cascade_priority.h`: origin and importance, style attribute, layer, then position.
+namespace nt.style
+
+/// What a declaration sets.
+@derive(Copy)
+pub enum Setting {
+    /// A row of `Block.values`.
+    Value(u32)
+    /// A custom property. `text` is a row of the page's table of texts.
+    Custom { name: nt.base.Atom, text: u32, substitutes: bool }
+    /// Text with `var()` in it, for `property`, which may be a shorthand of `Item.prop`.
+    Pending { property: nt.css.PropId, text: u32 }
+}
+
+@derive(Copy)
+pub struct Item { pub prop: nt.css.PropId, pub important: bool, pub decl: u32, pub set: Setting }
+
+/// Declarations ready to cascade: shorthands are expanded and values parsed, once for all elements.
+pub struct Block { pub items: Vec<Item>, pub values: Vec<nt.css.PropValue> }
+pub fn Block.new() -> Block { Block { items: [], values: [] } }
+
+/// Blink's CascadeOrigin. The gap at 0 stands for "nothing".
+pub const UA: u8 = 1
+pub const HINT: u8 = 3
+pub const AUTHOR: u8 = 4
+
+/// A run of items that apply together: one matched rule, a style attribute, or attribute hints.
+@derive(Copy)
+pub struct Source {
+    pub origin: u8
+    pub inline: bool
+    pub layer: u16
+    /// Row in the page's list of blocks.
+    pub block: u32
+    pub from: u32
+    pub to: u32
+    /// The rule, for an inspector.
+    pub entry: Option<Entry>
+}
+
+/// The un-flipped rank of a source. `revert` and `revert-layer` go to what is below one.
+@inline pub fn Source.rank(s: Source) -> u32 {
+    (s.origin.to_u32() << 17) | (if s.inline { 1u32 << 16 } else { 0 }) | s.layer.to_u32()
+}
+
+/// Bits from the top: 4 origin and importance, 1 style attribute, 16 layer, 43 position.
+@inline priv fn priority(s: Source, important: bool, position: u64) -> u64 {
+    let origin = s.origin.to_u64()
+    let layer = s.layer.to_u64()
+    if important {
+        origin = origin ^ 15
+        layer = layer ^ 0xffff
+    }
+    (origin << 60) | (if s.inline { 1u64 << 59 } else { 0 }) | (layer << 43) | position
+}
+
+/// The place of a declaration: `sources[source]` and the item in its block.
+@derive(Copy)
+pub struct Winner { pub priority: u64, pub source: u32, pub item: u32 }
+
+priv const NOTHING: Winner = Winner { priority: 0, source: 0, item: 0 }
+
+@derive(Copy)
+priv struct CustomWinner { name: nt.base.Atom, winner: Winner }
+
+/// The cascade of one element. One is reused for all, so it allocates only while it grows.
+pub struct Cascade {
+    /// Weakest first within an origin.
+    pub sources: Vec<Source>
+    /// By property number.
+    priv slots: Vec<Winner>
+    /// Properties with a winner.
+    pub set: Vec<nt.css.PropId>
+    priv custom: Vec<CustomWinner>
+}
+
+pub fn Cascade.new() -> Cascade {
+    Cascade { sources: [], slots: Vec.filled(nt.css.PROP_COUNT.to_u64(), NOTHING), set: [], custom: [] }
+}
+
+/// Starts over with no sources.
+pub fn Cascade.clear(mut c: Cascade) {
+    c.sources.clear()
+    c.forget()
+}
+
+priv fn Cascade.forget(mut c: Cascade) {
+    for p in c.set { c.slots[p.raw.to_u64()] = NOTHING }
+    c.set.clear()
+    c.custom.clear()
+}
+
+/// Finds the winners. Logical properties compete with the physical ones they stand for, so this
+/// needs the writing direction. When that turns out different, collect again.
+pub fn Cascade.collect(mut c: Cascade, blocks: [Block], mode: nt.css.WritingMode, rtl: bool) {
+    c.forget()
+    let position: u64 = 1
+    for si in 0..c.sources.len() {
+        let s = c.sources[si]
+        for i in s.from..s.to {
+            let item = blocks[s.block.to_u64()].items[i.to_u64()]
+            let w = Winner { priority: priority(s, item.important, position), source: si.to_u32(), item: i }
+            position += 1
+            if item.set is .Custom { name, .. } {
+                c.custom.push(CustomWinner { name, winner: w })
+                continue
+            }
+            let prop = item.prop.to_physical(mode, rtl)
+            let at = prop.raw.to_u64()
+            if c.slots[at].priority == 0 { c.set.push(prop) }
+            if w.priority > c.slots[at].priority { c.slots[at] = w }
+        }
+    }
+}
+
+/// The winner of a property, if anything sets it.
+@inline pub fn Cascade.winner(c: Cascade, prop: nt.css.PropId) -> Option<Winner> {
+    let w = c.slots[prop.raw.to_u64()]
+    if w.priority == 0 { .None } else { .Some(w) }
+}
+
+@inline pub fn Cascade.item(c: Cascade, blocks: [Block], w: Winner) -> Item {
+    blocks[c.sources[w.source.to_u64()].block.to_u64()].items[w.item.to_u64()]
+}
+
+/// The winner once everything of rank `limit` and above is gone, important or not.
+pub fn Cascade.below(
+    c: Cascade, blocks: [Block], prop: nt.css.PropId, limit: u32, mode: nt.css.WritingMode, rtl: bool
+) -> Option<Winner> {
+    c.search(blocks, limit, { item => !(item.set is .Custom { .. }) && item.prop.to_physical(mode, rtl) == prop })
+}
+
+priv fn Cascade.search(c: Cascade, blocks: [Block], limit: u32, wanted: Item -> bool) -> Option<Winner> {
+    let best = NOTHING
+    let position: u64 = 1
+    for si in 0..c.sources.len() {
+        let s = c.sources[si]
+        if s.rank() < limit {
+            for i in s.from..s.to {
+                let item = blocks[s.block.to_u64()].items[i.to_u64()]
+                let p = priority(s, item.important, position)
+                position += 1
+                if p > best.priority && wanted(item) { best = Winner { priority: p, source: si.to_u32(), item: i } }
+            }
+        }
+    }
+    if best.priority == 0 { .None } else { .Some(best) }
+}
+
+/// Where a `revert` or `revert-layer` in source `source` looks next: only below this rank.
+pub fn Cascade.revert_limit(c: Cascade, source: u32, layer_only: bool) -> u32 {
+    let s = c.sources[source.to_u64()]
+    if layer_only { return s.rank() }
+    // From the author's rules, hints included, back to the user agent's. From there, to nothing.
+    if s.origin > UA { (UA.to_u32() + 1) << 17 } else { 0 }
+}
+
+/// The winning declarations of custom properties, one per name.
+pub fn Cascade.custom_winners(mut c: Cascade, blocks: [Block], texts: Table<str>, mut out: Vec<VarDecl>) {
+    out.clear()
+    if c.custom.len() == 0 { return }
+    c.custom.sort_by({ (a: CustomWinner, b: CustomWinner) -> Ordering =>
+        if a.name != b.name { a.name.raw.cmp(b.name.raw) } else { a.winner.priority.cmp(b.winner.priority) }
+    })
+    for i in 0..c.custom.len() {
+        let name = c.custom[i].name
+        if i + 1 < c.custom.len() && c.custom[i + 1].name == name { continue }
+        let at: Option<Winner> = .Some(c.custom[i].winner)
+        while at is .Some(w) {
+            let item = c.item(blocks, w)
+            let .Custom { text, substitutes, .. } = item.set else { break }
+            let wide: Option<nt.css.Wide> = if substitutes { .None } else { wide_keyword(texts.row(text)) }
+            if wide is .Some(.Revert | .RevertLayer) {
+                let limit = c.revert_limit(w.source, wide == .Some(.RevertLayer))
+                at = c.search(blocks, limit, { other => is_custom(other, name) })
+            } else {
+                out.push(VarDecl { name, text, substitutes })
+                break
+            }
+        }
+    }
+}
+
+priv fn is_custom(item: Item, want: nt.base.Atom) -> bool {
+    match item.set {
+        .Custom { name, .. } => name == want
+        .Value(_) | .Pending { .. } => false
+    }
+}
