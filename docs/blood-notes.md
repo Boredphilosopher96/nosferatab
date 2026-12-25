@@ -33,6 +33,11 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **A closure that returns the result of another closure can't capture anything** (`view_escapes`).
   Claim the `std.hot` box directly, as `with_row` in `engine/script/lists.blood` does.
 - **Slices have no `contains`,** only `Vec` does.
+- **A cursor that holds a view is hard to rewind.** Copying it and assigning the copy back is refused
+  as `LenderKilled`. Save its plain fields instead, as `nt.css.Cursor.spot` and `go` do.
+- **A `mut` parameter can't be passed on inside a loop when the same function also takes a closure
+  of type `(mut T) -> R`:** the checker calls it a read parameter. An enum in place of the closure works.
+- **A failed `assert` cuts long text short.** Print it with `dbg` first and run with `--show-output`.
 - **`for` and `while` can't be a function's last value.** Use `loop { }` where every way out is a
   `return`.
 - **Patterns can't bind `mut`,** so an `Option<T>` field can't be changed in place through `is .Some(x)`.

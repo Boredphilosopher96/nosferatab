@@ -6240,6 +6240,7 @@ exports.media = [
 exports.trees = [
   "<!doctype html><html lang=en><body class=\"A b\"><div id=x class=\"card  big a\"><p>t</p><p class=a>u<!--c--></p><span></span><p class=\"a b\" title=\"Hello World-x\">v</p></div>\n<ul dir=rtl><li>1<li class=a>2<li>3<li class=\"a on\" data-k=\"x-y\">4<li>5<li class=a lang=fr-CA>6</ul><svg viewBox=\"0 0 1 1\"><foreignObject><a href=x>q</a></foreignObject><linearGradient id=G></linearGradient></svg>\n<section><h2></h2><p></p><p></p><h2></h2><div><p class=a><b><i class=deep></i></b></p></div></section><a href=\"https://e.com/a.png\" REL=\"NoFollow\">l</a><a>n</a><my-el></my-el></body></html>",
   "<form id=f><fieldset disabled><legend><input id=l></legend><input id=d><button>q</button></fieldset><input type=checkbox checked><input type=CHECKBOX><input type=radio name=r><input type=radio name=r checked><input type=radio name=s>\n<input required><input required value=x placeholder=p><input placeholder=p><input readonly><textarea></textarea><textarea readonly>x</textarea><select><option>a<option selected value=\"\">b</select><select><option disabled>a<option>b</select><select multiple><option>a<option selected>b<optgroup disabled><option>c</optgroup></select><select required><option value=\"\">x</select>\n<input type=number min=1 max=5 value=9><input type=number min=1 value=3><button type=button>x</button><button class=Go ID=Sub>x</button><progress></progress><progress value=1></progress></form><details open><summary>s</summary></details><div contenteditable><p>e</p></div><img alt=\"\"><div>  </div><div></div>",
+  "<!doctype html><body><div><a href=x>1</a><a>2</a><b></b></div><svg><a></a><a></a><g class=a></g></svg></body>",
 ];
 exports.matching = [
   "*",
@@ -6417,4 +6418,9 @@ exports.cascades = [
   "@scope(div){@scope(div){*{--w:1}}}",
   "@scope(ul){@scope(ul){*{--w:1}}}",
   "@scope(section){@scope(div){*{--w:1} :scope{--w:2}}}",
+  "@scope(section){@scope(div){@scope(p){b{--w:1}}}}",
+  "@scope(section) to (.a){@scope(div){*{--w:1}}}",
+  "@scope(div){p:has(~ :nth-child(2 of p)){--w:1} :scope:has(.a){--w:2}}",
+  "@scope(body){*{--w:1}} @scope(ul,div,section){:is(:scope > .a, :scope:has(p)){--w:2}}",
+  "div{& &,&+&{--w:1} &&{--w:2; && p{--w:3}}}",
 ];
