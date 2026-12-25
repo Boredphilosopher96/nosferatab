@@ -10,8 +10,9 @@
 #
 # macOS must pass too when the branch changes native/, .github/, workspace.blood or the Blood
 # installer. Instead of waiting for a GitHub runner, --mac-tested names the commit that passed on Sam's
-# Mac. It must be the branch's newest commit, and the merge message records it. A macOS job that failed
-# always stops the merge, also on an earlier commit when macOS has not passed since.
+# Mac. It may be an older commit of the branch as long as the branch's own change to those files is still
+# the same, so merging main into the branch doesn't lose the pass. The merge message records it. A macOS
+# job that failed always stops the merge, also on an earlier commit when macOS has not passed since.
 #
 # The branch gets no new commits, so running this again keeps its CI results and its place in the
 # queue for a macOS runner. Your checkout stays as it is, and several threads can run this at once.
@@ -38,7 +39,6 @@ branch=$(git symbolic-ref --short HEAD) || stop "check out the pull request's br
 head=$(git rev-parse HEAD)
 if [ -n "$mac" ]; then
   [[ "$mac" =~ ^[0-9a-f]{40}$ ]] || stop "--mac-tested needs the full commit id, all 40 characters"
-  [ "$mac" = "$head" ] || stop "the Mac tested $mac, but the branch is at $head"
 fi
 repo=$(git remote get-url origin | sed -E 's#(\.git)?/?$##; s#.*[:/]([^/]+/[^/]+)$#\1#')
 api="repos/$repo"
@@ -47,6 +47,19 @@ number=$(gh api "$api/pulls?state=open&head=${repo%%/*}:$branch" -q '.[0].number
 
 # Another checkout of the same clone may be fetching too, so try again.
 fetch_main() { git fetch -q origin main || { sleep 2; git fetch -q origin main; }; }
+mac_paths=(native .github workspace.blood tools/install-blood.sh)
+# own_change COMMIT: what the branch itself changes in those files up to a commit, without line numbers,
+# which move when main changes the same file.
+own_change() {
+  git diff --no-ext-diff --no-color --binary "origin/main...$1" -- "${mac_paths[@]}" | sed '/^index /d; s/^@@ .*/@@/'
+}
+fetch_main
+if [ -n "$mac" ] && [ "$mac" != "$head" ]; then
+  git merge-base --is-ancestor "$mac" "$head" 2> /dev/null || stop "the Mac tested $mac, which is not a commit of $branch"
+  ! git merge-base --is-ancestor "$mac" origin/main || stop "the Mac tested $mac, which is main, not $branch"
+  cmp -s <(own_change "$mac") <(own_change "$head") \
+    || stop "the Mac tested $mac, but since then $branch changed what it does in: ${mac_paths[*]}"
+fi
 # The packages that hold the files changed between two commits.
 packages() {
   local f d
@@ -119,7 +132,7 @@ macos() {
   for commit in $(git rev-list --first-parent -n 20 "$head" ^origin/main); do
     runs=$(checks "$commit" | grep -i macos || true)
     if grep -qE $'\t(failure|timed_out|startup_failure|action_required)$' <<< "$runs"; then echo failed; return; fi
-    if [ -n "$mac" ]; then break; fi
+    if [ "$commit" = "$mac" ]; then break; fi
     if grep -q $'^macos-arm64\tcompleted\tsuccess$' <<< "$runs"; then
       if [ "$commit" = "$head" ]; then echo passed; return; fi
       break
@@ -129,9 +142,8 @@ macos() {
 }
 
 git push -q origin "$head:refs/heads/$branch"
-fetch_main
 needs_mac=
-if git diff --name-only "origin/main...$head" | grep -qE '^(native|\.github)/|^workspace\.blood$|^tools/install-blood\.sh$'; then needs_mac=1; fi
+if ! git diff --quiet "origin/main...$head" -- "${mac_paths[@]}"; then needs_mac=1; fi
 
 say "testing $branch with the newest main"
 here=$PWD
@@ -159,7 +171,11 @@ done
 body=()
 if [ -n "$mac" ]; then
   if [ $method = squash ]; then text=$(git log --reverse --no-merges --format='* %B' "origin/main..$head"); else text=$(gh api "$api/pulls/$number" -q .title); fi
-  body=(-f "commit_message=$text"$'\n\n'"macOS: passed on Sam's Mac at $mac.")
+  note="macOS: passed on Sam's Mac at $mac."
+  if [ "$mac" != "$head" ]; then
+    note+=" The merged commit is $head, which was not tested there. The branch's own change to ${mac_paths[*]} is identical in both."
+  fi
+  body=(-f "commit_message=$text"$'\n\n'"$note")
 fi
 merged=
 for round in 1 2 3 4 5 6 7 8; do
