@@ -42,6 +42,8 @@ pub struct LinePiece {
     pub makes_line: bool
     /// Spaces at the end that take no room when the line is aligned.
     pub hangs: bool
+    /// Its width leaves out the spaces at its end.
+    pub bare: bool
     /// The text may break anywhere if it does not fit otherwise.
     pub anywhere: bool
     /// Stands in for text that did not fit and was not measured.
@@ -79,6 +81,9 @@ pub struct LineBreaker {
     pub trail: Trail
     /// Room beside floats, and its top.
     pub room: Opening
+    /// The room this line was given, after the floats before its content but before floats within it.
+    pub opening: Opening
+    pub opening_is_last: bool
     pub placed_floats: u8
     /// Floats of items before this one are placed already.
     pub leading: u32
@@ -106,6 +111,8 @@ pub fn LineBreaker.new(mode: BreakMode, container: BoxId, space: LineSpace, root
         mode, pieces: [], item: 0, byte: 0, position: zero, indent: zero, has_overflow: false, last_line: false
         forced_break: false, hyphen: NO_PIECE, trail: .Leading
         room: Opening { left: space.flow.x, top: space.flow.y, right: space.flow.x.add(space.width), bottom: FAR, is_closed: false }
+        opening: Opening { left: space.flow.x, top: space.flow.y, right: space.flow.x.add(space.width), bottom: FAR, is_closed: false }
+        opening_is_last: true
         placed_floats: 0, leading: 0, container, space, state: .Continue, available: zero, root, current: root, wraps: false
         rule: BreakRule { kind: .Normal, every_space: false }, anywhere: false, override_anywhere: false
         start_item: NO_ITEM, start_byte: 0, start_look: root, rtl, quirks
@@ -163,7 +170,7 @@ priv fn LineBreaker.add(mut b: LineBreaker, end: u32) -> u64 {
     let waits = b.pieces.len() > 0 && b.pieces[b.pieces.len() - 1].waits
     b.pieces.push(LinePiece {
         item: b.item, start: b.byte, end, width: zero, margin: ZERO_SIDES, border: ZERO_SIDES, padding: ZERO_SIDES
-        result: ResultId.none(), can_break_after: false, may_break_inside: false, makes_line: makes, hangs: false
+        result: ResultId.none(), can_break_after: false, may_break_inside: false, makes_line: makes, hangs: false, bare: false
         anywhere: b.anywhere, unmeasured: false, waits, placed: false, open_mark: 0, float_mark: 0
     })
     b.pieces.len() - 1
@@ -215,7 +222,7 @@ priv fn ends_with_soft_hyphen(text: view str, end: u32) -> bool {
 // Lines
 
 /// Prepares for the line that starts at `item` and `byte`, beside the floats in `room`.
-pub fn LineBreaker.begin(mut b: LineBreaker, looks: Looks, item: u32, byte: u32, room: Opening, indent: nt.base.Lu) {
+pub fn LineBreaker.begin(mut b: LineBreaker, looks: Looks, item: u32, byte: u32, room: Opening, is_last: bool, indent: nt.base.Lu) {
     b.pieces.clear()
     // A second attempt at the same line starts from the same style.
     if b.start_item == item && b.start_byte == byte { b.current = b.start_look } else { b.start_look = b.current }
@@ -224,6 +231,8 @@ pub fn LineBreaker.begin(mut b: LineBreaker, looks: Looks, item: u32, byte: u32,
     b.item = item
     b.byte = byte
     b.room = room
+    b.opening = room
+    b.opening_is_last = is_last
     b.available = room.width()
     b.indent = indent
     b.position = indent
@@ -237,7 +246,7 @@ pub fn LineBreaker.begin(mut b: LineBreaker, looks: Looks, item: u32, byte: u32,
 }
 
 /// Continues behind a block inside an inline element.
-pub fn LineBreaker.resume(mut b: LineBreaker, input: Input, looks: Looks, before: BoxId) { b.current = b.outer_look(input, looks, before) }
+pub fn LineBreaker.resume(mut b: LineBreaker, look: u32) { b.current = look }
 
 /// Undoes the floats placed on this line, but not those at its very start.
 pub fn LineBreaker.undo_floats(b: LineBreaker, mut w: Work) {
@@ -345,6 +354,56 @@ priv fn LineBreaker.measure(b: LineBreaker, s: Prepared, looks: Looks, item: Inl
     s.width(start, end)
 }
 
+/// For the smallest content width: takes in all the words up to the last, as wide as the widest of
+/// them, instead of a line for each. What follows in the paragraph then adds to that width, which
+/// pages can see. Answers whether it did. Ports HandleTextForFastMinContent.
+priv fn LineBreaker.widest_word(mut b: LineBreaker, s: Prepared, looks: Looks, at: u64, item: InlineItem) -> bool {
+    let look = looks.at(item.look)
+    // A negative indent or margin can hold more than one word.
+    if b.indent.raw < 0 || b.position.raw < b.indent.raw { return false }
+    let text: view str = s.p.text
+    let first_only = b.position != b.indent || b.indent.raw != 0
+    let from = b.pieces[at].start
+    let start = from
+    let stop = item.end
+    let solid = item.end
+    let breaks = false
+    let widest = nt.base.Lu.zero()
+    while start < item.end {
+        stop = s.next_break(start + 1, item.end, b.rule)
+        breaks = stop < item.end || b.can_break_after(s, item)
+        let forced = item.end.to_u64() < text.len() && text.byte(item.end.to_u64()) == '\n'
+        if !breaks && start != from && !forced {
+            // The last word goes with what follows it.
+            stop = start
+            breaks = true
+            break
+        }
+        solid = stop
+        if !look.breaks_spaces() {
+            while solid > start && is_breakable_space(text.byte(solid.to_u64() - 1)) { solid -= 1 }
+        }
+        if solid > start {
+            let width = s.width(start, solid)
+            if breaks && ends_with_soft_hyphen(text, solid) { width = width.add(look.hyphen_width) }
+            widest = widest.max(width)
+        }
+        start = stop
+        if first_only { break }
+    }
+    let end = if look.collapses() { solid } else { stop }
+    b.pieces[at].end = end
+    b.pieces[at].width = widest
+    b.pieces[at].bare = true
+    b.pieces[at].can_break_after = breaks
+    b.trail = if solid == stop { .None } else if look.collapses() { .Collapsed } else { .Preserved }
+    b.position = b.position.add(widest)
+    b.state = if breaks { .Trailing } else { .Overflow }
+    b.byte = stop
+    if stop >= item.end { b.item += 1 }
+    true
+}
+
 /// Ports HandleText.
 priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem) {
     let text: view str = s.p.text
@@ -381,6 +440,7 @@ priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, item: Inl
         b.next_item(item)
         return
     }
+    if b.mode == .Min && item.kind == .Text && b.widest_word(s, w.inlines.looks, at, item) { return }
     let remaining = b.remaining()
     let success = b.break_text(s, w.inlines.looks, at, item, remaining, remaining)
     let piece = b.pieces[at]
@@ -684,7 +744,8 @@ priv fn LineBreaker.close(mut b: LineBreaker, s: Prepared, looks: Looks, input: 
         // Before a space there is no opportunity, but the space collapses or hangs, so the line may end.
         b.pieces[at].can_break_after = end < text.len() && is_breakable_space(text.byte(end)) && (looks.at(b.current).collapses() || after_space) && !b.opens_next(s)
     } else if b.wraps && !after_space {
-        b.pieces[at].can_break_after = s.breakable(item.end, b.rule)
+        // Unlike right after an inline block that can't wrap, here a line may start.
+        b.pieces[at].can_break_after = s.breakable(item.end, b.rule) || end >= 3 && text.is_char_boundary(end - 3) && text[end - 3..end] == "\u{FFFC}"
     }
 }
 
@@ -742,8 +803,10 @@ priv fn LineBreaker.float(mut b: LineBreaker, s: Prepared, mut w: Work, input: I
     if !leads {
         let used = b.position.add(float_width(mut w, input, item.box, space))
         let i = b.item.to_u64()
-        while i < s.p.items.len() && s.p.items[i].kind == .Close {
-            used = used.add(b.end_size(input, w.inlines.looks.at(s.p.items[i].look)))
+        while i < s.p.items.len() {
+            let next = s.p.items[i]
+            if next.kind == .Close { used = used.add(b.end_size(input, w.inlines.looks.at(next.look))) }
+            else if next.len() > 0 || next.kind == .Open || next.kind == .Atomic { break }
             i += 1
         }
         let limit = b.room.width().add(nt.base.Lu { raw: 1 })
@@ -759,9 +822,13 @@ priv fn LineBreaker.float(mut b: LineBreaker, s: Prepared, mut w: Work, input: I
     b.pieces[at].open_mark = w.begin()
     b.pieces[at].float_mark = w.floats.mark()
     b.pieces[at].placed = true
-    b.placed_floats = b.placed_floats | place_float(mut w, input, item.box, space)
-    if leads { b.leading = here + 1 }
+    b.placed_floats = b.placed_floats | place_line_float(mut w, input, b.container, item.box, space)
     b.update_room(w.floats)
+    if leads {
+        b.leading = here + 1
+        b.opening = b.room
+        b.opening_is_last = w.floats.is_last(b.room)
+    }
 }
 
 pub fn LineBreaker.float_space(b: LineBreaker, top: nt.base.Lu) -> FloatSpace {
@@ -1050,6 +1117,7 @@ pub fn LineBreaker.hang(b: LineBreaker, s: Prepared, looks: Looks) -> nt.base.Lu
             more = true
         } else if item.kind == .Text {
             if piece.len() == 0 { continue }
+            if piece.bare { return sum }
             let solid = std.num.max(piece.start, before_spaces(s.p.text, piece.end))
             more = solid == piece.start
             width = if more { piece.width } else { nt.base.Lu { raw: ((s.fixed(solid, piece.end)) >> 10).to_i32() } }
