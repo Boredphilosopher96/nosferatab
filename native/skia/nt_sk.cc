@@ -47,6 +47,7 @@
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkImageFilters.h"
 #include "include/effects/SkLumaColorFilter.h"
+#include "include/effects/SkPerlinNoiseShader.h"
 #include "include/encode/SkPngEncoder.h"
 #include "include/pathops/SkPathOps.h"
 #ifdef __APPLE__
@@ -194,8 +195,8 @@ enum Op : uint32_t {
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
 constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11};
-enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kFilters };
-constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0};
+enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
+constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kUnion, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1};
 constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32;
@@ -223,10 +224,40 @@ bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
   }
   return true;
 }
+enum Node : uint32_t {
+  kFloodNode, kOffsetNode, kBlurNode, kShadowNode, kMatrixNode, kBlendNode, kCompositeNode, kArithmeticNode, kMergeNode, kTableNode, kMorphNode, kNoiseNode,
+  kDisplaceNode, kTileNode, kLinearNode, kSrgbNode, kNodes
+};
+constexpr uint32_t kNodeWords[kNodes] = {4, 2, 2, 8, 20, 1, 1, 4, 0, 256, 3, 7, 3, 4, 0, 0};
+bool graph_is_sound(const uint8_t *p, size_t i, size_t end) {
+  if (i == end) return false;
+  for (uint32_t made = 0; i < end; made++) {
+    if (end - i < 7) return false;
+    uint32_t kind = word(p, i);
+    if (kind >= kNodes || word(p, i + 1) > made || word(p, i + 2) > made || kNodeWords[kind] > end - i - 7) return false;
+    if (kind != kTableNode)
+      for (size_t k = i + 3; k < i + 7 + kNodeWords[kind]; k++)
+        if (!std::isfinite(number(p, k))) return false;
+    float v = kNodeWords[kind] ? number(p, i + 7) : 0;
+    if (kind == kBlendNode && !(v >= 0 && v < float(std::size(kBlends)))) return false;
+    if (kind == kCompositeNode && !(v >= 0 && v < 6)) return false;
+    if (kind == kNoiseNode)
+      for (size_t k : {10, 12, 13})
+        if (!(number(p, i + k) >= 0 && number(p, i + k) <= 65536)) return false;
+    if (kind == kDisplaceNode && !(number(p, i + 8) >= 0 && number(p, i + 8) < 4 && number(p, i + 9) >= 0 && number(p, i + 9) < 4)) return false;
+    i += 7 + kNodeWords[kind];
+  }
+  return true;
+}
 bool filters_are_sound(const uint8_t *p, size_t i, size_t n) {
   while (i < n) {
     uint32_t f = word(p, i++);
     if (f >= kFilters || kFilterWords[f] > n - i) return false;
+    if (f == kGraph) {
+      uint32_t inside = word(p, i);
+      if (inside > n - i - 1 || !graph_is_sound(p, i + 1, i + 1 + inside)) return false;
+      i += inside;
+    }
     i += kFilterWords[f];
   }
   return true;
@@ -601,10 +632,63 @@ void draw_gradient(SkCanvas &canvas, const uint8_t *p, size_t n) {
   if (paint.getShader()) canvas.drawRRect(rrect_at(p, 0), paint);
 }
 // As cc's render_surface_filters.cc.
+// As Blink's fe_*.cc build cc's paint filters, which are these.
+sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_sp<SkImageFilter> &source) {
+  std::vector<sk_sp<SkImageFilter>> made;
+  auto input = [&](uint32_t k) { return k ? made[k - 1] : source; };
+  auto colored = [](sk_sp<SkColorFilter> c, sk_sp<SkImageFilter> in, const SkRect &crop) { return SkImageFilters::ColorFilter(std::move(c), std::move(in), crop); };
+  while (i < end) {
+    uint32_t kind = word(p, i);
+    sk_sp<SkImageFilter> a = input(word(p, i + 1)), b = input(word(p, i + 2)), f;
+    SkRect crop = rect_at(p, i + 3);
+    float v[20] = {};
+    if (kind != kTableNode) memcpy(v, p + (i + 7) * 4, kNodeWords[kind] * 4);
+    switch (kind) {
+      case kFloodNode: f = SkImageFilters::Shader(SkShaders::Color(SkColor4f{v[0], v[1], v[2], v[3]}, nullptr), crop); break;
+      case kOffsetNode: f = SkImageFilters::Offset(v[0], v[1], a, crop); break;
+      case kBlurNode: f = SkImageFilters::Blur(v[0], v[1], SkTileMode::kDecal, a, crop); break;
+      case kShadowNode: f = SkImageFilters::DropShadow(v[0], v[1], v[2], v[3], SkColor4f{v[4], v[5], v[6], v[7]}, nullptr, a, crop); break;
+      case kMatrixNode: f = colored(SkColorFilters::Matrix(v), a, crop); break;
+      case kBlendNode: f = SkImageFilters::Blend(kBlends[int(v[0])], a, b, crop); break;
+      case kCompositeNode: {
+        constexpr SkBlendMode how[] = {SkBlendMode::kSrcOver, SkBlendMode::kSrcIn, SkBlendMode::kSrcOut, SkBlendMode::kSrcATop, SkBlendMode::kXor, SkBlendMode::kPlus};
+        f = SkImageFilters::Blend(how[int(v[0])], a, b, crop);
+        break;
+      }
+      case kArithmeticNode: f = SkImageFilters::Arithmetic(v[0], v[1], v[2], v[3], true, a, b, crop); break;
+      case kMergeNode: f = SkImageFilters::Merge(a, b, crop); break;
+      case kTableNode: {
+        const uint8_t *t = p + (i + 7) * 4;
+        f = colored(SkColorFilters::TableARGB(t + 768, t, t + 256, t + 512), a, crop);
+        break;
+      }
+      case kMorphNode: f = v[0] > 0 ? SkImageFilters::Dilate(v[1], v[2], a, crop) : SkImageFilters::Erode(v[1], v[2], a, crop); break;
+      case kNoiseNode: {
+        SkISize size = SkISize::Make(int(v[5]), int(v[6]));
+        auto make = v[0] > 0 ? SkShaders::MakeFractalNoise : SkShaders::MakeTurbulence;
+        f = SkImageFilters::Shader(make(v[1], v[2], int(v[3]), v[4], size.isEmpty() ? nullptr : &size), crop);
+        break;
+      }
+      case kDisplaceNode: f = SkImageFilters::DisplacementMap(SkColorChannel(int(v[1])), SkColorChannel(int(v[2])), v[0], a, b, crop); break;
+      case kTileNode: f = SkImageFilters::Tile(SkRect::MakeXYWH(v[0], v[1], v[2], v[3]), crop, a); break;
+      default: f = colored(kind == kLinearNode ? SkColorFilters::SRGBToLinearGamma() : SkColorFilters::LinearToSRGBGamma(), a, crop); break;
+    }
+    // Skia answers nothing for values that it refuses, and nothing would mean what is drawn.
+    made.push_back(f ? f : SkImageFilters::Empty());
+    i += 7 + kNodeWords[kind];
+  }
+  return made.back();
+}
 sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
   sk_sp<SkImageFilter> f;
   while (i < n) {
     uint32_t kind = word(p, i++);
+    if (kind == kGraph) {
+      size_t end = i + 1 + word(p, i);
+      f = graph_at(p, i + 1, end, f);
+      i = end;
+      continue;
+    }
     float v[20];
     memcpy(v, p + i * 4, kFilterWords[kind] * 4);
     switch (kind) {
