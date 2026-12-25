@@ -30,8 +30,10 @@ GROUPS = {
             "align-content justify-content justify-items justify-self row-gap column-gap",
     "Font": "font-family font-size font-weight font-stretch font-style font-feature-settings",
     "Text": "color line-height text-align white-space-collapse text-wrap-mode letter-spacing word-spacing "
-            "text-indent direction visibility",
-    "Paint": "background-color opacity z-index",
+            "text-indent direction visibility text-transform word-break overflow-wrap tab-size text-align-last "
+            "text-underline-offset",
+    "Paint": "background-color opacity z-index text-decoration-line text-decoration-style text-decoration-color "
+             "text-decoration-thickness outline-width outline-style outline-color outline-offset",
 }
 GROUP_OF = {n: g for g, ns in GROUPS.items() for n in ns.split()}
 
@@ -142,6 +144,128 @@ for n in names:
 link_at.append(len(links))
 kw_at.append(len(kws))
 
+
+# The grammar, compiled to words that engine/css/grammar.blood interprets. A node is an operation
+# number followed by its operands; children are given by their position in the array.
+TYPES = """length lengthq lp lpq lpu lpn ln pct num np int alpha ap angle angle0 time resolution flex ratio
+weight color colorq url string ident dashed family tag counter names display any""".split()
+KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA = range(1, 17)
+code, nodes = [0], {}
+
+
+def emit(*words):
+    if words not in nodes:
+        nodes[words] = len(code)
+        code.extend(words)
+    return nodes[words]
+
+
+def keyword(w):
+    if w not in kw_id: raise SystemExit(f"grammar: no keyword {w!r}")
+    return kw_id[w]
+
+
+class Grammar:
+    def __init__(self, text, rules):
+        self.t, self.i, self.rules, self.text = re.findall(r"<[^>]*>|[-@~=]?[@A-Za-z][-\w]*\(?|[~=],|\{[\d,]+\}|\|\||&&|\S", text), 0, rules, text
+
+    def peek(self): return self.t[self.i] if self.i < len(self.t) else None
+    def take(self):
+        self.i += 1
+        return self.t[self.i - 1]
+
+    def whole(self):
+        n = self.level(0)
+        if self.peek(): raise SystemExit(f"grammar: {self.peek()!r} left in {self.text!r}")
+        return n
+
+    def level(self, k):
+        if k == 3:
+            parts = []
+            while self.peek() not in (None, "]", ")", "|", "||", "&&"): parts.append(self.factor())
+            if not parts: raise SystemExit(f"grammar: nothing where a term should be in {self.text!r}")
+            return parts[0] if len(parts) == 1 else emit(SEQ, len(parts), *parts)
+        parts = [self.level(k + 1)]
+        while self.peek() == ("|", "||", "&&")[k]:
+            self.take()
+            parts.append(self.level(k + 1))
+        if len(parts) == 1: return parts[0]
+        if k == 0:
+            merged = []
+            for p in parts:
+                if merged and code[p] == KWS and code[merged[-1]] == KWS:
+                    a = merged.pop()
+                    ks = sorted(set(code[a + 2:a + 2 + code[a + 1]] + code[p + 2:p + 2 + code[p + 1]]))
+                    merged.append(emit(KWS, len(ks), *ks))
+                else: merged.append(p)
+            return merged[0] if len(merged) == 1 else emit(ALT, len(merged), *merged)
+        return emit((ANY, ALL)[k - 1], len(parts), *parts)
+
+    def factor(self):
+        n = self.atom()
+        while self.peek() and (self.peek() in "?*+#" or self.peek()[0] == "{"):
+            m = self.take()
+            if m == "?": n = emit(OPT, n)
+            elif m == "*": n = emit(REP, 0, 0xFFFF, n)
+            elif m == "+": n = emit(REP, 1, 0xFFFF, n)
+            else:
+                op, lo, hi = REPC if m == "#" else REP, 1, 0xFFFF
+                if m == "#" and self.peek() and self.peek()[0] == "{": m = self.take()
+                if m[0] == "{":
+                    b = m[1:-1].split(",")
+                    lo, hi = int(b[0]), int(b[-1])
+                n = emit(op, lo, hi, n)
+        return n
+
+    def atom(self):
+        w = self.take()
+        if w == "[":
+            n = self.level(0)
+            assert self.take() == "]", self.text
+            return n
+        if w == "/": return emit(SLASH)
+        if w == ",": return emit(COMMA)
+        if w == "~,": return emit(SKIP_COMMA)
+        if w == "=,": return emit(PUT_COMMA)
+        if w[0] == "<":
+            name, *low = w[1:-1].split()
+            return emit(TYPE, TYPES.index(name), 0 if not low else int(low[0]) + 1)
+        if w[0] == "@": return Grammar(self.rules[w[1:]], self.rules).whole()
+        if w[0] == "=": return emit(EMIT, keyword(w[1:]))
+        if w[0] == "~": return emit(SKIP, keyword(w[1:]))
+        if w[-1] == "(":
+            n = self.level(0)
+            assert self.take() == ")", self.text
+            return emit(FUNC, keyword(w[:-1]), n)
+        return emit(KWS, 1, keyword(w))
+
+
+rules, grammar = {}, {}
+SHORT = {"!sides": 1, "!pair": 2, "!any": 3}
+for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
+    if not line or line[0] == "#": continue
+    left, right = line.split(": ", 1)
+    if left[0] == "@": rules[left[1:]] = right
+    else:
+        for n in left.split(", "):
+            if n not in ident: raise SystemExit(f"grammar: no property {n!r}")
+            grammar[ident[n]] = SHORT[right] if right[0] == "!" else Grammar(right, rules).whole()
+named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "position", "bg-size", "tracks", "lines", "track")}
+grammar_at = [0, 0]
+for n in names:
+    i = ident[n]
+    if i not in grammar and n not in short and kw_at[i] == kw_at[i + 1] and not n.startswith("-internal-visited"):
+        print("no grammar for", n)
+    grammar_at.append(grammar.get(i, 0))
+
+light, dark = [0] * (len(keywords) + 1), []
+for line in pathlib.Path("tools/css-colors.txt").read_text().splitlines():
+    if line[0] == "#": continue
+    n, *v = line.split()
+    v = [int(x[1:], 16) for x in v]
+    light[kw_id[n]] = v[0]
+    if len(v) == 2: dark.append((kw_id[n], v[1]))
+
 out = [f"/// Property numbers, for `match p.raw`. {HEAD}", "namespace nt.css.prop", "",
        "pub const UNKNOWN: u16 = 0", "/// Any custom property, `--*`.", "pub const CUSTOM: u16 = 1"]
 (OUT / "prop.blood").write_text("\n".join(out + consts(names, 2)) + "\n")
@@ -155,7 +279,9 @@ out = [f"/// The property and keyword tables behind `PropId` and `Kw`. {HEAD}", 
        "/// Property ids are below this number.", f"pub const PROP_COUNT: u16 = {n_props}",
        "/// Longhands that others depend on have ids from 2 up to this one, in the order to apply them.",
        f"pub const PROP_FIRST_END: u16 = {len(FIRST) + 2}",
-       "/// Ids from here on are shorthands.", f"pub const PROP_SHORTHANDS: u16 = {ident[short[0]]}", ""]
+       "/// Ids from here on are shorthands.", f"pub const PROP_SHORTHANDS: u16 = {ident[short[0]]}",
+       "/// Grammars that code asks for by name.",
+       *(f"priv const G_{const(n)}: u64 = {at}" for n, at in named.items()), ""]
 out += array("By id, then the aliases.", "PROP_NAMES", "str", quoted(["", "--*"] + names + aliases))
 out += array("What each alias stands for.", "PROP_ALIASES", "u16", nums(ident[by_name[a]["alias_for"]] for a in aliases))
 out += array("Bits as in `PropId.is_inherited` and the functions after it.", "PROP_FLAGS", "u8", nums(flags))
@@ -173,5 +299,12 @@ out += array("Longhands in the order getComputedStyle lists them.", "COMPUTED_PR
 out += array("By id.", "KW_NAMES", "str", quoted([""] + keywords))
 out += array("Open addressing by the hash of the lowercase name.", "KW_SLOTS", "u16",
              nums(hash_table([(i, k.lower()) for k, i in kw_id.items()], 4096)))
+out += array("Colors as 0xRRGGBBAA, by keyword. 0 for `transparent` and for keywords that are not colors.",
+             "KW_COLORS", "u32", [f"0x{c:08x}" for c in light])
+out += array("System colors that differ in dark mode, ascending.", "DARK_KWS", "u16", nums(k for k, _ in sorted(dark)))
+out += array("Their dark values.", "DARK_COLORS", "u32", [f"0x{c:08x}" for _, c in sorted(dark)])
+out += array("The compiled grammar of tools/css-grammar.txt.", "GRAMMAR", "u16", nums(code))
+out += array("Where each property's grammar starts. For a shorthand, 1 is `!sides`, 2 `!pair`, 3 `!any`.",
+             "GRAMMAR_AT", "u16", nums(grammar_at))
 (OUT / "prop_table.blood").write_text("\n".join(out).rstrip() + "\n")
-print(len(names), "properties,", len(aliases), "aliases,", len(keywords), "keywords")
+print(len(code), "grammar words,", len(names), "properties,", len(aliases), "aliases,", len(keywords), "keywords")

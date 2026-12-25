@@ -1,0 +1,427 @@
+/// Keeps the styles of a document current. Changes mark elements, and one walk from the root styles
+/// the marked ones, plus children whose parent now gives them something else.
+namespace nt.style
+
+/// Style this element again.
+priv const SELF: u8 = 1
+/// And everything below it.
+priv const TREE: u8 = 2
+/// Something below it is marked.
+priv const PATH: u8 = 4
+
+@derive(Copy)
+priv struct NodeState { inline: u32, hints: u32, flags: u32, reach: u8, marks: u8 }
+priv const CLEAN: NodeState = NodeState { inline: 0, hints: 0, flags: 0, reach: 0, marks: 0 }
+
+/// The parts of `nt.css.States` that concern single elements.
+@derive(Copy, Eq)
+pub struct Shown {
+    pub hover: nt.base.NodeId
+    pub active: nt.base.NodeId
+    pub focus: nt.base.NodeId
+    pub focus_visible: bool
+    pub target: nt.base.NodeId
+}
+
+/// Per-node facts that only updates need, by node id.
+pub struct Tracking { priv nodes: Vec<NodeState> }
+pub fn Tracking.new() -> Tracking { Tracking { nodes: [] } }
+
+pub fn Styles.inline_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].inline } else { 0 } }
+pub fn Styles.hint_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].hints } else { 0 } }
+
+priv fn Tracking.mark(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, marks: u8) {
+    if n.is_none() { return }
+    t.nodes[n.at()].marks |= marks
+    let up = doc.node(n).parent
+    while !up.is_none() && t.nodes[up.at()].marks & PATH == 0 {
+        t.nodes[up.at()].marks |= PATH
+        up = doc.node(up).parent
+    }
+}
+
+/// Marks what a name of this reach can change when it comes or goes on `n`.
+priv fn Tracking.mark_reach(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, reach: u8) {
+    if reach == 0 { return }
+    if reach & REACH_ALL != 0 {
+        t.mark(doc, nt.dom.ROOT, TREE)
+        return
+    }
+    if reach & (REACH_SELF | REACH_BELOW) != 0 { t.mark(doc, n, if reach & REACH_BELOW != 0 { TREE } else { SELF }) }
+    if reach & (REACH_NEXT | REACH_NEXT_BELOW) != 0 {
+        t.mark_from(doc, doc.node(n).next, if reach & REACH_NEXT_BELOW != 0 { TREE } else { SELF })
+    }
+}
+
+/// Marks `n` and the siblings after it.
+priv fn Tracking.mark_from(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, marks: u8) {
+    let at = n
+    while !at.is_none() {
+        if doc.kind(at) == .Element { t.mark(doc, at, marks) }
+        at = doc.node(at).next
+    }
+}
+
+/// Reads the style attribute and the hints of an element, and what its names can reach.
+priv fn Styles.read_attrs(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, mut space: str) {
+    space.clear()
+    let state = s.tracking.nodes[n.at()]
+    state.inline = 0
+    state.hints = 0
+    state.reach = s.reach_of(doc, names, n)
+    if doc.attrs(n).len() != 0 || doc.node(n).name == nt.base.names.TD || doc.node(n).name == nt.base.names.TH {
+        push_hints(doc, n, mut space)
+        if space.len() != 0 { state.hints = s.engine.hint_block(space, mut names) }
+        if doc.attr(n, nt.base.names.STYLE) is .Some(text) { state.inline = s.engine.inline_block(text, mut names) }
+    }
+    s.tracking.nodes[n.at()] = state
+}
+
+/// How far the id and the classes of an element reach.
+priv fn Styles.reach_of(s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, n: nt.base.NodeId) -> u8 {
+    let f = s.engine.features
+    let reach: u8 = 0
+    let id = doc.id_name(n)
+    if !id.is_none() { reach |= f.of_id(s.engine.author.key(names, id)) }
+    for c in doc.classes(n) { reach |= f.of_class(s.engine.author.key(names, c)) }
+    reach
+}
+
+/// Reads the attributes of everything in the subtree.
+priv fn Styles.read_tree(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, top: nt.base.NodeId, mut space: str) {
+    let n = top
+    while !n.is_none() {
+        if doc.kind(n) == .Element { s.read_attrs(doc, mut names, n, mut space) }
+        n = doc.next_in(n, top)
+    }
+}
+
+/// Brings every style up to date with the document. The first call styles everything. Damage counts
+/// what the document's own changes do to boxes too. `size` is the viewport in CSS px.
+pub fn Styles.update(
+    mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, changes: [nt.dom.Change]
+    states: view nt.css.States, size: nt.base.Size, dpr: f32, mut ledger: nt.base.Ledger
+) -> Damage needs { nt.text.Shaper } {
+    while s.tracking.nodes.len() < doc.bound() { s.tracking.nodes.push(CLEAN) }
+    while s.nodes.len() < doc.bound() { s.nodes.push(HIDDEN) }
+    let damage: Damage = .None
+    let env = s.engine.env
+    let fresh = !s.styled || s.engine.stale || env.viewport != size || env.dpr != dpr
+    if fresh {
+        s.engine.env.viewport = size
+        s.engine.env.dpr = dpr
+        s.engine.env.quirks = s.engine.quirks
+        s.engine.env.root_font_size = 16.0 * dpr
+        s.engine.media.width = size.w.to_f64()
+        s.engine.media.height = size.h.to_f64()
+        s.engine.media.dppx = dpr.to_f64()
+        s.engine.forget()
+        s.engine.refresh(doc, mut names)
+        s.styled = true
+    }
+    let space = ""
+    if fresh {
+        s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
+        s.tracking.mark(doc, nt.dom.ROOT, TREE)
+    }
+    for c in changes {
+        match c {
+            .Inserted { node } => {
+                if doc.kind(node) == .Free || !doc.is_within(node, nt.dom.ROOT) { continue }
+                let parent = doc.node(node).parent
+                if doc.kind(node) == .Element || doc.kind(node) == .Text { damage = .Rebuild }
+                if fresh { continue }
+                s.read_tree(doc, mut names, node, mut space)
+                s.tracking.mark(doc, node, TREE)
+                s.mark_children(doc, parent, doc.node(node).next, doc.kind(node) == .Element)
+            }
+            .Removed { parent, next, .. } => {
+                damage = .Rebuild
+                if fresh || doc.kind(parent) == .Free || !doc.is_within(parent, nt.dom.ROOT) { continue }
+                let after = if !next.is_none() && doc.kind(next) != .Free && doc.node(next).parent == parent { next } else { doc.node(parent).first }
+                s.mark_children(doc, parent, if next.is_none() { next } else { after }, true)
+            }
+            .TextSet { node } => {
+                if doc.kind(node) != .Text || !doc.is_within(node, nt.dom.ROOT) { continue }
+                // Text that becomes blank, or stops being blank, can lose or gain its box.
+                damage = .Rebuild
+                if !fresh { s.mark_children(doc, doc.node(node).parent, nt.base.NodeId.none(), false) }
+            }
+            .AttrSet { node, name } => {
+                if fresh || doc.kind(node) != .Element || !doc.is_within(node, nt.dom.ROOT) { continue }
+                s.attr_changed(doc, mut names, node, name, mut space)
+            }
+            .HandlerSet { .. } => { }
+        }
+    }
+    s.mark_states(doc, states, !fresh)
+    std.num.max(damage, s.walk(doc, names, states, mut ledger))
+}
+
+/// Marks what depends on the list of children of `parent`: positions among siblings and `:empty`.
+/// `after` is the first child that follows the change.
+priv fn Styles.mark_children(mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId, after: nt.base.NodeId, element: bool) {
+    let f = s.engine.features
+    let (has, empty, before, later) = (f.has, f.empty, f.before, f.after)
+    if has { s.tracking.mark(doc, nt.dom.ROOT, TREE) }
+    if empty && doc.kind(parent) == .Element { s.tracking.mark_reach(doc, parent, s.engine.features.of_pseudo(.Empty)) }
+    if !element { return }
+    if later { s.tracking.mark_from(doc, doc.node(parent).first, TREE) }
+    else if before { s.tracking.mark_from(doc, after, TREE) }
+}
+
+priv fn Styles.attr_changed(
+    mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, name: nt.base.Atom, mut space: str
+) {
+    let before = s.tracking.nodes[n.at()]
+    s.read_attrs(doc, mut names, n, mut space)
+    let now = s.tracking.nodes[n.at()]
+    if name == nt.base.names.CLASS || name == nt.base.names.ID { s.tracking.mark_reach(doc, n, before.reach | now.reach) }
+    s.tracking.mark_reach(doc, n, s.engine.features.of_attr(name))
+    if before.inline != now.inline || before.hints != now.hints || s.engine.uses_attr || name == nt.base.names.PLACEHOLDER {
+        s.tracking.mark(doc, n, SELF)
+    }
+    // `:lang()` and `:dir()` look at ancestors, and cells take hints from their table.
+    if name == nt.base.names.LANG || name == nt.base.names.DIR { s.tracking.mark(doc, n, TREE) }
+    if doc.node(n).name == nt.base.names.TABLE {
+        s.read_tree(doc, mut names, n, mut space)
+        s.tracking.mark(doc, n, TREE)
+    }
+    if name != nt.base.names.STYLE && name != nt.base.names.CLASS && name != nt.base.names.ID {
+        s.tracking.mark_reach(doc, n, s.engine.features.of_states())
+        // A fieldset disables what is in it, and a select or a radio group has a say about others.
+        if name == nt.base.names.DISABLED { s.tracking.mark(doc, n, TREE) }
+        if name == nt.base.names.CHECKED || name == nt.base.names.NAME || name == nt.base.names.TYPE {
+            if s.engine.features.of_states() != 0 { s.tracking.mark(doc, nt.dom.ROOT, TREE) }
+        }
+    }
+}
+
+/// Marks what looks different because of input, focus and form state.
+priv fn Styles.mark_states(mut s: Styles, doc: nt.dom.Doc, states: nt.css.States, mark: bool) {
+    let old = s.shown
+    let now = Shown {
+        hover: states.hover, active: states.active, focus: states.focus, focus_visible: states.focus_visible, target: states.target
+    }
+    s.shown = now
+    let forms = s.engine.features.of_states()
+    for i in 1..doc.bound() {
+        let n = nt.base.NodeId { raw: i.to_u32() }
+        let flags = states.get(n)
+        if flags == s.tracking.nodes[i].flags { continue }
+        s.tracking.nodes[i].flags = flags
+        if mark && forms != 0 && lives(doc, n) { s.tracking.mark_reach(doc, n, forms) }
+    }
+    if !mark || old == now { return }
+    s.mark_chains(doc, old.hover, now.hover, .Hover)
+    s.mark_chains(doc, old.active, now.active, .Active)
+    s.mark_chains(doc, old.focus, now.focus, .FocusWithin)
+    if old.focus != now.focus || old.focus_visible != now.focus_visible {
+        let reach = s.engine.features.of_pseudo(.Focus) | s.engine.features.of_pseudo(.FocusVisible)
+        for n in [old.focus, now.focus] { if lives(doc, n) { s.tracking.mark_reach(doc, n, reach) } }
+    }
+    if old.target != now.target {
+        let reach = s.engine.features.of_pseudo(.Target)
+        for n in [old.target, now.target] { if lives(doc, n) { s.tracking.mark_reach(doc, n, reach) } }
+    }
+}
+
+priv fn lives(doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    !n.is_none() && n.at() < doc.bound() && doc.kind(n) == .Element && doc.is_within(n, nt.dom.ROOT)
+}
+
+/// Marks the elements that are on the way to the root from one of the two but not from the other.
+priv fn Styles.mark_chains(mut s: Styles, doc: nt.dom.Doc, a: nt.base.NodeId, b: nt.base.NodeId, p: nt.css.Pseudo) {
+    if a == b { return }
+    let reach = s.engine.features.of_pseudo(p)
+    if reach == 0 { return }
+    for (from, other) in [(a, b), (b, a)] {
+        if !lives(doc, from) { continue }
+        let n = from
+        while !n.is_none() && doc.kind(n) == .Element && !(lives(doc, other) && doc.is_within(other, n)) {
+            s.tracking.mark_reach(doc, n, reach)
+            n = doc.node(n).parent
+        }
+    }
+}
+
+/// An open element of the walk.
+@derive(Copy)
+priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, blockify: bool, force: u8 }
+
+/// Styles the marked elements. The stack is a list, since a page decides how deep it nests.
+priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: nt.css.States, mut ledger: nt.base.Ledger) -> Damage needs { nt.text.Shaper } {
+    let damage: Damage = .None
+    let m = nt.css.Matcher.new(doc, names, states, s.engine.quirks)
+    let ancestors = nt.css.Ancestors.new()
+    let pseudos: Vec<PseudoStyle> = []
+    let top = s.tracking.nodes[nt.dom.ROOT.at()].marks
+    s.tracking.nodes[nt.dom.ROOT.at()].marks = 0
+    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, blockify: false, force: top & TREE }]
+    let at = if top == 0 { nt.base.NodeId.none() } else { doc.node(nt.dom.ROOT).first }
+    while open.len() != 0 {
+        let up = open[open.len() - 1]
+        if at.is_none() {
+            open.truncate(open.len() - 1)
+            if up.node == nt.dom.ROOT { break }
+            ancestors.pop(doc, names, up.node)
+            at = doc.node(up.node).next
+            continue
+        }
+        let n = at
+        at = doc.node(n).next
+        if doc.kind(n) != .Element { continue }
+        let marks = s.tracking.nodes[n.at()].marks
+        if marks == 0 && up.force == 0 { continue }
+        s.tracking.nodes[n.at()].marks = 0
+        let old = s.nodes[n.at()]
+        let new = old
+        let force = (marks | up.force) & TREE
+        if (marks | up.force) & (SELF | TREE) != 0 {
+            let is_root = up.node == nt.dom.ROOT
+            new = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, Above { parent: up.style, blockify: up.blockify, is_root })
+            s.nodes[n.at()] = new
+            s.resolve_pseudos(doc, names, mut ledger, n, new, up.blockify, mut pseudos)
+            damage = std.num.max(damage, s.replace_pseudos(n, mut pseudos))
+            if new != old {
+                damage = std.num.max(damage, s.difference(old, new))
+                if s.children_differ(old, new) { force |= SELF }
+            }
+            if is_root && s.font_of(new).size != s.engine.env.root_font_size {
+                // `rem` now means something else everywhere.
+                s.engine.env.root_font_size = s.font_of(new).size
+                s.engine.forget()
+                force |= TREE
+            }
+        }
+        let display = s.box_of(new).display
+        if display == .None {
+            // Nothing below has a box. The marks go too, since showing it again styles it all.
+            if s.box_of(old).display != .None || force & TREE != 0 || marks & PATH != 0 { s.hide_below(doc, n) }
+            continue
+        }
+        if s.box_of(old).display == .None { force |= TREE }
+        if force != 0 || marks & PATH != 0 {
+            open.push(Open { node: n, style: new, blockify: if display == .Contents { up.blockify } else { display.holds_items() }, force })
+            ancestors.push(doc, names, n)
+            at = doc.node(n).first
+        }
+    }
+    damage
+}
+
+priv fn Styles.hide_below(mut s: Styles, doc: nt.dom.Doc, top: nt.base.NodeId) {
+    let none: Vec<PseudoStyle> = []
+    let n = doc.next_in(top, top)
+    while !n.is_none() {
+        s.tracking.nodes[n.at()].marks = 0
+        if s.nodes[n.at()] != HIDDEN {
+            s.nodes[n.at()] = HIDDEN
+            let _damage = s.replace_pseudos(n, mut none)
+        }
+        n = doc.next_in(n, top)
+    }
+}
+
+/// Whether children must be styled again because their parent went from `a` to `b`.
+priv fn Styles.children_differ(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> bool {
+    if s.engine.inherits { return true }
+    let x = s.style(a)
+    let y = s.style(b)
+    let from = s.box_of(a).display
+    let to = s.box_of(b).display
+    x.font != y.font || x.text != y.text || x.rare_inherited != y.rare_inherited || x.vars != y.vars
+        || from.holds_items() != to.holds_items() || (from == .Contents) != (to == .Contents)
+}
+
+/// What going from one style to another costs.
+pub fn Styles.difference(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> Damage {
+    let x = s.style(a)
+    let y = s.style(b)
+    let out: Damage = .None
+    if x.box != y.box {
+        let p = s.box_of(a)
+        let q = s.box_of(b)
+        if p.display == .None && q.display == .None { return .None }
+        out = if p.display != q.display || p.position != q.position || p.float != q.float { .Rebuild } else { .Layout }
+    }
+    if x.surround != y.surround || x.flex != y.flex { out = std.num.max(out, .Layout) }
+    if x.border != y.border {
+        let p = s.border_of(a)
+        let q = s.border_of(b)
+        let same = p.top.width == q.top.width && p.right.width == q.right.width && p.bottom.width == q.bottom.width && p.left.width == q.left.width
+        out = std.num.max(out, if same { .Paint } else { .Layout })
+    }
+    if x.font != y.font { out = std.num.max(out, .Reshape) }
+    if x.text != y.text {
+        let p = s.text_of(a).to_owned()
+        let q = s.text_of(b)
+        if p.transform != q.transform || p.white_space != q.white_space || p.rtl != q.rtl { out = std.num.max(out, .Reshape) }
+        p.color = q.color
+        p.visibility = q.visibility
+        p.underline_offset = q.underline_offset
+        out = std.num.max(out, if p == q { .Paint } else { .Layout })
+    }
+    if x.paint != y.paint { out = std.num.max(out, .Paint) }
+    if x.rare != y.rare { out = std.num.max(out, rare_difference(s.rare_of(a), s.rare_of(b))) }
+    if x.rare_inherited != y.rare_inherited { out = std.num.max(out, rare_difference(s.rare_inherited_of(a), s.rare_inherited_of(b))) }
+    out
+}
+
+/// Both lists are sorted by property.
+priv fn rare_difference(a: RareGroup, b: RareGroup) -> Damage {
+    let out: Damage = .None
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.values.len() || j < b.values.len() {
+        let p: u16 = if i < a.values.len() { a.values[i].prop.raw } else { std.u16.MAX }
+        let q: u16 = if j < b.values.len() { b.values[j].prop.raw } else { std.u16.MAX }
+        let same = p == q && a.values[i].value == b.values[j].value
+        if !same { out = std.num.max(out, cost(std.num.min(p, q))) }
+        if p <= q { i += 1 }
+        if q <= p { j += 1 }
+    }
+    out
+}
+
+/// What a change of a property without a field costs. Anything not known better gets new boxes.
+priv fn cost(prop: u16) -> Damage {
+    match prop {
+        nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.USER_SELECT | nt.css.prop.TOUCH_ACTION
+        | nt.css.prop.TRANSITION_PROPERTY | nt.css.prop.TRANSITION_DURATION | nt.css.prop.TRANSITION_DELAY
+        | nt.css.prop.TRANSITION_TIMING_FUNCTION | nt.css.prop.TRANSITION_BEHAVIOR => .None
+        nt.css.prop.BACKGROUND_IMAGE | nt.css.prop.BACKGROUND_POSITION_X | nt.css.prop.BACKGROUND_POSITION_Y
+        | nt.css.prop.BACKGROUND_SIZE | nt.css.prop.BACKGROUND_REPEAT | nt.css.prop.BACKGROUND_CLIP
+        | nt.css.prop.BACKGROUND_ORIGIN | nt.css.prop.BACKGROUND_ATTACHMENT | nt.css.prop.BOX_SHADOW
+        | nt.css.prop.TEXT_SHADOW | nt.css.prop.CLIP_PATH | nt.css.prop.MASK_IMAGE | nt.css.prop.ACCENT_COLOR
+        | nt.css.prop.CARET_COLOR | nt.css.prop.FILL | nt.css.prop.STROKE | nt.css.prop.MIX_BLEND_MODE
+        | nt.css.prop.OBJECT_POSITION | nt.css.prop.OBJECT_FIT => .Paint
+        nt.css.prop.TRANSFORM | nt.css.prop.TRANSLATE | nt.css.prop.ROTATE | nt.css.prop.SCALE
+        | nt.css.prop.TRANSFORM_ORIGIN | nt.css.prop.FILTER | nt.css.prop.BACKDROP_FILTER | nt.css.prop.PERSPECTIVE => .Layout
+        _ => .Rebuild
+    }
+}
+
+/// Puts `list` in place of the generated boxes of `node`, and empties it.
+priv fn Styles.replace_pseudos(mut s: Styles, node: nt.base.NodeId, mut list: Vec<PseudoStyle>) -> Damage {
+    let from = lower_bound(s.pseudos.view_of(), node.raw)
+    let count: u64 = 0
+    while from + count < s.pseudos.len() && s.pseudos[from + count].node == node { count += 1 }
+    let same = count == list.len()
+    let damage: Damage = .None
+    for i in 0..list.len() {
+        if !same || s.pseudos[from + i].kind != list[i].kind || s.pseudos[from + i].content != list[i].content {
+            same = false
+            break
+        }
+        damage = std.num.max(damage, s.difference(s.pseudos[from + i].style, list[i].style))
+    }
+    if same {
+        for i in 0..list.len() { s.pseudos[from + i].style = list[i].style }
+        list.clear()
+        return damage
+    }
+    if count != 0 { s.pseudos.retain({ p => p.node != node }) }
+    for p in move std.mem.take(mut list) { s.set_pseudo(move p) }
+    .Rebuild
+}
