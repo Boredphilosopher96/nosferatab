@@ -338,6 +338,11 @@ sk_sp<SkImage> picture_of(uint32_t id) {
 
 // As cc's DrawImageRectOp::RasterWithFlags.
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
+  if (is_canvas(id)) {
+    // Chromium scales canvases without alpha with exact weights, and others as images.
+    sk_sp<SkImage> image = nt_sk_canvas_image(id);
+    if (image && image->isOpaque()) return canvas.drawImageRect(image, from, to, sampler(sampling != 0), nullptr, SkCanvas::kFast_SrcRectConstraint);
+  }
   auto r = ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false);
   if (!r) return;
   SkRect source = SkRect::MakeXYWH((from.x() - r->corner.x()) * r->scale.x(), (from.y() - r->corner.y()) * r->scale.y(), from.width() * r->scale.x(), from.height() * r->scale.y());
