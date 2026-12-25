@@ -55,6 +55,8 @@ typedef struct {
   nt_v8_text message, url, stack;
   uint32_t line, column; /* from 1, or 0 when unknown */
 } nt_v8_failure;
+/* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
+typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
 /* `kind` is the order of nt.script.UncaughtKind. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
 
@@ -73,6 +75,11 @@ NT_API void nt_v8_terminate(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
+/* Who made the current host call: the name of the member, the innermost place in a script, and the
+ * nearest caller in another file, if any. Walks the stack, so ask only when it matters. Returns 0 outside of a call. */
+NT_API int32_t nt_v8_caller(nt_v8_rt *, nt_v8_text *member, nt_v8_site *at, nt_v8_site *from);
+/* Where a function was written. Returns 0 for one that is not from a script. */
+NT_API int32_t nt_v8_site_of(nt_v8_rt *, nt_v8_val function, nt_v8_site *out);
 /* Copies lent text to `out` and returns the bytes written. */
 NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 

@@ -58,6 +58,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 - The engine keeps a **feature ledger** (`nt.base.Ledger`). Unsupported CSS, APIs and media are
   recorded as they are met. Every screenshot says `exact` or lists what may differ.
 - `nosferatab compare --reference chromium` runs the same page in an installed Chromium and compares.
+  It names the elements whose computed styles differ, and the boxes where the two layouts first part.
   It is optional and off by default.
 
 ### How close we will get, and when
