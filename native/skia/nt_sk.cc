@@ -324,23 +324,6 @@ SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
   if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
   return r;
 }
-// Skia walks a dashed curve in steps of half a device pixel. Far from the origin a float can't tell
-// such steps apart, and it never ends. It also makes up to a million dashes in every contour. Such a
-// path loses its dashes, as in Skia when it counts too many.
-bool dashes_fit(const SkPath &path, SkSpan<const float> dash, const SkMatrix &m) {
-  float scale = m.getMaxScale(), period = 0, length = 0, far = 0;
-  if (scale < 0) scale = 1;
-  for (float d : dash) period += d;
-  SkPoint last = {0, 0};
-  bool first = true;
-  for (SkPoint q : path.points()) {
-    far = std::max({far, std::abs(q.x()), std::abs(q.y())});
-    if (!first) length += SkPoint::Distance(last, q);
-    last = q;
-    first = false;
-  }
-  return far * scale < float(1 << 22) && length / period * float(dash.size()) < 200000;
-}
 void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
   size_t at = 11 + dashes;
@@ -357,14 +340,15 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
     if (dashes) {
       std::vector<float> dash(dashes);
       memcpy(dash.data(), p + 11 * 4, dashes * 4);
-      if (dashes_fit(path, dash, canvas.getTotalMatrix())) paint.setPathEffect(SkDashPathEffect::Make({dash.data(), dash.size()}, number(p, 9)));
+      paint.setPathEffect(SkDashPathEffect::Make({dash.data(), dash.size()}, number(p, 9)));
     }
   }
   // Skia has its own ways to draw these two, which Blink uses.
   bool alone = at < n && at + 1 + kVerbWords[word(p, at)] == n;
-  if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
+  if (dashes) draw_stroke(canvas, path, paint);
+  else if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
   else if (alone && word(p, at) == kOval) canvas.drawOval(rect_at(p, at + 1), paint);
-  else canvas.drawPath(path, paint);
+  else draw_stroke(canvas, path, paint);
 }
 SkClipOp clip_op(uint32_t flags) { return flags & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
 
