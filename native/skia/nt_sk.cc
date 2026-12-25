@@ -27,6 +27,7 @@
 #include "include/core/SkPaint.h"
 #include "include/core/SkPathBuilder.h"
 #include "include/utils/SkNoDrawCanvas.h"
+#include "include/core/SkPathUtils.h"
 #include "include/core/SkPictureRecorder.h"
 #include "include/core/SkPicture.h"
 #include "include/core/SkPixmap.h"
@@ -305,6 +306,18 @@ SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
   if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
   return r;
 }
+// Skia follows the edge of a dash more finely the larger the scale, without a limit, so thousands of them
+// on a curve can become millions of points. Beyond a scale of 1000 they keep the precision of 1000.
+void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
+  constexpr float kFinest = 1000;
+  SkMatrix m = canvas.getTotalMatrix();
+  if (!p.getPathEffect() || (!m.hasPerspective() && m.getMaxScale() <= kFinest)) return canvas.drawPath(path, p);
+  SkPathBuilder outline;
+  if (!skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(kFinest, kFinest))) return;
+  p.setPathEffect(nullptr);
+  p.setStyle(SkPaint::kFill_Style);
+  canvas.drawPath(outline.detach(), p);
+}
 SkClipOp clip_op(uint32_t flags) { return flags & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
 
 // As FloatRoundedRect::OutsetForMarginOrShadow: small radii grow less than the spread, so that
@@ -471,7 +484,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
     case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
     case kFillPath: canvas.drawPath(path_at(p, 2, n, word(p, 1)), fill(word(p, 0))); break;
-    case kStrokePath: canvas.drawPath(path_at(p, 5, n, 0), stroke_at(p, 0)); break;
+    case kStrokePath: draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
     case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
