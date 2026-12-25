@@ -1,3 +1,16 @@
+#include <stdlib.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include "nt_sk.h"
 
 #include <cmath>
@@ -743,9 +756,41 @@ void nt_sk_image_drop(uint32_t id) {
   images().rows.erase(id);
 }
 
+// For one measurement: which core each strip is drawn on, and how the thread asks to be scheduled.
+static void note_core() {
+#ifdef __APPLE__
+  static const char *mode = getenv("NT_MODE");
+  static thread_local bool set = false;
+  static std::once_flag opened;
+  static int fd = -1;
+  std::call_once(opened, [] {
+    std::string name = std::string(getenv("PWD") ? getenv("PWD") : "/tmp") + "/cores.txt";
+    fd = open(name.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    dprintf(fd, "process main-qos %x own-qos %x darwin %d nice %d\n", unsigned(qos_class_main()), unsigned(qos_class_self()),
+      getpriority(PRIO_DARWIN_PROCESS, 0), getpriority(PRIO_PROCESS, 0));
+  });
+  if (!set && mode) {
+    set = true;
+    if (!strcmp(mode, "qos")) dprintf(fd, "set-qos %d\n", pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0));
+    if (!strcmp(mode, "realtime")) {
+      mach_timebase_info_data_t base;
+      mach_timebase_info(&base);
+      auto ticks = [&](uint64_t ms) { return uint32_t(ms * 1000000 * base.denom / base.numer); };
+      thread_time_constraint_policy_data_t want = {0, ticks(5), ticks(10), 1};
+      dprintf(fd, "set-realtime %d\n", int(thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+        thread_policy_t(&want), THREAD_TIME_CONSTRAINT_POLICY_COUNT)));
+    }
+  }
+  size_t cpu = 0;
+  pthread_cpu_number_np(&cpu);
+  dprintf(fd, "%s %zu\n", pthread_main_np() ? "main" : "worker", cpu);
+#endif
+}
+
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words)) return 0;
+  note_core();
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The

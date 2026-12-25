@@ -26,6 +26,9 @@ priv struct Cast {
     /// Frames made, of which one in `every` is sent.
     made: u32
     unseen: u32
+    trace: str
+    began: u64
+    woke: u64
     /// System time in ns before which no other frame is sent.
     next: u64
 }
@@ -46,7 +49,7 @@ fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat,
     b.casts.retain({ c => c.page != page })
     b.casts.push(Cast {
         page, format, max_width, max_height, every: std.num.max(every, 1), sink: ToJpeg { tables: nt.capture.JpegTables.new(quality) }, drawn: nt.paint.Drawn.nothing(), strips: []
-        document: std.u32.MAX, paints: 0, frame: 0, made: 0, unseen: 0, next: 0
+        document: std.u32.MAX, paints: 0, frame: 0, made: 0, unseen: 0, trace: "", began: 0, woke: 0, next: 0
     })
     .Done
 }
@@ -60,26 +63,44 @@ priv fn fitted(view: nt.base.PxRect, max_width: u32, max_height: u32) -> (u32, u
     (std.num.max((w * scale).round().to_u32(), 1), std.num.max((h * scale).round().to_u32(), 1), scale)
 }
 
+/// The clock rate of the core in MHz, from a chain of 8000 steps of about 5 cycles that no
+/// compiler can shorten.
+@overflow(wrap)
+fn speed() -> u64 {
+    let x = std.perf.now_ns()
+    let t = std.perf.now_ns()
+    for _i in 0..8000u64 { x = x * 6364136223846793005 ^ x >> 29 }
+    let _ = x.black_box()
+    40_000_000 / (std.perf.now_ns() - t)
+}
+
 /// Puts the file of the page as it is now into `out`. Answers `None` when it looks as before.
 priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut encoder: nt.capture.Encoder, mut out: Vec<u8>) -> Option<nt.proto.EventKind>
     needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster }
 {
+    let before = speed()
+    let t0 = std.perf.now_ns()
     p.update()
+    let t1 = std.perf.now_ns()
     c.paints = p.times.paint.runs
     let view = view_area(p)
     let (w, h, scale) = fitted(view, c.max_width, c.max_height)
     let area = nt.paint.Tile { x: 0, y: 0, w: w.to_i32(), h: h.to_i32(), scale }
     if !c.drawn.compare(p.display, area, nt.capture.STRIP_ROWS) { return .None }
+    let t2 = std.perf.now_ns()
+    let t3 = t2
+    let strips = ""
     c.made += 1
     let is_sent = (c.made - 1) % c.every == 0
     match c.format {
         .Jpeg => {
             while c.strips.len() < c.drawn.changed.len() { c.strips.push([]) }
             c.strips.truncate(c.drawn.changed.len())
-            if !nt.paint.raster_strips(p.display, area, nt.capture.STRIP_ROWS, c.drawn.changed, mut c.strips, 1, c.sink) {
+            if !nt.paint.raster_strips(p.display, area, nt.capture.STRIP_ROWS, c.drawn.changed, mut c.strips, 1, c.sink, mut strips) {
                 c.drawn = nt.paint.Drawn.nothing()
                 return .None
             }
+            t3 = std.perf.now_ns()
             if !is_sent { return .None }
             c.sink.tables.header(w, h, mut out)
             for s in c.strips { out.push_bytes(s) }
@@ -89,10 +110,14 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut encoder: nt.capture.Enco
             if !is_sent { return .None }
             let shot = try shoot(p, nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }, scale.to_f64())
             let .Ok(s) = move shot else { return .None }
+            t3 = std.perf.now_ns()
             let done: Result<(), nt.capture.Error> = try encoder.png(s.frame(), mut out)
             if done is .Err(_) { return .None }
         }
     }
+    let n: u32 = 0
+    for x in c.drawn.changed { if x { n += 1 } }
+    let _ = c.trace.push("T woke ${c.woke} drawing ${before} done ${speed()} command ${(t0 - c.began) / 1000} update ${(t1 - t0) / 1000} style ${p.times.style.last_ms} layout ${p.times.layout.last_ms} paint ${p.times.paint.last_ms} hash ${(t2 - t1) / 1000} raster ${(t3 - t2) / 1000} file ${(std.perf.now_ns() - t3) / 1000} strips $n bytes ${out.len()}$strips\n")
     c.frame += 1
     c.unseen += 1
     let d = p.options.viewport.dpr.to_f64()
@@ -105,7 +130,7 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut encoder: nt.capture.Enco
 
 /// Sends a frame if the page changed. When it is too early for one, answers the page time for the next
 /// try. In virtual time it is never too early.
-fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
+fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
     let page = b.tabs[i].id
     let at: Option<u64> = .None
     for k in 0..b.casts.len() { if b.casts[k].page == page { at = .Some(k) } }
@@ -119,10 +144,13 @@ fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, st
     let now = std.sys.Clock.now()
     if !b.options.virtual_time && now < b.casts[k].next { return .Some(b.page_time(page) + (b.casts[k].next - now)) }
     b.casts[k].document = b.tabs[i].document
+    b.casts[k].began = b.began
+    b.casts[k].woke = b.woke
     let blob: Vec<u8> = []
     let shown = h.with({ mut p => b.casts[k].draw(mut p, mut b.encoder, mut blob) }) ?? .None
     let .Some(kind) = move shown else { return .None }
     b.casts[k].next = now + CAST_INTERVAL
+    if b.casts[k].made == 31 { let _ = try std.sys.Fs.write("${b.options.cwd}/trace-${b.casts[k].format == .Jpeg}.txt", std.bytes.of_str(b.casts[k].trace)) }
     b.events.push(nt.proto.Event { page, at: now.to_f64() / 1_000_000_000.0, kind, blob: move blob })
     .None
 }
