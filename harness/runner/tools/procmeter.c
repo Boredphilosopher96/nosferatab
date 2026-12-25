@@ -61,9 +61,14 @@ static int process_tree(pid_t root, pid_t *out) {
   return n;
 }
 
-static uint64_t memory_of(pid_t pid, uint64_t *lifetime_peak) {
+// Returns 0 when the process is gone or the system refuses to say. `*refused` tells the two apart.
+static uint64_t memory_of(pid_t pid, uint64_t *lifetime_peak, int *refused) {
   struct rusage_info_v4 info;
-  if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&info) != 0) return 0;
+  *lifetime_peak = 0;
+  if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&info) != 0) {
+    *refused = errno == EPERM;
+    return 0;
+  }
   *lifetime_peak = info.ri_lifetime_max_phys_footprint;
   return info.ri_phys_footprint;
 }
@@ -96,13 +101,16 @@ static int process_tree(pid_t root, pid_t *out) {
   return n;
 }
 
-static uint64_t memory_of(pid_t pid, uint64_t *lifetime_peak) {
+static uint64_t memory_of(pid_t pid, uint64_t *lifetime_peak, int *refused) {
   char path[64], line[256];
   unsigned long kb = 0;
   *lifetime_peak = 0;
   snprintf(path, sizeof path, "/proc/%d/smaps_rollup", pid);
   FILE *f = fopen(path, "r");
-  if (!f) return 0;
+  if (!f) {
+    *refused = errno == EACCES || errno == EPERM;
+    return 0;
+  }
   while (fgets(line, sizeof line, f))
     if (sscanf(line, "Pss: %lu", &kb) == 1) break;
   fclose(f);
@@ -155,7 +163,7 @@ int main(int argc, char **argv) {
   size_t used = 0;
   double ready_ms = -1, file_ms = -1, exit_ms = -1;
   uint64_t peak = 0;
-  int peak_procs = 0, status = 0, timed_out = 0, stopped = 0, open_pipe = 1;
+  int peak_procs = 0, unreadable = 0, status = 0, timed_out = 0, stopped = 0, open_pipe = 1;
 
   for (;;) {
     for (ssize_t n; open_pipe;) {
@@ -176,10 +184,14 @@ int main(int argc, char **argv) {
       pid_t pids[MAX_PROCS];
       int n = process_tree(child, pids);
       uint64_t sum = 0, own_peak = 0, largest = 0;
+      int refusals = 0;
       for (int k = 0; k < n; k++) {
-        sum += memory_of(pids[k], &own_peak);
+        int refused = 0;
+        sum += memory_of(pids[k], &own_peak, &refused);
+        refusals += refused;
         if (own_peak > largest) largest = own_peak;
       }
+      if (refusals > unreadable) unreadable = refusals;
       if (n > peak_procs) peak_procs = n;
       if (sum > peak) peak = sum;
       if (largest > peak) peak = largest; // the kernel's exact peak of one process beats sampling
@@ -197,7 +209,7 @@ int main(int argc, char **argv) {
   printf("{\"exitCode\":%d,\"timedOut\":%s,\"exitMs\":%.2f", stopped ? 0 : code, timed_out ? "true" : "false", exit_ms);
   if (ready_ms >= 0) printf(",\"readyMs\":%.2f", ready_ms);
   if (file_ms >= 0) printf(",\"fileMs\":%.2f", file_ms);
-  if (memory) printf(",\"peakBytes\":%llu,\"processes\":%d", (unsigned long long)peak, peak_procs);
+  if (memory) printf(",\"peakBytes\":%llu,\"processes\":%d,\"unreadable\":%d", (unsigned long long)peak, peak_procs, unreadable);
   printf("}\n");
   if (timed_out || (!stopped && code)) fprintf(stderr, "%s\n", log);
   return 0;

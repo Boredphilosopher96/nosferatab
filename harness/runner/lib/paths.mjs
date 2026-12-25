@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const HARNESS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -11,5 +13,13 @@ export const METER_SOURCE = path.join(HARNESS, 'runner', 'tools', 'procmeter.c')
 
 const OS = { darwin: 'macos', linux: 'linux' };
 export const PLATFORM = `${OS[process.platform] ?? process.platform}-${process.arch}`;
+
+// Chromium draws text differently on each macOS version, so each has its own references. CI makes the
+// committed ones. A Mac on another version uses its own once `refs` has made them.
+export const COMMITTED_REFS = 'macos-15-arm64';
+const macos = () => execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).split('.')[0].trim();
+export const OWN_REFS = process.platform === 'darwin' ? `macos-${macos()}-${process.arch}` : PLATFORM;
+export const refsPlatform = () => (process.platform === 'darwin' && !fs.existsSync(path.join(refsDir(OWN_REFS), 'manifest.json'))
+  ? COMMITTED_REFS : OWN_REFS);
 
 export const refsDir = (platform) => path.join(HARNESS, 'refs', platform);
