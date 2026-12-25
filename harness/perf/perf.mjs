@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+// Compares Nosferatab with Chromium and Lightpanda. See README.md for what each number means.
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify, parseArgs } from 'node:util';
+import { buildMeter, quantile } from '../runner/lib/bench.mjs';
+import { FIXTURES, OUT, PLATFORM } from '../runner/lib/paths.mjs';
+import { env, fetchDemo, freePort, Page, Server, subjects } from './browsers.mjs';
+
+const { values: o } = parseArgs({
+  options: {
+    browsers: { type: 'string', default: 'chrome,lightpanda' }, browser: { type: 'string' },
+    only: { type: 'string' }, runs: { type: 'string', default: '15' }, out: { type: 'string', default: path.join(OUT, 'perf.json') },
+  },
+});
+const runs = Number(o.runs);
+const exec = promisify(execFile);
+const median = (v) => quantile([...v].sort((a, b) => a - b), 0.5);
+const round = (n) => Math.round(n * 100) / 100;
+const MB = (b) => round(b / 1048576);
+
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.gif': 'image/gif' };
+// Answers from memory, so the server's disk reads don't count as the browser's time.
+async function serve(roots) {
+  const cache = new Map();
+  const server = http.createServer((req, res) => {
+    let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    if (p.endsWith('/')) p += 'index.html';
+    if (!cache.has(p)) {
+      const [, name, ...rest] = p.split('/');
+      const file = roots[name] && path.join(roots[name], ...rest);
+      cache.set(p, file && !rest.includes('..') && fs.existsSync(file) ? fs.readFileSync(file) : null);
+    }
+    const body = cache.get(p);
+    res.writeHead(body ? 200 : 404, { 'content-type': TYPES[path.extname(p)] ?? 'application/octet-stream', 'content-length': body?.length ?? 0 });
+    res.end(body);
+  });
+  const port = await freePort();
+  await new Promise((r) => server.listen(port, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${port}`, close: () => server.close() };
+}
+
+async function meter(options, argv) {
+  const { stdout } = await exec(buildMeter(), [...options, '--', ...argv], { maxBuffer: 1 << 24, env });
+  const m = JSON.parse(stdout);
+  if (m.timedOut || m.exitCode) throw new Error(`failed: ${argv.join(' ')}`);
+  return m;
+}
+const temp = async (f) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-perf-'));
+  try { return await f(dir); } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+};
+async function repeat(n, f) {
+  await f(); // fills the disk cache
+  const all = [];
+  for (let i = 0; i < n; i++) all.push(await f());
+  return all;
+}
+const withServer = async (subject, f) => {
+  const server = await Server.start(subject);
+  try { return await f(server); } finally { await server.stop(); }
+};
+
+const CAMPFIRE_READY = "document.querySelector('#product-price').textContent.length > 0 && document.querySelectorAll('#product-reviews > div').length > 0";
+const CAMPFIRE_READ = `JSON.stringify({ name: document.querySelector('#product-name').textContent, price: document.querySelector('#product-price').textContent,
+  related: [...document.querySelectorAll('#product-related > div')].map((r) => r.querySelector('h4').textContent),
+  reviews: [...document.querySelectorAll('#product-reviews > div')].map((r) => r.querySelector('p').textContent) })`;
+async function campfire(page, base) {
+  await page.create();
+  await page.goto(`${base}/demo/campfire-commerce/`);
+  await page.until(CAMPFIRE_READY);
+  const r = JSON.parse(await page.eval(CAMPFIRE_READ));
+  if (r.price !== '$244.99' || r.related.length !== 3 || r.reviews.length !== 3) throw new Error(`wrong page: ${JSON.stringify(r)}`);
+}
+
+const DOM_WORK = `(() => {
+  const time = (f) => { const t = performance.now(); f(); return performance.now() - t; };
+  const root = document.body.appendChild(document.createElement('div')), out = {};
+  out.build = time(() => { for (let i = 0; i < 20000; i++) { const d = document.createElement('div'); d.className = 'row r' + i % 10; d.setAttribute('data-i', i);
+    d.appendChild(document.createElement('span')).textContent = 'Item ' + i; root.appendChild(d); } });
+  let n = 0;
+  out.getters = time(() => { for (let k = 0; k < 20; k++) for (let e = root.firstChild; e; e = e.nextSibling) n += e.nodeType; });
+  out.select = time(() => { for (let k = 0; k < 50; k++) n += root.querySelectorAll('.r3 > span').length; });
+  out.parse = time(() => { root.innerHTML = root.innerHTML; });
+  out.script = time(() => { let s = 0; for (let j = 0; j < 100; j++) for (let i = 0; i < 100000; i++) s = (s + i * 7) % 1000003; n += s; });
+  out.n = n; root.remove(); return JSON.stringify(out);
+})()`;
+
+const PAGE_1000 = `(() => { document.head.appendChild(document.createElement('style')).textContent = '.i{display:flex;padding:4px;border:1px solid #ccc}.i.on{padding:12px;background:#fc0}';
+  for (let i = 0; i < 500; i++) { const d = document.createElement('div'); d.className = 'i'; d.appendChild(document.createElement('b')).textContent = 'Row ' + i; document.body.appendChild(d); } return document.querySelectorAll('.i').length; })()`;
+
+const suites = {
+  // Start until the first CDP answer is possible.
+  async ready(s) {
+    const t = await repeat(runs, () => temp(async (dir) => {
+      const port = await freePort(), t0 = performance.now();
+      const [cmd, ...args] = s.serve(port, dir);
+      const { spawn } = await import('node:child_process');
+      const child = spawn(cmd, args, { stdio: 'ignore', env, detached: true });
+      const net = await import('node:net');
+      for (;;) {
+        const ok = await new Promise((r) => { const c = net.connect(port, '127.0.0.1', () => { c.destroy(); r(true); }); c.on('error', () => r(false)); });
+        if (ok) break;
+        if (performance.now() - t0 > 15000) throw new Error('never ready');
+      }
+      const ms = performance.now() - t0;
+      process.kill(-child.pid, 'SIGKILL');
+      await new Promise((r) => child.on('exit', r));
+      return ms;
+    }));
+    return { readyMs: round(median(t)) };
+  },
+  // One command: start, load one page with its scripts, print the DOM, exit.
+  async oneshot(s, base) {
+    const url = `${base}/demo/campfire-commerce/`;
+    const t = await repeat(runs, () => temp((dir) => meter([], s.dump(url, dir))));
+    const m = await repeat(5, () => temp((dir) => meter(['--memory'], s.dump(url, dir))));
+    return { exitMs: round(median(t.map((x) => x.exitMs))), peakMB: MB(median(m.map((x) => x.peakBytes))) };
+  },
+  // One command: start, load, draw 1280x720, write the PNG.
+  async screenshot(s, base) {
+    if (!s.shot) return null;
+    const out = {};
+    for (const [name, url] of [['blank', 'fixtures/00-bench/blank.html'], ['card', 'fixtures/00-bench/card.html'], ['campfire', 'demo/campfire-commerce/']]) {
+      const go = (options) => temp((dir) => meter([...options, '--file', path.join(dir, s.shotFile ?? 'shot.png')], s.shot(`${base}/${url}`, dir)));
+      out[`${name}Ms`] = round(median((await repeat(runs, () => go([]))).map((x) => x.fileMs)));
+      out[`${name}PeakMB`] = MB(median((await repeat(5, () => go(['--memory']))).map((x) => x.peakBytes)));
+    }
+    return out;
+  },
+  // Lightpanda's published single page benchmark: 100 loads, each in a new context.
+  campfire: (s, base) => withServer(s, async (server) => {
+    const page = await Page.open(server), t = [];
+    const stop = server.watch();
+    for (let i = 0; i < 100; i++) {
+      const t0 = performance.now();
+      await campfire(page, base);
+      await page.destroy();
+      t.push(performance.now() - t0);
+    }
+    const peak = await stop();
+    page.close();
+    return { loadMs: round(median(t)), meanMs: round(t.reduce((a, b) => a + b) / t.length), peakMB: MB(peak.bytes), privateMB: MB(peak.privateBytes), cpuMsPerLoad: round(peak.cpuMs / 100), processes: peak.processes };
+  }),
+  // Lightpanda's published crawl, on the local copy: every page of the site, several at a time.
+  async crawl(s, base) {
+    const files = fs.readdirSync(path.join(fetchDemo(), 'amiibo')).filter((f) => f.endsWith('.html'));
+    const out = { pages: files.length };
+    for (const pool of [1, 10]) {
+      Object.assign(out, await withServer(s, async (server) => {
+        const queue = [...files], stop = server.watch(), t0 = performance.now();
+        await Promise.all(Array.from({ length: pool }, async () => {
+          const page = await Page.open(server);
+          await page.create();
+          for (let f; (f = queue.pop());) {
+            await page.goto(`${base}/demo/amiibo/${f}`);
+            await page.until("document.querySelectorAll('#nav a').length === 2");
+          }
+          page.close();
+        }));
+        const ms = performance.now() - t0, peak = await stop();
+        return { [`pool${pool}MsPerPage`]: round(ms / files.length), [`pool${pool}PeakMB`]: MB(peak.bytes), [`pool${pool}CpuMsPerPage`]: round(peak.cpuMs / files.length) };
+      }));
+    }
+    return out;
+  },
+  // Memory of 1, 10 and 50 open pages, each in its own context, two seconds after loading.
+  many: (s, base) => withServer(s, async (server) => {
+    const out = {}, open = [];
+    const settle = () => new Promise((r) => setTimeout(r, 2000));
+    out.idleMB = MB((await server.memory()).bytes);
+    for (const n of [1, 10, 50]) {
+      while (open.length < n) { const p = await Page.open(server); await campfire(p, base); open.push(p); }
+      await settle();
+      const m = await server.memory();
+      out[`pages${n}MB`] = MB(m.bytes);
+      out[`pages${n}PrivateMB`] = MB(m.privateBytes);
+    }
+    out.perPageMB = round((out.pages50MB - out.pages10MB) / 40);
+    for (const p of open) p.close();
+    return out;
+  }),
+  // The agent's loop on one open page: change a class, then ask for a box or for pixels.
+  update: (s, base) => withServer(s, async (server) => {
+    const page = await Page.open(server);
+    await page.create();
+    await page.goto(`${base}/fixtures/00-bench/blank.html`);
+    await page.eval(PAGE_1000);
+    const loop = async (n, f) => { const t = []; for (let i = 0; i < n + 10; i++) { const t0 = performance.now(); await f(i); if (i >= 10) t.push(performance.now() - t0); } return round(median(t)); };
+    const out = { evaluateMs: await loop(300, () => page.eval('1')) };
+    out.changeAndMeasureMs = await loop(300, (i) => page.eval(`document.querySelectorAll('.i')[${i % 20}].classList.toggle('on'); document.body.lastElementChild.getBoundingClientRect().top`));
+    out.layoutMs = round(await page.eval(`(() => { const e = document.querySelectorAll('.i')[3], l = document.body.lastElementChild; let s = 0; const t = performance.now();
+      for (let i = 0; i < 200; i++) { e.classList.toggle('on'); s += l.getBoundingClientRect().top; } return (performance.now() - t) / 200; })()`));
+    if (s.pixels) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+      out.changeAndScreenshotMs = await loop(60, async (i) => {
+        await page.eval(`document.querySelectorAll('.i')[${i % 20}].classList.toggle('on')`);
+        await page.send('Page.captureScreenshot', { format: 'png' });
+      });
+    }
+    page.close();
+    return out;
+  }),
+  // DOM and script work inside the page, with nothing drawn. Best of 5.
+  dom: (s, base) => withServer(s, async (server) => {
+    const page = await Page.open(server);
+    await page.create();
+    await page.goto(`${base}/fixtures/00-bench/blank.html`);
+    const all = [];
+    for (let i = 0; i < 5; i++) all.push(JSON.parse(await page.eval(DOM_WORK)));
+    page.close();
+    return Object.fromEntries(['build', 'getters', 'select', 'parse', 'script'].map((k) => [`${k}Ms`, round(Math.min(...all.map((a) => a[k])))]));
+  }),
+};
+
+const wanted = o.only?.split(',') ?? Object.keys(suites);
+const web = await serve({ demo: fetchDemo(), fixtures: FIXTURES });
+const result = { platform: PLATFORM, cpu: os.cpus()[0]?.model, cores: os.cpus().length, os: os.release(), load: os.loadavg(), runs, date: new Date().toISOString(), browsers: {} };
+for (const s of await subjects(o.browsers.split(','), o.browser)) {
+  const r = (result.browsers[s.name] = {});
+  for (const name of wanted) {
+    try { r[name] = await suites[name](s, web.url); } catch (e) { r[name] = { error: e.message }; }
+    console.error(s.id, name, JSON.stringify(r[name]));
+  }
+}
+web.close();
+fs.mkdirSync(path.dirname(o.out), { recursive: true });
+fs.writeFileSync(o.out, `${JSON.stringify(result, null, 1)}\n`);
+const names = Object.keys(result.browsers), rows = [];
+for (const suite of wanted) {
+  const keys = new Set(names.flatMap((n) => Object.keys(result.browsers[n][suite] ?? {})));
+  for (const k of keys) rows.push(`| ${suite} ${k} | ${names.map((n) => result.browsers[n][suite]?.[k] ?? '-').join(' | ')} |`);
+}
+console.log([`| Metric | ${names.join(' | ')} |`, `| --- |${' ---: |'.repeat(names.length)}`, ...rows].join('\n'));
+process.exit(0);
