@@ -95,6 +95,23 @@ const DOM_WORK = `(() => {
 const PAGE_1000 = `(() => { document.head.appendChild(document.createElement('style')).textContent = '.i{display:flex;padding:4px;border:1px solid #ccc}.i.on{padding:12px;background:#fc0}';
   for (let i = 0; i < 500; i++) { const d = document.createElement('div'); d.className = 'i'; d.appendChild(document.createElement('b')).textContent = 'Row ' + i; document.body.appendChild(d); } return document.querySelectorAll('.i').length; })()`;
 
+// Memory of 1, 10 and 50 open pages, each in its own context, two seconds after loading.
+const many = (s, load) => withServer(s, async (server) => {
+  const out = {}, open = [];
+  const settle = () => new Promise((r) => setTimeout(r, 2000));
+  out.idleMB = MB((await server.memory()).bytes);
+  for (const n of [1, 10, 50]) {
+    while (open.length < n) { const p = await Page.open(server); await load(p); open.push(p); }
+    await settle();
+    const m = await server.memory();
+    out[`pages${n}MB`] = MB(m.bytes);
+    out[`pages${n}PrivateMB`] = MB(m.privateBytes);
+  }
+  out.perPageMB = round((out.pages50MB - out.pages10MB) / 40);
+  for (const p of open) p.close();
+  return out;
+});
+
 const suites = {
   // Start until the first CDP answer is possible.
   async ready(s) {
@@ -170,22 +187,9 @@ const suites = {
     }
     return out;
   },
-  // Memory of 1, 10 and 50 open pages, each in its own context, two seconds after loading.
-  many: (s, base) => withServer(s, async (server) => {
-    const out = {}, open = [];
-    const settle = () => new Promise((r) => setTimeout(r, 2000));
-    out.idleMB = MB((await server.memory()).bytes);
-    for (const n of [1, 10, 50]) {
-      while (open.length < n) { const p = await Page.open(server); await campfire(p, base); open.push(p); }
-      await settle();
-      const m = await server.memory();
-      out[`pages${n}MB`] = MB(m.bytes);
-      out[`pages${n}PrivateMB`] = MB(m.privateBytes);
-    }
-    out.perPageMB = round((out.pages50MB - out.pages10MB) / 40);
-    for (const p of open) p.close();
-    return out;
-  }),
+  many: (s, base) => many(s, (page) => campfire(page, base)),
+  // The same with a static page that needs no requests from scripts, but has a style sheet and a web font.
+  cards: (s, base) => many(s, async (page) => { await page.create(); await page.goto(`${base}/fixtures/00-bench/card.html`); }),
   // The agent's loop on one open page: change a class, then ask for a box or for pixels.
   update: (s, base) => withServer(s, async (server) => {
     const page = await Page.open(server);

@@ -23,6 +23,7 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `campfire` | Lightpanda's published test: load a shop page with two requests 100 times, each in a new context | both |
 | `crawl` | Lightpanda's published crawl of 939 pages, over 1 and 10 connections, from a local copy | both |
 | `many` | Memory with 0, 1, 10 and 50 pages open, 2 seconds after loading | both |
+| `cards` | The same memory with a static page: a style sheet and a web font, no script | both |
 | `update` | Change a class on an open page of 1,000 elements, then read a box or take a screenshot | both, pixels only Chromium |
 | `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
 | `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
