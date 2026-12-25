@@ -1,0 +1,342 @@
+/// JPEG for the live view of CDP. The picture is made of strips that are compressed on their own, at
+/// the same time or at different times, and then joined. A strip that did not change keeps its bytes.
+///
+/// Baseline, 4:2:0, with the example tables of the standard, as Chromium's encoder makes them. Every
+/// 16 rows end with a restart marker, after which nothing depends on what came before.
+namespace nt.capture
+
+/// Tables for one quality, shared by all strips.
+pub struct JpegTables {
+    /// Divisors in the order of the file, brightness then color.
+    steps: [[u8; 64]; 2]
+    /// What to multiply the outputs of [[transform]] by, which come out mirrored on the diagonal.
+    scales: [[f32; 64]; 2]
+}
+
+/// From row by row to the order of the file.
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+/// The same for a block that is mirrored on its diagonal.
+priv const MIRRORED: [u8; 64] = mirrored()
+priv fn mirrored() -> [u8; 64] {
+    let out = [0u8; 64]
+    for i in 0..64u64 { out[i] = ZIGZAG[i] % 8 * 8 + ZIGZAG[i] / 8 }
+    out
+}
+
+priv const LUMA_STEPS: [u8; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99
+]
+priv const CHROMA_STEPS: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
+]
+
+// Huffman tables: how many codes have each length, then the symbols in order.
+priv const DC_COUNTS: [[u8; 16]; 2] = [[0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]]
+priv const DC_SYMBOLS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+priv const AC_COUNTS: [[u8; 16]; 2] = [[0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125], [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]]
+priv const AC_SYMBOLS: [[u8; 162]; 2] = [
+    [
+        0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32
+        0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16
+        0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45
+        0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69
+        0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94
+        0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6
+        0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8
+        0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8
+        0xf9, 0xfa
+    ]
+    [
+        0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81
+        0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34
+        0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44
+        0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68
+        0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92
+        0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4
+        0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6
+        0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8
+        0xf9, 0xfa
+    ]
+]
+
+/// Code and length of every symbol, as `code << 8 | length`.
+priv fn codes(counts: [u8; 16], symbols: [u8]) -> [u32; 256] {
+    let out = [0u32; 256]
+    let code: u32 = 0
+    let k: u64 = 0
+    for i in 0..16u64 {
+        for _j in 0..counts[i] {
+            out[symbols[k].to_u64()] = code << 8 | (i + 1).to_u32()
+            code += 1
+            k += 1
+        }
+        code <<= 1
+    }
+    out
+}
+priv const DC_CODES: [[u32; 256]; 2] = [codes(DC_COUNTS[0], DC_SYMBOLS), codes(DC_COUNTS[1], DC_SYMBOLS)]
+priv const AC_CODES: [[u32; 256]; 2] = [codes(AC_COUNTS[0], AC_SYMBOLS[0]), codes(AC_COUNTS[1], AC_SYMBOLS[1])]
+
+/// `quality` from 1 to 100, on the scale of the IJG library.
+pub fn JpegTables.new(quality: u32) -> JpegTables {
+    let q = std.num.clamp(quality, 1, 100)
+    let percent = if q < 50 { 5000 / q } else { 200 - q * 2 }
+    // The transform leaves out these factors: sqrt(2) cos(k pi / 16), and 1 for k = 0.
+    let left = [1.0f32, 1.3870399, 1.306563, 1.1758756, 1.0, 0.785694958, 0.541196100, 0.275899379]
+    let t = JpegTables { steps: [[0u8; 64]; 2], scales: [[0.0f32; 64]; 2] }
+    for c in 0..2u64 {
+        for i in 0..64u64 {
+            let from = ZIGZAG[i].to_u64()
+            let base = if c == 0 { LUMA_STEPS[from] } else { CHROMA_STEPS[from] }
+            let step = std.num.clamp((base.to_u32() * percent + 50) / 100, 1, 255)
+            t.steps[c][i] = step.to_u8()
+            t.scales[c][MIRRORED[i].to_u64()] = 1.0 / (step.to_f32() * left[from / 8] * left[from % 8] * 8.0)
+        }
+    }
+    t
+}
+
+/// Everything before the first strip.
+pub fn JpegTables.header(t: JpegTables, width: u32, height: u32, mut out: Vec<u8>) {
+    out.push_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+    for c in 0..2u64 {
+        out.push_bytes([0xffu8, 0xdb, 0, 67, c.to_u8()])
+        out.push_bytes(t.steps[c])
+    }
+    out.push_bytes([0xffu8, 0xc0, 0, 17, 8])
+    out.push_u16_be(height.to_u16())
+    out.push_u16_be(width.to_u16())
+    out.push_bytes([3u8, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1])
+    for c in 0..2u64 {
+        out.push_bytes([0xffu8, 0xc4, 0, 31, c.to_u8()])
+        out.push_bytes(DC_COUNTS[c])
+        out.push_bytes(DC_SYMBOLS)
+        out.push_bytes([0xffu8, 0xc4, 0, 181, 0x10 | c.to_u8()])
+        out.push_bytes(AC_COUNTS[c])
+        out.push_bytes(AC_SYMBOLS[c])
+    }
+    out.push_bytes([0xffu8, 0xdd, 0, 4])
+    out.push_u16_be(((width + 15) / 16).to_u16())
+    out.push_bytes([0xffu8, 0xda, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])
+}
+
+/// Ends the picture after its last strip, whose last marker gives way to the end marker.
+pub fn end_jpeg(mut out: Vec<u8>) {
+    let n = out.len()
+    out[n - 1] = 0xd9
+}
+
+/// Compresses the rows of strip `strip` of [[STRIP_ROWS]] each to the end of `out`. `pixels` are
+/// opaque R G B A without padding.
+pub fn JpegTables.strip(t: JpegTables, pixels: [u8], width: u32, strip: u32, mut out: Vec<u8>) {
+    let w = width.to_u64()
+    let h = pixels.len() / (w * 4)
+    let wide = (w + 15) & ~15u64
+    let luma: Vec<u8> = Vec.filled(wide * 16, 0u8)
+    let chroma: Vec<u8> = Vec.filled(wide * 8, 0u8)
+    // One row that is as wide as the blocks, for pictures that are not.
+    let edges: Vec<u8> = Vec.filled(if wide == w { 0 } else { wide * 8 }, 0u8)
+    let b = JpegBits { hold: 0, count: 0 }
+    let part: u32 = 0
+    let y: u64 = 0
+    while y < h {
+        for i in 0..8u64 {
+            // Past the bottom and right edges the last pixels repeat.
+            let a = std.num.min(y + i * 2, h - 1) * w * 4
+            let c = std.num.min(y + i * 2 + 1, h - 1) * w * 4
+            if wide == w {
+                planes_of(pixels[a..a + w * 4], pixels[c..c + w * 4], i, wide, mut luma, mut chroma)
+            } else {
+                let both = edges.view_of_mut()
+                widen(pixels[a..a + w * 4], mut both[0..wide * 4])
+                widen(pixels[c..c + w * 4], mut both[wide * 4..wide * 8])
+                planes_of(both[0..wide * 4], both[wide * 4..wide * 8], i, wide, mut luma, mut chroma)
+            }
+        }
+        let last = [0i32; 3]
+        for x in 0..wide / 16 { square(t, luma, chroma, x * 16, wide, mut last, mut b, mut out) }
+        b.pad(mut out)
+        out.push(0xff)
+        out.push(0xd0 + ((strip * (STRIP_ROWS / 16) + part) % 8).to_u8())
+        part += 1
+        y += 16
+    }
+}
+
+priv fn planes_of(top: [u8], bottom: [u8], i: u64, wide: u64, mut luma: [u8], mut chroma: [u8]) {
+    luma_line(JPEG, top, mut luma[i * 2 * wide..(i * 2 + 1) * wide])
+    luma_line(JPEG, bottom, mut luma[(i * 2 + 1) * wide..(i * 2 + 2) * wide])
+    chroma_line(JPEG, top, bottom, mut chroma[i * wide..(i + 1) * wide])
+}
+
+priv fn widen(from: [u8], mut to: [u8]) {
+    let n = from.len()
+    let _ = std.slice.copy_bytes(mut to[0..n], from)
+    for i in n..to.len() { to[i] = from[n - 4 + i % 4] }
+}
+
+/// One 16 by 16 square: four blocks of brightness, one each of blue and red.
+@overflow(wrap)
+priv fn square(t: JpegTables, luma: [u8], chroma: [u8], x: u64, wide: u64, mut last: [i32; 3], mut b: JpegBits, mut out: Vec<u8>) {
+    if is_plain(luma, chroma, x, wide) {
+        // Most of a page is plain. Such a block is its average and nothing else.
+        let v = level(t.scales[0][0], luma[x])
+        dc(0, v - last[0], mut b, mut out)
+        end_block(0, mut b, mut out)
+        for _i in 0..3u32 {
+            dc(0, 0, mut b, mut out)
+            end_block(0, mut b, mut out)
+        }
+        last[0] = v
+        for c in 0..2u64 {
+            let u = level(t.scales[1][0], chroma[x + c])
+            dc(1, u - last[c + 1], mut b, mut out)
+            end_block(1, mut b, mut out)
+            last[c + 1] = u
+        }
+        return
+    }
+    let f = [0.0f32; 64]
+    for k in 0..4u64 {
+        let from = x + k % 2 * 8 + k / 2 * 8 * wide
+        for r in 0..8u64 { for i in 0..8u64 { f[r * 8 + i] = luma[from + r * wide + i].to_f32() - 128.0 } }
+        block_out(t.scales[0], 0, mut f, mut last[0], mut b, mut out)
+    }
+    for c in 0..2u64 {
+        for r in 0..8u64 { for i in 0..8u64 { f[r * 8 + i] = chroma[x + r * wide + i * 2 + c].to_f32() - 128.0 } }
+        block_out(t.scales[1], 1, mut f, mut last[c + 1], mut b, mut out)
+    }
+}
+
+@inline priv fn is_plain(luma: [u8], chroma: [u8], x: u64, wide: u64) -> bool {
+    let first = std.simd.u8x16.splat(luma[x])
+    let differs = std.simd.u8x16.splat(0)
+    for r in 0..16u64 { differs = differs | (std.simd.u8x16.load(luma, x + r * wide) ^ first) }
+    if (differs == 0u8).bitmask() != 0xffff { return false }
+    let (u, v) = (chroma[x], chroma[x + 1])
+    let color = std.simd.u8x16.from_array([u, v, u, v, u, v, u, v, u, v, u, v, u, v, u, v])
+    for r in 0..8u64 { differs = differs | (std.simd.u8x16.load(chroma, x + r * wide) ^ color) }
+    (differs == 0u8).bitmask() == 0xffff
+}
+
+/// The average of a block whose 64 samples are all `v`.
+@inline priv fn level(scale: f32, v: u8) -> i32 { ((v.to_f32() - 128.0) * 64.0 * scale + 16384.5).to_i32() - 16384 }
+
+/// The forward transform of Arai, Agui and Nakajima on eight columns at once.
+@inline priv fn eight(mut v: [simd<f32, 8>; 8]) {
+    let t0 = v[0] + v[7]
+    let t7 = v[0] - v[7]
+    let t1 = v[1] + v[6]
+    let t6 = v[1] - v[6]
+    let t2 = v[2] + v[5]
+    let t5 = v[2] - v[5]
+    let t3 = v[3] + v[4]
+    let t4 = v[3] - v[4]
+    let a = t0 + t3
+    let d = t0 - t3
+    let b = t1 + t2
+    let c = t1 - t2
+    v[0] = a + b
+    v[4] = a - b
+    let z1 = (c + d) * std.simd.f32x8.splat(0.707106781)
+    v[2] = d + z1
+    v[6] = d - z1
+    let e = t4 + t5
+    let g = t5 + t6
+    let h = t6 + t7
+    let z5 = (e - h) * std.simd.f32x8.splat(0.382683433)
+    let z2 = e * std.simd.f32x8.splat(0.541196100) + z5
+    let z4 = h * std.simd.f32x8.splat(1.306562965) + z5
+    let z3 = g * std.simd.f32x8.splat(0.707106781)
+    let z11 = t7 + z3
+    let z13 = t7 - z3
+    v[5] = z13 + z2
+    v[3] = z13 - z2
+    v[1] = z11 + z4
+    v[7] = z11 - z4
+}
+
+priv fn transform(mut f: [f32; 64], scales: [f32; 64], mut out: [i32; 64]) {
+    let v = [std.simd.f32x8.splat(0.0); 8]
+    for i in 0..8u64 { v[i] = std.simd.f32x8.load_slice(f, i * 8) }
+    eight(mut v)
+    for i in 0..8u64 {
+        let row = std.simd.f32x8.to_array(v[i])
+        for j in 0..8u64 { f[j * 8 + i] = row[j] }
+    }
+    for i in 0..8u64 { v[i] = std.simd.f32x8.load_slice(f, i * 8) }
+    eight(mut v)
+    // Adding this makes every number positive, so that cutting off rounds.
+    let half = std.simd.f32x8.splat(16384.5)
+    let back = std.simd.i32x8.splat(16384)
+    for i in 0..8u64 {
+        let q = std.simd.f32x8.to_i32(v[i] * std.simd.f32x8.load_slice(scales, i * 8) + half)
+        std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_sub(q, back), mut out, i * 8)
+    }
+}
+
+@overflow(wrap)
+priv fn block_out(scales: [f32; 64], table: u64, mut f: [f32; 64], mut last: i32, mut b: JpegBits, mut out: Vec<u8>) {
+    let q = [0i32; 64]
+    transform(mut f, scales, mut q)
+    dc(table, q[0] - last, mut b, mut out)
+    last = q[0]
+    let zeros: u32 = 0
+    for i in 1..64u64 {
+        let v = q[MIRRORED[i].to_u64()]
+        if v == 0 {
+            zeros += 1
+            continue
+        }
+        while zeros > 15 {
+            b.put(AC_CODES[table][0xf0], mut out)
+            zeros -= 16
+        }
+        let size = 32 - v.abs().to_u32().leading_zeros()
+        b.put(AC_CODES[table][(zeros << 4 | size).to_u64()], mut out)
+        b.bits(low_bits(v, size), size, mut out)
+        zeros = 0
+    }
+    if zeros > 0 { end_block(table, mut b, mut out) }
+}
+
+/// A negative number is written as itself minus one, cut to its size.
+@inline @overflow(wrap)
+priv fn low_bits(v: i32, size: u32) -> u32 { (if v < 0 { v - 1 } else { v }).to_u32() & ((1u32 << size) - 1) }
+
+@inline priv fn dc(table: u64, diff: i32, mut b: JpegBits, mut out: Vec<u8>) {
+    let size = 32 - diff.abs().to_u32().leading_zeros()
+    b.put(DC_CODES[table][size.to_u64()], mut out)
+    if size > 0 { b.bits(low_bits(diff, size), size, mut out) }
+}
+@inline priv fn end_block(table: u64, mut b: JpegBits, mut out: Vec<u8>) { b.put(AC_CODES[table][0], mut out) }
+
+/// The last `count` bits of `hold` wait to be written.
+priv struct JpegBits { hold: u64, count: u32 }
+
+@inline priv fn JpegBits.put(mut b: JpegBits, code: u32, mut out: Vec<u8>) { b.bits(code >> 8, code & 255, mut out) }
+@inline priv fn JpegBits.bits(mut b: JpegBits, v: u32, n: u32, mut out: Vec<u8>) {
+    b.hold = b.hold << n.to_u64() | v.to_u64()
+    b.count += n
+    if b.count >= 32 { b.spill(mut out) }
+}
+@inline(never) priv fn JpegBits.spill(mut b: JpegBits, mut out: Vec<u8>) {
+    while b.count >= 8 {
+        b.count -= 8
+        let v = (b.hold >> b.count.to_u64()).to_u8()
+        out.push(v)
+        if v == 0xff { out.push(0) }
+    }
+}
+/// Fills the last byte with ones.
+priv fn JpegBits.pad(mut b: JpegBits, mut out: Vec<u8>) {
+    b.bits(127, 7, mut out)
+    b.spill(mut out)
+    b.hold = 0
+    b.count = 0
+}
