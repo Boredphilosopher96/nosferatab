@@ -117,6 +117,7 @@ def record(c):
     r |= (gc == 17) << 35                      # private use
     r |= likely_script(c) << 36
     r |= (0xD800 <= c <= 0xDFFF) << 37
+    r |= (script_of(c) in (COMMON, INHERITED)) << 38
     return records.setdefault(r, len(records))
 
 starts, values, pages = [], [], []
