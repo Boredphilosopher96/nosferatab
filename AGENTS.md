@@ -43,5 +43,9 @@ Work inside your package's directory. To change another package's public types, 
 work, re-run only the tests that failed. Keep pull requests small and self-contained. A change that
 lowers a fixture's score says so and why.
 
+CI always runs on Linux. It runs on macOS arm64 for `native/`, `app/`, `tools/`, manifests and workflow
+changes, for any pull request labeled `macos`, and after every merge to `main`. Whoever merged fixes
+`main` first when that run is red.
+
 Blood is pre-alpha: `blood guide` is the authority on syntax, and
 [docs/blood-notes.md](docs/blood-notes.md) lists what we learned the hard way. Add to it.
