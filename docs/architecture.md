@@ -170,6 +170,17 @@ flowchart LR
   doc -.change log.-> style
 ```
 
+### Device pixels
+
+**At a device pixel ratio of 2, where does a 0.5 px border go?** If layout works in CSS px and the
+raster scales by 2, boxes snap to whole CSS px and that border disappears or doubles. Chromium
+applies the ratio first, so a CSS px is just another unit, and snapping happens on real pixels.
+
+We do the same. Style multiplies lengths and font sizes by the ratio as it computes them. Layout,
+paint and raster know only device px. Whatever answers in CSS px divides on the way out:
+`getBoundingClientRect`, `getComputedStyle`, input coordinates, `geometry.json`, and the agent
+commands. That conversion belongs to `nt.page`, in one place. At a ratio of 1, nothing changes.
+
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
 new styles give a `Damage`, and the damage says which arrows run again.
