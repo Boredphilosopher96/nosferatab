@@ -12,6 +12,7 @@
 # Run it again after fixing whatever it stops at. It takes about 4 minutes, and longer when the pull
 # request needs a macOS runner, so run it in the background.
 set -euo pipefail
+{ # Bash reads all of a block before running it, so merging a newer version of this file is harmless.
 cd "$(git rev-parse --show-toplevel)"
 export PATH="$HOME/.local/blood:$PATH"
 
@@ -121,3 +122,5 @@ say "#$number is merged as ${merged:0:8}. Waiting for Linux on main"
 sleep 5
 checks "$merged" linux || stop "main is red after your merge. You post the only fix, now. Others wait for it"
 say "main is green"
+exit 0
+}
