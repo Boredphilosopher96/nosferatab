@@ -40,14 +40,16 @@ export async function fetchChromium(product = 'chrome') {
 }
 
 // Flags that remove machine-dependent rendering: software raster, sRGB, grayscale text, no scrollbars.
-export function chromiumFlags(profileDir) {
+// The scale is set for the whole browser and not only emulated per page. Font metrics depend on a
+// process-wide scale, and emulation alone can reach a new process after its first layout.
+export function chromiumFlags(profileDir, dpr) {
   const flags = [
     '--headless', '--disable-gpu', '--force-color-profile=srgb', '--disable-lcd-text', '--hide-scrollbars',
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync',
     '--disable-background-networking', '--disable-component-update', '--disable-breakpad', '--mute-audio',
     '--disable-default-apps', '--disable-search-engine-choice-screen', '--metrics-recording-only',
     '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND', // nothing the harness loads needs a network
-    '--password-store=basic', '--use-mock-keychain', `--user-data-dir=${profileDir}`,
+    '--password-store=basic', '--use-mock-keychain', `--user-data-dir=${profileDir}`, `--force-device-scale-factor=${dpr}`,
   ];
   // Hinting exists only on Linux, and hosted Linux runners and containers block Chromium's sandbox.
   // Only the harness's own local fixtures are ever loaded.
@@ -64,10 +66,12 @@ const SETTLE = `(async () => {
 })()`;
 
 export class Chromium {
-  static async launch() {
+  // Every capture of one browser must use the device pixel ratio it was launched with.
+  static async launch(dpr) {
     const self = new Chromium();
+    self.dpr = dpr;
     self.profile = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-profile-'));
-    self.child = spawn(await fetchChromium(), [...chromiumFlags(self.profile), '--remote-debugging-pipe'],
+    self.child = spawn(await fetchChromium(), [...chromiumFlags(self.profile, dpr), '--remote-debugging-pipe'],
       { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
     self.pending = new Map();
     self.listeners = new Set();
@@ -116,6 +120,7 @@ export class Chromium {
 
   // Returns { png, snapshot, problems }. Problems are page errors and failed loads, which mean a broken fixture.
   async capture({ url, width, height, dpr }, { css, timeout = 20000 } = {}) {
+    if (dpr !== this.dpr) throw new Error(`this browser runs at ${this.dpr}x, not ${dpr}x`);
     const { browserContextId } = await this.send('Target.createBrowserContext');
     const { targetId } = await this.send('Target.createTarget', { url: 'about:blank', browserContextId });
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true });

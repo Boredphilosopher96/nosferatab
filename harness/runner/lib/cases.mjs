@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { FIXTURES, SNAPSHOT_SCRIPT } from './paths.mjs';
+import { CAPTURE_MODULE, FIXTURES, SNAPSHOT_SCRIPT } from './paths.mjs';
 
 const DEFAULT_VIEWPORT = '800x600';
 
@@ -58,9 +58,9 @@ function* walk(dir) {
   }
 }
 
-// Hash of everything a reference depends on: the fixture, the shared assets and the snapshot format.
+// Hash of everything a reference depends on: the fixture, the shared assets and how pages are captured.
 export function sourceHasher(root = FIXTURES) {
-  const shared = crypto.createHash('sha256').update(fs.readFileSync(SNAPSHOT_SCRIPT));
+  const shared = crypto.createHash('sha256').update(fs.readFileSync(SNAPSHOT_SCRIPT)).update(fs.readFileSync(CAPTURE_MODULE));
   const assets = path.join(root, 'assets');
   if (fs.existsSync(assets)) {
     for (const f of walk(assets)) shared.update(path.relative(root, f)).update(fs.readFileSync(f));

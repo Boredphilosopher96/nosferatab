@@ -6,6 +6,7 @@ export const FIXTURES = path.join(HARNESS, 'fixtures');
 export const CACHE = process.env.HARNESS_CACHE || path.join(HARNESS, '.cache');
 export const OUT = path.join(HARNESS, 'out');
 export const SNAPSHOT_SCRIPT = path.join(HARNESS, 'runner', 'lib', 'snapshot.js');
+export const CAPTURE_MODULE = path.join(HARNESS, 'runner', 'lib', 'chromium.mjs');
 export const METER_SOURCE = path.join(HARNESS, 'runner', 'tools', 'procmeter.c');
 
 const OS = { darwin: 'macos', linux: 'linux' };

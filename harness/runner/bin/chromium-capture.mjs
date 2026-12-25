@@ -27,7 +27,7 @@ try {
 } catch (e) { console.error(e.message); process.exit(2); }
 
 const css = options['inject-css'] && fs.readFileSync(options['inject-css'], 'utf8');
-const browser = await Chromium.launch();
+const browser = await Chromium.launch(options.dpr);
 try {
   const { png, snapshot, problems } = await browser.capture({ url, ...options }, { css });
   for (const p of problems) console.error(p);

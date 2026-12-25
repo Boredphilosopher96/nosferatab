@@ -20,7 +20,7 @@ export function writeCapture(dir, { png, snapshot }) {
   fs.writeFileSync(path.join(dir, 'styles.json'), formatDoc(snapshot.styles));
 }
 
-const osVersion = () => (process.platform === 'darwin'
+export const osVersion = () => (process.platform === 'darwin'
   ? execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).trim() : os.release());
 
 export function readManifest(platform) {
@@ -48,26 +48,28 @@ export async function generate(cases, { all, log = () => {} }) {
   const dir = refsDir(PLATFORM);
   const hash = sourceHasher();
   const previous = readManifest(PLATFORM);
-  const browser = await Chromium.launch();
   const broken = [];
   const entries = {};
-  try {
-    for (const c of cases) {
-      const first = await browser.capture(c);
-      const second = await browser.capture(c);
-      const problems = [...first.problems];
-      if (!first.png.equals(second.png) || JSON.stringify(first.snapshot) !== JSON.stringify(second.snapshot)) {
-        problems.push('two captures of the same page differ');
+  for (const dpr of new Set(cases.map((c) => c.dpr))) {
+    const browser = await Chromium.launch(dpr);
+    try {
+      for (const c of cases.filter((x) => x.dpr === dpr)) {
+        const first = await browser.capture(c);
+        const second = await browser.capture(c);
+        const problems = [...first.problems];
+        if (!first.png.equals(second.png) || JSON.stringify(first.snapshot) !== JSON.stringify(second.snapshot)) {
+          problems.push('two captures of the same page differ');
+        }
+        if (problems.length) { broken.push(c.id); log(`BROKEN ${c.id}: ${problems.join('; ')}`); continue; }
+        const target = path.join(dir, c.id);
+        fs.rmSync(target, { recursive: true, force: true });
+        writeCapture(target, first);
+        entries[c.id] = hash(c);
+        log(`wrote ${c.id}`);
       }
-      if (problems.length) { broken.push({ id: c.id, problems }); log(`BROKEN ${c.id}: ${problems.join('; ')}`); continue; }
-      const target = path.join(dir, c.id);
-      fs.rmSync(target, { recursive: true, force: true });
-      writeCapture(target, first);
-      entries[c.id] = hash(c);
-      log(`wrote ${c.id}`);
-    }
-  } finally { await browser.close(); }
-  if (broken.length) throw new Error(`these fixtures can't be used as references: ${broken.map((b) => b.id).join(', ')}`);
+    } finally { await browser.close(); }
+  }
+  if (broken.length) throw new Error(`these fixtures can't be used as references: ${broken.join(', ')}`);
   if (all) {
     for (const id of Object.keys(previous?.cases ?? {})) {
       if (!entries[id]) fs.rmSync(path.join(dir, id), { recursive: true, force: true });
