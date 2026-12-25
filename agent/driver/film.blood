@@ -1,0 +1,219 @@
+/// Video of a page, recorded while commands and scripts change it.
+///
+/// A picture is only taken when the page changed, and only the strips that changed are drawn again.
+/// Frames carry page time, so a page that rests costs nothing, and a run in virtual time plays at the
+/// speed that its scripts saw.
+///
+/// In real time the page never waits: while the encoder is busy a picture is left out, and the next
+/// one shows everything that is new. Virtual time stands still meanwhile, so there every frame is kept.
+namespace nt.driver
+
+/// What VideoToolbox takes at most.
+priv const MAX_FILM_WIDTH: f32 = 4096.0
+priv const MAX_FILM_HEIGHT: f32 = 2304.0
+priv const MAX_FPS: u32 = 120
+
+priv struct Film {
+    page: u32
+    path: str
+    movie: nt.capture.Movie
+    /// The newest picture, always complete.
+    planes: nt.capture.Planes
+    sheet: nt.capture.Sheet
+    /// The viewport at the start and the film px of one of its px. Another viewport is fitted in.
+    view: nt.base.PxRect
+    scale: f32
+    hasher: nt.paint.Hasher
+    /// Of the strips in `planes`.
+    drawn: Vec<u64>
+    hashes: Vec<u64>
+    wanted: Vec<bool>
+    /// The document, its time when last asked, and the film time then, in ns.
+    document: u32
+    clock: u64
+    now: u64
+    /// How often the document had been painted when it was drawn into `planes`.
+    paints: u32
+    /// `planes` holds something that the movie doesn't.
+    unsent: bool
+    /// Between frames, and the earliest film time for the next one, in ns.
+    interval: u64
+    next: u64
+    skipped: u32
+    /// Waits to be written.
+    out: Vec<u8>
+    failed: bool
+}
+
+/// Converts strips for the video encoder.
+priv struct ToPlanes { }
+impl nt.paint.Sink<u8> for ToPlanes {
+    fn strip(_s: ToPlanes, pixels: [u8], width: u32, mut out: [u8]) {
+        nt.capture.convert_strip(pixels, width.to_u64() * 4, width, mut out)
+    }
+}
+
+priv fn to_ticks(ns: u64) -> u64 { ns / 1000 * nt.capture.TICKS / 1_000_000 }
+
+/// Film time goes on where it was when the page gets a new document, whose own time begins at 0.
+priv fn Film.tick(mut f: Film, document: u32, time: u64) {
+    if document != f.document {
+        f.document = document
+        f.clock = 0
+        f.paints = 0
+    }
+    f.now += time.saturating_sub(f.clock)
+    f.clock = std.num.max(f.clock, time)
+}
+
+/// Draws what changed since the last call into `planes`.
+priv fn Film.draw(mut f: Film, mut p: nt.page.Page) needs { std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } {
+    if p.stale == .Nothing && p.times.paint.runs == f.paints { return }
+    p.update()
+    f.paints = p.times.paint.runs
+    let view = view_area(p)
+    let scale = f.scale
+    if view != f.view { scale = std.num.min(f.planes.width.to_f32() / view.w.to_f32(), f.planes.height.to_f32() / view.h.to_f32()) }
+    let area = nt.paint.Tile { x: 0, y: 0, w: f.planes.width.to_i32(), h: f.planes.height.to_i32(), scale }
+    f.hasher.hash(p.display, area, nt.capture.STRIP_ROWS, mut f.hashes)
+    f.wanted.clear()
+    let any = false
+    for k in 0..f.hashes.len() {
+        let changed = k >= f.drawn.len() || f.drawn[k] != f.hashes[k]
+        f.wanted.push(changed)
+        any = any || changed
+    }
+    if !any { return }
+    let step = f.planes.strip_bytes()
+    if !nt.paint.raster_strips(p.display, area, nt.capture.STRIP_ROWS, f.wanted, mut f.planes.bytes, step, ToPlanes { }) { f.failed = true }
+    f.sheet.update(f.planes, f.wanted)
+    std.mem.swap(mut f.drawn, mut f.hashes)
+    f.unsent = true
+}
+
+/// Records the page as of now if it changed. `patient` waits for a busy encoder.
+priv fn Film.shoot(mut f: Film, h: nt.page.Handle, patient: bool)
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let _ = h.with({ mut p => f.draw(mut p) })
+    if !f.unsent { return }
+    let at = std.num.max(f.now, f.next)
+    let taken = f.movie.frame(f.planes, to_ticks(at))
+    if !taken && patient {
+        f.movie.collect(true, mut f.out)
+        taken = f.movie.frame(f.planes, to_ticks(at))
+    }
+    f.unsent = !taken
+    if taken { f.sheet.keep(at) } else { f.skipped += 1 }
+    f.next = at + f.interval
+    f.movie.collect(false, mut f.out)
+    f.write()
+}
+
+/// The movie hands over a piece every two seconds or so, and the file is open only while it is
+/// written, so there is nothing to close when a page goes away.
+priv fn Film.write(mut f: Film) needs { std.sys.Fs } {
+    if f.out.is_empty() { return }
+    if !put(f.path, .Append, f.out) { f.failed = true }
+    f.out.clear()
+}
+
+priv fn put(path: str, how: std.sys.OpenHow, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let done: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, how)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    done is .Ok(_)
+}
+
+/// Records the last state and completes the file. `picture` gets the contact sheet.
+priv fn Film.end(move f: Film, h: nt.page.Handle, mut picture: nt.capture.Picture) -> nt.proto.Answer
+    needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    f.shoot(h, true)
+    let end = std.num.max(f.now, f.next)
+    let frames = f.movie.frames
+    let path = std.mem.take(mut f.path)
+    let out = std.mem.take(mut f.out)
+    let (width, height, skipped, failed) = (f.planes.width, f.planes.height, f.skipped, f.failed)
+    let shots = [at.to_f64() / 1_000_000_000.0 for at in f.sheet.times()]
+    picture = f.sheet.picture()
+    let start = nt.capture.Movie.finish(move f.movie, to_ticks(end), mut out)
+    let .Some(head) = move start else { return .Failed { failure: failure("internal", "the video encoder failed", "") } }
+    if failed || !put(path, .Append, out) || !put(path, .WriteOnly, head) {
+        return .Failed { failure: failure("write_failed", "$path is incomplete", "check that the disk has room") }
+    }
+    .Video { path: move path, width, height, seconds: end.to_f64() / 1_000_000_000.0, frames, skipped, shots: move shots }
+}
+
+priv fn Browser.film_of(b: Browser, page: u32) -> Option<u64> {
+    for k in 0..b.films.len() { if b.films[k].page == page { return .Some(k) } }
+    .None
+}
+
+/// Starts with a picture of the page as it is.
+fn Browser.start_film(mut b: Browser, i: u64, path: str, fps: u32) -> nt.proto.Answer
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    let page = b.tabs[i].id
+    if b.film_of(page) is .Some(k) { fail failure("recording", "page $page is being recorded to ${b.films[k].path}", "stop that recording first") }
+    if fps == 0 || fps > MAX_FPS { fail failure("bad_argument", "fps must be from 1 to $MAX_FPS, not $fps", "") }
+    if path.is_empty() { fail failure("bad_argument", "a recording needs a path", "") }
+    let h = b.tabs[i].host.page
+    let .Some(view) = h.with({ mut p => view_area(p) }) else { fail failure("internal", "the page is busy", "") }
+    let (w, height) = (view.w.to_f32(), view.h.to_f32())
+    let scale = std.num.min(1.0f32, std.num.min(MAX_FILM_WIDTH / w, MAX_FILM_HEIGHT / height))
+    let planes = nt.capture.Planes.new((w * scale).to_u32(), (height * scale).to_u32())
+    let full = file_of(path, b.options.cwd)
+    save(full, [])?
+    let .Some(movie) = nt.capture.Movie.start(planes, fps) else { fail failure("internal", "no video encoder takes ${planes.width}x${planes.height}", "") }
+    let f = Film {
+        page, path: move full, movie: move movie, sheet: nt.capture.Sheet.new(planes), planes: move planes, view, scale, hasher: nt.paint.Hasher.new(), drawn: [], hashes: [], wanted: []
+        document: b.tabs[i].document, clock: b.page_time(page), now: 0, paints: 0, unsent: false
+        interval: 1_000_000_000 / fps.to_u64(), next: 0, skipped: 0, out: [], failed: false
+    }
+    f.shoot(h, true)
+    b.films.push(move f)
+    .Done
+}
+
+fn Browser.end_film(mut b: Browser, i: u64, mut blob: Vec<u8>) -> nt.proto.Answer
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    let page = b.tabs[i].id
+    let .Some(k) = b.film_of(page) else { fail failure("not_recording", "page $page is not being recorded", "start a recording first") }
+    let taken: Result<Film, std.NotFound> = try b.films.remove(k)
+    let .Ok(f) = move taken else { return .Done }
+    let time = b.page_time(page)
+    f.tick(b.tabs[i].document, time)
+    let sheet = nt.capture.Picture { pixels: [], width: 0, height: 0 }
+    let answer = Film.end(move f, b.tabs[i].host.page, mut sheet)
+    if answer is .Video { .. } { blob = b.png(Shot { pixels: move sheet.pixels, width: sheet.width, height: sheet.height })? }
+    answer
+}
+
+/// Records a page that is recorded, if it changed and it is time for a picture. Virtual time is about
+/// to pass until `ahead`, and after a command it may never pass, so then the picture is taken at once
+/// and appears one frame after the last. In real time, answers the page time when a picture is due.
+fn Browser.film(mut b: Browser, i: u64, ahead: Option<u64>) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    if b.films.is_empty() { return .None }
+    let k = b.film_of(b.tabs[i].id)?
+    let time = b.page_time(b.tabs[i].id)
+    b.films[k].tick(b.tabs[i].document, time)
+    let h = b.tabs[i].host.page
+    let paints = b.films[k].paints
+    let changed = b.films[k].unsent || (h.with({ mut p => p.stale != .Nothing || p.times.paint.runs != paints }) ?? false)
+    if !changed { return .None }
+    let early = b.films[k].next.saturating_sub(b.films[k].now)
+    if b.options.virtual_time {
+        if ahead is .Some(t) && time + early >= t { return .None }
+        b.films[k].shoot(h, true)
+        return .None
+    }
+    if early > 0 { return .Some(time + early) }
+    b.films[k].shoot(h, false)
+    if b.films[k].unsent { .Some(time + b.films[k].interval) } else { .None }
+}
