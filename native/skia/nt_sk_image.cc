@@ -217,7 +217,11 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
   sk_sp<SkImage> kept;
   SkBitmap alone;
   SkPixmap from, part;
+  // A format that can't come row by row, as WebP. One large image at a time is enough memory.
+  static std::mutex large;
+  std::unique_lock<std::mutex> turn;
   if (whole) {
+    if (SkImageInfo::MakeN32Premul(file.size).computeMinByteSize() > 8 << 20) turn = std::unique_lock(large);
     auto b = decode(file, 0);
     if (!b) return nullptr;
     alone = std::move(*b);
