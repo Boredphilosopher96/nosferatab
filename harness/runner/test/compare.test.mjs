@@ -76,7 +76,8 @@ test('a required property that is not reported fails, an optional one only lower
 test('layout-dependent values are ignored only on elements with wrong geometry', () => {
   const ref = styles({ ...full, width: '10px' }), act = styles({ ...full, width: '12px' });
   assert.equal(compareStyles(ref, act).status, 'fail');
-  assert.equal(compareStyles(ref, act, { diffs: [{ path: 'html' }] }).status, 'pass');
+  assert.equal(compareStyles(ref, act, { diffs: [{ path: 'html' }] }).status, 'unknown');
+  assert.equal(compareStyles(ref, ref, { diffs: [{ path: 'html' }] }).status, 'pass');
   assert.equal(compareStyles(ref, styles({ ...full, width: '10.01px' })).status, 'pass');
 });
 

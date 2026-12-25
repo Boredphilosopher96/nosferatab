@@ -20,6 +20,7 @@ export function detail(r) {
   else if (p.reason === 'size') parts.push(`screenshot is ${p.actual.join('x')}, expected ${p.expected.join('x')}`);
   else if (p.status === 'fail') parts.push(`pixels: ${p.differing} differ (${(p.ratio * 100).toFixed(2)}%)`);
   if (s.status === 'missing') parts.push('styles not reported');
+  else if (s.status === 'unknown') parts.push(`styles: ${s.excused} values wait for the right layout`);
   else if (s.status === 'fail') {
     const top = Object.entries(s.properties).slice(0, 3).map(([k, n]) => `${k} x${n}`).join(', ');
     parts.push(`styles: ${s.differing}/${s.elements} elements${top ? ` (${top})` : ''}`);

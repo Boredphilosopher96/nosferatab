@@ -41,12 +41,12 @@ Each case has three checks. Look at them in this order, because each one can cau
 1. **geometry**: elements whose boxes are wrong. `own: true` marks an element that is wrong itself, and not only moved
    along with its parent.
 2. **pixels**: how many differ, where, and which elements they fall on.
-3. **styles**: properties whose computed value is wrong. Layout-dependent values such as `width` are skipped on elements
-   with wrong geometry.
+3. **styles**: properties whose computed value is wrong. Layout-dependent values such as `width` on elements with
+   wrong geometry are not counted as wrong, but the check doesn't pass until they match.
 
 The defaults allow no differing pixel and a geometry error of 1/64 px, which is one unit of Chromium's layout precision.
-The `--tolerance-*` options loosen that. Numbers
-inside `oklab()`, `lch()` and similar colors may differ by 0.000002, because their last digits depend on the processor.
+The `--tolerance-*` options loosen that. Numbers inside `oklab()`, `lch()` and similar colors may differ by 0.000002, because
+their last digits depend on the processor.
 
 The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the harness couldn't run. With
 `--expectations FILE`, only a regression gives exit code 1: a check that the file lists for a case and that no longer

@@ -162,7 +162,7 @@ export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
   const known = Object.keys(ref.defaults);
   const diffs = [];
   const properties = {};
-  let compared = 0, expectedValues = 0, elements = 0;
+  let compared = 0, expectedValues = 0, elements = 0, excused = 0;
 
   const check = (path, refStyle, actStyle) => {
     const props = {};
@@ -176,7 +176,7 @@ export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
       }
       compared++;
       if (sameValue(want, String(got), eps)) continue;
-      if (wrongGeometry.has(path.split('::')[0]) && LAYOUT_DEPENDENT.test(name)) continue;
+      if (wrongGeometry.has(path.split('::')[0]) && LAYOUT_DEPENDENT.test(name)) { excused++; continue; }
       props[name] = { expected: want, actual: got };
     }
     if (!Object.keys(props).length) return;
@@ -197,9 +197,10 @@ export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
     actual.delete(e.path);
   }
   for (const path of actual.keys()) diffs.push({ path, kind: 'extra' });
+  // With only excused values wrong, nothing blames the styles, but they don't match either.
   return {
-    status: diffs.length ? 'fail' : 'pass',
-    elements, differing: diffs.length, coverage: expectedValues ? compared / expectedValues : 1,
+    status: diffs.length ? 'fail' : excused ? 'unknown' : 'pass',
+    elements, differing: diffs.length, excused, coverage: expectedValues ? compared / expectedValues : 1,
     properties: Object.fromEntries(Object.entries(properties).sort((x, y) => y[1] - x[1])), diffs,
   };
 }
