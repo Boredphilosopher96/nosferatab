@@ -1,0 +1,116 @@
+/// Whole pages from files, with real scripts: load order, tasks, events, modules and errors.
+namespace nt.v8
+
+priv extern service LoopSym {
+    @c_symbol("nt_v8_loop_host")
+    fn host() -> std.ffi.CFn<fn(Call, [nt.script.Arg], [u8])>
+}
+
+/// What `Call.user` names.
+priv struct PageSlot { host: nt.script.Host }
+
+@c_fn("nt_v8_loop_host")
+pub fn loop_host(call: Call, args: [nt.script.Arg], bytes: [u8]) needs { Native } {
+    let slot = std.hot.box_take<PageSlot>(call.user)
+    let host = slot.host
+    std.hot.box_put(call.user, move slot)
+    provide { V8(call.runtime), nt.text.Shaper.Boxes } {
+        let c = nt.script.Call { host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
+        nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
+    }
+}
+
+/// Loads `page.html` among `files`, runs it until it is idle, and answers with the JSON of `log`
+/// and the messages of the errors that no script caught.
+priv fn run_page(files: [(str, str)]) -> (str, Vec<str>) needs { Native, LoopSym } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes } {
+        assert (try std.sys.Fs.make_dir_all("/s")).is_ok()
+        for f in files { assert (try std.sys.Fs.write("/s/${f.0}", std.bytes.of_str(f.1))).is_ok() }
+        start("", 1)
+        let size = nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }
+        let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
+        let table = nt.script.interface_table(page.names)
+        let user = std.hot.box_new(PageSlot { host: nt.script.Host { page: nt.page.Handle { raw: 0 }, objects: 0, events: 0 } })
+        let rt = Runtime.open(LoopSym.host(), user, 0)
+        let got = ""
+        let problems: Vec<str> = []
+        provide { V8(rt) } {
+            nt.script.Js.install(table)
+            let h = nt.script.Host.open(move page)
+            let slot = std.hot.box_take<PageSlot>(user)
+            slot.host = h
+            std.hot.box_put(user, move slot)
+            let result = nt.script.load(h, "file:///s/page.html", .Idle, 1000.0)
+            if !result.reached { problems.push("not idle: ${result.error}") }
+            // Timers don't keep a page from being idle.
+            let clock = std.sys.Clock.now()
+            let limit = (h.realm({ mut r => r.time.read(clock) }) ?? 0) + 100_000_000
+            let _ = nt.script.run_until(h, limit, { _ => false })
+            got = eval(nt.script.World { raw: 0 }, "log")
+            for p in h.realm({ mut r => [p.message.clone() for p in r.problems] }) ?? [] { problems.push(p.clone()) }
+            h.close()
+            assert rt.roots() == 0
+            rt.close()
+        }
+        let _ = std.hot.try_box_drop<PageSlot>(user)
+        (got, problems)
+    }
+}
+
+test "scripts, tasks and microtasks run in Chromium's order" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<!doctype html><script>log = []; say = x => () => log.push(x); addEventListener('load', say('load')); document.addEventListener('DOMContentLoaded', say('parsed')); document.onreadystatechange = () => log.push(document.readyState)</script><script defer src=d.js></script><script>setTimeout(say('timer 1'), 1); setTimeout(say('timer 0')); requestAnimationFrame(say('frame')); Promise.resolve().then(say('micro')).then(say('micro 2')); queueMicrotask(say('micro 1')); log.push('inline')</script><script src=b.js></script>")
+            ("d.js", "log.push('defer', document.currentScript.src.slice(-4))")
+            ("b.js", "log.push('blocking')")
+        ])
+        assert log == "[\"inline\",\"micro\",\"micro 1\",\"micro 2\",\"timer 0\",\"blocking\",\"interactive\",\"defer\",\"d.js\",\"parsed\",\"complete\",\"load\",\"timer 1\",\"frame\"]"
+        assert problems == []
+    }
+}
+
+test "events bubble, stop, change their default and clean up between listeners" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<div id=a><b id=b><i id=c></i></b></div><script>log = []; addEventListener('load', {handleEvent(e) { log.push(this.x + e.type) }, x: 'object '}); for (const e of [window, document, a, b, c]) for (const capture of [true, false]) e.addEventListener('hey', x => { log.push((e.id || e.constructor.name) + (capture ? '-' : '+') + x.eventPhase) }, capture); a.addEventListener('hey', e => { e.stopPropagation(); e.preventDefault() }); const e = new CustomEvent('hey', {bubbles: true, cancelable: true, detail: {n: 1}}); log.push(c.dispatchEvent(e), e.defaultPrevented, e.detail.n, e.composedPath().length); const once = new AbortController; a.addEventListener('x', () => log.push('never'), {signal: once.signal}); once.abort(); a.dispatchEvent(new Event('x')); try { once.signal.throwIfAborted() } catch (e) { log.push(e.name, once.signal.reason === e) }</script>")
+        ])
+        assert log == "[\"Window-1\",\"HTMLDocument-1\",\"a-1\",\"b-1\",\"c-2\",\"c+2\",\"b+3\",\"a+3\",false,true,1,0,\"AbortError\",true,\"object load\"]"
+        assert problems == []
+    }
+}
+
+test "MutationObserver reports once per turn" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<div id=a></div><script>log = []; new MutationObserver((all, o) => log.push(all.map(r => r.type + ':' + (r.attributeName ?? r.addedNodes.length) + ':' + r.oldValue))).observe(a, {childList: true, attributes: true, attributeOldValue: true, subtree: true}); a.title = 'x'; a.title = 'y'; a.append('t', document.createElement('p')); a.lastChild.id = 'q'; Promise.resolve().then(() => log.push('micro'))</script>")
+        ])
+        assert log == "[[\"attributes:title:null\",\"attributes:title:x\",\"childList:2:null\",\"attributes:id:null\"],\"micro\"]"
+        assert problems == []
+    }
+}
+
+test "modules, import maps and import()" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<script>log = []; import('./lazy.js').then(m => log.push('lazy ' + m.default)); import('./none.js').catch(e => log.push(`$${e}`)); import('bare').catch(e => log.push(e instanceof TypeError)); import('./bad.js').catch(e => log.push(e.name)); import('./throws.js').catch(e => log.push(e))</script><script type=importmap>{\"imports\": {\"lib/\": \"./\"}}</script><script type=module src=main.js></script><script type=module>import {n} from 'lib/a.js'; log.push('inline ' + n); const again = await import('./main.js'); log.push(again.main, import.meta.url)</script><script type=module>null.x</script>")
+            ("main.js", "import {n} from 'lib/a.js'; export const main = n + 1; log.push('main')")
+            ("a.js", "export const n = 1; log.push('a')")
+            ("lazy.js", "import './dep.js'; export default await new Promise(r => setTimeout(r, 5, 'late'))")
+            ("dep.js", "log.push('dep')")
+            ("bad.js", "import {")
+            ("throws.js", "throw 'thrown'")
+        ])
+        assert log == "[true,\"TypeError: Failed to fetch dynamically imported module: file:///s/none.js\",\"SyntaxError\",\"thrown\",\"a\",\"main\",\"inline 1\",2,\"file:///s/page.html\",\"dep\",\"lazy late\"]"
+        assert problems == ["Uncaught TypeError: Cannot read properties of null (reading 'x')"]
+    }
+}
+
+test "errors and rejections reach the window once" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<script>log = []; addEventListener('error', e => log.push(e.message, e.lineno, e.error?.name)); addEventListener('unhandledrejection', e => { log.push('lost ' + e.reason); e.preventDefault() }); addEventListener('rejectionhandled', e => log.push('found')); p = Promise.reject(1); Promise.reject(2).catch(() => 0); setTimeout(() => p.catch(() => 0), 10); setTimeout(() => { throw new RangeError('far') }, 20)</script><script>\n\nthrow new TypeError('here')</script><script>log.push('goes on')</script><script>syntax error</script>")
+        ])
+        assert log == "[\"Uncaught TypeError: here\",3,\"TypeError\",\"goes on\",\"Uncaught SyntaxError: Unexpected identifier 'error'\",3,\"SyntaxError\",\"lost 1\",\"found\",\"Uncaught RangeError: far\",1,\"RangeError\"]"
+        assert problems.len() == 3
+    }
+}

@@ -49,6 +49,7 @@ nt_v8_val make(nt_v8_rt *rt, Local<v8::Data> v) {
   if (rt->free_slots.empty()) {
     i = uint32_t(rt->slots.size());
     rt->slots.emplace_back();
+    rt->slots.back().index = i;
   } else {
     i = rt->free_slots.back();
     rt->free_slots.pop_back();
@@ -89,6 +90,16 @@ Local<v8::Module> module_at(nt_v8_rt *rt, nt_v8_val v) {
   Local<v8::Data> d = find(rt, v);
   return d.IsEmpty() || !d->IsModule() ? Local<v8::Module>() : d.As<v8::Module>();
 }
+void free_slot(nt_v8_rt *rt, Slot &s) {
+  s.owner.Reset();
+  s.value.Reset();
+  s.live = false;
+  if (++s.uses < 0x7fffffff) rt->free_slots.push_back(s.index);
+}
+// The object that a value was kept on is gone, so the slot is of no use to anyone.
+void owner_died(const v8::WeakCallbackInfo<Slot> &info) {
+  free_slot(static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0)), *info.GetParameter());
+}
 void drop(nt_v8_rt *rt, nt_v8_val v) {
   Slot *s = slot_of(rt, v);
   if (!s) return;
@@ -101,10 +112,7 @@ void drop(nt_v8_rt *rt, nt_v8_val v) {
     Local<v8::Context> cx;
     if (held->GetCreationContext(rt->iso).ToLocal(&cx)) (void)held->Delete(cx, v8::Integer::NewFromUnsigned(rt->iso, i));
   }
-  s->owner.Reset();
-  s->value.Reset();
-  s->live = false;
-  if (++s->uses < 0x7fffffff) rt->free_slots.push_back(i);
+  free_slot(rt, *s);
 }
 
 // ---- wrappers and trees
@@ -389,6 +397,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = &f;
   rt->host(&call, args, argc, text.data(), text.size());
   rt->frame = f.outer;
+  for (nt_v8_val v : f.read) drop(rt, v);
   return f.answered;
 }
 
@@ -673,15 +682,43 @@ Local<Value> dom_error(nt_v8_rt *rt, World *w, const char *name, const std::stri
   if (!dom_exception(w).ToLocal(&make_one) || !make_one->NewInstance(w->context.Get(iso), 2, args).ToLocal(&e)) return {};
   return e;
 }
-// Wrappers have internal fields, so V8 asks the delegate to write them, which refuses by default.
-struct CloneErrors final : v8::ValueSerializer::Delegate {
+void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
+  Local<Value> e = dom_error(rt, w, "DataCloneError", what);
+  // When there is none, for example without stack left, that exception is already pending.
+  if (!e.IsEmpty()) rt->iso->ThrowException(e);
+}
+// Both halves of a clone happen in one isolate, so shared memory and compiled WebAssembly are
+// passed on by their place in a list. V8 lends them only for the call.
+template <class T>
+uint32_t place_of(v8::Isolate *iso, std::vector<v8::Global<T>> &all, Local<T> one) {
+  auto i = std::find(all.begin(), all.end(), one);
+  if (i == all.end()) i = all.insert(i, v8::Global<T>(iso, one));
+  return uint32_t(i - all.begin());
+}
+struct Shared {
+  std::vector<v8::Global<v8::SharedArrayBuffer>> memory;
+  std::vector<v8::Global<v8::WasmModuleObject>> modules;
+};
+struct CloneWriter final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
-  CloneErrors(nt_v8_rt *r, World *in) : rt(r), w(in) {}
-  void ThrowDataCloneError(Local<v8::String> message) override {
-    Local<Value> e = dom_error(rt, w, "DataCloneError", utf8(rt->iso, message));
-    if (!e.IsEmpty()) rt->iso->ThrowException(e);
+  Shared &shared;
+  CloneWriter(nt_v8_rt *r, World *in, Shared &s) : rt(r), w(in), shared(s) {}
+  void ThrowDataCloneError(Local<v8::String> message) override { throw_uncloneable(rt, w, utf8(rt->iso, message)); }
+  // Wrappers have internal fields, so V8 asks here for them.
+  v8::Maybe<bool> WriteHostObject(v8::Isolate *, Local<v8::Object> o) override {
+    uint32_t k = is_wrapper(o) ? field(o, kClass) >> 1 : 0;
+    throw_uncloneable(rt, w, (k ? rt->interfaces[k - 1].name : "Object") + " object could not be cloned.");
+    return v8::Nothing<bool>();
   }
+  v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *, Local<v8::SharedArrayBuffer> b) override { return v8::Just(place_of(rt->iso, shared.memory, b)); }
+  v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate *, Local<v8::WasmModuleObject> m) override { return v8::Just(place_of(rt->iso, shared.modules, m)); }
+};
+struct CloneReader final : v8::ValueDeserializer::Delegate {
+  Shared &shared;
+  explicit CloneReader(Shared &s) : shared(s) {}
+  v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate *iso, uint32_t i) override { return shared.memory[i].Get(iso); }
+  v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override { return shared.modules[i].Get(iso); }
 };
 // The memory of a buffer or a view of one. Bytes of a detached buffer are none.
 bool memory_of(Local<Value> v, uint8_t **at, size_t *len) {
@@ -1102,6 +1139,7 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   if (!target->Get(cx, nt_str(iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked()).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
   if (describe(iso, v, *o)) {
     o->handle = make(rt, v);
+    if (rt->frame) rt->frame->read.push_back(o->handle);
   } else if (o->kind == NT_V8_TEXT) {
     rt->lent = utf8(iso, v.As<v8::String>());
     o->len = uint32_t(rt->lent.size());
@@ -1206,16 +1244,48 @@ void nt_v8_fail_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val error) {
 
 // ---- data
 
-nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v) {
+nt_v8_val nt_v8_clone(nt_v8_rt *rt, uint32_t world, nt_v8_val v, const nt_v8_val *transfer, size_t count) {
   NT_TRY(rt, world);
-  CloneErrors errors(rt, w);
-  v8::ValueSerializer out(iso, &errors);
+  Shared shared;
+  CloneWriter writer(rt, w, shared);
+  CloneReader reader(shared);
+  v8::ValueSerializer out(iso, &writer);
+  std::vector<Local<v8::ArrayBuffer>> moved;
+  for (size_t i = 0; i < count; i++) {
+    Local<Value> from = value(rt, transfer[i]);
+    std::string at = std::to_string(i);
+    std::string problem;
+    if (!from->IsArrayBuffer()) problem = "Value at index " + at + " does not have a transferable type.";
+    else if (std::find(moved.begin(), moved.end(), from) != moved.end()) problem = "ArrayBuffer at index " + at + " is a duplicate of an earlier ArrayBuffer.";
+    else if (from.As<v8::ArrayBuffer>()->WasDetached()) problem = "ArrayBuffer at index " + at + " is already detached.";
+    else if (!from.As<v8::ArrayBuffer>()->IsDetachable()) problem = "ArrayBuffer at index " + at + " is not detachable and could not be transferred.";
+    if (!problem.empty()) {
+      throw_uncloneable(rt, w, problem);
+      return caught(rt, cx, tc);
+    }
+    moved.push_back(from.As<v8::ArrayBuffer>());
+    out.TransferArrayBuffer(uint32_t(i), moved.back());
+  }
   out.WriteHeader();
   if (!out.WriteValue(cx, value(rt, v)).FromMaybe(false)) return caught(rt, cx, tc);
   auto [bytes, len] = out.Release();
-  v8::ValueDeserializer in(iso, bytes, len);
+  v8::ValueDeserializer in(iso, bytes, len, &reader);
   Local<Value> r;
-  bool ok = in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
+  bool ok = true;
+  // The memory is copied: handing it over needs a std type of the archive's own C++ library.
+  for (size_t i = 0; ok && i < moved.size(); i++) {
+    size_t n = moved[i]->ByteLength();
+    Local<v8::ArrayBuffer> to;
+    if (v8::ArrayBuffer::MaybeNew(iso, n).ToLocal(&to)) {
+      if (n) memcpy(to->Data(), moved[i]->Data(), n);
+      in.TransferArrayBuffer(uint32_t(i), to);
+      ok = !moved[i]->Detach(Local<Value>()).IsNothing();
+    } else {
+      throw_uncloneable(rt, w, "There is no memory for an ArrayBuffer.");
+      ok = false;
+    }
+  }
+  ok = ok && in.ReadHeader(cx).FromMaybe(false) && in.ReadValue(cx).ToLocal(&r);
   free(bytes);
   return ok ? make(rt, r) : caught(rt, cx, tc);
 }
@@ -1330,7 +1400,7 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   s.root = false;
   (void)held->Set(cx, v8::Integer::NewFromUnsigned(iso, uint32_t(r) - 1), kept);
   s.owner.Reset(iso, held);
-  s.owner.SetWeak();
+  s.owner.SetWeak(&s, owner_died, v8::WeakCallbackType::kParameter);
   s.value.SetWeak();
   return r;
 }

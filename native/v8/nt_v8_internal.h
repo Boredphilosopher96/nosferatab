@@ -60,7 +60,7 @@ struct Interface {
 struct Slot {
   v8::Global<v8::Data> value;
   v8::Global<v8::Map> owner;  // weak; what holds a value of keep_on
-  uint32_t uses = 1;
+  uint32_t uses = 1, index = 0;
   bool live = false, root = true;
 };
 struct Temp { uint32_t serial; const void *where; };
@@ -90,6 +90,7 @@ struct Frame {
   uint32_t fresh_iface = 0;
   bool answered = false;
   Frame *outer = nullptr;
+  std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
 };
 struct Module {
   v8::Global<v8::Module> handle;

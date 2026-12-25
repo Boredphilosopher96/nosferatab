@@ -42,8 +42,8 @@ pub enum LoadPhase { Idle, Parsing, Deferred, Resources, Done }
 /// Where the page's load has got to.
 pub struct Loader {
     priv phase: LoadPhase
-    /// Scripts that have started, or are known never to, and whether the parser made them.
-    priv started: Map<nt.base.NodeRef, bool>
+    /// Scripts of the parser that have started.
+    priv parsed: Map<nt.base.NodeRef, bool>
     /// The script that the parser waits for.
     priv blocking: Option<Waiting>
     /// Deferred, in-order and async scripts that have not run, in document order.
@@ -55,7 +55,7 @@ pub struct Loader {
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, started: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -112,10 +112,9 @@ priv enum Prepared {
 
 /// ScriptLoader::PrepareScript.
 priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_parser: bool) -> Prepared {
-    if l.started.contains(node) { return .Nothing }
     let .Some(n) = p.doc.resolve(node) else { return .Nothing }
     let info = p.doc.node(n)
-    if info.name != nt.base.names.SCRIPT || info.flags & nt.dom.CONNECTED == 0 { return .Nothing }
+    if info.name != nt.base.names.SCRIPT || info.flags & (nt.dom.CONNECTED | nt.dom.STARTED) != nt.dom.CONNECTED { return .Nothing }
     let text = ""
     let at = info.first
     while !at.is_none() {
@@ -126,7 +125,8 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
     if src.is_none() && text.is_empty() { return .Nothing }
     let kind = script_kind(attribute(p, n, nt.base.names.TYPE), attribute(p, n, nt.base.names.LANGUAGE))
     if kind == .Other { return .Nothing }
-    l.started.insert(node, by_parser)
+    p.doc.set_flag(n, nt.dom.STARTED, true)
+    if by_parser { l.parsed.insert(node, true) }
     if kind == .Classic && p.doc.attr(n, nt.base.names.NOMODULE).is_some() { return .Nothing }
     if kind == .ImportMap {
         if src.is_none() { return .ImportMap { text } }
@@ -161,7 +161,7 @@ priv fn attribute(p: nt.page.Page, n: nt.base.NodeId, name: nt.base.Atom) -> Opt
 
 /// `script.async` is true for elements that JavaScript made, until it is set.
 pub fn Loader.is_async_by_birth(l: Loader, node: nt.base.NodeRef) -> bool {
-    !l.ordered.contains(node) && !(l.started.get(node) ?? false)
+    !l.ordered.contains(node) && !l.parsed.contains(node)
 }
 pub fn Loader.set_async(mut l: Loader, node: nt.base.NodeRef) { l.ordered.insert(node, true) }
 
@@ -232,6 +232,7 @@ priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, byte
         text = .Some(std.text.from_utf8_lossy(all[from..]))
     }
     module_loaded(h, id, node, text)
+    let _ = finish_imports(h)
     let _ = h.realm() { mut r =>
         if r.loader.blocking is .Some(b) && b.id == id {
             if std.mem.replace(mut r.loader.blocking, .None) is .Some(w) {
@@ -503,8 +504,26 @@ pub fn Host.open(move page: nt.page.Page) -> Host needs { Js, std.sys.Clock } {
     h
 }
 
-/// Frees the page. Its worlds must be closed already, or never run again.
-pub fn Host.close(h: Host) {
+/// Closes the worlds of the page and frees it. The isolate can then serve another page.
+pub fn Host.close(h: Host) needs { Js } {
+    let held = h.realm() { mut r =>
+        let values: Vec<Value> = [w.global for w in r.worlds]
+        r.timers.held(mut values)
+        r.frames.held(mut values)
+        r.modules.held(mut values)
+        r.observers.held(mut values)
+        for i in 0..r.jobs.len() {
+            if r.jobs.get(i) is .Some(.Rejection { uncaught }) {
+                values.push(uncaught.promise)
+                values.push(uncaught.exception.value)
+            }
+        }
+        (values, [w.world for w in r.worlds])
+    }
+    if held is .Some((values, worlds)) {
+        for v in values { Js.drop_value(v) }
+        for w in worlds { Js.close_world(w) }
+    }
     h.page.close()
     Objects.close(h.objects)
     Realm.close(h.events)
