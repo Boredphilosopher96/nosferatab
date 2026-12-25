@@ -53,9 +53,15 @@ test('fixtures have unique ids, no network access and no time or random input', 
   }
 });
 
-test('expectations report regressions and improvements', () => {
-  const report = { cases: [{ id: 'a', status: 'fail' }, { id: 'b', status: 'pass' }] };
-  assert.deepEqual(checkExpectations(report, ['a', 'not-run']), { regressions: ['a'], improvements: ['b'] });
+test('expectations hold each check on its own', () => {
+  const report = { cases: [
+    { id: 'a', geometry: { status: 'pass' }, pixels: { status: 'fail' }, styles: { status: 'missing' } },
+    { id: 'b', status: 'error' },
+  ] };
+  const expected = { geometry: ['b', 'not-run'], pixels: ['a'], styles: [] };
+  assert.deepEqual(checkExpectations(report, expected), {
+    regressions: ['b (geometry)', 'a (pixels)'], improvements: ['a (geometry)'],
+  });
 });
 
 test('quantiles interpolate', () => {

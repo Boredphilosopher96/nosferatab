@@ -47,9 +47,23 @@ Each case has three checks. Look at them in this order, because each one can cau
 The defaults allow no differing pixel and a geometry error of 1/64 px, which is one unit of Chromium's layout precision.
 The `--tolerance-*` options loosen that.
 
-The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the harness couldn't run. For an engine that
-isn't finished, `--expectations FILE` takes a JSON list of the cases that must pass, and then only a regression gives exit
-code 1. `--update-expectations` rewrites the list with what passes now.
+The exit code is 0 when every case matches, 1 when one doesn't, and 2 when the harness couldn't run. With
+`--expectations FILE`, only a regression gives exit code 1: a check that the file lists for a case and that no longer
+passes. `--update-expectations` rewrites the file with what passes now.
+
+## Holding ground
+
+CI compares every pull request that touches the browser with Chromium on Linux, and fails if a check listed in
+[expected/linux-x64.json](expected/linux-x64.json) stops matching. When a pull request makes more checks match, record them
+in the same pull request:
+
+```sh
+node harness/runner/bin/harness.mjs refs                     # once, and after fixtures change
+node harness/runner/bin/harness.mjs run --browser out/nosferatab --tolerance-channel 2 \
+  --expectations harness/expected/linux-x64.json --update-expectations
+```
+
+Removing a check from that file needs a reason in the pull request. [RESULTS.md](RESULTS.md) shows the totals over time.
 
 ## References
 

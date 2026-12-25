@@ -20,6 +20,14 @@ function readDoc(dir, name) {
   return doc;
 }
 
+// The initial font-family is a browser preference: Times on macOS and "Times New Roman" on Linux. The
+// product answers as on macOS everywhere, so on Linux both sides are read as if they said Times.
+function readStyles(dir, platform) {
+  const doc = readDoc(dir, 'styles.json');
+  if (platform.startsWith('linux') && doc?.defaults?.['font-family'] === '"Times New Roman"') doc.defaults['font-family'] = 'Times';
+  return doc;
+}
+
 async function runCase(c, { command, platform, out, timeout, tolerance, require }) {
   const dir = path.join(out, 'cases', c.id);
   const refDir = path.join(refsDir(platform), c.id);
@@ -47,8 +55,8 @@ async function runCase(c, { command, platform, out, timeout, tolerance, require 
       result.pixels = pixels;
     } else result.pixels = { status: 'missing' };
 
-    const styles = readDoc(dir, 'styles.json');
-    result.styles = styles ? compareStyles(readDoc(refDir, 'styles.json'), styles, result.geometry, tolerance) : { status: 'missing' };
+    const styles = readStyles(dir, platform);
+    result.styles = styles ? compareStyles(readStyles(refDir, platform), styles, result.geometry, tolerance) : { status: 'missing' };
     result.status = require.every((a) => result[a].status === 'pass') ? 'pass' : 'fail';
   } catch (e) {
     result.status = 'error';
@@ -99,12 +107,17 @@ export async function runSuite(cases, options) {
   };
 }
 
-// Compares with the list of cases that are expected to pass, so CI can hold ground while the engine is partial.
+// Which cases pass each check now, in the form of an expectations file.
+export function passing(report) {
+  return Object.fromEntries(ASPECTS.map((a) => [a, report.cases.filter((r) => r[a]?.status === 'pass').map((r) => r.id)]));
+}
+
+// Compares with the checks that are expected to pass, so CI can hold ground while the engine is partial.
+// Each check counts on its own: a case whose layout matches must keep it even if its pixels never did.
 export function checkExpectations(report, expected) {
-  const passing = new Set(report.cases.filter((r) => r.status === 'pass').map((r) => r.id));
+  const now = passing(report);
   const ran = new Set(report.cases.map((r) => r.id));
-  return {
-    regressions: expected.filter((id) => ran.has(id) && !passing.has(id)),
-    improvements: [...passing].filter((id) => !expected.includes(id)),
-  };
+  const missing = (from, other) => ASPECTS.flatMap((a) => (from[a] ?? [])
+    .filter((id) => ran.has(id) && !(other[a] ?? []).includes(id)).map((id) => `${id} (${a})`));
+  return { regressions: missing(expected, now), improvements: missing(now, expected) };
 }

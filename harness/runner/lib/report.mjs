@@ -27,6 +27,13 @@ export function detail(r) {
   return parts.join('; ');
 }
 
+// One row of the results table that shows progress over time.
+export function resultRow(report, commit, date) {
+  const s = report.summary;
+  const cell = (t) => `${t.passed} (${Math.round(t.rate * 100)}%)`;
+  return `| ${date} | ${commit} | ${report.platform} | ${s.total} | ${ASPECTS.map((a) => cell(s[a])).join(' | ')} | ${cell(s)} |\n`;
+}
+
 export function markdown(report, expectations) {
   const s = report.summary;
   const out = [`### Rendering match: ${s.passed}/${s.total} cases (${pct(s)})`, '',
