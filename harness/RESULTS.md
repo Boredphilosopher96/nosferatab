@@ -7,3 +7,4 @@ another. macOS runs allow nothing.
 | Date (UTC) | Commit | Platform | Cases | Layout | Picture | Styles | Full match |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 2026-12-25 22:46 | 2f56b98 | linux-x64 | 104 | 35 (34%) | 30 (29%) | 72 (69%) | 27 (26%) |
+| 2026-12-25 22:49 | 2f56b98 | macos-27-arm64 | 104 | 34 (33%) | 28 (27%) | 73 (70%) | 25 (24%) |
