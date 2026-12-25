@@ -31,15 +31,21 @@ pub fn capture(a: CaptureArgs, url: str) -> bool
         let until: nt.script.Until = match a.until { .Load => .Load, .Idle | .Stable => .Idle }
         let loaded = nt.script.load(host, url, until, a.timeout_ms.to_f64())
         if !loaded.error.is_empty() { fail .Load { reason: loaded.error.clone() } }
+        let limit = (a.timeout_ms.to_f64() * 1_000_000.0).to_u64()
+        let reached = loaded.reached && nt.script.settle_for_picture(host, limit)
+        let problems = host.realm({ mut r => std.mem.take(mut r.problems) }) ?? []
         let before = [("open", ms(started, opened)), ("run", ms(opened, std.perf.now_ns()))]
-        let drawn: Option<Result<(), CaptureError>> = host.page.with({ mut p => try capture_page(mut p, a, before, started) })
+        let drawn: Option<Result<(), CaptureError>> = host.page.with() { mut p =>
+            if !reached { p.ledger.note(.Script, .Behavior, "capture.timeout", nt.dom.ROOT) }
+            try capture_page(mut p, a, before, problems, started)
+        }
         (drawn ?? .Err(.Draw { reason: "the page is busy" }))?
-        loaded.reached
+        reached
     }
 }
 
 /// Draws the page as it is, and writes the files.
-priv fn capture_page(mut p: nt.page.Page, a: CaptureArgs, before: [(str, f64)], started: u64)
+priv fn capture_page(mut p: nt.page.Page, a: CaptureArgs, before: [(str, f64)], problems: [nt.script.Problem], started: u64)
     needs { std.sys.Fs, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { CaptureError }
 {
     p.load_fonts()
@@ -78,7 +84,7 @@ priv fn capture_page(mut p: nt.page.Page, a: CaptureArgs, before: [(str, f64)], 
     let t3 = std.perf.now_ns()
     let more: Vec<(str, f64)> = [("raster", ms(t0, t1)), ("encode", ms(t1, t2)), ("snapshot", ms(t2, t3)), ("total", ms(started, t3))]
     for t in before { more.push((t.0.clone(), t.1)) }
-    write(a.out, "report.json", report(p, more).into_vec())?
+    write(a.out, "report.json", report(p, problems, more).into_vec())?
 }
 
 /// Chromium rounds the scaled viewport to whole device px.
@@ -95,21 +101,30 @@ priv fn write(dir: str, name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { 
 @derive(std.Json)
 priv struct Gap { area: str, impact: str, what: str, count: u32 }
 
+/// An exception or a rejected promise that no script handled.
+@derive(std.Json)
+priv struct ScriptError { message: str, url: str, line: u32, column: u32, stack: str, at_ms: f64 }
+
 @derive(std.Json)
 priv struct Report {
     format: u32
     url: str
-    /// Nothing the engine lacks can have changed the pixels.
+    /// Nothing the engine lacks can have changed the pixels, and every script ran to its end.
     exact: bool
     gaps: Vec<Gap>
+    errors: Vec<ScriptError>
     /// Milliseconds by stage.
     times: Map<str, f64>
 }
 
-priv fn report(p: nt.page.Page, more: [(str, f64)]) -> std.bytes.Bytes {
+priv fn report(p: nt.page.Page, problems: [nt.script.Problem], more: [(str, f64)]) -> std.bytes.Bytes {
     let gaps: Vec<Gap> = []
     for g in p.ledger.gaps() {
         gaps.push(Gap { area: area_name(g.area), impact: impact_name(g.impact), what: g.what.clone(), count: g.count })
+    }
+    let errors: Vec<ScriptError> = []
+    for e in problems {
+        errors.push(ScriptError { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone(), at_ms: e.at })
     }
     let times: Map<str, f64> = Map.new()
     times.insert("load", p.times.load.total_ms)
@@ -118,7 +133,7 @@ priv fn report(p: nt.page.Page, more: [(str, f64)]) -> std.bytes.Bytes {
     times.insert("layout", p.times.layout.total_ms)
     times.insert("paint", p.times.paint.total_ms)
     for m in more { times.insert(m.0.clone(), m.1) }
-    let r = Report { format: 1, url: p.url.href(), exact: p.ledger.is_exact(), gaps: move gaps, times: move times }
+    let r = Report { format: 1, url: p.url.href(), exact: p.ledger.is_exact(), gaps: move gaps, errors: move errors, times: move times }
     std.bytes.Bytes.from_vec(std.bytes.of_str(std.json.encode(r)))
 }
 
