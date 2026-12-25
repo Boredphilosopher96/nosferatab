@@ -53,6 +53,8 @@ pub struct LinePiece {
     pub makes_line: bool
     /// Spaces at the end that take no room when the line is aligned.
     pub hangs: bool
+    /// Nothing but spaces at the end of the line, which go in the direction of the block.
+    pub trailing: bool
     /// Its width leaves out the spaces at its end.
     pub bare: bool
     /// The text may break anywhere if it does not fit otherwise.
@@ -210,7 +212,7 @@ priv fn LineBreaker.add(mut b: LineBreaker, end: u32) -> u64 {
     let waits = b.pieces.len() > 0 && b.pieces[b.pieces.len() - 1].waits
     b.pieces.push(LinePiece {
         item: b.item, start: b.byte, end, width: zero, margin: ZERO_SIDES, border: ZERO_SIDES, padding: ZERO_SIDES
-        ends: NO_ENDS, result: ResultId.none(), can_break_after: false, may_break_inside: false, makes_line: makes, hangs: false, bare: false
+        ends: NO_ENDS, result: ResultId.none(), can_break_after: false, may_break_inside: false, makes_line: makes, hangs: false, trailing: false, bare: false
         anywhere: b.anywhere, unmeasured: false, waits, placed: false, open_mark: 0, float_mark: 0
     })
     b.pieces.len() - 1
@@ -308,6 +310,7 @@ pub fn LineBreaker.undo_floats(b: LineBreaker, mut w: Work) {
 pub fn LineBreaker.next_line(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
     b.break_line(s, mut w, input)
     b.remove_trailing_space(s, mut w)
+    b.split_trailing_spaces(s)
 }
 
 priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
@@ -336,7 +339,7 @@ priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, inp
                 b.next_item(item)
             }
             .Ignored => b.empty_text(item)
-            .Bidi => b.bidi(item)
+            .Bidi => b.bidi(s, item)
             .Open => b.open(s, w.inlines.looks, input, item)
             .Close => b.close(s, w.inlines.looks, input, item)
             .Float => b.float(s, mut w, input, item)
@@ -365,13 +368,22 @@ priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, inp
     }
 }
 
-/// Direction marks go with what comes before them, except those that open an element.
-priv fn LineBreaker.bidi(mut b: LineBreaker, item: InlineItem) {
-    let at = b.add(item.end)
-    if at > 0 && b.pieces[at - 1].can_break_after {
-        b.pieces[at - 1].can_break_after = false
-        b.pieces[at].can_break_after = true
+/// A mark that ends a stretch is like the end of an element, one that starts it like the start.
+/// Ports HandleBidiControlItem.
+priv fn LineBreaker.bidi(mut b: LineBreaker, s: Prepared, item: InlineItem) needs { nt.text.Shaper } {
+    let text: view str = s.p.text
+    // U+202C and U+2069.
+    let start = item.start.to_u64()
+    let is_end = text.byte(start + 1) == 0x80 && text.byte(start + 2) == 0xAC || text.byte(start + 1) == 0x81 && text.byte(start + 2) == 0xA9
+    let count = b.pieces.len()
+    let after = count > 0 && b.pieces[count - 1].can_break_after
+    if !is_end && b.state == .Trailing && after {
+        b.state = .Done
+        return
     }
+    let at = b.add(item.end)
+    if is_end && after { b.pieces[at - 1].can_break_after = false }
+    if at > 0 { b.pieces[at].can_break_after = is_end && after || b.wraps && b.breakable(s, item.end) }
     b.next_item(item)
 }
 
@@ -762,7 +774,7 @@ priv fn LineBreaker.space_before(b: LineBreaker, text: view str) -> bool { b.byt
 
 /// Spaces after a line that is full: they collapse, hang, or start the next line. Ports
 /// HandleTrailingSpaces.
-priv fn LineBreaker.trailing_spaces(mut b: LineBreaker, s: Prepared, looks: Looks, item: InlineItem) needs { nt.text.Shaper } {
+priv fn LineBreaker.trailing_spaces(mut b: LineBreaker, s: Prepared, looks: Looks, item: InlineItem) {
     let text: view str = s.p.text
     if !b.wraps {
         b.state = .Done
@@ -1156,7 +1168,7 @@ priv fn LineBreaker.look_at(b: LineBreaker, at: u64, s: Prepared, looks: Looks) 
 }
 
 /// Drops pieces from `end` on and continues behind what is left.
-priv fn LineBreaker.rewind(mut b: LineBreaker, end: u64, s: Prepared, mut w: Work) needs { nt.text.Shaper } {
+priv fn LineBreaker.rewind(mut b: LineBreaker, end: u64, s: Prepared, mut w: Work) {
     let look = if end < b.pieces.len() { b.look_at(end, s, w.inlines.looks) } else { b.current }
     for i in end..b.pieces.len() {
         let piece = b.pieces[i]
@@ -1262,6 +1274,57 @@ priv fn LineBreaker.remove_trailing_space(mut b: LineBreaker, s: Prepared, mut w
     b.pieces[at].end = piece.end - 1
     b.pieces[at].width = shorter
     b.trail = .Collapsed
+}
+
+/// Spaces at the end go in the direction of the block, whatever is before them. Ports
+/// SplitTrailingBidiPreservedSpace.
+priv fn LineBreaker.split_trailing_spaces(mut b: LineBreaker, s: Prepared) {
+    if !s.p.bidi || b.mode == .Min || b.trail == .Leading || b.trail == .None { return }
+    let i = b.pieces.len()
+    while i > 0 {
+        i -= 1
+        let piece = b.pieces[i]
+        let item = s.p.items[piece.item.to_u64()]
+        if piece.hangs || item.ending == .Opaque || item.kind == .NewLine { continue }
+        if item.kind != .Text && item.kind != .Tab { return }
+        let end = before_white_space(s.p.text, piece.start, piece.end)
+        if end == piece.start {
+            b.pieces[i].trailing = true
+            continue
+        }
+        if end == piece.end || item.level == (if s.rtl { 1 } else { 0 }) { return }
+        let spaces = piece
+        spaces.start = end
+        spaces.trailing = true
+        b.pieces[i].end = end
+        b.pieces[i].can_break_after = false
+        spaces.width = b.width_of(s, end, piece.end, NO_ENDS)
+        b.pieces[i].width = piece.width.sub(spaces.width)
+        b.pieces.push(spaces)
+        let k = b.pieces.len() - 1
+        while k > i + 1 {
+            b.pieces.swap(k, k - 1)
+            k -= 1
+        }
+        return
+    }
+}
+
+/// Spaces that lines break at, and the characters of the bidirectional class WS.
+@inline priv fn is_bidi_space(c: u32) -> bool {
+    c == 0x20 || c == 0x9 || c == 0xa || c == 0xc || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x205f || c == 0x3000
+}
+
+/// Where the white space at the end of `start..end` begins.
+priv fn before_white_space(text: view str, start: u32, end: u32) -> u32 {
+    let last = start
+    let at = start
+    while at < end {
+        let c = std.text.decode_char(text, at.to_u64())
+        at += c.len.to_u32()
+        if !is_bidi_space(c.c) { last = at }
+    }
+    last
 }
 
 /// How much of the line's width is preserved spaces that hang past the edge, and the byte where they
