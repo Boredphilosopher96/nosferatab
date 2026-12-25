@@ -306,6 +306,14 @@ static position (`Work.put_positioned`), and one walk afterwards sizes and place
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
 children. `Fragment.order` keeps the document order that painting needs.
 
+**What a table says beside its fragments.** The fragment of a table covers its captions too. When it has
+captions, columns or collapsed borders, `Fragment.text` points into `Tree.tables`: where the grid is,
+which columns have a background and where, and one entry per edge of the grid with the style whose border
+won. That is why a cell, row or section in a table with collapsed borders has a style of its own in the
+tree: its borders have the widths that layout used and no color, so painting draws only the edges.
+`HIDDEN` in `Fragment.edges` marks rows and cells that `visibility: collapse` took out. They keep their
+place in the tree, because scripts can still ask for their rectangle.
+
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
