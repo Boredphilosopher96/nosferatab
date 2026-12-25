@@ -56,8 +56,9 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
 - **A pass on Sam's Mac counts** in place of the runner: `tools/merge.sh --mac-tested <full commit>`.
-  Use it only when the coordinator told you that this exact commit passed there. The tool refuses when
-  the branch has a newer commit, and records the commit in the merge message.
+  Use it only when the coordinator told you that this exact commit passed there. The pass stays valid
+  when you merge `main` into your branch afterwards, or change other files. The tool refuses when your
+  own change to the files above is no longer the same. The merge message records both commits.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
   waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't

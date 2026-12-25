@@ -1,0 +1,454 @@
+/// Says why areas of a picture changed: the elements in them whose style, text or existence changed,
+/// with the line of CSS behind it, and for boxes that only moved, what moved them.
+namespace nt.inspect
+
+/// One thing that is different about an element.
+@derive(Eq, Show)
+pub struct Fact {
+    /// A property, or `text`, `class`, `src`, `x`, `y`, `size`, `added` or `removed`.
+    pub what: str
+    pub from: str
+    pub to: str
+    /// The rule that sets the value now, or what a new position follows from. Empty when unknown.
+    pub why: str
+}
+
+@derive(Eq, Show)
+pub struct Reason {
+    /// `None` for an element that is gone.
+    pub node: nt.base.NodeId
+    pub name: str
+    /// Empty when an earlier area listed the same element.
+    pub facts: Vec<Fact>
+}
+
+/// `more` counts the elements beyond the most telling ones.
+pub struct Explanation { pub reasons: Vec<Reason>, pub more: u32 }
+
+/// Elements named for one area.
+const MAX_REASONS: u64 = 4
+/// Properties listed for one element.
+const MAX_FACTS: u64 = 12
+/// How far shadows, outlines and filters are taken to reach outside a box, in 1/64 px.
+const SPILL: i32 = 4096
+
+/// What the author did to one element, as opposed to what followed from it.
+priv struct Edit {
+    /// Row in the later record, or in the earlier one for an element that is gone.
+    row: u32
+    removed: bool
+    added: bool
+    styles: Vec<StyleEdit>
+}
+
+/// Rows in the `properties` and `values` of the later record, and in the `values` of the earlier.
+@derive(Copy, Eq)
+priv struct StyleEdit { property: u32, from: u32, to: u32 }
+
+priv struct Diff {
+    a: view Record
+    b: view Record
+    pairs: Pairs
+    edits: Vec<Edit>
+    /// For each row of `b` the edit of it, or [[NOBODY]].
+    edit_of: Vec<u32>
+    /// The row after the last descendant, for each row of `b`.
+    ends: Vec<u32>
+    /// Number of edits of rows before this one.
+    count: Vec<u32>
+    /// Edits that removed something: the row of the parent in `b`, and the edit.
+    gone: Vec<(u32, u32)>
+}
+
+/// Explains each of `areas`, which are in the page's coordinates. `before` is the record of the picture
+/// that the page is compared with.
+pub fn explain(mut p: nt.page.Page, before: Record, areas: [Place]) -> Vec<Explanation> needs { nt.text.Shaper } {
+    let now = record(mut p)
+    let d = diff(before, now)
+    let told: Vec<bool> = Vec.filled(d.edits.len(), false)
+    let out: Vec<Explanation> = []
+    for area in areas { out.push(explain_one(mut p, d, area, mut told)) }
+    out
+}
+
+priv fn diff(a: Record, b: Record) -> Diff from { a, b } {
+    let n = b.items.len()
+    let d = Diff { a, b, pairs: pair(a, b), edits: [], edit_of: Vec.filled(n, NOBODY), ends: [], count: [], gone: [] }
+    let columns = shared_columns(a, b)
+    // Differences between two styles, which most elements share.
+    let known: Map<u64, Vec<StyleEdit>> = Map.new()
+    for j in 0..n {
+        d.ends.push(j.to_u32() + 1)
+        d.count.push(d.edits.len().to_u32())
+        let it = b.items[j]
+        let i = d.pairs.before[j]
+        let edit = Edit { row: j.to_u32(), removed: false, added: i == NOBODY, styles: [] }
+        if i == NOBODY {
+            // Only the top of what was added.
+            if j != 0 && d.pairs.before[it.parent.to_u64()] == NOBODY { continue }
+        } else {
+            let old = a.items[i.to_u64()]
+            learn(mut known, a, b, columns, old.style, it.style)
+            if j != 0 { learn(mut known, a, b, columns, a.items[old.parent.to_u64()].style, b.items[it.parent.to_u64()].style) }
+            let own = known.get_view(style_pair(old.style, it.style)) ?? { continue }
+            let above: Option<view Vec<StyleEdit>> = if j == 0 { .None } else { known.get_view(style_pair(a.items[old.parent.to_u64()].style, b.items[it.parent.to_u64()].style)) }
+            for e in own.view_of() {
+                if above is .Some(list) { if follows_parent(a, b, e, list) { continue } }
+                if follows_color(a, b, e, own) { continue }
+                edit.styles.push(e)
+            }
+            if edit.styles.is_empty() && old.text_hash == it.text_hash && old.source == it.source { continue }
+        }
+        d.edit_of[j] = d.edits.len().to_u32()
+        d.edits.push(move edit)
+    }
+    d.count.push(d.edits.len().to_u32())
+    let j = n
+    while j > 1 {
+        j -= 1
+        let up = b.items[j].parent.to_u64()
+        d.ends[up] = std.num.max(d.ends[up], d.ends[j])
+    }
+    for i in 1..std.num.max(a.items.len(), 1) {
+        if d.pairs.after[i] != NOBODY { continue }
+        let up = d.pairs.after[a.items[i].parent.to_u64()]
+        if up == NOBODY { continue }
+        d.gone.push((up, d.edits.len().to_u32()))
+        d.edits.push(Edit { row: i.to_u32(), removed: true, added: false, styles: [] })
+    }
+    d
+}
+
+/// For each property of `b`, its column in `a`.
+priv fn shared_columns(a: Record, b: Record) -> Vec<u32> {
+    let at: Map<str, u32> = Map.new()
+    for i in 0..a.properties.len() { at.insert(a.properties[i].clone(), i.to_u32()) }
+    let out: Vec<u32> = []
+    for name in b.properties { out.push(at.lookup(name) ?? NOBODY) }
+    out
+}
+
+priv fn style_pair(x: u32, y: u32) -> u64 { x.to_u64() << 32 | y.to_u64() }
+
+priv fn learn(mut known: Map<u64, Vec<StyleEdit>>, a: Record, b: Record, columns: [u32], x: u32, y: u32) {
+    if known.contains(style_pair(x, y)) { return }
+    let out: Vec<StyleEdit> = []
+    let old = a.styles[x.to_u64()]
+    let new = b.styles[y.to_u64()]
+    for c in 0..columns.len() {
+        if columns[c] == NOBODY { continue }
+        let from = old[columns[c].to_u64()]
+        if a.values[from.to_u64()] != b.values[new[c].to_u64()] { out.push(StyleEdit { property: c.to_u32(), from, to: new[c] }) }
+    }
+    known.insert(style_pair(x, y), move out)
+}
+
+/// An inherited property that changed in the same way on the parent.
+priv fn follows_parent(a: Record, b: Record, e: StyleEdit, parent: Vec<StyleEdit>) -> bool {
+    let .Some(prop) = nt.css.prop_find(b.properties[e.property.to_u64()]) else { return false }
+    if !prop.is_inherited() { return false }
+    for x in parent { if x == e { return true } }
+    false
+}
+
+/// `border-color` and the like, which are the text color unless something sets them.
+priv fn follows_color(a: Record, b: Record, e: StyleEdit, own: Vec<StyleEdit>) -> bool {
+    if !b.properties[e.property.to_u64()].ends_with("-color") { return false }
+    for x in own { if x.from == e.from && x.to == e.to && b.properties[x.property.to_u64()] == "color" { return true } }
+    false
+}
+
+/// Properties that change pixels but no box.
+priv fn is_paint_only(name: view str) -> bool {
+    name.ends_with("color") || name.starts_with("background-") || name.starts_with("outline-") || name.starts_with("mask-") || name.starts_with("text-decoration")
+        || name.ends_with("-radius") || name.ends_with("shadow") || name.starts_with("transition-") || name.starts_with("animation-") || name.starts_with("border-image")
+        || name is "opacity" | "visibility" | "cursor" | "filter" | "backdrop-filter" | "z-index" | "pointer-events" | "user-select" | "clip-path" | "mix-blend-mode"
+            | "isolation" | "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "object-fit" | "object-position"
+}
+
+/// Whether an edit can change sizes or positions.
+priv fn Diff.moves_things(d: Diff, e: u32) -> bool {
+    let edit = d.edits[e.to_u64()]
+    if edit.added || edit.removed || d.changed_text(edit) || d.changed_source(edit) { return true }
+    for s in edit.styles { if !is_paint_only(d.b.properties[s.property.to_u64()]) { return true } }
+    false
+}
+
+priv fn Diff.changed_text(d: Diff, e: Edit) -> bool {
+    !e.added && !e.removed && d.a.items[d.pairs.before[e.row.to_u64()].to_u64()].text_hash != d.b.items[e.row.to_u64()].text_hash
+}
+priv fn Diff.changed_source(d: Diff, e: Edit) -> bool {
+    !e.added && !e.removed && d.a.items[d.pairs.before[e.row.to_u64()].to_u64()].source != d.b.items[e.row.to_u64()].source
+}
+
+/// The box of an item. A generated box counts as its element's.
+priv fn box_of(r: Record, row: u32) -> Option<Place> {
+    let it = r.items[row.to_u64()]
+    if it.place is .Some(b) { return .Some(b) }
+    if it.name.starts_with("::") { r.items[it.parent.to_u64()].place } else { .None }
+}
+
+priv fn overlap(a: Place, b: Place) -> i64 {
+    let w = std.num.min(a.x.to_i64() + a.w.to_i64(), b.x.to_i64() + b.w.to_i64()) - std.num.max(a.x, b.x).to_i64()
+    let h = std.num.min(a.y.to_i64() + a.h.to_i64(), b.y.to_i64() + b.h.to_i64()) - std.num.max(a.y, b.y).to_i64()
+    if w <= 0 || h <= 0 { 0 } else { (w >> 6) * (h >> 6) + 1 }
+}
+
+@overflow(wrap)
+priv fn grown(p: Place, by: i32) -> Place { Place { x: p.x - by, y: p.y - by, w: p.w + by + by, h: p.h + by + by } }
+
+/// How well an edit accounts for `area`, in 1/1000 of the element's box that lies in it. 0 for not at all.
+priv fn Diff.weight(d: Diff, e: Edit, area: Place) -> i64 {
+    let spill = false
+    for s in e.styles {
+        let name = d.b.properties[s.property.to_u64()]
+        if name.ends_with("shadow") || name.starts_with("outline-") || name == "filter" || name is "transform" | "translate" | "rotate" | "scale" { spill = true }
+    }
+    let boxes: [Option<Place>; 2] = [
+        if e.removed { box_of(d.a, e.row) } else { box_of(d.b, e.row) }
+        if e.removed || e.added { .None } else { box_of(d.a, d.pairs.before[e.row.to_u64()]) }
+    ]
+    let best: i64 = 0
+    for b in boxes {
+        let .Some(place) = b else { continue }
+        let shared = overlap(area, place)
+        if shared == 0 && spill && overlap(area, grown(place, SPILL)) > 0 { shared = 1 }
+        if shared == 0 { continue }
+        let size = std.num.max((place.w.to_i64() >> 6) * (place.h.to_i64() >> 6) + 1, 1)
+        best = std.num.max(best, std.num.max(shared * 1000 / size, 1))
+    }
+    best
+}
+
+priv fn explain_one(mut p: nt.page.Page, d: Diff, area: Place, mut told: Vec<bool>) -> Explanation needs { nt.text.Shaper } {
+    let out = Explanation { reasons: [], more: 0 }
+    let found: Vec<(i64, u32)> = []
+    for i in 0..d.edits.len() {
+        let w = d.weight(d.edits[i], area)
+        if w > 0 { found.push((w, i.to_u32())) }
+    }
+    if found.is_empty() {
+        moved_in(d, area, mut out)
+        return out
+    }
+    found.sort_by { x, y => if x.0 != y.0 { y.0.cmp(x.0) } else { x.1.cmp(y.1) } }
+    out.more = (found.len() - std.num.min(found.len(), MAX_REASONS)).to_u32()
+    for k in 0..std.num.min(found.len(), MAX_REASONS) {
+        let e = found[k].1
+        let facts: Vec<Fact> = if told[e.to_u64()] { [] } else { facts_of(mut p, d, e) }
+        told[e.to_u64()] = true
+        let edit = d.edits[e.to_u64()]
+        let node = if edit.removed { nt.base.NodeId.none() } else { nt.base.NodeId { raw: d.b.items[edit.row.to_u64()].node } }
+        out.reasons.push(Reason { node, name: if edit.removed { item_name(d.a, edit.row) } else { item_name(d.b, edit.row) }, facts: move facts })
+    }
+    out
+}
+
+/// `tag#id.class`, with at most three classes. A generated box is named after its element.
+priv fn item_name(r: Record, row: u32) -> str {
+    let it = r.items[row.to_u64()]
+    if it.name.starts_with("::") { return "${item_name(r, it.parent)}${it.name}" }
+    let out = it.name.clone()
+    if !it.id.is_empty() { out.push("#${it.id}") }
+    let classes = std.text.split_whitespace(it.class)
+    for i in 0..std.num.min(classes.len(), 3) { out.push(".${classes[i]}") }
+    out
+}
+
+/// Longhands that read better as one when they changed alike.
+const SIDES: [(str, [str; 4]); 7] = [
+    ("padding", ["padding-top", "padding-right", "padding-bottom", "padding-left"])
+    ("margin", ["margin-top", "margin-right", "margin-bottom", "margin-left"])
+    ("border-width", ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"])
+    ("border-style", ["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"])
+    ("border-color", ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"])
+    ("border-radius", ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"])
+    ("inset", ["top", "right", "bottom", "left"])
+]
+
+priv fn facts_of(mut p: nt.page.Page, d: Diff, e: u32) -> Vec<Fact> needs { nt.text.Shaper } {
+    let edit = d.edits[e.to_u64()]
+    if edit.removed { return [Fact { what: "removed", from: d.a.items[edit.row.to_u64()].text.clone(), to: "", why: "" }] }
+    let it = d.b.items[edit.row.to_u64()]
+    if edit.added { return [Fact { what: "added", from: "", to: it.text.clone(), why: "" }] }
+    let i = d.pairs.before[edit.row.to_u64()]
+    let old = d.a.items[i.to_u64()]
+    let out: Vec<Fact> = []
+    if old.class != it.class { out.push(Fact { what: "class", from: old.class.clone(), to: it.class.clone(), why: "" }) }
+    if old.text_hash != it.text_hash { out.push(Fact { what: "text", from: old.text.clone(), to: it.text.clone(), why: "" }) }
+    if old.source != it.source { out.push(Fact { what: "src", from: old.source.clone(), to: it.source.clone(), why: "" }) }
+
+    let left = edit.styles.clone()
+    let shown: Vec<(str, str, StyleEdit)> = []
+    for (short, sides) in SIDES {
+        let found: Vec<u64> = []
+        for name in sides {
+            for k in 0..left.len() { if d.b.properties[left[k].property.to_u64()] == name { found.push(k) } }
+        }
+        if found.len() != 4 { continue }
+        let first = left[found[0]]
+        let alike = true
+        for k in found { if left[k].from != first.from || left[k].to != first.to { alike = false } }
+        if !alike { continue }
+        shown.push((short.clone(), sides[0].clone(), first))
+        let keep: Vec<StyleEdit> = []
+        for k in 0..left.len() { if !found.contains(k) { keep.push(left[k]) } }
+        left = move keep
+    }
+    for s in left {
+        let name = d.b.properties[s.property.to_u64()]
+        shown.push((name.clone(), name.clone(), s))
+    }
+    let pseudo = match it.name { "::before" => nt.style.Pseudo.Before, "::after" => nt.style.Pseudo.After, "::marker" => nt.style.Pseudo.Marker, _ => nt.style.Pseudo.None }
+    let node = nt.base.NodeId { raw: it.node }
+    for k in 0..std.num.min(shown.len(), MAX_FACTS) {
+        let (name, longhand, s) = shown[k]
+        out.push(Fact { what: name.clone(), from: d.a.values[s.from.to_u64()].clone(), to: d.b.values[s.to.to_u64()].clone(), why: rule_behind(mut p, node, pseudo, longhand) })
+    }
+    if shown.len() > MAX_FACTS { out.push(Fact { what: "${shown.len() - MAX_FACTS} more properties", from: "", to: "", why: "" }) }
+    push_box_facts(d, edit.row, mut out)
+    out
+}
+
+/// `app.css:14 .btn`, or why there is no such line.
+priv fn rule_behind(mut p: nt.page.Page, node: nt.base.NodeId, pseudo: nt.style.Pseudo, property: view str) -> str needs { nt.text.Shaper } {
+    let stories = why(mut p, node, pseudo, [property.to_owned()])
+    if stories.is_empty() { return "" }
+    let s = stories[0]
+    match s.cause {
+        .Initial => "no rule sets it now"
+        .Declared => if s.contenders.is_empty() { "" } else { place(p, s.contenders[0]) }
+        .Inherited { from } => if s.contenders.is_empty() { "" } else { "from ${label(p, from)}: ${place(p, s.contenders[0])}" }
+    }
+}
+
+priv fn units(raw: i32) -> str {
+    let out = ""
+    nt.page.push_number(mut out, raw.to_f64() / 64.0)
+    out
+}
+
+/// What happened to the box of a row of `b` that has a pair.
+priv fn push_box_facts(d: Diff, row: u32, mut out: Vec<Fact>) {
+    let old = d.a.items[d.pairs.before[row.to_u64()].to_u64()].place
+    let new = d.b.items[row.to_u64()].place
+    if old is .Some(x) && new is .Some(y) {
+        if x.w != y.w || x.h != y.h { out.push(Fact { what: "size", from: "${units(x.w)}x${units(x.h)}", to: "${units(y.w)}x${units(y.h)}", why: "" }) }
+        if x.x == y.x && x.y == y.y { return }
+        let why = cause_of_move(d, row)
+        if x.x != y.x { out.push(Fact { what: "x", from: units(x.x), to: units(y.x), why: why.clone() }) }
+        if x.y != y.y { out.push(Fact { what: "y", from: units(x.y), to: units(y.y), why }) }
+    } else if old is .Some(x) {
+        out.push(Fact { what: "size", from: "${units(x.w)}x${units(x.h)}", to: "no box", why: "" })
+    } else if new is .Some(y) {
+        out.push(Fact { what: "size", from: "no box", to: "${units(y.w)}x${units(y.h)}", why: "" })
+    }
+}
+
+/// Lists the topmost boxes in `area` that moved or changed size, when nothing in it was edited.
+priv fn moved_in(d: Diff, area: Place, mut out: Explanation) {
+    for j in 0..d.b.items.len() {
+        let i = d.pairs.before[j]
+        if i == NOBODY { continue }
+        let old = d.a.items[i.to_u64()].place
+        let new = d.b.items[j].place
+        if old == new { continue }
+        let near = false
+        if old is .Some(x) { if overlap(x, area) > 0 { near = true } }
+        if new is .Some(y) { if overlap(y, area) > 0 { near = true } }
+        if !near { continue }
+        let row = j.to_u32()
+        // A box that only holds the ones that moved is no news, nor is one that moved with its parent.
+        if grew_only(old, new) && has_moved_child(d, row, area) || moved_with_parent(d, row) { continue }
+        if out.reasons.len() == MAX_REASONS {
+            out.more += 1
+            continue
+        }
+        let facts: Vec<Fact> = []
+        push_box_facts(d, row, mut facts)
+        out.reasons.push(Reason { node: nt.base.NodeId { raw: d.b.items[j].node }, name: item_name(d.b, row), facts: move facts })
+    }
+}
+
+priv fn grew_only(old: Option<Place>, new: Option<Place>) -> bool {
+    if old is .Some(x) && new is .Some(y) { x.x == y.x && x.y == y.y } else { false }
+}
+
+priv fn has_moved_child(d: Diff, row: u32, area: Place) -> bool {
+    for j in row + 1..d.ends[row.to_u64()] {
+        let i = d.pairs.before[j.to_u64()]
+        if i == NOBODY || d.b.items[j.to_u64()].parent != row { continue }
+        if d.a.items[i.to_u64()].place == d.b.items[j.to_u64()].place { continue }
+        if d.b.items[j.to_u64()].place is .Some(y) { if overlap(y, area) > 0 { return true } }
+    }
+    false
+}
+
+priv fn shift(d: Diff, row: u32) -> Option<(i32, i32)> {
+    let i = d.pairs.before[row.to_u64()]
+    if i == NOBODY { return .None }
+    if d.a.items[i.to_u64()].place is .Some(x) && d.b.items[row.to_u64()].place is .Some(y) { return .Some((y.x.wrapping_sub(x.x), y.y.wrapping_sub(x.y))) }
+    .None
+}
+
+priv fn moved_with_parent(d: Diff, row: u32) -> bool {
+    if row == 0 { return false }
+    let mine = shift(d, row)
+    if mine is .None || mine == .Some((0, 0)) { return false }
+    mine == shift(d, d.b.items[row.to_u64()].parent)
+}
+
+/// Names the edit that a new position follows from: of the element itself, of what stands before or
+/// after it, or of a box around it. The nearest one that can move things is the likely cause, not a proof.
+priv fn cause_of_move(d: Diff, row: u32) -> str {
+    let at = row
+    while true {
+        if d.edit_of[at.to_u64()] != NOBODY && d.moves_things(d.edit_of[at.to_u64()]) { return follows(d, d.edit_of[at.to_u64()]) }
+        if at == 0 { return "" }
+        let up = d.b.items[at.to_u64()].parent
+        for (parent, e) in d.gone { if parent == up { return follows(d, e) } }
+        // Siblings before it, the nearest first, then those after it.
+        let before = NOBODY
+        let after = NOBODY
+        let s = up + 1
+        while s < d.ends[up.to_u64()] {
+            if s != at {
+                let e = mover_in(d, s)
+                if e != NOBODY {
+                    if s < at { before = e } else if after == NOBODY { after = e }
+                }
+            }
+            s = d.ends[s.to_u64()]
+        }
+        if before != NOBODY { return follows(d, before) }
+        if after != NOBODY { return follows(d, after) }
+        at = up
+    }
+    ""
+}
+
+/// The first edit inside `row` that can move things, if the box of `row` changed.
+priv fn mover_in(d: Diff, row: u32) -> u32 {
+    let end = d.ends[row.to_u64()]
+    let first = d.count[row.to_u64()]
+    let last = d.count[end.to_u64()]
+    let i = d.pairs.before[row.to_u64()]
+    if i != NOBODY && d.a.items[i.to_u64()].place == d.b.items[row.to_u64()].place && d.edit_of[row.to_u64()] == NOBODY { return NOBODY }
+    for e in first..last { if d.moves_things(e) { return e } }
+    for (parent, e) in d.gone { if parent >= row && parent < end { return e } }
+    NOBODY
+}
+
+priv fn follows(d: Diff, e: u32) -> str {
+    let edit = d.edits[e.to_u64()]
+    if edit.removed { return "follows from ${item_name(d.a, edit.row)}, which is gone" }
+    let name = item_name(d.b, edit.row)
+    if edit.added { return "follows from $name, which is new" }
+    for s in edit.styles {
+        let property = d.b.properties[s.property.to_u64()]
+        if is_paint_only(property) { continue }
+        let family = if property.starts_with("padding-") { "padding" } else if property.starts_with("margin-") { "margin" } else { property }
+        return "follows from $family of $name"
+    }
+    "follows from the ${if d.changed_text(edit) { "text" } else { "image" }} of $name"
+}
