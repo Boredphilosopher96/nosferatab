@@ -1,0 +1,225 @@
+/// Changing the tree on behalf of a script: the DOM standard's checks, the change itself, and the
+/// move of its wrappers to the group of the tree they are now in.
+///
+/// After Blink's core/dom/container_node.cc and node.cc.
+namespace nt.script
+
+/// Reports a tree that can't take another node. Ids then answer none.
+pub fn throw_full() needs { Js } { Js.throw_dom("QuotaExceededError", "The document has too many nodes.") }
+
+pub fn new_text(mut p: nt.page.Page, move text: str) -> nt.base.NodeId {
+    p.doc.create_text(.Text, move text) ?? nt.base.NodeId.none()
+}
+
+priv fn wrapped_in(p: nt.page.Page, top: nt.base.NodeId) -> Vec<nt.base.NodeRef> {
+    let out: Vec<nt.base.NodeRef> = []
+    let at = top
+    while !at.is_none() {
+        if p.doc.node(at).flags & nt.dom.WRAPPED != 0 { out.push(p.doc.handle(at)) }
+        at = p.doc.next_in(at, top)
+    }
+    out
+}
+
+/// Whether `parent` can take `child`, throwing what Chromium throws when it can't. `replaced` is a
+/// child that goes away in the same step.
+pub fn can_insert(p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId, before: nt.base.NodeId, replaced: nt.base.NodeId) -> bool needs { Js } {
+    let host = p.doc.node(parent)
+    if host.kind != .Element && host.kind != .Document && host.kind != .Fragment && host.kind != .ShadowRoot {
+        Js.throw_dom("HierarchyRequestError", "This node type does not support this method.")
+        return false
+    }
+    if child.is_none() || child == parent || !p.doc.node(child).first.is_none() && p.doc.is_within(parent, child) {
+        Js.throw_dom("HierarchyRequestError", "The new child element contains the parent.")
+        return false
+    }
+    if !before.is_none() && p.doc.node(before).parent != parent {
+        Js.throw_dom("NotFoundError", "The node before which the new node is to be inserted is not a child of this node.")
+        return false
+    }
+    let kind = p.doc.kind(child)
+    if kind == .Document || kind == .ShadowRoot || kind == .Doctype && host.kind != .Document {
+        Js.throw_dom("HierarchyRequestError", "Nodes of type '${node_name(p, child)}' may not be inserted inside nodes of type '${node_name(p, parent)}'.")
+        return false
+    }
+    if host.kind == .Document { return can_insert_in_document(p, child, replaced) }
+    true
+}
+
+/// A document holds one element, and no text.
+priv fn can_insert_in_document(p: nt.page.Page, child: nt.base.NodeId, replaced: nt.base.NodeId) -> bool needs { Js } {
+    let incoming: u64 = 0
+    let has_text = false
+    if p.doc.kind(child) == .Fragment {
+        let at = p.doc.node(child).first
+        while !at.is_none() {
+            if p.doc.kind(at) == .Element { incoming += 1 }
+            if p.doc.kind(at) == .Text { has_text = true }
+            at = p.doc.node(at).next
+        }
+    } else {
+        if p.doc.kind(child) == .Element { incoming = 1 }
+        has_text = p.doc.kind(child) == .Text
+    }
+    if has_text {
+        Js.throw_dom("HierarchyRequestError", "Nodes of type '#text' may not be inserted inside nodes of type '#document'.")
+        return false
+    }
+    if incoming == 0 { return true }
+    let at = p.doc.node(nt.dom.ROOT).first
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element && at != replaced && at != child { incoming += 1 }
+        at = p.doc.node(at).next
+    }
+    if incoming > 1 {
+        Js.throw_dom("HierarchyRequestError", "Only one element on document allowed.")
+        return false
+    }
+    true
+}
+
+/// Moves one node. The caller has checked it with [[can_insert]].
+priv fn place_one(mut p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId, before: nt.base.NodeId) needs { Js } {
+    let old_root = root_of(p, child)
+    if (try p.doc.insert(parent, child, before)).is_err() { return }
+    let root = root_of(p, child)
+    if root == old_root { return }
+    let moved = wrapped_in(p, child)
+    if moved.len() > 0 { Js.regroup(moved, p.doc.handle(root)) }
+}
+
+/// Moves a node, or a fragment's children, in front of `before`. Check with [[can_insert]] first.
+pub fn place(mut p: nt.page.Page, parent: nt.base.NodeId, child: nt.base.NodeId, before: nt.base.NodeId) needs { Js } {
+    if p.doc.kind(child) != .Fragment {
+        place_one(mut p, parent, child, before)
+        return
+    }
+    while !p.doc.node(child).first.is_none() {
+        let next = p.doc.node(child).first
+        place_one(mut p, parent, next, before)
+        if p.doc.node(next).parent == child { return }
+    }
+}
+
+/// Takes a node out of its parent. A tree that no script holds is freed between tasks.
+pub fn take_out(mut p: nt.page.Page, c: Call, n: nt.base.NodeId) needs { Js } {
+    if p.doc.node(n).parent.is_none() { return }
+    p.doc.detach(n)
+    let moved = wrapped_in(p, n)
+    if moved.len() > 0 { Js.regroup(moved, p.doc.handle(n)) } else {
+        let r = p.doc.handle(n)
+        let _ = with_objects(c.host.objects) { mut o => o.loose.push(r) }
+    }
+}
+
+pub fn remove_children(mut p: nt.page.Page, c: Call, parent: nt.base.NodeId) needs { Js } {
+    while !p.doc.node(parent).first.is_none() { take_out(mut p, c, p.doc.node(parent).first) }
+}
+
+/// The nodes that `append(...)` and its relatives were given. Text becomes text nodes, and a
+/// fragment stands for its children. `None` after throwing.
+pub fn nodes_from(mut p: nt.page.Page, args: [Arg], text: view str) -> Option<Vec<nt.base.NodeId>> needs { Js } {
+    let out: Vec<nt.base.NodeId> = []
+    for i in 0..args.len() {
+        let n = if args[i].kind == NODE { arg_node(p, args[i]) } else { new_text(mut p, arg_string(args, i, text)) }
+        if n.is_none() {
+            throw_full()
+            return .None
+        }
+        if p.doc.kind(n) == .Fragment {
+            let at = p.doc.node(n).first
+            while !at.is_none() {
+                out.push(at)
+                at = p.doc.node(at).next
+            }
+        } else { out.push(n) }
+    }
+    .Some(move out)
+}
+
+/// Checks all of `nodes`, then puts them in front of `before`.
+pub fn place_all(mut p: nt.page.Page, parent: nt.base.NodeId, nodes: [nt.base.NodeId], before: nt.base.NodeId, replaced: nt.base.NodeId) -> bool needs { Js } {
+    for n in nodes {
+        if !can_insert(p, parent, n, before, replaced) { return false }
+    }
+    let at = before
+    // A node that moves can't mark the place. Its next sibling that stays can.
+    while !at.is_none() && nodes.contains(at) { at = p.doc.node(at).next }
+    for n in nodes { place_one(mut p, parent, n, at) }
+    true
+}
+
+/// A copy without its place in the tree. None when the document is full.
+pub fn clone_tree(mut p: nt.page.Page, top: nt.base.NodeId, deep: bool) -> nt.base.NodeId {
+    let made = clone_one(mut p, top)
+    if made.is_none() || !deep { return made }
+    let from = p.doc.next_in(top, top)
+    let last_from = top
+    let last_made = made
+    while !from.is_none() {
+        let copy = clone_one(mut p, from)
+        if copy.is_none() { return copy }
+        // Climb on both sides until the copy's parent is found.
+        let parent = p.doc.node(from).parent
+        while last_from != parent {
+            last_from = p.doc.node(last_from).parent
+            last_made = p.doc.node(last_made).parent
+        }
+        if (try p.doc.append(last_made, copy)).is_err() { return nt.base.NodeId.none() }
+        last_from = from
+        last_made = copy
+        from = p.doc.next_in(from, top)
+    }
+    made
+}
+
+priv fn clone_one(mut p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let node = p.doc.node(n)
+    let none = nt.base.NodeId.none()
+    match node.kind {
+        .Element => {
+            let made = p.doc.create_element(node.name, node.ns) ?? none
+            if made.is_none() { return made }
+            for i in 0..p.doc.attrs(n).len() {
+                let name = p.doc.attrs(n)[i].name
+                let value = p.doc.attrs(n)[i].value.clone()
+                p.doc.set_attr(mut p.names, made, name, move value)
+            }
+            made
+        }
+        .Text | .Comment => {
+            let text = p.doc.text(n).to_owned()
+            p.doc.create_text(node.kind, move text) ?? none
+        }
+        _ => p.doc.create_plain(node.kind, node.name) ?? none
+    }
+}
+
+/// The text of every text node below `top`, in order.
+pub fn text_below(p: nt.page.Page, top: nt.base.NodeId) -> str {
+    let out = ""
+    let at = p.doc.next_in(top, top)
+    while !at.is_none() {
+        if p.doc.kind(at) == .Text { out.push(p.doc.text(at)) }
+        at = p.doc.next_in(at, top)
+    }
+    out
+}
+
+/// The nearest sibling that is an element, or none.
+pub fn element_beside(p: nt.page.Page, n: nt.base.NodeId, forward: bool) -> nt.base.NodeId {
+    let at = n
+    while true {
+        let node = p.doc.node(at)
+        at = if forward { node.next } else { node.prev }
+        if at.is_none() || p.doc.kind(at) == .Element { return at }
+    }
+    at
+}
+
+/// The first or last child that is an element, or none.
+pub fn element_child(p: nt.page.Page, n: nt.base.NodeId, first: bool) -> nt.base.NodeId {
+    let node = p.doc.node(n)
+    let at = if first { node.first } else { node.last }
+    if at.is_none() || p.doc.kind(at) == .Element { at } else { element_beside(p, at, first) }
+}
