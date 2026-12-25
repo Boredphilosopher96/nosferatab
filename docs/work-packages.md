@@ -173,6 +173,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 - **One owner per directory at a time.** When two packages share one, the first named in the notes
   owns its types.
 - **Fixtures first.** Add the harness fixtures for your package, watch them fail, then build.
-- **Integrate daily.** `main` always builds, and `capture` works on `main` from the day `cli` lands.
+- **Integrate daily.** `main` always builds, because the merge queue tests every combination first.
+  `capture` works on `main` from the day `cli` lands.
 - **Shared files are append-only in practice:** `ops.blood`, `js.blood`, `computed.blood` and
   `commands.blood` change in small pull requests of their own, merged ahead of the work that uses them.
