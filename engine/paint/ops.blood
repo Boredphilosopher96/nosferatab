@@ -93,6 +93,13 @@ pub const OP_TRANSFORM_3D: u32 = 23
 /// The words of `Layer`, then filters in the order they apply, each a `FILTER_` number and its values.
 /// The bounds hold what is drawn inside, before the filters.
 pub const OP_FILTER_LAYER: u32 = 24
+/// Puts what was drawn so far in the innermost layer through filters and draws it again:
+/// `backdrop-filter`. The box whose drawing they see, x y w h, a round rectangle to draw in, opacity,
+/// then filters as above. Beyond the box they see its mirror image.
+///
+/// It is the one operation whose pixels depend on others, up to the filters' reach away. The replayer
+/// takes care of that when it draws a page in parts. 25 is taken by strokes of SVG shapes.
+pub const OP_BACKDROP: u32 = 26
 
 /// `mix-blend-mode`, in the order of CSS Compositing.
 pub const BLEND_NORMAL: u32 = 0
@@ -114,6 +121,10 @@ pub const BLEND_LUMINOSITY: u32 = 15
 pub const BLEND_PLUS_LIGHTER: u32 = 16
 /// Keeps what is there only where the layer is opaque, for masks.
 pub const BLEND_DESTINATION_IN: u32 = 17
+/// Keeps what lies in only one of the two, for `mask-composite: exclude`.
+pub const BLEND_XOR: u32 = 18
+/// Replaces what is there with the part of the layer that lies outside of it, for `subtract`.
+pub const BLEND_SOURCE_OUT: u32 = 19
 
 /// 20 values: a color matrix, 4 rows of r g b a and an offset.
 pub const FILTER_MATRIX: u32 = 0
@@ -136,6 +147,8 @@ pub const PATH_CLOSE: u32 = 4
 pub const PATH_RECT: u32 = 5
 /// x y w h and radii, clockwise from the end of the top left corner's curve.
 pub const PATH_RRECT: u32 = 6
+/// Corner, end point: a quarter of an ellipse from the current point, inside the corner.
+pub const PATH_ARC: u32 = 7
 
 @derive(Copy, Eq, Show)
 pub enum Cap { Butt, Round }
@@ -438,7 +451,23 @@ priv fn put_poly(mut l: List, points: [PointF]) {
 
 /// Starts a layer whose content goes through the filters when it is restored.
 pub fn List.filter_layer(mut l: List, bounds: RectF, filters: [Filter]) {
-    let words: u32 = 6
+    head(mut l, OP_FILTER_LAYER, 6 + filter_words(filters))
+    put(mut l, 1.0)
+    put_word(mut l, BLEND_NORMAL)
+    put_rect(mut l, bounds)
+    put_filters(mut l, filters)
+}
+
+pub fn List.backdrop(mut l: List, seen: RectF, shape: RRect, opacity: f32, filters: [Filter]) {
+    head(mut l, OP_BACKDROP, 17 + filter_words(filters))
+    put_rect(mut l, seen)
+    put_rrect(mut l, shape)
+    put(mut l, opacity)
+    put_filters(mut l, filters)
+}
+
+priv fn filter_words(filters: [Filter]) -> u32 {
+    let words: u32 = 0
     for f in filters {
         words += match f {
             .Matrix(_) => 21
@@ -446,10 +475,10 @@ pub fn List.filter_layer(mut l: List, bounds: RectF, filters: [Filter]) {
             .DropShadow { .. } => 5
         }
     }
-    head(mut l, OP_FILTER_LAYER, words)
-    put(mut l, 1.0)
-    put_word(mut l, BLEND_NORMAL)
-    put_rect(mut l, bounds)
+    words
+}
+
+priv fn put_filters(mut l: List, filters: [Filter]) {
     for f in filters {
         match f {
             .Matrix(m) => {
@@ -482,6 +511,47 @@ pub fn List.fill_polygon(mut l: List, points: [PointF], color: nt.base.Color) {
     put_word(mut l, color.rgba)
     put_word(mut l, FILL_NONZERO)
     put_poly(mut l, points)
+}
+
+/// Curves and lines for the operations that take a path.
+pub struct Path { words: Vec<u32> }
+
+pub fn Path.new() -> Path { Path { words: [] } }
+priv fn Path.add(mut p: Path, verb: u32, points: [PointF]) {
+    p.words.push(verb)
+    for at in points {
+        p.words.push(at.x.to_bits())
+        p.words.push(at.y.to_bits())
+    }
+}
+pub fn Path.move_to(mut p: Path, to: PointF) { p.add(PATH_MOVE, [to]) }
+pub fn Path.line_to(mut p: Path, to: PointF) { p.add(PATH_LINE, [to]) }
+pub fn Path.quad_to(mut p: Path, by: PointF, to: PointF) { p.add(PATH_QUAD, [by, to]) }
+pub fn Path.cubic_to(mut p: Path, a: PointF, b: PointF, to: PointF) { p.add(PATH_CUBIC, [a, b, to]) }
+pub fn Path.arc_to(mut p: Path, corner: PointF, to: PointF) { p.add(PATH_ARC, [corner, to]) }
+pub fn Path.close(mut p: Path) { p.add(PATH_CLOSE, []) }
+
+priv fn put_path(mut l: List, p: Path) {
+    for w in p.words { put_word(mut l, w) }
+}
+
+pub fn List.clip_path(mut l: List, p: Path, flags: u32) {
+    head(mut l, OP_CLIP_PATH, 1 + p.words.len().to_u32())
+    put_word(mut l, flags)
+    put_path(mut l, p)
+}
+
+pub fn List.fill_path(mut l: List, p: Path, color: nt.base.Color) {
+    head(mut l, OP_FILL_PATH, 2 + p.words.len().to_u32())
+    put_word(mut l, color.rgba)
+    put_word(mut l, FILL_NONZERO)
+    put_path(mut l, p)
+}
+
+pub fn List.stroke_path(mut l: List, p: Path, s: Stroke, color: nt.base.Color) {
+    head(mut l, OP_STROKE_PATH, 5 + p.words.len().to_u32())
+    put_stroke(mut l, s, color)
+    put_path(mut l, p)
 }
 
 /// One shape, so that translucent rectangles don't darken where they overlap.
@@ -537,6 +607,9 @@ pub shareable service Raster {
     /// Draws the part of `list` inside `tile` into premultiplied sRGB, 4 bytes a pixel in R G B A
     /// order (Skia's fast paths exist only for its native order), rows `stride` bytes apart. Returns false, leaving `pixels` alone, for a malformed list.
     fn replay(list: [u8], tile: Tile, mut pixels: [u8], stride: u32) -> bool
+    /// The same, but in a row of tiles `across` px wide that overlap by 2 px, as Chromium's compositor
+    /// draws. Curves differ a little where tiles meet. It starts from nothing instead of `pixels`.
+    fn replay_tiles(list: [u8], tile: Tile, across: u32, mut pixels: [u8], stride: u32) -> bool
     /// Reads the size now and may decode later, on the first replay that needs it.
     fn add_image(bytes: [u8]) -> Option<ImageInfo>
     fn drop_image(id: nt.base.ImageId)

@@ -43,7 +43,7 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 | `layout` | Box model, position, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with their call sites; heap |
+| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with the lines that read and changed the page; long tasks; heap. With `profile`, also the functions that took time and memory |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page |
 | `run` | Several of these in one call, in order, up to the first failure |
@@ -81,6 +81,27 @@ element's name, box, text and computed styles. It sits in a private chunk (`ntRD
 baseline stays one file that every viewer opens. `diff` pairs the elements of both pages, keeps what the
 author changed, and leaves out what only followed from it, such as inherited values. A baseline without
 a record, such as one from another browser, still gives the regions and the element around each.
+
+## Asking Chromium
+
+**Is a difference the page's fault or the engine's?** `compare` opens the page in an installed Chromium
+too, and explains the difference with the same machinery as `diff`:
+
+```text
+$ nosferatab compare shop.html --reference chromium --out out
+Chromium -> nosferatab (Chrome/161.0.8219.4, pictures in out)
+2540 px differ, by up to 255 of 255
+[255,132 254x34] 2540 px in body e8
+  div.side e21
+    size 18x26.6719 -> 1280x18, the styles are the same, so the layout differs
+not supported yet: css.property.writing-mode
+```
+
+Chromium gets a fresh profile and is driven over its debugging pipe. A script reads each element's box
+and computed styles into the record that baselines carry, so `chromium.png` also works as a baseline for
+`diff`. When a box has another size, everything around it moves, so only the boxes that nothing before
+or around them accounts for are named. It needs a Chromium and is much slower than `diff`, so nothing
+runs it unless asked.
 
 ## Playwright
 
