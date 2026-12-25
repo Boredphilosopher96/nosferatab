@@ -110,6 +110,9 @@ pub struct Browser {
     /// The page that a command may have changed since recordings and live views last looked. They look
     /// on the next turn, so that the answer doesn't wait for the picture.
     priv unshown: Option<u32>
+    /// Whether requests are reported.
+    priv observes: bool
+    priv owned: Vec<Owned>
 }
 
 /// What [[Browser.turn]] did.
@@ -125,7 +128,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None }
+    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None, observes: false, owned: [] }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -384,6 +387,8 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
 // Events
 
 fn Browser.tell(mut b: Browser, page: u32, move kind: nt.proto.EventKind) needs { std.sys.Clock } {
+    // What led to this goes first.
+    b.report_requests()
     if b.options.events { b.events.push(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind, blob: [] }) }
 }
 
@@ -408,6 +413,7 @@ priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
 /// Takes what V8's inspector had to say, and whether that was anything. Any page's microtasks can
 /// answer any session of the runtime.
 priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js } {
+    b.report_requests()
     let any = false
     for i in 0..b.tabs.len() {
         for k in 0..b.tabs[i].sessions.len() {
@@ -467,6 +473,19 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             let _ = b.tab_or_new(page)?
             return .Done { answer: .Done }
         }
+        .Observe { on } => {
+            b.observe(on)
+            return .Done { answer: .Done }
+        }
+        .Cookies => { return .Done { answer: b.cookies() } }
+        .SetCookies { cookies } => {
+            b.set_cookies(cookies)?
+            return .Done { answer: .Done }
+        }
+        .ClearCookies => {
+            let _ = b.net.with({ mut s => s.cookies.clear() })
+            return .Done { answer: .Done }
+        }
         _ => ()
     }
     let i = b.tab(page)?
@@ -513,6 +532,20 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .History => b.history(i)
         .Visit { entry } => {
             b.visit(i, entry)?
+            .Done
+        }
+        .NetSettings { .. } => {
+            b.set_network(i, command)
+            .Done
+        }
+        .Decide { request, decision } => {
+            if !b.decide(request, decision) { fail failure("not_found", "Invalid InterceptionId.", "") }
+            .Done
+        }
+        .Body { request } => {
+            let found = b.net.with({ mut s => s.body(nt.net.RequestId { raw: request.to_u32() }) })
+            let .Some(.Some(bytes)) = move found else { fail failure("not_found", "No resource with given identifier found", "") }
+            blob = move bytes
             .Done
         }
         .Inspect { session, message } => {
@@ -644,6 +677,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     }
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
     let owner = b.new_owner()
+    b.own(owner, id, 0)
     let page = b.new_page(viewport(1280, 720, 1.0)?, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
@@ -725,6 +759,7 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival)
         return
     }
     let owner = b.new_owner()
+    b.own(owner, page, document)
     let old = b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0
     let request = b.net.with() { mut s =>
         s.inherit(owner, old)
