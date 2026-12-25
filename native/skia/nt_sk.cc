@@ -192,8 +192,8 @@ enum Op : uint32_t {
 constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4};
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -268,12 +268,13 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
   while (i < n) {
     uint32_t v = word(p, i++);
     float a[6];
-    if (v < kClose) memcpy(a, p + i * 4, kVerbWords[v] * 4);
+    if (v < kClose || v == kArc) memcpy(a, p + i * 4, kVerbWords[v] * 4);
     switch (v) {
       case kMove: b.moveTo(a[0], a[1]); break;
       case kLineTo: b.lineTo(a[0], a[1]); break;
       case kQuad: b.quadTo(a[0], a[1], a[2], a[3]); break;
       case kCubic: b.cubicTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+      case kArc: b.conicTo(a[0], a[1], a[2], a[3], SK_ScalarRoot2Over2); break;
       case kClose: b.close(); break;
       case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
       default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
