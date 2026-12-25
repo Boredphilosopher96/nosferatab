@@ -1,0 +1,322 @@
+namespace nt.net
+
+/// A server in memory: what it answers by method and URL, and what it was asked.
+struct Route { on: str, status: u16, headers: Vec<Header>, body: str }
+struct Server { routes: Vec<Route>, asked: Vec<str>, headers: Vec<Vec<Header>>, canceled: u64, events: Vec<Event> }
+struct ServerBox { inner: Box<Server> }
+
+fn serve(move routes: Vec<Route>) -> u64 { std.hot.box_new(ServerBox { inner: Box.new(Server { routes: move routes, asked: [], headers: [], canceled: 0, events: [] }) }) }
+
+fn with_server<R>(h: u64, f: (mut Server) -> R from { f }) -> R {
+    let got = lend(h, f)
+    // Nobody takes it twice at once.
+    let .Some(r) = got else { return with_server(h, f) }
+    r
+}
+fn lend<R>(h: u64, f: (mut Server) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<ServerBox>(h, std.hot.box_key<ServerBox>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.inner.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+layer Fake(h: u64): Fetcher {
+    fn start(move request: Request) {
+        let slot = Option.Some(move request)
+        with_server(h) { mut s =>
+            let .Some(r) = std.mem.replace(mut slot, .None) else { return }
+            let on = "${r.method} ${r.url}"
+            s.headers.push(r.headers.clone())
+            let found = false
+            for x in s.routes {
+                if found || x.on != on { continue }
+                found = true
+                s.events.push(.Response { id: r.id, status: x.status, reason: "", http: 11, remote: "127.0.0.1:80", headers: x.headers.clone() })
+                if !x.body.is_empty() {
+                    let half = x.body.len() / 2
+                    s.events.push(.Data { id: r.id, bytes: std.bytes.of_str(x.body[0..half]) })
+                    s.events.push(.Data { id: r.id, bytes: std.bytes.of_str(x.body[half..]) })
+                }
+                s.events.push(.Finished { id: r.id, timing: Timing.none(), received: x.body.len() })
+            }
+            if !found { s.events.push(.Failed { id: r.id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" }) }
+            s.asked.push(if r.body.is_empty() { on } else { "$on ${std.text.from_utf8_lossy(r.body)}" })
+        }
+    }
+    fn cancel(id: RequestId) {
+        with_server(h) { mut s =>
+            s.canceled += 1
+            s.events.retain({ e => event_id(e) != id })
+        }
+    }
+    fn poll(wait_ns: u64, mut out: Vec<Event>) {
+        let _ = wait_ns
+        for e in move with_server(h, { mut s => std.mem.take(mut s.events) }) { out.push(move e) }
+    }
+}
+
+fn event_id(e: Event) -> RequestId { match e { .Response { id, .. } => id, .Data { id, .. } => id, .Finished { id, .. } => id, .Failed { id, .. } => id } }
+
+fn ok(on: str, body: str) -> Route { route(on, 200, [], body) }
+fn route(on: str, status: u16, headers: Vec<(str, str)>, body: str) -> Route {
+    Route { on: on.clone(), status, headers: [Header { name: h.0.clone(), value: h.1.clone() } for h in headers], body: body.clone() }
+}
+fn asked(h: u64) -> str { with_server(h, { mut s => std.text.join(std.mem.take(mut s.asked), "\n") }) }
+/// The value of a header in the nth request.
+fn sent(h: u64, n: u64, name: str) -> str { with_server(h, { mut s => (find_header(s.headers[n], name) ?? "-").to_owned() }) }
+
+fn url(u: str) -> Url { Url.parse(u, .None) ?? Url.blank() }
+fn load(to: str, purpose: Purpose, from: str) -> Ask { Ask.get(url(to), purpose, 1, url(from)) }
+
+/// Runs one request to its end and says how it went.
+fn run(mut s: Session, move a: Ask) -> str needs { Fetcher, std.sys.Fs, std.sys.Clock } {
+    let _ = s.start(move a)
+    settle_all(mut s)
+    told(mut s)
+}
+fn settle_all(mut s: Session) needs { Fetcher, std.sys.Fs, std.sys.Clock } { while s.step(0) { } }
+fn told(mut s: Session) -> str {
+    let out = ""
+    for n in move s.take_news(1) {
+        match move n {
+            .Loaded { id: _, head, body } => { out.push("${head.status} ${head.url} ${head.access} ${std.text.from_utf8_lossy(body)}") }
+            .Began { id: _, head } => { out.push("began ${head.status};") }
+            .Piece { id: _, bytes } => { out.push("${std.text.from_utf8_lossy(bytes)};") }
+            .Ended { id: _ } => { out.push("ended") }
+            .Failed { id: _, reason, detail } => { out.push(if detail.is_empty() { reason } else { "$reason $detail" }) }
+        }
+    }
+    out
+}
+
+fn noted(mut s: Session) -> str {
+    let out = ""
+    for n in s.take_notes() {
+        match n {
+            .Sent { url, method, after, .. } => { out.push(if after is .Some(h) { "sent $method $url after ${h.status}\n" } else { "sent $method $url\n" }) }
+            .Wire { .. } => { out.push("wire\n") }
+            .Responded { head, .. } => { out.push("responded ${head.status}\n") }
+            .Received { bytes, .. } => { out.push("received $bytes\n") }
+            .Finished { received, .. } => { out.push("finished $received\n") }
+            .Failed { reason, canceled, .. } => { out.push("failed $reason $canceled\n") }
+            .Paused { url, head, .. } => { out.push(if head is .Some(h) { "paused $url ${h.status}\n" } else { "paused $url\n" }) }
+        }
+    }
+    out
+}
+
+test "a page and what it needs" {
+    let srv = serve([ok("GET http://localhost:3000/", "<p>"), ok("GET http://localhost:3000/a.css", "p{}")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        assert run(mut s, load("http://localhost:3000/#top", .Document, "about:blank")) == "200 http://localhost:3000/ Access.Basic <p>"
+        assert sent(srv, 0, "accept").starts_with("text/html")
+        assert sent(srv, 0, "sec-fetch-site") == "none"
+        assert sent(srv, 0, "referer") == "-"
+        assert run(mut s, load("http://localhost:3000/a.css", .Style, "http://localhost:3000/x?y#z")) == "200 http://localhost:3000/a.css Access.Basic p{}"
+        assert sent(srv, 1, "referer") == "http://localhost:3000/x?y"
+        assert sent(srv, 1, "sec-fetch-site") == "same-origin"
+        assert sent(srv, 1, "sec-fetch-dest") == "style"
+        assert sent(srv, 1, "user-agent") == USER_AGENT
+        assert run(mut s, load("http://localhost:1234/", .Image, "about:blank")) == "net::ERR_CONNECTION_REFUSED"
+        assert run(mut s, load("data:text/plain,hi", .Image, "about:blank")) == "200 data:text/plain,hi Access.Basic hi"
+        assert run(mut s, load("http://localhost:6000/", .Document, "about:blank")) == "net::ERR_UNSAFE_PORT"
+        assert run(mut s, load("file:///etc/passwd", .Fetch, "http://localhost:3000/")) == "net::ERR_ACCESS_DENIED"
+        assert run(mut s, load("gopher://x/", .Document, "about:blank")) == "net::ERR_UNKNOWN_URL_SCHEME"
+        assert s.busy(1) == 0
+    }
+}
+
+test "redirects and cookies" {
+    let srv = serve([
+        route("POST http://localhost/login", 302, [("Location", "/home"), ("Set-Cookie", "id=7; HttpOnly")], ""), ok("GET http://localhost/home", "welcome")
+        route("POST http://localhost/keep", 307, [("Location", "/kept")], ""), ok("POST http://localhost/kept", "ok")
+        route("GET http://localhost/loop", 301, [("Location", "/loop")], ""), route("GET http://localhost/out", 301, [("Location", "file:///etc/passwd")], "")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.observe(true)
+        let form = load("http://localhost/login#f", .Document, "http://localhost/")
+        form.method = "POST"
+        form.body = std.bytes.of_str("u=1")
+        form.headers = [Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }]
+        assert run(mut s, move form) == "200 http://localhost/home Access.Basic welcome"
+        assert asked(srv) == "POST http://localhost/login u=1\nGET http://localhost/home"
+        assert sent(srv, 0, "origin") == "http://localhost"
+        assert sent(srv, 0, "cookie") == "-"
+        assert sent(srv, 1, "cookie") == "id=7"
+        assert sent(srv, 1, "content-type") == "-"
+        assert noted(mut s) == "sent POST http://localhost/login#f\nwire\nsent GET http://localhost/home#f after 302\nwire\nreceived 3\nreceived 4\nresponded 200\nfinished 7\n"
+        let keep = load("http://localhost/keep", .Fetch, "http://localhost/")
+        keep.method = "POST"
+        keep.body = std.bytes.of_str("x")
+        assert run(mut s, move keep) == "200 http://localhost/kept Access.Basic ok"
+        assert asked(srv) == "POST http://localhost/keep x\nPOST http://localhost/kept x"
+        assert run(mut s, load("http://localhost/loop", .Document, "about:blank")) == "net::ERR_TOO_MANY_REDIRECTS"
+        assert run(mut s, load("http://localhost/out", .Document, "about:blank")) == "net::ERR_UNSAFE_REDIRECT"
+        let manual = load("http://localhost/loop", .Fetch, "http://localhost/")
+        manual.on_redirect = .Manual
+        assert run(mut s, move manual) == "301 http://localhost/loop Access.OpaqueRedirect "
+    }
+}
+
+test "other origins have to agree" {
+    let srv = serve([
+        ok("GET http://api.test/no", "secret"), route("GET http://api.test/all", 200, [("Access-Control-Allow-Origin", "*"), ("Set-Cookie", "c=1; path=/")], "open")
+        route("GET http://api.test/me", 200, [("Access-Control-Allow-Origin", "http://app.test"), ("Access-Control-Allow-Credentials", "true")], "mine")
+        route("OPTIONS http://api.test/put", 204, [("Access-Control-Allow-Origin", "http://app.test"), ("Access-Control-Allow-Methods", "GET, PUT"), ("Access-Control-Allow-Headers", "X-Token,content-type")], "")
+        route("PUT http://api.test/put", 200, [("Access-Control-Allow-Origin", "*")], "stored")
+        route("OPTIONS http://api.test/del", 204, [("Access-Control-Allow-Origin", "*")], ""), ok("OPTIONS http://api.test/none", "")
+        ok("GET http://api.test/logo.png", "png"), route("GET http://app.test/hop", 302, [("Location", "http://api.test/all")], "")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let from = "http://app.test/page"
+        let blocked = run(mut s, load("http://api.test/no", .Fetch, from))
+        assert blocked == "net::ERR_FAILED Access to 'http://api.test/no' from origin 'http://app.test' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+        assert sent(srv, 0, "origin") == "http://app.test"
+        assert run(mut s, load("http://api.test/all", .Fetch, from)) == "200 http://api.test/all Access.Cors open"
+        // Without credentials the cookie of the stranger is not stored.
+        assert s.cookies.all().is_empty()
+        let mine = load("http://api.test/me", .Fetch, from)
+        mine.credentials = .Include
+        assert run(mut s, move mine) == "200 http://api.test/me Access.Cors mine"
+        let all = load("http://api.test/all", .Fetch, from)
+        all.credentials = .Include
+        assert run(mut s, move all).contains("must not be the wildcard")
+        assert run(mut s, load("http://api.test/logo.png", .Image, from)) == "200 http://api.test/logo.png Access.Opaque png"
+        assert run(mut s, load("http://app.test/hop", .Fetch, from)) == "200 http://api.test/all Access.Cors open"
+
+        let _ = asked(srv)
+        let put = load("http://api.test/put", .Fetch, from)
+        put.method = "PUT"
+        put.headers = [Header { name: "X-Token", value: "t" }, Header { name: "Content-Type", value: "application/json" }]
+        put.body = std.bytes.of_str("{}")
+        assert run(mut s, move put) == "200 http://api.test/put Access.Cors stored"
+        assert asked(srv) == "OPTIONS http://api.test/put\nPUT http://api.test/put {}"
+        let del = load("http://api.test/del", .Fetch, from)
+        del.method = "DELETE"
+        assert run(mut s, move del).contains("Method DELETE is not allowed by Access-Control-Allow-Methods")
+        let none = load("http://api.test/none", .Fetch, from)
+        none.method = "PATCH"
+        assert run(mut s, move none).contains("Response to preflight request doesn't pass access control check: No 'Access-Control")
+        assert asked(srv) == "OPTIONS http://api.test/del\nOPTIONS http://api.test/none"
+    }
+}
+
+fn pausing(stage: Stage) -> Settings {
+    let x = Settings.new(1)
+    x.patterns = [Pattern { url: "*/api/*", purpose: .None, stage }]
+    x
+}
+
+test "a driver answers for the server" {
+    let srv = serve([ok("GET http://localhost/api/a", "real"), ok("GET http://localhost/b", "b"), ok("POST http://localhost/api/other", "other")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.observe(true)
+        s.set(pausing(.Request))
+        assert run(mut s, load("http://localhost/b", .Fetch, "http://localhost/")) == "200 http://localhost/b Access.Basic b"
+        let _ = (noted(mut s), asked(srv))
+
+        assert run(mut s, load("http://localhost/api/a", .Fetch, "http://localhost/")) == ""
+        assert noted(mut s) == "sent GET http://localhost/api/a\npaused http://localhost/api/a\n"
+        assert s.busy(1) == 1 && !s.is_waiting() && !s.is_ready()
+        let id = RequestId { raw: 2 }
+        assert s.decide(id, .Fulfill { status: 201, reason: "Made", headers: [Header { name: "Set-Cookie", value: "f=1" }], body: std.bytes.of_str("fake") })
+        assert !s.decide(id, .Fail { reason: "net::ERR_FAILED" })
+        settle_all(mut s)
+        assert told(mut s) == "201 http://localhost/api/a Access.Basic fake"
+        assert s.cookies.all().len() == 1
+        assert std.text.from_utf8_lossy(s.body(id) ?? []) == "fake"
+        assert asked(srv) == ""
+
+        let _ = run(mut s, load("http://localhost/api/a", .Fetch, "http://localhost/"))
+        assert s.decide(RequestId { raw: 3 }, .Fail { reason: "net::ERR_BLOCKED_BY_CLIENT" })
+        assert told(mut s) == "net::ERR_BLOCKED_BY_CLIENT"
+
+        let _ = run(mut s, load("http://localhost/api/a", .Fetch, "http://localhost/"))
+        assert s.decide(RequestId { raw: 4 }, .Continue { url: .Some("http://localhost/api/other"), method: .Some("POST"), headers: .Some([Header { name: "X", value: "1" }]), body: .Some(std.bytes.of_str("q")) })
+        settle_all(mut s)
+        // The page doesn't learn that the address changed.
+        assert told(mut s) == "200 http://localhost/api/a Access.Basic other"
+        assert asked(srv) == "POST http://localhost/api/other q"
+        assert sent(srv, 1, "x") == "1" && sent(srv, 1, "accept") == "-"
+    }
+}
+
+test "a driver changes the server's answer" {
+    let srv = serve([ok("GET http://localhost/api/a", "real")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set(pausing(.Response))
+        let a = load("http://localhost/api/a", .Fetch, "http://localhost/")
+        a.stream = true
+        assert run(mut s, move a) == ""
+        assert noted(mut s) == "paused http://localhost/api/a 200\n"
+        let id = RequestId { raw: 1 }
+        assert std.text.from_utf8_lossy(s.body(id) ?? []) == "real"
+        assert s.decide(id, .Fulfill { status: 200, reason: "", headers: [], body: std.bytes.of_str("better") })
+        assert told(mut s) == "began 200;better;ended"
+        let _ = run(mut s, load("http://localhost/api/a", .Fetch, "http://localhost/"))
+        assert s.decide(RequestId { raw: 2 }, .Continue { url: .None, method: .None, headers: .None, body: .None })
+        assert told(mut s) == "200 http://localhost/api/a Access.Basic real"
+    }
+}
+
+test "streams, cancels and settings" {
+    let srv = serve([ok("GET http://localhost/s", "abcd"), ok("GET http://me:p%40ss@localhost/", "-"), ok("GET http://localhost/", "in")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        let a = load("http://localhost/s", .Fetch, "http://localhost/")
+        a.stream = true
+        assert run(mut s, move a) == "began 200;ab;cd;ended"
+        // Canceled before it went out, and after.
+        let early = s.start(load("http://localhost/s", .Fetch, "http://localhost/"))
+        s.cancel(early)
+        settle_all(mut s)
+        let late = s.start(load("http://localhost/s", .Fetch, "http://localhost/"))
+        let _ = s.send_new()
+        s.cancel(late)
+        settle_all(mut s)
+        assert told(mut s) == "" && s.busy(1) == 0
+        assert with_server(srv, { mut x => x.canceled }) == 1
+
+        assert run(mut s, load("http://me:p%40ss@localhost/", .Document, "about:blank")) == "200 http://me:p%40ss@localhost/ Access.Basic in"
+        assert sent(srv, 2, "authorization") == "Basic bWU6cEBzcw=="
+        let x = Settings.new(1)
+        x.extra_headers = [Header { name: "X-Test", value: "1" }, Header { name: "accept", value: "mine" }]
+        x.user_agent = "Phone"
+        s.set(move x)
+        let _ = run(mut s, load("http://localhost/", .Document, "about:blank"))
+        assert sent(srv, 3, "x-test") == "1" && sent(srv, 3, "accept") == "mine" && sent(srv, 3, "user-agent") == "Phone"
+        let off = Settings.new(1)
+        off.offline = true
+        s.set(move off)
+        assert run(mut s, load("http://localhost/", .Document, "about:blank")) == "net::ERR_INTERNET_DISCONNECTED"
+        assert run(mut s, load("data:,x", .Document, "about:blank")) == "200 data:,x Access.Basic x"
+    }
+}
+
+test "globs" {
+    assert glob("*", "") && glob("*", "http://a/") && glob("**/api/*", "http://a/api/x") && glob("http://a/?", "http://a/b")
+    assert !glob("http://a/?", "http://a/") && !glob("a*b", "acbc") && glob("a*b", "acbcb")
+    assert glob("a\\?b", "a?b") && !glob("a\\?b", "axb") && glob("a\\*", "a*") && !glob("", "x") && glob("", "")
+    // Quick even when stars pile up.
+    assert !glob("*a*a*a*a*a*a*a*b", "a".repeat(5000))
+}
+
+test "content types" {
+    let h = Head { url: "", status: 200, reason: "", headers: [Header { name: "content-TYPE", value: " Text/HTML ; charset=\"UTF-8\"; x" }], http: 11, remote: "", access: .Basic, redirected: false }
+    assert h.mime() == "text/html"
+    assert h.charset() == "UTF-8"
+    h.headers = [Header { name: "Content-Type", value: "nonsense" }]
+    assert h.mime() == "" && h.charset() == ""
+}

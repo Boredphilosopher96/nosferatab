@@ -30,7 +30,8 @@ typedef struct {
   double timing[6];
   /* FINISHED: bytes of the body as they came, compressed or not. */
   uint64_t received;
-  /* RESPONSE: each header as name, 0, value, 0, in UTF-8. DATA: the bytes, already decompressed.
+  /* RESPONSE: the server's address and port, 0, the words after the
+   * status, 0, then each header as name, 0, value, 0, in UTF-8. DATA: the bytes, already decompressed.
    * FAILED: Chromium's name for the error, then the detail. Lent until the next nt_net_take. */
   nt_net_bytes bytes;
 } nt_net_event;
@@ -46,6 +47,9 @@ NT_API void nt_net_start(nt_net *, uint32_t id, const uint8_t *method, size_t me
                          const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags);
 /* No event for `id` follows. */
 NT_API void nt_net_cancel(nt_net *, uint32_t id);
+/* A descriptor that is readable while events wait, for those who sleep on several things at once.
+ * Leave reading it to this library. -1 when the system has none left. */
+NT_API int32_t nt_net_wake_fd(nt_net *);
 /* Takes the next event, waiting at most `wait_ns` for one. Returns 0 when there is none. */
 NT_API int32_t nt_net_take(nt_net *, uint64_t wait_ns, nt_net_event *out);
 NT_API void nt_net_copy(nt_net_bytes from, uint8_t *out, size_t cap);
