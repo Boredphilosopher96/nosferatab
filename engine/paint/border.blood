@@ -1,0 +1,654 @@
+/// Borders in every style, with round corners, after Blink's box_border_painter.cc. Comments there
+/// explain the reasons at length; names here follow it so that the two can be read side by side.
+namespace nt.paint
+
+priv const TOP: u64 = 0
+priv const RIGHT: u64 = 1
+priv const BOTTOM: u64 = 2
+priv const LEFT: u64 = 3
+
+/// One side of a border. Widths are whole device px, as style computes them.
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub width: i32
+    pub color: nt.base.Color
+    pub style: nt.style.LineStyle
+    /// False for the cut sides of an inline box that is broken over lines.
+    pub present: bool
+}
+
+/// How to keep a background from showing at the antialiased edge of a round border.
+@derive(Copy, Eq, Show)
+pub enum Bleed { None, Shrink, ClipOnly, ClipLayer }
+
+pub fn Bleed.is_clipping(b: Bleed) -> bool { b == .ClipOnly || b == .ClipLayer }
+
+/// The border box on whole px, with radii that fit, and its four sides, top first and clockwise.
+@derive(Eq, Show)
+pub struct BorderBox { pub outer: RRect, pub edges: [Edge; 4] }
+
+/// Double needs 3 px to show, ridge and groove 2.
+priv fn effective(style: nt.style.LineStyle, width: i32) -> nt.style.LineStyle {
+    if style == .Double && width < 3 { return .Solid }
+    if (style == .Ridge || style == .Groove) && width <= 1 { return .Solid }
+    style
+}
+
+priv fn alpha(c: nt.base.Color) -> u32 { c.rgba & 255 }
+
+pub fn Edge.used_width(e: Edge) -> i32 { if e.present { e.width } else { 0 } }
+priv fn is_visible(e: Edge) -> bool { e.style != .None && e.style != .Hidden && alpha(e.color) != 0 }
+pub fn Edge.should_render(e: Edge) -> bool { e.present && e.width > 0 && is_visible(e) }
+
+/// Whether the background's edge can't be seen through this side.
+pub fn Edge.hides_background_edge(e: Edge) -> bool {
+    e.present && alpha(e.color) == 255 && e.style != .Hidden && e.style != .Dotted && e.style != .Dashed
+}
+
+priv fn stripe(e: Edge, inner: bool) -> i32 {
+    let w = e.used_width().to_f32()
+    (if inner { w * 2.0 / 3.0 } else { w / 3.0 }).round().to_i32()
+}
+
+/// Insets whose negatives grow a box, from whole px on each side.
+priv fn inset_by(top: i32, right: i32, bottom: i32, left: i32) -> EdgesF {
+    EdgesF { top: -top.to_f32(), right: -right.to_f32(), bottom: -bottom.to_f32(), left: -left.to_f32() }
+}
+
+priv fn stripe_insets(e: [Edge; 4], inner: bool) -> EdgesF {
+    inset_by(stripe(e[0], inner), stripe(e[1], inner), stripe(e[2], inner), stripe(e[3], inner))
+}
+priv fn center_insets(e: [Edge; 4]) -> EdgesF {
+    inset_by(e[0].used_width() / 2, e[1].used_width() / 2, e[2].used_width() / 2, e[3].used_width() / 2)
+}
+
+/// The padding edge.
+pub fn BorderBox.inner(b: BorderBox) -> RRect {
+    let e = b.edges
+    b.outer.outset(inset_by(e[0].used_width(), e[1].used_width(), e[2].used_width(), e[3].used_width()))
+}
+
+// Colors of inset, outset, ridge and groove
+
+priv fn linearize(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+
+priv fn channel(c: nt.base.Color, shift: u32) -> f32 { (c.rgba >> shift & 255).to_f32() / 255.0 }
+
+priv fn scaled(c: nt.base.Color, by: f32) -> nt.base.Color {
+    let out = c.rgba & 255
+    for shift in [24u32, 16, 8] {
+        // The largest f32 below 256, as in Color::QuantizeTo8Bit.
+        let v = (channel(c, shift) * by * 255.99998).to_u32()
+        out |= (if v > 255 { 255 } else { v }) << shift
+    }
+    nt.base.Color { rgba: out }
+}
+
+priv fn brightest(c: nt.base.Color) -> f32 { maxf(maxf(channel(c, 24), channel(c, 16)), channel(c, 8)) }
+
+priv fn light(c: nt.base.Color) -> nt.base.Color {
+    let v = brightest(c)
+    if v == 0.0 { return nt.base.Color { rgba: 0x54545400 | c.rgba & 255 } }
+    scaled(c, minf(1.0, v + 0.33) / v)
+}
+
+priv fn dark(c: nt.base.Color) -> nt.base.Color {
+    if c == nt.base.WHITE { return nt.base.Color { rgba: 0xabababff } }
+    let v = brightest(c)
+    scaled(c, if v == 0.0 { 0.0 } else { maxf(0.0, (v - 0.33) / v) })
+}
+
+/// CalculateInsetOutsetColor: very dark colors are lightened instead, to keep the relief visible.
+pub fn relief_color(darken: bool, c: nt.base.Color) -> nt.base.Color {
+    let luminance = 0.2126 * linearize(channel(c, 24)) + 0.7152 * linearize(channel(c, 16)) + 0.0722 * linearize(channel(c, 8))
+    if luminance <= 0.014443844 { return if darken { light(c) } else { light(light(c)) } }
+    if darken { return dark(c) }
+    if luminance > 0.83077 { c } else { light(c) }
+}
+
+priv fn darkens(side: u64, style: nt.style.LineStyle) -> bool {
+    (side == TOP || side == LEFT) == (style == .Inset)
+}
+
+// Straight sides. Coordinates are whole px; a negative neighbor width means that the corner slants
+// the other way, as it does for the outer half of a double or ridge.
+
+@inline priv fn maxi(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline priv fn is_horizontal(side: u64) -> bool { side == TOP || side == BOTTOM }
+
+priv fn p(x: i32, y: i32) -> PointF { PointF { x: x.to_f32(), y: y.to_f32() } }
+
+priv fn solid_side(mut l: List, x1: i32, y1: i32, x2: i32, y2: i32, side: u64, color: nt.base.Color, a1: i32, a2: i32) {
+    if a1 == 0 && a2 == 0 {
+        l.fill_rect(RectF { x: x1.to_f32(), y: y1.to_f32(), w: (x2 - x1).to_f32(), h: (y2 - y1).to_f32() }, color)
+        return
+    }
+    let in1 = maxi(a1, 0)
+    let out1 = maxi(-a1, 0)
+    let in2 = maxi(a2, 0)
+    let out2 = maxi(-a2, 0)
+    if side == TOP { l.fill_polygon([p(x1 + out1, y1), p(x1 + in1, y2), p(x2 - in2, y2), p(x2 - out2, y1)], color) }
+    else if side == BOTTOM { l.fill_polygon([p(x1 + in1, y1), p(x1 + out1, y2), p(x2 - out2, y2), p(x2 - in2, y1)], color) }
+    else if side == LEFT { l.fill_polygon([p(x1, y1 + out1), p(x1, y2 - out2), p(x2, y2 - in2), p(x2, y1 + in1)], color) }
+    else { l.fill_polygon([p(x1, y1 + in1), p(x1, y2 - in2), p(x2, y2 - out2), p(x2, y1 + out1)], color) }
+}
+
+/// Half or a third of a neighbor's width, rounded away from zero for the outer part.
+priv fn big_part(w: i32, n: i32) -> i32 { (if w > 0 { w + 1 } else { w - 1 }) / n }
+
+priv fn double_side(mut l: List, x1: i32, y1: i32, x2: i32, y2: i32, side: u64, color: nt.base.Color, thickness: i32, a1: i32, a2: i32) {
+    let third = (thickness + 1) / 3
+    let b1 = if a1 == 0 && a2 == 0 { 0 } else { big_part(a1, 3) }
+    let b2 = if a1 == 0 && a2 == 0 { 0 } else { big_part(a2, 3) }
+    // How far each stripe's ends move in: the outer stripe by the slant outside, the inner by the
+    // slant inside.
+    let outer1 = maxi((-a1 * 2 + 1) / 3, 0)
+    let outer2 = maxi((-a2 * 2 + 1) / 3, 0)
+    let inner1 = maxi((a1 * 2 + 1) / 3, 0)
+    let inner2 = maxi((a2 * 2 + 1) / 3, 0)
+    let first_is_outer = side == TOP || side == LEFT
+    let f1 = if first_is_outer { outer1 } else { inner1 }
+    let f2 = if first_is_outer { outer2 } else { inner2 }
+    let s1 = if first_is_outer { inner1 } else { outer1 }
+    let s2 = if first_is_outer { inner2 } else { outer2 }
+    if is_horizontal(side) {
+        line_side(mut l, x1 + f1, y1, x2 - f2, y1 + third, side, color, .Solid, b1, b2)
+        line_side(mut l, x1 + s1, y2 - third, x2 - s2, y2, side, color, .Solid, b1, b2)
+    } else {
+        line_side(mut l, x1, y1 + f1, x1 + third, y2 - f2, side, color, .Solid, b1, b2)
+        line_side(mut l, x2 - third, y1 + s1, x2, y2 - s2, side, color, .Solid, b1, b2)
+    }
+}
+
+priv fn ridge_side(mut l: List, x1: i32, y1: i32, x2: i32, y2: i32, side: u64, color: nt.base.Color, style: nt.style.LineStyle, a1: i32, a2: i32) {
+    let s1: nt.style.LineStyle = if style == .Groove { .Inset } else { .Outset }
+    let s2: nt.style.LineStyle = if style == .Groove { .Outset } else { .Inset }
+    let b1 = big_part(a1, 2)
+    let b2 = big_part(a2, 2)
+    let mid_x = (x1 + x2 + 1) / 2
+    let mid_y = (y1 + y2 + 1) / 2
+    if side == TOP {
+        line_side(mut l, x1 + maxi(-a1, 0) / 2, y1, x2 - maxi(-a2, 0) / 2, mid_y, side, color, s1, b1, b2)
+        line_side(mut l, x1 + maxi(a1 + 1, 0) / 2, mid_y, x2 - maxi(a2 + 1, 0) / 2, y2, side, color, s2, a1 / 2, a2 / 2)
+    } else if side == LEFT {
+        line_side(mut l, x1, y1 + maxi(-a1, 0) / 2, mid_x, y2 - maxi(-a2, 0) / 2, side, color, s1, b1, b2)
+        line_side(mut l, mid_x, y1 + maxi(a1 + 1, 0) / 2, x2, y2 - maxi(a2 + 1, 0) / 2, side, color, s2, a1 / 2, a2 / 2)
+    } else if side == BOTTOM {
+        line_side(mut l, x1 + maxi(a1, 0) / 2, y1, x2 - maxi(a2, 0) / 2, mid_y, side, color, s2, b1, b2)
+        line_side(mut l, x1 + maxi(-a1 + 1, 0) / 2, mid_y, x2 - maxi(-a2 + 1, 0) / 2, y2, side, color, s1, a1 / 2, a2 / 2)
+    } else {
+        line_side(mut l, x1, y1 + maxi(a1, 0) / 2, mid_x, y2 - maxi(a2, 0) / 2, side, color, s2, b1, b2)
+        line_side(mut l, mid_x, y1 + maxi(-a1 + 1, 0) / 2, x2, y2 - maxi(-a2 + 1, 0) / 2, side, color, s1, a1 / 2, a2 / 2)
+    }
+}
+
+/// DrawLineForBoxSide. The narrowed calls above may leave nothing to draw.
+priv fn line_side(mut l: List, x1: i32, y1: i32, x2: i32, y2: i32, side: u64, color: nt.base.Color, style: nt.style.LineStyle, a1: i32, a2: i32) {
+    let thickness = if is_horizontal(side) { y2 - y1 } else { x2 - x1 }
+    let length = if is_horizontal(side) { x2 - x1 } else { y2 - y1 }
+    if length <= 0 || thickness <= 0 { return }
+    match effective(style, thickness) {
+        .Dotted | .Dashed => {
+            if is_horizontal(side) {
+                let y = y1 + thickness / 2
+                styled_line(mut l, x1, y, x2, y, thickness, style == .Dashed, color)
+            } else {
+                let x = x1 + thickness / 2
+                styled_line(mut l, x, y1, x, y2, thickness, style == .Dashed, color)
+            }
+        }
+        .Double => double_side(mut l, x1, y1, x2, y2, side, color, thickness, a1, a2)
+        .Ridge | .Groove => ridge_side(mut l, x1, y1, x2, y2, side, color, style, a1, a2)
+        .Inset | .Outset => solid_side(mut l, x1, y1, x2, y2, side, relief_color(darkens(side, style), color), a1, a2)
+        .Solid => solid_side(mut l, x1, y1, x2, y2, side, color, a1, a2)
+        .None | .Hidden => {}
+    }
+}
+
+// Sides cut at an angle
+
+@derive(Copy, Eq, Show)
+priv enum Miter { None, Soft, Hard }
+
+/// Where the line through p1 and p2 meets the one through d1 and d2, or `fallback` if parallel.
+priv fn meet(p1: PointF, p2: PointF, d1: PointF, d2: PointF, fallback: PointF) -> PointF {
+    let ax = p2.x - p1.x
+    let ay = p2.y - p1.y
+    let bx = d2.x - d1.x
+    let by = d2.y - d1.y
+    let denom = ax * by - ay * bx
+    if denom == 0.0 { return fallback }
+    let t = ((d1.x - p1.x) * by - (d1.y - p1.y) * bx) / denom
+    PointF { x: p1.x + ax * t, y: p1.y + ay * t }
+}
+
+priv fn corners(r: RectF) -> [PointF; 4] {
+    [PointF { x: r.x, y: r.y }, PointF { x: r.right(), y: r.y }, PointF { x: r.right(), y: r.bottom() }, PointF { x: r.x, y: r.bottom() }]
+}
+
+/// The corner of a side's shape: the inner corner, moved in so that the miter clears the curve.
+@derive(Copy)
+priv struct Cut { deep: PointF, at: PointF }
+
+priv fn cut_corner(corner: u64, outer: PointF, inner: [PointF; 4], radius: PointF) -> Cut {
+    let q = inner[corner]
+    let left = corner == 0 || corner == 3
+    let top = corner == 0 || corner == 1
+    let dx = if left { radius.x } else { -radius.x }
+    let dy = if top { radius.y } else { -radius.y }
+    q = meet(outer, q, PointF { x: q.x + dx, y: q.y }, PointF { x: q.x, y: q.y + dy }, q)
+    let deep = q
+    if top && q.y > inner[2].y { q = meet(outer, q, inner[3], inner[2], q) }
+    if !top && q.y < inner[0].y { q = meet(outer, q, inner[0], inner[1], q) }
+    if left && q.x > inner[2].x { q = meet(outer, q, inner[1], inner[2], q) }
+    if !left && q.x < inner[0].x { q = meet(outer, q, inner[0], inner[3], q) }
+    Cut { deep, at: q }
+}
+
+/// How far a point lies from the outer edge of `side`.
+priv fn depth(side: u64, p: PointF) -> f32 {
+    if side == TOP { p.y } else if side == RIGHT { -p.x } else if side == BOTTOM { -p.y } else { p.x }
+}
+/// How far along the side it lies, clockwise.
+priv fn along(side: u64, p: PointF) -> f32 {
+    if side == TOP { p.x } else if side == RIGHT { p.y } else if side == BOTTOM { -p.x } else { -p.y }
+}
+/// `a`'s place along the side at `d`'s depth.
+priv fn at_depth(side: u64, a: PointF, d: PointF) -> PointF {
+    if is_horizontal(side) { PointF { x: a.x, y: d.y } } else { PointF { x: d.x, y: a.y } }
+}
+priv fn moved(p: PointF, by: PointF) -> PointF { PointF { x: p.x + by.x, y: p.y + by.y } }
+
+/// ClipBorderSidePolygon. Blink spells out the four sides; they are one rule seen from four
+/// directions. Miters are given for the neighbors in [[neighbors]] order.
+priv fn clip_side(mut l: List, side: u64, outer: RRect, inner: RRect, m1: Miter, m2: Miter) {
+    let o = corners(outer.rect)
+    let i = corners(inner.rect)
+    let next = (side + 1) % 4
+    let backward = side == BOTTOM || side == LEFT
+    let first = if backward { m2 } else { m1 }
+    let second = if backward { m1 } else { m2 }
+    let q = [o[side], i[side], i[next], o[next]]
+    let deep = i[side]
+    let middle: Option<PointF> = .None
+    let touched = false
+    for step in 0..2 {
+        // Blink starts with the top or left corner of the side, and the order shows in `middle`.
+        let is_second = (step == 0) == backward
+        let corner = if is_second { next } else { side }
+        let r = inner.radii[corner]
+        if r.x == 0.0 && r.y == 0.0 { continue }
+        let here: u64 = if is_second { 2 } else { 1 }
+        let cut = cut_corner(corner, if is_second { q[3] } else { q[0] }, i, r)
+        q[here] = cut.at
+        if !touched && step == 0 || depth(side, cut.deep) > depth(side, deep) { deep = cut.deep }
+        touched = true
+        let other = q[3 - here]
+        if depth(side, q[here]) > depth(side, other) && along(side, q[2]) > along(side, q[1]) {
+            middle = .Some(at_depth(side, other, q[here]))
+        }
+    }
+    if first == second {
+        let flags = if first == .Soft { CLIP_ANTIALIAS } else { 0 }
+        if middle is .Some(m) && !inner.is_renderable() {
+            l.clip_polygon([q[0], q[1], m, q[2], q[3]], flags)
+        } else {
+            l.clip_polygon([q[0], q[1], q[2], q[3]], flags)
+        }
+        return
+    }
+    // The two ends need different antialiasing, so clip twice, each time with one true miter and a
+    // little room at it.
+    let bound1 = at_depth(side, q[0], deep)
+    let bound2 = at_depth(side, q[3], deep)
+    let room = if side == TOP { PointF { x: -0.1, y: 0.0 } } else if side == LEFT { PointF { x: 0.0, y: 0.1 } }
+        else if side == BOTTOM { PointF { x: 0.1, y: 0.0 } } else { PointF { x: 0.0, y: -0.1 } }
+    let back = PointF { x: -room.x, y: -room.y }
+    let zero = PointF { x: 0.0, y: 0.0 }
+    if first != .None {
+        let c = moved(meet(q[0], q[1], bound1, bound2, zero), room)
+        l.clip_polygon([moved(q[0], room), c, bound2, q[3]], if first == .Soft { CLIP_ANTIALIAS } else { 0 })
+    }
+    if second != .None {
+        let c = moved(meet(q[2], q[3], bound1, bound2, zero), back)
+        l.clip_polygon([q[0], bound1, c, moved(q[3], back)], if second == .Soft { CLIP_ANTIALIAS } else { 0 })
+    }
+}
+
+/// CalculateAdjustedInnerBorder: when the inner curves of two corners overlap, grow the inner shape
+/// so that the ones on this side fit.
+priv fn adjusted_inner(inner: RRect, side: u64) -> RRect {
+    let r = inner
+    let c = side
+    let d = (side + 1) % 4
+    for k in 0..4 {
+        if k != c && k != d { r.radii[k] = PointF { x: 0.0, y: 0.0 } }
+    }
+    if is_horizontal(side) {
+        let over = r.radii[c].x + r.radii[d].x - r.rect.w
+        let left = if side == TOP { c } else { d }
+        if over > 0.1 {
+            r.rect.w += over
+            if r.radii[left].x == 0.0 { r.rect.x -= over }
+        }
+        let tall = maxf(r.radii[c].y, r.radii[d].y)
+        if tall > r.rect.h {
+            if side == BOTTOM { r.rect.y += r.rect.h - tall }
+            r.rect.h = tall
+        }
+    } else {
+        let over = r.radii[c].y + r.radii[d].y - r.rect.h
+        let top = if side == RIGHT { c } else { d }
+        if over > 0.1 {
+            r.rect.h += over
+            if r.radii[top].y == 0.0 { r.rect.y -= over }
+        }
+        let wide = maxf(r.radii[c].x, r.radii[d].x)
+        if wide > r.rect.w {
+            if side == RIGHT { r.rect.x += r.rect.w - wide }
+            r.rect.w = wide
+        }
+    }
+    r
+}
+
+// Putting the sides together
+
+priv struct Painter {
+    outer: RRect
+    inner: RRect
+    edges: [Edge; 4]
+    bleed: Bleed
+    /// One bit for each side that shows.
+    visible: u32
+    first: u64
+    uniform_style: bool
+    uniform_width: bool
+    uniform_color: bool
+    translucent: bool
+    /// Visible sides in paint order: rising opacity, then style, then side.
+    order: [u64; 4]
+    count: u64
+}
+
+@inline priv fn bit(side: u64) -> u32 { 1u32 << side.to_u32() }
+
+priv fn style_rank(s: nt.style.LineStyle) -> u32 {
+    match s {
+        .None | .Hidden => 0
+        .Dotted | .Dashed | .Double => 1
+        .Inset | .Groove | .Outset | .Ridge => 2
+        .Solid => 3
+    }
+}
+
+/// Top and bottom before left and right, so that fewer sides need a miter.
+priv fn side_rank(side: u64) -> u32 { if side == TOP { 0 } else if side == BOTTOM { 1 } else if side == RIGHT { 2 } else { 3 } }
+
+priv fn paints_before(e: [Edge; 4], a: u64, b: u64) -> bool {
+    if alpha(e[a].color) != alpha(e[b].color) { return alpha(e[a].color) < alpha(e[b].color) }
+    if style_rank(e[a].style) != style_rank(e[b].style) { return style_rank(e[a].style) < style_rank(e[b].style) }
+    side_rank(a) < side_rank(b)
+}
+
+/// Draws a border. `bleed` is what the caller did for the background: with the clipping kinds, the
+/// clip to the outer edge is already in place.
+pub fn paint_border(mut l: List, b: BorderBox, bleed: Bleed) {
+    let p = Painter {
+        outer: b.outer, inner: b.inner(), edges: b.edges, bleed, visible: 0, first: 0
+        uniform_style: true, uniform_width: true, uniform_color: true, translucent: false
+        order: [0, 0, 0, 0], count: 0
+    }
+    paint_edges(mut l, mut p)
+}
+
+/// An outline: all four sides alike, starting `x` and `y` px outside the box.
+pub fn paint_outline(mut l: List, box: RRect, x: i32, y: i32, edge: Edge) {
+    let w = edge.width
+    let p = Painter {
+        outer: box.outset(inset_by(-y - w, -x - w, -y - w, -x - w)), inner: box.outset(inset_by(-y, -x, -y, -x))
+        edges: [edge, edge, edge, edge], bleed: .None, visible: 0, first: 0
+        uniform_style: true, uniform_width: true, uniform_color: true, translucent: false
+        order: [0, 0, 0, 0], count: 0
+    }
+    paint_edges(mut l, mut p)
+}
+
+priv fn paint_edges(mut l: List, mut p: Painter) {
+    for i in 0..4 {
+        p.edges[i].style = effective(p.edges[i].style, p.edges[i].width)
+        let e = p.edges[i]
+        if !e.should_render() {
+            if e.used_width() > 0 && !is_visible(e) {
+                p.uniform_width = false
+                p.uniform_color = false
+            }
+            continue
+        }
+        if p.visible == 0 { p.first = i }
+        p.visible |= bit(i)
+        if alpha(e.color) != 255 { p.translucent = true }
+        let f = p.edges[p.first]
+        p.uniform_style = p.uniform_style && e.style == f.style
+        p.uniform_width = p.uniform_width && e.width == f.width
+        p.uniform_color = p.uniform_color && e.color == f.color
+        let at = p.count
+        while at > 0 && paints_before(p.edges, i, p.order[at - 1]) {
+            p.order[at] = p.order[at - 1]
+            at -= 1
+        }
+        p.order[at] = i
+        p.count += 1
+    }
+    if p.visible == 0 || p.outer.rect.is_empty() { return }
+    // The box may have snapped to fewer px than its border takes.
+    for i in 0..4 {
+        let most = (if is_horizontal(i) { p.outer.rect.h } else { p.outer.rect.w }).to_i32()
+        if p.edges[i].width > most {
+            p.edges[i].width = most
+            p.edges[i].style = effective(p.edges[i].style, most)
+        }
+    }
+    if fast_path(mut l, p) { return }
+    let rounded = p.outer.is_rounded()
+    if rounded {
+        l.save()
+        if !p.bleed.is_clipping() { l.clip_rrect(p.outer, CLIP_ANTIALIAS) }
+        if p.inner.is_renderable() && !p.inner.rect.is_empty() { l.clip_rrect(p.inner, CLIP_ANTIALIAS | CLIP_OUT) }
+    }
+    let _done = paint_group(mut l, p, p.count, 255)
+    if rounded { l.restore() }
+}
+
+/// DrawBleedAdjustedDRRect.
+priv fn ring(mut l: List, bleed: Bleed, outer: RRect, inner: RRect, color: nt.base.Color) {
+    if bleed == .ClipLayer { l.fill_outside(inner, color) }
+    else if bleed == .ClipOnly && outer.is_rounded() { l.fill_ring(RRect.sharp(outer.rect), inner, color) }
+    else { l.fill_ring(outer, inner, color) }
+}
+
+priv fn fast_path(mut l: List, p: Painter) -> bool {
+    if !p.uniform_color || !p.uniform_style || !p.inner.is_renderable() { return false }
+    let e = p.edges[p.first]
+    if e.style != .Solid && e.style != .Double { return false }
+    if p.visible == 15 {
+        if e.style == .Double {
+            ring(mut l, p.bleed, p.outer, p.outer.outset(stripe_insets(p.edges, false)), e.color)
+            l.fill_ring(p.outer.outset(stripe_insets(p.edges, true)), p.inner, e.color)
+        } else if p.uniform_width && !p.outer.is_rounded() {
+            solid_frame(mut l, p.outer.rect, e.width.to_f32(), e.color)
+        } else {
+            ring(mut l, p.bleed, p.outer, p.inner, e.color)
+        }
+        return true
+    }
+    if e.style == .Solid && !p.outer.is_rounded() && p.translucent {
+        let rects: [RectF; 4] = [p.outer.rect, p.outer.rect, p.outer.rect, p.outer.rect]
+        let n: u64 = 0
+        for i in 0..4 {
+            if !p.edges[i].should_render() { continue }
+            rects[n] = RectF.from_px(side_rect(p.outer.rect, i, p.edges[i].width))
+            n += 1
+        }
+        l.fill_rects(rects[0..n], e.color)
+        return true
+    }
+    false
+}
+
+/// DrawSolidBorderRect with GraphicsContext::StrokeRect's rule for a box as thin as its border.
+priv fn solid_frame(mut l: List, r: RectF, width: f32, color: nt.base.Color) {
+    let h = width / 2.0
+    let mid = RectF { x: r.x + h, y: r.y + h, w: maxf(r.w - width, 0.0), h: maxf(r.h - width, 0.0) }
+    if mid.w > 0.0 && mid.h > 0.0 { l.stroke_rect(mid, width, color) }
+    else if mid.w > 0.0 || mid.h > 0.0 {
+        l.line(PointF { x: mid.x, y: mid.y }, PointF { x: mid.right(), y: mid.bottom() }, Stroke.solid(width), color)
+    }
+}
+
+priv fn px_rect(r: RectF) -> nt.base.PxRect {
+    let x = r.x.round().to_i32()
+    let y = r.y.round().to_i32()
+    nt.base.PxRect { x, y, w: r.right().round().to_i32() - x, h: r.bottom().round().to_i32() - y }
+}
+
+priv fn side_rect(outer: RectF, side: u64, width: i32) -> nt.base.PxRect {
+    let r = px_rect(outer)
+    if side == TOP { return nt.base.PxRect { h: width, ..r } }
+    if side == LEFT { return nt.base.PxRect { w: width, ..r } }
+    if side == BOTTOM { return nt.base.PxRect { y: r.y + r.h - width, h: width, ..r } }
+    nt.base.PxRect { x: r.x + r.w - width, w: width, ..r }
+}
+
+/// PaintOpacityGroup. Sides of equal opacity are drawn opaque into one layer, so that they can
+/// overlap at the corners. Layers nest: the most opaque group is outermost and painted last.
+/// `order[..end]` is what remains, `effective` the opacity of the layers so far. Answers the sides
+/// that are done, counting the invisible ones. At most four levels deep.
+priv fn paint_group(mut l: List, p: Painter, end: u64, effective: u32) -> u32 {
+    if end == 0 { return ~p.visible }
+    let a = alpha(p.edges[p.order[end - 1]].color)
+    let start = end
+    let sides: u32 = 0
+    while start > 0 && alpha(p.edges[p.order[start - 1]].color) == a {
+        start -= 1
+        sides |= bit(p.order[start])
+    }
+    let adjacent = sides & 5 != 0 && sides & 10 != 0
+    let layer = a != 255 && (adjacent || start > 0)
+    let inside = effective
+    let paint = a.to_f32() / effective.to_f32()
+    if layer {
+        l.layer(paint, 0, p.outer.rect)
+        inside = a
+        paint = 1.0
+    }
+    let done = paint_group(mut l, p, start, inside)
+    for k in start..end {
+        let side = p.order[k]
+        paint_side(mut l, p, side, (paint * 255.0).round().to_u32(), done)
+        done |= bit(side)
+    }
+    if layer { l.restore() }
+    done
+}
+
+/// The neighbors of a side, in Blink's order: left before right, top before bottom.
+priv fn neighbors(side: u64) -> (u64, u64) { if is_horizontal(side) { (LEFT, RIGHT) } else { (TOP, BOTTOM) } }
+
+priv fn relief_differs(style: nt.style.LineStyle, a: u64, b: u64) -> bool {
+    let relief = style == .Inset || style == .Outset || style == .Ridge || style == .Groove
+    let both = bit(a) | bit(b)
+    relief && (both == bit(TOP) | bit(RIGHT) || both == bit(BOTTOM) | bit(LEFT))
+}
+
+priv fn colors_match(p: Painter, side: u64, near: u64) -> bool {
+    p.edges[near].should_render() && p.edges[side].color == p.edges[near].color && !relief_differs(p.edges[side].style, side, near)
+}
+
+priv fn is_broken(s: nt.style.LineStyle) -> bool { s == .Dotted || s == .Dashed }
+
+priv fn miter_for(p: Painter, side: u64, near: u64, done: u32) -> Miter {
+    let n = p.edges[near]
+    if n.used_width() == 0 { return .None }
+    // A filled neighbor still to come will cover this corner.
+    if done & bit(near) == 0 && !is_broken(n.style) && n.style != .Double { return .None }
+    if !colors_match(p, side, near) { return .Soft }
+    let s = p.edges[side].style
+    if s == .Double || n.style == .Double || n.style == .Groove || n.style == .Ridge || s != n.style || relief_differs(s, side, near) {
+        return .Hard
+    }
+    .None
+}
+
+priv fn paint_side(mut l: List, p: Painter, side: u64, opacity: u32, done: u32) {
+    let e = p.edges[side]
+    let color = nt.base.Color { rgba: e.color.rgba & 0xffffff00 | opacity }
+    let (n1, n2) = neighbors(side)
+    let c1 = p.inner.radii[side]
+    let c2 = p.inner.radii[(side + 1) % 4]
+    let arcs = c1.x != 0.0 || c1.y != 0.0 || c2.x != 0.0 || c2.y != 0.0
+    let detailed = e.style == .Groove || e.style == .Ridge || e.style == .Double
+    if p.outer.is_rounded() && (detailed || arcs) {
+        l.save()
+        clip_side(mut l, side, p.outer, p.inner
+            if colors_match(p, side, n1) { .Hard } else { .Soft }, if colors_match(p, side, n2) { .Hard } else { .Soft })
+        if !p.inner.is_renderable() {
+            let grown = adjusted_inner(p.inner, side)
+            if !grown.rect.is_empty() { l.clip_rrect(grown, CLIP_ANTIALIAS | CLIP_OUT) }
+        }
+        curved_side(mut l, p, side, color, maxi(maxi(e.width, p.edges[n1].width), p.edges[n2].width))
+        l.restore()
+        return
+    }
+    let m1 = miter_for(p, side, n1, done)
+    let m2 = miter_for(p, side, n2, done)
+    let clip = m1 == .Hard || m2 == .Hard || (m1 != .None || m2 != .None) && is_broken(e.style)
+    if clip {
+        l.save()
+        clip_side(mut l, side, p.outer, p.inner, m1, m2)
+        m1 = .None
+        m2 = .None
+    }
+    let r = side_rect(p.outer.rect, side, e.width)
+    line_side(mut l, r.x, r.y, r.x + r.w, r.y + r.h, side, color, e.style
+        if m1 != .None { p.edges[n1].width } else { 0 }, if m2 != .None { p.edges[n2].width } else { 0 })
+    if clip { l.restore() }
+}
+
+/// The clips are in place, so most styles just fill the whole box.
+priv fn curved_side(mut l: List, p: Painter, side: u64, color: nt.base.Color, thickest: i32) {
+    let e = p.edges[side]
+    let whole = RectF.from_px(px_rect(p.outer.rect))
+    match e.style {
+        .Dotted | .Dashed => {
+            let dashed = e.style == .Dashed
+            let center = p.outer.outset(center_insets(p.edges))
+            let gaps = dashes(center.perimeter().to_i32().to_f32(), e.width.to_f32(), dashed, true)
+            // Dashes and small dots are twice as wide as needed and clipped, which gives them smooth
+            // ends along the curve.
+            gaps.width = if dashed || e.width <= 3 { thickest.to_f32() * 2.2 } else { e.width.to_f32() }
+            l.stroke_outline(center, gaps, color)
+        }
+        .Double => {
+            l.save()
+            l.clip_rrect(p.outer.outset(stripe_insets(p.edges, true)), CLIP_ANTIALIAS)
+            l.fill_rect(whole, color)
+            l.restore()
+            l.save()
+            l.clip_rrect(p.outer.outset(stripe_insets(p.edges, false)), CLIP_ANTIALIAS | CLIP_OUT)
+            l.fill_rect(whole, color)
+            l.restore()
+        }
+        .Ridge | .Groove => {
+            let darken = darkens(side, if e.style == .Groove { .Inset } else { .Outset })
+            l.fill_rect(whole, relief_color(darken, color))
+            l.save()
+            l.clip_rrect(p.outer.outset(center_insets(p.edges)), CLIP_ANTIALIAS)
+            l.fill_rect(whole, relief_color(!darken, color))
+            l.restore()
+        }
+        .Inset | .Outset => l.fill_rect(whole, relief_color(darkens(side, e.style), color))
+        .Solid => l.fill_rect(whole, color)
+        .None | .Hidden => {}
+    }
+}

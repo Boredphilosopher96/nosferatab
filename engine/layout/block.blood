@@ -1,0 +1,554 @@
+/// Block layout, after Blink's BlockLayoutAlgorithm.
+///
+/// The hard part is margins. A box without padding or border does not know where its own top edge is
+/// until something inside it has height, because until then margins from above, its own and its
+/// children's are all still one. Floats inside it have to be placed before that. So they are placed
+/// for the expected edge, and if the real one differs, the attempt is `aborted` and done again with
+/// `Flow.forced`. The name for an edge that is known is `top`.
+namespace nt.layout
+
+/// The text of a `Text` box, before white space is collapsed.
+pub fn Input.text(input: Input, b: BoxNode) -> view str {
+    if b.text != 0 { input.boxes.generated[(b.text - 1).to_u64()] } else { input.doc.text(b.node) }
+}
+
+/// A block being laid out.
+priv struct Block {
+    box: BoxId
+    style: nt.base.StyleId
+    space: Space
+    flow: Flow
+    edges: nt.style.Sides<nt.base.Lu>
+    width: nt.base.Lu
+    /// Size of the content box, where the height is known in advance.
+    inner_width: nt.base.Lu
+    inner_height: Option<nt.base.Lu>
+    /// What percentage heights of children refer to.
+    percent_block: Option<nt.base.Lu>
+    /// The border box's top edge in the formatting context, once it is known.
+    top: Option<nt.base.Lu>
+    pushed_by_floats: bool
+    adjoining: u8
+    /// Something was placed for the expected top edge, so a different one starts over.
+    is_committed: bool
+    /// Bottom of the last child in the border box, and the margins that still hang below it.
+    y: nt.base.Lu
+    strut: MarginStrut
+    collapsed_after_clear: bool
+    first_baseline: Option<nt.base.Lu>
+    last_baseline: Option<nt.base.Lu>
+}
+
+/// The origin of `y` in the formatting context.
+@inline priv fn Block.origin(f: Block) -> nt.base.Lu { f.top ?? f.flow.at.y }
+/// Where the next child's border edge goes if it has no margin of its own.
+@inline priv fn Block.next_edge(f: Block) -> nt.base.Lu { f.origin().add(f.y).add(f.strut.sum()) }
+
+/// Fixes the top edge at `at`, or lower if `clear` asks for it. `false` means that this attempt was
+/// built on another edge and must be given up. ResolveBfcBlockOffset in Blink.
+priv fn Block.fix_top(mut f: Block, at: nt.base.Lu) -> bool {
+    if f.flow.pushed_by_floats { f.pushed_by_floats = true }
+    if f.top.is_some() { return true }
+    let top = at
+    if f.flow.clearance is .Some(c) && top.raw < c.raw {
+        top = c
+        f.pushed_by_floats = true
+    }
+    f.top = .Some(top)
+    if f.is_committed && top != f.flow.expected() || f.adjoining & STALE_FLOATS != 0 { return false }
+    f.y = zero()
+    f.strut = MarginStrut.new()
+    true
+}
+priv fn Block.fix_top_here(mut f: Block) -> bool {
+    let at = f.flow.forced ?? f.next_edge()
+    f.fix_top(at)
+}
+
+/// Lays out any box. In a space that starts a new formatting context, `flow` is ignored and the
+/// result depends on `space` alone.
+pub fn layout_box(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
+    if !space.new_context { return layout_deeper(mut w, input, box, space, flow) }
+    let result = match w.known(box, space) {
+        .Some(r) => r
+        .None => {
+            let outer = w.floats.enter()
+            let laid = layout_deeper(mut w, input, box, space, Flow.fresh())
+            w.floats.leave(outer)
+            w.keep(box, space, laid.result)
+            laid.result
+        }
+    }
+    isolated(result, zero())
+}
+
+/// What a parent learns from a child whose margins and floats stay inside it.
+priv fn isolated(result: ResultId, top: nt.base.Lu) -> Laid {
+    Laid { result, top: .Some(top), strut: MarginStrut.new(), adjoining: 0, self_collapsing: false, pushed_by_floats: false, aborted: false }
+}
+
+priv fn layout_deeper(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    if row.kind == .Replaced || !w.go_deeper(row.node) {
+        let edges = edges_of(input, row.style, space.percent_inline ?? zero())
+        let size = if row.kind == .Replaced { replaced_size(input, box, space, edges) } else { nt.base.Size { w: space.available_inline, h: zero() } }
+        let result = w.leaf(Item.new(if row.kind == .Replaced { .Image } else { .Box }, box, size))
+        return isolated(result, flow.expected())
+    }
+    let laid = match input.styles.box_of(row.style).display {
+        .Flex | .InlineFlex => isolated(layout_flex(mut w, input, box, space), zero())
+        .Grid | .InlineGrid => isolated(layout_grid(mut w, input, box, space), zero())
+        _ => layout_block(mut w, input, box, space, flow)
+    }
+    w.come_back()
+    laid
+}
+
+priv fn layout_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    // An anonymous flex or grid item has a size of its own, like any other item.
+    let is_anonymous = row.has(ANONYMOUS) && !space.new_context
+    let edges = edges_of(input, row.style, space.percent_inline ?? zero())
+    let width = if is_anonymous { space.available_inline } else { width_of(mut w, input, box, space, edges) }
+    let known = height_of(input, row.style, space, edges, .None, .Some(width))
+    let inner_height: Option<nt.base.Lu> = match known {
+        .Some(h) => .Some(at_least_zero(h.sub(down(edges))))
+        .None => .None
+    }
+    let mark = w.begin()
+    let f = Block {
+        box, style: row.style, space, flow, edges, width, inner_width: at_least_zero(width.sub(across(edges)))
+        inner_height, percent_block: if is_anonymous { space.percent_block } else { inner_height }
+        top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
+        y: zero(), strut: flow.strut, collapsed_after_clear: false, first_baseline: .None, last_baseline: .None
+    }
+    let is_done = layout_children(mut w, input, mut f, row)
+    let height: Option<nt.base.Lu> = if is_done { finish_height(mut w, input, mut f, known) } else { .None }
+    let .Some(h) = height else {
+        w.reset(mark)
+        return Laid {
+            result: ResultId.none(), top: f.top, strut: MarginStrut.new(), adjoining: 0
+            self_collapsing: false, pushed_by_floats: f.pushed_by_floats, aborted: true
+        }
+    }
+    let is_open = f.top.is_none()
+    if is_open && flow.forced.is_some() {
+        f.top = flow.forced
+        if flow.pushed_by_floats { f.pushed_by_floats = true }
+    }
+    let item = Item.new(.Box, box, nt.base.Size { w: width, h })
+    // The baseline of an inline block that scrolls is its bottom margin edge, which the line works out.
+    if !(space.inline_block && clips(input.styles.box_of(row.style))) {
+        item.first_baseline = f.first_baseline
+        item.last_baseline = f.last_baseline
+    }
+    let result = w.finish(mark, item)
+    Laid {
+        result, top: f.top, strut: f.strut, adjoining: if is_open { f.adjoining } else { 0 }
+        self_collapsing: is_open, pushed_by_floats: f.pushed_by_floats, aborted: false
+    }
+}
+
+/// `false` when the attempt was given up.
+priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -> bool needs { nt.text.Shaper } {
+    if f.edges.top.raw != 0 || f.space.new_context {
+        if !f.fix_top_here() { return false }
+        f.y = f.edges.top
+    }
+    if row.has(INLINE_CHILDREN) {
+        let cursor = LineCursor.start()
+        while true {
+            let .Some(out) = add_lines(mut w, input, mut f, cursor) else { return false }
+            if out.block.is_none() { return true }
+            if !add_child(mut w, input, mut f, out.block) { return false }
+            cursor = out.cursor
+        }
+    }
+    let at = row.first
+    while !at.is_none() {
+        let id = at
+        let c = input.boxes.get(id)
+        at = c.next
+        let is_fine = if c.has(OUT_OF_FLOW) {
+            w.ledger.note(.Layout, .Visual, "css.position.absolute", c.node)
+            true
+        } else if c.has(FLOATING) {
+            add_float(mut w, input, mut f, id)
+            true
+        } else if c.has(NEW_CONTEXT) {
+            add_context(mut w, input, mut f, id)
+        } else {
+            add_child(mut w, input, mut f, id)
+        }
+        if !is_fine { return false }
+    }
+    true
+}
+
+/// The height, with the last margins either kept inside or left in `f.strut` for the parent.
+/// `None` when the attempt was given up. FinishLayout in Blink.
+priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.base.Lu>) -> Option<nt.base.Lu> {
+    let content = f.edges.top
+    let last = f.strut
+    if f.edges.bottom.raw != 0 || f.collapsed_after_clear || f.space.new_context {
+        if f.space.new_context { content = content.max(w.floats.clearance(.Both)) }
+        if f.top.is_none() {
+            if !f.fix_top_here() { return .None }
+        } else {
+            content = content.max(f.y.add(last.sum()))
+        }
+        content = content.add(f.edges.bottom)
+        last = MarginStrut.new()
+    } else {
+        content = content.max(f.y)
+    }
+    let height = height_of(input, f.style, f.space, f.edges, .Some(content), .Some(f.width)) ?? content
+    if f.top.is_none() && height.raw != 0 {
+        if !f.fix_top_here() { return .None }
+    }
+    // A height of its own keeps the last child's margin away from what follows.
+    if f.top.is_some() && (height != content || known.is_some()) { last = MarginStrut.new() }
+    f.strut = last
+    .Some(height)
+}
+
+/// Lays out lines from `from` on. `None` when the attempt was given up.
+priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> Option<LinesOut> needs { nt.text.Shaper } {
+    let mark = w.begin()
+    let floats = w.floats.mark()
+    let is_fixed = f.top.is_some()
+    let inside = if is_fixed { f.y.add(f.strut.sum()) } else { zero() }
+    let edge = if is_fixed { f.next_edge() } else { f.flow.forced ?? f.next_edge() }
+    let out = lines_at(mut w, input, f, from, edge, inside)
+    if out.is_empty {
+        if !is_fixed && out.floats != 0 {
+            f.adjoining = f.adjoining | out.floats
+            if edge != f.flow.expected() { f.adjoining = f.adjoining | STALE_FLOATS }
+            if f.flow.forced.is_none() { f.is_committed = true }
+        }
+        return .Some(out)
+    }
+    if !is_fixed {
+        if !f.fix_top(edge) { return .None }
+        if f.top != .Some(edge) {
+            w.reset(mark)
+            w.floats.reset(floats)
+            out = lines_at(mut w, input, f, from, f.top ?? edge, inside)
+        }
+    }
+    if f.first_baseline.is_none() && out.first_baseline is .Some(b) { f.first_baseline = .Some(b.add(inside)) }
+    if out.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(inside)) }
+    f.y = inside.add(out.height)
+    f.strut = MarginStrut.new()
+    f.collapsed_after_clear = false
+    .Some(out)
+}
+
+priv fn lines_at(mut w: Work, input: Input, f: Block, from: LineCursor, edge: nt.base.Lu, inside: nt.base.Lu) -> LinesOut needs { nt.text.Shaper } {
+    layout_lines(mut w, input, f.box, LineSpace {
+        width: f.inner_width, flow: nt.base.Point { x: f.flow.at.x.add(f.edges.left), y: edge }
+        inside: nt.base.Point { x: f.edges.left, y: inside }, percent_block: f.percent_block
+    }, from)
+}
+
+/// HandleFloat in Blink.
+priv fn add_float(mut w: Work, input: Input, mut f: Block, id: BoxId) needs { nt.text.Shaper } {
+    let expected = f.flow.expected()
+    let y = if f.top.is_some() { f.next_edge() } else { expected }
+    let side = place_float(mut w, input, id, FloatSpace {
+        flow: nt.base.Point { x: f.flow.at.x.add(f.edges.left), y }
+        container: nt.base.Point { x: f.flow.at.x, y: f.top ?? expected }
+        width: f.inner_width, percent_block: f.percent_block
+    })
+    if f.top.is_none() {
+        f.adjoining = f.adjoining | side
+        if f.flow.forced.is_none() { f.is_committed = true }
+    }
+}
+
+priv fn child_space(input: Input, f: Block, c: BoxNode) -> Space {
+    let display = input.styles.box_of(c.style).display
+    Space {
+        available_inline: f.inner_width, available_block: f.inner_height
+        percent_inline: .Some(f.inner_width), percent_block: f.percent_block
+        fixed_inline: false, fixed_block: false, shrink: display == .Table, new_context: false
+        inline_block: f.space.inline_block
+    }
+}
+
+/// Puts a finished child at a place in the border box, moved by `position: relative`.
+priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: ResultId, at: nt.base.Point, bottom_margin: nt.base.Lu) {
+    let moved = if c.has(RELATIVE) { relative_offset(input, c.style, f.inner_width, f.percent_block) } else { nt.base.Point { x: zero(), y: zero() } }
+    w.put(result, nt.base.Point { x: at.x.add(moved.x), y: at.y.add(moved.y) })
+    let item = w.item(result)
+    // PropagateBaselineFromBlockChild in Blink.
+    let s = input.styles.box_of(c.style)
+    if f.space.inline_block && s.display == .Table { return }
+    if f.first_baseline.is_none() && item.first_baseline is .Some(b) { f.first_baseline = .Some(b.add(at.y)) }
+    if f.space.inline_block && c.kind != .Replaced && clips(s) {
+        f.last_baseline = .Some(at.y.add(item.size.h).add(bottom_margin))
+    } else if item.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(at.y)) }
+}
+
+/// Margins with `auto` worked out, given the free room. ResolveInlineAutoMargins in Blink.
+priv fn auto_margins(input: Input, container: nt.base.StyleId, style: nt.base.StyleId, margins: nt.style.Sides<nt.base.Lu>, room: nt.base.Lu, width: nt.base.Lu) -> nt.style.Sides<nt.base.Lu> {
+    let m = input.styles.surround_of(style).margin
+    let free = room.sub(width).sub(across(margins))
+    let out = margins
+    let rtl = input.styles.text_of(container).rtl
+    let start_auto = is_auto(if rtl { m.right } else { m.left })
+    let end_auto = is_auto(if rtl { m.left } else { m.right })
+    let start = if rtl { margins.right } else { margins.left }
+    let end = if rtl { margins.left } else { margins.right }
+    if start_auto {
+        start = at_least_zero(if end_auto { half(free) } else { free })
+    }
+    if end_auto { end = room.sub(width).sub(start) }
+    if rtl {
+        out.right = start
+        out.left = end
+    } else {
+        out.left = start
+        out.right = end
+    }
+    out
+}
+
+/// Whether a float that `clear` names sits at the box's own top edge, which is still open.
+priv fn Block.touches(f: Block, clear: nt.style.Clear) -> bool {
+    match clear {
+        .Left => f.adjoining & LEFT_FLOATS != 0
+        .Right => f.adjoining & RIGHT_FLOATS != 0
+        .Both => f.adjoining != 0
+        _ => false
+    }
+}
+
+/// How far `<center>` and the `align` attribute move a child block from the container's start edge.
+/// WebkitTextAlignAndJustifySelfOffset in Blink.
+priv fn aligned_shift(input: Input, container: nt.base.StyleId, free: nt.base.Lu) -> nt.base.Lu {
+    let t = input.styles.text_of(container)
+    match t.align {
+        .WebkitCenter => half(at_least_zero(free))
+        .WebkitLeft => if t.rtl { at_least_zero(free) } else { zero() }
+        .WebkitRight => if t.rtl { zero() } else { at_least_zero(free) }
+        _ => zero()
+    }
+}
+
+priv fn moves_blocks(input: Input, container: nt.base.StyleId) -> bool {
+    let t = input.styles.text_of(container).align
+    t == .WebkitCenter || t == .WebkitLeft || t == .WebkitRight
+}
+
+/// A child in the same formatting context. HandleInflow and FinishInflow in Blink.
+priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool needs { nt.text.Shaper } {
+    let c = input.boxes.get(id)
+    let clear = clear_of(input, f.style, c.style)
+    let is_past_floats = f.top.is_none() && f.touches(clear)
+    let forced: Option<nt.base.Lu> = .None
+    if is_past_floats {
+        // Clearing a float that sits at this box's own top edge separates the margins here.
+        if !f.fix_top_here() { return false }
+        forced = .Some(w.floats.clearance(clear))
+    }
+    let space = child_space(input, f, c)
+    let margins = margins_of(input, c.style, f.inner_width)
+    let raw = input.styles.surround_of(c.style).margin
+    let rtl = input.styles.text_of(f.style).rtl
+    let shift = zero()
+    let has_auto = is_auto(raw.left) || is_auto(raw.right)
+    if !c.has(ANONYMOUS) && (has_auto || rtl || moves_blocks(input, f.style)) {
+        let width = width_of(mut w, input, id, space, edges_of(input, c.style, f.inner_width))
+        if has_auto { margins = auto_margins(input, f.style, c.style, margins, f.inner_width, width) }
+        let free = f.inner_width.sub(width).sub(across(margins))
+        if !has_auto { shift = aligned_shift(input, f.style, free) }
+        if rtl { shift = free.sub(shift) }
+    }
+    let was_open = f.top.is_none()
+    let limit = w.floats.clearance(clear)
+    if !f.space.new_context && f.flow.clearance is .Some(v) { limit = limit.max(v) }
+    let flow = Flow {
+        at: nt.base.Point { x: f.flow.at.x.add(f.edges.left).add(shift).add(margins.left), y: f.origin().add(f.y) }
+        strut: f.strut.with(margins.top)
+        forced: if forced.is_some() { forced } else if was_open { f.flow.forced } else { .None }
+        clearance: if limit == NEVER { .None } else { .Some(limit) }
+        adjoining: if was_open { f.adjoining } else { 0 }
+        pushed_by_floats: is_past_floats
+        clears_adjoining: is_past_floats || (was_open && f.flow.clears_adjoining)
+    }
+    let before = w.floats.mark()
+    let laid = layout_box(mut w, input, id, space, flow)
+
+    let top = laid.top
+    let is_pushed = laid.pushed_by_floats && !laid.self_collapsing
+    if laid.aborted && f.top.is_none() {
+        // The child found its top edge, and with it this box's.
+        f.is_committed = true
+        let at = top ?? flow.expected()
+        if is_pushed {
+            if f.flow.clearance == flow.clearance { f.pushed_by_floats = true } else { at = f.next_edge() }
+        }
+        if !f.fix_top(at) { return false }
+    }
+    let collapsed_by_clear = laid.self_collapsing && is_past_floats
+    if top.is_none() && clear != .None && flow.clearance is .Some(v) {
+        if f.origin().add(laid.strut.sum()).raw < v.raw { collapsed_by_clear = true }
+    }
+    let had_clearance = collapsed_by_clear || is_pushed
+    if had_clearance && !f.fix_top_here() { return false }
+    let again = laid.aborted
+    if top.is_none() {
+        if f.top.is_some() && !laid.aborted {
+            let at = flow.at.y.add(laid.strut.sum())
+            if flow.clearance is .Some(v) { at = at.max(v) }
+            top = .Some(at)
+            if at != flow.expected() && laid.adjoining != 0 || laid.adjoining & STALE_FLOATS != 0 { again = true }
+        }
+    } else if !had_clearance && !laid.self_collapsing {
+        if !f.fix_top(top ?? zero()) { return false }
+    }
+    let strut = flow.strut
+    if collapsed_by_clear {
+        let own = MarginStrut.new().with(margins.top)
+        if own != strut {
+            strut = own
+            again = true
+        }
+    }
+    if again && top.is_some() {
+        w.floats.reset(before)
+        let retry = Flow { strut, forced: top, pushed_by_floats: laid.pushed_by_floats, clears_adjoining: false, adjoining: 0, ..flow }
+        laid = layout_box(mut w, input, id, space, retry)
+        if laid.aborted {
+            top = laid.top
+            w.floats.reset(before)
+            laid = layout_box(mut w, input, id, space, Flow { forced: top, ..retry })
+        }
+    }
+    f.adjoining = if f.top.is_none() { laid.adjoining } else { 0 }
+    if f.top.is_none() {
+        if laid.adjoining != 0 {
+            f.is_committed = true
+            if flow.expected() != f.flow.expected() { f.adjoining = f.adjoining | STALE_FLOATS }
+        }
+        if laid.pushed_by_floats { f.pushed_by_floats = true }
+    }
+    let y = match (top, f.top) {
+        (.Some(a), .Some(b)) => a.sub(b)
+        _ => zero()
+    }
+    put_child(mut w, input, mut f, c, laid.result, nt.base.Point { x: f.edges.left.add(shift).add(margins.left), y }, margins.bottom)
+
+    // ComputeInflowPosition in Blink.
+    if laid.self_collapsing {
+        if collapsed_by_clear {
+            let edge = f.next_edge()
+            let clearance = (top ?? edge).sub(laid.strut.sum()).sub(edge)
+            f.y = f.y.add(f.strut.sum()).add(clearance)
+        }
+        f.collapsed_after_clear = collapsed_by_clear || f.collapsed_after_clear
+    } else {
+        f.y = y.add(w.item(laid.result).size.h)
+        f.collapsed_after_clear = false
+    }
+    f.strut = laid.strut.with(margins.bottom)
+    true
+}
+
+/// A child that starts its own formatting context, so floats may not reach into it: it goes beside
+/// or below them. HandleNewFormattingContext in Blink.
+priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool needs { nt.text.Shaper } {
+    let c = input.boxes.get(id)
+    let clear = clear_of(input, f.style, c.style)
+    let margins = margins_of(input, c.style, f.inner_width)
+    let start = f.origin().add(f.y)
+    let joined = start.add(f.strut.with(margins.top).sum())
+    let separate = start.add(f.strut.sum())
+    let edge = joined
+    let was_forced = false
+    let decides_top = false
+    let is_separated = false
+    let has_floats = false
+    let open = f
+    if f.top.is_none() {
+        has_floats = f.adjoining != 0
+        let clears = f.flow.clears_adjoining || f.touches(clear)
+        if clears {
+            edge = separate
+            is_separated = true
+        } else if f.flow.forced is .Some(v) {
+            was_forced = true
+            edge = v
+            is_separated = edge != joined
+        }
+        decides_top = true
+        if !f.fix_top(f.flow.forced ?? edge) { return false }
+        edge = f.top ?? edge
+    }
+    // If the child must go below floats, its margin no longer touches the ones above, which moves
+    // this box's top edge.
+    let may_abort = margins.top.raw != 0 && !is_separated && decides_top
+    let spot = find_spot(mut w, input, f, id, c, margins, edge, may_abort)
+    if spot.is_none() {
+        let old = f.top
+        f = open
+        let _ = f.fix_top(separate)
+        if (was_forced || has_floats) && old != f.top { return false }
+        edge = separate
+        spot = find_spot(mut w, input, f, id, c, margins, edge, false)
+    }
+    let .Some(s) = spot else { return false }
+    let y = s.at.y.sub(f.top ?? zero())
+    put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom)
+    f.y = y.add(w.item(s.result).size.h)
+    f.strut = MarginStrut.new().with(margins.bottom)
+    f.collapsed_after_clear = false
+    true
+}
+
+/// A result with its border box's place in the formatting context.
+@derive(Copy)
+priv struct Spot { result: ResultId, at: nt.base.Point }
+
+/// Finds the first room between floats that fits the child, whose size may depend on the room.
+/// `None` when it would have to go below `edge` and `may_abort` is set. LayoutNewFormattingContext in Blink.
+priv fn find_spot(
+    mut w: Work, input: Input, f: Block, id: BoxId, c: BoxNode, margins: nt.style.Sides<nt.base.Lu>, edge: nt.base.Lu, may_abort: bool
+) -> Option<Spot> needs { nt.text.Shaper } {
+    let raw = input.styles.surround_of(c.style).margin
+    let rtl = input.styles.text_of(f.style).rtl
+    let has_auto = is_auto(raw.left) || is_auto(raw.right)
+    let origin = nt.base.Point {
+        x: f.flow.at.x.add(f.edges.left), y: edge.max(w.floats.clearance(clear_of(input, f.style, c.style)))
+    }
+    // Blink compares with the edge after clearance, so `clear` alone is no reason to start over.
+    let end = origin.x.add(f.inner_width)
+    let room = w.floats.find(origin, f.inner_width, rtl, nt.base.Size { w: zero(), h: zero() })
+    while true {
+        if may_abort && origin.y.raw < room.top.raw { return .None }
+        let left_floats = room.left != origin.x
+        let right_floats = room.right != end
+        let is_free = !left_floats && !right_floats
+        let left = if is_free { room.left.add(margins.left) } else { room.left.max(origin.x.add(at_least_zero(margins.left))) }
+        let right = if is_free { room.right.sub(margins.right) } else { room.right.min(end.sub(at_least_zero(margins.right))) }
+        let available = at_least_zero(at_least_zero(right.sub(left)).add(across(margins)))
+        let display = input.styles.box_of(c.style).display
+        let space = Space {
+            available_inline: available, new_context: true, shrink: c.kind == .Replaced || display == .Table
+            ..child_space(input, f, c)
+        }
+        let result = layout_box(mut w, input, id, space, Flow.fresh()).result
+        let size = w.item(result).size
+        let used = if has_auto { auto_margins(input, f.style, c.style, margins, available, size.w) } else { margins }
+        let moved = if has_auto { zero() } else { aligned_shift(input, f.style, room.width().sub(size.w).sub(across(margins))) }
+        let x = if rtl { right.sub(moved).sub(used.right.sub(margins.right)).sub(size.w) } else { left.add(moved).add(used.left.sub(margins.left)) }
+        let fits = size.h.raw <= room.bottom.sub(room.top).raw
+            && !(left_floats && x.raw < room.left.raw)
+            && !(right_floats && x.add(size.w).raw > room.right.raw)
+            && (is_free || size.w.raw <= room.width().raw)
+        if fits || w.floats.is_last(room) { return .Some(Spot { result, at: nt.base.Point { x, y: room.top } }) }
+        room = w.floats.after(room, origin, f.inner_width, rtl)
+    }
+    .None
+}

@@ -44,19 +44,43 @@ pub fn checkpoint(h: Host) needs { Js } {
         }
     }
     if free != .Some(true) { return }
-    Js.checkpoint()
+    // What a microtask threw is reported before the page goes on, and its handlers can queue more.
+    while true {
+        Js.checkpoint()
+        let problems: Vec<Uncaught> = []
+        Js.take_uncaught(mut problems)
+        let again = false
+        for u in move problems {
+            match u.kind {
+                .Error => {
+                    Js.drop_value(u.promise)
+                    let Uncaught { exception, .. } = move u
+                    report(h, move exception)
+                    again = true
+                }
+                .Rejected | .HandledLater => queue(h, .Rejection { uncaught: move u })
+            }
+        }
+        if !again { break }
+    }
     let _ = h.realm() { mut r => r.depth = 0 }
 }
 
-/// Fires `error` at the window for an exception that nothing caught, and keeps it for agents.
-pub fn report(h: Host, move e: Exception) needs { Js } {
-    let event = h.realm() { mut r =>
+priv fn keep_problem(h: Host, e: Exception) {
+    let _ = h.realm() { mut r =>
         if r.problems.len() < PROBLEMS_MAX {
             r.problems.push(Problem {
                 message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone()
                 at: r.now_ms()
             })
         }
+    }
+}
+
+/// Fires `error` at the window for an exception that nothing caught, and keeps it for agents.
+pub fn report(h: Host, move e: Exception) needs { Js } {
+    keep_problem(h, e)
+    let event = h.realm() { mut r =>
         if r.reporting || !r.events.is_heard(nt.base.names.ERROR) || r.worlds.is_empty() { Option.None } else {
             r.reporting = true
             let id = r.events.create(ERROR_EVENT, nt.base.names.ERROR, Init { cancelable: true }, r.now_ms())
@@ -74,6 +98,7 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
         let held = Js.keep_on(wrapper, e.value)
         let _ = h.realm() { mut r => r.events.set_field(id, field_key(ERROR_EVENT, "error"), .Held { value: held }) }
         let _ = dispatch(h, id, .Window)
+        let _ = h.realm({ mut r => r.events.done(id) })
         Js.drop_value(wrapper)
         let _ = h.realm() { mut r => r.reporting = false }
     }
@@ -105,10 +130,18 @@ pub fn wrap_target(h: Host, world: World, t: Target) -> Value needs { Js } {
     }
 }
 
+priv fn shows_document(name: nt.base.Atom) -> bool {
+    name == nt.base.names.LOAD || name == nt.base.names.PAGESHOW || name == nt.base.names.PAGEHIDE || name == nt.base.names.UNLOAD
+}
+
 /// The way from a target to the window. Empty when the target is gone.
 priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, composed: bool) -> Vec<Step> {
     let out: Vec<Step> = []
     let .Node { node } = target else {
+        if target == .Window && shows_document(name) {
+            out.push(Step { target, shown: .Node { node: p.doc.handle(nt.dom.ROOT) } })
+            return out
+        }
         if target != .None { out.push(Step { target, shown: target }) }
         return out
     }
@@ -116,8 +149,8 @@ priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, compose
     let nodes: Vec<(nt.base.NodeId, nt.base.NodeId)> = []
     climb(from, composed, { n =>
         let at = p.doc.node(n)
-        if at.parent.is_none() { .Top }
-        else if at.kind == .ShadowRoot { .Host { node: at.parent } }
+        if at.kind == .ShadowRoot { .Host { node: p.doc.host(n) } }
+        else if at.parent.is_none() { .Top }
         else { .Parent { node: at.parent } }
     }, mut nodes)
     for pair in nodes {

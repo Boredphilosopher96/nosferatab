@@ -14,6 +14,9 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`Box` lends its content for writing as a slice:** `let p = b.view_of_mut()`, then `p[0].field = x`.
 - **A trap ends the process** in an executable, also inside a C callback. `defer` does not run.
 - **C++ in `c_sources` works:** list the `.cc` file and link `stdc++` on Linux.
+- **`std` compresses fast enough for screenshots.** `std.compress.deflate` at level 1 on unfiltered
+  pixels took 1.0 ms for a 1280x720 page of text on x86-64 and gave a smaller file than Chromium's.
+- **`Vec` has no `resize`** (`Bytes` does). Use `v = Vec.filled(n, 0u8)`.
 - **`@inline` on a function that passes an indexed place to a closure fails** (`block_expand`: "a mut
   argument that is not a place"), as in `f(mut p[0])`. Without `@inline` it compiles.
 - **Enums can't set discriminants.** Variants count from 0 in order. Use `pub const` numbers for wire
@@ -21,3 +24,22 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
   that hold a view are refused with `view_escapes` and would have to copy.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
+- **`match` and `is` hand out copies of what they bind,** so a payload can't be changed through them.
+  Keep the part that changes in a struct field beside the enum, or assign a new variant.
+- **A constant works as a `match` pattern only if it is one literal.** `A + 1` or a struct needs a
+  guard. That is why the operation ids in `engine/script` are written out.
+- **Array lengths must be written-out numbers.** A constant array may still come from a function,
+  which runs at compile time.
+- **A closure that returns the result of another closure can't capture anything** (`view_escapes`).
+  Claim the `std.hot` box directly, as `with_row` in `engine/script/lists.blood` does.
+- **Slices have no `contains`,** only `Vec` does.
+- **`for` and `while` can't be a function's last value.** Use `loop { }` where every way out is a
+  `return`.
+- **Patterns can't bind `mut`,** so an `Option<T>` field can't be changed in place through `is .Some(x)`.
+  Keep such a field plain where possible.
+- **`Vec<u8>` takes slices through `push_bytes`,** `str` through `push`. `extend` wants to own its
+  argument.
+- **Tables can be computed at compile time.** A `const` array may be the result of an ordinary
+  function (`engine/html/tags.blood` fills 996 entries), which reads better than generated literals.
+- **A fresh clone needs `blood pkg fetch` before `blood check`** once `package.lock` lists a package.
+  Otherwise `check` refuses with "cannot be verified against repository workspace.blood".
