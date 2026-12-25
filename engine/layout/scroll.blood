@@ -1,0 +1,585 @@
+/// Scroll containers, sticky boxes, and how far each can move.
+///
+/// Scrolling needs no new layout. A finished tree holds every scroll container with its range, and
+/// [[Tree.scroll_to]] moves the fragments right below one. So paint, hit testing and geometry read
+/// where things are now without knowing about scrolling, and an unscrolled page pays nothing.
+///
+/// The viewport is the exception. Its content stays where it is in the document, and the window
+/// moves over it: fixed boxes move along, and whoever wants window coordinates subtracts the offset.
+namespace nt.layout
+
+/// Where a scroll container is and can be scrolled to, in whole px. Without overflow the range is empty.
+@derive(Copy, Eq, Show)
+pub struct Scroller {
+    pub fragment: nt.base.FragmentId
+    pub x: i32
+    pub y: i32
+    /// Below 0 where content overflows to the left, as in right-to-left text.
+    pub least_x: i32
+    pub least_y: i32
+    pub most_x: i32
+    pub most_y: i32
+    /// Size of the padding box and all that can be scrolled to: `scrollWidth` and `scrollHeight`.
+    pub width: i32
+    pub height: i32
+    /// `overflow: clip` can keep one axis from scrolling.
+    pub scrolls_x: bool
+    pub scrolls_y: bool
+}
+
+/// A sticky fragment and how far it is from its place in the flow.
+@derive(Copy, Eq, Show)
+priv struct Stuck { fragment: u32, x: StuckAxis, y: StuckAxis }
+
+/// Rows of axes without an inset stay at `STILL`.
+@derive(Copy, Eq, Show)
+priv struct StuckAxis {
+    by: nt.base.Lu
+    /// The sum with sticky boxes around it, as Blink hands it to boxes that this one holds, or that
+    /// are in between it and the box that holds them.
+    whole: nt.base.Lu
+    in_between: nt.base.Lu
+}
+
+priv const STILL: StuckAxis = StuckAxis { by: nt.base.Lu { raw: 0 }, whole: nt.base.Lu { raw: 0 }, in_between: nt.base.Lu { raw: 0 } }
+
+priv fn is_box(k: FragmentKind) -> bool { k == .Box || k == .Image }
+@inline priv fn scrolls(o: nt.style.Overflow) -> bool { o is .Hidden | .Scroll | .Auto }
+
+/// Whose `overflow` the page took over: the root element's, or the body's if the root has none.
+/// ViewportDefiningElement in Blink.
+priv fn overflow_taken(input: Input) -> BoxId {
+    let root = input.boxes.get(VIEWPORT_BOX).first
+    if root.is_none() { return root }
+    let s = input.styles.box_of(input.boxes.get(root).style)
+    if s.overflow_x != .Visible || s.overflow_y != .Visible { return root }
+    if input.boxes.get(root).node.is_none() || input.doc.node(input.boxes.get(root).node).name != nt.base.names.HTML { return BoxId.none() }
+    body_box(input, root)
+}
+
+priv fn body_box(input: Input, root: BoxId) -> BoxId {
+    let at = input.boxes.get(root).first
+    while !at.is_none() {
+        let c = input.boxes.get(at)
+        if !c.node.is_none() && c.pseudo == .None && input.doc.kind(c.node) == .Element && input.doc.node(c.node).name == nt.base.names.BODY { return at }
+        at = c.next
+    }
+    at
+}
+
+/// The sides of a box while its scrollable area is found.
+@derive(Copy)
+priv struct Reach {
+    left: nt.base.Lu, top: nt.base.Lu, right: nt.base.Lu, bottom: nt.base.Lu
+    pad: nt.base.Rect
+    is_scroller: bool
+    /// Content can be scrolled to on the left, not the right. Likewise for the top.
+    from_right: bool
+    from_bottom: bool
+}
+
+/// UniteEvenIfEmpty in Blink.
+priv fn Reach.join(mut r: Reach, left: nt.base.Lu, top: nt.base.Lu, right: nt.base.Lu, bottom: nt.base.Lu) {
+    r.left = r.left.min(left)
+    r.top = r.top.min(top)
+    r.right = r.right.max(right)
+    r.bottom = r.bottom.max(bottom)
+}
+
+/// Joins what can be scrolled to, which ends at the edge where scrolling starts.
+/// AdjustOverflowForScrollOrigin in Blink.
+priv fn Reach.join_within(mut r: Reach, left: nt.base.Lu, top: nt.base.Lu, right: nt.base.Lu, bottom: nt.base.Lu, even_empty: bool) {
+    let (l, t, e, b) = (left, top, right, bottom)
+    if r.is_scroller {
+        let pad_right = r.pad.x.add(r.pad.w)
+        let pad_bottom = r.pad.y.add(r.pad.h)
+        if r.from_right {
+            l = l.min(pad_right)
+            e = e.min(pad_right)
+        } else {
+            l = l.max(r.pad.x)
+            e = e.max(r.pad.x)
+        }
+        if r.from_bottom {
+            t = t.min(pad_bottom)
+            b = b.min(pad_bottom)
+        } else {
+            t = t.max(r.pad.y)
+            b = b.max(r.pad.y)
+        }
+    }
+    if even_empty || e > l && b > t { r.join(l, t, e, b) }
+}
+
+/// Fills `Fragment.scrollable` and lists the scroll containers. After Blink's ScrollableOverflowCalculator.
+priv fn find_scrollers(mut w: Work, input: Input, results: Vec<ResultId>, mut tree: Tree) {
+    let taken = overflow_taken(input)
+    // Sorting is stable, so the last row of a child is the newest.
+    w.tails.sort_by(|a, b| a.child.raw.cmp(b.child.raw))
+    // Children come after their parents.
+    let i = tree.fragments.len()
+    while i > 0 {
+        i -= 1
+        if !is_box(tree.fragments[i].kind) { continue }
+        let id = w.item(results[i]).box
+        let box = input.boxes.get(id)
+        let s = input.styles.box_of(box.style)
+        let is_page = i == 0
+        let is_scroller = is_page || box.kind == .Block && id != taken && !box.has(ANONYMOUS) && clips(s)
+        let size = tree.fragments[i].rect
+        let b = borders_of(input, box.style)
+        let pad = nt.base.Rect { x: b.left, y: b.top, w: at_least_zero(size.w.sub(across(b))), h: at_least_zero(size.h.sub(down(b))) }
+        let (from_right, from_bottom) = if is_page { (page_is_rtl(input), false) } else if is_scroller { starts_far(input, box.style) } else { (false, false) }
+        let r = Reach { left: pad.x, top: pad.y, right: pad.x.add(pad.w), bottom: pad.y.add(pad.h), pad, is_scroller, from_right, from_bottom }
+        reach_below(input, w, results, tree, mut r, i, nt.base.Point { x: zero(), y: zero() }, i, taken)
+        if is_scroller && box.kind == .Block { reach_padding(w, input, results, tree, mut r, i, box.style, is_page) }
+        tree.fragments[i].scrollable = nt.base.Rect { x: r.left, y: r.top, w: r.right.sub(r.left), h: r.bottom.sub(r.top) }
+        if is_scroller && (r.right.raw <= r.left.raw || r.bottom.raw <= r.top.raw) {
+            r = Reach { left: pad.x, top: pad.y, right: pad.x.add(pad.w), bottom: pad.y.add(pad.h), ..r }
+        }
+        if is_scroller { tree.scrollers.push(scroller_of(r, i, is_page || scrolls(s.overflow_x), is_page || scrolls(s.overflow_y))) }
+    }
+    tree.scrollers.reverse()
+}
+
+/// UpdateScrollOrigin and ComputeScrollableSize of PaintLayerScrollableArea in Blink.
+priv fn scroller_of(r: Reach, i: u64, scrolls_x: bool, scrolls_y: bool) -> Scroller {
+    let w = r.right.sub(r.left).max(r.pad.w)
+    let h = r.bottom.sub(r.top).max(r.pad.h)
+    let width = w.snap_size(r.pad.x)
+    let height = h.snap_size(r.pad.y)
+    let least_x = if scrolls_x { -r.pad.x.sub(r.left).floor() } else { 0 }
+    let least_y = if scrolls_y { -r.pad.y.sub(r.top).floor() } else { 0 }
+    Scroller {
+        fragment: nt.base.FragmentId { raw: i.to_u32() }, x: 0, y: 0, least_x, least_y
+        most_x: if scrolls_x { least_x + std.num.max(width - r.pad.w.round(), 0) } else { 0 }
+        most_y: if scrolls_y { least_y + std.num.max(height - r.pad.h.round(), 0) } else { 0 }
+        width: if i == 0 { width } else { w.round() }, height: if i == 0 { height } else { h.round() }, scrolls_x, scrolls_y
+    }
+}
+
+/// Whether content overflows to the left, and to the top. HasLeftOverflow and HasTopOverflow in Blink.
+priv fn starts_far(input: Input, style: nt.base.StyleId) -> (bool, bool) {
+    let rtl = input.styles.text_of(style).rtl
+    if !(input.styles.box_of(style).display is .Flex | .InlineFlex) { return (rtl, false) }
+    let f = input.styles.flex_of(style)
+    let wraps_back = f.wrap == .WrapReverse
+    match f.direction {
+        .Row => (rtl, wraps_back)
+        .RowReverse => (!rtl, wraps_back)
+        .Column => (rtl != wraps_back, false)
+        .ColumnReverse => (rtl != wraps_back, true)
+    }
+}
+
+/// Joins everything below fragment `i` that belongs to the box `r` is about. `at` is where `i` is in
+/// that box. Lines and inline boxes are passed through, because their content counts by itself.
+priv fn reach_below(input: Input, w: Work, results: Vec<ResultId>, tree: Tree, mut r: Reach, i: u64, at: nt.base.Point, box: u64, taken: BoxId) {
+    let first = tree.fragments[i].first_child.to_u64()
+    for k in first..first + tree.fragments[i].child_count.to_u64() {
+        let own = tree.fragments[k].rect
+        let x = at.x.add(own.x)
+        let y = at.y.add(own.y)
+        let right = x.add(own.w)
+        let bottom = y.add(own.h)
+        match tree.fragments[k].kind {
+            .Line => {
+                if own.w.raw > 0 && own.h.raw > 0 { r.join(x, y, right, bottom) }
+                reach_below(input, w, results, tree, mut r, k, nt.base.Point { x, y }, box, taken)
+            }
+            .Inline => {
+                r.join_within(x, y, right, bottom, false)
+                reach_below(input, w, results, tree, mut r, k, nt.base.Point { x, y }, box, taken)
+            }
+            .Text | .Marker => { r.join_within(x, y, right, bottom, false) }
+            .Box | .Image => {
+                let style = tree.fragments[k].style
+                let s = input.styles.box_of(style)
+                // A box fixed to the viewport moves along with it, so it can't be scrolled to.
+                if box == 0 && s.position == .Fixed { continue }
+                let c = tree.fragments[k].scrollable
+                let is_open = w.item(results[k]).box == taken
+                let clip_x = !is_open && s.overflow_x != .Visible
+                let clip_y = !is_open && s.overflow_y != .Visible
+                let hides = clip_x && clip_y || contains_layout(input.styles, style)
+                r.join_within(
+                    if hides || clip_x { x } else { x.min(x.add(c.x)) }, if hides || clip_y { y } else { y.min(y.add(c.y)) }
+                    if hides || clip_x { right } else { right.max(x.add(c.x).add(c.w)) }
+                    if hides || clip_y { bottom } else { bottom.max(y.add(c.y).add(c.h)) }, false
+                )
+            }
+        }
+    }
+}
+
+priv fn contains_layout(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
+    if styles.style(style).rare == 0 { return false }
+    let g = styles.rare_of(style)
+    if g.get(nt.css.prop.CONTAIN) is .Some(v) {
+        for name in [nt.css.kw.LAYOUT, nt.css.kw.PAINT, nt.css.kw.STRICT, nt.css.kw.CONTENT] {
+            if names_word(v, name) { return true }
+        }
+    }
+    g.get(nt.css.prop.CONTENT_VISIBILITY) is .Some(v) && !v.is_kw(nt.css.kw.VISIBLE)
+}
+
+/// What only block layout knows about a child of a scroll container: the margin below it, joined with
+/// those that reach through its bottom edge, and how far `position: relative` moved it.
+@derive(Copy)
+priv struct Tail { child: ResultId, margin: nt.base.Lu, moved: nt.base.Point }
+
+/// A scroll container can be scrolled until the margins of what is in flow and its own padding show.
+/// The inflow bounds of Blink's BoxFragmentBuilder::AddChild.
+priv fn reach_padding(w: Work, input: Input, results: Vec<ResultId>, tree: Tree, mut r: Reach, i: u64, style: nt.base.StyleId, is_page: bool) {
+    let p = if is_page { nt.style.Sides { top: zero(), right: zero(), bottom: zero(), left: zero() } } else { padding_at(input.styles, tree, i) }
+    let inner_width = at_least_zero(r.pad.w.sub(across(p)))
+    let own_box = input.styles.box_of(style)
+    let height = if is_page || !is_auto(own_box.height) || own_box.aspect_ratio > 0.0 { Option.Some(at_least_zero(r.pad.h.sub(down(p)))) } else { Option<nt.base.Lu>.None }
+    let rtl = input.styles.text_of(style).rtl
+    let bounds: Option<Reach> = .None
+    let first = tree.fragments[i].first_child.to_u64()
+    for k in first..first + tree.fragments[i].child_count.to_u64() {
+        let own = tree.fragments[k].rect
+        let m = nt.style.Sides { top: zero(), right: zero(), bottom: zero(), left: zero() }
+        let id = w.item(results[k]).box
+        if tree.fragments[k].kind is .Box | .Image && !id.is_none() {
+            let c = input.boxes.get(id)
+            if c.has(OUT_OF_FLOW) { continue }
+            m = margins_of(input, c.style, inner_width)
+            if w.tail_of(results[k]) is .Some(tail) {
+                m.bottom = tail.margin
+                own.x = own.x.sub(tail.moved.x)
+                own.y = own.y.sub(tail.moved.y)
+            } else if c.has(RELATIVE) {
+                let by = relative_offset(input, c.style, inner_width, height, rtl)
+                own.x = own.x.sub(by.x)
+                own.y = own.y.sub(by.y)
+            }
+            // A negative margin counts only on the side where scrolling ends.
+            if r.from_right {
+                m.right = at_least_zero(m.right)
+                m.left = m.left.max(zero().sub(own.w))
+            } else {
+                m.left = at_least_zero(m.left)
+                m.right = m.right.max(zero().sub(own.w))
+            }
+            if r.from_bottom {
+                m.bottom = at_least_zero(m.bottom)
+                m.top = m.top.max(zero().sub(own.h))
+            } else {
+                m.top = at_least_zero(m.top)
+                m.bottom = m.bottom.max(zero().sub(own.h))
+            }
+        }
+        let left = own.x.sub(m.left)
+        let top = own.y.sub(m.top)
+        let right = own.x.add(own.w).add(m.right)
+        let bottom = own.y.add(own.h).add(m.bottom)
+        let all = bounds ?? Reach { left, top, right, bottom, ..r }
+        all.join(left, top, right, bottom)
+        bounds = .Some(all)
+    }
+    if bounds is .Some(all) {
+        r.join_within(all.left.sub(p.left), all.top.sub(p.top), all.right.add(p.right), all.bottom.add(p.bottom), true)
+    }
+}
+
+priv fn Work.tail_of(w: Work, child: ResultId) -> Option<Tail> {
+    let low: u64 = 0
+    let high = w.tails.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if w.tails[middle].child.raw <= child.raw { low = middle + 1 } else { high = middle }
+    }
+    if low > 0 && w.tails[low - 1].child == child { .Some(w.tails[low - 1]) } else { .None }
+}
+
+/// Used padding of a finished box. Percentages refer to the width of its containing block.
+priv fn padding_at(styles: nt.style.Styles, tree: Tree, i: u64) -> nt.style.Sides<nt.base.Lu> {
+    let p = styles.surround_of(tree.fragments[i].style).padding
+    let fixed = resolve_sides(styles, p, zero())
+    if resolve_sides(styles, p, nt.base.Lu.from_px(100)) == fixed { return fixed }
+    // The percentages of the containing block can refer to its own, and so on.
+    let around: Vec<u64> = [i]
+    while around[around.len() - 1] != 0 { around.push(box_around(tree, around[around.len() - 1])) }
+    let width = tree.fragments[0].rect.w
+    let used = nt.style.Sides { top: zero(), right: zero(), bottom: zero(), left: zero() }
+    let k = around.len() - 1
+    while k > 0 {
+        k -= 1
+        let f = around[k]
+        let style = tree.fragments[f].style
+        // An out-of-flow box refers to the padding box around it.
+        if styles.box_of(style).position is .Absolute | .Fixed { width = width.add(across(used)) }
+        used = resolve_sides(styles, styles.surround_of(style).padding, width)
+        let b = styles.border_of(style)
+        width = at_least_zero(tree.fragments[f].rect.w.sub(border_width(b.left)).sub(border_width(b.right)).sub(across(used)))
+    }
+    used
+}
+
+/// The nearest box around a fragment that is an element's or the page's.
+priv fn box_around(tree: Tree, i: u64) -> u64 {
+    let at = tree.fragments[i].parent.raw.to_u64()
+    while at != 0 && (tree.fragments[at].kind != .Box || tree.fragments[at].node.is_none()) { at = tree.fragments[at].parent.raw.to_u64() }
+    at
+}
+
+/// Row in `scrollers` of a fragment that is a scroll container.
+pub fn Tree.scroller_at(t: Tree, fragment: nt.base.FragmentId) -> Option<u64> {
+    let low: u64 = 0
+    let high = t.scrollers.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.scrollers[middle].fragment.raw < fragment.raw { low = middle + 1 } else { high = middle }
+    }
+    if low < t.scrollers.len() && t.scrollers[low].fragment == fragment { .Some(low) } else { .None }
+}
+
+/// The scroll container that moves a fragment: the next one around it that scrolls in either axis.
+/// `None` for a box fixed to the viewport, which nothing moves.
+pub fn Tree.scroller_around(t: Tree, styles: nt.style.Styles, fragment: nt.base.FragmentId) -> Option<u64> {
+    let at = fragment
+    while at.raw != 0 {
+        let up = t.fragments[at.raw.to_u64()].parent
+        if up.raw == 0 && styles.box_of(t.fragments[at.raw.to_u64()].style).position == .Fixed && is_box(t.fragments[at.raw.to_u64()].kind) { return .None }
+        if t.scroller_at(up) is .Some(k) { return .Some(k) }
+        at = up
+    }
+    .None
+}
+
+/// Moves scroll container `k` to the nearest place in its range, and answers whether it moved. Call
+/// [[Tree.place_sticky]] after the last of several moves.
+pub fn Tree.scroll_to(mut t: Tree, k: u64, x: i32, y: i32) -> bool {
+    let s = t.scrollers[k]
+    let to_x = std.num.min(std.num.max(x, s.least_x), s.most_x)
+    let to_y = std.num.min(std.num.max(y, s.least_y), s.most_y)
+    if to_x == s.x && to_y == s.y { return false }
+    let dx = nt.base.Lu.from_px(to_x).sub(nt.base.Lu.from_px(s.x))
+    let dy = nt.base.Lu.from_px(to_y).sub(nt.base.Lu.from_px(s.y))
+    t.scrollers[k].x = to_x
+    t.scrollers[k].y = to_y
+    if s.fragment.raw == 0 {
+        for i in 0..t.fixed.len() { t.shift(t.fixed[i].to_u64(), dx, dy) }
+        return true
+    }
+    let at = s.fragment.raw.to_u64()
+    let first = t.fragments[at].first_child.to_u64()
+    for i in first..first + t.fragments[at].child_count.to_u64() {
+        t.fragments[i].rect.x = t.fragments[i].rect.x.sub(dx)
+        t.fragments[i].rect.y = t.fragments[i].rect.y.sub(dy)
+    }
+    true
+}
+
+/// Moves a fragment and lets what is around it know where it can paint.
+priv fn Tree.shift(mut t: Tree, i: u64, dx: nt.base.Lu, dy: nt.base.Lu) {
+    if dx.raw == 0 && dy.raw == 0 { return }
+    t.fragments[i].rect.x = t.fragments[i].rect.x.add(dx)
+    t.fragments[i].rect.y = t.fragments[i].rect.y.add(dy)
+    let at = i
+    while at != 0 {
+        let up = t.fragments[at].parent.raw.to_u64()
+        let grown = joined(t.fragments[up].ink, moved(t.fragments[at].ink, t.fragments[at].rect))
+        if grown == t.fragments[up].ink { return }
+        t.fragments[up].ink = grown
+        at = up
+    }
+}
+
+/// How far the window is scrolled over the page.
+pub fn Tree.window(t: Tree) -> nt.base.Point {
+    if t.scrollers.is_empty() { return nt.base.Point { x: zero(), y: zero() } }
+    nt.base.Point { x: nt.base.Lu.from_px(t.scrollers[0].x), y: nt.base.Lu.from_px(t.scrollers[0].y) }
+}
+
+/// Puts every sticky box where the scroll offsets ask for it, from the outside in.
+pub fn Tree.place_sticky(mut t: Tree, styles: nt.style.Styles) {
+    for i in 0..t.stuck.len() {
+        let s = t.stuck[i]
+        t.shift(s.fragment.to_u64(), zero().sub(s.x.by), zero().sub(s.y.by))
+        t.stuck[i] = Stuck { fragment: s.fragment, x: STILL, y: STILL }
+    }
+    for i in 0..t.stuck.len() {
+        let f = t.stuck[i].fragment.to_u64()
+        let (x, y) = sticky_offsets(t, styles, f)
+        t.stuck[i].x = x
+        t.stuck[i].y = y
+        t.shift(f, x.by, y.by)
+    }
+}
+
+/// The row of a fragment that sticks in some axis.
+priv fn Tree.stuck_at(t: Tree, styles: nt.style.Styles, i: u64) -> Option<Stuck> {
+    let style = t.fragments[i].style
+    if !is_box(t.fragments[i].kind) || styles.box_of(style).position != .Sticky { return .None }
+    let inset = styles.surround_of(style).inset
+    if is_auto(inset.left) && is_auto(inset.right) && is_auto(inset.top) && is_auto(inset.bottom) { return .None }
+    let low: u64 = 0
+    let high = t.stuck.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.stuck[middle].fragment.to_u64() < i { low = middle + 1 } else { high = middle }
+    }
+    if low < t.stuck.len() && t.stuck[low].fragment.to_u64() == i { .Some(t.stuck[low]) } else { .None }
+}
+
+/// The innermost sticky box from `i` outwards, up to but without `end`. FindFirstStickyContainer in Blink.
+priv fn Tree.stuck_around(t: Tree, styles: nt.style.Styles, i: u64, end: u64) -> Option<Stuck> {
+    let at = i
+    while at != end && at != 0 {
+        if t.stuck_at(styles, at) is .Some(s) { return .Some(s) }
+        at = t.fragments[at].parent.raw.to_u64()
+    }
+    .None
+}
+
+/// Where fragment `i` is in the border box of `outer`, which is around it, if nothing stuck.
+priv fn place_in(t: Tree, styles: nt.style.Styles, i: u64, outer: u64) -> nt.base.Point {
+    let x = zero()
+    let y = zero()
+    let at = i
+    while at != outer && at != 0 {
+        x = x.add(t.fragments[at].rect.x)
+        y = y.add(t.fragments[at].rect.y)
+        if t.stuck_at(styles, at) is .Some(s) {
+            x = x.sub(s.x.by)
+            y = y.sub(s.y.by)
+        }
+        at = t.fragments[at].parent.raw.to_u64()
+    }
+    nt.base.Point { x, y }
+}
+
+/// ComputeStickyPositionConstraints in Blink. Sticky boxes around this one have their place already.
+///
+/// Each box asks only the innermost sticky box around it how far the outer ones moved. If that one
+/// has no inset in the axis, Chromium takes it as not moved at all, and so do we.
+priv fn sticky_offsets(t: Tree, styles: nt.style.Styles, i: u64) -> (StuckAxis, StuckAxis) {
+    let inset = styles.surround_of(t.fragments[i].style).inset
+    let holder = box_around(t, i)
+    let parent = t.fragments[i].parent.raw.to_u64()
+    let between = t.stuck_around(styles, parent, holder)
+    let x = STILL
+    let y = STILL
+    if !is_auto(inset.left) || !is_auto(inset.right) {
+        let outer = scroller_of_axis(t, parent, true)
+        let holds = t.stuck_around(styles, holder, outer)
+        let mine = if between is .Some(s) { s.x.whole } else { zero() }
+        let around_ = if holds is .Some(s) { s.x.in_between } else { zero() }
+        let seen = window_of(t, styles, outer)
+        let room = sticky_room(t, styles, i, holder, outer)
+        x = stick(StickyAxis {
+            at: place_in(t, styles, i, outer).x, size: t.fragments[i].rect.w, seen: seen.x, seen_size: seen.w, room: room.x, room_size: room.w
+            start: unless_auto(styles, inset.left, seen.w), end: unless_auto(styles, inset.right, seen.w)
+            flips: styles.text_of(t.fragments[holder].style).rtl
+        }, mine, around_)
+    }
+    if !is_auto(inset.top) || !is_auto(inset.bottom) {
+        let outer = scroller_of_axis(t, parent, false)
+        let holds = t.stuck_around(styles, holder, outer)
+        let mine = if between is .Some(s) { s.y.whole } else { zero() }
+        let around_ = if holds is .Some(s) { s.y.in_between } else { zero() }
+        let seen = window_of(t, styles, outer)
+        let room = sticky_room(t, styles, i, holder, outer)
+        y = stick(StickyAxis {
+            at: place_in(t, styles, i, outer).y, size: t.fragments[i].rect.h, seen: seen.y, seen_size: seen.h, room: room.y, room_size: room.h
+            start: unless_auto(styles, inset.top, seen.h), end: unless_auto(styles, inset.bottom, seen.h), flips: false
+        }, mine, around_)
+    }
+    (x, y)
+}
+
+/// The two axes can scroll in different boxes.
+priv fn scroller_of_axis(t: Tree, from: u64, is_x: bool) -> u64 {
+    let at = from
+    while at != 0 {
+        if t.scroller_at(nt.base.FragmentId { raw: at.to_u32() }) is .Some(k) && (if is_x { t.scrollers[k].scrolls_x } else { t.scrollers[k].scrolls_y }) { return at }
+        at = t.fragments[at].parent.raw.to_u64()
+    }
+    0
+}
+
+priv fn contracted(r: nt.base.Rect, by: nt.style.Sides<nt.base.Lu>) -> nt.base.Rect {
+    nt.base.Rect { x: r.x.add(by.left), y: r.y.add(by.top), w: r.w.sub(across(by)), h: r.h.sub(down(by)) }
+}
+
+priv fn padding_box(t: Tree, styles: nt.style.Styles, i: u64) -> nt.base.Rect {
+    let b = styles.border_of(t.fragments[i].style)
+    let r = t.fragments[i].rect
+    contracted(nt.base.Rect { x: zero(), y: zero(), w: r.w, h: r.h }, nt.style.Sides {
+        top: border_width(b.top), right: border_width(b.right), bottom: border_width(b.bottom), left: border_width(b.left)
+    })
+}
+
+/// What `scrollWidth` and `scrollHeight` measure, in the box's own coordinates and as if it was not
+/// scrolled: the padding box, and the content outside of it if both together have an area.
+pub fn Tree.scroll_area(t: Tree, styles: nt.style.Styles, i: u64) -> nt.base.Rect {
+    let r = t.fragments[i].scrollable
+    if r.w.raw > 0 && r.h.raw > 0 { r } else { padding_box(t, styles, i) }
+}
+
+/// The part of a scroll container that shows its content, inside its padding.
+priv fn window_of(t: Tree, styles: nt.style.Styles, i: u64) -> nt.base.Rect {
+    if i == 0 {
+        let from = t.window()
+        return nt.base.Rect { x: from.x, y: from.y, w: t.fragments[0].rect.w, h: t.fragments[0].rect.h }
+    }
+    contracted(padding_box(t, styles, i), padding_at(styles, t, i))
+}
+
+/// Where a sticky box may go: the content of the box that holds it, without its own margins.
+/// Relative to scroll container `outer`.
+priv fn sticky_room(t: Tree, styles: nt.style.Styles, i: u64, holder: u64, outer: u64) -> nt.base.Rect {
+    let r = padding_box(t, styles, holder)
+    let p = if holder == 0 { nt.style.Sides { top: zero(), right: zero(), bottom: zero(), left: zero() } } else { padding_at(styles, t, holder) }
+    let width = at_least_zero(r.w.sub(across(p)))
+    if holder == outer {
+        r = t.scroll_area(styles, holder)
+        if holder != 0 && t.scroller_at(nt.base.FragmentId { raw: holder.to_u32() }) is .Some(k) {
+            r.x = r.x.sub(nt.base.Lu.from_px(t.scrollers[k].x))
+            r.y = r.y.sub(nt.base.Lu.from_px(t.scrollers[k].y))
+        }
+    } else {
+        let at = place_in(t, styles, holder, outer)
+        r.x = r.x.add(at.x)
+        r.y = r.y.add(at.y)
+    }
+    contracted(contracted(r, p), resolve_sides(styles, styles.surround_of(t.fragments[i].style).margin, width))
+}
+
+/// One axis of a sticky box, as if nothing stuck: the box, what the scroll container shows, and
+/// where the box may go.
+@derive(Copy)
+priv struct StickyAxis {
+    at: nt.base.Lu, size: nt.base.Lu, seen: nt.base.Lu, seen_size: nt.base.Lu, room: nt.base.Lu, room_size: nt.base.Lu
+    start: Option<nt.base.Lu>, end: Option<nt.base.Lu>, flips: bool
+}
+
+/// The start wins where both insets can't hold. `mine` is how far the box has moved inside its
+/// container, `around_` how far the container has.
+/// StickyPositionScrollingConstraints::PerAxisData::ComputeOffset in Blink.
+priv fn stick(a: StickyAxis, mine: nt.base.Lu, around_: nt.base.Lu) -> StuckAxis {
+    let start = a.start
+    let end = a.end
+    if start is .Some(s) && end is .Some(e) {
+        let free = a.seen_size.sub(a.size).sub(s).sub(e)
+        if free.raw < 0 {
+            if a.flips { start = .Some(s.add(free)) } else { end = .Some(e.add(free)) }
+        }
+    }
+    let at = a.at.add(mine).add(around_)
+    let room = a.room.add(around_)
+    let by = zero()
+    if end is .Some(e) {
+        let needed = a.seen.add(a.seen_size).sub(e).sub(at.add(a.size)).min(zero())
+        by = needed.max(room.sub(at).min(zero()))
+    }
+    if start is .Some(s) {
+        // From where the box was, even if the other inset moved it.
+        let needed = at_least_zero(a.seen.add(s).sub(at))
+        by = by.add(needed.min(at_least_zero(room.add(a.room_size).sub(at.add(a.size)))))
+    }
+    StuckAxis { by, whole: mine.add(by), in_between: mine.add(around_).add(by) }
+}
