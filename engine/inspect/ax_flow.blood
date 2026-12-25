@@ -1,0 +1,624 @@
+/// What the accessibility tree asks of Blink's layout tree: which nodes are rendered, which of them
+/// share lines, and their text after white space collapsing. It covers shadow trees and slots and
+/// needs only styles, so an answer doesn't wait for layout.
+namespace nt.inspect.ax
+
+/// Elements nested deeper than this are left out, so that a hostile page can't exhaust the stack.
+pub const MAX_DEPTH: u32 = 512
+
+/// The flat tree: shadow trees in place of their host's children, and slotted nodes in their slot.
+/// The tables stay empty in a document without shadow roots.
+pub struct Flat {
+    /// First node in a slot, next node in the same slot, and the slot of a node, by node id.
+    priv first: Vec<nt.base.NodeId>
+    priv next: Vec<nt.base.NodeId>
+    priv slot: Vec<nt.base.NodeId>
+}
+
+pub fn Flat.new(doc: nt.dom.Doc) -> Flat {
+    let f = Flat { first: [], next: [], slot: [] }
+    let none = nt.base.NodeId.none()
+    for i in 1..doc.bound() {
+        let host = nt.base.NodeId { raw: i.to_u32() }
+        if doc.kind(host) != .Element { continue }
+        let root = doc.shadow(host)
+        if root.is_none() { continue }
+        if f.slot.is_empty() {
+            f.first = Vec.filled(doc.bound(), none)
+            f.next = Vec.filled(doc.bound(), none)
+            f.slot = Vec.filled(doc.bound(), none)
+        }
+        f.assign(doc, host, root)
+    }
+    f
+}
+
+/// Gives each child of `host` to the first slot of its name. Slots are looked up in sorted order, so
+/// many slots with many children stay cheap.
+priv fn Flat.assign(mut f: Flat, doc: nt.dom.Doc, host: nt.base.NodeId, root: nt.base.NodeId) {
+    let slots: Vec<(str, u32)> = []
+    let at = doc.next_in(root, root)
+    while !at.is_none() {
+        let n = doc.node(at)
+        if n.kind == .Element && n.ns == .Html && n.name == nt.base.names.SLOT { slots.push(((doc.attr(at, nt.base.names.NAME) ?? "").to_owned(), at.raw)) }
+        at = doc.next_in(at, root)
+    }
+    if slots.is_empty() { return }
+    slots.sort_by({ a, b => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), other => other } })
+    let last: Vec<nt.base.NodeId> = Vec.filled(slots.len(), nt.base.NodeId.none())
+    let child = doc.node(host).first
+    while !child.is_none() {
+        let kind = doc.kind(child)
+        if kind == .Element || kind == .Text {
+            let name: view str = if kind == .Element { doc.attr(child, nt.base.names.SLOT) ?? "" } else { "" }
+            let low: u64 = 0
+            let high = slots.len()
+            while low < high {
+                let mid = (low + high) / 2
+                if std.text.cmp(slots[mid].0, name) == .Less { low = mid + 1 } else { high = mid }
+            }
+            if low < slots.len() && slots[low].0 == name {
+                let slot = nt.base.NodeId { raw: slots[low].1 }
+                f.slot[child.at()] = slot
+                if last[low].is_none() { f.first[slot.at()] = child } else { f.next[last[low].at()] = child }
+                last[low] = child
+            }
+        }
+        child = doc.node(child).next
+    }
+}
+
+pub fn Flat.first(f: Flat, doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    if !f.slot.is_empty() && doc.kind(n) == .Element {
+        let root = doc.shadow(n)
+        if !root.is_none() { return doc.node(root).first }
+        if !f.first[n.at()].is_none() { return f.first[n.at()] }
+    }
+    doc.node(n).first
+}
+
+pub fn Flat.next(f: Flat, doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    if !f.slot.is_empty() && !f.slot[n.at()].is_none() { return f.next[n.at()] }
+    doc.node(n).next
+}
+
+/// The parent in the flat tree. A child of a shadow root answers the host.
+pub fn Flat.parent(f: Flat, doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    if !f.slot.is_empty() && !f.slot[n.at()].is_none() { return f.slot[n.at()] }
+    let up = doc.node(n).parent
+    if !up.is_none() && doc.kind(up) == .ShadowRoot { doc.host(up) } else { up }
+}
+
+/// Whether anything is assigned to this slot.
+/// Whether the document has no shadow trees.
+pub fn Flat.is_plain(f: Flat) -> bool { f.slot.is_empty() }
+pub fn Flat.has_assigned(f: Flat, n: nt.base.NodeId) -> bool { !f.slot.is_empty() && !f.first[n.at()].is_none() }
+
+/// Takes part in lines.
+pub const INLINE: u16 = 1
+/// In a line as one unit: inline blocks, images, form controls.
+pub const ATOMIC: u16 = 2
+/// LayoutBlockFlow in Blink.
+pub const BLOCK_FLOW: u16 = 4
+pub const TEXT: u16 = 8
+/// `<br>`
+pub const BREAK: u16 = 16
+/// An in-flow child is block-level, so the children don't form lines.
+pub const HAS_BLOCKS: u16 = 32
+/// Floating or out of flow.
+pub const LOOSE: u16 = 64
+pub const POSITIONED: u16 = 128
+pub const SCROLLS: u16 = 256
+/// A block inside an inline element.
+pub const BLOCK_IN_INLINE: u16 = 512
+/// Text of nothing but white space.
+pub const SPACES: u16 = 1024
+/// That white space may collapse.
+pub const COLLAPSES: u16 = 2048
+
+/// Which box of its node this is.
+@derive(Copy, Eq, Show)
+pub enum Part { Main, Marker, Before, After }
+
+/// A box. Row 0 means none.
+@derive(Copy, Eq, Show)
+pub struct Box {
+    /// The element that a generated box is for.
+    pub node: nt.base.NodeId
+    pub style: nt.base.StyleId
+    pub parent: u32
+    pub first: u32
+    pub last: u32
+    pub prev: u32
+    pub next: u32
+    /// The block flow box that holds this one.
+    pub block: u32
+    /// Bytes in [[Flow.text]].
+    pub start: u32
+    pub len: u32
+    pub flags: u16
+    pub part: Part
+}
+
+@inline pub fn Box.has(b: Box, flag: u16) -> bool { b.flags & flag != 0 }
+
+pub struct Flow {
+    pub flat: Flat
+    pub boxes: Vec<Box>
+    /// The main box of each node, by node id.
+    priv main: Vec<u32>
+    priv texts: str
+}
+
+@inline pub fn Flow.get(f: Flow, id: u32) -> Box { f.boxes[id.to_u64()] }
+pub fn Flow.of(f: Flow, n: nt.base.NodeId) -> u32 { if n.at() < f.main.len() { f.main[n.at()] } else { 0 } }
+/// The text of a text box as it is shown, with white space collapsed.
+pub fn Flow.text(f: Flow, id: u32) -> view str {
+    let b = f.get(id)
+    f.texts[b.start.to_u64()..(b.start + b.len).to_u64()]
+}
+
+/// The generated box of an element, or 0.
+pub fn Flow.pseudo(f: Flow, n: nt.base.NodeId, part: Part) -> u32 {
+    let id = f.of(n)
+    if id == 0 { return 0 }
+    // A marker or `::before` comes first, `::after` comes last.
+    let at = if part == .After { f.get(id).last } else { f.get(id).first }
+    if part == .Before && at != 0 && f.get(at).part == .Marker && f.get(at).node == n { at = f.get(at).next }
+    if at != 0 && f.get(at).part == part && f.get(at).node == n { at } else { 0 }
+}
+
+/// White space collapsing across one run of lines, as InlineItemsBuilder does it.
+@derive(Copy)
+priv struct Run {
+    /// The text so far ends in a space that swallows further ones, or nothing came yet.
+    at_space: bool
+    /// The text box whose last byte is that space, or 0.
+    tail: u32
+    /// The last in-flow box among the children visited so far.
+    previous: u32
+    /// A `<wbr>` came last. A line break in the source right after it is no space.
+    after_wbr: bool
+}
+priv const FRESH: Run = Run { at_space: true, tail: 0, previous: 0, after_wbr: false }
+
+pub fn Flow.new(p: nt.page.Page) -> Flow {
+    let none = Box {
+        node: nt.base.NodeId.none(), style: nt.style.INITIAL, parent: 0, first: 0, last: 0, prev: 0, next: 0
+        block: 0, start: 0, len: 0, flags: 0, part: .Main
+    }
+    let f = Flow { flat: Flat.new(p.doc), boxes: [none], main: Vec.filled(p.doc.bound(), 0u32), texts: "" }
+    let top = f.add(Box { node: nt.dom.ROOT, flags: BLOCK_FLOW, ..none })
+    f.boxes[top.to_u64()].block = top
+    let run = FRESH
+    f.children(p, nt.dom.ROOT, top, mut run, 0)
+    f
+}
+
+fn Flow.add(mut f: Flow, row: Box) -> u32 {
+    let id = f.boxes.len().to_u32()
+    let b = row
+    if row.parent != 0 {
+        let up = f.get(row.parent)
+        b.prev = up.last
+        b.block = if up.has(BLOCK_FLOW) { row.parent } else { up.block }
+        if up.last == 0 { f.boxes[row.parent.to_u64()].first = id } else { f.boxes[up.last.to_u64()].next = id }
+        f.boxes[row.parent.to_u64()].last = id
+        if !row.has(INLINE | LOOSE) { f.boxes[row.parent.to_u64()].flags = up.flags | HAS_BLOCKS }
+    }
+    f.boxes.push(b)
+    if row.part == .Main && !row.node.is_none() { f.main[row.node.at()] = id }
+    id
+}
+
+/// Drops the space at the end of a line.
+fn Flow.trim(mut f: Flow, mut run: Run) {
+    if run.tail != 0 { f.boxes[run.tail.to_u64()].len -= 1 }
+    run.tail = 0
+    run.at_space = true
+}
+
+fn Flow.children(mut f: Flow, p: nt.page.Page, n: nt.base.NodeId, parent: u32, mut run: Run, depth: u32) {
+    let doc = p.doc
+    let only = nt.base.NodeId.none()
+    let node = doc.node(n)
+    let closed = node.kind == .Element && node.ns == .Html && node.name == nt.base.names.DETAILS && doc.attr(n, nt.base.names.OPEN).is_none()
+    if closed { only = first_summary(doc, n) }
+    let at = f.flat.first(doc, n)
+    while !at.is_none() {
+        if !closed || at == only { f.child(p, at, parent, mut run, depth) }
+        at = f.flat.next(doc, at)
+    }
+}
+
+/// The summary that a `details` element shows.
+pub fn first_summary(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = doc.node(n).first
+    while !at.is_none() {
+        let c = doc.node(at)
+        if c.kind == .Element && c.ns == .Html && c.name == nt.base.names.SUMMARY { return at }
+        at = c.next
+    }
+    at
+}
+
+/// Elements that show something of their own in place of their children.
+priv fn is_replaced(name: nt.base.Atom) -> bool {
+    name == nt.base.names.IMG || name == nt.base.names.CANVAS || name == nt.base.names.VIDEO || name == nt.base.names.AUDIO
+        || name == nt.base.names.IFRAME || name == nt.base.names.EMBED || name == nt.base.names.OBJECT || name == nt.base.names.INPUT
+        || name == nt.base.names.SELECT || name == nt.base.names.TEXTAREA || name == nt.base.names.METER || name == nt.base.names.PROGRESS
+}
+
+/// SVG elements that never show their children in place.
+priv fn is_svg_resource(name: view str) -> bool {
+    match name {
+        "title" | "desc" | "metadata" | "defs" | "symbol" | "style" | "script" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter" => true
+        _ => false
+    }
+}
+
+priv fn Flow.child(mut f: Flow, p: nt.page.Page, at: nt.base.NodeId, parent: u32, mut run: Run, depth: u32) {
+    let node = p.doc.node(at)
+    if node.kind == .Text {
+        f.add_text(p, at, .Main, p.doc.text(at), parent, mut run)
+        return
+    }
+    if node.kind != .Element || depth >= MAX_DEPTH { return }
+    let style = p.styles.of(at)
+    let s = p.styles.box_of(style)
+    // Its content is only for pages without scripts.
+    if s.display == .None || p.is_html(at, nt.base.names.NOSCRIPT) { return }
+    if s.display == .Contents {
+        f.generated(p, at, .Before, parent, mut run)
+        f.children(p, at, parent, mut run, depth + 1)
+        f.generated(p, at, .After, parent, mut run)
+        return
+    }
+    let html = node.ns == .Html
+    if html && node.name == nt.base.names.WBR {
+        run.after_wbr = true
+        run.previous = f.add(Box { node: at, style, parent, start: f.texts.len().to_u32(), flags: INLINE | TEXT, ..f.get(0) })
+        return
+    }
+    if html && node.name == nt.base.names.BR {
+        f.trim(mut run)
+        run.previous = f.add(Box { node: at, style, parent, flags: INLINE | BREAK, ..f.get(0) })
+        return
+    }
+    let is_svg = node.ns == .Svg && node.name != nt.base.names.SVG
+    let row = Box { node: at, style, parent, ..f.get(0) }
+    row.flags = box_flags(p.styles, style, f.get(parent))
+    let is_leaf = html && is_replaced(node.name)
+    if is_leaf || node.ns == .Svg && !is_svg { row.flags = row.flags & ~BLOCK_FLOW | (if row.has(INLINE) { ATOMIC } else { 0 }) }
+    if html && (node.name == nt.base.names.FIELDSET || node.name == nt.base.names.BUTTON) { row.flags = row.flags & ~BLOCK_FLOW }
+    if is_svg {
+        let name = p.names.text(node.name)
+        if is_svg_resource(name) { return }
+        let in_text = f.get(parent).has(BLOCK_FLOW | INLINE)
+        row.flags = if name == "text" || name == "foreignObject" { BLOCK_FLOW } else if in_text { INLINE } else { 0 }
+    }
+    if !row.has(INLINE | LOOSE) { f.trim(mut run) }
+    let id = f.add(row)
+    if is_leaf {
+        // A list box shows its options, each on a line of its own.
+        if node.name == nt.base.names.SELECT && !is_drop_down(p, at) { f.children_alone(p, at, id, depth) }
+    } else if row.has(INLINE) && !row.has(ATOMIC) {
+        let previous = run.previous
+        run.previous = 0
+        f.inside(p, at, id, mut run, depth)
+        run.previous = previous
+    } else {
+        f.children_alone(p, at, id, depth)
+    }
+    if row.has(LOOSE) { return }
+    run.previous = id
+    if row.has(ATOMIC) { run.at_space = false } else if !row.has(INLINE) { run.at_space = true }
+    if !row.has(INLINE) || row.has(ATOMIC) { run.tail = 0 }
+}
+
+fn Flow.inside(mut f: Flow, p: nt.page.Page, n: nt.base.NodeId, id: u32, mut run: Run, depth: u32) {
+    f.generated(p, n, .Marker, id, mut run)
+    f.generated(p, n, .Before, id, mut run)
+    f.children(p, n, id, mut run, depth + 1)
+    f.generated(p, n, .After, id, mut run)
+}
+
+/// The children of a box whose lines are its own.
+priv fn Flow.children_alone(mut f: Flow, p: nt.page.Page, n: nt.base.NodeId, id: u32, depth: u32) {
+    let run = FRESH
+    f.inside(p, n, id, mut run, depth)
+    f.trim(mut run)
+}
+
+priv fn box_flags(styles: nt.style.Styles, style: nt.base.StyleId, parent: Box) -> u16 {
+    let s = styles.box_of(style)
+    let flags: u16 = match s.display {
+        .Inline => INLINE
+        .InlineBlock => INLINE | ATOMIC | BLOCK_FLOW
+        .InlineFlex | .InlineGrid | .InlineTable => INLINE | ATOMIC
+        .Block | .FlowRoot | .ListItem | .TableCell | .TableCaption => BLOCK_FLOW
+        _ => 0
+    }
+    if s.position != .Static { flags = flags | POSITIONED }
+    let is_item = parent.part == .Main && is_item_box(styles, parent)
+    let is_loose = s.position is .Absolute | .Fixed || s.float != .None && !is_item
+    // Floats, positioned boxes and items are block-level whatever `display` says.
+    if is_loose || is_item {
+        if s.display == .Inline { flags = flags | BLOCK_FLOW }
+        flags = flags & ~(INLINE | ATOMIC)
+    }
+    if is_loose { flags = flags | LOOSE }
+    if parent.has(INLINE) && !parent.has(ATOMIC) && flags & (INLINE | LOOSE) == 0 { flags = flags | BLOCK_IN_INLINE }
+    if flags & INLINE == 0 || flags & ATOMIC != 0 {
+        if s.overflow_x is .Hidden | .Scroll | .Auto || s.overflow_y is .Hidden | .Scroll | .Auto { flags = flags | SCROLLS }
+    }
+    flags
+}
+
+/// Whether the children of this box are flex or grid items.
+priv fn is_item_box(styles: nt.style.Styles, b: Box) -> bool { b.parent != 0 && styles.box_of(b.style).display is .Flex | .InlineFlex | .Grid | .InlineGrid }
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+pub fn is_blank(s: view str) -> bool {
+    for i in 0..s.len() { if !is_space(s.byte(i)) { return false } }
+    true
+}
+
+/// Text::TextLayoutObjectIsNeeded in Blink, for text that is all white space.
+priv fn Flow.keeps_space(f: Flow, p: nt.page.Page, style: nt.base.StyleId, parent: u32, run: Run) -> bool {
+    let up = f.get(parent)
+    let styles = p.styles
+    let previous = f.get(run.previous)
+    if up.part == .Main && up.parent != 0 {
+        match styles.box_of(up.style).display {
+            .Flex | .InlineFlex | .Grid | .InlineGrid => { if !previous.has(TEXT) { return false } }
+            .Table | .InlineTable | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableColumn | .TableColumnGroup => return false
+            _ => {}
+        }
+    }
+    if !(styles.text_of(style).white_space is .Normal | .NoWrap) { return true }
+    if run.previous == 0 { return up.has(INLINE) && !up.has(ATOMIC) }
+    if previous.has(TEXT) {
+        let t = if previous.part == .Main { p.doc.text(previous.node) } else { f.text(run.previous) }
+        return t.is_empty() || !is_space(t.byte(t.len() - 1))
+    }
+    previous.has(INLINE) && !previous.has(BREAK)
+}
+
+/// Adds the box of a text node, or the text inside a generated box.
+fn Flow.add_text(mut f: Flow, p: nt.page.Page, n: nt.base.NodeId, part: Part, raw: view str, parent: u32, mut run: Run) {
+    if raw.is_empty() { return }
+    let up = f.get(parent)
+    // Loose text in an SVG container is not shown.
+    let owner = p.doc.node(up.node)
+    if owner.ns == .Svg && !up.has(BLOCK_FLOW | INLINE) { return }
+    // Text takes the style of its own parent, which has no box under `display: contents`.
+    let style = up.style
+    if part == .Main {
+        let from = f.flat.parent(p.doc, n)
+        if p.doc.kind(from) == .Element { style = p.styles.of(from) }
+    }
+    let blank = is_blank(raw)
+    if part == .Main && blank && !f.keeps_space(p, style, parent, run) { return }
+    let white_space = p.styles.text_of(style).white_space
+    let transform = p.styles.text_of(style).transform
+    let collapses = white_space is .Normal | .NoWrap | .PreLine | .PreLineNoWrap
+    let flags = INLINE | TEXT
+    if blank { flags = flags | SPACES | (if collapses { COLLAPSES } else { 0 }) }
+    let id = f.add(Box { node: n, style, parent, part, start: f.texts.len().to_u32(), flags, ..f.get(0) })
+    run.previous = id
+    if transform == .None { f.collapse(id, raw, white_space, mut run) } else { f.collapse(id, transformed(raw, transform), white_space, mut run) }
+    f.boxes[id.to_u64()].len = f.texts.len().to_u32() - f.get(id).start
+}
+
+priv fn transformed(raw: view str, how: nt.style.TextTransform) -> str {
+    match how {
+        .None => raw.to_owned()
+        .Uppercase => std.text.upper(raw)
+        .Lowercase => std.text.lower(raw)
+        .Capitalize => {
+            let out = ""
+            let in_word = false
+            for c in raw.chars() {
+                let is_letter = c >= 128 && c != 0xa0 || c < 128 && (std.text.is_ascii_alpha(c.to_u8()) || std.text.is_ascii_digit(c.to_u8()) || c == '\'')
+                out.push_scalar(if is_letter && !in_word { std.text.upper_char(c) } else { c })
+                in_word = is_letter
+            }
+            out
+        }
+    }
+}
+
+/// Chinese, Japanese and full-width characters, between which a line break in the source is not a space.
+priv fn is_wide(c: u32) -> bool {
+    c >= 0x2e80 && c <= 0x303e || c >= 0x3041 && c <= 0x312f || c >= 0x31c0 && c <= 0x4dbf || c >= 0x4e00 && c <= 0x9fff
+        || c >= 0xf900 && c <= 0xfaff || c >= 0xff01 && c <= 0xff60 || c >= 0x20000 && c <= 0x3fffd
+}
+
+priv fn Flow.collapse(mut f: Flow, id: u32, raw: view str, how: nt.style.WhiteSpace, mut run: Run) {
+    if how is .Pre | .PreWrap | .BreakSpaces | .BreakSpacesNoWrap {
+        f.texts.push(raw)
+        run.at_space = false
+        run.tail = 0
+        return
+    }
+    let keeps_lines = how is .PreLine | .PreLineNoWrap
+    let after_wbr = run.after_wbr
+    run.after_wbr = false
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if !is_space(c) || c == 12 {
+            i += 1
+            while i < raw.len() && (!is_space(raw.byte(i)) || raw.byte(i) == 12) { i += 1 }
+            f.texts.push(raw[from..i])
+            run.at_space = false
+            run.tail = 0
+            from = i
+            continue
+        }
+        let lines: u64 = 0
+        let start = i
+        while i < raw.len() && is_space(raw.byte(i)) && raw.byte(i) != 12 {
+            if raw.byte(i) == '\n' { lines += 1 }
+            i += 1
+        }
+        from = i
+        if keeps_lines && lines > 0 {
+            // Spaces around a kept line break go.
+            if run.tail != 0 { f.boxes[run.tail.to_u64()].len -= 1 }
+            for _ in 0..lines { f.texts.push("\n") }
+            run.at_space = true
+            run.tail = 0
+            continue
+        }
+        if run.at_space { continue }
+        if lines > 0 && start == 0 && after_wbr { continue }
+        if lines > 0 && start > 0 && i < raw.len() {
+            // ShouldRemoveNewline
+            let a = last_char(raw[0..start])
+            let b = first_char(raw[i..raw.len()])
+            if is_wide(a) && is_wide(b) || a == 0x200b || b == 0x200b { continue }
+        }
+        f.texts.push(" ")
+        run.at_space = true
+        run.tail = id
+    }
+}
+
+pub fn first_char(s: view str) -> u32 {
+    for c in s.chars() { return c }
+    0
+}
+pub fn last_char(s: view str) -> u32 {
+    if s.is_empty() { 0 } else { first_char(s[s.floor_char_boundary(s.len() - 1)..s.len()]) }
+}
+
+/// `::before`, `::after` or the marker with its text.
+priv fn Flow.generated(mut f: Flow, p: nt.page.Page, n: nt.base.NodeId, part: Part, parent: u32, mut run: Run) {
+    let which: nt.style.Pseudo = match part { .Marker => .Marker, .Before => .Before, .After => .After, .Main => return }
+    let found: Option<(nt.base.StyleId, str)> = .None
+    for s in p.styles.pseudos_of(n) {
+        if s.kind == which { found = .Some((s.style, s.content.clone())) }
+    }
+    let .Some((style, content)) = move found else { return }
+    if part == .Marker {
+        // Only list items have one. It takes no part in the item's lines.
+        if p.styles.box_of(f.get(parent).style).display != .ListItem { return }
+        f.add(Box { node: n, style, parent, part, flags: LOOSE, ..f.get(0) })
+        return
+    }
+    if p.styles.box_of(style).display == .None { return }
+    let row = Box { node: n, style, parent, part, flags: box_flags(p.styles, style, f.get(parent)), ..f.get(0) }
+    if !row.has(INLINE | LOOSE) { f.trim(mut run) }
+    let id = f.add(row)
+    if row.has(INLINE) && !row.has(ATOMIC) {
+        f.add_text(p, n, part, content, id, mut run)
+    } else {
+        let own = FRESH
+        f.add_text(p, n, part, content, id, mut own)
+        f.trim(mut own)
+    }
+    if row.has(LOOSE) { return }
+    run.previous = id
+    if row.has(ATOMIC) { run.at_space = false } else if !row.has(INLINE) { run.at_space = true }
+    if !row.has(INLINE) || row.has(ATOMIC) { run.tail = 0 }
+}
+
+/// HTMLSelectElement::UsesMenuList: one line that opens a list, rather than a list box.
+pub fn is_drop_down(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if p.doc.attr(n, nt.base.names.MULTIPLE).is_some() { return false }
+    let .Some(v) = p.doc.attr(n, nt.base.names.SIZE) else { return true }
+    leading_int(v) <= 1
+}
+
+/// The number that a text starts with, as HTML reads integers. 0 when there is none.
+pub fn leading_int(text: view str) -> i64 { parse_int(text) ?? 0 }
+
+pub fn parse_int(text: view str) -> Option<i64> {
+    let i: u64 = 0
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    let negative = i < text.len() && text.byte(i) == '-'
+    if i < text.len() && (text.byte(i) == '-' || text.byte(i) == '+') { i += 1 }
+    let from = i
+    let v: i64 = 0
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) {
+        if v > 0xffff_ffff { return .None }
+        v = v * 10 + (text.byte(i) - '0').to_i64()
+        i += 1
+    }
+    if i == from { return .None }
+    let v = if negative { -v } else { v }
+    if v > 0x7fff_ffff || v < -0x8000_0000 { .None } else { .Some(v) }
+}
+
+/// `innerText`: the text of a box with line breaks where blocks and rows end.
+pub fn Flow.inner_text(f: Flow, p: nt.page.Page, n: nt.base.NodeId) -> str {
+    let id = f.of(n)
+    let out = ""
+    if id == 0 {
+        push_content(p.doc, n, mut out)
+        return out
+    }
+    let breaks: u32 = 0
+    f.push_inner(p, id, true, mut out, mut breaks, 0)
+    out
+}
+
+/// `textContent`.
+pub fn push_content(doc: nt.dom.Doc, n: nt.base.NodeId, mut out: str) {
+    if doc.kind(n) == .Text { out.push(doc.text(n)) }
+    let at = doc.next_in(n, n)
+    while !at.is_none() {
+        if doc.kind(at) == .Text { out.push(doc.text(at)) }
+        at = doc.next_in(at, n)
+    }
+}
+
+/// `breaks` counts the line breaks that are due once more text follows.
+priv fn Flow.push_inner(f: Flow, p: nt.page.Page, id: u32, is_top: bool, mut out: str, mut breaks: u32, depth: u32) {
+    let b = f.get(id)
+    if b.has(TEXT) {
+        if p.styles.text_of(b.style).visibility != .Visible || b.part != .Main { return }
+        let t = f.text(id)
+        if t.is_empty() { return }
+        if !out.is_empty() { for _ in 0..breaks { out.push("\n") } }
+        breaks = 0
+        out.push(t)
+        return
+    }
+    if b.part != .Main { return }
+    if p.is_html(b.node, nt.base.names.SELECT) {
+        for o in p.doc.options_of(b.node) {
+            if !out.is_empty() { out.push("\n") }
+            out.push(p.doc.option_text(o))
+        }
+        breaks = 1
+        return
+    }
+    if b.has(BREAK) {
+        if !out.is_empty() { for _ in 0..breaks { out.push("\n") } }
+        breaks = 0
+        out.push("\n")
+        return
+    }
+    let display = p.styles.box_of(b.style).display
+    let around: u32 = if is_top || b.has(INLINE) { 0 } else {
+        match display {
+            .TableCell | .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => 0
+            _ => if p.doc.node(b.node).name == nt.base.names.P { 2 } else { 1 }
+        }
+    }
+    breaks = std.num.max(breaks, around)
+    let at = b.first
+    while at != 0 {
+        f.push_inner(p, at, false, mut out, mut breaks, depth + 1)
+        at = f.get(at).next
+    }
+    breaks = std.num.max(breaks, around)
+    if is_top { return }
+    if display == .TableCell && b.next != 0 { out.push("\t") }
+    if display == .TableRow && b.next != 0 { breaks = std.num.max(breaks, 1) }
+}

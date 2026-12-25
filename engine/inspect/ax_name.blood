@@ -1,0 +1,585 @@
+/// Names, descriptions and values. Follows TextAlternative and its helpers in Blink's
+/// ax_node_object.cc and ax_object.cc, which follow the W3C's name computation with changes.
+namespace nt.inspect.ax
+
+/// Where a name comes from. It decides what is left for the description.
+@derive(Copy, Eq, Show)
+pub enum From { None, Contents, Attribute, EmptyAttribute, Caption, Placeholder, Related, Title, Value }
+
+pub struct Name { pub text: str, pub from: From }
+
+/// One name reads at most this many elements of a subtree, as in Blink.
+priv const MAX_VISITED: u64 = 100
+/// Names stop growing here, so that a page can't make every element repeat a huge text.
+priv const MAX_TEXT: u64 = 1 << 16
+
+/// What one computation knows on its way down.
+priv struct Search {
+    /// The element that `aria-labelledby` or `aria-describedby` led to, or 0. Its hidden content counts.
+    root: u32
+    seen: Vec<u32>
+    from: From
+}
+priv fn Search.saw(s: Search, id: u32) -> bool {
+    for x in s.seen { if x == id { return true } }
+    false
+}
+priv fn Search.see(mut s: Search, id: u32) -> bool {
+    if s.saw(id) { return false }
+    s.seen.push(id)
+    true
+}
+
+pub fn Ax.name(x: Ax, id: u32) -> Name {
+    let s = Search { root: 0, seen: [], from: .None }
+    let text = x.text(id, false, mut s) ?? ""
+    let r = x.t.get(id)
+    if text.is_empty() { return Name { text: "", from: s.from } }
+    if is_text_row(r) { return Name { text, from: s.from } }
+    // AXObject::SimplifyName: one space stays where there was any at the ends.
+    let out = if is_space(text.byte(0)) { " " } else { "" }
+    out.push(simplify(text))
+    if is_space(text.byte(text.len() - 1)) { out.push(" ") }
+    Name { text: out, from: s.from }
+}
+
+priv fn is_text_row(r: Row) -> bool { r.is(nt.inspect.role.TEXT_LIKE) }
+
+/// Trims, and turns every run of white space into one space.
+pub fn simplify(s: view str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+
+/// AXNodeObject::TextAlternative. None is Blink's null string, for which other sources get their turn.
+fn Ax.text(x: Ax, id: u32, inner: bool, mut s: Search) -> Option<str> {
+    let r = x.t.get(id)
+    let c = x.c
+    s.from = .None
+    if r.kind != .Node { return x.made_text(id, inner, mut s) }
+    if c.page.doc.kind(r.node) == .Text {
+        s.from = .Contents
+        s.see(id)
+        if r.box == 0 { return .Some(c.page.doc.text(r.node).to_owned()) }
+        let shown = x.t.flow.text(r.box)
+        if !shown.is_empty() { return .Some(shown.to_owned()) }
+        if x.t.flow.get(r.box).has(COLLAPSES) { return .Some(if r.has(IGNORED) { "" } else { " " }) }
+        return .Some(c.page.doc.text(r.node).to_owned())
+    }
+    if c.is_html(r.node, nt.base.names.BR) {
+        s.from = .Contents
+        s.see(id)
+        return .Some("\n")
+    }
+    if inner && !s.saw(id) {
+        if x.value_in_name(id, mut s) is .Some(v) {
+            s.from = .Value
+            return .Some(v)
+        }
+    }
+    let fresh = s.see(id)
+    if !c.is_html(r.node, nt.base.names.SLOT) {
+        if x.is_hidden_for_name(id, s.root) { return .Some("") }
+        if c.is_element(r.node) {
+            if s.root == 0 && fresh {
+                s.from = .Related
+                for a in [nt.base.names.ARIA_LABELLEDBY, nt.base.names.ARIA_LABELEDBY] {
+                    if !c.has(r.node, a) { continue }
+                    if x.text_of_all(x.t.by_ids(c, r.node, a), true, mut s) is .Some(v) {
+                        if !is_blank(v) {
+                            s.from = .Related
+                            return .Some(v)
+                        }
+                    }
+                    break
+                }
+            }
+            let label: view str = c.text_attr(r.node, nt.base.names.ARIA_LABEL)
+            if !is_blank(label) {
+                s.from = .Attribute
+                return .Some(label.to_owned())
+            }
+        }
+    }
+    let native = x.native_text(id, mut s)
+    let text = native ?? ""
+    if !text.is_empty() { return .Some(text) }
+    let is_empty = s.from == .EmptyAttribute
+    if x.reads_content(id, inner, s.root) {
+        let found = x.text_below(id, false, mut s) ?? ""
+        s.from = .Contents
+        if !found.is_empty() { return .Some(found) }
+    }
+    if (s.root != 0 || !x.is_name_prohibited(id)) && !(is_empty && (c.is_html(r.node, nt.base.names.IMG) || c.is_html(r.node, nt.base.names.AREA))) {
+        if x.tooltip(id) is .Some(v) {
+            s.from = .Title
+            return .Some(v)
+        }
+    }
+    s.from = if is_empty { .EmptyAttribute } else { .None }
+    .None
+}
+
+/// Roles that ARIA gives no name. AXObject::IsNameProhibited.
+priv fn Ax.is_name_prohibited(x: Ax, id: u32) -> bool {
+    let r = x.t.get(id)
+    r.is(nt.inspect.role.NO_NAME) && !r.has(FOCUSABLE | IGNORED) && !x.c.is_custom(r.node)
+}
+
+/// The text of a row without a node of its own.
+priv fn Ax.made_text(x: Ax, id: u32, inner: bool, mut s: Search) -> Option<str> {
+    let r = x.t.get(id)
+    let _ = inner
+    match r.kind {
+        .Marker | .GeneratedText | .EditorText | .EditorBreak | .ButtonText | .SummaryText => {
+            s.from = .Contents
+            s.see(id)
+            .Some(x.t.own_text(id).to_owned())
+        }
+        .Before | .After | .Summary => {
+            s.see(id)
+            if r.kind != .Summary && !x.t.own_text(id).is_empty() {
+                s.from = .Contents
+                return .Some(x.t.own_text(id).to_owned())
+            }
+            if r.kind == .Summary || inner {
+                let found = x.text_below(id, false, mut s)
+                s.from = .Contents
+                return found
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// AXNodeObject::ShouldIncludeContentInTextAlternative with AXObject::SupportsNameFromContents.
+priv fn Ax.reads_content(x: Ax, id: u32, inner: bool, root: u32) -> bool {
+    let r = x.t.get(id)
+    let c = x.c
+    if c.is_html(r.node, nt.base.names.SELECT) || x.is_text_field(id) && root != id { return false }
+    if root != 0 { return true }
+    match r.role {
+        nt.inspect.role.ROW => {
+            let at = x.t.shown_parent(id)
+            while at != 0 {
+                let up = x.t.get(at).role
+                if up is nt.inspect.role.GRID | nt.inspect.role.TREE_GRID { return true }
+                if !(up is nt.inspect.role.GENERIC_CONTAINER | nt.inspect.role.NONE | nt.inspect.role.GROUP | nt.inspect.role.ROW_GROUP) { return false }
+                at = x.t.shown_parent(at)
+            }
+            return false
+        }
+        nt.inspect.role.MENU_LIST_OPTION => return !has_one_text(c, r.node)
+        nt.inspect.role.RUBY_ANNOTATION => return !inner
+        nt.inspect.role.DESCRIPTION_LIST | nt.inspect.role.LIST => return inner
+        nt.inspect.role.GROUP => if !c.is_html(r.node, nt.base.names.ADDRESS) && c.page.doc.node(r.node).ns != .Svg { return false }
+        _ => ()
+    }
+    if r.is(nt.inspect.role.FROM_CONTENTS) { return true }
+    if !r.is(nt.inspect.role.CONTENTS_INSIDE) { return false }
+    if r.role is nt.inspect.role.GROUP | nt.inspect.role.GENERIC_CONTAINER {
+        if c.is_html(r.node, nt.base.names.BODY) || c.is_html(r.node, nt.base.names.HTML) || r.node == nt.dom.ROOT { return false }
+    }
+    if inner { return true }
+    // Content becomes the name of what has the focus, so that something is read out.
+    !r.has(EDITABLE) && !c.has(r.node, nt.base.names.ARIA_ACTIVEDESCENDANT) && r.node == c.page.states.focus
+}
+
+priv fn has_one_text(c: Source, option: nt.base.NodeId) -> bool {
+    let first = c.page.doc.node(option).first
+    !first.is_none() && c.page.doc.kind(first) == .Text && c.page.doc.node(first).next.is_none()
+}
+
+/// AXObject::IsTextField: a native control, an editable element or a role that says so.
+pub fn Ax.is_text_field(x: Ax, id: u32) -> bool {
+    let r = x.t.get(id)
+    r.kind == .Node && (x.c.is_text_control(r.node) || x.c.has_editing(r.node) || nt.inspect.role.FLAGS[r.aria.to_u64()] & nt.inspect.role.FIELD != 0)
+}
+
+/// AXObject::IsHiddenForTextAlternativeCalculation.
+priv fn Ax.is_hidden_for_name(x: Ax, id: u32, root: u32) -> bool {
+    let r = x.t.get(id)
+    if r.kind == .Marker { return true }
+    if r.kind != .Node || x.c.page.doc.kind(r.node) != .Element { return false }
+    if x.c.is_html(r.node, nt.base.names.NOSCRIPT) { return true }
+    if x.c.is_svg(r.node, "title") || x.c.is_svg(r.node, "desc") { return false }
+    if r.has(IN_POPUP) && !r.has(ARIA_HIDDEN) { return false }
+    if root != 0 && x.t.get(root).has(ARIA_HIDDEN | INERT | HIDDEN) { return false }
+    x.c.is_true(r.node, nt.base.names.ARIA_HIDDEN) && r.has(ARIA_HIDDEN) || r.has(HIDDEN)
+}
+
+/// AXObject::TextFromElements. None when no id leads anywhere.
+priv fn Ax.text_of_all(x: Ax, all: [nt.base.NodeId], by_aria: bool, mut s: Search) -> Option<str> {
+    let out = ""
+    let found = false
+    let outer = s.root
+    for n in all {
+        let id = x.t.of(n)
+        if id == 0 { continue }
+        found = true
+        s.root = if by_aria { id } else { 0 }
+        let one = x.text_again(id, mut s)
+        s.see(id)
+        if !one.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(one)
+        }
+        if out.len() > MAX_TEXT { break }
+    }
+    s.root = outer
+    if found { .Some(out) } else { .None }
+}
+
+/// AXObject::RecursiveTextAlternative.
+priv fn Ax.text_again(x: Ax, id: u32, mut s: Search) -> str {
+    if s.saw(id) && s.root == 0 {
+        s.from = .None
+        return ""
+    }
+    let text = x.text(id, true, mut s) ?? ""
+    // MaybeAppendFileDescriptionToName
+    if x.t.get(id).kind == .Node && x.c.input(x.t.get(id).node) == .File && !text.is_empty() { "$text: $NO_FILE" } else { text }
+}
+/// What a file input shows before anyone chooses a file.
+priv const NO_FILE: str = "No file chosen"
+
+/// AXNodeObject::TextFromDescendants.
+priv fn Ax.text_below(x: Ax, id: u32, inner: bool, mut s: Search) -> Option<str> {
+    let r = x.t.get(id)
+    if r.kind == .Node && x.c.is_element(r.node) && !can_have_children(x.c, r.node) {
+        return if inner { .None } else { .Some(x.t.flow.inner_text(x.c.page, r.node)) }
+    }
+    let out = ""
+    let previous: u32 = 0
+    let last_from: From = .None
+    let at = r.first
+    while at != 0 && s.seen.len() <= MAX_VISITED && out.len() <= MAX_TEXT {
+        let child = at
+        at = x.t.get(at).next
+        if x.is_hidden_for_name(child, s.root) { continue }
+        let c = x.t.get(child)
+        // Pictures without a description are not even in Blink's own tree.
+        if c.kind == .Node && c.has(IGNORED) && !c.has(ARIA_HIDDEN | HIDDEN) && x.c.is_html(c.node, nt.base.names.IMG) { continue }
+        let left_out = x.is_left_out(child)
+        if left_out && c.first == 0 { continue }
+        if s.root == 0 && c.kind == .Node && x.c.is_svg(c.node, "desc") { continue }
+        let text = if left_out || c.role == nt.inspect.role.NONE {
+            s.from = .None
+            x.text_below(child, true, mut s) ?? ""
+        } else { x.text_again(child, mut s) }
+        let from = if left_out || c.role == nt.inspect.role.NONE { From.None } else { s.from }
+        if !text.is_empty() && previous != 0 && !out.is_empty() && !is_space(out.byte(out.len() - 1)) && !is_space(text.byte(0)) {
+            if x.are_apart(previous, child, last_from, from) { out.push(" ") }
+        }
+        out.push(text)
+        previous = child
+        if !text.is_empty() { last_from = from }
+    }
+    .Some(out)
+}
+
+/// Inert content is no part of a name, except directly in a label. Blink keeps it out of its own tree:
+/// AXObject::ComputeIsIgnoredButIncludedInTree.
+priv fn Ax.is_left_out(x: Ax, id: u32) -> bool {
+    let r = x.t.get(id)
+    if !r.has(INERT) || r.has(ARIA_HIDDEN | HIDDEN) || r.kind != .Node { return false }
+    if !x.t.owner(r.node).is_none() || x.c.is_html(r.node, nt.base.names.LABEL) { return false }
+    !x.c.is_html(x.c.page.doc.node(r.node).parent, nt.base.names.LABEL) || x.c.is_html(r.node, nt.base.names.SPAN)
+}
+
+/// ShouldInsertSpaceBetweenObjectsIfNeeded.
+priv fn Ax.are_apart(x: Ax, previous: u32, next: u32, a: From, b: From) -> bool {
+    let p = x.t.get(previous)
+    let n = x.t.get(next)
+    let pb = x.t.flow.get(p.box)
+    let nb = x.t.flow.get(n.box)
+    if p.box == 0 || n.box == 0 || !pb.has(INLINE) || !nb.has(INLINE) || pb.block != nb.block { return true }
+    if pb.has(ATOMIC) || nb.has(ATOMIC) { return true }
+    if !(a is .None | .EmptyAttribute | .Contents) || !(b is .None | .EmptyAttribute | .Contents) { return true }
+    p.is(nt.inspect.role.CONTROL) || n.is(nt.inspect.role.CONTROL) || pb.has(BLOCK_IN_INLINE)
+}
+
+/// AXNodeObject::GetValueContributionToName: inside a name, a control counts with its value.
+priv fn Ax.value_in_name(x: Ax, id: u32, mut s: Search) -> Option<str> {
+    let r = x.t.get(id)
+    if x.is_text_field(id) { return x.control_value(id) }
+    if is_range(r) {
+        if x.c.attr(r.node, nt.base.names.ARIA_VALUETEXT) is .Some(v) { return .Some(v.to_owned()) }
+        if x.range_value(id) is .Some(v) { return .Some(short_number(v)) }
+    }
+    if !(r.role is nt.inspect.role.COMBO_BOX_GROUPING | nt.inspect.role.COMBO_BOX_MENU_BUTTON | nt.inspect.role.COMBO_BOX_SELECT | nt.inspect.role.LIST_BOX) { return .None }
+    let chosen = x.chosen(id)
+    if chosen.is_empty() { return x.control_value(id) }
+    let out = ""
+    for o in chosen {
+        if !s.see(o) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(x.name(o).text)
+        if out.len() > MAX_TEXT { break }
+    }
+    .Some(out)
+}
+
+/// The chosen options of a list or combo box. AXNodeObject::SelectedOptions.
+priv fn Ax.chosen(x: Ax, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let r = x.t.get(id)
+    if x.c.is_html(r.node, nt.base.names.SELECT) {
+        for o in x.c.page.selected_options(r.node) { if x.t.of(o) != 0 { out.push(x.t.of(o)) } }
+        return out
+    }
+    let list = id
+    if r.role is nt.inspect.role.COMBO_BOX_GROUPING | nt.inspect.role.COMBO_BOX_MENU_BUTTON {
+        let at = r.first
+        while at != 0 && x.t.get(at).role != nt.inspect.role.LIST_BOX { at = x.t.get(at).next }
+        if at != 0 { list = at }
+    }
+    let at = x.t.get(list).first
+    while at != 0 {
+        if x.is_selected(at) == .Some(true) { out.push(at) }
+        at = x.t.get(at).next
+    }
+    out
+}
+
+/// AXNodeObject::NativeTextAlternative: what HTML itself offers as a name.
+priv fn Ax.native_text(x: Ax, id: u32, mut s: Search) -> Option<str> {
+    let r = x.t.get(id)
+    let n = r.node
+    let c = x.c
+    if n == nt.dom.ROOT { return x.title_text(mut s) }
+    let node = c.page.doc.node(n)
+    if node.ns == .Svg {
+        s.from = .Related
+        let title = c.svg_child(n, "title")
+        if !title.is_none() {
+            let text = x.t.flow.inner_text(c.page, title)
+            if !text.is_empty() { return .Some(text) }
+        }
+        let link: view str = c.text_attr(n, nt.base.names.XLINK_TITLE)
+        if c.is_svg(n, "a") && !link.is_empty() {
+            s.from = .Attribute
+            return .Some(link.to_owned())
+        }
+        return .None
+    }
+    let name = c.tag(n)
+    if name.is_none() { return .None }
+    if name == nt.base.names.OPTION && has_one_text(c, n) {
+        s.from = .Contents
+        let text = option_text(c, n)
+        if !text.is_empty() { return .Some(text) }
+    }
+    if name == nt.base.names.OPTGROUP {
+        s.from = .Attribute
+        let text = simplify(c.text_attr(n, nt.base.names.LABEL))
+        if !text.is_empty() { return .Some(text) }
+    }
+    if is_labelable(c, n) {
+        let labels = x.t.labels_of(n)
+        if !labels.is_empty() {
+            if x.text_of_all(labels, false, mut s) is .Some(v) {
+                s.from = .Related
+                // Even an empty label settles it, but the caller then goes on to the content.
+                return .Some(v.trim())
+            }
+        }
+        s.from = .Related
+    }
+    let i = c.input(n)
+    if is_button_input(i) {
+        s.from = .Value
+        if c.attr(n, nt.base.names.VALUE) is .Some(v) { return .Some(v.to_owned()) }
+        if r.box == 0 {
+            s.from = .Contents
+            return button_label(c, n)
+        }
+        // The text of the button is in its shadow tree, which the content brings in.
+        return .None
+    }
+    if i == .Image {
+        s.from = .Attribute
+        for a in [nt.base.names.ALT, nt.base.names.VALUE] {
+            if c.attr(n, a) is .Some(v) { if a == nt.base.names.VALUE || !v.is_empty() { return .Some(v.to_owned()) } }
+        }
+        if x.tooltip(id) is .Some(v) {
+            s.from = .Title
+            return .Some(v)
+        }
+        s.from = .Value
+        return .Some("Submit")
+    }
+    if i == .File {
+        s.from = .Contents
+        return .Some(if c.has(n, nt.base.names.MULTIPLE) { "Choose Files" } else { "Choose File" })
+    }
+    if c.is_text_control(n) {
+        if x.tooltip(id) is .Some(v) {
+            s.from = .Title
+            return .Some(v)
+        }
+        s.from = .Placeholder
+        let hint = without_breaks(c.text_attr(n, nt.base.names.PLACEHOLDER))
+        if !hint.is_empty() { return .Some(hint) }
+    }
+    if x.is_text_field(id) {
+        s.from = .Placeholder
+        let hint: view str = c.text_attr(n, nt.base.names.ARIA_PLACEHOLDER)
+        return if hint.is_empty() { .None } else { .Some(hint.to_owned()) }
+    }
+    if name == nt.base.names.IMG || name == nt.base.names.AREA {
+        let alt = c.attr(n, nt.base.names.ALT)
+        s.from = if alt is .Some(v) && v.is_empty() { .EmptyAttribute } else { .Attribute }
+        return if alt is .Some(v) { .Some(v.to_owned()) } else { .None }
+    }
+    if name == nt.base.names.TABLE {
+        let caption = x.caption(n)
+        if caption != 0 {
+            let text = x.text_again(caption, mut s)
+            s.from = .Caption
+            return .Some(text)
+        }
+        s.from = .Attribute
+        return if c.attr(n, nt.base.names.SUMMARY) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    }
+    if name == nt.base.names.FIELDSET {
+        let legend = x.t.of(c.legend(n))
+        if !c.legend(n).is_none() && legend != 0 && !s.saw(legend) {
+            let text = x.text_again(legend, mut s)
+            s.from = .Related
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+/// The first caption that isn't hidden, or 0.
+priv fn Ax.caption(x: Ax, table: nt.base.NodeId) -> u32 {
+    let at = x.c.page.doc.node(table).first
+    while !at.is_none() {
+        if x.c.is_html(at, nt.base.names.CAPTION) && x.t.of(at) != 0 && !x.is_hidden_for_name(x.t.of(at), 0) { return x.t.of(at) }
+        at = x.c.page.doc.node(at).next
+    }
+    0
+}
+
+/// The label of an option, or its text.
+priv fn option_text(c: Source, n: nt.base.NodeId) -> str {
+    let label: view str = c.text_attr(n, nt.base.names.LABEL)
+    if !label.is_empty() { return label.to_owned() }
+    let text = ""
+    push_content(c.page.doc, n, mut text)
+    simplify(text)
+}
+
+/// The document's title.
+priv fn Ax.title_text(x: Ax, mut s: Search) -> Option<str> {
+    let c = x.c
+    let top = c.page.root_element()
+    if !top.is_none() {
+        let label: view str = c.text_attr(top, nt.base.names.ARIA_LABEL)
+        // CDP shows no name then: Blink takes the label as overruled by itself.
+        if !label.is_empty() { return .None }
+    }
+    s.from = .Related
+    let at = c.page.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !at.is_none() {
+        if c.is_html(at, nt.base.names.TITLE) {
+            let text = ""
+            push_content(c.page.doc, at, mut text)
+            text = simplify(text)
+            if text.is_empty() { s.from = .EmptyAttribute }
+            return .Some(text)
+        }
+        at = c.page.doc.next_in(at, nt.dom.ROOT)
+    }
+    .None
+}
+
+/// The `title` attribute, unless it only repeats the text. TextAlternativeFromTitleAttribute.
+priv fn Ax.tooltip(x: Ax, id: u32) -> Option<str> {
+    let r = x.t.get(id)
+    if r.kind != .Node || !x.c.is_element(r.node) { return .None }
+    let .Some(title) = x.c.attr(r.node, nt.base.names.TITLE) else { return .None }
+    if title.is_empty() || title.trim() == x.t.flow.inner_text(x.c.page, r.node).trim() { .None } else { .Some(title.to_owned()) }
+}
+
+/// AXNodeObject::Description. `from` is what [[Ax.name]] said.
+pub fn Ax.description(x: Ax, id: u32, from: From) -> str {
+    let r = x.t.get(id)
+    if r.kind != .Node || !x.c.is_element(r.node) { return "" }
+    simplify(x.raw_description(id, from) ?? "")
+}
+
+priv fn Ax.raw_description(x: Ax, id: u32, from: From) -> Option<str> {
+    let r = x.t.get(id)
+    let c = x.c
+    let n = r.node
+    let s = Search { root: 0, seen: [], from: .None }
+    if c.has(n, nt.base.names.ARIA_DESCRIBEDBY) {
+        if x.text_of_all(x.t.by_ids(c, n, nt.base.names.ARIA_DESCRIBEDBY), true, mut s) is .Some(v) { return .Some(v) }
+    }
+    if c.attr(n, nt.base.names.ARIA_DESCRIPTION) is .Some(v) { return .Some(v.to_owned()) }
+    if c.page.doc.node(n).ns == .Svg {
+        let desc = c.svg_child(n, "desc")
+        if !desc.is_none() {
+            let text = x.t.flow.inner_text(c.page, desc)
+            if !text.is_empty() { return .Some(text) }
+        }
+        let title = c.svg_child(n, "title")
+        if !title.is_none() && is_named_by_aria(c, x.t, n) {
+            let text = x.t.flow.inner_text(c.page, title)
+            if !text.is_empty() { return .Some(text) }
+        }
+        let link: view str = c.text_attr(n, nt.base.names.XLINK_TITLE)
+        if c.is_svg(n, "a") && from != .Attribute && !link.is_empty() { return .Some(link.to_owned()) }
+    }
+    if from != .Value && is_button_input(c.input(n)) {
+        if c.attr(n, nt.base.names.VALUE) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    if r.role == nt.inspect.role.RUBY {
+        let at = r.first
+        while at != 0 {
+            if x.t.get(at).kind == .Node && x.t.get(at).role == nt.inspect.role.RUBY_ANNOTATION && c.is_html(x.t.get(at).node, nt.base.names.RT) {
+                s.root = id
+                return .Some(x.text_again(at, mut s))
+            }
+            at = x.t.get(at).next
+        }
+    }
+    if from != .Caption && c.is_html(n, nt.base.names.TABLE) {
+        let caption = x.caption(n)
+        if caption != 0 { return .Some(x.text_again(caption, mut s)) }
+    }
+    if from != .Contents && c.is_html(n, nt.base.names.SUMMARY) {
+        let text = x.text_below(id, false, mut s) ?? ""
+        if !text.is_empty() { return .Some(text) }
+    }
+    if from != .Title { x.tooltip(id) } else { .None }
+}
+
+/// What a control holds, or an editable element's text. None is Blink's null string.
+/// SlowGetValueForControlIncludingContentEditable.
+pub fn Ax.control_value(x: Ax, id: u32) -> Option<str> {
+    let r = x.t.get(id)
+    let c = x.c
+    if r.kind != .Node || !c.is_element(r.node) { return .None }
+    if c.is_text_control(r.node) {
+        let v = shown_value(c, r.node)
+        return if v.is_empty() { .None } else { .Some(v) }
+    }
+    if c.is_html(r.node, nt.base.names.SELECT) {
+        if !is_drop_down(c.page, r.node) { return .None }
+        let on = c.page.selected_options(r.node)
+        if on.is_empty() { return .Some("") }
+        if c.attr(on[0], nt.base.names.ARIA_LABEL) is .Some(v) { return .Some(v.to_owned()) }
+        return .Some(option_text(c, on[0]))
+    }
+    if x.is_text_field(id) { return if c.is_html(r.node, nt.base.names.BR) { .None } else { .Some(x.t.flow.inner_text(c.page, r.node)) } }
+    let i = c.input(r.node)
+    if i == .File { return .Some(NO_FILE) }
+    if i != .None { return if i is .Button | .Checkbox | .Image | .Radio | .Reset | .Submit { .None } else { .Some(c.page.doc.value_of(r.node)) } }
+    if r.role == nt.inspect.role.COMBO_BOX_MENU_BUTTON {
+        let s = Search { root: 0, seen: [], from: .None }
+        return x.text_below(id, false, mut s)
+    }
+    .None
+}
