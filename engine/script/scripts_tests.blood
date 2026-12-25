@@ -1,0 +1,144 @@
+namespace nt.script
+
+priv fn put_script_file(name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/s")?
+    std.sys.Fs.write("/s/$name", std.bytes.of_str(text))?
+}
+
+/// Appends a script to the paragraph of [[open_page]] without telling the page.
+priv fn add_script(h: Host, attrs: [(nt.base.Atom, str)], text: str) -> nt.base.NodeRef {
+    let made = h.page.with() { mut p =>
+        let n = p.doc.create_element(nt.base.names.SCRIPT, .Html) ?? nt.base.NodeId.none()
+        for a in attrs { p.doc.set_attr(mut p.names, n, a.0, a.1.clone()) }
+        if !text.is_empty() {
+            let t = p.doc.create_text(.Text, text.clone()) ?? nt.base.NodeId.none()
+            let _ = try p.doc.append(n, t)
+        }
+        let _ = try p.doc.append(nt.base.NodeId { raw: 4 }, n)
+        p.doc.handle(n)
+    }
+    made ?? nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+}
+
+/// As if the parser were at work on the page and handed out its scripts one by one.
+priv fn start_parsing(h: Host) {
+    let _ = h.page.with() { mut p =>
+        // Only what comes from now on is a script's doing.
+        p.settle()
+        p.now.clear()
+        p.url = nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank())
+        p.base_url = p.url.clone()
+        p.ready = .Loading
+    }
+    let _ = h.realm({ mut r => r.loader.phase = .Parsing })
+}
+
+priv fn listen_for_load(h: Host) needs { Js, FakeControl } {
+    let document = Arg { kind: NODE, at: nt.dom.ROOT.raw, len: 0, pad: 0, number: 0.0, handle: 1 }
+    let _ = call(h, document, EVENT_TARGET, "addEventListener", [a_text("readystatechange"), a_function(100)], "readystatechange")
+    let _ = call(h, document, EVENT_TARGET, "addEventListener", [a_text("DOMContentLoaded"), a_function(101)], "DOMContentLoaded")
+    let _ = call(h, at_window(), EVENT_TARGET, "addEventListener", [a_text("load"), a_function(102)], "load")
+}
+
+/// The numbers of the functions that ran.
+priv fn ran() -> str needs { FakeControl } {
+    std.text.join([l[0..l.find("(") ?? l.len()].clone() for l in FakeControl.take_log()], " ")
+}
+
+test "scripts run in Chromium's order around parsing" {
+    provide { Js.Fake, std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        put_script_file("defer.js", "!2")?
+        put_script_file("async.js", "!3")?
+        put_script_file("block.js", "!4")?
+        let h = open_page()
+        listen_for_load(h)
+        let src = nt.base.names.SRC
+        let inline = add_script(h, [], "!1")
+        let late = add_script(h, [(src, "defer.js"), (nt.base.names.DEFER, "")], "")
+        let any = add_script(h, [(src, "async.js"), (nt.base.names.ASYNC, ""), (nt.base.names.DEFER, "")], "")
+        let blocking = add_script(h, [(src, "block.js")], "")
+        start_parsing(h)
+        assert run_parsed(h, inline, 1, true) && run_parsed(h, late, 1, true) && run_parsed(h, any, 1, true)
+        assert ran() == "f1"
+        assert !run_parsed(h, blocking, 1, true)
+        // Function 1 sets a timer, in effect.
+        let _ = call_window(h, "setTimeout", [a_function(5)], "")
+        assert run_until(h, 1000 * MS, { x => has_reached(x, .Idle) })
+        assert ran() == "f5 f3 f4 f100 f2 f101 f100 f102"
+        assert h.page.with({ mut p => p.ready }) == .Some(.Complete)
+        close_page(h)
+    }
+}
+
+test "a script that asks for styles waits for sheets" {
+    provide { Js.Fake, std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        put_script_file("a.css", "p{}")?
+        let h = open_page()
+        let inline = add_script(h, [], "!1")
+        start_parsing(h)
+        let _ = h.page.with() { mut p =>
+            let n = p.doc.create_element(nt.base.names.LINK, .Html) ?? nt.base.NodeId.none()
+            p.doc.set_attr(mut p.names, n, nt.base.names.REL, "stylesheet")
+            p.doc.set_attr(mut p.names, n, nt.base.names.HREF, "a.css")
+            let _ = try p.doc.append(nt.base.NodeId { raw: 3 }, n)
+            p.settle()
+        }
+        assert !run_parsed(h, inline, 1, true) && ran() == ""
+        listen_for_load(h)
+        FakeControl.script(1, .Enqueue { number: 5 })
+        assert run_until(h, 1000 * MS, { x => has_reached(x, .Load) })
+        assert ran() == "f1 f5 f100 f101 f100 f102"
+        close_page(h)
+    }
+}
+
+test "inserted scripts run at once, and external ones when loaded" {
+    provide { Js.Fake, std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test } {
+        put_script_file("one.js", "!1")?
+        put_script_file("two.js", "!2")?
+        let h = open_page()
+        start_parsing(h)
+        let _ = h.realm({ mut r => r.loader.phase = .Done })
+        let src = nt.base.names.SRC
+        let missing = add_script(h, [(src, "none.js")], "")
+        let _ = call(h, at_node(missing.node.raw), EVENT_TARGET, "addEventListener", [a_text("error"), a_function(9)], "error")
+        let one = add_script(h, [(src, "one.js")], "")
+        let _ = add_script(h, [(src, "two.js")], "")
+        let _ = add_script(h, [], "!3")
+        let _ = add_script(h, [(nt.base.names.TYPE, "text/plain")], "!4")
+        set_script_async(h, one, false)
+        settle(Call { host: h, world: MAIN, op: 0, this: at_window() })
+        assert ran() == "f3"
+        // A script runs once, also when it moves.
+        run_inserted(h, one)
+        let _ = run_until(h, 1000 * MS, { _ => false })
+        assert ran() == "f9 f1 f2"
+        close_page(h)
+    }
+}
+
+test "which type attributes make a script" {
+    assert script_kind(.None, .None) == .Classic && script_kind(.Some(""), .None) == .Classic
+    assert script_kind(.Some(" Text/JavaScript "), .None) == .Classic && script_kind(.None, .Some("JavaScript1.2")) == .Classic
+    assert script_kind(.Some("MODULE"), .None) == .Module && script_kind(.Some("importmap"), .None) == .ImportMap
+    assert script_kind(.Some("text/template"), .None) == .Other && script_kind(.None, .Some("vb")) == .Other
+    assert script_order(true, true, false, true) == .Defer && script_order(true, false, false, true) == .InOrder
+}
+
+test "a document from a file runs its scripts while it is parsed" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test } {
+        put_script_file("ext.js", "!2")?
+        put_script_file("late.js", "!4")?
+        put_script_file("page.html", "<!doctype html><script defer src=late.js></script><body onload='x()'><script>!1</script><script src=ext.js></script><p>text<script type=text/plain>!9</script><script>!3</script>")?
+        let h = open_page()
+        listen_for_load(h)
+        let result = load(h, "file:///s/page.html", .Load, 1000.0)
+        assert result.reached && result.error.is_empty()
+        // 99 is the compiled `onload`, which the fake makes and calls.
+        let log = ran()
+        assert log.starts_with("f1 f2 f3 f100 f4 f101 f100 f102")
+        let missing = load(h, "file:///s/none.html", .Load, 1000.0)
+        assert !missing.reached && missing.error == "net::ERR_FILE_NOT_FOUND"
+        close_page(h)
+    }
+}
