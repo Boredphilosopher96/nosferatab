@@ -21,3 +21,8 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **Text parameters should be `view str`,** in services and their layers too. With plain `str`, callers
   that hold a view are refused with `view_escapes` and would have to copy.
 - **`std.ffi` pointers read only `Copy` data,** so Blood owners can't be reached through a C pointer.
+- **A cursor that holds a view is hard to rewind.** Copying it and assigning the copy back is refused
+  as `LenderKilled`. Save its plain fields instead, as `nt.css.Cursor.spot` and `go` do.
+- **A `mut` parameter can't be passed on inside a loop when the same function also takes a closure
+  of type `(mut T) -> R`:** the checker calls it a read parameter. An enum in place of the closure works.
+- **A failed `assert` cuts long text short.** Print it with `dbg` first and run with `--show-output`.
