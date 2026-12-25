@@ -187,7 +187,7 @@ script by its lane.
 | Front door | Sockets, sessions, the list of lanes, the watchdog | Commands and replies |
 | Lane, up to four contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
-| Network | libcurl's handles | A channel of `nt.net.Event` |
+| Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
 ### Frames: pictures, video and live view
 
@@ -232,7 +232,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, interception, request log. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
@@ -437,7 +437,7 @@ instead of corrupting memory.
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
-| TLS and HTTP | macOS's own libcurl with the system's trust store. Blood's TLS is unaudited, so page traffic never uses it |
+| TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
 | Assembly | `native/asm`, arm64, C calling convention. Each routine has a Blood version that tests compare it with, and a benchmark that justifies it |

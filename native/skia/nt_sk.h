@@ -65,8 +65,10 @@ NT_API void nt_sk_page_close(uint32_t page);
 NT_API size_t nt_sk_image_kept(void);
 
 /* Draws a display list as described in engine/paint/ops.blood. `stride` is in bytes. Returns 0,
- * without having touched the pixels, when the list is malformed or the pixels are too few. */
-NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint8_t *pixels, size_t pixels_len, uint32_t stride);
+ * when the list is malformed or the pixels are too few, and then leaves the pixels alone. With `across`,
+ * it starts from nothing and draws tiles of that width, which overlap by 2 px, as Chromium does. */
+NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
+NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
  * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not

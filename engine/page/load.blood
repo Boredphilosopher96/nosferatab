@@ -3,10 +3,10 @@
 namespace nt.page
 
 /// A request whose answer has not arrived.
+@derive(Copy)
 priv struct Pending {
     id: nt.net.RequestId
     node: nt.base.NodeRef
-    url: nt.net.Url
     purpose: nt.net.Purpose
     goal: Goal
 }
@@ -202,7 +202,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
                 let name = p.doc.node(at).name
                 if name == nt.base.names.STYLE || name == nt.base.names.LINK {
                     p.styles.drop_sheet(at)
-                    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == at) })
+                    cancel_sheets(mut p, at)
                 }
                 at = p.doc.next_in(at, node)
             }
@@ -294,7 +294,7 @@ priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view s
 
 /// Requests the sheet of a `link` element when it asks for one.
 priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
-    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == node) })
+    cancel_sheets(mut p, node)
     let rel = attr_or_empty(p, node, nt.base.names.REL)
     let sheet = false
     let alternate = false
@@ -336,78 +336,171 @@ pub fn Page.request(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
 }
 
 priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef, goal: Goal) -> nt.net.RequestId {
-    let id = nt.net.RequestId { raw: p.next_request }
-    p.next_request += 1
     // A URL that doesn't parse fails like a file that isn't there.
     let full = nt.net.Url.parse(url, .Some(p.base_url.clone())) ?? missing_url()
-    p.pending.push(Pending { id, node, url: move full, purpose, goal })
+    let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.url)
+    let crossorigin: Option<str> = .None
+    if p.doc.resolve(node) is .Some(n) {
+        if p.doc.attr(n, nt.base.names.CROSSORIGIN) is .Some(v) { crossorigin = .Some(v.to_owned()) }
+    }
+    if crossorigin is .Some(c) {
+        ask.mode = .Cors
+        ask.credentials = if c.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin }
+    }
+    let id = p.start(move ask)
+    p.pending.push(Pending { id, node, purpose, goal })
     id
 }
 
 priv fn missing_url() -> nt.net.Url { nt.net.Url { path: "invalid", ..nt.net.Url.blank() } }
 
-/// Performs the pending loads that need no network and queues their results. Answers whether there
-/// were any. Call it when no task is ready.
-pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs, nt.text.Shaper } {
-    let chose = choose_images(mut p)
-    // Styles tell which background images are needed. Before the document is whole they would only be
-    // computed twice.
-    if p.ready != .Loading && !p.sheets_pending() {
-        p.settle()
-        if p.stale == .Style { restyle(mut p) }
-        find_backgrounds(mut p)
+/// Sends a request in this page's name, for whoever builds one by hand.
+pub fn Page.start(mut p: Page, move ask: nt.net.Ask) -> nt.net.RequestId {
+    let slot = Option.Some(move ask)
+    let id = p.network().with() { mut s =>
+        match std.mem.replace(mut slot, .None) { .Some(a) => s.start(a), .None => nt.net.RequestId { raw: 0 } }
     }
-    let work = std.mem.take(mut p.pending)
-    if work.is_empty() { return chose }
-    for job in move work {
-        let start = std.perf.now_ns()
-        let loaded: Option<Result<nt.net.Local, str>> = if job.url.scheme == "about" { .None } else { nt.net.load_local(job.url) }
-        count(mut p.times.load, start)
-        match move loaded {
-            .Some(.Ok(file)) => { finish(mut p, job, move file, true) }
-            .Some(.Err(_)) => { finish(mut p, job, no_file(), false) }
-            .None => {
-                if job.url.scheme != "about" { p.ledger.note(.Net, .Visual, "net.${job.url.scheme}", job.node.node) }
-                finish(mut p, job, no_file(), false)
-            }
+    id ?? nt.net.RequestId { raw: 0 }
+}
+
+/// The session of the page's browser context. A page that joined none gets one of its own.
+pub fn Page.network(mut p: Page) -> nt.net.SessionRef {
+    if p.net.raw == 0 {
+        p.net = nt.net.SessionRef.open(nt.net.Session.new())
+        p.owns_net = true
+    }
+    p.net
+}
+
+/// Makes the page part of a browser context. `owner` is its number there. Call it before anything loads.
+pub fn Page.join(mut p: Page, net: nt.net.SessionRef, owner: u32) {
+    p.leave()
+    p.net = net
+    p.net_owner = owner
+}
+
+/// Gives up on all requests. The page can go away afterwards.
+pub fn Page.leave(mut p: Page) {
+    let owner = p.net_owner
+    let _ = p.net.with({ mut s => s.close_owner(owner) })
+    if p.owns_net { p.net.close() }
+    p.owns_net = false
+    p.net = nt.net.SessionRef.none()
+    p.pending.clear()
+}
+
+/// Gives up on the sheet that an element waits for.
+priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
+    for x in p.pending {
+        if x.goal == .Sheet && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
+    }
+    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == node) })
+}
+
+/// Sends new requests and queues what has arrived, without waiting. Answers whether anything got
+/// further. Call it when no task is ready.
+pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } { p.wait(0) }
+
+/// Like [[Page.pump]], but waits up to `wait_ns` for the network when nothing has arrived.
+pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let chose = p.find_images()
+    if p.net.raw == 0 { return chose }
+    let start = std.perf.now_ns()
+    let owner = p.net_owner
+    let moved = false
+    let news = p.net.with() { mut s =>
+        moved = s.step(if chose { 0 } else { wait_ns })
+        s.take_news(owner)
+    } ?? []
+    if news.is_empty() { return moved || chose }
+    count(mut p.times.load, start)
+    for n in move news {
+        match move n {
+            .Loaded { id, head, body } => { finish(mut p, id, .Some(head), move body) }
+            .Failed { id, reason: _, detail: _ } => { finish(mut p, id, .None, []) }
+            // Only scripts ask for pieces, and `nt.script` takes those itself.
+            .Began { .. } | .Piece { .. } | .Ended { .. } => {}
         }
     }
     true
 }
 
-priv fn no_file() -> nt.net.Local { nt.net.Local { bytes: [], mime: "", charset: "" } }
-
-priv fn finish(mut p: Page, job: Pending, move file: nt.net.Local, ok: bool) {
+priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, move body: Vec<u8>) {
+    let found = p.pending.find_index({ x => x.id == id }) ?? p.pending.len()
+    if found == p.pending.len() { return }
+    let job = p.pending[found]
+    p.pending.retain({ x => x.id != id })
+    let ok = false
+    if head is .Some(h) {
+        ok = is_usable(mut p, job, h)
+        if job.purpose == .Module && h.url.starts_with("file:") {
+            p.ledger.note(.Script, .Behavior, "script.module.from-file", p.doc.resolve(job.node) ?? nt.base.NodeId.none())
+        }
+    }
     match job.goal {
         .Caller => {
-            p.later.push(.Loaded { id: job.id, node: job.node, bytes: move file.bytes, ok })
+            p.later.push(.Loaded { id: job.id, node: job.node, bytes: if ok { move body } else { [] }, ok })
             return
         }
         .Image { row } => {
-            image_arrived(mut p, row, move file, ok, job.node.node)
+            let mime = if head is .Some(h) { h.mime() } else { "" }
+            image_arrived(mut p, row, move body, mime, ok, job.node.node)
             return
         }
         .Font { face } => {
             // An empty file fails like one that is no font.
-            p.fonts.push(FontFile { face, bytes: move file.bytes })
+            p.fonts.push(FontFile { face, bytes: if ok { move body } else { [] } })
             p.invalidate(.Layout)
             return
         }
         .Sheet => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
+    let .Some(h) = head else {
+        sheet_done(mut p, job.node, node, false)
+        return
+    }
     if ok {
         let media = attr_or_empty(p, node, nt.base.names.MEDIA)
-        let text = css_text(mut p, file, node)
-        put_sheet(mut p, node, text, job.url.href(), media)
-    } else { p.styles.drop_sheet(node) }
-    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
-    p.later.push(.Dispatch { target: job.node, name, bubbles: false, cancelable: false })
+        let text = css_text(mut p, body, h.charset(), node)
+        put_sheet(mut p, node, text, h.url, media)
+    }
+    sheet_done(mut p, job.node, node, ok)
 }
 
+priv fn sheet_done(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, ok: bool) {
+    if !ok { p.styles.drop_sheet(node) }
+    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
+    p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
+}
+
+/// Whether an answer may be what it was asked for. Pictures count whatever the status, but an error page
+/// in place of a script or sheet does not, nor does the start page that a dev server sends for a file
+/// it doesn't have. Follows Blink's css_style_sheet_resource.cc and allowed_by_nosniff.cc.
+priv fn is_usable(mut p: Page, job: Pending, h: nt.net.Head) -> bool {
+    let mime = h.mime()
+    let good = h.status >= 200 && h.status <= 299
+    let strict = (nt.net.find_header(h.headers, "x-content-type-options") ?? "").trim().eq_ignore_ascii_case("nosniff")
+    match job.purpose {
+        .Style => {
+            let lax = p.doc.mode() == .Quirks && !strict && h.access == .Basic
+            good && (mime == "text/css" || mime.is_empty() || lax)
+        }
+        .Script => good && !(mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime == "text/csv")
+            && (!strict || is_script_type(mime))
+        .Module => good && (is_script_type(mime) || mime == "application/json" || mime == "text/css" || mime == "application/wasm")
+        .Font | .Fetch | .Other | .Media => good
+        .Image | .Document => true
+    }
+}
+
+priv fn is_script_type(mime: str) -> bool { mime.ends_with("javascript") || mime.ends_with("ecmascript") || mime.starts_with("text/javascript1.") || mime == "text/jscript" || mime == "text/livescript" }
+
 /// https://drafts.csswg.org/css-syntax/#input-byte-stream, for UTF-8 and what it contains.
-priv fn css_text(mut p: Page, file: nt.net.Local, node: nt.base.NodeId) -> str {
-    let b = file.bytes.view_of()
+priv fn css_text(mut p: Page, b: [u8], charset: str, node: nt.base.NodeId) -> str {
+    if !charset.is_empty() && !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") && !charset.eq_ignore_ascii_case("us-ascii") {
+        p.ledger.note(.Css, .Visual, "css.encoding.$charset", node)
+    }
     let from: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
     if b.len() >= 2 && (b[0] == 0xff && b[1] == 0xfe || b[0] == 0xfe && b[1] == 0xff) {
         p.ledger.note(.Css, .Visual, "css.encoding.utf-16", node)
@@ -427,10 +520,9 @@ priv fn use_fonts(mut p: Page) needs { nt.text.Shaper } {
 /// Requests the web fonts that text turned out to need.
 priv fn request_fonts(mut p: Page) {
     for r in p.styles.text.take_face_requests() {
-        let id = nt.net.RequestId { raw: p.next_request }
-        p.next_request += 1
-        let url = nt.net.Url.parse(r.url, .None) ?? nt.net.Url.blank()
-        p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), url, purpose: .Font, goal: .Font { face: r.face } })
+        let url = nt.net.Url.parse(r.url, .None) ?? missing_url()
+        let id = p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.url))
+        p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Font, goal: .Font { face: r.face } })
     }
 }
 
@@ -442,10 +534,11 @@ pub fn Page.find_fonts(mut p: Page) needs { nt.text.Shaper } {
 
 /// Lays out and loads the web fonts that the text needs, until all are there or have failed. A
 /// picture should wait for this, since `font-display` hides text while its font loads.
-pub fn Page.load_fonts(mut p: Page) needs { nt.text.Shaper, std.sys.Fs } {
-    while true {
+pub fn Page.load_fonts(mut p: Page) needs { nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let end = std.perf.now_ns() + PATIENCE_MS * 1_000_000
+    while std.perf.now_ns() < end {
         p.find_fonts()
-        if !p.fonts_loading() || !p.pump() { return }
+        if !p.fonts_loading() || !p.wait(100_000_000) && p.awaited() == 0 { return }
     }
 }
 
@@ -464,28 +557,18 @@ pub fn Page.sheets_pending(p: Page) -> bool {
     false
 }
 
+/// Requests whose answers this page still waits for, not counting streams that are open for good.
+pub fn Page.awaited(p: Page) -> u64 {
+    let owner = p.net_owner
+    p.net.with({ mut s => s.awaited(owner) }) ?? 0
+}
+
+/// Whether any request is open, streams included.
+pub fn Page.is_online(p: Page) -> bool {
+    let owner = p.net_owner
+    p.net.with({ mut s => s.busy(owner) > 0 }) ?? false
+}
+
 /// Requests that hold back the `load` event.
 pub fn Page.loads_pending(p: Page) -> u64 { p.pending.len() + p.marked.len() }
 
-/// Loads a page without running scripts, which it reports in the ledger. `nt.script` has the real
-/// driver; this one serves tests and engine parts that need no JavaScript.
-pub fn Page.load_static(mut p: Page, url: view str) needs { std.sys.Fs, nt.text.Shaper } fails { LoadFailed } {
-    let .Some(full) = nt.net.Url.parse(url, .None) else { fail LoadFailed { reason: "net::ERR_INVALID_URL" } }
-    let start = std.perf.now_ns()
-    let file = match nt.net.load_local(full) {
-        .Some(.Ok(f)) => f
-        .Some(.Err(reason)) => { fail LoadFailed { reason } }
-        .None => { fail LoadFailed { reason: "net::ERR_UNKNOWN_URL_SCHEME" } }
-    }
-    count(mut p.times.load, start)
-    p.begin(move full, file.bytes, file.charset)
-    while p.advance() is .Script { node, line: _ } { p.ledger.note(.Script, .Behavior, "js.not-run", node.node) }
-    p.ready = .Interactive
-    while p.pump() { }
-    p.load_fonts()
-    p.later.clear()
-    p.ready = .Complete
-}
-
-@derive(Eq, Show)
-pub struct LoadFailed { pub reason: str }
