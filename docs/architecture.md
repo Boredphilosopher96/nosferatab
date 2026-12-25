@@ -212,7 +212,10 @@ with disjoint strips, whose `y` and height are multiples of 16.
   costs nothing and a video under virtual time plays at the right speed.
 - Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
   never waits for it.
-- Screencasts and contact sheets are drawn at their own scale from the display list.
+- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- A contact sheet is made from the video's own frames while recording, by averaging only the strips that
+  changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
+  from the display list.
 
 ### What moves without a script?
 
@@ -249,6 +252,7 @@ list dependencies.
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
+| 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
 | 2 | `nt.net` | `engine/net/types.blood` | URLs, cache, cookies, interception, request log |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |

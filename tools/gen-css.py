@@ -27,13 +27,17 @@ GROUPS = {
     "Border": " ".join([f"border-{s}-width border-{s}-style border-{s}-color" for s in SIDES]
                        + [f"border-{v}-{h}-radius" for v in ("top", "bottom") for h in ("left", "right")]),
     "Flex": "flex-direction flex-wrap flex-grow flex-shrink flex-basis order align-items align-self "
-            "align-content justify-content justify-items justify-self row-gap column-gap",
+            "align-content justify-content justify-items justify-self row-gap column-gap -webkit-box-align "
+            "-webkit-box-pack -webkit-box-orient -webkit-box-direction -webkit-box-flex "
+            "-webkit-box-ordinal-group -webkit-line-clamp",
     "Font": "font-family font-size font-weight font-stretch font-style font-feature-settings",
     "Text": "color line-height text-align white-space-collapse text-wrap-mode letter-spacing word-spacing "
             "text-indent direction visibility text-transform word-break overflow-wrap tab-size text-align-last "
             "text-underline-offset",
     "Paint": "background-color opacity z-index text-decoration-line text-decoration-style text-decoration-color "
              "text-decoration-thickness outline-width outline-style outline-color outline-offset",
+    "Grid": "grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow",
+    "Place": "grid-row-start grid-row-end grid-column-start grid-column-end",
 }
 GROUP_OF = {n: g for g, ns in GROUPS.items() for n in ns.split()}
 
