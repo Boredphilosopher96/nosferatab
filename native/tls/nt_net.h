@@ -1,0 +1,43 @@
+/* HTTP and HTTPS over the operating system's libcurl, shaped after the Fetcher service of nt.net.
+ *
+ * Every transport has one network thread, started by its first request, so downloads and TLS go on
+ * while scripts run. The caller starts requests and takes events, and never waits unless it asks to.
+ * Certificates are always checked against the system's trust store. Redirects are not followed and
+ * cookies are not kept: engine/net does both.
+ *
+ * One transport may be used from several threads, but only one of them may take events. */
+#ifndef NT_NET_H
+#define NT_NET_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define NT_API __attribute__((visibility("default")))
+
+typedef struct nt_net nt_net;
+typedef struct { const uint8_t *data; size_t len; } nt_net_bytes;
+
+enum { NT_NET_RESPONSE, NT_NET_DATA, NT_NET_FINISHED, NT_NET_FAILED };
+
+typedef struct {
+  uint32_t kind, id, status, pad;
+  /* Milliseconds since the start, or -1: dns, connect, tls, send, first byte, finished. */
+  double timing[6];
+  /* RESPONSE: each header as name, 0, value, 0, in UTF-8. DATA: the bytes, already decompressed.
+   * FAILED: Chromium's name for the error, then the detail. Lent until the next nt_net_take. */
+  nt_net_bytes bytes;
+} nt_net_event;
+
+NT_API nt_net *nt_net_open(void);
+/* Stops every request and waits for the network thread to end. */
+NT_API void nt_net_close(nt_net *);
+/* `headers` is like the bytes of a response, but may hold only what HTTP allows. A bad request
+ * is reported by a FAILED event, like any other failure. */
+NT_API void nt_net_start(nt_net *, uint32_t id, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
+                         const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len);
+/* No event for `id` follows. */
+NT_API void nt_net_cancel(nt_net *, uint32_t id);
+/* Takes the next event, waiting at most `wait_ns` for one. Returns 0 when there is none. */
+NT_API int32_t nt_net_take(nt_net *, uint64_t wait_ns, nt_net_event *out);
+NT_API void nt_net_copy(nt_net_bytes from, uint8_t *out, size_t cap);
+
+#endif
