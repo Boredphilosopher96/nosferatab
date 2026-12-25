@@ -53,3 +53,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **Closures that capture can't be stored,** only passed to a call. Use a private function.
 - **Private items are private to their file,** not to the namespace. Leave `priv` off what a sibling
   file needs.
+- **AddressSanitizer works on Linux** once `libclang-rt-18-dev` is installed: `blood test -k TEXT --release
+  --asan --seeds 0:200`. It also reports leaks, which plain tests can't see. `dbg` prints nothing with
+  `--release`.
