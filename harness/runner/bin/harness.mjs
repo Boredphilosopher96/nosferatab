@@ -1,0 +1,127 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { bench, benchTable } from '../lib/bench.mjs';
+import { loadCases } from '../lib/cases.mjs';
+import { fetchChromium, PIN } from '../lib/chromium.mjs';
+import { DEFAULT_TOLERANCE } from '../lib/compare.mjs';
+import { OUT, PLATFORM } from '../lib/paths.mjs';
+import { generate, staleCases } from '../lib/refs.mjs';
+import { detail, markdown, writeReport } from '../lib/report.mjs';
+import { ASPECTS, checkExpectations, runSuite } from '../lib/runner.mjs';
+
+const USAGE = `usage: harness.mjs COMMAND [options]
+
+  fetch                 download the pinned Chromium
+  list                  list the cases
+  refs                  regenerate this platform's references
+  stale                 list cases whose reference is missing or out of date
+  run                   compare a browser with the references
+  bench                 measure a browser next to Chromium
+
+  --filter A,B          only cases whose id contains A or B
+  --out DIR             where results go (default harness/out)
+
+run:
+  --browser CMD         browser command (see CONTRACT.md)
+  --platform NAME       references to compare with (default ${PLATFORM})
+  --require A,B         checks a case must pass: ${ASPECTS.join(', ')} (default all)
+  --tolerance-channel N, --tolerance-pixels N, --tolerance-geometry PX
+  --expectations FILE   JSON list of cases that must pass; only a regression fails the run
+  --update-expectations rewrite that file with the cases that pass now
+  --jobs N, --timeout MS
+
+bench:
+  --browser CMD         browser to measure (Chromium alone when left out)
+  --start-command CMD   command that starts it and stays running, with --ready TEXT
+  --runs N, --timeout MS`;
+
+const text = { type: 'string' };
+const { values: o, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    filter: text, out: text, browser: text, platform: text, require: text, expectations: text,
+    'update-expectations': { type: 'boolean' }, 'tolerance-channel': text, 'tolerance-pixels': text,
+    'tolerance-geometry': text, jobs: text, timeout: text, 'start-command': text, ready: text, runs: text,
+    help: { type: 'boolean' },
+  },
+});
+
+const number = (name, fallback, min = 0) => {
+  if (o[name] === undefined) return fallback;
+  const n = Number(o[name]);
+  if (!Number.isFinite(n) || n < min) throw new Error(`--${name} needs a number of at least ${min}`);
+  return n;
+};
+const cases = (options) => {
+  const found = loadCases({ filter: o.filter, ...options });
+  if (!found.length) throw new Error('no case matches the filter');
+  return found;
+};
+const out = path.resolve(o.out ?? OUT);
+const ciSummary = (md) => { if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md); };
+
+const commands = {
+  async fetch() { for (const product in PIN.builds) console.log(await fetchChromium(product)); },
+  list() { for (const c of cases()) console.log(c.id); },
+  async refs() {
+    const dir = await generate(cases(), { all: !o.filter, log: console.log });
+    console.log(`references are in ${path.relative(process.cwd(), dir) || dir}`);
+  },
+  stale() {
+    const stale = staleCases(cases(), o.platform ?? PLATFORM);
+    for (const [id, why] of stale) console.log(`${id}: ${why}`);
+    if (stale.length) process.exitCode = 1;
+  },
+  async run() {
+    if (!o.browser) throw new Error('run needs --browser');
+    const require = o.require?.split(',') ?? ASPECTS;
+    if (!require.every((a) => ASPECTS.includes(a))) throw new Error(`--require takes ${ASPECTS.join(', ')}`);
+    if (o['update-expectations'] && !o.expectations) throw new Error('--update-expectations needs --expectations');
+    fs.mkdirSync(out, { recursive: true });
+    const report = await runSuite(cases(), {
+      command: o.browser, platform: o.platform ?? PLATFORM, out, require,
+      jobs: number('jobs', Math.max(1, os.availableParallelism() - 1), 1), timeout: number('timeout', 30000, 1),
+      tolerance: {
+        channel: number('tolerance-channel', DEFAULT_TOLERANCE.channel),
+        pixels: number('tolerance-pixels', DEFAULT_TOLERANCE.pixels),
+        geometry: number('tolerance-geometry', DEFAULT_TOLERANCE.geometry),
+      },
+      log: (r) => console.log(`${r.status.padEnd(7)} ${r.id}${r.status === 'pass' ? '' : `  ${detail(r)}`}`),
+    });
+    let expectations;
+    if (o['update-expectations']) {
+      const passing = report.cases.filter((r) => r.status === 'pass').map((r) => r.id);
+      fs.writeFileSync(o.expectations, `${JSON.stringify(passing, null, 1)}\n`);
+    }
+    if (o.expectations) expectations = checkExpectations(report, JSON.parse(fs.readFileSync(o.expectations, 'utf8')));
+    writeReport(report, out, expectations);
+    ciSummary(markdown(report, expectations));
+    const s = report.summary;
+    console.log(`\n${s.passed}/${s.total} cases match: ${ASPECTS.map((a) => `${a} ${s[a].passed}`).join(', ')}, errors ${s.errors}`);
+    if (expectations?.regressions.length) console.log(`regressions: ${expectations.regressions.join(', ')}`);
+    console.log(`report: ${path.join(out, 'index.html')}`);
+    if (expectations ? expectations.regressions.length : s.passed < s.total) process.exitCode = 1;
+  },
+  async bench() {
+    if (!!o['start-command'] !== !!o.ready) throw new Error('--start-command and --ready go together');
+    const result = await bench(cases({ filter: o.filter ?? '00-bench/', bench: true }), {
+      command: o.browser, startCommand: o['start-command'], ready: o.ready,
+      runs: number('runs', 15, 1), timeout: number('timeout', 30000, 1),
+    });
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'bench.json'), `${JSON.stringify(result, null, 1)}\n`);
+    const table = benchTable(result);
+    console.log(table);
+    ciSummary(`### Benchmark on ${result.platform} (${result.cpu}, median of ${result.runs})\n\n${table}\n`);
+  },
+};
+
+const command = commands[positionals[0]];
+if (o.help || !command || positionals.length > 1) {
+  console.log(USAGE);
+  process.exit(o.help ? 0 : 2);
+}
+try { await command(); } catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
