@@ -1,0 +1,239 @@
+/// `AbortController` and `AbortSignal`. A controller and its signal share one row. Follows
+/// https://dom.spec.whatwg.org/#aborting-ongoing-activities.
+namespace nt.script
+
+priv struct Signal {
+    live: bool
+    has_controller: bool
+    has_signal: bool
+    aborted: bool
+    /// Held by the signal's wrapper.
+    reason: Value
+    /// Signals made by `any` that this one aborts. Those of a dependent are its sources' own.
+    dependents: Vec<u32>
+    sources: Vec<u32>
+    /// Made by `any`.
+    composite: bool
+    /// Listeners to remove, from the `signal` option of `addEventListener`.
+    listeners: Vec<(Target, u32)>
+}
+
+pub struct Signals { priv rows: Vec<Signal>, priv free: Vec<u32> }
+
+pub fn Signals.new() -> Signals { Signals { rows: [], free: [] } }
+
+pub fn Signals.is_aborted(s: Signals, id: u32) -> bool { s.rows[id.to_u64()].aborted }
+
+/// Ties a listener to a signal.
+pub fn Signals.tie(mut s: Signals, id: u32, target: Target, listener: u32) { s.rows[id.to_u64()].listeners.push((target, listener)) }
+
+priv fn Signals.add(mut s: Signals, controller: bool) -> u32 {
+    let row = Signal {
+        live: true, has_controller: controller, has_signal: true, aborted: false, reason: Value { raw: 0 }
+        dependents: [], sources: [], composite: false, listeners: []
+    }
+    if (try s.free.pop()).ok() is .Some(id) {
+        s.rows[id.to_u64()] = move row
+        return id
+    }
+    s.rows.push(move row)
+    s.rows.len().to_u32() - 1
+}
+
+/// V8 has collected a controller or a signal.
+pub fn Signals.release(mut s: Signals, dead: ObjectRef) {
+    let at = dead.id.to_u64()
+    if at >= s.rows.len() || !s.rows[at].live { return }
+    if dead.interface == ABORT_CONTROLLER { s.rows[at].has_controller = false } else { s.rows[at].has_signal = false }
+    if s.rows[at].has_controller || s.rows[at].has_signal { return }
+    // The id is used again, so nobody may keep it.
+    for i in std.mem.take(mut s.rows[at].sources) { s.rows[i.to_u64()].dependents.retain({ d => d != dead.id }) }
+    for i in std.mem.take(mut s.rows[at].dependents) { s.rows[i.to_u64()].sources.retain({ d => d != dead.id }) }
+    s.rows[at].listeners.clear()
+    s.rows[at].live = false
+    s.free.push(dead.id)
+}
+
+const CONTROLLER_NEW: u32 = 0x4a00
+const CONTROLLER_SIGNAL: u32 = 0x4a01
+const CONTROLLER_ABORT: u32 = 0x4a02
+const SIGNAL_ABORTED: u32 = 0x4a10
+const SIGNAL_REASON: u32 = 0x4a11
+const SIGNAL_THROW: u32 = 0x4a12
+const SIGNAL_ABORT: u32 = 0x4a13
+const SIGNAL_TIMEOUT: u32 = 0x4a14
+const SIGNAL_ANY: u32 = 0x4a15
+const SIGNAL_TIME_IS_UP: u32 = 0x4a16
+const ABORT_OPS_END: u32 = 0x4b00
+
+pub fn controller_members() -> Vec<Member> {
+    [constructor(CONTROLLER_NEW, ""), getter("signal", CONTROLLER_SIGNAL), method("abort", CONTROLLER_ABORT, "|o")]
+}
+
+pub fn signal_members() -> Vec<Member> {
+    // `onabort` is the first of the handler names.
+    [
+        getter("aborted", SIGNAL_ABORTED), getter("reason", SIGNAL_REASON), method("throwIfAborted", SIGNAL_THROW, "")
+        getter("onabort", HANDLER_GET), setter("onabort", HANDLER_SET, "o")
+        static_method("abort", SIGNAL_ABORT, "|o"), static_method("timeout", SIGNAL_TIMEOUT, "d"), static_method("any", SIGNAL_ANY, "o")
+    ]
+}
+
+priv fn static_method(name: view str, op: u32, args: view str) -> Member {
+    Member { name: name.to_owned(), kind: .StaticMethod, op, args: args.to_owned(), constant: 0.0 }
+}
+
+priv fn signal_value(world: World, id: u32) -> Value needs { Js } { Js.object(world, ObjectRef { interface: ABORT_SIGNAL, id }) }
+
+pub fn abort_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    let id = c.this.at
+    match c.op {
+        CONTROLLER_NEW => {
+            let made = h.realm({ mut r => r.signals.add(true) }) ?? 0
+            let controller = Js.object(c.world, ObjectRef { interface: ABORT_CONTROLLER, id: made })
+            let signal = signal_value(c.world, made)
+            let _ = Js.keep_on(controller, signal)
+            Js.drop_value(signal)
+            ret_owned(controller)
+        }
+        CONTROLLER_SIGNAL => ret_owned(signal_value(c.world, id))
+        CONTROLLER_ABORT => {
+            let reason = reason_of(c, arg(args, 0), text)
+            abort_signal(h, c.world, id, reason)
+            Js.drop_value(reason)
+            Js.ret_undefined()
+        }
+        SIGNAL_ABORTED => Js.ret_bool(h.realm({ mut r => r.signals.is_aborted(id) }) ?? false)
+        SIGNAL_REASON | SIGNAL_THROW => {
+            let reason = h.realm({ mut r => if r.signals.is_aborted(id) { Option.Some(r.signals.rows[id.to_u64()].reason) } else { Option.None } })
+            match reason ?? Option.None {
+                .Some(v) => if c.op == SIGNAL_THROW { Js.throw_value(v) } else { Js.ret_value(v) }
+                .None => Js.ret_undefined()
+            }
+        }
+        SIGNAL_ABORT => {
+            let made = h.realm({ mut r => r.signals.add(false) }) ?? 0
+            let signal = signal_value(c.world, made)
+            let reason = reason_of(c, arg(args, 0), text)
+            set_reason(h, c.world, made, reason)
+            Js.drop_value(reason)
+            ret_owned(signal)
+        }
+        SIGNAL_TIMEOUT => {
+            let delay = arg(args, 0).number
+            if delay != delay || delay < 0.0 || delay > 9007199254740991.0 {
+                return Js.throw_type("Failed to execute 'timeout' on 'AbortSignal': Value is outside the 'unsigned long long' value range.")
+            }
+            let made = h.realm({ mut r => r.signals.add(false) }) ?? 0
+            let signal = signal_value(c.world, made)
+            // The timer's argument keeps the signal alive until then.
+            let action = Action { world: c.world, function: Js.host_function(c.world, SIGNAL_TIME_IS_UP, made.to_f64()), args: [Js.keep(signal)], source: .None }
+            let _ = add_timer(h, std.num.min(delay, 2147483647.0).to_i64().to_i32(), false, action)
+            ret_owned(signal)
+        }
+        SIGNAL_TIME_IS_UP => {
+            let reason = dom_error(c, "signal timed out", "TimeoutError")
+            abort_signal(h, c.world, arg(args, 0).number.to_i64().to_u32(), reason)
+            Js.drop_value(reason)
+            Js.ret_undefined()
+        }
+        SIGNAL_ANY => any_signal(c, arg(args, 0))
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// A fresh `DOMException`. The caller drops it.
+priv fn dom_error(c: Call, message: view str, name: view str) -> Value needs { Js } {
+    run_script(c.host, c.world, "new DOMException('$message', '$name')", "", 1) ?? Js.undefined()
+}
+
+priv fn reason_of(c: Call, a: Arg, text: view str) -> Value needs { Js } {
+    if !is_a(a, .Undefined) { return own_arg(a, text) }
+    dom_error(c, "signal is aborted without reason", "AbortError")
+}
+
+priv fn set_reason(h: Host, world: World, id: u32, reason: Value) needs { Js } {
+    let signal = signal_value(world, id)
+    let held = Js.keep_on(signal, reason)
+    Js.drop_value(signal)
+    let _ = h.realm() { mut r =>
+        r.signals.rows[id.to_u64()].aborted = true
+        r.signals.rows[id.to_u64()].reason = held
+    }
+}
+
+/// https://dom.spec.whatwg.org/#abortsignal-signal-abort
+pub fn abort_signal(h: Host, world: World, id: u32, reason: Value) needs { Js } {
+    let due = h.realm() { mut r =>
+        let out: Vec<u32> = []
+        if !r.signals.is_aborted(id) {
+            out.push(id)
+            for d in r.signals.rows[id.to_u64()].dependents { if !r.signals.is_aborted(d) { out.push(d) } }
+        }
+        out
+    }
+    let all = due ?? []
+    // Listeners may drop the last reference to a signal whose turn is still to come.
+    let kept = [signal_value(world, i) for i in all]
+    for i in all { set_reason(h, world, i, reason) }
+    for i in all {
+        let removed = h.realm() { mut r =>
+            let out: Vec<Value> = []
+            for (target, listener) in std.mem.take(mut r.signals.rows[i.to_u64()].listeners) {
+                if r.events.remove(target, listener) is .Some(l) { out.push(l.callback) }
+            }
+            out
+        }
+        for v in removed ?? [] { Js.drop_value(v) }
+        let _ = fire(h, .Object { object: ObjectRef { interface: ABORT_SIGNAL, id: i } }, EVENT, nt.base.names.ABORT, Init {})
+    }
+    for v in kept { Js.drop_value(v) }
+}
+
+/// The signal an argument is, or `None`.
+pub fn signal_id(a: Arg) -> Option<u32> { if a.kind == OBJECT && a.len == ABORT_SIGNAL + 1 { .Some(a.at) } else { .None } }
+
+/// `AbortSignal.any`: aborts as soon as one of the signals does.
+priv fn any_signal(c: Call, list: Arg) needs { Js } {
+    let h = c.host
+    let wrong = "Failed to execute 'any' on 'AbortSignal': "
+    if list.handle == 0 { return Js.throw_type("${wrong}The provided value cannot be converted to a sequence.") }
+    let bytes = std.bytes.Bytes.new()
+    let .Some(count) = get_property(c, list, "length", mut bytes) else { return }
+    let given: Vec<(u32, Value)> = []
+    for i in 0..std.num.max(to_long(count.number), 0).to_u64() {
+        let .Some(item) = get_property(c, list, "$i", mut bytes) else { return }
+        let .Some(id) = signal_id(item) else { return Js.throw_type("${wrong}Failed to convert value to 'AbortSignal'.") }
+        given.push((id, Value { raw: item.handle }))
+    }
+    let made = h.realm({ mut r => r.signals.add(false) }) ?? 0
+    let signal = signal_value(c.world, made)
+    for (id, _) in given {
+        let reason = h.realm({ mut r => if r.signals.is_aborted(id) { Option.Some(r.signals.rows[id.to_u64()].reason) } else { Option.None } })
+        if reason is .Some(.Some(v)) {
+            set_reason(h, c.world, made, v)
+            return ret_owned(signal)
+        }
+    }
+    let sources = h.realm() { mut r =>
+        let out: Vec<u32> = []
+        for (id, _) in given {
+            // A dependent signal stands for what it depends on.
+            let from: Vec<u32> = [id]
+            if r.signals.rows[id.to_u64()].composite { from = r.signals.rows[id.to_u64()].sources.clone() }
+            for s in from { if !out.contains(s) { out.push(s) } }
+        }
+        for s in out { r.signals.rows[s.to_u64()].dependents.push(made) }
+        r.signals.rows[made.to_u64()].composite = true
+        r.signals.rows[made.to_u64()].sources = out.clone()
+        out
+    }
+    // Its listeners must be called even if the page keeps only a source.
+    for s in sources ?? [] {
+        let source = signal_value(c.world, s)
+        let _ = Js.keep_on(source, signal)
+        Js.drop_value(source)
+    }
+    ret_owned(signal)
+}

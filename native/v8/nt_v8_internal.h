@@ -1,0 +1,147 @@
+#pragma once
+// The shim is compiled against V8's headers and the platform's own C++ library, while the V8
+// archive carries Chromium's libc++ under the inline namespace std::__Cr. A V8 function whose
+// signature names a std type therefore does not link here (it never links wrongly). For those, the
+// shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "nt_v8.h"
+#include "v8.h"
+
+using v8::Local;
+using v8::Value;
+
+struct World;
+struct Inspector;
+
+struct Wrapper {
+  v8::Global<v8::Object> handle;
+  World *world;
+  bool is_node;
+  uint32_t id, extra;  // a node's generation, or an object's interface
+};
+struct Tree {
+  v8::Global<v8::Set> members;  // weak
+  World *world;
+  uint64_t root;
+  uint32_t size;
+};
+// How many worlds hold something, and whether its death was already queued.
+struct Holders { uint32_t worlds; bool queued; };
+
+struct Method {
+  nt_v8_rt *rt;
+  uint32_t kind, op, iface;
+  std::string name;
+  std::string args;  // one letter per declared argument
+  uint32_t required;
+  bool rest;
+};
+struct Accessor {
+  std::string name;
+  v8::Global<v8::FunctionTemplate> get, set;
+};
+struct Interface {
+  std::string name;
+  int32_t parent;
+  v8::Global<v8::FunctionTemplate> tmpl;
+  Method *construct = nullptr;
+  std::deque<Accessor> accessors;
+  Method *traps[NT_V8_NAMED_KEYS + 1] = {};
+};
+
+struct Slot {
+  v8::Global<v8::Data> value;
+  v8::Global<v8::Map> owner;  // weak; what holds a value of keep_on
+  uint32_t uses = 1;
+  bool live = false, root = true;
+};
+struct Temp { uint32_t serial; const void *where; };
+
+struct World {
+  nt_v8_rt *rt;
+  uint32_t id;
+  std::string name;
+  v8::Global<v8::Context> context;
+  v8::Global<v8::Map> held;  // what the global object holds
+  v8::Global<v8::Function> dom_exception;
+  std::vector<Wrapper *> nodes;  // by node id
+  std::unordered_map<uint64_t, Wrapper *> objects;
+  std::unordered_map<uint64_t, Tree *> trees;
+};
+struct Failure {
+  v8::Global<Value> value;
+  std::string message, url, stack;
+  uint32_t line = 0, column = 0;
+};
+struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+struct Frame {
+  const Method *method;  // or NULL for a plain function
+  World *world;
+  v8::ReturnValue<Value> *rv;
+  Local<v8::Object> fresh = {};  // the object under construction, until it has an identity
+  uint32_t fresh_iface = 0;
+  bool answered = false;
+  Frame *outer = nullptr;
+};
+struct Module {
+  v8::Global<v8::Module> handle;
+  uint32_t world;
+  std::string url;                          // for import.meta
+  std::vector<v8::Global<v8::Module>> to;  // until it is linked
+};
+
+struct nt_v8_rt {
+  v8::Isolate *iso;
+  nt_v8_host host;
+  uint64_t user;
+  std::deque<Method> methods;  // stable addresses
+  std::deque<Interface> interfaces;
+  int32_t window = -1;
+  std::vector<std::unique_ptr<World>> worlds;
+  std::deque<Slot> slots;
+  std::vector<uint32_t> free_slots;
+  uint64_t roots = 0;
+  std::vector<Temp> temps;
+  uint32_t serial = 0;
+  Frame *frame = nullptr;
+  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
+  std::vector<uint64_t> dead_objects, dead_trees;
+  std::unordered_multimap<int, Module> modules;  // by identity hash
+  Failure failure;
+  std::deque<Report> reports;
+  Report taken;
+  std::string lent;
+  Inspector *inspector = nullptr;
+  nt_v8_pause pause = nullptr;
+};
+
+// Entered around everything that is not already inside a host call of the right world.
+struct Enter {
+  v8::Isolate::Scope isolate;
+  v8::HandleScope handles;
+  explicit Enter(nt_v8_rt *rt) : isolate(rt->iso), handles(rt->iso) {}
+};
+
+template <class T>
+inline const void *raw(Local<T> v) {
+  static_assert(sizeof(Local<T>) == sizeof(void *));
+  const void *p;
+  memcpy(&p, &v, sizeof p);
+  return p;
+}
+[[noreturn]] void nt_die(const char *);
+World *nt_world(nt_v8_rt *, uint32_t);
+inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t n, v8::NewStringType t = v8::NewStringType::kNormal) {
+  if (n > size_t(v8::String::kMaxLength)) return {};
+  return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
+}
+void nt_inspector_world(nt_v8_rt *, World *, bool open);
+void nt_inspector_free(nt_v8_rt *);
