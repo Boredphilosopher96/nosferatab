@@ -1,0 +1,810 @@
+/// Selector parsing with the rules of Blink's `css_selector_parser.cc`. The odd refusals are
+/// Chromium's: checked by trying them there.
+namespace nt.css
+
+/// What `&` and a leading combinator mean where a selector stands.
+@derive(Copy, Eq, Show)
+pub enum Nest {
+    /// Top level, and `querySelector()`. `&` is the scope root.
+    None
+    /// Inside a style rule with this selector list.
+    Rule(List)
+    /// Inside `@scope`.
+    Scope
+}
+
+@derive(Copy)
+priv struct Mode {
+    nest: Nest
+    /// The start of a style rule's selector, where nesting may add `&`.
+    implicit: bool
+    /// Drops what it doesn't know instead of failing, as `:is()` does.
+    forgiving: bool
+    /// Inside `:has()` directly.
+    relative: bool
+    in_has: bool
+    compound_only: bool
+    no_element: bool
+    /// The pseudo-element that these selectors describe, which limits what they may say.
+    after: Pseudo
+    depth: u32
+}
+
+/// Selectors inside selectors stop here, since parsing and matching both recurse.
+priv const MAX_DEPTH: u32 = 32
+/// A longer selector is refused: matching recurses once for each compound.
+priv const MAX_COMPOUNDS: u64 = 512
+
+@derive(Copy)
+priv struct Mark { from: u32, comb: Combinator }
+
+@derive(Copy)
+pub struct Prefix { pub name: nt.base.Atom, pub ns: u32 }
+
+/// Collects the selectors of one sheet. The scratch columns work as stacks, so that a sheet of
+/// thousands of selectors allocates only when a column grows.
+pub struct SelectorBuilder {
+    pub set: SelectorSet
+    pub quirks: bool
+    /// The user agent sheet, which may use internal pseudo names.
+    pub internal: bool
+    pub prefixes: Vec<Prefix>
+    pub default_ns: u32
+    priv simples: Vec<Simple>
+    priv marks: Vec<Mark>
+    priv lists: Vec<Complex>
+    priv parents: u64
+}
+
+pub fn SelectorBuilder.new(quirks: bool, internal: bool) -> SelectorBuilder {
+    SelectorBuilder {
+        set: SelectorSet.new(), quirks, internal, prefixes: [], default_ns: NS_ANY
+        simples: [], marks: [], lists: [], parents: 0
+    }
+}
+
+/// A token of lookahead over the source.
+@derive(Copy)
+pub struct Cursor {
+    text: view str
+    t: Tokenizer
+    k: Token
+    /// Whether the last [[Cursor.skip_space]] found any.
+    spaced: bool
+}
+
+pub fn Cursor.over(text: view str, span: Span) -> Cursor {
+    let t = Tokenizer.over(text, span)
+    let k = t.next()
+    Cursor { text, t, k, spaced: false }
+}
+
+pub fn Cursor.kind(c: Cursor) -> Tok { c.k.kind }
+pub fn Cursor.step(mut c: Cursor) { c.k = c.t.next() }
+pub fn Cursor.skip_space(mut c: Cursor) {
+    c.spaced = c.k.kind == .Whitespace
+    while c.k.kind == .Whitespace { c.k = c.t.next() }
+}
+pub fn Cursor.is_delim(c: Cursor, d: u8) -> bool { c.k.kind == .Delim && c.k.delim == d }
+priv fn Cursor.at_close(c: Cursor) -> bool { c.k.kind == .RParen || c.k.kind == .Eof }
+pub fn Cursor.value(c: Cursor) -> str { text_of(c.t.src, c.k) }
+
+/// Steps over a component value: one token, or a whole block or function.
+pub fn Cursor.skip_value(mut c: Cursor) {
+    let depth: u64 = 0
+    while true {
+        match c.k.kind {
+            .Eof => return
+            .LParen | .LBracket | .LBrace | .Function => { depth += 1 }
+            .RParen | .RBracket | .RBrace => { if depth > 0 { depth -= 1 } }
+            _ => {}
+        }
+        c.step()
+        if depth == 0 { return }
+    }
+}
+
+pub fn Cursor.atom(c: Cursor, mut names: nt.base.Atoms) -> nt.base.Atom {
+    if c.k.flags & ESCAPED != 0 { return names.intern(c.value()) }
+    names.intern(c.text[c.k.text.to_u64()..c.k.text_end.to_u64()])
+}
+
+/// The token's text in ASCII lowercase.
+pub fn Cursor.lower_atom(c: Cursor, mut names: nt.base.Atoms) -> nt.base.Atom {
+    if c.k.flags & ESCAPED == 0 {
+        let upper = false
+        for i in c.k.text.to_u64()..c.k.text_end.to_u64() {
+            if c.t.src[i] >= 'A' && c.t.src[i] <= 'Z' { upper = true }
+        }
+        if !upper { return c.atom(mut names) }
+    }
+    names.intern(std.text.ascii_lower_str(c.value()))
+}
+
+/// Parses the selectors of a style rule or of `querySelector()`. `None` if any of them is invalid.
+pub fn SelectorBuilder.parse(mut b: SelectorBuilder, mut names: nt.base.Atoms, text: view str, span: Span, nest: Nest) -> Option<List> {
+    b.parse_as(mut names, text, span, nest, true)
+}
+
+/// Parses the selectors in the prelude of `@scope`, where a pseudo-element is invalid.
+pub fn SelectorBuilder.parse_scope(mut b: SelectorBuilder, mut names: nt.base.Atoms, text: view str, span: Span, nest: Nest) -> Option<List> {
+    b.parse_as(mut names, text, span, nest, false)
+}
+
+/// A list that matches the scope root with no specificity, for declarations directly in `@scope`.
+pub fn SelectorBuilder.scope_list(mut b: SelectorBuilder) -> List {
+    let from = b.set.simples.len().to_u32()
+    b.set.simples.push(Simple { flags: LAST, ..simple(.Parent) })
+    let at = b.set.complexes.len().to_u32()
+    b.set.complexes.push(Complex {
+        from, to: from + 1, specificity: 0, key: Key { kind: .Universal, name: nt.base.Atom.none() }
+        pseudo: .None, pseudo_arg: nt.base.Atom.none(), ancestors: [0, 0, 0]
+    })
+    List { from: at, to: at + 1 }
+}
+
+priv fn SelectorBuilder.parse_as(mut b: SelectorBuilder, mut names: nt.base.Atoms, text: view str, span: Span, nest: Nest, style: bool) -> Option<List> {
+    let c = Cursor.over(text, span)
+    let m = Mode {
+        nest, implicit: nest != .None, forgiving: false, relative: false, in_has: false, compound_only: false
+        no_element: !style, after: .None, depth: 0
+    }
+    let simples = b.simples.len()
+    let marks = b.marks.len()
+    let lists = b.lists.len()
+    let r = parse_list(mut b, mut names, mut c, m)
+    b.simples.truncate(simples)
+    b.marks.truncate(marks)
+    b.lists.truncate(lists)
+    if c.k.kind != .Eof { return .None }
+    r
+}
+
+/// Reads up to a `)` or the end, and leaves the cursor there.
+priv fn parse_list(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode) -> Option<List> {
+    if m.depth > MAX_DEPTH { return .None }
+    let base = b.lists.len()
+    while true {
+        c.skip_space()
+        let at = c.t.at
+        let k = c.k
+        let simples = b.simples.len()
+        let marks = b.marks.len()
+        let ok = parse_complex(mut b, mut names, mut c, m)
+        b.simples.truncate(simples)
+        b.marks.truncate(marks)
+        if ok {
+            c.skip_space()
+            if !c.at_close() && c.k.kind != .Comma {
+                b.lists.truncate(b.lists.len() - 1)
+                ok = false
+            }
+        }
+        if !ok {
+            if !m.forgiving {
+                b.lists.truncate(base)
+                return .None
+            }
+            c.t.at = at
+            c.k = k
+            while !c.at_close() && c.k.kind != .Comma { c.skip_value() }
+        }
+        if c.k.kind != .Comma { break }
+        c.step()
+    }
+    let from = b.set.complexes.len().to_u32()
+    for i in base..b.lists.len() {
+        let x = b.lists[i]
+        b.set.complexes.push(x)
+    }
+    b.lists.truncate(base)
+    .Some(List { from, to: b.set.complexes.len().to_u32() })
+}
+
+/// Reads a combinator. White space alone is one only when a compound follows.
+priv fn combinator(mut c: Cursor) -> Combinator {
+    let space = c.k.kind == .Whitespace
+    c.skip_space()
+    let comb: Combinator = if c.is_delim('>') { .Child } else if c.is_delim('+') { .NextSibling } else if c.is_delim('~') { .LaterSibling } else { .None }
+    if comb != .None {
+        c.step()
+        c.skip_space()
+        return comb
+    }
+    if space && !c.at_close() && c.k.kind != .Comma { .Descendant } else { .None }
+}
+
+/// Reads one selector and pushes it on `b.lists`.
+priv fn parse_complex(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode) -> bool {
+    let first = b.marks.len()
+    let parents = b.parents
+    let lead: Combinator = .None
+    if m.relative || m.implicit {
+        lead = combinator(mut c)
+        if lead == .Descendant { return false }
+    }
+    let element: Pseudo = .None
+    let arg = nt.base.Atom.none()
+    let comb: Combinator = .None
+    while true {
+        if b.marks.len() - first >= MAX_COMPOUNDS { return false }
+        b.marks.push(Mark { from: b.simples.len().to_u32(), comb })
+        let .Some(end) = parse_compound(mut b, mut names, mut c, m) else { return false }
+        element = end.element
+        arg = end.arg
+        comb = combinator(mut c)
+        if comb == .None { break }
+        if element != .None || m.compound_only { return false }
+    }
+    // The compounds go out from right to left.
+    let from = b.set.simples.len().to_u32()
+    let stop = b.simples.len()
+    let i = b.marks.len()
+    while i > first {
+        i -= 1
+        let mark = b.marks[i]
+        for j in mark.from.to_u64()..stop {
+            let s = b.simples[j]
+            b.set.simples.push(s)
+        }
+        stop = mark.from.to_u64()
+        end_compound(mut b.set, mark.comb)
+    }
+    let prefix: Option<Simple> = if m.relative { .Some(simple(.Anchor)) } else if !m.implicit { .None } else {
+        match m.nest {
+            .Rule(l) if lead != .None || b.parents == parents => .Some(Simple { a: l.from, b: l.to, ..simple(.Parent) })
+            .Scope if lead != .None => .Some(simple(.Parent))
+            _ => .None
+        }
+    }
+    if prefix is .Some(p) {
+        let last = b.set.simples.len() - 1
+        b.set.simples[last].comb = if lead == .None { .Descendant } else { lead }
+        b.set.simples.push(p)
+        end_compound(mut b.set, .None)
+    }
+    let x = Complex {
+        from, to: b.set.simples.len().to_u32(), specificity: 0, key: Key { kind: .Universal, name: nt.base.Atom.none() }
+        pseudo: element, pseudo_arg: arg, ancestors: [0, 0, 0]
+    }
+    x.specificity = specificity(b.set, x)
+    x.key = key_of(b.set, x)
+    if !b.quirks { x.ancestors = ancestors_of(b.set, x) }
+    b.lists.push(x)
+    true
+}
+
+priv fn end_compound(mut set: SelectorSet, comb: Combinator) {
+    let last = set.simples.len() - 1
+    set.simples[last].comb = comb
+    set.simples[last].flags = set.simples[last].flags | LAST
+}
+
+priv fn simple(kind: SimpleKind) -> Simple {
+    Simple { name: nt.base.Atom.none(), a: 0, b: 0, kind, comb: .None, flags: 0, pseudo: .None }
+}
+
+/// The pseudo-element a compound ends with.
+@derive(Copy)
+priv struct End { element: Pseudo, arg: nt.base.Atom }
+
+priv fn parse_compound(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode) -> Option<End> {
+    let start = b.simples.len()
+    let end = End { element: m.after, arg: nt.base.Atom.none() }
+    let typed = false
+    if m.after == .None {
+        match type_selector(mut b, mut names, mut c) {
+            .Some(found) => { typed = found }
+            .None => return .None
+        }
+    }
+    while true {
+        let plain = end.element == .None
+        match c.k.kind {
+            .Hash if plain => {
+                if c.k.flags & IS_ID == 0 { return .None }
+                let name = c.atom(mut names)
+                b.simples.push(Simple { name, ..simple(.Id) })
+                c.step()
+            }
+            .LBracket if plain => { if !attribute(mut b, mut names, mut c) { return .None } }
+            .Delim if plain && c.k.delim == '.' => {
+                c.step()
+                if c.k.kind != .Ident { return .None }
+                let name = c.atom(mut names)
+                b.simples.push(Simple { name, ..simple(.Class) })
+                c.step()
+            }
+            .Delim if plain && c.k.delim == '&' => {
+                c.step()
+                b.parents += 1
+                let l = if m.nest is .Rule(l) { l } else { List.none() }
+                b.simples.push(Simple { a: l.from, b: l.to, ..simple(.Parent) })
+            }
+            .Colon => { if !pseudo(mut b, mut names, mut c, m, mut end) { return .None } }
+            _ => break
+        }
+    }
+    if b.simples.len() == start { return .None }
+    // `*` says nothing beside another selector. A default namespace applies where no type is written.
+    if typed && b.simples.len() > start + 1 && b.simples[start].kind == .Universal && b.simples[start].b == NS_ANY {
+        let _ = b.simples.remove(start) ?? simple(.Universal)
+    } else if !typed && b.default_ns != NS_ANY && m.after == .None && m.depth == 0 {
+        b.simples.push(Simple { b: b.default_ns, ..simple(.Universal) })
+    }
+    if end.element == m.after { end.element = .None }
+    .Some(end)
+}
+
+/// Reads `a`, `*`, `ns|a` and the like. Answers whether there was one, or `None` if it is invalid.
+priv fn type_selector(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor) -> Option<bool> {
+    let ns = b.default_ns
+    let k = c.k
+    let bar = c.is_delim('|')
+    if k.kind != .Ident && !c.is_delim('*') && !bar { return .Some(false) }
+    let after = c
+    after.step()
+    if bar || after.is_delim('|') {
+        if bar { ns = NS_NEVER } else if k.kind == .Delim { ns = NS_ANY } else {
+            let prefix = c.atom(mut names)
+            let found = false
+            for p in b.prefixes {
+                if p.name == prefix { ns = p.ns; found = true }
+            }
+            if !found { return .None }
+        }
+        if !bar { c.step() }
+        c.step()
+        if c.k.kind != .Ident && !c.is_delim('*') { return .None }
+    }
+    if c.k.kind == .Ident {
+        let name = c.lower_atom(mut names)
+        b.simples.push(Simple { name, b: ns, ..simple(.Tag) })
+    } else { b.simples.push(Simple { b: ns, ..simple(.Universal) }) }
+    c.step()
+    .Some(true)
+}
+
+/// HTML attributes whose values selectors compare without case, from the HTML standard.
+priv const FOLDED: [str; 46] = [
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked", "clear", "codetype"
+    "color", "compact", "declare", "defer", "dir", "direction", "disabled", "enctype", "face", "frame"
+    "hreflang", "http-equiv", "lang", "language", "link", "media", "method", "multiple", "nohref", "noresize"
+    "noshade", "nowrap", "readonly", "rel", "rev", "rules", "scope", "scrolling", "selected", "shape"
+    "target", "text", "type", "valign", "valuetype", "vlink"
+]
+
+priv fn attribute(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor) -> bool {
+    c.step()
+    c.skip_space()
+    // The tree has no attribute namespaces: only `|a` and `*|a` have a meaning here.
+    if c.is_delim('*') {
+        c.step()
+        if !c.is_delim('|') { return false }
+    }
+    if c.is_delim('|') { c.step() }
+    if c.k.kind != .Ident { return false }
+    let s = Simple { name: c.lower_atom(mut names), a: c.atom(mut names).raw, ..simple(.Attr) }
+    c.step()
+    c.skip_space()
+    let op = match c.k.kind {
+        .RBracket | .Eof => OP_EXISTS
+        .Delim if c.k.delim == '=' => OP_EQUALS
+        .IncludeMatch => OP_INCLUDES
+        .DashMatch => OP_DASH
+        .PrefixMatch => OP_PREFIX
+        .SuffixMatch => OP_SUFFIX
+        .SubstringMatch => OP_CONTAINS
+        _ => return false
+    }
+    s.flags = op
+    if op != OP_EXISTS {
+        c.step()
+        c.skip_space()
+        if c.k.kind != .Ident && c.k.kind != .String { return false }
+        s.b = b.set.values.len().to_u32()
+        b.set.values.push(c.value())
+        c.step()
+        c.skip_space()
+        if c.k.kind == .Ident {
+            if !text_is(c.t.src, c.k, "i") { return false }
+            s.flags = s.flags | FOLD
+            c.step()
+            c.skip_space()
+        }
+        let name = names.text(s.name)
+        for f in FOLDED {
+            if name == f { s.flags = s.flags | FOLD_HTML }
+        }
+    }
+    if c.k.kind != .RBracket && c.k.kind != .Eof { return false }
+    c.step()
+    b.simples.push(s)
+    true
+}
+
+priv fn find_pseudo(name: view str, function: bool) -> Option<(Pseudo, Shape)> {
+    let lo: u64 = 0
+    let hi = PSEUDOS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if PSEUDOS[mid].text < name { lo = mid + 1 } else { hi = mid }
+    }
+    // `:host` and `::cue` exist with and without an argument.
+    for i in lo..std.num.min(lo + 2, PSEUDOS.len()) {
+        if PSEUDOS[i].text != name { break }
+        let s = PSEUDOS[i].shape
+        if (s == .ClassFn || s == .ElementFn) == function { return .Some((PSEUDOS[i].pseudo, s)) }
+    }
+    .None
+}
+
+priv fn is_legacy(p: Pseudo) -> bool { p is .Before | .After | .FirstLine | .FirstLetter }
+
+priv fn pseudo(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode, mut end: End) -> bool {
+    c.step()
+    let double = c.k.kind == .Colon
+    if double { c.step() }
+    let function = c.k.kind == .Function
+    if c.k.kind != .Ident && !function { return false }
+    let text = std.text.ascii_lower_str(c.value())
+    let found = find_pseudo(text, function)
+    let p: Pseudo = .None
+    let element = double
+    if found is .Some(f) {
+        p = f.0
+        let is_element = f.1 == .Element || f.1 == .ElementFn
+        if is_element && !double {
+            if !is_legacy(p) || function { return false }
+            element = true
+        }
+        if !is_element && double { return false }
+    } else if !function && double && (text.starts_with("-webkit-") || b.internal) { p = .Vendor } else if !function && !double && b.internal { p = .Internal } else { return false }
+    let name = names.intern(text)
+    c.step()
+    if !element {
+        if end.element != .None && !class_after(end.element, p) { return false }
+        return pseudo_class(mut b, mut names, mut c, m, end.element, p, name, function)
+    }
+    if m.no_element || !element_after(end.element, p) { return false }
+    let s = Simple { pseudo: p, ..simple(.PseudoElement) }
+    let arg = if p == .Vendor { name } else { nt.base.Atom.none() }
+    if function { if !element_argument(mut b, mut names, mut c, m, p, mut s, mut arg) { return false } }
+    b.simples.push(s)
+    end = End { element: p, arg }
+    true
+}
+
+/// Reads the argument of a functional pseudo-element, with its `)`.
+priv fn element_argument(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode, p: Pseudo, mut s: Simple, mut arg: nt.base.Atom) -> bool {
+    c.skip_space()
+    if p == .Slotted || p == .Cue {
+        let sub = Mode { implicit: false, forgiving: false, relative: false, compound_only: true, no_element: true, after: .None, depth: m.depth + 1, ..m }
+        let .Some(l) = parse_list(mut b, mut names, mut c, sub) else { return false }
+        if p == .Slotted && l.to - l.from != 1 { return false }
+        s.a = l.from
+        s.b = l.to
+    } else {
+        let start = c.k.start
+        let stop = c.k.end
+        if p == .Part {
+            if c.k.kind != .Ident { return false }
+            while c.k.kind == .Ident {
+                stop = c.k.end
+                c.step()
+                c.skip_space()
+            }
+        } else {
+            let star = c.is_delim('*') && p != .Highlight && p != .Picker
+            let class = c.is_delim('.') && is_transition(p)
+            if !star && !class && c.k.kind != .Ident { return false }
+            if p == .Picker && !text_is(c.t.src, c.k, "select") { return false }
+            if p == .ScrollButton && !star && !is_direction(c) { return false }
+            if !class { c.step() }
+            // `::view-transition-group(name.class)`
+            while is_transition(p) && c.is_delim('.') {
+                c.step()
+                if c.k.kind != .Ident { return false }
+                stop = c.k.end
+                c.step()
+            }
+            c.skip_space()
+        }
+        arg = names.intern(c.text[start.to_u64()..stop.to_u64()])
+    }
+    if !c.at_close() { return false }
+    c.step()
+    true
+}
+
+priv fn is_transition(p: Pseudo) -> bool {
+    p is .ViewTransitionGroup | .ViewTransitionOld | .ViewTransitionNew | .ViewTransitionImagePair | .ViewTransitionGroupChildren
+}
+
+priv fn is_direction(c: Cursor) -> bool {
+    let known: [str; 8] = ["up", "down", "left", "right", "block-start", "block-end", "inline-start", "inline-end"]
+    for k in known {
+        if text_is(c.t.src, c.k, k) { return true }
+    }
+    false
+}
+
+priv fn pseudo_class(mut b: SelectorBuilder, mut names: nt.base.Atoms, mut c: Cursor, m: Mode, after: Pseudo, p: Pseudo, name: nt.base.Atom, function: bool) -> bool {
+    let s = Simple { pseudo: p, ..simple(.PseudoClass) }
+    if p == .Internal { s.name = name }
+    if !function {
+        b.simples.push(s)
+        return true
+    }
+    let sub = Mode { implicit: false, forgiving: false, relative: false, no_element: true, after, depth: m.depth + 1, ..m }
+    match p {
+        .Is | .Where | .Not | .WebkitAny | .Host | .HostContext | .Has => {
+            if p == .Is || p == .Where { sub.forgiving = true }
+            if p == .WebkitAny || p == .Host || p == .HostContext { sub.compound_only = true }
+            if p == .Has {
+                if m.in_has { return false }
+                sub.in_has = true
+                sub.relative = true
+            }
+            let .Some(l) = parse_list(mut b, mut names, mut c, sub) else { return false }
+            if (p == .Host || p == .HostContext) && l.to - l.from != 1 { return false }
+            s.a = l.from
+            s.b = l.to
+        }
+        .NthChild | .NthLastChild | .NthOfType | .NthLastOfType => {
+            c.skip_space()
+            let .Some(nth) = an_plus_b(mut c) else { return false }
+            if c.k.kind == .Whitespace { c.skip_space() }
+            if !c.at_close() {
+                let of = c.spaced && c.k.kind == .Ident && text_is(c.t.src, c.k, "of")
+                if !of || p == .NthOfType || p == .NthLastOfType { return false }
+                c.step()
+                let .Some(l) = parse_list(mut b, mut names, mut c, sub) else { return false }
+                nth.of = l
+            }
+            s.a = b.set.nths.len().to_u32()
+            b.set.nths.push(nth)
+        }
+        .ActiveViewTransitionType => {
+            while true {
+                c.skip_space()
+                if c.k.kind != .Ident { return false }
+                c.step()
+                c.skip_space()
+                if c.k.kind != .Comma { break }
+                c.step()
+            }
+        }
+        _ => {
+            // :lang(), :dir() and :state() take one name.
+            c.skip_space()
+            if c.k.kind != .Ident { return false }
+            s.name = if p == .State { c.atom(mut names) } else { c.lower_atom(mut names) }
+            c.step()
+            c.skip_space()
+        }
+    }
+    if !c.at_close() { return false }
+    c.step()
+    b.simples.push(s)
+    true
+}
+
+/// Whether Chromium lets pseudo-class `p` follow pseudo-element `e`. Found by trying every pair.
+priv fn class_after(e: Pseudo, p: Pseudo) -> bool {
+    if e == .Column { return false }
+    if p is .Is | .Where | .Not | .WebkitAny { return true }
+    let action = p is .Hover | .Active | .Focus | .FocusVisible | .FocusWithin
+    match e {
+        .Cue | .FileSelectorButton | .Vendor => action
+        .WebkitScrollbar | .WebkitScrollbarThumb | .WebkitScrollbarButton | .WebkitScrollbarTrack | .WebkitScrollbarTrackPiece | .WebkitScrollbarCorner | .WebkitResizer => {
+            is_scrollbar_class(p) || p is .Active | .Hover | .Enabled | .Disabled | .WindowInactive
+        }
+        .DetailsContent | .PermissionIcon | .Part | .Picker => {
+            !is_scrollbar_class(p) && !(p is .Current | .Empty | .FirstChild | .LastChild | .OnlyChild | .FirstOfType | .LastOfType | .OnlyOfType | .Root | .Scope | .Host | .HostContext | .Has | .NthChild | .NthLastChild | .NthOfType | .NthLastOfType)
+        }
+        .ScrollMarker => action || p is .TargetCurrent | .TargetBefore | .TargetAfter
+        .ScrollMarkerGroup => p is .Hover | .FocusWithin
+        .ScrollButton => action || p is .Enabled | .Disabled
+        .SearchText => p == .Current
+        .Selection => p == .WindowInactive
+        .ViewTransitionGroup | .ViewTransitionOld | .ViewTransitionNew | .ViewTransitionImagePair | .ViewTransitionGroupChildren => p == .OnlyChild
+        _ => false
+    }
+}
+
+priv fn is_scrollbar_class(p: Pseudo) -> bool {
+    p is .CornerPresent | .Decrement | .DoubleButton | .End | .Horizontal | .Increment | .NoButton | .SingleButton | .Start | .Vertical
+}
+
+/// Whether pseudo-element `p` may follow pseudo-element `e`.
+priv fn element_after(e: Pseudo, p: Pseudo) -> bool {
+    match e {
+        .None => true
+        .Before | .After => p == .Marker
+        .Column => p == .ScrollMarker
+        .DetailsContent | .PermissionIcon | .Part | .Picker => !(p is .Part | .Slotted | .Cue)
+        .Slotted => {
+            p is .After | .Backdrop | .Before | .Checkmark | .DetailsContent | .FileSelectorButton | .InterestButton | .Marker | .PermissionIcon | .PickerIcon | .Placeholder | .ScrollMarker | .ScrollMarkerGroup | .ViewTransition | .Picker | .ScrollButton || is_transition(p)
+        }
+        _ => false
+    }
+}
+
+/// Reads `An+B` from css-syntax, whose tokens cut it in surprising places: `n-1` is one name.
+priv fn an_plus_b(mut c: Cursor) -> Option<Nth> {
+    let of = List.none()
+    let src = c.t.src
+    let k = c.k
+    if k.kind == .Number {
+        if k.flags & INTEGER == 0 { return .None }
+        c.step()
+        return .Some(Nth { step: 0, offset: k.num.to_i32(), of })
+    }
+    if k.kind == .Ident && text_is(src, k, "odd") {
+        c.step()
+        return .Some(Nth { step: 2, offset: 1, of })
+    }
+    if k.kind == .Ident && text_is(src, k, "even") {
+        c.step()
+        return .Some(Nth { step: 2, offset: 0, of })
+    }
+    // The part from `n` on, and the step before it.
+    let step: i32 = 1
+    let tail = ""
+    if k.kind == .Dimension {
+        if k.flags & INTEGER == 0 { return .None }
+        step = k.num.to_i32()
+        tail = c.value()
+    } else {
+        if c.is_delim('+') {
+            c.step()
+            if c.k.kind != .Ident { return .None }
+            tail = c.value()
+        } else {
+            if k.kind != .Ident { return .None }
+            tail = c.value()
+            if tail.starts_with("-") {
+                step = -1
+                tail = tail[1..].clone()
+            }
+        }
+    }
+    c.step()
+    let t: [u8] = tail
+    if t.len() == 0 || t[0] | 32 != 'n' { return .None }
+    if t.len() > 1 {
+        if t[1] != '-' { return .None }
+        if t.len() > 2 {
+            // `n-3`
+            for i in 2..t.len() {
+                if t[i] < '0' || t[i] > '9' { return .None }
+            }
+            let v = std.num.parse_f64(tail[1..]) ?? 0.0
+            return .Some(Nth { step, offset: v.to_i32(), of })
+        }
+        // `n- 3`
+        c.skip_space()
+        if c.k.kind != .Number || c.k.flags & INTEGER == 0 || c.k.flags & SIGNED != 0 { return .None }
+        let v = c.k.num
+        c.step()
+        return .Some(Nth { step, offset: (-v).to_i32(), of })
+    }
+    // Leaves `spaced` as it is here, for the `of` that may follow.
+    c.skip_space()
+    let sign: f64 = if c.is_delim('+') { 1.0 } else if c.is_delim('-') { -1.0 } else { 0.0 }
+    if sign != 0.0 {
+        c.step()
+        c.skip_space()
+        if c.k.kind != .Number || c.k.flags & SIGNED != 0 { return .None }
+    }
+    if c.k.kind != .Number {
+        return .Some(Nth { step, offset: 0, of })
+    }
+    if c.k.flags & INTEGER == 0 || sign == 0.0 && c.k.flags & SIGNED == 0 { return .None }
+    let v = c.k.num
+    c.step()
+    .Some(Nth { step, offset: (if sign < 0.0 { -v } else { v }).to_i32(), of })
+}
+
+// What a finished selector says about itself
+
+/// Adds two specificities. Each part stops at 255, as Blink's does.
+priv fn add_specificity(a: u32, b: u32) -> u32 {
+    let ids = std.num.min((a >> 16) + (b >> 16), 255)
+    let classes = std.num.min((a >> 8 & 255) + (b >> 8 & 255), 255)
+    let types = std.num.min((a & 255) + (b & 255), 255)
+    ids << 16 | classes << 8 | types
+}
+
+pub fn SelectorSet.max_specificity(set: SelectorSet, l: List) -> u32 {
+    let most: u32 = 0
+    for i in l.from.to_u64()..l.to.to_u64() { most = std.num.max(most, set.complexes[i].specificity) }
+    most
+}
+
+priv fn specificity(set: SelectorSet, x: Complex) -> u32 {
+    let sum: u32 = 0
+    for i in x.from.to_u64()..x.to.to_u64() {
+        let s = set.simples[i]
+        let l = List { from: s.a, to: s.b }
+        let one = match s.kind {
+            .Tag => 1
+            .Universal | .Anchor => 0
+            .Id => 0x10000
+            .Class | .Attr => 0x100
+            .Parent => set.max_specificity(l)
+            .PseudoElement => if s.pseudo == .Slotted || s.pseudo == .Cue { add_specificity(1, set.max_specificity(l)) } else { 1 }
+            .PseudoClass => match s.pseudo {
+                .Where => 0
+                .Is | .Not | .Has | .WebkitAny => set.max_specificity(l)
+                .Host | .HostContext => add_specificity(0x100, set.max_specificity(l))
+                .NthChild | .NthLastChild => add_specificity(0x100, set.max_specificity(set.nths[s.a.to_u64()].of))
+                _ => 0x100
+            }
+        }
+        sum = add_specificity(sum, one)
+    }
+    sum
+}
+
+priv fn rank(k: KeyKind) -> u32 {
+    match k { .Id => 4, .Class => 3, .Attr => 2, .Tag => 1, .Universal => 0 }
+}
+
+/// The most telling name that one compound requires. `from` is its first simple selector.
+priv fn compound_key(set: SelectorSet, from: u64) -> Key {
+    let best = Key { kind: .Universal, name: nt.base.Atom.none() }
+    let i = from
+    while true {
+        let s = set.simples[i]
+        let one = match s.kind {
+            .Id => Key { kind: .Id, name: s.name }
+            .Class => Key { kind: .Class, name: s.name }
+            .Attr => Key { kind: .Attr, name: s.name }
+            .Tag => Key { kind: .Tag, name: s.name }
+            // A list of one adds what its selector needs.
+            .Parent => only_key(set, s)
+            .PseudoClass if s.pseudo is .Is | .Where | .WebkitAny => only_key(set, s)
+            _ => Key { kind: .Universal, name: nt.base.Atom.none() }
+        }
+        if rank(one.kind) > rank(best.kind) { best = one }
+        if s.flags & LAST != 0 { return best }
+        i += 1
+    }
+    best
+}
+
+priv fn only_key(set: SelectorSet, s: Simple) -> Key {
+    if s.b == s.a + 1 { set.complexes[s.a.to_u64()].key } else { Key { kind: .Universal, name: nt.base.Atom.none() } }
+}
+
+priv fn key_of(set: SelectorSet, x: Complex) -> Key { compound_key(set, x.from.to_u64()) }
+
+/// The hash of a name that an ancestor must have. Never 0.
+@overflow(wrap) pub fn key_hash(k: Key) -> u32 {
+    let salt: u32 = match k.kind { .Id => 0x9e37, .Class => 0x79b9, .Attr => 0x7f4a, .Tag => 0x7c15, .Universal => 0 }
+    let h = (k.name.raw ^ salt << 16) * 0x9e3779b1
+    (h ^ h >> 15) | 1
+}
+
+priv fn ancestors_of(set: SelectorSet, x: Complex) -> [u32; 3] {
+    let out: [u32; 3] = [0, 0, 0]
+    let n: u64 = 0
+    // `& > a` needs what the parent rule needs of its ancestors.
+    let i = x.from.to_u64()
+    while i < x.to.to_u64() && n < 3 {
+        let s = set.simples[i]
+        if s.kind == .Parent && s.b == s.a + 1 {
+            for h in set.complexes[s.a.to_u64()].ancestors {
+                if h != 0 && n < 3 { out[n] = h; n += 1 }
+            }
+        }
+        if s.flags & LAST != 0 && (s.comb == .Descendant || s.comb == .Child) && n < 3 {
+            let k = compound_key(set, i + 1)
+            if k.kind != .Universal && k.kind != .Attr { out[n] = key_hash(k); n += 1 }
+        }
+        i += 1
+    }
+    out
+}
