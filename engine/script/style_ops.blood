@@ -17,68 +17,223 @@ pub const STYLE_NAMED: u32 = 0x50a
 pub const STYLE_NAMED_SET: u32 = 0x50b
 pub const STYLE_KEYS: u32 = 0x50c
 
-/// One property of a `style` attribute.
-pub struct Declared { pub name: str, pub prop: nt.css.PropId, pub value: str, pub important: bool }
+/// One longhand of a `style` attribute or of a rule. `all` counts as one: Chromium writes out some 300
+/// longhands where something overrides a part of it.
+pub struct Declared {
+    pub name: str
+    pub prop: nt.css.PropId
+    /// Without a value the text says it: for custom properties, and with `var()`.
+    pub value: Option<nt.css.Value>
+    pub text: str
+    /// The shorthand that `text` is written for, which holds a `var()`, or 0.
+    pub whole: u16
+    pub important: bool
+}
 
-/// The declarations of a `style` attribute, the last one of each property. Unknown properties are
-/// left out, as Chromium drops them.
-pub fn declared_in(mut names: nt.base.Atoms, text: view str) -> Vec<Declared> {
-    let out: Vec<Declared> = []
-    if text.len() == 0 { return out }
+/// The declarations of a `style` attribute, the last one of each property. Unknown properties and
+/// wrong values are left out, as Chromium drops them.
+pub fn declared_in(mut names: nt.base.Atoms, text: view str, quirks: bool) -> Vec<Declared> { read_declared(mut names, text, quirks, false) }
+
+/// With `keeps_all`, also names and values that are none, such as the descriptors of `@font-face`.
+priv fn read_declared(mut names: nt.base.Atoms, text: view str, quirks: bool, keeps_all: bool) -> Vec<Declared> {
+    let read: Vec<Declared> = []
+    if text.len() == 0 { return read }
     let block = nt.css.Block.parse(mut names, text.to_owned())
     for d in block.decls {
-        if !d.is_custom() && d.prop == nt.css.PropId.unknown() { continue }
-        let name = if d.is_custom() { names.text(d.name).to_owned() } else { d.prop.name() }
-        let value = block.text[d.value.start.to_u64()..d.value.end.to_u64()].clone()
-        declare(mut out, Declared { name: move name, prop: d.prop, value: move value, important: d.is_important() })
+        let is_unknown = !d.is_custom() && d.prop == nt.css.PropId.unknown()
+        if is_unknown && !keeps_all { continue }
+        let name = if d.is_custom() { names.text(d.name).to_owned() } else if is_unknown { std.text.ascii_lower_str(nt.css.decl_name(block.text, d)) } else { d.prop.name() }
+        let raw = block.text[d.value.start.to_u64()..d.value.end.to_u64()].clone()
+        let important = d.is_important()
+        if d.is_custom() || is_unknown {
+            read.push(Declared { name: move name, prop: d.prop, value: .None, text: move raw, whole: 0, important })
+            continue
+        }
+        if d.flags & nt.css.SUBSTITUTES != 0 {
+            if !d.prop.is_shorthand() {
+                read.push(Declared { name: move name, prop: d.prop, value: .None, text: move raw, whole: 0, important })
+                continue
+            }
+            for i in 0..d.prop.longhand_count() {
+                let prop = d.prop.longhand(i)
+                read.push(Declared { name: prop.name(), prop, value: .None, text: raw.clone(), whole: d.prop.raw, important })
+            }
+            continue
+        }
+        let values: Vec<nt.css.PropValue> = []
+        if !nt.css.parse_property(d.prop, std.bytes.of_str(block.text), d.value, nt.css.ParseOptions { quirks }, mut values) {
+            if keeps_all { read.push(Declared { name: move name, prop: d.prop, value: .None, text: move raw, whole: 0, important }) }
+            continue
+        }
+        if d.prop.raw == nt.css.prop.ALL {
+            if values.is_empty() { continue }
+            read.push(Declared { name: move name, prop: d.prop, value: .Some(values[0].value.clone()), text: "${values[0].value}", whole: 0, important })
+            continue
+        }
+        for v in move values {
+            let text = "${v.value}"
+            read.push(Declared { name: v.prop.name(), prop: v.prop, value: .Some(v.value), text: move text, whole: 0, important })
+        }
     }
-    out
+    last_of_each(move read)
 }
+
+/// The declarations of the element whose `style` a script used last, and the attribute that they were
+/// written as. Scripts mostly set several properties in a row. The attribute alone also doesn't say
+/// in which order they were set, nor which longhands a `var()` stands for.
+pub struct LastStyle { priv node: nt.base.NodeId, priv text: str, priv all: Vec<Declared> }
+
+pub fn LastStyle.none() -> LastStyle { LastStyle { node: nt.base.NodeId.none(), text: "", all: [] } }
 
 /// Whether setting `a` also sets `b`.
 priv fn covers(a: nt.css.PropId, b: nt.css.PropId) -> bool {
+    if a.raw == nt.css.prop.ALL { return b.in_all() }
     if !a.is_shorthand() { return false }
     for i in 0..a.longhand_count() { if a.longhand(i) == b { return true } }
     false
 }
 
-/// Adds a declaration, which replaces an earlier one of the same property. `!important` wins over a
-/// later one without it only inside one text; a script's write always replaces.
-priv fn declare(mut all: Vec<Declared>, move d: Declared) {
-    for i in 0..all.len() { if all[i].name == d.name && all[i].important && !d.important { return } }
-    put_declared(mut all, move d)
+/// Keeps the declaration of each property that wins, those with `!important` behind the others. After
+/// `FilterProperties` in Blink's core/css/parser/css_parser_impl.cc.
+priv fn last_of_each(move all: Vec<Declared>) -> Vec<Declared> {
+    let seen = Vec.filled(nt.css.PROP_COUNT.to_u64(), false)
+    // Those without a number of their own.
+    let named: Vec<u64> = []
+    let order: Vec<u64> = []
+    // From the back, first those that are important.
+    for important in [true, false] {
+        // Whether an `all` further back has set the rest.
+        let all_set = false
+        for k in 0..all.len() {
+            let i = all.len() - 1 - k
+            if all[i].important != important || all_set && all[i].prop.in_all() { continue }
+            let raw = all[i].prop.raw.to_u64()
+            if raw < 2 {
+                let is_old = false
+                for j in named { if all[j].name == all[i].name { is_old = true } }
+                if is_old { continue }
+                named.push(i)
+            } else {
+                if seen[raw] { continue }
+                seen[raw] = true
+            }
+            order.push(i)
+            if all[i].prop.raw == nt.css.prop.ALL { all_set = true }
+        }
+    }
+    let slots: Vec<Option<Declared>> = []
+    for d in move all { slots.push(.Some(d)) }
+    let out: Vec<Declared> = []
+    for k in 0..order.len() {
+        if std.mem.replace(mut slots[order[order.len() - 1 - k]], .None) is .Some(d) { out.push(move d) }
+    }
+    out
 }
 
-/// Replaces in place, as Chromium does, unless a later declaration touches the same longhands.
+/// Sets one longhand, in place of the old one unless that would change which of two wins. After
+/// `MutableCSSPropertyValueSet::SetLonghandProperty`.
 priv fn put_declared(mut all: Vec<Declared>, move d: Declared) {
-    let prop = d.prop
-    if prop.is_shorthand() { all.retain({ x => !covers(prop, x.prop) }) }
+    if d.prop.raw == nt.css.prop.ALL { all.retain({ x => !x.prop.in_all() }) }
     for i in 0..all.len() {
         if all[i].name != d.name { continue }
-        let is_hidden = false
-        for k in i + 1..all.len() { if covers(all[k].prop, prop) { is_hidden = true } }
-        if !is_hidden {
-            all[i] = move d
-            return
+        for k in i + 1..all.len() {
+            if all[k].prop.raw == nt.css.prop.ALL || same_side(all[k].prop, d.prop) {
+                let _ = try all.remove(i)
+                all.push(move d)
+                return
+            }
         }
-        let name = d.name.clone()
-        all.retain({ x => x.name != name })
-        break
+        all[i] = move d
+        return
     }
     all.push(move d)
 }
 
+/// Whether one is logical, the other physical, and some writing mode makes them the same.
+priv fn same_side(a: nt.css.PropId, b: nt.css.PropId) -> bool {
+    if a == b { return false }
+    for mode in [nt.css.WritingMode.HorizontalTb, .VerticalRl, .VerticalLr] {
+        for rtl in [false, true] { if a.to_physical(mode, rtl) == b || b.to_physical(mode, rtl) == a { return true } }
+    }
+    false
+}
+
+priv fn find_declared(all: [Declared], prop: nt.css.PropId) -> Option<u64> {
+    for i in 0..all.len() { if all[i].prop == prop { return .Some(i) } }
+    .None
+}
+
+/// The text of a shorthand whose longhands are all there with one importance, and that importance.
+/// `None` when it can't say what they hold.
+priv fn shorthand_of(all: [Declared], prop: nt.css.PropId) -> Option<(str, bool)> {
+    let n = prop.longhand_count()
+    if n == 0 { return .None }
+    let values: Vec<nt.css.PropValue> = []
+    let first = find_declared(all, prop.longhand(0))?
+    for i in 0..n {
+        let d = all[find_declared(all, prop.longhand(i))?]
+        if d.important != all[first].important || d.whole != all[first].whole { return .None }
+        if d.whole != 0 { if d.text != all[first].text { return .None } }
+        else if d.value is .Some(v) { values.push(nt.css.PropValue { prop: d.prop, value: v.clone() }) }
+        else { return .None }
+    }
+    if all[first].whole != 0 { return if all[first].whole == prop.raw { .Some((all[first].text.clone(), all[first].important)) } else { .None } }
+    let out = ""
+    if nt.css.write_shorthand(prop, values, mut out) { .Some((out, all[first].important)) } else { .None }
+}
+
+/// `cssText`: shorthands where they can say it, else longhands. After `StylePropertySerializer::AsText`.
 pub fn declared_text(all: [Declared]) -> str {
     let out = ""
-    for d in all {
-        if out.len() > 0 { out.push(" ") }
-        out.push(d.name)
-        out.push(if d.value.len() > 0 { ": " } else { ":" })
-        out.push(d.value)
-        if d.important { out.push(" !important") }
-        out.push(";")
+    let written = Vec.filled(all.len(), false)
+    // The shorthands that may do, those with the most longhands first.
+    let wide: Vec<nt.css.PropId> = []
+    if all.len() > 1 {
+        for raw in 2..nt.css.PROP_COUNT {
+            let prop = nt.css.PropId { raw }
+            if !prop.is_shorthand() || raw == nt.css.prop.ALL || prop.longhand_count() < 2 || prop.longhand_count() > all.len() || prop.is_internal() { continue }
+            let is_whole = true
+            for i in 0..prop.longhand_count() {
+                if find_declared(all, prop.longhand(i)).is_none() {
+                    is_whole = false
+                    break
+                }
+            }
+            if !is_whole { continue }
+            let at: u64 = 0
+            while at < wide.len() && (wide[at].longhand_count() > prop.longhand_count() || wide[at].longhand_count() == prop.longhand_count() && wide[at].name() < prop.name()) { at += 1 }
+            let _ = try wide.insert(at, prop)
+        }
+    }
+    for i in 0..all.len() {
+        if written[i] { continue }
+        let d = all[i]
+        let done = false
+        for prop in wide {
+            if !covers(prop, d.prop) { continue }
+            let is_free = true
+            for k in 0..all.len() { if written[k] && covers(prop, all[k].prop) { is_free = false } }
+            if !is_free { continue }
+            if shorthand_of(all, prop) is .Some(found) {
+                let (text, important) = found
+                push_declaration(mut out, prop.name(), text, important)
+                for k in 0..all.len() { if covers(prop, all[k].prop) { written[k] = true } }
+                done = true
+                break
+            }
+        }
+        if !done { push_declaration(mut out, d.name, if d.whole == 0 { d.text } else { "" }, d.important) }
     }
     out
+}
+
+priv fn push_declaration(mut out: str, name: view str, value: view str, important: bool) {
+    if out.len() > 0 { out.push(" ") }
+    out.push(name)
+    out.push(": ")
+    out.push(value)
+    if important { out.push(" !important") }
+    out.push(";")
 }
 
 /// The CSS name of a property of the JavaScript object: `backgroundColor`, `background-color`,
@@ -126,46 +281,63 @@ priv fn asked_name(name: view str) -> str {
     if prop.is_internal() { "" } else { prop.name() }
 }
 
-priv fn store_declared(mut p: nt.page.Page, n: nt.base.NodeId, all: [Declared]) {
-    p.doc.set_attr(mut p.names, n, nt.base.names.STYLE, declared_text(all))
+/// What a `CSSStyleDeclaration` changes: the `style` attribute of an element, or a rule.
+@derive(Copy)
+priv enum Holder { Node { n: nt.base.NodeId }, Rule { rule: u32 } }
+
+priv fn store_declared(mut p: nt.page.Page, to: Holder, all: [Declared]) {
+    match to {
+        .Node { n } => p.doc.set_attr(mut p.names, n, nt.base.names.STYLE, declared_text(all))
+        .Rule { rule } => {
+            p.cssom.rules[rule.to_u64()].decls = declared_text(all)
+            p.touch_rule(rule)
+        }
+    }
 }
 
-/// Sets one property from script. A value that is not one plain declaration changes nothing, so a
-/// value can't smuggle in others.
-priv fn set_declared(mut p: nt.page.Page, n: nt.base.NodeId, mut all: Vec<Declared>, name: view str, value: view str, important: bool) {
+/// Sets one property from script. A value that is not one valid declaration changes nothing, so a value
+/// can't smuggle in others.
+priv fn set_declared(mut p: nt.page.Page, n: Holder, mut all: Vec<Declared>, name: view str, value: view str, important: bool) {
     let words = std.text.trim(value)
     if words.len() == 0 && !name.starts_with("--") || value.len() == 0 {
-        if drop_declared(mut all, name).is_some() { store_declared(mut p, n, all) }
+        if drop_declared(mut all, name) is .Some(_) { store_declared(mut p, n, all) }
         return
     }
-    let made = declared_in(mut p.names, "$name: $value")
-    if made.len() != 1 || made[0].important || made[0].name != name || made[0].value != words { return }
-    let one = made[0].prop
-    put_declared(mut all, Declared { name: name.to_owned(), prop: one, value: words.clone(), important })
+    // One declaration, seen by the parser as such. What follows a `;` would be a second one.
+    let block = nt.css.Block.parse(mut p.names, "$name: $value")
+    if block.decls.len() != 1 || block.decls[0].is_important() || block.decls[0].value.end - block.decls[0].value.start != words.len().to_u32() { return }
+    let quirks = p.doc.mode() == .Quirks
+    let made = read_declared(mut p.names, "$name: $value", quirks, n is .Rule { .. })
+    if made.is_empty() { return }
+    for d in move made {
+        d.important = important
+        put_declared(mut all, move d)
+    }
     store_declared(mut p, n, all)
 }
 
-/// Takes a property out, with its longhands if it is a shorthand, and answers what it was.
+/// Takes a property out, with its longhands if it is a shorthand, and answers what it was. `None` when
+/// nothing was there.
 priv fn drop_declared(mut all: Vec<Declared>, name: view str) -> Option<str> {
     let prop = nt.css.prop_find(name) ?? nt.css.PropId.unknown()
-    let old = Option.None<str>
-    for d in all { if d.name == name { old = .Some(d.value.clone()) } else if covers(prop, d.prop) && old.is_none() { old = .Some("") } }
-    if old.is_some() { all.retain({ x => x.name != name && !covers(prop, x.prop) }) }
-    old
+    let old = declared_value(all, name)
+    let had = all.len()
+    all.retain({ x => x.name != name && !covers(prop, x.prop) })
+    if all.len() == had { .None } else { .Some(old) }
 }
 
-/// The value of a property in a `style` attribute, or "". A longhand that only a shorthand sets is
-/// not split out yet.
-priv fn declared_value(mut p: nt.page.Page, n: nt.base.NodeId, all: [Declared], name: view str) -> str {
-    let prop = nt.css.prop_find(name) ?? nt.css.PropId.unknown()
-    for i in 0..all.len() {
-        let d = all[all.len() - 1 - i]
-        if d.name == name { return d.value.clone() }
-        if covers(d.prop, prop) || covers(prop, d.prop) {
-            p.ledger.note(.Script, .Behavior, "js.style.shorthand-parts", n)
-            return ""
-        }
+/// The value of a property in a `style` attribute, or "".
+priv fn declared_value(all: [Declared], name: view str) -> str {
+    for d in all { if d.name == name { return if d.whole == 0 { d.text.clone() } else { "" } } }
+    let .Some(prop) = nt.css.prop_find(name) else { return "" }
+    if prop.is_shorthand() && shorthand_of(all, prop) is .Some(found) { return found.0 }
+    // `all` sets what nothing else here does.
+    let set = prop.in_all()
+    if prop.is_shorthand() && prop.raw != nt.css.prop.ALL {
+        set = true
+        for i in 0..prop.longhand_count() { if !prop.longhand(i).in_all() || find_declared(all, prop.longhand(i)).is_some() { set = false } }
     }
+    if set { for d in all { if d.prop.raw == nt.css.prop.ALL { return d.text.clone() } } }
     ""
 }
 
@@ -211,11 +383,13 @@ priv fn computed_call(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, pseudo: v
 
 priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     let word = arg_text(args, 0, text)
+    let quirks = p.doc.mode() == .Quirks
     if c.op == STYLE { return ret_object(c, STYLE_DECLARATION, .Style { owner: p.doc.handle(arg_node(p, c.this)), computed: false, pseudo: "" }) }
     if c.op == STYLE | SETS {
         let n = arg_node(p, c.this)
-        let all = declared_in(mut p.names, word)
-        return store_declared(mut p, n, all)
+        if n.is_none() { return Js.throw_type("Illegal invocation") }
+        let all = declared_in(mut p.names, word, quirks)
+        return store_declared(mut p, .Node { n }, all)
     }
     if c.op == COMPUTED_STYLE {
         let n = arg_node(p, arg(args, 0))
@@ -232,17 +406,39 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         for k in keys { Js.drop_value(k) }
         return
     }
-    let found = with_row(c) { mut row => match row.what { .Style { owner, computed, pseudo } => Option.Some((owner, computed, pseudo.clone())), _ => Option.None } }
-    let .Some(.Some((owner, is_computed, pseudo))) = found else { return }
-    let n = p.doc.resolve(owner) ?? nt.base.NodeId.none()
-    if is_computed { return computed_call(mut p, c, n, pseudo, args, text) }
-    let old = if p.doc.attr(n, nt.base.names.STYLE) is .Some(v) { v.to_owned() } else { "" }
-    let all = declared_in(mut p.names, old)
+    let found = with_row(c) { mut row =>
+        match row.what {
+            .Style { owner, computed, pseudo } => Option.Some((owner, computed, pseudo.clone(), nt.page.NO_ROW))
+            .RuleStyle { rule } => Option.Some((nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }, false, "", rule))
+            _ => Option.None
+        }
+    }
+    let .Some(.Some((owner, is_computed, pseudo, rule))) = found else { return }
+    let node = p.doc.resolve(owner) ?? nt.base.NodeId.none()
+    if is_computed { return computed_call(mut p, c, node, pseudo, args, text) }
+    let n: Holder = if rule != nt.page.NO_ROW { .Rule { rule } } else { .Node { n: node } }
+    let all = if rule != nt.page.NO_ROW {
+        p.open_rule(rule)
+        rule_declared(mut p, rule)
+    } else {
+        let old = if p.doc.attr(node, nt.base.names.STYLE) is .Some(v) { v.to_owned() } else { "" }
+        let last = c.host.with_web({ mut w => std.mem.replace(mut w.style, LastStyle.none()) }) ?? LastStyle.none()
+        if last.node == node && last.text == old { std.mem.take(mut last.all) } else { declared_in(mut p.names, old, quirks) }
+    }
+    use_style(mut p, c, args, text, n, mut all)
+    if n is .Node { n: at } && p.doc.attr(at, nt.base.names.STYLE) is .Some(now) {
+        let next = LastStyle { node: at, text: now.to_owned(), all: move all }
+        let _ = c.host.with_web({ mut w => std.mem.swap(mut w.style, mut next) })
+    }
+}
+
+priv fn use_style(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, n: Holder, mut all: Vec<Declared>) needs { Js } {
+    let word = arg_text(args, 0, text)
     match c.op & ~SETS {
         STYLE_TEXT if c.op & SETS == 0 => Js.ret_text(declared_text(all))
         STYLE_TEXT => {
-            let new = declared_in(mut p.names, word)
-            store_declared(mut p, n, new)
+            all = declared_in(mut p.names, word, p.doc.mode() == .Quirks)
+            store_declared(mut p, n, all)
         }
         STYLE_LENGTH => Js.ret_number(all.len().to_f64())
         STYLE_ITEM | STYLE_INDEX => {
@@ -251,12 +447,19 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         }
         STYLE_GET => {
             let name = asked_name(word)
-            Js.ret_text(if name.len() == 0 { "" } else { declared_value(mut p, n, all, name) })
+            Js.ret_text(if name.len() == 0 { "" } else { declared_value(all, name) })
         }
         STYLE_PRIORITY => {
             let name = asked_name(word)
-            let is_important = false
-            for d in all { if d.name == name { is_important = d.important } }
+            let prop = nt.css.prop_find(name) ?? nt.css.PropId.unknown()
+            let is_important = !all.is_empty()
+            let count: u64 = 0
+            for d in all {
+                if d.name != name && (prop.raw == nt.css.prop.ALL || !covers(prop, d.prop)) { continue }
+                count += 1
+                if !d.important { is_important = false }
+            }
+            if count == 0 { is_important = false }
             Js.ret_text(if is_important { "important" } else { "" })
         }
         STYLE_SET => {
@@ -272,7 +475,7 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
             Js.ret_text(gone ?? "")
         }
         STYLE_NAMED => match style_property(word) {
-            .Some(prop) => Js.ret_text(declared_value(mut p, n, all, prop.name()))
+            .Some(prop) => Js.ret_text(declared_value(all, prop.name()))
             .None => Js.ret_missing()
         }
         STYLE_NAMED_SET => match style_property(word) {

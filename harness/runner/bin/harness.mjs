@@ -65,6 +65,17 @@ const cases = (options) => {
 const out = path.resolve(o.out ?? OUT);
 const ciSummary = (md) => { if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md); };
 
+const REGRESSION_HELP = `
+These checks matched Chromium before. Merge the newest main, rebuild, and run on Linux:
+
+  node harness/runner/bin/harness.mjs refs
+  node harness/runner/bin/harness.mjs run --browser "$PWD/out/nosferatab" --tolerance-channel 2 \\
+    --expectations harness/expected/linux-x64.json
+
+Then open harness/out/index.html. It shows both pictures and the elements that are wrong.
+Fix the cause. Taking a check off the list needs a reason in the pull request.
+`;
+
 const commands = {
   async fetch() { for (const product in PIN.builds) console.log(await fetchChromium(product)); },
   list() { for (const c of cases()) console.log(c.id); },
@@ -105,9 +116,9 @@ const commands = {
     }
     ciSummary(markdown(report, expectations));
     const s = report.summary;
-    console.log(`\n${s.passed}/${s.total} cases match: ${ASPECTS.map((a) => `${a} ${s[a].passed}`).join(', ')}, errors ${s.errors}`);
+    console.log(`\n${s.passed}/${s.total} cases match: ${ASPECTS.map((a) => `${a} ${s[a].passed}`).join(', ')}, errors ${s.errors}\nstyles compare ${Math.round(s.coverage * 100)}% of Chromium's computed properties`);
     if (report.honesty) console.log(`wrong without a reported gap: ${report.honesty.unreported.length} (${report.honesty.unreported.join(', ')})`);
-    if (expectations?.regressions.length) console.log(`regressions: ${expectations.regressions.join(', ')}`);
+    if (expectations?.regressions.length) console.log(`regressions: ${expectations.regressions.join(', ')}\n${REGRESSION_HELP}`);
     console.log(`report: ${path.join(out, 'index.html')}`);
     if (expectations ? expectations.regressions.length : s.passed < s.total) process.exitCode = 1;
   },
