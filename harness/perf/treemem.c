@@ -15,16 +15,16 @@
 #else
 #include <dirent.h>
 #endif
-#define MAX 1024
+#define MAX_PIDS 1024
 
 typedef struct { uint64_t bytes, private_bytes; double cpu_ms; int processes; } Sum;
 
 #ifdef __APPLE__
 static int tree(int *pids, int n) {
   for (int i = 0; i < n; i++) {
-    int got = proc_listchildpids(pids[i], pids + n, (int)((MAX - n) * sizeof(int)));
+    int got = proc_listchildpids(pids[i], pids + n, (int)((MAX_PIDS - n) * sizeof(int)));
     if (got > 0) n += got;
-    if (n > MAX) n = MAX;
+    if (n > MAX_PIDS) n = MAX_PIDS;
   }
   return n;
 }
@@ -61,7 +61,7 @@ static int tree(int *pids, int n) {
     if (e->d_name[0] >= '1' && e->d_name[0] <= '9' && stat_of(atoi(e->d_name), &all[count].parent, &cpu)) all[count++].pid = atoi(e->d_name);
   closedir(d);
   for (int i = 0; i < n; i++)
-    for (int k = 0; k < count && n < MAX; k++)
+    for (int k = 0; k < count && n < MAX_PIDS; k++)
       if (all[k].parent == pids[i]) pids[n++] = all[k].pid;
   return n;
 }
@@ -85,7 +85,7 @@ static void add(int pid, Sum *s) {
 #endif
 
 static Sum sample(const int *roots, int n) {
-  int pids[MAX];
+  int pids[MAX_PIDS];
   Sum s = {0};
   memcpy(pids, roots, (size_t)n * sizeof(int));
   n = tree(pids, n);
@@ -94,9 +94,9 @@ static Sum sample(const int *roots, int n) {
 }
 
 int main(int argc, char **argv) {
-  int every = 0, i = 1, n = 0, roots[MAX];
+  int every = 0, i = 1, n = 0, roots[MAX_PIDS];
   if (argc > 2 && !strcmp(argv[1], "-w")) every = atoi(argv[2]), i = 3;
-  for (; i < argc && n < MAX; i++) roots[n++] = atoi(argv[i]);
+  for (; i < argc && n < MAX_PIDS; i++) roots[n++] = atoi(argv[i]);
   if (!n) { fprintf(stderr, "usage: treemem [-w MS] PID...\n"); return 2; }
   Sum peak = sample(roots, n);
   for (struct pollfd p = {0, POLLIN, 0}; every && poll(&p, 1, every) == 0;) {

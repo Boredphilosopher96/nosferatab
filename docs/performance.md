@@ -32,56 +32,56 @@ So the factor comes from **what we never do**, and the plan is to remove whole s
 ### Where it can't
 
 **V8 is the same code in both browsers.** Time inside a page's own JavaScript is equal, and so is the
-heap its objects need. Lightpanda, also built on V8, has the same limit. For a page with `H` MB of
-live JavaScript heap, among 25 open contexts, the best ratio is about `(24 + H) / (2.6 + H)`:
+heap its objects need. Lightpanda, also built on V8, has the same limit: a plain loop takes 38 ms in all
+of them. With many pages open, the Mac figures below give about `(38 + H) / (2.5 + H)` for a page with
+`H` MB of JavaScript heap beyond the small test page's:
 
-| JavaScript heap per page | Memory against Chromium |
+| Extra JavaScript heap per page | Memory against Chromium |
 |---|---|
-| Almost none | 9x smaller |
-| 2 MB | 5.7x |
-| 10 MB, a mid-sized app | 2.7x |
-| 40 MB | 1.5x |
+| None | 15x smaller |
+| 2 MB | 9x |
+| 10 MB, a mid-sized app | 4x |
+| 40 MB | 1.8x |
 
-So the tenth is a gate for pages with little script. For script-heavy pages the gate is on everything
-outside V8's heap, and we publish the total beside it instead of hiding it.
+**One page with script has a floor.** A process with V8 and one small script takes 5.8 MB, and the first
+system font 1 to 3 MB. Chromium's tenth is 6.7 MB. We expect 10 to 12 MB there, which is 6x and level
+with Lightpanda's 11.6 MB. A page without script never starts V8 and can meet the tenth.
+
+**Work inside the DOM is already fast in Chromium.** Selecting, walking and building there cost 2 to 7
+times less than in Lightpanda. Chromium is the one to match, and matching is the goal.
+
+So the tenth is a gate for time from command to picture, and for memory with several pages open. For
+script-heavy pages it covers everything outside V8's heap, and we publish the total beside it.
 
 ## Baseline
 
-Measured on 2026-12-25 on a Linux x86-64 machine with 4 cores: Playwright's headless Chromium shell,
-1280x720, "1,000 elements" being a page of short styled rows with 100 rules. The reference Mac will
-give other numbers, and they replace these. Only the ratios are goals.
+Measured on 2026-12-25 on an M1 Max with `harness/perf`. Everything measured, and how quiet the machine
+was, is in [the results](../harness/perf/results/2026-12-25-m1-max.md). Memory is physical footprint,
+summed over all processes.
 
-| What | Chromium | A tenth |
-|---|---|---|
-| Launch to first screenshot | 115 ms | 11 ms |
-| New context with a page | 26 ms | 2.6 ms |
-| Load 1,000 elements and take a screenshot | 33 ms | 3.3 ms |
-| Change a class and take a screenshot | 17 to 33 ms | 1.7 ms |
-| Parse, style and layout alone, 1,000 elements | 3.6 ms | (machinery-free, see above) |
-| Style and layout alone, one class change | 0.014 ms | (machinery-free) |
-| `nodeType` from JavaScript | 5 ns | (machinery-free) |
-| Memory, one page of 1,000 elements | 176 MB | 17.6 MB |
-| Memory, 25 contexts with that page | 663 MB | 66 MB |
-| Memory per element, 100,000 elements | 2.2 KB | 220 bytes |
+| What | Chromium | Lightpanda | Our goal |
+|---|---|---|---|
+| Launch to a screenshot on disk, blank page | 230 ms | cannot | 23 ms |
+| The same, page with web font, shadow, rounded corners | 259 ms | cannot | 26 ms |
+| Launch, load a scripted page, print its DOM, exit | 235 ms | 26.7 ms | 23 ms |
+| Load a scripted page in a new context | 74 ms | 3.2 ms | 3.2 ms |
+| Crawl 939 pages, 10 at a time, per page | 3.4 ms | 0.45 ms | 0.45 ms |
+| Change a class and take a screenshot, 1,000 elements | 50 ms | cannot | 5 ms |
+| Change a class and read a box, over CDP | 0.30 ms | 0.11 ms | 0.11 ms |
+| Memory, one scripted page | 67 MB | 11.6 MB | 11.6 MB, see above |
+| Memory, 10 pages | 432 MB | 35 MB | 43 MB, then 35 |
+| Memory, 50 pages | 1,974 MB | 136 MB | 136 MB |
+| Build, walk, select, parse 20,000 rows in the page | 37 ms | 119 ms | 37 ms |
 
-Memory is proportional set size: private pages plus a fair share of shared ones.
+**Lightpanda does draw something now.** Since version 1 it has a layout engine and writes PNG files, but
+only text: no backgrounds, borders, images or page fonts. So it can't answer our question, and we don't
+compare pictures with it.
 
-**Lightpanda** publishes 16 ms against Chrome's 185 ms for a scripted page without rendering, and 123 MB
-against 2 GB with 25 processes ([its benchmarks](https://lightpanda.io/docs/core-concepts/benchmarks)).
-We have not run it ourselves yet.
-
-**V8 alone**, with 40 interfaces in its startup snapshot:
-
-| What | Uncompressed pointers | Compressed pointers |
-|---|---|---|
-| Process start to a ready context | 9.4 ms | 9.1 ms |
-| Private memory, one process with one isolate | 2.8 MB | 2.6 MB |
-| Private memory, 25 isolates in one process | 38 MB | 29 MB |
-| Private memory after a script made 20,000 objects | 4.6 MB | 4.0 MB |
-| Another context in the same isolate | 0.3 MB | 0.2 MB |
-
-With 300 interfaces in the snapshot instead of 40, another context costs 1.1 MB and 1.4 ms instead of
-0.3 MB and 0.4 ms. So interfaces that few pages touch are installed on first use.
+**Fixed costs on the Mac.** V8 from process start to the end of a small script, with 120 interfaces: 4.9 ms
+and 11.1 MB with all of them on the global object, 3.3 ms and 8.7 MB from a startup snapshot, and 2.4 ms and
+5.8 MB when each interface is built the first time a script names it. **So we build them on first use and
+don't need a snapshot.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
+costs 5.8 ms, more than V8, so it is asked for on its own thread, and only when a page uses one.
 
 ## Budgets
 
@@ -103,7 +103,7 @@ changed here, with the measurement that showed it.
 
 | What | Target |
 |---|---|
-| Command start to PNG on disk, page without script | 11 ms |
+| Command start to PNG on disk, page without script | 11 ms. The gate is 23 ms |
 | The same with script | 15 ms at first, then 11 ms. V8's own 5 ms must overlap fetch and parse |
 | New context, from the spare worker or a running one | 2.5 ms |
 | `evaluate 1`, measured at the socket | 0.06 ms |
@@ -121,7 +121,10 @@ changed here, with the measurement that showed it.
 | Fonts, glyphs, network, thread stacks | 1.5 MB | 0.4 MB |
 | **Sum** | **16.8 MB** | **2.1 MB** |
 
-That gives 67 MB for 25 contexts, which just meets the goal and leaves no room. A band buffer is not
+That gives 67 MB for 25 contexts. These are Linux figures, where shared code counts. Footprint on the Mac
+leaves shared code out but charges each process about 8 MB before its first page: 5.8 for V8 with a
+script, and 1 to 3 for fonts. So on the Mac the number of worker processes decides whether we meet the
+goal. A band buffer is not
 in the table because it is freed when the picture is done.
 
 **The 220 bytes of an element:** node 32, its text 24, style reference 4, layout result and cache 100,
@@ -142,7 +145,8 @@ display list 40, everything else 20. Each package tests its own share.
 
 | Cost | Approach |
 |---|---|
-| Starting V8 | Only when a page has script or an agent evaluates some, on its own thread, from a startup snapshot with the common interfaces |
+| Starting V8 | Only when a page has script or an agent evaluates some, on its own thread, with each interface built when first used |
+| Starting system fonts | Only when a page uses one, on its own thread while the page loads |
 | Starting anything | A warm spare worker |
 | Reading the DOM from script | V8 fast calls that read the node table directly, for the getters a profile shows |
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |

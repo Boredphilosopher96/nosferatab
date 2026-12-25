@@ -147,7 +147,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `a11y` | `engine/inspect` | M | `script-dom` | Roles, names and states; outline with references |
 | `visual-diff` | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
 | `broker` | `app` | M | `cdp` | Up to six worker processes and then sharing, `--contexts-per-worker`, warm spare, crash reports, sandbox |
-| `snapshot-start` | `native/v8` | M | `script-dom` | V8 startup snapshot with interfaces installed |
+| `lazy-interfaces` | `native/v8` | M | `script-dom` | Interface templates built on first use. Measured to beat a startup snapshot |
 
 ## Wave 3: depth and speed
 
