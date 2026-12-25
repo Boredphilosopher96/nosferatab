@@ -1,0 +1,212 @@
+/// `font-variant-*` and `font-kerning`: the OpenType features they stand for, after Blink's
+/// `font_features.cc`, and small capitals, which are made from a smaller font when the font has none, after
+/// `open_type_caps_support.cc` and `small_caps_iterator.cc`.
+namespace nt.text
+
+/// `font-variant-caps`
+@derive(Copy, Eq, Hash, Show)
+pub enum Caps { Normal, Small, AllSmall, Petite, AllPetite, Unicase, Titling }
+
+/// What an element asks of its fonts beyond the usual. `features` holds the numbers below.
+@derive(Copy, Eq, Hash, Show)
+pub struct Variants {
+    pub features: u32 = 0
+    pub caps: Caps = .Normal
+    /// `font-synthesis-small-caps: auto`
+    pub make_caps: bool = true
+}
+
+fn caps_code(caps: Caps) -> u32 {
+    match caps { .Normal => 0, .Small => 1, .AllSmall => 2, .Petite => 3, .AllPetite => 4, .Unicase => 5, .Titling => 6 }
+}
+
+pub const NO_KERNING: u32 = 0x1
+pub const NO_COMMON_LIGATURES: u32 = 0x2
+pub const DISCRETIONARY_LIGATURES: u32 = 0x4
+pub const HISTORICAL_LIGATURES: u32 = 0x8
+pub const NO_CONTEXTUAL: u32 = 0x10
+pub const JIS78: u32 = 0x20
+pub const JIS83: u32 = 0x40
+pub const JIS90: u32 = 0x80
+pub const JIS04: u32 = 0x100
+pub const SIMPLIFIED: u32 = 0x200
+pub const TRADITIONAL: u32 = 0x400
+pub const FULL_WIDTH: u32 = 0x800
+pub const PROPORTIONAL_WIDTH: u32 = 0x1000
+pub const RUBY: u32 = 0x2000
+pub const LINING_NUMS: u32 = 0x4000
+pub const OLDSTYLE_NUMS: u32 = 0x8000
+pub const PROPORTIONAL_NUMS: u32 = 0x1_0000
+pub const TABULAR_NUMS: u32 = 0x2_0000
+pub const STACKED_FRACTIONS: u32 = 0x4_0000
+pub const DIAGONAL_FRACTIONS: u32 = 0x8_0000
+pub const ORDINAL: u32 = 0x10_0000
+pub const SLASHED_ZERO: u32 = 0x20_0000
+pub const SUB_POSITION: u32 = 0x40_0000
+pub const SUPER_POSITION: u32 = 0x80_0000
+
+/// Off by default in HarfBuzz, in Blink's order.
+priv const TURNED_ON: [(u32, str); 17] = [
+    (JIS78, "jp78"), (JIS83, "jp83"), (JIS90, "jp90"), (JIS04, "jp04"), (SIMPLIFIED, "smpl"), (TRADITIONAL, "trad"), (FULL_WIDTH, "fwid")
+    (PROPORTIONAL_WIDTH, "pwid"), (RUBY, "ruby"), (LINING_NUMS, "lnum"), (OLDSTYLE_NUMS, "onum"), (PROPORTIONAL_NUMS, "pnum")
+    (TABULAR_NUMS, "tnum"), (STACKED_FRACTIONS, "afrc"), (DIAGONAL_FRACTIONS, "frac"), (ORDINAL, "ordn"), (SLASHED_ZERO, "zero")
+]
+
+fn tag(name: view str) -> u32 {
+    (name.byte(0).to_u32() << 24) | (name.byte(1).to_u32() << 16) | (name.byte(2).to_u32() << 8) | name.byte(3).to_u32()
+}
+
+/// `FontFeatureRange::FromFontDescription`: letter spacing turns ligatures off, and `chws` narrows
+/// consecutive CJK punctuation unless the page sets those widths itself.
+fn shaping_features(own: [Feature], variants: u32, spaced: bool) -> Vec<Feature> {
+    let out: Vec<Feature> = []
+    if variants & NO_KERNING != 0 { out.push(Feature { tag: tag("kern"), value: 0 }) }
+    if spaced || variants & NO_COMMON_LIGATURES != 0 {
+        out.push(Feature { tag: tag("liga"), value: 0 })
+        out.push(Feature { tag: tag("clig"), value: 0 })
+    }
+    if !spaced && variants & DISCRETIONARY_LIGATURES != 0 { out.push(Feature { tag: tag("dlig"), value: 1 }) }
+    if !spaced && variants & HISTORICAL_LIGATURES != 0 { out.push(Feature { tag: tag("hlig"), value: 1 }) }
+    if spaced || variants & NO_CONTEXTUAL != 0 { out.push(Feature { tag: tag("calt"), value: 0 }) }
+    for (bit, name) in TURNED_ON { if variants & bit != 0 { out.push(Feature { tag: tag(name), value: 1 }) } }
+    let narrow = true
+    for f in own {
+        out.push(f)
+        if f.tag == tag("chws") || f.value != 0 && (f.tag == tag("halt") || f.tag == tag("palt")) { narrow = false }
+    }
+    if narrow { out.push(Feature { tag: tag("chws"), value: 1 }) }
+    if variants & SUB_POSITION != 0 { out.push(Feature { tag: tag("subs"), value: 1 }) }
+    if variants & SUPER_POSITION != 0 { out.push(Feature { tag: tag("sups"), value: 1 }) }
+    out
+}
+
+/// How a run of letters that are all in one case gets its capitals.
+@derive(Copy, Eq, Show)
+struct CapsRun {
+    /// The features to turn on, or [[Caps.Normal]] for none.
+    use: Caps = .Normal
+    /// The font is smaller.
+    small: bool = false
+    /// The text is in capitals, or in small letters.
+    upper: bool = false
+    lower: bool = false
+}
+
+/// What to do with letters that would change as capitals, `rising`, and with all other characters.
+@derive(Copy, Eq, Show)
+struct CapsPlan {
+    /// The two differ, so the text must be split. If not, `other` holds for everything.
+    split: bool
+    rising: CapsRun
+    other: CapsRun
+}
+
+/// `OpenTypeCapsSupport` for one font.
+fn caps_plan(font: nt.base.FontId, script: u32, caps: Caps, make: bool) -> CapsPlan needs { Shaper } {
+    let small = has(font, script, "smcp")
+    let full = match caps {
+        .Normal => true
+        .Small => small
+        .AllSmall => small && has(font, script, "c2sc")
+        .Petite => has(font, script, "pcap")
+        .AllPetite => has(font, script, "pcap") && has(font, script, "c2pc")
+        .Unicase => has(font, script, "unic")
+        .Titling => has(font, script, "titl")
+    }
+    let whole = CapsRun { use: if full { caps } else { .Normal } }
+    if full || caps == .Titling { return CapsPlan { split: false, rising: whole, other: whole } }
+    // Another feature of the font comes closer than a smaller font.
+    let near = match caps {
+        .Petite | .Unicase => small
+        .AllPetite => small && has(font, script, "c2sc")
+        _ => false
+    }
+    let lowers = caps is .Small | .Petite | .AllSmall | .AllPetite
+    let uppers = caps is .AllSmall | .AllPetite | .Unicase
+    if near {
+        let rising = CapsRun { use: match caps { .AllPetite => .AllSmall, .Petite => .Small, _ => .Normal } }
+        let other = CapsRun { use: if caps == .AllPetite { .AllSmall } else { .Small }, lower: uppers && make }
+        // Blink sets the case only where it knows how the capitals are made.
+        if caps == .AllPetite { other.lower = false }
+        return CapsPlan { split: make, rising, other }
+    }
+    if !make { return CapsPlan { split: false, rising: whole, other: whole } }
+    CapsPlan { split: true, rising: CapsRun { small: lowers, upper: lowers }, other: CapsRun { small: uppers } }
+}
+
+priv fn has(font: nt.base.FontId, script: u32, name: view str) -> bool needs { Shaper } { Shaper.has_feature(font, script, tag(name)) }
+
+/// Puts the features of a run in front of those of the font set (`CapsFeatureSettingsScopedOverlay`).
+fn add_caps(caps: Caps, rest: [Feature], mut out: Vec<Feature>) {
+    out.clear()
+    let names: (str, str) = match caps {
+        .Normal => ("", "")
+        .Small => ("smcp", "")
+        .AllSmall => ("c2sc", "smcp")
+        .Petite => ("pcap", "")
+        .AllPetite => ("c2pc", "pcap")
+        .Unicase => ("unic", "")
+        .Titling => ("titl", "")
+    }
+    for n in [names.0, names.1] { if n.len() == 4 { out.push(Feature { tag: tag(n), value: 1 }) } }
+    for f in rest { out.push(f) }
+}
+
+/// `UCHAR_CHANGES_WHEN_UPPERCASED`
+fn rises(c: u32) -> bool { upper_of(c) != c || special(c).len() != 0 }
+
+/// The first place in `start..end` where the case changes, and whether the letters before it rise. Marks
+/// go with the letter that they stand on (`SmallCapsIterator`).
+fn case_run(b: [u8], start: u64, end: u64) -> (u64, bool) {
+    let rising: Option<bool> = .None
+    let at = start
+    while at < end {
+        let c = nt.text.unicode.char_at(b, at)
+        if rising is .None || !nt.text.unicode.props(c.c).is_mark() {
+            let now = rises(c.c)
+            if rising is .Some(r) && r != now { return (at, r) }
+            rising = .Some(now)
+        }
+        at += c.len
+    }
+    (end, rising ?? false)
+}
+
+/// Capitals of more than one letter. The rest of Unicode's SpecialCasing.txt is Greek and Armenian.
+priv fn special(c: u32) -> str {
+    match c {
+        0xdf => "SS"
+        0x149 => "ʼN"
+        0x1f0 => "J\u{30c}"
+        0xfb00 => "FF"
+        0xfb01 => "FI"
+        0xfb02 => "FL"
+        0xfb03 => "FFI"
+        0xfb04 => "FFL"
+        0xfb05 | 0xfb06 => "ST"
+        _ => ""
+    }
+}
+
+/// Text in another case, and for each of its bytes the place in the source that it stands for.
+struct Recased { text: str, from: Vec<u32> }
+
+/// `CaseMappingHarfBuzzBufferFiller`
+fn recase(b: [u8], start: u64, end: u64, upper: bool, locale: view str) -> Recased {
+    let out = Recased { text: "", from: [] }
+    let dotted = std.text.starts_with(locale, "tr") || std.text.starts_with(locale, "az")
+    let at = start
+    while at < end {
+        let c = nt.text.unicode.char_at(b, at)
+        if upper && special(c.c).len() != 0 { out.text.push(special(c.c)) }
+        else if upper { let _ = out.text.push_scalar(if dotted && c.c == 'i' { 0x130 } else { upper_of(c.c) }) }
+        else { let _ = out.text.push_scalar(if dotted && c.c == 'I' { 0x131 } else { lower_of(c.c) }) }
+        while out.from.len() < out.text.len() { out.from.push(at.to_u32()) }
+        at += c.len
+    }
+    out
+}
+
+priv fn upper_of(c: u32) -> u32 { if std.text.Char.check(c) is .Some(x) { std.text.upper_char(x) } else { c } }
+
+priv fn lower_of(c: u32) -> u32 { if std.text.Char.check(c) is .Some(x) { std.text.lower_char(x) } else { c } }

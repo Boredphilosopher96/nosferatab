@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hb-aat.h"
 #include "hb-ot.h"
 #include "hb.h"
 #include "unicode/ubidi.h"
@@ -190,6 +191,40 @@ int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const
     o[i] = {info[i].codepoint, info[i].cluster, unsafe, units(pos[i].x_advance), units(pos[i].x_offset), -units(pos[i].y_offset)};
   }
   return n;
+}
+
+static bool has_aat_selector(hb_face_t *face, hb_aat_layout_feature_type_t type, hb_aat_layout_feature_selector_t wanted) {
+  hb_aat_layout_feature_selector_info_t infos[32];
+  unsigned total = 1;
+  for (unsigned start = 0; start < total; start += 32) {
+    unsigned n = 32;
+    total = hb_aat_layout_feature_type_get_selector_infos(face, type, start, &n, infos, nullptr);
+    for (unsigned i = 0; i < n; i++) {
+      if (infos[i].enable == wanted) return true;
+    }
+  }
+  return false;
+}
+
+/* `SupportsAatFeature`, which only knows small capitals. */
+static bool has_aat_feature(hb_face_t *face, uint32_t feature) {
+  if (feature == HB_TAG('s', 'm', 'c', 'p')) {
+    return has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_LOWER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_LOWER_CASE_SMALL_CAPS) ||
+           has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_LETTER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_SMALL_CAPS);
+  }
+  return feature == HB_TAG('c', '2', 's', 'c') &&
+         has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS);
+}
+
+int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
+  if (!font) return 0;
+  hb_face_t *face = face_of(font);
+  if (hb_aat_layout_has_substitution(face) && !hb_ot_layout_has_substitution(face)) return has_aat_feature(face, feature);
+  hb_tag_t tags[2];
+  unsigned n = 2, index = 0;
+  hb_ot_tags_from_script_and_language(hb_script_from_iso15924_tag(script), HB_LANGUAGE_INVALID, &n, tags, nullptr, nullptr);
+  hb_ot_layout_table_select_script(face, HB_OT_TAG_GSUB, n, tags, &index, nullptr);
+  return hb_ot_layout_language_find_feature(face, HB_OT_TAG_GSUB, index, HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX, feature, nullptr);
 }
 
 int64_t nt_icu_breaks(int32_t kind, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len, uint32_t *o, size_t cap) {
