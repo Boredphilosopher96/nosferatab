@@ -1,0 +1,328 @@
+/// The DOM and CSS domains as an Elements panel uses them. A node has one number, which is both its
+/// `nodeId` and its `backendNodeId`, so there is no table of nodes to keep here.
+namespace nt.cdp
+
+fn number_of(id: u32, generation: u32) -> u64 { generation.to_u64() * GENERATION + id.to_u64() }
+
+/// `bound` gives the node a `nodeId`, for a session that gets to see where it is.
+fn node_json(n: nt.proto.NodeInfo, frame: view str, bound: bool) -> str {
+    let id = number_of(n.id, n.generation)
+    let out = "{\"nodeId\":${if bound { id } else { 0 }},\"backendNodeId\":$id,\"nodeType\":${n.kind},\"nodeName\":${quoted(n.name)},\"localName\":${quoted(n.local_name)},\"nodeValue\":${quoted(n.value)}"
+    if n.kind is 1 | 9 | 11 { out.push(",\"childNodeCount\":${n.children}") }
+    match n.kind {
+        1 => {
+            out.push(",\"attributes\":[")
+            for k in 0..n.attributes.len() {
+                if k > 0 { out.push(",") }
+                out.push(quoted(n.attributes[k]))
+            }
+            out.push("]")
+        }
+        10 => out.push(",\"publicId\":${quoted(n.attributes[0])},\"systemId\":${quoted(n.attributes[1])}")
+        _ => {}
+    }
+    if n.is_root { out.push(",\"frameId\":\"$frame\"") }
+    if !n.nodes.is_empty() { out.push(",\"children\":${nodes_json(n.nodes, frame, bound)}") }
+    for h in n.inner {
+        if h.name == "#document-fragment" && n.local_name == "template" { out.push(",\"templateContent\":${node_json(h, frame, bound)}") }
+        else { out.push(",\"shadowRoots\":[${node_json(h, frame, bound)}]") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn nodes_json(nodes: [nt.proto.NodeInfo], frame: view str, bound: bool) -> str {
+    let out = "["
+    for k in 0..nodes.len() {
+        if k > 0 { out.push(",") }
+        out.push(node_json(nodes[k], frame, bound))
+    }
+    out.push("]")
+    out
+}
+
+/// Notes the nodes whose children went out with this one.
+priv fn note_shown(mut shown: Map<u64, bool>, n: nt.proto.NodeInfo) {
+    if n.nodes.len() == n.children.to_u64() { let _ = shown.insert(number_of(n.id, n.generation), true) }
+    for c in n.nodes { note_shown(mut shown, c) }
+    for c in n.inner { note_shown(mut shown, c) }
+}
+
+/// `depth` as drivers give it, where -1 means everything.
+priv fn depth_of(p: std.json.Cursor, fallback: f64) -> u32 fails { Refusal } {
+    let d = number_or(p, "depth", fallback)?
+    if d == -1.0 { return 4_294_967_295 }
+    if !(d >= 1.0 && d <= 4_294_967_295.0) { fail refuse_with("Please provide a positive integer as a depth or -1 for entire subtree") }
+    d.to_u32()
+}
+
+fn Server.elements_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
+    let page = s.sessions[i].page
+    match r.method {
+        "DOM.getDocument" => {
+            s.sessions[i].dom = true
+            s.ask(r, link, page, .Tree { target: .None, depth: depth_of(p, 2.0)? }, .Document)
+            .Later
+        }
+        "DOM.requestChildNodes" => {
+            s.ask(r, link, page, .Tree { target: .Some(s.target(i, p)?), depth: depth_of(p, 1.0)? }, .Children)
+            .Later
+        }
+        "DOM.requestNode" => {
+            s.ask(r, link, page, .Paths { targets: [s.target(i, p)?] }, .Paths { single: true })
+            .Later
+        }
+        "DOM.pushNodesByBackendIdsToFrontend" => {
+            let targets: Vec<nt.proto.Target> = []
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("backendNodeIds")
+            let .Ok(.Some(list)) = given else { fail bad("backendNodeIds") }
+            try {
+                while list.next_elem()? is .Some(e) {
+                    let id = e.as_f64()?
+                    let n = if id >= 1.0 && id <= 9_007_199_254_740_991.0 { id.to_u64() } else { 0 }
+                    targets.push(numbered(n))
+                }
+            } catch { _ => { fail bad("backendNodeIds") } }
+            s.ask(r, link, page, .Paths { targets }, .Paths { single: false })
+            .Later
+        }
+        // The console's `$0` needs V8's help, which comes later.
+        "DOM.setInspectedNode" => ok()
+
+        "CSS.enable" => {
+            s.sessions[i].css = true
+            s.sessions[i].sheets = []
+            s.ask(r, link, page, .Sheets, .Sheets { asked: true })
+            .Later
+        }
+        "CSS.disable" => {
+            s.sessions[i].css = false
+            ok()
+        }
+        "CSS.getMatchedStylesForNode" => {
+            let target = s.target(i, p)?
+            // The rules name sheets, which scripts may have added since.
+            if s.sessions[i].css { s.ask(r, link, page, .Sheets, .Sheets { asked: false }) }
+            s.ask(r, link, page, .Matched { target }, .Matched)
+            .Later
+        }
+        "CSS.getInlineStylesForNode" => {
+            s.ask(r, link, page, .Matched { target: s.target(i, p)? }, .InlineStyles)
+            .Later
+        }
+        "CSS.getComputedStyleForNode" => {
+            s.ask(r, link, page, .Computed { target: s.target(i, p)? }, .Computed)
+            .Later
+        }
+        "CSS.getStyleSheetText" => {
+            let sheet = std.num.parse_u64(text_param(p, "styleSheetId")?) ?? { fail refuse_with("No style sheet with given id found") }
+            s.ask(r, link, page, .SheetText { sheet: std.num.min(sheet, 4_294_967_295).to_u32() }, .SheetText)
+            .Later
+        }
+        "CSS.getPlatformFontsForNode" => .Now { result: "{\"fonts\":[]}" }
+        "CSS.getEnvironmentVariables" => .Now { result: "{\"environmentVariables\":{}}" }
+        "CSS.trackComputedStyleUpdates" | "CSS.trackComputedStyleUpdatesForNode" => ok()
+
+        // Highlights are for people who look at the page itself, and nobody sees this one.
+        "Overlay.enable" | "Overlay.disable" | "Overlay.hideHighlight" | "Overlay.highlightNode" | "Overlay.highlightRect" | "Overlay.highlightQuad" => ok()
+        m if m.starts_with("Overlay.setShow") => ok()
+        _ => { fail no_method(r.method) }
+    }
+}
+
+fn Server.session_at(s: Server, link: u32, id: view str) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].link == link && s.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Server.elements_reply(mut s: Server, w: Waiting, answer: nt.proto.Answer) {
+    let .Some(i) = s.session_at(w.link, w.session) else { return }
+    let .Some(t) = s.tab_at(s.sessions[i].page) else { return }
+    let frame = s.tabs[t].id.clone()
+    let result = match answer {
+        .Node { node } if w.wanted is .Document => {
+            s.sessions[i].shown = Map.new()
+            note_shown(mut s.sessions[i].shown, node)
+            let root = node_json(node, frame, true)
+            let url = quoted(s.tabs[t].url)
+            "{\"root\":${root[0..root.len() - 1]},\"documentURL\":$url,\"baseURL\":$url,\"xmlVersion\":\"\",\"compatibilityMode\":\"NoQuirksMode\"}}"
+        }
+        .Node { node } => {
+            s.push_children(i, node, frame)
+            "{}"
+        }
+        .Paths { parents, found } => {
+            for n in parents { if !s.sessions[i].shown.contains(number_of(n.id, n.generation)) { s.push_children(i, n, frame) } }
+            if w.wanted is .Paths { single: false } {
+                let out = "{\"nodeIds\":["
+                for k in 0..found.len() {
+                    if k > 0 { out.push(",") }
+                    out.push("${found[k]}")
+                }
+                out.push("]}")
+                out
+            } else {
+                if found[0] == 0 { return s.refuse(w.link, w.id, w.session, refuse_with("Node with given id does not belong to the document")) }
+                "{\"nodeId\":${found[0]}}"
+            }
+        }
+        .Matched { levels } => if w.wanted is .InlineStyles { "{${own_styles(levels[0])}}" } else { matched_json(levels) }
+        .Computed { values } => {
+            let out = "{\"computedStyle\":["
+            for k in 0..values.len() / 2 {
+                if k > 0 { out.push(",") }
+                out.push("{\"name\":${quoted(values[2 * k])},\"value\":${quoted(values[2 * k + 1])}}")
+            }
+            out.push("],\"extraFields\":{\"isAppearanceBase\":false}}")
+            out
+        }
+        .Sheets { sheets } => {
+            for h in s.sessions[i].sheets.clone() { if !sheets.contains(h) { s.emit(i, "CSS.styleSheetRemoved", "{\"styleSheetId\":\"${h.sheet}\"}") } }
+            for h in sheets { if !s.sessions[i].sheets.contains(h) { s.emit(i, "CSS.styleSheetAdded", "{\"header\":${sheet_json(h, frame)}}") } }
+            s.sessions[i].sheets = sheets.clone()
+            if w.wanted is .Sheets { asked: false } { return }
+            "{}"
+        }
+        .Text { text } => "{\"text\":${quoted(text)}}"
+        _ => "{}"
+    }
+    s.answer_with(w.link, w.id, w.session, result)
+}
+
+priv fn Server.push_children(mut s: Server, i: u64, n: nt.proto.NodeInfo, frame: view str) {
+    note_shown(mut s.sessions[i].shown, n)
+    s.emit(i, "DOM.setChildNodes", "{\"parentId\":${number_of(n.id, n.generation)},\"nodes\":${nodes_json(n.nodes, frame, true)}}")
+}
+
+priv fn sheet_json(h: nt.proto.SheetInfo, frame: view str) -> str {
+    let owner = if h.id == 0 && h.generation == 0 { "" } else { ",\"ownerNode\":${number_of(h.id, h.generation)}" }
+    "{\"styleSheetId\":\"${h.sheet}\",\"frameId\":\"$frame\",\"sourceURL\":${quoted(h.url)},\"origin\":\"regular\",\"title\":\"\"$owner,\"disabled\":false,\"isInline\":${h.url.is_empty()},\"isMutable\":false,\"isConstructed\":false,\"startLine\":0,\"startColumn\":0,\"length\":${h.bytes},\"endLine\":${h.lines - 1},\"endColumn\":0}"
+}
+
+priv fn style_json(declared: [nt.proto.DeclInfo], sheet: view str) -> str {
+    let out = "{$sheet\"cssProperties\":["
+    for k in 0..declared.len() {
+        if k > 0 { out.push(",") }
+        let d = declared[k]
+        let mark = if d.important { " !important" } else { "" }
+        let text = "${d.name}: ${d.value}$mark;"
+        let end = d.column - 1 + text.len().to_u32()
+        out.push("{\"name\":${quoted(d.name)},\"value\":${quoted("${d.value}$mark")},\"important\":${d.important},\"implicit\":false,\"text\":${quoted(text)},\"parsedOk\":${d.valid},\"disabled\":false,\"range\":{\"startLine\":${d.line - 1},\"startColumn\":${d.column - 1},\"endLine\":${d.line - 1},\"endColumn\":$end}}")
+    }
+    out.push("],\"shorthandEntries\":[]}")
+    out
+}
+
+/// The `style` attribute, and what other attributes stand for.
+priv fn own_styles(l: nt.proto.StyleLevel) -> str {
+    let out = ""
+    for r in l.rules {
+        let name = match r.origin { "inline" => "inlineStyle", "attributes" => "attributesStyle", _ => { continue } }
+        if r.declared.is_empty() { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push("\"$name\":${style_json(r.declared, "")}")
+    }
+    out
+}
+
+/// The rules of a level from weak to strong, as drivers expect them.
+priv fn rules_json(l: nt.proto.StyleLevel) -> str {
+    let out = "["
+    let k = l.rules.len()
+    while k > 0 {
+        k -= 1
+        let r = l.rules[k]
+        if r.origin is "inline" | "attributes" { continue }
+        if out.len() > 1 { out.push(",") }
+        let sheet = match r.sheet { .Some(n) => "\"styleSheetId\":\"$n\",", .None => "" }
+        let list = ""
+        let all = ""
+        let matching = ""
+        let from = r.column - 1
+        for j in 0..r.selectors.len() {
+            if j > 0 {
+                list.push(",")
+                all.push(", ")
+            }
+            all.push(r.selectors[j])
+            let end = from + r.selectors[j].len().to_u32()
+            // The panel links a rule to its place in the file through its selector.
+            list.push("{\"text\":${quoted(r.selectors[j])},\"range\":{\"startLine\":${r.line - 1},\"startColumn\":$from,\"endLine\":${r.line - 1},\"endColumn\":$end}}")
+            from = end + 2
+            if r.matches[j] { matching.push(if matching.is_empty() { "$j" } else { ",$j" }) }
+        }
+        out.push("{\"rule\":{$sheet\"selectorList\":{\"selectors\":[$list],\"text\":${quoted(all)}},\"origin\":\"${if r.origin == "author" { "regular" } else { "user-agent" }}\",\"style\":${style_json(r.declared, sheet)}${around(r.within)}},\"matchingSelectors\":[$matching]}")
+    }
+    out.push("]")
+    out
+}
+
+/// The at-rules and the outer style rules of a rule, each kind from the inside out.
+priv fn around(within: [str]) -> str {
+    let media = ""
+    let layers = ""
+    let supports = ""
+    let containers = ""
+    let scopes = ""
+    let nesting = ""
+    let kinds = ""
+    let k = within.len()
+    while k > 0 {
+        k -= 1
+        let w = within[k]
+        let gap = w.find(" ") ?? w.len()
+        let text = quoted(w[gap..].trim())
+        let kind = match w[0..gap].clone() {
+            "@media" => {
+                push_item(mut media, "{\"text\":$text,\"source\":\"mediaRule\"}")
+                "MediaRule"
+            }
+            "@layer" => {
+                push_item(mut layers, "{\"text\":$text}")
+                "LayerRule"
+            }
+            "@supports" => {
+                push_item(mut supports, "{\"text\":$text,\"active\":true}")
+                "SupportsRule"
+            }
+            "@container" => {
+                push_item(mut containers, "{\"text\":$text}")
+                "ContainerRule"
+            }
+            "@scope" => {
+                push_item(mut scopes, "{\"text\":$text}")
+                "ScopeRule"
+            }
+            _ => {
+                if w.starts_with("@") { continue }
+                push_item(mut nesting, quoted(w))
+                "StyleRule"
+            }
+        }
+        push_item(mut kinds, "\"$kind\"")
+    }
+    let out = ""
+    for (name, items) in [("media", media), ("layers", layers), ("supports", supports), ("containerQueries", containers), ("scopes", scopes), ("nestingSelectors", nesting), ("ruleTypes", kinds)] {
+        if !items.is_empty() { out.push(",\"$name\":[$items]") }
+    }
+    out
+}
+
+priv fn push_item(mut list: str, item: view str) {
+    if !list.is_empty() { list.push(",") }
+    list.push(item)
+}
+
+priv fn matched_json(levels: [nt.proto.StyleLevel]) -> str {
+    let own = own_styles(levels[0])
+    let pseudo = ""
+    let inherited = ""
+    for k in 1..levels.len() {
+        let l = levels[k]
+        if l.pseudo.is_empty() {
+            let inline = own_styles(l)
+            push_item(mut inherited, "{$inline${if inline.is_empty() { "" } else { "," }}\"matchedCSSRules\":${rules_json(l)}}")
+        } else { push_item(mut pseudo, "{\"pseudoType\":\"${l.pseudo}\",\"matches\":${rules_json(l)}}") }
+    }
+    "{$own${if own.is_empty() { "" } else { "," }}\"matchedCSSRules\":${rules_json(levels[0])},\"pseudoElements\":[$pseudo],\"inherited\":[$inherited],\"inheritedPseudoElements\":[],\"cssKeyframesRules\":[]}"
+}

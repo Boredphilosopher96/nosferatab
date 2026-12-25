@@ -1,0 +1,193 @@
+/// What an Elements panel shows: the tree, and where the styles of an element come from.
+namespace nt.driver
+
+/// Deeper trees than this are cut, which keeps the recursion and its JSON small.
+priv const MAX_LEVELS: u32 = 200
+
+/// Whether Chromium's tools leave a text node out, because it is only white space.
+priv fn is_blank(p: nt.page.Page, n: nt.base.NodeId) -> bool { p.doc.kind(n) == .Text && p.doc.text(n).trim().is_empty() }
+
+/// Describes a node and `depth` levels below it. With `lone_text`, the text of an element that has
+/// nothing else comes along on the last level, as in Chromium.
+priv fn node_info(p: nt.page.Page, n: nt.base.NodeId, depth: u32, lone_text: bool) -> nt.proto.NodeInfo {
+    let node = p.doc.node(n)
+    let children: u32 = 0
+    let nodes: Vec<nt.proto.NodeInfo> = []
+    let is_lone = lone_text && !node.first.is_none() && p.doc.kind(node.first) == .Text && p.doc.node(node.first).next.is_none()
+    let at = node.first
+    while !at.is_none() {
+        if !is_blank(p, at) {
+            children += 1
+            if depth > 0 || is_lone { nodes.push(node_info(p, at, if depth > 0 { depth - 1 } else { 0 }, lone_text)) }
+        }
+        at = p.doc.node(at).next
+    }
+    let attributes: Vec<str> = []
+    let inner: Vec<nt.proto.NodeInfo> = []
+    let local_name = ""
+    if node.kind == .Element {
+        local_name = p.names.text(node.name).to_owned()
+        for a in p.doc.attrs(n) {
+            attributes.push(p.names.text(a.name).to_owned())
+            attributes.push(a.value.clone())
+        }
+        if lone_text {
+            for hidden in [p.doc.shadow(n), p.doc.contents(n)] { if !hidden.is_none() { inner.push(node_info(p, hidden, depth, lone_text)) } }
+        }
+    } else if node.kind == .Doctype {
+        attributes.push(p.doc.public_id(n).to_owned())
+        attributes.push(p.doc.system_id(n).to_owned())
+    }
+    let value = if node.kind is .Text | .Comment | .Instruction { p.doc.text(n).to_owned() } else { "" }
+    let h = p.doc.handle(n)
+    nt.proto.NodeInfo {
+        id: h.node.raw, generation: h.generation, kind: nt.script.node_type(node.kind), name: nt.script.node_name(p, n)
+        local_name, value, children, attributes, is_root: node.kind == .Element && node.parent == nt.dom.ROOT, nodes, inner
+    }
+}
+
+priv fn tree(mut p: nt.page.Page, target: Option<nt.proto.Target>, depth: u32) -> nt.proto.Answer needs { nt.script.Js } fails { nt.proto.Failure } {
+    let n = match target { .Some(t) => node_at(mut p, named(t))?, .None => nt.dom.ROOT }
+    .Node { node: node_info(p, n, std.num.min(depth, MAX_LEVELS), true) }
+}
+
+/// The node that holds `n`, across the edges of shadow trees and templates.
+priv fn above(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let up = p.doc.node(n).parent
+    if up.is_none() && p.doc.kind(n) is .Fragment | .ShadowRoot { p.doc.host(n) } else { up }
+}
+
+priv fn paths(p: nt.page.Page, targets: [nt.proto.Target]) -> nt.proto.Answer {
+    let parents: Vec<nt.base.NodeId> = []
+    let found: Vec<u64> = []
+    for t in targets {
+        let line: Vec<nt.base.NodeId> = []
+        if t is .Ref { id, generation } && p.doc.resolve(nt.base.NodeRef { node: nt.base.NodeId { raw: id }, generation }) is .Some(n) {
+            let up = n
+            while up != nt.dom.ROOT && !up.is_none() {
+                up = above(p, up)
+                if !up.is_none() { line.push(up) }
+            }
+            // A node outside the document has no place in the tree.
+            found.push(if up == nt.dom.ROOT { generation.to_u64() * 4_294_967_296 + id.to_u64() } else { 0 })
+            if up == nt.dom.ROOT {
+                line.reverse()
+                for l in line { if !parents.contains(l) { parents.push(l) } }
+            }
+        } else { found.push(0) }
+    }
+    .Paths { parents: [node_info(p, n, 1, true) for n in parents], found }
+}
+
+/// The parts of a selector list, cut at its outer commas.
+fn split_selectors(text: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i32 = 0
+    let quote: u8 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' { i += 1 } else if quote != 0 { if c == quote { quote = 0 } } else {
+            match c {
+                '"' | '\'' => { quote = c }
+                '(' | '[' => { depth += 1 }
+                ')' | ']' => { depth -= 1 }
+                ',' if depth == 0 => {
+                    out.push(text[from..i].trim().clone())
+                    from = i + 1
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    out.push(text[from..].trim().clone())
+    out
+}
+
+/// Whether an element matches one selector of a rule that matched. The part that names a
+/// pseudo-element doesn't count, and what can't be told counts as a match.
+priv fn selects(mut p: nt.page.Page, n: nt.base.NodeId, selector: view str) -> bool {
+    let quirks = p.doc.mode() == .Quirks
+    let end = selector.find("::") ?? selector.len()
+    let plain = selector[0..end].trim()
+    if plain.is_empty() || plain.contains("&") { return true }
+    let .Some(q) = nt.css.Query.parse(mut p.names, plain, quirks) else { return true }
+    let m = nt.css.Matcher.new(p.doc, p.names, p.states, quirks)
+    m.matches_any(q.set, 0, q.list, n) || m.gave_up
+}
+
+priv fn style_level(mut p: nt.page.Page, n: nt.base.NodeId, pseudo: nt.style.Pseudo, name: view str) -> nt.proto.StyleLevel needs { nt.text.Shaper } {
+    let rules: Vec<nt.proto.RuleInfo> = []
+    for r in p.styles.matched_rules(p.doc, mut p.names, p.states, n, pseudo) {
+        let selectors = if r.selector.is_empty() { Vec.new() } else { split_selectors(r.selector) }
+        let matches: Vec<bool> = []
+        for s in selectors { matches.push(selectors.len() == 1 || selects(mut p, n, s)) }
+        rules.push(nt.proto.RuleInfo {
+            origin: match r.origin { .UserAgent => "user-agent", .Attributes => "attributes", .Author => "author", .StyleAttribute => "inline" }
+            selectors, matches, within: r.within.clone(), sheet: if r.origin == .Author { r.sheet } else { .None }, line: r.line, column: r.column
+            declared: [nt.proto.DeclInfo {
+                name: d.name.clone(), value: d.value.replace("__qem", "em").trim().clone(), important: d.important, valid: d.outcome != .Invalid
+                line: d.line, column: d.column
+            } for d in r.declared]
+        })
+    }
+    let h = p.doc.handle(n)
+    nt.proto.StyleLevel { id: h.node.raw, generation: h.generation, pseudo: name.to_owned(), rules }
+}
+
+/// The element that styles are asked about.
+priv fn element_at(mut p: nt.page.Page, target: nt.proto.Target) -> nt.base.NodeId fails { nt.proto.Failure } {
+    let n = node_at(mut p, target)?
+    if p.doc.kind(n) != .Element { fail failure("not_found", "Node is not an Element", "") }
+    n
+}
+
+priv fn matched(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let n = element_at(mut p, target)?
+    p.bring_to(.Layout)
+    let levels: Vec<nt.proto.StyleLevel> = [style_level(mut p, n, .None, "")]
+    for (pseudo, name) in [(nt.style.Pseudo.Before, "before"), (nt.style.Pseudo.After, "after"), (nt.style.Pseudo.Marker, "marker")] {
+        let level = style_level(mut p, n, pseudo, name)
+        // Those that only Blink's own sheet styles are of no interest.
+        if level.rules.any({ r => r.origin == "author" }) { levels.push(move level) }
+    }
+    let up = p.doc.node(n).parent
+    while !up.is_none() && p.doc.kind(up) == .Element {
+        levels.push(style_level(mut p, up, .None, ""))
+        up = p.doc.node(up).parent
+    }
+    .Matched { levels }
+}
+
+priv fn computed(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let n = element_at(mut p, target)?
+    p.bring_to(.Layout)
+    let values: Vec<str> = []
+    for raw in 2u16..nt.css.PROP_COUNT {
+        let prop = nt.css.PropId { raw }
+        if prop.is_shorthand() || prop.is_internal() || !prop.is_computed() { continue }
+        let value = p.resolved_value(n, .None, prop.name())
+        values.push(prop.name())
+        values.push(move value)
+    }
+    .Computed { values }
+}
+
+priv fn sheets(p: nt.page.Page) -> nt.proto.Answer {
+    let out: Vec<nt.proto.SheetInfo> = []
+    for l in p.styles.author_sheets() {
+        // The address of a `style` element is that of the document.
+        let is_style = !l.owner.is_none() && p.doc.node(l.owner).name == nt.base.names.STYLE
+        let owner = if l.owner.is_none() { nt.base.NodeRef { node: nt.base.NodeId { raw: 0 }, generation: 0 } } else { p.doc.handle(l.owner) }
+        out.push(nt.proto.SheetInfo {
+            sheet: l.row, url: if is_style { "" } else { l.url.clone() }, id: owner.node.raw, generation: owner.generation, bytes: l.bytes, lines: l.lines
+        })
+    }
+    .Sheets { sheets: out }
+}
+
+priv fn sheet_text(p: nt.page.Page, sheet: u32) -> nt.proto.Answer fails { nt.proto.Failure } {
+    .Text { text: p.styles.sheet_text(sheet) ?? { fail failure("not_found", "No style sheet with given id found", "") } }
+}

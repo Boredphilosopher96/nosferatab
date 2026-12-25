@@ -54,6 +54,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             ok()
         }
         "Page.getFrameTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])}}}" }
+        "Page.getResourceTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])},\"resources\":[]}}" }
         "Page.setLifecycleEventsEnabled" => {
             let on = flag_or(p, "enabled", false)?
             let was = s.sessions[i].lifecycle
@@ -159,7 +160,15 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Emulation.setTouchEmulationEnabled" => if flag_or(p, "enabled", false)? { fail refuse_with("Touch input is not supported yet") } else { ok() }
         "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
 
-        "DOM.enable" | "DOM.disable" => ok()
+        "DOM.enable" => {
+            s.sessions[i].dom = true
+            ok()
+        }
+        "DOM.disable" => {
+            s.sessions[i].dom = false
+            s.sessions[i].shown = Map.new()
+            ok()
+        }
         "DOM.describeNode" => {
             s.ask(r, link, page, .Describe { target: s.target(i, p)? }, .Node)
             .Later
@@ -202,9 +211,11 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
 
+        "Storage.getStorageKey" => .Now { result: "{\"storageKey\":${quoted("${origin_of(s.tabs[t].url)}/")}}" }
+
         // Entries for these come later. Until then there is nothing to report.
         "Log.enable" | "Log.disable" | "Log.clear" | "Network.enable" | "Network.disable" | "Inspector.enable" => ok()
-        _ => { fail no_method(r.method) }
+        _ => s.elements_call(link, i, r, p)?
     }
 }
 
@@ -215,12 +226,12 @@ priv const GENERATION: u64 = 4_294_967_296
 fn Server.target(s: Server, i: u64, p: std.json.Cursor) -> nt.proto.Target fails { Refusal } {
     let object = text_or_empty(p, "objectId")?
     if !object.is_empty() { return .Object { session: s.sessions[i].number, id: object } }
-    let id = number_or(p, "backendNodeId", 0.0)?
+    let id = number_or(p, "backendNodeId", number_or(p, "nodeId", 0.0)?)?
     // Whole numbers up to here are exact.
     if !(id >= 1.0 && id <= 9_007_199_254_740_991.0) { fail refuse_with("Either nodeId, backendNodeId or objectId must be specified") }
-    let n = id.to_u64()
-    .Ref { id: (n % GENERATION).to_u32(), generation: (n / GENERATION).to_u32() }
+    numbered(id.to_u64())
 }
+fn numbered(n: u64) -> nt.proto.Target { .Ref { id: (n % GENERATION).to_u32(), generation: (n / GENERATION).to_u32() } }
 
 priv fn mouse(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
     let kind: nt.proto.MouseKind = match text_param(p, "type")? {
@@ -268,6 +279,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
     let taken: Result<Waiting, std.NotFound> = try s.waiting.remove(i)
     let .Ok(w) = move taken else { return }
     if r.answer is .Failed { failure } {
+        if w.wanted is .Sheets { asked: false } { return }
         // A document that can't load is an answer of its own.
         if w.wanted is .Navigated && failure.code == "load_failed" {
             let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
@@ -298,7 +310,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
         }
         .Node => {
             let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
-            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_info(node, frame)}}") }
+            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_json(node, frame, false)}}") }
         }
         .Object => {
             if r.answer is .Object { json } { s.answer_with(w.link, w.id, w.session, "{\"object\":$json}") }
@@ -315,6 +327,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
                 s.answer_with(w.link, w.id, w.session, out)
             }
         }
+        .Document | .Children | .Paths { .. } | .Matched | .InlineStyles | .Computed | .Sheets { .. } | .SheetText => s.elements_reply(w, r.answer)
         .Quads => {
             if r.answer is .Boxes { boxes } {
                 if boxes.is_empty() { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute content quads.")) }
@@ -337,22 +350,6 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             if r.answer is .Metrics { viewport, content, dpr } { s.answer_with(w.link, w.id, w.session, metrics(viewport, content, dpr)) }
         }
     }
-}
-
-priv fn node_info(n: nt.proto.NodeInfo, frame: view str) -> str {
-    let id = n.generation.to_u64() * GENERATION + n.id.to_u64()
-    let out = "{\"nodeId\":0,\"backendNodeId\":$id,\"nodeType\":${n.kind},\"nodeName\":${quoted(n.name)},\"localName\":${quoted(n.local_name)},\"nodeValue\":${quoted(n.value)},\"childNodeCount\":${n.children}"
-    if n.kind == 1 {
-        out.push(",\"attributes\":[")
-        for k in 0..n.attributes.len() {
-            if k > 0 { out.push(",") }
-            out.push(quoted(n.attributes[k]))
-        }
-        out.push("]")
-    }
-    if n.is_root { out.push(",\"frameId\":\"$frame\"") }
-    out.push("}")
-    out
 }
 
 /// The corners from the top left, clockwise.
@@ -421,6 +418,12 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             s.emit_page(e.page, "Page.frameNavigated", "{\"frame\":$frame,\"type\":\"Navigation\"}")
             s.pass(t, .Commit, e.at)
             let about = target_info(s.tabs[t], s.has_session(e.page))
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].page != e.page || !s.sessions[i].dom { continue }
+                s.sessions[i].shown = Map.new()
+                s.sessions[i].sheets = []
+                s.emit(i, "DOM.documentUpdated", "{}")
+            }
             for i in 0..s.sessions.len() { if s.sessions[i].discover { s.emit(i, "Target.targetInfoChanged", "{\"targetInfo\":$about}") } }
         }
         .Failed { document, .. } => {
