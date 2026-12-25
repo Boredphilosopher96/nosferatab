@@ -58,6 +58,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 - The engine keeps a **feature ledger** (`nt.base.Ledger`). Unsupported CSS, APIs and media are
   recorded as they are met. Every screenshot says `exact` or lists what may differ.
 - `nosferatab compare --reference chromium` runs the same page in an installed Chromium and compares.
+  It names the elements whose computed styles differ, and the boxes where the two layouts first part.
   It is optional and off by default.
 
 ### How close we will get, and when
@@ -289,10 +290,7 @@ and the border is two pixels wide.
 
 Chromium does both. A window on a real 2x display multiplies first. Under
 `Emulation.setDeviceMetricsOverride`, which Playwright and Puppeteer use for `deviceScaleFactor`, it
-lays out in CSS px and scales the raster. Our references are made that way, and 17 of the 20 fixtures
-with a 2x variant have the same boxes at both ratios. In one of the others `srcset` picks another
-image. In the other two some form controls, or the lines around them, differ by 1 to 6 px; why is not
-known yet.
+lays out in CSS px and scales the raster. Our references are made that way.
 
 So every length from style to the display list is in CSS px, and `raster_page` takes the ratio as its
 scale. Besides the raster, the ratio matters only to media queries, `devicePixelRatio` and the choice
