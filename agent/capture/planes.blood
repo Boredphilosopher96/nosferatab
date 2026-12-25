@@ -1,0 +1,177 @@
+/// A video frame as encoders take it: brightness for every pixel and color for every 2 by 2 pixels,
+/// in the limited range of BT.709. It is less than half the size of the drawn pixels.
+///
+/// The frame is cut into strips of [[STRIP_ROWS]] rows. In memory each strip has its rows of
+/// brightness and then its rows of color, so threads that draw different strips write to separate
+/// slices and an unchanged strip is left as it is.
+namespace nt.capture
+
+pub const STRIP_ROWS: u32 = 64
+
+pub struct Planes {
+    /// Even, at least 2.
+    pub width: u32
+    pub height: u32
+    pub bytes: Vec<u8>
+}
+
+/// Rounds an odd size down, because color covers two pixels each way. The frame starts out black.
+pub fn Planes.new(width: u32, height: u32) -> Planes {
+    let w = std.num.max(width & ~1u32, 2)
+    let h = std.num.max(height & ~1u32, 2)
+    let bytes = Vec.filled(w.to_u64() * h.to_u64() * 3 / 2, 128u8)
+    let p = Planes { width: w, height: h, bytes: move bytes }
+    for y in 0..h {
+        let at = p.luma_row(y)
+        for x in 0..w.to_u64() { p.bytes[at + x] = 16 }
+    }
+    p
+}
+
+pub fn Planes.strips(p: Planes) -> u32 { (p.height - 1) / STRIP_ROWS + 1 }
+/// Bytes of every strip but the last, which may be shorter.
+pub fn Planes.strip_bytes(p: Planes) -> u64 { p.width.to_u64() * STRIP_ROWS.to_u64() * 3 / 2 }
+pub fn Planes.rows_of(p: Planes, strip: u32) -> u32 { std.num.min(STRIP_ROWS, p.height - strip * STRIP_ROWS) }
+
+/// Where row `y` of brightness starts.
+pub fn Planes.luma_row(p: Planes, y: u32) -> u64 {
+    (y / STRIP_ROWS).to_u64() * p.strip_bytes() + (y % STRIP_ROWS).to_u64() * p.width.to_u64()
+}
+/// Where row `y` of color starts, for rows `2y` and `2y + 1` of the picture. Blue and red alternate.
+pub fn Planes.chroma_row(p: Planes, y: u32) -> u64 {
+    let strip = y * 2 / STRIP_ROWS
+    strip.to_u64() * p.strip_bytes() + (p.rows_of(strip) + y % (STRIP_ROWS / 2)).to_u64() * p.width.to_u64()
+}
+
+/// Converts one strip of drawn pixels, opaque R G B A. `out` is the strip's slice of
+/// [[Planes.bytes]], and its length says how many rows there are.
+pub fn convert_strip(pixels: [u8], stride: u64, width: u32, mut out: [u8]) {
+    let w = width.to_u64()
+    let rows = out.len() * 2 / 3 / w
+    for y in 0..rows { luma_line(VIDEO, pixels[y * stride..y * stride + w * 4], mut out[y * w..(y + 1) * w]) }
+    for y in 0..rows / 2 {
+        let a = y * 2 * stride
+        let at = (rows + y) * w
+        chroma_line(VIDEO, pixels[a..a + w * 4], pixels[a + stride..a + stride + w * 4], mut out[at..at + w])
+    }
+}
+
+/// How R G B becomes brightness and color, in 256ths. Color weights are split by sign, and each pair
+/// sums to 0, so grays have no color at all.
+@derive(Copy)
+priv struct Weights {
+    luma: [u8; 3]
+    /// Added before the division by 256: what black becomes, and a half for rounding.
+    black: u32
+    blue: u8
+    blue_minus: [u8; 2]
+    red: u8
+    red_minus: [u8; 2]
+}
+
+/// BT.709 in the limited range: its weights times 219 / 255 and 224 / 255.
+priv const VIDEO: Weights = Weights { luma: [47, 157, 16], black: 4224, blue: 112, blue_minus: [26, 86], red: 112, red_minus: [102, 10] }
+/// BT.601 in the full range, for JPEG. With 128 in place of 127 pure blue would overflow.
+priv const JPEG: Weights = Weights { luma: [77, 150, 29], black: 128, blue: 127, blue_minus: [43, 84], red: 127, red_minus: [106, 21] }
+
+priv fn luma(k: Weights, r: u8, g: u8, b: u8) -> u8 {
+    ((k.luma[0].to_u32() * r.to_u32() + k.luma[1].to_u32() * g.to_u32() + k.luma[2].to_u32() * b.to_u32() + k.black) >> 8).to_u8()
+}
+/// The same weights for each of four pixels.
+@inline priv fn four(r: u8, g: u8, b: u8) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([r, g, b, 0, r, g, b, 0, r, g, b, 0, r, g, b, 0])
+}
+
+/// The same bits as other lanes.
+@inline priv fn bytes_of(v: simd<u32, 4>) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.u32x4.store(v, mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+@inline priv fn lanes_of(v: simd<u8, 16>) -> simd<u32, 4> {
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+
+priv const Z: u8 = 255
+
+@overflow(wrap)
+fn luma_line(w: Weights, src: [u8], mut dst: [u8]) {
+    let n = dst.len()
+    let k = four(w.luma[0], w.luma[1], w.luma[2])
+    let bias = std.simd.u32x4.splat(w.black)
+    // Byte 1 of each lane is the sum divided by 256.
+    let p0 = std.simd.u8x16.from_array([1u8, 5, 9, 13, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z])
+    let p1 = std.simd.u8x16.from_array([Z, Z, Z, Z, 1u8, 5, 9, 13, Z, Z, Z, Z, Z, Z, Z, Z])
+    let p2 = std.simd.u8x16.from_array([Z, Z, Z, Z, Z, Z, Z, Z, 1u8, 5, 9, 13, Z, Z, Z, Z])
+    let p3 = std.simd.u8x16.from_array([Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, 1u8, 5, 9, 13])
+    let x: u64 = 0
+    while x + 16 <= n {
+        let a = bytes_of(std.simd.u8x16.udot(bias, std.simd.u8x16.load(src, x * 4), k))
+        let b = bytes_of(std.simd.u8x16.udot(bias, std.simd.u8x16.load(src, x * 4 + 16), k))
+        let c = bytes_of(std.simd.u8x16.udot(bias, std.simd.u8x16.load(src, x * 4 + 32), k))
+        let d = bytes_of(std.simd.u8x16.udot(bias, std.simd.u8x16.load(src, x * 4 + 48), k))
+        let v = std.simd.u8x16.swizzle(a, p0) | std.simd.u8x16.swizzle(b, p1) | std.simd.u8x16.swizzle(c, p2) | std.simd.u8x16.swizzle(d, p3)
+        std.simd.u8x16.store(v, mut dst, x)
+        x += 16
+    }
+    while x < n {
+        dst[x] = luma(w, src[x * 4], src[x * 4 + 1], src[x * 4 + 2])
+        x += 1
+    }
+}
+
+/// Four pixels from each of two rows to the sums of their two pairs, in lanes 0 and 2. `plus` and
+/// `minus` are the weights by sign.
+@inline @overflow(wrap)
+priv fn pair_sums(a: simd<u8, 16>, b: simd<u8, 16>, plus: simd<u8, 16>, minus: simd<u8, 16>) -> simd<u32, 4> {
+    let zero = std.simd.u32x4.splat(0)
+    let up = std.simd.u8x16.udot(std.simd.u8x16.udot(zero, a, plus), b, plus)
+    let down = std.simd.u8x16.udot(std.simd.u8x16.udot(zero, a, minus), b, minus)
+    let one = std.simd.u32x4.wrapping_sub(up, down)
+    let turn = std.simd.u8x16.from_array([4u8, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11])
+    // 128 in the result, and half for rounding. Four pixels make the divisor 1024. The factor 64 in
+    // front moves the result to byte 2, where a shuffle can pick it.
+    let sum = std.simd.u32x4.wrapping_add(one, lanes_of(std.simd.u8x16.swizzle(bytes_of(one), turn)))
+    std.simd.u32x4.wrapping_add(sum, std.simd.u32x4.splat(131_584)) * std.simd.u32x4.splat(64)
+}
+
+@overflow(wrap)
+fn chroma_line(w: Weights, top: [u8], bottom: [u8], mut dst: [u8]) {
+    let n = dst.len()
+    let blue_plus = four(0, 0, w.blue)
+    let blue_minus = four(w.blue_minus[0], w.blue_minus[1], 0)
+    let red_plus = four(w.red, 0, 0)
+    let red_minus = four(0, w.red_minus[0], w.red_minus[1])
+    let blue_low = std.simd.u8x16.from_array([2u8, Z, 10, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z])
+    let red_low = std.simd.u8x16.from_array([Z, 2u8, Z, 10, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z])
+    let blue_high = std.simd.u8x16.from_array([Z, Z, Z, Z, 2u8, Z, 10, Z, Z, Z, Z, Z, Z, Z, Z, Z])
+    let red_high = std.simd.u8x16.from_array([Z, Z, Z, Z, Z, 2u8, Z, 10, Z, Z, Z, Z, Z, Z, Z, Z])
+    let x: u64 = 0
+    // Each store writes 8 bytes past its 8 results.
+    while x + 16 <= n {
+        let a = std.simd.u8x16.load(top, x * 4)
+        let b = std.simd.u8x16.load(bottom, x * 4)
+        let c = std.simd.u8x16.load(top, x * 4 + 16)
+        let d = std.simd.u8x16.load(bottom, x * 4 + 16)
+        let v = std.simd.u8x16.swizzle(bytes_of(pair_sums(a, b, blue_plus, blue_minus)), blue_low)
+            | std.simd.u8x16.swizzle(bytes_of(pair_sums(a, b, red_plus, red_minus)), red_low)
+            | std.simd.u8x16.swizzle(bytes_of(pair_sums(c, d, blue_plus, blue_minus)), blue_high)
+            | std.simd.u8x16.swizzle(bytes_of(pair_sums(c, d, red_plus, red_minus)), red_high)
+        std.simd.u8x16.store(v, mut dst, x)
+        x += 8
+    }
+    while x < n {
+        let r = square_sum(top, bottom, x * 4 + 0)
+        let g = square_sum(top, bottom, x * 4 + 1)
+        let b = square_sum(top, bottom, x * 4 + 2)
+        dst[x] = ((w.blue.to_i32() * b - w.blue_minus[0].to_i32() * r - w.blue_minus[1].to_i32() * g + 131_584) >> 10).to_u8()
+        dst[x + 1] = ((w.red.to_i32() * r - w.red_minus[0].to_i32() * g - w.red_minus[1].to_i32() * b + 131_584) >> 10).to_u8()
+        x += 2
+    }
+}
+
+@inline priv fn square_sum(top: [u8], bottom: [u8], at: u64) -> i32 {
+    top[at].to_i32() + top[at + 4].to_i32() + bottom[at].to_i32() + bottom[at + 4].to_i32()
+}
