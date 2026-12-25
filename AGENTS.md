@@ -49,8 +49,11 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 ## CI and merging
 
 - Linux always runs. macOS arm64 runs for `native/`, `app/`, `tools/`, manifest and workflow changes,
-  for any pull request labeled `macos`, and after every merge to `main`. A newer push cancels the
-  older run of the same pull request.
+  for any pull request labeled `macos`, and on `main`. A newer push cancels the older run of the
+  same pull request.
+- On `main`, Linux runs for every merge. macOS runs one job at a time, always finishes it, and tests
+  the newest `main` at the moment it starts, which its summary names. So one macOS run can cover
+  several merges.
 - **Add the `macos` label** to an engine change that uses arm64 assembly or SIMD paths specific to
   arm64, or whose result depends on floating-point details.
 - **A macOS failure on `main` stops all other merges** until it is fixed. Whoever merged the change
