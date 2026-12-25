@@ -8,7 +8,7 @@ import { bench, benchTable } from '../lib/bench.mjs';
 import { loadCases } from '../lib/cases.mjs';
 import { fetchChromium, PIN } from '../lib/chromium.mjs';
 import { DEFAULT_TOLERANCE } from '../lib/compare.mjs';
-import { OUT, PLATFORM } from '../lib/paths.mjs';
+import { OUT, refsPlatform } from '../lib/paths.mjs';
 import { generate, staleCases } from '../lib/refs.mjs';
 import { detail, markdown, resultRow, writeReport } from '../lib/report.mjs';
 import { ASPECTS, checkExpectations, passing, runSuite } from '../lib/runner.mjs';
@@ -27,7 +27,7 @@ const USAGE = `usage: harness.mjs COMMAND [options]
 
 run:
   --browser CMD         browser command (see CONTRACT.md)
-  --platform NAME       references to compare with (default ${PLATFORM})
+  --platform NAME       references to compare with (default ${refsPlatform()})
   --require A,B         checks a case must pass: ${ASPECTS.join(', ')} (default all)
   --tolerance-channel N, --tolerance-pixels N, --tolerance-geometry PX
   --expectations FILE   the checks that must pass, per case; only a regression fails the run
@@ -73,7 +73,7 @@ const commands = {
     console.log(`references are in ${path.relative(process.cwd(), dir) || dir}`);
   },
   stale() {
-    const stale = staleCases(cases(), o.platform ?? PLATFORM);
+    const stale = staleCases(cases(), o.platform ?? refsPlatform());
     for (const [id, why] of stale) console.log(`${id}: ${why}`);
     if (stale.length) process.exitCode = 1;
   },
@@ -84,7 +84,7 @@ const commands = {
     if (o['update-expectations'] && !o.expectations) throw new Error('--update-expectations needs --expectations');
     fs.mkdirSync(out, { recursive: true });
     const report = await runSuite(cases(), {
-      command: o.browser, platform: o.platform ?? PLATFORM, out, require,
+      command: o.browser, platform: o.platform ?? refsPlatform(), out, require,
       jobs: number('jobs', Math.max(1, os.availableParallelism() - 1), 1), timeout: number('timeout', 30000, 1),
       tolerance: {
         channel: number('tolerance-channel', DEFAULT_TOLERANCE.channel),

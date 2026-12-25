@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Chromium, PIN } from './chromium.mjs';
 import { sourceHasher } from './cases.mjs';
-import { PLATFORM, refsDir } from './paths.mjs';
+import { OWN_REFS, refsDir } from './paths.mjs';
 
 // One element per line keeps reference changes reviewable in a diff.
 export function formatDoc({ elements, ...head }) {
@@ -45,30 +45,28 @@ export function staleCases(cases, platform) {
 
 // Regenerates the given cases. With `all`, references of deleted fixtures are removed too.
 export async function generate(cases, { all, log = () => {} }) {
-  const dir = refsDir(PLATFORM);
+  const dir = refsDir(OWN_REFS);
   const hash = sourceHasher();
-  const previous = readManifest(PLATFORM);
+  const previous = readManifest(OWN_REFS);
   const broken = [];
   const entries = {};
-  for (const dpr of new Set(cases.map((c) => c.dpr))) {
-    const browser = await Chromium.launch(dpr);
-    try {
-      for (const c of cases.filter((x) => x.dpr === dpr)) {
-        const first = await browser.capture(c);
-        const second = await browser.capture(c);
-        const problems = [...first.problems];
-        if (!first.png.equals(second.png) || JSON.stringify(first.snapshot) !== JSON.stringify(second.snapshot)) {
-          problems.push('two captures of the same page differ');
-        }
-        if (problems.length) { broken.push(c.id); log(`BROKEN ${c.id}: ${problems.join('; ')}`); continue; }
-        const target = path.join(dir, c.id);
-        fs.rmSync(target, { recursive: true, force: true });
-        writeCapture(target, first);
-        entries[c.id] = hash(c);
-        log(`wrote ${c.id}`);
+  const browser = await Chromium.launch();
+  try {
+    for (const c of cases) {
+      const first = await browser.capture(c);
+      const second = await browser.capture(c);
+      const problems = [...first.problems];
+      if (!first.png.equals(second.png) || JSON.stringify(first.snapshot) !== JSON.stringify(second.snapshot)) {
+        problems.push('two captures of the same page differ');
       }
-    } finally { await browser.close(); }
-  }
+      if (problems.length) { broken.push(c.id); log(`BROKEN ${c.id}: ${problems.join('; ')}`); continue; }
+      const target = path.join(dir, c.id);
+      fs.rmSync(target, { recursive: true, force: true });
+      writeCapture(target, first);
+      entries[c.id] = hash(c);
+      log(`wrote ${c.id}`);
+    }
+  } finally { await browser.close(); }
   if (broken.length) throw new Error(`these fixtures can't be used as references: ${broken.join(', ')}`);
   if (all) {
     for (const id of Object.keys(previous?.cases ?? {})) {
@@ -78,6 +76,6 @@ export async function generate(cases, { all, log = () => {} }) {
   const keep = !all && previous?.chromium === PIN.version ? previous.cases : {};
   const merged = Object.fromEntries(Object.entries({ ...keep, ...entries }).sort(([a], [b]) => (a < b ? -1 : 1)));
   fs.writeFileSync(path.join(dir, 'manifest.json'),
-    `${JSON.stringify({ platform: PLATFORM, chromium: PIN.version, os: osVersion(), cases: merged }, null, 1)}\n`);
+    `${JSON.stringify({ platform: OWN_REFS, chromium: PIN.version, os: osVersion(), cases: merged }, null, 1)}\n`);
   return dir;
 }
