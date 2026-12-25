@@ -1,0 +1,922 @@
+/// The accessibility tree as Chromium builds it: one row for every node that Blink gives an AXObject,
+/// ignored ones included, because names and roles look through them. It follows AXNodeObject and
+/// AXObject in Blink's modules/accessibility. Build it when a question comes, since nothing keeps it
+/// current when the page changes.
+///
+/// Checked with `ax_cases.txt` and random pages from `tools/ax-oracle/random.js`, of which about 97 in
+/// 100 give the same tree in every word. Not done: what media controls and date fields hold inside,
+/// inline text boxes, hints from `popover`, `headingoffset`, clicks that scripts listen for, and styles
+/// in shadow trees, which wait for the cascade.
+namespace nt.inspect.ax
+
+/// What a row stands for. Form controls and generated content have rows without a node of their own.
+/// Blink gets them from its internal shadow trees.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Node
+    Marker, Before, After
+    /// Text inside one of these three.
+    GeneratedText
+    /// The editor inside a text control, its lines of text and the breaks between them.
+    Editor, EditorText, EditorBreak
+    ButtonText
+    /// The picture of `<input type=image>`.
+    ButtonImage
+    /// The list that a drop-down opens.
+    Popup
+    MeterBar
+    /// The summary of a `details` element without one.
+    Summary, SummaryText
+    /// What a `details` element shows below its summary.
+    Contents
+}
+
+/// Not in the tree that tools show. Its children show in its place.
+pub const IGNORED: u32 = 1
+pub const ARIA_HIDDEN: u32 = 2
+/// By `display`, `visibility` or an ancestor.
+pub const HIDDEN: u32 = 4
+pub const INERT: u32 = 8
+/// Under something disabled.
+pub const BELOW_DISABLED: u32 = 16
+pub const FOCUSABLE: u32 = 32
+pub const EDITABLE: u32 = 64
+/// Editable with formatting.
+pub const RICH: u32 = 128
+/// In the list of a drop-down, which is there although it is closed.
+pub const IN_POPUP: u32 = 256
+/// Inside a `canvas`: not rendered, but there for those who can't see the drawing.
+pub const FALLBACK: u32 = 512
+
+/// Row 0 means none, and row 1 is the document.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    /// For a row without a node of its own, the element that it belongs to.
+    pub node: nt.base.NodeId
+    pub kind: Kind
+    /// Numbers of `nt.inspect.role`. This is what Blink calls RoleValue. [[Ax.role]] has the one to show.
+    pub role: u8
+    /// The role without ARIA.
+    pub native: u8
+    /// The role that the `role` attribute gives, or UNKNOWN.
+    pub aria: u8
+    pub flags: u32
+    pub parent: u32
+    pub first: u32
+    pub last: u32
+    pub next: u32
+    /// In [[Tree.flow]], or 0 when nothing is rendered.
+    pub box: u32
+    /// Bytes in [[Tree.texts]], for text that is in neither the document nor the flow.
+    priv start: u32
+    priv len: u32
+}
+@inline pub fn Row.has(r: Row, flag: u32) -> bool { r.flags & flag != 0 }
+@inline pub fn Row.is(r: Row, flag: u32) -> bool { nt.inspect.role.FLAGS[r.role.to_u64()] & flag != 0 }
+
+@derive(Copy)
+struct Pair { key: u64, value: u32 }
+
+pub struct Tree {
+    pub flow: Flow
+    pub rows: Vec<Row>
+    /// The row of each node, by node id.
+    priv of_node: Vec<u32>
+    priv texts: str
+    /// Scope and id to element, sorted. The first element with an id wins.
+    ids: Vec<Pair>
+    /// Control to label, sorted by control, then in tree order.
+    priv labels: Vec<Pair>
+    /// Element to the one whose `aria-owns` takes it, sorted.
+    priv owners: Vec<Pair>
+    /// List item to its number, sorted. Numbers are stored with 2^31 added.
+    ordinals: Vec<Pair>
+    /// The options that are chosen, by node id, sorted.
+    priv chosen: Vec<u32>
+    /// The open modal dialog, which makes everything outside it inert.
+    priv modal: nt.base.NodeId
+    /// Containers in which some item says itself whether it is selected.
+    priv explicit: Vec<u32>
+}
+
+@inline pub fn Tree.get(t: Tree, row: u32) -> Row { t.rows[row.to_u64()] }
+pub fn Tree.of(t: Tree, n: nt.base.NodeId) -> u32 { if n.at() < t.of_node.len() { t.of_node[n.at()] } else { 0 } }
+
+fn lower_pair(list: [Pair], key: u64) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid].key < key { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+priv fn sort_pairs(mut list: Vec<Pair>) {
+    list.sort_by({ a, b => match a.key.cmp(b.key) { .Equal => a.value.cmp(b.value), other => other } })
+}
+
+/// The document or shadow root that a node belongs to.
+priv fn scope_of(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !doc.node(at).parent.is_none() { at = doc.node(at).parent }
+    at
+}
+
+/// The element with this id in the tree of `from`, or none.
+pub fn Tree.by_id(t: Tree, c: Source, from: nt.base.NodeId, id: view str) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    if id.is_empty() || t.ids.is_empty() { return none }
+    let .Some(atom) = c.page.names.find(id) else { return none }
+    let scope = if t.flow.flat.is_plain() { nt.dom.ROOT } else { scope_of(c.page.doc, from) }
+    let key = scope.raw.to_u64() << 32 | atom.raw.to_u64()
+    let i = lower_pair(t.ids, key)
+    if i < t.ids.len() && t.ids[i].key == key { nt.base.NodeId { raw: t.ids[i].value } } else { none }
+}
+
+/// How many ids one attribute may list, so that a hostile page can't ask for endless work.
+priv const MAX_IDS: u64 = 1000
+
+/// The elements that an attribute of ids names, in its order.
+pub fn Tree.by_ids(t: Tree, c: Source, n: nt.base.NodeId, name: nt.base.Atom) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = []
+    let .Some(list) = c.attr(n, name) else { return out }
+    let from: u64 = 0
+    while from < list.len() && out.len() < MAX_IDS {
+        if is_space(list.byte(from)) {
+            from += 1
+            continue
+        }
+        let to = from
+        while to < list.len() && !is_space(list.byte(to)) { to += 1 }
+        let found = t.by_id(c, n, list[from..to])
+        if !found.is_none() { out.push(found) }
+        from = to
+    }
+    out
+}
+
+/// The labels of a form control in tree order.
+pub fn Tree.labels_of(t: Tree, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = []
+    let i = lower_pair(t.labels, n.raw.to_u64())
+    while i < t.labels.len() && t.labels[i].key == n.raw.to_u64() {
+        out.push(nt.base.NodeId { raw: t.labels[i].value })
+        i += 1
+    }
+    out.sort_by_key({ l => t.of_node[l.at()] })
+    out
+}
+
+fn is_labelable(c: Source, n: nt.base.NodeId) -> bool {
+    let t = c.tag(n)
+    t == nt.base.names.BUTTON || t == nt.base.names.INPUT && c.input(n) != .Hidden || t == nt.base.names.METER || t == nt.base.names.OUTPUT
+        || t == nt.base.names.PROGRESS || t == nt.base.names.SELECT || t == nt.base.names.TEXTAREA
+}
+
+/// HTMLLabelElement::Control.
+pub fn Tree.control_of(t: Tree, c: Source, label: nt.base.NodeId) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    if c.attr(label, nt.base.names.FOR) is .Some(id) {
+        let n = t.by_id(c, label, id)
+        return if !n.is_none() && is_labelable(c, n) { n } else { none }
+    }
+    let at = c.page.doc.next_in(label, label)
+    while !at.is_none() {
+        if is_labelable(c, at) { return at }
+        at = c.page.doc.next_in(at, label)
+    }
+    none
+}
+
+fn Tree.owner(t: Tree, n: nt.base.NodeId) -> nt.base.NodeId {
+    let i = lower_pair(t.owners, n.raw.to_u64())
+    if i < t.owners.len() && t.owners[i].key == n.raw.to_u64() { nt.base.NodeId { raw: t.owners[i].value } } else { nt.base.NodeId.none() }
+}
+
+/// The tree with the page and the state it was made from.
+pub struct Ax { pub c: Source, pub t: Tree }
+
+/// Reads the page as it is. Bring its styles up to date first.
+pub fn read(page: view nt.page.Page) -> Ax {
+    let c = Source { page }
+    let empty = Row {
+        node: nt.base.NodeId.none(), kind: .Node, role: nt.inspect.role.UNKNOWN, native: nt.inspect.role.UNKNOWN, aria: nt.inspect.role.UNKNOWN, flags: IGNORED
+        parent: 0, first: 0, last: 0, next: 0, box: 0, start: 0, len: 0
+    }
+    let t = Tree {
+        flow: Flow.new(page), rows: [empty], of_node: Vec.filled(page.doc.bound(), 0u32), texts: "", ids: [], labels: [], owners: [], ordinals: [], chosen: []
+        modal: nt.base.NodeId.none(), explicit: []
+    }
+    t.index(c)
+    let top = t.add(Row {
+        node: nt.dom.ROOT, role: nt.inspect.role.ROOT_WEB_AREA, native: nt.inspect.role.ROOT_WEB_AREA, flags: FOCUSABLE, box: t.flow.of(nt.dom.ROOT), ..empty
+    })
+    t.children(c, top, nt.dom.ROOT, 0)
+    t.sort_explicit()
+    Ax { c, t }
+}
+
+/// Finds what elements say about each other: ids, labels, owners.
+priv fn Tree.index(mut t: Tree, c: Source) {
+    let doc = c.page.doc
+    let plain = t.flow.flat.is_plain()
+    let labels: Vec<nt.base.NodeId> = []
+    let owning: Vec<nt.base.NodeId> = []
+    let order: u64 = 0
+    // Every tree, in tree order: the document first, then the shadow trees.
+    let roots: Vec<nt.base.NodeId> = [nt.dom.ROOT]
+    if !plain {
+        for i in 1..doc.bound() {
+            let n = nt.base.NodeId { raw: i.to_u32() }
+            if doc.kind(n) == .Element && doc.node(n).flags & nt.dom.CONNECTED != 0 && !doc.shadow(n).is_none() { roots.push(doc.shadow(n)) }
+        }
+    }
+    let seen: Vec<(Pair, u64)> = []
+    for root in roots {
+        let counts: Vec<Count> = []
+        let at = doc.next_in(root, root)
+        while !at.is_none() {
+            if doc.kind(at) == .Element {
+                let id = doc.id_name(at)
+                order += 1
+                if !id.is_none() { seen.push((Pair { key: root.raw.to_u64() << 32 | id.raw.to_u64(), value: at.raw }, order)) }
+                if c.is_html(at, nt.base.names.LABEL) { labels.push(at) }
+                if c.is_html(at, nt.base.names.DIALOG) && c.page.states.get(at) & nt.css.MODAL != 0 { t.modal = at }
+                if doc.attr(at, nt.base.names.ARIA_OWNS).is_some() { owning.push(at) }
+                if is_item(c, t, at) { t.count_item(c, mut counts, at) }
+                if c.is_html(at, nt.base.names.SELECT) {
+                    for o in c.page.selected_options(at) { t.chosen.push(o.raw) }
+                }
+            }
+            at = doc.next_in(at, root)
+        }
+    }
+    seen.sort_by({ a, b => match a.0.key.cmp(b.0.key) { .Equal => a.1.cmp(b.1), other => other } })
+    for s in seen { t.ids.push(s.0) }
+    for l in labels {
+        let control = t.control_of(c, l)
+        if !control.is_none() { t.labels.push(Pair { key: control.raw.to_u64(), value: l.raw }) }
+    }
+    sort_pairs(mut t.labels)
+    sort_pairs(mut t.ordinals)
+    t.chosen.sort_by_key({ n => n })
+    for o in owning {
+        if !can_own(c, t, o) { continue }
+        for n in t.by_ids(c, o, nt.base.names.ARIA_OWNS) {
+            if t.owner(n).is_none() && can_be_owned(c, t, n) && !t.is_above(c, n, o) {
+                let i = lower_pair(t.owners, n.raw.to_u64())
+                let _ = try t.owners.insert(i, Pair { key: n.raw.to_u64(), value: o.raw })
+            }
+        }
+    }
+}
+
+/// AXRelationCache::IsValidOwner.
+priv fn can_own(c: Source, t: Tree, n: nt.base.NodeId) -> bool {
+    let name = c.tag(n)
+    if t.flow.of(n) == 0 || c.is_text_control(n) || c.has_editing(n) || is_aria_hidden(c, n) { return false }
+    if !can_have_children(c, n) || name == nt.base.names.BR || name == nt.base.names.WBR || name == nt.base.names.IFRAME || name == nt.base.names.IMG { return false }
+    let r = first_role(c.text_attr(n, nt.base.names.ROLE), false)
+    r != nt.inspect.role.IMAGE && nt.inspect.role.FLAGS[r.to_u64()] & nt.inspect.role.FIELD == 0
+}
+priv fn can_be_owned(c: Source, t: Tree, n: nt.base.NodeId) -> bool {
+    let name = c.tag(n)
+    t.flow.of(n) != 0 && name != nt.base.names.BODY && name != nt.base.names.HTML && name != nt.base.names.OPTION
+}
+
+priv fn is_aria_hidden(c: Source, n: nt.base.NodeId) -> bool {
+    let at = n
+    while c.is_element(at) {
+        if c.is_true(at, nt.base.names.ARIA_HIDDEN) { return true }
+        at = c.page.doc.parent_or_host(at)
+    }
+    false
+}
+priv fn is_inert(c: Source, n: nt.base.NodeId) -> bool {
+    let at = n
+    while c.is_element(at) {
+        if c.page.doc.node(at).ns == .Html && c.has(at, nt.base.names.INERT) { return true }
+        at = c.page.doc.parent_or_host(at)
+    }
+    false
+}
+
+/// Whether `top` is `n` or above it, by way of owners too.
+priv fn Tree.is_above(t: Tree, c: Source, top: nt.base.NodeId, n: nt.base.NodeId) -> bool {
+    let at = n
+    for _ in 0..MAX_DEPTH * 2 {
+        if at.is_none() { return false }
+        if at == top { return true }
+        let owner = t.owner(at)
+        at = if owner.is_none() { t.flow.flat.parent(c.page.doc, at) } else { owner }
+    }
+    true
+}
+
+fn Tree.add(mut t: Tree, row: Row) -> u32 {
+    let id = t.rows.len().to_u32()
+    let up = row.parent
+    t.rows.push(row)
+    if up != 0 {
+        let last = t.get(up).last
+        if last == 0 { t.rows[up.to_u64()].first = id } else { t.rows[last.to_u64()].next = id }
+        t.rows[up.to_u64()].last = id
+    }
+    if row.kind == .Node { t.of_node[row.node.at()] = id }
+    id
+}
+
+/// Adds a row that stands for no node, with text of its own.
+priv fn Tree.add_made(mut t: Tree, c: Source, parent: u32, kind: Kind, r: u8, text: view str) -> u32 {
+    let up = t.get(parent)
+    let inherited = up.flags & (ARIA_HIDDEN | HIDDEN | INERT | BELOW_DISABLED | IN_POPUP) | (if is_disabled(c, t, parent) { BELOW_DISABLED } else { 0 })
+    let start = t.texts.len().to_u32()
+    t.texts.push(text)
+    let gone = if up.flags & (ARIA_HIDDEN | HIDDEN | INERT) != 0 { IGNORED } else { 0 }
+    t.add(Row {
+        node: up.node, kind, role: r, native: r, flags: inherited | gone, parent, box: up.box, start, len: text.len().to_u32()
+        ..t.get(0)
+    })
+}
+
+/// The text that a row holds itself.
+pub fn Tree.own_text(t: Tree, row: u32) -> view str {
+    let r = t.get(row)
+    t.texts[r.start.to_u64()..(r.start + r.len).to_u64()]
+}
+
+fn Tree.children(mut t: Tree, c: Source, parent: u32, n: nt.base.NodeId, depth: u32) {
+    let doc = c.page.doc
+    if c.is_html(n, nt.base.names.TABLE) && t.get(parent).box != 0 {
+        t.table_children(c, parent, n, depth)
+    } else {
+        let at = t.flow.flat.first(doc, n)
+        while !at.is_none() {
+            if t.owners.is_empty() || t.owner(at).is_none() { t.visit(c, parent, at, depth) }
+            at = t.flow.flat.next(doc, at)
+        }
+    }
+    if !t.owners.is_empty() && c.is_element(n) && c.has(n, nt.base.names.ARIA_OWNS) {
+        for o in t.by_ids(c, n, nt.base.names.ARIA_OWNS) {
+            if t.owner(o) == n && t.of(o) == 0 { t.visit(c, parent, o, depth) }
+        }
+    }
+}
+
+/// The caption, then the sections in the order in which they show. AXNodeObject::AddTableChildren.
+priv fn Tree.table_children(mut t: Tree, c: Source, parent: u32, n: nt.base.NodeId, depth: u32) {
+    let caption = c.child_named(n, nt.base.names.CAPTION)
+    let head = c.child_named(n, nt.base.names.THEAD)
+    let foot = c.child_named(n, nt.base.names.TFOOT)
+    for part in [caption, head] { if !part.is_none() && t.owner(part).is_none() { t.visit(c, parent, part, depth) } }
+    let at = c.page.doc.node(n).first
+    while !at.is_none() {
+        if c.is_html(at, nt.base.names.TBODY) && t.owner(at).is_none() { t.visit(c, parent, at, depth) }
+        at = c.page.doc.node(at).next
+    }
+    if !foot.is_none() && t.owner(foot).is_none() { t.visit(c, parent, foot, depth) }
+}
+
+/// Elements that get no row, with all that is in them. IsSubtreePrunedForAccessibility and
+/// IsInPrunableHiddenContainerInclusive in Blink.
+priv fn is_pruned(c: Source, t: Tree, n: nt.base.NodeId) -> bool {
+    let name = c.tag(n)
+    if name.is_none() { return c.is_svg(n, "style") || c.is_svg(n, "script") }
+    if name == nt.base.names.SLOT { return !t.flow.flat.has_assigned(n) && c.page.doc.node(n).first.is_none() }
+    name == nt.base.names.HEAD || name == nt.base.names.STYLE || name == nt.base.names.SCRIPT || name == nt.base.names.NOFRAMES
+        || name == nt.base.names.MAP || name == nt.base.names.AREA || name == nt.base.names.COLGROUP || name == nt.base.names.COL
+        || name == nt.base.names.TITLE || name == nt.base.names.TEMPLATE || name == nt.base.names.WBR
+}
+
+/// Whether Blink looks for children below this element. AXObject::CanHaveChildren.
+fn can_have_children(c: Source, n: nt.base.NodeId) -> bool {
+    let name = c.tag(n)
+    let i = c.input(n)
+    if i != .None { return !(i is .Checkbox | .Radio | .Range) }
+    !(name == nt.base.names.BR || name == nt.base.names.HR || name == nt.base.names.OPTION || name == nt.base.names.PROGRESS
+        || name == nt.base.names.IFRAME || name == nt.base.names.IMG)
+}
+
+priv fn Tree.visit(mut t: Tree, c: Source, parent: u32, n: nt.base.NodeId, depth: u32) {
+    let kind = c.page.doc.kind(n)
+    if depth >= MAX_DEPTH { return }
+    if kind == .Text {
+        if is_relevant_text(c, t, n, t.get(parent).has(FALLBACK)) { t.add_text(c, parent, n) }
+        return
+    }
+    if kind != .Element || is_pruned(c, t, n) { return }
+    let up = t.get(parent)
+    let row = Row { node: n, parent, box: t.flow.of(n), flags: up.flags & (ARIA_HIDDEN | INERT | IN_POPUP | FALLBACK), ..t.get(0) }
+    // What `aria-owns` brings here keeps the `inert` of its own place.
+    if !t.owners.is_empty() && !t.owner(n).is_none() { row.flags = row.flags & ~INERT | (if is_inert(c, n) { INERT } else { 0 }) }
+    if c.is_true(n, nt.base.names.ARIA_HIDDEN) && !is_bad_hiding(c, n) { row.flags = row.flags | ARIA_HIDDEN }
+    if c.page.doc.node(n).ns == .Html && c.has(n, nt.base.names.INERT) { row.flags = row.flags | INERT }
+    if !t.modal.is_none() {
+        if n == t.modal { row.flags = row.flags & ~INERT } else if up.kind == .Node && up.node == nt.dom.ROOT { row.flags = row.flags | INERT }
+    }
+    if is_hidden_by_style(c, n, row, up) { row.flags = row.flags | HIDDEN }
+    let below = c.aria_bool(n, nt.base.names.ARIA_DISABLED) ?? (up.has(BELOW_DISABLED) || parent != 1 && is_disabled(c, t, parent))
+    if below { row.flags = row.flags | BELOW_DISABLED }
+    if c.is_text_control(n) { row.flags = row.flags | EDITABLE }
+    else if c.own_editing(n) is .Some(e) { if e != .None { row.flags = row.flags | EDITABLE | (if e == .Rich { RICH } else { 0 }) } }
+    else {
+        let from = if up.kind is .Contents | .Popup { t.get(up.parent) } else { up }
+        row.flags = row.flags | from.flags & (EDITABLE | RICH)
+        if !t.owners.is_empty() && !t.owner(n).is_none() && !c.is_editable(n) { row.flags = row.flags & ~(EDITABLE | RICH) }
+    }
+    row.flags = row.flags & ~uneditable(c, n)
+    row.role = nt.inspect.role.UNKNOWN
+    let id = t.add(row)
+    let native = native_role(c, t, id)
+    let given = aria_role(c, t, id)
+    t.rows[id.to_u64()].native = native
+    t.rows[id.to_u64()].aria = given
+    t.rows[id.to_u64()].role = if given == nt.inspect.role.UNKNOWN { native } else { given }
+    if is_focusable(c, t, id) { t.rows[id.to_u64()].flags = t.get(id).flags | FOCUSABLE }
+    t.note_explicit(c, id)
+    let state = hidden_state(c, t, id)
+    if state == .Unsettled { state = by_meaning(c, t, id) }
+    if state == .Ignored { t.rows[id.to_u64()].flags = t.get(id).flags | IGNORED }
+    else { t.rows[id.to_u64()].flags = t.get(id).flags & ~IGNORED }
+    t.inside(c, id, n, depth)
+    if state == .Unsettled && !by_layout(c, t, id) { t.rows[id.to_u64()].flags = t.get(id).flags | IGNORED }
+}
+
+/// What an element takes away from editing around it: a `meter` is never edited, and controls and
+/// pictures are single characters to the editor.
+priv fn uneditable(c: Source, n: nt.base.NodeId) -> u32 {
+    let name = c.tag(n)
+    if name == nt.base.names.METER { return EDITABLE | RICH }
+    if name == nt.base.names.HR || name == nt.base.names.BR || name == nt.base.names.IMG || name == nt.base.names.PROGRESS
+        || name == nt.base.names.SELECT || name == nt.base.names.INPUT || name == nt.base.names.TEXTAREA
+        || name == nt.base.names.VIDEO || name == nt.base.names.AUDIO { RICH } else { 0 }
+}
+
+/// Text with a box keeps its meaning, and hidden text stays for the names that refer to it.
+fn Tree.add_text(mut t: Tree, c: Source, parent: u32, n: nt.base.NodeId) {
+    let up = t.get(parent)
+    let row = Row {
+        node: n, parent, role: nt.inspect.role.STATIC_TEXT, native: nt.inspect.role.STATIC_TEXT, box: t.flow.of(n)
+        flags: up.flags & (ARIA_HIDDEN | INERT | IN_POPUP | EDITABLE | RICH | BELOW_DISABLED | FALLBACK), ..t.get(0)
+    }
+    if up.kind == .Contents { row.flags = row.flags | t.get(up.parent).flags & (EDITABLE | RICH) }
+    if up.has(HIDDEN) || row.box != 0 && c.page.styles.text_of(t.flow.get(row.box).style).visibility != .Visible { row.flags = row.flags | HIDDEN }
+    // The text of a label that only repeats the name of its checkbox goes with the label.
+    if row.has(ARIA_HIDDEN | HIDDEN) || !row.has(FALLBACK) && (row.has(INERT) || row.box == 0) || up.role == nt.inspect.role.RUBY_ANNOTATION || up.role == nt.inspect.role.LABEL_TEXT && up.has(IGNORED) {
+        row.flags = row.flags | IGNORED
+    }
+    let _ = t.add(row)
+}
+
+/// The children of an element, and the parts that Blink puts into form controls.
+fn Tree.inside(mut t: Tree, c: Source, id: u32, n: nt.base.NodeId, depth: u32) {
+    let name = c.tag(n)
+    if t.get(id).box == 0 && c.is_text_control(n) { return }
+    if c.is_text_control(n) {
+        t.add_editor(c, id, n)
+        return
+    }
+    let i = c.input(n)
+    if i != .None {
+        if is_button_input(i) { if button_label(c, n) is .Some(text) { if !text.is_empty() { t.add_made(c, id, .ButtonText, nt.inspect.role.STATIC_TEXT, text) } } }
+        if i == .Image {
+            // HTMLInputElement::AltText
+            let alt: view str = c.attr(n, nt.base.names.ALT) ?? c.attr(n, nt.base.names.TITLE) ?? c.attr(n, nt.base.names.VALUE) ?? "Submit"
+            if !alt.is_empty() { let _ = t.add_made(c, id, .ButtonImage, nt.inspect.role.IMAGE, "") }
+            if !is_blank(alt) { let _ = t.add_made(c, id, .ButtonText, nt.inspect.role.STATIC_TEXT, simplify(alt)) }
+        }
+        return
+    }
+    if name == nt.base.names.METER {
+        let outer = t.add_made(c, id, .MeterBar, nt.inspect.role.GENERIC_CONTAINER, "")
+        let _ = t.add_made(c, outer, .MeterBar, nt.inspect.role.GENERIC_CONTAINER, "")
+        return
+    }
+    if name == nt.base.names.IMG { t.add_areas(c, id, n) }
+    if !can_have_children(c, n) || name == nt.base.names.VIDEO || name == nt.base.names.AUDIO { return }
+    if name == nt.base.names.SELECT {
+        let home = id
+        if is_drop_down(c.page, n) {
+            home = t.add_made(c, id, .Popup, nt.inspect.role.MENU_LIST_POPUP, "")
+            t.rows[home.to_u64()].flags = t.get(home).flags | IN_POPUP | (if t.get(id).role == nt.inspect.role.COMBO_BOX_SELECT { 0 } else { IGNORED })
+        }
+        t.children(c, home, n, depth + 1)
+        return
+    }
+    t.add_generated(c, id, n, .Marker)
+    t.add_generated(c, id, n, .Before)
+    if name == nt.base.names.DETAILS && first_summary(c.page.doc, n).is_none() && t.get(id).box != 0 {
+        let summary = t.add_made(c, id, .Summary, nt.inspect.role.DISCLOSURE_TRIANGLE, "")
+        if !t.get(summary).has(IGNORED) { t.rows[summary.to_u64()].flags = t.get(summary).flags | FOCUSABLE }
+        let _ = t.add_made(c, summary, .SummaryText, nt.inspect.role.STATIC_TEXT, "Details")
+    }
+    if name == nt.base.names.CANVAS { t.rows[id.to_u64()].flags = t.get(id).flags | FALLBACK }
+    if name == nt.base.names.DETAILS && c.has(n, nt.base.names.OPEN) && t.shows_lines(c, n) { t.details_children(c, id, n, depth) }
+    else { t.children(c, id, n, depth + 1) }
+    t.add_generated(c, id, n, .After)
+}
+
+/// Whether an open `details` has lines of its own below its summary, rather than only blocks. The slot
+/// that holds them then gets a row.
+priv fn Tree.shows_lines(t: Tree, c: Source, n: nt.base.NodeId) -> bool {
+    let box = t.flow.of(n)
+    if box == 0 { return false }
+    let summary = t.flow.of(first_summary(c.page.doc, n))
+    let at = t.flow.get(box).first
+    let any = false
+    while at != 0 {
+        let b = t.flow.get(at)
+        if at != summary && b.part == .Main {
+            if !b.has(INLINE | LOOSE) { return false }
+            any = true
+        }
+        at = b.next
+    }
+    any
+}
+priv fn Tree.details_children(mut t: Tree, c: Source, id: u32, n: nt.base.NodeId, depth: u32) {
+    let doc = c.page.doc
+    let summary = first_summary(doc, n)
+    if !summary.is_none() && t.owner(summary).is_none() { t.visit(c, id, summary, depth + 1) }
+    let home = t.add_made(c, id, .Contents, nt.inspect.role.GENERIC_CONTAINER, "")
+    let at = t.flow.flat.first(doc, n)
+    while !at.is_none() {
+        if at != summary && t.owner(at).is_none() { t.visit(c, home, at, depth + 1) }
+        at = t.flow.flat.next(doc, at)
+    }
+}
+
+/// What the button of an input says. None when it says nothing.
+pub fn button_label(c: Source, n: nt.base.NodeId) -> Option<str> {
+    if c.attr(n, nt.base.names.VALUE) is .Some(v) { return .Some(v.to_owned()) }
+    match c.input(n) { .Submit => .Some("Submit"), .Reset => .Some("Reset"), _ => .None }
+}
+
+/// The editor of a text control with its value, line by line.
+priv fn Tree.add_editor(mut t: Tree, c: Source, id: u32, n: nt.base.NodeId) {
+    let editor = t.add_made(c, id, .Editor, nt.inspect.role.GENERIC_CONTAINER, "")
+    let locked = c.has(n, nt.base.names.READONLY) || c.is_disabled_control(n)
+    let flags = if locked { 0 } else { EDITABLE }
+    t.rows[editor.to_u64()].flags = t.get(editor).flags | flags
+    let value = shown_value(c, n)
+    let first = true
+    // A break at the end needs another one after it to show the empty last line.
+    if c.is_html(n, nt.base.names.TEXTAREA) && value.ends_with("\n") { value.push("\n") }
+    for line in value.split("\n") {
+        if !first {
+            let b = t.add_made(c, editor, .EditorBreak, nt.inspect.role.LINE_BREAK, "\n")
+            t.rows[b.to_u64()].flags = t.get(b).flags | flags
+        }
+        first = false
+        if !line.is_empty() {
+            let b = t.add_made(c, editor, .EditorText, nt.inspect.role.STATIC_TEXT, line)
+            t.rows[b.to_u64()].flags = t.get(b).flags | flags
+        }
+    }
+}
+
+/// The value of a text control, with a password as dots.
+pub fn shown_value(c: Source, n: nt.base.NodeId) -> str {
+    let v = c.page.doc.shown_text(n)
+    if c.input(n) != .Password { return v }
+    // One dot for each UTF-16 unit, as Blink counts.
+    let units: u64 = 0
+    for ch in v.chars() { units += if ch > 0xffff { 2 } else { 1 } }
+    "•".repeat(units)
+}
+
+/// The links of an image map.
+priv fn Tree.add_areas(mut t: Tree, c: Source, id: u32, n: nt.base.NodeId) {
+    let name = c.text_attr(n, nt.base.names.USEMAP)
+    if name.len() < 2 || name.byte(0) != '#' || t.get(id).box == 0 { return }
+    let doc = c.page.doc
+    let want = name[1..name.len()]
+    let map = doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !map.is_none() && !(c.is_html(map, nt.base.names.MAP) && c.text_attr(map, nt.base.names.NAME) == want) { map = doc.next_in(map, nt.dom.ROOT) }
+    if map.is_none() { return }
+    let at = doc.next_in(map, map)
+    while !at.is_none() {
+        if c.is_html(at, nt.base.names.AREA) && t.of(at) == 0 {
+            let up = t.get(id)
+            let native = if c.has(at, nt.base.names.HREF) { nt.inspect.role.LINK } else { nt.inspect.role.GENERIC_CONTAINER }
+            let row = Row { node: at, parent: id, role: native, native, flags: up.flags & (ARIA_HIDDEN | HIDDEN | INERT), ..t.get(0) }
+            if native != nt.inspect.role.LINK || row.flags != 0 { row.flags = row.flags | IGNORED } else { row.flags = FOCUSABLE }
+            let _ = t.add(row)
+        }
+        at = doc.next_in(at, map)
+    }
+}
+
+/// The row of a marker, `::before` or `::after`, with its text.
+priv fn Tree.add_generated(mut t: Tree, c: Source, id: u32, n: nt.base.NodeId, part: Part) {
+    let box = t.flow.pseudo(n, part)
+    if box == 0 { return }
+    let b = t.flow.get(box)
+    if part == .Marker {
+        let text = marker_text(c, t, n, b.style)
+        if text.is_empty() { return }
+        let gone = is_foreign_item(c, t, n)
+        let m = t.add_made(c, id, .Marker, if gone { nt.inspect.role.NONE } else { nt.inspect.role.LIST_MARKER }, text)
+        t.rows[m.to_u64()].box = box
+        if t.get(m).has(IGNORED) { return }
+        // The triangle shows only in a summary with blocks.
+        let is_summary = c.is_html(n, nt.base.names.SUMMARY) && !t.flow.get(t.flow.of(n)).has(HAS_BLOCKS)
+        if gone || is_summary { t.rows[m.to_u64()].flags = t.get(m).flags | IGNORED }
+        if gone {
+            let child = t.add_made(c, m, .GeneratedText, nt.inspect.role.STATIC_TEXT, text)
+            t.rows[child.to_u64()].flags = t.get(child).flags & ~IGNORED
+        }
+        return
+    }
+    if alt_of(c, b.style) is .Some((alt, of_image)) {
+        // `content: "x" / "what a reader says"`
+        if !alt.is_empty() {
+            let m = t.add_made(c, id, if part == .Before { .Before } else { .After }, if of_image { nt.inspect.role.IMAGE } else { nt.inspect.role.STATIC_TEXT }, alt)
+            t.rows[m.to_u64()].box = box
+        }
+        return
+    }
+    let text = if b.first == 0 { "" } else { t.flow.text(b.first).to_owned() }
+    // An empty block, used to clear floats, is no content.
+    if !b.has(INLINE) && is_blank(text) { return }
+    let m = t.add_made(c, id, if part == .Before { .Before } else { .After }, nt.inspect.role.GENERIC_CONTAINER, "")
+    t.rows[m.to_u64()].box = box
+    if b.has(INLINE) && !b.has(ATOMIC) || b.first == 0 { t.rows[m.to_u64()].flags = t.get(m).flags | IGNORED }
+    if b.first != 0 && !(text.is_empty() && !b.has(INLINE)) {
+        let child = t.add_made(c, m, .GeneratedText, nt.inspect.role.STATIC_TEXT, text)
+        t.rows[child.to_u64()].box = b.first
+        if !t.get(id).has(ARIA_HIDDEN | HIDDEN | INERT) { t.rows[child.to_u64()].flags = t.get(child).flags & ~IGNORED }
+    }
+}
+
+/// The text after the slash in `content`, and whether an image stands before it.
+priv fn alt_of(c: Source, style: nt.base.StyleId) -> Option<(str, bool)> {
+    let .Some(v) = c.page.styles.rare_of(style).get(nt.css.prop.CONTENT) else { return .None }
+    let .List { items, .. } = v else { return .None }
+    let found: Option<u64> = .None
+    for i in 0..items.len() { if items[i] is .Slash { found = .Some(i) } }
+    let .Some(slash) = found else { return .None }
+    let out = ""
+    for i in slash + 1..items.len() { if items[i] is .Str(s) { out.push(s) } }
+    .Some((out, slash > 0 && !(items[0] is .Str(_))))
+}
+
+/// `aria-hidden` around the focused element is taken as a mistake.
+priv fn is_bad_hiding(c: Source, n: nt.base.NodeId) -> bool {
+    let name = c.tag(n)
+    if name == nt.base.names.BODY || name == nt.base.names.HTML || name == nt.base.names.OPTION { return true }
+    !c.page.states.focus.is_none() && c.page.doc.is_within_host(c.page.states.focus, n)
+}
+
+/// AXObject::ComputeIsHiddenViaStyle.
+priv fn is_hidden_by_style(c: Source, n: nt.base.NodeId, row: Row, up: Row) -> bool {
+    let style = c.page.styles.of(n)
+    if row.box != 0 || row.has(FALLBACK) && c.page.styles.box_of(style).display != .None { return c.page.styles.text_of(style).visibility != .Visible }
+    if c.page.styles.box_of(style).display != .Contents { return true }
+    up.has(HIDDEN) && up.box == 0 || c.page.styles.text_of(style).visibility != .Visible
+}
+
+/// AXObject::ComputeCanSetFocusAttribute.
+priv fn is_focusable(c: Source, t: Tree, id: u32) -> bool {
+    let r = t.get(id)
+    if r.has(INERT) || r.native is nt.inspect.role.IFRAME | nt.inspect.role.EMBEDDED_OBJECT | nt.inspect.role.PLUGIN_OBJECT { return false }
+    if c.is_disabled_control(r.node) { return false }
+    if c.is_html(r.node, nt.base.names.OPTION) { return true }
+    !r.has(HIDDEN) && c.can_focus(t, r.node)
+}
+
+/// AXObject::IsDisabled.
+pub fn is_disabled(c: Source, t: Tree, id: u32) -> bool {
+    let r = t.get(id)
+    if r.kind != .Node || !c.is_element(r.node) { return false }
+    // A plugin that doesn't exist.
+    if r.native is nt.inspect.role.EMBEDDED_OBJECT | nt.inspect.role.PLUGIN_OBJECT { return true }
+    if r.native == nt.inspect.role.IFRAME { return r.has(ARIA_HIDDEN) }
+    // Not in Blink's code, but Chromium's headless shell says it of every video.
+    if c.is_html(r.node, nt.base.names.VIDEO) { return true }
+    c.is_disabled_control(r.node) || c.is_true(r.node, nt.base.names.ARIA_DISABLED) || r.has(BELOW_DISABLED) && r.has(FOCUSABLE)
+}
+
+@derive(Eq)
+priv enum Verdict { Ignored, Shown, Unsettled }
+
+/// AXObject::ShouldIgnoreForHiddenOrInert.
+priv fn hidden_state(c: Source, t: Tree, id: u32) -> Verdict {
+    let r = t.get(id)
+    if r.has(ARIA_HIDDEN) { return .Ignored }
+    let gone = r.has(INERT | HIDDEN) || r.box == 0 && c.page.styles.box_of(c.page.styles.of(r.node)).display != .Contents
+    if !gone || r.has(FALLBACK) && !r.has(HIDDEN) { return .Unsettled }
+    if !r.has(IN_POPUP) || r.has(INERT) { return .Ignored }
+    // With another role on the `select`, only its options are left.
+    let up = t.get(r.parent)
+    let list = if up.kind == .Popup { up } else { t.get(up.parent) }
+    if list.has(HIDDEN | ARIA_HIDDEN | INERT) { return .Ignored }
+    if up.kind == .Popup && up.has(IGNORED) && !c.is_html(r.node, nt.base.names.OPTION) { .Ignored } else { .Shown }
+}
+
+/// AXNodeObject::ShouldIncludeBasedOnSemantics.
+priv fn by_meaning(c: Source, t: Tree, id: u32) -> Verdict {
+    let r = t.get(id)
+    let n = r.node
+    let node = c.page.doc.node(n)
+    let name = c.tag(n)
+    if r.role is nt.inspect.role.NONE | nt.inspect.role.RUBY_ANNOTATION { return .Ignored }
+    if node.ns == .Svg {
+        let tag = c.page.names.text(node.name)
+        if tag == "symbol" { return .Ignored }
+        if tag == "svg" && r.role == nt.inspect.role.SVG_ROOT && !c.first_element(n).is_none() { return .Shown }
+        if !c.svg_child(n, "title").is_none() || !c.svg_child(n, "desc").is_none() { return .Shown }
+    }
+    if r.is(nt.inspect.role.TABLE_LIKE | nt.inspect.role.ROW_LIKE | nt.inspect.role.CELL_LIKE) || name == nt.base.names.THEAD || name == nt.base.names.TFOOT { return .Shown }
+    if name == nt.base.names.HTML { return .Ignored }
+    if name != nt.base.names.BODY && r.has(FOCUSABLE) { return .Shown }
+    if r.is(nt.inspect.role.LINK_LIKE | nt.inspect.role.HEADING_LIKE | nt.inspect.role.CONTROL) || is_clickable(c, t, id) { return .Shown }
+    if name == nt.base.names.HEADER || name == nt.base.names.FOOTER || name == nt.base.names.OPTGROUP { return .Shown }
+    // Not in Blink's list, but Chromium shows every fieldset and output.
+    if c.is_listed(n) { return .Shown }
+    if r.aria != nt.inspect.role.UNKNOWN || is_editing_root(c, t, id) { return .Shown }
+    if c.is_custom(n) { return if is_custom_shown(c, t, id) { .Shown } else { .Ignored } }
+    if name == nt.base.names.LEGEND || name == nt.base.names.HGROUP || r.is(nt.inspect.role.KEPT) { return .Shown }
+    for a in c.page.doc.attrs(n) { if c.page.names.text(a.name).starts_with("aria-") { return .Shown } }
+    if !c.text_attr(n, nt.base.names.TITLE).is_empty() { return .Shown }
+    if r.is(nt.inspect.role.IMAGE_LIKE) && r.role != nt.inspect.role.CANVAS && node.ns != .Svg {
+        let .Some(alt) = c.attr(n, nt.base.names.ALT) else { return .Shown }
+        return if is_blank(alt) { .Ignored } else { .Shown }
+    }
+    // The target of a link in the page.
+    if node.ns != .Svg && t.flow.flat.is_plain() || node.ns != .Svg && c.page.doc.kind(scope_of(c.page.doc, n)) == .Document {
+        if name == nt.base.names.A && c.has(n, nt.base.names.NAME) { return .Shown }
+        if !c.text_attr(n, nt.base.names.ID).is_empty() && name != nt.base.names.LABEL { return .Shown }
+    }
+    if r.box != 0 && t.flow.get(r.box).has(ATOMIC) && !(r.native is nt.inspect.role.SVG_ROOT | nt.inspect.role.CANVAS | nt.inspect.role.EMBEDDED_OBJECT) {
+        let up = node.parent
+        if !up.is_none() && c.next_element(c.first_element(up)) != nt.base.NodeId.none() { return .Shown }
+    }
+    if name == nt.base.names.SPAN { return .Ignored }
+    if name == nt.base.names.LABEL { return if is_redundant_label(c, t, n) { .Ignored } else { .Shown } }
+    if c.is_svg(n, "foreignObject") { return .Ignored }
+    .Unsettled
+}
+
+/// AXNodeObject::ShouldIncludeCustomElement.
+priv fn is_custom_shown(c: Source, t: Tree, id: u32) -> bool {
+    let r = t.get(id)
+    r.role != nt.inspect.role.GENERIC_CONTAINER || c.page.doc.shadow(r.node).is_none() || c.has(r.node, nt.base.names.ARIA_LIVE)
+}
+
+/// AXNodeObject::IsClickable. Listeners that scripts add are not seen here.
+priv fn is_clickable(c: Source, t: Tree, id: u32) -> bool {
+    let r = t.get(id)
+    if c.is_html(r.node, nt.base.names.HTML) || is_disabled(c, t, id) { return false }
+    if nt.inspect.role.FLAGS[r.native.to_u64()] & nt.inspect.role.CLICKABLE != 0 || c.has_editing(r.node) { return true }
+    c.has(r.node, nt.base.names.ONCLICK) || c.has(r.node, nt.base.names.ONMOUSEDOWN) || c.has(r.node, nt.base.names.ONMOUSEUP) || c.has(r.node, nt.base.names.ONDBLCLICK)
+}
+
+/// AXNodeObject::IsEditableRoot.
+pub fn is_editing_root(c: Source, t: Tree, id: u32) -> bool {
+    let r = t.get(id)
+    if !r.has(EDITABLE) || !c.is_element(r.node) || c.is_text_control(r.node) { return false }
+    c.has_editing(r.node) || c.is_html(r.node, nt.base.names.BODY)
+}
+
+/// A label that says no more than the checkbox or radio button it names. AXNodeObject::IsRedundantLabel.
+priv fn is_redundant_label(c: Source, t: Tree, label: nt.base.NodeId) -> bool {
+    let input = t.control_of(c, label)
+    if input.is_none() || !(c.input(input) is .Checkbox | .Radio) || t.flow.of(input) == 0 { return false }
+    if c.page.styles.text_of(c.page.styles.of(input)).visibility != .Visible || is_named_by_aria(c, t, input) { return false }
+    let first = c.first_element(label)
+    first.is_none() || first == input && c.next_element(first).is_none()
+}
+
+/// The end of AXNodeObject::ComputeIsIgnored, for elements whose meaning doesn't settle it.
+priv fn by_layout(c: Source, t: Tree, id: u32) -> bool {
+    let r = t.get(id)
+    if r.box == 0 { return r.has(FALLBACK) && c.page.styles.box_of(c.page.styles.of(r.node)).display != .Contents }
+    let b = t.flow.get(r.box)
+    let name = c.tag(r.node)
+    if name == nt.base.names.CANVAS && !c.page.doc.node(r.node).first.is_none() { return true }
+    if name == nt.base.names.IFRAME || name == nt.base.names.OBJECT || name == nt.base.names.EMBED && (c.has(r.node, nt.base.names.SRC) || c.has(r.node, nt.base.names.TYPE)) || b.has(BREAK | POSITIONED) { return true }
+    if b.has(SCROLLS) && has_overflow(c, r.node) { return true }
+    b.has(BLOCK_FLOW) && !b.has(HAS_BLOCKS) && b.first != 0
+}
+
+/// Whether there is more in this box than fits. Known only once layout has run.
+priv fn has_overflow(c: Source, n: nt.base.NodeId) -> bool {
+    let .Some(id) = c.page.first_fragment(n) else { return false }
+    let f = c.page.fragments.fragments[id.raw.to_u64()]
+    f.scrollable.w > f.rect.w || f.scrollable.h > f.rect.h
+}
+
+/// Whether text gets a row. White space only counts where it keeps two pieces of text apart.
+/// IsLayoutTextRelevantForAccessibility in Blink.
+priv fn is_relevant_text(c: Source, t: Tree, n: nt.base.NodeId, is_fallback: bool) -> bool {
+    let id = t.flow.of(n)
+    if id == 0 { return is_fallback || c.is_element(c.page.doc.node(n).parent) && !is_blank(c.page.doc.text(n)) }
+    let b = t.flow.get(id)
+    if !b.has(COLLAPSES) { return true }
+    let before = beside(c, t, n, false)
+    let after = beside(c, t, n, true)
+    if before == 0 || after == 0 { return false }
+    if is_parted(c, t, before, false, 0) || is_parted(c, t, after, true, 0) { return false }
+    for side in [before, after] {
+        let s = t.flow.get(side)
+        if s.has(TEXT) && s.part == .Main && s.block != b.block { return false }
+    }
+    true
+}
+
+/// The box of what comes right before or after `n` in the document, skipping its own children. 0 when
+/// that has no box. PreviousAbsoluteSiblingIncludingPseudo and NextIncludingPseudoSkippingChildren.
+priv fn beside(c: Source, t: Tree, n: nt.base.NodeId, after: bool) -> u32 {
+    let doc = c.page.doc
+    let at = n
+    while !at.is_none() && at != nt.dom.ROOT {
+        let node = doc.node(at)
+        let side = if after { node.next } else { node.prev }
+        if !side.is_none() { return t.flow.of(side) }
+        if node.parent.is_none() { return 0 }
+        let made = t.flow.pseudo(node.parent, if after { .After } else { .Before })
+        if made != 0 { return made }
+        if !after {
+            let marker = t.flow.pseudo(node.parent, .Marker)
+            if marker != 0 { return marker }
+        }
+        at = node.parent
+    }
+    0
+}
+
+/// Whether what is here is told apart from its neighbor without a space. CanIgnoreSpaceNextTo in Blink.
+priv fn is_parted(c: Source, t: Tree, id: u32, after: bool, steps: u32) -> bool {
+    if id == 0 { return true }
+    if steps > 3 { return false }
+    let b = t.flow.get(id)
+    if b.has(BREAK) { return !after || c.text_attr(b.node, nt.base.names.ROLE).is_empty() }
+    if b.has(TEXT) {
+        if b.has(SPACES) { return true }
+        let s = t.flow.text(id)
+        let ch = if after { first_char(s) } else { last_char(s) }
+        return ch == ' ' || ch == '\n' || ch == '\t'
+    }
+    if b.part == .Main && (c.is_html(b.node, nt.base.names.IMG) || c.input(b.node) == .Image) { return false }
+    if !b.has(INLINE) || b.has(ATOMIC) { return true }
+    if b.part == .Main && nt.inspect.role.FLAGS[first_role(c.text_attr(b.node, nt.base.names.ROLE), false).to_u64()] & nt.inspect.role.CELL_LIKE != 0 { return true }
+    let child = if after { b.first } else { b.last }
+    if child == 0 && b.part == .Main {
+        let next = beside(c, t, b.node, after)
+        return next != 0 && is_parted(c, t, next, after, steps + 1)
+    }
+    is_parted(c, t, child, after, steps + 1)
+}
+
+/// Live region politeness: the attribute, else what the role implies.
+pub fn live_status(c: Source, r: Row) -> view str {
+    if r.kind == .Node && c.token(r.node, nt.base.names.ARIA_LIVE) is .Some(v) { return v }
+    if r.is(nt.inspect.role.ASSERTIVE) { "assertive" } else if r.is(nt.inspect.role.POLITE) { "polite" } else { "" }
+}
+
+/// The nearest row above that shows, or 0.
+pub fn Tree.shown_parent(t: Tree, id: u32) -> u32 {
+    let at = t.get(id).parent
+    while at != 0 && t.get(at).has(IGNORED) { at = t.get(at).parent }
+    at
+}
+/// The nearest shown row above with one of these role flags, or 0.
+pub fn Tree.shown_above(t: Tree, id: u32, flags: u32) -> u32 {
+    let at = t.shown_parent(id)
+    while at != 0 && !t.get(at).is(flags) { at = t.shown_parent(at) }
+    at
+}
+
+/// Remembers containers whose items say themselves whether they are selected.
+priv fn Tree.note_explicit(mut t: Tree, c: Source, id: u32) {
+    let r = t.get(id)
+    let other = if r.role == nt.inspect.role.TAB { nt.base.names.ARIA_EXPANDED }
+    else if r.role is nt.inspect.role.LIST_BOX_OPTION | nt.inspect.role.MENU_LIST_OPTION | nt.inspect.role.TREE_ITEM { nt.base.names.ARIA_CHECKED }
+    else { return }
+    if c.token(r.node, nt.base.names.ARIA_SELECTED).is_some() || c.token(r.node, other).is_some() { t.explicit.push(id) }
+}
+/// Turns the items into their containers, once it is known which rows show.
+priv fn Tree.sort_explicit(mut t: Tree) {
+    for i in 0..t.explicit.len() { t.explicit[i] = t.container(t.explicit[i]) }
+    t.explicit.sort_by_key({ x => x })
+}
+pub fn Tree.is_explicit(t: Tree, container: u32) -> bool { holds(t.explicit, container) }
+pub fn Tree.is_chosen(t: Tree, option: nt.base.NodeId) -> bool { holds(t.chosen, option.raw) }
+
+priv fn holds(sorted: [u32], value: u32) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if sorted[mid] < value { low = mid + 1 } else { high = mid }
+    }
+    low < sorted.len() && sorted[low] == value
+}
+
+/// The composite widget that an item belongs to. AXObject::ContainerWidget.
+pub fn Tree.container(t: Tree, id: u32) -> u32 {
+    let at = t.shown_parent(id)
+    while at != 0 && !(t.get(at).role is nt.inspect.role.COMBO_BOX_GROUPING | nt.inspect.role.COMBO_BOX_MENU_BUTTON | nt.inspect.role.GRID | nt.inspect.role.LIST_BOX | nt.inspect.role.LIST_GRID | nt.inspect.role.MENU | nt.inspect.role.MENU_BAR | nt.inspect.role.MENU_LIST_POPUP | nt.inspect.role.RADIO_GROUP | nt.inspect.role.TAB_LIST | nt.inspect.role.TOOLBAR | nt.inspect.role.TREE | nt.inspect.role.TREE_GRID) { at = t.shown_parent(at) }
+    at
+}
