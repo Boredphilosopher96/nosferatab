@@ -1,0 +1,156 @@
+/// A contact sheet: small pictures of the moments of a recording that matter most, on one picture. An
+/// agent can look at that, and not at a video.
+///
+/// The small pictures are made while recording, from the video's own frames, so nothing is drawn
+/// twice. Only [[MAX_SHOTS]] are ever held. When one too many comes, the least telling goes: the one
+/// that was on screen shortly, or that hardly differs from what followed.
+namespace nt.capture
+
+pub const MAX_SHOTS: u64 = 9
+/// One small picture fits in this, in px, and a row of the sheet in this.
+priv const SHOT_WIDTH: u32 = 400
+priv const SHOT_HEIGHT: u32 = 300
+priv const ROW_WIDTH: u32 = 1216
+
+/// Brightness of all px, then blue and red for every 2 by 2 px.
+priv struct Shot {
+    at: u64
+    bytes: Vec<u8>
+    /// How much the next one differs.
+    change: u64
+}
+
+pub struct Sheet {
+    /// Of one small picture. Even.
+    width: u32
+    height: u32
+    /// The newest picture.
+    now: Vec<u8>
+    shots: Vec<Shot>
+}
+
+pub fn Sheet.new(planes: Planes) -> Sheet {
+    let (w, h) = (planes.width.to_f32(), planes.height.to_f32())
+    let k = std.num.min(1.0f32, std.num.min(SHOT_WIDTH.to_f32() / w, SHOT_HEIGHT.to_f32() / h))
+    let width = std.num.max((w * k).round().to_u32() & ~1u32, 2)
+    let height = std.num.max((h * k).round().to_u32() & ~1u32, 2)
+    Sheet { width, height, now: Vec.filled(width.to_u64() * height.to_u64() * 3 / 2, 128u8), shots: [] }
+}
+
+/// Takes over the strips of the frame that changed.
+pub fn Sheet.update(mut s: Sheet, planes: Planes, changed: [bool]) {
+    let w = s.width.to_u64()
+    let luma = w * s.height.to_u64()
+    for y in 0..s.height {
+        let (from, to) = span(y, s.height, planes.height)
+        if !touches(changed, from, to) { continue }
+        let at = y.to_u64() * w
+        shrink(planes, from, to, 1, mut s.now[at..at + w])
+    }
+    for y in 0..s.height / 2 {
+        let (from, to) = span(y, s.height / 2, planes.height / 2)
+        if !touches(changed, from * 2, to * 2) { continue }
+        let at = luma + y.to_u64() * w
+        shrink(planes, from, to, 2, mut s.now[at..at + w])
+    }
+}
+
+/// The part of `size` that belongs to `i` of `count`. At least one long.
+priv fn span(i: u32, count: u32, size: u32) -> (u32, u32) {
+    let from = (i.to_u64() * size.to_u64() / count.to_u64()).to_u32()
+    let to = ((i + 1).to_u64() * size.to_u64() / count.to_u64()).to_u32()
+    (from, std.num.max(to, from + 1))
+}
+
+priv fn touches(changed: [bool], from: u32, to: u32) -> bool {
+    for k in from / STRIP_ROWS..(to - 1) / STRIP_ROWS + 1 { if k.to_u64() < changed.len() && changed[k.to_u64()] { return true } }
+    false
+}
+
+/// Averages rows `from..to` into one row. With `parts` 2 they are rows of color.
+priv fn shrink(planes: Planes, from: u32, to: u32, parts: u32, mut out: [u8]) {
+    let count = out.len().to_u32() / parts
+    let size = planes.width / parts
+    for x in 0..count {
+        let (a, b) = span(x, count, size)
+        let all = (b - a) * (to - from)
+        for c in 0..parts {
+            let sum = all / 2
+            for y in from..to {
+                let row = if parts == 1 { planes.luma_row(y) } else { planes.chroma_row(y) }
+                let i = a
+                while i < b {
+                    sum += planes.bytes[row + (i * parts + c).to_u64()].to_u32()
+                    i += 1
+                }
+            }
+            out[(x * parts + c).to_u64()] = (sum / all).to_u8()
+        }
+    }
+}
+
+/// Remembers the newest picture, which appeared at time `at`. Any clock will do.
+pub fn Sheet.keep(mut s: Sheet, at: u64) {
+    let n = s.shots.len()
+    if n > 0 { s.shots[n - 1].change = difference(s.shots[n - 1].bytes, s.now) }
+    s.shots.push(Shot { at, bytes: s.now.clone(), change: 0 })
+    if s.shots.len() <= MAX_SHOTS { return }
+    let worst: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..s.shots.len() - 1 {
+        let weight = s.shots[i].change.saturating_mul(s.shots[i + 1].at.saturating_sub(s.shots[i].at) / 1024 + 1)
+        if weight < least {
+            least = weight
+            worst = i
+        }
+    }
+    if worst > 0 { s.shots[worst - 1].change = difference(s.shots[worst - 1].bytes, s.shots[worst + 1].bytes) }
+    let _: Result<Shot, std.NotFound> = try s.shots.remove(worst)
+}
+
+priv fn difference(a: [u8], b: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..std.num.min(a.len(), b.len()) { sum += (a[i].to_i32() - b[i].to_i32()).abs().to_u64() }
+    sum
+}
+
+/// When each small picture appeared, in the order of the sheet: left to right, then down.
+pub fn Sheet.times(s: Sheet) -> Vec<u64> { [x.at for x in s.shots] }
+
+/// Puts the pictures side by side, with a gray line between them. Empty when there are none.
+pub fn Sheet.picture(s: Sheet) -> Picture {
+    let count = s.shots.len().to_u32()
+    if count == 0 { return Picture { pixels: [], width: 0, height: 0 } }
+    let fit = std.num.max((ROW_WIDTH + PANEL_GAP) / (s.width + PANEL_GAP), 1)
+    let columns = std.num.min(fit, count)
+    // Nine wide pictures look better as 3 by 3 than as one row.
+    let rows = (count - 1) / columns + 1
+    let width = columns * (s.width + PANEL_GAP) - PANEL_GAP
+    let height = rows * (s.height + PANEL_GAP) - PANEL_GAP
+    let pixels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 128u8)
+    for i in 0..width.to_u64() * height.to_u64() { pixels[i * 4 + 3] = 255 }
+    for i in 0..count {
+        let left = (i % columns) * (s.width + PANEL_GAP)
+        let top = (i / columns) * (s.height + PANEL_GAP)
+        for y in 0..s.height {
+            let at = ((top + y).to_u64() * width.to_u64() + left.to_u64()) * 4
+            s.paint_row(s.shots[i.to_u64()].bytes, y, mut pixels[at..at + s.width.to_u64() * 4])
+        }
+    }
+    Picture { pixels: move pixels, width, height }
+}
+
+/// BT.709 in limited range back to R G B, in 1024ths.
+priv fn Sheet.paint_row(s: Sheet, bytes: [u8], y: u32, mut out: [u8]) {
+    let w = s.width.to_u64()
+    let color = w * s.height.to_u64() + (y / 2).to_u64() * w
+    for x in 0..w {
+        let light = (bytes[y.to_u64() * w + x].to_i32() - 16) * 1192 + 512
+        let blue = bytes[color + x / 2 * 2].to_i32() - 128
+        let red = bytes[color + x / 2 * 2 + 1].to_i32() - 128
+        out[x * 4] = channel(light + 1836 * red)
+        out[x * 4 + 1] = channel(light - 218 * blue - 546 * red)
+        out[x * 4 + 2] = channel(light + 2163 * blue)
+    }
+}
+priv fn channel(v: i32) -> u8 { std.num.clamp(v >> 10, 0, 255).to_u8() }
