@@ -186,14 +186,15 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
 enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
-  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kOps
+  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kOval, kConic, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5};
+constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -235,7 +236,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
     if (op == 0 || op >= kOps || n > words - at) return false;
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
-                op == kGradient || op == kFilterLayer;
+                op == kGradient || op == kFilterLayer || op == kShape;
     if (open ? n < kWords[op] : n != kWords[op]) return false;
     switch (op) {
       case kSave: depth++; break;
@@ -245,6 +246,10 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kGradient: if ((n - kWords[op]) % 5 || word(p, 18) > 2 || word(p, 20) >= std::size(kSpaces) || word(p, 21) > 3) return false; break;
       case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
+      case kShape:
+        if (word(p, 6) > 2 || word(p, 7) > 2 || word(p, 10) % 2 || word(p, 10) > n - kWords[op]) return false;
+        if (!path_is_sound(p, kWords[op] + word(p, 10), n)) return false;
+        break;
       case kImage: if (word(p, 9) > 2) return false; break;
       case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
@@ -268,7 +273,7 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
   while (i < n) {
     uint32_t v = word(p, i++);
     float a[6];
-    if (v < kClose) memcpy(a, p + i * 4, kVerbWords[v] * 4);
+    if (v < kClose || v == kConic) memcpy(a, p + i * 4, kVerbWords[v] * 4);
     switch (v) {
       case kMove: b.moveTo(a[0], a[1]); break;
       case kLineTo: b.lineTo(a[0], a[1]); break;
@@ -276,6 +281,8 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
       case kCubic: b.cubicTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
       case kClose: b.close(); break;
       case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
+      case kOval: b.addOval(rect_at(p, i), SkPathDirection::kCW, 1); break;
+      case kConic: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
       default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
     }
     i += kVerbWords[v];
@@ -316,6 +323,48 @@ SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
   if (word(p, i + 3)) r.setStrokeCap(SkPaint::kRound_Cap);
   if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
   return r;
+}
+// Skia walks a dashed curve in steps of half a device pixel. Far from the origin a float can't tell
+// such steps apart, and it never ends. It also makes up to a million dashes in every contour. Such a
+// path loses its dashes, as in Skia when it counts too many.
+bool dashes_fit(const SkPath &path, SkSpan<const float> dash, const SkMatrix &m) {
+  float scale = m.getMaxScale(), period = 0, length = 0, far = 0;
+  if (scale < 0) scale = 1;
+  for (float d : dash) period += d;
+  SkPoint last = {0, 0};
+  bool first = true;
+  for (SkPoint q : path.points()) {
+    far = std::max({far, std::abs(q.x()), std::abs(q.y())});
+    if (!first) length += SkPoint::Distance(last, q);
+    last = q;
+    first = false;
+  }
+  return far * scale < float(1 << 22) && length / period * float(dash.size()) < 200000;
+}
+void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  uint32_t flags = word(p, 0), dashes = word(p, 10);
+  size_t at = 11 + dashes;
+  SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
+  SkPaint paint;
+  paint.setAntiAlias(!(flags & kShapeSharp));
+  paint.setColor4f({number(p, 1), number(p, 2), number(p, 3), number(p, 4)});
+  if (flags & kShapeStroke) {
+    paint.setStyle(SkPaint::kStroke_Style);
+    paint.setStrokeWidth(number(p, 5));
+    paint.setStrokeCap(static_cast<SkPaint::Cap>(word(p, 6)));
+    paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
+    paint.setStrokeMiter(number(p, 8));
+    if (dashes) {
+      std::vector<float> dash(dashes);
+      memcpy(dash.data(), p + 11 * 4, dashes * 4);
+      if (dashes_fit(path, dash, canvas.getTotalMatrix())) paint.setPathEffect(SkDashPathEffect::Make({dash.data(), dash.size()}, number(p, 9)));
+    }
+  }
+  // Skia has its own ways to draw these two, which Blink uses.
+  bool alone = at < n && at + 1 + kVerbWords[word(p, at)] == n;
+  if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
+  else if (alone && word(p, at) == kOval) canvas.drawOval(rect_at(p, at + 1), paint);
+  else canvas.drawPath(path, paint);
 }
 SkClipOp clip_op(uint32_t flags) { return flags & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
 
@@ -514,6 +563,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     }
     case kShadowGlyphs: draw_glyph_shadow(canvas, p, n); break;
+    case kShape: draw_shape(canvas, p, n); break;
     case kGradient: draw_gradient(canvas, p, n); break;
     case kLayer: case kFilterLayer: {
       // The bounds tell how much to keep, not what to cut off: Skia grows them for the filters.
