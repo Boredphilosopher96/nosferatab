@@ -55,14 +55,17 @@ code 1. `--update-expectations` rewrites the list with what passes now.
 
 `refs/macos-arm64` holds the authoritative references. They are made on GitHub's `macos-15` Apple silicon runner with the
 Chromium that `chromium.json` pins. The full Chrome for Testing build makes them, not `chrome-headless-shell`, because the
-two differ where a page uses the default monospace font, and full Chrome is what people see. `refs/linux-x64` is for working on the harness itself on Linux. Git ignores it,
-because Linux fonts and text rendering differ from the product's.
+two differ where a page uses the default monospace font, and full Chrome is what people see.
+
+`refs/linux-x64` is for working on the harness itself on Linux. Git ignores it, because Linux fonts and text rendering
+differ from the product's.
 
 The manifest records the Chromium version and a hash of each fixture with its assets, and `run` refuses a reference that no
 longer matches. After changing a fixture, an asset, `snapshot.js` or the pinned version, regenerate:
 
 - macOS: push the change to a branch named `harness-refs/<anything>`. If any reference is out of date, CI regenerates them on
-  an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-arm64` shows whether it will. A commit made by CI doesn't start other workflows, so push once more to get a full check.
+  an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-arm64` shows whether it will.
+  A commit made by CI doesn't start other workflows, so push once more to get a full check.
 - Linux: `node runner/bin/harness.mjs refs`
 
 A case becomes a reference only if two captures of it are identical and the page had no script error or failed load.
