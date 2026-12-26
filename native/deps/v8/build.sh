@@ -68,7 +68,12 @@ export V8_FROM_SOURCE=1
 export GN_ARGS="is_official_build=true is_cfi=false symbol_level=0 use_thin_lto=$lto $use_profile \
 v8_enable_builtins_optimization=true v8_typed_array_max_size_in_heap=64 \
 v8_enable_javascript_promise_hooks=false v8_promise_internal_field_count=0 \
+v8_array_buffer_internal_field_count=0 v8_array_buffer_view_internal_field_count=0 \
 v8_enable_private_mapping_fork_optimization=false v8_use_default_hasher_secret=true $system_args"
+# A built-in function that differs from Chrome's has no use for its profile. That would stop the build
+# near its end, so let it go on, and say so at the end.
+sed -i.bak 's/"--abort-on-bad-builtin-profile-data"/"--warn-about-builtin-profile-data"/' v8/BUILD.gn
+grep -q warn-about-builtin-profile-data v8/BUILD.gn
 at=target/$target/release
 lib=$at/gn_out/obj/librusty_v8.a
 rm -f "$lib"
@@ -78,6 +83,8 @@ if [ ! -f "$lib" ]; then
   grep -vE 'Running|CARGO|\] \[[0-9]+/|cargo:' ../build.log | cut -c1-400 | tail -150 >&2
   exit 1
 fi
+echo "built-in functions without a profile: $(grep -c 'Rejected profile data' ../build.log || true)"
+grep -m 20 'Rejected profile data' ../build.log | cut -c1-120 || true
 if [ "$lto" = true ]; then
   # The archive holds bitcode, which only this very linker reads. Turn it into machine code.
   "$at"/clang/bin/ld.lld -r --lto-O2 --thinlto-jobs=all -mllvm -enable-ext-tsp-block-placement=1 --whole-archive "$lib" -o ../v8.o
