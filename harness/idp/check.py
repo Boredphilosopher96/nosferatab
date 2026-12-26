@@ -155,6 +155,10 @@ def provider(method, path, query, form, raw, cookie):
         return ("", {"Location": to + "/back?ticket=1"}, 302) if "provider=1" in cookie and to else (FORM, {}, 200)
     if path.startswith("/bare"):
         return bare(method, path, query, form, raw)
+    if path == "/guest":
+        return f"<!doctype html><title>Acme</title><p>News</p><iframe width=400 height=300 src='{stranger.url}/'></iframe>", {}, 200
+    if path == "/alone":
+        return FORM, {"X-Frame-Options": "SAMEORIGIN"}, 200
     if path == "/forms":
         return "<!doctype html><title>forms</title>" + FORMS[query["kind"][0]].replace("STRANGER", stranger.url), {}, 200
     if path == "/who":
@@ -209,6 +213,17 @@ def app(name):
     return answer
 
 
+def around(method, path, query, *_):
+    """An app that shows its provider in a frame. The address of the frame and how it looks are in its own."""
+    if path in ("/back", "/acs"):
+        return "<script>top.location = '/home'</script>", {}, 200
+    if path == "/home":
+        return "<title>inside</title><p>Hello Sam", {}, 200
+    if path == "/words":
+        return "<title>around</title><iframe width=400 height=300 srcdoc='" + FORM.replace("&", "&amp;").replace("'", "&#39;") + "'></iframe>", {}, 200
+    return f"<title>around</title><p>Welcome</p><iframe width=400 height=300 {query.get('how', [''])[0]} src='{query['src'][0]}'></iframe>", {}, 200
+
+
 stranger = Site("localhost", lambda method, path, *_: (FORM if path == "/" else "{}", {"Access-Control-Allow-Origin": "*"}, 200))
 idp = Site("127.0.0.1", provider)
 own = {}
@@ -216,6 +231,7 @@ own = {}
 WAYS = {"mail": "/bare", "chat": "/bare/long"}
 for name in ("shop", "wiki", *WAYS):
     own[name] = Site("localhost", app(name))
+frames = Site("localhost", around)
 notes = Site("localhost", lambda *_: (KEEPER, {}, 200))
 
 if "--servers" in sys.argv:
@@ -395,6 +411,50 @@ d.go(stranger.url + "/")
 r = d.sign_in()
 check("a look-alike gets nothing", "wrong_origin" in r.get("error", "") and not any("who=" in x for x in stranger.seen), r)
 
+
+
+def framed(src, how=""):
+    return f"{frames.url}/?src={quote(src, safe='')}&how={quote(how)}"
+
+
+# The provider in a frame of the app.
+back = "?to=" + quote(frames.url, safe="")
+for name, src in (("in a frame", idp.url + "/sso" + back), ("in a frame, without scripts", idp.url + "/bare" + back), ("in a frame of a frame", framed(idp.url + "/bare/long" + back))):
+    d.go(framed(src))
+    sent = len(idp.seen)
+    r = d.sign_in()
+    check(f"one call signs in to a provider {name}", r.get("url") == frames.url + "/home" and r.get("title") == "inside" and not r.get("stays"), (r, idp.seen[sent:]))
+    print(f"--    it took {r['ms']:.0f} ms")
+    check("the password went out once in it", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
+d.go(framed(idp.url + "/sso?refuse=1"))
+r = d.sign_in()
+check("a refusal in a frame comes back with its words", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
+
+sent, strangers = len(idp.seen), len(stranger.seen)
+got = {}
+for name, address in {
+    "not displayed": framed(idp.url + "/sso", "style=display:none"),
+    "too small": framed(idp.url + "/sso", "style='width:1px;height:1px;border:0'"),
+    "out of the window": framed(idp.url + "/sso", "style=position:absolute;left:-2000px"),
+    "inside a hidden one": framed(framed(idp.url + "/sso"), "style=visibility:hidden"),
+    "without its origin": framed(idp.url + "/sso", "sandbox='allow-scripts allow-forms'"),
+    "that the provider forbids": framed(idp.url + "/alone"),
+    "of a stranger": framed(stranger.url + "/"),
+    "with the page's own words": frames.url + "/words",
+}.items():
+    d.go(address)
+    got[name] = d.sign_in().get("error", "nothing")
+check("a frame that nobody sees, that has no origin or another one is not signed in to", all("wrong_origin" in x for x in got.values()), got)
+got = {}
+for name, address in {"without its origin": framed(idp.url + "/steal", "sandbox='allow-scripts allow-forms'"), "of a stranger": idp.url + "/guest", "with the page's own words": frames.url + "/words"}.items():
+    d.go(address)
+    got[name] = d.send("Nosferatab.fillSecret", secret="okta", selector="#pass" if "origin" in name else "#who", part="user").get("error", "nothing")
+check("nor is a field in one filled", all("okta belongs to" in str(x) for x in got.values()), got)
+d.go(idp.url + "/guest")
+r = d.sign_in()
+check("a stranger's form in the provider's page is not the provider's", "no_form" in r.get("error", ""), r)
+check("none of these sent anything", not any(x.startswith("POST") for x in idp.seen[sent:] + stranger.seen[strangers:]), (idp.seen[sent:], stranger.seen[strangers:]))
+
 sent = len(idp.seen)
 d.go(idp.url + "/steal")
 r = d.send("Nosferatab.fillSecret", secret="okta", selector="#pass")
@@ -539,6 +599,10 @@ said = a.tool("act", steps=[{"do": "fill", "target": "#who", "secret": "okta", "
 check("nor with a step of act", said.startswith("wrong_origin: "), said)
 said = a.tool("open", url=idp.url + "/sso?refuse=1") + a.tool("sign_in")
 check("a refused password keeps its code and the page's words", "refused: " in said and "Wrong password." in said, said)
+said = a.tool("open", url=framed(idp.url + "/bare" + back))
+check("open says so of a provider in a frame too", said.endswith("sign_in fits this page, secret: okta"), said)
+said = a.tool("open", url=framed(idp.url + "/bare" + back, "style=display:none"))
+check("and nothing of one out of sight", "sign_in" not in said, said)
 check("this agent's browser ends well", a.end())
 
 a = Agent("--secrets", "okta")
