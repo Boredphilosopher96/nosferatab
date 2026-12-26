@@ -34,19 +34,33 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 
 | Tool | Answer |
 |---|---|
-| `open` | Status, title, console errors, failed requests, time to load, ledger |
-| `act` | A click, hover, fill, key press or scroll. Waits until the target can be used, as Playwright does. Replies with the lines of the snapshot that changed |
-| `snapshot` | The accessibility tree as an indented outline with references such as `e12` |
-| `screenshot` | A PNG of the viewport, page or one element, with `exact` or the list of gaps |
+| `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
+| `act` | Clicks, hovers, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
+| `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it |
+| `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
-| `layout` | Box model, position, what clips it, what covers it, and why it has this size |
+| `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | Time in script, style, layout, paint; layouts forced by scripts, with the lines that read and changed the page; long tasks; heap. With `profile`, also the functions that took time and memory |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves page time on, for timers and animations. Replies as `act` does |
+
+### What it costs an agent
+
+An agent pays for every word it reads and waits for every call. So:
+
+- **Nothing is said twice.** `act` answers only lines that are new or say something else now, and the
+  references of those that are gone. Rendering gaps come with pictures, not with `open`.
+- **No call only to look or to wait.** `open` answers the outline too. `act` runs the page for up to half
+  a second of page time and waits for its requests, which takes no real time when nothing is due.
+- **Long pages stay short.** A table row is one line. Over 4 KB with `open` and 10 KB with `snapshot`,
+  siblings that are alike are folded after the fifth, and the rest is cut. `find` gets at all of it.
+- **Tool descriptions are short.** They are paid for in every conversation, used or not.
+
+`app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
+tasks with Playwright's MCP server on Chromium, and compares tokens, calls, time, memory and CPU.
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls

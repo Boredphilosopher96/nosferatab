@@ -151,12 +151,13 @@ for (const task of tasks) {
     } catch (e) {
       console.error(`${subject} can't do ${task}: ${e.message}`);
       process.exitCode = 1;
+      result[task][subject] = null;
       continue;
     }
     result[task][subject] = Object.fromEntries(Object.keys(runs[0]).map((k) => [k, Math.round(median(runs.map((r) => r[k])) * 10) / 10]));
   }
 }
-console.log('| Task | Server | Tool list, tokens | Calls and answers, tokens | Calls | Start, ms | Calls, ms | Peak, MB | CPU, ms |\n|---|---|---:|---:|---:|---:|---:|---:|---:|');
-for (const [task, by] of Object.entries(result)) for (const [subject, r] of Object.entries(by)) console.log(`| ${task} | ${subject} | ${r.list} | ${r.context} | ${r.calls} | ${r.startMs} | ${r.ms} | ${r.peakMB} | ${r.cpuMs} |`);
+console.log('| Task | Server | Finished | Tool list, tokens | Calls and answers, tokens | Calls | Start, ms | Calls, ms | Peak, MB | CPU, ms |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|');
+for (const [task, by] of Object.entries(result)) for (const [subject, r] of Object.entries(by)) console.log(!r ? `| ${task} | ${subject} | no | | | | | | | |` : `| ${task} | ${subject} | yes | ${r.list} | ${r.context} | ${r.calls} | ${r.startMs} | ${r.ms} | ${r.peakMB} | ${r.cpuMs} |`);
 if (o.json) fs.writeFileSync(o.json, `${JSON.stringify(result, null, 1)}\n`);
 server.close();
