@@ -174,6 +174,7 @@ const begin = (s, c, start) => {
 };
 const rcNew = (s, pull, cancel, mark, size) => ({ stream: s, queue: new Queue(), total: 0, started: false, closing: false, again: false, pulling: false, pull, cancel, mark, size });
 const canClose = c => !c.closing && c.stream.state === 'readable';
+const whyFull = c => c.closing ? 'a readable stream that is closed or has been requested to be closed' : c.stream.state === 'errored' ? 'an errored readable stream' : 'a closed readable stream';
 const rcClose = c => { if (!canClose(c)) return; c.closing = true; if (!c.queue.length) { forget(c); rsClose(c.stream); } };
 const rcEnqueue = (c, chunk) => {
   if (!canClose(c)) return;
@@ -687,40 +688,25 @@ const pipe = (from, to, noClose, noAbort, noCancel, signal) => {
 
 // ---- transform streams
 
-const tsMake = (start, transform, flush, cancel, writing, writeSize, reading, readSize) => {
-  const t = { readable: null, writable: null, backpressure: undefined, change: null, transform, flush, cancel, finish: null, pub: null };
+// As Chromium 161 has it: the standard as it was before transformers had `cancel`. When the readable side is canceled, the
+// writable one fails at once, whether `flush` still runs or not.
+const tsMake = (start, transform, flush, writing, writeSize, reading, readSize) => {
+  const t = { readable: null, writable: null, backpressure: undefined, change: null, transform, flush, pub: null };
   const first = defer();
   t.writable = wsMake(() => first.promise, chunk => {
     if (!t.backpressure) return tsTransform(t, chunk);
     return then(t.change.promise, () => { if (t.writable.state === 'erroring') throw t.writable.error; return tsTransform(t, chunk); });
   }, () => {
-    if (t.finish) return t.finish.promise;
-    const d = t.finish = defer(), p = t.flush(), c = t.readable.control;
+    const p = t.flush(), c = t.readable.control;
     tsForget(t);
-    upon(p, () => { if (t.readable.state === 'errored') d.reject(t.readable.error); else { rcClose(c); d.resolve(); } }, e => { cError(c, e); d.reject(e); });
-    return d.promise;
-  }, reason => {
-    if (t.finish) return t.finish.promise;
-    const d = t.finish = defer(), p = t.cancel(reason), c = t.readable.control;
-    tsForget(t);
-    upon(p, () => { if (t.readable.state === 'errored') d.reject(t.readable.error); else { cError(c, reason); d.resolve(); } }, e => { cError(c, e); d.reject(e); });
-    return d.promise;
-  }, writing, writeSize);
-  t.readable = rsMake(() => first.promise, () => { tsBackpressure(t, false); return t.change.promise; }, reason => {
-    if (t.finish) return t.finish.promise;
-    const d = t.finish = defer(), p = t.cancel(reason), c = t.writable.control;
-    tsForget(t);
-    upon(p, () => {
-      if (t.writable.state === 'errored') d.reject(t.writable.error);
-      else { wcErrorIfNeeded(c, reason); tsUnblock(t); d.resolve(); }
-    }, e => { wcErrorIfNeeded(c, e); tsUnblock(t); d.reject(e); });
-    return d.promise;
-  }, reading, readSize);
+    return then(p, () => { if (t.readable.state === 'errored') throw t.readable.error; if (canClose(c)) rcClose(c); }, e => { tsError(t, e); throw t.readable.error; });
+  }, reason => { tsError(t, reason); return resolved(); }, writing, writeSize);
+  t.readable = rsMake(() => first.promise, () => { tsBackpressure(t, false); return t.change.promise; }, reason => { tsErrorWritable(t, reason); return resolved(); }, reading, readSize);
   tsBackpressure(t, true);
   first.resolve(start(t));
   return t;
 };
-const tsForget = t => { t.transform = t.flush = t.cancel = undefined; };
+const tsForget = t => { t.transform = t.flush = undefined; };
 const tsBackpressure = (t, v) => { if (t.backpressure === v) return; t.change?.resolve(); t.change = defer(); t.backpressure = v; };
 const tsUnblock = t => { if (t.backpressure) tsBackpressure(t, false); };
 const tsErrorWritable = (t, e) => { tsForget(t); wcErrorIfNeeded(t.writable.control, e); tsUnblock(t); };
@@ -728,7 +714,7 @@ const tsError = (t, e) => { cError(t.readable.control, e); tsErrorWritable(t, e)
 const tsTransform = (t, chunk) => then(t.transform(chunk), undefined, e => { tsError(t, e); throw e; });
 const tsEnqueue = (t, chunk) => {
   const c = t.readable.control;
-  if (!canClose(c)) throw new TypeError('Cannot enqueue a chunk into a readable stream that is closed or has been requested to be closed');
+  if (!canClose(c)) throw new TypeError("Failed to execute 'enqueue' on 'TransformStreamDefaultController': Cannot enqueue a chunk into " + whyFull(c));
   try { rcEnqueue(c, chunk); } catch (e) { tsErrorWritable(t, e); throw t.readable.error; }
   const full = !shouldPull(c);
   if (full !== t.backpressure) tsBackpressure(t, true);
@@ -745,11 +731,11 @@ class ReadableStreamDefaultController {
   constructor(k, c) { if (k !== key) throw illegal(); this.#c = c; }
   get desiredSize() { return roomOf(this.#c); }
   close() {
-    if (!canClose(this.#c)) throw new TypeError("Failed to execute 'close' on 'ReadableStreamDefaultController': Cannot close " + (this.#c.stream.state === 'errored' ? 'an errored readable stream' : 'a readable stream that has already been requested to be closed'));
+    if (!canClose(this.#c)) throw new TypeError("Failed to execute 'close' on 'ReadableStreamDefaultController': Cannot close " + (this.#c.closing ? 'a readable stream that has already been requested to be closed' : 'an errored readable stream'));
     rcClose(this.#c);
   }
   enqueue(chunk = undefined) {
-    if (!canClose(this.#c)) throw new TypeError("Failed to execute 'enqueue' on 'ReadableStreamDefaultController': Cannot enqueue a chunk into " + (this.#c.stream.state === 'errored' ? 'an errored readable stream' : 'a readable stream that is closed or has been requested to be closed'));
+    if (!canClose(this.#c)) throw new TypeError("Failed to execute 'enqueue' on 'ReadableStreamDefaultController': Cannot enqueue a chunk into " + whyFull(this.#c));
     rcEnqueue(this.#c, chunk);
   }
   error(e = undefined) { cError(this.#c, e); }
@@ -796,7 +782,7 @@ class ReadableStreamBYOBRequest {
     bcRespondNew(this.#r.control, view);
   }
 }
-const promised = () => { const d = defer(); return { promise: d.promise, chunk: value => d.resolve({ value, done: false }), close: value => d.resolve({ value, done: true }), error: e => d.reject(e) }; };
+const promised = () => { const d = defer(); return { promise: d.promise, chunk: value => d.resolve({ done: false, value }), close: value => d.resolve({ done: true, value }), error: e => d.reject(e) }; };
 const isReadable = v => v instanceof ReadableStream && byPub.has(v);
 class ReadableStreamDefaultReader {
   #r;
@@ -868,11 +854,11 @@ const Walk = {
     const w = walks.get(this);
     if (!w) return rejected(wrong());
     return queueStep(w, () => {
-      if (w.over) return resolved({ value: undefined, done: true });
+      if (w.over) return resolved({ done: true, value: undefined });
       const d = defer();
       readChunk(w.r, {
-        chunk(value) { d.resolve({ value, done: false }); },
-        close() { w.over = true; release(w.r); d.resolve({ value: undefined, done: true }); },
+        chunk(value) { d.resolve({ done: false, value }); },
+        close() { w.over = true; release(w.r); d.resolve({ done: true, value: undefined }); },
         error(e) { w.over = true; release(w.r); d.reject(e); },
       });
       return d.promise;
@@ -881,7 +867,7 @@ const Walk = {
   return(value) {
     const w = walks.get(this);
     if (!w) return rejected(wrong());
-    const end = () => ({ value, done: true });
+    const end = () => ({ done: true, value });
     return then(queueStep(w, () => {
       if (w.over) return resolved();
       w.over = true;
@@ -1046,7 +1032,7 @@ class TransformStream {
   constructor(transformer = undefined, writing = undefined, reading = undefined) {
     if (transformer !== undefined && !isObject(transformer)) throw new TypeError("Failed to construct 'TransformStream': The provided value is not of type 'object'.");
     writing = strategyOf(writing); reading = strategyOf(reading);
-    const by = transformer ?? {}, cancel = method(by, 'cancel'), flush = method(by, 'flush'), readableType = by.readableType, start = method(by, 'start'), transform = method(by, 'transform'), writableType = by.writableType;
+    const by = transformer ?? {}, flush = method(by, 'flush'), readableType = by.readableType, start = method(by, 'start'), transform = method(by, 'transform'), writableType = by.writableType;
     if (readableType !== undefined) throw new RangeError("Failed to construct 'TransformStream': Invalid readableType was specified");
     if (writableType !== undefined) throw new RangeError("Failed to construct 'TransformStream': Invalid writableType was specified");
     const readMark = markOf(reading, 0), readSize = sizeOf(reading), writeMark = markOf(writing, 1), writeSize = sizeOf(writing);
@@ -1054,7 +1040,6 @@ class TransformStream {
     tsMake(made => { this.#t = t = made; control = new TransformStreamDefaultController(key, t); return start && apply(start, transformer, [control]); },
       transform ? chunk => attempt(() => apply(transform, transformer, [chunk, control])) : chunk => attempt(() => tsEnqueue(t, chunk)),
       flush ? () => attempt(() => apply(flush, transformer, [control])) : () => resolved(),
-      cancel ? reason => attempt(() => apply(cancel, transformer, [reason])) : () => resolved(),
       writeMark, writeSize, readMark, readSize);
   }
   get readable() { return dress(ReadableStream, this.#t.readable); }
@@ -1083,7 +1068,7 @@ return {
   readable(start, pull, cancel, mark = 1) { return dress(ReadableStream, rsMake(c => start({ push: v => rcEnqueue(c, v), close: () => rcClose(c), fail: e => cError(c, e) }), () => attempt(pull), reason => attempt(() => cancel(reason)), mark, () => 1)); },
   writable(start, write, close, abort) { return dress(WritableStream, wsMake(c => start(e => wcErrorIfNeeded(c, e)), chunk => attempt(() => write(chunk)), () => attempt(close), reason => attempt(() => abort(reason)), 1, () => 1)); },
   transform(change, flush) {
-    const t = tsMake(nothing, chunk => attempt(() => change(chunk, v => tsEnqueue(t, v))), () => attempt(() => flush(v => tsEnqueue(t, v))), () => resolved(), 1, () => 1, 0, () => 1);
+    const t = tsMake(nothing, chunk => attempt(() => change(chunk, v => tsEnqueue(t, v))), () => attempt(() => flush(v => tsEnqueue(t, v))), 1, () => 1, 0, () => 1);
     return { get readable() { return dress(ReadableStream, t.readable); }, get writable() { return dress(WritableStream, t.writable); } };
   },
   through(v, t) { quiet(pipe(recordOf(v), recordOf(t.writable), false, false, false, undefined)); return t.readable; },

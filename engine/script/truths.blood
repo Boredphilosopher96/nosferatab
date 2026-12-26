@@ -1,0 +1,206 @@
+/// What an answer to `fetch` really says. A page can change every function that our JavaScript calls, so
+/// what it may not know never gets there: the status, headers and body of an opaque answer, and the
+/// headers that a server doesn't share. A `Response` only has a number for its [[Truth]]. The Cache API
+/// and service workers hand that number back, and the rest happens here. A wrong number is no danger:
+/// it stands for another answer to the same page, and nothing here tells more about that one.
+namespace nt.script
+
+const TRUTH_DROP: u32 = 0x5a1d
+const TRUTH_WANT: u32 = 0x5a1e
+const FETCH_PIPE: u32 = 0x5c58
+
+/// Bodies that no script has asked for wait at their servers once they are this long together, and each
+/// that long. The same as for those that scripts can read.
+priv const MOST_UNWANTED: u64 = 32 << 20
+priv const MOST_UNWANTED_EACH: u64 = 1 << 20
+
+pub struct Truth {
+    id: u32
+    request: nt.net.RequestId
+    head: nt.net.Head
+    with_cookies: bool
+    /// Only of an answer that the page may not read. The others have theirs in the script.
+    body: Vec<u8>
+    /// Whether another `Response` may need the body too. Without one, it only passes through.
+    keeps: bool
+    /// Somebody waits for the whole body.
+    is_wanted: bool
+    /// The server was told to wait.
+    is_held: bool
+    /// Requests of pages that get the body as it comes.
+    readers: Vec<nt.net.RequestId>
+}
+
+priv fn is_hidden_kind(a: nt.net.Access) -> bool { a is .Opaque | .OpaqueRedirect }
+
+/// Remembers an answer and gives its number.
+fn keep_truth(h: Host, request: nt.net.RequestId, head: nt.net.Head, with_cookies: bool, body: [u8]) -> u32 {
+    let slot = Option.Some(Truth { id: 0, request, head: head.clone(), with_cookies, body: body.to_vec(), keeps: true, is_wanted: false, is_held: false, readers: [] })
+    h.with_web() { mut w =>
+        w.last_truth += 1
+        if std.mem.replace(mut slot, .None) is .Some(t) {
+            t.id = w.last_truth
+            w.truths.push(t)
+        }
+        w.last_truth
+    } ?? 0
+}
+
+/// All that a script gets of an answer, in the order in which `Response` takes it.
+priv fn shown_values(head: nt.net.Head, with_cookies: bool, number: u32) -> Vec<Value> needs { Js } {
+    let hidden = is_hidden_kind(head.access)
+    let access = match head.access { .Basic => 0.0, .Cors => 1.0, .Opaque => 2.0, .OpaqueRedirect => 3.0 }
+    [
+        Js.number(access), Js.number(if hidden { 0.0 } else { head.status.to_f64() }), Js.text(if hidden { "" } else { head.reason })
+        Js.text(if head.access == .Opaque { "" } else { head.url }), Js.text(write_headers(seen_headers(head, with_cookies)))
+        Js.boolean(head.redirected && !hidden), Js.number(number.to_f64())
+    ].to_vec()
+}
+
+/// A piece of a body that the page may not see.
+priv fn hear_hidden(h: Host, request: nt.net.RequestId, bytes: [u8]) {
+    let found = h.with_web() { mut w =>
+        let unwanted: u64 = 0
+        // Those from a cache have no server that could wait.
+        for t in w.truths { if !t.is_wanted && t.request.raw != 0 { unwanted += t.body.len() } }
+        for t in mut w.truths {
+            if t.request != request { continue }
+            if t.keeps { t.body.push_bytes(bytes) }
+            let stops = !t.is_wanted && !t.is_held && t.body.len() > MOST_UNWANTED_EACH && unwanted + bytes.len() > MOST_UNWANTED
+            if stops { t.is_held = true }
+            return Option.Some((t.readers.clone(), stops))
+        }
+        Option.None
+    }
+    let .Some(.Some((readers, stops))) = found else { return }
+    for r in readers { let _ = with_net(h, { mut s => s.serve_piece(r, bytes.to_vec()) }) }
+    if stops { let _ = with_net(h, { mut s => s.hold(request, true) }) }
+}
+
+/// Lets the rest of a body come.
+priv fn want_truth(h: Host, number: u32) {
+    let held = h.with_web() { mut w =>
+        for t in mut w.truths { if t.id == number {
+            t.is_wanted = true
+            if std.mem.replace(mut t.is_held, false) { return Option.Some(t.request) }
+        } }
+        Option.None
+    } ?? .None
+    if held is .Some(request) { let _ = with_net(h, { mut s => s.hold(request, false) }) }
+}
+
+priv fn drop_truth(h: Host, number: u32) needs { Js } {
+    let held = h.with_web() { mut w =>
+        let request: Option<nt.net.RequestId> = .None
+        for t in w.truths { if t.id == number && t.is_held { request = .Some(t.request) } }
+        w.truths.retain({ t => t.id != number })
+        request
+    } ?? .None
+    // Nobody will ever read the rest, which would keep its connection for good.
+    if held is .Some(id) {
+        let _ = h.page.with({ mut p => p.cancel(id) })
+        forget_call(h, id)
+    }
+}
+
+/// The hidden body behind a number. `is_last` says that no other `Response` stands for it.
+priv fn hidden_body(h: Host, number: u32, is_last: bool) -> Vec<u8> {
+    h.with_web() { mut w =>
+        for t in mut w.truths { if t.id == number { return if is_last { std.mem.take(mut t.body) } else { t.body.clone() } } }
+        []
+    } ?? []
+}
+
+/// Sends a hidden body to the page whose request `to` is: what is here, and the rest as it comes.
+priv fn pipe_truth(h: Host, to: nt.net.RequestId, number: u32, is_last: bool) {
+    let bytes = hidden_body(h, number, is_last)
+    let _ = h.with_web() { mut w => for t in mut w.truths { if t.id == number {
+        t.readers.push(to)
+        if is_last { t.keeps = false }
+    } } }
+    let slot = Option.Some(move bytes)
+    let _ = with_net(h, { mut s => s.serve_piece(to, std.mem.replace(mut slot, .None) ?? []) })
+    want_truth(h, number)
+}
+
+/// The head behind a number, with the headers that the script has now. When it changed them, only its own
+/// are left, since a header that shares others could be among them.
+priv fn true_head(h: Host, number: u32, move given: Vec<nt.net.Header>) -> Option<(nt.net.Head, bool)> {
+    let found = h.with_web() { mut w =>
+        for t in w.truths { if t.id == number { return Option.Some((t.head.clone(), t.with_cookies)) } }
+        Option.None
+    } ?? .None
+    let .Some((head, with_cookies)) = move found else { return .None }
+    if is_hidden_kind(head.access) { return .Some((head, with_cookies)) }
+    let seen = seen_headers(head, with_cookies)
+    let is_same = seen.len() == given.len()
+    for i in 0..std.num.min(seen.len(), given.len()) { if !seen[i].name.eq_ignore_ascii_case(given[i].name) || seen[i].value.trim() != given[i].value.trim() { is_same = false } }
+    if !is_same {
+        let names = std.text.join([g.name.clone() for g in given], ", ")
+        head.headers = move given
+        if head.access == .Cors {
+            head.headers.retain({ x => !x.name.eq_ignore_ascii_case("access-control-expose-headers") })
+            head.headers.push(nt.net.Header { name: "access-control-expose-headers", value: move names })
+        }
+    }
+    .Some((head, with_cookies))
+}
+
+/// An answer that a script made itself.
+priv fn made_head(status: u32, reason: view str, move headers: Vec<nt.net.Header>) -> nt.net.Head {
+    nt.net.Head {
+        url: "", status: status.to_u16(), reason: reason.to_owned(), headers: move headers, http: 0, remote: "", access: .Basic
+        redirected: false, referrer: "", size: 0, timing: nt.net.Timing.none(), cached: false
+    }
+}
+
+// How a cache keeps a head
+
+/// Access, whether it was asked with cookies, whether it has a body, status, address, whether it was
+/// redirected, reason, and the headers.
+priv fn pack_head(head: nt.net.Head, is_made: bool, with_cookies: bool, has_body: bool) -> str {
+    let access = if is_made { "default" } else { match head.access { .Basic => "basic", .Cors => "cors", .Opaque => "opaque", .OpaqueRedirect => "opaqueredirect" } }
+    "$access\0${flag(with_cookies)}\0${flag(has_body)}\0${head.status}\0${head.url}\0${flag(head.redirected)}\0${head.reason}\0${write_headers(head.headers)}"
+}
+
+priv fn flag(x: bool) -> str { if x { "1" } else { "" } }
+
+priv struct PackedHead { head: nt.net.Head, is_made: bool, with_cookies: bool, has_body: bool }
+
+priv fn unpack_head(s: str) -> PackedHead {
+    let parts = std.text.split(s, "\0")
+    while parts.len() < 7 { parts.push("") }
+    let headers: Vec<nt.net.Header> = []
+    let i: u64 = 7
+    while i + 1 < parts.len() {
+        headers.push(nt.net.Header { name: parts[i].clone(), value: parts[i + 1].clone() })
+        i += 2
+    }
+    let head = made_head(std.num.min(std.num.parse_u64(parts[3]) ?? 0, 999).to_u32(), parts[6], headers)
+    head.url = parts[4].clone()
+    head.redirected = parts[5] == "1"
+    // What isn't known counts as what tells least.
+    head.access = match parts[0] { "default" | "basic" => .Basic, "cors" => .Cors, "opaqueredirect" => .OpaqueRedirect, _ => .Opaque }
+    PackedHead { head, is_made: parts[0] == "default", with_cookies: parts[1] == "1", has_body: parts[2] == "1" }
+}
+
+/// All values of a header, as `Headers.get` gives them.
+priv fn joined_header(headers: [nt.net.Header], name: view str) -> Option<str> {
+    let all = [h.value.clone() for h in headers if h.name.eq_ignore_ascii_case(name)]
+    if all.is_empty() { .None } else { .Some(std.text.join(all, ", ")) }
+}
+
+/// Whether a request with the headers `now` gets an answer that was kept for `old`. An opaque answer suits
+/// them all, as in Chromium, or this would tell of its headers.
+priv fn suits_vary(head: nt.net.Head, old: [nt.net.Header], now: [nt.net.Header]) -> bool {
+    if is_hidden_kind(head.access) { return true }
+    for h in head.headers {
+        if !h.name.eq_ignore_ascii_case("vary") { continue }
+        for word in std.text.split(h.value, ",") {
+            let name = word.trim()
+            if name.is_empty() { continue }
+            if name == "*" || joined_header(old, name) != joined_header(now, name) { return false }
+        }
+    }
+    true
+}

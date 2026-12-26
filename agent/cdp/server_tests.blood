@@ -89,6 +89,24 @@ test "V8 answers its own domains, and contexts learn their frame" {
     assert news[1] == "{\"id\":10,\"result\":{\"executionContextId\":3},\"sessionId\":\"$session\"}"
 }
 
+test "a world's number arrives though its event follows the reply" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":1,\"method\":\"Runtime.enable\",\"sessionId\":\"$session\"}")
+    let .Inspect { session: number, .. } = commands(mut s)[0].command else { fail std.NotFound {} }
+    let _ = say(mut s, link, "{\"id\":10,\"method\":\"Page.createIsolatedWorld\",\"params\":{\"frameId\":\"$tab\",\"worldName\":\"u\"},\"sessionId\":\"$session\"}")
+    s.reply(nt.proto.Reply { id: commands(mut s)[0].id, answer: .Done, blob: [] })
+    s.event(nt.proto.Event { page: 1, at: 0.0, kind: .Inspected { session: number, message: "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":3,\"origin\":\"\",\"name\":\"u\",\"uniqueId\":\"1.2\",\"auxData\":{\"isDefault\":false}}}}" }, blob: [] })
+    s.end_turn()
+    assert heard(mut s)[1] == "{\"id\":10,\"result\":{\"executionContextId\":3},\"sessionId\":\"$session\"}"
+    // Without Runtime.enable there is no event.
+    let _ = say(mut s, link, "{\"id\":11,\"method\":\"Page.createIsolatedWorld\",\"params\":{\"frameId\":\"$tab\",\"worldName\":\"v\"},\"sessionId\":\"$session\"}")
+    s.reply(nt.proto.Reply { id: commands(mut s)[0].id, answer: .Done, blob: [] })
+    s.end_turn()
+    assert heard(mut s)[0].contains("only after Runtime.enable")
+}
+
 test "a page that crashed says so, also for V8" {
     let s = server()
     let (link, session, _) = with_page(mut s)
@@ -145,6 +163,27 @@ test "closing a page answers those who wait and ends its sessions" {
     let c = commands(mut s)
     assert c[c.len() - 1].command == .Close
     assert say(mut s, link, "{\"id\":9,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")[0].contains("-32001")
+}
+
+test "closing a page also answers those whom V8 has not answered yet" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let number: u32 = 0
+    for id in 3..6 {
+        let _ = say(mut s, link, "{\"id\":$id,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"new Promise(() => {})\",\"awaitPromise\":true},\"sessionId\":\"$session\"}")
+        let c = commands(mut s)
+        if c[0].command is .Inspect { session: n, .. } { number = n }
+        s.reply(nt.proto.Reply { id: c[0].id, answer: .Done, blob: [] })
+    }
+    s.event(nt.proto.Event { page: 1, at: 0.0, kind: .Inspected { session: number, message: "{\"id\":4,\"result\":{}}" }, blob: [] })
+    assert heard(mut s).len() == 1
+    let news = say(mut s, link, "{\"id\":8,\"method\":\"Target.closeTarget\",\"params\":{\"targetId\":\"$tab\"}}")
+    assert news.len() == 4
+    // Not before the session ends, as Playwright would try the script again.
+    assert news[1].contains("Target.detachedFromTarget")
+    assert news[2].starts_with("{\"id\":3,") && news[2].contains("Target closed")
+    assert news[3].starts_with("{\"id\":5,") && news[3].contains("Target closed")
 }
 
 test "a lost connection takes its contexts along" {
@@ -475,4 +514,39 @@ test "a shared worker is a target of the browser's session" {
     assert next.len() == 1 && next[0].ends_with("\"waitingForDebugger\":true}}") && commands(mut s).is_empty()
     let gone = tell(mut s, .WorkerClosed { worker: 2 })
     assert gone.len() == 1 && gone[0].starts_with("{\"method\":\"Target.detachedFromTarget\"")
+}
+
+test "a session's end is told to the session that opened it" {
+    let s = server()
+    let (link, _, tab) = with_page(mut s)
+    let other = say(mut s, link, "{\"id\":3,\"method\":\"Target.attachToBrowserTarget\"}")[0]
+    let from = "{\"id\":3,\"result\":{\"sessionId\":\"".len()
+    let browser = other[from..from + 32].clone()
+    let made = say(mut s, link, "{\"id\":4,\"method\":\"Target.attachToTarget\",\"params\":{\"targetId\":\"$tab\",\"flatten\":true},\"sessionId\":\"$browser\"}")
+    let id = made[made.len() - 1][from..from + 32].clone()
+    let ended = say(mut s, link, "{\"id\":5,\"method\":\"Target.detachFromTarget\",\"params\":{\"sessionId\":\"$id\"},\"sessionId\":\"$browser\"}")
+    let news = [m.clone() for m in ended if m.contains("Target.detachedFromTarget")]
+    // Playwright takes the page for closed when its first session hears of this.
+    assert news.len() == 1 && news[0].contains("\"sessionId\":\"$browser\"}")
+}
+
+test "a driver takes over the file dialog and chooses" {
+    let s = server()
+    let (link, session, _) = with_page(mut s)
+    let _ = commands(mut s)
+    let _ = say(mut s, link, "{\"id\":6,\"method\":\"Page.setInterceptFileChooserDialog\",\"params\":{\"enabled\":true},\"sessionId\":\"$session\"}")
+    let c = commands(mut s)
+    assert c[0].command == .CatchFiles { on: true }
+    s.reply(nt.proto.Reply { id: c[0].id, answer: .Done, blob: [] })
+    assert heard(mut s) == ["{\"id\":6,\"result\":{},\"sessionId\":\"$session\"}"]
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Committed { document: 1, url: "http://a.test/", mime: "text/html" }, blob: [] })
+    let _ = say(mut s, link, "{\"id\":7,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")
+    s.event(nt.proto.Event { page: 1, at: 2.0, kind: .AsksFiles { node: 5, generation: 0, many: true }, blob: [] })
+    let told = heard(mut s)
+    assert told.len() == 1 && told[0].contains("\"method\":\"Page.fileChooserOpened\"") && told[0].contains("\"mode\":\"selectMultiple\",\"backendNodeId\":5}")
+    let _ = say(mut s, link, "{\"id\":8,\"method\":\"DOM.setFileInputFiles\",\"params\":{\"files\":[\"/a\",\"/b\"],\"backendNodeId\":5},\"sessionId\":\"$session\"}")
+    let set = commands(mut s)
+    assert set[0].command is .SetFiles { paths, .. } && paths == ["/a", "/b"]
+    let refused = say(mut s, link, "{\"id\":9,\"method\":\"DOM.setFileInputFiles\",\"params\":{\"files\":[\"/a\"]},\"sessionId\":\"$session\"}")
+    assert refused[0].contains("Either nodeId, backendNodeId or objectId must be specified")
 }

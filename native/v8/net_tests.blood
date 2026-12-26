@@ -73,6 +73,13 @@ layer Echo(h: u64): nt.net.Fetcher {
                 headers.push(nt.net.Header { name: "Cache-Control", value: "max-age=60" })
                 body.push_bytes(std.bytes.of_str(nt.net.find_header(request.headers, "x-n") ?? "none"))
             }
+            "/hidden" => { body.push_bytes(std.bytes.of_str("SECRET")) }
+            "/bad.js" => { body.push_bytes(std.bytes.of_str("SECRET")) }
+            "/late.js" => { body.push_bytes(std.bytes.of_str("setTimeout(() => { throw Error('SECRET') }); Promise.reject('SECRET')")) }
+            "/dot.png" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "image/png" }, nt.net.Header { name: "Access-Control-Allow-Origin", value: "*" }].to_vec()
+                body.push_bytes([0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89])
+            }
             "/gone" => {
                 status = 404
                 body.push_bytes(std.bytes.of_str("no"))
@@ -130,6 +137,7 @@ layer Echo(h: u64): nt.net.Fetcher {
             if ends { q.push(.Finished { id, timing: nt.net.Timing.none(), received: 0 }) }
         }
     }
+    fn hold(_id: nt.net.RequestId, _on: bool) {}
     fn cancel(id: nt.net.RequestId) { let _ = id }
     fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
         let _ = wait_ns
@@ -281,6 +289,42 @@ test "fetch sends what it is given and reads what comes" {
     }
 }
 
+test "nothing of another origin reaches the page, whatever it changes" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ const seen = [], push = Array.prototype.push; Array.prototype.push = function(...a) { for (const x of a) if (x instanceof Uint8Array) seen[seen.length] = x.length; return push.apply(this, a); }; const r = await fetch('https://other.test/hidden', { mode: 'no-cors' }); await new Promise(f => setTimeout(f, 20)); Array.prototype.push = push; return [seen, r.type, r.status, r.url, [...r.headers], await r.text()]; }",
+                "[[],\"opaque\",0,\"\",[],\"\"]")
+            ("{ const has = Set.prototype.has; Set.prototype.has = () => false; const r = await fetch('/p', { headers: { Origin: 'http://evil.test', Cookie: 'a=b', 'X-A': '1' } }); Set.prototype.has = has; return r.text(); }", "\"GET x-a=1|\"")
+            ("fetch('https://other.test/open', { mode: 'no-cors', method: 'PUT' })", "\"TypeError: Failed to execute 'fetch' on 'Window': 'PUT' is unsupported in no-cors mode.\"")
+        ])
+    }
+}
+
+test "tasks that start each other for ever don't keep a timer from its time" {
+    provide { Native, WebSym } {
+        asks([("new Promise(f => { onmessage = () => postMessage(1, '*'); postMessage(1, '*'); setTimeout(() => { onmessage = null; f('timer'); }, 50); })", "\"timer\"")])
+    }
+}
+
+test "errors of another origin's scripts say nothing" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ globalThis.told = []; globalThis.bring = u => new Promise(f => { const s = document.createElement('script'); s.src = u; s.onload = s.onerror = () => setTimeout(f, 5); document.body.append(s); }); onerror = (...a) => { told.push(a.map(String)); return true; }; addEventListener('unhandledrejection', () => told.push('rejection')); await bring('https://other.test/bad.js'); await bring('https://other.test/late.js'); return told; }",
+                "[[\"Script error.\",\"\",\"0\",\"0\",\"null\"],[\"Script error.\",\"\",\"0\",\"0\",\"null\"]]")
+            ("{ told = []; await bring('/bad.js'); return told[0][0]; }", "\"Uncaught ReferenceError: SECRET is not defined\"")
+        ])
+    }
+}
+
+test "import() of a module that is here gives other tasks their turn" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ await new Promise(f => setTimeout(f)); const u = 'data:text/javascript,export default 1'; await import(u); let n = 0; const again = () => { if (n < 1e9 && n >= 0) { n++; import(u).then(again); } }; again(); await new Promise(f => setTimeout(f, 5)); const more = n > 3; n = -1; return more; }", "true")
+            ("new Promise(f => setTimeout(f)).then(() => Promise.allSettled([import('https://app.test/json'), import('https://app.test/json', { with: { type: 'json' } }), import('https://app.test/bad.js', { with: { type: 'json' } })])).then(all => all.map(r => r.status))", "[\"rejected\",\"fulfilled\",\"rejected\"]")
+        ])
+    }
+}
+
 test "requests and their bodies are checked like Chromium does it" {
     provide { Native, WebSym } {
         asks([
@@ -359,6 +403,21 @@ test "XMLHttpRequest, EventSource and sendBeacon" {
             ("new Promise(done => { const s = new EventSource('/events'), seen = []; s.onopen = e => seen.push(e.type); s.onmessage = e => seen.push([e.data, e.lastEventId, e.origin]); s.addEventListener('ping', e => { seen.push(e.data); s.close(); done([seen, s.readyState]); }); })",
                 "[[\"open\",[\"one\\ntwo\",\"7\",\"https://app.test\"],\"x\"],2]")
             ("navigator.sendBeacon('/b', 'x')", "true")
+        ])
+    }
+}
+
+test "a page learns about its requests" {
+    provide { Native, WebSym } {
+        asks([
+            ("(R = () => performance.getEntriesByType('resource'), F = u => fetch(u).then(r => r.text(), () => 0), await F('/json'), await F('/gone#x'), await F('/down'), await F('/to'), await F('data:,x'), R().map(e => [e.name.slice(16), e.initiatorType, e.responseStatus, e.transferSize, e.decodedBodySize, e.contentType, e.redirectStart > 0]))",
+                "[[\"/json\",\"fetch\",200,314,14,\"application/json\",false],[\"/gone#x\",\"fetch\",404,302,2,\"text/plain\",false],[\"/down\",\"fetch\",0,0,0,\"\",false],[\"/to\",\"fetch\",200,314,14,\"application/json\",true]]")
+            ("(e = R()[0], [e.startTime <= e.fetchStart, e.fetchStart <= e.requestStart, e.requestStart <= e.responseStart, e.responseStart <= e.responseEnd, e.duration === e.responseEnd - e.startTime, String(e), performance.getEntriesByName(e.name)[0] === e, performance.getEntries().includes(e)])",
+                "[true,true,true,true,true,\"[object PerformanceResourceTiming]\",true,true]")
+            ("new Promise(done => new PerformanceObserver((l, o) => { o.disconnect(); done(l.getEntries().length) }).observe({ type: 'resource', buffered: true }))", "4")
+            ("new Promise(done => { new PerformanceObserver((l, o) => { o.disconnect(); done(l.getEntries().map(e => [e.name.slice(16), e.initiatorType])) }).observe({ entryTypes: ['resource'] }); const x = new XMLHttpRequest(); x.open('GET', '/json?x'); x.send(); })",
+                "[[\"/json?x\",\"xmlhttprequest\"]]")
+            ("new Promise(done => { performance.clearResourceTimings(); performance.setResourceTimingBufferSize(1); performance.onresourcetimingbufferfull = e => done([e.type, R().length]); F('/json?1').then(() => F('/json?2')); })", "[\"resourcetimingbufferfull\",1]")
         ])
     }
 }
@@ -458,6 +517,9 @@ test "streams" {
                 r##"[[1,2,3],[1,2,3]]"##)
             (r##"(async () => { const of = all => new ReadableStream({ start(c) { for (const x of all) c.enqueue(x); c.close(); } }), up = new TransformStream({ transform(x, c) { c.enqueue(x.toUpperCase()); }, flush(c) { c.enqueue('!'); } }), out = []; await of(['a', 'b']).pipeThrough(up).pipeTo(new WritableStream({ write(x) { out.push(x); }, close() { out.push('end'); } })); return out; })()"##,
                 r##"["A","B","!","end"]"##)
+            // Chromium 161 never calls a transformer's `cancel`, and canceling doesn't wait for `flush`.
+            (r##"(async () => { const l = [], tell = (n, p) => p.then(() => l.push(n), e => l.push(n + ' failed ' + (e.message ?? e))), t = new TransformStream({ async flush(c) { l.push('flush'); await new Promise(r => setTimeout(r, 5)); try { c.enqueue(1) } catch (e) { l.push(e.message) } }, cancel() { l.push('cancel') } }), w = t.writable.getWriter(), r = t.readable.getReader(); tell('read', r.read()); tell('write', w.write(0)); const closed = tell('close', w.close()); for (let i = 0; i < 20; i++) await 0; tell('canceled', r.cancel('why')); await closed; const u = new TransformStream({ cancel() { l.push('cancel') } }), v = u.writable.getWriter(); tell('closed', v.closed); await u.readable.cancel('why'); await 0; return l; })()"##,
+                r##"["read","flush","write","canceled","Failed to execute 'enqueue' on 'TransformStreamDefaultController': Cannot enqueue a chunk into a closed readable stream","close","closed failed why"]"##)
             (r##"(async () => { const r = new Response(new Uint8Array([0xe2, 0x82, 0xac, 33])).body.pipeThrough(new TextDecoderStream()); return (await r.getReader().read()).value; })()"##,
                 r##""€!""##)
             (r##"(async () => { const b = new ReadableStream({ type: 'bytes', pull(c) { const v = c.byobRequest.view; v[0] = 7; v[1] = 8; c.byobRequest.respond(2); } }).getReader({ mode: 'byob' }), { value, done } = await b.read(new Uint16Array(2)); return [value.constructor.name, [...new Uint8Array(value.buffer, 0, 3)], value.length, done]; })()"##,

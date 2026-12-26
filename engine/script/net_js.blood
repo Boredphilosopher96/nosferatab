@@ -23,7 +23,7 @@ priv const FILES_SETUP: str = r#"inside => {
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]], timers and an error log as
 /// they were before the page could replace them, and a `FormEntries`. Answers with a function that gives
 /// one of these things by its name.
-pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, say, shadowOf, giveValue, waitFor, mimeParts, isPlain, loadStreams, fire, originIn, isSameSite, markHosted, setTimeout, clearTimeout, complain, anyEntries) => {
+pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, say, shadowOf, giveValue, waitFor, holdRequest, dropTruth, wantTruth, mimeParts, isPlain, loadStreams, fire, originIn, isSameSite, markHosted, setTimeout, clearTimeout, complain, anyEntries) => {
 'use strict';
 const FormEntries = anyEntries.constructor;
 /**
@@ -34,6 +34,8 @@ const FormEntries = anyEntries.constructor;
 const part = make => { let made = null; return (build = true) => build ? made ??= make() : made; };
 /** Whether `v` is of a class in a part. While nothing made the part, nothing is. */
 const isA = (home, name, v) => { const made = home(false); return made !== null && v instanceof made[name]; };
+/** The longest string of V8, and what a body may have in all. Chromium fails longer texts too. */
+const MAX_TEXT = 2 ** 29 - 24, MAX_BODY = 2 ** 30;
 const text = v => `${v}`.toWellFormed();
 const later = f => setTimeout(f, 0);
 const expose = (C, name = C.name) => {
@@ -67,7 +69,11 @@ const need = (args, n, what) => {
 };
 const isBuffer = v => v instanceof ArrayBuffer || typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer;
 /** The bytes of a buffer or a view, not copied. */
-const viewOf = v => isBuffer(v) ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+const viewOf = v => {
+  const buffer = isBuffer(v) ? v : v.buffer;
+  // Whoever took the bytes left none.
+  return buffer.detached ? new Uint8Array(0) : v === buffer ? new Uint8Array(v) : new Uint8Array(buffer, v.byteOffset, v.byteLength);
+};
 /** Pages that aren't isolated have no `SharedArrayBuffer`, but may get one from WebAssembly. */
 const isShared = v => ArrayBuffer.isView(v) ? false : Object.prototype.toString.call(v) === '[object SharedArrayBuffer]';
 const isBytes = v => isBuffer(v) || ArrayBuffer.isView(v);
@@ -222,7 +228,9 @@ class URL {
   static createObjectURL(blob) {
     need(arguments, 1, "execute 'createObjectURL' on 'URL'");
     if (!isA(blobsPart, 'Blob', blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
-    return keepBlob(blobsPart().rawBytes(blob), blob.type);
+    const url = keepBlob(blobsPart().rawBytes(blob), blob.type);
+    if (url.endsWith(' ')) complain('The blobs with a URL are larger than 512 MB together, so this one can not be loaded. Use URL.revokeObjectURL() for those that are done.');
+    return url.trimEnd();
   }
   static revokeObjectURL(url) {
     need(arguments, 1, "execute 'revokeObjectURL' on 'URL'");
@@ -261,7 +269,7 @@ markHosted([URL.prototype, URLSearchParams.prototype]);
 return { URL, URLSearchParams, originOfUrl };
 });
 
-const KEEP_BOM = 1, FATAL = 2;
+const KEEP_BOM = 1, FATAL = 2, MORE = 4, READS_ALL = {};
 /** How many bytes at the end begin a character that is not complete. */
 const cutOff = (b, encoding) => {
   if (encoding === 'utf-8') {
@@ -282,10 +290,10 @@ const cutOff = (b, encoding) => {
 const decodersPart = part(() => {
 /** For use in here. Scripts get the one of `CODING_SETUP`. */
 class TextDecoder {
-  #encoding; #fatal; #ignoreBOM; #rest = null; #begun = false;
+  #encoding; #fatal; #ignoreBOM; #rest = null; #begun = false; #state = 0;
   constructor(label = 'utf-8', options = undefined) {
     const found = encodingOf(text(label));
-    if (found === null) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+    if (found === null || found === 'replacement' && options !== READS_ALL) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
     this.#encoding = found;
     this.#fatal = !!options?.fatal;
     this.#ignoreBOM = !!options?.ignoreBOM;
@@ -302,7 +310,12 @@ class TextDecoder {
       const n = cutOff(bytes, this.#encoding);
       if (n) { this.#rest = bytes.slice(bytes.length - n); bytes = bytes.subarray(0, bytes.length - n); }
     }
-    const out = bytes.length ? decode(bytes, this.#encoding, (this.#ignoreBOM || this.#begun ? KEEP_BOM : 0) | (this.#fatal ? FATAL : 0)) : '';
+    let out = '';
+    if (bytes.length || this.#state) {
+      out = decode(bytes, this.#encoding, (this.#ignoreBOM || this.#begun ? KEEP_BOM : 0) | (this.#fatal ? FATAL : 0) | (stream ? MORE : 0), this.#state);
+      // The legacy encodings tell what to go on with.
+      if (Array.isArray(out)) [out, this.#state] = out;
+    }
     this.#begun = stream && (this.#begun || bytes.length > 0);
     if (out === null) {
       this.#rest = null;
@@ -414,6 +427,8 @@ const streamOf = bytes => {
     if (at >= bytes.length) close();
   });
 };
+/** Where files are below a folder that was chosen. */
+const folders = new WeakMap();
 class File extends Blob {
   #name; #time;
   constructor(parts, name, options = undefined) {
@@ -425,11 +440,11 @@ class File extends Blob {
   get name() { return this.#name; }
   get lastModified() { return this.#time; }
   get lastModifiedDate() { return new Date(this.#time); }
-  get webkitRelativePath() { return ''; }
+  get webkitRelativePath() { return folders.get(this) ?? ''; }
 }
 expose(File);
 markHosted([Blob.prototype, File.prototype]);
-return { Blob, File, rawBytes, makeBlob, streamOf };
+return { folders, Blob, File, rawBytes, makeBlob, streamOf };
 });
 const listsPart = part(() => {
 
@@ -437,6 +452,7 @@ const listsPart = part(() => {
 // it, under a number, and can empty it when a form is reset. So a list looks there before it answers.
 let numberOf, makeList, setList;
 const lists = new Map(), forgotten = new FinalizationRegistry(id => lists.delete(id));
+const putFile = (id, f) => addFile(id, f.name, f.type, blobsPart().rawBytes(f), f.lastModified, f.webkitRelativePath);
 class FileList {
   #files = []; #id = 0;
   constructor(key) { if (key !== lists) throw new TypeError("Failed to construct 'FileList': Illegal constructor"); }
@@ -446,14 +462,14 @@ class FileList {
       if (!l.#id) {
         l.#id = newFiles();
         register(l);
-        for (const f of l.#files) addFile(l.#id, f.name, f.type, blobsPart().rawBytes(f));
+        for (const f of l.#files) putFile(l.#id, f);
       }
       return l.#id;
     };
     makeList = (files, id = 0) => { const l = new FileList(lists); l.#show(files); if (id) { l.#id = id; register(l); } return l; };
     setList = (l, files) => {
       l.#show(files);
-      if (l.#id) { clearFiles(l.#id); for (const f of files) addFile(l.#id, f.name, f.type, blobsPart().rawBytes(f)); }
+      if (l.#id) { clearFiles(l.#id); for (const f of files) putFile(l.#id, f); }
     };
   }
   #now() { if (this.#id && this.#files.length && !countFiles(this.#id)) this.#show([]); return this.#files; }
@@ -467,8 +483,15 @@ class FileList {
 }
 Object.defineProperty(FileList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
 expose(FileList);
-const fileAt = (id, i) => lists.get(id)?.deref()?.item(i)
-  ?? new (blobsPart().File)([partOf(id, i, 2) ?? ''], partOf(id, i, 0) ?? '', { type: partOf(id, i, 1) ?? 'application/octet-stream' });
+const NAME = 0, MIME = 1, BYTES = 2, MODIFIED = 3, FOLDER = 4;
+const fileAt = (id, i) => {
+  const had = lists.get(id)?.deref()?.item(i);
+  if (had) return had;
+  const f = new (blobsPart().File)([partOf(id, i, BYTES) ?? ''], partOf(id, i, NAME) ?? '', { type: partOf(id, i, MIME) ?? 'application/octet-stream', lastModified: partOf(id, i, MODIFIED) });
+  const folder = partOf(id, i, FOLDER);
+  if (folder) blobsPart().folders.set(f, folder);
+  return f;
+};
 const chosen = new WeakMap();
 const filesOf = input => {
   const id = listOf(input), had = chosen.get(input);
@@ -500,7 +523,9 @@ const filesIn = (transfer, items) => {
   return list;
 };
 markHosted([FileList.prototype]);
-return { FileList, filesOf, useFiles, filesIn, numberOf, makeList, fileAt };
+// Of the clipboard, among the items of a paste.
+const holdPicture = (transfer, bytes) => { transfer.items.add(new (blobsPart().File)([bytes], 'image.png', { type: 'image/png' })); };
+return { holdPicture, FileList, filesOf, useFiles, filesIn, numberOf, makeList, fileAt };
 });
 
 const formsPart = part(() => {
@@ -635,7 +660,11 @@ const handlers = (C, names) => {
 const tell = (target, name, loaded, total) => fire(target, loaded === undefined ? new Event(name) : new ProgressEvent(name, { lengthComputable: total > 0, loaded, total }));
 
 const asBuffer = b => b.slice().buffer, asBinary = b => decode(b, 'x-bytes', 0);
-const asText = (b, blob, label) => decode(b, label === undefined ? 'utf-8' : encodingOf(text(label)) ?? 'utf-8', 0);
+const asText = (b, blob, label) => {
+  const out = decode(b, label === undefined ? 'utf-8' : encodingOf(text(label)) ?? 'utf-8', 0);
+  // The legacy encodings also tell what to go on with.
+  return Array.isArray(out) ? out[0] : out;
+};
 const asAddress = (b, blob) => `data:${blob.type || 'application/octet-stream'};base64,${btoa(decode(b, 'x-bytes', 0))}`;
 const readersPart = part(() => {
 class FileReader extends EventTarget {
@@ -783,27 +812,94 @@ return { Headers, guard, headerList, filledHeaders };
 const bodiesPart = part(() => {
 // ---- bodies
 
+/** Unread bodies wait at their servers once they hold this much together, and that much each. */
+const MAX_UNREAD = 32 << 20, MAX_UNREAD_EACH = 1 << 20;
+const DECODE_AT = 16 << 20;
+let unread = 0, left = null;
+const tooLong = () => new TypeError('Failed to fetch');
 /** Bytes that are still arriving. */
 class Feed {
-  chunks = []; done = false; failed = false; error = undefined; wake = null; stop = null; broken = null;
-  push(bytes) { this.chunks.push(bytes); this.#tell(); }
-  end() { this.done = true; this.#tell(); }
-  fail(e) { if (this.done) return; this.done = this.failed = true; this.error = e; this.chunks = []; this.broken?.(e); this.#tell(); }
+  chunks = []; size = 0; done = false; failed = false; error = undefined; wake = null; stop = null; broken = null;
+  /** `most` is set once a script wants the whole body. `hold` lets the server wait or go on. */
+  most = 0; hold = null; held = false; owner = null;
+  push(bytes) {
+    if (this.done) return;
+    this.chunks.push(bytes);
+    this.size += bytes.length;
+    if (this.most) {
+      if (this.size > this.most) { this.stop?.(); this.fail(tooLong()); return; }
+    } else {
+      unread += bytes.length;
+      if (!this.held && unread > MAX_UNREAD && this.size > MAX_UNREAD_EACH && this.hold) this.#wait();
+    }
+    this.#tell();
+  }
+  #wait() {
+    this.held = true;
+    this.hold(true);
+    // Nobody can read the body of a collected Response, and it would keep its connection for good.
+    const r = this.owner?.deref();
+    if (r) (left ??= new FinalizationRegistry(f => { if (f.held) f.stop?.(); })).register(r, this);
+  }
+  /** The bytes so far are read, or never will be. */
+  #seen() {
+    if (!this.most && !this.done) unread -= this.size;
+    if (!this.held) return;
+    this.held = false;
+    if (!this.done) this.hold(false);
+  }
+  end() { this.#seen(); this.done = true; this.#tell(); }
+  fail(e) { if (this.done) return; this.#seen(); this.done = this.failed = true; this.error = e; this.chunks = []; this.broken?.(e); this.#tell(); }
   #tell() { const w = this.wake; this.wake = null; w?.(); }
   change() { return new Promise(r => this.wake = r); }
+  /** Nothing of the body is here, but how it ends is. */
+  async over() {
+    while (!this.done) await this.change();
+    if (this.failed) throw this.error;
+  }
+  #want(most) {
+    this.#seen();
+    this.most = most;
+    if (this.size > most) { this.stop?.(); this.fail(tooLong()); }
+  }
+  take() {
+    const c = this.chunks;
+    this.#seen();
+    this.chunks = [];
+    this.size = 0;
+    return c;
+  }
   async all() {
+    this.#want(MAX_BODY);
     while (!this.done) await this.change();
     if (this.failed) throw this.error;
     const c = this.chunks;
     this.chunks = [];
     return join(c);
   }
+  /** Long texts are decoded on the way, which saves holding them twice. */
+  async text() {
+    this.#want(MAX_TEXT);
+    let out = '', known = 0, decoder = null;
+    while (!this.done) {
+      await this.change();
+      if (this.size - known < DECODE_AT || this.done) continue;
+      known = this.size;
+      out += (decoder ??= new (decodersPart().TextDecoder)()).decode(join(this.chunks.splice(0)), { stream: true });
+    }
+    if (this.failed) throw this.error;
+    const c = this.chunks;
+    this.chunks = [];
+    return decoder ? out + decoder.decode(join(c)) : utf8(join(c));
+  }
   stream() {
     const feed = this;
+    // The stream may outlive the Response.
+    feed.owner = null;
     return streams().bytes(async (push, close) => {
       while (!feed.chunks.length && !feed.done) await feed.change();
       if (feed.failed) throw feed.error;
-      for (const b of feed.chunks.splice(0)) if (b.length) push(b);
+      for (const b of feed.take()) if (b.length) push(b);
       if (feed.done) close();
     }, () => { feed.stop?.(); }, fail => { feed.broken = fail; });
   }
@@ -823,8 +919,10 @@ const bodyOf = init => {
 /** Never settles with the bytes themselves, whose `then` a page could make up. */
 const collect = (stream, convert) => {
   const chunks = [];
+  let size = 0;
   return streams().drain(stream, chunk => {
     if (!(chunk instanceof Uint8Array)) throw new TypeError('Received non-Uint8Array chunk');
+    if ((size += chunk.length) > MAX_BODY) throw tooLong();
     chunks.push(chunk);
   }).then(() => convert(join(chunks)));
 };
@@ -836,8 +934,10 @@ const checkUnread = (s, name) => {
   if (isUsed(s)) throw new TypeError(`Failed to execute '${name}' on '${s.kind}': body stream already read`);
   if (isHeld(s)) throw new TypeError(`Failed to execute '${name}' on '${s.kind}': body stream is locked`);
 };
-/** Reads the body once, whole, and gives what `convert` makes of it. A failure that is known already rejects at once. */
-const consume = (owner, name, convert) => {
+/** Bytes that the script may change. Those that came from the network belong to nobody else. */
+const own = (s, bytes) => s.body?.feed && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+/** Reads the body once, whole, and gives what `convert` makes of its bytes or its text. A failure that is known already rejects at once. */
+const consume = (owner, name, convert, asText = false) => {
   try {
     const s = states.get(owner);
     if (!s) throw new TypeError('Illegal invocation');
@@ -845,17 +945,17 @@ const consume = (owner, name, convert) => {
     if (b?.feed?.failed) throw b.feed.error;
     checkUnread(s, name);
     s.used = b !== null;
-    if (b?.stream) return collect(b.stream, convert);
-    if (b?.feed) return b.feed.all().then(convert);
-    return Promise.resolve(convert(b ? b.bytes : new Uint8Array(0)));
+    if (b?.stream) return collect(b.stream, asText ? all => convert(utf8(all)) : convert);
+    if (b?.feed) return (asText ? b.feed.text() : b.feed.all()).then(convert);
+    return Promise.resolve(convert(asText ? b ? utf8(b.bytes) : '' : b ? b.bytes : new Uint8Array(0)));
   } catch (e) { return Promise.reject(e); }
 };
 const blobType = type => /[^ -~]/.test(type) ? '' : type.toLowerCase();
 const withBody = C => {
   const methods = {
-    arrayBuffer() { return consume(this, 'arrayBuffer', b => b.slice().buffer); },
+    arrayBuffer() { return consume(this, 'arrayBuffer', b => own(states.get(this), b).buffer); },
     blob() { return consume(this, 'blob', b => blobsPart().makeBlob(b, blobType(this.headers.get('content-type') ?? ''))); },
-    bytes() { return consume(this, 'bytes', b => b.slice()); },
+    bytes() { return consume(this, 'bytes', b => own(states.get(this), b)); },
     formData() { return consume(this, 'formData', bytes => {
       const type = this.headers.get('content-type') ?? '';
       let form = null;
@@ -864,8 +964,8 @@ const withBody = C => {
       if (!form) throw new TypeError(`Failed to fetch`);
       return form;
     }); },
-    json() { return consume(this, 'json', b => JSON.parse(utf8(b))); },
-    text() { return consume(this, 'text', utf8); },
+    json() { return consume(this, 'json', all => { if (!all) throw new SyntaxError('Unexpected end of input'); return JSON.parse(all); }, true); },
+    text() { return consume(this, 'text', all => all, true); },
     textStream() {
       const s = states.get(this);
       if (!s) throw new TypeError('Illegal invocation');
@@ -885,6 +985,33 @@ const withBody = C => {
   };
   Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(methods));
 };
+/** Stands for all that an answer said, of which a part must not come here: see truths.blood. Clones share it. */
+class Truth {
+  open = 1;
+  constructor(id, feed) { this.id = id; this.feed = feed; }
+}
+let forgotten = null;
+const truthOf = (id, feed) => {
+  const t = new Truth(id, feed);
+  (forgotten ??= new FinalizationRegistry(dropTruth)).register(t, id);
+  return t;
+};
+const isHidden = s => s.type === 'opaque' || s.type === 'opaqueredirect';
+/** Whether no other response needs the hidden body. For the one that takes it. */
+const lastOf = s => isHidden(s) && --s.truth.open === 0;
+/** All of the body of a response or request as bytes, or null. Of a hidden one it only awaits the end. */
+const takeAll = async s => {
+  if (isHidden(s)) {
+    s.used = true;
+    wantTruth(s.truth.id);
+    await s.truth.feed?.over();
+    return null;
+  }
+  const b = s.body;
+  if (!b) return null;
+  s.used = true;
+  return b.stream ? collect(b.stream, x => x) : b.feed ? b.feed.all() : b.bytes;
+};
 const cloneBody = s => {
   const b = s.body;
   if (!b) return null;
@@ -893,13 +1020,20 @@ const cloneBody = s => {
   s.body = { stream: one, type: b.type };
   return { stream: two, type: b.type };
 };
-return { Feed, bodyOf, collect, states, isUsed, isHeld, blobType, withBody, cloneBody };
+return { Feed, bodyOf, collect, states, takeAll, isUsed, isHeld, isHidden, truthOf, lastOf, blobType, withBody, cloneBody };
 });
 
 const responsesPart = part(() => {
 // ---- Response, Request, fetch
 
 let answer;
+/** What a cache kept. The arguments are those of `BEGAN` and the body. */
+const revive = (type, status, statusText, url, headers, redirected, id, bytes) => {
+  const r = answer(id ? TYPES[type] : 'default', url, status, statusText, seenHeaders(headers), null, redirected), s = bodiesPart().states.get(r);
+  if (bytes) s.body = { bytes, type: null };
+  if (id) s.truth = bodiesPart().truthOf(id, null);
+  return r;
+};
 class Response {
   #s;
   static {
@@ -948,15 +1082,17 @@ class Response {
   clone() {
     if (this.bodyUsed || bodiesPart().isHeld(this.#s)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
     const r = new Response();
-    const { type, url, status, statusText, headers, redirected } = this.#s;
-    Object.assign(r.#s, { type, url, status, statusText, headers: new (headersPart().Headers)(headers), redirected, body: bodiesPart().cloneBody(this.#s) });
+    const { type, url, status, statusText, headers, redirected, truth } = this.#s;
+    Object.assign(r.#s, { type, url, status, statusText, headers: new (headersPart().Headers)(headers), redirected, truth, body: bodiesPart().cloneBody(this.#s) });
+    // The engine has one copy of the headers and the body for all.
+    if (truth) { truth.open++; headersPart().guard(r.#s.headers, 'immutable'); }
     return r;
   }
 }
 bodiesPart().withBody(Response);
 expose(Response);
 markHosted([Response.prototype]);
-return { Response, answer };
+return { Response, answer, revive };
 });
 
 const requestsPart = part(() => {
@@ -982,6 +1118,8 @@ class Request {
       if (p[USERNAME] || p[PASSWORD]) throw new TypeError(`Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials: ${given}`);
       s.url = p[HREF];
     }
+    // Only a copy that changes nothing stays a visit.
+    if (s.mode === 'navigate' && ['method', 'headers', 'body', 'mode', 'credentials', 'cache', 'redirect', 'referrer', 'referrerPolicy', 'integrity', 'keepalive', 'signal', 'window'].some(k => init[k] !== undefined)) s.mode = 'same-origin';
     if (init.window !== undefined && init.window !== null) throw new TypeError("Failed to construct 'Request': 'window' can only be null.");
     if (init.mode !== undefined) {
       s.mode = oneOf(init.mode, ['same-origin', 'no-cors', 'cors', 'navigate'], 'mode');
@@ -1035,7 +1173,7 @@ class Request {
   get method() { return this.#s.method; }
   get url() { return this.#s.url; }
   get headers() { return this.#s.headers; }
-  get destination() { return ''; }
+  get destination() { return this.#s.destination ?? ''; }
   get referrer() { return this.#s.referrer; }
   get referrerPolicy() { return this.#s.referrerPolicy; }
   get mode() { return this.#s.mode; }
@@ -1051,8 +1189,8 @@ class Request {
   clone() {
     if (this.bodyUsed || bodiesPart().isHeld(this.#s)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
     const body = bodiesPart().cloneBody(this.#s), r = new Request(this.url, { headers: this.headers, signal: this.signal });
-    const { method, mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, keepalive } = this.#s;
-    Object.assign(r.#s, { method, mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, keepalive, body });
+    const { method, mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, keepalive, destination } = this.#s;
+    Object.assign(r.#s, { method, mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, keepalive, destination, body });
     return r;
   }
 }
@@ -1062,49 +1200,41 @@ markHosted([Request.prototype]);
 return { Request };
 });
 
-const MODES = ['no-cors', 'cors', 'same-origin'], CREDENTIALS = ['omit', 'same-origin', 'include'], REDIRECTS = ['follow', 'error', 'manual'],
+// A service worker may pass on a visit, which stays within its origin.
+const MODES = ['no-cors', 'cors', 'same-origin', 'navigate'], CREDENTIALS = ['omit', 'same-origin', 'include'], REDIRECTS = ['follow', 'error', 'manual'],
   CACHES = ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'];
 const TYPES = ['basic', 'cors', 'opaque', 'opaqueredirect'];
 const BEGAN = 0, PIECE = 1, ENDED = 2;
-/** What a page's script may see of an answer's headers. */
-const seenHeaders = (type, list, withCookies) => {
-  const h = new (headersPart().Headers)();
-  if (type === 'opaque' || type === 'opaqueredirect') return h;
-  const all = list.split('\0');
-  let shown = null;
-  if (type === 'cors') {
-    shown = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
-    const named = [];
-    for (let i = 0; i + 1 < all.length; i += 2) if (all[i].toLowerCase() === 'access-control-expose-headers') for (const n of all[i + 1].split(',')) named.push(trimmed(n).toLowerCase());
-    // A list with nonsense in it counts for nothing.
-    if (named.every(n => !n || TOKEN.test(n))) for (const n of named) shown.add(n);
-  }
-  for (let i = 0; i + 1 < all.length; i += 2) {
-    const n = all[i].toLowerCase();
-    if (n === 'set-cookie' || n === 'set-cookie2' || shown && !shown.has(n) && !(shown.has('*') && !withCookies)) continue;
-    try { h.append(n, all[i + 1]); } catch {}
-  }
+/** The headers of an answer. Those that the page may not see never come here. */
+const seenHeaders = list => {
+  const h = new (headersPart().Headers)(), all = list.split('\0');
+  for (let i = 0; i + 1 < all.length; i += 2) try { h.append(all[i].toLowerCase(), all[i + 1]); } catch {}
   return h;
 };
 /** Sends a request. `on` hears of the answer, before this returns if `r.waits`. Gives the function that stops it. */
 const send = (r, on) => {
   const id = start(r.url, r.method, headersPart().headerList(r.headers), r.bytes ?? undefined, MODES.indexOf(r.mode), CREDENTIALS.indexOf(r.credentials),
     REDIRECTS.indexOf(r.redirect), CACHES.indexOf(r.cache),
-    (what, a, b, c, d, e, f) => {
-      if (what === BEGAN) on.began(TYPES[a], b, c, d, seenHeaders(TYPES[a], e, r.credentials === 'include'), f);
+    (what, a, b, c, d, e, f, g) => {
+      if (what === BEGAN) on.began(TYPES[a], b, c, d, seenHeaders(e), f, g);
       else if (what === PIECE) on.piece(a);
       else if (what === ENDED) on.ended();
       else {
         // The promise must not say why, but a developer may know.
-        if (a.startsWith('Access to ')) complain(a.replace('Access to ', `Access to ${r.kind === 'Request' ? 'fetch' : 'XMLHttpRequest'} at `));
-        else if (/ digest | Integrity: /.test(a)) complain(a);
+        if (a) complain(r.kind === 'Request' ? a : b);
         on.failed(a);
       }
-    }, r.referrer ?? 'about:client', r.referrerPolicy ?? '', r.integrity ?? '', r.preflight ?? 0);
+    }, r.referrer ?? 'about:client', r.referrerPolicy ?? '', r.integrity ?? '', r.preflight ?? 0, r.keepalive ? 1 : 0, r.cause, r.kind === 'Request' ? 1 : 0);
   if (r.waits && !waitFor(id, r.timeout)) { cancel(id); on.late(); }
-  return () => cancel(id);
+  const stop = () => cancel(id);
+  stop.hold = on => holdRequest(id, on ? 1 : 0);
+  return stop;
 };
+/** Who sends a request, for `performance`: the order of `CAUSES` in net_ops.blood. */
+const BY_FETCH = 0, BY_XHR = 1, BY_BEACON = 2, BY_OTHER = 3;
+let sending = BY_FETCH;
 function fetch(input, init = undefined) {
+  const cause = sending;
   return new Promise((resolve, reject) => {
     need(arguments, 1, "execute 'fetch' on 'Window'");
     let request;
@@ -1125,17 +1255,21 @@ function fetch(input, init = undefined) {
     const finish = () => { over = true; signal.removeEventListener('abort', abort); };
     const go = bytes => {
       if (over) return;
-      stop = send({ ...s, bytes }, {
-        began(type, status, statusText, url, headers, redirected) {
+      stop = send({ ...s, bytes, cause }, {
+        began(type, status, statusText, url, headers, redirected, id) {
           feed = new (bodiesPart().Feed)();
           feed.stop = () => { finish(); stop(); };
+          feed.hold = on => stop.hold(on);
           const hidden = type === 'opaque' || type === 'opaqueredirect';
           const none = hidden || status === 204 || status === 205 || status === 304 || s.method === 'HEAD';
-          resolve(responsesPart().answer(type, type === 'opaque' ? '' : url, hidden ? 0 : status, hidden ? '' : statusText, headersPart().guard(headers, 'immutable'), none ? null : feed, redirected && !hidden));
+          const made = responsesPart().answer(type, type === 'opaque' ? '' : url, hidden ? 0 : status, hidden ? '' : statusText, headersPart().guard(headers, 'immutable'), none ? null : feed, redirected && !hidden);
+          feed.owner = new WeakRef(made);
+          bodiesPart().states.get(made).truth = bodiesPart().truthOf(id, feed);
+          resolve(made);
         },
         piece(bytes) { feed.push(bytes); },
         ended() { finish(); feed.end(); },
-        failed() { finish(); const e = new TypeError(feed ? 'network error' : 'Failed to fetch'); feed ? feed.fail(e) : reject(e); },
+        failed(why) { finish(); const e = new TypeError(feed && why !== 'service worker' ? 'network error' : 'Failed to fetch'); feed ? feed.fail(e) : reject(e); },
       });
     };
     s.used = s.body !== null;
@@ -1150,7 +1284,8 @@ const beacon = (self, args) => {
   const [url, data = null] = args;
   const p = parsed(text(url), documentUrl());
   if (!p || p[PROTOCOL] !== 'http:' && p[PROTOCOL] !== 'https:') throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
-  fetch(p[HREF], { method: 'POST', body: data, mode: 'no-cors', credentials: 'include', keepalive: true }).catch(() => {});
+  sending = BY_BEACON;
+  try { fetch(p[HREF], { method: 'POST', body: data, mode: 'no-cors', credentials: 'include', keepalive: true }).catch(() => {}); } finally { sending = BY_FETCH; }
   return true;
 };
 
@@ -1310,7 +1445,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     };
     let total = 0, said = 0;
     this.#start = performance.now();
-    this.#stop = send({ url: this.#url, method: this.#method, headers: this.#headers, bytes, mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'default', preflight: up !== null && bytes !== null ? 1 : 0 }, {
+    this.#stop = send({ url: this.#url, method: this.#method, headers: this.#headers, bytes, mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'default', preflight: up !== null && bytes !== null ? 1 : 0, cause: BY_XHR }, {
       began: (type, status, statusText, url, headers) => {
         uploaded();
         if (turn !== this.#turn) return;
@@ -1322,6 +1457,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
         if (turn !== this.#turn) return;
         this.#chunks.push(b);
         this.#size += b.length;
+        if (this.#size > (['', 'text', 'json', 'document'].includes(this.#type) ? MAX_TEXT : MAX_BODY)) return this.#lose('error');
         const now = performance.now();
         const quiet = this.#state === 3 && now - this.#told < PROGRESS_EVERY;
         // Blink tells of each piece this way, but limits how often `progress` fires.
@@ -1351,7 +1487,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   /** Holds everything else up until the answer is here. Only its end fires events. */
   #wait(bytes) {
     let problem = '', total = 0;
-    send({ url: this.#url, method: this.#method, headers: this.#headers, bytes, mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'default', waits: true, timeout: this.#timeout }, {
+    send({ url: this.#url, method: this.#method, headers: this.#headers, bytes, mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'default', waits: true, timeout: this.#timeout, cause: BY_XHR }, {
       began: (type, status, statusText, url, headers) => {
         this.#status = status; this.#statusText = statusText; this.#from = url.split('#')[0]; this.#answer = headers;
         total = headers.has('content-encoding') ? 0 : +(headers.get('content-length') ?? 0) || 0;
@@ -1406,7 +1542,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (this.#size < 3 && this.#state !== 4) return '';
       if (this.#chunks.length > 1 && this.#chunks[0].length < 3) this.#chunks = [join(this.#chunks)];
       this.#text = '';
-      this.#decoder = new (decodersPart().TextDecoder)(this.#encoding());
+      this.#decoder = new (decodersPart().TextDecoder)(this.#encoding(), READS_ALL);
     }
     for (const c of this.#chunks.splice(0)) this.#text += this.#decoder.decode(c, { stream: true });
     if (this.#state === 4) this.#text += this.#decoder.decode();
@@ -1486,7 +1622,7 @@ class EventSource extends EventTarget {
       tell(this, 'error');
       if (this.#state !== 2) this.#timer = setTimeout(() => this.#open(), this.#wait);
     };
-    this.#stop = send({ url: this.#url, method: 'GET', headers, bytes: null, mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'no-store', preflight: 2 }, {
+    this.#stop = send({ url: this.#url, method: 'GET', headers, bytes: null, mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'no-store', preflight: 2, cause: BY_OTHER }, {
       began: (type, status, statusText, url, h) => {
         usable = status === 200 && /^text\/event-stream\s*(;|$)/i.test(h.get('content-type') ?? '');
         if (!usable) { this.close(); tell(this, 'error'); return; }
@@ -1924,7 +2060,7 @@ const homes = [
   [urlsPart, ['URL', 'URLSearchParams']],
   [codingsPart, ['TextEncoderStream', 'TextDecoderStream']],
   [blobsPart, ['Blob', 'File']],
-  [listsPart, ['FileList', 'filesOf', 'useFiles', 'filesIn']],
+  [listsPart, ['FileList', 'filesOf', 'useFiles', 'filesIn', 'holdPicture']],
   [formsPart, ['FormData', 'dataOf']],
   [readersPart, ['FileReader', 'FileReaderSync']],
   [headersPart, ['Headers']],
@@ -1946,6 +2082,8 @@ return name => {
   if (name === 'sendBeacon') return { sendBeacon(url) { return beacon(this, arguments); } }.sendBeacon;
   if (name === 'attachInternals') return { attachInternals() { return internalsPart().attach(this); } }.attachInternals;
   if (name === 'isEntries') return e => e instanceof FormEntries;
+  // For the Cache API and service workers.
+  if (name === 'inner') return { states: bodiesPart().states, takeAll: bodiesPart().takeAll, lastOf: bodiesPart().lastOf, isHidden: bodiesPart().isHidden, wantTruth, revive: responsesPart().revive, headerList: headersPart().headerList };
   if (name === 'webkitURL') name = 'URL';
   for (const [have, names] of homes) if (names.includes(name)) return have()[name];
   return streams()[name];

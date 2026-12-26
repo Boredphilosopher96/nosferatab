@@ -74,9 +74,12 @@ pub struct Modules {
     priv imports_open: Vec<OpenImport>
     /// The `link` elements that wait to hear of their modules.
     priv preloads: Vec<(nt.base.NodeRef, u32)>
+    /// The page or worker that made this module worker: what it imports from the start is a resource of
+    /// that one. None once the worker runs.
+    reader: Option<u32>
 }
 
-pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [] } }
+pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [], reader: .None } }
 
 // Specifiers
 
@@ -244,6 +247,18 @@ priv fn add_module(h: Host, url: str, base: nt.net.Url, kind: str, fetch: Module
 /// Who asks for a module, and how.
 priv struct Importer { base: nt.net.Url, fetch: ModuleFetch, is_late: bool, is_worker: bool = false }
 
+/// Chromium gives a page from a file no modules at all. Here it has those that were made for it, but data is
+/// only its own when it lies beside or below it: the rest of the disk isn't.
+priv fn may_read_data(h: Host, url: view str) -> bool {
+    if !url.starts_with("file:") { return true }
+    let own = h.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank()
+    if own.scheme != "file" { return false }
+    let page = own.file_path()
+    // An escaped slash is one only now.
+    let path = (nt.net.Url.parse(url, .None) ?? nt.net.Url.blank()).file_path()
+    path.starts_with(page[0..(page.rfind("/") ?? 0) + 1]) && !path.contains("/../") && !path.contains("\0")
+}
+
 /// The module at a URL, which starts to load if it is new.
 priv fn module_at(h: Host, url: str, kind: str, integrity: Option<str>, by: Importer, node: nt.base.NodeRef) -> u32 needs { Js } {
     let key = key_of_module(url, kind)
@@ -255,10 +270,19 @@ priv fn module_at(h: Host, url: str, kind: str, integrity: Option<str>, by: Impo
     }
     let full = nt.net.Url.parse(url, .None) ?? nt.net.Url.blank()
     let hash = integrity ?? h.realm({ mut r => r.modules.hashes.get(url) ?? "" }) ?? ""
+    if !kind.is_empty() && !may_read_data(h, url) {
+        let id = add_module(h, url, full, kind, by.fetch, hash, .Some(nt.net.RequestId { raw: 0 }))
+        let _ = h.realm({ mut r => r.modules.rows[id.to_u64()].state = .Missing })
+        return id
+    }
     let request = h.page.with() { mut p =>
         p.request_module(nt.page.ModuleAsk {
             url: full.clone(), kind: kind.clone(), referrer: by.base.clone(), credentials: by.fetch.credentials, policy: by.fetch.policy, is_late: by.is_late, is_worker: by.is_worker, is_first: by.fetch.is_first
         }, node)
+    }
+    if request is .Some(id) && h.realm({ mut r => r.modules.reader }) is .Some(.Some(reader)) {
+        let from: nt.net.Initiator = if h.realm({ mut r => r.modules.rows.is_empty() }) == .Some(true) { .Other } else { .Script }
+        let _ = h.page.with({ mut p => p.network().with({ mut s => s.log_for(id, reader, from) }) })
     }
     add_module(h, url, full, kind, by.fetch, hash, .Some(request ?? nt.net.RequestId { raw: 0 }))
 }
@@ -416,6 +440,8 @@ priv fn Modules.graph(m: Modules, root: u32) -> Vec<u32> {
 
 /// Whether nothing of a module's graph is still loading.
 pub fn Modules.is_complete(m: Modules, root: u32) -> bool {
+    // Asked again with each module that arrives, and most often it is no yet.
+    if m.rows[root.to_u64()].state == .Loading { return false }
     for id in m.graph(root) { if m.rows[id.to_u64()].state == .Loading { return false } }
     true
 }
@@ -552,7 +578,7 @@ priv fn css_module(h: Host, text: str, url: str) -> Value needs { Js } fails { E
     let world = main_world(h)
     make_ready(h, world)
     let id = h.page.with() { mut p =>
-        let id = p.cssom.make_sheet(url, "", false)
+        let id = p.make_sheet(url, "", false)
         p.replace_rules(id, text)
         p.cssom.sheets[id.to_u64()].is_seen = true
         id
@@ -704,7 +730,10 @@ pub fn ask_imports(h: Host) -> bool needs { Js } {
 /// Takes the calls of `import()` that scripts made. Answers whether that ran JavaScript.
 pub fn start_imports(h: Host) -> bool needs { Js } {
     let ran = ask_imports(h)
-    finish_imports(h) || ran
+    // Those that are here settle in a task of their own, as in Blink's ModuleMap. In a microtask, a script
+    // that imports again whenever it got one would never let go of the page.
+    if h.realm({ mut r => r.modules.imports_open.any({ i => r.modules.is_complete(i.module) }) }) == .Some(true) { queue(h, .Web { job: .Imports }) }
+    ran
 }
 
 priv fn refuse(h: Host, request: Value, why: view str) needs { Js } {
@@ -715,16 +744,16 @@ priv fn refuse(h: Host, request: Value, why: view str) needs { Js } {
 
 /// Settles the calls of `import()` whose modules have arrived. Answers whether there were any.
 pub fn finish_imports(h: Host) -> bool needs { Js } {
-    let some = false
-    while true {
-        let next = h.realm() { mut r =>
-            match r.modules.imports_open.find_index({ i => r.modules.is_complete(i.module) }) {
-                .Some(at) => (try r.modules.imports_open.remove(at)).ok()
-                .None => Option.None
-            }
-        }
-        let .Some(.Some(i)) = next else { return some }
-        some = true
+    // Those that scripts ask for meanwhile are for a later task.
+    let due = h.realm() { mut r =>
+        let ready: Vec<OpenImport> = []
+        let rest: Vec<OpenImport> = []
+        for i in move std.mem.take(mut r.modules.imports_open) { if r.modules.is_complete(i.module) { ready.push(i) } else { rest.push(i) } }
+        r.modules.imports_open = move rest
+        ready
+    } ?? []
+    let some = !due.is_empty()
+    for i in due {
         match link(h, i.module) {
             .Ready { module } => {
                 enter(h)

@@ -21,6 +21,10 @@ pub enum Credentials { Omit, SameOrigin, Include }
 @derive(Copy, Eq, Show)
 pub enum OnRedirect { Follow, Error, Manual }
 
+/// Who asked, as `performance` tells a page.
+@derive(Copy, Eq, Show)
+pub enum Initiator { Other, Navigation, Reload, Link, Script, Img, Css, Fetch, Xhr, Input, Beacon }
+
 pub struct Ask {
     pub url: Url
     pub method: str
@@ -41,6 +45,16 @@ pub struct Ask {
     pub cache: CacheMode
     /// Hands the answer over piece by piece instead of at its end.
     pub stream: bool
+    /// What the answer is for, in the words of `Sec-Fetch-Dest`, where `purpose` doesn't say it.
+    pub destination: str = ""
+    /// Only for the service worker, which sees it.
+    pub keepalive: bool = false
+    /// Only for the log, like the next two.
+    pub cause: Initiator
+    /// Nothing was drawn before the answer was there.
+    pub blocks: bool
+    /// Page time in ms.
+    pub at: f64
     /// The answer goes to the disk, whatever it is, and drivers don't hear of the request.
     pub saves: bool
     /// Digests of which the answer must have one, as in the `integrity` attribute. Empty for any answer.
@@ -73,11 +87,14 @@ priv fn Url.asker(u: Url) -> Url {
 
 pub fn Ask.get(url: Url, purpose: Purpose, owner: u32, from: Url) -> Ask {
     Ask {
-        url: url.clone(), method: "GET", headers: [], body: [], purpose, owner, from: from.asker(), referrer: .None
+        url: url.clone(), method: "GET", headers: [], body: [], purpose, owner, from: from.asker()
+        // A worker made from a `blob:` names nobody.
+        referrer: if from.scheme == "blob" { .Some(Url.blank()) } else { .None }
         policy: .StrictOriginWhenCrossOrigin
         mode: match purpose { .Document => .Navigate, .Font | .Fetch | .Module => .Cors, _ => .NoCors }
         credentials: match purpose { .Font | .Fetch | .Module => .SameOrigin, _ => .Include }
-        on_redirect: .Follow, cache: .Default, stream: false, saves: false, framed: false
+        on_redirect: .Follow, cache: .Default, stream: false, saves: false, framed: false, blocks: false, at: 0.0
+        cause: match purpose { .Document => .Navigation, .Font => .Css, .Style => .Link, .Fetch => .Fetch, .Module => .Script, _ => .Other }
     }
 }
 
@@ -91,7 +108,9 @@ pub fn Ask.send_form(mut a: Ask, mime: str, bytes: [u8]) {
 
 /// https://fetch.spec.whatwg.org/#concept-response-type
 @derive(Copy, Eq, Show)
-pub enum Access { Basic, Cors, Opaque, OpaqueRedirect }
+pub enum Access {
+    Basic, Cors, Opaque, OpaqueRedirect
+}
 
 /// An answer without its body.
 @derive(Eq, Show)
@@ -116,6 +135,8 @@ pub struct Head {
     pub timing: Timing
     /// It came from the cache, maybe after the server said that it is still good.
     pub cached: bool
+    /// A service worker answered.
+    pub by_worker: bool = false
 }
 
 pub fn find_header(headers: [Header], name: view str) -> Option<view str> from { headers } {
@@ -199,8 +220,10 @@ priv fn accept_of(p: Purpose) -> str {
 }
 
 /// For `Sec-Fetch-Dest`.
-priv fn destination(p: Purpose) -> str {
-    match p {
+pub fn destination_of(ask: Ask) -> str {
+    if !ask.destination.is_empty() { return ask.destination.clone() }
+    if ask.framed { return "iframe" }
+    match ask.purpose {
         .Document => "document"
         .Script | .Module => "script"
         .Style => "style"
@@ -233,7 +256,7 @@ priv fn is_foreign(ask: Ask, url: Url, strayed: bool) -> bool {
     // Chromium lets a page opened from a file use fonts next to it, but no modules. Here those work too,
     // and the page notes it.
     if (ask.purpose == .Module || ask.purpose == .Font) && ask.from.scheme == "file" && url.scheme == "file" { return false }
-    ask.from.scheme != "about" && (strayed || !same_origin(ask.from, url))
+    strayed || !same_origin(ask.from, url)
 }
 
 /// Everything that goes out with a request but its cookies.
@@ -251,7 +274,7 @@ priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str, lang
         out.push(Header { name: "Sec-Fetch-Site", value: move site })
         out.push(Header { name: "Sec-Fetch-Mode", value: mode_name(ask.mode) })
         if ask.mode == .Navigate && !ask.framed { out.push(Header { name: "Sec-Fetch-User", value: "?1" }) }
-        out.push(Header { name: "Sec-Fetch-Dest", value: if ask.framed { "iframe" } else { destination(ask.purpose) } })
+        out.push(Header { name: "Sec-Fetch-Dest", value: destination_of(ask) })
     }
     let referer = referrer_of(ask, url)
     if !referer.is_empty() { out.push(Header { name: "Referer", value: move referer }) }
@@ -328,6 +351,9 @@ priv fn digits(s: [u8]) -> Option<u64> {
     .Some(n)
 }
 
+/// Without CORS no server gets to say what it accepts, so only what a form could send may go out.
+pub fn is_no_cors_header(h: Header) -> bool { is_simple_header(h) && !h.name.eq_ignore_ascii_case("range") }
+
 /// The names that a preflight has to ask about, in lowercase and sorted.
 priv fn unsafe_headers(ask: Ask) -> Vec<str> {
     let out: Vec<str> = []
@@ -364,6 +390,17 @@ priv fn cors_problem(ask: Ask, headers: [Header]) -> str {
         return "The value of the 'Access-Control-Allow-Credentials' header in the response is '' which must be 'true' when the request's credentials mode is 'include'."
     }
     ""
+}
+
+/// https://w3c.github.io/resource-timing/#sec-timing-allow-origin
+priv fn allows_timing(ask: Ask, headers: [Header]) -> bool {
+    let origin = origin_header(ask)
+    let all = joined_header(headers, "timing-allow-origin") ?? ""
+    for part in all.split(",") {
+        let p: str = part.trim()
+        if p == "*" || p == origin { return true }
+    }
+    false
 }
 
 priv fn listed(headers: [Header], name: view str, item: view str, any_counts: bool) -> bool {
@@ -434,7 +471,9 @@ priv fn is_bad_port(port: u16) -> bool {
 
 /// Why `ask` may not go to `url` at all, or empty.
 priv fn refusal(ask: Ask, url: Url) -> str {
-    if url.scheme == "file" && ask.from.scheme != "file" && ask.from.scheme != "about" { return "net::ERR_ACCESS_DENIED" }
+    // Only a driver opens files from `about:blank`. What it put into such a page is as strange as any other.
+    if url.scheme == "file" && ask.from.scheme != "file" && (ask.from.scheme != "about" || ask.mode != .Navigate) { return "net::ERR_ACCESS_DENIED" }
+    if ask.mode == .NoCors && ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" { return "net::ERR_FAILED" }
     if ask.mode == .SameOrigin && is_foreign(ask, url, false) { return "net::ERR_FAILED" }
     // Whoever may not read the answer may not learn that it is a redirect either.
     if ask.mode == .NoCors && ask.on_redirect != .Follow && is_foreign(ask, url, false) { return "net::ERR_FAILED" }

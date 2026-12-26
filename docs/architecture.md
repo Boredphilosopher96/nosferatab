@@ -1,7 +1,7 @@
 # Architecture
 
-Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [performance](performance.md),
-[work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
+Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [compiled scripts](compiled-scripts.md),
+[warm starts](warm-starts.md) (a design only), [performance](performance.md), [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
 named below, and the code wins where this text lags.
 
 ## 1. The problem
@@ -138,7 +138,7 @@ since V8 objects can't move between isolates.
 none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
 agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
 Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
-100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+a second, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
 
 ### What happens when a page opens a page?
@@ -253,7 +253,9 @@ page loads, and only if a page uses one. Nothing lists all font families, which 
 
 **Where does the latency of a new page go?** The front door accepts connections before anything else
 starts. V8 starts on the first lane right after. An idle lane keeps one finished blank page, globals
-included, so that opening a page finds it ready. It also collects V8's garbage then, when nobody waits.
+included, so that opening a page finds it ready. It also collects V8's garbage then, when nobody waits. The empty
+pages that V8 keeps in reserve after collections go back to the system in the same moment. While a page opens, V8
+puts off collections of the whole heap, since what a first render makes mostly stays.
 One command can carry a list of commands and answer once: a CDP client spends more time on its eleven
 round trips than the engine spends on a small page. Style sheets and scripts that several
 contexts load are parsed and compiled once: the parsed sheet is shared by all lanes, the compiled
@@ -372,6 +374,47 @@ and each of them, however deep, sends its lines straight to the page's inbox. A 
 workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
 letters, too, and a worker can be held before its first script until the client has set up its session.
 
+### Service workers
+
+**Who owns a worker that no page owns?** A service worker answers for all pages of its origin and lives on
+when any of them closes. So it can't hang on a page as a dedicated worker does. Each browser context has
+a *fleet* (`engine/script/fleet.blood`) with the registrations, the versions of each script and their
+states, the pages and workers that they control, and the errands that are due: register, update, unregister.
+
+**Where does it run, and who runs it?** In the lane and the isolate of the pages, as a host of its own.
+The fleet has no loop. Whichever page has its turn also gives one to the fleet, which then goes one step
+on: an errand, or one task of one service worker. That has three consequences:
+
+- A test can wait for it. "The page has settled" includes what service workers have to do.
+- Time goes on for a service worker while any page runs, and stands still when none does.
+- One that computes for a second holds up its pages. In Chromium it has a process of its own. The move of
+  workers to their own lanes, above, will end that here as well.
+
+**How long does it live?** Until the last page of its origin has closed. The fleet keeps the text of the
+script and of what it imported, so the next event starts it again, with fresh globals. Chromium stops an
+idle one after 30 s, so scripts have to cope with that anyway. Registrations end with the browser context.
+A profile keeps caches but no registrations: a page registers its worker again at its next visit.
+
+**What does a request cost?** Nothing, without a service worker: the network session asks whether two
+lists are empty. With one, a request goes this way:
+
+```mermaid
+flowchart LR
+    P[Page] -- request --> S{Session: is the page controlled, or the address in a scope?}
+    S -- no --> N[Network]
+    S -- "yes: held back" --> F[Fleet] -- "news: fetch" --> W[Service worker]
+    W -- "respondWith: head, then pieces" --> S2[Session] -- answer --> P
+    W -- "no answer of its own" --> N
+```
+
+The session (`engine/net/handed.blood`) keeps the request all the time. It checks whether the page may have
+what the worker answers, follows redirects, and tells the driver's request log, as for any other answer.
+So a page, a font or an image can't tell the difference, and a stream arrives as it is made. What the
+worker fetches itself counts as its own and never comes back to it.
+
+What pages see of all this is a mirror in JavaScript (`service.blood`). Each change is a letter, and so is
+each answer to a question, so attributes, events and promises change in the order in which things happened.
+
 ### Shared workers and channels
 
 **How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
@@ -414,6 +457,11 @@ cell at a time.
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
+- **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,
+  and so does what lies over them. `engine/paint/sheets.blood` deals the list out like its compositor, for which
+  `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
+  A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
+  an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
   new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
@@ -468,9 +516,37 @@ transitions. Both kinds need the style of the element *without* them again and a
 two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
 when 2048 have piled up, so a long recording takes no more memory than a short one.
 
+### What happens when a script writes style sheets?
+
+A parsed sheet can be edited: `insertRule` parses only the new rule and puts it into the sheet's
+tables. The text that scripts append to a `<style>` is read when somebody asks for a style or for the
+sheet, so 300 appended pieces cost one read, not 300.
+
+The rules of a list of sheets are filed once, in one index (`Rules`, in `engine/style/rules.blood`).
+Finding the rules for an element looks at that index, and its cost doesn't grow with the number of
+sheets. A new rule is added to the index. Only a change of what the others mean, such as the order of
+layers, files them again. Another tree with the same list of sheets can use the same index.
+
+Custom properties are layered. A row holds what an element changes, over a table that it shares with
+its parent. When a variable changes on the root, elements whose own rules stay the same compute again
+only if their style used the variable, without matching a selector.
+
+Many elements of a page are alike. When many are styled at once, one of each kind (`kinds.blood`) is
+matched, and the others only against selectors about places and states.
+
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
+
+### What if a picture takes too long to draw?
+
+Tiles are drawn apart, so a tile draws all that its pixels depend on, also what lies outside of it. One wide
+blur makes that a few times the work, and a page can nest hundreds. So before its tiles, a picture adds up
+(`Raster.open_drawing`) what the filters of all tiles would draw. Up to about 3 s of work nothing changes, and
+the pixels are Chromium's. Beyond it, bands of 1024 rows are drawn once and the tiles copy from them, and if
+that is still too much, blurs reach less far. The time limit, 30 s or `--timeout`, is looked at between
+operations, and a picture that is late fails with `timeout`. What one operation costs has to be bounded where
+it is drawn, because nothing can stop Skia inside of one.
 
 ## 4. Packages
 
@@ -480,6 +556,7 @@ list dependencies.
 | Order | Package | Contract | Job |
 |---|---|---|---|
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
+| 1 | `nt.coding` | `engine/coding/legacy.blood` | Text in the encodings older than UTF-8, both ways. The tables come from `tools/gen-encodings.mjs` |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
@@ -776,6 +853,13 @@ live and die together, listeners and closures included, and V8's collector sees 
   (`Js.keep`). A root would keep a detached tree alive through its own listener.
 - Events, lists and other objects that are not nodes work the same way without an anchor: V8 reports
   a dead wrapper, and Blood frees the row (`Js.take_dead_objects`).
+- A node that a script puts into a document of another page (`engine/script/strangers.blood`) can't keep
+  its number. `Page.pack` describes the tree as text and places in a list, `Page.unpack` builds it there, and
+  `Js.tree_moved` lets the wrappers name the new nodes, so scripts of both pages keep their objects.
+  Listeners, control values and shadow trees move too. A custom element keeps its class through
+  `Page.brought`, which names the page that defined it. `Js.home` tells whose an object is.
+- Events and ranges move alike with `Js.object_moved`. An observer of another page's nodes has a stand-in
+  there that tells it.
 - When an anchor dies, V8 queues the tree's root, and Blood frees it later (`Js.take_dead`).
 - A detached tree that no script ever touched has no wrapper and is freed at once.
 
@@ -820,6 +904,7 @@ instead of corrupting memory.
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
 | Images with `loading=lazy` | They wait until they are less than 1250 px from what the window and the scroll containers show, as in the full Chrome. (`chrome-headless-shell`, which Playwright starts by default, takes 3000.) A frame looks for them only after a layout or a scroll (`engine/page/lazy.blood`). A picture of the full page does not load them, in either browser |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
+| `crypto.subtle` | BoringSSL at the commit that the pinned Chromium uses, behind `nt.script.Ciphers` (`native/crypto`): RSA, elliptic curves and AES. Keys cross as PKCS8 or SPKI bytes, so the C++ side keeps nothing. Digests, HMAC, HKDF and PBKDF2 are Blood's |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
 | Assembly | None now. Five routines were measured on the M1, and none made a whole step faster. One that does goes in `native/`, and the next section says what stands beside it |
@@ -894,6 +979,10 @@ Pages under test are mostly the user's own, but they load third-party code, so t
   [Sign-ins](sign-ins.md) has the design and what is built.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the context.
+- A page can replace every function that our JavaScript calls, so what it may not know never gets there.
+  The real head and body of an answer from another site stay in `engine/script/truths.blood`. A `Response`
+  has only a number for them, which the Cache API and service workers hand back. For the same reason each
+  operation checks by itself whose cache, registration or request a number means.
 - V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
   process boundary is the only strong defense. A hostile page can reach the other contexts of its
   process, so contexts that must not trust each other need `--isolation process`.
