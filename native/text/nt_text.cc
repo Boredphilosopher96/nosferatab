@@ -770,6 +770,16 @@ static uint32_t han_type(float half, float from, float to) {
   return to - from <= half && from >= half / 2 ? 3 : 0;
 }
 
+void nt_hb_baselines(uint32_t font, float size, float out[2]) {
+  static constexpr hb_ot_layout_baseline_tag_t kLines[] = {HB_OT_LAYOUT_BASELINE_TAG_HANGING, HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT};
+  out[0] = out[1] = NAN;
+  if (!font) return;
+  hb_font_t *f = font_of(font, size).font.get();
+  for (int i = 0; i < 2; i++) {
+    hb_position_t at;
+    if (hb_ot_layout_get_baseline(f, kLines[i], HB_DIRECTION_LTR, HB_OT_TAG_DEFAULT_SCRIPT, HB_OT_TAG_DEFAULT_LANGUAGE, &at)) out[i] = float(at) / 65536;
+  }
+}
 uint32_t nt_hb_han_kerning(const nt_hb_run *run, const uint8_t *lang, size_t lang_len) {
   if (!run->font) return 0;
   const bool down = run->upright;

@@ -685,6 +685,7 @@ flowchart LR
   script first meets the interface, because running it for every page added 0.6 ms to each.
 - An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
   kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+  Its clips have hard edges, though (`Context.hard_clips`), as in Blink.
 - An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
   worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
   drops big bitmaps would never make it collect.
