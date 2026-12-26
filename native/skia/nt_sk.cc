@@ -377,8 +377,8 @@ bool opens(uint32_t op) { return op == kSave || op == kLayer || op == kFilterLay
 bool looks_below(uint32_t op) { return op == kBackdrop || op == kBackdropLayer; }
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kMinus, kFrame, kGrow, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4, 1, 4, 2};
 constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32,
                    kShapeMarks = 64, kShapeUnder = 128, kShapeShadow = 256;
 constexpr SkBlendMode kBlends[] = {
@@ -508,8 +508,20 @@ SkRRect rrect_at(const uint8_t *p, size_t i) {
   r.setRectRadii(rect_at(p, i), radii);
   return r;
 }
+// A shape with a line along its edge, or without it. BorderShapePainter::OuterPath and InnerPath.
+SkPath grown(const SkPath &path, float by, float join) {
+  SkPaint line;
+  line.setStyle(SkPaint::kStroke_Style);
+  line.setStrokeWidth(std::abs(by) * 2);
+  if (join == 1 && !(path.getSegmentMasks() & ~SkPath::kLine_SegmentMask)) line.setStrokeMiter(1e10f);
+  if (join == 2) line.setStrokeJoin(SkPaint::kRound_Join);
+  SkPathBuilder edge;
+  if (!skpathutils::FillPathWithPaint(path, line, &edge)) return path;
+  return ::Op(path, edge.detach(), by < 0 ? kDifference_SkPathOp : kUnion_SkPathOp).value_or(path);
+}
 SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
   std::optional<SkPath> before;
+  SkPathOp op = kUnion_SkPathOp;
   SkPathBuilder b(rule == 1 ? SkPathFillType::kEvenOdd : rule == 2 ? SkPathFillType::kInverseWinding : SkPathFillType::kWinding);
   while (i < n) {
     uint32_t v = word(p, i++);
@@ -525,16 +537,21 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
       case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
       case kOval: b.addOval(rect_at(p, i), SkPathDirection::kCW, 1); break;
       case kConic: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
-      case kUnion:
-        if (before) before = ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
+      case kGrow: b = SkPathBuilder(grown(b.detach(), number(p, i), number(p, i + 1))); break;
+      case kFrame:
+        before = ::Op(SkPath::Rect(rect_at(p, i)), before ? ::Op(*before, b.detach(), op).value_or(SkPath()) : b.detach(), kDifference_SkPathOp);
+        return before.value_or(SkPath());
+      case kUnion: case kMinus:
+        if (before) before = ::Op(*before, b.detach(), op).value_or(SkPath());
         else before = b.detach();
+        op = v == kMinus ? kDifference_SkPathOp : kUnion_SkPathOp;
         b.setFillType(number(p, i) == 1 ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding);
         break;
       default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
     }
     i += kVerbWords[v];
   }
-  if (before) return ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
+  if (before) return ::Op(*before, b.detach(), op).value_or(SkPath());
   return b.detach();
 }
 
@@ -1343,10 +1360,13 @@ class Reach {
   }
   // A curve stays between its end and control points.
   void path(const uint8_t *p, size_t i, size_t n) {
+    for (size_t k = i; k < n; k += 1 + kVerbWords[word(p, k)])
+      if (word(p, k) == kGrow) return add(path_at(p, i, n, 0).getBounds());
     while (i < n) {
       uint32_t v = word(p, i++);
-      if (v == kRect || v == kRRect || v == kOval) add(rect_at(p, i));
+      if (v == kRect || v == kRRect || v == kOval || v == kFrame) add(rect_at(p, i));
       else if (v == kUnion) add(-SK_ScalarInfinity, 0);
+      else if (v == kMinus);
       else for (size_t k = 0; k + 1 < kVerbWords[v]; k += 2) add(number(p, i + k), number(p, i + k + 1));
       i += kVerbWords[v];
     }

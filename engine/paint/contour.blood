@@ -1,0 +1,464 @@
+/// Boxes whose corners follow `corner-shape`, after Blink's ContouredRect, ContouredBorderGeometry and
+/// PathBuilder::AddContouredRect. An edge that lies inside or outside the border box keeps the same
+/// distance to it all along a corner, so it is found from the border box and not from its own radii.
+namespace nt.paint
+
+/// Exponents of a quarter of a superellipse: |x|^n + |y|^n = 1.
+priv const ROUND: f32 = 2.0
+priv const BEVEL: f32 = 1.0
+priv const STRAIGHT: f32 = 1000.0
+priv const NOTCH: f32 = 0.001
+/// IsDegenerate: from here on a corner is as if it had no radius.
+priv const SQUARE: f32 = 65536.0
+
+/// The border box that an edge belongs to.
+@derive(Copy, Eq, Show)
+pub struct Origin {
+    pub rect: RectF
+    pub radii: [PointF; 4]
+    /// The exponent of each corner, in the order of the radii.
+    pub curves: [f32; 4]
+}
+
+priv const ALL_ROUND: [f32; 4] = [2.0; 4]
+
+/// ContouredRect::Corner. Seen clockwise, the curve goes from `start` to `end` inside of `outer`.
+@derive(Copy)
+priv struct Corner { start: PointF, outer: PointF, end: PointF, center: PointF, curve: f32 }
+
+@inline priv fn minus(a: PointF, b: PointF) -> PointF { PointF { x: a.x - b.x, y: a.y - b.y } }
+@inline priv fn step(from: PointF, by: PointF, times: f32) -> PointF { PointF { x: from.x + by.x * times, y: from.y + by.y * times } }
+@inline priv fn length(v: PointF) -> f32 { std.f32.sqrt(v.x * v.x + v.y * v.y) }
+priv fn unit(v: PointF) -> PointF {
+    let n = length(v)
+    if n == 0.0 { v } else { PointF { x: v.x / n, y: v.y / n } }
+}
+@inline priv fn cross(a: PointF, b: PointF) -> f32 { a.x * b.y - a.y * b.x }
+@inline priv fn turned_right(v: PointF) -> PointF { PointF { x: -v.y, y: v.x } }
+
+/// gfx::LineF::IntersectionWith
+priv fn crossing(a: PointF, b: PointF, c: PointF, d: PointF) -> Option<PointF> {
+    let along = minus(b, a)
+    let other = minus(d, c)
+    let area = cross(along, other)
+    if absf(area) < 0.000001 { return .None }
+    .Some(step(a, along, cross(minus(c, a), other) / area))
+}
+
+/// SegmentLineIntersection in path_builder.cc: where the lines meet, if that is on one of the two pieces.
+priv fn crossing_on_piece(a: PointF, b: PointF, c: PointF, d: PointF) -> Option<PointF> {
+    let along = minus(b, a)
+    let other = minus(d, c)
+    let area = cross(along, other)
+    if absf(area) < 0.000001 { return .None }
+    let first = cross(minus(c, a), other) / area
+    if first >= 0.0 && first <= 1.0 { return .Some(step(a, along, first)) }
+    let second = cross(minus(c, a), along) / area
+    if second >= 0.0 && second <= 1.0 { .Some(step(c, other, second)) } else { .None }
+}
+
+/// How far the middle of a convex corner is from its center, as a part of the radius.
+priv fn halfway_out(curve: f32) -> f32 { std.f32.pow(0.5, 1.0 / clampf(curve, NOTCH, STRAIGHT)) }
+@inline priv fn clampf(v: f32, low: f32, high: f32) -> f32 { maxf(low, minf(v, high)) }
+
+/// MapPoint: the center is (0, 0), the start (0, 1) and the end (1, 0).
+priv fn Corner.map(c: Corner, x: f32, y: f32) -> PointF { step(step(c.center, minus(c.outer, c.start), x), minus(c.start, c.center), y) }
+priv fn Corner.is_empty(c: Corner) -> bool { c.start == c.outer || c.outer == c.end }
+priv fn Corner.inverse(c: Corner) -> Corner { Corner { start: c.start, outer: c.center, end: c.end, center: c.outer, curve: if c.curve <= NOTCH { STRAIGHT } else { 1.0 / c.curve } } }
+priv fn Corner.reverse(c: Corner) -> Corner { Corner { start: c.end, outer: c.outer, end: c.start, center: c.center, curve: c.curve } }
+priv fn Corner.box(c: Corner) -> RectF { box_of(c.start, c.end) }
+
+/// QuadraticControlPoint
+priv fn Corner.pull(c: Corner) -> PointF {
+    if c.curve < BEVEL { return c.inverse().pull() }
+    if c.curve >= ROUND { return c.outer }
+    let k = 2.0 * halfway_out(c.curve) - 0.5
+    c.map(k, k)
+}
+
+/// Around two points.
+priv fn box_of(a: PointF, b: PointF) -> RectF {
+    let x = minf(a.x, b.x)
+    let y = minf(a.y, b.y)
+    RectF { x, y, w: maxf(a.x, b.x) - x, h: maxf(a.y, b.y) - y }
+}
+
+/// The corners of a box, in the order of its radii.
+priv fn corner_at(rect: RectF, radii: [PointF; 4], curves: [f32; 4], k: u64) -> Corner {
+    let r = radii[k]
+    let left = if k is 0 | 3 { rect.x } else { rect.right() - r.x }
+    let top = if k < 2 { rect.y } else { rect.bottom() - r.y }
+    let p = corners(RectF { x: left, y: top, w: r.x, h: r.y })
+    Corner { start: p[(k + 3) % 4], outer: p[k], end: p[(k + 1) % 4], center: p[(k + 2) % 4], curve: clampf(curves[k], NOTCH, STRAIGHT) }
+}
+
+/// How far `rect` lies within `origin` at the side that ends in corner `k`, clockwise, and at the next one.
+priv fn insets_at(origin: RectF, rect: RectF, k: u64) -> (f32, f32) {
+    let by = [rect.y - origin.y, origin.right() - rect.right(), origin.bottom() - rect.bottom(), rect.x - origin.x]
+    (by[(k + 3) % 4], by[k])
+}
+
+/// The insets that count: those of the radii, unless a radius has shrunk to nothing.
+priv fn true_insets(c: Corner, origin: Corner, by: (f32, f32)) -> (f32, f32) {
+    let down = length(minus(c.end, c.outer))
+    let across = length(minus(c.center, c.end))
+    let (first, second) = by
+    (
+        if first >= 0.0 && down == 0.0 { first } else { length(minus(origin.end, origin.outer)) - down },
+        if second >= 0.0 && across == 0.0 { second } else { length(minus(origin.center, origin.end)) - across }
+    )
+}
+
+/// AlignedToOrigin: the corner that keeps its distance to that of the border box.
+priv fn Corner.aligned(c: Corner, origin: Corner, by: (f32, f32)) -> Corner {
+    let same = c.start == origin.start && c.outer == origin.outer && c.end == origin.end && c.curve == origin.curve
+    if origin.is_empty() || same { return c }
+    let start_radius = length(minus(origin.end, origin.outer))
+    let end_radius = length(minus(origin.center, origin.end))
+    let (start_inset, end_inset) = true_insets(c, origin, by)
+    let shape = std.f32.log2(origin.curve)
+    let convex = std.f32.pow(0.5, 1.0 / std.f32.pow(2.0, absf(shape)))
+    let half = if shape < 0.0 { 1.0 - convex } else { convex }
+    let root = std.f32.sqrt(2.0)
+    let control = clampf(half / (root - 1.0) - 1.0 / root, 0.0, 1.0)
+    let more = clampf(end_inset - start_inset, -start_radius, end_radius)
+    let start_control = control
+    let end_control = control
+    if more != 0.0 {
+        let rest = std.f32.sqrt(maxf(start_radius * start_radius + end_radius * end_radius - more * more, 0.0))
+        let x = end_radius * more + start_radius * rest
+        let y = -start_radius * more + end_radius * rest
+        let bevel = start_radius * y / (start_radius * y + end_radius * x)
+        start_control = if shape < 0.0 { bevel * 2.0 * control } else { 1.0 - (1.0 - bevel) * 2.0 * (1.0 - control) }
+        end_control = 2.0 * control - start_control
+    }
+    let u = unit(PointF { x: (1.0 - start_control) * start_radius, y: start_control * end_radius })
+    let v = unit(PointF { x: end_control * start_radius, y: (1.0 - end_control) * end_radius })
+    let inward = unit(minus(origin.center, origin.end))
+    let onward = unit(minus(origin.end, origin.outer))
+    let zero = PointF { x: 0.0, y: 0.0 }
+    let start_normal = step(step(zero, inward, u.x), onward, u.y)
+    let end_normal = step(step(zero, inward, v.x), onward, v.y)
+    let outer = step(step(c.outer, inward, -end_inset), onward, -start_inset)
+    let start = step(step(outer, inward, end_radius), start_normal, start_inset)
+    let end = step(step(outer, onward, start_radius), end_normal, end_inset)
+    let start_tangent = turned_right(start_normal)
+    let end_tangent = turned_right(end_normal)
+    if shape >= 0.0 && start_inset < 0.0 { start = crossing(start, minus(start, start_tangent), step(c.outer, inward, 1.0), c.outer) ?? start }
+    if shape >= 0.0 && end_inset < 0.0 { end = crossing(end, step(end, end_tangent, 1.0), step(c.outer, onward, 1.0), c.outer) ?? end }
+    let span = minus(end, start)
+    let tall = span.x * onward.x + span.y * onward.y
+    if shape <= -1.0 || shape >= 0.0 {
+        return Corner { start, outer: step(end, onward, -tall), end, center: step(start, onward, tall), curve: origin.curve }
+    }
+    let tip = crossing(start, minus(start, start_tangent), end, step(end, end_tangent, 1.0)) ?? start
+    Corner { start, outer: tip, end, center: step(start, minus(end, tip), 1.0), curve: ROUND }
+}
+
+/// ApproximateSuperellipseHalfCornerAsBezierCurve: the middle of the corner and the control points on the
+/// way there.
+priv fn half_curve(curve: f32) -> [PointF; 3] {
+    let e = 2.718281828459045f64
+    let s = std.f64.log2(curve.to_f64())
+    let bend = std.f64.pow(e, 2.0 * 2.9149468637949814 * (s - 2.010479023614843))
+    let slope = 1.2430920942724248 + (0.9106507102917086 - 1.2430920942724248) * 0.5 * (1.0 + (bend - 1.0) / (bend + 1.0))
+    let base = 1.0 / (1.0 + std.f64.pow(e, slope * 2.010479023614843))
+    let logistic = 1.0 / (1.0 + std.f64.pow(e, -slope * (s - 2.010479023614843)))
+    let a = ((logistic - base) / (1.0 - base)).to_f32()
+    let b = (0.32922901179443753 * std.f64.pow(e, -0.2823023142212073 * std.f64.pow(s, 1.3473704261055421))).to_f32()
+    let half = halfway_out(curve)
+    [PointF { x: a, y: 1.0 }, PointF { x: half - b, y: half + b }, PointF { x: half, y: half }]
+}
+
+/// AddCurvedCorner
+priv fn draw_corner(mut p: nt.svg.Path, c: Corner) {
+    if c.curve < BEVEL {
+        draw_corner(mut p, c.inverse())
+        return
+    }
+    p.line_to(c.start.x, c.start.y)
+    if c.curve >= STRAIGHT || c.is_empty() {
+        p.line_to(c.outer.x, c.outer.y)
+        p.line_to(c.end.x, c.end.y)
+    } else if c.curve == BEVEL { p.line_to(c.end.x, c.end.y) }
+    else if c.curve == ROUND { p.conic_to(c.outer.x, c.outer.y, c.end.x, c.end.y, 0.70710677) }
+    else {
+        let q = half_curve(c.curve)
+        let (a, b, mid) = (c.map(q[0].x, q[0].y), c.map(q[1].x, q[1].y), c.map(q[2].x, q[2].y))
+        p.cubic_to(a.x, a.y, b.x, b.y, mid.x, mid.y)
+        let (d, f) = (c.map(q[1].y, q[1].x), c.map(q[0].y, q[0].x))
+        p.cubic_to(d.x, d.y, f.x, f.y, c.end.x, c.end.y)
+    }
+}
+
+/// CornerClipOutPath: what is taken off a corner of a box inside or outside of the border box. Nothing for
+/// a corner that stays sharp.
+priv fn cut_off(mut p: nt.svg.Path, origin: Corner, target: Corner, by: (f32, f32)) {
+    let start_radius = length(minus(origin.end, origin.outer))
+    let end_radius = length(minus(origin.center, origin.end))
+    if start_radius == 0.0 || end_radius == 0.0 || origin.curve >= STRAIGHT { return }
+    let (start_inset, end_inset) = true_insets(target, origin, by)
+    let shape = std.f32.log2(origin.curve)
+    let more = clampf(end_inset - start_inset, -start_radius, end_radius)
+    if shape <= 0.0 && (more == -start_radius || more == end_radius) { return }
+    let c = target.aligned(origin, by)
+    let inward = unit(minus(origin.center, origin.end))
+    let onward = unit(minus(origin.end, origin.outer))
+    let outer = step(step(target.outer, inward, -end_inset), onward, -start_inset)
+    let first = c.start
+    let last = c.end
+    let zero = PointF { x: 0.0, y: 0.0 }
+    if shape < 0.0 && start_inset < 0.0 {
+        let normal = unit(step(zero, minus(c.start, step(outer, inward, end_radius)), 1.0 / start_inset))
+        first = crossing(c.start, minus(c.start, turned_right(normal)), step(target.outer, inward, 1.0), target.outer) ?? c.start
+    }
+    if shape < 0.0 && end_inset < 0.0 {
+        let normal = unit(step(zero, minus(c.end, step(outer, onward, start_radius)), 1.0 / end_inset))
+        last = crossing(c.end, step(c.end, turned_right(normal), 1.0), step(target.outer, onward, 1.0), target.outer) ?? c.end
+    }
+    let knot: Option<PointF> = .None
+    if shape < 0.0 && start_inset < 0.0 && end_inset < 0.0 && (-end_inset >= start_radius || -start_inset >= end_radius) {
+        knot = crossing_on_piece(first, c.start, last, c.end)
+    }
+    p.verbs.push(nt.svg.MINUS)
+    p.coords.push(0.0)
+    p.move_to(first.x, first.y)
+    if knot is .Some(k) { p.line_to(k.x, k.y) }
+    else if origin.curve <= NOTCH { p.line_to(c.center.x, c.center.y) }
+    else { draw_corner(mut p, c) }
+    p.line_to(last.x, last.y)
+    p.line_to(target.outer.x, target.outer.y)
+    p.verbs.push(nt.svg.CLOSE)
+}
+
+// The box
+
+pub fn RRect.curves(r: RRect) -> [f32; 4] { if r.origin is .Some(o) { o.curves } else { ALL_ROUND } }
+
+/// HasRoundCurvature
+pub fn RRect.is_plain(r: RRect) -> bool { r.curves() == ALL_ROUND || !r.is_rounded() }
+
+/// Whether one of Skia's round rectangles is all it takes. Not so for an edge inside a border whose radii
+/// don't fit: those of the border box do.
+pub fn RRect.is_simple(r: RRect) -> bool { r.is_plain() && (r.is_renderable() || !r.is_moved()) }
+
+/// IsInnerRect
+priv fn RRect.is_moved(r: RRect) -> bool { r.origin is .Some(o) && (o.rect != r.rect || o.radii != r.radii) }
+
+priv fn is_hyperellipse(curves: [f32; 4]) -> bool {
+    for c in curves { if c < ROUND { return false } }
+    true
+}
+
+/// The box as its own border box.
+fn RRect.settled(r: RRect) -> RRect { RRect { origin: .Some(Origin { rect: r.rect, radii: r.radii, curves: r.curves() }), ..r } }
+
+/// The same shape around another rectangle.
+fn RRect.around(r: RRect, rect: RectF) -> RRect {
+    let out = RRect { rect, ..r }
+    if r.origin.is_some() { out.settled() } else { out }
+}
+
+priv fn RRect.corner(r: RRect, k: u64) -> Corner {
+    let own = corner_at(r.rect, r.radii, r.curves(), k)
+    if r.is_moved() && r.origin is .Some(o) { return own.aligned(corner_at(o.rect, o.radii, o.curves, k), insets_at(o.rect, r.rect, k)) }
+    own
+}
+
+/// The outline from corner to corner, which is as long as the true one. It begins with the top edge.
+pub fn RRect.outline(r: RRect) -> nt.svg.Path {
+    let p = nt.svg.Path.new()
+    let first = r.corner(0).end
+    p.move_to(first.x, first.y)
+    for k in [1u64, 2, 3, 0] { draw_corner(mut p, r.corner(k)) }
+    p.verbs.push(nt.svg.CLOSE)
+    p
+}
+
+/// PathBuilder::AddContouredRect, for boxes that aren't simple.
+pub fn RRect.to_path(r: RRect) -> nt.svg.Path {
+    let .Some(o) = r.origin else { return r.outline() }
+    if !r.is_moved() { return r.outline() }
+    let p = nt.svg.Path.new()
+    p.rect(r.rect.x, r.rect.y, r.rect.w, r.rect.h)
+    for k in [1u64, 2, 3, 0] {
+        cut_off(mut p, corner_at(o.rect, o.radii, o.curves, k), corner_at(r.rect, r.radii, o.curves, k), insets_at(o.rect, r.rect, k))
+    }
+    p
+}
+
+// Corners that would meet in the middle
+
+/// ComputeHullQuad
+priv fn hull(c: Corner) -> [PointF; 4] {
+    let half = halfway_out(c.curve)
+    let mid = c.map(half, half)
+    let next = step(mid, turned_right(minus(mid, c.outer)), 1.0)
+    [c.start, crossing(mid, next, c.start, c.center) ?? c.center, crossing(mid, next, c.end, c.center) ?? c.center, c.end]
+}
+
+priv fn scaled_from(q: [PointF; 4], from: PointF, by: f32) -> [PointF; 4] {
+    let out = q
+    for k in 0..4 { out[k] = step(from, minus(q[k], from), by) }
+    out
+}
+
+/// QuadF::IntersectsQuad: no edge of either has the other wholly on its far side.
+priv fn overlaps(a: [PointF; 4], b: [PointF; 4]) -> bool { !is_split(a, b) && !is_split(b, a) }
+priv fn is_split(a: [PointF; 4], b: [PointF; 4]) -> bool {
+    for k in 0..4 {
+        let edge = minus(a[(k + 1) % 4], a[k])
+        if edge.x == 0.0 && edge.y == 0.0 { continue }
+        let (low, high) = (f32.INFINITY, -f32.INFINITY)
+        for p in a {
+            let d = cross(edge, minus(p, a[k]))
+            low = minf(low, d)
+            high = maxf(high, d)
+        }
+        let (near, far) = (f32.INFINITY, -f32.INFINITY)
+        for p in b {
+            let d = cross(edge, minus(p, a[k]))
+            near = minf(near, d)
+            far = maxf(far, d)
+        }
+        if far < low || near > high { return true }
+    }
+    false
+}
+
+@inline priv fn boxes_meet(a: RectF, b: RectF) -> bool {
+    !a.is_empty() && !b.is_empty() && a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// RadiiConstraintFactorForOppositeCorners
+priv fn room_for(a: Corner, b: Corner) -> f32 {
+    if !boxes_meet(a.box(), b.box()) { return 1.0 }
+    let p = hull(a)
+    let q = hull(b)
+    // Less than one, so that rounding doesn't make those meet that only touch.
+    let nearly: f32 = 1.0 - 5.0 * 0.00000011920929
+    if !overlaps(p, q) || !overlaps(scaled_from(p, a.outer, nearly), scaled_from(q, b.outer, nearly)) { return 1.0 }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    while high - low > 0.05 {
+        let mid = (low + high) / 2.0
+        if overlaps(scaled_from(p, a.outer, mid), scaled_from(q, b.outer, mid)) { high = mid } else { low = mid }
+    }
+    low
+}
+
+/// ComputeContouredBorderFromStyle, once the radii fit along the sides.
+fn RRect.curved(r: RRect, curves: [f32; 4]) -> RRect {
+    let own = curves
+    for k in 0..4 { if is_sharp(r.radii[k]) { own[k] = ROUND } }
+    let out = RRect { origin: .Some(Origin { rect: r.rect, radii: r.radii, curves: own }), ..r }
+    let is_convex = true
+    for c in own { if c < BEVEL { is_convex = false } }
+    if is_convex { return out }
+    let fit = minf(room_for(out.corner(0), out.corner(2)), room_for(out.corner(3), out.corner(1)))
+    if fit < 1.0 { for k in 0..4 { out.radii[k] = PointF { x: r.radii[k].x * fit, y: r.radii[k].y * fit } } }
+    out.settled()
+}
+
+/// The exponents that `corner-shape` gives a style's corners, in the order of the radii.
+priv fn curves_of(styles: nt.style.Styles, id: nt.base.StyleId) -> [f32; 4] {
+    let out = ALL_ROUND
+    if styles.style(id).rare == 0 { return out }
+    let k: u64 = 0
+    for property in [nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE] {
+        if rare_value(styles, id, property) is .Some(v) { out[k] = std.f32.pow(2.0, clampf(nt.style.superellipse_in(v).to_f32(), -16.0, 16.0)) }
+        k += 1
+    }
+    out
+}
+
+// Sides of a border that has such corners
+
+/// CornerInfo: a corner of the border at its outer and inner edge, and the corner of the inner rectangle.
+@derive(Copy)
+priv struct Fold { outer: Corner, inner: Corner, tip: PointF }
+
+/// ExtendInnerCornerToIncludePaddingEdgeIfNeeded
+priv fn Fold.stretched(b: Fold) -> Fold {
+    if b.outer.start == b.outer.end || b.outer.curve >= STRAIGHT { return b }
+    let side = minus(b.inner.end, b.inner.outer)
+    let way = unit(side)
+    let wide = minus(b.tip, b.outer.outer)
+    let far = maxf(length(PointF { x: wide.x * way.x, y: wide.y * way.y }), length(side))
+    Fold { inner: Corner { end: step(b.inner.outer, way, far), center: step(b.inner.start, way, far), ..b.inner }, ..b }
+}
+
+/// UnionInnerCornersAndEdge
+priv fn band_of(a: Fold, b: Fold) -> RectF {
+    let (p, q) = (a.inner.box(), b.inner.box())
+    let both = if p.is_empty() { q } else if q.is_empty() { p } else { p.union(q) }
+    both.union(box_of(a.tip, b.tip))
+}
+
+priv fn holds_point(r: RectF, p: PointF) -> bool { p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom() }
+
+/// ClipBorderSidePolygonCloseToEdges and ClipBorderSidePolygonFromCorners: everything of the side with its
+/// two corners, less the parts that belong to the neighbors. `miters` are for the first and last corner,
+/// clockwise.
+priv fn clip_bent_side(mut l: List, side: u64, outer: RRect, inner: RRect, miters: (Miter, Miter), split: bool) {
+    let tips = corners(inner.rect)
+    let all: [Fold; 4] = [Fold { outer: outer.corner(side), inner: inner.corner(side), tip: tips[side] }; 4]
+    for k in 1..4u64 {
+        let c = (side + k) % 4
+        all[k] = Fold { outer: outer.corner(c), inner: inner.corner(c), tip: tips[c] }
+    }
+    let by = PointF { x: 0.0, y: 0.0 }
+    match side {
+        TOP => { by.y = inner.rect.y - outer.rect.y }
+        RIGHT => { by.x = inner.rect.right() - outer.rect.right() }
+        BOTTOM => { by.y = inner.rect.bottom() - outer.rect.bottom() }
+        _ => { by.x = inner.rect.x - outer.rect.x }
+    }
+    let near = band_of(all[0], all[1])
+    let far = band_of(all[2], all[3])
+    if boxes_meet(near, far) || holds_point(near, all[2].tip) || holds_point(near, all[3].tip) || holds_point(far, all[0].tip) || holds_point(far, all[1].tip) {
+        let p = nt.svg.Path.new()
+        let (a, b) = (all[0], all[1])
+        p.move_to(a.outer.outer.x, a.outer.outer.y)
+        p.line_to(a.outer.start.x, a.outer.start.y)
+        draw_corner(mut p, a.inner)
+        p.line_to(a.outer.end.x + by.x, a.outer.end.y + by.y)
+        p.line_to(b.outer.start.x + by.x, b.outer.start.y + by.y)
+        draw_corner(mut p, b.inner)
+        p.line_to(b.outer.end.x, b.outer.end.y)
+        p.line_to(b.outer.outer.x, b.outer.outer.y)
+        p.verbs.push(nt.svg.CLOSE)
+        p.move_to(b.outer.outer.x, b.outer.outer.y)
+        p.line_to(a.outer.outer.x, a.outer.outer.y)
+        p.line_to(a.outer.outer.x + by.x, a.outer.outer.y + by.y)
+        p.line_to(b.outer.outer.x + by.x, b.outer.outer.y + by.y)
+        p.verbs.push(nt.svg.CLOSE)
+        l.clip_shape(p, CLIP_ANTIALIAS)
+    } else {
+        l.clip_rect(far.union(box_of(all[2].outer.outer, all[3].outer.outer)), CLIP_OUT)
+    }
+    if !split { return }
+    let a = all[0].stretched()
+    let b = all[1].stretched()
+    let back = Fold { outer: b.outer.reverse(), inner: b.inner.reverse(), tip: b.tip }
+    clip_half(mut l, a, back, all[2].outer.outer, all[3].outer.outer, miters.0)
+    clip_half(mut l, back, a, all[3].outer.outer, all[2].outer.outer, miters.1)
+}
+
+/// ClipOutHalfCornerWithMiter: takes off what lies beyond the line through both tips of corner `c`. `other`
+/// is the side's other corner, `opposite` and `beside` are the ones across, the latter next to `c`.
+priv fn clip_half(mut l: List, c: Fold, other: Fold, opposite: PointF, beside: PointF, miter: Miter) {
+    let flags = CLIP_OUT | if miter == .Soft { CLIP_ANTIALIAS } else { 0 }
+    let tangent = if other.inner.curve < BEVEL { other.inner.pull() } else { other.inner.start }
+    if crossing(other.inner.end, tangent, c.outer.outer, c.tip) is .Some(at) {
+        let r = other.inner.box()
+        if at.x >= r.x && at.x <= r.right() && at.y >= r.y && at.y <= r.bottom() {
+            let far = crossing(other.inner.end, tangent, other.outer.outer, other.outer.start) ?? other.inner.center
+            l.clip_polygon([c.outer.outer, at, far, opposite, beside, c.outer.start], flags)
+            return
+        }
+    }
+    let by = minus(c.tip, c.outer.outer)
+    let far = crossing(c.outer.outer, c.tip, step(opposite, by, 1.0), step(beside, by, 1.0)) ?? opposite
+    l.clip_polygon([step(c.outer.outer, by, -1.0), far, step(beside, by, 1.0), step(beside, by, -1.0)], flags)
+}
