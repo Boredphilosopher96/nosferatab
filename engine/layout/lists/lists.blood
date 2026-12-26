@@ -1,6 +1,7 @@
 /// What is counted in document order while boxes are made: the numbers of list items, the counters of
 /// `counter()` and the nesting of quotes. Ports ListItemOrdinal (core/html/list_item_ordinal.cc),
-/// CountersAttachmentContext (core/css/counters_attachment_context.cc) and LayoutQuote.
+/// CountersAttachmentContext (core/css/counters_attachment_context.cc), LayoutQuote and
+/// StyleContainmentScope (core/css/style_containment_scope.cc).
 namespace nt.layout
 
 /// Items that are numbered together: those of a list or, outside lists, those with the same parent.
@@ -30,7 +31,16 @@ pub struct Lists {
     priv counts: bool
     priv counters: Vec<Counter>
     priv quotes: i32
+    /// Boxes with style containment around the current place.
+    priv contained: Vec<StyleScope>
 }
+
+/// `quotes` is the nesting to go on with after the box.
+@derive(Copy)
+priv struct StyleScope { node: nt.base.NodeId, quotes: i32 }
+
+/// Stands between the counters outside of style containment and those inside.
+const BOUNDARY: CounterEntry = CounterEntry { of: Counted { node: nt.base.NodeId { raw: 4294967295 }, pseudo: .None }, value: 0 }
 
 priv const LIST_ITEM: str = "list-item"
 
@@ -39,7 +49,7 @@ pub fn Lists.new(styles: nt.style.Styles) -> Lists {
     for i in 0..styles.rare_count() {
         if styles.rare_row(i).get(nt.css.prop.CONTENT) is .Some(v) { counts = counts || reads_counters(v) }
     }
-    Lists { scopes: [], counts, counters: [], quotes: 0 }
+    Lists { scopes: [], counts, counters: [], quotes: 0, contained: [] }
 }
 
 priv fn reads_counters(v: nt.css.Value) -> bool {
@@ -123,6 +133,15 @@ pub fn Lists.number(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node
 pub fn Lists.enter(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, style: nt.base.StyleId) {
     if is_list(doc.node(node)) { l.scopes.push(list_scope(doc, styles, node, true)) }
     if l.counts { l.enter_counters(doc, styles, Counted { node, pseudo: .None }, style) }
+    if styles.containment(style) & nt.style.CONTAINS_STYLE != 0 {
+        // What the element itself counts still counts outside.
+        l.contained.push(StyleScope { node, quotes: l.quotes })
+        for k in 0..l.counters.len() {
+            // Without the counters that are out of reach already, as no one looks behind the boundary for them.
+            l.prune(doc, styles, Counted { node, pseudo: .None }, k)
+            l.counters[k].open.push(BOUNDARY)
+        }
+    }
 }
 
 priv fn list_scope(doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, owns: bool) -> ListScope {
@@ -196,29 +215,44 @@ priv fn is_above(doc: nt.dom.Doc, ancestor: nt.base.NodeId, c: Counted) -> bool 
     false
 }
 
+/// Removes the innermost entries that `c` is out of the reach of. RemoveStaleCounters in Blink.
+priv fn Lists.prune(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64) {
+    while !l.counters[at].open.is_empty() {
+        let last = l.counters[at].open[l.counters[at].open.len() - 1].of
+        if is_boundary(last) { break }
+        let parent = parent_of(doc, styles, last)
+        if parent.is_none() || is_above(doc, parent, c) { break }
+        l.counters[at].open.truncate(l.counters[at].open.len() - 1)
+    }
+}
+
 /// Row of a counter, without the entries that `c` is out of the reach of.
 priv fn Lists.counter(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, name: view str) -> u64 {
     let at: u64 = 0
     while at < l.counters.len() && l.counters[at].name != name { at += 1 }
     if at == l.counters.len() { l.counters.push(Counter { name: name.to_owned(), open: [] }) }
-    while !l.counters[at].open.is_empty() {
-        let parent = parent_of(doc, styles, l.counters[at].open[l.counters[at].open.len() - 1].of)
-        if parent.is_none() || is_above(doc, parent, c) { break }
-        l.counters[at].open.truncate(l.counters[at].open.len() - 1)
-    }
+    l.prune(doc, styles, c, at)
     at
+}
+
+@inline priv fn is_boundary(c: Counted) -> bool { c.node.raw == BOUNDARY.of.node.raw }
+
+/// The innermost counter that can be changed here, or none.
+priv fn Lists.innermost(l: Lists, at: u64) -> Option<Counted> {
+    let count = l.counters[at].open.len()
+    if count == 0 || is_boundary(l.counters[at].open[count - 1].of) { .None } else { .Some(l.counters[at].open[count - 1].of) }
 }
 
 priv fn Lists.create(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64, value: i32) {
     let count = l.counters[at].open.len()
-    if count > 0 && parent_of(doc, styles, l.counters[at].open[count - 1].of) == parent_of(doc, styles, c) { l.counters[at].open.truncate(count - 1) }
+    if l.innermost(at) is .Some(last) && parent_of(doc, styles, last) == parent_of(doc, styles, c) { l.counters[at].open.truncate(count - 1) }
     l.counters[at].open.push(CounterEntry { of: c, value })
 }
 
 /// Sets or raises the innermost counter, or makes one.
 priv fn Lists.update(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64, value: i32, sets: bool) {
     let count = l.counters[at].open.len()
-    if count == 0 {
+    if l.innermost(at) is .None {
         l.create(doc, styles, c, at, value)
         return
     }
@@ -271,6 +305,7 @@ priv fn Lists.leave_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Sty
         let count = l.counters[k].open.len()
         if count < 2 || l.counters[k].open[count - 1].of != c { continue }
         let before = l.counters[k].open[count - 2].of
+        if is_boundary(before) { continue }
         let parent = parent_of(doc, styles, before)
         if before.pseudo == .None && is_above(doc, before.node, c)
             || !parent.is_none() && is_above(doc, parent, c) && parent != parent_of(doc, styles, c) {
@@ -281,6 +316,16 @@ priv fn Lists.leave_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Sty
 
 /// Leaves an element that has a box.
 pub fn Lists.leave_box(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId) {
+    if !l.contained.is_empty() && l.contained[l.contained.len() - 1].node == node {
+        l.quotes = l.contained[l.contained.len() - 1].quotes
+        l.contained.truncate(l.contained.len() - 1)
+        for c in mut l.counters {
+            // A counter that is new inside has no boundary.
+            let count = c.open.len()
+            while count > 0 && !is_boundary(c.open[count - 1].of) { count -= 1 }
+            c.open.truncate(if count > 0 { count - 1 } else { 0 })
+        }
+    }
     if l.counts { l.leave_counters(doc, styles, Counted { node, pseudo: .None }) }
 }
 
@@ -352,12 +397,20 @@ priv fn Lists.push_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styl
     if words.is_empty() { return }
     let style = if words.len() > 1 { words[1].clone() } else { "decimal" }
     let at = l.counter(doc, styles, c, words[0])
-    let open = l.counters[at].open.view_of()
-    let from = if all || open.is_empty() { 0 } else { open.len() - 1 }
-    if open.is_empty() && style != "none" { push_counter(mut out, style, 0) }
-    for i in from..open.len() {
-        if i > from { out.push(separator) }
-        if style != "none" { push_counter(mut out, style, open[i].value) }
+    // Style containment doesn't keep counters from being read.
+    let from = l.counters[at].open.len()
+    let count: u64 = 0
+    while from > 0 && (all || count == 0) {
+        from -= 1
+        if !is_boundary(l.counters[at].open[from].of) { count += 1 }
+    }
+    if count == 0 && style != "none" { push_counter(mut out, style, 0) }
+    let is_next = false
+    for i in from..l.counters[at].open.len() {
+        if is_boundary(l.counters[at].open[i].of) { continue }
+        if is_next { out.push(separator) }
+        is_next = true
+        if style != "none" { push_counter(mut out, style, l.counters[at].open[i].value) }
     }
 }
 

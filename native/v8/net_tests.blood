@@ -1,0 +1,251 @@
+/// `fetch` and what belongs to it, against a server that is made up here. What each script should
+/// give comes from Chromium.
+namespace nt.v8
+
+priv struct Inbox { events: Box<Vec<nt.net.Event>> }
+
+priv fn with_inbox<R>(h: u64, f: (mut Vec<nt.net.Event>) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Inbox>(h, std.hot.box_key<Inbox>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.events.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Agrees to a WebSocket and greets, unless its path is `/closed`.
+fn open_line(h: u64, id: nt.net.RequestId, hello: str) {
+    let at = (hello.find("Sec-WebSocket-Key: ") ?? 0) + 19
+    let sum = std.crypto.Sha1.new()
+    sum.update(std.bytes.of_str("${hello[at..at + 24]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    let key = Vec.filled<u8>(std.enc.base64_encoded_len(20, .Standard), 0)
+    let n = std.enc.base64_encode_into(sum.finish(), .Standard, mut key)
+    let chat = if hello.contains("Sec-WebSocket-Protocol: ") { "Sec-WebSocket-Protocol: chat\r\n" } else { "" }
+    let yes = "HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${chat}Sec-WebSocket-Accept: ${std.text.from_utf8_lossy(key[0..n])}\r\n\r\n"
+    let refuses = hello.starts_with("GET /closed ")
+    let answer = std.bytes.of_str(if refuses { "HTTP/1.1 403 No\r\n\r\n" } else { yes })
+    if !refuses { answer.push_bytes([0x81, 2, 'h', 'i']) }
+    let _ = with_inbox(h, { mut q => q.push(.Data { id, bytes: answer.clone() }) })
+}
+
+/// Tells what it was asked, unless the path asks for something else.
+layer Echo(h: u64): nt.net.Fetcher {
+    fn start(move request: nt.net.Request) {
+        let id = request.id
+        if request.stream { return open_line(h, id, std.text.from_utf8_lossy(request.body)) }
+        let path = request.url[(request.url.find(".test") ?? 0) + 5..].clone()
+        if path == "/down" {
+            let _ = with_inbox(h, { mut q => q.push(.Failed { id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" }) })
+            return
+        }
+        if path == "/slow" { return }
+        let status: u16 = 200
+        let headers = [nt.net.Header { name: "Content-Type", value: "text/plain;charset=UTF-8" }].to_vec()
+        let body: Vec<u8> = []
+        match path {
+            "/json" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "application/json" }, nt.net.Header { name: "Set-Cookie", value: "s=1; HttpOnly" }].to_vec()
+                body.push_bytes(std.bytes.of_str("{\"a\":[1,\"\u{e9}\"]}"))
+            }
+            "/referer" => { body.push_bytes(std.bytes.of_str(nt.net.find_header(request.headers, "referer") ?? "none")) }
+            "/gone" => {
+                status = 404
+                body.push_bytes(std.bytes.of_str("no"))
+            }
+            "/to" => {
+                status = 302
+                headers.push(nt.net.Header { name: "Location", value: "/json" })
+            }
+            "/events" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "text/event-stream" }].to_vec()
+                body.push_bytes(std.bytes.of_str(": hi\nid: 7\ndata: one\ndata: two\n\nevent: ping\ndata: x\n\n"))
+            }
+            _ => {
+                if path == "/open" { headers.push(nt.net.Header { name: "Access-Control-Allow-Origin", value: "*" }) }
+                body.push_bytes(std.bytes.of_str(request.method))
+                for x in request.headers {
+                    let name = std.text.lower(x.name)
+                    if name == "content-type" || name.starts_with("x-") || name == "origin" || name == "cookie" { body.push_bytes(std.bytes.of_str(" $name=${x.value}")) }
+                }
+                body.push_bytes(std.bytes.of_str("|"))
+                body.push_bytes(request.body)
+            }
+        }
+        let _ = with_inbox(h) { mut q =>
+            q.push(.Response { id, status, reason: if status == 200 { "OK" } else { "" }, http: 11, remote: "127.0.0.1:80", headers: headers.clone(), size: 0, timing: nt.net.Timing.none() })
+            let half = body.len() / 2
+            q.push(.Data { id, bytes: body[..half].to_vec() })
+            q.push(.Data { id, bytes: body[half..].to_vec() })
+            if path != "/events" { q.push(.Finished { id, timing: nt.net.Timing.none(), received: body.len() }) }
+        }
+    }
+    /// Turns the frames of a client into those of a server, and answers a goodbye by hanging up.
+    fn send(id: nt.net.RequestId, bytes: [u8]) {
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        let ends = false
+        while at < bytes.len() {
+            let n = (bytes[at + 1] & 127).to_u64()
+            out.push(bytes[at])
+            out.push(n.to_u8())
+            for i in 0..n { out.push(bytes[at + 6 + i] ^ bytes[at + 2 + (i & 3)]) }
+            ends = bytes[at] == 0x88
+            at += 6 + n
+        }
+        let _ = with_inbox(h) { mut q =>
+            q.push(.Sent { id, total: 1 << 20 })
+            q.push(.Data { id, bytes: out.clone() })
+            if ends { q.push(.Finished { id, timing: nt.net.Timing.none(), received: 0 }) }
+        }
+    }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        let events = with_inbox(h, { mut q => std.mem.take(mut q) }) ?? []
+        for e in move events { out.push(move e) }
+    }
+}
+
+/// Runs each script, which gives a promise, and compares the JSON of what that settles with.
+priv fn asks(scripts: [(str, str)]) needs { Native, WebSym } {
+    let inbox = std.hot.box_new(Inbox { events: Box.new([]) })
+    let steps_of: Vec<(str, str)> = []
+    for (source, wanted) in scripts {
+        steps_of.push(("globalThis.got = 'nothing'; (async () => $source)().then(v => { got = v }, e => { got = `$${e}` }); 0", "0"))
+        steps_of.push(("got", wanted.clone()))
+    }
+    provide { Echo(inbox), std.sys.Clock.Test } {
+        // Page time goes with this clock while a request is out, so it must move.
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000 })
+        assert run_steps("<body></body>", steps_of) == 0
+    }
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}
+
+/// Runs each script and compares the JSON of what it gives.
+priv fn gives(scripts: [(str, str)]) needs { Native, WebSym } {
+    provide { nt.net.Fetcher.None, std.sys.Clock.Test } { assert run_steps("<body></body>", scripts) == 0 }
+}
+
+test "URLs and their parameters" {
+    provide { Native, WebSym } {
+        gives([
+            ("const u = new URL('../b?x=1&y=a+b#f', 'https://me:pw@Example.com:8080/a/c/d'); [u.href, u.origin, u.protocol, u.username, u.password, u.host, u.hostname, u.port, u.pathname, u.search, u.hash]",
+                "[\"https://me:pw@example.com:8080/a/b?x=1&y=a+b#f\",\"https://example.com:8080\",\"https:\",\"me\",\"pw\",\"example.com:8080\",\"example.com\",\"8080\",\"/a/b\",\"?x=1&y=a+b\",\"#f\"]")
+            ("u.searchParams.append('z', '\u{e9}&'); u.username = 'a:b'; u.password = ''; u.port = ''; u.hash = ''; u.pathname = 'q r'; [u.href, u.searchParams.get('y'), JSON.stringify(u)]",
+                "[\"https://a%3Ab@example.com/q%20r?x=1&y=a+b&z=%C3%A9%26\",\"a b\",\"\\\"https://a%3Ab@example.com/q%20r?x=1&y=a+b&z=%C3%A9%26\\\"\"]")
+            ("u.search = '?k=v'; [[...u.searchParams], u.searchParams.size, `$${new URLSearchParams({ a: 1, b: 'x y' })}`, URL.canParse('nope'), URL.parse('nope')]", "[[[\"k\",\"v\"]],1,\"a=1&b=x+y\",false,null]")
+            ("try { new URL('nope') } catch (e) { [e.name, e.message] }", "[\"TypeError\",\"Failed to construct 'URL': Invalid URL\"]")
+            ("const q = new URLSearchParams('b=2&a=1&b=3'); q.sort(); q.delete('b', '3'); q.set('c', '4'); [`$${q}`, q.has('a'), q.getAll('b'), Object.prototype.toString.call(q)]", "[\"a=1&b=2&c=4\",true,[\"2\"],\"[object URLSearchParams]\"]")
+        ])
+    }
+}
+
+test "text encoders and decoders" {
+    provide { Native, WebSym } {
+        gives([
+            ("[[...new TextEncoder().encode('\u{e9}\u{20ac}')], new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 104, 105, 0xff])), new TextDecoder('latin1').encoding, new TextDecoder('utf-16le').decode(new Uint8Array([104, 0, 105, 0]))]",
+                "[[195,169,226,130,172],\"hi\u{fffd}\",\"windows-1252\",\"hi\"]")
+            ("const d = new TextDecoder(); [d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }), d.decode(new Uint8Array([0xac])), new TextEncoder().encodeInto('a\u{20ac}', new Uint8Array(3))]", "[\"\",\"\u{20ac}\",{\"read\":1,\"written\":1}]")
+            ("try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { e.name }", "\"TypeError\"")
+            ("try { new TextDecoder('nope') } catch (e) { [e.name, e.message] }", "[\"RangeError\",\"Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.\"]")
+        ])
+    }
+}
+
+test "load does not wait for a script's requests" {
+    let inbox = std.hot.box_new(Inbox { events: Box.new([]) })
+    provide { Native, WebSym, Echo(inbox), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000 })
+        assert run_steps("<script>onload = () => { globalThis.loaded = document.readyState }; fetch('/slow')</script>", [("loaded", "\"complete\"")]) == 0
+    }
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}
+
+test "web sockets" {
+    let hear = "const hear = s => { const all = []; for (const n of ['open', 'message', 'error', 'close']) s.addEventListener(n, e => all.push(n === 'message' ? e.data : n === 'close' ? [n, e.code, e.reason, e.wasClean, s.readyState] : n)); return new Promise(done => s.addEventListener('close', () => done(all))); };"
+    provide { Native, WebSym } {
+        asks([
+            ("{ $hear const s = new WebSocket('/live', ['chat', 'x']); s.onmessage = e => { if (e.data === 'hi') { s.send('\u{e9}'); s.send('end'); } else if (e.data === 'end') s.close(3000, 'done'); }; const all = await hear(s); return [s.url, s.protocol, s.bufferedAmount, all]; }",
+                "[\"wss://app.test/live\",\"chat\",0,[\"open\",\"hi\",\"\u{e9}\",\"end\",[\"close\",3000,\"done\",true,3]]]")
+            ("{ const s = new WebSocket('wss://app.test/b'); s.binaryType = 'arraybuffer'; const got = []; s.onmessage = e => { got.push(e.data); if (got.length === 2) s.binaryType = 'blob'; if (got.length === 3) s.close(); }; s.onopen = () => { s.send(new Uint8Array([1, 2]).subarray(1)); s.send(new Blob(['ab'])); }; await new Promise(f => { s.onclose = f; }); return [got[0], [...new Uint8Array(got[1])], await got[2].text(), got[2] instanceof Blob]; }",
+                "[\"hi\",[2],\"ab\",true]")
+            ("{ $hear return hear(new WebSocket('wss://app.test/closed')); }", "[\"error\",[\"close\",1006,\"\",false,3]]")
+            ("{ $hear const s = new WebSocket('/live'); s.close(); return hear(s); }", "[\"error\",[\"close\",1006,\"\",false,3]]")
+            ("{ globalThis.why = f => { try { f(); return 'fine'; } catch (e) { return `$${e.name}: $${e.message}`; } }; return why(() => new WebSocket('ftp://x/')); }",
+                "\"SyntaxError: Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.\"")
+            ("why(() => new WebSocket('wss://x/#a'))", "\"SyntaxError: Failed to construct 'WebSocket': The URL contains a fragment identifier ('a'). Fragment identifiers are not allowed in WebSocket URLs.\"")
+            ("why(() => new WebSocket('wss://x/', ['a', 'a']))", "\"SyntaxError: Failed to construct 'WebSocket': The subprotocol 'a' is duplicated.\"")
+            ("why(() => new WebSocket('ws://x.test/'))", "\"SecurityError: Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.\"")
+            ("{ const s = new WebSocket('/live'); const got = [why(() => s.send('a')), why(() => s.close(1001)), s.readyState, WebSocket.OPEN]; s.close(); return got; }",
+                "[\"InvalidStateError: Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.\",\"InvalidAccessError: Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 1001 is neither.\",0,1]")
+        ])
+    }
+}
+
+test "fetch says where it comes from as the page wants" {
+    provide { Native, WebSym } {
+        asks([
+            ("(await fetch('/referer')).text()", "\"https://app.test/one?q=1\"")
+            ("(await fetch('/referer', { referrer: '/x?y#z' })).text()", "\"https://app.test/x?y\"")
+            ("(await fetch('/referer', { referrer: 'https://other.test/x' })).text()", "\"https://app.test/one?q=1\"")
+            ("(await fetch('/referer', { referrer: '' })).text()", "\"none\"")
+            ("(await fetch('/referer', { referrerPolicy: 'no-referrer' })).text()", "\"none\"")
+            ("fetch('/referer', { referrerPolicy: 'x' })", "\"TypeError: Failed to execute 'fetch' on 'Window': Failed to read the 'referrerPolicy' property from 'RequestInit': The provided value 'x' is not a valid enum value of type ReferrerPolicy.\"")
+            ("{ const m = document.createElement('meta'); m.name = 'referrer'; m.content = 'never'; document.body.append(m); const a = await (await fetch('/referer')).text(); m.content = 'origin'; return [a, await (await fetch('/referer', { referrer: '/x' })).text(), document.referrer]; }",
+                "[\"none\",\"https://app.test/\",\"\"]")
+        ])
+    }
+}
+
+test "fetch sends what it is given and reads what comes" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ const r = await fetch('/json'); return [r.status, r.ok, r.statusText, r.type, r.url, r.redirected, [...r.headers], await r.json(), r.bodyUsed]; }",
+                "[200,true,\"OK\",\"basic\",\"https://app.test/json\",false,[[\"content-type\",\"application/json\"]],{\"a\":[1,\"\u{e9}\"]},true]")
+            ("{ const r = await fetch('/to'); return [r.url, r.redirected]; }", "[\"https://app.test/json\",true]")
+            ("{ const r = await fetch('/gone'); return [r.status, r.ok, await r.text()]; }", "[404,false,\"no\"]")
+            ("(await fetch('/p', { method: 'post', body: JSON.stringify({ a: 1 }), headers: { 'X-A': 'b', 'Content-Type': 'application/json' } })).text()",
+                "\"POST origin=https://app.test x-a=b content-type=application/json cookie=s=1|{\\\"a\\\":1}\"")
+            ("(await fetch(new Request('/p', { method: 'PUT', body: new URLSearchParams({ q: 'a b' }) }))).text()", "\"PUT origin=https://app.test content-type=application/x-www-form-urlencoded;charset=UTF-8 cookie=s=1|q=a+b\"")
+            ("fetch('/down')", "\"TypeError: Failed to fetch\"")
+            ("fetch('https://other.test/closed')", "\"TypeError: Failed to fetch\"")
+            ("{ const r = await fetch('https://other.test/open'); return [r.type, await r.text()]; }", "[\"cors\",\"GET origin=https://app.test|\"]")
+            ("{ const c = new AbortController(); const p = fetch('/slow', { signal: c.signal }); setTimeout(() => c.abort(), 5); return p; }", "\"AbortError: signal is aborted without reason\"")
+            ("{ let n = 0, all = ''; for await (const x of (await fetch('/json')).body.pipeThrough(new TextDecoderStream())) { n++; all += x; } return [n, all]; }", "[2,\"{\\\"a\\\":[1,\\\"\u{e9}\\\"]}\"]")
+            ("{ const r = await fetch('/json'), s = r.clone(); return [await r.text() === await s.text(), (await new Response('x').blob()).type]; }", "[true,\"text/plain;charset=utf-8\"]")
+        ])
+    }
+}
+
+test "blobs, files and forms" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ const b = new Blob(['a\u{e9}', new Uint8Array([98])], { type: 'Text/Plain' }); return [b.size, b.type, await b.text(), await b.slice(3).text()]; }", "[4,\"text/plain\",\"a\u{e9}b\",\"b\"]")
+            ("{ const u = URL.createObjectURL(new Blob(['hi'], { type: 'a/b' })); const p = fetch(u); URL.revokeObjectURL(u); const r = await p; return [u.startsWith('blob:https://app.test/'), new URL(u).origin, r.headers.get('content-type'), await r.text(), await fetch(u).catch(e => e.name)]; }",
+                "[true,\"https://app.test\",\"a/b\",\"hi\",\"TypeError\"]")
+            ("{ const f = new FormData(); f.append('a', '1'); f.append('f', new File(['x'], 'x.txt', { type: 'text/plain' })); const r = new Response(f), t = r.headers.get('content-type'); const g = await r.formData(); return [t.startsWith('multipart/form-data; boundary=----WebKitFormBoundary'), g.get('a'), g.get('f').name, await g.get('f').text()]; }", "[true,\"1\",\"x.txt\",\"x\"]")
+            ("new Promise(done => { const r = new FileReader(); r.onload = e => done([e.type, r.readyState, r.result]); r.readAsDataURL(new Blob(['hi'], { type: 'a/b' })); })", "[\"load\",2,\"data:a/b;base64,aGk=\"]")
+        ])
+    }
+}
+
+test "XMLHttpRequest, EventSource and sendBeacon" {
+    provide { Native, WebSym } {
+        asks([
+            ("new Promise(done => { const x = new XMLHttpRequest(), seen = []; x.onreadystatechange = () => seen.push(x.readyState); x.open('GET', '/json'); x.responseType = 'json'; x.onloadend = () => done([seen, x.status, x.statusText, x.response, x.getResponseHeader('Content-Type'), x.getAllResponseHeaders(), x.responseURL]); x.send(); })",
+                "[[1,2,3,3,4],200,\"OK\",{\"a\":[1,\"\u{e9}\"]},\"application/json\",\"content-type: application/json\\r\\n\",\"https://app.test/json\"]")
+            ("new Promise(done => { const x = new XMLHttpRequest(); x.open('POST', '/p'); x.setRequestHeader('x-b', '1'); x.setRequestHeader('X-B', '2'); x.addEventListener('load', () => done(x.responseText)); x.send('body'); })",
+                "\"POST origin=https://app.test x-b=1, 2 content-type=text/plain;charset=UTF-8 cookie=s=1|body\"")
+            ("new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', '/down'); x.onerror = e => done([e.type, x.status, x.readyState]); x.send(); })", "[\"error\",0,4]")
+            ("new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', '/slow'); x.timeout = 20; x.ontimeout = e => done([e.type, x.readyState]); x.send(); })", "[\"timeout\",4]")
+            ("new Promise(done => { const s = new EventSource('/events'), seen = []; s.onopen = e => seen.push(e.type); s.onmessage = e => seen.push([e.data, e.lastEventId, e.origin]); s.addEventListener('ping', e => { seen.push(e.data); s.close(); done([seen, s.readyState]); }); })",
+                "[[\"open\",[\"one\\ntwo\",\"7\",\"https://app.test\"],\"x\"],2]")
+            ("navigator.sendBeacon('/b', 'x')", "true")
+        ])
+    }
+}

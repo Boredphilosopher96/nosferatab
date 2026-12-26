@@ -38,6 +38,8 @@ priv struct Block {
     strut: MarginStrut
     collapsed_after_clear: bool
     natural_height: nt.base.Lu
+    /// How much higher the content is than the natural height of a box that contains its size.
+    beyond: nt.base.Lu
     first_baseline: Option<nt.base.Lu>
     last_baseline: Option<nt.base.Lu>
     /// `y` where `-webkit-line-clamp` cuts the box off.
@@ -49,6 +51,9 @@ priv struct Block {
     marker: Marker
     /// Floats from here on were placed inside this box.
     own_floats: u64
+    /// The legend of a `fieldset`, and how far it moves the content down.
+    legend: BoxId
+    legend_room: nt.base.Lu
 }
 
 /// The origin of `y` in the formatting context.
@@ -80,21 +85,30 @@ priv fn Block.fix_top_here(mut f: Block) -> bool {
 /// Lays out any box. In a space that starts a new formatting context, `flow` is ignored and the
 /// result depends on `space` alone.
 pub fn layout_box(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
-    if !space.new_context { return layout_deeper(mut w, input, box, space, flow) }
-    let result = match w.known(box, space) {
-        .Some(r) => r
-        .None => {
-            let result = reuse(mut w, input, box, space) ?? {
-                let outer = w.floats.enter()
-                let laid = layout_deeper(mut w, input, box, space, Flow.fresh())
-                w.floats.leave(outer)
-                laid.result
-            }
-            w.keep(box, space, result)
-            result
+    if w.measuring.len() != 0 { w.wake_measured(input) }
+    if space.new_context {
+        let at = w.known(box, space, .None)
+        if at != 0 { return isolated(w.cached[at.to_u64()].result, zero()) }
+        w.wake(input, box)
+        let result = reuse(mut w, input, box, space) ?? {
+            let outer = w.floats.enter()
+            let laid = layout_deeper(mut w, input, box, space, Flow.fresh())
+            w.floats.leave(outer)
+            laid.result
         }
+        w.keep(box, space, result, 0)
+        return isolated(result, zero())
     }
-    isolated(result, zero())
+    // Next to floats, and among counted lines, too much depends on where the box is.
+    let is_simple = w.floats.is_untouched() && flow.adjoining == 0 && flow.clearance.is_none() && !flow.pushed_by_floats && !flow.clears_adjoining
+    if is_simple {
+        let at = w.known(box, space, .Some(flow))
+        if at != 0 { return w.laid_at(at, flow.at.y) }
+    }
+    w.wake(input, box)
+    let laid = layout_deeper(mut w, input, box, space, flow)
+    if is_simple && w.floats.is_untouched() { w.keep_flow(box, space, flow, laid) } else { w.memos[box.at()].is_lost = true }
+    laid
 }
 
 /// What a parent learns from a child whose margins and floats stay inside it.
@@ -147,6 +161,9 @@ priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<Res
         if height == item.size.h { return .Some(result) }
         // A list marker without a line beside it makes room for itself in any height.
         if !row.first.is_none() && input.boxes.get(row.first).has(OUTSIDE_MARKER) { continue }
+        // The baselines of a scroll container don't leave it, whatever its height.
+        let edge = height.min(item.size.h)
+        if clips(s) && ((item.first_baseline ?? zero()) >= edge && item.first_baseline.is_some() || (item.last_baseline ?? zero()) >= edge && item.last_baseline.is_some()) { continue }
         if !deals_height && !aligns_content(input, row) && !has_percents && row.widget == .None { return .Some(w.with_height(result, height)) }
     }
     .None
@@ -168,6 +185,10 @@ priv fn layout_deeper(mut w: Work, input: Input, box: BoxId, space: Space, flow:
         .Table | .InlineTable => isolated(layout_table(mut w, input, box, space), zero())
         _ => layout_block(mut w, input, box, space, flow)
     } }
+    // The constructor of PhysicalBoxFragment drops baselines, except those of table cells.
+    if !laid.aborted && input.styles.box_containment(row.style) & nt.style.CONTAINS_LAYOUT != 0 && input.styles.box_of(row.style).display != .TableCell {
+        w.forget_baselines(laid.result)
+    }
     w.come_back()
     laid
 }
@@ -211,9 +232,11 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
         box, mark, style: row.style, space, flow, edges, width, inner_width: at_least_zero(width.sub(across(edges)))
         inner_height, percent_block: if is_anonymous || inner_height.is_none() && passes_percentages(input, row) { space.percent_block } else { inner_height }
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
-        y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
+        y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), beyond: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
         fills, is_quirky: is_quirky_container(input, row), marker: no_marker(), own_floats: w.floats.mark()
+        legend: legend_of(input, row), legend_room: zero()
     }
+    if !f.legend.is_none() { add_legend(mut w, input, mut f) }
     if !row.first.is_none() { f.marker = marker_of(mut w, input, row.first, f.inner_width, f.percent_block) }
     let start = f
     let is_done = layout_children(mut w, input, mut f, row)
@@ -280,7 +303,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         let c = input.boxes.get(id)
         at = c.next
         let lines = w.floats.lines_left()
-        let is_fine = if c.has(OUTSIDE_MARKER) && !takes_line(input, c) { true } else if c.pseudo == .Placeholder {
+        let is_fine = if id == f.legend || c.has(OUTSIDE_MARKER) && !takes_line(input, c) { true } else if c.pseudo == .Placeholder {
             add_placeholder(mut w, input, mut f, id)
             true
         } else if c.has(OUT_OF_FLOW) {
@@ -295,7 +318,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
             add_child(mut w, input, mut f, id)
         }
         if !is_fine { return false }
-        if c.in_flow() { f.clamp_child(mut w, lines) }
+        if c.in_flow() && id != f.legend { f.clamp_child(mut w, lines) }
     }
     true
 }
@@ -331,14 +354,22 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     } else {
         content = content.max(f.y)
     }
-    if row.widget != .None && control_height(mut w, input, row) is .Some(own) { content = own.add(down(f.edges)) }
-    if input.styles.ignores_content_height(f.style) { content = down(f.edges) }
     let unaligned = content
+    if row.widget != .None && control_height(mut w, input, row) is .Some(own) {
+        content = own.add(down(f.edges))
+        unaligned = content
+    } else if input.styles.ignores_content_height(f.style) {
+        content = down(f.edges).sub(f.legend_room)
+    }
+    // CalculateIntrinsicBlockSizeIgnoringChildren.
+    if input.styles.assumed_height(f.style) is .Some(v) { content = v.add(down(f.edges)).sub(f.legend_room) }
+    let hidden = unaligned.sub(content)
     if f.fills && is_auto(input.styles.box_of(f.style).height) && f.space.available_block is .Some(room) {
         content = content.max(at_least_zero(room.sub(margins_around(input, f, last))))
     }
     f.natural_height = content
-    let height = height_of(input, f.style, f.space, f.edges, .Some(content), .Some(f.width)) ?? content
+    let own_edges = nt.style.Sides { top: f.edges.top.sub(f.legend_room), ..f.edges }
+    let height = height_of(input, f.style, f.space, own_edges, .Some(content), .Some(f.width)) ?? content
     if f.top.is_none() && height.raw != 0 {
         if !f.fix_top_here() { return .None }
     }
@@ -352,6 +383,7 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
         f.natural_height = content.max(least)
         height = height.max(least)
     }
+    if hidden.raw != 0 && input.styles.ignores_content_height(f.style) { f.beyond = hidden }
     f.strut = last
     if aligns_content(input, input.boxes.get(f.box)) { align_content(mut w, input, mut f, height.sub(unaligned)) }
     .Some(height)
@@ -482,7 +514,7 @@ priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: R
     }
     w.put(result, nt.base.Point { x: at.x.add(moved.x), y: at.y.add(moved.y) })
     if (end_margin != bottom_margin || moved.x.raw != 0 || moved.y.raw != 0) && clips(input.styles.box_of(f.style)) {
-        w.tails.push(Tail { child: result, margin: end_margin, moved })
+        w.put_tail(result, Tail { margin: end_margin, moved })
     }
     let item = w.item(result)
     // PropagateBaselineFromBlockChild in Blink.
