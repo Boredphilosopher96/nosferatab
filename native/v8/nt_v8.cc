@@ -2159,6 +2159,8 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
       Local<v8::Data> old = o->GetInternalField(kHeld);
       Identity *who = identity(iso, o);
       uint32_t first = who ? std::exchange(who->only, 0) : 0;
+      // The slot went with the world of its value, if that closed first, and may have another value now.
+      if (first && (!rt->slots[first - 1].live || rt->slots[first - 1].owner != o)) first = 0;
       if (!first && old->IsValue() && old.As<Value>()->IsMap()) {
         held = old.As<v8::Map>();
       } else if (!first && who && who->is_node) {
