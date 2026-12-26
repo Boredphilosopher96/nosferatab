@@ -1243,7 +1243,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       SkRect seen = whole_px(canvas.getTotalMatrix(), rect_at(p, 0));
       canvas.clipRRect(rrect_at(p, 4), true);
       float left = reaching.left();
-      if (SkRect near; near_enough(canvas, seen, filter_reach(p, 17, n), &near)) seen = near;
+      if (SkRect near; !has_graph(p, 17, n) && near_enough(canvas, seen, filter_reach(p, 17, n), &near)) seen = near;
       sk_sp<SkImageFilter> source = SkImageFilters::Crop(seen, SkTileMode::kMirror, nullptr);
       sk_sp<SkImageFilter> f = SkImageFilters::Compose(filters_at(p, 17, n, scale_near(canvas.getTotalMatrix(), rect_at(p, 0)), left), std::move(source));
       SkPaint paint;
@@ -1436,7 +1436,7 @@ struct Drawing {
       uint32_t op = word(list, at) & 0xff;
       const uint8_t *p = list + (at + 1) * 4;
       size_t n = word(list, at) >> 8;
-      filters |= op == kFilterLayer || op == kBackdrop;
+      filters |= op == kFilterLayer || looks_below(op);
       if (plane) {
         if (opens(op)) plane++;
         if (op == kRestore) plane--;
@@ -1902,7 +1902,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
     const uint8_t *p = list + (at + 1) * 4;
     if (cull.skips(op, p, head >> 8)) continue;
     uint32_t before = std::exchange(last, op);
-    if (budget_now && (++count % 8 == 0 || op == kRestore || op == kBackdrop || op == kImage || op == kImageTiles || op == kBoxShadow || op == kPlane) && budget_now->is_over()) return leave(false);
+    if (budget_now && (++count % 8 == 0 || op == kRestore || looks_below(op) || op == kImage || op == kImageTiles || op == kBoxShadow || op == kPlane) && budget_now->is_over()) return leave(false);
     drawing_picture = reaching.levels.empty() ? shown : SkRect::MakeEmpty();
     if (composes && at < from) {
       uint32_t only = opens(op) ? uint32_t(kSave) : op;
@@ -2123,9 +2123,9 @@ struct Work {
       if (op == kRestore) { s = outer.back(); outer.pop_back(); }
       else if (op == kTransform) s.m.preConcat(matrix_at(p, 0));
       else if (op == kTransform3d || op == kPlane) s.m.preConcat(matrix3_at(p));
-      else if (op == kFilterLayer || op == kBackdrop) {
-        size_t first = op == kBackdrop ? 17 : 6;
-        SkRect box = rect_at(p, op == kBackdrop ? 0 : 2);
+      else if (op == kFilterLayer || looks_below(op)) {
+        size_t first = op == kFilterLayer ? 6 : 17;
+        SkRect box = rect_at(p, op == kFilterLayer ? 2 : 0);
         float scale = scale_near(s.m, box), left = s.left, cost = 1, reach = s.reach;
         for (size_t i = first; i < n;) {
           uint32_t f = word(p, i++);
@@ -2148,7 +2148,7 @@ struct Work {
         }
         if (!(reach >= 0)) reach = most;
         layers.push_back({s.m.mapRect(box).makeOutset(reach - s.reach, reach - s.reach), reach, cost});
-        looks |= op == kBackdrop;
+        looks |= looks_below(op);
         if (op == kFilterLayer) s.left = left, s.reach = reach;
       }
     }
