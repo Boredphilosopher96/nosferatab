@@ -3571,11 +3571,21 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     v8::HandleScope hs(rt->iso);
     Local<v8::Context> cx = w->context.Get(rt->iso);
     Local<v8::Object> g = cx->Global();
-    // Every page that runs a script has a document, so its prototypes come along. Those of elements would
-    // make each copy larger, also for pages that have no use for them.
+    // What nearly every page with a script comes to use: its document, elements and their styles, and the event of
+    // a click, each with its parents. Any more would make every page's copy larger. V8 keeps the methods of a new
+    // class in a hash table, until the first use of one sorts them into the layout of a class. That use is here.
+    static constexpr std::string_view usual[] = {"HTMLDocument", "HTMLDivElement", "PointerEvent", "CSSStyleDeclaration"};
+    v8::Context::Scope in_context(cx);
     for (size_t i = 0; i < rt->interfaces.size(); i++) {
+      if (std::ranges::find(usual, std::string_view(rt->interfaces[i].name)) == std::end(usual)) continue;
       Local<v8::Function> made;
-      if (rt->interfaces[i].name == "HTMLDocument" && !template_of(rt, i)->GetFunction(cx).ToLocal(&made)) nt_die("no prototypes for the document");
+      Local<Value> prototype, none;
+      if (!template_of(rt, i)->GetFunction(cx).ToLocal(&made) || !made->Get(cx, literal(rt->iso, "prototype")).ToLocal(&prototype)) nt_die("no prototypes for the snapshot");
+      Local<v8::String> source = literal(rt->iso, "(p => { Object.create(p).none = 1 })");
+      if (!v8::Script::Compile(cx, source).ToLocalChecked()->Run(cx).ToLocal(&none) || !none.As<v8::Function>()->Call(cx, cx->Global(), 1, &prototype).ToLocal(&none)) nt_die("a prototype can't be used");
+      // V8 copies the first object of a template for all others. An event has an accessor of its own, `isTrusted`.
+      Local<v8::Object> first;
+      if (rt->interfaces[i].name != "HTMLDocument" && !template_of(rt, i)->InstanceTemplate()->NewInstance(cx).ToLocal(&first)) nt_die("no first object for the snapshot");
     }
     if (is_wrapper(g)) identify(rt, g, nullptr);
     Local<Value> inner = g->GetPrototype();
