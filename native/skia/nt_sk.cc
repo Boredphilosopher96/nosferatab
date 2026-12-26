@@ -314,6 +314,13 @@ uint32_t made_of(uint32_t font, uint32_t made) {
   if (auto f = web_fonts().all.find(font); f != web_fonts().all.end() && made) f->second.numbers.insert(made);
   return made;
 }
+// The web font that `font` was made of, or itself.
+uint32_t origin_of(uint32_t font) {
+  std::lock_guard l(web_fonts().lock);
+  for (auto &[id, f] : web_fonts().all)
+    if (f.numbers.count(font)) return id;
+  return font;
+}
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
@@ -1368,10 +1375,13 @@ uint32_t nt_sk_font_add(const uint8_t *file, size_t n, const uint8_t *plain, siz
   return id;
 }
 static void free_font(WebFonts &w, std::unordered_map<uint32_t, WebFont>::iterator f) {
-  uint32_t font = f->first;
   {
     std::lock_guard m(moves().lock);
-    std::erase_if(moves().known, [&](const auto &k) { return !memcmp(k.first.data(), &font, sizeof font); });
+    std::erase_if(moves().known, [&](const auto &k) {
+      uint32_t from;
+      memcpy(&from, k.first.data(), sizeof from);
+      return f->second.numbers.count(from) != 0;
+    });
   }
   {
     std::lock_guard m(numbers().lock);
@@ -1429,7 +1439,8 @@ uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope
   auto f = fonts().get(font);
   if (!f) return 0;
   using Axis = SkFontParameters::Variation::Axis;
-  bool bold = flags & NT_SK_EMBOLDEN, slanted = flags & NT_SK_SKEW;
+  // A font that is bold already gets no bolder.
+  bool bold = flags & NT_SK_EMBOLDEN && !f->face->isBold(), slanted = flags & NT_SK_SKEW && !f->face->isItalic();
   int count = f->face->getVariationDesignParameters({});
   std::vector<Axis> axes(size_t(std::max(count, 0)));
   if (!axes.empty()) axes.resize(size_t(std::clamp(f->face->getVariationDesignParameters(axes), 0, count)));
@@ -1505,6 +1516,32 @@ uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_
 float nt_sk_font_reach(uint32_t font) {
   auto f = fonts().get(font);
   return f ? f->reach : 3;
+}
+// FontCustomPlatformData::GetFontPlatformData.
+uint32_t nt_sk_font_palette(uint32_t font, uint32_t palette, const uint32_t *slots, const uint32_t *colors, size_t n) {
+  auto f = fonts().get(font);
+  if (!f || !f->face->getTableSize(SkSetFourByteTag('C', 'P', 'A', 'L'))) return font;
+  std::vector<SkFontArguments::Palette::Override> others(n);
+  for (size_t i = 0; i < n; i++) others[i] = {uint16_t(slots[i]), colors[i]};
+  // The mark keeps these apart from positions on axes, whose keys have a multiple of eight bytes after the font.
+  std::string key(reinterpret_cast<const char *>(&font), sizeof font);
+  key += "colr";
+  key.append(reinterpret_cast<const char *>(&palette), sizeof palette);
+  key.append(reinterpret_cast<const char *>(slots), n * sizeof *slots);
+  key.append(reinterpret_cast<const char *>(colors), n * sizeof *colors);
+  sk_sp<SkTypeface> face;
+  {
+    std::lock_guard l(moves().lock);
+    sk_sp<SkTypeface> &known = moves().known[key];
+    if (!known) known = f->face->makeClone(SkFontArguments().setPalette({int(palette), others.data(), int(n)}));
+    face = known ? known : f->face;
+  }
+  return made_of(origin_of(font), number_of(std::move(face), f->bold, f->slanted));
+}
+int32_t nt_sk_font_has_color(uint32_t font) {
+  // ColorTableLookup::TypefaceHasAnySupportedColorTable.
+  auto has = [&](const char *tag) { return nt_sk_font_table(font, SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), nullptr, 0) != 0; };
+  return has("sbix") || (has("COLR") && has("CPAL")) || (has("CBDT") && has("CBLC"));
 }
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);

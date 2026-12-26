@@ -37,7 +37,7 @@ NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t 
 /* Copies the bytes of an OpenType font: `file` as it was served, by which every page finds it again with
  * nt_sk_font_known, and `plain` the same as OpenType. Both count as a use, and a drop ends one. Fonts
  * without a use stay for the next page while they are few. Then the number stands for no font, nor do
- * those that nt_sk_font_vary made of it. */
+ * those that nt_sk_font_vary and nt_sk_font_palette made of it. */
 NT_API uint32_t nt_sk_font_known(const uint8_t *file, size_t len);
 NT_API uint32_t nt_sk_font_add(const uint8_t *file, size_t len, const uint8_t *plain, size_t plain_len);
 NT_API void nt_sk_font_drop(uint32_t font);
@@ -52,8 +52,13 @@ typedef struct { uint32_t tag; float value; } nt_sk_setting;
 NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
 /* An installed font for text of a size, with the page's settings. NT_SK_OPTICAL is `font-optical-sizing: auto`. */
 NT_API uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_setting *settings, size_t n);
+/* A font with one of its color palettes, and other colors in some of its places: `slots` with 0xAARRGGBB in
+ * `colors`. A font without colors stays as it is. */
+NT_API uint32_t nt_sk_font_palette(uint32_t font, uint32_t palette, const uint32_t *slots, const uint32_t *colors, size_t n);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
 NT_API float nt_sk_font_reach(uint32_t font); /* of any glyph from its origin, in font sizes, at least 3 */
+/* Whether the font draws letters in colors of its own, by its tables. */
+NT_API int32_t nt_sk_font_has_color(uint32_t font);
 NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
 NT_API void nt_sk_font_advances(uint32_t font, float size, const uint16_t *glyphs, size_t n, float *out);
