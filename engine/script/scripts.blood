@@ -148,6 +148,7 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
         if p.doc.attr(n, nt.base.names.NOMODULE).is_some() { return .Nothing }
         if !is_for_everyone(attribute(p, n, nt.base.names.FOR), attribute(p, n, nt.base.names.EVENT)) { return .Nothing }
     }
+    if src.is_none() && p.has_rules() && p.bars(.Script, n, text, by_parser) { return .Nothing }
     if kind == .ImportMap {
         if src.is_none() { return .ImportMap { text } }
         p.ledger.note(.Script, .Behavior, "js.import-map.external", n)
@@ -159,7 +160,7 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
     let is_async = p.doc.attr(n, nt.base.names.ASYNC).is_some() || (!by_parser && !l.ordered.contains(node))
     let order = script_order(true, by_parser, is_async, kind == .Module || p.doc.attr(n, nt.base.names.DEFER).is_some())
     let with_cookies = (attribute(p, n, nt.base.names.CROSSORIGIN) ?? "").eq_ignore_ascii_case("use-credentials")
-    let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n) }
+    let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n), nonce: attribute(p, n, nt.base.names.NONCE) ?? "", by_parser }
     let .Some(source) = src else {
         if kind == .Module { return .Module { node, start: ModuleStart { source: .Some(text), url: page_url, line: 1, fetch, integrity: .None }, order } }
         return .Inline { script: ReadyScript { node, source: .Some(text), url: page_url, line: 1, external: false, module: .None } }
@@ -170,6 +171,7 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
     let href = url.href()
     let integrity = attribute(p, n, nt.base.names.INTEGRITY)
     if kind == .Module { return .Module { node, start: ModuleStart { source: .None, url: if url.credentials == p.url.credentials { url.shown() } else { href }, line: 1, fetch, integrity }, order } }
+    p.rules.by_parser = by_parser
     let id = p.request(href, .Script, node)
     .External {
         waiting: Waiting { id, order, loaded: false, script: ReadyScript { node, source: .None, url: url.shown(), line: 1, external: true, module: .None } }
@@ -205,9 +207,10 @@ pub fn Loader.is_async_by_birth(l: Loader, node: nt.base.NodeRef) -> bool {
 }
 pub fn Loader.set_async(mut l: Loader, node: nt.base.NodeRef) { l.ordered.insert(node, true) }
 
-priv fn prepare_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Prepared {
+priv fn prepare_script(h: Host, node: nt.base.NodeRef, by_parser: bool) -> Prepared needs { Js } {
     if is_silent(h, main_world(h)) { return .Nothing }
     let got = h.page.with({ mut p => h.realm({ mut r => prepare(mut p, mut r.loader, node, by_parser) }) })
+    tell_barred(h)
     match move got {
         .Some(.Some(x)) => x
         _ => .Nothing
@@ -228,6 +231,8 @@ priv fn open_main(h: Host) -> World needs { Js } {
 /// Runs a script whose source is here, then fires its `load` or `error`.
 priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
     if is_silent(h, main_world(h)) { return }
+    settle_rules(h)
+    tell_barred(h)
     let target = Target.Node { node: s.node }
     if s.module is .Some(root) {
         let name = if run_module(h, root) { nt.base.names.LOAD } else { nt.base.names.ERROR }
@@ -495,7 +500,10 @@ priv fn execute_parsed(h: Host, move s: ReadyScript) -> bool needs { Js } {
 /// `document.write` doesn't wait for style sheets.
 priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, is_written: bool) -> bool needs { Js } {
     checkpoint(h)
-    match prepare_script(h, node, true) {
+    let _ = h.page.with({ mut p => p.rules.line = line })
+    let made = prepare_script(h, node, true)
+    let _ = h.page.with({ mut p => p.rules.line = 0 })
+    match move made {
         .Nothing => {}
         .Bad => queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR })
         .Inline { script } => {
@@ -542,6 +550,12 @@ priv fn advance_deferred(h: Host) -> bool needs { Js, nt.text.Shaper } {
             reach(h, .ContentStart)
             let _ = fire(h, .Node { node }, EVENT, nt.base.names.DOMCONTENT_LOADED, Init { bubbles: true })
             reach(h, .ContentEnd)
+            // Document::FinishedParsing brings the styles up to date here, so what `load` changes can move.
+            // Only the text of the sheets tells whether something can.
+            let _ = h.page.with() { mut p =>
+                p.read_sheets()
+                p.owe_frame()
+            }
         }
         // Document::FinishedParsing: what `load` changes can start transitions.
         let _ = h.page.with({ mut p => if p.styles.can_move() { p.settle_styles() } })
@@ -689,6 +703,7 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
             p.begin(u, bytes, charset)
             p.reached(.Began)
         }
+        p.owes_frame = false
         let tab = p.tab
         let origin = storage_key(p)
         let _ = p.store.with({ mut s => s.enter(tab, origin) })
