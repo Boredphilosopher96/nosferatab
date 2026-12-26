@@ -2,7 +2,21 @@
 
 ## Install
 
-<!-- INSTALL -->
+You need a Mac with an M chip and macOS 15 or later.
+
+```sh
+git clone https://github.com/Boredphilosopher96/nosferatab
+nosferatab/tools/install.sh --from-ci
+```
+
+This takes the newest program that GitHub built, about 25 MB, with [gh](https://cli.github.com) signed in. Without
+`--from-ci` it builds the program on your Mac instead, in a few minutes, and needs `xcode-select --install`
+and [Rust](https://rustup.rs). Both put one file, `nosferatab`, into `~/.local/bin`, and nothing else anywhere.
+To remove it, delete that file.
+
+At the end it runs `nosferatab doctor`, which says what is wrong and how to fix it. Give it your app's address
+to check that too: `nosferatab doctor localhost:5173`. If macOS stops the program, see
+[Signing](#signing-on-macos).
 
 <!-- check -->
 ```sh
@@ -102,3 +116,17 @@ It lists the elements that differ and why, and saves both pictures in `compared`
 
 **Is the page empty?** Look at `logs` and `requests`. If your dev server reports a mistake in the code, its red
 window doesn't show here yet, but the failed request does.
+
+## Signing on macOS
+
+macOS stops a downloaded program that Apple hasn't checked, when it carries the mark that browsers put on
+downloads. Nosferatab isn't signed by a known developer yet. What works, and what it costs:
+
+| Way | Cost | What you trust |
+|---|---|---|
+| Build it yourself: `tools/install.sh` | A few minutes, Xcode's tools and Rust | The source |
+| `tools/install.sh --from-ci` | A minute, and `gh` | GitHub's build of `main`, checked by checksum. `gh` doesn't mark files, so macOS doesn't ask Apple |
+| Signed and checked by Apple | An Apple Developer account, 99 US dollars a year. Not done yet | Apple's check, also for a download with a browser |
+
+If you did download it with a browser, macOS lets you allow this one program in System Settings, under Privacy &
+Security. Don't switch its checks off.
