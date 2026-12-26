@@ -2,7 +2,8 @@
 # Builds the native libraries that the Blood packages in native/ link:
 #
 #   native/v8/lib/libnt_v8.a       V8 with ICU and Temporal, behind nt_v8_*
-#   native/skia/lib/libnt_sk.a     Skia's CPU rasterizer and codecs, behind nt_sk_*
+#   native/skia/lib/libnt_sk.a     Skia's CPU rasterizer and codecs, behind nt_sk_*, compiled from the
+#                                  commit and with the settings of Chromium: native/deps/skia
 #   native/text/lib/libnt_text.a   HarfBuzz and ICU, behind nt_hb_* and nt_icu_*
 #
 # Each one is a single object file whose only visible symbols are the functions in its header. V8
@@ -31,6 +32,8 @@ if [ $os = macos ]; then
 else
   flags+=(-fPIC)
 fi
+# Chromium's builds never fuse a multiplication with an addition, which rounds differently.
+flags+=(-ffp-contract=off)
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 locked() { # name field
@@ -117,7 +120,7 @@ seal() {
   name=$(comm -23 "$tmp/names" "$tmp/defined")
   if [ -n "$name" ]; then echo "native/deps: not defined in $out: $name" >&2; rm -f "$out"; exit 1; fi
   # V8 functions with a std type in their signature compile here but are not in the archive.
-  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal)_' || true)
+  name=$(nm "$out" 2>/dev/null | awk 'NF > 1 && $(NF-1) == "U" { print $NF }' | grep -E '^_*Z.*(2v8|12v8_inspector|Sk[A-Z])|^_?(hb|v8|temporal|wuffs|png|jpeg|FT)_|^_?WebP' || true)
   if [ -n "$name" ]; then echo "native/deps: undefined in $out: $name" >&2; rm -f "$out"; exit 1; fi
 }
 
@@ -139,11 +142,57 @@ build_v8() {
   fi
 }
 skia_libs() { echo "$1"/*-gpu/lib/Release/*; }
+# Compiles Skia as Chromium does and prints the path of the archive. It takes a minute or more, so the
+# result is kept in the cache under a name that has everything it is made from.
+skia_archive() {
+  local src=$1 want out dir png jpeg webp wuffs inc jobs
+  want=$( (cat "$here"/skia/*.* "$here"/skia/third_party/*; grep -E '^(skia|png|jpeg|webp|wuffs|freetype)' "$here/lock.txt"
+    declare -f skia_archive skia_file; "$cxx" --version) | sha256 | cut -c1-16)
+  out=$cache/libskia-$want.a
+  if [ -f "$out" ]; then echo "$out"; return; fi
+  png=$(headers png-headers '/png*.h' /scripts/pnglibconf.h.prebuilt /LICENSE)
+  jpeg=$(headers jpeg-headers '/src/*.h' /LICENSE.md)
+  webp=$(headers webp-headers /src/webp/ /COPYING)
+  wuffs=$(headers wuffs /release/c/wuffs-v0.3.c /LICENSE)
+  inc="-I$here/skia/third_party -I$png -I$jpeg/src -I$webp/src -I$wuffs/release/c"
+  if [ $os = linux ]; then inc="$inc -I$(headers freetype-headers /include/ /LICENSE.TXT /docs/FTL.TXT)/include"; fi
+  echo "compile Skia" >&2
+  dir=$(mktemp -d)
+  jobs=$(getconf _NPROCESSORS_ONLN)
+  export cxx here dir inc os
+  export -f skia_file
+  # The archive's own copy of Skia is another version, so only the libraries below Skia are taken from it.
+  if ! (cd "$src" && grep -E "^(any|$os)\|" "$here/skia/sources.txt" | cut -d'|' -f2 | xargs -P "$jobs" -n 1 bash -c 'skia_file "$1"' _) \
+    || ! (mkdir "$dir/below" && cd "$dir/below" && ar t "$2" | grep -E '^(libpng|libjpeg(12|16)?|libwebp(_sse41)?|libfreetype2|libwuffs|libzlib|zlib_[a-z0-9_]+)\.' | xargs ar x "$2"); then
+    rm -rf "$dir"
+    exit 1
+  fi
+  # Older ones stay for a while, so changing between branches doesn't compile again.
+  # shellcheck disable=SC2012 # The names have no spaces.
+  (cd "$cache" && ls -t libskia-*.a 2> /dev/null | tail -n +4 | xargs rm -f)
+  (cd "$dir" && ar rc "$out.part" ./*.o below/*.o)
+  ranlib "$out.part" 2> /dev/null
+  mv "$out.part" "$out"
+  rm -rf "$dir"
+  echo "$out"
+}
+skia_file() {
+  local more=()
+  case $1 in
+    *TransformHsw.cc | src/opts/*_ml3.cpp) if [ "$os" = linux ]; then more=(-march=x86-64-v3); fi ;;
+    *TransformSkx.cc | src/opts/*_ml4.cpp) if [ "$os" = linux ]; then more=(-march=x86-64-v4 -mprefer-vector-width=512); fi ;;
+  esac
+  if [ "$os" = macos ]; then more+=(-arch arm64); else more+=(-fPIC); fi
+  # shellcheck disable=SC2086 # `inc` is a list of flags without spaces inside.
+  "$cxx" -std=c++20 -O3 -DNDEBUG -w -fno-exceptions -fno-rtti -ffp-contract=off -fno-math-errno -fvisibility=hidden \
+    -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$1" -o "$dir/$(basename "${1%.*}").o"
+}
 build_skia() {
-  local tmp=$1 sk
-  sk=$(unpacked_skia)
-  for src in "$native"/skia/*.cc; do compile "$tmp" "$src" -isystem "$sk/include"; done
-  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$(skia_libs "$sk")/libskia.a"
+  local tmp=$1 src lib
+  src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
+  lib=$(skia_archive "$src" "$(skia_libs "$(unpacked_skia)")/libskia.a")
+  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src"; done
+  seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib"
 }
 build_text() {
   local tmp=$1 sk hb icu
@@ -160,7 +209,7 @@ build_text() {
 for lib in "$@"; do
   case $lib in v8|skia|text) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
-  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
+  want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
