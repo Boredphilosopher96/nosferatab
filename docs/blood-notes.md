@@ -92,6 +92,7 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   build a small executable with `--release`. `dbg` prints nothing there, so use `std.sys.Stdio.write_out`.
 - **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
   another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.
+- **`std.Map.get` fails with `std.NotFound`** instead of giving an `Option`: `m.get(k) catch { std.NotFound { .. } => return .None }`.
 - A `for` loop only lends its items, also those of a list that nobody else has. `Vec.drain_with { move x => … }`
   gives them away, from first to last.
 - **`is .Some(x)` binds a copy** when the value can be copied, so changing `x` changes nothing outside.

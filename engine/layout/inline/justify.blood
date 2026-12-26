@@ -11,12 +11,20 @@ pub struct Gaps {
     end: u32
     /// Room was just added, so what comes next adds none before itself.
     after: bool
+    /// Of the text or box that comes next.
+    way: TextJustify
+    last: Joining
 }
-pub const NO_GAPS: Gaps = Gaps { count: 0, each: 0, spare: 0, end: 0, after: true }
+pub const NO_GAPS: Gaps = Gaps { count: 0, each: 0, spare: 0, end: 0, after: true, way: .Auto, last: .None }
+
+/// What the last character was, since `text-justify: inter-character` keeps joined letters together.
+@derive(Copy, Eq)
+priv enum Joining { None, Atomic, Cursive }
 
 /// Room goes after spaces, and on both sides of the characters of Chinese and Japanese. Answers
-/// whether there is some before and after the character at byte `at`.
+/// whether there is some before and after the character at byte `at`. Ports CheckOpportunity.
 priv fn Gaps.at(mut g: Gaps, text: view str, at: u64) -> (bool, bool) {
+    if g.way != .Auto { return g.at_other(text, at) }
     let first = text.byte(at)
     if first < 0xC2 {
         g.after = first == ' ' || first == '\t' || first == '\n'
@@ -37,6 +45,36 @@ priv fn Gaps.at(mut g: Gaps, text: view str, at: u64) -> (bool, bool) {
     (before, true)
 }
 
+/// The same for other values of `text-justify`.
+priv fn Gaps.at_other(mut g: Gaps, text: view str, at: u64) -> (bool, bool) {
+    let c = std.text.decode_char(text, at).c
+    let p = nt.text.unicode.props(c)
+    if p.is_default_ignorable() { return (false, false) }
+    let last = g.last
+    g.last = if c == 0xFFFC { .Atomic } else if is_cursive(p) { .Cursive } else { .None }
+    let after = g.after
+    match g.way {
+        .InterCharacter => {
+            // Whatever follows may join with it, so there is never room after.
+            g.after = g.last == .None
+            (!after && (g.last == .None || g.last != last), g.after)
+        }
+        .InterWord => {
+            g.after = c == ' ' || c == '\t' || c == '\n' || c == 0xA0
+            (false, g.after)
+        }
+        _ => {
+            g.after = false
+            (false, false)
+        }
+    }
+}
+
+/// IsCursiveScript in character.cc: letters join, so nothing goes between them.
+priv fn is_cursive(p: nt.text.unicode.Props) -> bool {
+    nt.text.unicode.is_cursive(nt.text.unicode.script_at(p.script_list(), 0))
+}
+
 /// The room to add before and after the character at byte `at`.
 pub fn Gaps.take(mut g: Gaps, text: view str, at: u32) -> (i64, i64) {
     if g.count == 0 || at >= g.end { return (0, 0) }
@@ -52,63 +90,115 @@ priv fn Gaps.next(mut g: Gaps) -> i64 {
     add
 }
 
-/// The byte of the `k`th step through `start..end`, or `.None` inside a character. Marks belong to the
-/// character before them.
-@inline priv fn step(text: view str, start: u32, end: u32, k: u32, backward: bool) -> Option<u32> {
-    let at = if backward { end - 1 - (k - start) } else { k }
-    let byte = text.byte(at.to_u64())
-    if byte & 0xC0 == 0x80 { return .None }
-    if byte >= 0xCC && at > start && nt.text.unicode.props(std.text.decode_char(text, at.to_u64()).c).is_mark() { return .None }
-    .Some(at)
-}
-
 /// Counts what `text` from `start` to `end` has. Going backward finds other gaps than going forward.
 priv fn Gaps.count_in(mut g: Gaps, text: view str, start: u32, end: u32, backward: bool) {
     for k in start..end {
-        let .Some(at) = step(text, start, end, k, backward) else { continue }
+        let at = if backward { end - 1 - (k - start) } else { k }
+        if !text.is_char_boundary(at.to_u64()) || !nt.text.unicode.is_cluster_start(text, start.to_u64(), at.to_u64()) { continue }
         let (before, after) = g.at(text, at.to_u64())
         if before { g.count += 1 }
         if after { g.count += 1 }
     }
 }
 
-/// Spreads `space` over the gaps of the line up to byte `limit`. Answers whether there are any. Ports
-/// ApplyJustificationInternal.
-pub fn LineMaker.justify(mut m: LineMaker, s: Prepared, space: nt.base.Lu, limit: u32) -> bool {
+/// Spreads `space` over the gaps of the line up to byte `limit`. Answers whether there
+/// are any. Ports ApplyJustificationInternal.
+pub fn LineMaker.justify(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, space: nt.base.Lu, limit: u32) -> bool {
     if space.raw <= 0 { return false }
     let text: view str = s.p.text
     let end: u32 = 0
     for i in 0..m.bits.len() {
         let bit = m.bits[i]
-        if bit.kind != .Text && bit.kind != .Result { continue }
+        if !takes_room(s, bit) { continue }
         if bit.kind == .Result { end = s.p.items[bit.item.to_u64()].end } else if bit.end > bit.start { end = bit.end }
     }
     end = std.num.min(end, limit)
     let g = NO_GAPS
-    for k in 0..m.bits.len() {
-        let bit = m.bits[if s.rtl { m.bits.len() - 1 - k } else { k }]
-        if bit.kind == .Result { if bit.start < end { g.after = false } }
-        else if bit.kind == .Text { g.count_in(text, bit.start, std.num.min(bit.end, end), s.rtl) }
+    let rtl = b.line_rtl
+    let hyphen: str = ""
+    let hyphen_way: TextJustify = .Auto
+    if b.hyphen_look(s, looks) is .Some(look) {
+        hyphen = looks.hyphen_of(look)
+        hyphen_way = look.justify
     }
+    g.way = hyphen_way
+    let hyphen_end = hyphen.len().to_u32()
+    if rtl { g.count_in(hyphen, 0, hyphen_end, true) }
+    for k in 0..m.bits.len() {
+        let bit = m.bits[if rtl { m.bits.len() - 1 - k } else { k }]
+        if !takes_room(s, bit) { continue }
+        let item = s.p.items[bit.item.to_u64()]
+        g.way = looks.at(item.look).justify
+        if bit.kind == .Result { if item.start < end { g.count_in(text, item.start, item.end, rtl) } }
+        else { g.count_in(text, bit.start, std.num.min(bit.end, end), rtl) }
+    }
+    g.way = hyphen_way
+    if !rtl { g.count_in(hyphen, 0, hyphen_end, false) }
     // None after the last one.
     if g.after && g.count > 0 { g.count -= 1 }
     if g.count == 0 { return false }
     let spare = space.raw.to_i64() << 10
-    g = Gaps { count: g.count, each: spare / g.count.to_i64(), spare, end, after: true }
+    g = Gaps { count: g.count, each: spare / g.count.to_i64(), spare, end, ..NO_GAPS }
     // Room is given out in the order of the text, whatever the order on the line.
     for i in 0..m.bits.len() {
-        m.spread.push(g)
         let bit = m.bits[i]
-        if bit.kind == .Result { g.after = false }
-        if bit.kind == .Text { g.pass(text, bit.start, std.num.min(bit.end, end), bit.level & 1 == 1) }
+        if !takes_room(s, bit) {
+            m.spread.push(g)
+            continue
+        }
+        let item = s.p.items[bit.item.to_u64()]
+        g.way = looks.at(item.look).justify
+        m.spread.push(g)
+        if bit.kind == .Text { g.pass(b, s, bit) }
+        else if bit.kind == .Blank {
+            let all: i64 = 0
+            for at in bit.start..bit.end { all += g.take(text, at).1 }
+            m.bits[i].width = ceil_lu((bit.width.raw.to_i64() << 10) + all)
+        } else if item.start < end {
+            let (before, _) = g.take(text, item.start)
+            let room = nt.base.Lu { raw: (before >> 10).to_i32() }
+            m.bits[i].left = bit.left.add(room)
+            m.bits[i].width = bit.width.add(room)
+        }
     }
     true
 }
 
-/// Goes past the text from `start` to `end`, from its left to its right.
-priv fn Gaps.pass(mut g: Gaps, text: view str, start: u32, end: u32, rtl: bool) {
-    for k in start..end {
-        if step(text, start, end, k, rtl) is .Some(at) { let _ = g.take(text, at) }
+/// Text, tabs and boxes can take room.
+@inline priv fn takes_room(s: Prepared, bit: Bit) -> bool {
+    bit.kind == .Text || bit.kind == .Result || bit.kind == .Blank && s.p.items[bit.item.to_u64()].kind == .Tab
+}
+
+/// Goes past the glyphs of `bit` from left to right, as [[LineMaker.write_text]] does later. A ligature
+/// takes room once, however many letters were counted.
+priv fn Gaps.pass(mut g: Gaps, b: LineBreaker, s: Prepared, bit: Bit) {
+    let rtl = bit.level & 1 == 1
+    let (from, to) = whole_part(bit)
+    for i in 0..3 {
+        let part = if rtl { 2 - i } else { i }
+        if part == 1 {
+            g.pass_runs(s, s.runs, s.clusters, from, to, rtl)
+            continue
+        }
+        let row = if part == 0 { bit.ends.head } else { bit.ends.tail }
+        if row == 0 { continue }
+        let a = b.again[(row - 1).to_u64()]
+        g.pass_runs(s, b.runs[a.first.to_u64()..a.end.to_u64()], b.clusters, if part == 0 { bit.start } else { to }, if part == 0 { from } else { bit.end }, rtl)
+    }
+}
+
+priv fn Gaps.pass_runs(mut g: Gaps, s: Prepared, runs: [ShapedRun], clusters: [u32], from: u32, to: u32, rtl: bool) {
+    if from >= to { return }
+    let first = run_at(runs, from)
+    let last = first
+    while last < runs.len() && runs[last].start < to { last += 1 }
+    for n in 0..last - first {
+        let r = runs[if rtl { last - 1 - n } else { first + n }]
+        let (lo, hi) = glyph_range(clusters, r, std.num.max(r.start, from), std.num.min(r.end, to))
+        for i in lo..hi {
+            let at = cluster_at(clusters, r, i)
+            if i + 1 == hi || cluster_at(clusters, r, i + 1) != at { let _ = g.take(s.p.text, at) }
+        }
     }
 }
 

@@ -51,6 +51,11 @@ int32_t nt_guard_either(int32_t a, int32_t b);
 
 /* Keeps debuggers away, and memory out of crash files. Can't be undone. */
 void nt_guard_harden(void);
+
+/* Whether the system keeps foreign libraries and debuggers out of this program, which on macOS depends on
+ * how it was signed. */
+int32_t nt_guard_is_hardened(void);
+
 /* Translates a policy in the language of sandbox-exec, on a thread of its own because that takes
  * milliseconds. One at a time. */
 int32_t nt_guard_translate(const uint8_t *policy, size_t policy_len);
@@ -68,5 +73,12 @@ int32_t nt_guard_system_build(uint8_t *out, size_t out_len, uint64_t *len);
 int32_t nt_guard_is_denied(int32_t what, const uint8_t *name, size_t name_len);
 /* Where a file really is, without links. */
 int32_t nt_guard_real_path(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len);
+/* Asks the person at this machine for a fingerprint or their password, beside the text "nosferatab is trying
+ * to REASON". Returns at once, and nt_guard_ask_answer has the answer. One question at a time. */
+int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len);
+/* 0 while the person thinks, 1 for yes, 2 for no, 3 if nobody could be asked. */
+int32_t nt_guard_ask_answer(void);
+/* Takes the question away. */
+void nt_guard_ask_stop(void);
 /* Overwrites memory in a way that a compiler can't leave out. */
 void nt_guard_wipe(uint8_t *data, size_t len);

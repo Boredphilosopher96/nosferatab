@@ -39,6 +39,8 @@ priv struct Tab {
     height: u32
     dpr: f64
     scripts: u32
+    /// What the last [[nt.proto.Command.WatchWorkers]] said.
+    watched: (bool, bool)
 }
 
 @derive(Copy)
@@ -53,9 +55,18 @@ priv struct Session {
     link: u32
     /// 0 for the browser.
     page: u32
+    /// The worker of the page that it is for, or 0.
+    worker: u32
+    /// The number of the session that hears of this one's end, for a worker's.
+    parent: u32
     /// Names the session to V8's inspector.
     number: u32
     auto_attach: bool
+    /// New targets wait for the driver.
+    auto_wait: bool
+    /// A worker's session has heard from the driver, and has told that the script ran.
+    awake: bool
+    told_ready: bool
     discover: bool
     page_events: bool
     lifecycle: bool
@@ -82,6 +93,7 @@ priv enum Wanted {
     Object
     Quads
     Model
+    SignedIn
     History
     /// The events of a timeline. The caller has its answer already.
     Trace
@@ -93,6 +105,8 @@ pub struct Server {
     info: Info
     contexts: Vec<Context>
     tabs: Vec<Tab>
+    /// Those of pages whose workers a session asked for, in the order in which they began.
+    workers: Vec<WorkerTarget>
     sessions: Vec<Session>
     waiting: Vec<Waiting>
     outgoing: Vec<Outgoing>
@@ -109,6 +123,8 @@ pub struct Server {
     last_link: u32
     last_command: u64
     closing: bool
+    /// Set when a person looks on, and then there are no drivers.
+    viewing: Option<Viewing>
 }
 
 priv struct KnownWorld { page: u32, name: str, id: u64 }
@@ -118,8 +134,8 @@ priv const DEFAULT_CONTEXT: u32 = 1
 
 pub fn Server.new(move info: Info) -> Server {
     let s = Server {
-        info: move info, contexts: [], tabs: [], sessions: [], waiting: [], outgoing: [], commands: [], ended: [], worlds: [], tracers: [], streams: [], last_stream: 0
-        last_number: DEFAULT_CONTEXT, last_page: 0, last_link: 0, last_command: 0, closing: false
+        info: move info, contexts: [], tabs: [], workers: [], sessions: [], waiting: [], outgoing: [], commands: [], ended: [], worlds: [], tracers: [], streams: [], last_stream: 0
+        last_number: DEFAULT_CONTEXT, last_page: 0, last_link: 0, last_command: 0, closing: false, viewing: .None
     }
     let id = s.make_id('C', DEFAULT_CONTEXT)
     s.contexts.push(Context { number: DEFAULT_CONTEXT, id, link: 0, dispose_on_detach: false })
@@ -159,6 +175,7 @@ pub fn Server.take_ended(mut s: Server) -> Vec<u32> { std.mem.take(mut s.ended) 
 
 /// Answers a plain HTTP request: status, type and body.
 pub fn Server.get(mut s: Server, path: view str) -> (u32, str, str) {
+    if s.viewing is .Some(v) { return if v.is_at(path, "") { (200, "text/html", viewer_page()) } else { nothing_here() } }
     let end = path.find("?") ?? path.len()
     let name = path[0..end].clone()
     if name.ends_with("/") { name = name[0..name.len() - 1].clone() }
@@ -174,9 +191,11 @@ pub fn Server.get(mut s: Server, path: view str) -> (u32, str, str) {
             out.push("]")
             (200, json, out)
         }
-        _ => (404, "text/plain", "There is nothing at this address.")
+        _ => nothing_here()
     }
 }
+
+priv fn nothing_here() -> (u32, str, str) { (404, "text/plain", "There is nothing at this address.") }
 
 /// Chromium's on macOS, which freezes the system version.
 priv fn user_agent(i: Info) -> str {
@@ -187,6 +206,7 @@ priv fn user_agent(i: Info) -> str {
 /// Opens a connection for a WebSocket path, `/devtools/browser/…` or `/devtools/page/<target>`, and
 /// answers its number.
 pub fn Server.connect(mut s: Server, path: view str) -> Option<u32> {
+    if s.viewing.is_some() { return s.connect_viewer(path) }
     let page: u32 = 0
     if path.starts_with("/devtools/page/") {
         let id = path["/devtools/page/".len()..]
@@ -207,6 +227,7 @@ pub fn Server.disconnect(mut s: Server, link: u32) {
     }
     s.waiting.retain({ w => w.link != link })
     s.forget_traces(link)
+    s.lose_viewer(link)
     let gone: Vec<str> = []
     for c in s.contexts { if c.link == link && c.dispose_on_detach { gone.push(c.id.clone()) } }
     for id in gone { s.dispose_context(id) }
@@ -215,7 +236,7 @@ pub fn Server.disconnect(mut s: Server, link: u32) {
 fn Server.open_session(mut s: Server, link: u32, page: u32, move id: str) -> u32 {
     s.last_number += 1
     let number = s.last_number
-    s.sessions.push(Session { id: move id, link, page, number, auto_attach: false, discover: false, page_events: false, lifecycle: false, casts: false })
+    s.sessions.push(Session { id: move id, link, page, worker: 0, parent: 0, number, auto_attach: false, auto_wait: false, awake: false, told_ready: false, discover: false, page_events: false, lifecycle: false, casts: false })
     number
 }
 
@@ -223,8 +244,14 @@ fn Server.end_session(mut s: Server, i: u64) {
     let page = s.sessions[i].page
     let number = s.sessions[i].number
     let casts = s.sessions[i].casts
+    let worker = s.sessions[i].worker
+    let attaches = s.sessions[i].auto_attach
     let _ = try s.sessions.remove(i)
+    // The workers' sessions came through this one.
+    while s.sessions.find_index({ x => x.worker != 0 && x.parent == number }) is .Some(k) { s.end_session(k) }
     if page == 0 { return }
+    if worker != 0 { return s.leave_worker(page, worker, number) }
+    if attaches { s.watch_workers(page) }
     if casts && !s.sessions.any({ x => x.page == page && x.casts }) { s.command(page, .StopCast) }
     s.command(page, .Detach { session: number })
 }
@@ -277,6 +304,7 @@ pub fn Server.receive(mut s: Server, link: u32, bytes: [u8]) {
     let at: Option<u64> = .None
     for i in 0..s.sessions.len() { if s.sessions[i].link == link && s.sessions[i].id == r.session { at = .Some(i) } }
     let .Some(i) = at else { return s.refuse(link, r.id, "", Refusal { code: NO_SESSION, message: "Session with given id not found." }) }
+    if s.viewing.is_some() && !VIEWER_CALLS.any({ m => m == r.method }) { return s.refuse(link, r.id, "", no_method(r.method)) }
     let done: Result<Reply, Refusal> = try s.dispatch(link, i, r, bytes)
     match move done {
         .Ok(.Now { result }) => s.answer_with(link, r.id, r.session, result)
@@ -326,6 +354,7 @@ fn Server.dispatch(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) ->
         "Tracing" | "IO" => s.tracing_call(link, i, r, params_of(bytes))?
         _ => {
             if s.sessions[i].page == 0 { fail no_method(r.method) }
+            if s.sessions[i].worker != 0 { return s.worker_call(link, i, r, bytes)? }
             s.page_call(link, i, r, bytes)?
         }
     }

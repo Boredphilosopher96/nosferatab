@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadCases, parseMeta } from '../lib/cases.mjs';
-import { keysOf, parseSteps } from '../lib/drive.mjs';
 import { quantile } from '../lib/bench.mjs';
 import { browserArgv, run, splitCommand } from '../lib/exec.mjs';
 import { FIXTURES } from '../lib/paths.mjs';
@@ -40,18 +39,8 @@ test('a command that hangs is stopped, and one that does not exist is an error',
 
 test('fixture metadata', () => {
   assert.deepEqual(parseMeta('<meta name="harness" content="viewport=10x20,30x40; dpr=1,2">'),
-    { viewports: ['10x20', '30x40'], dprs: [1, 2], schemes: ['light'], media: ['screen'], benchOnly: false });
-  assert.deepEqual(parseMeta('<meta name="harness" content="scheme=light,dark; media=print">').schemes, ['light', 'dark']);
+    { viewports: ['10x20', '30x40'], dprs: [1, 2], benchOnly: false });
   assert.throws(() => parseMeta('<meta name="harness" content="dpi=2">'), /bad harness meta/);
-});
-
-test('the input that a fixture asks for', () => {
-  const steps = (json) => parseSteps(`<script type="application/json" id="harness-steps">${json}</script>`);
-  assert.deepEqual(parseSteps('<p>'), []);
-  assert.deepEqual(steps('[{"click": "#a", "count": 2}]'), [{ click: '#a', count: 2 }]);
-  assert.throws(() => steps('[{"tap": "#a"}]'), /exactly one of/);
-  assert.throws(() => steps('[{"press": "Hyper+x"}]'), /unknown key "Hyper"/);
-  assert.equal(keysOf('Shift+a'), '\uE008a');
 });
 
 test('fixtures have unique ids, no network access and no time or random input', () => {
@@ -59,7 +48,7 @@ test('fixtures have unique ids, no network access and no time or random input', 
   assert.equal(new Set(ids).size, ids.length);
   for (const c of loadCases({ bench: true })) {
     const html = fs.readFileSync(c.file, 'utf8').replaceAll('http://www.w3.org/', '');
-    assert.doesNotMatch(html, /https?:|Math\.random|Date\.now|new Date(?!\([^)])/, c.id);
+    assert.doesNotMatch(html, /https?:|Math\.random|Date\.now|new Date/, c.id);
     for (const [, ref] of html.matchAll(/\.\.\/(assets\/[\w./-]+)/g)) assert.ok(fs.existsSync(path.join(FIXTURES, ref)), `${c.id}: ${ref}`);
   }
 });

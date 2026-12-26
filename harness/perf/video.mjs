@@ -129,7 +129,7 @@ async function start(recorded) {
     const t = [];
     for (let i = 0; i < 20; i++) {
       const from = performance.now();
-      await call('advance', { ms: 40 });
+      await call('evaluate', { source: 'await new Promise((r) => { setTimeout(r, 40); })' });
       t.push(performance.now() - from);
     }
     const video = recorded ? (await call('video', {})).match(/[\d.]+ s in \d+ frames/)?.[0] : '';
@@ -151,7 +151,7 @@ async function memory(what) {
     await call('open', { url: changing() });
     if (what === 'screenshot') await call('screenshot', {});
     const from = performance.now();
-    await call('advance', { ms: 5000 });
+    await call('act', { steps: [{ do: 'wait', ms: 5000 }] });
     const ms = performance.now() - from;
     const video = recorded ? (await call('video', {})).match(/[\d.]+ s in \d+ frames/)?.[0] : '';
     watch.stdin.end();
