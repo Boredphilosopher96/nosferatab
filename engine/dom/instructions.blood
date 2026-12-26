@@ -1,0 +1,286 @@
+/// Processing instructions: the pseudo-attributes in their data, and where the parser finds those that mark
+/// a place for `<template for>`, that is `<?marker name=x?>` and `<?start name=x?>`.
+namespace nt.dom
+
+/// Which markers there are. A page without markers pays one test for each processing instruction, and
+/// names are read only once the parser asks for one.
+pub struct Markers {
+    /// Markers that got a parent or another text since the last search.
+    priv fresh: Vec<nt.base.NodeRef>
+    /// How many `fresh` may hold before those that are gone or named twice are dropped.
+    priv fresh_limit: u64
+    /// By the atom of a name.
+    priv named: Map<u32, Named>
+    /// By node, the name under which `named` lists it.
+    priv known: Map<u32, Known>
+    priv known_limit: u64
+    /// Grows when a node moves that may have markers below it.
+    priv moves: u64
+}
+
+priv struct Named {
+    nodes: Vec<nt.base.NodeRef>
+    /// The entries before this one are of no more use.
+    from: u64
+    /// `Markers.moves` when `nodes` was last seen to be in the order of the document, plus one.
+    ordered: u64
+}
+
+@derive(Copy)
+priv struct Known { node: nt.base.NodeRef, name: nt.base.Atom }
+
+priv const FEW_MARKERS: u64 = 1024
+
+pub fn Markers.new() -> Markers {
+    Markers { fresh: [], fresh_limit: FEW_MARKERS, named: Map.new(), known: Map.new(), known_limit: FEW_MARKERS, moves: 0 }
+}
+
+/// A node with this name got a parent or another text.
+@inline priv fn note_instruction(mut d: Doc, n: nt.base.NodeId) {
+    let name = d.nodes[n.at()].name
+    if name == nt.base.names.MARKER || name == nt.base.names.START { note_marker(mut d, n) }
+}
+
+priv fn note_marker(mut d: Doc, n: nt.base.NodeId) {
+    if d.markers.fresh.len() >= d.markers.fresh_limit {
+        let all = std.mem.take(mut d.markers.fresh)
+        all.sort_by({ a, b => a.node.cmp(b.node) })
+        let kept: Vec<nt.base.NodeRef> = []
+        for r in all {
+            if d.resolve(r).is_none() || kept.len() > 0 && kept[kept.len() - 1] == r { continue }
+            kept.push(r)
+        }
+        d.markers.fresh_limit = std.num.max(FEW_MARKERS, 2 * kept.len())
+        d.markers.fresh = move kept
+    }
+    let r = d.handle(n)
+    d.markers.fresh.push(r)
+}
+
+/// Lists the fresh markers under their names.
+priv fn sort_in_markers(mut d: Doc, mut names: nt.base.Atoms) {
+    if d.markers.known.len() > d.markers.known_limit { forget_markers(mut d) }
+    for r in std.mem.take(mut d.markers.fresh) {
+        if d.resolve(r).is_none() { continue }
+        if (try d.markers.known.get(r.node.raw)).ok() is .Some(was) {
+            let _ = d.markers.known.remove(r.node.raw)
+            if was.node == r { unlist_marker(mut d, was) }
+        }
+        let name = nt.base.Atom.none()
+        for x in pseudo_attributes(d.text(r.node)) { if x.name == "name" { name = names.intern(x.value) } }
+        if name.is_none() { continue }
+        d.markers.known.insert(r.node.raw, Known { node: r, name })
+        let row = d.markers.named.remove(name.raw) ?? Named { nodes: [], from: 0, ordered: 0 }
+        row.nodes.push(r)
+        row.ordered = 0
+        d.markers.named.insert(name.raw, row)
+    }
+}
+
+priv fn unlist_marker(mut d: Doc, was: Known) {
+    let .Some(row) = d.markers.named.remove(was.name.raw) else { return }
+    row.nodes.retain({ x => x != was.node })
+    row.from = 0
+    d.markers.named.insert(was.name.raw, row)
+}
+
+/// Drops what is known of markers that are gone.
+priv fn forget_markers(mut d: Doc) {
+    let all = [k for k in d.markers.known.values_view() if d.resolve(k.node).is_some()]
+    d.markers.known = Map.new()
+    d.markers.named = Map.new()
+    d.markers.known_limit = std.num.max(FEW_MARKERS, 2 * all.len())
+    for k in all { d.markers.fresh.push(k.node) }
+}
+
+/// The first `<?marker?>` or `<?start?>` with this name below `scope`, in the order of the document. A
+/// search goes over the markers with the name and what is above them, never over the document.
+pub fn Doc.find_marker(mut d: Doc, mut names: nt.base.Atoms, scope: nt.base.NodeId, name: view str) -> Option<nt.base.NodeId> {
+    if d.markers.fresh.is_empty() && d.markers.known.len() == 0 { return .None }
+    sort_in_markers(mut d, mut names)
+    let .Some(atom) = names.find(name) else { return .None }
+    let .Some(row) = d.markers.named.remove(atom.raw) else { return .None }
+    let found = first_marker(d, mut row, scope)
+    d.markers.named.insert(atom.raw, row)
+    found
+}
+
+/// Whether the node still marks a place. One that lost its parent becomes fresh when it gets another.
+priv fn is_placed(d: Doc, r: nt.base.NodeRef) -> bool { d.resolve(r).is_some() && !d.nodes[r.node.at()].parent.is_none() }
+
+priv fn first_marker(d: Doc, mut row: Named, scope: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    while row.from < row.nodes.len() && !is_placed(d, row.nodes[row.from]) { row.from += 1 }
+    let is_ordered = row.ordered == d.markers.moves + 1
+    let best = nt.base.NodeId.none()
+    let last = best
+    let in_order = true
+    for i in row.from..row.nodes.len() {
+        let r = row.nodes[i]
+        if !is_placed(d, r) { continue }
+        if !d.is_within(r.node, scope) {
+            in_order = false
+            continue
+        }
+        if is_ordered { return .Some(r.node) }
+        if best.is_none() { best = r.node }
+        else if !is_before(d, last, r.node) {
+            in_order = false
+            if is_before(d, r.node, best) { best = r.node }
+        } else if !in_order && is_before(d, r.node, best) { best = r.node }
+        last = r.node
+    }
+    if in_order && !is_ordered { row.ordered = d.markers.moves + 1 }
+    if best.is_none() { .None } else { .Some(best) }
+}
+
+/// Whether `a` comes before `b`, another node of the same tree that isn't below it.
+priv fn is_before(d: Doc, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
+    let (x, y) = (a, b)
+    let deep_x = depth_of(d, x)
+    let deep_y = depth_of(d, y)
+    while deep_x > deep_y {
+        x = d.nodes[x.at()].parent
+        deep_x -= 1
+    }
+    while deep_y > deep_x {
+        y = d.nodes[y.at()].parent
+        deep_y -= 1
+    }
+    while d.nodes[x.at()].parent != d.nodes[y.at()].parent {
+        x = d.nodes[x.at()].parent
+        y = d.nodes[y.at()].parent
+    }
+    // From both at once, so that it takes as many steps as they are apart.
+    let (after_x, after_y) = (x, y)
+    loop {
+        after_x = d.nodes[after_x.at()].next
+        if after_x == y { return true }
+        if after_x.is_none() { return false }
+        after_y = d.nodes[after_y.at()].next
+        if after_y == x { return false }
+        if after_y.is_none() { return true }
+    }
+}
+
+priv fn depth_of(d: Doc, n: nt.base.NodeId) -> u64 {
+    let depth: u64 = 0
+    let at = d.nodes[n.at()].parent
+    while !at.is_none() {
+        depth += 1
+        at = d.nodes[at.at()].parent
+    }
+    depth
+}
+
+/// One pseudo-attribute of a processing instruction.
+pub struct Pseudo { pub name: str, pub value: str }
+
+/// XML's NameStartChar.
+priv fn starts_name(c: u32) -> bool {
+    if c < 0x80 { return c >= 0x61 && c <= 0x7a || c >= 0x41 && c <= 0x5a || c == 0x3a || c == 0x5f }
+    c >= 0xc0 && c <= 0x2ff && c != 0xd7 && c != 0xf7 || c >= 0x370 && c <= 0x1fff && c != 0x37e || c == 0x200c || c == 0x200d
+        || c >= 0x2070 && c <= 0x218f || c >= 0x2c00 && c <= 0x2fef || c >= 0x3001 && c <= 0xd7ff || c >= 0xf900 && c <= 0xfdcf
+        || c >= 0xfdf0 && c <= 0xfffd || c >= 0x10000 && c <= 0xeffff
+}
+
+/// XML's NameChar.
+priv fn continues_name(c: u32) -> bool {
+    starts_name(c) || c == 0x2d || c == 0x2e || c >= 0x30 && c <= 0x39 || c == 0xb7 || c >= 0x300 && c <= 0x36f || c == 0x203f || c == 0x2040
+}
+
+/// XML's Char.
+priv fn is_xml_char(c: u32) -> bool {
+    c == 9 || c == 10 || c == 13 || c >= 0x20 && c <= 0xd7ff || c >= 0xe000 && c <= 0xfffd || c >= 0x10000 && c <= 0x10ffff
+}
+
+/// Where the Name at `from` ends, which is `from` if there is none.
+priv fn pseudo_name_end(s: view str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !(if at == from { starts_name(c.c) } else { continues_name(c.c) }) { return at }
+        at += std.num.max(c.len, 1)
+    }
+    at
+}
+
+/// What the reference behind the `&` at `at` stands for, and where it ends.
+priv fn pseudo_reference(s: view str, at: u64) -> Option<(u32, u64)> {
+    for (word, code) in [("&amp;", 38u32), ("&lt;", 60), ("&gt;", 62), ("&quot;", 34), ("&apos;", 39)] {
+        if s[at..].starts_with(word) { return .Some((code, at + word.len())) }
+    }
+    if !s[at..].starts_with("&#") { return .None }
+    let is_hex = s[at..].starts_with("&#x")
+    let i = at + (if is_hex { 3u64 } else { 2 })
+    let from = i
+    let value: u32 = 0
+    while i < s.len() && s.byte(i) != ';' {
+        let b = s.byte(i)
+        let digit: u32 = if std.text.is_ascii_digit(b) { b.to_u32() - 48 } else if is_hex && b >= 'a' && b <= 'f' { b.to_u32() - 87 } else if is_hex && b >= 'A' && b <= 'F' { b.to_u32() - 55 } else { return .None }
+        value = value * (if is_hex { 16 } else { 10 }) + digit
+        if value > 0x10ffff { return .None }
+        i += 1
+    }
+    if i >= s.len() || i == from || !is_xml_char(value) { return .None }
+    .Some((value, i + 1))
+}
+
+/// What `data` holds (https://www.w3.org/TR/xml-stylesheet/#dt-parsing). Empty when anything in it is wrong.
+/// As in Blink, which has its XML parser read `<x data/>`, a `>` ends the attributes, and what follows doesn't matter.
+pub fn pseudo_attributes(s: view str) -> Vec<Pseudo> {
+    let out: Vec<Pseudo> = []
+    let at: u64 = 0
+    let has_any = false
+    loop {
+        let from = at
+        while at < s.len() && is_xml_space(s.byte(at)) { at += 1 }
+        if at >= s.len() { return out }
+        if s.byte(at) == '>' || s[at..].starts_with("/>") { return out }
+        if at == from && has_any { return [] }
+        has_any = true
+        let end = pseudo_name_end(s, at)
+        if end == at { return [] }
+        let name = s[at..end].clone()
+        if out.find_index({ x => x.name == name }).is_some() { return [] }
+        at = end
+        while at < s.len() && is_xml_space(s.byte(at)) { at += 1 }
+        if at >= s.len() || s.byte(at) != '=' { return [] }
+        at += 1
+        while at < s.len() && is_xml_space(s.byte(at)) { at += 1 }
+        if at >= s.len() || s.byte(at) != '"' && s.byte(at) != 39 { return [] }
+        let quote = s.byte(at)
+        at += 1
+        let value = ""
+        let plain = at
+        while at < s.len() && s.byte(at) != quote {
+            let b = s.byte(at)
+            if b == '<' || b < 0x20 && !is_xml_space(b) { return [] }
+            // U+FFFE and U+FFFF
+            if b == 0xef && at + 2 < s.len() && s.byte(at + 1) == 0xbf && s.byte(at + 2) >= 0xbe { return [] }
+            if b == 9 || b == 10 || b == 13 {
+                // Each line break and tab counts as one space.
+                value.push(s[plain..at])
+                value.push(" ")
+                at += if b == 13 && s[at..].starts_with("\r\n") { 2 } else { 1 }
+                plain = at
+                continue
+            }
+            if b != '&' {
+                at += 1
+                continue
+            }
+            let .Some((code, after)) = pseudo_reference(s, at) else { return [] }
+            value.push(s[plain..at])
+            value.push_scalar(code)
+            at = after
+            plain = after
+        }
+        if at >= s.len() { return [] }
+        value.push(s[plain..at])
+        at += 1
+        // These declare namespaces.
+        if name != "xmlns" && !name.starts_with("xmlns:") { out.push(Pseudo { name, value }) }
+    }
+}
+
+priv fn is_xml_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
