@@ -58,6 +58,8 @@ NT_API int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t featur
  * for what a pair adds. */
 NT_API int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_len, const nt_hb_feature *features, size_t nfeatures,
                               const uint32_t *chars, size_t n, uint8_t *alone, uint8_t *pairs, size_t pairs_len);
+/* How far above the alphabetic baseline the `BASE` table of a font has the hanging and the ideographic one, or NaN. */
+NT_API void nt_hb_baselines(uint32_t font, float size, float out[2]);
 /* How a font draws fullwidth punctuation, for `text-spacing-trim`: 0 when it can't be narrowed (no `halt`,
  * or `vhal` for upright text), or else bits as in nt_text.cc. Ports HanKerning::FontData of Blink.
  * Reads font, size, upright, ascent and descent. */
