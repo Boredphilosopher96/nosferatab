@@ -1,0 +1,176 @@
+/// What a profile saves: all that an origin stored, as bytes. They hold secrets of the sites, and
+/// whoever keeps them encrypts them. `sessionStorage` is never part of it, as in Chromium.
+namespace nt.store
+
+/// Origins that have something in `localStorage` or IndexedDB.
+pub fn Store.origins(s: Store) -> Vec<str> {
+    let out = [p.origin.clone() for p in s.places if p.tab == 0 && !p.origin.is_empty() && !p.area.items.is_empty()]
+    for d in s.library.databases { if !out.contains(d.origin) { out.push(d.origin.clone()) } }
+    out
+}
+
+/// Origins that changed since [[Store.pack]] or [[Store.unpack]]. Cheaper to ask is whether
+/// `Store.version` went up.
+pub fn Store.changed(s: Store) -> Vec<str> {
+    let out = [p.origin.clone() for p in s.places if p.tab == 0 && p.area.version != p.saved]
+    for d in s.library.databases { if d.dirty && !out.contains(d.origin) { out.push(d.origin.clone()) } }
+    for g in s.library.gone { if !out.contains(g.0) { out.push(g.0.clone()) } }
+    out
+}
+
+/// Deletes what the origin stored. Its pages keep working and find nothing. Later, [[Store.changed]] has it.
+pub fn Store.remove(mut s: Store, origin: view str) {
+    if s.find(origin, 0) is .Some(i) { let _ = s.change(i.to_u32(), { mut a => a.clear() }) }
+    let i: u64 = 0
+    while i < s.library.databases.len() {
+        let (is_own, id) = (s.library.databases[i].origin == origin, s.library.databases[i].id)
+        if !is_own {
+            i += 1
+            continue
+        }
+        for deal in [d.id for d in s.library.deals if d.database == id && !d.undo.is_empty()] { s.drop_undo(deal) }
+        if s.library.has_links(id) {
+            s.library.databases[i].empty()
+            i += 1
+        } else {
+            s.library.gone.push((origin.to_owned(), s.library.databases[i].name.clone()))
+            let _ = try s.library.databases.remove(i)
+        }
+        s.version += 1
+    }
+}
+
+/// What a transaction did so far is gone, so there is nothing to undo.
+priv fn Store.drop_undo(mut s: Store, deal: u32) {
+    if s.library.deal(deal) is .Some(i) { s.library.deals[i].undo.clear() }
+}
+
+priv fn Database.empty(mut d: Database) {
+    for i in 0..d.shelves.len() {
+        d.shelves[i].rows = Rows.new()
+        for k in 0..d.shelves[i].indexes.len() { d.shelves[i].indexes[k].rows = Rows.new() }
+    }
+    d.dirty = true
+}
+
+/// Everything that the origin stored, as bytes for [[Store.unpack]]. It no longer counts as changed.
+/// What a transaction did that isn't over is left out.
+pub fn Store.pack(mut s: Store, origin: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(MAGIC))
+    if s.find(origin, 0) is .Some(i) {
+        s.places[i].area.touched.clear()
+        s.places[i].saved = s.places[i].area.version
+        put_area(mut out, s.places[i].area)
+    }
+    s.library.gone.retain({ g => g.0 != origin })
+    for i in 0..s.library.databases.len() {
+        if s.library.databases[i].origin != origin { continue }
+        s.library.databases[i].dirty = false
+        let id = s.library.databases[i].id
+        let busy = s.library.deals.find_index({ x => x.database == id && (x.mode == .Upgrade || !x.undo.is_empty()) })
+        let .Some(k) = busy else {
+            put_database(mut out, s.library.databases[i])
+            continue
+        }
+        if s.library.deals[k].mode == .Upgrade {
+            if s.library.deals[k].before is .Some(before) { put_database(mut out, before) }
+            continue
+        }
+        let old = copy_database(s.library.databases[i])
+        for x in s.library.deals { if x.database == id { for u in 0..x.undo.len() { old.undo(copy_undo(x.undo[x.undo.len() - 1 - u])) } } }
+        put_database(mut out, old)
+    }
+    out
+}
+
+priv fn copy_undo(u: Undo) -> Undo {
+    match u {
+        .Next { shelf, old } => .Next { shelf, old }
+        .Row { table, key, old } => .Row { table, key: key.clone(), old: if old is .Some(row) { Option.Some(copy_row(row)) } else { Option.None } }
+    }
+}
+
+priv struct Packed { items: Vec<(str, str)>, databases: Vec<Database> }
+
+/// What [[Store.pack]] put into bytes, or `None` for others.
+priv fn read_pack(bytes: [u8], origin: view str) -> Option<Packed> {
+    let at: u64 = 0
+    for want in std.bytes.of_str(MAGIC) { if read_byte(bytes, mut at) != .Some(want) { return .None } }
+    let items: Option<Vec<(str, str)>> = .None
+    let databases: Vec<Database> = []
+    while at < bytes.len() {
+        let kind = read_byte(bytes, mut at)?
+        if kind == DATABASE { databases.push(read_database(bytes, mut at, origin)?) }
+        else if kind == ITEMS && items.is_none() { items = .Some(read_items(bytes, mut at)?) }
+        else { return .None }
+    }
+    .Some(Packed { items: items ?? [], databases })
+}
+
+/// Puts back what [[Store.pack]] gave, in place of what is there. Do it before the origin's scripts
+/// run: a database that one has open stays as it is. False, and no change, for other bytes.
+pub fn Store.unpack(mut s: Store, origin: view str, bytes: [u8]) -> bool {
+    let Packed { items, databases } = read_pack(bytes, origin) ?? return false
+    let i = s.place(origin, 0).to_u64()
+    let area = Area.new(s.key)
+    for (k, v) in items { if !area.set(k, v) { return false } }
+    area.touched.clear()
+    // An object that a page has goes on from here.
+    area.version = s.places[i].area.version + 1
+    s.places[i].area = move area
+    s.places[i].saved = s.places[i].area.version
+    s.library.gone.retain({ g => g.0 != origin })
+    for d in [d.id for d in s.library.databases if d.origin == origin] {
+        if !s.library.has_links(d) && s.library.database(d) is .Some(k) { let _ = try s.library.databases.remove(k) }
+    }
+    for d in move databases { if s.library.named(origin, d.name).is_none() { s.library.add(move d) } }
+    true
+}
+
+priv fn Library.add(mut l: Library, move d: Database) {
+    d.id = l.next_id()
+    l.databases.push(move d)
+}
+
+/// Takes over what another browser packed in the meantime, and keeps the changes made here since the last
+/// pack or unpack: each item of `localStorage`, and whole databases. False, and no change, for bytes
+/// that [[Store.pack]] didn't give.
+pub fn Store.absorb(mut s: Store, origin: view str, bytes: [u8]) -> bool {
+    let Packed { items, databases } = read_pack(bytes, origin) ?? return false
+    let i = s.place(origin, 0).to_u64()
+    let area = Area.new(s.key)
+    for (k, v) in items { if !area.set(k, v) { return false } }
+    for k in s.places[i].area.touched.keys() {
+        match s.places[i].area.items.get_view_str(k) {
+            // Both together may be over the quota. Then what is saved already stays.
+            .Some(v) => { let _ = area.set(k, v) }
+            .None => { let _ = area.remove(k) }
+        }
+    }
+    std.mem.swap(mut area.touched, mut s.places[i].area.touched)
+    area.version = s.places[i].area.version
+    s.places[i].area = move area
+    // A database that is the same here as when it was saved, and that no script has open, gives way.
+    // So does one that the other browser deleted.
+    for d in [d.id for d in s.library.databases if d.origin == origin && !d.dirty] {
+        if !s.library.has_links(d) && s.library.database(d) is .Some(k) { let _ = try s.library.databases.remove(k) }
+    }
+    for d in move databases {
+        let is_gone = s.library.gone.any({ g => g.0 == origin && g.1 == d.name })
+        if is_gone { continue }
+        match s.library.named(origin, d.name) {
+            .None => s.library.add(move d)
+            .Some(k) => s.library.databases[k].take_rows(move d, s.library.deals)
+        }
+    }
+    true
+}
+
+/// A script has the database open. It may go on with the other's records if the schema is the same.
+priv fn Database.take_rows(mut mine: Database, move other: Database, deals: [Deal]) {
+    if mine.dirty || deals.any({ x => x.database == mine.id }) || other.version != mine.version || other.last != mine.last { return }
+    if other.shelves.len() != mine.shelves.len() { return }
+    for i in 0..mine.shelves.len() { if mine.shelves[i].id != other.shelves[i].id || mine.shelves[i].name != other.shelves[i].name { return } }
+    mine.shelves = std.mem.take(mut other.shelves)
+}
