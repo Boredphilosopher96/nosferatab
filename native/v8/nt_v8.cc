@@ -2217,6 +2217,14 @@ v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<
   info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
   return v8::Intercepted::kYes;
 }
+// Of names that scripts can set and delete, such as the items of a Storage.
+v8::Intercepted item_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::None));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted digits_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) { return item_query(digits(info, i), info); }
 v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
@@ -3098,7 +3106,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
       proto->SetIntrinsicDataProperty(literal(iso, "entries"), v8::kArrayProto_entries);
     }
   } else if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, nullptr, digits_delete, nullptr, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, digits_query, digits_delete, nullptr, data));
   }
   if (is_window) {
     // Its names are on the prototype of its prototype.
@@ -3110,7 +3118,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (k.traps[NT_V8_INDEX] && k.traps[NT_V8_NAMED] && !k.traps[NT_V8_NAMED_SET])
       t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, name_query, name_keep, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, name_define, nullptr, data, kNamesOnly));
     else t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
+        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr,
+        k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE] ? item_query : nullptr,
         k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, kNamesOnly));
   }
   k.tmpl.Reset(iso, t);
