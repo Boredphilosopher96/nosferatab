@@ -66,9 +66,29 @@ priv fn read_selection(p: nt.page.Page, h: Host, root: nt.base.NodeId) -> Option
 
 /// Moves the caret of a region, or with `extend` the loose end of the selection.
 priv fn move_in_region(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, extend: bool) needs { nt.text.Shaper } {
-    let _ = h.page.with() { mut p =>
+    let _ = move_or_ask(h, root, way, reach, extend, false)
+}
+
+/// The same for a key, which asks the page before it begins to select. FrameSelection::Modify.
+priv fn move_by_key(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, extend: bool) needs { Js, nt.text.Shaper } {
+    if extend && may_ask(h) && move_or_ask(h, root, way, reach, extend, true) {
+        let at = h.page.with({ mut p => if picked_ends(p, h) is .Some(e) { p.doc.handle(e.anchor.node) } else { no_node() } }) ?? no_node()
+        if fire(h, as_target(at), EVENT, find_name(h, "selectstart"), TRAVELS) { return }
+    }
+    move_in_region(h, root, way, reach, extend)
+}
+
+/// Whether anyone listens for `selectstart`.
+priv fn may_ask(h: Host) -> bool {
+    let atom = find_name(h, "selectstart")
+    h.realm({ mut r => r.events.is_heard(atom) }) == .Some(true)
+}
+
+/// With `asks` it changes nothing and says whether a caret would become a selection.
+priv fn move_or_ask(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, extend: bool, asks: bool) -> bool needs { nt.text.Shaper } {
+    h.page.with() { mut p =>
         p.bring_to(.Paint)
-        let .Some(r) = read_selection(p, h, root) else { return }
+        let .Some(r) = read_selection(p, h, root) else { return false }
         let vertical = way == .Up || way == .Down
         let (from, to) = (std.num.min(r.anchor, r.focus), std.num.max(r.anchor, r.focus))
         let at = r.focus
@@ -80,14 +100,22 @@ priv fn move_in_region(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, ex
         else if vertical || reach == .Line {
             if vertical && !extend { at = if way == .Up { from } else { to } }
             let lines = p.text_lines(r.v)
-            if lines.lines.is_empty() { return }
+            if lines.lines.is_empty() { return false }
             let line = lines.line_at(at, ends)
             if vertical {
                 let column = p.input.column_x ?? p.caret_x(r.v, lines, line, at)
                 x = .Some(column)
                 let steps: u32 = if reach == .Page { 10 } else { 1 }
                 let there: Option<u64> = .Some(line)
-                for _ in 0..steps { if there is .Some(l) { there = lines.beside(l, way == .Up, column) } }
+                let own = step_from(r.v.text, lines.lines[line].from.to_u64(), .Back, .Paragraph)
+                for _ in 0..steps {
+                    // By paragraphs, it goes on until the line is in another one.
+                    while there is .Some(l) {
+                        there = lines.beside(l, way == .Up, column)
+                        if reach != .Paragraph { break }
+                        if there is .Some(to) && step_from(r.v.text, lines.lines[to].from.to_u64(), .Back, .Paragraph) != own { break }
+                    }
+                }
                 if there is .Some(l) {
                     target = p.offset_near(r.v, lines, l, column)
                     ends_after = lines.wraps_at(l, target)
@@ -97,15 +125,19 @@ priv fn move_in_region(h: Host, root: nt.base.NodeId, way: Way, reach: Reach, ex
                 ends_after = way == .On && lines.wraps_at(line, target)
             }
         } else { target = step_from(r.v.text, at.to_u64(), way, reach).to_u32() }
+        let to_point = p.text_point(r.v, target, if way == .Back && reach == .Word && !is_line_end(r.v.text, target) { .After } else { .Before })
+        let old = picked_ends(p, h) ?? Ends { anchor: to_point, focus: to_point }
+        if asks { return old.anchor == old.focus && old.anchor != to_point }
         p.input.column_x = x
         p.input.line_end = ends_after
         p.input.undo.end_run()
-        let to_point = p.text_point(r.v, target, .Before)
-        let fixed = if extend { (picked_ends(p, h) ?? Ends { anchor: to_point, focus: to_point }).anchor } else { to_point }
-        choose(mut p, h, fixed, to_point)
+        choose(mut p, h, if extend { old.anchor } else { to_point }, to_point)
         let _ = p.reveal_focus_at(to_point.node)
-    }
+        true
+    } ?? false
 }
+
+priv fn is_line_end(text: view str, at: u32) -> bool { at.to_u64() >= text.len() || text.byte(at.to_u64()) == '\n' }
 
 /// Left is back, and in a paragraph from right to left it is on. `way` is for text from left to right.
 priv fn seen_way(h: Host, root: nt.base.NodeId, way: Way) -> Way needs { nt.text.Shaper } {
@@ -139,6 +171,8 @@ priv fn modify_selection(h: Host, how: view str, direction: view str, unit: view
         "word" => (side, Reach.Word)
         "line" => (if back { Way.Up } else { Way.Down }, Reach.Character)
         "lineboundary" => (side, Reach.Line)
+        "paragraph" => (if back { Way.Up } else { Way.Down }, Reach.Paragraph)
+        "paragraphboundary" => (side, Reach.Paragraph)
         "documentboundary" => (side, Reach.All)
         _ => {
             note(h, "js.selection.modify", no_node())
@@ -629,6 +663,7 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
     }
     let .Some(.Some(f)) = found else { return }
     let (plain, target) = f
+    let was = h.page.with({ mut p => caret_spot(p, h) }) ?? .None
     let breaks = e is .Break && plain
     let kind = if breaks { "insertLineBreak" } else if e is .Break { "insertParagraph" } else if e is .Line { "insertLineBreak" } else { edit_kind(e) }
     let data = if e is .Insert | .Transpose | .Compose { .. } || e is .Paste | .Drop { .. } && plain { Option.Some(text) } else { Option<view str>.None }
@@ -660,7 +695,11 @@ priv fn edit_quietly(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, qu
         // Observers hear of it after the first listener, or now if there is none.
         checkpoint(h)
     }
+    // The range has followed the text, so choosing the new place may have changed nothing.
+    if h.page.with({ mut p => caret_spot(p, h) }) != .Some(was) { tell_document(h) }
 }
+
+priv fn caret_spot(p: nt.page.Page, h: Host) -> Option<nt.page.TreeSpot> { .Some(p.spot(picked_ends(p, h)?.focus)) }
 
 /// Changes the tree. Answers the caret, or `None` if nothing changed.
 priv fn apply_edit(h: Host, node: nt.base.NodeRef, e: Edit, text: view str, target: (nt.page.TreeSpot, nt.page.TreeSpot)) -> Option<(nt.page.TreeSpot, nt.page.TreeSpot)> needs { Js, nt.text.Shaper } {

@@ -103,3 +103,18 @@ test('measures and shows what is in a frame', async ({ page }) => {
   await expect(words).toBeInViewport({ ratio: 0.5 })
   await expect(words).not.toBeInViewport({ ratio: 0.6 })
 })
+
+test('lays out a frameset', async ({ page }) => {
+  await page.setViewportSize({ width: 806, height: 606 })
+  const html = '<frameset cols="200,*"><frame name="list" srcdoc=""><frameset rows="25%,3*" border="2"><frame name="top"><frame name="body"></frameset></frameset>'
+  await page.setContent(html)
+  const boxes = await page.evaluate(() => [...document.querySelectorAll('frame')].map((f) => {
+    const r = f.getBoundingClientRect()
+    return [r.x, r.y, r.width, r.height]
+  }))
+  expect(boxes).toEqual([[0, 0, 200, 606], [206, 0, 600, 151], [206, 153, 600, 453]])
+  expect(page.frames().map((f) => f.name())).toEqual(['', 'list', 'top', 'body'])
+  await page.frame('body')!.setContent('<button onclick="parent.frames[0].document.body.textContent = innerWidth">Go</button>')
+  await page.frame('body')!.getByRole('button').click()
+  await expect(page.frame('list')!.locator('body')).toHaveText('600')
+})

@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const HERE = import.meta.dirname
+/// Where a page takes a break on its way, as one that a server renders in steps.
+const BREAK = '<!--break-->'
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' }
 const GOODS = [
   { id: 1, name: 'Red mug', price: 12.5 }, { id: 2, name: 'Blue mug', price: 14 },
@@ -41,7 +43,14 @@ function answer(q, s) {
   const file = path.join(HERE, name)
   if (name === 'server.mjs' || !fs.existsSync(file)) { s.writeHead(404); return s.end('not found') }
   s.writeHead(200, { 'content-type': TYPES[path.extname(name)] ?? 'application/octet-stream' })
-  s.end(fs.readFileSync(file))
+  const pieces = fs.readFileSync(file).toString('latin1').split(BREAK)
+  const send = () => {
+    const piece = Buffer.from(pieces.shift(), 'latin1')
+    if (!pieces.length) return s.end(piece)
+    s.write(piece)
+    setTimeout(send, 400)
+  }
+  send()
 }
 
 http.createServer(answer).listen(Number(process.argv[2]), '127.0.0.1')
