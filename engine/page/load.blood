@@ -480,11 +480,19 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             smil_attr_changed(mut p, node, name)
             overlay_attribute(mut p, node, name)
             canvas_changed(mut p, node, name)
+            if n.name == nt.base.names.LINK && name == nt.base.names.DISABLED {
+                // Taking the attribute away turns it on whatever set it belongs to.
+                let link = p.doc.handle(node)
+                p.enabled_links.retain({ x => x != link })
+                if p.doc.attr(node, name).is_none() { p.enabled_links.push(link) }
+            }
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if name == nt.base.names.STYLE || name == nt.base.names.BACKGROUND { see_inline(mut p, node) }
             if n.name == nt.base.names.INPUT { date_attribute_changed(mut p, node, name) }
             if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
-            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
+            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) {
+                refresh_link(mut p, node)
+            }
             if n.name == nt.base.names.IFRAME && (name == nt.base.names.SRC || name == nt.base.names.SRCDOC) { queue_frame(mut p, node) }
             if n.name == nt.base.names.IFRAME && name == nt.base.names.LOADING { p.now.push(.FrameLoading { node: p.doc.handle(node) }) }
             if n.name == nt.base.names.LINK && name == nt.base.names.AS {
@@ -705,6 +713,7 @@ priv fn read_style(mut p: Page, node: nt.base.NodeId) -> bool {
     }
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
     cancel_sheets(mut p, node)
+    note_title(mut p, node)
     put_sheet(mut p, node, text, p.base_url.href(), media)
     true
 }
@@ -719,7 +728,7 @@ priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view s
     if !p.from_parser { p.scripted_styles.push(node) }
     p.invalidate(.Style)
     if must_read_now(text) {
-        p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
+        hand_over(mut p, node, text, url, media)
         note_wanted(mut p)
         return
     }
@@ -742,11 +751,33 @@ priv fn must_read_now(text: view str) -> bool {
     false
 }
 
+priv fn hand_over(mut p: Page, owner: nt.base.NodeId, text: view str, url: view str, media: view str) {
+    p.styles.put_sheet(mut p.names, mut p.ledger, owner, text, url, media)
+    p.styles.set_aside(owner, is_set_aside(p, owner))
+}
+
+/// Whether the sheet belongs to a set that isn't in use: it has another title than the first one with a
+/// title, or is an alternate without any. After `CSSStyleSheet::CanBeActivated`.
+priv fn is_set_aside(p: Page, owner: nt.base.NodeId) -> bool {
+    let title = attr_or_empty(p, owner, nt.base.names.TITLE)
+    if title.is_empty() && p.doc.node(owner).name != nt.base.names.LINK { return false }
+    if !p.doc.host(p.doc.tree_root(owner)).is_none() { return false }
+    if p.enabled_links.contains(p.doc.handle(owner)) { return false }
+    if !title.is_empty() { return title != p.sheet_title }
+    for word in std.text.split_whitespace(attr_or_empty(p, owner, nt.base.names.REL)) { if word.eq_ignore_ascii_case("alternate") { return true } }
+    false
+}
+
+/// The first sheet with a title that is no alternate names the set in use.
+priv fn note_title(mut p: Page, owner: nt.base.NodeId) {
+    if p.sheet_title.is_empty() { p.sheet_title = attr_or_empty(p, owner, nt.base.names.TITLE) }
+}
+
 /// Parses the sheets that nobody has needed so far.
 pub fn Page.read_sheets(mut p: Page) {
     read_changed(mut p)
     if p.unread.is_empty() { return }
-    for x in std.mem.take(mut p.unread) { p.styles.put_sheet(mut p.names, mut p.ledger, x.owner, x.text, x.url, x.media) }
+    for x in std.mem.take(mut p.unread) { hand_over(mut p, x.owner, x.text, x.url, x.media) }
     note_wanted(mut p)
 }
 
@@ -775,10 +806,11 @@ priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     let href = attr_or_empty(p, node, nt.base.names.HREF)
     let disabled = p.doc.attr(node, nt.base.names.DISABLED).is_some()
-    if !sheet || alternate || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+    if !sheet || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
         drop_sheet(mut p, node)
         return
     }
+    if !alternate { note_title(mut p, node) }
     let _id = ask(mut p, href, .Style, p.doc.handle(node), .Sheet)
 }
 
@@ -1216,7 +1248,10 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
 }
 
 priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
-    drop_sheet(mut p, node)
+    // It counts as an empty one (`LinkStyle::NotifyFinished`).
+    let href = attr_or_empty(p, node, nt.base.names.HREF)
+    let url = if nt.net.Url.parse(href, .Some(p.base_url.clone())) is .Some(u) { u.href() } else { move href }
+    put_sheet(mut p, node, "", url, attr_or_empty(p, node, nt.base.names.MEDIA))
     p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
