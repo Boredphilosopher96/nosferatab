@@ -47,7 +47,9 @@ static char *text(const uint8_t *data, size_t len) {
  * linking it would make every start slower. */
 typedef void *(*class_fn)(const char *name);
 typedef void *(*selector_fn)(const char *name);
+/* `objc_msgSend` has no type of its own. It is called as the method is that gets the message. */
 typedef void *(*plain_fn)(void *object, void *selector);
+typedef long (*number_fn)(void *object, void *selector);
 typedef void (*evaluate_fn)(void *object, void *selector, long policy, CFStringRef reason, void (^reply)(signed char ok, void *error));
 
 enum { POLICY_DEVICE_OWNER = 2, LA_FAILED = -1, LA_USER_CANCEL = -2 };
@@ -62,6 +64,8 @@ static struct {
   class_fn class;
   selector_fn selector;
   plain_fn send;
+  number_fn send_for_number;
+  evaluate_fn send_evaluate;
 } objc;
 #endif
 
@@ -72,7 +76,10 @@ int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len) {
     if (!dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", RTLD_NOW)) return NT_GUARD_UNSUPPORTED;
     objc.class = (class_fn)dlsym(RTLD_DEFAULT, "objc_getClass");
     objc.selector = (selector_fn)dlsym(RTLD_DEFAULT, "sel_registerName");
-    objc.send = (plain_fn)dlsym(RTLD_DEFAULT, "objc_msgSend");
+    void *send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    objc.send = (plain_fn)send;
+    objc.send_for_number = (number_fn)send;
+    objc.send_evaluate = (evaluate_fn)send;
     if (!objc.class || !objc.selector || !objc.send) return NT_GUARD_UNSUPPORTED;
   }
   void *class = objc.class("LAContext");
@@ -82,10 +89,9 @@ int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len) {
   if (!context || !words || !answer) return NT_GUARD_FAILED;
   asking.context = context;
   asking.answer = answer;
-  long (*code_of)(void *, void *) = (long (*)(void *, void *))objc.send;
   void *code = objc.selector("code");
-  ((evaluate_fn)objc.send)(context, objc.selector("evaluatePolicy:localizedReason:reply:"), POLICY_DEVICE_OWNER, words, ^(signed char ok, void *error) {
-    long why = ok || !error ? 0 : code_of(error, code);
+  objc.send_evaluate(context, objc.selector("evaluatePolicy:localizedReason:reply:"), POLICY_DEVICE_OWNER, words, ^(signed char ok, void *error) {
+    long why = ok || !error ? 0 : objc.send_for_number(error, code);
     atomic_store(answer, ok ? 1 : why == LA_FAILED || why == LA_USER_CANCEL ? 2 : 3);
   });
   CFRelease(words);

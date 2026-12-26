@@ -160,6 +160,10 @@ pub struct Doc {
     /// Sorted by node. Only controls whose value or selection has changed have a row.
     priv controls: Vec<Control>
     priv slots: Slots
+    /// Lists of files, by the number that fields and scripts know them by. The first is for those without one.
+    priv files: Vec<Vec<HeldFile>>
+    priv owners: Vec<ParserOwner>
+    priv orphans: Vec<nt.base.NodeId>
     /// Sorted by node.
     priv internals: Vec<Said>
     priv ranges: Ranges
@@ -195,7 +199,7 @@ pub fn Doc.new() -> Doc {
     elements.push(empty_element())
     Doc {
         nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, attrs: AttrStore.new(), classes: ClassStore.new(), texts: [""]
-        free_nodes: [], free_elements: [], free_texts: [], floor: 0, spare: 0, freed: 0, log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], slots: Slots.new(), internals: [], ranges: Ranges.new(), index: Index.new(), others: Others.new()
+        free_nodes: [], free_elements: [], free_texts: [], floor: 0, spare: 0, freed: 0, log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], files: [[]], owners: [], orphans: [], slots: Slots.new(), internals: [], ranges: Ranges.new(), index: Index.new(), others: Others.new()
     }
 }
 
@@ -403,6 +407,7 @@ priv fn store_text(mut d: Doc, n: nt.base.NodeId, move text: str) {
     let before = std.mem.replace(mut d.texts[node.data.to_u64()], move text)
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(move before) }) }
     d.log.push(.TextSet { node: n })
+    cut_selection(mut d, node.parent)
 }
 
 /// Appends during parsing, where the parser merges adjacent text.
@@ -533,7 +538,11 @@ pub fn Doc.log_style(mut d: Doc, n: nt.base.NodeId, move old: Option<str>) {
 pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, name: nt.base.Atom, move value: str) {
     let node = d.nodes[n.at()]
     if node.kind != .Element { return }
-    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { type_changes(mut d, mut names, n, value) }
+    if name == nt.base.names.FORM && node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.IMG { forget_parser_owner(mut d, n) }
+    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT && type_changes(mut d, n, type_named(value)) is .Some(kept) {
+        d.set_attr(mut names, n, nt.base.names.VALUE, move kept)
+    }
+    if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
     let row = element_row(mut d, n)
     if d.index.is_on { note_old_attr(mut d, n, name) }
     let had = d.elements[row]
@@ -571,6 +580,9 @@ pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     let row = node.data.to_u64()
     let had = d.elements[row]
     let .Some(i) = d.attrs.view(had.attrs).find_index({ a => a.name == name }) else { return }
+    // The new type is `text`, which never moves a value into the attribute.
+    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { let _ = type_changes(mut d, n, .Text) }
+    if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.attrs.view(had.attrs)[i].value.clone()) }) }
     if d.index.is_on { note_old_attr(mut d, n, name) }
     let span = had.attrs
@@ -738,18 +750,21 @@ pub fn Doc.copy_node(mut d: Doc, of: nt.base.NodeId, parent: nt.base.NodeId) -> 
 
 /// The node after `n` in document order, staying inside `root`. It never enters a shadow root or
 /// template contents.
+///
+/// Lookups by id walk the whole document with this. The compiler sometimes leaves the call of `is_none`
+/// in place, which makes them take more than twice as long, so the loops compare the number.
 pub fn Doc.next_in(d: Doc, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
     let node = d.nodes[n.at()]
-    if !node.first.is_none() { return node.first }
+    if node.first.raw != 0 { return node.first }
     d.next_after(n, root)
 }
 
 /// The node after `n` and everything below it, staying inside `root`.
 pub fn Doc.next_after(d: Doc, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
     let at = n
-    while at != root && !at.is_none() {
+    while at != root && at.raw != 0 {
         let node = d.nodes[at.at()]
-        if !node.next.is_none() { return node.next }
+        if node.next.raw != 0 { return node.next }
         at = node.parent
     }
     nt.base.NodeId.none()
@@ -891,9 +906,11 @@ pub fn Doc.detach(mut d: Doc, n: nt.base.NodeId) {
         if d.is_leaf(n) { d.set_flag(n, CONNECTED, false) } else { let _ = set_connected(mut d, n, false) }
         if d.index.is_on { note_removed(mut d, n) }
     }
+    if d.owners.len() > 0 { part_from_forms(mut d, n) }
     if d.is_quiet { return }
     d.log.push(.Removed { parent: node.parent, node: n, next: node.next })
     d.shaped = d.version()
+    cut_selection(mut d, node.parent)
 }
 
 pub fn Doc.set_wrapped(mut d: Doc, n: nt.base.NodeId, on: bool) { d.set_flag(n, WRAPPED, on) }
@@ -941,6 +958,7 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
             d.elements[node.data.to_u64()] = empty_element()
             d.free_elements.push(node.data)
         }
+        if node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.FORM { forget_parser_owner(mut d, id) }
         if node.kind == .Element {
             drop_control(mut d, id)
             drop_said(mut d, id)
