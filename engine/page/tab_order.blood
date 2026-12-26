@@ -1,20 +1,32 @@
 /// Where Tab goes. An open popover isn't a stop at its place in the document: it comes right after the
-/// button that opened it. Follows Blink's core/page/focus_controller.cc, without
-/// frames. The stops of a shadow tree stand where its host is.
+/// button that opened it. What a slot or a shadow host shows is a scope of its own, with its own order
+/// of `tabindex`. Follows Blink's core/page/focus_controller.cc, without frames.
 namespace nt.page
 
 /// An element that Tab may stop at, or one that leads to such elements.
 @derive(Copy)
 priv struct Stop {
     node: nt.base.NodeId
-    /// The invoker of the open popover that it is in, or none. FocusNavigation::FindOwner.
+    /// The slot, the shadow host or the invoker of an open popover whose scope it is in, or none for the
+    /// document's. FocusNavigation::FindOwner.
     owner: nt.base.NodeId
     /// FocusController::AdjustedTabIndex.
     index: i32
-    /// Element::IsKeyboardFocusableSlow.
-    is_real: bool
-    /// Whether the search may answer with it. The place it starts from may be no stop.
+    kind: StopKind
+    /// Whether the search may answer with it or what it leads to. The place it starts from may be no stop.
     counts: bool
+}
+
+@derive(Copy, Eq)
+priv enum StopKind {
+    /// Element::IsKeyboardFocusableSlow.
+    Real
+    /// The same, with a shadow tree, which comes after it.
+    Host
+    /// It can't have focus itself, only what is in its scope: IsNonFocusableFocusScopeOwner.
+    Leads
+    /// Only where the search starts.
+    Place
 }
 
 /// An open popover and the button that opened it.
@@ -46,11 +58,12 @@ priv fn TabOrder.popover_of(t: TabOrder, invoker: nt.base.NodeId) -> nt.base.Nod
 }
 
 priv fn owner_of(p: Page, invoked: [Invoked], n: nt.base.NodeId) -> nt.base.NodeId {
-    if invoked.len() == 0 { return nt.base.NodeId.none() }
     let at = n
     while !at.is_none() {
         for x in invoked { if x.popover == at { return x.invoker } }
-        at = p.doc.parent_or_host(at)
+        let parent = p.doc.flat_parent(at)
+        if parent.is_none() || p.doc.is_html(parent, nt.base.names.SLOT) || p.doc.node(at).parent != parent && !p.doc.shadow(parent).is_none() { return parent }
+        at = parent
     }
     at
 }
@@ -91,16 +104,24 @@ pub fn Page.tab_stop(mut p: Page, backward: bool) -> nt.base.NodeId needs { nt.t
         if at == gap {
             let beside = if backward { first_element(p, at) } else { last }
             start = .Some(t.stops.len())
-            t.stops.push(Stop { node: none, owner: owner_of(p, t.invoked, at), index: index_at(p, beside), is_real: false, counts: false })
+            t.stops.push(Stop { node: none, owner: owner_of(p, t.invoked, at), index: index_at(p, beside), kind: .Place, counts: false })
         }
         if p.doc.kind(at) == .Element {
             last = at
-            let is_real = is_tab_stop(p, mut radios, at) && is_list_stop(mut lists, p, at)
-            // One that can't have focus itself leads to its popover.
-            let leads = !is_real && !t.popover_of(at).is_none()
-            if is_real || leads || at == began {
+            let root = p.doc.shadow(at)
+            // A host that hands focus on is never a stop itself.
+            let hands_on = !root.is_none() && p.doc.node(root).flags & nt.dom.SHADOW_DELEGATES_FOCUS != 0
+            let is_real = !hands_on && is_tab_stop(p, mut radios, at) && is_list_stop(mut lists, p, at)
+            let given = p.tab_index(at) ?? 0
+            let is_scope = hands_on || p.doc.is_html(at, nt.base.names.SLOT) || !root.is_none() || !t.popover_of(at).is_none()
+            if is_real || is_scope || at == began {
                 if at == began { start = .Some(t.stops.len()) }
-                t.stops.push(Stop { node: at, owner: owner_of(p, t.invoked, at), index: if leads { 0 } else { index_at(p, at) }, is_real, counts: is_real || leads })
+                let kind = if is_real { if root.is_none() { StopKind.Real } else { StopKind.Host } } else if is_scope { StopKind.Leads } else { StopKind.Place }
+                // What a host shows is out of reach when a negative `tabindex` keeps Tab from the host.
+                let is_out = !hands_on && !root.is_none() && given < 0 && p.is_focusable(at)
+                let is_free = kind == .Leads && !hands_on && !is_out && !p.doc.is_html(at, nt.base.names.SLOT)
+                let index = if is_free { 0 } else if kind == .Leads { given } else { index_at(p, at) }
+                t.stops.push(Stop { node: at, owner: owner_of(p, t.invoked, at), index, kind, counts: kind != .Place && !is_out })
             }
         }
         at = p.doc.flat_next_in(at, nt.dom.ROOT)
@@ -147,9 +168,11 @@ priv fn TabOrder.within(t: TabOrder, owner: nt.base.NodeId, from: Option<u64>, d
     let at = t.next(owner, from)
     while at is .Some(i) {
         let s = t.stops[i]
-        if s.is_real { return s.node }
-        let inner = if depth < t.invoked.len() { t.within(s.node, .None, depth + 1) } else { nt.base.NodeId.none() }
+        // Going back, what a host shows comes before the host.
+        let has_inner = s.kind == .Leads || s.kind == .Host && t.backward
+        let inner = if has_inner && depth < t.stops.len() { t.within(s.node, .None, depth + 1) } else { nt.base.NodeId.none() }
         if !inner.is_none() { return inner }
+        if s.kind != .Leads { return s.node }
         at = t.next(owner, at)
     }
     nt.base.NodeId.none()
@@ -159,7 +182,7 @@ priv fn TabOrder.within(t: TabOrder, owner: nt.base.NodeId, from: Option<u64>, d
 priv fn TabOrder.across(t: TabOrder, from: u64) -> nt.base.NodeId {
     let here = t.stops[from]
     let found = nt.base.NodeId.none()
-    if !t.backward && !t.popover_of(here.node).is_none() { found = t.within(here.node, .None, 0) }
+    if !t.backward && (here.kind == .Host || !t.popover_of(here.node).is_none()) { found = t.within(here.node, .None, 0) }
     if found.is_none() { found = t.within(here.owner, .Some(from), 0) }
     if t.backward {
         // A button comes after what is in its popover, going back.
@@ -170,12 +193,12 @@ priv fn TabOrder.across(t: TabOrder, from: u64) -> nt.base.NodeId {
             found = inner
         }
     }
-    // Past the end of a popover it goes on at the button.
+    // Past the end of a scope it goes on at its owner.
     let owner = here.owner
-    for _ in 0..t.invoked.len() {
+    for _ in 0..t.stops.len() {
         if !found.is_none() || owner.is_none() { break }
         let .Some(i) = t.stops.find_index({ s => s.node == owner }) else { break }
-        if t.backward && t.stops[i].is_real { return owner }
+        if t.backward && t.stops[i].kind != .Leads { return owner }
         owner = t.stops[i].owner
         found = t.within(owner, .Some(i), 0)
     }
