@@ -360,6 +360,7 @@ struct nt_v8_rt {
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;

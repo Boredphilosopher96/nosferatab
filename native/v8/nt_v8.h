@@ -122,8 +122,9 @@ NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
-// Collects if the heap is large and has grown by half since the last full collection.
-NT_API void nt_v8_tidy(nt_v8_rt *);
+// For a heap that is large and has grown by half since the last time: starts a collection that runs beside
+// scripts, or does all that nt_v8_collect does if `fully`.
+NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
 /* Gives the memory back to the system that malloc keeps after it was freed, if a collection has made V8's
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */

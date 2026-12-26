@@ -3177,14 +3177,20 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = heap_size(rt);
+  rt->live = rt->cleaned = heap_size(rt);
 }
-// A collection takes as long as marking what is alive, so there has to be enough to gain.
-void nt_v8_tidy(nt_v8_rt *rt) {
+// A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
+// nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
+// on a heavy page a second of processor time, and a quarter more for the next steps. So for a short pause V8
+// marks on its other threads and tidies up in its own tasks.
+void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  size_t now = heap_size(rt);
-  if (now > 64 << 20 && now > rt->live + rt->live / 2) nt_v8_collect(rt);
+  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->live;
+  if (now <= 64 << 20 || now <= before + before / 2) return;
+  if (fully) return nt_v8_collect(rt);
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
+  rt->live = now;
 }
 void nt_v8_give_back(nt_v8_rt *rt) {
   if (!std::exchange(rt->dropped_much, false)) return;

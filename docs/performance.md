@@ -211,6 +211,12 @@ frames as Playwright does, and takes a screenshot. Linux x64, median, ms:
 | Hover a chart | 34 | 10 | 150 | Two ticks of a 60 Hz display that nobody looks at |
 | Scroll the table | 33 | 15 | 134 | The same, and a full garbage collection after every pause: 22 to 45% of a step's instructions |
 
+An agent also thinks between its steps. After 2 s of that a page above 64 MB used to get V8's most thorough
+collection, which repeats itself until it finds nothing more, and forgets what V8 has learned about the code. With
+50,000 rows and pauses of 3 s, 14 steps took 28.5 s of processor time, 11.3 of it in the pauses. Chromium took 12. Now V8 only
+starts to mark on its other threads then, and the thorough one waits for 30 s of silence: 14.5 s. The price is memory
+during short pauses, 1,300 MB at most instead of 300 (Chromium 1,650).
+
 None of these was a slow loop. So look for work that nobody needs before you make work faster:
 
 - **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page's clock moves on to the
