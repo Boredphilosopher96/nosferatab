@@ -1,22 +1,12 @@
 /* Images for the replayer. Nothing here is visible outside the library. */
 #pragma once
 #include <cstdint>
-#include <mutex>
 #include <vector>
 
 #include "include/codec/SkEncodedOrigin.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorSpace.h"
-#include "include/core/SkGraphics.h"
 #include "include/core/SkImageInfo.h"
-
-/* Has to come before anything else of Skia: the first caller of SkContexts::GetGlobalSkContext decides
- * whether Skia uses the CPU's wide instructions, and only this one asks for them. Without them drawing is
- * slower and rounds ties in gradients in another way than Chromium. */
-inline void start_skia() {
-  static std::once_flag once;
-  std::call_once(once, SkGraphics::Init);
-}
 
 inline SkImageInfo pixel_info(int w, int h) {
   static_assert(kN32_SkColorType == kRGBA_8888_SkColorType, "Skia's fast paths and the documented order must agree");

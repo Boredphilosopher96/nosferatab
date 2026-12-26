@@ -127,7 +127,7 @@ std::atomic<uint64_t> given_back;  // the last drawing after which that was done
 #endif
 
 // Never destroyed, because threads may still draw while the process exits.
-Store &store() { start_skia(); static auto *s = new Store; return *s; }
+Store &store() { static auto *s = new Store; return *s; }
 
 std::unique_ptr<SkCodec> codec_of(sk_sp<SkData> bytes) {
   static constexpr SkCodecs::Decoder kDecoders[] = {SkPngDecoder::Decoder(), SkJpegDecoder::Decoder(), SkWebpDecoder::Decoder(),
