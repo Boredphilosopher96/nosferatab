@@ -387,19 +387,6 @@ priv fn set_ready(h: Host, ready: nt.page.Ready) needs { Js } {
     if document is .Some(node) { let _ = fire(h, .Node { node }, EVENT, nt.base.names.READYSTATECHANGE, Init {}) }
 }
 
-/// Ends the load where it is, without the events of its end. Document::CancelParsing.
-fn halt_load(h: Host) needs { Js } {
-    let was_loading = h.realm() { mut r =>
-        if r.loader.phase is .Idle | .Done { return false }
-        r.loader.phase = .Done
-        r.loader.is_halted = true
-        r.loader.blocking = .None
-        r.loader.waiting.clear()
-        true
-    }
-    if was_loading == .Some(true) { set_ready(h, .Complete) }
-}
-
 /// Whether nobody will hear that the document has loaded, since a script stopped it.
 pub fn is_halted(h: Host) -> bool { h.realm({ mut r => r.loader.is_halted }) ?? false }
 
@@ -436,7 +423,7 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 }
                 some
             }
-            if open || waiting == .Some(true) || subframes_are_loading(h) || waits_for_letters(h) { return false }
+            if open || waiting == .Some(true) || subframes_are_loading(h) || subframe_hosts(h).any({ x => awaits_script_url(x) }) || waits_for_letters(h) { return false }
             let _ = h.realm({ mut r => r.loader.phase = .Done })
             // Not after a script has scrolled: ElementFragmentAnchor::DidScroll.
             if !go_back_to_place(h, true) { let _ = go_to_fragment(h, h.page.with({ mut p => p.window().y == 0.0 }) == .Some(true)) }
@@ -446,11 +433,15 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
             load_drawings(h)
             let _ = fire(h, .Window, EVENT, nt.base.names.LOAD, Init {})
             reach(h, .LoadEnd)
-            tell_frame_loaded(h)
+            let is_told = tell_frame_loaded(h)
             if is_gone(h) { return true }
             let _ = fire(h, .Window, PAGE_TRANSITION_EVENT, nt.base.names.PAGESHOW, Init { bubbles: true, cancelable: true })
             let _ = h.with_web({ mut w => w.history.shown = true })
             start_refresh(h)
+            // The page around may have waited only for this. Its `load` comes in the same task, as in FrameLoader::DidFinishNavigation.
+            if is_told && around(h) is .Some(a) {
+                if a.host.realm({ mut r => r.loader.phase == .Resources && r.loader.running == 0 }) == .Some(true) { let _ = advance_load(a.host) }
+            }
             true
         }
     }
@@ -485,6 +476,9 @@ fn frames_are_held(h: Host) -> bool {
     h.page.with({ mut p => p.is_held({ n => waiting.contains(n) }) }) ?? false
 }
 
+/// False once `window.stop()` ended it.
+priv fn is_parsing(h: Host) -> bool { h.realm({ mut r => r.loader.is_parsing() }) ?? false }
+
 priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     let state = h.realm() { mut r =>
         match r.loader.blocking {
@@ -496,7 +490,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     let blocked = h.realm({ mut r => std.mem.replace(mut r.loader.blocking, .None) })
     if blocked is .Some(.Some(w)) {
         checkpoint(h)
-        if !execute_parsed(h, w.script) { return true }
+        if !execute_parsed(h, w.script) || !is_parsing(h) { return true }
     }
     while true {
         let .Some(progress) = h.page.with({ mut p => p.advance() }) else { return false }
@@ -504,6 +498,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
         settle_page(h)
         let _ = h.with_web({ mut w => w.history.parsing = false })
         checkpoint(h)
+        if !is_parsing(h) { return true }
         match progress {
             .NeedInput => return false
             .Custom => make_parsed(h, false)
@@ -518,7 +513,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 return true
             }
             .Script { node, line } => {
-                if !run_parsed(h, node, line, false) { return true }
+                if !run_parsed(h, node, line, false) || !is_parsing(h) { return true }
                 // Chromium's parser gives way between scripts, so what a media element has to do comes before the next one.
                 if h.realm({ mut r => r.jobs.get(0) is .Some(.Web { job: .Step { .. } }) }) == .Some(true) { return true }
             }
@@ -646,6 +641,25 @@ pub fn open_document(c: Call) needs { Js, nt.text.Shaper } {
         r.loader.openings += 1
     }
     settle_page(h)
+}
+
+/// `window.stop()` while the document loads: what is there stays, and `load` never comes. After Blink's
+/// FrameLoader::StopAllLoaders and Document::CancelParsing.
+fn abandon_load(h: Host) needs { Js, nt.text.Shaper } {
+    let is_open = h.realm() { mut r =>
+        if r.loader.phase is .Idle | .Done { return false }
+        r.loader.phase = .Done
+        r.loader.is_halted = true
+        r.loader.blocking = .None
+        r.loader.waiting.clear()
+        r.loader.openings += 1
+        r.keep_jobs({ j => !(j is .Script { .. } | .Streamed { .. }) })
+        true
+    }
+    if is_open != .Some(true) { return }
+    let _ = h.page.with({ mut p => p.abandon() })
+    settle_page(h)
+    set_ready(h, .Complete)
 }
 
 /// How often `document.open` started the document over, each time with a load of its own.

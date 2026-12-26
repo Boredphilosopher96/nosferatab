@@ -5,12 +5,17 @@ export const FIRST = ['dom', 'html/dom', 'html/semantics', 'html/canvas', 'css/c
 
 export const areaOf = (url, areas) => areas.filter((a) => url.startsWith(`/${a}/`)).sort((a, b) => b.length - a.length)[0] ?? url.split('/')[1];
 
+// Some checks have the test server's ports in their names, and those differ from run to run.
+const portless = (name) => name.replace(/(\.test|localhost|127\.0\.0\.1):\d+/g, '$1');
+
 // The checks of one result that pass: its subtests, or the picture or survival as a whole.
 export function passes(result) {
   if (!result) return [];
-  if (result.tests) return Object.keys(result.tests).filter((k) => result.tests[k] === 'PASS');
+  if (result.tests) return Object.keys(result.tests).filter((k) => result.tests[k] === 'PASS').map(portless);
   return result.status === 'PASS' ? [''] : [];
 }
+
+const state = (all, name) => Object.entries(all ?? {}).find(([k]) => portless(k) === name)?.[1];
 
 export function compareRuns(theirs, ours, areas) {
   const rows = new Map(), missing = [];
@@ -28,7 +33,7 @@ export function compareRuns(theirs, ours, areas) {
     if (!lost.length) row.filesOk++;
     if (reference.tests) { row.checks += want.length; row.checksOk += want.length - lost.length; }
     else { row.pictures++; if (!lost.length) row.picturesOk++; }
-    if (lost.length) missing.push({ url, area, status: mine.status, message: mine.message, of: want.length, lost: lost.map((k) => [k, mine.tests?.[k] ?? 'MISSING', mine.why?.[k] ?? '']) });
+    if (lost.length) missing.push({ url, area, status: mine.status, message: mine.message, of: want.length, lost: lost.map((k) => [k, state(mine.tests, k) ?? 'MISSING', state(mine.why, k) ?? '']) });
   }
   return { rows: [...rows.values()], missing };
 }
