@@ -39,7 +39,7 @@ turns it off.
 | Tool | Answer |
 |---|---|
 | `open` | Status, title, console errors, failed requests, time to load, ledger |
-| `act` | A click, hover, fill, key press or scroll. Waits until the target can be used, as Playwright does. Replies with the lines of the snapshot that changed |
+| `act` | A click, hover, fill, key press, scroll or drag from one element to another. Waits until the target can be used, as Playwright does. Replies with the lines of the snapshot that changed |
 | `snapshot` | The accessibility tree as an indented outline with references such as `e12` |
 | `screenshot` | A PNG of the viewport, page or one element, with `exact` or the list of gaps |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
