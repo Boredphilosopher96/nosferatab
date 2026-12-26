@@ -64,7 +64,7 @@ async function count(loads) {
   for (let i = 0; i < loads; i++) {
     await page.create();
     await page.goto(url);
-    await page.until("document.querySelector('#price').textContent === '$24.50' && document.querySelectorAll('#reviews h4').length === 10");
+    await page.until("document.querySelector('#price')?.textContent === '$24.50' && document.querySelectorAll('#reviews h4').length === 10");
     await page.destroy();
   }
   page.send('Browser.close', {}, null).catch(() => {});
