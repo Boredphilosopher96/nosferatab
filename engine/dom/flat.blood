@@ -10,6 +10,9 @@ namespace nt.dom
 /// A slot and the children of its host that it shows. Without any, it shows its own children.
 priv struct SlotRow { slot: nt.base.NodeRef, host: nt.base.NodeRef, name: str, nodes: Vec<nt.base.NodeId> }
 
+/// What a script gave a slot with `slot.assign()`, whether or not the nodes are in place for it.
+priv struct ManualRow { slot: nt.base.NodeRef, nodes: Vec<nt.base.NodeRef> }
+
 @derive(Copy)
 priv struct SlotPlace { row: u32, index: u32 }
 
@@ -22,12 +25,18 @@ pub struct Slots {
     fillings: std.Map<u32, u32>
     /// Something changed that can move a child to another slot.
     stale: bool
+    /// Slots to tell about a change that comparing the assignments can miss: one undone since, or one of what
+    /// an empty slot shows instead.
+    signals: Vec<nt.base.NodeRef>
+    manual: Vec<ManualRow>
+    /// By node, the slot whose row in `manual` it is in.
+    manual_of: std.Map<u32, nt.base.NodeRef>
 }
 priv fn no_slot() -> SlotRow {
     let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     SlotRow { slot: none, host: none, name: "", nodes: [] }
 }
-pub fn Slots.new() -> Slots { Slots { roots: [], rows: [no_slot()], places: std.Map.new(), fillings: std.Map.new(), stale: false } }
+pub fn Slots.new() -> Slots { Slots { roots: [], rows: [no_slot()], places: std.Map.new(), fillings: std.Map.new(), stale: false, signals: [], manual: [], manual_of: std.Map.new() } }
 
 /// What [[Doc.assign_slots]] changed.
 pub struct Reassigned {
@@ -38,11 +47,115 @@ pub struct Reassigned {
 }
 
 /// Notes that `child` is about to come to `parent`, or to leave it.
-priv fn touch_slots(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
-    if d.slots.stale || d.slots.roots.is_empty() { return }
+@inline priv fn touch_slots(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, leaves: bool) {
+    if !d.slots.roots.is_empty() { touch_known(mut d, parent, child, leaves) }
+}
+
+priv fn touch_known(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, leaves: bool) {
     let c = d.nodes[child.at()]
+    let up = d.nodes[parent.at()]
+    if leaves { signal_leaving(mut d, parent, child) }
+    if is_slot(up) && up.flags & FILLED == 0 && d.nodes[top_of(d, parent).at()].kind == .ShadowRoot { signal(mut d, parent) }
+    if d.slots.stale { return }
     // Slots that come in a larger tree are found by the next assignment, so any subtree counts.
     if !c.first.is_none() || c.kind == .Element && c.name == nt.base.names.SLOT || !d.shadow(parent).is_none() { d.slots.stale = true }
+}
+
+priv fn is_slot(n: Node) -> bool { n.kind == .Element && n.name == nt.base.names.SLOT && n.ns == .Html }
+
+priv fn top_of(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !d.nodes[at.at()].parent.is_none() { at = d.nodes[at.at()].parent }
+    at
+}
+
+priv fn signal(mut d: Doc, slot: nt.base.NodeId) {
+    let r = d.handle(slot)
+    let len = d.slots.signals.len()
+    if len == 0 || d.slots.signals[len - 1] != r { d.slots.signals.push(r) }
+}
+
+/// Tells the slots that lose nodes because `child` leaves, also those that got them since the last assignment.
+priv fn signal_leaving(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
+    let c = d.nodes[child.at()]
+    if c.flags & SLOTTED != 0 {
+        let slot = d.assigned_slot(child)
+        if !slot.is_none() { signal(mut d, slot) }
+    } else if d.slots.stale && (c.kind == .Element || c.kind == .Text) && !d.shadow(parent).is_none() {
+        let root = d.shadow(parent)
+        let at = d.nodes[root.at()].first
+        while !at.is_none() {
+            if is_slot(d.nodes[at.at()]) && takes(d, root, at, child) {
+                signal(mut d, at)
+                break
+            }
+            at = d.next_in(at, root)
+        }
+    }
+    if c.kind != .Element || c.first.is_none() && !is_slot(c) { return }
+    let root = top_of(d, parent)
+    if d.nodes[root.at()].kind != .ShadowRoot { return }
+    let host = d.host(root)
+    let at = child
+    while !at.is_none() {
+        let n = d.nodes[at.at()]
+        if is_slot(n) {
+            let fills = n.flags & FILLED != 0
+            if !fills && d.slots.stale {
+                let of_host = d.nodes[host.at()].first
+                while !of_host.is_none() && !fills {
+                    fills = takes(d, root, at, of_host)
+                    of_host = d.nodes[of_host.at()].next
+                }
+            }
+            if fills { signal(mut d, at) }
+        }
+        at = d.next_in(at, child)
+    }
+}
+
+/// Whether `slot` asks for this child of the host. Another slot of its name may still come first.
+priv fn takes(d: Doc, root: nt.base.NodeId, slot: nt.base.NodeId, child: nt.base.NodeId) -> bool {
+    let n = d.nodes[child.at()]
+    if d.nodes[root.at()].flags & SHADOW_MANUAL_SLOTS != 0 { return d.manual_slot(child) == slot }
+    if n.kind != .Element && n.kind != .Text { return false }
+    let wanted: view str = if n.kind == .Element { d.attr(child, nt.base.names.SLOT) ?? "" } else { "" }
+    (d.attr(slot, nt.base.names.NAME) ?? "") == wanted
+}
+
+/// The slot that a script gave this node to, wherever the two are now.
+priv fn Doc.manual_slot(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let .Some(slot) = d.slots.manual_of.lookup(n.raw) else { return nt.base.NodeId.none() }
+    for r in d.slots.manual {
+        if r.slot != slot { continue }
+        if !r.nodes.contains(d.handle(n)) { return nt.base.NodeId.none() }
+        return d.resolve(slot) ?? nt.base.NodeId.none()
+    }
+    nt.base.NodeId.none()
+}
+
+/// `slot.assign(...nodes)`: the slot shows these children of its host, in this order. A node given to
+/// another slot before leaves that one.
+pub fn Doc.assign_by_hand(mut d: Doc, slot: nt.base.NodeId, nodes: [nt.base.NodeId]) {
+    let to = d.handle(slot)
+    // Rows of slots that are gone go too.
+    let rows: Vec<ManualRow> = []
+    for r in std.mem.take(mut d.slots.manual) {
+        if r.slot != to && d.resolve(r.slot) is .Some(_) { rows.push(r.clone()) } else { for n in r.nodes { let _ = d.slots.manual_of.remove(n.node.raw) } }
+    }
+    let taken: Vec<nt.base.NodeRef> = []
+    for n in nodes {
+        let node = d.handle(n)
+        if d.slots.manual_of.lookup(n.raw) is .Some(from) {
+            if from == to { continue }
+            for i in 0..rows.len() { if rows[i].slot == from { rows[i].nodes.retain({ (x: nt.base.NodeRef) -> bool => x != node }) } }
+        }
+        let _ = d.slots.manual_of.insert(n.raw, to)
+        taken.push(node)
+    }
+    if !taken.is_empty() { rows.push(ManualRow { slot: to, nodes: move taken }) }
+    d.slots.manual = move rows
+    d.slots.stale = true
 }
 
 priv fn touch_slot_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
@@ -57,11 +170,12 @@ priv fn touch_root(mut d: Doc, root: nt.base.NodeId) {
 }
 
 /// Whether [[Doc.assign_slots]] has something to do.
-@inline pub fn Doc.slots_are_stale(d: Doc) -> bool { d.slots.stale }
+@inline pub fn Doc.slots_are_stale(d: Doc) -> bool { d.slots.stale || !d.slots.signals.is_empty() }
 
 /// Brings the slots up to date. An empty answer is by far the most common one.
 pub fn Doc.assign_slots(mut d: Doc) -> Reassigned {
     let out = Reassigned { hosts: [], slots: [] }
+    for r in std.mem.take(mut d.slots.signals) { if d.resolve(r) is .Some(s) { out.slots.push(s) } }
     if !d.slots.stale { return out }
     d.slots.stale = false
     let old = std.mem.take(mut d.slots.rows)
@@ -126,6 +240,15 @@ priv fn fill_slots(mut d: Doc, root: nt.base.NodeId) {
         at = d.next_in(at, root)
     }
     if d.slots.rows.len() == first { return }
+    if d.nodes[root.at()].flags & SHADOW_MANUAL_SLOTS != 0 {
+        if d.slots.manual.is_empty() { return }
+        for r in first..d.slots.rows.len() {
+            let given: Vec<nt.base.NodeRef> = []
+            for m in d.slots.manual { if m.slot == d.slots.rows[r].slot { given = m.nodes.clone() } }
+            for g in given { if d.resolve(g) is .Some(child) { if d.nodes[child.at()].parent == host { fill_slot(mut d, r, child) } } }
+        }
+        return
+    }
     // Rows by name, then in tree order. A page picks the names, so this sorts instead of hashing.
     let sorted: Vec<u64> = [i for i in first..d.slots.rows.len()]
     sorted.sort_by({ (a: u64, b: u64) -> Ordering =>
@@ -138,19 +261,23 @@ priv fn fill_slots(mut d: Doc, root: nt.base.NodeId) {
         if n.kind == .Element || n.kind == .Text {
             let name: view str = if n.kind == .Element { d.attr(child, nt.base.names.SLOT) ?? "" } else { "" }
             if find_slot(d.slots.rows, sorted, name) is .Some(r) {
-                let row = r.to_u32()
-                let slot = d.slots.rows[r].slot.node
-                let _ = d.slots.places.insert(child.raw, SlotPlace { row, index: d.slots.rows[r].nodes.len().to_u32() })
-                if d.slots.rows[r].nodes.is_empty() {
-                    let _ = d.slots.fillings.insert(slot.raw, row)
-                    d.set_flag(slot, FILLED, true)
-                }
-                d.slots.rows[r].nodes.push(child)
-                d.set_flag(child, SLOTTED, true)
+                fill_slot(mut d, r, child)
             }
         }
         child = n.next
     }
+}
+
+priv fn fill_slot(mut d: Doc, r: u64, child: nt.base.NodeId) {
+    let row = r.to_u32()
+    let slot = d.slots.rows[r].slot.node
+    let _ = d.slots.places.insert(child.raw, SlotPlace { row, index: d.slots.rows[r].nodes.len().to_u32() })
+    if d.slots.rows[r].nodes.is_empty() {
+        let _ = d.slots.fillings.insert(slot.raw, row)
+        d.set_flag(slot, FILLED, true)
+    }
+    d.slots.rows[r].nodes.push(child)
+    d.set_flag(child, SLOTTED, true)
 }
 
 /// The first row of this name.
@@ -169,6 +296,9 @@ pub fn Doc.assigned_slot(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
     if d.nodes[n.at()].flags & SLOTTED == 0 { return nt.base.NodeId.none() }
     match try d.slots.places.get(n.raw) { .Ok(p) => d.slots.rows[p.row.to_u64()].slot.node, .Err(_) => nt.base.NodeId.none() }
 }
+
+/// Whether a slot shows this child of a shadow host.
+@inline pub fn Doc.is_slotted(d: Doc, n: nt.base.NodeId) -> bool { d.nodes[n.at()].flags & SLOTTED != 0 }
 
 /// The nodes that a slot shows in place of its own children.
 pub fn Doc.assigned_nodes(d: Doc, slot: nt.base.NodeId) -> [nt.base.NodeId] {
