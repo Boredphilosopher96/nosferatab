@@ -124,6 +124,12 @@ What it needs from us, in order:
 5. **`Network` and `Fetch`** for `page.route`, then `Page.captureScreenshot`, `Emulation`,
    `Accessibility`, `Page.startScreencast`.
 
+**Where does the time of a test go?** `browser.startTracing(page)` and `browser.stopTracing()` record a
+trace, and the Performance panel of Chrome DevTools opens it. It holds the work of the page's thread:
+parsing, scripts, timers, events, style, layout, paint, V8's samples, layout shifts and the largest
+content. It has no screenshots and no network track. One connection records one page at a time.
+`agent/driver/trace.blood` writes the events.
+
 A command we don't support gets an error that names it, never an empty success. Success is measured
 with a set of ordinary Playwright scripts that must pass on both browsers.
 
