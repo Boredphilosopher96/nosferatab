@@ -229,10 +229,6 @@ struct Names {
 };
 
 // The worlds of one page. Node and object ids mean something only within one.
-// Where a page claims to be. Empty is where the process is.
-struct Whereabouts {
-  std::string locale, zone;
-};
 struct Group {
   uint32_t id, open = 0;
   nt_v8_page page;  // goes with every call from its scripts
@@ -243,7 +239,6 @@ struct Group {
   std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
   std::deque<Import> imports;
-  Whereabouts where;
 };
 struct Frame {
   const Method *method;  // or NULL for a plain function
@@ -386,20 +381,12 @@ struct nt_v8_rt {
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
-  Whereabouts where;   // what ICU's defaults are set to
-  bool moves = false;  // a group has whereabouts of its own
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
-
-// ICU has one default locale and time zone. Whoever enters a world calls this first.
-void nt_move(nt_v8_rt *, const Whereabouts &);
-inline void nt_settle(nt_v8_rt *rt, World *w) {
-  if (rt->moves) nt_move(rt, w->group->where);
-}
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();

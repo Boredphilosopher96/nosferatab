@@ -162,7 +162,6 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
-  if (auto g = rt->groups.find(group); rt->moves && g != rt->groups.end()) nt_move(rt, g->second->where);
   std::string cbor;
   if (nt_to_cbor(json, len, &cbor)) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(cbor.data(), cbor.size()));
   Wide text(iso, json, len);

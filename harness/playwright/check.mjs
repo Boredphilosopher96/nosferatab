@@ -1,0 +1,51 @@
+// Runs a plain `npx playwright test` project with Nosferatab and checks what it leaves behind:
+//
+//   npm ci --prefix harness/playwright && (cd harness/playwright && npx playwright install ffmpeg)
+//   node harness/playwright/check.mjs out/nosferatab
+//
+// With Chromium's path it checks that the project itself is right. The runner sets a locale, takes
+// pictures of failures, records videos and keeps traces, all of which scripts that only use the library
+// don't ask for.
+import { spawnSync } from 'node:child_process'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import '../runner/lib/paths.mjs'
+
+const HERE = import.meta.dirname
+const FLAKY = 'passes on the second try'
+const browser = path.resolve(process.argv[2] ?? 'out/nosferatab')
+assert(fs.existsSync(browser), `there is no browser at ${browser}`)
+fs.rmSync(path.join(HERE, 'out'), { recursive: true, force: true })
+const run = spawnSync('npx', ['playwright', 'test'], {
+  cwd: HERE, stdio: 'inherit', timeout: 300_000, env: { ...process.env, BROWSER: browser },
+})
+assert.equal(run.status, 0, 'the tests failed')
+
+const report = JSON.parse(fs.readFileSync(path.join(HERE, 'out', 'report.json'), 'utf8'))
+const tests = []
+const collect = (suite) => {
+  for (const s of suite.specs ?? []) for (const t of s.tests) tests.push({ title: s.title, results: t.results })
+  for (const s of suite.suites ?? []) collect(s)
+}
+report.suites.forEach(collect)
+assert.equal(report.stats.unexpected, 0)
+assert.equal(report.stats.skipped, 0)
+const again = tests.filter((t) => t.results.length > 1).map((t) => t.title)
+assert.deepEqual(again, [FLAKY], 'only one test is meant to need a second try')
+
+const [first, second] = tests.find((t) => t.title === FLAKY).results
+const file = (result, name) => {
+  const a = result.attachments.find((x) => x.name === name)
+  assert(a?.path, `the ${name} is missing`)
+  return fs.readFileSync(a.path)
+}
+const picture = file(first, 'screenshot')
+assert.deepEqual([picture.readUInt32BE(16), picture.readUInt32BE(20)], [1280, 720], 'the picture has the size of the window')
+const video = file(first, 'video')
+assert.equal(video.readUInt32BE(0), 0x1a45dfa3, 'the video is a WebM file')
+assert(video.length > 2000, `the video has only ${video.length} bytes`)
+// The names in a zip archive are plain text.
+const trace = file(second, 'trace').toString('latin1')
+for (const part of ['.trace', '.network', 'resources/', '.jpeg']) assert(trace.includes(part), `the trace has no ${part}`)
+console.log(`ok: ${tests.length} tests, with a picture, a video and a trace of the one that failed first`)

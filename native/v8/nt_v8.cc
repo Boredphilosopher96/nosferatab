@@ -31,8 +31,6 @@ const void *v8__FunctionTemplate__New(v8::Isolate *, v8::FunctionCallback, const
                                       v8::SideEffectType, const v8::CFunction *, size_t);
 const void *v8__Module__CreateSyntheticModule(v8::Isolate *, const void *name, size_t count, const void *exports[], v8::Module::SyntheticModuleEvaluationSteps);
 v8::ArrayBuffer::Allocator *v8__ArrayBuffer__Allocator__NewDefaultAllocator();
-void icu_set_default_locale(const char *);
-bool icu_set_default_time_zone(const char *);
 }
 
 namespace {
@@ -51,7 +49,6 @@ constexpr v8::EmbedderDataTypeTag kTag = 1;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
 constexpr uint32_t kSelfTemp = UINT32_MAX;  // in place of an index: what the current call is made on
-constexpr char kLocale[] = "en-US";
 
 v8::Platform *g_platform;
 v8::ArrayBuffer::Allocator *g_allocator;
@@ -2935,26 +2932,11 @@ Group *group_at(nt_v8_rt *rt, uint32_t id) {
   return g == rt->groups.end() ? nullptr : g->second.get();
 }
 
-void nt_move(nt_v8_rt *rt, const Whereabouts &to) {
-  if (rt->where.locale != to.locale) {
-    icu_set_default_locale(to.locale.empty() ? kLocale : to.locale.c_str());
-    rt->iso->LocaleConfigurationChangeNotification();
-    rt->where.locale = to.locale;
-  }
-  if (rt->where.zone != to.zone) {
-    // nt_v8_place has checked the zone.
-    if (!to.zone.empty()) icu_set_default_time_zone(to.zone.c_str());
-    rt->iso->DateTimeConfigurationChangeNotification(to.zone.empty() ? v8::Isolate::TimeZoneDetection::kRedetect : v8::Isolate::TimeZoneDetection::kSkip);
-    rt->where.zone = to.zone;
-  }
-}
-
 // What every operation that can throw starts with.
 #define NT_TRY(rt, world)                       \
   Enter enter(rt);                              \
   v8::Isolate *iso = (rt)->iso;                 \
   World *w = nt_world(rt, world);               \
-  nt_settle(rt, w);                             \
   Local<v8::Context> cx = w->context.Get(iso);  \
   v8::Context::Scope in_context(cx);            \
   v8::TryCatch tc(iso)
@@ -3026,8 +3008,6 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     v8::V8::InitializePlatform(g_platform);
     v8::V8::Initialize();
     g_allocator = v8__ArrayBuffer__Allocator__NewDefaultAllocator();
-    // `navigator.language` says so whatever the environment has.
-    icu_set_default_locale(kLocale);
   });
 }
 
@@ -3181,21 +3161,6 @@ int32_t nt_v8_run_task(nt_v8_rt *rt) {
 }
 int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
 void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
-int32_t nt_v8_place(nt_v8_rt *rt, uint32_t group, const uint8_t *locale, size_t locale_len, const uint8_t *zone, size_t zone_len) {
-  Group *g = group_at(rt, group);
-  if (!g) return 0;
-  Whereabouts to{std::string(reinterpret_cast<const char *>(locale), locale_len), std::string(reinterpret_cast<const char *>(zone), zone_len)};
-  Enter e(rt);
-  // The way to ask ICU about a zone is to try it. After that no other one may stay in V8's cache.
-  if (!to.zone.empty() && to.zone != rt->where.zone) {
-    if (!icu_set_default_time_zone(to.zone.c_str())) return 0;
-    rt->iso->DateTimeConfigurationChangeNotification(v8::Isolate::TimeZoneDetection::kSkip);
-    rt->where.zone = to.zone;
-  }
-  g->where = std::move(to);
-  rt->moves = rt->moves || !g->where.locale.empty() || !g->where.zone.empty();
-  return 1;
-}
 void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
@@ -3853,7 +3818,6 @@ void nt_v8_finish_import(nt_v8_rt *rt, nt_v8_val request, nt_v8_val module) {
   Local<v8::Promise::Resolver> d = request_of(rt, request);
   Local<v8::Context> cx;
   if (d.IsEmpty() || !d.As<v8::Object>()->GetCreationContext(iso).ToLocal(&cx) || !world_of(cx)) return;
-  nt_settle(rt, world_of(cx));
   v8::Context::Scope cs(cx);
   v8::TryCatch tc(iso);
   Local<v8::Module> m = module_at(rt, module);

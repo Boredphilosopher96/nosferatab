@@ -17,7 +17,8 @@ pub struct Info {
 /// A message to send on a connection.
 pub struct Outgoing { pub link: u32, pub bytes: std.bytes.Bytes }
 
-priv struct Context { number: u32, id: str, link: u32, dispose_on_detach: bool, permits: Vec<nt.proto.Permit> }
+/// `is_observed` is what its [[Command.Observe]] last said.
+priv struct Context { number: u32, id: str, link: u32, dispose_on_detach: bool, is_observed: bool }
 
 /// A page as drivers see it. Its main frame has the same id.
 priv struct Tab {
@@ -39,9 +40,22 @@ priv struct Tab {
     height: u32
     dpr: f64
     scripts: u32
+    /// What sessions set for its requests.
+    network: NetworkState
+    /// What is open, while a session of it can answer.
+    dialog: Option<nt.proto.DialogKind>
+    /// The target that opened it, or empty, and whether its scripts can reach that.
+    opener: str
+    can_access_opener: bool
+    /// It waits for [[nt.proto.Command.Release]].
+    held: bool
     /// What the last [[nt.proto.Command.WatchWorkers]] said.
     watched: (bool, bool)
 }
+
+/// The request that brought a document has the name of the document, as drivers expect. All others are
+/// known by their number.
+priv struct DocumentRequest { page: u32, request: u64, document: u32 }
 
 @derive(Copy)
 priv struct Milestone { name: Name, at: f64 }
@@ -57,21 +71,36 @@ priv struct Session {
     page: u32
     /// The worker of the page that it is for, or 0.
     worker: u32
-    /// The number of the session that this one was opened from, which hears of its end.
-    parent: u32
     /// Names the session to V8's inspector.
     number: u32
+    /// The number of the session that asked for this one and hears of its end, or 0.
+    parent: u32
     auto_attach: bool
     /// New targets wait for the driver.
     auto_wait: bool
     /// A worker's session has heard from the driver, and has told that the script ran.
     awake: bool
     told_ready: bool
+    /// Whether this page still waits.
+    waits: bool
     discover: bool
     page_events: bool
     lifecycle: bool
+    network: bool
+    /// Gets the requests that match what it asked to pause.
+    fetches: bool
+    patterns: Vec<nt.proto.NetPattern>
+    dom: bool
+    /// The nodes whose children this session was sent, with those children.
+    shown: Map<u64, Vec<nt.proto.NodeInfo>>
+    /// Whether it wants to hear of style sheets.
+    css: bool
+    /// Those it was told about.
+    sheets: Vec<nt.proto.SheetInfo>
     /// Gets the frames of the page's live view.
     casts: bool
+    /// The browser contexts for which it said what happens to downloads, and whether it hears of them.
+    downloads: Vec<(u32, bool)>
 }
 
 /// Who waits for the answer to a page command.
@@ -81,6 +110,10 @@ priv struct Waiting { command: u64, link: u32, session: str, id: i64, wanted: Wa
 priv enum Wanted {
     Empty
     Blob
+    /// The body of an answer, as text if it is text.
+    Body
+    /// Those for some URLs only, if given.
+    Cookies { urls: Option<Vec<str>> }
     Metrics
     Navigated
     /// For createIsolatedWorld.
@@ -91,16 +124,35 @@ priv enum Wanted {
     /// For the DOM domain.
     Node
     Object
+    Document
+    /// The children of this node, as an event.
+    Children
+    /// The shown nodes as they are now. Nobody waits for these.
+    Changes
+    /// Whether one number is the answer, instead of a list.
+    Paths { single: bool }
+    Matched
+    InlineStyles
+    Computed
+    /// Tells the session about new sheets, and answers only if it asked.
+    Sheets { asked: bool }
+    SheetText
+    /// The sheet of each edit, as drivers name it.
+    Edited { sheets: Vec<str>, how: Edited }
+    /// The new one of the sheets.
+    AddedSheet
+    Markup
     Quads
     Model
     SignedIn
     History
-    Cookies
     /// The events of a timeline. The caller has its answer already.
     Trace
     /// Nobody waits.
     Nothing
 }
+
+priv enum Edited { Styles, Selector, Rule, Whole }
 
 pub struct Server {
     info: Info
@@ -116,6 +168,10 @@ pub struct Server {
     ended: Vec<u32>
     /// The execution contexts that were announced, by page and name.
     worlds: Vec<KnownWorld>
+    documents: Vec<DocumentRequest>
+    /// Downloads that are not over, with their browser context.
+    downloads: Vec<(str, u32)>
+    observes: bool
     tracers: Vec<Tracer>
     streams: Vec<Stream>
     last_stream: u32
@@ -135,11 +191,11 @@ priv const DEFAULT_CONTEXT: u32 = 1
 
 pub fn Server.new(move info: Info) -> Server {
     let s = Server {
-        info: move info, contexts: [], tabs: [], workers: [], sessions: [], waiting: [], outgoing: [], commands: [], ended: [], worlds: [], tracers: [], streams: [], last_stream: 0
-        last_number: DEFAULT_CONTEXT, last_page: 0, last_link: 0, last_command: 0, closing: false, viewing: .None
+        info: move info, contexts: [], tabs: [], workers: [], sessions: [], waiting: [], outgoing: [], commands: [], ended: [], worlds: [], documents: [], downloads: [], observes: false
+        tracers: [], streams: [], last_stream: 0, last_number: DEFAULT_CONTEXT, last_page: 0, last_link: 0, last_command: 0, closing: false, viewing: .None
     }
     let id = s.make_id('C', DEFAULT_CONTEXT)
-    s.contexts.push(Context { number: DEFAULT_CONTEXT, id, link: 0, dispose_on_detach: false, permits: [] })
+    s.contexts.push(Context { number: DEFAULT_CONTEXT, id, link: 0, dispose_on_detach: false, is_observed: false })
     s
 }
 
@@ -216,7 +272,7 @@ pub fn Server.connect(mut s: Server, path: view str) -> Option<u32> {
     } else if !path.starts_with("/devtools/browser") { return .None }
     s.last_link += 1
     let link = s.last_link
-    let _ = s.open_session(link, page, "")
+    let _ = s.open_session(link, page, "", 0)
     .Some(link)
 }
 
@@ -234,10 +290,10 @@ pub fn Server.disconnect(mut s: Server, link: u32) {
     for id in gone { s.dispose_context(id) }
 }
 
-fn Server.open_session(mut s: Server, link: u32, page: u32, move id: str) -> u32 {
+fn Server.open_session(mut s: Server, link: u32, page: u32, move id: str, parent: u32) -> u32 {
     s.last_number += 1
     let number = s.last_number
-    s.sessions.push(Session { id: move id, link, page, worker: 0, parent: 0, number, auto_attach: false, auto_wait: false, awake: false, told_ready: false, discover: false, page_events: false, lifecycle: false, casts: false })
+    s.sessions.push(Session { id: move id, link, page, worker: 0, parent, number, auto_attach: false, auto_wait: false, awake: false, told_ready: false, waits: false, discover: false, page_events: false, lifecycle: false, network: false, fetches: false, patterns: [], dom: false, shown: Map.new(), css: false, sheets: [], casts: false, downloads: [] })
     number
 }
 
@@ -247,25 +303,42 @@ fn Server.end_session(mut s: Server, i: u64) {
     let casts = s.sessions[i].casts
     let worker = s.sessions[i].worker
     let attaches = s.sessions[i].auto_attach
+    let fetched = s.sessions[i].fetches
+    let heard = s.sessions[i].page_events
+    // What a driver allowed ends with it, as in Chromium.
+    for (context, _) in std.mem.take(mut s.sessions[i].downloads) {
+        if s.contexts.any({ c => c.number == context }) { s.command_in(context, 0, .Downloads { folder: "", by_guid: false }) }
+    }
     let _ = try s.sessions.remove(i)
     // The workers' sessions came through this one.
     while s.sessions.find_index({ x => x.worker != 0 && x.parent == number }) is .Some(k) { s.end_session(k) }
     if page == 0 { return }
     if worker != 0 { return s.leave_worker(page, worker, number) }
     if attaches { s.watch_workers(page) }
+    if heard { s.leave_dialog(page) }
     if casts && !s.sessions.any({ x => x.page == page && x.casts }) { s.command(page, .StopCast) }
+    s.forget_network(page, fetched)
     s.command(page, .Detach { session: number })
+    s.let_go(page)
+    s.update_observing()
 }
 
 /// A command whose answer nobody waits for.
 fn Server.command(mut s: Server, page: u32, move c: nt.proto.Command) {
-    let context = match s.tab_at(page) { .Some(t) => s.tabs[t].context_number, .None => DEFAULT_CONTEXT }
+    s.command_in(match s.tab_at(page) { .Some(t) => s.tabs[t].context_number, .None => DEFAULT_CONTEXT }, page, move c)
+}
+/// Page 0 is for commands to a browser context.
+fn Server.command_in(mut s: Server, context: u32, page: u32, move c: nt.proto.Command) {
     s.last_command += 1
     s.commands.push(nt.proto.Envelope { id: s.last_command, context, page, command: move c })
 }
 
 fn Server.ask(mut s: Server, r: Request, link: u32, page: u32, move c: nt.proto.Command, move wanted: Wanted) {
     s.command(page, move c)
+    s.waiting.push(Waiting { command: s.last_command, link, session: r.session.clone(), id: r.id, wanted: move wanted })
+}
+fn Server.ask_context(mut s: Server, r: Request, link: u32, context: u32, move c: nt.proto.Command, move wanted: Wanted) {
+    s.command_in(context, 0, move c)
     s.waiting.push(Waiting { command: s.last_command, link, session: r.session.clone(), id: r.id, wanted: move wanted })
 }
 
@@ -352,6 +425,7 @@ fn Server.dispatch(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) ->
     let dot = r.method.find(".") ?? 0
     match r.method[0..dot].clone() {
         "Browser" | "Target" | "SystemInfo" => s.browser_call(link, i, r, params_of(bytes))?
+        "Storage" if r.method.ends_with("Cookies") => s.cookie_call(link, i, r, params_of(bytes))?
         "Tracing" | "IO" => s.tracing_call(link, i, r, params_of(bytes))?
         _ => {
             if s.sessions[i].page == 0 { fail no_method(r.method) }

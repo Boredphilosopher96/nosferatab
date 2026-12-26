@@ -119,10 +119,6 @@ NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
-/* Gives the worlds of a group a locale such as "de-DE" and an IANA time zone. Empty is that of the
- * process. Returns 0 if ICU doesn't know the zone, and then nothing changes. ICU has one default for
- * the whole process, which follows the world that runs, so runtimes on other threads see it too. */
-NT_API int32_t nt_v8_place(nt_v8_rt *, uint32_t group, const uint8_t *locale, size_t locale_len, const uint8_t *zone, size_t zone_len);
 NT_API void nt_v8_collect(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
