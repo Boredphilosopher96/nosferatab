@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "nt_v8.h"
@@ -25,11 +26,14 @@ struct World;
 struct Group;
 struct Inspector;
 
-struct Wrapper {
+// What a wrapper's field points to.
+struct Identity {
+  uint32_t iface = 0, id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
+  bool is_node = false;
+};
+struct Wrapper : Identity {
   v8::Global<v8::Object> handle;
   World *world;
-  bool is_node;
-  uint32_t id, extra;  // a node's generation, or an object's interface
 };
 struct Tree {
   v8::Global<v8::Set> members;  // weak
@@ -50,6 +54,7 @@ struct Method {
   double constant;
 };
 struct Interface {
+  Identity blank;              // of a new object whose constructor has not answered yet
   std::string name;
   int32_t parent;
   std::string setup;
@@ -65,6 +70,7 @@ struct Slot {
   uint32_t uses = 1, index = 0;
   bool live = false, root = true;
 };
+struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
 
 struct World {
@@ -151,11 +157,13 @@ struct Watch {
 
 struct nt_v8_rt {
   Watch watch;
-  v8::Isolate *iso;
+  v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
+  uint64_t heap_limit = 0;
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
+  std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
   v8::Global<v8::Context> spare;  // for the next world
@@ -163,9 +171,13 @@ struct nt_v8_rt {
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
+  size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
   Frame *frame = nullptr;
+  std::vector<OwnScript> own_scripts;
+  int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
   Import import;  // the one taken last, for its texts
@@ -185,13 +197,19 @@ void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
 void nt_report_stop(nt_v8_rt *, uint32_t ms);
+// Starts V8 for a runtime that has only noted its worlds so far.
+void nt_wake(nt_v8_rt *);
+inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
+  if (!rt->iso) nt_wake(rt);
+  return rt->iso;
+}
 
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
   nt_v8_rt *rt;
-  explicit Enter(nt_v8_rt *r) : isolate(r->iso), handles(r->iso), rt(r) {
+  explicit Enter(nt_v8_rt *r) : isolate(nt_awake(r)), handles(r->iso), rt(r) {
     if (rt->watch.depth++) return;
     turn();
     if (!nt_watch_awake.load(std::memory_order_relaxed)) nt_watch_wake();

@@ -110,7 +110,6 @@ pub struct Browser {
     priv tabs: Vec<Tab>
     /// The page that runs next.
     priv next: u64
-    priv encoder: nt.capture.Encoder
     /// Oldest first.
     priv queue: Vec<nt.proto.Envelope>
     priv waiting: Vec<Waiting>
@@ -126,6 +125,8 @@ pub struct Browser {
     /// The page that a command may have changed since recordings and live views last looked. They look
     /// on the next turn, so that the answer doesn't wait for the picture.
     priv unshown: Option<u32>
+    /// The last turn went to a command, so the next one belongs to the pages.
+    priv owes_pages: bool
 }
 
 /// What [[Browser.turn]] did.
@@ -141,7 +142,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, encoder: nt.capture.Encoder.new(), queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None }
+    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], films: [], casts: [], unshown: .None, owes_pages: false }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -160,6 +161,9 @@ pub fn Browser.take_replies(mut b: Browser) -> Vec<nt.proto.Reply> { std.mem.tak
 
 /// Hands over the events since the last call, oldest first. They follow the replies of the same turn.
 pub fn Browser.take_events(mut b: Browser) -> Vec<nt.proto.Event> { std.mem.take(mut b.events) }
+
+/// Whether a page of this context has this group number.
+pub fn Browser.owns(b: Browser, group: u32) -> bool { b.tabs.any({ t => t.host.group == group }) }
 
 /// Closes all pages and completes their recordings. The runtime can close after this.
 pub fn Browser.close(mut b: Browser) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } {
@@ -184,8 +188,15 @@ pub fn Browser.wait(b: Browser, until: u64) needs { std.sys.Fs, std.sys.Clock, n
 pub fn Browser.turn(mut b: Browser) -> Turn
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
+    b.options.hosts.set_fetcher(nt.net.Fetcher.token())
     b.show_last()
+    // A client that asks again as soon as it has an answer must not keep the pages from their own work.
+    if b.owes_pages {
+        b.owes_pages = false
+        if b.turn_pages() is .Ran { return .Ran }
+    }
     if b.turn_batch() {
+        b.owes_pages = true
         let _ = b.collect_inspected()
         return .Ran
     }
@@ -200,10 +211,21 @@ pub fn Browser.turn(mut b: Browser) -> Turn
             }
             return .Ran
         }
+        b.owes_pages = true
         b.start(e, .None)
         let _ = b.collect_inspected()
         return .Ran
     }
+    let left = b.turn_pages()
+    // A page of another context can have settled a promise that a session here awaits.
+    if left is .Ran || b.collect_inspected() { return .Ran }
+    left
+}
+
+/// One piece of the pages' own work, each page in its turn.
+priv fn Browser.turn_pages(mut b: Browser) -> Turn
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
     let wake: Option<u64> = .None
     let network = false
     for k in 0..b.tabs.len() {
@@ -221,8 +243,6 @@ pub fn Browser.turn(mut b: Browser) -> Turn
             .Idle => {}
         }
     }
-    // A page of another context can have settled a promise that a session here awaits.
-    if b.collect_inspected() { return .Ran }
     match wake { .Some(until) => .Wait { until, network }, .None => .Idle }
 }
 
@@ -235,7 +255,7 @@ priv fn Browser.turn_batch(mut b: Browser) -> bool
         let (id, page, key) = (b.batches[i].id, b.batches[i].page, b.batches[i].key)
         let next = b.batches[i].next()
         if move next is .Some(command) {
-            b.start(nt.proto.Envelope { id, page, command: move command }, .Some(key))
+            b.start(nt.proto.Envelope { id, context: 0, page, command: move command }, .Some(key))
             return true
         }
         let over: Result<Batch, std.NotFound> = try b.batches.remove(i)
@@ -784,6 +804,8 @@ priv const DOCUMENT_MS: u32 = 300_000
 priv fn Browser.navigate(mut b: Browser, i: u64, url: view str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster } fails { nt.proto.Failure }
 {
+    // Chromium's way to test what happens after a crash.
+    assert url != "chrome://crash"
     let page = b.tabs[i].id
     // Whoever waits for the document before this one waits in vain.
     if b.tabs[i].loading is .Some(l) {

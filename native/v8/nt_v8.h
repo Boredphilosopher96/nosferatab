@@ -48,8 +48,9 @@ typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
- * undefined, or for a property handler that there is no such property. */
-typedef void (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
+ * undefined, or for a property handler that there is no such property. Returns 0 when it could not
+ * finish. The scripts that run are then stopped, up to the outermost call into V8. */
+typedef int32_t (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
 
 typedef struct { uint64_t used, committed, external; } nt_v8_heap;
 /* `value` is what was thrown; the reader drops it. */
@@ -69,6 +70,8 @@ typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure;
 NT_API void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers);
 
 /* A process can have many runtimes, each on a thread of its own. `user` comes back in every call. `heap_limit` 0 leaves V8's own. */
+/* V8 starts with the first operation that needs it. Until then a runtime only notes its interfaces and worlds,
+ * which costs next to nothing. */
 NT_API nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit);
 NT_API void nt_v8_rt_free(nt_v8_rt *);
 NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
@@ -81,6 +84,8 @@ NT_API void nt_v8_terminate(nt_v8_rt *);
 NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
+/* The group whose host call returned 0 last, once. Otherwise -1. */
+NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
@@ -102,7 +107,7 @@ NT_API void nt_v8_interface_setup(nt_v8_rt *, uint32_t iface, const uint8_t *sou
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
 /* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
- * there is one already. Call it while nobody waits. */
+ * nothing was left to do. Also collects closed worlds. Call it while nobody waits. */
 NT_API int32_t nt_v8_prepare(nt_v8_rt *);
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then

@@ -33,7 +33,10 @@ async function serve(roots) {
     if (!cache.has(p)) {
       const [, name, ...rest] = p.split('/');
       const file = roots[name] && path.join(roots[name], ...rest);
-      cache.set(p, file && !rest.includes('..') && fs.existsSync(file) ? fs.readFileSync(file) : null);
+      let body = file && !rest.includes('..') && fs.existsSync(file) ? fs.readFileSync(file) : null;
+      // The crawl's pictures are on GitHub. Only browsers that load images would wait for it.
+      if (body && name === 'demo' && rest[0] === 'amiibo' && p.endsWith('.json')) body = Buffer.from(body.toString().replace(/https:\/\/raw\.githubusercontent\.com[^"]*/g, '/demo/campfire-commerce/images/cart.png'));
+      cache.set(p, body);
     }
     const body = cache.get(p);
     res.writeHead(body ? 200 : 404, { 'content-type': TYPES[path.extname(p)] ?? 'application/octet-stream', 'content-length': body?.length ?? 0 });
@@ -94,6 +97,23 @@ const DOM_WORK = `(() => {
 
 const PAGE_1000 = `(() => { document.head.appendChild(document.createElement('style')).textContent = '.i{display:flex;padding:4px;border:1px solid #ccc}.i.on{padding:12px;background:#fc0}';
   for (let i = 0; i < 500; i++) { const d = document.createElement('div'); d.className = 'i'; d.appendChild(document.createElement('b')).textContent = 'Row ' + i; document.body.appendChild(d); } return document.querySelectorAll('.i').length; })()`;
+
+// Memory of 1, 10 and 50 open pages, each in its own context, two seconds after loading.
+const many = (s, load) => withServer(s, async (server) => {
+  const out = {}, open = [];
+  const settle = () => new Promise((r) => setTimeout(r, 2000));
+  out.idleMB = MB((await server.memory()).bytes);
+  for (const n of [1, 10, 50]) {
+    while (open.length < n) { const p = await Page.open(server); await load(p); open.push(p); }
+    await settle();
+    const m = await server.memory();
+    out[`pages${n}MB`] = MB(m.bytes);
+    out[`pages${n}PrivateMB`] = MB(m.privateBytes);
+  }
+  out.perPageMB = round((out.pages50MB - out.pages10MB) / 40);
+  for (const p of open) p.close();
+  return out;
+});
 
 const suites = {
   // Start until the first CDP answer is possible.
@@ -170,22 +190,9 @@ const suites = {
     }
     return out;
   },
-  // Memory of 1, 10 and 50 open pages, each in its own context, two seconds after loading.
-  many: (s, base) => withServer(s, async (server) => {
-    const out = {}, open = [];
-    const settle = () => new Promise((r) => setTimeout(r, 2000));
-    out.idleMB = MB((await server.memory()).bytes);
-    for (const n of [1, 10, 50]) {
-      while (open.length < n) { const p = await Page.open(server); await campfire(p, base); open.push(p); }
-      await settle();
-      const m = await server.memory();
-      out[`pages${n}MB`] = MB(m.bytes);
-      out[`pages${n}PrivateMB`] = MB(m.privateBytes);
-    }
-    out.perPageMB = round((out.pages50MB - out.pages10MB) / 40);
-    for (const p of open) p.close();
-    return out;
-  }),
+  many: (s, base) => many(s, (page) => campfire(page, base)),
+  // The same with a static page that needs no requests from scripts, but has a style sheet and a web font.
+  cards: (s, base) => many(s, async (page) => { await page.create(); await page.goto(`${base}/fixtures/00-bench/card.html`); }),
   // The agent's loop on one open page: change a class, then ask for a box or for pixels.
   update: (s, base) => withServer(s, async (server) => {
     const page = await Page.open(server);

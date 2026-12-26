@@ -22,10 +22,10 @@ v8::ArrayBuffer::Allocator *v8__ArrayBuffer__Allocator__NewDefaultAllocator();
 
 namespace {
 
-// The internal fields of a wrapper. V8 stores 2-byte-aligned pointers there, so numbers are
-// shifted left by one. kClass is interface + 1, doubled, plus 1 for a node. kTree is the member
-// set of its tree, and kHeld the map of values kept on it.
-enum { kId, kExtra, kClass, kTree, kHeld, kFields };
+// The internal fields of a wrapper. kSelf points to its Identity, which reading costs V8 a table
+// lookup, so there is only one. kTree is the member set of its tree, and kHeld the map of values kept
+// on it.
+enum { kSelf, kTree, kHeld, kFields };
 // Those of a DOMException.
 enum { kErrorName, kErrorMessage, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
@@ -129,14 +129,16 @@ void drop(nt_v8_rt *rt, nt_v8_val v) {
 
 // ---- wrappers and trees
 
-void *packed(uint64_t v) { return reinterpret_cast<void *>(uintptr_t(v << 1)); }
-uint32_t field(Local<v8::Object> o, int i) { return uint32_t(uintptr_t(o->GetAlignedPointerFromInternalField(i, kTag)) >> 1); }
 // Only objects made from an interface have exactly these fields, so the count identifies them.
 bool is_wrapper(Local<v8::Object> o) { return o->InternalFieldCount() == kFields; }
-void identify(Local<v8::Object> o, uint32_t iface, bool is_node, uint32_t id, uint32_t extra) {
-  o->SetAlignedPointerInInternalField(kId, packed(id), kTag);
-  o->SetAlignedPointerInInternalField(kExtra, packed(extra), kTag);
-  o->SetAlignedPointerInInternalField(kClass, packed(uint64_t(iface + 1) << 1 | is_node), kTag);
+// NULL before the wrapper has an identity.
+const Identity *identity(v8::Isolate *iso, Local<v8::Object> o) { return static_cast<const Identity *>(o->GetAlignedPointerFromInternalField(iso, kSelf, kTag)); }
+void identify(Local<v8::Object> o, const Identity *who) { o->SetAlignedPointerInInternalField(kSelf, const_cast<Identity *>(who), kTag); }
+// An object that another world still holds, after its own world closed.
+void disown(v8::Isolate *iso, Wrapper *w) {
+  Local<v8::Object> o = w->handle.Get(iso);
+  if (!o.IsEmpty()) identify(o, nullptr);
+  delete w;
 }
 
 void hold(std::unordered_map<uint64_t, Holders> &all, uint64_t key) { all[key].worlds++; }
@@ -259,8 +261,8 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
   return o;
 }
 Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint32_t id, uint32_t extra) {
-  identify(o, iface, is_node, id, extra);
-  auto *r = new Wrapper{v8::Global<v8::Object>(w->rt->iso, o), w, is_node, id, extra};
+  auto *r = new Wrapper{{iface, id, extra, is_node}, v8::Global<v8::Object>(w->rt->iso, o), w};
+  identify(o, r);
   r->handle.SetWeak(r, wrapper_died, v8::WeakCallbackType::kParameter);
   return r;
 }
@@ -316,13 +318,14 @@ class Text {
   std::unique_ptr<char[]> heap_;
 };
 
-void describe_object(Local<v8::Object> o, nt_v8_arg &a) {
+void describe_object(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
   a.kind = NT_V8_OBJECT;
   if (!is_wrapper(o)) return;
-  uint32_t cls = field(o, kClass);
-  if (cls & 1) a.kind = NT_V8_NODE;
-  a.at = field(o, kId);
-  a.len = cls & 1 ? field(o, kExtra) : cls >> 1;
+  const Identity *who = identity(iso, o);
+  if (!who) return;
+  if (who->is_node) a.kind = NT_V8_NODE;
+  a.at = who->id;
+  a.len = who->is_node ? who->extra : who->iface + 1;
 }
 // Fills everything but `handle`. Returns whether the value needs one.
 bool describe(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
@@ -333,7 +336,7 @@ bool describe(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
   if (v->IsNumber()) { a.kind = NT_V8_NUMBER; a.number = v.As<v8::Number>()->Value(); return false; }
   if (v->IsString()) { a.kind = NT_V8_TEXT; return false; }
   if (v->IsFunction()) { a.kind = NT_V8_FUNCTION; return true; }
-  if (v->IsObject()) describe_object(v.As<v8::Object>(), a);
+  if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
   else a.kind = NT_V8_OBJECT;  // a symbol or a BigInt
   return true;
 }
@@ -395,7 +398,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
       return true;
     }
     case 'N': case 'n':
-      if (v->IsObject()) describe_object(v.As<v8::Object>(), a);
+      if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
       if (a.kind != NT_V8_NODE) { wrong_type(m, i, "Node"); return false; }
       a.handle = lend(rt, v);
       return true;
@@ -435,7 +438,14 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   nt_v8_call call{rt, rt->user, w->group->id, w->id, op, 0, {}};
   if (describe(rt->iso, self, call.self)) call.self.handle = lend(rt, self);
   rt->frame = &f;
-  rt->host(&call, args, argc, text.data(), text.size());
+  if (!rt->host(&call, args, argc, text.data(), text.size())) {
+    rt->broken = int64_t(w->group->id);
+    rt->iso->TerminateExecution();
+    // Scripts notice at their next loop or call. This one notices for them, before they go on.
+    Local<v8::Context> cx = w->context.Get(rt->iso);
+    Local<v8::Script> stop;
+    if (v8::Script::Compile(cx, literal(rt->iso, "for (;;);")).ToLocal(&stop)) (void)stop->Run(cx);
+  }
   rt->frame = f.outer;
   for (nt_v8_val v : f.read) drop(rt, v);
   return f.answered;
@@ -524,7 +534,11 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   for (uint32_t i = 0; i < argc; i++)
     if (char letter = m.args[std::min(i, declared - 1)]; !convert(m, cx, i, letter, letter == 't' ? info.NewTarget() : info[int(i)], text, args.at[i])) return;
   v8::ReturnValue<Value> rv = info.GetReturnValue();
-  if (construct) identify(info.This(), m.iface, false, 0, 0);
+  if (construct) {
+    Interface &k = m.rt->interfaces[m.iface];
+    k.blank.iface = m.iface;
+    identify(info.This(), &k.blank);
+  }
   call_host(w, &m, m.op, info.This(), &rv, construct ? info.This() : Local<v8::Object>(), m.iface, args.at, argc, text);
 }
 void member_called(const v8::FunctionCallbackInfo<Value> &info) {
@@ -841,8 +855,8 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       write_text(stack->IsString() ? stack.As<v8::String>() : v8::String::Empty(iso));
       return v8::Just(true);
     }
-    uint32_t k = is_wrapper(o) ? field(o, kClass) >> 1 : 0;
-    std::string name = k ? rt->interfaces[k - 1].name : "Object";
+    const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
+    std::string name = who ? rt->interfaces[who->iface].name : "Object";
     throw_uncloneable(rt, w, name == "MessagePort" ? "A MessagePort could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
@@ -1097,9 +1111,9 @@ bool nt_node_of(const Value *v, nt_v8_node *out) {
   Local<Value> l;
   memcpy(static_cast<void *>(&l), &v, sizeof v);
   if (!l->IsObject() || !is_wrapper(l.As<v8::Object>())) return false;
-  Local<v8::Object> o = l.As<v8::Object>();
-  if (!(field(o, kClass) & 1)) return false;
-  *out = {field(o, kId), field(o, kExtra)};
+  const Identity *who = identity(v8::Isolate::GetCurrent(), l.As<v8::Object>());
+  if (!who || !who->is_node) return false;
+  *out = {who->id, who->extra};
   return true;
 }
 
@@ -1163,13 +1177,20 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
 }
 
 nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
-  nt_v8_init(nullptr, 0, 0);
-  v8::Isolate::CreateParams params;
-  params.array_buffer_allocator = g_allocator;
-  if (heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(heap_limit));
   auto *rt = new nt_v8_rt;
   rt->host = host;
   rt->user = user;
+  rt->heap_limit = heap_limit;
+  return rt;
+}
+}  // extern "C"
+
+static void fill_world(nt_v8_rt *rt, World *w);
+void nt_wake(nt_v8_rt *rt) {
+  nt_v8_init(nullptr, 0, 0);
+  v8::Isolate::CreateParams params;
+  params.array_buffer_allocator = g_allocator;
+  if (rt->heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(rt->heap_limit));
   rt->iso = v8::Isolate::New(params);
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
@@ -1184,8 +1205,12 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
   rt->iso->SetIsJSApiWrapperNativeErrorCallback(is_error_object);
   nt_watch_add(rt);
-  return rt;
+  for (auto &w : rt->worlds)
+    if (w) fill_world(rt, w.get());
 }
+
+extern "C" {
+
 void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!rt) return;
   if (rt->frame) nt_die("a runtime was freed inside a host call");
@@ -1195,22 +1220,28 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   // Every handle goes before the isolate.
   v8::Isolate *iso = rt->iso;
   delete rt;
+  if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
+  if (!rt->iso) return 0;
   Enter e(rt);
   int32_t n = 0;
   while (n < max && v8__Platform__PumpMessageLoop(g_platform, rt->iso, false)) n++;
   return n;
 }
-void nt_v8_terminate(nt_v8_rt *rt) { rt->iso->TerminateExecution(); }
+int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
+void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
+  if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
+  *o = {0, 0, 0};
+  if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   v8::HeapStatistics h;
   rt->iso->GetHeapStatistics(&h);
@@ -1305,17 +1336,28 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
+static size_t heap_size(nt_v8_rt *rt) {
+  v8::HeapStatistics h;
+  rt->iso->GetHeapStatistics(&h);
+  return h.used_heap_size() + h.external_memory();
+}
+// V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
+// doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
+static bool collect_worlds(nt_v8_rt *rt, size_t most) {
+  if (!rt->litter || heap_size(rt) < rt->live + std::max(most, rt->live)) return false;
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+  rt->live = heap_size(rt);
+  rt->litter = false;
+  return true;
+}
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
   if (!rt->spare.IsEmpty()) return 0;
   Enter e(rt);
+  if (collect_worlds(rt, 4 << 20)) return 1;
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
 uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, size_t len) {
-  Enter e(rt);
-  v8::Isolate *iso = rt->iso;
-  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
-  rt->spare.Reset();
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
@@ -1329,6 +1371,16 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, siz
   w->id = id;
   w->main = !g->open++;
   w->name.assign(reinterpret_cast<const char *>(name), len);
+  if (rt->iso) fill_world(rt, w);
+  return id;
+}
+// Gives a world its globals.
+static void fill_world(nt_v8_rt *rt, World *w) {
+  Enter e(rt);
+  v8::Isolate *iso = rt->iso;
+  uint32_t id = w->id;
+  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
+  rt->spare.Reset();
   w->context.Reset(iso, cx);
   cx->SetAlignedPointerInEmbedderData(kWorldSlot, w, kTag);
   v8::Context::Scope cs(cx);
@@ -1336,12 +1388,12 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, siz
   if (rt->window >= 0) {
     // Both the proxy that scripts see and the object behind it carry the identity.
     Local<v8::Object> g = cx->Global();
-    if (is_wrapper(g)) identify(g, uint32_t(rt->window), false, id, uint32_t(rt->window));
+    rt->windows.push_back({uint32_t(rt->window), id, uint32_t(rt->window), false});
+    if (is_wrapper(g)) identify(g, &rt->windows.back());
     Local<Value> inner = g->GetPrototype();
-    if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(inner.As<v8::Object>(), uint32_t(rt->window), false, id, uint32_t(rt->window));
+    if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(inner.As<v8::Object>(), &rt->windows.back());
   }
   nt_inspector_world(rt, w, true);
-  return id;
 }
 // Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
 // drops one later does no harm.
@@ -1364,19 +1416,24 @@ static void drop_values(nt_v8_rt *rt, World *w) {
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
-  Enter e(rt);
   World *w = rt->worlds[id].get();
+  if (!rt->iso) {
+    if (!--w->group->open) rt->groups.erase(w->group->id);
+    rt->worlds[id].reset();
+    return;
+  }
+  Enter e(rt);
   for (Frame *f = rt->frame; f; f = f->outer)
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
   drop_values(rt, w);
   // Scripts of another world may still hold functions of this one. They then find no host.
   w->context.Get(rt->iso)->SetAlignedPointerInEmbedderData(kWorldSlot, nullptr, kTag);
-  for (Wrapper *&n : w->nodes) { delete n; n = nullptr; }
+  for (Wrapper *&n : w->nodes) { if (n) disown(rt->iso, n); n = nullptr; }
   while (!w->objects.empty()) {
     Wrapper *o = w->objects.begin()->second;
     forget(o);
-    delete o;
+    disown(rt->iso, o);
   }
   for (auto &[root, t] : w->trees) {
     let_go(w->group->tree_holders, w->group->dead_trees, root);
@@ -1386,18 +1443,27 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   if (!--w->group->open) rt->groups.erase(w->group->id);
   rt->worlds[id].reset();
+  // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle.
+  rt->litter = true;
+  if (!rt->frame) collect_worlds(rt, 16 << 20);
 }
 
 // ---- code
 
 nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line) {
   NT_TRY(rt, world);
+  Local<Value> r;
+  // The engine's own scripts run in every world, so they are compiled once.
+  bool own = !url_len && len >= 256 && len < 1 << 20;
+  std::string_view text(reinterpret_cast<const char *>(source), len);
+  for (const OwnScript &o : rt->own_scripts)
+    if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0);
   Local<v8::Script> script;
-  Local<Value> r;
   if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script) || !script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
+  if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
   return make(rt, r);
 }
 nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc) {
@@ -1411,6 +1477,7 @@ nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_v
   return make(rt, r);
 }
 void nt_v8_checkpoint(nt_v8_rt *rt) {
+  if (!rt->iso) return;
   Enter e(rt);
   rt->iso->PerformMicrotaskCheckpoint();
   if (!rt->frame && rt->iso->IsExecutionTerminating()) rt->iso->CancelTerminateExecution();
@@ -1778,7 +1845,11 @@ nt_v8_val nt_v8_keep_on(nt_v8_rt *rt, nt_v8_val owner, nt_v8_val v) {
   s.value.SetWeak();
   return r;
 }
-int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) { Enter e(rt); return !find(rt, v).IsEmpty(); }
+int32_t nt_v8_is_alive(nt_v8_rt *rt, nt_v8_val v) {
+  if (!rt->iso) return 0;
+  Enter e(rt);
+  return !find(rt, v).IsEmpty();
+}
 void nt_v8_drop(nt_v8_rt *rt, nt_v8_val v) { drop(rt, v); }
 uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
 

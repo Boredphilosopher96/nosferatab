@@ -70,6 +70,13 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`r#"..."#` strings don't interpolate** `${x}`.
 - **A nested `with` on a `std.hot` box answers `None`** and says nothing. Take what you need out of the
   page or the realm, let go of it, and only then call what claims it again.
+- **`std.sys.Fs.write` waits until the disk has the data,** 4 to 5 ms a file on macOS, twice. Use
+  `write_atomic`, which doesn't, unless a file must survive a power cut.
+- **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
+  call returns zero. What it had open stays behind: `defer` does not run.
+- **`--emit staticlib` refuses packages that name libraries to link.** `tools/build.sh` builds a copy
+  without the names and links them itself.
+- **An exported function has no `needs`,** so it provides its services itself.
 - **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
 - **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
   a `priv fn px`.
