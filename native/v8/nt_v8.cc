@@ -1585,9 +1585,12 @@ void nt_die(const char *text) {
   fprintf(stderr, "nosferatab: v8 shim misused: %s\n", text);
   abort();
 }
+static void fill_world(nt_v8_rt *rt, World *w);
 World *nt_world(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) nt_die("the world is not open");
-  return rt->worlds[id].get();
+  World *w = rt->worlds[id].get();
+  if (w->context.IsEmpty()) fill_world(rt, w);
+  return w;
 }
 Group *group_at(nt_v8_rt *rt, uint32_t id) {
   auto g = rt->groups.find(id);
@@ -1651,7 +1654,6 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }
 }  // extern "C"
 
-static void fill_world(nt_v8_rt *rt, World *w);
 void nt_wake(nt_v8_rt *rt) {
   nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
@@ -1692,8 +1694,6 @@ void nt_wake(nt_v8_rt *rt) {
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
   rt->iso->SetIsJSApiWrapperNativeErrorCallback(is_error_object);
   nt_watch_add(rt);
-  for (auto &w : rt->worlds)
-    if (w) fill_world(rt, w.get());
 }
 
 extern "C" {
@@ -1865,10 +1865,13 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   rt->litter = false;
   return true;
 }
-int32_t nt_v8_prepare(nt_v8_rt *rt) {
+int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure) {
   if (!rt->spare.IsEmpty() || rt->recorder) return 0;
   Enter e(rt);
   if (collect_worlds(rt, 4 << 20)) return 1;
+  for (auto &[id, g] : rt->groups)
+    for (World *w : g->worlds) sure |= w->context.IsEmpty();
+  if (!sure) return 0;
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
@@ -1888,12 +1891,16 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   w->main = !g->open++;
   g->worlds.push_back(w);
   w->name.assign(reinterpret_cast<const char *>(name), len);
-  if (rt->iso) fill_world(rt, w);
+  // Most worlds are noted only, since no script ever runs in them. A driver that listens hears of each.
+  if (nt_inspected(rt, page->group)) fill_world(rt, w);
   return id;
 }
-// Gives a world its globals.
+// Gives a world its globals, when something needs them for the first time.
 static void fill_world(nt_v8_rt *rt, World *w) {
   Enter e(rt);
+  // V8 numbers contexts in this order, and drivers expect the page's own first.
+  for (World *o : w->group->worlds)
+    if (o->main && o != w) nt_world(rt, o->id);
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
@@ -1939,7 +1946,8 @@ static void drop_values(nt_v8_rt *rt, World *w) {
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
   World *w = rt->worlds[id].get();
-  if (!rt->iso) {
+  if (w->context.IsEmpty()) {
+    std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
     return;
