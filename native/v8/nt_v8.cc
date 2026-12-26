@@ -508,7 +508,7 @@ struct Borrowed {
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   Frame f{m, w, rv, fresh, iface, false, {}, {}, 0, rt->frame};
-  nt_v8_call call{rt, rt->user, w->group->id, w->id, op, 0, {}};
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   // V8 has checked the receiver of a member against its interface.
   bool sure = m && (m->kind == NT_V8_GETTER || m->kind == NT_V8_SETTER || m->kind == NT_V8_METHOD) && !rt->interfaces[m->iface].has_window;
   if (sure) describe_wrapper(rt->iso, self.As<v8::Object>(), call.self);
@@ -547,7 +547,7 @@ double page_time(v8::Platform *platform) {
       Frame f{nullptr, w, nullptr};
       f.outer = rt->frame;
       f.number = &now;
-      nt_v8_call call{rt, rt->user, w->group->id, w->id, NT_V8_CLOCK, 0, {}};
+      nt_v8_call call{rt, rt->user, w->group->page, w->id, NT_V8_CLOCK, {}};
       rt->frame = &f;
       rt->host(&call, nullptr, 0, reinterpret_cast<const uint8_t *>(""), 0);
       rt->frame = f.outer;
@@ -1545,15 +1545,16 @@ int32_t nt_v8_prepare(nt_v8_rt *rt) {
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
-uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, size_t len) {
+uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *name, size_t len) {
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
-  std::unique_ptr<Group> &g = rt->groups[group];
+  std::unique_ptr<Group> &g = rt->groups[page->group];
   if (!g) {
     g = std::make_unique<Group>();
-    g->id = group;
+    g->id = page->group;
   }
+  g->page = *page;
   w->rt = rt;
   w->group = g.get();
   w->id = id;

@@ -140,6 +140,7 @@ struct Place { std::string url, function; };
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
+  nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
   std::unordered_map<uint64_t, Holders> object_holders;
   std::vector<uint64_t> dead_objects;
