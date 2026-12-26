@@ -158,11 +158,14 @@ struct Canvas {
   Canvas() = default;
   Canvas(const Canvas &) = delete;
   ~Canvas() {
-    if (surface) bytes().give(surface->imageInfo().computeMinByteSize());
-    if (still) bytes().unshare(*still);
+    if (still) bytes().unshare(*still); else bytes().give(info.computeMinByteSize());
   }
   std::recursive_mutex lock;  // a canvas can be drawn into itself
+  SkImageInfo info;
+  // Null for a copy, and until somebody needs the pixels. Before that `list` says how to draw them.
   sk_sp<SkSurface> surface;
+  std::vector<uint8_t> list;
+  bool encoded = false;  // while it had no pixels
   sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
   uint64_t used = 0;  // when `pixels` were asked for last
   sk_sp<SkImage> still;  // a copy, which has no surface
@@ -503,11 +506,6 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, uint32_t format) {
   bool opaque = format & 1;
   // Blink's limits, though half as many pixels when they take twice the memory.
   if (w == 0 || h == 0 || w > 65535 || h > 65535 || uint64_t(w) * h * (format & kFloat ? 2 : 1) > 16384ull * 16384) return nullptr;
-#ifdef __APPLE__
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
-#else
-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
-#endif
   auto c = std::make_shared<Canvas>();
   c->opaque = opaque;
   c->floats = format & kFloat;
@@ -515,9 +513,8 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, uint32_t format) {
   // pipeline, as in Chromium's canvases.
   SkImageInfo info = SkImageInfo::Make(int(w), int(h), c->floats ? kRGBA_F16_SkColorType : kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, space_of(format));
   if (!bytes().take(info.computeMinByteSize())) return nullptr;
-  c->surface = SkSurfaces::Raster(info, &props);
-  if (!c->surface) bytes().give(info.computeMinByteSize());
-  return c->surface ? c : nullptr;
+  c->info = info;
+  return c;
 }
 void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
   SkCanvas &k = *c.surface->getCanvas();
@@ -648,6 +645,43 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
   }
 }
 
+void run_list(Canvas &c, const uint8_t *list, size_t words) {
+  for (size_t at = 0; at < words;) {
+    uint32_t head = word(list, at++);
+    run(c, head & 0xff, list + at * 4, head >> 8);
+    at += head >> 8;
+  }
+}
+// Pages make patterns on large canvases of their own, only to turn them into files. tldraw has 680 MB of
+// them for a moment. So the pixels of a large canvas wait until somebody looks, while what was drawn is
+// short. A list that names images, fonts or other canvases can't wait, as those may change.
+constexpr size_t kMostWaiting = 4096, kLeastPixels = 256 * 256;
+bool can_wait(const Canvas &c, const uint8_t *list, size_t len) {
+  if (c.surface || c.still || len > kMostWaiting - c.list.size() || size_t(c.info.width()) * size_t(c.info.height()) < kLeastPixels) return false;
+  for (size_t at = 0; at < len / 4;) {
+    uint32_t head = word(list, at++), op = head & 0xff;
+    if (op == kPattern || op == kGlyphs || op == kImage || op == kPixels || op == kFile || op == kFilter) return false;
+    at += head >> 8;
+  }
+  return true;
+}
+// Makes the pixels of a canvas that has none yet. False if there is no memory for them.
+bool wake(Canvas &c) {
+  if (c.surface) return true;
+#ifdef __APPLE__
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
+#else
+  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
+#endif
+  c.surface = SkSurfaces::Raster(c.info, &props);
+  if (!c.surface) return false;
+  reset(c, true);
+  std::vector<uint8_t> list = std::move(c.list);
+  c.list = {};
+  run_list(c, list.data(), list.size() / 4);
+  return true;
+}
+
 class Capped final : public SkWStream {
  public:
   Capped(uint8_t *out, size_t cap) : out_(out), cap_(cap) {}
@@ -663,6 +697,19 @@ class Capped final : public SkWStream {
   size_t cap_, size_ = 0;
 };
 
+class Growing final : public SkWStream {
+ public:
+  explicit Growing(std::vector<uint8_t> &out) : out_(out) {}
+  bool write(const void *p, size_t n) override {
+    out_.insert(out_.end(), static_cast<const uint8_t *>(p), static_cast<const uint8_t *>(p) + n);
+    return true;
+  }
+  size_t bytesWritten() const override { return out_.size(); }
+
+ private:
+  std::vector<uint8_t> &out_;
+};
+
 }  // namespace
 
 sk_sp<SkImage> nt_sk_canvas_image(uint32_t id) {
@@ -670,6 +717,7 @@ sk_sp<SkImage> nt_sk_canvas_image(uint32_t id) {
   if (!c) return nullptr;
   std::lock_guard l(c->lock);
   if (c->still) return c->still;
+  if (!wake(*c)) return nullptr;
   if (!c->now) c->now = c->surface->makeImageSnapshot();
   return c->now;
 }
@@ -715,9 +763,7 @@ extern "C" {
 
 uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format) {
   auto c = blank(w, h, format);
-  if (!c) return 0;
-  reset(*c, true);
-  return add(std::move(c));
+  return c ? add(std::move(c)) : 0;
 }
 uint32_t nt_sk_canvas_copy(uint32_t id) {
   sk_sp<SkImage> now = full_picture(id);
@@ -737,16 +783,17 @@ void nt_sk_canvas_close(uint32_t id) {
 uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
   size_t words = len / 4;
   auto c = canvas_of(id);
-  if (!c || !c->surface || len % 4 || !list_is_sound(list, words)) return 0;
+  if (!c || c->still || len % 4 || !list_is_sound(list, words)) return 0;
   {
     std::lock_guard l(c->lock);
-    c->now = c->pixels = nullptr;
-    for (size_t at = 0; at < words;) {
-      uint32_t head = word(list, at++);
-      run(*c, head & 0xff, list + at * 4, head >> 8);
-      at += head >> 8;
+    if (can_wait(*c, list, len)) {
+      c->list.insert(c->list.end(), list, list + len);
+    } else {
+      if (!wake(*c)) return 0;
+      c->now = c->pixels = nullptr;
+      run_list(*c, list, words);
+      c->now = c->pixels = nullptr;
     }
-    c->now = c->pixels = nullptr;
   }
   nt_sk_drew();
   uint32_t next = add(std::move(c));
@@ -756,8 +803,9 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
 int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len) {
   auto c = canvas_of(id);
   uint64_t each = format & kFloat ? 8 : 4;
-  if (!c || !c->surface || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
+  if (!c || c->still || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
   std::lock_guard l(c->lock);
+  if (!wake(*c)) return 0;
   memset(out, 0, len);
   c->surface->readPixels(page_info(w, h, format), out, w * each, x, y);
   return 1;
@@ -785,12 +833,37 @@ size_t nt_sk_webp(const uint8_t *pixels, size_t len, uint32_t w, uint32_t h, uin
   return encode_webp(&to, SkPixmap(SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), pixels, size_t(w) * 4), float(quality)) ? to.bytesWritten() : 0;
 }
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
+  // A file that didn't fit, for the next call, which brings enough room.
+  static thread_local struct { uint32_t id, kind; float quality; std::vector<uint8_t> file; } large;
+  std::vector<uint8_t> file = std::exchange(large.file, {});
+  if (!file.empty() && large.id == id && large.kind == kind && large.quality == quality && file.size() <= cap) {
+    memcpy(out, file.data(), file.size());
+    return file.size();
+  }
+  file.clear();
   auto c = canvas_of(id);
   SkPixmap px;
   if (!c) return 0;
   std::lock_guard l(c->lock);
+  struct Asleep {  // a file of a canvas without pixels takes them for that long, the first time
+    Canvas *c = nullptr;
+    std::vector<uint8_t> list;
+    ~Asleep() {
+      if (!c) return;
+      c->surface = nullptr;
+      c->states.assign(1, State{});
+      c->list = std::move(list);
+    }
+  } asleep;
+  if (!c->still && !c->surface) {
+    if (!std::exchange(c->encoded, true)) {
+      asleep.c = c.get();
+      asleep.list = c->list;
+    }
+    if (!wake(*c)) return 0;
+  }
   if (!(c->surface ? c->surface->peekPixels(&px) : c->still->peekPixels(&px))) return 0;
-  Capped to(out, cap);
+  Growing to(file);
   bool done;
   // 92 is what ImageEncoder takes when the page names no quality.
   if (kind == 1) {
@@ -810,7 +883,10 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
     o.fZLibLevel = 3;
     done = SkPngEncoder::Encode(&to, px, o);
   }
-  return done ? to.bytesWritten() : 0;
+  if (!done) return 0;
+  size_t size = file.size();
+  if (size <= cap) memcpy(out, file.data(), size); else large = {id, kind, quality, std::move(file)};
+  return size;
 }
 int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y) {
   if (len % 4 || !path_is_sound(path, 0, len / 4)) return 0;

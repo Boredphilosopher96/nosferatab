@@ -667,6 +667,12 @@ flowchart LR
 - Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
   older drawing code takes only that order and rounds otherwise than its raster pipeline, and
   Chromium's canvases go through the older code.
+- The pixels of a large canvas wait until somebody looks at them, while its list is short and names no
+  other pixels or fonts (`can_wait` in `nt_sk_canvas.cc`). Pages make patterns on canvases that they only
+  turn into files, tldraw 680 MB of them for a moment. Such a file is encoded from pixels that live no longer.
+- V8 hears after each task how much the bitmaps weigh (`tell_weight`). By itself it would only collect
+  after some hundred MB, so `nt_v8_weigh` asks for a collection once 32 MB, or as much as the heap has,
+  came since the last one. What that lets go of is closed after the task.
 - `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
   while a display list is replayed.
 - **Why doesn't each `lineTo` cross into Blood?** The crossing costs more than the line. A member whose

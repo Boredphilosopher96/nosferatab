@@ -3480,6 +3480,8 @@ static const v8::GCType kStops = v8::GCType(v8::kGCTypeScavenge | v8::kGCTypeMin
 static const size_t kMaxCollections = 4096;
 // The nodes and styles that go with so many objects leave malloc with several times as much.
 static constexpr uint64_t kMuch = 16 << 20;
+// So much more outside of V8 is worth a collection.
+static constexpr int64_t kHeavy = 32 << 20;
 static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
@@ -3705,8 +3707,19 @@ uint64_t nt_v8_malloced(void) {
 }
 void nt_v8_weigh(nt_v8_rt *rt, int64_t bytes) {
   Enter e(rt);
-  if (bytes > 0) rt->outside.Increase(rt->iso, size_t(bytes));
-  else rt->outside.Decrease(rt->iso, size_t(-bytes));
+  rt->weight += bytes;
+  if (bytes < 0) {
+    rt->outside.Decrease(rt->iso, size_t(-bytes));
+    rt->light = std::min(rt->light, rt->weight);
+    return;
+  }
+  rt->outside.Increase(rt->iso, size_t(bytes));
+  // V8 only counts this towards the limit of its whole heap, some hundred MB, and a page that draws its
+  // patterns on canvases of its own is through with 40 MB of them at once. A collection takes as long as
+  // marking the heap, so a large heap waits for more.
+  if (rt->weight < rt->light + std::max(kHeavy, int64_t(used_bytes(rt->iso)))) return;
+  rt->light = rt->weight;
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   *o = {0, 0, 0};
