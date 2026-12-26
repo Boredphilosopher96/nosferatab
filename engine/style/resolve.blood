@@ -11,6 +11,8 @@ pub struct Above {
     /// The nearest ancestor with a box is a flex or grid container, whose children become blocks.
     pub blockify: bool
     pub is_root: bool
+    /// The shadow root that the element is under, or none in the document's own tree.
+    pub tree: nt.base.NodeId = nt.base.NodeId { raw: 0 }
 }
 
 /// Whether children become block-level. Those of the old flexbox do not.
@@ -21,7 +23,7 @@ pub fn Styles.resolve_element(
     mut s: Styles, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms
     mut ledger: nt.base.Ledger, node: nt.base.NodeId, above: Above
 ) -> Resolved needs { nt.text.Shaper } {
-    match_rules(mut s.engine, mut m, ancestors, doc, names, node)
+    match_rules(mut s.engine, mut m, ancestors, doc, names, node, above.tree)
     s.drop_unmet(doc, node, false)
     let n = doc.node(node)
     let who = Who { node, tag: if n.ns == .Html { n.name } else { nt.base.Atom.none() }, pseudo: .None }
@@ -34,30 +36,91 @@ priv struct Who { node: nt.base.NodeId, tag: nt.base.Atom, pseudo: nt.css.Pseudo
 
 /// Fills `matched` with what applies to the element or to one of its pseudo-elements, weakest first.
 priv fn match_rules(
-    mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId
+    mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId, tree: nt.base.NodeId
 ) {
+    let none = nt.base.NodeId.none()
     e.matched.clear()
-    for author in [false, true] {
-        e.candidates.clear()
-        if author { e.author.candidates(doc, names, node, mut e.candidates) }
-        else { e.ua.candidates(doc, names, node, mut e.candidates) }
-        let kept: u64 = 0
-        for i in 0..e.candidates.len() {
-            let c = e.candidates[i]
-            if !(c.pseudo is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter) { continue }
-            let l = e.sheets[c.sheet.to_u64()]
-            if !ancestors.may_match(l.sheet.selectors.complexes[c.complex.to_u64()]) { continue }
-            m.owner = if l.owner.is_none() { l.owner } else { doc.node(l.owner).parent }
-            if m.matches_rule(l.sheet, c.sheet, c.rule, c.complex, node) is .Some(steps) {
-                c.steps = steps
-                e.candidates[kept] = c
-                kept += 1
-            }
-        }
-        e.candidates.truncate(kept)
-        if kept > 1 { sort_matches(mut e.candidates) }
-        for c in e.candidates { e.matched.push(c) }
+    e.ua.candidates(doc, names, node, mut e.candidates)
+    keep_matches(mut e, mut m, ancestors, doc, node, none, 0)
+    if e.scopes.is_empty() && tree.is_none() {
+        e.author.candidates(doc, names, node, mut e.candidates)
+        keep_matches(mut e, mut m, ancestors, doc, node, none, OWN_TREE)
+        if m.is_inside() { m.enter(none) }
+        return
     }
+    let shadow = doc.shadow(node)
+    if !shadow.is_none() {
+        e.crossing(doc, shadow, .Host)
+        keep_matches(mut e, mut m, ancestors, doc, node, shadow, FROM_HOST)
+    }
+    // A slot can stand in the slot of another tree. The nearest slot counts most.
+    let slot = doc.assigned_slot(node)
+    let level = OWN_TREE
+    while !slot.is_none() && level > FROM_HOST + 1 {
+        level -= 1
+        let root = tree_of(doc, slot)
+        e.crossing(doc, root, .Slotted)
+        keep_matches(mut e, mut m, ancestors, doc, node, root, level)
+        slot = doc.assigned_slot(slot)
+    }
+    if tree.is_none() { e.author.candidates(doc, names, node, mut e.candidates) }
+    else if e.scope_of(doc, tree) is .Some(i) { e.scopes[i].candidates(doc, names, node, mut e.candidates) }
+    let is_part = !tree.is_none() && doc.attr(node, nt.base.names.PART).is_some()
+    if is_part { e.crossing(doc, tree, .Part) }
+    keep_matches(mut e, mut m, ancestors, doc, node, tree, OWN_TREE)
+    if !is_part {
+        m.enter(none)
+        return
+    }
+    let host = doc.host(tree)
+    level = OWN_TREE
+    while !host.is_none() && level < std.u8.MAX {
+        level += 1
+        let root = tree_of(doc, host)
+        e.crossing(doc, root, .Part)
+        keep_matches(mut e, mut m, ancestors, doc, node, root, level)
+        host = if root.is_none() { root } else { doc.host(root) }
+    }
+    m.enter(none)
+}
+
+/// Moves the candidates that match over to `matched`, those of one tree at a time.
+priv fn keep_matches(
+    mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, node: nt.base.NodeId, tree: nt.base.NodeId, level: u8
+) {
+    if e.candidates.is_empty() { return }
+    m.enter(tree)
+    let kept: u64 = 0
+    for i in 0..e.candidates.len() {
+        let c = e.candidates[i]
+        if !(c.pseudo is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter) { continue }
+        let l = e.sheets[c.sheet.to_u64()]
+        if !ancestors.may_match(l.sheet.selectors.complexes[c.complex.to_u64()]) { continue }
+        m.owner = if l.owner.is_none() { l.owner } else { doc.node(l.owner).parent }
+        if m.matches_rule(l.sheet, c.sheet, c.rule, c.complex, node) is .Some(steps) {
+            c.steps = steps
+            c.level = level
+            e.candidates[kept] = c
+            kept += 1
+        }
+    }
+    e.candidates.truncate(kept)
+    if kept > 1 { sort_matches(mut e.candidates) }
+    for c in e.candidates { e.matched.push(c) }
+    e.candidates.clear()
+}
+
+/// Makes candidates of the rules of a tree that cross its border.
+priv fn Engine.crossing(mut e: Engine, doc: nt.dom.Doc, root: nt.base.NodeId, kind: nt.css.KeyKind) {
+    if root.is_none() { e.author.crossing(kind, mut e.candidates) }
+    else if e.scope_of(doc, root) is .Some(i) { e.scopes[i].crossing(kind, mut e.candidates) }
+}
+
+/// The shadow root above a node, or none in the document's own tree.
+pub fn tree_of(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !doc.node(at).parent.is_none() { at = doc.node(at).parent }
+    if doc.kind(at) == .ShadowRoot { at } else { nt.base.NodeId.none() }
 }
 
 fn Engine.has_match(e: Engine, pseudo: nt.css.Pseudo) -> bool {
@@ -66,28 +129,33 @@ fn Engine.has_match(e: Engine, pseudo: nt.css.Pseudo) -> bool {
 }
 
 priv fn Engine.whole(e: Engine, block: u32, origin: u8, inline: bool) -> Source {
-    Source { origin, inline, layer: UNLAYERED, block, from: 0, to: e.blocks[block.to_u64()].items.len().to_u32(), entry: .None }
+    Source { origin, level: if origin == AUTHOR { OWN_TREE } else { 0 }, inline, layer: UNLAYERED, block, from: 0, to: e.blocks[block.to_u64()].items.len().to_u32(), entry: .None }
 }
 
 /// The sources of the element, or of its `pseudo`, in cascade order. Block 0 is empty.
 priv fn collect_sources(mut e: Engine, pseudo: nt.css.Pseudo, hints: u32, inline: u32) {
     e.cascade.clear()
     let hinted = hints == 0
+    let styled = inline == 0
     for i in 0..e.matched.len() {
         let m = e.matched[i]
         if m.pseudo != pseudo { continue }
         let items = e.items_of(m.sheet, m.rule)
         if items.is_empty() { continue }
         let l = e.sheets[m.sheet.to_u64()]
-        let source = Source { origin: l.origin, inline: false, layer: m.layer, block: l.block, from: items.start, to: items.end, entry: .Some(m) }
+        let source = Source { origin: l.origin, level: m.level, inline: false, layer: m.layer, block: l.block, from: items.start, to: items.end, entry: .Some(m) }
         if source.origin == AUTHOR && !hinted {
             e.cascade.sources.push(e.whole(hints, HINT, false))
             hinted = true
         }
+        if source.level > OWN_TREE && !styled {
+            e.cascade.sources.push(e.whole(inline, AUTHOR, true))
+            styled = true
+        }
         e.cascade.sources.push(source)
     }
     if !hinted { e.cascade.sources.push(e.whole(hints, HINT, false)) }
-    if inline != 0 { e.cascade.sources.push(e.whole(inline, AUTHOR, true)) }
+    if !styled { e.cascade.sources.push(e.whole(inline, AUTHOR, true)) }
 }
 
 /// The style that `s.engine.cascade` gives on top of the parent, from the cache when it is there.
@@ -98,7 +166,7 @@ priv fn compute_base(
     let parent = s.style(above.parent)
     s.engine.key.clear()
     if s.engine.uses_container_units {
-        let base = s.container_base(doc, if who.pseudo == .None { doc.node(who.node).parent } else { who.node })
+        let base = s.container_base(doc, if who.pseudo == .None { doc.flat_parent(who.node) } else { who.node })
         s.engine.env.container = base
         s.engine.key.push(base.w.raw.to_u32())
         s.engine.key.push(base.h.raw.to_u32())
@@ -113,7 +181,7 @@ priv fn compute_base(
         let x = s.engine.cascade.sources[i]
         s.engine.key.push(x.block)
         s.engine.key.push(x.from)
-        s.engine.key.push((x.origin.to_u32() << 16) | x.layer.to_u32())
+        s.engine.key.push((x.origin.to_u32() << 24) | (x.level.to_u32() << 16) | x.layer.to_u32())
     }
     if s.engine.asks_attrs() { return compute_new(mut s, doc, names, mut ledger, who, above, .None) }
     if s.engine.seen.find(s.engine.key) is .Some(row) { return s.engine.answers[row.to_u64()] }
