@@ -1,0 +1,161 @@
+/// Text that is still being composed, as with a keyboard for Japanese: `compositionstart`, `compositionupdate`,
+/// `compositionend` and what comes between them. After Blink's core/editing/ime/input_method_controller.cc. The order
+/// of the events was recorded in Chromium 161.0.8219.4.
+namespace nt.script
+
+/// Shows `text` as the text being composed, in place of what was shown before. From `from` to `to` it is selected, in
+/// UTF-16 units from where the text begins, and both can go past it. `over` names what a new composition replaces, in
+/// units from the start of the field or region. Without text the composition ends.
+pub fn compose_text(h: Host, text: view str, from: u32, to: u32, over: Option<(u32, u32)>) needs { Js, nt.text.Shaper } {
+    if text.is_empty() && !is_composing(h) { return }
+    compose(h, text, (from, to), over, text.is_empty())
+}
+
+priv fn is_composing(h: Host) -> bool { h.page.with({ mut p => p.input.composing.is_some() }) == .Some(true) }
+
+/// Ends a composition with the text that it came to. False if there is none.
+priv fn commit_composed(h: Host, text: view str) -> bool needs { Js, nt.text.Shaper } {
+    if !is_composing(h) { return false }
+    let end = utf16_len(text).to_u32()
+    compose(h, text, (end, end), .None, true)
+    true
+}
+
+priv fn compose(h: Host, text: view str, units: (u32, u32), over: Option<(u32, u32)>, ends: bool) needs { Js, nt.text.Shaper } {
+    let (node, place) = typing_place(h)
+    if place == .Nowhere { return drop_composing(h) }
+    let locked = place == .Field && h.page.with({ mut p => p.is_disabled(node.node) || is_read_only(p, node.node) }) == .Some(true)
+    if locked { return }
+    let is_new = h.page.with({ mut p => p.input.composing is .Some(c) && c.node == node }) != .Some(true)
+    if is_new {
+        drop_composing(h)
+        if over is .Some(r) { select_part(h, node, place, r.0, r.1) }
+        let chosen = h.page.with() { mut p =>
+            p.input.undo.end_run()
+            let range = if place == .Region { p.doc.add_range() } else { NO_RANGE }
+            p.input.composing = .Some(nt.page.Composing { node, range, from: 0, to: 0, units })
+            if place == .Region { return picked_text(mut p, h) }
+            let s = p.selection_of(node.node)
+            let shown = p.doc.shown_text(node.node)
+            let end = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
+            shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), end))..end].clone()
+        } ?? ""
+        let _ = fire_composition(h, node, "compositionstart", chosen)
+    } else { select_composed(h) }
+    let _ = fire_composition(h, node, "compositionupdate", text)
+    let still = h.page.with() { mut p =>
+        if p.input.composing is .Some(c) { p.input.composing = .Some(nt.page.Composing { units, ..c }) }
+        p.connected(node).is_some() && p.input.composing.is_some()
+    }
+    if still != .Some(true) { return }
+    if place == .Field { edit_field(h, node, .Compose { ends }, text) } else { edit_region(h, node, .Compose { ends }, text) }
+    if !ends { return }
+    if h.page.with({ mut p => p.input.composing.is_some() }) != .Some(true) { return }
+    let _ = fire_composition(h, node, "compositionend", text)
+    drop_composing(h)
+}
+
+/// The composition ends where the focus leaves it, and its text stays.
+priv fn leave_composition(h: Host, to: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let left = h.page.with({ mut p => p.input.composing is .Some(c) && p.states.focus != to.node }) == .Some(true)
+    if !left { return }
+    let found = h.page.with() { mut p =>
+        let .Some(c) = p.input.composing else { return Option.None }
+        if p.connected(c.node).is_none() { return Option.None }
+        if c.range != NO_RANGE {
+            let (a, b) = p.doc.range(c.range)
+            return Option.Some((c.node, text_between(p, a, b)))
+        }
+        let shown = p.doc.shown_text(c.node.node)
+        let end = shown.floor_char_boundary(std.num.min(c.to.to_u64(), shown.len()))
+        Option.Some((c.node, shown[shown.floor_char_boundary(std.num.min(c.from.to_u64(), end))..end].clone()))
+    }
+    if found is .Some(.Some(f)) { let _ = fire_composition(h, f.0, "compositionend", f.1) }
+    drop_composing(h)
+}
+
+priv fn drop_composing(h: Host) {
+    let _ = h.page.with() { mut p =>
+        if p.input.composing is .Some(c) && c.range != NO_RANGE { p.doc.drop_range(c.range) }
+        p.input.composing = .None
+        p.input.undo.end_run()
+    }
+}
+
+/// Selects the text that is being composed, for what replaces it.
+priv fn select_composed(h: Host) {
+    let _ = h.page.with() { mut p =>
+        let .Some(c) = p.input.composing else { return }
+        if c.range == NO_RANGE {
+            let most = p.doc.shown_text(c.node.node).len().to_u32()
+            let to = std.num.min(c.to, most)
+            p.select(c.node.node, nt.dom.Selection { from: std.num.min(c.from, to), to, direction: .None })
+            return
+        }
+        let (a, b) = p.doc.range(c.range)
+        // A script took its text out of the region, and the caret says where to go on.
+        if p.host_around(a.node) == c.node.node && p.host_around(b.node) == c.node.node { choose(mut p, h, a, b) }
+    }
+}
+
+priv fn select_part(h: Host, node: nt.base.NodeRef, place: Place, from: u32, to: u32) needs { nt.text.Shaper } {
+    let _ = h.page.with() { mut p =>
+        if place == .Field {
+            let shown = p.doc.shown_text(node.node)
+            let s = nt.dom.Selection { from: utf16_at(shown, from.to_u64()).to_u32(), to: utf16_at(shown, to.to_u64()).to_u32(), direction: .None }
+            p.select(node.node, s)
+            return
+        }
+        p.bring_to(.Layout)
+        let v = p.visible_text(node.node)
+        let (a, b) = (utf16_at(v.text, from.to_u64()).to_u32(), utf16_at(v.text, to.to_u64()).to_u32())
+        choose(mut p, h, p.text_point(v, a, .After), p.text_point(v, b, .Before))
+    }
+}
+
+/// After composed text went into a field from `at` on: remembers where it is, and selects what was asked for.
+priv fn keep_composed_field(mut p: nt.page.Page, n: nt.base.NodeId, at: u32) {
+    let .Some(c) = p.input.composing else { return }
+    let shown = p.doc.shown_text(n)
+    let to = std.num.max(p.selection_of(n).to, at)
+    let start = utf16_len(shown[0..shown.floor_char_boundary(std.num.min(at.to_u64(), shown.len()))])
+    let (a, b) = (utf16_at(shown, start + c.units.0.to_u64()).to_u32(), utf16_at(shown, start + c.units.1.to_u64()).to_u32())
+    p.input.composing = .Some(nt.page.Composing { from: at, to, ..c })
+    p.select(n, nt.dom.Selection { from: std.num.min(a, b), to: std.num.max(a, b), direction: .None })
+}
+
+/// The same in a region, where the text ends at `end` and is `size` units long. Answers what to select.
+priv fn keep_composed(mut p: nt.page.Page, host: nt.base.NodeId, end: nt.dom.Point, size: u32) -> Ends needs { nt.text.Shaper } {
+    let .Some(c) = p.input.composing else { return Ends { anchor: end, focus: end } }
+    let start = if is_text(p, end.node) && end.offset >= size { nt.dom.Point { node: end.node, offset: end.offset - size } } else { end }
+    if c.range != NO_RANGE { p.doc.set_range(c.range, start, end) }
+    if start == end { return Ends { anchor: end, focus: end } }
+    if c.units.0 <= size && c.units.1 <= size {
+        return Ends { anchor: nt.dom.Point { node: start.node, offset: start.offset + c.units.0 }, focus: nt.dom.Point { node: start.node, offset: start.offset + c.units.1 } }
+    }
+    // Past the end of the composed text it is the text behind it.
+    p.bring_to(.Layout)
+    let v = p.visible_text(host)
+    let base = utf16_len(v.text[0..p.offset_in(v, start).to_u64()])
+    let (a, b) = (utf16_at(v.text, base + c.units.0.to_u64()).to_u32(), utf16_at(v.text, base + c.units.1.to_u64()).to_u32())
+    Ends { anchor: p.text_point(v, a, .Before), focus: p.text_point(v, b, .Before) }
+}
+
+const COMPOSITION_DATA: u32 = field_key(COMPOSITION_EVENT, "data")
+
+priv fn fire_composition(h: Host, node: nt.base.NodeRef, name: view str, data: view str) -> bool needs { Js } {
+    let atom = find_name(h, name)
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let id = r.events.create(COMPOSITION_EVENT, atom, Init { bubbles: true, cancelable: true, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            r.events.set_field(id, COMPOSITION_DATA, .Text { text: data.to_owned() })
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return false }
+    let canceled = dispatch(h, id, as_target(node))
+    let _ = h.realm({ mut r => r.events.done(id) })
+    canceled
+}

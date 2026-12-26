@@ -8,7 +8,7 @@ namespace nt.dom
 pub struct Point { pub node: nt.base.NodeId, pub offset: u32 }
 
 @derive(Copy)
-priv struct RangeRow { start: Point, end: Point, live: bool }
+priv struct RangeRow { start: Point, end: Point, live: bool, composed: bool = false }
 
 pub struct Ranges {
     priv rows: Vec<RangeRow>
@@ -51,6 +51,14 @@ pub fn Doc.set_range(mut d: Doc, id: u32, start: Point, end: Point) {
     d.ranges.rows[id.to_u64()].end = end
 }
 
+/// A range whose ends may be in different shadow trees. Unlike others it leaves a tree whose host goes.
+pub fn Doc.add_composed_range(mut d: Doc, start: Point, end: Point) -> u32 {
+    let id = d.add_range()
+    d.set_range(id, start, end)
+    d.ranges.rows[id.to_u64()].composed = true
+    id
+}
+
 /// Changes both ends of every range with `f`.
 priv fn each(mut d: Doc, f: Point -> Point) {
     for r in mut d.ranges.rows {
@@ -83,11 +91,15 @@ priv fn range_inserted(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId
     each(mut d, { p => if p.node == parent && p.offset > i { Point { node: parent, offset: p.offset + 1 } } else { p } })
 }
 
+priv fn is_leaving(d: Doc, r: RangeRow, n: nt.base.NodeId, child: nt.base.NodeId) -> bool {
+    r.live && if r.composed { d.is_within_host(n, child) } else { d.is_within(n, child) }
+}
+
 /// `child` is about to leave `parent`.
 priv fn range_removing(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) {
     if d.ranges.count == 0 { return }
     let i = d.child_index(child)
-    let all = [(r.live && d.is_within(r.start.node, child), r.live && d.is_within(r.end.node, child)) for r in d.ranges.rows]
+    let all = [(is_leaving(d, r, r.start.node, child), is_leaving(d, r, r.end.node, child)) for r in d.ranges.rows]
     let away = Point { node: parent, offset: i }
     for k in 0..all.len() {
         if all[k].0 { d.ranges.rows[k].start = away }
@@ -161,6 +173,159 @@ pub fn Doc.compare_points(d: Doc, a: Point, b: Point) -> Option<i32> {
     if i == 0 { return .Some(if d.child_index(over_b[j - 1]) < a.offset { 1 } else { -1 }) }
     if j == 0 { return .Some(if d.child_index(over_a[i - 1]) < b.offset { -1 } else { 1 }) }
     .Some(if d.child_index(over_a[i - 1]) < d.child_index(over_b[j - 1]) { -1 } else { 1 })
+}
+
+/// A place in a shadow tree as one before the host, in the tree that the host is in, or none.
+pub fn Doc.place_of_host(d: Doc, at: Point) -> Option<Point> {
+    let host = d.host(d.tree_root(at.node))
+    if host.is_none() || d.node(host).parent.is_none() { return .None }
+    .Some(Point { node: d.node(host).parent, offset: d.child_index(host) })
+}
+
+/// The order of two places in one document, where a shadow tree comes before the children of its host.
+/// After Blink's core/editing/compare_positions.cc. `None` when they are in different documents.
+pub fn Doc.compare_composed(d: Doc, a: Point, b: Point) -> Option<i32> {
+    if !d.has_shadows() || a.node == b.node { return d.compare_points(a, b) }
+    let over_a = composed_chain(d, a.node)
+    let over_b = composed_chain(d, b.node)
+    if over_a[over_a.len() - 1] != over_b[over_b.len() - 1] { return .None }
+    let i = over_a.len() - 1
+    let j = over_b.len() - 1
+    while i > 0 && j > 0 && over_a[i - 1] == over_b[j - 1] {
+        i -= 1
+        j -= 1
+    }
+    if i == 0 { return .Some(if place_in_host(d, over_b[j - 1]) < a.offset + 1 && a.offset > 0 { 1 } else { -1 }) }
+    if j == 0 { return .Some(if place_in_host(d, over_a[i - 1]) < b.offset + 1 && b.offset > 0 { -1 } else { 1 }) }
+    .Some(if place_in_host(d, over_a[i - 1]) < place_in_host(d, over_b[j - 1]) { -1 } else { 1 })
+}
+
+/// A shadow root counts as child 0, before all others.
+priv fn place_in_host(d: Doc, n: nt.base.NodeId) -> u32 { if d.kind(n) == .ShadowRoot { 0 } else { d.child_index(n) + 1 } }
+
+priv fn composed_chain(d: Doc, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let out: Vec<nt.base.NodeId> = []
+    let at = n
+    while !at.is_none() {
+        out.push(at)
+        at = d.parent_or_host(at)
+    }
+    out
+}
+
+/// The nodes between two places in the flat tree: the first, and the one after the last. None if nothing is, or
+/// they are in different documents. `(start, end)` may be in either order, since slots show nodes elsewhere.
+pub fn Doc.flat_span(d: Doc, start: Point, end: Point) -> Option<FlatSpan> {
+    let (a, b) = (shown_place(d, start)?, shown_place(d, end)?)
+    let span = FlatSpan { start: a, end: b, at: first_from(d, a), stop: stop_at(d, b) }
+    if a.node == b.node { return if a.offset <= b.offset { .Some(span) } else { .Some(FlatSpan { start: b, end: a, at: first_from(d, b), stop: stop_at(d, a) }) } }
+    if comes_first(d, b.node, a.node) || a.node != b.node && !comes_first(d, a.node, b.node) { return .Some(FlatSpan { start: b, end: a, at: first_from(d, b), stop: stop_at(d, a) }) }
+    .Some(span)
+}
+
+/// The order of two places in the flat tree. A node that shows nowhere stands where its host is.
+pub fn Doc.compare_shown(d: Doc, a: Point, b: Point) -> Option<i32> {
+    if !d.has_shadows() { return d.compare_points(a, b) }
+    let (x, y) = (shown_place(d, a)?, shown_place(d, b)?)
+    if x.node == y.node { return .Some(if x.offset < y.offset { -1 } else if x.offset > y.offset { 1 } else { 0 }) }
+    if around_or_none(d, x.node, y.node) is .Some(inner) { return .Some(if stands_before(d, x, inner) { -1 } else { 1 }) }
+    if around_or_none(d, y.node, x.node) is .Some(inner) { return .Some(if stands_before(d, y, inner) { 1 } else { -1 }) }
+    .Some(if comes_first(d, x.node, y.node) { -1 } else { 1 })
+}
+
+/// The child of `outer` in the flat tree that `n` is in, if it is.
+priv fn around_or_none(d: Doc, outer: nt.base.NodeId, n: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    let top = if d.kind(outer) == .ShadowRoot { d.host(outer) } else { outer }
+    let at = n
+    loop {
+        let up = d.flat_parent(at)
+        if up.is_none() { return .None }
+        if up == top { return .Some(at) }
+        at = up
+    }
+}
+
+/// Whether a place is before one of the children there.
+priv fn stands_before(d: Doc, at: Point, child: nt.base.NodeId) -> bool {
+    let next = flat_child(d, at)
+    !next.is_none() && (next == child || comes_first(d, next, child))
+}
+
+@derive(Copy)
+pub struct FlatSpan { pub start: Point, pub end: Point, pub at: nt.base.NodeId, pub stop: nt.base.NodeId }
+
+/// The place, or that of the host if its node shows nowhere.
+priv fn shown_place(d: Doc, from: Point) -> Option<Point> {
+    let at = from
+    loop {
+        let top = if d.kind(at.node) == .ShadowRoot { d.host(at.node) } else { at.node }
+        while !d.flat_parent(top).is_none() { top = d.flat_parent(top) }
+        if top == ROOT { return .Some(at) }
+        let host = d.parent_or_host(top)
+        while !host.is_none() && d.shadow(host).is_none() { host = d.parent_or_host(host) }
+        if host.is_none() || d.node(host).parent.is_none() { return .None }
+        at = Point { node: d.node(host).parent, offset: d.child_index(host) }
+    }
+}
+
+/// The child in the flat tree that a place stands before, or none at the end.
+priv fn flat_child(d: Doc, at: Point) -> nt.base.NodeId {
+    let child = d.child_at(at.node, at.offset)
+    if !d.shadow(at.node).is_none() || !d.assigned_nodes(at.node).is_empty() {
+        if at.offset == 0 { return d.flat_first(at.node) }
+        return if !child.is_none() && !d.flat_parent(child).is_none() { child } else { nt.base.NodeId.none() }
+    }
+    child
+}
+
+priv fn flat_after(d: Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !at.is_none() {
+        let next = d.flat_next(at)
+        if !next.is_none() { return next }
+        at = d.flat_parent(at)
+    }
+    at
+}
+
+priv fn first_from(d: Doc, at: Point) -> nt.base.NodeId {
+    if d.kind(at.node) == .Text { return at.node }
+    let child = flat_child(d, at)
+    if !child.is_none() { return child }
+    flat_after(d, if d.kind(at.node) == .ShadowRoot { d.host(at.node) } else { at.node })
+}
+
+priv fn stop_at(d: Doc, at: Point) -> nt.base.NodeId {
+    if d.kind(at.node) is .Element | .Document | .Fragment | .ShadowRoot { first_from(d, at) } else { flat_after(d, at.node) }
+}
+
+/// Whether `a` comes before `b` in the flat tree.
+priv fn comes_first(d: Doc, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
+    let over_a = flat_chain(d, a)
+    let over_b = flat_chain(d, b)
+    let (i, j) = (over_a.len() - 1, over_b.len() - 1)
+    while i > 0 && j > 0 && over_a[i - 1] == over_b[j - 1] {
+        i -= 1
+        j -= 1
+    }
+    if i == 0 { return true }
+    if j == 0 { return false }
+    let at = d.flat_next(over_a[i - 1])
+    while !at.is_none() {
+        if at == over_b[j - 1] { return true }
+        at = d.flat_next(at)
+    }
+    false
+}
+
+priv fn flat_chain(d: Doc, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let at = if d.kind(n) == .ShadowRoot { d.host(n) } else { n }
+    let out: Vec<nt.base.NodeId> = []
+    while !at.is_none() {
+        out.push(at)
+        at = d.flat_parent(at)
+    }
+    out
 }
 
 /// A node and everything above it.

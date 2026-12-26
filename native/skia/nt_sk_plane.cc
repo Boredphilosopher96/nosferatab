@@ -21,7 +21,7 @@ namespace {
 // Hostile pages must not take all memory, nor all time.
 constexpr float kMostPixels = 1 << 26;
 constexpr int kMostTiles = 1 << 14;
-constexpr int kTile = 256, kUntiled = 512;
+constexpr int kTile = 256, kUntiled = 512, kSnap = 128;
 
 // Unlike the tiles, the window says nothing about its colors, and Skia then rounds them otherwise.
 SkImageInfo window_info(int w, int h) { return pixel_info(w, h).makeColorSpace(nullptr); }
@@ -171,18 +171,29 @@ class Window {
 int whole(float v) { return int(std::clamp(std::isnan(v) ? 0.f : v, -float(1 << 29), float(1 << 29))); }
 
 // Where the tiles of a layer lie along one side. `scale` and then `shift` lead from the layer to the px of the
-// tiles, `cover` to the px that the quads count in.
+// tiles, `cover` to the px that the quads count in. Tiles cover what is drawn, `from` to `to` in the layer, only.
 struct Side {
-  int all, size, covered;
+  int all, size = kTile, base = 0, first = 0, covered;
   float shift, back;  // from the tiles to the quads
-  Side(int length, float scale, float shift, float cover, int tile)
-      : all(whole(std::ceil(float(length) * scale + shift))), size(tile), covered(whole(std::ceil(float(length) * cover))), shift(shift), back(cover / scale) {}
+  Side(int length, int from, int to, float scale, float shift, float cover)
+      : all(whole(std::ceil(float(length) * scale + shift))), covered(whole(std::ceil(float(length) * cover))), shift(shift), back(cover / scale) {
+    if (from <= 0 && to >= length) return;
+    // PictureLayerTiling::ComputeTilingRect and TilingCoverageIterator::ComputeCoverageRectMaxBounds.
+    base = std::max(whole(std::floor(float(from) * scale + shift)), 0) / kSnap * kSnap;
+    int end = whole(std::ceil(float(to) * scale + shift));
+    if (end + kSnap <= all) {
+      covered = whole(std::ceil(std::min(std::ceil((float(end) - shift) / scale), float(length)) * cover));
+      all = end;
+    }
+    all -= base;
+    if (base) first = whole(std::floor(std::floor((float(base) - shift) / scale) * cover));
+  }
   int count() const { return all <= size ? 1 : std::max(1, 1 + (all - 3) / (size - 2)); }
-  int from(int k) const { return k * (size - 2); }
-  int to(int k) const { return std::min(from(k) + size, all); }
+  int from(int k) const { return base + k * (size - 2); }
+  int to(int k) const { return std::min(from(k) + size, base + all); }
   // TilingCoverageIterator::AdvanceUntilTileIsRelevant. Tiles overlap by 2 px, and the first one wins.
   int end(int k) const { return k + 1 >= count() ? covered : std::min(whole(std::floor((float(to(k)) - 0.5f + 1.f / 1024 - shift) * back)), covered); }
-  int start(int k) const { return k ? std::max(end(k - 1), whole(std::ceil((float(from(k)) + 0.5f - 1.f / 1024 - shift) * back))) : 0; }
+  int start(int k) const { return k ? std::max(end(k - 1), whole(std::ceil((float(from(k)) + 0.5f - 1.f / 1024 - shift) * back))) : first; }
   // A tile no further along than the one that shows `at`, and at most two before it.
   int near(float at) const { return std::clamp(whole(std::floor(in_tile(0, at))) / (size - 2) - 1, 0, count() - 1); }
   // The px of a tile, and up to two more: its memory ends where the default tile does, or at a multiple of 64.
@@ -224,11 +235,14 @@ void draw_layer(SkCanvas &canvas, const Plane &plane, const PlaneContent &conten
   SkVector shift = {0, 0};
   if (plane.has_text && lies_flat) shift = off_pixels(to, scale).value_or(shift);
   // TileSizeCalculator::CalculateTileSize.
-  SkISize inside = {whole(std::ceil(float(size.width()) * scale.x() + shift.x())), whole(std::ceil(float(size.height()) * scale.y() + shift.y()))};
-  bool one = inside.width() < kUntiled && inside.height() < kUntiled;
-  Side across(size.width(), scale.x(), shift.x(), cover, one || inside.height() < kTile ? kUntiled : kTile), down(size.height(), scale.y(), shift.y(), cover, one || inside.width() < kTile ? kUntiled : kTile);
+  SkIRect drawn = plane.drawn.makeOffset(-plane.bounds.topLeft());
+  if (drawn.isEmpty()) return;
+  if (drawn.contains(SkIRect::MakeSize(size))) drawn = SkIRect::MakeSize(size);
+  Side across(size.width(), drawn.left(), drawn.right(), scale.x(), shift.x(), cover), down(size.height(), drawn.top(), drawn.bottom(), scale.y(), shift.y(), cover);
+  bool one = across.all < kUntiled && down.all < kUntiled;
+  across.size = one || down.all < kTile ? kUntiled : kTile, down.size = one || across.all < kTile ? kUntiled : kTile;
   to.preScale(1 / cover, 1 / cover);
-  SkRect covered = SkRect::MakeWH(SkIntToScalar(across.covered), SkIntToScalar(down.covered)), wanted = covered;
+  SkRect covered = SkRect::MakeWH(std::ceil(float(size.width()) * cover), std::ceil(float(size.height()) * cover)), wanted = covered;
   if (!wanted.intersect(SkRect::Make(SkRect::MakeLTRB(seen.left() * cover, seen.top() * cover, seen.right() * cover, seen.bottom() * cover).roundOut()))) return;
   SkIPoint corner = drawing_corner;
   int left = kMostTiles;

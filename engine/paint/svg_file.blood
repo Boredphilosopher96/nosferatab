@@ -53,6 +53,31 @@ priv fn side_of(doc: nt.dom.Doc, root: nt.base.NodeId, name: nt.base.Atom) -> Op
     .Some(std.num.min(px, 33554428.0))
 }
 
+/// Whether the document needs a page of its own, with layout for HTML, and pictures and fonts that it carries.
+priv fn needs_page(d: SvgDocument) -> bool {
+    let n = d.root
+    while !n.is_none() {
+        if d.doc.kind(n) == .Element {
+            let name = d.doc.node(n).name
+            if name == nt.base.names.FOREIGN_OBJECT || name == nt.base.names.IMAGE { return true }
+            if d.doc.attr(n, nt.base.names.STYLE) is .Some(s) && names_file(s) { return true }
+        } else if d.doc.kind(n) == .Text && d.doc.node(d.doc.node(n).parent).name == nt.base.names.STYLE && names_file(d.doc.text(n)) { return true }
+        n = d.doc.next_in(n, d.root)
+    }
+    false
+}
+
+/// Whether a style may show what is in another file. `url(#id)` stays in this one.
+priv fn names_file(css: str) -> bool {
+    let from: u64 = 0
+    while (try css[from..].find("url(")).ok() is .Some(at) {
+        from += at + 4
+        let rest = css[from..].trim_start()
+        if !rest.starts_with("#") && !rest.starts_with("\"#") && !rest.starts_with("'#") { return true }
+    }
+    false
+}
+
 /// Draws the document at the size `w` by `h`, in whole CSS px.
 priv fn draw_document(move d: SvgDocument, w: f32, h: f32, dpr: f32, mut ledger: nt.base.Ledger) -> List needs { nt.text.Shaper } {
     let SvgDocument { doc, names, root } = move d
@@ -96,12 +121,28 @@ priv fn add_sheet(mut styles: nt.style.Styles, mut names: nt.base.Atoms, mut led
     styles.put_sheet(mut names, mut ledger, node, text, "", doc.attr(node, nt.base.names.MEDIA) ?? "")
 }
 
-priv struct SvgFileDrawing { id: nt.base.ImageId, w: f32, h: f32, dpr: f32, list: List, is_used: bool }
+priv struct SvgFileDrawing {
+    id: nt.base.ImageId, w: f32, h: f32, dpr: f32, list: List, is_used: bool
+    /// Of one that was drawn as a page: its rows in the images of this page, and its fonts.
+    rows: Vec<u32> = [], text: Option<nt.text.Text> = .None
+}
+
+/// A file that has to be drawn as a page of its own, laid out at its `natural` size.
+@derive(Copy)
+pub struct WantedFile { pub id: nt.base.ImageId, pub natural: (f32, f32), pub dpr: f32, w: f32, h: f32, is_stretched: bool }
+
+/// What came of it.
+pub struct FilePage { pub list: List, pub rows: Vec<u32>, pub text: Option<nt.text.Text> }
+pub fn FilePage.empty() -> FilePage { FilePage { list: List.new(), rows: [], text: .None } }
 
 /// The drawings of the SVG files that a page shows.
-pub struct SvgFiles { key: std.crypto.SipKey, drawn: Vec<SvgFileDrawing>, dpr: f32 }
+pub struct SvgFiles {
+    key: std.crypto.SipKey, drawn: Vec<SvgFileDrawing>, dpr: f32, wanted: Vec<WantedFile>
+    /// Fonts of drawings that are gone. Something recorded may still draw with them.
+    old: Vec<nt.text.Text>
+}
 
-pub fn SvgFiles.new(key: std.crypto.SipKey) -> SvgFiles { SvgFiles { key, drawn: [], dpr: 1.0 } }
+pub fn SvgFiles.new(key: std.crypto.SipKey) -> SvgFiles { SvgFiles { key, drawn: [], dpr: 1.0, wanted: [], old: [] } }
 
 /// How many drawings are kept.
 pub fn SvgFiles.count(s: SvgFiles) -> u64 { s.drawn.len() }
@@ -113,7 +154,46 @@ pub fn SvgFiles.begin(mut s: SvgFiles, dpr: f32) {
 }
 
 /// Forgets what this painting didn't show.
-pub fn SvgFiles.end(mut s: SvgFiles) { s.drawn.retain({ d => d.is_used }) }
+pub fn SvgFiles.end(mut s: SvgFiles) {
+    for d in mut s.drawn { if !d.is_used && std.mem.replace(mut d.text, .None) is .Some(t) { s.old.push(move t) } }
+    s.drawn.retain({ d => d.is_used })
+}
+
+/// The files that the drawing lacks. Each needs a [[SvgFiles.fill]].
+pub fn SvgFiles.take_wanted(mut s: SvgFiles) -> Vec<WantedFile> { std.mem.take(mut s.wanted) }
+
+pub fn SvgFiles.fill(mut s: SvgFiles, w: WantedFile, move page: FilePage) {
+    let .Some(i) = s.drawn.find_index({ d => d.id == w.id && d.w == w.w && d.h == w.h && d.dpr == w.dpr }) else { return }
+    let list = List.new()
+    let (x, y) = (w.w / w.natural.0, w.h / w.natural.1)
+    if x != 1.0 || y != 1.0 {
+        // `preserveAspectRatio` counts for a size in px as it does for a view box.
+        if !w.is_stretched {
+            x = std.num.min(x, y)
+            y = x
+        }
+        list.transform(Matrix { m: [
+            x.to_f64(), 0.0, ((w.w - w.natural.0 * x) / 2.0).to_f64(), 0.0, y.to_f64(), ((w.h - w.natural.1 * y) / 2.0).to_f64(), 0.0, 0.0, 1.0
+        ] })
+    }
+    list.append(page.list)
+    s.drawn[i].list = move list
+    s.drawn[i].rows = page.rows.clone()
+    s.drawn[i].text = std.mem.replace(mut page.text, .None)
+}
+
+/// The images that the drawings show.
+pub fn SvgFiles.rows(s: SvgFiles) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for d in s.drawn { for r in d.rows { out.push(r) } }
+    out
+}
+
+/// Gives back the fonts of drawings that are gone. Nothing may be about to draw with them.
+pub fn SvgFiles.drop_fonts(mut s: SvgFiles) needs { nt.text.Shaper } {
+    for t in mut s.old { t.close() }
+    s.old.clear()
+}
 
 /// The place in `drawn` of file `p` at a size in whole CSS px.
 priv fn SvgFiles.at_size(mut s: SvgFiles, mut ledger: nt.base.Ledger, images: nt.image.Images, file: nt.base.ImageId, w: f32, h: f32, node: nt.base.NodeId) -> u64 needs { nt.text.Shaper } {
@@ -126,7 +206,15 @@ priv fn SvgFiles.at_size(mut s: SvgFiles, mut ledger: nt.base.Ledger, images: nt
     }
     let own = nt.base.Ledger.new()
     let list = match read_document(s.key, images.file(file)) {
-        .Some(d) => draw_document(move d, w, h, s.dpr, mut own)
+        .Some(d) => if needs_page(d) {
+            let natural = match (side_of(d.doc, d.root, nt.base.names.WIDTH), side_of(d.doc, d.root, nt.base.names.HEIGHT)) {
+                (.Some(a), .Some(b)) if a > 0.0 && b > 0.0 => (a.to_f32(), b.to_f32())
+                _ => (w, h)
+            }
+            let is_stretched = (d.doc.attr(d.root, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").trim().starts_with("none")
+            s.wanted.push(WantedFile { id: file, natural, dpr: s.dpr, w, h, is_stretched })
+            List.new()
+        } else { draw_document(move d, w, h, s.dpr, mut own) }
         .None => List.new()
     }
     // The nodes that it names are not of this page.
@@ -143,14 +231,17 @@ pub fn SvgFiles.for_script(
     mut s: SvgFiles, mut ledger: nt.base.Ledger, images: nt.image.Images, file: nt.base.ImageId, w: f64, h: f64, dpr: f32, node: nt.base.NodeId
 ) -> (Vec<u8>, f64, f64) needs { nt.text.Shaper } {
     s.dpr = dpr
-    if s.drawn.len() >= DRAWN_BY_SCRIPTS { s.drawn.clear() }
+    if s.drawn.len() >= DRAWN_BY_SCRIPTS { s.clear() }
     let z = file_size(w.to_f32(), h.to_f32())
     let i = s.at_size(mut ledger, images, file, z.w, z.h, node)
     (s.drawn[i].list.view_of().to_vec(), z.w.to_f64(), z.h.to_f64())
 }
 
 /// Drops all drawings, as an id can come to name another file.
-pub fn SvgFiles.clear(mut s: SvgFiles) { s.drawn.clear() }
+pub fn SvgFiles.clear(mut s: SvgFiles) {
+    for d in mut s.drawn { d.is_used = false }
+    s.end()
+}
 
 /// Where a drawing of the file goes: its size, and how much it is stretched to be a tile of `w` by `h`.
 priv struct FileSize { w: f32, h: f32, across: f32, down: f32 }

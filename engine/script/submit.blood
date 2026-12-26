@@ -75,6 +75,11 @@ priv fn find_problems(h: Host, n: nt.base.NodeRef) -> Option<Vec<nt.base.NodeRef
 
 /// Shows the user the first problem, by giving that control focus. Answers whether there is one.
 priv fn show_problem(h: Host, n: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
+    // HTMLFormElement::ValidateInteractively.
+    let _ = h.page.with() { mut p =>
+        let anchor = p.bubble_anchor()
+        if !anchor.is_none() && p.doc.resolve(n) == .Some(p.form_of(anchor)) { p.hide_bubble() }
+    }
     let .Some(left) = find_problems(h, n) else { return false }
     for b in left {
         let can = h.page.with() { mut p =>
@@ -82,7 +87,10 @@ priv fn show_problem(h: Host, n: nt.base.NodeRef) -> bool needs { Js, nt.text.Sh
             p.connected(b) is .Some(x) && p.is_focusable(x)
         }
         if can == .Some(true) {
+            // ListedElement::ShowValidationMessage.
+            let _ = h.page.with({ mut p => if p.connected(b) is .Some(x) { let _ = p.reveal(x, nt.page.TO_NEAREST, nt.page.TO_NEAREST, false, true) } })
             move_focus(h, b, .Script)
+            let _ = h.page.with({ mut p => if p.connected(b) is .Some(x) { p.show_bubble(x) } })
             break
         }
     }
@@ -135,15 +143,14 @@ priv fn asks_page(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, va
 priv fn send_form(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (i32, i32)) needs { Js, nt.text.Shaper } {
     let about = h.page.with() { mut p =>
         let .Some(f) = p.connected(form) else { return Option.None }
-        Option.Some(p.form_target(f, p.doc.resolve(submitter) ?? nt.base.NodeId.none()))
+        Option.Some((p.form_target(f, p.doc.resolve(submitter) ?? nt.base.NodeId.none()), p.form_charset(f)))
     }
-    let .Some(.Some(t)) = move about else { return }
+    let .Some(.Some((t, charset))) = move about else { return }
     if t.method == .Dialog { return submit_to_dialog(h, form, submitter, at) }
-    let .Some(entries) = entries_to_send(h, form, submitter, at, t.charset) else { return }
+    let .Some(entries) = entries_to_send(h, form, submitter, at, charset) else { return }
     // A `formdata` listener may have taken it out.
     if h.page.with({ mut p => p.connected(form).is_some() }) != .Some(true) { return }
-    let parsed = if t.action.is_empty() { Option.Some(page_url(h)) } else { complete(h, t.action) }
-    let .Some(to) = parsed else { return note(h, "input.form-submit", form) }
+    let .Some(to) = t.url else { return note(h, "input.form-submit", form) }
     // The same as for links, which can't show local files either. `mailto:` is missing.
     let is_script = to.scheme == "javascript"
     if !is_script && !is_in(SHOWN_SCHEMES, to.scheme) || to.scheme == "file" && page_url(h).scheme != "file" { return note(h, "input.form-submit", form) }
@@ -152,7 +159,7 @@ priv fn send_form(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at
     let rel = Rel.of(words)
     let way = navigation(h, url.href())
     if t.method == .Get && !is_script {
-        let query = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, .Url, t.charset, "") }) ?? std.bytes.Bytes.new()
+        let query = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, .Url, "", charset) }) ?? std.bytes.Bytes.new()
         url.query = "?${std.text.from_utf8_lossy(query.view_of())}"
         way.url = url.href()
     }
@@ -160,18 +167,21 @@ priv fn send_form(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at
         let boundary = boundary_for(h)
         let mime = t.named.mime()
         if t.named == .Multipart { mime = "$mime; boundary=$boundary" }
-        let bytes = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, t.encoding, t.charset, boundary) }) ?? std.bytes.Bytes.new()
+        let bytes = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, t.encoding, boundary, charset) }) ?? std.bytes.Bytes.new()
         way.body = .Some(FormBody { mime, bytes })
     }
     if rel.noreferrer { way.policy = .NoReferrer }
-    let s = Sending { id: 0, form, frame: t.frame.clone(), has_opener: rel.gives_opener(t.frame), way }
+    if t.frame.is_empty() || t.frame.eq_ignore_ascii_case("_self") { way.replaces = is_early(h) || t.method == .Get && url == page_url(h) }
+    let cause = Cause { group: h.group, node: if submitter.node.is_none() { form } else { submitter }, by_user: h.with_web({ mut w => w.history.nav.by_user }) ?? false }
+    if t.method != .Get { cause.form = .Some(entries) }
+    let s = Sending { id: 0, form, frame: t.frame.clone(), has_opener: rel.gives_opener(t.frame), way, cause }
     // A script gets a task of its own already.
     if is_script { send_to(h, s) } else { plan_sending(h, move s) }
 }
 
 /// A form that is about to go. It does so in a task of its own, so what the script that sent it says
 /// next still counts.
-priv struct Sending { id: u32, form: nt.base.NodeRef, frame: str, has_opener: bool, way: Navigation }
+priv struct Sending { id: u32, form: nt.base.NodeRef, frame: str, has_opener: bool, way: Navigation, cause: Cause }
 
 /// The last form counts of those that go to the same window, and any script that an address holds for
 /// that window doesn't. Frame::ScheduleFormSubmission.
@@ -223,9 +233,13 @@ priv fn send_to(h: Host, s: Sending) needs { Js, nt.text.Shaper } {
             if url.scheme == "javascript" { return queue_script_url(h, .None, url) }
             if url.scheme == "data" && around(h).is_none() { return note(h, "navigate.blocked", no_node()) }
         }
-        return want(h, s.way.clone())
+        set_cause(h, s.cause)
+        want(h, s.way.clone())
+        return forget_cause(h)
     }
+    set_cause(h, s.cause)
     show_in(h, s.way, Lead { has_opener: s.has_opener, target: s.frame.clone(), is_apart: false })
+    forget_cause(h)
 }
 
 /// FormDataEncoder::GenerateUniqueBoundaryString.
@@ -276,15 +290,13 @@ priv fn reset(h: Host, form: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
         p.busy_forms.retain({ x => x != form })
         if canceled { return }
         let .Some(f) = p.doc.resolve(form) else { return }
-        let all = p.controls_of(f)
-        for n in all {
+        for n in p.controls_of(f) {
             if p.doc.is_html(n, nt.base.names.OUTPUT) && p.doc.control(n) is .Some(k) && k.dirty {
                 let usual = k.value.clone()
                 set_text_content(mut p, c, n, usual)
             }
-            p.reset_control(n)
         }
-        p.join_radios(all)
+        p.reset_form(f)
     }
     settle(c)
 }

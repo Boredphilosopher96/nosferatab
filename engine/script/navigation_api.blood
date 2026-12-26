@@ -1,0 +1,573 @@
+/// The browser's side of the Navigation API: it asks the page before a navigation, and tells it what became
+/// of the entries. Pages that never touch `navigation` pay for none of it. After Blink's
+/// core/navigation_api/navigation_api.cc.
+namespace nt.script
+
+const NAV_HOOK: u32 = 0x5280
+const NAV_LIST: u32 = 0x5281
+const NAV_STATE: u32 = 0x5282
+const NAV_KEEP: u32 = 0x5283
+const NAV_CLONE: u32 = 0x5284
+const NAV_GO: u32 = 0x5285
+const NAV_RELOAD: u32 = 0x5286
+const NAV_TRAVERSE: u32 = 0x5287
+const NAV_COMMIT: u32 = 0x5288
+const NAV_FACTS: u32 = 0x5289
+const NAV_RESOLVE: u32 = 0x528a
+const NAV_PLACE: u32 = 0x528b
+const NAV_FIRE: u32 = 0x528c
+const NAV_FOCUS: u32 = 0x528d
+const NAV_SCROLL: u32 = 0x528e
+
+fn navigation_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__navHook", "oo", NAV_HOOK)
+    m(mut t, "__navList", "", NAV_LIST)
+    m(mut t, "__navState", "S", NAV_STATE)
+    m(mut t, "__navKeep", "o", NAV_KEEP)
+    m(mut t, "__navClone", "o", NAV_CLONE)
+    m(mut t, "__navGo", "Slo", NAV_GO)
+    m(mut t, "__navReload", "bo", NAV_RELOAD)
+    m(mut t, "__navTraverse", "S", NAV_TRAVERSE)
+    m(mut t, "__navCommit", "SS", NAV_COMMIT)
+    m(mut t, "__navFacts", "|S", NAV_FACTS)
+    m(mut t, "__navResolve", "S", NAV_RESOLVE)
+    m(mut t, "__navPlace", "oo", NAV_PLACE)
+    m(mut t, "__navFire", "oo", NAV_FIRE)
+    m(mut t, "__navFocus", "", NAV_FOCUS)
+    m(mut t, "__navScroll", "b", NAV_SCROLL)
+}
+
+/// How a navigation changes the history, by the API's names.
+@derive(Copy, Eq, Show)
+pub enum Kind { Push, Replace, Reload, Traverse }
+
+priv fn kind_name(k: Kind) -> str { match k { .Push => "push", .Replace => "replace", .Reload => "reload", .Traverse => "traverse" } }
+
+/// What the page said to a navigation.
+@derive(Copy, Eq, Show)
+enum Say {
+    Stop
+    Go
+    /// Only the address changes. The page does the rest.
+    Own
+    /// The page goes on with [[NAV_COMMIT]].
+    Later
+}
+
+/// The functions of [[NAVIGATION_SETUP]].
+@derive(Copy)
+struct NavHook { world: World, begin: Value, advance: Value }
+
+/// A link or a form that leads elsewhere, and whether the user did it.
+struct Cause { group: u32, node: nt.base.NodeRef, by_user: bool, form: Option<Vec<nt.page.FormEntry>> = .None }
+
+/// A change of the address that waits for the page.
+priv struct Deferred { delta: i32, parcel: Vec<u8> }
+
+/// An entry of a document before or after the outermost page's own, as many steps from its first or last.
+pub struct Near { entry: KeptEntry, away: i64 }
+
+/// How the document came, for `navigation.activation`.
+pub struct Came { pub kind: Kind, from: Option<KeptEntry> }
+
+/// What the API keeps with the history.
+struct NavState {
+    hook: Option<NavHook>
+    firing: Option<(u32, Target)>
+    /// A form is being sent because the user clicked.
+    by_user: bool
+    cause: Option<Cause>
+    deferred: Option<Deferred>
+    near: Vec<Near>
+    came: Option<Came>
+    /// What the next document gets as its entry's state.
+    next: Vec<u8>
+    /// `navigation.navigate()` runs.
+    by_method: bool = false
+}
+
+fn NavState.new() -> NavState { NavState { hook: .None, firing: .None, by_user: false, cause: .None, deferred: .None, near: [], came: .None, next: [] } }
+
+priv fn nav_hook(h: Host) -> Option<NavHook> { h.with_web({ mut w => w.history.nav.hook }) ?? .None }
+
+/// A navigation that is about to happen.
+struct Asking { kind: Kind, url: nt.net.Url, same: bool, parcel: Vec<u8> = [], delta: i32 = 0, id: str = "", download: Option<str> = .None }
+
+/// Whether the document has entries and events at all. One of its own origin has none, nor has the empty
+/// one that a frame begins with.
+priv fn has_entries(h: Host) -> bool { !is_first_document(h) && own_origin(h) != "null" }
+
+/// Fires `navigate`, if the page has touched the API.
+fn ask_page(h: Host, a: Asking) -> Say needs { Js } {
+    let .Some(hook) = nav_hook(h) else { return .Go }
+    if is_gone(h) || is_detached(h) || !has_entries(h) { return .Go }
+    let here = page_url(h)
+    let top = topmost(h)
+    let cause = top.with_web({ mut w => std.mem.replace(mut w.history.nav.cause, .None) }) ?? .None
+    let hash = a.same && a.kind != .Reload && here.fragment != a.url.fragment && here.without_fragment() == a.url.without_fragment() && a.parcel.is_empty()
+    let can_intercept = may_show(here, a.url) && (a.kind != .Traverse || a.same) && (a.download.is_none() || a.url.is_http())
+    let cancelable = a.kind != .Traverse || around(h).is_none() && a.same
+    let source = Js.null()
+    let form = Js.null()
+    let by_user = false
+    if cause is .Some(c) {
+        by_user = c.by_user
+        if family(top).find({ x => x.group == c.group }) is .Some(x) { if shares_origin(h, x) {
+            Js.drop_value(source)
+            source = wrap_node(x.page, main_world(x), c.node)
+        } }
+        if c.form is .Some(list) {
+            let entries = list.clone()
+            let id = with_objects(h.objects, { mut o => o.add(.FormData { entries: std.mem.take(mut entries) }) }) ?? 0
+            let entries = Js.object(hook.world, ObjectRef { interface: FORM_DATA, id })
+            if form_data_of(h, hook.world, entries) is .Some(made) {
+                Js.drop_value(form)
+                form = made
+            }
+            Js.drop_value(entries)
+        }
+    }
+    let args = [
+        Js.text(kind_name(a.kind)), Js.text(a.url.href()), Js.boolean(a.same), Js.boolean(hash), Js.boolean(by_user), Js.boolean(can_intercept), Js.boolean(cancelable), source
+        match a.download { .Some(name) => Js.text(name), .None => Js.null() }, form, Js.text(a.id)
+    ]
+    // The page can go on before `drive` is back.
+    let slot = Option.Some(Deferred { delta: a.delta, parcel: a.parcel.clone() })
+    let _ = h.with_web({ mut w => w.history.nav.deferred = std.mem.replace(mut slot, .None) })
+    let said = drive(h, hook, "ask", args)
+    if said != 3 { let _ = h.with_web({ mut w => w.history.nav.deferred = .None }) }
+    match said { 0 => .Stop, 2 => .Own, 3 => .Later, _ => .Go }
+}
+
+/// Runs one of the steps of [[NAVIGATION_SETUP]], and fires the events that it stops for. Takes `args`.
+priv fn drive(h: Host, hook: NavHook, name: view str, args: [Value]) -> u32 needs { Js } {
+    let all: Vec<Value> = [Js.text(name)]
+    for v in args { all.push(v) }
+    let steps = call_own(h, hook.world, hook.begin, all)
+    for v in all { Js.drop_value(v) }
+    let .Some(generator) = steps else { return 1 }
+    let answer: u32 = 1
+    let is_wanted = true
+    while true {
+        let word = Js.boolean(is_wanted)
+        // Promises settle once a step is over, not within.
+        enter(h)
+        let r = call_own(h, hook.world, hook.advance, [generator, word])
+        let _ = leave(h)
+        Js.drop_value(word)
+        let .Some(v) = r else { break }
+        let place = h.with_web({ mut w => std.mem.replace(mut w.history.nav.firing, .None) }) ?? .None
+        let .Some((id, target)) = place else {
+            answer = answer_of(hook.world, v)
+            Js.drop_value(v)
+            break
+        }
+        Js.drop_value(v)
+        let _ = h.realm({ mut r => r.events.set_trusted(id, true) })
+        is_wanted = !dispatch(h, id, target)
+    }
+    Js.drop_value(generator)
+    answer
+}
+
+priv fn answer_of(world: World, v: Value) -> u32 needs { Js } {
+    let list = Js.array(world, [v])
+    let bytes = std.bytes.Bytes.new()
+    let got = (try Js.get(world, list, "0", mut bytes)).ok()
+    Js.drop_value(list)
+    if got is .Some(a) && a.kind == NUMBER { a.number.to_u32() } else { 1 }
+}
+
+/// Tells the page that its entry changed: `currententrychange`, and `dispose` for those that are gone. Then the
+/// page's handlers begin.
+fn tell_changed(h: Host, kind: Kind) needs { Js } {
+    if nav_hook(h) is .Some(hook) { if !is_detached(h) { let _ = drive(h, hook, "changed", [Js.text(kind_name(kind))]) } }
+    if kind == .Push { tell_pruned(h) }
+}
+
+/// The page that a window goes to will not come after all, because another window said no.
+priv fn tell_lost(h: Host, key: view str) needs { Js } { if nav_hook(h) is .Some(hook) { let _ = drive(h, hook, "lost", [Js.text(key)]) } }
+
+/// `window.stop()`, or the document is about to go.
+fn tell_stopped(h: Host) needs { Js } { if nav_hook(h) is .Some(hook) { let _ = drive(h, hook, "stop", []) } }
+
+/// Tells the frames of a page, but not `h`, that entries ahead are gone.
+fn tell_pruned(h: Host) needs { Js } {
+    for x in family(topmost(h)) { if x.group != h.group && nav_hook(x) is .Some(hook) { let _ = drive(x, hook, "pruned", []) } }
+}
+
+/// What led to a navigation, for the event that it fires.
+fn set_cause(h: Host, c: Cause) {
+    let slot = Option.Some(Cause { group: c.group, node: c.node, by_user: c.by_user, form: if c.form is .Some(f) { .Some(f.clone()) } else { .None } })
+    let _ = topmost(h).with_web({ mut w => w.history.nav.cause = std.mem.replace(mut slot, .None) })
+}
+fn forget_cause(h: Host) { let _ = topmost(h).with_web({ mut w => w.history.nav.cause = .None }) }
+
+// Entries
+
+/// The entries that the document can see: those around its own with its origin, without a gap.
+struct Listed { entries: Vec<KeptEntry>, same: Vec<bool>, at: u64, own_from: u64 }
+
+priv fn origin_at(url: str, from: nt.net.Url) -> str {
+    let u = nt.net.Url.parse(url, .None) ?? nt.net.Url.blank()
+    if u.scheme == "about" { origin_of(from) } else { origin_of(u) }
+}
+
+/// How many steps ahead of the current one belong to the window itself.
+priv fn own_ahead(h: Host) -> u64 {
+    let key = h.with_web({ mut w => w.subframes.key }) ?? 0
+    topmost(h).with_web() { mut w =>
+        let n: u64 = 0
+        for k in w.history.step..w.history.steps.len() { if w.history.steps[k] == key { n += 1 } }
+        n
+    } ?? 0
+}
+
+fn listed(h: Host) -> Option<Listed> {
+    if is_gone(h) || is_detached(h) || !has_entries(h) { return .None }
+    let (own, own_at) = own_entries(h)
+    let mine = own_origin(h)
+    let ahead = own_ahead(h)
+    let before: Vec<KeptEntry> = []
+    let after: Vec<KeptEntry> = []
+    if around(h) is .Some(a) {
+        let _ = with_subframe(a.host, a.node) { mut f =>
+            for i in 0..f.stops.len() { fill_names(mut f.stops[i].entries, a.host) }
+            let i = std.num.min(f.stop, f.stops.len())
+            while i > 0 {
+                i -= 1
+                let s = f.stops[i]
+                if s.entries.is_empty() || origin_at(s.entries[0].url, s.from) != mine { break }
+                for k in 0..s.entries.len() { before.push(s.entries[s.entries.len() - 1 - k].clone()) }
+            }
+            for i in f.stop + 1..f.stops.len() {
+                let s = f.stops[i]
+                if s.entries.is_empty() || origin_at(s.entries[0].url, s.from) != mine { break }
+                for e in s.entries { after.push(e.clone()) }
+            }
+        }
+    } else {
+        let _ = h.with_web() { mut w =>
+            for n in w.history.nav.near { if n.away < 0 { before.push(n.entry.clone()) } else if w.history.after > 0 { after.push(n.entry.clone()) } }
+        }
+    }
+    let entries: Vec<KeptEntry> = []
+    let same: Vec<bool> = []
+    for k in 0..before.len() {
+        entries.push(before[before.len() - 1 - k].clone())
+        same.push(false)
+    }
+    let own_from = entries.len()
+    let last = std.num.min(own.len(), own_at + 1 + ahead)
+    for k in 0..last {
+        entries.push(own[k].clone())
+        same.push(true)
+    }
+    let room = (own_at + ahead + 1).saturating_sub(own.len())
+    for k in 0..if around(h).is_some() { std.num.min(room, after.len()) } else { after.len() } {
+        entries.push(after[k].clone())
+        same.push(false)
+    }
+    .Some(Listed { entries, same, at: own_from + own_at, own_from })
+}
+
+/// Names for entries that have none yet.
+priv fn fill_names(mut all: Vec<KeptEntry>, h: Host) {
+    for e in mut all { if e.key.is_empty() {
+        e.key = new_name(h)
+        e.id = new_name(h)
+    } }
+}
+
+fn new_name(h: Host) -> str {
+    let raw: [u8; 16] = [0; 16]
+    let _ = h.with_web({ mut w => w.random.fill(mut raw) })
+    uuid(raw)
+}
+
+/// The steps of the page's joint history between the current entry and that at `index` of `l`.
+priv fn delta_to(h: Host, l: Listed, index: u64) -> i32 {
+    let way: i64 = if index < l.at { -1 } else { 1 }
+    let left = if index < l.at { l.at - index } else { index - l.at }
+    let key = h.with_web({ mut w => w.subframes.key }) ?? 0
+    let near = h.with_web({ mut w => [n.away for n in w.history.nav.near if (n.away < 0) == (way < 0)] }) ?? []
+    topmost(h).with_web() { mut w =>
+        let step = w.history.step.to_i64()
+        let steps = w.history.steps.len().to_i64()
+        let to = step
+        while left > 0 {
+            let crossing = if way < 0 { to - 1 } else { to }
+            if crossing < 0 || crossing >= steps {
+                // In another document of the outermost page.
+                let i = left - 1
+                return if i < near.len() { (near[i] + (if way < 0 { -step } else { steps - step })).to_i32() } else { 0 }
+            }
+            if w.history.steps[crossing.to_u64()] == key { left -= 1 }
+            to += way
+        }
+        (to - step).to_i32()
+    } ?? 0
+}
+
+/// Those of the page's documents before and after one, for [[set_trail]]. `before` is oldest first.
+pub fn near_entries(before: [Trail], after: [Trail], url: str) -> Vec<Near> {
+    let mine = origin_at(url, nt.net.Url.blank())
+    let out: Vec<Near> = []
+    if mine == "null" { return out }
+    let base: i64 = 0
+    for i in 0..before.len() {
+        let t = before[before.len() - 1 - i]
+        if origin_at(t.urls[0], nt.net.Url.blank()) != mine { break }
+        let own = t.own_places()
+        for k in 0..own.len() {
+            let p = own.len() - 1 - k
+            if k > 0 && own[p] == own[p + 1] { continue }
+            out.push(Near { entry: t.own[own[p]].clone(), away: base - 1 - k.to_i64() })
+        }
+        base -= own.len().to_i64()
+    }
+    base = 0
+    for t in after {
+        if origin_at(t.urls[0], nt.net.Url.blank()) != mine { break }
+        let own = t.own_places()
+        for p in 0..own.len() {
+            if p > 0 && own[p] == own[p - 1] { continue }
+            out.push(Near { entry: t.own[own[p]].clone(), away: base + 1 + p.to_i64() })
+        }
+        base += own.len().to_i64()
+    }
+    out
+}
+
+/// Which of the document's own entries is there at each step.
+priv fn Trail.own_places(t: Trail) -> Vec<u64> {
+    let k = t.own_at
+    for i in 0..std.num.min(t.at, t.steps.len()) { if t.steps[i] == OWN_STEP && k > 0 { k -= 1 } }
+    let out = [k]
+    for i in 0..std.num.min(t.steps.len(), t.urls.len() - 1) {
+        if t.steps[i] == OWN_STEP { k = std.num.min(k + 1, t.own.len() - 1) }
+        out.push(k)
+    }
+    out
+}
+
+/// The entry that a document leaves for the next one, if both have the same origin.
+pub fn left_entry(t: Trail) -> Option<KeptEntry> { if t.own_at < t.own.len() { .Some(t.own[t.own_at].clone()) } else { .None } }
+
+/// A document that takes the place of another keeps the key of its entry within one origin.
+pub fn Trail.take_place(mut t: Trail, old: Trail) {
+    if old.own_at >= old.own.len() || t.own.is_empty() { return }
+    let was = old.own[old.own_at]
+    if origin_at(was.url, nt.net.Url.blank()) == origin_at(t.own[0].url, nt.net.Url.blank()) { t.own[0].key = was.key.clone() }
+}
+
+/// Gives the entry of a new document the state that `navigation.navigate()` had for it.
+pub fn Trail.set_state(mut t: Trail, state: [u8]) { if t.own_at < t.own.len() { t.own[t.own_at].nav = state.to_vec() } }
+
+fn kept_origin_is(e: KeptEntry, origin: str) -> bool { origin_at(e.url, nt.net.Url.parse(origin, .None) ?? nt.net.Url.blank()) == origin }
+
+// What the JavaScript asks for
+
+/// The packed form of a value, or `None` after throwing.
+priv fn pack_state(c: Call, a: Arg, text: view str) -> Option<Vec<u8>> needs { Js } {
+    let out: Vec<u8> = []
+    if is_a(a, .Undefined) { return .Some(out) }
+    let given = own_arg(a, text)
+    let packed: Result<Packet, Exception> = try Js.pack(c.world, given, [])
+    Js.drop_value(given)
+    match move packed {
+        .Ok(p) => {
+            if !Js.packet_bytes(p, mut out) { note(c.host, "history.state-of-blobs", no_node()) }
+            Js.drop_packet(p)
+            .Some(out)
+        }
+        .Err(e) => {
+            rethrow(move e)
+            .None
+        }
+    }
+}
+
+priv fn ret_state(c: Call, bytes: [u8]) needs { Js } {
+    if bytes.is_empty() { return Js.ret_undefined() }
+    match try Js.unpack(c.world, Js.packet_of(bytes), []) {
+        .Ok(made) => ret_own(made)
+        .Err(e) => {
+            Js.drop_value(e.value)
+            Js.ret_undefined()
+        }
+    }
+}
+
+priv fn navigation_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+    let h = c.host
+    match c.op {
+        NAV_HOOK => {
+            let out: Vec<Value> = []
+            let came = h.with_web({ mut w => if w.history.nav.came is .Some(x) { Option.Some((x.kind, x.from.clone())) } else { Option.None } }) ?? .None
+            if came is .Some((kind, from)) {
+                out.push(Js.text(kind_name(kind)))
+                // One to which the way back leads only through other origins stays unknown.
+                let is_near = from is .Some(e) && (kind != .Traverse || listed(h) is .Some(l) && l.entries.any({ x => x.id == e.id }))
+                if from is .Some(e) { if is_near && kept_origin_is(e, own_origin(h)) { for word in [e.id, e.key, e.url] { out.push(Js.text(word)) } } }
+            } else { out.push(Js.null()) }
+            // Other worlds only look.
+            if c.world == main_world(h) && nav_hook(h).is_none() {
+                let made = NavHook { world: c.world, begin: Js.keep(Value { raw: arg(args, 0).handle }), advance: Js.keep(Value { raw: arg(args, 1).handle }) }
+                let _ = h.with_web({ mut w => w.history.nav.hook = .Some(made) })
+            }
+            ret_values(c, out)
+        }
+        NAV_LIST => {
+            let out: Vec<Value> = []
+            if listed(h) is .Some(l) {
+                out.push(Js.number(l.at.to_f64()))
+                for i in 0..l.entries.len() {
+                    let e = l.entries[i]
+                    out.push(Js.text(e.id))
+                    out.push(Js.text(e.key))
+                    out.push(if e.hides && !l.same[i] { Js.null() } else { Js.text(e.url) })
+                    out.push(Js.boolean(l.same[i]))
+                }
+            } else { out.push(Js.number(-1.0)) }
+            ret_values(c, out)
+        }
+        NAV_STATE => {
+            let id = arg_text(args, 0, text)
+            let state: Vec<u8> = []
+            if listed(h) is .Some(l) { for e in l.entries { if e.id == id { state = e.nav.clone() } } }
+            ret_state(c, state)
+        }
+        NAV_KEEP => {
+            let .Some(state) = pack_state(c, arg(args, 0), text) else { return }
+            let _ = own_entries(h)
+            let _ = h.with_web({ mut w => w.history.entries[w.history.at].nav = std.mem.take(mut state) })
+            Js.ret_undefined()
+        }
+        NAV_CLONE => {
+            let .Some(state) = pack_state(c, arg(args, 0), text) else { return }
+            ret_state(c, state)
+        }
+        NAV_GO => {
+            let .Some(to) = nt.net.Url.parse(arg_text(args, 0, text), .None) else { return Js.ret_undefined() }
+            let .Some(state) = pack_state(c, arg(args, 2), text) else { return }
+            let _ = h.with_web({ mut w => w.history.nav.next = std.mem.take(mut state) })
+            let how = arg(args, 1).number
+            // Going to the address that is there replaces its entry, unless told otherwise.
+            let replaces = if how == 0.0 { to == page_url(h) || is_early(h) } else { how == 2.0 }
+            let _ = h.with_web({ mut w => w.history.nav.by_method = true })
+            follow_by(h, to, replaces, .None, how != 0.0)
+            let _ = h.with_web() { mut w =>
+                w.history.nav.next = []
+                w.history.nav.by_method = false
+            }
+            Js.ret_undefined()
+        }
+        NAV_RELOAD => {
+            let .Some(state) = pack_state(c, arg(args, 1), text) else { return }
+            if arg_bool(args, 0) {
+                let _ = own_entries(h)
+                let _ = h.with_web({ mut w => w.history.nav.next = state.clone() })
+            }
+            want(h, Navigation { replaces: true, reloads: true, gives: arg_bool(args, 0), ..navigation(h, page_url(h).href()) })
+            let _ = h.with_web({ mut w => w.history.nav.next = [] })
+            Js.ret_undefined()
+        }
+        NAV_TRAVERSE => {
+            let id = arg_text(args, 0, text)
+            let delta: i32 = 0
+            if listed(h) is .Some(l) { if l.entries.find_index({ e => e.id == id }) is .Some(i) { delta = delta_to(h, l, i) } }
+            if delta != 0 && !may_traverse(h, delta) { return Js.ret_number(2.0) }
+            if delta != 0 {
+                let to = (topmost(h).with_web({ mut w => w.history.step.to_i64() }) ?? 0) + delta.to_i64()
+                queue(h, .Web { job: .Traverse { to } })
+            }
+            Js.ret_number(if delta != 0 { 1.0 } else { 0.0 })
+        }
+        NAV_COMMIT => {
+            let waiting = h.with_web({ mut w => std.mem.replace(mut w.history.nav.deferred, .None) })
+            if waiting is .Some(.Some(d)) { if d.delta != 0 { traverse_as(h, d.delta, true) } else if nt.net.Url.parse(arg_text(args, 0, text), .None) is .Some(to) { change_address(h, to, d.parcel, match arg_text(args, 1, text) { "replace" => Kind.Replace, "reload" => .Reload, _ => .Push }) } }
+            Js.ret_undefined()
+        }
+        NAV_FACTS => {
+            let word = arg_text(args, 0, text)
+            let facts: u32 = if is_detached(h) || is_gone(h) { 0 } else { 1 }
+            if is_leaving(h) { facts |= 2 }
+            if !has_entries(h) { facts |= 4 }
+            if !word.is_empty() && nt.net.Url.parse(word, .None) is .Some(to) && may_show(page_url(h), to) { facts |= 8 }
+            if is_first_document(h) { facts |= 16 }
+            Js.ret_number(facts.to_f64())
+        }
+        // Always in UTF-8, unlike other addresses.
+        NAV_RESOLVE => { if nt.net.Url.parse(arg_text(args, 0, text), .Some(base_in(h))) is .Some(u) { Js.ret_text(u.href()) } else { Js.ret_null() } }
+        NAV_PLACE => {
+            let (target, id) = (arg(args, 0).target(), arg(args, 1).at)
+            let _ = h.with_web({ mut w => w.history.nav.firing = .Some((id, target)) })
+            Js.ret_undefined()
+        }
+        NAV_FIRE => {
+            let id = arg(args, 1).at
+            let _ = h.realm({ mut r => r.events.set_trusted(id, true) })
+            Js.ret_bool(dispatch(h, id, arg(args, 0).target()))
+        }
+        NAV_FOCUS => {
+            let to = h.page.with() { mut p =>
+                p.bring_to(.Paint)
+                let n = p.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+                while !n.is_none() {
+                    if p.doc.attr(n, nt.base.names.AUTOFOCUS).is_some() && p.is_focusable(n) { return p.doc.handle(n) }
+                    n = p.doc.next_in(n, nt.dom.ROOT)
+                }
+                no_node()
+            } ?? no_node()
+            move_focus(h, to, .Script)
+            Js.ret_undefined()
+        }
+        NAV_SCROLL => {
+            if arg_bool(args, 0) {
+                let place = h.with_web({ mut w => if w.history.at < w.history.entries.len() { (w.history.entries[w.history.at].x, w.history.entries[w.history.at].y) } else { (0.0f64, 0.0f64) } }) ?? (0.0f64, 0.0f64)
+                let _ = h.page.with({ mut p => p.restore_window(place.0, place.1) })
+            } else if !go_to_fragment(h, true) { let _ = h.page.with({ mut p => p.restore_window(0.0, 0.0) }) }
+            Js.ret_undefined()
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+/// Gives the document another address, as [[Say]] `Own` wants it, and tells the page.
+fn change_address(h: Host, to: nt.net.Url, parcel: [u8], kind: Kind) needs { Js, nt.text.Shaper } {
+    if kind == .Push || kind == .Replace { drop_states(record(h, to.clone(), Value { raw: 0 }, parcel.to_vec(), kind == .Replace || is_first_document(h))) }
+    tell_changed(h, kind)
+}
+
+/// A function that gives another `navigation` the handlers that scripts have set on this one.
+fn navigation_handlers(h: Host) -> Option<Value> needs { Js } {
+    let hook = nav_hook(h)?
+    let word = Js.text("give")
+    let giver = call_own(h, hook.world, hook.begin, [word])
+    Js.drop_value(word)
+    giver
+}
+
+/// Calls that function for the window's next document. Takes `give`.
+fn hand_down(to: Host, give: Value) needs { Js } {
+    if run_own(to, main_world(to), "navigation") is .Some(own) {
+        if call_own(to, main_world(to), give, [own]) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(own)
+    }
+    Js.drop_value(give)
+}
+
+/// Whether a sandboxed window may go so far in the history, which can take others along.
+priv fn may_traverse(h: Host, delta: i32) -> bool {
+    if h.page.with({ mut p => p.sandbox }) == .Some(0) { return true }
+    let top = topmost(h)
+    let far = crossed_by(top, delta)
+    if far.is_empty() { return h.group == top.group }
+    let own = tree_of(h)
+    for (key, _) in far {
+        let x = if key == OWN_STEP { Option.Some(top) } else if frame_of_key(top, key) is .Some(f) { host_in(f.0, f.1) } else { Option.None<Host> }
+        if x is .Some(there) { if own.find({ y => y.group == there.group }).is_none() { return false } }
+    }
+    true
+}
