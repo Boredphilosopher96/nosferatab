@@ -183,6 +183,10 @@ NT_API void nt_v8_cloner(nt_v8_rt *, uint32_t world, nt_v8_val cloner);
 NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
 /* Lets global names, one in each line, ask `make(name)` for their value when they are first read. */
 NT_API void nt_v8_announce(nt_v8_rt *, uint32_t world, const char *names, size_t len, nt_v8_val make, int32_t enumerable);
+/* What a packet without moved buffers holds, lent as long as it lives, and a new one that holds the same.
+ * The first returns whether there are errors in it, which the second wants to know again. */
+NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *out);
+NT_API nt_v8_packet *nt_v8_packet_from(const uint8_t *bytes, size_t len, int32_t has_errors);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

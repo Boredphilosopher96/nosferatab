@@ -2203,6 +2203,18 @@ void nt_v8_announce(nt_v8_rt *rt, uint32_t world, const char *names, size_t len,
     all.remove_prefix(std::min(end + 1, all.size()));
   }
 }
+int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
+  *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  return p->has_errors;
+}
+nt_v8_packet *nt_v8_packet_from(const uint8_t *bytes, size_t len, int32_t has_errors) {
+  auto p = std::make_unique<nt_v8_packet>();
+  p->bytes = static_cast<uint8_t *>(malloc(len + 1));
+  memcpy(p->bytes, bytes, len);
+  p->len = len;
+  p->has_errors = has_errors != 0;
+  return p.release();
+}
 int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   Enter e(rt);
   uint8_t *at = nullptr;
