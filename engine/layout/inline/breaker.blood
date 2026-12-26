@@ -72,6 +72,7 @@ pub struct LinePiece {
 @inline pub fn LinePiece.len(p: LinePiece) -> u32 { p.end - p.start }
 
 priv const ZERO_SIDES: nt.style.Sides<nt.base.Lu> = nt.style.Sides { top: nt.base.Lu { raw: 0 }, right: nt.base.Lu { raw: 0 }, bottom: nt.base.Lu { raw: 0 }, left: nt.base.Lu { raw: 0 } }
+priv const NO_LOOK: u32 = std.u32.MAX
 priv const NO_ITEM: u32 = 0xffff_ffff
 priv const NO_PIECE: u64 = 0xffff_ffff_ffff
 
@@ -118,6 +119,10 @@ pub struct LineBreaker {
     priv rtl: bool
     /// Old documents, where an inline box without content adds no height and margins alone make no line.
     priv quirks: bool
+    /// Breaks the first line, in its own styles.
+    priv is_first: bool
+    /// Row of the look that the first line ended with, if that line has styles of its own. See [[LineBreaker.carry]].
+    priv carried: u32
     /// Text of this line that was shaped again.
     pub again: Vec<Again>
     pub runs: Vec<ShapedRun>
@@ -149,14 +154,16 @@ pub fn LineBreaker.new() -> LineBreaker {
         space: LineSpace { width: zero, flow: nowhere, inside: nowhere, least_ascent: zero, needs_line: false, percent_block: .None }
         state: .Continue, available: zero, root: 0, current: 0, wraps: false
         rule: nt.text.BreakStyle {}, breaks: nt.text.LineBreaks.new(""), anywhere: false, override_anywhere: false
-        start_item: NO_ITEM, start_byte: 0, start_look: 0, rtl: false, quirks: false
+        start_item: NO_ITEM, start_byte: 0, start_look: 0, rtl: false, quirks: false, is_first: false, carried: NO_LOOK
         again: [], runs: [], glyphs: [], shaped: nt.text.Shaped.new(), exact_end: false, justified: false, multi_pass: false, planned: .None, has_clones: false, clone_end: zero, by_height: false
     }
 }
 
 /// Makes one ready for a paragraph. Its lists keep the memory from the last one.
 /// [[LineBreaker.begin]] sets everything that belongs to one line.
-pub fn LineBreaker.reset(mut b: LineBreaker, mode: BreakMode, container: BoxId, space: LineSpace, root: u32, rtl: bool, quirks: bool) {
+pub fn LineBreaker.reset(mut b: LineBreaker, mode: BreakMode, container: BoxId, space: LineSpace, root: u32, rtl: bool, quirks: bool, is_first: bool) {
+    b.is_first = is_first
+    b.carried = NO_LOOK
     b.mode = mode
     b.trail = .Leading
     b.placed_floats = 0
@@ -424,6 +431,14 @@ pub fn LineBreaker.can_break_inside(mut b: LineBreaker, s: Prepared, looks: Look
 
 /// Continues behind a block inside an inline element.
 pub fn LineBreaker.resume(mut b: LineBreaker, look: u32) { b.current = look }
+
+/// Continues after a first line with styles of its own, which ended with this look. Until another element
+/// starts or ends, Blink still spaces the letters that it shapes again as on that line: `spacing_` in
+/// LineBreaker comes from the break token's style.
+pub fn LineBreaker.carry(mut b: LineBreaker, look: u32) {
+    b.current = look
+    b.carried = look
+}
 
 /// Undoes the floats placed on this line, but not those at its very start.
 pub fn LineBreaker.undo_floats(b: LineBreaker, mut w: Work) {
@@ -784,7 +799,13 @@ pub fn LineBreaker.set_align(mut b: LineBreaker, text: nt.style.TextGroup) {
 /// Shapes `start..end` apart from the text around it.
 priv fn LineBreaker.reshape(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem, start: u32, end: u32) -> u32 needs { nt.text.Shaper } {
     let look = w.inlines.looks.at(item.look)
-    w.text.shape(look.set, s.p.text, s.segments, start.to_u64(), end.to_u64(), options_of(look, item), mut b.shaped)
+    let options = options_of(look, item)
+    if b.current == b.carried {
+        let last = w.inlines.looks.at(b.carried)
+        options.letter_spacing = last.letter_spacing
+        options.word_spacing = last.word_spacing
+    }
+    w.text.shape(look.set, s.p.text, s.segments, start.to_u64(), end.to_u64(), options, mut b.shaped)
     let first = b.runs.len().to_u32()
     let glyph = b.glyphs.len()
     take_shaped(b.shaped, mut w.text, mut b.runs, mut b.glyphs)
@@ -803,21 +824,59 @@ priv fn LineBreaker.width_of(b: LineBreaker, s: Prepared, start: u32, end: u32, 
     nt.base.Lu.zero().max(ceil_lu(b.again_width(ends.head) + middle + b.again_width(ends.tail)))
 }
 
+/// What was shaped again as row `row`, up to `end`.
+priv fn LineBreaker.cut_again(mut b: LineBreaker, row: u32, end: u32) -> u32 {
+    let old = b.again[(row - 1).to_u64()]
+    let first = b.runs.len().to_u32()
+    let width: i64 = 0
+    for i in old.first.to_u64()..old.end.to_u64() {
+        let run = b.runs[i]
+        if run.start >= end { continue }
+        let from = run.first_glyph
+        let to = from + run.glyph_count
+        while from < to && b.glyphs[from.to_u64()].cluster >= end { from += 1 }
+        while to > from && b.glyphs[(to - 1).to_u64()].cluster >= end { to -= 1 }
+        for g in from.to_u64()..to.to_u64() { width += to_fixed(b.glyphs[g].advance) }
+        b.runs.push(ShapedRun { end: std.num.min(run.end, end), first_glyph: from, glyph_count: to - from, ..run })
+    }
+    b.again.push(Again { first, end: b.runs.len().to_u32(), width })
+    b.again.len().to_u32()
+}
+
+/// The last place up to `at` where what was shaped again as row `row` can be cut, or 0.
+priv fn LineBreaker.previous_safe_again(b: LineBreaker, row: u32, at: u32) -> u32 {
+    let old = b.again[(row - 1).to_u64()]
+    let best: u32 = 0
+    for i in old.first.to_u64()..old.end.to_u64() {
+        let run = b.runs[i]
+        for g in run.first_glyph..run.first_glyph + run.glyph_count {
+            let glyph = b.glyphs[g.to_u64()]
+            if glyph.cluster <= at && glyph.cluster > best && glyph.flags & nt.text.UNSAFE_TO_BREAK == 0 { best = glyph.cluster }
+        }
+    }
+    best
+}
+
 /// The ends of a piece that is cut shorter, to `end`. Ports TruncateLineEndResult.
 priv fn LineBreaker.shorter_ends(mut b: LineBreaker, s: Prepared, mut w: Work, piece: LinePiece, end: u32) -> Ends needs { nt.text.Shaper } {
     let item = s.p.items[piece.item.to_u64()]
     let ends = piece.ends
+    let is_exact = b.exact_end || item.decorated || w.inlines.looks.at(item.look).shows_end
     if ends.head != 0 && end < ends.head_end {
-        return if end > piece.start { Ends { head: b.reshape(s, mut w, item, piece.start, end), head_end: end, tail: 0, tail_start: 0 } } else { NO_ENDS }
+        if end <= piece.start { return NO_ENDS }
+        // What was shaped again is cut as it is, or shaped once more from where that is safe.
+        let safe = if is_exact { b.previous_safe_again(ends.head, end) } else { end }
+        if safe >= end || safe <= piece.start { return Ends { head: b.cut_again(ends.head, end), head_end: end, tail: 0, tail_start: 0 } }
+        return Ends { head: b.cut_again(ends.head, safe), head_end: safe, tail: b.reshape(s, mut w, item, safe, end), tail_start: safe }
     }
     if ends.tail != 0 {
         if end > ends.tail_start {
-            ends.tail = b.reshape(s, mut w, item, ends.tail_start, end)
+            ends.tail = if is_exact { b.reshape(s, mut w, item, ends.tail_start, end) } else { b.cut_again(ends.tail, end) }
             return ends
         }
         ends.tail = 0
     }
-    if !b.exact_end && !item.decorated && !w.inlines.looks.at(item.look).shows_end { return ends }
+    if !is_exact { return ends }
     let least = if ends.head != 0 { ends.head_end } else { piece.start }
     let safe = s.previous_safe(end, least)
     if safe < end && safe > least {
@@ -1137,7 +1196,7 @@ priv fn LineBreaker.has_end_edge(b: LineBreaker, input: Input, look: Look) -> bo
 priv fn LineBreaker.outer_look(b: LineBreaker, input: Input, looks: Looks, box: BoxId) -> u32 {
     let parent = input.boxes.get(box).parent
     if parent == b.container || parent.is_none() { return b.root }
-    looks.known(input.boxes.get(parent).style) ?? b.root
+    looks.known(if b.is_first { first_line_style(input, parent) } else { input.boxes.get(parent).style }) ?? b.root
 }
 
 /// Ports HandleCloseTag.
