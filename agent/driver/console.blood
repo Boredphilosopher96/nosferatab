@@ -8,7 +8,7 @@ priv const MAX_LOGS: u64 = 1000
 priv const MAX_LOG_TEXT: u64 = 4000
 
 /// The driver's sessions are numbered from here, by the page's group, and those of clients below it.
-pub const OWN_SESSIONS: u32 = 0x8000_0000
+pub const OWN_SESSIONS: u32 = nt.script.OWN_SESSIONS
 
 /// What the driver's own session of a page has heard.
 pub struct Console {
@@ -30,10 +30,10 @@ pub struct Said { id: u64, message: str }
 
 pub fn Console.new() -> Console { Console { open: false, entries: [], next: 0, problems: 0, errors: 0, asked: 0, answers: [] } }
 
-pub fn Console.add(mut c: Console, at: f64, level: view str, text: view str, url: view str, line: u32) {
+pub fn Console.add(mut c: Console, at: f64, level: view str, text: view str, url: view str, line: u32, worker: view str) {
     if level == "error" || level == "uncaught" { c.errors += 1 }
     if c.entries.len() == MAX_LOGS { let _ = try c.entries.remove(0) }
-    c.entries.push(nt.proto.LogEntry { number: c.next, at_ms: at, level: level.to_owned(), text: shorten(text, MAX_LOG_TEXT), url: url.to_owned(), line })
+    c.entries.push(nt.proto.LogEntry { number: c.next, at_ms: at, level: level.to_owned(), text: shorten(text, MAX_LOG_TEXT), url: url.to_owned(), line, worker: worker.to_owned() })
     c.next += 1
 }
 
@@ -55,13 +55,16 @@ pub fn Browser.ask_v8(mut b: Browser, i: u64, method: view str, params: view str
 }
 
 /// Has the page's logs kept from now on.
-pub fn Browser.listen(mut b: Browser, i: u64) needs { nt.script.Js } {
+pub fn Browser.listen(mut b: Browser, i: u64) needs { std.sys.Clock, nt.script.Js } {
     let _ = b.ask_v8(i, "Runtime.enable", "{}")
+    b.tabs[i].workers.listen = true
+    b.tune(i)
     b.hear(i)
 }
 
 /// Takes what the page logged and what V8 answered.
-pub fn Browser.hear(mut b: Browser, i: u64) needs { nt.script.Js } {
+pub fn Browser.hear(mut b: Browser, i: u64) needs { std.sys.Clock, nt.script.Js } {
+    let _ = b.hear_workers(i)
     let host = b.tabs[i].host
     let at = host.realm({ mut r => r.now_ms() }) ?? 0.0
     // Telling V8 to let go runs microtasks, which can log again. What is left waits for the next time.
@@ -78,11 +81,11 @@ pub fn Browser.hear(mut b: Browser, i: u64) needs { nt.script.Js } {
         if known is .Some(p) {
             // The stack repeats the message.
             let text = if p.stack.is_empty() { p.message } else { p.stack }
-            b.tabs[i].console.add(p.at, "uncaught", text, p.url, p.line)
+            b.tabs[i].console.add(p.at, "uncaught", text, p.url, p.line, shorten(p.worker, MAX_WORKER_URL))
         }
     }
     b.tabs[i].console.problems = std.num.max(from, count)
-    for n in host.realm({ mut r => std.mem.take(mut r.notes) }) ?? [] { b.tabs[i].console.add(n.0, "dialog", n.1, "", 0) }
+    for n in host.realm({ mut r => std.mem.take(mut r.notes) }) ?? [] { b.tabs[i].console.add(n.0, "dialog", n.1, "", 0, "") }
 }
 
 /// Whether the page logged something.
@@ -92,7 +95,7 @@ pub fn Browser.take_messages(mut b: Browser, i: u64, at: f64) -> bool needs { nt
     let logged = false
     for m in move messages {
         if m.starts_with("{\"method\":\"Runtime.consoleAPICalled\"") {
-            let read: Result<(), std.json.Bad> = try add_call(mut b.tabs[i].console, m, at)
+            let read: Result<(), std.json.Bad> = try add_call(mut b.tabs[i].console, m, at, "")
             logged = logged || read.is_ok()
         } else if !m.starts_with("{\"method\"") && !m.ends_with("\"result\":{}}") {
             let id: Result<u64, std.json.Bad> = try std.json.Cursor.new(std.bytes.of_str(m)).u64_or("id", 0)
@@ -102,7 +105,7 @@ pub fn Browser.take_messages(mut b: Browser, i: u64, at: f64) -> bool needs { nt
     logged
 }
 
-priv fn add_call(mut c: Console, message: view str, at: f64) fails { std.json.Bad } {
+priv fn add_call(mut c: Console, message: view str, at: f64, worker: view str) fails { std.json.Bad } {
     let p = std.json.Cursor.new(std.bytes.of_str(message)).field("params")?
     let text = ""
     let args = p.field("args")?
@@ -118,7 +121,7 @@ priv fn add_call(mut c: Console, message: view str, at: f64) fails { std.json.Ba
             line = f.u64_or("lineNumber", 0)?.to_u32() + 1
         }
     }
-    c.add(at, p.str_or("type", "log")?, text, url, line)
+    c.add(at, p.str_or("type", "log")?, text, url, line, worker)
 }
 
 /// One value as the console of a browser shows it: objects as far as V8's preview goes.
@@ -171,7 +174,7 @@ priv fn push_value(mut out: str, v: std.json.Cursor) fails { std.json.Bad } {
 priv fn push_raw(mut out: str, v: std.json.Cursor) fails { std.json.Bad } { out.push(std.text.from_utf8_slice(v.raw()?) ?? "") }
 
 /// The entries from number `since` on.
-pub fn Browser.logs(mut b: Browser, i: u64, since: u64) -> nt.proto.Answer needs { nt.script.Js } {
+pub fn Browser.logs(mut b: Browser, i: u64, since: u64) -> nt.proto.Answer needs { std.sys.Clock, nt.script.Js } {
     if b.tabs[i].console.open { b.hear(i) } else { b.listen(i) }
     let c = b.tabs[i].console
     let first = c.next - c.entries.len()
@@ -196,7 +199,7 @@ pub fn Browser.start_evaluate(mut b: Browser, i: u64, source: view str) -> u64 n
 }
 
 /// Runs `source`, and as the body of a function when it has a `return` outside of any.
-pub fn Browser.evaluate(mut b: Browser, i: u64, source: view str) -> Step needs { nt.script.Js } fails { nt.proto.Failure } {
+pub fn Browser.evaluate(mut b: Browser, i: u64, source: view str) -> Step needs { std.sys.Clock, nt.script.Js } fails { nt.proto.Failure } {
     let question = b.start_evaluate(i, source)
     // Most values are there at once.
     let first: Result<Step, nt.proto.Failure> = try b.evaluated(i, question)
@@ -214,14 +217,14 @@ priv const LOOSE_RETURN: str = "SyntaxError: Illegal return statement"
 
 /// Whether V8 can't read `source` because of a `return`, so that nothing of it has run. A script can also
 /// throw this error while it runs, with `eval`, and must not run twice. This runs nothing.
-priv fn Browser.has_loose_return(mut b: Browser, i: u64, source: view str) -> bool needs { nt.script.Js } {
+priv fn Browser.has_loose_return(mut b: Browser, i: u64, source: view str) -> bool needs { std.sys.Clock, nt.script.Js } {
     let question = b.start_evaluate(i, "throw 0;$source")
     b.hear(i)
     (b.said(i, question) ?? "").contains(LOOSE_RETURN)
 }
 
 /// The answer to an evaluation, or the question to wait for.
-pub fn Browser.evaluated(mut b: Browser, i: u64, id: u64) -> Step needs { nt.script.Js } fails { nt.proto.Failure } {
+pub fn Browser.evaluated(mut b: Browser, i: u64, id: u64) -> Step needs { std.sys.Clock, nt.script.Js } fails { nt.proto.Failure } {
     if b.tabs[i].host.realm({ mut r => std.mem.replace(mut r.stopped, .None) }) is .Some(.Some(why)) { fail failure("script_stopped", move why, "look for a loop that never ends there") }
     b.hear(i)
     let Option.Some(message) = b.said(i, id) else { return .Asked { question: id, within_ms: EVALUATE_MS } }
