@@ -20,7 +20,7 @@ pub const TOP_LEFT: StaticEdges = StaticEdges { x: .Start, y: .Start }
 @derive(Copy, Eq, Show)
 priv struct Positioned { owner: ResultId, placed: Placed }
 
-/// A placeholder that the walk has met. `at` is relative to the page.
+/// A placeholder that the walk has met. `at` is relative to the page, and `edges` are the page's too.
 @derive(Copy)
 priv struct Waiting {
     box: BoxId
@@ -35,7 +35,7 @@ priv struct Waiting {
 /// A box around the current place of the walk that can own out-of-flow boxes, with the list of those
 /// it will own. Row 0 of `Walk.waiting` ends a list.
 @derive(Copy)
-priv struct Owner { box: BoxId, result: ResultId, at: nt.base.Point, first: u32, last: u32 }
+priv struct Owner { box: BoxId, result: ResultId, at: nt.base.Point, size: nt.base.Size, first: u32, last: u32 }
 
 /// What an inline containing block covers on the first and the last of its lines.
 @derive(Copy)
@@ -48,7 +48,7 @@ priv fn place_positioned(mut w: Work, input: Input, root: ResultId) needs { nt.t
     if !input.boxes.get(VIEWPORT_BOX).has(POSITIONED_BELOW) { return }
     let nothing = Waiting { box: BoxId.none(), at: nt.base.Point { x: zero(), y: zero() }, edges: TOP_LEFT, inline: BoxId.none(), area: 0, next: 0 }
     let s = Walk { waiting: [nothing], owners: [], inlines: [] }
-    walk_results(mut w, input, mut s, root, nt.base.Point { x: zero(), y: zero() }, ResultId.none())
+    walk_results(mut w, input, mut s, root, nt.base.Point { x: zero(), y: zero() }, input.boxes.inside(VIEWPORT_BOX), ResultId.none())
     // Blocks finish from the inside out. Sorting is stable, so the boxes of one block keep their order.
     w.positioned.sort_by(|a, b| a.owner.raw.cmp(b.owner.raw))
 }
@@ -65,24 +65,30 @@ pub fn Work.positioned_in(w: Work, owner: ResultId) -> (u64, u64) {
     (low, high)
 }
 
-priv fn walk_results(mut w: Work, input: Input, mut s: Walk, result: ResultId, at: nt.base.Point, line: ResultId) needs { nt.text.Shaper } {
+/// `at` is relative to the page, and `outer` the frame of what is around it: see turned/frames.blood.
+priv fn walk_results(mut w: Work, input: Input, mut s: Walk, result: ResultId, at: nt.base.Point, outer: nt.css.WritingMode, line: ResultId) needs { nt.text.Shaper } {
     let item = w.item(result)
+    let size = turned_size(outer, item.size)
     let owns = false
     if !item.box.is_none() {
         let row = input.boxes.get(item.box)
         if !row.has(POSITIONED_BELOW) { return }
         if row.kind == .Inline {
-            if row.has(HOLDS_ABSOLUTE) { s.cover(item.box, line, nt.base.Rect { x: at.x, y: at.y, w: item.size.w, h: item.size.h }) }
+            if row.has(HOLDS_ABSOLUTE) { s.cover(item.box, line, nt.base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }) }
         } else { owns = !row.has(ANONYMOUS) }
     }
-    if owns { s.owners.push(Owner { box: item.box, result, at, first: 0, last: 0 }) }
+    if owns { s.owners.push(Owner { box: item.box, result, at, size, first: 0, last: 0 }) }
     let inlines = s.inlines.len()
     let inner_line = if item.kind == .Line { result } else { line }
-    for k in item.first_child..item.first_child + item.child_count {
+    let c = w.content_of(input, result, outer, size)
+    let inner = w.item(c.result)
+    for k in inner.first_child..inner.first_child + inner.child_count {
         let p = w.placed[k.to_u64()]
-        let there = nt.base.Point { x: at.x.add(p.at.x), y: at.y.add(p.at.y) }
         let child = w.item(p.result)
-        if child.waiting is .Some(edges) { s.wait(input, child.box, there, edges, if owns { child.text } else { 0 }) } else { walk_results(mut w, input, mut s, p.result, there, inner_line) }
+        let place = to_page(c.frame, nt.base.Rect { x: p.at.x, y: p.at.y, w: child.size.w, h: child.size.h }, c.size)
+        let there = nt.base.Point { x: at.x.add(c.at.x).add(place.x), y: at.y.add(c.at.y).add(place.y) }
+        if child.waiting is .Some(edges) { s.wait(input, child.box, there, edges_to_page(c.frame, edges), if owns { child.text } else { 0 }) }
+        else { walk_results(mut w, input, mut s, p.result, there, c.frame, inner_line) }
     }
     if !owns { return }
     let me = s.owners.len() - 1
@@ -144,69 +150,85 @@ priv fn around(a: nt.base.Rect, b: nt.base.Rect) -> nt.base.Rect {
     nt.base.Rect { x, y, w: a.x.add(a.w).max(b.x.add(b.w)).sub(x), h: a.y.add(a.h).max(b.y.add(b.h)).sub(y) }
 }
 
-/// The rectangle that insets and percentages refer to, and how it is written and scrolled.
+/// The rectangle that insets and percentages refer to, and how it is written and scrolled. It is in the
+/// owner's border box, along the owner's text.
 @derive(Copy)
 priv struct Containing {
     rect: nt.base.Rect
     rtl: bool
+    /// That of the box, or of the inline element.
+    style: nt.base.StyleId
     /// The edges that can be scrolled past.
     past: nt.style.Sides<bool>
 }
 
 priv const NO_EDGE: nt.style.Sides<bool> = nt.style.Sides { top: false, right: false, bottom: false, left: false }
 
-priv fn Walk.containing(s: Walk, input: Input, owner: Owner, size: nt.base.Size, inline: BoxId, is_fixed: bool) -> Containing {
+priv fn Walk.containing(s: Walk, input: Input, owner: Owner, inline: BoxId, is_fixed: bool) -> Containing {
     let row = input.boxes.get(owner.box)
+    let frame = input.boxes.inside(owner.box)
+    let style = input.boxes.get(input.boxes.core(owner.box)).style
     let rtl = input.styles.text_of(row.style).rtl
     for c in s.inlines {
         if inline.is_none() || c.box != inline { continue }
         // AddInlineContainingBlockInfo in Blink: from the start of the first line to the end of the
         // last one, inside the borders.
-        let style = input.boxes.get(inline).style
-        let own_rtl = input.styles.text_of(style).rtl
-        let b = borders_of(input, style)
+        let own_rtl = input.styles.text_of(input.boxes.get(inline).style).rtl
+        let b = borders_of(input, input.boxes.get(inline).style)
+        // A line of `vertical-lr` has its upper side where the block has its end.
+        if frame == .VerticalLr { std.mem.swap(mut b.top, mut b.bottom) }
+        let first = owner.see(frame, c.first)
+        let last = owner.see(frame, c.last)
         if own_rtl != rtl {
             b.left = zero()
             b.right = zero()
         }
-        let left = if rtl { c.last.x } else { c.first.x }.add(b.left)
-        let right = if rtl { c.first.x.add(c.first.w) } else { c.last.x.add(c.last.w) }.sub(b.right)
-        let top = c.first.y.add(b.top)
+        let left = if rtl { last.x } else { first.x }.add(b.left)
+        let right = if rtl { first.x.add(first.w) } else { last.x.add(last.w) }.sub(b.right)
+        let top = first.y.add(b.top)
         let w = at_least_zero(right.sub(left))
-        let h = at_least_zero(c.last.y.add(c.last.h).sub(b.bottom).sub(top))
-        return Containing { rect: nt.base.Rect { x: if rtl { right.sub(w) } else { left }, y: top, w, h }, rtl: own_rtl, past: NO_EDGE }
+        let h = at_least_zero(last.y.add(last.h).sub(b.bottom).sub(top))
+        return Containing { rect: nt.base.Rect { x: if rtl { right.sub(w) } else { left }, y: top, w, h }, rtl: own_rtl, style: input.boxes.get(inline).style, past: NO_EDGE }
     }
-    let b = borders_of(input, row.style)
+    let b = borders_of(input, style)
     let past = NO_EDGE
     let is_page = owner.box == VIEWPORT_BOX
-    if is_page && !is_fixed || !is_page && row.has(NEW_CONTEXT) && clips(input.styles.box_of(row.style)) {
-        let (from_right, from_bottom) = if is_page { (rtl, false) } else { starts_far(input, row.style) }
+    if is_page && !is_fixed || !is_page && row.has(NEW_CONTEXT) && clips(input.styles.box_of(style)) {
+        let (from_right, from_bottom) = if is_page { (rtl, false) } else { starts_far(input, style) }
         past = nt.style.Sides { top: from_bottom, right: !from_right, bottom: !from_bottom, left: from_right }
     }
+    let size = turned_size(frame, owner.size)
     Containing {
         rect: nt.base.Rect {
-            x: owner.at.x.add(b.left), y: owner.at.y.add(b.top)
+            x: b.left, y: b.top
             w: at_least_zero(size.w.sub(across(b))), h: at_least_zero(size.h.sub(down(b)))
         }
-        rtl, past
+        rtl, style, past
     }
+}
+
+/// A rectangle of the page in the owner's border box, along the owner's text.
+@inline fn Owner.see(o: Owner, frame: nt.css.WritingMode, r: nt.base.Rect) -> nt.base.Rect {
+    from_page(frame, nt.base.Rect { x: r.x.sub(o.at.x), y: r.y.sub(o.at.y), ..r }, o.size)
 }
 
 /// Sizes, lays out and places one box, then walks through it for more.
 priv fn place_one(mut w: Work, input: Input, mut s: Walk, owner: u64, it: Waiting) needs { nt.text.Shaper } {
     let o = s.owners[owner]
-    let c = s.containing(input, o, w.item(o.result).size, it.inline, input.styles.box_of(input.boxes.get(it.box).style).position == .Fixed)
+    let c = s.containing(input, o, it.inline, input.styles.box_of(input.boxes.get(it.box).style).position == .Fixed)
     // Blink measures in the box as if it weren't cut. Here only its first piece counts.
     if w.item(o.result).kind == .Box && w.item(o.result).edges & CONTINUES != 0 { w.ledger.note(.Layout, .Visual, "layout.columns.positioned", input.boxes.get(it.box).node) }
-    let area: Option<nt.base.Rect> = if it.area != 0 { .Some(w.areas[(it.area - 1).to_u64()]) } else if it.inline.is_none() { w.area_named(o.result, it.box) } else { .None }
-    if area is .Some(a) {
-        c.rect = nt.base.Rect { x: o.at.x.add(a.x), y: o.at.y.add(a.y), w: a.w, h: a.h }
-    }
-    let from = nt.base.Point { x: it.at.x.sub(c.rect.x), y: it.at.y.sub(c.rect.y) }
-    let (result, inset) = layout_positioned(mut w, input, it.box, c, from, it.edges)
+    let area: Option<nt.base.Rect> = if it.area != 0 { .Some(w.areas[(it.area - 1).to_u64()]) } else if it.inline.is_none() { w.area_named(w.content_of(input, o.result, .HorizontalTb, o.size).result, it.box) } else { .None }
+    if area is .Some(a) { c.rect = a }
+    let frame = input.boxes.inside(o.box)
+    let was = o.see(frame, nt.base.Rect { x: it.at.x, y: it.at.y, w: zero(), h: zero() })
+    let from = nt.base.Point { x: was.x.sub(c.rect.x), y: was.y.sub(c.rect.y) }
+    let (result, inset) = layout_positioned(mut w, input, it.box, c, from, edges_from_page(frame, it.edges))
     let at = nt.base.Point { x: c.rect.x.add(inset.x), y: c.rect.y.add(inset.y) }
-    w.positioned.push(Positioned { owner: o.result, placed: Placed { result, at: nt.base.Point { x: at.x.sub(o.at.x), y: at.y.sub(o.at.y) } } })
-    walk_results(mut w, input, mut s, result, at, ResultId.none())
+    w.positioned.push(Positioned { owner: o.result, placed: Placed { result, at } })
+    let size = w.item(result).size
+    let there = to_page(frame, nt.base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }, o.size)
+    walk_results(mut w, input, mut s, result, nt.base.Point { x: o.at.x.add(there.x), y: o.at.y.add(there.y) }, frame, ResultId.none())
 }
 
 /// One axis of the containing block as the box sees it: `start` and `end` are what the insets leave
@@ -268,12 +290,16 @@ priv fn edge_for(a: nt.style.Align, flips: bool, container_rtl: bool) -> Edge {
     match a {
         .Center => .Middle
         .End | .FlexEnd | .LastBaseline => end
-        .SelfStart => .Start
-        .SelfEnd => .End
         .Left => if container_rtl { end } else { start }
         .Right => if container_rtl { start } else { end }
         _ => start
     }
+}
+
+/// `self-start` and `self-end` in the direction of the container.
+priv fn resolve_self(styles: nt.style.Styles, a: nt.style.Align, item: nt.base.StyleId, container: nt.base.StyleId, is_block_axis: bool) -> nt.style.Align {
+    if !(a is .SelfStart | .SelfEnd) { return a }
+    if (a == .SelfStart) != is_opposed(styles, item, container, !is_block_axis) { .Start } else { .End }
 }
 
 @inline priv fn is_normal(a: nt.style.Align) -> bool { a == .Normal || a == .Auto }
@@ -339,11 +365,11 @@ priv fn layout_positioned(
     let x = room_of(
         c.rect.w, if rtl { right } else { left }, if rtl { left } else { right }
         if rtl { c.rect.w.sub(at.x) } else { at.x }, if rtl { mirrored } else { edges.x }
-        edge_for(flex.justify_self, flips, c.rtl), if flips { .End } else { .Start }
+        edge_for(resolve_self(input.styles, flex.justify_self, row.style, c.style, false), flips, c.rtl), if flips { .End } else { .Start }
     )
     let y = room_of(
         c.rect.h, unless_auto(input.styles, around_.inset.top, c.rect.h), unless_auto(input.styles, around_.inset.bottom, c.rect.h)
-        at.y, edges.y, edge_for(flex.align_self, false, false), .Start
+        at.y, edges.y, edge_for(resolve_self(input.styles, flex.align_self, row.style, c.style, true), false, false), .Start
     )
     let never_stretches = row.kind == .Replaced || s.display == .Table
     let space = Space {
@@ -351,16 +377,25 @@ priv fn layout_positioned(
         auto_inline: auto_size(flex.justify_self, x.has_auto_inset, never_stretches)
         auto_block: auto_size(flex.align_self, y.has_auto_inset, never_stretches), ..Space.new()
     }
-    if s.aspect_ratio > 0.0 && row.kind != .Replaced && is_auto(s.min_width) && s.overflow_x == .Visible {
+    let own = own_of(input, box, space)
+    let core = input.boxes.get(own.box)
+    let t = input.styles.box_of(core.style)
+    if t.aspect_ratio > 0.0 && core.kind != .Replaced && is_auto(t.min_width) && t.overflow_x == .Visible {
         // Unlike in flow, a ratio never makes the box narrower than its content, even with a `width`.
-        let counts = space.auto_inline == .Fit || space.auto_inline == .Fill && (!is_auto(s.height) || space.auto_block == .Stretch)
-        let pads = edges_of(input, row.style, c.rect.w)
-        if counts && height_of(input, row.style, space, pads, .None, .None).is_some() {
-            let least = plain_content_widths(mut w, input, box, space, pads).min
-            let room = x.size().sub(across(margins_of(input, row.style, c.rect.w)))
-            let (floor, most) = width_limits(mut w, input, box, space, pads, .Some(room), .Some(least))
-            space.available_inline = clamp_to(width_of(mut w, input, box, space, pads), floor, most)
-            space.fixed_inline = true
+        let counts = own.space.auto_inline == .Fit || own.space.auto_inline == .Fill && (!is_auto(t.height) || own.space.auto_block == .Stretch)
+        let pads = edges_of(input, core.style, c.rect.w)
+        if counts && height_of(input, core.style, own.space, pads, .None, .None).is_some() {
+            let least = plain_content_widths(mut w, input, own.box, own.space, pads).min
+            let room = own.space.available_inline.sub(across(margins_of(input, core.style, c.rect.w)))
+            let (floor, most) = width_limits(mut w, input, own.box, own.space, pads, .Some(room), .Some(least))
+            let length = clamp_to(width_of(mut w, input, own.box, own.space, pads), floor, most)
+            if row.has(ACROSS) {
+                space.available_block = .Some(length)
+                space.fixed_block = true
+            } else {
+                space.available_inline = length
+                space.fixed_inline = true
+            }
         }
     }
     let result = layout_box(mut w, input, box, space, Flow.fresh()).result
@@ -450,11 +485,7 @@ priv fn add_positioned(mut w: Work, input: Input, mut f: Block, id: BoxId) {
         return
     }
     let asked = if own == .Auto { input.styles.flex_of(f.style).justify_items } else { own }
-    let edge = edge_for(asked, text.rtl, text.rtl)
-    // SelfStart and SelfEnd follow the box's own direction.
-    let own_rtl = input.styles.text_of(c.style).rtl
-    if asked == .SelfStart { edge = if own_rtl { .End } else { .Start } }
-    if asked == .SelfEnd { edge = if own_rtl { .Start } else { .End } }
+    let edge = edge_for(resolve_self(input.styles, asked, c.style, f.style, false), text.rtl, text.rtl)
     // Padding can be wider than the whole box, and then counts from the side where text starts.
     let left = if text.rtl { f.width.sub(f.edges.right).sub(f.inner_width) } else { f.edges.left }
     let x = left.add(match edge {

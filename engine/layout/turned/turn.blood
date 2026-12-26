@@ -1,0 +1,242 @@
+/// Vertical text: finds out which way each box is written, before layout.
+///
+/// Layout algorithms know one direction of text, and use it for every mode: a box in vertical text gets
+/// a style whose sides have traded places (see engine/style/turn.blood), and its result is turned back
+/// when the fragments are written. Between a box and one inside that is written another way, someone has
+/// to translate. That is done by splitting the inner box into two rows: the outer one looks to its
+/// parent like any box, and all it does is lay out the inner one, which holds the content.
+namespace nt.layout
+
+/// Where a box stands: how the block around it is written, and the blocks that would contain it if it
+/// were absolute or fixed.
+@derive(Copy)
+priv struct Place { box: BoxId, around: nt.css.WritingMode, absolute: nt.css.WritingMode, fixed: nt.css.WritingMode }
+
+/// Turns the boxes of a page with vertical text, and leaves all others alone. `mode` is that of the page.
+priv fn turn_boxes(mut styles: nt.style.Styles, mut b: Boxes, mode: nt.css.WritingMode, mut ledger: nt.base.Ledger) {
+    if mode == .HorizontalTb && !has_vertical(styles, b) { return }
+    let count = b.rows.len()
+    b.frames = Vec.filled(count, .HorizontalTb)
+    b.faces = Vec.filled(count, .HorizontalTb)
+    b.upright = [row.style for row in b.rows]
+    for i in 1..count { b.rows[i].flags &= ~(PERCENT_HEIGHT | PERCENT_INSIDE) }
+    b.frames[VIEWPORT_BOX.at()] = frame_of(mode)
+    b.faces[VIEWPORT_BOX.at()] = frame_of(mode)
+    let open: Vec<Place> = [Place { box: VIEWPORT_BOX, around: mode, absolute: mode, fixed: mode }]
+    while open.len() != 0 {
+        let up = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let at = b.get(up.box).first
+        while !at.is_none() {
+            open.push(turn_box(mut styles, mut b, mut ledger, at, up, mode))
+            at = b.get(at).next
+        }
+    }
+    if styles.has_first_lines() {
+        for i in 0..b.rows.len() {
+            let style = b.rows[i].style
+            if styled_on_first_line(styles, b, BoxId { raw: i.to_u32() }) is .Some(found) { style = styles.turned(found, b.faces[i]) }
+            b.on_first.push(style)
+        }
+    }
+    for i in 1..b.rows.len() {
+        let row = b.rows[i]
+        if !row.has(TURNED) && b.get(row.parent).has(TURNED) { continue }
+        if row.has(ANONYMOUS) || !(row.kind is .Block | .Inline | .Replaced) { continue }
+        if row.has(ACROSS) {
+            // The height of the block around it is the length of its lines, but Blink doesn't look at that
+            // when it takes an old layout.
+            if !asks_height(styles, b.get(row.first).style, row.flags) { continue }
+            b.rows[row.first.at()].flags |= PERCENT_HEIGHT
+            b.note_percent(BoxId { raw: i.to_u32() })
+        } else if asks_height(styles, row.style, row.flags) { b.note_percent(BoxId { raw: i.to_u32() }) }
+    }
+}
+
+priv fn has_vertical(styles: nt.style.Styles, b: Boxes) -> bool {
+    // Neighbors mostly share their inherited values.
+    let last: u32 = 0
+    for row in b.rows {
+        let g = styles.style(row.style).rare_inherited
+        if g == last { continue }
+        last = g
+        if styles.writing_mode(row.style) != .HorizontalTb { return true }
+    }
+    false
+}
+
+/// Rows and columns are written like their table, even if a pseudo-element says otherwise.
+priv fn follows_table(styles: nt.style.Styles, row: BoxNode) -> bool {
+    row.kind == .Block && styles.box_of(row.style).display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup
+}
+
+/// Turns one box and answers where the boxes in it stand.
+priv fn turn_box(mut styles: nt.style.Styles, mut b: Boxes, mut ledger: nt.base.Ledger, id: BoxId, up: Place, page: nt.css.WritingMode) -> Place {
+    let row = b.get(id)
+    let i = id.at()
+    if !(row.kind is .Block | .Replaced) {
+        let frame = lined(frame_of(up.around))
+        b.frames[i] = frame
+        b.faces[i] = frame
+        b.rows[i].style = styles.turned(row.style, frame)
+        return Place {
+            box: id, around: up.around
+            absolute: if row.has(HOLDS_ABSOLUTE) { up.around } else { up.absolute }, fixed: if row.has(HOLDS_FIXED) { up.around } else { up.fixed }
+        }
+    }
+    let own = if row.has(ANONYMOUS) || follows_table(styles, row) { up.around } else if up.box == VIEWPORT_BOX { page } else { styles.writing_mode(row.style) }
+    let holder = if row.has(OUT_OF_FLOW) { if styles.box_of(row.style).position == .Fixed { up.fixed } else { up.absolute } } else { up.around }
+    let face = frame_of(holder)
+    if row.has(INLINE_LEVEL) { face = lined(face) }
+    b.faces[i] = face
+    let next = Place { box: id, around: own, absolute: if row.has(HOLDS_ABSOLUTE) { own } else { up.absolute }, fixed: if row.has(HOLDS_FIXED) { own } else { up.fixed } }
+    if row.kind == .Replaced && !is_across(frame_of(own), face) {
+        // Nothing in it is laid out here, so it can as well be written like the text around it.
+        b.frames[i] = face
+        b.rows[i].style = styles.turned(row.style, face)
+        return next
+    }
+    let frame = frame_of(own)
+    b.frames[i] = frame
+    if own != up.around { b.rows[i].flags |= NEW_CONTEXT }
+    if frame != .HorizontalTb && styles.box_of(row.style).display is .Table | .InlineTable && has_keyword(styles.rare_inherited_of(row.style), nt.css.prop.BORDER_COLLAPSE, nt.css.kw.COLLAPSE) {
+        ledger.note(.Paint, .Visual, "paint.table.vertical-borders", row.node)
+    }
+    b.rows[i].style = styles.turned(row.style, face)
+    if frame == .HorizontalTb && face == .HorizontalTb || frame == face { return next }
+
+    let inner = BoxId { raw: b.rows.len().to_u32() }
+    let style = styles.turned(row.style, frame)
+    // To the content, a cell or a caption is a block like any other.
+    if styles.box_of(style).display is .TableCell | .TableCaption { style = styles.with_display(style, .Block) }
+    b.rows.push(BoxNode { style, parent: id, next: BoxId.none(), flags: row.flags & (INLINE_CHILDREN | POSITIONED_BELOW) | NEW_CONTEXT, ..row })
+    b.frames.push(frame)
+    b.faces.push(frame)
+    b.upright.push(row.style)
+    let at = row.first
+    while !at.is_none() {
+        b.rows[at.at()].parent = inner
+        at = b.get(at).next
+    }
+    b.rows[i].kind = .Block
+    b.rows[i].first = inner
+    b.rows[i].last = inner
+    b.rows[i].text = 0
+    b.rows[i].flags = b.rows[i].flags & ~INLINE_CHILDREN | TURNED | (if is_across(frame, face) { ACROSS } else { 0 })
+    Place { box: inner, ..next }
+}
+
+/// Once tables have changed the styles of their parts: what the page's own style for each part is now.
+priv fn settle_upright(mut styles: nt.style.Styles, mut b: Boxes) {
+    for i in 1..b.upright.len() {
+        let row = b.rows[i]
+        if row.kind != .Block || !is_table_part(styles, row.style) { continue }
+        if styles.turned(b.upright[i], b.faces[i]) != row.style { b.upright[i] = styles.upright(row.style, b.faces[i]) }
+    }
+}
+
+// Layout
+
+/// Lays out a box that is written another way than the one around it. Its result is a box with one
+/// child: that of the inner row.
+priv fn layout_turned(mut w: Work, input: Input, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    let own = if row.has(ACROSS) { space_across(input, box, space) } else { Space { new_context: true, ..space } }
+    let result = layout_box(mut w, input, row.first, own, Flow.fresh()).result
+    let inner = w.item(result)
+    let item = Item.new(.Box, box, inner.size)
+    item.natural_height = inner.natural_height
+    if row.has(ACROSS) {
+        item.size = nt.base.Size { w: inner.size.h, h: inner.size.w }
+        item.natural_height = inner.size.w
+    } else if !differs_from_parent(input, box) {
+        // Only its lines run the other way than the line that it stands in.
+        if inner.last_baseline is .Some(v) { item.first_baseline = .Some(inner.size.h.sub(v)) }
+        if inner.last_baseline is .Some(v) { item.last_baseline = .Some(inner.size.h.sub(v)) }
+    }
+    let mark = w.begin()
+    w.put(result, nt.base.Point { x: zero(), y: zero() })
+    w.finish(mark, item)
+}
+
+/// A box in the direction of its own text: the row that holds the content, and what it is laid out in.
+@derive(Copy)
+struct Own { box: BoxId, space: Space }
+
+fn own_of(input: Input, box: BoxId, space: Space) -> Own {
+    let row = input.boxes.get(box)
+    if row.has(ACROSS) { Own { box: row.first, space: space_across(input, box, space) } } else { Own { box, space } }
+}
+
+/// Whether the block around a box is written another way. In `vertical-lr`, an inline block has two
+/// rows without that.
+priv fn differs_from_parent(input: Input, box: BoxId) -> bool {
+    let up = input.boxes.get(box).parent
+    while input.boxes.get(up).kind == .Inline { up = input.boxes.get(up).parent }
+    input.boxes.inside(up) != input.boxes.inside(box)
+}
+
+/// The room for a box whose lines run across those around it: width and height trade places.
+/// ConstraintSpaceBuilder in Blink, where `is_in_parallel_flow_` is false.
+priv fn space_across(input: Input, box: BoxId, space: Space) -> Space {
+    let is_wide = space.fixed_inline || space.percent_inline.is_some()
+    let row = input.boxes.get(box)
+    // A grid measures such items without a length for their lines.
+    let has_none = is_grid_item(input, box)
+    let fallback = if space.percent_block.is_some() || has_none { zero() } else if space.cell == .None { room_across(input, box) } else { window_across(input, box) }
+    Space {
+        available_inline: space.available_block ?? space.percent_block ?? fallback, available_block: if is_wide { .Some(space.available_inline) } else { .None }
+        percent_inline: if has_none { space.percent_block } else { .Some(space.percent_block ?? fallback) }, percent_block: space.percent_inline
+        fixed_inline: space.fixed_block && space.available_block.is_some(), fixed_block: space.fixed_inline
+        auto_inline: space.auto_block, auto_block: space.auto_inline, sides_base: .Some(space.sides_width()), cell: space.cell
+        measures_by_own: row.has(OUT_OF_FLOW), ..Space.new()
+    }
+}
+
+/// How long lines may get in a container without a height: as long as the window, or as the
+/// container's own limits say. SetOrthogonalFallbackInlineSize in Blink.
+priv fn room_across(input: Input, box: BoxId) -> nt.base.Lu {
+    let whole = window_across(input, box)
+    let up = input.boxes.get(input.boxes.get(box).parent)
+    let s = input.styles.box_of(up.style)
+    let size = nt.base.Lu { raw: std.i32.MAX }
+    if s.height is .Px(v) { size = v }
+    if s.max_height is .Px(v) { size = size.min(v) }
+    if s.min_height is .Px(v) { size = size.max(v) }
+    if s.box_sizing == .BorderBox {
+        let p = input.styles.surround_of(up.style).padding
+        let .Px(top) = p.top else { return whole }
+        let .Px(bottom) = p.bottom else { return whole }
+        let b = borders_of(input, up.style)
+        size = at_least_zero(size.sub(b.top).sub(b.bottom).sub(top).sub(bottom))
+    }
+    whole.min(size)
+}
+
+priv fn is_grid_item(input: Input, box: BoxId) -> bool {
+    let row = input.boxes.get(box)
+    let up = input.boxes.get(row.parent)
+    if up.has(TURNED) && up.first == box { return is_grid_item(input, row.parent) }
+    !row.has(OUT_OF_FLOW) && input.styles.box_of(up.style).display is .Grid | .InlineGrid
+}
+
+priv fn window_across(input: Input, box: BoxId) -> nt.base.Lu {
+    let window = input.viewport.size
+    if nt.style.is_vertical(input.boxes.face(box)) { window.w } else { window.h }
+}
+
+/// Content widths of such a box, border box: what they are after layout, if it runs across.
+/// BlockNode::ComputeMinMaxSizes in Blink, where `is_orthogonal_flow_root` is true.
+priv fn turned_widths(mut w: Work, input: Input, box: BoxId, space: Space) -> MinMax needs { nt.text.Shaper } {
+    let row = input.boxes.get(box)
+    if !row.has(ACROSS) { return contribution(mut w, input, row.first, Space { new_context: true, cell: .None, ..space }, (zero(), zero())) }
+    let own = own_of(input, box, space)
+    let style = input.boxes.get(own.box).style
+    let s = input.styles.box_of(style)
+    if space.cell == .None && !is_table(input.styles, input.boxes.get(own.box)) && !is_keyword(s.min_height) && !is_keyword(s.max_height) && input.boxes.get(own.box).kind != .Replaced {
+        if height_of(input, style, own.space, edges_of(input, style, own.space.sides_width()), .None, .None) is .Some(v) { return MinMax { min: v, max: v } }
+    }
+    let v = w.item(layout_box(mut w, input, box, Space { new_context: true, ..space }, Flow.fresh()).result).size.w
+    let by_height = is_auto(s.width) || refers_to_container(s.width) || refers_to_container(s.min_width) || refers_to_container(s.max_width)
+    MinMax { min: v, max: v, by_height }
+}
