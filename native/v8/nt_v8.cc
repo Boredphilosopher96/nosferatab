@@ -3512,6 +3512,8 @@ void nt_v8_tree_joined(nt_v8_rt *rt, int64_t group, nt_v8_node top, nt_v8_node r
     v8::HandleScope hs(rt->iso);
     Wrapper *moved = wrapper_at(w, top);
     if (!moved) continue;
+    // In another world than the caller's nothing else may hold it while the root gets its wrapper.
+    [[maybe_unused]] Local<v8::Object> alive = moved->handle.Get(rt->iso);
     Wrapper *to = wrapper_at(w, root);
     if (!to) to = wrap_alone(w, root, root_iface);
     if (to) join(rt, to, moved);
@@ -3527,6 +3529,7 @@ void nt_v8_tree_left(nt_v8_rt *rt, int64_t group, const nt_v8_node *nodes, size_
       if (Wrapper *n = wrapper_at(w, nodes[i])) (of = n)->leaves = true;
     if (!of) continue;
     v8::HandleScope hs(rt->iso);
+    [[maybe_unused]] Local<v8::Object> alive = of->handle.Get(rt->iso);  // while `top` gets its wrapper
     split(rt, len, [&](size_t i) { return wrapper_at(w, nodes[i]); });
     if (wrapper_at(w, top)) continue;
     if (Wrapper *to = wrap_alone(w, top, top_iface)) join(rt, to, of);
