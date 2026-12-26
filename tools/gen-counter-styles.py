@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Writes engine/layout/lists/counter_table.blood from Blink's core/css/ua_counter_style_map.cc.
+"""Writes engine/css/counter_table.blood from Blink's core/css/ua_counter_style_map.cc.
 
 Usage: tools/gen-counter-styles.py ua_counter_style_map.cc
 """
 import pathlib, re, sys
 
-OUT = pathlib.Path("engine/layout/lists/counter_table.blood")
+OUT = pathlib.Path("engine/css/counter_table.blood")
 KEYS = {"kDecimal": "decimal", "kLowerAlpha": "lower-alpha", "kUpperAlpha": "upper-alpha", "kLowerRoman": "lower-roman",
         "kUpperRoman": "upper-roman", "kDisc": "disc", "kCircle": "circle", "kSquare": "square",
         "kDisclosureOpen": "disclosure-open", "kDisclosureClosed": "disclosure-closed"}
@@ -70,8 +70,8 @@ for name in sorted(styles):
     assert not any(" " in s or not s for s in r["symbols"]), name
     system = "".join(p.capitalize() for p in r["system"].replace("-internal-", "").split("-"))
     span = f".Some(({r['range'][0]}, {r['range'][1]}))" if r["range"] else ".None"
-    lines.append(f"    CounterStyle {{ name: {quote(name)}, system: .{system}, symbols: {quote(' '.join(r['symbols']))}\n"
+    lines.append(f"    PredefinedCounter {{ name: {quote(name)}, system: .{system}, symbols: {quote(' '.join(r['symbols']))}\n"
                  f"        range: {span}, pad: {r['pad']}, negative: {quote(r['negative'])}, prefix: {quote(r['prefix'])}"
                  f", suffix: {quote(r['suffix'])}, fallback: {quote(r['fallback'])} }}\n")
-OUT.write_text("/// Written by tools/gen-counter-styles.py from Blink's core/css/ua_counter_style_map.cc.\nnamespace nt.layout\n\n"
-               f"/// Sorted by name.\npriv const COUNTER_STYLES: [CounterStyle; {len(lines)}] = [\n{''.join(lines)}]\n", encoding="utf-8")
+OUT.write_text("/// Written by tools/gen-counter-styles.py from Blink's core/css/ua_counter_style_map.cc.\nnamespace nt.css\n\n"
+               f"/// Sorted by name.\npub const PREDEFINED_COUNTERS: [PredefinedCounter; {len(lines)}] = [\n{''.join(lines)}]\n", encoding="utf-8")

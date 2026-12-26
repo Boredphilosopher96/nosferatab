@@ -1,5 +1,4 @@
-/// What `HTMLImageElement` answers about its image, and the parts of the URL of a link. After Blink's
-/// core/html/html_image_element.cc and core/html/html_anchor_element.cc.
+/// What `HTMLImageElement` answers about its image. After Blink's core/html/html_image_element.cc.
 namespace nt.script
 
 const IMAGE_WIDTH: u32 = 0x240
@@ -10,16 +9,6 @@ const IMAGE_COMPLETE: u32 = 0x244
 const CURRENT_SRC: u32 = 0x245
 const IMAGE_X: u32 = 0x246
 const IMAGE_Y: u32 = 0x247
-/// The parts follow in the order of [[LINK_PARTS]].
-const LINK_PART: u32 = 0x250
-const LINK_ORIGIN: u32 = 0x25a
-const LINK_TEXT: u32 = 0x25b
-
-priv const LINK_PARTS: [(str, u32); 9] = [
-    ("protocol", PROTOCOL), ("host", HOST_PORT), ("hostname", HOST_NAME), ("port", PORT), ("pathname", PATH_NAME), ("search", SEARCH), ("hash", HASH)
-    ("username", USER_NAME), ("password", PASSWORD)
-]
-
 priv fn image_members(mut t: Vec<Member>) {
     gs(mut t, "width", "l", IMAGE_WIDTH)
     gs(mut t, "height", "l", IMAGE_HEIGHT)
@@ -31,18 +20,42 @@ priv fn image_members(mut t: Vec<Member>) {
     g(mut t, "y", IMAGE_Y)
 }
 
-priv fn link_members(mut t: Vec<Member>) {
-    for i in 0..LINK_PARTS.len() { gs(mut t, LINK_PARTS[i].0, "S", LINK_PART + i.to_u32()) }
-    g(mut t, "origin", LINK_ORIGIN)
-    m(mut t, "toString", "", LINK_TEXT)
+/// Whether a call concerns an `img` with an address outside of the document, which only scripts hold.
+priv fn is_image_alone(p: nt.page.Page, c: Call) -> bool {
+    let n = arg_node(p, c.this)
+    !n.is_none() && p.doc.node(n).name == nt.base.names.IMG && p.doc.node(n).flags & nt.dom.CONNECTED == 0 && (p.doc.attr(n, nt.base.names.SRC).is_some() || p.doc.attr(n, nt.base.names.SRCSET).is_some())
 }
 
-priv fn is_image_op(op: u32) -> bool { op & ~SETS >= IMAGE_WIDTH && op & ~SETS <= LINK_TEXT }
+/// `new Image()` with an `onload` works although nothing else holds the image, so its wrapper stays until
+/// the image has loaded and its events have run.
+priv fn hold_image(c: Call) needs { Js } {
+    let r = nt.base.NodeRef { node: nt.base.NodeId { raw: c.this.at }, generation: c.this.len }
+    let is_held = c.host.with_web({ mut w => w.loading.any({ l => l.0 == r }) }) ?? true
+    if is_held { return }
+    let v = Js.keep(Value { raw: c.this.handle })
+    if c.host.with_web({ mut w => w.loading.push((r, v)) }).is_none() { Js.drop_value(v) }
+}
+
+/// Between tasks: lets go of images that nothing is about to happen to.
+priv fn release_images(h: Host) needs { Js } {
+    if h.with_web({ mut w => w.loading.is_empty() }) != .Some(false) { return }
+    if h.realm({ mut r => r.jobs.is_empty() }) != .Some(true) { return }
+    let all = h.with_web({ mut w => std.mem.take(mut w.loading) }) ?? []
+    let left: Vec<(nt.base.NodeRef, Value)> = []
+    let _ = h.page.with() { mut p =>
+        for (r, v) in all {
+            let is_busy = !p.later.is_empty() || match p.doc.resolve(r) { .Some(n) => p.image_waits(n), .None => false }
+            if is_busy { left.push((r, v)) } else { Js.drop_value(v) }
+        }
+    }
+    let _ = h.with_web({ mut w => w.loading = std.mem.take(mut left) })
+}
+
+priv fn is_image_op(op: u32) -> bool { op & ~SETS >= IMAGE_WIDTH && op & ~SETS <= IMAGE_Y }
 
 priv fn image_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     let n = arg_node(p, c.this)
     let op = c.op & ~SETS
-    if op >= LINK_PART { return link_call(mut p, c, n, arg_text(args, 0, text)) }
     match op {
         IMAGE_WIDTH | IMAGE_HEIGHT if c.op & SETS != 0 => {
             let v = std.num.max(arg(args, 0).number, 0.0)
@@ -86,22 +99,3 @@ priv fn shown_length(mut p: nt.page.Page, n: nt.base.NodeId, is_width: bool) -> 
 }
 
 priv fn parse_px(v: view str) -> f64 { if v.ends_with("px") { nt.dom.parse_number(v[0..v.len() - 2]) ?? 0.0 } else { 0.0 } }
-
-priv fn link_call(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, word: view str) needs { Js } {
-    let op = c.op & ~SETS
-    let href = p.doc.attr(n, nt.base.names.HREF)
-    let url = nt.net.Url.parse(href ?? "", if href.is_some() { .Some(p.base_url.clone()) } else { .None })
-    let part = if op == LINK_ORIGIN { LOCATION_ORIGIN } else if op == LINK_TEXT { HREF } else { LINK_PARTS[(op - LINK_PART).to_u64()].1 }
-    let .Some(u) = move url else {
-        if c.op & SETS != 0 { return }
-        return Js.ret_text(if part == PROTOCOL { ":" } else if part == HREF { (href ?? "").to_owned() } else { "" })
-    }
-    if c.op & SETS == 0 { return Js.ret_text(url_part(u, part)) }
-    // A URL such as `mailto:` has no server to change.
-    if u.host.is_empty() && part is HOST_PORT | HOST_NAME | PORT | USER_NAME | PASSWORD { return }
-    if with_part(u, part, word) is .Some(to) {
-        // Without a fragment the mark goes too, unlike in `location`.
-        if part == HASH && (word.is_empty() || word == "#") { to.fragment = "" }
-        p.doc.set_attr(mut p.names, n, nt.base.names.HREF, to.href())
-    }
-}

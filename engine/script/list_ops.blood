@@ -27,8 +27,6 @@ pub const ATTRS_REMOVE: u32 = 0x425
 pub const ATTR_NAME: u32 = 0x426
 pub const ATTR_VALUE: u32 = 0x427
 pub const ATTR_OWNER: u32 = 0x428
-const ATTR_TYPE: u32 = 0x429
-const ATTR_NOTHING: u32 = 0x42a
 pub const DATA_NAMED: u32 = 0x430
 pub const DATA_SET: u32 = 0x431
 pub const DATA_DELETE: u32 = 0x432
@@ -120,6 +118,15 @@ priv fn store_tokens(mut p: nt.page.Page, n: nt.base.NodeId, attr: nt.base.Atom,
     p.doc.set_attr(mut p.names, n, attr, std.text.join(tokens, " "))
 }
 
+/// The words that a `link` can have here. Chromium also names `preload` and `prefetch`, but a page that
+/// hears that waits for a `load` event, and those don't load yet.
+priv fn is_known_rel(word: view str) -> bool {
+    for known in ["modulepreload", "stylesheet", "alternate", "icon", "manifest", "canonical", "dns-prefetch", "preconnect", "apple-touch-icon", "search", "next"] {
+        if word.eq_ignore_ascii_case(known) { return true }
+    }
+    false
+}
+
 priv fn tokens_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
     let found = with_row(c) { mut row => match row.what { .Tokens { owner, attr } => Option.Some((owner, attr)), _ => Option.None } }
     let .Some(.Some((owner, attr))) = found else { return }
@@ -131,6 +138,11 @@ priv fn tokens_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
         return
     }
     let word = arg_text(args, 0, text)
+    if op == TOKENS_SUPPORTS {
+        if attr != nt.base.names.REL { return Js.throw_type("DOMTokenList has no supported tokens.") }
+        Js.ret_bool(is_known_rel(word))
+        return
+    }
     if op == TOKENS_CONTAINS && attr == nt.base.names.CLASS {
         // The common question, answered without allocating.
         let has = false
@@ -169,6 +181,8 @@ priv fn tokens_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
         }
         TOKENS_REPLACE => {
             let new = arg_text(args, 1, text)
+            // An empty one is reported first.
+            if word.len() > 0 && new.len() == 0 && !is_token(new) { return }
             if !is_token(word) || !is_token(new) { return }
             let at = tokens.find_index({ x => x == word })
             if at is .Some(i) {
@@ -186,27 +200,31 @@ priv fn tokens_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
 }
 
 priv fn attrs_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
+    if c.op & ~SETS is ATTR_NAME | ATTR_VALUE | ATTR_OWNER { return attr_basics(mut p, c, args, text) }
     let found = with_row(c) { mut row =>
         match row.what {
-            .Attrs { owner } => Option.Some((owner, nt.base.Atom.none()))
-            .Attr { owner, name } => Option.Some((owner, name))
+            .Attrs { owner } => Option.Some(owner)
             _ => Option.None
         }
     }
-    let .Some(.Some((owner, name))) = found else { return }
+    let .Some(.Some(owner)) = found else { return }
     let n = p.doc.resolve(owner) ?? nt.base.NodeId.none()
-    let count = p.doc.attrs(n).len()
     let op = c.op & ~SETS
+    p.sync_style(n)
+    let count = p.doc.attrs(n).len()
     match op {
         ATTRS_LENGTH => Js.ret_number(count.to_f64())
         ATTRS_ITEM | ATTRS_INDEX => {
             let i = arg_u32(args, 0).to_u64()
-            if i < count { ret_object(c, ATTR_INTERFACE, .Attr { owner, name: p.doc.attrs(n)[i].name }) }
+            if i < count {
+                let name = p.doc.attrs(n)[i].name
+                ret_attr(mut p, c, n, name)
+            }
             else if op == ATTRS_INDEX { Js.ret_missing() } else { Js.ret_null() }
         }
         ATTRS_NAMED | ATTRS_GET => {
             let found = find_attr(p, n, arg_text(args, 0, text))
-            if !found.is_none() { ret_object(c, ATTR_INTERFACE, .Attr { owner, name: found }) }
+            if !found.is_none() { ret_attr(mut p, c, n, found) }
             else if op == ATTRS_NAMED { Js.ret_missing() } else { Js.ret_null() }
         }
         ATTRS_REMOVE => {
@@ -215,16 +233,9 @@ priv fn attrs_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
                 Js.throw_dom("NotFoundError", "No item with name '${arg_text(args, 0, text)}' was found.")
                 return
             }
-            p.doc.remove_attr(n, found)
+            ret_attr(mut p, c, n, found)
+            drop_attr(mut p, c, n, found)
         }
-        ATTR_NAME => Js.ret_text(p.names.text(name))
-        ATTR_VALUE => {
-            if c.op & SETS != 0 { p.doc.set_attr(mut p.names, n, name, arg_text(args, 0, text).to_owned()) }
-            else if p.doc.attr(n, name) is .Some(v) { Js.ret_text(v) } else { Js.ret_text("") }
-        }
-        ATTR_OWNER => ret_node(mut p, c, n)
-        ATTR_TYPE => Js.ret_number(2.0)
-        ATTR_NOTHING => Js.ret_null()
         _ => Js.throw_type("Illegal invocation")
     }
 }
@@ -278,6 +289,7 @@ priv fn data_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
     let .Some(.Some(owner)) = found else { return }
     let n = p.doc.resolve(owner) ?? nt.base.NodeId.none()
     if c.op == DATA_KEYS {
+        p.sync_style(n)
         let keys: Vec<Value> = []
         for a in p.doc.attrs(n) {
             if data_property(p.names.text(a.name)) is .Some(key) { keys.push(Js.text(key)) }
@@ -343,6 +355,7 @@ priv fn list_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
                     let n = list_at(mut p, mut row, i)
                     let id = p.names.text(p.doc.id_name(n)).to_owned()
                     if id.len() > 0 && !names.contains(id) { names.push(move id) }
+                    if p.doc.node(n).ns != .Html { continue }
                     if p.doc.attr(n, nt.base.names.NAME) is .Some(v) { if v.len() > 0 && !names.contains(v) { names.push(v.to_owned()) } }
                 }
             }
