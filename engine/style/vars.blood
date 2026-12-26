@@ -63,6 +63,10 @@ pub struct Substitution {
     pub font: Option<FontGroup>
     pub line: LineHeight
     pub env: Env
+    /// What `media()` in `if()` asks about.
+    pub media: nt.css.Media
+    /// Some `if()` had a `style()` with more than one property.
+    pub is_partial: bool
     /// The font above is the parent's until the element has its own. Values that need it are invalid
     /// until then, as Blink makes them when `font-size` refers to one.
     pub has_font: bool
@@ -87,11 +91,12 @@ priv const NO_CYCLE: u32 = 0xffff_ffff
 pub fn Substitution.new(
     move parent: Vars, decls: [VarDecl], known: Registry, env: Env
 ) -> Substitution {
+    let media = nt.css.Media { width: env.viewport.w.to_f64(), height: env.viewport.h.to_f64() }
     let own: Vec<OwnVar> = []
     for d in decls { own.push(OwnVar { decl: d, progress: .Waiting, text: 0, position: 0, known: known.find(d.name) }) }
     own.sort_by({ (a: OwnVar, b: OwnVar) -> Ordering => a.decl.name.raw.cmp(b.decl.name.raw) })
     Substitution {
-        parent: move parent, whole: .None, font: .None, line: .Normal, env, has_font: false, waits: false
+        parent: move parent, whole: .None, font: .None, line: .Normal, env, media, is_partial: false, has_font: false, waits: false
         own: move own, running: 0, attrs: [], backs: [], cycle: NO_CYCLE, cycle_end: 0
     }
 }
@@ -273,7 +278,7 @@ priv fn Substitution.replace(
     let src: [u8] = source
     let is_var = nt.css.text_is(src, k, "var")
     if nt.css.text_is(src, k, "attr") { return s.replace_attr(names, known, mut texts, source, span, mut out, depth) }
-    // `if()` is not built, and counts as invalid.
+    if nt.css.text_is(src, k, "if") { return s.replace_if(names, known, mut texts, source, span, mut out, depth) }
     if !is_var && !nt.css.text_is(src, k, "env") { return false }
     let args = nt.css.Tokenizer.over(src, span)
     let first = next_solid(mut args)
@@ -299,6 +304,79 @@ priv fn Substitution.replace(
     let fallback = Joined.new()
     if !s.substitute(names, known, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
     append_all(mut out, fallback.text)
+}
+
+/// `if(condition: value; …)`: the value of the first branch whose condition holds. ResolveIfInto in Blink.
+priv fn Substitution.replace_if(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span
+    mut out: Joined, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    let at = span.start
+    while at < span.end {
+        let colon = find_outside(source, nt.css.Span { start: at, end: span.end }, .Colon)
+        if colon == span.end { return false }
+        let end = find_outside(source, nt.css.Span { start: colon + 1, end: span.end }, .Semicolon)
+        let asked = nt.css.Span { start: at, end: colon }
+        let styles = s.style_tests(names, known, mut texts, source, asked, depth)
+        if s.cycle != NO_CYCLE { return false }
+        let .Some(holds) = nt.css.if_matches(source, asked, s.media, styles) else { return false }
+        if holds {
+            let value = Joined.new()
+            return s.substitute(names, known, mut texts, trim(source, colon + 1, end), mut value, depth + 1) && append_all(mut out, value.text)
+        }
+        at = end + 1
+    }
+    false
+}
+
+/// The answers of the `style()` functions in a condition, for [[nt.css.if_matches]].
+priv fn Substitution.style_tests(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> u64 needs { nt.text.Shaper } {
+    let src: [u8] = source
+    let t = nt.css.Tokenizer.over(src, span)
+    let answers: u64 = 0
+    for bit in 0..64u32 {
+        let k = t.next()
+        while k.kind != .Eof && !(k.kind == .Function && nt.css.text_is(src, k, "style")) { k = t.next() }
+        if k.kind == .Eof { break }
+        let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
+        if s.style_holds(names, known, mut texts, source, args, depth) { answers |= 1u64 << bit }
+    }
+    answers
+}
+
+/// `style(--name)` and `style(--name: value)`. EvalIfStyleFeature in Blink.
+priv fn Substitution.style_holds(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    let src: [u8] = source
+    let args = nt.css.Tokenizer.over(src, span)
+    let first = next_solid(mut args)
+    let then = next_solid(mut args)
+    let name = if first.kind == .Ident { nt.css.text_of(src, first) } else { "" }
+    if !name.starts_with("--") || !(then.kind is .Colon | .Eof) {
+        s.is_partial = true
+        return false
+    }
+    let .Some(atom) = names.find(name) else { return false }
+    let .Some(row) = lookup(mut s, names, known, mut texts, atom, depth + 1) else { return false }
+    if then.kind == .Eof { return true }
+    let have = texts.row(row).trim()
+    let want = Joined.new()
+    s.substitute(names, known, mut texts, trim(source, then.end, span.end), mut want, depth + 1) && want.text.trim() == have
+}
+
+/// Where the first token of a kind stands that is in no block, or the end of the span.
+priv fn find_outside(source: view str, span: nt.css.Span, kind: nt.css.Tok) -> u32 {
+    let t = nt.css.Tokenizer.over(source, span)
+    while true {
+        let k = t.next()
+        if k.kind == .Eof { return span.end }
+        if k.kind == kind { return k.start }
+        if k.kind is .Function | .LParen | .LBracket | .LBrace { let _end = skip_block(mut t) }
+    }
+    span.end
 }
 
 /// What the browser itself sets for `env()`: SetDefaultEnvironmentVariables in Blink's
