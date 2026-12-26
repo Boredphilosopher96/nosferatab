@@ -2547,10 +2547,10 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   return true;
 }
 // `sure`: a script will need the next world, as far as the caller knows.
-int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure) {
+int32_t nt_v8_prepare(nt_v8_rt *rt, int32_t sure, int32_t has_time) {
   if (rt->recorder) return 0;
   Enter e(rt);
-  if (!rt->spare.IsEmpty()) return collect_worlds(rt, litter_limit());
+  if (!rt->spare.IsEmpty()) return has_time && collect_worlds(rt, litter_limit());
   for (auto &[id, g] : rt->groups)
     for (World *w : g->worlds) sure |= w->context.IsEmpty();
   if (!sure) return 0;
@@ -2719,6 +2719,14 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     for (size_t i = 0; i < rt->interfaces.size(); i++) {
       Local<v8::Function> made;
       if (rt->interfaces[i].name == "HTMLDocument" && !template_of(rt, i)->GetFunction(cx).ToLocal(&made)) nt_die("no prototypes for the document");
+    }
+    // V8 lays a prototype out for quick reads at the first read that goes through a cache, which a function
+    // has once it ran often. The copies keep that layout.
+    {
+      v8::Context::Scope scope(cx);
+      Local<v8::Script> reads;
+      const char *text = "((d, read) => { for (let i = 0; i < 1000; i++) read(d); })(Object.create(HTMLDocument.prototype), d => d.toString)";
+      if (!v8::Script::Compile(cx, literal(rt->iso, text)).ToLocal(&reads) || reads->Run(cx).IsEmpty()) nt_die("no reads through the prototypes");
     }
     if (is_wrapper(g)) identify(rt, g, nullptr);
     Local<Value> inner = g->GetPrototype();
