@@ -1089,9 +1089,13 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   s.getMetrics(&m);
   SkString family;
   f->face->getFamilyName(&family);
-  // As SimpleFontData, which measures the glyph instead of trusting the font's table.
-  float x = 0;
+  // As SimpleFontData, which measures the glyph on the Mac instead of trusting the font's table.
+  // FreeType's bounds are whole pixels, so elsewhere that would be wrong too.
+  float x = m.fXHeight;
+#ifdef __APPLE__
+  x = 0;
   if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+#endif
   // SimpleFontData::NormalizedTypoAscentAndDescent.
   uint8_t t[4];
   float up = 0, all = 0;

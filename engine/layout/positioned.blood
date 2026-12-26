@@ -12,9 +12,14 @@ pub enum Edge { Start, Middle, End }
 
 /// Which part of an out-of-flow box lies at its static position: `x` from the left, `y` from the top.
 @derive(Copy, Eq, Show)
-pub struct StaticEdges { pub x: Edge, pub y: Edge }
+pub struct StaticEdges {
+    pub x: Edge
+    pub y: Edge
+    /// Whether `align-self` works from left to right there, as in a column of flex items.
+    pub is_turned: bool
+}
 
-pub const TOP_LEFT: StaticEdges = StaticEdges { x: .Start, y: .Start }
+pub const TOP_LEFT: StaticEdges = StaticEdges { x: .Start, y: .Start, is_turned: false }
 
 /// A finished out-of-flow box, relative to the border box of `owner`.
 @derive(Copy, Eq, Show)
@@ -149,11 +154,10 @@ priv fn around(a: nt.base.Rect, b: nt.base.Rect) -> nt.base.Rect {
 priv struct Containing {
     rect: nt.base.Rect
     rtl: bool
-    /// The edges that can be scrolled past.
-    past: nt.style.Sides<bool>
+    /// How far inside each edge an aligned box has to stay. Negative where it may stick out, as far
+    /// as the container when `rect` is only an area of a grid, and [[NEVER]] where that can be scrolled to.
+    limits: nt.style.Sides<nt.base.Lu>
 }
-
-priv const NO_EDGE: nt.style.Sides<bool> = nt.style.Sides { top: false, right: false, bottom: false, left: false }
 
 priv fn Walk.containing(s: Walk, input: Input, owner: Owner, size: nt.base.Size, inline: BoxId, is_fixed: bool) -> Containing {
     let row = input.boxes.get(owner.box)
@@ -174,21 +178,24 @@ priv fn Walk.containing(s: Walk, input: Input, owner: Owner, size: nt.base.Size,
         let top = c.first.y.add(b.top)
         let w = at_least_zero(right.sub(left))
         let h = at_least_zero(c.last.y.add(c.last.h).sub(b.bottom).sub(top))
-        return Containing { rect: nt.base.Rect { x: if rtl { right.sub(w) } else { left }, y: top, w, h }, rtl: own_rtl, past: NO_EDGE }
+        return Containing { rect: nt.base.Rect { x: if rtl { right.sub(w) } else { left }, y: top, w, h }, rtl: own_rtl, limits: no_sides() }
     }
     let b = borders_of(input, row.style)
-    let past = NO_EDGE
+    let limits = no_sides()
     let is_page = owner.box == VIEWPORT_BOX
     if is_page && !is_fixed || !is_page && row.has(NEW_CONTEXT) && clips(input.styles.box_of(row.style)) {
         let (from_right, from_bottom) = if is_page { (rtl, false) } else { starts_far(input, row.style) }
-        past = nt.style.Sides { top: from_bottom, right: !from_right, bottom: !from_bottom, left: from_right }
+        limits = nt.style.Sides {
+            top: if from_bottom { NEVER } else { zero() }, right: if from_right { zero() } else { NEVER }
+            bottom: if from_bottom { zero() } else { NEVER }, left: if from_right { NEVER } else { zero() }
+        }
     }
     Containing {
         rect: nt.base.Rect {
             x: owner.at.x.add(b.left), y: owner.at.y.add(b.top)
             w: at_least_zero(size.w.sub(across(b))), h: at_least_zero(size.h.sub(down(b)))
         }
-        rtl, past
+        rtl, limits
     }
 }
 
@@ -198,7 +205,12 @@ priv fn place_one(mut w: Work, input: Input, mut s: Walk, owner: u64, it: Waitin
     let c = s.containing(input, o, w.item(o.result).size, it.inline, input.styles.box_of(input.boxes.get(it.box).style).position == .Fixed)
     let area: Option<nt.base.Rect> = if it.area != 0 { .Some(w.areas[(it.area - 1).to_u64()]) } else if it.inline.is_none() { w.area_named(o.result, it.box) } else { .None }
     if area is .Some(a) {
+        let whole = c.rect
         c.rect = nt.base.Rect { x: o.at.x.add(a.x), y: o.at.y.add(a.y), w: a.w, h: a.h }
+        c.limits = nt.style.Sides {
+            top: c.limits.top.add(whole.y).sub(c.rect.y), left: c.limits.left.add(whole.x).sub(c.rect.x)
+            right: c.limits.right.add(c.rect.x.add(a.w)).sub(whole.x.add(whole.w)), bottom: c.limits.bottom.add(c.rect.y.add(a.h)).sub(whole.y.add(whole.h))
+        }
     }
     let from = nt.base.Point { x: it.at.x.sub(c.rect.x), y: it.at.y.sub(c.rect.y) }
     let (result, inset) = layout_positioned(mut w, input, it.box, c, from, it.edges)
@@ -220,6 +232,8 @@ priv struct Room {
     bias: Edge
     /// The edge that an aligned box may not cross when it is too big. Only with both insets.
     keep: Option<Edge>
+    /// The edge that a box which is too big stays at, for `safe`.
+    safe: Option<Edge>
 }
 
 @inline priv fn Room.size(r: Room) -> nt.base.Lu { r.whole.sub(r.start).sub(r.end) }
@@ -237,11 +251,13 @@ priv fn Room.give(mut r: Room, bias: Edge, amount: nt.base.Lu) {
 }
 
 /// `at` and `edge` are the static position, `aligned` what `align-self` or `justify-self` asks for,
-/// `dominant` the edge that the containing block starts from.
-priv fn room_of(whole: nt.base.Lu, start: Option<nt.base.Lu>, end: Option<nt.base.Lu>, at: nt.base.Lu, edge: Edge, aligned: Edge, dominant: Edge) -> Room {
-    let r = Room { whole, start: start ?? zero(), end: end ?? zero(), has_auto_inset: start.is_none() || end.is_none(), bias: aligned, keep: .None }
+/// `dominant` the edge that the containing block starts from. `is_safe` counts with both insets, and
+/// `is_safe_static` with none.
+priv fn room_of(whole: nt.base.Lu, start: Option<nt.base.Lu>, end: Option<nt.base.Lu>, at: nt.base.Lu, edge: Edge, aligned: Edge, dominant: Edge, is_safe: bool, is_safe_static: bool) -> Room {
+    let r = Room { whole, start: start ?? zero(), end: end ?? zero(), has_auto_inset: start.is_none() || end.is_none(), bias: aligned, keep: .None, safe: .None }
     if start.is_none() && end.is_none() {
         r.bias = edge
+        if is_safe_static { r.safe = .Some(dominant) }
         match edge {
             .Start => { r.start = at }
             .End => { r.end = whole.sub(at) }
@@ -252,7 +268,10 @@ priv fn room_of(whole: nt.base.Lu, start: Option<nt.base.Lu>, end: Option<nt.bas
             }
         }
     } else if r.has_auto_inset { r.bias = if start.is_some() { .Start } else { .End } }
-    else { r.keep = .Some(dominant) }
+    else {
+        r.keep = .Some(dominant)
+        if is_safe { r.safe = .Some(dominant) }
+    }
     let size = r.size()
     if size.raw < 0 { r.give(r.keep ?? r.bias, size) }
     r
@@ -277,10 +296,10 @@ priv fn edge_for(a: nt.style.Align, flips: bool, container_rtl: bool) -> Edge {
 @inline priv fn is_normal(a: nt.style.Align) -> bool { a == .Normal || a == .Auto }
 
 /// Margins and the final inset at the start of one axis. ComputeMargins and ComputeInsets in Blink.
-/// `overflows` tells which edges of the containing block can be scrolled past.
+/// `limits` are those of [[Containing]].
 priv fn settle(
     r: Room, before: Option<nt.base.Lu>, after: Option<nt.base.Lu>, size: nt.base.Lu, is_block_axis: bool
-    starts_together: bool, is_aligned: bool, overflows: (bool, bool)
+    starts_together: bool, is_aligned: bool, limits: (nt.base.Lu, nt.base.Lu)
 ) -> (nt.base.Lu, nt.base.Lu) {
     let start = before ?? zero()
     let end = after ?? zero()
@@ -296,12 +315,14 @@ priv fn settle(
     }
     let box = start.add(size).add(end)
     let out = r
-    out.give(r.bias, r.size().sub(box))
+    let free = r.size().sub(box)
+    if free.raw < 0 && r.safe.is_some() { return (r.start.add(start), r.end.add(end)) }
+    out.give(r.bias, free)
     if is_aligned && r.keep is .Some(first) {
         // DefaultOverflow: stay in the containing block, or in the insets if they have the room.
         let fits = box.raw <= r.size().raw
-        let least = if fits { r.start } else if overflows.0 { NEVER } else { r.start.min(zero()) }
-        let most = if fits { r.end } else if overflows.1 { NEVER } else { r.end.min(zero()) }
+        let least = if fits { r.start } else { r.start.min(limits.0) }
+        let most = if fits { r.end } else { r.end.min(limits.1) }
         for side in [if first == .Start { Edge.End } else { Edge.Start }, first] {
             if side == .Start && out.start.raw < least.raw {
                 out.end = out.end.add(out.start.sub(least))
@@ -331,17 +352,19 @@ priv fn layout_positioned(
     let flex = input.styles.flex_of(row.style)
     let rtl = input.styles.text_of(row.style).rtl
     let flips = rtl != c.rtl
+    let safe = (flex.safe & nt.style.SAFE_JUSTIFY_SELF != 0, flex.safe & nt.style.SAFE_SELF != 0)
+    let safe_static = if edges.is_turned { (safe.1, safe.0) } else { safe }
     let left = unless_auto(input.styles, around_.inset.left, c.rect.w)
     let right = unless_auto(input.styles, around_.inset.right, c.rect.w)
     let mirrored = match edges.x { .Start => Edge.End, .Middle => Edge.Middle, .End => Edge.Start }
     let x = room_of(
         c.rect.w, if rtl { right } else { left }, if rtl { left } else { right }
         if rtl { c.rect.w.sub(at.x) } else { at.x }, if rtl { mirrored } else { edges.x }
-        edge_for(flex.justify_self, flips, c.rtl), if flips { .End } else { .Start }
+        edge_for(flex.justify_self, flips, c.rtl), if flips { .End } else { .Start }, safe.0, safe_static.0
     )
     let y = room_of(
         c.rect.h, unless_auto(input.styles, around_.inset.top, c.rect.h), unless_auto(input.styles, around_.inset.bottom, c.rect.h)
-        at.y, edges.y, edge_for(flex.align_self, false, false), .Start
+        at.y, edges.y, edge_for(flex.align_self, false, false), .Start, safe.1, safe_static.1
     )
     let never_stretches = row.kind == .Replaced || s.display == .Table
     let space = Space {
@@ -367,11 +390,11 @@ priv fn layout_positioned(
     let m_right = unless_auto(input.styles, around_.margin.right, c.rect.w)
     let (inset_start, inset_end) = settle(
         x, if rtl { m_right } else { m_left }, if rtl { m_left } else { m_right }, size.w, false, !flips
-        !is_normal(flex.justify_self), if rtl { (c.past.right, c.past.left) } else { (c.past.left, c.past.right) }
+        !is_normal(flex.justify_self) && flex.safe & nt.style.UNSAFE_JUSTIFY_SELF == 0, if rtl { (c.limits.right, c.limits.left) } else { (c.limits.left, c.limits.right) }
     )
     let (inset_top, _) = settle(
         y, unless_auto(input.styles, around_.margin.top, c.rect.w), unless_auto(input.styles, around_.margin.bottom, c.rect.w), size.h, true, true
-        !is_normal(flex.align_self), (c.past.top, c.past.bottom)
+        !is_normal(flex.align_self) && flex.safe & nt.style.UNSAFE_SELF == 0, (c.limits.top, c.limits.bottom)
     )
     // Free space that doesn't divide evenly goes to the end of the containing block's direction.
     let (inset_left, inset_right) = if rtl { (inset_end, inset_start) } else { (inset_start, inset_end) }
@@ -391,33 +414,21 @@ priv fn holding_flags(styles: nt.style.Styles, style: nt.base.StyleId, is_inline
     let both = HOLDS_ABSOLUTE | HOLDS_FIXED
     let flags: u16 = if styles.box_of(style).position == .Static { 0 } else { HOLDS_ABSOLUTE }
     if styles.style(style).rare == 0 { return flags }
+    if !is_inline && styles.box_containment(style) & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 { return both }
+    let will = styles.will_change(style)
+    if will & nt.style.WILL_FILTER != 0 && !is_root { return both }
+    if will & (nt.style.WILL_TRANSFORM | nt.style.WILL_CONTAIN) != 0 && !is_inline { return both }
+    if will & nt.style.WILL_POSITION != 0 { flags = HOLDS_ABSOLUTE }
     for v in styles.rare_of(style).values {
         match v.prop.raw {
             nt.css.prop.FILTER | nt.css.prop.BACKDROP_FILTER => { if !is_root && !v.value.is_kw(nt.css.kw.NONE) { return both } }
             nt.css.prop.TRANSFORM | nt.css.prop.TRANSLATE | nt.css.prop.ROTATE | nt.css.prop.SCALE
             | nt.css.prop.PERSPECTIVE | nt.css.prop.OFFSET_PATH => { if !is_inline && !v.value.is_kw(nt.css.kw.NONE) { return both } }
             nt.css.prop.TRANSFORM_STYLE => { if !is_inline && v.value.is_kw(nt.css.kw.PRESERVE_3D) { return both } }
-            nt.css.prop.CONTENT_VISIBILITY => { if !is_inline && !v.value.is_kw(nt.css.kw.VISIBLE) { return both } }
-            nt.css.prop.CONTAIN => {
-                for name in [nt.css.kw.LAYOUT, nt.css.kw.PAINT, nt.css.kw.STRICT, nt.css.kw.CONTENT] {
-                    if !is_inline && names_word(v.value, name) { return both }
-                }
-            }
             _ => {}
         }
     }
     flags
-}
-
-/// Whether a keyword stands alone or in a list.
-priv fn names_word(v: nt.css.Value, word: u16) -> bool {
-    match v {
-        .List { items, .. } => {
-            for i in items { if i.is_kw(word) { return true } }
-            false
-        }
-        _ => v.is_kw(word)
-    }
 }
 
 /// Leaves the placeholder of an out-of-flow child of a block. HandleOutOfFlowPositioned in Blink.
@@ -444,7 +455,7 @@ priv fn add_positioned(mut w: Work, input: Input, mut f: Block, id: BoxId) {
         }
         let indent = input.styles.resolve(text.indent, f.inner_width) ?? zero()
         let x = f.edges.left.add(room.left.sub(from.x)).add(shift).add(if text.rtl { zero().sub(indent) } else { indent })
-        w.put_positioned(id, nt.base.Point { x, y }, StaticEdges { x: if text.rtl { .End } else { .Start }, y: .Start })
+        w.put_positioned(id, nt.base.Point { x, y }, StaticEdges { x: if text.rtl { .End } else { .Start }, y: .Start, is_turned: false })
         return
     }
     let asked = if own == .Auto { input.styles.flex_of(f.style).justify_items } else { own }
@@ -461,5 +472,5 @@ priv fn add_positioned(mut w: Work, input: Input, mut f: Block, id: BoxId) {
         .End => f.inner_width
     })
     let down_edge = match input.styles.flex_of(c.style).align_self { .Center => Edge.Middle, .End | .FlexEnd | .LastBaseline | .SelfEnd => Edge.End, _ => Edge.Start }
-    w.put_positioned(id, nt.base.Point { x, y }, StaticEdges { x: edge, y: down_edge })
+    w.put_positioned(id, nt.base.Point { x, y }, StaticEdges { x: edge, y: down_edge, is_turned: false })
 }
