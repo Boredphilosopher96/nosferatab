@@ -71,9 +71,9 @@ for name in ("xxhash_sources", "libangle_sources", "libglesv2_entry_point_source
 for name in "translator translator_essl_symbol_table translator_glsl_base translator_glsl_and_vulkan_base translator_lib_spirv preprocessor".split():
     files += translator[f"angle_{name}_sources"]
 files += [vulkan + f for f in lists(vulkan + "vulkan_backend.gni")["vulkan_backend_sources"] + ["vk_mem_alloc_wrapper.cpp"]]
+# Without angle_spirv_utils.cpp: only checks of debug builds call it, and it needs parts of SPIRV-Tools that nothing else does.
 files += [
     "src/common/angle_version_info.cpp",
-    "src/common/spirv/angle_spirv_utils.cpp",
     "src/common/spirv/spirv_instruction_builder_autogen.cpp",
     "src/common/spirv/spirv_instruction_parser_autogen.cpp",
     "src/common/vulkan/vulkan_icd.cpp",
