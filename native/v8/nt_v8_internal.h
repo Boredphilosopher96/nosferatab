@@ -19,6 +19,7 @@
 #include "nt_v8.h"
 #include "v8.h"
 #include "v8-external-memory-accounter.h"
+#include "v8-snapshot.h"
 #include "v8-fast-api-calls.h"
 
 using v8::Local;
@@ -118,6 +119,8 @@ struct Method {
   uint32_t radii;  // a bit for each argument that throws when it is negative
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
+  bool enumerable;  // of a late member
+  bool each;        // the group has a function that makes its members one by one
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };
@@ -143,6 +146,7 @@ struct Interface {
   int32_t parent;
   std::string setup;
   v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
+  bool is_worker = false;      // pages don't have it
   bool has_window = false;     // the global object is one of these, or inherits from it
   uint8_t type = 0;            // the `nodeType` of its nodes
   Method *construct = nullptr;
@@ -169,6 +173,8 @@ struct World {
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
+  uint64_t loaded = 0;      // the groups of late members that are here, one bit each
+  std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
@@ -269,6 +275,13 @@ struct Watch {
   bool stopped = false;
 };
 
+// What nt_v8_snapshot writes: this, a Kept for each interface, and V8's own blob.
+struct Snapshot {
+  uint64_t magic, table;  // of the interfaces that it was made with
+  uint32_t interfaces, dom_exception;
+};
+// `tmpl` and `dom_exception` are places in the blob plus one, or 0.
+struct Kept { uint32_t tmpl, ready; };
 // A long script or module that ran. Its compiled code, with every function that ran, stays when its
 // page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
 // each full collection, and has none for modules.
@@ -286,7 +299,6 @@ struct Known {
 struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
-  int trusted_owner = -1;
   std::deque<Known> known;     // the most recent last
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
@@ -307,6 +319,13 @@ struct nt_v8_rt {
   Local<v8::String> asked;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
+  std::vector<std::vector<Method *>> late;  // by group
+  const Method *late_now = nullptr;  // the late member that scripts are being given
+  bool probe = false;            // is_stand_in asks
+  const Method *probed = nullptr;
+  const Snapshot *snapshot = nullptr;  // what new worlds are copied from
+  v8::StartupData blob = {};           // V8's part of it
+  v8::SnapshotCreator *recorder = nullptr;   // while the snapshot is made
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
@@ -416,4 +435,9 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
 bool nt_node_of(const Value *v, nt_v8_node *);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
+// Whether a session looks at the page.
+bool nt_inspected(const nt_v8_rt *, uint32_t group);
 void nt_inspector_free(nt_v8_rt *);
+// A message for V8's inspector as CBOR, and one of its messages as JSON. False for what V8 must convert.
+bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out);
+bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out);

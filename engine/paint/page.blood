@@ -21,6 +21,9 @@ priv struct Open {
     files: SvgFiles
     /// Input state, for the look of form controls.
     states: view nt.css.States
+    /// Clips up to this depth lie outside of the innermost transform or group, so they say nothing
+    /// about where things in it end up.
+    outside: u32
     /// The selection or caret to draw.
     marks: view Option<Marks>
 }
@@ -30,20 +33,37 @@ pub fn paint_page(
     doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, mut styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
     viewport: nt.layout.Viewport, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
 ) needs { nt.text.Shaper } {
-    list.clear()
+    let map = HitMap.new(doc, styles, tree)
+    paint_mapped(doc, names, states, mut styles, images, mut files, tree, viewport, mut map, mut list, mut ledger, marks)
+}
+
+/// [[paint_page]] with a map of the page as it is now.
+pub fn paint_mapped(
+    doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, mut styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
+    viewport: nt.layout.Viewport, mut map: HitMap, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
+) needs { nt.text.Shaper } {
+    ledger.add(map.gaps)
     files.begin(viewport.dpr)
+    map.plan.svgs = draw_svgs(SvgPage.new(doc, names, states, viewport.size, images), mut styles, mut files, tree, map.plan, mut ledger)
+    paint_planned(doc, states, styles, images, mut files, tree, viewport, mut map.plan, mut list, mut ledger, marks)
+    // Whoever asks for places next has no use for these.
+    map.plan.svgs = []
+}
+
+priv fn paint_planned(
+    doc: nt.dom.Doc, states: view nt.css.States, styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
+    viewport: nt.layout.Viewport, mut p: Plan, mut list: List, mut ledger: nt.base.Ledger, marks: view Option<Marks>
+) needs { nt.text.Shaper } {
+    list.clear()
     let zero = nt.base.Lu.zero()
     let page = nt.base.Rect { x: zero, y: zero, w: viewport.size.w, h: viewport.size.h }
     if tree.fragments.len() > 0 {
         let s = tree.scrollable(0)
         page = nt.base.Rect { w: page.w.max(s.x.add(s.w)), h: page.h.max(s.y.add(s.h)), ..page }
     }
-    let p = plan(doc, styles, tree, mut ledger)
-    p.svgs = draw_svgs(SvgPage.new(doc, names, states, viewport.size, images), mut styles, mut files, tree, p, mut ledger)
     let from = tree.window()
     p.view = nt.base.Rect { x: from.x, y: from.y, w: viewport.size.w, h: viewport.size.h }
     p.page = page
-    p.dpr = viewport.dpr
     // Blink's base background follows the root element's scheme.
     let base = if !p.root.is_none() && styles.text_of(styles.of(p.root)).dark { nt.css.word_color(nt.css.kw.CANVAS, true) ?? nt.base.WHITE } else { nt.base.WHITE }
     let ground = base
@@ -58,7 +78,7 @@ pub fn paint_page(
     list.fill_rect(whole, ground)
     if tree.fragments.len() == 0 { return }
     if !p.canvas.is_none() && !inside { paint_canvas_images(mut list, mut files, mut ledger, images, styles, tree, p) }
-    let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, too_deep: false, states, marks }
+    let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, too_deep: false, states, outside: 0, marks }
     paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
     switch_clip(mut list, mut open, p, 0)
     files = std.mem.replace(mut open.files, SvgFiles.new(files.key))
@@ -259,7 +279,10 @@ priv fn paint_layer(
         paint_scene(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
         return
     }
+    // Of a layer with others in it, those can be elsewhere.
+    if layer.matrix == 0 && p.lists[row] == p.lists[row + 1] && !style_paints_alone(styles, tree.fragments[i].style) && is_cut_away(open, tree, p, i) { return }
     let base = open.base
+    let outside_before = open.outside
     let groups: u32 = 0
     if layer.matrix != 0 {
         let m = p.matrices[layer.matrix.to_u64()]
@@ -315,6 +338,7 @@ priv fn paint_layer(
         l.fill_rect(snapped_rect(p.page), color_of(styles, styles.of(p.canvas), styles.paint_of(styles.of(p.canvas)).background))
         paint_canvas_images(mut l, mut open.files, mut ledger, open.images, styles, tree, p)
     }
+    if groups > 0 { open.outside = p.clips[layer.clip.to_u64()].depth }
     paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
     if groups > 0 {
         while open.rows.len() > open.base {
@@ -330,6 +354,7 @@ priv fn paint_layer(
         }
         for _ in 0..groups { l.restore() }
         open.base = base
+        open.outside = outside_before
     }
 }
 
@@ -361,6 +386,19 @@ priv fn whole_px(r: RectF) -> RectF {
     RectF { x, y, w: r.right().ceil() - x, h: r.bottom().ceil() - y }
 }
 
+/// Whether nothing that fragment `i` and what is in it draw can show, because all of it lies outside
+/// of the clip around it. Most rows of a long table that scrolls are such.
+priv fn is_cut_away(open: Open, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
+    let at = p.places[i]
+    let clip = p.clips[at.clip.to_u64()]
+    if clip.depth <= open.outside || at.below & SPILLS != 0 { return false }
+    let ink = tree.ink(i)
+    let x = at.x.add(ink.x).to_f64().to_f32()
+    let y = at.y.add(ink.y).to_f64().to_f32()
+    let r = clip.shape.rect
+    y - p.reach > r.bottom() || y + ink.h.to_f64().to_f32() + p.reach < r.y || x - p.reach > r.right() || x + ink.w.to_f64().to_f32() + p.reach < r.x
+}
+
 priv fn is_needed(phase: Phase, below: u8) -> bool {
     match phase {
         .Floats => below & FLOATS != 0
@@ -385,12 +423,12 @@ priv fn paint_below(
         let at = p.places[c]
         if at.layer != 0 || !is_needed(phase, at.below) { continue }
         // What an ellipsis stands for or a collapsed row holds keeps its place but does not show.
-        if tree.fragments[c].edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) != 0 { continue }
+        if tree.fragments[c].edges & (nt.layout.CUT_OFF | nt.layout.HIDDEN) != 0 || is_cut_away(open, tree, p, c) { continue }
         match tree.fragments[c].kind {
             .Text => {
                 if phase == .Foreground {
                     switch_clip(mut l, mut open, p, at.clip)
-                    paint_text(mut l, styles, tree, p.decors, c, at, p.dpr, false)
+                    paint_text(mut l, styles, tree, p.decors, c, at, false)
                 }
             }
             .Line => {
@@ -621,7 +659,7 @@ priv fn letters_in(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u6
     let todo: Vec<u32> = [i.to_u32()]
     while todo.len() > 0 {
         let k = (todo.pop() ?? 0).to_u64()
-        if tree.fragments[k].kind == .Text { paint_text(mut l, styles, tree, p.decors, k, p.places[k], p.dpr, true) }
+        if tree.fragments[k].kind == .Text { paint_text(mut l, styles, tree, p.decors, k, p.places[k], true) }
         let first = tree.fragments[k].first_child.to_u64()
         let n = tree.fragments[k].child_count.to_u64()
         for back in 0..n { todo.push((first + n - 1 - back).to_u32()) }
@@ -637,8 +675,9 @@ priv fn paint_replaced(
     let id = tree.fragments[i].style
     if styles.hides_content(id) { return }
     if kind == .Image {
-        for d in p.svgs {
-            if d.fragment.to_u64() != i { continue }
+        let row = svg_at(p.svgs, i.to_u32())
+        if row < p.svgs.len() && p.svgs[row].fragment.to_u64() == i {
+            let d = p.svgs[row]
             let at = rect_at(p.places[i], tree.fragments[i].rect).pixel_snapped()
             switch_clip(mut l, mut open, p, p.places[i].clip)
             l.save()
@@ -705,6 +744,17 @@ priv fn paint_foreign(
     }
     l.restore()
     open.base = base
+}
+
+/// The first drawing that is not before fragment `i`. They are in the order of the fragments.
+priv fn svg_at(all: Vec<SvgDrawing>, i: u32) -> u64 {
+    let from: u64 = 0
+    let to = all.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if all[middle].fragment < i { from = middle + 1 } else { to = middle }
+    }
+    from
 }
 
 /// TextFragmentPainter::PaintSymbol.

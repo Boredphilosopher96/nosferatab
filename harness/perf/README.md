@@ -123,3 +123,10 @@ node harness/perf/cost.mjs --base old/nosferatab --head out/nosferatab
 - **On very slow machines** the React page can fail to load, since the browser stops a script after 15 s. The check says so.
 
 With `--base` and `--head` it compares two programs instead, and only reports. `--max-growth 5` makes it fail.
+
+`load-cost.mjs` counts one load of a small shop page over CDP: its style sheet, script, images and two JSON
+answers. With a limit it fails, so work that slips into every page can't stay unseen:
+
+```sh
+node harness/perf/load-cost.mjs out/nosferatab --limit 32
+```

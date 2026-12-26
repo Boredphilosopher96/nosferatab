@@ -1,0 +1,216 @@
+/// The slow way of inserting nodes, for parses that sanitize or that fill a page's tree at a given place.
+/// The tree builder works as always, but some of its nodes never get into the tree: they are bare and
+/// detached, and only their places are known. After Blink's html_construction_site.cc.
+namespace nt.html
+
+/// A node that is not in the tree. Without a place it was just made.
+@derive(Copy)
+priv struct Absent {
+    node: nt.base.NodeId
+    fate: Fate
+    place: Option<Place>
+}
+
+priv struct Extra {
+    /// Whether nodes go through this file.
+    is_on: bool
+    sanitizer: Option<Sanitizer>
+    /// Whether the scripts of a fragment may run.
+    runs_scripts: bool
+    /// Children of the builder's root go in front of this one, or to the end.
+    before: nt.base.NodeId
+    /// Set when `before` is gone from the root, so that a node had nowhere to go.
+    is_lost: bool
+    /// Whether the tree is one that scripts see while it grows.
+    is_live: bool
+    /// Whether the page defined custom elements. A live parse then stops behind each start tag that could be one.
+    has_custom: bool
+    is_paused: bool
+    absent: Vec<Absent>
+    by_node: std.Map<u32, u64>
+}
+
+priv fn no_extra() -> Extra {
+    Extra { is_on: false, sanitizer: .None, runs_scripts: false, before: nt.base.NodeId.none(), is_lost: false, is_live: false, has_custom: false, is_paused: false, absent: [], by_node: std.Map.new<u32, u64>() }
+}
+
+/// How a fragment or document from a script is parsed.
+pub struct Treatment {
+    pub shadow_roots: bool
+    pub run_scripts: bool
+    pub sanitizer: Option<Sanitizer>
+}
+
+pub struct Parsed {
+    pub root: nt.base.NodeId
+    /// A fragment with what the sanitizer took out, to be freed, or none.
+    pub waste: nt.base.NodeId
+}
+
+priv fn treat(mut b: Builder, mut how: Treatment) {
+    b.shadow_roots = how.shadow_roots
+    b.extra.runs_scripts = how.run_scripts
+    b.extra.sanitizer = std.mem.take(mut how.sanitizer)
+    b.extra.is_on = b.extra.sanitizer.is_some()
+}
+
+/// Puts all absent nodes under one fragment. None if there are none.
+priv fn gather_waste(mut b: Builder, mut s: Sink) -> nt.base.NodeId fails { nt.dom.Error } {
+    if b.extra.absent.len() == 0 { return nt.base.NodeId.none() }
+    let bin = s.doc.create_plain(.Fragment, nt.base.Atom.none())?
+    let was = s.doc.set_quiet(true)
+    for a in b.extra.absent { put(mut s.doc, end_of(bin), a.node) }
+    let _ = s.doc.set_quiet(was)
+    b.extra.absent.clear()
+    bin
+}
+
+@inline priv fn end_of(parent: nt.base.NodeId) -> Place { Place { parent, before: nt.base.NodeId.none() } }
+
+priv fn absent_at(b: Builder, node: nt.base.NodeId) -> Option<u64> {
+    if b.extra.absent.len() == 0 { return .None }
+    (try b.extra.by_node.get(node.raw)).ok()
+}
+
+priv fn is_replaced(b: Builder, node: nt.base.NodeId) -> bool { match absent_at(b, node) { .Some(i) => b.extra.absent[i].fate == .Replace, .None => false } }
+
+priv fn fate_in(b: Builder, ns: nt.dom.Ns, name: nt.base.Atom) -> Fate {
+    match b.extra.sanitizer {
+        .Some(s) => {
+            let fate = fate_of(s, ns, name)
+            // The contents of a template are no children that could take its place.
+            if fate == .Replace && ns == .Html && name == nt.base.names.TEMPLATE { .Drop } else { fate }
+        }
+        .None => .Keep
+    }
+}
+
+/// The entry at `i` of the stack leaves it while others above stay. What is replaced with its children
+/// right inside of it goes on behind it.
+priv fn leave_early(mut b: Builder, i: u64) {
+    if i == 0 { return }
+    let into = b.open[i].into
+    for k in i + 1..b.open.len() {
+        if absent_at(b, b.open[k].node) is .Some(at) {
+            if b.extra.absent[at].place is .Some(p) && p.parent == into && p.before.is_none() { b.extra.absent[at].place = .Some(end_of(b.open[i - 1].into)) }
+        }
+    }
+}
+
+/// Where a node for `at` really goes, once elements that are replaced with their children are left out.
+/// None if that place is gone.
+priv fn real_place(mut b: Builder, d: nt.dom.Doc, at: Place) -> Option<Place> {
+    let place = at
+    let steps: u64 = 0
+    while absent_at(b, place.parent) is .Some(i) {
+        if b.extra.absent[i].fate != .Replace { break }
+        let .Some(outer) = b.extra.absent[i].place else { break }
+        place = outer
+        steps += 1
+        if steps > 2 * MAX_DEPTH { return .None }
+    }
+    if place.before.is_none() {
+        if place.parent != b.root || b.extra.before.is_none() { return .Some(place) }
+        if d.node(b.extra.before).parent != b.root {
+            b.extra.is_lost = true
+            return .None
+        }
+        return .Some(Place { parent: b.root, before: b.extra.before })
+    }
+    if d.node(place.before).parent == place.parent { .Some(place) } else { .None }
+}
+
+/// Whether a tree that hangs from an absent node has this one, so that nobody can see it.
+priv fn is_hidden(b: Builder, d: nt.dom.Doc, node: nt.base.NodeId) -> bool { b.extra.absent.len() > 0 && absent_at(b, d.group_root(node)).is_some() }
+
+/// [[put]] for a node of any fate.
+priv fn put_node(mut b: Builder, mut d: nt.dom.Doc, at: Place, node: nt.base.NodeId) {
+    if !b.extra.is_on { return put(mut d, at, node) }
+    if absent_at(b, node) is .Some(i) {
+        b.extra.absent[i].place = .Some(at)
+        if b.extra.absent[i].fate != .Replace {
+            // What is taken out needs a place too, or the stream is lost.
+            let _ = real_place(mut b, d, at)
+            return
+        }
+        // What it got before it had a place follows it there.
+        let child = d.node(node).first
+        while !child.is_none() {
+            put_real(mut b, mut d, at, child)
+            if d.node(node).first == child { return }
+            child = d.node(node).first
+        }
+        return
+    }
+    put_real(mut b, mut d, at, node)
+}
+
+priv fn put_real(mut b: Builder, mut d: nt.dom.Doc, at: Place, node: nt.base.NodeId) {
+    let .Some(place) = real_place(mut b, d, at) else {
+        // The parse is over then, and what is in the tree stays.
+        return if !b.extra.is_lost { d.detach(node) }
+    }
+    if d.kind(place.parent) == .Document && !can_enter_document(d, place.parent, node) { return d.detach(node) }
+    if b.extra.is_live && is_hidden(b, d, place.parent) {
+        let was = d.set_quiet(true)
+        put(mut d, place, node)
+        let _ = d.set_quiet(was)
+        return
+    }
+    put(mut d, place, node)
+}
+
+/// A document takes no text and only one element.
+priv fn can_enter_document(d: nt.dom.Doc, document: nt.base.NodeId, node: nt.base.NodeId) -> bool {
+    let kind = d.kind(node)
+    if kind == .Text { return false }
+    if kind != .Element { return true }
+    let at = d.node(document).first
+    while !at.is_none() {
+        if d.kind(at) == .Element { return false }
+        at = d.node(at).next
+    }
+    true
+}
+
+/// Makes an element with what the sanitizer leaves of it, not yet in any place.
+priv fn make_careful(mut b: Builder, mut s: Sink, name: nt.base.Atom, ns: nt.dom.Ns, mut attrs: Vec<nt.dom.Attr>) -> Open fails { nt.dom.Error } {
+    let facts = facts_of(name, ns, find_attr(attrs, nt.base.names.ENCODING) ?? "")
+    let fate = fate_in(b, ns, name)
+    if fate != .Keep {
+        attrs.clear()
+        let node = s.doc.create_element(name, ns)?
+        b.extra.by_node.insert(node.raw, b.extra.absent.len())
+        b.extra.absent.push(Absent { node, fate, place: .None })
+        return Open { node, into: opened(s.doc, node, name, ns).into, name, ns, facts }
+    }
+    if b.extra.sanitizer is .Some(rules) { clean_attrs(rules, s.names, ns, name, mut attrs) }
+    let node = s.doc.create_element_with(mut s.names, name, ns, mut attrs)?
+    Open { node, into: opened(s.doc, node, name, ns).into, name, ns, facts }
+}
+
+priv fn insert_careful(mut b: Builder, mut s: Sink, at: Place, mut t: Tag, ns: nt.dom.Ns, is_void: bool) -> nt.base.NodeId fails { nt.dom.Error } {
+    let o = make_careful(mut b, mut s, t.name, ns, mut t.attrs)?
+    if t.name == nt.base.names.SCRIPT && b.context.is_some() && !b.extra.runs_scripts { s.doc.set_flag(o.node, nt.dom.STARTED, true) }
+    put_node(mut b, mut s.doc, at, o.node)
+    if !is_void { push(mut b, o) }
+    o.node
+}
+
+priv fn add_text_careful(mut b: Builder, mut s: Sink, at: Place, text: view str) fails { nt.dom.Error } {
+    let .Some(place) = real_place(mut b, s.doc, at) else { return }
+    if s.doc.kind(place.parent) == .Document { return }
+    let prev = if place.before.is_none() { s.doc.node(place.parent).last } else { s.doc.node(place.before).prev }
+    let was = if b.extra.is_live && is_hidden(b, s.doc, place.parent) { Option.Some(s.doc.set_quiet(true)) } else { Option.None<bool> }
+    if !prev.is_none() && s.doc.kind(prev) == .Text { s.doc.push_text(prev, text) }
+    else {
+        let node = s.doc.create_text(.Text, text.to_owned())?
+        put(mut s.doc, place, node)
+    }
+    if was is .Some(quiet) { let _ = s.doc.set_quiet(quiet) }
+}
+
+// Nobody asks about what is in front of the `html` element, as in Blink.
+
+priv fn keeps_comments(b: Builder) -> bool { match b.extra.sanitizer { .Some(s) => s.keeps_comments, .None => true } }
+priv fn keeps_instruction(b: Builder, target: nt.base.Atom) -> bool { match b.extra.sanitizer { .Some(s) => allows_instruction(s, target), .None => true } }
