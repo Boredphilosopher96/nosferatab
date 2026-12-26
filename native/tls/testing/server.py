@@ -51,7 +51,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/redirect": self.answer(b"moved", 302, [("Location", "/hello"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
         elif path == "/gzip": self.answer(gzip.compress(b"x" * 10000), headers=[("Content-Encoding", "gzip")])
         elif path == "/deflate": self.answer(zlib.compress(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
-        elif path == "/bare": self.answer(zlib.compress(b"x" * 10000, wbits=-15), headers=[("Content-Encoding", "deflate")])
+        elif path == "/bare": self.answer(bare_deflate(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
         elif path == "/unasked": self.answer(b"packed?", headers=[("Content-Encoding", "made-up")])
         elif path == "/big": self.answer(b"0123456789abcdef" * (BIG // 16))
         elif path == "/slow":
@@ -69,6 +69,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else: self.answer(b"hello", headers=[("Content-Type", "text/plain"), ("X-Name", "caf\u00e9")])
 
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_OPTIONS = handle_any
+
+def bare_deflate(data):
+    # zlib.compress takes no wbits before Python 3.11, and macOS has 3.9.
+    c = zlib.compressobj(wbits=-15)
+    return c.compress(data) + c.flush()
+
 
 def certificate(folder, name, alt):
     config = os.path.join(folder, name + ".cnf")
