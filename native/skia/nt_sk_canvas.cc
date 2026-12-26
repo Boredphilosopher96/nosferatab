@@ -419,17 +419,6 @@ void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
   }
   draw(k, paint);
 }
-// As draw_stroke of nt_sk.cc: dashes get finer with the scale, without a limit.
-void stroke_path(SkCanvas &k, const SkPath &path, SkPaint p) {
-  constexpr float kFinest = 1000;
-  if (!p.getPathEffect() || k.getTotalMatrix().getMaxScale() <= kFinest) return k.drawPath(path, p);
-  SkPathBuilder outline;
-  if (!skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(kFinest, kFinest))) return;
-  p.setPathEffect(nullptr);
-  p.setStyle(SkPaint::kFill_Style);
-  k.drawPath(outline.detach(), p);
-}
-
 constexpr size_t kMaxStates = 4096;
 
 // Pixels of a new bitmap are clear, and leaving them alone saves the memory until something is drawn.
@@ -504,7 +493,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     case kFillRect: if (!s.fill.nothing) shape(c, paint_of(s, s.fill), false, [&](SkCanvas &k, const SkPaint &q) { k.drawRect(rect_at(p, 0), q); }); break;
     case kStrokeRect:
       if (!s.stroke.nothing) shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) {
-        if (q.getPathEffect()) stroke_path(k, SkPath::Rect(rect_at(p, 0)), q); else k.drawRect(rect_at(p, 0), q);
+        if (q.getPathEffect()) nt_sk_draw_stroke(k, SkPath::Rect(rect_at(p, 0)), q); else k.drawRect(rect_at(p, 0), q);
       });
       break;
     case kFillPath: {
@@ -524,7 +513,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
         break;
       }
       SkPath path = path_at(p, 0, n, SkPathFillType::kWinding);
-      shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) { stroke_path(k, path, q); });
+      shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) { nt_sk_draw_stroke(k, path, q); });
       break;
     }
     case kClip: k.clipPath(path_at(p, 1, n, word(p, 0) ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding), SkClipOp::kIntersect, true); break;
@@ -692,7 +681,11 @@ int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line
   s.dash_offset = line[4];
   if (dashes) s.dash = std::make_shared<const std::vector<float>>(dash, dash + dashes);
   SkPathBuilder outline;
-  skpathutils::FillPathWithPaint(path_at(path, 0, len / 4, SkPathFillType::kWinding), line_of(s), &outline);
+  SkPath shape = path_at(path, 0, len / 4, SkPathFillType::kWinding);
+  SkPaint paint = line_of(s);
+  float finest = std::min(nt_sk_finest(shape, paint), 1.f);
+  if (!(finest > 0)) return 0;
+  skpathutils::FillPathWithPaint(shape, paint, &outline, nullptr, SkMatrix::Scale(finest, finest));
   return outline.detach().contains(x, y);
 }
 
