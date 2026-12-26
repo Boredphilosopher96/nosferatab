@@ -9,6 +9,12 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#include <unistd.h>
+// Not in a public header. native/guard/nt_guard.c says more about it.
+extern "C" int csops(pid_t pid, unsigned int what, void *out, size_t out_len);
+#endif
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -924,8 +930,38 @@ std::string library_path() {
   std::string path = real.get();
   return path.substr(0, path.rfind('/') + 1) + kName;
 }
+#ifdef __APPLE__
+// tools/sign-mac.sh lets the program load a library that isn't Apple's, since a signature without a name can't
+// vouch for another one. So the signed program checks itself that this is the library it was built with. Someone
+// with this user's rights could still exchange the file between the check and the loader's own look at it.
+bool is_ours(const std::string &path) {
+  uint32_t flags = 0;
+  // CS_STATUS and CS_RUNTIME. Without the second one nobody trusts the program with anything yet.
+  if (csops(getpid(), 0, &flags, sizeof flags) == 0 && !(flags & 0x10000)) return true;
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  CC_SHA256_CTX hash;
+  CC_SHA256_Init(&hash);
+  std::vector<uint8_t> room(1 << 18);
+  for (size_t n; (n = fread(room.data(), 1, room.size(), f)) > 0;) CC_SHA256_Update(&hash, room.data(), CC_LONG(n));
+  const bool whole = !ferror(f);
+  fclose(f);
+  uint8_t sum[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(sum, &hash);
+  std::string text;
+  for (uint8_t b : sum) text += "0123456789abcdef"[b >> 4], text += "0123456789abcdef"[b & 15];
+  return whole && text == NT_GL_LIBRARY;
+}
+#else
+bool is_ours(const std::string &) { return true; }
+#endif
 bool Machine::load() {
-  void *library = dlopen(library_path().c_str(), RTLD_NOW | RTLD_LOCAL);
+  const std::string path = library_path();
+  if (!is_ours(path)) {
+    fprintf(stderr, "nosferatab: %s is not the library that this program was built with, so there is no WebGL\n", path.c_str());
+    return false;
+  }
+  void *library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!library) return false;
   using Function = void (*)();
   auto find = reinterpret_cast<Function (*)(const char *)>(dlsym(library, "nt_angle_find"));
@@ -1000,6 +1036,17 @@ bool Machine::post(std::function<void()> job, size_t bytes, bool wait) {
 
 extern "C" {
 
+size_t nt_sk_gl_library(uint8_t *out, size_t cap) {
+  {
+    std::lock_guard l(machine().lock);
+    if (!machine().allowed) return 0;
+  }
+  const std::unique_ptr<char, decltype(&free)> real(realpath(library_path().c_str(), nullptr), &free);
+  if (!real) return 0;
+  const size_t len = strlen(real.get());
+  memcpy(out, real.get(), std::min(len, cap));
+  return len;
+}
 void nt_sk_gl_allow(int32_t on) {
   std::lock_guard l(machine().lock);
   machine().allowed = on != 0;

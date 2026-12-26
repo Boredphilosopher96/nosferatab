@@ -68,7 +68,8 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| Not planned | WebGL, WebGPU, video playback, PDF, printing. The ledger reports them |
+| After that | WebGL 1, equal to Chromium's software drawing in every pixel of the map and chart libraries we tried. WebGL 2 comes next |
+| Not planned | WebGPU, video playback, PDF, printing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
@@ -698,8 +699,46 @@ three bitmaps and not hundreds.
 in a canvas through its SVG effects, which round otherwise. So both read the same parsed value, and
 `nt.paint.canvas_filter` writes words of its own for the canvas.
 
-Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
+Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL 2, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
+
+### WebGL
+
+**Chromium has a process and a graphics driver for WebGL. What do we need, without a GPU?** The same two layers
+that Chromium uses when it has none either: ANGLE turns OpenGL into Vulkan and checks calls as WebGL asks for,
+and SwiftShader is a Vulkan driver that compiles shaders for the CPU. Both come from the commits of the pinned
+Chromium and with its settings (`native/deps/gl`), because they decide each pixel, as Skia does elsewhere.
+
+They take 11 MB on Linux and more on a Mac, and most pages never ask for them. So they are a library of their own
+beside the program, `libnt_angle`, which the first context opens. A page without WebGL pays only for the disk.
+
+```mermaid
+flowchart LR
+  subgraph page thread
+    js["webgl_js.blood: checks arguments, keeps what scripts can ask back"] --> buf["Buffer of words"]
+    show["Page.show_canvas"]
+  end
+  subgraph WebGL's thread
+    run["nt_sk_gl.cc: checks every word"] --> angle[ANGLE] --> swift[SwiftShader]
+  end
+  buf -->|"full, a question, or the end of a task"| run
+  swift -->|"picture, once per frame"| show --> list["Display list, as an image"]
+```
+
+- **Why a buffer?** A map makes many hundred calls for a frame, and most answer nothing. A call that does answer, such as
+  `readPixels`, empties the buffer and waits. Everything else goes on while the other thread draws. What JavaScript
+  already knows, such as the bound texture, it answers alone.
+- **Why words and no pointers?** The words are the only way in. Names, sizes and ranges are checked behind them, so
+  the reading side can move to a process of its own one day without a change to the JavaScript side. That is how
+  Chromium's command buffer works. Today it runs in the page's process, inside the sandbox, so a flaw in ANGLE or
+  SwiftShader is a flaw of that process. `--no-webgl` closes this way for pages that one doesn't trust.
+- **Limits.** 16 contexts for a page, after which the oldest is lost, as in Chromium. 2 GB for all pictures, textures
+  and buffers, 256 MB of waiting calls, 4 MB for a shader. A drawing that takes 10 s ends WebGL for the process, since
+  nobody can stop compiled shader code halfway.
+- **On macOS** the sandbox opens this one file for code, and the signed program compares its checksum before it
+  loads it (`is_ours` in `nt_sk_gl.cc`).
+
+`NOSFERATAB_WEBGL_LIBRARY` names another library, for trying a new build of it.
 
 ### Markup from scripts
 

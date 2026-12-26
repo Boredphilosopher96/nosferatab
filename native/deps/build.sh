@@ -4,6 +4,8 @@
 #   native/v8/lib/libnt_v8.a       V8 with ICU and Temporal, behind nt_v8_*
 #   native/skia/lib/libnt_sk.a     Skia's CPU rasterizer and codecs, behind nt_sk_*, compiled from the
 #                                  commit and with the settings of Chromium: native/deps/skia
+#   native/skia/lib/libnt_angle.*  ANGLE and SwiftShader for WebGL, a library of its own that is opened
+#                                  when a page asks for it. native/deps/gl/build.sh builds it
 #   native/text/lib/libnt_text.a   HarfBuzz and ICU, behind nt_hb_* and nt_icu_*
 #   native/crypto/lib/libnt_crypto.a  BoringSSL's keys and ciphers at the commit of Chromium, behind nt_crypto_*
 #
@@ -208,12 +210,22 @@ skia_file() {
   "$cxx" -std=c++20 -O3 -DNDEBUG -w -fno-exceptions -fno-rtti -ffp-contract=off -fno-math-errno -fvisibility=hidden \
     -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
+# Unpacks the library that draws WebGL, and prints its checksum.
+unpacked_gl() {
+  local out=$native/skia/lib/libnt_angle.so
+  if [ $os = macos ]; then out=${out%.so}.dylib; fi
+  gunzip -c "$(file gl)" > "$out.part"
+  chmod 755 "$out.part"
+  mv "$out.part" "$out"
+  sha256 "$out" | cut -d' ' -f1
+}
 build_skia() {
-  local tmp=$1 src lib angle
+  local tmp=$1 src lib angle gl
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
   lib=$(skia_archive "$src" "$(skia_libs "$(unpacked_skia)")/libskia.a")
   angle=$(headers angle-headers /include/ /LICENSE)/include
-  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle"; done
+  gl=$(unpacked_gl)
+  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" "-DNT_GL_LIBRARY=\"$gl\"" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle"; done
   seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib"
 }
 build_text() {

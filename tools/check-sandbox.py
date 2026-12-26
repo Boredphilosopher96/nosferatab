@@ -91,6 +91,28 @@ check("a page in the working folder opens", good, said)
 # Long enough for V8's compilers.
 said, good = a.tool("evaluate", source="let s = 0; for (let i = 0; i < 3e7; i++) s = (s + i * 7) % 1000003; s")
 check("compiled JavaScript runs", good and said.strip().isdigit(), said)
+said, good = a.tool("evaluate", source="""(() => {
+  const g = document.createElement('canvas').getContext('webgl');
+  if (!g) return 'no context';
+  g.clearColor(0, 1, 0, 1);
+  g.clear(g.COLOR_BUFFER_BIT);
+  const p = g.createProgram();
+  const texts = ['void main() { gl_Position = vec4(0, 0, 0, 1); gl_PointSize = 9.0; }', 'void main() { gl_FragColor = vec4(0, 0, 1, 1); }'];
+  for (const [i, kind] of [g.VERTEX_SHADER, g.FRAGMENT_SHADER].entries()) {
+    const s = g.createShader(kind);
+    g.shaderSource(s, texts[i]);
+    g.compileShader(s);
+    g.attachShader(p, s);
+  }
+  g.linkProgram(p);
+  g.useProgram(p);
+  g.drawArrays(g.POINTS, 0, 1);
+  const c = new Uint8Array(8);
+  g.readPixels(150, 75, 1, 1, g.RGBA, g.UNSIGNED_BYTE, c);
+  g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, c.subarray(4));
+  return `${c}`;
+})()""")
+check("WebGL draws", good and "0,0,255,255,0,255,0,255" in said, said)
 said, good = a.tool("screenshot", path="shot.png")
 check("a screenshot is written", good and (work / "shot.png").exists(), said)
 said, good = a.tool("screenshot", path="shot.png")
@@ -115,7 +137,7 @@ if is_mac:
     if re.search(r"flags=\S*\bruntime\b", signature):
         given_up = subprocess.run(["codesign", "--display", "--entitlements", "-", "--xml", program], capture_output=True).stdout
         given_up = plistlib.loads(given_up) if given_up else {}
-        check("the signature gives up only what V8's compiler needs", given_up == {"com.apple.security.cs.allow-jit": True}, given_up)
+        check("the signature gives up only what V8's compiler and WebGL's library need", given_up == {"com.apple.security.cs.allow-jit": True, "com.apple.security.cs.disable-library-validation": True}, given_up)
         # Without System Integrity Protection macOS lets everybody give the loader orders, whatever a
         # program's signature says. Any other answer, or none, counts as protected.
         protection = subprocess.run(["csrutil", "status"], capture_output=True, text=True).stdout.strip()

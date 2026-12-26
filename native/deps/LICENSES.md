@@ -1,6 +1,6 @@
 # Licenses of the native libraries
 
-`native/deps/build.sh` downloads these and links them into the program. The versions are pinned in
+`native/deps/build.sh` downloads these and links them into the program, or into the library beside it that draws WebGL. The versions are pinned in
 `lock.txt`. A release of the program must carry the texts behind the links. All of them allow use in a
 program under the MIT license.
 
@@ -24,4 +24,9 @@ program under the MIT license.
 | ICU 78.2 and its data | skia-builder archive | Unicode License v3 |
 | BoringSSL at the commit of Chromium 161, without its TLS part | [google/boringssl](https://github.com/google/boringssl), compiled here | [Apache 2.0](https://github.com/google/boringssl/blob/main/LICENSE) |
 | In it: fiat-crypto | [mit-plv/fiat-crypto](https://github.com/mit-plv/fiat-crypto) | Apache 2.0, MIT or BSD 1-Clause |
+| ANGLE at the commit of Chromium 161, for WebGL | [google/angle](https://github.com/google/angle), built by `gl/build.sh` | [BSD 3-Clause](https://github.com/google/angle/blob/main/LICENSE) |
+| SwiftShader at the commit of Chromium 161, with Marl | [google/swiftshader](https://github.com/google/swiftshader) | [Apache 2.0](https://github.com/google/swiftshader/blob/master/LICENSE.txt) |
+| In it: Subzero on Linux, LLVM 10 on macOS | SwiftShader's `third_party` | University of Illinois/NCSA; Apache 2.0 with LLVM exception |
+| In both: SPIRV-Tools, SPIRV-Headers, Vulkan-Headers | [Khronos](https://github.com/KhronosGroup) | Apache 2.0 and MIT |
+| In ANGLE: volk, VulkanMemoryAllocator, zlib, Abseil | GitHub, see `gl/build.sh` | MIT, MIT, zlib, Apache 2.0 |
 | libcurl | The operating system's own copy | [curl license](https://curl.se/docs/copyright.html) |

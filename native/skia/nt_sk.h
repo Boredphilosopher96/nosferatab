@@ -131,6 +131,9 @@ NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality,
 /* WebGL. The first context opens a library beside the program, libnt_angle.so or .dylib, or the one that
  * NOSFERATAB_WEBGL_LIBRARY names. After nt_sk_gl_allow(0) there are no contexts. */
 NT_API void nt_sk_gl_allow(int32_t on);
+/* The path of that library without links. Returns its length, or 0 when there is none or WebGL is off, and writes
+ * what fits. */
+NT_API size_t nt_sk_gl_library(uint8_t *out, size_t cap);
 /* `attributes`: 1 alpha, 2 depth, 4 stencil, 8 antialias, 16 preserveDrawingBuffer. 0 when there can be none. */
 NT_API uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes);
 NT_API void nt_sk_gl_close(uint32_t context);
