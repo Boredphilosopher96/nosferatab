@@ -21,17 +21,16 @@ priv struct Builder {
 }
 
 /// The boxes of the whole document. Row 1 is the initial containing block. Writes `styles` only to
-/// intern the styles of anonymous boxes.
+/// intern the styles of anonymous boxes and of vertical text.
 pub fn build_boxes(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger) -> Boxes {
     let b = Builder { boxes: Boxes.new(), previous: BoxId.none(), images, lists: Lists.new(styles), raised: nt.base.NodeId.none(), picker: nt.base.NodeId.none() }
     b.boxes.by_node = Vec.filled(doc.bound(), BoxId.none())
     let root = doc.node(nt.dom.ROOT).first
     while !root.is_none() && doc.kind(root) != .Element { root = doc.node(root).next }
     let view_style = styles.anonymous(nt.style.INITIAL, .Block)
-    if !root.is_none() {
-        view_style = styles.with_direction(view_style, page_is_rtl(doc, styles, root))
-        view_style = styles.with_page_gutter(view_style, styles.of(root))
-    }
+    let page = if root.is_none() { view_style } else { page_style(doc, styles, root) }
+    view_style = styles.with_direction(view_style, styles.text_of(page).rtl)
+    if !root.is_none() { view_style = styles.with_page_gutter(view_style, styles.of(root)) }
     let top = b.boxes.add(BoxNode { node: nt.dom.ROOT, style: view_style, flags: NEW_CONTEXT | VIEWPORT | HOLDS_ABSOLUTE | HOLDS_FIXED, ..empty_box() })
     if !root.is_none() { add_element(mut b, doc, mut styles, mut ledger, root, top, 0) }
     // LayoutTreeBuilderForElement: what is in the top layer hangs off the LayoutView, in its order.
@@ -48,6 +47,8 @@ pub fn build_boxes(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.imag
         add_element(mut b, doc, mut styles, mut ledger, n, top, 0)
     }
     if !b.picker.is_none() { add_picker(mut b, doc, mut styles, mut ledger, top) }
+    let mode = styles.writing_mode(page)
+    turn_boxes(mut styles, mut b.boxes, mode, mut ledger)
     b.boxes
 }
 
@@ -61,9 +62,9 @@ priv fn is_in_hidden(doc: nt.dom.Doc, styles: nt.style.Styles, n: nt.base.NodeId
     false
 }
 
-/// The viewport and the root element are laid out in the direction of `body`, or in the root's own
-/// without one. HTMLHtmlElement::LayoutStyleForElement and PropagateStyleToViewport in Blink.
-priv fn page_is_rtl(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeId) -> bool {
+/// The style whose direction and writing mode count for the viewport and the root element: that of
+/// `body`, or the root's own without one. HTMLHtmlElement::LayoutStyleForElement and PropagateStyleToViewport in Blink.
+priv fn page_style(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeId) -> nt.base.StyleId {
     let from = styles.of(root)
     let at = if doc.node(root).ns == .Html && doc.node(root).name == nt.base.names.HTML { doc.node(root).first } else { nt.base.NodeId.none() }
     while !at.is_none() {
@@ -75,7 +76,7 @@ priv fn page_is_rtl(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.Node
         }
         at = n.next
     }
-    styles.text_of(from).rtl
+    from
 }
 
 /// The style that the box of the root element or of `body` in it is laid out with. The root has the
@@ -398,6 +399,10 @@ priv fn add_generated(
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
     }
+    if styles.box_of(style).display.is_list_item() {
+        let number = b.lists.number(doc, styles, node, which, style)
+        add_marker(mut b, doc, mut styles, node, which.marker(), style, number, id)
+    }
     b.lists.ends.clear()
     if b.lists.content(doc, styles, node, which, style) is .Some(t) { content = move t }
     if content.is_empty() { return }
@@ -413,7 +418,8 @@ priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.N
         for part in piece.text.split(nt.style.IMAGE_IN_CONTENT) {
             if !is_first {
                 image += 1
-                let plain = styles.anonymous(style, .Inline)
+                let c = content_image(b.images, styles, node, which, image)
+                let plain = styles.content_image(style, c is .Some(x) && !(x.image is .Url(_)))
                 attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
             }
             is_first = false
@@ -438,12 +444,12 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
     if s.float != .None && flags & OUT_OF_FLOW == 0 { flags = flags | FLOATING | NEW_CONTEXT }
     let is_loose = flags & (FLOATING | OUT_OF_FLOW) != 0
     match s.display {
-        .Inline => { if !is_loose {
+        .Inline | .InlineListItem => { if !is_loose {
             row.kind = .Inline
             flags = flags | INLINE_LEVEL
         } }
-        .InlineBlock => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
-        .FlowRoot => { flags = flags | NEW_CONTEXT }
+        .InlineBlock | .InlineFlowRootListItem => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
+        .FlowRoot | .FlowRootListItem => { flags = flags | NEW_CONTEXT }
         .Flex | .Grid => {
             flags = flags | NEW_CONTEXT
         }
@@ -462,15 +468,19 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
     if has_columns(styles, row) || is_spanning(styles, row) { flags = flags | NEW_CONTEXT }
     let contained = if can_clip { styles.box_containment(style) } else { 0 }
     if can_clip && (clips(s) || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || s.display is .Block | .ListItem && styles.flex_of(style).align_content != .Normal) { flags = flags | NEW_CONTEXT }
-    let inset = styles.surround_of(style).inset
-    // The size of an out-of-flow box is settled when all in flow is done.
-    if flags & OUT_OF_FLOW == 0 && (refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height)
-        || s.position == .Relative && (refers_to_container(inset.top) || refers_to_container(inset.bottom))) {
-        flags = flags | PERCENT_HEIGHT
-    }
+    if asks_height(styles, style, flags) { flags = flags | PERCENT_HEIGHT }
     if styles.anchor_use.names && nt.style.rare_value(styles, style, nt.css.prop.ANCHOR_NAME) is .Some(_) { flags = flags | IS_ANCHOR }
     row.flags = flags
     row
+}
+
+/// Whether a box with this style and these flags looks at the height of the one around it.
+priv fn asks_height(styles: nt.style.Styles, style: nt.base.StyleId, flags: u32) -> bool {
+    let s = styles.box_of(style)
+    let inset = styles.surround_of(style).inset
+    // The size of an out-of-flow box is settled when all in flow is done.
+    flags & OUT_OF_FLOW == 0 && (refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height)
+        || s.position == .Relative && (refers_to_container(inset.top) || refers_to_container(inset.bottom)))
 }
 
 /// `overflow` makes this a scroll container.
@@ -492,6 +502,15 @@ priv fn is_replaced(n: nt.dom.Node) -> bool {
     let name = n.name
     n.ns == .Html && (name == nt.base.names.IMG || name == nt.base.names.CANVAS || name == nt.base.names.VIDEO
         || name == nt.base.names.IFRAME || name == nt.base.names.EMBED)
+}
+
+/// Whose boxes are made without a look at `content`.
+priv fn is_control(n: nt.dom.Node) -> bool {
+    if n.ns != .Html { return false }
+    for x in [nt.base.names.INPUT, nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.METER, nt.base.names.PROGRESS, nt.base.names.FIELDSET] {
+        if n.name == x { return true }
+    }
+    false
 }
 
 priv fn add_element(
@@ -518,6 +537,9 @@ priv fn add_element(
         b.lists.end_quotes(styles, style, quotes)
         return
     }
+    let n = doc.node(node)
+    // What it holds is for pages without scripts. HTMLNoScriptElement::LayoutObjectIsNeeded.
+    if n.ns == .Html && n.name == nt.base.names.NOSCRIPT { return }
     let row = element_row(styles, mut ledger, node, style)
     let home = parent
     let justify = styles.flex_of(style).justify_self
@@ -530,7 +552,12 @@ priv fn add_element(
         attach(mut b, mut styles, row, parent)
         return
     }
-    if n.ns == .Html && n.name == nt.base.names.IMG && shows_alt(b.images, doc, node) {
+    let is_image = n.ns == .Html && n.name == nt.base.names.IMG
+    if (is_image || !is_replaced(n) && !is_control(n)) && styles.is_replaced(style) && !(is_image && is_broken(b.images, content_image(b.images, styles, node, .None, 1))) {
+        attach(mut b, mut styles, BoxNode { kind: .Replaced, text: 1, flags: row.flags | NEW_CONTEXT, ..row }, parent)
+        return
+    }
+    if is_image && (styles.is_replaced(style) || shows_alt(b.images, doc, node)) {
         add_alt(mut b, doc, mut styles, row, parent)
         return
     }
@@ -579,17 +606,20 @@ priv fn add_element(
     let inside = id
     if split is .Some(s) { inside = attach(mut b, mut styles, BoxNode { style: s.1, flags: ANONYMOUS | NEW_CONTEXT | PERCENT_HEIGHT, ..empty_box() }, id) }
     b.previous = BoxId.none()
-    let is_item = display == .ListItem
-    let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
+    // A `fieldset` is always a box of its own kind.
+    let is_item = display.is_list_item() && n.name != nt.base.names.FIELDSET
+    let number = if is_item { b.lists.number(doc, styles, node, .None, style) } else { 0 }
     let quotes = b.lists.quote_depth()
     b.lists.enter(doc, styles, node, style)
     if is_item { add_marker(mut b, doc, mut styles, node, .Marker, style, number, id) }
     if row.widget.has_editor() { add_editor(mut b, doc, mut styles, mut ledger, node, style, id) }
     else if row.widget == .Menu { add_choice(mut b, doc, mut styles, node, style, id) }
     else if row.widget is .Plain | .Check | .Slider | .File | .Date {
+        // Only fields of text, menus and `input` buttons take no `::before`: CanHaveGeneratedChildren in Blink.
         add_generated(mut b, doc, mut styles, mut ledger, node, .Before, id)
         add_parts(mut b, doc, mut styles, mut ledger, node, style, id)
         add_generated(mut b, doc, mut styles, mut ledger, node, .After, id)
+        b.lists.leave(node)
     }
     else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
     else if n.ns == .Html && n.name == nt.base.names.SELECT && row.widget == .None { add_base_select(mut b, doc, mut styles, mut ledger, node, style, id, depth) }

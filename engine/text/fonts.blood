@@ -100,7 +100,6 @@ pub struct Text {
     pub resets: u32
     sets: Vec<FontSet>
     set_ids: std.SecureMap<Vec<u8>, u32>
-    priv matches: std.SecureMap<Vec<u8>, Option<nt.base.FontId>>
     priv infos: std.SecureMap<InfoKey, FontInfo>
     /// How web fonts are adjusted. Row 0 adjusts nothing.
     adjusts: Vec<Adjust>
@@ -119,20 +118,21 @@ pub struct Text {
     lost: bool
     wanted: Vec<u32>
     priv scratch: Scratch
+    /// Whether a descent that was rounded down takes a px from the ascent. See [[Text.set_dpr]].
+    priv lends: bool
     /// Whether [[Text.prepare]] ran.
     priv prepared: bool
 }
 
 /// Pages choose what goes into these tables, so they are bounded and hashed with a secret key.
 pub const MAX_FONT_SETS: u64 = 4096
-priv const MAX_MATCHES: u64 = 4096
 priv const MAX_INFOS: u64 = 4096
 priv const MAX_FAMILIES: u64 = 256
 
 pub fn Text.new(key: std.crypto.SipKey) -> Text {
     Text {
-        key, resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
-        words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], names: Names.new(), next_face: 1, opened: [], lost: false, wanted: [], scratch: Scratch.new(), prepared: false
+        key, resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
+        words: Words.new(key), last_word: .None, plain: [], rules: [], faces: [], names: Names.new(), next_face: 1, opened: [], lost: false, wanted: [], scratch: Scratch.new(), lends: false, prepared: false
     }
 }
 
@@ -144,12 +144,23 @@ pub fn Text.trim(mut t: Text) -> bool {
     true
 }
 
+/// Chromium on Linux places letters between px from this scale on (`gfx::GetFontRenderParams`), and then
+/// rounds the ascent and descent of installed fonts in another way. Everything has to be laid out again after a change.
+pub fn Text.set_dpr(mut t: Text, dpr: f32) {
+    let lends = std.os.target() is .Linux && dpr >= 1.5
+    if t.lends == lends { return }
+    t.lends = lends
+    t.infos.clear()
+}
+
+/// Whether a font's ascent gives a px to a descent that was rounded down. See [[round_metrics]].
+pub fn Text.lends_to(t: Text, font: nt.base.FontId) -> bool { t.lends && !t.is_web(font) }
+
 /// Forgets everything but the page's web fonts.
 pub fn Text.reset(mut t: Text) {
     t.resets = t.resets.wrapping_add(1)
     t.sets.clear()
     t.set_ids.clear()
-    t.matches.clear()
     t.infos.clear()
     t.words.clear()
     t.plain.clear()
@@ -282,21 +293,15 @@ priv fn push_name(mut out: Vec<str>, family: str) {
 }
 
 /// `FontCache::GetFontData`: an installed family by name, or its alias.
-fn Text.match_name(mut t: Text, family: view str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
+fn match_name(family: view str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
     // CoreText keeps the names of system fonts, which start with a dot, to itself.
     if family.len() == 0 || family.byte(0) == '.' { return .None }
-    let key: Vec<u8> = []
-    push_style(mut key, style)
-    key.push_bytes(family)
-    if t.matches.index_of_slice_opt(key) is .Some(i) { return t.matches.values_view()[i] }
     let name: view str = if family == "BlinkMacSystemFont" { "system-ui" } else { family }
     let found = Shaper.match_family(name, style)
     if found is .None {
         let other = alias(family)
         if other != "" { found = Shaper.match_family(other, style) }
     }
-    if t.matches.len() >= MAX_MATCHES { t.matches.clear() }
-    t.matches.insert(key, found)
     found
 }
 
@@ -322,7 +327,7 @@ fn Text.candidate(mut t: Text, set: u64, i: u64) -> Option<Candidate> needs { Sh
             if names != "" {
                 found = t.first_match(names, style)
                 if found is .Some(_) { features = t.named_features(set, family) }
-            } else { found = t.match_name(plain_family(family), style) }
+            } else { found = match_name(plain_family(family), style) }
         } else {
             found = t.first_match(setting("standard", script), style)
             if found is .None { found = t.first_match(last_resorts(), style) }
@@ -348,7 +353,7 @@ fn Text.tuned(t: Text, set: u64, font: nt.base.FontId, settings: [Variation]) ->
 }
 
 fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
-    for n in names.split(",") { if t.match_name(n, style) is .Some(f) { return .Some(f) } }
+    for n in names.split(",") { if match_name(n, style) is .Some(f) { return .Some(f) } }
     .None
 }
 
@@ -399,9 +404,22 @@ pub fn Text.line_metrics(mut t: Text, set: FontSetId) -> LineMetrics needs { Sha
     if t.primary(set) is .Some(c) {
         let info = t.font_info(c.font, t.adjusted(size, c.adjust), c.adjust)
         if info.space_glyph == MISSING { info.metrics.space_width = t.other_space(set) ?? info.metrics.space_width }
+        if t.sets[set.raw.to_u64()].special is .Some(s) && s.orientation == .Upright {
+            // `ZeroInlineSize`: letters above each other are as long as they are high.
+            info.metrics.zero_width = if Shaper.has_char(c.font, '0') { t.height_of_zero(c, size) } else { t.adjusted(size, c.adjust) }
+        }
         return info.metrics
     }
     LineMetrics { ascent: 0, descent: 0, line_spacing: 0, x_height: 0.0, cap_height: 0.0, zero_width: 0.0, space_width: 0.0, avg_width: 0.0, max_width: 0.0, underline_offset: 0.0, underline_thickness: 0.0 }
+}
+
+priv fn Text.height_of_zero(mut t: Text, c: Candidate, size: f32) -> f32 needs { Shaper } {
+    let size = t.adjusted(size, c.adjust)
+    let m = t.font_info(c.font, size, c.adjust).metrics
+    let out: Vec<Glyph> = []
+    let run = Run { font: c.font, size, rtl: false, upright: true, script: nt.text.unicode.script_tag(nt.text.unicode.SCRIPT_LATIN) }
+    Shaper.shape(run, "0", Span { start: 0, end: 1, ascent: m.ascent.to_f32(), descent: m.descent.to_f32() }, "en-US", [], mut out)
+    if out.len() > 0 { out[0].advance } else { 0.0 }
 }
 
 /// How wide a space is when the first font has none, for tabs (`PrimarySimpleFontDataForTabSize`).
@@ -439,12 +457,12 @@ fn Text.font_info(mut t: Text, font: nt.base.FontId, size: f32, adjust: u32) -> 
     Shaper.shape(Run { font, size, rtl: false, script: nt.text.unicode.script_tag(nt.text.unicode.SCRIPT_LATIN) }, " ", Span { start: 0, end: 1 }, "en-US", [], mut space)
     let raw = Shaper.metrics(font, size)
     // SimpleFontData::PlatformInit in Blink. Skia measures another size instead.
-    if size == 0.0 { raw = FontMetrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0, cap_height: 0.0, zero_width: 0.0, underline_offset: 0.0, underline_thickness: 0.0 } }
+    if size <= 0.0 { raw = FontMetrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0, cap_height: 0.0, zero_width: 0.0, underline_offset: 0.0, underline_thickness: 0.0 } }
     let a = t.adjusts[adjust.to_u64()]
     if a.ascent is .Some(x) { raw.ascent = x * size }
     if a.descent is .Some(x) { raw.descent = x * size }
     if a.line_gap is .Some(x) { raw.line_gap = x * size }
-    let info = FontInfo { metrics: round_metrics(raw), space_glyph: MISSING }
+    let info = FontInfo { metrics: round_metrics(raw, t.lends_to(font)), space_glyph: MISSING }
     if space.len() > 0 {
         info.space_glyph = space[0].id
         info.metrics.space_width = space[0].advance
@@ -462,10 +480,15 @@ priv fn whole(x: f32) -> i32 {
     if x > 16777216.0 { 16777216 } else if x < -16777216.0 { -16777216 } else { x.to_i32() }
 }
 
-/// `FontMetrics::AscentDescentWithHacks` and `SimpleFontData::PlatformInit`
-priv fn round_metrics(m: FontMetrics) -> LineMetrics {
+/// `FontMetrics::AscentDescentWithHacks` and `SimpleFontData::PlatformInit`. With `lends`, the ascent gives
+/// a px to a descent that was rounded down.
+pub fn round_metrics(m: FontMetrics, lends: bool) -> LineMetrics {
     let ascent = round_half_up(m.ascent)
     let descent = round_half_up(m.descent)
+    if lends && descent < m.descent && ascent >= 1.0 {
+        ascent -= 1.0
+        descent += 1.0
+    }
     if m.tall_ascent { ascent += ((ascent + descent) * 0.15 + 0.5).floor() }
     LineMetrics {
         ascent: whole(ascent), descent: whole(descent)

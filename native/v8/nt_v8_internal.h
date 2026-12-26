@@ -129,6 +129,14 @@ struct Quick { uint32_t op, radii; };
 struct Loan {
   const nt_v8_tree_node *nodes = nullptr;
   size_t count = 0;
+  const nt_v8_element *elements = nullptr;
+  const nt_v8_attr *attrs = nullptr;
+  const uint8_t *values = nullptr;
+  uint32_t rules = 0;  // see nt_v8_lend_tree
+  // The nodes of one list: every `step`th of these numbers is an id.
+  const uint32_t *list = nullptr;
+  uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
+  size_t list_count = 0;
   const World *owner = nullptr;  // of the script
   uint32_t world = UINT32_MAX;
 };
@@ -155,15 +163,22 @@ struct Slot {
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
 
+// A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
+struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
   uint32_t id;
   bool main;  // the first of its group
+  bool worker = false;
   std::string name;
+  World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
+  std::vector<Clonable> clonable;
+  v8::Global<v8::Function> cloner;  // see nt_v8_mark_hosted
+  v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
@@ -189,11 +204,22 @@ struct Import {
 
 struct Place { std::string url, function; };
 
+// JavaScript's strings for the names of one page. The page keeps an atom and its text for good, so nothing
+// here ever goes out of date. A string is made when a script first reads the name.
+struct Names {
+  std::vector<v8::Global<v8::String>> plain, upper;  // by atom
+  // The other way, for the names of attributes that scripts ask for. An open table, by V8's own hash.
+  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}; };  // atom[1] is for HTML elements
+  std::vector<Asked> asked;
+  size_t asked_count = 0;
+};
+
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
+  Names names;
   std::unordered_map<uint64_t, Holders> object_holders;
   std::vector<uint64_t> dead_objects;
   std::vector<nt_v8_node> dead_nodes;
@@ -231,6 +257,7 @@ struct nt_v8_packet {
   std::vector<v8::CompiledWasmModule *> modules;
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
+  std::vector<std::unique_ptr<nt_v8_packet>> described;  // what `clone` said of objects
   ~nt_v8_packet();
 };
 
@@ -284,6 +311,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
@@ -294,6 +322,11 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   int32_t window = -1;
+  bool hosted = false;         // nt_v8_mark_hosted was called
+  int32_t location = -1;
+  uint32_t class_name = 0;     // the atom of `class`, the same in every page
+  v8::Global<v8::String> node_names[9];  // by nt.dom.Kind, of nodes without a name of their own
+  Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   std::vector<std::vector<Method *>> late;  // by group
@@ -320,6 +353,8 @@ struct nt_v8_rt {
   nt_v8_node made{};
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
+  bool shares = false;        // scripts of one page reach into another, as with frames
+  World *asked = nullptr;     // while such a runtime converts arguments: whose member is called
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
   Import import;  // the one taken last, for its texts
@@ -327,12 +362,14 @@ struct nt_v8_rt {
   Report taken;
   std::string lent;
   Attributes lent_attributes;
+  v8::Global<v8::FunctionTemplate> worker_scope;  // of a worker's global object, whose prototype is not the window's
   v8::Global<v8::ObjectTemplate> error_object;  // of DOMExceptions
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
+  bool dropped_much = false;  // since the last nt_v8_give_back
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -348,6 +385,13 @@ void nt_wake(nt_v8_rt *);
 inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
   if (!rt->iso) nt_wake(rt);
   return rt->iso;
+}
+
+// Scripts may run again after one was stopped. V8 may have thrown away all queued microtasks, which hosts
+// notice by the count.
+inline void nt_go_on(nt_v8_rt *rt) {
+  rt->iso->CancelTerminateExecution();
+  rt->stops = (rt->stops + 1) & 0x3fffffff;
 }
 
 // Entered around everything that is not already inside a host call of the right world.
@@ -373,7 +417,7 @@ struct Enter {
     if (!rt->watch.stopped) return;
     // All of the script has unwound, so later ones may run.
     rt->watch.stopped = false;
-    rt->iso->CancelTerminateExecution();
+    nt_go_on(rt);
   }
   Enter(const Enter &) = delete;
 

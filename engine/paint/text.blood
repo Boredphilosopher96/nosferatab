@@ -8,6 +8,8 @@ priv const MAX_DECORATIONS: u64 = 32
 /// A text piece on the page, and what its decorations need to know.
 @derive(Copy)
 priv struct Words {
+    /// Of the first font, across the line. A piece in another font has its lines in the same place.
+    height: i32
     x: f32
     /// Page y of the top of the text's box and of its baseline.
     top: nt.base.Lu
@@ -24,6 +26,19 @@ priv struct Words {
     count: u32
     /// For its web font. Its lines are drawn meanwhile.
     waits: bool
+    /// The text is written vertically. Everything here is then in the frame of [[turn_text]].
+    is_turned: bool
+    /// Where the lines are drawn, which is not along all of the text when they belong to a highlight.
+    line_x: f32
+    line_width: f32
+}
+
+/// Turns the page so that a vertical piece of text, whose box starts at `x`, `y`, can be drawn as if it
+/// were horizontal from the same corner. LineRelativeRect::ComputeRelativeToPhysicalTransform.
+priv fn turn_text(mut l: List, m: nt.css.WritingMode, x: nt.base.Lu, y: nt.base.Lu, size: nt.base.Size) {
+    let (x, y) = (x.to_f64(), y.to_f64())
+    if m == .SidewaysLr { l.transform(Matrix { m: [0.0, 1.0, x - y, -1.0, 0.0, x + y + size.h.to_f64(), 0.0, 0.0, 1.0] }) }
+    else { l.transform(Matrix { m: [0.0, -1.0, x + y + size.w.to_f64(), 1.0, 0.0, y - x, 0.0, 0.0, 1.0] }) }
 }
 
 priv fn put_glyphs(mut l: List, glyphs: [nt.text.Glyph], x: f32, y: f32) {
@@ -34,23 +49,51 @@ priv fn put_glyphs(mut l: List, glyphs: [nt.text.Glyph], x: f32, y: f32) {
     }
 }
 
-/// `black` draws only the shape of the text and its lines, for a background clipped to it.
+/// Letters above each other from `y` down. Answers where the next one goes.
+priv fn put_upright(mut l: List, glyphs: [nt.text.Glyph], x: f32, y: f32) -> f32 {
+    let pen: f32 = 0.0
+    for g in glyphs {
+        l.glyph(GlyphAt { id: g.id, x: x + g.dx, y: y + (pen + g.dy) })
+        pen += g.advance
+    }
+    y + pen
+}
+
+/// With `flat` all is in that color and without shadows: black for a background clipped to the text, or the
+/// color of `::selection`.
 priv fn paint_text(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, decors: Vec<Decor>, fragment: u64, at: Place
-    black: bool
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, fragment: u64, flat: Option<nt.base.Color>
 ) needs { nt.text.Shaper } {
+    let at = p.places[fragment]
+    let decors: view Vec<Decor> = p.decors
     let id = tree.fragments[fragment].style
     let text = styles.text_of(id)
     if text.visibility != .Visible { return }
     let piece = tree.pieces[tree.fragments[fragment].text.to_u64()]
-    if piece.glyph_count == 0 { return }
+    // Lines that run down the page don't show highlights yet.
+    let marks = if flat.is_some() || nt.style.is_vertical(styles.writing_mode(id)) { p.lights.spans.view_of()[0..0] } else { p.lights.on(tree.fragments[fragment]) }
+    if piece.glyph_count == 0 {
+        if marks.len() != 0 { paint_marked_break(mut l, styles, tree, p, fragment, marks) }
+        return
+    }
     // PhysicalBoxRect in text_fragment_painter.cc, which keeps the distances of the lines even.
     // Lines under the text don't follow, as OffsetFromDecoratingBox takes them back.
     let top = nt.base.Lu.from_px(at.frame.round()).add(at.y.sub(at.frame))
+    let mode = styles.writing_mode(id)
+    let is_turned = nt.style.is_vertical(mode)
     let baseline = top.add(piece.baseline)
+    let size = nt.base.Size { w: tree.fragments[fragment].rect.w, h: tree.fragments[fragment].rect.h }
+    if is_turned {
+        l.save()
+        turn_text(mut l, mode, at.x, top, size)
+        size = nt.base.Size { w: size.h, h: size.w }
+    }
+    let (x, width) = (at.x.to_f64().to_f32(), size.w.to_f64().to_f32())
     let w = Words {
-        x: at.x.to_f64().to_f32(), top, baseline, width: tree.fragments[fragment].rect.w.to_f64().to_f32()
-        root: at.baseline ?? at.y.add(piece.baseline), start: at.start, run: piece.run, font: smoothed(styles, id, piece.run.font), first: piece.first_glyph, count: piece.glyph_count, waits: piece.waits
+        height: size.h.round(), x, top, baseline, width, line_x: x, line_width: width
+        // Vertical text does without the decorating box. TextDecorationInfo::ResolveDecorationAt.
+        root: if is_turned { baseline } else { at.baseline ?? at.y.add(piece.baseline) }, start: if is_turned { at.x } else { at.start }
+        run: piece.run, font: smoothed(styles, id, piece.run.font), first: piece.first_glyph, count: piece.glyph_count, is_turned, waits: piece.waits
     }
     // The outermost element's lines are drawn first.
     let chain: [u32; 32] = [0; 32]
@@ -61,9 +104,12 @@ priv fn paint_text(
         n += 1
         d = decors[d.to_u64()].outer
     }
-    let shadows: Option<view nt.css.Value> = if black { .None } else { text_shadow_of(styles, id) }
-    let color = if black { nt.base.BLACK } else { text_color(styles, id) }
-    let paint: Option<nt.base.Color> = if black { .Some(nt.base.BLACK) } else { .None }
+    if marks.len() != 0 {
+        paint_marked(mut l, styles, tree, p, fragment, w, chain[0..n], marks)
+        return
+    }
+    let shadows: Option<view nt.css.Value> = if flat.is_some() { .None } else { text_shadow_of(styles, id) }
+    let color = flat ?? text_color(styles, id)
     if shadows is .Some(all) {
         let last = entry_count(all) - 1
         for i in 0..last + 1 {
@@ -72,24 +118,21 @@ priv fn paint_text(
     }
     let lines: u8 = 0
     for k in 0..n { lines |= styles.paint_of(decors[chain[k].to_u64()].style).decoration.lines }
-    for through in [false, true] {
-        let wanted = if through { nt.style.LINE_THROUGH } else { nt.style.UNDERLINE | nt.style.OVERLINE }
+    for wanted in [nt.style.UNDERLINE | nt.style.OVERLINE, nt.style.LINE_THROUGH] {
         if shadows is .Some(all) && lines & wanted != 0 {
             let last = entry_count(all) - 1
             for i in 0..last + 1 {
                 let .Some(s) = shadow_in(styles, id, entry(all, last - i)) else { continue }
                 if alpha(s.color) == 0 { continue }
-                // Lines lie within twice the font's size of the text.
-                let room = 2.0 * w.run.size
-                let bounds = RectF { x: w.x, y: w.top.to_f64().to_f32() - room, w: w.width, h: tree.fragments[fragment].rect.h.to_f64().to_f32() + 2.0 * room }
-                l.shadow_layer(s, bounds)
-                for k in 0..n { paint_lines(mut l, styles, tree, decors[chain[n - 1 - k].to_u64()], w, id, through, .Some(nt.base.BLACK)) }
+                l.shadow_layer(s, room_of(w, size.h))
+                for k in 0..n { paint_lines(mut l, styles, tree, decors[chain[n - 1 - k].to_u64()], w, id, wanted, .Some(nt.base.BLACK)) }
                 l.restore()
             }
         }
-        for k in 0..n { paint_lines(mut l, styles, tree, decors[chain[n - 1 - k].to_u64()], w, id, through, paint) }
-        if !through && alpha(color) != 0 { put_run(mut l, tree, w, color, .None) }
+        for k in 0..n { paint_lines(mut l, styles, tree, decors[chain[n - 1 - k].to_u64()], w, id, wanted, flat) }
+        if wanted != nt.style.LINE_THROUGH && alpha(color) != 0 { put_run(mut l, tree, w, color, .None) }
     }
+    if is_turned { l.restore() }
 }
 
 /// FontPlatformData::CreateSkFont in font_platform_data_mac.mm: the font as `OP_GLYPHS` has it.
@@ -102,6 +145,12 @@ fn smoothed(styles: nt.style.Styles, id: nt.base.StyleId, font: nt.base.FontId) 
         if v.is_kw(nt.css.kw.ANTIALIASED) { how = 1 } else if v.is_kw(nt.css.kw.NONE) { how = 2 }
     }
     nt.base.FontId { raw: font.raw | how << 30 }
+}
+
+/// Where text and its lines can draw. Lines lie within twice the font's size of the text.
+priv fn room_of(w: Words, height: nt.base.Lu) -> RectF {
+    let room = 2.0 * w.run.size
+    RectF { x: w.x, y: w.top.to_f64().to_f32() - room, w: w.width, h: height.to_f64().to_f32() + 2.0 * room }
 }
 
 priv fn text_shadow_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Option<view nt.css.Value> {
@@ -117,16 +166,27 @@ priv fn put_run(mut l: List, tree: nt.layout.Tree, w: Words, color: nt.base.Colo
     if w.waits { return }
     let from = w.first.to_u64()
     let end = from + w.count.to_u64()
+    let y = w.baseline.round().to_f32()
+    let down: f32 = 0.0
+    if w.run.upright {
+        // As kRotateCanvasUpright in shape_result_bloberizer.cc.
+        l.save()
+        let (px, py) = (w.x.to_f64(), y.to_f64())
+        l.transform(Matrix { m: [0.0, 1.0, px - py, -1.0, 0.0, px + py, 0.0, 0.0, 1.0] })
+    }
     while from < end {
         let to = std.num.min(end, from + MAX_GLYPHS)
         let count = (to - from).to_u32()
+        let glyphs = tree.glyphs.view_of()[from..to]
+        // The shadow turns with the letters, as it does in Chromium.
         match shadow {
             .Some(s) => l.shadow_glyphs(w.font, w.run.size, s, count)
             .None => l.glyphs(w.font, w.run.size, color, count)
         }
-        put_glyphs(mut l, tree.glyphs.view_of()[from..to], w.x, w.baseline.round().to_f32())
+        if w.run.upright { down = put_upright(mut l, glyphs, w.x, y + down) - y } else { put_glyphs(mut l, glyphs, w.x, y) }
         from = to
     }
+    if w.run.upright { l.restore() }
 }
 
 /// ComputeThickness and TextDecorationThickness::Resolve.
@@ -145,30 +205,49 @@ priv fn thickness_of(styles: nt.style.Styles, t: nt.style.Thickness, size: f32, 
     maxf(v, 1.0)
 }
 
-/// One element's lines along one piece of text: under and over it before the text is drawn, through
-/// it after. `paint` replaces the color of the lines.
+/// One element's lines along one piece of text, as far as they are among `wanted`: under and over it before
+/// the text is drawn, through it after. `paint` replaces the color of the lines.
 priv fn paint_lines(
-    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, d: Decor, w: Words, id: nt.base.StyleId, through: bool
+    mut l: List, styles: nt.style.Styles, tree: nt.layout.Tree, d: Decor, w: Words, id: nt.base.StyleId, wanted: u8
     paint: Option<nt.base.Color>
 ) needs { nt.text.Shaper } {
     let look = styles.paint_of(d.style).decoration
-    let wanted = if through { nt.style.LINE_THROUGH } else { nt.style.UNDERLINE | nt.style.OVERLINE }
-    if look.lines & wanted == 0 { return }
+    let lines = look.lines & wanted
+    if lines == 0 { return }
     // DecorationColorIncludingFallback.
     let own = if look.color == .CurrentColor { text_color(styles, d.style) } else { color_of(styles, d.style, look.color) }
     let color = paint ?? own
     // The lines keep one height along the whole element, set by the element's own font.
-    let size = styles.font_of(d.style).size
+    let size = styles.font_of(if w.is_turned { id } else { d.style }).size
     let ascent = if size == w.run.size { w.baseline.sub(w.top).round() } else { nt.text.Shaper.metrics(w.run.font, size).ascent.round().to_i32() }
     let thick = thickness_of(styles, look.thickness, size, w.run.font)
     let top = w.top.to_f64().to_f32()
-    let shift = w.x - (d.start ?? w.start).to_f64().to_f32()
-    if through {
+    let shift = w.line_x - (if w.is_turned { w.start } else { d.start ?? w.start }).to_f64().to_f32()
+    if lines & nt.style.LINE_THROUGH != 0 {
         let y = 2.0 * ascent.to_f32() / 3.0 - thick / 2.0
-        paint_line(mut l, look.style, RectF { x: w.x, y: top + y, w: w.width, h: thick }, (thick + 1.0).floor(), 0.0, shift, color)
+        paint_line(mut l, look.style, RectF { x: w.line_x, y: top + y, w: w.line_width, h: thick }, (thick + 1.0).floor(), 0.0, shift, color)
         return
     }
-    if look.lines & nt.style.UNDERLINE != 0 {
+    // Around a central baseline the lines keep clear of the em box. ComputeUnderlineOffsetForUnder.
+    if styles.has_central_baseline(id) {
+        let height = w.height
+        if size != w.run.size {
+            let m = nt.text.Shaper.metrics(w.run.font, size)
+            height = m.ascent.round().to_i32() + m.descent.round().to_i32()
+        }
+        if lines & nt.style.UNDERLINE != 0 {
+            let more = styles.resolve(styles.text_of(d.style).underline_offset, nt.base.Lu.from_f64(size.to_f64())) ?? nt.base.Lu.zero()
+            let below = nt.base.Lu.from_px(height).add(nt.base.Lu.from_f64(size.to_f64())).to_f64() / 2.0 + more.to_f64()
+            let line = RectF { x: w.line_x, y: top + below.floor().to_f32() + 1.0, w: w.line_width, h: thick }
+            paint_skipping(mut l, styles, tree, look.style, line, thick + 1.0, w, id, shift, color)
+        }
+        if lines & nt.style.OVERLINE != 0 {
+            let line = RectF { x: w.line_x, y: top - (height % 2).to_f32() - thick.floor(), w: w.line_width, h: thick }
+            paint_skipping(mut l, styles, tree, look.style, line, -(thick + 1.0), w, id, shift, color)
+        }
+        return
+    }
+    if lines & nt.style.UNDERLINE != 0 {
         // ComputeUnderlineOffsetAuto, then OffsetFromDecoratingBox.
         let auto = true
         let more: f32 = 0.0
@@ -179,12 +258,17 @@ priv fn paint_lines(
         let gap = if auto { maxi(1, (thick / 2.0).ceil().to_i32()) } else { 0 }
         let offset = (ascent + gap).to_f32() + more.round()
         let box = d.top ?? w.root.sub(nt.base.Lu.from_px(ascent))
+        if d.top.is_some() && nt.layout.trims_of(styles, d.style) & nt.layout.TRIM_START != 0 {
+            // `text-box-trim` lowers the top of an inline box, but not its line.
+            let m = nt.text.round_metrics(nt.text.Shaper.metrics(w.run.font, size), styles.text.lends_to(w.run.font))
+            box = box.sub(nt.base.Lu.from_px(m.ascent).sub(nt.layout.text_edge(styles, d.style, m).over))
+        }
         offset += box.sub(w.top).to_f64().to_f32()
-        let line = RectF { x: w.x, y: top + offset, w: w.width, h: thick }
+        let line = RectF { x: w.line_x, y: top + offset, w: w.line_width, h: thick }
         paint_skipping(mut l, styles, tree, look.style, line, thick + 1.0, w, id, shift, color)
     }
-    if look.lines & nt.style.OVERLINE != 0 {
-        let line = RectF { x: w.x, y: top - thick.floor(), w: w.width, h: thick }
+    if lines & nt.style.OVERLINE != 0 {
+        let line = RectF { x: w.line_x, y: top - thick.floor(), w: w.line_width, h: thick }
         paint_skipping(mut l, styles, tree, look.style, line, -(thick + 1.0), w, id, shift, color)
     }
 }
@@ -197,7 +281,7 @@ priv fn paint_skipping(
     let bounds = line_bounds(style, line, second, second)
     let base = w.baseline.round().to_f32()
     let through = styles.rare_inherited_of(id).get(nt.css.prop.TEXT_DECORATION_SKIP_INK) is .Some(v) && v.is_kw(nt.css.kw.NONE)
-    let skips = w.count.to_u64() <= MAX_GLYPHS && !through
+    let skips = w.count.to_u64() <= MAX_GLYPHS && !through && !w.run.upright
     if skips {
         l.save()
         l.clip_ink(w.run.font, w.run.size, bounds.y + 0.5, bounds.bottom() - 0.5, minf(line.h, 13.0), w.count)
