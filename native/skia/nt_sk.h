@@ -1,7 +1,7 @@
 /* C ABI over Skia's CPU rasterizer, shaped after the Raster service of nt.paint, plus what
  * native/text needs to know about fonts.
  *
- * Fonts and images live in tables of the process and are named by numbers from 1, so a wrong or
+ * Fonts and images live in tables of the process and are named by numbers, so a wrong or
  * old number draws nothing instead of touching freed memory. Every function may be called from any
  * thread at any time. Pixels are 8-bit premultiplied sRGB, in R G B A order. */
 #ifndef NT_SK_H
@@ -15,12 +15,12 @@ extern "C" {
 #define NT_API __attribute__((visibility("default")))
 
 typedef struct { float ascent, descent, leading, x_height, cap_height, underline_position, underline_thickness;
-                 uint32_t units_per_em, tall_ascent; } nt_sk_metrics;
+                 uint32_t units_per_em, tall_ascent;
+                 float em_ascent; /* the part of the em box above the baseline, 0 to 1 */ } nt_sk_metrics;
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
 typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
-typedef struct { uint32_t id, width, height, frames; } nt_sk_image_info;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
@@ -54,15 +54,46 @@ NT_API size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *out, size_t cap);
 /* Copies a table of the font to `out` and returns its size, or 0 when the font has none. */
 NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t cap);
 
-/* Copies the bytes, reads the size, and decodes on the first replay that needs it: PNG, JPEG,
- * WebP, GIF, BMP and ICO. Returns 0 when it is none of them. */
-NT_API int32_t nt_sk_image_add(const uint8_t *bytes, size_t len, nt_sk_image_info *out);
+/* Keeps a copy of a PNG, JPEG, WebP, GIF, BMP or ICO file under a number that the caller picks, in
+ * place of what had that number before. Returns 0 when it is none of them. `orientation` is EXIF's,
+ * 1..8. Pixels are made while a list is drawn, at about the size drawn, and up to 32 MB of them stay
+ * for the next drawing. */
+NT_API int32_t nt_sk_image_put(uint32_t image, const uint8_t *bytes, size_t len, uint32_t orientation);
 NT_API void nt_sk_image_drop(uint32_t image);
+/* Pages that share the process keep their images apart by the upper 16 bits of the number. Open gives
+ * a number that no open page has, or 0 when all are taken, and close drops the images of a page. */
+NT_API uint32_t nt_sk_page_open(void);
+NT_API void nt_sk_page_close(uint32_t page);
+/* Bytes of the pixels that stay. */
+NT_API size_t nt_sk_image_kept(void);
 
 /* Draws a display list as described in engine/paint/ops.blood. `stride` is in bytes. Returns 0,
  * when the list is malformed or the pixels are too few, and then leaves the pixels alone. With `across`,
  * it starts from nothing and draws tiles of that width, which overlap by 2 px, as Chromium does. */
+NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride);
+
+/* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
+ * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not
+ * allow the size. */
+NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque);
+/* Another bitmap with the same pixels, which are shared until one of the two changes. */
+NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
+NT_API void nt_sk_canvas_close(uint32_t canvas);
+/* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
+ * compares display lists then sees the change. The state of the context stays for the next list. For a
+ * malformed list it does nothing and returns 0. */
+NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t len);
+/* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4. */
+NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len);
+/* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
+ * writes what fits. */
+NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
+/* Whether a point is inside a path of nt.canvas, or on its line: width, cap, join, miter, dash offset. */
+NT_API int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y);
+NT_API int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y);
+/* Left, top, right and bottom of what the glyphs of a list cover, without what the canvas does to them. */
+NT_API void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t numbers);
 
 /* Encodes pixels as PNG, with zlib level 0..9. Returns the size of the file. When that is more than
  * `cap`, only the start was written. 0 is a failure. */
