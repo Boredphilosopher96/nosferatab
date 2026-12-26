@@ -49,6 +49,10 @@ typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t k
 typedef struct { uint64_t page, objects, events, web; uint32_t group; } nt_v8_page;
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, op; nt_v8_arg self; } nt_v8_call;
+/* The operation of a call that carries others, which waited until the host was needed. `self` is empty,
+ * and the arguments are those of all calls, each behind a head: `this`, with the number of arguments in
+ * `pad` and the operation in `handle`. There is no answer, and scripts must not run. */
+#define NT_V8_WAITING 0xffffffffu
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u
@@ -58,6 +62,8 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
 typedef int32_t (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
 
 typedef struct { uint64_t used, committed, external; } nt_v8_heap;
+/* A garbage collection that stopped the script. Began and ended so many ns ago; used bytes before and after. */
+typedef struct { uint64_t began, ended, before, after; uint32_t major, pad; } nt_v8_collection;
 /* `value` is what was thrown; the reader drops it. */
 typedef struct {
   nt_v8_val value;
@@ -82,6 +88,8 @@ NT_API void nt_v8_rt_free(nt_v8_rt *);
 NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
 /* Runs up to `max` of V8's own foreground tasks and returns how many ran. */
 NT_API int32_t nt_v8_pump(nt_v8_rt *, int32_t max);
+// The same for one task, but never waits for threads that still work.
+NT_API int32_t nt_v8_run_task(nt_v8_rt *);
 /* Stops the running script from any thread. It fails with "execution was terminated". */
 NT_API void nt_v8_terminate(nt_v8_rt *);
 /* A script that runs for longer than this without a pause is stopped, and the page reads of it from
@@ -92,7 +100,13 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
+// Collects if the heap is large and has grown by half since the last full collection.
+NT_API void nt_v8_tidy(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
+/* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
+NT_API int32_t nt_v8_take_collection(nt_v8_rt *, nt_v8_collection *out);
+/* The bytes that the whole process has from malloc now, V8's heap not included. Slow: for tests. */
+NT_API uint64_t nt_v8_malloced(void);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
 /* Who made the current host call: the name of the member, the innermost place in a script, and the
  * nearest caller in another file, if any. Walks the stack, so ask only when it matters. Returns 0 outside of a call. */
@@ -160,6 +174,10 @@ NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
 NT_API void nt_v8_packet_free(nt_v8_packet *);
+/* The bytes of a packet, which it keeps. 0 when it holds more than bytes. */
+NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
+/* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
+NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

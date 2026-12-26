@@ -68,6 +68,21 @@ pub struct ElementData {
     priv classes: Vec<nt.base.Atom>
     priv contents: nt.base.NodeId
     priv shadow: nt.base.NodeId
+    priv style: StyleState
+    /// Whether a script has changed `style` since the attribute was new.
+    priv was_styled: bool
+}
+
+/// Where the style of an element is said. Scripts set many properties before anything reads the text,
+/// so it is written only then. After `style_attribute_is_dirty_` of Blink's core/dom/element_data.h.
+@derive(Copy, Eq, Show)
+pub enum StyleState {
+    /// The `style` attribute has it, as text.
+    Text
+    /// A script's declarations have it, and the text says the same with fewer digits.
+    Same
+    /// The text is older than the declarations, or not there yet.
+    Ahead
 }
 
 /// One entry of the log that drives style invalidation, script execution, resource loading and
@@ -78,11 +93,15 @@ pub enum Change {
     Inserted { node: nt.base.NodeId }
     /// `next` is the sibling that followed the node, or none.
     Removed { parent: nt.base.NodeId, node: nt.base.NodeId, next: nt.base.NodeId }
-    AttrSet { node: nt.base.NodeId, name: nt.base.Atom }
+    /// `same` if it had this value already. Such a change can still do something, as setting the width of a
+    /// canvas clears it, but nothing about styles and boxes. False for `style`, whose text is rounded.
+    AttrSet { node: nt.base.NodeId, name: nt.base.Atom, same: bool }
     TextSet { node: nt.base.NodeId }
     /// A new element came with an event handler attribute such as `onclick`. Other attributes of a new
     /// element need no entry, because `Inserted` covers them.
     HandlerSet { node: nt.base.NodeId, name: nt.base.Atom }
+    /// Matches `:defined` or a `:state()` that it didn't before, or the other way round.
+    StateSet { node: nt.base.NodeId }
     /// An element of the document gained or lost a class or an id. Follows its `AttrSet`.
     Renamed { node: nt.base.NodeId, name: nt.base.Atom, is_id: bool }
 }
@@ -123,7 +142,7 @@ pub struct Doc {
     /// Sorted by node. Only controls whose value or selection has changed have a row.
     priv controls: Vec<Control>
     /// Sorted by node.
-    priv styles: Vec<ExactStyle>
+    priv internals: Vec<Said>
     priv ranges: Ranges
     priv index: Index
 }
@@ -140,7 +159,7 @@ priv fn blank(kind: Kind) -> Node {
 
 priv fn empty_element() -> ElementData {
     let none = nt.base.NodeId.none()
-    ElementData { attrs: [], id: nt.base.Atom.none(), classes: [], contents: none, shadow: none }
+    ElementData { attrs: [], id: nt.base.Atom.none(), classes: [], contents: none, shadow: none, style: .Text, was_styled: false }
 }
 
 /// One more than the highest node id so far, for a walk over all nodes, attached or not. Free ones
@@ -155,7 +174,7 @@ pub fn Doc.new() -> Doc {
     elements.push(empty_element())
     Doc {
         nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, texts: [""]
-        free_nodes: [], free_elements: [], free_texts: [], log: [], taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], styles: [], ranges: Ranges.new(), index: Index.new()
+        free_nodes: [], free_elements: [], free_texts: [], log: [], taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], internals: [], ranges: Ranges.new(), index: Index.new()
     }
 }
 
@@ -170,6 +189,9 @@ pub fn Doc.set_mode(mut d: Doc, mode: Mode) { d.mode = mode }
 
 /// One more than the largest id in use, for sizing side columns.
 pub fn Doc.bound(d: Doc) -> u64 { d.nodes.len() }
+
+/// Ids that wait for a new node.
+pub fn Doc.free_count(d: Doc) -> u64 { d.free_nodes.len() }
 
 pub fn Doc.handle(d: Doc, n: nt.base.NodeId) -> nt.base.NodeRef {
     nt.base.NodeRef { node: n, generation: d.generations[n.at()] }
@@ -371,6 +393,45 @@ priv fn parse_attr(mut e: ElementData, mut names: nt.base.Atoms, name: nt.base.A
     if name == nt.base.names.CLASS { e.classes = split_classes(mut names, value) }
 }
 
+pub fn Doc.style_state(d: Doc, n: nt.base.NodeId) -> StyleState {
+    let node = d.nodes[n.at()]
+    if node.kind != .Element { return .Text }
+    d.elements[node.data.to_u64()].style
+}
+
+pub fn Doc.set_style_state(mut d: Doc, n: nt.base.NodeId, state: StyleState) {
+    let row = element_row(mut d, n)
+    d.elements[row].style = state
+    d.elements[row].was_styled = true
+}
+
+/// Whether a script had changed the declarations before the present text of the attribute was set. Blink
+/// then has a mutable set, which it fills in another order.
+pub fn Doc.was_styled(d: Doc, n: nt.base.NodeId) -> bool {
+    let node = d.nodes[n.at()]
+    node.kind == .Element && d.elements[node.data.to_u64()].was_styled
+}
+
+/// Brings the `style` attribute up to date with the declarations, which is no change of the document.
+pub fn Doc.write_style(mut d: Doc, n: nt.base.NodeId, move text: str) {
+    let row = element_row(mut d, n)
+    d.elements[row].style = .Same
+    match d.elements[row].attrs.find_index({ a => a.name == nt.base.names.STYLE }) {
+        .Some(i) => { d.elements[row].attrs[i].value = move text }
+        .None => {
+            if d.index.is_on { note_old_attr(mut d, n, nt.base.names.STYLE) }
+            d.elements[row].attrs.push(Attr { name: nt.base.names.STYLE, value: move text })
+            if d.index.is_on { note_attr(mut d, n, nt.base.names.STYLE) }
+        }
+    }
+}
+
+/// Logs a change of the declarations. `old` is for observers.
+pub fn Doc.log_style(mut d: Doc, n: nt.base.NodeId, move old: Option<str>) {
+    if d.keeps_old { d.old.push(Old { at: d.log.len(), value: move old }) }
+    d.log.push(.AttrSet { node: n, name: nt.base.names.STYLE, same: false })
+}
+
 pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, name: nt.base.Atom, move value: str) {
     let node = d.nodes[n.at()]
     if node.kind != .Element { return }
@@ -381,57 +442,23 @@ pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, nam
     let had = if name == nt.base.names.CLASS { std.mem.take(mut d.elements[row].classes) } else { [] }
     parse_attr(mut d.elements[row], mut names, name, value)
     let at = d.elements[row].attrs.find_index({ a => a.name == name })
+    if name == nt.base.names.STYLE {
+        // The same text again keeps the declarations, and with them all digits of their numbers.
+        let is_same = if at is .Some(i) { d.elements[row].style == .Same && d.elements[row].attrs[i].value == value } else { false }
+        if !is_same { d.elements[row].style = .Text }
+    }
     if d.keeps_old {
         let before: Option<str> = if at is .Some(i) { .Some(d.elements[row].attrs[i].value.clone()) } else { .None }
         d.old.push(Old { at: d.log.len(), value: move before })
     }
+    let same = at is .Some(i) && name != nt.base.names.STYLE && d.elements[row].attrs[i].value == value
     match at {
         .Some(i) => { d.elements[row].attrs[i].value = move value }
         .None => { d.elements[row].attrs.push(Attr { name, value: move value }) }
     }
     if d.index.is_on { note_attr(mut d, n, name) }
-    d.log.push(.AttrSet { node: n, name })
+    d.log.push(.AttrSet { node: n, name, same })
     if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had_id, had) }
-}
-
-/// The declarations that a script gave an element, where its `style` attribute can't say them.
-priv struct ExactStyle { node: nt.base.NodeId, attr: str, text: str }
-
-/// Sets the `style` attribute to `attr`, and says what it stands for if reading it gives something else.
-/// Chromium writes `padding-top: 1px; padding-right: ; padding-bottom: ; padding-left: ;` for a
-/// `padding: var(--p)` whose top was changed.
-pub fn Doc.set_style(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, move attr: str, move exact: Option<str>) {
-    let (at, is_there) = style_place(d, n)
-    match move exact {
-        .Some(text) => {
-            let row = ExactStyle { node: n, attr: attr.clone(), text: move text }
-            if is_there { d.styles[at] = move row } else { let _ = try d.styles.insert(at, move row) }
-        }
-        .None => if is_there { let _ = try d.styles.remove(at) }
-    }
-    d.set_attr(mut names, n, nt.base.names.STYLE, move attr)
-}
-
-/// The declarations of the `style` attribute, as text that says all of them.
-pub fn Doc.style_text(d: Doc, n: nt.base.NodeId) -> Option<view str> {
-    let text = d.attr(n, nt.base.names.STYLE)?
-    if d.styles.len() > 0 {
-        let (at, is_there) = style_place(d, n)
-        // Something else may have written the attribute since.
-        if is_there && d.styles[at].attr == text { return .Some(d.styles[at].text) }
-    }
-    .Some(text)
-}
-
-/// The row of `n` or the place for it.
-priv fn style_place(d: Doc, n: nt.base.NodeId) -> (u64, bool) {
-    let lo: u64 = 0
-    let hi = d.styles.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if d.styles[mid].node.raw < n.raw { lo = mid + 1 } else { hi = mid }
-    }
-    (lo, lo < d.styles.len() && d.styles[lo].node == n)
 }
 
 pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
@@ -442,11 +469,15 @@ pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.elements[row].attrs[i].value.clone()) }) }
     if d.index.is_on { note_old_attr(mut d, n, name) }
     d.elements[row].attrs.retain({ a => a.name != name })
+    if name == nt.base.names.STYLE {
+        d.elements[row].style = .Text
+        d.elements[row].was_styled = false
+    }
     let had_id = d.elements[row].id
     let had = if name == nt.base.names.CLASS { std.mem.take(mut d.elements[row].classes) } else { [] }
     if name == nt.base.names.ID { d.elements[row].id = nt.base.Atom.none() }
     if d.index.is_on { note_attr(mut d, n, name) }
-    d.log.push(.AttrSet { node: n, name })
+    d.log.push(.AttrSet { node: n, name, same: false })
     if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had_id, had) }
 }
 
@@ -695,7 +726,7 @@ pub fn Doc.has_wrapper(d: Doc, top: nt.base.NodeId) -> bool {
 /// a host, or that JavaScript or the parser can reach.
 pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
     let t = d.nodes[top.at()]
-    if t.kind == .Free || t.kind == .Document || !d.parent_or_host(top).is_none() || d.has_wrapper(top) { return }
+    if t.kind == .Free || top == ROOT || !d.parent_or_host(top).is_none() || d.has_wrapper(top) { return }
     let all: Vec<nt.base.NodeId> = []
     let at = top
     while !at.is_none() {
@@ -704,8 +735,6 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
     }
     for id in all {
         let node = d.nodes[id.at()]
-        let (row, is_there) = style_place(d, id)
-        if is_there { let _ = try d.styles.remove(row) }
         if has_text(node.kind) {
             d.texts[node.data.to_u64()] = ""
             d.free_texts.push(node.data)
@@ -713,7 +742,10 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
             d.elements[node.data.to_u64()] = empty_element()
             d.free_elements.push(node.data)
         }
-        if node.kind == .Element { drop_control(mut d, id) }
+        if node.kind == .Element {
+            drop_control(mut d, id)
+            drop_said(mut d, id)
+        }
         d.nodes[id.at()] = blank(.Free)
         // A slot whose generation would wrap is retired, so that an old handle never matches.
         if d.generations[id.at()] < std.u32.MAX {

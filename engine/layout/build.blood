@@ -195,7 +195,10 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
     row.last = moved
     row.next = inner.next
     if inner.has(OUT_OF_FLOW | POSITIONED_BELOW) { row.flags = row.flags | POSITIONED_BELOW }
+    if inner.has(HIDES_HEIGHT) && !inner.has(OUT_OF_FLOW) { row.flags = row.flags | HIDES_HEIGHT }
     if inner.has(PERCENT_HEIGHT) { row.flags = row.flags | PERCENT_INSIDE }
+    row.flags = row.flags | (inner.flags & ANCHOR_BELOW)
+    b.boxes.is_shuffled = true
     b.boxes.rows[id.at()] = row
     b.boxes.rows.push(BoxNode { parent: id, next: BoxId.none(), ..inner })
     if !inner.node.is_none() && inner.pseudo == .None { b.boxes.by_node[inner.node.at()] = moved }
@@ -208,26 +211,25 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
 }
 
 /// Moves the inline-level children of a block into an anonymous block, because a block-level
-/// sibling is about to join them. Floats and out-of-flow boxes before the first of them stay.
+/// sibling is about to join them. Floats and out-of-flow boxes among them come along, also those
+/// before the first. LayoutBlockFlow::MakeChildrenNonInline in Blink.
 priv fn wrap_lines(mut b: Builder, mut styles: nt.style.Styles, parent: BoxId) {
-    let p = b.boxes.get(parent)
     let before = BoxId.none()
-    let earlier = BoxId.none()
-    let start = p.first
-    while !start.is_none() && !b.boxes.get(start).in_flow() {
-        earlier = before
-        before = start
-        start = b.boxes.get(start).next
+    let start = b.boxes.get(parent).first
+    if !start.is_none() && b.boxes.get(start).has(OUTSIDE_MARKER) {
+        // After a marker, Blink had the anonymous block from the start, and it took one of them in.
+        while !start.is_none() && !b.boxes.get(start).in_flow() {
+            let next = b.boxes.get(start).next
+            if start != b.boxes.get(parent).first && !next.is_none() && b.boxes.get(next).in_flow() { break }
+            before = start
+            start = next
+        }
     }
-    // After a marker, Blink had the anonymous block from the start, and it took one of them in.
-    if !earlier.is_none() && b.boxes.get(p.first).has(OUTSIDE_MARKER) {
-        start = before
-        before = earlier
-    }
+    let p = b.boxes.get(parent)
     let row = anonymous_row(b, mut styles, parent)
     row.first = start
     row.last = p.last
-    row.flags = ANONYMOUS | INLINE_CHILDREN | (p.flags & POSITIONED_BELOW)
+    row.flags = ANONYMOUS | INLINE_CHILDREN | (p.flags & (POSITIONED_BELOW | ANCHOR_BELOW | HIDES_HEIGHT))
     let id = BoxId { raw: b.boxes.rows.len().to_u32() }
     b.boxes.rows.push(row)
     let at = start
@@ -284,6 +286,11 @@ priv fn add_generated(
     if styles.box_of(style).display == .None { return }
     let id = attach(mut b, mut styles, row, parent)
     if id.is_none() { return }
+    if styles.is_anchored(style) {
+        // Its implicit anchor is the box of its element.
+        let up = b.boxes.of(node)
+        if !up.is_none() { b.boxes.mark_anchor(up) }
+    }
     let content = ""
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
@@ -314,7 +321,7 @@ priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.N
 priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: nt.base.NodeId, style: nt.base.StyleId) -> BoxNode {
     let s = styles.box_of(style)
     let row = BoxNode { node, style, ..empty_box() }
-    let flags: u16 = 0
+    let flags: u32 = 0
     match s.position {
         .Absolute | .Fixed => { flags = flags | OUT_OF_FLOW | NEW_CONTEXT }
         .Relative => { flags = flags | RELATIVE }
@@ -338,20 +345,23 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
         }
         .Table | .TableCell | .TableCaption => { flags = flags | NEW_CONTEXT }
         .InlineTable => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
-        _ => { if styles.container_axes(style) != 0 { flags = flags | NEW_CONTEXT } }
+        _ => { if styles.container_axes(style) != 0 || contains_layout(styles, style) { flags = flags | NEW_CONTEXT } }
     }
     if is_loose { flags = flags & ~INLINE_LEVEL }
+    if s.display is .Grid | .InlineGrid && styles.grid_of(style).rows.auto_run().is_some() { flags = flags | HIDES_HEIGHT }
     flags = flags | holding_flags(styles, style, row.kind == .Inline, false)
     row.flags = flags
     let can_clip = match part_of(styles, row) { .Section | .Row | .Col | .Colgroup => false, _ => row.kind == .Block }
     if has_columns(styles, row) || is_spanning(styles, row) { flags = flags | NEW_CONTEXT }
-    if can_clip && (clips(s) || s.display is .Block | .ListItem && styles.flex_of(style).align_content != .Normal) { flags = flags | NEW_CONTEXT }
+    let contained = if can_clip { styles.box_containment(style) } else { 0 }
+    if can_clip && (clips(s) || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || s.display is .Block | .ListItem && styles.flex_of(style).align_content != .Normal) { flags = flags | NEW_CONTEXT }
     let inset = styles.surround_of(style).inset
     // The size of an out-of-flow box is settled when all in flow is done.
     if flags & OUT_OF_FLOW == 0 && (refers_to_container(s.height) || refers_to_container(s.min_height) || refers_to_container(s.max_height)
         || s.position == .Relative && (refers_to_container(inset.top) || refers_to_container(inset.bottom))) {
         flags = flags | PERCENT_HEIGHT
     }
+    if styles.anchor_use.names && nt.style.rare_value(styles, style, nt.css.prop.ANCHOR_NAME) is .Some(_) { flags = flags | IS_ANCHOR }
     row.flags = flags
     row
 }
@@ -359,6 +369,15 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
 /// `overflow` makes this a scroll container.
 priv fn clips(s: nt.style.BoxGroup) -> bool {
     !(s.overflow_x == .Visible || s.overflow_x == .Clip) || !(s.overflow_y == .Visible || s.overflow_y == .Clip)
+}
+
+/// Whether the root element or `body` contains anything, which keeps `overflow` and the background of
+/// `body` from going to the page. ComputedStyle::ShouldApplyAnyContainment.
+pub fn is_contained_page(styles: nt.style.Styles, root: nt.base.StyleId, body: nt.base.StyleId) -> bool {
+    for id in [root, body] {
+        if (if styles.box_of(id).display == .Inline { styles.containment(id) & nt.style.CONTAINS_STYLE } else { styles.box_containment(id) }) != 0 { return true }
+    }
+    false
 }
 
 priv fn is_replaced(n: nt.dom.Node) -> bool {
@@ -375,6 +394,9 @@ priv fn add_element(
     let style = styles.of(node)
     let display = styles.box_of(style).display
     if display == .None { return }
+    let n = doc.node(node)
+    // SVGElement::LayoutObjectIsNeeded in Blink: outside a drawing a shape has nothing to show, nor has what is in it.
+    if n.ns == .Svg && n.name != nt.base.names.SVG { return }
     if depth >= MAX_BUILD_DEPTH {
         ledger.note(.Layout, .Visual, "layout.depth", node)
         return
@@ -383,8 +405,8 @@ priv fn add_element(
         add_children(mut b, doc, mut styles, mut ledger, node, style, parent, depth)
         return
     }
-    let n = doc.node(node)
     let row = element_row(styles, mut ledger, node, style)
+    let home = parent
     let justify = styles.flex_of(style).justify_self
     if justify != .Auto && justify != .Normal && !row.has(INLINE_LEVEL) && styles.box_of(b.boxes.get(parent).style).display == .Block {
         ledger.note(.Layout, .Visual, "css.justify-self.block", node)
@@ -403,18 +425,14 @@ priv fn add_element(
         row.kind = .Replaced
         row.flags = row.flags | NEW_CONTEXT
         let id = attach(mut b, mut styles, row, parent)
-        if n.ns == .Svg && !id.is_none() { add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth) }
+        if n.ns == .Svg && !id.is_none() && styles.has_foreign { add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth) }
         return
     }
     if n.ns == .Html {
         let widget = widget_of(doc, styles, mut ledger, node, style)
         if widget != .None { seal(mut row, widget) }
         if n.name == nt.base.names.FIELDSET && row.kind == .Block { row.flags = row.flags | NEW_CONTEXT }
-        let around = b.boxes.get(parent)
-        let has_items = styles.box_of(around.style).display is .Flex | .InlineFlex | .Grid | .InlineGrid
-        if n.name == nt.base.names.LEGEND && has_items && !around.node.is_none() && doc.node(around.node).name == nt.base.names.FIELDSET {
-            ledger.note(.Layout, .Visual, "layout.fieldset.items", node)
-        }
+        if n.name == nt.base.names.LEGEND && row.in_flow() { home = legend_home(b, doc, parent) }
     }
     // `overflow` on the root element, or else on `body`, scrolls the page instead of the element.
     if parent == VIEWPORT_BOX {
@@ -426,11 +444,17 @@ priv fn add_element(
         let s = styles.box_of(style)
         let root = styles.box_of(b.boxes.get(parent).style)
         let is_plain = s.display == .Block && row.in_flow()
-        if is_plain && !clips(root) && styles.flex_of(style).align_content == .Normal { row.flags = row.flags & ~NEW_CONTEXT }
+        if is_plain && !clips(root) && styles.flex_of(style).align_content == .Normal && !is_contained_page(styles, b.boxes.get(parent).style, style) { row.flags = row.flags & ~NEW_CONTEXT }
     }
     let before = b.previous
-    let id = attach(mut b, mut styles, row, parent)
+    let split: Option<(nt.base.StyleId, nt.base.StyleId)> = if n.ns == .Html && n.name == nt.base.names.FIELDSET && has_items(styles, style) && has_legend(doc, node) {
+        .Some(styles.split_container(style))
+    } else { .None }
+    if split is .Some(s) { row.style = s.0 }
+    let id = attach(mut b, mut styles, row, home)
     if id.is_none() { return }
+    let inside = id
+    if split is .Some(s) { inside = attach(mut b, mut styles, BoxNode { style: s.1, flags: ANONYMOUS | NEW_CONTEXT | PERCENT_HEIGHT, ..empty_box() }, id) }
     b.previous = BoxId.none()
     let is_item = display == .ListItem
     let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
@@ -438,7 +462,7 @@ priv fn add_element(
     if is_item { add_marker(mut b, doc, mut styles, node, style, number, id) }
     if row.widget.has_editor() { add_editor(mut b, doc, mut styles, node, style, id) }
     else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
-    else { add_children(mut b, doc, mut styles, mut ledger, node, style, id, depth) }
+    else { add_children(mut b, doc, mut styles, mut ledger, node, style, inside, depth) }
     b.lists.leave_box(doc, styles, node)
     if styles.pseudo_of(node, .FirstLetter) is .Some(letter) {
         b.boxes.has_split = true
