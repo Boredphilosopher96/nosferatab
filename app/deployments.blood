@@ -1,0 +1,377 @@
+/// `nosferatab compare BEFORE AFTER`: the same pages of two deployments of an app, and what changed.
+namespace nosferatab
+
+pub struct DeploymentsArgs {
+    /// The size, the limit for a load and the folder. Its `url` is the deployment before.
+    pub page: CaptureArgs
+    pub after: str
+    /// Pages to look at, as links on both addresses. None means the addresses themselves.
+    pub paths: Vec<str>
+    /// Files with cookies and storage as Playwright's `storageState` writes them. One is for both deployments.
+    pub states: Vec<str>
+    /// What is left out of the comparison, as selectors.
+    pub hidden: Vec<str>
+    /// Accepts certificates that nobody vouches for.
+    pub any_certificate: bool
+}
+
+/// Who is signed in: cookies, and for each origin its name and JSON with a list of `name` and `value`.
+priv struct SignedIn { cookies: Vec<nt.proto.Cookie>, storage: Vec<(str, str)> }
+
+/// How one page looked in one deployment, besides its picture.
+priv struct Seen {
+    url: str
+    status: u16
+    /// What went wrong, one line each and without the deployment's address, to compare with the other's.
+    troubles: Vec<str>
+    /// It had not loaded when its time was up.
+    is_late: bool
+}
+
+/// One page in both. With `failed` it could not be opened, and nothing else counts.
+priv struct Verdict { path: str, folder: str, failed: str, notes: Vec<str>, text: str, pixels: u64, has_picture: bool, troubles: Vec<str> }
+
+priv fn Verdict.is_same(v: Verdict) -> bool { v.failed.is_empty() && v.pixels == 0 && v.notes.is_empty() && v.troubles.is_empty() }
+
+/// Px around a change in its picture.
+priv const AROUND: i32 = 32
+priv const BETWEEN: u32 = 8
+/// A line of an error, in bytes.
+priv const MAX_TROUBLE: u64 = 300
+/// Page time for data to come and animations to end, after the load. It passes faster than the clock.
+priv const REST_MS: u32 = 5_000
+priv const MAX_STATE: u64 = 16_777_216
+/// GitHub takes 65,536 characters in a comment.
+priv const MAX_DETAILS: u64 = 2_000
+
+priv fn run_deployments(a: DeploymentsArgs, move doors: Doors) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    let done: Result<u8, nt.proto.Failure> = try compare_deployments(a, std.sys.Env.var("PWD") ?? "/", move doors)
+    exit_code(done)
+}
+
+priv fn compare_deployments(a: DeploymentsArgs, cwd: str, move doors: Doors) -> u8
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    let bases = [address_of(a.page.url, cwd)?, address_of(a.after, cwd)?]
+    let states: Vec<SignedIn> = []
+    // The sandbox hides these files.
+    for file in a.states { states.push(read_state(std.path.join(cwd, file))?) }
+    let folder = std.path.join(cwd, a.page.out)
+    let paths = a.paths.clone()
+    if paths.is_empty() { paths.push("") }
+    let names = folder_names(paths)
+
+    let .Some(s) = start_scripting(move doors) else {
+        tell_no_sandbox()
+        return 1
+    }
+    let verdicts: Vec<Verdict> = []
+    provide { nt.v8.V8(s.runtime) } {
+        let before = open_side(s.hosts, a, cwd, states, 0)?
+        let after = open_side(s.hosts, a, cwd, states, states.len().saturating_sub(1))?
+        for i in 0..paths.len() {
+            let place = std.path.join(folder, names[i])
+            let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(place)
+            if made is .Err(_) { fail cannot_write(place) }
+            let v = compare_page(mut before, mut after, a, bases, paths[i], names[i], place)?
+            say("${line_of(v)}\n")?
+            verdicts.push(move v)
+        }
+    }
+    let changed = [v.path.clone() for v in verdicts if !v.is_same()].len()
+    write_file(std.path.join(folder, "report.md"), std.bytes.of_str(report_of(bases, a.page, verdicts)))?
+    say("\n$changed of ${verdicts.len()} pages differ. Pictures and report.md are in ${a.page.out}\n")?
+    let pictures = std.text.join([" --attach ${v.folder}/difference.png" for v in verdicts if v.has_picture], "")
+    if changed > 0 { say("For a pull request: cd ${a.page.out} && gh pr comment NUMBER --body-file report.md$pictures\n")? }
+    if verdicts.any({ v => !v.failed.is_empty() }) { 3 } else if changed > 0 { DIFFERS } else { 0 }
+}
+
+priv fn cannot_write(path: view str) -> nt.proto.Failure { nt.proto.Failure { code: "write_failed", message: "can't write $path", hint: "" } }
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { nt.proto.Failure } {
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, bytes)
+    if done is .Err(_) { fail cannot_write(path) }
+}
+
+priv fn address_of(text: str, cwd: str) -> nt.net.Url fails { nt.proto.Failure } {
+    let .Some(u) = nt.net.Url.parse(nt.driver.url_of(text, cwd), .None) else { fail nt.proto.Failure { code: "bad_argument", message: "$text is not an address", hint: "" } }
+    u
+}
+
+/// A browser for one deployment, signed in and with the size asked for.
+priv fn open_side(hosts: nt.script.Hosts, a: DeploymentsArgs, cwd: str, states: [SignedIn], which: u64) -> nt.driver.Browser
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    let b = nt.driver.Browser.new(nt.driver.Options { cwd: cwd.clone(), hosts, virtual_time: true, events: false, logs: true })
+    let _ = ask_page(mut b, .SetViewport { width: a.page.width, height: a.page.height, dpr: a.page.dpr })?
+    if a.any_certificate { let _ = ask_page(mut b, .TrustAll { on: true })? }
+    if which < states.len() {
+        let s = states[which].clone()
+        let _ = ask_page(mut b, .SetCookies { cookies: s.cookies.clone() })?
+        for i in 0..s.storage.len() { let _ = ask_page(mut b, .InitScript { id: i.to_u32() + 1, source: storing(s.storage[i].0, s.storage[i].1), world: "", now: false })? }
+    }
+    b
+}
+
+/// Puts the items into an origin's `localStorage`, but never over what the app has written since.
+priv fn storing(origin: str, items: str) -> str {
+    "if (location.origin === ${std.json.encode(origin)}) for (const { name, value } of $items) if (localStorage.getItem(name) === null) localStorage.setItem(name, value)"
+}
+
+priv fn read_state(path: str) -> SignedIn needs { std.sys.Fs } fails { nt.proto.Failure } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let .Ok(bytes) = move read else { fail nt.proto.Failure { code: "not_found", message: "there is no file $path", hint: "" } }
+    if bytes.len() > MAX_STATE { fail nt.proto.Failure { code: "bad_argument", message: "$path is larger than 16 MB", hint: "" } }
+    let got: Result<SignedIn, std.json.Bad> = try parse_state(bytes)
+    match move got {
+        .Ok(s) => s
+        .Err(_) => { fail nt.proto.Failure { code: "bad_argument", message: "$path has no cookies and origins as Playwright's storageState writes them", hint: "" } }
+    }
+}
+
+priv fn parse_state(bytes: [u8]) -> SignedIn fails { std.json.Bad } {
+    let top = std.json.Cursor.new(bytes)
+    let out = SignedIn { cookies: [], storage: [] }
+    let cookies = top.field("cookies")?
+    while cookies.next_elem()? is .Some(c) {
+        out.cookies.push(nt.proto.Cookie {
+            name: c.str_or("name", "")?, value: c.str_or("value", "")?, domain: c.str_or("domain", "")?, path: c.str_or("path", "/")?
+            expires: c.f64_or("expires", -1.0)?, http_only: c.bool_or("httpOnly", false)?, secure: c.bool_or("secure", false)?, same_site: c.str_or("sameSite", "")?
+        })
+    }
+    let origins = top.field("origins")?
+    while origins.next_elem()? is .Some(o) {
+        let items: Vec<str> = []
+        let list = o.field("localStorage")?
+        while list.next_elem()? is .Some(x) { items.push("{\"name\":${std.json.encode(x.field("name")?.as_str()?)},\"value\":${std.json.encode(x.field("value")?.as_str()?)}}") }
+        out.storage.push((o.field("origin")?.as_str()?, "[${std.text.join(items, ",")}]"))
+    }
+    out
+}
+
+priv fn compare_page(mut before: nt.driver.Browser, mut after: nt.driver.Browser, a: DeploymentsArgs, bases: [nt.net.Url], path: str, name: str, place: str) -> Verdict
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    let v = Verdict { path: if path.is_empty() { "/" } else { path.clone() }, folder: name.clone(), failed: "", notes: [], text: "", pixels: 0, has_picture: false, troubles: [] }
+    let old_file = std.path.join(place, "before.png")
+    let new_file = std.path.join(place, "after.png")
+    // Of an earlier run.
+    for f in [old_file.clone(), new_file.clone(), std.path.join(place, "difference.png")] { let _ = try std.sys.Fs.remove(f) }
+    let was: Result<Seen, nt.proto.Failure> = try visit(mut before, a, bases[0], path)
+    let is: Result<Seen, nt.proto.Failure> = try visit(mut after, a, bases[1], path)
+    let (old, new) = match (move was, move is) {
+        (.Ok(x), .Ok(y)) => (x, y)
+        (.Err(e), _) => {
+            v.failed = "before: ${e.message}"
+            return v
+        }
+        (_, .Err(e)) => {
+            v.failed = "after: ${e.message}"
+            return v
+        }
+    }
+    let _ = ask_page(mut before, .Screenshot { path: old_file.clone(), full_page: true, target: .None, max_pixels: 0 })?
+    let compared = ask_page(mut after, .Compare { baseline: old_file.clone(), path: new_file.clone() })?
+    let .Compared { pixels, regions, dropped, .. } = compared.answer else { fail nt.proto.Failure { code: "internal", message: "no comparison", hint: "" } }
+    v.pixels = pixels
+    if old.status != new.status { v.notes.push("status ${old.status} -> ${new.status}") }
+    if old.url != new.url { v.notes.push("ended at ${old.url} -> ${new.url}") }
+    for t in new.troubles { if !old.troubles.contains(t) && !v.troubles.contains(t) { v.troubles.push(t.clone()) } }
+    v.text = nt.mcp.diff_text(compared)
+    // The same in both, so it is no difference. But who asked for a page and got the sign-in should know.
+    if old.url == new.url && old.url != local_part(nt.net.Url.parse(path, .Some(bases[0].clone())) ?? bases[0].clone()) { v.text = "both ended at ${new.url}\n${v.text}" }
+    if old.is_late || new.is_late { v.text = "did not load within ${a.page.timeout_ms} ms: ${if !new.is_late { "before" } else if !old.is_late { "after" } else { "both" }}\n${v.text}" }
+    if pixels > 0 {
+        let shown = beside(read_picture(old_file)?, read_picture(new_file)?, [nt.base.PxRect { x: r.x, y: r.y, w: r.w, h: r.h } for r in regions], dropped > 0)
+        let png: Vec<u8> = []
+        let encoder = nt.capture.Encoder.new()
+        let drawn: Result<(), nt.capture.Error> = try encoder.png(shown.frame(), mut png)
+        // Two very long pages side by side can be too large for one picture.
+        if drawn is .Ok(_) {
+            write_file(std.path.join(place, "difference.png"), png)?
+            v.has_picture = true
+        }
+    }
+    v
+}
+
+priv fn read_picture(path: str) -> nt.capture.Picture needs { std.sys.Fs } fails { nt.proto.Failure } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    if move read is .Ok(bytes) { if (try nt.capture.Picture.from_png(bytes)) is .Ok(p) { return p } }
+    fail nt.proto.Failure { code: "write_failed", message: "can't read $path back", hint: "" }
+}
+
+/// Opens the page and lets it come to rest.
+priv fn visit(mut b: nt.driver.Browser, a: DeploymentsArgs, base: nt.net.Url, path: str) -> Seen
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
+{
+    let .Some(url) = nt.net.Url.parse(path, .Some(base.clone())) else { fail nt.proto.Failure { code: "bad_argument", message: "$path is not a path", hint: "" } }
+    let logged = if ask_page(mut b, .Logs { since: 0 })?.answer is .Logs { next, .. } { next } else { 0 }
+    let asked = if ask_page(mut b, .Requests { since: 0 })?.answer is .Requests { next, .. } { next } else { 0 }
+    let out = Seen { url: "", status: 0, troubles: [], is_late: false }
+    let opened: Result<nt.proto.Reply, nt.proto.Failure> = try ask_page(mut b, .Open { url: url.href(), until: .Load, timeout_ms: a.page.timeout_ms })
+    if opened is .Err(e) {
+        if e.code != "timeout" { fail e.clone() }
+        out.is_late = true
+    }
+    let _ = ask_page(mut b, .Wait { until: .Settled, timeout_ms: REST_MS })?
+    let _ = ask_page(mut b, .Finish)?
+    if ask_page(mut b, .Evaluate { source: hiding(a.hidden) })?.answer is .Value { text } {
+        let landed = std.json.decode<str>(text) ?? ""
+        out.url = match nt.net.Url.parse(landed, .None) { .Some(u) => local_part(u), .None => landed }
+    }
+    let home = base.origin()
+    if ask_page(mut b, .Logs { since: logged })?.answer is .Logs { entries, .. } {
+        for e in entries { if e.level == "error" || e.level == "uncaught" { out.troubles.push(trouble(e.text, home)) } }
+    }
+    if ask_page(mut b, .Requests { since: asked })?.answer is .Requests { entries, .. } {
+        for r in entries {
+            if r.kind == "document" && r.status != 0 && !r.redirected { out.status = r.status }
+            if r.status >= 400 || !r.error.is_empty() { out.troubles.push(trouble("${r.method} ${r.url}: ${if r.error.is_empty() { "status ${r.status}" } else { r.error }}", home)) }
+        }
+    }
+    out
+}
+
+/// A script that answers the address and makes invisible what is left out. A page's policy may forbid `style` elements.
+priv fn hiding(selectors: [str]) -> str {
+    if selectors.is_empty() { return "location.href" }
+    let rules = std.text.join([std.json.encode("$s { visibility: hidden !important }") for s in selectors], ",")
+    "{ const s = new CSSStyleSheet(); for (const r of [$rules]) s.insertRule(r); document.adoptedStyleSheets.push(s); location.href }"
+}
+
+/// An address without its deployment.
+priv fn local_part(u: nt.net.Url) -> str {
+    let all = u.shown()
+    let origin = u.origin()
+    if all.starts_with(origin) { all[origin.len()..].clone() } else { all }
+}
+
+priv fn trouble(text: str, home: str) -> str {
+    let line = text.replace(home, "").split("\n")[0].trim().clone()
+    let end = std.num.min(line.len(), MAX_TROUBLE)
+    while !line.is_char_boundary(end) { end -= 1 }
+    line[0..end].clone()
+}
+
+/// A folder's name for each path.
+priv fn folder_names(paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        let name = ""
+        for i in 0..std.num.min(p.len(), 80) {
+            let c = p.byte(i)
+            let is_plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            if is_plain { name.push(p[i..i + 1]) } else if !name.is_empty() && !name.ends_with("-") { name.push("-") }
+        }
+        if name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+        if name.is_empty() { name = "start" }
+        let first = name.clone()
+        let n: u32 = 1
+        while out.contains(name) {
+            n += 1
+            name = "$first-$n"
+        }
+        out.push(move name)
+    }
+    out
+}
+
+/// What changed in both pictures, in full size: next to each other or, when it is wide, one above the other. In
+/// the second each change has a frame around it. `is_all` shows everything, for changes that `areas` leaves out.
+priv fn beside(before: nt.capture.Picture, after: nt.capture.Picture, areas: [nt.base.PxRect], is_all: bool) -> nt.capture.Picture {
+    let w = std.num.max(before.width, after.width).to_i32()
+    let h = std.num.max(before.height, after.height).to_i32()
+    let (x0, y0, x1, y1) = if is_all { (0i32, 0i32, w, h) } else { (w, h, 0i32, 0i32) }
+    for r in areas {
+        x0 = std.num.min(x0, r.x)
+        y0 = std.num.min(y0, r.y)
+        x1 = std.num.max(x1, r.x + r.w)
+        y1 = std.num.max(y1, r.y + r.h)
+    }
+    x0 = std.num.max(x0 - AROUND, 0)
+    y0 = std.num.max(y0 - AROUND, 0)
+    x1 = std.num.max(std.num.min(x1 + AROUND, w), x0 + 1)
+    y1 = std.num.max(std.num.min(y1 + AROUND, h), y0 + 1)
+    let (wide, high) = ((x1 - x0).to_u32(), (y1 - y0).to_u32())
+    let stacked = wide > high
+    let (width, height) = if stacked { (wide, high * 2 + BETWEEN) } else { (wide * 2 + BETWEEN, high) }
+    let out = nt.capture.Picture { pixels: Vec.filled(width.to_u64() * height.to_u64() * 4, 128u8), width, height }
+    for i in 0..width.to_u64() * height.to_u64() { out.pixels[i * 4 + 3] = 255 }
+    let (left, top) = if stacked { (0u32, high + BETWEEN) } else { (wide + BETWEEN, 0u32) }
+    copy_part(before, x0.to_u32(), y0.to_u32(), wide, high, mut out, 0, 0)
+    copy_part(after, x0.to_u32(), y0.to_u32(), wide, high, mut out, left, top)
+    for r in areas { frame_around(mut out, (left, top, wide, high), r.x - x0, r.y - y0, r.w, r.h) }
+    out
+}
+
+priv fn copy_part(p: nt.capture.Picture, x: u32, y: u32, w: u32, h: u32, mut out: nt.capture.Picture, left: u32, top: u32) {
+    if x >= p.width { return }
+    let n = std.num.min(w, p.width - x).to_u64() * 4
+    for row in 0..std.num.min(h, p.height.saturating_sub(y)) {
+        let from = ((y + row).to_u64() * p.width.to_u64() + x.to_u64()) * 4
+        let to = ((top + row).to_u64() * out.width.to_u64() + left.to_u64()) * 4
+        for i in 0..n { out.pixels[to + i] = p.pixels[from + i] }
+    }
+}
+
+/// Two px wide and red, just outside of the box, inside the part of `out` that `within` names.
+priv fn frame_around(mut out: nt.capture.Picture, within: (u32, u32, u32, u32), x: i32, y: i32, w: i32, h: i32) {
+    let (left, top, wide, high) = within
+    for by in std.num.max(y - 3, 0)..std.num.min(y + h + 3, high.to_i32()) {
+        for bx in std.num.max(x - 3, 0)..std.num.min(x + w + 3, wide.to_i32()) {
+            if by >= y - 1 && by < y + h + 1 && bx >= x - 1 && bx < x + w + 1 { continue }
+            let at = ((top + by.to_u32()).to_u64() * out.width.to_u64() + (left + bx.to_u32()).to_u64()) * 4
+            out.pixels[at] = 224
+            out.pixels[at + 1] = 36
+            out.pixels[at + 2] = 36
+        }
+    }
+}
+
+/// For a person or an agent at a terminal.
+priv fn line_of(v: Verdict) -> str {
+    if !v.failed.is_empty() { return "${v.path}: ${v.failed}" }
+    let out = "${v.path}: "
+    let all = v.notes.clone()
+    for t in v.troubles { all.push("new error: $t") }
+    all.push(v.text.clone())
+    out.push(std.text.join(all, "\n").replace("\n", "\n  "))
+    out
+}
+
+/// For a pull request.
+priv fn report_of(bases: [nt.net.Url], page: CaptureArgs, all: [Verdict]) -> str {
+    let changed = [v.path.clone() for v in all if !v.is_same()].len()
+    let out = "### ${if changed == 0 { "No page changed" } else { "$changed of ${all.len()} pages changed" }}\n\n"
+    out.push("Before ${plain_address(bases[0])}, after ${plain_address(bases[1])}, viewport ${page.width}x${page.height}.\n\n| Page | Result |\n|---|---|\n")
+    for v in all {
+        let parts: Vec<str> = []
+        if !v.failed.is_empty() { parts.push("could not be opened, ${v.failed}") }
+        for n in v.notes { parts.push(n.clone()) }
+        if v.pixels > 0 { parts.push("${v.pixels} px differ") }
+        if !v.troubles.is_empty() { parts.push(if v.troubles.len() == 1 { "1 new error" } else { "${v.troubles.len()} new errors" }) }
+        out.push("| ${cell(v.path)} | ${if parts.is_empty() { "same" } else { cell(std.text.join(parts, ", ")) }} |\n")
+    }
+    for v in all {
+        if v.is_same() || !v.failed.is_empty() { continue }
+        out.push("\n#### ${cell(v.path)}\n")
+        if v.has_picture { out.push("\nBefore, then after with the changes framed:\n\n![](${v.folder}/difference.png)\n") }
+        let details = v.text.clone()
+        for t in v.troubles { details.push("\nnew error: $t") }
+        let end = std.num.min(details.len(), MAX_DETAILS)
+        while !details.is_char_boundary(end) { end -= 1 }
+        // More of these than the text can have in a row, so that a page can't end the block.
+        let shown = details[0..end].clone()
+        out.push("\n<details><summary>Elements and styles</summary>\n\n~~~~~~~~text\n${shown.replace("~~~~~~~~", "")}\n~~~~~~~~\n\n</details>\n")
+    }
+    out
+}
+
+/// Tokens of preview addresses are often in the query.
+priv fn plain_address(u: nt.net.Url) -> str { u.shown().split("?")[0].split("#")[0].clone() }
+
+/// Text of a page or an address inside a table, where it can't become markup.
+priv fn cell(text: str) -> str { "`${text.replace("`", "'").replace("|", "/").replace("\n", " ")}`" }
