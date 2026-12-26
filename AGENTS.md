@@ -43,6 +43,10 @@ Work inside your package's directory. To change another package's public types, 
    [The design](docs/architecture.md#what-if-the-next-machine-isnt-a-mac) has the list. This asks for
    no port now: tune for the M1.
 
+9. **A cache is the last resort.** It often hides a slow design. First remove the work, then lay the data out
+   better, then use SIMD or assembly. A cache stays only with a measurement of what it saves, a size limit,
+   and a rule for when an entry is stale. `docs/performance.md` lists each one with all three.
+
 ## Before you open a pull request
 
 `blood check && blood lint && blood test`, and run the harness fixtures for your area. While you
@@ -52,7 +56,7 @@ work, re-run only the tests that failed. Keep pull requests small and self-conta
 starts with `regressions:`, when a check in `harness/expected/linux-x64.json` stops matching. To see why:
 
 ```sh
-blood build nosferatab.main -o out/nosferatab
+tools/build.sh   # the program we ship, in out/nosferatab
 node harness/runner/bin/harness.mjs refs   # once, and after fixtures change
 node harness/runner/bin/harness.mjs run --browser "$PWD/out/nosferatab" --tolerance-channel 2 \
   --expectations harness/expected/linux-x64.json

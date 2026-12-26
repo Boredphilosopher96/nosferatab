@@ -72,6 +72,8 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   page or the realm, let go of it, and only then call what claims it again.
 - **`std.sys.Fs.write` waits until the disk has the data,** 4 to 5 ms a file on macOS, twice. Use
   `write_atomic`, which doesn't, unless a file must survive a power cut.
+- **Nothing is inlined from one source file into another, not even with `@inline`,** unless you build with
+  `--lto thin`. `Atom.is_none` had 882 real calls. Full LTO is no better and takes three times as long.
 - **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
   call returns zero. What it had open stays behind: `defer` does not run.
 - **An exported function costs 25 thread-local lookups to enter and leave on macOS,** where each one is a
