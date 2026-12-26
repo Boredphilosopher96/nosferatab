@@ -52,6 +52,8 @@ pub struct Loader {
     priv ordered: Map<nt.base.NodeRef, bool>
     /// `document.currentScript`.
     pub current: Option<nt.base.NodeRef>
+    /// A script of the parser runs, so `document.write` has a place to write to.
+    priv inside: bool
     /// An external script runs, whose `document.write` must not replace the document.
     priv external: bool
     /// How often `document.open` started the document over.
@@ -61,7 +63,7 @@ pub struct Loader {
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, openings: 0, muted: Set.new() }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, inside: false, external: false, openings: 0, muted: Set.new() }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -196,6 +198,16 @@ priv fn mute_stranger(h: Host, node: nt.base.NodeRef, url: view str) {
 
 /// Whether errors of the script at `url` must stay secret.
 pub fn Loader.is_muted(l: Loader, url: view str) -> bool { l.muted.contains(url) }
+
+/// [[execute]] for a script that the parser stands behind.
+priv fn execute_inside(h: Host, move s: ReadyScript) needs { Js } {
+    let outer = h.realm({ mut r => std.mem.replace(mut r.loader.inside, true) }) ?? false
+    execute(h, s)
+    let _ = h.realm({ mut r => r.loader.inside = outer })
+}
+
+/// Whether the parser waits for a script, also one that the running script wrote.
+priv fn is_blocked(h: Host) -> bool { h.realm({ mut r => r.loader.blocking.is_some() }) ?? false }
 
 /// Runs a script whose source is here, then fires its `load` or `error`.
 priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
@@ -354,6 +366,18 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
 
 priv fn sheets_pending(h: Host) -> bool { h.page.with({ mut p => p.sheets_pending() }) ?? false }
 
+/// Whether the page can't draw yet, so that no frame runs.
+fn frames_are_held(h: Host) -> bool {
+    if h.page.with({ mut p => p.may_hold() }) != .Some(true) { return false }
+    let waiting = h.realm() { mut r =>
+        let out = [w.script.node for w in r.loader.waiting]
+        if r.loader.blocking is .Some(w) { out.push(w.script.node) }
+        for i in 0..r.jobs.len() { if r.jobs.get(i) is .Some(.Script { script }) { out.push(script.node) } }
+        out
+    } ?? []
+    h.page.with({ mut p => p.is_held({ n => waiting.contains(n) }) }) ?? false
+}
+
 priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     let state = h.realm() { mut r =>
         match r.loader.blocking {
@@ -365,14 +389,18 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     let blocked = h.realm({ mut r => std.mem.replace(mut r.loader.blocking, .None) })
     if blocked is .Some(.Some(w)) {
         checkpoint(h)
-        execute(h, w.script)
+        execute_inside(h, w.script)
+        if is_blocked(h) { return true }
     }
     while true {
         let .Some(progress) = h.page.with({ mut p => p.advance() }) else { return false }
         settle_page(h)
         checkpoint(h)
         match progress {
-            .NeedInput => return false
+            .NeedInput => {
+                // What a script wrote is parsed, and the input behind the script comes next.
+                if h.page.with({ mut p => p.is_in_script() }) != .Some(true) { return false }
+            }
             .Parsed => {
                 let _ = h.realm({ mut r => r.loader.phase = .Deferred })
                 reach(h, .Parsed)
@@ -383,7 +411,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 return true
             }
             .Script { node, line } => {
-                if !run_parsed(h, node, line, true) { return true }
+                if !run_parsed(h, node, line) || is_blocked(h) { return true }
                 // Chromium's parser gives way between scripts, so what a media element has to do comes before the next one.
                 if h.realm({ mut r => r.jobs.get(0) is .Some(.Web { job: .Step { .. } }) }) == .Some(true) { return true }
             }
@@ -393,7 +421,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
 }
 
 /// A script element that the parser finished. False when the parser has to wait for it.
-priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, may_wait: bool) -> bool needs { Js } {
+priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32) -> bool needs { Js } {
     checkpoint(h)
     match prepare_script(h, node, true) {
         .Nothing => {}
@@ -401,22 +429,16 @@ priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, may_wait: bool) ->
         .Inline { script } => {
             script.line = line
             // A script can ask for styles, so it waits for the sheets before it.
-            if may_wait && sheets_pending(h) {
+            if sheets_pending(h) {
                 block(h, Waiting { id: nt.net.RequestId { raw: 0 }, order: .Now, loaded: true, script })
                 return false
             }
-            execute(h, script)
+            execute_inside(h, script)
         }
         .External { waiting } => {
             if waiting.order == .Blocking {
-                if may_wait {
-                    block(h, waiting)
-                    return false
-                }
-                let _ = h.page.with() { mut p =>
-                    p.ledger.note(.Script, .Behavior, "js.document.write.external-script", node.node)
-                }
-                waiting.order = .Async
+                block(h, waiting)
+                return false
             }
             wait_for(h, waiting)
         }
@@ -503,10 +525,7 @@ pub fn close_document(h: Host) needs { Js, nt.text.Shaper } {
 }
 
 /// Whether a script of the parser is running, and not only waited for.
-priv fn is_inside_parser(h: Host) -> bool {
-    let waits = h.realm({ mut r => r.loader.blocking.is_some() }) ?? false
-    !waits && (h.page.with({ mut p => p.is_in_script() }) ?? false)
-}
+priv fn is_inside_parser(h: Host) -> bool { h.realm({ mut r => r.loader.inside }) ?? false }
 
 /// `document.write`. Scripts in the text run before this returns.
 pub fn write_document(c: Call, text: view str) needs { Js, nt.text.Shaper } {
@@ -521,11 +540,15 @@ pub fn write_document(c: Call, text: view str) needs { Js, nt.text.Shaper } {
         let _ = advance_parser(h)
         return
     }
+    if is_blocked(h) {
+        let _ = h.page.with({ mut p => p.write_behind(text) })
+        return
+    }
     let got = h.page.with({ mut p => p.write(text) })
     while true {
         settle_page(h)
         let .Some(.Script { node, line }) = got else { return }
-        let _ = run_parsed(h, node, line, false)
+        if !run_parsed(h, node, line) || is_blocked(h) { return }
         got = h.page.with({ mut p => p.advance() })
     }
 }
