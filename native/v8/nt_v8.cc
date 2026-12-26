@@ -2228,7 +2228,7 @@ v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<
 }
 // Of names that scripts can set and delete, such as the items of a Storage.
 v8::Intercepted item_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(int32_t(v8::None));
   return v8::Intercepted::kYes;
