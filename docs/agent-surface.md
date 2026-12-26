@@ -56,7 +56,7 @@ turns it off.
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new. Lines of a web worker carry its URL |
 | `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
-| `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
+| `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON. `frame` names an `iframe`, or anything in it, to run there |
 | `run` | Several of these in one call, in order, up to the first failure |
 | `sign_in` | Only with `--secrets`. Signs in with a stored secret and answers where that led, and an outline if the page still asks something. [Sign-ins](sign-ins.md) has the design |
 
@@ -133,7 +133,8 @@ What is in an `iframe` stands indented below it, whatever its origin. Its refere
 the document, such as `f2e12`, and work wherever `e12` does. The number belongs to the document, so once the
 frame shows another one, the reference is refused. Selectors look into frames when nothing on the page itself
 matches. `act` scrolls all pages around the element and says `covered` when something on any of them is in
-front. `logs` has what all documents logged. `evaluate` runs in the page itself.
+front. `logs` has what all documents logged. `evaluate` runs in the page, or in the document that `frame` names (`#pay iframe`, or `f2` as in `f2e12`).
+`perf` adds up the page and its frames, and `diff` names what changed inside of a frame, too.
 
 `diff` is the one that no other tool can answer well, because only the engine knows both the pixels
 and their cause:
