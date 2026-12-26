@@ -1,0 +1,333 @@
+/// How the windows of a page and its frames reach each other. A document of the same origin gives its
+/// real window, whose scripts and objects are all there to use. Any other gives a stand-in with the few
+/// members that Chromium leaves to strangers. After Blink's core/frame/dom_window.cc and
+/// bindings/core/v8/binding_security.cc.
+namespace nt.script
+
+const WINDOW_PARENT: u32 = 0x5f40
+const WINDOW_TOP: u32 = 0x5f41
+const FRAME_COUNT: u32 = 0x5f42
+const FRAME_AT: u32 = 0x5f43
+const FRAME_ELEMENT: u32 = 0x5f44
+const CONTENT_WINDOW: u32 = 0x5f45
+const CONTENT_DOCUMENT: u32 = 0x5f46
+const WINDOW_NAME: u32 = 0x5f47
+// Functions for [[STRANGER_SOURCE]].
+const ASK_STRANGER: u32 = 0x5f50
+const POST_TO_STRANGER: u32 = 0x5f51
+const MOVE_STRANGER: u32 = 0x5f52
+const OWN_ORIGIN: u32 = 0x5f53
+
+/// `null`, so that a page can test for `parent === null`.
+priv fn ret_window(c: Call, to: Option<Host>) needs { Js } {
+    if to is .Some(h) { ret_own(window_for(c.host, c.world, h)) } else { Js.ret_null() }
+}
+
+priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Clock, nt.text.Shaper } {
+    match c.op & ~SETS {
+        WINDOW_PARENT => ret_window(c, .Some(match around(c.host) { .Some(a) => a.host, .None => c.host }))
+        WINDOW_TOP => ret_window(c, .Some(topmost(c.host)))
+        FRAME_COUNT => Js.ret_number(frame_nodes(c.host).len().to_f64())
+        FRAME_AT => {
+            let nodes = frame_nodes(c.host)
+            let at = arg(args, 0).number.to_u64()
+            if at >= nodes.len() { return Js.ret_missing() }
+            ret_window(c, subframe_host(c.host, nodes[at]))
+        }
+        FRAME_ELEMENT => {
+            let .Some(a) = around(c.host) else { return Js.ret_null() }
+            if !shares_origin(c.host, a.host) { return Js.ret_null() }
+            ret_own(wrap_node(a.host.page, main_world(a.host), a.node))
+        }
+        CONTENT_WINDOW => ret_window(c, subframe_host(c.host, node_ref_of(c.this)))
+        CONTENT_DOCUMENT => {
+            let .Some(h) = subframe_host(c.host, node_ref_of(c.this)) else { return Js.ret_null() }
+            if !shares_origin(c.host, h) { return Js.ret_null() }
+            ret_own(wrap_target(h, main_world(h), .Node { node: h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) ?? node_ref_of(c.this) }))
+        }
+        WINDOW_NAME if c.op & SETS != 0 => {
+            let name = arg_text(args, 0, text).to_owned()
+            let _ = c.host.with_web({ mut w => w.subframes.name = .Some(name.clone()) })
+        }
+        WINDOW_NAME => Js.ret_text(window_name(c.host))
+        // The first argument of each of these is the function's own number, which nothing here uses.
+        OWN_ORIGIN => {
+            let own = c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
+            Js.ret_text(if own == "file://" { "null" } else { own })
+        }
+        ASK_STRANGER => {
+            let .Some(to) = host_of_key(c.host, arg(args, 1).number.to_u32()) else { return Js.ret_null() }
+            let what = arg(args, 2)
+            match what.kind {
+                NUMBER => {
+                    let nodes = frame_nodes(to)
+                    let at = what.number.to_u64()
+                    ret_window(c, if at < nodes.len() { subframe_host(to, nodes[at]) } else { .None })
+                }
+                TEXT => match arg_text(args, 2, text) {
+                    "parent" => ret_window(c, .Some(match around(to) { .Some(a) => a.host, .None => to }))
+                    "top" => ret_window(c, .Some(topmost(to)))
+                    _ => Js.ret_number(frame_nodes(to).len().to_f64())
+                }
+                _ => Js.ret_null()
+            }
+        }
+        POST_TO_STRANGER => {
+            if args.len() < 3 { return Js.throw_type("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.") }
+            if host_of_key(c.host, arg(args, 1).number.to_u32()) is .Some(to) { post_between(c, to, args[2..], text) }
+        }
+        MOVE_STRANGER => {
+            let .Some(to) = host_of_key(c.host, arg(args, 1).number.to_u32()) else { return }
+            let word = arg_text(args, 2, text)
+            let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+            let .Some(url) = nt.net.Url.parse(word, .Some(base)) else {
+                return Js.throw_dom("SyntaxError", "Failed to set the 'href' property on 'Location': '$word' is not a valid URL.")
+            }
+            move_other(c.host, to, navigation(c.host, url.href()))
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+priv fn node_ref_of(a: Arg) -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId { raw: a.at }, generation: a.len } }
+
+/// The frames of a page in the order in which they came, as `window[0]` counts them.
+priv fn frame_nodes(h: Host) -> Vec<nt.base.NodeRef> { h.with_web({ mut w => [r.node for r in w.subframes.rows] }) ?? [] }
+
+/// What scripts named the window, or the frame's `name`.
+priv fn window_name(h: Host) -> str {
+    if h.with_web({ mut w => w.subframes.name.clone() }) is .Some(.Some(name)) { return name }
+    let .Some(a) = around(h) else { return "" }
+    frame_name(a.host, a.node)
+}
+
+priv fn frame_name(h: Host, node: nt.base.NodeRef) -> str {
+    h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { (p.doc.attr(n, nt.base.names.NAME) ?? "").to_owned() } else { "" } }) ?? ""
+}
+
+/// The window of a frame whose element has this name, for `window.preview`. Answers whether there is one.
+fn ret_frame_named(c: Call, name: view str) -> bool needs { Js, std.sys.Clock, nt.text.Shaper } {
+    for node in frame_nodes(c.host) {
+        if name.is_empty() || frame_name(c.host, node) != name { continue }
+        ret_window(c, subframe_host(c.host, node))
+        return true
+    }
+    false
+}
+
+/// Whether scripts of one page may use everything of the other.
+pub fn shares_origin(a: Host, b: Host) -> bool {
+    if a.group == b.group { return true }
+    let u = a.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()
+    let v = b.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()
+    // Without a host each document is an origin of its own, which only the empty ones inside it share.
+    if u.scheme == "file" || !u.has_host { return u.without_fragment() == v.without_fragment() }
+    origin_of(u) == origin_of(v)
+}
+
+/// All documents of a page and its frames, from the outside in.
+priv fn family(top: Host) -> Vec<Host> {
+    let out: Vec<Host> = [top]
+    let at: u64 = 0
+    while at < out.len() {
+        for x in subframe_hosts(out[at]) { out.push(x) }
+        at += 1
+    }
+    out
+}
+
+/// Lets a new document and those of its origin reach each other.
+fn join_family(h: Host) needs { Js } {
+    for x in family(topmost(h)) {
+        if x.group != h.group && shares_origin(x, h) { return Js.share(main_world(x), main_world(h)) }
+    }
+    // Even a stranger can be the one who calls `postMessage`.
+    if around(h).is_some() { Js.share(main_world(h), main_world(h)) }
+}
+
+/// The window of `to` as scripts of `h` see it in `world`.
+fn window_for(h: Host, world: World, to: Host) -> Value needs { Js } {
+    if to.group == h.group { return wrap_target(h, world, .Window) }
+    if shares_origin(h, to) { return wrap_target(to, main_world(to), .Window) }
+    let key = to.with_web({ mut w => w.subframes.key }) ?? 0
+    let known = h.with_web() { mut w =>
+        let i = w.subframes.strangers.find_index({ s => s.0 == world })
+        if i is .Some(k) { Option.Some(w.subframes.strangers[k].1) } else { Option.None }
+    } ?? .None
+    let make = known ?? Value { raw: 0 }
+    if make.raw == 0 {
+        let .Some(factory) = run_script(h, world, STRANGER_SOURCE, "", 1) else { return Js.null() }
+        let given = [Js.host_function(world, op, 0.0) for op in [ASK_STRANGER, POST_TO_STRANGER, MOVE_STRANGER, OWN_ORIGIN]]
+        let this = Js.undefined()
+        let made = invoke(h, world, factory, this, given)
+        Js.drop_value(this)
+        Js.drop_value(factory)
+        for v in given { Js.drop_value(v) }
+        let .Some(m) = made else { return Js.null() }
+        let window = wrap_target(h, world, .Window)
+        make = Js.keep_on(window, m)
+        Js.drop_value(window)
+        Js.drop_value(m)
+        let _ = h.with_web({ mut w => w.subframes.strangers.push((world, make)) })
+    }
+    let this = Js.undefined()
+    let number = Js.number(key.to_f64())
+    let shown = invoke(h, world, make, this, [number])
+    Js.drop_value(number)
+    Js.drop_value(this)
+    shown ?? Js.null()
+}
+
+/// The document that a stand-in is for, wherever its frame has gone since.
+priv fn host_of_key(h: Host, key: u32) -> Option<Host> {
+    for x in family(topmost(h)) { if x.with_web({ mut w => w.subframes.key }) == .Some(key) { return .Some(x) } }
+    .None
+}
+
+/// Sends another window to a document. Strangers may do that to their own frames, and to the whole page
+/// once somebody has used it, as Blink's Frame::CanNavigate says.
+fn move_other(h: Host, to: Host, n: Navigation) needs { Js } {
+    let at = to
+    let is_inside = false
+    while around(at) is .Some(a) {
+        at = a.host
+        if at.group == h.group { is_inside = true }
+    }
+    let used = h.with_web({ mut w => w.activated.is_some() }) == .Some(true)
+    if !is_inside && !shares_origin(h, to) && !(at.group == to.group && used) { return note(h, "navigate.blocked", no_node()) }
+    // Within the document that is there already, only the fragment changes.
+    if nt.net.Url.parse(n.url, .None) is .Some(url) && !url.fragment.is_empty() && url.without_fragment() == page_url(to).without_fragment() {
+        return follow(to, url, n.replaces)
+    }
+    want(to, n.clone())
+}
+
+/// Sends the window that a link or a form names in `target` to a document. False when that means a new
+/// window. Frames inside of the page come first, as in Blink's FrameTree::FindFrameForNavigation.
+fn go_to_window(h: Host, target: view str, to: nt.net.Url, policy: nt.net.ReferrerPolicy) -> bool needs { Js } {
+    let n = Navigation { policy, ..navigation(h, to.href()) }
+    if target.eq_ignore_ascii_case("_blank") { return false }
+    let found = if target.eq_ignore_ascii_case("_top") { Option.Some(topmost(h)) }
+        else if target.eq_ignore_ascii_case("_parent") { Option.Some(match around(h) { .Some(a) => a.host, .None => h }) }
+        else if window_name(h) == target { Option.Some(h) }
+        else { Option.None<Host> }
+    if found is .Some(x) {
+        if x.group == h.group { follow_as(h, to.clone(), false, .Some(policy)) } else { move_other(h, x, n) }
+        return true
+    }
+    for top in [h, topmost(h)] {
+        for x in family(top) {
+            if window_name(x) == target {
+                move_other(h, x, n)
+                return true
+            }
+            for node in frame_nodes(x) {
+                // An empty frame has no document of its own until somebody asks for it.
+                if host_in(x, node).is_some() || frame_name(x, node) != target { continue }
+                go_subframe(x, node, n)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `postMessage` from one window to another, or to itself. `args` are the message and the rest.
+priv fn post_between(c: Call, to: Host, args: [Arg], text: view str) needs { Js } {
+    let second = arg(args, 1)
+    let wanted = "/"
+    if second.kind == OBJECT {
+        let bytes = std.bytes.Bytes.new()
+        let .Some(found) = option(c, second, "targetOrigin", mut bytes) else { return }
+        if found.kind == TEXT { wanted = property_text(bytes) }
+    } else if second.kind != UNDEFINED { wanted = arg_string(args, 1, text) }
+    let own = c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
+    let allowed = true
+    if wanted == "/" { allowed = shares_origin(c.host, to) }
+    else if wanted != "*" {
+        let .Some(u) = nt.net.Url.parse(wanted, .None) else {
+            return Js.throw_dom("SyntaxError", "Invalid target origin '$wanted' in a call to 'postMessage'.")
+        }
+        let theirs = to.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
+        // Meant for another page, as when a frame navigated away.
+        allowed = origin_of(u) == theirs && theirs != "null"
+    }
+    let given = own_arg(arg(args, 0), text)
+    let made = make_message(c, given, if second.kind == OBJECT { second } else { arg(args, 2) }, .None)
+    Js.drop_value(given)
+    let .Some(message) = made else { return }
+    if !allowed { return drop_messages(c.host, [message]) }
+    // A document without an origin says "null", and so does a local file.
+    let origin = if own == "file://" { "null" } else { own }
+    let source = c.host.with_web({ mut w => w.subframes.key }) ?? 0
+    queue(to, .Web { job: .WindowMessage { message, origin, source } })
+}
+
+/// Who made the current call: `c.host`, or a page of its origin that called its function.
+priv fn caller_of(c: Call) -> Call needs { Js } {
+    let .Some(h) = Js.incumbent() else { return c }
+    if h.group == c.host.group { return c }
+    Call { host: h, world: main_world(h), ..c }
+}
+
+/// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin })`.
+priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } { post_between(caller_of(c), c.host, args, text) }
+
+/// Makes stand-ins for the windows of other origins, one per window.
+priv const STRANGER_SOURCE: str = r#"(ask, post, move, origin) => {
+'use strict';
+const all = new Map(), quiet = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
+const refuse = (what, of) => {
+  throw new DOMException(`Failed to ${what} '${of}': Blocked a frame with origin "${origin()}" from accessing a cross-origin frame.`, 'SecurityError');
+};
+// `read` gives a member's value, or `undefined` for one that strangers don't see.
+const guard = (of, read, write, names) => new Proxy({}, {
+  get(_, name) {
+    const v = typeof name === 'string' ? read(name) : undefined;
+    return v !== undefined || quiet.has(name) ? v : refuse(`read a named property '${String(name)}' from`, of);
+  },
+  set(_, name, v) { return write(name, v) || refuse(`set a named property '${String(name)}' on`, of); },
+  has(_, name) {
+    if (typeof name === 'string' && read(name) !== undefined) return true;
+    return quiet.has(name) ? false : refuse(`read a named property '${String(name)}' from`, of);
+  },
+  getOwnPropertyDescriptor(_, name) {
+    const value = typeof name === 'string' ? read(name) : undefined;
+    if (value === undefined && !quiet.has(name)) refuse(`read a named property '${String(name)}' from`, of);
+    return { value, writable: false, enumerable: false, configurable: true };
+  },
+  defineProperty(_, name) { return refuse(`set a named property '${String(name)}' on`, of); },
+  deleteProperty(_, name) { return refuse(`delete a named property '${String(name)}' from`, of); },
+  ownKeys: () => [...names, ...quiet],
+  getPrototypeOf: () => null,
+  setPrototypeOf: (_, to) => to === null,
+  preventExtensions: () => false,
+});
+const make = key => {
+  const go = url => { move(key, `${url}`); return true; };
+  const place = { replace: { replace(url) { go(url); } }.replace };
+  const location = guard('Location', name => name === 'replace' ? place.replace : undefined, (name, v) => name === 'href' && go(v), ['href', 'replace']);
+  const own = {
+    postMessage: { postMessage(...args) {
+      try { post(key, ...args); } catch (e) {
+        throw e instanceof DOMException ? new DOMException(`Failed to execute 'postMessage' on 'Window': ${e.message}`, e.name) : e;
+      }
+    } }.postMessage,
+    focus: { focus() {} }.focus, blur: { blur() {} }.blur, close: { close() {} }.close,
+  };
+  const window = guard('Window', name => {
+    if (Object.hasOwn(own, name)) return own[name];
+    switch (name) {
+      case 'window': case 'self': case 'frames': return window;
+      case 'location': return location;
+      case 'parent': case 'top': return ask(key, name);
+      case 'opener': return null;
+      case 'closed': return ask(key, 'length') === null;
+      case 'length': return ask(key, name) ?? 0;
+    }
+    if (/^(0|[1-9][0-9]*)$/.test(name)) return ask(key, Number(name)) ?? undefined;
+  }, (name, v) => name === 'location' && go(v), ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'focus', 'blur', 'close']);
+  return window;
+};
+return key => all.get(key) ?? (all.set(key, make(key)), all.get(key));
+}"#

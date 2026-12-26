@@ -398,6 +398,15 @@ class Text {
   std::unique_ptr<char[]> heap_;
 };
 
+// The world of the page that a wrapper belongs to: `w`, or that of a page which shares scripts with it.
+// NULL when that page is gone.
+World *owner_of(World *w, Local<Value> v) {
+  if (!w->rt->shares || !v->IsObject() || !is_wrapper(v.As<v8::Object>())) return w;
+  Local<v8::Context> cx;
+  if (!v.As<v8::Object>()->GetCreationContext(w->rt->iso).ToLocal(&cx)) return w;
+  World *o = world_of(cx);
+  return o && o->group == w->group ? w : o;
+}
 void describe_wrapper(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
   a.kind = NT_V8_OBJECT;
   const Identity *who = identity(iso, o);
@@ -408,7 +417,14 @@ void describe_wrapper(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
 }
 void describe_object(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
   a.kind = NT_V8_OBJECT;
-  if (is_wrapper(o)) describe_wrapper(iso, o, a);
+  if (!is_wrapper(o)) return;
+  // Ids mean something only within one page.
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  if (rt->shares) {
+    World *w = rt->asked ? rt->asked : rt->frame ? rt->frame->world : nullptr;
+    if (w && owner_of(w, o) != w) return;
+  }
+  describe_wrapper(iso, o, a);
 }
 // Fills everything but `handle`. Returns whether the value needs one.
 bool describe(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
@@ -508,6 +524,13 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
   }
 }
 
+// Says for whom arguments are converted, which can run scripts that call other members.
+struct Asked {
+  nt_v8_rt *rt;
+  World *outer;
+  explicit Asked(World *w) : rt(w->rt), outer(w->rt->asked) { rt->asked = rt->shares ? w : nullptr; }
+  ~Asked() { rt->asked = outer; }
+};
 // Forgets the call's borrowed values on every way out.
 struct Borrowed {
   nt_v8_rt *rt;
@@ -522,11 +545,14 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   // V8 has checked the receiver of a member against its interface.
   bool sure = m && (m->kind == NT_V8_GETTER || m->kind == NT_V8_SETTER || m->kind == NT_V8_METHOD) && !rt->interfaces[m->iface].has_window;
   if (sure) describe_wrapper(rt->iso, self.As<v8::Object>(), call.self);
+  World *asked = rt->asked;
+  rt->asked = rt->shares ? w : nullptr;
   if (sure || describe(rt->iso, self, call.self)) {
     f.self = self;
     f.serial = ++rt->serial & 0x7fffffff;
     call.self.handle = kTemp | uint64_t(f.serial) << 32 | kSelfTemp;
   }
+  rt->asked = nullptr;
   rt->loan = {};
   rt->frame = &f;
   if (!rt->host(&call, args, argc, text.data(), text.size())) {
@@ -539,6 +565,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   }
   rt->loan = f.loan;
   rt->frame = f.outer;
+  rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
   return f.answered;
 }
@@ -615,6 +642,13 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   World *w = calling_world(m.rt);
   if (!w) return;
   uint32_t given = uint32_t(info.Length()), declared = uint32_t(m.args.size());
+  if (w->rt->shares && !construct) {
+    // A member borrowed from another page works on the object's own. So does `getComputedStyle`.
+    w = owner_of(w, info.This());
+    if (w && given && declared && m.args[0] == 'N' && int32_t(m.iface) == w->rt->window) w = owner_of(w, info[0]);
+    if (!w) return;
+  }
+  Asked asked(w);
   if (given < m.required) {
     return fail_call(m, std::to_string(m.required) + " argument" + (m.required == 1 ? "" : "s") + " required, but only " +
                             std::to_string(given) + " present.");
@@ -748,6 +782,7 @@ void function_called(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t op = data->Get(cx, 0).ToLocalChecked().As<v8::Uint32>()->Value();
   size_t argc = size_t(info.Length()) + 1;
   Borrowed borrowed(w->rt);
+  Asked asked(w);
   Args args(argc);
   Text text;
   put_value(w->rt, data->Get(cx, 1).ToLocalChecked(), text, args.at[0]);
@@ -758,6 +793,12 @@ void function_called(const v8::FunctionCallbackInfo<Value> &info) {
 
 // ---- indexed and named properties
 
+// These run in the context of the script that reads, which can be another page's.
+template <class T>
+World *world_of(const v8::PropertyCallbackInfo<T> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  return w ? owner_of(w, info.Holder()) : w;
+}
 Method *trap_of(World *w, Local<Value> data, uint32_t kind) {
   return w ? w->rt->interfaces[data.As<v8::Uint32>()->Value()].traps[kind] : nullptr;
 }
@@ -768,7 +809,7 @@ bool ask(World *w, const Method &m, const v8::PropertyCallbackInfo<T> &info, con
   return call_host(w, &m, m.op, info.Holder(), reinterpret_cast<v8::ReturnValue<Value> *>(&slot), {}, 0, args, argc, text);
 }
 v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
   if (!m) return v8::Intercepted::kNo;
   Borrowed borrowed(w->rt);
@@ -777,7 +818,7 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
 }
 v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
   if (!m) return v8::Intercepted::kNo;
   Borrowed borrowed(w->rt);
@@ -788,9 +829,10 @@ v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Va
 }
 v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
-  World *w = world_of(cx);
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED_SET);
   if (!m) return v8::Intercepted::kNo;
+  Asked asked(w);
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a[2] = {};
@@ -802,7 +844,7 @@ v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::Propert
   return v8::Intercepted::kYes;
 }
 v8::Intercepted name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED_DELETE);
   if (!m) return v8::Intercepted::kNo;
   Borrowed borrowed(w->rt);
@@ -814,7 +856,7 @@ v8::Intercepted name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo
   return v8::Intercepted::kYes;
 }
 void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED_KEYS);
   if (!m) return;
   Borrowed borrowed(w->rt);
@@ -1269,7 +1311,9 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
 void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
-  Local<v8::Context> cx = iso->GetCurrentContext();
+  // The page that has the name, not the one that asks for it.
+  Local<v8::Context> cx;
+  if (!info.Holder()->GetCreationContext(iso).ToLocal(&cx)) cx = iso->GetCurrentContext();
   int32_t i = info.Data().As<v8::Int32>()->Value();
   Local<v8::Function> f;
   World *w = world_of(cx);
@@ -1603,6 +1647,11 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   if (rt->iso) fill_world(rt, w);
   return id;
 }
+static void make_friends(nt_v8_rt *rt, World *w) {
+  Enter e(rt);
+  w->context.Get(rt->iso)->SetSecurityToken(w->friend_of->context.Get(rt->iso)->GetSecurityToken());
+  w->friend_of = nullptr;
+}
 // Gives a world its globals.
 static void fill_world(nt_v8_rt *rt, World *w) {
   Enter e(rt);
@@ -1622,7 +1671,21 @@ static void fill_world(nt_v8_rt *rt, World *w) {
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), &rt->windows.back());
   }
+  if (w->friend_of) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
+}
+void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
+  rt->shares = true;
+  nt_world(rt, to)->friend_of = nt_world(rt, from);
+  if (rt->iso) make_friends(rt, nt_world(rt, to));
+}
+int32_t nt_v8_incumbent(nt_v8_rt *rt, nt_v8_page *o) {
+  if (!rt->shares || !rt->frame) return 0;
+  Enter e(rt);
+  Local<v8::Context> cx = rt->iso->GetIncumbentContext();
+  World *w = cx.IsEmpty() ? nullptr : world_of(cx);
+  if (w) *o = w->group->page;
+  return w != nullptr;
 }
 // Objects that a page still held when it closed. A handle carries its slot's use count, so whoever
 // drops one later does no harm.
@@ -1647,6 +1710,8 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
   World *w = rt->worlds[id].get();
   if (!rt->iso) {
+    for (auto &o : rt->worlds)
+      if (o && o->friend_of == w) o->friend_of = nullptr;
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
     return;

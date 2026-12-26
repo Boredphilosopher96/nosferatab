@@ -1,0 +1,164 @@
+/// Documents in `iframe` elements, driven by real scripts. What each script should give comes from
+/// Chromium.
+namespace nt.v8
+
+/// The pages of a few servers that are made up here.
+priv fn page_at(url: str) -> Option<(str, str, str)> {
+    match url {
+        "https://app.test/in" => .Some(("", "", "<title>in</title><p id=p>inner</p><script>var made = 1; parent.postMessage(['hello', location.pathname, innerWidth, innerHeight, document.referrer], '*'); onmessage = e => e.source.postMessage(['back', e.data, e.origin, e.source === parent], '*')</script>"))
+        "https://app.test/next" => .Some(("", "", "<title>next</title>"))
+        "https://other.test/in" => .Some(("", "", "<title>other</title><script>onmessage = e => e.source.postMessage(['back', e.data, e.origin, e.source === parent, (() => { try { return parent.document } catch (x) { return [x.name, x.message] } })()], e.origin)</script><iframe name=deep></iframe>"))
+        "https://other.test/deny" => .Some(("X-Frame-Options", "DENY", "<title>deny</title>"))
+        "https://other.test/same" => .Some(("X-Frame-Options", "sameorigin", "<title>same</title>"))
+        "https://app.test/same" => .Some(("X-Frame-Options", "SAMEORIGIN", "<title>same</title>"))
+        "https://other.test/only" => .Some(("Content-Security-Policy", "default-src *; frame-ancestors https://app.test", "<title>only</title>"))
+        "https://other.test/none" => .Some(("Content-Security-Policy", "frame-ancestors 'none'", "<title>none</title>"))
+        "https://app.test/self" => .Some(("", "", "<title>self</title><iframe src=/self></iframe>"))
+        _ => .None
+    }
+}
+
+layer Sites(h: u64): nt.net.Fetcher {
+    fn token() -> (u64, u32) { (0, 0) }
+    fn start(move request: nt.net.Request) {
+        let id = request.id
+        let _ = with_inbox(h) { mut q =>
+            let .Some((name, value, body)) = page_at(request.url) else {
+                q.push(.Failed { id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" })
+                return
+            }
+            let headers = [nt.net.Header { name: "Content-Type", value: "text/html" }].to_vec()
+            if !name.is_empty() { headers.push(nt.net.Header { name, value }) }
+            q.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "127.0.0.1:80", headers: move headers, size: 0, timing: nt.net.Timing.none() })
+            q.push(.Data { id, bytes: std.bytes.of_str(body) })
+            q.push(.Finished { id, timing: nt.net.Timing.none(), received: body.len() })
+        }
+    }
+    fn send(id: nt.net.RequestId, bytes: [u8]) {
+        let _ = id
+        let _ = bytes
+    }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        let events = with_inbox(h, { mut q => std.mem.take(mut q) }) ?? []
+        for e in move events { out.push(move e) }
+    }
+}
+
+priv fn frame_steps(html: str, scripts: [(str, str)]) needs { Native, WebSym } {
+    let inbox = std.hot.box_new(Inbox { events: Box.new([]) })
+    provide { Sites(inbox), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000 })
+        assert run_steps(html, scripts) == 0
+    }
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}
+
+test "frames of the same origin share their objects" {
+    provide { Native, WebSym } {
+        frame_steps("<script>log = []; onmessage = e => log.push([e.data, e.origin, e.source === f.contentWindow]); onload = () => log.push('load')</script><iframe id=f name=g src=/in width=200 height=100 onload='log.push(\"frame\")'></iframe>", [
+            ("log", "[[[\"hello\",\"/in\",200,100,\"https://app.test/one?q=1\"],\"https://app.test\",true],\"frame\",\"load\"]")
+            ("w = f.contentWindow; [w === frames[0], w === window[0], window.length, w === g, w.parent === window, w.top === window, w.frameElement === f, w.name, w.made, parent === window, top === window, frameElement, window[1] === undefined, f.contentDocument === w.document, w.document.title, w.document.defaultView === w]", "[true,true,1,true,true,true,true,\"g\",1,true,true,null,true,true,\"in\",true]")
+            ("d = f.contentDocument; [d.getElementById('p').textContent, d.body.children.length, d.getElementById('p') instanceof HTMLElement, d.getElementById('p') instanceof w.HTMLElement, getComputedStyle(d.getElementById('p')).display, document.querySelector.call(d, '#p') === d.getElementById('p'), document.querySelector('#p')]", "[\"inner\",2,false,true,\"block\",true,null]")
+            ("e = d.createElement('b'); e.textContent = 'new'; d.body.append(e); [d.body.lastChild === e, e.ownerDocument === d, w.eval('document.querySelector(\"b\").textContent')]", "[true,true,\"new\"]")
+            ("w.setTimeout(() => log.push('timer'), 5); w.x = {a: [1]}; w.eval('x.a.push(2); x')", "{\"a\":[1,2]}")
+            ("log.splice(0).length; w.postMessage({a: 1}, '*'); w.postMessage(2, 'https://other.test'); 0", "0")
+            ("log", "[[[\"back\",{\"a\":1},\"https://app.test\",true],\"https://app.test\",true]]")
+            ("log = []; w.location.href = '/next'; 0", "0")
+            ("[f.contentDocument.title, f.contentWindow.location.href, log, f.src, f.contentWindow.length]", "[\"next\",\"https://app.test/next\",[\"frame\"],\"https://app.test/in\",0]")
+            ("f.contentWindow.location.hash = 'a'; log = []; var e = f; f.remove(); [e.contentWindow, e.contentDocument, window.length, window[0] === undefined]", "[null,null,0,true]")
+        ])
+    }
+}
+
+test "empty frames and srcdoc take after their page" {
+    provide { Native, WebSym } {
+        frame_steps("<body></body>", [
+            ("log = []; f = document.createElement('iframe'); before = f.contentWindow; f.onload = () => log.push('load'); document.body.append(f); [before, log, f.contentWindow === window[0], f.contentDocument.URL, f.contentDocument.body.childNodes.length, f.contentWindow.origin, f.contentDocument.readyState, f.contentWindow.innerWidth]", "[null,[\"load\"],true,\"about:blank\",0,\"https://app.test\",\"complete\",300]")
+            ("d = f.contentDocument; d.open(); d.write('<p id=a>written<script>made = document.baseURI; parent.log.push(\"ran\")</' + 'script>'); d.close(); [d.getElementById('a').textContent.slice(0, 7), f.contentWindow.made, log.slice(0, 2)]", "[\"written\",\"https://app.test/one?q=1\",[\"load\",\"ran\"]]")
+            ("log = []; g = document.createElement('iframe'); g.onload = () => log.push(['load', g.contentDocument.URL, g.contentDocument.body.innerHTML]); g.srcdoc = '<b>hi</b><script>parent.log.push([origin, document.baseURI])</' + 'script>'; document.body.append(g); log.length", "0")
+            ("log.map(l => String(l).slice(0, 60))", "[\"https://app.test,https://app.test/one?q=1\",\"load,about:srcdoc,<b>hi</b><script>parent.log.push([origin, \"]")
+            ("log = []; g.removeAttribute('srcdoc'); g.src = '/next'; 0", "0")
+            ("[log.length, log.at(-1).slice(0, 2)]", "[2,[\"load\",\"https://app.test/next\"]]")
+        ])
+    }
+}
+
+test "frames of another origin show strangers little" {
+    provide { Native, WebSym } {
+        frame_steps("<script>log = []; onmessage = e => log.push([e.data, e.origin, e.source === f.contentWindow]); why = f => { try { return [f()]; } catch (e) { return [e.name, e.message]; } }</script><iframe id=f src=https://other.test/in></iframe>", [
+            ("w = f.contentWindow; [f.contentDocument, w === window[0], w === w.window, w.length, w.parent === window, w.top === window, w.closed, w.opener, 'postMessage' in w, w[0] === w[0], w.then]", "[null,true,true,1,true,true,false,null,true,true,null]")
+            ("[why(() => w.document), why(() => w.foo = 1), why(() => w.location.href), why(() => Object.keys(w)), why(() => { w.focus(); w.blur(); })]", "[[\"SecurityError\",\"Failed to read a named property 'document' from 'Window': Blocked a frame with origin \\\"https://app.test\\\" from accessing a cross-origin frame.\"],[\"SecurityError\",\"Failed to set a named property 'foo' on 'Window': Blocked a frame with origin \\\"https://app.test\\\" from accessing a cross-origin frame.\"],[\"SecurityError\",\"Failed to read a named property 'href' from 'Location': Blocked a frame with origin \\\"https://app.test\\\" from accessing a cross-origin frame.\"],[[]],[null]]")
+            ("w.postMessage('hi', '*'); w.postMessage('no', 'https://app.test'); why(() => w.postMessage(1, 'x'))", "[\"SyntaxError\",\"Failed to execute 'postMessage' on 'Window': Invalid target origin 'x' in a call to 'postMessage'.\"]")
+            ("log", "[[[\"back\",\"hi\",\"https://app.test\",true,[\"SecurityError\",\"Failed to read a named property 'document' from 'Window': Blocked a frame with origin \\\"https://other.test\\\" from accessing a cross-origin frame.\"]],\"https://other.test\",true]]")
+            ("w.location = '/next'; 0", "0")
+            ("f.contentDocument.title", "\"next\"")
+        ])
+    }
+}
+
+test "links open in the frame that they name" {
+    provide { Native, WebSym } {
+        frame_steps("<base target=right><a id=a href=/next>a</a><a id=b href=/self target=_self>b</a><a id=c href=/next#x target=RIGHT>c</a><a id=d href=/next#x>d</a><iframe name=left srcdoc=\"<a id=x target=right href='/in'>x</a>\"></iframe><iframe id=f name=right></iframe><script>onhashchange = () => 0; click = (w, id) => { w.document.getElementById(id).click(); return 0; }; at = () => f.contentWindow.location.href</script>", [
+            ("click(window, 'a')", "0")
+            ("f.contentWindow.seen = 1; [at(), location.pathname]", "[\"https://app.test/next\",\"/one\"]")
+            // The document stays when only the fragment differs.
+            ("click(window, 'd')", "0")
+            ("[at(), f.contentWindow.seen]", "[\"https://app.test/next#x\",1]")
+            ("click(left, 'x')", "0")
+            ("[at(), f.contentWindow.seen, f.contentDocument.referrer]", "[\"https://app.test/in\",null,\"https://app.test/one?q=1\"]")
+            // Names are case-sensitive, so this one asks for a new window.
+            ("click(window, 'c')", "0")
+            ("at()", "\"https://app.test/in\"")
+        ])
+    }
+}
+
+test "servers can refuse to be framed" {
+    provide { Native, WebSym } {
+        frame_steps("<script>log = []; put = u => { const f = document.createElement('iframe'); f.onload = () => log.push([u, f.contentDocument?.title, window.length]); f.src = u; document.body.append(f); return 0; }</script>", [
+            ("put('/same'); put('https://other.test/deny'); put('/gone'); put('/self'); 0", "0")
+            ("log.map(l => l.slice(0, 2)).sort()", "[[\"/gone\",null],[\"/same\",\"same\"],[\"/self\",\"self\"],[\"https://other.test/deny\",null]]")
+            ("[...frames[3].document.querySelectorAll('iframe')].map(f => [f.contentDocument.title, f.contentDocument.querySelector('iframe').contentDocument.URL])", "[[\"self\",\"about:blank\"]]")
+        ])
+    }
+}
+
+test "the pointer and the keys reach into frames" {
+    provide { Native, WebSym, nt.net.Fetcher.None, std.sys.Clock.Test, std.sys.MemFs, nt.text.Shaper.Boxes } {
+        start("", 1)
+        let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size: nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }, dpr: 1.0 }, virtual_time: true })
+        let table = nt.script.interface_table(page.names)
+        let hosts = nt.script.Hosts.open()
+        let rt = Runtime.open(WebSym.host(), hosts.raw, 0)
+        provide { V8(rt) } {
+            nt.script.Js.install(table)
+            let host = nt.script.Host.open(move page, hosts, hosts.reserve())
+            let inside = "<body style='margin:0'><input id=i style='display:block;width:100px;height:20px;border:0;padding:0'><button id=b style='display:block;width:100px;height:20px'>b</button><script>for (const t of ['mousedown','mouseup','click','keydown','focus','mouseenter','mouseleave']) addEventListener(t, e => parent.log.push([t, e.target.id || e.target.nodeName || 'window', e.clientX, e.clientY]), true)</script>"
+            let html = "<body style='margin:0'><script>log = []; addEventListener('blur', () => log.push('blur ' + document.activeElement.id)); addEventListener('click', e => log.push(e.target.id))</script><input id=o style='display:block;width:100px;height:20px;border:0;padding:0'><div style='transform:scale(2);transform-origin:0 0;width:200px'><iframe id=f style='display:block;width:150px;height:100px;border:5px solid;padding:5px' srcdoc=\"$inside\"></iframe></div>"
+            nt.script.begin_load(host, nt.net.Url.parse("https://app.test/", .None) ?? nt.net.Url.blank(), std.bytes.of_str(html), "utf-8")
+            assert nt.script.run_until(host, 100_000_000, { h => nt.script.has_reached(h, .Idle) })
+            let w = host.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+            // The frame's content begins at 10, 10 inside of it, twice as large and 20 down.
+            let mouse = nt.script.Mouse { kind: .Move, x: 40.0 + 20.0, y: 20.0 + 20.0 + 50.0, button: 0, clicks: 1, modifiers: 0 }
+            nt.script.mouse(host, mouse)
+            nt.script.mouse(host, nt.script.Mouse { kind: .Down, ..mouse })
+            nt.script.mouse(host, nt.script.Mouse { kind: .Up, ..mouse })
+            assert eval(w, "[log.filter(l => l[0] != 'mouseenter'), document.activeElement === f, f.contentDocument.activeElement.id]") == "[[\"blur f\",[\"focus\",\"window\",null,null],[\"mousedown\",\"b\",20,25],[\"focus\",\"b\",null,null],[\"mouseup\",\"b\",20,25],[\"click\",\"b\",20,25]],true,\"b\"]"
+            let _ = eval(w, "log = []; f.contentDocument.getElementById('i').focus()")
+            nt.script.key(host, nt.script.Key { kind: .Down, key: "x", code: "KeyX", key_code: 88, location: 0, text: "x", modifiers: 0, repeats: false })
+            assert eval(w, "[log, f.contentDocument.getElementById('i').value, o.value]") == "[[[\"focus\",\"i\",null,null],[\"keydown\",\"i\",null,null]],\"x\",\"\"]"
+            let _ = eval(w, "log = []; 0")
+            // The border is the outer page's, and the frame hears that the pointer has gone.
+            nt.script.mouse(host, nt.script.Mouse { x: 4.0, y: 60.0, ..mouse })
+            assert eval(w, "log.some(l => l[0] == 'mouseleave')") == "true"
+            for kind in [nt.script.MouseKind.Down, nt.script.MouseKind.Up] { nt.script.mouse(host, nt.script.Mouse { kind, x: 5.0, y: 5.0, ..mouse }) }
+            nt.script.key(host, nt.script.Key { kind: .Down, key: "y", code: "KeyY", key_code: 89, location: 0, text: "y", modifiers: 0, repeats: false })
+            assert eval(w, "[document.activeElement.id, o.value, f.contentDocument.getElementById('i').value]") == "[\"o\",\"y\",\"x\"]"
+            host.close()
+        }
+        rt.close()
+        hosts.close()
+    }
+}

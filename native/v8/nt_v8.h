@@ -119,6 +119,14 @@ NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
+/* Lets scripts of either world reach the objects of the other, as pages of one origin may. A member
+ * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
+ * argument. */
+NT_API void nt_v8_share(nt_v8_rt *, uint32_t from, uint32_t to);
+/* The page of the script that made the current host call, which is not always that of the function it
+ * called. Returns 0 when there is none or no worlds share. */
+NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);
+
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
 /* A value that is no longer alive is not called, and the result is `undefined`. */
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */

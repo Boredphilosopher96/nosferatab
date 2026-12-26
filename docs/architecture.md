@@ -363,8 +363,8 @@ list dependencies.
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
-| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
-| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
+| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness, and the pictures of the documents in its `iframe` elements |
+| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
 | 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |

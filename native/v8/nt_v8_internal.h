@@ -114,6 +114,7 @@ struct World {
   uint32_t id;
   bool main;  // the first of its group
   std::string name;
+  World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
@@ -226,6 +227,8 @@ struct nt_v8_rt {
   Frame *frame = nullptr;
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
+  bool shares = false;        // scripts of one page reach into another, as with frames
+  World *asked = nullptr;     // while such a runtime converts arguments: whose member is called
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
   std::unordered_multimap<int, Module> modules;  // by identity hash
   Import import;  // the one taken last, for its texts

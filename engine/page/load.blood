@@ -42,10 +42,10 @@ pub enum Progress {
 
 /// Starts parsing a document. `charset` is what the server said, or empty.
 pub fn Page.begin(mut p: Page, move url: nt.net.Url, bytes: [u8], charset: view str) {
-    p.base_url = url.clone()
+    p.base_url = if p.home_base is .Some(u) { u.clone() } else { url.clone() }
     p.styles.set_base(p.base_url.href())
     p.ready = .Loading
-    let parser = nt.html.Parser.new(nt.html.Options { charset: charset.to_owned(), scripting: true, is_local: url.scheme == "file" })
+    let parser = nt.html.Parser.new(nt.html.Options { charset: charset.to_owned(), scripting: true, is_local: url.scheme == "file", is_srcdoc: url.scheme == "about" && url.path == "srcdoc" })
     p.url = move url
     parser.push(bytes)
     parser.close()
@@ -226,6 +226,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             while !at.is_none() {
                 forget_offset(mut p, at)
                 let name = p.doc.node(at).name
+                if name == nt.base.names.IFRAME { queue_frame(mut p, at) }
                 if name == nt.base.names.STYLE || name == nt.base.names.LINK {
                     drop_sheet(mut p, at)
                     cancel_sheets(mut p, at)
@@ -245,6 +246,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
             if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
             if n.name == nt.base.names.SCRIPT && name == nt.base.names.SRC && !from_parser { queue_script(mut p, node) }
+            if n.name == nt.base.names.IFRAME && (name == nt.base.names.SRC || name == nt.base.names.SRCDOC) { queue_frame(mut p, node) }
             if n.name == nt.base.names.BASE { find_base(mut p) }
             if n.name == nt.base.names.META && (name == nt.base.names.NAME || name == nt.base.names.CONTENT) { read_policy(mut p, node) }
         }
@@ -265,6 +267,7 @@ priv fn connected(mut p: Page, node: nt.base.NodeId, from_parser: bool) {
     if n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
     else if n.name == nt.base.names.LINK { refresh_link(mut p, node) }
     else if n.name == nt.base.names.BASE { find_base(mut p) }
+    else if n.name == nt.base.names.IFRAME { queue_frame(mut p, node) }
     else if n.name == nt.base.names.META { read_policy(mut p, node) }
     else if n.name == nt.base.names.SCRIPT {
         // The parser hands its own scripts out through `Progress.Script`.
@@ -286,6 +289,12 @@ priv fn queue_script(mut p: Page, node: nt.base.NodeId) {
         if t is .RunScript { node: queued } && queued == r { return }
     }
     p.now.push(.RunScript { node: r })
+}
+
+priv fn queue_frame(mut p: Page, node: nt.base.NodeId) {
+    let r = p.doc.handle(node)
+    for t in p.now { if t is .Frame { node: queued } && queued == r { return } }
+    p.now.push(.Frame { node: r })
 }
 
 /// Text below a `style` element changed.
@@ -382,9 +391,22 @@ pub fn Page.policy_of(p: Page, node: nt.base.NodeId) -> nt.net.ReferrerPolicy {
     nt.net.ReferrerPolicy.parse(attr_or_empty(p, node, nt.base.names.REFERRERPOLICY)) ?? p.policy
 }
 
+/// The window that a link names: its own `target`, or that of the first `base` element with one.
+pub fn Page.target_of(p: Page, node: nt.base.NodeId) -> str {
+    let Option.Some(name) = p.names.find("target") else { return "" }
+    if p.doc.attr(node, name) is .Some(own) { return own.to_owned() }
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        let all = if p.doc.node(at).name == nt.base.names.BASE { p.doc.attr(at, name) } else { Option.None<view str> }
+        if all is .Some(target) { return target.to_owned() }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    ""
+}
+
 /// The first `base` element with a usable `href` decides.
 priv fn find_base(mut p: Page) {
-    let base = p.url.clone()
+    let base = if p.home_base is .Some(u) { u.clone() } else { p.url.clone() }
     let at = nt.dom.ROOT
     while !at.is_none() {
         if p.doc.node(at).name == nt.base.names.BASE {
@@ -422,7 +444,7 @@ priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.N
 priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef, goal: Goal, integrity: str) -> nt.net.RequestId {
     // A URL that doesn't parse fails like a file that isn't there.
     let full = nt.net.Url.parse(url, .Some(p.base_url.clone())) ?? missing_url()
-    let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.url)
+    let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.asker())
     ask.policy = p.policy
     ask.integrity = integrity.clone()
     let crossorigin: Option<str> = .None
@@ -455,7 +477,7 @@ pub fn Page.cancel(mut p: Page, id: nt.net.RequestId) { let _ = p.net.with({ mut
 
 /// Opens a WebSocket in this page's name.
 pub fn Page.connect(mut p: Page, url: nt.net.Url, protocols: Vec<str>, random: [u8; 32], by: Option<nt.net.Starter>) -> nt.net.RequestId {
-    let ask = Option.Some(nt.net.Connect { url: url.clone(), protocols: protocols.clone(), owner: p.net_owner, from: p.url.clone(), random, by: by.clone() })
+    let ask = Option.Some(nt.net.Connect { url: url.clone(), protocols: protocols.clone(), owner: p.net_owner, from: p.asker(), random, by: by.clone() })
     let id = p.network().with() { mut s =>
         match std.mem.replace(mut ask, .None) { .Some(a) => s.connect(a), .None => nt.net.RequestId { raw: 0 } }
     }
@@ -649,7 +671,7 @@ priv fn use_fonts(mut p: Page) needs { nt.text.Shaper } {
 fn request_fonts(mut p: Page) {
     for r in p.styles.text.take_face_requests() {
         let url = nt.net.Url.parse(r.url, .None) ?? missing_url()
-        let id = p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.url))
+        let id = p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.asker()))
         p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Font, goal: .Font { face: r.face } })
     }
 }
