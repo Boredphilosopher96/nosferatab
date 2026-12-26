@@ -308,6 +308,14 @@ flowchart LR
   Chromium's canvases go through the older code.
 - `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
   while a display list is replayed.
+- **Why doesn't each `lineTo` cross into Blood?** The crossing costs more than the line. A member whose
+  `args` start with `~` in `canvas_table.blood` answers nothing and can't fail in Blood, so
+  `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
+  with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
+  therefore stays as written, and anything that reads sees all that came before. V8 may call such
+  members straight from compiled code.
+- `nt.canvas.Memo` keeps what charts ask again on each redraw: fonts whose text means the same on
+  every element, and the numbers of `measureText`.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
 
