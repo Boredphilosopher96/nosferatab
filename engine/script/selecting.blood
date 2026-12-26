@@ -7,7 +7,8 @@ namespace nt.script
 pub const SHOW_SELECT_PICKER: u32 = 0xa2e
 
 /// A press with the left button that nobody canceled: it opens or closes a drop-down, and chooses in a list.
-priv fn press_select(h: Host, target: nt.base.NodeRef, m: Mouse) {
+priv fn press_select(h: Host, target: nt.base.NodeRef, m: Mouse) needs { Js, nt.text.Shaper } {
+    if press_base_select(h, target, m) { return }
     let _ = h.page.with() { mut p =>
         let n = p.connected(target) ?? nt.base.NodeId.none()
         let select = if n.is_none() { n } else { p.select_for(n) }
@@ -30,15 +31,151 @@ priv fn release_select(h: Host) needs { Js } {
 priv fn close_picker(h: Host) { let _ = h.page.with({ mut p => p.open_picker(nt.base.NodeId.none()) }) }
 
 /// Opens a drop-down that a trusted click on its label reached.
-priv fn open_from_label(h: Host, node: nt.base.NodeRef) {
+priv fn open_from_label(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let opens = false
     let _ = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return }
-        if p.doc.is_html(n, nt.base.names.SELECT) && p.select_for(n) == n && !p.doc.is_list_box(n) { p.open_picker(n) }
+        opens = p.doc.is_html(n, nt.base.names.SELECT) && p.select_for(n) == n && !p.doc.is_list_box(n)
     }
+    if opens { open_select(h, node, .Mouse) }
+}
+
+/// Opens a drop-down. A picker made of boxes gives focus to one of its options.
+/// PopoverElementForAppearanceBase::ShowPopoverInternal.
+priv fn open_select(h: Host, select: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text.Shaper } {
+    let first = h.page.with() { mut p =>
+        let .Some(n) = p.connected(select) else { return no_node() }
+        p.open_picker(n)
+        if p.open_base_picker() != n { return no_node() }
+        p.bring_to(.Paint)
+        ref_of(p, p.first_in_picker(n))
+    } ?? no_node()
+    if first.node.is_none() { return }
+    move_focus(h, first, by)
+    if by == .Mouse { let _ = h.page.with({ mut p => if p.connected(first) is .Some(n) { let _ = p.reveal_focus(n) } }) }
+}
+
+/// Closes a picker made of boxes. Focus goes from it to the `select`.
+priv fn close_base_picker(h: Host, refocuses: bool) needs { Js, nt.text.Shaper } {
+    let to = h.page.with() { mut p =>
+        let select = p.open_base_picker()
+        let was_in = p.is_in_picker(select, p.states.focus)
+        p.open_picker(nt.base.NodeId.none())
+        if was_in && refocuses { ref_of(p, select) } else { no_node() }
+    } ?? no_node()
+    if !to.node.is_none() { focus_from_script(h, to) }
 }
 
 @derive(Copy)
-priv enum ByKey { Ignored, Used, Changed { select: nt.base.NodeRef } }
+priv enum BasePress { Other, Taken, Open, Close }
+
+/// A press on a `select` with the base appearance. An open picker leaves it to what is in it. Answers
+/// whether it was one. MenuListSelectType::DefaultEventHandler.
+priv fn press_base_select(h: Host, target: nt.base.NodeRef, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
+    let what = h.page.with() { mut p =>
+        p.input.selecting.opened_at = .None
+        let .Some(n) = p.connected(target) else { return BasePress.Other }
+        let select = p.select_for(n)
+        let look = if select.is_none() { nt.style.BaseSelect.None } else { p.styles.base_select(p.doc, select) }
+        if look == .List { return BasePress.Taken }
+        // A press outside closes the picker once it is over.
+        if look != .Picker { return if p.open_base_picker().is_none() { BasePress.Other } else { BasePress.Taken } }
+        if !p.is_picker_open(select) { return BasePress.Open }
+        if p.is_in_picker(select, n) { BasePress.Taken } else { BasePress.Close }
+    } ?? .Other
+    match what {
+        .Other => { return false }
+        .Taken => {}
+        .Open => {
+            let _ = h.page.with({ mut p => p.input.selecting.opened_at = .Some((m.x, m.y)) })
+            let select = h.page.with({ mut p => ref_of(p, p.select_for(p.connected(target) ?? nt.base.NodeId.none())) }) ?? no_node()
+            open_select(h, select, .Mouse)
+        }
+        .Close => close_base_picker(h, true)
+    }
+    true
+}
+
+/// Whether a press there keeps focus from moving by itself.
+priv fn keeps_focus(p: nt.page.Page, target: nt.base.NodeRef) -> bool {
+    let .Some(n) = p.connected(target) else { return false }
+    let select = p.select_for(n)
+    if select.is_none() || p.styles.base_select(p.doc, select) != .Picker { return false }
+    n == select || !p.is_in_picker(select, n)
+}
+
+/// Whether Enter opens it: a closed drop-down. MenuListSelectType::ShouldOpenPopupForKeyPressEvent.
+priv fn opens_by_enter(h: Host, target: nt.base.NodeRef) -> bool {
+    h.page.with({ mut p => p.connected(target) is .Some(n) && p.doc.is_html(n, nt.base.names.SELECT) && p.select_for(n) == n && !p.doc.is_list_box(n) && !p.is_picker_open(n) }) == .Some(true)
+}
+
+/// How far the pointer moves at least to drag from the button to an option, in px.
+/// HTMLOptionElement::kPopupMenuDragEpsilon.
+priv const DRAG: f64 = 5.0
+
+/// The left button came up: that chooses in an open picker, and closes it from outside.
+priv fn release_base_select(h: Host, target: nt.base.NodeRef, m: Mouse) needs { Js, nt.text.Shaper } {
+    let state = h.page.with() { mut p =>
+        let select = p.open_base_picker()
+        let from = p.input.selecting.opened_at
+        p.input.selecting.opened_at = .None
+        if select.is_none() { return Option.None }
+        let n = p.connected(target) ?? nt.base.NodeId.none()
+        let pressed = p.connected(p.input.pressed) ?? nt.base.NodeId.none()
+        let is_outside = n.is_none() || p.select_for(n) != select
+        let was_outside = pressed.is_none() || p.select_for(pressed) != select
+        let stays = from is .Some((x, y)) && (m.x - x) * (m.x - x) + (m.y - y) * (m.y - y) <= DRAG * DRAG
+        let option = if stays { Option<nt.page.BaseOption>.None } else { p.base_option(n) }
+        Option.Some((is_outside && was_outside, option))
+    }
+    let .Some(.Some((closes, option))) = state else { return }
+    // Document::HandlePopoverLightDismiss.
+    if closes { close_base_picker(h, false) } else if option is .Some(o) { let _ = choose_base(h, o) }
+}
+
+/// Chooses an option by itself, tells that, and closes the picker around it. Answers whether it can be chosen.
+/// HTMLOptionElement::ChooseOption.
+priv fn choose_base(h: Host, o: nt.page.BaseOption) -> bool needs { Js, nt.text.Shaper } {
+    let done = h.page.with() { mut p =>
+        let select = ref_of(p, o.select)
+        let chose = p.choose_base_option(o)
+        p.settle()
+        (chose, select)
+    }
+    let .Some((.Some(changed), select)) = done else { return false }
+    settle_page(h)
+    if changed { fire_change(h, select, true) }
+    if !o.in_list { close_base_picker(h, true) }
+    true
+}
+
+/// `keydown` on an option that has focus. Answers whether that uses up the key.
+priv fn base_option_key(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
+    let at = h.page.with() { mut p =>
+        let n = p.connected(target) ?? nt.base.NodeId.none()
+        (p.base_option(n), p.open_base_picker())
+    }
+    let .Some((option, open)) = at else { return false }
+    if k.key == "Escape" && !open.is_none() {
+        close_base_picker(h, true)
+        return true
+    }
+    let .Some(o) = option else { return false }
+    let commands = k.modifiers & (ALT | CTRL | META) != 0
+    if k.key == "Tab" && !commands && !o.in_list {
+        close_base_picker(h, true)
+        return true
+    }
+    if commands || k.modifiers & SHIFT != 0 { return false }
+    if k.key == " " || k.key == "Enter" { return choose_base(h, o) }
+    let to = h.page.with({ mut p => if p.base_option_by_key(o, k.key) is .Some(n) { ref_of(p, n) } else { no_node() } }) ?? no_node()
+    if to.node.is_none() { return false }
+    move_focus(h, to, .Keyboard)
+    true
+}
+
+@derive(Copy)
+priv enum ByKey { Ignored, Used, Opens, Changed { select: nt.base.NodeRef }, Focus { option: nt.base.NodeRef } }
 
 /// `keydown` in a `select`. Answers whether that uses up the key.
 priv fn select_key(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
@@ -50,10 +187,10 @@ priv fn select_key(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js,
         let is_list = p.doc.is_list_box(n)
         let is_open = p.is_picker_open(n)
         let arrow = k.key == "ArrowDown" || k.key == "ArrowUp"
-        if !is_list && !is_open && (arrow && k.modifiers & ALT != 0 || k.key == "F4" && k.modifiers & (ALT | CTRL) == 0) {
-            p.open_picker(n)
-            return ByKey.Used
-        }
+        let is_base = !(p.styles.base_select(p.doc, n) is .None)
+        let any_arrow = arrow || k.key == "ArrowLeft" || k.key == "ArrowRight"
+        if !is_list && !is_open && (arrow && k.modifiers & ALT != 0 || is_base && any_arrow || k.key == "F4" && k.modifiers & (ALT | CTRL) == 0) { return ByKey.Opens }
+        if is_base && (is_list || !is_open || p.open_base_picker() == n) { return ByKey.Ignored }
         if is_open && (k.key == "Escape" || arrow && k.modifiers & ALT != 0) {
             p.open_picker(nt.base.NodeId.none())
             return ByKey.Used
@@ -79,25 +216,32 @@ priv fn select_key(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js,
     match done ?? .Ignored {
         .Ignored => false
         .Used => true
+        .Opens => {
+            open_select(h, target, .Keyboard)
+            true
+        }
         .Changed { select } => {
             fire_change(h, select, true)
             true
         }
+        .Focus { .. } => false
     }
 }
 
 /// A typed character in a `select`: a space opens a drop-down, others find an option by its label.
 /// HTMLSelectElement::TypeAheadFind. Answers whether there was a `select` for it.
-priv fn select_character(h: Host, target: nt.base.NodeRef, text: view str) -> bool needs { Js } {
+priv fn select_character(h: Host, target: nt.base.NodeRef, text: view str) -> bool needs { Js, nt.text.Shaper } {
     let now = h.realm({ mut r => r.time.now }) ?? 0
     let done = h.page.with() { mut p =>
-        let .Some(n) = p.connected(target) else { return ByKey.Ignored }
+        let .Some(at) = p.connected(target) else { return ByKey.Ignored }
+        if p.base_option(at) is .Some(o) {
+            let to = p.find_option(o.select, o.option, text, now)
+            return if to.is_none() || !p.is_focusable(to) { ByKey.Used } else { ByKey.Focus { option: p.doc.handle(to) } }
+        }
+        let n = at
         if !p.doc.is_html(n, nt.base.names.SELECT) || p.select_for(n) != n { return ByKey.Ignored }
         let is_open = p.is_picker_open(n)
-        if text == " " && !p.is_finding(n, now) {
-            if !p.doc.is_list_box(n) && !is_open { p.open_picker(n) }
-            return ByKey.Used
-        }
+        if text == " " && !p.is_finding(n, now) { return if !p.doc.is_list_box(n) && !is_open { ByKey.Opens } else { ByKey.Used } }
         let on = p.selected_options(n)
         let from = if is_open && p.connected(p.input.selecting.at) is .Some(at) { at } else if on.is_empty() { nt.base.NodeId.none() } else { on[0] }
         let to = p.find_option(n, from, text, now)
@@ -108,7 +252,12 @@ priv fn select_character(h: Host, target: nt.base.NodeRef, text: view str) -> bo
         }
         if p.choose_by_hand(n, to) { ByKey.Changed { select: target } } else { ByKey.Used }
     }
-    if done is .Some(.Changed { select }) { fire_change(h, select, true) }
+    match done ?? .Ignored {
+        .Changed { select } => fire_change(h, select, true)
+        .Opens => open_select(h, target, .Keyboard)
+        .Focus { option } => move_focus(h, option, .Keyboard)
+        _ => {}
+    }
     !((done ?? .Ignored) is .Ignored)
 }
 
@@ -116,6 +265,7 @@ priv fn select_character(h: Host, target: nt.base.NodeRef, text: view str) -> bo
 priv fn show_select_picker(c: Call) needs { Js, nt.text.Shaper } {
     let h = c.host
     let is_active = is_activated(h)
+    let opens = no_node()
     let problem = h.page.with() { mut p =>
         let n = arg_node(p, c.this)
         if n.is_none() || !p.doc.is_html(n, nt.base.names.SELECT) { return 1u32 }
@@ -123,12 +273,13 @@ priv fn show_select_picker(c: Call) needs { Js, nt.text.Shaper } {
         if !is_active { return 3 }
         p.bring_to(.Paint)
         if p.doc.node(n).flags & nt.dom.CONNECTED == 0 || p.first_fragment(n).is_none() { return 4 }
-        if !p.doc.is_list_box(n) { p.open_picker(n) }
+        opens = if p.doc.is_list_box(n) || p.is_picker_open(n) { no_node() } else { p.doc.handle(n) }
         0
     } ?? 1
     match problem {
         0 => {
             spend_activation(h)
+            if !opens.node.is_none() { open_select(h, opens, .Script) }
             Js.ret_undefined()
         }
         2 => Js.throw_dom("InvalidStateError", "showPicker() cannot be used on immutable controls.")
