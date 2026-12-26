@@ -31,8 +31,9 @@ const SCROLL_RESTORATION: u32 = 0x5218
 /// Chromium keeps this many entries.
 priv const HISTORY_MAX: u64 = 50
 
-/// One entry of the session history. `state` is a copy that belongs to the entry.
-priv struct Entry { url: nt.net.Url, state: Value }
+/// One entry of the session history. `state` is a copy that belongs to the entry. `x` and `y` are how
+/// far the window was scrolled when the page left it.
+priv struct Entry { url: nt.net.Url, state: Value, x: f64 = 0.0, y: f64 = 0.0 }
 
 /// Another document that the page asked for.
 pub struct Navigation {
@@ -107,7 +108,7 @@ pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64) {
 }
 
 /// Goes to another entry of the same document.
-pub fn go_within(h: Host, delta: i32) needs { Js } { traverse(h, delta) }
+pub fn go_within(h: Host, delta: i32) needs { Js, nt.text.Shaper } { traverse(h, delta) }
 
 priv fn location_members() -> Vec<Member> {
     let t: Vec<Member> = []
@@ -219,7 +220,7 @@ priv fn without_mark(value: view str, mark: view str) -> str {
     if value.starts_with(mark) { value[1..].clone() } else { value.to_owned() }
 }
 
-priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
     let word = arg_text(args, 0, text)
     if c.op & SETS != 0 && c.op & ~SETS != SCROLL_RESTORATION {
         let u = page_url(c.host)
@@ -227,7 +228,7 @@ priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js } {
         let base = if op == HREF { c.host.page.with({ mut p => p.base_url.clone() }) ?? u.clone() } else { u.clone() }
         return match with_part(base, op, word) {
             // Setting the same fragment again does nothing. The other parts would load the page anew.
-            .Some(to) => if op != HASH || to.fragment != u.fragment { follow(c.host, move to, false) }
+            .Some(to) => if op != HASH || to.fragment != u.fragment && (to.fragment.len() > 1 || u.fragment.len() > 1) { follow(c.host, move to, false) }
             .None => if op == HREF { Js.throw_dom("SyntaxError", "'$word' is not a valid URL.") }
         }
     }
@@ -277,10 +278,10 @@ priv fn want(h: Host, move n: Navigation) {
 
 /// Follows `to` inside the document when only the fragment differs. Other documents are for the
 /// driver to load.
-pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js } { follow_as(h, move to, replaces, .None) }
+pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } { follow_as(h, move to, replaces, .None) }
 
 /// The same for a link with its own referrer policy.
-fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net.ReferrerPolicy>) needs { Js } {
+fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net.ReferrerPolicy>) needs { Js, nt.text.Shaper } {
     let from = page_url(h)
     if to.fragment.is_empty() || to.without_fragment() != from.without_fragment() {
         // A page can't show local files or a page of its own making under the user's eyes: Blink's
@@ -293,8 +294,8 @@ fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net
     let new_hash = to.href()
     let old = record(h, move to, Value { raw: 0 }, replaces || same)
     drop_states(old)
-    set_target(h)
     fire_pop_state(h)
+    go_to_fragment(h)
     if !same { queue(h, .Web { job: .HashChange { from: from.href(), to: new_hash } }) }
 }
 
@@ -304,6 +305,7 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Ve
     let from = page_url(h)
     show_url(h, to)
     let slot = Option.Some(Entry { url: move to, state })
+    let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
     h.with_web() { mut w =>
         let gone: Vec<Value> = []
         let .Some(entry) = std.mem.replace(mut slot, .None) else { return gone }
@@ -314,6 +316,8 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Ve
             w.history.entries[w.history.at] = entry
             return gone
         }
+        w.history.entries[w.history.at].x = window.x
+        w.history.entries[w.history.at].y = window.y
         // A new entry cuts off the ones ahead.
         w.history.after = 0
         for i in w.history.at + 1..w.history.entries.len() { gone.push(w.history.entries[i].state) }
@@ -343,21 +347,50 @@ priv fn show_url(h: Host, to: nt.net.Url) {
     }
 }
 
-/// `:target` follows the fragment.
-priv fn set_target(h: Host) {
+/// Shows the element that the fragment names. After Blink's FragmentAnchor and
+/// ElementFragmentAnchor.
+fn go_to_fragment(h: Host) needs { nt.text.Shaper } {
+    let found = set_target(h)
     let _ = h.page.with() { mut p =>
+        if p.connected(found) is .Some(n) {
+            p.input.start = found
+            p.bring_to(.Paint)
+            let (x, y) = p.rules_for(n, .Start, .Nearest)
+            let _ = p.reveal(n, x, y, false, false)
+        } else if p.url.fragment.len() <= 1 || p.url.fragment.eq_ignore_ascii_case("#top") {
+            let _ = p.scroll_to(nt.dom.ROOT, .None, .Some(0.0))
+        }
+    }
+}
+
+/// The first `a` element of that name, for documents from before ids.
+priv fn anchor_named(p: nt.page.Page, name: view str) -> nt.base.NodeId {
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.A && p.doc.attr(at, nt.base.names.NAME) == .Some(name) { return at }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    nt.base.NodeId.none()
+}
+
+/// `:target` follows the fragment. Answers with the element.
+priv fn set_target(h: Host) -> nt.base.NodeRef {
+    h.page.with() { mut p =>
         let n = nt.base.NodeId.none()
         if p.url.fragment.len() > 1 {
             let raw = p.url.fragment[1..].clone()
             n = element_by_id(mut p, nt.dom.ROOT, raw)
+            if n.is_none() { n = anchor_named(p, raw) }
             if n.is_none() {
                 let plain = ""
                 std.enc.push_percent_decode_lossy(mut plain, raw)
                 n = element_by_id(mut p, nt.dom.ROOT, plain)
+                if n.is_none() { n = anchor_named(p, plain) }
             }
         }
         if n != p.states.target { p.set_states({ mut s => s.target = n }) }
-    }
+        if n.is_none() { no_node() } else { p.doc.handle(n) }
+    } ?? no_node()
 }
 
 /// CanChangeToUrlForHistoryApi of core/frame/history_util.cc.
@@ -392,8 +425,9 @@ priv fn change_state(c: Call, args: [Arg], text: view str) needs { Js } {
 }
 
 /// Goes to another entry. One of another document is for the driver to load.
-priv fn traverse(h: Host, delta: i32) needs { Js } {
+priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
     let from = page_url(h)
+    let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
     let to = h.with_web() { mut w =>
         let at = w.history.at.to_i64() + delta.to_i64()
         let last = std.num.max(w.history.entries.len(), 1).to_i64() - 1
@@ -403,13 +437,19 @@ priv fn traverse(h: Host, delta: i32) needs { Js } {
             return Option.None
         }
         if w.history.entries.is_empty() { return Option.None }
+        w.history.entries[w.history.at].x = window.x
+        w.history.entries[w.history.at].y = window.y
         w.history.at = at.to_u64()
-        Option.Some(w.history.entries[w.history.at].url.clone())
+        let e = w.history.entries[w.history.at]
+        Option.Some((e.url.clone(), e.x, e.y))
     }
-    let .Some(.Some(url)) = to else { return }
+    let .Some(.Some((url, x, y))) = to else { return }
     show_url(h, url)
-    set_target(h)
     fire_pop_state(h)
+    let _ = set_target(h)
+    if h.with_web({ mut w => w.history.manual_scroll }) != .Some(true) {
+        let _ = h.page.with({ mut p => p.scroll_to(nt.dom.ROOT, .Some(x), .Some(y)) })
+    }
     if from.fragment != url.fragment && from.without_fragment() == url.without_fragment() { fire_hash_change(h, from.href(), url.href()) }
 }
 
