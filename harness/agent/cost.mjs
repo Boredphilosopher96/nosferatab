@@ -1,6 +1,7 @@
 // What it costs an agent to do whole tasks through an MCP server: context, calls, time, memory and CPU.
 //   npm ci --prefix harness/agent
-//   node harness/agent/cost.mjs --browser out/nosferatab [--only todo,login] [--runs 5] [--show] [--json FILE]
+//   node harness/agent/cost.mjs --browser out/nosferatab [--only todo,login] [--runs 5] [--show] [--json FILE] [--limits]
+// With --limits, only Nosferatab does the tasks, and one that costs more than its limits fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import fs from 'node:fs';
@@ -15,12 +16,12 @@ import { TASKS } from './tasks.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const { values: o } = parseArgs({ options: {
   browser: { type: 'string' }, chromium: { type: 'string', default: process.env.CHROMIUM }, only: { type: 'string' },
-  runs: { type: 'string', default: '5' }, show: { type: 'boolean' }, json: { type: 'string' },
+  runs: { type: 'string', default: '5' }, show: { type: 'boolean' }, json: { type: 'string' }, limits: { type: 'boolean' },
 } });
 
 const SUBJECTS = {
   nosferatab: o.browser && [path.resolve(o.browser), 'mcp'],
-  playwright: [process.execPath, path.join(HERE, 'node_modules/@playwright/mcp/cli.js'), '--headless', '--isolated',
+  playwright: !o.limits && [process.execPath, path.join(HERE, 'node_modules/@playwright/mcp/cli.js'), '--headless', '--isolated',
     ...(o.chromium ? ['--executable-path', o.chromium] : []),
     ...(process.platform === 'linux' ? ['--no-sandbox'] : [])],
 };
@@ -98,7 +99,7 @@ async function once(subject, task) {
     const startMs = performance.now() - t0;
     const seen = [];
     let context = 0, chars = 0, ms = 0, calls = 0;
-    for (const [name, wanted, expected] of TASKS[task][subject](`http://127.0.0.1:${server.address().port}/${TASKS[task].page}`)) {
+    for (const [name, wanted, expected] of TASKS[task][subject](await address(TASKS[task].page))) {
       const args = resolve(wanted, seen);
       const from = performance.now();
       const { content, isError } = await client.ask('tools/call', { name, arguments: args });
@@ -140,6 +141,19 @@ const server = http.createServer((q, a) => {
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 
+// The heavy app has its own server, and is built on first use.
+const app = path.join(HERE, '../perf/dashboard');
+let heavy;
+async function address(page) {
+  if (page !== 'dashboard') return `http://127.0.0.1:${server.address().port}/${page}`;
+  if (!heavy) {
+    if (!fs.existsSync(path.join(app, 'node_modules'))) execFileSync('npm', ['ci', '--no-audit', '--no-fund'], { cwd: app, stdio: 'inherit' });
+    await import('../perf/dashboard/build.mjs');
+    heavy = await (await import('../perf/dashboard/server.mjs')).start();
+  }
+  return heavy.url;
+}
+
 const tasks = o.only ? o.only.split(',') : Object.keys(TASKS);
 const result = {};
 for (const task of tasks) {
@@ -159,5 +173,12 @@ for (const task of tasks) {
 }
 console.log('| Task | Server | Finished | Tool list, tokens | Calls and answers, tokens | Calls | Start, ms | Calls, ms | Peak, MB | CPU, ms |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|');
 for (const [task, by] of Object.entries(result)) for (const [subject, r] of Object.entries(by)) console.log(!r ? `| ${task} | ${subject} | no | | | | | | | |` : `| ${task} | ${subject} | yes | ${r.list} | ${r.context} | ${r.calls} | ${r.startMs} | ${r.ms} | ${r.peakMB} | ${r.cpuMs} |`);
+for (const task of o.limits ? tasks : []) {
+  for (const [what, most] of Object.entries(TASKS[task].limits ?? {})) {
+    const got = result[task].nosferatab?.[what];
+    if (!(got <= most)) { console.error(`${task} costs too much: ${what} is ${got}, and the limit ${most}`); process.exitCode = 1; }
+  }
+}
 if (o.json) fs.writeFileSync(o.json, `${JSON.stringify(result, null, 1)}\n`);
 server.close();
+heavy?.stop();

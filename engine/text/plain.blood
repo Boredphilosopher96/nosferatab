@@ -1,0 +1,329 @@
+/// Shapes text of Latin letters without HarfBuzz.
+///
+/// Most fonts do two things with such text: they place each letter, and move pairs closer together. So
+/// HarfBuzz is asked once for each letter and each pair that comes up, and the rest is adding. Text
+/// with a ligature goes to HarfBuzz as before, and so does a word with a letter that can look
+/// different depending on others around it.
+namespace nt.text
+
+/// U+0020 to U+007E, U+00A0 to U+00FF, and some punctuation.
+priv const CHARS: u64 = 199
+priv const NONE: u64 = std.u64.MAX
+priv const PUNCTUATION: [u32; 8] = [0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026]
+/// Pages choose how many font sets there are, and each table can take 50 KB.
+priv const MAX_PLAIN: u64 = 256
+
+/// What two letters add to their own widths: to the advance of each, and to the offset of the second.
+@derive(Copy, Eq)
+priv struct Pair { first: i32, second: i32, dx: i32, flags: u32 }
+
+priv const UNKNOWN: u8 = 0
+/// Only HarfBuzz knows.
+priv const SPECIAL: u8 = 1
+/// In `PlainTable.states`: known, and nothing more to it.
+priv const FREE: u8 = 2
+/// Known, but HarfBuzz has to see the word around it, and the same before it was asked.
+priv const IN_WORD: u8 = 3
+priv const UNKNOWN_IN_WORD: u8 = 4
+/// The first row of `PlainTable.values`.
+priv const FIRST_VALUE: u64 = 2
+
+/// A set has this many letters shaped by HarfBuzz before it gets a table, which costs about as much.
+priv const FIRST_LETTERS: u32 = 400
+
+/// What the rules of a font say about the letters, in one script and at any size.
+struct PlainRules {
+    priv font: nt.base.FontId
+    priv script: u8
+    priv locale: str
+    priv features: Vec<Feature>
+    /// With `No`, this font's text always goes to HarfBuzz.
+    priv how: Pairwise
+    priv alone: Vec<u8>
+    priv ligatures: Vec<u8>
+}
+
+/// The letters and pairs of one font set in one script.
+struct PlainTable {
+    /// Its row in `Text.rules`, and [[PlainRules.how]].
+    priv rules: u64
+    priv how: Pairwise
+    priv font: Candidate
+    priv size: f32
+    /// By letter. `letters` has those that are [[FREE]] or [[IN_WORD]].
+    priv states: Vec<u8>
+    priv letters: Vec<Glyph>
+    /// By first letter, where its row in `pairs` starts, or [[NO_PLACE]].
+    priv rows: Vec<u32>
+    /// [[UNKNOWN]], [[SPECIAL]], or [[FIRST_VALUE]] plus a row of `values`.
+    priv pairs: Vec<u8>
+    priv values: Vec<Pair>
+}
+priv const NO_PLACE: u32 = std.u32.MAX
+
+@inline priv fn index_of(b: [u8], at: u64) -> (u64, u64) {
+    let x = b[at]
+    if x < 0x80 { return (if x >= 0x20 && x < 0x7f { x.to_u64() - 0x20 } else { NONE }, 1) }
+    let c = nt.text.unicode.char_at(b, at)
+    // U+00AD is invisible.
+    if c.c >= 0xa0 && c.c <= 0xff && c.c != 0xad { return (c.c.to_u64() - 0xa0 + 95, c.len) }
+    for i in 0..PUNCTUATION.len() { if PUNCTUATION[i] == c.c { return (191 + i, c.len) } }
+    (NONE, c.len)
+}
+priv fn char_of(i: u64) -> u32 {
+    if i < 95 { i.to_u32() + 0x20 } else if i < 191 { i.to_u32() - 95 + 0xa0 } else { PUNCTUATION[i - 191] }
+}
+
+/// Shapes a segment as [[Text.shape_segment]] does, or answers `false` and leaves `out` as it was.
+fn Text.shape_plain(mut t: Text, set: u64, text: view str, start: u64, end: u64, segment: Segment, options: ShapeOptions, mut out: Shaped) -> bool needs { Shaper } {
+    if options.rtl || segment.kind != .Text || t.sets[set].style.variants.caps != .Normal { return false }
+    let which: u64 = if options.letter_spacing != 0.0 { 1 } else { 0 }
+    if segment.script == nt.text.unicode.SCRIPT_COMMON { which += 2 } else if segment.script != nt.text.unicode.SCRIPT_LATIN { return false }
+    let row = t.sets[set].plain[which]
+    if row == NO_PLACE {
+        if t.plain.len() == MAX_PLAIN { return false }
+        if t.sets[set].letters < FIRST_LETTERS {
+            t.sets[set].letters += (end - start).to_u32()
+            return false
+        }
+        let Some(made) = t.new_table(set, segment.script, which & 1 != 0) else { return false }
+        row = t.plain.len().to_u32()
+        t.plain.push(made)
+        t.sets[set].plain[which] = row
+    }
+    let table = row.to_u64()
+    if t.plain[table].how == .No { return false }
+    let (first, runs) = (out.glyphs.len(), out.runs.len())
+    if !t.add_plain(table, set, text, start, end, segment, options, mut out) {
+        out.glyphs.truncate(first)
+        out.runs.truncate(runs)
+        return false
+    }
+    let font = t.plain[table].font
+    out.runs.push(ShapedRun {
+        font: font.font, size: t.plain[table].size, adjust: font.adjust, script: segment.script, start, end, glyph_start: first, glyph_end: out.glyphs.len(), width: 0.0
+    })
+    true
+}
+
+priv fn Text.add_plain(
+    mut t: Text, table: u64, set: u64, text: view str, start: u64, end: u64, segment: Segment, options: ShapeOptions, mut out: Shaped
+) -> bool needs { Shaper } {
+    let b: [u8] = text
+    let spaced = options.letter_spacing != 0.0
+    let before = NONE
+    // Where the word began: its first byte, its first glyph, and the letter before it.
+    let word = (start, out.glyphs.len(), NONE)
+    let at = start
+    t.plain[table].add_known(b, end, mut at, mut before, mut word, mut out.glyphs)
+    while at < end {
+        let (i, len) = index_of(b, at)
+        if i == NONE { return false }
+        let state = t.plain[table].states[i]
+        if state == UNKNOWN || state == UNKNOWN_IN_WORD { state = t.learn_letter(table, set, i, segment.script, spaced) }
+        if state == SPECIAL { return false }
+        if state == IN_WORD {
+            if t.plain[table].how != .ByWord { return false }
+            let (from, glyphs, outside) = word
+            while at < end && b[at] != ' ' { at += 1 }
+            out.glyphs.truncate(glyphs)
+            let Some((x, y)) = t.add_word(table, set, text, from, at, segment, options, mut out) else { return false }
+            if outside != NONE && !t.join(table, set, outside, x, segment.script, spaced, glyphs, mut out) { return false }
+            before = y
+            continue
+        }
+        out.glyphs.push(Glyph { cluster: at.to_u32(), ..t.plain[table].letters[i] })
+        if before != NONE && !t.join(table, set, before, i, segment.script, spaced, out.glyphs.len() - 1, mut out) { return false }
+        before = i
+        at += len
+        if i == 0 { word = (at, out.glyphs.len(), 0) }
+    }
+    true
+}
+
+/// The start of what [[Text.add_plain]] does, for as long as all is ASCII and nothing has to be asked.
+/// That is most text. Stops before the first letter that needs more.
+priv fn PlainTable.add_known(p: PlainTable, b: [u8], end: u64, mut at: u64, mut before: u64, mut word: (u64, u64, u64), mut glyphs: Vec<Glyph>) {
+    // The row of the letter before in `pairs`.
+    let row = NO_PLACE
+    while at < end {
+        if b[at] < 0x20 { return }
+        let i = b[at].to_u64() - 0x20
+        if i >= 95 || p.states[i] != FREE { return }
+        let g = p.letters[i]
+        g.cluster = at.to_u32()
+        if before != NONE {
+            if row == NO_PLACE { return }
+            let code = p.pairs[row.to_u64() + i]
+            if code == UNKNOWN || code == SPECIAL { return }
+            if code.to_u64() != FIRST_VALUE {
+                let v = p.values[code.to_u64() - FIRST_VALUE]
+                let last = glyphs.len() - 1
+                glyphs[last].advance = plus(glyphs[last].advance, v.first)
+                g.advance = plus(g.advance, v.second)
+                g.dx = plus(g.dx, v.dx)
+                g.flags |= v.flags
+            }
+        }
+        glyphs.push(g)
+        before = i
+        row = p.rows[i]
+        at += 1
+        if i == 0 { word = (at, glyphs.len(), 0) }
+    }
+}
+
+/// Has HarfBuzz shape a word, and answers its first and last letter. `None` when these look different
+/// than alone, or need another font.
+priv fn Text.add_word(
+    mut t: Text, table: u64, set: u64, text: view str, start: u64, end: u64, segment: Segment, options: ShapeOptions, mut out: Shaped
+) -> Option<(u64, u64)> needs { Shaper } {
+    let b: [u8] = text
+    let at = start
+    let first = NONE
+    let last = NONE
+    let last_at = start
+    while at < end {
+        let (i, len) = index_of(b, at)
+        if i == NONE { return .None }
+        if first == NONE { first = i }
+        last = i
+        last_at = at
+        at += len
+    }
+    for i in [first, last] {
+        let state = t.plain[table].states[i]
+        if state == UNKNOWN || state == UNKNOWN_IN_WORD { state = t.learn_letter(table, set, i, segment.script, options.letter_spacing != 0.0) }
+        if state == SPECIAL { return .None }
+    }
+    let (glyphs, runs) = (out.glyphs.len(), out.runs.len())
+    t.shape_word(set, text, start, end, segment, options, mut out)
+    let is_one = out.runs.len() == runs + 1 && out.runs[runs].font == t.plain[table].font.font && out.runs[runs].adjust == t.plain[table].font.adjust
+    out.runs.truncate(runs)
+    if !is_one || out.glyphs.len() == glyphs { return .None }
+    let x = out.glyphs[glyphs]
+    let y = out.glyphs[out.glyphs.len() - 1]
+    if x.id != t.plain[table].letters[first].id || y.id != t.plain[table].letters[last].id || y.cluster.to_u64() != last_at { return .None }
+    .Some((first, last))
+}
+
+/// Adds what the letters `i` and `j` do to each other. The glyph of `j` is `out.glyphs[at]`.
+@inline priv fn Text.join(mut t: Text, table: u64, set: u64, i: u64, j: u64, script: u8, spaced: bool, at: u64, mut out: Shaped) -> bool needs { Shaper } {
+    let from = t.plain[table].rows[i]
+    let code = if from == NO_PLACE { UNKNOWN } else { t.plain[table].pairs[from.to_u64() + j] }
+    if code == UNKNOWN { code = t.learn_pair(table, set, i, j, script, spaced) }
+    if code == SPECIAL { return false }
+    // Most pairs add nothing, and that is the first value.
+    if code.to_u64() == FIRST_VALUE { return true }
+    let p = t.plain[table].values[code.to_u64() - FIRST_VALUE]
+    out.glyphs[at - 1].advance = plus(out.glyphs[at - 1].advance, p.first)
+    out.glyphs[at].advance = plus(out.glyphs[at].advance, p.second)
+    out.glyphs[at].dx = plus(out.glyphs[at].dx, p.dx)
+    out.glyphs[at].flags |= p.flags
+    true
+}
+
+@inline priv fn plus(a: f32, raw: i32) -> f32 { if raw == 0 { a } else { unfixed(fixed(a) + raw.to_i64()) } }
+
+/// `None` while the first font still has to load.
+priv fn Text.new_table(mut t: Text, set: u64, script: u8, spaced: bool) -> Option<PlainTable> needs { Shaper } {
+    let font = t.candidate(set, 0)?
+    if !font.loaded { return .None }
+    let size = t.adjusted(t.sets[set].size, font.adjust)
+    let rules = t.rules_of(set, font, size, script, spaced)
+    let how = t.rules[rules].how
+    if how == .No { return .Some(PlainTable { rules, how, font, size, states: [], letters: [], rows: [], pairs: [], values: [] }) }
+    let states: Vec<u8> = []
+    let letters: Vec<Glyph> = []
+    for i in 0..CHARS {
+        let is_out = font.face != NO_FACE && !t.faces[font.face.to_u64()].covers(char_of(i))
+        states.push(if is_out { SPECIAL } else if t.rules[rules].alone[i] != 0 { UNKNOWN_IN_WORD } else { UNKNOWN })
+        letters.push(Glyph { id: 0, cluster: 0, flags: 0, advance: 0.0, dx: 0.0, dy: 0.0 })
+    }
+    .Some(PlainTable { rules, how, font, size, states, letters, rows: Vec.filled(CHARS, NO_PLACE), pairs: [], values: [Pair { first: 0, second: 0, dx: 0, flags: 0 }] })
+}
+
+/// The row of the rules that text of this set follows in this font.
+priv fn Text.rules_of(mut t: Text, set: u64, c: Candidate, size: f32, script: u8, spaced: bool) -> u64 needs { Shaper } {
+    let s: view FontSet = t.sets[set]
+    let font = c.font
+    let lists: view FeatureLists = s.with_face[c.features.to_u64()]
+    let features: view Vec<Feature> = if spaced { lists.spaced } else { lists.plain }
+    for i in 0..t.rules.len() {
+        let r: view PlainRules = t.rules[i]
+        if r.font == font && r.script == script && r.locale == s.locale && r.features == features { return i }
+    }
+    let chars: Vec<u32> = []
+    for i in 0..CHARS { chars.push(char_of(i)) }
+    let alone = Vec.filled<u8>(CHARS, 0)
+    let ligatures = Vec.filled<u8>((CHARS * CHARS + 7) / 8, 0)
+    let run = Run { font, size, rtl: false, script: nt.text.unicode.script_tag(script) }
+    let how = Shaper.pairwise(run, s.locale, features.view_of(), chars, mut alone.items.slice_mut(0, alone.len()), mut ligatures.items.slice_mut(0, ligatures.len()))
+    let row = PlainRules { font, script, locale: s.locale.clone(), features: features.to_owned(), how, alone, ligatures }
+    t.rules.push(row)
+    t.rules.len() - 1
+}
+
+/// Has HarfBuzz shape letters, into `scratch.glyphs`.
+priv fn Text.shape_letters(mut t: Text, table: u64, set: u64, letters: [u64], script: u8, spaced: bool) needs { Shaper } {
+    let text = ""
+    for i in letters { text.push_char(std.text.Char(char_of(i))) }
+    let run = Run { font: t.plain[table].font.font, size: t.plain[table].size, rtl: false, script: nt.text.unicode.script_tag(script) }
+    let lists = t.plain[table].font.features.to_u64()
+    t.scratch.glyphs.clear()
+    Shaper.shape(
+        run, text, Span { start: 0, end: text.len() }, t.sets[set].locale
+        if spaced { t.sets[set].with_face[lists].spaced.view_of() } else { t.sets[set].with_face[lists].plain.view_of() }, mut t.scratch.glyphs
+    )
+}
+
+priv fn Text.learn_letter(mut t: Text, table: u64, set: u64, i: u64, script: u8, spaced: bool) -> u8 needs { Shaper } {
+    t.shape_letters(table, set, [i], script, spaced)
+    let is_known = t.scratch.glyphs.len() == 1 && t.scratch.glyphs[0].id != MISSING && t.scratch.glyphs[0].id != MISSING_VARIATION
+    if is_known { t.plain[table].letters[i] = t.scratch.glyphs[0] }
+    let state = if !is_known { SPECIAL } else if t.plain[table].states[i] == UNKNOWN_IN_WORD { IN_WORD } else { FREE }
+    t.plain[table].states[i] = state
+    state
+}
+
+priv fn Text.learn_pair(mut t: Text, table: u64, set: u64, i: u64, j: u64, script: u8, spaced: bool) -> u8 needs { Shaper } {
+    if t.plain[table].rows[i] == NO_PLACE {
+        t.plain[table].rows[i] = t.plain[table].pairs.len().to_u32()
+        for _ in 0..CHARS { t.plain[table].pairs.push(UNKNOWN) }
+    }
+    let code = SPECIAL
+    let bit = i * CHARS + j
+    if t.rules[t.plain[table].rules].ligatures[bit / 8].to_u32() & (1u32 << (bit % 8).to_u32()) == 0 {
+        t.shape_letters(table, set, [i, j], script, spaced)
+        let a = t.plain[table].letters[i]
+        let b = t.plain[table].letters[j]
+        if t.scratch.glyphs.len() == 2 {
+            let x = t.scratch.glyphs[0]
+            let y = t.scratch.glyphs[1]
+            if x.id == a.id && y.id == b.id && x.cluster == 0 && y.cluster != 0 && x.flags == a.flags && x.dx == a.dx && x.dy == a.dy && y.dy == b.dy {
+                code = t.plain[table].code_of(Pair {
+                    first: (fixed(x.advance) - fixed(a.advance)).to_i32(), second: (fixed(y.advance) - fixed(b.advance)).to_i32()
+                    dx: (fixed(y.dx) - fixed(b.dx)).to_i32(), flags: y.flags
+                })
+            }
+        }
+    }
+    let row = t.plain[table].rows[i].to_u64()
+    t.plain[table].pairs[row + j] = code
+    code
+}
+
+/// Fonts have few different values. One with more than fit has the rest shaped by HarfBuzz.
+priv fn PlainTable.code_of(mut t: PlainTable, p: Pair) -> u8 {
+    for i in 0..t.values.len() { if t.values[i] == p { return (FIRST_VALUE + i).to_u8() } }
+    if t.values.len() + FIRST_VALUE > 255 { return SPECIAL }
+    t.values.push(p)
+    (FIRST_VALUE + t.values.len() - 1).to_u8()
+}
+
+/// The fonts of all sets change.
+fn Text.forget_plain(mut t: Text) {
+    t.plain.clear()
+    t.rules.clear()
+    for s in mut t.sets { s.plain = [NO_PLACE; 4] }
+}

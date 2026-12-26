@@ -187,6 +187,75 @@ fn canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
     p.bound_recording(i)
 }
 
+/// Takes the waiting calls of one context from `from` on, as long as they need nothing but the context.
+/// Answers with the first one that is left. Charts make thousands of such calls in a row.
+fn recorded_calls(mut p: nt.page.Page, c: Call, args: [Arg], from: u64, text: view str) -> u64 needs { Js, nt.paint.Raster } {
+    let head = args[from]
+    if head.len == PATH_2D + 1 { return recorded_path(c, args, from) }
+    if head.len != CANVAS_CONTEXT + 1 { return from }
+    let .Some(i) = canvas_of(mut p, Call { this: head, ..c }) else { return from }
+    let at = from
+    let _ = p.canvases.with(i) { mut x =>
+        while at < args.len() && args[at].at == head.at && args[at].len == head.len {
+            let end = at + 1 + args[at].pad.to_u64()
+            if !record_call(mut x, args[at].handle.to_u32(), args[at + 1..end], text) { break }
+            at = end
+        }
+    }
+    p.bound_recording(i)
+    at
+}
+
+/// The same for a `Path2D`, which charts fill with thousands of points.
+priv fn recorded_path(c: Call, args: [Arg], from: u64) -> u64 needs { Js } {
+    let head = args[from]
+    let at = from
+    change_path(Call { this: head, ..c }) { mut path =>
+        while at < args.len() && args[at].at == head.at && args[at].len == head.len {
+            let op = args[at].handle.to_u32()
+            if op < PATH_OPS || op >= PATH_OPS_END { break }
+            let end = at + 1 + args[at].pad.to_u64()
+            path_call(mut path, op, args[at + 1..end])
+            at = end
+        }
+    }
+    at
+}
+
+/// False when the call needs the page too, and then nothing was done.
+priv fn record_call(mut x: nt.canvas.Context, op: u32, args: [Arg], text: view str) -> bool needs { Js } {
+    if op >= PATH_OPS && op < PATH_OPS_END {
+        path_call(mut x.path, op, args)
+        return true
+    }
+    let plain_fill = x.state.styles[nt.canvas.FILL] is .Color(_)
+    let plain_line = x.state.styles[nt.canvas.STROKE] is .Color(_)
+    match op & ~SETS {
+        CTX_FILL_RECT | CTX_FILL if plain_fill && (op != CTX_FILL || args.is_empty()) => {
+            if op == CTX_FILL { x.fill(.None, false) } else { x.fill_rect(num(args, 0), num(args, 1), num(args, 2), num(args, 3)) }
+        }
+        CTX_STROKE_RECT | CTX_STROKE if plain_line => {
+            if op == CTX_STROKE { x.stroke(.None) } else { x.stroke_rect(num(args, 0), num(args, 1), num(args, 2), num(args, 3)) }
+        }
+        CTX_FILL_STYLE | CTX_STROKE_STYLE => {
+            // Every other way to write a color can refer to the element's own.
+            let word = arg_text(args, 0, text)
+            if !word.starts_with("#") && (!word.starts_with("rgb") || word.contains("from")) { return false }
+            let which = if op & ~SETS == CTX_FILL_STYLE { nt.canvas.FILL } else { nt.canvas.STROKE }
+            if nt.canvas.parse_color(word, nt.base.BLACK, false) is .Some(color) { x.set_color(which, color) }
+        }
+        _ if is_recorded(op & ~SETS) => context_call(mut x, op & ~SETS, args, text)
+        _ => { return false }
+    }
+    true
+}
+
+priv fn is_recorded(op: u32) -> bool {
+    op >= CTX_SAVE && op <= CTX_ALPHA && op != CTX_GET_TRANSFORM || op == CTX_BLEND || op >= CTX_LINE_WIDTH && op <= CTX_SHADOW_BLUR
+        || op == CTX_SMOOTH || op == CTX_QUALITY || op >= CTX_ALIGN && op <= CTX_DIRECTION || op == CTX_CLEAR_RECT || op == CTX_BEGIN
+        || op == CTX_SET_DASH
+}
+
 priv fn arg_is(a: Arg, interface: u32) -> bool { a.kind == OBJECT && a.len == interface + 1 }
 
 /// Calls that only record, and setters that need nothing but the context.
@@ -272,7 +341,7 @@ priv fn read_state(mut p: nt.page.Page, i: u64, op: u32) needs { Js } {
             CTX_SHADOW_COLOR => Js.ret_text(nt.canvas.color_text(s.shadow))
             CTX_SMOOTH => Js.ret_bool(s.smooth)
             CTX_QUALITY => Js.ret_text(QUALITIES[(s.quality - 1).to_u64()])
-            CTX_FONT => Js.ret_text(s.font.css)
+            CTX_FONT => Js.ret_text(nt.style.font_css(s.font.families, s.font.size, s.font.style))
             CTX_ALIGN => { for (word, a) in ALIGNS { if a == s.align { Js.ret_text(word) } } }
             CTX_BASELINE => { for (word, b) in BASELINES { if b == s.baseline { Js.ret_text(word) } } }
             CTX_LETTERS => Js.ret_text("${number_text(s.letters)}px")
@@ -543,13 +612,14 @@ priv fn change_path(c: Call, f: (mut nt.canvas.Path) -> () from { f }) {
 // Text
 
 priv fn set_font(mut p: nt.page.Page, i: u64, css: view str) needs { nt.text.Shaper } {
-    if p.canvases.with(i, { mut x => x.state.font.css == css }) ?? true { return }
     // Relative sizes need the element's own font.
     let node = p.canvases.all[i].node.node
     if p.doc.node(node).flags & nt.dom.CONNECTED != 0 { p.settle_styles() }
     let at = style_at(p, i)
     let .Some(f) = p.styles.read_font(css, at) else { return }
-    let _ = p.canvases.with(i, { mut x => x.state.font = nt.canvas.Font { css: f.css(), families: f.families.clone(), size: f.size, style: f.style } })
+    let nt.style.FontGroup { families, size, style, .. } = move f
+    let slot = Option.Some(nt.canvas.Font { families, size, style })
+    let _ = p.canvases.with(i, { mut x => if std.mem.take(mut slot) is .Some(font) { x.state.font = move font } })
 }
 
 /// A length for `letterSpacing` in px. `None` for what is no length.
@@ -663,12 +733,10 @@ priv fn text_call_2d(mut p: nt.page.Page, i: u64, op: u32, args: [Arg], text: vi
             width, left - ink.x.to_f64(), (ink.x + ink.w).to_f64() - left, up - shift, down + shift, 0.0 - ink.y.to_f64() - shift
             (ink.y + ink.h).to_f64() + shift, up * 0.8 - shift, 0.0 - shift, 0.0 - down - shift
         ]
-        let out = ""
-        for k in 0..numbers.len() {
-            if k > 0 { out.push(" ") }
-            out.push(number_text(numbers[k] + 0.0))
-        }
-        return Js.ret_text(out)
+        let bytes = std.bytes.Bytes.new()
+        for v in numbers { bytes.push_u64_le((v + 0.0).to_bits()) }
+        let _ = Js.write_bytes(Value { raw: arg(args, 1).handle }, bytes.view_of())
+        return
     }
     let which = if op == CTX_FILL_TEXT { nt.canvas.FILL } else { nt.canvas.STROKE }
     p.canvases.send_paint(i, which)

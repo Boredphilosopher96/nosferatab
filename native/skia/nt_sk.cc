@@ -63,6 +63,7 @@ namespace {
 struct Font {
   sk_sp<SkTypeface> face;
   bool bold, slanted;  // drawn by Skia, because the family has no such face
+  float reach;         // of any glyph from its origin, in font sizes
 };
 
 SkFontMgr *system_fonts() {
@@ -106,13 +107,22 @@ struct Table {
 // Never destroyed, because threads may still draw while the process exits.
 Table<Font> &fonts() { static auto *t = new Table<Font>; return *t; }
 
+// As GLYPH_REACH in engine/paint/strips.blood, or further when the font says that it has wider glyphs,
+// such as a word drawn as one. Skia's own bold and slant add to that.
+float reach_of(const SkTypeface &face) {
+  SkRect r = face.getBounds();
+  return std::max(3.0f, std::max({-r.fLeft, -r.fTop, r.fRight, r.fBottom}) * 1.25f + 0.1f);
+}
 uint32_t number_of(sk_sp<SkTypeface> face, bool bold, bool slanted) {
   if (!face) return 0;
   static std::mutex lock;
   static auto *known = new std::unordered_map<uint64_t, uint32_t>;
   std::lock_guard l(lock);
   uint32_t &id = (*known)[uint64_t(face->uniqueID()) << 2 | uint64_t(bold) << 1 | uint64_t(slanted)];
-  if (!id) id = fonts().add({std::move(face), bold, slanted});
+  if (!id) {
+    float reach = reach_of(*face);
+    id = fonts().add({std::move(face), bold, slanted, reach});
+  }
   return id;
 }
 SkFontStyle font_style(uint32_t weight, float stretch, uint32_t slant) {
@@ -142,7 +152,7 @@ uint32_t with_style(sk_sp<SkTypeface> face, uint32_t weight, uint32_t slant) {
 #ifdef __APPLE__
 // MatchSystemUIFont in font_matcher_mac.mm.
 sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
-  constexpr CGFloat kSize = 16;  // nt_sk_font_tune sets the optical size.
+  constexpr CGFloat kSize = 16;  // nt_sk_font_tune makes it again at the size of the text.
   CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, kSize, nullptr);
   if (!font) return nullptr;
   CTFontSymbolicTraits traits = (slant ? kCTFontItalicTrait : 0) | (weight >= 600 ? kCTFontBoldTrait : 0);
@@ -155,7 +165,10 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
   if (weight != 400 || stretch != 100) {
     struct Wanted { uint32_t tag; double value, usual; } wanted[] = {{SkSetFourByteTag('w', 'g', 'h', 't'), double(weight), 400}, {SkSetFourByteTag('w', 'd', 't', 'h'), double(stretch), 100}};
     CFMutableDictionaryRef values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFArrayRef axes = CTFontCopyVariationAxes(font);
+    // CTFontCopyVariationAxes also translates the names of the axes, which takes 10 ms the first time.
+    CTFontDescriptorRef about = CTFontCopyFontDescriptor(font);
+    auto axes = static_cast<CFArrayRef>(CTFontDescriptorCopyAttribute(about, kCTFontVariationAxesAttribute));
+    CFRelease(about);
     for (Wanted &w : wanted) {
       for (CFIndex i = 0; axes && i < CFArrayGetCount(axes); i++) {
         auto axis = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(axes, i));
@@ -210,6 +223,27 @@ sk_sp<SkTypeface> moved(uint32_t font, const Font &f, const Position &at) {
   if (!face) face = f.face;
   return face;
 }
+#ifdef __APPLE__
+// An installed font with an optical size, made at the size of its text as in font_matcher_mac.mm. CoreText
+// then has the right optical size by itself, so FontPlatformDataFromCTFont pins none, and Skia gets what
+// it needs to draw the glyphs at another scale as in Chromium.
+sk_sp<SkTypeface> at_size(uint32_t font, const Font &f, float size) {
+  uint32_t bits;
+  memcpy(&bits, &size, sizeof bits);
+  static std::mutex lock;
+  static auto *known = new std::unordered_map<uint64_t, sk_sp<SkTypeface>>;
+  std::lock_guard l(lock);
+  sk_sp<SkTypeface> &face = (*known)[uint64_t(font) << 32 | bits];
+  if (!face) {
+    if (CTFontRef made = CTFontCreateCopyWithAttributes(SkTypeface_GetCTFontRef(f.face.get()), size, nullptr, nullptr)) {
+      face = SkMakeTypefaceFromCTFont(made);
+      CFRelease(made);
+    }
+    if (!face) face = f.face;
+  }
+  return face;
+}
+#endif
 // The system takes milliseconds to answer, so every answer is kept, also the ones that say no.
 uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32_t slant) {
   static std::shared_mutex lock;
@@ -926,19 +960,22 @@ class Cull {
 
  private:
   static SkRect grown(SkRect r, float by) { return r.makeOutset(std::abs(by), std::abs(by)); }
-  // Glyphs reach out of their font size, but not further than GLYPH_REACH in engine/paint/strips.blood.
-  static SkRect glyphs(const uint8_t *p, size_t n) {
+  // Glyphs reach out of their font size.
+  SkRect glyphs(const uint8_t *p, size_t n) {
+    if (word(p, 0) != font_) font_ = word(p, 0), reach_ = nt_sk_font_reach(font_);
     if (n < 6) return SkRect::MakeEmpty();
     float left = number(p, 4), top = number(p, 5), right = left, bottom = top;
     for (size_t i = 6; i < n; i += 3) {
       float x = number(p, i + 1), y = number(p, i + 2);
       left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
     }
-    return grown(SkRect::MakeLTRB(left, top, right, bottom), number(p, 1) * 3.0f);
+    return grown(SkRect::MakeLTRB(left, top, right, bottom), number(p, 1) * reach_);
   }
   const SkCanvas &canvas_;
   SkRect shown_;
   bool moved_ = true;
+  uint32_t font_ = 0;
+  float reach_ = 3;
 };
 
 // Draws with `alpha` on top of what each paint has.
@@ -1262,7 +1299,7 @@ uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope
   }
   return number_of(moved(font, *f, at), bold, slanted);
 }
-uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n) {
+uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_setting *settings, size_t n) {
   auto f = fonts().get(font);
   if (!f) return 0;
   // FontPlatformDataFromCTFont in font_platform_data_mac.mm.
@@ -1270,6 +1307,13 @@ uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_
   int count = f->face->getVariationDesignPosition({});
   Position at(size_t(std::max(count, 0)));
   if (at.empty() || f->face->getVariationDesignPosition(at) != count) return number_of(f->face, bold, slanted);
+#ifdef __APPLE__
+  if (size > 0 && std::any_of(at.begin(), at.end(), [](const auto &c) { return c.axis == SkSetFourByteTag('o', 'p', 's', 'z'); })) {
+    font = number_of(at_size(font, *f, size), f->bold, f->slanted);
+    f = fonts().get(font);
+    if (f->face->getVariationDesignPosition(at) != count) return number_of(f->face, bold, slanted);
+  }
+#endif
   std::vector<SkFontParameters::Variation::Axis> axes(size_t(std::max(f->face->getVariationDesignParameters({}), 0)));
   if (!axes.empty()) f->face->getVariationDesignParameters(axes);
   bool changed = false;
@@ -1279,10 +1323,14 @@ uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_
     c.value = v;
   };
   for (auto &c : at) {
-    if (c.axis == SkSetFourByteTag('o', 'p', 's', 'z') && flags & NT_SK_OPTICAL) set(c, optical);
+    if (c.axis == SkSetFourByteTag('o', 'p', 's', 'z') && flags & NT_SK_OPTICAL) set(c, size);
     for (size_t i = 0; i < n; i++) if (settings[i].tag == c.axis) set(c, settings[i].value);
   }
   return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
+}
+float nt_sk_font_reach(uint32_t font) {
+  auto f = fonts().get(font);
+  return f ? f->reach : 3;
 }
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);
