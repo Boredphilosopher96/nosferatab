@@ -44,9 +44,10 @@ priv struct Bucket { entries: Vec<Entry>, starts: Vec<u32> }
 }
 
 /// Where rules are looked for. What has no name to go by is mostly about the root or the element with
-/// the focus, and Blink keeps those apart too. `Foreign` ones are about SVG or MathML.
+/// the focus, and Blink keeps those apart too. `Foreign` ones are about SVG or MathML, and `Part` ones about
+/// pseudo-elements that nothing draws, whose styles only a script asks for.
 @derive(Copy, Eq)
-priv enum Shelf { Id, Class, Attr, Tag, Root, Focus, Foreign, Any }
+priv enum Shelf { Id, Class, Attr, Tag, Root, Focus, Foreign, Part, Any }
 
 /// An entry that waits to be grouped, with the name it goes under.
 @derive(Copy)
@@ -94,16 +95,21 @@ pub struct Rules {
     priv root: Bucket
     priv focus: Bucket
     priv foreign: Bucket
+    priv parts: Bucket
     priv any: Bucket
     /// Ids and classes ignore ASCII case, and stand here in lowercase.
     priv quirks: bool
 }
 
 /// Collects rules, which [[RulesBuilder.finish]] then groups.
-pub struct RulesBuilder { priv items: Vec<Keyed>, priv order: u32, priv layers: Layers, priv quirks: bool, pub keyframes: Vec<NamedFrames> }
+pub struct RulesBuilder { priv items: Vec<Keyed>, priv order: u32, priv layers: Layers, priv quirks: bool, priv others: Vec<OtherRule> }
+
+/// A rule that applies but matches no element, such as `@keyframes`. `layer` is its position among the layers once [[RulesBuilder.take_others]] gave it out.
+@derive(Copy)
+pub struct OtherRule { pub kind: nt.css.RuleKind, pub sheet: u32, pub rule: u32, pub layer: u16 }
 
 pub fn RulesBuilder.new(quirks: bool) -> RulesBuilder {
-    RulesBuilder { items: [], order: 0, layers: Layers.new(), quirks, keyframes: [] }
+    RulesBuilder { items: [], order: 0, layers: Layers.new(), quirks, others: [] }
 }
 
 /// Adds a sheet's style rules, except those inside a conditional rule, such as `@media`, that
@@ -131,10 +137,10 @@ pub fn RulesBuilder.add(
                         let name = x.key.name
                         if b.quirks && x.key.kind is .Id | .Class { name = fold(mut names, name) }
                         b.items.push(Keyed {
-                            shelf, name: if x.key.kind == .Universal { nt.base.Atom.none() } else { name }
+                            shelf, name: if x.key.kind == .Universal || shelf == .Part { nt.base.Atom.none() } else { name }
                             entry: Entry {
                                 order: b.order, specificity: x.specificity, steps: std.u32.MAX, sheet: number, rule: i, complex: c
-                                layer, pseudo: x.pseudo, asks: if scoped { .Scoped } else { asks_of(sheet.selectors, x) }
+                                layer, pseudo: x.pseudo, asks: if scoped { .Scoped } else if shelf == .Part { .Selector } else { asks_of(sheet.selectors, x) }
                             }
                         })
                     }
@@ -144,7 +150,10 @@ pub fn RulesBuilder.add(
             .LayerBlock | .LayerStatement => { layer = b.layers.declare(layer, sheet.slice(r.prelude)) }
             .Media | .Supports | .Container | .Scope | .StartingStyle => { inside = applies(i) }
             // Rules inside the others, such as keyframes, match no element.
-            _ => { inside = false }
+            _ => {
+                if r.kind is .Keyframes | .FontFace | .Property | .PositionTry | .CounterStyle { b.others.push(OtherRule { kind: r.kind, sheet: number, rule: i, layer }) }
+                inside = false
+            }
         }
         layer_of[i.to_u64()] = layer
         i = if inside { i + 1 } else { std.num.max(r.end, i + 1) }
@@ -154,22 +163,35 @@ pub fn RulesBuilder.add(
 /// Declares the layers of a `@layer` prelude and answers the last one, as [[Layers.declare]].
 pub fn RulesBuilder.layer(mut b: RulesBuilder, within: u16, prelude: view str) -> u16 { b.layers.declare(within, prelude) }
 
+/// The rules that match no element, weakest first: by layer, then in order.
+pub fn RulesBuilder.take_others(mut b: RulesBuilder) -> Vec<OtherRule> {
+    let layers = b.layers.positions()
+    let out = std.mem.take(mut b.others)
+    for i in 0..out.len() { out[i].layer = layers[out[i].layer.to_u64()] }
+    out.sort_by({ (x: OtherRule, y: OtherRule) -> Ordering => x.layer.cmp(y.layer) })
+    out
+}
+
 pub fn RulesBuilder.finish(b: RulesBuilder) -> Rules {
     let layers = b.layers.positions()
     Rules {
         ids: group(b.items, .Id, layers), classes: group(b.items, .Class, layers)
         attrs: group(b.items, .Attr, layers), tags: group(b.items, .Tag, layers)
         root: group(b.items, .Root, layers), focus: group(b.items, .Focus, layers), foreign: group(b.items, .Foreign, layers)
+        parts: group(b.items, .Part, layers)
         any: group(b.items, .Any, layers), quirks: b.quirks
     }
 }
 
-/// The pseudo-elements that get a style of their own, and the element itself.
-pub fn is_drawn(p: nt.css.Pseudo) -> bool { p is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter | .FirstLine }
+/// Appends the rules about pseudo-elements that nothing draws.
+fn Rules.parts(r: Rules, mut out: Vec<Entry>) { for e in r.parts.of(nt.base.Atom.none()) { out.push(e) } }
 
-/// Where to file a selector, or `None` when it can't match, or styles something that is never drawn.
+/// The pseudo-elements that get a style of their own, and the element itself.
+pub fn is_drawn(p: nt.css.Pseudo) -> bool { p is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter | .FirstLine | .Backdrop | .DetailsContent }
+
+/// Where to file a selector, or `None` when it can't match.
 priv fn shelf_of(set: nt.css.SelectorSet, x: nt.css.Complex) -> Option<Shelf> {
-    if !is_drawn(x.pseudo) { return .None }
+    if !is_drawn(x.pseudo) { return .Some(.Part) }
     let any: Shelf = .Any
     let on_part = false
     for i in x.from..x.to {
@@ -263,7 +285,7 @@ pub fn Subjects.add_rules(mut s: Subjects, sheet: nt.css.Sheet, from: u64, to: u
                     s.put(sheet.selectors.complexes[c.to_u64()].key, 1)
                 }
             }
-            .Media | .Supports | .StartingStyle | .FontFace | .Property => { }
+            .Media | .Supports | .StartingStyle | .FontFace | .Property | .CounterStyle => { }
             // Layers change the order of rules in other sheets, and the rest is read elsewhere.
             _ => { s.all = true }
         }
@@ -294,6 +316,11 @@ pub fn Rules.candidates(r: Rules, doc: nt.dom.Doc, names: nt.base.Atoms, node: n
     if r.attrs.entries.len() != 0 {
         for a in doc.attrs(node) {
             for e in r.attrs.of(a.name) { out.push(e) }
+            if doc.node(node).ns != .Html && !doc.is_xml(node) {
+                // Selectors hold names in lowercase, and `viewBox` is not.
+                let lower = names.find(std.text.ascii_lower_str(names.text(a.name).to_owned())) ?? a.name
+                if lower != a.name { for e in r.attrs.of(lower) { out.push(e) } }
+            }
         }
     }
     for e in r.tags.of(nt.css.tag_key(doc, names, node)) { out.push(e) }
