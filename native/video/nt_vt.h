@@ -30,3 +30,13 @@ int32_t nt_vt_is_broken(uint64_t h);
 // 1 when the media hardware does the work, 0 for Apple's software encoder or before the first frame.
 int32_t nt_vt_is_hardware(uint64_t h);
 void nt_vt_close(uint64_t h);
+
+// A decoder reads the frames of one encoder back, one after the other, on the caller's thread.
+// `config` is the avcC record. Returns 0 when it can't be used.
+uint64_t nt_vt_decoder_open(const uint8_t *config, size_t len, uint32_t width, uint32_t height);
+// Decodes a frame and returns 1 when that made a picture.
+int32_t nt_vt_decoder_feed(uint64_t h, const uint8_t *unit, size_t len);
+// Copies the picture of the last frame, laid out as nt.capture.Planes does. Returns 0 without one, or
+// when `len` is not its size.
+int32_t nt_vt_decoder_picture(uint64_t h, uint8_t *planes, size_t len, uint32_t strip_rows);
+void nt_vt_decoder_close(uint64_t h);
