@@ -176,6 +176,50 @@ pub fn Browser.wait(b: Browser, until: u64) needs { std.sys.Fs, std.sys.Clock, n
     if waited != .Some(true) { std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 10_000_000).to_i64() }) }
 }
 
+/// Lets pages take what the network has brought since the last command, such as a dev server's news of a
+/// changed file, and waits for the requests that follow from it. For a caller whose pages stand still
+/// between commands. Takes at most `within_ms`, and no time at all when there is nothing new.
+pub fn Browser.catch_up(mut b: Browser, within_ms: u32)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    // The time that the caller spent elsewhere didn't pass for the pages.
+    for i in 0..b.tabs.len() { b.tabs[i].online_since = 0 }
+    let end = std.sys.Clock.now() + within_ms.to_u64() * 1_000_000
+    let moved = false
+    while std.sys.Clock.now() < end {
+        match b.turn() {
+            .Ran => { moved = true }
+            .Wait { until, network } => {
+                let awaited = false
+                for t in b.tabs { awaited = awaited || (t.host.page.with({ mut p => p.awaited() > 0 }) ?? false) }
+                if !network || !awaited { break }
+                b.wait(std.num.min(until, end))
+            }
+            .Idle => break
+        }
+    }
+    if !moved { return }
+    // Frameworks draw such news a few ms later, by a timer.
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].host.page.with({ mut p => p.is_online() }) != .Some(true) { continue }
+        let page = b.tabs[i].id
+        let host = b.tabs[i].host
+        let now = host.realm({ mut r => r.time.now }) ?? 0
+        b.waiting.push(Waiting { e: nt.proto.Envelope { id: 0, page, command: .Wait { until: .Stable, timeout_ms: NEWS_SETTLE_MS } }, since: std.sys.Clock.now(), limit: now + NEWS_SETTLE_MS.to_u64() * 1_000_000, batch: .None, attempt: .None, question: 0 })
+        let before = b.replies.len()
+        while b.replies.len() == before {
+            match b.turn() { .Ran => {}, .Wait { until, .. } => b.wait(until), .Idle => break }
+        }
+        b.replies.truncate(before)
+    }
+}
+
+/// How long an answer over an open stream may take after an action, on the clock.
+priv const STREAM_NS: u64 = 100_000_000
+
+/// Page time for what a page does about news from the network.
+priv const NEWS_SETTLE_MS: u32 = 50
+
 /// Does one piece of work: a command, or one task of one page.
 pub fn Browser.turn(mut b: Browser) -> Turn
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
@@ -391,10 +435,29 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
             return .Ran
         }
         let clock = std.sys.Clock.now()
+        // An open stream may stay silent for ever, so a page that waits for nothing else is at rest soon.
+        let quiet: Option<u64> = .None
+        if b.tabs[i].loading.is_none() && !awaited {
+            for w in b.waiting {
+                if w.e.page != page { continue }
+                if !(w.e.command is .Wait { until: goal, .. } && goal == .Stable) {
+                    quiet = .None
+                    break
+                }
+                quiet = .Some(std.num.max(quiet ?? 0, w.since + STREAM_NS))
+            }
+        }
+        if quiet is .Some(q) {
+            if clock >= q {
+                b.retry(i, limit ?? time.now)
+                return .Ran
+            }
+        }
         b.tabs[i].online_since = clock
         let next = std.num.min(until ?? std.u64.MAX, limit ?? std.u64.MAX)
         if b.show(i, .None) is .Some(due) { next = std.num.min(next, due) }
-        return .Wait { until: clock.saturating_add(next.saturating_sub(time.now)), network: true }
+        let wake = clock.saturating_add(next.saturating_sub(time.now))
+        return .Wait { until: std.num.min(wake, quiet ?? wake), network: true }
     }
     b.tabs[i].online_since = 0
     if limit is .Some(l) {
