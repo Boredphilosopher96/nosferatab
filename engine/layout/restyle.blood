@@ -1,22 +1,278 @@
 /// New styles on old boxes, for changes that layout doesn't need to hear of, such as a color.
 namespace nt.layout
 
-/// Gives every fragment of the last layout the style that its box would get now. `false` if that takes layout.
-pub fn Kept.recolor(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree) -> bool {
-    if k.boxes.has_split || !k.work.anchored.is_empty() || styles.has_first_lines() { return false }
-    // Collapsed borders are worked out from the styles of the whole table.
-    for t in k.boxes.tables { if t.borders.is_some() { return false } }
+pub enum Recolored {
+    /// It takes layout.
+    No
+    Done
+    /// A transform changed how far something can be scrolled. All of it is scrolled back now.
+    Moved
+}
+
+/// Gives the fragments of the last layout the styles that their boxes would get now. Looks only at elements in
+/// [[nt.style.Touched]] that it has not seen, and at every fragment only if there are many.
+pub fn Kept.recolor(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree) -> Recolored {
+    if k.boxes.has_split || k.boxes.is_turned() || !k.work.anchored.is_empty() || styles.has_first_lines() { return .No }
+    let joined = k.joined_parts()
+    if !joined.is_empty() && (styles.touched.lines || !k.recolor_borders(doc, styles, joined, mut tree)) { return .No }
+    let from = styles.touched.seen
+    let to = styles.touched.nodes.len()
+    styles.touched.seen = to
     tree.note_drawn(doc, mut styles.touched)
+    let moved: Vec<u32> = []
+    let is_done = false
+    if joined.is_empty() && 2 * (to - from) < tree.fragments.len() {
+        let at = from
+        while at < to {
+            match k.recolor_one(doc, mut styles, mut tree, styles.touched.nodes[at], mut moved) {
+                .Done => {}
+                .Elsewhere => break
+                .No => { return .No }
+            }
+            at += 1
+        }
+        is_done = at == to
+    }
+    if !is_done && !k.recolor_all(doc, mut styles, joined, mut tree, from, mut moved) { return .No }
+    if moved.is_empty() { return .Done }
+    // The two ways can come to the same one.
+    moved.sort()
+    moved.dedup()
+    let input = Input { doc, styles, images, boxes: k.boxes, viewport }
+    if k.measure_again(input, moved, mut tree) { .Moved } else { .No }
+}
+
+/// Does it for all fragments of the elements in the list from `from` on. `false` if that takes layout.
+priv fn Kept.recolor_all(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, joined: Vec<Joined>, mut tree: Tree, from: u64, mut moved: Vec<u32>) -> bool {
+    let touched: Vec<bool> = Vec.filled(doc.bound(), false)
+    for n in styles.touched.nodes[from..] { if n.at() < touched.len() { touched[n.at()] = true } }
     for i in 0..tree.fragments.len() {
         // Lines have no box and no style.
-        if tree.fragments[i].order == 0 { continue }
-        let style = k.style_now(doc, mut styles, BoxId { raw: tree.fragments[i].order })
-        if style == tree.fragments[i].style { continue }
-        tree.changes.add(change_of(tree, i))
-        tree.fragments[i].style = style
+        let f = tree.fragments[i]
+        if f.order == 0 || !k.may_differ(doc, touched, BoxId { raw: f.order }) { continue }
+        if !k.recolor_at(doc, mut styles, joined, mut tree, i, mut moved) { return false }
     }
     for t in mut tree.tables {
         for c in mut t.columns { c.style = styles.of(c.node) }
+    }
+    true
+}
+
+/// Gives a fragment with a box its style. `false` if that takes layout.
+priv fn Kept.recolor_at(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, joined: Vec<Joined>, mut tree: Tree, i: u64, mut moved: Vec<u32>) -> bool {
+    let f = tree.fragments[i]
+    let new = k.style_now(doc, mut styles, joined, BoxId { raw: f.order })
+    if new == f.style { return true }
+    // An inline element without a background is only its text, and lines break differently around others.
+    if f.kind == .Inline && makes_box(styles, new) != makes_box(styles, f.style) { return false }
+    tree.changes.add(change_of(tree, i))
+    tree.fragments[i].style = new
+    if is_box(f.kind) && styles.reaches_elsewhere(f.style, new) {
+        // Anchored boxes go where the transform takes their anchor.
+        let row = k.boxes.get(BoxId { raw: f.order })
+        if styles.anchor_use.boxes && (row.has(IS_ANCHOR) || row.has(ANCHOR_BELOW)) { return false }
+        moved.push(i.to_u32())
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum One {
+    Done
+    /// Some fragments may be in other places than this looks at.
+    Elsewhere
+    /// It takes layout.
+    No
+}
+
+/// Does it for the fragments that take their style from the element `n`: its own, those of its text and of its
+/// generated boxes, and the anonymous ones in it.
+priv fn Kept.recolor_one(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree, n: nt.base.NodeId, mut moved: Vec<u32>) -> One {
+    if n.at() >= doc.bound() || doc.kind(n) != .Element || doc.node(n).flags & nt.dom.CONNECTED == 0 { return .Done }
+    let display = styles.box_of(styles.of(n)).display
+    if display == .None { return .Done }
+    let box = k.boxes.of(n)
+    // The parts of a drawing have no boxes.
+    if box.is_none() { return if doc.node(n).ns == .Svg { .Done } else { .Elsewhere } }
+    if display is .TableColumn | .TableColumnGroup || k.boxes.get(box).widget != .None { return .Elsewhere }
+    let pseudos: u32 = 0
+    for p in styles.pseudos_of(n) {
+        let bit = pseudo_bit(p.kind)
+        if bit == 0 { return .Elsewhere }
+        if styles.box_of(p.style).display != .None { pseudos |= bit }
+    }
+    let first = if n.at() < tree.by_node.len() { tree.by_node[n.at()].raw.to_u64() } else { 0 }
+    if first == 0 || tree.fragments[first].edges & CONTINUES != 0 { return .Elsewhere }
+    // Which generated boxes were there.
+    let found: u32 = 0
+    for i in first..tree.end_of_pieces(first) {
+        if tree.fragments[i].order != box.raw { continue }
+        if !k.recolor_at(doc, mut styles, [], mut tree, i, mut moved) || !k.recolor_inside(doc, mut styles, mut tree, n, i, mut moved, mut found) { return .No }
+    }
+    if pseudos & ~found != 0 { .Elsewhere } else { .Done }
+}
+
+/// Nests no deeper than anonymous and generated boxes do. `false` if it takes layout.
+priv fn Kept.recolor_inside(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree, n: nt.base.NodeId, at: u64, mut moved: Vec<u32>, mut found: u32) -> bool {
+    let start = tree.fragments[at].first_child.to_u64()
+    for i in start..start + tree.fragments[at].child_count.to_u64() {
+        let node = tree.fragments[i].node
+        if tree.fragments[i].order != 0 {
+            if node == n { found |= pseudo_bit(tree.fragments[i].pseudo) }
+            else if !node.is_none() && (doc.kind(node) != .Text || doc.flat_parent(node) != n) { continue }
+            if !k.recolor_at(doc, mut styles, [], mut tree, i, mut moved) { return false }
+        }
+        if !k.recolor_inside(doc, mut styles, mut tree, n, i, mut moved, mut found) { return false }
+    }
+    true
+}
+
+/// 0 for one that this file doesn't look for.
+priv fn pseudo_bit(p: nt.style.Pseudo) -> u32 {
+    match p { .Before => 1, .After => 2, .Marker => 4, .Placeholder => 8, _ => 0 }
+}
+
+/// The piece of a box in a later column than this one.
+pub fn Tree.next_piece(t: Tree, at: u64) -> Option<u64> {
+    let all = t.fragments.view_of()
+    if all[at].kind != .Box || all[at].edges & CONTINUES == 0 { return .None }
+    for i in at + 1..all.len() {
+        if all[i].order == all[at].order && all[i].kind == .Box { return .Some(i) }
+    }
+    .None
+}
+
+/// All pieces of an inline element or a text stand before this fragment. They are in lines of one block,
+/// equally deep, and the fragments of each depth stand together.
+pub fn Tree.end_of_pieces(t: Tree, at: u64) -> u64 {
+    let all = t.fragments.view_of()
+    if all[at].kind != .Inline && all[at].kind != .Text { return at + 1 }
+    let block = all[at].parent.raw.to_u64()
+    let depth: u64 = 0
+    while block != 0 && all[block].kind != .Box {
+        block = all[block].parent.raw.to_u64()
+        depth += 1
+    }
+    while t.next_piece(block) is .Some(next) { block = next }
+    let end = (all[block].first_child + all[block].child_count).to_u64()
+    for _ in 0..depth {
+        let last = end - 1
+        while last > block && all[last].child_count == 0 { last -= 1 }
+        end = (all[last].first_child + all[last].child_count).to_u64()
+    }
+    std.num.max(end, at + 1)
+}
+
+/// Finds what can be scrolled to around boxes that a transform moved. `false` if that takes layout.
+priv fn Kept.measure_again(k: Kept, input: Input, moved: Vec<u32>, mut tree: Tree) -> bool {
+    if k.work.shown.len() != tree.fragments.len() { return false }
+    tree.scroll_back()
+    let taken = overflow_taken(input)
+    // What is inside has a higher number. A box is due once all below it are.
+    let due: Vec<bool> = Vec.filled(tree.fragments.len(), false)
+    for at in moved {
+        due[at.to_u64()] = true
+        due[box_over(tree, at.to_u64())] = true
+    }
+    let i = tree.fragments.len()
+    while i > 0 {
+        i -= 1
+        if !due[i] { continue }
+        let old = tree.scrollable(i)
+        if measure_scrolling(k.work, input, k.work.shown, mut tree, i, taken) is .Some(s) {
+            let .Some(row) = tree.scroller_at(s.fragment) else { return false }
+            tree.scrollers[row] = s
+        }
+        if tree.scrollable(i) != old { due[box_over(tree, i)] = true }
+    }
+    true
+}
+
+/// Whether the element that a box takes its style from is among those with a new one.
+priv fn Kept.may_differ(k: Kept, doc: nt.dom.Doc, touched: Vec<bool>, id: BoxId) -> bool {
+    let at = id
+    while at != VIEWPORT_BOX && !at.is_none() {
+        let row = k.boxes.get(at)
+        if row.node.is_none() {
+            // An anonymous box, which follows the one around it.
+            at = row.parent
+            continue
+        }
+        // Text in the picker of a `select` has the style of that and not of what holds it in the document.
+        if row.kind == .Text && k.boxes.get(row.parent).pseudo == .Picker {
+            at = row.parent
+            continue
+        }
+        // Of generated boxes too: the elements themselves are listed for those.
+        let from = if doc.kind(row.node) == .Element { row.node } else { doc.flat_parent(row.node) }
+        return from.is_none() || touched[from.at()]
+    }
+    false
+}
+
+/// What a box is in a table with collapsed borders.
+@derive(Copy, Eq, Show)
+priv enum Joined { No, Cell, Table }
+
+/// The tables with collapsed borders and their cells, by box. Empty when there are none.
+priv fn Kept.joined_parts(k: Kept) -> Vec<Joined> {
+    let out: Vec<Joined> = []
+    for t in k.boxes.tables {
+        if t.borders.is_none() { continue }
+        if out.is_empty() { out = Vec.filled(k.boxes.rows.len(), Joined.No) }
+        out[t.box.at()] = .Table
+        for c in t.cells { out[c.box.at()] = .Cell }
+    }
+    out
+}
+
+/// Gives collapsed borders the new styles of the boxes they come from. All widths and kinds of lines are
+/// as before, so the same ones win. `false` when a box is among those that this can't tell apart.
+priv fn Kept.recolor_borders(mut k: Kept, doc: nt.dom.Doc, styles: nt.style.Styles, joined: Vec<Joined>, mut tree: Tree) -> bool {
+    let changed: Vec<bool> = Vec.filled(k.boxes.rows.len(), false)
+    let is_part = false
+    for n in styles.touched.nodes {
+        if doc.kind(n) != .Element || !doc.is_within(n, nt.dom.ROOT) { continue }
+        let id = k.boxes.of(n)
+        if id.is_none() { continue }
+        let display = styles.box_of(styles.of(n)).display
+        // Columns share a place in the order of precedence.
+        if display is .TableColumn | .TableColumnGroup { return false }
+        changed[id.at()] = true
+        is_part = is_part || joined[id.at()] != .No || display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup
+    }
+    if !is_part { return true }
+    for i in 0..k.boxes.tables.len() {
+        // By place in the order of precedence, as [[collapse_borders]] counts them.
+        let order: Vec<BoxId> = [BoxId.none()]
+        for r in k.boxes.tables[i].rows {
+            for c in r.first_cell..r.end_cell { order.push(k.boxes.tables[i].cells[c.to_u64()].box) }
+        }
+        for r in k.boxes.tables[i].rows { order.push(r.box) }
+        for s in k.boxes.tables[i].sections { order.push(s.box) }
+        // Columns and their groups.
+        order.push(BoxId.none())
+        order.push(BoxId.none())
+        order.push(k.boxes.tables[i].box)
+        let any = false
+        for b in order { any = any || changed[b.at()] }
+        let .Some(borders) = std.mem.replace(mut k.boxes.tables[i].borders, .None) else { continue }
+        if any {
+            for e in mut borders.edges {
+                if e.is_empty() { continue }
+                let from = order[e.order().to_u64()]
+                if changed[from.at()] { e.style = styles.of(k.boxes.get(from).node) }
+            }
+            // The table paints them, without a new style of its own.
+            for at in 0..tree.fragments.len() {
+                let f = tree.fragments[at]
+                if f.kind != .Box || f.text == 0 || k.boxes.get(BoxId { raw: f.order }).text != i.to_u32() + 1 { continue }
+                let t = (f.text - 1).to_u64()
+                if tree.tables[t].borders.is_some() { tree.tables[t].borders = .Some(borders.clone()) }
+                tree.changes.add(change_of(tree, at))
+            }
+        }
+        k.boxes.tables[i].borders = .Some(move borders)
     }
     true
 }
@@ -25,14 +281,23 @@ pub fn Kept.recolor(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut t
 /// shapes in a drawing. No fragment shows them.
 pub fn Tree.make_room(mut tree: Tree, doc: nt.dom.Doc) { while tree.by_node.len() < doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) } }
 
-priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, id: BoxId) -> nt.base.StyleId {
+/// The nearest box around a fragment.
+priv fn box_over(tree: Tree, i: u64) -> u64 {
+    let at = tree.fragments[i].parent.raw.to_u64()
+    while at != 0 && !is_box(tree.fragments[at].kind) { at = tree.fragments[at].parent.raw.to_u64() }
+    at
+}
+
+priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, joined: Vec<Joined>, id: BoxId) -> nt.base.StyleId {
     let row = k.boxes.get(id)
     if id == VIEWPORT_BOX { return row.style }
     if row.node.is_none() {
+        // The box in a fieldset that holds its items.
+        if row.has(NEW_CONTEXT) && k.is_split(doc, styles, row.parent) { return styles.split_container(styles.of(k.boxes.get(row.parent).node)).1 }
         // At most a few of these are nested, for missing parts of a table.
-        let around = k.style_now(doc, mut styles, row.parent)
+        let around = k.style_now(doc, mut styles, joined, row.parent)
         if around == k.boxes.get(row.parent).style { return row.style }
-        return anonymous_again(mut styles, around, row.style)
+        return if joined.is_empty() { anonymous_again(mut styles, around, row.style) } else { joined_again(mut styles, joined[id.at()], anonymous_again(mut styles, around, row.style), row.style) }
     }
     if row.pseudo == .Value {
         // Text in a button or in the box around the text of a field, or that box.
@@ -41,7 +306,7 @@ priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, id
             while k.boxes.get(up).has(ANONYMOUS) { up = k.boxes.get(up).parent }
             // The rows of a table have other sides than their text knows of.
             if k.boxes.get(up).pseudo == .None { return styles.of(row.node) }
-            return k.style_now(doc, mut styles, up)
+            return k.style_now(doc, mut styles, joined, up)
         }
         if k.boxes.get(row.parent).widget == .Menu { return styles.choice(styles.of(row.node)) }
         let own = styles.editor(row.node, styles.of(row.node), doc.is_html(row.node, nt.base.names.INPUT))
@@ -49,35 +314,52 @@ priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, id
     }
     if row.pseudo == .Part {
         // Text has the style of the part around it.
-        if row.part == 0 { return if k.boxes.get(row.parent).pseudo == .Part || k.boxes.get(row.parent).has(ANONYMOUS) { k.style_now(doc, mut styles, row.parent) } else { row.style } }
+        if row.part == 0 { return if k.boxes.get(row.parent).pseudo == .Part || k.boxes.get(row.parent).has(ANONYMOUS) { k.style_now(doc, mut styles, joined, row.parent) } else { row.style } }
         let .Some((part, own)) = styles.part_of(row.node, (row.part - 1).to_u64()) else { return row.style }
         return part_look(doc, mut styles, row.node, part, own)
     }
-    if row.pseudo == .Alt || row.kind == .Block && row.pseudo == .None && doc.is_html(row.node, nt.base.names.IMG) { return k.alt_style(doc, mut styles, id) }
+    if row.pseudo == .Alt || row.kind == .Block && row.pseudo == .None && doc.is_html(row.node, nt.base.names.IMG) {
+        let style = k.alt_style(doc, mut styles, id)
+        return if k.boxes.drops_sides(styles, row, style) { sides_used(mut styles, style, no_sides(), true) } else { style }
+    }
     // An image has none of the background and borders of the generated box around it.
-    if row.pseudo != .None && row.kind == .Replaced { return styles.anonymous(k.style_now(doc, mut styles, row.parent), .Inline) }
-    if row.pseudo is .Marker | .DetailsMarker {
+    if row.pseudo != .None && row.kind == .Replaced { return styles.anonymous(k.style_now(doc, mut styles, joined, row.parent), .Inline) }
+    if row.pseudo is .Marker | .BeforeMarker | .AfterMarker | .DetailsMarker {
         // Its text has the style of the box around it, which add_marker made from that of `::marker`.
-        if k.boxes.get(row.parent).pseudo == row.pseudo { return k.style_now(doc, mut styles, row.parent) }
+        if k.boxes.get(row.parent).pseudo == row.pseudo { return k.style_now(doc, mut styles, joined, row.parent) }
         let .Some(own) = styles.pseudo_of(row.node, row.pseudo) else { return row.style }
         if row.has(OUTSIDE_MARKER) { return as_outside(mut styles, own) }
         let margins = styles.style(row.style).surround
         return styles.add(nt.style.Style { surround: margins, ..styles.style(own) })
     }
-    if row.pseudo != .None { return styles.pseudo_of(row.node, row.pseudo) ?? row.style }
-    let owner = if doc.kind(row.node) == .Element { row.node } else { doc.node(row.node).parent }
+    if row.pseudo == .Picker { return styles.picker_of(row.node) ?? row.style }
+    if row.pseudo != .None {
+        let own = styles.pseudo_of(row.node, row.pseudo) ?? row.style
+        return if styles.box_of(own).display == .Contents { styles.wrapper(own) } else { own }
+    }
+    // Text in the picker of a `select`, which isn't what holds it in the document.
+    if row.kind == .Text && k.boxes.get(row.parent).pseudo == .Picker { return k.style_now(doc, mut styles, joined, row.parent) }
+    let owner = if doc.kind(row.node) == .Element { row.node } else { doc.flat_parent(row.node) }
     // Text in a `details` is in a box of its own.
     if owner != row.node && styles.pseudo_of(owner, .DetailsContent) is .Some(slot) { return slot }
     let new = styles.of(owner)
     // The root element is laid out in the direction of `body`.
-    if row.parent == VIEWPORT_BOX { return styles.with_direction(new, styles.text_of(row.style).rtl) }
-    // Outside a table, as directly in a flexible `details`, it is a block like any other.
-    let up = k.boxes.get(row.parent)
-    let in_table = is_table(styles, up) || is_table_part(styles, up.style) && is_table(styles, k.boxes.get(up.parent))
+    if row.pseudo == .None && doc.kind(row.node) == .Element && !row.has(ANONYMOUS) { new = own_style(mut styles, k.boxes, row.parent, doc.node(row.node).name, new) }
+    if row.parent == VIEWPORT_BOX { return new }
+    if !joined.is_empty() && joined[id.at()] != .No { return joined_again(mut styles, joined[id.at()], new, row.style) }
     if row.widget == .Slider { return styles.with_flex(new) }
     if row.widget == .File { return styles.with_flow(new) }
-    if in_table && styles.box_of(new).display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup && row.kind == .Block { return sides_used(mut styles, new, no_sides(), true) }
+    if k.is_split(doc, styles, id) { return styles.split_container(new).0 }
+    if k.boxes.drops_sides(styles, row, new) { return sides_used(mut styles, new, no_sides(), true) }
     new
+}
+
+/// The style `new` of a table or cell with the halves of collapsed borders that `old` has.
+priv fn joined_again(mut styles: nt.style.Styles, part: Joined, new: nt.base.StyleId, old: nt.base.StyleId) -> nt.base.StyleId {
+    if part == .No { return new }
+    let b = styles.border_of(old)
+    let used = nt.style.Sides { top: b.top.width, right: b.right.width, bottom: b.bottom.width, left: b.left.width }
+    sides_used(mut styles, new, used, part == .Table)
 }
 
 /// The part of a control that a fragment shows, and those around it, from the inside.
@@ -88,6 +370,7 @@ pub fn Kept.parts_at(k: Kept, styles: nt.style.Styles, tree: Tree, f: nt.base.Fr
     let id = BoxId { raw: tree.fragments[at].order }
     if id.is_none() { return out }
     let node = k.boxes.get(id).node
+    if k.boxes.get(id).pseudo == .Picker { out.names.push(nt.base.names.INTERNAL_SELECT_PICKER) }
     while !id.is_none() && (k.boxes.get(id).pseudo == .Part || k.boxes.get(id).has(ANONYMOUS)) {
         let row = k.boxes.get(id)
         if row.part != 0 && row.node == node && styles.part_of(node, (row.part - 1).to_u64()) is .Some(p) { out.names.push(p.0.name) }
@@ -95,6 +378,13 @@ pub fn Kept.parts_at(k: Kept, styles: nt.style.Styles, tree: Tree, f: nt.base.Fr
     }
     if !out.names.is_empty() { out.node = node }
     out
+}
+
+/// Whether a box is that of a fieldset whose items are in a box of their own. See fieldset.blood.
+priv fn Kept.is_split(k: Kept, doc: nt.dom.Doc, styles: nt.style.Styles, id: BoxId) -> bool {
+    let row = k.boxes.get(id)
+    row.kind == .Block && row.pseudo == .None && !row.node.is_none() && doc.kind(row.node) == .Element && doc.is_html(row.node, nt.base.names.FIELDSET)
+        && has_items(styles, styles.of(row.node)) && has_legend(doc, row.node)
 }
 
 /// The style of a box that stands for an image, see alt.blood. What kind of box holds its text shows in
@@ -109,6 +399,14 @@ priv fn Kept.alt_style(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, id
     let parts = styles.broken_image(styles.of(row.node), doc.mode() == .Quirks, is_framed, styles.border_of(old).top.width.raw != 0)
     if row.pseudo == .None { return parts.host }
     if row.kind == .Replaced { parts.icon } else { parts.inner }
+}
+
+/// Whether [[use_borders]] takes borders and padding from a box with this style.
+fn Boxes.drops_sides(b: Boxes, styles: nt.style.Styles, row: BoxNode, style: nt.base.StyleId) -> bool {
+    if !(styles.box_of(style).display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup) || row.kind != .Block { return false }
+    // Outside a table, as directly in a flexible `details`, it is a block like any other.
+    let up = b.get(row.parent)
+    is_table(styles, up) || is_table_part(styles, up.style) && is_table(styles, b.get(up.parent))
 }
 
 /// The style of an anonymous box, which was `old`, now that the box around it has the style `around`.

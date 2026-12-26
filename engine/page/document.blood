@@ -32,7 +32,12 @@ pub fn Page.take_document(mut p: Page, id: nt.net.RequestId, wait_ns: u64) -> Op
         match move n {
             .Loaded { id: at, head, body } => { if at == id { return .Some(p.show(head, move body)?) } }
             .Failed { id: at, reason, detail: _ } => { if at == id { fail LoadFailed { reason } } }
-            .Began { .. } | .Piece { .. } | .Ended { .. } | .Socket { .. } => {}
+            .Began { id: at, .. } => if at == id {
+                // It is a file.
+                let _ = p.net.with({ mut s => s.cancel(id) })
+                fail LoadFailed { reason: "net::ERR_ABORTED" }
+            }
+            .Piece { .. } | .Ended { .. } | .Socket { .. } => {}
         }
     }
     .None
@@ -61,9 +66,19 @@ pub fn Page.show(mut p: Page, head: nt.net.Head, move body: Vec<u8>) -> Fetched 
     if head.status >= 400 && body.is_empty() { fail LoadFailed { reason: "net::ERR_HTTP_RESPONSE_CODE_FAILURE" } }
     let url = nt.net.Url.parse(head.url, .None) ?? nt.net.Url.blank()
     p.referrer = head.referrer.clone()
+    read_trust_header(mut p, head.headers)
     p.policy = nt.net.header_policy(head.headers) ?? .StrictOriginWhenCrossOrigin
+    // A server can put its own document into a sandbox.
+    for policy in std.text.split(nt.net.joined_header(head.headers, "content-security-policy") ?? "", ",") {
+        for directive in std.text.split(policy, ";") {
+            let words = [w.clone() for w in std.text.split_whitespace(directive)]
+            if words.is_empty() || !words[0].eq_ignore_ascii_case("sandbox") { continue }
+            let nobody = nt.net.Url.parse("data:,sandbox${p.net_owner}", .None) ?? nt.net.Url.blank()
+            p.confine(sandbox_of(directive), nobody)
+        }
+    }
     let mime = head.mime()
-    if mime.is_empty() { mime = sniffed(body) }
+    if nt.net.is_vague(mime) { mime = sniffed(body) }
     p.mime = mime.clone()
     p.modified = (nt.net.find_header(head.headers, "last-modified") ?? "").to_owned()
     let charset = head.charset()
@@ -73,8 +88,8 @@ pub fn Page.show(mut p: Page, head: nt.net.Head, move body: Vec<u8>) -> Fetched 
             return Fetched { url: move url, bytes: move body, charset: move charset, status: head.status }
         }
         m if m.starts_with("image/") => IMAGE_START
-        m if m.starts_with("text/") || m == "application/json" || m.ends_with("+json") || m == "application/javascript" => TEXT_START
-        // Chromium would download it.
+        m if m.starts_with("text/") || m.ends_with("json") || m.ends_with("javascript") || m.ends_with("ecmascript") => TEXT_START
+        // Audio and video have no page yet.
         _ => { fail LoadFailed { reason: "net::ERR_ABORTED" } }
     }
     let out = std.bytes.Bytes.with_capacity(body.len() + 512)
@@ -88,6 +103,35 @@ pub fn Page.show(mut p: Page, head: nt.net.Head, move body: Vec<u8>) -> Fetched 
         out.push_str("</pre></body></html>")
     }
     Fetched { url: move url, bytes: out.into_vec(), charset: move charset, status: head.status }
+}
+
+/// The type of an answer whose bytes show that it is no page but a file, which its header doesn't tell.
+pub fn file_type(head: nt.net.Head, body: [u8]) -> Option<str> {
+    if head.status == 204 || head.status == 205 { return .None }
+    let mime = head.mime()
+    let real = if nt.net.is_vague(mime) { sniffed(body) } else if mime == "text/plain" && says_little(nt.net.find_header(head.headers, "content-type") ?? "") { of_text(body) } else { return .None }
+    if nt.net.is_shown(real) { .None } else { .Some(real) }
+}
+
+/// Servers send this for anything. After ShouldSniffMimeType in net/base/mime_sniffer.cc.
+priv fn says_little(value: view str) -> bool {
+    value is "text/plain" | "text/plain; charset=ISO-8859-1" | "text/plain; charset=iso-8859-1" | "text/plain; charset=UTF-8"
+}
+
+priv fn starts(b: [u8], with: [u8]) -> bool { b.len() >= with.len() && b[0..with.len()] == with }
+
+/// Text, or what it is instead.
+priv fn of_text(b: [u8]) -> str {
+    if starts(b, [0x50, 0x4b, 3, 4]) { return "application/zip" }
+    if starts(b, [0x1f, 0x8b, 8]) { return "application/gzip" }
+    if starts(b, [0x25, 0x50, 0x44, 0x46, 0x2d]) { return "application/pdf" }
+    // UTF-16 is text.
+    if starts(b, [0xff, 0xfe]) || starts(b, [0xfe, 0xff]) { return "text/plain" }
+    for i in 0..std.num.min(b.len(), 512) {
+        let c = b[i]
+        if c < 9 || c == 11 || c >= 14 && c < 27 || c > 27 && c < 32 { return "application/octet-stream" }
+    }
+    "text/plain"
 }
 
 /// The parser drops the first line break of a `pre`, so one is put in front.
@@ -115,11 +159,7 @@ priv fn sniffed(b: [u8]) -> str {
         let end = at + t.len()
         if end <= b.len() && std.text.from_utf8_lossy(b[at..end]).eq_ignore_ascii_case(t) && (t == "<!--" || end < b.len() && (b[end] == ' ' || b[end] == '>')) { return "text/html" }
     }
-    for i in 0..std.num.min(b.len(), 512) {
-        let c = b[i]
-        if c < 9 || c == 11 || c >= 14 && c < 27 || c > 27 && c < 32 { return "application/octet-stream" }
-    }
-    "text/plain"
+    of_text(b)
 }
 
 /// Loads a page without running scripts, which it reports in the ledger. `nt.script` has the real

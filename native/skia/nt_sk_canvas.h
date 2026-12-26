@@ -2,12 +2,22 @@
 #pragma once
 #include <cstdint>
 
+#include "include/core/SkCanvas.h"
 #include "include/core/SkFont.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkPaint.h"
+#include "include/core/SkPath.h"
 
 // From nt_sk.cc.
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out);
+// The largest scale at which the outline of a line is worked out.
+float nt_sk_finest(const SkPath &path, const SkPaint &paint);
+// Draws a line with that limit.
+void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint paint);
+
+// A list of nt.paint, checked and drawn. Below 2^24 words.
+bool nt_sk_list_is_sound(const uint8_t *list, size_t words);
+void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words);
 
 // Canvases have the top bit, images don't.
 inline bool is_canvas(uint32_t id) { return id >> 31; }
@@ -15,3 +25,10 @@ inline bool is_canvas(uint32_t id) { return id >> 31; }
 sk_sp<SkImage> nt_sk_canvas_image(uint32_t canvas);
 // The same in the order of images.
 sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t canvas);
+// Drops the copies that the one above made, if nobody asked for them since.
+void nt_sk_canvas_rest(uint64_t now, uint64_t quiet_ns);
+size_t nt_sk_canvas_kept();  // their bytes
+
+// From nt_sk_image.cc: nanoseconds on a clock that never goes back, and a note that something was drawn.
+uint64_t nt_sk_now();
+void nt_sk_drew();

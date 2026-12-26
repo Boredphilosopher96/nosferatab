@@ -2,9 +2,12 @@
 //
 //   node tools/css-random.mjs single [FILTER]        each property with each value that Chromium takes
 //   node tools/css-random.mjs random SEED [PAGES]    random declarations on three nested elements
+//   node tools/css-random.mjs pages URL...           whole pages
+//   node tools/css-random.mjs sheets FILE...         elements made up to match each selector of a style sheet
 //
 // Options in the environment: BROWSER (out/nosferatab), CHROMIUM (what `harness.mjs fetch` downloads),
-// OUT (/tmp/css-random). Prints the properties that differ, most frequent first, with examples.
+// ALWAYS=zoom gives every random case that property too, WIDTH (1280) of the window, OUT (/tmp/css-random).
+// Prints the properties that differ, most frequent first, with examples.
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -18,7 +21,7 @@ const BROWSER = path.resolve(process.env.BROWSER ?? 'out/nosferatab');
 const SNAPSHOT = fs.readFileSync('harness/runner/lib/snapshot.js', 'utf8');
 // Chromium's fonts differ between systems. `ex` and `ch` are left out, since only Linux rounds them.
 const FONT = 'file://' + path.resolve('harness/fixtures/assets/fonts/inter-400.woff2');
-const VIEW = { width: 1280, height: 720 };
+const VIEW = { width: Number(process.env.WIDTH ?? 1280), height: 720 };
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 
@@ -91,33 +94,95 @@ const accepted = async () => {
 };
 const lists = await accepted();
 
-let pages = [];
+let pages = mode === 'pages' ? process.argv.slice(3) : [];
+// Elements that match a selector, one inside the other or side by side, as its combinators ask.
+const elements = (selector) => {
+  const parts = selector.replace(/::?[a-z-]+(\((?:[^()]|\([^()]*\))*\))?/g, '').replace(/\s*([>+~])\s*/g, ' $1 ').trim().split(/\s+/);
+  let open = '', close = '', last = '';
+  const flush = (beside) => {
+    if (!last) return;
+    const tag = /^<([a-z0-9]+)/.exec(last)[1];
+    const end = /^(input|img|hr|br|col|wbr)$/.test(tag) ? '' : `</${tag}>`;
+    if (beside || !end) open += last + end; else { open += last; close = end + close; }
+    last = '';
+  };
+  for (const part of parts) {
+    if (part === '+' || part === '~') { flush(true); continue; }
+    if (part === '>' || !part) continue;
+    flush(false);
+    const text = part.replace(/\\(.)/g, (_, c) => String.fromCharCode(0xe000 + c.charCodeAt(0)));
+    const plain = (t) => t.replace(/[\ue000-\ue0ff]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xe000));
+    const tag = /^[a-z][a-z0-9]*/.exec(text)?.[0] ?? 'div';
+    if (/^(html|head|body|script|style|link|meta|title|base|template|iframe|frame|frameset|object|embed|video|audio|noscript)$/.test(tag)) continue;
+    const classes = [...text.matchAll(/\.([\w\-\u0080-\uffff]+)/g)].map((m) => plain(m[1]));
+    const attrs = [...text.matchAll(/\[([\w-]+)(?:[~|^$*]?=["']?([^\]"']*)["']?(?: i)?)?\]/g)].filter((m) => !/^(class|style|src|href)$/.test(m[1])).map((m) => ` ${m[1]}="${escape(plain(m[2] ?? ''))}"`);
+    last = `<${tag}${classes.length ? ` class="${escape(classes.join(' '))}"` : ''}${attrs.join('')}>`;
+  }
+  flush(false);
+  return `${open}Some text${close}`;
+};
+const found = {};
+if (mode === 'sheets') {
+  for (const sheet of process.argv.slice(3)) {
+    const page = await browser.newPage();
+    await page.setContent('<style></style>');
+    const selectors = await page.evaluate((css) => {
+      document.querySelector('style').textContent = css;
+      const all = new Set();
+      const walk = (rules, up) => {
+        for (const r of rules) {
+          let own = up;
+          if (r.selectorText) for (const s of own = r.selectorText.split(/,(?![^(]*\))/).flatMap((s) => up.map((u) => s.includes('&') ? s.replaceAll('&', u) : `${u} ${s}`))) all.add(s.trim());
+          if (r.cssRules) walk(r.cssRules, own);
+        }
+      };
+      walk(document.styleSheets[0].cssRules, ['']);
+      return [...all];
+    }, fs.readFileSync(sheet, 'utf8'));
+    await page.close();
+    const bodies = [...new Set(selectors.map(elements))];
+    for (let i = 0; i < bodies.length; i += 200) {
+      const file = path.join(OUT, `${path.basename(sheet)}-${i}.html`);
+      fs.writeFileSync(file, `<!doctype html><meta charset=utf-8><link rel=stylesheet href="${path.resolve(sheet)}"><body>\n${bodies.slice(i, i + 200).map((b) => `<section>${b}</section>`).join('\n')}`);
+      found[`file://${file}`] = bodies.slice(i, i + 200);
+      pages.push(`file://${file}`);
+    }
+  }
+  console.log(`${pages.length} pages`);
+}
 const cut = (cases, size) => { for (let i = 0; i < cases.length; i += size) pages.push(cases.slice(i, i + size)); };
 if (mode === 'single') {
   const all = [];
   for (const name in lists) if (name.includes(arg)) for (const v of lists[name]) all.push([null, `${name}: ${v}`]);
   console.log(`${all.length} declarations of ${Object.keys(lists).length} properties`);
   cut(all, 200);
-} else {
+} else if (mode === 'random') {
   const known = Object.keys(lists);
   const some = (most) => Array.from({ length: Math.floor(random() * most) + 1 }, () => { const n = pick(known); return `${n}: ${pick(lists[n])}`; }).join('; ');
-  cut(Array.from({ length: Number(count) * 200 }, () => [some(3), some(6), some(3)]), 200);
+  const always = known.filter((n) => n === process.env.ALWAYS).map((n) => () => `${n}: ${pick(lists[n])}; `)[0] ?? (() => '');
+  cut(Array.from({ length: Number(count) * 200 }, () => [always() + some(3), always() + some(6), some(3)]), 200);
 }
 
 // Both browsers
 
 const run = (file, args) => new Promise((done) => execFile(file, args, { timeout: 60000, maxBuffer: 1 << 26 }, (error, out, err) => done(error ? `${error.signal ?? error.code} ${err.slice(-300)}` : '')));
 const table = {};
+const isPages = mode === 'pages' || mode === 'sheets';
 let values = 0, wrong = 0, bad = 0;
 const visit = async (cases, i) => {
   const dir = path.join(OUT, String(i));
   fs.mkdirSync(dir);
-  const file = path.join(dir, 'page.html');
-  fs.writeFileSync(file, html(cases));
+  const isPage = typeof cases === 'string';
+  const file = isPage ? cases : path.join(dir, 'page.html');
+  if (!isPage) fs.writeFileSync(file, html(cases));
   const page = await browser.newPage({ viewport: VIEW });
-  await page.goto('file://' + file);
+  try { await page.goto(isPage ? file : 'file://' + file, { waitUntil: isPage ? 'networkidle' : 'load' }); } catch (e) {
+    bad++;
+    console.log(`page ${file}: Chromium: ${e.message.split('\n')[0]}`);
+    return;
+  }
   await page.evaluate(() => document.fonts.ready);
-  const [ref, error] = await Promise.all([page.evaluate(SNAPSHOT), run(BROWSER, ['capture', file, '--out', dir, '--viewport', `${VIEW.width}x${VIEW.height}`])]);
+  const [ref, error] = await Promise.all([page.evaluate(SNAPSHOT), run(BROWSER, ['capture', file, '--out', dir, '--viewport', `${VIEW.width}x${VIEW.height}`, ...(isPage ? ['--wait', 'idle'] : [])])]);
   await page.close();
   if (!fs.existsSync(path.join(dir, 'styles.json'))) { bad++; console.log(`page ${file}: ${error}`); return; }
   const act = JSON.parse(fs.readFileSync(path.join(dir, 'styles.json'), 'utf8'));
@@ -132,7 +197,7 @@ const visit = async (cases, i) => {
     // The snapshot of Chromium asks for markers of `list-item` alone, not of `inline list-item`.
     if (d.kind === 'extra' && d.path.endsWith('::marker')) continue;
     const at = /section\[(\d+)\](.*)/.exec(d.path);
-    const c = at ? cases[at[1] - 1] : ['', d.path];
+    const c = !isPage && at ? cases[at[1] - 1] : ['', `${isPage ? path.basename(file) : ''} ${(at && found[file]?.[at[1] - 1]) ?? ''} ${d.path}`];
     const where = !at || !at[2] ? 'section' : at[2].includes('>b') ? 'b' : 'div';
     for (const name in d.props ?? { [d.kind]: { expected: d.path, actual: '' } }) {
       wrong++;
@@ -151,9 +216,9 @@ for (const [name, list] of sorted.slice(0, 80)) {
   console.log(`${String(list.length).padStart(5)} ${name}`);
   const seen = new Set();
   for (const d of list) {
-    const key = mode === 'single' ? d.style.split(':')[0] : d.style;
+    const key = isPages ? `${d.expected} ${d.actual}` : mode === 'single' ? d.style.split(':')[0] : d.style;
     if (seen.has(key) || seen.size >= 4) continue;
     seen.add(key);
-    console.log(`        ${d.on} { ${d.style} }  want ${d.expected}  got ${d.actual}`.slice(0, 260));
+    console.log(`        ${d.on} { ${d.style} }  want ${d.expected}  got ${d.actual}`.slice(0, 460));
   }
 }

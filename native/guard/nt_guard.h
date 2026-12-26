@@ -25,6 +25,15 @@ int32_t nt_guard_key_keychain(const uint8_t *account, size_t account_len, int32_
 
 /* Makes a folder that only its owner can open, or checks that it is one. */
 int32_t nt_guard_private_dir(const uint8_t *path, size_t path_len);
+/* Reads a file that only we can have written: a plain one with a single name, ours, 0600, in a folder that is
+ * ours and 0700, without following links. NT_GUARD_UNSAFE for any other. */
+/* The same without a copy: the open file and its size, and in `out` how it begins. */
+int32_t nt_guard_open_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, int32_t *fd, uint64_t *len);
+int32_t nt_guard_read_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len);
+/* Writes such a file at once, over any that has the name. The folder must be there. */
+int32_t nt_guard_write_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, const uint8_t *data, size_t len);
+/* The folder that the system gives each user for what can be made again. */
+int32_t nt_guard_cache_home(uint8_t *out, size_t out_len, uint64_t *len);
 
 /* Asks on the terminal itself, not on standard input, and shows nothing of what is typed. Writes the
  * number of bytes to `len`. */
@@ -70,6 +79,8 @@ int32_t nt_guard_use_grant(const uint8_t *token, size_t token_len);
 int32_t nt_guard_system_build(uint8_t *out, size_t out_len, uint64_t *len);
 /* Asks the sandbox of this process, without trying: 0 looks up a system service, 1 reads and 2 writes a
  * file, 3 starts a program, and 4 is whether there is any sandbox. */
+/* Tries to connect, and says whether the system forbids it. */
+int32_t nt_guard_has_no_network(void);
 int32_t nt_guard_is_denied(int32_t what, const uint8_t *name, size_t name_len);
 /* Where a file really is, without links. */
 int32_t nt_guard_real_path(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len);

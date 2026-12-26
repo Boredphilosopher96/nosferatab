@@ -166,6 +166,8 @@ Touch ID or the Mac's password. This is built, and not yet tried with a person:
 But a shell could load a library into ours (`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. The hardened
 runtime of macOS stops that. `tools/sign-mac.sh` signs a build with it, and gives up only what V8's compiler needs.
 A build without it refuses to use the Keychain and says why.
+On a Mac whose System Integrity Protection was switched off, macOS takes such orders for every program, so there the
+signature doesn't help, and we don't notice it. Don't keep real passwords in the vault of such a Mac.
 
 ### Can one signature stop the prompt after each build?
 
@@ -207,6 +209,22 @@ flowchart LR
   name counts only if it is the only text field, since an address among others is more often a profile or an order.
 - **Push messages and questions that nobody foresaw need a person**, as the next part says.
 
+**The app shows its provider in a frame. Whose page is that?**
+
+The frame's. What counts for a field is the origin of the document that it is in, never that of the page around it:
+
+| The frame | What happens |
+|---|---|
+| Shows a page of the provider | `sign_in` looks at the page itself first, then at the frames from the outside in, and works in the first that asks for something |
+| Isn't seen: hidden, tiny, or out of the window | Nothing is filled by `sign_in`. Apps keep such frames to ask the provider whether someone is signed in |
+| Is in a sandbox without `allow-same-origin` | It has no origin, so no secret belongs to it, even if the address is the provider's |
+| Has a `srcdoc` | It has the origin of the page that wrote it |
+| Is a stranger's, in the provider's page | Gets nothing |
+| Is one that the provider doesn't allow there (`frame-ancestors`, `X-Frame-Options`) | It never loads |
+
+A stranger's page can hold a frame of a provider that allows it. Signing in there gives the password to the provider only,
+and the page around can't read the frame. It is the same as a link to the provider, which any page can have.
+
 ### What if only a person can sign in?
 
 ```text
@@ -237,8 +255,7 @@ start it in your own terminal.
 
 What doesn't work yet, because the engine lacks it:
 
-- **Forms that the browser itself has to send.** Only sign-ins whose scripts send the form work.
-- **Frames**, and with them most captchas.
+- **Most captchas.** Frames work, and so do forms without a script. We haven't tried any captcha.
 - **New windows**, such as "Sign in with …" in a popup, and links with `target=_blank`. Nothing happens.
 - The list of a `<select>`, files and dialogs. The picture shows no caret, and what is copied there stays there.
 - **Passkeys** never will, since they are bound to a device's own browser.
@@ -259,7 +276,7 @@ name everything is thrown away at the end, which is right for tests: a run must 
 | Who opens the files? | The keeper. It derives the profile's key, forgets the root key, and answers only for this profile. The page process gets the cookies of its own profile and can't open another |
 | What if an origin stores more than 60 MB? | That is the most that a message to the keeper takes with its question. The browser says so on standard error and saves nothing more of this origin, so the file keeps what was saved last. Everything else goes on |
 | What if a file can't be read? | Damaged cookies stop the browser at its start. For an origin's storage, the browser says so once on standard error, gives the page an empty one, and never writes over the file. `profile remove` clears it away |
-| Who sees the storage? | Pages of the first context, as with the cookies. A new context and a browser without the profile begin empty. Workers have no `localStorage` or IndexedDB yet, and frames load no documents |
+| Who sees the storage? | Pages of the first context, as with the cookies. A new context and a browser without the profile begin empty. Workers have no `localStorage` or IndexedDB yet. A frame from another origin sees what is kept of that origin, and has its changes saved, only if a page of its own went there before in the same browser |
 | What does it cost? | The second process, one question at the start and one for each new origin, which a page waits for. For 5 MB that was about 15 ms on a Linux cloud machine. Saving never waits for the disk: the browser packs what changed, sends it and goes on. It packs an origin as a whole, though, so one that changes a large storage all the time pays for that each second. A browser without a profile does nothing of this |
 
 **A session cookie is nearly as good as a password.** So for a named profile, the values of `HttpOnly` cookies
@@ -319,13 +336,17 @@ them. So there are two parts now:
 2. **Folders as grants.** Before the door closes, the process gets a token for each folder of this run (`sandbox_extension_issue_file`).
    Inside, it hands them in, and the rules say what a grant of that kind opens.
 
-*When is it kept?* Only when this start uses a profile or a password, or `NOSFERATAB_HOME` names a folder. A plain start finds a file that
-is already there, but it never makes one, because a `capture` should leave nothing in a person's Library. It pays for that with
-the 6 to 8 ms of translating, some of them hidden behind the start of V8.
+*Where is it?* In the folder that macOS gives each user for what can be made again: `nosferatab-rules` in the folder that
+`getconf DARWIN_USER_CACHE_DIR` prints, about 2 KB. Not in the Library, so a `capture` leaves nothing among a person's own files.
+Deleting it is safe at any time, and the system does so too. The next start then takes 6 ms longer and makes it again. With
+`NOSFERATAB_HOME` it is in `rules` below that folder instead.
 
 Keeping a result always asks for two answers. *Who could change it?* Nobody from inside: the folder is closed to pages, also
-when they may read the folder around it. Another program of the same user could, but it could change our program as well.
-*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, the rules are translated again.
+when they may read the folder around it. No other user either: the file counts only if it is ours, a plain file with one name and
+mode 0600, in a folder of ours with mode 0700, and it is opened without following a link. Another program of the same user could
+change it, but that one could change our program as well.
+*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, or any of the above
+isn't so, the rules are translated again.
 There is no way around the sandbox: when that fails too, nothing is loaded.
 
 **So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's
@@ -388,7 +409,7 @@ Said plainly, so that nobody relies on it:
 | Profiles | Built: cookies, `localStorage` and IndexedDB (`app/profile.blood`, `agent/driver/profile.blood`, `engine/store/profile.blood`). |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | Built, and tried with Chromium on Linux. Not yet tried on a Mac |
-| Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
+| Hardened runtime | Built (`tools/sign-mac.sh`), and checked on an M1: its loader takes no orders. GitHub's machines can't check that if their System Integrity Protection is off |
 | Asking the person | Built (`app/keeper.blood`, `nt_guard_ask`), not yet tried with a person on a Mac |
 | `--in-page` | |
 

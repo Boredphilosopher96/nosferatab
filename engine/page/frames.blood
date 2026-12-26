@@ -1,0 +1,187 @@
+/// The documents inside a page's `iframe` elements. Each is a [[Page]] of its own, as large as the
+/// content box of its element. This page only gives them their size and draws them in their place.
+namespace nt.page
+
+pub struct FramePlace {
+    pub node: nt.base.NodeRef
+    pub page: Handle
+    /// How often the frame had been painted when this page took its drawing.
+    priv drawn: u32
+    /// How far its window was scrolled then.
+    priv from: nt.base.Point
+}
+
+pub fn FramePlace.new(node: nt.base.NodeRef, page: Handle) -> FramePlace { FramePlace { node, page, drawn: std.u32.MAX, from: nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() } } }
+
+/// What the `sandbox` attribute of a frame takes from the document there and from the frames in it,
+/// unless its words give it back. After services/network/public/cpp/web_sandbox_flags.cc.
+pub const NO_SCRIPTS: u32 = 1
+pub const NO_ORIGIN: u32 = 2
+pub const NO_FORMS: u32 = 4
+pub const NO_POPUPS: u32 = 8
+pub const NO_TOP: u32 = 16
+/// Not even after the user did something.
+pub const NO_TOP_AT_ALL: u32 = 32
+/// Every sandbox keeps the document from sending its siblings and the frames around it elsewhere.
+pub const CONFINED: u32 = 64
+
+pub fn sandbox_of(words: str) -> u32 {
+    let denied: u32 = 127
+    for w in std.text.split_whitespace(std.text.ascii_lower_str(words)) {
+        denied &= ~match w {
+            "allow-scripts" => NO_SCRIPTS
+            "allow-same-origin" => NO_ORIGIN
+            "allow-forms" => NO_FORMS
+            "allow-popups" => NO_POPUPS
+            "allow-top-navigation" => NO_TOP | NO_TOP_AT_ALL
+            "allow-top-navigation-by-user-activation" => NO_TOP_AT_ALL
+            _ => 0u32
+        }
+    }
+    denied
+}
+
+/// Whose origin counts for the document.
+pub fn Page.asker(p: Page) -> nt.net.Url { if p.sealed is .Some(u) { u.clone() } else { p.maker() } }
+/// The same as if no sandbox had taken the origin away.
+pub fn Page.maker(p: Page) -> nt.net.Url { if p.home is .Some(u) { u.clone() } else { p.url.clone() } }
+/// Puts the document in a sandbox. `nobody` is an origin of its own.
+pub fn Page.confine(mut p: Page, denied: u32, nobody: nt.net.Url) {
+    p.sandbox |= denied
+    p.styles.set_scripting(p.has_scripts())
+    if p.is_denied(NO_ORIGIN) { p.sealed = .Some(nobody.clone()) }
+}
+pub fn Page.is_denied(p: Page, what: u32) -> bool { p.sandbox & what != 0 }
+/// Whether the document runs its own scripts. A driver can take them away as well.
+pub fn Page.has_scripts(p: Page) -> bool { !p.is_denied(NO_SCRIPTS) && !p.emulated.without_scripts }
+
+/// Puts a document into an `iframe`, or takes it out.
+pub fn Page.set_frame(mut p: Page, node: nt.base.NodeRef, page: Option<Handle>) {
+    p.frames.retain({ f => f.node != node })
+    let at = p.doc.resolve(node)
+    if at is .Some(n) { p.display.insets.retain({ x => x.node != n }) }
+    if page is .Some(h) {
+        p.frames.push(FramePlace.new(node, h))
+        let _ = h.with({ mut c => c.display.is_inset = true })
+        if p.stale <= .Paint { fit_frames(mut p) }
+    }
+    p.invalidate(.Paint)
+}
+
+/// The size of the content box of an `iframe`, or nothing when it has no box.
+pub fn Page.frame_size(mut p: Page, node: nt.base.NodeRef) -> nt.base.Size needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    size_of(p, node)
+}
+
+priv fn size_of(p: Page, node: nt.base.NodeRef) -> nt.base.Size {
+    let zero = nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }
+    let .Some(n) = p.doc.resolve(node) else { return zero }
+    let .Some(at) = p.first_fragment(n) else { return zero }
+    let r = content_rect(p, at).pixel_snapped()
+    nt.base.Size { w: nt.base.Lu.from_px(r.w), h: nt.base.Lu.from_px(r.h) }
+}
+
+/// Whether frames may have another size after the next layout. Their windows hear of that.
+pub fn Page.is_misfit(p: Page) -> bool { !p.frames.is_empty() && p.stale > .Paint && p.ready != .Loading }
+
+/// Gives the frames the size that layout made for them.
+priv fn fit_frames(mut p: Page) {
+    let dpr = p.options.viewport.dpr
+    for f in p.frames {
+        let size = size_of(p, f.node)
+        let _ = f.page.with({ mut c => c.resize(nt.layout.Viewport { size, dpr }) })
+    }
+}
+
+/// Brings all frames up to date and takes over what they draw.
+priv fn update_frames(mut p: Page) needs { nt.text.Shaper } {
+    for i in 0..p.frames.len() {
+        let (drawn, seen) = (p.frames[i].drawn, p.frames[i].from)
+        let got = p.frames[i].page.with() { mut c =>
+            c.bring_to(.Nothing)
+            let runs = c.times.paint.runs
+            let from = c.fragments.window()
+            if runs == drawn && from == seen { return Option.None }
+            let list = nt.paint.List.new()
+            list.append(c.display)
+            Option.Some((runs, list, from))
+        }
+        let .Some(.Some((runs, list, from))) = move got else { continue }
+        let .Some(n) = p.doc.resolve(p.frames[i].node) else { continue }
+        p.frames[i].drawn = runs
+        p.frames[i].from = from
+        p.display.insets.retain({ x => x.node != n })
+        p.display.insets.push(nt.paint.Inset { node: n, list: Box.new(move list), from })
+        p.invalidate(.Paint)
+    }
+}
+
+/// From the document of this page, as it is laid out around a frame, to where it shows. Also the content
+/// box of the frame in that layout.
+priv fn place_of_frame(p: Page, node: nt.base.NodeRef) -> Option<(nt.paint.Matrix, nt.base.PxRect)> {
+    let n = p.doc.resolve(node)?
+    let at = p.first_fragment(n)?
+    let all = p.fragments.fragments.view_of()
+    let i = at.raw.to_u64()
+    let border = p.document_rect(at)
+    let here = nt.base.Point { x: border.x, y: border.y }
+    let out = nt.paint.Matrix.identity()
+    while i != 0 {
+        let above = nt.base.Point { x: here.x.sub(all[i].rect.x), y: here.y.sub(all[i].rect.y) }
+        if nt.paint.transform_of(p.styles, p.fragments, i, here, above) is .Some(m) { out = m.then(out) }
+        here = above
+        i = all[i].parent.raw.to_u64()
+    }
+    .Some((out, content_rect(p, at).pixel_snapped()))
+}
+
+/// Where a point of the viewport is in the document of a frame, whatever transforms are around it.
+/// Layout must be up to date.
+pub fn Page.point_in_frame(p: Page, node: nt.base.NodeRef, x: f64, y: f64) -> Option<(f64, f64)> {
+    let (out, content) = place_of_frame(p, node)?
+    let window = p.window()
+    let (dx, dy) = (out.inverse()?).seen(window.x + x, window.y + y)?
+    .Some((dx - content.x.to_f64(), dy - content.y.to_f64()))
+}
+
+/// The way back: where a point of the frame's window is in the window of this page.
+pub fn Page.point_from_frame(p: Page, node: nt.base.NodeRef, x: f64, y: f64) -> Option<(f64, f64)> {
+    let (out, content) = place_of_frame(p, node)?
+    let window = p.window()
+    let (dx, dy) = out.seen(content.x.to_f64() + x, content.y.to_f64() + y)?
+    .Some((dx - window.x, dy - window.y))
+}
+
+/// The rectangle around `r`, a part of this page's window, in the window of a frame.
+pub fn Page.rect_in_frame(p: Page, node: nt.base.NodeRef, r: CssRect) -> Option<CssRect> {
+    around_points([p.point_in_frame(node, r.x, r.y)?, p.point_in_frame(node, r.x + r.w, r.y)?, p.point_in_frame(node, r.x + r.w, r.y + r.h)?, p.point_in_frame(node, r.x, r.y + r.h)?])
+}
+
+/// The rectangle around `r`, a part of the frame's window, in the window of this page.
+pub fn Page.rect_from_frame(p: Page, node: nt.base.NodeRef, r: CssRect) -> Option<CssRect> {
+    around_points([p.point_from_frame(node, r.x, r.y)?, p.point_from_frame(node, r.x + r.w, r.y)?, p.point_from_frame(node, r.x + r.w, r.y + r.h)?, p.point_from_frame(node, r.x, r.y + r.h)?])
+}
+
+priv fn around_points(all: [(f64, f64)]) -> Option<CssRect> {
+    let (x0, y0) = all[0]
+    let (x1, y1) = all[0]
+    for c in all {
+        x0 = std.num.min(x0, c.0)
+        y0 = std.num.min(y0, c.1)
+        x1 = std.num.max(x1, c.0)
+        y1 = std.num.max(y1, c.1)
+    }
+    .Some(CssRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// Scrolls this page and the containers in it until a part of a frame's window shows. Blink's
+/// scroll_into_view_util.cc goes on from a frame to the page around it in the same way.
+pub fn Page.reveal_in_frame(mut p: Page, node: nt.base.NodeRef, r: CssRect) needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(n) = p.doc.resolve(node) else { return }
+    let .Some(first) = p.first_fragment(n) else { return }
+    let .Some(shown) = p.rect_from_frame(node, r) else { return }
+    let window = p.window()
+    let _ = reveal_rect(mut p, first, CssRect { x: shown.x + window.x, y: shown.y + window.y, ..shown }, CENTER_IF_HIDDEN, CENTER_IF_HIDDEN, false, false, .Auto)
+}

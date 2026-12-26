@@ -1,9 +1,11 @@
 /* HTTP and HTTPS over the operating system's libcurl, shaped after the Fetcher service of nt.net.
  *
- * libcurl loads with the first request, so a page from a file does not pay for it.
+ * nt_http.c carries out plain HTTP to this machine itself. libcurl loads with the first request that needs it.
  *
- * Every transport has one network thread, started by its first request, so downloads and TLS go on
- * while scripts run. The caller starts requests and takes events, and never waits unless it asks to.
+ * The caller starts requests and takes events, and never waits unless it asks to. Both calls also do
+ * the work, so a request usually needs no other thread. Every transport has one more all the same, started
+ * by its first request: it goes on with downloads and TLS when the caller doesn't come by, as while a
+ * script runs.
  * Certificates are checked against the system's trust store unless a request says otherwise. Redirects are not followed and
  * cookies are not kept: engine/net does both.
  *
@@ -54,10 +56,14 @@ NT_API void nt_net_start(nt_net *, uint64_t key, const uint8_t *method, size_t m
 NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len);
 /* Ends a request or a stream. No event for `key` follows. */
 NT_API void nt_net_cancel(nt_net *, uint64_t key);
-/* The same for all requests of a client. */
+/* Reads no more of an answer's body from its connection until told to go on, so the server has to wait.
+ * Events that are there already still come. */
+NT_API void nt_net_hold(nt_net *, uint64_t key, uint32_t on);
+/* The same as nt_net_cancel for all requests of a client. */
 NT_API void nt_net_leave(nt_net *, uint32_t client);
-/* A descriptor that is readable while events wait, for those who sleep on several things at once.
- * Leave reading it to this library. -1 when the system has none left. */
+/* A descriptor that is readable while nt_net_take has something to do, for those who sleep on several
+ * things at once. It doesn't tell of events that nt_net_start or nt_net_send left behind, so take events
+ * after those before sleeping. Leave reading it to this library. -1 when the system has none left. */
 NT_API int32_t nt_net_wake_fd(nt_net *);
 /* Takes the next event for a client, waiting at most `wait_ns` for one. Returns 0 when there is none. */
 NT_API int32_t nt_net_take(nt_net *, uint32_t client, uint64_t wait_ns, nt_net_event *out);

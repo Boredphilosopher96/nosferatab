@@ -17,7 +17,12 @@ pub fn resolve_color(v: Value, ink: Option<Value>, dark: bool) -> Option<Value> 
             nt.css.kw.LIGHT_DARK => if args.len() == 2 { resolve_color(args[scheme_arg(dark)], ink, dark) } else { .None }
             nt.css.kw.CONTRAST_COLOR => if args.len() == 1 { .Some(.Color(contrasting(resolve_color(args[0], ink, dark)?))) } else { .None }
             nt.css.kw.COLOR_MIX => .Some(settled(mix_of(args, ink, dark)?))
-            raw => .Some(settled(relative_of(raw, args, ink, dark)?))
+            nt.css.kw.ALPHA => .Some(settled(relative_of(name.raw, args, ink, dark)?))
+            raw => {
+                // Without `from` it is an ordinary color.
+                if args.len() == 1 && args[0] is .List { items, .. } && !items[0].is_kw(nt.css.kw.FROM) { return waited_for(raw, items) }
+                .Some(settled(relative_of(raw, args, ink, dark)?))
+            }
         }
         _ => .None
     }
@@ -49,6 +54,20 @@ priv fn operand(v: Value, ink: Option<Value>, dark: bool) -> Option<Mix> {
 }
 
 priv fn channel(c: nt.base.Color, shift: u32) -> f64 { (c.rgba >> shift & 255).to_f64() / 255.0 }
+
+/// `Color::FromColorMix` for the colors of two palettes: `share` of `y` in `x`, in the space `space` and on
+/// the way `how` around it, which are keywords. Alpha is then multiplied with `alpha`.
+pub fn mix_plain_colors(x: nt.base.Color, y: nt.base.Color, space: u16, how: u16, share: f64, alpha: f64) -> nt.base.Color {
+    let to = space_of(space) ?? .Oklab
+    let (.Some(a), .Some(b)) = (operand(.Color(x), .None, false), operand(.Color(y), .None, false)) else { return x }
+    let out = between(for_mixing(a, to), for_mixing(b, to), how, share)
+    out.alpha = out.alpha * alpha
+    match settled(out) {
+        .Color(c) => c
+        .WideColor(w) => w.to_rgba()
+        _ => x
+    }
+}
 
 // color-mix()
 
@@ -229,7 +248,7 @@ priv fn converted(m: Mix, to: ColorSpace) -> Mix {
         }
         .Hwb => {
             let (r, g, b) = out
-            out = (srgb_to_hsl(out).0, std.f64.min(r, std.f64.min(g, b)), 1.0 - std.f64.max(r, std.f64.max(g, b)))
+            out = (hue_of_srgb(out), std.f64.min(r, std.f64.min(g, b)), 1.0 - std.f64.max(r, std.f64.max(g, b)))
             if out.1 + out.2 >= 1.0 - 1.0e-9 { missing = missing | 1 }
         }
         .Lch => if out.1 <= 0.02 { missing = missing | 4 }
@@ -250,6 +269,16 @@ priv fn unrolled(v: (f64, f64, f64)) -> (f64, f64, f64) {
 }
 priv fn rolled(v: (f64, f64, f64)) -> (f64, f64, f64) {
     (v.0, std.f64.sqrt(v.1 * v.1 + v.2 * v.2), wrap_hue(std.f64.atan2(v.2, v.1) * 180.0 / std.f64.PI))
+}
+
+/// Without the turn that a color far outside the gamut takes for `hsl()`.
+priv fn hue_of_srgb(v: (f64, f64, f64)) -> f64 {
+    let (h, s, _) = srgb_to_hsl(v)
+    let low = std.f64.min(v.0, std.f64.min(v.1, v.2))
+    let high = std.f64.max(v.0, std.f64.max(v.1, v.2))
+    let l = (low + high) / 2.0
+    let turned = s != 0.0 && (l < 0.0 || l > 1.0)
+    if turned { wrap_hue(h + 180.0) } else { h }
 }
 
 priv fn srgb_to_hsl(v: (f64, f64, f64)) -> (f64, f64, f64) {
@@ -337,115 +366,96 @@ priv fn contrasting(v: Value) -> nt.base.Color {
     nt.base.Color { rgba: if light / 0.05 > 1.05 / light { 0x000000ff } else { 0xffffffff } }
 }
 
-// Relative colors
+// Colors with components that wait for the computed style
 
-/// Reads what follows `from` in a color function: `color`, the space for `color()`, and the parts,
-/// which are kept as written.
-priv fn read_relative(mut r: Reader, name: u16) -> Option<Value> {
-    r.step()
-    let items: Vec<Value> = [Value.kw(nt.css.kw.FROM), read_color(mut r, false)?]
-    let space = if name == nt.css.kw.COLOR {
-        let w = r.word()
-        let s = space_of(w)?
-        if s is .Lab | .Oklab | .Lch | .Oklch | .Hsl | .Hwb { return .None }
-        r.step()
-        items.push(Value.kw(if w == nt.css.kw.XYZ { nt.css.kw.XYZ_D65 } else { w }))
-        s
-    } else if name is nt.css.kw.RGB | nt.css.kw.RGBA { ColorSpace.Srgb } else { space_of(name)? }
-    if !match_raw(mut r, mut items) || !r.close() { return .None }
-    // Any color will do to see whether the parts make sense.
-    let sample = Mix { space, a: 0.5, b: 0.5, c: 0.5, alpha: 1.0, missing: 0 }
-    if items[items.len() - 1] is .Raw(t) { let _ = parts_from(sample, name, t)? } else { return .None }
-    .Some(Value.func(name, [.List { sep: .Space, items }]))
+/// The color of `items`, once all units in it are known.
+priv fn waited_for(name: u16, items: [Value]) -> Option<Value> {
+    let at: u64 = if name == nt.css.kw.COLOR { 1 } else { 0 }
+    let space = if name == nt.css.kw.RGB { ColorSpace.Srgb } else if name == nt.css.kw.COLOR {
+        let .Kw(k) = items[0] else { return .None }
+        space_of(k.raw)?
+    } else { space_of(name)? }
+    if items.len() < at + 3 { return .None }
+    let alpha: Option<Value> = if items.len() == at + 5 { .Some(items[at + 4].clone()) } else { .None }
+    color_of(space, name == nt.css.kw.RGB, false, Components { a: items[at].clone(), b: items[at + 1].clone(), c: items[at + 2].clone(), alpha }, true)
 }
 
+/// A color function whose components are kept: a relative color, `alpha()`, or one with math that
+/// has no value while parsing.
 priv fn relative_of(name: u16, args: [Value], ink: Option<Value>, dark: bool) -> Option<Mix> {
     if args.len() != 1 { return .None }
     let .List { items, .. } = args[0] else { return .None }
-    let n = items.len()
-    if n < 3 || !items[0].is_kw(nt.css.kw.FROM) { return .None }
-    let space = if name is nt.css.kw.RGB | nt.css.kw.RGBA { ColorSpace.Srgb } else if n == 4 {
-        let .Kw(k) = items[2] else { return .None }
+    let relative = items.len() >= 4 && items[0].is_kw(nt.css.kw.FROM)
+    if name == nt.css.kw.ALPHA {
+        if !relative { return .None }
+        let m = operand(items[1], ink, dark)?
+        let x = part_of(with_components(items[3], m, [1.0, 1.0, 1.0], [nt.css.kw.UNKNOWN, 0, 0, nt.css.kw.ALPHA], false))?
+        return .Some(Mix { space: m.space, a: m.a, b: m.b, c: m.c, alpha: clamp01(amount_of(x, 1.0)), missing: m.missing & 7 | (if x.none { 8 } else { 0 }) })
+    }
+    if !relative { return operand(waited_for(name, items)?, .None, dark) }
+    let at: u64 = 2
+    let is_rgb = name == nt.css.kw.RGB
+    let space = if is_rgb { ColorSpace.Srgb } else if name == nt.css.kw.COLOR {
+        let .Kw(k) = items[at] else { return .None }
+        at += 1
         space_of(k.raw)?
     } else { space_of(name)? }
-    let .Raw(text) = items[n - 1] else { return .None }
-    parts_from(for_mixing(operand(items[1], ink, dark)?, space), name, text)
+    if items.len() < at + 3 { return .None }
+    let alpha: Option<Value> = if items.len() == at + 5 { .Some(items[at + 4].clone()) } else { .None }
+    let v = Components { a: items[at].clone(), b: items[at + 1].clone(), c: items[at + 2].clone(), alpha }
+    parts_from(for_mixing(operand(items[1], ink, dark)?, space), is_rgb, v)
 }
 
-/// Works out the parts of a relative color: `r`, `l` and so on in them stand for the parts of `from`.
-/// They are replaced by numbers, and what comes out is read like any other color.
-priv fn parts_from(from: Mix, name: u16, text: str) -> Option<Mix> {
-    let is_rgb = name is nt.css.kw.RGB | nt.css.kw.RGBA
-    let names = if is_rgb { "rgb" } else {
-        match from.space {
-            .Hsl => "hsl"
-            .Hwb => "hwb"
-            .Lab | .Oklab => "lab"
-            .Lch | .Oklch => "lch"
-            .XyzD50 | .XyzD65 => "xyz"
-            _ => "rgb"
+/// `v` with the numbers that the words of the components stand for. A missing component is 0 in math.
+priv fn with_components(v: Value, from: Mix, full: [f64; 3], words: [u16; 4], nested: bool) -> Value {
+    match v {
+        .Kw(k) => {
+            for i in 0..4u64 {
+                if k.raw != words[i] || k.raw == 0 { continue }
+                if !nested && from.missing >> i.to_u8() & 1 != 0 { return Value.kw(nt.css.kw.NONE) }
+                return Value.num(match i { 0 => from.a * full[0], 1 => from.b * full[1], 2 => from.c * full[2], _ => from.alpha }, .Number)
+            }
+            v.clone()
         }
+        .List { sep, items } => {
+            let out: Vec<Value> = []
+            for i in items { out.push(with_components(i, from, full, words, true)) }
+            .List { sep, items: out }
+        }
+        .Func { name, args } => {
+            let out: Vec<Value> = []
+            for a in args { out.push(with_components(a, from, full, words, true)) }
+            .Func { name, args: out }
+        }
+        _ => v.clone()
     }
-    let hue = hue_at(from.space)
+}
+
+/// Works out the components of a relative color, in the space of `from`.
+priv fn parts_from(from: Mix, is_rgb: bool, v: Components) -> Option<Mix> {
+    let hue = hue_of(from.space)
     // `rgb()` counts to 255, and `hsl()` and `hwb()` in percent.
     let ka = if is_rgb { 255.0 } else { 1.0 }
     let kb = if is_rgb { 255.0 } else if hue == 0 { 100.0 } else { 1.0 }
-    let values = [from.a * ka, from.b * kb, from.c * kb, from.alpha]
-    let filled = ""
-    let r = Reader.over(std.bytes.of_str(text), whole_text(text), ParseOptions { })
-    let done: u64 = 0
-    let nested: u32 = 0
-    while r.now.kind != .Eof {
-        match r.now.kind {
-            .Function | .LParen => nested += 1
-            .RParen => if nested > 0 { nested -= 1 }
-            .Ident => {
-                let word = std.text.ascii_lower_str(r.text())
-                let which: u64 = if word == "alpha" { 3 } else if word.len() == 1 { std.text.find(names, word) ?? 4 } else { 4 }
-                if which < 4 {
-                    filled.push(text[done..r.now.start.to_u64()])
-                    if nested == 0 && from.missing >> which.to_u8() & 1 != 0 { filled.push("none") }
-                    else { filled.push(std.text.fmt_f64_fixed(values[which], 17)) }
-                    done = r.now.end.to_u64()
-                }
-            }
-            _ => { }
-        }
-        r.step()
-    }
-    filled.push(text[done..])
-    let p = Reader.over(std.bytes.of_str(filled), whole_text(filled), ParseOptions { })
-    // How much 100% is of each part.
-    let full: (f64, f64, f64) = if is_rgb { (255.0, 255.0, 255.0) } else {
-        match from.space {
-            .Hsl | .Hwb => (100.0, 100.0, 100.0)
-            .Lab => (100.0, 125.0, 125.0)
-            .Lch => (100.0, 150.0, 360.0)
-            .Oklab => (1.0, 0.4, 0.4)
-            .Oklch => (1.0, 0.4, 360.0)
-            _ => (1.0, 1.0, 1.0)
-        }
-    }
-    let number = M_NUMBER | M_PERCENT
-    let angle = M_NUMBER | M_ANGLE
-    let a = color_part(mut p, if hue == 0 { angle } else { number })?
-    let b = color_part(mut p, number)?
-    let c = color_part(mut p, if hue == 2 { angle } else { number })?
+    let units: [f64; 3] = [ka, kb, kb]
+    let words = words_of(from.space)
+    let a = part_of(with_components(v.a, from, units, words, false))?
+    let b = part_of(with_components(v.b, from, units, words, false))?
+    let c = part_of(with_components(v.c, from, units, words, false))?
     let alpha = from.alpha
     let missing = from.missing & 8
-    if p.is_delim('/') {
-        p.step()
-        let x = color_part(mut p, number)?
+    if v.alpha is .Some(w) {
+        let x = part_of(with_components(w, from, units, words, false))?
         alpha = clamp01(amount_of(x, 1.0))
         missing = if x.none { 8 } else { 0 }
     }
-    if !p.at_end() { return .None }
     if a.none { missing = missing | 1 }
     if b.none { missing = missing | 2 }
     if c.none { missing = missing | 4 }
-    let x = amount_of(a, full.0) / ka
-    let y = amount_of(b, full.1) / kb
-    let z = amount_of(c, full.2) / kb
+    let full = full_of(from.space, is_rgb)
+    let x = bounded(amount_of(a, full.0)) / ka
+    let y = bounded(amount_of(b, full.1)) / kb
+    let z = bounded(amount_of(c, full.2)) / kb
     match from.space {
         .Lab | .Lch => { x = clamp_to(x, 100.0) }
         .Oklab | .Oklch => { x = clamp01(x) }
@@ -458,5 +468,3 @@ priv fn parts_from(from: Mix, name: u16, text: str) -> Option<Mix> {
     }
     .Some(Mix { space: from.space, a: x, b: y, c: z, alpha, missing })
 }
-
-priv fn whole_text(t: view str) -> Span { Span { start: 0, end: t.len().to_u32() } }

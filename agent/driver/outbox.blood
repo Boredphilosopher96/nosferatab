@@ -1,0 +1,95 @@
+/// What pages have to tell their driver. It is apart from the browser, which is held by the script that
+/// waits at a dialog, so that what happened before the dialog still goes out before it.
+namespace nt.driver
+
+/// Names an [[Outbox]], also in a call that comes back from JavaScript.
+@derive(Copy)
+pub struct Outbox { raw: u64 }
+
+priv struct Mail {
+    /// Whether anybody takes the events.
+    wanted: bool
+    events: Vec<nt.proto.Event>
+    /// The inspector sessions of drivers, each with its page.
+    sessions: Vec<(u32, u32)>
+}
+
+priv const MAIL_KEY: std.hot.BoxKey<Mail> = std.hot.box_key<Mail>()
+
+fn Outbox.open(wanted: bool) -> Outbox { Outbox { raw: std.hot.box_new(Mail { wanted, events: [], sessions: [] }) } }
+fn Outbox.close(o: Outbox) { let _ = std.hot.try_box_drop<Mail>(o.raw) }
+
+priv fn Outbox.with<R>(o: Outbox, f: (mut Mail) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Mail>(o.raw, MAIL_KEY) {
+        .Claimed(ticket) => {
+            let (lease, mail) = std.hot.box_open(move ticket)
+            let r = f(mut mail)
+            std.hot.box_restore(move lease, move mail)
+            .Some(r)
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+fn Outbox.put(o: Outbox, move e: nt.proto.Event) {
+    let slot = Option.Some(move e)
+    let _ = o.with() { mut m => if m.wanted && std.mem.replace(mut slot, .None) is .Some(one) { m.events.push(one) } }
+}
+fn Outbox.count(o: Outbox) -> u64 { o.with({ mut m => m.events.len() }) ?? 0 }
+fn Outbox.take(o: Outbox) -> Vec<nt.proto.Event> { o.with({ mut m => std.mem.take(mut m.events) }) ?? [] }
+
+fn Outbox.add_session(o: Outbox, session: u32, page: u32) {
+    let _ = o.with({ mut m => if !m.sessions.any({ s => s.0 == session }) { m.sessions.push((session, page)) } })
+}
+fn Outbox.drop_session(o: Outbox, session: u32) { let _ = o.with({ mut m => m.sessions.retain({ s => s.0 != session }) }) }
+/// Forgets the sessions of a page that closes, and answers with them.
+fn Outbox.take_sessions(o: Outbox, page: u32) -> Vec<u32> {
+    o.with() { mut m =>
+        let gone: Vec<u32> = [s.0 for s in m.sessions if s.1 == page]
+        m.sessions.retain({ s => s.1 != page })
+        gone
+    } ?? []
+}
+
+/// Takes what V8's inspector had to say, and whether that was anything. Any page's microtasks can
+/// answer any session of the runtime.
+fn Outbox.collect_inspected(o: Outbox) -> bool needs { std.sys.Clock, nt.script.Js } {
+    let at = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+    o.with() { mut m =>
+        let any = false
+        for k in 0..m.sessions.len() {
+            let (session, page) = m.sessions[k]
+            let out: Vec<str> = []
+            nt.script.Js.take_inspected(session, mut out)
+            any = any || !out.is_empty()
+            for message in move out { if m.wanted { m.events.push(nt.proto.Event { page, at, kind: .Inspected { session, message: dated(message) }, blob: [] }) } }
+        }
+        any
+    } ?? false
+}
+
+/// The inspector has no clock of its own, and says 0 ms for when something was logged or thrown. Quotes
+/// inside the page's text are escaped, so the pattern can't match there.
+priv fn dated(move message: str) -> str needs { std.sys.Clock } {
+    if !message.starts_with("{\"method\":\"Runtime.consoleAPICalled\"") && !message.starts_with("{\"method\":\"Runtime.exceptionThrown\"") { return message }
+    let mark = "\"timestamp\":0"
+    if !message.contains(mark) { return message }
+    let end = (message.find(mark) ?? 0) + mark.len()
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+    "${message[0..end - 1]}$now${message[end..]}"
+}
+
+/// For a script of the page with this group number that opened a dialog: the page's number, and all that
+/// was to be told until then, with the dialog last. `None` when nobody listens.
+pub fn dialog_news(hosts: nt.script.Hosts, group: u32, d: nt.script.Dialog) -> Option<(u32, Vec<nt.proto.Event>)> needs { std.sys.Clock, nt.script.Js } {
+    let .Some(owner) = hosts.owner(group) else { return .None }
+    let o = Outbox { raw: owner.outbox }
+    if o.with({ mut m => m.wanted }) != .Some(true) { return .None }
+    let _ = o.collect_inspected()
+    let events = o.take()
+    let kind: nt.proto.DialogKind = match d.kind { .Alert => .Alert, .Confirm => .Confirm, .Prompt => .Prompt }
+    let at = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+    events.push(nt.proto.Event { page: owner.page, at, kind: .Dialog { kind, url: d.url.clone(), message: d.message.clone(), start: d.start.clone() }, blob: [] })
+    .Some((owner.page, events))
+}

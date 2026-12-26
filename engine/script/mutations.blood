@@ -33,6 +33,8 @@ priv struct Observer {
     records: Vec<u32>
     /// Observers are called in the order of their creation, and ids are used again.
     serial: u64
+    /// What stands in for it in other pages, see [[OBSERVE_AFAR]].
+    others: Option<Value>
 }
 
 priv struct Record {
@@ -74,6 +76,10 @@ pub fn Observers.new() -> Observers {
     Observers { rows: [], free: [], watched: Map.new(), transients: [], records: [], free_records: [], serial: 0, scheduled: false, sweep_at: 64 }
 }
 
+priv fn others_of(o: Observers, at: u64) -> Option<Value> { o.rows[at].others }
+priv fn set_others(mut o: Observers, at: u64, v: Value) { o.rows[at].others = .Some(v) }
+priv fn callback_of(o: Observers, at: u64) -> Value { o.rows[at].callback }
+
 /// Records that some script or queue still holds.
 pub fn Observers.live_records(o: Observers) -> u64 { o.records.len() - o.free_records.len() }
 
@@ -88,6 +94,8 @@ priv struct Group {
     next: nt.base.NodeId
     /// See [[nt.page.Mutation]]. Then `next` was right at that time too.
     prev: Option<nt.base.NodeId>
+    /// What followed the added nodes, if known.
+    after: Option<nt.base.NodeId>
 }
 
 /// Every node from `n` up to `end` arrived in this batch.
@@ -120,6 +128,8 @@ priv fn is_in_space(p: nt.page.Page, target: nt.base.NodeId, name: nt.base.Atom)
 /// Who wants a change at `target`, and whether with the old value.
 priv fn interested(p: nt.page.Page, o: Observers, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom) -> Vec<(u32, bool)> {
     let out: Vec<(u32, bool)> = []
+    // Where each observer is in `out`, once there are many.
+    let rows: std.SecureMap<u32, u64> = std.SecureMap.with_key(p.names.key())
     // A filter means names in no namespace.
     let is_spaced = kind == .Attributes && is_in_space(p, target, name)
     let at = target
@@ -134,7 +144,12 @@ priv fn interested(p: nt.page.Page, o: Observers, target: nt.base.NodeId, kind: 
                 }
                 if !wants { continue }
                 let old = (kind == .Attributes && x.old_attribute) || (kind == .CharacterData && x.old_text)
-                match out.find_index({ y => y.0 == x.observer }) {
+                let known = if out.len() < 16 { out.find_index({ y => y.0 == x.observer }) } else {
+                    // Thousands of observers can watch one node, and each of its changes asks.
+                    for i in rows.len()..out.len() { rows.insert(out[i].0, i) }
+                    (try rows.get(x.observer)).ok()
+                }
+                match known {
                     .Some(i) => { if old { out[i].1 = true } }
                     .None => out.push((x.observer, old))
                 }
@@ -169,7 +184,7 @@ priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, tar
         if g is .Some(x) {
             r.added = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.added] })
             r.removed = objects.add(.Static { nodes: [p.doc.handle(n) for n in x.removed] })
-            let next = if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
+            let next = if x.after is .Some(known) { known } else if x.added.is_empty() { x.next } else { p.doc.node(x.added[x.added.len() - 1]).next }
             if !next.is_none() && x.prev.is_none() && p.doc.node(next).parent != x.parent { next = nt.base.NodeId.none() }
             let prev = if x.prev is .Some(known) { known } else if x.added.len() > 0 { p.doc.node(x.added[0]).prev } else if next.is_none() { p.doc.node(x.parent).last } else { p.doc.node(next).prev }
             if !prev.is_none() {
@@ -224,7 +239,7 @@ priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open:
 /// Writes the record of one group, which goes on empty.
 priv fn flush_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut g: Group) {
     let parent = g.parent
-    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None })
+    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None, after: .None })
     add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move full))
 }
 
@@ -269,6 +284,10 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 let i = open_group(p.doc, mut open, parent)
                 if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) { flush_one(p, mut o, mut objects, mut open[i]) }
                 open[i].added.push(node)
+                if m.prev.is_some() {
+                    open[i].prev = m.prev
+                    open[i].after = m.next
+                }
             }
             .Removed { parent, node, next } => {
                 let i = open_group(p.doc, mut open, parent)
@@ -280,7 +299,7 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
             }
             // From [[nt.page.Page.end_records]].
             .HandlerSet { .. } => flush(p, mut o, mut objects, mut open)
-            .Renamed { .. } | .StateSet { .. } => {}
+            .Renamed { .. } | .Reslotted { .. } | .StateSet { .. } | .Shown { .. } => {}
         }
     }
     flush(p, mut o, mut objects, mut open)
@@ -292,29 +311,36 @@ priv fn is_fresh(g: Group) -> bool { g.added.is_empty() && g.removed.is_empty() 
 priv fn open_group(d: nt.dom.Doc, mut open: Vec<Group>, parent: nt.base.NodeId) -> u64 {
     if open.find_index({ g => g.parent == parent }) is .Some(i) { return i }
     let _ = d
-    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None })
+    open.push(Group { parent, added: [], removed: [], next: nt.base.NodeId.none(), prev: .None, after: .None })
     open.len() - 1
 }
 
 /// Turns what the page collected into records, and asks for a microtask that delivers them.
 pub fn queue_mutations(h: Host) needs { Js } {
-    let due = h.page.with() { mut p =>
-        if p.mutations.is_empty() { return Option.None }
+    let changed = h.page.with() { mut p =>
+        if p.mutations.is_empty() { return false }
         let batch = std.mem.take(mut p.mutations)
-        let made = h.realm() { mut r =>
-            let _ = with_objects(h.objects) { mut objects => record_changes(p, mut r.observers, mut objects, batch) }
-            if r.observers.scheduled { return Option.None }
-            // Following a removed subtree ends then too, even if nobody wants a record.
-            let follows = !r.observers.transients.is_empty()
-            for row in r.observers.rows {
-                if row.records.len() > 0 || follows && row.held.len() > 0 {
-                    r.observers.scheduled = true
-                    return Option.Some(row.world)
-                }
+        let _ = h.realm({ mut r => with_objects(h.objects, { mut objects => record_changes(p, mut r.observers, mut objects, batch) }) })
+        true
+    }
+    if changed == .Some(true) { schedule_records(h, false) }
+}
+
+/// Asks for a microtask that delivers the records, if there are any. `anew` is for when an earlier one may
+/// be lost. Two do no harm, since the second finds nothing.
+fn schedule_records(h: Host, anew: bool) needs { Js } {
+    let due = h.realm() { mut r =>
+        if anew { r.observers.scheduled = false }
+        if r.observers.scheduled { return Option.None }
+        // Following a removed subtree ends then too, even if nobody wants a record.
+        let follows = !r.observers.transients.is_empty()
+        for row in r.observers.rows {
+            if row.records.len() > 0 || follows && row.held.len() > 0 {
+                r.observers.scheduled = true
+                return Option.Some(row.world)
             }
-            Option.None
         }
-        made ?? Option.None
+        Option.None
     }
     let .Some(.Some(world)) = due else { return }
     let deliver = Js.host_function(world, DELIVER_MUTATIONS, 0.0)
@@ -362,9 +388,11 @@ priv fn deliver(h: Host) needs { Js } {
         let list = Js.array(world, records)
         for v in records { Js.drop_value(v) }
         let this = Js.object(world, ObjectRef { interface: MUTATION_OBSERVER, id })
-        drop_some(invoke(h, world, callback, this, [list, this]))
+        if !is_silent(h, world) { drop_some(invoke(h, world, callback, this, [list, this])) }
         Js.drop_value(this)
         Js.drop_value(list)
+        // The other observers keep their records until [[mend]] asks for them again.
+        if h.realm({ mut r => r.is_unwinding }) == .Some(true) { return }
     }
 }
 
@@ -415,6 +443,7 @@ pub fn free_mutation_object(mut o: Observers, mut objects: Objects, dead: Object
     if dead.id.to_u64() >= o.rows.len() || !o.rows[dead.id.to_u64()].live { return }
     let _ = unwatch(mut o, mut objects, dead.id)
     o.rows[dead.id.to_u64()].live = false
+    o.rows[dead.id.to_u64()].others = .None
     o.free.push(dead.id)
 }
 
@@ -469,7 +498,7 @@ pub fn record_members() -> Vec<Member> {
     ]
 }
 
-pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
+pub fn mutation_call(c: Call, args: [Arg]) needs { Js, std.sys.Clock, nt.text.Shaper } {
     let h = c.host
     let id = c.this.at
     match c.op {
@@ -478,7 +507,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
                 r.observers.serial += 1
                 let row = Observer {
                     live: true, callback: Value { raw: 0 }, world: c.world, held: [], nodes: [], records: []
-                    serial: r.observers.serial
+                    serial: r.observers.serial, others: .None
                 }
                 if (try r.observers.free.pop()).ok() is .Some(again) {
                     r.observers.rows[again.to_u64()] = move row
@@ -496,6 +525,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
         }
         OBSERVE => observe(c, args)
         DISCONNECT => {
+            drop_some(observe_afar(c, 1.0, []))
             let held = h.realm({ mut r => with_objects(h.objects, { mut objects => unwatch(mut r.observers, mut objects, id) }) })
             if held is .Some(.Some(all)) { for x in all { Js.drop_value(x.1) } }
             let idle = h.realm({ mut r => r.observers.watched.is_empty() })
@@ -506,7 +536,19 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
             let records = take_records(h, c.world, id)
             let list = Js.array(c.world, records)
             for v in records { Js.drop_value(v) }
+            if observe_afar(c, 2.0, [list]) is .Some(more) {
+                Js.drop_value(list)
+                list = more
+            }
             ret_owned(list)
+        }
+        TAKE_DATA_IMAGES => {
+            take_data_images(h)
+            Js.ret_undefined()
+        }
+        FILL_MIRRORS => {
+            fill_due_mirrors(h)
+            Js.ret_undefined()
         }
         DELIVER_MUTATIONS => {
             deliver(h)

@@ -5,6 +5,11 @@ priv fn drain(h: Host) needs { Js, std.sys.Fs, std.sys.Clock, nt.text.Shaper, nt
     for _ in 0..50 { if turn(h) != .Ran { return } }
 }
 
+/// The same, with the time that a few frames take.
+priv fn run_frames(h: Host) needs { Js, std.sys.Fs, std.sys.Clock, nt.text.Shaper, nt.net.Fetcher } {
+    let _ = run_until(h, 100_000_000, { _h => false })
+}
+
 /// The value of `x` with `|` at both ends of the selection, `<` or `>` for a selection's loose end.
 priv fn field_state(h: Host) -> str {
     h.page.with() { mut p =>
@@ -182,7 +187,8 @@ test "Enter in an input fires change once, and Tab selects the text of the next"
 
 test "typing into an editable region changes its text" {
     provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
-        let h = open_recorded("$BOXED<div id=x contenteditable>ed</div></body>")?
+        let web = WebState.open(WebState.new(std.crypto.SipKey.from_bytes([5; 16])))
+        let h = Host { web, ..open_recorded("$BOXED<div id=x contenteditable>ed</div></body>")? }
         click_at(h, 60.0, 10.0)
         type_text(h, "x")
         assert region_text(h) == "edx"
@@ -193,7 +199,7 @@ test "typing into an editable region changes its text" {
         assert press_keys(h, "Meta+a")
         insert_text(h, "new")
         assert region_text(h) == "new" && brief().contains("beforeinput:x input:x")
-        close_page(h)
+        close_web_page(h)
     }
 }
 
@@ -358,7 +364,8 @@ test "a script that moves the selection hears of it later" {
         host_call(c, [a_number(1.0), a_number(3.0)], "")
         host_call(c, [a_number(0.0), a_number(2.0)], "")
         assert FakeControl.take_log().is_empty()
-        drain(h)
+        // `select` comes with the next frame.
+        run_frames(h)
         let told = FakeControl.take_log().map({ x => x.split(" | ")[0].clone() })
         assert std.text.join(told, " ") == "selectionchange select select"
         host_call(c, [a_number(0.0), a_number(2.0)], "")
@@ -385,6 +392,36 @@ test "page keys move the caret of a text area by what it shows" {
             assert "${s.0} ${got.from} ${got.to}" == "${s.0} ${s.1} ${s.2}"
         }
         close_page(h)
+    }
+}
+
+test "arrows, Home and End go by the rows that a text area shows" {
+    // Recorded in Chromium: where the caret starts, the keys, and the selection after each.
+    let text = "hello brave new world and more\nshort\n\nanother longer line to wrap"
+    let cases = [
+        (0u32, "ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown", "6 16 26 31 37"), (4, "ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown", "10 20 30 35 37 42")
+        (65, "ArrowUp ArrowUp ArrowUp ArrowUp", "57 50 42 37"), (8, "Home End Home", "6 16 6"), (2, "End ArrowDown ArrowDown ArrowUp ArrowUp End ArrowDown End", "6 12 22 12 6 6 12 16")
+        (2, "End ArrowRight ArrowLeft ArrowLeft", "6 7 6 5"), (8, "Shift+ArrowDown Shift+ArrowDown Shift+ArrowUp Shift+ArrowUp Shift+ArrowUp Shift+Home Shift+End", "8-18 8-28 8-18 8 2-8 0-8 6-8")
+        (14, "Shift+Home Delete ArrowDown ArrowUp", "6-14 6 14 6"), (14, "Meta+Backspace Meta+Delete", "6 6")
+    ]
+    for c in cases {
+        provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
+            let h = open_recorded("<!DOCTYPE html><style>body{margin:0}textarea{font:10px/20px monospace;padding:0;border:0;width:104px;height:300px;resize:none;overflow:hidden}</style><textarea id=t></textarea>")?
+            let _ = h.page.with() { mut p =>
+                let n = p.by_id("t")
+                p.set_value(n, text)
+                p.select(n, nt.dom.Selection.at(c.0))
+            }
+            focus_from_script(h, by_id(h, "t"))
+            let out: Vec<str> = []
+            for k in c.1.split(" ") {
+                assert press_keys(h, k)
+                let s = h.page.with({ mut p => p.selection_of(p.by_id("t")) }) ?? nt.dom.Selection.at(99)
+                out.push(if s.from == s.to { "${s.from}" } else { "${s.from}-${s.to}" })
+            }
+            assert "${c.0} ${c.1}: ${std.text.join(out, " ")}" == "${c.0} ${c.1}: ${c.2}"
+            close_page(h)
+        }
     }
 }
 
@@ -485,4 +522,61 @@ test "a number field takes only what can be part of a number" {
             close_page(h)
         }
     }
+}
+
+/// What `x` matches: + for `:user-valid`, - for `:user-invalid`.
+priv fn user_validity(h: Host) -> str needs { nt.text.Shaper } {
+    let width = h.page.with({ mut p => { p.settle(); p.update(); p.border_box(p.by_id("x")) } }) ?? .None
+    match width { .Some(b) => if b.w == 11.0 { "+" } else if b.w == 22.0 { "-" } else { "" }, .None => "gone" }
+}
+
+test "a field shows its mistakes once the user has left it or tried to submit" {
+    let style = "<!DOCTYPE html><style>input{box-sizing:border-box;padding:0;border:0;width:50px}:user-valid{width:11px}:user-invalid{width:22px}</style>"
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
+        let h = open_recorded("$style<body><form id=f><input id=x type=email required><button id=b></button></form></body>")?
+        assert user_validity(h) == ""
+        focus_from_script(h, by_id(h, "x"))
+        type_text(h, "a")
+        assert user_validity(h) == ""
+        focus_from_script(h, by_id(h, "b"))
+        assert user_validity(h) == "-"
+        focus_from_script(h, by_id(h, "x"))
+        type_text(h, "@b")
+        assert user_validity(h) == "+"
+        // A reset forgets it, and a try to submit is enough without any typing.
+        let _ = h.page.with({ mut p => p.reset_form(p.by_id("f")) })
+        assert user_validity(h) == ""
+        click_from_script(h, by_id(h, "b"))
+        assert user_validity(h) == "-"
+        close_page(h)
+    }
+}
+
+test "leaving a field that the user did not change says nothing" {
+    let style = "<!DOCTYPE html><style>input{box-sizing:border-box;padding:0;border:0;width:50px}:user-invalid{width:22px}</style>"
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
+        let h = open_recorded("$style<body><input id=x required><button id=b></button></body>")?
+        focus_from_script(h, by_id(h, "x"))
+        focus_from_script(h, by_id(h, "b"))
+        assert user_validity(h) == ""
+        close_page(h)
+    }
+}
+
+/// What a double click at byte `at` selects.
+priv fn word_at(text: view str, at: u64) -> str {
+    let (a, b) = word_around(text, at)
+    text[a..b].clone()
+}
+
+test "a double click selects numbers with their signs, but not lists" {
+    assert word_at("up 1,799.50 now", 4) == "1,799.50" && word_at("up 1,799 now", 7) == "1,799"
+    assert word_at("a,b", 0) == "a" && word_at("a.b", 0) == "a" && word_at("a.5", 0) == "a" && word_at("12:30", 0) == "12"
+    assert word_at("don't", 1) == "don't" && word_at("end.", 0) == "end" && word_at("1, 2", 0) == "1"
+}
+
+test "a step by words takes signs in a row at once" {
+    let b = "https://a.com x"
+    assert step_from(b, 5, .On, .Word) == 8 && step_from(b, 8, .Back, .Word) == 5 && step_from(b, 10, .On, .Word) == 13
+    assert step_from(b, 9, .On, .Word) == 10 && step_from(b, 14, .Back, .Word) == 10
 }

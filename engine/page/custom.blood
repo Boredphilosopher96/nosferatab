@@ -8,14 +8,66 @@ pub struct CustomName {
     /// Whether the class has these callbacks.
     pub connected: bool
     pub disconnected: bool
+    pub adopted: bool
 }
 
+/// A definition of another page, which its elements brought along. `group` is that page, and `index` the
+/// place there. Nothing here is upgraded to it.
+pub struct ForeignName { pub group: u32, pub index: u32, pub def: CustomName }
+
+/// Numbers of definitions from here on mean `Page.brought`.
+pub const BROUGHT: u32 = 0x8000_0000
+
 @derive(Copy, Eq, Show)
-pub enum Reaction { Upgrade, Connected, Disconnected, Attribute { name: nt.base.Atom } }
+pub enum Reaction {
+    Upgrade, Connected, Disconnected, Attribute { name: nt.base.Atom }
+    /// It went from one document to another. `group` is the page of the old one, if that is another.
+    Adopted { group: Option<u32>, old: nt.base.NodeRef, new: nt.base.NodeRef }
+}
 
 /// The place of a name in `Page.custom`.
 pub fn Page.custom_named(p: Page, name: nt.base.Atom) -> Option<u32> {
     match try p.custom_at.get(name.raw) { .Ok(i) => .Some(i), .Err(_) => .None }
+}
+
+/// The definition that made `n` custom, or that would.
+pub fn Page.custom_of(p: Page, n: nt.base.NodeId) -> Option<u32> {
+    if p.brought_at.len() > 0 {
+        if (try p.brought_at.get(n.raw)).ok() is .Some((generation, i)) && generation == p.doc.handle(n).generation { return .Some(i) }
+    }
+    p.custom_named(p.doc.node(n).name)
+}
+pub fn Page.custom_def(p: Page, i: u32) -> view CustomName {
+    if i >= BROUGHT { p.brought[(i - BROUGHT).to_u64()].def } else { p.custom[i.to_u64()] }
+}
+pub fn Page.has_custom(p: Page) -> bool { !p.custom.is_empty() || !p.brought.is_empty() }
+
+/// Keeps the definition of an element that came from another page.
+pub fn Page.bring_custom(mut p: Page, n: nt.base.NodeId, move from: ForeignName) {
+    let at = p.brought.find_index({ x => x.group == from.group && x.index == from.index }) ?? p.brought.len()
+    if at == p.brought.len() { p.brought.push(from) }
+    p.brought_at.insert(n.raw, (p.doc.handle(n).generation, BROUGHT + at.to_u32()))
+}
+
+/// The custom elements at and below `top` belong to another document from now on.
+pub fn Page.tell_adopted(mut p: Page, top: nt.base.NodeId, group: Option<u32>, old: nt.base.NodeRef, new: nt.base.NodeRef) {
+    let at = top
+    while !at.is_none() {
+        if p.doc.node(at).flags & nt.dom.CUSTOM != 0 && p.custom_of(at) is .Some(i) && p.custom_def(i).adopted { react(mut p, at, .Adopted { group, old, new }) }
+        at = p.doc.next_linked(at, top, false)
+    }
+}
+
+/// `n` is about to be put below `parent`, perhaps in another document of this page.
+pub fn Page.will_adopt(mut p: Page, n: nt.base.NodeId, parent: nt.base.NodeId) {
+    if !p.doc.has_documents() || !p.has_custom() { return }
+    let (old, new) = (p.doc.owner(n), p.doc.owner(parent))
+    if old == new { return }
+    let first = if p.doc.kind(n) == .Fragment { p.doc.node(n).first } else { n }
+    while !first.is_none() {
+        p.adopting.push((first, p.doc.handle(old), p.doc.handle(new)))
+        first = if p.doc.kind(n) == .Fragment { p.doc.node(first).next } else { nt.base.NodeId.none() }
+    }
 }
 
 pub fn Page.define_custom(mut p: Page, move c: CustomName) {
@@ -44,20 +96,26 @@ priv fn react_to(mut p: Page, c: nt.dom.Change, deep: bool) {
         .Inserted { node } | .Removed { node, .. } => {
             let is_in = c is .Inserted { .. }
             let place = match c { .Removed { parent, .. } => parent, _ => node }
-            if p.doc.node(place).flags & nt.dom.CONNECTED == 0 { return }
+            if is_in && p.adopting.find_index({ x => x.0 == node }) is .Some(i) {
+                let (_, old, new) = p.adopting[i]
+                p.tell_adopted(node, .None, old, new)
+            }
+            // In a document that nothing shows, elements hear of it, but none is upgraded.
+            let is_shown = p.doc.node(place).flags & nt.dom.CONNECTED != 0
+            if !is_shown && !(p.doc.has_documents() && p.doc.kind(p.doc.group_root(place)) == .Document) { return }
             let at = node
             while !at.is_none() {
                 let n = p.doc.node(at)
                 if n.kind == .Element && n.ns == .Html {
-                    if p.custom_named(n.name) is .Some(i) {
-                        let d = p.custom[i.to_u64()]
+                    if p.custom_of(at) is .Some(i) {
+                        let (connected, disconnected) = (p.custom_def(i).connected, p.custom_def(i).disconnected)
                         if n.flags & nt.dom.CUSTOM != 0 {
-                            if is_in && d.connected { react(mut p, at, .Connected) }
-                            if !is_in && d.disconnected { react(mut p, at, .Disconnected) }
-                        } else if is_in && n.flags & nt.dom.FAILED == 0 { react(mut p, at, .Upgrade) }
+                            if is_in && connected { react(mut p, at, .Connected) }
+                            if !is_in && disconnected { react(mut p, at, .Disconnected) }
+                        } else if is_shown && is_in && i < BROUGHT && n.flags & nt.dom.FAILED == 0 { react(mut p, at, .Upgrade) }
                     }
                 }
-                if !deep { return }
+                if !deep && is_in { return }
                 at = p.doc.next_linked(at, node, false)
             }
         }
@@ -66,7 +124,7 @@ priv fn react_to(mut p: Page, c: nt.dom.Change, deep: bool) {
             if n.flags & nt.dom.CUSTOM == 0 { return }
             // The class names what it observes without prefix and namespace.
             let local = if p.doc.has_spaced() { p.names.intern(nt.dom.attr_name(n.ns, p.names.text(name)).local) } else { name }
-            if p.custom_named(n.name) is .Some(i) { if p.custom[i.to_u64()].observed.contains(local) { react(mut p, node, .Attribute { name }) } }
+            if p.custom_of(node) is .Some(i) { if p.custom_def(i).observed.contains(local) { react(mut p, node, .Attribute { name }) } }
         }
         _ => {}
     }

@@ -21,7 +21,8 @@ pub struct World { pub raw: u32 }
 pub enum MemberKind {
     Method, Getter, Setter, StaticMethod, Constant, Constructor
     // The rest map to V8's property handlers on the interface's instances. Their names are empty.
-    /// `list[0]`. The argument is the index.
+    /// `list[0]`. The argument is the index. A `constant` of 1 adds `forEach`, `keys`, `values` and
+    /// `entries`, which are those of arrays.
     Index
     /// `dataset.foo`, `style.color`. The argument is the name. The interface's own members come first,
     /// unless the row is called `override`: then names hide them, and nobody can set or define them.
@@ -33,6 +34,11 @@ pub enum MemberKind {
     NamedKeys
     /// `list[0] = x`. The arguments are the index and the converted value.
     IndexSet
+    /// A member that a script of the engine makes, once a script of the page touches it or another one of its
+    /// group. `constant` is the group, below 64, and `op` is called with it to run that script. An
+    /// `e` in `args` says that it is enumerable. With an `f`, the group's `op` returns a function that makes
+    /// each member from its name; otherwise the script defines them all. Nothing of it exists in a new world, so it costs nothing there.
+    Late
 }
 
 /// Numbered from 0 in this order, here and in the C++ shim.
@@ -45,7 +51,8 @@ pub enum ArgKind { Undefined, Null, Bool, Number, Text, Node, Object, Function }
 /// given to [[Js.object]] in `at` and its interface index plus 1 in `len`; both are 0 for an object
 /// that JavaScript made. The global object is an `Object` of interface `Window`, with the world as
 /// its id. `Node`, `Object` and `Function` also hold a [[Value]] in `handle` that lives until the
-/// outermost host call returns, unless `Js.keep` or `Js.keep_on` extends it.
+/// outermost host call returns, unless `Js.keep` or `Js.keep_on` extends it. `pad` is 1 for an
+/// `Object` that is a node of another document, and 2 where the member wants a node.
 @derive(Copy, Eq, Show)
 @repr(C)
 pub struct Arg { pub kind: u32, pub at: u32, pub len: u32, pub pad: u32, pub number: f64, pub handle: u64 }
@@ -54,6 +61,7 @@ pub struct Arg { pub kind: u32, pub at: u32, pub len: u32, pub pad: u32, pub num
 /// run JavaScript and must happen while the page is free. One letter per argument:
 ///
 /// - `S` text, `s` text or null, `E` text where null means empty
+/// - `m` and `M` the same as `S` and `E`, but `handle` also has the value if it was an object
 /// - `N` node, `n` node or null, `f` function, `g` function or null
 /// - `d` double, `r` double that the host refuses when it is negative, `l` 32-bit integer, `b` boolean, `o` any value, not converted
 /// - `t` `new.target`, for a constructor that takes nothing else
@@ -72,6 +80,12 @@ pub struct Arg { pub kind: u32, pub at: u32, pub len: u32, pub pad: u32, pub num
 /// - `T` type, `C` connected, `D` document, `P` parent, `E` parent element
 /// - `F` first child, `L` last child, `B` node before, `A` node after, and `f l b a` for elements only
 ///
+/// - `N` local name, `G` tag name, `M` node name, `R` the text of the attribute in the operation's id
+/// - `Q` for the length of a list of nodes
+///
+/// Such a method has its letter before those of its arguments: `@` for `getAttribute`, `?` for
+/// `hasAttribute`, `#` for `item` of a list. An `Index` member needs none.
+///
 /// Or `O`, for one getter of an interface of nodes: it answers with the same object for as long as the
 /// node's wrapper lives, so the shim keeps the object there and asks once.
 ///
@@ -88,6 +102,8 @@ pub struct Interface {
     /// the interface as its argument, when a script first meets the interface or an object of it. An
     /// object that it returns takes the place of the interface. It must not call into Blood.
     pub setup: str = ""
+    /// Pages don't have its name. A worker gets those that it needs from [[Js.expose]].
+    pub is_worker: bool = false
 }
 
 /// A Blood-owned object that is not a node, such as an `Event`, a `NodeList` or a `DOMRect`. `id` is
@@ -144,11 +160,34 @@ pub struct Import { pub world: World, pub wanted: ModuleRequest, pub referrer: s
 @derive(Copy, Eq, Show)
 pub struct Packet { pub raw: u64 }
 
+/// The page that an object of ours belongs to. `what` describes it as an argument of a call there.
+@derive(Copy)
+pub struct Home { pub host: Host, pub world: World, pub what: Arg }
+
 pub service Js {
     fn install(table: [Interface])
     /// The worlds of one page are a group, whose number `host` names. The first is the page's own.
     /// Each call from their scripts brings `host` along, so finding the page takes no lookup. Ids of nodes and objects count within a group, so pages can share a runtime.
     fn open_world(host: Host, name: view str) -> World
+    /// The same for a page that takes the place of another. The window of `heir`, which scripts may hold,
+    /// becomes that of the new world.
+    fn open_next_world(host: Host, name: view str, heir: World) -> World
+    /// Lets scripts of both worlds reach each other's objects, as pages of one origin may. A member then
+    /// always works on the page of its `this`, whichever page it comes from.
+    fn share(from: World, to: World)
+    /// The same for all worlds with the same `token`, and for no others from now on.
+    fn set_token(world: World, token: view str)
+    /// The page of the script that made the current call, when that can be another page's.
+    fn incumbent() -> Option<Host>
+    /// Whose object a value is, and what it is there. Nothing for a value that is no object of ours, and
+    /// while no pages share their objects.
+    fn home(value: Value) -> Option<Home>
+    /// Shows an interface of workers in this world.
+    fn expose(world: World, interface: u32)
+    /// `setTimeout`, `clearTimeout` or the `error` of `console`, as it was before a script could replace it.
+    fn original(world: World, name: view str) -> Value
+    /// Adds the handlers of touch events, such as `ontouchstart`, which the table has but a world doesn't.
+    fn show_touch(world: World)
     /// Also drops the objects of this world that are still held.
     fn close_world(world: World)
 
@@ -171,8 +210,9 @@ pub service Js {
     /// asked for. True if there was something, or if threads of its own still work for a page.
     fn pump() -> bool
     fn enqueue(world: World, function: Value)
-    /// Appends what went wrong since the last call. Drain it after every checkpoint.
-    fn take_uncaught(group: u32, mut out: Vec<Uncaught>)
+    /// Appends what went wrong since the last call. Drain it after every checkpoint. Answers how many scripts
+    /// were stopped so far, in all pages of this V8, because each time V8 can have dropped the microtasks of all.
+    fn take_uncaught(group: u32, mut out: Vec<Uncaught>) -> u32
     /// A function that calls `host_call(op)` with `data` as the first argument, as a `Number`,
     /// followed by the arguments it was called with, not converted.
     fn host_function(world: World, op: u32, data: f64) -> Value
@@ -211,22 +251,36 @@ pub service Js {
     /// The second half. `wrappers` stand for the wrappers in `transfer`, in the same order.
     fn unpack(world: World, packet: Packet, wrappers: [Value]) -> Value fails { Exception }
     fn drop_packet(packet: Packet)
+    /// An array of the prototypes of objects that the engine wrote in JavaScript and that have clones. The
+    /// member `clone` of their group, see [[MemberKind]], makes these: `clone(object)` describes one in an
+    /// array, or gives nothing when it can't be cloned, and `clone(undefined, description)` makes the copy.
+    fn mark_hosted(world: World, prototypes: Value)
     /// The `ImageBitmap`s in it that were not in `transfer`. `wrappers` holds one for a copy of each after
     /// those for what moved.
     fn copied_bitmaps(packet: Packet) -> Vec<u32>
     /// Adds the bytes of a packet to `out`. `false` for one with something that bytes can't hold.
     fn packet_bytes(packet: Packet, mut out: Vec<u8>) -> bool
+    /// Another like it, or nothing if it holds what only one can have, such as moved buffers.
+    fn copy_packet(packet: Packet) -> Option<Packet>
     /// A packet from such bytes, also from an older V8.
     fn packet_of(bytes: [u8]) -> Packet
+    /// A function of JavaScript, `(name, C, save, make)`, that lets structured clones keep objects of the
+    /// class `C`: `save(object)` answers with what to clone in its place, and `make` turns that back.
+    fn clone_maker(world: World) -> Value
     /// Appends the bytes of an `ArrayBuffer`, `SharedArrayBuffer`, typed array or `DataView`. False
     /// for anything else.
     fn read_bytes(value: Value, mut out: Vec<u8>) -> bool
+    /// What kind of view a value is, such as `Int8`, `Float32` or `DataView`. `Shared` for any view of
+    /// memory that threads share, and nothing for what is no view.
+    fn view_name(value: Value) -> Option<str>
     /// Copies into such a buffer from its start. False when it is no buffer or is too small.
     fn write_bytes(value: Value, bytes: [u8]) -> bool
     /// A new `Uint8Array`.
     fn bytes(world: World, bytes: [u8]) -> Value
 
     fn text(value: view str) -> Value
+    /// An object without properties for which `eval` runs `text`, as it does for a `TrustedScript`.
+    fn code(world: World, text: view str) -> Value
     fn number(value: f64) -> Value
     fn boolean(value: bool) -> Value
     fn undefined() -> Value
@@ -234,6 +288,8 @@ pub service Js {
     fn array(world: World, items: [Value]) -> Value
     /// Whether two handles name the same value, as `Object.is` tells.
     fn same(a: Value, b: Value) -> bool
+    /// A number that an object or a function keeps for life, and that few others share. 0 says nothing.
+    fn hash(value: Value) -> u32
     /// The wrapper of a node in this world, made on first use. `root` is the top of its tree, whose
     /// wrappers live and die together. It gets a wrapper too if it has none.
     fn node(world: World, node: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32) -> Value
@@ -246,12 +302,17 @@ pub service Js {
     /// Runs one task that the engine queued for this thread, such as finishing a garbage collection or
     /// compiled WebAssembly. Can run JavaScript. Answers whether there was one, and unlike [[Js.pump]] never waits.
     fn run_engine_task() -> bool
-    /// The whole tree that had `top` as its root is now part of another one, that of `root`. Only inside
-    /// a host call of the page that has the nodes.
-    fn tree_joined(top: nt.base.NodeRef, root: nt.base.NodeRef, root_interface: u32)
+    /// The whole tree that had `top` as its root is now part of another one, that of `root`. No
+    /// `group` means that of the current host call.
+    fn tree_joined(group: Option<u32>, top: nt.base.NodeRef, root: nt.base.NodeRef, root_interface: u32)
     /// `nodes`, all with wrappers, are now a tree of their own with `top` as its root. No `group`
     /// means that of the current host call.
     fn tree_left(group: Option<u32>, nodes: [nt.base.NodeRef], top: nt.base.NodeRef, top_interface: u32)
+    /// A whole tree went from the page `group` to that of `world`, where each first node is the second one.
+    /// Its wrappers stay as they are. Those of a driver's worlds end.
+    fn tree_moved(group: u32, world: World, nodes: [(nt.base.NodeRef, nt.base.NodeRef)])
+    /// The same for an object, which keeps its interface.
+    fn object_moved(value: Value, world: World, to: ObjectRef)
     /// Appends nodes that have no wrapper any more. Those of one tree come together.
     fn take_dead(group: u32, mut out: Vec<nt.base.NodeRef>)
     /// Holds a value until `drop_value`. It is a root, so never use it for something that can refer
@@ -281,6 +342,20 @@ pub service Js {
     /// Lends the nodes of the call's page with the answer, for the getters that [[Member]] describes as
     /// answers about the tree. Nothing may change the document between this and the end of the host call.
     fn lend_tree(doc: nt.dom.Doc)
+    /// Answers a call that was marked [[QUICK]], with nothing for [[CHANGED]], with the first argument for
+    /// [[CHANGED_FIRST]], or with the wrapper of `node` for [[MADE]]: a new node, alone in its tree. With
+    /// [[MORE]] the shim calls [[QUICK_REST]] next. Lends the tree too.
+    fn ret_changed(answer: u32, node: nt.base.NodeRef, interface: u32, doc: nt.dom.Doc)
+    /// The same for the nodes of the list that the call was made on, for its length and its items.
+    fn lend_list(nodes: [nt.base.NodeId])
+    fn lend_refs(nodes: [nt.base.NodeRef])
+    /// Answers with the text of an atom, in capitals if `upper`. The shim keeps the string for the page.
+    fn ret_name(name: nt.base.Atom, upper: bool, text: view str)
+    /// In a call that asks for an attribute: whether an atom of the name is worth having, though no
+    /// element uses it. Then the shim can say the next time that an element has no such attribute.
+    fn wants_name() -> bool
+    /// Which attribute the name in such a call means, on an HTML element or on others.
+    fn learn_name(name: nt.base.Atom, html: bool)
     /// From `Index`, `Named` and `NamedDelete`: there is no such property here, so look further.
     fn ret_missing()
     /// `name` is a DOMException name, such as `NotFoundError`.

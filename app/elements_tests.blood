@@ -1,0 +1,134 @@
+/// The Elements panel's questions, from the protocol to a real page and back.
+namespace nosferatab
+
+/// Sends one command and gives back all messages until nothing is left to do.
+priv fn ask_tab(mut s: nt.cdp.Server, mut b: nt.driver.Browser, link: u32, method: view str, params: view str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    s.receive(link, std.bytes.of_str("{\"id\":7,\"method\":\"$method\",\"params\":{$params}}"))
+    let out = ""
+    for c in move s.take_commands() { b.submit(c) }
+    let busy = true
+    while busy {
+        busy = b.turn() == .Ran
+        for r in move b.take_replies() { s.reply(r) }
+        for e in move b.take_events() { s.event(e) }
+        for c in move s.take_commands() {
+            b.submit(c)
+            busy = true
+        }
+        for m in s.take_outgoing() { out.push("${std.text.from_utf8_lossy(m.bytes)}\n") }
+    }
+    out
+}
+
+test "an Elements panel sees the tree and where styles come from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: false, events: true })
+            let s = nt.cdp.Server.new(nt.cdp.Info { chromium: "161.0.0.0", v8: "15", id: "0123456789abcdef0123456789abcdef", address: "" })
+            let root = s.connect("/devtools/browser") ?? 0
+            let made = ask_tab(mut s, mut b, root, "Target.createTarget", "\"url\":\"about:blank\"")
+            let from = (made.find("\"targetId\":\"") ?? 0) + 12
+            let link = s.connect("/devtools/page/${made[from..from + 32]}") ?? 0
+            let page = "<!doctype html><style>@media (min-width: 1px) { .a, p { color: red; zoink: 1 } }\\n.a::before { content: 'x' }</style> <p class=a style='margin: 1px'>one<b>two</b>"
+            let _ = ask_tab(mut s, mut b, link, "Page.navigate", "\"url\":\"data:text/html,$page\"")
+
+            let tree = ask_tab(mut s, mut b, link, "DOM.getDocument", "\"depth\":2")
+            assert tree.contains("\"nodeName\":\"HTML\"") && tree.contains("\"nodeName\":\"BODY\"") && !tree.contains("\"nodeName\":\"P\"")
+            let found = ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"document.querySelector('b')\"")
+            let at = (found.find("\"objectId\":\"") ?? 0) + 12
+            let rest = found[at..].clone()
+            let object = rest[0..rest.find("\"") ?? 0].clone()
+            // The nodes on the way come first, each once.
+            let way = ask_tab(mut s, mut b, link, "DOM.requestNode", "\"objectId\":\"$object\"")
+            assert way.contains("DOM.setChildNodes") && way.contains("\"nodeName\":\"B\"") && way.contains("{\"nodeId\":")
+            assert !ask_tab(mut s, mut b, link, "DOM.requestNode", "\"objectId\":\"$object\"").contains("DOM.setChildNodes")
+
+            assert ask_tab(mut s, mut b, link, "CSS.enable", "").contains("\"isInline\":true")
+            let styles = ask_tab(mut s, mut b, link, "CSS.getMatchedStylesForNode", "\"objectId\":\"$object\"")
+            // Of the parent: the attribute, the rule with its condition, and which selectors match.
+            assert styles.contains(",\"cssProperties\":[{\"name\":\"margin\",\"value\":\"1px\"")
+            assert styles.contains("\"media\":[{\"text\":\"(min-width: 1px)\",\"source\":\"mediaRule\"}]") && styles.contains("\"matchingSelectors\":[0,1]")
+            assert styles.contains("\"name\":\"zoink\",\"value\":\"1\",\"implicit\":false,\"text\":\"zoink: 1 \"") && styles.contains("\"parsedOk\":false")
+            assert styles.contains("\"cssText\":\" color: red; zoink: 1 \"")
+            assert ask_tab(mut s, mut b, link, "CSS.getComputedStyleForNode", "\"objectId\":\"$object\"").contains("{\"name\":\"color\",\"value\":\"rgb(255, 0, 0)\"}")
+            assert ask_tab(mut s, mut b, link, "CSS.getStyleSheetText", "\"styleSheetId\":\"0\"").contains("No style sheet")
+
+            // What scripts change in the shown part is reported.
+            let changed = ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"let b = document.querySelector('b'); b.title = 'new'; b.previousSibling.data = 'uno'; b.after(document.createElement('i'))\"")
+            assert changed.contains("DOM.attributeModified") && changed.contains("\"name\":\"title\",\"value\":\"new\"") && changed.contains("\"characterData\":\"uno\"")
+            assert changed.contains("DOM.childNodeInserted") && changed.contains("\"nodeName\":\"I\"") && !changed.contains("DOM.childNodeRemoved")
+            let gone = ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"document.querySelector('p').textContent = ''\"")
+            assert gone.split("DOM.childNodeRemoved").len() == 4
+            let back = ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"document.querySelector('p').append('x'); document.body.removeAttribute('nothing')\"")
+            assert back.contains("DOM.childNodeInserted")
+            assert !ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"1\"").contains("\"method\":\"DOM.")
+
+            // A new document makes the old numbers useless.
+            assert ask_tab(mut s, mut b, link, "Page.navigate", "\"url\":\"data:text/html,x\"").contains("DOM.documentUpdated")
+            assert ask_tab(mut s, mut b, link, "DOM.requestChildNodes", "\"nodeId\":4294967297000").contains("\"error\"")
+            b.close()
+        }
+        scripting.close()
+    }
+}
+
+test "an Elements panel edits styles and nodes, or leaves them alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: false, events: true })
+            let s = nt.cdp.Server.new(nt.cdp.Info { chromium: "161.0.0.0", v8: "15", id: "0123456789abcdef0123456789abcdef", address: "" })
+            let root = s.connect("/devtools/browser") ?? 0
+            let made = ask_tab(mut s, mut b, root, "Target.createTarget", "\"url\":\"about:blank\"")
+            let link = s.connect("/devtools/page/${quoted_after([made.clone()], "\"targetId\":\"")}") ?? 0
+            let page = "<!doctype html><style>p,\\n .a { color: red; /* width: 5px; */ }</style><p style='top: 1px'>one<b>two</b>"
+            let _ = ask_tab(mut s, mut b, link, "Page.navigate", "\"url\":\"data:text/html,$page\"")
+            let found = ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"document.querySelector('p')\"")
+            let p = "\"objectId\":\"${quoted_after([found.clone()], "\"objectId\":\"")}\""
+            let styles = ask_tab(mut s, mut b, link, "CSS.getMatchedStylesForNode", p)
+            assert styles.contains("\"name\":\"width\",\"value\":\"5px\",\"implicit\":false,\"text\":\"/* width: 5px; */\",\"disabled\":true")
+            assert styles.contains("{\"text\":\".a\",\"range\":{\"startLine\":1,\"startColumn\":1,\"endLine\":1,\"endColumn\":3}}")
+            let inline = quoted_after([styles.clone()], "\"inlineStyle\":{\"styleSheetId\":\"")
+            let sheet = quoted_after([styles.clone()], "\"rule\":{\"styleSheetId\":\"")
+            let color = "\"expression\":\"var c = getComputedStyle(document.querySelector('p')); c.color + c.width + c.top + c.fontSize\""
+            let body = "\"range\":{\"startLine\":1,\"startColumn\":5,\"endLine\":1,\"endColumn\":36}"
+
+            let bad = ask_tab(mut s, mut b, link, "CSS.setStyleTexts", "\"edits\":[{\"styleSheetId\":\"$sheet\",$body,\"text\":\"color: red } b {\"}]")
+            assert bad.contains("Failed applying edit #0: SyntaxError Style text is not valid.")
+            // The second edit fails, so the first one goes too.
+            let first = "{\"styleSheetId\":\"$sheet\",$body,\"text\":\"color: lime\"}"
+            let late = ask_tab(mut s, mut b, link, "CSS.setStyleTexts", "\"edits\":[$first,{\"styleSheetId\":\"$sheet\",$body,\"text\":\"color: red\"}]")
+            assert late.contains("Failed applying edit #1: NotFoundError Source range")
+            assert ask_tab(mut s, mut b, link, "CSS.getStyleSheetText", "\"styleSheetId\":\"$sheet\"").contains("{ color: red; /* width: 5px; */ }")
+            let good = ask_tab(mut s, mut b, link, "CSS.setStyleTexts", "\"edits\":[$first]")
+            assert good.contains("\"cssText\":\"color: lime\"") && good.contains("\"styleSheetId\":\"$sheet\"")
+            assert ask_tab(mut s, mut b, link, "Runtime.evaluate", color).contains("rgb(0, 255, 0)")
+
+            // A rule that a script puts in front is in the source from then on, and the script sees the edits.
+            let _ = ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"document.styleSheets[0].insertRule('p { height: 3px }', 0)\"")
+            let with_new = ask_tab(mut s, mut b, link, "CSS.getStyleSheetText", "\"styleSheetId\":\"$sheet\"")
+            assert with_new.contains("p { height: 3px }") && (with_new.find("height") ?? 99) < (with_new.find("color") ?? 0)
+            let _ = ask_tab(mut s, mut b, link, "CSS.setStyleSheetText", "\"styleSheetId\":\"$sheet\",\"text\":\"p { color: lime } b { top: 0px } i { }\"")
+            let rules = "\"expression\":\"var r = document.styleSheets[0].cssRules; r.length + r[1].cssText\""
+            assert ask_tab(mut s, mut b, link, "Runtime.evaluate", rules).contains("3b { top: 0px; }")
+
+            let own = ask_tab(mut s, mut b, link, "CSS.setStyleTexts", "\"edits\":[{\"styleSheetId\":\"$inline\",\"range\":{\"startLine\":0,\"startColumn\":0,\"endLine\":0,\"endColumn\":8},\"text\":\"top: 4px; width: 9px\"}]")
+            assert own.contains("\"styleSheetId\":\"$inline\"") && own.contains("top: 4px; width: 9px")
+            let extra = quoted_after([ask_tab(mut s, mut b, link, "CSS.createStyleSheet", "\"frameId\":\"x\"")], "{\"styleSheetId\":\"")
+            let rule = ask_tab(mut s, mut b, link, "CSS.addRule", "\"styleSheetId\":\"$extra\",\"ruleText\":\"p { font-size: 9px }\",\"location\":{\"startLine\":0,\"startColumn\":0,\"endLine\":0,\"endColumn\":0}")
+            assert rule.contains("\"origin\":\"inspector\"")
+            assert ask_tab(mut s, mut b, link, "Runtime.evaluate", color).contains("rgb(0, 255, 0)9px4px9px")
+
+            let _ = ask_tab(mut s, mut b, link, "DOM.setAttributesAsText", "$p,\"text\":\"title='a' lang=de\",\"name\":\"style\"")
+            assert ask_tab(mut s, mut b, link, "DOM.setAttributeValue", "$p,\"name\":\"a b\",\"value\":\"\"").contains("\"error\"")
+            assert ask_tab(mut s, mut b, link, "DOM.getOuterHTML", p).contains("<p title=\\\"a\\\" lang=\\\"de\\\">one<b>two</b></p>")
+            let _ = ask_tab(mut s, mut b, link, "DOM.removeNode", p)
+            assert ask_tab(mut s, mut b, link, "Runtime.evaluate", "\"expression\":\"document.body.childNodes.length\"").contains("\"value\":0")
+            b.close()
+        }
+        scripting.close()
+    }
+}

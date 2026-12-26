@@ -11,78 +11,191 @@ pub struct Above {
     /// The nearest ancestor with a box is a flex or grid container, whose children become blocks.
     pub blockify: bool
     pub is_root: bool
+    /// The shadow root that the element is under, or none in the document's own tree.
+    pub tree: nt.base.NodeId = nt.base.NodeId { raw: 0 }
     /// It is inside of an outer `svg`, which draws all that is in it by its own zoom.
     pub in_svg: bool = false
+    /// What inherited properties start from when that is not `parent`, for a control inside another one.
+    /// None is `HIDDEN`.
+    pub base: nt.base.StyleId = HIDDEN
 }
 
 /// Whether children become block-level. Those of the old flexbox do not.
 pub fn BoxGroup.holds_items(b: BoxGroup) -> bool { !b.is_webkit_box && b.display is .Flex | .InlineFlex | .Grid | .InlineGrid }
 
-/// The style of `node`. `s.engine.matched` holds the rules of its pseudo-elements after this.
+/// The style of `node`. `s.engine.matched` holds the rules of its pseudo-elements after this, and `s.engine.kind`
+/// its kind, if `around` is that of its parent and not 0: see [[Kinds]].
 pub fn Styles.resolve_element(
     mut s: Styles, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms
-    mut ledger: nt.base.Ledger, node: nt.base.NodeId, above: Above
+    mut ledger: nt.base.Ledger, node: nt.base.NodeId, above: Above, around: u32
 ) -> Resolved needs { nt.text.Shaper } {
-    match_rules(mut s.engine, mut m, ancestors, doc, names, node)
+    match_rules(mut s.engine, mut m, ancestors, doc, names, node, above.tree, around)
     s.drop_unmet(doc, names, node, false)
-    let who = Who { node, tag: place_tag(doc, node), pseudo: .None }
+    let who = who_is(doc, node)
+    s.engine.takes_base = false
     collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
     if !s.tracking.nodes[node.at()].is_whole && s.holds_shape(node) {
         let hints = s.hold_shape(doc, node)
         collect_sources(mut s.engine, .None, hints, s.inline_of(node))
     }
-    let n = doc.node(node)
-    let in_svg = n.ns == .Svg && doc.node(n.parent).ns == .Svg
-    compute(mut s, doc, names, mut ledger, who, Above { in_svg, ..above })
+    if s.engine.has_base && doc.node(node).ns == .Html && s.wants_base(doc, names, mut ledger, who, above) {
+        s.engine.takes_base = true
+        collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
+    }
+    let made = compute(mut s, doc, names, mut ledger, who, Above { in_svg: is_in_svg(doc, node), ..above })
+    Resolved { id: s.with_lock(doc, node, made.id), after: made.after }
 }
 
+priv fn is_in_svg(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool { doc.node(node).ns == .Svg && doc.node(doc.node(node).parent).ns == .Svg }
+
+priv fn who_is(doc: nt.dom.Doc, node: nt.base.NodeId) -> Who { Who { node, tag: place_tag(doc, node), pseudo: .None, svg: svg_part(doc, node) } }
+
 @derive(Copy)
-priv struct Who {
+struct Who {
     node: nt.base.NodeId
     /// The element's name, or that of the part of a control.
     tag: nt.base.Atom
     pseudo: nt.css.Pseudo
+    svg: SvgPart = .None
     /// For a part, how its control looks.
     look: Appearance = .None
 }
 
 /// Fills `matched` with what applies to the element or to one of its pseudo-elements, weakest first.
 priv fn match_rules(
-    mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId
+    mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId, tree: nt.base.NodeId, around: u32
 ) {
-    e.matched.clear()
-    let may_have_parts = has_parts(doc.node(node).name)
+    let none = nt.base.NodeId.none()
     let has_focus = m.has_focus(node)
-    for author in [false, true] {
-        e.candidates.clear()
-        if author { e.author.candidates(doc, names, node, has_focus, mut e.candidates) }
-        else { e.ua.candidates(doc, names, node, has_focus, mut e.candidates) }
-        if e.asked != .None { if author { e.author.parts(mut e.candidates) } else { e.ua.parts(mut e.candidates) } }
-        let kept: u64 = 0
-        for i in 0..e.candidates.len() {
-            let c = e.candidates[i]
-            if is_drawn(c.pseudo) {
-                if c.pseudo is .Vendor | .FileSelectorButton && !may_have_parts && c.pseudo != e.asked { continue }
-            } else if c.pseudo != e.asked || e.sheets[c.sheet.to_u64()].sheet.selectors.complexes[c.complex.to_u64()].pseudo_arg != e.asked_arg { continue }
-            if c.asks == .Html { if doc.node(node).ns != .Html { continue } }
-            else if c.asks != .Nothing {
-                let l = e.sheets[c.sheet.to_u64()]
-                if !ancestors.may_match(l.sheet.selectors.complexes[c.complex.to_u64()]) { continue }
-                if c.asks == .Selector {
-                    if !m.matches(l.sheet.selectors, c.sheet, c.complex, node) { continue }
-                } else {
-                    m.owner = if l.owner.is_none() { l.owner } else { doc.node(l.owner).parent }
-                    let .Some(steps) = m.matches_rule(l.sheet, c.sheet, c.rule, c.complex, node) else { continue }
-                    e.candidates[i].steps = steps
-                }
-            }
-            if kept != i { e.candidates[kept] = e.candidates[i] }
-            kept += 1
+    let asks_unseen = e.asked != .None
+    // Trees with rules of their own, controls that look as pages ask and what has the focus go the long way.
+    let is_simple = e.scopes.is_empty() && tree.is_none()
+    let notes = around != 0 && is_simple && !has_focus && !asks_unseen && !e.has_base && doc.node(node).ns == .Html
+    e.kind = if notes { e.match_as_before(mut m, doc, node, around) } else { 0 }
+    if e.kind != 0 { return }
+    e.matched.clear()
+    let from = if notes { e.kinds.begin() } else { 0u32 }
+    let ends = [0u32; 4]
+    e.ua.candidates(doc, names, node, has_focus, mut e.candidates)
+    if asks_unseen { e.ua.unseen(mut e.candidates) }
+    keep_matches(mut e, mut m, ancestors, doc, names, node, none, 0, false, notes)
+    if notes { e.note_matches(0, 0, mut ends) }
+    if is_simple {
+        let own = e.matched.len()
+        e.author.candidates(doc, names, node, has_focus, mut e.candidates)
+        if asks_unseen { e.author.unseen(mut e.candidates) }
+        keep_matches(mut e, mut m, ancestors, doc, names, node, none, OWN_TREE, false, notes)
+        if notes {
+            e.note_matches(2, own, mut ends)
+            e.kind = e.kinds.end(doc, node, around, from, ends)
         }
-        e.candidates.truncate(kept)
-        if kept > 1 { sort_matches(mut e.candidates) }
-        for c in e.candidates { e.matched.push(c) }
+        if m.is_inside() { m.enter(none) }
+        return
     }
+    let shadow = doc.shadow(node)
+    if !shadow.is_none() {
+        e.crossing(doc, shadow, .Host)
+        keep_matches(mut e, mut m, ancestors, doc, names, node, shadow, FROM_HOST, true, false)
+    }
+    // A slot can stand in the slot of another tree. The nearest slot counts most.
+    let slot = doc.assigned_slot(node)
+    let level = OWN_TREE
+    while !slot.is_none() && level > FROM_HOST + 1 {
+        level -= 1
+        let root = tree_of(doc, slot)
+        e.crossing(doc, root, .Slotted)
+        keep_matches(mut e, mut m, ancestors, doc, names, node, root, level, true, false)
+        slot = doc.assigned_slot(slot)
+    }
+    if tree.is_none() {
+        e.author.candidates(doc, names, node, has_focus, mut e.candidates)
+        if asks_unseen { e.author.unseen(mut e.candidates) }
+    } else if e.scope_of(doc, tree) is .Some(i) {
+        e.scopes[i].candidates(doc, names, node, has_focus, mut e.candidates)
+        if asks_unseen { e.scopes[i].unseen(mut e.candidates) }
+    }
+    let is_part = !tree.is_none() && doc.attr(node, nt.base.names.PART).is_some()
+    if is_part { e.crossing(doc, tree, .Part) }
+    keep_matches(mut e, mut m, ancestors, doc, names, node, tree, OWN_TREE, true, false)
+    if !is_part {
+        m.enter(none)
+        return
+    }
+    let host = doc.host(tree)
+    level = OWN_TREE
+    while !host.is_none() && level < std.u8.MAX {
+        level += 1
+        let root = tree_of(doc, host)
+        e.crossing(doc, root, .Part)
+        keep_matches(mut e, mut m, ancestors, doc, names, node, root, level, true, false)
+        host = if root.is_none() { root } else { doc.host(root) }
+    }
+    m.enter(none)
+}
+
+/// Moves the candidates that match over to `matched`, those of one tree at a time. `crosses` when some
+/// may cross the border of a tree. With `notes`, those that are not local are kept in `unlike`.
+priv fn keep_matches(
+    mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId, tree: nt.base.NodeId, level: u8, crosses: bool, notes: bool
+) {
+    e.unlike.clear()
+    if e.candidates.is_empty() { return }
+    if m.tree_of_sheets() != tree { m.enter(tree) }
+    let tag = doc.node(node).name
+    let is_select = e.has_base && tag == nt.base.names.SELECT
+    let is_option = e.has_base && tag == nt.base.names.OPTION
+    let may_have_parts = has_parts(tag)
+    let kept: u64 = 0
+    for i in 0..e.candidates.len() {
+        let c = e.candidates[i]
+        if is_drawn(c.pseudo) {
+            if (c.pseudo is .Picker | .PickerIcon && !is_select || c.pseudo == .Checkmark && !is_option) && c.pseudo != e.asked { continue }
+            if c.pseudo is .Vendor | .FileSelectorButton && !may_have_parts && c.pseudo != e.asked { continue }
+        } else if c.pseudo != e.asked || !e.is_asked(e.sheets[c.sheet.to_u64()].sheet.selectors.complexes[c.complex.to_u64()].pseudo_arg) { continue }
+        c.level = level
+        if c.asks == .Html { if doc.node(node).ns != .Html { continue } }
+        else if c.asks != .Nothing {
+            let l = e.sheets[c.sheet.to_u64()]
+            if !ancestors.may_match(l.sheet.selectors.complexes[c.complex.to_u64()]) { continue }
+            if notes && !c.is_local && e.author.may_fit(doc, names, l.sheet.selectors, c.complex, node) { e.unlike.push(c) }
+            if c.state != .None && !m.may_be(node, c.state) { continue }
+            if c.asks == .Selector && !crosses {
+                if !m.matches(l.sheet.selectors, c.sheet, c.complex, node) { continue }
+            } else {
+                m.owner = if l.owner.is_none() { l.owner } else { doc.node(l.owner).parent }
+                let hit = if crosses { m.matches_across(l.sheet, c.sheet, c.rule, c.complex, node) } else { m.matches_rule(l.sheet, c.sheet, c.rule, c.complex, node) }
+                let .Some(steps) = hit else { continue }
+                c.steps = steps
+            }
+        }
+        e.candidates[kept] = c
+        kept += 1
+    }
+    e.candidates.truncate(kept)
+    if kept > 1 { sort_matches(mut e.candidates) }
+    for c in e.candidates { e.matched.push(c) }
+    e.candidates.clear()
+}
+
+/// Notes the matches from `first` on for others of the same kind.
+priv fn Engine.note_matches(mut e: Engine, at: u64, first: u64, mut ends: [u32; 4]) {
+    for i in first..e.matched.len() { if e.matched[i].is_local { e.kinds.entries.push(e.matched[i]) } }
+    ends[at] = e.kinds.entries.len().to_u32()
+    for c in e.unlike { e.kinds.entries.push(c) }
+    ends[at + 1] = e.kinds.entries.len().to_u32()
+}
+
+/// Makes candidates of the rules of a tree that cross its border.
+priv fn Engine.crossing(mut e: Engine, doc: nt.dom.Doc, root: nt.base.NodeId, kind: nt.css.KeyKind) {
+    if root.is_none() { e.author.crossing(kind, mut e.candidates) }
+    else if e.scope_of(doc, root) is .Some(i) { e.scopes[i].crossing(kind, mut e.candidates) }
+}
+
+/// The shadow root above a node, or none in the document's own tree.
+pub fn tree_of(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !doc.node(at).parent.is_none() { at = doc.node(at).parent }
+    if doc.kind(at) == .ShadowRoot { at } else { nt.base.NodeId.none() }
 }
 
 fn Engine.has_match(e: Engine, pseudo: nt.css.Pseudo) -> bool {
@@ -91,70 +204,170 @@ fn Engine.has_match(e: Engine, pseudo: nt.css.Pseudo) -> bool {
 }
 
 fn Engine.whole(e: Engine, block: u32, origin: u8, inline: bool) -> Source {
-    Source { origin, inline, layer: UNLAYERED, block, from: 0, to: e.blocks[block.to_u64()].items.len().to_u32(), entry: .None }
+    Source { origin, level: if origin == AUTHOR { OWN_TREE } else { 0 }, inline, layer: UNLAYERED, block, from: 0, to: e.blocks[block.to_u64()].items.len().to_u32(), entry: .None }
 }
 
 /// The sources of the element, or of its `pseudo`, in cascade order. Block 0 is empty.
 priv fn collect_sources(mut e: Engine, pseudo: nt.css.Pseudo, hints: u32, inline: u32) {
     e.cascade.clear()
     let hinted = hints == 0
+    let styled = inline == 0
     for i in 0..e.matched.len() {
         let m = e.matched[i]
         if m.pseudo != pseudo { continue }
-        if e.sheets[m.sheet.to_u64()].origin == AUTHOR && !hinted && !e.items_of(m.sheet, m.rule).is_empty() {
+        if e.items_of(m.sheet, m.rule).is_empty() { continue }
+        let l = e.sheets[m.sheet.to_u64()]
+        if l.origin == AUTHOR && !hinted {
             e.cascade.sources.push(e.whole(hints, HINT, false))
             hinted = true
+        }
+        if m.level > OWN_TREE && !styled {
+            e.cascade.sources.push(e.whole(inline, AUTHOR, true))
+            styled = true
         }
         e.add_source(m)
     }
     if !hinted { e.cascade.sources.push(e.whole(hints, HINT, false)) }
-    if inline != 0 { e.cascade.sources.push(e.whole(inline, AUTHOR, true)) }
+    if !styled { e.cascade.sources.push(e.whole(inline, AUTHOR, true)) }
 }
 
-fn Engine.add_source(mut e: Engine, m: Entry) {
+fn Engine.add_source(mut e: Engine, found: Entry) {
+    let m = if e.takes_base { e.with_twin(found) } else { found }
     let items = e.items_of(m.sheet, m.rule)
     if items.is_empty() { return }
     let l = e.sheets[m.sheet.to_u64()]
-    e.cascade.sources.push(Source { origin: l.origin, inline: false, layer: m.layer, block: l.block, from: items.start, to: items.end, entry: .Some(m) })
+    e.cascade.sources.push(Source { origin: l.origin, level: m.level, inline: false, layer: m.layer, block: l.block, from: items.start, to: items.end, entry: .Some(m) })
 }
 
 /// The style that `s.engine.cascade` gives on top of the parent, from the cache when it is there.
 /// Transitions and animations come after this, in [[compute]].
-priv fn compute_base(
+fn compute_base(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
-    let parent = s.style(above.parent)
-    s.engine.key.clear()
-    if s.engine.uses_container_units {
-        let base = s.container_base(doc, if who.pseudo == .None { doc.node(who.node).parent } else { who.node })
-        s.engine.env.container = base
-        s.engine.key.push(base.w.raw.to_u32())
-        s.engine.key.push(base.h.raw.to_u32())
-    }
-    // Without an explicit `inherit`, all that a parent gives is in its inherited groups.
-    if s.engine.inherits { s.engine.key.push(above.parent.raw) } else {
-        for part in [parent.font, parent.text, parent.rare_inherited, parent.vars] { s.engine.key.push(part) }
-    }
+    s.start_key(doc, who, above)
     s.engine.key.push(who.tag.raw)
-    s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }) | (if who.pseudo == .FirstLine { 128u32 } else { 0 })
-        | (if who.pseudo == .Backdrop || who.pseudo == .None && s.layers.contains(who.node) { 256u32 } else { 0 })
-        | (if s.engine.asked != .None { special_pseudo(who.pseudo) } else { 0 }) | (if who.look == .None { 0u32 } else { 2048 }))
     for i in 0..s.engine.cascade.sources.len() {
         let x = s.engine.cascade.sources[i]
         s.engine.key.push(x.block)
         s.engine.key.push(x.from)
-        s.engine.key.push((x.origin.to_u32() << 16) | x.layer.to_u32())
+        s.engine.key.push(x.to)
+        s.engine.key.push((if x.inline { BY_ATTRIBUTE } else { 0 }) | (x.origin.to_u32() << 24) | (x.level.to_u32() << 16) | x.layer.to_u32())
     }
-    if s.engine.asks_attrs() {
+    s.engine.found = 0
+    if s.engine.asks_attrs() || s.engine.asks_siblings() {
         let id = compute_new(mut s, doc, names, mut ledger, who, above, .None, .None)
         return with_tries(mut s, doc, names, mut ledger, who, above, .None, id)
     }
-    if s.engine.seen.find(s.engine.key) is .Some(row) { return s.engine.answers[row.to_u64()] }
+    if s.engine.seen.find(s.engine.key) is .Some(row) {
+        s.engine.found = row
+        return s.engine.answers[row.to_u64()]
+    }
     let id = compute_new(mut s, doc, names, mut ledger, who, above, .None, .None)
     if s.style(id).rare != 0 { id = with_tries(mut s, doc, names, mut ledger, who, above, .None, id) }
-    let _row = s.engine.seen.put(s.engine.key.clone())
+    s.engine.found = s.engine.seen.put(s.engine.key.clone())
     s.engine.answers.push(id)
     id
+}
+
+// What the first number of a key says about the rest.
+priv const BY_PARENT: u32 = 4
+priv const BY_CONTAINER: u32 = 16
+priv const BY_BASE: u32 = 1 << 14
+
+/// In the last number of a source: it is the `style` attribute.
+priv const BY_ATTRIBUTE: u32 = 1 << 31
+
+/// Where in a key the tag stands.
+priv fn tag_at(flags: u32) -> u64 {
+    1 + (if flags & BY_CONTAINER != 0 { 2 } else { 0 }) + (if flags & BY_BASE != 0 { 1 } else { 0 }) + (if flags & BY_PARENT != 0 { 1 } else { 4 })
+}
+
+/// Begins the key of a style with what it takes from around the element. The tag and the sources follow.
+priv fn Styles.start_key(mut s: Styles, doc: nt.dom.Doc, who: Who, above: Above) {
+    s.engine.key.clear()
+    s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { BY_PARENT } else { 0 }) | (if is_marker(who.pseudo) { if s.box_of(above.parent).display == .InlineListItem { 0x0100_0008u32 } else { 8 } } else { 0 }) | (if s.engine.uses_container_units { BY_CONTAINER } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }) | (if who.pseudo == .FirstLine { 128u32 } else { 0 })
+        | (if who.pseudo == .Backdrop || who.pseudo == .None && s.layers.contains(who.node) { 256u32 } else { 0 })
+        | (who.svg.key() * 2048) | (if who.look == .None { 0u32 } else { 8192 }) | (if above.base != HIDDEN { BY_BASE } else { 0 })
+        | (if s.engine.asked != .None { special_pseudo(who.pseudo) } else { 0 }))
+    if s.engine.uses_container_units {
+        let base = s.container_base(doc, if who.pseudo == .None { doc.flat_parent(who.node) } else { who.node })
+        s.engine.env.container = base
+        s.engine.key.push(base.w.raw.to_u32())
+        s.engine.key.push(base.h.raw.to_u32())
+    }
+    if above.base != HIDDEN { s.engine.key.push(above.base.raw) }
+    // Without an explicit `inherit`, all that a parent gives is in its inherited groups.
+    if s.engine.inherits { s.engine.key.push(above.parent.raw) } else {
+        let parent = s.style(above.parent)
+        for part in [parent.font, parent.text, parent.rare_inherited, parent.vars] { s.engine.key.push(part) }
+    }
+}
+
+/// A name for the key of the element that [[Styles.resolve_element]] has just styled, for
+/// [[Styles.resolve_again]]. 0 when its style takes more than the key to work out.
+fn Styles.key_name(s: Styles, r: Resolved) -> u32 {
+    if s.engine.found == 0 || r.id != r.after || s.engine.found > std.u32.MAX - s.engine.forgotten { return 0 }
+    s.engine.forgotten + s.engine.found
+}
+
+/// The style of an element that the same rules match as before, under a parent that gives it something else.
+/// [[HIDDEN]] when it takes a match to tell, as for the first element of its kind.
+fn Styles.resolve_again(mut s: Styles, doc: nt.dom.Doc, node: nt.base.NodeId, key: u32, above: Above) -> nt.base.StyleId {
+    if key <= s.engine.forgotten || above.after != above.parent && !s.same_inherited(above.after, above.parent) || s.motion.first(node) != 0 { return HIDDEN }
+    let row = key - s.engine.forgotten
+    s.start_key(doc, who_is(doc, node), Above { in_svg: is_in_svg(doc, node), ..above })
+    for i in tag_at(s.engine.seen.row(row)[0])..s.engine.seen.row(row).len() { s.engine.key.push(s.engine.seen.row(row)[i]) }
+    let .Some(now) = s.engine.seen.find(s.engine.key) else { return HIDDEN }
+    let id = s.engine.answers[now.to_u64()]
+    if s.box_of(id).display.is_list_item() { return HIDDEN }
+    if s.engine.moves {
+        let g = s.rare_of(id)
+        if g.get(nt.css.prop.ANIMATION_NAME).is_some() || g.get(nt.css.prop.TRANSITION_DURATION).is_some() || g.get(nt.css.prop.TRANSITION_DELAY).is_some() { return HIDDEN }
+    }
+    s.engine.found = now
+    id
+}
+
+/// The style of an element when the same rules match as before, and nothing about it changed but its `style`
+/// attribute. `key` is its [[Styles.key_name]], which tells what these rules are. `None` when that is forgotten.
+fn Styles.resolve_attribute(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, node: nt.base.NodeId, key: u32, above: Above
+) -> Option<Resolved> needs { nt.text.Shaper } {
+    if key <= s.engine.forgotten { return .None }
+    let row = key - s.engine.forgotten
+    s.engine.cascade.clear()
+    s.engine.takes_base = false
+    let inline = s.inline_of(node)
+    let styled = inline == 0
+    let i = tag_at(s.engine.seen.row(row)[0]) + 1
+    while i + 3 < s.engine.seen.row(row).len() {
+        let k = s.engine.seen.row(row)
+        let last = k[i + 3]
+        let source = Source {
+            origin: (last >> 24 & 0x7f).to_u8(), level: (last >> 16 & 0xff).to_u8(), inline: false, layer: (last & 0xffff).to_u16(), block: k[i], from: k[i + 1], to: k[i + 2], entry: .None
+        }
+        i += 4
+        if last & BY_ATTRIBUTE != 0 { continue }
+        if source.level > OWN_TREE && !styled {
+            s.engine.cascade.sources.push(s.engine.whole(inline, AUTHOR, true))
+            styled = true
+        }
+        s.engine.cascade.sources.push(source)
+    }
+    if !styled { s.engine.cascade.sources.push(s.engine.whole(inline, AUTHOR, true)) }
+    let made = compute(mut s, doc, names, mut ledger, who_is(doc, node), Above { in_svg: is_in_svg(doc, node), ..above })
+    .Some(Resolved { id: s.with_lock(doc, node, made.id), after: made.after })
+}
+
+/// Whether the element that was just matched has nothing that takes more than its rules and its parent: no
+/// generated boxes, no parts, and no state that layout keeps.
+fn Styles.has_only_itself(s: Styles, doc: nt.dom.Doc, node: nt.base.NodeId, id: nt.base.StyleId) -> bool {
+    let tag = doc.node(node).name
+    if s.engine.has_base || s.engine.locks || s.tracking.nodes[node.at()].shape != 0 || s.box_of(id).display.is_list_item() { return false }
+    if has_parts(tag) || tag == nt.base.names.INPUT || tag == nt.base.names.TEXTAREA || tag == nt.base.names.SELECT || tag == nt.base.names.DETAILS { return false }
+    if s.layers.contains(node) { return false }
+    for m in s.engine.matched { if !(m.pseudo is .None | .Marker) { return false } }
+    true
 }
 
 /// A number for each kind that differs from an ordinary pseudo-element with the same rules.
@@ -173,6 +386,40 @@ priv fn Engine.asks_attrs(e: Engine) -> bool {
     false
 }
 
+/// Whether a source counts siblings, or may do so through a variable.
+priv fn Engine.asks_siblings(e: Engine) -> bool {
+    if !e.uses_siblings { return false }
+    for x in e.cascade.sources { if e.blocks[x.block.to_u64()].uses_siblings || e.blocks[x.block.to_u64()].inherits { return true } }
+    false
+}
+
+/// The place of `node` among the elements of its parent, from 1, and how many there are. Styles are
+/// worked out in the order of the document, so most of the time this goes on from the last element.
+priv fn Engine.count_siblings(mut e: Engine, doc: nt.dom.Doc, node: nt.base.NodeId) -> (u32, u32) {
+    let (last, place, all) = e.counted
+    if last == node && place != 0 { return (place, all) }
+    let at = doc.node(node).prev
+    let n: u32 = 1
+    while !at.is_none() {
+        if doc.kind(at) == .Element {
+            if at == last && place != 0 {
+                e.counted = (node, n + place, all)
+                return (n + place, all)
+            }
+            n += 1
+        }
+        at = doc.node(at).prev
+    }
+    let sum = n
+    at = doc.node(node).next
+    while !at.is_none() {
+        if doc.kind(at) == .Element { sum += 1 }
+        at = doc.node(at).next
+    }
+    e.counted = (node, n, sum)
+    (n, sum)
+}
+
 /// The parent's values, which `inherit` reads.
 pub fn Styles.computed(s: Styles, id: nt.base.StyleId) -> Computed {
     Computed {
@@ -183,7 +430,7 @@ pub fn Styles.computed(s: Styles, id: nt.base.StyleId) -> Computed {
 }
 
 /// One element's computation under way.
-priv struct Work {
+struct Work {
     c: Computed
     parent: Computed
     vars: Substitution
@@ -208,13 +455,25 @@ priv fn compute_new(
     env.is_root = above.is_root
     env.parent_rtl = parent.text.rtl
     env.dark = parent.text.dark
+    if s.engine.asks_siblings() {
+        let (place, all) = s.engine.count_siblings(doc, who.node)
+        env.place = place
+        env.siblings = all
+    }
     let initial = Computed.initial(env)
     parent.font.size = if above.is_root { initial.font.size } else { parent.font.plain_size }
     let c = Computed.initial(env)
-    c.font = parent.font.clone()
+    let given = above.parent
+    if above.base != HIDDEN {
+        given = above.base
+        c.touched |= group_bit(.Font) | group_bit(.Text)
+    }
+    c.font = s.font_of(given).to_owned()
+    c.font.size = c.font.plain_size
+    if above.is_root { c.font.size = initial.font.size }
     // In Blink parts are `div` and `input` elements.
     if is_part(who.tag) { c.box.display = if who.tag == nt.base.names.WEBKIT_FILE_UPLOAD_BUTTON { .InlineBlock } else { .Block } }
-    c.text = parent.text
+    c.text = s.text_of(given).to_owned()
     c.rare_inherited = parent.rare_inherited.clone()
     if who.pseudo != .None {
         if is_highlight(who.pseudo) {
@@ -229,21 +488,24 @@ priv fn compute_new(
 
     // Custom properties come first, since every other value may refer to them.
     s.engine.cascade.custom_winners(s.engine.blocks, s.engine.texts, mut s.engine.var_decls)
-    if base.is_some() { move_vars(mut s) }
+    let moves: Vec<VarMove> = if base.is_some() { var_moves(mut s) } else { [] }
     let start = s.engine.known.passed_on(mut s.engine.vars, from.vars)
-    let vars = Substitution.new(s.engine.vars.row(start).to_owned(), s.engine.var_decls, s.engine.known, env)
+    let vars = Substitution.new(start, s.engine.var_decls, s.engine.known, env)
     if s.engine.cascade.backs.len() != 0 { vars.backs = s.engine.cascade.backs.clone() }
-    if start != from.vars { vars.whole = .Some(s.engine.vars.row(from.vars).to_owned()) }
+    vars.media = s.engine.media
+    vars.whole = from.vars
+    if !moves.is_empty() && base is .Some(b) { vars.put_moves(move moves, s.engine.vars, s.style(b).vars) }
     if vars.is_typed() {
+        for b in vars.blocks_with_addresses(s.engine.known) { vars.bases.push((b, s.engine.blocks[b.to_u64()].base.clone())) }
         // Custom properties have their lengths without the zoom.
         let plain = c.font.clone()
         plain.zoom = 1.0
         vars.font = .Some(move plain)
     }
     vars.line = c.text.line_height
-    if s.engine.asks_attrs() { for a in doc.attrs(who.node) { vars.attrs.push(nt.dom.Attr { name: a.name, value: a.value.clone() }) } }
+    if s.engine.asks_attrs() { vars.attrs = doc.copy_attrs(who.node) }
     let row = start
-    if s.engine.var_decls.len() != 0 { row = s.engine.vars.put(vars.finish(names, s.engine.known, mut s.engine.texts)) }
+    if s.engine.var_decls.len() != 0 { row = vars.finish(names, s.engine.known, mut s.engine.vars, mut s.engine.texts) }
 
     let w = Work { c: move c, parent: move parent, vars: move vars, env, mode, rtl, initial: move initial, above: above.parent, anchored: [], trying }
     apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw: nt.css.prop.ZOOM })
@@ -253,17 +515,26 @@ priv fn compute_new(
         w.c.grow_inherited(k, mut s.calcs)
         w.parent.grow(k, mut s.calcs)
         w.c.font.zoom = zoom
+        // The limits apply again.
+        w.c.font.size = w.c.font.em()
     }
     if zoom != 1.0 {
         // What the theme draws keeps its size.
         if auto_appearance(doc, who.node, who.tag) != .None { ledger.note(.Paint, .Visual, "zoom.control", who.node) }
-        for i in 0..5 { w.c.lines[i] = 3.0 * zoom }
+        // Lines that nothing was said about have a width at least where the zoom is that of the parent.
+        let line = if zoom == w.parent.font.zoom { snap(3.0 * zoom).to_f64().to_f32() } else { initial_line(zoom) }
+        for i in 0..5 {
+            w.c.lines[i] = line
+            w.initial.lines[i] = initial_line(zoom)
+        }
+        if line == 0.0 { for raw in [nt.css.prop.COLUMN_RULE_WIDTH, nt.css.prop.ROW_RULE_WIDTH] { keep(mut w.c, nt.css.PropId { raw }, nt.css.Value.px(0.0)) } }
         // The width of an outline prints even without a style.
         w.c.touched |= group_bit(.Paint)
     }
     // Then what others depend on: the writing direction, the font and the color, in that order.
     for raw in 2..nt.css.PROP_FIRST_END {
-        apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw })
+        if w.vars.waits && raw >= nt.css.prop.FONT_FAMILY && raw <= nt.css.prop.LINE_HEIGHT { apply_waiting(mut s, names, mut ledger, who, mut w, raw) }
+        else { apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw }) }
         if base is .Some(b) { move_prop(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw }, b) }
         if raw == nt.css.prop.COLOR_SCHEME {
             let dark = uses_dark(w.c, w.env)
@@ -278,27 +549,41 @@ priv fn compute_new(
                 w.c.touched |= group_bit(.Text)
                 if w.vars.is_typed() {
                     w.vars.start_over(w.env)
-                    row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
+                    row = w.vars.finish(names, s.engine.known, mut s.engine.vars, mut s.engine.texts)
                 }
             }
         }
         if raw == nt.css.prop.FONT_SIZE {
             finish_font(mut w.c, w.parent.font, w.env)
             if w.vars.waits {
-                w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
-                s.engine.uses_metrics = true
+                s.measure(mut w, nt.css.Value.num(1.0, .Rex))
                 let plain = w.c.font.clone()
                 plain.zoom = 1.0
                 w.vars.set_font(move plain, w.c.text.line_height, w.env)
-                row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
+                row = w.vars.finish(names, s.engine.known, mut s.engine.vars, mut s.engine.texts)
+            } else { w.vars.stage = .Sized }
+        }
+        if raw == nt.css.prop.LINE_HEIGHT {
+            w.vars.stage = .Done
+            if w.vars.waits {
+                w.vars.line = if w.c.text.line_height is .Px(v) { .Px(nt.base.Lu.from_f64(v.to_f64() / w.c.font.zoom.to_f64())) } else { w.c.text.line_height }
+                w.vars.retry()
+                row = w.vars.finish(names, s.engine.known, mut s.engine.vars, mut s.engine.texts)
             }
+        }
+        if raw == nt.css.prop.COLOR && w.vars.waits_ink {
+            w.vars.ink = .Some(w.c.text.color)
+            w.vars.retry()
+            row = w.vars.finish(names, s.engine.known, mut s.engine.vars, mut s.engine.texts)
         }
     }
     w.mode = mode_of(w.c)
+    w.env.vertical = w.mode != .HorizontalTb
     w.rtl = w.c.text.rtl
     if w.mode != mode || w.rtl != rtl { s.engine.cascade.collect(s.engine.blocks, w.mode, w.rtl) }
     for i in 0..s.engine.cascade.set.len() {
         let prop = s.engine.cascade.set[i]
+        if prop.raw == nt.css.prop.BASELINE_SOURCE && s.engine.cascade.hides_baseline_source() { continue }
         if prop.raw >= nt.css.PROP_FIRST_END { apply_winner(mut s, names, mut ledger, who, mut w, prop) }
     }
     if base is .Some(b) {
@@ -327,27 +612,30 @@ priv fn compute_new(
     }
     finish_origins(mut w.c, s.engine.cascade)
     let (mode, rtl, place) = (w.mode, w.rtl, w.env)
-    let Work { c: done, parent: item, anchored, .. } = move w
+    if w.vars.is_partial { ledger.note(.Css, .Visual, "css.if.style", who.node) }
+    let Work { c: done, parent: item, initial, anchored, .. } = move w
     done.font.plain_size = done.font.size
     done.font.size *= done.font.zoom
     finish_lines(mut done)
     finish_legacy_items(mut done, item)
     if done.rare.get(nt.css.prop.JUSTIFY_ITEMS) is .Some(v) && has_word(v, nt.css.kw.LEGACY) { s.engine.inherits = true }
     adjust_editing(mut done)
-    if who.pseudo == .Marker { adjust_marker(mut done, item, mode, marker_shape(s.engine.counters, item)) }
+    if is_marker(who.pseudo) { adjust_marker(mut done, item, mode, marker_shape(s.engine.counters, item)) }
     if who.pseudo == .Backdrop { adjust_backdrop(mut done.box) }
     finish_colors(mut done, place)
-    let auto = part_appearance(who.tag) ?? auto_appearance(doc, who.node, who.tag)
+    let auto = if s.engine.takes_base && who.tag == nt.base.names.SELECT { Appearance.None } else { part_appearance(who.tag) ?? auto_appearance(doc, who.node, who.tag) }
     // A thumb looks as its slider does, whatever its own `appearance` says. SliderThumbElement::AdjustStyle.
     if auto == .SliderThumb && who.look is .Slider | .VerticalSlider { done.rare.set(nt.css.PropId { raw: nt.css.prop.APPEARANCE }, nt.css.Value.Kw(nt.css.Kw { raw: nt.css.kw.AUTO })) }
     if auto != .None { adjust_control(mut done, auto, s.engine.author_look(mode, rtl)) }
     adjust_overlay(mut done, who.pseudo == .None && s.layers.contains(who.node))
+    remember_always(mut done)
     let on_top = who.pseudo == .Backdrop || done.rare.get(nt.css.prop.OVERLAY) is .Some(v) && v.is_kw(nt.css.kw.AUTO)
     let is_block = adjust_box(mut done.box, Place { tag: who.tag, is_root: above.is_root, parent_display: if above.blockify { .Flex } else { .Block }, on_top })
     if item.rare.get(nt.css.prop.DISPLAY) is .Some(v) && holds_ruby(v) { inlinify(mut done) }
     if done.rare.get(nt.css.prop.DISPLAY) is .Some(v) && holds_ruby(v) { s.engine.inherits = true }
     if who.pseudo == .None { adjust_writing_mode(mut done, item) }
     finish_display(mut done, is_block)
+    if who.svg != .None { adjust_svg(mut done, who.svg, initial) }
     if who.tag == nt.base.names.TABLE {
         adjust_text(mut done.text, who.tag)
         done.touched |= group_bit(.Text)
@@ -357,7 +645,7 @@ priv fn compute_new(
         let uses = anchor_uses(done, mut s.anchor_use)
         if (uses != 0 || !anchored.is_empty()) && done.box.position is .Absolute | .Fixed {
             s.anchor_use.boxes = true
-            anchors = s.add_anchored(AnchoredGroup { values: move anchored, tries: [], mirrored: [], uses })
+            anchors = s.add_anchored(AnchoredGroup { values: move anchored, tries: [], mirrored: [], places: [], uses })
         }
     }
     let touched = done.touched
@@ -382,7 +670,16 @@ priv fn compute_new(
 
 @inline priv fn has(touched: u32, g: nt.css.Group) -> bool { touched & group_bit(g) != 0 }
 
-pub fn Styles.writing_mode(s: Styles, id: nt.base.StyleId) -> nt.css.WritingMode { mode_of(s.computed(id)) }
+pub fn Styles.writing_mode(s: Styles, id: nt.base.StyleId) -> nt.css.WritingMode {
+    if s.style(id).rare_inherited == 0 { .HorizontalTb } else { mode_from(s.rare_inherited_of(id)) }
+}
+
+/// Vertical text has its baseline in the middle of the letters, unless they all lie on their side.
+/// ComputedStyle::GetFontBaseline in Blink.
+pub fn Styles.has_central_baseline(s: Styles, id: nt.base.StyleId) -> bool {
+    if s.style(id).rare_inherited == 0 || !(s.writing_mode(id) is .VerticalRl | .VerticalLr) { return false }
+    match s.rare_inherited_of(id).get(nt.css.prop.TEXT_ORIENTATION) { .Some(v) => !v.is_kw(nt.css.kw.SIDEWAYS), .None => true }
+}
 
 /// ComputedStyle::UsedColorScheme for a value of `color-scheme`. Names of schemes that nobody knows count
 /// as light.
@@ -400,12 +697,7 @@ priv fn uses_dark(c: Computed, env: Env) -> bool {
     if v.is_kw(nt.css.kw.NORMAL) { env.page_dark } else { is_dark(v, env) }
 }
 
-priv fn mode_of(c: Computed) -> nt.css.WritingMode {
-    let .Some(v) = c.rare_inherited.get(nt.css.prop.WRITING_MODE) else { return .HorizontalTb }
-    if v.is_kw(nt.css.kw.VERTICAL_RL) { .VerticalRl } else if v.is_kw(nt.css.kw.VERTICAL_LR) { .VerticalLr }
-    else if v.is_kw(nt.css.kw.SIDEWAYS_RL) { .SidewaysRl } else if v.is_kw(nt.css.kw.SIDEWAYS_LR) { .SidewaysLr }
-    else { .HorizontalTb }
-}
+priv fn mode_of(c: Computed) -> nt.css.WritingMode { mode_from(c.rare_inherited) }
 
 priv fn fits_pseudo(p: nt.css.Pseudo, prop: nt.css.PropId) -> bool {
     match p {
@@ -413,6 +705,24 @@ priv fn fits_pseudo(p: nt.css.Pseudo, prop: nt.css.PropId) -> bool {
         .FirstLine => styles_lines(prop)
         _ => !is_highlight(p) || styles_highlights(prop)
     }
+}
+
+/// Applies a property of the font while some custom properties wait for that font. If it refers to any,
+/// those count from the parent's font, or are part of a cycle.
+priv fn apply_waiting(
+    mut s: Styles, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, mut w: Work, raw: u16
+) needs { nt.text.Shaper } {
+    let prop = nt.css.PropId { raw }
+    let refers = if s.engine.cascade.winner(prop) is .Some(win) { s.engine.cascade.item(s.engine.blocks, win).set is .Pending { .. } } else { false }
+    if !refers { return apply_winner(mut s, names, mut ledger, who, mut w, prop) }
+    let (stage, env) = (w.vars.stage, w.vars.env)
+    let metrics = if raw == nt.css.prop.LINE_HEIGHT { metrics_of(mut s.text, w.c.font, w.c.rare_inherited) } else { metrics_of(mut s.text, w.parent.font, w.parent.rare_inherited) }
+    s.engine.uses_metrics = true
+    w.vars.enter(if raw < nt.css.prop.FONT_SIZE { .Family } else if raw == nt.css.prop.FONT_SIZE { .Size } else { .Line }, metrics)
+    apply_winner(mut s, names, mut ledger, who, mut w, prop)
+    w.vars.stage = stage
+    w.vars.start_over(env)
+    w.vars.waits = true
 }
 
 /// Applies the winning declaration of one property, if it has any.
@@ -445,7 +755,7 @@ priv fn apply_from(
     let seen: Vec<u64> = []
     while at is .Some(win) {
         let source = s.engine.cascade.sources[win.source.to_u64()]
-        if who.pseudo == .Marker && source.origin != UA && !prop.fits_marker() { return }
+        if is_marker(who.pseudo) && source.origin != UA && !prop.fits_marker() { return }
         let wide: Option<nt.css.Wide> = match s.engine.cascade.item(s.engine.blocks, win).set {
             .Value(row) => {
                 let v = s.engine.blocks[source.block.to_u64()].values[row.to_u64()].value
@@ -453,16 +763,18 @@ priv fn apply_from(
                     .Wide(k) => .Some(k)
                     .Kw(k) if prop.raw == nt.css.prop.COLOR && k.raw == nt.css.kw.CURRENTCOLOR => .Some(.Inherit)
                     _ => {
-                        if needs_metrics(v) {
-                            w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
-                            s.engine.uses_metrics = true
+                        if prop.raw == nt.css.prop.FONT_SIZE && v.is_kw(nt.css.kw.MATH) {
+                            apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw: nt.css.prop.MATH_DEPTH })
+                            scale_math(mut w)
+                            return
                         }
+                        if wants_metrics(prop, v) { s.measure(mut w, v) }
                         if is_moved(w, v) {
                             let own = v.clone()
                             apply_moved(mut s, mut w, prop, from, own)
                             return
                         }
-                        let fits = apply(mut w.c, prop, v, w.env, mut s.calcs)
+                        let fits = if prop.raw == nt.css.prop.MATH_DEPTH { set_depth(mut w, v) } else { apply(mut w.c, prop, v, w.env, mut s.calcs) }
                         if source.origin == AUTHOR && (!fits || !prop.is_typed()) { note_gap(mut ledger, prop, v, who.node) }
                         .None
                     }
@@ -471,7 +783,7 @@ priv fn apply_from(
             .Pending { property, text } => {
                 let raw = s.engine.texts.row(text).to_owned()
                 let out = Joined.new()
-                if !w.vars.substitute(names, s.engine.known, mut s.engine.texts, raw, mut out, 0) { .Some(.Unset) }
+                if !w.vars.substitute(names, s.engine.known, s.engine.vars, mut s.engine.texts, raw, mut out, 0) { .Some(.Unset) }
                 else if wide_keyword(out.text) is .Some(k) { .Some(k) }
                 else { apply_text(mut s, mut ledger, who, mut w, source.block, property, prop, from, out.text) }
             }
@@ -481,6 +793,7 @@ priv fn apply_from(
         match k {
             .Initial => {
                 copy_prop(mut w.c, prop, w.initial)
+                if prop.raw is nt.css.prop.COLUMN_RULE_WIDTH | nt.css.prop.ROW_RULE_WIDTH && w.initial.lines[0] == 0.0 { keep(mut w.c, prop, nt.css.Value.px(0.0)) }
                 return
             }
             .Inherit => {
@@ -499,6 +812,40 @@ priv fn apply_from(
     }
 }
 
+/// How deep math nests, in a style that has it already.
+priv fn depth_of(c: Computed) -> f64 { if c.rare_inherited.get(nt.css.prop.MATH_DEPTH) is .Some(.Num { value, .. }) { value } else { 0.0 } }
+
+/// `math-depth` as a number. After `StyleBuilderConverter::ConvertMathDepth`. It counts from the parent, so
+/// that `font-size` can ask before its turn.
+priv fn depth_in(v: nt.css.Value, w: Work) -> f64 needs { nt.text.Shaper } {
+    let old = depth_of(w.parent)
+    if v is .Kw(_) {
+        let compact = w.parent.rare_inherited.get(nt.css.prop.MATH_STYLE) is .Some(style) && style.is_kw(nt.css.kw.COMPACT)
+        return if compact { deep(old + 1.0) } else { old }
+    }
+    let done = absolute(if v is .Func { name, args } && name.raw == nt.css.kw.ADD && args.len() == 1 { args[0] } else { v }, w.c.font, w.c.text.line_height, w.env)
+    let n = if done is .Num { value, .. } { std.f64.floor(value + 0.5) } else { 0.0 }
+    deep(if v is .Func { name, .. } && name.raw == nt.css.kw.ADD { old + n } else { n })
+}
+
+priv fn set_depth(mut w: Work, v: nt.css.Value) -> bool needs { nt.text.Shaper } {
+    keep(mut w.c, nt.css.PropId { raw: nt.css.prop.MATH_DEPTH }, nt.css.Value.num(depth_in(v, w), .Integer))
+    true
+}
+
+/// Blink keeps depths in 16 bits.
+priv fn deep(n: f64) -> f64 { std.num.min(std.num.max(n, -32768.0), 32767.0) }
+
+/// `font-size: math` is the parent's size times 0.71 for each step of `math-depth` (`MathScriptScaleFactor`
+/// in `style_builder_converter.cc`). The scales that a font for math may state are missing.
+priv fn scale_math(mut w: Work) {
+    let steps = depth_of(w.c) - depth_of(w.parent)
+    w.c.font.size = std.num.min(w.parent.font.size.to_f64() * std.f64.pow(0.71, steps), LARGEST.to_f64()).to_f32()
+    w.c.font.asked = 0.0
+    w.c.font.keyword = 0
+    w.c.touched |= group_bit(.Font)
+}
+
 /// Parses a value that had `var()` in it as `property`, and applies the part for `prop`. A value that
 /// is invalid only now counts as `unset`.
 priv fn apply_text(
@@ -512,15 +859,12 @@ priv fn apply_text(
         if v.value is .Wide(k) { return .Some(k) }
         if prop.raw == nt.css.prop.COLOR && v.value.is_kw(nt.css.kw.CURRENTCOLOR) { return .Some(.Inherit) }
         let value = with_base(v.value, s.engine.blocks[block.to_u64()].base)
-        if needs_metrics(value) {
-            w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
-            s.engine.uses_metrics = true
-        }
+        if wants_metrics(prop, value) { s.measure(mut w, value) }
         if is_moved(w, value) {
             apply_moved(mut s, mut w, prop, from, value)
             return .None
         }
-        let fits = apply(mut w.c, prop, value, w.env, mut s.calcs)
+        let fits = if prop.raw == nt.css.prop.MATH_DEPTH { set_depth(mut w, value) } else { apply(mut w.c, prop, value, w.env, mut s.calcs) }
         if !fits || !prop.is_typed() { note_gap(mut ledger, prop, v.value, who.node) }
         return .None
     }
@@ -533,31 +877,25 @@ priv fn apply_text(
 /// Applies a value that a flip changes, or that holds an anchor function.
 priv fn apply_moved(mut s: Styles, mut w: Work, prop: nt.css.PropId, from: nt.css.PropId, v: nt.css.Value) needs { nt.text.Shaper } {
     let value = if w.trying is .Some(t) && t.flip != 0 { flip_value(from.raw, v, t.flip, t.rtl) } else { v.clone() }
-    if has_anchor_function(value) {
-        let whole = absolute(value, w.c.font, w.c.text.line_height, w.env)
-        w.anchored.push(nt.css.PropValue { prop, value: whole.clone() })
-        // Without any anchor the fallbacks count, and without those nothing does.
-        let .Some(plain) = with_anchors(whole, { _n, _a, _s => .None }) else {
-            copy_prop(mut w.c, prop, w.initial)
-            return
-        }
-        value = move plain
-    }
-    let _ = apply(mut w.c, prop, value, w.env, mut s.calcs)
+    if has_anchor_function(value) { apply_anchored(mut s, mut w, prop, value) } else { let _ = apply(mut w.c, prop, value, w.env, mut s.calcs) }
+}
+
+/// Applies a value that holds an anchor function.
+priv fn apply_anchored(mut s: Styles, mut w: Work, prop: nt.css.PropId, v: nt.css.Value) needs { nt.text.Shaper } {
+    let whole = absolute(v, w.c.font, w.c.text.line_height, w.env)
+    w.anchored.push(nt.css.PropValue { prop, value: whole.clone() })
+    // Without any anchor the fallbacks count, and without those nothing does.
+    if with_anchors(whole, { _n, _a, _s => .None }) is .Some(plain) { let _ = apply(mut w.c, prop, plain, w.env, mut s.calcs) } else { copy_prop(mut w.c, prop, w.initial) }
 }
 
 /// Says that a page uses a property without a field, unless something reads it from the rare groups
 /// or it changes nothing that a frame shows. Whoever starts to read one adds it here.
 priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.Value, node: nt.base.NodeId) {
-    if prop.raw == nt.css.prop.CONTENT_VISIBILITY {
-        // `hidden` works. With `auto`, content far from the viewport takes room here and none in Chromium.
-        if value.is_kw(nt.css.kw.AUTO) { ledger.note(.Css, .Visual, "css.content-visibility.auto", node) }
-        return
-    }
+    if prop.raw == nt.css.prop.CONTENT_VISIBILITY { return }
     if value.is_kw(nt.css.kw.NONE) || value.is_kw(nt.css.kw.AUTO) || value.is_kw(nt.css.kw.NORMAL) { return }
     match prop.raw {
         nt.css.prop.CONTENT | nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.INTERACTIVITY | nt.css.prop.USER_SELECT
-        | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.RESIZE
+        | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.WEBKIT_FONT_SMOOTHING | nt.css.prop.RESIZE
         | nt.css.prop.APPEARANCE | nt.css.prop.ZOOM => { }
         // Layout of positioned boxes reads these: see nt.layout's anchored.blood.
         nt.css.prop.ANCHOR_NAME | nt.css.prop.ANCHOR_SCOPE | nt.css.prop.POSITION_ANCHOR | nt.css.prop.POSITION_AREA
@@ -565,10 +903,19 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
         // Lines of text read these.
         nt.css.prop.TEXT_WRAP_STYLE | nt.css.prop.TEXT_OVERFLOW | nt.css.prop.LIST_STYLE_TYPE | nt.css.prop.LIST_STYLE_POSITION
         | nt.css.prop.HYPHENATE_CHARACTER | nt.css.prop.HYPHENATE_LIMIT_CHARS | nt.css.prop.TEXT_JUSTIFY
-        | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING | nt.css.prop.FONT_SIZE_ADJUST => { }
+        | nt.css.prop.TEXT_BOX_TRIM | nt.css.prop.TEXT_BOX_EDGE | nt.css.prop.BASELINE_SOURCE
+        | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING | nt.css.prop.FONT_SIZE_ADJUST
+        | nt.css.prop.FONT_VARIANT_EMOJI | nt.css.prop.FONT_LANGUAGE_OVERRIDE | nt.css.prop.FONT_VARIANT_ALTERNATES => { }
+        // A mix that the grammar left as text is not drawn.
+        nt.css.prop.FONT_PALETTE => {
+            if value is .Func { args, .. } && args.len() < 2 { ledger.note(.Css, .Visual, "css.value.palette-mix", node) }
+        }
         // Layout and painting read these.
         nt.css.prop.CONTAIN | nt.css.prop.CONTAINER_TYPE | nt.css.prop.CONTAIN_INTRINSIC_WIDTH | nt.css.prop.CONTAIN_INTRINSIC_HEIGHT
         | nt.css.prop.FLEX_LINE_COUNT => { }
+        // Layout reads this, but knows no upright letters in vertical text.
+        nt.css.prop.WRITING_MODE => { }
+        nt.css.prop.TEXT_ORIENTATION if value.is_kw(nt.css.kw.MIXED) || value.is_kw(nt.css.kw.SIDEWAYS) => { }
         // Table layout reads these.
         nt.css.prop.BORDER_COLLAPSE | nt.css.prop.TABLE_LAYOUT | nt.css.prop.CAPTION_SIDE
         | nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING | nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING => { }
@@ -627,17 +974,11 @@ pub fn Styles.resolve_pseudos(
     let above = Above { parent: id, after, blockify: if display == .Contents { blockify } else { s.box_of(id).holds_items() }, is_root: false }
     let tag = doc.node(node).name
     s.drop_unmet(doc, names, node, true)
-    if display == .ListItem {
-        let who = Who { node, tag: nt.base.Atom.none(), pseudo: .Marker }
-        collect_sources(mut s.engine, .Marker, 0, 0)
-        let style = compute(mut s, doc, names, mut ledger, who, above).id
-        let content = ""
-        let has = push_content(s, names, node, style, mut ledger, mut content)
-        // An empty content stands for the marker that `list-style-type` gives.
-        if has is .Text | .Normal { out.push(PseudoStyle { node, kind: .Marker, style, content: move content }) }
-    }
-    for (kind, css) in [(Pseudo.Before, nt.css.Pseudo.Before), (Pseudo.After, nt.css.Pseudo.After)] {
-        if !s.engine.has_match(css) { continue }
+    if display.is_list_item() { s.resolve_marker(doc, names, mut ledger, node, .Marker, .Marker, above, mut out) }
+    for (kind, css) in [
+        (Pseudo.Checkmark, nt.css.Pseudo.Checkmark), (Pseudo.Before, nt.css.Pseudo.Before), (Pseudo.After, nt.css.Pseudo.After), (Pseudo.PickerIcon, nt.css.Pseudo.PickerIcon)
+    ] {
+        if !s.engine.has_match(css) || kind is .Checkmark | .PickerIcon && !s.engine.takes_base { continue }
         collect_sources(mut s.engine, css, 0, 0)
         let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, above).id
         if tag == nt.base.names.Q || tag == nt.base.names.BLOCKQUOTE { style = s.with_language_around(doc, node, style) }
@@ -648,6 +989,10 @@ pub fn Styles.resolve_pseudos(
         let content = ""
         if push_content(s, names, node, style, mut ledger, mut content) == .Text {
             out.push(PseudoStyle { node, kind, style, content: move content })
+            if s.box_of(style).display.is_list_item() {
+                let around = Above { parent: style, after: style, blockify: false, is_root: false }
+                s.resolve_marker(doc, names, mut ledger, node, if css == .Before { .BeforeMarker } else { .AfterMarker }, kind.marker(), around, mut out)
+            }
         }
     }
     if tag == nt.base.names.INPUT || tag == nt.base.names.TEXTAREA {
@@ -665,6 +1010,7 @@ pub fn Styles.resolve_pseudos(
         let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .FirstLetter, look: .None }, above).id
         out.push(PseudoStyle { node, kind: .FirstLetter, style, content: "" })
     }
+    if s.engine.takes_base && tag == nt.base.names.SELECT { s.resolve_picker(doc, names, mut ledger, node, id, mut out) }
     if has_parts(tag) { s.resolve_parts(doc, names, mut ledger, node, id, blockify, mut out) }
     if s.layers.contains(node) && has_overlay(s, id) {
         collect_sources(mut s.engine, .Backdrop, 0, 0)
@@ -680,7 +1026,7 @@ pub fn Styles.resolve_pseudos(
         }
     }
     if s.motion.first(node) != 0 {
-        for kind in [Pseudo.Marker, Pseudo.Before, Pseudo.After, Pseudo.Placeholder, Pseudo.Backdrop] {
+        for kind in [Pseudo.Marker, Pseudo.Checkmark, Pseudo.Before, Pseudo.After, Pseudo.PickerIcon, Pseudo.Placeholder, Pseudo.Backdrop, Pseudo.BeforeMarker, Pseudo.AfterMarker] {
             let there = false
             for p in out { if p.kind == kind { there = true } }
             if !there { s.motion.cancel(node, .Some(kind)) }
@@ -688,8 +1034,49 @@ pub fn Styles.resolve_pseudos(
     }
 }
 
+priv fn Styles.resolve_marker(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, node: nt.base.NodeId
+    css: nt.css.Pseudo, kind: Pseudo, above: Above, mut out: Vec<PseudoStyle>
+) needs { nt.text.Shaper } {
+    collect_sources(mut s.engine, css, 0, 0)
+    let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, above).id
+    let content = ""
+    let has = push_content(s, names, node, style, mut ledger, mut content)
+    // An empty content stands for the marker that `list-style-type` gives.
+    if has is .Text | .Normal { out.push(PseudoStyle { node, kind, style, content: move content }) }
+}
+
+priv fn is_marker(p: nt.css.Pseudo) -> bool { p is .Marker | .BeforeMarker | .AfterMarker }
+
 /// Stands for an image among the text that `content` makes.
 pub const IMAGE_IN_CONTENT: str = "\u{fffc}"
+
+/// Whether a part of `content` is an image. `none` in it isn't.
+pub fn is_image(v: nt.css.Value) -> bool {
+    if v is .Url(_) { return true }
+    v is .Func { name, .. } && name.raw is nt.css.kw.IMAGE_SET | nt.css.kw.LINEAR_GRADIENT | nt.css.kw.REPEATING_LINEAR_GRADIENT | nt.css.kw.WEBKIT_LINEAR_GRADIENT
+        | nt.css.kw.WEBKIT_REPEATING_LINEAR_GRADIENT | nt.css.kw.RADIAL_GRADIENT | nt.css.kw.REPEATING_RADIAL_GRADIENT | nt.css.kw.CONIC_GRADIENT | nt.css.kw.REPEATING_CONIC_GRADIENT
+}
+
+/// Whether `content` is one image, which stands for all that is in an element. ShouldUseContentDataForElement in Blink.
+pub fn Styles.is_replaced(s: Styles, id: nt.base.StyleId) -> bool {
+    if s.style(id).rare == 0 { return false }
+    let .Some(v) = s.rare_of(id).get(nt.css.prop.CONTENT) else { return false }
+    // What follows a slash is for screen readers.
+    if v is .List { items, .. } { items.len() > 1 && is_image(items[0]) && items[1] is .Slash } else { is_image(v) }
+}
+
+/// The style of an image that `content` makes in a generated box. A drawn one fills that box.
+pub fn Styles.content_image(mut s: Styles, parent: nt.base.StyleId, fills: bool) -> nt.base.StyleId {
+    let id = s.anonymous(parent, .Inline)
+    if !fills { return id }
+    let box = BoxGroup.initial()
+    box.display = .Inline
+    box.width = .Percent(100.0)
+    box.height = .Percent(100.0)
+    let row = s.add_box(move box)
+    s.add(Style { box: row, ..s.style(id) })
+}
 
 @derive(Copy, Eq)
 priv enum Content { Normal, None, Text }
@@ -722,8 +1109,7 @@ priv fn push_part(v: nt.css.Value, node: nt.base.NodeId, mut ledger: nt.base.Led
         }
         // Layout counts these in document order: `nt.layout.Lists`.
         .Func { name, .. } if name.raw == nt.css.kw.COUNTER || name.raw == nt.css.kw.COUNTERS => {}
-        .Url(_) => { out.push(IMAGE_IN_CONTENT) }
-        .Func { name, .. } if name.raw == nt.css.kw.IMAGE_SET => { out.push(IMAGE_IN_CONTENT) }
+        x if is_image(x) => { out.push(IMAGE_IN_CONTENT) }
         .Func { name, .. } => { ledger.note(.Css, .Visual, "css.content.${name}", node) }
         _ => { ledger.note(.Css, .Visual, "css.content.image", node) }
     }

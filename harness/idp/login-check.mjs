@@ -23,6 +23,8 @@ rmSync(root, { recursive: true, force: true });
 mkdirSync(root, { recursive: true });
 const env = { ...process.env, NOSFERATAB_HOME: path.join(root, 'vault'), PWD: root };
 let failed = 0;
+// Nothing here takes a minute, so whatever still waits then never ends.
+setTimeout(() => { console.log('FAIL  no end after 5 minutes, see the last line above'); for (const p of running) p.kill('SIGKILL'); process.exit(1) }, 300_000).unref();
 const check = (name, good, detail = '') => {
   console.log((good ? 'ok    ' : 'FAIL  ') + name + (good ? '' : `: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`));
   if (!good) failed++;
@@ -180,8 +182,12 @@ await agent.over;
 // Hands and eyes, on a page that tells what it got
 
 const states = [];
-let cookies = [];
+let cookies = [], sent = [];
 const own = http.createServer((q, r) => {
+  // A form without a script, in a frame of another origin.
+  if (q.url === '/around') return r.end(`<!doctype html><title>around</title><style>body{margin:0}iframe{position:absolute;left:50px;top:40px;border:0}</style><iframe width=400 height=200 src="${home.replace('127.0.0.1', 'localhost')}form"></iframe>`);
+  if (q.url === '/form') return r.end('<!doctype html><style>body{margin:0}input,button{position:absolute;left:20px;top:20px;width:200px;height:30px}button{top:70px}</style><form method=post action=/sent><input name=pass type=password><button>Go</button></form>');
+  if (q.url === '/sent') { let s = ''; q.on('data', d => s += d); q.on('end', () => { sent.push(s); r.end('<!doctype html><script>top.location = "/next"</script>') }); return }
   if (q.method === 'POST') { let s = ''; q.on('data', d => s += d); q.on('end', () => { states.push(JSON.parse(s)); r.end('{}') }); return }
   if (q.url === '/gone') return q.socket.destroy();
   cookies.push(q.headers.cookie || '');
@@ -285,6 +291,18 @@ await until(() => cookies.length);
 check('the next browser has the cookie', cookies[0] === 'visited=1', cookies);
 again.kill('SIGTERM');
 check('a stop from outside is a good end too', await again.over === 0, again.said);
+const inside = await start('login', home + 'around', '--profile', 'hands');
+const w = await look(inside.address);
+await until(async () => await w.locator('#title').textContent() === 'around');
+await w.waitForTimeout(300);
+await click(w, { x: 70, y: 60, width: 200, height: 30 });
+await w.keyboard.type('made up');
+await w.waitForTimeout(100);
+await shot(w, 'frame');
+await click(w, { x: 70, y: 110, width: 200, height: 30 });
+check('a form in a frame of another site takes what a person types, and the browser sends it', await until(() => sent[0]) === 'pass=made+up', sent);
+await w.locator('#done').click();
+await inside.over;
 if (process.platform === 'linux') {
   const orphan = await start('login', home, '--profile', 'hands');
   process.kill(Number(execFileSync('pgrep', ['-P', orphan.pid])), 'SIGKILL');

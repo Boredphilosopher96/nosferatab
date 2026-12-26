@@ -24,8 +24,13 @@ typedef struct {
   uint32_t rtl;
   uint32_t script; /* ISO 15924 tag */
   uint32_t start, end;
-  uint32_t ignore_vs; /* 0 answers with glyph UINT32_MAX for a variation that the font lacks */
+  uint32_t vs; /* one of nt_hb_vs */
+  uint32_t upright; /* letters stand above each other: advances go down, dx and dy are physical */
+  float ascent, descent; /* rounded, for upright letters of a font without vertical metrics */
 } nt_hb_run;
+/* What to do about variation selectors. All but NT_HB_VS_IGNORE answer with glyph UINT32_MAX for a
+ * presentation that the font lacks. The last three also ask for one where the text has no selector. */
+enum nt_hb_vs { NT_HB_VS_STRICT, NT_HB_VS_IGNORE, NT_HB_VS_TEXT, NT_HB_VS_EMOJI, NT_HB_VS_UNICODE };
 
 /* Shapes text[start..end]; the rest is context. Advances and bounds come from Skia, with the
  * settings that will draw the glyphs, as in Blink. */
@@ -35,6 +40,11 @@ NT_API int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len
 /* The glyph by the font's own character map, 0 when absent. CoreText also answers for characters that the
    map lacks, such as U+2010 with the glyph of "-", and shaping would then not find them. */
 NT_API uint32_t nt_hb_char_glyph(uint32_t font, uint32_t codepoint);
+
+/* The colors of one palette of the font, as 0xRRGGBBAA, and their number. */
+NT_API uint32_t nt_hb_palette(uint32_t font, uint32_t palette, uint32_t *out, size_t cap);
+/* The first palette that the font calls right for a light, or only for a dark background, or -1. */
+NT_API int32_t nt_hb_themed_palette(uint32_t font, uint32_t dark);
 
 /* Whether the font has this substitution for the script, both as tags, as in Blink's
  * OpenTypeCapsSupport. */

@@ -7,6 +7,8 @@ pub struct Local {
     pub mime: str
     /// From the type's `charset` parameter, or empty.
     pub charset: str
+    /// The whole type for `Content-Type`.
+    pub kind: str
 }
 
 /// What a server would send for this file name. Chromium's list is longer; the rest is
@@ -45,60 +47,99 @@ pub fn Url.file_path(u: Url) -> str {
     out
 }
 
+/// The bytes of a regular file, or of a link to one. Reading a pipe could wait forever, `/dev/zero` never
+/// ends, and `/dev/stdin` belongs to whoever drives the browser.
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if about.kind != .File { fail std.sys.io(.Invalid, "only regular files can be read") }
+    if about.len > MAX_BODY { fail std.sys.io(.Invalid, "the file is larger than 1 GB") }
+    std.sys.Fs.read(path)?
+}
+
 /// `None` for a scheme that needs the network. An error is a short reason, as in `Event.Failed`.
 pub fn load_local(u: Url) -> Option<Result<Local, str>> needs { std.sys.Fs } {
     if u.scheme == "file" {
         let path = u.file_path()
-        let bytes: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        let bytes: Result<Vec<u8>, std.sys.IoError> = try read_file(path)
         return match move bytes {
-            .Ok(b) => .Some(.Ok(Local { bytes: move b, mime: mime_of_path(path), charset: "" }))
+            .Ok(b) => {
+                // As in Chromium, a name that says nothing leaves it to the first bytes.
+                let mime = mime_of_path(path)
+                if mime == "application/octet-stream" { mime = "" }
+                .Some(.Ok(Local { bytes: move b, mime: mime.clone(), charset: "", kind: move mime }))
+            }
             .Err(e) => .Some(.Err(if e.kind == .NotFound { "net::ERR_FILE_NOT_FOUND" } else { "net::ERR_ACCESS_DENIED" }))
         }
     }
     if u.scheme == "data" { return .Some(load_data(u)) }
     if u.scheme == "about" && u.path != "blank" { return .Some(.Err("net::ERR_INVALID_URL")) }
-    if u.scheme == "about" { return .Some(.Ok(Local { bytes: [], mime: "text/html", charset: "utf-8" })) }
+    if u.scheme == "about" { return .Some(.Ok(Local { bytes: [], mime: "text/html", charset: "utf-8", kind: "text/html;charset=utf-8" })) }
     .None
 }
 
 priv fn local_blob(b: Option<Local>) -> Option<Result<Local, str>> {
-    match b { .Some(l) => .Some(.Ok(Local { bytes: l.bytes.clone(), mime: l.mime.clone(), charset: "" })), .None => .Some(.Err("net::ERR_FILE_NOT_FOUND")) }
+    match b { .Some(l) => .Some(.Ok(Local { bytes: l.bytes.clone(), mime: l.mime.clone(), charset: "", kind: l.mime.clone() })), .None => .Some(.Err("net::ERR_FILE_NOT_FOUND")) }
 }
 
 /// https://fetch.spec.whatwg.org/#data-url-processor
-priv fn load_data(u: Url) -> Result<Local, str> {
-    let whole = u.path.clone()
-    whole.push(u.query)
+fn load_data(u: Url) -> Result<Local, str> {
+    let whole = Url { fragment: "", ..u.clone() }.href()
     let comma = whole.find(",") ?? whole.len()
     if comma == whole.len() { return .Err("net::ERR_INVALID_URL") }
     let body = percent_decoded(std.bytes.of_str(whole)[comma + 1..])
-    let mime = ""
-    let charset = ""
-    let is_base64 = false
-    let head: str = whole[0..comma].clone()
-    let parts = head.split(";")
-    for i in 0..parts.len() {
-        let part = lower(parts[i].trim())
-        if i == 0 { mime = move part }
-        else if part == "base64" && i + 1 == parts.len() { is_base64 = true }
-        else if part.starts_with("charset=") { charset = part[8..].clone() }
-    }
-    if !mime.contains("/") {
-        mime = "text/plain"
-        if charset.is_empty() { charset = "us-ascii" }
-    }
+    let head: str = whole[5..comma].trim()
+    let last = head.rfind(";") ?? head.len()
+    let is_base64 = last < head.len() && head[last + 1..].trim().eq_ignore_ascii_case("base64")
+    if is_base64 { head = head[0..last].clone() }
+    if head.starts_with(";") { head = "text/plain$head" }
+    let kind = Mime.parse(head) ?? Mime { essence: "text/plain", parameters: [Header { name: "charset", value: "US-ASCII" }] }
     if is_base64 {
-        let packed: Vec<u8> = []
-        for c in body {
-            if c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != 12 && c != '=' { packed.push(c) }
-        }
-        let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(packed, .Standard, .Lenient)
-        return match move decoded {
-            .Ok(b) => .Ok(Local { bytes: move b, mime: move mime, charset: move charset })
-            .Err(_) => .Err("net::ERR_INVALID_URL")
-        }
+        let Option.Some(decoded) = forgiving_base64(body) else { return .Err("net::ERR_INVALID_URL") }
+        body = move decoded
     }
-    .Ok(Local { bytes: move body, mime: move mime, charset: move charset })
+    .Ok(Local { bytes: move body, mime: kind.essence.clone(), charset: lower(std.bytes.of_str(find_header(kind.parameters, "charset") ?? "")), kind: kind.text() })
+}
+
+/// https://infra.spec.whatwg.org/#forgiving-base64-decode
+priv fn forgiving_base64(text: [u8]) -> Option<Vec<u8>> {
+    let packed: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text { if c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != 12 { packed.push(c) } }
+    if packed.len() % 4 == 0 {
+        for _ in 0..2 { if !packed.is_empty() && packed[packed.len() - 1] == '=' { packed.truncate(packed.len() - 1) } }
+    }
+    if packed.len() % 4 == 1 { return .None }
+    for c in packed { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '/') { return .None } }
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(packed, .Standard, .Lenient)
+    match move decoded { .Ok(b) => .Some(move b), .Err(_) => .None }
+}
+
+/// The part of a blob that a `Range` header asks for, as its first byte and the one after its last.
+/// https://fetch.spec.whatwg.org/#simple-range-header-value
+priv fn blob_range(value: str, size: u64) -> Option<(u64, u64)> {
+    let s = std.bytes.of_str(value)
+    if !value.starts_with("bytes") { return .None }
+    let at: u64 = 5
+    while at < s.len() && (s[at] == ' ' || s[at] == '\t') { at += 1 }
+    if at == s.len() || s[at] != '=' { return .None }
+    let rest: Vec<u8> = []
+    let blank = false
+    for c in s[at + 1..] {
+        if c == ' ' || c == '\t' {
+            blank = !rest.is_empty()
+            continue
+        }
+        // Blank space may stand around a number but not inside one.
+        if blank && c != '-' && rest[rest.len() - 1] != '-' { return .None }
+        blank = false
+        rest.push(c)
+    }
+    let dash = index_from(rest, 0, '-')
+    if dash == rest.len() { return .None }
+    let (from, to) = (digits(rest[0..dash]), digits(rest[dash + 1..]))
+    let (a, b) = if dash == 0 { (size.saturating_sub(to ?? 0), size) }
+        else { (from ?? size, if dash + 1 == rest.len() { size } else { std.num.min((to ?? 0) + 1, size) }) }
+    if dash > 0 && from.is_none() || dash + 1 < rest.len() && to.is_none() || dash == 0 && to.is_none() || a >= b { return .None }
+    .Some((a, b))
 }
 
 pub fn percent_decoded(s: [u8]) -> Vec<u8> {

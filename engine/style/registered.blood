@@ -10,6 +10,8 @@ pub struct Registered {
     pub initial: Option<str>
     /// The row of `initial` in the page's table of values.
     pub row: Option<u32>
+    /// The initial value as written, if it depends on the viewport.
+    pub raw: Option<str> = .None
 }
 
 /// The registrations of a page, sorted by name.
@@ -35,8 +37,12 @@ pub fn Registry.find(r: Registry, name: nt.base.Atom) -> Option<u64> {
 
 /// Takes what the sheets registered, the last of each name wins. Cascade layers do not reorder these yet.
 /// Answers whether something changed.
-pub fn Registry.set(mut r: Registry, move all: Vec<Registered>, mut texts: Table<str>) -> bool {
-    for x in r.scripted { all.push(x.clone()) }
+pub fn Registry.set(mut r: Registry, move all: Vec<Registered>, mut texts: Table<str>, env: Env) -> bool needs { nt.text.Shaper } {
+    for x in r.scripted {
+        let now = x.clone()
+        if x.raw is .Some(text) && x.syntax is .Some(syntax) && syntax.read(text) is .Some(v) { now.initial = .Some(computed_text(syntax, v, FontGroup.initial(), .Normal, env)) }
+        all.push(move now)
+    }
     all.sort_by({ (a: Registered, b: Registered) -> Ordering => a.name.raw.cmp(b.name.raw) })
     let next: Vec<Registered> = []
     for x in move all {
@@ -69,52 +75,45 @@ pub fn Registry.passed_on(mut r: Registry, mut vars: Table<Vars>, row: u32) -> u
     let at = row.to_u64()
     while r.given.len() <= at { r.given.push(0) }
     if r.given[at] != 0 { return r.given[at] - 1 }
-    let from = vars.row(row).to_owned()
-    let out = Vars.initial()
-    let i: u64 = 0
+    let changes: Vec<VarChange> = []
     for x in r.all {
-        while i < from.names.len() && from.names[i].raw < x.name.raw {
-            out.names.push(from.names[i])
-            out.texts.push(from.texts[i])
-            i += 1
-        }
-        let set: Option<u32> = .None
-        if i < from.names.len() && from.names[i] == x.name {
-            if x.inherits { set = .Some(from.texts[i]) }
-            i += 1
-        }
-        if set.is_none() { set = x.row }
-        if set is .Some(t) {
-            out.names.push(x.name)
-            out.texts.push(t)
-        }
+        let has = var_of(vars, row, x.name)
+        let gets = if x.inherits && has.is_some() { has } else { x.row }
+        if gets != has { changes.push(VarChange { name: x.name, text: gets ?? UNSET }) }
     }
-    while i < from.names.len() {
-        out.names.push(from.names[i])
-        out.texts.push(from.texts[i])
-        i += 1
-    }
-    let done = vars.put(move out)
+    let done = put_over(mut vars, row, changes)
     r.given[at] = done + 1
     done
 }
 
 /// What an `@property` rule registers. `None` when it lacks a descriptor that it needs, or its initial
 /// value doesn't fit the syntax or depends on the element.
-pub fn read_property(sheet: nt.css.Sheet, rule: u32, mut names: nt.base.Atoms, env: Env) -> Option<Registered> needs { nt.text.Shaper } {
+pub fn read_property(sheet: nt.css.Sheet, rule: u32, mut names: nt.base.Atoms, env: Env, base: Option<nt.net.Url>) -> Option<Registered> needs { nt.text.Shaper } {
+    let found = described(sheet, rule)?
+    let made: Result<Registered, Refusal> = try registration(names.intern(found.name), found.inherits, found.syntax, found.initial, env, base)
+    made.ok()
+}
+
+/// What an `@property` rule says. `source` is its syntax as written.
+pub struct Described { pub name: str, pub syntax: nt.css.Syntax, pub source: str, pub inherits: bool, pub initial: Option<str> }
+
+/// `None` for a rule that Chromium drops. StyleRuleProperty::MaybeCreate and ConsumePropertyRule.
+pub fn described(sheet: nt.css.Sheet, rule: u32) -> Option<Described> {
     let text: view str = sheet.text
     let r = sheet.rules[rule.to_u64()]
-    let syntax: Option<nt.css.Syntax> = .None
+    let syntax: Option<(nt.css.Syntax, str)> = .None
     let inherits: Option<bool> = .None
     let initial: Option<str> = .None
     for i in r.decls.start.to_u64()..r.decls.end.to_u64() {
         let d = sheet.decls[i]
+        if d.is_important() { continue }
         let value = parts_of(text, d.value)
-        // A value that is not valid leaves the one before it.
+        // A syntax or `inherits` that is not valid leaves the one before it.
         match std.text.ascii_lower_str(nt.css.decl_name(text, d)) {
             "syntax" => {
                 if value.len() == 1 && value[0].token.kind == .String {
-                    if nt.css.Syntax.parse(nt.css.text_of(text, value[0].token)) is .Some(s) { syntax = .Some(move s) }
+                    let source = nt.css.text_of(text, value[0].token)
+                    if nt.css.Syntax.parse(source) is .Some(s) { syntax = .Some((move s, move source)) }
                 }
             }
             "inherits" => {
@@ -127,11 +126,11 @@ pub fn read_property(sheet: nt.css.Sheet, rule: u32, mut names: nt.base.Atoms, e
             _ => { }
         }
     }
-    let .Some(syntax) = syntax else { return .None }
-    let .Some(inherits) = inherits else { return .None }
-    let name = names.intern(property_name(text, r.prelude)?)
-    let made: Result<Registered, Refusal> = try registration(name, inherits, syntax, initial, env)
-    made.ok()
+    let (syntax, source) = syntax?
+    let name = property_name(text, r.prelude)?
+    let checked: Result<Option<nt.css.Value>, Refusal> = try initial_of(syntax, initial)
+    if checked is .Err(_) { return .None }
+    .Some(Described { name, syntax: move syntax, source: move source, inherits: inherits?, initial: move initial })
 }
 
 /// Why a property was not registered.
@@ -158,27 +157,36 @@ pub fn Styles.register(mut s: Styles, mut names: nt.base.Atoms, name: view str, 
     let atom = names.intern(name)
     for x in s.engine.known.scripted { if x.name == atom { fail .Taken } }
     let .Some(syntax) = nt.css.Syntax.parse(syntax) else { fail .Syntax }
-    let trimmed = initial.clone().map({ move t => t.trim().clone() })
-    s.engine.known.scripted.push(registration(atom, inherits, syntax, trimmed, s.engine.env)?)
+    s.engine.known.scripted.push(registration(atom, inherits, syntax, initial, s.engine.env, s.engine.base)?)
     s.engine.stale = true
 }
 
-priv fn registration(name: nt.base.Atom, inherits: bool, syntax: nt.css.Syntax, initial: Option<str>, env: Env) -> Registered
+priv fn registration(name: nt.base.Atom, inherits: bool, syntax: nt.css.Syntax, initial: Option<str>, env: Env, base: Option<nt.net.Url>) -> Registered
     needs { nt.text.Shaper } fails { Refusal }
 {
+    let .Some(value) = initial_of(syntax, initial)? else {
+        return Registered { name, inherits, syntax: .None, initial: initial.clone().map({ move t => t.trim().clone() }), row: .None }
+    }
+    if syntax.has_address() { value = with_base(value, base) }
+    let varies = has_length(value, { u => u.scale() == 0.0 })
+    let done = computed_text(syntax, value, FontGroup.initial(), .Normal, env)
+    Registered { name, inherits, syntax: .Some(syntax.clone()), initial: .Some(move done), row: .None, raw: if varies { initial.clone() } else { .None } }
+}
+
+/// The initial value read by the syntax, or `None` for `*`, whose values have no type.
+priv fn initial_of(syntax: nt.css.Syntax, initial: Option<str>) -> Option<nt.css.Value> fails { Refusal } {
     if syntax.is_universal() {
         if initial is .Some(t) {
             if !nt.css.is_any_value(t) || wide_keyword(t).is_some() { fail .Unfit }
             if has_substitution(t) { fail .Dependent }
         }
-        return Registered { name, inherits, syntax: .None, initial: initial.clone(), row: .None }
+        return .None
     }
-    let .Some(text) = initial.clone() else { fail .NoInitial }
+    let .Some(text) = initial else { fail .NoInitial }
     // A value with `var()` is of no syntax.
     let .Some(value) = syntax.read(text) else { fail .Unfit }
     if !is_independent(value) { fail .Dependent }
-    let initial = computed_text(syntax, value, FontGroup.initial(), .Normal, env)
-    Registered { name, inherits, syntax: .Some(syntax.clone()), initial: .Some(move initial), row: .None }
+    .Some(move value)
 }
 
 priv fn property_name(text: view str, prelude: nt.css.Span) -> Option<str> {
@@ -189,13 +197,30 @@ priv fn property_name(text: view str, prelude: nt.css.Span) -> Option<str> {
 /// The computed value of a registered property as text, which is also what `var()` puts in.
 pub fn computed_text(syntax: nt.css.Syntax, value: nt.css.Value, font: FontGroup, line: LineHeight, env: Env) -> str needs { nt.text.Shaper } {
     let out = ""
-    if syntax.has_image() { nt.css.write_value(value, mut out) }
-    else {
-        let done = absolute(value, font, line, env)
-        if syntax.is_whole() { done = rounded(done) }
-        nt.css.write_value(nt.css.resolve_color(done, .None, env.dark) ?? done, mut out)
-    }
+    nt.css.write_value(computed_registered(syntax, value, font, line, env), mut out)
     out
+}
+
+pub fn computed_registered(
+    syntax: nt.css.Syntax, value: nt.css.Value, font: FontGroup, line: LineHeight, env: Env
+) -> nt.css.Value needs { nt.text.Shaper } {
+    if syntax.has_image() { return value.clone() }
+    let done = absolute(value, font, line, env)
+    if syntax.is_whole() { done = rounded(done) }
+    with_colors(done, .None, env.dark)
+}
+
+/// `v` with the colors in it resolved. With `ink`, `currentcolor` is one of them.
+pub fn with_colors(v: nt.css.Value, ink: Option<nt.css.Value>, dark: bool) -> nt.css.Value {
+    match v {
+        .List { sep, items } if sep == .Space || sep == .Comma => {
+            let out: Vec<nt.css.Value> = []
+            for i in items { out.push(with_colors(i, ink, dark)) }
+            .List { sep, items: out }
+        }
+        .Kw(_) | .Func { .. } => nt.css.resolve_color(v, ink, dark) ?? v.clone()
+        _ => v.clone()
+    }
 }
 
 /// Math in an `<integer>` can give a fraction.
@@ -212,7 +237,7 @@ priv fn rounded(v: nt.css.Value) -> nt.css.Value {
 }
 
 /// Whether a length in `v` has a unit for which `counts` is true.
-priv fn has_length(v: nt.css.Value, counts: (nt.css.Unit) -> bool) -> bool {
+fn has_length(v: nt.css.Value, counts: (nt.css.Unit) -> bool) -> bool {
     match v {
         .Num { unit, .. } => unit.kind() == .Length && counts(unit)
         .List { items, .. } => {
@@ -227,10 +252,21 @@ priv fn has_length(v: nt.css.Value, counts: (nt.css.Unit) -> bool) -> bool {
     }
 }
 
-/// Blink's IsComputationallyIndependent.
-priv fn is_independent(v: nt.css.Value) -> bool { !has_length(v, { u => u.scale() == 0.0 }) }
+/// Blink's IsComputationallyIndependent. The viewport is the same for all elements.
+priv fn is_independent(v: nt.css.Value) -> bool { !has_length(v, { u => u.scale() == 0.0 && !is_of_viewport(u) }) }
+
+priv fn is_of_viewport(u: nt.css.Unit) -> bool {
+    match u {
+        .Vw | .Vh | .Vi | .Vb | .Vmin | .Vmax | .Svw | .Svh | .Svi | .Svb | .Svmin | .Svmax | .Lvw | .Lvh | .Lvi | .Lvb | .Lvmin | .Lvmax
+        | .Dvw | .Dvh | .Dvi | .Dvb | .Dvmin | .Dvmax => true
+        _ => false
+    }
+}
 
 /// Whether a value depends on the font of its own element.
 pub fn needs_font(v: nt.css.Value, is_root: bool) -> bool {
     has_length(v, { u => u is .Em | .Ex | .Ch | .Cap | .Ic | .Lh | .QuirkyEm || is_root && u is .Rem | .Rex | .Rch | .Rcap | .Ric | .Rlh })
 }
+
+/// Whether a value depends on the height of the element's own lines.
+pub fn needs_line(v: nt.css.Value, is_root: bool) -> bool { has_length(v, { u => u == .Lh || is_root && u == .Rlh }) }

@@ -41,6 +41,8 @@ fn Crew.attend(mut c: Crew, hosts: nt.script.Hosts, net: nt.tls.Transport)
     }
 }
 
+fn Crew.has_workers(c: Crew) -> bool { c.threads.len_linear() > 0 }
+
 /// A script without an end would never see that it is over. One that begins just now can miss the word,
 /// so say it until the worker has ended.
 priv fn Crew.stop(mut c: Crew) needs { nt.v8.Native } {
@@ -198,6 +200,7 @@ priv fn run_worker(s: Scripting, net: nt.tls.Transport, client: u32, bench: u64,
             let n = std.sys.Poll.wait(mut bell, mut ready, left)?
             if sleeps_long && n == 0 {
                 s.runtime.collect()
+                s.runtime.empty_pool()
                 is_tidy = true
             }
             is_shy = ready.any({ e => e.token.raw == WORKER_NETWORK })
@@ -205,4 +208,64 @@ priv fn run_worker(s: Scripting, net: nt.tls.Transport, client: u32, bench: u64,
     }
     let _ = try std.sys.Poll.close(mut bell)
     is_whole
+}
+
+/// Passes calls from the threads of workers on to their lane. A lane waits with nt.poll, and what a script
+/// does may only use the wakers of the standard library, which can't end that. The thread for it starts
+/// with the first worker.
+linear struct Messenger {
+    waker: std.sys.Waker
+    to: (nt.poll.Waker, nt.poll.Waker)
+    poller: Option<std.sys.Poller>
+    is_over: std.sync.Shared<std.sync.Mutex<bool>>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+/// A lane sleeps in one of two places.
+fn Messenger.open(first: nt.poll.Waker, second: nt.poll.Waker) -> Messenger needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: WORKER_BELL })?
+    Messenger { waker: move waker, to: (first, second), poller: .Some(move poller), is_over: std.sync.Shared.new_mutex<bool>(false), threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+fn Messenger.caller(m: Messenger) -> nt.net.Caller { nt.net.Caller.open(m.waker.share(), m.waker.share()) }
+
+/// Calls that came before wait for it.
+fn Messenger.start(mut m: Messenger) needs { std.sys.Poll, std.sys.Threads, nt.poll.Native } {
+    let .Some(poller) = std.mem.replace(mut m.poller, .None) else { return }
+    let options = std.sys.Thread.Options { name: .Some("messenger"), stack_bytes: .Some(PORTER_STACK_BYTES) }
+    match std.sys.Thread.spawn((move poller, m.is_over.share(), m.to), options, { move a => carry(move a) }) {
+        .Ok(t) => m.threads.push_linear(move t)
+        .Err(e) => {
+            let (poller, is_over, _) = move e.arg
+            m.poller = .Some(move poller)
+            std.sync.Shared.release_mutex(move is_over)
+        }
+    }
+}
+
+/// Close the callers first, and the lane's own places to sleep after.
+fn Messenger.close(move m: Messenger) needs { std.sys.Poll } {
+    let Messenger { waker, to: _, poller, is_over, threads } = move m
+    is_over.with_mutex({ mut b => b = true })
+    waker.wake()
+    Vec.drain_with(move threads) { move t => t.join() }
+    waker.release()
+    if move poller is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
+    std.sync.Shared.release_mutex(move is_over)
+}
+
+priv fn carry(move from: (std.sys.Poller, std.sync.Shared<std.sync.Mutex<bool>>, (nt.poll.Waker, nt.poll.Waker))) needs { std.sys.Poll, nt.poll.Native } {
+    let (poller, is_over, to) = move from
+    let rung: Vec<std.sys.PollEvent> = []
+    while true {
+        rung.clear()
+        let done: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut rung, .None)
+        // Both, since the lane may move from one place to the other just now.
+        to.0.wake()
+        to.1.wake()
+        if done is .Err(_) || is_over.with_mutex({ mut b => b }) { break }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sync.Shared.release_mutex(move is_over)
 }

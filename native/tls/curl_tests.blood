@@ -135,6 +135,100 @@ test "http" {
     }
 }
 
+/// What a page gets when the server's answer is `text`, where `|` ends a line.
+fn answer(server: Server, kind: str, id: u32, text: str) -> Got needs { nt.net.Fetcher } {
+    get(id, "${server.http}/$kind/${text.replace("%", "%25").replace(" ", "%20").replace("|", "%0D%0A")}")
+}
+
+test "answers are read as HTTP/1.1 has it" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t, 0) } {
+            let id: u32 = 0
+            for (text, body) in [
+                ("HTTP/1.1 200 OK|Content-Length: 5||hello", "hello")
+                ("HTTP/1.1 200 |content-length:5||hello", "hello")
+                ("HTTP/1.1 200 OK|Transfer-Encoding: chunked||5|hello|00;x=1|After: 1||", "hello")
+                ("HTTP/1.1 200 OK|Content-Length: 1|Transfer-Encoding: chunked||3|hel|2|lo|0||", "hello")
+                ("HTTP/1.1 100 Continue||HTTP/1.1 103 Early Hints|Link: x|Content-Length: 9||HTTP/1.1 200 OK|Content-Length: 5||hello", "hello")
+                ("HTTP/1.1 204 No Content|Content-Length: 5||", "")
+                ("HTTP/1.1 200 OK|Content-Length: 0||", "")
+            ] {
+                for kind in ["say", "drip", "last"] {
+                    id += 1
+                    let got = answer(server, kind, id, text)
+                    assert got.reason == "" && got.body == std.bytes.of_str(body)
+                    assert got.status == 200 || got.status == 204
+                }
+            }
+            // Without a length, the end of the connection is the end of the body.
+            for kind in ["last", "drip"] {
+                assert answer(server, kind, 30, "HTTP/1.1 200 OK||hello").body == std.bytes.of_str("hello")
+                assert answer(server, kind, 31, "HTTP/1.0 200 OK|Content-Length: x||hello").body == std.bytes.of_str("hello")
+            }
+            assert answer(server, "say", 32, "HTTP/1.1 200 OK|Connection: Close|Content-Length: 2||ok").reason == ""
+            assert get(33, "${server.http}/hello").timing.connect >= 0.0
+            // What follows an answer belongs to nobody.
+            assert answer(server, "say", 34, "HTTP/1.1 200 OK|Content-Length: 2||ok and more").body == std.bytes.of_str("ok")
+            assert get(35, "${server.http}/hello").body == std.bytes.of_str("hello")
+            // The server hangs up between two requests, and nobody notices.
+            for k in 40u32..50 {
+                assert answer(server, "drop", k, "HTTP/1.1 200 OK|Content-Length: 2||ok").body == std.bytes.of_str("ok")
+                assert get(k + 10, "${server.http}/hello").reason == ""
+            }
+            for path in ["gzip", "deflate", "bare"] { assert get(61, "${server.http}/$path").body.len() == 10_000 }
+            for (text, reason) in [
+                ("HTTP/1.1 200 OK|Content-Length: 5||hel", "net::ERR_CONTENT_LENGTH_MISMATCH")
+                ("HTTP/1.1 200 OK|Content-Length: 5|Content-Length: 6||hello", "net::ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH")
+                ("HTTP/1.1 200 OK|Transfer-Encoding: chunked||5|hel", "net::ERR_INCOMPLETE_CHUNKED_ENCODING")
+                ("HTTP/1.1 200 OK|Transfer-Encoding: chunked||5|hello0||", "net::ERR_INVALID_CHUNKED_ENCODING")
+                ("HTTP/1.1 200 OK|Transfer-Encoding: chunked||fffffffffffffffff|", "net::ERR_INVALID_CHUNKED_ENCODING")
+                ("HTTP/1.1 200 OK|Content-Encoding: gzip||hello", "net::ERR_CONTENT_DECODING_FAILED")
+                ("SSH-2.0-OpenSSH_9.6|", "net::ERR_INVALID_HTTP_RESPONSE")
+                ("HTTP/1.1 200 OK|Content-", "net::ERR_EMPTY_RESPONSE")
+                ("", "net::ERR_EMPTY_RESPONSE")
+            ] { assert answer(server, "last", 70, text).reason == reason }
+            // Only libcurl could know this one.
+            assert get(71, "${server.http}/unasked").reason == "net::ERR_CONTENT_DECODING_FAILED"
+            assert get(72, "${server.http}").status == 200
+            // More than the socket takes at once.
+            let post = plain(73, "PUT", "${server.http}/echo")
+            post.body = Vec.filled<u8>(8 << 20, 'y')
+            nt.net.Fetcher.start(move post)
+            assert finish(73).body.len() > 8 << 20
+        }
+        t.close()
+    }
+}
+
+test "seven requests share six connections" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t, 0) } {
+            let start = std.perf.now_ns()
+            for id in 1u32..=7 { nt.net.Fetcher.start(plain(id, "GET", "${server.http}/slow")) }
+            let done: u64 = 0
+            let old: u64 = 0
+            while done < 7 && std.perf.now_ns() - start < 10_000_000_000 {
+                let events: Vec<nt.net.Event> = []
+                nt.net.Fetcher.poll(100_000_000, mut events)
+                for e in events {
+                    if e is .Finished { timing, .. } {
+                        done += 1
+                        if timing.connect < 0.0 { old += 1 }
+                    }
+                }
+            }
+            assert done == 7 && old == 1
+            // The seventh waited for one of the others, which take a second.
+            assert std.perf.now_ns() - start > 1_900_000_000
+        }
+        t.close()
+    }
+}
+
 test "a slow answer holds up no other" {
     provide { std.sys.Host, Native } {
         let server = start_server()?
@@ -171,6 +265,41 @@ test "failures have Chromium's names" {
             nt.net.Fetcher.start(move smuggled)
             assert finish(5).reason == "net::ERR_INVALID_ARGUMENT"
             assert get(6, "ftp://localhost/").reason == "net::ERR_UNKNOWN_URL_SCHEME"
+            assert get(7, "${server.http}/headers").reason == "net::ERR_RESPONSE_HEADERS_TOO_BIG"
+            assert get(8, "${server.http}/trailers").reason == "net::ERR_RESPONSE_HEADERS_TOO_BIG"
+        }
+        t.close()
+    }
+}
+
+test "a held download waits at the server, and others go on" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t, 0) } {
+            let id = nt.net.RequestId { raw: 1 }
+            nt.net.Fetcher.start(plain(1, "GET", "${server.http}/big"))
+            nt.net.Fetcher.hold(id, true)
+            let held: u64 = 0
+            let events: Vec<nt.net.Event> = []
+            // What had arrived by then is still told.
+            for k in 2u32..5 {
+                nt.net.Fetcher.start(plain(k, "GET", "${server.http}/hello"))
+                let ended = false
+                while !ended {
+                    nt.net.Fetcher.poll(1_000_000_000, mut events)
+                    for e in move std.mem.take(mut events) {
+                        match move e {
+                            .Data { id: of, bytes } => { if of == id { held += bytes.len() } }
+                            .Finished { id: of, .. } => { ended = ended || of != id }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert held < 20 << 20
+            nt.net.Fetcher.hold(id, false)
+            assert held + finish(1).body.len() == 20 << 20
         }
         t.close()
     }
@@ -198,6 +327,38 @@ test "a canceled request says nothing more" {
         let start = std.perf.now_ns()
         t.close()
         assert std.perf.now_ns() - start < 500_000_000
+    }
+}
+
+test "a redirect that nobody waits for leaves its connection open" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t, 0) } {
+            // This header leads to curl, and without it a server on this machine is ours to talk to.
+            for by_curl in [false, true] {
+                let headers: Vec<nt.net.Header> = []
+                if by_curl { headers.push(nt.net.Header { name: "Accept-Encoding", value: "identity" }) }
+                let first = plain(1, "GET", "${server.http}/slow-redirect")
+                first.headers = headers.clone()
+                nt.net.Fetcher.start(move first)
+                let events: Vec<nt.net.Event> = []
+                while events.is_empty() { nt.net.Fetcher.poll(1_000_000_000, mut events) }
+                nt.net.Fetcher.cancel(nt.net.RequestId { raw: 1 })
+                events.clear()
+                // The rest of the redirect arrives meanwhile, and nobody hears of it.
+                let start = std.perf.now_ns()
+                while std.perf.now_ns() - start < 400_000_000 { nt.net.Fetcher.poll(20_000_000, mut events) }
+                assert events.is_empty()
+                // The same number as before, as when the engine follows it.
+                let next = plain(1, "GET", "${server.http}/hello")
+                next.headers = headers.clone()
+                nt.net.Fetcher.start(move next)
+                let end = finish(1)
+                assert end.status == 200 && end.timing.connect < 0.0
+            }
+        }
+        t.close()
     }
 }
 
@@ -271,6 +432,31 @@ test "a stream carries bytes both ways" {
     }
 }
 
+test "requests go on while the engine does something else" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("${server.dir}/localhost.pem")
+        provide { Curl(t, 0) } {
+            // A handshake takes several answers of the server, and each needs one of ours.
+            nt.net.Fetcher.start(plain(1, "GET", "${server.https}/hello"))
+            // Somebody else's request takes a second.
+            let other = Transport.open("")
+            provide { Curl(other, 0) } { assert get(1, "${server.http}/slow").status == 200 }
+            other.close()
+            let events: Vec<nt.net.Event> = []
+            nt.net.Fetcher.poll(0, mut events)
+            assert events.len() == 3 && events[0] is .Response { status: 200, .. } && events[2] is .Finished { .. }
+            // Another client's events don't wake this one for good.
+            provide { Curl(t, 1) } { nt.net.Fetcher.start(plain(1, "GET", "${server.https}/hello")) }
+            events.clear()
+            nt.net.Fetcher.poll(300_000_000, mut events)
+            assert events.is_empty()
+            provide { Curl(t, 1) } { assert finish(1).status == 200 }
+        }
+        t.close()
+    }
+}
+
 test "certificates are checked" {
     provide { std.sys.Host, Native } {
         let server = start_server()?
@@ -320,6 +506,29 @@ test "a public server is trusted" {
             let got = get(1, "https://github.com/robots.txt")
             assert got.reason == ""
             assert got.status == 200
+        }
+        t.close()
+    }
+}
+
+test "a slow answer over http holds up no other request" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("")
+        provide { Curl(t, 0) } {
+            nt.net.Fetcher.start(plain(1, "GET", "${server.http}/slow"))
+            // By now its connection is open.
+            let events: Vec<nt.net.Event> = []
+            nt.net.Fetcher.poll(300_000_000, mut events)
+            assert events.is_empty()
+            nt.net.Fetcher.start(plain(2, "GET", "${server.http}/hello"))
+            let from = std.perf.now_ns()
+            let first = 0u32
+            while first == 0 && std.perf.now_ns() < from + 5_000_000_000 {
+                nt.net.Fetcher.poll(100_000_000, mut events)
+                for e in std.mem.take(mut events) { if first == 0 && e is .Finished { id, .. } { first = id.raw } }
+            }
+            assert first == 2
         }
         t.close()
     }

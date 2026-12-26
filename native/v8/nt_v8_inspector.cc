@@ -41,7 +41,9 @@ bool crdtp__json__ConvertCBORToJSON(const uint8_t *cbor, size_t len, void *json)
 struct Session {
   void *channel = nullptr;
   vi::V8InspectorSession *session = nullptr;
+  uint32_t group = 0;
   std::deque<std::string> replies;
+  size_t logged = 0;  // bytes of replies that are logs
   std::string taken;
 };
 struct Inspector {
@@ -60,16 +62,6 @@ static_assert(sizeof(vi::V8InspectorClient) == sizeof(void *));
 
 vi::StringView view(const void *s, size_t n) { return {static_cast<const uint8_t *>(s), n}; }
 
-void append(std::string &r, uint32_t c) {
-  if (c < 0x80) { r += char(c); return; }
-  if (c < 0x800) { r += char(0xc0 | c >> 6); }
-  else {
-    if (c < 0x10000) r += char(0xe0 | c >> 12);
-    else { r += char(0xf0 | c >> 18); r += char(0x80 | (c >> 12 & 63)); }
-    r += char(0x80 | (c >> 6 & 63));
-  }
-  r += char(0x80 | (c & 63));
-}
 std::string bytes_of(void *v) {
   std::string r(crdtp__vec_u8__size(v), '\0');
   if (!r.empty()) crdtp__vec_u8__copy(v, reinterpret_cast<uint8_t *>(r.data()));
@@ -96,24 +88,55 @@ struct Wide {
     text = {units.data(), units.size()};
   }
 };
+// CBOR of the inspector as JSON.
+std::string json_of(const uint8_t *cbor, size_t len) {
+  std::string r;
+  if (nt_to_json(cbor, len, &r)) return r;
+  void *v = crdtp__vec_u8__new();
+  bool ok = crdtp__json__ConvertCBORToJSON(cbor, len, v);
+  r = bytes_of(v);
+  return ok ? r : std::string();
+}
+// A script that logs in a loop is not heard until it ends, so the oldest of its logs go.
+constexpr size_t kLogBytes = 64 << 20;
+bool is_log(const std::string &r) { return r.rfind("{\"method\":\"Runtime.consoleAPICalled\"", 0) == 0; }
+void queue(Session &s, std::string r) {
+  if (is_log(r)) {
+    s.logged += r.size();
+    for (auto i = s.replies.begin(); s.logged > kLogBytes && i != s.replies.end();) {
+      if (!is_log(*i)) { ++i; continue; }
+      s.logged -= i->size();
+      i = s.replies.erase(i);
+    }
+  }
+  s.replies.push_back(std::move(r));
+}
+// What a client hears in place of one log longer than all that are kept. Empty for other messages.
+std::string short_log(std::string_view all) {
+  if (!is_log(std::string(all.substr(0, 64)))) return {};
+  // The fields after the arguments. Quotes inside a text are escaped.
+  size_t from = all.rfind("],\"executionContextId\":");
+  if (from == all.npos) return {};
+  return "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":\"A log of " +
+         std::to_string(all.size() >> 20) + " MB was left out.\"}" + std::string(all.substr(from));
+}
 void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
   static_assert(sizeof v == sizeof raw);
   memcpy(static_cast<void *>(&v), &raw, sizeof v);
   std::string r;
-  r.reserve(v.length());
-  for (size_t k = 0; k < v.length(); k++) {
-    uint32_t c = v.is8Bit() ? v.characters8()[k] : v.characters16()[k];
-    if (!v.is8Bit() && c >= 0xd800 && c < 0xe000) {
-      uint32_t d = k + 1 < v.length() ? v.characters16()[k + 1] : 0;
-      if (c < 0xdc00 && d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); k++; }
-      else c = 0xfffd;
-    }
-    append(r, c);
+  if (v.is8Bit() && v.length() && v.characters8()[0] == 0xd8) {
+    r = json_of(v.characters8(), v.length());
+  } else {
+    // A session that has had no message in CBOR yet answers in JSON, which V8 writes in ASCII.
+    for (size_t k = 0; k < v.length(); k++) r += char(v.is8Bit() ? v.characters8()[k] : v.characters16()[k]);
   }
   v8_inspector__StringBuffer__DELETE(b);
-  static_cast<Session *>(channel)->replies.push_back(std::move(r));
+  if (r.size() > kLogBytes) {
+    if (std::string less = short_log(r); !less.empty()) r = std::move(less);
+  }
+  if (!r.empty()) queue(*static_cast<Session *>(channel), std::move(r));
 }
 }  // namespace
 
@@ -125,6 +148,12 @@ void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   if (!open) return v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
   std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"}";
   v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(w->group->id), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
+}
+bool nt_inspected(const nt_v8_rt *rt, uint32_t group) {
+  if (!rt->inspector) return false;
+  for (auto &[id, s] : rt->inspector->sessions)
+    if (s->group == group) return true;
+  return false;
 }
 void nt_inspector_free(nt_v8_rt *rt) {
   Inspector *i = rt->inspector;
@@ -148,15 +177,20 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     v8_inspector__V8InspectorClient__BASE__CONSTRUCT(&i->client);
     i->inspector = v8_inspector__V8Inspector__create(iso, reinterpret_cast<vi::V8InspectorClient *>(&i->client));
     for (auto &w : rt->worlds)
-      if (w) nt_inspector_world(rt, w.get(), true);
+      if (w && !w->context.IsEmpty()) nt_inspector_world(rt, w.get(), true);
   }
   Inspector *i = rt->inspector;
   std::unique_ptr<Session> &s = i->sessions[id];
   if (!s) {
     s = std::make_unique<Session>();
+    s->group = group;
+    for (size_t k = 0; k < rt->worlds.size(); k++)
+      if (rt->worlds[k] && rt->worlds[k]->group->id == group) nt_world(rt, uint32_t(k));
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
+  std::string cbor;
+  if (nt_to_cbor(json, len, &cbor)) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(cbor.data(), cbor.size()));
   Wide text(iso, json, len);
   v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, text.text);
 }
@@ -174,6 +208,7 @@ int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   if (!s || s->replies.empty()) return 0;
   s->taken = std::move(s->replies.front());
   s->replies.pop_front();
+  if (is_log(s->taken)) s->logged -= s->taken.size();
   *o = {s->taken.data(), s->taken.size()};
   return 1;
 }
@@ -202,10 +237,8 @@ int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, n
   if (!made) return 0;
   std::string cbor = bytes_of(v8_inspector__RemoteObject__toBytes(made));
   v8_inspector__RemoteObject__DELETE(made);
-  void *json = crdtp__vec_u8__new();
-  bool ok = crdtp__json__ConvertCBORToJSON(reinterpret_cast<const uint8_t *>(cbor.data()), cbor.size(), json);
-  rt->lent = bytes_of(json);
-  if (!ok) return 0;
+  rt->lent = json_of(reinterpret_cast<const uint8_t *>(cbor.data()), cbor.size());
+  if (rt->lent.empty()) return 0;
   *o = {rt->lent.data(), rt->lent.size()};
   return 1;
 }
@@ -260,7 +293,7 @@ void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *se
 const void *v8_inspector__V8InspectorClient__BASE__ensureDefaultContextInGroup(void *self, int group) {
   nt_v8_rt *rt = static_cast<Inspector *>(self)->rt;
   for (auto &w : rt->worlds)
-    if (w && w->main && number(w->group->id) == group) return raw(w->context.Get(rt->iso));
+    if (w && w->main && number(w->group->id) == group) return raw(nt_world(rt, w->id)->context.Get(rt->iso));
   return nullptr;
 }
 void *v8_inspector__V8InspectorClient__BASE__resourceNameToUrl(void *, const vi::StringView &) { return nullptr; }

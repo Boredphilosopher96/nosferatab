@@ -24,8 +24,17 @@ All of them translate to `nt.proto.Command`.
 |---|---|---|
 | `nosferatab mcp` | Agents, over stdio | `nt.mcp` |
 | `nosferatab serve --port 9222` | Playwright and Puppeteer, over CDP | `nt.cdp` |
+| `nosferatab serve --allow-origin devtools://devtools` | Chrome's DevTools too, see below | `nt.cdp` |
 | `nosferatab <command>` | Scripts and CI | `app` |
 | `nosferatab run steps.json` | A whole flow in one call | `app` |
+
+## Chrome's DevTools
+
+Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
+page from http://127.0.0.1:9222/json/list and open
+`devtools://devtools/bundled/devtools_app.html?ws=127.0.0.1:9222/devtools/page/ID` in Chrome.
+The Console and Elements panels work. Without `--allow-origin`, connections from web pages are refused,
+since any page you visit could otherwise drive the browser.
 
 ## Commands for agents
 
@@ -38,7 +47,7 @@ turns it off.
 | Tool | Answer |
 |---|---|
 | `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
-| `act` | Clicks, hovers, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
+| `act` | Clicks, hovers, drags, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
 | `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
@@ -120,6 +129,12 @@ form "Payment" e27
 paragraph e61: No account yet? | link "Join" e63 url=/join
 ```
 
+What is in an `iframe` stands indented below it, whatever its origin. Its references start with the number of
+the document, such as `f2e12`, and work wherever `e12` does. The number belongs to the document, so once the
+frame shows another one, the reference is refused. Selectors look into frames when nothing on the page itself
+matches. `act` scrolls all pages around the element and says `covered` when something on any of them is in
+front. `logs` has what all documents logged. `evaluate` runs in the page itself.
+
 `diff` is the one that no other tool can answer well, because only the engine knows both the pixels
 and their cause:
 
@@ -147,11 +162,20 @@ too, and explains the difference with the same machinery as `diff`:
 ```text
 $ nosferatab compare shop.html --reference chromium --out out
 Chromium -> nosferatab (Chrome/161.0.8219.4, pictures in out)
-2540 px differ, by up to 255 of 255
-[255,132 254x34] 2540 px in body e8
-  div.side e21
-    size 18x26.6719 -> 1280x18, the styles are the same, so the layout differs
-not supported yet: css.property.writing-mode
+914 px differ, by up to 255 of 255
+[11,8 13x49] 355 px in body e5
+  div.side e6
+    size 18x102 -> 18x46.6562, the styles are the same, so the layout differs
+[9,74 37x33] 317 px
+  div.side e6, as above
+[9,129 37x12] 242 px
+  html e3
+    size 1280x160 -> 1280x104.656
+  body e5
+    size 1264x136 -> 1264x80.6562
+  p e8
+    y 126 -> 70.6562, follows from the box of div.side
+not supported yet: css.property.text-orientation
 ```
 
 Chromium gets a fresh profile and is driven over its debugging pipe. A script reads each element's box

@@ -99,12 +99,20 @@ pub fn Kept.forget(mut k: Kept) { k.viewport = .None }
 pub fn Kept.styles_in(k: Kept, tree: Tree) -> Vec<nt.base.StyleId> {
     let out: Vec<nt.base.StyleId> = Vec.with_capacity(k.boxes.rows.len() + tree.fragments.len())
     for b in k.boxes.rows { out.push(b.style) }
+    for s in k.boxes.upright { out.push(s) }
     for f in tree.fragments { out.push(f.style) }
     for t in tree.tables {
         for c in t.columns { out.push(c.style) }
         if t.borders is .Some(b) { for e in b.edges { out.push(e.style) } }
     }
     out
+}
+
+/// Whether the last layout had a box for `node`, or for the generated box `pseudo` of it.
+pub fn Kept.has_box(k: Kept, node: nt.base.NodeId, pseudo: nt.style.Pseudo) -> bool {
+    if pseudo == .None { return !k.boxes.of(node).is_none() }
+    for b in k.boxes.rows { if b.node == node && b.pseudo == pseudo { return true } }
+    false
 }
 
 /// About how many rows a box takes that has little text.
@@ -136,12 +144,12 @@ fn Kept.catch_up(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, imag
     let _ = styles.text.trim()
     let touched = std.mem.replace(mut styles.touched, nt.style.Touched.new())
     let root_size = styles.root_font_size(doc)
-    k.forget_anchored()
+    k.forget_anchored(mut styles)
     k.follow_anchored(touched)
     let is_kept = k.viewport == .Some(viewport) && !touched.is_renewed && k.font_resets == styles.text.resets && k.root_size == root_size && !styles.has_first_lines()
     if is_kept {
         k.work.next_round()
-        if touched.rebuild || !k.restyle_boxes(doc, mut styles, touched, mut ledger) {
+        if !k.mend(doc, mut styles, images, viewport, touched, mut ledger) {
             let boxes = build_boxes(doc, mut styles, images, mut ledger)
             read_tables(doc, mut styles, images, mut boxes, viewport, mut ledger)
             k.adopt(doc, move boxes, touched)
@@ -161,81 +169,86 @@ fn Kept.catch_up(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, imag
     is_kept
 }
 
-/// Puts new styles and new text into the boxes there are. `false` when other boxes are needed, in
-/// which case some may have been done already.
-priv fn Kept.restyle_boxes(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, touched: nt.style.Touched, mut ledger: nt.base.Ledger) -> bool {
-    if k.boxes.has_split { return false }
-    for n in touched.alone { if doc.is_within(n, nt.dom.ROOT) && !k.replace_text(doc, n) { return false } }
+/// Puts new styles and new text into the boxes there are. Returns the nodes that need other boxes, which are
+/// marked now.
+fn Kept.restyle_boxes(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, touched: nt.style.Touched, mut m: Mending, mut ledger: nt.base.Ledger) -> Vec<nt.base.NodeId> {
+    let others: Vec<nt.base.NodeId> = []
     for n in touched.nodes {
-        if doc.kind(n) != .Element || !doc.is_within(n, nt.dom.ROOT) { continue }
-        if !k.restyle(doc, mut styles, mut ledger, n) { return false }
+        if m.is_marked(n) || doc.kind(n) != .Element || doc.node(n).flags & nt.dom.CONNECTED == 0 { continue }
+        if k.restyle(doc, mut styles, mut m, mut ledger, n) { continue }
+        m.mark(n)
+        others.push(n)
     }
     for n in touched.texts {
-        if doc.kind(n) != .Text || !doc.is_within(n, nt.dom.ROOT) { continue }
-        let up = doc.node(n).parent
+        if m.is_marked(n) || doc.kind(n) != .Text || doc.node(n).flags & nt.dom.CONNECTED == 0 { continue }
+        let up = doc.flat_parent(n)
+        // A child of a shadow host that no slot shows.
+        if up.is_none() { continue }
         let box = k.boxes.of(n)
         // Spaces beside other text can lose or gain a box, so this looks only at text on its own.
-        let is_alone = doc.node(up).first == n && doc.node(n).next.is_none()
-        if box.is_none() || !is_alone || k.boxes.get(k.boxes.of(up)).kind != .Block || has_only_spaces(doc.text(n)) { return false }
-        k.work.drop_around(k.boxes, box)
+        let is_alone = doc.flat_first(up) == n && doc.flat_next(n).is_none()
+        if box.is_none() || !is_alone || k.boxes.get(k.boxes.of(up)).kind != .Block || has_only_spaces(doc.text(n)) {
+            m.mark(n)
+            others.push(n)
+        } else { k.work.drop_around(k.boxes, box) }
     }
-    true
+    others
 }
 
-/// Gives the box of the only text in an element to `n`, which took the place of that text. `false` when
-/// the element had other boxes. Scripts that measure text do this for each text.
-priv fn Kept.replace_text(mut k: Kept, doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
-    let up = doc.node(n).parent
-    let row = k.boxes.get(k.boxes.of(up))
-    let c = k.boxes.get(row.first)
-    // What a shadow tree shows isn't what is in the element.
-    if row.kind != .Block || row.first.is_none() || !doc.shadow(up).is_none() || doc.node(up).name == nt.base.names.SLOT { return false }
-    if c.kind != .Text || !c.next.is_none() || c.pseudo != .None || c.text != 0 || c.style != row.style || has_only_spaces(doc.text(n)) { return false }
-    if c.node != n && !doc.node(c.node).parent.is_none() { return false }
-    while k.boxes.by_node.len() < doc.bound() { k.boxes.by_node.push(BoxId.none()) }
-    k.boxes.by_node[c.node.at()] = BoxId.none()
-    k.boxes.by_node[n.at()] = row.first
-    k.boxes.rows[row.first.at()].node = n
-    k.work.drop_around(k.boxes, row.first)
-    true
-}
-
-priv fn Kept.restyle(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, n: nt.base.NodeId) -> bool {
+priv fn Kept.restyle(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut m: Mending, mut ledger: nt.base.Ledger, n: nt.base.NodeId) -> bool {
     let style = styles.of(n)
     let id = k.boxes.of(n)
     if id.is_none() { return styles.box_of(style).display == .None && !k.has_boxes_in(doc, n) }
     let row = k.boxes.get(id)
+    // Its picker is somewhere else.
+    if styles.base_select(doc, n) != .None { return false }
     // The viewport takes some of the root element's styles, and its direction is that of `body`.
     if row.parent == VIEWPORT_BOX { return false }
-    if is_table_part(styles, row.style) || is_table_part(styles, style) { return false }
+    // Unless it contains something.
+    if doc.is_html(n, nt.base.names.BODY) && (styles.box_containment(row.style) == 0) != (styles.box_containment(style) == 0) { return false }
     // Text in place of an image has styles made from that of the image.
     if row.kind == .Block && doc.is_html(n, nt.base.names.IMG) { return false }
-    if !makes_same_box(styles, mut ledger, n, row.style, style) { return false }
-    k.boxes.rows[id.at()].style = style
+    // The box of its items goes when it is no longer a flex or grid container.
+    if doc.is_html(n, nt.base.names.FIELDSET) && k.boxes.holds_items(id) { return false }
+    if !makes_same_box(styles, mut ledger, n, row.style, style) || !m.may_restyle(k.boxes, styles, id) { return false }
+    if k.boxes.drops_sides(styles, row, style) { style = sides_used(mut styles, style, no_sides(), true) }
+    k.boxes.rows[id.at()].style = own_style(mut styles, k.boxes, row.parent, doc.node(n).name, style)
     k.work.drop_around(k.boxes, id)
-    k.restyle_inside(doc, mut styles, mut ledger, n, style, id)
+    k.restyle_inside(doc, mut styles, mut m, mut ledger, n, styles.of(n), id)
+}
+
+/// Whether the items of a fieldset are in a box of their own, going by the boxes and not by its style, which
+/// may be new. See fieldset.blood.
+priv fn Boxes.holds_items(b: Boxes, id: BoxId) -> bool {
+    let at = b.get(id).first
+    while !at.is_none() {
+        let c = b.get(at)
+        if c.has(ANONYMOUS) && c.has(NEW_CONTEXT) && c.has(PERCENT_HEIGHT) { return true }
+        at = c.next
+    }
+    false
 }
 
 /// Whether something below an element without a box has one, as with `display: contents`.
 priv fn Kept.has_boxes_in(k: Kept, doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
-    let at = doc.next_in(n, n)
+    let at = doc.flat_next_in(n, n)
     while !at.is_none() {
         if !k.boxes.of(at).is_none() { return true }
-        at = doc.next_in(at, n)
+        at = doc.flat_next_in(at, n)
     }
     false
 }
 
 /// The boxes in `id` that take their style from the element `n`: its text, its generated boxes, and
 /// the anonymous boxes around them.
-priv fn Kept.restyle_inside(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, n: nt.base.NodeId, style: nt.base.StyleId, id: BoxId) -> bool {
+priv fn Kept.restyle_inside(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut m: Mending, mut ledger: nt.base.Ledger, n: nt.base.NodeId, style: nt.base.StyleId, id: BoxId) -> bool {
     let at = k.boxes.get(id).first
     while !at.is_none() {
         let c = k.boxes.get(at)
         let is_own = c.pseudo != .None && c.node == n
-        if is_own && (c.pseudo is .Marker | .DetailsMarker | .Part || c.kind == .Replaced) { return false }
+        if is_own && (c.pseudo is .Marker | .BeforeMarker | .AfterMarker | .DetailsMarker | .Part || c.kind == .Replaced) { return false }
         if c.has(ANONYMOUS) || is_own && c.kind != .Text {
-            if is_table_part(styles, c.style) { return false }
+            if !m.may_restyle(k.boxes, styles, at) { return false }
             let now = if c.has(ANONYMOUS) { anonymous_again(mut styles, k.boxes.get(id).style, c.style) } else {
                 let .Some(s) = styles.pseudo_of(n, c.pseudo) else { return false }
                 if !makes_same_box(styles, mut ledger, n, c.style, s) { return false }
@@ -243,13 +256,19 @@ priv fn Kept.restyle_inside(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.S
             }
             k.boxes.rows[at.at()].style = now
             k.work.drop(at)
-            if !k.restyle_inside(doc, mut styles, mut ledger, n, if is_own { now } else { style }, at) { return false }
-        } else if c.kind == .Text && (is_own || c.pseudo == .None && doc.node(c.node).parent == n) {
+            if !k.restyle_inside(doc, mut styles, mut m, mut ledger, n, if is_own { now } else { style }, at) { return false }
+        } else if c.kind == .Text && (is_own || c.pseudo == .None && doc.flat_parent(c.node) == n) {
             k.boxes.rows[at.at()].style = style
         }
         at = c.next
     }
     true
+}
+
+/// Whether skipping the content changes nothing but sizes and what shows. Scrolling opens and closes many
+/// boxes with `content-visibility: auto`, which contain the same either way.
+priv fn hides_alike(styles: nt.style.Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> bool {
+    styles.top_layer().is_empty() && styles.box_containment(a) & styles.box_containment(b) & nt.style.CONTAINS_LAYOUT != 0
 }
 
 /// Whether an element gets the same box, in the same place, in either style.
@@ -259,15 +278,16 @@ priv fn makes_same_box(styles: nt.style.Styles, mut ledger: nt.base.Ledger, n: n
     let q = styles.box_of(b)
     if p.display != q.display || p.is_webkit_box != q.is_webkit_box || p.position != q.position || p.float != q.float || p.was_inline != q.was_inline || p.appearance != q.appearance { return false }
     // The direction decides on that of anonymous boxes in inline elements too, see anonymous_row.
-    if styles.text_of(a).rtl != styles.text_of(b).rtl { return false }
+    if styles.text_of(a).rtl != styles.text_of(b).rtl || styles.writing_mode(a) != styles.writing_mode(b) { return false }
     if clips(p) != clips(q) || styles.text_of(a).white_space != styles.text_of(b).white_space { return false }
-    if styles.hides_content(a) != styles.hides_content(b) || !counts_the_same(styles, a, b) { return false }
+    if styles.hides_content(a) != styles.hides_content(b) && !hides_alike(styles, a, b) || !counts_the_same(styles, a, b) || styles.is_replaced(a) != styles.is_replaced(b) { return false }
     if styles.is_anchored(a) != styles.is_anchored(b) { return false }
     if holding_flags(styles, a, false, true) != holding_flags(styles, b, false, true) { return false }
     element_row(styles, mut ledger, n, a).flags == element_row(styles, mut ledger, n, b).flags
 }
 
-/// Tables are read as a whole, and [[use_borders]] changes the styles of their parts.
+/// Tables are read as a whole, and [[use_borders]] changes the styles of their parts. See
+/// [[Mending.may_restyle]] and [[Boxes.drops_sides]].
 priv fn is_table_part(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
     styles.box_of(style).display is .Table | .InlineTable | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell | .TableColumn | .TableColumnGroup | .TableCaption
 }
@@ -285,27 +305,32 @@ priv fn counts_the_same(styles: nt.style.Styles, a: nt.base.StyleId, b: nt.base.
     // The language decides about the quotes of `quotes: auto`.
     if p.font != q.font && styles.font_of(a).locale != styles.font_of(b).locale { return false }
     if p.rare_inherited == q.rare_inherited { return true }
-    if styles.box_of(b).display == .ListItem { return false }
+    if styles.box_of(b).display.is_list_item() { return false }
     styles.rare_inherited_of(a).get(nt.css.prop.QUOTES) == styles.rare_inherited_of(b).get(nt.css.prop.QUOTES)
 }
 
-/// The outermost `svg` for something in a drawing, whose shapes have no boxes, or else `n`. The size of a
-/// `foreignObject` depends on what is around it there.
-priv fn drawing_around(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+/// The outermost drawing with a box that `n` is in or is, whose shapes have no boxes. An `svg` with
+/// `display: contents`, or a `foreignObject` outside a drawing, has its children like any other element.
+fn Kept.drawing_around(k: Kept, doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let found = nt.base.NodeId.none()
     let at = n
     while !at.is_none() && doc.kind(at) == .Element && doc.node(at).ns == .Svg {
-        let up = doc.node(at).parent
-        if up.is_none() || doc.kind(up) != .Element || doc.node(up).ns != .Svg { return at }
-        at = up
+        if k.boxes.get(k.boxes.of(at)).kind == .Replaced { found = at }
+        at = doc.node(at).parent
     }
-    n
+    found
 }
 
 /// Takes `boxes` in place of those there are, and keeps the results of every box that is the same
 /// in both along with all in it.
 priv fn Kept.adopt(mut k: Kept, doc: nt.dom.Doc, move boxes: Boxes, touched: nt.style.Touched) {
     let changed: Vec<bool> = Vec.filled(boxes.by_node.len(), false)
-    for n in touched.nodes { if n.at() < changed.len() { changed[drawing_around(doc, n).at()] = true } }
+    for n in touched.nodes {
+        // The size of a `foreignObject` depends on what is around it in the drawing.
+        let drawing = k.drawing_around(doc, n)
+        if n.at() < changed.len() { changed[if drawing.is_none() { n.at() } else { drawing.at() }] = true }
+    }
+    for n in touched.remade { if n.at() < changed.len() { changed[n.at()] = true } }
     for n in touched.texts { if n.at() < changed.len() { changed[n.at()] = true } }
     // Ids are used again, so a node that joined may look like one that left.
     let joined: Vec<bool> = Vec.filled(boxes.by_node.len(), false)
@@ -330,6 +355,9 @@ priv fn Kept.adopt(mut k: Kept, doc: nt.dom.Doc, move boxes: Boxes, touched: nt.
             } else { boxes.generated[(row.text - 1).to_u64()] == k.boxes.generated[(other.text - 1).to_u64()] })
             && boxes.text_start(row) == k.boxes.text_start(other)
             && (row.widget != .Menu || boxes.options_in(id) == k.boxes.options_in(old))
+            && boxes.inside(id) == k.boxes.inside(old) && boxes.face(id) == k.boxes.face(old)
+            // How long its lines may get can depend on the box around it.
+            && (!row.has(ACROSS) || boxes.get(row.parent).style == k.boxes.get(other.parent).style)
         let is_new = !row.node.is_none() && row.node != nt.dom.ROOT && joined[row.node.at()]
         let at = row.first
         let twin = other.first
@@ -356,6 +384,8 @@ priv fn Kept.adopt(mut k: Kept, doc: nt.dom.Doc, move boxes: Boxes, touched: nt.
 /// The box that `at`, a child of what was `parent`, was before. `guess` is the likely one.
 priv fn Kept.find_old(k: Kept, boxes: Boxes, at: BoxId, parent: BoxId, guess: BoxId) -> BoxId {
     let row = boxes.get(at)
+    // The inner row of a box that is written another way.
+    if boxes.get(row.parent).has(TURNED) { return if k.boxes.get(parent).has(TURNED) { guess } else { BoxId.none() } }
     if row.pseudo != .None {
         let g = k.boxes.get(guess)
         if !guess.is_none() && g.pseudo == row.pseudo && g.node == row.node { return guess }
@@ -378,11 +408,13 @@ priv fn Kept.find_old(k: Kept, boxes: Boxes, at: BoxId, parent: BoxId, guess: Bo
 
 /// Starts the next layout. Everything kept so far is now of an earlier one.
 priv fn Work.next_round(mut w: Work) {
+    w.next_grids()
     w.round += 1
     w.spent = 0
     w.positioned.clear()
     w.tables.clear()
     w.menus.clear()
+    w.trim_rooms()
 }
 
 /// As new, but with the memory it has.
@@ -398,28 +430,49 @@ priv fn Work.start_over(mut w: Work, boxes: u64) {
     w.areas.clear()
     w.named.clear()
     w.grids.clear()
+    w.forget_grids()
     w.margins.clear()
     w.rules.clear()
+    w.outsides.clear()
     w.tables.clear()
     w.frames.clear()
     w.positioned.clear()
     w.menus.clear()
+    w.forget_sites()
     w.memos = Vec.filled(boxes, NO_MEMO)
     w.first_widths = Vec.filled(boxes, 0)
+    w.forget_rows(boxes)
     w.inlines = InlineState.new()
     w.round = 1
     w.spent = 0
 }
 
+/// Makes room for boxes that are new.
+fn Work.grow(mut w: Work, boxes: u64) {
+    while w.memos.len() < boxes {
+        w.memos.push(NO_MEMO)
+        w.first_widths.push(0)
+        w.row_at.push(0)
+    }
+}
+
 /// Drops what is known about one box.
 fn Work.drop(mut w: Work, box: BoxId) {
     w.memos[box.at()] = Memo { cleared: w.round, ..NO_MEMO }
+    w.kept_grids.dropped.push(box)
     w.first_widths[box.at()] = 0
+    w.known_rows[w.row_at[box.at()].to_u64()].knows_widths = false
     w.inlines.paragraphs.forget(box)
 }
 
+/// The same for a box that can have two rows.
+fn Work.drop_rows(mut w: Work, boxes: Boxes, box: BoxId) {
+    w.drop(box)
+    if boxes.get(box).has(TURNED) { w.drop(boxes.core(box)) }
+}
+
 /// Drops what is known about a box that changed and about every box around it.
-priv fn Work.drop_around(mut w: Work, boxes: Boxes, box: BoxId) {
+fn Work.drop_around(mut w: Work, boxes: Boxes, box: BoxId) {
     let at = box
     while !at.is_none() {
         if at != box && w.memos[at.at()].cleared == w.round { return }
@@ -434,6 +487,8 @@ priv fn Work.drop_around(mut w: Work, boxes: Boxes, box: BoxId) {
 /// Moves what is known to new box ids. See [[Paragraphs.renumber]].
 priv fn Work.renumber(mut w: Work, new_ids: [BoxId], count: u64) {
     w.shown.clear()
+    w.forget_sites()
+    w.forget_grids()
     let memos: Vec<Memo> = Vec.filled(count, NO_MEMO)
     let widths: Vec<u32> = Vec.filled(count, 0)
     for old in 0..new_ids.len() {
@@ -444,6 +499,7 @@ priv fn Work.renumber(mut w: Work, new_ids: [BoxId], count: u64) {
     }
     w.memos = move memos
     w.first_widths = move widths
+    w.renumber_rows(new_ids, count)
     w.inlines.paragraphs.renumber(new_ids, count)
     for item in mut w.items { item.box = new_ids[item.box.at()] }
     for x in mut w.named { x.box = new_ids[x.box.at()] }

@@ -1,10 +1,8 @@
 #define _GNU_SOURCE
-#include "nt_curl.h"
-#include "nt_net.h"
+#include "nt_net_internal.h"
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,85 +11,25 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Chunks of a body are joined up to this size, so that one event carries much data. */
-#define JOIN_MAX (256u << 10)
-/* Downloads pause while this much waits for the engine, and go on at half of it. */
-#define QUEUE_MAX (8u << 20)
-/* What Chromium allows for HTTP/1.1. */
-#define HOST_CONNECTIONS 6L
-#define TOTAL_CONNECTIONS 256L
-
-#define FAIL_OUT_OF_MEMORY() (fputs("nt_net: out of memory\n", stderr), abort())
-
-typedef struct buffer { uint8_t *data; size_t len, cap; } buffer;
-
-typedef struct event {
-  struct event *next;
-  nt_net_event e;
-  uint64_t key; /* the client in the upper half, its id in the lower */
-  buffer body;
-} event;
-
-typedef struct job {
-  struct job *next;
-  nt_net *net;
-  CURL *curl;
-  struct curl_slist *headers;
-  char *url, *method;
-  uint8_t *body;
-  size_t body_len;
-  buffer head, reason;
-  size_t head_bytes;
-  /* Of a stream: `more` waits under the lock, and `out` from `out_at` belongs to the network thread. */
-  buffer more, out;
-  size_t out_at;
-  uint64_t sent;
-  curl_socket_t socket;
-  /* `readable`: a read may find something, because the last one did or poll says so. */
-  int is_open, readable, writable;
-  uint64_t key;
-  uint32_t status, flags;
-  int cancelled; /* under the lock */
-  int answered, paused;
-  char detail[CURL_ERROR_SIZE];
-} job;
-
-struct nt_net {
-  pthread_mutex_t lock;
-  pthread_cond_t ready;
-  pthread_t thread;
-  CURLM *multi;
-  /* Under the lock. */
-  job *incoming, *running;
-  event *first, *last;
-  size_t queued;
-  /* Of the network thread. */
-  long streams;
-  /* Streams connect here. Beside requests, curl would close an open one to make room for the next request. */
-  CURLM *sockets;
-  /* A pipe that holds a byte while events wait. Made when somebody asks for it. */
-  int wake[2], has_wake, holds_byte;
-  /* `fresh`: events came that nobody was told of yet. */
-  int started, closing, full, fresh;
-  /* Of the thread that takes events. */
-  char *ca_file;
-};
+/* How long what came waits for the engine before the network thread takes it. */
+#define NAP_NS 4000000
+#define NAP_MAX_NS 50000000
 
 /* libcurl's functions, loaded by the first request. */
 #define NT_CURL_FIELD(type, name, args) type(*name) args;
 static struct { NT_CURL_FUNCTIONS(NT_CURL_FIELD) } curl;
 static const char *curl_missing;
 
-static void *need(void *p) {
+void *nt_need(void *p) {
   if (!p) FAIL_OUT_OF_MEMORY();
   return p;
 }
 
-static void push(buffer *b, const void *data, size_t len) {
+void nt_push(buffer *b, const void *data, size_t len) {
   if (b->cap - b->len < len) {
     size_t cap = b->cap ? b->cap : 512;
     while (cap - b->len < len) cap *= 2;
-    b->data = need(realloc(b->data, cap));
+    b->data = nt_need(realloc(b->data, cap));
     b->cap = cap;
   }
   if (len) memcpy(b->data + b->len, data, len);
@@ -99,7 +37,7 @@ static void push(buffer *b, const void *data, size_t len) {
 }
 
 static char *text(const uint8_t *data, size_t len) {
-  char *s = need(malloc(len + 1));
+  char *s = nt_need(malloc(len + 1));
   if (len) memcpy(s, data, len);
   s[len] = 0;
   return s;
@@ -113,91 +51,148 @@ static void event_free(event *e) {
 /* What nt_net_take gave this thread last. A lane and its workers share a transport. */
 static _Thread_local event *lent;
 
-/* With the lock held. */
-static void set_wake(nt_net *net, int on) {
-  char byte = 0;
-  if (!net->has_wake || net->holds_byte == on) return;
-  net->holds_byte = on;
-  while ((on ? write(net->wake[1], &byte, 1) : read(net->wake[0], &byte, 1)) < 0 && errno == EINTR) {}
-}
+/* What an event counts for in the queue. A server can also send any number of empty ones. */
+static size_t weight(const event *e) { return sizeof *e + e->body.len; }
 
-/* With the lock held. Wakes whoever waits for events. */
-static void tell(nt_net *net) {
-  if (!net->fresh) return;
-  net->fresh = 0;
-  if (net->first) set_wake(net, 1);
-  pthread_cond_broadcast(&net->ready);
-}
-
-/* With the lock held. Takes the buffer. The head, the body and the end of a small answer arrive
- * together, and waking the page's thread for each took more time than its work on them. So the caller
- * says `tell` when it has nothing more at hand. */
-static event *emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
-  event *e = need(calloc(1, sizeof *e));
+event *nt_emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
+  event *e = nt_need(calloc(1, sizeof *e));
   e->e.kind = kind;
   e->key = key;
   e->e.id = (uint32_t)key;
   e->body = body;
-  net->queued += body.len;
+  net->queued += weight(e);
   if (net->last) net->last->next = e;
   else net->first = e;
   net->last = e;
-  net->fresh = 1;
   return e;
 }
 
 static void emit_failure(nt_net *net, uint64_t key, const char *name, const char *detail) {
   buffer b = {0};
-  push(&b, name, strlen(name));
+  nt_push(&b, name, strlen(name));
   if (detail && *detail) {
-    push(&b, ": ", 2);
+    nt_push(&b, ": ", 2);
     /* The detail may quote bytes of a server, and events hold UTF-8. */
-    for (const char *p = detail; *p; p++) push(&b, *p >= ' ' && *p < 127 ? p : "?", 1);
+    for (const char *p = detail; *p; p++) nt_push(&b, *p >= ' ' && *p < 127 ? p : "?", 1);
   }
-  emit(net, key, NT_NET_FAILED, b);
+  nt_emit(net, key, NT_NET_FAILED, b);
 }
 
 static void job_free(job *j) {
   if (j->curl) curl.easy_cleanup(j->curl);
-  curl.slist_free_all(j->headers);
+  if (j->list) curl.slist_free_all(j->list);
+  nt_http_free(j->http);
+  free(j->headers.data);
   free(j->url);
   free(j->method);
   free(j->body);
   free(j->head.data);
   free(j->reason.data);
-  free(j->more.data);
   free(j->out.data);
   free(j);
 }
 
-/* ---- Callbacks of curl, on the network thread. */
+/* ---- What to wait for. */
+
+int64_t nt_now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* Lets those who sleep on `set` know whether events wait. */
+static void tell(nt_net *net) {
+  int on = net->first != NULL;
+  if (on == net->held || !net->set) return;
+  nt_poll_hold(net->set, on);
+  net->held = on;
+}
+
+watch *nt_watch_of(nt_net *net, int fd) {
+  size_t need_len = (size_t)fd + 1;
+  if (need_len > net->watches_len) {
+    size_t len = net->watches_len ? net->watches_len : 32;
+    while (len < need_len) len *= 2;
+    net->watches = nt_need(realloc(net->watches, len * sizeof *net->watches));
+    memset(net->watches + net->watches_len, 0, (len - net->watches_len) * sizeof *net->watches);
+    net->watches_len = len;
+  }
+  return net->watches + fd;
+}
+
+static void set_watch(nt_net *net, int fd, watch *w, unsigned on) {
+  if (w->on == on) return;
+  nt_poll_watch(net->set, fd, (uint64_t)fd, w->on, on);
+  w->on = (uint8_t)on;
+}
+
+void nt_want(nt_net *net, int fd, unsigned what) {
+  watch *w = nt_watch_of(net, fd);
+  w->wants = (uint8_t)what;
+  /* Only for sockets of which on_close tells. The system forgets a closed one, and its number can come back. */
+  if (what || !w->is_ours || w->on != NT_POLL_READ) set_watch(net, fd, w, what);
+}
+
+static int on_socket(CURL *c, curl_socket_t fd, int what, void *user, void *unused) {
+  (void)c, (void)unused;
+  crowd *all = user;
+  nt_watch_of(all->net, fd)->crowd = all;
+  nt_want(all->net, fd, what == CURL_POLL_REMOVE ? 0 : (what & CURL_POLL_IN ? NT_POLL_READ : 0) | (what & CURL_POLL_OUT ? NT_POLL_WRITE : 0));
+  return 0;
+}
+
+static int on_open(void *user, curl_socket_t fd, int purpose) {
+  (void)purpose;
+  *nt_watch_of(user, fd) = (watch){.is_ours = 1};
+  return 0;
+}
+
+static int on_close(void *user, curl_socket_t fd) {
+  /* The system forgets a closed descriptor by itself. */
+  *nt_watch_of(user, fd) = (watch){0};
+  return close(fd);
+}
+
+static int on_timer(CURLM *multi, long ms, void *user) {
+  (void)multi;
+  ((crowd *)user)->due = ms < 0 ? NEVER : ms == 0 ? 0 : nt_now() + (int64_t)ms * 1000000;
+  return 0;
+}
+
+/* ---- Callbacks of curl for one request. */
+
+void nt_deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
+  nt_net *net = j->net;
+  if (j->drain_until) {
+    j->drained += len;
+    return;
+  }
+  event *last = net->last;
+  if (last && last->e.kind == NT_NET_DATA && last->key == j->key && last->body.len + len <= JOIN_MAX) {
+    nt_push(&last->body, data, len);
+    net->queued += len;
+  } else {
+    buffer b = {0};
+    /* Room for all that will be joined, so that nothing is copied again. */
+    b.cap = len + (more < JOIN_MAX - len ? (size_t)more : len < JOIN_MAX ? JOIN_MAX - len : 0);
+    if (more == UINT64_MAX) b.cap = len;
+    b.data = nt_need(malloc(b.cap ? b.cap : 1));
+    nt_push(&b, data, len);
+    nt_emit(net, j->key, NT_NET_DATA, b);
+  }
+}
 
 static size_t on_body(char *data, size_t size, size_t n, void *user) {
   job *j = user;
   nt_net *net = j->net;
-  size_t len = size * n;
-  pthread_mutex_lock(&net->lock);
-  if (j->cancelled) {
-    pthread_mutex_unlock(&net->lock);
-    return CURL_WRITEFUNC_ERROR;
-  }
-  if (net->queued >= QUEUE_MAX) {
-    net->full = 1;
+  if (net->queued >= QUEUE_MAX || j->held) {
+    /* A held one must not keep the others waiting. */
+    if (!j->held) net->full = 1;
     j->paused = 1;
-    pthread_mutex_unlock(&net->lock);
     return CURL_WRITEFUNC_PAUSE;
   }
-  event *last = net->last;
-  if (last && last->e.kind == NT_NET_DATA && last->key == j->key && last->body.len + len <= JOIN_MAX) {
-    push(&last->body, data, len);
-    net->queued += len;
-  } else {
-    buffer b = {0};
-    push(&b, data, len);
-    emit(net, j->key, NT_NET_DATA, b);
-  }
-  pthread_mutex_unlock(&net->lock);
-  return len;
+  nt_deliver(j, (const uint8_t *)data, size * n, UINT64_MAX);
+  return j->drained > DRAIN_MAX ? CURL_WRITEFUNC_ERROR : size * n;
 }
 
 /* Header bytes are Latin-1 to a browser. */
@@ -205,10 +200,10 @@ static void push_latin1(buffer *b, const char *s, size_t len) {
   for (size_t i = 0; i < len; i++) {
     uint8_t c = (uint8_t)s[i];
     if (c == 0) continue;
-    if (c < 0x80) push(b, &c, 1);
+    if (c < 0x80) nt_push(b, &c, 1);
     else {
       uint8_t two[2] = {(uint8_t)(0xc0 | c >> 6), (uint8_t)(0x80 | (c & 0x3f))};
-      push(b, two, 2);
+      nt_push(b, two, 2);
     }
   }
 }
@@ -221,6 +216,10 @@ static double phase(CURL *c, CURLINFO which) {
 
 /* Fills what is known so far. A connection that was open already has no first three. */
 static void read_timing(job *j, double t[6]) {
+  if (j->http) {
+    nt_http_timing(j, t);
+    return;
+  }
   long connections = 0;
   curl.easy_getinfo(j->curl, CURLINFO_NUM_CONNECTS, &connections);
   for (int i = 0; i < 6; i++) t[i] = -1;
@@ -233,10 +232,9 @@ static void read_timing(job *j, double t[6]) {
   }
 }
 
-static size_t on_header(char *line, size_t size, size_t n, void *user) {
-  job *j = user;
-  size_t whole = size * n, len = whole;
-  if (j->answered) return whole; /* A trailer. */
+void nt_header_line(job *j, const char *line, size_t len) {
+  size_t whole = len;
+  if (j->answered) return; /* A trailer. */
   j->head_bytes += whole;
   while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
   if (len >= 5 && !memcmp(line, "HTTP/", 5)) {
@@ -246,47 +244,56 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
     j->status = 0;
     for (p = p ? p + 1 : line + len; p < line + len && *p >= '0' && *p <= '9' && j->status < 1000; p++) j->status = j->status * 10 + (uint32_t)(*p - '0');
     if (p < line + len && *p == ' ') push_latin1(&j->reason, p + 1, (size_t)(line + len - p - 1));
-    return whole;
+    return;
   }
   if (len) {
     const char *colon = memchr(line, ':', len);
-    if (!colon || colon == line) return whole;
+    if (!colon || colon == line) return;
     const char *end = line + len, *value = colon + 1;
     while (value < end && (*value == ' ' || *value == '\t')) value++;
     while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
     push_latin1(&j->head, line, (size_t)(colon - line));
-    push(&j->head, "", 1);
+    nt_push(&j->head, "", 1);
     push_latin1(&j->head, value, (size_t)(end - value));
-    push(&j->head, "", 1);
-    return whole;
+    nt_push(&j->head, "", 1);
+    return;
   }
-  if (j->status < 200) return whole; /* 100 Continue and 103 Early Hints come before the answer. */
+  if (j->status < 200) return; /* 100 Continue and 103 Early Hints come before the answer. */
   j->answered = 1;
-  long version = 0;
-  curl.easy_getinfo(j->curl, CURLINFO_HTTP_VERSION, &version);
-  char *ip = NULL;
-  long port = 0;
-  curl.easy_getinfo(j->curl, CURLINFO_PRIMARY_IP, &ip);
-  curl.easy_getinfo(j->curl, CURLINFO_PRIMARY_PORT, &port);
   char remote[96];
-  snprintf(remote, sizeof remote, ip && strchr(ip, ':') ? "[%s]:%ld" : "%s:%ld", ip ? ip : "", port);
+  int http;
+  if (j->http) {
+    nt_http_remote(j, remote, sizeof remote);
+    http = nt_http_version(j);
+  } else {
+    long version = 0, port = 0;
+    char *ip = NULL;
+    curl.easy_getinfo(j->curl, CURLINFO_HTTP_VERSION, &version);
+    curl.easy_getinfo(j->curl, CURLINFO_PRIMARY_IP, &ip);
+    curl.easy_getinfo(j->curl, CURLINFO_PRIMARY_PORT, &port);
+    snprintf(remote, sizeof remote, ip && strchr(ip, ':') ? "[%s]:%ld" : "%s:%ld", ip ? ip : "", port);
+    http = version == CURL_HTTP_VERSION_2_0 ? 20 : version == CURL_HTTP_VERSION_1_0 ? 10 : 11;
+  }
   buffer all = {0};
-  push(&all, remote, strlen(remote) + 1);
-  push(&all, j->reason.data, j->reason.len);
-  push(&all, "", 1);
-  push(&all, j->head.data, j->head.len);
+  nt_push(&all, remote, strlen(remote) + 1);
+  nt_push(&all, j->reason.data, j->reason.len);
+  nt_push(&all, "", 1);
+  nt_push(&all, j->head.data, j->head.len);
   double t[6];
   read_timing(j, t);
-  pthread_mutex_lock(&j->net->lock);
-  if (!j->cancelled) {
-    event *e = emit(j->net, j->key, NT_NET_RESPONSE, all);
-    memcpy(e->e.timing, t, sizeof t);
-    e->e.received = j->head_bytes;
-    e->e.status = j->status;
-    e->e.http = version == CURL_HTTP_VERSION_2_0 ? 20 : version == CURL_HTTP_VERSION_1_0 ? 10 : 11;
-  } else free(all.data);
-  pthread_mutex_unlock(&j->net->lock);
-  return whole;
+  event *e = nt_emit(j->net, j->key, NT_NET_RESPONSE, all);
+  memcpy(e->e.timing, t, sizeof t);
+  e->e.received = j->head_bytes;
+  e->e.status = j->status;
+  e->e.http = (uint32_t)http;
+}
+
+static size_t on_header(char *line, size_t size, size_t n, void *user) {
+  job *j = user;
+  j->all_head_bytes += size * n;
+  if (j->all_head_bytes > HEAD_MAX) return 0;
+  nt_header_line(j, line, size * n);
+  return size * n;
 }
 
 /* ---- The end of a request. */
@@ -294,6 +301,7 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
 /* The names that Chromium reports, which tests and agents know. */
 static const char *failure_name(job *j, CURLcode code) {
   long os = 0;
+  if (j->all_head_bytes > HEAD_MAX) return "net::ERR_RESPONSE_HEADERS_TOO_BIG";
   switch (code) {
     case CURLE_COULDNT_RESOLVE_HOST: return "net::ERR_NAME_NOT_RESOLVED";
     case CURLE_COULDNT_RESOLVE_PROXY:
@@ -324,75 +332,60 @@ static const char *failure_name(job *j, CURLcode code) {
   }
 }
 
-static CURLM *multi_of(const job *j) { return j->flags & NT_NET_STREAM ? j->net->sockets : j->net->multi; }
+static crowd *crowd_of(const job *j) { return &j->net->crowds[(j->flags & NT_NET_STREAM) != 0]; }
 
-static void finish(job *j, CURLcode code) {
+/* Takes it off the list and frees it. */
+static void drop(job *j) {
   nt_net *net = j->net;
-  double t[6];
-  read_timing(j, t);
-  t[5] = phase(j->curl, CURLINFO_TOTAL_TIME_T);
-  curl_off_t received = 0;
-  curl.easy_getinfo(j->curl, CURLINFO_SIZE_DOWNLOAD_T, &received);
-  pthread_mutex_lock(&net->lock);
-  if (!j->cancelled) {
-    if (code == CURLE_OK && (j->answered || j->is_open)) {
-      event *e = emit(net, j->key, NT_NET_FINISHED, (buffer){0});
-      memcpy(e->e.timing, t, sizeof t);
-      e->e.received = (uint64_t)received;
-    }
-    else if (code == CURLE_OK) emit_failure(net, j->key, "net::ERR_EMPTY_RESPONSE", "");
-    else emit_failure(net, j->key, failure_name(j, code), j->detail[0] ? j->detail : curl.easy_strerror(code));
-  }
   for (job **at = &net->running; *at; at = &(*at)->next)
     if (*at == j) {
       *at = j->next;
       break;
     }
-  pthread_mutex_unlock(&net->lock);
-  curl.multi_remove_handle(multi_of(j), j->curl);
+  if (j->drain_until) net->drains--;
+  if (j->is_open) nt_want(net, j->socket, 0);
+  if (j->curl) curl.multi_remove_handle(crowd_of(j)->multi, j->curl);
+  if (j->http) nt_http_drop(j);
   job_free(j);
 }
 
-/* ---- Streams, on the network thread. */
+void nt_done(job *j, uint64_t received) {
+  if (j->drain_until) {
+    drop(j);
+    return;
+  }
+  event *e = nt_emit(j->net, j->key, NT_NET_FINISHED, (buffer){0});
+  read_timing(j, e->e.timing);
+  e->e.timing[5] = j->http ? (double)(nt_now() - j->started) / 1e6 : phase(j->curl, CURLINFO_TOTAL_TIME_T);
+  e->e.received = received;
+  drop(j);
+}
+
+void nt_fail(job *j, const char *name, const char *detail) {
+  if (!j->drain_until) emit_failure(j->net, j->key, name, detail);
+  drop(j);
+}
+
+static void finish(job *j, CURLcode code) {
+  curl_off_t received = 0;
+  curl.easy_getinfo(j->curl, CURLINFO_SIZE_DOWNLOAD_T, &received);
+  if (code != CURLE_OK) nt_fail(j, failure_name(j, code), j->detail[0] ? j->detail : curl.easy_strerror(code));
+  else if (j->answered || j->is_open) nt_done(j, (uint64_t)received);
+  else nt_fail(j, "net::ERR_EMPTY_RESPONSE", "");
+}
+
+/* ---- Streams. */
 
 static void count_streams(nt_net *net) {
   net->streams = 0;
   for (job *j = net->running; j; j = j->next) net->streams += (j->flags & NT_NET_STREAM) != 0;
 }
 
-/* Adds the sockets of streams that are connecting to what the thread waits for, and answers how long it
- * may wait, in ms. */
-static int poll_connecting(nt_net *net, struct curl_waitfd **polled, unsigned *count, int wait) {
-  fd_set in, out, bad;
-  FD_ZERO(&in);
-  FD_ZERO(&out);
-  FD_ZERO(&bad);
-  int last = -1;
-  long timeout = -1;
-  curl.multi_timeout(net->sockets, &timeout);
-  if (timeout >= 0 && timeout < wait) wait = (int)timeout;
-  curl.multi_fdset(net->sockets, &in, &out, &bad, &last);
-  /* Curl has no socket to name while it looks up a host, or one that no fd_set can hold. */
-  if (last < 0) return wait > 10 ? 10 : wait;
-  *polled = need(realloc(*polled, (*count + (size_t)last + 1) * sizeof **polled));
-  for (int fd = 0; fd <= last; fd++) {
-    int events = (FD_ISSET(fd, &in) ? CURL_WAIT_POLLIN : 0) | (FD_ISSET(fd, &out) ? CURL_WAIT_POLLOUT : 0);
-    if (events) (*polled)[(*count)++] = (struct curl_waitfd){.fd = fd, .events = (short)events};
-  }
-  return wait;
-}
-
-/* Writes what waits and reads what is there. Returns 0 when the stream has ended, and frees it. */
-static int stream_step(job *j) {
+/* Writes what waits and reads what is there. Frees the stream when it has ended. */
+static void stream_step(job *j) {
   nt_net *net = j->net;
   static _Thread_local uint8_t chunk[64 << 10];
   CURLcode code = CURLE_OK;
-  pthread_mutex_lock(&net->lock);
-  if (j->more.len) {
-    push(&j->out, j->more.data, j->more.len);
-    j->more.len = 0;
-  }
-  pthread_mutex_unlock(&net->lock);
   int had = j->out.len > 0;
   while (j->writable && j->out_at < j->out.len) {
     size_t n = 0;
@@ -404,17 +397,14 @@ static int stream_step(job *j) {
   }
   if (had && j->out_at == j->out.len) {
     j->out.len = j->out_at = 0;
-    pthread_mutex_lock(&net->lock);
-    if (!j->cancelled) emit(net, j->key, NT_NET_SENT, (buffer){0})->e.received = j->sent;
-    pthread_mutex_unlock(&net->lock);
+    nt_emit(net, j->key, NT_NET_SENT, (buffer){0})->e.received = j->sent;
   }
   /* What the server said before it hung up still counts, so a failed write doesn't end it here. */
   while (j->readable) {
-    pthread_mutex_lock(&net->lock);
-    int full = net->queued >= QUEUE_MAX || j->cancelled;
-    if (full) net->full = 1;
-    pthread_mutex_unlock(&net->lock);
-    if (full) return 1;
+    if (net->queued >= QUEUE_MAX) {
+      net->full = 1;
+      break;
+    }
     size_t n = 0;
     code = curl.easy_recv(j->curl, chunk, sizeof chunk, &n);
     if (code == CURLE_AGAIN) {
@@ -423,11 +413,12 @@ static int stream_step(job *j) {
     }
     if (code != CURLE_OK || n == 0) {
       finish(j, code);
-      return 0;
+      return;
     }
     on_body((char *)chunk, 1, n, j);
   }
-  return 1;
+  /* A stream that is still readable waits for room in the queue, not for its socket. */
+  nt_want(net, j->socket, (j->readable ? 0 : NT_POLL_READ) | (j->out_at < j->out.len ? NT_POLL_WRITE : 0));
 }
 
 static void stream_opened(job *j) {
@@ -435,12 +426,16 @@ static void stream_opened(job *j) {
   j->socket = -1;
   curl.easy_getinfo(j->curl, CURLINFO_ACTIVESOCKET, &j->socket);
   /* The upgrade request, before anything that was sent meanwhile. */
-  push(&j->out, j->body, j->body_len);
+  buffer all = {0};
+  nt_push(&all, j->body, j->body_len);
+  nt_push(&all, j->out.data, j->out.len);
+  free(j->out.data);
+  j->out = all;
 }
 
-/* ---- The network thread. */
+/* ---- Requests. */
 
-static int same_name(const char *line, const char *name) {
+int nt_same_name(const char *line, const char *name) {
   size_t n = strlen(name);
   return !strncasecmp(line, name, n) && (line[n] == ':' || line[n] == ';');
 }
@@ -465,8 +460,67 @@ static int is_loopback(const char *url) {
   return len >= 9 && !strncasecmp(at + len - 9, name, 9) && (len == 9 || at[len - 10] == '.');
 }
 
-static void begin(nt_net *net, job *j) {
-  CURL *c = j->curl = need(curl.easy_init());
+static void load_curl(void) {
+#ifdef __APPLE__
+  void *lib = dlopen("/usr/lib/libcurl.4.dylib", RTLD_NOW | RTLD_LOCAL);
+#else
+  void *lib = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
+#endif
+  if (!lib) {
+    curl_missing = "libcurl is not installed";
+    return;
+  }
+#define NT_CURL_LOAD(type, name, args) \
+  if (!(*(void **)&curl.name = dlsym(lib, "curl_" #name))) curl_missing = "libcurl is too old";
+  NT_CURL_FUNCTIONS(NT_CURL_LOAD)
+  if (!curl_missing && curl.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) curl_missing = "libcurl does not start";
+}
+
+static void open_crowd(nt_net *net, crowd *all) {
+  *all = (crowd){net, nt_need(curl.multi_init()), NEVER};
+  curl.multi_setopt(all->multi, CURLMOPT_SOCKETFUNCTION, on_socket);
+  curl.multi_setopt(all->multi, CURLMOPT_SOCKETDATA, all);
+  curl.multi_setopt(all->multi, CURLMOPT_TIMERFUNCTION, on_timer);
+  curl.multi_setopt(all->multi, CURLMOPT_TIMERDATA, all);
+  if (all != net->crowds) return;
+  curl.multi_setopt(all->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS);
+  curl.multi_setopt(all->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
+}
+
+/* The headers as curl wants them. */
+static struct curl_slist *header_list(const buffer *headers) {
+  struct curl_slist *list = NULL;
+  buffer line = {0};
+  for (const char *at = (const char *)headers->data, *end = at + headers->len; at < end;) {
+    size_t name = strlen(at), value = strlen(at + name + 1);
+    line.len = 0;
+    nt_push(&line, at, name);
+    /* curl's way to send a header without a value. */
+    if (!value) nt_push(&line, ";", 2);
+    else {
+      nt_push(&line, ": ", 2);
+      nt_push(&line, at + name + 1, value + 1);
+    }
+    list = nt_need(curl.slist_append(list, (const char *)line.data));
+    at += name + value + 2;
+  }
+  free(line.data);
+  return list;
+}
+
+void nt_begin_curl(job *j) {
+  nt_net *net = j->net;
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, load_curl);
+  if (curl_missing) {
+    nt_fail(j, "net::ERR_FAILED", curl_missing);
+    return;
+  }
+  crowd *all = crowd_of(j);
+  if (!all->multi) open_crowd(net, all);
+  count_streams(net);
+  j->list = header_list(&j->headers);
+  CURL *c = j->curl = nt_need(curl.easy_init());
   int ok = 1;
 #define SET(option, value) ok &= curl.easy_setopt(c, option, value) == CURLE_OK
   SET(CURLOPT_PRIVATE, j);
@@ -489,10 +543,15 @@ static void begin(nt_net *net, job *j) {
   SET(CURLOPT_ACCEPT_ENCODING, "");
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
+  SET(CURLOPT_BUFFERSIZE, (long)SCRATCH);
   SET(CURLOPT_WRITEFUNCTION, on_body);
   SET(CURLOPT_WRITEDATA, j);
   SET(CURLOPT_HEADERFUNCTION, on_header);
   SET(CURLOPT_HEADERDATA, j);
+  SET(CURLOPT_SOCKOPTFUNCTION, on_open);
+  SET(CURLOPT_SOCKOPTDATA, net);
+  SET(CURLOPT_CLOSESOCKETFUNCTION, on_close);
+  SET(CURLOPT_CLOSESOCKETDATA, net);
   int with_body = j->body_len || !strcmp(j->method, "POST") || !strcmp(j->method, "PUT") || !strcmp(j->method, "PATCH");
   if (!strcmp(j->method, "HEAD")) SET(CURLOPT_NOBODY, 1L);
   else if (with_body) {
@@ -505,79 +564,31 @@ static void begin(nt_net *net, job *j) {
   for (size_t i = 0; i < 3; i++) {
     int given = 0;
     char off[16];
-    for (struct curl_slist *h = j->headers; h && !given; h = h->next) given = same_name(h->data, own[i]);
+    for (struct curl_slist *h = j->list; h && !given; h = h->next) given = nt_same_name(h->data, own[i]);
     snprintf(off, sizeof off, "%s:", own[i]);
-    if (!given) j->headers = need(curl.slist_append(j->headers, off));
+    if (!given) j->list = nt_need(curl.slist_append(j->list, off));
   }
-  SET(CURLOPT_HTTPHEADER, j->headers);
+  SET(CURLOPT_HTTPHEADER, j->list);
   if (j->flags & NT_NET_STREAM) {
     SET(CURLOPT_CONNECT_ONLY, 1L);
     SET(CURLOPT_HTTPPROXYTUNNEL, 1L);
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
   }
 #undef SET
-  if (!ok || curl.multi_add_handle(multi_of(j), c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
+  if (!ok || curl.multi_add_handle(all->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
 }
 
-static void *run(void *user) {
-  nt_net *net = user;
-  struct curl_waitfd *polled = NULL;
-#ifdef __APPLE__
-  pthread_setname_np("nt network");
-#else
-  pthread_setname_np(pthread_self(), "nt network");
-#endif
-  for (;;) {
-    pthread_mutex_lock(&net->lock);
-    int closing = net->closing;
-    int resume = net->full && net->queued <= QUEUE_MAX / 2;
-    if (resume) net->full = 0;
-    job **end = &net->incoming;
-    while (*end) end = &(*end)->next;
-    *end = net->running;
-    net->running = net->incoming;
-    net->incoming = NULL;
-    /* Only this thread changes the list, so walking it needs no lock, but `cancelled` does. */
-    job *gone = NULL;
-    for (job **at = &net->running; *at;) {
-      job *j = *at;
-      if (j->cancelled || closing) {
-        *at = j->next;
-        j->next = gone;
-        gone = j;
-      } else at = &j->next;
+/* Does what curl can do without waiting for a socket. */
+static void settle_crowd(crowd *all) {
+  int active = 0, left = 0;
+  /* Curl asks for another call right away when it has more to do. The limit only keeps a bug from holding up the page. */
+  for (int i = 0; all->multi && i < 1000; i++) {
+    if (all->due == 0 || (all->due != NEVER && all->due <= nt_now())) {
+      all->due = NEVER;
+      curl.multi_socket_action(all->multi, CURL_SOCKET_TIMEOUT, 0, &active);
     }
-    pthread_mutex_unlock(&net->lock);
-    while (gone) {
-      job *next = gone->next;
-      if (gone->curl) curl.multi_remove_handle(multi_of(gone), gone->curl);
-      job_free(gone);
-      gone = next;
-    }
-    if (closing) {
-      free(polled);
-      return NULL;
-    }
-    count_streams(net);
-    /* The list is newest first, and the oldest should get the first connection. */
-    for (;;) {
-      job *oldest = NULL;
-      for (job *j = net->running; j && !j->curl; j = j->next) oldest = j;
-      if (!oldest) break;
-      begin(net, oldest);
-    }
-    if (resume)
-      for (job *j = net->running; j; j = j->next)
-        if (j->paused) {
-          j->paused = 0;
-          curl.easy_pause(j->curl, CURLPAUSE_CONT);
-        }
-    int active = 0, left = 0;
-    int connecting = 0;
-    curl.multi_perform(net->multi, &active);
-    if (net->streams) curl.multi_perform(net->sockets, &connecting);
     CURLMsg *m;
-    while ((m = curl.multi_info_read(net->multi, &left)) || (m = curl.multi_info_read(net->sockets, &left)))
+    while ((m = curl.multi_info_read(all->multi, &left)))
       if (m->msg == CURLMSG_DONE) {
         job *j = NULL;
         CURLcode code = m->data.result;
@@ -585,89 +596,159 @@ static void *run(void *user) {
         if (code == CURLE_OK && j->flags & NT_NET_STREAM) stream_opened(j);
         else finish(j, code);
       }
+    if (all->due != 0) break;
+  }
+}
+
+/* Does what curl and the streams can do without waiting for a socket. */
+static void settle(nt_net *net) {
+  settle_crowd(&net->crowds[0]);
+  settle_crowd(&net->crowds[1]);
+  if (net->streams)
     for (job *j = net->running, *next; j; j = next) {
       next = j->next;
-      if (j->is_open) stream_step(j);
+      if (j->is_open && (j->readable || (j->writable && j->out.len))) stream_step(j);
     }
-    unsigned streams = 0;
-    int wait = active ? 1000 : 60000;
-    if (net->streams) polled = need(realloc(polled, (size_t)net->streams * sizeof *polled));
-    for (job *j = net->running; j; j = j->next)
-      if (j->is_open) {
-        int writes = j->out_at < j->out.len;
-        /* A stream that is still readable waits for room in the queue, not for its socket. */
-        polled[streams++] = (struct curl_waitfd){.fd = j->socket, .events = (short)((j->readable ? 0 : CURL_WAIT_POLLIN) | (writes ? CURL_WAIT_POLLOUT : 0))};
-      }
-    if (connecting) wait = poll_connecting(net, &polled, &streams, wait);
-    pthread_mutex_lock(&net->lock);
-    tell(net);
-    pthread_mutex_unlock(&net->lock);
-    curl.multi_poll(net->multi, polled, streams, wait, NULL);
-    streams = 0;
-    for (job *j = net->running; j; j = j->next)
-      if (j->is_open) {
-        short got = polled[streams++].revents;
-        if (got & CURL_WAIT_POLLOUT) j->writable = 1;
-        /* Errors and hang-ups show in a read. */
-        if (got & ~CURL_WAIT_POLLOUT) j->readable = 1;
-      }
+  if (net->has_room || net->patience != NEVER) nt_http_settle(net);
+  int64_t now = net->drains ? nt_now() : 0, drained = NEVER;
+  if (net->drains)
+    for (job *j = net->running, *next; j; j = next) {
+      next = j->next;
+      if (!j->drain_until) continue;
+      if (j->drain_until <= now) drop(j);
+      else if (j->drain_until < drained) drained = j->drain_until;
+    }
+  /* An alarm that comes too early does no harm, so setting it back would only cost. */
+  int64_t next = net->patience < drained ? net->patience : drained;
+  for (int i = 0; i < 2; i++)
+    if (net->crowds[i].due < next) next = net->crowds[i].due;
+  if (next < net->alarm) {
+    int64_t wait = next - nt_now();
+    nt_poll_timer(net->set, wait > 0 ? (uint64_t)wait : 1);
+    net->alarm = next;
   }
+}
+
+/* Goes on with what came. Returns how much of it was from the network. */
+static int handle(nt_net *net, const nt_poll_event *got, int n) {
+  int active = 0, some = 0;
+  if (!net->started) return 0;
+  for (int i = 0; i < n; i++) {
+    if (got[i].token == NT_POLL_TIMER) net->alarm = NEVER;
+    if (got[i].token >= net->watches_len) continue;
+    some++;
+    int fd = (int)got[i].token;
+    watch *w = net->watches + fd;
+    if (w->conn) {
+      nt_http_ready(w->conn, (unsigned)got[i].what);
+      continue;
+    }
+    job *stream = NULL;
+    if (net->streams)
+      for (job *j = net->running; j && !stream; j = j->next)
+        if (j->is_open && j->socket == fd) stream = j;
+    if (stream) {
+      if (got[i].what & NT_POLL_WRITE) stream->writable = 1;
+      /* Errors and hang-ups show in a read. */
+      if (got[i].what & ~(unsigned)NT_POLL_WRITE) stream->readable = 1;
+    } else if (!w->wants) set_watch(net, fd, w, 0); /* An idle connection that the server closed. Curl finds out when it wants to use it. */
+    else if (w->crowd) {
+      unsigned what = (unsigned)got[i].what;
+      curl.multi_socket_action(w->crowd->multi, fd, (what & NT_POLL_READ ? CURL_CSELECT_IN : 0) | (what & NT_POLL_WRITE ? CURL_CSELECT_OUT : 0) | (what & NT_POLL_BROKEN ? CURL_CSELECT_ERR : 0), &active);
+    }
+  }
+  settle(net);
+  return some;
+}
+
+#define AT_ONCE 32
+
+/* Looks what is there, and goes on with it. */
+static int look(nt_net *net) {
+  nt_poll_event got[AT_ONCE];
+  return handle(net, got, nt_poll_wait(net->set, 0, got, AT_ONCE));
+}
+
+/* The network thread. Something that came and that the engine has not looked at for a while means that
+ * the engine is at work, so this goes on with it. */
+static void *run(void *user) {
+  nt_net *net = user;
+  int64_t nap = NAP_NS;
+#ifdef __APPLE__
+  pthread_setname_np("nt network");
+#else
+  pthread_setname_np(pthread_self(), "nt network");
+#endif
+  pthread_mutex_lock(&net->lock);
+  while (!net->closing) {
+    nt_poll_event first;
+    pthread_mutex_unlock(&net->lock);
+    int n = nt_poll_wait(net->set, -1, &first, 1);
+    pthread_mutex_lock(&net->lock);
+    uint32_t visits = net->visits;
+#ifdef __APPLE__
+    struct timespec t = {0, (long)nap};
+    if (!net->closing) pthread_cond_timedwait_relative_np(&net->end, &net->lock, &t);
+#else
+    int64_t until = nt_now() + nap;
+    struct timespec t = {(time_t)(until / 1000000000), (long)(until % 1000000000)};
+    if (!net->closing) pthread_cond_timedwait(&net->end, &net->lock, &t);
+#endif
+    if (net->closing) break;
+    if (n > 0 && first.token == NT_POLL_TIMER) {
+      net->alarm = NEVER;
+      if (net->visits != visits) settle(net);
+    }
+    int some = 0;
+    if (net->visits == visits) {
+      some = look(net);
+      tell(net);
+    }
+    /* Events that wait wake this thread as well, and it can do nothing about them. */
+    nap = some || !net->held ? NAP_NS : nap < NAP_MAX_NS / 2 ? nap * 2 : NAP_MAX_NS;
+  }
+  pthread_mutex_unlock(&net->lock);
+  return NULL;
 }
 
 /* ---- The engine's side. */
 
-static void load_curl(void) {
-#ifdef __APPLE__
-  void *lib = dlopen("/usr/lib/libcurl.4.dylib", RTLD_NOW | RTLD_LOCAL);
-#else
-  void *lib = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
-#endif
-  if (!lib) {
-    curl_missing = "libcurl is not installed";
-    return;
-  }
-#define NT_CURL_LOAD(type, name, args) \
-  if (!(*(void **)&curl.name = dlsym(lib, "curl_" #name))) curl_missing = "libcurl is too old";
-  NT_CURL_FUNCTIONS(NT_CURL_LOAD)
-  if (!curl_missing && curl.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) curl_missing = "libcurl does not start";
-}
-
 nt_net *nt_net_open(const uint8_t *ca_file, size_t ca_file_len) {
-  nt_net *net = need(calloc(1, sizeof *net));
+  nt_net *net = nt_need(calloc(1, sizeof *net));
   if (ca_file_len) net->ca_file = text(ca_file, ca_file_len);
+  net->set = nt_poll_open();
+  net->alarm = net->patience = net->crowds[0].due = net->crowds[1].due = NEVER;
   pthread_mutex_init(&net->lock, NULL);
 #ifdef __APPLE__
-  pthread_cond_init(&net->ready, NULL);
+  pthread_cond_init(&net->end, NULL);
 #else
   pthread_condattr_t a;
   pthread_condattr_init(&a);
   pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-  pthread_cond_init(&net->ready, &a);
+  pthread_cond_init(&net->end, &a);
   pthread_condattr_destroy(&a);
 #endif
   return net;
 }
 
-/* The first request pays for libcurl and the thread, so a page from a file costs neither. */
+/* The first request pays for the thread, so a page from a file costs none. */
 static void start_thread(nt_net *net) {
   net->started = 1;
-  net->multi = need(curl.multi_init());
-  net->sockets = need(curl.multi_init());
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS);
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
   if (pthread_create(&net->thread, NULL, run, net)) FAIL_OUT_OF_MEMORY();
 }
 
 void nt_net_close(nt_net *net) {
-  pthread_mutex_lock(&net->lock);
-  net->closing = 1;
-  int started = net->started;
-  pthread_mutex_unlock(&net->lock);
-  if (started) {
-    curl.multi_wakeup(net->multi);
+  if (net->started) {
+    pthread_mutex_lock(&net->lock);
+    net->closing = 1;
+    pthread_cond_signal(&net->end);
+    pthread_mutex_unlock(&net->lock);
+    nt_poll_wake(net->set);
     pthread_join(net->thread, NULL);
-    curl.multi_cleanup(net->multi);
-    curl.multi_cleanup(net->sockets);
+    while (net->running) drop(net->running);
+    nt_http_close(net);
+    for (int i = 0; i < 2; i++)
+      if (net->crowds[i].multi) curl.multi_cleanup(net->crowds[i].multi);
   }
   while (net->first) {
     event *next = net->first->next;
@@ -676,12 +757,11 @@ void nt_net_close(nt_net *net) {
   }
   event_free(lent);
   lent = NULL;
-  pthread_cond_destroy(&net->ready);
+  pthread_cond_destroy(&net->end);
   pthread_mutex_destroy(&net->lock);
-  if (net->has_wake) {
-    close(net->wake[0]);
-    close(net->wake[1]);
-  }
+  if (net->set) nt_poll_close(net->set);
+  free(net->watches);
+  free(net->scratch);
   free(net->ca_file);
   free(net);
 }
@@ -695,8 +775,8 @@ static int is_token(const uint8_t *s, size_t len) {
   return len > 0;
 }
 
-/* Reads the pairs into curl's list. Returns 0 for a header that could smuggle in another one. */
-static int read_headers(job *j, const uint8_t *at, size_t len) {
+/* Whether the pairs are ones that HTTP allows, so that none can smuggle in another. */
+static int are_headers(const uint8_t *at, size_t len) {
   const uint8_t *end = at + len;
   while (at < end) {
     const uint8_t *name = at, *name_end = memchr(at, 0, (size_t)(end - at));
@@ -705,16 +785,6 @@ static int read_headers(job *j, const uint8_t *at, size_t len) {
     if (!value_end) return 0;
     for (const uint8_t *p = value; p < value_end; p++)
       if (*p == '\r' || *p == '\n') return 0;
-    buffer line = {0};
-    push(&line, name, (size_t)(name_end - name));
-    /* curl's way to send a header without a value. */
-    if (value == value_end) push(&line, ";", 2);
-    else {
-      push(&line, ": ", 2);
-      push(&line, value, (size_t)(value_end - value) + 1);
-    }
-    j->headers = need(curl.slist_append(j->headers, (const char *)line.data));
-    free(line.data);
     at = value_end + 1;
   }
   return 1;
@@ -722,9 +792,7 @@ static int read_headers(job *j, const uint8_t *at, size_t len) {
 
 void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                   const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags) {
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, load_curl);
-  job *j = need(calloc(1, sizeof *j));
+  job *j = nt_need(calloc(1, sizeof *j));
   const char *wrong = NULL, *name = "net::ERR_INVALID_ARGUMENT";
   j->net = net;
   j->key = key;
@@ -733,83 +801,85 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
   j->url = text(url, url_len);
   j->body = (uint8_t *)text(body, body_len);
   j->body_len = body_len;
-  if (curl_missing) {
-    wrong = curl_missing;
-    name = "net::ERR_FAILED";
+  j->started = nt_now();
+  if (!net->set) {
+    wrong = "too many open files";
+    name = "net::ERR_INSUFFICIENT_RESOURCES";
   } else if (!is_token(method, method_len)) wrong = "bad method";
   else if (url_len && memchr(url, 0, url_len)) wrong = "bad URL";
-  else if (!read_headers(j, headers, headers_len)) wrong = "bad header";
+  else if (!are_headers(headers, headers_len)) wrong = "bad header";
+  else nt_push(&j->headers, headers, headers_len);
   pthread_mutex_lock(&net->lock);
   if (wrong) {
     emit_failure(net, key, name, wrong);
-    tell(net);
-    pthread_mutex_unlock(&net->lock);
     job_free(j);
-    return;
+  } else {
+    if (!net->started) start_thread(net);
+    j->next = net->running;
+    net->running = j;
+    if (nt_http_takes(j)) net->has_room = 1;
+    else nt_begin_curl(j);
+    settle(net);
   }
-  j->next = net->incoming;
-  net->incoming = j;
-  if (!net->started) start_thread(net);
   pthread_mutex_unlock(&net->lock);
-  curl.multi_wakeup(net->multi);
 }
 
 void nt_net_send(nt_net *net, uint64_t key, const uint8_t *bytes, size_t len) {
-  int found = 0;
   pthread_mutex_lock(&net->lock);
-  job *lists[] = {net->incoming, net->running};
-  for (int i = 0; i < 2 && !found; i++)
-    for (job *j = lists[i]; j && !found; j = j->next)
-      if (j->key == key && !j->cancelled && j->flags & NT_NET_STREAM) {
-        push(&j->more, bytes, len);
-        found = 1;
-      }
+  for (job *j = net->running; j; j = j->next)
+    if (j->key == key && j->flags & NT_NET_STREAM) {
+      nt_push(&j->out, bytes, len);
+      if (j->is_open) stream_step(j);
+      break;
+    }
   pthread_mutex_unlock(&net->lock);
-  if (found) curl.multi_wakeup(net->multi);
+}
+
+/* The bodies of redirects and preflights are short, as a rule. */
+static int may_drain(const job *j) {
+  return j->answered && !j->paused && !j->held && !(j->flags & NT_NET_STREAM) && ((j->status >= 300 && j->status < 400) || !strcmp(j->method, "OPTIONS"));
 }
 
 /* Cancels every request whose key, without its lowest `shift` bits, is `key`. */
 static void cancel(nt_net *net, uint64_t key, int shift) {
+  int some = 0;
   pthread_mutex_lock(&net->lock);
-  int found = 0;
-  job *lists[] = {net->incoming, net->running};
-  for (int i = 0; i < 2; i++)
-    for (job *j = lists[i]; j; j = j->next)
-      if (j->key >> shift == key) j->cancelled = found = 1;
-  int waiting = net->first != NULL;
+  for (job *j = net->running, *next; j; j = next) {
+    next = j->next;
+    if (j->key >> shift != key) continue;
+    if (!shift && may_drain(j)) {
+      /* Its number may be somebody else's from now on. */
+      j->key = UINT64_MAX;
+      j->drain_until = nt_now() + DRAIN_NS;
+      net->drains++;
+    } else drop(j);
+    some = 1;
+  }
   net->last = NULL;
   for (event **at = &net->first; *at;) {
     event *e = *at;
     if (e->key >> shift == key) {
       *at = e->next;
-      net->queued -= e->body.len;
+      net->queued -= weight(e);
       event_free(e);
     } else {
       net->last = e;
       at = &e->next;
     }
   }
-  if (waiting && !net->first) set_wake(net, 0);
-  /* Most pages close with nothing under way. A download that waits for room may have it now. */
-  int wanted = net->started && (found || net->full);
+  if (some) {
+    count_streams(net);
+    /* Another request may get the connection. */
+    settle(net);
+  }
+  tell(net);
   pthread_mutex_unlock(&net->lock);
-  if (wanted) curl.multi_wakeup(net->multi);
 }
 
 void nt_net_cancel(nt_net *net, uint64_t key) { cancel(net, key, 0); }
 void nt_net_leave(nt_net *net, uint32_t client) { cancel(net, client, 32); }
 
-int32_t nt_net_wake_fd(nt_net *net) {
-  pthread_mutex_lock(&net->lock);
-  if (!net->has_wake && !pipe(net->wake)) {
-    for (int i = 0; i < 2; i++) fcntl(net->wake[i], F_SETFD, FD_CLOEXEC);
-    net->has_wake = 1;
-    if (net->first) set_wake(net, 1);
-  }
-  int fd = net->has_wake ? net->wake[0] : -1;
-  pthread_mutex_unlock(&net->lock);
-  return fd;
-}
+int32_t nt_net_wake_fd(nt_net *net) { return net->set ? nt_poll_fd(net->set) : -1; }
 
 /* Where the first event for the client hangs, or NULL. */
 static event **first_for(nt_net *net, uint32_t client) {
@@ -818,43 +888,70 @@ static event **first_for(nt_net *net, uint32_t client) {
   return NULL;
 }
 
+static void go_on(job *j) {
+  j->paused = 0;
+  if (j->http) nt_http_resume(j);
+  else curl.easy_pause(j->curl, CURLPAUSE_CONT);
+}
+
+/* Lets downloads go on that wait for room in the queue. */
+static void resume(nt_net *net) {
+  net->full = 0;
+  for (job *j = net->running; j; j = j->next)
+    if (j->paused && !j->held) go_on(j);
+  settle(net);
+}
+
+void nt_net_hold(nt_net *net, uint64_t key, uint32_t on) {
+  pthread_mutex_lock(&net->lock);
+  for (job *j = net->running; j; j = j->next)
+    if (j->key == key && !(j->flags & NT_NET_STREAM)) {
+      j->held = on != 0;
+      if (!on && j->paused && !net->full) {
+        go_on(j);
+        settle(net);
+      }
+      break;
+    }
+  tell(net);
+  pthread_mutex_unlock(&net->lock);
+}
+
 int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event *out) {
   event_free(lent);
   lent = NULL;
   pthread_mutex_lock(&net->lock);
+  net->visits++;
   event **at = first_for(net, client);
-  if (!at && wait_ns) {
-    struct timespec now, until;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+  if (!at && net->started) {
+    look(net);
+    at = first_for(net, client);
+  }
+  if (!at && wait_ns && net->set) {
     if (wait_ns > 86400000000000u) wait_ns = 86400000000000u;
-    uint64_t end = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec + wait_ns;
-    while (!(at = first_for(net, client))) {
-#ifdef __APPLE__
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      uint64_t time = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
-      if (time >= end) break;
-      until = (struct timespec){(time_t)((end - time) / 1000000000u), (long)((end - time) % 1000000000u)};
-      pthread_cond_timedwait_relative_np(&net->ready, &net->lock, &until);
-#else
-      until = (struct timespec){(time_t)(end / 1000000000u), (long)(end % 1000000000u)};
-      if (pthread_cond_timedwait(&net->ready, &net->lock, &until) == ETIMEDOUT) break;
-#endif
+    int64_t end = nt_now() + (int64_t)wait_ns, left = (int64_t)wait_ns;
+    while (!at && left > 0) {
+      nt_poll_event got[AT_ONCE];
+      pthread_mutex_unlock(&net->lock);
+      int n = nt_poll_wait(net->set, left, got, AT_ONCE);
+      pthread_mutex_lock(&net->lock);
+      net->visits++;
+      handle(net, got, n);
+      at = first_for(net, client);
+      left = end - nt_now();
     }
   }
   event *e = at ? *at : NULL;
-  int resume = 0;
   if (e) {
     *at = e->next;
     if (net->last == e) {
       net->last = NULL;
       for (event *k = net->first; k; k = k->next) net->last = k;
     }
-    if (!net->first) set_wake(net, 0);
-    net->queued -= e->body.len;
-    resume = net->full && net->queued <= QUEUE_MAX / 2;
-  }
+    net->queued -= weight(e);
+    if (net->full && net->queued <= QUEUE_MAX / 2) resume(net);
+  } else tell(net);
   pthread_mutex_unlock(&net->lock);
-  if (resume) curl.multi_wakeup(net->multi);
   if (!e) return 0;
   lent = e;
   *out = e->e;

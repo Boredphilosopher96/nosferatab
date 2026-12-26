@@ -29,6 +29,9 @@ pub struct Declared {
     /// Line and column in the sheet or the attribute, from 1.
     pub line: u32
     pub column: u32
+    /// As written, with its semicolon if it has one or the white space behind it, and where that ends.
+    pub text: str
+    pub end: (u32, u32)
 }
 
 /// A rule that matched, a style attribute, or what attributes such as `width` stand for.
@@ -39,6 +42,8 @@ pub struct MatchedRule {
     pub within: Vec<str>
     /// The `style` or `link` element. None for imports, script's sheets and Blink's own.
     pub owner: nt.base.NodeId
+    /// [[Loaded.serial]], for a rule.
+    pub sheet: Option<u32>
     pub url: str
     pub line: u32
     pub column: u32
@@ -46,6 +51,10 @@ pub struct MatchedRule {
     pub specificity: u32
     /// Position of the cascade layer. Later layers win, and [[UNLAYERED]] wins over all.
     pub layer: u16
+    /// What stands between the braces, or the whole attribute, and where that starts and ends.
+    pub body: str
+    pub body_from: (u32, u32)
+    pub body_to: (u32, u32)
     pub declared: Vec<Declared>
 }
 
@@ -54,19 +63,25 @@ pub struct MatchedRule {
 pub fn Styles.style_of(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
-    if doc.kind(node) != .Element || !doc.is_within(node, nt.dom.ROOT) { return HIDDEN }
+    if doc.kind(node) != .Element || doc.node(node).flags & nt.dom.CONNECTED == 0 { return HIDDEN }
     let path: Vec<nt.base.NodeId> = []
     let up = node
     while up != nt.dom.ROOT && !up.is_none() {
         path.push(up)
-        up = doc.node(up).parent
+        up = doc.flat_parent(up)
     }
+    // The flat tree leaves it out.
+    if up.is_none() { return HIDDEN }
     let ledger = nt.base.Ledger.new()
     let m = nt.css.Matcher.new(doc, names, states, s.engine.quirks)
     let ancestors = nt.css.Ancestors.new()
     let above = Above { parent: INITIAL, after: INITIAL, blockify: false, is_root: true }
     s.motion.quiet = true
-    defer { s.motion.quiet = false }
+    s.unshown.clear()
+    defer {
+        s.motion.quiet = false
+        s.unshown.clear()
+    }
     if pseudo is .Other { kind, arg } {
         s.engine.asked = kind
         s.engine.asked_arg = arg
@@ -84,22 +99,14 @@ pub fn Styles.style_of(
         let n = path[i]
         let id = s.of(n)
         // What the page has already is right, apart from what is not displayed.
-        if i == 0 || id == HIDDEN || is_light { id = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, way, above, n)).id }
+        if i == 0 || id == HIDDEN || is_light { id = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, way, Above { tree: tree_of(doc, n), ..above }, n), 0).id }
+        if s.of(n) == HIDDEN && s.engine.has_containers { s.unshown.push((n, id)) }
         let display = s.box_of(id).display
         if is_light && (i == 0 || s.engine.has_match(s.engine.asked)) {
             s.drop_unmet(doc, names, n, true)
-            collect_sources(mut s.engine, s.engine.asked, 0, 0)
-            let who = Who { node: n, tag: nt.base.Atom.none(), pseudo: s.engine.asked }
-            let up = light
-            loop {
-                let parent = s.highlight_parent(id, up, colored)
-                light = .Some(compute_new(mut s, doc, names, mut ledger, who, Above { parent, after: parent, blockify: false, is_root: false }, .None, .None))
-                let sets = s.engine.color_set(colored)
-                // `currentcolor` is the color of the element, whatever the highlight above has.
-                let again = colored && !sets
-                colored = sets
-                if !again { break }
-            }
+            let l = s.light_from(doc, names, mut ledger, n, s.engine.asked, Light { style: light, colored, paired: false })
+            light = l.style
+            colored = l.colored
             if i == 0 { return light ?? HIDDEN }
         }
         if i == 0 {
@@ -109,10 +116,14 @@ pub fn Styles.style_of(
                 .Before => nt.css.Pseudo.Before
                 .After => nt.css.Pseudo.After
                 .Marker => nt.css.Pseudo.Marker
+                .BeforeMarker => nt.css.Pseudo.BeforeMarker
+                .AfterMarker => nt.css.Pseudo.AfterMarker
                 .FirstLetter => nt.css.Pseudo.FirstLetter
                 .FirstLine => nt.css.Pseudo.FirstLine
                 .Backdrop => nt.css.Pseudo.Backdrop
                 .DetailsContent => nt.css.Pseudo.DetailsContent
+                .Checkmark => nt.css.Pseudo.Checkmark
+                .PickerIcon => nt.css.Pseudo.PickerIcon
                 .Other { kind, .. } => kind
                 _ => nt.css.Pseudo.Placeholder
             }
@@ -122,6 +133,9 @@ pub fn Styles.style_of(
             if pseudo == .DetailsContent && doc.is_html(node, nt.base.names.DETAILS) {
                 return s.resolve_details(doc, names, mut ledger, node, pseudo, inner)
             }
+            if pseudo == .Picker && doc.is_html(node, nt.base.names.SELECT) && !doc.is_list_box(node) {
+                return s.picker_part(doc, names, mut ledger, node, id, nt.base.names.INTERNAL_SELECT_PICKER)
+            }
             collect_sources(mut s.engine, css, 0, 0)
             return compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: css }, Above { parent: id, after: id, blockify, is_root: false }).id
         }
@@ -130,6 +144,18 @@ pub fn Styles.style_of(
         ancestors.push(doc, names, n)
     }
     HIDDEN
+}
+
+/// The computed value that `node` has without its animation elements, for them to add to.
+pub fn Styles.write_bare(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, name: nt.base.Atom, prop: nt.css.PropId, mut out: str
+) needs { nt.text.Shaper } {
+    s.is_bare = true
+    let id = s.style_of(doc, names, states, node, .None)
+    s.is_bare = false
+    let is_plain = prop.raw == nt.css.prop.OPACITY && s.has_shape_numbers(node) && s.paint_of(id).opacity == 1.0
+    if is_plain && doc.attr(node, name) is .Some(v) { return out.push(v) }
+    s.write_computed(id, prop, mut out)
 }
 
 /// Whether the pseudo-element is one inside a control, and `node` is no such control. No rule matches it then.
@@ -158,16 +184,54 @@ priv fn has_hint(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
 
 /// An answer of [[Styles.style_of]]. Whoever reads one property of an element reads more of them.
 @derive(Copy)
-priv struct Asked { node: nt.base.NodeId, pseudo: Pseudo, style: nt.base.StyleId }
+priv struct Asked {
+    node: nt.base.NodeId, pseudo: Pseudo, style: nt.base.StyleId
+    /// Whether rules match `::before` and `::after` of the element.
+    before: bool, after: bool
+}
 
 /// The style that [[Styles.value]] reads.
 pub fn Styles.ask(
     mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
-    if s.asked is .Some(a) && a.node == node && a.pseudo == pseudo { return a.style }
+    s.ask_all(doc, names, states, node, pseudo).style
+}
+
+priv fn Styles.ask_all(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
+) -> Asked needs { nt.text.Shaper } {
+    if s.asked is .Some(a) && a.node == node && a.pseudo == pseudo { return a }
     let style = s.style_of(doc, names, states, node, pseudo)
-    s.asked = .Some(Asked { node, pseudo, style })
-    style
+    let a = Asked { node, pseudo, style, before: s.engine.has_match(.Before), after: s.engine.has_match(.After) }
+    s.asked = .Some(a)
+    a
+}
+
+/// The style that `getComputedStyle` reads from. `None` for an element that has none, which is one
+/// outside the document or inside of what Blink draws itself. Nothing hidden has a box, so there
+/// little but this style decides.
+pub fn Styles.readable(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
+) -> Option<nt.base.StyleId> needs { nt.text.Shaper } {
+    let id = s.of(node)
+    if id != HIDDEN {
+        // A block that comes first in another shows the first line of that one.
+        let shows = pseudo == .FirstLetter && !is_control(doc, node) || pseudo == .FirstLine && has_first_letter(s.box_of(id).display)
+        if shows && s.pseudo_of(node, pseudo) is .Some(own) { return .Some(own) }
+        return .Some(if pseudo == .None { id } else { s.ask(doc, names, states, node, pseudo) })
+    }
+    if !doc.is_within_host(node, nt.dom.ROOT) || s.is_unseen(doc, node) { return .None }
+    .Some(s.ask(doc, names, states, node, pseudo))
+}
+
+/// The style of `::selection` in an element, when a sheet of the page gives it a color or a background there or
+/// further out. HasAuthorHighlightColors.
+pub fn Styles.selection_look(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId
+) -> Option<nt.base.StyleId> needs { nt.text.Shaper } {
+    let known: std.Map<u32, Light> = std.Map.new()
+    let l = s.light_of(doc, names, states, node, .Selection, nt.base.Atom.none(), mut known)
+    if l.paired { l.style } else { .None }
 }
 
 /// The generated boxes that the element has, or would have if no `display: none` hid them.
@@ -181,46 +245,52 @@ pub fn Styles.pseudo_kinds(
         return out
     }
     if s.is_unseen(doc, node) { return out }
-    if s.box_of(s.ask(doc, names, states, node, .None)).display == .ListItem { out.push(.Marker) }
-    for (kind, css) in [(Pseudo.Before, nt.css.Pseudo.Before), (Pseudo.After, nt.css.Pseudo.After)] {
-        let _id = s.style_of(doc, names, states, node, .None)
-        if !s.engine.has_match(css) { continue }
+    let own = s.ask_all(doc, names, states, node, .None)
+    if s.box_of(own.style).display.is_list_item() { out.push(.Marker) }
+    for (kind, has_rules) in [(Pseudo.Before, own.before), (Pseudo.After, own.after)] {
+        if !has_rules { continue }
         let id = s.ask(doc, names, states, node, kind)
         if s.rare_of(id).get(nt.css.prop.CONTENT) is .Some(v) && !v.is_kw(nt.css.kw.NORMAL) && !v.is_kw(nt.css.kw.NONE) { out.push(kind) }
     }
     out
 }
 
-/// What `getComputedStyle` answers, for longhands, shorthands and custom properties. Empty for an
-/// unknown property.
+/// What `getComputedStyle` answers for a longhand or a shorthand. Empty where the element has no style.
 pub fn Styles.value(
-    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo, property: view str
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo, prop: nt.css.PropId
 ) -> str needs { nt.text.Shaper } {
-    let id = s.of(node)
-    if id == HIDDEN && (!doc.is_within_host(node, nt.dom.ROOT) || s.is_unseen(doc, node)) { return "" }
-    // A block that comes first in another shows the first line of that one.
-    let shown = pseudo == .FirstLetter && !is_control(doc, node) || pseudo == .FirstLine && has_first_letter(s.box_of(id).display)
-    if shown && id != HIDDEN && s.pseudo_of(node, pseudo) is .Some(own) { id = own }
-    else if pseudo != .None || id == HIDDEN { id = s.ask(doc, names, states, node, pseudo) }
-    if property.starts_with("--") {
-        let .Some(name) = names.find(property) else { return "" }
-        let .Some(row) = s.engine.vars.row(s.style(id).vars).get(name) else { return "" }
-        return s.engine.texts.row(row).trim().clone()
-    }
-    // Only a marker without content says so: ComputedStyle::ContentPreventsBoxGeneration.
-    if pseudo == .Marker && property == "content" && s.rare_of(id).get(nt.css.prop.CONTENT) is .Some(v) && v.is_kw(nt.css.kw.NONE) { return "none" }
     let out = ""
-    if nt.css.prop_find(property) is .Some(p) {
-        if pseudo == .None { s.write_computed_for(doc, node, id, p, mut out) } else { s.write_computed(id, p, mut out) }
-    }
+    let .Some(id) = s.readable(doc, names, states, node, pseudo) else { return out }
+    // Only a marker without content says so: ComputedStyle::ContentPreventsBoxGeneration.
+    if pseudo == .Marker && prop.raw == nt.css.prop.CONTENT && s.rare_of(id).get(nt.css.prop.CONTENT) is .Some(v) && v.is_kw(nt.css.kw.NONE) { return "none" }
     // The element in the field has these from its own style attribute.
     if pseudo == .Placeholder && has_hint(doc, node) {
-        if property == "display" { return "block" }
-        if property == "unicode-bidi" { return "isolate" }
+        if prop.raw == nt.css.prop.DISPLAY { return "block" }
+        if prop.raw == nt.css.prop.UNICODE_BIDI { return "isolate" }
     }
+    if pseudo == .None { s.write_computed_for(doc, node, id, prop, mut out) } else { s.write_computed(id, prop, mut out) }
+    if prop.raw == nt.css.prop.CONTENT && out == "normal" && pseudo == .Marker && s.rare_of(id).get(nt.css.prop.CONTENT) is .Some(v) && v.is_kw(nt.css.kw.NONE) { return "none" }
     // These are only there with some content. ComputedStyleUtils::ValueForContentData.
-    if property == "content" && out == "normal" && pseudo is .Before | .After | .Other { kind: .Checkmark | .PickerIcon | .InterestButton, .. } { return "none" }
+    if prop.raw == nt.css.prop.CONTENT && pseudo is .Before | .After | .Other { kind: .Checkmark | .PickerIcon | .InterestButton, .. } && out == "normal" { return "none" }
     out
+}
+
+/// What `getComputedStyle` answers for a custom property, whose name starts with `--`.
+pub fn Styles.custom_value(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo, property: view str
+) -> str needs { nt.text.Shaper } {
+    let .Some(id) = s.readable(doc, names, states, node, pseudo) else { return "" }
+    let .Some(name) = names.find(property) else { return "" }
+    let .Some(row) = var_of(s.engine.vars, s.style(id).vars, name) else { return "" }
+    s.engine.texts.row(row).trim().clone()
+}
+
+/// The custom properties with a value, as `getComputedStyle` counts them.
+pub fn Styles.custom_names(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, pseudo: Pseudo
+) -> Vec<nt.base.Atom> needs { nt.text.Shaper } {
+    let .Some(id) = s.readable(doc, names, states, node, pseudo) else { return [] }
+    var_names(s.engine.vars, s.style(id).vars)
 }
 
 /// Everything that applies to `node` or to one of its pseudo-elements, strongest first. Inherited
@@ -249,17 +319,18 @@ pub fn Styles.matched_rules(
         if source.entry is .Some(e) { out.push(explain_rule(s.engine, names, source, si.to_u32(), e, mode, rtl)) } else {
             let text = ""
             if !source.inline { push_hints(doc, node, true, mut text) } else if doc.attr(node, nt.base.names.STYLE) is .Some(t) { text.push(t) }
-            let parsed = nt.css.Block.parse(mut names, text)
+            let parsed = nt.css.Block.parse(mut names, text.clone())
             out.push(MatchedRule {
-                origin: if source.inline { .StyleAttribute } else { .Attributes }, selector: "", within: [], owner: node, url: "", line: 1, column: 1
-                specificity: 0, layer: UNLAYERED, declared: explain_decls(s.engine, names, parsed.text, parsed.decls.view_of(), 0, source, si.to_u32(), mode, rtl)
+                origin: if source.inline { .StyleAttribute } else { .Attributes }, selector: "", within: [], owner: node, sheet: .None, url: "", line: 1, column: 1
+                specificity: 0, layer: UNLAYERED, body_from: (1, 1), body_to: nt.css.position(text, text.len().to_u32()), body: text.clone()
+                declared: explain_decls(s.engine, names, parsed.text, parsed.decls.view_of(), 0, source, si.to_u32(), mode, rtl)
             })
         }
     }
     out
 }
 
-priv fn explain_rule(
+fn explain_rule(
     e: Engine, names: nt.base.Atoms, source: Source, si: u32, entry: Entry, mode: nt.css.WritingMode, rtl: bool
 ) -> MatchedRule {
     let l = e.sheets[entry.sheet.to_u64()]
@@ -272,17 +343,18 @@ priv fn explain_rule(
     while up != nt.css.NO_RULE {
         let r = sheet.rules[up.to_u64()]
         if rule.kind == .NestedDecls && selector.is_empty() && r.kind == .Style { selector = r.prelude }
-        let stop = r.prelude.end
-        if stop < r.start { stop = r.start }
+        let stop = stop_of(r)
         within.push(sheet.text[r.start.to_u64()..stop.to_u64()].trim().clone())
         up = r.parent
     }
     within.reverse()
     let (line, column) = nt.css.position(sheet.text, rule.start)
     let decls = sheet.decls.view_of()[rule.decls.start.to_u64()..rule.decls.end.to_u64()]
+    let body = braces_of(sheet.text, stop_of(rule))
     MatchedRule {
         origin: if l.origin == UA { .UserAgent } else { .Author }, selector: sheet.slice(selector).to_owned(), within: move within
-        owner: l.owner, url: l.url.clone(), line, column, specificity: entry.specificity, layer: source.layer
+        owner: l.owner, sheet: .Some(l.serial), url: l.url.clone(), line, column, specificity: entry.specificity, layer: source.layer
+        body: sheet.text[body.start.to_u64()..body.end.to_u64()].clone(), body_from: nt.css.position(sheet.text, body.start), body_to: nt.css.position(sheet.text, body.end)
         declared: explain_decls(e, names, sheet.text, decls, rule.decls.start, source, si, mode, rtl)
     }
 }
@@ -296,6 +368,7 @@ priv fn explain_decls(
     let items = e.blocks[source.block.to_u64()].items.view_of()[source.from.to_u64()..source.to.to_u64()]
     let is_set = e.blocks[source.block.to_u64()].is_set
     let at: u64 = 0
+    let places = nt.css.Places.new((1, 1))
     for i in 0..decls.len() {
         let d = decls[i]
         let won: Vec<nt.css.PropId> = []
@@ -315,11 +388,84 @@ priv fn explain_decls(
             at += 1
         }
         let outcome: Outcome = if won.is_empty() && lost.is_empty() { .Invalid } else if won.is_empty() { .Loses } else if lost.is_empty() { .Wins } else { .WinsInPart }
-        let (line, column) = nt.css.position(text, d.start)
+        let (line, column) = places.find(text, d.start)
+        let end = declaration_end(text, d.value.end)
         out.push(Declared {
             name: if d.is_custom() { names.text(d.name).to_owned() } else { nt.css.decl_name(text, d) }
             value: text[d.value.start.to_u64()..d.value.end.to_u64()].clone(), important: d.is_important(), outcome, won: move won, lost: move lost, line, column
+            text: text[d.start.to_u64()..end.to_u64()].clone(), end: places.find(text, end)
         })
     }
     out
+}
+
+/// An author's sheet. `serial` is [[MatchedRule.sheet]].
+pub struct SheetPlace { pub serial: u32, pub version: u32, pub by_tools: bool, pub owner: nt.base.NodeId, pub url: str, pub bytes: u64, pub lines: u32 }
+
+/// Whether an inspector shows the sheet: not one that only a script holds.
+priv fn Styles.is_used(s: Styles, slot: u32) -> bool {
+    let l = s.engine.sheets[slot.to_u64()]
+    if !l.owner.is_none() || l.by_tools || !l.import_url.is_empty() { return true }
+    s.engine.adoptions.any({ a => a.sheets.contains(slot) })
+}
+
+pub fn Styles.author_sheets(s: Styles) -> Vec<SheetPlace> {
+    let out: Vec<SheetPlace> = []
+    for i in 0..s.engine.sheets.len() {
+        let l = s.engine.sheets[i]
+        if l.origin == UA || l.is_free || !s.is_used(i.to_u32()) { continue }
+        let (lines, _) = nt.css.position(l.sheet.text, l.sheet.text.len().to_u32())
+        out.push(SheetPlace { serial: l.serial, version: l.version, by_tools: l.by_tools, owner: l.owner, url: l.url.clone(), bytes: l.sheet.text.len(), lines })
+    }
+    out
+}
+
+pub fn Styles.sheet_text(s: Styles, serial: u32) -> Option<str> {
+    match s.numbered(serial) { .Some(i) => .Some(s.engine.sheets[i].sheet.text.clone()), .None => .None }
+}
+
+/// Where the prelude of a rule ends. A rule without one starts with its at-keyword.
+fn stop_of(r: nt.css.Rule) -> u32 { std.num.max(r.prelude.end, r.start) }
+
+/// What is between the braces of the block that comes next. Declarations that stand between nested
+/// rules have no braces of their own, and get an empty span.
+fn braces_of(text: view str, from: u32) -> nt.css.Span {
+    let all = text.len().to_u32()
+    let t = nt.css.Tokenizer.over(std.bytes.of_str(text), nt.css.Span { start: from, end: all })
+    let start = from
+    let depth: u32 = 0
+    while true {
+        let k = t.next()
+        match k.kind {
+            .Eof => { return nt.css.Span { start, end: if depth == 0 { start } else { all } } }
+            .LBrace => {
+                if depth == 0 { start = k.end }
+                depth += 1
+            }
+            .RBrace => {
+                if depth <= 1 { return nt.css.Span { start, end: if depth == 0 { start } else { k.start } } }
+                depth -= 1
+            }
+            .Semicolon if depth == 0 => { return nt.css.Span { start, end: start } }
+            _ => {}
+        }
+    }
+    nt.css.Span { start, end: start }
+}
+
+/// After the value come `!important` and the semicolon. Without one, the declaration takes all of what
+/// is left of its block, as in Chromium.
+priv fn declaration_end(text: view str, from: u32) -> u32 {
+    let all = text.len().to_u32()
+    let t = nt.css.Tokenizer.over(std.bytes.of_str(text), nt.css.Span { start: from, end: all })
+    while true {
+        let k = t.next()
+        match k.kind {
+            .Eof => { return all }
+            .RBrace => { return k.start }
+            .Semicolon => { return k.end }
+            _ => {}
+        }
+    }
+    all
 }

@@ -8,9 +8,9 @@ included. All accounts are made up. The vault is a folder below ./out with a key
 --ask also uses a password that a person has to allow. On macOS that opens a question on the screen, so it is
 for machines with nobody there. Other systems can't ask, and check it always.
 """
-import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, socket, struct, subprocess, sys, threading, time
+import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, signal, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 PASSWORD = "Correct-Horse/7 battery&staple"
 USER, CODE_KEY = "sam@acme.test", "JBSWY3DPEHPK3PXP"
@@ -22,7 +22,7 @@ failed = []
 
 
 def check(name, good, detail=""):
-    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"))
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"), flush=True)
     if not good:
         failed.append(name)
 
@@ -58,6 +58,45 @@ $('form').onsubmit = async e => {
     $('#' + step).hidden = true; step = said.next; $('#' + step).hidden = false;
 };
 </script>"""
+
+# The same provider without a script, as most of them are. The last page is how SAML brings the answer to an app.
+PLAIN = """<!doctype html><title>Acme sign-in</title><p role=alert>ALERT</p>
+<form method=post action="PATH"><input type=hidden name=csrf value=c5rf>FIELDS<button name=go value=1>Continue</button></form>"""
+WHO = "<label>Email <input name=user autocomplete=username></label>"
+WORD = "<label>Password <input name=pass type=password></label>"
+CODE = "<label>Verification code <input name=code autocomplete=one-time-code></label>"
+CARRY = """<!doctype html><title>One moment</title><body onload="document.forms[0].submit()"><form method=post action="PLACE/acs">
+<input type=hidden name=SAMLResponse value="PHNhbWw+"><input type=hidden name=RelayState value="/"><noscript><button>Continue</button></noscript></form>"""
+
+
+def bare(method, path, query, form, raw):
+    to = query.get("to", [""])[0]
+    where = "?to=" + quote(to, safe="")
+    page = lambda at, fields, alert="": (PLAIN.replace("PATH", at + where).replace("FIELDS", fields).replace("ALERT", alert), {}, 200)
+    if method == "GET":
+        return {"/bare": page("/bare/in", WHO + WORD), "/bare/long": page("/bare/who", WHO), "/bare/code": page("/bare/code", CODE)}[path]
+    if form.get("csrf") != ["c5rf"]:
+        return "<p>stale", {}, 403
+    if path == "/bare/who":
+        return page("/bare/in", f'<input type=hidden name=user value="{form["user"][0]}">' + WORD)
+    if path == "/bare/in":
+        if form.get("user") == [USER] and form.get("pass") == [PASSWORD] and "refuse" not in to:
+            return "", {"Location": "/bare/code" + where}, 303
+        return page("/bare/in", WHO + WORD, "Wrong password.")
+    if path == "/bare/code" and form.get("code", [""])[0] in codes():
+        return CARRY.replace("PLACE", to), {}, 200
+    return "<p>no", {}, 403
+
+
+# Forms that somebody put into the provider's page.
+FORMS = {
+    "to a stranger": '<form method=post action="STRANGER/form"><input name=pass type=password><button>Go</button></form>',
+    "in an address": '<form action="/get"><input name=pass type=password><button>Go</button></form>',
+    "as plain text": '<form method=post action="/text" enctype="text/plain"><input name=pass type=password><button>Go</button></form>',
+    "twice": '<form method=post action="/twice"><input name=pass type=password><input type=hidden name=b><button onclick="form.b.value = form.pass.value">Go</button></form>',
+    "inside another text": '<form method=post action="/note"><input name=pass type=password><input type=hidden name=b><button onclick="form.b.value = `it is ${form.pass.value}`; form.pass.name = ``">Go</button></form>',
+    "past a redirect": '<form method=post action="/away"><input name=pass type=password><button>Go</button></form>',
+}
 
 # What a script would do that got into the provider's own page.
 STEAL = """<!doctype html><title>Acme sign-in</title><style>input,button{display:block;width:240px;height:24px}</style>
@@ -114,6 +153,14 @@ def provider(method, path, query, form, raw, cookie):
     to = query.get("to", [""])[0]
     if method == "GET" and path == "/sso":
         return ("", {"Location": to + "/back?ticket=1"}, 302) if "provider=1" in cookie and to else (FORM, {}, 200)
+    if path.startswith("/bare"):
+        return bare(method, path, query, form, raw)
+    if path == "/guest":
+        return f"<!doctype html><title>Acme</title><p>News</p><iframe width=400 height=300 src='{stranger.url}/'></iframe>", {}, 200
+    if path == "/alone":
+        return FORM, {"X-Frame-Options": "SAMEORIGIN"}, 200
+    if path == "/forms":
+        return "<!doctype html><title>forms</title>" + FORMS[query["kind"][0]].replace("STRANGER", stranger.url), {}, 200
     if path == "/who":
         return json.dumps({"next": "pass"} if form["who"] == [USER] else {"error": "Who?"}), {}, 200
     if path == "/pass":
@@ -157,18 +204,34 @@ def app(name):
     def answer(method, path, query, form, raw, cookie):
         if path == "/back":
             return "", {"Location": "/", "Set-Cookie": f"{name}=1; Path=/"}, 302
+        if path == "/acs" and form.get("SAMLResponse") == ["PHNhbWw+"]:
+            return "", {"Location": form["RelayState"][0], "Set-Cookie": f"{name}=1; Path=/"}, 303
         if f"{name}=1" in cookie:
             return f"<title>{name}</title><p>Hello Sam", {}, 200
-        return "", {"Location": f"{idp.url}/sso?to={quote(own[name].url, safe='')}"}, 302
+        return "", {"Location": f"{idp.url}{WAYS.get(name, '/sso')}?to={quote(own[name].url, safe='')}"}, 302
 
     return answer
+
+
+def around(method, path, query, *_):
+    """An app that shows its provider in a frame. The address of the frame and how it looks are in its own."""
+    if path in ("/back", "/acs"):
+        return "<script>top.location = '/home'</script>", {}, 200
+    if path == "/home":
+        return "<title>inside</title><p>Hello Sam", {}, 200
+    if path == "/words":
+        return "<title>around</title><iframe width=400 height=300 srcdoc='" + FORM.replace("&", "&amp;").replace("'", "&#39;") + "'></iframe>", {}, 200
+    return f"<title>around</title><p>Welcome</p><iframe width=400 height=300 {query.get('how', [''])[0]} src='{query['src'][0]}'></iframe>", {}, 200
 
 
 stranger = Site("localhost", lambda method, path, *_: (FORM if path == "/" else "{}", {"Access-Control-Allow-Origin": "*"}, 200))
 idp = Site("127.0.0.1", provider)
 own = {}
-for name in ("shop", "wiki"):
+# Apps whose way in has no script.
+WAYS = {"mail": "/bare", "chat": "/bare/long"}
+for name in ("shop", "wiki", *WAYS):
     own[name] = Site("localhost", app(name))
+frames = Site("localhost", around)
 notes = Site("localhost", lambda *_: (KEEPER, {}, 200))
 
 if "--servers" in sys.argv:
@@ -185,11 +248,16 @@ outputs = []
 
 
 def in_terminal(args, answers):
+    """Runs a command that asks a person, and types the answers. Their terminal can deliver a question in
+    pieces, one of which may end like a question, so this waits for the whole of its last words."""
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(program, [program, *args], env)
-    said = b""
+    said, given, end = b"", 0, time.monotonic() + 30
     while True:
+        if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+            os.kill(pid, signal.SIGKILL)
+            sys.exit(f"nosferatab {args[0]} {args[1]} did not end within 30 s, after {given} answers. It said:\n{said.decode()}")
         try:
             more = os.read(fd, 4096)
         except OSError:
@@ -197,9 +265,9 @@ def in_terminal(args, answers):
         if not more:
             break
         said += more
-        if answers and said.rstrip().endswith(b":"):
-            os.write(fd, answers.pop(0).encode() + b"\n")
-            said += b"\n"
+        while given < len(answers) and said.count(b"(not shown):") > given:
+            os.write(fd, answers[given].encode() + b"\n")
+            given += 1
     outputs.append(said)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), said.decode()
 
@@ -261,6 +329,14 @@ class Driver:
         return r
 
 
+def give_up():
+    print("FAIL  no end after 5 minutes, see the last line above. The programs said:\n" + (root / "errors").read_bytes()[-2000:].decode(errors="replace"), flush=True)
+    os._exit(1)
+
+
+watch = threading.Timer(300, give_up)
+watch.daemon = True
+watch.start()
 code, said = in_terminal(["vault", "add", "okta", "--origin", idp.url, "--user", USER], [PASSWORD, CODE_KEY])
 check("the password is stored", code == 0, said)
 errors = open(root / "errors", "w+b")
@@ -305,9 +381,79 @@ r = d.sign_in()
 check("a refused password is not repeated, and the page's words come back", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
 check("it went out once here too", sum("pass=" in x for x in idp.seen) == 2, idp.seen)
 
+for name, words in (("mail", "a provider without scripts, and an app that gets the answer in a form (SAML)"), ("chat", "the same with a page for each answer")):
+    d.go(own[name].url + "/")
+    sent = len(idp.seen)
+    r = d.sign_in()
+    check(f"one call signs in through {words}", r.get("url") == own[name].url + "/" and r.get("title") == name and not r.get("stays"), (r, idp.seen[sent:]))
+    print(f"--    it took {r['ms']:.0f} ms")
+    check("the password went out once in it", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
+d.go(idp.url + "/bare?to=refuse")
+r = d.sign_in()
+check("a form that comes back with a complaint is not sent again", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
+got = {}
+for kind in FORMS:
+    d.go(idp.url + "/forms?kind=" + quote(kind))
+    strangers, ours = len(stranger.seen), len(idp.seen)
+    d.send("Nosferatab.fillSecret", secret="okta", selector="[type=password]")
+    d.value("document.querySelector('button').click()")
+    for _ in range(100):
+        if len(stranger.seen) + len(idp.seen) > strangers + ours:
+            break
+        time.sleep(0.005)
+    time.sleep(0.05)
+    got[kind] = "\n".join(stranger.seen[strangers:] + ["ours " + x for x in idp.seen[ours:]])
+said = "\n".join(stranger.seen)
+check("a form on the provider's page doesn't bring it to a stranger", "Correct" not in unquote(said) and "Nt1-" in got["to a stranger"], got)
+check("nor into an address, as text, twice or inside another", not any(got[k] for k in ("in an address", "as plain text", "twice", "inside another text")), got)
+
 d.go(stranger.url + "/")
 r = d.sign_in()
 check("a look-alike gets nothing", "wrong_origin" in r.get("error", "") and not any("who=" in x for x in stranger.seen), r)
+
+
+
+def framed(src, how=""):
+    return f"{frames.url}/?src={quote(src, safe='')}&how={quote(how)}"
+
+
+# The provider in a frame of the app.
+back = "?to=" + quote(frames.url, safe="")
+for name, src in (("in a frame", idp.url + "/sso" + back), ("in a frame, without scripts", idp.url + "/bare" + back), ("in a frame of a frame", framed(idp.url + "/bare/long" + back))):
+    d.go(framed(src))
+    sent = len(idp.seen)
+    r = d.sign_in()
+    check(f"one call signs in to a provider {name}", r.get("url") == frames.url + "/home" and r.get("title") == "inside" and not r.get("stays"), (r, idp.seen[sent:]))
+    print(f"--    it took {r['ms']:.0f} ms")
+    check("the password went out once in it", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
+d.go(framed(idp.url + "/sso?refuse=1"))
+r = d.sign_in()
+check("a refusal in a frame comes back with its words", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
+
+sent, strangers = len(idp.seen), len(stranger.seen)
+got = {}
+for name, address in {
+    "not displayed": framed(idp.url + "/sso", "style=display:none"),
+    "too small": framed(idp.url + "/sso", "style='width:1px;height:1px;border:0'"),
+    "out of the window": framed(idp.url + "/sso", "style=position:absolute;left:-2000px"),
+    "inside a hidden one": framed(framed(idp.url + "/sso"), "style=visibility:hidden"),
+    "without its origin": framed(idp.url + "/sso", "sandbox='allow-scripts allow-forms'"),
+    "that the provider forbids": framed(idp.url + "/alone"),
+    "of a stranger": framed(stranger.url + "/"),
+    "with the page's own words": frames.url + "/words",
+}.items():
+    d.go(address)
+    got[name] = d.sign_in().get("error", "nothing")
+check("a frame that nobody sees, that has no origin or another one is not signed in to", all("wrong_origin" in x for x in got.values()), got)
+got = {}
+for name, address in {"without its origin": framed(idp.url + "/steal", "sandbox='allow-scripts allow-forms'"), "of a stranger": idp.url + "/guest", "with the page's own words": frames.url + "/words"}.items():
+    d.go(address)
+    got[name] = d.send("Nosferatab.fillSecret", secret="okta", selector="#pass" if "origin" in name else "#who", part="user").get("error", "nothing")
+check("nor is a field in one filled", all("okta belongs to" in str(x) for x in got.values()), got)
+d.go(idp.url + "/guest")
+r = d.sign_in()
+check("a stranger's form in the provider's page is not the provider's", "no_form" in r.get("error", ""), r)
+check("none of these sent anything", not any(x.startswith("POST") for x in idp.seen[sent:] + stranger.seen[strangers:]), (idp.seen[sent:], stranger.seen[strangers:]))
 
 sent = len(idp.seen)
 d.go(idp.url + "/steal")
@@ -403,9 +549,12 @@ class Agent:
     def ask(self, method, params):
         self.n += 1
         self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        late = threading.Timer(60, self.p.kill)
+        late.start()
         line = self.p.stdout.readline()
+        late.cancel()
         if not line:
-            sys.exit(f"nosferatab mcp ended during {method}, code {self.p.wait()}")
+            sys.exit(f"nosferatab mcp ended during {method}, or was ended after 60 s without an answer, code {self.p.wait()}. The last it said: {outputs[-1][-2000:]!r}")
         outputs.append(line)
         return json.loads(line).get("result") or {"content": [{"text": line.decode()}]}
 
@@ -450,6 +599,10 @@ said = a.tool("act", steps=[{"do": "fill", "target": "#who", "secret": "okta", "
 check("nor with a step of act", said.startswith("wrong_origin: "), said)
 said = a.tool("open", url=idp.url + "/sso?refuse=1") + a.tool("sign_in")
 check("a refused password keeps its code and the page's words", "refused: " in said and "Wrong password." in said, said)
+said = a.tool("open", url=framed(idp.url + "/bare" + back))
+check("open says so of a provider in a frame too", said.endswith("sign_in fits this page, secret: okta"), said)
+said = a.tool("open", url=framed(idp.url + "/bare" + back, "style=display:none"))
+check("and nothing of one out of sight", "sign_in" not in said, said)
 check("this agent's browser ends well", a.end())
 
 a = Agent("--secrets", "okta")

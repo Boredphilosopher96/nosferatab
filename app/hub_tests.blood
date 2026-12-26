@@ -3,25 +3,17 @@ namespace nosferatab
 priv const MS: u64 = 1_000_000
 
 /// Runs `f` with a hub without threads, whose first lane is asleep. The test plays the lanes.
-priv fn with_hub(most: u64, f: (mut Hub) -> () from { f }) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn with_hub(most: u64, f: (mut Hub) -> () from { f }) needs { std.sys.Net, nt.poll.Native, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let (front, door) = Front.open(0, "161.0.0.0", "1.2")?
-    let waker: Result<std.sys.Waker, std.sys.IoError> = try door.waker()
-    match move waker {
-        .Ok(w) => {
-            let h = Hub.new(move front, move door, move w, most)
-            h.seats[0].is_asleep = true
-            f(mut h)
-            h.close()
-        }
-        .Err(e) => {
-            front.close(move door)
-            fail e
-        }
-    }
+    let waker = door.waker()
+    let h = Hub.new(move front, move door, waker, most)
+    h.seats[0].is_asleep = true
+    f(mut h)
+    h.close()
 }
 
 test "idle contexts share a lane, and busy ones get their own" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, nt.poll.Native } {
         with_hub(3) { mut h =>
             for context in 1..=ROOM.to_u32() { assert h.seat_of(context, 0) == 0 }
             // The first is full.
@@ -40,7 +32,7 @@ test "idle contexts share a lane, and busy ones get their own" {
 }
 
 test "a lane at work for long is not free, one that just woke up is" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, nt.poll.Native } {
         with_hub(2) { mut h =>
             assert h.seat_of(1, 0) == 0
             h.wake_up(0, 5 * MS)
@@ -52,7 +44,7 @@ test "a lane at work for long is not free, one that just woke up is" {
 }
 
 test "a lane without contexts ends, and its place is used again" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, nt.poll.Native } {
         with_hub(4) { mut h =>
             assert h.seat_of(1, 0) == 0
             h.seats[0].owes = true
@@ -71,7 +63,7 @@ test "a lane without contexts ends, and its place is used again" {
 }
 
 test "the work of a lane without a thread goes to the first" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, nt.poll.Native } {
         with_hub(4) { mut h =>
             assert h.seat_of(1, 0) == 0
             h.seats[0].owes = true
@@ -87,7 +79,7 @@ test "the work of a lane without a thread goes to the first" {
 }
 
 test "the door goes to whoever rests, unless it was asked to come later" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, nt.poll.Native } {
         with_hub(4) { mut h =>
             h.seats[PORTER.to_u64()].is_asleep = true
             h.call_porter()
@@ -95,12 +87,25 @@ test "the door goes to whoever rests, unless it was asked to come later" {
             // The porter leaves it to the lane for now.
             assert !gets_door(mut h, PORTER)
             let work = Work { commands: [], ended: [], is_closing: false }
-            h.rise(PORTER, true, 0, mut work)
+            // Somebody looked at the sockets during the nap.
+            h.look(FIRST, 9 * MS, mut work)
+            h.rise(PORTER, true, 10 * MS, mut work)
+            assert h.napper == PORTER && !gets_door(mut h, PORTER)
+            h.rise(PORTER, true, 12 * MS, mut work)
             assert h.napper == NOBODY
             let got = h.rest(PORTER)
             assert got.is_some() && h.holder == PORTER && !gets_door(mut h, FIRST)
             if move got is .Some(d) { h.leave_door(PORTER, move d, 0, mut work) }
             assert h.holder == NOBODY && h.door.is_some()
+            // While a lane waits at the door, the porter naps on for a while and then sleeps.
+            h.seats[PORTER.to_u64()].is_asleep = true
+            h.call_porter()
+            let kept = h.rest(FIRST)
+            h.rise(PORTER, true, 5 * MS, mut work)
+            assert h.napper == PORTER
+            h.rise(PORTER, true, 99 * MS, mut work)
+            assert h.napper == NOBODY
+            if move kept is .Some(d) { h.leave_door(FIRST, move d, 0, mut work) }
             h.end()
             h.collect(FIRST, mut work)
             assert work.is_closing
@@ -108,12 +113,57 @@ test "the door goes to whoever rests, unless it was asked to come later" {
     }
 }
 
-priv fn gets_door(mut h: Hub, me: u32) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn gets_door(mut h: Hub, me: u32) -> bool needs { std.sys.Net, nt.poll.Native } {
     match h.rest(me) {
         .Some(d) => {
             h.put_door(move d)
             true
         }
         .None => false
+    }
+}
+
+priv const PAGE_OPENED: str = "{\"id\":1,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}"
+
+priv fn for_page(context: u32, id: u64, move command: nt.proto.Command) -> nt.proto.Envelope { nt.proto.Envelope { id, context, page: 1, command: move command } }
+
+test "a lane at a dialog sleeps until its answer, and leaves all else in order" {
+    provide { std.sys.Host, std.os.Libc, nt.poll.Native } {
+        with_hub(3) { mut h =>
+            h.seats[PORTER.to_u64()].is_asleep = true
+            let link = h.front.server.connect("/devtools/browser") ?? 0
+            h.front.server.receive(link, std.bytes.of_str(PAGE_OPENED))
+            h.seats[0].is_asleep = false
+            let _ = h.route(PORTER, 0)
+            let work = Work { commands: [], ended: [], is_closing: false }
+            h.collect(FIRST, mut work)
+            assert work.commands.len() == 2
+            let context = work.commands[0].context
+            h.napper = FIRST
+            let news: Vec<nt.proto.Event> = [nt.proto.Event { page: 1, at: 0.0, kind: .Reached { document: 0, phase: .Idle }, blob: [] }]
+            h.open_dialog(FIRST, 1, mut news, 0)
+            assert h.hear_dialog(FIRST, 0) is .Waits
+            // Somebody else has to look after the door.
+            assert h.seats[0].is_asleep && h.napper == PORTER && news.is_empty()
+            assert !h.is_free(0, 0) && h.seat_of(77, 0) == 2
+
+            h.seats[0].commands.push(for_page(context, 7, .Metrics))
+            assert !h.route(PORTER, 0) && h.seats[0].is_asleep
+            h.seats[0].commands.push(for_page(context, 8, .HandleDialog { accept: true, text: "yo", seen: true }))
+            h.seats[0].commands.push(for_page(context, 9, .Metrics))
+            assert h.route(PORTER, 0) && !h.seats[0].is_asleep
+            assert h.hear_dialog(FIRST, 0) is .Answered { accept, text } && accept && text == "yo"
+            h.end_dialog(FIRST)
+            h.collect(FIRST, mut work)
+            assert [e.id for e in work.commands[2..].to_vec()] == [7, 9]
+
+            // A page that is gone gets no answer any more, and neither does anyone once the browser ends.
+            h.open_dialog(FIRST, 5, mut news, 0)
+            assert h.hear_dialog(FIRST, 0) is .Answered { accept, .. } && !accept
+            h.open_dialog(FIRST, 1, mut news, 0)
+            assert h.hear_dialog(FIRST, 0) is .Waits
+            h.end()
+            assert h.hear_dialog(FIRST, 0) is .Answered { accept, .. } && !accept
+        }?
     }
 }
