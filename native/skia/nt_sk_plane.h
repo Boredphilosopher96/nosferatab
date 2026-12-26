@@ -23,7 +23,8 @@ struct Plane {
   bool is_straight;                 /* nothing turns it, nor gives it perspective, also in depth */
   bool passes;                      /* it becomes one picture first: a box that ends a scene with depth */
   std::vector<SkPoint> cut;         /* the part that shows, around the layer, or nothing for all */
-  SkIRect bounds;                   /* what is drawn on it */
+  SkIRect bounds;                   /* what is on it, also what shows nothing */
+  SkIRect drawn;                    /* what is drawn on it */
   std::optional<SkColor4f> color;   /* set if that is one color */
   std::optional<SkColor4f> ground;  /* the color behind all else, set if the layer is opaque */
   bool has_text;

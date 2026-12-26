@@ -29,6 +29,12 @@ priv struct Open {
     /// The next operation starts a new chunk.
     is_fresh: bool
     chunks: Vec<Chunk>
+    /// What new chunks take over. See [[Chunk]].
+    apart: u32 = 0
+    flies: bool = false
+    /// The box noted last, and where the list ended then. See `settle`.
+    next_box: RectF = NO_RECT
+    drawn_to: u64 = 0
     /// Set once the tree turns out deeper than [[MAX_DEPTH]].
     too_deep: bool
     files: SvgFiles
@@ -121,7 +127,7 @@ priv fn paint_planned(
     if tree.fragments.len() == 0 { return }
     if !p.canvas.is_none() && !inside { paint_canvas_images(mut list, mut files, mut ledger, images, styles, tree, p) }
     let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, turn: .None, turned: false, in_plane: false, is_soft: false, splits, is_fresh: false, chunks: [], too_deep: false, states, outside: 0, marks }
-    if splits { open.chunks.push(Chunk { from: 0, to: 0, space: PAGE_SPACE, clip: 0, bounds: snapped_rect(page), way: .Shared }) }
+    if splits { open.chunks.push(Chunk { from: 0, to: 0, space: PAGE_SPACE, clip: 0, bounds: snapped_rect(page), drawn: NO_RECT, way: .Shared, matrix: 0, apart: 0, flies: false }) }
     paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
     if splits {
         end_chunk(mut list, mut open)
@@ -332,15 +338,27 @@ priv fn paint_layer(
     let filters = filters_of(styles, id)
     let clips = rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(_)
     let mixes = mix_of(styles, id) != BLEND_NORMAL
+    let outer = (open.apart, open.flies)
+    let is_own = tree.fragments[i].kind != .Inline && (is_apart(styles, tree, i) || layer.matrix != 0 && is_deep(styles, id))
+    if is_own {
+        open.apart = row.to_u32()
+        open.flies = open.flies || styles.motion.on_compositor(tree.fragments[i].node, tree.fragments[i].pseudo) & nt.style.WILL_TRANSFORM != 0
+    }
     // PaintLayerPainter::ShouldCreateSubsequence.
     open.is_fresh = true
     if bare || layer.matrix != 0 || layer.isolates || is_group(styles, id) || filters.len() > 0 || clips {
         let m = p.matrices[layer.matrix.to_u64()]
-        let way: Way = if mixes { .Blends } else if bare { .Bare } else { .Shared }
+        // What only fades is put on the page by the compositor too.
+        let place = if layer.matrix == 0 { nt.style.scaling(2.0, 2.0, 1.0) } else { p.solids[layer.solid.to_u64()] }
+        let is_drawn_apart = is_own && is_plane(styles, layer, id, place)
+        let way: Way = if mixes { .Blends } else if bare || is_drawn_apart { .Bare } else { .Shared }
         start_chunk(mut l, mut open, p.places[i].space, layer.clip, m.bounds(filtered_ink(filters.view_of(), p.seen[i])), way)
+        if way == .Shared && layer.matrix != 0 && is_plane(styles, layer, id, solid_of(m)) { open.chunks[open.chunks.len() - 1].matrix = layer.matrix }
         open.splits = false
     }
     paint_whole_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    open.apart = outer.0
+    open.flies = outer.1
     open.splits = true
     open.is_fresh = true
 }
@@ -377,7 +395,7 @@ priv fn paint_whole_layer(
     let shows = open.turned && is_apart(styles, tree, i)
     let solid = p.solids[layer.solid.to_u64()]
     let is_lifted = layer.matrix != 0 && (is_deep(styles, own) || is_apart(styles, tree, i) || is_pinned(styles, tree, i) && !p.matrices[layer.matrix.to_u64()].moves())
-    if layer.matrix != 0 && open.nested == 0 && p.solids.len() > 1 {
+    if layer.matrix != 0 && open.nested == 0 && p.solids.len() > 1 && !p.has_sheets {
         let there = p.matrices[layer.matrix.to_u64()].bounds(p.inks[i])
         if !is_lifted && lies_on(open.lifted, there) {
             is_lifted = true
@@ -402,7 +420,7 @@ priv fn paint_whole_layer(
         paint_flat(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
         return
     }
-    if layer.matrix == 0 && is_apart(styles, tree, i) && is_plane(styles, layer, own, nt.style.scaling(2.0, 2.0, 1.0)) && open.turned {
+    if layer.matrix == 0 && is_apart(styles, tree, i) && (open.turned || opacity < 1.0) && is_plane(styles, layer, own, nt.style.scaling(2.0, 2.0, 1.0)) {
         switch_clip(mut l, mut open, p, layer.clip)
         l.plane(nt.style.IDENTITY, opacity, p.dpr, if asks_to_move(styles, own) { PLANE_KEPT } else { 0 }, [])
         paint_flat(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
@@ -467,7 +485,8 @@ priv fn paint_whole_layer(
             l.clip_rect(whole_px(unsnapped_rect(rect_at(p.places[i], tree.fragments[i].rect))), CLIP_ANTIALIAS)
             groups += 1
         }
-        l.layer(opacity, mix_of(styles, id), outside)
+        let tight = whole_px(filtered_ink(filters.view_of(), p.tight[i]))
+        if reference is .Some(_) || holds_canvas || tight == outside || p.tight[i].is_empty() { l.layer(opacity, mix_of(styles, id), outside) } else { l.text_layer(opacity, mix_of(styles, id), outside, tight) }
         open.turn = .None
         open.base = open.rows.len()
         groups += 1
@@ -830,8 +849,8 @@ priv fn is_hidden_in(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: 
     false
 }
 
-/// Where the places in fragment `i` count from in Chromium: the corner of the innermost box that sticks, is fixed
-/// or scrolls it, on whole px. FragmentPaintPropertyTreeBuilder::UpdatePaintOffsetTranslation. What a transform
+/// Where the places in fragment `i` count from in Chromium: the corner of the innermost box that sticks, is fixed,
+/// has a layer of its own or scrolls it, on whole px. FragmentPaintPropertyTreeBuilder::UpdatePaintOffsetTranslation. What a transform
 /// is about has places of its own already.
 priv fn corner_of(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64) -> PointF {
     if !p.has_corners { return STILL }
@@ -841,7 +860,7 @@ priv fn corner_of(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64
         if place.layer != 0 && p.layers[place.layer.to_u64()].matrix != 0 { return STILL }
         let f = tree.fragments[at]
         let position = styles.box_of(f.style).position
-        if f.kind != .Inline && (position == .Sticky || position == .Fixed) { return PointF { x: place.x.round().to_f32(), y: place.y.round().to_f32() } }
+        if f.kind != .Inline && (position == .Sticky || position == .Fixed || is_apart(styles, tree, at)) { return PointF { x: place.x.round().to_f32(), y: place.y.round().to_f32() } }
         at = f.parent.raw.to_u64()
         if at != 0 && tree.scroller_at(nt.base.FragmentId { raw: at.to_u32() }) is .Some(k) {
             let s = tree.scrollers[k]
@@ -1079,6 +1098,7 @@ priv fn widen(mut open: Open, at: RectF) {
     if !open.splits || at.is_empty() { return }
     let last = open.chunks.len() - 1
     open.chunks[last].bounds = joined_rect(open.chunks[last].bounds, whole_px(at))
+    open.chunks[last].drawn = joined_rect(open.chunks[last].drawn, whole_px(at))
 }
 
 /// What a box shows in place of children: an image, or the symbol of a list item.
