@@ -28,6 +28,8 @@ priv enum State {
     PausedRequest
     /// The driver has decided, so it doesn't pause again.
     Ready
+    /// The driver decides whether the server is asked for its permission.
+    PausedPreflight
     Preflight
     Sent
     PausedResponse
@@ -91,6 +93,9 @@ priv struct Load {
     /// The password in the address, or that of the driver, has had its chance.
     spent_address: bool
     spent_given: bool
+    /// What drivers know the preflight by, and whether they let it go to the server.
+    preflight: RequestId
+    asks_preflight: bool
     /// What the current request went through.
     proxy: str
 }
@@ -137,6 +142,7 @@ priv const MAX_LOG: u64 = 1000
 
 priv struct Kept {
     id: RequestId
+    owner: u32
     /// While it still comes in.
     parts: Vec<u8>
     body: Body
@@ -272,7 +278,7 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
-        sent: [], stale: .None, cached: false, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, proxy: "", is_file
+        sent: [], stale: .None, cached: false, keeps: false, checks: false, copy: [], login: .None, again: false, login_rounds: 0, held: [], released: false, offered: .None, declined: false, spent_address: false, spent_given: false, preflight: RequestId { raw: 0 }, asks_preflight: false, proxy: "", is_file
     })
     id
 }
@@ -555,8 +561,30 @@ pub fn Session.body(s: Session, id: RequestId) -> Option<Vec<u8>> {
     .None
 }
 
+/// Who asked for a body that [[Session.body]] still has.
+pub fn Session.body_owner(s: Session, id: RequestId) -> Option<u32> {
+    for k in s.kept { if k.id == id { return .Some(k.owner) } }
+    .None
+}
+
 /// Answers a [[Note.Paused]]. False when nothing by that id is paused.
 pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
+    if s.loads.find_index({ l => l.state == .PausedPreflight && l.preflight == id }) is .Some(i) {
+        match move d {
+            .Continue { .. } => {
+                s.loads[i].asks_preflight = true
+                s.loads[i].state = .Ready
+            }
+            .Fulfill { status, headers, .. } => {
+                if judge_preflight(mut s, i, status, headers) {
+                    s.loads[i].preflighted = true
+                    s.loads[i].state = .Ready
+                }
+            }
+            .Fail { reason } => { give_up(mut s, i, move reason, "") }
+        }
+        return true
+    }
     let .Some(i) = s.find(id) else { return false }
     let at_response = s.loads[i].state == .PausedResponse
     if !at_response && s.loads[i].state != .PausedRequest { return false }
@@ -751,9 +779,12 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(headers, h.name).is_none() { headers.push(h.clone()) } }
     }
     let fresh = s.loads[i].state == .New
+    let cookies = cookies_for(s, i)
     if fresh { note_sent(mut s, i, headers) }
     if fresh && pauses(s, i, .Request) {
         s.loads[i].state = .PausedRequest
+        // The driver sees them, but has no say.
+        if is_http && !cookies.is_empty() { put_header(mut headers, "Cookie", as_bytes(cookies)) }
         s.notes.push(.Paused {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone()
             headers: move headers, body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: .None
@@ -796,7 +827,6 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     }
     let id = s.loads[i].id
     if !s.loads[i].preflighted && needs_preflight(s.loads[i].ask, address(s.loads[i]), s.loads[i].strayed) && !is_permitted(s, i) {
-        s.loads[i].state = .Preflight
         let ask = [
             Header { name: "Accept", value: "*/*" }, Header { name: "Access-Control-Request-Method", value: s.loads[i].ask.method.clone() }
             Header { name: "Origin", value: origin_header(s.loads[i].ask) }, Header { name: "User-Agent", value: agent }
@@ -806,12 +836,21 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         }
         let names = unsafe_headers(s.loads[i].ask)
         if !names.is_empty() { ask.push(Header { name: "Access-Control-Request-Headers", value: std.text.join(names, ",") }) }
+        if !s.loads[i].asks_preflight && pauses(s, i, .Request) {
+            // It is a request of its own for drivers.
+            let own = RequestId { raw: s.next_id }
+            s.next_id += 1
+            s.loads[i].state = .PausedPreflight
+            s.loads[i].preflight = own
+            s.notes.push(.Preflight { id: own, owner: s.loads[i].ask.owner, url: shown_url(s, i), headers: move ask, at: s.now, wall: s.wall })
+            return
+        }
+        s.loads[i].state = .Preflight
         let goal = without_password(address(s.loads[i]))
         let k = choose_proxy(mut s, i)
         Fetcher.start(Request { id, url: goal, method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
         return
     }
-    let cookies = cookies_for(s, i)
     if !cookies.is_empty() { put_header(mut headers, "Cookie", as_bytes(cookies)) }
     let login = login_header(mut s, i)
     if !login.is_empty() { put_header(mut headers, "Authorization", login) }
@@ -862,11 +901,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
         .Response { id, status, reason, http, remote, headers, size, timing } => {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Preflight {
-                let problem = preflight_problem(s.loads[i].ask, status, headers)
-                if !problem.is_empty() {
-                    Fetcher.cancel(id)
-                    refuse_cors(mut s, i, problem)
-                } else { permit(mut s, i, headers) }
+                if !judge_preflight(mut s, i, status, headers) { Fetcher.cancel(id) }
                 return
             }
             if status == 407 && s.loads[i].state == .Sent && !s.loads[i].proxy.is_empty() {
@@ -932,7 +967,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             if s.tells(i) { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
             if streams(s, i) {
                 if s.loads[i].keeps { s.loads[i].copy.push_bytes(bytes) }
-                if s.tells(i) { keep_body(mut s, id, bytes) }
+                if s.tells(i) { keep_body(mut s, i, bytes) }
                 s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
             } else if s.loads[i].body.is_empty() {
                 let all = announced(s.loads[i].head)
@@ -998,6 +1033,13 @@ priv fn permit(mut s: Session, i: u64, headers: [Header]) {
     let kept: Vec<Header> = []
     for h in headers { if h.name.eq_ignore_ascii_case("access-control-allow-methods") || h.name.eq_ignore_ascii_case("access-control-allow-headers") { kept.push(h.clone()) } }
     s.contexts[k].permits.push(Permit { key, until: now + age.to_f64() * 1000.0, headers: move kept })
+}
+
+/// Whether the answer to a preflight lets the request go. If not, it has failed.
+priv fn judge_preflight(mut s: Session, i: u64, status: u16, headers: [Header]) -> bool {
+    let problem = preflight_problem(s.loads[i].ask, status, headers)
+    if problem.is_empty() { permit(mut s, i, headers) } else { refuse_cors(mut s, i, problem) }
+    problem.is_empty()
 }
 
 priv fn is_permitted(s: Session, i: u64) -> bool {
@@ -1171,7 +1213,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
         if s.loads[i].head is .Some(h) { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Began { id: s.loads[i].id, head: h.clone() } }) }
         // What a file or a driver gave is here already.
         let first = std.mem.take(mut s.loads[i].body)
-        if !first.is_empty() && s.tells(i) { keep_body(mut s, s.loads[i].id, first) }
+        if !first.is_empty() && s.tells(i) { keep_body(mut s, i, first) }
         if !first.is_empty() { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id: s.loads[i].id, bytes: move first } }) }
     }
 }
@@ -1253,9 +1295,11 @@ priv fn conclude(mut s: Session, i: u64) {
     s.loads[i].state = .Done
     let body = std.mem.take(mut s.loads[i].body)
     if s.tells(i) {
-        if !live { keep_body(mut s, id, body) }
+        if !live { keep_body(mut s, i, body) }
         seal(mut s, id)
-        s.notes.push(.Finished { id, owner, received, timing, at: s.now })
+        // The document stays.
+        let is_empty = s.loads[i].ask.purpose == .Document && match s.loads[i].head { .Some(h) => h.status == 204 || h.status == 205, .None => false }
+        if is_empty { s.notes.push(.Failed { id, owner, purpose: .Document, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now }) } else { s.notes.push(.Finished { id, owner, received, timing, at: s.now }) }
     }
     if live {
         s.mail.push(Mail { owner, news: .Ended { id } })
@@ -1344,6 +1388,7 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     s.loads[i].wire_url = .None
     s.loads[i].wire_headers = .None
     s.loads[i].preflighted = false
+    s.loads[i].asks_preflight = false
     s.loads[i].login = .None
     s.loads[i].login_rounds = 0
     s.loads[i].declined = false
@@ -1363,7 +1408,8 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
 }
 
 /// Adds to the body that [[Session.body]] answers with, and forgets old ones when there are too many.
-priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
+priv fn keep_body(mut s: Session, i: u64, bytes: [u8]) {
+    let (id, owner) = (s.loads[i].id, s.loads[i].ask.owner)
     if bytes.len() > MAX_KEPT { return }
     s.kept_bytes += bytes.len()
     let last = s.kept.len()
@@ -1372,10 +1418,10 @@ priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
         s.kept[k].parts.push_bytes(bytes)
         known = true
     } }
-    if !known { s.kept.push(Kept { id, parts: bytes.to_vec(), body: Body { row: 0, size: 0 } }) }
+    if !known { s.kept.push(Kept { id, owner, parts: bytes.to_vec(), body: Body { row: 0, size: 0 } }) }
     while s.kept_bytes > MAX_KEPT && s.kept.len() > 1 {
         s.kept_bytes -= s.kept[0].body.size + s.kept[0].parts.len()
-        let _ = s.kept.remove(0) ?? Kept { id, parts: [], body: Body { row: 0, size: 0 } }
+        let _ = s.kept.remove(0) ?? Kept { id, owner, parts: [], body: Body { row: 0, size: 0 } }
     }
 }
 
