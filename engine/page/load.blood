@@ -319,7 +319,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
     match c {
         .Inserted { node } => {
             let n = p.doc.node(node)
-            if n.kind == .Text { refresh_parent(mut p, n.parent) }
+            if n.kind == .Text { refresh_parent(mut p, n.parent, node, from_parser) }
             // The option's end tag, in effect: what the parser puts into the chosen one is shown.
             if from_parser && p.has_mirrors { filled_option(mut p, n.parent) }
             // A script element that was empty runs as soon as it gets some text, before one inside of it.
@@ -336,7 +336,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
         }
         .Removed { parent, node, .. } => {
             let n = p.doc.node(node)
-            if n.kind == .Text { refresh_parent(mut p, parent) }
+            if n.kind == .Text { refresh_parent(mut p, parent, node, from_parser) }
             else {
                 forget_removed(mut p, node, parent)
                 smil_removed(mut p)
@@ -385,7 +385,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
         .Shown { node, name } => image_changed(mut p, node, p.doc.node(node).parent, .Some(name))
         .HandlerSet { node, name } => { p.now.push(.Handler { node: p.doc.handle(node), name }) }
         .TextSet { node } => {
-            refresh_parent(mut p, p.doc.node(node).parent)
+            refresh_parent(mut p, p.doc.node(node).parent, node, from_parser)
             if !from_parser { complete_script(mut p, p.doc.node(node).parent) }
         }
         .Renamed { .. } | .StateSet { .. } | .Reslotted { .. } => {}
@@ -509,29 +509,66 @@ priv fn complete_script(mut p: Page, parent: nt.base.NodeId) {
     if n.flags & (nt.dom.CONNECTED | nt.dom.PARSING) == nt.dom.CONNECTED { queue_script(mut p, parent) }
 }
 
-/// Text below a `style` element changed.
-priv fn refresh_parent(mut p: Page, parent: nt.base.NodeId) {
+/// Text below a `style` element changed. Scripts often add one node after the other, so what they do is
+/// read when somebody asks for styles or sheets.
+priv fn refresh_parent(mut p: Page, parent: nt.base.NodeId, text: nt.base.NodeId, from_parser: bool) {
     if parent.is_none() { return }
     let n = p.doc.node(parent)
-    if n.kind == .Element && n.name == nt.base.names.STYLE && n.flags & nt.dom.CONNECTED != 0 { refresh_style(mut p, parent) }
+    if n.kind != .Element || n.name != nt.base.names.STYLE || n.flags & nt.dom.CONNECTED == 0 { return }
+    if from_parser || n.flags & nt.dom.PARSING != 0 {
+        refresh_style(mut p, parent)
+        return
+    }
+    // The `load` event waits for the files of these.
+    if must_read_now(p.doc.text(text)) || has_imports(p, parent) {
+        refresh_style(mut p, parent)
+        return
+    }
+    p.forget_sheet(parent)
+    p.unread.retain({ x => x.owner != parent })
+    p.styles.saw_inline(p.doc.text(text))
+    if p.restyled.is_empty() || p.restyled[p.restyled.len() - 1] != parent {
+        cancel_sheets(mut p, parent)
+        sheet_ready(mut p, parent)
+        p.restyled.push(parent)
+    }
+    p.invalidate(.Style)
+}
+
+/// Takes the text of the `style` elements that scripts changed.
+priv fn read_changed(mut p: Page) {
+    if p.restyled.is_empty() { return }
+    let all = std.mem.take(mut p.restyled)
+    all.sort_by({ a, b => a.raw.cmp(b.raw) })
+    let last = nt.base.NodeId.none()
+    for n in all {
+        if n != last && n.at() < p.doc.bound() && p.doc.node(n).name == nt.base.names.STYLE { let _ = read_style(mut p, n) }
+        last = n
+    }
 }
 
 fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
     match p.doc.attr(node, name) { .Some(v) => v.to_owned(), .None => "" }
 }
 
-/// Reads the text of a `style` element into a sheet. Does it later while the parser is inside it.
+/// Makes a sheet of a `style` element. Does it later while the parser is inside it.
 priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
+    if !read_style(mut p, node) { return }
+    sheet_ready(mut p, node)
+}
+
+/// Reads the text of a `style` element into a sheet. False if it has none now.
+priv fn read_style(mut p: Page, node: nt.base.NodeId) -> bool {
     let n = p.doc.node(node)
-    if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
+    if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return false }
     if n.flags & nt.dom.PARSING != 0 {
         if !p.unfinished.contains(node) { p.unfinished.push(node) }
-        return
+        return false
     }
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
         drop_sheet(mut p, node)
-        return
+        return false
     }
     let text = ""
     let at = n.first
@@ -542,7 +579,7 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
     cancel_sheets(mut p, node)
     put_sheet(mut p, node, text, p.base_url.href(), media)
-    sheet_ready(mut p, node)
+    true
 }
 
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
@@ -575,6 +612,7 @@ priv fn must_read_now(text: view str) -> bool {
 
 /// Parses the sheets that nobody has needed so far.
 fn read_sheets(mut p: Page) {
+    read_changed(mut p)
     if p.unread.is_empty() { return }
     for x in std.mem.take(mut p.unread) { p.styles.put_sheet(mut p.names, mut p.ledger, x.owner, x.text, x.url, x.media) }
     note_wanted(mut p)
@@ -661,6 +699,7 @@ priv fn find_base(mut p: Page) {
         at = p.doc.next_in(at, nt.dom.ROOT)
     }
     if base == p.base_url { return }
+    read_changed(mut p)
     p.base_url = move base
     p.styles.set_base(p.base_url.href())
 }
@@ -1036,6 +1075,7 @@ fn request_fonts(mut p: Page) {
 /// this before it, and again when they are there, as laying out can find more. Costs nothing on a page
 /// without `@font-face`.
 pub fn Page.find_fonts(mut p: Page) needs { nt.text.Shaper } {
+    read_changed(mut p)
     if !p.styles.has_font_faces() && p.styles.text.face_count() == 0 { return }
     p.settle()
     // The text is the same as in the last layout, which asked for all the fonts that it can need. Only the
@@ -1051,6 +1091,7 @@ pub fn Page.find_fonts(mut p: Page) needs { nt.text.Shaper } {
 /// Asks for web fonts by the styles of the text alone. Laying out would find these too, but with other
 /// fonts in their place, which the system must look up, and all of it would be done again.
 pub fn Page.expect_fonts(mut p: Page) needs { nt.text.Shaper } {
+    read_changed(mut p)
     if !p.styles.has_font_faces() && p.styles.text.face_count() == 0 { return }
     p.bring_to(.Layout)
     if p.stale != .Layout || !p.styles.text.has_unused_faces() { return }
