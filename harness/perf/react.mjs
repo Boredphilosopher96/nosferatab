@@ -43,7 +43,7 @@ const steps = [
   ['add all rows', () => set(all)],
   ['rerender, same data', () => set(all.map(r => ({...r})))],
   ['change every 10th', k => set(all.map((r, i) => i % 10 ? r : {...r, name: r.name + ' !' + k, total: r.total + 1}))],
-  ['select one row', k => pick(5 + k)],
+  ['select one row', k => pick(10 + k)],
   ['reverse', () => set([...all].reverse())],
   ['filter half', () => set(all.filter((r, i) => i % 2))],
   ['clear', () => set([])],
@@ -52,7 +52,7 @@ const step = (i, k) => { const a = performance.now(); flushSync(() => steps[i][1
 const start = n => { all = make(n); };
 const run = runs => { const out = {}; for (let k = 0; k < runs; k++) steps.forEach(([name], i) => (out[name] ??= []).push(step(i, k))); return JSON.stringify(out); };
 // Every browser must have built the same page.
-const check = () => { start(20); step(0, 0); pick(3); step(3, 0); const s = [box.innerHTML.length, box.textContent.length, box.querySelectorAll('tr.on').length].join(' '); step(6, 0); return s; };
+const check = () => { start(20); step(0, 0); step(3, 0); const s = [box.innerHTML.length, box.textContent.length, box.querySelectorAll('tr.on').length].join(' '); step(6, 0); return s; };
 </script></body>`;
 const web = http.createServer((q, r) => {
   r.setHeader('content-type', q.url === '/bundle.js' ? 'text/javascript' : 'text/html');
