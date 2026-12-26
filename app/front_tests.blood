@@ -1,0 +1,98 @@
+namespace nosferatab
+
+/// A driver's socket, for a test that plays both sides.
+fn dial(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Runs the front door until the driver has received something that holds `mark`.
+fn hear(mut f: Front, fd: std.os.Fd, mark: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let got = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        let _ = f.wait(.Some(5_000_000))?
+        f.flush()
+        let _ = try std.sys.Net.recv_upto(fd, mut got, 65_536)
+        let text = std.text.from_utf8_lossy(got)
+        if text.contains(mark) { return text }
+    }
+    fail std.sys.io(.TimedOut, mark)
+}
+
+/// A client's text frame, with a mask of zeros.
+fn frame(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x81)
+    b.push_byte(0x80 | 126)
+    b.push_u16_be(text.len().to_u16())
+    b.push_u32_be(0)
+    b.push_str(text)
+    b
+}
+
+test "drivers find the browser, connect and are cleaned up after" {
+    provide { std.sys.Host, std.os.Libc } {
+        let f = Front.open(0, -1, "161.0.0.0", "1.2")?
+        defer f.close()
+        talk(mut f)?
+        for _ in 0..200 { if f.peers.len_linear() > 0 { let _ = f.wait(.Some(5_000_000))? } }
+        assert f.peers.is_empty_linear()
+    }
+}
+
+fn talk(mut f: Front) needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    let a = dial(f.port)?
+    defer std.sys.Net.close_quiet(move a)
+    std.sys.Net.send(a, std.bytes.of_str("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))?
+    let found = hear(mut f, a, "webSocketDebuggerUrl")?
+    assert found.contains(f.address())
+    // The same connection goes on as a WebSocket, while a second one sends its request in pieces.
+    let b = dial(f.port)?
+    defer std.sys.Net.close_quiet(move b)
+    std.sys.Net.send(b, std.bytes.of_str("GET /js"))?
+    let path = f.address().replace("ws://127.0.0.1:${f.port}", "")
+    std.sys.Net.send(a, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))?
+    let upgraded = hear(mut f, a, "\r\n\r\n")?
+    assert upgraded.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    std.sys.Net.send(b, std.bytes.of_str("on/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))?
+    let listed = hear(mut f, b, "\r\n\r\n[")?
+    assert listed.ends_with("[]")
+    std.sys.Net.send(a, frame("{\"id\":7,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}"))?
+    let made = hear(mut f, a, "targetId")?
+    assert made.contains("\"id\":7")
+    assert f.server.take_commands().len() == 2
+    assert f.peers.len_linear() == 2
+}
+
+test "a driver that doesn't read gets everything once it does" {
+    provide { std.sys.Host, std.os.Libc } {
+        let f = Front.open(0, -1, "161.0.0.0", "1.2")?
+        defer f.close()
+        let a = dial(f.port)?
+        defer std.sys.Net.close_quiet(move a)
+        // Far more than the system buffers for one connection.
+        for _ in 0..40_000 { std.sys.Net.send(a, std.bytes.of_str("GET /json/version HTTP/1.1\r\n\r\n"))?; let _ = f.wait(.Some(0))?; f.flush() }
+        let bytes = std.bytes.Bytes.new()
+        let seen: u64 = 0
+        let quiet: u32 = 0
+        while quiet < 50 {
+            bytes.clear()
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(a, mut bytes, 1_000_000)
+            match got {
+                .Ok(n) => {
+                    seen += n
+                    quiet = 0
+                }
+                .Err(_) => { quiet += 1 }
+            }
+            let _ = f.wait(.Some(1_000_000))?
+        }
+        let (_, _, body) = f.server.get("/json/version")
+        assert seen % (body.len() + "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: ${body.len()}\r\n\r\n".len()) == 0
+        assert seen > 10_000_000
+    }
+}
