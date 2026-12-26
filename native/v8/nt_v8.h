@@ -111,21 +111,32 @@ NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uin
 
 /* Modules. Link every module of a graph before evaluating its root. */
 NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
+/* A module without imports, whose default export is the value of a JSON text. */
+NT_API nt_v8_val nt_v8_json_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);
-NT_API void nt_v8_module_request(nt_v8_rt *, nt_v8_val module, uint32_t index, nt_v8_text *out);
+/* What an import asks for. `type` is the import attribute of that name, or empty, and `unknown` the
+ * name of the first other one. */
+typedef struct { nt_v8_text specifier, type, unknown; } nt_v8_request;
+NT_API void nt_v8_module_request(nt_v8_rt *, nt_v8_val module, uint32_t index, nt_v8_request *out);
 NT_API int32_t nt_v8_module_link(nt_v8_rt *, nt_v8_val module, const nt_v8_val *resolved, size_t len);
 NT_API nt_v8_val nt_v8_module_evaluate(nt_v8_rt *, uint32_t world, nt_v8_val root); /* (js) */
 
 /* The group's calls of import(), in order. Returns 0 when there is none. The texts are lent until the next call.
  * `request` is a value that the next two take over: link the module's graph and finish, or fail. */
-typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text specifier, referrer; } nt_v8_import;
+typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text referrer; nt_v8_request wanted; } nt_v8_import;
 NT_API int32_t nt_v8_take_import(nt_v8_rt *, uint32_t group, nt_v8_import *out);
 NT_API void nt_v8_finish_import(nt_v8_rt *, nt_v8_val request, nt_v8_val module); /* (js) */
 NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
 
-/* A structured clone. The ArrayBuffers in `transfer` move into it, which leaves the originals
- * detached. Inside a host call, its error names that operation. */
-NT_API nt_v8_val nt_v8_clone(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
+/* A structured clone in two halves. A packet belongs to no runtime, so any thread may unpack or free
+ * it. The ArrayBuffers in `transfer` move into it, which leaves the originals detached. Wrappers may
+ * be in `transfer` too. nt_v8_unpack then takes the wrappers that stand for them, in the same order.
+ * Returns NULL and records an error, which names the running operation, when a value can't be cloned. */
+typedef struct nt_v8_packet nt_v8_packet;
+NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
+/* Frees the packet too, also when it fails. */
+NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
+NT_API void nt_v8_packet_free(nt_v8_packet *);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
@@ -188,6 +199,13 @@ NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const ui
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
+/* The node whose wrapper a RemoteObjectId of the session names. Returns 0 when it names none. */
+NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t *id, size_t len, nt_v8_node *out);
+/* A value as the JSON of a Runtime.RemoteObject, held by the session under an object group. Returns 0
+ * without a session. */
+NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);
+/* Tells every session of the world's group about an exception that nothing caught. */
+NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column);
 
 #ifdef __cplusplus
 }
