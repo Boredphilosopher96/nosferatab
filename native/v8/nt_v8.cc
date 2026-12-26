@@ -3488,9 +3488,24 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 // V8 asks this only about what is no string. After Blink's CodeGenerationCheckCallbackInMainThread.
 static Local<v8::Private> code_key(v8::Isolate *iso) { return v8::Private::ForApi(iso, v8::String::NewFromUtf8Literal(iso, "nt.code")); }
 static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, Local<Value> source, bool) {
+  v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<Value> text;
-  if (source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(v8::Isolate::GetCurrent())).ToLocal(&text) && text->IsString())
-    return {true, text.As<v8::String>()};
+  bool marked = source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(iso)).ToLocal(&text) && text->IsString();
+  if (!cx->IsCodeGenerationFromStringsAllowed() && (marked || source->IsString())) {
+    World *w = world_of(cx);
+    if (w && w->barred.size() < 100) {
+      Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
+      Tried p;
+      if (trace->GetFrameCount()) {
+        Local<v8::StackFrame> f = trace->GetFrame(iso, 0);
+        Local<v8::String> url = f->GetScriptNameOrSourceURL();
+        p = {url.IsEmpty() ? "" : utf8(iso, url), f->GetLineNumber(), f->GetColumn()};
+      }
+      w->barred.push_back(std::move(p));
+    }
+    if (w && w->bars_code) return {false, {}};
+  }
+  if (marked) return {true, text.As<v8::String>()};
   return {true, {}};
 }
 
@@ -4609,6 +4624,23 @@ nt_v8_val nt_v8_code(nt_v8_rt *rt, uint32_t world, const uint8_t *text, size_t l
   Local<v8::String> s;
   if (!nt_str(iso, text, len).ToLocal(&s) || o->SetPrivate(cx, code_key(iso), s).IsNothing()) return nt_v8_undefined(rt);
   return make(rt, o);
+}
+void nt_v8_code_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t len, int32_t watched) {
+  NT_TRY(rt, world);
+  w->bars_code = len > 0;
+  cx->AllowCodeGenerationFromStrings(!len && !watched);
+  Local<v8::String> s;
+  if (len && nt_str(iso, error, len).ToLocal(&s)) cx->SetErrorMessageForCodeGenerationFromStrings(s);
+}
+int32_t nt_v8_code_tried(nt_v8_rt *rt, uint32_t world, nt_v8_site *o) {
+  *o = {};
+  World *w = nt_world(rt, world);
+  if (!w || w->barred.empty()) return 0;
+  Tried t = std::move(w->barred.front());
+  w->barred.erase(w->barred.begin());
+  Place &p = rt->places[0] = {std::move(t.url), ""};
+  *o = {{p.url.data(), p.url.size()}, {}, uint32_t(t.line), uint32_t(t.column)};
+  return 1;
 }
 nt_v8_val nt_v8_from_number(nt_v8_rt *rt, double d) { Enter e(rt); return make(rt, v8::Number::New(rt->iso, d)); }
 nt_v8_val nt_v8_from_bool(nt_v8_rt *rt, int32_t b) { Enter e(rt); return make(rt, v8::Boolean::New(rt->iso, b != 0)); }

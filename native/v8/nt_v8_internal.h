@@ -202,6 +202,7 @@ struct Temp { uint32_t serial; const void *where; };
 
 // A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
 struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
+struct Tried { std::string url; int line = 0, column = 0; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
@@ -218,6 +219,8 @@ struct World {
   v8::Global<v8::Function> cloner;  // see nt_v8_mark_hosted
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
   std::vector<bool> ready;  // interfaces that were set up here
+  bool bars_code = false;    // `eval` fails here, see nt_v8_code_limit
+  std::vector<Tried> barred;  // who tried, or did where that is only watched
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees

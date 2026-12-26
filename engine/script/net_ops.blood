@@ -60,7 +60,6 @@ priv const CAUSES: [nt.net.Initiator; 4] = [.Fetch, .Xhr, .Beacon, .Other]
 priv const URL_PARTS: [u32; 11] = [HREF, PROTOCOL, USER_NAME, PASSWORD, HOST_PORT, HOST_NAME, PORT, PATH_NAME, SEARCH, HASH, LOCATION_ORIGIN]
 
 /// A request or WebSocket of a script, and the function that hears of its answer.
-@derive(Copy)
 pub struct NetCall {
     pub id: nt.net.RequestId
     pub world: World
@@ -71,6 +70,9 @@ pub struct NetCall {
     pub is_hidden: bool = false
     /// It is for `fetch`, whose answers can go on to a cache or a page of a service worker.
     pub is_fetch: bool = false
+    /// Where it goes, and the line that asked, for messages about it.
+    pub url: str = ""
+    pub by: Option<nt.net.Starter> = .None
 }
 
 /// Runs [[NET_SOURCE]], and answers with what it does. The library keeps its own timers, and its errors go to
@@ -255,10 +257,11 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
             let random: [u8; 32] = [0; 32]
             let _ = c.host.with_web({ mut w => w.random.fill(mut random) })
             let by = starter()
+            let asked = url.shown()
             let id = c.host.page.with({ mut p => p.connect(url, protocols, random, by) }) ?? nt.net.RequestId { raw: 0 }
             // A `WebSocketStream` that nobody reads should slow the server down.
             if arg_bool(args, 4) { let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.websocketstream.backpressure", nt.base.NodeId.none()) }) }
-            keep_call(c, args, 3, id)
+            keep_call(c, args, 3, id, asked, starter())
         }
         SEND_SOCKET => {
             let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
@@ -370,11 +373,11 @@ priv fn net_thing(h: Host, world: World, name: view str) -> Value needs { Js } f
 }
 
 /// Lets the function in argument `at` hear of `id`, and gives the script its number.
-priv fn keep_call(c: Call, args: [Arg], at: u64, id: nt.net.RequestId) needs { Js } {
+priv fn keep_call(c: Call, args: [Arg], at: u64, id: nt.net.RequestId, url: str, by: Option<nt.net.Starter>) needs { Js } {
     let function = Js.keep(Value { raw: arg(args, at).handle })
     let with_cookies = c.op == START_REQUEST && arg(args, 6).number == 2.0
     let is_fetch = c.op == START_REQUEST && arg(args, 16).number == 1.0
-    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function, with_cookies, is_fetch }) })
+    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function, with_cookies, is_fetch, url: url.clone(), by: by.clone() }) })
     Js.ret_number(id.raw.to_f64())
 }
 
@@ -540,6 +543,7 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
     let method = arg_text(args, 2, text).to_owned()
     let slot = Option.Some((move url, move headers, move body, move method))
     let by = starter()
+    let asked = arg_text(args, 1, text).to_owned()
     let id = c.host.page.with() { mut p =>
         let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
         let (url, headers, body, method) = move given
@@ -569,7 +573,7 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         }
         p.start(move ask)
     } ?? nt.net.RequestId { raw: 0 }
-    keep_call(c, args, 9, id)
+    keep_call(c, args, 9, id, asked, by)
 }
 
 /// Whether this page asked for the request or WebSocket with that number.
@@ -621,7 +625,7 @@ priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> Option<boo
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
     h.with_web() { mut w =>
-        for x in w.calls { if x.id == id { return Option.Some(x) } }
+        for x in w.calls { if x.id == id { return Option.Some(x.clone()) } }
         Option.None
     } ?? .None
 }
@@ -630,6 +634,14 @@ priv fn forget_call(h: Host, id: nt.net.RequestId) needs { Js } {
     let .Some(x) = find_call(h, id) else { return }
     let _ = h.with_web({ mut w => w.calls.retain({ x => x.id != id }) })
     Js.drop_value(x.function)
+}
+
+/// Tells developers why a request failed, at the line that made it. Without a `source` drivers know it already. False in a worker, whose own console tells.
+priv fn complain(h: Host, call: NetCall, source: str, text: str) -> bool {
+    if is_worker(h) { return false }
+    let (url, line) = match call.by { .Some(b) => (b.url.clone(), b.line), .None => (h.page.with({ mut p => p.url.shown() }) ?? "", 0u32) }
+    say(h, source, "error", text, url, line)
+    true
 }
 
 /// Tells a script what became of its request. Each piece of news is a task.
@@ -661,14 +673,17 @@ priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
                 .Message { is_text, bytes } => { args = [Js.number(1.0), if is_text { Js.text(std.text.from_utf8_lossy(bytes)) } else { Js.bytes(call.world, bytes) }] }
                 .Drained { bytes } => { args = [Js.number(2.0), Js.number(bytes.to_f64())] }
                 .Closed { code, reason, clean, detail } => {
+                    if !detail.is_empty() && complain(h, call, "network", "WebSocket connection to '${call.url}' failed: $detail") { detail = "" }
                     args = [Js.number(3.0), Js.number(code.to_f64()), Js.text(reason), Js.boolean(clean), Js.text(detail)]
                     last = true
                 }
             }
         }
-        .Failed { id: _, reason: _, detail } => {
+        .Failed { id: _, reason, detail } => {
+            if reason == nt.net.BY_POLICY && call.is_fetch { let _ = complain(h, call, "javascript", "Fetch API cannot load ${call.url}. Refused to connect because it violates the document's Content Security Policy.") }
             // Both go straight to the console. One is for `fetch` and one for the others.
             let why = if detail.starts_with("Access to ") { detail[10..].clone() } else { "" }
+            if !why.is_empty() && complain(h, call, "", "Access to ${if call.is_fetch { "fetch" } else { "XMLHttpRequest" }} at $why") { why = "" }
             let digest = if detail.contains(" digest ") || detail.contains(" Integrity: ") { detail } else { "" }
             args = [Js.number(3.0), Js.text(if why.is_empty() { digest } else { "Access to fetch at $why" }), Js.text(if why.is_empty() { digest } else { "Access to XMLHttpRequest at $why" })]
             last = true

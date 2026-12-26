@@ -324,6 +324,11 @@ NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *byt
 NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
 /* An object without properties for which `eval` runs `text`, as it does for a TrustedScript. */
 NT_API nt_v8_val nt_v8_code(nt_v8_rt *, uint32_t world, const uint8_t *text, size_t len);
+/* What `eval`, `Function` and string timers do in this world: with `error` they throw an EvalError that says so,
+   and with `watched` alone nt_v8_code_tried hears of them. */
+NT_API void nt_v8_code_limit(nt_v8_rt *, uint32_t world, const uint8_t *error, size_t len, int32_t watched);
+/* The place of one call since then that such a limit is about, until 0. */
+NT_API int32_t nt_v8_code_tried(nt_v8_rt *, uint32_t world, nt_v8_site *);
 NT_API nt_v8_val nt_v8_from_number(nt_v8_rt *, double);
 NT_API nt_v8_val nt_v8_from_bool(nt_v8_rt *, int32_t);
 NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
@@ -418,6 +423,8 @@ NT_API void nt_v8_on_pause(nt_v8_rt *, nt_v8_pause pause);
 NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const uint8_t *json, size_t len); /* (js) */
 /* Before the first world of a document in a frame: its worlds belong to the sessions of the group `root`,
  * which hear of them with the frame's number in `auxData`. */
+// The number that the inspector gave this world, or 0 before anybody inspected.
+NT_API uint32_t nt_v8_inspected_as(nt_v8_rt *, uint32_t world);
 NT_API void nt_v8_inspect_frame(nt_v8_rt *, uint32_t group, uint32_t root, uint32_t frame);
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
