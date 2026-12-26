@@ -1,0 +1,111 @@
+/// The `interest` and `loseinterest` events of elements with `interestfor`, and the popovers that open
+/// and close with them. Follows Blink's Element::InterestGained and its neighbors in
+/// core/dom/element.cc. `engine/page/interest.blood` has the state.
+namespace nt.script
+
+/// The pointer or focus came to `node` or left it. The pointer went on to `to`.
+pub fn interest_by(h: Host, node: nt.base.NodeRef, sign: nt.page.Sign, to: nt.base.NodeRef) needs { nt.text.Shaper } {
+    let turns = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return Vec.new() }
+        p.show_interest(n, sign, p.connected(to) ?? nt.base.NodeId.none())
+    } ?? []
+    if turns.is_empty() { return }
+    let _ = h.realm() { mut r =>
+        for t in turns {
+            let task = nt.page.Task.Interest { turn: t.0 }
+            if t.1 <= 0.0 { r.jobs.push_back(.Page { task }) } else {
+                let at = r.time.now + (std.num.min(t.1, 1.0e9) * 1.0e9).to_u64()
+                r.delay(at, task)
+            }
+        }
+    }
+}
+
+/// The delay of a change is over.
+pub fn run_interest(h: Host, t: nt.page.Turn) needs { Js, nt.text.Shaper } {
+    if h.page.with({ mut p => p.take_interest(t) }) != .Some(true) { return }
+    if t.gains { let _ = gain_interest(h, t.from, t.to) } else { let _ = lose_interest(h, t.from, t.to, true, true) }
+}
+
+/// ShouldContinueWithInterest.
+priv fn may_change(p: nt.page.Page, from: nt.base.NodeRef, to: nt.base.NodeRef, gains: bool) -> bool {
+    let .Some(n) = p.doc.resolve(from) else { return false }
+    let .Some(t) = p.doc.resolve(to) else { return false }
+    p.interest_target(n) == t && (gains || p.interest_source(t) == n)
+}
+
+/// Element::InterestGained.
+priv fn gain_interest(h: Host, from: nt.base.NodeRef, to: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let old = h.page.with() { mut p =>
+        if !may_change(p, from, to, true) { return Option.None }
+        let old = p.interest_source(to.node)
+        // It comes back before its interest was lost.
+        if old == from.node { p.keep_interest(old) }
+        Option.Some(ref_of(p, old))
+    }
+    let .Some(.Some(other)) = old else { return }
+    if other == from { return }
+    if !other.node.is_none() {
+        if !lose_interest(h, other, to, true, true) { return }
+        if h.page.with({ mut p => may_change(p, from, to, true) }) != .Some(true) { return }
+    }
+    if fire_interest(h, to, "interest", from, true) { return }
+    let popover = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(from) else { return false }
+        let .Some(t) = p.doc.resolve(to) else { return false }
+        p.end_interest_in(t)
+        p.begin_interest(n, t)
+        p.popover_kind(t) != .None && !p.is_popover_open(t)
+    }
+    if popover == .Some(true) && ready(h, to, .Show, true, true).ok { invoke_popover(h, to, from, .Interest) }
+    settle_page(h)
+}
+
+/// Element::InterestLost. Answers whether interest is gone. `closes` is false when the popover closes
+/// anyway.
+fn lose_interest(h: Host, from: nt.base.NodeRef, to: nt.base.NodeRef, cancelable: bool, closes: bool) -> bool needs { Js, nt.text.Shaper } {
+    if h.page.with({ mut p => may_change(p, from, to, false) }) != .Some(true) { return false }
+    if fire_interest(h, to, "loseinterest", from, cancelable) { return false }
+    let popover = h.page.with() { mut p =>
+        // A listener may have changed the interest itself.
+        let .Some(t) = p.doc.resolve(to) else { return false }
+        if p.interest_source(t) != from.node || p.doc.resolve(from).is_none() { return false }
+        p.end_interest(from.node)
+        closes && p.is_popover_open(t) && p.with_overlay(t, { mut o => o.invoked_by }) == .Interest
+    }
+    if popover == .Some(true) { let _ = hide_popover(h, to, from, true, true) }
+    settle_page(h)
+    true
+}
+
+/// A popover that closes ends the interest in it. The end of HTMLElement::HidePopoverInternal.
+fn lose_interest_in(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let from = h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { ref_of(p, p.interest_source(n)) } else { no_node() } }) ?? no_node()
+    if !from.node.is_none() { let _ = lose_interest(h, from, node, false, false) }
+}
+
+/// Escape ends all interest, the newest first. Element::LoseInterestInAllElements.
+pub fn lose_all_interest(h: Host) needs { Js, nt.text.Shaper } {
+    let all = h.page.with({ mut p => p.overlays.with_interest.clone() }) ?? []
+    for back in 1..all.len() + 1 {
+        let from = all[all.len() - back]
+        let to = h.page.with({ mut p => if p.doc.resolve(from) is .Some(n) { ref_of(p, p.interest_target(n)) } else { no_node() } }) ?? no_node()
+        if !to.node.is_none() { let _ = lose_interest(h, from, to, false, true) }
+    }
+}
+
+priv fn fire_interest(h: Host, target: nt.base.NodeRef, name: view str, source: nt.base.NodeRef, cancelable: bool) -> bool needs { Js } {
+    let atom = find_name(h, name)
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let id = r.events.create(INTEREST_EVENT, atom, Init { cancelable, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, field_key(INTEREST_EVENT, "source"), .Target { target: as_target(source) })
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return false }
+    let canceled = dispatch(h, id, as_target(target))
+    let _ = h.realm({ mut r => r.events.done(id) })
+    canceled
+}

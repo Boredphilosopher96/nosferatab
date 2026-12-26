@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
-what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out and uses made-up files, no Keychain and no secrets.
+what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out
+and uses made-up files, no Keychain and no secrets.
 
     tools/check-sandbox.py out/nosferatab [--online]
 
@@ -143,6 +144,15 @@ else:
 def capture(*flags, page="blank.html"):
     return subprocess.run([program, "capture", page, "--out", "shots", *flags], cwd=work, env={**os.environ, "PWD": str(work), "NOSFERATAB_HOME": str(home)}, capture_output=True, text=True)
 
+
+# Somebody who has no profile and no password, and set nothing.
+person = work / "person"
+person.mkdir()
+plain = {k: v for k, v in os.environ.items() if k not in ("NOSFERATAB_HOME", "XDG_DATA_HOME")} | {"PWD": str(work), "HOME": str(person)}
+r = subprocess.run([program, "capture", "blank.html", "--out", "shots"], cwd=work, env=plain, capture_output=True, text=True)
+check("without a profile it runs", r.returncode == 0, r.stderr)
+r = subprocess.run([program, "mcp"], cwd=work, env=plain, input="", capture_output=True, text=True)
+check("and leaves nothing among a person's own files", r.returncode == 0 and not list(person.iterdir()), f"{r.stderr} {list(person.rglob('*'))}")
 
 if is_mac:
     kept = list((home / "rules").iterdir())

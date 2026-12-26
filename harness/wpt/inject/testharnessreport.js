@@ -1,6 +1,6 @@
 // Replaces WPT's own file of this name. Sends the results of a test page to the runner.
 (() => {
-  setup({ output: false, timeout_multiplier: window.__wptScale ?? 1 });
+  setup({ output: false });
   if (window !== window.top || window.opener) return;
   const started = [];
   add_test_state_callback((t) => { if (t.phase === t.phases.INITIAL || t.phase === t.phases.STARTED) started.push(t); });
