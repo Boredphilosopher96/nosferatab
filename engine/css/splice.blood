@@ -1,0 +1,204 @@
+/// Changes to a parsed sheet that cost as much as the rule that changes: `insertRule`, `deleteRule`, and
+/// text that grows at its end. New source goes to the end of `Sheet.text`, whatever place the rule gets,
+/// so nothing that points into the text or into the columns moves. Only `rules` stay in source order.
+namespace nt.css
+
+/// What came of [[Sheet.insert]].
+@derive(Copy, Eq, Show)
+pub enum Inserted {
+    /// The text isn't exactly one rule.
+    Syntax
+    /// `fits` refused the rule.
+    Order
+    /// This many entries of `Sheet.rules` start at the place that was asked for.
+    Rules(u32)
+}
+
+/// Lengths of the columns of a sheet.
+@derive(Copy)
+priv struct Lengths { decls: u64, simples: u64, complexes: u64, nths: u64, values: u64, offsets: u64, dropped: u64 }
+
+priv fn lengths(b: Builder) -> Lengths {
+    let s = b.selectors.set
+    Lengths {
+        decls: b.decls.len(), simples: s.simples.len(), complexes: s.complexes.len(), nths: s.nths.len(), values: s.values.len()
+        offsets: b.offsets.len(), dropped: b.dropped.len()
+    }
+}
+
+priv fn cut_back(mut b: Builder, to: Lengths) {
+    b.decls.truncate(to.decls)
+    b.selectors.set.simples.truncate(to.simples)
+    b.selectors.set.complexes.truncate(to.complexes)
+    b.selectors.set.nths.truncate(to.nths)
+    b.selectors.set.values.truncate(to.values)
+    b.offsets.truncate(to.offsets)
+    b.dropped.truncate(to.dropped)
+}
+
+/// A builder that goes on where `s` ends. It takes the columns of `s`, all but its rules.
+priv fn resume(mut s: Sheet, mut names: nt.base.Atoms, options: Options) -> Builder {
+    let b = builder(options)
+    for r in s.rules {
+        // Only what stands at the start of a sheet says how the rest reads.
+        match r.kind {
+            .Import => { b.phase = .Imports }
+            .Namespace => {
+                b.phase = .Namespaces
+                let _ = add_namespace(mut b, mut names, Cursor.over(s.text, r.prelude))
+            }
+            .LayerStatement if b.phase == .Layers => { }
+            _ => {
+                b.phase = .Body
+                break
+            }
+        }
+    }
+    b.decls = std.mem.take(mut s.decls)
+    b.selectors.set = std.mem.replace(mut s.selectors, SelectorSet.new())
+    b.offsets = std.mem.take(mut s.offsets)
+    b.dropped = std.mem.take(mut s.dropped)
+    b
+}
+
+/// Gives the columns back.
+priv fn Sheet.settle(mut s: Sheet, move b: Builder) {
+    let Builder { decls, selectors, offsets, dropped, .. } = move b
+    let SelectorBuilder { set, .. } = move selectors
+    s.decls = move decls
+    s.selectors = move set
+    s.offsets = move offsets
+    s.dropped = move dropped
+}
+
+/// The index in `rules` of the `i`th rule at the top of the sheet, or the end of `rules`.
+pub fn Sheet.top(s: Sheet, i: u32) -> u64 {
+    if i >= s.tops { return s.rules.len() }
+    // Nothing is nested.
+    if s.tops.to_u64() == s.rules.len() { return i.to_u64() }
+    let at: u64 = 0
+    for _ in 0..i { at = s.rules[at].end.to_u64() }
+    at
+}
+
+/// Parses `text`, which has to be one rule, and puts it in front of the rule `at`, one at the top of the
+/// sheet, or at the end. A refused rule leaves the sheet as it was.
+pub fn Sheet.insert(mut s: Sheet, mut names: nt.base.Atoms, text: view str, at: u64, options: Options, fits: RuleKind -> bool) -> Inserted {
+    if s.text.len() + text.len() + 1 >= MAX_SOURCE { return .Syntax }
+    let b = resume(mut s, mut names, options)
+    // Its place was checked by who asks.
+    b.phase = .Layers
+    let before = lengths(b)
+    let source = std.mem.take(mut s.text)
+    if source.len() != 0 { source.push("\n") }
+    let from = source.len()
+    source.push(text)
+    let out = one_rule(mut b, mut names, source, from)
+    if out is .Rules(_) && !fits(b.rules[0].kind) { out = .Order }
+    if out is .Rules(_) {
+        s.text = move source
+        s.splice(at, b.rules)
+        s.settle(move b)
+        return out
+    }
+    cut_back(mut b, before)
+    s.text = source[0..(if from == 0 { from } else { from - 1 })].clone()
+    s.settle(move b)
+    out
+}
+
+/// Reads the only rule of `text[from..]` into `b.rules`.
+priv fn one_rule(mut b: Builder, mut names: nt.base.Atoms, text: view str, from: u64) -> Inserted {
+    let t = Tokenizer.over(text, Span { start: from.to_u32(), end: text.len().to_u32() })
+    let before = t.at
+    let k = t.next()
+    while k.kind == .Whitespace {
+        before = t.at
+        k = t.next()
+    }
+    if k.kind == .Eof { return .Syntax }
+    let top = Place { parent: NO_RULE, content: .Rules, nest: .None, depth: 0, top: true }
+    if k.kind == .AtKeyword { at_rule(mut b, mut names, text, mut t, k, top) } else {
+        t.at = before
+        qualified_rule(mut b, mut names, text, mut t, top)
+    }
+    if b.cut || b.rules.is_empty() { return .Syntax }
+    k = t.next()
+    while k.kind == .Whitespace { k = t.next() }
+    if k.kind == .Eof { .Rules(b.rules.len().to_u32()) } else { .Syntax }
+}
+
+/// Puts rules that count from 0 in front of the rule `at`.
+priv fn Sheet.splice(mut s: Sheet, at: u64, new: Vec<Rule>) {
+    let by = at.to_u32()
+    let n = new.len().to_u32()
+    let last = s.rules.len()
+    s.tops += 1
+    s.is_clean = false
+    for r in new {
+        let x = r
+        x.end += by
+        if x.parent != NO_RULE { x.parent += by }
+        s.rules.push(x)
+    }
+    if at == last { return }
+    let i = last
+    while i > at {
+        i -= 1
+        let x = s.rules[i]
+        x.end += n
+        if x.parent != NO_RULE { x.parent += n }
+        s.rules[i + n.to_u64()] = x
+    }
+    for i in 0..new.len() {
+        let x = new[i]
+        x.end += by
+        if x.parent != NO_RULE { x.parent += by }
+        s.rules[at + i] = x
+    }
+}
+
+/// Takes the rule `at` out, one at the top of the sheet, with all inside it. Its text and its columns stay.
+pub fn Sheet.remove(mut s: Sheet, at: u64) {
+    let n = s.rules[at].end - at.to_u32()
+    for i in s.rules[at].end.to_u64()..s.rules.len() {
+        let x = s.rules[i]
+        x.end -= n
+        if x.parent != NO_RULE { x.parent -= n }
+        s.rules[i - n.to_u64()] = x
+    }
+    s.rules.truncate(s.rules.len() - n.to_u64())
+    s.tops -= 1
+    s.gone += n
+    s.is_clean = false
+}
+
+/// Puts a rule at `at` that styles nothing and only keeps its place, for text that the parser refuses.
+pub fn Sheet.hold_place(mut s: Sheet, text: view str, at: u64) {
+    if s.text.len() + text.len() + 1 < MAX_SOURCE { s.text.push("\n") }
+    let start = s.text.len().to_u32()
+    if start.to_u64() + text.len() < MAX_SOURCE { s.text.push(text) }
+    let d = s.decls.len().to_u32()
+    let here = Span { start, end: start }
+    s.splice(at, [Rule { kind: .Style, parent: NO_RULE, end: 1, start, prelude: here, decls: Span { start: d, end: d }, selectors: List.none(), limits: List.none() }])
+}
+
+/// Goes on reading a sheet whose source is now `text`, which starts with all that it was before. False, and
+/// the sheet as it was, when the old source ended inside of something.
+pub fn Sheet.extend(mut s: Sheet, mut names: nt.base.Atoms, text: view str, options: Options) -> bool {
+    if !s.is_clean { return false }
+    let from = s.text.len()
+    let b = resume(mut s, mut names, options)
+    // The new part starts with the rules behind it as its own ids go on from theirs.
+    b.rules = std.mem.take(mut s.rules)
+    b.tops = s.tops
+    s.text.push(text[from..])
+    let t = Tokenizer.new(s.text)
+    t.at = from
+    read_block(mut b, mut names, s.text, mut t, Place { parent: NO_RULE, content: .Rules, nest: .None, depth: 0, top: true })
+    s.tops = b.tops
+    s.is_clean = !b.cut
+    s.rules = std.mem.take(mut b.rules)
+    s.settle(move b)
+    true
+}
