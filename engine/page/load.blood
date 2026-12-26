@@ -18,10 +18,24 @@ priv enum Goal {
     Caller
     /// The page itself, for the sheet of `node`.
     Sheet
+    /// The page itself, for a sheet that the one of `node` imports, or one that such a sheet imports.
+    /// `Page.imports` has the rest.
+    Import
     /// The page itself, for the face that `nt.text.FaceRequest` numbers.
     Font { face: u32 }
     /// The page itself, for a row of its images.
     Image { row: u32 }
+}
+
+/// An `@import` on its way.
+struct Importing {
+    id: nt.net.RequestId
+    base: str
+    url: str
+    /// The `style` or `link` element at the root of the imports waits with its `load` event for this.
+    tells: bool
+    /// Another one of the same element failed, so an `error` event will come.
+    failed: bool
 }
 
 /// Why parsing stopped.
@@ -147,7 +161,7 @@ priv fn settle(mut p: Page, from_parser: bool) {
     let old = p.doc.take_old()
     let log = p.doc.take_log()
     if !p.unfinished.is_empty() {
-        for n in std.mem.take(mut p.unfinished) { refresh_style(mut p, n) }
+        for n in std.mem.take(mut p.unfinished) { refresh_style(mut p, n, true) }
     }
     if log.is_empty() { return }
     // The parser logs each node it inserts, so walking below them would take quadratic time. Only when
@@ -221,7 +235,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             canvas_changed(mut p, node, name)
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if name == nt.base.names.STYLE { see_inline(mut p, node) }
-            if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
+            if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node, name == nt.base.names.TYPE) }
             if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
             if n.name == nt.base.names.SCRIPT && name == nt.base.names.SRC && !from_parser { queue_script(mut p, node) }
             if n.name == nt.base.names.BASE { find_base(mut p) }
@@ -237,10 +251,10 @@ priv fn connected(mut p: Page, node: nt.base.NodeId, from_parser: bool) {
     see_inline(mut p, node)
     let n = p.doc.node(node)
     if n.ns != .Html {
-        if n.ns == .Svg && n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
+        if n.ns == .Svg && n.name == nt.base.names.STYLE { refresh_style(mut p, node, true) }
         return
     }
-    if n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
+    if n.name == nt.base.names.STYLE { refresh_style(mut p, node, true) }
     else if n.name == nt.base.names.LINK { refresh_link(mut p, node) }
     else if n.name == nt.base.names.BASE { find_base(mut p) }
     else if n.name == nt.base.names.META { read_policy(mut p, node) }
@@ -269,7 +283,7 @@ priv fn queue_script(mut p: Page, node: nt.base.NodeId) {
 priv fn refresh_parent(mut p: Page, parent: nt.base.NodeId) {
     if parent.is_none() { return }
     let n = p.doc.node(parent)
-    if n.kind == .Element && n.name == nt.base.names.STYLE && n.flags & nt.dom.CONNECTED != 0 { refresh_style(mut p, parent) }
+    if n.kind == .Element && n.name == nt.base.names.STYLE && n.flags & nt.dom.CONNECTED != 0 { refresh_style(mut p, parent, true) }
 }
 
 priv fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
@@ -277,7 +291,8 @@ priv fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str 
 }
 
 /// Reads the text of a `style` element into a sheet. Does it later while the parser is inside it.
-priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
+/// With `tells`, a `load` event follows.
+priv fn refresh_style(mut p: Page, node: nt.base.NodeId, tells: bool) {
     let n = p.doc.node(node)
     if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
     if n.flags & nt.dom.PARSING != 0 {
@@ -296,13 +311,15 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
         at = p.doc.node(at).next
     }
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
+    cancel_sheets(mut p, node)
     put_sheet(mut p, node, text, p.base_url.href(), media)
+    if tells { sheet_ready(mut p, p.doc.handle(node), node) }
 }
 
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
     p.cssom.forget(node)
     p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
-    note_wanted(mut p)
+    ask_imports(mut p, node, true)
     p.invalidate(.Style)
 }
 
@@ -311,10 +328,49 @@ priv fn drop_sheet(mut p: Page, node: nt.base.NodeId) {
     p.styles.drop_sheet(node)
 }
 
-priv fn note_wanted(mut p: Page) {
+/// Requests the sheets that new `@import` rules name, for the element at the root of them.
+priv fn ask_imports(mut p: Page, owner: nt.base.NodeId, tells: bool) {
     for w in p.styles.take_wanted() {
-        p.ledger.note(.Css, .Visual, match w.kind { .Import => "css.import" }, w.owner)
+        let .Some(url) = nt.net.Url.parse(w.url, nt.net.Url.parse(w.base, .None)) else {
+            // Chromium asks for nothing then, which is no error.
+            p.styles.put_import(mut p.names, mut p.ledger, w.base, w.url, "", "")
+            continue
+        }
+        let node = if owner.is_none() { nt.base.NodeRef { node: owner, generation: 0 } } else { p.doc.handle(owner) }
+        let id = ask(mut p, url.href(), .Style, node, .Import)
+        p.imports.push(Importing { id, base: w.base.clone(), url: w.url.clone(), tells, failed: false })
     }
+}
+
+/// An imported sheet is there, or none will come, which leaves an empty one.
+priv fn import_done(mut p: Page, id: nt.net.RequestId, target: nt.base.NodeRef, ok: bool, text: view str, from: view str) {
+    let at = p.imports.find_index({ x => x.id == id }) ?? p.imports.len()
+    let .Some(job) = p.imports.try_remove(at) else { return }
+    // Two elements may have asked for the same.
+    if !p.styles.has_import(job.base, job.url) {
+        p.styles.put_import(mut p.names, mut p.ledger, job.base, job.url, text, from)
+        p.invalidate(.Style)
+    }
+    let node = p.doc.resolve(target) ?? nt.base.NodeId.none()
+    // Those imported by this one.
+    ask_imports(mut p, node, job.tells)
+    if !job.tells || node.is_none() { return }
+    let waits = false
+    for x in p.pending {
+        if x.goal != .Import || x.node != target { continue }
+        waits = true
+        if ok && !job.failed { continue }
+        for y in mut p.imports { if y.id == x.id { y.failed = true } }
+    }
+    if waits { return }
+    let name = if ok && !job.failed { nt.base.names.LOAD } else { nt.base.names.ERROR }
+    p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
+}
+
+/// Tells an element that its sheet is there, unless imports still have to come.
+priv fn sheet_ready(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
+    for x in p.pending { if x.goal == .Import && x.node.node == node { return } }
+    p.later.push(.Dispatch { target, name: nt.base.names.LOAD, bubbles: false, cancelable: false })
 }
 
 /// Requests the sheet of a `link` element when it asks for one.
@@ -483,9 +539,12 @@ pub fn Page.storage(mut p: Page) -> nt.store.StoreRef {
 /// Gives up on the sheet that an element waits for.
 priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
     for x in p.pending {
-        if x.goal == .Sheet && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
+        if x.goal is .Sheet | .Import && x.node.node == node {
+            let _ = p.net.with({ mut s => s.cancel(x.id) })
+            p.imports.retain({ y => y.id != x.id })
+        }
     }
-    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == node) })
+    p.pending.retain({ x => !(x.goal is .Sheet | .Import && x.node.node == node) })
 }
 
 /// Sends new requests and queues what has arrived, without waiting. Answers whether anything got
@@ -547,25 +606,32 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
             p.invalidate(.Layout)
             return
         }
+        .Import => {
+            let node = p.doc.resolve(job.node) ?? nt.base.NodeId.none()
+            let (text, from) = if head is .Some(h) && ok { (css_text(mut p, body, h.charset(), node), h.url.clone()) } else { ("", "") }
+            import_done(mut p, job.id, job.node, ok, text, from)
+            return
+        }
         .Sheet => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
     let .Some(h) = head else {
-        sheet_done(mut p, job.node, node, false)
+        sheet_failed(mut p, job.node, node)
         return
     }
     if ok {
         let media = attr_or_empty(p, node, nt.base.names.MEDIA)
         let text = css_text(mut p, body, h.charset(), node)
         put_sheet(mut p, node, text, h.url, media)
+        sheet_ready(mut p, job.node, node)
+        return
     }
-    sheet_done(mut p, job.node, node, ok)
+    sheet_failed(mut p, job.node, node)
 }
 
-priv fn sheet_done(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, ok: bool) {
-    if !ok { drop_sheet(mut p, node) }
-    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
-    p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
+priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
+    drop_sheet(mut p, node)
+    p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
 /// Whether an answer may be what it was asked for. Pictures count whatever the status, but an error page
@@ -649,7 +715,7 @@ pub fn Page.fonts_loading(p: Page) -> bool {
 /// Whether a sheet that scripts must wait for is still loading.
 pub fn Page.sheets_pending(p: Page) -> bool {
     for x in p.pending {
-        if x.goal == .Sheet { return true }
+        if x.goal is .Sheet | .Import { return true }
     }
     false
 }
