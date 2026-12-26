@@ -40,18 +40,42 @@ Work inside your package's directory. To change another package's public types, 
 ## Before you open a pull request
 
 `blood check && blood lint && blood test`, and run the harness fixtures for your area. While you
-work, re-run only the tests that failed. Keep pull requests small and self-contained. A change that
-lowers a fixture's score says so and why.
+work, re-run only the tests that failed. Keep pull requests small and self-contained.
+
+**CI holds every match with Chromium.** The Linux job runs all fixtures and fails, with a line that
+starts with `regressions:`, when a check in `harness/expected/linux-x64.json` stops matching. To see why:
+
+```sh
+blood build nosferatab.main -o out/nosferatab
+node harness/runner/bin/harness.mjs refs   # once, and after fixtures change
+node harness/runner/bin/harness.mjs run --browser "$PWD/out/nosferatab" --tolerance-channel 2 \
+  --expectations harness/expected/linux-x64.json
+```
+
+`harness/out/index.html` then shows both pictures and the wrong elements. When your change makes more
+match, add `--update-expectations` and commit the file. Taking a check off the list needs a reason in
+the pull request.
 
 Blood is pre-alpha: `blood guide` is the authority on syntax, and
 [docs/blood-notes.md](docs/blood-notes.md) lists what we learned the hard way. Add to it.
 
 ## CI and merging
 
-- **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It tests your
-  branch together with the newest `main` in a separate checkout, waits for CI, merges, and waits until
-  `main` is green. It takes a few minutes, so run it in the background. Two pull requests that each
-  pass alone can break `main` together, which is what it prevents.
+- **The merge queue is switched off for now,** because its workflow doesn't start. `tools/merge.sh`
+  tests your branch with the newest `main` here and merges directly, as before. Don't use `--queue`.
+- **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
+  checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
+  so run it in the background. You don't need to merge `main` into your branch first, unless they
+  conflict. When it says that your pull request was dropped, fix the reason and run it again.
+- **The merge queue** (`.github/workflows/queue.yml`) takes up to 8 pull requests in the order they
+  joined, tests them together with `main`, and merges them one by one. If a test fails, it finds the
+  first pull request that breaks it, merges those before it, drops that one, and goes on with the rest.
+  So `main` always holds exactly what was tested. Don't merge around it, and don't set its label
+  `queue` by hand.
+- **Changes to `.github/` or `tools/merge.sh`** don't go through the queue, because they decide what it
+  does. The design thread reads them and merges them.
+- **`tools/merge.sh --direct`** merges without the queue. Use it only when the queue or `main` is broken
+  and the coordinator says so.
 - **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
   `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
@@ -60,14 +84,13 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   when you merge `main` into your branch afterwards, or change other files. The tool refuses when your
   own change to the files above is no longer the same. The merge message records both commits.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
-- **When `main` is broken,** the thread whose merge broke it posts the only fix, at once. Everyone else
-  waits, and does not send a fix of their own. That fix may go in without the tool if the tool can't
-  run on a broken `main`.
+- **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
+  the only fix, at once. Everyone else waits, and does not send a fix of their own.
 - Linux always runs. macOS arm64 runs for changes to `native/`, `.github/`, `workspace.blood` and the
   Blood installer, for any pull request labeled `macos`, and on `main`. Its runners are scarce, so
   everything else is confirmed on macOS after the merge. A newer push cancels the older run of the
   same pull request, and so does merging or closing it.
-- On `main`, Linux runs for every merge. macOS runs one job at a time, always finishes it, and tests
+- On `main`, Linux runs after every batch. macOS runs one job at a time, always finishes it, and tests
   the newest `main` at the moment it starts, which its summary names. So one macOS run can cover
   several merges.
 - **Add the `macos` label** to an engine change that uses arm64 assembly or SIMD paths specific to
