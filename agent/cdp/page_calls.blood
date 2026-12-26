@@ -157,11 +157,35 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             let width = count_or(p, "width", 0)?
             let height = count_or(p, "height", 0)?
             let dpr = number_or(p, "deviceScaleFactor", 0.0)?
-            if flag_or(p, "mobile", false)? { fail refuse_with("Emulation.setDeviceMetricsOverride: mobile emulation is not supported yet") }
+            let given: Result<Option<bool>, std.json.Bad> = try p.opt_bool("mobile")
+            let .Ok(.Some(mobile)) = given else { fail bad("mobile") }
+            let screen = read_screen(p)?
+            let turned = read_turn(p)?
             if width > 0 { s.tabs[t].width = width }
             if height > 0 { s.tabs[t].height = height }
             s.tabs[t].dpr = if dpr > 0.0 { dpr } else { 1.0 }
-            s.ask(r, link, page, .SetViewport { width: s.tabs[t].width, height: s.tabs[t].height, dpr: s.tabs[t].dpr }, .Empty)
+            let (width, height, dpr) = (s.tabs[t].width, s.tabs[t].height, s.tabs[t].dpr)
+            let plain = !mobile && screen.is_none() && turned.is_none()
+            s.ask(r, link, page, if plain { .SetViewport { width, height, dpr } } else { .SetDevice { width, height, dpr, mobile, screen, turned } }, .Empty)
+            .Later
+        }
+        "Emulation.clearDeviceMetricsOverride" => {
+            s.tabs[t].width = WINDOW_WIDTH
+            s.tabs[t].height = WINDOW_HEIGHT
+            s.tabs[t].dpr = 1.0
+            s.ask(r, link, page, .SetViewport { width: WINDOW_WIDTH, height: WINDOW_HEIGHT, dpr: 1.0 }, .Empty)
+            .Later
+        }
+        "Emulation.setTouchEmulationEnabled" => {
+            let on = p.opt_bool("enabled") ?? .None
+            if on.is_none() { fail bad("enabled") }
+            let count = count_or(p, "maxTouchPoints", 1)?
+            if count == 0 { fail refuse_with("Touch points must be greater than 0") }
+            s.ask(r, link, page, .Emulate { what: .Fingers { count: if on == .Some(true) { count } else { 0 } } }, .Empty)
+            .Later
+        }
+        "Input.dispatchTouchEvent" => {
+            s.ask(r, link, page, read_touch(p)?, .Empty)
             .Later
         }
         "Emulation.setEmulatedMedia" => {
@@ -198,7 +222,12 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
         "Emulation.setUserAgentOverride" | "Network.setUserAgentOverride" => {
-            s.tabs[t].network.user_agent = text_param(p, "userAgent")?
+            let agent = text_param(p, "userAgent")?
+            let hints = read_hints(p)?
+            if agent.is_empty() && hints.is_some() { fail refuse_with("Empty userAgent invalid with userAgentMetadata provided") }
+            s.tabs[t].network.user_agent = move agent
+            s.tabs[t].network.platform = text_or_empty(p, "platform")?
+            s.tabs[t].network.hints = move hints
             s.tabs[t].network.languages = text_or_empty(p, "acceptLanguage")?
             s.ask(r, link, page, s.settings(t), .Empty)
             .Later
@@ -207,7 +236,6 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Input.setInterceptDrags" => ok()
         // Pages always behave as if focused.
         "Emulation.setFocusEmulationEnabled" => ok()
-        "Emulation.setTouchEmulationEnabled" => if flag_or(p, "enabled", false)? { fail refuse_with("Touch input is not supported yet") } else { ok() }
         "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
 
         "DOM.enable" => {
@@ -408,13 +436,13 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             }
         }
         .Model => {
-            if r.answer is .Layout { bounds, edges, .. } {
+            if r.answer is .Layout { bounds, edges, seen, .. } {
                 let .Some(b) = bounds else { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute box model.")) }
-                s.answer_with(w.link, w.id, w.session, box_model(b, edges))
+                s.answer_with(w.link, w.id, w.session, box_model(nt.proto.Box { x: b.x - seen.x, y: b.y - seen.y, ..b }, edges))
             }
         }
         .Metrics => {
-            if r.answer is .Metrics { viewport, content, dpr } { s.answer_with(w.link, w.id, w.session, metrics(viewport, content, dpr)) }
+            if r.answer is .Metrics { viewport, seen, scale, content, .. } { s.answer_with(w.link, w.id, w.session, metrics(viewport, seen, scale, content)) }
         }
     }
 }
@@ -438,16 +466,15 @@ priv fn box_model(border: nt.proto.Box, e: nt.proto.Edges) -> str {
     "{\"model\":{\"content\":${quad(content)},\"padding\":${quad(padding)},\"border\":${quad(border)},\"margin\":${quad(margin)},\"width\":${border.w.round()},\"height\":${border.h.round()}}}"
 }
 
-priv fn metrics(v: nt.proto.Box, c: nt.proto.Box, dpr: f64) -> str {
+priv fn metrics(v: nt.proto.Box, seen: nt.proto.Box, scale: f64, c: nt.proto.Box) -> str {
     let out = "{"
-    // The names without `css` are in device px.
-    for (prefix, k) in [("l", dpr), ("cssL", 1.0)] {
-        out.push("\"${prefix}ayoutViewport\":{\"pageX\":${v.x * k},\"pageY\":${v.y * k},\"clientWidth\":${v.w * k},\"clientHeight\":${v.h * k}},")
+    // The names without `css` are in device px, except that a size from a driver, which every page here
+    // has, makes them the same in Chromium.
+    for prefix in ["l", "cssL"] { out.push("\"${prefix}ayoutViewport\":{\"pageX\":${v.x},\"pageY\":${v.y},\"clientWidth\":${v.w},\"clientHeight\":${v.h}},") }
+    for prefix in ["v", "cssV"] {
+        out.push("\"${prefix}isualViewport\":{\"offsetX\":${seen.x - v.x},\"offsetY\":${seen.y - v.y},\"pageX\":${seen.x},\"pageY\":${seen.y},\"clientWidth\":${seen.w},\"clientHeight\":${seen.h},\"scale\":$scale,\"zoom\":1},")
     }
-    for (prefix, k) in [("v", dpr), ("cssV", 1.0)] {
-        out.push("\"${prefix}isualViewport\":{\"offsetX\":0,\"offsetY\":0,\"pageX\":${v.x * k},\"pageY\":${v.y * k},\"clientWidth\":${v.w * k},\"clientHeight\":${v.h * k},\"scale\":1,\"zoom\":1},")
-    }
-    out.push("\"contentSize\":{\"x\":0,\"y\":0,\"width\":${c.w * dpr},\"height\":${c.h * dpr}},\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}}}")
+    out.push("\"contentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}},\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}}}")
     out
 }
 
