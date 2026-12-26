@@ -155,10 +155,12 @@ threads. When a lane goes to work it leaves the door behind, and three things ca
 |---|---|
 | The work takes less than 0.3 ms, as most does | The same lane, when it is back |
 | Another lane has nothing to do | That lane, when it falls asleep |
-| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+| The work goes on | The **porter**, a thread without pages, when nobody has looked at the sockets for 0.3 ms |
 
 So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
-being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+being told to. The porter costs a stack. While commands come it wakes up by itself after each nap, because
+waking it would cost every command two changes of thread. With one lane it naps for 2 ms, since nobody else
+could take a command earlier. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
 crash their pages or close them half way, over a socket and over the pipes of Playwright.
 
 **Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to

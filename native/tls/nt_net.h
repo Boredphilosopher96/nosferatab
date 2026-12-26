@@ -59,7 +59,8 @@ NT_API void nt_net_cancel(nt_net *, uint64_t key);
 /* The same for all requests of a client. */
 NT_API void nt_net_leave(nt_net *, uint32_t client);
 /* A descriptor that is readable while nt_net_take has something to do, for those who sleep on several
- * things at once. Leave reading it to this library. -1 when the system has none left. */
+ * things at once. It doesn't tell of events that nt_net_start or nt_net_send left behind, so take events
+ * after those before sleeping. Leave reading it to this library. -1 when the system has none left. */
 NT_API int32_t nt_net_wake_fd(nt_net *);
 /* Takes the next event for a client, waiting at most `wait_ns` for one. Returns 0 when there is none. */
 NT_API int32_t nt_net_take(nt_net *, uint32_t client, uint64_t wait_ns, nt_net_event *out);

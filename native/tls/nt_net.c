@@ -804,7 +804,6 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
     begin(net, j);
     settle(net);
   }
-  tell(net);
   pthread_mutex_unlock(&net->lock);
 }
 
@@ -816,7 +815,6 @@ void nt_net_send(nt_net *net, uint64_t key, const uint8_t *bytes, size_t len) {
       if (j->is_open) stream_step(j);
       break;
     }
-  tell(net);
   pthread_mutex_unlock(&net->lock);
 }
 
