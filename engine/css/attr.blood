@@ -1,0 +1,176 @@
+/// The type in `attr(name type?, fallback?)`. Ported from Blink's `css_attr_type.cc`.
+namespace nt.css
+
+/// What becomes of the text of an attribute.
+pub enum AttrType {
+    /// A string.
+    Text
+    /// A number with this unit. Without one the unit is none that a number of an attribute can have.
+    Number(Option<Unit>)
+    Fits(Syntax)
+}
+
+/// Reads the type at the token `k`, and moves `k` to the first token after it that isn't white space.
+/// `None` when there is no type, or a wrong one.
+pub fn attr_type(src: [u8], mut t: Tokenizer, mut k: Token) -> Option<AttrType> {
+    let out = match k.kind {
+        .Delim if k.delim == '%' => AttrType.Number(.Some(.Percent))
+        .Ident => {
+            let word = text_of(src, k)
+            if word == "raw-string" { AttrType.Text } else if word == "number" { AttrType.Number(.Some(.Number)) } else {
+                let unit = unit_named(word)
+                // Resolutions are no units of attributes.
+                AttrType.Number(if unit is .Some(u) && u.kind() is .Length | .Angle | .Time | .Frequency | .Flex { unit } else { .None })
+            }
+        }
+        .Function if text_is(src, k, "type") => {
+            let depth: u32 = 0
+            let end = k.end
+            let from = k.end
+            while true {
+                let next = t.next()
+                if next.kind is .LParen | .LBracket | .LBrace | .Function { depth += 1 }
+                if next.kind is .RParen | .RBracket | .RBrace {
+                    if depth == 0 {
+                        end = next.start
+                        break
+                    }
+                    depth -= 1
+                }
+                if next.kind == .Eof {
+                    end = next.start
+                    break
+                }
+            }
+            let source = std.text.from_utf8_lossy(src[from.to_u64()..end.to_u64()])
+            let syntax = Syntax.parse(source)?
+            // Attributes give no addresses: https://drafts.csswg.org/css-values-5/#attr-security
+            if syntax.has_url() { return .None }
+            AttrType.Fits(move syntax)
+        }
+        _ => return .None
+    }
+    k = next_solid(mut t)
+    .Some(move out)
+}
+
+/// The value that `text` is for that type, as it goes in place of `attr()`.
+pub fn AttrType.read(a: AttrType, text: view str) -> Option<str> {
+    match a {
+        .Text => {
+            let out = ""
+            write_value(.Str(text.to_owned()), mut out)
+            .Some(move out)
+        }
+        .Number(unit) => {
+            let t = Tokenizer.new(text)
+            let k = next_solid(mut t)
+            if k.kind != .Number { return .None }
+            let out = ""
+            write_value(Value.num(k.num, unit?), mut out)
+            .Some(move out)
+        }
+        .Fits(syntax) => {
+            if syntax.is_universal() { return if is_any_value(text.to_owned()) { .Some(text.trim()) } else { .None } }
+            let v = syntax.read(text)?
+            let out = ""
+            write_value(v, mut out)
+            .Some(move out)
+        }
+    }
+}
+
+// Security: https://drafts.csswg.org/css-values-5/#attr-security
+
+/// What comes from an attribute stands between these in the text of a value until that is read, since a
+/// page must not send attributes to other servers in addresses. They are comments that no page can write:
+/// a NUL in CSS is another character by the time it is a token.
+pub const TAINT_START: str = "/*\0(*/"
+pub const TAINT_END: str = "/*\0)*/"
+
+/// Whether `text` is a value that came from an attribute, in whole.
+@inline pub fn is_tainted(text: view str) -> bool { text.starts_with(TAINT_START) }
+
+/// `text` without the marks.
+pub fn untainted(text: view str) -> str {
+    let src: [u8] = text
+    let out = ""
+    let from: u64 = 0
+    let n = TAINT_START.len()
+    for i in 0..src.len() {
+        if src[i] != 0 || i < 2 || i + 4 > src.len() || i - 2 < from { continue }
+        let mark: view str = text[i - 2..i + n - 2]
+        if mark != TAINT_START && mark != TAINT_END { continue }
+        out.push(text[from..i - 2])
+        from = i - 2 + n
+    }
+    out.push(text[from..src.len()])
+    out
+}
+
+/// `text` marked as a whole.
+pub fn tainted(text: view str) -> str { "$TAINT_START${untainted(text)}$TAINT_END" }
+
+/// Whether an address in the value depends on an attribute, or which address of an `image-set()` it takes.
+/// Such a value is invalid. After ConsumeUrlAsToken, ConsumeImage and ConsumeImageSetOption in Blink's
+/// `css_parsing_utils.cc`.
+pub fn leaks_attribute(text: view str) -> bool {
+    let src: [u8] = text
+    let marks: Vec<Span> = []
+    for i in 0..src.len() {
+        if src[i] != 0 || i + 1 >= src.len() { continue }
+        if src[i + 1] == '(' { marks.push(Span { start: i.to_u32(), end: src.len().to_u32() }) }
+        if src[i + 1] == ')' && !marks.is_empty() { marks[marks.len() - 1].end = i.to_u32() }
+    }
+    if marks.is_empty() { return false }
+    let t = Tokenizer.new(src)
+    // For each open bracket, how much of an option of `image-set()` has been read: 0 for other brackets,
+    // 1 before the image, 2 after it.
+    let open: Vec<u8> = []
+    while true {
+        let k = t.next()
+        let n = open.len()
+        let part = if n == 0 { 0u8 } else { open[n - 1] }
+        match k.kind {
+            .Eof => { return false }
+            .Whitespace => { }
+            .Url => {
+                if overlaps(marks, k.start, k.end) { return true }
+                if part == 1 { open[n - 1] = 2 }
+            }
+            .Comma => { if part == 2 { open[n - 1] = 1 } }
+            .Function | .LParen | .LBracket | .LBrace => {
+                if part == 2 && overlaps(marks, k.start, k.end) { return true }
+                if part == 1 { open[n - 1] = 2 }
+                if k.kind == .Function && (text_is(src, k, "url") || text_is(src, k, "src")) {
+                    let from = k.start
+                    let depth: u32 = 1
+                    while depth != 0 && k.kind != .Eof {
+                        k = t.next()
+                        if k.kind is .Function | .LParen | .LBracket | .LBrace { depth += 1 }
+                        if k.kind is .RParen | .RBracket | .RBrace { depth -= 1 }
+                    }
+                    if overlaps(marks, from, k.end) { return true }
+                    continue
+                }
+                let is_set = k.kind == .Function && (text_is(src, k, "image-set") || text_is(src, k, "-webkit-image-set"))
+                // What the resolution of an option is made of counts too, however deep.
+                open.push(if is_set { 1 } else if part == 2 { 3 } else { 0 })
+            }
+            .RParen | .RBracket | .RBrace => { if n != 0 { open.truncate(n - 1) } }
+            _ => {
+                if part >= 2 && overlaps(marks, k.start, k.end) { return true }
+                if part == 1 {
+                    if k.kind == .String && overlaps(marks, k.start, k.end) { return true }
+                    open[n - 1] = 2
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn overlaps(marks: [Span], from: u32, to: u32) -> bool {
+    for m in marks { if m.start < to && m.end > from { return true } }
+    false
+}

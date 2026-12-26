@@ -1,0 +1,158 @@
+/// `if()` in a value. Ported from ResolveIfInto and EvalIfStyleFeature in Blink's `style_cascade.cc`.
+namespace nt.style
+
+/// `if(condition: value; …)`: the value of the first branch whose condition holds.
+fn Substitution.replace_if(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span
+    mut out: Joined, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    let around = s.asked_attr
+    s.asked_attr = false
+    let value = Joined.new()
+    let ok = s.choose(names, known, vars, mut texts, source, span, mut value, depth)
+    let by_attr = s.asked_attr
+    s.asked_attr = around
+    ok && (if by_attr { append_tainted(mut out, nt.css.untainted(value.text)) } else { value.go_into(mut out) })
+}
+
+priv fn Substitution.choose(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span
+    mut value: Joined, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    let at = span.start
+    while at < span.end {
+        let colon = find_outside(source, nt.css.Span { start: at, end: span.end }, .Colon)
+        if colon == span.end { return false }
+        let end = find_outside(source, nt.css.Span { start: colon + 1, end: span.end }, .Semicolon)
+        let asked = nt.css.Span { start: at, end: colon }
+        let styles = s.style_tests(names, known, vars, mut texts, source, asked, depth)
+        if s.in_cycle() { return false }
+        let .Some(holds) = nt.css.if_matches(source, asked, s.media, styles) else { return false }
+        if holds {
+            let text: view str = source[colon.to_u64() + 1..end.to_u64()]
+            // White space before the value goes, and what is after it stays.
+            return s.substitute(names, known, vars, mut texts, text.trim_start(), mut value, depth + 1)
+        }
+        at = end + 1
+    }
+    false
+}
+
+/// The answers of the `style()` functions in a condition, for [[nt.css.if_matches]].
+priv fn Substitution.style_tests(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> u64 needs { nt.text.Shaper } {
+    let src: [u8] = source
+    let t = nt.css.Tokenizer.over(src, span)
+    let answers: u64 = 0
+    for bit in 0..64u32 {
+        let k = t.next()
+        while k.kind != .Eof && !(k.kind == .Function && nt.css.text_is(src, k, "style")) { k = t.next() }
+        if k.kind == .Eof { break }
+        let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
+        let steps: Vec<StyleStep> = []
+        style_steps(source, args, 0, mut steps)
+        let truths: Vec<nt.css.Truth> = []
+        for step in steps {
+            if step is .Feature(at) { truths.push(s.style_holds(names, known, vars, mut texts, source, at, depth)) } else { step.join(mut truths) }
+        }
+        let truth: nt.css.Truth = truths.pop() ?? .Unknown
+        if truth == .True { answers |= 1u64 << bit }
+    }
+    answers
+}
+
+/// `--name`, `--name: value` or `a < b`.
+priv fn Substitution.style_holds(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> nt.css.Truth needs { nt.text.Shaper } {
+    match nt.css.style_feature(source, span) {
+        .Unknown => {
+            s.is_partial = true
+            .Unknown
+        }
+        .Set { name } => nt.css.truth(s.asked_value(names, known, vars, mut texts, name, depth).is_some())
+        .Is { name, value } => {
+            let have = s.asked_value(names, known, vars, mut texts, name, depth)
+            if s.in_cycle() { return .False }
+            let raw = source[value.start.to_u64()..value.end.to_u64()].clone()
+            let atom = names.find(name) ?? nt.base.Atom.none()
+            let at = known.find(atom)
+            if wide_keyword(raw) is .Some(k) {
+                if k is .Revert | .RevertLayer { return .False }
+                let row = s.wide_row(known, vars, at, atom, raw) ?? .None
+                let want: Option<str> = if row is .Some(r) { .Some(s.seen(texts.row(r))) } else { .None }
+                return nt.css.truth(have == want)
+            }
+            let want = s.filled_text(names, known, vars, mut texts, raw, depth)
+            if at is .Some(i) && known.all[i].syntax is .Some(syntax) && want is .Some(t) { want = s.typed_as(syntax, t) }
+            nt.css.truth(have.is_some() && have == want)
+        }
+        .Range { a, first, b, second } => {
+            let x = s.asked_number(names, known, vars, mut texts, source, a, depth)
+            let y = s.asked_number(names, known, vars, mut texts, source, b, depth)
+            let ok = range_holds(x, first, y)
+            if second is .Some((sign, last)) { ok = range_holds(y, sign, s.asked_number(names, known, vars, mut texts, source, last, depth)) && ok }
+            nt.css.truth(ok)
+        }
+    }
+}
+
+/// A text without its marks, which are noted.
+priv fn Substitution.seen(mut s: Substitution, text: view str) -> str {
+    if text.contains(nt.css.TAINT_START) { s.asked_attr = true }
+    nt.css.untainted(text).trim().clone()
+}
+
+/// The value of a custom property.
+priv fn Substitution.asked_value(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, name: view str, depth: u32
+) -> Option<str> needs { nt.text.Shaper } {
+    let atom = names.find(name)?
+    let row = lookup(mut s, names, known, vars, mut texts, atom, depth + 1)?
+    .Some(s.seen(texts.row(row)))
+}
+
+/// A text with its own substitutions done.
+priv fn Substitution.filled_text(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, text: view str, depth: u32
+) -> Option<str> needs { nt.text.Shaper } {
+    let out = Joined.new()
+    if !s.substitute(names, known, vars, mut texts, text, mut out, depth + 1) { return .None }
+    .Some(s.seen(out.text))
+}
+
+/// `v` in absolute units, by the font that is known now. What needs the element's own waits for it.
+priv fn Substitution.absolute_now(mut s: Substitution, v: nt.css.Value) -> Option<nt.css.Value> needs { nt.text.Shaper } {
+    if needs_font(v, s.env.is_root) && (s.stage == .Early || s.stage == .Sized && needs_line(v, s.env.is_root)) {
+        s.waits = true
+        return .None
+    }
+    .Some(absolute(v, if s.font is .Some(f) { f.clone() } else { FontGroup.initial() }, s.line, s.env))
+}
+
+/// The computed text of a value of a registered property.
+priv fn Substitution.typed_as(mut s: Substitution, syntax: nt.css.Syntax, text: view str) -> Option<str> needs { nt.text.Shaper } {
+    let v = syntax.read(text)?
+    if s.absolute_now(v).is_none() { return .None }
+    .Some(computed_text(syntax, v, if s.font is .Some(f) { f.clone() } else { FontGroup.initial() }, s.line, s.env))
+}
+
+/// One side of a comparison: a number with a unit that others of its kind can be compared with. After
+/// CoerceIntoNumericValueInternal.
+priv fn Substitution.asked_number(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, vars: Table<Vars>, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> Option<(nt.css.Unit, f64)> needs { nt.text.Shaper } {
+    let raw = source[span.start.to_u64()..span.end.to_u64()].clone()
+    let text = if is_property_name(raw) { s.asked_value(names, known, vars, mut texts, raw, depth)? } else { s.filled_text(names, known, vars, mut texts, raw, depth)? }
+    let syntax = nt.css.Syntax.parse(RANGE_SYNTAX)?
+    let done = s.absolute_now(syntax.read(text)?)?
+    if done is .Num { value, unit } { .Some((unit, value)) } else { .None }
+}
+
+/// Whether `text` is one name that starts with two dashes.
+priv fn is_property_name(text: view str) -> bool {
+    let t = nt.css.Tokenizer.new(text)
+    let k = t.next()
+    k.kind == .Ident && text.starts_with("--") && t.next().kind == .Eof
+}
