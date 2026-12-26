@@ -29,6 +29,8 @@
   X(CURLE_WEIRD_SERVER_REPLY, 8) \
   X(CURLOPT_ACCEPT_ENCODING, 10102) \
   X(CURLOPT_CAINFO, 10065) \
+  X(CURLOPT_CLOSESOCKETDATA, 10209) \
+  X(CURLOPT_CLOSESOCKETFUNCTION, 20208) \
   X(CURLOPT_CONNECTTIMEOUT, 78) \
   X(CURLOPT_CONNECT_ONLY, 141) \
   X(CURLOPT_CUSTOMREQUEST, 10036) \
@@ -47,6 +49,8 @@
   X(CURLOPT_PRIVATE, 10103) \
   X(CURLOPT_PROTOCOLS_STR, 10318) \
   X(CURLOPT_PROXY, 10004) \
+  X(CURLOPT_SOCKOPTDATA, 10149) \
+  X(CURLOPT_SOCKOPTFUNCTION, 20148) \
   X(CURLOPT_SSLVERSION, 32) \
   X(CURLOPT_SSL_VERIFYHOST, 81) \
   X(CURLOPT_SSL_VERIFYPEER, 64) \
@@ -70,18 +74,27 @@
   X(CURLINFO_TOTAL_TIME_T, 6291506) \
   X(CURLMOPT_MAX_HOST_CONNECTIONS, 7) \
   X(CURLMOPT_MAX_TOTAL_CONNECTIONS, 13) \
+  X(CURLMOPT_SOCKETDATA, 10002) \
+  X(CURLMOPT_SOCKETFUNCTION, 20001) \
+  X(CURLMOPT_TIMERDATA, 10005) \
+  X(CURLMOPT_TIMERFUNCTION, 20004) \
   X(CURLMSG_DONE, 1) \
   X(CURLM_OK, 0) \
   X(CURLPAUSE_CONT, 0) \
+  X(CURL_CSELECT_ERR, 4) \
+  X(CURL_CSELECT_IN, 1) \
+  X(CURL_CSELECT_OUT, 2) \
   X(CURL_ERROR_SIZE, 256) \
   X(CURL_GLOBAL_DEFAULT, 3) \
   X(CURL_HTTP_VERSION_1_0, 1) \
   X(CURL_HTTP_VERSION_1_1, 2) \
   X(CURL_HTTP_VERSION_2_0, 3) \
   X(CURL_HTTP_VERSION_2TLS, 4) \
+  X(CURL_POLL_IN, 1) \
+  X(CURL_POLL_OUT, 2) \
+  X(CURL_POLL_REMOVE, 4) \
+  X(CURL_SOCKET_TIMEOUT, -1) \
   X(CURL_SSLVERSION_TLSv1_2, 6) \
-  X(CURL_WAIT_POLLIN, 1) \
-  X(CURL_WAIT_POLLOUT, 4) \
   X(CURL_WRITEFUNC_ERROR, 4294967295) \
   X(CURL_WRITEFUNC_PAUSE, 268435457)
 
@@ -97,7 +110,6 @@ typedef struct Curl_multi CURLM;
 typedef int CURLcode, CURLMcode, CURLoption, CURLMoption, CURLINFO;
 struct curl_slist { char *data; struct curl_slist *next; };
 typedef int curl_socket_t;
-struct curl_waitfd { curl_socket_t fd; short events; short revents; };
 typedef struct { int msg; CURL *easy_handle; union { void *whatever; CURLcode result; } data; } CURLMsg;
 enum { NT_CURL_NUMBERS(NT_CURL_DEFINE) };
 #endif
@@ -118,9 +130,7 @@ enum { NT_CURL_NUMBERS(NT_CURL_DEFINE) };
   X(CURLMcode, multi_setopt, (CURLM *, CURLMoption, ...)) \
   X(CURLMcode, multi_add_handle, (CURLM *, CURL *)) \
   X(CURLMcode, multi_remove_handle, (CURLM *, CURL *)) \
-  X(CURLMcode, multi_perform, (CURLM *, int *)) \
-  X(CURLMcode, multi_poll, (CURLM *, struct curl_waitfd *, unsigned, int, int *)) \
-  X(CURLMcode, multi_wakeup, (CURLM *)) \
+  X(CURLMcode, multi_socket_action, (CURLM *, curl_socket_t, int, int *)) \
   X(CURLMsg *, multi_info_read, (CURLM *, int *)) \
   X(struct curl_slist *, slist_append, (struct curl_slist *, const char *)) \
   X(void, slist_free_all, (struct curl_slist *))

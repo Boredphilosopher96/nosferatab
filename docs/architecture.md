@@ -219,7 +219,12 @@ script by its lane.
 | Porter | The sockets while lanes work | The hub, behind a lock |
 | Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
-| Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+| Network, one per lane that uses it | Nothing. It runs libcurl (`native/tls`) when the lane hasn't looked at its answers for 4 ms, as while a script runs. Otherwise the lane does that itself | A lock, and a queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+
+**Why does the lane run libcurl itself?** An answer that another thread takes costs two changes of thread
+before the page sees it, 10 to 50 µs each, and a shop page has seven. The lane sleeps on `nt.poll`, a small
+layer over epoll and kqueue. libcurl's sockets are a set of their own in there, so the lane wakes up when
+one has something and reads it with its next turn.
 
 ### Scripts without an end
 
@@ -591,6 +596,7 @@ Linux test everything above it, and it is the first version on the next machine.
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
+| Waiting | `native/poll/nt_poll.h` | kqueue | epoll | Which events come |
 | HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
 | Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
 | Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |

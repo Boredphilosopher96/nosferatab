@@ -2,8 +2,10 @@
  *
  * libcurl loads with the first request, so a page from a file does not pay for it.
  *
- * Every transport has one network thread, started by its first request, so downloads and TLS go on
- * while scripts run. The caller starts requests and takes events, and never waits unless it asks to.
+ * The caller starts requests and takes events, and never waits unless it asks to. Both calls also run
+ * libcurl, so a request usually needs no other thread. Every transport has one more all the same, started
+ * by its first request: it goes on with downloads and TLS when the caller doesn't come by, as while a
+ * script runs.
  * Certificates are checked against the system's trust store unless a request says otherwise. Redirects are not followed and
  * cookies are not kept: engine/net does both.
  *
@@ -56,8 +58,8 @@ NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len
 NT_API void nt_net_cancel(nt_net *, uint64_t key);
 /* The same for all requests of a client. */
 NT_API void nt_net_leave(nt_net *, uint32_t client);
-/* A descriptor that is readable while events wait, for those who sleep on several things at once.
- * Leave reading it to this library. -1 when the system has none left. */
+/* A descriptor that is readable while nt_net_take has something to do, for those who sleep on several
+ * things at once. Leave reading it to this library. -1 when the system has none left. */
 NT_API int32_t nt_net_wake_fd(nt_net *);
 /* Takes the next event for a client, waiting at most `wait_ns` for one. Returns 0 when there is none. */
 NT_API int32_t nt_net_take(nt_net *, uint32_t client, uint64_t wait_ns, nt_net_event *out);
