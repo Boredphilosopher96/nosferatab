@@ -449,7 +449,7 @@ struct nt_v8_rt {
   nt_v8_node made{};
   Fresh fresh;
   std::vector<OwnScript> own_scripts;
-  std::string nonce;  // for the script that is compiled next
+  std::string terms;  // for the script that is compiled next
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
   World *asked = nullptr;     // while such a runtime converts arguments: whose member is called

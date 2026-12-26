@@ -2456,18 +2456,18 @@ v8::MaybeLocal<v8::Promise> json_module(Local<v8::Context> cx, Local<v8::Module>
   if (!v8::Promise::Resolver::New(cx).ToLocal(&d) || !d->Resolve(cx, v8::Undefined(iso)).FromMaybe(false)) return {};
   return d->GetPromise();
 }
-// What nt_v8_nonce gave the script that these are from, behind a zero byte. Text that the script compiles has it, too.
-std::string nonce_in(v8::Isolate *iso, Local<v8::Data> options) {
+// What nt_v8_terms gave the script that these are from, behind a zero byte. Text that the script compiles has it, too.
+std::string terms_in(v8::Isolate *iso, Local<v8::Data> options) {
   if (options.IsEmpty() || !options->IsFixedArray()) return "";
   Local<v8::PrimitiveArray> a = options.As<v8::PrimitiveArray>();
   if (a->Length() != 1 || !a->Get(iso, 0)->IsString()) return "";
   return std::string(1, '\0') + utf8(iso, a->Get(iso, 0).As<v8::String>());
 }
-// The options with the nonce for the script that is compiled next. None for most.
+// The options with the terms for the script that is compiled next. None for most.
 Local<v8::Data> next_options(nt_v8_rt *rt) {
-  if (rt->nonce.empty()) return {};
+  if (rt->terms.empty()) return {};
   Local<v8::PrimitiveArray> a = v8::PrimitiveArray::New(rt->iso, 1);
-  a->Set(rt->iso, 0, literal(rt->iso, std::exchange(rt->nonce, "")));
+  a->Set(rt->iso, 0, literal(rt->iso, std::exchange(rt->terms, "")));
   return a;
 }
 v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data> options, Local<Value> referrer, Local<v8::String> specifier, Local<v8::FixedArray> attributes) {
@@ -2478,7 +2478,7 @@ v8::MaybeLocal<v8::Promise> import_dynamic(Local<v8::Context> cx, Local<v8::Data
   if (w && w->group->imports.size() >= kImports)
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "Failed to fetch dynamically imported module: too many requests")));
   else if (w)
-    w->group->imports.push_back({w->id, utf8(iso, specifier), (referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "") + nonce_in(iso, options), attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
+    w->group->imports.push_back({w->id, utf8(iso, specifier), (referrer->IsString() ? utf8(iso, referrer.As<v8::String>()) : "") + terms_in(iso, options), attributes_of(iso, attributes, 2), v8::Global<v8::Promise::Resolver>(iso, d)});
   else
     (void)d->Reject(cx, v8::Exception::TypeError(literal(iso, "The page of this script is gone")));
   return d->GetPromise();
@@ -4000,14 +4000,14 @@ static int32_t page_in(Local<v8::Context> cx, nt_v8_page *o) {
   if (w) *o = w->group->page;
   return w != nullptr;
 }
-void nt_v8_nonce(nt_v8_rt *rt, const uint8_t *text, size_t len) { rt->nonce.assign(reinterpret_cast<const char *>(text), len); }
-void nt_v8_running_nonce(nt_v8_rt *rt, nt_v8_text *o) {
+void nt_v8_terms(nt_v8_rt *rt, const uint8_t *text, size_t len) { rt->terms.assign(reinterpret_cast<const char *>(text), len); }
+void nt_v8_running_terms(nt_v8_rt *rt, nt_v8_text *o) {
   *o = {nullptr, 0};
   if (!rt->frame) return;
   Enter e(rt);
   Local<v8::Data> options;
   if (!rt->iso->GetCurrentHostDefinedOptions().ToLocal(&options)) return;
-  rt->lent = nonce_in(rt->iso, options);
+  rt->lent = terms_in(rt->iso, options);
   if (!rt->lent.empty()) *o = {rt->lent.data() + 1, rt->lent.size() - 1};
 }
 int32_t nt_v8_incumbent(nt_v8_rt *rt, nt_v8_page *o) {
