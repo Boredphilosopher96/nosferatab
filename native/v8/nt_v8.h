@@ -199,6 +199,13 @@ NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const ui
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
+/* The node whose wrapper a RemoteObjectId of the session names. Returns 0 when it names none. */
+NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t *id, size_t len, nt_v8_node *out);
+/* A value as the JSON of a Runtime.RemoteObject, held by the session under an object group. Returns 0
+ * without a session. */
+NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);
+/* Tells every session of the world's group about an exception that nothing caught. */
+NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column);
 
 #ifdef __cplusplus
 }
