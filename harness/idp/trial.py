@@ -90,12 +90,16 @@ def sign_in():
         p.stdin.flush()
         return json.loads(p.stdout.readline() or "{}")
 
+    # A person has a minute to answer macOS. After three, something is wrong, and nothing waits for ever.
+    late = threading.Timer(180, p.kill)
+    late.start()
     ask(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "trial", "version": "1"}})
     p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
     ask(2, "tools/call", {"name": "open", "arguments": {"url": address}})
     said = ask(3, "tools/call", {"name": "sign_in", "arguments": {}})
     p.stdin.close()
     p.wait(20)
+    late.cancel()
     return " ".join(c.get("text", "") for c in said.get("result", {}).get("content", [])) or json.dumps(said)
 
 

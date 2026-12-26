@@ -8,7 +8,7 @@ included. All accounts are made up. The vault is a folder below ./out with a key
 --ask also uses a password that a person has to allow. On macOS that opens a question on the screen, so it is
 for machines with nobody there. Other systems can't ask, and check it always.
 """
-import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, socket, struct, subprocess, sys, threading, time
+import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, signal, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -22,7 +22,7 @@ failed = []
 
 
 def check(name, good, detail=""):
-    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"))
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"), flush=True)
     if not good:
         failed.append(name)
 
@@ -232,11 +232,16 @@ outputs = []
 
 
 def in_terminal(args, answers):
+    """Runs a command that asks a person, and types the answers. Their terminal can deliver a question in
+    pieces, one of which may end like a question, so this waits for the whole of its last words."""
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(program, [program, *args], env)
-    said = b""
+    said, given, end = b"", 0, time.monotonic() + 30
     while True:
+        if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+            os.kill(pid, signal.SIGKILL)
+            sys.exit(f"nosferatab {args[0]} {args[1]} did not end within 30 s, after {given} answers. It said:\n{said.decode()}")
         try:
             more = os.read(fd, 4096)
         except OSError:
@@ -244,9 +249,9 @@ def in_terminal(args, answers):
         if not more:
             break
         said += more
-        if answers and said.rstrip().endswith(b":"):
-            os.write(fd, answers.pop(0).encode() + b"\n")
-            said += b"\n"
+        while given < len(answers) and said.count(b"(not shown):") > given:
+            os.write(fd, answers[given].encode() + b"\n")
+            given += 1
     outputs.append(said)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), said.decode()
 
@@ -308,6 +313,14 @@ class Driver:
         return r
 
 
+def give_up():
+    print("FAIL  no end after 5 minutes, see the last line above. The programs said:\n" + (root / "errors").read_bytes()[-2000:].decode(errors="replace"), flush=True)
+    os._exit(1)
+
+
+watch = threading.Timer(300, give_up)
+watch.daemon = True
+watch.start()
 code, said = in_terminal(["vault", "add", "okta", "--origin", idp.url, "--user", USER], [PASSWORD, CODE_KEY])
 check("the password is stored", code == 0, said)
 errors = open(root / "errors", "w+b")
@@ -476,9 +489,12 @@ class Agent:
     def ask(self, method, params):
         self.n += 1
         self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        late = threading.Timer(60, self.p.kill)
+        late.start()
         line = self.p.stdout.readline()
+        late.cancel()
         if not line:
-            sys.exit(f"nosferatab mcp ended during {method}, code {self.p.wait()}")
+            sys.exit(f"nosferatab mcp ended during {method}, or was ended after 60 s without an answer, code {self.p.wait()}. The last it said: {outputs[-1][-2000:]!r}")
         outputs.append(line)
         return json.loads(line).get("result") or {"content": [{"text": line.decode()}]}
 
