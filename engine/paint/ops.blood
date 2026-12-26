@@ -33,11 +33,15 @@ pub const OP_FILL_DRRECT: u32 = 8
 /// how to smooth it, here and wherever glyphs are drawn: 0 as usual, 1 `-webkit-font-smoothing: antialiased`,
 /// 2 not at all, 3 `text-rendering: geometricPrecision`. Only macOS makes a difference.
 pub const OP_GLYPHS: u32 = 9
-/// 10 words: image, source x y w h, target x y w h, sampling (0 nearest, 1 linear, 2 mipmap).
+/// 10 words: image, source x y w h, target x y w h, sampling (0 nearest, 1 linear, 2 mipmap,
+/// or [[SAMPLE_IN_FILTER]]).
 /// Two more words can follow, here and in `ImageTiles`: [[List.corner]].
 /// The source counts the pixels of the file, after EXIF has turned them.
 pub const OP_IMAGE: u32 = 10
+/// For `feImage`, which Chromium enlarges more smoothly than other images.
+pub const SAMPLE_IN_FILTER: u32 = 3
 /// 6 words: opacity, one of the `BLEND_` numbers, then bounds x y w h. Ends at the matching `Restore`.
+/// Four more words can follow: [[List.text_layer]].
 pub const OP_LAYER: u32 = 11
 /// 9 words: x1 y1 x2 y2, width, on length, off length, cap, color.
 pub const OP_LINE: u32 = 12
@@ -64,6 +68,8 @@ pub const CLIP_EVEN_ODD: u32 = 4
 /// Unless something turns it, the rectangle around the shape ends at the next whole px outside. If it is turned, a
 /// sharp rectangle leaves the cut to the `PLANE_SNAPPED` that follows.
 pub const CLIP_OUTWARD: u32 = 8
+/// With [[CLIP_OUTWARD]]: cuts a sharp rectangle that is turned too, because no plane knows it.
+pub const CLIP_ALWAYS: u32 = 16
 
 /// Fill rules.
 pub const FILL_NONZERO: u32 = 0
@@ -141,7 +147,7 @@ pub const OP_BACKDROP_LAYER: u32 = 43
 /// and the color.
 pub const OP_WAVE: u32 = 27
 
-/// 4 words: x y w h in whole px. Starts a sheet that Chromium's compositor draws apart, on
+/// 8 words: x y w h in whole px, and the same of what is drawn on it. Starts a sheet that Chromium's compositor draws apart, on
 /// tiles that begin at its own corner, and then puts on what is below. Ends at the matching `Restore`. It
 /// stands in no layer.
 pub const OP_SHEET: u32 = 41
@@ -234,6 +240,15 @@ pub const GRAPH_DISPLACE: u32 = 12
 pub const GRAPH_TILE: u32 = 13
 pub const GRAPH_TO_LINEAR: u32 = 14
 pub const GRAPH_TO_SRGB: u32 = 15
+/// 0 diffuse or 1 specular; where the light is: 0 far away, 1 at a point, 2 at a point and aimed; the height of
+/// the surface, how much it reflects, and how shiny it is; r g b; the direction or place x y z; the place it is
+/// aimed at x y z, how much it is focused, and its angle.
+pub const GRAPH_LIGHT: u32 = 16
+/// Columns, rows, gain, bias, the target's column and row, 0 for repeated edges, 1 for wrapped ones and 3 for
+/// none, 1 if alpha is changed too, and then the numbers.
+pub const GRAPH_CONVOLVE: u32 = 17
+/// A count of words, not as a float, and that many: a list that is drawn, cut to the area.
+pub const GRAPH_LIST: u32 = 18
 
 /// A path fills the rest of its operation: verbs, each followed by its coordinates.
 pub const PATH_MOVE: u32 = 0
@@ -256,6 +271,13 @@ pub const PATH_CONIC: u32 = 8
 pub const PATH_UNION: u32 = 9
 /// x y w h of an ellipse, clockwise from its rightmost point.
 pub const PATH_OVAL: u32 = 10
+/// The rest is another shape, and the whole path covers what the first one does and this one doesn't. The
+/// number is as for PATH_UNION.
+pub const PATH_MINUS: u32 = 11
+/// x y w h of a rectangle, in which everything before is a hole. Comes last.
+pub const PATH_FRAME: u32 = 12
+/// Moves the edge of the shape before it out by the first number, as `nt.svg.GROW` describes.
+pub const PATH_GROW: u32 = 13
 
 @derive(Copy, Eq, Show)
 pub enum Cap { Butt, Round }
@@ -290,14 +312,23 @@ pub struct List {
     pub page_h: f32 = 0.0
     /// The place in whole px that images count from now, which goes with them when it isn't the page's corner.
     corner: PointF = PointF { x: 0.0, y: 0.0 }
+    /// In order, one within another after it.
+    foreign: Vec<Foreign> = []
 }
 
 /// What the document of a frame draws. `node` is the `iframe`, and `from` how far its window is scrolled.
-pub struct Inset { pub node: nt.base.NodeId, pub list: Box<List>, pub from: nt.base.Point }
+pub struct Inset {
+    pub node: nt.base.NodeId
+    pub list: Box<List>
+    pub from: nt.base.Point
+    /// The document has another origin than the page, so `filter: url()` doesn't touch it.
+    pub is_foreign: bool
+}
 
 pub fn List.new() -> List { List { bytes: std.bytes.Bytes.new() } }
 pub fn List.clear(mut l: List) {
     l.bytes.clear()
+    l.foreign.clear()
     l.has_controls = false
     l.follows_window = false
     l.page_w = 0.0
@@ -308,6 +339,9 @@ pub fn List.append(mut l: List, other: List) { l.append_part(other, 0, other.byt
 
 /// Adds the operations of `other` between two places in it, in bytes.
 pub fn List.append_part(mut l: List, other: List, from: u64, to: u64) {
+    for f in other.foreign {
+        if f.from >= from && f.to <= to { l.foreign.push(Foreign { from: l.bytes.len() + f.from - from, to: l.bytes.len() + f.to - from }) }
+    }
     l.bytes.push_bytes(other.bytes.view_of()[from..to])
     l.has_controls = l.has_controls || other.has_controls
     l.follows_window = l.follows_window || other.follows_window
@@ -385,6 +419,10 @@ pub fn List.clip_rrect(mut l: List, r: RRect, flags: u32) {
         l.clip_rect(r.rect, flags)
         return
     }
+    if !r.is_simple() {
+        l.clip_shape(r.to_path(), flags)
+        return
+    }
     head(mut l, OP_CLIP_RRECT, 13)
     put_rrect(mut l, r)
     put_word(mut l, flags)
@@ -398,6 +436,10 @@ pub fn List.fill_rect(mut l: List, r: RectF, color: nt.base.Color) {
 
 /// As GraphicsContext::FillRoundedRect: a rectangle when no corner is round or the radii don't fit.
 pub fn List.fill_rrect(mut l: List, r: RRect, color: nt.base.Color) {
+    if !r.is_simple() {
+        l.fill_shape(r.to_path(), false, color)
+        return
+    }
     if !r.is_rounded() || !r.is_renderable() {
         l.fill_rect(r.rect, color)
         return
@@ -459,14 +501,26 @@ pub fn List.layer(mut l: List, opacity: f32, blend: u32, bounds: RectF) {
     put_rect(mut l, bounds)
 }
 
+/// The same for a group with text. `bounds` leave room for letters that reach out of their boxes and `tight` don't:
+/// where the group starts decides which px a gradient rounds up, and the raster knows the letters.
+pub fn List.text_layer(mut l: List, opacity: f32, blend: u32, bounds: RectF, tight: RectF) {
+    head(mut l, OP_LAYER, 10)
+    put(mut l, opacity)
+    put_word(mut l, blend)
+    put_rect(mut l, bounds)
+    put_rect(mut l, tight)
+}
+
 priv const MOST_SHEET: f32 = 67108864.0
 
-/// Starts a sheet with tiles of its own. Close it with [[List.restore]].
-pub fn List.sheet(mut l: List, bounds: RectF) {
-    head(mut l, OP_SHEET, 4)
+/// Starts a sheet with tiles of its own, which cover what is `drawn`. Close it with [[List.restore]].
+pub fn List.sheet(mut l: List, bounds: RectF, drawn: RectF) {
+    head(mut l, OP_SHEET, 8)
     // The raster refuses sheets beyond this.
-    let (x, y) = (minf(maxf(bounds.x, -MOST_SHEET), MOST_SHEET), minf(maxf(bounds.y, -MOST_SHEET), MOST_SHEET))
-    put_rect(mut l, RectF { x, y, w: minf(maxf(bounds.w, 0.0), MOST_SHEET), h: minf(maxf(bounds.h, 0.0), MOST_SHEET) })
+    for r in [bounds, drawn] {
+        let (x, y) = (minf(maxf(r.x, -MOST_SHEET), MOST_SHEET), minf(maxf(r.y, -MOST_SHEET), MOST_SHEET))
+        put_rect(mut l, RectF { x, y, w: minf(maxf(r.w, 0.0), MOST_SHEET), h: minf(maxf(r.h, 0.0), MOST_SHEET) })
+    }
 }
 
 /// Says afterwards what the layer that starts at byte `at` holds.
@@ -523,6 +577,12 @@ priv fn put_corner(mut l: List) {
 }
 
 pub fn List.box_shadow(mut l: List, r: RRect, offset: PointF, sigma: f32, color: nt.base.Color) {
+    if !r.is_simple() {
+        let path = r.to_path()
+        shadow_head(mut l, offset, sigma, color, FILL_NONZERO, path.verbs.len() + path.coords.len())
+        put_shape(mut l, path)
+        return
+    }
     head(mut l, OP_BOX_SHADOW, 17)
     // FillRoundedRect draws a rectangle when the radii don't fit.
     put_rrect(mut l, if r.is_renderable() { r } else { RRect.sharp(r.rect) })
@@ -629,15 +689,25 @@ pub fn List.shadow_glyphs(mut l: List, font: nt.base.FontId, size: f32, s: Shado
     put(mut l, s.sigma())
 }
 
+/// The shadow of a shape, or of everything in `outer` that isn't in the shape.
+pub fn List.shape_shadow(mut l: List, path: nt.svg.Path, even_odd: bool, outer: Option<RectF>, s: Shadow) {
+    let words = path.verbs.len() + path.coords.len() + if outer.is_some() { 5 } else { 0 }
+    shadow_head(mut l, s.offset, s.sigma(), s.color, if even_odd { FILL_EVEN_ODD } else { FILL_NONZERO }, words)
+    put_shape(mut l, path)
+    if outer is .Some(r) {
+        put_word(mut l, PATH_FRAME)
+        put_rect(mut l, r)
+    }
+}
+
 /// Shadow of a frame: everything in `outer` that is not in `hole`.
 pub fn List.shadow_frame(mut l: List, outer: RectF, hole: RRect, s: Shadow) {
+    if !hole.is_simple() {
+        l.shape_shadow(hole.to_path(), false, .Some(outer), s)
+        return
+    }
     let round = hole.is_rounded()
-    head(mut l, OP_SHADOW_PATH, 5 + 5 + if round { 13 } else { 5 })
-    put(mut l, s.offset.x)
-    put(mut l, s.offset.y)
-    put(mut l, s.sigma())
-    put_word(mut l, s.color.rgba)
-    put_word(mut l, FILL_EVEN_ODD)
+    shadow_head(mut l, s.offset, s.sigma(), s.color, FILL_EVEN_ODD, 5 + if round { 13 } else { 5 })
     put_word(mut l, PATH_RECT)
     put_rect(mut l, outer)
     if round {
@@ -647,6 +717,16 @@ pub fn List.shadow_frame(mut l: List, outer: RectF, hole: RRect, s: Shadow) {
         put_word(mut l, PATH_RECT)
         put_rect(mut l, hole.rect)
     }
+}
+
+/// Begins the shadow of a path of `words` words.
+priv fn shadow_head(mut l: List, offset: PointF, sigma: f32, color: nt.base.Color, rule: u32, words: u64) {
+    head(mut l, OP_SHADOW_PATH, 5 + words.to_u32())
+    put(mut l, offset.x)
+    put(mut l, offset.y)
+    put(mut l, sigma)
+    put_word(mut l, color.rgba)
+    put_word(mut l, rule)
 }
 
 /// Keeps what follows off these glyphs between `top` and `bottom`. The caller adds the glyphs, as for
@@ -732,6 +812,13 @@ pub fn List.clip_shape(mut l: List, path: nt.svg.Path, flags: u32) {
     if words > 0xff_ffff { return }
     head(mut l, OP_CLIP_PATH, words.to_u32())
     put_word(mut l, flags)
+    put_shape(mut l, path)
+}
+
+pub fn List.fill_shape(mut l: List, path: nt.svg.Path, even_odd: bool, color: nt.base.Color) {
+    head(mut l, OP_FILL_PATH, (2 + path.verbs.len() + path.coords.len()).to_u32())
+    put_word(mut l, color.rgba)
+    put_word(mut l, if even_odd { FILL_EVEN_ODD } else { FILL_NONZERO })
     put_shape(mut l, path)
 }
 
@@ -918,6 +1005,13 @@ pub fn List.fill_outside(mut l: List, r: RRect, color: nt.base.Color) {
 }
 
 pub fn List.stroke_outline(mut l: List, r: RRect, s: Stroke, color: nt.base.Color) {
+    if !r.is_simple() {
+        let path = r.to_path()
+        head(mut l, OP_STROKE_PATH, (5 + path.verbs.len() + path.coords.len()).to_u32())
+        put_stroke(mut l, s, color)
+        put_shape(mut l, path)
+        return
+    }
     head(mut l, OP_STROKE_PATH, 5 + 13)
     put_stroke(mut l, s, color)
     put_word(mut l, PATH_RRECT)
@@ -947,6 +1041,10 @@ pub enum Drawing {
     /// It took longer than it may.
     Late
 }
+
+/// The files that a picture can become.
+@derive(Copy, Eq, Show)
+pub enum FileKind { Png, Jpeg, Webp }
 
 @derive(Copy, Eq, Show)
 pub enum ZipEnd { Open, Ended, Bad }
@@ -994,8 +1092,11 @@ pub shareable service Raster {
     fn draw_canvas(canvas: nt.base.ImageId, list: [u8]) -> nt.base.ImageId
     /// R G B A in that format, not premultiplied, and clear outside of the canvas.
     fn read_canvas(canvas: nt.base.ImageId, area: nt.base.PxRect, format: u32, mut pixels: [u8]) -> bool
-    /// A PNG or JPEG file. A quality outside of 0 to 1 is the default. Empty when it fails.
-    fn encode_canvas(canvas: nt.base.ImageId, jpeg: bool, quality: f32) -> Vec<u8>
+    /// A quality outside of 0 to 1 is the default. Empty when it fails.
+    fn encode_canvas(canvas: nt.base.ImageId, kind: FileKind, quality: f32) -> Vec<u8>
+    /// A WebP file of pixels as [[Raster.replay]] makes them. A quality of 100 keeps every one. Empty when it fails, as with
+    /// more than 16,383 on a side.
+    fn encode_webp(pixels: [u8], width: u32, height: u32, quality: u32) -> Vec<u8>
     /// Whether a path of `nt.canvas` holds a point.
     fn is_inside(path: [u8], even_odd: bool, x: f32, y: f32) -> bool
     /// Whether its stroke does. `line` is width, cap, join, miter limit and dash offset.
