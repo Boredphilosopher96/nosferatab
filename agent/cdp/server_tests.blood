@@ -109,7 +109,7 @@ test "pictures go out as base64" {
     let _ = commands(mut s)
     let _ = say(mut s, link, "{\"id\":6,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\",\"clip\":{\"x\":1,\"y\":2.5,\"width\":30,\"height\":40,\"scale\":1}},\"sessionId\":\"$session\"}")
     let c = commands(mut s)
-    assert c[0].command == .Capture { clip: .Some(nt.proto.Box { x: 1.0, y: 2.5, w: 30.0, h: 40.0 }), scale: 1.0 }
+    assert c[0].command == .Capture { clip: .Some(nt.proto.Box { x: 1.0, y: 2.5, w: 30.0, h: 40.0 }), scale: 1.0, format: .Png, quality: 80 }
     s.reply(nt.proto.Reply { id: c[0].id, answer: .Image { path: "", width: 1, height: 1, scale: 1.0, area: .None, gaps: [] }, blob: [1, 2, 3, 4] })
     assert heard(mut s) == ["{\"id\":6,\"result\":{\"data\":\"AQIDBA==\"},\"sessionId\":\"$session\"}"]
 }
@@ -238,18 +238,153 @@ test "a trace goes out as a stream, or as events" {
     assert commands(mut s).any({ e => e.command is .StopTrace { .. } })
 }
 
-test "drivers read and clear cookies" {
+priv fn dialog(mut s: Server, kind: nt.proto.DialogKind) -> Vec<str> {
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Dialog { kind, url: "http://a.test/", message: "say \"é\"", start: "x" }, blob: [] })
+    heard(mut s)
+}
+priv const NOT_SHOWING: str = "\"error\":{\"code\":-32602,\"message\":\"No dialog is showing\"}"
+
+test "a dialog waits for a session with the Page domain, and closes at once without one" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = commands(mut s)
+    let answer = "{\"id\":5,\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":true,\"promptText\":\"yo\"},\"sessionId\":\"$session\"}"
+    // Nobody listens, and only a page that is left gets a yes.
+    assert dialog(mut s, .Confirm).is_empty()
+    assert dialog(mut s, .BeforeUnload).is_empty()
+    let c = commands(mut s)
+    assert c[0].command == .HandleDialog { accept: false, text: "", seen: false } && c[0].page == 1
+    assert c[1].command == .HandleDialog { accept: true, text: "", seen: false }
+
+    let _ = say(mut s, link, "{\"id\":3,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")
+    assert say(mut s, link, answer)[0].contains(NOT_SHOWING)
+    assert dialog(mut s, .Prompt) == ["{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"url\":\"http://a.test/\",\"frameId\":\"$tab\",\"message\":\"say \\\"é\\\"\",\"type\":\"prompt\",\"hasBrowserHandler\":false,\"defaultPrompt\":\"x\"},\"sessionId\":\"$session\"}"]
+    assert commands(mut s).is_empty()
+    assert say(mut s, link, answer.replace("\"accept\":true,", ""))[0].contains("-32602")
+    // The page's other commands go on to its lane, where they wait.
+    assert say(mut s, link, "{\"id\":4,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"},\"sessionId\":\"$session\"}").is_empty()
+    assert say(mut s, link, answer) == [
+        "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"frameId\":\"$tab\",\"result\":true,\"userInput\":\"yo\"},\"sessionId\":\"$session\"}"
+        "{\"id\":5,\"result\":{},\"sessionId\":\"$session\"}"
+    ]
+    let after = commands(mut s)
+    assert after.len() == 2 && after[0].command is .Inspect { .. } && after[1].command == .HandleDialog { accept: true, text: "yo", seen: true }
+    assert say(mut s, link, answer)[0].contains(NOT_SHOWING)
+}
+
+test "a dialog is canceled when its driver stops listening, closes the page or goes away" {
+    for way in 0..4 {
+        let s = server()
+        let (link, session, tab) = with_page(mut s)
+        let _ = say(mut s, link, "{\"id\":3,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")
+        assert dialog(mut s, .Alert).len() == 1
+        let _ = commands(mut s)
+        match way {
+            0 => { let _ = say(mut s, link, "{\"id\":4,\"method\":\"Page.disable\",\"sessionId\":\"$session\"}") }
+            1 => { let _ = say(mut s, link, "{\"id\":4,\"method\":\"Target.closeTarget\",\"params\":{\"targetId\":\"$tab\"}}") }
+            2 => { let _ = say(mut s, link, "{\"id\":4,\"method\":\"Target.detachFromTarget\",\"params\":{\"sessionId\":\"$session\"}}") }
+            _ => s.disconnect(link)
+        }
+        let c = commands(mut s)
+        assert c[0].command == .HandleDialog { accept: false, text: "", seen: true }
+        assert s.has_page(1) == (way != 1)
+        assert !c[1..].to_vec().any({ e => e.command is .HandleDialog { .. } })
+    }
+}
+
+test "Page.close asks the page first" {
     let s = server()
     let (link, session, _) = with_page(mut s)
     let _ = commands(mut s)
-    let _ = say(mut s, link, "{\"id\":5,\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"https://a.test/\"]},\"sessionId\":\"$session\"}")
+    assert say(mut s, link, "{\"id\":4,\"method\":\"Page.close\",\"sessionId\":\"$session\"}") == ["{\"id\":4,\"result\":{},\"sessionId\":\"$session\"}"]
+    assert commands(mut s)[0].command == .Leave && s.has_page(1)
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Left, blob: [] })
+    assert !s.has_page(1) && heard(mut s)[0].contains("Target.detachedFromTarget")
+}
+
+test "a page that opens another one is its opener, and the new one waits" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = say(mut s, link, "{\"id\":3,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")
+    let _ = commands(mut s)
+    let page: u32 = 0x8000_4000
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Opened { page, url: "http://a.test/", name: "_blank", features: ["width=300"], is_related: true, has_opener: false, width: 300, height: 720 }, blob: [] })
+    let news = heard(mut s)
+    let id = "${TAB}80004000"
+    assert news.len() == 2
+    assert news[0] == "{\"method\":\"Page.windowOpen\",\"params\":{\"url\":\"http://a.test/\",\"windowName\":\"_blank\",\"windowFeatures\":[\"width=300\"],\"userGesture\":true},\"sessionId\":\"$session\"}"
+    assert news[1].contains("\"targetId\":\"$id\",\"type\":\"page\",\"title\":\"\",\"url\":\"\",\"attached\":true,\"openerId\":\"$tab\",\"openerFrameId\":\"$tab\",\"canAccessOpener\":false") && news[1].contains("\"waitingForDebugger\":true")
+    assert commands(mut s).is_empty()
+    let from = "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"".len()
+    let own = news[1][from..from + 32].clone()
+    let _ = say(mut s, link, "{\"id\":4,\"method\":\"Runtime.runIfWaitingForDebugger\",\"sessionId\":\"$own\"}")
+    let go = commands(mut s)
+    assert go.len() == 1 && go[0].page == page && go[0].context == 1 && go[0].command == .Release
+    s.event(nt.proto.Event { page, at: 1.0, kind: .Left, blob: [] })
+    assert heard(mut s)[0].starts_with("{\"method\":\"Target.detachedFromTarget\"")
+    assert commands(mut s).any({ c => c.page == page && c.command == .Close })
+}
+
+test "nobody holds a new page once its driver is gone" {
+    let s = server()
+    let (link, _, _) = with_page(mut s)
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Opened { page: 0x8000_4000, url: "", name: "", features: [], is_related: false, has_opener: false, width: 9, height: 9 }, blob: [] })
+    let _ = commands(mut s)
+    s.disconnect(link)
+    assert commands(mut s).any({ c => c.command == .Release })
+}
+
+test "drivers say where files go, and hear how far they are" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = say(mut s, link, "{\"id\":3,\"method\":\"Page.enable\",\"sessionId\":\"$session\"}")
+    let _ = commands(mut s)
+    let begin = nt.proto.EventKind.Download { guid: "g", url: "http://a.test/f", name: "f.bin" }
+    let about = "{\"frameId\":\"$tab\",\"guid\":\"g\",\"url\":\"http://a.test/f\",\"suggestedFilename\":\"f.bin\"}"
+    // Nobody asked for the browser's own events yet.
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: begin.clone(), blob: [] })
+    assert heard(mut s) == ["{\"method\":\"Page.downloadWillBegin\",\"params\":$about,\"sessionId\":\"$session\"}"]
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Downloaded { guid: "g", total: 0, received: 0, state: .Canceled, path: "" }, blob: [] })
+    let _ = heard(mut s)
+
+    assert say(mut s, link, "{\"id\":4,\"method\":\"Browser.setDownloadBehavior\",\"params\":{\"behavior\":\"allow\"}}")[0].contains("Invalid parameters: downloadPath")
+    let _ = say(mut s, link, "{\"id\":5,\"method\":\"Browser.setDownloadBehavior\",\"params\":{\"behavior\":\"allowAndName\",\"downloadPath\":\"/d\",\"eventsEnabled\":true}}")
     let asked = commands(mut s)
-    assert asked[0].command == .Cookies { urls: ["https://a.test/"] }
-    let c = nt.proto.CookieInfo { name: "a", value: "\"1\"", domain: ".a.test", path: "/", expires: .None, http_only: true, secure: false, same_site: "Lax" }
-    s.reply(nt.proto.Reply { id: asked[0].id, answer: .Cookies { list: [c] }, blob: [] })
-    assert heard(mut s) == ["{\"id\":5,\"result\":{\"cookies\":[{\"name\":\"a\",\"value\":\"\\\"1\\\"\",\"domain\":\".a.test\",\"path\":\"/\",\"expires\":-1.0,\"size\":4,\"httpOnly\":true,\"secure\":false,\"session\":true,\"sameSite\":\"Lax\",\"priority\":\"Medium\",\"sourceScheme\":\"NonSecure\"}]},\"sessionId\":\"$session\"}"]
-    let _ = say(mut s, link, "{\"id\":6,\"method\":\"Network.clearBrowserCookies\",\"sessionId\":\"$session\"}")
-    assert commands(mut s)[0].command == .ClearCookies
+    assert asked.len() == 1 && asked[0].page == 0 && asked[0].command == .Downloads { folder: "/d", by_guid: true }
+    s.reply(nt.proto.Reply { id: asked[0].id, answer: .Done, blob: [] })
+    assert heard(mut s) == ["{\"id\":5,\"result\":{}}"]
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: begin.clone(), blob: [] })
+    assert heard(mut s).any({ m => m == "{\"method\":\"Browser.downloadWillBegin\",\"params\":$about}" })
+    // The page is gone, and its file goes on.
+    let _ = say(mut s, link, "{\"id\":6,\"method\":\"Target.closeTarget\",\"params\":{\"targetId\":\"$tab\"}}")
+    s.event(nt.proto.Event { page: 1, at: 1.0, kind: .Downloaded { guid: "g", total: 4, received: 4, state: .Completed, path: "/d/g" }, blob: [] })
+    assert heard(mut s) == ["{\"method\":\"Browser.downloadProgress\",\"params\":{\"guid\":\"g\",\"totalBytes\":4,\"receivedBytes\":4,\"state\":\"completed\",\"filePath\":\"/d/g\"}}"]
+    // What a driver allowed ends with it.
+    let _ = commands(mut s)
+    s.disconnect(link)
+    assert commands(mut s).any({ c => c.command == .Downloads { folder: "", by_guid: false } })
+}
+
+test "a navigation that led to a file says so" {
+    let s = server()
+    let (link, session, tab) = with_page(mut s)
+    let _ = say(mut s, link, "{\"id\":3,\"method\":\"Page.navigate\",\"params\":{\"url\":\"http://a.test/f\"},\"sessionId\":\"$session\"}")
+    let asked = commands(mut s)
+    s.reply(nt.proto.Reply { id: asked[asked.len() - 1].id, answer: .Failed { failure: nt.proto.Failure { code: "download", message: "net::ERR_ABORTED", hint: "" } }, blob: [] })
+    assert heard(mut s) == ["{\"id\":3,\"result\":{\"frameId\":\"$tab\",\"errorText\":\"net::ERR_ABORTED\",\"isDownload\":true},\"sessionId\":\"$session\"}"]
+}
+
+test "a session that ends is told to the one that attached it, as newCDPSession of Playwright needs" {
+    let s = server()
+    let (link, _, tab) = with_page(mut s)
+    let own = say(mut s, link, "{\"id\":3,\"method\":\"Target.attachToBrowserTarget\"}")[0].clone()
+    let from = "{\"id\":3,\"result\":{\"sessionId\":\"".len()
+    let root = own[from..from + 32].clone()
+    let news = say(mut s, link, "{\"id\":4,\"method\":\"Target.attachToTarget\",\"params\":{\"targetId\":\"$tab\",\"flatten\":true},\"sessionId\":\"$root\"}")
+    let mark = "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"".len()
+    let child = news[0][mark..mark + 32].clone()
+    let end = say(mut s, link, "{\"id\":5,\"method\":\"Target.detachFromTarget\",\"params\":{\"sessionId\":\"$child\"},\"sessionId\":\"$root\"}")
+    assert end.len() == 2 && end[1] == "{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":\"$child\",\"targetId\":\"$tab\"},\"sessionId\":\"$root\"}"
 }
 
 test "a drag goes to the session that asked for it, and comes back" {

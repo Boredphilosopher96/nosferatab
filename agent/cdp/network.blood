@@ -1,0 +1,499 @@
+/// The Network and Fetch domains: what a page requests, and what a driver changes about it.
+namespace nt.cdp
+
+/// What drivers set for the requests of a page. The last to set something wins, as sessions of one
+/// driver agree among themselves.
+priv struct NetworkState {
+    headers: Vec<nt.proto.NetHeader>
+    user_agent: str
+    languages: str
+    platform: str
+    hints: Option<nt.proto.NetHints>
+    offline: bool
+    no_cache: bool
+}
+fn NetworkState.new() -> NetworkState { NetworkState { headers: [], user_agent: "", languages: "", platform: "", hints: .None, offline: false, no_cache: false } }
+
+priv const PAUSED: str = "interception-job-"
+
+/// The number behind `requestId`: that of a document, `page.number`, or that of a paused request.
+priv fn Server.request_of(s: Server, page: u32, p: std.json.Cursor) -> u64 fails { Refusal } {
+    let id = text_param(p, "requestId")?
+    if id.starts_with(PAUSED) { return std.num.parse_u64(id[PAUSED.len()..]) ?? { fail refuse_with("Invalid InterceptionId.") } }
+    if id.starts_with("$page.") { return std.num.parse_u64(id["$page.".len()..]) ?? { fail refuse_with("No resource with given identifier found") } }
+    let .Some(t) = s.tab_at(page) else { fail refuse_with("Target closed") }
+    for d in s.documents { if d.page == page && loader_of(s.tabs[t], d.document) == id { return d.request } }
+    fail refuse_with("No resource with given identifier found")
+}
+
+/// How drivers know a request of a page.
+priv fn Server.name_of(s: Server, t: u64, request: u64) -> str {
+    let page = s.tabs[t].page
+    for d in s.documents { if d.page == page && d.request == request { return loader_of(s.tabs[t], d.document) } }
+    "$page.$request"
+}
+
+/// Starts or stops the reports, which cost time and memory, by whether some session wants them.
+fn Server.update_observing(mut s: Server) {
+    let wanted = s.sessions.any({ x => x.network || x.fetches })
+    if wanted == s.observes { return }
+    s.observes = wanted
+    if !wanted { s.documents.clear() }
+    s.observe_contexts()
+}
+
+/// Tells the browser contexts that have pages. The others hear of it with their next page.
+fn Server.observe_contexts(mut s: Server) {
+    for k in 0..s.contexts.len() {
+        let number = s.contexts[k].number
+        if s.contexts[k].is_observed == s.observes || !s.tabs.any({ t => t.context_number == number }) { continue }
+        s.contexts[k].is_observed = s.observes
+        s.command_in(number, 0, .Observe { on: s.observes })
+    }
+}
+
+fn Server.settings(s: Server, t: u64) -> nt.proto.Command {
+    let n = s.tabs[t].network
+    let patterns: Vec<nt.proto.NetPattern> = []
+    for x in s.sessions {
+        if x.page != s.tabs[t].page { continue }
+        for p in x.patterns { patterns.push(nt.proto.NetPattern { url: p.url.clone(), kind: p.kind.clone(), at_response: p.at_response }) }
+    }
+    .NetSettings {
+        headers: [plain(h) for h in n.headers], user_agent: n.user_agent.clone(), languages: n.languages.clone(), platform: n.platform.clone(), hints: n.hints.clone(), offline: n.offline, no_cache: n.no_cache, patterns
+    }
+}
+
+/// What a session that ended had set. Requests that waited for it go on.
+fn Server.forget_network(mut s: Server, page: u32, fetched: bool) {
+    let .Some(t) = s.tab_at(page) else { return }
+    let n = s.tabs[t].network
+    let is_set = !n.headers.is_empty() || !n.user_agent.is_empty() || !n.languages.is_empty() || n.offline || n.no_cache
+    let is_last = !s.sessions.any({ x => x.page == page })
+    if is_last { s.tabs[t].network = NetworkState.new() }
+    if fetched || is_last && is_set { s.command(page, s.settings(t)) }
+}
+priv fn plain(h: nt.proto.NetHeader) -> nt.proto.NetHeader { nt.proto.NetHeader { name: h.name.clone(), value: h.value.clone() } }
+
+/// The headers as an object with names and values.
+priv fn read_header_object(p: std.json.Cursor) -> Vec<nt.proto.NetHeader> fails { Refusal } {
+    let out: Vec<nt.proto.NetHeader> = []
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("headers")
+    let .Ok(.Some(all)) = given else { fail bad("headers") }
+    try {
+        while all.next_field()? is .Some(f) { out.push(nt.proto.NetHeader { name: std.text.from_utf8_lossy(f.key_raw), value: f.value.as_str()? }) }
+    } catch { _ => { fail bad("headers") } }
+    out
+}
+
+/// The headers as a list of objects.
+priv fn read_header_list(p: std.json.Cursor, name: str) -> Option<Vec<nt.proto.NetHeader>> fails { Refusal } {
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field(name)
+    let .Ok(got) = given else { fail bad(name) }
+    let .Some(list) = got else { return .None }
+    let out: Vec<nt.proto.NetHeader> = []
+    try {
+        while list.next_elem()? is .Some(h) { out.push(nt.proto.NetHeader { name: h.str_or("name", "")?, value: h.str_or("value", "")? }) }
+    } catch { _ => { fail bad(name) } }
+    .Some(out)
+}
+
+priv fn read_bytes(p: std.json.Cursor, name: str) -> Option<Vec<u8>> fails { Refusal } {
+    let given: Result<Option<str>, std.json.Bad> = try p.opt_str(name)
+    let .Ok(got) = move given else { fail bad(name) }
+    let .Some(text) = move got else { return .None }
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(text, .Standard, .Lenient)
+    let .Ok(bytes) = move decoded else { fail bad(name) }
+    .Some(bytes)
+}
+
+priv fn optional_text(p: std.json.Cursor, name: str) -> Option<str> fails { Refusal } {
+    let given: Result<Option<str>, std.json.Bad> = try p.opt_str(name)
+    let .Ok(got) = move given else { fail bad(name) }
+    got
+}
+
+fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
+    let page = s.sessions[i].page
+    let .Some(t) = s.tab_at(page) else { fail refuse_with("Target closed") }
+    match r.method {
+        "Network.enable" => {
+            s.sessions[i].network = true
+            s.update_observing()
+            ok()
+        }
+        "Network.disable" => {
+            s.sessions[i].network = false
+            s.update_observing()
+            ok()
+        }
+        "Network.setExtraHTTPHeaders" => {
+            s.tabs[t].network.headers = read_header_object(p)?
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
+        "Network.setCacheDisabled" => {
+            s.tabs[t].network.no_cache = flag_or(p, "cacheDisabled", false)?
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
+        "Network.emulateNetworkConditions" => {
+            // Real speeds only.
+            if number_or(p, "latency", 0.0)? > 0.0 || number_or(p, "downloadThroughput", -1.0)? > 0.0 || number_or(p, "uploadThroughput", -1.0)? > 0.0 {
+                fail refuse_with("Network.emulateNetworkConditions: slower networks are not supported yet")
+            }
+            s.tabs[t].network.offline = flag_or(p, "offline", false)?
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
+        // What DevTools sends in place of emulateNetworkConditions. Rules for single URLs come later.
+        "Network.emulateNetworkConditionsByRule" => {
+            if has_rules(p)? { fail refuse_with("Network.emulateNetworkConditionsByRule: slower networks are not supported yet") }
+            .Now { result: "{\"ruleIds\":[]}" }
+        }
+        "Network.overrideNetworkState" => {
+            s.tabs[t].network.offline = flag_or(p, "offline", false)?
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
+        "Network.setAttachDebugStack" => ok()
+        "Network.getResponseBody" | "Fetch.getResponseBody" => {
+            s.ask(r, link, page, .Body { request: s.request_of(page, p)? }, .Body)
+            .Later
+        }
+
+        "Fetch.enable" => {
+            let patterns: Vec<nt.proto.NetPattern> = []
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("patterns")
+            let .Ok(got) = given else { fail bad("patterns") }
+            if got is .Some(l) {
+                let list = l
+                try {
+                    while list.next_elem()? is .Some(x) {
+                        patterns.push(nt.proto.NetPattern { url: x.str_or("urlPattern", "*")?, kind: x.str_or("resourceType", "")?, at_response: x.str_or("requestStage", "Request")? == "Response" })
+                    }
+                } catch { _ => { fail bad("patterns") } }
+            } else { patterns.push(nt.proto.NetPattern { url: "*", kind: "", at_response: false }) }
+            s.sessions[i].patterns = patterns
+            s.sessions[i].fetches = true
+            s.update_observing()
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
+        "Fetch.disable" => {
+            if !s.sessions[i].fetches { return ok() }
+            s.sessions[i].patterns = []
+            s.sessions[i].fetches = false
+            s.ask(r, link, page, s.settings(t), .Empty)
+            s.update_observing()
+            .Later
+        }
+        "Fetch.continueRequest" | "Fetch.continueResponse" => {
+            let decision: nt.proto.NetDecision = .Continue { url: optional_text(p, "url")?, method: optional_text(p, "method")?, headers: read_header_list(p, "headers")?, body: read_bytes(p, "postData")? }
+            s.ask(r, link, page, .Decide { request: s.request_of(page, p)?, decision }, .Empty)
+            .Later
+        }
+        "Fetch.fulfillRequest" => {
+            let status = count_or(p, "responseCode", 200)?
+            if status < 100 || status > 999 { fail refuse_with("Invalid http status code or phrase") }
+            let decision: nt.proto.NetDecision = .Fulfill {
+                status, reason: text_or_empty(p, "responsePhrase")?, headers: read_header_list(p, "responseHeaders")? ?? [], body: read_bytes(p, "body")? ?? []
+            }
+            s.ask(r, link, page, .Decide { request: s.request_of(page, p)?, decision }, .Empty)
+            .Later
+        }
+        "Fetch.failRequest" => {
+            let reason = match text_param(p, "errorReason")? {
+                "Aborted" => "net::ERR_ABORTED"
+                "TimedOut" => "net::ERR_TIMED_OUT"
+                "AccessDenied" => "net::ERR_ACCESS_DENIED"
+                "ConnectionClosed" => "net::ERR_CONNECTION_CLOSED"
+                "ConnectionReset" => "net::ERR_CONNECTION_RESET"
+                "ConnectionRefused" => "net::ERR_CONNECTION_REFUSED"
+                "ConnectionAborted" => "net::ERR_CONNECTION_ABORTED"
+                "ConnectionFailed" => "net::ERR_CONNECTION_FAILED"
+                "NameNotResolved" => "net::ERR_NAME_NOT_RESOLVED"
+                "InternetDisconnected" => "net::ERR_INTERNET_DISCONNECTED"
+                "AddressUnreachable" => "net::ERR_ADDRESS_UNREACHABLE"
+                "BlockedByClient" => "net::ERR_BLOCKED_BY_CLIENT"
+                "BlockedByResponse" => "net::ERR_BLOCKED_BY_RESPONSE"
+                "Failed" => "net::ERR_FAILED"
+                _ => { fail bad("errorReason") }
+            }
+            s.ask(r, link, page, .Decide { request: s.request_of(page, p)?, decision: .Fail { reason } }, .Empty)
+            .Later
+        }
+        "Network.getCookies" => {
+            let urls: Vec<str> = []
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("urls")
+            let .Ok(got) = given else { fail bad("urls") }
+            if got is .Some(l) {
+                let list = l
+                try { while list.next_elem()? is .Some(u) { urls.push(u.as_str()?) } } catch { std.json.Bad { .. } => { fail bad("urls") } }
+            } else { urls.push(s.tabs[t].url.clone()) }
+            s.ask_context(r, link, s.context_for(i, p)?, .Cookies, .Cookies { urls: .Some(urls) })
+            .Later
+        }
+        // Nothing is kept from one load to the next.
+        "Network.clearBrowserCache" => ok()
+        _ => s.cookie_call(link, i, r, p)?
+    }
+}
+
+priv fn read_cookies(p: std.json.Cursor) -> Vec<nt.proto.Cookie> fails { Refusal } {
+    let out: Vec<nt.proto.Cookie> = []
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("cookies")
+    let .Ok(.Some(l)) = given else { fail bad("cookies") }
+    let list = l
+    try { while list.next_elem()? is .Some(c) { out.push(read_cookie(c)?) } } catch { std.json.Bad { .. } => { fail bad("cookies") } }
+    out
+}
+
+/// A cookie with a URL and no domain is for that host only.
+priv fn read_cookie(c: std.json.Cursor) -> nt.proto.Cookie fails { std.json.Bad } {
+    let url = c.str_or("url", "")?
+    let domain = c.str_or("domain", "")?
+    let path = c.str_or("path", "")?
+    let secure = c.bool_or("secure", false)?
+    if domain.is_empty() { domain = host_of(url) }
+    if url.starts_with("https://") { secure = true }
+    nt.proto.Cookie {
+        name: c.str_or("name", "")?, value: c.str_or("value", "")?, domain, path: if path.is_empty() { "/" } else { path }
+        expires: c.f64_or("expires", -1.0)?, http_only: c.bool_or("httpOnly", false)?, secure, same_site: c.str_or("sameSite", "")?
+    }
+}
+
+/// Without credentials and port.
+priv fn host_of(url: view str) -> str {
+    let start = (url.find("://") ?? { return "" }) + 3
+    let end = url.len()
+    let port: Option<u64> = .None
+    for k in start..url.len() {
+        let c = url.byte(k)
+        if c == '/' || c == '?' || c == '#' {
+            end = k
+            break
+        }
+        if c == '@' {
+            start = k + 1
+            port = .None
+        } else if c == ']' { port = .None }
+        else if c == ':' { port = .Some(k) }
+    }
+    url[start..port ?? end]
+}
+
+fn cookies_json(all: [nt.proto.Cookie]) -> str {
+    let out = "{\"cookies\":["
+    for k in 0..all.len() {
+        let c = all[k]
+        if k > 0 { out.push(",") }
+        out.push("{\"name\":${quoted(c.name)},\"value\":${quoted(c.value)},\"domain\":${quoted(c.domain)},\"path\":${quoted(c.path)},\"expires\":${c.expires},\"size\":${c.name.len() + c.value.len()},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"session\":${c.expires < 0.0},\"priority\":\"Medium\",\"sourceScheme\":\"${if c.secure { "Secure" } else { "NonSecure" }}\",\"sourcePort\":-1")
+        if !c.same_site.is_empty() { out.push(",\"sameSite\":\"${c.same_site}\"") }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// The browser context that a call is about: the one it names, or the one of its page.
+fn Server.context_for(s: Server, i: u64, p: std.json.Cursor) -> u32 fails { Refusal } {
+    let id = text_or_empty(p, "browserContextId")?
+    if !id.is_empty() {
+        if !s.has_context(id) { fail refuse_with("Failed to find browser context for id $id") }
+        return s.number_of(id)
+    }
+    match s.tab_at(s.sessions[i].page) { .Some(t) => s.tabs[t].context_number, .None => DEFAULT_CONTEXT }
+}
+
+/// Cookies, which belong to a browser context and not to one page.
+fn Server.cookie_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
+    let context = s.context_for(i, p)?
+    match r.method {
+        "Storage.getCookies" | "Network.getAllCookies" => s.ask_context(r, link, context, .Cookies, .Cookies { urls: .None })
+        "Storage.setCookies" | "Network.setCookies" => s.ask_context(r, link, context, .SetCookies { cookies: read_cookies(p)? }, .Empty)
+        "Storage.clearCookies" | "Network.clearBrowserCookies" => s.ask_context(r, link, context, .ClearCookies, .Empty)
+        _ => { fail no_method(r.method) }
+    }
+    .Later
+}
+
+/// Whether a list of network conditions holds one that changes anything.
+priv fn has_rules(p: std.json.Cursor) -> bool fails { Refusal } {
+    let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("matchedNetworkConditions")
+    let .Ok(got) = given else { fail bad("matchedNetworkConditions") }
+    let .Some(list) = got else { return false }
+    try {
+        while list.next_elem()? is .Some(c) {
+            if c.f64_or("latency", 0.0)? > 0.0 || c.f64_or("downloadThroughput", -1.0)? > 0.0 || c.f64_or("uploadThroughput", -1.0)? > 0.0 { return true }
+        }
+    } catch { std.json.Bad { .. } => { fail bad("matchedNetworkConditions") } }
+    false
+}
+
+/// Whether a request to `url` would carry the cookie.
+fn belongs(c: nt.proto.Cookie, url: view str) -> bool {
+    let host = host_of(url).lower()
+    let start = std.num.min((url.find("://") ?? 0) + 3, url.len())
+    let rest = url[start..]
+    let slash = rest.find("/") ?? rest.len()
+    let path = if slash < rest.len() { rest[slash..] } else { "/" }
+    let same_host = if c.domain.starts_with(".") { host == c.domain[1..] || host.ends_with(c.domain) } else { host == c.domain }
+    let below = path.starts_with(c.path) && (path.len() == c.path.len() || c.path.ends_with("/") || path.byte(c.path.len()) == '/' || path.byte(c.path.len()) == '?')
+    same_host && below && (!c.secure || url.starts_with("https:") || host == "localhost" || host.starts_with("127."))
+}
+
+/// Values of one name stand on lines of their own, as Chromium does for `Set-Cookie`, or after commas.
+priv fn headers_json(all: [nt.proto.NetHeader]) -> str {
+    let out = "{"
+    for k in 0..all.len() {
+        let is_repeated = false
+        for j in 0..k { if all[j].name.eq_ignore_ascii_case(all[k].name) { is_repeated = true } }
+        if is_repeated { continue }
+        let value = all[k].value.clone()
+        for j in k + 1..all.len() {
+            if !all[j].name.eq_ignore_ascii_case(all[k].name) { continue }
+            value.push(if all[k].name.eq_ignore_ascii_case("set-cookie") { "\n" } else { ", " })
+            value.push(all[j].value)
+        }
+        if out.len() > 1 { out.push(",") }
+        out.push("${quoted(all[k].name)}:${quoted(value)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn request_json(url: view str, method: view str, headers: [nt.proto.NetHeader], body: [u8]) -> str {
+    let hash = url.find("#") ?? url.len()
+    let out = "{\"url\":${quoted(url[0..hash])},\"method\":${quoted(method)},\"headers\":${headers_json(headers)},\"mixedContentType\":\"none\",\"initialPriority\":\"High\",\"referrerPolicy\":\"strict-origin-when-cross-origin\",\"isSameSite\":true"
+    if hash < url.len() { out.push(",\"urlFragment\":${quoted(url[hash..])}") }
+    if body.len() > 0 {
+        out.push(",\"hasPostData\":true,\"postDataEntries\":[{\"bytes\":\"${base64(body)}\"}]")
+        if plain_text(body) is .Some(text) { out.push(",\"postData\":${quoted(text)}") }
+    }
+    out.push("}")
+    out
+}
+
+/// The bytes as text, unless they are something else.
+fn plain_text(bytes: [u8]) -> Option<str> {
+    for b in bytes { if b == 0 { return .None } }
+    let got = try std.text.from_utf8_slice(bytes)
+    match got { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+fn base64(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_base64(mut out, bytes)
+    out.to_str() ?? ""
+}
+
+priv fn head_json(h: nt.proto.NetHead, at: f64) -> str {
+    let timing = if h.http > 0 && h.timing.first_byte >= 0.0 { ",\"timing\":${timing_json(h.timing, at)}" } else { "" }
+    let colon = h.remote.len()
+    for k in 0..h.remote.len() { if h.remote.byte(k) == ':' { colon = k } }
+    let remote = if colon < h.remote.len() { ",\"remoteIPAddress\":${quoted(h.remote[0..colon])},\"remotePort\":${h.remote[colon + 1..]}" } else { "" }
+    let protocol = match h.http { 10 => "http/1.0", 11 => "http/1.1", 20 => "h2", _ => if h.url.starts_with("file:") { "file" } else if h.url.starts_with("data:") { "data" } else { "http/1.1" } }
+    let is_safe = h.url.starts_with("https:") || h.url.starts_with("http://localhost") || h.url.starts_with("http://127.") || h.url.starts_with("file:")
+    "{\"url\":${quoted(h.url)},\"status\":${h.status},\"statusText\":${quoted(h.reason)},\"headers\":${headers_json(h.headers)},\"mimeType\":${quoted(h.mime)},\"charset\":${quoted(h.charset)},\"connectionReused\":false,\"connectionId\":0$remote,\"fromDiskCache\":false,\"fromServiceWorker\":false,\"fromPrefetchCache\":false,\"encodedDataLength\":${h.size}$timing,\"protocol\":\"$protocol\",\"securityState\":\"${if is_safe { "secure" } else { "insecure" }}\"}"
+}
+
+/// Stages in ms since `requestTime`, which is in seconds. `at` is when the answer was here.
+priv fn timing_json(t: nt.proto.NetTiming, at: f64) -> str {
+    let connected = if t.tls >= 0.0 { t.tls } else { t.connect }
+    let connect_start = if t.connect < 0.0 { -1.0 } else { std.num.max(t.dns, 0.0) }
+    let sent = std.num.max(t.send, 0.0)
+    let dns_start: f64 = if t.dns < 0.0 { -1.0 } else { 0.0 }
+    "{\"requestTime\":${at - std.num.max(t.first_byte, 0.0) / 1000.0},\"proxyStart\":-1,\"proxyEnd\":-1,\"dnsStart\":$dns_start,\"dnsEnd\":${t.dns},\"connectStart\":$connect_start,\"connectEnd\":$connected,\"sslStart\":${if t.tls < 0.0 { -1.0 } else { t.connect }},\"sslEnd\":${t.tls},\"workerStart\":-1,\"workerReady\":-1,\"workerFetchStart\":-1,\"workerRespondWithSettled\":-1,\"sendStart\":$sent,\"sendEnd\":$sent,\"pushStart\":0,\"pushEnd\":0,\"receiveHeadersStart\":${t.first_byte},\"receiveHeadersEnd\":${t.first_byte}}"
+}
+
+fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: u32, news: nt.proto.NetNews, blob: [u8]) {
+    let page = s.tabs[t].page
+    if news is .Sent { kind: "Document", after: .None, .. } {
+        // Only the last ones can still be asked for.
+        if s.documents.len() >= 256 {
+            for k in 0..s.documents.len() {
+                let d = s.documents[k]
+                if s.tab_at(d.page) is .Some(at) && (s.tabs[at].document == d.document || s.tabs[at].loading == d.document) { continue }
+                let _ = s.documents.try_remove(k)
+                break
+            }
+        }
+        s.documents.push(DocumentRequest { page, request, document })
+    }
+    let id = s.name_of(t, request)
+    let loader = loader_of(s.tabs[t], document)
+    let frame = s.tabs[t].id.clone()
+    let time = "\"timestamp\":$at"
+    match news {
+        .Sent { url, method, headers, kind, after, wall } => {
+            let hash = url.find("#") ?? url.len()
+            let about = if kind == "Document" { quoted(url[0..hash]) } else { quoted(s.tabs[t].url) }
+            let redirect = ""
+            if after is .Some(h) {
+                if h.http > 0 { s.emit_extra(page, id, h) }
+                redirect = ",\"redirectResponse\":${head_json(h, at)}"
+            }
+            let extra = match after { .Some(h) => h.http > 0, .None => false }
+            // Which line asked is not known yet.
+            let initiator = match kind { "Document" => "{\"type\":\"other\"}", "Fetch" => "{\"type\":\"script\"}", _ => "{\"type\":\"parser\",\"url\":$about}" }
+            s.emit_network(page, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":\"$loader\",\"documentURL\":$about,\"request\":${request_json(url, method, headers, blob)},$time,\"wallTime\":$wall,\"initiator\":$initiator,\"redirectHasExtraInfo\":$extra$redirect,\"type\":\"$kind\",\"frameId\":\"$frame\",\"hasUserGesture\":false}")
+        }
+        .Wire { headers } => s.emit_network(page, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$id\",\"associatedCookies\":[],\"headers\":${headers_json(headers)},\"connectTiming\":{\"requestTime\":$at}}")
+        .Responded { kind, head } => {
+            if head.http > 0 { s.emit_extra(page, id, head) }
+            s.emit_network(page, "Network.responseReceived", "{\"requestId\":\"$id\",\"loaderId\":\"$loader\",$time,\"type\":\"$kind\",\"response\":${head_json(head, at)},\"hasExtraInfo\":${head.http > 0},\"frameId\":\"$frame\"}")
+        }
+        .Received { bytes } => s.emit_network(page, "Network.dataReceived", "{\"requestId\":\"$id\",$time,\"dataLength\":$bytes,\"encodedDataLength\":0}")
+        .Finished { received } => s.emit_network(page, "Network.loadingFinished", "{\"requestId\":\"$id\",$time,\"encodedDataLength\":$received}")
+        .Failed { kind, reason, canceled } => s.emit_network(page, "Network.loadingFailed", "{\"requestId\":\"$id\",$time,\"type\":\"$kind\",\"errorText\":${quoted(reason)},\"canceled\":$canceled}")
+        .Socket { what } => {
+            let (method, more) = match what {
+                .Opening { url } => ("Created", "\"url\":${quoted(url)},\"initiator\":{\"type\":\"script\"}")
+                .Request { headers, wall } => ("WillSendHandshakeRequest", "$time,\"wallTime\":$wall,\"request\":{\"headers\":${headers_json(headers)}}")
+                .Opened { status, reason, headers } => ("HandshakeResponseReceived", "$time,\"response\":{\"status\":$status,\"statusText\":${quoted(reason)},\"headers\":${headers_json(headers)}}")
+                .Message { sent, is_text } => {
+                    let body = if is_text { quoted(std.text.from_utf8_lossy(blob)) } else { "\"${base64(blob)}\"" }
+                    (if sent { "FrameSent" } else { "FrameReceived" }, "$time,\"response\":{\"opcode\":${if is_text { 1u32 } else { 2u32 }},\"mask\":$sent,\"payloadData\":$body}")
+                }
+                .Failed { message } => ("FrameError", "$time,\"errorMessage\":${quoted(message)}")
+                .Closed => ("Closed", time.clone())
+            }
+            s.emit_network(page, "Network.webSocket$method", "{\"requestId\":\"$id\",$more}")
+        }
+        .Paused { url, method, headers, kind, head } => {
+            let answer = match head { .Some(h) => ",\"responseStatusCode\":${h.status},\"responseStatusText\":${quoted(h.reason)},\"responseHeaders\":${header_list_json(h.headers)}", .None => "" }
+            let what = "{\"requestId\":\"$PAUSED$request\",\"request\":${request_json(url, method, headers, blob)},\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"networkId\":\"$id\"$answer}"
+            // One session decides.
+            for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].fetches { return s.emit(i, "Fetch.requestPaused", what) } }
+            s.command(page, .Decide { request, decision: .Continue { url: .None, method: .None, headers: .None, body: .None } })
+        }
+    }
+}
+
+priv fn header_list_json(all: [nt.proto.NetHeader]) -> str {
+    let out = "["
+    for k in 0..all.len() {
+        if k > 0 { out.push(",") }
+        out.push("{\"name\":${quoted(all[k].name)},\"value\":${quoted(all[k].value)}}")
+    }
+    out.push("]")
+    out
+}
+
+/// The headers of an answer that came from a server, which can say more than those the page sees.
+priv fn Server.emit_extra(mut s: Server, page: u32, id: view str, h: nt.proto.NetHead) {
+    // Playwright takes the length of the text for the size of the headers. HTTP/2 has no text.
+    let text = ""
+    if h.http < 20 {
+        let all = "HTTP/${h.http / 10}.${h.http % 10} ${h.status} ${h.reason}\r\n"
+        for x in h.headers { all.push("${x.name}: ${x.value}\r\n") }
+        all.push("\r\n")
+        text = ",\"headersText\":${quoted(all)}"
+    }
+    s.emit_network(page, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$id\",\"blockedCookies\":[],\"headers\":${headers_json(h.headers)},\"resourceIPAddressSpace\":\"Local\",\"statusCode\":${h.status}$text}")
+}
+
+priv fn Server.emit_network(mut s: Server, page: u32, method: view str, params: view str) {
+    for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].network { s.emit(i, method, params) } }
+}
