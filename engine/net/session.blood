@@ -61,6 +61,16 @@ priv struct Load {
     started: f64
     /// What a `blob:` address stands for, taken at once because the page may drop the address.
     blob: Option<Local>
+    /// The headers that went out, for `Vary`.
+    sent: Vec<Header>
+    /// An answer from the cache that the server is asked about.
+    stale: Option<Stored>
+    /// The answer came from the cache.
+    cached: bool
+    /// The answer goes into the cache at its end.
+    keeps: bool
+    /// What has gone to the page in pieces, if the cache wants it.
+    copy: Vec<u8>
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -88,6 +98,7 @@ pub struct Entry {
     pub ended: f64
     /// Whether the answer led on to another request.
     pub redirected: bool
+    pub cached: bool
 }
 
 /// How many entries stay.
@@ -99,6 +110,7 @@ priv struct Kept { id: RequestId, body: Vec<u8> }
 pub struct Context {
     pub id: u32
     pub cookies: Jar
+    pub cache: Cache
     /// `ignoreHTTPSErrors`.
     pub any_certificate: bool
 }
@@ -140,7 +152,7 @@ pub fn Session.new() -> Session {
     }
 }
 
-priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), any_certificate: false } }
+priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), cache: Cache.new(), any_certificate: false } }
 
 /// Puts a page into a browser context, which begins empty. Call it before the page loads anything.
 pub fn Session.set_context(mut s: Session, owner: u32, context: u32) {
@@ -185,6 +197,7 @@ pub fn Session.start(mut s: Session, move ask: Ask) -> RequestId {
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
+        sent: [], stale: .None, cached: false, keeps: false, copy: []
     })
     id
 }
@@ -347,7 +360,7 @@ priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: b
     s.add_entry(Entry {
         number: 0, owner: s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
-        ended: s.now, redirected
+        ended: s.now, redirected, cached: s.loads[i].cached
     })
 }
 
@@ -471,16 +484,19 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     let agent = USER_AGENT
     let extra: Vec<Header> = []
     let offline = false
+    let no_cache = false
     if s.settings_of(s.loads[i].ask.owner) is .Some(x) {
         if !x.user_agent.is_empty() { agent = x.user_agent.clone() }
         extra = x.extra_headers.clone()
         offline = x.offline
+        no_cache = x.no_cache
     }
     let is_http = s.loads[i].url.is_http()
     let headers: Vec<Header> = []
     if s.loads[i].wire_headers.is_some() { headers = s.loads[i].wire_headers.clone() ?? [] } else if is_http {
         headers = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent)
         for h in extra { put_header(mut headers, h.name, h.value) }
+        for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(headers, h.name).is_none() { headers.push(h.clone()) } }
     }
     let fresh = s.loads[i].state == .New
     if fresh { note_sent(mut s, i, headers) }
@@ -534,6 +550,14 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         if !plain.contains(":") { plain.push(":") }
         put_header(mut headers, "Authorization", "Basic ${base64(plain)}")
     }
+    s.loads[i].sent = headers.clone()
+    if !no_cache && uses_cache(s.loads[i]) {
+        if look_up(mut s, i) { return }
+        if s.loads[i].stale is .Some(e) {
+            if find_header(e.headers, "etag") is .Some(tag) { headers.push(Header { name: "If-None-Match", value: tag.to_owned() }) }
+            if find_header(e.headers, "last-modified") is .Some(date) { headers.push(Header { name: "If-Modified-Since", value: date.to_owned() }) }
+        }
+    }
     if s.observed {
         // The library adds this one.
         let wire = [Header { name: "Host", value: s.loads[i].url.host_port() }].to_vec()
@@ -570,6 +594,23 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             }
             s.loads[i].timing = timing
             s.loads[i].head_size = size
+            if s.loads[i].stale.is_some() || uses_cache(s.loads[i]) {
+                if status == 304 && std.mem.take(mut s.loads[i].stale) is .Some(e) {
+                    // The cookies of this answer count, though the headers that the page sees are the old ones.
+                    keep_cookies(mut s, i, headers)
+                    refresh(mut e, headers)
+                    e.checked = s.wall
+                    e.age = age_at(headers, s.wall - (s.now - s.loads[i].started), s.wall)
+                    serve_stored(mut s, i, e)
+                    if s.loads[i].state == .Done { Fetcher.cancel(id) }
+                    let k = s.place(s.loads[i].ask.owner)
+                    s.contexts[k].cache.put(move e)
+                    return
+                }
+                s.loads[i].stale = .None
+                let off = match s.settings_of(s.loads[i].ask.owner) { .Some(x) => x.no_cache, .None => false }
+                s.loads[i].keeps = !off && is_storable(status, headers, s.wall)
+            }
             take_head(mut s, i, status, move reason, http, move remote, move headers)
             if s.loads[i].state == .Done { Fetcher.cancel(id) }
         }
@@ -583,6 +624,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             }
             if s.observed { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
             if streams(s, i) {
+                if s.loads[i].keeps { s.loads[i].copy.push_bytes(bytes) }
                 if s.observed { keep_body(mut s, id, bytes) }
                 s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
             } else if s.loads[i].body.is_empty() { s.loads[i].body = move bytes } else { s.loads[i].body.push_bytes(bytes) }
@@ -597,12 +639,103 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             }
             s.loads[i].timing = timing
             s.loads[i].received = received
+            if s.loads[i].keeps { store(mut s, i) }
+            if !is_safe_method(s.loads[i].ask.method) {
+                // What the server holds has probably changed.
+                let key = cache_key(s, i)
+                let k = s.place(s.loads[i].ask.owner)
+                let _ = s.contexts[k].cache.take(key)
+            }
             conclude(mut s, i)
         }
         .Failed { id, reason, detail } => {
             let .Some(i) = s.find(id) else { return }
             give_up(mut s, i, move reason, detail)
         }
+    }
+}
+
+priv fn keep_cookies(mut s: Session, i: u64, headers: [Header]) {
+    if !takes_cookies(s, i) { return }
+    let url = s.loads[i].url.clone()
+    let from = cause(s, i)
+    let k = s.place(s.loads[i].ask.owner)
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.contexts[k].cookies.set_from_header(url, h.value, from, s.wall) }
+    }
+}
+
+// The cache
+
+/// What a page that wants no cached answer tells the servers on the way, as the Fetch standard has it.
+priv fn cache_headers(mode: CacheMode, off: bool) -> Vec<Header> {
+    if off || mode == .NoStore || mode == .Reload { return [Header { name: "Cache-Control", value: "no-cache" }, Header { name: "Pragma", value: "no-cache" }].to_vec() }
+    if mode == .NoCache { [Header { name: "Cache-Control", value: "max-age=0" }].to_vec() } else { [] }
+}
+
+/// Whether a request is one that the cache knows. A script that asks for a part or brings its own
+/// conditions wants the server's word.
+priv fn uses_cache(l: Load) -> bool {
+    if !l.url.is_http() || l.ask.method != "GET" || l.wire_url.is_some() || l.ask.cache == .NoStore { return false }
+    for h in l.sent {
+        for n in ["range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "if-range"] { if h.name.eq_ignore_ascii_case(n) { return false } }
+    }
+    true
+}
+
+/// Each site has its own answers, so that none can find out what another has loaded. Answers to requests
+/// with and without cookies are apart too.
+priv fn cache_key(s: Session, i: u64) -> str {
+    let site = if s.loads[i].ask.mode == .Navigate { site_of(s.loads[i].url.host) } else { site_of(s.loads[i].ask.from.host) }
+    "${takes_cookies(s, i)} $site ${s.loads[i].url.without_fragment()}"
+}
+
+/// Answers from the cache if that is possible. Otherwise leaves an answer to ask the server about in
+/// `stale`.
+priv fn look_up(mut s: Session, i: u64) -> bool {
+    let mode = s.loads[i].ask.cache
+    if mode == .Reload || directive(s.loads[i].sent, "no-cache").is_some() { return false }
+    let key = cache_key(s, i)
+    let k = s.place(s.loads[i].ask.owner)
+    if s.contexts[k].cache.take(key) is .Some(e) && suits(e, s.loads[i].sent) {
+        let any_age = mode == .ForceCache || mode == .OnlyIfCached
+        let ask = mode == .NoCache || directive(s.loads[i].sent, "max-age") == .Some("0")
+        if any_age || !ask && is_fresh(e, s.wall) {
+            serve_stored(mut s, i, e)
+            s.contexts[k].cache.put(move e)
+            if s.loads[i].state != .Done { conclude(mut s, i) }
+            return true
+        }
+        if find_header(e.headers, "etag").is_some() || find_header(e.headers, "last-modified").is_some() { s.loads[i].stale = .Some(move e) }
+    }
+    if mode == .OnlyIfCached {
+        give_up(mut s, i, "net::ERR_CACHE_MISS", "")
+        return true
+    }
+    false
+}
+
+priv fn serve_stored(mut s: Session, i: u64, e: Stored) {
+    s.loads[i].cached = true
+    s.loads[i].state = .Sent
+    s.loads[i].body = e.body.clone()
+    take_head(mut s, i, e.status, e.reason.clone(), e.http, e.remote.clone(), e.headers.clone())
+}
+
+/// Keeps the answer that has just ended.
+priv fn store(mut s: Session, i: u64) {
+    let key = cache_key(s, i)
+    let k = s.place(s.loads[i].ask.owner)
+    let copy = std.mem.take(mut s.loads[i].copy)
+    if s.loads[i].head is .Some(h) {
+        let body = if copy.is_empty() { s.loads[i].body.clone() } else { move copy }
+        let vary = varied(h.headers, s.loads[i].sent)
+        let headers: Vec<Header> = []
+        for x in h.headers { if !keeps_out(x.name) { headers.push(x.clone()) } }
+        s.contexts[k].cache.put(Stored {
+            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body: move body
+            vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall), used: 0
+        })
     }
 }
 
@@ -621,13 +754,7 @@ priv fn is_redirect(status: u16) -> bool { status == 301 || status == 302 || sta
 /// page may have the answer.
 priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u8, move remote: str, move headers: Vec<Header>) {
     let url = s.loads[i].url.clone()
-    if takes_cookies(s, i) {
-        let from = cause(s, i)
-        let k = s.place(s.loads[i].ask.owner)
-        for h in headers {
-            if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.contexts[k].cookies.set_from_header(url, h.value, from, s.wall) }
-        }
-    }
+    keep_cookies(mut s, i, headers)
     let foreign = is_foreign(s.loads[i].ask, url, s.loads[i].strayed)
     let mode = s.loads[i].ask.mode
     if foreign && mode == .Cors {
@@ -640,7 +767,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let access = if !foreign { Access.Basic } else if mode == .Cors { Access.Cors } else if mode == .NoCors { Access.Opaque } else { Access.Basic }
     let head = Head {
         url: url.without_fragment(), status, reason: move reason, headers: move headers, http, remote: move remote, access, redirected: s.loads[i].redirects > 0
-        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing
+        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached
     }
     s.loads[i].next = .None
     let target = find_header(head.headers, "location") ?? ""
@@ -751,6 +878,9 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     if old is .Some(h) { if header_policy(h.headers) is .Some(p) { s.loads[i].ask.policy = p } }
     s.loads[i].timing = Timing.none()
     s.loads[i].head_size = 0
+    s.loads[i].cached = false
+    s.loads[i].keeps = false
+    s.loads[i].copy.clear()
     s.loads[i].after = move old
     s.loads[i].head = .None
     s.loads[i].body.clear()

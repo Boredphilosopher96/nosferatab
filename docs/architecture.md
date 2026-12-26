@@ -83,7 +83,7 @@ progress figure to trust. Two risks stand out:
 A GPU is faster at pixels but not at *reading them back*, and reading them back is all we do. CPU
 raster also repeats exactly from run to run, starts without a GPU context, and takes less
 memory. The reference Chromium runs the same Skia CPU code, so equality is a fair test. If large pages
-prove slow, Metal can be added behind the `Raster` service.
+prove slow, Metal can be added behind the `Raster` service, and the CPU stays beside it.
 
 ## 3. The shape of the system
 
@@ -144,7 +144,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | A page | What happens | Neighbors in the lane |
 |---|---|---|
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
-| Loops forever | The front door notices. Its script is terminated when its own command times out or its context closes, never earlier | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
 | Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
@@ -190,6 +190,73 @@ script by its lane.
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
+### Scripts without an end
+
+**How can `while (true)` cost an agent one answer, and not the browser?** JavaScript can't be interrupted
+from its own thread. So one more thread, the watchdog (`nt_v8_watch.cc`), looks after all isolates.
+Entering and leaving V8 counts up a number, odd inside and even outside. If the watchdog finds the same odd
+number until the limit is over, it interrupts that isolate, which notes the script, line and function
+before it unwinds. This costs a script two plain writes, and the thread sleeps while nothing runs. Time at a
+breakpoint or waiting for the network doesn't count.
+
+Page time then moves on by the limit. Otherwise a timer that hangs every 10 ms could hold a command with a
+timeout of 5 s for hours.
+
+**And a loop that waits for time to pass?** With virtual time, `while (performance.now() < end);` would
+never end, because time stands still during a task. After 4,000 reads in one task, each further one moves
+page time on by 0.1 ms. That counts reads and not real time, so every run gives the same. `Date` and
+`performance` follow this one clock: V8 asks its platform for the time, and the shim asks the page. The
+price is that the `Date` of a page that nobody uses falls behind the wall clock until it loads anew.
+
+### Workers
+
+**How does a worker run without holding up its page, and still stay in step with a test's clock?** Pages
+use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
+"the page has settled" must mean that its workers are done, too.
+
+So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
+it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
+handle, no object number and no node:
+
+```mermaid
+flowchart LR
+    subgraph P[Page]
+        PW[Worker object] ~~~ PI[Inbox]
+    end
+    subgraph C[Channel, behind a lock]
+        Q1[Queue to the worker]
+        Q2[Queue to the page]
+    end
+    subgraph W[Worker]
+        WS[Global scope] ~~~ WI[Inbox]
+    end
+    PW -- "message: bytes and moved buffers" --> Q1 -- letter --> WI
+    WS -- message --> Q2 -- letter --> PI
+```
+
+- A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
+  `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
+  gets lost on the way.
+- Errors, the end of a worker and gaps for the feature ledger are letters as well.
+- The clock belongs to the page. With virtual time it jumps only when the page and all of its workers
+  wait.
+
+**Where does a worker run?** That changes in two steps, and only the second needs threads:
+
+| | Now: in the page's lane | Then: in a lane of its own |
+|---|---|---|
+| Thread and V8 isolate | The page's | Its own |
+| Memory for each worker | One V8 context | About 2 MB more, for pages with workers only |
+| A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
+| Turns | One task, then the other side's | Both at once |
+| `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
+| `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
+
+The step is small because `ports.blood` is already safe between threads, and `worker.blood` is the only
+place that knows that a worker's host can be called directly.
+
 ### Frames: pictures, video and live view
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
@@ -218,6 +285,27 @@ with disjoint strips, whose `y` and height are multiples of 16.
   changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
   from the display list.
 
+### What moves without a script?
+
+How can a transition run when nobody calls anything? In a browser with a screen, a timer asks 60 times
+a second whether something moved. Here the page's clock is the only input. `Page.set_time(ms)` moves
+the document's timeline. `nt.style` works out from the time alone where each transition and animation
+is, and marks only the elements whose moment differs from the one they show. The next update styles
+those. So the same times give the same pictures, in any steps, and a page that rests costs nothing.
+
+The event loop runs a frame when a script asked for one, when a style changed on a page with moving
+styles, and when a transition or animation begins, ends or starts over with someone listening. It does
+not run one for a spinner that nobody watches. A recording asks for every frame that looks different
+(`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
+`requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
+same between frames, without callbacks, after each command of an agent.
+
+Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
+cache shares, and then puts them on top, below `!important` for animations and above everything for
+transitions. Both kinds need the style of the element *without* them again and again, which is why the
+two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
+when 2048 have piled up, so a long recording takes no more memory than a short one.
+
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
@@ -233,7 +321,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies, for drivers that open many |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
@@ -440,10 +528,57 @@ instead of corrupting memory.
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
-| Assembly | `native/asm`, arm64, C calling convention. Each routine has a Blood version that tests compare it with, and a benchmark that justifies it |
+| Assembly | `native/asm`, C calling convention. The next section says what stands beside it |
 
 **Where assembly may pay:** scanning HTML and CSS bytes, comparing images, PNG filters, and pixel
 format conversion. Try Blood's `std.simd` first. V8 and Skia already carry their own.
+
+### What if the next machine isn't a Mac?
+
+Today we ship for one machine, an arm64 Mac, and tune only for it. Other chips and systems come later.
+How do we use everything the M1 has, without having to take the engine apart then?
+
+The expensive part of a port is never the assembly. It is the assumption nobody wrote down: a loop that
+needs a cache line of 128 bytes, or a folder name in the middle of the layout code. So we don't write
+less for the Mac. We keep it where one can find it:
+
+```mermaid
+flowchart TB
+  E["engine, agent: pure Blood, no system and no chip"] --> S["a small service or C header"]
+  S --> F["the fast one: VideoToolbox, arm64 assembly"]
+  S --> P["the portable one: Blood or plain C"]
+  T["one test"] -. "same input, same result" .-> F
+  T -.-> P
+```
+
+The portable version has three uses, which is why it isn't wasted work. It says what is correct, it lets
+Linux test everything above it, and it is the first version on the next machine.
+
+| What depends on the machine | The interface | On the Mac | The portable one | What must be equal |
+|---|---|---|---|---|
+| Assembly | `native/asm/nt_asm.h` | arm64 | plain C | Every byte |
+| SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
+| Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
+| Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
+| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
+| Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
+| Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
+
+**The machine is chosen when we build**, by `Link` in `package.blood`, `@target(os: ...)`,
+`std.os.target()`, or `#if` in C, since Blood tells systems apart but not chips. So the M1 pays nothing: no
+table of functions, no question in a loop. The price is one build for each kind of machine. If one build
+must ever serve chips with different instructions, as x86-64 may need, choose once at the start, and per
+call of a whole buffer.
+
+Three things look like machine details and need care:
+
+- **What pages can see.** The user agent, default fonts and the weight of text are the Mac's on every
+  machine today, because Chromium on the Mac is the reference. On another system Chromium itself looks
+  different. So these belong in tables with one column for each system, not in conditions.
+- **Floating point.** An arm64 compiler likes to join a product and a sum into one step, which rounds
+  once instead of twice. `native/deps/build.sh` switches that off for C++, since one bit can move a pixel.
+- **What we do rely on.** 64-bit addresses, little-endian numbers and threads. The page size, the size of
+  a cache line and unused bits of addresses are not on this list.
 
 ## 7. Correctness
 
@@ -482,3 +617,5 @@ Ask these in order. They settle most arguments.
    hover is slow, because agents mostly make small changes to a loaded page.
 5. **What will an agent see when this is missing?** A ledger entry is acceptable. A wrong pixel
    without one is not.
+6. **Would I have to look for this on another machine?** If it is only true on a Mac, it belongs behind
+   an interface in `native/`, with a portable version beside it.
