@@ -54,16 +54,41 @@ An agent pays for every word it reads and waits for every call. So:
 - **Nothing is said twice.** `act` answers only lines that are new or say something else now, and the
   references of those that are gone. Rendering gaps come with pictures, not with `open`.
 - **No call only to look or to wait.** `open` answers the outline too. `act` runs the page for up to half
-  a second of page time and waits for its requests, which takes no real time when nothing is due.
+  a second of page time, which takes no real time when nothing is due. Requests that run by then are
+  waited for, for up to 3 s. One that never ends is waited for once.
 - **Long pages stay short.** A table row is one line. Over 4 KB with `open` and 10 KB with `snapshot`,
   siblings that are alike are folded after the fifth, and the rest is cut. `find` gets at all of it.
 - **Pictures are the dearest answer.** A viewport of 1280x720 costs about 1,200 tokens, ten times what
   `layout` does. So one that is shown is drawn at about 800x450, where text stays legible, and `detail`
   gets all of it. `layout` also says how an element is out of line with the sibling beside or above it.
+- **What isn't in the document can be reached all the same.** A virtual table holds only the rows that
+  show. `act` with `scroll` and `text` moves down until the text shows, in one call, and answers that row
+  and the two around it. A canvas chart is only pixels, but scripts draw its texts through this engine, so
+  the outline lists them with their places: `drawn at y=516: 01-01 x=308 | 01-09 x=359`. An agent hovers
+  the point `359,420` and reads the tooltip. `nt.canvas` forgets a text once something covers or clears
+  it, and keeps none unless a front end asks for them.
 - **Tool descriptions are short.** They are paid for in every conversation, used or not.
 
 `app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
 tasks with Playwright's MCP server on Chromium, and compares tokens, calls, time, memory and CPU.
+
+Measured on an M1 Max on battery on 2026-12-26 at commit 6094294b, medians of 5 runs. Each cell is
+Nosferatab, then Playwright's MCP server 0.0.88 with Chrome for Testing 161, then the same with the
+headless shell. All runs finished their task.
+
+| Task | Tokens | Calls, ms | Peak, MB | CPU, ms |
+|---|---:|---:|---:|---:|
+| todo | 243 / 1,410 / 1,298 | 38 / 2,057 / 1,817 | 15 / 299 / 166 | 33 / 1,435 / 696 |
+| login | 300 / 1,111 / 1,019 | 351 / 1,563 / 1,324 | 15 / 308 / 174 | 45 / 1,434 / 680 |
+| misplaced | 721 / 2,314 / 2,257 | 39 / 1,548 / 1,281 | 16 / 306 / 172 | 32 / 1,364 / 666 |
+| table | 446 / 1,028 / 971 | 55 / 1,173 / 939 | 19 / 362 / 235 | 42 / 1,599 / 920 |
+
+The tool list is 1,054 against 4,071 tokens. What to keep in mind:
+
+- The calls are written by hand for each server. They don't show how often a model goes astray.
+- Playwright's server waits about 500 ms after each action, so the times don't compare the engines. The
+  server of `login` takes 300 ms to answer.
+- The tokens come from a public tokenizer, `o200k_base`, because Claude's isn't public.
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
@@ -75,8 +100,7 @@ form "Payment" e27
   textbox "Email" e32 value="a@b" required
   combobox "Country" e43 value="Sweden" options=["Norway", *"Sweden"]
   button "Pay" e58 disabled
-paragraph e61: No account yet?
-  link "Join" e63 url=/join
+paragraph e61: No account yet? | link "Join" e63 url=/join
 ```
 
 `diff` is the one that no other tool can answer well, because only the engine knows both the pixels
