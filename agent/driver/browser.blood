@@ -75,6 +75,9 @@ enum Step {
     Asked { question: u64, within_ms: u32 }
 }
 
+/// When Chromium calls a page unresponsive, too.
+pub const SCRIPT_LIMIT_MS: u32 = 15_000
+
 pub struct Options {
     /// Where relative paths start.
     pub cwd: str
@@ -88,6 +91,9 @@ pub struct Options {
     /// Keeps what pages log from their first script on. Otherwise that starts with the first
     /// [[nt.proto.Command.Logs]] of a page. Uncaught errors are always kept.
     pub logs: bool = false
+    /// How long a script can run without a pause, in real time, before it is stopped. 0 is no limit. Browsers
+    /// that share a runtime share it, too.
+    pub script_limit_ms: u32 = SCRIPT_LIMIT_MS
 }
 
 /// One browser context. Several can share a JavaScript runtime and its thread. Session numbers of
@@ -258,8 +264,15 @@ priv fn Browser.start(mut b: Browser, move e: nt.proto.Envelope, batch: Option<u
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
 {
     let page = e.page
+    // A command finds the page as it looks at this time, and what it changes begins to move now.
+    b.show_now(page)
     b.step(e, std.sys.Clock.now(), .None, batch, .None, 0)
+    b.show_now(page)
     if !b.films.is_empty() || !b.casts.is_empty() { b.unshown = .Some(page) }
+}
+
+priv fn Browser.show_now(b: Browser, page: u32) needs { std.sys.Clock, nt.text.Shaper } {
+    for t in b.tabs { if t.id == page { nt.script.show(t.host) } }
 }
 
 /// Shows what the last command changed, before anything else happens.
@@ -295,6 +308,9 @@ priv fn Browser.step(mut b: Browser, move e: nt.proto.Envelope, since: u64, limi
         .Err(f) => b.answer(e.id, batch, .Failed { failure: f }, [])
     }
 }
+
+/// A frame of a page, rounded up.
+priv const FRAME_MS: u32 = 17
 
 priv fn Browser.put_off(mut b: Browser, move e: nt.proto.Envelope, since: u64, limit: Option<u64>, within_ms: u32, batch: Option<u64>, move attempt: Option<nt.script.Attempt>, question: u64) needs { std.sys.Clock } {
     let until = limit ?? b.page_time(e.page) + within_ms.to_u64() * 1_000_000
@@ -338,7 +354,7 @@ priv fn Browser.retry(mut b: Browser, i: u64, now: u64)
 
 /// Whether the command was only waiting for time to pass.
 priv fn ends_with_time(command: nt.proto.Command) -> bool {
-    match command { .Wait { until, .. } => until == .Stable, .Advance { .. } => true, _ => false }
+    match command { .Wait { until, .. } => until == .Stable, .Advance { .. } | .Finish => true, _ => false }
 }
 
 /// Runs one task of a page and whatever waited for it.
@@ -364,6 +380,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
         let _ = h.realm({ mut r => r.time.jump(r.time.now + clock.saturating_sub(since)) })
         b.tabs[i].online_since = clock
     }
+    nt.script.watch_frames(h, b.is_seen(page))
     let did = nt.script.turn(h)
     if did == .Ran && b.tabs[i].console.open { b.hear(i) }
     b.report_phases(i)
@@ -380,9 +397,9 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     for w in b.waiting {
         if w.e.page != page { continue }
         limit = .Some(std.num.min(limit ?? w.limit, w.limit))
-        advancing = advancing || w.e.command is .Advance { .. }
+        advancing = advancing || w.e.command is .Advance { .. } | .Finish
     }
-    let (awaited, online) = h.page.with({ mut p => (p.awaited() > 0, p.is_online()) }) ?? (false, false)
+    let (awaited, online) = nt.script.network_state(h)
     if b.tabs[i].loading.is_some() || awaited || online && (until.is_none() || !time.stepped) {
         if limit is .Some(l) && time.now >= l {
             b.retry(i, l)
@@ -398,6 +415,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     if limit is .Some(l) {
         // Nothing will change any more, or time is up.
         if time.now >= l || (until.is_none() && !advancing) {
+            nt.script.show(h)
             b.retry(i, l)
             return .Ran
         }
@@ -514,6 +532,10 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
     if command is .Advance { ms } {
         if !(ms >= 0.0 && ms <= 86_400_000.0) { fail failure("bad_argument", "ms must be from 0 to a day, not $ms", "") }
         return .Later { within_ms: ms.round().to_u32() }
+    }
+    if command is .Finish {
+        nt.script.finish_motion(h)
+        return .Later { within_ms: FRAME_MS }
     }
     // What a driver does to a page can keep it as busy as its own tasks.
     let is_action = command is .Inspect { .. } | .Mouse { .. } | .Key { .. } | .InsertText { .. }
@@ -648,6 +670,7 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
             b.hear(i)
             let errors = b.tabs[i].console.errors.to_u32()
             let ms = (std.sys.Clock.now() - since).to_f64() / 1_000_000.0
+            nt.script.show(h)
             let opened = h.page.with() { mut p =>
                 p.update()
                 nt.proto.Answer.Opened { url: p.url.href(), title: nt.inspect.title(p), ms, errors, gaps: gaps(p) }
@@ -655,7 +678,7 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
             .Done { answer: opened ?? .Done }
         }
         .Click { .. } | .Press { .. } => if b.tabs[i].loading.is_none() && nt.script.has_reached(h, .Load) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
-        .Advance { .. } => .Later { within_ms: 0 }
+        .Advance { .. } | .Finish => .Later { within_ms: 0 }
         _ => .Done { answer: .Done }
     }
 }
@@ -685,6 +708,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
         if b.tabs[i].id == id { return i }
     }
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
+    nt.script.Js.limit(b.options.script_limit_ms)
     let owner = b.new_owner()
     let page = b.new_page(viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())

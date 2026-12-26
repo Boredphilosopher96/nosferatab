@@ -1,0 +1,96 @@
+// One thread that notices scripts without an end. It costs a script two plain writes, and sleeps
+// while nothing runs.
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#include "nt_v8_internal.h"
+
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr auto kTick = std::chrono::milliseconds(50);
+constexpr int kIdleTicks = 20;  // before the thread sleeps
+// How long a sleeping thread can miss a script that began just as it fell asleep.
+constexpr auto kNap = std::chrono::seconds(5);
+
+struct Watcher {
+  std::mutex lock;
+  std::condition_variable wake;
+  std::vector<nt_v8_rt *> all;
+  bool started = false;
+};
+// Never freed, because the thread lives as long as the process.
+Watcher &watcher() {
+  static Watcher *w = new Watcher;
+  return *w;
+}
+
+void stop_here(v8::Isolate *iso, void *data) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  Watch &w = rt->watch;
+  // The script that ran too long can have ended just before.
+  if (w.turn.load(std::memory_order_relaxed) != w.late || w.stopped || w.held.load(std::memory_order_relaxed)) return;
+  w.stopped = true;
+  nt_report_stop(rt, w.limit_ms.load(std::memory_order_relaxed));
+  iso->TerminateExecution();
+}
+
+void watch() {
+  Watcher &me = watcher();
+  std::unique_lock<std::mutex> hold(me.lock);
+  for (int idle = 0;;) {
+    if (idle < kIdleTicks) me.wake.wait_for(hold, kTick);
+    else {
+      nt_watch_awake.store(false);
+      me.wake.wait_for(hold, kNap);
+      nt_watch_awake.store(true);
+      idle = kIdleTicks - 1;
+    }
+    bool any = false;
+    Clock::time_point now = Clock::now();
+    for (nt_v8_rt *rt : me.all) {
+      Watch &w = rt->watch;
+      uint64_t turn = w.turn.load(std::memory_order_relaxed);
+      uint32_t limit = w.limit_ms.load(std::memory_order_relaxed);
+      any |= turn != w.seen;
+      if (turn != w.seen || !(turn & 1) || !limit || w.held.load(std::memory_order_relaxed)) {
+        w.seen = turn;
+        w.since = now;
+        w.asked = 0;
+        continue;
+      }
+      any = true;
+      if (now - w.since < std::chrono::milliseconds(limit) || w.asked == turn) continue;
+      w.asked = turn;
+      w.late = turn;
+      rt->iso->RequestInterrupt(stop_here, rt);
+    }
+    idle = any ? 0 : idle + 1;
+  }
+}
+}  // namespace
+
+std::atomic<bool> nt_watch_awake{false};
+void nt_watch_wake() { watcher().wake.notify_one(); }
+
+void nt_watch_add(nt_v8_rt *rt) {
+  Watcher &me = watcher();
+  std::lock_guard<std::mutex> hold(me.lock);
+  me.all.push_back(rt);
+  if (me.started) return;
+  me.started = true;
+  nt_watch_awake.store(true);
+  std::thread(watch).detach();
+}
+void nt_watch_remove(nt_v8_rt *rt) {
+  Watcher &me = watcher();
+  std::lock_guard<std::mutex> hold(me.lock);
+  me.all.erase(std::remove(me.all.begin(), me.all.end(), rt), me.all.end());
+}
+
+extern "C" {
+void nt_v8_limit(nt_v8_rt *rt, uint32_t ms) { rt->watch.limit_ms.store(ms, std::memory_order_relaxed); }
+void nt_v8_hold(nt_v8_rt *rt, int32_t on) { rt->watch.held.store(on != 0, std::memory_order_relaxed); }
+}
