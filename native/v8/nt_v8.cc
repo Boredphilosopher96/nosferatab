@@ -26,6 +26,8 @@ void v8__Platform__NotifyIsolateShutdown(v8::Platform *, v8::Isolate *);
 const void *v8__JSON__Parse(const void *context, const void *text);
 SharedStore v8__ArrayBuffer__GetBackingStore(const void *buffer);
 const void *v8__ArrayBuffer__New__with_backing_store(v8::Isolate *, const SharedStore &);
+SharedStore v8__SharedArrayBuffer__GetBackingStore(const void *buffer);
+const void *v8__SharedArrayBuffer__New__with_backing_store(v8::Isolate *, const SharedStore &);
 void std__shared_ptr__v8__BackingStore__reset(SharedStore *);
 v8::CompiledWasmModule *v8__WasmModuleObject__GetCompiledModule(const void *module);
 const void *v8__WasmModuleObject__FromCompiledModule(v8::Isolate *, const v8::CompiledWasmModule *);
@@ -2617,8 +2619,12 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     throw_uncloneable(rt, w, name == "MessagePort" || name == "OffscreenCanvas" ? (name == "MessagePort" ? "A " : "An ") + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
-  // No page here is cross-origin isolated.
-  v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *, Local<v8::SharedArrayBuffer>) override {
+  // V8 asks once for each buffer in a value. Both sides then have the same memory.
+  v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate *, Local<v8::SharedArrayBuffer> b) override {
+    if (w->shares_memory) {
+      to->shared.push_back(v8__SharedArrayBuffer__GetBackingStore(raw(b)));
+      return v8::Just(uint32_t(to->shared.size() - 1));
+    }
     throw_uncloneable(rt, w, "SharedArrayBuffer transfer requires self.crossOriginIsolated.");
     return v8::Nothing<uint32_t>();
   }
@@ -2719,6 +2725,10 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
     }
     if (!e->DefineOwnProperty(iso->GetCurrentContext(), literal(iso, "stack"), part[2], v8::DontEnum).FromMaybe(false)) return {};
     return e;
+  }
+  v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate *iso, uint32_t i) override {
+    if (i >= from->shared.size()) return {};
+    return local<v8::SharedArrayBuffer>(v8__SharedArrayBuffer__New__with_backing_store(iso, from->shared[i]));
   }
   v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override {
     if (i >= from->modules.size()) return {};
@@ -3426,7 +3436,7 @@ extern "C" {
 void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   static std::once_flag once;
   std::call_once(once, [&] {
-    // Scripts see no SharedArrayBuffer, as on every page that is not cross-origin isolated.
+    // Scripts see no SharedArrayBuffer until nt_v8_share_memory.
     v8::V8::SetFlagsFromString("--enable-sharedarraybuffer-per-context");
     // V8 leaves line numbers out when it compiles, and compiles again to find them for the stack of an error.
     // For a function that spans a whole bundle that is the bundle, and frameworks make errors that nobody reads.
@@ -3509,6 +3519,10 @@ static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, 
   return {true, {}};
 }
 
+static bool shares_memory(Local<v8::Context> cx) {
+  const World *w = world_of(cx);
+  return w && w->shares_memory;
+}
 void nt_wake(nt_v8_rt *rt) {
   // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
   // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
@@ -3561,8 +3575,9 @@ void nt_wake(nt_v8_rt *rt) {
   rt->iso->SetFailedAccessCheckCallbackFunction(refuse_access);
   // V8 can't write a listener down.
   if (!rt->recorder) rt->iso->AddMessageListener(uncaught_error);
-  // No page may block, and a worker shares the thread of its page.
-  rt->iso->SetAllowAtomicsWait(false);
+  // No page may block, nor a worker on the thread of its page.
+  rt->iso->SetAllowAtomicsWait(rt->may_wait);
+  rt->iso->SetSharedArrayBufferConstructorEnabledCallback(shares_memory);
   rt->iso->SetHostImportModuleDynamicallyCallback(import_dynamic);
   rt->iso->SetModifyCodeGenerationFromStringsCallback(code_of);
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
@@ -3946,6 +3961,19 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   World *w = rt->worlds[to].get();
   w->friend_of = rt->worlds[from].get();
   if (!w->context.IsEmpty()) make_friends(rt, w);
+}
+void nt_v8_share_memory(nt_v8_rt *rt, uint32_t world) {
+  Enter e(rt);
+  World *w = nt_world(rt, world);
+  if (w->shares_memory) return;
+  w->shares_memory = true;
+  Local<v8::Context> cx = w->context.Get(rt->iso);
+  v8::Context::Scope cs(cx);
+  rt->iso->InstallConditionalFeatures(cx);
+}
+void nt_v8_may_wait(nt_v8_rt *rt) {
+  rt->may_wait = true;
+  if (rt->iso) rt->iso->SetAllowAtomicsWait(true);
 }
 void nt_v8_bequeath(nt_v8_rt *rt, uint32_t world) { rt->worlds[world]->bequeaths = true; }
 void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t len) {
@@ -4485,6 +4513,7 @@ nt_v8_val nt_v8_clone_maker(nt_v8_rt *rt, uint32_t world) {
 nt_v8_packet::~nt_v8_packet() {
   free(bytes);
   for (SharedStore &b : buffers) std__shared_ptr__v8__BackingStore__reset(&b);
+  for (SharedStore &b : shared) std__shared_ptr__v8__BackingStore__reset(&b);
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
@@ -4501,7 +4530,7 @@ size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   return p->copied.size();
 }
 int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
-  auto is_plain = [](const nt_v8_packet *q) { return q->buffers.empty() && q->modules.empty() && q->copied.empty(); };
+  auto is_plain = [](const nt_v8_packet *q) { return q->buffers.empty() && q->shared.empty() && q->modules.empty() && q->copied.empty(); };
   if (!is_plain(p)) return 0;
   *o = {reinterpret_cast<const char *>(p->bytes), p->len};
   if (p->described.empty()) return 1;
@@ -4526,7 +4555,7 @@ int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
   return 1;
 }
 nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
-  if (!p->buffers.empty() || !p->modules.empty() || !p->copied.empty()) return nullptr;
+  if (!p->buffers.empty() || !p->shared.empty() || !p->modules.empty() || !p->copied.empty()) return nullptr;
   std::unique_ptr<nt_v8_packet> to(nt_v8_packet_of(p->bytes, p->len));
   if (!to) return nullptr;
   to->has_errors = p->has_errors;

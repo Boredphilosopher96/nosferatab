@@ -349,7 +349,8 @@ so page and worker take turns in a fixed order. In real time, as for Playwright,
 | A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
 | Turns | One task, then the other side's | Both at once |
 | `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
-| `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
+| `SharedArrayBuffer` | For pages that are cross-origin isolated | The same |
+| `Atomics.wait` | Throws, because the page would wait too | Sleeps, as in Chromium |
 
 The page's lane leaves what the worker needs to know as a `Seed`, and `app/crew.blood` starts a thread from
 it. Beside letters, the two sides share one small record, the `Remote`: whether the worker has something to
