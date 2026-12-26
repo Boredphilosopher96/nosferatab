@@ -16,6 +16,9 @@ priv enum Arriving {
 
 priv struct Subframe {
     node: nt.base.NodeRef
+    /// How a frame of the same document that comes back is told from the others. Empty for one that a
+    /// script made, which Chromium never takes for an old one.
+    place: str
     /// Names the window for as long as the frame is there, whatever document it shows.
     key: u32
     /// `None` for an empty document that no script has asked for yet.
@@ -127,21 +130,36 @@ priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js } {
         Option.Some((markup, src, p.base_url.clone(), p.policy_of(n)))
     }
     let .Some(.Some((markup, src, base, policy))) = found else { return drop_subframe(h, node) }
+    let is_new = false
     if !with_subframe(h, node, { mut _ => () }) {
-        let key = topmost(h).with_web() { mut w =>
-            w.subframes.last_key += 1
-            w.subframes.last_key
-        } ?? 0
-        let _ = h.with_web({ mut w => w.subframes.rows.push(Subframe { node, key, host: .None, arriving: .None, denied: 0, since: 0, told: true, stops: [], stop: 0, lazy: .None, coming: .None }) })
+        let place = seat_of(h, node)
+        let slot = claim_frame(h, place)
+        let key = if slot is .Some(k) { k.key } else {
+            topmost(h).with_web() { mut w =>
+                w.subframes.last_key += 1
+                w.subframes.last_key
+            } ?? 0
+        }
+        let _ = h.with_web({ mut w => w.subframes.rows.push(Subframe { node, place: place.clone(), key, host: .None, arriving: .None, denied: 0, since: 0, told: true, stops: [], stop: 0, lazy: .None, coming: .None }) })
+        if move slot is .Some(k) {
+            let KeptFrame { stops, stop, .. } = move k
+            let _ = with_subframe(h, node, { mut f =>
+                f.stops = std.mem.take(mut stops)
+                f.stop = stop
+            })
+            // Going back brings what the frame had last. A reload starts it over in its place.
+            if h.with_web({ mut w => w.history.back }) == .Some(.Traversed) { return go_to_stop(h, node, stop) }
+            is_new = true
+        }
     }
-    if markup.is_some() { return send_subframe(h, node, Stop.new(navigation(h, "about:srcdoc"), markup), .New, false) }
+    if markup.is_some() { return send_subframe(h, node, Stop.new(navigation(h, "about:srcdoc"), markup), if is_new { .Replace } else { .New }, false) }
     let url = if src.is_empty() { nt.net.Url.blank() } else { nt.net.Url.parse(src, .Some(base)) ?? nt.net.Url.blank() }
     let from = navigation(h, url.href())
     if host_in(h, node) is .Some(inner) { if is_within(inner, url) {
         stop_arriving(h, node)
         return want(inner, from)
     } }
-    let to = Navigation { policy, ..from }
+    let to = Navigation { policy, replaces: is_new || host_in(h, node) is .Some(inner) && is_early(inner), ..from }
     if url.is_http() && is_lazy(h, node) {
         stop_arriving(h, node)
         if host_in(h, node).is_none() { read_sandbox(h, node) }
@@ -153,6 +171,7 @@ priv fn subframe_changed(h: Host, node: nt.base.NodeRef) needs { Js } {
         let _ = h.with_web({ mut w => w.subframes.looked = 0 })
         return
     }
+    if host_in(h, node) is .Some(inner) { if url.scheme != "javascript" { ask_to_leave(inner) } }
     go_subframe(h, node, to)
 }
 
@@ -174,15 +193,17 @@ priv fn is_within(h: Host, to: nt.net.Url) -> bool { !to.fragment.is_empty() && 
 
 /// Takes a frame to another document. The one that is there stays until the new one arrives.
 priv fn go_subframe(h: Host, node: nt.base.NodeRef, n: Navigation) needs { Js } {
-    let markup: Option<str> = .None
     if n.reloads {
-        let _ = with_subframe(h, node, { mut f => if f.stop < f.stops.len() { markup = f.stops[f.stop].markup.clone() } })
+        keep_entries(h, node)
+        let there: Option<Stop> = .None
+        let _ = with_subframe(h, node, { mut f => if f.stop < f.stops.len() { there = .Some(f.stops[f.stop].clone()) } })
+        if there is .Some(stop) { return send_subframe(h, node, stop, .Reload, true) }
     }
-    send_subframe(h, node, Stop.new(n, markup), if n.replaces || n.reloads { .Replace } else { .New }, n.reloads)
+    send_subframe(h, node, Stop.new(n, .None), if n.replaces { .Replace } else { .New }, n.reloads)
 }
 
 priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Placing, reloads: bool) needs { Js } {
-    let url = nt.net.Url.parse(to.urls[to.at], .None) ?? nt.net.Url.blank()
+    let url = nt.net.Url.parse(to.entries[to.at].url, .None) ?? nt.net.Url.blank()
     if url.scheme == "javascript" {
         // Whatever is there or on its way stays.
         if host_in(h, node).is_none() { read_sandbox(h, node) }
@@ -223,8 +244,8 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
 
 /// An empty document takes the place of what was there, at once.
 priv fn empty_subframe(h: Host, node: nt.base.NodeRef) needs { Js } {
-    enter_history(h, node)
-    leave_subframe(h, node)
+    let _ = enter_history(h, node)
+    leave_subframe(h, node, true)
     let _ = with_subframe(h, node, { mut f => f.told = true })
     let _ = fire(h, .Node { node }, EVENT, nt.base.names.LOAD, Init {})
 }
@@ -255,18 +276,24 @@ priv fn drop_request(h: Host, group: u32) {
     if h.with_web({ mut w => w.workers.hosts }) is .Some(hosts) { hosts.release(group) }
 }
 
-/// Takes the document out of a frame.
-priv fn leave_subframe(h: Host, node: nt.base.NodeRef) {
+/// Takes the document out of a frame, after it heard of that. `swaps` when another one comes.
+priv fn leave_subframe(h: Host, node: nt.base.NodeRef, swaps: bool) needs { Js } {
     if host_in(h, node) is .Some(x) {
+        say_goodbye(x, swaps)
+        // Its scripts can have taken the frame away.
+        let .Some(still) = host_in(h, node) else { return }
+        if still.group != x.group { return }
         let _ = with_subframe(h, node, { mut f => f.host = .None })
         let _ = h.with_web({ mut w => w.subframes.left.push(x) })
         let _ = h.page.with({ mut p => p.set_frame(node, .None) })
     }
 }
 
-priv fn drop_subframe(h: Host, node: nt.base.NodeRef) {
+priv fn drop_subframe(h: Host, node: nt.base.NodeRef) needs { Js } {
     stop_arriving(h, node)
-    leave_subframe(h, node)
+    let old = host_in(h, node)
+    leave_subframe(h, node, false)
+    if old is .Some(x) { for y in tree_of(x) { let _ = y.with_web({ mut w => w.history.leaving = .Removed }) } }
     let _ = h.with_web({ mut w => w.subframes.rows.retain({ r => r.node != node }) })
 }
 
@@ -320,7 +347,15 @@ priv fn turn_subframe(h: Host, node: nt.base.NodeRef) -> Turn needs { Js, std.sy
     }
     if take_navigation(inner) is .Some(n) {
         let to = nt.net.Url.parse(n.url, .None) ?? nt.net.Url.blank()
-        if !n.reloads && is_within(inner, to) { follow(inner, to, n.replaces) } else { go_subframe(h, node, n) }
+        if !n.reloads && is_within(inner, to) { follow(inner, to, n.replaces) } else {
+            let is_back = false
+            let _ = with_subframe(h, node, { mut f => is_back = f.arriving.is_some() && f.coming is .Some((_, .Stop { .. })) })
+            // What a script asks for does not stop the way back.
+            if is_back { return .Ran }
+            go_subframe(h, node, n)
+            // An empty document that a script asked for is no longer the one that the frame began with.
+            if to.scheme == "about" { let _ = with_subframe(h, node, { mut f => if f.stops.is_empty() { f.stops.push(Stop.new(n, .None)) } }) }
+        }
         return .Ran
     }
     match result { .Ran => .Ran, .Wait { until } => .Wait { until: match until { .Some(t) => .Some(t + since), .None => .None } } }
@@ -488,13 +523,13 @@ priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, m
         w.subframes.last_document += 1
         w.subframes.last_document
     } ?? 0
-    enter_history(h, node)
+    let back = enter_history(h, node)
     // Without scripts so far, nobody can hold the old window.
     let heir: Option<World> = match host_in(h, node) {
         .Some(old) => old.realm({ mut r => if r.worlds.len() > 0 && r.worlds[0].ready { Option.Some(r.worlds[0].world) } else { Option.None } }) ?? .None
         .None => .None
     }
-    leave_subframe(h, node)
+    leave_subframe(h, node, true)
     let inner = open_host(move page, hosts, group, .None, heir)
     let key: u32 = 0
     let denied: u32 = 0
@@ -509,7 +544,7 @@ priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, m
     }
     begin_load(inner, move url, bytes, charset)
     join_family(inner)
-    bring_entries(h, node, inner)
+    if back != .No { bring_entries(h, node, inner, back) }
     let is_there = with_subframe(h, node) { mut f =>
         f.host = .Some(inner)
         f.since = since
