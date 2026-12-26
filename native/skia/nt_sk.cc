@@ -379,8 +379,7 @@ enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, k
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4};
-constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32,
-                   kShapeMarks = 64, kShapeUnder = 128, kShapeShadow = 256;
+constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4, kShapeGradient = 8, kShapeText = 16, kShapePattern = 32;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -486,7 +485,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
             if (n - at < 11 || word(p, at + 10) > n - at - 11 || !list_is_sound(p + (at + 11) * 4, word(p, at + 10), looks, level + 1)) return false;
             at += 11 + word(p, at + 10);
           }
-          if (word(p, 0) & kShapeText ? n - at < (word(p, 0) & kShapeMarks ? 5 : 2) || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
+          if (word(p, 0) & kShapeText ? n - at < 2 || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
         } else if (!path_is_sound(p, at, n)) return false;
         break;
       case kImage: if (word(p, 9) > 2) return false; break;
@@ -640,37 +639,6 @@ void set_pen(SkPaint &paint, const uint8_t *p) {
   paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
   paint.setStrokeMiter(number(p, 8));
 }
-// How far above and below its baseline a font's em box reaches, on Blink's 1/64 px grid.
-// SimpleFontData::ComputeNormalizedTypoAscentAndDescent.
-std::pair<float, float> em_box(const SkFont &font) {
-  auto grid = [](float v) { return std::round(v * 64) / 64; };
-  float up = 0, down = 0;
-  uint8_t b[4];
-  if (font.getTypeface()->getTableData(SkSetFourByteTag('O', 'S', '/', '2'), 68, 4, b) == 4) {
-    up = static_cast<int16_t>(b[0] << 8 | b[1]);
-    down = -static_cast<float>(static_cast<int16_t>(b[2] << 8 | b[3]));
-  }
-  if (up <= 0 || up + down <= 0 || down < 0) {
-    SkFontMetrics m;
-    font.getMetrics(&m);
-    up = std::round(-m.fAscent), down = std::round(m.fDescent);
-  }
-  if (up + down <= 0) return {0, 0};
-  float above = grid(up * font.getSize() / (up + down));
-  return {above, grid(font.getSize()) - above};
-}
-// TextPainter::SetEmphasisMark, AdjustTextOverUnderOffsetsForEmHeight and ShapeResultBloberizer::AddEmphasisMark:
-// moves marks to where they stand on the text's em box, by their middle and their own em box.
-void place_marks(const SkFont &font, const uint8_t *text, bool under, const std::vector<SkGlyphID> &ids, std::vector<SkPoint> &at) {
-  auto [up, down] = em_box(font);
-  if (auto f = font_at(text, 0)) {
-    auto [above, below] = em_box(sized(*f, number(text, 1), word(text, 0)));
-    float in = std::floor(std::max(0.f, number(text, 2) - (under ? below : above)));
-    under ? up -= in : down -= in;
-  }
-  SkRect box = font.getBounds(ids[0], nullptr);
-  for (SkPoint &p : at) p = {p.x() - box.centerX(), under ? std::ceil(p.y() + up) : std::floor(p.y() - down)};
-}
 // What there is to fill may be known already, from `LongPath`.
 void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *known = nullptr) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
@@ -699,18 +667,10 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
   }
   if (flags & kShapeText) {
     auto f = font_at(p, at);
-    const Glyphs &g = glyphs_at(p, at + (flags & kShapeMarks ? 5 : 2), n);
+    const Glyphs &g = glyphs_at(p, at + 2, n);
     if (!f || g.ids.empty()) return;
     SkFont font = sized(*f, number(p, at + 1), word(p, at));
-    std::vector<SkPoint> moved;
-    if (flags & kShapeMarks) place_marks(font, p + (at + 2) * 4, flags & kShapeUnder, g.ids, moved = {g.at.begin(), g.at.end()});
-    const auto &spots = flags & kShapeMarks ? moved : g.at;
-    SkPoint by = {0, 0};
-    if (flags & kShapeShadow) {
-      by = {number(p, 5), number(p, 8)};
-      if (number(p, 9) > 0) paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, number(p, 9)));
-    }
-    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {spots.data(), spots.size()}, by, font, paint);
+    canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, font, paint);
     return;
   }
   SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
@@ -1304,7 +1264,6 @@ class Reach {
       // A miter reaches four half widths.
       case kStrokePath: r.path(p, 5, n), r.grow(number(p, 0) * 2); break;
       case kShape:
-        if (word(p, 0) & (kShapeMarks | kShapeShadow)) return false;
         if (size_t at = shape_start(p); word(p, 0) & kShapeText) r.glyphs(p, at + 2, n, word(p, at), number(p, at + 1));
         else r.path(p, at, n);
         // Square ends reach further than half the width, and a miter as far as its limit.
@@ -1560,9 +1519,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
     case kShape: {
       uint32_t flags = word(p, 0);
       size_t at = shape_start(p);
-      SkRect r = flags & kShapeText ? letters(at, at + (flags & kShapeMarks ? 5 : 2)) : path(at);
-      if (flags & kShapeMarks) r.outset(number(p, at + 1), number(p, at + 1));
-      if (flags & kShapeShadow) return grown(r, 3 * number(p, 9)).makeOffset(number(p, 5), number(p, 8));
+      SkRect r = flags & kShapeText ? letters(at, at + 2) : path(at);
       return flags & kShapeStroke ? grown(r, number(p, 5) * std::max(1.f, number(p, 8)) / 2) : r;
     }
     default: return SkRect::MakeEmpty();
@@ -2085,7 +2042,28 @@ SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds) {
 
 // Puts a sheet on a canvas that has the page's px `x`, `y` in its corner, within `area` of the page. Its tiles start
 // at its own corner and are clear at first. Their size is that of `raster_tile` in engine/paint/page.blood.
+// Whether all that a sheet shows is one canvas. The compositor draws those without tiles.
+bool is_only_canvas(const uint8_t *list, size_t words) {
+  size_t shown = 0;
+  for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) {
+    uint32_t op = word(list, at) & 0xff;
+    if (is_state(op)) continue;
+    if (op != kImage || !is_canvas(word(list, at + 1))) return false;
+    shown++;
+  }
+  return shown == 1;
+}
+
 bool draw_sheet(SkCanvas &canvas, const uint8_t *list, size_t words, SkRect bounds, int64_t x, int64_t y, float scale, SkIRect area) {
+  if (is_only_canvas(list, words)) {
+    SkAutoCanvasRestore restore(&canvas, true);
+    SkMatrix m = canvas.getTotalMatrix();
+    canvas.resetMatrix();
+    canvas.clipIRect(area.makeOffset(int32_t(-x), int32_t(-y)));
+    canvas.setMatrix(m);
+    for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) draw(canvas, word(list, at) & 0xff, list + (at + 1) * 4, word(list, at) >> 8);
+    return true;
+  }
   auto px = [](double v) { return int64_t(std::clamp(v, -double(1 << 30), double(1 << 30))); };
   bounds = with_letters(list, words, bounds);
   int64_t left = px(std::floor(double(bounds.fLeft) * scale)), top = px(std::floor(double(bounds.fTop) * scale));
@@ -2309,11 +2287,14 @@ float nt_sk_finest(const SkPath &path, const SkPaint &p) {
   float size = std::max({r.width(), r.height(), p.getStrokeWidth()});
   return std::min(p.getPathEffect() ? kFinestDash : INFINITY, kLargest / size);
 }
-void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
-  float finest = nt_sk_finest(path, p);
+bool nt_sk_is_fine(const SkCanvas &canvas, const SkPath &path, const SkPaint &p) {
   SkMatrix m = canvas.getTotalMatrix();
   // Under perspective Skia takes 1.
-  if ((m.hasPerspective() ? 1 : m.getMaxScale()) <= finest && !(p.getPathEffect() && m.hasPerspective())) return canvas.drawPath(path, p);
+  return (m.hasPerspective() ? 1 : m.getMaxScale()) <= nt_sk_finest(path, p) && !(p.getPathEffect() && m.hasPerspective());
+}
+void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
+  if (nt_sk_is_fine(canvas, path, p)) return canvas.drawPath(path, p);
+  float finest = nt_sk_finest(path, p);
   // Its two sides are the same floats, so Skia never finds them exact enough.
   if (SkRect r = path.getBounds(); p.getStrokeWidth() < std::max(r.width(), r.height()) * 0x1p-23f && !p.getPathEffect()) {
     p.setStrokeWidth(0);
@@ -2325,6 +2306,79 @@ void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
   p.setStyle(SkPaint::kFill_Style);
   canvas.drawPath(outline.detach(), p);
 }
+
+namespace {
+#ifdef __APPLE__
+template <typename T> struct Release { void operator()(T p) const { CFRelease(p); } };
+template <typename T> using Own = std::unique_ptr<std::remove_pointer_t<T>, Release<T>>;
+
+float weight_of(CTFontRef font) {
+  float weight = 0;
+  Own<CFDictionaryRef> traits(CTFontCopyTraits(font));
+  auto n = traits ? static_cast<CFNumberRef>(CFDictionaryGetValue(traits.get(), kCTFontWeightTrait)) : nullptr;
+  if (n) CFNumberGetValue(n, kCFNumberFloatType, &weight);
+  return weight;
+}
+bool is_named(CFStringRef name, CFStringRef other, CFStringCompareFlags how) { return name && CFStringCompare(name, other, how) == kCFCompareEqualTo; }
+
+// GetSubstituteFont in font_cache_mac.mm: what the system draws a character with that `from` hasn't.
+Own<CTFontRef> substitute(CTFontRef from, uint32_t cp, float size) {
+  Own<CFStringRef> text(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(&cp), sizeof cp, kCFStringEncodingUTF32LE, false));
+  if (!text) return nullptr;
+  CFRange all = CFRangeMake(0, CFStringGetLength(text.get()));
+  Own<CTFontRef> found(CTFontCreateForString(from, text.get(), all));
+  if (!found) return nullptr;
+  Own<CFStringRef> name(CTFontCopyPostScriptName(found.get())), family(CTFontCopyFamilyName(found.get()));
+  if (is_named(name.get(), CFSTR("LastResort"), 0)) return nullptr;
+  if (!is_named(family.get(), CFSTR("Apple Color Emoji"), kCFCompareCaseInsensitive) && !is_named(family.get(), CFSTR(".Apple Color Emoji UI"), kCFCompareCaseInsensitive)) return found;
+  // An emoji that is asked for as text.
+  const void *english = CFSTR("en");
+  Own<CFArrayRef> languages(CFArrayCreate(nullptr, &english, 1, &kCFTypeArrayCallBacks));
+  Own<CFArrayRef> next(CTFontCopyDefaultCascadeListForLanguages(found.get(), languages.get()));
+  if (!next) return found;
+  const void *keys[] = {kCTFontNameAttribute, kCTFontCascadeListAttribute}, *values[] = {CFSTR("Apple Symbols"), next.get()};
+  Own<CFDictionaryRef> about(CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+  Own<CTFontDescriptorRef> symbols(CTFontDescriptorCreateWithAttributes(about.get()));
+  Own<CTFontRef> plain(CTFontCreateWithFontDescriptor(symbols.get(), size, nullptr));
+  if (!plain) return found;
+  return Own<CTFontRef>(CTFontCreateForString(plain.get(), text.get(), all));
+}
+
+// GetAlternateFontPlatformData in font_cache_mac.mm. The system looks for something like the font that lacks
+// the character: a web font of one width gets Menlo.
+uint32_t fallback_like(const Font &base, uint32_t cp, uint32_t weight, float size) {
+  CTFontRef own = SkTypeface_GetCTFontRef(base.face.get());
+  if (!own) return 0;
+  Own<CTFontRef> from(CTFontCreateCopyWithAttributes(own, size, nullptr, nullptr));
+  Own<CTFontRef> found = from ? substitute(from.get(), cp, size) : nullptr;
+  if (!found) return 0;
+  // ToCTFontWeight.
+  static constexpr float kWeights[] = {-0.8f, -0.6f, -0.4f, 0, 0.23f, 0.3f, 0.4f, 0.56f, 0.62f};
+  float heavy = weight <= 50 || weight >= 950 ? 0 : kWeights[(weight - 50) / 100];
+  constexpr CTFontSymbolicTraits kStyle = kCTFontItalicTrait | kCTFontBoldTrait | kCTFontCondensedTrait | kCTFontExpandedTrait;
+  CTFontSymbolicTraits traits = CTFontGetSymbolicTraits(from.get()) | (base.bold ? kCTFontBoldTrait : 0) | (base.slanted ? kCTFontItalicTrait : 0);
+  CTFontSymbolicTraits has = CTFontGetSymbolicTraits(found.get());
+  float is_heavy = weight_of(found.get());
+  Own<CFStringRef> family(CTFontCopyFamilyName(found.get()));
+  if (((traits ^ has) & kStyle || heavy != is_heavy) && family) {
+    Own<CFNumberRef> bits(CFNumberCreate(nullptr, kCFNumberSInt32Type, &traits)), number(CFNumberCreate(nullptr, kCFNumberFloatType, &heavy));
+    const void *looks[] = {kCTFontSymbolicTrait, kCTFontWeightTrait}, *wanted[] = {bits.get(), number.get()};
+    Own<CFDictionaryRef> style(CFDictionaryCreate(nullptr, looks, wanted, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    const void *keys[] = {kCTFontFamilyNameAttribute, kCTFontTraitsAttribute}, *values[] = {family.get(), style.get()};
+    Own<CFDictionaryRef> about(CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    Own<CTFontDescriptorRef> sibling(CTFontDescriptorCreateWithAttributes(about.get()));
+    Own<CTFontRef> best(CTFontCreateWithFontDescriptor(sibling.get(), size, nullptr));
+    CTFontSymbolicTraits best_has = best ? CTFontGetSymbolicTraits(best.get()) : has;
+    if (best && (best_has != has || weight_of(best.get()) != is_heavy)) {
+      Own<CFCharacterSetRef> covers(CTFontCopyCharacterSet(best.get()));
+      if (covers && CFCharacterSetIsLongCharacterMember(covers.get(), cp)) found = std::move(best), has = best_has;
+    }
+  }
+  return number_of(SkMakeTypefaceFromCTFont(found.get()), traits & kCTFontBoldTrait && !(has & kCTFontBoldTrait), traits & kCTFontItalicTrait && !(has & kCTFontItalicTrait));
+}
+#endif
+
+}  // namespace
 
 extern "C" {
 
@@ -2357,7 +2411,7 @@ void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t weight, fl
     early().done.notify_all();
   }).detach();
 }
-uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float, int32_t emoji, const uint8_t *locale, size_t locale_len) {
+uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float stretch, uint32_t slant, [[maybe_unused]] float size, int32_t emoji, const uint8_t *locale, size_t locale_len) {
   SkFontStyle want = font_style(weight, stretch, slant);
 #ifdef __APPLE__
   constexpr const char *kEmoji = "Apple Color Emoji";
@@ -2368,6 +2422,9 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
     sk_sp<SkTypeface> f = system_fonts()->matchFamilyStyle(kEmoji, SkFontStyle());
     if (f && f->unicharToGlyph(SkUnichar(cp))) return number_of(std::move(f), false, false);
   }
+#ifdef __APPLE__
+  if (auto b = fonts().get(base)) return fallback_like(*b, cp, weight, size);
+#endif
   SkString name, tag = string(locale, locale_len);
   if (auto b = fonts().get(base)) b->face->getFamilyName(&name);
   const char *tags[] = {tag.c_str()};

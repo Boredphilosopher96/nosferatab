@@ -1,0 +1,102 @@
+/// Styles an element again when only values in its `style` attribute changed: the last style with these
+/// on top. After CanApplyInlineStyleIncrementally in Blink's `style_resolver.cc`.
+namespace nt.style
+
+/// Properties that no other one depends on, so that the last style only needs the new value. These have
+/// `supports_incremental_style` in Blink's `css_properties.json5`.
+priv fn may_change_alone(p: nt.css.PropId) -> bool {
+    p.raw is nt.css.prop.TRANSFORM | nt.css.prop.TRANSLATE | nt.css.prop.ROTATE | nt.css.prop.SCALE | nt.css.prop.OPACITY
+        | nt.css.prop.TOP | nt.css.prop.RIGHT | nt.css.prop.BOTTOM | nt.css.prop.LEFT | nt.css.prop.WIDTH | nt.css.prop.HEIGHT
+}
+
+/// How deep a value can nest. That of a `transform` is a list of functions with numbers.
+priv const DEPTH: u32 = 3
+
+/// Whether a value means the same whatever the font, the parent and the page are.
+priv fn is_absolute(v: nt.css.Value, depth: u32) -> bool {
+    match v {
+        .Num { unit, .. } => unit is .Px | .Percent | .Number | .Integer | .Deg | .Grad | .Rad | .Turn
+        .List { items: parts, .. } | .Func { args: parts, .. } => {
+            if depth == 0 || v is .Func { name, .. } && nt.css.is_math(name.raw) { return false }
+            for x in parts { if !is_absolute(x, depth - 1) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The style for `s.engine.key`, made from the one for row `before` of the keys. `None` when more differs
+/// than such values. Everything else that a style depends on is in its key.
+fn Styles.with_new_values(mut s: Styles, who: Who, before: u32) -> Option<nt.base.StyleId> needs { nt.text.Shaper } {
+    if who.pseudo != .None || who.svg != .None || part_appearance(who.tag) is .Some(_) { return .None }
+    let new = s.engine.key
+    let old = s.engine.seen.row(before)
+    if new.len() != old.len() { return .None }
+    let first = tag_at(new[0]) + 1
+    let at: u64 = 0
+    for i in 0..new.len() {
+        if new[i] == old[i] { continue }
+        // The block and its length. Block 0 stands for nothing.
+        if i < first || (i - first) % 4 != 0 && (i - first) % 4 != 2 { return .None }
+        let source = i - (i - first) % 4
+        if new[source + 3] & BY_ATTRIBUTE == 0 || at != 0 && at != source { return .None }
+        at = source
+    }
+    if at == 0 { return .None }
+    let was = s.engine.answers[before.to_u64()]
+    if was == HIDDEN || s.style(was).anchored != 0 { return .None }
+    let a = s.engine.blocks[old[at].to_u64()]
+    let b = s.engine.blocks[new[at].to_u64()]
+    if a.items.len() != b.items.len() { return .None }
+    let changed: Vec<u32> = []
+    for i in 0..a.items.len() {
+        let x = a.items[i]
+        let y = b.items[i]
+        if x.prop != y.prop || x.important != y.important { return .None }
+        let (.Value(from), .Value(to)) = (x.set, y.set) else { return .None }
+        if a.values[from.to_u64()].value == b.values[to.to_u64()].value { continue }
+        if x.important || !may_change_alone(x.prop) || !is_absolute(b.values[to.to_u64()].value, DEPTH) || !is_absolute(a.values[from.to_u64()].value, DEPTH) { return .None }
+        changed.push(i.to_u32())
+    }
+    let mode = s.writing_mode(was)
+    let rtl = s.text_of(was).rtl
+    for i in changed { if !s.engine.inline_wins(b.items[i.to_u64()].prop, i.to_u64(), new[at], mode, rtl) { return .None } }
+    let row = s.style(was)
+    let c = Computed {
+        box: s.box_of(was).to_owned(), surround: s.surround_of(was).to_owned(), border: BorderGroup.initial(), flex: FlexGroup.initial()
+        font: s.font_of(was).to_owned(), text: s.text_of(was).to_owned(), paint: s.paint_of(was).to_owned(), rare: s.rare_of(was).to_owned()
+        rare_inherited: RareGroup.initial(), grid: GridGroup.initial(), place: PlaceGroup.initial(), touched: 0, lines: [0.0; 5]
+    }
+    let had_exact = false
+    let env = s.engine.env
+    for i in changed {
+        let item = s.engine.blocks[s.engine.key[at].to_u64()].items[i.to_u64()]
+        let .Value(value) = item.set else { return .None }
+        had_exact = had_exact || c.rare.get(item.prop.raw).is_some()
+        c.touched = 0
+        let _fits = apply(mut c, item.prop, s.engine.blocks[s.engine.key[at].to_u64()].values[value.to_u64()].value, env, mut s.calcs)
+        had_exact = had_exact || has(c.touched, .Rare)
+        match item.prop.group() {
+            .Box => { row.box = s.add_box(c.box.clone()) }
+            .Surround => { row.surround = s.add_surround(c.surround.clone()) }
+            .Paint => { row.paint = s.add_paint(c.paint) }
+            .Rare => {}
+            _ => { return .None }
+        }
+    }
+    if had_exact { row.rare = s.add_rare(std.mem.replace(mut c.rare, RareGroup.initial())) }
+    s.engine.quick += 1
+    .Some(s.add(row))
+}
+
+/// Whether item `i` of the `style` attribute, which is `block`, decides about `prop` in the cascade.
+priv fn Engine.inline_wins(e: Engine, prop: nt.css.PropId, i: u64, block: u32, mode: nt.css.WritingMode, rtl: bool) -> bool {
+    for x in e.cascade.sources {
+        if !x.inline && x.level > OWN_TREE { return false }
+        let items = e.blocks[x.block.to_u64()].items
+        for k in x.from.to_u64()..x.to.to_u64() {
+            if (if x.inline { x.block != block || k != i } else { items[k].important }) && items[k].prop.to_physical(mode, rtl) == prop { return false }
+        }
+    }
+    true
+}

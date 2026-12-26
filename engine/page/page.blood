@@ -71,6 +71,8 @@ pub struct Emulated {
     pub position: Position = .Real
     /// Of rules about the same thing, the last one counts.
     pub permissions: Vec<Permission> = []
+    /// What the page asked for, which nobody there to answer is a no.
+    pub refused: Vec<str> = []
     /// How many fingers the touch screen feels, or 0 without one.
     pub touches: u32 = 0
     /// The size of the screen, if it isn't that of the window.
@@ -101,8 +103,11 @@ pub enum Allowance { Granted, Denied, Prompt }
 pub struct Permission { pub origin: str, pub kind: str, pub state: Allowance }
 
 /// What the page may do. `kind` is as in [[Permission]].
-pub fn Page.permission(p: Page, kind: view str) -> Allowance {
-    if p.emulated.permissions.is_empty() { return .Prompt }
+pub fn Page.permission(p: Page, kind: view str) -> Allowance { p.decided(kind) ?? if p.emulated.refused.any({ r => r == kind }) { .Denied } else { p.unasked(kind) } }
+
+/// The answer of a [[Permission]], if one is about it.
+pub fn Page.decided(p: Page, kind: view str) -> Option<Allowance> {
+    if p.emulated.permissions.is_empty() { return .None }
     let origin = p.url.origin()
     // What was said about this origin goes first.
     for own in [true, false] {
@@ -111,9 +116,19 @@ pub fn Page.permission(p: Page, kind: view str) -> Allowance {
             if (r.origin == origin) != own || !own && !r.origin.is_empty() { continue }
             if r.kind == kind || r.kind == "*" && found.is_none() && !(kind is "storageAccess" | "topLevelStorageAccess") { found = .Some(r.state) }
         }
-        if found is .Some(state) { return state }
+        if found is .Some(_) { return found }
     }
-    .Prompt
+    .None
+}
+
+/// What holds before anybody asks, in Chromium without a window.
+priv fn Page.unasked(p: Page, kind: view str) -> Allowance {
+    match kind {
+        "sensors" | "backgroundFetch" | "backgroundSync" | "keyboardLock" | "paymentHandler" | "pointerLock" | "wakeLockScreen" | "storageAccess" => .Granted
+        "clipboardSanitizedWrite" => if p.url.is_trustworthy() { .Granted } else { .Prompt }
+        "fullscreen" | "automaticFullscreen" | "periodicBackgroundSync" => .Denied
+        _ => .Prompt
+    }
 }
 
 /// How far the page is behind its document. Each stage implies the ones before it in this list.
@@ -245,6 +260,10 @@ pub struct Page {
     priv parser: Option<nt.html.Parser>
     /// Scripts that the parser handed out and [[Page.advance]] has not ended.
     priv open_scripts: u32
+    /// Page time in ms at the last turn of the event loop, for the network's log.
+    pub now_ms: f64
+    /// What asks for something now is an element that the parser has just made.
+    priv from_parser: bool
     /// Where the parser stopped before anyone asked, see [[Page.begin_ahead]].
     priv ahead: Option<Progress>
     /// What scripts stream into the tree now.
@@ -255,6 +274,8 @@ pub struct Page {
     pub written: bool
     /// Sheets that are not parsed yet. See [[Page.read_sheets]].
     priv unread: Vec<Unread>
+    /// The `style` elements that no parser made.
+    priv scripted_styles: Vec<nt.base.NodeId>
     /// `style` elements whose end tag has not been parsed.
     priv unfinished: Vec<nt.base.NodeId>
     /// `style` elements whose text scripts changed since [[read_sheets]] ran, some more than once.
@@ -319,6 +340,8 @@ pub struct Page {
     priv holds_content: Holds
     /// The range that the user or a script selected.
     pub selected: Option<u32>
+    /// What says why a form field is invalid.
+    priv bubble: Option<Bubble>
 }
 
 pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
@@ -335,7 +358,7 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
         url: nt.net.Url.blank(), base_url: nt.net.Url.blank(), made_by: nt.net.Url.blank(), home: .None, sealed: .None, refresh: .None, sandbox: 0, home_base: .None, frame: 0, frames: [], charset: .Utf8, referrer: "", policy: .StrictOriginWhenCrossOrigin, requires_trust: false, ready: .Complete, stale: .Style
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
         record: .None, watch: .None, now: [], later: [], has_mirrors: false, mirroring: false, mirrors_due: [], data_images_due: false, observed: false, observes_old_style: false, mutations: [], below: .Layout, changes: [], mime: "", modified: "", parser: .None
-        open_scripts: 0, ahead: .None, streams: [], last_stream: 0, written_documents: [], unread: [], restyled: [], unfinished: [], pending: [], parsed_sheets: [], holds: [], has_body: false, imports: Imports.new(), preloads: Preloads.new(), dead: [], dead_nodes: 0, net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: [], overlays: Overlays.new(), looked_around: Looked.new(), holds_content: Holds.new(), selected: .None
+        open_scripts: 0, now_ms: 0.0, from_parser: false, ahead: .None, streams: [], last_stream: 0, written_documents: [], unread: [], scripted_styles: [], restyled: [], unfinished: [], pending: [], parsed_sheets: [], holds: [], has_body: false, imports: Imports.new(), preloads: Preloads.new(), dead: [], dead_nodes: 0, net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: [], overlays: Overlays.new(), looked_around: Looked.new(), holds_content: Holds.new(), selected: .None, bubble: .None
         images: move images, files: nt.paint.SvgFiles.new(key), script_files: nt.paint.SvgFiles.new(key), svg_boxes: .None, defers_images: false, lazy: Lazy.new(), marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, sweep_bytes: SPARE_BYTES, written: false, owes_frame: false, only_fonts: false, puts_off_layout: false
     }
 }
@@ -349,7 +372,9 @@ priv fn count(mut t: StageTime, since_ns: u64) {
 
 /// The one way to change hover, focus and form state, so that no change is missed by style.
 pub fn Page.set_states(mut p: Page, f: (mut nt.css.States) -> () from { f }) {
+    let old = p.states.focus
     f(mut p.states)
+    if p.bubble.is_some() && p.states.focus != old && p.states.focus != p.bubble_anchor() { p.drop_bubble() }
     p.states.hover_control = p.control_around(p.states.hover)
     p.states.active_control = p.control_around(p.states.active)
     p.invalidate(.Style)
@@ -486,6 +511,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                 let lights = gather_lights(mut p, marks is .Some(m) && !m.selected.is_empty())
                 let map = std.mem.replace(mut p.input.hits, .None) ?? nt.paint.HitMap.new(p.doc, p.styles, p.fragments)
                 nt.paint.paint_mapped(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, p.emulated.ground, mut map, mut p.display, mut p.ledger, marks, move lights)
+                if p.bubble.is_some() { paint_bubble(mut p) }
                 // The next move of the pointer needs it too. Without a pointer it would only take memory.
                 if !p.input.over.node.is_none() { p.input.hits = .Some(move map) }
                 p.fragments.changes.clear()
@@ -547,10 +573,11 @@ pub fn Page.settle_styles(mut p: Page) needs { nt.text.Shaper } {
 pub fn Page.set_time(mut p: Page, ms: f64) {
     if p.styles.set_time(p.doc, ms) { p.invalidate(.Style) }
     smil_tick(mut p, ms)
+    if p.bubble.is_some() { tick_bubble(mut p, ms) }
 }
 
 /// Whether transitions or animations may run, so that frames matter even if nobody looks.
-pub fn Page.moves(p: Page) -> bool { p.styles.moves() || p.styles.can_move() }
+pub fn Page.moves(p: Page) -> bool { p.styles.moves() || p.styles.can_move() || p.bubble.is_some() }
 
 /// Ends the frame that [[Page.set_time]] began. Only what a frame showed starts to run.
 pub fn Page.end_frame(mut p: Page) needs { nt.text.Shaper } {
@@ -559,6 +586,7 @@ pub fn Page.end_frame(mut p: Page) needs { nt.text.Shaper } {
     if p.moves() {
         p.settle_styles()
         p.styles.end_frame()
+        if p.bubble.is_some() { end_bubble_frame(mut p) }
     }
     p.settle_snaps()
 }
@@ -570,6 +598,7 @@ pub fn Page.owe_frame(mut p: Page) { p.owes_frame = p.moves() }
 /// Jumps to the end of all transitions and animations that have one, and of those that this starts.
 pub fn Page.finish_motion(mut p: Page) needs { nt.text.Shaper } {
     p.end_frame()
+    if p.bubble.is_some() { finish_bubble(mut p) }
     // A page can keep starting new ones, such as below an element whose inherited color has moved.
     for _ in 0..MAX_FINISHES {
         if !p.styles.finish_motion() { return }
@@ -585,6 +614,7 @@ priv const MAX_FINISHES: u32 = 64
 pub fn Page.frame_due(p: Page, every: bool, sized: bool) -> Option<f64> {
     if p.ready == .Loading { return .None }
     let smil = smil_due(p)
+    if bubble_due(p, every) is .Some(b) { smil = .Some(std.num.min(b, smil ?? b)) }
     if !p.moves() { return smil }
     if p.stale == .Style { return .Some(p.styles.motion.now) }
     let due = p.styles.frame_due(every, sized)
@@ -616,7 +646,9 @@ priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     p.styles.inline.next_round()
     note_fresh(mut p, changes)
     if p.styles.wants_sweep() {
-        p.styles.sweep(p.boxes.styles_in(p.fragments))
+        p.styles.sweep(p.boxes.styles_in(p.fragments), p.boxes.names_all(p.fragments))
+        // What is painted names styles too.
+        p.input.hits = .None
     }
     let measured = p.styles.wants_container_sizes()
     let damage = p.styles.update(p.doc, mut p.names, changes, p.states, v.size, v.dpr, mut p.ledger)
