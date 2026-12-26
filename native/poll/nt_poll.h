@@ -34,6 +34,9 @@ NT_API int32_t nt_poll_watch(nt_poll *, int32_t fd, uint64_t token, uint32_t was
 /* Waits for at most `wait_ns`, or for ever when that is negative. Writes at most `cap` events, 64 at
  * most, and returns how many. The rest comes next time. Returns -1 when the set is unusable. */
 NT_API int32_t nt_poll_wait(nt_poll *, int64_t wait_ns, nt_poll_event *out, size_t cap);
+/* The same for a set that only one thread ever waits for. A short wait ends on time then: macOS ends others
+ * a millisecond or two late, which is much of a frame. */
+NT_API int32_t nt_poll_wait_alone(nt_poll *, int64_t wait_ns, nt_poll_event *out, size_t cap);
 /* Gives one WAKE event, also to a wait that begins later. From any thread. */
 NT_API void nt_poll_wake(nt_poll *);
 /* Gives one TIMER event in `ns`, in place of an earlier timer. */
