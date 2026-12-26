@@ -161,6 +161,8 @@ pub struct Session {
     priv sockets: Vec<Socket>
     priv mail: Vec<Mail>
     priv settings: Vec<Settings>
+    /// Workers and the pages whose settings and drivers are also theirs.
+    priv speakers: Vec<(u32, u32)>
     /// Canceled requests that the network has not been told about.
     priv doomed: Vec<RequestId>
     /// Requests whose bodies shall wait or go on, which the network has not been told either.
@@ -200,7 +202,7 @@ priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], speakers: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
@@ -309,6 +311,7 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     if owner % OWNER_BLOCK == 0 { s.away.retain({ a => a.0 != owner / OWNER_BLOCK }) }
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
+    s.speakers.retain({ x => x.0 != owner })
     s.homes.retain({ h => h.0 != owner })
     s.drop_blobs_of(owner)
 }
@@ -344,7 +347,7 @@ priv fn become_file(mut s: Session, i: u64) {
     note_response(mut s, i)
     if s.tells(i) {
         s.notes.push(.Failed {
-            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
+            id: s.loads[i].id, owner: s.speaker(s.loads[i].ask.owner), purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
     s.loads[i].is_file = true
@@ -372,7 +375,7 @@ priv fn Session.stop(mut s: Session, i: u64) {
     s.loads[i].state = .Done
     if s.tells(i) {
         s.notes.push(.Failed {
-            id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
+            id: s.loads[i].id, owner: s.speaker(s.loads[i].ask.owner), purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
 }
@@ -500,6 +503,11 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
 /// Answers those of the requests `ids` whose address holds the answer, and that nothing holds up.
 pub fn Session.answer_data(mut s: Session, owner: u32, ids: [RequestId]) -> Vec<News> needs { std.sys.Clock } {
     s.now = std.sys.Clock.now().to_f64() / 1_000_000.0
+    s.answer_held(owner, ids)
+}
+
+/// The same for a session that nobody looks into, where the time doesn't matter.
+pub fn Session.answer_held(mut s: Session, owner: u32, ids: [RequestId]) -> Vec<News> {
     for i in 0..s.loads.len() {
         if s.loads[i].state == .New && s.loads[i].url.scheme == "data" && s.loads[i].ask.owner == owner && ids.any({ x => x == s.loads[i].id }) { answer_data(mut s, i) }
     }
@@ -597,13 +605,26 @@ pub fn Session.set(mut s: Session, move settings: Settings) {
     s.settings.push(move settings)
     if !is_over { return }
     // Nobody is left to decide about these.
-    for id in [l.id for l in s.loads if l.ask.owner == owner && l.state is .PausedRequest | .PausedResponse] {
+    for id in [l.id for l in s.loads if s.speaker(l.ask.owner) == owner && l.state is .PausedRequest | .PausedResponse] {
         let _ = s.decide(id, .Continue { url: .None, method: .None, headers: .None, body: .None })
     }
 }
 
+/// Makes the requests of `worker` count as those of `page` for a driver: it hears of them, can answer them,
+/// and what it sets for the page holds for them, now and later.
+pub fn Session.speak_for(mut s: Session, worker: u32, page: u32) {
+    let whole = s.speaker(page)
+    s.speakers.retain({ x => x.0 != worker })
+    s.speakers.push((worker, whole))
+}
+fn Session.speaker(s: Session, owner: u32) -> u32 {
+    for x in s.speakers { if x.0 == owner { return x.1 } }
+    owner
+}
+
 pub fn Session.settings_of(s: Session, owner: u32) -> Option<view Settings> from { s } {
-    for i in 0..s.settings.len() { if s.settings[i].owner == owner { return .Some(s.settings[i]) } }
+    let whole = s.speaker(owner)
+    for i in 0..s.settings.len() { if s.settings[i].owner == whole { return .Some(s.settings[i]) } }
     .None
 }
 
@@ -767,7 +788,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if fresh && pauses(s, i, .Request) {
         s.loads[i].state = .PausedRequest
         s.notes.push(.Paused {
-            id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone()
+            id: s.loads[i].id, owner: s.speaker(s.loads[i].ask.owner), url: shown_url(s, i), method: s.loads[i].ask.method.clone()
             headers: move headers, body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: .None
         })
         return
@@ -814,7 +835,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         // The library adds this one.
         let wire = [Header { name: "Host", value: address(s.loads[i]).host_port() }].to_vec()
         for h in without_login(headers, login) { wire.push(h.clone()) }
-        s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire })
+        s.notes.push(.Wire { id, owner: s.speaker(s.loads[i].ask.owner), headers: move wire })
     }
     s.loads[i].state = .Sent
     let to = without_password(address(s.loads[i]))
@@ -830,7 +851,7 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
     let after: Option<Head> = match std.mem.take(mut s.loads[i].after) { .Some(h) => .Some(public_head(h)), .None => .None }
     if !s.tells(i) { return }
     s.notes.push(.Sent {
-        id: s.loads[i].id, owner: s.loads[i].ask.owner, url: s.loads[i].url.shown(), method: s.loads[i].ask.method.clone(), headers: headers.clone()
+        id: s.loads[i].id, owner: s.speaker(s.loads[i].ask.owner), url: s.loads[i].url.shown(), method: s.loads[i].ask.method.clone(), headers: headers.clone()
         body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, after: move after, by: s.loads[i].ask.by.clone(), at: s.now, wall: s.wall
     })
 }
@@ -898,7 +919,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answers under way are larger than 1 GB")
                 return
             }
-            if s.tells(i) { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
+            if s.tells(i) { s.notes.push(.Received { id, owner: s.speaker(s.loads[i].ask.owner), bytes: bytes.len(), at: s.now }) }
             if streams(s, i) {
                 if s.loads[i].keeps { s.loads[i].copy.push_bytes(bytes) }
                 if s.loads[i].copy.len() > MAX_ENTRY {
@@ -1175,7 +1196,7 @@ priv fn escaped_location(v: view str) -> str {
 priv fn note_response(mut s: Session, i: u64) {
     if !s.tells(i) { return }
     if s.loads[i].head is .Some(h) {
-        s.notes.push(.Responded { id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, head: public_head(h), at: s.now })
+        s.notes.push(.Responded { id: s.loads[i].id, owner: s.speaker(s.loads[i].ask.owner), purpose: s.loads[i].ask.purpose, head: public_head(h), at: s.now })
     }
 }
 
@@ -1219,7 +1240,7 @@ priv fn conclude(mut s: Session, i: u64) {
     if s.tells(i) {
         if !live { keep_body(mut s, id, body) }
         seal(mut s, id)
-        s.notes.push(.Finished { id, owner, received, timing, at: s.now })
+        s.notes.push(.Finished { id, owner: s.speaker(owner), received, timing, at: s.now })
     }
     if live {
         s.mail.push(Mail { owner, news: .Ended { id } })
@@ -1321,7 +1342,7 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     let owner = s.loads[i].ask.owner
     s.write_log(i, reason, false)
     s.loads[i].state = .Done
-    if s.tells(i) { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
+    if s.tells(i) { s.notes.push(.Failed { id, owner: s.speaker(owner), purpose: s.loads[i].ask.purpose, reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
     s.mail.push(Mail { owner, news: .Failed { id, reason: move reason, detail: detail.clone() } })
 }
 
