@@ -1,0 +1,481 @@
+/// Checks web fonts before FreeType, CoreText and HarfBuzz read them, as Chromium does with the OpenType
+/// Sanitizer (https://github.com/khaledhosny/ots). Tables that it would not pass on are left out, and so are
+/// optional ones that are damaged. A font whose outlines, sizes or character map contradict each other is refused.
+///
+/// These go through unread: the programs of hints (`fpgm`, `prep`, `cvt ` and those of glyphs), the charstrings
+/// and private dictionaries of `CFF `, all of `CFF2`, the deltas of `gvar`, `cvar`, `HVAR`, `VVAR` and `MVAR`,
+/// `STAT`, the layout tables `GDEF`, `GPOS`, `GSUB`, `BASE`, `JSTF` and `MATH`, which HarfBuzz checks by itself,
+/// and the color tables `COLR`, `CPAL`, `CBDT`, `CBLC` and `sbix`.
+namespace nt.text
+
+priv const CMAP: u32 = 0x636d6170
+priv const MAXP: u32 = 0x6d617870
+priv const NAME: u32 = 0x6e616d65
+priv const OS_2: u32 = 0x4f532f32
+priv const POST: u32 = 0x706f7374
+priv const CFF: u32 = 0x43464620
+priv const CFF2: u32 = 0x43464632
+priv const VHEA: u32 = 0x76686561
+priv const VMTX: u32 = 0x766d7478
+priv const VORG: u32 = 0x564f5247
+priv const KERN: u32 = 0x6b65726e
+priv const GASP: u32 = 0x67617370
+priv const FVAR: u32 = 0x66766172
+priv const AVAR: u32 = 0x61766172
+priv const GVAR: u32 = 0x67766172
+priv const CBDT: u32 = 0x43424454
+priv const CBLC: u32 = 0x43424c43
+priv const SBIX: u32 = 0x73626978
+priv const TRUE: u32 = 0x74727565
+priv const OTTO: u32 = 0x4f54544f
+
+/// The tables that Chromium passes on. `SVG ` is not among them because nothing here draws it.
+priv const PASSED: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmprepgaspglyflocaCFF CFF2VORGvheavmtxkernGDEFGPOSGSUBBASEJSTFMATHfvaravargvarcvarHVARVVARMVARSTATCOLRCPALCBDTCBLCsbix"
+/// Those that make no sense without a sound `fvar`.
+priv const VARIED: str = "fvaravargvarcvarHVARVVARMVARSTAT"
+
+/// More parts than this in one glyph, counting the parts of parts. A few small glyphs can name each other so
+/// that there are billions.
+priv const MAX_PARTS: u32 = 65_535
+/// How deep composite glyphs may nest.
+priv const MAX_NESTED: u32 = 32
+
+@derive(Copy)
+priv struct TableAt { tag: u32, at: u64, len: u64 }
+
+/// 0 past the end.
+@inline priv fn be16(b: [u8], at: u64) -> u32 { if at + 2 <= b.len() { (b[at].to_u32() << 8) | b[at + 1].to_u32() } else { 0 } }
+@inline priv fn be32(b: [u8], at: u64) -> u32 { (be16(b, at) << 16) | be16(b, at + 2) }
+@inline priv fn signed16(v: u32) -> i32 { if v >= 0x8000 { v.to_i32() - 0x10000 } else { v.to_i32() } }
+
+priv fn is_in(names: str, tag: u32) -> bool {
+    let all: [u8] = names
+    for i in 0..all.len() / 4 { if be32(all, i * 4) == tag { return true } }
+    false
+}
+
+/// The font with only what may be used. `None` when that is all of it.
+pub fn check_font(font: [u8]) -> Option<Vec<u8>> fails { BadFont } {
+    if font.len() < 12 || font.len() > MAX_FONT_BYTES { fail BadFont { } }
+    let start: u64 = 0
+    let flavor = be32(font, 0)
+    let alone = flavor != COLLECTION
+    if !alone {
+        // As for WOFF2, the first font of a collection.
+        if be32(font, 8) == 0 { fail BadFont { } }
+        start = be32(font, 12).to_u64()
+        flavor = be32(font, start)
+    }
+    if !(flavor is 0x10000 | OTTO | TRUE) { fail BadFont { } }
+    let count = be16(font, start + 4).to_u64()
+    if count == 0 || count > MAX_TABLES.to_u64() || start + 12 + count * 16 > font.len() { fail BadFont { } }
+    let places: Vec<TableAt> = []
+    for i in 0..count {
+        let e = start + 12 + i * 16
+        let p = TableAt { tag: be32(font, e), at: be32(font, e + 8).to_u64(), len: be32(font, e + 12).to_u64() }
+        if p.at > font.len() || p.len > font.len() - p.at { fail BadFont { } }
+        places.push(p)
+    }
+    check_places(places, if alone { 12 + count * 16 } else { 0 })?
+    let used: Vec<TableAt> = [p for p in places if p.len > 0 && is_in(PASSED, p.tag)]
+    check_tables(font, mut used)?
+    // Chromium refuses tables that don't start at multiples of 4. Written anew they do no harm.
+    if alone && used.len() == places.len() && !places.any({ p => p.at % 4 != 0 }) { return .None }
+    let tables: Vec<Table> = [Table { tag: p.tag, bytes: font[p.at..p.at + p.len].to_vec() } for p in used]
+    .Some(assemble(flavor, mut tables)?)
+}
+
+/// No table may come twice, or share bytes with another or with the directory.
+priv fn check_places(places: [TableAt], after: u64) fails { BadFont } {
+    let sorted = places.to_vec()
+    sorted.sort_unstable_by({ a, b => a.tag.cmp(b.tag) })
+    for i in 1..sorted.len() { if sorted[i].tag == sorted[i - 1].tag { fail BadFont { } } }
+    sorted.sort_unstable_by({ a, b => a.at.cmp(b.at) })
+    let end = after
+    for p in sorted {
+        if p.len == 0 { continue }
+        if p.at < end { fail BadFont { } }
+        end = p.at + p.len
+    }
+}
+
+/// Where a table begins and ends. Both are 0 when the font doesn't have it.
+priv fn start_of(places: [TableAt], tag: u32) -> u64 {
+    for p in places { if p.tag == tag { return p.at } }
+    0
+}
+priv fn end_of(places: [TableAt], tag: u32) -> u64 {
+    for p in places { if p.tag == tag { return p.at + p.len } }
+    0
+}
+priv fn has_table(places: [TableAt], tag: u32) -> bool { places.any({ p => p.tag == tag }) }
+priv fn drop_table(mut places: Vec<TableAt>, tag: u32) { places.retain({ p => p.tag != tag }) }
+
+priv fn check_tables(font: [u8], mut places: Vec<TableAt>) fails { BadFont } {
+    let head = font[start_of(places, HEAD)..end_of(places, HEAD)]
+    if head.len() < 54 || be16(head, 0) != 1 || be32(head, 12) != 0x5f0f_3cf5 { fail BadFont { } }
+    let em = be16(head, 18)
+    let long = be16(head, 50)
+    if em < 16 || em > 16_384 || long > 1 || be16(head, 52) != 0 { fail BadFont { } }
+    if signed16(be16(head, 36)) > signed16(be16(head, 40)) || signed16(be16(head, 38)) > signed16(be16(head, 42)) { fail BadFont { } }
+
+    let maxp = font[start_of(places, MAXP)..end_of(places, MAXP)]
+    let version = be32(maxp, 0)
+    let glyphs = be16(maxp, 4)
+    if !(version == 0x5000 && maxp.len() >= 6 || version == 0x10000 && maxp.len() >= 32) || glyphs == 0 { fail BadFont { } }
+
+    if !are_metrics_sound(font[start_of(places, HHEA)..end_of(places, HHEA)], font[start_of(places, HMTX)..end_of(places, HMTX)], glyphs) { fail BadFont { } }
+    if !is_cmap_sound(font[start_of(places, CMAP)..end_of(places, CMAP)]) { fail BadFont { } }
+    if has_table(places, GLYF) && has_table(places, LOCA) {
+        if version != 0x10000 { fail BadFont { } }
+        check_glyphs(font[start_of(places, GLYF)..end_of(places, GLYF)], font[start_of(places, LOCA)..end_of(places, LOCA)], glyphs, long == 1)?
+    } else if has_table(places, CFF) {
+        if !is_cff_sound(font[start_of(places, CFF)..end_of(places, CFF)], glyphs) { fail BadFont { } }
+    } else if !has_table(places, CFF2) && !(has_table(places, CBDT) && has_table(places, CBLC)) && !has_table(places, SBIX) { fail BadFont { } }
+    // The rest of a pair is no use.
+    if has_table(places, GLYF) != has_table(places, LOCA) {
+        drop_table(mut places, GLYF)
+        drop_table(mut places, LOCA)
+    }
+
+    if !are_metrics_sound(font[start_of(places, VHEA)..end_of(places, VHEA)], font[start_of(places, VMTX)..end_of(places, VMTX)], glyphs) {
+        drop_table(mut places, VHEA)
+        drop_table(mut places, VMTX)
+    }
+    let vorg = font[start_of(places, VORG)..end_of(places, VORG)]
+    if vorg.len() < 8 || 8 + be16(vorg, 6).to_u64() * 4 > vorg.len() { drop_table(mut places, VORG) }
+    if !is_os2_sound(font[start_of(places, OS_2)..end_of(places, OS_2)]) { drop_table(mut places, OS_2) }
+    if !is_name_sound(font[start_of(places, NAME)..end_of(places, NAME)]) { drop_table(mut places, NAME) }
+    if !is_post_sound(font[start_of(places, POST)..end_of(places, POST)], glyphs) { drop_table(mut places, POST) }
+    if !is_kern_sound(font[start_of(places, KERN)..end_of(places, KERN)]) { drop_table(mut places, KERN) }
+    let gasp = font[start_of(places, GASP)..end_of(places, GASP)]
+    if gasp.len() < 4 || 4 + be16(gasp, 2).to_u64() * 4 > gasp.len() { drop_table(mut places, GASP) }
+    let axes = axes_of(font[start_of(places, FVAR)..end_of(places, FVAR)])
+    if axes == 0 || !is_gvar_sound(font[start_of(places, GVAR)..end_of(places, GVAR)], axes, glyphs) {
+        places.retain({ p => !is_in(VARIED, p.tag) })
+    } else if !is_avar_sound(font[start_of(places, AVAR)..end_of(places, AVAR)], axes) { drop_table(mut places, AVAR) }
+}
+
+/// `hhea` and `hmtx`, or the same two for vertical text.
+priv fn are_metrics_sound(header: [u8], metrics: [u8], glyphs: u32) -> bool {
+    let long = be16(header, 34)
+    header.len() >= 36 && be16(header, 0) == 1 && be16(header, 32) == 0 && long >= 1 && long <= glyphs &&
+        long.to_u64() * 4 + (glyphs - long).to_u64() * 2 <= metrics.len()
+}
+
+priv fn is_cmap_sound(b: [u8]) -> bool {
+    let count = be16(b, 2).to_u64()
+    if b.len() < 4 || be16(b, 0) != 0 || count == 0 || 4 + count * 8 > b.len() { return false }
+    // Entries may share a subtable. Real fonts have a handful, and a groups table is long.
+    let seen: Vec<u32> = []
+    for i in 0..count {
+        let at = be32(b, 4 + i * 8 + 4)
+        if at.to_u64() + 4 > b.len() { return false }
+        if seen.contains(at) { continue }
+        if seen.len() >= 64 || !is_subtable_sound(b[at.to_u64()..b.len()]) { return false }
+        seen.push(at)
+    }
+    true
+}
+
+/// `b` begins with the subtable and may go on after it.
+priv fn is_subtable_sound(b: [u8]) -> bool {
+    match be16(b, 0) {
+        0 => b.len() >= 262
+        2 => b.len() >= 518
+        4 => {
+            // Large tables overflow their own length, and other readers don't rely on it either.
+            let twice = be16(b, 6).to_u64()
+            twice >= 2 && twice % 2 == 0 && 16 + twice * 4 <= b.len()
+        }
+        6 => b.len() >= 10 && 10 + be16(b, 8).to_u64() * 2 <= b.len()
+        10 => b.len() >= 20 && 20 + be32(b, 16).to_u64() * 2 <= b.len()
+        8 => b.len() >= 8208 && are_groups_sound(b, 8204)
+        12 | 13 => b.len() >= 16 && are_groups_sound(b, 12)
+        14 => are_variations_sound(b)
+        _ => true
+    }
+}
+
+/// Groups of characters must ascend, or going through them would take forever.
+priv fn are_groups_sound(b: [u8], at: u64) -> bool {
+    let count = be32(b, at).to_u64()
+    if at + 4 + count * 12 > b.len() { return false }
+    let next: u32 = 0
+    for i in 0..count {
+        let first = be32(b, at + 4 + i * 12)
+        let last = be32(b, at + 8 + i * 12)
+        if first < next || last < first || last > 0x10_ffff { return false }
+        next = last + 1
+    }
+    true
+}
+
+priv fn are_variations_sound(b: [u8]) -> bool {
+    let count = be32(b, 6).to_u64()
+    if b.len() < 10 || 10 + count * 11 > b.len() { return false }
+    for i in 0..count {
+        let e = 10 + i * 11
+        for k in 0..2u64 {
+            let at = be32(b, e + 3 + k * 4).to_u64()
+            if at == 0 { continue }
+            let size: u64 = if k == 0 { 4 } else { 5 }
+            if at + 4 > b.len() || at + 4 + be32(b, at).to_u64() * size > b.len() { return false }
+        }
+    }
+    true
+}
+
+/// What the parts of a glyph add up to: how deep they nest, and how many there are.
+@derive(Copy)
+priv struct Parts { depth: u32, count: u32, done: bool }
+
+@inline priv fn glyph_at(loca: [u8], long: bool, i: u64) -> u64 { if long { be32(loca, i * 4).to_u64() } else { be16(loca, i * 2).to_u64() * 2 } }
+
+priv fn check_glyphs(glyf: [u8], loca: [u8], glyphs: u32, long: bool) fails { BadFont } {
+    let width: u64 = if long { 4 } else { 2 }
+    if (glyphs.to_u64() + 1) * width > loca.len() { fail BadFont { } }
+    let composites: Vec<u32> = []
+    let from = glyph_at(loca, long, 0)
+    for g in 0..glyphs {
+        let to = glyph_at(loca, long, g.to_u64() + 1)
+        if to < from || to > glyf.len() { fail BadFont { } }
+        if to > from {
+            let b = glyf[from..to]
+            if b.len() < 10 { fail BadFont { } }
+            let contours = be16(b, 0)
+            if contours == 0xffff { composites.push(g) }
+            else if contours > 0x7fff || !is_outline_sound(b, contours.to_u64()) { fail BadFont { } }
+        }
+        from = to
+    }
+    if composites.is_empty() { return }
+    let parts = Vec.filled(glyphs.to_u64(), Parts { depth: 0, count: 1, done: true })
+    for g in composites { parts[g.to_u64()].done = false }
+    for g in composites { let _ = count_parts(glyf, loca, long, g, 0, mut parts)? }
+}
+
+/// A glyph of `contours` lines: their ends, the hints, and flags that say how many bytes follow.
+priv fn is_outline_sound(b: [u8], contours: u64) -> bool {
+    if contours == 0 { return true }
+    let at = 10 + contours * 2
+    if at + 2 > b.len() { return false }
+    let points: u64 = 0
+    for i in 0..contours {
+        let end = be16(b, 10 + i * 2).to_u64() + 1
+        // The same end twice makes a contour of no points, which some fonts have.
+        if end < points { return false }
+        points = end
+    }
+    at += 2 + be16(b, at).to_u64()
+    let done: u64 = 0
+    let coordinates: u64 = 0
+    while done < points {
+        if at >= b.len() { return false }
+        let f = b[at].to_u32()
+        at += 1
+        let times: u64 = 1
+        if f & 8 != 0 {
+            if at >= b.len() { return false }
+            times += b[at].to_u64()
+            at += 1
+        }
+        let x: u64 = if f & 2 != 0 { 1 } else if f & 16 != 0 { 0 } else { 2 }
+        let y: u64 = if f & 4 != 0 { 1 } else if f & 32 != 0 { 0 } else { 2 }
+        coordinates += (x + y) * times
+        done += times
+    }
+    done == points && at + coordinates <= b.len()
+}
+
+/// Goes down the parts of a composite glyph. Each is counted once and remembered.
+priv fn count_parts(glyf: [u8], loca: [u8], long: bool, g: u32, depth: u32, mut parts: Vec<Parts>) -> Parts fails { BadFont } {
+    let known = parts[g.to_u64()]
+    if known.done { return known }
+    // A glyph that is a part of itself ends here too.
+    if depth >= MAX_NESTED { fail BadFont { } }
+    let i = g.to_u64()
+    let b = glyf[glyph_at(loca, long, i)..glyph_at(loca, long, i + 1)]
+    let at: u64 = 10
+    let sum = Parts { depth: 0, count: 0, done: true }
+    loop {
+        if at + 4 > b.len() { fail BadFont { } }
+        let flags = be16(b, at)
+        let part = be16(b, at + 2)
+        if part.to_u64() >= parts.len() { fail BadFont { } }
+        at += if flags & 1 != 0 { 8 } else { 6 }
+        if flags & 8 != 0 { at += 2 } else if flags & 0x40 != 0 { at += 4 } else if flags & 0x80 != 0 { at += 8 }
+        let p = count_parts(glyf, loca, long, part, depth + 1, mut parts)?
+        sum.depth = std.num.max(sum.depth, p.depth + 1)
+        sum.count += p.count
+        if at > b.len() || sum.depth > MAX_NESTED || sum.count > MAX_PARTS { fail BadFont { } }
+        if flags & 0x20 == 0 {
+            // A program for hints may follow.
+            if flags & 0x100 != 0 && at + 2 + be16(b, at).to_u64() > b.len() { fail BadFont { } }
+            parts[i] = sum
+            return sum
+        }
+    }
+}
+
+/// Where the items of a CFF INDEX begin, and the position after it. `None` when it doesn't fit.
+@derive(Copy)
+priv struct Index { count: u64, width: u64, offsets: u64, data: u64, end: u64 }
+
+priv fn offset_at(b: [u8], at: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..width { v = v << 8 | (if at + i < b.len() { b[at + i].to_u64() } else { 0 }) }
+    v
+}
+priv fn index_at(b: [u8], at: u64) -> Option<Index> {
+    if at + 2 > b.len() { return .None }
+    let count = be16(b, at).to_u64()
+    if count == 0 { return .Some(Index { count, width: 1, offsets: at + 2, data: at + 2, end: at + 2 }) }
+    if at + 3 > b.len() { return .None }
+    let width = b[at + 2].to_u64()
+    let data = at + 3 + (count + 1) * width - 1
+    if width < 1 || width > 4 || data > b.len() || offset_at(b, at + 3, width) != 1 { return .None }
+    let last: u64 = 1
+    for i in 1..count + 1 {
+        let v = offset_at(b, at + 3 + i * width, width)
+        if v < last { return .None }
+        last = v
+    }
+    if data + last > b.len() { return .None }
+    .Some(Index { count, width, offsets: at + 3, data, end: data + last })
+}
+
+/// The indexes at the start, and one charstring for each glyph.
+priv fn is_cff_sound(b: [u8], glyphs: u32) -> bool {
+    if b.len() < 4 || b[0] != 1 || b[2] < 4 { return false }
+    let .Some(names) = index_at(b, b[2].to_u64()) else { return false }
+    let .Some(tops) = index_at(b, names.end) else { return false }
+    let .Some(strings) = index_at(b, tops.end) else { return false }
+    if names.count != 1 || tops.count != 1 || index_at(b, strings.end).is_none() { return false }
+    let at = tops.data + 1
+    let value: i64 = 0
+    let charstrings: Option<u64> = .None
+    while at < tops.end {
+        let v = b[at].to_i64()
+        at += 1
+        if v <= 21 {
+            if v == 12 { at += 1 }
+            if v == 17 && value > 0 { charstrings = .Some(value.to_u64()) }
+            value = 0
+        } else if v == 28 {
+            value = signed16(be16(b, at)).to_i64()
+            at += 2
+        } else if v == 29 {
+            value = be32(b, at).to_i64()
+            at += 4
+        } else if v == 30 {
+            while at < tops.end && b[at] & 15 != 15 && b[at] >> 4 != 15 { at += 1 }
+            at += 1
+        } else if v >= 32 && v <= 246 { value = v - 139 }
+        else if v >= 247 && v <= 254 {
+            let low = if at < b.len() { b[at].to_i64() } else { 0 }
+            value = if v <= 250 { (v - 247) * 256 + low + 108 } else { -(v - 251) * 256 - low - 108 }
+            at += 1
+        } else { return false }
+    }
+    let .Some(from) = charstrings else { return false }
+    let .Some(all) = index_at(b, from) else { return false }
+    all.count == glyphs.to_u64()
+}
+
+priv fn is_os2_sound(b: [u8]) -> bool {
+    let least: u64 = match be16(b, 0) { 0 => 68, 1 => 86, 2 | 3 | 4 => 96, _ => 100 }
+    b.len() >= least
+}
+
+priv fn is_name_sound(b: [u8]) -> bool {
+    let count = be16(b, 2).to_u64()
+    let texts = be16(b, 4).to_u64()
+    if b.len() < 6 || 6 + count * 12 > b.len() || texts > b.len() { return false }
+    for i in 0..count {
+        let e = 6 + i * 12
+        if texts + be16(b, e + 10).to_u64() + be16(b, e + 8).to_u64() > b.len() { return false }
+    }
+    true
+}
+
+priv fn is_post_sound(b: [u8], glyphs: u32) -> bool {
+    if b.len() < 32 { return false }
+    let version = be32(b, 0)
+    if version is 0x10000 | 0x30000 { return true }
+    let count = be16(b, 32).to_u64()
+    if version != 0x20000 || b.len() < 34 || count > glyphs.to_u64() || 34 + count * 2 > b.len() { return false }
+    let names: u64 = 0
+    let at = 34 + count * 2
+    while at < b.len() {
+        at += 1 + b[at].to_u64()
+        if at <= b.len() { names += 1 }
+    }
+    for i in 0..count {
+        let k = be16(b, 34 + i * 2).to_u64()
+        if k >= 258 && k - 258 >= names { return false }
+    }
+    true
+}
+
+/// Only the form that Windows knows.
+priv fn is_kern_sound(b: [u8]) -> bool {
+    if b.len() < 4 || be16(b, 0) != 0 { return false }
+    let at: u64 = 4
+    for _i in 0..be16(b, 2) {
+        if at + 6 > b.len() { return false }
+        if be16(b, at + 4) >> 8 != 0 { return false }
+        let pairs = be16(b, at + 6).to_u64()
+        // More pairs than the length can say are common, so the number of pairs counts.
+        if at + 14 + pairs * 6 > b.len() { return false }
+        at = std.num.max(at + 14 + pairs * 6, at + be16(b, at + 2).to_u64())
+        if pairs > 10_920 { return at <= b.len() }
+    }
+    true
+}
+
+/// The number of axes, or 0 for a damaged table.
+priv fn axes_of(b: [u8]) -> u64 {
+    let at = be16(b, 4).to_u64()
+    let axes = be16(b, 8).to_u64()
+    let instances = be16(b, 12).to_u64()
+    let size = be16(b, 14).to_u64()
+    if b.len() < 16 || be16(b, 0) != 1 || at < 16 || be16(b, 10) != 20 || instances > 0 && size < 4 + axes * 4 { return 0 }
+    if at + axes * 20 + instances * size > b.len() { return 0 }
+    for i in 0..axes {
+        let a = at + i * 20
+        let v: [i64; 3] = [0; 3]
+        for k in 0..3u64 { v[k] = signed16(be16(b, a + 4 + k * 4)).to_i64() * 65536 + be16(b, a + 6 + k * 4).to_i64() }
+        if v[0] > v[1] || v[1] > v[2] { return 0 }
+    }
+    axes
+}
+
+/// True without a table.
+priv fn is_gvar_sound(b: [u8], axes: u64, glyphs: u32) -> bool {
+    if b.len() == 0 { return true }
+    let shared = be16(b, 6).to_u64()
+    let long = be16(b, 14) & 1 != 0
+    let data = be32(b, 16).to_u64()
+    if b.len() < 20 || be16(b, 0) != 1 || be16(b, 4).to_u64() != axes || be16(b, 12) != glyphs { return false }
+    if be32(b, 8).to_u64() + shared * axes * 2 > b.len() || data > b.len() { return false }
+    if 20 + (glyphs.to_u64() + 1) * (if long { 4 } else { 2 }) > b.len() { return false }
+    let last: u64 = 0
+    for i in 0..glyphs.to_u64() + 1 {
+        let v = if long { be32(b, 20 + i * 4).to_u64() } else { be16(b, 20 + i * 2).to_u64() * 2 }
+        if v < last || v > b.len() - data { return false }
+        last = v
+    }
+    true
+}
+
+priv fn is_avar_sound(b: [u8], axes: u64) -> bool {
+    if b.len() == 0 { return true }
+    if b.len() < 8 || !(be16(b, 0) is 1 | 2) || be16(b, 6).to_u64() != axes { return false }
+    let at: u64 = 8
+    for _i in 0..axes {
+        if at + 2 > b.len() { return false }
+        at += 2 + be16(b, at).to_u64() * 4
+    }
+    at <= b.len()
+}

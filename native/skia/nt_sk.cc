@@ -218,7 +218,9 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
   return system_fonts()->legacyMakeTypeface(nullptr, font_style(weight, stretch, slant));
 }
 #endif
-// Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers.
+// Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers. An
+// animation can go through any number of positions, so after this many it starts over.
+constexpr size_t kMoved = 4096;
 using Position = std::vector<SkFontArguments::VariationPosition::Coordinate>;
 struct Moved { std::mutex lock; std::unordered_map<std::string, sk_sp<SkTypeface>> known; };
 Moved &moves() { static auto *m = new Moved; return *m; }
@@ -226,6 +228,7 @@ sk_sp<SkTypeface> moved(uint32_t font, const Font &f, const Position &at) {
   std::string key(reinterpret_cast<const char *>(&font), sizeof font);
   key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
   std::lock_guard l(moves().lock);
+  if (moves().known.size() >= kMoved && !moves().known.contains(key)) moves().known.clear();
   sk_sp<SkTypeface> &face = moves().known[key];
   if (!face) face = f.face->makeClone(SkFontArguments().setVariationDesignPosition({at.data(), int(at.size())}));
   if (!face) face = f.face;
@@ -241,6 +244,7 @@ sk_sp<SkTypeface> at_size(uint32_t font, const Font &f, float size) {
   static std::mutex lock;
   static auto *known = new std::unordered_map<uint64_t, sk_sp<SkTypeface>>;
   std::lock_guard l(lock);
+  if (known->size() >= kMoved && !known->contains(uint64_t(font) << 32 | bits)) known->clear();
   sk_sp<SkTypeface> &face = (*known)[uint64_t(font) << 32 | bits];
   if (!face) {
     if (CTFontRef made = CTFontCreateCopyWithAttributes(SkTypeface_GetCTFontRef(f.face.get()), size, nullptr, nullptr)) {
@@ -564,18 +568,6 @@ SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
   if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
   return r;
 }
-// Skia follows the edge of a dash more finely the larger the scale, without a limit, so thousands of them
-// on a curve can become millions of points. Beyond a scale of 1000 they keep the precision of 1000.
-void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
-  constexpr float kFinest = 1000;
-  SkMatrix m = canvas.getTotalMatrix();
-  if (!p.getPathEffect() || (!m.hasPerspective() && m.getMaxScale() <= kFinest)) return canvas.drawPath(path, p);
-  SkPathBuilder outline;
-  if (!skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(kFinest, kFinest))) return;
-  p.setPathEffect(nullptr);
-  p.setStyle(SkPaint::kFill_Style);
-  canvas.drawPath(outline.detach(), p);
-}
 struct Glyphs {
   std::vector<SkGlyphID> ids;
   std::vector<SkPoint> at;
@@ -735,10 +727,10 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
       return;
     }
   }
-  if (dashes) draw_stroke(canvas, path, paint);
+  if (dashes) nt_sk_draw_stroke(canvas, path, paint);
   else if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
   else if (alone && word(p, at) == kOval) canvas.drawOval(rect_at(p, at + 1), paint);
-  else draw_stroke(canvas, path, paint);
+  else nt_sk_draw_stroke(canvas, path, paint);
 }
 // ToEnclosingClipRect in cc.
 void clip_outward(SkCanvas &canvas, const SkRect &r) {
@@ -870,6 +862,34 @@ void draw_wave(SkCanvas &canvas, const SkRect &r, float shift, float length, flo
   canvas.translate(r.x() - shift, r.y());
   canvas.drawRect(SkRect::MakeXYWH(shift, 0, r.width(), r.height()), paint);
 }
+// To blur a tile, Skia needs all that lies up to 3 sigma around it, and for blurs inside of blurs the sum
+// of them, in memory and on every side. A page can have any number of those, so blurs that work on each
+// other look no further than this many device px together, which is one of the widest that Skia makes.
+// What would be blurred more is an even smear already.
+constexpr float kMostReach = 1600, kWidestSigma = 532;
+// How far the filters around what is being drawn may still look, for the save counts where that changed.
+struct LeftToLook {
+  struct Level { int saves; float left; };
+  std::vector<Level> levels;
+  float left() const { return levels.empty() ? kMostReach : levels.back().left; }
+};
+thread_local LeftToLook reaching;
+// Device px of one px at the middle of `r`.
+float scale_near(const SkMatrix &m, const SkRect &r) {
+  if (!m.hasPerspective()) return m.getMaxScale();
+  SkPoint c = r.center(), at = m.mapPoint(c), x = m.mapPoint({c.x() + 1, c.y()}), y = m.mapPoint({c.x(), c.y() + 1});
+  return std::max(SkPoint::Distance(at, x), SkPoint::Distance(at, y));
+}
+// Cuts a sigma of filters to what `left` allows, and takes that from it.
+float bounded(float sigma, float scale, float &left) {
+  if (!std::isfinite(scale)) return 0;
+  if (!(sigma > 0) || !(scale > 0)) return sigma;
+  float wants = std::min(sigma * scale, kWidestSigma) * 3;
+  if (wants > left) sigma = left / 3 / scale;
+  left = std::max(left - wants, 0.f);
+  return sigma;
+}
+
 // As cc's render_surface_filters.cc.
 // As Blink's fe_*.cc build cc's paint filters, which are these.
 sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_sp<SkImageFilter> &source) {
@@ -918,7 +938,7 @@ sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_s
   }
   return made.back();
 }
-sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
+sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n, float scale, float &left) {
   sk_sp<SkImageFilter> f;
   while (i < n) {
     uint32_t kind = word(p, i++);
@@ -932,9 +952,13 @@ sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
     memcpy(v, p + i * 4, kFilterWords[kind] * 4);
     switch (kind) {
       case kMatrix: f = SkImageFilters::ColorFilter(SkColorFilters::Matrix(v), std::move(f)); break;
-      case kBlur: f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f)); break;
+      case kBlur:
+        v[0] = bounded(v[0], scale, left);
+        f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f));
+        break;
       case kLightness: f = SkImageFilters::ColorFilter(SkLumaColorFilter::Make(), std::move(f)); break;
       default: {
+        v[2] = bounded(v[2], scale, left);
         auto make = [&](auto shadow_of) { f = shadow_of(v[0], v[1], v[2], v[2], color_of(word(p, i + 3)), nullptr, std::move(f)); };
         if (kind == kDropShadow) make([](auto... a) { return SkImageFilters::DropShadow(std::move(a)...); });
         else make([](auto... a) { return SkImageFilters::DropShadowOnly(std::move(a)...); });
@@ -1015,7 +1039,10 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     // Only the compositor puts a sheet on tiles. See `draw_sheet`.
     case kSave: case kSheet: canvas.save(); break;
-    case kRestore: canvas.restore(); break;
+    case kRestore:
+      canvas.restore();
+      if (!reaching.levels.empty() && canvas.getSaveCount() <= reaching.levels.back().saves) reaching.levels.pop_back();
+      break;
     case kTransform:
       canvas.concat(SkMatrix::MakeAll(number(p, 0), number(p, 2), number(p, 4), number(p, 1), number(p, 3), number(p, 5), 0, 0, 1));
       break;
@@ -1039,7 +1066,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       canvas.drawPath(path_at(p, 2, n, word(p, 1) & ~kFillSharp), paint);
       break;
     }
-    case kStrokePath: draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
+    case kStrokePath: nt_sk_draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
     case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
@@ -1086,8 +1113,9 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       SkAutoCanvasRestore restore(&canvas, true);
       SkRect seen = whole_px(canvas.getTotalMatrix(), rect_at(p, 0));
       canvas.clipRRect(rrect_at(p, 4), true);
+      float left = reaching.left();
       sk_sp<SkImageFilter> source = SkImageFilters::Crop(seen, SkTileMode::kMirror, nullptr);
-      sk_sp<SkImageFilter> f = SkImageFilters::Compose(filters_at(p, 17, n), std::move(source));
+      sk_sp<SkImageFilter> f = SkImageFilters::Compose(filters_at(p, 17, n, scale_near(canvas.getTotalMatrix(), rect_at(p, 0)), left), std::move(source));
       SkPaint paint;
       paint.setAlphaf(number(p, 16));
       canvas.saveLayer(SkCanvas::SaveLayerRec(&seen, &paint, f.get(), 0));
@@ -1100,7 +1128,11 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       SkPaint paint;
       // Skia starts the layer of a color filter elsewhere than that of an image filter, which shows in dither.
       if (op == kFilterLayer && n == 7 && word(p, 6) == kLightness) paint.setColorFilter(SkLumaColorFilter::Make());
-      else if (op == kFilterLayer) paint.setImageFilter(filters_at(p, 6, n));
+      else if (op == kFilterLayer) {
+        float left = reaching.left();
+        paint.setImageFilter(filters_at(p, 6, n, scale_near(canvas.getTotalMatrix(), bounds), left));
+        reaching.levels.push_back({canvas.getSaveCount(), left});
+      }
       paint.setAlphaf(number(p, 0));
       paint.setBlendMode(kBlends[word(p, 1)]);
       canvas.saveLayer(&bounds, &paint);
@@ -1207,7 +1239,11 @@ class LongPath {
       SkPaint pen;
       set_pen(pen, p_);
       SkPathBuilder outline;
-      skpathutils::FillPathWithPaint(path_, pen, &outline, nullptr, m_);
+      // As in nt_sk_draw_stroke, which has the reasons.
+      SkRect r = path_.getBounds();
+      float finest = nt_sk_finest(path_, pen);
+      if (finest > 0 && pen.getStrokeWidth() >= std::max(r.width(), r.height()) * 0x1p-23f)
+        skpathutils::FillPathWithPaint(path_, pen, &outline, nullptr, m_.getMaxScale() <= finest ? m_ : SkMatrix::Scale(finest, finest));
       path_ = outline.detach();
     });
     return path_;
@@ -1622,7 +1658,8 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   if (!canvas) return false;
   // Sheets and planes draw parts of their own in between.
   SkIPoint around = std::exchange(drawing_corner, {int32_t(x), int32_t(y)});
-  auto leave = [&](bool ok) { drawing_corner = around; return ok; };
+  auto levels = std::exchange(reaching.levels, {});
+  auto leave = [&](bool ok) { drawing_corner = around; reaching.levels = std::move(levels); return ok; };
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->concat(to);
   Cull cull(*canvas);
@@ -1920,6 +1957,30 @@ bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
   if (f) *out = sized(*f, size);
   return f != nullptr;
+}
+// Skia follows the edge of a line more finely the larger the scale, without a limit. Thousands of dashes on
+// a curve can become millions of points, and so can one curve of a billion px.
+float nt_sk_finest(const SkPath &path, const SkPaint &p) {
+  constexpr float kFinestDash = 1000, kLargest = 4e6f;
+  SkRect r = path.getBounds();
+  float size = std::max({r.width(), r.height(), p.getStrokeWidth()});
+  return std::min(p.getPathEffect() ? kFinestDash : INFINITY, kLargest / size);
+}
+void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
+  float finest = nt_sk_finest(path, p);
+  SkMatrix m = canvas.getTotalMatrix();
+  // Under perspective Skia takes 1.
+  if ((m.hasPerspective() ? 1 : m.getMaxScale()) <= finest && !(p.getPathEffect() && m.hasPerspective())) return canvas.drawPath(path, p);
+  // Its two sides are the same floats, so Skia never finds them exact enough.
+  if (SkRect r = path.getBounds(); p.getStrokeWidth() < std::max(r.width(), r.height()) * 0x1p-23f && !p.getPathEffect()) {
+    p.setStrokeWidth(0);
+    return canvas.drawPath(path, p);
+  }
+  SkPathBuilder outline;
+  if (!(finest > 0) || !skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(finest, finest))) return;
+  p.setPathEffect(nullptr);
+  p.setStyle(SkPaint::kFill_Style);
+  canvas.drawPath(outline.detach(), p);
 }
 
 extern "C" {
