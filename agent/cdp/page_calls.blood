@@ -33,9 +33,21 @@ priv fn milestone(t: Tab, m: Milestone) -> str {
 
 priv fn is_for_v8(method: view str) -> bool { ["Runtime.", "Debugger.", "Profiler.", "HeapProfiler.", "Console."].any({ d => method.starts_with(d) }) }
 
+/// The parameters of setUserAgentOverride.
+fn Server.read_agent(mut s: Server, t: u64, p: std.json.Cursor) fails { Refusal } {
+    let agent = text_param(p, "userAgent")?
+    let hints = read_hints(p)?
+    if agent.is_empty() && hints.is_some() { fail refuse_with("Empty userAgent invalid with userAgentMetadata provided") }
+    s.tabs[t].network.user_agent = move agent
+    s.tabs[t].network.platform = text_or_empty(p, "platform")?
+    s.tabs[t].network.hints = move hints
+    s.tabs[t].network.languages = text_or_empty(p, "acceptLanguage")?
+}
+
 fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -> Reply fails { Refusal } {
     let page = s.sessions[i].page
     let .Some(t) = s.tab_at(page) else { fail refuse_with("Target closed") }
+    if s.tabs[t].is_service { s.hear_from(i, s.tabs[t].ready) }
     if r.method == "Runtime.runIfWaitingForDebugger" {
         s.sessions[i].waits = false
         s.let_go(page)
@@ -44,10 +56,13 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
     if is_for_v8(r.method) {
         // V8 answers these itself, under the driver's own id, and reads the parameters itself.
         let number = s.sessions[i].number
+        if r.method == "Runtime.addBinding" { s.command(page, .Binding { name: text_param(params_of(bytes), "name")? }) }
+        if r.method == "Runtime.disable" { s.sessions[i].contexts = .Unknown }
         s.ask(r, link, page, .Inspect { session: number, message: std.text.from_utf8_slice(bytes) ?? "" }, .Inspected)
         return .Later
     }
     let p = params_of(bytes)
+    if s.tabs[t].is_service { return s.service_call(link, i, t, r, p)? }
     match r.method {
         "Page.enable" => {
             s.sessions[i].page_events = true
@@ -167,8 +182,9 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Page.captureScreenshot" => {
             let name = text_or_empty(p, "format")?
             let format: nt.proto.PictureFormat = match name.clone() { "jpeg" => .Jpeg, "webp" => .Webp, "" | "png" => .Png, _ => { fail refuse_with("Invalid image format") } }
-            let quality = count_or(p, "quality", 80)?
-            if quality > 100 { quality = 80 }
+            let wanted = number_or(p, "quality", 80.0)?
+            if wanted.floor() != wanted { fail bad("quality") }
+            let quality: u32 = if wanted >= 0.0 && wanted <= 100.0 { wanted.to_u32() } else { 80 }
             let clip: Option<nt.proto.Box> = .None
             let scale = 1.0
             let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("clip")
@@ -179,6 +195,12 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
                 scale = number_or(c, "scale", 1.0)?
             }
             s.ask(r, link, page, .Capture { clip, scale, format, quality }, .Blob)
+            .Later
+        }
+
+        "Page.printToPDF" => {
+            let how = printing_of(p)?
+            s.ask(r, link, page, .Print { how }, if text_or_empty(p, "transferMode")? == "ReturnAsStream" { .Stream } else { .Blob })
             .Later
         }
 
@@ -246,13 +268,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
         "Emulation.setUserAgentOverride" | "Network.setUserAgentOverride" => {
-            let agent = text_param(p, "userAgent")?
-            let hints = read_hints(p)?
-            if agent.is_empty() && hints.is_some() { fail refuse_with("Empty userAgent invalid with userAgentMetadata provided") }
-            s.tabs[t].network.user_agent = move agent
-            s.tabs[t].network.platform = text_or_empty(p, "platform")?
-            s.tabs[t].network.hints = move hints
-            s.tabs[t].network.languages = text_or_empty(p, "acceptLanguage")?
+            s.read_agent(t, p)?
             s.ask(r, link, page, s.settings(t), .Empty)
             .Later
         }
@@ -538,9 +554,12 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
         if w.wanted is .Sheets { asked: false } | .Changes { return }
         // A document that can't load is an answer of its own.
         if w.wanted is .Navigated { .. } && failure.code is "load_failed" | "download" {
-            let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
-            if failure.code == "download" { return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)},\"isDownload\":true}") }
-            return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)}}")
+            let (frame, loader) = match s.tab_at(s.page_of(w.link, w.session)) {
+                .Some(t) => (s.tabs[t].id.clone(), if s.tabs[t].loading > 0 { "\"loaderId\":\"${loader_of(s.tabs[t], s.tabs[t].loading)}\"," } else { "" })
+                .None => ("", "")
+            }
+            if failure.code == "download" { return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",$loader\"errorText\":${quoted(failure.message)},\"isDownload\":true}") }
+            return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",$loader\"errorText\":${quoted(failure.message)},\"isDownload\":false}")
         }
         // The hint says what to do, which a driver of this domain can't know from Chromium.
         let words = if w.wanted is .SignedIn && !failure.hint.is_empty() { "${failure.code}: ${failure.message}. ${failure.hint}" } else if failure.code == "crashed" { "Target crashed" } else { failure.message.clone() }
@@ -555,6 +574,14 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             let out = std.bytes.Bytes.new()
             write_blob(mut out, w.id, w.session, r.blob)
             s.send(w.link, move out)
+        }
+        .Stream => {
+            s.last_stream += 1
+            let id = "${s.last_stream}"
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(r.blob)
+            s.streams.push(Stream { id: id.clone(), link: w.link, bytes, at: 0 })
+            s.answer_with(w.link, w.id, w.session, "{\"data\":\"\",\"stream\":\"$id\"}")
         }
         .Navigated { frame } => {
             let .Some(t) = s.tab_at(s.page_of(w.link, w.session)) else { return }
@@ -726,7 +753,7 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             s.emit_page(e.page, "Page.frameStartedNavigating", "{\"frameId\":\"$id\",\"url\":${quoted(url)},\"loaderId\":\"$loader\",\"navigationType\":\"differentDocument\"}")
             s.emit_page(e.page, "Page.frameStartedLoading", "{\"frameId\":\"$id\"}")
         }
-        .Committed { document, url, mime } => {
+        .Committed { document, url, mime, stays } => {
             s.tabs[t].document = document
             s.tabs[t].loading = 0
             s.tabs[t].url = url.clone()
@@ -735,6 +762,12 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             // They went with the old document.
             s.tabs[t].frames = []
             s.worlds.retain({ w => w.page != e.page || w.frame == 0 })
+            // As in Chromium, before the news of the new document: Playwright uses the main context it knows of at once.
+            for i in 0..s.sessions.len() {
+                if stays || s.sessions[i].page != e.page || s.sessions[i].contexts != .Told { continue }
+                s.sessions[i].contexts = .Cleared
+                s.emit(i, "Runtime.executionContextsCleared", "{}")
+            }
             s.pass(t, .Init, e.at)
             let frame = frame_info(s.tabs[t])
             s.emit_page(e.page, "Page.frameNavigated", "{\"frame\":$frame,\"type\":\"Navigation\"}")
@@ -794,9 +827,9 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
                 s.send(s.sessions[i].link, move out)
             }
         }
-        .AsksFiles { node, generation, many } => {
+        .AsksFiles { frame, node, generation, many } => {
             let mode = if many { "selectMultiple" } else { "selectSingle" }
-            s.emit_page(e.page, "Page.fileChooserOpened", "{\"frameId\":\"$id\",\"mode\":\"$mode\",\"backendNodeId\":${number_of(node, generation)}}")
+            s.emit_page(e.page, "Page.fileChooserOpened", "{\"frameId\":\"${frame_id(s.tabs[t], frame)}\",\"mode\":\"$mode\",\"backendNodeId\":${number_of(node, generation)}}")
         }
         .DragStarted { session, items, allowed } => {
             let list = ""
@@ -815,9 +848,13 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
         .Inspected { session, message } => {
             for i in 0..s.sessions.len() {
                 if s.sessions[i].number != session { continue }
-                let in_page = s.sessions[i].worker == 0
+                let in_page = s.sessions[i].worker == 0 && !s.tabs[t].is_service
                 let frame: u32 = 0
-                if in_page && message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { frame = s.learn_world(e.page, message) }
+                if in_page && message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") {
+                    frame = s.learn_world(e.page, message)
+                    s.sessions[i].contexts = .Told
+                }
+                if s.sessions[i].contexts == .Cleared && message.starts_with("{\"method\":\"Runtime.executionContextDestroyed\"") { return }
                 if message.starts_with("{\"id\":") { s.inspected(i, message) }
                 let out = std.bytes.Bytes.new()
                 write_inspected(mut out, s.sessions[i].id, message, if in_page { frame_id(s.tabs[t], frame) } else { "" })
@@ -838,6 +875,12 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             s.emit_page(e.page, "Page.javascriptDialogOpening", "{\"url\":${quoted(url)},\"frameId\":\"$id\",\"message\":${quoted(message)},\"type\":\"$name\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(start)}}")
         }
         .Opened { .. } => s.open_tab(t, e.kind)
+        .ServiceOpened { page, url, waits } => s.open_service(t, page, url, waits)
+        .ServiceBegan => {
+            s.tabs[t].ready = true
+            for i in 0..s.sessions.len() { if s.sessions[i].page == e.page && s.sessions[i].awake { s.tell_ready(i) } }
+        }
+        .ServiceClosed => s.close_tab(t)
         .Left => s.close_tab(t)
         .Crashed { .. } => {
             s.tabs[t].dialog = .None
