@@ -98,6 +98,10 @@ said, good = a.tool("video", path="clip.mp4")
 a.tool("advance", ms=500)
 said2, good2 = a.tool("video")
 check("a recording is written", good and good2 and (work / "clip.mp4").exists(), f"{said} {said2}")
+if is_mac:
+    # Reading one back takes another part of the system than writing it.
+    said, good = a.tool("video", path="clip.mp4", baseline="clip.mp4")
+    check("a recording is read back", good, said)
 said, good = a.tool("open", url=f"http://127.0.0.1:{server.server_port}/")
 check("a local server is reached", good and "served" in said, said)
 if "--online" in sys.argv:
@@ -105,6 +109,10 @@ if "--online" in sys.argv:
     check("a public server's certificate is accepted", good, said)
 
 if is_mac:
+    # The loader prints this for a program that accepts orders from its environment. Those could also name
+    # a library to load.
+    r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
+    check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
     said, good = a.tool("open", url=str(outside / "private.html"))
     check("a file elsewhere stays closed", not good, said)
     said, good = a.tool("open", url="/private/etc/zshrc")

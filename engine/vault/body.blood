@@ -64,7 +64,7 @@ pub fn swap(mut body: Vec<u8>, content_type: view str, stand_in: view str, real:
             form_escaped(real)
         }
         .Multipart => {
-            if at < 4 || body[at - 4..at] != std.bytes.of_str("\r\n\r\n")[..] || !starts_at(body, end, std.bytes.of_str("\r\n--")) { return .Hidden }
+            if !is_part(body, content_type, at, end) { return .Hidden }
             std.bytes.of_str(real)
         }
         .Json => {
@@ -78,6 +78,37 @@ pub fn swap(mut body: Vec<u8>, content_type: view str, stand_in: view str, real:
     out.push_bytes(body[end..])
     body = move out
     .Done
+}
+
+/// What stands between the parts of a multipart body, or `None` if servers could disagree about that.
+priv fn boundary_of(content_type: view str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(content_type.to_owned())
+    let name = "boundary="
+    let at = lower.find(name) ?? lower.len()
+    if at == lower.len() || lower[at + 1..].contains("boundary") { return .None }
+    let rest: str = content_type.to_owned()[at + name.len()..].clone()
+    let text: str = rest.split(";")[0].trim()
+    if text.len() > 2 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len() - 1].clone() }
+    if text.is_empty() || text.contains("\"") || text.contains("\\") { .None } else { .Some(text) }
+}
+
+/// Whether `at` to `end` is the whole content of a part. A text field can hold empty lines and dashes too,
+/// so this goes from one boundary to the next, as servers do.
+priv fn is_part(body: [u8], content_type: view str, at: u64, end: u64) -> bool {
+    let .Some(boundary) = boundary_of(content_type) else { return false }
+    let between = std.bytes.of_str("\r\n--$boundary")
+    // The first has no line before it.
+    if !starts_at(body, 0, between[2..]) { return false }
+    let from = between.len() - 2
+    while from < at {
+        let blank = std.bytes.of_str("\r\n\r\n")
+        let content = find(body, blank, from) + blank.len()
+        if content > at { return false }
+        let next = find(body, between, content)
+        if content == at { return next == end && next < body.len() }
+        from = next + between.len()
+    }
+    false
 }
 
 /// Whether the text from `at` to `end` is a string of its own in a JSON text, and not a name.
@@ -127,43 +158,127 @@ priv fn json_escaped(s: view str) -> Vec<u8> {
 
 // Echoes
 
-priv fn html_escaped(s: view str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for c in std.bytes.of_str(s) {
-        match c {
-            '&' => out.push_bytes(std.bytes.of_str("&amp;"))
-            '<' => out.push_bytes(std.bytes.of_str("&lt;"))
-            '>' => out.push_bytes(std.bytes.of_str("&gt;"))
-            '"' => out.push_bytes(std.bytes.of_str("&quot;"))
-            '\'' => out.push_bytes(std.bytes.of_str("&#39;"))
-            _ => out.push(c)
-        }
+/// The character that a number in `radix` names at `at`, and where the number ends.
+priv fn number_at(bytes: [u8], at: u64, radix: u32, most: u64) -> (u32, u64) {
+    let n: u32 = 0
+    let i = at
+    while i < bytes.len() && i < at + most {
+        let digit = std.enc.HEX_VALUES[bytes[i].to_u64()].to_u32()
+        if digit >= radix { break }
+        n = n * radix + digit
+        i += 1
     }
-    out
+    (n, i)
 }
 
-/// Puts `stand_in` back where a server repeats the password, plain or escaped as forms, JSON or HTML do it.
-/// Returns how often. A server that packs it in another way gets past this.
-pub fn hide_echo(mut bytes: Vec<u8>, real: view str, stand_in: view str) -> u64 {
-    if real.is_empty() { return 0 }
-    let forms: Vec<Vec<u8>> = []
-    for f in move [std.bytes.of_str(real), form_escaped(real), json_escaped(real), html_escaped(real)].to_vec() { if !forms.contains(f) { forms.push(f) } }
-    let token = std.bytes.of_str(stand_in)
-    let count: u64 = 0
-    for f in forms {
-        let at = find(bytes, f, 0)
-        if at == bytes.len() { continue }
-        let out: Vec<u8> = []
-        let from: u64 = 0
-        while at < bytes.len() {
-            count += 1
-            out.push_bytes(bytes[from..at])
-            out.push_bytes(token)
-            from = at + f.len()
-            at = find(bytes, f, from)
-        }
-        out.push_bytes(bytes[from..])
-        bytes = move out
+/// `\u00e9` or `\xe9`, and a pair of the first kind for characters beyond 65535.
+priv fn escaped_at(bytes: [u8], at: u64) -> Option<(u32, u64)> {
+    if at + 2 > bytes.len() || bytes[at] != '\\' { return .None }
+    let size: u64 = if bytes[at + 1] == 'u' { 4 } else if bytes[at + 1] == 'x' { 2 } else { return .None }
+    let (n, end) = number_at(bytes, at + 2, 16, size)
+    if end != at + 2 + size { return .None }
+    if n < 0xd800 || n > 0xdbff || !starts_at(bytes, end, [92u8, 117u8]) { return .Some((n, end)) }
+    let (low, last) = number_at(bytes, end + 2, 16, 4)
+    if last != end + 6 || low < 0xdc00 || low > 0xdfff { return .Some((n, end)) }
+    .Some((0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00), last))
+}
+
+/// A character reference of HTML. Of those with names only the ones that every escaping function writes.
+priv fn reference_at(bytes: [u8], at: u64) -> Option<(u32, u64)> {
+    if at + 3 > bytes.len() || bytes[at] != '&' { return .None }
+    if bytes[at + 1] == '#' {
+        let is_hex = bytes[at + 2] == 'x' || bytes[at + 2] == 'X'
+        let from = if is_hex { at + 3 } else { at + 2 }
+        let (n, end) = number_at(bytes, from, if is_hex { 16u32 } else { 10u32 }, 7)
+        return if end > from && end < bytes.len() && bytes[end] == ';' { .Some((n, end + 1)) } else { .None }
     }
+    for (name, c) in [("&amp;", 38u32), ("&lt;", 60u32), ("&gt;", 62u32), ("&quot;", 34u32), ("&apos;", 39u32)] {
+        let text = std.bytes.of_str(name)
+        if starts_at(bytes, at, text) { return .Some((c, at + text.len())) }
+    }
+    .None
+}
+
+/// `%C3%A9`, in either case. `None` when the bytes are others.
+priv fn after_percent(bytes: [u8], at: u64, want: [u8]) -> Option<u64> {
+    let i = at
+    for w in want {
+        if i >= bytes.len() || bytes[i] != '%' { return .None }
+        let (n, end) = number_at(bytes, i + 1, 16, 2)
+        if end != i + 3 || n != w.to_u32() { return .None }
+        i = end
+    }
+    .Some(i)
+}
+
+/// A character of the password, and its bytes in UTF-8.
+priv struct Letter { code: u32, bytes: Vec<u8> }
+
+/// Adds every place where a way to write `l` at `at` ends.
+priv fn ends_of(bytes: [u8], at: u64, l: Letter, mut out: Vec<u64>) {
+    let found: Vec<u64> = []
+    if starts_at(bytes, at, l.bytes) { found.push(at + l.bytes.len()) }
+    if l.code == 32 && starts_at(bytes, at, [43u8]) { found.push(at + 1) }
+    if after_percent(bytes, at, l.bytes) is .Some(end) { found.push(end) }
+    // Pages in the old encoding of Western Europe.
+    if l.code > 127 && l.code < 256 {
+        let one = [l.code.to_u8()]
+        if starts_at(bytes, at, one) { found.push(at + 1) }
+        if after_percent(bytes, at, one) is .Some(end) { found.push(end) }
+    }
+    // JSON may put a backslash before a slash, and JavaScript before any sign.
+    let is_sign = l.code < 128 && !(l.code >= 48 && l.code <= 57 || l.code | 32 >= 97 && l.code | 32 <= 122)
+    if is_sign && at < bytes.len() && bytes[at] == '\\' && starts_at(bytes, at + 1, l.bytes) { found.push(at + 2) }
+    if escaped_at(bytes, at) is .Some((c, end)) && c == l.code { found.push(end) }
+    if reference_at(bytes, at) is .Some((c, end)) && c == l.code { found.push(end) }
+    for f in found { if !out.contains(f) { out.push(f) } }
+}
+
+/// Where the longest way to write the password at `at` ends. Each character may be written in its own way.
+priv fn echo_at(bytes: [u8], at: u64, letters: [Letter]) -> Option<u64> {
+    let ends: Vec<u64> = [at]
+    for l in letters {
+        let next: Vec<u64> = []
+        for e in ends { ends_of(bytes, e, l, mut next) }
+        if next.is_empty() { return .None }
+        ends = move next
+    }
+    let last: u64 = 0
+    for e in ends { last = std.num.max(last, e) }
+    .Some(last)
+}
+
+/// Puts `stand_in` back where a server repeats the password, plain or escaped as forms, JSON, JavaScript or
+/// HTML do it. Returns how often. A server that packs it in another way gets past this.
+pub fn hide_echo(mut bytes: Vec<u8>, real: view str, stand_in: view str) -> u64 {
+    let letters: Vec<Letter> = []
+    for c in real.chars() {
+        let code: u32 = c
+        letters.push(Letter { code, bytes: std.bytes.of_str(std.text.from_scalar(code)) })
+    }
+    if letters.is_empty() { return 0 }
+    let (first, old) = (letters[0].bytes[0], letters[0].code)
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        // Most bytes can't begin it.
+        if b == first || b == '%' || b == '\\' || b == '&' || b == '+' || b > 127 && b.to_u32() == old {
+            if echo_at(bytes, at, letters) is .Some(end) {
+                count += 1
+                out.push_bytes(bytes[from..at])
+                out.push_bytes(std.bytes.of_str(stand_in))
+                from = end
+                at = end
+                continue
+            }
+        }
+        at += 1
+    }
+    if count == 0 { return 0 }
+    out.push_bytes(bytes[from..])
+    bytes = move out
     count
 }

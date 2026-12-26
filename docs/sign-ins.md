@@ -46,7 +46,7 @@ sequenceDiagram
 The password exists in one small process, for one request. The process that runs page scripts, V8 and the
 image decoders never receives it, so **even a page that takes over that process can't read it.** Nothing has
 to be redacted, because `evaluate`, `input.value`, screenshots, the request record, CDP events and a crash
-report of the page's process have nothing to leak.
+report of the page's process have nothing to leak. Outlines and pictures show dots, and `evaluate` reads the stand-in.
 
 This also decides what a stolen stand-in is worth. Sent to another site, it is twenty-four meaningless
 characters.
@@ -64,8 +64,14 @@ All of these must hold. Otherwise the request fails with a reason, and the stand
 4. It is the **whole value** of a form field, a multipart part or a JSON string. The keeper decodes the body,
    so that the real password is escaped as that format needs. `comment=my+password+is+Nt1-…` is refused.
 5. It is young, at most 5 minutes old, and goes to the same path as the first time.
+6. A page at an origin of the secret sends it. A stranger's page that got hold of a stand-in can't have it sent from there.
 
 A redirect is a new request and passes the same test, so a `307` to another site forwards the stand-in.
+
+The keeper takes nothing from the pages' process as it comes. It writes the address anew as it understood it, because
+libcurl and browsers read `https://a.test\@b.test/` as two different hosts. It leaves out headers such as `Host`,
+`Content-Length` and `Range`, which would move the request, cut it in two or cut an echo in parts. The answer's sizes are those
+after hiding, since the real ones tell how long a password is. Two requests can't have the same number.
 
 ### What does this cost?
 
@@ -98,7 +104,7 @@ gets a socket of its own: contexts never change their lane, so nothing else woul
 
 ```text
 $ nosferatab vault add okta --origin https://acme.okta.com --user sam@acme.test
-Password for okta (not shown):
+Password for okta, to be used on https://acme.okta.com only (not shown):
 Key for one-time codes, or Enter for none (not shown):
 Saved. Agents can use it as "okta" on https://acme.okta.com only.
 ```
@@ -131,29 +137,35 @@ this protects from other users only.
 ### Who may use what?
 
 `nosferatab mcp --secrets okta,github`. Without the flag there is no keeper and no secret. The person who
-registers the server decides, in one place, and it costs the agent no context.
+registers the server decides, in one place. Without the flag it costs the agent no context, and with it about 510 bytes of the tool list.
 
 ### When is the person asked?
 
 `--secrets` says yes in advance, and an agent with a shell can write that flag itself. So the keeper asks too, with
-Touch ID or the Mac's password. This is a plan, not built yet:
+Touch ID or the Mac's password. This is built, and not yet tried with a person:
 
 | The secret is for | Asked by default | Why |
 |---|---|---|
 | Loopback origins only | Never | Test accounts on the person's own machine, and tests must run with nobody there |
-| Anything else | At the first password that a browser session sends to an origin | One question for one sign-in, at the moment that it says something: "Sign in to acme.okta.com with okta?" |
+| Anything else | At the first password that a browser session sends to a place, which is an origin and a path | One question for one sign-in, at the moment that it says something: "Sign in at https://acme.okta.com/idp/idx/identify with okta?" |
 | Anything, stored with `--ask always` | Each time it is sent | For accounts that can do harm |
 
 - The keeper asks when the password is about to leave, not when a field is filled, so the question names the real address.
-- The rule is sealed in the vault. Making it weaker asks as well.
-- If nobody answers within a minute, the agent gets `needs_person` and can go on with other work.
+- A yes holds for that path alone. The same server may keep what is sent to `/profile` and show it on the next page, so
+  `/profile` is another question.
+- The rule is sealed in the vault. To change it, the secret has to be stored again, which needs the password itself.
+- If nobody answers within a minute, or the person says no, the agent gets `needs_person` and can go on with other work.
+  What was filled is worthless from then on, so a page can't have the person asked again and again.
+- After a no, the secret rests for ten minutes in that browser. Native code that took over the pages could otherwise fill
+  it once more and ask until the person gives in.
+- Linux has no way to ask. A password for a real site is refused there, unless it was stored with `--ask never`.
 - Asking at every use by default would teach people to say yes without reading.
 - It doesn't limit what an agent does once it is signed in.
 
 **This only holds if nobody can go around our program.** Another program that wants the key gets the Keychain's prompt.
-But our builds are signed without the hardened runtime, so a shell could load a library into ours
-(`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. Builds for real passwords need the hardened runtime, with
-the exception for V8's compiler, and that has to be measured and tested on a Mac.
+But a shell could load a library into ours (`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. The hardened
+runtime of macOS stops that. `tools/sign-mac.sh` signs a build with it, and gives up only what V8's compiler needs.
+A build without it refuses to use the Keychain and says why.
 
 ### Can one signature stop the prompt after each build?
 
@@ -185,13 +197,51 @@ flowchart LR
 ```
 
 - **The password is sent once per call.** A wrong one doesn't lock the account by trying again.
+- **When is it over?** Not when one request ends: pages wait a moment, then go on. The walk judges once nothing has happened
+  for half a second, or at once when nothing can happen any more. A whole sign-in against a local server takes about 30 ms.
 - Fields are found as password managers do: `autocomplete` first, then type, then names.
 - A question it doesn't know, such as "Stay signed in?", ends the walk with what is on the page, and the
   agent goes on by itself.
-- When `open` lands on a sign-in page that a granted secret fits, its answer says so in one line.
-- **Push messages, captchas and passkeys need a person.** `nosferatab login URL --profile acme` shows the
-  page in the person's own browser, as a live picture from `127.0.0.1`, and passes on their clicks and
-  keys. What they type never passes through the agent. Passkeys don't work, since they are bound to a device's own browser.
+- When `open` lands on a sign-in page that a granted secret fits, its answer says so in one line. So does an `act` that
+  leads there. The driver asks the keeper once for the names and origins, on the first web page, and keeps them. A field for a user
+  name counts only if it is the only text field, since an address among others is more often a profile or an order.
+- **Push messages and questions that nobody foresaw need a person**, as the next part says.
+
+### What if only a person can sign in?
+
+```text
+$ nosferatab login https://shop.acme.test/ --profile acme
+Open this in your browser, sign in, and press Done:
+http://127.0.0.1:41873/5C0B…
+Saved. This browser starts with it: nosferatab mcp --profile acme
+```
+
+The person's own browser shows the page as a live picture, and passes on clicks, keys and what is pasted. A click is
+in the picture after about 10 ms. Done, Ctrl-C, or 15 minutes without a viewer save the profile and end the program. It is the
+server of `serve` in another mode, so there is no second one to keep safe.
+
+**The person's browser is full of strangers, so who can reach that address?**
+
+- **The address holds 128 random bits**, and without them there is nothing: no page, no socket, no `/json`, no DevTools.
+- **Websites can't get in.** `Host` must be the printed one, so a DNS name that points here is refused. The socket also
+  wants the page's own `Origin`. No other page can show it in a frame, and it sends no `Referer`.
+- **One viewer at a time.** A second one is refused while the first looks on.
+- **The socket takes eleven calls**: pictures, input, size, back, reload, history and the end. None runs a script, reads a cookie or
+  opens an address. The picture's page never handles anything of the site as HTML.
+- **The bar shows where the page really is** and says "Not encrypted" if it isn't `https`. That is above the picture,
+  where the site can't draw. The title beside it is the site's own words.
+
+What the person types goes to the page's process, not to the keeper, and *the site's scripts can read it*, as in any browser. It isn't written
+anywhere. An agent with a shell can start `login` itself, and then it knows the address. While the person looks on, it can't. So
+start it in your own terminal.
+
+What doesn't work yet, because the engine lacks it:
+
+- **Forms that the browser itself has to send.** Only sign-ins whose scripts send the form work.
+- **Frames**, and with them most captchas.
+- **New windows**, such as "Sign in with …" in a popup, and links with `target=_blank`. Nothing happens.
+- The list of a `<select>`, files and dialogs. The picture shows no caret, and what is copied there stays there.
+- **Passkeys** never will, since they are bound to a device's own browser.
 
 ## 5. Profiles
 
@@ -203,10 +253,14 @@ name everything is thrown away at the end, which is right for tests: a run must 
 | Question | Answer |
 |---|---|
 | What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage` and IndexedDB. Not `sessionStorage`, which belongs to a tab |
-| How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read when a page first goes there, so a large one costs others nothing |
+| How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read once, when a page first goes there and before its first script, so a large one costs others nothing |
 | When is it written? | One second after a change and at the end, only the files that changed, each replaced in one step. A crash leaves the old or the new file, never half of one |
-| Two agents with one profile? | Each works on its own copy. Saving takes a lock, reads the file again, and takes over what the other changed and this one didn't. Sites that rotate a token on each use can still sign one of them out |
-| Who opens the files? | The keeper. The page process gets the cookies of its own profile and can't open another |
+| Two agents with one profile? | Each works on its own copy. A save names the version of the file that it began with. If the file is another one by now, the keeper writes nothing and gives back what is there. The browser then keeps what it changed itself, takes the rest from the other, and tries again. That goes by cookie, by item of `localStorage`, and by whole database of IndexedDB: if both changed the same database, the one that saves last wins. Sites that rotate a token on each use can still sign one of them out |
+| Who opens the files? | The keeper. It derives the profile's key, forgets the root key, and answers only for this profile. The page process gets the cookies of its own profile and can't open another |
+| What if an origin stores more than 60 MB? | That is the most that a message to the keeper takes with its question. The browser says so on standard error and saves nothing more of this origin, so the file keeps what was saved last. Everything else goes on |
+| What if a file can't be read? | Damaged cookies stop the browser at its start. For an origin's storage, the browser says so once on standard error, gives the page an empty one, and never writes over the file. `profile remove` clears it away |
+| Who sees the storage? | Pages of the first context, as with the cookies. A new context and a browser without the profile begin empty. Workers have no `localStorage` or IndexedDB yet, and frames load no documents |
+| What does it cost? | The second process, one question at the start and one for each new origin, which a page waits for. For 5 MB that was about 15 ms on a Linux cloud machine. Saving never waits for the disk: the browser packs what changed, sends it and goes on. It packs an origin as a whole, though, so one that changes a large storage all the time pays for that each second. A browser without a profile does nothing of this |
 
 **A session cookie is nearly as good as a password.** So for a named profile, the values of `HttpOnly` cookies
 are left out of what a driver sees, CDP included, as they are for scripts. `storageState()` then returns them
@@ -286,6 +340,21 @@ Said plainly, so that nobody relies on it:
   loopback origins only passwords made for tests.
 - **An agent with a shell** can also start `nosferatab` with any stored secret and sign in with it. `--secrets`
   limits an agent that has only the tools.
+- **A page that the right server shows later.** Only the answer to the request with the password is searched for echoes. If a script
+  on the provider's page, or an agent that a page talked into it, sends the stand-in as a display name or a comment, the server
+  stores the password, and the next page shows it. A person's yes is
+  for one path, which stops this for a password that asks, if they read the path. `--path` closes it for any password.
+- **A page that its own server puts in a sandbox** (`Content-Security-Policy: sandbox`). Browsers treat it as a site of its own, and we
+  still fill a password there by its address. The server that sent the page is the one that gets the password, so nothing leaks to another.
+- **Echoes in unusual clothes.** The keeper knows the password as it is, and as forms, JSON, JavaScript, HTML and Latin-1 write it, each character
+  in its own way. A server that repeats it in Base64, UTF-16, escaped twice, in capitals or only in part gets past it.
+- **Guessing, where a server repeats what it is sent.** A script can send guesses beside the stand-in, and the right one is hidden in the answer.
+  That tests a whole password at a time and never a single letter, but many in one request, without the server's limit on wrong
+  tries. Use a password that is in no list.
+- **Other users of the same computer, with `serve`.** Websites can't reach its port, as it refuses their `Origin` and names other than
+  `localhost` in `Host`. But any program on the computer can connect, of any user, and `/json/version` tells it the address. It then drives the
+  browser and uses its secrets and its profile. `mcp` and the pipe have no port.
+- **Linux**, where pages run without a sandbox. Native code that a page took over can read the vault there.
 - **The site itself**, and whoever controls its server.
 - **An agent that is signed in** acts as that user, and can read and send whatever the user can.
 - **`--in-page` secrets**, as section 2 says.
@@ -297,27 +366,40 @@ Said plainly, so that nobody relies on it:
 |---|---|---|
 | `nt.vault` | `engine/vault`, pure Blood | Sealing, the vault and profile formats, stand-ins, swapping them in bodies, echoes, one-time codes, the keeper's messages |
 | Keychain, terminal, sandbox | `native/guard`, C | The key, reading without echo, starting the keeper and the socket to it, entering the sandbox, no core dumps |
-| Keeper | `app/keeper.blood` | The process with the passwords, with its own `Fetcher` |
+| Keeper | `app/keeper.blood`, `app/profile.blood` | The process with the passwords and the profile's files, with its own `Fetcher` |
 | `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
 | `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
-| `SignIn`, `Fill` with a secret | `agent/proto`, `agent/driver` | The commands. MCP adds `sign_in` and `act`'s `secret` |
+| `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/sign_in.blood` and `secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper` |
+| `sign_in` and `act`'s `secret` | `agent/mcp/sign_in.blood` | The tools for agents. They know the names of the granted secrets from the command line, and nothing of the keeper |
+| `login` | `app/login.blood`, `agent/cdp/viewer.blood` and `viewer_page.blood` | The command, what a viewer may ask, and the page with the live picture |
+| `Nosferatab.signIn`, `Nosferatab.fillSecret` | `agent/cdp/sign_ins.blood` | The same for drivers that speak Chrome's protocol, such as Playwright with a `CDPSession` |
 
 | Step | State |
 |---|---|
 | Vault format, stand-ins, one-time codes | Built (`engine/vault`) |
 | Keeper process and guarded requests | Built |
 | `vault` commands, Keychain | Built |
-| `fill` with a secret, `sign_in` | Next |
-| Profiles | |
+| `fill` with a secret | Built, for agents as `secret` and `part` in a step of `act` |
+| `sign_in` | Built, as a tool of `mcp` and for Chrome's protocol |
+| Profiles | Built: cookies, `localStorage` and IndexedDB (`app/profile.blood`, `agent/driver/profile.blood`, `engine/store/profile.blood`). |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
-| `login` with a live view | |
-| Asking the person, hardened runtime | Before anyone stores a real password |
+| `login` with a live view | Built, and tried with Chromium on Linux. Not yet tried on a Mac |
+| Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
+| Asking the person | Built (`app/keeper.blood`, `nt_guard_ask`), not yet tried with a person on a Mac |
 | `--in-page` | |
 
-**How it is tested:** a local identity provider (`harness/idp`) with made-up accounts, a user, password and code step, two
-apps behind it, and pages that attack: a look-alike origin, a script that sends the field elsewhere, a `307`
-to a stranger, an echo in the answer, a GET form. After each run a test searches everything that the browser put
-out, and the memory of the page's process, for the password.
+**How it is tested:** `harness/idp/check.py out/nosferatab` starts a local identity provider with a made-up account, which asks for
+a user, a password and a code, two apps behind it, and pages that attack: a look-alike origin, a script that sends the
+field elsewhere, puts it in an address, in another text or twice in one request, a `307` to a stranger, and an echo in the answer.
+It also speaks to a keeper itself, as native code in the pages' process could, with forged addresses, headers, bodies and numbers.
+The same goes through `nosferatab mcp`, with `sign_in` and with steps of `act`, and it prints the calls and bytes that an agent needed.
+Then it searches everything that the browser put out and wrote, and on Linux the memory of the pages' process, for the password. The
+same search must find it in the keeper's memory, or it would prove nothing. For profiles, an app keeps its session in `localStorage`
+and a draft in IndexedDB: the next browser has both, two at once keep each other's items, a page after a crash finds them, a new
+context doesn't, and no file of the vault holds the session or the app's address.
+
+`node harness/idp/login-check.mjs out/nosferatab` signs in at the same provider by hand, with Chromium as the person's browser, and then
+looks whether `serve` with that profile is signed in. It also tries addresses, hosts, origins and calls that must be refused.
 
 ## 9. How to think about this
 
