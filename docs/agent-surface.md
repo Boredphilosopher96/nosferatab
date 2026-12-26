@@ -30,13 +30,13 @@ All of them translate to `nt.proto.Command`.
 ## Commands for agents
 
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
-`claude mcp add nosferatab -- /path/to/nosferatab mcp`. So far it has `open`, `screenshot`, `style`,
-`layout`, `diff`, `perf`, `video`, `advance`, `run` and `close`; the rest of this table follows as the engine learns it.
+`claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
+as the engine learns it.
 
 | Tool | Answer |
 |---|---|
 | `open` | Status, title, console errors, failed requests, time to load, ledger |
-| `act` | One or more clicks, fills, key presses, scrolls. Waits until the target can be used, as Playwright does. Replies with what changed on the page |
+| `act` | A click, hover, fill, key press or scroll. Waits until the target can be used, as Playwright does. Replies with the lines of the snapshot that changed |
 | `snapshot` | The accessibility tree as an indented outline with references such as `e12` |
 | `screenshot` | A PNG of the viewport, page or one element, with `exact` or the list of gaps |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
@@ -45,9 +45,9 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
 | `perf` | Time in script, style, layout, paint; layouts forced by scripts, with the lines that read and changed the page; long tasks; heap. With `profile`, also the functions that took time and memory |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
-| `evaluate` | Runs JavaScript in the page |
+| `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves virtual time, for animations and timers |
+| `advance` | Moves page time on, for timers and animations. Replies as `act` does |
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
