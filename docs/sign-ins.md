@@ -187,7 +187,7 @@ machine code in our process. What does it reach?
 
 | It wants | Without a sandbox | With it |
 |---|---|---|
-| Passwords | Nothing. They are in the keeper | The same |
+| Passwords | Not in its own memory, but it can open the vault as the keeper does: same user, and to the Keychain the same program | No |
 | `~/.ssh`, `~/.aws`, browser profiles, other projects | Yes | No |
 | To start programs, or to stay after a restart | Yes | No |
 | The Keychain, other apps, screen, microphone | It can ask macOS | No |
@@ -205,6 +205,10 @@ door, then load anything of a page.
 - **Two ways it could fail to hold**, which tests must cover: a system service that does work on our behalf, and a descriptor that was open before the door closed.
 - If it costs more than 1 ms of the 17.5 ms start, we look for a cheaper way before we ship it, such as entering it beside V8's start.
 
+**So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's
+memory. Against machine code in the page's process it only holds together with the sandbox, which has to close
+the data folder and the Keychain. Until the sandbox is built, store only made-up passwords.
+
 The keeper gets a stricter one: its own folder, the Keychain and the network, and nothing else. It runs no
 page code and decodes no images. It turns off core dumps and refuses debuggers.
 
@@ -215,6 +219,8 @@ Said plainly, so that nobody relies on it:
 - **A program that runs as you**, with your rights, can replace `nosferatab` itself, or listen on `localhost` in place of
   your test server. An agent with a shell is such a program. The Keychain makes reading the vault visible, not impossible. Give
   loopback origins only passwords made for tests.
+- **An agent with a shell** can also start `nosferatab` with any stored secret and sign in with it. `--secrets`
+  limits an agent that has only the tools.
 - **The site itself**, and whoever controls its server.
 - **An agent that is signed in** acts as that user, and can read and send whatever the user can.
 - **`--in-page` secrets**, as section 2 says.
@@ -238,7 +244,7 @@ Said plainly, so that nobody relies on it:
 | `vault` commands, Keychain | Built |
 | `fill` with a secret, `sign_in` | Next |
 | Profiles | |
-| Sandbox, measured on Apple silicon | |
+| Sandbox, measured on Apple silicon | Before anyone stores a real password |
 | `login` with a live view | |
 | `--in-page`, `--ask` | |
 
