@@ -9,7 +9,7 @@ case "$1" in
   script) echo "$script" ;;
   rest)
     # A package is a folder of engine/, or another folder at the top.
-    git ls-files '*.blood' | xargs grep -l '^test "' | sed -E 's|^(engine/[^/]+)/.*|\1|; t; s|/.*||' | sort -u |
+    git ls-files '*.blood' | xargs grep -l '^test "' | awk -F/ '{ print $1 == "engine" ? $1 "/" $2 : $1 }' | sort -u |
       grep -vxF -f <(tr ' ' '\n' <<< "$page $script") | tr '\n' ' '
     ;;
   *) echo "part.sh: no part named $1" >&2; exit 2 ;;
