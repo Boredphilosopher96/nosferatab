@@ -24,6 +24,8 @@ enum Goal {
     Font { face: u32 }
     /// The page itself, for a row of its images.
     Image { row: u32 }
+    /// Nobody yet. The `load` event of the page doesn't wait for it.
+    Preload
 }
 
 /// Why parsing stopped.
@@ -274,7 +276,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if name == nt.base.names.STYLE || name == nt.base.names.BACKGROUND { see_inline(mut p, node) }
             if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
-            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
+            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.AS || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
             if n.name == nt.base.names.SCRIPT && name == nt.base.names.SRC && !from_parser { queue_script(mut p, node) }
             if n.name == nt.base.names.BASE { find_base(mut p) }
             if n.name == nt.base.names.META && (name == nt.base.names.NAME || name == nt.base.names.CONTENT) { read_policy(mut p, node) }
@@ -380,6 +382,7 @@ priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
     for word in std.text.split_whitespace(rel) {
         if word.eq_ignore_ascii_case("stylesheet") { sheet = true }
         if word.eq_ignore_ascii_case("alternate") { alternate = true }
+        if word.eq_ignore_ascii_case("preload") { preload(mut p, node) }
     }
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     let href = attr_or_empty(p, node, nt.base.names.HREF)
@@ -437,7 +440,7 @@ pub fn Page.request(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
     ask(mut p, url, purpose, node, .Caller)
 }
 
-priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef, goal: Goal) -> nt.net.RequestId {
+fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef, goal: Goal) -> nt.net.RequestId {
     // A URL that doesn't parse fails like a file that isn't there.
     let full = nt.net.Url.parse(url, .Some(p.base_url.clone())) ?? missing_url()
     let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.url)
@@ -451,7 +454,14 @@ priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.N
         ask.mode = .Cors
         ask.credentials = if c.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin }
     }
-    let id = p.start(move ask)
+    let id = nt.net.RequestId { raw: 0 }
+    let claimed: Option<nt.net.RequestId> = .None
+    if goal != .Preload {
+        let cors: Option<str> = .None
+        if p.doc.resolve(node) is .Some(n) { cors = cors_of(p, n) }
+        claimed = claim_preload(mut p, ask.url.without_fragment(), purpose, cors)
+    }
+    match claimed { .Some(c) => { id = c }, .None => { id = p.start(move ask) } }
     p.pending.push(Pending { id, node, purpose, goal })
     id
 }
@@ -510,6 +520,7 @@ pub fn Page.leave(mut p: Page) {
     p.owns_net = false
     p.net = nt.net.SessionRef.none()
     p.pending.clear()
+    drop_preloads(mut p)
     if p.owns_store {
         p.store.close()
         p.store = nt.store.StoreRef.none()
@@ -537,7 +548,7 @@ pub fn Page.storage(mut p: Page) -> nt.store.StoreRef {
 /// Gives up on the sheet that an element waits for.
 priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
     for x in p.pending {
-        if is_for_sheet(x.goal) && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
+        if is_for_sheet(x.goal) && x.node.node == node && !release_preload(mut p, x.id) { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
     }
     p.pending.retain({ x => !(is_for_sheet(x.goal) && x.node.node == node) })
     p.imports.broken.retain({ x => x != node })
@@ -553,6 +564,7 @@ priv const SHARED_STEP_NS: u64 = 500_000
 /// Like [[Page.pump]], but waits up to `wait_ns` for the network when nothing has arrived.
 pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let chose = p.find_images()
+    if take_preloads(mut p) { chose = true }
     if p.net.raw == 0 { return chose }
     let start = std.perf.now_ns()
     let owner = p.net_owner
@@ -588,11 +600,16 @@ pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.
     true
 }
 
-priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, move body: Vec<u8>) {
+fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, move body: Vec<u8>) {
     let found = p.pending.find_index({ x => x.id == id }) ?? p.pending.len()
     if found == p.pending.len() { return }
     let job = p.pending[found]
-    p.pending.retain({ x => x.id != id })
+    let _ = p.pending.try_remove(found)
+    if job.goal == .Preload {
+        preload_arrived(mut p, job, head, body)
+        finish(mut p, id, move head, move body)
+        return
+    }
     let ok = false
     if head is .Some(h) {
         ok = is_usable(mut p, job, h)
@@ -620,7 +637,7 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
             import_arrived(mut p, job.node, row, if ok { move head } else { .None }, body)
             return
         }
-        .Sheet => {}
+        .Sheet | .Preload => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
     let .Some(h) = head else {
@@ -660,7 +677,7 @@ priv fn is_usable(mut p: Page, job: Pending, h: nt.net.Head) -> bool {
     }
 }
 
-priv fn is_script_type(mime: str) -> bool { mime.ends_with("javascript") || mime.ends_with("ecmascript") || mime.starts_with("text/javascript1.") || mime == "text/jscript" || mime == "text/livescript" }
+fn is_script_type(mime: str) -> bool { mime.ends_with("javascript") || mime.ends_with("ecmascript") || mime.starts_with("text/javascript1.") || mime == "text/jscript" || mime == "text/livescript" }
 
 /// https://drafts.csswg.org/css-syntax/#input-byte-stream, for UTF-8 and what it contains.
 fn css_text(mut p: Page, b: [u8], charset: str, node: nt.base.NodeId) -> str {
@@ -690,7 +707,7 @@ priv fn use_fonts(mut p: Page) needs { nt.text.Shaper } {
 fn request_fonts(mut p: Page) {
     for r in p.styles.text.take_face_requests() {
         let url = nt.net.Url.parse(r.url, .None) ?? missing_url()
-        let id = p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.url))
+        let id = claim_preload(mut p, url.without_fragment(), .Font, .Some("anonymous")) ?? p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.url))
         p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Font, goal: .Font { face: r.face } })
     }
 }
@@ -767,7 +784,7 @@ pub fn Page.awaited(p: Page) -> u64 {
 /// Whether something from the network waits for [[Page.pump]].
 pub fn Page.has_news(p: Page) -> bool {
     let owner = p.net_owner
-    p.net.with({ mut s => s.has_news(owner) }) ?? false
+    !p.preloads.ready.is_empty() || (p.net.with({ mut s => s.has_news(owner) }) ?? false)
 }
 
 /// Whether any request is open, streams included.
@@ -777,5 +794,9 @@ pub fn Page.is_online(p: Page) -> bool {
 }
 
 /// Requests that hold back the `load` event.
-pub fn Page.loads_pending(p: Page) -> u64 { p.pending.len() + p.marked.len() }
+pub fn Page.loads_pending(p: Page) -> u64 {
+    let n = p.marked.len()
+    for x in p.pending { if x.goal != .Preload { n += 1 } }
+    n
+}
 
