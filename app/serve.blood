@@ -5,6 +5,11 @@ namespace nosferatab
 priv const QUIET_NS: u64 = 100_000_000
 /// How much V8's heap may grow before a collection is worth its time, in bytes.
 priv const GROWTH_MIN: u64 = 512 << 10
+/// So long after its last work, the driver of a lane is thinking rather than typing. Playwright asks every
+/// 0.5 s while it waits for something, and a collection of a heavy page would hold it up.
+priv const PAUSE_NS: u64 = 2_000_000_000
+/// A heap above this is heavy, and its garbage waits for the pause. `nt_v8_tidy` has the same number.
+priv const HEAVY: u64 = 64 << 20
 /// A minute.
 const LONGEST_SLEEP: u64 = 60_000_000_000
 /// JavaScript that calls itself for ever must find V8's limit, not the end of the stack.
@@ -248,6 +253,18 @@ priv fn start_wanted(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str)
 /// its commands is silent after each, and most of them leave next to nothing behind.
 priv fn is_worth_collecting(kept: u64, used: u64) -> bool { used > kept + std.num.max(kept / 4, GROWTH_MIN) }
 
+/// When a lane tidies a heavy heap: once after work, however often others wake it in between.
+struct Pause { at: Option<u64> }
+
+fn Pause.worked(mut p: Pause, now: u64) { p.at = .Some(now + PAUSE_NS) }
+fn Pause.done(mut p: Pause) { p.at = .None }
+/// How long to wait for it. Without one, the lane can sleep until something comes.
+fn Pause.left(p: Pause, now: u64) -> Option<u64> { if p.at is .Some(at) { .Some(at.saturating_sub(now)) } else { .None } }
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a.is_some() { a } else { b }
+}
+
 /// What V8 holds, with the memory of its array buffers.
 priv fn held(runtime: nt.v8.Runtime) -> u64 needs { nt.v8.Native } {
     let h = runtime.heap()
@@ -271,10 +288,12 @@ priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt
     let work = Work { commands: [], ended: [], is_closing: false }
     let is_tidy = true
     let kept: u64 = 0
+    let pause = Pause { at: .None }
     let documents = lane.documents()
     while !work.is_closing {
         // A lane whose last context has closed ends after a while, too.
         if !work.ended.is_empty() { is_tidy = false }
+        let had_work = !work.is_empty()
         lane.take(mut work)
         let turn = lane.turn()
         crew.attend(lane.scripting.hosts, lane.net)
@@ -285,6 +304,13 @@ priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt
         let nap = false
         let needs_threads = false
         let (owes, now) = (lane.owes(), std.sys.Clock.now())
+        if ran || had_work { pause.worked(now) } else if pause.left(now) == .Some(0) {
+            let used = held(runtime)
+            runtime.tidy()
+            let after = held(runtime)
+            if after < used { kept = after }
+            pause.done()
+        }
         let door = hub.with_mutex() { mut h =>
             h.meet(me, mut replies, mut events, owes, now, mut work)
             if ran || !work.is_empty() { h.look(me, now, mut work) }
@@ -298,7 +324,7 @@ priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt
         is_tidy = is_tidy && !ran
         let left: Option<u64> = match turn { .Wait { until, network: _ } => .Some(std.num.min(until.saturating_sub(now), LONGEST_SLEEP)), _ => .None }
         let most: Option<u64> = if nap { .Some(NAP_NS) } else if is_tidy { .None } else { .Some(QUIET_NS) }
-        let limit: Option<u64> = match (left, most) { (.Some(a), .Some(b)) => Option.Some(std.num.min(a, b)), (.Some(a), .None) => Option.Some(a), (.None, b) => b }
+        let limit = sooner(sooner(left, most), pause.left(now))
         let came = match move door {
             .Some(d) => watch_door(hub, me, network, move d, limit, mut work)?
             .None => {
@@ -313,11 +339,13 @@ priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt
         if !came && !nap && !is_tidy && (left ?? QUIET_NS) >= QUIET_NS {
             if hub.with_mutex({ mut h => h.retire(me) }) { break }
             let now = lane.documents()
-            if now != documents || is_worth_collecting(kept, held(runtime)) {
+            let used = held(runtime)
+            if now != documents || used <= HEAVY && is_worth_collecting(kept, used) {
                 runtime.collect()
                 documents = now
                 kept = held(runtime)
-            }
+                pause.done()
+            } else if used <= HEAVY { pause.done() }
             is_tidy = true
         }
     }

@@ -10,6 +10,7 @@
 #else
 #include <malloc.h>
 #endif
+#include <unistd.h>
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -927,6 +928,36 @@ void name_list(const v8::PropertyCallbackInfo<v8::Array> &info) {
 
 // ---- failures
 
+// Reads the first place in the text of a stack, "    at name (url:line:column)" or without a name. V8 has
+// a function for this, but only if it notes the lines of every stack, also of errors that nobody looks
+// at. For that it parses the functions around them again, which was 12% of the time a React app loads.
+void place_of(const std::string &stack, Failure &f) {
+  size_t from = stack.find("\n    at ");
+  if (from == std::string::npos) return;
+  from += 8;
+  size_t end = std::min(stack.find('\n', from), stack.size());
+  if (stack[end - 1] == ')') {
+    end--;
+    // In code of eval(), the place where that was called comes first.
+    size_t name = stack.find(" (", from), last = stack.rfind(", ", end);
+    if (name != std::string::npos && name < end) from = name + 2;
+    if (stack.compare(from, 8, "eval at ") == 0 && last != std::string::npos && last > from) from = last + 2;
+  }
+  uint32_t numbers[2];
+  for (uint32_t &n : numbers) {
+    size_t colon = stack.rfind(':', end - 1);
+    if (colon == std::string::npos || colon < from || colon + 1 == end) return;
+    char *rest;
+    n = uint32_t(strtoul(stack.c_str() + colon + 1, &rest, 10));
+    if (rest != stack.c_str() + end) return;
+    end = colon;
+  }
+  f.column = numbers[0];
+  f.line = numbers[1];
+  f.url = stack.substr(from, end - from);
+  if (f.url == "<anonymous>") f.url.clear();
+}
+
 void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, Local<v8::Message> m, Failure &f) {
   v8::Isolate *iso = rt->iso;
   v8::TryCatch quiet(iso);
@@ -939,16 +970,6 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     f.column = uint32_t(m->GetStartColumn(cx).FromMaybe(-1) + 1);
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
-    // An error object counts as thrown where it was made, as in Chromium.
-    Local<v8::StackTrace> made;
-    if (thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) made = v8::Exception::GetStackTrace(thrown);
-    if (!made.IsEmpty() && made->GetFrameCount() > 0) {
-      Local<v8::StackFrame> top = made->GetFrame(iso, 0);
-      Local<v8::String> name = top->GetScriptName();
-      f.line = uint32_t(top->GetLineNumber());
-      f.column = uint32_t(top->GetColumn());
-      f.url = name.IsEmpty() ? "" : utf8(iso, name);
-    }
   }
   World *w = world_of(cx);
   bool ours;
@@ -961,6 +982,8 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
   }
   Local<Value> stack;
   if (v8::TryCatch::StackTrace(cx, thrown).ToLocal(&stack) && stack->IsString()) f.stack = utf8(iso, stack.As<v8::String>());
+  // An error object counts as thrown where it was made, as in Chromium.
+  if (!m.IsEmpty() && thrown->IsNativeError() && f.message.rfind("SyntaxError", 0) != 0) place_of(f.stack, f);
 }
 void fail_with(nt_v8_rt *rt, const char *text) {
   rt->failure = Failure();
@@ -1471,7 +1494,7 @@ Group *group_at(nt_v8_rt *rt, uint32_t id) {
   v8::Context::Scope in_context(cx);            \
   v8::TryCatch tc(iso)
 
-void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
+void nt_report_stop(nt_v8_rt *rt, uint32_t ms, const char *text) {
   v8::Isolate *iso = rt->iso;
   v8::HandleScope hs(iso);
   World *w = iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr;
@@ -1479,8 +1502,6 @@ void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
   Report r;
   r.kind = 3;
   r.world = ms;
-  char text[80];
-  snprintf(text, sizeof text, "script ran %g s without a pause and was stopped", ms / 1000.0);
   Failure &f = r.failure;
   f.message = text;
   Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
@@ -1492,6 +1513,51 @@ void nt_report_stop(nt_v8_rt *rt, uint32_t ms) {
     f.column = uint32_t(top->GetColumn());
   }
   w->group->reports.push_back(std::move(r));
+}
+
+static size_t heap_size(nt_v8_rt *rt) {
+  v8::HeapStatistics h;
+  rt->iso->GetHeapStatistics(&h);
+  return h.used_heap_size() + h.external_memory();
+}
+
+// Shorter scripts compile fast enough, and all sources together stay below the second number.
+static constexpr int kLongScript = 16 << 10, kKnownScripts = 16 << 20;
+
+// The code of a script that ran before. The caller gives it to V8, which deletes it.
+static v8::ScriptCompiler::CachedData *code_of(nt_v8_rt *rt, Local<v8::String> source, bool module) {
+  if (source->Length() < kLongScript) return nullptr;
+  for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
+    if (!i->code || i->module_code != module || !i->source.Get(rt->iso)->StringEquals(source)) continue;
+    Known k = std::move(*i);
+    rt->known.erase(i);
+    rt->known.push_back(std::move(k));
+    v8::ScriptCompiler::CachedData &code = *rt->known.back().code;
+    return new v8::ScriptCompiler::CachedData(code.data, code.length);
+  }
+  return nullptr;
+}
+static void know(nt_v8_rt *rt, uint32_t world, Local<v8::String> source, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
+  if (source->Length() < kLongScript) return;
+  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), world, v8::Global<v8::UnboundScript>(rt->iso, script),
+                       v8::Global<v8::UnboundModuleScript>(rt->iso, module), !module.IsEmpty(), nullptr});
+}
+// The code of a page's scripts as it is at the end, with every function that ran.
+static void keep_code(nt_v8_rt *rt, uint32_t world, bool keep) {
+  Enter e(rt);
+  for (Known &k : rt->known) {
+    if (k.code || k.world != world) continue;
+    if (keep) k.code.reset(k.module_code ? v8::ScriptCompiler::CreateCodeCache(k.module.Get(rt->iso)) : v8::ScriptCompiler::CreateCodeCache(k.script.Get(rt->iso)));
+    k.script.Reset();
+    k.module.Reset();
+  }
+  std::erase_if(rt->known, [&](const Known &k) { return !k.code && k.world == world; });
+  int all = 0;
+  for (size_t i = rt->known.size(); i-- > 0;) {
+    if (!rt->known[i].code) continue;
+    all += rt->known[i].source.Get(rt->iso)->Length();
+    if (all > kKnownScripts) rt->known.erase(rt->known.begin() + i);
+  }
 }
 
 extern "C" {
@@ -1557,13 +1623,17 @@ void nt_wake(nt_v8_rt *rt) {
   nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
+  // As in Chromium. V8's own defaults are for small machines: they end a page at 1.4 GB, and collect
+  // a heavy one twice as often.
+  params.constraints.ConfigureDefaults(uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE)), 0);
   if (rt->heap_limit) params.constraints.ConfigureDefaultsFromHeapSize(0, size_t(rt->heap_limit));
+  // Compressed pointers reach 4 GB. The rest is for a script that has to be stopped, see `near_limit`.
+  params.constraints.set_max_old_generation_size_in_bytes(std::min(params.constraints.max_old_generation_size_in_bytes(), size_t(3) << 30));
   rt->iso = v8::Isolate::New(params);
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
   rt->iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
-  rt->iso->SetCaptureStackTraceForUncaughtExceptions(true, 32);
   rt->iso->SetPromiseRejectCallback(rejected);
   rt->iso->AddMessageListener(uncaught_error);
   // No page may block, and a worker shares the thread of its page.
@@ -1584,6 +1654,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!rt) return;
   if (rt->frame) nt_die("a runtime was freed inside a host call");
   nt_watch_remove(rt);
+  rt->live = SIZE_MAX / 4;  // nothing is worth collecting any more
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
   nt_inspector_free(rt);
   // Every handle goes before the isolate.
@@ -1610,12 +1681,25 @@ int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
   }
   return n;
 }
+int32_t nt_v8_run_task(nt_v8_rt *rt) {
+  if (!rt->iso) return 0;
+  Enter e(rt);
+  return v8__Platform__PumpMessageLoop(g_platform, rt->iso, false);
+}
 int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
 void nt_v8_terminate(nt_v8_rt *rt) { if (rt->iso) rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
+  rt->live = heap_size(rt);
+}
+// A collection takes as long as marking what is alive, so there has to be enough to gain.
+void nt_v8_tidy(nt_v8_rt *rt) {
+  if (!rt->iso) return;
+  v8::Isolate::Scope is(rt->iso);
+  size_t now = heap_size(rt);
+  if (now > 64 << 20 && now > rt->live + rt->live / 2) nt_v8_collect(rt);
 }
 uint64_t nt_v8_malloced(void) {
 #ifdef __APPLE__
@@ -1734,15 +1818,12 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
-static size_t heap_size(nt_v8_rt *rt) {
-  v8::HeapStatistics h;
-  rt->iso->GetHeapStatistics(&h);
-  return h.used_heap_size() + h.external_memory();
-}
+static constexpr size_t kMuchLitter = 16 << 20;
+static bool has_grown(nt_v8_rt *rt, size_t most) { return heap_size(rt) >= rt->live + std::max(most, rt->live); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
-  if (!rt->litter || heap_size(rt) < rt->live + std::max(most, rt->live)) return false;
+  if (!rt->litter || !has_grown(rt, most)) return false;
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
   rt->live = heap_size(rt);
   rt->litter = false;
@@ -1814,8 +1895,7 @@ static void drop_values(nt_v8_rt *rt, World *w) {
     if (dead) free_slot(rt, i);
   }
 }
-void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
-  if (id >= rt->worlds.size() || !rt->worlds[id]) return;
+static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
   if (!rt->iso) {
     if (!--w->group->open) rt->groups.erase(w->group->id);
@@ -1845,9 +1925,18 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   std::erase(w->group->worlds, w);
   if (!--w->group->open) rt->groups.erase(w->group->id);
   rt->worlds[id].reset();
-  // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle.
   rt->litter = true;
-  if (!rt->frame) collect_worlds(rt, 16 << 20);
+}
+void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
+  if (id >= rt->worlds.size() || !rt->worlds[id]) return;
+  // The collection at the end of closing would throw the code away.
+  if (rt->iso) keep_code(rt, id, !rt->frame && rt->worlds[id]->main && has_grown(rt, kMuchLitter));
+  close_world(rt, id);
+  if (!rt->iso || rt->frame) return;
+  // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
+  // handles of `close_world` have to be gone, or the world survives.
+  v8::Isolate::Scope is(rt->iso);
+  collect_worlds(rt, kMuchLitter);
 }
 
 // ---- code
@@ -1864,7 +1953,11 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0);
   Local<v8::Script> script;
-  if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script) || !script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
+  v8::ScriptCompiler::CachedData *code = own ? nullptr : code_of(rt, s, false);
+  v8::ScriptCompiler::Source src(s, origin, code);
+  if (!v8::ScriptCompiler::Compile(cx, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+  if (!own && !code) know(rt, world, s, script->GetUnboundScript(), {});
+  if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
   return make(rt, r);
 }
@@ -1951,9 +2044,11 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
   v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
-  v8::ScriptCompiler::Source src(s, origin);
+  v8::ScriptCompiler::CachedData *code = code_of(rt, s, true);
+  v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  if (!v8::ScriptCompiler::CompileModule(iso, &src).ToLocal(&m)) return caught(rt, cx, tc);
+  if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
+  if (!code) know(rt, world, s, {}, m->GetUnboundModuleScript());
   rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}});
   return make(rt, m);
 }
