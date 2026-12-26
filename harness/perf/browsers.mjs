@@ -101,7 +101,8 @@ export async function subjects(names, own) {
       return {
         name: 'nosferatab',
         serve: (port) => [own, 'serve', '--port', String(port)],
-        dump: (url) => [own, 'dump', url],
+        // There is no command that only prints the DOM, so this one draws and writes the page too.
+        dump: (url, dir) => [own, 'capture', url, '--out', dir],
         shot: (url, dir) => [own, 'capture', url, '--viewport', '1280x720', '--out', dir],
         shotFile: 'screenshot.png',
         pixels: true,
