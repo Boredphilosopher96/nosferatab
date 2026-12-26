@@ -589,7 +589,10 @@ void describe_wrapper(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
 }
 void describe_object(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
   a.kind = NT_V8_OBJECT;
-  if (!is_wrapper(o)) return;
+  if (!is_wrapper(o)) {
+    if (o->IsProxy()) a.pad = NT_V8_PROXY;
+    return;
+  }
   // Ids mean something only within one page.
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   if (rt->shares) {
@@ -693,7 +696,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
       // The host refuses a node of another page, since that is a gap of ours and it keeps the list.
-      if (a.pad) a.pad = 2;
+      if (a.pad && a.pad != NT_V8_PROXY) a.pad = 2;
       else if (a.kind != NT_V8_NODE && !is_like_node(rt, a)) { wrong_type(m, i, "Node"); return false; }
       a.handle = lend(rt, v);
       return true;
@@ -2217,6 +2220,14 @@ v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<
   info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
   return v8::Intercepted::kYes;
 }
+// Of names that scripts can set and delete, such as the items of a Storage.
+v8::Intercepted item_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::None));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted digits_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) { return item_query(digits(info, i), info); }
 v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
@@ -2483,7 +2494,7 @@ void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
   // When there is none, for example without stack left, that exception is already pending.
   if (!e.IsEmpty()) rt->iso->ThrowException(e);
 }
-constexpr uint32_t kIsClass = UINT32_MAX - 1, kDescribed = UINT32_MAX;
+constexpr uint32_t kIsRect = UINT32_MAX - 2, kIsClass = UINT32_MAX - 1, kDescribed = UINT32_MAX;
 // The world that made an object, whose `clone` knows it.
 World *maker_of(v8::Isolate *iso, Local<v8::Object> o) {
   Local<v8::Context> cx;
@@ -2588,6 +2599,16 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       to->described.push_back(std::move(about));
       return v8::Just(true);
     }
+    if (name == "DOMRect" || name == "DOMRectReadOnly") {
+      out->WriteUint32(kIsRect);
+      out->WriteUint32(name == "DOMRect");
+      for (const char *side : {"x", "y", "width", "height"}) {
+        Local<Value> v;
+        if (!o->Get(iso->GetCurrentContext(), literal(iso, side)).ToLocal(&v)) return v8::Nothing<bool>();
+        out->WriteDouble(v->IsNumber() ? v.As<v8::Number>()->Value() : 0);
+      }
+      return v8::Just(true);
+    }
     if (name == "ImageBitmap") {
       to->copied.push_back(who->id);
       out->WriteUint32(uint32_t(moving.size() + to->copied.size()));
@@ -2637,6 +2658,20 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
   v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate *iso) override {
     uint32_t place;
     if (!in->ReadUint32(&place)) return {};
+    if (place == kIsRect) {
+      uint32_t is_writable;
+      Local<v8::Context> cx = iso->GetCurrentContext();
+      Local<Value> sides[4], f;
+      if (!in->ReadUint32(&is_writable)) return {};
+      for (Local<Value> &side : sides) {
+        double d;
+        if (!in->ReadDouble(&d)) return {};
+        side = v8::Number::New(iso, d);
+      }
+      v8::Isolate::AllowJavascriptExecutionScope allow(iso);
+      if (!cx->Global()->Get(cx, literal(iso, is_writable ? "DOMRect" : "DOMRectReadOnly")).ToLocal(&f) || !f->IsFunction()) return {};
+      return f.As<v8::Function>()->NewInstance(cx, 4, sides);
+    }
     if (place == kIsClass) {
       uint32_t n;
       const void *at;
@@ -3075,7 +3110,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
       proto->SetIntrinsicDataProperty(literal(iso, "entries"), v8::kArrayProto_entries);
     }
   } else if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, nullptr, digits_delete, nullptr, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, digits_query, digits_delete, nullptr, data));
   }
   if (is_window) {
     // Its names are on the prototype of its prototype.
@@ -3087,7 +3122,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (k.traps[NT_V8_INDEX] && k.traps[NT_V8_NAMED] && !k.traps[NT_V8_NAMED_SET])
       t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, name_query, name_keep, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, name_define, nullptr, data, kNamesOnly));
     else t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
+        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr,
+        k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE] ? item_query : nullptr,
         k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, kNamesOnly));
   }
   k.tmpl.Reset(iso, t);
@@ -3807,6 +3843,14 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   if (old || nt_inspected(rt, page->group)) fill_world(rt, w, old);
   return id;
 }
+static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
+  v8::String::Utf8Value text(iso, s);
+  for (size_t i = 0; i < text.length(); i++) {
+    char c = (*text)[i];
+    if (!(isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$' || (i > 0 && isdigit(static_cast<unsigned char>(c))))) return false;
+  }
+  return text.length() > 0;
+}
 static void make_friends(nt_v8_rt *rt, World *w) {
   Enter e(rt);
   w->context.Get(rt->iso)->SetSecurityToken(nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken());
@@ -3821,9 +3865,21 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   Local<v8::Context> cx;
+  // What the window of the page before has of its own.
+  std::vector<Local<v8::String>> left;
   if (heir) {
     Local<v8::Context> old = heir->context.Get(iso);
     Local<v8::Object> window = old->Global();
+    if (heir->bequeaths) {
+      v8::Context::Scope cs(old);
+      Local<v8::Array> names;
+      if (window->GetOwnPropertyNames(old, v8::ALL_PROPERTIES, v8::KeyConversionMode::kConvertToString).ToLocal(&names))
+        for (uint32_t i = 0; i < names->Length(); i++) {
+          Local<Value> key;
+          // Names that are no word in a script are rare enough to be left out.
+          if (names->Get(old, i).ToLocal(&key) && key->IsString() && is_word(iso, key.As<v8::String>())) left.push_back(key.As<v8::String>());
+        }
+    }
     old->DetachGlobal();
     cx = new_context(rt, window);
     // Unless told otherwise the token is the window itself, which pages of the old origin may have.
@@ -3854,6 +3910,19 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), own);
   }
+  for (Local<v8::String> key : left) {
+    if (cx->Global()->HasOwnProperty(cx, key).FromMaybe(true)) continue;
+    Local<v8::Context> old = heir->context.Get(iso);
+    // V8 gives nobody the object behind a window that is detached, but the names of its scripts still lead to it.
+    v8::TryCatch quiet(iso);
+    Local<v8::Script> read;
+    Local<Value> value;
+    {
+      v8::Context::Scope os(old);
+      if (!v8::Script::Compile(old, key).ToLocal(&read) || !read->Run(old).ToLocal(&value)) continue;
+    }
+    (void)cx->Global()->CreateDataProperty(cx, key, value);
+  }
   if (w->friend_of) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
@@ -3863,6 +3932,7 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   w->friend_of = rt->worlds[from].get();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
+void nt_v8_bequeath(nt_v8_rt *rt, uint32_t world) { rt->worlds[world]->bequeaths = true; }
 void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t len) {
   rt->shares = true;
   Enter e(rt);
@@ -4050,6 +4120,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   v8__Platform__NotifyIsolateShutdown(g_platform, rt->iso);
   delete recorder;
   rt->iso = nullptr;
+  rt->stack_limit = 0;
   g_isolates--;
 }
 
@@ -4415,8 +4486,28 @@ size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   return p->copied.size();
 }
 int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
-  if (!p->buffers.empty() || !p->modules.empty() || !p->copied.empty() || !p->described.empty()) return 0;
+  auto is_plain = [](const nt_v8_packet *q) { return q->buffers.empty() && q->modules.empty() && q->copied.empty(); };
+  if (!is_plain(p)) return 0;
   *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  if (p->described.empty()) return 1;
+  // V8's own bytes begin with 0xff. After a 0 come the number of described objects, their sizes,
+  // their bytes, and then the value's own.
+  std::vector<uint8_t> &all = p->bundle;
+  auto add = [&](const void *at, size_t n) { all.insert(all.end(), static_cast<const uint8_t *>(at), static_cast<const uint8_t *>(at) + n); };
+  auto add_size = [&](uint64_t n) { add(&n, sizeof n); };
+  size_t total = 1 + 8 * (1 + p->described.size()) + p->len;
+  for (auto &d : p->described) {
+    if (!is_plain(d.get()) || !d->described.empty()) return 0;
+    total += d->len;
+  }
+  all.clear();
+  all.reserve(total);
+  all.push_back(0);
+  add_size(p->described.size());
+  for (auto &d : p->described) add_size(d->len);
+  for (auto &d : p->described) add(d->bytes, d->len);
+  add(p->bytes, p->len);
+  *o = {reinterpret_cast<const char *>(all.data()), all.size()};
   return 1;
 }
 nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
@@ -4432,6 +4523,33 @@ nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
 }
 nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
   auto packet = std::make_unique<nt_v8_packet>();
+  if (n > 9 && !bytes[0]) {  // see nt_v8_packet_bytes; sizes that don't fit leave bytes that V8 refuses
+    auto size_at = [&](size_t i) { uint64_t v; memcpy(&v, bytes + 1 + 8 * i, 8); return v; };
+    uint64_t count = size_at(0);
+    size_t left = n - 9;
+    if (count <= left / 8) {
+      const uint8_t *at = bytes + 9 + 8 * count;
+      left -= 8 * count;
+      uint64_t i = 0;
+      for (; i < count && size_at(i + 1) <= left; i++) {
+        size_t size = size_at(i + 1);
+        auto one = std::make_unique<nt_v8_packet>();
+        one->bytes = static_cast<uint8_t *>(malloc(size ? size : 1));
+        if (!one->bytes) abort();
+        if (size) memcpy(one->bytes, at, size);
+        one->len = size;
+        packet->described.push_back(std::move(one));
+        at += size;
+        left -= size;
+      }
+      if (i == count) {
+        bytes = at;
+        n = left;
+      } else {
+        packet->described.clear();
+      }
+    }
+  }
   packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
   if (!packet->bytes) abort();
   if (n) memcpy(packet->bytes, bytes, n);
