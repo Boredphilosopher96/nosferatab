@@ -622,8 +622,8 @@ extern int csops(pid_t pid, unsigned int what, void *out, size_t out_len);
 enum { CS_STATUS = 0, CS_ENTITLEMENTS = 7, CS_VALID_FLAG = 0x1, CS_DEBUGGABLE_FLAG = 0x4, CS_RUNTIME_FLAG = 0x10000 };
 
 /* Whether the signature gives up nothing of the hardened runtime but what V8's compiler needs. The kernel
- * answers with 4 bytes of a name, 4 of the length, which counts all 8, and the property list as it was signed.
- * Without one all 8 are zero. */
+ * answers with 4 bytes of a name, 4 of the length, which counts all 8, and the property list, which codesign
+ * ends with a zero that counts too. Without a list all 8 are zero. */
 static int gives_up_only_jit(void) {
   static const char kKey[] = "<key>", kJit[] = "<key>com.apple.security.cs.allow-jit</key>";
   char *all = calloc(1, 1 << 16);
@@ -632,7 +632,8 @@ static int gives_up_only_jit(void) {
   uint32_t len = (uint32_t)(uint8_t)all[4] << 24 | (uint32_t)(uint8_t)all[5] << 16 | (uint32_t)(uint8_t)all[6] << 8 | (uint8_t)all[7];
   if (is_good && len) {
     /* A list that the search below couldn't read counts as giving up everything. */
-    is_good = len > 8 && len < 1 << 16 && strlen(all + 8) == len - 8 && strstr(all + 8, "<plist");
+    size_t text = strlen(all + 8);
+    is_good = len > 8 && len < 1 << 16 && (text == len - 8 || text == len - 9) && strstr(all + 8, "<plist");
     for (const char *p = all + 8; is_good && (p = strstr(p, kKey)); p += sizeof kKey - 1)
       is_good = !strncmp(p, kJit, sizeof kJit - 1);
   }
