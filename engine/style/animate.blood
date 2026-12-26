@@ -27,6 +27,15 @@ priv fn compute(
         s.motion.made += 1
         return Resolved { id: compute_moved(mut s, doc, names, mut ledger, who, above, base), after: still }
     }
+    // As time passes, what an element takes from one around it that moves can start its own transitions.
+    let follows = s.motion.only_time && above.after != above.parent && !s.motion.is_new(who.node)
+    if follows && !s.motion.quiet {
+        let old = if kind == .None { s.of(who.node) } else { s.pseudo_of(who.node, kind) ?? HIDDEN }
+        if old != HIDDEN && s.box_of(old).display != .None && !s.depends_on_layout(still) {
+            told = s.motion.happened.len()
+            s.update_transitions(names, doc.handle(who.node), kind, old, still, Goal { base, above: above.parent }, .All)
+        }
+    }
     if !s.motion.only_time && !s.motion.quiet {
         let old = if kind == .None { s.of(who.node) } else { s.pseudo_of(who.node, kind) ?? HIDDEN }
         if kind == .None && old != HIDDEN { old = s.with_shape(doc, who.node, old) }
@@ -47,12 +56,12 @@ priv fn compute(
                     .Err(i) => { if is_open { let _ = try s.settled.insert(i, Settled { node: doc.handle(who.node), pseudo: kind, style: old }) } }
                 }
             }
-            s.update_transitions(names, doc.handle(who.node), kind, old, still, if is_open { .Rest } else { .All })
+            s.update_transitions(names, doc.handle(who.node), kind, old, still, Goal { base, above: above.parent }, if is_open { .Rest } else { .All })
         }
         // What was not displayed has nothing to come from but `@starting-style`.
         else {
             if is_again { s.motion.drop_transitions(who.node, kind) }
-            if s.starting_style(doc, names, mut ledger, who, above, still) is .Some(from) { s.update_transitions(names, doc.handle(who.node), kind, from, still, .All) }
+            if s.starting_style(doc, names, mut ledger, who, above, still) is .Some(from) { s.update_transitions(names, doc.handle(who.node), kind, from, still, Goal { base: still, above: above.after }, .All) }
         }
     }
     if !s.collect_layers(who.node, kind, true) {
@@ -339,6 +348,47 @@ pub fn Motion.on_compositor(m: Motion, node: nt.base.NodeId, pseudo: Pseudo) -> 
     out
 }
 
+/// Whether everything that moves the box only moves it, without turning or scaling. ElementAnimations::IsIdentityOrTranslation.
+pub fn Styles.only_slides(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -> bool {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let r = s.motion.rows[at.to_u64() - 1]
+        at = r.next
+        if r.pseudo != pseudo || r.off || !(r.shown.phase is .Before | .Active) && r.shown.progress is .None { continue }
+        match r.what {
+            .Transition { prop, from, to, .. } => if !slides(prop, from) || !slides(prop, to) { return false }
+            .Frames { set, .. } => {
+                let frames = s.motion.sets[set.to_u64()]
+                for t in frames.tracks {
+                    if compositor_part(t.prop) != WILL_TRANSFORM { continue }
+                    for k in t.keys {
+                        let .Some(i) = k.item else { continue }
+                        let b = s.engine.blocks[frames.block.to_u64()]
+                        if b.items[i.to_u64()].set is .Value(row) && slides(t.prop, b.values[row.to_u64()].value) { continue }
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn slides(prop: nt.css.PropId, v: nt.css.Value) -> bool {
+    match prop.raw {
+        nt.css.prop.ROTATE | nt.css.prop.SCALE => v.is_kw(nt.css.kw.NONE)
+        nt.css.prop.TRANSFORM => match v {
+            .Kw(k) => k.raw == nt.css.kw.NONE
+            .Func { name, .. } => is_slide(name.raw)
+            .List { items, .. } => items.all({ f => f is .Func { name, .. } && is_slide(name.raw) })
+            _ => false
+        }
+        _ => true
+    }
+}
+
+priv fn is_slide(name: u16) -> bool { name is nt.css.kw.TRANSLATE | nt.css.kw.TRANSLATEX | nt.css.kw.TRANSLATEY | nt.css.kw.TRANSLATEZ | nt.css.kw.TRANSLATE3D }
+
 priv fn compositor_part(prop: nt.css.PropId) -> u8 {
     match prop.raw {
         nt.css.prop.TRANSFORM | nt.css.prop.TRANSLATE | nt.css.prop.ROTATE | nt.css.prop.SCALE => WILL_TRANSFORM
@@ -407,7 +457,7 @@ pub fn Styles.settle(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, move 
         let old = s.settled[at].style
         if old == x.style || s.motion.quiet { continue }
         let started = s.motion.live
-        s.update_transitions(names, x.node, x.pseudo, old, x.style, .Placed)
+        s.update_transitions(names, x.node, x.pseudo, old, x.style, Goal { base: x.style, above: x.style }, .Placed)
         if s.motion.live != started {
             s.tracking.mark(doc, x.node.node, SELF)
             any = true
@@ -432,7 +482,8 @@ priv fn Styles.moves_placed(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -> 
 
 /// Starts and ends transitions between the style that shows and the one that comes. This is
 /// CalculateTransitionUpdate.
-pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, which: Moving) {
+pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, start: Goal, which: Moving) {
+    let goal = start
     let node = who.node
     let running = s.has_transitions(node, pseudo)
     let g = s.rare_of(new)
@@ -454,13 +505,15 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
         let discrete = if repeated(g.get(nt.css.prop.TRANSITION_BEHAVIOR), i) is .Some(v) { v.is_kw(nt.css.kw.ALLOW_DISCRETE) } else { false }
         if list[i].is_kw(nt.css.kw.ALL) || list[i] is .Ident(name) && name == "all" {
             if !running && timing.delay + timing.duration <= 0.0 { continue }
+            // Blink begins with those that others depend on.
+            for raw in 2..nt.css.PROP_FIRST_END { s.transit(names, who, pseudo, old, new, mut goal, nt.css.PropId { raw }, NO_NAME, timing, discrete, running, mut seen, which) }
             for k in 0..nt.css.computed_prop_count() {
                 let p = nt.css.computed_prop(k)
-                if !p.is_shorthand() { s.transit(names, who, pseudo, old, new, p, NO_NAME, timing, discrete, running, mut seen, which) }
+                if !p.is_shorthand() { s.transit(names, who, pseudo, old, new, mut goal, p, NO_NAME, timing, discrete, running, mut seen, which) }
             }
             // Computed styles only list their shorthands.
             for p in [nt.css.prop.BACKGROUND_POSITION_X, nt.css.prop.BACKGROUND_POSITION_Y, nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING, nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING] {
-                s.transit(names, who, pseudo, old, new, nt.css.PropId { raw: p }, NO_NAME, timing, discrete, running, mut seen, which)
+                s.transit(names, who, pseudo, old, new, mut goal, nt.css.PropId { raw: p }, NO_NAME, timing, discrete, running, mut seen, which)
             }
             // Custom properties without a registration are not among `all`.
             if s.engine.known.all.is_empty() || !running && s.style(old).vars == s.style(new).vars { continue }
@@ -468,7 +521,7 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
                 let name = s.engine.known.all[k].name
                 if seen_names.contains(name) { continue }
                 seen_names.push(name)
-                s.transit(names, who, pseudo, old, new, .custom(), name, timing, discrete, running, mut seen, which)
+                s.transit(names, who, pseudo, old, new, mut goal, .custom(), name, timing, discrete, running, mut seen, which)
             }
             continue
         }
@@ -478,14 +531,14 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
             let .Some(atom) = names.find(name) else { continue }
             if seen_names.contains(atom) { continue }
             seen_names.push(atom)
-            s.transit(names, who, pseudo, old, new, p, atom, timing, discrete, running, mut seen, which)
+            s.transit(names, who, pseudo, old, new, mut goal, p, atom, timing, discrete, running, mut seen, which)
             continue
         }
         if !p.is_shorthand() {
-            s.transit(names, who, pseudo, old, new, p.to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which)
+            s.transit(names, who, pseudo, old, new, mut goal, p.to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which)
             continue
         }
-        for k in 0..p.longhand_count() { s.transit(names, who, pseudo, old, new, p.longhand(k).to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which) }
+        for k in 0..p.longhand_count() { s.transit(names, who, pseudo, old, new, mut goal, p.longhand(k).to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which) }
     }
     if !running || which == .Placed { return }
     let at = s.motion.first(node)
@@ -499,9 +552,26 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
 
 priv const NO_NAME: nt.base.Atom = nt.base.Atom.none()
 
+/// Where transitions go: `base` is the style of a box and `above` that of the one around it, both with all
+/// that moves above them.
+@derive(Copy)
+pub struct Goal {
+    pub base: nt.base.StyleId
+    pub above: nt.base.StyleId
+    /// Some property has asked for the style that comes once the boxes around have stopped, and then the ones
+    /// after it take theirs from there too, as in Blink.
+    is_final: bool = false
+}
+
+/// Whether a property has its value from a box around, so that it goes to where that box goes. All others go
+/// to what they are now, also when that comes from a font that moves. EnsureAfterChangeStyleIfNecessary.
+priv fn Styles.takes_from_above(s: Styles, goal: Goal, prop: nt.css.PropId) -> bool {
+    (prop.is_inherited() || s.engine.inherits) && s.mixable(goal.base, prop) == s.mixable(goal.above, prop)
+}
+
 /// Decides about one property, or with a `name` about a custom one. This is CalculateTransitionUpdateForPropertyHandle.
 pub fn Styles.transit(
-    mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, prop: nt.css.PropId, name: nt.base.Atom
+    mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, mut goal: Goal, prop: nt.css.PropId, name: nt.base.Atom
     timing: Timing, discrete: bool, running: bool, mut seen: PropSet, which: Moving
 ) {
     let node = who.node
@@ -517,6 +587,8 @@ pub fn Styles.transit(
     }
     let how = mix_of(prop)
     if how == .Never { return }
+    if goal.base != new && !goal.is_final { goal.is_final = name.is_none() && s.takes_from_above(goal, prop) }
+    let new = if goal.is_final { new } else { goal.base }
     let row: Option<u32> = .None
     if running {
         let at = s.motion.first(node)
@@ -561,7 +633,10 @@ pub fn Styles.transit(
                 }
                 let ink = s.text_of(old).color
                 s.mix_custom(name, from, end, p, ink) ?? (if p < 0.5 { from.clone() } else { end.clone() })
-            } else { mixed(how, from, end, p, s.text_of(old).color) })
+            } else {
+                let (x, y) = s.even_insets(how, old, from, end)
+                mixed(how, x, y, p, s.text_of(old).color)
+            })
             if start == to && now.progress.is_some() {
                 back = .Some(end.clone())
                 share = std.num.min(std.num.max(p * part + (1.0 - part), 0.0), 1.0)
@@ -579,7 +654,10 @@ pub fn Styles.transit(
     if how == .Extent && s.mixes_keywords(new) && sized_end(from, to) is .Some(v) { from = move v }
     if is_custom {
         if !s.fits_custom(name, from, to) || !discrete && s.mix_custom(name, from, to, 0.5, s.text_of(new).color) is .None { return }
-    } else if !discrete && (how.is_discrete() || blend(how, from, to, 0.5, s.text_of(new).color) is .None) { return }
+    } else if !discrete {
+        let (x, y) = s.even_insets(how, new, from, to)
+        if how.is_discrete() || blend(how, x, y, 0.5, s.text_of(new).color) is .None { return }
+    }
     // Before the share: one that turns back at once takes no time, but still tells that it ran.
     if timing.delay + timing.duration <= 0.0 { return }
     let first = if back is .Some(v) { move v } else { from.clone() }
@@ -596,6 +674,17 @@ priv fn Styles.end_transition(mut s: Styles, node: nt.base.NodeId, pseudo: Pseud
         if s.motion.rows[at.to_u64() - 1].pseudo == pseudo && s.motion.rows[at.to_u64() - 1].what is .Transition { prop, .. } && prop == of { s.motion.remove(at) }
         at = next
     }
+}
+
+/// Beside a length the `auto` of `text-decoration-inset` is one too. ResolveAutoInsetForAnimation in
+/// css_text_decoration_inset_interpolation_type.cc.
+priv fn Styles.even_insets(s: Styles, how: Mix, id: nt.base.StyleId, a: nt.css.Value, b: nt.css.Value) -> (nt.css.Value, nt.css.Value) {
+    if how != .Insets || a.is_kw(nt.css.kw.AUTO) == b.is_kw(nt.css.kw.AUTO) { return (a.clone(), b.clone()) }
+    let size = s.font_of(id).size.to_f64()
+    let thick = size / 10.0
+    if s.paint_of(id).decoration.thickness is .Length(len) && s.resolve(len, nt.base.Lu.from_f64(size)) is .Some(px) { thick = std.f64.floor(px.to_f64() + 0.5) }
+    let auto = nt.css.Value.px(std.num.min(std.num.max(thick / 2.0, 1.0), 2.0))
+    if a.is_kw(nt.css.kw.AUTO) { (move auto, b.clone()) } else { (a.clone(), move auto) }
 }
 
 /// `blend`, or a jump halfway. At both ends too: `none` that mixes with a transform is one that does
@@ -667,7 +756,10 @@ priv fn move_prop(
         if l.prop != prop { continue }
         let r = s.motion.rows[l.row.to_u64()]
         match r.what {
-            .Transition { from, to, .. } => { value = .Some(mixed(how, from, to, l.progress, w.c.text.color)) }
+            .Transition { from, to, .. } => {
+                let (x, y) = s.even_insets(how, base, from, to)
+                value = .Some(mixed(how, x, y, l.progress, w.c.text.color))
+            }
             .Frames { set, .. } if s.motion.asked_frame is .Some(_) => {
                 let track = s.motion.sets[set.to_u64()].tracks[l.track.to_u64()]
                 let block = s.motion.sets[set.to_u64()].block
@@ -685,7 +777,8 @@ priv fn move_prop(
                 let from = key_value(mut s, names, mut w, block, a, p, how, prop, base, under)
                 let to = key_value(mut s, names, mut w, block, b, q, how, prop, base, under)
                 if how == .Extent && s.mixes_keywords(base) && sized_end(from, to) is .Some(v) { from = move v }
-                value = .Some(mixed(how, from, to, t, w.c.text.color))
+                let (x, y) = s.even_insets(how, base, from, to)
+                value = .Some(mixed(how, x, y, t, w.c.text.color))
             }
         }
     }
@@ -734,6 +827,14 @@ priv fn key_value(
         }
         .Custom { .. } => return below(s, w, prop, base, under)
     }
+    if v is .Wide(.Revert) && s.engine.cascade.without_author(s.engine.blocks, prop, w.mode, w.rtl) is .Some(ua) {
+        // An animation counts as the author's, so this goes back to the browser's own rules.
+        v = .Wide(.Unset)
+        if ua is .Some(win) && s.engine.cascade.item(s.engine.blocks, win).set is .Value(row) {
+            v = s.engine.blocks[s.engine.cascade.sources[win.source.to_u64()].block.to_u64()].values[row.to_u64()].value.clone()
+        }
+    }
+    if w.env.accents && nt.css.has_accent(v) && accent_of(w.c, w.env.dark) is .Some(x) { v = nt.css.with_accent(v, x) }
     let done: nt.css.Value = match v {
         .Wide(k) => {
             let id = match k {
@@ -759,7 +860,8 @@ priv fn key_value(
     if stack == .Replace { return done }
     let lower = below(s, w, prop, base, under)
     if how == .Extent && s.mixes_keywords(base) && sized_end(lower, done) is .Some(v) { lower = move v }
-    if stacked(how, lower, done, stack == .Accumulate, w.c.text.color) is .Some(sum) { move sum } else { move done }
+    let (x, y) = s.even_insets(how, base, lower, done)
+    if stacked(how, x, y, stack == .Accumulate, w.c.text.color) is .Some(sum) { move sum } else { move done }
 }
 
 priv fn is_line_width(prop: nt.css.PropId) -> bool {

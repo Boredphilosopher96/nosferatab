@@ -55,7 +55,7 @@ fn hear_resources(h: Host) -> bool needs { Js } {
 
 /// Turns moments of the system clock, in ms, into page time as scripts see it.
 @derive(Copy)
-priv struct Moments { stepped: bool, origin: u64, now: f64 }
+priv struct Moments { stepped: bool, origin: u64, ahead: u64, now: f64 }
 
 /// Virtual time knows only when the request was made. What follows takes as long as it really took.
 priv fn Moments.of(m: Moments, e: nt.net.Entry, clock: f64) -> f64 {
@@ -63,7 +63,9 @@ priv fn Moments.of(m: Moments, e: nt.net.Entry, clock: f64) -> f64 {
         let at = if e.purpose == .Document { clock - e.ended } else { e.at + clock - e.begun }
         return std.num.clamp((at * 10.0).floor() / 10.0, 0.0, m.now)
     }
-    ((clock * 1_000_000.0).to_u64().saturating_sub(m.origin) / 100_000).to_f64() / 10.0
+    // The page's time may have hurried since, see [[Timeline.hurry]]. The document came before all of that.
+    if m.ahead > 0 && e.purpose != .Document { return std.num.clamp(((e.at + clock - e.begun) * 10.0).floor() / 10.0, 0.0, m.now) }
+    ((clock * 1_000_000.0).to_u64().saturating_sub(m.origin + m.ahead) / 100_000).to_f64() / 10.0
 }
 
 /// `ms` after the network got the request.
@@ -81,7 +83,7 @@ priv fn initiator_name(i: nt.net.Initiator) -> view str {
 priv fn ret_resources(c: Call, args: [Arg]) needs { Js } {
     let after = arg(args, 0).number.to_u64()
     let wants_document = arg(args, 1).number != 0.0
-    let time = c.host.realm({ mut r => Moments { stepped: r.time.stepped, origin: r.time.origin, now: r.now_ms() } }) ?? Moments { stepped: true, origin: 0, now: 0.0 }
+    let time = c.host.realm({ mut r => Moments { stepped: r.time.stepped, origin: r.time.origin, ahead: r.time.ahead, now: r.now_ms() } }) ?? Moments { stepped: true, origin: 0, ahead: 0, now: 0.0 }
     let found = c.host.page.with() { mut p =>
         let owner = p.net_owner
         p.network().with() { mut s =>
@@ -91,18 +93,21 @@ priv fn ret_resources(c: Call, args: [Arg]) needs { Js } {
                 // Like Chromium, it does not tell about files.
                 if wants_document || !e.asked.is_empty() && !e.url.starts_with("file:") { mine.push(e.clone()) }
             }
-            (s.logged(), mine)
+            // The answer for the document may still be coming.
+            let so_far: Option<nt.net.Entry> = if wants_document && mine.is_empty() { s.log_so_far(owner) } else { .None }
+            (s.logged(), mine, so_far)
         }
     }
-    let (last, entries): (u64, Vec<nt.net.Entry>) = match found { .Some(.Some(x)) => x, _ => (after, []) }
+    let (last, entries, so_far): (u64, Vec<nt.net.Entry>, Option<nt.net.Entry>) = match found { .Some(.Some(x)) => x, _ => (after, [], .None) }
     let out = [Js.number(last.to_f64())].to_vec()
-    for e in entries { out.push(resource_facts(c, e, time)) }
+    for e in entries { out.push(resource_facts(c, e, time, false)) }
+    if so_far is .Some(e) { out.push(resource_facts(c, e, time, true)) }
     ret_own(Js.array(c.world, out))
     for v in out { Js.drop_value(v) }
 }
 
-/// The order is that of `FACTS` in the script below.
-priv fn resource_facts(c: Call, e: nt.net.Entry, time: Moments) -> Value needs { Js } {
+/// The order is that of `FACTS` in the script below. An answer that is still coming has no end and no size.
+priv fn resource_facts(c: Call, e: nt.net.Entry, time: Moments, is_open: bool) -> Value needs { Js } {
     // A request that was given up after its answer began still tells how that went.
     let is_cut = !e.error.is_empty() && e.status != 0 && e.error == "net::ERR_ABORTED" && e.cause != .Xhr
     // Nor does a page see where a redirect that it follows by itself leads.
@@ -129,11 +134,11 @@ priv fn resource_facts(c: Call, e: nt.net.Entry, time: Moments) -> Value needs {
     } else { t[2] = start }
     // Chromium throws away what a server says in place of a script or sheet.
     let is_refused = e.status >= 400 && (e.cause == .Script || e.cause == .Link)
-    let (encoded, decoded) = if bare || is_cut || is_refused { (0u64, 0u64) } else { (e.encoded, e.decoded) }
+    let (encoded, decoded) = if bare || is_cut || is_refused || is_open { (0u64, 0u64) } else { (e.encoded, e.decoded) }
     let over_wire = if is_refused { 0u64 } else { e.received }
     let shown = !fails && !is_cut && !e.opaque
     let values = [
-        Js.text(e.asked), Js.text(initiator_name(e.cause)), Js.number(begin), Js.number(end)
+        Js.text(e.asked), Js.text(initiator_name(e.cause)), Js.number(begin), Js.number(if is_open { 0.0 } else { end })
         Js.array(c.world, []), Js.number(if shown { e.status.to_f64() } else { 0.0 })
         Js.number(if bare || e.cached && !e.checked { 0.0 } else { 300.0 + over_wire.to_f64() }), Js.number(encoded.to_f64()), Js.number(decoded.to_f64())
         Js.text(if bare || e.cached { "" } else { match e.http { 10 => "http/1.0", 11 => "http/1.1", 20 => "h2", _ => "" } }), Js.text(if shown { e.mime } else { "" })
@@ -310,7 +315,7 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
       super(key, name, type, start, duration);
       this.#facts = facts;
     }
-    static { factsOf = e => e.#facts; }
+    static { factsOf = e => e.#facts ?? document_(); }
   }
   // A document that came from no server or file.
   const NOTHING = ['', 'navigation', 0, 0, [0, 0, 0, 0, 0, 0, 0, 0, 0], 200, 0, 0, 0, '', '', '', false, false, false, '', 0, false];
@@ -319,11 +324,13 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
   const document_ = () => {
     if (came) return came;
     const found = isPage ? logged(0, true)[1] : null, given = found ?? NOTHING;
-    came = resourceFacts(given);
-    came.contentType = page.contentType;
-    came.redirectCount = given[16];
-    came.isReload = given[17];
-    return came;
+    const facts = resourceFacts(given);
+    facts.contentType = page.contentType;
+    facts.redirectCount = given[16];
+    facts.isReload = given[17];
+    // While the document still arrives, there is more to come.
+    if (!found || given[3]) came = facts;
+    return facts;
   };
   const navigationFacts = () => {
     const t = reached(), d = document_();
@@ -342,7 +349,7 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     toJSON() { const { randomizedTriggerRate, value } = this; return { randomizedTriggerRate, value }; }
   }
   class PerformanceNavigationTiming extends PerformanceResourceTiming {
-    constructor(secret) { only(secret, 'PerformanceNavigationTiming'); super(key, location.href, 'navigation', 0, 0, document_()); }
+    constructor(secret) { only(secret, 'PerformanceNavigationTiming'); super(key, location.href, 'navigation', 0, 0, null); }
     get duration() { return reached()[LOAD_END]; }
   }
   if (isPage) facts(PerformanceNavigationTiming, Object.keys(navigationFacts()), navigationFacts);

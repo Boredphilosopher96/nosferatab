@@ -68,7 +68,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| Not planned | WebGL, WebGPU, video playback, PDF, printing. The ledger reports them |
+| Not planned | WebGL, WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
@@ -702,6 +702,19 @@ in a canvas through its SVG effects, which round otherwise. So both read the sam
 
 Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
+
+### Documents that arrive slowly
+
+**A server renders a page in steps and sends each as it is ready. When do its scripts run?** As in Chromium,
+as soon as they are here. A navigation asks for its answer in pieces (`Ask.stream`), and the session gives them
+when it is certain that they are HTML and no driver may replace them.
+
+- `nt.page.arrived` sorts what came so far. When all of it is here, which is the usual case, nothing differs
+  from a document that came whole.
+- Otherwise the page begins with the parser left open (`Page.expect_rest`). It takes the rest from the network
+  by itself, between tasks, so timers and frames run in the gaps.
+- A script that writes in such a gap starts a new document, and one that calls `stop()` ends the old one.
+- If the connection breaks, the document stays "loading" for ever (`Progress.Cut`), as it does in Chromium.
 
 ### Markup from scripts
 

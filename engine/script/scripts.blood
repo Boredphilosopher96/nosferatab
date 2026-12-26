@@ -332,15 +332,29 @@ priv fn compile_ahead(h: Host, later: [nt.page.Task]) needs { Js } {
 
 /// Whether the next task is a script that another thread still compiles.
 priv fn waits_for_compiler(h: Host, wait_us: u32) -> bool needs { Js } {
-    let next = h.realm({ mut r => match r.jobs.get(0) { .Some(.Page { task: .Loaded { id, .. } }) => Option.Some(id.raw.to_u64()), _ => Option.None } }) ?? .None
-    match next { .Some(id) => Js.is_compiling(id, wait_us), .None => false }
+    match h.realm({ mut r => r.script_at(0) }) ?? .None { .Some(id) => Js.is_compiling(id, wait_us), .None => false }
+}
+
+/// How many scripts at the head of the queue other threads still compile. In Chromium a file arrives only
+/// when its compiler is done, so what stands behind it goes first. Stepped time keeps the order, since
+/// nothing may depend on how fast a thread is.
+priv fn count_compiling(h: Host) -> u64 needs { Js } {
+    let n: u64 = 0
+    while true {
+        let next = h.realm({ mut r => if r.time.stepped { Option.None } else { r.script_at(n) } }) ?? .None
+        let .Some(id) = next else { break }
+        if !Js.is_compiling(id, 0) { break }
+        n += 1
+    }
+    n
 }
 
 /// The answer to a request, if it was for a script.
 priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, answer: Option<ScriptAnswer>) needs { Js } {
     if worker_loaded(h, id, answer) { return }
     module_loaded(h, id, node, answer)
-    let _ = finish_imports(h)
+    // What arrived with it comes first, such as a style sheet whose `load` a script waits for.
+    queue_imports(h)
     let _ = h.realm() { mut r =>
         if r.loader.blocking is .Some(b) && b.id == id {
             if std.mem.replace(mut r.loader.blocking, .None) is .Some(w) {
@@ -503,9 +517,6 @@ fn frames_are_held(h: Host) -> bool {
     h.page.with({ mut p => p.is_held({ n => waiting.contains(n) }) }) ?? false
 }
 
-/// False once `window.stop()` ended it.
-priv fn is_parsing(h: Host) -> bool { h.realm({ mut r => r.loader.is_parsing() }) ?? false }
-
 priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     let state = h.realm() { mut r =>
         match r.loader.blocking {
@@ -514,6 +525,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
         }
     }
     if state == .Some(1) || (state == .Some(2) && sheets_pending(h)) { return false }
+    if state == .Some(0) && h.page.with({ mut p => p.is_starved() }) == .Some(true) { return false }
     let blocked = h.realm({ mut r => std.mem.replace(mut r.loader.blocking, .None) })
     // Whatever runs here can open the document anew or stop its parser.
     let opening = openings(h)
@@ -529,7 +541,17 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
         checkpoint(h)
         if openings(h) != opening { return true }
         match progress {
-            .NeedInput => return false
+            // What came until here is something that ran.
+            .NeedInput => return true
+            // No more events come, and the document stays "loading". The page around goes on.
+            .Cut => {
+                let _ = h.realm() { mut r =>
+                    r.loader.phase = .Done
+                    r.loader.is_halted = true
+                }
+                let _ = tell_frame_loaded(h)
+                return true
+            }
             .Custom => make_parsed(h, false)
             .Placed => {}
             .Parsed => {

@@ -17,27 +17,35 @@ priv fn jar_of(h: Host) -> (nt.net.SessionRef, u32) {
     h.page.with({ mut p => (if p.url.is_http() { p.network() } else { nt.net.SessionRef.none() }, p.net_owner) }) ?? (nt.net.SessionRef.none(), 0u32)
 }
 
+/// How a document stands to its own cookies, which a page of another site around it can take away.
+priv fn cookie_standing(h: Host, url: nt.net.Url) -> (nt.net.Origin, Option<nt.net.Partition>) {
+    let (net, owner) = jar_of(h)
+    net.with({ mut s => s.standing(owner, url, url) }) ?? (nt.net.Origin.SameSite, .None)
+}
+
 priv fn cookie_store_call(c: Call, args: [Arg], text: view str) needs { Js } {
     let (url, sealed) = c.host.page.with({ mut p => (p.url.clone(), p.sealed.is_some()) }) ?? (nt.net.Url.blank(), true)
     if sealed { return Js.throw_dom("SecurityError", "Access to the CookieStore API is denied in this context.") }
     let now = wall_ms(c.host)
     let (net, owner) = jar_of(c.host)
+    let (site, partition) = cookie_standing(c.host, url)
     match c.op {
         COOKIE_LIST => {
-            // Name, value, domain, path, end in ms, whether secure, and SameSite, for each.
+            // Name, value, domain, path, end in ms, whether secure, SameSite, and whether partitioned, for each.
             let out: Vec<Value> = []
-            for x in net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.script_list(url, now) }) ?? [] }) ?? [] {
+            for x in net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.script_list(url, now, site, partition) }) ?? [] }) ?? [] {
                 for s in [x.name, x.value] { out.push(Js.text(s)) }
                 out.push(if x.host_only { Js.null() } else { Js.text(x.domain) })
                 out.push(Js.text(x.path))
                 out.push(if x.expires is .Some(at) { Js.number(at) } else { Js.null() })
                 out.push(Js.boolean(x.secure))
                 out.push(match x.same_site { .Strict => Js.text("strict"), .None => Js.text("none"), .Lax => Js.text("lax"), .Unset => Js.null() })
+                out.push(Js.boolean(x.partition.is_some()))
             }
             ret_values(c, out)
         }
         COOKIE_PUT => {
-            let is_done = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.set_from_script(url, arg_text(args, 0, text), now) }) ?? false }) ?? false
+            let is_done = net.with({ mut s => s.with_context(s.context_of(owner), { mut x => x.cookies.set_from_script(url, arg_text(args, 0, text), now, site, partition) }) ?? false }) ?? false
             if is_done { wake_store(c.host) }
             Js.ret_bool(is_done)
         }
@@ -75,9 +83,9 @@ pub const COOKIE_SETUP: str = r#"inside => {
   const unset = new WeakSet();
   const read = () => {
     const all = list(), out = [];
-    for (let i = 0; i < all.length; i += 7) {
-      const [name, value, domain, path, expires, secure, sameSite] = all.slice(i, i + 7);
-      const item = { domain, expires, name, partitioned: false, path, sameSite: sameSite ?? 'lax', secure, value };
+    for (let i = 0; i < all.length; i += 8) {
+      const [name, value, domain, path, expires, secure, sameSite, partitioned] = all.slice(i, i + 8);
+      const item = { domain, expires, name, partitioned, path, sameSite: sameSite ?? 'lax', secure, value };
       if (sameSite === null) unset.add(item);
       out.push(item);
     }
@@ -93,7 +101,7 @@ pub const COOKIE_SETUP: str = r#"inside => {
   };
   const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
   /** Writes one cookie. `life` is in seconds, or null for a cookie without an end. */
-  const write = (what, { name, value, domain, path, sameSite, life }) => {
+  const write = (what, { name, value, domain, path, sameSite, life, partitioned }) => {
     // Space around both goes, as in `document.cookie`.
     const trim = s => s.replace(/^[ \t]+|[ \t]+$/g, '');
     const bare = trim(name), content = trim(value), low = bare.toLowerCase();
@@ -121,6 +129,7 @@ pub const COOKIE_SETUP: str = r#"inside => {
       throw wrong(what, 'Cookie was malformed and could not be stored, due to problem(s) while parsing.');
     }
     line += `; path=${path}; secure; samesite=${sameSite}`;
+    if (partitioned) line += '; partitioned';
     if (domain !== null) line += `; domain=${domain}`;
     if (life !== null) line += `; max-age=${Math.ceil(life)}`;
     if (!put(line) && what === 'set') throw wrong(what, 'Cookie was malformed and could not be stored, due to problem(s) while parsing.');
@@ -132,7 +141,7 @@ pub const COOKIE_SETUP: str = r#"inside => {
   const look = store => {
     let now;
     try { now = read(); } catch { return; }
-    const same = (a, b) => a.name === b.name && a.path === b.path && a.domain === b.domain;
+    const same = (a, b) => a.name === b.name && a.partitioned === b.partitioned && a.path === b.path && a.domain === b.domain;
     const tell = init => later(() => fire(new CookieChangeEvent('change', init), () => {}, store));
     for (const old of last) {
       if (now.some(c => same(c, old))) continue;
@@ -166,7 +175,7 @@ pub const COOKIE_SETUP: str = r#"inside => {
       if (!arguments.length) throw wrong('delete', '1 argument required, but only 0 present.');
       const options = isObject(name) ? name : { name }, path = options.path === undefined ? '/' : text(options.path);
       const domain = options.domain === undefined || options.domain === null ? null : text(options.domain);
-      write('delete', { name: member(options, 'name', 'delete', 'CookieStoreDeleteOptions'), value: '', domain, path, sameSite: 'strict', life: 0 });
+      write('delete', { name: member(options, 'name', 'delete', 'CookieStoreDeleteOptions'), value: '', domain, path, sameSite: 'strict', life: 0, partitioned: !!options.partitioned });
       return soon();
     }
     async get(name) {
@@ -190,7 +199,7 @@ pub const COOKIE_SETUP: str = r#"inside => {
       const domain = o.domain === undefined || o.domain === null ? null : text(o.domain);
       const expires = o.expires === undefined || o.expires === null ? null : +o.expires;
       const maxAge = o.maxAge === undefined || o.maxAge === null ? null : Math.trunc(+o.maxAge) || 0;
-      const init = { name: member(o, 'name', 'set', 'CookieInit'), domain, path: o.path === undefined ? '/' : text(o.path), sameSite: o.sameSite === undefined ? 'strict' : text(o.sameSite) };
+      const init = { name: member(o, 'name', 'set', 'CookieInit'), domain, path: o.path === undefined ? '/' : text(o.path), partitioned: !!o.partitioned, sameSite: o.sameSite === undefined ? 'strict' : text(o.sameSite) };
       if (expires !== null && !Number.isFinite(expires)) throw wrong('set', "Failed to read the 'expires' property from 'CookieInit': The provided double value is non-finite.");
       if (!['strict', 'lax', 'none'].includes(init.sameSite)) throw wrong('set', `Failed to read the 'sameSite' property from 'CookieInit': The provided value '${init.sameSite}' is not a valid enum value of type CookieSameSite.`);
       init.value = member(o, 'value', 'set', 'CookieInit');
