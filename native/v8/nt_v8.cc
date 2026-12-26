@@ -1875,14 +1875,14 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
 }
 v8::Intercepted index_put(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
-  World *w = world_of(cx);
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX_SET);
   if (!m) return v8::Intercepted::kNo;
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a[2] = {{NT_V8_NUMBER, 0, 0, 0, double(i), 0}, {}};
   if (!convert(*m, cx, 0, m->args.empty() ? 'o' : m->args.back(), v, text, a[1])) return v8::Intercepted::kYes;
-  if (!ask(w, *m, info, a, 2, text)) return v8::Intercepted::kNo;
+  ask(w, *m, info, a, 2, text);
   info.GetReturnValue().Set(true);
   return v8::Intercepted::kYes;
 }
@@ -3830,7 +3830,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
     rt->late[size_t(constant)].push_back(kept);
   }
   if (kind == NT_V8_CONSTRUCTOR) k.construct = kept;
-  else if (kind >= NT_V8_INDEX && kind <= NT_V8_NAMED_KEYS) k.traps[kind] = kept;
+  else if (kind >= NT_V8_INDEX && kind <= NT_V8_INDEX_SET) k.traps[kind] = kept;
   else k.members.push_back(kept);
   return 0;
 }
