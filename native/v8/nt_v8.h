@@ -44,6 +44,11 @@ typedef struct { uint32_t iface, id; } nt_v8_object;
 
 /* One node as the engine keeps it. Links are node ids, and 0 is none. */
 typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
+/* What an element has besides, in the row that `data` names. Its attributes are `count` of all from `at`
+ * on. Names are the page's atoms, and 0 is the empty one. */
+typedef struct { uint32_t at, count, id, class_name, classes, contents, shadow; uint8_t style, was_styled; } nt_v8_element;
+/* An attribute, whose value is at `at..at + len` of the page's text of values. */
+typedef struct { uint32_t name, at, len; } nt_v8_attr;
 
 /* What the host knows the page of a group by: nt.script.Host. Only `group` means something here. */
 typedef struct { uint64_t page, objects, events, web; uint32_t group; } nt_v8_page;
@@ -233,10 +238,24 @@ NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
-/* Beside the answer: the nodes of the call's page, with a node's id as its place. They must stay as they
+/* Beside the answer: the nodes of the call's page, with a node's id as its place, the rows of its elements,
+ * all their attributes and the text of all values. They must stay as they
  * are until the script that called gives control back, by its next host call or its end. Until then the
- * getters that nt.script.Member describes as answers about the tree need no host call. */
-NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
+ * members that nt.script.Member describes as answers about the tree need no host call. */
+NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
+                            const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, uint32_t rules);
+/* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
+enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4 };
+/* Also beside the answer, and for as long: the nodes of the list that the call was made on. */
+NT_API void nt_v8_lend_list(nt_v8_rt *, const uint32_t *ids, size_t count);
+NT_API void nt_v8_lend_refs(nt_v8_rt *, const nt_v8_node *nodes, size_t count);
+/* Answers with the text of an atom of the page, in capitals if `upper`. An atom never gets another text, so
+ * the string is made once and kept for the page. */
+NT_API void nt_v8_ret_name(nt_v8_rt *, uint32_t atom, int32_t upper, const uint8_t *text, size_t len);
+/* Inside a call that asks for an attribute by its name: whether it is worth making an atom of the name. */
+NT_API int32_t nt_v8_wants_name(nt_v8_rt *);
+/* The atom that the name stands for, on an HTML element or on others. */
+NT_API void nt_v8_learn_name(nt_v8_rt *, uint32_t atom, int32_t html);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
