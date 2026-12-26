@@ -34,8 +34,14 @@ Work inside your package's directory. To change another package's public types, 
    and sizes. Use `@overflow(wrap)` or `Lu` for arithmetic on page data, since an overflow trap ends
    the context. `std.Unsafe` belongs in `native/` only.
 8. **Hot loops do not allocate.** Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper. Add
-   assembly only with a benchmark that shows the gain, and keep a Blood version that tests compare
-   it against.
+   assembly only with a benchmark that shows the gain.
+9. **Don't tie the design to Macs.** Sam wants other chips and systems later (2026-12-26). Whatever
+   depends on one, such as assembly, Metal, VideoToolbox, the sandbox, the Keychain, system fonts or a
+   system folder, sits behind a small interface in one place in `native/`. A portable version stands
+   beside it, and a test shows that both give the same result. Choose when building, so that the M1
+   pays nothing. Don't assume the page size, the size of a cache line or unused address bits.
+   [The design](docs/architecture.md#what-if-the-next-machine-isnt-a-mac) has the list. This asks for
+   no port now: tune for the M1.
 
 ## Before you open a pull request
 
