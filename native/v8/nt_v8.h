@@ -42,6 +42,9 @@ typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; }
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
 
+/* One node as the engine keeps it. Links are node ids, and 0 is none. */
+typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
+
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
@@ -173,14 +176,19 @@ NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items,
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
 
 /* Wrappers. A world has one per node or object for as long as scripts can reach it. All wrappers
- * of a tree keep each other alive. Inside a constructor of the same interface, the first of these
+ * of a tree keep each other alive. `root` is the top of the node's tree, which gets a wrapper too,
+ * so that it has one whenever a node of its tree does. Inside a constructor of the same interface, the first of these
  * calls gives the object under construction its identity, so subclasses work. */
-NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root);
+NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API nt_v8_val nt_v8_wrap_object(nt_v8_rt *, uint32_t world, nt_v8_object object);
-/* Only inside a host call, and for the nodes of its group. */
-NT_API void nt_v8_regroup(nt_v8_rt *, const nt_v8_node *nodes, size_t len, nt_v8_node root);
+/* Only inside a host call, and for the nodes of its group: the whole tree that
+ * had `top` as its root is now part of the tree of `root`, another one. */
+NT_API void nt_v8_tree_joined(nt_v8_rt *, nt_v8_node top, nt_v8_node root, uint32_t root_iface);
+/* `nodes` are now a tree of their own with `top` as its root. It can be among them.
+ * `group` is -1 for that of the current host call. */
+NT_API void nt_v8_tree_left(nt_v8_rt *, int64_t group, const nt_v8_node *nodes, size_t len, nt_v8_node top, uint32_t top_iface);
 /* Each moves up to `cap` entries out and returns their number. Repeat until it is 0. */
-NT_API size_t nt_v8_take_dead_trees(nt_v8_rt *, uint32_t group, nt_v8_node *out, size_t cap);
+NT_API size_t nt_v8_take_dead_nodes(nt_v8_rt *, uint32_t group, nt_v8_node *out, size_t cap);
 NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, uint32_t group, nt_v8_object *out, size_t cap);
 
 NT_API nt_v8_val nt_v8_keep(nt_v8_rt *, nt_v8_val);
@@ -198,9 +206,13 @@ NT_API void nt_v8_ret_number(nt_v8_rt *, double);
 NT_API void nt_v8_ret_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 /* The same as returning nt_v8_wrap_*, without making a value. */
-NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root);
+NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
+/* Beside the answer: the nodes of the call's page, with a node's id as its place. They must stay as they
+ * are until the script that called gives control back, by its next host call or its end. Until then the
+ * getters that nt.script.Member describes as answers about the tree need no host call. */
+NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);

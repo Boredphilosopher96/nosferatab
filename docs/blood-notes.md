@@ -80,3 +80,5 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
 - **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
   a `priv fn px`.
+- **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
+  another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.

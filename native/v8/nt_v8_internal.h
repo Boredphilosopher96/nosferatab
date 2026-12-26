@@ -18,6 +18,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-fast-api-calls.h"
 
 using v8::Local;
 using v8::Value;
@@ -26,32 +27,62 @@ struct World;
 struct Group;
 struct Inspector;
 
-// What a wrapper's field points to.
+// What a wrapper's field names.
 struct Identity {
   uint32_t iface = 0, id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
   bool is_node = false;
+  uint8_t type = 0;  // a node's `nodeType`
+  uint32_t at = 0;  // its place in nt_v8_rt::identities, once an object has it
 };
 struct Wrapper : Identity {
   v8::Global<v8::Object> handle;
   World *world;
+  // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
+  Wrapper *next = this, *prev = this;
 };
-struct Tree {
-  v8::Global<v8::Set> members;  // weak
-  World *world;
-  uint64_t root;
-  uint32_t size;
+// Memory for wrappers, in blocks that are used again but not returned before the runtime ends. A page
+// can make and drop them by the hundred thousand.
+class WrapperPool {
+ public:
+  void *take() {
+    if (!free_) grow();
+    Cell *c = free_;
+    free_ = c->next;
+    return c;
+  }
+  void give(void *at) { free_ = new (at) Cell{free_}; }
+
+ private:
+  union Cell { Cell *next; alignas(Wrapper) char room[sizeof(Wrapper)]; };
+  void grow() {
+    size_t n = blocks_.size() < 6 ? size_t(64) << blocks_.size() : 4096;
+    blocks_.emplace_back(new Cell[n]);
+    for (size_t i = n; i--;) give(&blocks_.back()[i]);
+  }
+  Cell *free_ = nullptr;
+  std::vector<std::unique_ptr<Cell[]>> blocks_;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
 
 struct Method {
   nt_v8_rt *rt;
+  uint32_t at;  // its place in nt_v8_rt::methods
   uint32_t kind, op, iface;
   std::string name;
   std::string args;  // one letter per declared argument
   uint32_t required;
   bool rest;
   double constant;
+  char near;  // which answer about the tree a getter gives, see nt_v8_member
+};
+// The nodes of a page, which the host lent with its last answer. They stay as they are while the script
+// runs that got the answer: whatever enters the host or V8 again gives them back first.
+struct Loan {
+  const nt_v8_tree_node *nodes = nullptr;
+  size_t count = 0;
+  const World *owner = nullptr;  // of the script
+  uint32_t world = UINT32_MAX;
 };
 struct Interface {
   Identity blank;              // of a new object whose constructor has not answered yet
@@ -59,6 +90,8 @@ struct Interface {
   int32_t parent;
   std::string setup;
   v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
+  bool has_window = false;     // the global object is one of these, or inherits from it
+  uint8_t type = 0;            // the `nodeType` of its nodes
   Method *construct = nullptr;
   std::vector<Method *> members;  // everything but the constructor and the traps
   Method *traps[NT_V8_NAMED_KEYS + 1] = {};
@@ -83,9 +116,9 @@ struct World {
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
+  std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
-  std::unordered_map<uint64_t, Tree *> trees;
 };
 struct Failure {
   v8::Global<Value> value;
@@ -107,8 +140,10 @@ struct Place { std::string url, function; };
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
-  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
-  std::vector<uint64_t> dead_objects, dead_trees;
+  std::vector<World *> worlds;
+  std::unordered_map<uint64_t, Holders> object_holders;
+  std::vector<uint64_t> dead_objects;
+  std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
   std::deque<Import> imports;
 };
@@ -119,6 +154,9 @@ struct Frame {
   Local<v8::Object> fresh = {};  // the object under construction, until it has an identity
   uint32_t fresh_iface = 0;
   bool answered = false;
+  Loan loan = {};
+  Local<Value> self = {};  // what `serial` is a handle of
+  uint32_t serial = 0;
   Frame *outer = nullptr;
   double *number = nullptr;  // where a number goes when V8 itself asked
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
@@ -163,6 +201,12 @@ struct nt_v8_rt {
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
+  WrapperPool wrappers;
+  std::vector<const Identity *> identities{nullptr};
+  std::vector<uint32_t> free_identities;
+  // The world that called last, since it nearly always calls again.
+  v8::Global<v8::Context> last_context;
+  World *last_world = nullptr;
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
@@ -175,6 +219,7 @@ struct nt_v8_rt {
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
+  Loan loan;
   Frame *frame = nullptr;
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
@@ -210,6 +255,7 @@ struct Enter {
   v8::HandleScope handles;
   nt_v8_rt *rt;
   explicit Enter(nt_v8_rt *r) : isolate(nt_awake(r)), handles(r->iso), rt(r) {
+    rt->loan = {};
     if (rt->watch.depth++) return;
     turn();
     if (!nt_watch_awake.load(std::memory_order_relaxed)) nt_watch_wake();
