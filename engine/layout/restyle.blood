@@ -2,13 +2,15 @@
 namespace nt.layout
 
 /// Gives every fragment of the last layout the style that its box would get now. `false` if that takes layout.
-pub fn Kept.recolor(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree) -> bool {
+pub fn Kept.recolor(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree) -> bool {
     if k.boxes.has_split || styles.has_first_lines() { return false }
-    // Collapsed borders are worked out from the styles of the whole table.
-    for t in k.boxes.tables { if t.borders.is_some() { return false } }
+    let joined = k.joined_parts()
+    if !joined.is_empty() && (styles.touched.lines || !k.recolor_borders(doc, styles, joined, mut tree)) { return false }
+    let touched: Vec<bool> = Vec.filled(doc.bound(), false)
+    for n in styles.touched.nodes { if n.at() < touched.len() { touched[n.at()] = true } }
     for f in mut tree.fragments {
         // Lines have no box and no style.
-        if f.order != 0 { f.style = k.style_now(doc, mut styles, BoxId { raw: f.order }) }
+        if f.order != 0 && k.may_differ(doc, touched, BoxId { raw: f.order }) { f.style = k.style_now(doc, mut styles, joined, BoxId { raw: f.order }) }
     }
     for t in mut tree.tables {
         for c in mut t.columns { c.style = styles.of(c.node) }
@@ -16,23 +18,102 @@ pub fn Kept.recolor(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut t
     true
 }
 
-priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, id: BoxId) -> nt.base.StyleId {
+/// Whether the element that a box takes its style from is among those with a new one.
+priv fn Kept.may_differ(k: Kept, doc: nt.dom.Doc, touched: Vec<bool>, id: BoxId) -> bool {
+    let at = id
+    while at != VIEWPORT_BOX && !at.is_none() {
+        let row = k.boxes.get(at)
+        if row.node.is_none() {
+            // An anonymous box, which follows the one around it.
+            at = row.parent
+            continue
+        }
+        // Of generated boxes too: the elements themselves are listed for those.
+        let from = if doc.kind(row.node) == .Element { row.node } else { doc.node(row.node).parent }
+        return from.is_none() || touched[from.at()]
+    }
+    false
+}
+
+/// What a box is in a table with collapsed borders.
+@derive(Copy, Eq, Show)
+priv enum Joined { No, Cell, Table }
+
+/// The tables with collapsed borders and their cells, by box. Empty when there are none.
+priv fn Kept.joined_parts(k: Kept) -> Vec<Joined> {
+    let out: Vec<Joined> = []
+    for t in k.boxes.tables {
+        if t.borders.is_none() { continue }
+        if out.is_empty() { out = Vec.filled(k.boxes.rows.len(), Joined.No) }
+        out[t.box.at()] = .Table
+        for c in t.cells { out[c.box.at()] = .Cell }
+    }
+    out
+}
+
+/// Gives collapsed borders the new styles of the boxes they come from. All widths and kinds of lines are
+/// as before, so the same ones win. `false` when a box is among those that this can't tell apart.
+priv fn Kept.recolor_borders(mut k: Kept, doc: nt.dom.Doc, styles: nt.style.Styles, joined: Vec<Joined>, mut tree: Tree) -> bool {
+    let changed: Vec<bool> = Vec.filled(k.boxes.rows.len(), false)
+    let is_part = false
+    for n in styles.touched.nodes {
+        if doc.kind(n) != .Element || !doc.is_within(n, nt.dom.ROOT) { continue }
+        let id = k.boxes.of(n)
+        if id.is_none() { continue }
+        let display = styles.box_of(styles.of(n)).display
+        // Columns share a place in the order of precedence.
+        if display is .TableColumn | .TableColumnGroup { return false }
+        changed[id.at()] = true
+        is_part = is_part || joined[id.at()] != .No || display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup
+    }
+    if !is_part { return true }
+    for i in 0..k.boxes.tables.len() {
+        // By place in the order of precedence, as [[collapse_borders]] counts them.
+        let order: Vec<BoxId> = [BoxId.none()]
+        for r in k.boxes.tables[i].rows {
+            for c in r.first_cell..r.end_cell { order.push(k.boxes.tables[i].cells[c.to_u64()].box) }
+        }
+        for r in k.boxes.tables[i].rows { order.push(r.box) }
+        for s in k.boxes.tables[i].sections { order.push(s.box) }
+        // Columns and their groups.
+        order.push(BoxId.none())
+        order.push(BoxId.none())
+        order.push(k.boxes.tables[i].box)
+        let any = false
+        for b in order { any = any || changed[b.at()] }
+        let .Some(borders) = std.mem.replace(mut k.boxes.tables[i].borders, .None) else { continue }
+        if any {
+            for e in mut borders.edges {
+                if e.is_empty() { continue }
+                let from = order[e.order().to_u64()]
+                if changed[from.at()] { e.style = styles.of(k.boxes.get(from).node) }
+            }
+            for t in mut tree.tables {
+                if t.source.to_u64() == i && t.borders.is_some() { t.borders = .Some(borders.clone()) }
+            }
+        }
+        k.boxes.tables[i].borders = .Some(move borders)
+    }
+    true
+}
+
+priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, joined: Vec<Joined>, id: BoxId) -> nt.base.StyleId {
     let row = k.boxes.get(id)
     if id == VIEWPORT_BOX { return row.style }
     if row.node.is_none() {
         // At most a few of these are nested, for missing parts of a table.
-        let around = k.style_now(doc, mut styles, row.parent)
+        let around = k.style_now(doc, mut styles, joined, row.parent)
         if around == k.boxes.get(row.parent).style { return row.style }
-        return anonymous_again(mut styles, around, row.style)
+        return if joined.is_empty() { anonymous_again(mut styles, around, row.style) } else { joined_again(mut styles, joined[id.at()], anonymous_again(mut styles, around, row.style), row.style) }
     }
     if row.pseudo == .Value {
         // Text in a button or in the box around the text of a field, or that box.
-        if row.kind == .Text { return k.style_now(doc, mut styles, row.parent) }
+        if row.kind == .Text { return k.style_now(doc, mut styles, joined, row.parent) }
         return styles.editor(styles.of(row.node), doc.is_html(row.node, nt.base.names.INPUT))
     }
     if row.pseudo == .Marker {
         // Its text has the style of the box around it, which add_marker made from that of `::marker`.
-        if k.boxes.get(row.parent).pseudo == .Marker { return k.style_now(doc, mut styles, row.parent) }
+        if k.boxes.get(row.parent).pseudo == .Marker { return k.style_now(doc, mut styles, joined, row.parent) }
         let .Some(own) = styles.pseudo_of(row.node, .Marker) else { return row.style }
         if row.has(OUTSIDE_MARKER) { return as_outside(mut styles, own) }
         let margins = styles.style(row.style).surround
@@ -42,11 +123,20 @@ priv fn Kept.style_now(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, id
     let new = styles.of(if doc.kind(row.node) == .Element { row.node } else { doc.node(row.node).parent })
     // The root element is laid out in the direction of `body`.
     if row.parent == VIEWPORT_BOX { return styles.with_direction(new, styles.text_of(row.style).rtl) }
+    if !joined.is_empty() && joined[id.at()] != .No { return joined_again(mut styles, joined[id.at()], new, row.style) }
     // Outside a table, as directly in a flexible `details`, it is a block like any other.
     let up = k.boxes.get(row.parent)
     let in_table = is_table(styles, up) || is_table_part(styles, up.style) && is_table(styles, k.boxes.get(up.parent))
     if in_table && styles.box_of(new).display is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup && row.kind == .Block { return sides_used(mut styles, new, no_sides(), true) }
     new
+}
+
+/// The style `new` of a table or cell with the halves of collapsed borders that `old` has.
+priv fn joined_again(mut styles: nt.style.Styles, part: Joined, new: nt.base.StyleId, old: nt.base.StyleId) -> nt.base.StyleId {
+    if part == .No { return new }
+    let b = styles.border_of(old)
+    let used = nt.style.Sides { top: b.top.width, right: b.right.width, bottom: b.bottom.width, left: b.left.width }
+    sides_used(mut styles, new, used, part == .Table)
 }
 
 /// The style of an anonymous box, which was `old`, now that the box around it has the style `around`.
