@@ -33,6 +33,12 @@ pub struct Image {
 @derive(Copy, Eq, Show)
 pub struct Vector { pub width: Option<f64>, pub height: Option<f64>, pub ratio: f64 }
 
+/// The size at `density` pixels per CSS px. Infinite where `sizes` is 0. A candidate of `0x` changes nothing.
+pub fn Vector.at(v: Vector, density: f32) -> Vector {
+    if !(density > 0.0) { return v }
+    Vector { width: v.width.map({ move w => (w.to_f32() / density).to_f64() }), height: v.height.map({ move h => (h.to_f32() / density).to_f64() }), ratio: v.ratio }
+}
+
 /// Which image an element shows, and how many of its pixels make a CSS px.
 @derive(Copy, Eq, Show)
 pub struct Shown { pub row: u32, pub density: f32 }
@@ -46,13 +52,21 @@ pub struct Images {
     priv by_url: std.SecureMap<u64, u32>
     priv by_node: std.SecureMap<u64, Shown>
     priv free: Vec<u32>
+    /// Rows whose files the raster layer lacks.
+    priv unsent: Vec<u32>
     /// Images that the raster layer has and the page no longer needs.
     priv dropped: Vec<nt.base.ImageId>
+    /// The icon for images that can't be had, once a page needs it.
+    priv icon: Option<Shown>
     /// Upper half of every image id, to tell apart pages that share a raster. The host gets it from
     /// `Raster.open_page` and sets it before the page loads anything.
     pub page: u16
     /// What the canvases of the page show at the moment.
     pub bitmaps: Vec<Bitmap>
+    /// Of the screen, to choose from an `image-set()`.
+    pub dpr: f32
+    /// Some style has images that take room: markers of list items, or `content`.
+    pub shape_boxes: bool
 }
 
 /// A canvas that something was drawn on.
@@ -66,7 +80,7 @@ priv fn no_info() -> Info { Info { format: .Png, width: 0, height: 0, orientatio
 priv fn free_row() -> Image { Image { state: .Free, info: no_info(), vector: .None, bytes: [], is_sent: false, key: 0, waiting: [] } }
 
 pub fn Images.new(key: std.crypto.SipKey) -> Images {
-    Images { hash_key: key, rows: [free_row()], by_url: std.SecureMap.with_key(key), by_node: std.SecureMap.with_key(key), free: [], dropped: [], page: 0, bitmaps: [] }
+    Images { hash_key: key, rows: [free_row()], by_url: std.SecureMap.with_key(key), by_node: std.SecureMap.with_key(key), free: [], unsent: [], dropped: [], icon: .None, page: 0, dpr: 1.0, shape_boxes: false, bitmaps: [] }
 }
 
 priv fn node_key(n: nt.base.NodeRef) -> u64 { n.generation.to_u64() << 32 | n.node.raw.to_u64() }
@@ -81,11 +95,16 @@ pub fn Image.natural(i: Image) -> Vector {
 pub fn Images.file(s: Images, id: nt.base.ImageId) -> [u8] { s.rows[(id.raw & 0xffff).to_u64()].bytes.view_of() }
 
 pub fn Images.get(s: Images, row: u32) -> view Image { s.rows[row.to_u64()] }
-pub fn Images.count(s: Images) -> u64 { s.rows.len() - 1 - s.free.len() }
+/// Without the icon.
+pub fn Images.count(s: Images) -> u64 { s.rows.len() - 1 - s.free.len() - if s.icon.is_some() { 1u64 } else { 0 } }
 pub fn Images.id(s: Images, row: u32) -> nt.base.ImageId { nt.base.ImageId { raw: s.page.to_u32() << 16 | row } }
 
 /// The hash of a complete URL. The fragment doesn't matter, except inside SVG images.
 pub fn Images.key_of(s: Images, url: view str) -> u64 { s.hash_key.hash24(std.bytes.of_str(url[0..url.find("#") ?? url.len()])) }
+
+/// For the image of a mask. Chromium asks for those as scripts ask for files of other sites, which can
+/// fail where a plain request doesn't, so the two don't share an answer.
+pub fn Images.mask_key(s: Images, url: view str) -> u64 { s.key_of(url) ^ 1 << 63 }
 
 /// The row for a URL given by its hash.
 pub fn Images.find(s: Images, key: u64) -> Option<u32> {
@@ -142,7 +161,10 @@ pub fn Images.arrived(mut s: Images, row: u32, move bytes: Vec<u8>, is_svg: bool
     s.rows[i].state = state
     s.rows[i].info = info
     s.rows[i].vector = size
-    if state == .Ready { s.rows[i].bytes = move bytes }
+    if state == .Ready {
+        s.rows[i].bytes = move bytes
+        s.unsent.push(row)
+    }
     std.mem.take(mut s.rows[i].waiting)
 }
 
@@ -153,19 +175,30 @@ pub fn Images.shown(s: Images, node: nt.base.NodeRef) -> Option<Shown> {
     match got { .Ok(v) => .Some(v), .Err(_) => .None }
 }
 
+/// Makes the icon for broken images ready to draw, for a screen of `dpr` px per CSS px.
+pub fn Images.need_icon(mut s: Images, dpr: f32) {
+    if s.icon.is_some() { return }
+    // No URL has this hash but by chance, as with any two.
+    let row = s.add(s.key_of("icon")) ?? 0
+    if row == 0 { return }
+    let is_sharp = dpr >= 2.0
+    let _ = s.arrived(row, if is_sharp { SHARP_ICON.to_vec() } else { ICON.to_vec() }, false, true, { _file => Option<Vector>.None })
+    s.icon = .Some(Shown { row, density: if is_sharp { 2.0 } else { 1.0 } })
+}
+pub fn Images.broken_icon(s: Images) -> Option<Shown> { s.icon }
+
 /// Natural size of an element's image in CSS px, or `None` while there is no usable image. Only an SVG
 /// file can lack a side.
 pub fn Images.natural(s: Images, node: nt.base.NodeRef) -> Option<Vector> {
     let .Some(v) = s.shown(node) else { return .None }
+    s.size_of(v)
+}
+
+/// The same for an image that isn't an element's.
+pub fn Images.size_of(s: Images, v: Shown) -> Option<Vector> {
     let image = s.rows[v.row.to_u64()]
     if image.state != .Ready { return .None }
-    let n = image.natural()
-    // Infinite where `sizes` is 0. A candidate of `0x` changes nothing.
-    if v.density > 0.0 {
-        if n.width is .Some(w) { n.width = .Some((w.to_f32() / v.density).to_f64()) }
-        if n.height is .Some(h) { n.height = .Some((h.to_f32() / v.density).to_f64()) }
-    }
-    .Some(n)
+    .Some(image.natural().at(v.density))
 }
 
 /// Forgets elements that `is_alive` refuses and images that no element shows, no element waits for and
@@ -179,6 +212,7 @@ pub fn Images.sweep(mut s: Images, is_alive: |nt.base.NodeRef| -> bool, is_used:
     }
     for i in 1..s.rows.len() {
         let state = s.rows[i].state
+        if s.icon is .Some(v) && v.row.to_u64() == i { continue }
         if used[i] || state == .Free || state == .Loading || is_used(i.to_u32()) { continue }
         if s.rows[i].is_sent { s.dropped.push(s.id(i.to_u32())) }
         let _ = s.by_url.remove(s.rows[i].key)
@@ -192,13 +226,15 @@ pub fn Images.take_dropped(mut s: Images) -> Vec<nt.base.ImageId> { std.mem.take
 
 pub struct Unsent { pub id: nt.base.ImageId, pub orientation: u8, pub bytes: Vec<u8> }
 
-/// The files that the raster layer doesn't have yet. They are its own from here on.
-pub fn Images.take_unsent(mut s: Images) -> Vec<Unsent> {
-    let out: Vec<Unsent> = []
-    for i in 1..s.rows.len() {
+/// The next file that the raster layer lacks. One at a time, so that no more than one is held twice.
+pub fn Images.take_unsent(mut s: Images) -> Option<Unsent> {
+    while !s.unsent.is_empty() {
+        let row = s.unsent.pop() ?? 0
+        let i = row.to_u64()
+        // It may be gone already.
         if s.rows[i].state != .Ready || s.rows[i].is_sent || s.rows[i].vector.is_some() { continue }
         s.rows[i].is_sent = true
-        out.push(Unsent { id: s.id(i.to_u32()), orientation: s.rows[i].info.orientation, bytes: std.mem.take(mut s.rows[i].bytes) })
+        return .Some(Unsent { id: s.id(row), orientation: s.rows[i].info.orientation, bytes: std.mem.take(mut s.rows[i].bytes) })
     }
-    out
+    .None
 }
