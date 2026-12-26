@@ -39,7 +39,7 @@ layer Fake(h: u64): Fetcher {
             for x in s.routes {
                 if found || x.on != on { continue }
                 found = true
-                s.events.push(.Response { id: r.id, status: x.status, reason: "", http: 11, remote: "127.0.0.1:80", headers: x.headers.clone() })
+                s.events.push(.Response { id: r.id, status: x.status, reason: "", http: 11, remote: "127.0.0.1:80", headers: x.headers.clone(), size: 0, timing: Timing.none() })
                 if !x.body.is_empty() {
                     let half = x.body.len() / 2
                     s.events.push(.Data { id: r.id, bytes: std.bytes.of_str(x.body[0..half]) })
@@ -51,6 +51,7 @@ layer Fake(h: u64): Fetcher {
             s.asked.push(if r.body.is_empty() { on } else { "$on ${std.text.from_utf8_lossy(r.body)}" })
         }
     }
+    fn send(id: RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
     fn cancel(id: RequestId) {
         with_server(h) { mut s =>
             s.canceled += 1
@@ -62,8 +63,6 @@ layer Fake(h: u64): Fetcher {
         for e in move with_server(h, { mut s => std.mem.take(mut s.events) }) { out.push(move e) }
     }
 }
-
-fn event_id(e: Event) -> RequestId { match e { .Response { id, .. } => id, .Data { id, .. } => id, .Finished { id, .. } => id, .Failed { id, .. } => id } }
 
 fn ok(on: str, body: str) -> Route { route(on, 200, [], body) }
 fn route(on: str, status: u16, headers: Vec<(str, str)>, body: str) -> Route {
@@ -91,6 +90,7 @@ fn told(mut s: Session) -> str {
             .Began { id: _, head } => { out.push("began ${head.status};") }
             .Piece { id: _, bytes } => { out.push("${std.text.from_utf8_lossy(bytes)};") }
             .Ended { id: _ } => { out.push("ended") }
+            .Socket { id: _, what } => { out.push("$what;") }
             .Failed { id: _, reason, detail } => { out.push(if detail.is_empty() { reason } else { "$reason $detail" }) }
         }
     }
@@ -111,6 +111,67 @@ fn noted(mut s: Session) -> str {
         }
     }
     out
+}
+
+test "browser contexts don't share cookies" {
+    let srv = serve([route("GET http://localhost:3000/", 200, [("Set-Cookie", "a=1")], "x")])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        s.set_context(2, 7)
+        s.inherit(3, 2)
+        assert s.context_of(1) == 0 && s.context_of(2) == 7 && s.context_of(3) == 7
+        for owner in [1u32, 2, 3, 1] {
+            let ask = load("http://localhost:3000/", .Document, "about:blank")
+            ask.owner = owner
+            let _ = s.start(move ask)
+            settle_all(mut s)
+        }
+        // The third knows the cookie of the second, and the fourth that of the first.
+        assert [sent(srv, i, "cookie") for i in 0..4] == ["-", "-", "a=1", "a=1"]
+        assert s.with_context(7, { mut c => c.cookies.all().len() }) == .Some(1)
+        s.close_context(7)
+        assert s.with_context(7, { mut c => c.cookies.all().len() }).is_none()
+        assert s.with_context(0, { mut c => c.cookies.all().len() }) == .Some(1)
+    }
+}
+
+test "what a server learns about the page before" {
+    // To the same origin, to another one, and to one without encryption.
+    let expected = [
+        ("no-referrer", "- - -"), ("no-referrer-when-downgrade", "all all -"), ("same-origin", "all - -"), ("origin", "origin origin origin")
+        ("strict-origin", "origin origin -"), ("origin-when-cross-origin", "all origin origin"), ("strict-origin-when-cross-origin", "all origin -")
+        ("unsafe-url", "all all all")
+    ]
+    let from = url("https://u:p@a.test/x?y#z")
+    for e in expected {
+        assert ReferrerPolicy.parse(e.0).is_some()
+        let policy = ReferrerPolicy.parse(e.0) ?? .NoReferrer
+        let got: Vec<str> = []
+        for to in ["https://a.test/", "https://b.test/", "http://a.test/"] {
+            got.push(match referrer(policy, from, url(to)) { "" => "-", "https://a.test/x?y" => "all", "https://a.test/" => "origin", _ => "?" })
+        }
+        assert std.text.join(got, " ") == e.1
+    }
+    assert referrer(.UnsafeUrl, url("file:///a"), from) == ""
+    assert ReferrerPolicy.parse("nonsense").is_none()
+    assert header_policy([Header { name: "Referrer-Policy", value: "origin, future-policy" }]) == Option.Some(ReferrerPolicy.Origin)
+}
+
+test "a redirect can change what later servers learn" {
+    let srv = serve([
+        route("GET http://localhost:3000/a", 302, [("Location", "/b"), ("Referrer-Policy", "no-referrer")], ""), ok("GET http://localhost:3000/b", "b")
+    ])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(srv) } {
+        let s = Session.new()
+        assert run(mut s, load("http://localhost:3000/a", .Document, "http://localhost:3000/x")) == "200 http://localhost:3000/b Access.Basic b"
+        assert sent(srv, 0, "referer") == "http://localhost:3000/x"
+        assert sent(srv, 1, "referer") == "-"
+        let post = load("http://localhost:3000/b", .Document, "http://localhost:3000/x")
+        post.method = "POST"
+        post.policy = .NoReferrer
+        let _ = run(mut s, move post)
+        assert sent(srv, 2, "origin") == "null"
+    }
 }
 
 test "a page and what it needs" {
@@ -186,7 +247,7 @@ test "other origins have to agree" {
         assert sent(srv, 0, "origin") == "http://app.test"
         assert run(mut s, load("http://api.test/all", .Fetch, from)) == "200 http://api.test/all Access.Cors open"
         // Without credentials the cookie of the stranger is not stored.
-        assert s.cookies.all().is_empty()
+        assert s.contexts[0].cookies.all().is_empty()
         let mine = load("http://api.test/me", .Fetch, from)
         mine.credentials = .Include
         assert run(mut s, move mine) == "200 http://api.test/me Access.Cors mine"
@@ -236,7 +297,7 @@ test "a driver answers for the server" {
         assert !s.decide(id, .Fail { reason: "net::ERR_FAILED" })
         settle_all(mut s)
         assert told(mut s) == "201 http://localhost/api/a Access.Basic fake"
-        assert s.cookies.all().len() == 1
+        assert s.contexts[0].cookies.all().len() == 1
         assert std.text.from_utf8_lossy(s.body(id) ?? []) == "fake"
         assert asked(srv) == ""
 
@@ -316,7 +377,7 @@ test "globs" {
 }
 
 test "content types" {
-    let h = Head { url: "", status: 200, reason: "", headers: [Header { name: "content-TYPE", value: " Text/HTML ; charset=\"UTF-8\"; x" }], http: 11, remote: "", access: .Basic, redirected: false }
+    let h = Head { url: "", status: 200, reason: "", headers: [Header { name: "content-TYPE", value: " Text/HTML ; charset=\"UTF-8\"; x" }], http: 11, remote: "", access: .Basic, redirected: false, referrer: "", size: 0, timing: Timing.none() }
     assert h.mime() == "text/html"
     assert h.charset() == "UTF-8"
     h.headers = [Header { name: "Content-Type", value: "nonsense" }]

@@ -29,9 +29,12 @@ pub struct Ask {
     pub purpose: Purpose
     /// The page that gets the answer.
     pub owner: u32
-    /// The document that asks, which decides about cookies, `Referer` and CORS. Not http when
+    /// The document that asks, which decides about cookies and CORS. Not http when
     /// nobody does, as for an address that a driver opens.
     pub from: Url
+    /// The page that `Referer` names, when it is not `from`. A blank one names none.
+    pub referrer: Option<Url>
+    pub policy: ReferrerPolicy
     pub mode: Mode
     pub credentials: Credentials
     pub on_redirect: OnRedirect
@@ -51,7 +54,8 @@ priv fn Url.asker(u: Url) -> Url {
 
 pub fn Ask.get(url: Url, purpose: Purpose, owner: u32, from: Url) -> Ask {
     Ask {
-        url: url.clone(), method: "GET", headers: [], body: [], purpose, owner, from: from.asker()
+        url: url.clone(), method: "GET", headers: [], body: [], purpose, owner, from: from.asker(), referrer: .None
+        policy: .StrictOriginWhenCrossOrigin
         mode: match purpose { .Document => .Navigate, .Font | .Fetch | .Module => .Cors, _ => .NoCors }
         credentials: match purpose { .Font | .Fetch | .Module => .SameOrigin, _ => .Include }
         on_redirect: .Follow, stream: false
@@ -77,6 +81,12 @@ pub struct Head {
     pub remote: str
     pub access: Access
     pub redirected: bool
+    /// The `Referer` that the server got, or empty.
+    pub referrer: str
+    /// Bytes of the status line and the headers on the wire. 0 for what came from no server.
+    pub size: u64
+    /// How the request went until its answer began.
+    pub timing: Timing
 }
 
 pub fn find_header(headers: [Header], name: view str) -> Option<view str> from { headers } {
@@ -143,7 +153,7 @@ priv fn accept_of(p: Purpose) -> str {
         .Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
         .Style => "text/css,*/*;q=0.1"
         .Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
-        .Script | .Module | .Font | .Fetch | .Media | .Other => "*/*"
+        .Script | .Module | .Font | .Fetch | .Media | .WebSocket | .Other => "*/*"
     }
 }
 
@@ -156,7 +166,7 @@ priv fn destination(p: Purpose) -> str {
         .Image => "image"
         .Font => "font"
         .Media => "video"
-        .Fetch | .Other => "empty"
+        .Fetch | .WebSocket | .Other => "empty"
     }
 }
 
@@ -164,11 +174,9 @@ priv fn mode_name(m: Mode) -> str {
     match m { .Navigate => "navigate", .NoCors => "no-cors", .Cors => "cors", .SameOrigin => "same-origin" }
 }
 
-/// Under the default policy, strict-origin-when-cross-origin.
-priv fn referrer(from: Url, to: Url) -> str {
-    if !from.is_http() || from.is_trustworthy() && !to.is_trustworthy() { return "" }
-    if !same_origin(from, to) { return "${from.origin()}/" }
-    Url { credentials: "", ..from.clone() }.without_fragment()
+priv fn referrer_of(ask: Ask, url: Url) -> str {
+    if ask.referrer is .Some(r) { return referrer(ask.policy, r, url) }
+    referrer(ask.policy, ask.from, url)
 }
 
 pub fn is_safe_method(m: view str) -> bool { m == "GET" || m == "HEAD" || m == "OPTIONS" }
@@ -203,10 +211,10 @@ priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str) -> V
         if ask.mode == .Navigate { out.push(Header { name: "Sec-Fetch-User", value: "?1" }) }
         out.push(Header { name: "Sec-Fetch-Dest", value: destination(ask.purpose) })
     }
-    let referer = referrer(ask.from, url)
+    let referer = referrer_of(ask, url)
     if !referer.is_empty() { out.push(Header { name: "Referer", value: move referer }) }
     if ask.mode == .Cors && is_foreign(ask, url, strayed) || !is_safe_method(ask.method) && ask.from.is_http() {
-        out.push(Header { name: "Origin", value: origin_header(ask) })
+        out.push(Header { name: "Origin", value: sent_origin(ask, url) })
     }
     for h in ask.headers { put_header(mut out, h.name, h.value) }
     out
@@ -214,6 +222,17 @@ priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str) -> V
 
 /// A file has no origin that a server could know.
 priv fn origin_header(ask: Ask) -> str { if ask.from.is_http() { ask.from.origin() } else { "null" } }
+
+/// https://fetch.spec.whatwg.org/#append-a-request-origin-header. Without CORS the policy has a say.
+priv fn sent_origin(ask: Ask, url: Url) -> str {
+    let hidden = ask.mode != .Cors && match ask.policy {
+        .NoReferrer => true
+        .NoReferrerWhenDowngrade | .StrictOrigin | .StrictOriginWhenCrossOrigin => ask.from.is_trustworthy() && !url.is_trustworthy()
+        .SameOrigin => !same_origin(ask.from, url)
+        .Origin | .OriginWhenCrossOrigin | .UnsafeUrl => false
+    }
+    if hidden { "null" } else { origin_header(ask) }
+}
 
 /// https://fetch.spec.whatwg.org/#cors-safelisted-request-header
 priv fn is_simple_header(h: Header) -> bool {
@@ -293,12 +312,17 @@ priv const BAD_PORTS: [u16; 82] = [
     993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080
 ]
 
+priv fn is_bad_port(port: u16) -> bool {
+    for b in BAD_PORTS { if b == port { return true } }
+    false
+}
+
 /// Why `ask` may not go to `url` at all, or empty.
 priv fn refusal(ask: Ask, url: Url) -> str {
     if url.scheme == "file" && ask.from.scheme != "file" && ask.from.scheme != "about" { return "net::ERR_ACCESS_DENIED" }
     if ask.mode == .SameOrigin && is_foreign(ask, url, false) { return "net::ERR_FAILED" }
     if url.is_http() && url.port is .Some(p) {
-        for b in BAD_PORTS { if b == p { return "net::ERR_UNSAFE_PORT" } }
+        if is_bad_port(p) { return "net::ERR_UNSAFE_PORT" }
     }
     ""
 }
