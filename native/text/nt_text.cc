@@ -98,6 +98,7 @@ struct Faces {
   std::unordered_map<uint32_t, hb_face_t *> all;
 };
 Faces &faces() { static auto *f = new Faces; return *f; }
+// The caller gives its reference back, since the pages of other threads may forget the font meanwhile.
 hb_face_t *face_of(uint32_t font) {
   font = nt_sk_font_base(font);
   std::lock_guard l(faces().lock);
@@ -109,7 +110,7 @@ hb_face_t *face_of(uint32_t font) {
     if (m.units_per_em) hb_face_set_upem(f, m.units_per_em);
     hb_face_make_immutable(f);
   }
-  return f;
+  return hb_face_reference(f);
 }
 
 const char *chars(const uint8_t *p) { return reinterpret_cast<const char *>(p); }
@@ -120,6 +121,7 @@ struct Close {
   void operator()(UCaseMap *m) const { ucasemap_close(m); }
   void operator()(hb_buffer_t *b) const { hb_buffer_destroy(b); }
   void operator()(hb_font_t *f) const { hb_font_destroy(f); }
+  void operator()(hb_face_t *f) const { hb_face_destroy(f); }
 };
 template <class T>
 using Owned = std::unique_ptr<T, Close>;
@@ -137,7 +139,7 @@ SizedFont &font_of(uint32_t font, float size) {
   auto found = cache.find(key);
   if (found != cache.end()) return *found->second;
   if (cache.size() >= 256) cache.clear();
-  Owned<hb_font_t> base(hb_font_create(face_of(font)));
+  Owned<hb_font_t> base(hb_font_create(Owned<hb_face_t>(face_of(font)).get()));
   hb_font_set_scale(base.get(), fixed(size), fixed(size));
   hb_font_set_ptem(base.get(), size);
   nt_sk_axis axes[16];
@@ -241,7 +243,8 @@ static bool has_aat_feature(hb_face_t *face, uint32_t feature) {
 
 int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
   if (!font) return 0;
-  hb_face_t *face = face_of(font);
+  Owned<hb_face_t> held(face_of(font));
+  hb_face_t *face = held.get();
   if (hb_aat_layout_has_substitution(face) && !hb_ot_layout_has_substitution(face)) return has_aat_feature(face, feature);
   hb_tag_t tags[2];
   unsigned n = 2, index = 0;

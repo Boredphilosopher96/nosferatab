@@ -242,7 +242,10 @@ void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const ui
 void v8_inspector__V8Inspector__Channel__BASE__sendResponse(void *self, int, vi::StringBuffer *b) { deliver(self, b); }
 void v8_inspector__V8Inspector__Channel__BASE__sendNotification(void *self, vi::StringBuffer *b) { deliver(self, b); }
 void v8_inspector__V8Inspector__Channel__BASE__flushProtocolNotifications(void *) {}
-int64_t v8_inspector__V8InspectorClient__BASE__generateUniqueId(void *) { static int64_t next; return ++next; }
+int64_t v8_inspector__V8InspectorClient__BASE__generateUniqueId(void *) {
+  static std::atomic<int64_t> next;  // each thread has a runtime of its own
+  return ++next;
+}
 void v8_inspector__V8InspectorClient__BASE__runMessageLoopOnPause(void *self, int) {
   auto *i = static_cast<Inspector *>(self);
   if (i->paused || !i->rt->pause) return;
