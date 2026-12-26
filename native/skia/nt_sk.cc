@@ -554,18 +554,6 @@ SkPaint stroke_at(const uint8_t *p, size_t i) {  // width, on, off, cap, color
   if (float dash[] = {number(p, i + 1), number(p, i + 2)}; dash[1] > 0) r.setPathEffect(SkDashPathEffect::Make({dash, 2}, 0));
   return r;
 }
-// Skia follows the edge of a dash more finely the larger the scale, without a limit, so thousands of them
-// on a curve can become millions of points. Beyond a scale of 1000 they keep the precision of 1000.
-void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
-  constexpr float kFinest = 1000;
-  SkMatrix m = canvas.getTotalMatrix();
-  if (!p.getPathEffect() || (!m.hasPerspective() && m.getMaxScale() <= kFinest)) return canvas.drawPath(path, p);
-  SkPathBuilder outline;
-  if (!skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(kFinest, kFinest))) return;
-  p.setPathEffect(nullptr);
-  p.setStyle(SkPaint::kFill_Style);
-  canvas.drawPath(outline.detach(), p);
-}
 struct Glyphs {
   std::vector<SkGlyphID> ids;
   std::vector<SkPoint> at;
@@ -679,10 +667,10 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *know
       return;
     }
   }
-  if (dashes) draw_stroke(canvas, path, paint);
+  if (dashes) nt_sk_draw_stroke(canvas, path, paint);
   else if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
   else if (alone && word(p, at) == kOval) canvas.drawOval(rect_at(p, at + 1), paint);
-  else draw_stroke(canvas, path, paint);
+  else nt_sk_draw_stroke(canvas, path, paint);
 }
 SkClipOp clip_op(uint32_t flags) { return flags & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
 
@@ -990,7 +978,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       canvas.drawPath(path_at(p, 2, n, word(p, 1) & ~kFillSharp), paint);
       break;
     }
-    case kStrokePath: draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
+    case kStrokePath: nt_sk_draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
     case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
@@ -1407,6 +1395,30 @@ bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
   if (f) *out = sized(*f, size);
   return f != nullptr;
+}
+// Skia follows the edge of a line more finely the larger the scale, without a limit. Thousands of dashes on
+// a curve can become millions of points, and so can one curve of a billion px.
+float nt_sk_finest(const SkPath &path, const SkPaint &p) {
+  constexpr float kFinestDash = 1000, kLargest = 4e6f;
+  SkRect r = path.getBounds();
+  float size = std::max({r.width(), r.height(), p.getStrokeWidth()});
+  return std::min(p.getPathEffect() ? kFinestDash : INFINITY, kLargest / size);
+}
+void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
+  float finest = nt_sk_finest(path, p);
+  SkMatrix m = canvas.getTotalMatrix();
+  // Under perspective Skia takes 1.
+  if ((m.hasPerspective() ? 1 : m.getMaxScale()) <= finest && !(p.getPathEffect() && m.hasPerspective())) return canvas.drawPath(path, p);
+  // Its two sides are the same floats, so Skia never finds them exact enough.
+  if (SkRect r = path.getBounds(); p.getStrokeWidth() < std::max(r.width(), r.height()) * 0x1p-23f && !p.getPathEffect()) {
+    p.setStrokeWidth(0);
+    return canvas.drawPath(path, p);
+  }
+  SkPathBuilder outline;
+  if (!(finest > 0) || !skpathutils::FillPathWithPaint(path, p, &outline, nullptr, SkMatrix::Scale(finest, finest))) return;
+  p.setPathEffect(nullptr);
+  p.setStyle(SkPaint::kFill_Style);
+  canvas.drawPath(outline.detach(), p);
 }
 
 extern "C" {
