@@ -1,6 +1,132 @@
-/// The `perf` answer in words: only what costs something, the worst first, with what to do about it.
+/// The `perf` answer in words. An agent reads this again and again while it makes a page faster, so it
+/// gets the one or two causes that matter, each with its line of script and what to do. The rest comes
+/// only when it asks for `detail`.
 namespace nt.mcp
 
+/// Parts of the work that cost less than this aren't causes. The first is in ms.
+priv const LEAST_MS: f64 = 5.0
+priv const LEAST_SHARE: f64 = 0.05
+priv const MAX_CAUSES: u64 = 2
+
+priv struct Cause { ms: f64, text: str }
+
+/// The short answer.
+priv fn push_brief(mut out: str, stages: [nt.proto.Stage], elements: u32, slow: nt.proto.Slow) {
+    let total = slow.script_ms
+    for s in stages { total += s.total_ms }
+    out.push("${ms(total)} ms of work")
+    let parts: Vec<(str, f64)> = [("script", slow.script_ms)]
+    for s in stages { parts.push((s.name.clone(), s.total_ms)) }
+    parts.sort_by({ a, b => (b.1 * 1000.0).to_u64().cmp((a.1 * 1000.0).to_u64()) })
+    let first = true
+    for (name, spent) in parts {
+        if spent < 0.5 || spent < total * 0.02 { continue }
+        out.push(if first { ": " } else { ", " })
+        out.push("$name ${ms(spent)}")
+        first = false
+    }
+    out.push(". $elements elements")
+    if slow.heap.committed > 0 { out.push(", heap ${size(slow.heap.used)}") }
+
+    let causes: Vec<Cause> = []
+    push_causes(mut causes, stages, slow)
+    causes.retain({ c => c.ms >= LEAST_MS && c.ms >= total * LEAST_SHARE })
+    causes.sort_by({ a, b => (b.ms * 1000.0).to_u64().cmp((a.ms * 1000.0).to_u64()) })
+    let more = causes.len() > MAX_CAUSES
+    causes.truncate(MAX_CAUSES)
+    if causes.is_empty() { out.push("\nNothing stands out.") }
+    for i in 0..causes.len() { out.push("\n${i + 1}. ${ms(causes[i].ms)} ms ${causes[i].text}") }
+    if more || slow.forced.len() > 1 || slow.long.len() > 1 || slow.profile.is_some() { out.push("\ndetail: true has the rest") }
+}
+
+priv fn push_causes(mut causes: Vec<Cause>, stages: [nt.proto.Stage], slow: nt.proto.Slow) {
+    let avoidable = slow.forced_ms
+    let worst: Option<u64> = .None
+    let sites: u32 = 0
+    for i in 0..slow.forced.len() {
+        // The first layout of a page has to happen, whoever asks for it.
+        if slow.forced[i].change.is_none() {
+            avoidable -= slow.forced[i].ms
+            continue
+        }
+        sites += 1
+        if worst.is_none() { worst = .Some(i) }
+    }
+    if worst is .Some(i) {
+        let f = slow.forced[i]
+        let text = "in layouts that scripts forced. "
+        text.push(if sites > 1 { "Worst: " } else { "" })
+        push_forced_site(mut text, f, slow.sampled)
+        text.push(if f.count > 1 { ". Do all reads first, then all changes." } else { "." })
+        causes.push(Cause { ms: avoidable, text })
+    }
+
+    let hot = false
+    let told = false
+    if slow.profile is .Some(p) {
+        if !p.hot.is_empty() {
+            let h = p.hot[0]
+            let text = "in "
+            push_script(mut text, h.at)
+                        if h.native_ms * 2.0 > h.self_ms { text.push(", mostly in the DOM and built-in functions") }
+            // Its time is in the forced layouts already.
+            let known = if worst is .Some(i) { slow.forced[i].reader == h.at } else { false }
+            // One function that makes garbage is one cause.
+            let garbage = !p.allocators.is_empty() && p.allocators[0].at == h.at && p.collector_ms >= 1.0
+            if garbage { text.push(", of which ${ms(p.collector_ms)} collecting garbage: it allocated ${size(p.allocators[0].bytes)}") }
+            if !known || garbage { causes.push(Cause { ms: h.self_ms + if garbage { p.collector_ms } else { 0.0 }, text }) }
+            hot = true
+            told = garbage
+        }
+        if p.collector_ms > 0.0 && !told {
+            let text = "collecting garbage"
+            if !p.allocators.is_empty() {
+                text.push(". Most is from ")
+                push_script(mut text, p.allocators[0].at)
+                text.push(", ${size(p.allocators[0].bytes)}")
+            }
+            causes.push(Cause { ms: p.collector_ms, text })
+        }
+    }
+    if !hot && !slow.long.is_empty() {
+        let t = slow.long[0]
+        let text = if slow.long_count == 1 { "without a break in one task" } else { "without a break in the longest of ${slow.long_count} long tasks" }
+        text.push(", ${t.kind}")
+        if t.longest is .Some(l) {
+            text.push(". Most is ")
+            push_script(mut text, l)
+            text.push(", ${ms(t.longest_ms)} ms")
+        }
+        causes.push(Cause { ms: t.ms, text })
+    }
+    for s in stages {
+        // What scripts forced has its line already.
+        let own = s.total_ms - if s.name == "style" || s.name == "layout" { slow.forced_ms } else { 0.0 }
+        if s.name != "load" && own > 0.0 { causes.push(Cause { ms: own, text: if s.runs > 1 { "in ${s.name}, ${s.runs} times" } else { "in ${s.name}, once" } }) }
+    }
+}
+
+/// Whole milliseconds, but not for a few.
+priv fn ms(v: f64) -> str { if v >= 10.0 { std.text.fmt_f64_fixed(v, 0) } else { num((v * 10.0).round() / 10.0) } }
+
+priv fn push_forced_site(mut out: str, f: nt.proto.ForcedLayout, sampled: bool) {
+    push_script(mut out, f.reader)
+    out.push(" reads ${f.member}")
+    if f.caller is .Some(c) {
+        out.push(", called from ")
+        push_script(mut out, c)
+    }
+    if f.change is .Some(c) {
+        if c == f.reader || f.caller == .Some(c.clone()) { out.push(", after changing ${f.changed} there") } else {
+            out.push(", after ")
+            push_script(mut out, c)
+            out.push(" changed ${f.changed}")
+        }
+    }
+    if f.count > 1 { out.push(", ${if sampled { "about " } else { "" }}${f.count} times") }
+}
+
+/// The long answer.
 priv fn push_perf(mut out: str, stages: [nt.proto.Stage], elements: u32, boxes: u32, slow: nt.proto.Slow) {
     out.push("$elements elements, $boxes boxes")
     for s in stages {
@@ -27,21 +153,9 @@ priv fn push_forced(mut out: str, slow: nt.proto.Slow) {
         if f.count == 1 && f.change.is_none() || f.count == 1 && f.ms < 1.0 { continue }
         if shown == 0 { out.push("\nscripts forced ${slow.forced_count} layouts, ${num(slow.forced_ms)} ms:") }
         shown += f.count
-        out.push("\n  ${if slow.sampled { "about " } else { "" }}${f.count}x ${num(f.ms)} ms: ")
-        push_script(mut out, f.reader)
-        out.push(" reads ${f.member}")
-        if f.caller is .Some(c) {
-            out.push(", called from ")
-            push_script(mut out, c)
-        }
-        if f.change is .Some(c) {
-            if c == f.reader || f.caller == .Some(c.clone()) { out.push(", after changing ${f.changed} there") } else {
-                out.push(", after ")
-                push_script(mut out, c)
-                out.push(" changed ${f.changed}")
-            }
-            repeats = repeats || f.count > 1
-        }
+        out.push("\n  ${num(f.ms)} ms: ")
+        push_forced_site(mut out, f, slow.sampled)
+        repeats = repeats || f.change.is_some() && f.count > 1
     }
     if shown > 0 && slow.forced_count > shown { out.push("\n  and ${slow.forced_count - shown} more") }
     if repeats { out.push("\n  Each read after a change lays the page out again. Do all the reads first, then all the changes.") }
