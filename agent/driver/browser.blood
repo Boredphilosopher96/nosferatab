@@ -50,6 +50,8 @@ priv struct Tab {
     online_since: u64
     /// The last profile, and the document that it ended in.
     profile: Option<(nt.proto.Profile, u32)>
+    /// The driver answers the file dialogs that its pages open.
+    catches_files: bool
 }
 
 /// A document whose answer has not arrived. The page keeps the old one until then.
@@ -560,6 +562,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     let _ = h.page.with({ mut p => if p.images.has_unsent() { p.send_images() } })
     if did == .Ran && b.tabs[i].console.open { b.hear(i) }
     b.report_phases(i)
+    b.report_choosers(i)
     let time = h.realm({ mut r => r.time }) ?? nt.script.Timeline.new(true, 0)
     if did == .Ran {
         let _ = b.follow_page(page)
@@ -743,7 +746,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         return .Later { within_ms: FRAME_MS }
     }
     // What a driver does to a page can keep it as busy as its own tasks.
-    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Key { .. } | .InsertText { .. } | .Paste { .. }
+    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Key { .. } | .InsertText { .. } | .Paste { .. } | .SetFiles { .. }
     let task: Option<nt.script.Task> = if is_action { .Some(nt.script.begin_task(h)) } else { .None }
     let answer: nt.proto.Answer = match command {
         .Screenshot { path, full_page, target, max_pixels } => screenshot(mut b, i, path, full_page, target, max_pixels, mut blob)?
@@ -790,6 +793,8 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         }
         .Inspect { session, message } => {
             if !b.tabs[i].sessions.contains(session) { b.tabs[i].sessions.push(session) }
+            // Quotes inside of a script are escaped, so only the protocol's own field can look like this.
+            if message.contains("\"userGesture\":true") { nt.script.activate(h) }
             nt.script.inspect(h, session, std.bytes.of_str(message))
             .Done
         }
@@ -859,6 +864,16 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
                 }
             }
             b.tabs[i].claims = next
+            .Done
+        }
+        .SetFiles { target, paths } => {
+            let node = found(h.page.with({ mut p => try handle_of(mut p, sessionless(target)) }))?
+            b.choose_files(h, node, paths)?
+            .Done
+        }
+        .CatchFiles { on } => {
+            b.tabs[i].catches_files = on
+            nt.script.catch_choosers(h, on)
             .Done
         }
         .InsertText { text } => {
@@ -982,7 +997,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     b.join_fleet(host)
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
-    b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], claims: nt.script.Claims.none(), sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", given_up: 0, extended: false, online_since: 0, console: Console.new(), owners: [owner], profile: .None })
+    b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], claims: nt.script.Claims.none(), sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", given_up: 0, extended: false, online_since: 0, console: Console.new(), owners: [owner], profile: .None, catches_files: false })
     if b.options.logs { b.listen(b.tabs.len() - 1) }
     b.tabs.len() - 1
 }
@@ -1102,8 +1117,9 @@ priv fn Browser.new_page(mut b: Browser, tab: u32, view: nt.layout.Viewport, med
 /// Page time that a document may take to arrive when nobody waits for less, as Chromium gives up later.
 priv const DOCUMENT_MS: u32 = 300_000
 
-/// Asks for a new document, whose place in the session history is `how`. The page keeps the old one until the answer is here.
-fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival)
+/// Asks for a new document, whose place in the session history is `how`. The page keeps the old one until
+/// the answer is here. `sends` is what a form of the old one says, which makes it a POST request.
+fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival, move sends: Option<nt.script.FormBody> = .None)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster } fails { nt.proto.Failure }
 {
     // Chromium's way to test what happens after a crash.
@@ -1139,6 +1155,12 @@ fn Browser.navigate(mut b: Browser, i: u64, url: view str, how: Arrival)
         s.inherit(owner, old)
         let ask = nt.net.Ask.get(full, .Document, owner, nt.net.Url.blank())
         if how is .Reload { ask.by = .Reload }
+        if std.mem.replace(mut sends, .None) is .Some(f) {
+            ask.method = "POST"
+            ask.headers.push(nt.net.Header { name: "Content-Type", value: f.mime.clone() })
+            ask.headers.push(nt.net.Header { name: "Cache-Control", value: "max-age=0" })
+            ask.body = f.bytes.clone()
+        }
         s.start(move ask)
     }
     b.tabs[i].loading = .Some(Loading { request: request ?? nt.net.RequestId { raw: 0 }, owner, document, url: href, how, since: std.sys.Clock.now() })
@@ -1208,6 +1230,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move
     b.join_fleet(host)
     if b.tabs[i].loading is .Some(l) { nt.script.start_from(host, l.since) }
     let _ = host.with_web({ mut w => w.clipboard.items = std.mem.take(mut clip) })
+    if b.tabs[i].catches_files { nt.script.catch_choosers(host, true) }
     // The new document's time starts over, and who waits has what was left.
     let after = host.realm({ mut r => r.time.now }) ?? 0
     for k in 0..b.waiting.len() {
