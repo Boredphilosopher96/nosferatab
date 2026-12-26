@@ -28,6 +28,8 @@ pub struct VarDecl {
     pub substitutes: bool
     /// One more than a row in `Cascade.backs`, or 0.
     pub backs: u32 = 0
+    /// Where it is declared, whose addresses start from the base of that block.
+    pub block: u32 = 0
 }
 
 @derive(Copy, Eq)
@@ -41,6 +43,28 @@ priv struct OwnVar {
     position: u32
     /// Where the property is in the registry.
     known: Option<u64>
+    /// Animations or a transition give its value, on top of the row `under`.
+    moved: bool = false
+    under: Option<u32> = .None
+    /// Its value stays, however often the others start over.
+    locked: bool = false
+}
+
+/// What the element is getting while custom properties are resolved. It decides about values that
+/// depend on the font.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Nothing yet, so they wait.
+    Early
+    /// The properties of the font before its size, which count from the parent's font.
+    Family
+    /// `font-size`. What it takes from its own font is a cycle.
+    Size
+    /// It has its font, but not its lines.
+    Sized
+    /// `line-height`, for which `lh` is a cycle.
+    Line
+    Done
 }
 
 /// Blink's CSSVariableData::kMaxVariableBytes. A value that grows past it is invalid, which stops
@@ -67,11 +91,19 @@ pub struct Substitution {
     pub media: nt.css.Media
     /// Some `if()` had a `style()` with more than one property.
     pub is_partial: bool
-    /// The font above is the parent's until the element has its own. Values that need it are invalid
-    /// until then, as Blink makes them when `font-size` refers to one.
-    pub has_font: bool
-    /// Some value waits for the font.
+    /// The font above is the parent's until the element has its own.
+    pub stage: Stage
+    /// Some value waits for the font or for the height of lines.
     pub waits: bool
+    /// The color, once it is known, and whether an animation has asked for it before.
+    pub ink: Option<nt.base.Color> = .None
+    pub waits_ink: bool = false
+    /// The property that is being applied is part of a cycle, so it is invalid whatever its fallback.
+    is_broken: bool = false
+    /// What moves, in the order of [[Motion.layers]].
+    moves: Vec<VarMove> = []
+    /// The base addresses of blocks whose values have some.
+    pub bases: Vec<(u32, Option<nt.net.Url>)> = []
     /// Sorted by name.
     priv own: Vec<OwnVar>
     /// How many own properties are being resolved.
@@ -96,7 +128,7 @@ pub fn Substitution.new(
     for d in decls { own.push(OwnVar { decl: d, progress: .Waiting, text: 0, position: 0, known: known.find(d.name) }) }
     own.sort_by({ (a: OwnVar, b: OwnVar) -> Ordering => a.decl.name.raw.cmp(b.decl.name.raw) })
     Substitution {
-        parent: move parent, whole: .None, font: .None, line: .Normal, env, media, is_partial: false, has_font: false, waits: false
+        parent: move parent, whole: .None, font: .None, line: .Normal, env, media, is_partial: false, stage: .Early, waits: false
         own: move own, running: 0, attrs: [], backs: [], cycle: NO_CYCLE, cycle_end: 0
     }
 }
@@ -117,18 +149,60 @@ pub fn Substitution.is_typed(s: Substitution) -> bool {
     false
 }
 
+/// Takes the animations of custom properties. `under` has the values without them.
+pub fn Substitution.put_moves(mut s: Substitution, move moves: Vec<VarMove>, under: Vars) {
+    for m in moves {
+        let .Some(i) = find_own(s, m.name) else { continue }
+        s.own[i].moved = true
+        s.own[i].under = under.get(m.name)
+    }
+    s.moves = move moves
+}
+
+/// The blocks with declarations whose addresses count from there.
+pub fn Substitution.blocks_with_addresses(s: Substitution, known: Registry) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for o in s.own {
+        let .Some(at) = o.known else { continue }
+        let .Some(syntax) = known.all[at].syntax else { continue }
+        if !syntax.has_address() { continue }
+        out.push(o.decl.block)
+        for m in s.moves {
+            if m.name != o.decl.name { continue }
+            if m.what is .Keys { from, to, .. } { for d in [from, to] { if d is .Some(x) { out.push(x.block) } } }
+        }
+    }
+    out
+}
+
 /// Starts over with the element's own font.
 pub fn Substitution.set_font(mut s: Substitution, move font: FontGroup, line: LineHeight, env: Env) {
     s.font = .Some(move font)
     s.line = line
-    s.has_font = true
+    s.stage = .Sized
+    s.start_over(env)
+}
+
+/// Starts over for a property of the font, whose value may refer to custom properties.
+pub fn Substitution.enter(mut s: Substitution, stage: Stage, metrics: nt.text.LineMetrics) {
+    s.stage = stage
+    let env = s.env
+    env.metrics = .Some(metrics)
     s.start_over(env)
 }
 
 /// Every value has to be resolved again.
 pub fn Substitution.start_over(mut s: Substitution, env: Env) {
     s.env = env
-    for i in 0..s.own.len() { s.own[i].progress = .Waiting }
+    s.waits = false
+    s.is_broken = false
+    for i in 0..s.own.len() { if !s.own[i].locked { s.own[i].progress = .Waiting } }
+}
+
+/// Starts over because something else than the environment has changed.
+pub fn Substitution.retry(mut s: Substitution) {
+    let env = s.env
+    s.start_over(env)
 }
 
 /// Everything the element ends up with: its own properties over the inherited ones.
@@ -163,26 +237,20 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
     s.own[i].progress = .Running
     s.own[i].position = position
     s.running += 1
-    let row: Option<u32> = .Some(decl.text)
-    let at_most: u32 = 0
-    while decl.substitutes {
-        let raw = texts.row(decl.text).to_owned()
-        let joined = Joined.new()
-        row = if s.substitute(names, known, mut texts, raw, mut joined, depth + 1) {
-            .Some(texts.put(std.mem.take(mut joined.text)))
-        } else { .None }
-        let .Some(r) = row else { break }
-        if decl.backs == 0 || at_most > MAX_DEPTH { break }
-        let to = s.backs[decl.backs.to_u64() - 1]
-        let next = match wide_keyword(texts.row(r)) { .Some(.Revert) => to.revert, .Some(.RevertLayer) => to.layer, .Some(.RevertRule) => to.rule, _ => { break } }
-        // Without a next one the keyword stays, and counts as `unset`.
-        let .Some(d) = next else { break }
-        decl = d
-        row = .Some(d.text)
-        at_most += 1
-    }
+    let moved = s.own[i].moved
+    let waiting = false
+    let row: Option<u32> = .None
+    if moved {
+        let (now, waits) = s.moved_row(names, known, mut texts, i, depth)
+        row = now
+        waiting = waits
+    } else { row = s.filled_row(names, known, mut texts, mut decl, depth) }
     // Every property from the start of a cycle to its end is part of it, and all are invalid.
-    if s.in_cycle() { row = .None }
+    if s.in_cycle() {
+        row = .None
+        waiting = false
+        if s.is_broken { s.own[i].locked = true }
+    }
     s.running = position
     if position <= s.cycle {
         s.cycle = NO_CYCLE
@@ -190,29 +258,26 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
     }
     let at = s.own[i].known
     let is_typed = if at is .Some(k) { known.all[k].syntax.is_some() } else { false }
-    let waiting = false
-    if row is .Some(r) {
-        match wide_keyword(texts.row(r)) {
+    if !moved && row is .Some(r) {
+        match s.wide_row(known, at, decl.name, texts.row(r)) {
             .None => {
                 if at is .Some(k) && is_typed {
                     let before = s.waits
                     s.waits = false
-                    row = s.typed(known, k, mut texts, r)
+                    row = s.typed(known, k, mut texts, r, i, decl.block)
                     waiting = s.waits
                     s.waits = before || waiting
                 }
             }
-            .Some(.Initial) => {
-                row = if at is .Some(k) { known.all[k].row } else { .None }
-                is_typed = false
-            }
-            .Some(.Inherit) => { row = if s.whole is .Some(w) { w.get(decl.name) } else { s.parent.get(decl.name) } }
-            // The cascade has dealt with a `revert` that was written out.
-            .Some(.Unset | .Revert | .RevertLayer | .RevertRule) => { row = s.parent.get(decl.name) }
+            .Some(other) => { return s.settle_own(i, other) }
         }
     }
     // An invalid value counts as `unset` once the property has a type. One that waits is just missing.
     if is_typed && row.is_none() && !waiting { row = s.parent.get(decl.name) }
+    s.settle_own(i, row)
+}
+
+priv fn Substitution.settle_own(mut s: Substitution, i: u64, row: Option<u32>) {
     match row {
         .Some(r) => {
             s.own[i].text = r
@@ -222,16 +287,88 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
     }
 }
 
+/// The text of `decl` with its `var()` replaced. It becomes the declaration that a `revert` leads to.
+fn Substitution.filled_row(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, mut decl: VarDecl, depth: u32
+) -> Option<u32> needs { nt.text.Shaper } {
+    let row = decl.text
+    let at_most: u32 = 0
+    while decl.substitutes {
+        let raw = texts.row(decl.text).to_owned()
+        let joined = Joined.new()
+        if !s.substitute(names, known, mut texts, raw, mut joined, depth + 1) { return .None }
+        row = texts.put(std.mem.take(mut joined.text))
+        if decl.backs == 0 || at_most > MAX_DEPTH { break }
+        let to = s.backs[decl.backs.to_u64() - 1]
+        let next = match wide_keyword(texts.row(row)) { .Some(.Revert) => to.revert, .Some(.RevertLayer) => to.layer, .Some(.RevertRule) => to.rule, _ => { break } }
+        // Without a next one the keyword stays, and counts as `unset`.
+        let .Some(d) = next else { break }
+        decl = d
+        row = d.text
+        at_most += 1
+    }
+    .Some(row)
+}
+
+/// What a CSS-wide keyword stands for. The outer `None` is for a text that is none.
+fn Substitution.wide_row(s: Substitution, known: Registry, at: Option<u64>, name: nt.base.Atom, text: view str) -> Option<Option<u32>> {
+    .Some(match wide_keyword(text)? {
+        .Initial => if at is .Some(k) { known.all[k].row } else { .None }
+        .Inherit => if s.whole is .Some(w) { w.get(name) } else { s.parent.get(name) }
+        // The cascade has dealt with a `revert` that was written out.
+        .Unset | .Revert | .RevertLayer | .RevertRule => s.parent.get(name)
+    })
+}
+
 /// The computed value of a property with a type. `None` when the value doesn't fit.
-priv fn Substitution.typed(mut s: Substitution, known: Registry, at: u64, mut texts: Table<str>, row: u32) -> Option<u32> needs { nt.text.Shaper } {
+priv fn Substitution.typed(mut s: Substitution, known: Registry, at: u64, mut texts: Table<str>, row: u32, own: u64, block: u32) -> Option<u32> needs { nt.text.Shaper } {
     let .Some(syntax) = known.all[at].syntax else { return .Some(row) }
     let value = syntax.read(texts.row(row))?
-    if !s.has_font && needs_font(value, s.env.is_root) {
-        s.waits = true
-        return .None
-    }
+    let done = s.computed(syntax, value, own, block)?
+    let out = ""
+    nt.css.write_value(done, mut out)
+    .Some(texts.put(move out))
+}
+
+/// `value` for the property `own`. `None` while it has none.
+fn Substitution.computed(mut s: Substitution, syntax: nt.css.Syntax, value: nt.css.Value, own: u64, block: u32) -> Option<nt.css.Value> needs { nt.text.Shaper } {
+    if s.stage != .Done && needs_font(value, s.env.is_root) && s.holds_back(value, own) { return .None }
     let .Some(font) = s.font else { return .None }
-    .Some(texts.put(computed_text(syntax, value, font, s.line, s.env)))
+    let based = value.clone()
+    if syntax.has_address() { for (b, url) in s.bases { if b == block { based = with_base(value, url) } } }
+    .Some(computed_registered(syntax, based, font, s.line, s.env))
+}
+
+/// Whether a value that needs the font, or the height of lines, can't have it now. After
+/// StyleCascade::ResolveCustomProperty, which finds cycles through `font-size` and `line-height`.
+priv fn Substitution.holds_back(mut s: Substitution, value: nt.css.Value, own: u64) -> bool {
+    let by_line = needs_line(value, s.env.is_root)
+    match s.stage {
+        .Family => {
+            s.own[own].locked = true
+            false
+        }
+        .Size => s.close_cycle(own)
+        .Line => by_line && s.close_cycle(own)
+        .Early => {
+            s.waits = true
+            true
+        }
+        .Sized => {
+            if by_line { s.waits = true }
+            by_line
+        }
+        .Done => false
+    }
+}
+
+/// All that is being resolved leads from the font to itself.
+priv fn Substitution.close_cycle(mut s: Substitution, own: u64) -> bool {
+    s.own[own].locked = true
+    s.is_broken = true
+    s.cycle = 0
+    s.cycle_end = s.running
+    true
 }
 
 /// Whether the property being resolved is part of a cycle.
@@ -289,7 +426,7 @@ priv fn Substitution.replace(
             let value = lookup(mut s, names, known, mut texts, atom, depth)
             // Inside a cycle not even a fallback helps. Outside it, the property that started the
             // cycle has already closed it.
-            if s.in_cycle() { return false }
+            if s.in_cycle() || s.is_broken { return false }
             if value is .Some(row) { return append_all(mut out, texts.row(row)) }
         }
     }
@@ -402,8 +539,11 @@ priv fn Substitution.replace_attr(
     let first = next_solid(mut args)
     if first.kind != .Ident { return false }
     let value: Option<str> = .None
-    if names.find(std.text.ascii_lower_str(nt.css.text_of(src, first))) is .Some(name) {
-        for a in s.attrs { if a.name == name { value = .Some(a.value.clone()) } }
+    // An attribute of an SVG element can have capitals, which no attribute of an HTML element has.
+    for word in [std.text.ascii_lower_str(nt.css.text_of(src, first)), nt.css.text_of(src, first).clone()] {
+        if names.find(word) is .Some(name) {
+            for a in s.attrs { if a.name == name { value = .Some(a.value.clone()) } }
+        }
     }
     let kind = next_solid(mut args)
     let as_text = kind.kind is .Comma | .Eof || kind.kind == .Ident && nt.css.text_is(src, kind, "raw-string")
