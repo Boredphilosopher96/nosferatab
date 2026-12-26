@@ -112,6 +112,29 @@ std::unique_ptr<SkCodec> codec_of(sk_sp<SkData> bytes) {
   return SkCodec::MakeFromData(std::move(bytes), kDecoders);
 }
 
+// A copy of a file. A PNG that says nothing about its colors but a gamma of 1/2.2 means sRGB, as in the
+// png crate that Chromium reads it with, so that chunk is left out.
+sk_sp<SkData> copy_of(const uint8_t *p, size_t n) {
+  auto number = [&](size_t i) { return uint32_t(p[i]) << 24 | uint32_t(p[i + 1]) << 16 | uint32_t(p[i + 2]) << 8 | p[i + 3]; };
+  size_t gamma = 0;
+  if (n > 8 && !memcmp(p, "\x89PNG\r\n\x1a\n", 8)) {
+    for (size_t i = 8; n - i >= 12;) {
+      size_t size = number(i);
+      const uint8_t *name = p + i + 4;
+      if (size > n - i - 12 || !memcmp(name, "IDAT", 4)) break;
+      if (!memcmp(name, "cHRM", 4) || !memcmp(name, "iCCP", 4) || !memcmp(name, "sRGB", 4) || !memcmp(name, "cICP", 4)) return SkData::MakeWithCopy(p, n);
+      if (!memcmp(name, "gAMA", 4) && size == 4 && number(i + 8) == 45455) gamma = i;
+      i += size + 12;
+    }
+  }
+  if (!gamma) return SkData::MakeWithCopy(p, n);
+  sk_sp<SkData> out = SkData::MakeUninitialized(n - 16);
+  uint8_t *to = static_cast<uint8_t *>(out->writable_data());
+  memcpy(to, p, gamma);
+  memcpy(to + gamma, p + gamma + 16, n - gamma - 16);
+  return out;
+}
+
 bool allocate(SkBitmap &b, SkISize size, SkAlphaType alpha) {
   SkImageInfo info = pixel_info(size.width(), size.height()).makeAlphaType(alpha);
   size_t bytes = info.computeMinByteSize();
@@ -504,7 +527,7 @@ int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orient
   std::shared_ptr<const File> same = same_file(s, digest, p, n, origin);
   if (!same) {
     l.unlock();
-    sk_sp<SkData> bytes = SkData::MakeWithCopy(p, n);
+    sk_sp<SkData> bytes = copy_of(p, n);
     std::unique_ptr<SkCodec> codec = codec_of(bytes);
     if (!codec) return 0;
     File f{std::move(bytes), origin, codec->dimensions(), digest, 0};
