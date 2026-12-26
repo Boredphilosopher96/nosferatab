@@ -41,6 +41,9 @@ const file = (name) => path.join(opt.out, `${name}.json`);
 const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(fs.readFileSync(file(name), 'utf8')) : {});
 const inPlaces = (url) => !places.length || dirs.some((d) => url === `/${d}` || url.startsWith(`/${d}/`));
 
+// The directories that the tests of expected.json are in, such as `css/css-grid` and `dom/nodes`.
+const dirsOf = (expected) => [...new Set(Object.keys(expected).map((url) => url.split('/').slice(1, 3).join('/')))].filter((d) => !d.includes('.'));
+
 async function run(tests, name) {
   if (!name.startsWith('chromium') && !opt.browser) throw new Error('--browser EXE is missing');
   const reference = name === 'chromium';
@@ -90,7 +93,7 @@ else if (command === 'run') {
   // expected.json holds how many checks of each file must pass.
   fetchTests();
   const expected = JSON.parse(fs.readFileSync(EXPECTED, 'utf8'));
-  let tests = pick(listTests(FIRST, true)).filter((t) => t.url in expected && inPlaces(t.url));
+  let tests = pick(listTests(dirsOf(expected), true)).filter((t) => t.url in expected && inPlaces(t.url));
   const enough = (t, r) => passes(r).length >= expected[t.url];
   let bad = [], results = {};
   // A busy machine can stop a test that passes, so what fails runs again, with fewer at once.
