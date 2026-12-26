@@ -9,7 +9,7 @@ namespace nt.script
 
 /// How far one key goes.
 @derive(Copy, Eq)
-priv enum Reach { Character, Word, Line, All }
+priv enum Reach { Character, Word, Line, Page, All }
 
 @derive(Copy, Eq)
 priv enum Way { Back, On, Up, Down }
@@ -18,6 +18,9 @@ priv enum Way { Back, On, Up, Down }
 priv enum Edit {
     /// Types what the text parameter says.
     Insert
+    /// Puts it there in one go.
+    Paste
+    Cut
     Break
     Delete { way: Way, reach: Reach }
 }
@@ -89,7 +92,8 @@ priv fn paragraph_around(b: [u8], at: u64) -> (u64, u64) {
 priv fn step_from(b: [u8], at: u64, way: Way, reach: Reach) -> u64 {
     let back = way == .Back
     match reach {
-        .All => if back { 0 } else { b.len() }
+        // Only up and down go by pages.
+        .All | .Page => if back { 0 } else { b.len() }
         .Line => {
             let i = at
             if back { while i > 0 && b[i - 1] != '\n' { i -= 1 } } else { while i < b.len() && b[i] != '\n' { i += 1 } }
@@ -152,6 +156,14 @@ priv fn line_beside(b: [u8], at: u64, way: Way, column: u64) -> u64 {
         to = nt.text.unicode.next_cluster(b, 0, to)
     }
     to
+}
+
+/// As many lines up or down. Past the first and the last line are the ends of the text.
+priv fn page_beside(b: [u8], at: u64, way: Way, column: u64, lines: u64) -> u64 {
+    let to = at
+    for _ in 0..lines { to = line_beside(b, to, way, column) }
+    if way == .Up { if step_from(b, to, .Back, .Line) == 0 { 0 } else { to } }
+    else if step_from(b, to, .On, .Line) == b.len() { b.len() } else { to }
 }
 
 priv fn column_of(b: [u8], at: u64) -> u64 {
@@ -234,21 +246,23 @@ priv fn typing_place(h: Host) -> (nt.base.NodeRef, Place) {
 priv fn edit_kind(e: Edit) -> str {
     match e {
         .Insert => "insertText"
+        .Paste => "insertFromPaste"
+        .Cut => "deleteByCut"
         .Break => "insertLineBreak"
         .Delete { way, reach } => {
-            let what = match reach { .Character => "Content", .Word => "Word", .Line | .All => "SoftLine" }
+            let what = match reach { .Character => "Content", .Word => "Word", .Line | .Page | .All => "SoftLine" }
             "delete$what${if way == .Back { "Backward" } else { "Forward" }}"
         }
     }
 }
 
-/// Changes the focused field as the user does. `text` is only for `.Insert`.
+/// Changes the focused field as the user does. `text` is only for `.Insert` and `.Paste`.
 priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js } {
-    let deletes = e is .Delete { .. }
+    let deletes = e is .Delete { .. } | .Cut
     let locked = h.page.with({ mut p => p.is_disabled(node.node) || deletes && is_read_only(p, node.node) }) ?? true
     if locked { return }
     let kind = edit_kind(e)
-    let data = if e is .Insert { Option.Some(text) } else { Option<view str>.None }
+    let data = if e is .Insert | .Paste { Option.Some(text) } else { Option<view str>.None }
     if fire_input(h, node, "beforeinput", kind, data, true) { return }
     let done = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return (false, false) }
@@ -256,7 +270,8 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
         let value = p.value_of(n)
         let before = p.selection_of(n)
         let new = match e {
-            .Insert => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
+            .Cut => ""
+            .Insert | .Paste => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
             .Break => if p.is_html(n, nt.base.names.TEXTAREA) { "\n" } else { "" }
             .Delete { way, reach } => {
                 if before.from == before.to {
@@ -268,8 +283,9 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
                 ""
             }
         }
-        let changes = !new.is_empty() || e is .Delete { .. }
-        let changed = changes && p.replace_selection(n, new)
+        let changes = !new.is_empty() || deletes
+        let run = match e { .Insert | .Break => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Paste | .Cut => nt.page.Run.Whole }
+        let changed = changes && p.edit(n, new, run, before)
         if changed && p.input.edited != node {
             p.input.edited = node
             p.input.edited_from = value
@@ -278,7 +294,10 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
         (changed, p.selection_of(n) != before)
     }
     let (changed, moved) = done ?? (false, false)
-    if changed { let _ = fire_input(h, node, "input", kind, data, false) }
+    // The event tells what a line really took.
+    let one_line = e is .Paste && text.contains("\n") && h.page.with({ mut p => p.is_html(node.node, nt.base.names.INPUT) }) == .Some(true)
+    if changed && one_line { let _ = fire_input(h, node, "input", kind, .Some(nt.dom.one_kind_of_newline(text).replace("\n", " ")), false) }
+    else if changed { let _ = fire_input(h, node, "input", kind, data, false) }
     if moved { selection_changed(h, node) }
 }
 
@@ -294,19 +313,24 @@ priv fn number_part(text: view str) -> str {
 }
 
 /// Moves the caret of a field, or with `extend` the loose end of its selection.
-priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, extend: bool) {
+priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, extend: bool) needs { nt.text.Shaper } {
     let moved = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return false }
+        let page = if reach == .Page { p.lines_per_page(n) } else { 0 }
         let old = p.selection_of(n)
         let shown = p.doc.shown_text(n)
         let back = old.direction == .Backward
         let fixed = (if back { old.to } else { old.from }).to_u64()
         let loose = (if back { old.from } else { old.to }).to_u64()
         let vertical = way == .Up || way == .Down
+        // Without Shift it starts at the end of the selection that it goes past.
+        if vertical && !extend { loose = (if way == .Up { old.from } else { old.to }).to_u64() }
         let column = if vertical { p.input.column ?? column_of(shown, loose) } else { 0 }
         let one_line = !p.is_html(n, nt.base.names.TEXTAREA)
         let to = if vertical {
-            if one_line { if way == .Up { 0 } else { shown.len() } } else { line_beside(shown, loose, way, column) }
+            if one_line { if way == .Up { 0 } else { shown.len() } }
+            else if reach == .Page { page_beside(shown, loose, way, column, page) }
+            else { line_beside(shown, loose, way, column) }
         } else if !extend && old.from != old.to && reach == .Character {
             // An arrow first gives up the selection, on the side it points to.
             (if way == .Back { old.from } else { old.to }).to_u64()
@@ -318,7 +342,7 @@ priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, exten
                 direction: if to == fixed { .None } else if backward { .Backward } else { .Forward }
             }
         }
-        p.input.column = if vertical { .Some(column) } else { .None }
+        p.input.column = if vertical && reach != .Page { .Some(column) } else { .None }
         if new.from == old.from && new.to == old.to { return false }
         p.select(n, new)
         true
@@ -343,6 +367,7 @@ pub fn select_all(h: Host, node: nt.base.NodeRef) -> bool {
 
 /// What a key does to the text it is pressed in. Answers whether that uses the key up.
 priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
+    if k.modifiers & (CTRL | META) != 0 && k.key.len() == 1 && k.key != "a" && k.key != "A" { return shortcut(h, k) }
     let (node, place) = typing_place(h)
     if place == .Nowhere { return slide(h, k) }
     let shift = k.modifiers & SHIFT != 0
@@ -350,11 +375,6 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
     if k.modifiers & (CTRL | META) != 0 && (k.key == "a" || k.key == "A") {
         if place == .Field { let _ = select_all(h, node) } else { let _ = h.page.with({ mut p => p.input.region_selected = true }) }
         return true
-    }
-    if k.modifiers & (CTRL | META) != 0 && k.key.len() == 1 {
-        let what = k.key.lower()
-        if what == "c" || what == "x" || what == "v" || what == "z" || what == "y" { note(h, "input.clipboard-and-undo", node) }
-        return false
     }
     let deletion: Option<Way> = match k.key {
         "Backspace" => .Some(.Back)
@@ -367,11 +387,14 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
     }
     let whole = if k.modifiers & (CTRL | META) != 0 { Reach.All } else { Reach.Line }
     let vertical = if k.modifiers & META != 0 { Reach.All } else { Reach.Character }
+    let in_area = k.modifiers & (CTRL | ALT | META) == 0 && h.page.with({ mut p => p.is_html(node.node, nt.base.names.TEXTAREA) }) == .Some(true)
     let step: Option<(Way, Reach)> = match k.key {
         "ArrowLeft" => .Some((.Back, reach))
         "ArrowRight" => .Some((.On, reach))
         "ArrowUp" => .Some((if vertical == .All { .Back } else { .Up }, vertical))
         "ArrowDown" => .Some((if vertical == .All { .On } else { .Down }, vertical))
+        "PageUp" if in_area => .Some((.Up, .Page))
+        "PageDown" if in_area => .Some((.Down, .Page))
         "Home" => .Some((.Back, whole))
         "End" => .Some((.On, whole))
         _ => .None
@@ -478,7 +501,7 @@ priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) nee
             at = p.doc.node(at).last
         }
         match e {
-            .Insert => {
+            .Insert | .Paste => {
                 if !last.is_none() { p.doc.set_text(last, "${p.doc.text(last)}$text") }
                 else if (try p.doc.create_text(.Text, text.to_owned())).ok() is .Some(t) {
                     // Text goes beside an element like `img` that ends the region. A line that holds
@@ -499,6 +522,7 @@ priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) nee
                     let _ = try p.doc.append(n, line)
                 }
             }
+            .Cut => {}
             .Delete { way, .. } => {
                 if way == .Back && !last.is_none() {
                     let old = p.doc.text(last).to_owned()
