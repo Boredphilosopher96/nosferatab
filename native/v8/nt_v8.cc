@@ -513,6 +513,16 @@ struct Borrowed {
   explicit Borrowed(nt_v8_rt *r) : rt(r), base(r->temps.size()) {}
   ~Borrowed() { rt->temps.resize(base); }
 };
+// The host failed a check of its own and gave up the call, so the page can't go on.
+void stop_broken(World *w) {
+  nt_v8_rt *rt = w->rt;
+  rt->broken = int64_t(w->group->id);
+  rt->iso->TerminateExecution();
+  // Scripts notice at their next loop or call. This one notices for them, before they go on.
+  Local<v8::Context> cx = w->context.Get(rt->iso);
+  Local<v8::Script> stop;
+  if (v8::Script::Compile(cx, literal(rt->iso, "for (;;);")).ToLocal(&stop)) (void)stop->Run(cx);
+}
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   Frame f{m, w, rv, fresh, iface, false, {}, {}, 0, rt->frame};
@@ -527,14 +537,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   }
   rt->loan = {};
   rt->frame = &f;
-  if (!rt->host(&call, args, argc, text.data(), text.size())) {
-    rt->broken = int64_t(w->group->id);
-    rt->iso->TerminateExecution();
-    // Scripts notice at their next loop or call. This one notices for them, before they go on.
-    Local<v8::Context> cx = w->context.Get(rt->iso);
-    Local<v8::Script> stop;
-    if (v8::Script::Compile(cx, literal(rt->iso, "for (;;);")).ToLocal(&stop)) (void)stop->Run(cx);
-  }
+  if (!rt->host(&call, args, argc, text.data(), text.size())) stop_broken(w);
   rt->loan = f.loan;
   rt->frame = f.outer;
   for (nt_v8_val v : f.read) drop(rt, v);
@@ -636,6 +639,76 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
   called(rt->methods[info.Data().As<v8::Uint32>()->Value()], info);
 }
 
+// ---- changes in short form
+
+// What scripts do most while they build a page. The host gets bare ids and texts, and no value of V8 has to
+// be kept for it, since it can't run a script here. When anything is unusual, the ordinary call follows.
+bool quick_node(World *w, Local<Value> v, uint32_t *id) {
+  uint32_t n;
+  if (!v->IsObject() || !is_wrapper(v.As<v8::Object>()) || !near(v.As<v8::Object>(), &n) || n >> (kIdBits + kTypeBits) != w->id) return false;
+  *id = n & ((1u << kIdBits) - 1);
+  return true;
+}
+bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
+  nt_v8_rt *rt = m.rt;
+  World *w = calling_world(rt);
+  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required) return false;
+  nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
+  if (!quick_node(w, info.This(), &call.self.at)) return false;
+  nt_v8_arg args[2] = {};
+  Text text;
+  size_t argc = m.args.size();
+  if (argc > 2) return false;
+  for (size_t i = 0; i < argc; i++) {
+    Local<Value> v = info[int(i)];
+    switch (m.args[i]) {
+      case 'S': case 'E':
+        if (!v->IsString()) return false;
+        text.add(rt->iso, v.As<v8::String>(), args[i]);
+        break;
+      case 'N':
+        if (!quick_node(w, v, &args[i].at)) return false;
+        break;
+      case 'n':
+        if (!v->IsNullOrUndefined() && !quick_node(w, v, &args[i].at)) return false;
+        break;
+      default:
+        if (!v->IsUndefined()) return false;
+    }
+  }
+  rt->quick = w;
+  rt->changed = 0;
+  rt->loan = {};
+  bool whole = rt->host(&call, args, argc, text.data(), text.size());
+  rt->quick = nullptr;
+  if (!whole) { stop_broken(w); return true; }
+  switch (rt->changed & ~uint32_t(NT_V8_MORE)) {
+    case NT_V8_CHANGED: break;
+    case NT_V8_CHANGED_FIRST: info.GetReturnValue().Set(info[0]); break;
+    case NT_V8_MADE:
+      // NULL when V8 is being stopped.
+      {
+        // An object whose constructor is still running is not for this node.
+        Frame *outer = std::exchange(rt->frame, nullptr);
+        if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) info.GetReturnValue().SetNonEmpty(made->handle);
+        rt->frame = outer;
+      }
+      return true;
+    default: return false;
+  }
+  if (rt->changed & NT_V8_MORE) {
+    // It can run scripts, whose own answers don't concern this call.
+    v8::HandleScope hs(rt->iso);
+    v8::ReturnValue<Value> rv = info.GetReturnValue();
+    call_host(w, nullptr, NT_V8_QUICK, v8::Undefined(rt->iso), &rv, {}, 0, nullptr, 0, text);
+  }
+  return true;
+}
+void quick_called(const v8::FunctionCallbackInfo<Value> &info) {
+  const Method &m = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->methods[info.Data().As<v8::Uint32>()->Value()];
+  if (!quick_answer(m, info)) called(m, info);
+}
+
 // ---- answers without the host
 
 // A property of a node that follows from the tree. The host lends its nodes with an answer, and until
@@ -725,6 +798,7 @@ v8::FunctionCallback near_callback(char what) {
 #undef NT_NEAR
     case 'O': return own_called;
     case 'H': return handler_called;
+    case 'Q': return quick_called;
   }
   return nullptr;
 }
@@ -1526,7 +1600,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
   Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, 0};
   if (kind == NT_V8_GETTER && args_len) {
     m.near = char(args[0]);
-    if (args_len != 1 || m.near == 'H' || !near_callback(m.near)) return -1;
+    if (args_len != 1 || m.near == 'H' || m.near == 'Q' || !near_callback(m.near)) return -1;
     args_len = 0;
   } else if (kind == NT_V8_SETTER && args_len == 1 && args[0] == 'H') {
     m.near = 'H';
@@ -1552,6 +1626,10 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
   else if (kind >= NT_V8_INDEX) k.traps[kind] = kept;
   else k.members.push_back(kept);
   return 0;
+}
+void nt_v8_quicken(nt_v8_rt *rt) {
+  Method &m = rt->methods.back();
+  if (!m.near && (m.kind == NT_V8_METHOD || m.kind == NT_V8_SETTER)) m.near = 'Q';
 }
 
 // ---- worlds
@@ -2008,10 +2086,14 @@ nt_v8_val nt_v8_wrap_object(nt_v8_rt *rt, uint32_t world, nt_v8_object object) {
   Local<v8::Object> o = wrap(w, object);
   return o.IsEmpty() ? nt_v8_undefined(rt) : make(rt, o);
 }
-void nt_v8_tree_joined(nt_v8_rt *rt, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
+static Group *calling_group(nt_v8_rt *rt) {
+  if (rt->quick) return rt->quick->group;
   if (!rt->frame) nt_die("a tree moved outside of a host call");
+  return rt->frame->world->group;
+}
+void nt_v8_tree_joined(nt_v8_rt *rt, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
   v8::HandleScope hs(rt->iso);
-  for (World *w : rt->frame->world->group->worlds) {
+  for (World *w : calling_group(rt)->worlds) {
     Wrapper *moved = wrapper_at(w, top);
     if (!moved) continue;
     Wrapper *to = wrapper_at(w, root);
@@ -2020,8 +2102,7 @@ void nt_v8_tree_joined(nt_v8_rt *rt, nt_v8_node top, nt_v8_node root, uint32_t r
   }
 }
 void nt_v8_tree_left(nt_v8_rt *rt, int64_t group, const nt_v8_node *nodes, size_t len, nt_v8_node top, uint32_t top_iface) {
-  if (group < 0 && !rt->frame) nt_die("a tree moved outside of a host call");
-  Group *g = group < 0 ? rt->frame->world->group : group_at(rt, uint32_t(group));
+  Group *g = group < 0 ? calling_group(rt) : group_at(rt, uint32_t(group));
   if (!g) return;
   Enter e(rt);
   for (World *w : g->worlds) {
@@ -2166,6 +2247,13 @@ void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count) {
     World *w = rt->frame->world;
     rt->frame->loan = {nodes, count, w, w->id < kNoWorld ? w->id : UINT32_MAX};
   }
+}
+void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count) {
+  if (!rt->quick) return;
+  rt->changed = answer;
+  rt->made = node;
+  rt->made_iface = iface;
+  rt->loan = {nodes, count, rt->quick, rt->quick->id};
 }
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {
