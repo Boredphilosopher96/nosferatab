@@ -4,6 +4,12 @@ namespace nt.page
 /// Changes whenever a box may have moved, by layout or by scrolling.
 pub fn Page.places_version(p: Page) -> u64 { p.times.layout.runs.to_u64() + p.scrolls.count }
 
+/// Also when a transform, a clip or a shape in an `svg` changes, which needs no layout.
+pub fn Page.shows_version(p: Page) -> u64 { p.places_version() + p.styles.shifts }
+
+/// Changes whenever something may look different.
+pub fn Page.looks_version(p: Page) -> u64 { p.places_version() + p.times.style.runs.to_u64() }
+
 @derive(Copy, Eq, Show)
 pub struct Measured {
     /// The content box, from the padding box's corner.
@@ -11,11 +17,21 @@ pub struct Measured {
     /// Width and height of the border box.
     pub border: (f64, f64)
     pub vertical: bool
+    /// Width and height of the content box as layout has them, which `zoom` makes larger.
+    pub zoomed: (f64, f64)
 }
 
-/// `None` without a box of its own size, which counts as 0 by 0.
+/// `None` without a box of its own size, which counts as 0 by 0. [[Page.find_boxes]] must have looked for what is
+/// inside of an `svg`, where the size is that of `getBBox`.
 pub fn Page.measure(p: Page, node: nt.base.NodeId) -> Option<Measured> {
-    let at = p.first_fragment(node)?
+    let .Some(at) = p.first_fragment(node) else {
+        let .Some(all) = p.svg_boxes else { return .None }
+        let .Some(b) = (try all.get(node.raw)).ok() else { return .None }
+        let (w, h) = ((b.own.x1 - b.own.x0).to_f64(), (b.own.y1 - b.own.y0).to_f64())
+        if !(w >= 0.0 && h >= 0.0) { return .None }
+        let zoom = p.styles.zoom_of(p.fragments.fragments[b.root.to_u64()].style).to_f64()
+        return .Some(Measured { content: CssRect { x: 0.0, y: 0.0, w, h }, border: (w, h), vertical: false, zoomed: (w * zoom, h * zoom) })
+    }
     let f = p.fragments.fragments[at.raw.to_u64()]
     if f.kind is .Inline | .Text { return .None }
     let inner = content_rect(p, at)
@@ -23,7 +39,7 @@ pub fn Page.measure(p: Page, node: nt.base.NodeId) -> Option<Measured> {
     let mode = p.styles.writing_mode(f.style)
     .Some(Measured {
         content: CssRect { x: p.styles.px_without_zoom(f.style, inner.x.sub(outer.x)), y: p.styles.px_without_zoom(f.style, inner.y.sub(outer.y)), w: p.styles.px_without_zoom(f.style, inner.w), h: p.styles.px_without_zoom(f.style, inner.h) }
-        border: (p.styles.px_without_zoom(f.style, f.rect.w), p.styles.px_without_zoom(f.style, f.rect.h)), vertical: mode != .HorizontalTb
+        border: (p.styles.px_without_zoom(f.style, f.rect.w), p.styles.px_without_zoom(f.style, f.rect.h)), vertical: mode != .HorizontalTb, zoomed: (inner.w.to_f64(), inner.h.to_f64())
     })
 }
 
@@ -36,6 +52,9 @@ pub fn Page.corner_of(p: Page, node: nt.base.NodeId) -> (f64, f64) {
 
 @derive(Copy, Eq, Show)
 pub struct Margin { pub px: f64, pub percent: f64 }
+
+/// No margin on any side.
+pub const NO_MARGINS: [Margin; 4] = [Margin { px: 0.0, percent: 0.0 }; 4]
 
 @derive(Copy, Eq, Show)
 pub struct Meeting {
@@ -93,6 +112,17 @@ priv fn clip_axes(p: Page, node: nt.base.NodeId, style: nt.base.StyleId) -> (boo
     (s.overflow_x != .Visible, s.overflow_y != .Visible)
 }
 
+/// The rectangle with a margin around it. Whole px, as in Blink.
+priv fn with_margins(r: CssRect, by: [Margin; 4], zoom: f64) -> CssRect {
+    let more = [by[i].px * zoom + (by[i].percent / 100.0 * (if i % 2 == 0 { r.h } else { r.w })).trunc() for i in 0u64..4]
+    CssRect { x: r.x - more[3], y: r.y - more[0], w: r.w + more[1] + more[3], h: r.h + more[0] + more[2] }
+}
+
+priv fn even_margins(x: f64, y: f64) -> [Margin; 4] {
+    let (beside, above) = (Margin { px: x, percent: 0.0 }, Margin { px: y, percent: 0.0 })
+    [above, beside, above, beside]
+}
+
 /// The rectangle with so many px more on the left and right, and above and below.
 priv fn grown(r: CssRect, x: f64, y: f64) -> CssRect { CssRect { x: r.x - x, y: r.y - y, w: r.w + x * 2.0, h: r.h + y * 2.0 } }
 
@@ -106,34 +136,50 @@ priv fn is_close(p: Page, node: nt.base.NodeId) -> bool {
         let sides = [e.top, e.right, e.bottom, e.left]
         for i in 0..4 { more[i] += std.num.max(sides[i].to_f64(), 0.0) }
     }
-    p.meet_from(node, nt.base.NodeId.none(), [Margin { px: 0.0, percent: 0.0 }; 4], more) is .Some(m) && m.meets
+    p.meet_from(node, nt.base.NodeId.none(), NO_MARGINS, NO_MARGINS, more) is .Some(m) && m.meets
 }
 
 /// What the boxes around something leave of it.
 priv struct Clipping { rect: CssRect, meets: bool, is_inside: bool, end: nt.base.FragmentId }
 
-/// Clips `bounds` by every box around `first`, up to `root` or the whole page. What scrolls counts as
-/// larger by `grow_x` and `grow_y` on each side, which is IntersectionObserver's `scrollMargin`.
-priv fn clip_outward(p: Page, first: nt.base.FragmentId, bounds: CssRect, root: nt.base.NodeId, grow_x: f64, grow_y: f64) -> Clipping {
+/// Clips by what `clip-path` leaves of a fragment, with a margin around it.
+priv fn Clipping.keep_path(mut c: Clipping, p: Page, at: nt.base.FragmentId, more: [Margin; 4]) {
+    let r = p.document_rect(at)
+    let .Some(by) = nt.paint.clip_path_bounds(p.styles, p.fragments, at.raw.to_u64(), nt.base.Point { x: r.x, y: r.y }) else { return }
+    let shown = p.shown_part(at, CssRect { x: by.x.to_f64(), y: by.y.to_f64(), w: by.w.to_f64(), h: by.h.to_f64() }, nt.base.FragmentId { raw: 0 })
+    let (rest, still) = clipped(c.rect, with_margins(shown, more, 1.0), true, true)
+    c.rect = rest
+    c.meets = c.meets && still
+}
+
+/// Clips by what the overflow of a box and its `clip-path` leave.
+priv fn Clipping.keep_box(mut c: Clipping, p: Page, at: nt.base.FragmentId, scroll_margins: [Margin; 4]) {
+    let f = p.fragments.fragments[at.raw.to_u64()]
+    let (on_x, on_y) = clip_axes(p, f.node, f.style)
+    let grow = if on_x && !(p.styles.box_of(f.style).overflow_x is .Visible | .Clip) { scroll_margins } else { NO_MARGINS }
+    c.keep_path(p, at, grow)
+    if !on_x && !on_y { return }
+    let (r, still) = clipped(c.rect, with_margins(inner_box(p, f.node, f.style), grow, 1.0), on_x, on_y)
+    c.rect = r
+    c.meets = c.meets && still
+}
+
+/// Clips `bounds` by every box around `first`, up to `root` or the whole page, and by the `clip-path` of each and
+/// of `first`. What scrolls counts as larger by `more`, which is IntersectionObserver's `scrollMargin`.
+priv fn clip_outward(p: Page, first: nt.base.FragmentId, bounds: CssRect, root: nt.base.NodeId, more: [Margin; 4]) -> Clipping {
     let out = Clipping { rect: bounds, meets: true, is_inside: root.is_none(), end: first }
     let all = p.fragments.fragments.view_of()
     let at = first
+    out.keep_path(p, first, NO_MARGINS)
     while all[at.raw.to_u64()].parent != at {
         at = all[at.raw.to_u64()].parent
         let f = all[at.raw.to_u64()]
-        if f.kind != .Box || f.node.is_none() || f.pseudo != .None || p.doc.kind(f.node) != .Element { continue }
+        if !(f.kind is .Box | .Image) || f.node.is_none() || f.pseudo != .None || p.doc.kind(f.node) != .Element { continue }
         if f.node == root {
             out.is_inside = true
             break
         }
-        let (on_x, on_y) = clip_axes(p, f.node, f.style)
-        if !on_x && !on_y { continue }
-        let s = p.styles.box_of(f.style)
-        let by = inner_box(p, f.node, f.style)
-        if !(s.overflow_x is .Visible | .Clip) { by = CssRect { x: by.x - grow_x, y: by.y - grow_y, w: by.w + grow_x * 2.0, h: by.h + grow_y * 2.0 } }
-        let (r, still) = clipped(out.rect, by, on_x, on_y)
-        out.rect = r
-        out.meets = out.meets && still
+        out.keep_box(p, at, more)
     }
     out.end = at
     out
@@ -141,29 +187,54 @@ priv fn clip_outward(p: Page, first: nt.base.FragmentId, bounds: CssRect, root: 
 
 /// How `target` meets `root`, or the viewport when `root` is none. `None` when it has no box or
 /// `root` doesn't contain it. After Blink's core/intersection_observer/intersection_geometry.cc.
-pub fn Page.meet(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4]) -> Option<Meeting> { p.meet_from(target, root, margins, [0.0; 4]) }
+pub fn Page.meet(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4]) -> Option<Meeting> {
+    p.meet_from(target, root, margins, NO_MARGINS, [0.0; 4])
+}
+
+/// The same where scroll containers show more than they do, by `scroll_margins`, and the root too if it is one.
+/// [[Page.find_boxes]] must have looked for a target inside of an `svg`.
+pub fn Page.meet_scrolled(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4], scroll_margins: [Margin; 4]) -> Option<Meeting> {
+    p.meet_from(target, root, margins, scroll_margins, [0.0; 4])
+}
 
 /// The same with a target that is so many px larger at the top, right, bottom and left.
-priv fn Page.meet_from(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4], more: [f64; 4]) -> Option<Meeting> {
-    let first = p.first_fragment(target)?
+priv fn Page.meet_from(
+    p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4], scroll_margins: [Margin; 4], more: [f64; 4]
+) -> Option<Meeting> {
     let bounds = p.border_box(target)?
-    let around = clip_outward(p, first, CssRect { x: bounds.x - more[3], y: bounds.y - more[0], w: bounds.w + more[1] + more[3], h: bounds.h + more[0] + more[2] }, root, 0.0, 0.0)
+    let first = nt.base.FragmentId { raw: 0 }
+    let start = CssRect { x: bounds.x - more[3], y: bounds.y - more[0], w: bounds.w + more[1] + more[3], h: bounds.h + more[0] + more[2] }
+    let around = Clipping { rect: start, meets: true, is_inside: true, end: first }
+    match p.first_fragment(target) {
+        .Some(own) => { around = clip_outward(p, own, start, root, scroll_margins) }
+        .None => {
+            // What is inside of an `svg` has no fragment, and the drawing cuts it off.
+            first = p.drawing_of(target)?
+            around.end = first
+            if p.fragments.fragments[first.raw.to_u64()].node != root {
+                around.keep_box(p, first, NO_MARGINS)
+                let is_out = !around.meets
+                around = clip_outward(p, first, around.rect, root, scroll_margins)
+                around.meets = around.meets && !is_out
+            }
+        }
+    }
     let common = around.rect
     let meets = around.meets
     if !around.is_inside || root == target { return .None }
     let area = p.window()
     let zoom: f32 = 1.0
+    let scrolls = true
     if !root.is_none() && !(p.doc.node(root).parent == nt.dom.ROOT) {
         let style = p.fragments.fragments[around.end.raw.to_u64()].style
         zoom = p.styles.zoom_of(style)
         let (on_x, on_y) = clip_axes(p, root, style)
         area = if on_x && on_y { inner_box(p, root, style) } else { p.border_box(root) ?? area }
+        scrolls = on_x && !(p.styles.box_of(style).overflow_x is .Visible | .Clip)
     }
-    // Whole px, as in Blink.
-    let grow = [(margins[i].px * zoom.to_f64()) + (margins[i].percent / 100.0 * (if i % 2 == 0 { area.h } else { area.w })).trunc() for i in 0u64..4]
-    area = CssRect { x: area.x - grow[3], y: area.y - grow[0], w: area.w + grow[1] + grow[3], h: area.h + grow[0] + grow[2] }
+    area = with_margins(area, margins, zoom.to_f64())
     if meets {
-        let (r, still) = clipped(common, area, true, true)
+        let (r, still) = clipped(common, if scrolls { with_margins(area, scroll_margins, 1.0) } else { area }, true, true)
         common = r
         meets = still
     }
@@ -171,18 +242,24 @@ priv fn Page.meet_from(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, ma
     .Some(Meeting { target: p.in_window(bounds), root: p.in_window(area), common: if meets { p.in_window(common) } else { common }, meets })
 }
 
+/// The fragment of the `svg` that an element is drawn in, if it is one of those that have no fragment.
+priv fn Page.drawing_of(p: Page, node: nt.base.NodeId) -> Option<nt.base.FragmentId> {
+    let .Some(all) = p.svg_boxes else { return .None }
+    let .Some(b) = (try all.get(node.raw)).ok() else { return .None }
+    .Some(nt.base.FragmentId { raw: b.root })
+}
+
 /// How `part` of the document in the frame `target` meets the window here. It is measured from the corner of
 /// that document's window, and `common` is measured from the corner of this one.
-pub fn Page.meet_inside(p: Page, target: nt.base.NodeId, part: CssRect, margins: [Margin; 4]) -> Option<Meeting> {
+pub fn Page.meet_inside(p: Page, target: nt.base.NodeId, part: CssRect, margins: [Margin; 4], scroll_margins: [Margin; 4]) -> Option<Meeting> {
     let first = p.first_fragment(target)?
     let shown = p.rect_from_frame(p.doc.handle(target), part)?
     let area = p.window()
     let corner = p.in_window(CssRect.zero())
-    let grow = [margins[i].px + (margins[i].percent / 100.0 * (if i % 2 == 0 { area.h } else { area.w })).trunc() for i in 0u64..4]
-    area = CssRect { x: area.x - grow[3], y: area.y - grow[0], w: area.w + grow[1] + grow[3], h: area.h + grow[0] + grow[2] }
+    area = with_margins(area, margins, 1.0)
     // Back to where the document has it.
-    let around = clip_outward(p, first, CssRect { x: shown.x - corner.x, y: shown.y - corner.y, ..shown }, nt.base.NodeId.none(), 0.0, 0.0)
-    let (r, still) = if around.meets { clipped(around.rect, area, true, true) } else { (CssRect.zero(), false) }
+    let around = clip_outward(p, first, CssRect { x: shown.x - corner.x, y: shown.y - corner.y, ..shown }, nt.base.NodeId.none(), scroll_margins)
+    let (r, still) = if around.meets { clipped(around.rect, with_margins(area, scroll_margins, 1.0), true, true) } else { (CssRect.zero(), false) }
     .Some(Meeting { target: shown, root: p.in_window(area), common: if still { p.in_window(r) } else { r }, meets: still })
 }
 
@@ -274,7 +351,7 @@ fn Page.gap_to(p: Page, node: nt.base.NodeId, x: f64, y: f64, mut flat: u32) -> 
         is_empty = r.w * r.h <= 0.0
     } else {
         let .Some(bounds) = p.border_box(node) else { return never }
-        let around = clip_outward(p, first, bounds, nt.base.NodeId.none(), x, y)
+        let around = clip_outward(p, first, bounds, nt.base.NodeId.none(), even_margins(x, y))
         r = around.rect
         is_empty = bounds.w * bounds.h <= 0.0
         if !around.meets || !is_empty && r.w * r.h <= 0.0 { return never }
