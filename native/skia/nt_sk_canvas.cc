@@ -249,7 +249,7 @@ class Resampler {
     SkMatrix local = SkMatrix::RectToRectOrIdentity(from, to), ctm = k.getTotalMatrix(), back;
     SkIRect area = ctm.mapRect(to).roundOut();
     SkPixmap px;
-    if (old_ && image_.colorType() != kRGBA_F16_SkColorType && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
+    if (old_ && image_.colorType() != kRGBA_F16_SkColorType && (!image_.colorSpace() || image_.colorSpace()->isSRGB()) && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
       if (!area.intersect(k.getDeviceClipBounds())) return;
       if (sk_sp<SkImage> ready = sampled(px, SkMatrix::Concat(ctm, local), area, {0, 0}, kTopLeft_SkEncodedOrigin, blends_, false)) {
         back.preTranslate(float(area.left()), float(area.top()));
@@ -266,6 +266,11 @@ class Resampler {
   SkSamplingOptions how_;
   bool blends_, old_;
 };
+// An image or canvas for drawing it on a canvas. `picture_of` has 8-bit sRGB, which is less than some hold.
+sk_sp<SkImage> full_picture(uint32_t id) {
+  sk_sp<SkImage> i = id >> 31 ? nt_sk_canvas_image(id) : nullptr;
+  return i && (i->colorType() == kRGBA_F16_SkColorType || (i->colorSpace() && !i->colorSpace()->isSRGB())) ? i : picture_of(id);
+}
 // which, kind, six numbers, then offset r g b a of every stop. Linear: x0 y0 x1 y1. Radial: x0 y0 r0
 // x1 y1 r1. Conic: angle, x, y.
 Style gradient_at(const uint8_t *p, size_t n) {
@@ -282,11 +287,14 @@ Style gradient_at(const uint8_t *p, size_t n) {
     colors.push_back(color_at(p, i + 1));
   }
   if (!at.empty() && at.back() < 1) { at.push_back(1); colors.push_back(colors.back()); }
-  uint32_t kind = word(p, 1);
+  uint32_t kind = word(p, 1) & 3;
+  // As Blink does when a stop was written in one of the newer syntaxes.
+  Mix mix{};
+  if (word(p, 1) & 4) mix.fColorSpace = Mix::ColorSpace::kOKLab;
   // The standard has these draw nothing.
   s.nothing = at.empty() || (kind == 0 && v[0] == v[2] && v[1] == v[3]) || (kind == 1 && v[0] == v[3] && v[1] == v[4] && v[2] == v[5]);
   if (s.nothing) return s;
-  SkGradient g({{colors.data(), colors.size()}, {at.data(), at.size()}, SkTileMode::kClamp}, Mix{});
+  SkGradient g({{colors.data(), colors.size()}, {at.data(), at.size()}, SkTileMode::kClamp}, mix);
   if (kind == 0) {
     SkPoint ends[] = {{v[0], v[1]}, {v[2], v[3]}};
     s.shader = SkShaders::LinearGradient(ends, g, nullptr);
@@ -302,7 +310,7 @@ Style gradient_at(const uint8_t *p, size_t n) {
 }
 Style pattern_at(const uint8_t *p, uint32_t smoothing) {  // which, image, 1 repeats x + 2 repeats y, matrix
   Style s;
-  sk_sp<SkImage> i = picture_of(word(p, 1));
+  sk_sp<SkImage> i = full_picture(word(p, 1));
   uint32_t repeat = word(p, 2);
   SkMatrix m = matrix_at(p, 3);
   if (i) s.shader = i->makeShader(repeat & 1 ? SkTileMode::kRepeat : SkTileMode::kDecal, repeat & 2 ? SkTileMode::kRepeat : SkTileMode::kDecal, sampling(std::min(smoothing, 1u)), &m);
@@ -485,6 +493,8 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
         break;
       }
       SkPath path = path_at(p, 0, n, SkPathFillType::kWinding);
+      // A lone point has no line, not even round ends.
+      if (path.getBounds().width() == 0 && path.getBounds().height() == 0) break;
       shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) { stroke_path(k, path, q); });
       break;
     }
@@ -508,7 +518,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kImage: {
       c.now = c.pixels = nullptr;
-      sk_sp<SkImage> i = picture_of(word(p, 0));
+      sk_sp<SkImage> i = full_picture(word(p, 0));
       if (!i) break;
       SkRect from = rect_at(p, 1), to = rect_at(p, 5);
       SkPaint q = paint_of(s, Style{});
@@ -576,7 +586,7 @@ uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format) {
   return add(std::move(c));
 }
 uint32_t nt_sk_canvas_copy(uint32_t id) {
-  sk_sp<SkImage> now = picture_of(id);
+  sk_sp<SkImage> now = full_picture(id);
   if (!now) return 0;
   auto c = std::make_shared<Canvas>();
   c->still = std::move(now);
@@ -627,7 +637,9 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
     o.fQuality = quality >= 0 && quality <= 1 ? int(quality * 100 + 0.5f) : 92;
     o.fAlphaOption = SkJpegEncoder::AlphaOption::kBlendOnBlack;
     SkBitmap b;
-    if (c->floats && b.tryAllocPixels(px.info().makeColorType(kN32_SkColorType)) && px.readPixels(b.pixmap())) px = b.pixmap();
+    // 8 bits are too few for a space without a curve.
+    sk_sp<SkColorSpace> curved = px.colorSpace() ? px.colorSpace()->makeSRGBGamma() : SkColorSpace::MakeSRGB();
+    if ((c->floats || !SkColorSpace::Equals(curved.get(), px.colorSpace())) && b.tryAllocPixels(px.info().makeColorType(kN32_SkColorType).makeColorSpace(curved)) && px.readPixels(b.pixmap())) px = b.pixmap();
     done = SkJpegEncoder::Encode(&to, px, o);
   } else {
     SkPngEncoder::Options o;
