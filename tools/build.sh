@@ -13,8 +13,19 @@ export PATH="$HOME/.local/blood:$PATH"
 out=${1:-out/nosferatab}
 mkdir -p "$(dirname "$out")"
 out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Always the same folder, because Blood builds again only what changed in a folder it knows, and keeps
+# 1.5 GB for each one. A second build at the same time gets a folder of its own.
+work=$PWD/out/release
+mkdir -p out
+if [ -f "$work.lock" ] && ! kill -0 "$(cat "$work.lock")" 2>/dev/null; then rm -f "$work.lock"; fi
+if (set -C; echo $$ > "$work.lock") 2>/dev/null; then
+  trap 'rm -f "$work.lock"' EXIT
+  mkdir -p "$work"
+  rm -rf "${work:?}"/*
+else
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+fi
 
 # Blood makes no static library from packages that name libraries to link, because it can't carry the
 # names along. So build a copy without the names, and link here.

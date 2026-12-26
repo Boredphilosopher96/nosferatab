@@ -83,6 +83,11 @@ pub struct Subframes {
     priv brief: Vec<BriefLoad>
     /// Of the outermost page: what a driver runs in each new document of a frame before anything else does.
     pub scripts: Vec<FrameScript>
+    /// Of the outermost page: the names of a driver's functions in it.
+    pub bindings: Vec<str>
+    /// Of a window that a script made, until the driver lets it go on: see [[start_popup]].
+    has_run: Vec<str>
+    waiting_calls: Vec<Value>
     /// The worlds of drivers in this document, by their names.
     pub worlds: Vec<(str, World)>
 }
@@ -104,6 +109,8 @@ pub struct FrameView {
     pub arriving: u32
     /// Its address.
     pub asked: str
+    /// It never set out for a document, not even for an empty one.
+    pub is_idle: bool
 }
 
 /// A document that a frame gave up on.
@@ -116,7 +123,7 @@ pub struct BriefLoad {
 }
 priv const MAX_BRIEF: u64 = 64
 
-pub fn Subframes.new() -> Subframes { Subframes { rows: [], left: [], around: .None, key: 0, last_key: 0, looked: 0, last_document: 0, name: "", status: "", domain: .None, giver: 0, strangers: [], changes: 0, brief: [], scripts: [], worlds: [] } }
+pub fn Subframes.new() -> Subframes { Subframes { rows: [], left: [], around: .None, key: 0, last_key: 0, looked: 0, last_document: 0, name: "", status: "", domain: .None, giver: 0, strangers: [], changes: 0, brief: [], scripts: [], bindings: [], has_run: [], waiting_calls: [], worlds: [] } }
 pub fn Subframes.is_empty(s: Subframes) -> bool { s.rows.is_empty() && s.left.is_empty() }
 
 pub fn around(h: Host) -> Option<Around> { h.with_web({ mut w => w.subframes.around }) ?? .None }
@@ -197,7 +204,7 @@ priv fn add_views(h: Host, parent: u32, mut out: Vec<FrameView>) {
         let list: Vec<(nt.base.NodeRef, FrameView)> = []
         for r in w.subframes.rows {
             let (arriving, asked) = if r.arriving is .Some(.Request { group, asked: url, .. }) { (FIRST_OWNER + group, url.href()) } else { (0u32, "") }
-            list.push((r.node, FrameView { key: r.key, parent, name: r.name.clone(), host: r.host, arriving, asked }))
+            list.push((r.node, FrameView { key: r.key, parent, name: r.name.clone(), host: r.host, arriving, asked, is_idle: r.fresh }))
         }
         list
     } ?? []
@@ -433,10 +440,12 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
     let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
     let group = hosts.reserve()
     let owner = FIRST_OWNER + group
+    let before = match host_in(h, node) { .Some(x) => x.page.with({ mut p => p.net_owner }) ?? 0, .None => 0 }
+    expect_visit_from(h, before, owner, reloads)
     let outer = origins_around(h)
+    let (top, is_one) = outermost(h)
     let within: Option<nt.net.Url> = if joins_sites(h) { .None } else {
-        let (top, is_one) = outermost(h)
-        .Some(if is_one { top } else { nt.net.Url.blank() })
+        .Some(if is_one { top.clone() } else { nt.net.Url.blank() })
     }
     let id = h.page.with() { mut p =>
         let ask = nt.net.Ask.get(url, .Document, owner, from)
@@ -450,7 +459,10 @@ priv fn send_subframe(h: Host, node: nt.base.NodeRef, move to: Stop, placing: Pl
         // As in Chromium, `performance` tells a page of the documents that its elements ask for, but not where
         // their frames went from there.
         if by_element && p.doc.resolve(node) is .Some(n) { ask.holder = .Some((p.net_owner, if p.doc.node(n).name == nt.base.names.FRAME { .Frame } else { .Iframe })) }
-        let _ = p.network().with({ mut s => s.inherit(owner, p.net_owner) })
+        let _ = p.network().with() { mut s =>
+            s.inherit(owner, p.net_owner)
+            s.enclose(owner, top, is_one)
+        }
         p.start(ask)
     } ?? nt.net.RequestId { raw: 0 }
     let _ = with_subframe(h, node) { mut f =>
@@ -661,10 +673,7 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
     let _ = take_arriving(h, node)
     if got is .File { .. } {
         if move got is .File { news: pieces } { save_from_frame(h, owner, asked, move pieces) }
-        let _ = with_subframe(h, node) { mut f =>
-            f.told = true
-            f.coming = .None
-        }
+        stay(h, node, group)
         return true
     }
     let .Some(page) = make_page(h, node, group) else { return false }
@@ -708,17 +717,22 @@ priv fn arrive_subframe(h: Host, node: nt.base.NodeRef) -> bool needs { Js, std.
     }
     if reason == "net::ERR_ABORTED" {
         // An answer without a document, such as 204, leaves the old one, and nothing says so.
-        drop_request(h, group)
-        let _ = with_subframe(h, node) { mut f =>
-            f.told = true
-            f.coming = .None
-        }
+        stay(h, node, group)
         return true
     }
     note(h, "net.frame-failed", no_node())
     let page_of_error = nt.net.Url.parse("chrome-error://chromewebdata/", .None) ?? asked
     open_subframe(h, node, move page, Start { url: page_of_error, bytes: [], charset: "utf-8", home: .Some(nobody(group)), base: .None })
     true
+}
+
+/// What a frame waited for is no document, so the one that it has stays.
+priv fn stay(h: Host, node: nt.base.NodeRef, group: u32) {
+    drop_request(h, group)
+    let _ = with_subframe(h, node) { mut f =>
+        f.told = true
+        f.coming = .None
+    }
 }
 
 /// The origins of a document and of all that are around it, which a server may want to know of a frame.
@@ -809,6 +823,9 @@ priv fn open_subframe(h: Host, node: nt.base.NodeRef, move page: nt.page.Page, m
     page.hint = h.page.with({ mut p => if origin_of(p.asker()) == origin_of(url) { Option.Some(p.charset) } else { Option.None } }) ?? .None
     let (store, top) = topmost(h).page.with({ mut p => (p.storage(), p.tab) }) ?? (nt.store.StoreRef.none(), 0u32)
     page.keep_in(store, store.with({ mut s => s.enter_frame(top) }) ?? 0)
+    let (outside, is_one) = outermost(h)
+    let owner = page.net_owner
+    let _ = h.page.with({ mut p => p.network().with({ mut s => s.enclose(owner, outside, is_one) }) })
     if !joins_sites(h) { page.partition = partition_of(h, if page.home is .Some(u) { u.clone() } else { url.clone() }) }
     let is_inner = !url.is_http() && url.scheme != "file"
     if is_inner { let _ = h.page.with({ mut p => page.inherit_rules(p) }) }
