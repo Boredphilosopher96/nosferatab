@@ -20,7 +20,9 @@ FOREIGN = ["xlink:actuate", "xlink:arcrole", "xlink:href", "xlink:role", "xlink:
 # Pseudo-classes, pseudo-elements and classes that only Blink's own sheets use or that stand for parts of form
 # controls. engine/style/ua_tables.blood stores those sheets parsed, so these need fixed numbers.
 VENDOR = sorted({n for f in ["html.css", "input_multiple_fields.css", "marker.css", "svg.css", "quirks.css"]
-                 for n in re.findall(r"(?:::?|\.)(-(?:webkit|internal)-[a-z-]+|overscroll-\w+|reveal(?:-password)?)\b", (SRC / f).read_text())})
+                 for n in re.findall(r"(?:::?|\.)(-(?:webkit|internal)-[a-z-]+|overscroll-\w+|reveal(?:-password)?)\b", (SRC / f).read_text())}
+                # `::picker(select)`, whose own name has an argument.
+                | {"-internal-select-picker"})
 # Constants that would collide with another name's.
 RENAMED = {"clipPath": "CLIP_PATH_TAG"}
 
