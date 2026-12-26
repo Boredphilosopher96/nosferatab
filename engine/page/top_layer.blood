@@ -16,7 +16,7 @@ pub struct Watcher { pub node: nt.base.NodeId, pub is_popover: bool }
 
 /// How a popover got its invoker, weakest first.
 @derive(Copy, Eq, Ord, Show)
-pub enum InvokedBy { Nothing, Command }
+pub enum InvokedBy { Nothing, Interest, Command }
 
 /// What is remembered of an element that has been a dialog or popover, open or not.
 pub struct Overlay {
@@ -48,7 +48,8 @@ priv struct Waiting { ticket: u32, was_open: bool }
 pub struct Toggle {
     pub node: nt.base.NodeRef
     pub is_popover: bool
-    /// Only the newest event of an element fires. It tells what changed since the last one that did.
+    /// Only the newest event of an element fires. It tells what changed since the last one that did. One
+    /// with 0 fires in any case.
     pub ticket: u32
     pub was_open: bool
     pub is_open: bool
@@ -81,12 +82,21 @@ pub struct Overlays {
     named: Vec<Named>
     /// Events that the next animation frame starts with.
     pub frame_events: Vec<(nt.base.NodeRef, nt.base.Atom)>
+    /// Elements with `autofocus`, the first of which gets focus in the next animation frame that finds
+    /// one that can. That happens once per page. Document::EnqueueAutofocusCandidate.
+    pub autofocus: Vec<nt.base.NodeRef>
+    pub autofocus_done: bool
+    /// Elements in which the user shows interest, or may soon.
+    interests: Vec<Interest>
+    /// Those that have interest, in that order. Document::ElementsWithInterest.
+    pub with_interest: Vec<nt.base.NodeRef>
 }
 
 pub fn Overlays.new() -> Overlays {
     Overlays {
         dialogs: [], autos: [], hints: [], hint_parent: nt.base.NodeId.none(), showing: false, hiding: 0, groups: [], allowed: 1
-        grows: true, activated: false, rows: [], prune_at: 32, last_ticket: 0, named: [], frame_events: []
+        grows: true, activated: false, rows: [], prune_at: 32, last_ticket: 0, named: [], frame_events: [], autofocus: [], autofocus_done: false
+        interests: [], with_interest: []
     }
 }
 
@@ -131,6 +141,12 @@ pub fn Page.overlay(mut p: Page, n: nt.base.NodeId) -> u64 {
     p.overlays.rows.len() - 1
 }
 
+/// The page has a focus that no `autofocus` may take any more. Document::FinalizeAutofocus.
+pub fn Overlays.finish_autofocus(mut o: Overlays) {
+    o.autofocus.clear()
+    o.autofocus_done = true
+}
+
 /// Reads or changes what is remembered of the element.
 pub fn Page.with_overlay<R>(mut p: Page, n: nt.base.NodeId, f: (mut Overlay) -> R from { f }) -> R {
     let i = p.overlay(n)
@@ -138,7 +154,7 @@ pub fn Page.with_overlay<R>(mut p: Page, n: nt.base.NodeId, f: (mut Overlay) -> 
 }
 
 /// The row of the element, if there is one.
-priv fn find_overlay(p: Page, n: nt.base.NodeId) -> Option<u64> {
+fn find_overlay(p: Page, n: nt.base.NodeId) -> Option<u64> {
     if n.is_none() || p.overlays.rows.is_empty() { return .None }
     let r = p.doc.handle(n)
     p.overlays.rows.find_index({ row => row.node == r })
@@ -178,13 +194,34 @@ pub fn Page.dialog_changed(mut p: Page, n: nt.base.NodeId) {
 }
 
 /// Puts an element above the page or takes it away again, and says in what role: `MODAL` or
-/// `POPOVER_OPEN`.
+/// `POPOVER_OPEN`. What is taken away stays until its style has no `overlay` any more.
 pub fn Page.raise(mut p: Page, n: nt.base.NodeId, role: u32, on: bool) {
     p.set_states({ mut s =>
         s.set(n, if on { s.get(n) | role } else { s.get(n) & ~role })
-        if !on { s.on_top.retain({ x => x != n }) }
-        else if !s.on_top.contains(n) { s.on_top.push(n) }
+        if on {
+            s.leaving.retain({ x => x.0 != n })
+            if !s.on_top.contains(n) { s.on_top.push(n) }
+        } else if s.on_top.contains(n) {
+            let all = s.layers()
+            let i = (all.find_index({ x => x == n }) ?? 0) + 1
+            s.leaving.push((n, if i < all.len() { all[i] } else { nt.base.NodeId.none() }))
+            s.on_top.retain({ x => x != n })
+        }
     })
+}
+
+/// Takes away at once what [[Page.raise]] would leave for a while.
+priv fn drop_layer(mut p: Page, n: nt.base.NodeId) {
+    if p.states.is_leaving(n) { p.set_states({ mut s => s.leaving.retain({ x => x.0 != n }) }) }
+}
+
+/// Forgets the elements whose `overlay` has ended. Answers whether there were any.
+/// Document::RemoveFinishedTopLayerElements.
+fn Page.finish_leaving(mut p: Page) -> bool {
+    if p.states.leaving.is_empty() { return false }
+    let gone = [x.0 for x in p.states.leaving if !p.styles.is_on_top(x.0)]
+    p.states.leaving.retain({ x => !gone.contains(x.0) })
+    !gone.is_empty()
 }
 
 // Popovers
@@ -237,6 +274,7 @@ pub fn Page.related_popover(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
     while !at.is_none() {
         let target = p.command_target(at)
         if p.popover_kind(target) == .None { target = p.popover_target(at) }
+        if target.is_none() { target = p.interest_target(at) }
         if p.is_popover_open(target) && p.popover_kind(target) != .Manual {
             return if stack_place(p, around) > stack_place(p, target) { around } else { target }
         }
@@ -252,6 +290,7 @@ priv fn drop_popover(mut p: Page, n: nt.base.NodeId) {
     if p.overlays.hint_parent == n { drop_above(mut p, .Hints, nt.base.NodeId.none()) }
     for s in [Stack.Autos, Stack.Hints] { if p.stack(s).contains(n) { drop_above(mut p, s, n) } }
     p.popover_closed(n)
+    drop_layer(mut p, n)
 }
 
 priv fn drop_above(mut p: Page, s: Stack, n: nt.base.NodeId) {
@@ -268,6 +307,8 @@ pub fn Page.popover_closed(mut p: Page, n: nt.base.NodeId) {
     p.overlays.hints.retain({ x => x != n })
     if p.overlays.hints.is_empty() { p.overlays.hint_parent = nt.base.NodeId.none() }
     p.overlays.unwatch(Watcher { node: n, is_popover: true })
+    // Where no event told that interest is lost.
+    p.end_interest_in(n)
     p.raise(n, nt.css.POPOVER_OPEN, false)
     let _ = p.with_overlay(n) { mut o =>
         o.invoker = nothing()
@@ -341,8 +382,9 @@ pub fn Page.popover_target(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
 // The `toggle` event
 
 /// Queues the event in place of one that still waits. The new one then starts from the state before
-/// both.
+/// both. An event for a popover that closed while it was opening stands alone.
 pub fn Page.queue_toggle(mut p: Page, n: nt.base.NodeId, is_popover: bool, is_open: bool, source: nt.base.NodeRef) -> Toggle {
+    if is_popover && is_open && !p.is_popover_open(n) { return Toggle { node: p.doc.handle(n), is_popover, ticket: 0, was_open: false, is_open, source } }
     p.overlays.last_ticket = if p.overlays.last_ticket == std.u32.MAX { 1 } else { p.overlays.last_ticket + 1 }
     let ticket = p.overlays.last_ticket
     let was_open = p.with_overlay(n) { mut o =>
@@ -356,6 +398,7 @@ pub fn Page.queue_toggle(mut p: Page, n: nt.base.NodeId, is_popover: bool, is_op
 
 /// Whether the event's turn has come. A newer one takes its place.
 pub fn Page.take_toggle(mut p: Page, t: Toggle) -> bool {
+    if t.ticket == 0 { return p.doc.resolve(t.node).is_some() }
     if p.doc.resolve(t.node) is .Some(n) {
         return p.with_overlay(n) { mut o =>
             let waits = if t.is_popover { o.popover_toggle.ticket } else { o.toggle.ticket }
@@ -395,6 +438,21 @@ priv fn close_details(mut p: Page, n: nt.base.NodeId) {
     details_changed(mut p, n, true)
 }
 
+/// Opens the `details` elements that hide `n`. HTMLDetailsElement::ExpandDetailsAncestors.
+pub fn Page.expand_details(mut p: Page, n: nt.base.NodeId) {
+    if n.is_none() { return }
+    let (from, at) = (n, p.doc.parent_or_host(n))
+    while !at.is_none() {
+        // What is in its summary shows anyway.
+        if p.doc.kind(at) == .Element && p.is_html(at, nt.base.names.DETAILS) && p.doc.attr(at, nt.base.names.OPEN).is_none() && !p.is_main_summary(from) {
+            p.doc.set_attr(mut p.names, at, nt.base.names.OPEN, "")
+            p.settle()
+        }
+        from = at
+        at = p.doc.parent_or_host(at)
+    }
+}
+
 /// The other open `details` elements of the tree with the same `name`.
 priv fn open_in_group(p: Page, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
     let out: Vec<nt.base.NodeId> = []
@@ -416,6 +474,11 @@ priv fn open_in_group(p: Page, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
 /// Any element that a script or the parser put somewhere.
 priv fn overlay_arrived(mut p: Page, n: nt.base.NodeId, is_connected: bool) {
     let node = p.doc.node(n)
+    if is_connected && !p.overlays.autofocus_done && node.ns is .Html | .Svg && p.doc.attr(n, nt.base.names.AUTOFOCUS).is_some() {
+        let r = p.doc.handle(n)
+        p.overlays.autofocus.retain({ x => x != r })
+        p.overlays.autofocus.push(r)
+    }
     if node.ns != .Html { return }
     if node.name == nt.base.names.DETAILS {
         details_changed(mut p, n, false)
@@ -426,15 +489,23 @@ priv fn overlay_arrived(mut p: Page, n: nt.base.NodeId, is_connected: bool) {
 
 /// An element left the document. HTMLDialogElement::RemovedFrom and HTMLElement::RemovedFrom.
 priv fn overlay_left(mut p: Page, n: nt.base.NodeId) {
-    if p.overlays.dialogs.is_empty() && p.states.on_top.is_empty() { return }
+    if !p.overlays.interests.is_empty() {
+        p.end_interest(n)
+        p.end_interest_in(n)
+    }
+    if p.overlays.dialogs.is_empty() && p.states.on_top.is_empty() && p.states.leaving.is_empty() { return }
     drop_popover(mut p, n)
     if p.is_modal(n) { p.raise(n, nt.css.MODAL, false) }
+    drop_layer(mut p, n)
     if p.overlays.dialogs.contains(n) { p.dialog_changed(n) }
 }
 
 priv fn overlay_attribute(mut p: Page, n: nt.base.NodeId, name: nt.base.Atom) {
     let node = p.doc.node(n)
-    if node.kind != .Element || node.ns != .Html { return }
+    if node.kind != .Element { return }
+    if name == nt.base.names.INTERESTFOR { p.end_interest(n) }
+    if name == nt.base.names.INTERESTFOR && !p.overlays.named.is_empty() { forget_named(mut p, n, name) }
+    if node.ns != .Html { return }
     if name == nt.base.names.OPEN {
         if node.name == nt.base.names.DETAILS { details_changed(mut p, n, true) }
         if node.name == nt.base.names.DIALOG { p.dialog_changed(n) }
@@ -443,8 +514,10 @@ priv fn overlay_attribute(mut p: Page, n: nt.base.NodeId, name: nt.base.Atom) {
     if name == nt.base.names.POPOVER && p.is_popover_open(n) && p.popover_kind(n) != p.popover_attribute(n) {
         p.now.push(.ClosePopover { node: p.doc.handle(n) })
     }
-    if (name == nt.base.names.POPOVERTARGET || name == nt.base.names.COMMANDFOR) && !p.overlays.named.is_empty() {
-        let r = p.doc.handle(n)
-        p.overlays.named.retain({ x => x.from != r || x.attr != name })
-    }
+    if (name == nt.base.names.POPOVERTARGET || name == nt.base.names.COMMANDFOR) && !p.overlays.named.is_empty() { forget_named(mut p, n, name) }
+}
+
+priv fn forget_named(mut p: Page, n: nt.base.NodeId, name: nt.base.Atom) {
+    let r = p.doc.handle(n)
+    p.overlays.named.retain({ x => x.from != r || x.attr != name })
 }

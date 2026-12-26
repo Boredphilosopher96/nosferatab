@@ -17,6 +17,7 @@ pub const POPOVER_TARGET: u32 = 0x88a
 pub const POPOVER_TARGET_ACTION: u32 = 0x88b
 pub const COMMAND_TARGET: u32 = 0x88c
 pub const BUTTON_COMMAND: u32 = 0x88d
+pub const INTEREST_TARGET: u32 = 0x88e
 
 /// An exception for the caller of a method. Nobody hears of it when a click did the same.
 pub struct Fault { name: str, message: str }
@@ -51,6 +52,9 @@ pub fn command_members(mut t: Vec<Member>) {
     gs(mut t, "commandForElement", "n", COMMAND_TARGET)
     gs(mut t, "command", "S", BUTTON_COMMAND)
 }
+
+/// Of buttons and links.
+pub fn interest_members(mut t: Vec<Member>) { gs(mut t, "interestForElement", "n", INTEREST_TARGET) }
 
 /// Whether an operation fires events, so that it must run while the page is free.
 pub fn is_top_layer_action(op: u32) -> bool {
@@ -129,6 +133,7 @@ pub fn top_layer_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str)
             }
             POPOVER_TARGET => p.name_element(n, nt.base.names.POPOVERTARGET, arg_node(p, arg(args, 0)))
             COMMAND_TARGET => p.name_element(n, nt.base.names.COMMANDFOR, arg_node(p, arg(args, 0)))
+            INTEREST_TARGET => p.name_element(n, nt.base.names.INTERESTFOR, arg_node(p, arg(args, 0)))
             POPOVER_TARGET_ACTION => p.doc.set_attr(mut p.names, n, nt.base.names.POPOVERTARGETACTION, value)
             _ => p.doc.set_attr(mut p.names, n, nt.base.names.COMMAND, value)
         }
@@ -145,6 +150,7 @@ pub fn top_layer_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str)
         }
         POPOVER_TARGET => ret_node(mut p, c, p.named_element(n, nt.base.names.POPOVERTARGET))
         COMMAND_TARGET => ret_node(mut p, c, p.named_element(n, nt.base.names.COMMANDFOR))
+        INTEREST_TARGET => ret_node(mut p, c, p.named_element(n, nt.base.names.INTERESTFOR))
         POPOVER_TARGET_ACTION => {
             let v = p.doc.attr(n, nt.base.names.POPOVERTARGETACTION) ?? ""
             Js.ret_text(if v.eq_ignore_ascii_case("show") { "show" } else if v.eq_ignore_ascii_case("hide") { "hide" } else { "toggle" })
@@ -192,11 +198,35 @@ priv fn wait_toggle(h: Host, node: nt.base.NodeRef, is_popover: bool, is_open: b
         let .Some(n) = p.doc.resolve(node) else { return Option.None }
         Option.Some(p.queue_toggle(n, is_popover, is_open, source))
     }
-    if made is .Some(.Some(t)) { queue(h, .Page { task: .Toggle { toggle: t } }) }
+    let .Some(.Some(t)) = made else { return }
+    // Behind the events of other elements that wait already.
+    queue_waiting(h)
+    queue(h, .Page { task: .Toggle { toggle: t } })
 }
 
 /// Whether a frame has to run for the sake of events that wait for one.
-pub fn top_layer_wants_frame(h: Host) -> bool { h.page.with({ mut p => !p.overlays.frame_events.is_empty() }) ?? false }
+pub fn top_layer_wants_frame(h: Host) -> bool { h.page.with({ mut p => !p.overlays.frame_events.is_empty() || !p.overlays.autofocus.is_empty() }) ?? false }
+
+/// Gives focus to the first element with `autofocus` that can have it, unless something has it already
+/// or the page's address points somewhere. Document::FlushAutofocusCandidates.
+pub fn flush_autofocus(h: Host) needs { Js, nt.text.Shaper } {
+    let to = h.page.with() { mut p =>
+        if p.overlays.autofocus.is_empty() { return Option.None }
+        if !p.states.focus.is_none() || !p.states.target.is_none() {
+            p.overlays.finish_autofocus()
+            return Option.None
+        }
+        p.bring_to(.Paint)
+        for r in std.mem.take(mut p.overlays.autofocus) {
+            if p.connected(r) is .Some(n) && p.is_focusable(n) {
+                p.overlays.finish_autofocus()
+                return Option.Some(r)
+            }
+        }
+        Option.None
+    }
+    if to is .Some(.Some(t)) { move_focus(h, t, .Script) }
+}
 
 pub fn fire_frame_events(h: Host) needs { Js } {
     for e in h.page.with({ mut p => std.mem.take(mut p.overlays.frame_events) }) ?? [] {
@@ -287,7 +317,10 @@ priv fn focus_dialog(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper 
         if first.is_none() && p.is_focusable(n) { first = n }
         Option.Some(ref_of(p, first))
     }
-    if to is .Some(.Some(t)) { move_focus(h, t, .Script) }
+    if to is .Some(.Some(t)) {
+        move_focus(h, t, .Script)
+        let _ = h.page.with({ mut p => p.overlays.finish_autofocus() })
+    }
 }
 
 /// The next node in `top` with what is in shadow trees, or none.
@@ -408,16 +441,24 @@ pub fn close_by_escape(h: Host) -> bool needs { Js, nt.text.Shaper } {
     true
 }
 
-/// A form with `method=dialog` closes the dialog around it. Answers whether the form is one.
-pub fn submit_to_dialog(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
+/// A form with `method=dialog` closes the dialog around it. Answers whether the form is one. `x` and `y`
+/// are where the submitter was clicked, which is the value of an image.
+pub fn submit_to_dialog(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, x: f64, y: f64) -> bool needs { Js, nt.text.Shaper } {
     let found = h.page.with() { mut p =>
         let .Some(f) = p.connected(form) else { return Option.None }
         let by = p.doc.resolve(submitter) ?? nt.base.NodeId.none()
-        let method = p.doc.attr(f, nt.base.names.METHOD)
-        let value: Option<str> = .None
+        let method = p.doc.attr(f, nt.base.names.METHOD).map({ move v => v.to_owned() })
+        // FormSubmission::Create gives an empty value when there is no submitter.
+        let value: Option<str> = if by.is_none() { .Some("") } else { .None }
         if !by.is_none() {
-            if p.doc.attr(by, nt.base.names.FORMMETHOD) is .Some(own) { method = .Some(own) }
+            if p.doc.attr(by, nt.base.names.FORMMETHOD) is .Some(own) { method = .Some(own.to_owned()) }
             value = p.doc.attr(by, nt.base.names.VALUE).map({ move v => v.to_owned() })
+            if p.doc.input_type(by) == .Some(.Image) {
+                p.bring_to(.Paint)
+                let from = p.window()
+                let at: (f64, f64) = if x == 0.0 && y == 0.0 { (0.0, 0.0) } else { p.point_in(by, x + from.x, y + from.y) ?? (0.0, 0.0) }
+                value = .Some("${std.f64.round(at.0).to_i64()},${std.f64.round(at.1).to_i64()}")
+            }
         }
         if !(method is .Some(m) && m.eq_ignore_ascii_case("dialog")) { return Option.None }
         let at = p.doc.node(f).parent
@@ -439,7 +480,7 @@ priv struct Readiness { ok: bool, fault: Option<Fault> }
 
 /// HTMLElement::IsPopoverReady. `after_event` is set once a listener of the page has run. `nested`
 /// allows opening one while another opens or closes.
-priv fn ready(h: Host, node: nt.base.NodeRef, aim: Aim, after_event: bool, nested: bool) -> Readiness {
+fn ready(h: Host, node: nt.base.NodeRef, aim: Aim, after_event: bool, nested: bool) -> Readiness {
     let (ok, name, message) = h.page.with() { mut p =>
         let quiet = (false, "", "")
         let .Some(n) = p.doc.resolve(node) else { return quiet }
@@ -461,7 +502,7 @@ priv fn ready(h: Host, node: nt.base.NodeRef, aim: Aim, after_event: bool, neste
     Readiness { ok: false, fault: .Some(Fault { name, message: "$message$more" }) }
 }
 
-priv fn is_open_popover(h: Host, node: nt.base.NodeRef) -> bool {
+fn is_open_popover(h: Host, node: nt.base.NodeRef) -> bool {
     h.page.with({ mut p => p.doc.resolve(node) is .Some(n) && p.is_popover_open(n) }) ?? false
 }
 
@@ -578,7 +619,10 @@ priv fn focus_popover(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper
         if first.is_none() && p.is_focusable(n) { first = n }
         if first.is_none() { Option.None } else { Option.Some(ref_of(p, first)) }
     }
-    if to is .Some(.Some(t)) { move_focus(h, t, .Script) }
+    if to is .Some(.Some(t)) {
+        move_focus(h, t, .Script)
+        let _ = h.page.with({ mut p => p.overlays.finish_autofocus() })
+    }
 }
 
 /// The topmost popover of a list closes until `done` says so.
@@ -669,6 +713,9 @@ priv fn close_popover(h: Host, node: nt.base.NodeRef, invoker: nt.base.NodeRef, 
         let _ = fire_toggle(h, node, find_name(h, "beforetoggle"), true, false, invoker, false)
         let r = ready(h, node, .Hide, true, true)
         if !r.ok { return r.fault }
+        lose_interest_in(h, node)
+        let still = ready(h, node, .Hide, true, true)
+        if !still.ok { return still.fault }
         // Another may have opened above it.
         if listed {
             hide_until(h, n, focus, false)
@@ -681,9 +728,14 @@ priv fn close_popover(h: Host, node: nt.base.NodeRef, invoker: nt.base.NodeRef, 
         p.popover_closed(n)
         let before = p.with_overlay(n, { mut o => std.mem.replace(mut o.popover_focus, no_node()) })
         let inside = !p.states.focus.is_none() && p.doc.is_within(p.states.focus, n)
-        if focus && inside { before } else { no_node() }
+        if !focus || !inside || p.doc.resolve(before).is_none() { return no_node() }
+        if p.interest_target(before.node) == n { p.quiet_interest(before.node, true) }
+        before
     } ?? no_node()
-    if !back.node.is_none() { focus_from_script(h, back) }
+    if !back.node.is_none() {
+        focus_from_script(h, back)
+        let _ = h.page.with({ mut p => if p.doc.resolve(back) is .Some(b) { p.quiet_interest(b, false) } })
+    }
     .None
 }
 
@@ -770,7 +822,7 @@ pub fn press_button(h: Host, button: nt.base.NodeRef, clicked: nt.base.NodeRef) 
         let popover = p.popover_target(n)
         if popover.is_none() { return Option.None }
         // A click in a popover that the button holds is for that popover alone.
-        if p.doc.is_within_host(popover, n) && p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, popover) { return Option.None }
+        if popover != n && p.doc.is_within_host(popover, n) && p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, popover) { return Option.None }
         let action = p.doc.attr(n, nt.base.names.POPOVERTARGETACTION) ?? ""
         let does = if action.eq_ignore_ascii_case("show") { Command.ShowPopover } else if action.eq_ignore_ascii_case("hide") { Command.HidePopover } else { Command.TogglePopover }
         Option.Some((does, "", p.doc.handle(popover), false))
@@ -796,6 +848,22 @@ priv fn fire_command(h: Host, target: nt.base.NodeRef, word: view str, source: n
     canceled
 }
 
+/// Opens a popover for an element, or makes it the element's if it is open already.
+/// HTMLElement::InvokePopover.
+fn invoke_popover(h: Host, target: nt.base.NodeRef, invoker: nt.base.NodeRef, by: nt.page.InvokedBy) needs { Js, nt.text.Shaper } {
+    let was_open = is_open_popover(h, target)
+    if !was_open { let _ = show_popover(h, target, invoker) }
+    let _ = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(target) else { return }
+        if !p.is_popover_open(n) { return }
+        let _ = p.with_overlay(n) { mut o =>
+            if was_open && by < o.invoked_by { return }
+            if was_open { o.invoker = invoker }
+            o.invoked_by = by
+        }
+    }
+}
+
 /// HTMLElement::HandleCommandInternal and that of the dialog.
 priv fn run_command(h: Host, command: Command, target: nt.base.NodeRef, button: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
     let state = h.page.with() { mut p =>
@@ -807,15 +875,7 @@ priv fn run_command(h: Host, command: Command, target: nt.base.NodeRef, button: 
     match command {
         .TogglePopover | .ShowPopover | .HidePopover => {
             if popover_open && command != .ShowPopover { let _ = hide_popover(h, target, button, true, true) }
-            else if popover_open {
-                let _ = h.page.with() { mut p =>
-                    p.with_overlay(target.node) { mut o =>
-                        o.invoker = button
-                        o.invoked_by = .Command
-                    }
-                }
-            }
-            else if command != .HidePopover && ready(h, target, .Show, true, true).ok { let _ = show_popover(h, target, button) }
+            else if popover_open || command != .HidePopover && ready(h, target, .Show, true, true).ok { invoke_popover(h, target, button, .Command) }
         }
         _ if popover_open => {}
         .Close => { if dialog_open { close_dialog(h, target, value, button) } }
