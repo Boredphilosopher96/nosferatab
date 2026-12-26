@@ -81,6 +81,13 @@ pub fn checkpoint(h: Host) needs { Js } {
                     report(h, move exception)
                     again = true
                 }
+                .Stopped => {
+                    Js.drop_value(u.promise)
+                    let limit = u.limit_ms.to_u64() * 1_000_000
+                    let Uncaught { exception, .. } = move u
+                    keep_stop(h, move exception, limit)
+                    again = true
+                }
                 .Rejected | .HandledLater => {
                     if u.kind == .Rejected && is_module_run(h, u.promise) {
                         Js.drop_value(u.promise)
@@ -97,21 +104,53 @@ pub fn checkpoint(h: Host) needs { Js } {
     let _ = h.realm() { mut r => r.depth = 0 }
 }
 
+/// Keeps for agents that V8 stopped a script. The page itself can't notice. Its time moves on by what the
+/// script took, so that one that does it again and again can't keep a command waiting for long.
+priv fn keep_stop(h: Host, move e: Exception, took: u64) needs { Js } {
+    Js.drop_value(e.value)
+    let _ = h.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.stopped-script", nt.base.NodeId.none()) }
+    let place = if e.stack.is_empty() { "" } else { ", in ${e.stack}" }
+    let said = Option.Some("${e.message}, at ${short_url(e.url)}:${e.line}:${e.column}$place")
+    let _ = h.realm() { mut r =>
+        r.time.jump(r.time.now + took)
+        r.stopped = std.mem.replace(mut said, .None)
+    }
+    let message = h.realm({ mut r => r.stopped.clone() }) ?? .None
+    add_problem(h, Problem { message: message ?? "", url: e.url.clone(), line: e.line, column: e.column, stack: "", at: 0.0 })
+}
+
+/// The last part of an address, by which people know a script.
+priv fn short_url(url: view str) -> str {
+    let path = url[0..url.find("?") ?? url.len()]
+    let name = path[(if path.contains("/") { (path.rfind("/") ?? 0) + 1 } else { 0 })..]
+    if name.is_empty() || url.starts_with("data:") { "script" } else { "$name" }
+}
+
 /// The page may have stopped halfway because of a gap in the engine, so its capture isn't exact.
 priv fn keep_problem(h: Host, e: Exception) {
     let _ = h.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.uncaught-error", nt.base.NodeId.none()) }
+    add_problem(h, Problem { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone(), at: 0.0 })
+}
+
+/// Keeps a problem for agents, who look at the page. A worker sends its problems there.
+fn add_problem(h: Host, move p: Problem) {
+    if creator_of(h) is .Some(up) { return up.put(.Trouble { problem: p }) }
+    let slot = Option.Some(p)
     let _ = h.realm() { mut r =>
-        if r.problems.len() < PROBLEMS_MAX {
-            r.problems.push(Problem {
-                message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone()
-                at: r.now_ms()
-            })
+        if std.mem.replace(mut slot, .None) is .Some(one) && r.problems.len() < PROBLEMS_MAX {
+            one.at = r.now_ms()
+            r.problems.push(one)
         }
     }
 }
 
+/// What V8 says of a script that was stopped, in place of an error.
+const TERMINATED: str = "execution was terminated"
+
 /// Fires `error` at the window for an exception that nothing caught, and keeps it for agents.
 pub fn report(h: Host, move e: Exception) needs { Js } {
+    // [[keep_stop]] tells of it.
+    if e.message == TERMINATED { return Js.drop_value(e.value) }
     e.message = "Uncaught ${e.message}"
     keep_problem(h, e)
     if h.realm({ mut r => if r.worlds.is_empty() { Option.None } else { Option.Some(r.worlds[0].world) } }) is .Some(.Some(world)) { Js.inspect_error(world, e) }
@@ -127,16 +166,19 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
             Option.Some((id, r.worlds[0].world))
         }
     }
+    let is_nested = h.realm({ mut r => r.reporting }) == .Some(true) && !(event is .Some(.Some(_)))
+    let canceled = is_nested
     if event is .Some(.Some(made)) {
         let (id, world) = made
         let wrapper = wrap_event(h, world, id)
         let held = Js.keep_on(wrapper, e.value)
         let _ = h.realm() { mut r => r.events.set_field(id, field_key(ERROR_EVENT, "error"), .Held { value: held }) }
-        let _ = dispatch(h, id, .Window)
+        canceled = dispatch(h, id, .Window)
         let _ = h.realm({ mut r => r.events.done(id) })
         Js.drop_value(wrapper)
         let _ = h.realm() { mut r => r.reporting = false }
     }
+    if !canceled { hand_up(h, Failure { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column }) }
     Js.drop_value(e.value)
 }
 
