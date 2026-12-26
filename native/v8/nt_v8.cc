@@ -455,7 +455,8 @@ std::string failed_to(const Method &m) {
   switch (m.kind) {
     case NT_V8_CONSTRUCTOR: return "Failed to construct '" + owner + "': ";
     case NT_V8_GETTER: return "Failed to read the '" + m.name + "' property from '" + owner + "': ";
-    case NT_V8_SETTER: return "Failed to set the '" + m.name + "' property on '" + owner + "': ";
+    // `window.location = …` goes on to `location.href`.
+    case NT_V8_SETTER: if (m.name == "location") return "Failed to set the 'href' property on 'Location': "; return "Failed to set the '" + m.name + "' property on '" + owner + "': ";
     case NT_V8_METHOD: case NT_V8_STATIC: return "Failed to execute '" + m.name + "' on '" + owner + "': ";
     case NT_V8_INDEX: return "Failed to read an indexed property from '" + owner + "': ";
     case NT_V8_NAMED: return "Failed to read a named property from '" + owner + "': ";

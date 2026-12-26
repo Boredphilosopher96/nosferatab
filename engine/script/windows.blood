@@ -83,7 +83,11 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
             let .Some(url) = nt.net.Url.parse(word, .Some(base)) else {
                 return Js.throw_dom("SyntaxError", "Failed to set the 'href' property on 'Location': '$word' is not a valid URL.")
             }
-            move_other(c.host, to, navigation(c.host, url.href()))
+            if !may_navigate(c.host, to) {
+                let how = if arg(args, 3).number == 0.0 { "set a named property 'href' on" } else { "execute 'replace' on" }
+                return Js.throw_dom("SecurityError", "Failed to $how 'Location': The current window does not have permission to navigate the target frame to '${url.href()}'.")
+            }
+            move_other(to, navigation(c.host, url.href()))
         }
         _ => Js.throw_type("Illegal invocation")
     }
@@ -184,17 +188,30 @@ priv fn host_of_key(h: Host, key: u32) -> Option<Host> {
     .None
 }
 
-/// Sends another window to a document. Strangers may do that to their own frames, and to the whole page
-/// once somebody has used it, as Blink's Frame::CanNavigate says.
-fn move_other(h: Host, to: Host, n: Navigation) needs { Js, nt.text.Shaper } {
+/// Whether `h` may send another window to a document. Strangers may do that to their own frames, to
+/// those that a page of their origin is around, and to the whole page once somebody has used it. A
+/// sandbox leaves only the first. After Blink's Frame::CanNavigate.
+fn may_navigate(h: Host, to: Host) -> bool {
+    if h.group == to.group { return true }
     let at = to
     let is_inside = false
+    let is_kin = shares_origin(h, to)
     while around(at) is .Some(a) {
         at = a.host
-        if at.group == h.group { is_inside = true }
+        is_inside = is_inside || at.group == h.group
+        is_kin = is_kin || shares_origin(h, at)
     }
-    let used = h.with_web({ mut w => w.activated.is_some() }) == .Some(true)
-    if !is_inside && !shares_origin(h, to) && !(at.group == to.group && used) { return note(h, "navigate.blocked", no_node()) }
+    if is_inside { return true }
+    let is_top = at.group == to.group
+    let denied = h.page.with({ mut p => p.sandbox }) ?? 0
+    if denied & nt.page.CONFINED != 0 {
+        return is_top && denied & nt.page.NO_TOP_AT_ALL == 0 && (denied & nt.page.NO_TOP == 0 || is_active(h))
+    }
+    is_kin || is_top && h.with_web({ mut w => w.activated.is_some() }) == .Some(true)
+}
+
+/// Sends another window to a document, once [[may_navigate]] said yes.
+priv fn move_other(to: Host, n: Navigation) needs { Js, nt.text.Shaper } {
     // Within the document that is there already, only the fragment changes.
     if nt.net.Url.parse(n.url, .None) is .Some(url) && !url.fragment.is_empty() && url.without_fragment() == page_url(to).without_fragment() {
         return follow(to, url, n.replaces)
@@ -206,19 +223,21 @@ fn move_other(h: Host, to: Host, n: Navigation) needs { Js, nt.text.Shaper } {
 /// window. Frames inside of the page come first, as in Blink's FrameTree::FindFrameForNavigation.
 fn go_to_window(h: Host, target: view str, to: nt.net.Url, policy: nt.net.ReferrerPolicy) -> bool needs { Js, nt.text.Shaper } {
     let n = Navigation { policy, ..navigation(h, to.href()) }
-    if target.eq_ignore_ascii_case("_blank") { return false }
+    // Without a new window to open, the click does nothing.
+    let is_kept = h.page.with({ mut p => p.is_denied(nt.page.NO_POPUPS) }) == .Some(true)
+    if target.eq_ignore_ascii_case("_blank") { return is_kept }
     let found = if target.eq_ignore_ascii_case("_top") { Option.Some(topmost(h)) }
         else if target.eq_ignore_ascii_case("_parent") { Option.Some(match around(h) { .Some(a) => a.host, .None => h }) }
         else if window_name(h) == target { Option.Some(h) }
         else { Option.None<Host> }
     if found is .Some(x) {
-        if x.group == h.group { follow_as(h, to.clone(), false, .Some(policy)) } else { move_other(h, x, n) }
+        if x.group == h.group { follow_as(h, to.clone(), false, .Some(policy)) } else if may_navigate(h, x) { move_other(x, n) } else { note(h, "navigate.blocked", no_node()) }
         return true
     }
     for top in [h, topmost(h)] {
         for x in family(top) {
             if window_name(x) == target {
-                move_other(h, x, n)
+                if may_navigate(h, x) { move_other(x, n) } else { note(h, "navigate.blocked", no_node()) }
                 return true
             }
             for node in frame_nodes(x) {
@@ -229,7 +248,7 @@ fn go_to_window(h: Host, target: view str, to: nt.net.Url, policy: nt.net.Referr
             }
         }
     }
-    false
+    is_kept
 }
 
 /// `postMessage` from one window to another, or to itself. `args` are the message and the rest.
@@ -304,8 +323,8 @@ const guard = (of, read, write, names) => new Proxy({}, {
   preventExtensions: () => false,
 });
 const make = key => {
-  const go = url => { move(key, `${url}`); return true; };
-  const place = { replace: { replace(url) { go(url); } }.replace };
+  const go = url => { move(key, `${url}`, 0); return true; };
+  const place = { replace: { replace(url) { move(key, `${url}`, 1); } }.replace };
   const location = guard('Location', name => name === 'replace' ? place.replace : undefined, (name, v) => name === 'href' && go(v), ['href', 'replace']);
   const own = {
     postMessage: { postMessage(...args) {
