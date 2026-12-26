@@ -6,7 +6,7 @@ what it costs. It writes only below ./out and uses made-up files, no Keychain an
 
 --online also opens https://example.com, for the certificate check inside the sandbox.
 """
-import hashlib, json, os, pathlib, shutil, statistics, subprocess, sys, threading, time
+import hashlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 program = os.path.abspath(sys.argv[1])
