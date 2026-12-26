@@ -77,9 +77,10 @@ NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t
 
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
  * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not
- * allow the size. */
+ * allow the size, or when all canvases together would take more than 2 GB. */
 NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque);
-/* Another bitmap with the same pixels, which are shared until one of the two changes. */
+/* Another bitmap with the same pixels, which are shared until one of the two changes. 0 when canvases
+ * take too much already. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
 /* Runs a command list of nt.canvas, and gives the bitmap a new number, which it returns: whoever
