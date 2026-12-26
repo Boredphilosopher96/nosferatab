@@ -46,7 +46,7 @@ turns it off.
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
 | `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
-| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
+| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
 
