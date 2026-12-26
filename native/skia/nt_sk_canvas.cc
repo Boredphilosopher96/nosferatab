@@ -137,7 +137,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
     const uint8_t *p = list + at * 4;
     if (open_ended(op) ? n < kWords[op] : n != kWords[op]) return false;
     switch (op) {
-      case kGradient: if ((n - kWords[op]) % 5 || word(p, 1) > 2) return false; break;
+      case kGradient: if ((n - kWords[op]) % 5 || (word(p, 1) & ~4u) > 2) return false; break;
       case kPattern: if (word(p, 2) > 3) return false; break;
       case kLine: if (word(p, 1) > 2 || word(p, 2) > 2) return false; break;
       case kBlend: if (word(p, 0) >= std::size(kBlends)) return false; break;
