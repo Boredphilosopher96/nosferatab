@@ -217,7 +217,9 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
   return system_fonts()->legacyMakeTypeface(nullptr, font_style(weight, stretch, slant));
 }
 #endif
-// Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers.
+// Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers. An
+// animation can go through any number of positions, so after this many it starts over.
+constexpr size_t kMoved = 4096;
 using Position = std::vector<SkFontArguments::VariationPosition::Coordinate>;
 struct Moved { std::mutex lock; std::unordered_map<std::string, sk_sp<SkTypeface>> known; };
 Moved &moves() { static auto *m = new Moved; return *m; }
@@ -225,6 +227,7 @@ sk_sp<SkTypeface> moved(uint32_t font, const Font &f, const Position &at) {
   std::string key(reinterpret_cast<const char *>(&font), sizeof font);
   key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
   std::lock_guard l(moves().lock);
+  if (moves().known.size() >= kMoved && !moves().known.contains(key)) moves().known.clear();
   sk_sp<SkTypeface> &face = moves().known[key];
   if (!face) face = f.face->makeClone(SkFontArguments().setVariationDesignPosition({at.data(), int(at.size())}));
   if (!face) face = f.face;
@@ -240,6 +243,7 @@ sk_sp<SkTypeface> at_size(uint32_t font, const Font &f, float size) {
   static std::mutex lock;
   static auto *known = new std::unordered_map<uint64_t, sk_sp<SkTypeface>>;
   std::lock_guard l(lock);
+  if (known->size() >= kMoved && !known->contains(uint64_t(font) << 32 | bits)) known->clear();
   sk_sp<SkTypeface> &face = (*known)[uint64_t(font) << 32 | bits];
   if (!face) {
     if (CTFontRef made = CTFontCreateCopyWithAttributes(SkTypeface_GetCTFontRef(f.face.get()), size, nullptr, nullptr)) {
@@ -797,12 +801,12 @@ void draw_wave(SkCanvas &canvas, const SkRect &r, float shift, float length, flo
 // What would be blurred more is an even smear already.
 constexpr float kMostReach = 1600, kWidestSigma = 532;
 // How far the filters around what is being drawn may still look, for the save counts where that changed.
-struct Reach {
+struct LeftToLook {
   struct Level { int saves; float left; };
   std::vector<Level> levels;
   float left() const { return levels.empty() ? kMostReach : levels.back().left; }
 };
-thread_local Reach reaching;
+thread_local LeftToLook reaching;
 // Device px of one px at the middle of `r`.
 float scale_near(const SkMatrix &m, const SkRect &r) {
   if (!m.hasPerspective()) return m.getMaxScale();
@@ -1134,7 +1138,11 @@ class LongPath {
       SkPaint pen;
       set_pen(pen, p_);
       SkPathBuilder outline;
-      skpathutils::FillPathWithPaint(path_, pen, &outline, nullptr, m_);
+      // As in nt_sk_draw_stroke, which has the reasons.
+      SkRect r = path_.getBounds();
+      float finest = nt_sk_finest(path_, pen);
+      if (finest > 0 && pen.getStrokeWidth() >= std::max(r.width(), r.height()) * 0x1p-23f)
+        skpathutils::FillPathWithPaint(path_, pen, &outline, nullptr, m_.getMaxScale() <= finest ? m_ : SkMatrix::Scale(finest, finest));
       path_ = outline.detach();
     });
     return path_;
