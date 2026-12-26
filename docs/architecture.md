@@ -558,16 +558,17 @@ Linux test everything above it, and it is the first version on the next machine.
 |---|---|---|---|---|
 | Assembly | `native/asm/nt_asm.h` | arm64 | plain C | Every byte |
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
-| Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only draws what tests need | Every pixel, also from a GPU that joins later |
+| Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
 | HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
 | Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
 | Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
 
 **The machine is chosen when we build**, by `Link` in `package.blood`, `@target(os: ...)`,
-`std.os.target()`, or `#if` in C, since Blood tells systems apart but not chips. So the M1 pays nothing: no table of functions, no question in a loop. The
-price is one build for each kind of machine. If one build must ever serve chips with different
-instructions, as x86-64 may need, choose once at the start, and per call of a whole buffer.
+`std.os.target()`, or `#if` in C, since Blood tells systems apart but not chips. So the M1 pays nothing: no
+table of functions, no question in a loop. The price is one build for each kind of machine. If one build
+must ever serve chips with different instructions, as x86-64 may need, choose once at the start, and per
+call of a whole buffer.
 
 Three things look like machine details and need care:
 
