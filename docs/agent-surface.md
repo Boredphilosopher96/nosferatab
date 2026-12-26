@@ -57,6 +57,9 @@ An agent pays for every word it reads and waits for every call. So:
   a second of page time and waits for its requests, which takes no real time when nothing is due.
 - **Long pages stay short.** A table row is one line. Over 4 KB with `open` and 10 KB with `snapshot`,
   siblings that are alike are folded after the fifth, and the rest is cut. `find` gets at all of it.
+- **Pictures are the dearest answer.** A viewport of 1280x720 costs about 1,200 tokens, ten times what
+  `layout` does. So one that is shown is drawn at about 800x450, where text stays legible, and `detail`
+  gets all of it. `layout` also says how an element is out of line with the sibling beside or above it.
 - **Tool descriptions are short.** They are paid for in every conversation, used or not.
 
 `app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
