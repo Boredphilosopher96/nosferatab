@@ -705,22 +705,27 @@ struct QuickText {
   }
 
  private:
-  // Eight at a time: nearly all names and texts are short and plain.
+  // Eight at a time: nearly all names and texts are short and plain. The last piece reaches back over the
+  // one before it, so only three bytes or fewer go one by one.
   bool add_ascii(v8::Isolate *iso, Local<v8::String> s, size_t n) {
     v8::String::ValueView view(iso, s);
     if (!view.is_one_byte()) return false;
     const uint8_t *from = view.data8();
     char *to = at + size;
-    uint64_t all = 0, eight;
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-      memcpy(&eight, from + i, 8);
-      memcpy(to + i, &eight, 8);
-      all |= eight;
-    }
-    for (; i < n; i++) {
-      to[i] = char(from[i]);
-      all |= from[i];
+    uint64_t all = 0;
+    auto copy = [&](size_t i, auto piece) {
+      memcpy(&piece, from + i, sizeof piece);
+      memcpy(to + i, &piece, sizeof piece);
+      all |= piece;
+    };
+    if (n >= 8) {
+      for (size_t i = 0; i + 8 < n; i += 8) copy(i, uint64_t());
+      copy(n - 8, uint64_t());
+    } else if (n >= 4) {
+      copy(0, uint32_t());
+      copy(n - 4, uint32_t());
+    } else {
+      for (size_t i = 0; i < n; i++) copy(i, uint8_t());
     }
     return !(all & 0x8080808080808080);
   }
