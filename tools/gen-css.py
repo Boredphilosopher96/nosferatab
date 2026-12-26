@@ -159,8 +159,8 @@ kw_at.append(len(kws))
 # The grammar, compiled to words that engine/css/grammar.blood interprets. A node is an operation
 # number followed by its operands; children are given by their position in the array.
 TYPES = """length lengthq lp lpq lpu lpn ln pct num np int alpha ap angle angle0 time resolution flex ratio
-weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize""".split()
-KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA, WRITTEN = range(1, 18)
+weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize line sum sizesum oldlength""".split()
+KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA, WRITTEN, REF = range(1, 19)
 code, nodes = [0], {}
 
 
@@ -178,7 +178,7 @@ def keyword(w):
 
 class Grammar:
     def __init__(self, text, rules):
-        self.t, self.i, self.rules, self.text = re.findall(r"<[^>]*>|[-@~=]?[@A-Za-z][-\w]*\(?|[~=],|\{[\d,]+\}|\|\|\||\|\||&&|\S", text), 0, rules, text
+        self.t, self.i, self.rules, self.text = re.findall(r"<[^>]*>|[-@~=%]?[@A-Za-z][-\w]*\(?|[~=],|\{[\d,]+\}|\|\|\||\|\||&&|\S", text), 0, rules, text
 
     def peek(self): return self.t[self.i] if self.i < len(self.t) else None
     def take(self):
@@ -242,6 +242,10 @@ class Grammar:
         if w[0] == "<":
             name, *low = w[1:-1].split()
             return emit(TYPE, TYPES.index(name), 0 if not low else int(low[0]) + 1)
+        if w[0] == "%":
+            # Not pasted in but pointed to, so that a rule can hold itself inside a function.
+            if w[1:] not in refs: refs.append(w[1:])
+            return emit(REF, refs.index(w[1:]))
         if w[0] == "@": return Grammar(self.rules[w[1:]], self.rules).whole()
         if w[0] == "=": return emit(EMIT, keyword(w[1:]))
         if w[0] == "~": return emit(SKIP, keyword(w[1:]))
@@ -252,7 +256,7 @@ class Grammar:
         return emit(KWS, 1, keyword(w))
 
 
-rules, grammar = {}, {}
+rules, grammar, refs = {}, {}, []
 SHORT = {"!sides": 1, "!pair": 2, "!any": 3}
 for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
     if not line or line[0] == "#": continue
@@ -263,6 +267,10 @@ for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
             if n not in ident: raise SystemExit(f"grammar: no property {n!r}")
             grammar[ident[n]] = SHORT[right] if right[0] == "!" else Grammar(right, rules).whole()
 named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track", "image", "transform-fn")}
+ref_at, done = [], 0
+while done < len(refs):
+    ref_at.append(Grammar(rules[refs[done]], rules).whole())
+    done += 1
 grammar_at = [0, 0]
 for n in names:
     i = ident[n]
@@ -277,7 +285,7 @@ def lows(n):
     if op == TYPE:
         name = TYPES[code[n + 1]]
         if name == "weight": return {2}
-        return {code[n + 2]} if TYPES.index(name) < TYPES.index("weight") and name not in ("alpha", "ratio") else set()
+        return {code[n + 2]} if (TYPES.index(name) < TYPES.index("weight") or name == "oldlength") and name not in ("alpha", "ratio") else set()
     if op in (SEQ, ALT, ANY, ALL, WRITTEN): kids = code[n + 2:n + 2 + code[n + 1]]
     elif op == OPT: kids = [code[n + 1]]
     elif op in (REP, REPC): kids = [code[n + 3]]
@@ -338,6 +346,7 @@ out += array("Colors as 0xRRGGBBAA, by keyword. 0 for `transparent` and for keyw
 out += array("System colors that differ in dark mode, ascending.", "DARK_KWS", "u16", nums(k for k, _ in sorted(dark)))
 out += array("Their dark values.", "DARK_COLORS", "u32", [f"0x{c:08x}" for _, c in sorted(dark)])
 out += array("The compiled grammar of tools/css-grammar.txt.", "GRAMMAR", "u16", nums(code))
+out += array("Where the rules start that others point to with `%name`.", "GRAMMAR_REFS", "u16", nums(ref_at))
 out += array("Where each property's grammar starts. For a shorthand, 1 is `!sides`, 2 `!pair`, 3 `!any`.",
              "GRAMMAR_AT", "u16", nums(grammar_at))
 out += array("Properties whose numbers are never negative, ascending. `calc()` is held to that too.", "AT_LEAST_0", "u16", nums(at_least_0))
