@@ -35,7 +35,11 @@ const STEPS = [
   ['scroll the table, 20 turns', times(20, () => js(`{ const t = document.querySelector('[role=table][aria-label=Pages]'); t.scrollTop += 400; await new Promise(requestAnimationFrame) }`))],
   ['switch to dark and back', times(2, () => press('Dark'))],
   ['open live view', [press('Realtime')]],
-  ['20 live updates', times(20, () => press('Next second'))],
+  ['20 live updates', times(20, (i) => {
+    // The numbers arrive over the network, and the app says "ready" while they are on their way.
+    const [, { source }] = press('Next second');
+    return js(`${source}; while (![...document.querySelectorAll('span')].some((e) => e.textContent.trim() === 'Second ${i + 1}')) await new Promise((r) => { setTimeout(r, 1); }); await new Promise(requestAnimationFrame)`);
+  })],
 ];
 
 async function run(recorded) {

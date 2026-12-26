@@ -158,8 +158,9 @@ opened (`exclusive`), which is right for measuring a page's performance.
 **How can a trap end only one context?** In a program, a failed check ends the process. In a *library*,
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
 this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
-callback, while other threads kept working. So nosferatab is a small C `main` linked with Blood built as a library, and
-every entry into a lane is an exported function.
+callback, while other threads kept working. So `tools/build.sh` links a small C `main` with Blood built as
+a library, and every turn of a context is an exported function (`app/lane.blood`). `chrome://crash` trips a
+check on purpose, and `tools/crash-test.mjs` uses it. A program from `blood build` ends at the first trap.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
   C++ frame is skipped.
@@ -170,8 +171,10 @@ every entry into a lane is an exported function.
 
 **V8 and the system's fonts start late.** A lane starts V8 when a page has script or an agent
 evaluates some, and builds each interface when a script first names it. A static page never pays for
-it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
-loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
+it. A world, which is V8's context, is only noted when it opens, and `make_ready` sets it up before its
+first script. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the
+page loads, and only if a page uses one. Nothing lists all font families, which costs 18 ms on a Mac with
+2,800 faces.
 
 **Where does the latency of a new page go?** The front door accepts connections before anything else
 starts. V8 starts on the first lane right after. An idle lane keeps one finished blank page, globals
