@@ -9,38 +9,158 @@ pub enum Recolored {
     Moved
 }
 
-/// Gives every fragment of the last layout the style that its box would get now.
+/// Gives the fragments of the last layout the styles that their boxes would get now. Looks only at elements in
+/// [[nt.style.Touched]] that it has not seen, and at every fragment only if there are many.
 pub fn Kept.recolor(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree) -> Recolored {
     if k.boxes.has_split || k.boxes.is_turned() || !k.work.anchored.is_empty() || styles.has_first_lines() { return .No }
     let joined = k.joined_parts()
     if !joined.is_empty() && (styles.touched.lines || !k.recolor_borders(doc, styles, joined, mut tree)) { return .No }
-    let touched: Vec<bool> = Vec.filled(doc.bound(), false)
-    for n in styles.touched.nodes { if n.at() < touched.len() { touched[n.at()] = true } }
+    let from = styles.touched.seen
+    let to = styles.touched.nodes.len()
+    styles.touched.seen = to
     tree.note_drawn(doc, mut styles.touched)
     let moved: Vec<u32> = []
+    let is_done = false
+    if joined.is_empty() && 2 * (to - from) < tree.fragments.len() {
+        let at = from
+        while at < to {
+            match k.recolor_one(doc, mut styles, mut tree, styles.touched.nodes[at], mut moved) {
+                .Done => {}
+                .Elsewhere => break
+                .No => { return .No }
+            }
+            at += 1
+        }
+        is_done = at == to
+    }
+    if !is_done && !k.recolor_all(doc, mut styles, joined, mut tree, from, mut moved) { return .No }
+    if moved.is_empty() { return .Done }
+    // The two ways can come to the same one.
+    moved.sort()
+    moved.dedup()
+    let input = Input { doc, styles, images, boxes: k.boxes, viewport }
+    if k.measure_again(input, moved, mut tree) { .Moved } else { .No }
+}
+
+/// Does it for all fragments of the elements in the list from `from` on. `false` if that takes layout.
+priv fn Kept.recolor_all(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, joined: Vec<Joined>, mut tree: Tree, from: u64, mut moved: Vec<u32>) -> bool {
+    let touched: Vec<bool> = Vec.filled(doc.bound(), false)
+    for n in styles.touched.nodes[from..] { if n.at() < touched.len() { touched[n.at()] = true } }
     for i in 0..tree.fragments.len() {
         // Lines have no box and no style.
         let f = tree.fragments[i]
         if f.order == 0 || !k.may_differ(doc, touched, BoxId { raw: f.order }) { continue }
-        let new = k.style_now(doc, mut styles, joined, BoxId { raw: f.order })
-        if new == f.style { continue }
-        // An inline element without a background is only its text, and lines break differently around others.
-        if f.kind == .Inline && makes_box(styles, new) != makes_box(styles, f.style) { return .No }
-        tree.changes.add(change_of(tree, i))
-        tree.fragments[i].style = new
-        if is_box(tree.fragments[i].kind) && styles.reaches_elsewhere(f.style, new) {
-            // Anchored boxes go where the transform takes their anchor.
-            let row = k.boxes.get(BoxId { raw: tree.fragments[i].order })
-            if styles.anchor_use.boxes && (row.has(IS_ANCHOR) || row.has(ANCHOR_BELOW)) { return .No }
-            moved.push(i.to_u32())
-        }
+        if !k.recolor_at(doc, mut styles, joined, mut tree, i, mut moved) { return false }
     }
     for t in mut tree.tables {
         for c in mut t.columns { c.style = styles.of(c.node) }
     }
-    if moved.is_empty() { return .Done }
-    let input = Input { doc, styles, images, boxes: k.boxes, viewport }
-    if k.measure_again(input, moved, mut tree) { .Moved } else { .No }
+    true
+}
+
+/// Gives a fragment with a box its style. `false` if that takes layout.
+priv fn Kept.recolor_at(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, joined: Vec<Joined>, mut tree: Tree, i: u64, mut moved: Vec<u32>) -> bool {
+    let f = tree.fragments[i]
+    let new = k.style_now(doc, mut styles, joined, BoxId { raw: f.order })
+    if new == f.style { return true }
+    // An inline element without a background is only its text, and lines break differently around others.
+    if f.kind == .Inline && makes_box(styles, new) != makes_box(styles, f.style) { return false }
+    tree.changes.add(change_of(tree, i))
+    tree.fragments[i].style = new
+    if is_box(f.kind) && styles.reaches_elsewhere(f.style, new) {
+        // Anchored boxes go where the transform takes their anchor.
+        let row = k.boxes.get(BoxId { raw: f.order })
+        if styles.anchor_use.boxes && (row.has(IS_ANCHOR) || row.has(ANCHOR_BELOW)) { return false }
+        moved.push(i.to_u32())
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum One {
+    Done
+    /// Some fragments may be in other places than this looks at.
+    Elsewhere
+    /// It takes layout.
+    No
+}
+
+/// Does it for the fragments that take their style from the element `n`: its own, those of its text and of its
+/// generated boxes, and the anonymous ones in it.
+priv fn Kept.recolor_one(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree, n: nt.base.NodeId, mut moved: Vec<u32>) -> One {
+    if n.at() >= doc.bound() || doc.kind(n) != .Element || doc.node(n).flags & nt.dom.CONNECTED == 0 { return .Done }
+    let display = styles.box_of(styles.of(n)).display
+    if display == .None { return .Done }
+    let box = k.boxes.of(n)
+    // The parts of a drawing have no boxes.
+    if box.is_none() { return if doc.node(n).ns == .Svg { .Done } else { .Elsewhere } }
+    if display is .TableColumn | .TableColumnGroup || k.boxes.get(box).widget != .None { return .Elsewhere }
+    let pseudos: u32 = 0
+    for p in styles.pseudos_of(n) {
+        let bit = pseudo_bit(p.kind)
+        if bit == 0 { return .Elsewhere }
+        if styles.box_of(p.style).display != .None { pseudos |= bit }
+    }
+    let first = if n.at() < tree.by_node.len() { tree.by_node[n.at()].raw.to_u64() } else { 0 }
+    if first == 0 || tree.fragments[first].edges & CONTINUES != 0 { return .Elsewhere }
+    // Which generated boxes were there.
+    let found: u32 = 0
+    for i in first..tree.end_of_pieces(first) {
+        if tree.fragments[i].order != box.raw { continue }
+        if !k.recolor_at(doc, mut styles, [], mut tree, i, mut moved) || !k.recolor_inside(doc, mut styles, mut tree, n, i, mut moved, mut found) { return .No }
+    }
+    if pseudos & ~found != 0 { .Elsewhere } else { .Done }
+}
+
+/// Nests no deeper than anonymous and generated boxes do. `false` if it takes layout.
+priv fn Kept.recolor_inside(k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut tree: Tree, n: nt.base.NodeId, at: u64, mut moved: Vec<u32>, mut found: u32) -> bool {
+    let start = tree.fragments[at].first_child.to_u64()
+    for i in start..start + tree.fragments[at].child_count.to_u64() {
+        let node = tree.fragments[i].node
+        if tree.fragments[i].order != 0 {
+            if node == n { found |= pseudo_bit(tree.fragments[i].pseudo) }
+            else if !node.is_none() && (doc.kind(node) != .Text || doc.flat_parent(node) != n) { continue }
+            if !k.recolor_at(doc, mut styles, [], mut tree, i, mut moved) { return false }
+        }
+        if !k.recolor_inside(doc, mut styles, mut tree, n, i, mut moved, mut found) { return false }
+    }
+    true
+}
+
+/// 0 for one that this file doesn't look for.
+priv fn pseudo_bit(p: nt.style.Pseudo) -> u32 {
+    match p { .Before => 1, .After => 2, .Marker => 4, .Placeholder => 8, _ => 0 }
+}
+
+/// The piece of a box in a later column than this one.
+pub fn Tree.next_piece(t: Tree, at: u64) -> Option<u64> {
+    let all = t.fragments.view_of()
+    if all[at].kind != .Box || all[at].edges & CONTINUES == 0 { return .None }
+    for i in at + 1..all.len() {
+        if all[i].order == all[at].order && all[i].kind == .Box { return .Some(i) }
+    }
+    .None
+}
+
+/// All pieces of an inline element or a text stand before this fragment. They are in lines of one block,
+/// equally deep, and the fragments of each depth stand together.
+pub fn Tree.end_of_pieces(t: Tree, at: u64) -> u64 {
+    let all = t.fragments.view_of()
+    if all[at].kind != .Inline && all[at].kind != .Text { return at + 1 }
+    let block = all[at].parent.raw.to_u64()
+    let depth: u64 = 0
+    while block != 0 && all[block].kind != .Box {
+        block = all[block].parent.raw.to_u64()
+        depth += 1
+    }
+    while t.next_piece(block) is .Some(next) { block = next }
+    let end = (all[block].first_child + all[block].child_count).to_u64()
+    for _ in 0..depth {
+        let last = end - 1
+        while last > block && all[last].child_count == 0 { last -= 1 }
+        end = (all[last].first_child + all[last].child_count).to_u64()
+    }
+    std.num.max(end, at + 1)
 }
 
 /// Finds what can be scrolled to around boxes that a transform moved. `false` if that takes layout.

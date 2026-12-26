@@ -101,3 +101,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`is .Some(x)` binds a copy** when the value can be copied, so changing `x` changes nothing outside.
 - **In an `is` pattern, `A | B` means either of the two,** also for flags. To ask for both bits, write
   `c.op == A | B`.
+- **`let l = p.list[i].part` copies when `part` is owned,** also through a method that returns a view. A
+  copy of a style sheet for each `insertRule` made 2,000 of them take 27 ms instead of 5. Read through
+  small methods that return one field in place.

@@ -473,9 +473,37 @@ transitions. Both kinds need the style of the element *without* them again and a
 two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
 when 2048 have piled up, so a long recording takes no more memory than a short one.
 
+### What happens when a script writes style sheets?
+
+A parsed sheet can be edited: `insertRule` parses only the new rule and puts it into the sheet's
+tables. The text that scripts append to a `<style>` is read when somebody asks for a style or for the
+sheet, so 300 appended pieces cost one read, not 300.
+
+The rules of a list of sheets are filed once, in one index (`Rules`, in `engine/style/rules.blood`).
+Finding the rules for an element looks at that index, and its cost doesn't grow with the number of
+sheets. A new rule is added to the index. Only a change of what the others mean, such as the order of
+layers, files them again. Another tree with the same list of sheets can use the same index.
+
+Custom properties are layered. A row holds what an element changes, over a table that it shares with
+its parent. When a variable changes on the root, elements whose own rules stay the same compute again
+only if their style used the variable, without matching a selector.
+
+Many elements of a page are alike. When many are styled at once, one of each kind (`kinds.blood`) is
+matched, and the others only against selectors about places and states.
+
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
+
+### What if a picture takes too long to draw?
+
+Tiles are drawn apart, so a tile draws all that its pixels depend on, also what lies outside of it. One wide
+blur makes that a few times the work, and a page can nest hundreds. So before its tiles, a picture adds up
+(`Raster.open_drawing`) what the filters of all tiles would draw. Up to about 3 s of work nothing changes, and
+the pixels are Chromium's. Beyond it, bands of 1024 rows are drawn once and the tiles copy from them, and if
+that is still too much, blurs reach less far. The time limit, 30 s or `--timeout`, is looked at between
+operations, and a picture that is late fails with `timeout`. What one operation costs has to be bounded where
+it is drawn, because nothing can stop Skia inside of one.
 
 ## 4. Packages
 
