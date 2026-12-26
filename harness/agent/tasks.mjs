@@ -3,6 +3,8 @@
 //
 // A step is [tool, arguments, what the answer must show]. `@button "Save"` in an argument stands for
 // the reference on the newest line that holds `button "Save"`.
+//
+// `limits` are for Nosferatab, and checked with `cost.mjs --limits`.
 
 export const TASKS = {
   todo: {
@@ -78,6 +80,44 @@ export const TASKS = {
       ['browser_find', { text: 'Order 1150' }, 'Order 1150'],
       ['browser_click', { target: 'tr:has-text("Order 1150") >> role=button' }],
       ['browser_find', { text: 'shipped' }, '1 shipped'],
+    ],
+  },
+  dashboard: {
+    goal: 'In an analytics app with 100,000 rows: filter, find a row far down, sort a grid, switch views and the theme, and find what makes typing slow.',
+    page: 'dashboard',
+    // About a third above what a build of tools/build.sh took on Linux when they were set. CPU time has
+    // twice the room, because machines differ.
+    limits: { context: 8000, peakMB: 1200, cpuMs: 15_000 },
+    nosferatab: (url) => [
+      ['open', { url }, 'Pages 100,000 rows'],
+      ['act', { steps: [{ do: 'click', target: 'button "google"' }, { do: 'click', target: 'button "bing"' }, { do: 'click', target: 'button "mobile"' }] }, '34,269 rows'],
+      ['act', { steps: [{ do: 'click', target: 'button "Explorer"' }] }, 'of 13 columns'],
+      ['act', { steps: [{ do: 'click', target: 'columnheader "Views"' }] }, 'ascending'],
+      ['act', { steps: [{ do: 'click', target: 'button "Realtime"' }, { do: 'click', target: 'button "Next second"' }] }, 'Pages now'],
+      ['act', { steps: [{ do: 'click', target: 'button "Overview"' }, { do: 'click', target: 'button "Dark"' }] }],
+      ['perf', { profile: true }],
+      ['act', { steps: [{ do: 'fill', target: 'textbox "Search pages"', text: 'docs' }] }, 'rows'],
+      ['perf', {}, 'app.js'],
+    ],
+    playwright: (url) => [
+      ['browser_navigate', { url }],
+      ['browser_wait_for', { text: 'Pages 100,000 rows' }],
+      ['browser_snapshot', {}, 'Pages 100,000 rows'],
+      ['browser_click', { target: '@button "google"' }],
+      ['browser_click', { target: '@button "bing"' }],
+      ['browser_click', { target: '@button "mobile"' }],
+      ['browser_find', { text: ' rows, ' }, '34,269 rows'],
+      ['browser_click', { target: '@button "Explorer"' }],
+      ['browser_snapshot', {}, 'columnheader "Views"'],
+      ['browser_click', { target: '@columnheader "Views"' }],
+      ['browser_snapshot', {}],
+      ['browser_click', { target: '@button "Realtime"' }],
+      ['browser_click', { target: 'role=button[name="Next second"]' }],
+      ['browser_snapshot', {}, 'Pages now'],
+      ['browser_click', { target: '@button "Overview"' }],
+      ['browser_click', { target: 'role=button[name="Dark"]' }],
+      ['browser_type', { target: 'role=textbox[name="Search pages"]', text: 'docs' }],
+      ['browser_find', { text: ' rows, ' }, 'rows'],
     ],
   },
 };

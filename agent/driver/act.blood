@@ -5,6 +5,22 @@ namespace nt.driver
 /// How long an action waits for its element, in page time.
 priv const PATIENCE_MS: u32 = 5000
 
+/// How long, in page time, an action looks for something better than what says its text only in part, or
+/// is no control, or than several that say it. The last click may have to open a menu first.
+priv const SECOND_LOOK_MS: u32 = 100
+
+/// How far an action on an element got.
+@derive(Copy)
+struct Try {
+    at: nt.script.Attempt
+    /// Its text leads to nothing certain yet.
+    unsure: bool
+    /// It has waited for something better, and takes what there is.
+    settled: bool
+}
+
+pub fn Try.new(settled: bool) -> Try { Try { at: nt.script.Attempt.new(), unsure: false, settled } }
+
 /// What to do to which element, if the command is an action on one.
 priv fn gesture_of(c: nt.proto.Command) -> Option<nt.script.Gesture> {
     match c {
@@ -24,20 +40,23 @@ priv fn target_of(c: nt.proto.Command) -> Option<view nt.proto.Target> {
 }
 
 /// Tries an action once.
-priv fn act(mut b: Browser, page: u32, command: nt.proto.Command, g: nt.script.Gesture, mut tried: Option<nt.script.Attempt>) -> Step
+priv fn act(mut b: Browser, page: u32, command: nt.proto.Command, g: nt.script.Gesture, mut tried: Option<Try>) -> Step
     needs { nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
 {
     let h = b.tabs[b.tab(page)?].host
-    let t = tried ?? nt.script.Attempt.new()
-    if !t.is_due(h) { return .Later { within_ms: PATIENCE_MS } }
+    let t = tried ?? Try.new(false)
+    if !t.at.is_due(h) { return .Later { within_ms: PATIENCE_MS } }
     let .Some(target) = target_of(command) else { return .Done { answer: .Done } }
     // Whatever is there takes a click on a point.
     if target is .Point { x, y } && !(g is .Fill { .. }) {
         nt.script.gesture_at(h, x, y, g, 0)
         return .Done { answer: .Done }
     }
-    let node = sought(h, target)?
-    match t.step(h, g, 0, node) {
+    let .Some(node) = sought(h, target, g is .Fill { .. }, mut t)? else {
+        tried = .Some(t)
+        return .Soon { within_ms: SECOND_LOOK_MS }
+    }
+    match t.at.step(h, g, 0, node) {
         .Some(.Ok(_)) => .Done { answer: .Done }
         .Some(.Err(stuck)) => { fail b.obstacle(page, command, stuck) }
         .None => {
@@ -47,14 +66,25 @@ priv fn act(mut b: Browser, page: u32, command: nt.proto.Command, g: nt.script.G
     }
 }
 
-/// The element of an action, or none if it may still come.
-priv fn sought(h: nt.script.Host, target: nt.proto.Target) -> nt.base.NodeRef needs { nt.text.Shaper } fails { nt.proto.Failure } {
+/// The element of an action, which is `NodeId.none()` if it may still come, or nothing if `t` should look
+/// again soon for something better.
+priv fn sought(h: nt.script.Host, target: nt.proto.Target, to_fill: bool, mut t: Try) -> Option<nt.base.NodeRef> needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    if target is .Text { text, role } {
+        let (n, sure) = found(h.page.with({ mut p => try by_text(mut p, text, role, to_fill, t.settled) }))?
+        if !sure && !t.settled {
+            t.unsure = true
+            return .None
+        }
+        // What was unsure can be gone, and what is wanted still on its way.
+        if !n.node.is_none() { t.unsure = false }
+        return .Some(n)
+    }
     let got: Result<nt.base.NodeRef, nt.proto.Failure> = try found(h.page.with({ mut p => try ref_to(mut p, target) }))
     match move got {
-        .Ok(n) => n
+        .Ok(n) => .Some(n)
         .Err(f) => {
             if f.code != "not_found" { fail f }
-            nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+            .Some(nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 })
         }
     }
 }
@@ -64,17 +94,35 @@ priv fn ref_to(mut p: nt.page.Page, target: nt.proto.Target) -> nt.base.NodeRef 
     p.doc.handle(n)
 }
 
+/// What says this text, or none, and whether nothing better can be expected. With `is_last`, several that
+/// say it are a failure.
+priv fn by_text(mut p: nt.page.Page, text: str, role: str, to_fill: bool, is_last: bool) -> (nt.base.NodeRef, bool) needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+    if text.trim().is_empty() { fail failure("bad_argument", "there is no text to look for", "") }
+    match nt.inspect.by_text(mut p, text, role, to_fill) {
+        .One { node, sure } => (p.doc.handle(node), sure)
+        .Several { some, count } => {
+            if is_last { fail several(said(text, role), some, count) }
+            (none, false)
+        }
+        .None => (none, true)
+    }
+}
+
 /// Says why an action could not be done.
 fn Browser.obstacle(b: Browser, page: u32, command: nt.proto.Command, s: nt.script.Stuck) -> nt.proto.Failure {
-    let what = match target_of(command) { .Some(.Selector { css }) => css.clone(), .Some(.Ref { id, .. }) => "e$id", _ => "the element" }
+    let what = match target_of(command) { .Some(.Selector { css }) => css.clone(), .Some(.Ref { id, .. }) => "e$id", .Some(.Text { text, role }) => said(text, role), _ => "the element" }
     let over = "another element"
     for t in b.tabs {
         if t.id != page { continue }
+        if s.why == .Missing && target_of(command) is .Some(.Text { text, role }) {
+            if t.host.page.with({ mut p => nothing_says(p, text, role) }) is .Some(f) { return f }
+        }
         if t.host.page.with({ mut p => named(p, s.node) }) is .Some(.Some(n)) { what = move n }
         if t.host.page.with({ mut p => named(p, s.by) }) is .Some(.Some(n)) { over = move n }
     }
     match s.why {
-        .Missing => failure("not_found", "nothing matches $what", "")
+        .Missing => failure("not_found", "nothing matches $what", if target_of(command) is .Some(.Selector { css }) { as_text(css) } else { "" })
         .Hidden => failure("hidden", "$what has no visible box", "check its display, visibility and size with the style and layout commands")
         .Disabled => failure("disabled", "$what is disabled", "")
         .Moving => failure("moving", "$what does not come to rest", "")
