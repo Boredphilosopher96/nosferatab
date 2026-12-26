@@ -85,6 +85,10 @@ assert n == 1
 open(sys.argv[1], "w").write(text)
 P
 fi
+# On Linux it changes into the library's folder while it looks for drivers, and threads of ours open files meanwhile.
+icd=src/angle/src/common/vulkan/vulkan_icd.cpp
+sed -i.bak 's/if (mEnableDebugLayers || icd != vk::ICD::Default)/if (mEnableDebugLayers)/' $icd
+grep -q 'if (mEnableDebugLayers)$' $icd
 cat > made/angle_commit.h <<E2
 #define ANGLE_COMMIT_HASH "${angle:0:12}"
 #define ANGLE_COMMIT_HASH_SIZE 12

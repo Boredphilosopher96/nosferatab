@@ -559,9 +559,22 @@ void draw_filter_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const 
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling, const SkPaint *paint) {
   if (sampling == kInFilter) return draw_filter_image(canvas, id, from, to);
   if (is_canvas(id)) {
-    // Chromium scales canvases without alpha with exact weights, and others as images.
+    // Chromium's compositor draws canvases as viz's SoftwareRenderer does. It replaces what is below those without
+    // alpha, which also scales them with exact weights. Others on a page are scaled as images, but for WebGL.
     sk_sp<SkImage> image = nt_sk_canvas_image(id);
-    if (image && image->isOpaque()) return canvas.drawImageRect(image, from, to, sampler(sampling != 0), nullptr, SkCanvas::kFast_SrcRectConstraint);
+    const bool low_first = nt_sk_canvas_low_first(id), solid = image && (image->isOpaque() || nt_sk_canvas_is_solid(id));
+    if (image && !paint && (low_first || solid)) {
+      SkAutoCanvasRestore restore(&canvas, true);
+      canvas.translate(to.centerX(), to.centerY());
+      // WebGL's pictures are upside down there, which decides how weights between rows round.
+      canvas.scale(to.width(), low_first ? -to.height() : to.height());
+      SkRect part = from;
+      if (low_first) part.fTop = float(image->height()) - from.fBottom, part.fBottom = float(image->height()) - from.fTop;
+      SkPaint how;
+      how.setAntiAlias(true);
+      if (solid) how.setBlendMode(SkBlendMode::kSrc);
+      return canvas.drawImageRect(image, part, SkRect::MakeXYWH(-0.5f, -0.5f, 1, 1), sampler(sampling != 0), &how, SkCanvas::kStrict_SrcRectConstraint);
+    }
   }
   SkISize size;
   SkEncodedOrigin turn;

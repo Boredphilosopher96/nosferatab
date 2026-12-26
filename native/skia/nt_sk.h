@@ -124,6 +124,24 @@ NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t
 /* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);
+/* WebGL. The first context opens a library beside the program, libnt_angle.so or .dylib, or the one that
+ * NOSFERATAB_WEBGL_LIBRARY names. After nt_sk_gl_allow(0) there are no contexts. */
+NT_API void nt_sk_gl_allow(int32_t on);
+/* `attributes`: 1 alpha, 2 depth, 4 stencil, 8 antialias, 16 preserveDrawingBuffer. 0 when there can be none. */
+NT_API uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes);
+NT_API void nt_sk_gl_close(uint32_t context);
+/* Makes calls, soon: an operation of nt_sk_gl_calls.h, the number of its words, and those. 0 when the context is lost. */
+NT_API int32_t nt_sk_gl_run(uint32_t context, const uint8_t *words, size_t len);
+/* Clears it and gives it another size. */
+NT_API int32_t nt_sk_gl_resize(uint32_t context, uint32_t w, uint32_t h);
+/* Waits for all calls, and says how many bytes the last one answered. -1 when the context is lost. */
+NT_API int64_t nt_sk_gl_wait(uint32_t context, int32_t *is_text);
+NT_API void nt_sk_gl_take(uint32_t context, uint8_t *out, size_t len);
+/* What was drawn becomes what the canvas shows. */
+NT_API void nt_sk_gl_present(uint32_t context);
+/* Copies that, or with `back` what scripts drew since, into a bitmap of the same size, and returns its new
+ * number, or 0. */
+NT_API uint32_t nt_sk_gl_show(uint32_t context, uint32_t canvas, int32_t back, int32_t premultiplied);
 /* Whether a point is inside a path of nt.canvas, or on its line: width, cap, join, miter, dash offset. */
 NT_API int32_t nt_sk_canvas_hit(const uint8_t *path, size_t len, uint32_t rule, float x, float y);
 NT_API int32_t nt_sk_canvas_hit_line(const uint8_t *path, size_t len, const float *line, size_t numbers, const float *dash, size_t dashes, float x, float y);

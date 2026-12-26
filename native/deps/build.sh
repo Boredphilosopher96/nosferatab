@@ -209,10 +209,11 @@ skia_file() {
     -ffunction-sections -fdata-sections "${more[@]}" -include "$here/skia/config.h" -I. $inc -c "$from" -o "$dir/$(basename "${1%.*}").o"
 }
 build_skia() {
-  local tmp=$1 src lib
+  local tmp=$1 src lib angle
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
   lib=$(skia_archive "$src" "$(skia_libs "$(unpacked_skia)")/libskia.a")
-  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src"; done
+  angle=$(headers angle-headers /include/ /LICENSE)/include
+  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src" -isystem "$angle"; done
   seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib"
 }
 build_text() {
