@@ -432,6 +432,7 @@ std::string failed_to(const Method &m) {
     case NT_V8_SETTER: return "Failed to set the '" + m.name + "' property on '" + owner + "': ";
     case NT_V8_METHOD: case NT_V8_STATIC: return "Failed to execute '" + m.name + "' on '" + owner + "': ";
     case NT_V8_INDEX: return "Failed to read an indexed property from '" + owner + "': ";
+    case NT_V8_INDEX_SET: return "Failed to set an indexed property on '" + owner + "': ";
     case NT_V8_NAMED: return "Failed to read a named property from '" + owner + "': ";
     case NT_V8_NAMED_SET: return "Failed to set a named property on '" + owner + "': ";
     case NT_V8_NAMED_DELETE: return "Failed to delete a named property from '" + owner + "': ";
@@ -744,6 +745,19 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   Text text;
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
+}
+v8::Intercepted index_set(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
+  Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
+  World *w = world_of(cx);
+  Method *m = trap_of(w, info.Data(), NT_V8_INDEX_SET);
+  if (!m) return v8::Intercepted::kNo;
+  Borrowed borrowed(w->rt);
+  Text text;
+  nt_v8_arg a[2] = {{NT_V8_NUMBER, 0, 0, 0, double(i), 0}, {}};
+  if (!convert(*m, cx, 0, m->args.empty() ? 'o' : m->args.back(), v, text, a[1])) return v8::Intercepted::kYes;
+  if (!ask(w, *m, info, a, 2, text)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(true);
+  return v8::Intercepted::kYes;
 }
 v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
@@ -1288,7 +1302,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   }
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, index_query, index_delete, index_list, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, k.traps[NT_V8_INDEX_SET] ? index_set : nullptr, index_query, index_delete, index_list, data));
     proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
   }
   if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED]->name == "override") {
@@ -1563,7 +1577,7 @@ void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, 
   if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
-  if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_NAMED_KEYS) return -1;
+  if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_INDEX_SET) return -1;
   Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, 0};
   if (kind == NT_V8_GETTER && args_len) {
     m.near = char(args[0]);
