@@ -640,10 +640,17 @@ void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t number
       at += n;
       SkFont f;
       if ((head & 0xff) != kGlyphs || !nt_sk_glyph_font(word(p, 1), number(p, 2), &f)) continue;
-      for (size_t i = 3; i < n; i += 3) {
-        if (word(p, i) > 0xffff) continue;
-        SkRect r = f.getBounds(SkGlyphID(word(p, i)), nullptr);
-        if (!r.isEmpty()) all.join(r.makeOffset(number(p, i + 1), number(p, i + 2)));
+      // Skia looks the font up once per call, which costs far more than a glyph.
+      SkGlyphID ids[64];
+      SkRect bounds[64];
+      for (size_t i = 3; i < n;) {
+        size_t from = i, count = 0;
+        for (; i < n && count < 64; i += 3) ids[count++] = word(p, i) > 0xffff ? 0 : SkGlyphID(word(p, i));
+        f.getBounds({ids, count}, {bounds, count}, nullptr);
+        for (size_t k = 0; k < count; k++) {
+          size_t g = from + k * 3;
+          if (word(p, g) <= 0xffff && !bounds[k].isEmpty()) all.join(bounds[k].makeOffset(number(p, g + 1), number(p, g + 2)));
+        }
       }
     }
   }

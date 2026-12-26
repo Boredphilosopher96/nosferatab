@@ -1,0 +1,219 @@
+/// The sandbox: what this process may still do once a page's bytes can reach its native code. The system
+/// enforces it from then on, for good and for every process started later. docs/sign-ins.md says why.
+///
+/// Everything is denied unless a rule here allows it. Which system services Chromium's own sandbox
+/// allows for fonts, certificates and names was the starting point for the lists.
+namespace nt.guard
+
+/// What a process with pages may touch besides what the system needs. All paths must be real ones,
+/// without links, as the system compares them with where a file really is.
+pub struct Room {
+    /// Folders that pages and commands may read.
+    pub read: Vec<str>
+    /// Folders for pictures and recordings. Nothing else can be written there, so that a page that took
+    /// over the process can't change a project's code.
+    pub pictures: Vec<str>
+    /// Folders for the files of `capture`, which are also JSON.
+    pub reports: Vec<str>
+    /// Never, whatever else says so: where passwords and profiles are.
+    pub closed: Vec<str>
+    /// Whether drivers connect from this machine.
+    pub listens: bool
+    pub home: str
+}
+
+/// A path as a string of the policy language. `None` for one that can't be written in it.
+priv fn quoted(path: view str) -> Option<str> {
+    if !path.starts_with("/") { return .None }
+    let out = "\""
+    for c in path.chars() {
+        if c < ' ' { return .None }
+        if c == '"' || c == '\\' { out.push("\\") }
+        out.push_char(c)
+    }
+    out.push("\"")
+    .Some(out)
+}
+
+priv fn each(mut out: str, rule: view str, paths: [str]) fails { GuardError } {
+    for p in paths {
+        let .Some(q) = quoted(p) else { fail .Unsafe }
+        out.push("($rule (subpath $q))\n")
+    }
+}
+
+/// For both kinds of process: the system's libraries, name lookup, certificates and connections.
+priv const COMMON: str = r#"(version 1)
+(deny default)
+(allow signal (target self))
+(allow process-info* (target self))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read*
+  (literal "/")
+  (subpath "/System/Library")
+  (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/Library/Apple/System/Library")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/private/var/db/timezone")
+  (subpath "/private/etc/ssl")
+  (literal "/private/etc/hosts")
+  (literal "/private/etc/passwd")
+  (literal "/private/etc/resolv.conf")
+  (literal "/private/var/run/resolv.conf")
+  (literal "/Library/Preferences/.GlobalPreferences.plist")
+  (literal "/Library/Preferences/com.apple.security.plist")
+  (literal "/dev/null")
+  (literal "/dev/random")
+  (literal "/dev/urandom"))
+(allow file-write-data (literal "/dev/null"))
+(allow file-map-executable
+  (subpath "/System/Library")
+  (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib"))
+(allow network-outbound
+  (literal "/private/var/run/mDNSResponder")
+  (remote tcp)
+  (remote udp))
+(allow system-socket (socket-domain AF_ROUTE))
+(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))
+(allow mach-lookup
+  (global-name "com.apple.logd")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.SystemConfiguration.configd")
+  ; The system's TLS library asks this one whether it trusts a certificate, and it asks trustd.
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent"))
+"#
+
+/// Fonts, and the video encoder.
+priv const PAGES: str = r#"(allow file-read* (subpath "/Library/Fonts"))
+(allow user-preference-read)
+(allow mach-lookup
+  (global-name "com.apple.FontObjectsServer")
+  (global-name "com.apple.fonts")
+  (xpc-service-name "com.apple.coremedia.videoencoder"))
+(allow iokit-open
+  (iokit-user-client-class "IOSurfaceRootUserClient")
+  (iokit-user-client-class "IOSurfaceSendRight"))
+"#
+
+/// The names that `Command.Screenshot` and `Command.StartVideo` are used with. A file is written under
+/// the longer name first and then renamed, so that nobody sees half of it (`std.sys.Fs.write_atomic`).
+priv const PICTURES: str = r#"(regex #"\.(png|jpg|jpeg|mp4)(\.blood-tmp-[0-9]+-[0-9]+)?$")"#
+priv const REPORTS: str = r#"(regex #"\.(png|json)(\.blood-tmp-[0-9]+-[0-9]+)?$")"#
+/// To rename a file is to create the new name and to remove the old one, or the file that had the new one.
+priv const WRITE: str = "allow file-read* file-write-create file-write-data file-write-mode file-write-unlink"
+/// Folders are also opened to make a rename last through a loss of power.
+priv const FOLDER: str = "(vnode-type DIRECTORY)"
+
+/// The policy for a process with pages. The folders of [[Room.grants]] are not in it, so that one
+/// translation serves every start.
+pub fn Room.policy(r: Room) -> str fails { GuardError } {
+    let out = "$COMMON$PAGES"
+    if !r.home.is_empty() { each(mut out, "allow file-read*", ["${r.home}/Library/Fonts"])? }
+    if r.listens { out.push("(allow network-bind network-inbound (local tcp \"localhost:*\"))\n") }
+    // The grants leave these folders out themselves. On macOS 27 a picture could be written there while only
+    // the `deny` at the end closed them, probably because it names `file-write*` and the grant a part of that.
+    let but = ""
+    for c in r.closed {
+        let .Some(q) = quoted(c) else { fail .Unsafe }
+        but.push(" (require-not (subpath $q))")
+    }
+    out.push("(allow file-read* (require-all (extension \"$READ\")$but))\n")
+    for (class, names) in [(PICTURE_FOLDER, PICTURES), (REPORT_FOLDER, REPORTS)] {
+        out.push("($WRITE (require-all (extension \"$class\") $names$but))\n")
+        out.push("(allow file-read* file-write-create (require-all (extension \"$class\") $FOLDER$but))\n")
+    }
+    each(mut out, "deny file-read* file-write*", r.closed)?
+    out
+}
+
+/// Who shows the question for a fingerprint or a password.
+priv const ASKING: str = r#"(allow mach-lookup
+  (global-name "com.apple.CoreAuthentication.daemon")
+  (global-name "com.apple.CoreAuthentication.agent"))
+"#
+priv const READ: str = "nosferatab.read"
+priv const PICTURE_FOLDER: str = "nosferatab.pictures"
+priv const REPORT_FOLDER: str = "nosferatab.reports"
+
+/// Tokens for the folders of this start, to be made before the doors close.
+pub fn Room.grants(r: Room) -> Vec<str> needs { Native } fails { GuardError } {
+    let out: Vec<str> = []
+    for (class, paths) in [(READ, r.read.clone()), (PICTURE_FOLDER, r.pictures.clone()), (REPORT_FOLDER, r.reports.clone())] {
+        for p in paths { out.push(short_text({ mut room, mut len => Native.grant(std.bytes.of_str(class), std.bytes.of_str(p), mut room, mut len) })?) }
+    }
+    out
+}
+
+/// The policy for the keeper once it has read the vault: its own folder and the network. The Keychain is
+/// closed again by then.
+pub fn keeper_policy(data: view str) -> str fails { GuardError } {
+    let out = "$COMMON$ASKING"
+    each(mut out, "allow file-read* file-write*", [data.to_owned()])?
+    out
+}
+
+/// Whether there is a sandbox on this system.
+pub fn has_sandbox() -> bool { std.os.target() is .MacOs }
+
+priv fn short_text(read: (mut [u8], mut u64) -> i32) -> str fails { GuardError } {
+    let room = Vec.filled<u8>(4096, 0)
+    let len: u64 = 0
+    check(read(mut room, mut len))?
+    std.text.from_utf8_lossy(room[0..len])
+}
+
+/// Names the policy and the build of the system that a translation is for.
+pub fn translation_key(policy: view str) -> str needs { Native } fails { GuardError } {
+    let build = short_text({ mut room, mut len => Native.system_build(mut room, mut len) })?
+    let hash = std.crypto.sha256(std.bytes.of_str("$build\n$policy"))
+    std.enc.hex_str(hash[0..16])
+}
+
+/// Begins to translate a policy, on a thread of its own. The system starts an interpreter for that, which
+/// takes 5 to 10 ms however short the policy is, so the result is worth keeping.
+pub fn translate(policy: view str) needs { Native } fails { GuardError } { check(Native.translate(std.bytes.of_str(policy)))? }
+
+priv const MAX_TRANSLATED: u64 = 1 << 20
+
+/// Waits for the translation that [[translate]] began.
+pub fn translated() -> Vec<u8> needs { Native } fails { GuardError } {
+    let out = Vec.filled<u8>(MAX_TRANSLATED, 0)
+    let len: u64 = 0
+    check(Native.translated(mut out, mut len))?
+    out[0..len].to_vec()
+}
+
+/// Enters the sandbox, for good. Comes before the first byte of a page. The system is asked afterwards
+/// whether the doors that matter are really closed.
+pub fn enter(translated: [u8], grants: [str]) needs { Native } fails { GuardError } {
+    check(Native.enter(translated))?
+    for g in grants { check(Native.use_grant(std.bytes.of_str(g)))? }
+    if !is_denied(.Start) || !is_denied(.KeyStore) { fail .Failed }
+}
+
+/// Whether this process is in a sandbox, its own or one that it was started in.
+pub fn is_confined() -> bool needs { Native } { Native.is_denied(4, []) != 0 }
+
+/// Whether the sandbox of this process keeps it from the Keychain, from starting programs, or from reading or writing a file.
+/// It only asks, and touches neither.
+pub fn is_denied(what: Reach) -> bool needs { Native } {
+    match what {
+        .KeyStore => Native.is_denied(0, std.bytes.of_str("com.apple.SecurityServer")) != 0
+        .Read(path) => Native.is_denied(1, std.bytes.of_str(path)) != 0
+        .Write(path) => Native.is_denied(2, std.bytes.of_str(path)) != 0
+        .Start => Native.is_denied(3, []) != 0
+    }
+}
+
+pub enum Reach { KeyStore, Read(str), Write(str), Start }

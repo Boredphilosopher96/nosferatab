@@ -1,0 +1,129 @@
+/// The files of a profile, which only the keeper opens: one for each part, sealed with a key of the
+/// profile's own. docs/sign-ins.md.
+namespace nosferatab
+
+priv const PROFILES: str = "profiles"
+priv const LOCK_FILE: str = "lock"
+/// Sealing adds a little.
+priv const FILE_MAX: u64 = nt.vault.PART_MAX + 4096
+
+/// One profile at the keeper.
+struct ProfileFiles { priv dir: str, priv key: Vec<u8> }
+
+priv fn mac(key: [u8], text: view str) -> Vec<u8> {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(std.bytes.of_str(text))
+    let out: [u8; 32] = m.finish()
+    out.to_vec()
+}
+
+/// Makes its folder if there is none. `root` can be forgotten afterwards, and with it the way into the vault
+/// and other profiles.
+fn ProfileFiles.open(data: view str, root: [u8], name: view str) -> ProfileFiles needs { nt.guard.Native } fails { DataError } {
+    if !nt.vault.is_name(name) { fail DataError { message: "a profile's name has 1 to 64 letters, digits, dots, dashes and underscores" } }
+    let dir = "$data/$PROFILES/$name"
+    for d in ["$data/$PROFILES", dir.clone()] {
+        let made: Result<(), nt.guard.GuardError> = try nt.guard.private_dir(d)
+        if made.is_err() { fail DataError { message: "$d must be a folder that only you can open" } }
+    }
+    ProfileFiles { dir, key: mac(root, "nosferatab profile $name") }
+}
+
+/// Parts are named by origins, and a file's name must not say which sites someone uses.
+priv fn ProfileFiles.path(p: ProfileFiles, part: view str) -> str {
+    if part == "cookies" { return "${p.dir}/cookies" }
+    "${p.dir}/${std.enc.hex_str(mac(p.key, part)[0..16])}"
+}
+
+/// Of a sealed file. Each writing seals with new random bytes at this place.
+priv fn stamp_of(sealed: [u8]) -> str { if sealed.len() < 24 { "" } else { std.enc.hex_str(sealed[8..24]) } }
+
+priv fn ProfileFiles.sealed(p: ProfileFiles, part: view str) -> Vec<u8> needs { std.sys.Fs } fails { DataError } {
+    let got: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(p.path(part), FILE_MAX)
+    match move got {
+        .Ok(b) => b.into_vec()
+        .Err(e) => {
+            if e.kind != .NotFound { fail DataError { message: "can't read a file of the profile" } }
+            []
+        }
+    }
+}
+
+priv fn ProfileFiles.opened(p: ProfileFiles, part: view str, sealed: [u8]) -> Vec<u8> fails { DataError } {
+    if sealed.is_empty() { return [] }
+    let plain: Result<Vec<u8>, nt.vault.SealError> = try nt.vault.open(p.key, part, sealed)
+    match move plain { .Ok(b) => b, .Err(_) => { fail DataError { message: "a file of the profile is damaged, or was sealed with another key" } } }
+}
+
+/// The part and its stamp, both empty if it was never saved.
+fn ProfileFiles.load(p: ProfileFiles, part: view str) -> (str, Vec<u8>) needs { std.sys.Fs } fails { DataError } {
+    let all = p.sealed(part)?
+    (stamp_of(all), p.opened(part, all)?)
+}
+
+enum Saved { Done(str), Changed { stamp: str, bytes: Vec<u8> } }
+
+/// Writes a part if the file is still the one with this stamp. A lock keeps two keepers from doing it at once.
+fn ProfileFiles.save(p: ProfileFiles, part: view str, stamp: view str, bytes: [u8]) -> Saved needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { DataError } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${p.dir}/$LOCK_FILE"), .Append, 0o600)
+    let .Ok(lock) = move opened else { fail DataError { message: "can't lock the profile" } }
+    let result: Result<Saved, DataError> = try p.save_locked(lock, part, stamp, bytes)
+    // Closing it unlocks.
+    std.sys.Fs.close_quiet(move lock)
+    result?
+}
+
+priv fn ProfileFiles.save_locked(p: ProfileFiles, lock: std.os.Fd, part: view str, stamp: view str, bytes: [u8]) -> Saved needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { DataError } {
+    let locked: Result<(), std.os.Errno> = try std.os.flock(lock, .Exclusive)
+    if locked.is_err() { fail DataError { message: "can't lock the profile" } }
+    let now = p.sealed(part)?
+    if stamp_of(now) != stamp { return .Changed { stamp: stamp_of(now), bytes: p.opened(part, now)? } }
+    let sealed: Result<Vec<u8>, nt.vault.SealError> = try nt.vault.seal(p.key, part, bytes)
+    let .Ok(all) = move sealed else { fail DataError { message: "can't seal the profile" } }
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(p.path(part), all)
+    if wrote.is_err() { fail DataError { message: "can't write the profile" } }
+    .Done(stamp_of(all))
+}
+
+fn ProfileFiles.forget(mut p: ProfileFiles) needs { nt.guard.Native } { nt.guard.Native.wipe(mut p.key) }
+
+// What a person asks
+
+pub enum ProfileArgs { List, Remove { name: str } }
+
+pub fn parse_profile_args(args: [str]) -> ProfileArgs fails { BadArgs } {
+    if args.len() == 1 && args[0] == "list" { return .List }
+    if args.len() == 2 && args[0] == "remove" { return .Remove { name: args[1].clone() } }
+    fail BadArgs { message: "profile takes list, or remove and a name" }
+}
+
+pub fn run_profile(a: ProfileArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, nt.guard.Native } {
+    print_result(try {
+        let dir = data_dir()?
+        match a {
+            .List => {
+                let names = profile_names(dir)
+                if names.is_empty() { "There is no profile yet. One is made with: nosferatab mcp --profile NAME\n" } else { "${std.text.join(names, "\n")}\n" }
+            }
+            .Remove { name } => {
+                remove_profile(dir, name)?
+                "Removed $name. The sites still know its sessions until they end or you sign out there.\n"
+            }
+        }
+    })
+}
+
+fn profile_names(data: view str) -> Vec<str> needs { std.sys.Fs } {
+    let found = std.sys.Fs.list("$data/$PROFILES") ?? []
+    let out: Vec<str> = []
+    for e in found { if nt.vault.is_name(e.name) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// The files are gone for good, and the sites still know the sessions.
+fn remove_profile(data: view str, name: view str) needs { std.sys.Fs } fails { DataError } {
+    if !profile_names(data).contains(name) { fail DataError { message: "there is no profile named $name" } }
+    let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree("$data/$PROFILES/$name")
+    if gone.is_err() { fail DataError { message: "can't remove the profile $name" } }
+}

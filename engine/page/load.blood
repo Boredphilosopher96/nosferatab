@@ -174,7 +174,7 @@ priv fn settle(mut p: Page, from_parser: bool) {
 /// inserted, all of it is new.
 priv fn is_shown(d: nt.dom.Doc, c: nt.dom.Change) -> bool {
     let place = match c {
-        .Inserted { node } | .TextSet { node } | .AttrSet { node, .. } | .Renamed { node, .. } => node
+        .Inserted { node } | .TextSet { node } | .AttrSet { node, .. } | .Renamed { node, .. } | .StateSet { node, .. } => node
         .Removed { parent, .. } => parent
         .HandlerSet { .. } => { return false }
     }
@@ -231,7 +231,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
                 at = p.doc.next_in(at, node)
             }
         }
-        .AttrSet { node, name } => {
+        .AttrSet { node, name, .. } => {
             // Handlers work on detached elements too.
             if nt.dom.is_handler_name(name) { p.now.push(.Handler { node: p.doc.handle(node), name }) }
             let n = p.doc.node(node)
@@ -248,7 +248,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
         }
         .HandlerSet { node, name } => { p.now.push(.Handler { node: p.doc.handle(node), name }) }
         .TextSet { node } => { refresh_parent(mut p, p.doc.node(node).parent) }
-        .Renamed { .. } => { }
+        .Renamed { .. } | .StateSet { .. } => {}
     }
 }
 
@@ -477,6 +477,28 @@ pub fn Page.leave(mut p: Page) {
     p.owns_net = false
     p.net = nt.net.SessionRef.none()
     p.pending.clear()
+    if p.owns_store {
+        p.store.close()
+        p.store = nt.store.StoreRef.none()
+        p.owns_store = false
+    }
+}
+
+/// Makes the page part of a browser context's storage. `tab` is not 0. Call it before anything loads.
+pub fn Page.keep_in(mut p: Page, store: nt.store.StoreRef, tab: u32) {
+    p.store = store
+    p.tab = tab
+}
+
+/// The storage of the page's browser context. A page that has none gets its own.
+pub fn Page.storage(mut p: Page) -> nt.store.StoreRef {
+    if p.store.raw == 0 {
+        p.store = nt.store.StoreRef.open(nt.store.Store.new(p.key))
+        p.tab = 1
+        p.owns_store = true
+        let _ = p.store.with({ mut s => s.enter(1, "") })
+    }
+    p.store
 }
 
 /// Gives up on the sheet that an element waits for.
@@ -491,6 +513,9 @@ priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
 /// further. Call it when no task is ready.
 pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } { p.wait(0) }
 
+/// How often a page looks for answers while it waits beside other threads.
+priv const SHARED_STEP_NS: u64 = 500_000
+
 /// Like [[Page.pump]], but waits up to `wait_ns` for the network when nothing has arrived.
 pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let chose = p.find_images()
@@ -498,10 +523,21 @@ pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.
     let start = std.perf.now_ns()
     let owner = p.net_owner
     let moved = false
-    let news = p.net.with() { mut s =>
-        moved = s.step(if chose { 0 } else { wait_ns })
-        s.take_news(owner)
-    } ?? []
+    let left = if chose { 0 } else { wait_ns }
+    let news: Vec<nt.net.News> = []
+    while true {
+        let shared = false
+        news = p.net.with() { mut s =>
+            shared = s.is_shared()
+            moved = s.step(if shared { 0 } else { left })
+            if shared { s.call_others(owner) }
+            s.take_news(owner)
+        } ?? []
+        if !shared || moved || !news.is_empty() || left < SHARED_STEP_NS { break }
+        // Another thread needs the session, too.
+        std.sys.Clock.sleep(std.time.Duration { ns: SHARED_STEP_NS.to_i64() })
+        left -= SHARED_STEP_NS
+    }
     if news.is_empty() { return moved || chose }
     count(mut p.times.load, start)
     for n in move news {
