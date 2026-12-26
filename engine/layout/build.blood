@@ -322,6 +322,8 @@ priv fn add_nodes(
     mut b: Builder, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger
     node: nt.base.NodeId, style: nt.base.StyleId, parent: BoxId, depth: u32, but: nt.base.NodeId
 ) {
+    // A list has no place for text of its own.
+    let is_list = doc.is_html(node, nt.base.names.SELECT) || doc.is_html(node, nt.base.names.OPTGROUP)
     let at = doc.node(node).first
     while !at.is_none() {
         if at == but {
@@ -330,7 +332,7 @@ priv fn add_nodes(
         }
         match doc.kind(at) {
             .Element => add_element(mut b, doc, mut styles, mut ledger, at, parent, depth + 1)
-            .Text => {
+            .Text => if !is_list {
                 let t = doc.text(at)
                 let white_space = styles.text_of(style).white_space
                 if !t.is_empty() && (!has_only_spaces(t) || keeps_space(b, doc, styles, white_space, parent)) {
@@ -372,25 +374,30 @@ priv fn add_generated(
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
     }
+    b.lists.ends.clear()
     if b.lists.content(doc, styles, node, which, style) is .Some(t) { content = move t }
     if content.is_empty() { return }
-    add_content(mut b, mut styles, node, which, style, content, id)
+    add_content(mut b, mut styles, node, which, style, content, .Text, id)
     b.previous = id
 }
 
-/// The boxes for what `content` made: its text, and its images between that.
-priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId, content: str, id: BoxId) {
+/// The boxes for what `content` made: its text, the symbols of counters, and its images between those.
+priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId, content: str, kind: BoxKind, id: BoxId) {
     let image: u32 = 0
-    for part in content.split(nt.style.IMAGE_IN_CONTENT) {
-        if image != 0 {
-            let plain = styles.anonymous(style, .Inline)
-            attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
+    for piece in b.lists.parts(content.clone()) {
+        let is_first = true
+        for part in piece.text.split(nt.style.IMAGE_IN_CONTENT) {
+            if !is_first {
+                image += 1
+                let plain = styles.anonymous(style, .Inline)
+                attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
+            }
+            is_first = false
+            if part.is_empty() { continue }
+            b.boxes.generated.push(part.clone())
+            let text = b.boxes.generated.len().to_u32()
+            attach(mut b, mut styles, BoxNode { node, pseudo: which, style, text, kind: if piece.is_symbol { .Symbol } else { kind }, flags: INLINE_LEVEL, ..empty_box() }, id)
         }
-        image += 1
-        if part.is_empty() { continue }
-        b.boxes.generated.push(part.clone())
-        let text = b.boxes.generated.len().to_u32()
-        attach(mut b, mut styles, BoxNode { node, pseudo: which, style, text, kind: .Text, flags: INLINE_LEVEL, ..empty_box() }, id)
     }
 }
 
@@ -429,6 +436,7 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
     flags = flags | holding_flags(styles, style, row.kind == .Inline, false)
     row.flags = flags
     let can_clip = match part_of(styles, row) { .Section | .Row | .Col | .Colgroup => false, _ => row.kind == .Block }
+    if has_columns(styles, row) || is_spanning(styles, row) { flags = flags | NEW_CONTEXT }
     let contained = if can_clip { styles.box_containment(style) } else { 0 }
     if can_clip && (clips(s) || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || s.display is .Block | .ListItem && styles.flex_of(style).align_content != .Normal) { flags = flags | NEW_CONTEXT }
     let inset = styles.surround_of(style).inset
@@ -481,7 +489,10 @@ priv fn add_element(
         return
     }
     if display == .Contents {
+        let quotes = b.lists.quote_depth()
         add_children(mut b, doc, mut styles, mut ledger, node, style, parent, depth)
+        // Counters need a box to be contained, quotes don't.
+        b.lists.end_quotes(styles, style, quotes)
         return
     }
     let row = element_row(styles, mut ledger, node, style)
@@ -500,7 +511,7 @@ priv fn add_element(
         add_alt(mut b, doc, mut styles, row, parent)
         return
     }
-    if is_replaced(n) {
+    if is_replaced(n) || doc.input_type(node) == .Some(.Image) {
         row.kind = .Replaced
         row.flags = row.flags | NEW_CONTEXT
         let id = attach(mut b, mut styles, row, parent)
@@ -510,6 +521,15 @@ priv fn add_element(
     if n.ns == .Html {
         let widget = widget_of(doc, styles, mut ledger, node, style)
         if widget != .None { seal(mut row, widget) }
+        // A slider lines up its track, whatever its own `display` is.
+        if widget == .Slider {
+            style = styles.with_flex(style)
+            row.style = style
+        }
+        if widget == .File {
+            style = styles.with_flow(style)
+            row.style = style
+        }
         if n.name == nt.base.names.FIELDSET && row.kind == .Block { row.flags = row.flags | NEW_CONTEXT }
         if n.name == nt.base.names.LEGEND && row.in_flow() { home = legend_home(b, doc, parent) }
     }
@@ -537,12 +557,20 @@ priv fn add_element(
     b.previous = BoxId.none()
     let is_item = display == .ListItem
     let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
+    let quotes = b.lists.quote_depth()
     b.lists.enter(doc, styles, node, style)
     if is_item { add_marker(mut b, doc, mut styles, node, .Marker, style, number, id) }
-    if row.widget.has_editor() { add_editor(mut b, doc, mut styles, node, style, id) }
+    if row.widget.has_editor() { add_editor(mut b, doc, mut styles, mut ledger, node, style, id) }
+    else if row.widget == .Menu { add_choice(mut b, doc, mut styles, node, style, id) }
+    else if row.widget is .Plain | .Slider | .File | .Date { add_parts(mut b, doc, mut styles, mut ledger, node, style, id) }
     else if row.widget == .Button && n.name == nt.base.names.INPUT { add_control_text(mut b, node, .Value, style, id, button_label(doc, node)) }
-    else { add_children(mut b, doc, mut styles, mut ledger, node, style, inside, depth) }
-    b.lists.leave_box(doc, styles, node)
+    else if doc.is_html(node, nt.base.names.OPTION) { add_label(mut b, doc, mut styles, mut ledger, node, style, id) }
+    else {
+        if doc.is_html(node, nt.base.names.OPTGROUP) { add_parts(mut b, doc, mut styles, mut ledger, node, style, id) }
+        add_children(mut b, doc, mut styles, mut ledger, node, style, inside, depth)
+    }
+    b.lists.leave_box(doc, styles, node, style)
+    b.lists.end_quotes(styles, style, quotes)
     if styles.pseudo_of(node, .FirstLetter) is .Some(letter) {
         b.boxes.has_split = true
         add_first_letter(mut b, doc, styles, mut ledger, id, letter)
