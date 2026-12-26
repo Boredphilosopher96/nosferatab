@@ -10,6 +10,8 @@
 namespace {
 // Further in than any message goes, and less than V8's 300.
 constexpr int kDeepest = 200;
+// V8 gives values of a page with up to 1000 levels, but its own converter ends at 300 and leaves no answer.
+constexpr int kDeepestValue = 2100;
 constexpr uint64_t kOnes = 0x0101010101010101, kHighs = 0x8080808080808080;
 constexpr uint64_t kOnes16 = 0x0001000100010001, kHighs16 = 0x8000800080008000;
 
@@ -309,7 +311,7 @@ struct Writer {
   }
   bool value(int depth) {
     if (end - at >= 7 && at[0] == 0xd8 && at[1] == 0x18 && at[2] == 0x5a) at += 7;
-    if (at == end || depth == kDeepest) return false;
+    if (at == end || depth == kDeepestValue) return false;
     uint64_t n;
     switch (*at) {
       case 0xf4: out += "false"; at++; return true;
