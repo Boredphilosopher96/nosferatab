@@ -69,7 +69,8 @@ def base_sheet():
         # Layout decides which of the texts and slots inside a control show.
         if "-internal-auto-base(" in m[2] and re.match("select|option|optgroup", selector) and "::-internal-option" not in selector and "::-internal-select" not in selector:
             body = " ".join(native(m[2], True).split())
-            # The engine has no calc-size(). Without one, `auto` is 0 for all but flex items.
+            # The engine has no calc-size(). `auto` is 0 for all but flex items, whose width it matters for.
+            body = re.sub(r"min-inline-size: calc-size\(auto, .*?\)\);", "min-inline-size: auto;", body)
             body = re.sub(r"calc-size\(auto, max\(size, (.*?)\)\);", lambda c: f"max({c[1]});" if "," in c[1] else f"{c[1]};", body)
             out.append(f"{selector} {{ {body} }}\n")
     return "".join(out)

@@ -81,10 +81,11 @@ export class Runner {
     if (page && !browser.dead) await Promise.race([page.close(), new Promise((r) => setTimeout(r, 2000))]);
   }
 
-  async testharness(page, test) {
+  // Performs the input that a test asks for. Answers with what it reports.
+  drive(page) {
     const input = new Input(page);
     let queue = Promise.resolve();
-    const report = new Promise((resolve) => {
+    return new Promise((resolve) => {
       page.handlers['Runtime.bindingCalled'] = ({ name, payload, executionContextId }) => {
         if (name === '__wptReport') return resolve(payload);
         const ask = JSON.parse(payload);
@@ -96,10 +97,18 @@ export class Runner {
         });
       };
     });
-    page.bound ??= await Promise.all([page.call('Runtime.addBinding', { name: '__wptReport' }), page.call('Runtime.addBinding', { name: '__wptDriver' }),
-      page.call('Page.addScriptToEvaluateOnNewDocument', { source: `window.__wptScale = ${this.scale}` })]);
+  }
+
+  async testharness(page, test) {
+    const report = this.drive(page);
+    await this.bind(page);
     page.navigate(this.origin + test.url).catch(() => {});
     return unpack(await report);
+  }
+
+  async bind(page) {
+    page.bound ??= await Promise.all([page.call('Runtime.addBinding', { name: '__wptReport' }), page.call('Runtime.addBinding', { name: '__wptDriver' }),
+      page.call('Page.addScriptToEvaluateOnNewDocument', { source: `window.__wptScale = ${this.scale}` })]);
   }
 
   async picture(page, url) {
@@ -114,6 +123,9 @@ export class Runner {
   }
 
   async reftest(page, test) {
+    // Some open something first, by a click.
+    this.drive(page);
+    await this.bind(page);
     const mine = await this.picture(page, test.url);
     let match = null, differ = null;
     for (const [ref, relation] of test.refs) {
