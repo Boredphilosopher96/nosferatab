@@ -30,20 +30,24 @@
 #define kMostRoom ((size_t)8 << 30)
 #define kPage ((size_t)16 << 10) /* a multiple of the page size of each system */
 #define kSlots (1u << 15)
-/* Blocks kept for reuse, because the system has to clear new pages. macOS takes the pages of a kept block back
- * whenever it needs memory, and doesn't count them as ours, so that reserve can be large. Linux has nothing like it. */
+/* Blocks kept for reuse, because the system has to clear new pages. The ones freed last stay as they are, up to
+ * kHotBytes. macOS can have the pages of older ones back whenever it needs memory, and doesn't count them as ours
+ * then, so many can stay. But both ways cost a call, a good part of what a new page costs. Linux has nothing like
+ * it, so there older ones go. */
+#define kKept 64
 #ifdef __APPLE__
 #define kCanLend 1
-#define kKept 64
+#define kHotBytes ((size_t)48 << 20)
 #define kKeptBytes ((size_t)256 << 20)
-static int lend(void *p, size_t n) { return madvise(p, n, MADV_FREE_REUSABLE) == 0; }
-static int take_back(void *p, size_t n) { return madvise(p, n, MADV_FREE_REUSE) == 0; }
+static void lend(void *p, size_t n) { if (n) (void)madvise(p, n, MADV_FREE_REUSABLE); }
+/* If this fails the pages still can be written to. */
+static void take_back(void *p, size_t n) { if (n) (void)madvise(p, n, MADV_FREE_REUSE); }
 #else
 #define kCanLend 0
-#define kKept 16
-#define kKeptBytes ((size_t)16 << 20)
-static int lend(void *p, size_t n) { (void)p; (void)n; return 1; }
-static int take_back(void *p, size_t n) { (void)p; (void)n; return 1; }
+#define kHotBytes ((size_t)16 << 20)
+#define kKeptBytes kHotBytes
+static void lend(void *p, size_t n) { (void)p; (void)n; }
+static void take_back(void *p, size_t n) { (void)p; (void)n; }
 #endif
 
 #ifdef __APPLE__
@@ -75,14 +79,14 @@ static int sys_memalign(void **out, size_t align, size_t size) {
 #define FIND() ((void)0)
 #endif
 
-/* `used`: how much of it has pages, because it was written to at some time. Of those, the ones from `size` on are
- * lent to the system, on macOS. */
-typedef struct { uintptr_t at; size_t size, used, room; } Block;
+/* `used`: how much of it has pages, because it was written to at some time. The ones from `ours` on are lent. */
+typedef struct { uintptr_t at; size_t size, ours, used, room; uint64_t freed; } Block;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Block blocks[kSlots]; /* by address, open addressing; empty where `at` is 0 */
 static uint32_t count;
 static Block kept[kKept];
-static size_t kept_bytes, large_bytes;
+static size_t kept_bytes, hot_bytes, large_bytes; /* the first two are the `used` and the `ours` of all kept */
+static uint64_t frees;
 
 static size_t whole(size_t n) { return (n + kPage - 1) & ~(kPage - 1); }
 static uint32_t home(uintptr_t at) { return (uint32_t)((at / kPage * 0x9e3779b97f4a7c15u) >> 49); }
@@ -112,46 +116,80 @@ static void drop(Block *b) {
   blocks[hole] = (Block){0};
 }
 
+static void unmap(Block b) { munmap((void *)b.at, b.room); }
+/* The kept block that suits best: one with about as many pages at hand, or else, where that is possible, the one
+ * with the fewest lent pages that are enough, or with the most. A small block must not hold a large one's pages. */
+static int choose(size_t size) {
+  int best = -1;
+  for (int i = 0; i < kKept; i++) {
+    const Block *k = &kept[i];
+    if (k->at && k->room >= size && k->ours <= size + size / 2 && k->ours >= size / 4 && (best < 0 || k->ours > kept[best].ours)) best = i;
+  }
+  if (best >= 0 || !kCanLend) return best;
+  for (int i = 0; i < kKept; i++) {
+    const Block *k = &kept[i];
+    if (!k->at || k->room < size || k->ours) continue;
+    if (best < 0 || (k->used >= size ? kept[best].used < size || k->used < kept[best].used : k->used > kept[best].used)) best = i;
+  }
+  return best;
+}
+/* Makes [0, size) of a block that only the caller has usable, and gives what is far beyond that away. */
+static void fit(Block *b, size_t size) {
+  char *p = (char *)b->at;
+  if (b->ours < size) {
+    size_t until = b->used < size ? b->used : size;
+    if (until > b->ours) take_back(p + b->ours, until - b->ours);
+    b->ours = size;
+    if (b->used < size) b->used = size;
+  } else if (b->ours > size + size / 2) {
+    if (kCanLend) lend(p + size, b->ours - size);
+    /* The addresses stay, with new pages. */
+    else if (mmap(p + size, b->used - size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) b->used = size;
+    b->ours = size;
+  }
+  b->size = size;
+}
 /* A large block, or NULL if the system has to answer. `clean`: it has to read as zeros. */
 static void *take(size_t size, int clean) {
   if (size > SIZE_MAX / 2) return NULL;
   size = whole(size);
   Block b = {0};
-  pthread_mutex_lock(&lock);
   if (!clean) {
-    int best = -1;
-    /* The smallest that has all pages, or else the one with the most. Where nothing can be lent, a small block
-     * must not hold a large one's pages. */
-    for (int i = 0; i < kKept; i++) {
-      if (kept[i].room < size || (!kCanLend && (kept[i].used > size + size / 2 || kept[i].used < size / 4))) continue;
-      if (best < 0 || (kept[i].used >= size ? kept[best].used < size || kept[i].used < kept[best].used : kept[i].used > kept[best].used)) best = i;
-    }
-    if (best >= 0) {
-      b = kept[best];
+    pthread_mutex_lock(&lock);
+    int i = choose(size);
+    if (i >= 0) {
+      b = kept[i];
+      kept[i] = (Block){0};
       kept_bytes -= b.used;
-      kept[best] = (Block){0};
+      hot_bytes -= b.ours;
     }
-  }
-  pthread_mutex_unlock(&lock);
-  if (b.at && !take_back((void *)b.at, b.used < size ? b.used : size)) {
-    munmap((void *)b.at, b.room);
-    b.at = 0;
+    pthread_mutex_unlock(&lock);
   }
   if (!b.at) {
     size_t room = size <= kMostRoom / kRoom ? size * kRoom : size;
     void *p = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED && room > size) p = mmap(NULL, room = size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return NULL;
-    b = (Block){(uintptr_t)p, size, 0, room};
-  }
+    b = (Block){(uintptr_t)p, size, size, size, room, 0};
+  } else fit(&b, size);
   pthread_mutex_lock(&lock);
-  b.size = size;
-  if (b.used < size) b.used = size;
   int ok = put(b);
   pthread_mutex_unlock(&lock);
   if (ok) return (void *)b.at;
-  munmap((void *)b.at, b.room);
+  unmap(b);
   return NULL;
+}
+static int oldest(int hot) {
+  int found = -1;
+  for (int i = 0; i < kKept; i++) if (kept[i].at && (!hot || kept[i].ours) && (found < 0 || kept[i].freed < kept[found].freed)) found = i;
+  return found;
+}
+static Block forget(int i) {
+  Block b = kept[i];
+  kept[i] = (Block){0};
+  kept_bytes -= b.used;
+  hot_bytes -= b.ours;
+  return b;
 }
 /* Whether `p` was one of ours, which is freed then. */
 static int give(void *p) {
@@ -160,27 +198,47 @@ static int give(void *p) {
   if (!found) { pthread_mutex_unlock(&lock); return 0; }
   Block b = *found;
   drop(found);
-  Block old[kKept];
-  int n = 0;
-  if (b.used <= kKeptBytes / 4) {
+  b.freed = ++frees;
+  if (b.used > kKeptBytes / 4) {
     pthread_mutex_unlock(&lock);
-    if (!lend((void *)b.at, b.size)) { munmap((void *)b.at, b.room); return 1; }
-    pthread_mutex_lock(&lock);
-    int at = -1;
-    for (int i = 0; i < kKept; i++) if (!kept[i].at) at = i;
-    /* The oldest go first. They stand in no order, so all go when there is no more place. */
-    if (at < 0 || kept_bytes + b.used > kKeptBytes) {
-      for (int i = 0; i < kKept; i++) if (kept[i].at) { old[n++] = kept[i]; kept[i] = (Block){0}; }
-      kept_bytes = 0;
-      at = 0;
+    unmap(b);
+    return 1;
+  }
+  for (;;) {
+    int free_place = -1;
+    for (int i = 0; i < kKept; i++) if (!kept[i].at) free_place = i;
+    if (free_place >= 0 && kept_bytes + b.used <= kKeptBytes && hot_bytes + b.ours <= kHotBytes) {
+      kept[free_place] = b;
+      kept_bytes += b.used;
+      hot_bytes += b.ours;
+      break;
     }
-    kept[at] = b;
-    kept_bytes += b.used;
-    b.at = 0;
+    /* Lent, the oldest that isn't yet takes no more of the hot ones' room. While it is out of the list, nobody else has it. */
+    int too_hot = kCanLend && free_place >= 0 && kept_bytes + b.used <= kKeptBytes;
+    if (too_hot && !hot_bytes) {
+      pthread_mutex_unlock(&lock);
+      lend((void *)b.at, b.ours);
+      b.ours = 0;
+      pthread_mutex_lock(&lock);
+      continue;
+    }
+    Block old = forget(oldest(too_hot));
+    pthread_mutex_unlock(&lock);
+    if (too_hot) {
+      lend((void *)old.at, old.ours);
+      old.ours = 0;
+    } else unmap(old);
+    pthread_mutex_lock(&lock);
+    if (too_hot) {
+      int at = -1;
+      for (int i = 0; i < kKept; i++) if (!kept[i].at) at = i;
+      if (at >= 0) { kept[at] = old; kept_bytes += old.used; continue; }
+      pthread_mutex_unlock(&lock);
+      unmap(old);
+      pthread_mutex_lock(&lock);
+    }
   }
   pthread_mutex_unlock(&lock);
-  if (b.at) munmap((void *)b.at, b.room);
-  while (n) { n--; munmap((void *)old[n].at, old[n].room); }
   return 1;
 }
 /* What `p` can hold if it is one of ours, or 0. */
@@ -199,9 +257,9 @@ void nosferatab_large_rest(void) {
   pthread_mutex_lock(&lock);
   memcpy(old, kept, sizeof old);
   memset(kept, 0, sizeof kept);
-  kept_bytes = 0;
+  kept_bytes = hot_bytes = 0;
   pthread_mutex_unlock(&lock);
-  for (int i = 0; i < kKept; i++) if (old[i].at) munmap((void *)old[i].at, old[i].room);
+  for (int i = 0; i < kKept; i++) if (old[i].at) unmap(old[i]);
 }
 size_t nosferatab_large_bytes(void) { return large_bytes; }
 
@@ -239,27 +297,21 @@ void *memalign(size_t align, size_t size) { return aligned_alloc(align, size); }
 static void *grow_ours(void *old, size_t have, size_t size, int *moved) {
   *moved = 0;
   if (size >= kLarge / 2) {
-    size_t to = whole(size), cut = 0, room = 0, from = 0, until = 0;
+    size_t to = whole(size);
+    Block b;
     pthread_mutex_lock(&lock);
-    Block *b = find((uintptr_t)old);
-    if (to <= b->room) {
-      large_bytes += to - b->size;
-      from = b->size;
-      until = b->used < to ? b->used : to;
-      if (b->used < to) b->used = to;
-      else if (!kCanLend && b->used > to + to / 4) { cut = b->used; b->used = to; }
-      b->size = to;
-      room = 1;
-    }
+    b = *find((uintptr_t)old);
     pthread_mutex_unlock(&lock);
-    /* What a list no longer needs goes back, but its addresses stay. */
-    if (cut) mmap((char *)old + to, cut - to, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
-    if (room && kCanLend) {
-      if (to < from) (void)lend((char *)old + to, from - to);
-      /* These pages were lent when the block was smaller. If that fails they still can be written to. */
-      else if (until > from) (void)take_back((char *)old + from, until - from);
+    if (to <= b.room) {
+      /* Only the caller has this block, so nobody else changes its entry. But the entry may move. */
+      fit(&b, to);
+      pthread_mutex_lock(&lock);
+      Block *at = find((uintptr_t)old);
+      large_bytes += to - at->size;
+      *at = b;
+      pthread_mutex_unlock(&lock);
+      return old;
     }
-    if (room) return old;
   }
   void *p = malloc(size);
   if (!p) return NULL;
