@@ -3,19 +3,21 @@
 // tools/css-computed.txt to engine/style/computed_table.blood, which the tests compare with.
 // Needs Playwright with Chromium.
 //   node tools/css-computed.js && python3 tools/gen-css.py
-const { chromium } = require("playwright");
+const { launch } = require('./pinned.js');
 const fs = require("fs");
 
 const linesOf = file => fs.readFileSync(file, "utf8").split("\n").filter(l => l && l[0] != "#");
 // `transform` prints a matrix, which needs a box.
-const later = /^transform\|/;
-const cases = [...linesOf("tools/css-golden.txt"), ...linesOf("tools/css-computed.txt")].filter(l => !later.test(l));
+const later = /^(-webkit-)?transform\|/;
+// Chromium 161 itself crashes when it computes these.
+const crashes = /^position-try-fallbacks\|flip-start flip-inline flip-y|^background\|.*(border-area text|text border-area)/;
+const cases = [...linesOf("tools/css-golden.txt"), ...linesOf("tools/css-computed.txt")].filter(l => !later.test(l) && !crashes.test(l));
 
 // Shorthands where nothing is set.
 const names = linesOf("tools/css-grammar.txt").filter(l => /^-?[a-z]/.test(l)).flatMap(l => l.split(":")[0].split(/, */));
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   // Without a box, nothing answers with a used value.
   await page.setContent("<!doctype html><div style='display:none'><span></span><div id=a>");

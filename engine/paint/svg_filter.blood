@@ -1,0 +1,393 @@
+/// `filter` elements, after Blink's `core/svg/graphics/filters/svg_filter_builder.cc` and
+/// `platform/graphics/filters/fe_*.cc`.
+namespace nt.paint
+
+/// Steps that a page's filter may take when each one is worked out for every other that uses it.
+priv const MAX_FILTER_WORK: u64 = 512
+
+priv const MAX_FILTER_STEPS: u32 = 1000
+
+/// A step whose result later ones can use.
+@derive(Copy)
+priv struct FilterStep {
+    /// 0 for what is drawn, else one more than the place of a node.
+    node: u32
+    /// Whether its colors are linear light.
+    linear: bool
+    area: RectF
+}
+
+/// The nodes of a filter in the words of `FILTER_GRAPH`.
+priv struct Graph { words: Vec<u32>, work: Vec<u64>, count: u32, whole: RectF, source: FilterStep }
+
+/// What `filter` does to an element of an `svg`.
+priv enum SvgFilter {
+    Nothing
+    /// It draws nothing at all.
+    Hides
+    Nodes(Vec<u32>)
+    Functions
+}
+
+priv fn svg_filter_of(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace
+    box: Option<nt.svg.Bounds>
+) -> SvgFilter needs { nt.text.Shaper } {
+    let url: Option<str> = .None
+    {
+        let .Some(v) = rare_value(styles, id, nt.css.prop.FILTER) else { return .Nothing }
+        if v.is_kw(nt.css.kw.NONE) { return .Nothing }
+        for i in 0..part_count(v) {
+            if part(v, i) is .Url(u) {
+                if part_count(v) > 1 {
+                    ledger.note(.Paint, .Visual, "svg.filter", node)
+                    return .Nothing
+                }
+                url = .Some(u.clone())
+            }
+        }
+    }
+    let .Some(u) = url else { return .Functions }
+    let .Some(filter) = w.find(page, u) else { return .Nothing }
+    if page.doc.node(filter).name != nt.base.names.FILTER || page.doc.node(filter).ns != .Svg { return .Nothing }
+    let own = w.style_anywhere(page, mut styles, mut ledger, filter)
+    let b = box ?? nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let on_box = (page.doc.shown(filter, nt.base.names.FILTER_UNITS) ?? "") != "userSpaceOnUse"
+    let whole = resource_area(page, styles, own, filter, space, b, on_box, [-0.1, -0.1, 1.2, 1.2])
+    if !(whole.w > 0.0 && whole.h > 0.0) { return .Hides }
+    let g = Graph { words: [], work: [], count: 0, whole, source: FilterStep { node: 0, linear: false, area: whole } }
+    let inside = FilterSpace { space, box: b, by_box: (page.doc.shown(filter, nt.base.names.PRIMITIVE_UNITS) ?? "") == "objectBoundingBox" }
+    let names: Vec<(str, FilterStep)> = []
+    let last: Option<FilterStep> = .None
+    let n = page.doc.node(filter).first
+    while !n.is_none() {
+        let at = n
+        n = page.doc.node(at).next
+        if page.doc.kind(at) != .Element || page.doc.node(at).ns != .Svg || !page.names.text(page.doc.node(at).name).starts_with("fe") { continue }
+        let made = primitive(page, mut styles, mut w, mut ledger, at, inside, mut g, last, names)
+        if g.work.len() != 0 && g.work[g.work.len() - 1] > MAX_FILTER_WORK || g.count > MAX_FILTER_STEPS || w.list.view_of().len() > MAX_SVG_BYTES {
+            ledger.note(.Paint, .Visual, "svg.filter", node)
+            return .Nothing
+        }
+        if page.doc.shown(at, nt.base.names.RESULT) is .Some(name) && !name.is_empty() { names.push((name.to_owned(), made)) }
+        last = .Some(made)
+    }
+    let .Some(end) = last else { return .Hides }
+    let _shown = g.in_space(end, false)
+    if g.count == 0 { return .Nothing }
+    .Nodes(move g.words)
+}
+
+/// The x y w h of a `mask` or `filter`, of which `usual` stands in for what it doesn't say, in shares of the
+/// box or of the view.
+priv fn resource_area(
+    page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, b: nt.svg.Bounds, on_box: bool, usual: [f32; 4]
+) -> RectF {
+    let sides = if on_box { SvgSpace { w: 1.0, h: 1.0, ..space } } else { space }
+    let x = attr_length(page, styles, id, node, nt.base.names.X, sides.w) ?? usual[0] * sides.w
+    let y = attr_length(page, styles, id, node, nt.base.names.Y, sides.h) ?? usual[1] * sides.h
+    let w = attr_length(page, styles, id, node, nt.base.names.WIDTH, sides.w) ?? usual[2] * sides.w
+    let h = attr_length(page, styles, id, node, nt.base.names.HEIGHT, sides.h) ?? usual[3] * sides.h
+    if !on_box { return RectF { x, y, w, h } }
+    let (across, down) = (b.x1 - b.x0, b.y1 - b.y0)
+    RectF { x: b.x0 + x * across, y: b.y0 + y * down, w: w * across, h: h * down }
+}
+
+/// What lengths in a filter refer to.
+@derive(Copy)
+priv struct FilterSpace { space: SvgSpace, box: nt.svg.Bounds, by_box: bool }
+
+priv fn FilterSpace.across(s: FilterSpace, v: f32) -> f32 { if s.by_box { v * (s.box.x1 - s.box.x0) } else { v } }
+priv fn FilterSpace.down(s: FilterSpace, v: f32) -> f32 { if s.by_box { v * (s.box.y1 - s.box.y0) } else { v } }
+
+// Nodes
+
+priv fn Graph.node(mut g: Graph, kind: u32, a: FilterStep, b: FilterStep, area: RectF, linear: bool, values: [f32]) -> FilterStep {
+    g.start(kind, a, b, area)
+    for v in values { g.words.push(tame(v)) }
+    FilterStep { node: g.count, linear, area }
+}
+
+/// The caller adds the values.
+priv fn Graph.start(mut g: Graph, kind: u32, a: FilterStep, b: FilterStep, area: RectF) {
+    let cost: u64 = 1
+    for s in [a, b] { if s.node != 0 { cost += g.work[(s.node - 1).to_u64()] } }
+    g.work.push(std.num.min(cost, MAX_FILTER_WORK + 1))
+    for v in [kind, a.node, b.node] { g.words.push(v) }
+    for v in [area.x, area.y, area.w, area.h] { g.words.push(tame(v)) }
+    g.count += 1
+}
+
+/// The raster refuses a list that has a value without an end.
+priv fn tame(v: f32) -> u32 { if v != v { 0.0f32.to_bits() } else { minf(maxf(v, -16777216.0), 33554432.0).to_bits() } }
+
+/// PaintFilterBuilder's TransformInterpolationSpace.
+priv fn Graph.in_space(mut g: Graph, s: FilterStep, linear: bool) -> FilterStep {
+    if s.linear == linear { return s }
+    g.node(if linear { GRAPH_TO_LINEAR } else { GRAPH_TO_SRGB }, s, g.source, s.area, linear, [])
+}
+
+/// What `in` names, or the result of the step before.
+priv fn input(page: SvgPage, node: nt.base.NodeId, name: nt.base.Atom, mut g: Graph, last: Option<FilterStep>, names: [(str, FilterStep)]) -> FilterStep {
+    let before = last ?? g.source
+    let .Some(t) = page.doc.shown(node, name) else { return before }
+    if t == "SourceGraphic" { return g.source }
+    if t == "SourceAlpha" {
+        let m: [f32; 20] = [0.0; 20]
+        m[18] = 1.0
+        return g.node(GRAPH_MATRIX, g.source, g.source, g.whole, false, m)
+    }
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if names[i].0 == t { return names[i].1 }
+    }
+    before
+}
+
+/// One or two numbers, of which the second repeats the first.
+priv fn number_pair(page: SvgPage, node: nt.base.NodeId, name: nt.base.Atom, usual: f32) -> [f32; 2] {
+    let .Some(t) = page.doc.shown(node, name) else { return [usual, usual] }
+    let s = nt.svg.Scan.new(t)
+    s.skip_space()
+    let a = s.item() ?? usual
+    [a, s.item() ?? a]
+}
+
+priv fn number_attr(page: SvgPage, node: nt.base.NodeId, name: nt.base.Atom, usual: f32) -> f32 { number_pair(page, node, name, usual)[0] }
+
+priv fn numbers(text: view str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let s = nt.svg.Scan.new(text)
+    s.skip_space()
+    while !s.is_done() && out.len() < 1024 {
+        let .Some(v) = s.item() else { break }
+        out.push(v)
+    }
+    out
+}
+
+/// The part of the whole that a step draws in: FilterEffect::DetermineFilterPrimitiveSubregion.
+priv fn step_area(page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, at: FilterSpace, whole: RectF, inputs: [FilterStep]) -> RectF {
+    let r = whole
+    for i in 0..inputs.len() { r = if i == 0 { inputs[0].area } else { r.union(inputs[i].area) } }
+    if page.doc.node(node).name == nt.base.names.FE_TILE { r = whole }
+    let sides = if at.by_box { SvgSpace { w: 1.0, h: 1.0, ..at.space } } else { at.space }
+    if attr_length(page, styles, id, node, nt.base.names.X, sides.w) is .Some(v) { r.x = at.across(v) + if at.by_box { at.box.x0 } else { 0.0 } }
+    if attr_length(page, styles, id, node, nt.base.names.Y, sides.h) is .Some(v) { r.y = at.down(v) + if at.by_box { at.box.y0 } else { 0.0 } }
+    if attr_length(page, styles, id, node, nt.base.names.WIDTH, sides.w) is .Some(v) { r.w = at.across(v) }
+    if attr_length(page, styles, id, node, nt.base.names.HEIGHT, sides.h) is .Some(v) { r.h = at.down(v) }
+    let (x, y) = (maxf(r.x, whole.x), maxf(r.y, whole.y))
+    RectF { x, y, w: maxf(minf(r.x + r.w, whole.x + whole.w) - x, 0.0), h: maxf(minf(r.y + r.h, whole.y + whole.h) - y, 0.0) }
+}
+
+priv fn flood_of(styles: nt.style.Styles, id: nt.base.StyleId) -> ColorF {
+    let color = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    if rare_value(styles, id, nt.css.prop.FLOOD_COLOR) is .Some(v) { color = color_in(styles, id, v) ?? color }
+    if rare_value(styles, id, nt.css.prop.FLOOD_OPACITY) is .Some(v) && number_in(v) is .Some(x) { color.a *= std.num.clamp(x, 0.0, 1.0).to_f32() }
+    color
+}
+
+priv fn to_light(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v.to_f64() + 0.055) / 1.055, 2.4).to_f32() }
+}
+
+/// Adds the nodes for one `fe` element.
+priv fn primitive(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, at: FilterSpace, mut g: Graph
+    last: Option<FilterStep>, names: [(str, FilterStep)]
+) -> FilterStep needs { nt.text.Shaper } {
+    let id = w.style_anywhere(page, mut styles, mut ledger, node)
+    let linear = inherited_kw(styles, id, nt.css.prop.COLOR_INTERPOLATION_FILTERS) != nt.css.kw.SRGB
+    let tag = page.doc.node(node).name
+    if tag == nt.base.names.FE_FLOOD {
+        let c = flood_of(styles, id)
+        return g.node(GRAPH_FLOOD, g.source, g.source, step_area(page, styles, id, node, at, g.whole, []), false, [c.r, c.g, c.b, c.a])
+    }
+    if tag == nt.base.names.FE_TURBULENCE {
+        let area = step_area(page, styles, id, node, at, g.whole, [])
+        let f = number_pair(page, node, nt.base.names.BASE_FREQUENCY, 0.0)
+        let octaves = std.num.clamp(number_attr(page, node, nt.base.names.NUM_OCTAVES, 1.0), 0.0, 9.0)
+        let stitches = (page.doc.shown(node, nt.base.names.STITCH_TILES) ?? "") == "stitch"
+        let noise: f32 = if (page.doc.shown(node, nt.base.names.TYPE) ?? "") == "fractalNoise" { 1.0 } else { 0.0 }
+        let size: [f32; 2] = if stitches { [std.num.clamp(area.w, 0.0, 65536.0).round(), std.num.clamp(area.h, 0.0, 65536.0).round()] } else { [0.0, 0.0] }
+        if f[0] < 0.0 || f[1] < 0.0 { return g.node(GRAPH_FLOOD, g.source, g.source, area, false, [0.0, 0.0, 0.0, 0.0]) }
+        return g.node(GRAPH_NOISE, g.source, g.source, area, linear, [noise, f[0], f[1], octaves.floor(), number_attr(page, node, nt.base.names.SEED, 0.0), size[0], size[1]])
+    }
+    if tag == nt.base.names.FE_MERGE {
+        let parts: Vec<FilterStep> = []
+        let n = page.doc.node(node).first
+        while !n.is_none() {
+            if page.doc.kind(n) == .Element && page.doc.node(n).name == nt.base.names.FE_MERGE_NODE {
+                let s = input(page, n, nt.base.names.IN, mut g, last, names)
+                parts.push(g.in_space(s, linear))
+            }
+            n = page.doc.node(n).next
+        }
+        let area = step_area(page, styles, id, node, at, g.whole, parts)
+        if parts.len() == 0 { return g.node(GRAPH_FLOOD, g.source, g.source, area, false, [0.0, 0.0, 0.0, 0.0]) }
+        let below = parts[0]
+        for i in 1..parts.len() { below = g.node(GRAPH_MERGE, below, parts[i], area, linear, []) }
+        return if parts.len() == 1 { g.node(GRAPH_OFFSET, below, g.source, area, linear, [0.0, 0.0]) } else { below }
+    }
+    let first = input(page, node, nt.base.names.IN, mut g, last, names)
+    // Moving pixels leaves their colors alone.
+    if tag == nt.base.names.FE_OFFSET {
+        let area = step_area(page, styles, id, node, at, g.whole, [first])
+        let (dx, dy) = (at.across(number_attr(page, node, nt.base.names.DX, 0.0)), at.down(number_attr(page, node, nt.base.names.DY, 0.0)))
+        return g.node(GRAPH_OFFSET, first, g.source, area, first.linear, [dx, dy])
+    }
+    if tag == nt.base.names.FE_TILE {
+        let area = step_area(page, styles, id, node, at, g.whole, [first])
+        if !(first.area.w > 0.0 && first.area.h > 0.0) { return first }
+        return g.node(GRAPH_TILE, first, g.source, area, first.linear, [first.area.x, first.area.y, first.area.w, first.area.h])
+    }
+    if tag == nt.base.names.FE_COMPOSITE || tag == nt.base.names.FE_BLEND || tag == nt.base.names.FE_DISPLACEMENT_MAP {
+        let second = input(page, node, nt.base.names.IN2, mut g, last, names)
+        let area = step_area(page, styles, id, node, at, g.whole, [first, second])
+        let a = g.in_space(first, linear)
+        let b = g.in_space(second, linear)
+        if tag == nt.base.names.FE_BLEND {
+            let mode = blend_named(page.doc.shown(node, nt.base.names.MODE) ?? "")
+            return g.node(GRAPH_BLEND, b, a, area, linear, [mode.to_f32()])
+        }
+        if tag == nt.base.names.FE_DISPLACEMENT_MAP {
+            let scale = at.across(number_attr(page, node, nt.base.names.SCALE, 0.0))
+            let x = channel_named(page.doc.shown(node, nt.base.names.X_CHANNEL_SELECTOR) ?? "")
+            let y = channel_named(page.doc.shown(node, nt.base.names.Y_CHANNEL_SELECTOR) ?? "")
+            return g.node(GRAPH_DISPLACE, b, a, area, linear, [scale, x, y])
+        }
+        let how: f32 = match page.doc.shown(node, nt.base.names.OPERATOR) ?? "" {
+            "in" => 1.0
+            "out" => 2.0
+            "atop" => 3.0
+            "xor" => 4.0
+            "lighter" => 5.0
+            "arithmetic" => {
+                let k: [f32; 4] = [0.0; 4]
+                for (i, name) in [(0u64, nt.base.names.K1), (1u64, nt.base.names.K2), (2u64, nt.base.names.K3), (3u64, nt.base.names.K4)] { k[i] = number_attr(page, node, name, 0.0) }
+                return g.node(GRAPH_ARITHMETIC, b, a, area, linear, k)
+            }
+            _ => 0.0
+        }
+        return g.node(GRAPH_COMPOSITE, b, a, area, linear, [how])
+    }
+    let area = step_area(page, styles, id, node, at, g.whole, [first])
+    if tag == nt.base.names.FE_GAUSSIAN_BLUR {
+        let s = number_pair(page, node, nt.base.names.STD_DEVIATION, 0.0)
+        let a = g.in_space(first, linear)
+        return g.node(GRAPH_BLUR, a, g.source, area, linear, [maxf(at.across(s[0]), 0.0), maxf(at.down(s[1]), 0.0)])
+    }
+    if tag == nt.base.names.FE_DROP_SHADOW {
+        let s = number_pair(page, node, nt.base.names.STD_DEVIATION, 2.0)
+        let c = flood_of(styles, id)
+        if linear { c = ColorF { r: to_light(c.r), g: to_light(c.g), b: to_light(c.b), a: c.a } }
+        let (dx, dy) = (at.across(number_attr(page, node, nt.base.names.DX, 2.0)), at.down(number_attr(page, node, nt.base.names.DY, 2.0)))
+        let a = g.in_space(first, linear)
+        return g.node(GRAPH_SHADOW, a, g.source, area, linear, [dx, dy, maxf(at.across(s[0]), 0.0), maxf(at.down(s[1]), 0.0), c.r, c.g, c.b, c.a])
+    }
+    if tag == nt.base.names.FE_MORPHOLOGY {
+        let r = number_pair(page, node, nt.base.names.RADIUS, 0.0)
+        let grows: f32 = if (page.doc.shown(node, nt.base.names.OPERATOR) ?? "") == "dilate" { 1.0 } else { 0.0 }
+        let a = g.in_space(first, linear)
+        return g.node(GRAPH_MORPH, a, g.source, area, linear, [grows, maxf(at.across(r[0]), 0.0), maxf(at.down(r[1]), 0.0)])
+    }
+    if tag == nt.base.names.FE_COLOR_MATRIX {
+        let v = numbers(page.doc.shown(node, nt.base.names.VALUES) ?? "")
+        let m = slope_matrix(1.0, 0.0)
+        match page.doc.shown(node, nt.base.names.TYPE) ?? "matrix" {
+            "saturate" => if v.len() == 1 { m = gray_matrix(v[0], 0.213, 0.787, 0.715, 0.285) }
+            "hueRotate" => if v.len() == 1 { m = hue_matrix(v[0].to_f64()) }
+            "luminanceToAlpha" => {
+                m = [0.0; 20]
+                m[15] = 0.2125
+                m[16] = 0.7154
+                m[17] = 0.0721
+            }
+            _ => if v.len() == 20 { for i in 0..20 { m[i] = v[i] } }
+        }
+        let a = g.in_space(first, linear)
+        return g.node(GRAPH_MATRIX, a, g.source, area, linear, m)
+    }
+    if tag == nt.base.names.FE_COMPONENT_TRANSFER {
+        let a = g.in_space(first, linear)
+        g.start(GRAPH_TABLE, a, g.source, area)
+        for name in [nt.base.names.FE_FUNC_R, nt.base.names.FE_FUNC_G, nt.base.names.FE_FUNC_B, nt.base.names.FE_FUNC_A] {
+            // The last one counts.
+            let which = nt.base.NodeId.none()
+            let n = page.doc.node(node).first
+            while !n.is_none() {
+                if page.doc.kind(n) == .Element && page.doc.node(n).name == name { which = n }
+                n = page.doc.node(n).next
+            }
+            push_table(page, which, mut g.words)
+        }
+        return FilterStep { node: g.count, linear, area }
+    }
+    // Light, images and convolution pass on what they get.
+    ledger.note(.Paint, .Visual, "svg.filter", node)
+    first
+}
+
+/// The 256 values of a transfer function, four in a word: FEComponentTransfer's GetValues.
+priv fn push_table(page: SvgPage, node: nt.base.NodeId, mut out: Vec<u32>) {
+    let kind = if node.is_none() { "" } else { (page.doc.shown(node, nt.base.names.TYPE) ?? "").to_owned() }
+    let list = if kind == "table" || kind == "discrete" { numbers(page.doc.shown(node, nt.base.names.TABLE_VALUES) ?? "") } else { Vec<f32>.new() }
+    let set: [f64; 5] = [1.0, 0.0, 1.0, 1.0, 0.0]
+    if !node.is_none() {
+        for (i, name) in [
+            (0u64, nt.base.names.SLOPE), (1u64, nt.base.names.INTERCEPT), (2u64, nt.base.names.AMPLITUDE), (3u64, nt.base.names.EXPONENT), (4u64, nt.base.names.OFFSET)
+        ] { set[i] = number_attr(page, node, name, set[i].to_f32()).to_f64() }
+    }
+    let n = list.len()
+    let four: u32 = 0
+    for i in 0u32..256 {
+        let x = i.to_f64() / 255.0
+        let y = x
+        if kind == "table" && n != 0 {
+            let k = std.num.min((x * (n - 1).to_f64()).to_u64(), n - 1)
+            let from = list[k].to_f64()
+            let to = list[std.num.min(k + 1, n - 1)].to_f64()
+            y = from + (n - 1).to_f64() * (x - k.to_f64() / std.num.max((n - 1).to_f64(), 1.0)) * (to - from)
+        } else if kind == "discrete" && n != 0 { y = list[std.num.min((x * n.to_f64()).to_u64(), n - 1)].to_f64() }
+        else if kind == "linear" { y = set[0] * x + set[1] }
+        else if kind == "gamma" { y = set[2] * std.f64.pow(x, set[3]) + set[4] }
+        // What is no number counts as 0.
+        let v: u32 = if y >= 1.0 { 255 } else if y > 0.0 { (y * 255.0).to_u32() } else { 0 }
+        four |= v << (i % 4 * 8)
+        if i % 4 == 3 {
+            out.push(four)
+            four = 0
+        }
+    }
+}
+
+priv fn channel_named(name: view str) -> f32 {
+    match name {
+        "R" => 0.0
+        "G" => 1.0
+        "B" => 2.0
+        _ => 3.0
+    }
+}
+
+priv fn blend_named(name: view str) -> u32 {
+    match name {
+        "multiply" => BLEND_MULTIPLY
+        "screen" => BLEND_SCREEN
+        "overlay" => BLEND_OVERLAY
+        "darken" => BLEND_DARKEN
+        "lighten" => BLEND_LIGHTEN
+        "color-dodge" => BLEND_COLOR_DODGE
+        "color-burn" => BLEND_COLOR_BURN
+        "hard-light" => BLEND_HARD_LIGHT
+        "soft-light" => BLEND_SOFT_LIGHT
+        "difference" => BLEND_DIFFERENCE
+        "exclusion" => BLEND_EXCLUSION
+        "hue" => BLEND_HUE
+        "saturation" => BLEND_SATURATION
+        "color" => BLEND_COLOR
+        "luminosity" => BLEND_LUMINOSITY
+        _ => BLEND_NORMAL
+    }
+}

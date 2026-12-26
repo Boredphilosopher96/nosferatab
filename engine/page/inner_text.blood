@@ -1,0 +1,208 @@
+/// `innerText`, after Blink's ElementInnerTextCollector (core/editing/element_inner_text.cc). It needs
+/// current styles, but no layout.
+namespace nt.page
+
+/// Elements nested deeper than this have no boxes.
+priv const MAX_TEXT_DEPTH: u32 = 512
+
+/// The text so far, and the line breaks that are due once more follows.
+struct Reader {
+    out: str
+    breaks: u32
+}
+
+fn Reader.push(mut r: Reader, text: view str) {
+    if text.is_empty() { return }
+    for _ in 0..r.breaks { r.out.push("\n") }
+    r.breaks = 0
+    r.out.push(text)
+}
+
+/// Line breaks at the start don't count.
+fn Reader.need_breaks(mut r: Reader, count: u32) { if !r.out.is_empty() { r.breaks = std.num.max(r.breaks, count) } }
+
+/// The text of an element as a reader sees it, whether or not it is scrolled or clipped away.
+pub fn Page.inner_text(mut p: Page, n: nt.base.NodeId) -> str needs { nt.text.Shaper } {
+    p.bring_to(.Layout)
+    let at = n
+    while !at.is_none() && p.doc.kind(at) == .Element {
+        if is_locked(p, at) { return "" }
+        // A closed drop-down list shows its options nowhere.
+        if at != n && p.doc.is_html(at, nt.base.names.SELECT) && !p.doc.is_list_box(at) { return all_text(p.doc, n) }
+        at = p.doc.flat_parent(at)
+    }
+    let display = p.styles.box_of(p.styles.of(n)).display
+    if p.doc.node(n).flags & nt.dom.CONNECTED == 0 || p.styles.of(n) == nt.style.HIDDEN || display == .None { return all_text(p.doc, n) }
+
+    if direct_text(p, n) is .Some(text) { return text }
+    boxed_text(mut p, n)
+}
+
+/// The text by way of boxes, which answers for every element that has a style.
+priv fn boxed_text(mut p: Page, n: nt.base.NodeId) -> str needs { nt.text.Shaper } {
+    let display = p.styles.box_of(p.styles.of(n)).display
+    // White space collapses within a block, so the boxes start at the nearest one. What follows
+    // a group of rows matters too.
+    let block = n
+    while true {
+        let up = p.doc.flat_parent(block)
+        if !(p.styles.box_of(p.styles.of(block)).display is .Inline | .Contents | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup) || up.is_none() || p.doc.kind(up) != .Element { break }
+        block = up
+    }
+    let t = nt.layout.plain_text(p.doc, mut p.styles, p.images, block)
+    if t.box_of(n).is_none() && display != .Contents { return all_text(p.doc, n) }
+    let r = Reader { out: "", breaks: 0 }
+    if p.doc.is_html(n, nt.base.names.SELECT) { read_options(p, n, mut r) }
+    else if p.doc.is_html(n, nt.base.names.OPTION) { r.push(p.doc.option_text(n)) }
+    else { read_children(p, t, n, mut r, 0) }
+    r.out
+}
+
+/// Whether the content of the element, or the element as a part of its closed `details`, is skipped.
+/// DisplayLockUtilities::LockedInclusiveAncestorPreventingPaint for one step.
+priv fn is_locked(p: Page, n: nt.base.NodeId) -> bool {
+    if p.doc.kind(n) == .Element && p.styles.hides_content(p.styles.of(n)) { return true }
+    let up = p.doc.node(n).parent
+    if up.is_none() || !p.doc.is_html(up, nt.base.names.DETAILS) { return false }
+    let .Some(content) = p.styles.pseudo_of(up, .DetailsContent) else { return false }
+    if !p.styles.hides_content(content) { return false }
+    let first = p.doc.node(up).first
+    while !first.is_none() && !p.doc.is_html(first, nt.base.names.SUMMARY) { first = p.doc.node(first).next }
+    first != n
+}
+
+priv fn read_children(p: Page, t: nt.layout.PlainText, n: nt.base.NodeId, mut r: Reader, depth: u32) {
+    if depth >= MAX_TEXT_DEPTH { return }
+    let at = p.doc.node(n).first
+    while !at.is_none() {
+        read(p, t, at, mut r, depth)
+        at = p.doc.node(at).next
+    }
+}
+
+/// The "rendered text collection steps" of HTML.
+priv fn read(p: Page, t: nt.layout.PlainText, n: nt.base.NodeId, mut r: Reader, depth: u32) {
+    let kind = p.doc.kind(n)
+    if kind != .Element && kind != .Text || is_locked(p, n) { return }
+    let box = t.box_of(n)
+    if kind == .Text {
+        if box.is_none() || p.styles.text_of(t.boxes.get(box).style).visibility != .Visible { return }
+        let text = ""
+        t.push(n, mut text)
+        r.push(text)
+        return
+    }
+    if box.is_none() || p.styles.text_of(p.styles.of(n)).visibility != .Visible { return read_children(p, t, n, mut r, depth + 1) }
+    if p.doc.is_html(n, nt.base.names.SELECT) { return read_options(p, n, mut r) }
+    if p.doc.is_html(n, nt.base.names.OPTION) { return read_option(p, n, mut r) }
+    if p.doc.is_html(n, nt.base.names.BR) {
+        r.push("\n")
+        return
+    }
+    if p.doc.node(n).ns == .Svg { return read_drawing(p, n, mut r, depth) }
+    let row = t.boxes.get(box)
+    let display = p.styles.box_of(row.style).display
+    let around: u32 = match display {
+        .TableCell | .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => 0
+        _ => if p.doc.is_html(n, nt.base.names.P) { 2 } else if row.has(nt.layout.INLINE_LEVEL) { 0 } else { 1 }
+    }
+    r.need_breaks(around)
+    read_children(p, t, n, mut r, depth + 1)
+    r.need_breaks(around)
+    if display == .TableCell && !row.next.is_none() { r.push("\t") }
+    if display == .TableRow && has_row_after(p, t.boxes, box) { r.push("\n") }
+}
+
+/// The texts of a drawing, each a block of its own. What `defs` holds counts too.
+priv fn read_drawing(p: Page, top: nt.base.NodeId, mut r: Reader, depth: u32) {
+    if depth >= MAX_TEXT_DEPTH { return }
+    let at = p.doc.node(top).first
+    while !at.is_none() {
+        let e = p.doc.node(at)
+        if e.kind == .Element && e.ns == .Svg && p.styles.box_of(p.styles.of(at)).display != .None {
+            if e.name == nt.base.names.TEXT {
+                let line = ""
+                let has_space = true
+                read_svg_text(p, at, mut line, mut has_space, 0)
+                let end = if has_space && line.ends_with(" ") { line.len() - 1 } else { line.len() }
+                r.need_breaks(1)
+                r.push(line[..end])
+                r.need_breaks(1)
+            } else { read_drawing(p, at, mut r, depth + 1) }
+        }
+        at = e.next
+    }
+}
+
+/// `has_space` says that white space at this place would vanish.
+priv fn read_svg_text(p: Page, n: nt.base.NodeId, mut line: str, mut has_space: bool, depth: u32) {
+    if depth >= MAX_TEXT_DEPTH { return }
+    let text = p.styles.text_of(p.styles.of(n))
+    let keeps = !(text.white_space is .Normal | .NoWrap)
+    let at = p.doc.node(n).first
+    while !at.is_none() {
+        let kind = p.doc.kind(at)
+        if kind == .Text && text.visibility == .Visible {
+            for c in p.doc.text(at).chars() {
+                let is_space = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+                if is_space && !keeps {
+                    if !has_space { line.push(" ") }
+                    has_space = true
+                    continue
+                }
+                has_space = false
+                line.push_char(c)
+            }
+        }
+        if kind == .Element && p.styles.box_of(p.styles.of(at)).display != .None {
+            let name = p.doc.node(at).name
+            if name == nt.base.names.TSPAN || name == nt.base.names.TEXT_PATH || name == nt.base.names.A { read_svg_text(p, at, mut line, mut has_space, depth + 1) }
+        }
+        at = p.doc.node(at).next
+    }
+}
+
+/// Whether a table goes on after this row. ShouldEmitNewlineForTableRow.
+priv fn has_row_after(p: Page, boxes: nt.layout.Boxes, row: nt.layout.BoxId) -> bool {
+    if !boxes.get(row).next.is_none() { return true }
+    let section = boxes.get(boxes.get(row).parent).next
+    while !section.is_none() {
+        let s = boxes.get(section)
+        if p.styles.box_of(s.style).display is .TableRowGroup | .TableHeaderGroup | .TableFooterGroup && !s.first.is_none() { return true }
+        section = s.next
+    }
+    false
+}
+
+priv fn read_option(p: Page, n: nt.base.NodeId, mut r: Reader) {
+    r.need_breaks(1)
+    r.push(p.doc.option_text(n))
+    r.need_breaks(1)
+}
+
+/// All options of a `select` or `optgroup`, shown or not.
+priv fn read_options(p: Page, top: nt.base.NodeId, mut r: Reader) {
+    let at = p.doc.next_in(top, top)
+    while !at.is_none() {
+        if p.doc.is_html(at, nt.base.names.OPTION) {
+            read_option(p, at, mut r)
+            at = p.doc.next_after(at, top)
+        } else if p.doc.is_html(at, nt.base.names.OPTGROUP) {
+            r.need_breaks(1)
+            if !p.doc.is_html(top, nt.base.names.OPTGROUP) { read_options(p, at, mut r) }
+            r.need_breaks(1)
+            at = p.doc.next_after(at, top)
+        } else { at = p.doc.next_in(at, top) }
+    }
+}
+
+/// `textContent`, for what isn't rendered.
+priv fn all_text(doc: nt.dom.Doc, top: nt.base.NodeId) -> str {
+    let out = ""
+    let at = doc.next_in(top, top)
+    while !at.is_none() {
+        if doc.kind(at) == .Text { out.push(doc.text(at)) }
+        at = doc.next_in(at, top)
+    }
+    out
+}

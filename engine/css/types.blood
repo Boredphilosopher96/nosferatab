@@ -3,15 +3,15 @@ namespace nt.css
 
 // What a number may measure. A type accepts any of several.
 priv const M_NUMBER: u16 = 1
-priv const M_LENGTH: u16 = 2
-priv const M_PERCENT: u16 = 4
+const M_LENGTH: u16 = 2
+const M_PERCENT: u16 = 4
 priv const M_ANGLE: u16 = 8
 priv const M_TIME: u16 = 16
 priv const M_RESOLUTION: u16 = 32
 priv const M_FLEX: u16 = 64
 priv const M_INTEGER: u16 = 128
 /// A plain 0 counts as a length or an angle.
-priv const M_ZERO: u16 = 256
+const M_ZERO: u16 = 256
 /// Any plain number counts as px.
 priv const M_BARE: u16 = 512
 /// It then prints without the unit, as SVG properties do.
@@ -118,6 +118,7 @@ priv fn accepts(mask: u16, k: Kind) -> bool {
         .Time => M_TIME
         .Resolution => M_RESOLUTION
         .Flex => M_FLEX
+        .AnglePercent => return mask & M_ANGLE != 0 && mask & M_PERCENT != 0
         .LengthPercent => return mask & M_LENGTH != 0 && mask & M_PERCENT != 0
         .Frequency | .Invalid => return false
     }
@@ -130,7 +131,10 @@ pub fn read_num(mut r: Reader, mask: u16, low: u16) -> Option<Value> {
     let k = r.now
     if k.kind == .Function {
         let v = read_math(mut r)?
-        return if accepts(mask, kind_of(v)) { .Some(move v) } else { .None }
+        let kind = kind_of(v)
+        // Fractions of the free space take no part in math.
+        if kind == .Flex { return .None }
+        return if accepts(mask, kind) || mask & M_SVG != 0 && kind == .Number { .Some(move v) } else { .None }
     }
     let unit = match k.kind {
         .Number => {
@@ -149,7 +153,8 @@ pub fn read_num(mut r: Reader, mask: u16, low: u16) -> Option<Value> {
     if k.kind != .Number && !accepts(mask, unit.kind()) { return .None }
     if low > 0 && k.num < (low - 1).to_f64() { return .None }
     r.step()
-    .Some(Value.num(k.num, unit))
+    // CSSNumericLiteralValue::Create holds integers to 32 bits.
+    .Some(Value.num(if unit == .Integer { k.num.clamp(-2147483648.0, 2147483647.0) } else { k.num }, unit))
 }
 
 /// The names in the order of TYPES in tools/gen-css.py.
@@ -174,10 +179,17 @@ priv fn match_type(mut r: Reader, kind: u16, low: u16, mut out: Vec<Value>) -> b
         16 => M_RESOLUTION
         17 => M_FLEX
         19 => M_NUMBER
+        // Insets, and then sizes and margins.
+        32 | 33 => M_LENGTH | M_PERCENT | M_ZERO | bare
+        37 => M_LENGTH | M_ZERO | (if r.options.alias { M_BARE } else { 0u16 })
         _ => 0u16
     }
     if mask != 0 {
-        let v = match read_num(mut r, mask, low) {
+        if kind is 32 | 33 { r.options.anchors = if kind == 32 { ALLOWS_ANCHOR | ALLOWS_ANCHOR_SIZE } else { ALLOWS_ANCHOR_SIZE } }
+        // No resolution is negative.
+        let read = read_num(mut r, mask, if kind == 16 && low == 0 { 1u16 } else { low })
+        r.options.anchors = 0
+        let v = match read {
             .Some(v) => move v
             .None => return false
         }
@@ -233,9 +245,7 @@ priv fn match_type(mut r: Reader, kind: u16, low: u16, mut out: Vec<Value>) -> b
         }
         28 => {
             if r.now.kind != .Ident || is_reserved(r) || r.word() == nt.css.kw.NONE { return false }
-            // Built-in styles print in lowercase, names of the author as written.
-            let w = r.word()
-            out.push(if w != 0 { Value.kw(w) } else { .Ident(r.text()) })
+            out.push(counter_name(r.text()))
             r.step()
             true
         }
@@ -255,6 +265,28 @@ priv fn match_type(mut r: Reader, kind: u16, low: u16, mut out: Vec<Value>) -> b
         }
         30 => match_display(mut r, mut out)
         31 => match_raw(mut r, mut out)
+        35 | 36 => {
+            // A sum without `calc()` around it, in `calc-size()`.
+            if kind == 36 { r.words = [nt.css.kw.SIZE, 0, 0, 0] }
+            let v = math_sum(mut r)
+            r.words = NO_WORDS
+            match v {
+                .Some(x) => {
+                    if !(kind_of(x) is .Length | .Percent | .LengthPercent) { return false }
+                    out.push(move x)
+                    true
+                }
+                .None => false
+            }
+        }
+        34 => {
+            // The name of a grid line.
+            if r.now.kind != .Ident || is_reserved(r) || r.word() == nt.css.kw.SPAN || r.word() == nt.css.kw.AUTO { return false }
+            out.push(.Ident(r.text()))
+            r.step()
+            true
+        }
+        38 => match_node(mut r, G_PALETTE, mut out)
         _ => false
     }
 }
@@ -321,11 +353,7 @@ pub fn is_generic_family(raw: u16) -> bool {
 priv fn match_family(mut r: Reader, mut out: Vec<Value>) -> bool {
     if r.now.kind == .String {
         let t = r.text()
-        let generic = match kw_find(t) {
-            .Some(k) => is_generic_family(k.raw)
-            .None => false
-        }
-        out.push(if generic || !is_plain_ident(t) { .Str(t) } else { .Ident(t) })
+        out.push(if needs_quotes(t) { .Str(t) } else { .Ident(t) })
         r.step()
         return true
     }
@@ -334,12 +362,19 @@ priv fn match_family(mut r: Reader, mut out: Vec<Value>) -> bool {
     let reserved = is_reserved(r)
     let name = r.text()
     r.step()
+    // Nothing may follow a generic family, so `cursive serif` is no name.
+    if is_generic_family(w) {
+        out.push(Value.kw(w))
+        return true
+    }
     // `inherit serif` is a name, `inherit` alone is not.
     if r.now.kind != .Ident {
         if reserved { return false }
-        out.push(if is_generic_family(w) { Value.kw(w) } else if is_plain_ident(name) { .Ident(name) } else { .Str(name) })
+        out.push(if is_plain_ident(name) { .Ident(name) } else { .Str(name) })
         return true
     }
+    // `serif foo` is neither a generic family nor a name.
+    if is_generic_family(w) { return false }
     while r.now.kind == .Ident {
         name.push(" ")
         name.push(r.text())
@@ -348,6 +383,16 @@ priv fn match_family(mut r: Reader, mut out: Vec<Value>) -> bool {
     out.push(.Str(name))
     true
 }
+
+/// Whether the name of a font would mean something else, or nothing, without quotes. After
+/// `CSSFontFamilyValue::CustomCSSText`.
+pub fn needs_quotes(name: view str) -> bool {
+    let .Some(k) = kw_find(name) else { return !is_plain_ident(name) }
+    k.raw != nt.css.kw.WEBKIT_BODY && is_generic_family(k.raw) || is_reserved_name(name) || !is_plain_ident(name)
+}
+
+/// `inherit` and the other names that no author may use.
+pub fn is_reserved_name(name: view str) -> bool { kw_find(name) is .Some(k) && (k.raw == nt.css.kw.DEFAULT || wide_of(k.raw) is .Some(_)) }
 
 /// Letters, digits, `-` and `_`, not starting like a number. Prints without quotes or escapes.
 pub fn is_plain_ident(t: view str) -> bool {

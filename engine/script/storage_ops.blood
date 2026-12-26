@@ -16,52 +16,9 @@ const STORAGE_DELETE: u32 = 0x500a
 const COOKIE: u32 = 0x5010
 const COOKIE_ENABLED: u32 = 0x5011
 
-/// Bytes of UTF-16 that one origin may store, keys included.
-pub const STORAGE_QUOTA: u64 = 10 * 1024 * 1024
-
-/// What one origin stored.
-pub struct Area { pub origin: str, pub is_session: bool, pub items: std.SecureMap<str, str>, priv used: u64 }
-
-/// The storage areas of a browser context. An area's index is the id of its `Storage` object.
-pub struct Stores { pub areas: Vec<Area>, priv key: std.crypto.SipKey }
-
-pub fn Stores.new(key: std.crypto.SipKey) -> Stores { Stores { areas: [], key } }
-
-/// The area of an origin, made on first use.
-pub fn Stores.area(mut s: Stores, origin: view str, is_session: bool) -> u32 {
-    for i in 0..s.areas.len() { if s.areas[i].is_session == is_session && s.areas[i].origin == origin { return i.to_u32() } }
-    s.areas.push(Area { origin: origin.to_owned(), is_session, items: std.SecureMap.with_key(s.key), used: 0 })
-    (s.areas.len() - 1).to_u32()
-}
-
-priv fn stored_size(s: view str) -> u64 { utf16_len(s) * 2 }
-
-/// False when the origin's quota does not allow it. Then nothing changes.
-pub fn Area.set(mut a: Area, key: view str, value: view str) -> bool {
-    let size = stored_size(value)
-    let used = a.used
-    match a.items.get_view_str(key) {
-        .Some(old) => {
-            if old == value { return true }
-            used -= stored_size(old)
-        }
-        .None => { size += stored_size(key) }
-    }
-    // Making something smaller always works, as in Chromium.
-    if used + size > STORAGE_QUOTA && used + size > a.used { return false }
-    a.used = used + size
-    a.items.insert(key.to_owned(), value.to_owned())
-    true
-}
-
-pub fn Area.remove(mut a: Area, key: view str) {
-    if a.items.remove(key.to_owned()) is .Some(old) { a.used -= stored_size(key) + stored_size(old) }
-}
-
-pub fn Area.clear(mut a: Area) {
-    a.items.clear()
-    a.used = 0
-}
+/// Where a `Storage` object of the page keeps its items. The origin of a document never changes.
+@derive(Copy)
+struct Kept { store: nt.store.StoreRef, place: u32, tab: u32 }
 
 priv fn storage_members() -> Vec<Member> {
     let t: Vec<Member> = []
@@ -78,27 +35,83 @@ priv fn storage_members() -> Vec<Member> {
     t
 }
 
-priv fn open_storage(c: Call) needs { Js } {
-    let origin = c.host.page.with({ mut p => origin_of(p.url) }) ?? "null"
-    if origin == "null" { return Js.throw_dom("SecurityError", "Access is denied for this document.") }
-    let id = c.host.with_web({ mut w => w.stores.area(origin, c.op == SESSION_STORAGE) })
-    ret_single(c, STORAGE, id ?? 0)
+// The id of a `Storage` object
+const LOCAL: u32 = 0
+const SESSION: u32 = 1
+
+/// Throws when the document's sandbox leaves it nothing to keep things under.
+priv fn refuse_sealed(c: Call) -> bool needs { Js } {
+    let is_sealed = c.host.page.with({ mut p => p.sealed.is_some() }) == .Some(true)
+    if is_sealed { Js.throw_dom("SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag.") }
+    is_sealed
 }
 
-/// Runs `f` on the area that `this` names.
-priv fn with_area<R>(c: Call, f: (mut Area) -> R from { f }) -> Option<R> {
-    match std.hot.try_box_ticket<WebSlot>(c.host.web, WEB_KEY) {
-        .Claimed(ticket) => {
-            let (lease, slot) = std.hot.box_open(move ticket)
-            let s = slot.inner.view_of_mut()
-            let id = c.this.at.to_u64()
-            let r = if id < s[0].stores.areas.len() { Option.Some(f(mut s[0].stores.areas[id])) } else { Option.None }
-            std.hot.box_restore(move lease, move slot)
-            r
-        }
-        .Busy => .None
-        .Invalid => .None
+priv fn open_storage(c: Call) needs { Js } {
+    if refuse_sealed(c) { return }
+    let origin = c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
+    if origin == "null" { return Js.throw_dom("SecurityError", "Access is denied for this document.") }
+    let id = if c.op == SESSION_STORAGE { SESSION } else { LOCAL }
+    if c.host.with_web({ mut w => w.storage[id.to_u64()].is_none() }) == .Some(true) {
+        let at = c.host.page.with({ mut p => (p.storage(), p.tab) }) ?? (nt.store.StoreRef.none(), 0u32)
+        let kept = at.0.with({ mut s => Kept { store: at.0, place: s.place(origin, if id == SESSION { at.1 } else { 0 }), tab: at.1 } })
+        let _ = c.host.with_web({ mut w => w.storage[id.to_u64()] = kept })
     }
+    ret_single(c, STORAGE, id)
+}
+
+priv fn kept_of(c: Call) -> Option<Kept> { c.host.with_web({ mut w => w.storage[(c.this.at & 1).to_u64()] }) ?? .None }
+
+/// Runs `f` on the area that `this` names.
+priv fn with_area<R>(c: Call, f: (mut nt.store.Area) -> R from { f }) -> Option<R> {
+    let k = kept_of(c)?
+    k.store.area(k.place, f)
+}
+
+/// Runs `f`, which changes the item `key` or with `None` all, and tells the other pages. `false` means
+/// that it was not allowed.
+priv fn change_area(c: Call, key: Option<str>, f: (mut nt.store.Area) -> bool from { f }) -> bool {
+    let .Some(k) = kept_of(c) else { return true }
+    let is_done = true
+    let news: Option<(Option<str>, Option<str>)> = .None
+    let _ = k.store.with() { mut s =>
+        if !s.is_shared(k.place, k.tab) {
+            is_done = s.change(k.place, f)
+            return
+        }
+        let old = s.area(k.place).copy_of(key)
+        let version = s.area(k.place).version
+        is_done = s.change(k.place, f)
+        if s.area(k.place).version != version { news = .Some((move old, s.area(k.place).copy_of(key))) }
+    }
+    if news is .Some((old, new)) {
+        let url = c.host.page.with({ mut p => p.url.href() }) ?? ""
+        let change = nt.store.Change { key: key.clone(), old, new, url }
+        let _ = k.store.with({ mut s => s.tell(k.place, k.tab, change.clone()) })
+    }
+    is_done
+}
+
+/// Queues events for what other pages of the origin changed. Answers whether there was something.
+fn hear_storage(h: Host) -> bool {
+    let (store, tab) = h.page.with({ mut p => (p.store, p.tab) }) ?? (nt.store.StoreRef.none(), 0u32)
+    if store.raw == 0 { return false }
+    let news = store.with({ mut s => s.take_news(tab) }) ?? []
+    let any = !news.is_empty()
+    for change in move news { queue(h, .Web { job: .StorageNews { change } }) }
+    any
+}
+
+priv fn fire_storage(h: Host, move change: nt.store.Change) needs { Js } {
+    let .Some(e) = prepare_event(h, STORAGE_EVENT, "storage") else { return }
+    for (name, value) in [("key", change.key), ("oldValue", change.old), ("newValue", change.new), ("url", .Some(change.url))] {
+        if value is .Some(text) { set_event_field(h, e.id, field_key(STORAGE_EVENT, name), .Text { text: text.clone() }) }
+    }
+    let world = h.realm({ mut r => r.worlds[0].world }) ?? World { raw: 0 }
+    if run_script(h, world, "localStorage", "", 1) is .Some(area) {
+        hold_field(h, e, STORAGE_EVENT, "storageArea", area)
+        Js.drop_value(area)
+    }
+    send_event(h, e, .Window)
 }
 
 priv fn storage_call(c: Call, args: [Arg], text: view str) needs { Js } {
@@ -119,18 +132,17 @@ priv fn storage_call(c: Call, args: [Arg], text: view str) needs { Js } {
             }
         }
         STORAGE_SET => {
-            if with_area(c, { mut a => a.set(key, arg_text(args, 1, text)) }) == .Some(false) {
+            if !change_area(c, .Some(key.to_owned()), { mut a => a.set(key, arg_text(args, 1, text)) }) {
                 Js.throw_dom("QuotaExceededError", "Setting the value of '$key' exceeded the quota.")
             } else { Js.ret_undefined() }
         }
-        STORAGE_REMOVE => { let _ = with_area(c, { mut a => a.remove(key) }) }
+        STORAGE_REMOVE => { let _ = change_area(c, .Some(key.to_owned()), { mut a => a.remove(key).is_some() }) }
         STORAGE_DELETE => {
             // A property that a script put on the object itself goes the usual way.
-            if with_area(c, { mut a => a.items.contains(key) }) != .Some(true) { return Js.ret_missing() }
-            let _ = with_area(c, { mut a => a.remove(key) })
+            if !change_area(c, .Some(key.to_owned()), { mut a => a.remove(key).is_some() }) { return Js.ret_missing() }
             Js.ret_bool(true)
         }
-        STORAGE_CLEAR => { let _ = with_area(c, { mut a => a.clear() }) }
+        STORAGE_CLEAR => { let _ = change_area(c, .None, { mut a => a.clear() }) }
         STORAGE_KEYS => {
             let keys = with_area(c, { mut a => a.items.keys() }) ?? []
             ret_texts(c, keys)
@@ -153,6 +165,7 @@ priv fn ret_texts(c: Call, all: [str]) needs { Js } {
 priv fn wall_ms(h: Host) -> f64 { h.realm({ mut r => r.started_ms + r.now_ms() }) ?? 0.0 }
 
 priv fn cookie_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    if refuse_sealed(c) { return }
     let url = c.host.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank()
     if origin_of(url) == "null" && url.scheme != "about" {
         return Js.throw_dom("SecurityError", if url.scheme == "data" { "Cookies are disabled inside 'data:' URLs." } else { "Access is denied for this document." })

@@ -31,29 +31,35 @@ priv fn milestone(t: Tab, m: Milestone) -> str {
     "{\"frameId\":\"${t.id}\",\"loaderId\":\"${loader_of(t, t.document)}\",\"name\":\"${name_text(m.name)}\",\"timestamp\":${m.at}}"
 }
 
+priv fn is_for_v8(method: view str) -> bool { ["Runtime.", "Debugger.", "Profiler.", "HeapProfiler.", "Console."].any({ d => method.starts_with(d) }) }
+
 fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -> Reply fails { Refusal } {
     let page = s.sessions[i].page
     let .Some(t) = s.tab_at(page) else { fail refuse_with("Target closed") }
+    if r.method == "Runtime.runIfWaitingForDebugger" {
+        s.sessions[i].waits = false
+        s.let_go(page)
+        return ok()
+    }
+    if is_for_v8(r.method) {
+        // V8 answers these itself, under the driver's own id, and reads the parameters itself.
+        let number = s.sessions[i].number
+        s.ask(r, link, page, .Inspect { session: number, message: std.text.from_utf8_slice(bytes) ?? "" }, .Inspected)
+        return .Later
+    }
     let p = params_of(bytes)
     match r.method {
-        // Pages never wait, because nothing runs in them before the driver navigates.
-        "Runtime.runIfWaitingForDebugger" => ok()
-        m if m.starts_with("Runtime.") || m.starts_with("Debugger.") || m.starts_with("Profiler.") || m.starts_with("HeapProfiler.") || m.starts_with("Console.") => {
-            // V8 answers these itself, under the driver's own id.
-            let number = s.sessions[i].number
-            s.ask(r, link, page, .Inspect { session: number, message: std.text.from_utf8_slice(bytes) ?? "" }, .Inspected)
-            .Later
-        }
-
         "Page.enable" => {
             s.sessions[i].page_events = true
             ok()
         }
         "Page.disable" => {
             s.sessions[i].page_events = false
+            s.leave_dialog(page)
             ok()
         }
         "Page.getFrameTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])}}}" }
+        "Page.getResourceTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])},\"resources\":[]}}" }
         "Page.setLifecycleEventsEnabled" => {
             let on = flag_or(p, "enabled", false)?
             let was = s.sessions[i].lifecycle
@@ -103,9 +109,16 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
         "Page.close" => {
-            s.answer_with(link, r.id, r.session, "{}")
-            s.close_tab(t)
-            .Later
+            s.command(page, .Leave)
+            ok()
+        }
+        "Page.handleJavaScriptDialog" => {
+            let given: Result<Option<bool>, std.json.Bad> = try p.opt_bool("accept")
+            let .Ok(.Some(accept)) = given else { fail bad("accept") }
+            let text = text_or_empty(p, "promptText")?
+            if s.tabs[t].dialog.is_none() || !s.sessions[i].page_events { fail Refusal { code: BAD_PARAMS, message: "No dialog is showing" } }
+            s.close_dialog(t, accept, text)
+            ok()
         }
         // The page is always in front.
         "Page.bringToFront" => ok()
@@ -136,8 +149,9 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             ok()
         }
         "Page.captureScreenshot" => {
-            let format = text_or_empty(p, "format")?
-            if !format.is_empty() && format != "png" { fail refuse_with("Page.captureScreenshot: only the png format is supported yet, not $format") }
+            let name = text_or_empty(p, "format")?
+            let format: nt.proto.PictureFormat = match name.clone() { "jpeg" => .Jpeg, "" | "png" => .Png, _ => { fail refuse_with("Page.captureScreenshot: only png and jpeg are supported yet, not $name") } }
+            let quality = count_or(p, "quality", 80)?
             let clip: Option<nt.proto.Box> = .None
             let scale = 1.0
             let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("clip")
@@ -147,7 +161,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
                 clip = .Some(b)
                 scale = number_or(c, "scale", 1.0)?
             }
-            s.ask(r, link, page, .Capture { clip, scale }, .Blob)
+            s.ask(r, link, page, .Capture { clip, scale, format, quality }, .Blob)
             .Later
         }
 
@@ -155,11 +169,29 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             let width = count_or(p, "width", 0)?
             let height = count_or(p, "height", 0)?
             let dpr = number_or(p, "deviceScaleFactor", 0.0)?
-            if flag_or(p, "mobile", false)? { fail refuse_with("Emulation.setDeviceMetricsOverride: mobile emulation is not supported yet") }
+            let mobile = needed_flag(p, "mobile")?
+            let screen = read_screen(p)?
+            let turned = read_turn(p)?
             if width > 0 { s.tabs[t].width = width }
             if height > 0 { s.tabs[t].height = height }
             s.tabs[t].dpr = if dpr > 0.0 { dpr } else { 1.0 }
-            s.ask(r, link, page, .SetViewport { width: s.tabs[t].width, height: s.tabs[t].height, dpr: s.tabs[t].dpr }, .Empty)
+            let (width, height, dpr) = (s.tabs[t].width, s.tabs[t].height, s.tabs[t].dpr)
+            let plain = !mobile && screen.is_none() && turned.is_none()
+            s.ask(r, link, page, if plain { .SetViewport { width, height, dpr } } else { .SetDevice { width, height, dpr, mobile, screen, turned } }, .Empty)
+            .Later
+        }
+        "Emulation.clearDeviceMetricsOverride" => {
+            s.tabs[t].width = WINDOW_WIDTH
+            s.tabs[t].height = WINDOW_HEIGHT
+            s.tabs[t].dpr = 1.0
+            s.ask(r, link, page, .SetViewport { width: WINDOW_WIDTH, height: WINDOW_HEIGHT, dpr: 1.0 }, .Empty)
+            .Later
+        }
+        "Emulation.setTouchEmulationEnabled" => {
+            let on = needed_flag(p, "enabled")?
+            let count = count_or(p, "maxTouchPoints", 1)?
+            if count == 0 { fail refuse_with("Touch points must be greater than 0") }
+            s.ask(r, link, page, .TouchScreen { points: if on { std.num.min(count, 16) } else { 0 } }, .Empty)
             .Later
         }
         "Emulation.setEmulatedMedia" => {
@@ -174,14 +206,67 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.ask(r, link, page, .Media { kind: text_or_empty(p, "media")?, features: move features }, .Empty)
             .Later
         }
-        // The drag and drop of elements is not built, so there is never one to intercept.
-        "Input.setInterceptDrags" => ok()
+        "Page.setDownloadBehavior" => s.set_downloads(link, i, r, s.tabs[t].context_number, false, p)?
+        "Security.setIgnoreCertificateErrors" => {
+            let on = flag_or(p, "ignore", false)?
+            s.ask_context(r, link, s.tabs[t].context_number, .TrustAll { on }, .Empty)
+            .Later
+        }
+        "Emulation.setLocaleOverride" => {
+            s.ask(r, link, page, .Emulate { what: .Locale { name: text_or_empty(p, "locale")? } }, .Empty)
+            .Later
+        }
+        "Emulation.setTimezoneOverride" => {
+            s.ask(r, link, page, .Emulate { what: .TimeZone { id: text_param(p, "timezoneId")? } }, .Empty)
+            .Later
+        }
+        "Emulation.setGeolocationOverride" => {
+            s.ask(r, link, page, .Emulate { what: .Position { at: read_place(p)? } }, .Empty)
+            .Later
+        }
+        "Emulation.clearGeolocationOverride" => {
+            s.ask(r, link, page, .Emulate { what: .NoPosition }, .Empty)
+            .Later
+        }
+        "Emulation.setUserAgentOverride" | "Network.setUserAgentOverride" => {
+            let agent = text_param(p, "userAgent")?
+            let hints = read_hints(p)?
+            if agent.is_empty() && hints.is_some() { fail refuse_with("Empty userAgent invalid with userAgentMetadata provided") }
+            s.tabs[t].network.user_agent = move agent
+            s.tabs[t].network.platform = text_or_empty(p, "platform")?
+            s.tabs[t].network.hints = move hints
+            s.tabs[t].network.languages = text_or_empty(p, "acceptLanguage")?
+            s.ask(r, link, page, s.settings(t), .Empty)
+            .Later
+        }
         // Pages always behave as if focused.
-        "Emulation.setFocusEmulationEnabled" => ok()
-        "Emulation.setTouchEmulationEnabled" => if flag_or(p, "enabled", false)? { fail refuse_with("Touch input is not supported yet") } else { ok() }
-        "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
+        "Emulation.setFocusEmulationEnabled" => {
+            let _ = needed_flag(p, "enabled")?
+            ok()
+        }
+        "Emulation.setScriptExecutionDisabled" => {
+            s.ask(r, link, page, .Emulate { what: .Scripts { on: !needed_flag(p, "value")? } }, .Empty)
+            .Later
+        }
+        "Emulation.setCPUThrottlingRate" => {
+            let .Some(rate) = optional_number(p, "rate")? else { fail bad("rate") }
+            if rate != 1.0 { fail refuse_with("Slowing the CPU down is not supported, so the rate can only be 1") }
+            ok()
+        }
+        "Emulation.setDefaultBackgroundColorOverride" => {
+            s.ask(r, link, page, .Emulate { what: .Ground { rgba: read_color(p)? } }, .Empty)
+            .Later
+        }
 
-        "DOM.enable" | "DOM.disable" => ok()
+        "DOM.enable" => {
+            s.sessions[i].dom = true
+            ok()
+        }
+        "DOM.disable" => {
+            s.sessions[i].dom = false
+            s.sessions[i].shown = Map.new()
+            ok()
+        }
         "DOM.describeNode" => {
             s.ask(r, link, page, .Describe { target: s.target(i, p)? }, .Node)
             .Later
@@ -191,7 +276,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
         "DOM.getBoxModel" => {
-            s.ask(r, link, page, .Layout { target: s.target(i, p)? }, .Model)
+            s.ask(r, link, page, .BoxModel { target: s.target(i, p)? }, .Model)
             .Later
         }
         "DOM.scrollIntoViewIfNeeded" => {
@@ -215,6 +300,10 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.ask(r, link, page, mouse(p)?, .Empty)
             .Later
         }
+        "Input.dispatchTouchEvent" => {
+            s.ask(r, link, page, touch(p)?, .Empty)
+            .Later
+        }
         "Input.dispatchKeyEvent" => {
             s.ask(r, link, page, key(p)?, .Empty)
             .Later
@@ -224,9 +313,22 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
 
+        "Storage.getStorageKey" => .Now { result: "{\"storageKey\":${quoted("${origin_of(s.tabs[t].url)}/")}}" }
+        "Input.setInterceptDrags" => {
+            s.ask(r, link, page, .InterceptDrags { session: s.sessions[i].number, on: flag_or(p, "enabled", false)? }, .Empty)
+            .Later
+        }
+        "Input.dispatchDragEvent" => {
+            s.ask(r, link, page, drag_input(p)?, .Empty)
+            .Later
+        }
+
+        m if m.starts_with("Nosferatab.") => s.secret_call(link, i, r, p)?
+
         // Entries for these come later. Until then there is nothing to report.
-        "Log.enable" | "Log.disable" | "Log.clear" | "Network.enable" | "Network.disable" | "Inspector.enable" => ok()
-        _ => { fail no_method(r.method) }
+        "Log.enable" | "Log.disable" | "Log.clear" | "Inspector.enable" => ok()
+        m if m.starts_with("Network.") || m.starts_with("Fetch.") => s.network_call(link, i, r, p)?
+        _ => s.elements_call(link, i, r, p)?
     }
 }
 
@@ -237,12 +339,12 @@ priv const GENERATION: u64 = 4_294_967_296
 fn Server.target(s: Server, i: u64, p: std.json.Cursor) -> nt.proto.Target fails { Refusal } {
     let object = text_or_empty(p, "objectId")?
     if !object.is_empty() { return .Object { session: s.sessions[i].number, id: object } }
-    let id = number_or(p, "backendNodeId", 0.0)?
+    let id = number_or(p, "backendNodeId", number_or(p, "nodeId", 0.0)?)?
     // Whole numbers up to here are exact.
     if !(id >= 1.0 && id <= 9_007_199_254_740_991.0) { fail refuse_with("Either nodeId, backendNodeId or objectId must be specified") }
-    let n = id.to_u64()
-    .Ref { id: (n % GENERATION).to_u32(), generation: (n / GENERATION).to_u32() }
+    numbered(id.to_u64())
 }
+fn numbered(n: u64) -> nt.proto.Target { .Ref { id: (n % GENERATION).to_u32(), generation: (n / GENERATION).to_u32() } }
 
 priv fn mouse(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
     let kind: nt.proto.MouseKind = match text_param(p, "type")? {
@@ -264,7 +366,74 @@ priv fn mouse(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
     .Mouse {
         kind, x: number_or(p, "x", 0.0)?, y: number_or(p, "y", 0.0)?, button, count: count_or(p, "clickCount", 0)?
         modifiers: count_or(p, "modifiers", 0)?, dx: number_or(p, "deltaX", 0.0)?, dy: number_or(p, "deltaY", 0.0)?
+        is_pen: text_or_empty(p, "pointerType")? == "pen"
     }
+}
+
+/// More fingers than this at once are a mistake.
+priv const MOST_FINGERS: u64 = 16
+
+/// InputHandler::DispatchTouchEvent in Chromium.
+priv fn touch(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
+    let name = text_param(p, "type")?
+    let kind: nt.proto.TouchKind = match name {
+        "touchStart" => .Start
+        "touchMove" => .Move
+        "touchEnd" => .End
+        "touchCancel" => .Cancel
+        _ => { fail refuse_with("Unexpected event type '$name'") }
+    }
+    let points: Vec<nt.proto.TouchPoint> = []
+    let named: u64 = 0
+    try {
+        let list = p.field("touchPoints")?
+        while list.next_elem()? is .Some(t) {
+            if points.len() == MOST_FINGERS { break }
+            let id: u32 = points.len().to_u32()
+            if t.opt_field("id")? is .Some(given) {
+                named += 1
+                let x = given.as_f64()?
+                id = if x >= 0.0 && x <= 4_294_967_295.0 { x.to_u32() } else { 0 }
+            }
+            points.push(nt.proto.TouchPoint {
+                id, x: t.field("x")?.as_f64()?, y: t.field("y")?.as_f64()?, radius_x: t.f64_or("radiusX", 1.0)?, radius_y: t.f64_or("radiusY", 1.0)?
+                force: t.f64_or("force", 1.0)?, angle: t.f64_or("rotationAngle", 0.0)?
+            })
+        }
+    } catch { _ => { fail bad("touchPoints") } }
+    if named != 0 && named != points.len() { fail refuse_with("All or none of the provided TouchPoints must supply ids.") }
+    if points.is_empty() && kind is .Start | .Move { fail refuse_with("TouchStart and TouchMove must have at least one touch point.") }
+    .Touch { kind, points: move points, modifiers: count_or(p, "modifiers", 0)? }
+}
+
+priv fn drag_input(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
+    let name = text_param(p, "type")?
+    let kind: nt.proto.DragKind = match name {
+        "dragEnter" => .Enter
+        "dragOver" => .Over
+        "drop" => .Drop
+        "dragCancel" => .Cancel
+        _ => { fail refuse_with("Unexpected event type '$name'") }
+    }
+    let items: Vec<nt.proto.DragItem> = []
+    let mask = 0.0
+    let has_files = false
+    try {
+        let data = p.field("data")?
+        mask = data.field("dragOperationsMask")?.as_f64()?
+        if data.opt_field("files")? is .Some(f) {
+            let files = f
+            has_files = files.next_elem()?.is_some()
+        }
+        let list = data.field("items")?
+        while list.next_elem()? is .Some(k) {
+            items.push(nt.proto.DragItem { kind: k.field("mimeType")?.as_str()?, text: k.field("data")?.as_str()?, title: k.str_or("title", "")?, base: k.str_or("baseURL", "")? })
+        }
+    } catch { _ => { fail bad("data") } }
+    if has_files { fail refuse_with("Files can't be dragged into a page yet") }
+    // -1 allows everything.
+    let allowed: u32 = if mask < 0.0 { 0xffff_ffff } else { mask.to_u32() }
+    .DragInput { kind, x: number_or(p, "x", 0.0)?, y: number_or(p, "y", 0.0)?, items: move items, allowed, modifiers: count_or(p, "modifiers", 0)? }
 }
 
 priv fn key(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
@@ -291,12 +460,16 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
     let .Ok(w) = move taken else { return }
     if w.wanted is .Trace { return s.traced(w, r.blob) }
     if r.answer is .Failed { failure } {
+        if w.wanted is .Sheets { asked: false } | .Changes { return }
         // A document that can't load is an answer of its own.
-        if w.wanted is .Navigated && failure.code == "load_failed" {
+        if w.wanted is .Navigated && failure.code is "load_failed" | "download" {
             let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
+            if failure.code == "download" { return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)},\"isDownload\":true}") }
             return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)}}")
         }
-        return s.refuse(w.link, w.id, w.session, refuse_with(if failure.code == "crashed" { "Target crashed" } else { failure.message.clone() }))
+        // The hint says what to do, which a driver of this domain can't know from Chromium.
+        let words = if w.wanted is .SignedIn && !failure.hint.is_empty() { "${failure.code}: ${failure.message}. ${failure.hint}" } else if failure.code == "crashed" { "Target crashed" } else { failure.message.clone() }
+        return s.refuse(w.link, w.id, w.session, refuse_with(words))
     }
     match w.wanted {
         .Inspected | .Trace => {}
@@ -322,7 +495,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
         }
         .Node => {
             let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
-            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_info(node, frame)}}") }
+            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_json(node, frame, false)}}") }
         }
         .Object => {
             if r.answer is .Object { json } { s.answer_with(w.link, w.id, w.session, "{\"object\":$json}") }
@@ -339,6 +512,21 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
                 s.answer_with(w.link, w.id, w.session, out)
             }
         }
+        .Cookies { urls } => {
+            if r.answer is .Cookies { cookies } {
+                let some: Vec<nt.proto.Cookie> = match urls { .Some(all) => [c.clone() for c in cookies if all.any({ u => belongs(c, u) })], .None => cookies.clone() }
+                s.answer_with(w.link, w.id, w.session, cookies_json(some))
+            }
+        }
+        .Body => {
+            let result = match plain_text(r.blob) {
+                .Some(text) => "{\"body\":${quoted(text)},\"base64Encoded\":false}"
+                .None => "{\"body\":\"${base64(r.blob)}\",\"base64Encoded\":true}"
+            }
+            s.answer_with(w.link, w.id, w.session, result)
+        }
+        .Changes => s.compare_shown(w, r.answer)
+        .Document | .Children | .Paths { .. } | .Matched | .InlineStyles | .Computed | .Sheets { .. } | .SheetText | .AddedSheet | .Markup | .Edited { .. } => s.elements_reply(w, r.answer)
         .Quads => {
             if r.answer is .Boxes { boxes } {
                 if boxes.is_empty() { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute content quads.")) }
@@ -357,26 +545,11 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
                 s.answer_with(w.link, w.id, w.session, box_model(b, edges))
             }
         }
+        .SignedIn => s.answer_with(w.link, w.id, w.session, signed_in(r.answer))
         .Metrics => {
-            if r.answer is .Metrics { viewport, content, dpr } { s.answer_with(w.link, w.id, w.session, metrics(viewport, content, dpr)) }
+            if r.answer is .Metrics { viewport, seen, scale, content, .. } { s.answer_with(w.link, w.id, w.session, metrics(viewport, seen, scale, content)) }
         }
     }
-}
-
-priv fn node_info(n: nt.proto.NodeInfo, frame: view str) -> str {
-    let id = n.generation.to_u64() * GENERATION + n.id.to_u64()
-    let out = "{\"nodeId\":0,\"backendNodeId\":$id,\"nodeType\":${n.kind},\"nodeName\":${quoted(n.name)},\"localName\":${quoted(n.local_name)},\"nodeValue\":${quoted(n.value)},\"childNodeCount\":${n.children}"
-    if n.kind == 1 {
-        out.push(",\"attributes\":[")
-        for k in 0..n.attributes.len() {
-            if k > 0 { out.push(",") }
-            out.push(quoted(n.attributes[k]))
-        }
-        out.push("]")
-    }
-    if n.is_root { out.push(",\"frameId\":\"$frame\"") }
-    out.push("}")
-    out
 }
 
 /// The corners from the top left, clockwise.
@@ -398,16 +571,15 @@ priv fn box_model(border: nt.proto.Box, e: nt.proto.Edges) -> str {
     "{\"model\":{\"content\":${quad(content)},\"padding\":${quad(padding)},\"border\":${quad(border)},\"margin\":${quad(margin)},\"width\":${border.w.round()},\"height\":${border.h.round()}}}"
 }
 
-priv fn metrics(v: nt.proto.Box, c: nt.proto.Box, dpr: f64) -> str {
+priv fn metrics(v: nt.proto.Box, seen: nt.proto.Box, scale: f64, c: nt.proto.Box) -> str {
     let out = "{"
-    // The names without `css` are in device px.
-    for (prefix, k) in [("l", dpr), ("cssL", 1.0)] {
-        out.push("\"${prefix}ayoutViewport\":{\"pageX\":${v.x * k},\"pageY\":${v.y * k},\"clientWidth\":${v.w * k},\"clientHeight\":${v.h * k}},")
+    // The names without `css` are in device px, except that a size from a driver, which every page here
+    // has, makes them the same in Chromium.
+    for prefix in ["l", "cssL"] { out.push("\"${prefix}ayoutViewport\":{\"pageX\":${v.x},\"pageY\":${v.y},\"clientWidth\":${v.w},\"clientHeight\":${v.h}},") }
+    for prefix in ["v", "cssV"] {
+        out.push("\"${prefix}isualViewport\":{\"offsetX\":${seen.x - v.x},\"offsetY\":${seen.y - v.y},\"pageX\":${seen.x},\"pageY\":${seen.y},\"clientWidth\":${seen.w},\"clientHeight\":${seen.h},\"scale\":$scale,\"zoom\":1},")
     }
-    for (prefix, k) in [("v", dpr), ("cssV", 1.0)] {
-        out.push("\"${prefix}isualViewport\":{\"offsetX\":0,\"offsetY\":0,\"pageX\":${v.x * k},\"pageY\":${v.y * k},\"clientWidth\":${v.w * k},\"clientHeight\":${v.h * k},\"scale\":1,\"zoom\":1},")
-    }
-    out.push("\"contentSize\":{\"x\":0,\"y\":0,\"width\":${c.w * dpr},\"height\":${c.h * dpr}},\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}}}")
+    out.push("\"contentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}},\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":${c.w},\"height\":${c.h}}}")
     out
 }
 
@@ -415,19 +587,38 @@ fn Server.emit_page(mut s: Server, page: u32, method: view str, params: view str
     for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].page_events { s.emit(i, method, params) } }
 }
 
+/// Ends the dialog of a tab with an answer.
+fn Server.close_dialog(mut s: Server, t: u64, accept: bool, text: str) {
+    s.tabs[t].dialog = .None
+    let page = s.tabs[t].page
+    s.emit_page(page, "Page.javascriptDialogClosed", "{\"frameId\":\"${s.tabs[t].id}\",\"result\":$accept,\"userInput\":${quoted(text)}}")
+    s.command(page, .HandleDialog { accept, text: text.clone(), seen: true })
+}
+
+/// A session that heard of the page's dialogs no longer does, so nobody may be left to answer. Chromium
+/// cancels the dialog then, also if there are others.
+fn Server.leave_dialog(mut s: Server, page: u32) {
+    if s.tab_at(page) is .Some(t) && s.tabs[t].dialog.is_some() { s.close_dialog(t, false, "") }
+}
+
+/// Whether the page is still there for its scripts.
+pub fn Server.has_page(s: Server, page: u32) -> bool { s.tab_at(page).is_some() }
+
 fn Server.pass(mut s: Server, t: u64, name: Name, at: f64) {
     let m = Milestone { name, at }
     s.tabs[t].reached.push(m)
     let page = s.tabs[t].page
-    let what = milestone(s.tabs[t], m)
-    for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].lifecycle { s.emit(i, "Page.lifecycleEvent", what) } }
+    for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].lifecycle { s.emit(i, "Page.lifecycleEvent", milestone(s.tabs[t], m)) } }
 }
 
 /// Something a page reports. Give these in order, and after the replies of the same turn.
 pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
+    s.tell_viewer(e)
+    if e.kind is .Download { .. } | .Downloaded { .. } { return s.download_event(e.page, e.kind) }
     let .Some(t) = s.tab_at(e.page) else { return }
     let id = s.tabs[t].id.clone()
     match e.kind {
+        .Download { .. } | .Downloaded { .. } => {}
         .Navigating { document, url } => {
             s.tabs[t].loading = document
             let loader = loader_of(s.tabs[t], document)
@@ -445,6 +636,13 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             s.emit_page(e.page, "Page.frameNavigated", "{\"frame\":$frame,\"type\":\"Navigation\"}")
             s.pass(t, .Commit, e.at)
             let about = target_info(s.tabs[t], s.has_session(e.page))
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].page != e.page { continue }
+                s.sessions[i].sheets = []
+                if !s.sessions[i].dom { continue }
+                s.sessions[i].shown = Map.new()
+                s.emit(i, "DOM.documentUpdated", "{}")
+            }
             for i in 0..s.sessions.len() { if s.sessions[i].discover { s.emit(i, "Target.targetInfoChanged", "{\"targetInfo\":$about}") } }
         }
         .Failed { document, .. } => {
@@ -457,6 +655,8 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             s.tabs[t].url = url.clone()
             s.emit_page(e.page, "Page.navigatedWithinDocument", "{\"frameId\":\"$id\",\"url\":${quoted(url)},\"navigationType\":\"other\"}")
         }
+        .Changed => s.follow(e.page)
+        .Net { request, document, news } => s.network_event(t, e.at, request, document, news, e.blob)
         .Reached { document, phase } => {
             if document != s.tabs[t].document { return }
             match phase {
@@ -484,17 +684,51 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
                 s.send(s.sessions[i].link, move out)
             }
         }
+        .DragStarted { session, items, allowed } => {
+            let list = ""
+            for k in items {
+                if !list.is_empty() { list.push(",") }
+                list.push("{\"mimeType\":${quoted(k.kind)},\"data\":${quoted(k.text)}")
+                if !k.title.is_empty() { list.push(",\"title\":${quoted(k.title)}") }
+                if !k.base.is_empty() { list.push(",\"baseURL\":${quoted(k.base)}") }
+                list.push("}")
+            }
+            let mask = if allowed == 0xffff_ffff { "-1" } else { "$allowed" }
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].number == session { s.emit(i, "Input.dragIntercepted", "{\"data\":{\"items\":[$list],\"dragOperationsMask\":$mask}}") }
+            }
+        }
         .Inspected { session, message } => {
             for i in 0..s.sessions.len() {
                 if s.sessions[i].number != session { continue }
-                if message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { s.learn_world(e.page, message) }
+                let in_page = s.sessions[i].worker == 0
+                if in_page && message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { s.learn_world(e.page, message) }
                 let out = std.bytes.Bytes.new()
-                write_inspected(mut out, s.sessions[i].id, message, id)
+                write_inspected(mut out, s.sessions[i].id, message, if in_page { id } else { "" })
                 s.send(s.sessions[i].link, move out)
                 return
             }
         }
+        .WorkerOpened { worker, parent, url, waits, is_shared } => s.worker_opened(t, worker, parent, url, waits, is_shared)
+        .WorkerReady { worker } => { if s.worker_at(e.page, worker) is .Some(w) { s.worker_ready(w) } }
+        .WorkerClosed { worker } => { if s.worker_at(e.page, worker) is .Some(w) { s.drop_worker(w) } }
+        .Dialog { kind, url, message, start } => {
+            // One without a driver closes at once, and doesn't keep the page from leaving.
+            if s.tabs[t].dialog.is_some() || !s.sessions.any({ x => x.page == e.page && x.page_events }) {
+                return s.command(e.page, .HandleDialog { accept: kind == .BeforeUnload, text: "", seen: false })
+            }
+            s.tabs[t].dialog = .Some(kind)
+            let name = match kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .BeforeUnload => "beforeunload" }
+            s.emit_page(e.page, "Page.javascriptDialogOpening", "{\"url\":${quoted(url)},\"frameId\":\"$id\",\"message\":${quoted(message)},\"type\":\"$name\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(start)}}")
+        }
+        .Opened { .. } => s.open_tab(t, e.kind)
+        .Left => s.close_tab(t)
         .Crashed { .. } => {
+            s.tabs[t].dialog = .None
+            s.drop_workers(e.page)
+            // Its context starts anew.
+            for k in 0..s.contexts.len() { if s.contexts[k].number == s.tabs[t].context_number { s.contexts[k].is_observed = false } }
+            s.observe_contexts()
             for i in 0..s.sessions.len() { if s.sessions[i].page == e.page { s.emit(i, "Inspector.targetCrashed", "{}") } }
         }
     }

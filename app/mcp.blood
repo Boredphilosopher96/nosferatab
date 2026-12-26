@@ -1,27 +1,39 @@
 /// `nosferatab mcp`: joins the MCP server to standard input and output, and to the pages.
 namespace nosferatab
 
-priv fn run_mcp(script_limit_ms: u32) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+priv fn run_mcp(script_limit_ms: u32, profile: bool, secrets: [str], kept: KeptRef, move doors: Doors) -> u8
+    needs { std.sys.Poll, nt.skia.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
-    let s = Scripting.open()
+    let .Some(s) = start_scripting(move doors) else {
+        tell_no_sandbox()
+        return 1
+    }
     defer s.close()
     provide { nt.v8.V8(s.runtime) } {
-        let browser = nt.driver.Browser.new(nt.driver.Options { cwd: std.sys.Env.var("PWD") ?? "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, script_limit_ms })
-        let code = serve_mcp(mut browser)
+        let browser = nt.driver.Browser.new(nt.driver.Options { cwd: std.sys.Env.var("PWD") ?? "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, canvas_words: true, script_limit_ms, has_secrets: !secrets.is_empty() })
+        let code = if profile && !open_profile(mut browser) { 1 } else { provide { RestingInput(s.runtime) } { serve_mcp(mut browser, secrets, kept) } }
         browser.close()
+        note_scripts(s.runtime)
+        print_warnings(mut browser)
         code
     }
 }
 
-priv fn serve_mcp(mut browser: nt.driver.Browser) -> u8
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+priv fn serve_mcp(mut browser: nt.driver.Browser, secrets: [str], kept: KeptRef) -> u8
+    needs { nt.guard.Native, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     try {
-        let session = nt.mcp.new_session(VERSION)?
+        let session = nt.mcp.new_session(VERSION, secrets)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             answer_event(mut browser, mut session, event)
+            // A recording draws what the command changed while the agent already has its answer.
+            if !runner.flush(mut session)? { break }
+            browser.show_last()
+            // Nothing runs here until the client asks again, which can be never.
+            browser.save_profile()
+            kept.push_all()
+            print_warnings(mut browser)
         }
         0
     } catch {
@@ -36,11 +48,52 @@ priv fn serve_mcp(mut browser: nt.driver.Browser) -> u8
     }
 }
 
+/// Says on standard error why it can't.
+fn open_profile(mut browser: nt.driver.Browser) -> bool needs { std.sys.Clock, std.sys.Stdio, nt.net.Fetcher } {
+    let opened: Result<(), nt.proto.Failure> = try browser.open_profile()
+    if opened is .Err(e) { std.sys.Stdio.eprintln("nosferatab: can't open the profile: ${e.message}") }
+    opened.is_ok()
+}
+
+/// Says what the browser has for a person, on standard error.
+fn print_warnings(mut browser: nt.driver.Browser) needs { std.sys.Stdio } {
+    for w in browser.take_warnings() { std.sys.Stdio.eprintln("nosferatab: $w") }
+}
+
+/// How long a page may take over what happened between two calls, such as an edit that a dev server
+/// told it of. An agent that looks after an edit must not see the old page.
+priv const NEWS_MS: u32 = 1000
+
+/// Standard input that gives memory back when the next message takes a while.
+layer RestingInput(runtime: nt.v8.Runtime): std.sys.Stdio needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, nt.v8.Native, nt.skia.Native } {
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if !has_input(REST_NS) {
+            let _ = tidy(runtime)
+            if !has_input(PIXELS_NS - REST_NS) { rest(PIXELS_NS, true) }
+        }
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    ..
+}
+
+/// Waits for standard input. Files, which can't be waited for, always have some.
+priv fn has_input(limit_ns: u64) -> bool needs { std.sys.Poll } {
+    let got: Result<bool, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let ready: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut ready, .Some(limit_ns))? > 0
+    }
+    match got { .Ok(some) => some, .Err(_) => true }
+}
+
 /// Carries out what a client sent, and leaves the answer in the session.
 priv fn answer_event(mut browser: nt.driver.Browser, mut session: mcp.Session, move event: mcp.Event)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     let .Some(job) = nt.mcp.take(mut session, event) else { return }
+    browser.catch_up(NEWS_MS)
     browser.submit(nt.proto.Envelope { id: 0, context: 1, page: job.page, command: job.command.clone() })
     // A page may have work without end, so this waits for the reply only.
     let got = browser.take_replies()
@@ -52,5 +105,7 @@ priv fn answer_event(mut browser: nt.driver.Browser, mut session: mcp.Session, m
         }
         got = browser.take_replies()
     }
-    for r in got { nt.mcp.finish(mut session, job, r) }
+    let opened = browser.take_opened()
+    let offered = browser.take_offered()
+    for r in got { nt.mcp.finish_with(mut session, job, r, opened, offered) }
 }

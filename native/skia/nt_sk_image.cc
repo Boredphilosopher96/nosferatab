@@ -7,8 +7,11 @@
 #include "nt_sk_image.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <iterator>
 #include <list>
 #include <memory>
@@ -17,6 +20,12 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "include/codec/SkBmpDecoder.h"
 #include "include/codec/SkCodec.h"
@@ -29,6 +38,7 @@
 #include "include/codec/SkWebpDecoder.h"
 #include "include/core/SkBitmap.h"
 #include "include/core/SkData.h"
+#include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPicture.h"
@@ -41,7 +51,7 @@
 
 namespace {
 
-// Pixels that stay between drawings. A drawing may hold more while it runs.
+// Pixels that stay between drawings, until `nt_sk_rest`. A drawing may hold more while it runs.
 constexpr size_t kKept = 32 << 20;
 // One decoded image. Nothing in a page is worth more, and a small file can claim any size.
 constexpr size_t kLargest = 1 << 30;
@@ -50,17 +60,21 @@ struct File {
   sk_sp<SkData> bytes;
   SkEncodedOrigin origin;
   SkISize size;  // after the origin is applied
+  uint64_t digest;
+  uint32_t number;  // names it in the cache of pixels, where pages share it
+  SkISize own_size() const { return SkEncodedOriginSwapsWidthHeight(origin) ? SkISize{size.height(), size.width()} : size; }
 };
 struct Key {
-  uint32_t id;
+  uint32_t id;  // an image, or the number of its file in the cache
   SkIRect part;
   int level;  // each one halves the size
+  bool upright = false;  // turned as the file says, instead of as it is stored
   bool operator==(const Key &) const = default;
 };
 struct Hash {
   size_t operator()(const Key &k) const {
     uint64_t h = k.id;
-    for (int v : {k.part.fLeft, k.part.fTop, k.part.fRight, k.part.fBottom, k.level}) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15, h ^= h >> 32;
+    for (int v : {k.part.fLeft, k.part.fTop, k.part.fRight, k.part.fBottom, k.level * 2 + k.upright}) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15, h ^= h >> 32;
     return size_t(h);
   }
 };
@@ -68,13 +82,19 @@ struct Entry {
   Key key;
   bool ready = false;
   sk_sp<SkImage> image;  // null for a file that can't be decoded
+  uint64_t used = 0;     // when it was asked for last
   size_t bytes() const { return image ? image->imageInfo().computeMinByteSize() : 0; }
 };
 
 struct Store {
+  std::unordered_map<uint32_t, uint32_t> pages_with;  // how many images have a file, by its number
   std::mutex lock;
   std::condition_variable decoded;
   std::unordered_map<uint32_t, std::shared_ptr<const File>> files;
+  // The same files by what is in them. Fifty pages of a shop show the same pictures, and each would
+  // hold them again.
+  std::unordered_multimap<uint64_t, std::weak_ptr<const File>> contents;
+  uint32_t last_number = 0;
   std::list<std::shared_ptr<Entry>> recent;  // the last one drawn is in front
   std::unordered_map<Key, std::list<std::shared_ptr<Entry>>::iterator, Hash> entries;
   size_t kept = 0;
@@ -95,6 +115,17 @@ struct Store {
     }
   }
 };
+std::atomic<uint64_t> last_drawing;
+
+#if defined(__GLIBC__)
+// Memory that a thread frees stays with its part of malloc, up to 8 MB for each thread that drew, and
+// malloc_trim skips the largest piece. Only the thread itself can give that back, by a call to free while
+// the limit is low.
+constexpr int kLimit = 8 << 20, kLow = 64 << 10;
+std::atomic<bool> is_giving_back;
+std::atomic<uint64_t> given_back;  // the last drawing after which that was done
+#endif
+
 // Never destroyed, because threads may still draw while the process exits.
 Store &store() { static auto *s = new Store; return *s; }
 
@@ -102,6 +133,29 @@ std::unique_ptr<SkCodec> codec_of(sk_sp<SkData> bytes) {
   static constexpr SkCodecs::Decoder kDecoders[] = {SkPngDecoder::Decoder(), SkJpegDecoder::Decoder(), SkWebpDecoder::Decoder(),
                                                     SkGifDecoder::Decoder(), SkBmpDecoder::Decoder(),  SkIcoDecoder::Decoder()};
   return SkCodec::MakeFromData(std::move(bytes), kDecoders);
+}
+
+// A copy of a file. A PNG that says nothing about its colors but a gamma of 1/2.2 means sRGB, as in the
+// png crate that Chromium reads it with, so that chunk is left out.
+sk_sp<SkData> copy_of(const uint8_t *p, size_t n) {
+  auto number = [&](size_t i) { return uint32_t(p[i]) << 24 | uint32_t(p[i + 1]) << 16 | uint32_t(p[i + 2]) << 8 | p[i + 3]; };
+  size_t gamma = 0;
+  if (n > 8 && !memcmp(p, "\x89PNG\r\n\x1a\n", 8)) {
+    for (size_t i = 8; n - i >= 12;) {
+      size_t size = number(i);
+      const uint8_t *name = p + i + 4;
+      if (size > n - i - 12 || !memcmp(name, "IDAT", 4)) break;
+      if (!memcmp(name, "cHRM", 4) || !memcmp(name, "iCCP", 4) || !memcmp(name, "sRGB", 4) || !memcmp(name, "cICP", 4)) return SkData::MakeWithCopy(p, n);
+      if (!memcmp(name, "gAMA", 4) && size == 4 && number(i + 8) == 45455) gamma = i;
+      i += size + 12;
+    }
+  }
+  if (!gamma) return SkData::MakeWithCopy(p, n);
+  sk_sp<SkData> out = SkData::MakeUninitialized(n - 16);
+  uint8_t *to = static_cast<uint8_t *>(out->writable_data());
+  memcpy(to, p, gamma);
+  memcpy(to + gamma, p + gamma + 16, n - gamma - 16);
+  return out;
 }
 
 bool allocate(SkBitmap &b, SkISize size, SkAlphaType alpha) {
@@ -154,7 +208,7 @@ SkSamplingOptions sampler(uint32_t sampling) {
 }
 
 // All pixels of a file, or `level` of them where the decoder itself can scale.
-std::optional<SkBitmap> decode(const File &file, int level) {
+std::optional<SkBitmap> decode(const File &file, int level, bool upright) {
   std::unique_ptr<SkCodec> codec = codec_of(file.bytes);
   if (!codec) return {};
   SkISize size = at_level(codec->dimensions(), level);
@@ -164,7 +218,7 @@ std::optional<SkBitmap> decode(const File &file, int level) {
   SkCodec::Result r = codec->getPixels(b.pixmap());
   // What a damaged file gave before the damage is shown.
   if (r != SkCodec::kSuccess && r != SkCodec::kIncompleteInput && r != SkCodec::kErrorInInput) return {};
-  if (file.origin == kTopLeft_SkEncodedOrigin) return b;
+  if (!upright || file.origin == kTopLeft_SkEncodedOrigin) return b;
   SkBitmap turned;
   if (!allocate(turned, SkEncodedOriginSwapsWidthHeight(file.origin) ? SkISize{size.height(), size.width()} : size, b.alphaType())) return {};
   if (!SkPixmapUtils::Orient(turned.pixmap(), b.pixmap(), file.origin)) return {};
@@ -173,12 +227,12 @@ std::optional<SkBitmap> decode(const File &file, int level) {
 
 // Decodes and scales in one go, a row at a time. Null where the format can't, such as WebP and
 // interlaced PNG.
-sk_sp<SkImage> shrink(const File &file, SkISize to) {
+sk_sp<SkImage> shrink(const File &file, SkISize to, bool upright) {
   std::unique_ptr<SkCodec> codec = codec_of(file.bytes);
   if (!codec) return nullptr;
   SkISize size = codec->dimensions();
   SkImageInfo info = pixel_info(size.width(), size.height()).makeAlphaType(codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : kPremul_SkAlphaType);
-  Halves halves(size, times_to_halve(file.size, to));
+  Halves halves(size, times_to_halve(upright ? file.size : size, to));
   // As for whole images, a small file must not make the page wait for pixels without end.
   if (halves.size == size || info.computeMinByteSize() > kLargest) return nullptr;
   if (codec->startScanlineDecode(info) != SkCodec::kSuccess || codec->getScanlineOrder() != SkCodec::kTopDown_SkScanlineOrder) return nullptr;
@@ -190,7 +244,7 @@ sk_sp<SkImage> shrink(const File &file, SkISize to) {
     codec->getScanlines(row.data(), 1, row.size() * 4);
     done += halves.take(row.data(), small.getAddr32(0, done));
   }
-  if (file.origin != kTopLeft_SkEncodedOrigin) {
+  if (upright && file.origin != kTopLeft_SkEncodedOrigin) {
     SkISize s = halves.size;
     if (!allocate(turned, SkEncodedOriginSwapsWidthHeight(file.origin) ? SkISize{s.height(), s.width()} : s, small.alphaType())) return nullptr;
     if (!SkPixmapUtils::Orient(turned.pixmap(), small.pixmap(), file.origin)) return nullptr;
@@ -204,15 +258,16 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead = false);
 
 // SoftwareImageDecodeCache::DecodeImageIfNecessary.
 sk_sp<SkImage> make(const File &file, const Key &key) {
-  SkIRect all = SkIRect::MakeSize(file.size);
+  SkISize size = key.upright ? file.size : file.own_size();
+  SkIRect all = SkIRect::MakeSize(size);
   bool whole = key.part == all;
   if (key.level == 0 && whole) {
-    auto b = decode(file, 0);
+    auto b = decode(file, 0, key.upright);
     return b ? finished(*b) : nullptr;
   }
   if (whole) {
-    if (auto b = decode(file, key.level)) return finished(*b);
-    if (auto small = shrink(file, at_level(file.size, key.level))) return small;
+    if (auto b = decode(file, key.level, key.upright)) return finished(*b);
+    if (auto small = shrink(file, at_level(size, key.level), key.upright)) return small;
   }
   // Other parts of the same image probably follow, so then all of it is worth keeping.
   sk_sp<SkImage> kept;
@@ -222,13 +277,13 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
   static std::mutex large;
   std::unique_lock<std::mutex> turn;
   if (whole) {
-    if (SkImageInfo::MakeN32Premul(file.size).computeMinByteSize() > 8 << 20) turn = std::unique_lock(large);
-    auto b = decode(file, 0);
+    if (SkImageInfo::MakeN32Premul(size).computeMinByteSize() > 8 << 20) turn = std::unique_lock(large);
+    auto b = decode(file, 0, key.upright);
     if (!b) return nullptr;
     alone = std::move(*b);
     from = alone.pixmap();
   } else {
-    kept = pixels_of({key.id, all, 0});
+    kept = pixels_of({key.id, all, 0, key.upright});
     if (!kept || !kept->peekPixels(&from)) return nullptr;
   }
   SkBitmap out;
@@ -254,10 +309,13 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   std::unique_lock l(s.lock);
   auto file = s.files.find(key.id);
   if (file == s.files.end()) return nullptr;
+  Key asked = key;
+  key.id = file->second->number;
   if (auto known = s.entries.find(key); known != s.entries.end()) {
     if (ahead) return nullptr;
     s.recent.splice(s.recent.begin(), s.recent, known->second);
     std::shared_ptr<Entry> e = *known->second;
+    e->used = nt_sk_now();
     s.decoded.wait(l, [&] { return e->ready; });
     return e->image;
   }
@@ -267,10 +325,11 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   s.entries[key] = s.recent.begin();
   std::shared_ptr<const File> f = file->second;
   l.unlock();
-  sk_sp<SkImage> image = make(*f, key);
+  sk_sp<SkImage> image = make(*f, asked);
   l.lock();
   e->image = image;
   e->ready = true;
+  e->used = nt_sk_now();
   // The image may have been dropped meanwhile, and its number used again.
   if (auto here = s.entries.find(key); here != s.entries.end() && *here->second == e) {
     s.kept += e->bytes();
@@ -281,13 +340,49 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
   return image;
 }
 
+// How many files with the same digest are compared. Files that were made to collide are kept twice.
+constexpr int kLooks = 8;
+uint64_t digest_of(const uint8_t *p, size_t n) {
+  uint64_t h = n;
+  auto take = [&](size_t at) {
+    uint64_t v = 0;
+    memcpy(&v, p + at, std::min<size_t>(8, n - at));
+    h = (h ^ v) * 0x9e3779b97f4a7c15;
+    h ^= h >> 32;
+  };
+  // Enough of it to tell files of one site apart. Equal ones are compared whole.
+  size_t step = std::max<size_t>(8, n / 512);
+  for (size_t at = 0; at < n; at += step) take(at);
+  if (n > 8) take(n - 8);
+  return h;
+}
+std::shared_ptr<const File> same_file(Store &s, uint64_t digest, const uint8_t *p, size_t n, SkEncodedOrigin origin) {
+  auto [at, end] = s.contents.equal_range(digest);
+  for (int i = 0; at != end && i < kLooks; ++at, i++) {
+    std::shared_ptr<const File> f = at->second.lock();
+    if (f && f->origin == origin && f->bytes->size() == n && !memcmp(f->bytes->data(), p, n)) return f;
+  }
+  return nullptr;
+}
+
 void drop(Store &s, uint32_t id) {
+  auto file = s.files.find(id);
+  if (file == s.files.end()) return;
+  std::shared_ptr<const File> f = std::move(file->second);
+  s.files.erase(file);
+  // Threads that decode it hold it too, so ask the pages.
+  for (auto [at, end] = s.contents.equal_range(f->digest); at != end; ++at) {
+    if (at->second.lock() != f) continue;
+    if (--s.pages_with[f->number]) return;
+    s.pages_with.erase(f->number);
+    s.contents.erase(at);
+    break;
+  }
   for (auto e = s.recent.begin(); e != s.recent.end();) {
     auto next = std::next(e);
-    if ((*e)->key.id == id) s.forget(e);
+    if ((*e)->key.id == f->number) s.forget(e);
     e = next;
   }
-  s.files.erase(id);
 }
 
 bool find(uint32_t id, SkISize *size, SkEncodedOrigin *turn) {
@@ -310,12 +405,12 @@ struct Ready {
   sk_sp<SkImage> image;
   SkPoint corner;
   SkVector scale;
-  SkEncodedOrigin turn;
 };
-std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool tiles, bool ahead = false) {
+std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &to_device, uint32_t sampling, bool upright, bool ahead = false) {
   SkISize size;
   SkEncodedOrigin turn;
   if (!find(id, &size, &turn)) return {};
+  if (!upright && SkEncodedOriginSwapsWidthHeight(turn)) size = {size.height(), size.width()};
   SkIRect all = SkIRect::MakeSize(size), part = from.roundOut();
   if (!part.intersect(all)) return {};
   SkSize scale;
@@ -325,112 +420,122 @@ std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &
   if (target.isEmpty()) return {};
   int level = sampling == 0 || !is_flat ? 0 : level_for(part.size(), target);
   // Tiles of a turned photo are made from a turned copy, which cc doesn't scale.
-  if (tiles && turn != kTopLeft_SkEncodedOrigin) level = 0;
+  if (upright && turn != kTopLeft_SkEncodedOrigin) level = 0;
   if (level == 0) {
-    sk_sp<SkImage> image = pixels_of({id, all, 0}, ahead);
+    sk_sp<SkImage> image = pixels_of({id, all, 0, upright}, ahead);
     if (!image) return {};
-    return Ready{std::move(image), {0, 0}, {1, 1}, turn};
+    return Ready{std::move(image), {0, 0}, {1, 1}};
   }
-  sk_sp<SkImage> image = pixels_of({id, part, level}, ahead);
+  sk_sp<SkImage> image = pixels_of({id, part, level, upright}, ahead);
   if (!image) return {};
   SkVector to_copy = {float(image->width()) / float(part.width()), float(image->height()) / float(part.height())};
-  return Ready{std::move(image), {float(part.x()), float(part.y())}, to_copy, turn};
+  return Ready{std::move(image), {float(part.x()), float(part.y())}, to_copy};
+}
+
+// Chromium draws some shaders with floats. A limit that changes nothing keeps Skia from its older code,
+// which blends with 4 bits. Measured on x86-64 Linux; Chromium on an ARM64 Mac uses the older code here
+// too (07-paint/border-image). Which of the two differences matters isn't known.
+[[maybe_unused]] sk_sp<SkShader> in_floats(sk_sp<SkShader> s) {
+  constexpr float kFar = 1 << 20;
+  return SkShaders::CoordClamp(std::move(s), SkRect::MakeLTRB(-kFar, -kFar, kFar, kFar));
 }
 
 // Fills `shape` with an image that `local` places.
-void fill_with(SkCanvas &canvas, const SkRRect &shape, const SkPixmap &from, const SkImage &image, const SkMatrix &local, SkTileMode across, SkTileMode down, SkEncodedOrigin turn, bool blends) {
+void fill_with(SkCanvas &canvas, const SkRRect &shape, const SkImage &image, const SkMatrix &local, SkTileMode across, SkTileMode down, bool blends) {
   SkPaint paint;
   paint.setAntiAlias(true);
-  SkMatrix ctm = canvas.getTotalMatrix(), back;
-  SkIRect area = ctm.mapRect(shape.rect()).roundOut();
-  if (!area.intersect(canvas.getDeviceClipBounds())) return;
-  sk_sp<SkImage> ready;
-  if (across == down && ctm.isScaleTranslate() && ctm.invert(&back)) ready = sampled(from, SkMatrix::Concat(ctm, local), area, drawing_corner, turn, blends, across == SkTileMode::kRepeat);
-  if (ready) {
-    back.preTranslate(float(area.left()), float(area.top()));
-    paint.setShader(ready->makeShader(SkSamplingOptions(SkFilterMode::kNearest), back));
-  } else {
-    paint.setShader(image.makeShader(across, down, sampler(blends), local));
-  }
+  paint.setShader(image.makeShader(across, down, sampler(blends), local));
   if (paint.getShader()) canvas.drawRRect(shape, paint);
+}
+
+// BitmapImage::Draw turns a photo while it draws. Gives the parts of the stored image and of the turned
+// canvas that belong to `from` and `to`.
+SkMatrix turned(SkEncodedOrigin turn, SkISize size, SkRect *from, SkRect *to) {
+  if (turn == kTopLeft_SkEncodedOrigin) return SkMatrix::I();
+  if (auto back = SkEncodedOriginToMatrix(turn, size.width(), size.height()).invert()) *from = back->mapRect(*from);
+  SkMatrix m = SkMatrix::Translate(to->left(), to->top());
+  // Of sizes that need not be whole, as ImageOrientation::TransformFromDefault.
+  SkMatrix unit = SkEncodedOriginToMatrix(turn, 0, 0);
+  SkRect r = unit.mapRect(SkEncodedOriginSwapsWidthHeight(turn) ? SkRect::MakeWH(to->height(), to->width()) : SkRect::MakeWH(to->width(), to->height()));
+  m.preTranslate(-r.left(), -r.top());
+  m.preConcat(unit);
+  *to = SkEncodedOriginSwapsWidthHeight(turn) ? SkRect::MakeWH(to->height(), to->width()) : SkRect::MakeWH(to->width(), to->height());
+  return m;
 }
 
 }  // namespace
 
-thread_local SkIPoint drawing_corner;
+uint64_t nt_sk_now() { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+void nt_sk_drew() { last_drawing.store(nt_sk_now(), std::memory_order_relaxed); }
 
 sk_sp<SkImage> picture_of(uint32_t id) {
   SkISize size;
   SkEncodedOrigin turn;
-  return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0}) : nullptr;
+  return find(id, &size, &turn) ? pixels_of({id, SkIRect::MakeSize(size), 0, true}) : nullptr;
 }
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
-  if (!canvas.quickReject(to)) ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false, true);
+  SkISize size;
+  SkEncodedOrigin turn;
+  if (canvas.quickReject(to) || !find(id, &size, &turn)) return;
+  SkRect source = from, target = to;
+  SkMatrix m = SkMatrix::Concat(canvas.getTotalMatrix(), turned(turn, size, &source, &target));
+  ready_for(id, source, SkMatrix::Concat(m, SkMatrix::RectToRect(source, target)), sampling, false, true);
 }
-void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (canvas.quickReject(target.rect()) || !(scale.x() > 0) || !(scale.y() > 0)) return;
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());
-  // Copies with room between them are drawn from all pixels.
+  // Copies of a part, or with room between them, are drawn from all pixels.
   constexpr float kAll = 1 << 30;
-  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() ? sampling : 0, true, true);
+  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() && part.isEmpty() ? sampling : 0, true, true);
 }
 
 // As cc's DrawImageRectOp::RasterWithFlags.
-void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
+void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling, const SkPaint *paint) {
   if (is_canvas(id)) {
     // Chromium scales canvases without alpha with exact weights, and others as images.
     sk_sp<SkImage> image = nt_sk_canvas_image(id);
     if (image && image->isOpaque()) return canvas.drawImageRect(image, from, to, sampler(sampling != 0), nullptr, SkCanvas::kFast_SrcRectConstraint);
   }
-  auto r = ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false);
+  SkISize size;
+  SkEncodedOrigin turn;
+  if (!find(id, &size, &turn)) return;
+  SkRect part = from, target = to;
+  SkAutoCanvasRestore restore(&canvas, true);
+  canvas.concat(turned(turn, size, &part, &target));
+  auto r = ready_for(id, part, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(part, target)), sampling, false);
   if (!r) return;
-  SkRect source = SkRect::MakeXYWH((from.x() - r->corner.x()) * r->scale.x(), (from.y() - r->corner.y()) * r->scale.y(), from.width() * r->scale.x(), from.height() * r->scale.y());
-  // As SkBitmapDevice::drawImageRect: a part of an image must not blend with the pixels around it.
-  SkMatrix local = SkMatrix::RectToRect(source, to);
-  SkRect seen = source, target = to;
-  if (!r->image->bounds().contains(source.roundOut())) {
-    if (!seen.intersect(SkRect::Make(r->image->bounds()))) return;
-    target = local.mapRect(seen);
-  }
-  SkIRect part = seen.roundOut();
-  sk_sp<SkImage> image = r->image;
-  SkPixmap pixels;
-  if (!image->peekPixels(&pixels)) return;
-  if (part != image->bounds()) {
-    if (!pixels.extractSubset(&pixels, part)) return;
-    // The pixels belong to `r`, which outlives the drawing.
-    image = SkImages::RasterFromPixmap(pixels, nullptr, nullptr);
-    if (!image) return;
-    local.preTranslate(float(part.left()), float(part.top()));
-  }
-  fill_with(canvas, SkRRect::MakeRect(target), pixels, *image, local, SkTileMode::kClamp, SkTileMode::kClamp, r->turn, sampling != 0);
+  SkRect source = SkRect::MakeXYWH((part.x() - r->corner.x()) * r->scale.x(), (part.y() - r->corner.y()) * r->scale.y(), part.width() * r->scale.x(), part.height() * r->scale.y());
+  SkPaint plain;
+  plain.setAntiAlias(true);
+  canvas.drawImageRect(r->image, source, target, sampler(sampling != 0), paint ? paint : &plain, SkCanvas::kStrict_SrcRectConstraint);
 }
 
 // As Image::DrawPattern.
-void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (!(scale.x() > 0) || !(scale.y() > 0) || !(room.x() >= 0) || !(room.y() >= 0)) return;
   SkISize size;
   SkEncodedOrigin turn;
   if (!find(id, &size, &turn)) return;
   SkRect whole = SkRect::Make(size), dest = target.rect();
+  if (!part.isEmpty() && !whole.intersect(SkRect::Make(part.roundOut()))) return;
+  bool is_whole = whole == SkRect::Make(size);
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());
   float right = first.x() + whole.width() * scale.x() + room.x(), bottom = first.y() + whole.height() * scale.y() + room.y();
   SkTileMode across = dest.left() >= first.x() && dest.right() <= right ? SkTileMode::kClamp : SkTileMode::kRepeat;
   SkTileMode down = dest.top() >= first.y() && dest.bottom() <= bottom ? SkTileMode::kClamp : SkTileMode::kRepeat;
-  if (room.isZero()) {
+  if (room.isZero() && is_whole) {
     auto r = ready_for(id, whole, SkMatrix::Concat(canvas.getTotalMatrix(), local), sampling, true);
     if (!r) return;
     local.preScale(1 / r->scale.x(), 1 / r->scale.y());
-    SkPixmap pixels;
-    if (r->image->peekPixels(&pixels)) fill_with(canvas, target, pixels, *r->image, local, across, down, kTopLeft_SkEncodedOrigin, sampling != 0);
+    fill_with(canvas, target, *r->image, local, across, down, sampling != 0);
     return;
   }
   SkPaint paint;
   paint.setAntiAlias(true);
   // One copy is recorded, with the room up to the next one.
-  sk_sp<SkImage> image = pixels_of({id, SkIRect::MakeSize(size), 0});
+  sk_sp<SkImage> image = pixels_of({id, SkIRect::MakeSize(size), 0, true});
   if (!image) return;
   // A recording keeps the image itself instead of a decoded copy, and then blends two smaller sizes.
   SkSamplingOptions how = sampler(sampling);
@@ -440,24 +545,54 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
   }
   SkRect tile = SkRect::MakeWH(whole.width() + room.x() / scale.x(), whole.height() + room.y() / scale.y());
   SkPictureRecorder recorder;
-  recorder.beginRecording(tile)->drawImageRect(image.get(), whole, whole, how, &paint, SkCanvas::kFast_SrcRectConstraint);
+  SkCanvas *one = recorder.beginRecording(tile);
+  if (is_whole) {
+    one->drawImageRect(image.get(), whole, SkRect::MakeWH(whole.width(), whole.height()), how, &paint, SkCanvas::kFast_SrcRectConstraint);
+  } else {
+    // Without the pixels around the part. The bitmaps share those of the image.
+    SkBitmap all, alone;
+    if (!image->asLegacyBitmap(&all) || !all.extractSubset(&alone, whole.round())) return;
+    alone.setImmutable();
+    paint.setShader(alone.asImage()->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, how));
+    one->drawRect(SkRect::MakeWH(whole.width(), whole.height()), paint);
+  }
   paint.setShader(recorder.finishRecordingAsPicture()->makeShader(across, down, SkFilterMode::kLinear, &local, &tile));
-  if (paint.getShader()) canvas.drawRRect(target, paint);
+  if (!paint.getShader()) return;
+#if !defined(__aarch64__)
+  paint.setShader(in_floats(paint.refShader()));
+#endif
+  canvas.drawRRect(target, paint);
 }
 
 extern "C" {
 
 int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orientation) {
   if (orientation < 1 || orientation > 8) return 0;
-  sk_sp<SkData> bytes = SkData::MakeWithCopy(p, n);
-  std::unique_ptr<SkCodec> codec = codec_of(bytes);
-  if (!codec) return 0;
-  File f{std::move(bytes), SkEncodedOrigin(orientation), codec->dimensions()};
-  if (SkEncodedOriginSwapsWidthHeight(f.origin)) f.size = {f.size.height(), f.size.width()};
   Store &s = store();
-  std::lock_guard l(s.lock);
+  SkEncodedOrigin origin = SkEncodedOrigin(orientation);
+  uint64_t digest = digest_of(p, n);
+  std::unique_lock l(s.lock);
+  std::shared_ptr<const File> same = same_file(s, digest, p, n, origin);
+  if (!same) {
+    l.unlock();
+    sk_sp<SkData> bytes = copy_of(p, n);
+    std::unique_ptr<SkCodec> codec = codec_of(bytes);
+    if (!codec) return 0;
+    File f{std::move(bytes), origin, codec->dimensions(), digest, 0};
+    if (SkEncodedOriginSwapsWidthHeight(origin)) f.size = {f.size.height(), f.size.width()};
+    l.lock();
+    // Another thread may have been quicker.
+    same = same_file(s, digest, p, n, origin);
+    if (!same) {
+      // Numbers of canvases are not in the cache, so only those of other files matter.
+      do f.number = ++s.last_number; while (s.pages_with.count(f.number) || is_canvas(f.number));
+      same = std::make_shared<const File>(std::move(f));
+      s.contents.emplace(digest, same);
+    }
+  }
+  s.pages_with[same->number]++;
   drop(s, id);
-  s.files[id] = std::make_shared<const File>(std::move(f));
+  s.files[id] = std::move(same);
   return 1;
 }
 void nt_sk_image_drop(uint32_t id) {
@@ -487,8 +622,60 @@ void nt_sk_page_close(uint32_t page) {
   s.pages[page] = false;
 }
 size_t nt_sk_image_kept(void) {
+  size_t copies = nt_sk_canvas_kept();
   std::lock_guard l(store().lock);
-  return store().kept;
+  return store().kept + copies;
+}
+int32_t nt_sk_rest(uint64_t quiet_ns, int32_t idle) {
+  uint64_t now = nt_sk_now();
+  auto is_old = [&](uint64_t used) { return now >= used && now - used >= quiet_ns; };
+  Store &s = store();
+  std::vector<std::shared_ptr<Entry>> gone;  // freed without the lock
+  {
+    std::lock_guard l(s.lock);
+    // Those in the middle can be newer, where a decode took long.
+    for (auto e = s.recent.begin(); e != s.recent.end();) {
+      auto next = std::next(e);
+      if ((*e)->ready && is_old((*e)->used)) {
+        gone.push_back(*e);
+        s.forget(e);
+      }
+      e = next;
+    }
+  }
+  gone.clear();
+  nt_sk_canvas_rest(now, quiet_ns);
+  // Another thread that draws right now does this when it comes to rest itself.
+  uint64_t drew = last_drawing.load(std::memory_order_relaxed);
+  if (!idle || !is_old(drew)) return 0;
+  SkGraphics::PurgeResourceCache();
+#ifdef __APPLE__
+  malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+  if (given_back.load() != drew && !is_giving_back.exchange(true)) {
+    given_back = drew;
+    mallopt(M_TRIM_THRESHOLD, kLow);
+    return 1;
+  }
+  malloc_trim(0);
+#endif
+  return 0;
+}
+void nt_sk_rest_thread(void) {
+#if defined(__GLIBC__)
+  // Large enough that free looks at the limit. A compiler may drop a pair of calls that it sees through.
+  void *volatile p = malloc(100 << 10);
+  free(p);
+#endif
+}
+void nt_sk_rest_end(void) {
+#if defined(__GLIBC__)
+  // Setting a limit ends malloc's own search for good ones, so these are what it finds after a few pictures.
+  mallopt(M_TRIM_THRESHOLD, kLimit);
+  mallopt(M_MMAP_THRESHOLD, kLimit / 2);
+  malloc_trim(0);
+  is_giving_back = false;
+#endif
 }
 
 }  // extern "C"

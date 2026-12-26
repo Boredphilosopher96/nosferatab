@@ -1,0 +1,158 @@
+/// Closes the doors of a process before it loads anything of a page. docs/sign-ins.md says why, and
+/// native/guard/sandbox.blood holds the rules.
+namespace nosferatab
+
+/// Folders whose whole content no page or command needs, so a browser started there gets nothing of them.
+priv fn is_too_wide(folder: view str, home: view str) -> bool { folder == "/" || home == folder || home.starts_with("$folder/") }
+
+/// What a page on the command line needs: its folder, for the files beside it, or only itself if that
+/// folder holds everything that a person has. Empty for a page from the network.
+priv fn place_of(url: view str) -> str needs { std.sys.Env, nt.guard.Native } {
+    let .Some(u) = nt.net.Url.parse(url, .None) else { return "" }
+    if u.scheme != "file" { return "" }
+    let path = real_place(u.file_path())
+    let folder = std.path.parent(path) ?? "/"
+    if is_too_wide(folder, real_place(std.sys.Env.var("HOME") ?? "")) { path } else { folder }
+}
+
+priv fn real_place(path: view str) -> str needs { nt.guard.Native } { nt.guard.real_path(path) ?? "" }
+
+/// What pages and commands get: the working folder, folders for temporary files and what a person named.
+/// A folder that a person named counts even if it is wide.
+priv fn room_for(walls: Walls, outs: [str], listens: bool, rules: view str) -> nt.guard.Room needs { std.sys.Env, nt.guard.Native } {
+    let home = real_place(std.sys.Env.var("HOME") ?? "")
+    let open: Vec<str> = []
+    let here = real_place(".")
+    if !here.is_empty() && !is_too_wide(here, home) { open.push(move here) }
+    for t in ["/tmp", std.sys.Env.var("TMPDIR") ?? ""] {
+        let real = if t.is_empty() { "" } else { real_place(t) }
+        if !real.is_empty() && !is_too_wide(real, home) { open.push(move real) }
+    }
+    for f in walls.files {
+        let real = if f.is_empty() { "" } else { real_place(f) }
+        if !real.is_empty() { open.push(move real) }
+    }
+    let reports: Vec<str> = []
+    for o in outs {
+        let there = if o.is_empty() { "" } else { real_place(o) }
+        if !there.is_empty() { reports.push(move there) }
+    }
+    let closed: Vec<str> = []
+    if std.sys.Env.var(HOME_VARIABLE) is .Some(d) {
+        let real = if d.is_empty() { "" } else { real_place(d) }
+        if !real.is_empty() { closed.push(move real) }
+    }
+    // Or a page could put another translation there for the next start.
+    if !rules.is_empty() { closed.push(rules.to_owned()) }
+    if !home.is_empty() { closed.push("${nt.guard.data_home(home, std.sys.Env.var("XDG_DATA_HOME") ?? "")}/nosferatab") }
+    nt.guard.Room { read: open.clone(), pictures: move open, reports: move reports, closed: move closed, listens, home: move home }
+}
+
+/// A sandbox that this process is about to enter.
+struct Doors {
+    /// Nothing will be closed: someone asked for that, or this system has no sandbox.
+    priv stay_open: bool
+    priv policy: str
+    /// Empty while the system translates the policy.
+    priv translated: Vec<u8>
+    priv grants: Vec<str>
+    /// Where translations are kept, or empty, and the name of this one.
+    priv dir: str
+    priv name: str
+}
+
+fn no_doors() -> Doors { Doors { stay_open: true, policy: "", translated: [], grants: [], dir: "", name: "" } }
+
+/// Gets ready to enter the sandbox. When the system has to translate the policy, that begins here and the
+/// caller goes on. `None` when it failed and a person was told. `out` is the folder of `capture`, and
+/// `notes` that of `compile`.
+priv fn prepare_doors(walls: Walls, out: view str, notes: view str, listens: bool) -> Option<Doors> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, nt.guard.Native } {
+    if walls.open || !nt.guard.has_sandbox() { return .Some(no_doors()) }
+    // An error here comes back when capture writes its files.
+    if !out.is_empty() { let _ = try std.sys.Fs.make_dir_all(out) }
+    let dir = rules_dir()
+    let room = room_for(walls, [out.to_owned(), notes.to_owned()], listens, dir)
+    let ready: Result<Doors, nt.guard.GuardError> = try { doors_for(room.policy()?, room.grants()?, dir)? }
+    if ready is .Err(_) { tell_no_sandbox() }
+    ready.ok()
+}
+
+/// `dir` is where translations are kept, or empty.
+priv fn doors_for(move policy: str, move grants: Vec<str>, move dir: str) -> Doors needs { nt.guard.Native } fails { nt.guard.GuardError } {
+    let name = nt.guard.translation_key(policy)?
+    let kept = read_translation(dir, name)
+    if kept.is_empty() { nt.guard.translate(policy)? }
+    Doors { stay_open: false, policy: move policy, translated: move kept, grants: move grants, dir: move dir, name: move name }
+}
+
+/// Enters the sandbox. A kept translation that the system refuses is made anew.
+fn Doors.close(move d: Doors) needs { std.sys.Fs, std.sys.Random, nt.guard.Native } fails { nt.guard.GuardError } {
+    if d.stay_open { return }
+    if !d.translated.is_empty() {
+        let entered: Result<(), nt.guard.GuardError> = try nt.guard.enter(d.translated, d.grants)
+        if entered.is_ok() { return }
+        if nt.guard.is_confined() { fail .Failed }
+        nt.guard.translate(d.policy)?
+    }
+    let made = nt.guard.translated()?
+    keep_translation(d.dir, d.name, made)
+    nt.guard.enter(made, d.grants)?
+}
+
+priv const HASH_LEN: u64 = 32
+/// Each update of the system leaves old ones behind.
+priv const MAX_TRANSLATIONS: u64 = 8
+
+priv const MAX_KEPT: u64 = 1 << 16
+
+/// Empty if there is none, or one that is damaged or that others could have written. The rules are part of
+/// what keeps pages in, so a doubtful file counts for nothing.
+priv fn read_translation(dir: view str, name: view str) -> Vec<u8> needs { nt.guard.Native } {
+    if dir.is_empty() { return [] }
+    let bytes = (try nt.guard.read_own(dir, name, MAX_KEPT)).ok() ?? []
+    if bytes.len() <= HASH_LEN || std.crypto.sha256(bytes[HASH_LEN..]) != bytes[0..HASH_LEN] { return [] }
+    bytes[HASH_LEN..].to_vec()
+}
+
+/// The next start translates again if this fails.
+priv fn keep_translation(dir: view str, name: view str, translated: [u8]) needs { std.sys.Fs, nt.guard.Native } {
+    if dir.is_empty() || (try nt.guard.private_dir(dir)) is .Err(_) { return }
+    let others = (try std.sys.Fs.list(dir.to_owned())).ok() ?? []
+    if others.len() >= MAX_TRANSLATIONS { for o in others { let _ = try std.sys.Fs.remove("$dir/${o.name}") } }
+    let all = std.crypto.sha256(translated).to_vec()
+    all.push_bytes(translated)
+    let _ = try nt.guard.write_own(dir, name, all)
+}
+
+/// Starts V8 and then closes the doors, before the first page. `None` when they stay open.
+priv fn start_scripting(move doors: Doors) -> Option<Scripting> needs { std.sys.Fs, std.sys.Random, nt.guard.Native, nt.v8.Native, HostSymbol } {
+    let s = Scripting.open()
+    let closed: Result<(), nt.guard.GuardError> = try doors.close()
+    if closed.is_ok() { return .Some(s) }
+    s.close()
+    .None
+}
+
+priv fn confine_keeper(dir: view str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } { confine(try nt.guard.keeper_policy(real_place(dir))) }
+priv fn confine_compiler(dir: view str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } {
+    if !confine(try nt.guard.compiler_policy(real_place(dir))) { return false }
+    // So that a mistake in the policy, or another reading of it by a later system, can't go unnoticed.
+    if nt.guard.has_sandbox() && !nt.guard.has_no_network() {
+        std.sys.Stdio.eprintln("nosferatab: the sandbox leaves the network open, so nothing was compiled")
+        return false
+    }
+    true
+}
+
+
+/// Enters a sandbox that has no grants. A person is told when that fails.
+priv fn confine(move policy: Result<str, nt.guard.GuardError>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, nt.guard.Native } {
+    if !nt.guard.has_sandbox() { return true }
+    let done: Result<(), nt.guard.GuardError> = try { doors_for((move policy)?, [], rules_dir())?.close()? }
+    if done.is_err() { tell_no_sandbox() }
+    done.is_ok()
+}
+
+priv fn tell_no_sandbox() needs { std.sys.Stdio, nt.guard.Native } {
+    std.sys.Stdio.eprintln("nosferatab: can't enter the sandbox, so nothing was loaded${if nt.guard.is_confined() { ". This process already is in one that it can't leave, and --no-sandbox makes do with that" } else { "" }}")
+}

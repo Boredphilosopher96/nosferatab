@@ -8,9 +8,10 @@ start, a few loads, and many small updates with a look after each. So the number
 
 ## The goal
 
-**Twice as fast as Lightpanda in half its memory, and ten times faster than headless Chromium in a tenth
-of its memory.** Where both apply, the stricter one is the gate. Speed means latency: every moment an agent
-waits, not only screenshots. Video is part of it. A benchmark that misses is a bug or is explained in this file.
+**In everything an agent does, twice as fast as the faster of Lightpanda and Chromium, in no more memory than
+now, and with the same picture.** At least as fast as the faster one is the minimum. Speed means latency:
+every moment an agent waits, not only screenshots. Video is part of it. A benchmark that misses is a bug or
+is explained in this file. The older goal of ten times Chromium stands where it is stricter.
 
 ### Where can twice Lightpanda come from?
 
@@ -102,9 +103,16 @@ compare pictures with it.
 
 **Fixed costs on the Mac.** V8 from process start to the end of a small script, with 120 interfaces: 4.9 ms
 and 11.1 MB with all of them on the global object, 3.3 ms and 8.7 MB from a startup snapshot, and 2.4 ms and
-5.8 MB when each interface is built the first time a script names it. **So we build them on first use and
-don't need a snapshot.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
+5.8 MB when each interface is built the first time a script names it. **So we build them on first use.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
 costs 5.8 ms, more than V8, so it is asked for on its own thread, and only when a page uses one.
+
+**What a new page costs.** Every page needs a V8 context, and whatever is put into one is paid for by every
+page. So nothing is set up there: web APIs written in JavaScript have stand-ins in V8's template (`Late` in
+`engine/script/js.blood`), and the first use of one runs the script that makes its group. The fetch library
+finishes only the classes that a page gets to see. The shipped program also carries a snapshot of a new
+context, 0.5 MB, which `tools/build.sh` makes, so it can't differ from the program. Copying it takes 7 million
+instructions instead of 13 to build one, and V8's own bare context is 4 of these. A snapshot of a context with
+the setup scripts run costs more than the scripts it saves: 0.12 MB in each page.
 
 ## Budgets
 
@@ -179,6 +187,95 @@ display list 40, everything else 20. Each package tests its own share.
   `Browser.start_record` and `Browser.take_record`, and goes on over navigations. It doesn't know
   garbage collection, raster or network times.
 
+## What one step costs on a heavy app
+
+**Why did a step take 33 ms when the engine worked for 8?** We took a React dashboard with 5,000 rows, a
+virtual table and canvas charts (`harness/perf/dashboard`), and an agent that acts, waits for two animation
+frames as Playwright does, and takes a screenshot. Linux x64, median, ms:
+
+| Step | Before | Now | Chromium | What it was |
+|---|---|---|---|---|
+| Load until ready | 390 | 250 | 280 | V8 left line numbers out while compiling, and compiled the 2.7 MB bundle again for each `Error` that a framework made |
+| Hover a chart | 34 | 10 | 150 | Two ticks of a 60 Hz display that nobody looks at |
+| Scroll the table | 33 | 15 | 134 | The same, and a full garbage collection after every pause: 22 to 45% of a step's instructions |
+
+None of these was a slow loop. So look for work that nobody needs before you make work faster:
+
+- **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page's clock moves on to the
+  next frame when the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers,
+  `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
+  hurry, nor while somebody records.
+- **The compiler sees the whole program.** Blood inlines nothing from one source file into another without
+  `--lto thin`. With it a page takes 14 to 23% fewer instructions. Profiles for the compiler (`--pgo`) add nothing.
+
+## What a read from JavaScript costs
+
+An answer from the engine costs about 90 ns, most of it the way there and back. So C++ gives what it can from the
+columns that the engine lends (see [the architecture](architecture.md)). Linux x64, ns for each read, 10,000 elements:
+
+| Read | Before | Now | Chromium |
+|---|---|---|---|
+| `className` | 91 | 15 | 17 |
+| `id` | 91 | 26 | 34 |
+| `tagName`, `nodeName` | 103 | 11 | 24 |
+| `localName` | 91 | 10 | 12 |
+| `getAttribute('data-i')`, another value on each element | 152 | 27 | 47 |
+| `hasAttribute` | 130 | 15 | 27 |
+| `title`, read over and over | 91 | 27 | 19 |
+| `title`, the first time | 110 | 40 | 900 |
+| `list[i]` with `list.length` | 200 | 18 to 23 | 20 to 23 |
+| `for (const e of list)`, per element | 310 | 83 | 77 |
+| `[...list]`, per element | 328 | 3 | 3 |
+
+Chromium keeps a JavaScript string for each value of an attribute. That makes the first read slow and the next ones
+quick. We make a new string each time, unless the value is that of `class`.
+
+## Caches
+
+**A cache is the last resort,** because it often hides a slow design: first remove the work, then lay out the
+data better, then use SIMD. A cache needs a size limit, a rule for when an entry is stale, and a measurement. We
+built the program once without each of these and counted instructions, on ordinary pages (an article, a shop, a
+dashboard, 1,000 table rows) and on pages made to need that cache. The last column gives the largest number for
+ordinary pages first, then the one for the page made for it.
+
+| Cache | Limit | Stale when | Without it |
+|---|---|---|---|
+| Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more; 8% for labels on a canvas |
+| Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 2.5% more; 73% for 2,000 cards that use `var()` |
+| Values after `var()` (`style/sheets.blood`) | 128 | Never: the key is the text | Nothing; 6% for the same cards |
+| Selector answers (`css/matcher.blood`) | 256 | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
+| Parsed selectors of `querySelector`, `matches` and `closest` (`css/finder.blood`) | 64 | Never: the key is the text | 83% more for 45,000 calls with three selectors |
+| Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
+| Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
+| Rules of the element that `getComputedStyle` read last (`style/explain.blood`) | 1 | Any update of styles | 70% more for 10 values of each of 300 hidden elements |
+| Sizes of a box's content (`layout/work.blood`) | 4 for each box | Its content or style changes | 1% more; 6 times as much for flex boxes nested 14 deep |
+| Shaped paragraphs that were measured, not placed (`layout/inline/collect.blood`) | 1 for each box, over 64 bytes of text | Its content or style changes | Nothing; 21% for much text in flex boxes |
+| Font sizes and heights (`text/fonts.blood`) | 4,096 | Web fonts change | 6% more; 10% for labels on a canvas |
+| Installed fonts by name (`native/skia/nt_sk.cc`) | 4,096 | Never: fonts installed later need a restart | 7.6 times as much for 1,500 font styles, and milliseconds for each name on a Mac |
+| HarfBuzz fonts by size (`native/text/nt_text.cc`) | 256 for each thread | Never: the key is font and size | 0.5% more; 0.8% for 1,500 sizes |
+| Drawn glyphs (Skia) | Skia's own, 2 MB | Never: the key is font, size and position | 2 to 6% more |
+| Decoded images (`native/skia/nt_sk_image.cc`) | 32 MB, least used first | The image is dropped | Nothing for one picture; 19% for five of a page with small images |
+| Compiled scripts (V8) | V8's own | V8 decides by age | Nothing on ordinary pages or for loading a page again; 5 times as much for `new Function` with the same text |
+| HTTP answers (`net/cache.blood`) | 32 MB for each context, 4 MB for one answer | As RFC 9111 says | No instructions, but a request for every script, sheet and image of each page |
+
+These are not caches, though they keep things:
+
+- **The layout of the last frame.** Boxes that did not change keep their results, and their rows in the fragment
+  tree. That is the design, and a full layout must give the same. Without the results, 36 layouts after small changes
+  took over 3 times as much. Without the rows, 120 of them took 55% more.
+  Everything is dropped when it has grown to three times its first size plus 8,192 rows.
+- **Lists to use again,** so that layout does not allocate: 16 paragraphs and 8 line breakers. They save 0.3 to 0.9%.
+- **The font of a canvas.** Setting the text it already has does nothing. Without that, 45% more for a script that sets
+  the same font before each measurement.
+
+What did not stay: a table for names of tags and one for names lately met hid a slow lookup. 10,000 table rows as
+`innerHTML` took 46 ms instead of 27 without one of them. A table made at compile time (`base/known.blood`) replaced
+both, and is quicker. A second table of installed fonts by name, in front of the one above, saved 0 to 0.7%.
+
+JavaScript's strings for atoms (`Names` in `native/v8/nt_v8_internal.h`) are no cache: an atom never gets another
+text, so no entry goes out of date. There is at most one for each atom, and only for tags and values of `class`
+that a script has read. The table of names that scripts give to `getAttribute` stops at 1,024.
+
 ## Where the time should go, and what we do about it
 
 | Cost | Approach |
@@ -190,6 +287,7 @@ display list 40, everything else 20. Each package tests its own share.
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
 | Recomputing after a change | Invalidation sets built from the selectors, so that `.open` touches only what it can affect |
 | Layout | Results cached by constraint space, and kept from one layout to the next. Only changed boxes and those around them are laid out again, with the same result as a full layout (`engine/layout/kept.blood`). Only what changed is copied into the fragment tree while every fragment keeps its row (`patch.blood`) |
+| `@scope` | The roots of each scope for the element asked about and its ancestors, by sheet and rule. An element takes over its parent's. They last for one matcher, so for one unchanged document |
 | Shaping | A cache by word, font and size, as in Blink |
 | Painting | Display list pieces kept per stacking context. Only tiles whose content changed are drawn |
 | Encoding | PNG bands compressed separately and in parallel. A band that did not change is not compressed again |
@@ -199,6 +297,6 @@ display list 40, everything else 20. Each package tests its own share.
 
 1. Measure before optimizing, on arm64, in a release build.
 2. Every optimization keeps the slow version in tests as its reference.
-3. A cache needs a named key, a named event that empties it, and a size limit.
+3. A cache needs a named key, a named event that empties it, a size limit, and a line in the table above with what it saves.
 4. Memory that only a command needs is freed when the command ends. An idle page holds its document,
    its results and its script heap, nothing else.

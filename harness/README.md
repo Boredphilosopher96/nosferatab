@@ -32,6 +32,11 @@ itself renders them in one of two ways depending on timing:
 - A background color behind a rounded, opaque image. Chromium skips the background only if the image was already decoded
   when it painted, which changes the pixels along the edge.
 
+`14-frameworks` has pages built with real libraries: Bootstrap 5.3.9, Tailwind 4.3.5, MUI 9.6.0 and Ant Design 6.7.5 with
+React 19.3.1, and Svelte 5.63.0. Their code is committed as built, so nothing is fetched. All of it may be redistributed;
+[LICENSES.txt](fixtures/14-frameworks/LICENSES.txt) names each package with its version and license. The pages use the
+bundled fonts, and those drawn by a script keep `reftest-wait` until they are drawn.
+
 ## Results
 
 `run` writes to `harness/out`: `report.json` for programs, `summary.md` for CI, and `index.html` with the images side by side.
@@ -116,5 +121,5 @@ Hosted CI machines are shared and noisy. Use their numbers to spot large changes
 
 ## Checking the harness
 
-`npm test` in `runner/` covers the library. `npm run self-check` runs the pinned Chromium against its own references, which must
+`npm test` in `runner/` covers the library, and that no script starts another Chromium than the pinned one (`tools/pinned.js` starts it). `npm run self-check` runs the pinned Chromium against its own references, which must
 match everywhere, and then against an altered stylesheet, which must match nowhere.

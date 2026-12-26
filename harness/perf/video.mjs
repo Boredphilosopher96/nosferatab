@@ -8,9 +8,10 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromiumFlags, fetchChromium, PIN } from '../runner/lib/chromium.mjs';
 import { tool } from './browsers.mjs';
+import { Peer } from './cdp.mjs';
 
 const { values: o } = parseArgs({ options: {
-  browser: { type: 'string' }, only: { type: 'string', default: 'latency,memory' }, changes: { type: 'string', default: '120' },
+  browser: { type: 'string' }, only: { type: 'string', default: 'latency,start,memory' }, changes: { type: 'string', default: '120' },
   runs: { type: 'string', default: '3' }, 'no-chrome': { type: 'boolean', default: false },
 } });
 if (!o.browser) throw new Error('give the program with --browser PATH');
@@ -21,19 +22,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const at = (sorted, share) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * share))];
 
 // Messages that end with `end` on two streams of a program.
-class Peer {
+class Piped extends Peer {
   constructor(cmd, args, stdio, [input, output], end) {
+    super();
     this.child = spawn(cmd, args, { stdio, cwd: dir, env: { ...process.env, PWD: dir } });
     this.exited = new Promise((r) => { this.child.on('exit', r); });
     this.input = this.child.stdio[input];
     this.input.on('error', () => {});
     this.end = end;
-    this.pending = new Map();
-    this.waiters = new Map();
-    this.nextId = 0;
-    const fail = (why) => { for (const p of this.pending.values()) p.reject(why); };
-    this.child.on('error', fail);
-    this.child.on('exit', (code) => fail(new Error(`${cmd} stopped with ${code}`)));
+    this.child.on('error', (e) => this.fail(e));
+    this.child.on('exit', (code) => this.fail(new Error(`${cmd} stopped with ${code}`)));
     let parts = [];
     this.child.stdio[output].on('data', (d) => {
       for (let i; (i = d.indexOf(end)) >= 0; d = d.subarray(i + 1)) {
@@ -43,26 +41,13 @@ class Peer {
       if (d.length) parts.push(d);
     });
   }
-  take(m) {
-    const p = m.id === undefined ? undefined : this.pending.get(m.id);
-    if (!p) { this.waiters.get(m.method)?.(m.params); return; }
-    this.pending.delete(m.id);
-    if (m.error) p.reject(new Error(`${p.method}: ${m.error.message}`)); else p.resolve(m.result);
-  }
   tell(message) { this.input.write(JSON.stringify(message) + this.end); }
-  send(method, params = {}, more = {}) {
-    const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.tell({ id, method, params, ...more });
-    });
-  }
   async stop() { this.child.kill('SIGKILL'); await this.exited; }
 }
 
 // From sending the script that changes a color until the frame that shows it is here.
 async function latency(name, cmd, args, format) {
-  const b = new Peer(cmd, [...args, '--remote-debugging-pipe'], ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], [3, 4], '\0');
+  const b = new Piped(cmd, [...args, '--remote-debugging-pipe'], ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], [3, 4], '\0');
   try {
     const { browserContextId } = await b.send('Target.createBrowserContext');
     const { targetId } = await b.send('Target.createTarget', { url: 'about:blank', browserContextId });
@@ -99,30 +84,59 @@ async function latency(name, cmd, args, format) {
   } finally { await b.stop(); }
 }
 
-// Five seconds of the page's own time, with a change every 40 ms, over MCP.
-async function memory(what) {
-  const recorded = what === 'recording';
+// A page that changes every 40 ms of its own time.
+function changing() {
   const page = path.join(dir, 'changing.html');
   fs.writeFileSync(page, `${fs.readFileSync(CARD, 'utf8')}<script>let n = 0; setInterval(() => { document.querySelector('.card').style.background = 'rgb(' + (++n) + ', 200, 200)' }, 40)</script>`);
-  const b = new Peer(own, ['mcp'], ['pipe', 'pipe', 'ignore'], [0, 1], '\n');
+  return page;
+}
+
+// The MCP server and a function that calls its tools.
+async function agent() {
+  const b = new Piped(own, ['mcp'], ['pipe', 'pipe', 'ignore'], [0, 1], '\n');
+  await b.send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'perf', version: '1' } }, { jsonrpc: '2.0' });
+  b.tell({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const call = async (name, args) => {
+    const r = await b.send('tools/call', { name, arguments: args }, { jsonrpc: '2.0' });
+    const text = r.content.filter((c) => c.type === 'text').map((c) => c.text).join(' ');
+    if (r.isError) throw new Error(`${name}: ${text}`);
+    return text;
+  };
+  return { b, call };
+}
+
+// What the first actions of a recording take, one right after the other, while the encoder starts.
+async function start(recorded) {
+  const { b, call } = await agent();
+  try {
+    if (recorded) await call('video', { path: path.join(dir, 'a.mp4') });
+    await call('open', { url: changing() });
+    const t = [];
+    for (let i = 0; i < 20; i++) {
+      const from = performance.now();
+      await call('evaluate', { source: 'await new Promise((r) => { setTimeout(r, 40); })' });
+      t.push(performance.now() - from);
+    }
+    const video = recorded ? (await call('video', {})).match(/[\d.]+ s in \d+ frames/)?.[0] : '';
+    t.sort((x, y) => x - y);
+    console.log(`| ${recorded ? 'recording' : 'not recording'} | ${at(t, 0.5).toFixed(2)} | ${at(t, 1).toFixed(2)} | ${video} |`);
+  } finally { await b.stop(); }
+}
+
+// Five seconds of the page's own time, over MCP.
+async function memory(what) {
+  const recorded = what === 'recording';
+  const { b, call } = await agent();
   const watch = spawn(tool('treemem'), ['-w', '2', String(b.child.pid)], { stdio: ['pipe', 'pipe', 'inherit'] });
   let peak = '';
   watch.stdout.on('data', (d) => { peak += d; });
   const watched = new Promise((r) => { watch.on('close', r); });
   try {
-    await b.send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'perf', version: '1' } }, { jsonrpc: '2.0' });
-    b.tell({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    const call = async (name, args) => {
-      const r = await b.send('tools/call', { name, arguments: args }, { jsonrpc: '2.0' });
-      const text = r.content.filter((c) => c.type === 'text').map((c) => c.text).join(' ');
-      if (r.isError) throw new Error(`${name}: ${text}`);
-      return text;
-    };
     if (recorded) await call('video', { path: path.join(dir, 'a.mp4') });
-    await call('open', { url: page });
+    await call('open', { url: changing() });
     if (what === 'screenshot') await call('screenshot', {});
     const from = performance.now();
-    await call('advance', { ms: 5000 });
+    await call('act', { steps: [{ do: 'wait', ms: 5000 }] });
     const ms = performance.now() - from;
     const video = recorded ? (await call('video', {})).match(/[\d.]+ s in \d+ frames/)?.[0] : '';
     watch.stdin.end();
@@ -140,6 +154,10 @@ try {
       const exe = await fetchChromium('chrome-headless-shell');
       for (const format of ['jpeg', 'png']) await latency(`chrome-headless-shell ${PIN.version}`, exe, chromiumFlags(path.join(dir, `profile-${format}`)), format);
     }
+  }
+  if (wanted.includes('start')) {
+    console.log('\n| First 20 actions | Median ms | Slowest ms | Video |\n| --- | ---: | ---: | --- |');
+    for (let i = 0; i < Number(o.runs); i++) for (const recorded of [false, true]) await start(recorded);
   }
   if (wanted.includes('memory')) {
     console.log('\n| 5 s of page time | Peak MB | Private MB | Real ms | Video |\n| --- | ---: | ---: | ---: | --- |');

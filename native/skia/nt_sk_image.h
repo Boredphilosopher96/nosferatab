@@ -14,25 +14,18 @@ inline SkImageInfo pixel_info(int w, int h) {
   return SkImageInfo::Make(w, h, kN32_SkColorType, kPremul_SkAlphaType, sk_ref_sp(srgb));
 }
 
-/* Where the page's pixels that this thread draws start. */
-extern thread_local SkIPoint drawing_corner;
-
 /* `sampling` is 0 nearest, 1 linear, 2 linear with smaller copies. `id` is an image or a canvas, here and
  * below. */
 /* Decodes what draw_image or draw_image_tiles will need, unless some thread already does. */
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling);
-void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room);
-void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling);
+void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part);
+/* `paint` has what a canvas adds. */
+void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling, const SkPaint *paint = nullptr);
 /* All pixels, or null. */
 sk_sp<SkImage> picture_of(uint32_t id);
 /* `first` is the corner of a copy, `scale` px per pixel of the image, `room` px between copies. */
-void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room);
+void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part);
 
-/* The pixels of `area` of the device when `from` is drawn with `to_device`, blended or by the nearest
- * pixel, as Chromium's Skia works them out. `corner` is where the device lies on the page, and `turn` what
- * was done to the pixels of the file, or nothing if Chromium does the same before it draws. Null where
- * the Skia here draws the same by itself. */
-sk_sp<SkImage> sampled(const SkPixmap &from, const SkMatrix &to_device, const SkIRect &area, SkIPoint corner, SkEncodedOrigin turn, bool blends, bool repeats);
 /* Halves both sides of an image a number of times, from one row at a time, so that a large file never
  * has to be in memory as pixels. */
 class Halves {

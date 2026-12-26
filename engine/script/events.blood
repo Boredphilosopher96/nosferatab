@@ -22,6 +22,8 @@ pub enum ListenerKind {
     Handler
     /// `<p onclick="...">`, compiled from the attribute when it first runs.
     Attribute
+    /// `onclick = {}`, which stays there and does nothing.
+    Idle
 }
 
 @derive(Copy, Eq, Show)
@@ -37,7 +39,9 @@ pub struct Listener {
     pub passive: bool
 }
 
-pub fn ListenerKind.is_handler(k: ListenerKind) -> bool { k == .Handler || k == .Attribute }
+pub fn ListenerKind.is_handler(k: ListenerKind) -> bool { k == .Handler || k == .Attribute || k == .Idle }
+/// Whether a script set the handler, so that the page holds its value.
+pub fn ListenerKind.is_set(k: ListenerKind) -> bool { k == .Handler || k == .Idle }
 
 /// One stop on an event's way from its target up to the window.
 @derive(Copy, Eq, Show)
@@ -46,6 +50,12 @@ pub struct Step {
     /// What `event.target` says to listeners here: inside a shadow tree the real target, outside it
     /// the host.
     pub shown: Target
+    /// What `event.relatedTarget` says here, if the event has one.
+    pub related: Target = .None
+    /// Going up, the event ends before this step.
+    pub is_end: bool = false
+    /// On the last node: the event forgets its targets afterwards, so that no shadow tree leaks.
+    pub clears: bool = false
 }
 
 /// How to go up from a node.
@@ -120,6 +130,8 @@ pub struct EventState {
     priv listeners: Map<Target, Vec<Listener>>
     /// Look for targets that are gone when there are this many.
     priv sweep_at: u64
+    /// How many nodes the document had freed at the last look.
+    priv swept_freed: u64
     /// How many listeners each event name has, so that an event nobody listens for costs nothing.
     priv counts: Map<nt.base.Atom, u32>
     priv last_listener: u32
@@ -130,6 +142,8 @@ pub struct EventState {
     pub iteration: nt.base.Atom
     /// Lent out for targets without listeners. Always empty.
     priv nobody: Vec<Listener>
+    /// The element whose attribute became the window's handler for an event.
+    priv lenders: Vec<(nt.base.Atom, nt.base.NodeRef)>
 }
 
 pub fn EventState.new(mut names: nt.base.Atoms) -> EventState {
@@ -140,7 +154,7 @@ pub fn EventState.new(mut names: nt.base.Atoms) -> EventState {
         (names.intern("animationiteration"), names.intern("webkitAnimationIteration"))
         (nt.base.names.WHEEL, names.intern("mousewheel"))
     ]
-    EventState { listeners: Map.new(), sweep_at: 256, counts: Map.new(), last_listener: 0, events: [], free: [], legacy: move legacy, iteration: names.intern("animationiteration"), nobody: [] }
+    EventState { listeners: Map.new(), sweep_at: 256, swept_freed: 0, counts: Map.new(), last_listener: 0, events: [], free: [], legacy: move legacy, iteration: names.intern("animationiteration"), nobody: [], lenders: [] }
 }
 
 // Listeners
@@ -174,6 +188,8 @@ pub fn EventState.add(mut s: EventState, t: Target, listener: Listener) -> u32 {
     s.last_listener += 1
     let l = listener
     l.id = s.last_listener
+    // Most targets have one listener, and a list that grows by itself starts with room for more.
+    if !s.listeners.contains(t) { s.listeners.insert(t, Vec.with_capacity<Listener>(1)) }
     s.listeners.push_entry(t, l)
     count(mut s, l.name, true)
     l.id
@@ -200,6 +216,17 @@ pub fn EventState.handler(s: EventState, t: Target, name: nt.base.Atom, world: W
     for l in s.listeners(t) {
         if l.name == name && l.world == world && l.kind.is_handler() { return .Some(l) }
     }
+    .None
+}
+
+/// Notes whose attribute, that of a `<body>` or `<frameset>`, is the window's handler now.
+pub fn EventState.lend_to_window(mut s: EventState, name: nt.base.Atom, node: nt.base.NodeRef) {
+    s.lenders.retain({ x => x.0 != name })
+    s.lenders.push((name, node))
+}
+
+pub fn EventState.window_lender(s: EventState, name: nt.base.Atom) -> Option<nt.base.NodeRef> {
+    for x in s.lenders { if x.0 == name { return .Some(x.1) } }
     .None
 }
 
@@ -246,13 +273,25 @@ pub fn EventState.take_document(mut s: EventState, d: nt.dom.Doc) -> Vec<Value> 
 /// Forgets nodes that were freed. Without this a page that keeps making elements with listeners
 /// grows without bound.
 pub fn EventState.sweep(mut s: EventState, d: nt.dom.Doc) {
-    if s.listeners.len() < s.sweep_at { return }
+    // Also once half as many nodes were freed as there are targets, so that an emptied table doesn't
+    // leave its listeners behind.
+    let freed = d.freed()
+    if s.listeners.len() < s.sweep_at && freed - s.swept_freed < s.listeners.len() / 2 + 256 { return }
+    s.swept_freed = freed
     let gone: Vec<Target> = []
     for t in s.listeners.keys_view() {
         if t is .Node { node } && d.resolve(node).is_none() { gone.push(t) }
     }
     for t in gone { s.forget(t) }
     s.sweep_at = s.listeners.len() * 2 + 256
+    if s.listeners.capacity() > 1024 && s.listeners.len() < s.listeners.capacity() / 4 {
+        let smaller: Map<Target, Vec<Listener>> = Map.with_capacity(s.listeners.len() * 2)
+        std.mem.take(mut s.listeners).into_entries().drain_with { move entry =>
+            let (t, list) = move entry
+            smaller.insert(t, move list)
+        }
+        s.listeners = move smaller
+    }
 }
 
 // Event objects
@@ -301,6 +340,9 @@ pub fn EventState.live_events(s: EventState) -> u64 { s.events.len() - s.free.le
 
 pub fn EventState.set_trusted(mut s: EventState, id: u32, on: bool) { s.events[id.to_u64()].trusted = on }
 
+/// For a copy that is never dispatched.
+pub fn EventState.set_target(mut s: EventState, id: u32, target: Target) { s.events[id.to_u64()].target = target }
+
 pub fn EventState.set_field(mut s: EventState, id: u32, key: u32, move value: FieldValue) {
     let at = id.to_u64()
     if s.events[at].fields.find_index({ f => f.key == key }) is .Some(i) {
@@ -342,6 +384,10 @@ pub fn EventState.stop(mut s: EventState, id: u32, now: bool) {
     if now { s.events[id.to_u64()].stopped_now = true }
 }
 
+/// As `document.createEvent` leaves it: it can't be dispatched before `initEvent`.
+pub fn EventState.set_uninitialized(mut s: EventState, id: u32) { s.events[id.to_u64()].initialized = false }
+
+
 pub fn EventState.is_stopped(s: EventState, id: u32) -> bool { s.events[id.to_u64()].stopped }
 pub fn EventState.is_dispatching(s: EventState, id: u32) -> bool { s.events[id.to_u64()].dispatching }
 
@@ -358,6 +404,8 @@ pub struct Walk {
     /// don't run, and those removed since are skipped.
     priv batch: Vec<u32>
     priv next: u64
+    /// Where the next of the batch stands among the target's listeners, unless some were removed.
+    priv place: u64
     /// The event's real name, while its legacy name stands in for it.
     priv real_name: nt.base.Atom
 }
@@ -373,7 +421,19 @@ pub fn EventState.begin(mut s: EventState, id: u32, move path: Vec<Step>) -> Wal
     s.events[at].dispatching = true
     if !path.is_empty() { s.events[at].target = path[0].target }
     s.events[at].path = move path
-    Walk { event: id, turn: 0, turns, here: .None, batch: [], next: 0, real_name: nt.base.Atom.none() }
+    Walk { event: id, turn: 0, turns, here: .None, batch: [], next: 0, place: 0, real_name: nt.base.Atom.none() }
+}
+
+/// The key of `relatedTarget` for the event's kind, if it has one.
+pub fn related_key(interface: u32) -> Option<u32> {
+    if is_kind_of(interface, MOUSE_EVENT) { return .Some(MOUSE_RELATED) }
+    if interface == FOCUS_EVENT { return .Some(FOCUS_RELATED) }
+    .None
+}
+
+priv fn set_related(mut s: EventState, id: u32, target: Target) {
+    let interface = s.events[id.to_u64()].interface
+    if related_key(interface) is .Some(key) { s.set_field(id, key, .Target { target }) }
 }
 
 /// Collects the listeners on `t` that hear this phase.
@@ -410,20 +470,32 @@ pub fn EventState.next_call(mut s: EventState, mut w: Walk) -> Option<Hit> {
             let id = w.batch[w.next]
             w.next += 1
             let list = s.listeners(w.here)
-            let .Some(i) = list.find_index({ l => l.id == id }) else { continue }
+            let i = w.place
+            while i < list.len() && list[i].id != id { i += 1 }
+            if i >= list.len() {
+                // Those before it left, or it did.
+                let .Some(found) = list.find_index({ l => l.id == id }) else { continue }
+                i = found
+            }
             let listener = list[i]
-            if listener.once { let _ = s.remove(w.here, id) }
+            w.place = i + 1
+            if listener.once {
+                let _ = s.remove(w.here, id)
+                w.place = i
+            }
             s.events[at].in_passive = listener.passive
             return .Some(Hit { listener, target: w.here })
         }
         restore_name(mut s, mut w)
         w.batch.clear()
         w.next = 0
+        w.place = 0
         if s.events[at].stopped || w.turn >= w.turns { return .None }
         let len = w.turns / 2
         let capture = w.turn < len
         let step = s.events[at].path[if capture { len - 1 - w.turn } else { w.turn - len }]
         w.turn += 1
+        if !capture && step.is_end { return .None }
         // The window's `load` shows the document as its target, yet the window is where it happens.
         let at_target = step.target == step.shown || len == 1
         if !capture && !at_target && !s.events[at].init.bubbles { continue }
@@ -438,6 +510,7 @@ pub fn EventState.next_call(mut s: EventState, mut w: Walk) -> Option<Hit> {
         }
         if w.batch.is_empty() { continue }
         s.events[at].target = step.shown
+        if step.related != .None { set_related(mut s, w.event, step.related) }
         s.events[at].current = step.target
         s.events[at].phase = if at_target { .AtTarget } else if capture { .Capturing } else { .Bubbling }
     }
@@ -450,7 +523,17 @@ pub fn EventState.end(mut s: EventState, mut w: Walk) -> bool {
     restore_name(mut s, mut w)
     let path = std.mem.take(mut s.events[at].path)
     // Outside the shadow trees it went through, the event shows the outermost host.
-    if !path.is_empty() { s.events[at].target = path[path.len() - 1].shown }
+    if !path.is_empty() {
+        let last = path[path.len() - 1]
+        s.events[at].target = last.shown
+        if last.related != .None { set_related(mut s, w.event, last.related) }
+        for step in path {
+            if step.clears {
+                s.events[at].target = .None
+                set_related(mut s, w.event, .None)
+            }
+        }
+    }
     s.events[at].current = .None
     s.events[at].phase = .None
     s.events[at].dispatching = false

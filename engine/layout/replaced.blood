@@ -10,12 +10,17 @@ priv struct Natural { width: Option<nt.base.Lu>, height: Option<nt.base.Lu>, rat
 
 /// A `width` or `height` attribute that counts pixels, as the canvas element reads it.
 priv fn pixels(input: Input, node: nt.base.NodeId, name: nt.base.Atom, fallback: u32) -> u32 {
-    let .Some(text) = input.doc.attr(node, name) else { return fallback }
+    let .Some(text) = input.doc.shown(node, name) else { return fallback }
     let value: u32 = 0
     let digits: u64 = 0
+    let is_signed = false
     for i in 0..text.len() {
         let c = text.byte(i)
-        if digits == 0 && (c == ' ' || c == '\n' || c == '\t') { continue }
+        if digits == 0 && !is_signed && (c == ' ' || c >= 9 && c <= 13 && c != 11) { continue }
+        if digits == 0 && !is_signed && c == '+' {
+            is_signed = true
+            continue
+        }
         if c < '0' || c > '9' { break }
         digits += 1
         if value > 1_000_000 { return fallback }
@@ -24,16 +29,53 @@ priv fn pixels(input: Input, node: nt.base.NodeId, name: nt.base.Atom, fallback:
     if digits == 0 { fallback } else { value }
 }
 
-priv fn natural_of(input: Input, box: BoxId) -> Natural {
+/// Natural size and ratio in the direction of the text.
+priv fn natural_of(input: Input, looks: Looks, box: BoxId) -> Natural {
+    let n = zoomed_size(input, looks, box)
+    let is_vertical = nt.style.is_vertical(input.boxes.face(box))
+    if is_vertical { n = Natural { width: n.height, height: n.width, ratio: if n.ratio > 0.0 { 1.0 / n.ratio } else { 0.0 } } }
+    let style = input.boxes.get(box).style
+    let c = input.styles.box_containment(style) & (nt.style.CONTAINS_INLINE_SIZE | nt.style.CONTAINS_BLOCK_SIZE)
+    if c == 0 { return n }
+    // GetOverrideIntrinsicSize and GetReplacedAspectRatio in Blink. The image itself has no say.
+    if input.styles.ignores_content_width(style) { n.width = .Some(input.styles.assumed_width(style) ?? zero()) }
+    if input.styles.ignores_content_height(style) { n.height = .Some(input.styles.assumed_height(style) ?? zero()) }
+    let (width, height): (i32, i32) = if is_vertical { (150, 300) } else { (300, 150) }
+    Natural { width: .Some(n.width ?? nt.base.Lu.from_px(width)), height: .Some(n.height ?? nt.base.Lu.from_px(height)), ratio: 0.0 }
+}
+
+priv fn zoomed_size(input: Input, looks: Looks, box: BoxId) -> Natural {
+    let n = own_size(input, looks, box)
+    let zoom = input.styles.zoom_of(input.boxes.get(box).style)
+    if zoom == 1.0 { return n }
+    Natural { width: n.width.map({ move w => zoomed(w, zoom) }), height: n.height.map({ move h => zoomed(h, zoom) }), ratio: n.ratio }
+}
+
+/// A px of a picture doesn't shrink below one px. ApplyZoom in Blink's layout_image.cc.
+pub fn zoomed(size: nt.base.Lu, zoom: f32) -> nt.base.Lu {
+    if zoom == 1.0 { return size }
+    let out = nt.base.Lu.from_f64((size.to_f64().to_f32() * zoom * 64.0).round().to_f64() / 64.0)
+    let one = nt.base.Lu.from_px(1)
+    if size.raw >= one.raw { out.max(one) } else { out }
+}
+
+/// In the directions of the page, without `zoom`.
+priv fn own_size(input: Input, looks: Looks, box: BoxId) -> Natural {
     let node = input.boxes.get(box).node
-    let n = input.doc.node(node)
-    if n.name == nt.base.names.IMG {
-        // An image that has not loaded takes no room.
-        let (w, h) = input.images.natural(input.doc.handle(node)) ?? (0.0, 0.0)
-        return Natural {
-            width: .Some(nt.base.Lu.from_f64(w)), height: .Some(nt.base.Lu.from_f64(h))
-            ratio: if w > 0.0 && h > 0.0 { (w / h).to_f32() } else { 0.0 }
+    let row = input.boxes.get(box)
+    if row.pseudo != .None && row.pseudo != .Alt && row.text != 0 {
+        // One that isn't here takes no room.
+        return match natural_in(input, content_image(input.images, input.styles, node, row.pseudo, row.text)) {
+            .Some(v) => natural_of_file(v)
+            .None => Natural { width: .Some(zero()), height: .Some(zero()), ratio: 0.0 }
         }
+    }
+    if row.pseudo == .Marker { return natural_of_marker(input, looks, row) }
+    let n = input.doc.node(node)
+    if input.doc.shows_image(node) {
+        // An image that has not loaded takes no room.
+        let .Some(v) = input.images.natural(input.doc.handle(node)) else { return Natural { width: .Some(zero()), height: .Some(zero()), ratio: 0.0 } }
+        return natural_of_file(v)
     }
     if n.name == nt.base.names.SVG && n.ns == .Svg { return natural_of_svg(input, box, node) }
     let w: u32 = 300
@@ -49,13 +91,24 @@ priv fn natural_of(input: Input, box: BoxId) -> Natural {
     }
 }
 
-/// SVGSVGElement::IntrinsicWidth and its like. A percentage is style and no natural size.
+/// Only an SVG file can lack a side.
+priv fn natural_of_file(v: nt.image.Vector) -> Natural {
+    let n = Natural { width: v.width.map({ move w => nt.base.Lu.from_f64(w) }), height: v.height.map({ move h => nt.base.Lu.from_f64(h) }), ratio: v.ratio.to_f32() }
+    if n.ratio <= 0.0 {
+        n.width = .Some(n.width ?? nt.base.Lu.from_px(300))
+        n.height = .Some(n.height ?? nt.base.Lu.from_px(150))
+    }
+    n
+}
+
+/// SVGSVGElement::IntrinsicWidth and its like. A percentage is style and no natural size,
+/// and lengths below 0 are none.
 priv fn natural_of_svg(input: Input, box: BoxId, node: nt.base.NodeId) -> Natural {
     let style = input.boxes.get(box).style
-    let width = svg_length(input, style, input.doc.attr(node, nt.base.names.WIDTH) ?? "")
-    let height = svg_length(input, style, input.doc.attr(node, nt.base.names.HEIGHT) ?? "")
+    let width = svg_length(input, style, input.doc.shown(node, nt.base.names.WIDTH) ?? "")
+    let height = svg_length(input, style, input.doc.shown(node, nt.base.names.HEIGHT) ?? "")
     let ratio: f64 = 0.0
-    if view_box_ratio(input.doc.attr(node, nt.base.names.VIEW_BOX) ?? "") is .Some(r) { ratio = r }
+    if view_box_ratio(input.doc.shown(node, nt.base.names.VIEW_BOX) ?? "") is .Some(r) { ratio = r }
     if width is .Some(w) && height is .Some(h) && w.raw > 0 && h.raw > 0 { ratio = w.to_f64() / h.to_f64() }
     if ratio > 0.0 {
         if width.is_none() && height is .Some(h) { width = .Some(nt.base.Lu.from_f64(h.to_f64() * ratio)) }
@@ -75,9 +128,8 @@ priv fn view_box_ratio(text: view str) -> Option<f64> {
 
 priv fn svg_length(input: Input, style: nt.base.StyleId, text: view str) -> Option<nt.base.Lu> {
     let l = nt.svg.parse_length(text)?
-    if l.unit == .Percent { return .None }
-    let px = input.styles.svg_px(input.doc, style, l, 0.0, input.viewport.size)
-    .Some(nt.base.Lu.from_f64(std.num.max(px, 0.0)))
+    if l.unit == .Percent || l.value < 0.0 { return .None }
+    .Some(nt.base.Lu.from_f64(input.styles.svg_px(input.doc, style, l, 0.0, input.viewport.size)))
 }
 
 /// The width of the content when nothing sets it.
@@ -86,7 +138,38 @@ priv fn natural_width(input: Input, style: nt.base.StyleId, n: Natural, space: S
     // It fills its container, and asks for nothing when the container wants to know its width first.
     // A percentage of an unknown width asks for the default width.
     if space.percent_inline is .Some(base) { return space.available_inline.sub(across(margins_of(input, style, base))).sub(across(edges)).max(zero()) }
-    if is_auto(input.styles.box_of(style).width) { zero() } else { nt.base.Lu.from_px(300) }
+    if is_auto(input.styles.box_of(style).width) { zero() } else { nt.base.Lu.from_f64(300.0 * input.styles.zoom_of(style).to_f64()) }
+}
+
+/// The size of an image that a style names, once it is here.
+priv fn natural_in(input: Input, image: Option<Chosen>) -> Option<nt.image.Vector> {
+    let .Some(c) = image else { return .None }
+    let .Url(address) = c.image else { return .None }
+    let row = input.images.find(input.images.key_of(address))?
+    // Chromium doesn't ask `image-set()` about the density of an SVG file.
+    let is_file = input.images.get(row).info.format == .Svg
+    let v = input.images.size_of(nt.image.Shown { row, density: if is_file { 1.0 } else { c.density } })?
+    if (v.width ?? 1.0) <= 0.0 || (v.height ?? 1.0) <= 0.0 { return .None }
+    .Some(v)
+}
+
+/// LayoutListMarkerImage::GetNaturalDimensions. An image without a size, or one that isn't here yet, is
+/// a square half as high as the letters.
+priv fn natural_of_marker(input: Input, looks: Looks, box: BoxNode) -> Natural {
+    let ascent = match looks.known(input.boxes.get(box.parent).style) {
+        .Some(look) => ascent_px(looks.at(look))
+        .None => input.styles.font_of(box.style).size.round().to_i32()
+    }
+    let side = nt.base.Lu { raw: ascent * 32 }
+    if natural_in(input, marker_image(input.images, input.styles, box.style)) is .Some(v) {
+        // ConcreteObjectSize in that square, for a file that lacks a side.
+        let (w, h) = (side.to_f64(), side.to_f64())
+        if v.width is .None && v.height is .None && v.ratio > 0.0 { if v.ratio < 1.0 { w = h * v.ratio } else { h = w / v.ratio } }
+        w = v.width ?? w
+        h = v.height ?? h
+        return Natural { width: .Some(nt.base.Lu.from_f64(w)), height: .Some(nt.base.Lu.from_f64(h)), ratio: (w / h).to_f32() }
+    }
+    Natural { width: .Some(side), height: .Some(side), ratio: 1.0 }
 }
 
 /// `aspect-ratio`, unless it has an `auto` that lets the natural ratio win.
@@ -96,10 +179,10 @@ priv fn preferred_ratio(n: Natural, s: nt.style.BoxGroup) -> f32 {
 
 /// Border-box size of a replaced element. Its natural ratio is that of the content box, whatever
 /// `box-sizing` says; only `aspect-ratio` follows `box-sizing`.
-priv fn replaced_size(input: Input, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Size {
+priv fn replaced_size(input: Input, looks: Looks, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Size {
     let style = input.boxes.get(box).style
     let s = input.styles.box_of(style)
-    let natural = natural_of(input, box)
+    let natural = natural_of(input, looks, box)
     natural.ratio = preferred_ratio(natural, s)
     // The height that follows from the width alone stands in for an automatic height, whose limits
     // then carry back to the width through the ratio.
@@ -111,27 +194,28 @@ priv fn replaced_size(input: Input, box: BoxId, space: Space, edges: nt.style.Si
     let across_ratio = if natural.ratio > 0.0 {
         width_from_height(natural.ratio, s.ratio_by_border() && s.aspect_ratio > 0.0, x.edges, y.edges, height)
     } else { (natural.width ?? zero()).add(x.edges) }
-    nt.base.Size { w: replaced_width(input, style, space, x, across_ratio), h: height }
+    nt.base.Size { w: replaced_width(input, style, space, edges, across_ratio), h: height }
 }
 
 /// The used width when `content` is what an automatic width would be.
-priv fn replaced_width(input: Input, style: nt.base.StyleId, space: Space, x: Frame, content: nt.base.Lu) -> nt.base.Lu {
+priv fn replaced_width(input: Input, style: nt.base.StyleId, space: Space, edges: nt.style.Sides<nt.base.Lu>, content: nt.base.Lu) -> nt.base.Lu {
     if space.fixed_inline { return space.available_inline }
-    let s = input.styles.box_of(style)
+    let s = sizes_of(input, style, space, edges)
+    let x = Frame { edges: across(edges), border_box: s.box_sizing == .BorderBox }
     let least = or_else(fixed_size(input, s.min_width, space.percent_inline, .Min, x), keyword_size(s.min_width, .Some(content))) ?? x.edges
     let most = or_else(fixed_size(input, s.max_width, space.percent_inline, .Max, x), keyword_size(s.max_width, .Some(content)))
     let stretched: Option<nt.base.Lu> = if is_auto(s.width) && space.auto_inline != .Fit {
-        .Some(space.available_inline.sub(across(margins_of(input, style, space.percent_inline ?? zero()))).max(x.edges))
+        .Some(space.available_inline.sub(across(margins_of(input, style, space.sides_width()))).max(x.edges))
     } else { .None }
     clamp_to(or_else(fixed_size(input, s.width, space.percent_inline, .Main, x), stretched) ?? content, least, most)
 }
 
 /// What `min-content` and `max-content` mean for a replaced element: the width that its height
 /// gives, whatever its own width properties say. ReplacedSizeMode::kIgnoreInlineLengths in Blink.
-priv fn replaced_content_width(input: Input, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Lu {
+priv fn replaced_content_width(input: Input, looks: Looks, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Lu {
     let style = input.boxes.get(box).style
     let s = input.styles.box_of(style)
-    let n = natural_of(input, box)
+    let n = natural_of(input, looks, box)
     let is_border_box = s.ratio_by_border() && s.aspect_ratio > 0.0
     n.ratio = preferred_ratio(n, s)
     let natural = natural_width(input, style, n, space, edges).add(across(edges))
@@ -142,9 +226,9 @@ priv fn replaced_content_width(input: Input, box: BoxId, space: Space, edges: nt
 }
 
 /// The height that the width alone gives. ReplacedSizeMode::kIgnoreBlockLengths in Blink.
-priv fn replaced_content_height(input: Input, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Lu {
+priv fn replaced_content_height(input: Input, looks: Looks, box: BoxId, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Lu {
     let style = input.boxes.get(box).style
-    let n = natural_of(input, box)
+    let n = natural_of(input, looks, box)
     n.ratio = preferred_ratio(n, input.styles.box_of(style))
     size_from_width(input, style, n, space, edges).h
 }
@@ -154,7 +238,7 @@ priv fn replaced_height(input: Input, box: BoxId, space: Space, edges: nt.style.
     if space.fixed_block { return space.available_block ?? content }
     let style = input.boxes.get(box).style
     let base = if is_quirks(input) && !input.boxes.get(box).has(OUT_OF_FLOW) { space.available_block } else { space.percent_block }
-    let s = input.styles.box_of(style)
+    let s = sizes_of(input, style, space, edges)
     let y = Frame { edges: down(edges), border_box: s.box_sizing == .BorderBox }
     let least = or_else(fixed_size(input, s.min_height, base, .Min, y), keyword_size(s.min_height, .Some(content))) ?? y.edges
     let most = or_else(fixed_size(input, s.max_height, base, .Max, y), keyword_size(s.max_height, .Some(content)))
@@ -164,10 +248,10 @@ priv fn replaced_height(input: Input, box: BoxId, space: Space, edges: nt.style.
 
 /// The size if the element's height properties were all automatic.
 priv fn size_from_width(input: Input, style: nt.base.StyleId, n: Natural, space: Space, edges: nt.style.Sides<nt.base.Lu>) -> nt.base.Size {
-    let s = input.styles.box_of(style)
+    let s = sizes_of(input, style, space, edges)
     let x = Frame { edges: across(edges), border_box: s.box_sizing == .BorderBox }
     let natural = natural_width(input, style, n, space, edges).add(x.edges)
-    let w = replaced_width(input, style, space, x, natural)
+    let w = replaced_width(input, style, space, edges, natural)
     // While the container is being measured, an open width stays open: limits on it don't reach the
     // height yet.
     if space.percent_inline.is_none() && !space.fixed_inline

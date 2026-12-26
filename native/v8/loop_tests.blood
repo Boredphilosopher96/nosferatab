@@ -122,6 +122,16 @@ test "errors and rejections reach the window once" {
     }
 }
 
+test "what V8 compiles on other threads arrives" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<script>log = []; const code = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,97,0,0,10,6,1,4,0,65,42,11]); Promise.all([WebAssembly.compile(code).then(m => new WebAssembly.Instance(m).exports.a()), WebAssembly.instantiate(code).then(r => r.instance.exports.a()), WebAssembly.compile(new Uint8Array([1])).catch(e => e.name)]).then(all => log.push(...all))</script>")
+        ])
+        assert log == "[42,42,\"CompileError\"]"
+        assert problems == []
+    }
+}
+
 test "document.open, write and close make a new document after load" {
     provide { Native, LoopSym } {
         let (log, problems) = run_page([
@@ -134,7 +144,8 @@ test "document.open, write and close make a new document after load" {
 }
 
 /// Runs each script on one page in virtual time, with a limit in ms, and answers what each gave.
-priv fn limited(limit: u32, scripts: [str]) -> (Vec<str>, Vec<str>) needs { Native, LoopSym } {
+/// `heap` is in bytes, and 0 is what a page usually has.
+priv fn limited(limit: u32, scripts: [str], heap: u64 = 0) -> (Vec<str>, Vec<str>) needs { Native, LoopSym } {
     let out: Vec<str> = []
     let problems: Vec<str> = []
     provide { std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
@@ -143,7 +154,7 @@ priv fn limited(limit: u32, scripts: [str]) -> (Vec<str>, Vec<str>) needs { Nati
         let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
         let table = nt.script.interface_table(page.names)
         let hosts = nt.script.Hosts.open()
-        let rt = Runtime.open(LoopSym.host(), hosts.raw, 0)
+        let rt = Runtime.open(LoopSym.host(), hosts.raw, heap)
         provide { V8(rt) } {
             nt.script.Js.install(table)
             nt.script.Js.limit(limit)
@@ -189,6 +200,34 @@ test "a script that waits for time to pass ends, at the same time on every run" 
     }
 }
 
+test "the engine's own tasks run between those of the page" {
+    provide { Native, LoopSym } {
+        // V8 calls the registry from such a task, some collections later.
+        let (got, _) = limited(15_000, [
+            "gone = 0; registry = new FinalizationRegistry(() => gone++); (() => registry.register({}, 1))(); 1"
+            "for (let i = 0; i < 40; i++) keep = Array.from({ length: 1e5 }, (_, i) => ({ i })); 2"
+            "gone"
+        ], 64 << 20)
+        assert got == ["1", "2", "1"]
+    }
+}
+
+test "a script that fills the memory is stopped, and the page goes on" {
+    provide { Native, LoopSym } {
+        let fill = "for (;;) all.push([all.length, { a: 1.5 }])"
+        let (got, problems) = limited(15_000, [
+            "all = []; $fill"
+            "all.length > 5000"
+            "all = 0; 2"
+            "all = []; $fill"
+            "all = 0; 'x'.repeat(10).length"
+        ], 64 << 20)
+        assert got == ["nothing", "true", "2", "nothing", "10"]
+        assert problems.len() == 2
+        for p in problems { assert p.starts_with("script needed more memory than a page can have and was stopped, at app.js:1:") }
+    }
+}
+
 test "a script without an end is stopped, and the page goes on" {
     provide { Native, LoopSym } {
         let (got, problems) = limited(200, [
@@ -210,5 +249,75 @@ test "a script without an end is stopped, and the page goes on" {
         assert problems[1].starts_with("script ran 0.2 s without a pause and was stopped, at app.js:1:")
         assert problems[2].ends_with(", in spin")
         assert problems[3].ends_with(", in heard")
+    }
+}
+
+test "load does not wait for lazy images, which tell when they are complete" {
+    provide { Native, LoopSym } {
+        let gif = "GIF89a\u{1}\0\u{1}\0\0\0\0"
+        let (log, problems) = run_page([
+            ("page.html", "<!doctype html><style>div{position:absolute}</style><script>log = []; $ = i => document.getElementById(i); for (const t of ['load', 'error']) document.addEventListener(t, e => e.target.id && log.push(t + ' ' + e.target.id), true); addEventListener('load', () => { log.push('LOAD', $('near').complete, $('far').complete, $('far').currentSrc); $('far').decode().then(() => log.push('decoded'), e => log.push(e.name)); near.decode().then(() => log.push('near decoded')); bad.decode().catch(e => log.push(String(e), e.code)); setTimeout(() => { log.push($('far').complete, near.naturalWidth); scrollTo(0, 8000) }, 50) })</script><body style='height:9000px'><div><img id=near loading=lazy src=a.gif></div><div style='top:8000px'><img id=far loading=lazy src=b.gif></div><div><img id=bad loading=lazy src=none.gif></div>")
+            ("a.gif", gif.clone()), ("b.gif", gif)
+        ])
+        assert log == "[\"LOAD\",false,false,\"\",\"load near\",\"near decoded\",\"error bad\",\"EncodingError: The source image cannot be decoded.\",0,false,1,\"load far\",\"decoded\"]"
+        assert problems == []
+    }
+}
+
+test "new Image makes an img, and decode follows a change of its source" {
+    provide { Native, LoopSym } {
+        let (log, problems) = run_page([
+            ("page.html", "<!doctype html><script>log = []; i = new Image(30, 40); try { Image() } catch (e) { log.push(e.message) } log.push(i instanceof HTMLImageElement, i.outerHTML, i.width, Image.name, Image.length, Image.prototype === HTMLImageElement.prototype, new Image().complete); i.loading = 'lazy'; i.src = 'a.gif'; log.push(i.complete); i.decode().catch(e => log.push(e.name)); setTimeout(() => { i.src = 'b.gif' }, 20)</script>")
+        ])
+        assert log == "[\"Failed to construct 'Image': Please use the 'new' operator, this DOM object constructor cannot be called as a function.\",true,\"<img width=\\\"30\\\" height=\\\"40\\\">\",30,\"Image\",0,true,true,false,\"EncodingError\"]"
+        assert problems == []
+    }
+}
+
+test "after a script was stopped, all observers and callbacks still work" {
+    provide { Native, LoopSym } {
+        let (got, problems) = limited(150, [
+            // The microtask that delivers the records is lost with the one that never ends.
+            "ran = []; b = document.body; seen = new MutationObserver(l => ran.push('m' + l.length)); seen.observe(b, { attributes: true }); Promise.resolve().then(() => { for (;;); }); b.id = 'a'; 1"
+            "b.id = 'b'; 2"
+            "new MutationObserver(l => ran.push('new' + l.length)).observe(b, { attributes: true }); b.id = 'c'; Promise.resolve().then(() => ran.push('micro')); 3"
+            "ran.splice(0).join()"
+            // An observer's own callback, with another one after it.
+            "seen.disconnect(); bad = new MutationObserver(() => { bad.disconnect(); for (;;); }); bad.observe(b, { childList: true }); next = new MutationObserver(l => ran.push('next' + l.length)); next.observe(b, { childList: true }); b.append('x'); 4"
+            "b.append('y'); 5"
+            "ran.splice(0).join()"
+            // Observers of sizes and places share one round of callbacks.
+            "d = b.appendChild(document.createElement('div')); d.style.height = '10px'; hang = true; new ResizeObserver(() => { if (hang) { hang = false; for (;;); } ran.push('size') }).observe(d); new ResizeObserver(() => ran.push('size2')).observe(d); new IntersectionObserver(() => ran.push('place')).observe(d); 6"
+            "ran.splice(0).sort().join()"
+            "d.style.height = '20px'; 7"
+            "ran.splice(0).sort().join()"
+            // A constructor that never ends, in an upgrade and in `define`.
+            "next.disconnect(); ran = []; hang = true; b.append(document.createElement('x-a')); customElements.define('x-a', class extends HTMLElement { constructor() { super(); if (hang) for (;;); ran.push('made'); } }); 8"
+            "hang = false; new (customElements.get('x-a')); document.createElement('x-a'); 9"
+            "customElements.define('x-b', class extends HTMLElement { static get observedAttributes() { for (;;); } attributeChangedCallback() {} }); 10"
+            "customElements.define('x-c', class extends HTMLElement { connectedCallback() { ran.push('c'); } }); b.append(document.createElement('x-c')); 11"
+            "ran.splice(0).join()"
+            // A frame callback, with another one after it, and a filter.
+            "requestAnimationFrame(() => { for (;;); }); requestAnimationFrame(() => { ran.push('frame'); requestAnimationFrame(() => ran.push('frame 2')); }); 12"
+            "hang = true; walk = document.createTreeWalker(b, 1, () => { if (hang) for (;;); return 1; }); walk.nextNode()"
+            "hang = false; ran.push(walk.nextNode().localName); 13"
+            "ran.splice(0).join()"
+            // Ports, rejections and slots.
+            "c = new MessageChannel; c.port1.onmessage = e => { ran.push(e.data); if (e.data == 1) for (;;); }; c.port2.postMessage(1); c.port2.postMessage(2); onunhandledrejection = e => { e.preventDefault(); ran.push(e.reason); if (e.reason == 'r1') for (;;); }; Promise.reject('r1'); Promise.reject('r2'); 14"
+            "Promise.reject('r3'); ran.push('then'); 15"
+            "ran.splice(0).sort().join()"
+            // An animation that ends by hand is finished in a microtask.
+            "a = d.animate([], 1000); a.onfinish = () => ran.push('finish'); Promise.resolve().then(() => { for (;;); }); a.currentTime = 1000; a.finished.then(() => ran.push('finished')); 16"
+            "ran.splice(0).sort().join()"
+        ])
+        assert problems.len() == 10
+        assert got[3] == "\"m1,m1,m1,new1,micro\""
+        assert got[6] == "\"next1,next1\""
+        assert got[8] == "\"next1,place,size2\""
+        assert got[10] == "\"size,size2\""
+        assert got[15] == "\"made,made,c\""
+        assert got[19] == "\"frame,frame 2,p\""
+        assert got[22] == "\"1,2,r1,r2,r3,then\""
+        assert got[24] == "\"finish,finished\""
     }
 }

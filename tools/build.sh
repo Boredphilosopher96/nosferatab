@@ -5,7 +5,7 @@
 #
 # It is one executable: app/main.c around Blood built as a static library, so that a failed check ends
 # one page instead of the process. `blood build nosferatab.main` still makes a program for quick tries,
-# which ends at the first failed check. Run native/deps/build.sh first.
+# which ends at the first failed check and is a fifth slower. Run native/deps/build.sh first.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export PATH="$HOME/.local/blood:$PATH"
@@ -27,17 +27,22 @@ for p in native/*/package.blood; do
   frameworks+=($(grep -E '^ *macos: Link' "$p" | grep -oE 'frameworks: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
   sed -i.bak -E '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
 done
-# For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the DOM.
+# For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the
+# DOM, and so does one type of a Blob with a URL, for workers.
 if [ -n "${NT_TEST_TRAP:-}" ]; then
-  doc=$work/engine/dom/doc.blood
-  awk '{ print } /^pub fn Doc\.set_attr\(.*\{$/ { print "    assert value != \"crash in this call\"" }' "$doc" > "$doc.new"
-  if cmp -s "$doc" "$doc.new"; then echo "tools/build.sh: found no place for the test's failing check" >&2; exit 1; fi
-  mv "$doc.new" "$doc"
+  trap_in() { # FILE START-OF-FUNCTION CHECK
+    awk -v check="$3" -v start="$2" '{ print } index($0, start) == 1 && /\{$/ { print "    " check }' "$work/$1" > "$work/$1.new"
+    if cmp -s "$work/$1" "$work/$1.new"; then echo "tools/build.sh: found no place for the test's failing check in $1" >&2; exit 1; fi
+    mv "$work/$1.new" "$work/$1"
+  }
+  trap_in engine/dom/doc.blood 'pub fn Doc.set_attr(' 'assert value != "crash in this call"'
+  trap_in engine/page/load.blood 'pub fn Page.keep_blob(' 'assert mime != "crash/in-this-call"'
 fi
 (
   cd "$work"
   blood pkg fetch
-  blood build app --release --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
+  # Without --lto, Blood inlines nothing from one source file into another.
+  blood build app --release --lto thin --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
 ) >&2
 
 if [ "$(uname -s)" = Darwin ]; then
@@ -54,5 +59,14 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   link=(-Wl,--gc-sections -lfontconfig -lstdc++ -lm -pthread -ldl)
 fi
-clang -O2 -Wall -Wextra -Werror -I"$work" app/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$out"
+program() { # out, flags of the compiler
+  local to=$1
+  shift
+  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" app/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
+}
+# The first program sets one page's world up and writes it down. The second carries that along, so that
+# its pages start from a copy instead (native/v8/nt_v8.h has the details).
+program "$work/first"
+"$work/first" --write-snapshot "$work/snapshot.bin"
+program "$out" "-DNOSFERATAB_SNAPSHOT=\"$work/snapshot.bin\""
 echo "built $out" >&2

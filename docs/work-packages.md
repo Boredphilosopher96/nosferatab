@@ -149,7 +149,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `visual-diff` (done) | `engine/inspect`, `agent/capture` | M | `inspect-style` | Changed regions to elements to style changes |
 | `lanes` | `app` | M | `cdp`, `mcp` | One process built as a C `main` plus the Blood library; lanes with up to four contexts; `--isolation`; watchdog, `stalled_ms`, `crashed`; sandbox. Measures 1, 10 and 50 contexts |
 | `video-out` | `agent/capture`, `engine/paint`, `native` | M | `paint` | Frame sinks, strip hashes, H.264 through VideoToolbox into fragmented MP4, contact sheets, CDP screencast |
-| `lazy-interfaces` | `native/v8` | M | `script-dom` | Interface templates built on first use. Measured to beat a startup snapshot |
+| `lazy-interfaces` | `native/v8` | M | `script-dom` | Interface templates built on first use |
 
 ## Wave 3: depth and speed
 
@@ -162,10 +162,10 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `shadow-dom` | `engine/dom`, `engine/style`, `engine/script` | M | `script-dom` | Shadow trees, slots, custom elements, adopted sheets |
 | `canvas-2d` (done) | `engine/canvas`, `engine/script`, `native/skia` | M | `script-dom` | The 2D context |
 | `perf-report` | `engine/inspect` | M | `incremental` | Forced layouts with call sites, long tasks, CPU profile, heap |
-| `writing-modes` | `engine/layout` | M | `layout-inline` | Vertical text, right-to-left layout, multi-column |
+| `writing-modes` (started) | `engine/layout` | M | `layout-inline` | Vertical text, right-to-left layout, multi-column |
 | `workers` (started) | `engine/script` | M | `fetch-api` | Web workers, moving objects to them |
 | `reference-check` (done) | `agent/capture`, `app` | L | `cdp` | `compare --reference chromium` |
-| `hot-spots` | `native/asm` | M | `incremental` | Assembly where a profile shows it pays |
+| `hot-spots` | `native/` | M | `incremental` | Assembly where a profile shows it pays |
 | `fuzzing` (started) | all parsers | L | Wave 1 | Fuzz tests for HTML, CSS, display list, CDP input |
 
 ## How the work is run

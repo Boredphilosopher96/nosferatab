@@ -1,0 +1,117 @@
+/// What a recording showed, as numbers: a hash for each cell of 64 by 64 px, written only when it changes.
+///
+/// Two recordings can then be compared without decoding any video. The same page is drawn the same way
+/// each time, so equal hashes mean equal pictures, while compressed video of equal pictures may differ.
+///
+/// The notes lie in the MP4 file itself, in top-level boxes of a type that players skip, a new one for
+/// every [[BOX_BYTES]]. So nothing piles up in memory, and a recording that ended without warning can
+/// still be compared. After the UUID, a box holds the size of the picture and then one note per frame.
+/// Numbers other than the size and the hashes take 7 bits a byte, the lowest first:
+///
+///     ticks since the note before
+///     for each changed cell: how many cells it is after the last one, and 4 bytes of hash
+///     0
+///
+/// A note takes about 10 bytes when one cell changed, and 1.2 KB when all of 1280x720 did.
+namespace nt.capture
+
+/// The side of a cell: as high as a strip, so that an unchanged strip needs no work.
+pub const CELL_SIDE: u32 = STRIP_ROWS
+
+/// Names the format above and the hash. Whoever changes either needs a new one, because hashes of
+/// different kinds can't be compared.
+const TRACE_ID: [u8; 16] = [0x6e, 0x74, 0x9b, 0x1c, 0x52, 0xe0, 0x47, 0x3d, 0xa8, 0x16, 0x70, 0xc4, 0x0f, 0xb3, 0x5e, 0x01]
+
+priv const BOX_BYTES: u64 = 65_536
+
+pub struct Trace {
+    width: u32
+    height: u32
+    /// The hash of every cell, row by row.
+    cells: Vec<u32>
+    /// Notes not written yet.
+    notes: Vec<u8>
+    /// When the last note was taken, or `None` before the first.
+    last: Option<u64>
+}
+
+pub fn Trace.new(planes: Planes) -> Trace {
+    let count = columns(planes.width) * planes.strips().to_u64()
+    Trace { width: planes.width, height: planes.height, cells: Vec.filled(count, 0u32), notes: [], last: .None }
+}
+
+/// Cells next to each other.
+fn columns(width: u32) -> u64 { ((width - 1) / CELL_SIDE + 1).to_u64() }
+
+/// Notes a frame shown at time `at`, of which only the strips in `changed` differ from the one before.
+/// A picture that is the same after all leaves no note.
+pub fn Trace.add(mut t: Trace, planes: Planes, changed: [bool], at: u64) {
+    let across = columns(t.width)
+    let step = planes.strip_bytes()
+    // The cell before the next one, counted from 1, so that 0 is free to end the note.
+    let done: u64 = 0
+    for k in 0..planes.strips().to_u64() {
+        if t.last.is_some() && !changed[k] { continue }
+        let strip = planes.bytes[k * step..std.num.min((k + 1) * step, planes.bytes.len())]
+        for x in 0..across {
+            let hash = cell_hash(strip, t.width.to_u64(), x * CELL_SIDE.to_u64())
+            let cell = k * across + x
+            if t.last.is_some() && t.cells[cell] == hash { continue }
+            t.cells[cell] = hash
+            if done == 0 { push_varint(mut t.notes, at - (t.last ?? 0)) }
+            push_varint(mut t.notes, cell + 1 - done)
+            t.notes.push_u32_le(hash)
+            done = cell + 1
+        }
+    }
+    if done == 0 { return }
+    t.notes.push(0)
+    t.last = .Some(at)
+}
+
+/// Hashes the part of a strip, as [[Planes]] lays it out, whose rows start at byte `left`: 64 rows of
+/// brightness and 32 of color, 64 bytes each. Four sums at once keep the processor's multipliers busy.
+priv fn cell_hash(strip: [u8], stride: u64, left: u64) -> u32 {
+    let wide = std.num.min(stride - left, CELL_SIDE.to_u64())
+    let (a, b, c, d) = (strip.len(), 0u64, 0u64, 0u64)
+    let at = left
+    while at < strip.len() {
+        if wide == 64 {
+            a = std.hash.wymix(word64(strip, at) ^ K0, word64(strip, at + 8) ^ a)
+            b = std.hash.wymix(word64(strip, at + 16) ^ K1, word64(strip, at + 24) ^ b)
+            c = std.hash.wymix(word64(strip, at + 32) ^ K2, word64(strip, at + 40) ^ c)
+            d = std.hash.wymix(word64(strip, at + 48) ^ K3, word64(strip, at + 56) ^ d)
+        } else { a = std.hash.wyhash(strip[at..at + wide], a) }
+        at += stride
+    }
+    (std.hash.wymix(a ^ K0, b ^ K1) ^ std.hash.wymix(c ^ K2, d ^ K3)).to_u32()
+}
+
+@inline priv fn word64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+/// Odd numbers with as many ones as zeros, from wyhash.
+priv const K0: u64 = 0xa076_1d64_78bd_642f
+priv const K1: u64 = 0xe703_7ed1_a0b4_28db
+priv const K2: u64 = 0x8ebc_6af0_9c88_c6e3
+priv const K3: u64 = 0x5899_65cc_7537_4cc3
+
+priv fn push_varint(mut out: Vec<u8>, v: u64) {
+    let rest = v
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Moves the notes to the end of `out` as a box, once there are enough or when `all` are wanted.
+pub fn Trace.write(mut t: Trace, all: bool, mut out: Vec<u8>) {
+    if t.notes.is_empty() || t.notes.len() < BOX_BYTES && !all { return }
+    let at = open_box(mut out, b"uuid")
+    out.push_bytes(TRACE_ID)
+    out.push_u32_be(t.width)
+    out.push_u32_be(t.height)
+    out.push_bytes(t.notes)
+    close_box(mut out, at)
+    t.notes.clear()
+}

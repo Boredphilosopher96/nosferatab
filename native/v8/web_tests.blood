@@ -9,9 +9,15 @@ priv extern service WebSym {
 
 @c_fn("nt_v8_web_host")
 pub fn web_host(call: Call, args: [nt.script.Arg], bytes: [u8]) -> i32 needs { Native } {
-    provide { V8(call.runtime), std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
+    let (net, _) = nt.script.Hosts { raw: call.user }.fetcher()
+    provide { V8(call.runtime), std.sys.MemFs, std.sys.Clock.Test, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
         let c = nt.script.Call { host: call.host, world: nt.script.World { raw: call.world }, op: call.op, this: call.this }
-        nt.script.host_call(c, args, std.text.from_utf8_slice(bytes) ?? "")
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        if nt.script.needs_fetcher(call.op) && net != 0 {
+            provide { Echo(net) } { nt.script.connected_call(c, args, text) }
+        } else {
+            provide { nt.net.Fetcher.None } { nt.script.connected_call(c, args, text) }
+        }
     }
     1
 }
@@ -23,23 +29,27 @@ priv fn steps(html: str, scripts: [(str, str)]) needs { Native, WebSym } {
 }
 
 /// How many of the scripts gave something else.
-/// `limit` is how long a script can run, in ms.
-priv fn run_steps(html: str, scripts: [(str, str)], limit: u32 = 15_000) -> u32 needs { Native, WebSym, nt.net.Fetcher, std.sys.Clock } {
+/// `limit` is how long a script can run, in ms, and `touch` how many fingers the screen feels. `active`
+/// begins with an action of the user.
+priv fn run_steps(html: str, scripts: [(str, str)], limit: u32 = 15_000, touch: u32 = 0, at: str = "https://app.test/one?q=1", active: bool = false) -> u32 needs { Native, WebSym, nt.net.Fetcher, std.sys.Clock } {
     start("", 1)
     let size = nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }
-    let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true })
+    let media = nt.css.Media { width: 0.0, height: 0.0, touch }
+    let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: 1.0 }, virtual_time: true, media })
     let table = nt.script.interface_table(page.names)
     let hosts = nt.script.Hosts.open()
+    hosts.set_fetcher(nt.net.Fetcher.token())
     let rt = Runtime.open(WebSym.host(), hosts.raw, 0)
     let bad: u32 = 0
     provide { V8(rt), std.sys.MemFs, nt.text.Shaper.Boxes } {
         nt.script.Js.install(table)
         nt.script.Js.limit(limit)
         let host = nt.script.Host.open(move page, hosts, hosts.reserve())
-        nt.script.begin_load(host, nt.net.Url.parse("https://app.test/one?q=1", .None).unwrap_or(nt.net.Url.blank()), std.bytes.of_str(html), "utf-8")
+        nt.script.begin_load(host, nt.net.Url.parse(at, .None).unwrap_or(nt.net.Url.blank()), std.bytes.of_str(html), "utf-8")
         let _ = nt.script.run_until(host, 100_000_000, { _ => false })
         let w = host.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
         nt.script.make_ready(host, w)
+        if active { nt.script.activate(host) }
         for (source, wanted) in scripts {
             let got = eval(w, source)
             nt.script.Js.checkpoint()
@@ -52,6 +62,8 @@ priv fn run_steps(html: str, scripts: [(str, str)], limit: u32 = 15_000) -> u32 
         }
         rt.collect()
         nt.script.free_unreachable(host)
+        // None of the tests holds many.
+        assert (nt.script.with_objects(host.objects, { mut o => o.count() }) ?? 0) < 500
         host.close()
     }
     rt.close()
@@ -67,6 +79,17 @@ test "storage is an object of texts" {
             ("delete localStorage.a; [localStorage.length, localStorage === window.localStorage, localStorage instanceof Storage, sessionStorage.length]", "[1,true,true,0]")
             ("try { localStorage.setItem('big', 'x'.repeat(6e6)) } catch (e) { [e.name, e.message, e.code] }", "[\"QuotaExceededError\",\"Failed to execute 'setItem' on 'Storage': Setting the value of 'big' exceeded the quota.\",22]")
             ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2; domain=other.test'; document.cookie", "\"a=1\"")
+        ])
+    }
+}
+
+test "APIs written in JavaScript load at their first use, not before" {
+    provide { Native, WebSym } {
+        let loaded = "['CSS', 'TreeWalker', 'ResizeObserver', 'StaticRange', 'PerformanceEntry', 'TextEncoder'].filter(n => !Object.getOwnPropertyDescriptor(window, n).get)"
+        steps("<body><script>document.title = 'x'</script></body>", [
+            (loaded.clone(), "[]")
+            ("new TextEncoder().encode('ab').length", "2")
+            (loaded, "[\"TextEncoder\"]")
         ])
     }
 }
@@ -100,6 +123,15 @@ test "messages, clones and idle callbacks" {
             ("e = new DOMException('m', 'AbortError'); e.extra = 1; c = structuredClone({x: e, y: [e]}); d = c.x; [d === c.y[0], d instanceof DOMException, d.name, d.message, d.code, d.stack === e.stack, d.extra, Error.isError(d), Object.keys(d).length]", "[true,true,\"AbortError\",\"m\",20,true,null,true,0]")
             ("class D extends DOMException {}; [structuredClone(new D('a', 'b')).constructor.name, new D('a', 'b') instanceof D, `$${new D('a', 'b')}`]", "[\"DOMException\",true,\"b: a\"]")
             ("b = new ArrayBuffer(8, {maxByteLength: 16}); new Uint8Array(b)[3] = 7; r = structuredClone([b, b], {transfer: [b]}); [r[0] === r[1], r[0].resizable, r[0].maxByteLength, new Uint8Array(r[0])[3], b.byteLength, b.detached]", "[true,true,16,7,0,true]")
+            ("b = new Blob(['éx'], {type: 'A/B'}); f = new File([b, '!'], 'n.txt', {type: 'text/plain', lastModified: 5}); c = structuredClone({b, m: new Map([[f, [b]]]), s: new Set([f])}); g = [...c.s][0]; [c.b instanceof Blob, c.b !== b, c.b.constructor.name, c.b.size, c.b.type, c.m.get(g)[0] === c.b, g instanceof File, g.name, g.type, g.size, g.lastModified, Object.keys(c.b).length, Object.getPrototypeOf(g) === File.prototype]", "[true,true,\"Blob\",3,\"a/b\",true,true,\"n.txt\",\"text/plain\",4,5,0,true]")
+            ("log = []; c.b.text().then(t => log.push(t)); g.text().then(t => log.push(t)); structuredClone(new Uint8Array(4).buffer).byteLength", "4")
+            ("log", "[\"éx\",\"éx!\"]")
+            ("class Mine extends File {}; m = new Mine(['1'], 'm'); [m instanceof Mine, m.name, m.size, structuredClone(m).constructor.name, String(m), String(structuredClone(b)), String(Object.getPrototypeOf(Blob.prototype) === Object.prototype)]", "[true,\"m\",1,\"File\",\"[object File]\",\"[object Blob]\",\"true\"]")
+            ("a = new ArrayBuffer(3); r = structuredClone({a, b}, {transfer: [a]}); [a.byteLength, r.a.byteLength, r.b.size]", "[0,3,3]")
+            ("try { structuredClone([b, () => 1]) } catch (e) { [e.name, e.message] }", "[\"DataCloneError\",\"Failed to execute 'structuredClone' on 'Window': () => 1 could not be cloned.\"]")
+            ("try { structuredClone(1, {transfer: [b]}) } catch (e) { [e.name, e.message] }", "[\"DataCloneError\",\"Failed to execute 'structuredClone' on 'Window': Value at index 0 does not have a transferable type.\"]")
+            ("log = []; h = new MessageChannel; h.port2.onmessage = e => e.data.f.text().then(t => log.push(e.data.f.name, t)); h.port1.postMessage({f}); onmessage = e => log.push(e.data instanceof Blob, e.data.size); postMessage(b, '*'); 0", "0")
+            ("log.sort()", "[3,\"n.txt\",true,\"éx!\"]")
             ("try { structuredClone(document.body) } catch (e) { [e.name, e.message] }", "[\"DataCloneError\",\"Failed to execute 'structuredClone' on 'Window': HTMLBodyElement object could not be cloned.\"]")
             ("log = []; requestIdleCallback(d => log.push('idle', d.didTimeout, d.timeRemaining() > 0, d instanceof IdleDeadline)); id = requestIdleCallback(() => log.push('never')); cancelIdleCallback(id); setTimeout(() => log.push('timer')); typeof id", "\"number\"")
             ("log", "[\"timer\",\"idle\",false,true,true]")
@@ -119,6 +151,35 @@ test "facts about the browser" {
             ("crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(b => { sum = [b instanceof ArrayBuffer, Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, 0)).join('')] }); 1", "1")
             ("sum", "[true,\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"]")
             ("[screen.width, visualViewport.width, screen.orientation.type, screen.colorDepth]", "[800,800,\"landscape-primary\",24]")
+        ])
+    }
+}
+
+test "touch handlers exist only with a touch screen" {
+    let holders = "[window, document, document.body, document.createElement('p'), document.createElementNS('http://www.w3.org/2000/svg', 'svg'), document.createElement('p').attachShadow({ mode: 'open' })]"
+    let looks = "[...$holders.map(o => ['start', 'move', 'end', 'cancel'].filter(n => 'ontouch' + n in o).length), navigator.maxTouchPoints, matchMedia('(pointer: coarse)').matches, matchMedia('(hover: hover)').matches, matchMedia('(any-pointer: fine)').matches]"
+    let attribute = "p = document.createElement('p'); p.setAttribute('ontouchstart', 'hits = 1'); p.dispatchEvent(new Event('touchstart')); [hits, typeof p.ontouchstart]"
+    let there = (looks.clone(), "[4,4,4,4,4,0,3,true,false,false]")
+    let there_too = (attribute.clone(), "[1,\"function\"]")
+    provide { Native, WebSym, nt.net.Fetcher.None, std.sys.Clock.Test } {
+        assert run_steps("<body></body>", [
+            (looks, "[0,0,0,0,0,0,0,false,true,true]"), (attribute, "[1,\"undefined\"]")
+            ("p.ontouchstart = 1; Object.keys(p)", "[\"ontouchstart\"]")
+            ("try { document.createEvent('TouchEvent') } catch (e) { e.name }", "\"NotSupportedError\"")
+        ]) == 0
+        assert run_steps("<body></body>", [there, there_too, ("String(document.createEvent('TouchEvent'))", "\"[object TouchEvent]\"")], 15_000, 3) == 0
+    }
+}
+
+test "pages make touch events of their own" {
+    provide { Native, WebSym } {
+        steps("<body></body>", [
+            ("[typeof Touch, typeof TouchList, typeof TouchEvent, TouchEvent.length, TouchList.length, Object.keys(TouchEvent.prototype).join(), Object.keys(TouchList.prototype).join()]", "[\"function\",\"function\",\"function\",1,0,\"touches,targetTouches,changedTouches,altKey,metaKey,ctrlKey,shiftKey\",\"length,item\"]")
+            ("e = new TouchEvent('touchstart'); [e.touches.length, e.changedTouches.length, e.shiftKey, e.detail, e.view, e.bubbles, e instanceof UIEvent, String(e), String(e.touches)]", "[0,0,false,0,null,false,true,\"[object TouchEvent]\",\"[object TouchList]\"]")
+            ("t = new Touch({ identifier: 3.7, target: document.body, clientX: 4.5, force: .5 }); [t.identifier, t.target === document.body, t.clientX, t.pageX, t.force, String(t)]", "[3,true,4.5,0,0.5,\"[object Touch]\"]")
+            ("e = new TouchEvent('touchend', { touches: [t], changedTouches: [t, t], bubbles: true, ctrlKey: true, detail: 4 }); [e.touches[0] === t, e.touches.item(0) === t, e.touches.item(1), e.changedTouches.length, [...e.changedTouches].length, e.ctrlKey, e.detail]", "[true,true,null,2,2,true,4]")
+            ("document.body.addEventListener('touchend', x => { got = x === e && x.touches[0] === t }); document.body.dispatchEvent(e); got", "true")
+            ("why = f => { try { f() } catch (e) { return e.message } }; [why(() => new Touch()), why(() => new Touch({ identifier: 1 })), why(() => new Touch({ identifier: 1, target: {} })), why(() => new TouchEvent('x', { touches: [1] })), why(() => new TouchEvent('x', { touches: 3 })), why(() => new TouchList())]", "[\"Failed to construct 'Touch': 1 argument required, but only 0 present.\",\"Failed to construct 'Touch': Failed to read the 'target' property from 'TouchInit': Required member is undefined.\",\"Failed to construct 'Touch': Failed to read the 'target' property from 'TouchInit': Failed to convert value to 'EventTarget'.\",\"Failed to construct 'TouchEvent': Failed to read the 'touches' property from 'TouchEventInit': Failed to convert value to 'Touch'.\",\"Failed to construct 'TouchEvent': Failed to read the 'touches' property from 'TouchEventInit': The provided value cannot be converted to a sequence.\",\"Failed to construct 'TouchList': Illegal constructor\"]")
         ])
     }
 }
@@ -218,6 +279,39 @@ test "rules change in place" {
     }
 }
 
+test "counter styles are read back and changed as in Chromium" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><style id=s>@counter-style x{system:fixed;symbols:a b;foo:bar;color:red}@counter-style x{system:extends decimal}@counter-style x{system:numeric;symbols:a b}@counter-style x{}</style>", [
+            ("T = f => { try { return f() } catch (e) { return [e.name, e.message] } }; 1", "1")
+            ("sh = s.sheet; r = sh.cssRules[0]; [r.constructor.name, r.type, r.cssText, r.name, r.system, r.symbols, r.additiveSymbols, r.negative, r.prefix, r.suffix, r.range, r.pad, r.fallback, r.speakAs]", "[\"CSSCounterStyleRule\",11,\"@counter-style x { system: fixed 1; symbols: a b; }\",\"x\",\"fixed 1\",\"a b\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"]")
+            ("set = (k, v) => { r[k] = v; return r.cssText }; [set('system', 'fixed 4'), set('system', 'cyclic'), set('symbols', 'c'), set('symbols', ''), set('additiveSymbols', '3 a, 1 b')]", "[\"@counter-style x { system: fixed 4; symbols: a b; }\",\"@counter-style x { system: fixed 4; symbols: a b; }\",\"@counter-style x { system: fixed 4; symbols: c; }\",\"@counter-style x { system: fixed 4; symbols: c; }\",\"@counter-style x { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; }\"]")
+            ("[set('name', 'decimal'), set('name', 'y z'), set('name', 'Lower-Roman'), set('name', 'none')]", "[\"@counter-style x { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; }\",\"@counter-style x { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; }\"]")
+            ("[set('prefix', '\"<\"'), set('prefix', ''), set('suffix', '\" \"'), set('negative', 'a b')]", "[\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; prefix: \\\"<\\\"; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; prefix: \\\"<\\\"; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; prefix: \\\"<\\\"; suffix: \\\" \\\"; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; negative: a b; prefix: \\\"<\\\"; suffix: \\\" \\\"; }\"]")
+            ("[set('range', '1 2, 5 infinite'), set('range', '4 3'), set('pad', 'a 3'), set('fallback', 'x'), set('speakAs', 'words')]", "[\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; negative: a b; prefix: \\\"<\\\"; suffix: \\\" \\\"; range: 1 2, 5 infinite; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; negative: a b; prefix: \\\"<\\\"; suffix: \\\" \\\"; range: 1 2, 5 infinite; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; negative: a b; prefix: \\\"<\\\"; suffix: \\\" \\\"; pad: 3 a; range: 1 2, 5 infinite; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; negative: a b; prefix: \\\"<\\\"; suffix: \\\" \\\"; pad: 3 a; range: 1 2, 5 infinite; fallback: x; }\",\"@counter-style lower-roman { system: fixed 4; symbols: c; additive-symbols: 3 a, 1 b; negative: a b; prefix: \\\"<\\\"; suffix: \\\" \\\"; pad: 3 a; range: 1 2, 5 infinite; fallback: x; speak-as: words; }\"]")
+            ("r = sh.cssRules[1]; [set('symbols', 'a'), set('system', 'extends foo'), set('additiveSymbols', '1 a')]", "[\"@counter-style x { system: extends decimal; }\",\"@counter-style x { system: extends foo; }\",\"@counter-style x { system: extends foo; }\"]")
+            ("r = sh.cssRules[2]; [set('symbols', 'a'), set('system', 'alphabetic'), set('symbols', 'a b c')]", "[\"@counter-style x { system: numeric; symbols: a b; }\",\"@counter-style x { system: numeric; symbols: a b; }\",\"@counter-style x { system: numeric; symbols: a b c; }\"]")
+            ("r = sh.cssRules[3]; [r.cssText, r.system, set('symbols', 'a'), set('system', 'symbolic')]", "[\"@counter-style x { }\",\"\",\"@counter-style x { symbols: a; }\",\"@counter-style x { system: symbolic; symbols: a; }\"]")
+        ])
+    }
+}
+
+test "pseudo-elements have the computed styles of Chromium" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><style>body{font:20px serif;color:navy;--v:1}#a::before,#a::file-selector-button,#a::-webkit-scrollbar,#a::highlight(h){color:red;content:'x'}#a::first-line{color:green;font-size:2em;display:block;width:5px;margin:3px;white-space:pre;text-transform:uppercase;content:'q';letter-spacing:2px;--v:2}#a::marker{color:teal;font-size:.5em;display:block;width:4px;margin:3px;white-space:normal;unicode-bidi:plaintext;text-transform:uppercase;content:'m';letter-spacing:3px;background:red;text-combine-upright:all}#a::first-letter{font-size:3em;display:grid}#a::selection{color:red;background:blue;display:grid;fill:red;letter-spacing:9px;--v:4}#b{color:lime;letter-spacing:1px}#b::selection{color:currentcolor;text-decoration:underline}#i{list-style:square inside}</style><div id=a>text<b id=b>x<i id=c>y</i></b></div><ul><li id=l>x<li id=i>y</ul>", [
+            ("g = (e, n, ...ps) => { const c = getComputedStyle(e, n); return ps.map(p => c.getPropertyValue(p)).join('|') }; names = l => l.map(n => { const c = getComputedStyle(a, n); return c.length ? c.color : '' }); 1", "1")
+            ("names(['before', ':before', '::BEFORE', ':::before', '::before ', ' ::before', '::before()', '::before::marker', 'first-line', ':first-line', ':marker', ':selection', ':hover', '::nope', 'nope', '::-webkit-nope', '::-internal-nope'])", "[\"rgb(255, 0, 0)\",\"rgb(255, 0, 0)\",\"rgb(255, 0, 0)\",\"\",\"\",\"rgb(0, 0, 128)\",\"\",\"\",\"rgb(0, 128, 0)\",\"rgb(0, 128, 0)\",\"\",\"\",\"\",\"\",\"rgb(0, 0, 128)\",\"rgb(0, 0, 128)\",\"rgb(0, 0, 128)\"]")
+            ("names(['::highlight(h)', '::highlight( h )', '::highlight(h', '::highlight(h) ', '::highlight(k)', '::highlight()', '::highlight', '::part(x)', '::slotted(b)', '::cue', '::backdrop', '::-webkit-scrollbar', '::view-transition-group(x)', '::view-transition-group(*)', '::picker(select)', '::picker(x)'])", "[\"rgb(255, 0, 0)\",\"rgb(255, 0, 0)\",\"rgb(255, 0, 0)\",\"\",\"rgb(0, 0, 128)\",\"\",\"\",\"\",\"\",\"rgb(0, 0, 128)\",\"rgb(0, 0, 128)\",\"rgb(255, 0, 0)\",\"rgb(0, 0, 128)\",\"\",\"rgb(0, 0, 128)\",\"\"]")
+            ("g(a, '::first-line', 'color', 'font-size', 'display', 'width', 'margin-top', 'white-space', 'text-transform', 'content', '--v')", "\"rgb(0, 128, 0)|40px|inline|auto|0px|normal|uppercase|normal|2\"")
+            ("g(b, '::first-line', 'color', 'font-size', 'display', 'text-transform')", "\"rgb(0, 255, 0)|20px|inline|none\"")
+            ("g(a, '::marker', 'color', 'font-size', 'display', 'width', 'margin-top', 'white-space', 'unicode-bidi', 'text-transform', 'content', 'letter-spacing', 'background-color', 'text-combine-upright', '-webkit-text-combine')", "\"rgb(0, 128, 128)|10px|inline-block|auto|0px|pre|plaintext|uppercase|\\\"m\\\"|3px|rgba(0, 0, 0, 0)|all|horizontal\"")
+            ("[g(l, '::marker', 'color', 'display', 'white-space', 'unicode-bidi', 'content', 'text-transform'), g(i, '::marker', 'display', 'margin-left', 'margin-right')]", "[\"rgb(0, 0, 128)|inline-block|pre|isolate|normal|none\",\"inline|-1px|20px\"]")
+            ("g(a, '::first-letter', 'color', 'font-size', 'letter-spacing', 'display')", "\"rgb(255, 0, 0)|120px|2px|inline\"")
+            ("[a, b, c].map(e => g(e, '::selection', 'color', 'background-color', 'display', 'text-decoration', 'fill', 'letter-spacing', '--v'))", "[\"rgb(255, 0, 0)|rgb(0, 0, 255)|inline|none|rgb(255, 0, 0)|normal|4\",\"rgb(0, 255, 0)|rgb(0, 0, 255)|inline|underline|rgb(255, 0, 0)|1px|1\",\"rgb(0, 255, 0)|rgb(0, 0, 255)|inline|underline|rgb(255, 0, 0)|1px|1\"]")
+            ("[g(a, '::spelling-error', 'color', 'text-decoration'), g(a, '::backdrop', 'display', 'position'), g(a, '::after', 'content', 'color'), g(a, '::file-selector-button', 'color')]", "[\"rgb(0, 0, 128)|spelling-error rgb(255, 0, 0)\",\"block|absolute\",\"none|rgb(0, 0, 128)\",\"rgb(0, 0, 128)\"]")
+        ])
+    }
+}
+
 test "constructed sheets are adopted" {
     provide { Native, WebSym } {
         steps("<!doctype html><style id=s></style><p id=p>x</p>", [
@@ -248,6 +342,26 @@ test "walkers step through the tree" {
     }
 }
 
+test "cells stick within their table, rows are never hit, and px sizes depend on where a box starts" {
+    provide { Native, WebSym } {
+        // All values are from Chromium.
+        steps("<!doctype html><style>body{margin:0}td,th{padding:0;height:20px;width:50px}</style><div id=sc style='width:200px;height:100px;overflow:hidden'><table cellspacing=0><thead id=h><tr id=r><th id=a style='position:sticky;top:5px'></th></tr></thead><tbody id=b><tr id=q><td id=c><tr><td><tr><td><tr><td><tr><td><tr><td><tr><td><tr><td></table></div><div id=o style='position:absolute;left:300px;top:10px;width:300px;height:10px'></div>", [
+            ("y = e => e.getBoundingClientRect().y; ids = l => l.map(e => e.id || e.localName); sc.scrollTop = 45; [y(a), y(r)]", "[5,-45]")
+            ("sc.scrollTop = 60; r.style.cssText = 'position:sticky;top:0'; a.style.position = 'static'; [y(a), y(r)]", "[0,0]")
+            ("sc.scrollTop = 0; r.style.cssText = ''; ids(document.elementsFromPoint(10, 30))", "[\"c\",\"table\",\"sc\",\"body\",\"html\"]")
+            ("c.style.visibility = 'hidden'; ids(document.elementsFromPoint(10, 30))", "[\"table\",\"sc\",\"body\",\"html\"]")
+            ("out = []; new ResizeObserver(l => { for (const e of l) { const s = e.devicePixelContentBoxSize[0]; out.push([s.inlineSize, s.blockSize]) } }).observe(o); go = (x, w) => { out = []; o.style.left = x + 'px'; o.style.width = w + 'px' }; go(300.3, 32.688); 1", "1")
+            ("out", "[[33,10]]")
+            ("go(93.5, 40.688); 1", "1")
+            ("out", "[[40,10]]")
+            ("go(7.75, .3); 1", "1")
+            ("out", "[[1,10]]")
+            ("go(7, .01); 1", "1")
+            ("out", "[[0,10]]")
+        ])
+    }
+}
+
 test "resize observers report at the end of a frame" {
     provide { Native, WebSym } {
         steps("<!doctype html><style>body{margin:0}</style><div id=a style='box-sizing:border-box;width:100px;height:50px;padding:1px 2px 3px 4px;border:5px solid'></div><div id=z style='width:0;height:0'></div><div id=n style='display:none'></div><div id=sc style='width:200px;height:100px;overflow:hidden;border:3px solid'><div id=i style='width:50px;height:300px'></div></div><div style='height:1000px'></div><div id=far style='height:10px'></div>", [
@@ -274,6 +388,29 @@ test "resize observers report at the end of a frame" {
             ("[take(), errs.splice(0)]", "[[[\"a\",\"i\"],[\"a\"],[\"a\"],[\"a\"],[\"i\"]],[\"ResizeObserver loop completed with undelivered notifications.\",\"ResizeObserver loop completed with undelivered notifications.\",\"ResizeObserver loop completed with undelivered notifications.\"]]")
             ("r2.disconnect(); r4 = new ResizeObserver(() => { throw new Error('boo') }); r4.observe(A); 1", "1")
             ("r4.disconnect(); errs", "[\"Uncaught Error: boo\"]")
+        ])
+    }
+}
+
+// Reading a weak reference while V8 marks makes its target live on, so frames must not do it.
+test "observers do not keep alive what a page has left" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><div id=a style='width:100px;height:50px'></div>", [
+            ("reads = 0; deref = WeakRef.prototype.deref; WeakRef.prototype.deref = function () { reads++; return deref.call(this) }; log = []; ro = new ResizeObserver(l => log.push(l.length)); io = new IntersectionObserver(l => log.push(-l.length)); ro.observe(a); io.observe(a); 1", "1")
+            ("[log.splice(0), reads > 0, reads = 0]", "[[1,-1],true,0]")
+            // The frame looks, since the layout is new, and finds the target as it was.
+            ("a.after(document.createElement('p')); 1", "1")
+            ("[log.splice(0), reads]", "[[],0]")
+            ("left = []; for (let i = 0; i < 20; i++) { const e = document.createElement('div'), all = [e]; left.push(new WeakRef(all)); document.body.append(e); for (const T of [ResizeObserver, IntersectionObserver, MutationObserver]) new T(() => all).observe(e, { childList: true }) } 1", "1")
+            ("live = () => left.filter(r => deref.call(r)).length; live()", "20")
+            ("while (a.nextElementSibling) a.nextElementSibling.remove(); 1", "1")
+            ("junk = 0; for (let i = 0; i < 3e6; i++) junk += [i, {}].length; junk", "6000000")
+            ("junk = 0; for (let i = 0; i < 3e6; i++) junk += [i, {}].length; junk", "6000000")
+            ("globalThis.held = Array.from({ length: 3e6 }, (_, i) => ({ i })); held = null; 1", "1")
+            ("globalThis.held = Array.from({ length: 3e6 }, (_, i) => ({ i })); held = null; 1", "1")
+            ("live()", "0")
+            ("a.style.width = '7px'; 1", "1")
+            ("log.splice(0)", "[1]")
         ])
     }
 }
@@ -392,6 +529,57 @@ test "the selection is one range of the page" {
     }
 }
 
+test "focus puts the caret in editable content, and a selection there moves the focus" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><div id=d contenteditable>foo</div><div id=e contenteditable>\n<p> <b>bar</b></p></div><div id=g contenteditable><br></div><p id=t>text</p><button id=k>k</button><input id=i value=abc>", [
+            ("N = n => n && (n.id || n.nodeName); C = () => { const s = getSelection(); return [s.rangeCount, N(s.anchorNode?.nodeType === 3 ? s.anchorNode.parentNode : s.anchorNode), s.anchorOffset, N(document.activeElement)].join() }; F = n => { n.focus(); return C() }; log = []; d.addEventListener('focus', () => log.push(C())); document.addEventListener('selectionchange', () => log.push('change')); [d, e, g, k].map(F)", "[\"1,d,0,d\",\"1,B,0,e\",\"1,g,0,g\",\"1,g,0,k\"]")
+            ("log", "[\"1,d,0,d\",\"change\"]")
+            ("getSelection().collapse(d.firstChild, 2); x = C(); k.focus(); [x, F(d)]", "[\"1,d,2,d\",\"1,d,2,d\"]")
+            ("F(i); i.setSelectionRange(1, 2); getSelection().collapse(i, 0); [C(), i.selectionStart, i.selectionEnd]", "[\"1,i,0,i\",0,0]")
+            ("i.setSelectionRange(1, 2); getSelection().collapse(d.firstChild, 1); [C(), i.selectionStart, F(d)]", "[\"1,d,1,d\",1,\"1,d,1,d\"]")
+        ])
+    }
+}
+
+test "trusted types make text that sinks and eval take" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><p>", [
+            ("T = f => { try { return f() } catch (e) { return e.name + ': ' + e.message } }; p = trustedTypes.createPolicy('p', { createHTML: (s, n) => s + n, createScript: s => s, createScriptURL: () => null }); h = p.createHTML('<b>', 1); d = document.createElement('div'); d.innerHTML = h; [d.innerHTML, `$${h}`, JSON.stringify(h), h instanceof TrustedHTML, trustedTypes.isHTML(h), trustedTypes.isScript(h), trustedTypes.isHTML('<b>1'), `$${p.createScriptURL('x')}`, String(h.constructor === TrustedHTML), Object.prototype.toString.call(h)]", "[\"<b>1</b>\",\"<b>1\",\"\\\"<b>1\\\"\",true,true,false,false,\"\",\"true\",\"[object TrustedHTML]\"]")
+            ("[eval(p.createScript('1 + 1')), new Function(p.createScript('return 5'))(), eval(h) === h]", "[2,5,true]")
+            ("q = trustedTypes.createPolicy('q'); [T(() => q.createHTML('')), T(() => trustedTypes.createPolicy('r', { createHTML: 1 })), T(() => new TrustedScript), T(() => TrustedHTML.prototype.toString.call({}))]", "[\"TypeError: Failed to execute 'createHTML' on 'TrustedTypePolicy': Policy q's TrustedTypePolicyOptions did not specify a 'createHTML' member.\",\"TypeError: Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the 'createHTML' property from 'TrustedTypePolicyOptions': The given value is not a function.\",\"TypeError: Failed to construct 'TrustedScript': Illegal constructor\",\"TypeError: Illegal invocation\"]")
+            ("x = trustedTypes.defaultPolicy; f = trustedTypes.createPolicy('default', {}); [x, trustedTypes.defaultPolicy === f, T(() => trustedTypes.createPolicy('default')), trustedTypes.getAttributeType('div', 'onclick'), trustedTypes.getAttributeType('IFRAME', 'srcdoc'), trustedTypes.getPropertyType('script', 'text'), trustedTypes.getPropertyType('div', 'title')]", "[null,true,\"TypeError: Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name \\\"default\\\" already exists.\",\"TrustedScript\",\"TrustedHTML\",\"TrustedScript\",null]")
+        ])
+    }
+}
+
+test "a location has its members itself, and html gets a head and a body" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><p>", [
+            ("T = f => { 'use strict'; try { return f() } catch (e) { return e.name } }; [Object.keys({ ...location }).filter(k => k !== 'ancestorOrigins').join(), Object.getOwnPropertyNames(Location.prototype).join(), T(() => { 'use strict'; location.assign = 1; }), T(() => Object.defineProperty(location, 'reload', { value: 1 })), location.toString() === location.href, `$${location}` === location.href, location.valueOf() === location]", "[\"href,origin,protocol,host,hostname,port,pathname,search,hash,assign,reload,replace,toString\",\"constructor\",\"TypeError\",\"TypeError\",true,true,true]")
+            ("h = document.createElement('html'); h.innerHTML = ''; h.innerHTML", "\"<head></head><body></body>\"")
+        ])
+    }
+}
+
+test "columns of a table have places and sizes" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><body style='margin:0'><table style='table-layout:fixed;width:300px;border-spacing:0'><colgroup id=g><col id=c style='width:100px'><col></colgroup><tr><td style='height:20px;padding:0'></table>", [
+            ("[g, c].map(e => { const b = e.getBoundingClientRect(), s = getComputedStyle(e); return [b.x, b.y, b.width, b.height, s.width, s.height].join() })", "[\"0,0,300,20,300px,20px\",\"0,0,100,20,100px,20px\"]")
+        ])
+    }
+}
+
+test "no transition starts on what comes into the document" {
+    provide { Native, WebSym } {
+        steps("<!doctype html><style>p{transition:color 1s;color:rgb(1,1,1)}.on p{color:rgb(9,9,9)}</style><div id=a><p id=q></p></div><div id=b class=on></div>", [
+            // Chromium says the same for each of these.
+            ("r = q; n = () => { const c = getComputedStyle(r).color; return [document.getAnimations().length, c].join(' ') }; [n(), (b.append(r), n()), (r.remove(), a.append(r), n()), (a.className = 'on', n())]", "[\"0 rgb(1, 1, 1)\",\"0 rgb(9, 9, 9)\",\"0 rgb(1, 1, 1)\",\"1 rgb(1, 1, 1)\"]")
+            // Taken out and put back, it stops. `moveBefore` lets it go on.
+            ("a.append(r); [n(), (a.className = '', n()), (document.body.moveBefore(r, b), document.getAnimations().length)]", "[\"0 rgb(9, 9, 9)\",\"1 rgb(9, 9, 9)\",1]")
+        ])
+    }
+}
+
 test "ranges have rectangles" {
     provide { Native, WebSym } {
         steps("<!doctype html><body style='margin:0;font:20px/30px Ahem,monospace'><div id=a>one<b>two</b>three</div><p id=p style='margin:0'>x</p><ul id=u><li>1</li><li>2</li><li>3</li></ul></body>", [
@@ -446,6 +634,23 @@ test "what a page puts in place of an API stays" {
             ("performance.mark = () => 'mine'; [performance.mark('x'), typeof performance.measure, Object.keys(performance), performance.getEntriesByType('mark').length]", "[\"mine\",\"function\",[\"mark\"],0]")
             ("document.fonts = 5; const old = Range.prototype.insertNode; Range.prototype.insertNode = function (n) { return 'patched' }; [document.fonts === 5, document.createRange().insertNode(document.body), typeof old]", "[false,\"patched\",\"function\"]")
             ("var TextEncoder = 3; function TextDecoder() { return 4 } [TextEncoder, TextDecoder()]", "[3,4]")
+        ])
+    }
+}
+
+test "stand-ins behave like what they stand in for" {
+    provide { Native, WebSym } {
+        steps("<p>x", [
+            // Before anything loads: the page's own values, its timers and its console stay out of the library.
+            ("const mine = class {}; Headers = mine; Object.defineProperty(window, 'Blob', { get: () => mine, configurable: true }); delete window.EventSource; window.setTimeout = () => { throw 1 }; const [seen, of] = [[], Object.getOwnPropertyDescriptor]; [Headers === mine, typeof document.__fonts, 'WorkerGlobalScope' in window]", "[true,\"undefined\",false]")
+            ("[new URL('/a', 'https://b.test').href, of(window, 'URL').writable, of(window, 'URL').enumerable, URL === webkitURL, Headers === mine, Blob === mine, typeof EventSource]", "[\"https://b.test/a\",true,false,true,true,true,\"undefined\"]")
+            // The library's own classes go on without them, and look finished as soon as a script has one.
+            ("const r = new Response('x', { headers: { a: '1' } }); [r.headers.constructor === mine, r.headers.get('a'), Object.prototype.toString.call(r.headers), Object.keys(Object.getPrototypeOf(r.headers)).includes('append'), Object.keys(Object.getPrototypeOf(r)).includes('json')]", "[false,\"1\",\"[object Headers]\",true,true]")
+            ("const x = new XMLHttpRequest(); [XMLHttpRequest.DONE, x.DONE, x.onload, 'onprogress' in x.upload, Object.getPrototypeOf(XMLHttpRequest) === XMLHttpRequestEventTarget]", "[4,4,null,true,true]")
+            // A method that is replaced before its first use, and one that is asked for by its getter alone.
+            ("const own = () => 7; Element.prototype.animate = own; document.body.getAnimations(); [document.body.animate(), Element.prototype.animate === own, typeof KeyframeEffect]", "[7,true,\"function\"]")
+            ("const first = of(Document.prototype, 'createTreeWalker'); [first.enumerable, document.createTreeWalker(document.body).nextNode().nodeName, first.get.call(document) === document.createTreeWalker]", "[true,\"P\",true]")
+            ("const f = [NodeList, DOMTokenList].map(t => ['forEach', 'keys', 'values', 'entries'].every(n => t.prototype[n] === Array.prototype[n] && of(t.prototype, n).enumerable)); f", "[true,true]")
         ])
     }
 }
@@ -533,6 +738,24 @@ test "style declarations keep canonical longhands" {
     }
 }
 
+test "shorthands that leave nothing to write keep their longhands" {
+    provide { Native, WebSym } {
+        // The values are Chromium's.
+        steps("<!doctype html><style>div{border:2px solid red;margin:7px;padding:9px}</style><div id=a>x</div><div id=b>y</div>", [
+            ("s = a.style; s.border = 'none'; [s.border, s.borderTop, s.borderStyle, s.borderWidth, s.length, [...s].slice(0, 5), s.cssText, a.getAttribute('style'), getComputedStyle(a).borderTopStyle]", "[\"\",\"\",\"none\",\"medium\",17,[\"border-top-width\",\"border-right-width\",\"border-bottom-width\",\"border-left-width\",\"border-top-style\"],\"border-width: medium; border-style: none; border-color: currentcolor; border-image: none;\",\"border-width: medium; border-style: none; border-color: currentcolor; border-image: none;\",\"none\"]")
+            ("s.cssText = ''; s.borderTop = 'none'; s.borderInlineEnd = 'none'; [s.cssText, s.borderTop, s.borderInlineEnd, getComputedStyle(a).borderTopWidth, getComputedStyle(a).borderRightWidth, getComputedStyle(a).borderLeftWidth]", "[\"border-top-width: medium; border-top-style: none; border-top-color: currentcolor; border-inline-end: none;\",\"\",\"none\",\"0px\",\"0px\",\"2px\"]")
+            ("s.cssText = ''; s.border = 'none'; b.style.top = '1px'; s.borderBottom = '3px solid blue'; [s.cssText, s.borderBottom, s.border, getComputedStyle(a).borderBottomWidth]", "[\"border-width: medium medium 3px; border-style: none none solid; border-color: currentcolor currentcolor blue; border-image: none;\",\"3px solid blue\",\"\",\"3px\"]")
+            ("s.cssText = ''; s.outline = 'none'; s.transition = 'none'; s.animation = 'none'; s.background = 'none'; s.flex = 'none'; [s.cssText, s.outline, s.transition, s.animation, s.background, s.flex]", "[\"outline: none; transition: none; animation: auto ease 0s 1 normal none running none; background: none; flex: 0 0 auto;\",\"none\",\"none\",\"auto ease 0s 1 normal none running none\",\"none\",\"0 0 auto\"]")
+            ("s.cssText = '--p: 3px'; s.padding = 'var(--p)'; s.paddingTop = '1px'; b.style.top = '2px'; [a.getAttribute('style'), s.padding, s.paddingLeft, s.paddingTop, s.length, getComputedStyle(a).padding]", "[\"--p: 3px; padding-top: 1px; padding-right: ; padding-bottom: ; padding-left: ;\",\"\",\"\",\"1px\",5,\"1px 3px 3px\"]")
+            ("s.paddingTop = ''; b.style.top = '3px'; [s.cssText, s.length, getComputedStyle(a).padding]", "[\"--p: 3px; padding-right: ; padding-bottom: ; padding-left: ;\",4,\"9px 3px 3px\"]")
+            ("s.cssText = ''; s.gridRow = '1 / 3'; s.gridRowEnd = 'initial'; b.style.top = '4px'; [s.gridRow, s.cssText, getComputedStyle(a).gridRow]", "[\"1 / initial\",\"grid-row: 1 / initial;\",\"1\"]")
+            ("s.cssText = 'z-index: 99999999999; order: 16777217; column-count: 1000000; counter-reset: x calc(1.5)'; c = getComputedStyle(a); [s.zIndex, c.zIndex, c.order, c.columnCount, c.counterReset]", "[\"2147483647\",\"2147483647\",\"16777217\",\"65535\",\"x 2\"]")
+            ("s.cssText = 'padding: 4px; padding: env(nope 1.5, 1px); margin: 3px; margin: env(nope); bottom: calc(env(safe-area-inset-bottom) + 1rem)'; c = getComputedStyle(a); [s.cssText, c.padding, c.margin, c.bottom, CSS.supports('top', 'var(x)'), CSS.supports('top', 'env(x)'), CSS.supports('--y', 'env(x,!)')]", "[\"padding: 4px; margin: env(nope); bottom: calc(env(safe-area-inset-bottom) + 1rem);\",\"4px\",\"0px\",\"16px\",false,true,false]")
+            ("s.cssText = ''; a.parentNode.style.width = '1028px'; s.boxSizing = 'border-box'; s.width = 'calc(66.66666666666667% - 0.3333333333333333 * 1rem)'; s.paddingLeft = 'calc(1% - 20px)'; c = getComputedStyle(a); [c.width, a.getBoundingClientRect().width, c.paddingLeft]", "[\"680px\",680,\"0px\"]")
+        ])
+    }
+}
+
 test "scripts register custom properties" {
     provide { Native, WebSym } {
         steps("<!doctype html><style>@property --both{syntax:'<length>';inherits:false;initial-value:1px}#a{--l:2em;--late:1}</style><div id=a><p id=b></p></div>", [
@@ -559,7 +782,183 @@ test "canvas answers as Chromium does" {
             ("g.setTransform(1, 0, 0, 1, 0, 0); g.translate(10, 20); g.scale(2, 3); m = g.getTransform(); g.setTransform({a: 2, e: 5}); n = g.getTransform(); g.resetTransform(); [m.a, m.d, m.e, m.f, n.a, n.d, n.e]", "[2,3,10,20,2,1,5]")
             ("why = f => { try { f() } catch (e) { return e.name + ': ' + e.message } }; [() => g.arc(0, 0, -1, 0, 1), () => g.fillRect(1), () => g.roundRect(0, 0, 1, 1, [-1]), () => g.createLinearGradient(0, 0, 1, 1).addColorStop(2, 'red'), () => g.createPattern(c, 'nope'), () => g.drawImage({}, 0, 0).x, () => g.getImageData(0, 0, 0, 1), () => new ImageData(0, 1)].map(why)", "[\"IndexSizeError: Failed to execute 'arc' on 'CanvasRenderingContext2D': The radius provided (-1) is negative.\",\"TypeError: Failed to execute 'fillRect' on 'CanvasRenderingContext2D': 4 arguments required, but only 1 present.\",\"RangeError: Failed to execute 'roundRect' on 'CanvasRenderingContext2D': Radius value -1 is negative.\",\"IndexSizeError: Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (2) is outside the range (0.0, 1.0).\",\"SyntaxError: Failed to execute 'createPattern' on 'CanvasRenderingContext2D': The provided type ('nope') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.\",\"TypeError: Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.\",\"IndexSizeError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source width is 0.\",\"IndexSizeError: Failed to construct 'ImageData': The source width is zero or not a number.\"]")
             ("i = new ImageData(2, 3); [i.width, i.height, i.data.length, String(i)]", "[2,3,24,\"[object ImageData]\"]")
-            ("f = g.createLinearGradient(0, 0, 1, 1); g.fillStyle = f; h = g.fillStyle; [String(f), h instanceof CanvasGradient, Object.keys(Object.getOwnPropertyDescriptors(CanvasRenderingContext2D.prototype)).some(k => k[0] === '_')]", "[\"[object CanvasGradient]\",true,false]")
+            ("f = g.createLinearGradient(0, 0, 1, 1); g.fillStyle = f; h = g.fillStyle; [String(f), h === f && g.createLinearGradient(0, 0, 1, 1) !== f, Object.keys(Object.getOwnPropertyDescriptors(CanvasRenderingContext2D.prototype)).some(k => k[0] === '_')]", "[\"[object CanvasGradient]\",true,false]")
+        ])
+    }
+}
+
+// The calls that draw wait in V8's side until another call needs the engine, and loops that V8
+// compiles reach them without its usual checks.
+test "gradients and paths go once no script holds them" {
+    provide { Native, WebSym } {
+        steps("<canvas></canvas>", [("g = document.querySelector('canvas').getContext('2d'); for (let i = 0; i < 2000; i++) { new Path2D(); g.createLinearGradient(0, 0, 1, 1) } 1", "1")])
+    }
+}
+
+test "canvas calls that wait carry their values whatever their number and kind" {
+    provide { Native, WebSym } {
+        steps("<canvas></canvas>", [
+            ("c = document.querySelector('canvas'); g = c.getContext('2d'); g.fillStyle = 'rgba(1, 2, 3, .5)'; g.strokeStyle = 'ReD'; g.shadowColor = '#abc'; g.lineCap = 'round'; g.imageSmoothingEnabled = false; [g.fillStyle, g.strokeStyle, g.shadowColor, g.lineCap, g.imageSmoothingEnabled]", "[\"rgba(1, 2, 3, 0.5)\",\"#ff0000\",\"#aabbcc\",\"round\",false]")
+            ("g.fillStyle = 'gr\u{fc}n'; g.fillStyle = 'rgb(1, 2)'; g.fillStyle = '#12'; g.lineCap = 'x'.repeat(5000); [g.fillStyle, g.lineCap]", "[\"rgba(1, 2, 3, 0.5)\",\"round\"]")
+            ("[2, 3, 6, 7, 11, 12, 13, 40].map(n => { g.setLineDash(Array.from({ length: n }, (_, i) => i + 1)); const d = g.getLineDash(); return d.length === (n % 2 ? 2 * n : n) && d.every((x, i) => x === i % n + 1) })", "[true,true,true,true,true,true,true,true]")
+            ("g.setTransform(1, 2, 3, 4, 5, 6); m = g.getTransform(); [m.a, m.b, m.c, m.d, m.e, m.f]", "[1,2,3,4,5,6]")
+            ("g.reset(); p = new Path2D(); for (let i = 0; i < 3000; i++) { p.lineTo(i, 1); g.lineWidth = i + .5; } p.roundRect(5000, 0, 9, 9, 1); p.ellipse(6000, 9, 5, 5, 0, 0, 7, false); g.lineWidth", "2999.5")
+        ])
+    }
+}
+
+test "canvas filters and capitals read as they were written" {
+    provide { Native, WebSym } {
+        steps("<canvas></canvas>", [
+            ("g = document.querySelector('canvas').getContext('2d'); a = f => { g.filter = 'invert(1)'; g.filter = f; return g.filter }; [' BLUR( 2px ) ', 'blur(2em)', 'url(#x)', 'none', 'nonsense', '', 'inherit', 'blur(-1px)', null].map(a)", "[\" BLUR( 2px ) \",\"blur(2em)\",\"url(#x)\",\"none\",\"invert(1)\",\"invert(1)\",\"invert(1)\",\"invert(1)\",\"invert(1)\"]")
+            ("g.save(); g.filter = 'sepia()'; g.restore(); b = g.filter; g.reset(); [b, g.filter]", "[\"invert(1)\",\"none\"]")
+            ("g.font = 'italic small-caps bold 12px serif'; a = [g.font, g.fontVariantCaps]; g.font = '12px serif'; a.push(g.fontVariantCaps); a", "[\"italic bold small-caps 12px serif\",\"small-caps\",\"normal\"]")
+            // The same words again change nothing.
+            ("g.fontVariantCaps = 'small-caps'; g.fontVariantCaps = 'SMALL'; g.font = '12px serif'; a = [g.font]; g.font = '13px serif'; a.push(g.font); g.fontVariantCaps = 'unicase'; [...a, g.font, g.fontVariantCaps, g.getContextAttributes().toneMapping]", "[\"small-caps 12px serif\",\"13px serif\",\"13px serif\",\"unicase\",{\"mode\":\"standard\"}]")
+        ])
+    }
+}
+
+test "canvas calls that wait keep their order, their errors and their receiver" {
+    provide { Native, WebSym } {
+        steps("<canvas></canvas>", [
+            ("c = document.querySelector('canvas'); g = c.getContext('2d'); for (let i = 0; i < 5000; i++) { g.save(); g.lineWidth = i + 1; g.translate(1, 0); if (i % 2) g.restore() } m = g.getTransform(); [g.lineWidth, m.e]", "[4999,2500]")
+            ("for (let i = 0; i < 2500; i++) g.restore(); m = g.getTransform(); [g.lineWidth, m.e]", "[1,0]")
+            ("n = 0; f = r => g.arc(0, 0, r, 0, 1); for (let i = 0; i < 20000; i++) f(i); try { f(-1) } catch (e) { n = e.name + ': ' + e.message } n", "\"IndexSizeError: Failed to execute 'arc' on 'CanvasRenderingContext2D': The radius provided (-1) is negative.\"")
+            ("f = (o, x) => o.lineTo(x, x); g.beginPath(); for (let i = 0; i < 20000; i++) f(g, i); r = []; for (const o of [{}, c, Path2D.prototype]) try { f.call(null, Object.setPrototypeOf({lineTo: g.lineTo}, null), 1) } catch (e) { r.push(e.name + ': ' + e.message) } r", "[\"TypeError: Illegal invocation\",\"TypeError: Illegal invocation\",\"TypeError: Illegal invocation\"]")
+            ("f = o => { g.beginPath(); g.moveTo(o, 0) }; for (let i = 0; i < 20000; i++) f(i); f({valueOf() { g.lineWidth = 9; return 1 }}); f('3'); f(undefined); g.lineWidth", "9")
+            ("g.font = '10px sans-serif'; a = g.measureText('ab'); b = g.measureText('ab'); g.font = '20px sans-serif'; d = g.measureText('ab'); [a.width === b.width, a !== b, d.width === 2 * a.width, String(a)]", "[true,true,true,\"[object TextMetrics]\"]")
+        ])
+    }
+}
+
+test "media elements answer without a decoder" {
+    provide { Native, WebSym } {
+        steps("<video id=v></video><audio id=a></audio>", [
+            ("[v.paused, v.networkState, v.readyState, v.error, v.duration, v.volume, v.currentSrc].join()", "\"true,0,0,,NaN,1,\"")
+            ("[v.canPlayType('video/webm; codecs=\"vp8\"'), v.canPlayType('video/webm'), v.canPlayType('video/avi'), a.canPlayType('audio/ogg; codecs=opus')].join()", "\"probably,maybe,,probably\"")
+            ("try { v.volume = 2 } catch (e) { e.name }", "\"IndexSizeError\"")
+            ("v.onerror = e => window.failed = [v.error.code, v.networkState, e.isTrusted].join(); v.src = 'data:video/x-none,1'; v.networkState", "3")
+            ("window.failed", "\"4,3,true\"")
+            ("a.play().catch(e => window.refused = e.name); a.paused", "false")
+        ])
+    }
+}
+
+test "svg elements measure themselves as in Chromium" {
+    provide { Native, WebSym } {
+        let page = r#"<svg id=root width=100 height=100 viewBox="0 0 50 50" class="a b" style="border: 2px solid; padding: 1px 3px"><g id=g transform="translate(3 4) scale(2)"><rect id=r x=1 y=10% width=5em height=5 transform="rotate(90)"/></g><path id=p d="M0 0h10v10"/><circle id=c r=5 cx=9 /><polyline id=pl points="1,2 3 4 5-6"/><path id=e /><g id=hid style="display:none" transform="translate(5)"><rect id=hr width=6 height=8 /></g><defs id=d><rect width=9 height=8 /></defs><svg id=n x=5 y=6 width=20 height=10 viewBox="0 0 10 10"><rect id=nr width=3 height=4 transform="translate(1 2)"/></svg><linearGradient id=lg /><use id=u href=#p /></svg>"#
+        steps(page, [
+            ("$ = (i) => document.getElementById(i); box = (b) => [b.x, b.y, b.width, b.height]; mat = (m) => [m.a, m.b, m.c, m.d, m.e, m.f].map((v) => +v.toFixed(4)); why = (f) => { try { return f() } catch (e) { return e.name + ': ' + e.message } }; make = (t) => document.createElementNS('http://www.w3.org/2000/svg', t); 1", "1")
+            ("['r', 'p', 'c', 'e', 'hid', 'd', 'n'].map((i) => box($(i).getBBox()))", "[[1,5,80,5],[0,0,10,10],[4,-5,10,10],[0,0,0,0],[0,0,0,0],[0,0,0,0],[1,2,3,4]]")
+            ("['root', 'g', 'r', 'hr', 'n', 'nr'].map((i) => mat($(i).getCTM()))", "[[2,0,0,2,0,0],[4,0,0,4,6,8],[0,4,-4,0,6,8],[2,0,0,2,10,0],[2,0,0,2,20,12],[1,0,0,1,11,8]]")
+            ("a = $('root').getScreenCTM(); b = $('root').getBoundingClientRect(); [a.e - b.x, a.f - b.y]", "[5,3]")
+            ("[$('p').getTotalLength(), $('r').getTotalLength(), +$('c').getTotalLength().toFixed(3), make('path').getTotalLength()]", "[20,170,30.615,0]")
+            ("[15, -5, 55].map((d) => { const q = $('p').getPointAtLength(d); return [q.x, q.y] })", "[[10,5],[0,0],[10,10]]")
+            ("why(() => $('e').getPointAtLength(5))", "\"InvalidStateError: Failed to execute 'getPointAtLength' on 'SVGGeometryElement': The element's path is empty.\"")
+            ("why(() => make('rect').getTotalLength())", "\"InvalidStateError: Failed to execute 'getTotalLength' on 'SVGGeometryElement': This element is non-rendered element.\"")
+            ("[$('p').isPointInFill({ x: 9, y: 3 }), $('p').isPointInFill({ x: 3, y: 9 }), $('p').isPointInStroke({ x: 9, y: 0.4 })]", "[true,false,true]")
+            ("[$('nr').ownerSVGElement.id, $('nr').farthestViewportElement.id, $('root').ownerSVGElement]", "[\"n\",\"root\",null]")
+        ])
+    }
+}
+
+test "scripts make text tracks and cues" {
+    provide { Native, WebSym } {
+        steps("<video id=v></video>", [
+            ("window.t = v.addTextTrack('captions', 'one', 'en'); [t.mode, t.kind, t.label, v.textTracks.length, v.textTracks[0] === t].join()", "\"hidden,captions,one,1,true\"")
+            ("t.addCue(new VTTCue(2, 3, 'b')); t.addCue(new VTTCue(1, 3, '<b>a</b>')); [...t.cues].map(c => c.text).join()", "\"<b>a</b>,b\"")
+            ("t.cues[0].getCueAsHTML().firstChild.localName", "\"b\"")
+        ])
+    }
+}
+
+test "svg attributes are values that write back" {
+    provide { Native, WebSym } {
+        steps(r#"<svg id=root viewBox="0 0 50 50" class="a b"><g id=g transform="translate(3 4) scale(2)"/><rect id=r width=5em y="10%" /><polyline id=pl points="1,2 3 4 5-6"/><linearGradient id=lg spreadMethod=reflect /><use id=u href=#g /></svg>"#, [
+            ("$ = (i) => document.getElementById(i); why = (f) => { try { return f() } catch (e) { return e.name + ': ' + e.message } }; n = (l) => [l.unitType, l.value, l.valueInSpecifiedUnits, l.valueAsString]; 1", "1")
+            ("[$('root').className === $('root').className, $('root').className.baseVal, $('u').href.baseVal, $('lg').spreadMethod.baseVal, $('root').viewBox.baseVal.width]", "[true,\"a b\",\"#g\",2,50]")
+            ("[n($('r').width.baseVal), n($('r').y.baseVal), n($('lg').x2.baseVal), n($('r').rx.baseVal)]", "[[3,80,5,\"5em\"],[2,5,10,\"10%\"],[2,50,100,\"100%\"],[1,0,0,\"0\"]]")
+            ("$('r').width.baseVal.value = 9; $('root').className.baseVal = 'c'; $('u').href.baseVal = '#r'; $('lg').spreadMethod.baseVal = 3; [$('r'), $('root'), $('u'), $('lg')].map((e, i) => e.getAttribute(['width', 'class', 'href', 'spreadMethod'][i]))", "[\"0.5625em\",\"c\",\"#r\",\"repeat\"]")
+            ("t = $('g').transform.baseVal; [t.length, t[0].type, t.getItem(1).matrix.a, t.consolidate().matrix.e, t.length, $('g').getAttribute('transform')]", "[2,2,2,3,1,\"translate(3 4) scale(2)\"]")
+            ("$('g').setAttribute('transform', 'rotate(30 1 2)'); [t.length, t[0].type, t[0].angle]", "[1,4,30]")
+            ("s = $('root').createSVGTransform(); s.setTranslate(5, 6); t.appendItem(s); a = $('g').getAttribute('transform'); s.setScale(2, 3); [a, $('g').getAttribute('transform')]", "[\"rotate(30 1 2) translate(5 6)\",\"rotate(30 1 2) scale(2 3)\"]")
+            ("t.clear(); [$('g').getAttribute('transform'), t.consolidate(), t[0] === undefined]", "[null,null,true]")
+            ("why(() => t.getItem(2))", "\"IndexSizeError: Failed to execute 'getItem' on 'SVGTransformList': The index provided (2) is greater than the maximum bound (0).\"")
+            ("q = $('root').createSVGPoint(); q.x = 7; q.y = 8; $('pl').points.appendItem(q); q.x = 9; [$('pl').getAttribute('points'), $('pl').points.length]", "[\"1 2 3 4 5 -6 9 8\",4]")
+            ("m = $('root').createSVGMatrix().translate(5, 6).scale(2); p2 = q.matrixTransform(m.inverse()); [p2.x, p2.y, String(m), why(() => m.scale(0).inverse())]", "[2,1,\"[object SVGMatrix]\",\"InvalidStateError: Failed to execute 'inverse' on 'SVGMatrix': The matrix is not invertible.\"]")
+            ("why(() => new SVGRect())", "\"TypeError: Failed to construct 'SVGRect': Illegal constructor\"")
+            ("[$('r') instanceof SVGGeometryElement, String($('lg')), Object.keys(SVGRectElement.prototype).join()]", "[true,\"[object SVGLinearGradientElement]\",\"x,y,width,height,rx,ry\"]")
+        ])
+    }
+}
+
+test "a button sends its command to its target" {
+    provide { Native, WebSym } {
+        steps("<div id=box></div><form id=f><button id=b command=--go commandfor=box>x</button></form><button id=c></button>", [
+            ("f.onsubmit = () => { window.sent = true; return false }; box.addEventListener('command', e => window.seen = [e instanceof CommandEvent, e.command, e.source.id, e.bubbles, e.composed, e.isTrusted].join()); [b.type, b.command, b.commandForElement.id, c.type].join()", "\"button,--go,box,submit\"")
+            // A button of a form needs `type=button`.
+            ("b.click(); String([window.seen, window.sent])", "\",\"")
+            ("b.type = 'button'; b.click(); String([window.seen, window.sent])", "\"true,--go,b,false,true,true,\"")
+            ("window.seen = 0; c.command = 'Show-Modal'; c.commandForElement = box; c.click(); [seen, c.command, c.getAttribute('commandfor') === '', c.commandForElement === box].join()", "\"0,show-modal,true,true\"")
+            ("c.commandForElement = null; [c.hasAttribute('commandfor'), c.commandForElement].join()", "\"false,\"")
+            ("const e = new CommandEvent('command', { command: null, source: c }); [e.command, e.source === c].join()", "\"null,true\"")
+        ])
+    }
+}
+
+test "cells and rows count only in HTML tables" {
+    provide { Native, WebSym } {
+        steps("", [
+            ("const t = document.createElement('table'); t.append(document.createElement('td')); t.firstChild.cellIndex", "-1")
+            ("const s = document.createElementNS('', 'table'); s.append(document.createElement('tr')); s.firstChild.rowIndex", "-1")
+            ("const c = document.createElement('table'); c.append(document.createElementNS('http://www.w3.org/2000/svg', 'caption')); c.deleteCaption(); [c.caption, c.childNodes.length].join()", "\",1\"")
+        ])
+    }
+}
+
+/// Notes what pages see of the pointer lock.
+priv const LOCK_LOG: str = "L = []; $ = (i) => document.getElementById(i); at = () => document.pointerLockElement?.id ?? null; for (const n of ['change', 'error']) document['onpointerlock' + n] = (e) => L.push(n + ' ' + at() + ' ' + e.isTrusted); ask = (e, o) => e.requestPointerLock(o).then((v) => L.push('ok ' + v + ' ' + at()), (x) => L.push(x.name + ': ' + x.message)); take = () => L.splice(0); 1"
+
+test "the pointer lock settles its promise before its event, as in Chromium" {
+    provide { Native, WebSym, nt.net.Fetcher.None, std.sys.Clock.Test } {
+        assert run_steps("<p id=a>a</p><p id=b>b</p><p id=c></p>", [
+            (LOCK_LOG, "1")
+            ("d = (o, n) => { const x = Object.getOwnPropertyDescriptor(o.prototype, n); return [x.enumerable, x.configurable, (x.value ?? x.get).length, (x.value ?? x.get).name] }; [d(Element, 'requestPointerLock'), d(Document, 'exitPointerLock'), d(Document, 'pointerLockElement'), d(ShadowRoot, 'pointerLockElement')]", "[[true,true,0,\"requestPointerLock\"],[true,true,0,\"exitPointerLock\"],[true,true,0,\"get pointerLockElement\"],[true,true,0,\"get pointerLockElement\"]]")
+            ("ask($('a')); ask($('b')); [at(), L]", "[null,[]]")
+            ("take()", "[\"ok undefined null\",\"change null true\",\"ok undefined b\",\"change b true\"]")
+            ("ask($('a'), {}); at()", "\"a\"")
+            ("take()", "[\"ok undefined a\",\"change a true\"]")
+            ("ask($('b'), { unadjustedMovement: true }); at()", "\"a\"")
+            ("take()", "[\"NotSupportedError: The options asked for in this request are not supported on this platform.\"]")
+            ("[document.exitPointerLock(), document.exitPointerLock(), at()]", "[null,null,null]")
+            ("take()", "[\"change null true\"]")
+            ("ask($('a')); document.exitPointerLock(); 1", "1")
+            ("take()", "[\"change null true\",\"ok undefined null\"]")
+            ("ask($('a')); ask($('a'), { unadjustedMovement: true }); 1", "1")
+            ("take()", "[\"InUseAttributeError: Failed to execute 'requestPointerLock' on 'Element': Pointer lock pending.\",\"error null true\",\"ok undefined a\",\"change a true\"]")
+            ("document.body.append($('a')); at()", "null")
+            ("take()", "[\"change null true\"]")
+            ("r = $('c').attachShadow({ mode: 'open' }); r.innerHTML = '<i id=i></i>'; ask(r.firstChild); 1", "1")
+            ("[at(), r.pointerLockElement.id]", "[\"c\",\"i\"]")
+            ("$('c').remove(); take()", "[\"ok undefined c\",\"change c true\"]")
+            ("take()", "[\"change null true\"]")
+        ], 15_000, 0, "https://app.test/one?q=1", true) == 0
+    }
+}
+
+test "the pointer lock refuses what Chromium refuses" {
+    provide { Native, WebSym } {
+        steps("<p id=a>a</p><p id=b>b</p>", [
+            (LOCK_LOG, "1")
+            ("ask($('a')); 1", "1")
+            ("take()", "[\"NotAllowedError: A user gesture is required to request Pointer Lock.\",\"error null true\"]")
+            ("ask(document.createElement('p')); ask(document.implementation.createHTMLDocument('').body); 1", "1")
+            ("take()", "[\"WrongDocumentError: Failed to execute 'requestPointerLock' on 'Element': Target Element removed from DOM\",\"WrongDocumentError: PointerLock cannot be requested when there is no frame or that frame has no page.\",\"error null true\"]")
+            ("ask($('a'), 5); ask($('a'), { get unadjustedMovement() { throw new RangeError('mine') } }); 1", "1")
+            ("take()", "[\"TypeError: Failed to execute 'requestPointerLock' on 'Element': The provided value is not of type 'PointerLockOptions'.\",\"RangeError: mine\"]")
+            ("for (let i = 0; i < 11; i++) { ask($('a')); document.exitPointerLock() } 1", "1")
+            ("take().filter((l) => l.includes('Too many')).length", "1")
         ])
     }
 }

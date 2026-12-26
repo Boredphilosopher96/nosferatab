@@ -1,0 +1,343 @@
+/// HTTP authentication, RFC 7617 and 7616, as Chromium's http_auth_controller.cc and http_auth_cache.cc
+/// do it: a request first goes out without a password, unless the server has taken one nearby, and
+/// answers the challenge of a 401. What the server says no to is forgotten.
+///
+/// Passwords go to their server only. The log, the notes and messages show neither them nor the
+/// headers that hold them.
+namespace nt.net
+
+/// As many as Chromium keeps.
+priv const MAX_LOGINS: u64 = 20
+priv const MAX_LOGIN_PATHS: u64 = 10
+/// A server that calls each answer stale gets no more than this.
+priv const MAX_LOGIN_ROUNDS: u32 = 5
+
+/// What a `WWW-Authenticate` header asks for.
+@derive(Eq, Show)
+priv struct Challenge {
+    is_digest: bool
+    realm: str
+    nonce: str
+    opaque: str
+    /// As the server wrote it, or empty.
+    algorithm: str
+    has_qop: bool
+    is_stale: bool
+}
+
+priv struct Login {
+    origin: str
+    challenge: Challenge
+    name: str
+    password: str
+    /// How often the nonce was used.
+    uses: u32
+    /// Below these directories the server wants the password for sure.
+    paths: Vec<str>
+}
+
+/// Which login a request has used.
+@derive(Eq)
+priv struct Used { realm: str, is_digest: bool, name: str, password: str }
+
+/// The passwords of one browser context.
+pub struct Logins {
+    priv known: Vec<Login>
+    /// Of the driver: origin, name and password.
+    priv given: Vec<(str, str, str)>
+}
+
+pub fn Logins.new() -> Logins { Logins { known: [], given: [] } }
+
+/// Answers servers of this origin that ask for a password and get none from the address.
+pub fn Session.set_login(mut s: Session, context: u32, origin: view str, name: view str, password: view str) {
+    let _ = s.with_context(context) { mut c =>
+        c.logins.given.retain({ g => g.0 != origin })
+        c.logins.given.push((origin.to_owned(), name.to_owned(), password.to_owned()))
+    }
+}
+
+/// Forgets what [[Session.set_login]] was told, and every password that servers have taken.
+pub fn Session.clear_logins(mut s: Session, context: u32) { let _ = s.with_context(context, { mut c => c.logins = Logins.new() }) }
+
+// Challenges
+
+/// `name=value` pairs with commas between them. A value may be in quotes.
+priv fn read_pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < b.len() {
+        let start = at
+        while at < b.len() && b[at] != '=' && b[at] != ',' { at += 1 }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[start..at]).trim())
+        let value: Vec<u8> = []
+        if at < b.len() && b[at] == '=' {
+            at += 1
+            while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+            if at < b.len() && b[at] == '"' {
+                at += 1
+                while at < b.len() && b[at] != '"' {
+                    if b[at] == '\\' && at + 1 < b.len() { at += 1 }
+                    value.push(b[at])
+                    at += 1
+                }
+                while at < b.len() && b[at] != ',' { at += 1 }
+            } else {
+                while at < b.len() && b[at] != ',' {
+                    value.push(b[at])
+                    at += 1
+                }
+                while value.len() > 0 && value[value.len() - 1] == ' ' { let _ = try value.pop() }
+            }
+        }
+        at += 1
+        if !name.is_empty() { out.push((move name, std.text.from_utf8_lossy(value))) }
+    }
+    out
+}
+
+priv fn read_challenge(value: str) -> Option<Challenge> {
+    let all: str = value.trim()
+    let end = all.find(" ") ?? all.len()
+    let scheme = std.text.ascii_lower_str(all[0..end].clone())
+    if scheme != "basic" && scheme != "digest" { return .None }
+    let c = Challenge { is_digest: scheme == "digest", realm: "", nonce: "", opaque: "", algorithm: "", has_qop: false, is_stale: false }
+    for (name, value) in read_pairs(all[end..].clone()) {
+        match name {
+            "realm" => { c.realm = value.clone() }
+            "nonce" => { c.nonce = value.clone() }
+            "opaque" => { c.opaque = value.clone() }
+            "algorithm" => { c.algorithm = value.clone() }
+            "stale" => { c.is_stale = value.eq_ignore_ascii_case("true") }
+            "qop" => { for q in std.text.split(value, ",") { if q.trim().eq_ignore_ascii_case("auth") { c.has_qop = true } } }
+            _ => {}
+        }
+    }
+    if c.is_digest && (c.nonce.is_empty() || hash_kind(c.algorithm).is_none()) { .None } else { .Some(move c) }
+}
+
+/// Whether an algorithm is SHA-256 instead of MD5, and whether it is for a session.
+priv fn hash_kind(algorithm: str) -> Option<(bool, bool)> {
+    match std.text.ascii_lower_str(algorithm) {
+        "" | "md5" => .Some((false, false))
+        "md5-sess" => .Some((false, true))
+        "sha-256" => .Some((true, false))
+        "sha-256-sess" => .Some((true, true))
+        _ => .None
+    }
+}
+
+/// The strongest that we know. Each header holds one challenge, as in Chromium.
+priv fn best_challenge(headers: [Header]) -> Option<Challenge> {
+    let best: Option<Challenge> = .None
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case("www-authenticate") { continue }
+        if read_challenge(h.value) is .Some(c) {
+            let is_better = match best { .Some(b) => c.is_digest && !b.is_digest, .None => true }
+            if is_better { best = .Some(move c) }
+        }
+    }
+    best
+}
+
+// Answers
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, bytes, bytes.len())
+    out
+}
+
+priv fn sha256_of(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    hex_of(h.finish())
+}
+
+priv fn hashed(is_sha: bool, text: str) -> str { if is_sha { sha256_of(text) } else { hex_of(std.crypto.md5(std.bytes.of_str(text))) } }
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The parts in Chromium's order, which http_auth_handler_digest.cc has from other browsers.
+priv fn digest_answer(c: Challenge, name: str, password: str, method: str, target: str, uses: u32, own_nonce: str) -> str {
+    let (is_sha, is_session) = hash_kind(c.algorithm) ?? (false, false)
+    let who = hashed(is_sha, "$name:${c.realm}:$password")
+    if is_session { who = hashed(is_sha, "$who:${c.nonce}:$own_nonce") }
+    let what = hashed(is_sha, "$method:$target")
+    let count = hex_of([(uses >> 24).to_u8(), ((uses >> 16) & 255).to_u8(), ((uses >> 8) & 255).to_u8(), (uses & 255).to_u8()])
+    let response = hashed(is_sha, if c.has_qop { "$who:${c.nonce}:$count:$own_nonce:auth:$what" } else { "$who:${c.nonce}:$what" })
+    let out = "Digest username=${quoted(name)}, realm=${quoted(c.realm)}, nonce=${quoted(c.nonce)}, uri=${quoted(target)}"
+    if !c.algorithm.is_empty() { out.push(", algorithm=${c.algorithm}") }
+    out.push(", response=\"$response\"")
+    if !c.opaque.is_empty() { out.push(", opaque=${quoted(c.opaque)}") }
+    if c.has_qop { out.push(", qop=auth, nc=$count, cnonce=\"$own_nonce\"") }
+    out
+}
+
+priv fn basic_answer(name: str, password: str) -> str { "Basic ${base64("$name:$password")}" }
+
+priv fn login_answer(mut l: Login, method: str, target: str, now: f64) -> str {
+    if !l.challenge.is_digest { return basic_answer(l.name, l.password) }
+    l.uses += 1
+    // No server can guess it, as it can't guess the password.
+    let own_nonce: str = sha256_of("${l.name}:${l.password}:${l.challenge.nonce}:${l.uses}:$now")[0..16].clone()
+    digest_answer(l.challenge, l.name, l.password, method, target, l.uses, own_nonce)
+}
+
+/// Name and password of an address.
+priv fn login_of(url: Url) -> (str, str) {
+    let all = url.credentials.clone()
+    if all.ends_with("@") { all = all[0..all.len() - 1].clone() }
+    let at = all.find(":") ?? all.len()
+    let (name, password) = ("", "")
+    std.enc.push_percent_decode_lossy(mut name, all[0..at])
+    if at < all.len() { std.enc.push_percent_decode_lossy(mut password, all[at + 1..]) }
+    (name, password)
+}
+
+priv fn directory_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn find_login(all: [Login], origin: str, realm: str, is_digest: bool) -> Option<u64> {
+    for i in 0..all.len() { if all[i].origin == origin && all[i].challenge.realm == realm && all[i].challenge.is_digest == is_digest { return .Some(i) } }
+    .None
+}
+
+/// The login of the nearest directory around `path`.
+priv fn login_near(all: [Login], origin: str, path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..all.len() {
+        if all[i].origin != origin { continue }
+        for p in all[i].paths {
+            if p.len() > depth && path.starts_with(p) {
+                found = .Some(i)
+                depth = p.len()
+            }
+        }
+    }
+    found
+}
+
+priv fn Logins.keep(mut all: Logins, origin: str, move challenge: Challenge, name: str, password: str, path: str) {
+    let directory = directory_of(path)
+    let at = find_login(all.known, origin, challenge.realm, challenge.is_digest)
+    let paths: Vec<str> = []
+    if at is .Some(i) {
+        paths = all.known[i].paths.clone()
+        let _ = try all.known.remove(i)
+    }
+    let has = false
+    for p in paths { if directory.starts_with(p) { has = true } }
+    if !has {
+        paths.retain({ p => !p.starts_with(directory) })
+        if paths.len() == MAX_LOGIN_PATHS { let _ = try paths.remove(0) }
+        paths.push(move directory)
+    }
+    if all.known.len() == MAX_LOGINS { let _ = try all.known.remove(0) }
+    all.known.push(Login { origin: origin.clone(), challenge: move challenge, name: name.clone(), password: password.clone(), uses: 0, paths: move paths })
+}
+
+// Requests
+
+/// Whether a request may carry a password that its script didn't write.
+priv fn may_log_in(s: Session, i: u64) -> bool {
+    if !takes_cookies(s, i) || !s.loads[i].url.is_http() { return false }
+    let own = match s.loads[i].wire_headers { .Some(h) => h.clone(), .None => s.loads[i].ask.headers.clone() }
+    find_header(own, "authorization").is_none()
+}
+
+/// The `Authorization` of a request that is about to go out, or empty.
+priv fn login_header(mut s: Session, i: u64) -> str {
+    if !may_log_in(s, i) { return "" }
+    let url = address(s.loads[i])
+    let k = s.place(s.loads[i].ask.owner)
+    let at = match s.loads[i].login {
+        .Some(u) => find_login(s.contexts[k].logins.known, url.origin(), u.realm, u.is_digest)
+        // An address with a password in it waits for the challenge that the password is for.
+        .None => if url.credentials.is_empty() { login_near(s.contexts[k].logins.known, url.origin(), url.path) } else { Option.None<u64> }
+    }
+    s.loads[i].login = .None
+    let .Some(n) = at else { return "" }
+    let method = s.loads[i].ask.method.clone()
+    let now = s.now
+    let out = login_answer(mut s.contexts[k].logins.known[n], method, "${url.path}${url.query}", now)
+    s.loads[i].login = .Some(used(s.contexts[k].logins.known[n]))
+    out
+}
+
+priv fn used(l: Login) -> Used { Used { realm: l.challenge.realm.clone(), is_digest: l.challenge.is_digest, name: l.name.clone(), password: l.password.clone() } }
+
+/// Finds an answer to a 401. False when there is none, and the page gets to see the 401.
+priv fn log_in(mut s: Session, i: u64, headers: [Header]) -> bool {
+    if !may_log_in(s, i) { return false }
+    let url = address(s.loads[i])
+    let origin = url.origin()
+    let k = s.place(s.loads[i].ask.owner)
+    let best = best_challenge(headers)
+    if std.mem.take(mut s.loads[i].login) is .Some(before) {
+        let is_stale = match best { .Some(c) => c.is_stale && c.is_digest && before.is_digest && c.realm == before.realm, .None => false }
+        let is_other = match best { .Some(c) => c.realm != before.realm || c.is_digest != before.is_digest, .None => false }
+        if !is_stale && !is_other {
+            // Another request may have found a better one meanwhile.
+            s.contexts[k].logins.known.retain({ l => l.origin != origin || used(l) != before })
+        }
+    }
+    let .Some(challenge) = move best else { return false }
+    s.loads[i].login_rounds += 1
+    if s.loads[i].login_rounds > MAX_LOGIN_ROUNDS { return false }
+    let found: Option<(str, str)> = .None
+    if !url.credentials.is_empty() && !s.loads[i].spent_address {
+        s.loads[i].spent_address = true
+        found = .Some(login_of(url))
+    }
+    if found.is_none() && find_login(s.contexts[k].logins.known, origin, challenge.realm, challenge.is_digest) is .Some(n) {
+        found = .Some((s.contexts[k].logins.known[n].name.clone(), s.contexts[k].logins.known[n].password.clone()))
+    }
+    if found.is_none() && !s.loads[i].spent_given {
+        s.loads[i].spent_given = true
+        for g in s.contexts[k].logins.given { if g.0 == origin { found = .Some((g.1.clone(), g.2.clone())) } }
+    }
+    let .Some((name, password)) = move found else { return false }
+    // A digest names the person in plain text.
+    if challenge.is_digest && !is_one_line(name) { return false }
+    s.loads[i].login = .Some(Used { realm: challenge.realm.clone(), is_digest: challenge.is_digest, name: name.clone(), password: password.clone() })
+    s.contexts[k].logins.keep(origin, move challenge, name, password, url.path)
+    true
+}
+
+/// The `Authorization` of a WebSocket, or empty. It can't answer a challenge on a new connection, so a
+/// password in its address goes along at once.
+priv fn socket_login(mut s: Session, owner: u32, url: Url) -> str {
+    if !url.credentials.is_empty() {
+        let (name, password) = login_of(url)
+        return basic_answer(name, password)
+    }
+    let k = s.place(owner)
+    let .Some(n) = login_near(s.contexts[k].logins.known, url.origin(), url.path) else { return "" }
+    let now = s.now
+    login_answer(mut s.contexts[k].logins.known[n], "GET", "${url.path}${url.query}", now)
+}
+
+/// `headers` as a driver may see them, without a password that the engine added.
+priv fn without_login(headers: [Header], login: str) -> Vec<Header> {
+    [if !login.is_empty() && h.name == "Authorization" { Header { name: "Authorization", value: "${login[0..login.find(" ") ?? 0]} [hidden]" } } else { h.clone() } for h in headers]
+}
+
+/// An answer as a driver may see it.
+priv fn public_head(h: Head) -> Head { Head { url: hide_login(h.url), ..h.clone() } }
+
+/// An address without name and password.
+pub fn hide_login(url: str) -> str { match Url.parse(url, .None) { .Some(u) => if u.credentials.is_empty() { url.clone() } else { u.shown() }, .None => url.clone() } }
+
+/// Blink's `Subresource requests whose URLs contain embedded credentials` in base_fetch_context.cc.
+priv fn hides_login(ask: Ask, url: Url) -> bool {
+    if url.credentials.is_empty() || !url.is_http() || ask.purpose == .Fetch || ask.mode == .Navigate && !ask.framed { return false }
+    ask.from.credentials != url.credentials || !same_origin(ask.from, url)
+}
+
+pub const HIDDEN_LOGIN: str = "Subresource requests whose URLs contain embedded credentials (e.g. `https://user:pass@host/`) are blocked. See https://www.chromestatus.com/feature/5669008342777856 for more details."

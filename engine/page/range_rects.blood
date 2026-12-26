@@ -1,0 +1,289 @@
+/// The rectangles of a range, as `Range.getClientRects` lists them. After `Range::GetBorderAndTextQuads` in
+/// Blink's core/dom/range.cc and `LayoutText::AbsoluteQuadsForRange` in core/layout/layout_text.cc.
+namespace nt.page
+
+@derive(Copy, Eq)
+priv enum RangeRunKind { Text, Break, Hyphen }
+
+/// A piece of a text node on one line. Its bytes are `start..end`.
+@derive(Copy)
+priv struct RangeRun {
+    kind: RangeRunKind
+    /// Its fragments, one for each font.
+    first: u32
+    last: u32
+    start: u32
+    end: u32
+    /// The space behind it is where the line wraps, so it counts though nothing shows it.
+    wraps: bool
+}
+
+/// Appends the boxes of a range: elements that are in it as a whole, unless a box of their parent is, and
+/// the selected part of each text.
+pub fn Page.range_boxes(mut p: Page, start: nt.dom.Point, end: nt.dom.Point, mut out: Vec<CssRect>) needs { nt.text.Shaper } {
+    let is_text = p.doc.kind(start.node) == .Text
+    // A place inside an element has no box.
+    if start == end && !is_text { return }
+    let top = nt.dom.ROOT
+    let at = if is_text || p.doc.child_at(start.node, start.offset).is_none() && p.doc.node(start.node).first.is_none() { start.node }
+        else if p.doc.child_at(start.node, start.offset).is_none() { p.doc.next_after(start.node, top) }
+        else { p.doc.child_at(start.node, start.offset) }
+    let stop = if p.doc.kind(end.node) == .Text || p.doc.child_at(end.node, end.offset).is_none() { p.doc.next_after(end.node, top) } else { p.doc.child_at(end.node, end.offset) }
+    // Up to here everything is inside an element whose box is in the list.
+    let covered = false
+    let until = nt.base.NodeId.none()
+    while !at.is_none() && at != stop {
+        if covered && at == until { covered = false }
+        if p.doc.kind(at) == .Text {
+            let from = if at == start.node { start.offset } else { 0 }
+            let to = if at == end.node { end.offset } else { std.u32.MAX }
+            text_boxes(mut p, at, from, to, mut out)
+        } else if p.doc.kind(at) == .Element && !covered && !p.doc.is_within(start.node, at) && !p.doc.is_within(end.node, at) {
+            p.find_boxes(at)
+            p.boxes(at, mut out)
+            // `display: contents` surrounds nothing.
+            if p.first_fragment(at).is_some() {
+                covered = true
+                until = p.doc.next_after(at, top)
+            }
+        }
+        at = p.doc.next_in(at, top)
+    }
+}
+
+/// The union that `Range.getBoundingClientRect` answers with: that of the rectangles with an area, or the
+/// first when none has one.
+pub fn union_of_range(all: [CssRect]) -> Option<CssRect> {
+    if all.is_empty() { return .None }
+    let u = union_of(all)
+    if u is .Some(r) { if r.w > 0.0 && r.h > 0.0 { return u } }
+    .Some(all[0])
+}
+
+/// The boxes of UTF-16 units `from..to` of a text.
+priv fn text_boxes(mut p: Page, n: nt.base.NodeId, from: u32, to: u32, mut out: Vec<CssRect>) needs { nt.text.Shaper } {
+    let text = p.doc.text(n).to_owned()
+    let start = byte_at(text, from, false)
+    let end = std.num.max(byte_at(text, to, true), start)
+    if p.is_inside_svg(n) && p.first_fragment(n).is_none() { return svg_text_boxes(mut p, n, start, end, mut out) }
+    let letters: Vec<RangeRun> = []
+    let rows = p.fragments.letters.view_of()
+    let (lo, hi) = (0u64, rows.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if rows[middle].node.raw < n.raw { lo = middle + 1 } else { hi = middle }
+    }
+    while lo < rows.len() && rows[lo].node == n {
+        let i = rows[lo].fragment.to_u64()
+        add_stretch(p, i, mut letters)
+        lo += 1
+    }
+    let rest: Vec<RangeRun> = []
+    if p.first_fragment(n) is .Some(first) {
+        for i in first.raw.to_u64()..p.end_of_pieces(first.raw.to_u64()) {
+            if p.fragments.fragments[i].node == n { add_stretch(p, i, mut rest) }
+        }
+    }
+    // Both parts of a text with a `::first-letter` answer for themselves.
+    let split: u32 = 0
+    for s in letters { split = std.num.max(split, s.end) }
+    if start < split || start == split && end == start { stretch_boxes(p, text, mut letters, start, std.num.min(end, split), mut out) }
+    if letters.is_empty() && start == 0 && end == 0 || end > split { stretch_boxes(p, text, mut rest, std.num.max(start, split), end, mut out) }
+}
+
+/// The same for a text inside an `svg`, whose pieces have no fragments.
+priv fn svg_text_boxes(mut p: Page, n: nt.base.NodeId, start: u32, end: u32, mut out: Vec<CssRect>) needs { nt.text.Shaper } {
+    let text = p.doc.node(n).parent
+    while p.doc.node(text).name != nt.base.names.TEXT {
+        text = p.doc.node(text).parent
+        if text.is_none() || p.doc.kind(text) != .Element || p.doc.node(text).ns != .Svg { return }
+    }
+    p.find_boxes(n)
+    if !p.svg_is_laid(p.doc.node(n).parent) { return }
+    let .Some(b) = p.svg_box(text) else { return }
+    let page = nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images)
+    let all = nt.paint.svg_text_corners(page, mut p.styles, p.fragments, text, n, start, end, b.to_root)
+    // Pieces that the range only touches count when there are no others.
+    let found = false
+    for (touches, _) in all { if !touches { found = true } }
+    for (touches, corners) in all { if !(touches && found) { out.push(p.from_svg(b, corners)) } }
+}
+
+/// Adds fragment `i`, to the stretch before it when it goes on in another font.
+priv fn add_stretch(p: Page, i: u64, mut out: Vec<RangeRun>) {
+    let f = p.fragments.fragments[i]
+    if f.kind != .Text || f.edges & nt.layout.ELLIPSIS != 0 { return }
+    let piece = p.fragments.pieces[f.text.to_u64()]
+    if f.edges & nt.layout.CONTINUES != 0 && out.len() > 0 {
+        let k = out.len() - 1
+        out[k].last = i.to_u32()
+        out[k].start = std.num.min(out[k].start, piece.start)
+        out[k].end = std.num.max(out[k].end, piece.end)
+        return
+    }
+    let kind: RangeRunKind = if piece.start != piece.end { .Text } else if piece.glyph_count == 0 { .Break } else { .Hyphen }
+    out.push(RangeRun { kind, first: i.to_u32(), last: i.to_u32(), start: piece.start, end: if kind == .Break { piece.end + 1 } else { piece.end }, wraps: false })
+}
+
+/// Whether a line comes after the one with fragment `i`, and no forced break is between them.
+priv fn is_wrapped(p: Page, i: u32) -> bool {
+    let all = p.fragments.fragments.view_of()
+    let line = p.child_of_block(i.to_u64()).to_u64()
+    if line + 1 >= all.len() || all[line + 1].kind != .Line || all[line + 1].parent != all[line].parent { return false }
+    let last = line
+    while all[last].child_count != 0 { last = (all[last].first_child + all[last].child_count - 1).to_u64() }
+    if all[last].kind != .Text { return true }
+    let piece = p.fragments.pieces[all[last].text.to_u64()]
+    piece.start != piece.end || piece.glyph_count != 0
+}
+
+/// The boxes of bytes `start..end` of a text, which may be cut in the middle of white space that shows nowhere.
+priv fn stretch_boxes(p: Page, text: view str, mut all: Vec<RangeRun>, start: u32, end: u32, mut out: Vec<CssRect>) {
+    // What Blink calls the text content has only what shows, so this counts how much of that is before a byte.
+    let order: Vec<(u32, u32)> = []
+    for k in 0..all.len() { if all[k].kind != .Hyphen { order.push((all[k].start, k.to_u32())) } }
+    if order.is_empty() { return }
+    order.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    for i in 0..order.len() {
+        let k = order[i].1.to_u64()
+        let s = all[k]
+        if s.kind != .Text || s.end.to_u64() >= text.len() { continue }
+        let c = text.byte(s.end.to_u64())
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { continue }
+        all[k].wraps = if i + 1 < order.len() { all[order[i + 1].1.to_u64()].kind == .Text && order[i + 1].0 > s.end } else { is_wrapped(p, s.last) }
+    }
+    let marks: Vec<Mark> = []
+    let shown: u32 = 0
+    for (_, k) in order {
+        let s = all[k.to_u64()]
+        let size = s.end - s.start + if s.wraps { 1 } else { 0 }
+        // The two texts that an ellipsis makes of one lie over each other.
+        let from = if marks.is_empty() { s.start } else { std.num.max(s.start, marks[marks.len() - 1].end) }
+        let to = std.num.max(from, s.start + size)
+        marks.push(Mark { start: from, end: to, shown })
+        shown += to - from
+    }
+    let (a, b) = (shown_before(marks, start), shown_before(marks, end))
+    // Pieces that the range only touches count when there are no others.
+    let touched: Vec<CssRect> = []
+    let found = false
+    let goes_on = false
+    for s in all {
+        let id = nt.base.FragmentId { raw: s.first }
+        if s.kind == .Hyphen {
+            if goes_on {
+                out.push(p.shown_rect(id))
+                found = true
+            }
+            continue
+        }
+        let (from, to) = (shown_before(marks, s.start), shown_before(marks, s.end))
+        if a > to || b < from || s.kind == .Break && a == b {
+            goes_on = false
+            continue
+        }
+        goes_on = to <= b
+        let (lo, hi) = (std.num.max(a, from), std.num.min(b, to))
+        let plain = p.text_rect(s.first.to_u64())
+        let r = p.css_rect(plain)
+        if lo != from || hi != to {
+            let (left, right) = if s.kind == .Break { (0.0f64, 0.0f64) } else { part_of(p, text, s, s.start + (lo - from), s.start + (hi - from)) }
+            r = match p.styles.writing_mode(p.fragments.fragments[s.first.to_u64()].style) {
+                .HorizontalTb => CssRect { x: r.x + left, w: right - left, ..r }
+                .SidewaysLr => CssRect { y: r.y + r.h - right, h: right - left, ..r }
+                _ => CssRect { y: r.y + left, h: right - left, ..r }
+            }
+        }
+        let shown = p.shown_part(id, r, nt.base.FragmentId { raw: 0 })
+        if lo < hi {
+            out.push(shown)
+            found = true
+        } else { touched.push(shown) }
+    }
+    if !found { out.append_copy(touched) }
+}
+
+/// Bytes `start..end` of the text show, and `shown` others before them do.
+@derive(Copy)
+priv struct Mark { start: u32, end: u32, shown: u32 }
+
+/// How many bytes before `at` show.
+priv fn shown_before(marks: [Mark], at: u32) -> u32 {
+    let (lo, hi) = (0u64, marks.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if marks[middle].start <= at { lo = middle + 1 } else { hi = middle }
+    }
+    if lo == 0 { return 0 }
+    let m = marks[lo - 1]
+    m.shown + std.num.min(at, m.end) - m.start
+}
+
+/// How far from the left edge of a stretch, or from where vertical text starts, the bytes `start..end` of it reach, to the next 1/64 px on both
+/// sides. FragmentItem::LineLeftAndRightForOffsets.
+priv fn part_of(p: Page, text: view str, s: RangeRun, start: u32, end: u32) -> (f64, f64) {
+    let a = place_in(p, text, s, start, false)
+    let b = place_in(p, text, s, end, true)
+    let left = (std.num.min(a, b) * 64.0).floor() / 64.0
+    (left, if a == b { left } else { (std.num.max(a, b) * 64.0).ceil() / 64.0 })
+}
+
+/// How far from the left edge of a stretch the character at a byte starts. Inside a character the start of
+/// a range is before it, and its end behind it. ShapeResultRun::XPositionForOffset.
+priv fn place_in(p: Page, text: view str, s: RangeRun, at: u32, is_end: bool) -> f64 {
+    let rtl = p.fragments.pieces[p.fragments.fragments[s.first.to_u64()].text.to_u64()].run.rtl
+    // The glyphs of one cluster stand for the bytes `from..to`.
+    let from = s.start
+    let to = s.end
+    for i in s.first.to_u64()..s.last.to_u64() + 1 {
+        let piece = p.fragments.pieces[p.fragments.fragments[i].text.to_u64()]
+        for g in p.fragments.glyphs[piece.first_glyph.to_u64()..(piece.first_glyph + piece.glyph_count).to_u64()] {
+            if g.cluster <= at { from = std.num.max(from, g.cluster) } else { to = std.num.min(to, g.cluster) }
+        }
+    }
+    let (before, width) = (0.0f64, 0.0f64)
+    for i in s.first.to_u64()..s.last.to_u64() + 1 {
+        let piece = p.fragments.pieces[p.fragments.fragments[i].text.to_u64()]
+        for g in p.fragments.glyphs[piece.first_glyph.to_u64()..(piece.first_glyph + piece.glyph_count).to_u64()] {
+            if at >= s.end { if !rtl { before += g.advance.to_f64() } }
+            else if g.cluster == from { width += g.advance.to_f64() }
+            else if (g.cluster < from) != rtl { before += g.advance.to_f64() }
+        }
+    }
+    if at >= s.end {
+        // A tab has no glyph.
+        let piece = p.fragments.pieces[p.fragments.fragments[s.first.to_u64()].text.to_u64()]
+        let f = p.fragments.fragments[s.first.to_u64()]
+        return if piece.glyph_count == 0 && !rtl { (if nt.style.is_vertical(p.styles.writing_mode(f.style)) { f.rect.h } else { f.rect.w }).to_f64() } else { before }
+    }
+    // White space that collapsed into one space is behind it.
+    if at > from && nt.dom.is_space(text.byte(from.to_u64())) { return if rtl { before } else { before + width } }
+    // A ligature shares its width among its characters.
+    let count: u32 = 0
+    let index: u32 = 0
+    let is_inside = at != from
+    for i in from..std.num.min(to, text.len().to_u32()) {
+        if !text.is_char_boundary(i.to_u64()) || !nt.text.unicode.is_cluster_start(std.bytes.of_str(text), from.to_u64(), i.to_u64()) { continue }
+        count += 1
+        if i <= at { index = count - 1 }
+        if i == at { is_inside = false }
+    }
+    if count > 1 { width /= count.to_f64() }
+    let passed = if count > 1 { if rtl { count - 1 - index } else { index } } else { 0 }
+    before += width * passed.to_f64()
+    if rtl != (is_inside && is_end) { before + width } else { before }
+}
+
+/// The byte where a UTF-16 unit starts. In the middle of a character, `up` says whether its end counts.
+priv fn byte_at(text: view str, units: u32, up: bool) -> u32 {
+    if std.text.is_ascii(text) { return std.num.min(units.to_u64(), text.len()).to_u32() }
+    let left = units.to_i64()
+    let at: u64 = 0
+    while at < text.len() && left > 0 {
+        let b = text.byte(at)
+        if b >= 0xf0 && left == 1 && !up { break }
+        left -= if b >= 0xf0 { 2 } else { 1 }
+        at += std.text.scalar_len(b)
+    }
+    at.to_u32()
+}

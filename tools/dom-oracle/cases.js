@@ -1,0 +1,67 @@
+// The page and the scripts of members of elements that generate.js runs in Chromium.
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AARwxYOQBrjAX7ixrWIwAAAABJRU5ErkJggg==';
+const PAGE = `<!doctype html><title>t</title><base href="https://site.test/x/"><img id=i3><table id=T><caption>c</caption><tr><td>1<td>2</table><a id=a href="https://u:p@ex.com:8080/a/b?q=1#h">x</a><a id=b>y</a><a id=c href="mailto:a@b.c">z</a><a id=d href="/rel?x">z</a><a id=e href="http://[bad">z</a>`;
+// Each takes a moment to load, which the next script then sees.
+const IMAGES = [
+  `G = new Image; log = []; G.onload = e => log.push(e.type); G.src = '${PNG}'; [G.width, log.length]`,
+  "[G.complete, G.naturalWidth, G.naturalHeight, G.width, G.height, G.currentSrc.length, G.x, log]",
+  "G.decode().then(() => log.push('decoded')); 0", "log",
+  "H = new Image; H.src = G.src; H.style.cssText = 'padding: 3px; border: 1px solid; width: 20px'; [H.complete, H.naturalWidth, H.width, (document.body.append(H), H.width), H.height]",
+  "H.src = 'data:image/png,no'; H.onerror = e => log.push(e.type); 0", "[H.complete, H.naturalWidth, log]",
+  "H.decode().catch(e => log.push(e.name + ': ' + e.message)); 0", "log",
+  "H.removeAttribute('src'); 0", "[H.complete, H.naturalWidth, H.currentSrc]", "H.remove(); new Image().complete",
+  `P = document.createElement('picture'); P.innerHTML = '<source srcset="${PNG} 3x"><img src="data:,x">'; document.body.append(P); 0`,
+  "[P.lastChild.naturalWidth, P.lastChild.naturalHeight, P.lastChild.currentSrc.length]", "P.remove(); G = H = P = null",
+];
+const MEMBERS = [
+  "G=new Image(10,20);[G.width,G.height,G.outerHTML,G instanceof HTMLImageElement,Image.prototype===HTMLImageElement.prototype,Image.name,G.complete,Image.length,G.constructor.name]",
+  "i3.width=55;i3.height=-4;[i3.outerHTML,i3.width]","G=new Image;G.width=7;[G.width,G.height,G.getAttribute('width')]",
+  "try{Image()}catch(e){e.message}","class My extends Image{};x=new My(3);[x instanceof My,x.outerHTML]",
+  "O=new Option('Text','v',true,true);[O.outerHTML,O.value,O instanceof HTMLOptionElement]","O=new Option();[O.outerHTML]","O=new Option('a',undefined,false);O.outerHTML","new Option('a<b',null).outerHTML",
+  "A=new Audio('x.mp3');[A.outerHTML,A instanceof HTMLAudioElement]",
+  ...['a','b','c','d','e'].map(x=>`[...['href','protocol','host','hostname','port','pathname','search','hash','username','password','origin'].map(k=>${x}[k]),String(${x})]`),
+  ...["hash='zz'","hash=''","search='a=b c'","pathname='q/w'","port='443'","port=''","hostname='other.org'","host='h.net:99'","protocol='http'","username='me'","password=''"].map(s=>`a.${s};a.href`),
+  "d.search='?new';d.getAttribute('href')","b.hash='x';b.outerHTML","c.hash='x';c.host='q';c.outerHTML","e.host='q';e.outerHTML",
+  "T.insertRow().insertCell().textContent='n';T.outerHTML","T.insertRow(0).insertCell(0);T.rows[0].insertCell(0).id='k';T.outerHTML","T.deleteRow(-1);T.deleteRow(0);T.outerHTML",
+  "[T.createTHead().outerHTML,T.createTFoot().outerHTML,T.createCaption().outerHTML,T.createTBody().outerHTML,T.outerHTML]","T.tHead.insertRow();T.tHead.insertRow(0).id='z';[T.tHead.rows.length,T.tHead.rows[1].sectionRowIndex,T.rows[1].rowIndex,T.outerHTML]",
+  "T.deleteTHead();T.deleteTFoot();T.deleteCaption();[T.tHead,T.tFoot,T.caption,T.outerHTML]","T.caption=null;T.tHead=document.createElement('thead');T.outerHTML",
+  ...["T.insertRow(9)","T.insertRow(-2)","T.deleteRow(9)","T.deleteRow(-2)","T.tBodies[0].insertRow(9)","T.tBodies[0].deleteRow(9)","T.rows[0].insertCell(9)","T.rows[0].deleteCell(9)","T.rows[0].deleteCell()","T.tHead=T.tBodies[0]","T.tHead=T","T.tHead={}"].map(s=>`try{${s}}catch(e){e.name+': '+e.message}`),
+  "t=document.createElement('table');t.insertRow();[t.outerHTML,(t.deleteRow(-1),t.deleteRow(-1),t.outerHTML)]","r=document.createElement('tr');[r.sectionRowIndex,r.rowIndex]",
+  "v=document.createEvent('Event');v.initEvent('foo',true,false);[v.type,v.bubbles,v.constructor.name]","['HTMLEvents','MouseEvents','UIEvent','KeyboardEvent','CustomEvent','FocusEvent'].map(x=>document.createEvent(x).constructor.name)","try{document.createEvent('nah')}catch(e){e.name+e.message}",
+  "v=document.createEvent('CustomEvent');v.initCustomEvent('b',false,true,{z:1});[v.type,v.detail]",
+  "document.body.innerHTML+='<svg><g/><a/></svg>';[document.getElementsByTagNameNS('http://www.w3.org/2000/svg','*').length,document.getElementsByTagNameNS('*','a').length,document.body.getElementsByTagNameNS(null,'a').length,document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','a').length]",
+  "document.createElement('link').relList.supports('modulepreload')","HTMLScriptElement.supports('importmap')","try{document.body.classList.supports('x')}catch(e){e.message}",
+  "T.getHTML()","x=document.createElement('div');x.ariaLabel='A';x.role='button';x.ariaExpanded=true;[x.outerHTML,x.ariaHidden,x.ariaLabel,(x.ariaLabel=null,x.outerHTML),(x.role=undefined,x.outerHTML)]",
+  "x=document.createElement('div');x.inputMode='numeric';x.enterKeyHint='send';x.spellcheck=false;x.draggable=true;x.translate=false;x.autocapitalize='off';[x.outerHTML,x.inputMode,x.enterKeyHint,x.spellcheck,x.draggable,x.translate,x.autocapitalize]",
+  "x.innerHTML='<b></b>';[x.firstChild.spellcheck,x.firstChild.draggable,x.firstChild.translate]",
+  "x=new Image;[x.crossOrigin,(x.crossOrigin='',x.crossOrigin),(x.crossOrigin='use-credentials',x.crossOrigin),(x.crossOrigin=null,x.outerHTML),x.referrerPolicy,x.fetchPriority,x.draggable]",
+  "O = T = null; 1",
+];
+// Documents that scripts make, and the internals of custom elements.
+const DOCUMENTS = [
+  "new DOMParser().parseFromString('<p id=a>Hi<b>x','text/html').body.innerHTML",
+  "D=new DOMParser().parseFromString('<title>T  t</title><p id=a class=k>Hi','text/html');[D.title,D.contentType,D.compatMode,D.defaultView,D.readyState,D.nodeType,D.querySelector('#a').textContent,D.getElementById('a').ownerDocument===D,D.getElementsByClassName('k').length,D!==document,D.documentElement.isConnected,D instanceof Document,D.nodeName]",
+  "[document.compatMode,document.title,document.body.children.length]",
+  "X=new DOMParser().parseFromString('<svg xmlns=\"http://www.w3.org/2000/svg\"><g a=\"1&amp;2\"/></svg>','image/svg+xml');[X.documentElement.outerHTML,X.documentElement.namespaceURI,X.contentType,X.documentElement.firstChild.getAttribute('a')]",
+  "X=new DOMParser().parseFromString('<?xml version=\"1.0\"?><!DOCTYPE r><!--c--><r><Item k=\"v\">a&#65;&#x42;<![CDATA[<c>]]></Item><Item/></r>','text/xml');[X.documentElement.tagName,X.getElementsByTagName('Item').length,X.querySelector('Item').textContent,X.childNodes.length,X.documentElement.namespaceURI,X.querySelector('Item').getAttribute('k'),X.doctype.name]",
+  "E=new DOMParser().parseFromString('<a><b></a>','text/xml');[E.querySelector('parsererror')!==null,E.documentElement.tagName]",
+  "E=new DOMParser().parseFromString('','text/xml');[E.querySelector('parsererror')!==null,E.documentElement.tagName]",
+  "new XMLSerializer().serializeToString(new DOMParser().parseFromString('<p>a<br>b&nbsp;c<img src=x alt=\"<\">','text/html'))",
+  "try{new DOMParser().parseFromString('x','nope')}catch(e){e.message}",
+  "H=document.implementation.createHTMLDocument('Hey');[H.title,H.documentElement.outerHTML,document.implementation===document.implementation]",
+  "H=document.implementation.createHTMLDocument();H.body.innerHTML='<img src=x onerror=boom()><p>q';[H.documentElement.outerHTML,H.images.length]",
+  "b=H.body;b.firstChild;[b.ownerDocument===H,b.isConnected,b.firstChild.ownerDocument===H,H.ownerDocument,H.isConnected,H.contains(b),document.createElement('i').ownerDocument===document,document.createElement('i').isConnected]",
+  "e=H.querySelector('p');document.body.append(document.adoptNode(e));[e.ownerDocument===document,e.isConnected,H.querySelector('p')]",
+  "n=H.querySelector('img');document.body.append(n);[n.ownerDocument===document,n.isConnected,H.images.length];",
+  "n.remove();e.remove();C=document.implementation.createDocument('http://www.w3.org/2000/svg','svg',null);[C.documentElement.tagName,C.contentType,new XMLSerializer().serializeToString(C)]",
+  "try{H.append(document.createElement('div'))}catch(e){e.name}",
+  "class A extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals();this.i.role='button';this.attachShadow({mode:'closed'}).innerHTML='<style>:host(:state(on)){color:rgb(1,2,3)}</style>x'}};customElements.define('x-a',A);document.body.insertAdjacentHTML('beforeend','<form id=f><x-a id=a name=n></x-a><input name=t value=1></form>');a=document.getElementById('a');[a.i.role,a.i.form===f,a.i.shadowRoot!==null,a.shadowRoot,a.i.willValidate,a.i.validity.valid,a.i.checkValidity(),Object.prototype.toString.call(a.i)]",
+  "[getComputedStyle(a).color,(a.i.states.add('on'),getComputedStyle(a).color),a.matches(':state(on)'),a.i.states.size,[...a.i.states],(a.i.states.delete('on'),getComputedStyle(a).color)]",
+  "a.i.setFormValue('v');[...new FormData(f)]","a.i.setFormValue(null);[...new FormData(f)]","F=new FormData;F.append('p','1');F.append('q','2');a.i.setFormValue(F);F.append('r','3');[...new FormData(f)]",
+  "a.i.setValidity({customError:true},'bad');c=0;a.addEventListener('invalid',()=>c++);[a.i.validity.valid,a.i.validity.customError,a.i.validationMessage,a.i.checkValidity(),c]",
+  "try{a.i.setValidity({customError:true})}catch(e){e.name+e.message}","try{a.attachInternals()}catch(e){e.name+e.message}","try{document.body.attachInternals()}catch(e){e.name+e.message}",
+  "customElements.define('x-b',class extends HTMLElement{constructor(){super();this.i=this.attachInternals()}});b=document.createElement('x-b');try{b.i.setFormValue('')}catch(e){e.name+e.message}","try{b.i.form}catch(e){e.name+e.message}","[b.i.role,b.i.ariaLabel,b.i.states.size]","try{new ElementInternals}catch(e){e.message}",
+  "document.head.insertAdjacentHTML('beforeend','<style>x-c:not(:defined){opacity:0.5}</style>');document.body.insertAdjacentHTML('beforeend','<x-c id=cc></x-c>');q=getComputedStyle(cc).opacity;customElements.define('x-c',class extends HTMLElement{});[q,getComputedStyle(cc).opacity]",
+  "H=null;D=null;X=null;1",
+];
+module.exports = { PAGE, MEMBERS, IMAGES, DOCUMENTS };

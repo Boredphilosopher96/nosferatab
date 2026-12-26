@@ -24,33 +24,97 @@ All of them translate to `nt.proto.Command`.
 |---|---|---|
 | `nosferatab mcp` | Agents, over stdio | `nt.mcp` |
 | `nosferatab serve --port 9222` | Playwright and Puppeteer, over CDP | `nt.cdp` |
+| `nosferatab serve --allow-origin devtools://devtools` | Chrome's DevTools too, see below | `nt.cdp` |
 | `nosferatab <command>` | Scripts and CI | `app` |
 | `nosferatab run steps.json` | A whole flow in one call | `app` |
+
+## Chrome's DevTools
+
+Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
+page from http://127.0.0.1:9222/json/list and open
+`devtools://devtools/bundled/devtools_app.html?ws=127.0.0.1:9222/devtools/page/ID` in Chrome.
+The Console and Elements panels work. Without `--allow-origin`, connections from web pages are refused,
+since any page you visit could otherwise drive the browser.
 
 ## Commands for agents
 
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
-`claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
-as the engine learns it.
+`claude mcp add nosferatab -- /path/to/nosferatab mcp`.
 
 A script that runs for 15 s without a pause is stopped (`script_stopped`). `--script-limit MS` changes that, and 0
 turns it off.
 
 | Tool | Answer |
 |---|---|
-| `open` | Status, title, console errors, failed requests, time to load, ledger |
-| `act` | A click, hover, fill, key press or scroll. Waits until the target can be used, as Playwright does. Replies with the lines of the snapshot that changed |
-| `snapshot` | The accessibility tree as an indented outline with references such as `e12` |
-| `screenshot` | A PNG of the viewport, page or one element, with `exact` or the list of gaps |
+| `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
+| `act` | Clicks, hovers, drags, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
+| `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
+| `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
-| `layout` | Box model, position, what clips it, what covers it, and why it has this size |
+| `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
-| `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, and it says what the largest content was and what jumped, how far and why. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
-| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
+| `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new. Lines of a web worker carry its URL |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
+| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves page time on, for timers and animations, or jumps to the end of all animations. Replies as `act` does |
+| `sign_in` | Only with `--secrets`. Signs in with a stored secret and answers where that led, and an outline if the page still asks something. [Sign-ins](sign-ins.md) has the design |
+
+### What it costs an agent
+
+An agent pays for every word it reads and waits for every call. So:
+
+- **Nothing is said twice.** `act` answers only lines that are new or say something else now, and the
+  references of those that are gone. When most of the page is new, such as another view of an app, it shows
+  what is new the way `open` does. Rendering gaps come with pictures, not with `open`.
+- **No call only to look or to wait.** `open` answers the outline too. `act` runs the page for up to half
+  a second of page time, which takes no real time when nothing is due. Requests that run by then are
+  waited for, for up to 3 s. One that never ends is waited for once.
+- **Long pages stay short.** A table row is one line, also when a grid keeps its pinned columns elsewhere, and a grid
+  says how many of its columns are in the page. Over 4 KB with `open` and 10 KB with `snapshot`,
+  siblings that are alike are folded after the fifth, and the rest is cut. `find` gets at all of it.
+- **Pictures are the dearest answer.** A viewport of 1280x720 costs about 1,200 tokens, ten times what
+  `layout` does. So one that is shown is drawn at about 800x450, where text stays legible, and `detail`
+  gets all of it. `layout` also says how an element is out of line with the sibling beside or above it.
+- **A target can be what the page says.** `text=Last 7 days` finds the element with this text or accessible
+  name, so an agent opens a menu and chooses from it in one `act`, without a snapshot in between. An exact
+  match beats one that ignores case, which beats a part. Controls beat plain text, and an open menu or
+  dialog beats what it lies over. When several are left, the answer names them with their references.
+  An action takes text that is no control, or a match in part, only after 100 ms of page time, in which
+  something better can come.
+- **What isn't in the document can be reached all the same.** A virtual table holds only the rows that
+  show. `act` with `scroll` and `text` moves down until the text shows, in one call, and answers that row
+  and the two around it. A canvas chart is only pixels, but scripts draw its texts through this engine, so
+  the outline lists them with their places: `drawn at y=516: 01-01 x=308 | 01-09 x=359`. An agent hovers
+  the point `359,420` and reads the tooltip. A canvas that is out of view gives its texts without places, and
+  the reference to scroll to. `nt.canvas` forgets a text once something covers or clears
+  it, and keeps none unless a front end asks for them.
+- **Tool descriptions are short.** They are paid for in every conversation, used or not. `sign_in`, and `secret` and
+  `part` in the steps of `act`, are listed only when a person granted secrets. They add about 510 bytes then.
+- **A sign-in is one call.** When `open`, or an `act` that leads there, ends on a sign-in form that a granted secret
+  fits, the last line says `sign_in fits this page, secret: okta`. `open` and `sign_in` took 288 bytes in
+  `harness/idp/check.py`. Filling the same three forms with `act` took 4 calls and 802 bytes.
+
+`app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
+tasks with Playwright's MCP server on Chromium, and compares tokens, calls, time, memory and CPU.
+
+Measured on an M1 Max on battery on 2026-12-26 at commit 6094294b, medians of 5 runs. Each cell is
+Nosferatab, then Playwright's MCP server 0.0.88 with Chrome for Testing 161, then the same with the
+headless shell. All runs finished their task.
+
+| Task | Tokens | Calls, ms | Peak, MB | CPU, ms |
+|---|---:|---:|---:|---:|
+| todo | 243 / 1,410 / 1,298 | 38 / 2,057 / 1,817 | 15 / 299 / 166 | 33 / 1,435 / 696 |
+| login | 300 / 1,111 / 1,019 | 351 / 1,563 / 1,324 | 15 / 308 / 174 | 45 / 1,434 / 680 |
+| misplaced | 721 / 2,314 / 2,257 | 39 / 1,548 / 1,281 | 16 / 306 / 172 | 32 / 1,364 / 666 |
+| table | 446 / 1,028 / 971 | 55 / 1,173 / 939 | 19 / 362 / 235 | 42 / 1,599 / 920 |
+
+The tool list is 1,054 against 4,071 tokens. What to keep in mind:
+
+- The calls are written by hand for each server. They don't show how often a model goes astray.
+- Playwright's server waits about 500 ms after each action, so the times don't compare the engines. The
+  server of `login` takes 300 ms to answer.
+- The tokens come from a public tokenizer, `o200k_base`, because Claude's isn't public.
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
@@ -62,9 +126,14 @@ form "Payment" e27
   textbox "Email" e32 value="a@b" required
   combobox "Country" e43 value="Sweden" options=["Norway", *"Sweden"]
   button "Pay" e58 disabled
-paragraph e61: No account yet?
-  link "Join" e63 url=/join
+paragraph e61: No account yet? | link "Join" e63 url=/join
 ```
+
+What is in an `iframe` stands indented below it, whatever its origin. Its references start with the number of
+the document, such as `f2e12`, and work wherever `e12` does. The number belongs to the document, so once the
+frame shows another one, the reference is refused. Selectors look into frames when nothing on the page itself
+matches. `act` scrolls all pages around the element and says `covered` when something on any of them is in
+front. `logs` has what all documents logged. `evaluate` runs in the page itself.
 
 `diff` is the one that no other tool can answer well, because only the engine knows both the pixels
 and their cause:
@@ -93,11 +162,20 @@ too, and explains the difference with the same machinery as `diff`:
 ```text
 $ nosferatab compare shop.html --reference chromium --out out
 Chromium -> nosferatab (Chrome/161.0.8219.4, pictures in out)
-2540 px differ, by up to 255 of 255
-[255,132 254x34] 2540 px in body e8
-  div.side e21
-    size 18x26.6719 -> 1280x18, the styles are the same, so the layout differs
-not supported yet: css.property.writing-mode
+914 px differ, by up to 255 of 255
+[11,8 13x49] 355 px in body e5
+  div.side e6
+    size 18x102 -> 18x46.6562, the styles are the same, so the layout differs
+[9,74 37x33] 317 px
+  div.side e6, as above
+[9,129 37x12] 242 px
+  html e3
+    size 1280x160 -> 1280x104.656
+  body e5
+    size 1264x136 -> 1264x80.6562
+  p e8
+    y 126 -> 70.6562, follows from the box of div.side
+not supported yet: css.property.text-orientation
 ```
 
 Chromium gets a fresh profile and is driven over its debugging pipe. A script reads each element's box
@@ -129,8 +207,9 @@ What it needs from us, in order:
 
 **Where does the time of a test go?** `browser.startTracing(page)` and `browser.stopTracing()` record a
 trace, and the Performance panel of Chrome DevTools opens it. It holds the work of the page's thread:
-parsing, scripts, timers, events, style, layout, paint, V8's samples, layout shifts and the largest
-content. It has no screenshots and no network track. One connection records one page at a time.
+parsing, scripts, timers, events, style, layout, paint, garbage collection, V8's samples, layout shifts
+and the largest content. It has no screenshots and no network track. One connection records one page at
+a time.
 `agent/driver/trace.blood` writes the events.
 
 A command we don't support gets an error that names it, never an empty success. Success is measured

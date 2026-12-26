@@ -1,0 +1,111 @@
+namespace nt.guard
+
+test "a key file is made once and refuses to be shared" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-guard")?
+        defer dir.close_quiet()
+        let home = dir.join("data")?
+        private_dir(home)?
+        private_dir(home)?
+        let place = KeyPlace.File("$home/key")
+        let none: Result<Vec<u8>, GuardError> = try root_key(place, false)
+        assert none == .Err(.None)
+        let key = root_key(place, true)?
+        assert key.len() == 32 && key.any({ b => b != 0 })
+        assert root_key(place, true)? == key && root_key(place, false)? == key
+        assert std.sys.Fs.list(home)?.len() == 1
+        // Of the wrong size, and one that anyone can read.
+        for (mode, text) in [(0o600u32, "too short"), (0o644, "0123456789abcdef0123456789abcdef")] {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/other"), .Truncate, mode)?
+            let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+            std.sys.Fs.close_quiet(move fd)
+            wrote?
+            let refused: Result<Vec<u8>, GuardError> = try root_key(.File("$home/other"), true)
+            assert refused == .Err(.Unsafe)
+            std.sys.Fs.remove("$home/other")?
+        }
+        let shared: Result<(), GuardError> = try private_dir("/tmp")
+        assert shared == .Err(.Unsafe)
+    }
+}
+
+fn refusal(folder: view str, name: view str, most: u64) -> Option<GuardError> needs { Native } {
+    let got: Result<Vec<u8>, GuardError> = try read_own(folder, name, most)
+    match move got { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "a file counts as our own only if nobody else can have written it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-own")?
+        defer dir.close_quiet()
+        let home = dir.join("rules")?
+        let unmade: Result<(), GuardError> = try write_own(home, "a", [1])
+        assert unmade == .Err(.Failed)
+        private_dir(home)?
+        assert refusal(home, "a", 100) == .Some(.None)
+        write_own(home, "a", [1, 2])?
+        write_own(home, "a", [1, 2, 3])?
+        assert read_own(home, "a", 100)? == [1, 2, 3] && std.sys.Fs.list(home)?.len() == 1
+        // Open, with only its beginning.
+        let f = open_own(home, "a", 2)?
+        close_own(f)
+        assert f.len == 3 && f.head == [1, 2]
+        // Larger than wanted.
+        assert refusal(home, "a", 2) == .Some(.Unsafe)
+        // Behind a link, with a second name, one that others can read, and no file at all.
+        std.sys.Fs.symlink("$home/a", "$home/link")?
+        assert refusal(home, "link", 100) == .Some(.None)
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$home/a"), std.path.OsPath.from_str("$home/twin"))?
+        assert refusal(home, "a", 100) == .Some(.Unsafe)
+        std.sys.Fs.remove("$home/twin")?
+        assert read_own(home, "a", 100)? == [1, 2, 3]
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/open"), .Truncate, 0o644)?
+        std.sys.Fs.close_quiet(move fd)
+        assert refusal(home, "open", 100) == .Some(.Unsafe)
+        std.sys.Fs.make_dir_all("$home/folder")?
+        assert refusal(home, "folder", 100) == .Some(.Unsafe)
+        // Written over a link, the file takes its place and leaves the other one alone.
+        write_own(home, "link", [7])?
+        assert read_own(home, "link", 100)? == [7] && read_own(home, "a", 100)? == [1, 2, 3]
+        // A folder that others can open, and one behind a link.
+        std.sys.Fs.make_dir_all("${dir.path()}/wide")?
+        let wide: Result<(), GuardError> = try write_own("${dir.path()}/wide", "a", [1])
+        assert wide == .Err(.Failed)
+        std.sys.Fs.symlink(home, "${dir.path()}/way")?
+        assert refusal("${dir.path()}/way", "a", 100) == .Some(.None)
+    }
+}
+
+test "without a Keychain it says so" {
+    provide { Native } {
+        // On a Mac this would touch the real one, so nothing is tested there.
+        if std.os.target() is .MacOs { return }
+        let none: Result<Vec<u8>, GuardError> = try root_key(.Keychain("test"), false)
+        assert none == .Err(.Unsupported)
+    }
+}
+
+test "two ends of a line hear each other, and the end of the other" {
+    provide { Native } {
+        let (a, b) = Line.pair()?
+        let room = Vec.filled<u8>(8, 0)
+        assert(b.receive(mut room)? == 0)
+        // Much more than the socket holds, so one side has to wait for the other.
+        let big = Vec.filled<u8>(4 << 20, 7)
+        let sent = a.send(big)?
+        assert(sent > 0 && sent < big.len())
+        let got: u64 = 0
+        let large = Vec.filled<u8>(1 << 20, 0)
+        while got < sent { got += b.receive(mut large)? }
+        assert(got == sent && b.receive(mut large)? == 0)
+        a.send_all(std.bytes.of_str("bye"))?
+        a.close()
+        b.wait(-1, false, .Some(1000))
+        assert(b.receive(mut room)? == 3 && room[0] == 'b')
+        let after: Result<u64, HungUp> = try b.receive(mut room)
+        assert(after.is_err())
+        let answer: Result<u64, HungUp> = try b.send(room)
+        assert(answer.is_err())
+        b.close()
+    }
+}

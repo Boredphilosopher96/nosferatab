@@ -31,6 +31,54 @@ test "named properties can be set again and again" {
     }
 }
 
+test "scripts make rectangles from anything that looks like one" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime), nt.net.Fetcher.None } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert ask(h, "const r = DOMRect.fromRect({ x: 3, width: -5 }); [r.right, r.left, DOMRect.fromRect() instanceof DOMRect]") == "[3,-2,true]"
+            assert ask(h, "[DOMRectReadOnly.fromRect(DOMRect.fromRect({ y: '7' })), DOMRectReadOnly.fromRect({}) instanceof DOMRect]")
+                == "[{\"x\":0,\"y\":7,\"width\":0,\"height\":0,\"top\":7,\"right\":0,\"bottom\":7,\"left\":0},false]"
+            h.close()
+        }
+        s.close()
+    }
+}
+
+// What Chromium 161 logs. Each observer's microtasks run before the next one is told, and what they
+// change is laid out in the same frame, so the container that this scrolls back tells it only once.
+test "microtasks of an observer run before the next observer" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime), nt.net.Fetcher.None } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            let html = """
+                data:text/html,<div id=c style="width:50px;height:50px;overflow:auto"><div id=i style="width:150px;height:150px"></div></div>
+                <div id=o style="width:9px;height:9px"></div><script>
+                const log = [], c = document.getElementById('c'), o = document.getElementById('o');
+                let k = 0, frames = 0;
+                c.onscroll = () => log.push('scroll' + c.scrollTop);
+                for (const n of ['a', 'b']) new ResizeObserver(async () => {
+                  log.push(n + c.scrollTop); await null; log.push(n);
+                  if (k++ == 2) document.getElementById('i').style.height = '60px';
+                }).observe(o);
+                for (const n of ['x', 'y']) new IntersectionObserver(async () => { log.push(n); await null; log.push(n + n); }).observe(o);
+                const step = () => {
+                  if (++frames == 4) { log.push('go'); c.scrollTop = 80; o.style.width = '5px'; o.style.marginTop = '900px'; }
+                  requestAnimationFrame(step);
+                };
+                step();
+                </script>
+                """
+            assert nt.script.load(h, std.text.replace(std.text.trim(html), "\n", " "), .Load, 5000.0).reached
+            let _ = nt.script.run_until(h, 1_000_000_000, { _ => false })
+            assert ask(h, "log.join(' ')") == "\"a0 a b0 b x xx y yy go a80 a b10 b x xx y yy scroll10\""
+            h.close()
+        }
+        s.close()
+    }
+}
+
 test "pages share a runtime and keep apart" {
     provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
         let s = Scripting.open()
@@ -57,6 +105,90 @@ test "pages share a runtime and keep apart" {
     }
 }
 
+test "canvases without an element draw, hand over bitmaps, and show on the page from a worker" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.skia.Native, nt.skia.Skia, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,<canvas id=c width=8 height=8></canvas><canvas id=d></canvas>", .Load, 5000.0).reached
+            // The answers are Chromium's.
+            let steps = [
+                ("why = f => { try { return String(f()) } catch (e) { return e.name + ': ' + e.message } }; o = new OffscreenCanvas(4, 3); g = o.getContext('2d'); [String(g), g.canvas === o, o.getContext('bitmaprenderer'), o.width]", "[\"[object OffscreenCanvasRenderingContext2D]\",true,null,4]")
+                ("[() => new OffscreenCanvas(-1, 2), () => o.getContext('nope'), () => new OffscreenCanvas(3, 3).transferToImageBitmap()].map(why)", "[\"TypeError: Failed to construct 'OffscreenCanvas': Value is outside the 'unsigned long' value range.\",\"TypeError: Failed to execute 'getContext' on 'OffscreenCanvas': The provided value 'nope' is not a valid enum value of type OffscreenRenderingContextType.\",\"InvalidStateError: Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context\"]")
+                // The state stays, the pixels go.
+                ("at = (x, y) => [...g.getImageData(x, y, 1, 1).data].join(); g.fillStyle = 'red'; g.translate(1, 0); g.fillRect(0, 0, 9, 9); b = o.transferToImageBitmap(); [b.width, b.height, at(2, 0), g.fillStyle, g.getTransform().e]", "[4,3,\"0,0,0,0\",\"#ff0000\",1]")
+                ("g.drawImage(b, 0, 0); q = at(2, 0); b.close(); [q, b.width, why(() => g.drawImage(b, 0, 0))]", "[\"255,0,0,255\",0,\"InvalidStateError: Failed to execute 'drawImage' on 'OffscreenCanvasRenderingContext2D': The image source is detached\"]")
+                // A message copies the bitmaps that it doesn't move.
+                ("g.fillRect(0, 0, 9, 9); b = o.transferToImageBitmap(); d2 = structuredClone({ a: b, c: [b] }); g.drawImage(d2.a, 0, 0); r = [d2.a === d2.c[0], d2.a !== b, d2.a.width, String(d2.a), at(2, 0)]; d2.a.close(); [...r, b.width]", "[true,true,4,\"[object ImageBitmap]\",\"255,0,0,255\",4]")
+                ("p = new MessageChannel().port1; m = structuredClone([b, new Blob(['hi']), p, new File(['x'], 'f')], { transfer: [p] }); m.map(x => [x.constructor.name, x.width ?? x.size ?? 0].join())", "[\"ImageBitmap,4\",\"Blob,2\",\"MessagePort,0\",\"File,1\"]")
+                ("m = structuredClone([b, b], { transfer: [b] }); [m[0].width, m[0] === m[1], b.width, why(() => structuredClone(b))]", "[4,true,0,\"DataCloneError: Failed to execute 'structuredClone' on 'Window': An ImageBitmap is detached and could not be cloned.\"]")
+                ("g.clearRect(-9, -9, 99, 99); 1", "1")
+                ("k = c.getContext('bitmaprenderer'); b = o.transferToImageBitmap(); k.transferFromImageBitmap(b); [b.width, k.canvas === c, c.getContext('2d'), c.toDataURL().length > 50]", "[0,true,null,true]")
+                ("createImageBitmap(new ImageData(new Uint8ClampedArray([1, 2, 3, 255, 9, 9, 9, 255]), 1, 2), { imageOrientation: 'flipY' }).then(b => { g.resetTransform(); g.drawImage(b, 0, 0); made = [b.width, b.height, at(0, 1)] }); 1", "1")
+                ("made", "[1,2,\"1,2,3,255\"]")
+                ("t = d.transferControlToOffscreen(); [t.width, why(() => d.getContext('2d')), why(() => { d.width = 5 })]", "[300,\"InvalidStateError: Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.\",\"InvalidStateError: Failed to set the 'width' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen().\"]")
+                ("w = new Worker(URL.createObjectURL(new Blob(['onmessage = e => { const c = e.data, g = c.getContext(`2d`); c.width = 20; c.height = 10; g.fillStyle = `lime`; g.fillRect(0, 0, 9, 9); g.measureText(`x`); postMessage(typeof document) }']))); w.onmessage = e => { heard = e.data }; w.postMessage(t, [t]); t.width", "0")
+                ("[heard, d.width, d.height]", "[\"undefined\",20,10]")
+                ("g.clearRect(0, 0, 9, 9); g.drawImage(d, 0, 0); at(1, 1)", "\"0,255,0,255\"")
+            ]
+            for (source, wanted) in steps {
+                let got = ask(h, source)
+                if got != wanted { let _ = dbg("$source gave $got") }
+                assert got == wanted
+                nt.script.Js.checkpoint()
+                let until = (h.realm({ mut r => r.time.now }) ?? 0) + 200_000_000
+                let _ = nt.script.run_until(h, until, { _ => false })
+            }
+            h.close_pictures()
+            h.close()
+        }
+        s.close()
+    }
+}
+
+test "an image that only its onload knows is there until it has loaded" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.skia.Native, nt.skia.Skia, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,<p>", .Load, 5000.0).reached
+            let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+            assert ask(h, "seen = 0; refs = []; for (const u of ['$gif', 'data:image/png,no', '$gif#2']) { const i = new Image(); refs.push(new WeakRef(i)); i.onload = i.onerror = () => { seen += i.naturalWidth || 10 }; i.src = u } 0") == "0"
+            s.runtime.collect()
+            let until = (h.realm({ mut r => r.time.now }) ?? 0) + 200_000_000
+            let _ = nt.script.run_until(h, until, { _ => false })
+            assert ask(h, "seen") == "12"
+            // Now the page has it.
+            assert ask(h, "for (const c of [null, '']) { const i = new Image(); if (c !== null) i.crossOrigin = c; i.onload = () => { seen += 5 }; i.src = '$gif#3' + c } 0") == "0"
+            s.runtime.collect()
+            let _ = nt.script.run_until(h, until + 100_000_000, { _ => false })
+            assert ask(h, "seen") == "22"
+            let _ = nt.script.run_until(h, until + 200_000_000, { _ => false })
+            s.runtime.collect()
+            assert ask(h, "refs.filter(r => r.deref()).length") == "0"
+            h.close_pictures()
+            h.close()
+        }
+        s.close()
+    }
+}
+
+test "a page with the class reftest-wait is done when it drops the class" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,<html class='a reftest-wait'><p id=a>one</p><script>setTimeout(() => { document.getElementById('a').textContent = 'late'; document.documentElement.className = 'a' }, 300)</script>", .Load, 5000.0).reached
+            assert ask(h, "document.getElementById('a').textContent") == "\"late\""
+            h.close()
+            let never = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert !nt.script.load(never, "data:text/html,<html class=reftest-wait>", .Load, 200.0).reached
+            never.close()
+        }
+        s.close()
+    }
+}
+
 test "scripts draw on canvases and read the pixels" {
     provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.skia.Native, nt.skia.Skia, nt.net.Fetcher.None } {
         let s = Scripting.open()
@@ -75,6 +207,73 @@ test "scripts draw on canvases and read the pixels" {
             ]
             for (source, wanted) in steps { assert ask(h, source) == wanted }
             let _ = h.page.with({ mut p => p.close_images() })
+            h.close()
+        }
+        s.close()
+    }
+}
+
+// What each script should give comes from Chromium.
+test "scripts draw off the screen, in wide colors and with bitmaps" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.skia.Native, nt.skia.Skia, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,<canvas id=c width=40 height=30 style='color: rgb(1, 2, 3)'></canvas>", .Load, 5000.0).reached
+            let steps = [
+                ("g = c.getContext('2d'); at = (x, y, t = g) => [...t.getImageData(x, y, 1, 1).data].join(); why = f => { try { return f(); } catch (e) { return e.name + ': ' + e.message; } }; 1", "1")
+                ("o = new OffscreenCanvas(8, 8); k = o.getContext('2d'); k.fillStyle = 'lime'; k.fillRect(0, 0, 4, 8); b = o.transferToImageBitmap(); g.drawImage(b, 0, 0); [String(b), b.width, at(1, 1), at(5, 1), at(1, 1, k)]", "[\"[object ImageBitmap]\",8,\"0,255,0,255\",\"0,0,0,0\",\"0,0,0,0\"]")
+                ("b.close(); [b.width, why(() => g.drawImage(b, 0, 0)), why(() => new OffscreenCanvas(1)), why(() => new OffscreenCanvas(0, 5).transferToImageBitmap())]", "[0,\"InvalidStateError: Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image source is detached\",\"TypeError: Failed to construct 'OffscreenCanvas': 2 arguments required, but only 1 present.\",\"InvalidStateError: Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context\"]")
+                ("['currentColor', 'color-mix(in srgb, red, blue)', 'color(display-p3 1 0 0)', 'light-dark(white, black)', 'nope'].map(v => { g.fillStyle = v; return g.fillStyle; })", "[\"#010203\",\"color(srgb 0.5 0 0.5)\",\"color(display-p3 1 0 0)\",\"#ffffff\",\"#ffffff\"]")
+                ("g.fillStyle = 'red'; g.fillRect(0, 0, 40, 30); g.save(); g.beginPath(); g.rect(0, 0, 10, 10); g.clip(); g.globalCompositeOperation = 'copy'; g.fillStyle = 'blue'; g.fillRect(0, 0, 5, 5); g.restore(); [at(1, 1), at(7, 7), at(15, 15)]", "[\"0,0,255,255\",\"0,0,0,0\",\"255,0,0,255\"]")
+                ("i = new ImageData(1, 1, { colorSpace: 'display-p3' }); f = new ImageData(new Float16Array(4), 1, 1, { pixelFormat: 'rgba-float16' }); m = structuredClone(i); [i.colorSpace, f.pixelFormat, f.data.constructor.name, m instanceof ImageData, m.colorSpace, why(() => new ImageData(new Uint8ClampedArray(5), 1))]", "[\"display-p3\",\"rgba-float16\",\"Float16Array\",true,\"display-p3\",\"InvalidStateError: Failed to construct 'ImageData': The input data length is not a multiple of 4.\"]")
+                ("n = new DOMMatrix([1, 2, 3, 4, 5, 6]); q = structuredClone(n); [q instanceof DOMMatrix, q.f, String(n.inverse()), n.transformPoint({ x: 1 }).x, String(new DOMMatrix('translate(5px, 6px) scale(2)')), why(() => new DOMMatrix('translate(1em)')), DOMRect.fromRect({ width: -5 }).left, new DOMRect(0, NaN).bottom]", "[true,6,\"matrix(-2, 1, 1.5, -0.5, 1, -2)\",6,\"matrix(2, 0, 0, 2, 5, 6)\",\"SyntaxError: Failed to construct 'DOMMatrix': Values must be resolvable at parse time\",-5,null]")
+                ("e = document.createElement('canvas'); r = e.getContext('bitmaprenderer'); u = e.transferControlToOffscreen; [String(r), why(() => e.transferControlToOffscreen()), e.getContext('2d')]", "[\"[object ImageBitmapRenderingContext]\",\"InvalidStateError: Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas that has a rendering context.\",null]")
+                ("done = 0; createImageBitmap(c, 0, 0, 40, 30, { resizeWidth: 4, resizeHeight: 3 }).then(x => done = [x.width, x.height]); createImageBitmap(c, 0, 0, 0, 1).catch(x => bad = x.name + ': ' + x.message); 1", "1")
+                ("[done, bad]", "[[4,3],\"RangeError: Failed to execute 'createImageBitmap' on 'Window': The crop rect width is 0.\"]")
+            ]
+            for (source, wanted) in steps {
+                let got = ask(h, source)
+                if got != wanted { let _ = dbg("$source gave $got") }
+                assert got == wanted
+                let until = (h.realm({ mut r => r.time.now }) ?? 0) + 200_000_000
+                let _ = nt.script.run_until(h, until, { _ => false })
+            }
+            let _ = h.page.with({ mut p => p.close_images() })
+            h.close()
+        }
+        s.close()
+    }
+}
+
+/// The least time in nanoseconds per row to build a list of `rows` and clear it again, in a page that has
+/// done so before. All rows are there, each a tree of its own, before the first goes into the list.
+fn rebuild_ns(h: nt.script.Host, rows: u64) -> f64 needs { nt.script.Js, std.sys.Clock } {
+    let source = "const made = []; for (let i = 0; i < $rows; i++) { const r = document.createElement('li'); r.className = 'row'; r.appendChild(document.createTextNode('x')); made.push(r) }; for (const r of made) a.appendChild(r); const n = a.childNodes.length; a.textContent = ''; [n, a.childNodes.length]"
+    let best = std.f64.INFINITY
+    for _ in 0..4 {
+        let start = std.sys.Clock.now()
+        assert ask(h, "{ $source }") == "[$rows,0]"
+        best = std.num.min(best, (std.sys.Clock.now() - start).to_f64() / rows.to_f64())
+    }
+    best
+}
+
+test "building and clearing a long list costs each row the same as in a short one" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,<ul id=a></ul>", .Load, 5000.0).reached
+            let (short, long) = (rebuild_ns(h, 1000), rebuild_ns(h, 32000))
+            // Other programs can only make it take longer, so a busy computer gets more tries.
+            for _ in 0..8 {
+                if long <= short * 3.0 { break }
+                long = std.num.min(long, rebuild_ns(h, 32000))
+            }
+            // A step that looks at every tree of the page made this about seven times as much.
+            if long > short * 3.0 { let _ = dbg("$short ns for each of 1,000 rows, $long ns for each of 32,000") }
+            assert long <= short * 3.0
             h.close()
         }
         s.close()

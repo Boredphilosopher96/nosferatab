@@ -1,0 +1,141 @@
+/// Markup that arrives in pieces while scripts rearrange the tree around it.
+namespace nt.html
+
+priv fn usual_treatment(mut s: Sink, is_safe: bool) -> Treatment {
+    Treatment { shadow_roots: true, run_scripts: !is_safe, sanitizer: if is_safe { Option.Some(Sanitizer.new(mut s.names, true, OPEN_RULES)) } else { .None } }
+}
+
+priv fn new_context(mut s: Sink, around: view str) -> nt.base.NodeId fails { nt.dom.Error } {
+    let bare: Vec<nt.dom.Attr> = []
+    let name = s.names.intern(around)
+    s.doc.create_element_with(mut s.names, name, .Html, mut bare)?
+}
+
+/// Up to 9 bytes from `at`, without cutting a character.
+priv fn piece_end(text: view str, at: u64, mut d: Dice) -> u64 {
+    let end = at + 1 + d.roll(9)
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    if end < text.len() { end } else { text.len() }
+}
+
+/// Parses `text` in pieces between two children of a new element and writes that element's content.
+priv fn streamed(around: view str, text: view str, is_safe: bool, mut d: Dice) -> (str, Option<str>) fails { nt.dom.Error } {
+    let s = new_sink()
+    let context = new_context(mut s, around)?
+    let how = usual_treatment(mut s, is_safe)
+    let p = Parser.into_tree(mut s.doc, context, nt.base.NodeId.none(), context, false, mut how)
+    let at: u64 = 0
+    loop {
+        match p.step(mut s)? {
+            .Done => { break }
+            .Script { node: _, line: _ } => { p.end_script() }
+            .NeedInput => {
+                if at < text.len() {
+                    let end = piece_end(text, at, mut d)
+                    p.add(text[at..end])
+                    at = end
+                } else { p.close() }
+            }
+        }
+    }
+    let waste = p.stop(mut s)?
+    if !waste.is_none() { s.doc.free(waste) }
+    check_links(s.doc, context, 0)
+    (serialize(s.doc, s.names, context, true), if is_safe { forbidden_below(s, context) } else { .None })
+}
+
+test "markup in pieces gives what it gives as a whole" (seed: u64) {
+    let d = Dice { state: seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(11) }
+    for i in 0..200 {
+        let around = ["div", "body", "table", "tr", "select", "p", "title", "textarea"][d.roll(8)]
+        let pieces = 4 + d.roll(24)
+        let text = if i % 2 == 0 { markup(mut d, pieces) } else { hostile(mut d, pieces) }
+        for is_safe in [false, true] {
+            let s = new_sink()
+            let context = new_context(mut s, around)?
+            let how = usual_treatment(mut s, is_safe)
+            let root = parse_fragment_with(mut s, context, text, false, mut how)?.root
+            let whole = serialize(s.doc, s.names, root, true)
+            let (split, found) = streamed(around, text, is_safe, mut d)?
+            if split != whole || found.is_some() { let _ = dbg("$around $is_safe [$text]") }
+            assert split == whole
+            assert found == .None
+        }
+    }
+}
+
+/// Two streams into one document, with scripts that move, free and add nodes in between.
+priv fn stream_war(seed: u64) -> str fails { nt.dom.Error } {
+    let d = Dice { state: seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(13) }
+    let s = new_sink()
+    let root = new_context(mut s, "div")?
+    s.doc.insert(nt.dom.ROOT, root, nt.base.NodeId.none())?
+    let last = new_context(mut s, "b")?
+    s.doc.insert(root, last, nt.base.NodeId.none())?
+    let parsers: Vec<Parser> = []
+    for i in 0..2 {
+        let how = usual_treatment(mut s, d.roll(2) == 0)
+        parsers.push(Parser.into_tree(mut s.doc, root, if i == 0 { last } else { nt.base.NodeId.none() }, root, false, mut how))
+    }
+    let seen: Vec<nt.base.NodeRef> = []
+    let left: [u64; 2] = [20, 20]
+    let is_in_script = [false, false]
+    let is_over = [false, false]
+    while !is_over[0] || !is_over[1] {
+        let i = d.roll(2)
+        if is_over[i] { continue }
+        if is_in_script[i] {
+            parsers[i].end_script()
+            is_in_script[i] = false
+        }
+        match parsers[i].step(mut s)? {
+            .Done => {
+                is_over[i] = true
+                let waste = parsers[i].stop(mut s)?
+                if !waste.is_none() { s.doc.free(waste) }
+            }
+            .Script { node: _, line: _ } => { is_in_script[i] = true }
+            .NeedInput => {
+                if left[i] == 0 { parsers[i].close() } else {
+                    left[i] -= 1
+                    let count = 1 + d.roll(5)
+                    let text = if d.roll(2) == 0 { markup(mut d, count) } else { hostile(mut d, count) }
+                    parsers[i].add(text)
+                }
+            }
+        }
+        // As the page does, for one parser takes off the marks that the other still needs.
+        for j in 0..2 { if !is_over[j] { parsers[j].hold(mut s.doc) } }
+        if d.roll(3) == 0 { meddle(mut s, mut d, mut seen)? }
+        check_links(s.doc, nt.dom.ROOT, 0)
+    }
+    serialize(s.doc, s.names, nt.dom.ROOT, true)
+}
+
+test "scripts at war with two streams" (seed: u64) {
+    for i in 0..40 { assert stream_war(seed * 40 + i)? == stream_war(seed * 40 + i)? }
+}
+
+test "a stream ends when the node behind it leaves" {
+    let s = new_sink()
+    let root = new_context(mut s, "div")?
+    let last = new_context(mut s, "u")?
+    s.doc.insert(root, last, nt.base.NodeId.none())?
+    let how = usual_treatment(mut s, false)
+    let p = Parser.into_tree(mut s.doc, root, last, root, false, mut how)
+    p.add("a<b>1")
+    assert p.step(mut s)? is .NeedInput
+    assert serialize(s.doc, s.names, root, true) == "a<b>1</b><u></u>"
+    assert !p.is_misplaced(s.doc)
+    s.doc.detach(last)
+    assert p.is_misplaced(s.doc)
+    // What goes into the open element still has a place.
+    p.add("2</b>")
+    assert p.step(mut s)? is .NeedInput
+    assert !p.is_lost()
+    p.add("<i>3")
+    assert p.step(mut s)? is .Done
+    assert p.is_lost()
+    let _ = p.stop(mut s)?
+    assert serialize(s.doc, s.names, root, true) == "a<b>12</b>"
+}

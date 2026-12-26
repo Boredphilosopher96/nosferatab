@@ -3,10 +3,12 @@
 # downloads the result. rusty_v8 has V8's sources and build scripts, but its own libraries lack
 # Chrome's profiles, the settings of official builds and typed arrays inside the heap.
 #
-# Usage: native/deps/v8/build.sh DIR [plain|lto]
+# Usage: native/deps/v8/build.sh DIR [plain|lto|checks]
 #   DIR    where to put about 15 GB of sources and objects. The result is DIR/out.
 #          All that is written goes there, Rust's own files included. Delete it afterwards.
 #   plain  without Chrome's profile of its C++ code; lto  with link-time optimization (Linux only)
+#   checks stops at the first broken assumption inside V8, and knows --verify-heap. Slow, for tests of
+#          our patches. The shim needs -DV8_ENABLE_CHECKS with it.
 # JOBS says how many cores to use, and is all of them by default.
 # Needs git, curl, python3 and rustup, and Xcode on a Mac.
 #
@@ -61,7 +63,9 @@ mkdir -p v8/tools/builtins-pgo/profiles chrome/build
 get v8/tools/builtins-pgo/profiles/x64.profile "chromium-v8-builtins-pgo/by-version/$v8/x64.profile" "$builtins_sha256"
 touch chrome/build/linux.pgo.txt chrome/build/mac-arm.pgo.txt
 use_profile="chrome_pgo_phase=0"
-if [ "$kind" != plain ]; then
+if [ "$kind" = checks ]; then
+  system_args+=" dcheck_always_on=true v8_enable_verify_heap=true"
+elif [ "$kind" != plain ]; then
   get chrome/build/cc.profdata "chromium-optimization-profiles/pgo_profiles/$profile" "$sha256"
   use_profile='chrome_pgo_phase=2 pgo_data_path="//chrome/build/cc.profdata"'
 fi

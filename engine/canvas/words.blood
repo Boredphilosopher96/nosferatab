@@ -1,0 +1,147 @@
+/// The texts that show on a canvas, for those who read a page without looking at it, such as agents.
+/// Nobody pays for this unless [[Canvases.keep_words]] is set before scripts run.
+namespace nt.canvas
+
+/// A line of text that `fillText` drew, in px of the bitmap.
+pub struct Words {
+    pub text: str
+    /// Both ends and the middle, at half the height.
+    pub from: (f64, f64)
+    pub middle: (f64, f64)
+    pub to: (f64, f64)
+}
+
+/// A page that never clears its canvas can't fill the memory.
+priv const MAX_WORDS_KEPT: u64 = 2000
+
+/// Text less opaque than this isn't seen, and a cover less opaque than [[COVERS]] can be read through.
+priv const SEEN: f64 = 0.05
+priv const COVERS: f64 = 0.6
+
+priv const COPY: u32 = 9
+priv const DESTINATION_OUT: u32 = 6
+
+priv fn opacity(s: State, which: u64) -> f64 {
+    s.alpha * (match s.styles[which] { .Color(color) => (color.flat.rgba & 255).to_f64() / 255.0, .Paint(_) => 1.0 })
+}
+
+/// Notes a text drawn from `x` to `x + width`, whose middle is at `y`, in the space of the matrix.
+pub fn Context.note_words(mut c: Context, text: str, which: u64, x: f64, y: f64, width: f64) {
+    if !c.keeps_words || width <= 0.0 || text.trim().is_empty() || opacity(c.state, which) < SEEN { return }
+    let m = c.state.matrix
+    let w = Words { text: text.trim().clone(), from: m.apply(x, y), middle: m.apply(x + width / 2.0, y), to: m.apply(x + width, y) }
+    let (mx, my) = w.middle
+    if mx < 0.0 || my < 0.0 || mx > c.width.to_f64() || my > c.height.to_f64() || !c.state.shows(mx, my) { return }
+    if c.words.len() >= MAX_WORDS_KEPT { let _ = try c.words.remove(0) }
+    c.words.push(move w)
+}
+
+/// Whether the clip lets a point of the bitmap through, as far as the bounds of its paths tell.
+priv fn State.shows(s: State, x: f64, y: f64) -> bool {
+    match s.clip { .Some(r) => x >= r[0] && y >= r[1] && x <= r[2] && y <= r[3], .None => true }
+}
+
+/// Whether filling now hides what is below.
+pub fn Context.hides(c: Context, which: u64) -> bool {
+    c.state.blend is 0 | COPY | DESTINATION_OUT && opacity(c.state, which) >= COVERS
+}
+
+/// Forgets the texts that lie in what is drawn over or cleared now. `is_inside` is asked in the space of
+/// the matrix.
+pub fn Context.forget_words(mut c: Context, is_inside: (f64, f64) -> bool) {
+    if c.words.is_empty() { return }
+    let .Some(back) = c.state.matrix.invert() else { return }
+    let left: Vec<Words> = []
+    for w in move std.mem.take(mut c.words) {
+        let hidden = true
+        for (x, y) in [w.middle, w.from, w.to] {
+            let (ux, uy) = back.apply(x, y)
+            hidden = hidden && c.state.shows(x, y) && is_inside(ux, uy)
+        }
+        if !hidden { left.push(move w) }
+    }
+    c.words = move left
+}
+
+pub fn Context.forget_rect(mut c: Context, x: f64, y: f64, w: f64, h: f64) {
+    // Texts end within a px of the edge that they are cleared to.
+    let r = upright(x, y, w, h)
+    c.forget_words({ px, py => px >= r[0] - 1.0 && py >= r[1] - 1.0 && px <= r[0] + r[2] + 1.0 && py <= r[1] + r[3] + 1.0 })
+}
+
+/// The texts of another canvas, a part of which was drawn on this one.
+pub fn Context.copy_words(mut c: Context, others: [Words], source: [f64; 4], target: [f64; 4]) {
+    if !c.keeps_words || source[2] == 0.0 || source[3] == 0.0 { return }
+    let (kx, ky) = (target[2] / source[2], target[3] / source[3])
+    for w in others {
+        let (x, y) = w.middle
+        if x < source[0] || y < source[1] || x > source[0] + source[2] || y > source[1] + source[3] { continue }
+        let width = (w.to.0 - w.from.0) * kx
+        c.note_words(w.text, FILL, target[0] + (w.from.0 - source[0]) * kx, target[1] + (y - source[1]) * ky, width)
+    }
+}
+
+/// Narrows the clip to the bounds of a path.
+fn State.narrow(mut s: State, path: [u8]) {
+    let b = bounds(path)
+    let clip: [f64; 4] = s.clip ?? [-1.0e9, -1.0e9, 1.0e9, 1.0e9]
+    let (x0, y0, x1, y1) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    for (x, y) in [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])] {
+        let (u, v) = s.matrix.apply(x, y)
+        x0 = std.f64.min(x0, u)
+        y0 = std.f64.min(y0, v)
+        x1 = std.f64.max(x1, u)
+        y1 = std.f64.max(y1, v)
+    }
+    s.clip = .Some([std.f64.max(clip[0], x0), std.f64.max(clip[1], y0), std.f64.min(clip[2], x1), std.f64.min(clip[3], y1)])
+}
+
+/// A box around a path: left, top, right, bottom. Curves lie within their control points, and an arc
+/// counts as its whole ellipse.
+priv fn bounds(path: [u8]) -> [f64; 4] {
+    let r: [f64; 4] = [1.0e9, 1.0e9, -1.0e9, -1.0e9]
+    let at: u64 = 0
+    while at + 4 <= path.len() {
+        let v = word_at(path, at)
+        let n: u64 = match v { PATH_MOVE | PATH_LINE => 2, PATH_QUAD => 4, PATH_CUBIC | PATH_TRANSFORM => 6, PATH_RRECT => 12, PATH_ELLIPSE => 7, PATH_ARC_TO | PATH_CONIC => 5, _ => 0 }
+        let a: [f64; 12] = [0.0; 12]
+        for i in 0..n { a[i] = f32.from_bits(word_at(path, at + 4 + i * 4)).to_f64() }
+        at += 4 + n * 4
+        match v {
+            PATH_MOVE | PATH_LINE | PATH_QUAD | PATH_CUBIC => { for i in 0..n / 2 { widen(mut r, a[i * 2], a[i * 2 + 1]) } }
+            PATH_ARC_TO | PATH_CONIC => {
+                widen(mut r, a[0], a[1])
+                widen(mut r, a[2], a[3])
+            }
+            PATH_RRECT => {
+                widen(mut r, a[0], a[1])
+                widen(mut r, a[0] + a[2], a[1] + a[3])
+            }
+            PATH_ELLIPSE => {
+                let most = std.f64.max(a[2], a[3])
+                widen(mut r, a[0] - most, a[1] - most)
+                widen(mut r, a[0] + most, a[1] + most)
+            }
+            PATH_TRANSFORM => {
+                let m = Matrix { a: a[0], b: a[1], c: a[2], d: a[3], e: a[4], f: a[5] }
+                let old = r
+                r = [1.0e9, 1.0e9, -1.0e9, -1.0e9]
+                for (x, y) in [(old[0], old[1]), (old[2], old[1]), (old[0], old[3]), (old[2], old[3])] {
+                    let (u, w) = m.apply(x, y)
+                    widen(mut r, u, w)
+                }
+            }
+            _ => { }
+        }
+    }
+    r
+}
+
+priv fn widen(mut r: [f64; 4], x: f64, y: f64) {
+    r = [std.f64.min(r[0], x), std.f64.min(r[1], y), std.f64.max(r[2], x), std.f64.max(r[3], y)]
+}
+
+priv fn word_at(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+}

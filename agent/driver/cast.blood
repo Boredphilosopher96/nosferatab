@@ -17,11 +17,12 @@ priv struct Cast {
     every: u32
     sink: ToJpeg
     drawn: nt.paint.Drawn
-    /// Compressed JPEG, one per strip.
+    /// The compressed strips, in one of the two forms.
     strips: Vec<Vec<u8>>
-    /// The document, how often it was painted, and whether that has been sent.
+    parts: Vec<nt.capture.PngPart>
+    /// The document, its [[nt.page.Page.looks]], and whether that has been sent.
     document: u32
-    paints: u32
+    looks: u64
     frame: u32
     /// Frames made, of which one in `every` is sent.
     made: u32
@@ -33,7 +34,7 @@ priv struct Cast {
 /// Compresses strips.
 priv struct ToJpeg { tables: nt.capture.JpegTables }
 impl nt.paint.Sink<Vec<u8>> for ToJpeg {
-    fn strip(s: ToJpeg, index: u32, pixels: [u8], width: u32, mut out: [Vec<u8>]) {
+    fn cell(s: ToJpeg, index: u32, _x: u32, pixels: [u8], width: u32, mut out: [Vec<u8>]) {
         out[0].clear()
         s.tables.strip(pixels, width, index, mut out[0])
     }
@@ -45,8 +46,8 @@ fn Browser.start_cast(mut b: Browser, page: u32, format: nt.proto.PictureFormat,
     if quality > 100 { fail failure("bad_argument", "quality must be from 0 to 100, not $quality", "") }
     b.casts.retain({ c => c.page != page })
     b.casts.push(Cast {
-        page, format, max_width, max_height, every: std.num.max(every, 1), sink: ToJpeg { tables: nt.capture.JpegTables.new(quality) }, drawn: nt.paint.Drawn.nothing(), strips: []
-        document: std.u32.MAX, paints: 0, frame: 0, made: 0, unseen: 0, next: 0
+        page, format, max_width, max_height, every: std.num.max(every, 1), sink: ToJpeg { tables: nt.capture.JpegTables.new(quality) }, drawn: nt.paint.Drawn.nothing(), strips: [], parts: []
+        document: std.u32.MAX, looks: 0, frame: 0, made: 0, unseen: 0, next: 0
     })
     .Done
 }
@@ -60,17 +61,24 @@ priv fn fitted(view: nt.base.PxRect, max_width: u32, max_height: u32) -> (u32, u
     (std.num.max((w * scale).round().to_u32(), 1), std.num.max((h * scale).round().to_u32(), 1), scale)
 }
 
+/// A picture `w` by `h` of what the screen shows, where a px of `view` becomes `scale` px.
+fn tile_of(p: nt.page.Page, view: nt.base.PxRect, w: u32, h: u32, scale: f32) -> nt.paint.Tile {
+    nt.paint.Tile {
+        x: px(view.x.to_f64() * scale.to_f64()), y: px(view.y.to_f64() * scale.to_f64()), w: w.to_i32(), h: h.to_i32(), scale: scale * p.options.viewport.dpr * p.zoom().to_f32()
+    }
+}
+
 /// Puts the file of the page as it is now into `out`. Answers `None` when it looks as before.
 priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<nt.proto.EventKind>
     needs { std.sys.Clock, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster }
 {
     p.draw_canvases()
     p.update()
-    c.paints = p.times.paint.runs
+    c.looks = p.looks()
     let view = view_area(p)
     let (w, h, scale) = fitted(view, c.max_width, c.max_height)
-    let area = nt.paint.Tile { x: 0, y: 0, w: w.to_i32(), h: h.to_i32(), scale: scale * p.options.viewport.dpr }
-    if !c.drawn.compare(p.display, area, nt.capture.STRIP_ROWS) { return .None }
+    let area = tile_of(p, view, w, h, scale)
+    if !c.drawn.compare(p.display, area, nt.capture.STRIP_ROWS, nt.paint.UNDIVIDED) { return .None }
     p.send_images()
     c.made += 1
     let is_sent = (c.made - 1) % c.every == 0
@@ -78,7 +86,7 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
         .Jpeg => {
             while c.strips.len() < c.drawn.changed.len() { c.strips.push([]) }
             c.strips.truncate(c.drawn.changed.len())
-            if !nt.paint.raster_strips(p.display, area, nt.capture.STRIP_ROWS, c.drawn.changed, mut c.strips, 1, c.sink) {
+            if !nt.paint.raster_changes(p.display, area, nt.capture.STRIP_ROWS, c.drawn, mut c.strips, 1, c.sink) {
                 c.drawn = nt.paint.Drawn.nothing()
                 return .None
             }
@@ -88,13 +96,14 @@ priv fn Cast.draw(mut c: Cast, mut p: nt.page.Page, mut out: Vec<u8>) -> Option<
             nt.capture.end_jpeg(mut out)
         }
         .Png => {
-            if !is_sent { return .None }
-            let whole: Result<Vec<u8>, nt.proto.Failure> = try shoot_png(mut p, nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }, scale.to_f64(), [])
-            let .Ok(png) = move whole else {
+            while c.parts.len() < c.drawn.changed.len() { c.parts.push(nt.capture.PngPart.new()) }
+            c.parts.truncate(c.drawn.changed.len())
+            if !nt.paint.raster_changes(p.display, area, nt.capture.STRIP_ROWS, c.drawn, mut c.parts, 1, ToPng {}) {
                 c.drawn = nt.paint.Drawn.nothing()
                 return .None
             }
-            out = move png
+            // The canvas of a page is opaque.
+            if !is_sent || !nt.capture.join_png(c.parts, w, h, [], mut out) { return .None }
         }
     }
     c.frame += 1
@@ -116,9 +125,9 @@ fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, st
     let k = at?
     if b.casts[k].unseen >= MAX_UNSEEN { return .None }
     let h = b.tabs[i].host.page
-    let (document, paints) = (b.casts[k].document, b.casts[k].paints)
+    let (document, looks) = (b.casts[k].document, b.casts[k].looks)
     let same = document == b.tabs[i].document
-    let behind = !same || (h.with({ mut p => is_behind(mut p, paints) }) ?? false)
+    let behind = !same || (h.with({ mut p => is_behind(mut p, looks) }) ?? false)
     if !behind { return .None }
     let now = std.sys.Clock.now()
     if !b.options.virtual_time && now < b.casts[k].next { return .Some(b.page_time(page) + (b.casts[k].next - now)) }
@@ -127,6 +136,6 @@ fn Browser.cast(mut b: Browser, i: u64) -> Option<u64> needs { std.sys.Clock, st
     let shown = h.with({ mut p => b.casts[k].draw(mut p, mut blob) }) ?? .None
     let .Some(kind) = move shown else { return .None }
     b.casts[k].next = now + CAST_INTERVAL
-    b.events.push(nt.proto.Event { page, at: now.to_f64() / 1_000_000_000.0, kind, blob: move blob })
+    b.outbox.put(nt.proto.Event { page, at: now.to_f64() / 1_000_000_000.0, kind, blob: move blob })
     .None
 }

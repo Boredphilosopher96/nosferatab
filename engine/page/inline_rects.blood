@@ -16,30 +16,35 @@ priv struct Part { order: u32, child: u32, at: u32, rect: CssRect }
 @derive(Copy)
 priv struct BlocksInside { owner: nt.base.NodeId, at: u32 }
 
-priv struct InlineParts { blocks: Vec<BlocksInside>, parts: Vec<Part> }
+priv struct InlineParts {
+    blocks: Vec<BlocksInside>
+    parts: Vec<Part>
+    /// Only transforms below this fragment count.
+    top: nt.base.FragmentId
+}
 
 /// Appends the rectangles of an inline element. `start` is its first fragment.
-fn Page.inline_rects(p: Page, node: nt.base.NodeId, start: u64, mut out: Vec<CssRect>) {
+fn Page.inline_rects(p: Page, node: nt.base.NodeId, start: u64, top: nt.base.FragmentId, mut out: Vec<CssRect>) {
     let all = p.fragments.fragments.view_of()
-    let found = InlineParts { blocks: [], parts: [] }
+    let found = InlineParts { blocks: [], parts: [], top }
     p.find_blocks(start, mut found)
     let own = p.has_own_box(start)
     for i in start..p.end_of_pieces(start) {
         if all[i].node != node || all[i].pseudo != .None { continue }
-        if own { found.parts.push(Part { order: 0, child: p.child_of_block(i), at: i.to_u32(), rect: p.rect_of(i) }) }
+        if own { found.parts.push(Part { order: 0, child: p.child_of_block(i), at: i.to_u32(), rect: p.rect_of(i, top) }) }
         else { p.parts_of(i, mut found, 0) }
     }
     p.add_blocks(node, own, mut found)
     found.parts.sort_by(|a, b| if a.order != b.order { a.order.cmp(b.order) } else if a.child != b.child { a.child.cmp(b.child) } else { a.at.cmp(b.at) })
     for i in 0..found.parts.len() { out.push(found.parts[i].rect) }
-    if found.parts.is_empty() { out.push(p.rect_of(start)) }
+    if found.parts.is_empty() { out.push(p.rect_of(start, top)) }
 }
 
 /// The rectangles of a `<br>`, which counts as text.
-fn Page.break_rects(p: Page, at: u64, mut out: Vec<CssRect>) {
-    let found = InlineParts { blocks: [], parts: [] }
+fn Page.break_rects(p: Page, at: u64, top: nt.base.FragmentId, mut out: Vec<CssRect>) {
+    let found = InlineParts { blocks: [], parts: [], top }
     p.add_ellipsis(at, mut found)
-    out.push(p.rect_of(at))
+    out.push(p.rect_of(at, top))
     for i in 0..found.parts.len() { out.push(found.parts[i].rect) }
 }
 
@@ -51,7 +56,7 @@ priv fn Page.parts_of(p: Page, at: u64, mut out: InlineParts, depth: u32) {
         let c = all[i]
         if c.kind == .Inline && depth < MOST_CULLED && !p.has_own_box(i) { p.parts_of(i, mut out, depth + 1) }
         else if c.kind == .Inline || c.kind == .Text && c.edges & (nt.layout.CONTINUES | nt.layout.ELLIPSIS) == 0 {
-            out.parts.push(Part { order: c.order, child: p.child_of_block(i), at: i.to_u32(), rect: p.rect_of(i) })
+            out.parts.push(Part { order: c.order, child: p.child_of_block(i), at: i.to_u32(), rect: p.rect_of(i, out.top) })
             if c.kind == .Text { p.add_ellipsis(i, mut out) }
         }
     }
@@ -69,7 +74,7 @@ priv fn Page.add_ellipsis(p: Page, text: u64, mut out: InlineParts) {
         if p.fragments.pieces[f.text.to_u64()].start != all[text].order { return }
         let row = at.to_u32() | LAST
         for i in 0..out.parts.len() { if out.parts[i].at == row { return } }
-        out.parts.push(Part { order: all[text].order, child, at: row, rect: p.rect_of(at) })
+        out.parts.push(Part { order: all[text].order, child, at: row, rect: p.rect_of(at, out.top) })
     }
 }
 
@@ -96,13 +101,36 @@ priv fn Page.add_blocks(p: Page, node: nt.base.NodeId, own: bool, mut out: Inlin
         let b = out.blocks[k]
         let order: u32 = 0
         // Without a box they go with the outermost element in it that has one.
-        let at = if own { node } else { b.owner }
+        let at = b.owner
+        // The box around the block doesn't move with elements in it that are `position: relative`.
+        let rect = p.document_rect(nt.base.FragmentId { raw: b.at })
+        let inside = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+        let moved = inside
         while !at.is_none() && at != node {
-            if p.first_fragment(at) is .Some(f) && p.has_own_box(f.raw.to_u64()) { order = p.fragments.fragments[f.raw.to_u64()].order }
+            if p.first_fragment(at) is .Some(f) && p.has_own_box(f.raw.to_u64()) {
+                order = if own { 0 } else { p.fragments.fragments[f.raw.to_u64()].order }
+                moved = inside
+                let by = p.relative_move(p.fragments.fragments[f.raw.to_u64()].style, b.at.to_u64())
+                inside = nt.base.Point { x: inside.x.add(by.x), y: inside.y.add(by.y) }
+            }
             at = p.doc.parent_or_host(at)
         }
-        out.parts.push(Part { order, child: b.at, at: b.at, rect: p.rect_of(b.at.to_u64()) })
+        if own { moved = inside }
+        let r = nt.base.Rect { x: rect.x.sub(moved.x), y: rect.y.sub(moved.y), w: rect.w, h: rect.h }
+        out.parts.push(Part { order, child: b.at, at: b.at, rect: if out.top == NO_TRANSFORMS { p.css_rect(r) } else { p.shown_below(nt.base.FragmentId { raw: b.at }, r, out.top) } })
     }
+}
+
+/// How far `position: relative` moved an inline element with this style and the block at `block` in it.
+priv fn Page.relative_move(p: Page, style: nt.base.StyleId, block: u64) -> nt.base.Point {
+    if p.styles.box_of(style).position != .Relative { return nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() } }
+    let all = p.fragments.fragments.view_of()
+    let holder = all[all[block].parent.raw.to_u64()]
+    // In a block that runs right to left, Blink moves it all the same.
+    if p.styles.text_of(holder.style).rtl { return nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() } }
+    let edges = p.styles.border_of(holder.style)
+    let height: Option<nt.base.Lu> = if p.styles.box_of(holder.style).height == .Auto { .None } else { .Some(holder.rect.h.sub(edge(edges.top)).sub(edge(edges.bottom))) }
+    nt.layout.relative_offset(p.styles, style, all[block].rect.w, height, false)
 }
 
 /// The element directly around a block, when it is inline.
@@ -124,7 +152,7 @@ priv fn Page.is_around(p: Page, outer: nt.base.NodeId, inner: nt.base.NodeId) ->
 }
 
 /// The fragment around `at` that is a child of the block with the lines.
-priv fn Page.child_of_block(p: Page, at: u64) -> u32 {
+fn Page.child_of_block(p: Page, at: u64) -> u32 {
     let all = p.fragments.fragments.view_of()
     let i = at
     while i != 0 {
