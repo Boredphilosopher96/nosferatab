@@ -124,4 +124,12 @@ module.exports = [
   ['transform', 'matrix(-1, 0, 0, 1, 0, 0)', 'matrix(1, 2, 0, 1, 5, 6)'],
   ['transform', 'matrix(1, 1, 1, 1, 0, 0)', 'matrix(2, 0, 0, 2, 0, 0)'],
   ['transform', 'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)', 'matrix3d(0, 1, 0, 0, -1, 0, 0, 0.01, 0, 0, 2, 0, 4, 5, 6, 1)'],
+  ['background-position-x', '10px', '30px'],
+  ['zoom', '1', '2'],
+  ['column-rule-width', '2px', '10px'],
+  ['column-rule-color', 'rgb(255, 0, 0)', 'rgb(0, 0, 255)'],
+  ['column-rule-width', '2px, 4px', '10px'],
+  ['column-rule-color', 'rgb(255, 0, 0), rgb(0, 0, 0)', 'rgb(0, 0, 255)'],
+  ['grid-template-columns', '10px 1fr', '30px 3fr'],
+  ['grid-template-columns', '10px', '30px 3fr'],
 ];

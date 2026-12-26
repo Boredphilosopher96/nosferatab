@@ -383,6 +383,47 @@ and each of them, however deep, sends its lines straight to the page's inbox. A 
 workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
 letters, too, and a worker can be held before its first script until the client has set up its session.
 
+### Service workers
+
+**Who owns a worker that no page owns?** A service worker answers for all pages of its origin and lives on
+when any of them closes. So it can't hang on a page as a dedicated worker does. Each browser context has
+a *fleet* (`engine/script/fleet.blood`) with the registrations, the versions of each script and their
+states, the pages and workers that they control, and the errands that are due: register, update, unregister.
+
+**Where does it run, and who runs it?** In the lane and the isolate of the pages, as a host of its own.
+The fleet has no loop. Whichever page has its turn also gives one to the fleet, which then goes one step
+on: an errand, or one task of one service worker. That has three consequences:
+
+- A test can wait for it. "The page has settled" includes what service workers have to do.
+- Time goes on for a service worker while any page runs, and stands still when none does.
+- One that computes for a second holds up its pages. In Chromium it has a process of its own. The move of
+  workers to their own lanes, above, will end that here as well.
+
+**How long does it live?** Until the last page of its origin has closed. The fleet keeps the text of the
+script and of what it imported, so the next event starts it again, with fresh globals. Chromium stops an
+idle one after 30 s, so scripts have to cope with that anyway. Registrations end with the browser context.
+A profile keeps caches but no registrations: a page registers its worker again at its next visit.
+
+**What does a request cost?** Nothing, without a service worker: the network session asks whether two
+lists are empty. With one, a request goes this way:
+
+```mermaid
+flowchart LR
+    P[Page] -- request --> S{Session: is the page controlled, or the address in a scope?}
+    S -- no --> N[Network]
+    S -- "yes: held back" --> F[Fleet] -- "news: fetch" --> W[Service worker]
+    W -- "respondWith: head, then pieces" --> S2[Session] -- answer --> P
+    W -- "no answer of its own" --> N
+```
+
+The session (`engine/net/handed.blood`) keeps the request all the time. It checks whether the page may have
+what the worker answers, follows redirects, and tells the driver's request log, as for any other answer.
+So a page, a font or an image can't tell the difference, and a stream arrives as it is made. What the
+worker fetches itself counts as its own and never comes back to it.
+
+What pages see of all this is a mirror in JavaScript (`service.blood`). Each change is a letter, and so is
+each answer to a question, so attributes, events and promises change in the order in which things happened.
+
 ### Shared workers and channels
 
 **How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
@@ -473,6 +514,14 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
 
+Moving between pages has one history for the page and all its frames (`joint_history.blood`): a list of steps,
+each with the entry every frame shows at that step. Every way to leave a document (a link, a form, `location`,
+`history`, a meta refresh, an agent) first asks the documents concerned, outermost first, through the Navigation
+API. Its rules are JavaScript that is compiled when a page first touches `navigation` (`navigation_js.blood`),
+driven step by step from `navigation_api.blood`, so no page or realm is held while handlers run. A page that never
+uses it pays nothing. When the first document arrives in a new frame or window of the same origin, the window that
+scripts already hold stays, with what they set on it (`nt_v8_bequeath`).
+
 A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
 task had not passed when it began. It waits for the jobs that were there before that, and goes before those that
 came later: timers whose time came during a long task, and messages to ports that the task sent. After 100 ms
@@ -524,6 +573,7 @@ list dependencies.
 | Order | Package | Contract | Job |
 |---|---|---|---|
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
+| 1 | `nt.coding` | `engine/coding/legacy.blood` | Text in the encodings older than UTF-8, both ways. The tables come from `tools/gen-encodings.mjs` |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
@@ -946,6 +996,10 @@ Pages under test are mostly the user's own, but they load third-party code, so t
   [Sign-ins](sign-ins.md) has the design and what is built.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the context.
+- A page can replace every function that our JavaScript calls, so what it may not know never gets there.
+  The real head and body of an answer from another site stay in `engine/script/truths.blood`. A `Response`
+  has only a number for them, which the Cache API and service workers hand back. For the same reason each
+  operation checks by itself whose cache, registration or request a number means.
 - V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
   process boundary is the only strong defense. A hostile page can reach the other contexts of its
   process, so contexts that must not trust each other need `--isolation process`.

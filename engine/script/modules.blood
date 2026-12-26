@@ -15,12 +15,14 @@ priv enum ModuleState {
 }
 
 /// How a module script is asked for, which goes for all that it imports.
-@derive(Copy)
 pub struct ModuleFetch {
     pub credentials: nt.net.Credentials
     pub policy: nt.net.ReferrerPolicy
     /// What a worker starts from is asked for by the page that made it. `import()` in it is not.
     pub is_first: bool = false
+    /// Of the script element, for the document's policy. What it imports has the same.
+    pub nonce: str = ""
+    pub by_parser: bool = false
 }
 
 /// The answer to a request for a script.
@@ -74,9 +76,12 @@ pub struct Modules {
     priv imports_open: Vec<OpenImport>
     /// The `link` elements that wait to hear of their modules.
     priv preloads: Vec<(nt.base.NodeRef, u32)>
+    /// The page or worker that made this module worker: what it imports from the start is a resource of
+    /// that one. None once the worker runs.
+    reader: Option<u32>
 }
 
-pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [] } }
+pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [], reader: .None } }
 
 // Specifiers
 
@@ -232,7 +237,7 @@ priv fn add_module(h: Host, url: str, base: nt.net.Url, kind: str, fetch: Module
     let id = h.realm() { mut r =>
         let id = r.modules.rows.len().to_u32()
         r.modules.rows.push(Mod {
-            url: url.clone(), base: base.clone(), fetch, integrity: integrity.clone(), kind: kind.clone(), request: request ?? nt.net.RequestId { raw: 0 }
+            url: url.clone(), base: base.clone(), fetch: fetch.clone(), integrity: integrity.clone(), kind: kind.clone(), request: request ?? nt.net.RequestId { raw: 0 }
             state: .Loading, is_wanted: true, source: "", value: Value { raw: 0 }, problem: .None, thrown: .None, needs_mods: [], linked: false
         })
         if request.is_some() { r.modules.by_url.insert(key_of_module(url, kind), id) }
@@ -268,16 +273,20 @@ priv fn module_at(h: Host, url: str, kind: str, integrity: Option<str>, by: Impo
     let full = nt.net.Url.parse(url, .None) ?? nt.net.Url.blank()
     let hash = integrity ?? h.realm({ mut r => r.modules.hashes.get(url) ?? "" }) ?? ""
     if !kind.is_empty() && !may_read_data(h, url) {
-        let id = add_module(h, url, full, kind, by.fetch, hash, .Some(nt.net.RequestId { raw: 0 }))
+        let id = add_module(h, url, full, kind, by.fetch.clone(), hash, .Some(nt.net.RequestId { raw: 0 }))
         let _ = h.realm({ mut r => r.modules.rows[id.to_u64()].state = .Missing })
         return id
     }
     let request = h.page.with() { mut p =>
         p.request_module(nt.page.ModuleAsk {
-            url: full.clone(), kind: kind.clone(), referrer: by.base.clone(), credentials: by.fetch.credentials, policy: by.fetch.policy, is_late: by.is_late, is_worker: by.is_worker, is_first: by.fetch.is_first
+            url: full.clone(), kind: kind.clone(), referrer: by.base.clone(), credentials: by.fetch.credentials, policy: by.fetch.policy, is_late: by.is_late, is_worker: by.is_worker, is_first: by.fetch.is_first, nonce: by.fetch.nonce.clone(), by_parser: by.fetch.by_parser
         }, node)
     }
-    add_module(h, url, full, kind, by.fetch, hash, .Some(request ?? nt.net.RequestId { raw: 0 }))
+    if request is .Some(id) && h.realm({ mut r => r.modules.reader }) is .Some(.Some(reader)) {
+        let from: nt.net.Initiator = if h.realm({ mut r => r.modules.rows.is_empty() }) == .Some(true) { .Other } else { .Script }
+        let _ = h.page.with({ mut p => p.network().with({ mut s => s.log_for(id, reader, from) }) })
+    }
+    add_module(h, url, full, kind, by.fetch.clone(), hash, .Some(request ?? nt.net.RequestId { raw: 0 }))
 }
 
 /// A script asks for a module that may have been for a `link` alone.
@@ -302,9 +311,9 @@ fn preload_module(h: Host, node: nt.base.NodeRef) needs { Js } {
         if href.is_empty() || !p.fits_media(n) { return Option.None }
         let .Some(url) = nt.net.Url.parse(href, .Some(p.base_url.clone())) else { return Option.None }
         let with_cookies = (attribute(p, n, nt.base.names.CROSSORIGIN) ?? "").eq_ignore_ascii_case("use-credentials")
-        let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n) }
+        let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n), nonce: attribute(p, n, nt.base.names.NONCE) ?? "" }
         let kind = preload_kind(attribute(p, n, nt.base.names.AS) ?? "")
-        Option.Some((url.href(), kind, attribute(p, n, nt.base.names.INTEGRITY), Importer { base: p.asker(), fetch, is_late: true }))
+        Option.Some((url.href(), kind, attribute(p, n, nt.base.names.INTEGRITY), Importer { base: p.asker(), fetch: fetch.clone(), is_late: true }))
     }
     let .Some(.Some((url, wanted, integrity, by))) = move asked else { return }
     let .Some(kind) = wanted else { return queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR }) }
@@ -353,21 +362,21 @@ priv fn retry_missing(h: Host, root: u32, by: Importer, node: nt.base.NodeRef) n
             for i in 0..r.modules.rows[at].needs_mods.len() {
                 let child = r.modules.rows[at].needs_mods[i].to_u64()
                 if r.modules.rows[child].state != .Missing { continue }
-                out.push((id, i, r.modules.rows[child].url.clone(), r.modules.rows[child].kind.clone(), r.modules.rows[at].base.clone(), r.modules.rows[at].fetch))
+                out.push((id, i, r.modules.rows[child].url.clone(), r.modules.rows[child].kind.clone(), r.modules.rows[at].base.clone(), r.modules.rows[at].fetch.clone()))
             }
         }
         out
     } ?? []
     for (id, i, url, kind, base, fetch) in gone {
-        let now = module_at(h, url, kind, .None, Importer { base: base.clone(), fetch, is_late: by.is_late }, node)
+        let now = module_at(h, url, kind, .None, Importer { base: base.clone(), fetch: fetch.clone(), is_late: by.is_late }, node)
         let _ = h.realm({ mut r => r.modules.rows[id.to_u64()].needs_mods[i] = now })
     }
 }
 
 /// Compiles a module whose source is here, and starts to load what it imports.
 priv fn compile(h: Host, id: u32, source: view str, url: str, is_late: bool, node: nt.base.NodeRef) needs { Js } {
-    let .Some((base, fetch)) = h.realm({ mut r => (r.modules.rows[id.to_u64()].base.clone(), r.modules.rows[id.to_u64()].fetch) }) else { return }
-    let by = Importer { base, fetch, is_late }
+    let .Some((base, fetch)) = h.realm({ mut r => (r.modules.rows[id.to_u64()].base.clone(), r.modules.rows[id.to_u64()].fetch.clone()) }) else { return }
+    let by = Importer { base, fetch: fetch.clone(), is_late }
     make_ready(h, main_world(h))
     match try Js.compile_module(main_world(h), source, url) {
         .Ok(value) => {
@@ -478,7 +487,7 @@ pub fn Modules.base_of(m: Modules, id: u32) -> nt.net.Url { m.rows[id.to_u64()].
 pub fn start_module(h: Host, node: nt.base.NodeRef, s: ModuleStart) -> u32 needs { Js } {
     let .Some((page, base)) = h.page.with({ mut p => (p.asker(), p.base_url.clone()) }) else { return 0 }
     let .Some(text) = s.source else {
-        return module_at(h, s.url, "", s.integrity.clone(), Importer { base: page, fetch: s.fetch, is_late: false, is_worker: is_worker(h) }, node)
+        return module_at(h, s.url, "", s.integrity.clone(), Importer { base: page, fetch: s.fetch.clone(), is_late: false, is_worker: is_worker(h) }, node)
     }
     let id = add_module(h, s.url, base, "", s.fetch, "", .None)
     // V8 counts lines from the start of what it compiles, and this puts errors where they are in the file.
@@ -589,7 +598,7 @@ priv fn css_module(h: Host, text: str, url: str) -> Value needs { Js } fails { E
 
 /// The same once more. The value belongs to the first.
 priv fn same_exception(e: Exception) -> Exception {
-    Exception { value: e.value, message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone() }
+    Exception { value: e.value, message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone(), script: e.script }
 }
 
 priv enum Linked {
@@ -678,9 +687,9 @@ priv fn importer(h: Host, referrer: str, page_url: str, page_base: nt.net.Url) -
     if referrer.is_empty() || referrer == page_url && !is_worker(h) { return Importer { base: page_base.clone(), fetch: plain, is_late: true } }
     let found = h.realm() { mut r =>
         for row in r.modules.rows { if row.base.href() == referrer { return Option.Some((row.base.clone(), ModuleFetch { is_first: false, ..row.fetch })) } }
-        if r.modules.bases.contains(referrer) { Option.Some((r.modules.bases.get(referrer) ?? nt.net.Url.blank(), plain)) } else { Option.None }
+        if r.modules.bases.contains(referrer) { Option.Some((r.modules.bases.get(referrer) ?? nt.net.Url.blank(), plain.clone())) } else { Option.None }
     }
-    if found is .Some(.Some((base, fetch))) { return Importer { base: base.clone(), fetch, is_late: true } }
+    if found is .Some(.Some((base, fetch))) { return Importer { base: base.clone(), fetch: fetch.clone(), is_late: true } }
     Importer { base: nt.net.Url.parse(referrer, .None) ?? page_base.clone(), fetch: plain, is_late: true }
 }
 

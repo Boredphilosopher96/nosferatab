@@ -35,7 +35,7 @@ pub enum Turn {
 /// Runs one task, one animation frame or one step of loading, of the page or of one of its frames and workers.
 /// Then frees what scripts let go of.
 pub fn turn(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
-    let result = if h.with_web({ mut w => w.workers.is_empty() && w.subframes.is_empty() }) == .Some(false) { take_turns(h) } else { turn_alone(h) }
+    let result = if h.with_web({ mut w => w.workers.is_empty() && w.subframes.is_empty() }) == .Some(false) || is_fleet_awake(h) { take_turns(h) } else { turn_alone(h) }
     let _ = h.realm({ mut r => r.time.count(result == .Ran) })
     result
 }
@@ -49,6 +49,7 @@ priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.ne
         checkpoint(h)
         result = .Ran
     }
+    tell_evals(h)
     if h.realm({ mut r => !r.missing.is_empty() }) == .Some(true) { note_missing(h) }
     if result == .Ran { end_task(h, task, "load") }
     // The parser keeps ids of open elements, also of those that a script removed.
@@ -66,7 +67,14 @@ priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.ne
 
 priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let clock = std.sys.Clock.now()
-    let later = h.page.with({ mut p => std.mem.take(mut p.later) }) ?? []
+    let at = h.realm() { mut r =>
+        let _ = r.time.read(clock)
+        r.now_ms()
+    } ?? 0.0
+    let later = h.page.with() { mut p =>
+        p.now_ms = at
+        std.mem.take(mut p.later)
+    } ?? []
     compile_ahead(h, later)
     show_frames(h)
     let letters = h.with_web({ mut w => w.inbox.take() }) ?? []
@@ -114,7 +122,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         run_job(h, j)
         return .Ran
     }
-    if hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h) { return .Ran }
+    if hear_storage(h) || hear_databases(h) || hear_resources(h) || settle_fonts(h) || advance_load(h) { return .Ran }
     // Chromium shows what is there while it waits.
     h.look()
     let waits = h.realm({ mut r => r.puts_off_check() }) == .Some(true)
@@ -348,6 +356,8 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
         .ClosePopover { node } => popover_changed(h, node)
         .Interest { turn } => run_interest(h, turn)
         .Answer { news } => run_net_task(h, news)
+        .Refresh => start_refresh(h)
+        .Violation { violation } => tell_violation(h, violation)
         .Animation { about } => {
             let name = h.page.with({ mut p => p.names.intern(match about.told { .Begin => "beginEvent", .End => "endEvent", .Repeat => "repeatEvent" }) })
             let _ = fire(h, .Node { node: about.node }, EVENT, name ?? nt.base.Atom.none(), Init {})
@@ -365,11 +375,11 @@ fn runs_scripts(h: Host) -> bool { h.page.with({ mut p => !p.is_denied(nt.page.N
 
 priv fn window_of(h: Host, world: World) -> Value needs { Js } { wrap_target(h, world, .Window) }
 
-priv fn run_timer(h: Host, tick: Tick) needs { Js } {
+priv fn run_timer(h: Host, tick: Tick) needs { Js, nt.text.Shaper } {
     let shot = h.realm({ mut r => r.timers.fire(r.time.now, tick) })
     let .Some(.Some(s)) = move shot else { return }
-    if s.action.steps {
-        step_again(h)
+    if s.action.by != .Script {
+        if s.action.by == .Spin { step_again(h) } else { run_refresh(h) }
         let _ = h.realm({ mut r => r.timers.finish() })
         return
     }
@@ -392,7 +402,7 @@ priv fn run_timer(h: Host, tick: Tick) needs { Js } {
 }
 
 fn drop_action(a: Action) needs { Js } {
-    if a.source.is_none() && !a.steps { Js.drop_value(a.function) }
+    if a.source.is_none() && a.by == .Script { Js.drop_value(a.function) }
     for v in a.args { Js.drop_value(v) }
 }
 
@@ -401,7 +411,8 @@ fn drop_action(a: Action) needs { Js } {
 pub fn show(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
     read_clock(h)
     begin_moment(h)
-    let _ = h.page.with({ mut p => p.end_frame() })
+    // Before a page is parsed there is nothing that could start to move.
+    let _ = h.page.with({ mut p => if p.ready != .Loading { p.end_frame() } })
 }
 
 /// Like [[show]], for a command that may turn out to change nothing. The styles from before are made
@@ -475,15 +486,24 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
         r.now_ms()
     }
     before_frame(h)
+    // Chromium looks where the selection ends before anything moves, which brings styles up to date.
+    // So what a task changed starts to move in this frame, also with the caret in a field.
+    if picked_range(h) != NO_RANGE { let _ = h.page.with({ mut p => if p.moves() { p.settle_styles() } }) }
     begin_moment(h)
     let happened = h.page.with({ mut p => std.mem.take(mut p.styles.motion.happened) }) ?? []
-    // What scripts ended or canceled themselves is older.
-    if h.page.with({ mut p => p.styles.motion.asked }) == .Some(true) { call_motion(h, 1.0) }
+    // What scripts ended or canceled themselves is older, but not than its start.
+    let begun: u64 = 0
+    while begun < happened.len() && happened[begun].kind is .TransitionRun | .TransitionStart | .AnimationStart { begun += 1 }
+    let rest: Vec<nt.style.Happening> = []
+    while happened.len() > begun { if (try happened.pop()) is .Ok(x) { rest.push(x) } }
+    rest.reverse()
     for x in move happened { send(h, x) }
-    if wants_motion_call(h, true) {
-        call_motion(h, 0.0)
-        call_motion(h, 1.0)
-    }
+    if h.page.with({ mut p => p.styles.motion.asked || p.styles.motion.calls }) == .Some(true) { call_motion(h, 1.0) }
+    // Promises settle before any event of the frame.
+    let has_ended = wants_motion_call(h, true)
+    if has_ended { call_motion(h, 0.0) }
+    for x in move rest { send(h, x) }
+    if has_ended { call_motion(h, 1.0) }
     run_callbacks(h, time ?? 0.0)
     after_frame(h)
     start_lazy_frames(h)
@@ -537,6 +557,7 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
         if first && !canceled {
             u.exception.message = "Uncaught (in promise) ${u.exception.message}"
             keep_problem(h, u.exception)
+            if about is .Some((_, world)) && world.raw != 0 { Js.inspect_error(world, u.exception) }
         }
     }
     Js.drop_value(u.promise)
@@ -566,6 +587,7 @@ pub fn settle_page(h: Host) needs { Js, nt.text.Shaper } {
     for t in tasks { has_script = has_script || t is .RunScript { .. } }
     for t in move tasks { if has_script && t is .Custom { .. } { late.push(t) } else { run_page_task(h, t) } }
     for t in move late { run_page_task(h, t) }
+    tell_barred(h)
 }
 
 // The window's functions
@@ -594,7 +616,9 @@ pub fn loop_members() -> Vec<Member> {
 }
 
 pub fn performance_members() -> Vec<Member> {
-    [method("now", PERFORMANCE_NOW, ""), getter("timeOrigin", PERFORMANCE_ORIGIN)]
+    let t = [method("now", PERFORMANCE_NOW, ""), getter("timeOrigin", PERFORMANCE_ORIGIN)].to_vec()
+    handler_pair(mut t, "resourcetimingbufferfull")
+    t
 }
 
 /// Answers every operation from [[EVENT_OPS]] up.
@@ -685,6 +709,7 @@ priv fn set_timer(c: Call, repeats: bool, args: [Arg], text: view str) needs { J
         let source = if first.handle != 0 && !is_a(first, .Text) { reported_text(c, first) } else { text_of(first, text) }
         // Blink sets no timer for an empty string.
         if source.is_empty() { return Js.ret_number(0.0) }
+        if c.host.page.with({ mut p => p.has_rules() && p.bars_eval() }) == .Some(true) && c.world == main_world(c.host) { return Js.ret_number(0.0) }
         action.source = .Some(source)
     }
     // The delay counts from this call, not from where its task began.
