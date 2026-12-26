@@ -1,0 +1,262 @@
+/// A language and a time zone that a driver chose for a page, as `Emulation.setLocaleOverride` and
+/// `setTimezoneOverride` do.
+///
+/// Chromium changes the defaults of ICU, which belong to the whole process, and V8 keeps a copy for each
+/// isolate. There each browser context has a process of its own. Here contexts share a thread's isolate,
+/// and other threads run at the same time, so any change there would show in pages that didn't ask for it.
+/// An isolate for each such context wouldn't help either: `Intl.DateTimeFormat` reads the time zone of the
+/// process whenever it is not told one. So the pages' own functions are told, by a layer over `Date`,
+/// `Intl` and the `toLocaleString` functions. It is set up only in worlds that need it, before any script
+/// of the page.
+namespace nt.script
+
+/// What the driver chose, or empty for what the system says.
+fn regional_of(h: Host) -> (str, str) { h.page.with({ mut p => (p.emulated.locale.clone(), p.emulated.time_zone.clone()) }) ?? ("", "") }
+
+/// Gives a new world what was chosen before.
+priv fn open_region(h: Host, world: World) needs { Js } {
+    let (locale, zone) = regional_of(h)
+    if !locale.is_empty() { let _ = tell_region(h, world, "locale", locale) }
+    if !zone.is_empty() { let _ = tell_region(h, world, "zone", zone) }
+}
+
+/// False when V8 doesn't know the name. Of a page's worlds, those that have not run a script yet hear of it
+/// in [[make_ready]].
+priv fn tell_region(h: Host, world: World, what: view str, name: view str) -> bool needs { Js } {
+    let known = h.realm({ mut r => match r.worlds.find_index({ w => w.world == world }) { .Some(i) => r.worlds[i].regional, .None => Value { raw: 0 } } }) ?? Value { raw: 0 }
+    if known.raw == 0 {
+        let .Some(made) = run_now(h, world, REGION_SETUP, "", 1) else { return false }
+        known = made
+        let _ = h.realm({ mut r => for i in 0..r.worlds.len() { if r.worlds[i].world == world { r.worlds[i].regional = made } } })
+        // V8 asked for each name that the setup read.
+        let _ = h.realm({ mut r => r.missing.retain({ m => m.world != world }) })
+    }
+    let args = [Js.text(what), Js.text(name)]
+    let this = Js.undefined()
+    let answer = invoke(h, world, known, this, args)
+    let yes = Js.boolean(true)
+    let ok = answer is .Some(v) && Js.same(v, yes)
+    if answer is .Some(v) { Js.drop_value(v) }
+    for a in args { Js.drop_value(a) }
+    Js.drop_value(yes)
+    Js.drop_value(this)
+    ok
+}
+
+/// Sets the language of a page and its workers, or takes it back with an empty name. False for a name that
+/// is none.
+pub fn set_locale(h: Host, name: view str) -> bool needs { Js } { set_region(h, "locale", name) }
+/// The same for the time zone.
+pub fn set_time_zone(h: Host, name: view str) -> bool needs { Js } { set_region(h, "zone", name) }
+
+priv fn set_region(h: Host, what: view str, name: view str) -> bool needs { Js } {
+    let (locale, zone) = regional_of(h)
+    if name == (if what == "zone" { zone } else { locale }) { return true }
+    let worlds = h.realm({ mut r => r.worlds.clone() }) ?? []
+    for i in 0..worlds.len() {
+        // The page's own world says whether the name is right.
+        if i == 0 { make_ready(h, worlds[0].world) } else if !worlds[i].ready { continue }
+        if !tell_region(h, worlds[i].world, what, name) { return false }
+    }
+    let _ = h.page.with({ mut p => if what == "zone" { p.emulated.time_zone = name.to_owned() } else { p.emulated.locale = name.to_owned() } })
+    for w in worker_hosts(h) { let _ = set_region(w, what, name) }
+    true
+}
+
+/// Gives a function that sets `locale` or `zone` and says whether the name is right. All else is native
+/// functions behind proxies, which look and fail as before. Local time comes from Temporal, which knows every
+/// time zone, and the offset is kept for the stretch between two transitions.
+priv const REGION_SETUP: str = r#"(() => {
+'use strict';
+const { apply, construct } = Reflect, { create, defineProperty, getOwnPropertyDescriptor } = Object, D = Date, dp = D.prototype;
+const { DateTimeFormat, NumberFormat } = Intl, canonical = Intl.getCanonicalLocales, T = Temporal, now = D.now, UTC = D.UTC, parseNative = D.parse;
+const instant = T.Instant.fromEpochMilliseconds, floor = Math.floor, abs = Math.abs, match = RegExp.prototype.exec, symbol = Symbol.toPrimitive;
+let locale = '', chosen = '', zone = '', offset = 0, from = 1, to = 0, names = null;
+const plain = f => (self, args = []) => apply(f, self, args);
+const time = plain(dp.getTime), setTime = plain(dp.setTime), native = new WeakMap(), see = plain(native.get);
+
+// Stands in for a function of the page's. `f` gets the native one, `this` and the arguments.
+const cover = (owner, name, f, make) => {
+  const d = owner && getOwnPropertyDescriptor(owner, name);
+  if (!d || typeof d.value !== 'function') return;
+  const handler = { __proto__: null, apply: f };
+  if (make) handler.construct = make;
+  const p = new Proxy(d.value, handler);
+  native.set(p, d.value);
+  defineProperty(owner, name, { ...d, value: p });
+  return p;
+};
+cover(Function.prototype, 'toString', (f, self, args) => apply(f, (typeof self === 'function' && see(native, [self])) || self, args));
+
+// Languages
+
+const supported = NumberFormat.supportedLocalesOf;
+/** The languages to ask for when a page asked for `asked`. Native code gets what is wrong as it is. */
+const localesFor = asked => {
+  if (!locale) return asked;
+  if (asked === undefined) return locale;
+  try { return supported(asked).length ? asked : locale; } catch { return asked; }
+};
+for (const name of ['Collator', 'DateTimeFormat', 'DisplayNames', 'DurationFormat', 'ListFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'Segmenter']) {
+  const C = Intl[name], dates = C === DateTimeFormat;
+  if (!C) continue;
+  const fix = args => { const a = [...args]; a[0] = localesFor(a[0]); if (dates) a[1] = zoned(a[1]); return a; };
+  const p = cover(Intl, name, (f, self, args) => apply(f, self, fix(args)), (f, args, by) => construct(f, fix(args), by));
+  defineProperty(C.prototype, 'constructor', { value: p, writable: true, configurable: true, enumerable: false });
+}
+/** Options for a formatter of dates with the time zone, unless they have one. */
+const zoned = options => {
+  if (!zone || options === null) return options;
+  if (options === undefined) return { __proto__: null, timeZone: zone };
+  return Object(options).timeZone === undefined ? create(Object(options), { timeZone: { value: zone } }) : options;
+};
+const first = (f, self, args) => { const a = [...args]; a[0] = localesFor(a[0]); return apply(f, self, a); };
+const both = (f, self, args) => apply(f, self, [localesFor(args[0]), zoned(args[1])]);
+for (const C of [Number, BigInt]) cover(C.prototype, 'toLocaleString', first);
+for (const name of ['toLocaleLowerCase', 'toLocaleUpperCase']) cover(String.prototype, name, first);
+cover(String.prototype, 'localeCompare', (f, self, args) => locale ? apply(f, self, [args[0], localesFor(args[1]), args[2]]) : apply(f, self, args));
+for (const name of ['Duration', 'PlainDate', 'PlainDateTime', 'PlainMonthDay', 'PlainTime', 'PlainYearMonth', 'ZonedDateTime']) cover(T[name]?.prototype, 'toLocaleString', first);
+for (const owner of [dp, T.Instant.prototype]) for (const name of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) cover(owner, name, both);
+
+// Time zones
+
+const inZone = plain(T.Instant.prototype.toZonedDateTimeISO), next = plain(T.ZonedDateTime.prototype.getTimeZoneTransition);
+const get = (C, name) => plain(getOwnPropertyDescriptor(C.prototype, name).get), msOf = get(T.ZonedDateTime, 'epochMilliseconds'), nsOf = get(T.ZonedDateTime, 'offsetNanoseconds');
+const plainOf = plain(T.ZonedDateTime.prototype.toPlainDateTime), placed = plain(T.PlainDateTime.prototype.toZonedDateTime);
+/** Local time minus UTC at `t`, in ms. */
+const offsetAt = t => {
+  if (t >= from && t < to) return offset;
+  // A transition at `t` itself counts as past.
+  const z = inZone(instant(t), [zone]), before = next(inZone(instant(t < 864e13 ? t + 1 : t), [zone]), ['previous']), after = next(z, ['next']);
+  from = before ? msOf(before) : -Infinity;
+  to = after ? msOf(after) : Infinity;
+  return offset = nsOf(z) / 1e6;
+};
+/** The time at which clocks show `local`. Of two it is the earlier, and in a gap clocks go on as before it. */
+const utcOf = local => {
+  if (!(abs(local) <= 864e13)) return NaN;
+  const t = local - offset;
+  if (t - 864e5 >= from && t + 864e5 < to) return t;
+  return msOf(placed(plainOf(inZone(instant(local), ['UTC'])), [zone, { __proto__: null, disambiguation: 'compatible' }]));
+};
+const zones = { __proto__: null, ut: 1, utc: 1, z: 1, gmt: 1, est: 1, edt: 1, cst: 1, cdt: 1, mst: 1, mdt: 1, pst: 1, pdt: 1 };
+/** Whether a date's text leaves its time zone open, by the rules of V8's date parser. */
+const isLocal = s => {
+  if (apply(match, /^\s*(?:\d{4}|[+-]\d{6})(?:-\d\d(?:-\d\d)?)?(?:T\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?\s*$/, [s])) return !!apply(match, /T[\d:.,]+\s*$/, [s]);
+  let depth = 0, number = false, clock = false;
+  const token = /[a-z]+|\d+|[^]/gi;
+  for (let m; (m = apply(match, token, [s]));) {
+    const w = m[0].toLowerCase();
+    if (w === '(') depth++; else if (w === ')') { if (depth) depth--; } else if (depth) continue;
+    else if (w === ':') clock = true; else if (w >= '0' && w < ':') number = true;
+    else if (number && zones[w] || clock && (w === '+' || w === '-')) return false;
+  }
+  return true;
+};
+const parse = s => {
+  const t = parseNative(s);
+  if (!zone || t !== t || !isLocal(s)) return t;
+  // The system's own time zone must not have a part in it.
+  const utc = parseNative(apply(match, /^\s*[+-]?\d+-\d\d-\d\dT/, [s]) ? s.trim() + 'Z' : s + ' UTC');
+  return utcOf(utc === utc ? utc : t - new D(t).getTimezoneOffset() * 6e4);
+};
+const primitive = v => {
+  const own = v[symbol];
+  if (own !== undefined && own !== null) return apply(own, v, ['default']);
+  for (const name of ['valueOf', 'toString']) {
+    if (typeof v[name] !== 'function') continue;
+    const p = v[name]();
+    if (p === null || typeof p !== 'object' && typeof p !== 'function') return p;
+  }
+  return v;
+};
+const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
+const Page = cover(globalThis, 'Date', (f, self, args) => zone ? shown(now(), 3) : apply(f, self, args), (f, args, by) => {
+  if (!zone || !args.length) return construct(f, args, by);
+  if (args.length > 1) return construct(f, [utcOf(apply(UTC, D, args))], by);
+  let v = args[0];
+  if (isObject(v)) { try { v = time(v); } catch { v = primitive(v); } }
+  return construct(f, [typeof v === 'string' ? parse(v) : v], by);
+});
+defineProperty(dp, 'constructor', { value: Page, writable: true, configurable: true, enumerable: false });
+cover(D, 'parse', (f, self, args) => zone ? parse(`${args[0]}`) : apply(f, self, args));
+
+// A function that reads local time. What isn't a date goes to the native one, which says so.
+const local = (name, f) => cover(dp, name, (g, self, args) => {
+  if (!zone) return apply(g, self, args);
+  let t;
+  try { t = time(self); } catch { return apply(g, self, args); }
+  return t === t ? f(t, self, args) : apply(g, self, args);
+});
+// Calendars repeat after 400 years, which keeps the first and last days that dates can have in reach.
+const scratch = new D(0), cycle = 126227808e5, turns = t => t > 8e15 ? 1 : t < -8e15 ? -1 : 0;
+/** Lets `scratch` show local time, and gives the years to add to it. */
+const settle = t => { const n = turns(t); setTime(scratch, [t + offsetAt(t) - n * cycle]); return n * 400; };
+for (const name of ['Date', 'Day', 'FullYear', 'Hours', 'Milliseconds', 'Minutes', 'Month', 'Seconds']) {
+  const read = plain(dp[`getUTC${name}`]), write = plain(dp[`setUTC${name}`]);
+  local(`get${name}`, name === 'FullYear' ? t => settle(t) + read(scratch) : t => { settle(t); return read(scratch); });
+  if (name === 'Day') continue;
+  cover(dp, `set${name}`, (g, self, args) => {
+    if (!zone) return apply(g, self, args);
+    let t;
+    try { t = time(self); } catch { return apply(g, self, args); }
+    // Reading the arguments can run scripts, which can set other dates.
+    const d = new D(t === t ? t + offsetAt(t) : t);
+    write(d, args);
+    return setTime(self, [utcOf(time(d))]);
+  });
+}
+local('getYear', t => settle(t) + scratch.getUTCFullYear() - 1900);
+cover(dp, 'setYear', (g, self, args) => {
+  if (!zone) return apply(g, self, args);
+  try { time(self); } catch { return apply(g, self, args); }
+  const y = Math.trunc(+args[0]);
+  return y === y ? self.setFullYear(y >= 0 && y <= 99 ? 1900 + y : y) : setTime(self, [NaN]);
+});
+local('getTimezoneOffset', t => -offsetAt(t) / 6e4 || 0);
+
+const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad = (n, w = 2) => `${n}`.padStart(w, '0');
+// V8 asks for the name in a year from 2008 to 2037 that begins on the same day (DateCache::EquivalentTime).
+const named = t => {
+  if (t < 0 || t > 2147483647e3) {
+    t -= turns(t) * cycle;
+    const d = new D(t), y = d.getUTCFullYear(), leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0), start = new D(0);
+    start.setUTCFullYear(y, 0, 1);
+    d.setUTCFullYear(2008 + ((leap ? 1956 : 1967) + (start.getUTCDay() * 12) % 28 + 84 - 2008) % 28);
+    t = time(d);
+  }
+  names ??= new DateTimeFormat(locale || undefined, { timeZone: zone, timeZoneName: 'long' });
+  for (const p of names.formatToParts(t)) if (p.type === 'timeZoneName') return p.value;
+  return zone;
+};
+/** `parts` is 1 for the date, 2 for the time and 3 for both. */
+const shown = (t, parts) => {
+  const ahead = offsetAt(t), m = floor(abs(ahead) / 6e4), more = settle(t), d = scratch, y = more + d.getUTCFullYear(), out = [];
+  if (parts & 1) out.push(`${days[d.getUTCDay()]} ${months[d.getUTCMonth()]} ${pad(d.getUTCDate())} ${y < 0 ? '-' : ''}${pad(abs(y), y < 0 ? 6 : 4)}`);
+  if (parts & 2) out.push(`${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} GMT${ahead < 0 ? '-' : '+'}${pad(floor(m / 60))}${pad(m % 60)} (${named(t)})`);
+  return out.join(' ');
+};
+local('toString', t => shown(t, 3));
+local('toDateString', t => shown(t, 1));
+local('toTimeString', t => shown(t, 2));
+cover(T.Now, 'timeZoneId', (f, self, args) => zone || apply(f, self, args));
+for (const name of ['plainDateISO', 'plainDateTimeISO', 'plainTimeISO', 'zonedDateTimeISO']) cover(T.Now, name, (f, self, args) => apply(f, self, zone && args[0] === undefined ? [zone] : args));
+
+return (what, name) => {
+  try {
+    if (what === 'zone') {
+      // Chromium takes only the names of places, spelled as the list has them.
+      if (name && (!/^[A-Z]/.test(name) || (new DateTimeFormat('en', { timeZone: name }).resolvedOptions().timeZone !== name && inZone(instant(0), [name]).timeZoneId !== name))) return false;
+      chosen = name;
+    } else {
+      const known = name && canonical(name.replaceAll('_', '-'))[0];
+      locale = known && !supported(known).length ? 'en-US' : known;
+    }
+    // Texts of dates name the time zone in the chosen language, so the system's is taken as chosen, too.
+    zone = chosen || locale && new DateTimeFormat('en').resolvedOptions().timeZone;
+    from = 1, to = 0, names = null;
+    return true;
+  } catch { return false; }
+};
+})()"#
