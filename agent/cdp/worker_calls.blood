@@ -1,0 +1,167 @@
+/// Web workers as targets. A session that asked for it with `Target.setAutoAttach` gets a session for
+/// each worker that its page, or its worker, makes. V8 answers most of what comes in there.
+namespace nt.cdp
+
+/// A worker as drivers see it.
+priv struct WorkerTarget {
+    page: u32
+    /// What [[nt.proto.EventKind.WorkerOpened]] calls it.
+    worker: u32
+    /// The worker that made it, or 0.
+    parent: u32
+    id: str
+    /// Of the browser context.
+    context: str
+    url: str
+    ready: bool
+    waits: bool
+}
+
+priv fn worker_info(w: WorkerTarget, attached: bool) -> str {
+    let url = quoted(w.url)
+    "{\"targetId\":\"${w.id}\",\"type\":\"worker\",\"title\":$url,\"url\":$url,\"attached\":$attached,\"canAccessOpener\":false,\"browserContextId\":\"${w.context}\"}"
+}
+
+fn Server.worker_at(s: Server, page: u32, worker: u32) -> Option<u64> { s.workers.find_index({ w => w.page == page && w.worker == worker }) }
+fn Server.worker_named(s: Server, id: view str) -> Option<u64> { s.workers.find_index({ w => w.id == id }) }
+fn Server.is_heard(s: Server, w: WorkerTarget) -> bool { s.sessions.any({ x => x.page == w.page && x.worker == w.worker }) }
+
+/// Has the page tell of its workers if any session wants that, and hold them if any wants to wait.
+fn Server.watch_workers(mut s: Server, page: u32) {
+    let .Some(t) = s.tab_at(page) else { return }
+    let on = s.sessions.any({ x => x.page == page && x.worker == 0 && x.auto_attach })
+    let hold = s.sessions.any({ x => x.page == page && x.worker == 0 && x.auto_attach && x.auto_wait })
+    if s.tabs[t].watched == (on, hold) { return }
+    s.tabs[t].watched = (on, hold)
+    s.command(page, .WatchWorkers { on, hold })
+}
+
+/// Attaches a session that just asked for it to the workers that are there.
+fn Server.attach_workers(mut s: Server, i: u64) {
+    let (page, parent, link) = (s.sessions[i].page, s.sessions[i].worker, s.sessions[i].link)
+    for w in 0..s.workers.len() {
+        let there = s.workers[w].page == page && s.workers[w].parent == parent
+        if there && !s.sessions.any({ x => x.link == link && x.page == page && x.worker == s.workers[w].worker }) { let _ = s.attach_worker(link, w, i) }
+    }
+}
+
+/// Adds a session for a worker and announces it to the session `parent`.
+fn Server.attach_worker(mut s: Server, link: u32, w: u64, parent: u64) -> str {
+    let id = s.make_id('S', s.last_number + 1)
+    let (from, waits) = (s.sessions[parent].number, s.workers[w].waits && s.sessions[parent].auto_wait)
+    let _ = s.open_session(link, s.workers[w].page, id.clone())
+    let k = s.sessions.len() - 1
+    s.sessions[k].worker = s.workers[w].worker
+    s.sessions[k].parent = from
+    let about = worker_info(s.workers[w], true)
+    s.emit(parent, "Target.attachedToTarget", "{\"sessionId\":\"$id\",\"targetInfo\":$about,\"waitingForDebugger\":$waits}")
+    id
+}
+
+fn Server.release_worker(mut s: Server, w: u64) {
+    if !s.workers[w].waits { return }
+    s.workers[w].waits = false
+    s.command(s.workers[w].page, .ReleaseWorker { worker: s.workers[w].worker })
+}
+
+fn Server.worker_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -> Reply fails { Refusal } {
+    let (page, worker, number) = (s.sessions[i].page, s.sessions[i].worker, s.sessions[i].number)
+    let .Some(w) = s.worker_at(page, worker) else { fail refuse_with("Target closed") }
+    if s.workers[w].ready { s.tell_ready(i) }
+    s.sessions[i].awake = true
+    match r.method {
+        "Runtime.runIfWaitingForDebugger" => {
+            s.release_worker(w)
+            ok()
+        }
+        m if is_for_v8(m) => {
+            s.ask(r, link, page, .InspectWorker { worker, session: number, message: std.text.from_utf8_slice(bytes) ?? "" }, .Inspected)
+            .Later
+        }
+        // What a worker asks the network for shows among its page's.
+        "Log.enable" | "Log.disable" | "Log.clear" | "Network.enable" | "Network.disable" | "Inspector.enable" => ok()
+        _ => { fail no_method(r.method) }
+    }
+}
+
+/// Playwright runs nothing in a worker before it knows this. It can only hear of it once it has set up
+/// the session, so that waits for the session's first message.
+fn Server.tell_ready(mut s: Server, i: u64) {
+    if s.sessions[i].told_ready { return }
+    s.sessions[i].told_ready = true
+    s.emit(i, "Inspector.workerScriptLoaded", "{}")
+}
+
+/// Takes in one of the events about workers.
+fn Server.worker_opened(mut s: Server, t: u64, worker: u32, parent: u32, url: str, waits: bool) {
+    s.last_number += 1
+    let page = s.tabs[t].page
+    let id = s.make_id('W', s.last_number)
+    s.workers.push(WorkerTarget { page, worker, parent, id, context: s.tabs[t].context.clone(), url: url.clone(), ready: false, waits })
+    let w = s.workers.len() - 1
+    let about = worker_info(s.workers[w], false)
+    let waited = false
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].discover { s.emit(i, "Target.targetCreated", "{\"targetInfo\":$about}") }
+        if s.sessions[i].page != page || s.sessions[i].worker != parent || !s.sessions[i].auto_attach { continue }
+        waited = waited || s.sessions[i].auto_wait
+        let _ = s.attach_worker(s.sessions[i].link, w, i)
+    }
+    // Nobody will say when it can go on.
+    if !waited { s.release_worker(w) }
+}
+
+fn Server.worker_ready(mut s: Server, w: u64) {
+    s.workers[w].ready = true
+    s.workers[w].waits = false
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].page == s.workers[w].page && s.sessions[i].worker == s.workers[w].worker && s.sessions[i].awake { s.tell_ready(i) }
+    }
+}
+
+/// The worker is gone. Ends its sessions.
+fn Server.drop_worker(mut s: Server, w: u64) {
+    let taken: Result<WorkerTarget, std.NotFound> = try s.workers.remove(w)
+    let .Ok(gone) = move taken else { return }
+    let k: u64 = 0
+    while k < s.sessions.len() {
+        if s.sessions[k].page != gone.page || s.sessions[k].worker != gone.worker {
+            k += 1
+            continue
+        }
+        let (link, session) = (s.sessions[k].link, s.sessions[k].id.clone())
+        let left: Vec<Waiting> = []
+        for x in move std.mem.take(mut s.waiting) {
+            if x.link == link && x.session == session { s.refuse(link, x.id, session, refuse_with("Target closed")) } else { left.push(move x) }
+        }
+        s.waiting = move left
+        s.announce_end(k, gone.id)
+        s.end_session(k)
+    }
+    for i in 0..s.sessions.len() { if s.sessions[i].discover { s.emit(i, "Target.targetDestroyed", "{\"targetId\":\"${gone.id}\"}") } }
+}
+
+/// Tells whoever attached the session of a worker that it ends.
+fn Server.announce_end(mut s: Server, k: u64, target: str) {
+    let (id, parent) = (s.sessions[k].id.clone(), s.sessions[k].parent)
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].number == parent { return s.emit(i, "Target.detachedFromTarget", "{\"sessionId\":\"$id\",\"targetId\":\"$target\"}") }
+    }
+}
+
+/// What a session of a worker leaves behind.
+fn Server.leave_worker(mut s: Server, page: u32, worker: u32, number: u32) {
+    let .Some(w) = s.worker_at(page, worker) else { return }
+    s.command(page, .DetachWorker { worker, session: number })
+    if !s.is_heard(s.workers[w]) { s.release_worker(w) }
+}
+
+/// Drops all workers of a page that is gone.
+fn Server.drop_workers(mut s: Server, page: u32) {
+    // Those that a worker made come after it, and go first.
+    let w = s.workers.len()
+    while w > 0 {
+        w -= 1
+        if s.workers[w].page == page { s.drop_worker(w) }
+    }
+}

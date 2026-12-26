@@ -1,0 +1,116 @@
+/// The workers of a page, as its clients and its console see them. The page's inspector sessions don't
+/// reach into workers, which have runtimes of their own, so [[nt.script.Ears]] listens to them.
+namespace nt.driver
+
+/// More of a worker's address says nothing. A `data:` one holds the whole script.
+priv const MAX_WORKER_URL: u64 = 200
+
+/// A worker that runs.
+priv struct TabWorker {
+    /// Counts up over all documents of the page.
+    number: u32
+    id: nt.script.WorkerId
+    /// The worker that made it, or 0 for the page.
+    parent: u32
+    url: str
+    /// Its script ran.
+    ready: bool
+    waits: bool
+}
+
+pub struct TabWorkers {
+    all: Vec<TabWorker>
+    last: u32
+    /// A client wants to hear of them, and to get each before its script runs.
+    watch: bool
+    hold: bool
+    /// The page's console is kept, and theirs with it.
+    listen: bool
+}
+
+pub fn TabWorkers.new() -> TabWorkers { TabWorkers { all: [], last: 0, watch: false, hold: false, listen: false } }
+
+/// Tells the document that is there what to pass on of its workers.
+fn Browser.tune(b: Browser, i: u64) {
+    let w = b.tabs[i].workers
+    if w.watch || w.listen { nt.script.set_ears(b.tabs[i].host, nt.script.Ears { logs: w.listen, sessions: w.watch, holds: w.hold }) }
+}
+
+/// Follows [[nt.proto.Command.WatchWorkers]].
+fn Browser.watch_workers(mut b: Browser, i: u64, on: bool, hold: bool) needs { std.sys.Clock } {
+    let (was, was_open) = (b.tabs[i].workers.watch, b.tabs[i].workers.watch || b.tabs[i].workers.listen)
+    b.tabs[i].workers.watch = on
+    b.tabs[i].workers.hold = on && hold
+    if !was_open && !on { return }
+    nt.script.set_ears(b.tabs[i].host, nt.script.Ears { logs: b.tabs[i].workers.listen, sessions: on, holds: on && hold })
+    if !on || was { return }
+    // The console may know them already.
+    for k in 0..b.tabs[i].workers.all.len() {
+        b.tell_worker(i, k)
+        if b.tabs[i].workers.all[k].ready { b.tell(b.tabs[i].id, .WorkerReady { worker: b.tabs[i].workers.all[k].number }) }
+    }
+}
+
+priv fn Browser.tell_worker(mut b: Browser, i: u64, k: u64) needs { std.sys.Clock } {
+    let w = b.tabs[i].workers.all[k]
+    let kind = nt.proto.EventKind.WorkerOpened { worker: w.number, parent: w.parent, url: w.url.clone(), waits: w.waits }
+    b.tell(b.tabs[i].id, kind)
+}
+
+fn Browser.worker(b: Browser, i: u64, number: u32) -> nt.script.WorkerId fails { nt.proto.Failure } {
+    for w in b.tabs[i].workers.all { if w.number == number { return w.id } }
+    fail failure("no_worker", "Target closed", "")
+}
+
+/// Takes what the workers had to say, and whether that was anything.
+fn Browser.hear_workers(mut b: Browser, i: u64) -> bool needs { std.sys.Clock } {
+    if !b.tabs[i].workers.watch && !b.tabs[i].workers.listen { return false }
+    let news = nt.script.take_worker_news(b.tabs[i].host)
+    let any = !news.is_empty()
+    for n in move news { b.hear_worker(i, n) }
+    any
+}
+
+priv fn Browser.hear_worker(mut b: Browser, i: u64, move news: nt.script.WorkerNews) needs { std.sys.Clock } {
+    let page = b.tabs[i].id
+    let watch = b.tabs[i].workers.watch
+    match move news {
+        .Opened { worker, parent, url, waits } => {
+            let from: u32 = 0
+            if parent is .Some(p) { for w in b.tabs[i].workers.all { if w.id == p { from = w.number } } }
+            b.tabs[i].workers.last += 1
+            let number = b.tabs[i].workers.last
+            b.tabs[i].workers.all.push(TabWorker { number, id: worker, parent: from, url, ready: false, waits })
+            if watch { b.tell_worker(i, b.tabs[i].workers.all.len() - 1) }
+        }
+        .Began { worker } => {
+            let .Some(k) = b.tabs[i].workers.all.find_index({ w => w.id == worker }) else { return }
+            b.tabs[i].workers.all[k].ready = true
+            b.tabs[i].workers.all[k].waits = false
+            if watch { b.tell(page, .WorkerReady { worker: b.tabs[i].workers.all[k].number }) }
+        }
+        .Closed { worker } => {
+            let .Some(k) = b.tabs[i].workers.all.find_index({ w => w.id == worker }) else { return }
+            let number = b.tabs[i].workers.all[k].number
+            let _ = try b.tabs[i].workers.all.remove(k)
+            if watch { b.tell(page, .WorkerClosed { worker: number }) }
+        }
+        .Said { worker, session: .Some(session), message } => { let _ = worker; b.tell(page, .Inspected { session, message: dated(message) }) }
+        .Said { worker, session: .None, message } => {
+            let at = b.tabs[i].host.realm({ mut r => r.now_ms() }) ?? 0.0
+            let url = ""
+            for w in b.tabs[i].workers.all { if w.id == worker { url = shorten(w.url, MAX_WORKER_URL) } }
+            let _: Result<(), std.json.Bad> = try add_call(mut b.tabs[i].console, message, at, url)
+        }
+    }
+}
+
+/// The document goes, and its workers with it.
+fn Browser.forget_workers(mut b: Browser, i: u64) needs { std.sys.Clock } {
+    let _ = b.hear_workers(i)
+    let page = b.tabs[i].id
+    let gone = std.mem.take(mut b.tabs[i].workers.all)
+    if !b.tabs[i].workers.watch { return }
+    // Those that a worker made come after it.
+    for k in 0..gone.len() { b.tell(page, .WorkerClosed { worker: gone[gone.len() - 1 - k].number }) }
+}

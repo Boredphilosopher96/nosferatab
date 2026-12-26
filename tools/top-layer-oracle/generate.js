@@ -4,7 +4,7 @@
 //     NODE_PATH=$(npm root -g) node tools/top-layer-oracle/generate.js
 //
 // With the path of a browser, it prints what that browser does otherwise than the table says.
-const { chromium } = require('playwright');
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -43,7 +43,8 @@ async function play(page, file, [, html, steps]) {
 
 (async () => {
   const other = process.argv[2];
-  const browser = await chromium.launch(other ? { executablePath: other } : {});
+  if (other) process.env.CHROMIUM = other;
+  const browser = await launch();
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'top-layer-')), 'case.html');
   const [rows, steps] = [[], []];
   for (const c of cases) {

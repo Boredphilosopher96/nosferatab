@@ -18,6 +18,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-external-memory-accounter.h"
 #include "v8-fast-api-calls.h"
 
 using v8::Local;
@@ -81,6 +82,8 @@ struct Method {
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
 };
+// What a call that waits needs of its method.
+struct Quick { uint32_t op, radii; };
 // The nodes of a page, which the host lent with its last answer. They stay as they are while the script
 // runs that got the answer: whatever enters the host or V8 again gives them back first.
 struct Loan {
@@ -186,18 +189,18 @@ struct nt_v8_packet {
   size_t len = 0;
   std::vector<SharedStore> buffers;
   std::vector<v8::CompiledWasmModule *> modules;
+  std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   std::vector<std::unique_ptr<nt_v8_packet>> described;  // what nt_v8_cloner said of objects
   ~nt_v8_packet();
 };
 
-// Calls that answer nothing, kept until the host has to run anyway: a head, then the arguments, for
-// each. The head is `this`, with the number of arguments in `pad` and the operation in `handle`.
+// Calls that answer nothing, kept until the host has to run anyway, in the form of NT_V8_WAITING.
 struct Waiting {
-  static constexpr size_t kArgs = 1024, kText = 16384;
+  static constexpr size_t kRecords = 1024, kText = 16384;
   World *world = nullptr;
   size_t count = 0, text_len = 0;
-  std::unique_ptr<nt_v8_arg[]> args;
+  std::unique_ptr<nt_v8_arg[]> records;
   std::unique_ptr<char[]> text;
 };
 
@@ -239,6 +242,7 @@ struct nt_v8_rt {
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
+  std::vector<Quick> quick;    // by the place of a method
   std::deque<Interface> interfaces;
   WrapperPool wrappers;
   std::vector<Identity *> identities{nullptr};
@@ -251,6 +255,7 @@ struct nt_v8_rt {
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
   bool has_global = false;     // the global object's template is complete
+  v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
