@@ -77,6 +77,23 @@ priv struct Load {
     asked_worker: bool = false
     served: bool = false
     passed: bool = false
+    past: Past
+    /// [[Session.log_for]].
+    reader: Option<u32>
+}
+
+/// What only the log needs.
+@derive(Copy)
+priv struct Past {
+    /// When the first request began and the last redirect was answered.
+    begun: f64
+    turned: f64
+    /// When the network got the current request, which a preflight delays.
+    went: f64
+    encoded: u64
+    decoded: u64
+    /// Another origin didn't agree that the page sees how the request went.
+    hidden: bool
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -107,6 +124,33 @@ pub struct Entry {
     pub cached: bool
     /// A service worker answered.
     pub by_worker: bool = false
+    /// The server said that the cached answer is still good.
+    pub checked: bool
+    /// What the page asked for, before redirects and with the fragment. Empty when it is no server or file.
+    pub asked: str
+    pub by: Initiator
+    pub blocks: bool
+    /// [[Ask.at]].
+    pub at: f64
+    /// When the first request of a chain of redirects began, and when the last of them was answered.
+    pub begun: f64
+    pub turned: f64
+    pub redirects: u32
+    /// `timing` counts from here.
+    pub went: f64
+    pub timing: Timing
+    /// As in [[Head]].
+    pub http: u8
+    /// Size of the body before and after decompression, also of a cached one.
+    pub encoded: u64
+    pub decoded: u64
+    pub encoding: str
+    /// The header `Server-Timing`.
+    pub server_timing: str
+    /// Another origin didn't agree that the page sees more than the beginning and the end.
+    pub hidden: bool
+    /// The page can't read the answer, so its status and type are not for it.
+    pub opaque: bool
 }
 
 /// How many entries stay.
@@ -212,7 +256,7 @@ pub fn Session.start(mut s: Session, move ask: Ask) -> RequestId {
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
-        sent: [], stale: .None, cached: false, keeps: false, copy: []
+        sent: [], stale: .None, cached: false, keeps: false, copy: [], past: Past { begun: -1.0, turned: 0.0, went: 0.0, encoded: 0, decoded: 0, hidden: false }, reader: .None
     })
     id
 }
@@ -365,9 +409,10 @@ fn Session.send_new(mut s: Session) -> bool needs { Fetcher, std.sys.Fs } {
 // The driver's side
 
 /// What has finished since entry `after`, oldest first. Only the last 1000 are kept, for all pages.
-pub fn Session.log(s: Session, after: u64) -> Vec<Entry> {
+/// `owner` picks those of one document.
+pub fn Session.log(s: Session, after: u64, owner: Option<u32> = .None) -> Vec<Entry> {
     let out: Vec<Entry> = []
-    for i in 0..s.log.len() { if s.log.get(i) is .Some(e) && e.number > after { out.push(e.to_owned()) } }
+    for i in 0..s.log.len() { if s.log.get(i) is .Some(e) && e.number > after && (owner ?? e.owner) == e.owner { out.push(e.to_owned()) } }
     out
 }
 
@@ -378,10 +423,19 @@ priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: b
     let url = s.loads[i].url.without_fragment()
     if url.starts_with("data:") && url.len() > 200 { url = "${url[0..std.text.floor_char_boundary(url, 200)]}…" }
     let (status, mime) = match s.loads[i].head { .Some(h) => (h.status, h.mime()), .None => (0u16, "") }
+    let (http, opaque, encoding, server_timing) = match s.loads[i].head {
+        .Some(h) => (h.http, h.access is .Opaque | .OpaqueRedirect, (find_header(h.headers, "content-encoding") ?? "").to_owned(), joined_header(h.headers, "server-timing") ?? "")
+        .None => (0u8, true, "", "")
+    }
+    let past = s.loads[i].past
+    let asked = if s.loads[i].ask.url.is_http() || s.loads[i].ask.url.scheme == "file" { s.loads[i].ask.url.href() } else { "" }
     s.add_entry(Entry {
-        number: 0, owner: s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
+        number: 0, owner: s.loads[i].reader ?? s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
-        ended: s.now, redirected, cached: s.loads[i].cached, by_worker: s.loads[i].served
+        ended: s.now, redirected, cached: s.loads[i].cached, by_worker: s.loads[i].served, checked: past.went >= 0.0 && s.loads[i].cached, asked: move asked, by: s.loads[i].ask.by, blocks: s.loads[i].ask.blocks
+        at: s.loads[i].ask.at, begun: if past.begun < 0.0 { s.now } else { past.begun }, turned: past.turned, redirects: s.loads[i].redirects
+        went: past.went, timing: s.loads[i].timing, http, encoded: past.encoded, decoded: past.decoded, encoding: move encoding
+        server_timing: move server_timing, hidden: past.hidden, opaque
     })
 }
 
@@ -390,6 +444,12 @@ fn Session.add_entry(mut s: Session, move e: Entry) {
     if s.log.len() == MAX_LOG { let _ = s.log.pop_front() }
     e.number = s.logged
     s.log.push_back(move e)
+}
+
+/// Writes a request into the log of another page, which asked for it on behalf of the one that gets the
+/// answer.
+pub fn Session.log_for(mut s: Session, id: RequestId, owner: u32) {
+    if s.find(id) is .Some(i) { s.loads[i].reader = .Some(owner) }
 }
 
 /// Starts or stops the log. Notes cost nothing while it is off.
@@ -441,6 +501,8 @@ pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
             s.loads[i].state = .Ready
         }
         .Fulfill { status, reason, headers, body } => {
+            s.loads[i].past.encoded = body.len()
+            s.loads[i].past.decoded = body.len()
             s.loads[i].body = move body
             s.loads[i].received = 0
             take_head(mut s, i, status, move reason, 0, "", move headers)
@@ -498,6 +560,8 @@ priv fn cause(s: Session, i: u64) -> Origin {
 
 priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if s.loads[i].started < 0.0 { s.loads[i].started = s.now }
+    if s.loads[i].past.begun < 0.0 { s.loads[i].past.begun = s.now }
+    s.loads[i].past.went = -1.0
     let refused = refusal(s.loads[i].ask, s.loads[i].url)
     if !refused.is_empty() {
         note_sent(mut s, i, [])
@@ -505,11 +569,13 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         return
     }
     let agent = USER_AGENT
+    let languages = ""
     let extra: Vec<Header> = []
     let offline = false
     let no_cache = false
     if s.settings_of(s.loads[i].ask.owner) is .Some(x) {
         if !x.user_agent.is_empty() { agent = x.user_agent.clone() }
+        languages = x.languages.clone()
         extra = x.extra_headers.clone()
         offline = x.offline
         no_cache = x.no_cache
@@ -517,7 +583,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     let is_http = s.loads[i].url.is_http()
     let headers: Vec<Header> = []
     if s.loads[i].wire_headers.is_some() { headers = s.loads[i].wire_headers.clone() ?? [] } else if is_http {
-        headers = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent)
+        headers = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent, languages)
         for h in extra { put_header(mut headers, h.name, h.value) }
         for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(headers, h.name).is_none() { headers.push(h.clone()) } }
     }
@@ -545,6 +611,8 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
             .Some(.Ok(f)) => {
                 let kind = if f.charset.is_empty() { f.mime.clone() } else { "${f.mime};charset=${f.charset}" }
                 s.loads[i].received = f.bytes.len()
+                s.loads[i].past.encoded = f.bytes.len()
+                s.loads[i].past.decoded = f.bytes.len()
                 s.loads[i].body = move f.bytes
                 take_head(mut s, i, 200, "OK", 0, "", [Header { name: "Content-Type", value: move kind }])
                 conclude(mut s, i)
@@ -595,6 +663,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire })
     }
     s.loads[i].state = .Sent
+    s.loads[i].past.went = s.now
     let to = Url { credentials: "", ..s.loads[i].url.clone() }.without_fragment()
     if s.loads[i].wire_url is .Some(w) { to = w.clone() }
     Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
@@ -647,6 +716,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
         .Data { id, bytes } => {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state != .Sent || s.loads[i].next.is_some() { return }
+            s.loads[i].past.decoded += bytes.len()
             if s.loads[i].body.len() + bytes.len() > MAX_BODY {
                 Fetcher.cancel(id)
                 give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answer is larger than 1 GB")
@@ -675,6 +745,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             }
             s.loads[i].timing = timing
             s.loads[i].received = received
+            if !s.loads[i].cached { s.loads[i].past.encoded = received }
             if s.loads[i].keeps { store(mut s, i) }
             if !is_safe_method(s.loads[i].ask.method) {
                 // What the server holds has probably changed.
@@ -755,6 +826,8 @@ priv fn serve_stored(mut s: Session, i: u64, e: Stored) {
     s.loads[i].cached = true
     s.loads[i].state = .Sent
     s.loads[i].body = e.body.clone()
+    s.loads[i].past.encoded = e.wire
+    s.loads[i].past.decoded = e.body.len()
     take_head(mut s, i, e.status, e.reason.clone(), e.http, e.remote.clone(), e.headers.clone())
 }
 
@@ -769,7 +842,7 @@ priv fn store(mut s: Session, i: u64) {
         let headers: Vec<Header> = []
         for x in h.headers { if !keeps_out(x.name) { headers.push(x.clone()) } }
         s.contexts[k].cache.put(Stored {
-            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body: move body
+            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body: move body, wire: s.loads[i].received
             vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall), used: 0
         })
     }
@@ -792,6 +865,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let url = s.loads[i].url.clone()
     keep_cookies(mut s, i, headers)
     let foreign = is_foreign(s.loads[i].ask, url, s.loads[i].strayed)
+    if foreign && !allows_timing(s.loads[i].ask, headers) { s.loads[i].past.hidden = true }
     let mode = s.loads[i].ask.mode
     if foreign && mode == .Cors {
         let problem = cors_problem(s.loads[i].ask, headers)
@@ -905,6 +979,11 @@ priv fn announced(head: Option<Head>) -> u64 {
 priv fn follow(mut s: Session, i: u64, next: Url) {
     s.write_log(i, "", true)
     s.loads[i].started = s.now
+    s.loads[i].past.turned = s.now
+    s.loads[i].past.encoded = 0
+    s.loads[i].past.decoded = 0
+    // A document hears nothing of the redirects of others that led to it.
+    if s.loads[i].ask.mode == .Navigate && !same_origin(s.loads[i].url, next) { s.loads[i].past.hidden = true }
     s.loads[i].redirects += 1
     if s.loads[i].redirects > MAX_REDIRECTS {
         give_up(mut s, i, "net::ERR_TOO_MANY_REDIRECTS", "")

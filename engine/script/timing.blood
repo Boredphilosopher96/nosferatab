@@ -23,26 +23,159 @@ priv fn ret_milestones(c: Call) needs { Js } {
     ret_numbers(c, at)
 }
 
+/// Calls `hook` when the network's log has more than `seen` entries.
+@derive(Copy)
+pub struct ResourceHook { world: World, hook: Value, seen: u64 }
+
+priv fn keep_resource_hook(c: Call, args: [Arg]) needs { Js } {
+    let hook = Js.keep(Value { raw: arg(args, 0).handle })
+    let _ = c.host.with_web({ mut w => w.resource_hooks.push(ResourceHook { world: c.world, hook, seen: 0 }) })
+    Js.ret_undefined()
+}
+
+/// Lets scripts that watch their page's requests know that some have ended.
+fn hear_resources(h: Host) -> bool needs { Js } {
+    if h.with_web({ mut w => w.resource_hooks.is_empty() }) != .Some(false) { return false }
+    let logged = h.page.with({ mut p => p.network().with({ mut s => s.logged() }) ?? 0 }) ?? 0
+    let told = h.with_web() { mut w =>
+        let told: Vec<ResourceHook> = []
+        for x in mut w.resource_hooks { if x.seen != logged {
+            x.seen = logged
+            told.push(x)
+        } }
+        told
+    } ?? []
+    for x in told { call_plain(h, x.world, x.hook, []) }
+    !told.is_empty()
+}
+
+/// Turns moments of the system clock, in ms, into page time as scripts see it.
+@derive(Copy)
+priv struct Moments { stepped: bool, origin: u64, now: f64 }
+
+/// Virtual time knows only when the request was made. What follows takes as long as it really took.
+priv fn Moments.of(m: Moments, e: nt.net.Entry, clock: f64) -> f64 {
+    if m.stepped {
+        let at = if e.purpose == .Document { clock - e.ended } else { e.at + clock - e.begun }
+        return std.num.clamp((at * 10.0).floor() / 10.0, 0.0, m.now)
+    }
+    ((clock * 1_000_000.0).to_u64().saturating_sub(m.origin) / 100_000).to_f64() / 10.0
+}
+
+/// `ms` after the network got the request.
+priv fn Moments.phase(m: Moments, e: nt.net.Entry, start: f64, end: f64, ms: f64) -> f64 { std.num.clamp(m.of(e, std.num.max(e.went, e.begun) + ms), start, end) }
+
+priv fn initiator_name(i: nt.net.Initiator) -> view str {
+    match i {
+        .Navigation | .Reload => "navigation", .Link => "link", .Script => "script", .Img => "img", .Css => "css", .Fetch => "fetch"
+        .Xhr => "xmlhttprequest", .Input => "input", .Beacon => "beacon", .Other => "other"
+    }
+}
+
+/// Answers with the number of the log's last entry, and then a list for each request of the page that
+/// has ended since entry `args[0]`. With `args[1]` only the one for the document.
+priv fn ret_resources(c: Call, args: [Arg]) needs { Js } {
+    let after = arg(args, 0).number.to_u64()
+    let wants_document = arg(args, 1).number != 0.0
+    let time = c.host.realm({ mut r => Moments { stepped: r.time.stepped, origin: r.time.origin, now: r.now_ms() } }) ?? Moments { stepped: true, origin: 0, now: 0.0 }
+    let found = c.host.page.with() { mut p =>
+        let owner = p.net_owner
+        p.network().with() { mut s =>
+            let mine: Vec<nt.net.Entry> = []
+            for e in s.log(after, .Some(owner)) {
+                if e.redirected || (e.purpose == .Document) != wants_document { continue }
+                // Like Chromium, it does not tell about files.
+                if wants_document || !e.asked.is_empty() && !e.url.starts_with("file:") { mine.push(e.clone()) }
+            }
+            (s.logged(), mine)
+        }
+    }
+    let (last, entries): (u64, Vec<nt.net.Entry>) = match found { .Some(.Some(x)) => x, _ => (after, []) }
+    let out = [Js.number(last.to_f64())].to_vec()
+    for e in entries { out.push(resource_facts(c, e, time)) }
+    ret_own(Js.array(c.world, out))
+    for v in out { Js.drop_value(v) }
+}
+
+/// The order is that of `FACTS` in the script below.
+priv fn resource_facts(c: Call, e: nt.net.Entry, time: Moments) -> Value needs { Js } {
+    // A request that was given up after its answer began still tells how that went.
+    let is_cut = !e.error.is_empty() && e.status != 0 && e.error == "net::ERR_ABORTED" && e.by != .Xhr
+    // Nor does a page see where a redirect that it follows by itself leads.
+    let fails = !e.error.is_empty() && !is_cut || e.opaque && e.status is 301 | 302 | 303 | 307 | 308
+    let bare = fails || e.hidden
+    let begin = time.of(e, e.begun)
+    let end = std.num.max(time.of(e, e.ended), begin)
+    let t: [f64; 9] = [0.0; 9]
+    let start = begin
+    if !bare {
+        let is_https = e.url.starts_with("https:")
+        let from_cache = e.cached && !e.checked
+        if e.redirects > 0 { start = time.of(e, e.turned) }
+        let connects = e.timing.connect >= 0.0
+        let found = if e.timing.dns >= 0.0 { time.phase(e, start, end, e.timing.dns) } else { start }
+        let connected = if connects { time.phase(e, start, end, std.num.max(e.timing.connect, e.timing.tls)) } else { start }
+        let asked = if from_cache { end } else if e.timing.send >= 0.0 { time.phase(e, start, end, e.timing.send) } else { start }
+        let answered = if from_cache { end } else if e.timing.first_byte >= 0.0 { time.phase(e, start, end, e.timing.first_byte) } else { asked }
+        t = [
+            if e.redirects > 0 { begin } else { 0.0 }, if e.redirects > 0 { start } else { 0.0 }, start, found, found, if !is_https { 0.0 } else if e.timing.tls >= 0.0 { time.phase(e, start, end, e.timing.connect) } else { start }
+            connected, asked, answered
+        ]
+        if !connects { t[3] = start }
+    } else { t[2] = start }
+    // Chromium throws away what a server says in place of a script or sheet.
+    let is_refused = e.status >= 400 && (e.by == .Script || e.by == .Link)
+    let (encoded, decoded) = if bare || is_cut || is_refused { (0u64, 0u64) } else { (e.encoded, e.decoded) }
+    let over_wire = if is_refused { 0u64 } else { e.received }
+    let shown = !fails && !is_cut && !e.opaque
+    let values = [
+        Js.text(e.asked), Js.text(initiator_name(e.by)), Js.number(begin), Js.number(end)
+        Js.array(c.world, []), Js.number(if shown { e.status.to_f64() } else { 0.0 })
+        Js.number(if bare || e.cached && !e.checked { 0.0 } else { 300.0 + over_wire.to_f64() }), Js.number(encoded.to_f64()), Js.number(decoded.to_f64())
+        Js.text(if bare || e.cached { "" } else { match e.http { 10 => "http/1.0", 11 => "http/1.1", 20 => "h2", _ => "" } }), Js.text(if shown { e.mime } else { "" })
+        Js.text(if shown && !bare { e.encoding } else { "" }), Js.boolean(e.blocks), Js.boolean(!bare && e.cached), Js.boolean(e.cached && !e.checked)
+        Js.text(if bare { "" } else { e.server_timing }), Js.number(if bare { 0.0 } else { e.redirects.to_f64() }), Js.boolean(e.by == .Reload)
+    ].to_vec()
+    Js.drop_value(values[4])
+    let times = [Js.number(x) for x in t]
+    values[4] = Js.array(c.world, times)
+    for v in times { Js.drop_value(v) }
+    let out = Js.array(c.world, values)
+    for v in values { Js.drop_value(v) }
+    out
+}
+
 pub const TIMING_SETUP: str = r#"(inside, page) => {
   const key = {};
   const isPage = 'Window' in globalThis;
-  const [reached, tell] = ['__times', '__tell'].map(name => inside[name].bind(inside));
+  const [reached, tell, logged, listen] = ['__times', '__tell', '__resources', '__resourcesHook'].map(name => inside[name].bind(inside));
   const now = () => performance.now();
   const only = (secret, name) => { if (secret !== key) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
   const need = (count, method, type, least = 1) => {
     if (count < least) throw new TypeError(`Failed to execute '${method}' on '${type}': ${least} argument${least > 1 ? 's' : ''} required, but only ${count} present.`);
+  };
+  // How many arguments a function needs. JavaScript also counts those that can be missing.
+  const lengths = (type, all) => {
+    for (const [name, value] of Object.entries(all)) {
+      if (Object.hasOwn(type.prototype, name)) Object.defineProperty(type.prototype[name], 'length', { value, configurable: true });
+    }
   };
   const define = (type, name) => {
     for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
       if (member !== 'constructor') Object.defineProperty(type.prototype, member, { ...d, enumerable: true });
     }
     Object.defineProperty(type.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    lengths(type, { observe: 0 });
+    Object.defineProperty(type, 'length', { value: name === 'PerformanceMark' || name === 'PerformanceObserver' ? 1 : 0, configurable: true });
     Reflect.defineProperty(globalThis, name, { value: type, writable: true, configurable: true, enumerable: false });
   };
   // Gives a type one getter for each fact, and a `toJSON` that lists them behind those of its parent.
   const facts = (type, names, read) => {
     const above = type.prototype.toJSON;
-    for (const name of names) Object.defineProperty(type.prototype, name, { get() { return read(this)[name]; }, configurable: true, enumerable: true });
+    for (const name of names) {
+      const { get } = Object.getOwnPropertyDescriptor({ get [name]() { return read(this)[name]; } }, name);
+      Object.defineProperty(type.prototype, name, { get, configurable: true, enumerable: true });
+    }
     type.prototype.toJSON = { toJSON() {
       const out = above ? above.call(this) : {};
       for (const name of names) out[name] = this[name];
@@ -63,8 +196,9 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     get entryType() { return this.#type; }
     get startTime() { return this.#start; }
     get duration() { return this.#duration; }
-    get navigationId() { return 1; }
+    get navigationId() { this.#name; return isPage ? 1 : 0; }
     toJSON() {
+      this.#name;
       const { name, entryType, startTime, duration, navigationId } = this;
       return { name, entryType, startTime, duration, navigationId };
     }
@@ -76,7 +210,8 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     constructor(name, options) {
       if (!arguments.length) throw new TypeError("Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.");
       name = String(name);
-      if (name in TIMING) throw new DOMException(`Failed to construct 'PerformanceMark': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`, 'SyntaxError');
+      if (isPage && name in TIMING) throw new DOMException(`Failed to construct 'PerformanceMark': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`, 'SyntaxError');
+      if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError("Failed to construct 'PerformanceMark': The provided value is not of type 'PerformanceMarkOptions'.");
       const start = options?.startTime === undefined ? now() : Number(options.startTime);
       if (start < 0) throw new TypeError(`Failed to construct 'PerformanceMark': '${name}' cannot have a negative start time.`);
       super(key, name, 'mark', start, 0);
@@ -96,58 +231,144 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
 
   // When the page got how far, in ms from its start. 0 is not yet.
   const RESPONSE = 0, INTERACTIVE = 1, CONTENT_START = 2, CONTENT_END = 3, LOAD_START = 4, LOAD_END = 5, PAINT = 6;
+  // https://mimesniff.spec.whatwg.org/#minimize-a-supported-mime-type
+  const minimized = mime => {
+    if (/^(application|text)\/((x-)?(java|ecma)script|jscript|livescript|javascript1\.[0-5])$/.test(mime)) return 'text/javascript';
+    if (/^(application|text)\/json$|\+json$/.test(mime)) return 'application/json';
+    if (mime === 'image/svg+xml') return mime;
+    if (/^(application|text)\/xml$|\+xml$/.test(mime)) return 'application/xml';
+    return /^(text\/|image\/(png|apng|jpe?g|pjpeg|gif|webp|avif|bmp|x-xbitmap|x-icon|vnd\.microsoft\.icon|x-png)$|(audio|video)\/(mp4|mpeg|ogg|webm|wav|flac|x-wav|x-m4a|mp3|aac|3gpp)$|application\/(ogg|wasm|pdf|x-mpegurl|vnd\.apple\.mpegurl)$|multipart\/(related|x-mixed-replace)$)/.test(mime) ? mime : '';
+  };
+  // https://w3c.github.io/server-timing/#parse-a-server-timing-header-field
+  const TOKEN = /[!#$%&'*+\-.^_`|~0-9A-Za-z]+/y;
+  const serverTimings = header => {
+    const out = [];
+    let at = 0;
+    const space = () => { while (header[at] === ' ' || header[at] === '\t') at++; };
+    const token = () => { space(); TOKEN.lastIndex = at; const found = TOKEN.exec(header)?.[0] ?? ''; at += found.length; return found; };
+    const string = () => {
+      let value = '';
+      for (at++; at < header.length; at++) {
+        if (header[at] === '"') { at++; return value; }
+        if (header[at] === '\\') at++;
+        value += header[at] ?? '';
+      }
+      return '';
+    };
+    while (at < header.length) {
+      const name = token(), seen = new Map();
+      if (!name) break;
+      for (space(); header[at] === ';'; space()) {
+        at++;
+        const key = token().toLowerCase();
+        if (!key) break;
+        let value = '';
+        space();
+        if (header[at] === '=') { at++; space(); value = header[at] === '"' ? string() : token(); }
+        while (at < header.length && header[at] !== ';' && header[at] !== ',') at++;
+        if (!seen.has(key)) seen.set(key, value);
+      }
+      out.push(new PerformanceServerTiming(key, name, parseFloat(seen.get('dur')) || 0, seen.get('desc') ?? ''));
+      while (at < header.length && header[at] !== ',') at++;
+      at++;
+    }
+    return out;
+  };
+  class PerformanceServerTiming {
+    #name; #duration; #description;
+    constructor(secret, name, duration, description) {
+      only(secret, 'PerformanceServerTiming');
+      this.#name = name;
+      this.#duration = duration;
+      this.#description = description;
+    }
+    get name() { return this.#name; }
+    get duration() { return this.#duration; }
+    get description() { return this.#description; }
+    toJSON() { const { name, duration, description } = this; return { name, duration, description }; }
+  }
+
+  // What `resource_facts` gives. Service workers and early hints are not known here, so their facts are empty.
+  const resourceFacts = ([name, initiatorType, , end, times, responseStatus, transferSize, encodedBodySize, decodedBodySize, nextHopProtocol, mime,
+    contentEncoding, blocks, isCached, isFromCache, serverTiming]) => ({
+    initiatorType, deliveryType: isCached ? 'cache' : '', nextHopProtocol, renderBlockingStatus: blocks ? 'blocking' : 'non-blocking',
+    contentType: minimized(mime), contentEncoding, workerStart: 0, workerRouterEvaluationStart: 0, workerCacheLookupStart: 0, workerMatchedRouterSource: '',
+    workerFinalRouterSource: '', workerMatchedSourceType: '', workerFinalSourceType: '', redirectStart: times[0], redirectEnd: times[1], fetchStart: times[2],
+    domainLookupStart: times[3], domainLookupEnd: times[4], connectStart: times[4], secureConnectionStart: times[5], connectEnd: times[6], requestStart: times[7],
+    responseStart: times[8], firstInterimResponseStart: 0, finalResponseHeadersStart: isFromCache ? 0 : times[8], responseEnd: end,
+    transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: Object.freeze(serverTimings(serverTiming)),
+  });
+  let factsOf;
+  class PerformanceResourceTiming extends PerformanceEntry {
+    #facts;
+    constructor(secret, name, type, start, duration, facts) {
+      only(secret, 'PerformanceResourceTiming');
+      super(key, name, type, start, duration);
+      this.#facts = facts;
+    }
+    static { factsOf = e => e.#facts; }
+  }
+  // A document that came from no server or file.
+  const NOTHING = ['', 'navigation', 0, 0, [0, 0, 0, 0, 0, 0, 0, 0, 0], 200, 0, 0, 0, '', '', '', false, false, false, '', 0, false];
+  facts(PerformanceResourceTiming, Object.keys(resourceFacts(NOTHING)), factsOf);
+  let came;
+  const document_ = () => {
+    if (came) return came;
+    const found = isPage ? logged(0, true)[1] : null, given = found ?? NOTHING;
+    came = resourceFacts(given);
+    came.contentType = page.contentType;
+    came.redirectCount = given[16];
+    came.isReload = given[17];
+    return came;
+  };
   const navigationFacts = () => {
-    const t = reached();
+    const t = reached(), d = document_();
     return {
-      initiatorType: 'navigation', deliveryType: '', nextHopProtocol: '', renderBlockingStatus: 'non-blocking',
-      contentType: page.contentType, contentEncoding: '', workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: 0,
-      domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, secureConnectionStart: 0, connectEnd: 0, requestStart: 0,
-      responseStart: 0, firstInterimResponseStart: 0, finalResponseHeadersStart: 0, responseEnd: t[RESPONSE],
-      transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, responseStatus: 200, serverTiming: [],
       unloadEventStart: 0, unloadEventEnd: 0, domInteractive: t[INTERACTIVE], domContentLoadedEventStart: t[CONTENT_START],
       domContentLoadedEventEnd: t[CONTENT_END], domComplete: t[LOAD_START], loadEventStart: t[LOAD_START], loadEventEnd: t[LOAD_END],
-      type: 'navigate', redirectCount: 0, activationStart: 0, criticalCHRestart: 0, notRestoredReasons: null,
+      type: d.isReload ? 'reload' : 'navigate', redirectCount: d.redirectCount, activationStart: 0, criticalCHRestart: 0, notRestoredReasons: null,
+      confidence: sure ??= new PerformanceTimingConfidence(key),
     };
   };
-  const names = Object.keys(navigationFacts());
-  const shared = names.indexOf('unloadEventStart');
-  class PerformanceResourceTiming extends PerformanceEntry {}
-  facts(PerformanceResourceTiming, names.slice(0, shared), navigationFacts);
+  let sure;
+  class PerformanceTimingConfidence {
+    constructor(secret) { only(secret, 'PerformanceTimingConfidence'); }
+    get randomizedTriggerRate() { return 0.4994798; }
+    get value() { return 'high'; }
+    toJSON() { const { randomizedTriggerRate, value } = this; return { randomizedTriggerRate, value }; }
+  }
   class PerformanceNavigationTiming extends PerformanceResourceTiming {
-    constructor(secret) { only(secret, 'PerformanceNavigationTiming'); super(key, location.href, 'navigation', 0, 0); }
+    constructor(secret) { only(secret, 'PerformanceNavigationTiming'); super(key, location.href, 'navigation', 0, 0, document_()); }
     get duration() { return reached()[LOAD_END]; }
   }
-  facts(PerformanceNavigationTiming, names.slice(shared), navigationFacts);
+  if (isPage) facts(PerformanceNavigationTiming, Object.keys(navigationFacts()), navigationFacts);
   class PerformancePaintTiming extends PerformanceEntry {}
   class VisibilityStateEntry extends PerformanceEntry {}
 
   // The old interface, in ms since 1970. What has not happened is 0.
   const TIMING = {};
-  for (const [name, at] of Object.entries({
-    connectStart: 0, secureConnectionStart: -1, unloadEventEnd: -1, domainLookupStart: 0, domainLookupEnd: 0, responseStart: 0,
-    connectEnd: 0, responseEnd: [RESPONSE], requestStart: 0, domLoading: 0, redirectStart: -1, loadEventEnd: [LOAD_END], domComplete: [LOAD_START],
-    navigationStart: 0, loadEventStart: [LOAD_START], domContentLoadedEventEnd: [CONTENT_END], unloadEventStart: -1, redirectEnd: -1,
-    domInteractive: [INTERACTIVE], fetchStart: 0, domContentLoadedEventStart: [CONTENT_START],
-  })) TIMING[name] = at;
+  for (const name of ('connectStart secureConnectionStart unloadEventEnd domainLookupStart domainLookupEnd responseStart connectEnd responseEnd requestStart ' +
+    'domLoading redirectStart loadEventEnd domComplete navigationStart loadEventStart domContentLoadedEventEnd unloadEventStart redirectEnd domInteractive ' +
+    'fetchStart domContentLoadedEventStart').split(' ')) TIMING[name] = 0;
   Object.setPrototypeOf(TIMING, null);
+  const CAN_BE_MISSING = ['secureConnectionStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'loadEventStart', 'loadEventEnd',
+    'domComplete', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd'];
   const timingFacts = () => {
-    const t = reached(), base = performance.timeOrigin, out = {};
-    for (const name in TIMING) {
-      const at = TIMING[name];
-      out[name] = at === -1 || at[0] >= 0 && !t[at[0]] ? 0 : Math.floor(base + (at === 0 ? 0 : t[at[0]]));
-    }
+    const d = document_(), base = performance.timeOrigin, out = {};
+    const all = { ...d, ...navigationFacts(), navigationStart: 0, domLoading: d.responseEnd };
+    for (const name in TIMING) out[name] = !all[name] && CAN_BE_MISSING.includes(name) ? 0 : Math.floor(base + all[name]);
     return out;
   };
   class PerformanceTiming { constructor(secret) { only(secret, 'PerformanceTiming'); } }
   facts(PerformanceTiming, Object.keys(TIMING), timingFacts);
   class PerformanceNavigation { constructor(secret) { only(secret, 'PerformanceNavigation'); } }
-  facts(PerformanceNavigation, ['type', 'redirectCount'], () => ({ type: 0, redirectCount: 0 }));
+  facts(PerformanceNavigation, ['type', 'redirectCount'], () => ({ type: document_().isReload ? 1 : 0, redirectCount: document_().redirectCount }));
   for (const [name, value] of Object.entries({ TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 })) {
     for (const to of [PerformanceNavigation, PerformanceNavigation.prototype]) Object.defineProperty(to, name, { value, enumerable: true });
   }
 
   // Entries by type, in order of time.
-  const kept = { mark: [], measure: [] };
+  const kept = { mark: [], measure: [], resource: [] };
   const made = {};
   const TYPES = isPage ? ['mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'] : ['mark', 'measure', 'resource'];
   const entriesOf = type => {
@@ -158,6 +379,7 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
       const at = reached()[PAINT];
       return at ? made.paint ??= ['first-paint', 'first-contentful-paint'].map(name => new PerformancePaintTiming(key, name, type, at, 0)) : [];
     }
+    if (type === 'resource') { pull(); return byTime(kept.resource); }
     return Object.hasOwn(kept, type) ? kept[type] : [];
   };
   const byTime = list => list.map((e, i) => [e.startTime, i, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(e => e[2]);
@@ -179,6 +401,34 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     return entry;
   };
 
+  // The requests that have ended since the last look. The first look asks to hear of the next ones.
+  let seen = 0, isListening = false;
+  let size = 250, isFull = false, rest = [], dropped = 0;
+  const pull = () => {
+    if (!isListening) { isListening = true; listen(pull); }
+    const [last, ...found] = logged(seen, false);
+    seen = last;
+    for (const f of found) {
+      const e = new PerformanceResourceTiming(key, f[0], 'resource', f[2], f[3] - f[2], resourceFacts(f));
+      for (const o of observers) if (offer(o, e)) wake();
+      if (!isFull && kept.resource.length < size) kept.resource.push(e);
+      else {
+        rest.push(e);
+        if (!isFull) { isFull = true; setTimeout(makeRoom, 0); }
+      }
+    }
+  };
+  // https://w3c.github.io/resource-timing/#dfn-fire-a-buffer-full-event
+  const makeRoom = () => {
+    while (rest.length) {
+      const before = rest.length;
+      if (kept.resource.length >= size) performance.dispatchEvent(new Event('resourcetimingbufferfull'));
+      while (rest.length && kept.resource.length < size) kept.resource.push(rest.shift());
+      if (rest.length >= before) { dropped += rest.length; rest = []; }
+    }
+    isFull = false;
+  };
+
   class PerformanceObserverEntryList {
     #all;
     constructor(secret, all) { only(secret, 'PerformanceObserverEntryList'); this.#all = all; }
@@ -187,7 +437,7 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     getEntriesByName(name, type) { return this.getEntries().filter(e => e.name === String(name) && (type === undefined || e.entryType === String(type))); }
   }
   class PerformanceObserver {
-    #callback; #mode = ''; #types = new Set(); #records = [];
+    #callback; #mode = ''; #types = new Set(); #records = []; #isNew = true;
     constructor(callback) {
       if (!arguments.length) throw new TypeError("Failed to construct 'PerformanceObserver': 1 argument required, but only 0 present.");
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'.");
@@ -197,7 +447,8 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
       const why = "Failed to execute 'observe' on 'PerformanceObserver': ";
       const { entryTypes, type, buffered } = options ?? {};
       if (entryTypes === undefined && type === undefined) throw new TypeError(why + 'An observe() call must include either entryTypes or type arguments.');
-      if (entryTypes !== undefined && (type !== undefined || buffered !== undefined)) throw new TypeError(why + 'An observe() call must not include both entryTypes and type arguments.');
+      if (entryTypes !== undefined && type !== undefined) throw new TypeError(why + 'An observe() call must not include both entryTypes and type arguments.');
+      if (entryTypes !== undefined && !entryTypes?.[Symbol.iterator] || typeof entryTypes === 'string') throw new TypeError(why + "Failed to read the 'entryTypes' property from 'PerformanceObserverInit': The provided value cannot be converted to a sequence.");
       const mode = entryTypes === undefined ? 'type' : 'entryTypes';
       if (this.#mode && this.#mode !== mode) {
         throw new DOMException(`${why}This ${mode === 'type' ? 'observer' : 'PerformanceObserver'} has performed observe({${this.#mode}:...}, therefore it cannot perform observe({${mode}:...})`, 'InvalidModificationError');
@@ -208,14 +459,21 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
       if (mode === 'entryTypes') this.#types = new Set(wanted);
       else this.#types.add(wanted[0]);
       observers.add(this);
-      if (buffered) {
+      if (wanted.includes('resource')) {
+        // What ended before is only for those who ask.
+        this.#types.delete('resource');
+        pull();
+        this.#types.add('resource');
+      }
+      this.#isNew = true;
+      if (buffered && mode === 'type') {
         this.#records.push(...entriesOf(wanted[0]));
         if (this.#records.length) wake();
       }
       // These come once, when the page is there.
       for (const t of ['navigation', 'paint']) {
         if (!wanted.includes(t) || reached()[LOAD_END]) continue;
-        const early = buffered ? entriesOf(t).length && t === 'paint' : false;
+        const early = buffered && mode === 'type' ? entriesOf(t).length && t === 'paint' : false;
         if (!early) addEventListener('load', () => setTimeout(() => {
           for (const e of entriesOf(t)) if (offer(this, e)) wake();
         }, 0), { once: true });
@@ -231,7 +489,10 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     }
     static deliver(o) {
       const all = o.takeRecords();
-      if (all.length) tell(o.#callback, o, new PerformanceObserverEntryList(key, all));
+      if (!all.length) return;
+      const options = o.#isNew ? { droppedEntriesCount: o.#types.has('resource') ? dropped + rest.length : 0 } : {};
+      o.#isNew = false;
+      tell(o.#callback, o, new PerformanceObserverEntryList(key, all), options);
     }
   }
   const SUPPORTED = Object.freeze(TYPES);
@@ -248,6 +509,7 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     at = String(at);
     for (let i = kept.mark.length; i--;) if (kept.mark[i].name === at) return kept.mark[i].startTime;
     if (at in TIMING) {
+      if (!isPage) throw new TypeError(`Failed to execute 'measure' on 'Performance': When converting a mark name ('${at}') to a timestamp given a name that is a read only attribute in the PerformanceTiming interface, the global object has to be a Window object.`);
       const value = timingFacts()[at];
       if (!value) throw new DOMException(`Failed to execute 'measure' on 'Performance': '${at}' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.`, 'InvalidAccessError');
       return value - timingFacts().navigationStart;
@@ -284,7 +546,7 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
         if (has('start')) start = timeOf(o.start, name);
         else if (has('duration')) start = end - span;
         detail = copied(o.detail);
-      } else if (startOrOptions !== undefined) start = timeOf(String(startOrOptions), name);
+      } else if (startOrOptions != null) start = timeOf(String(startOrOptions), name);
       if (endMark !== undefined) end = timeOf(String(endMark), name);
       end ??= now();
       start ??= 0;
@@ -292,9 +554,9 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     },
     clearMarks(name) { drop('mark', name); },
     clearMeasures(name) { drop('measure', name); },
-    clearResourceTimings() {},
-    setResourceTimingBufferSize() { need(arguments.length, 'setResourceTimingBufferSize', 'Performance'); },
-    getEntries() { return byTime(['navigation', 'visibility-state', 'paint', 'mark', 'measure'].flatMap(entriesOf)); },
+    clearResourceTimings() { pull(); kept.resource = []; },
+    setResourceTimingBufferSize(count) { need(arguments.length, 'setResourceTimingBufferSize', 'Performance'); pull(); size = count >>> 0; },
+    getEntries() { return byTime(['navigation', 'visibility-state', 'paint', 'mark', 'measure', 'resource'].flatMap(entriesOf)); },
     getEntriesByType(type) { need(arguments.length, 'getEntriesByType', 'Performance'); return [...entriesOf(String(type))]; },
     getEntriesByName(name, type) {
       need(arguments.length, 'getEntriesByName', 'Performance');
@@ -306,9 +568,23 @@ pub const TIMING_SETUP: str = r#"(inside, page) => {
     get eventCounts() { return counts ??= new Map(); },
     get memory() { return { totalJSHeapSize: 10000000, usedJSHeapSize: 10000000, jsHeapSizeLimit: 4294967296 }; },
   };
+  const counted = { mark: 1, measure: 1, clearMarks: 0, clearMeasures: 0, getEntriesByName: 1 };
+  for (const name in counted) Object.defineProperty(methods[name], 'length', { value: counted[name], configurable: true });
+  // The rest reads what every object has, so only these need to look at `this`.
+  for (const name of ['mark', 'measure', 'clearMarks', 'clearMeasures', 'clearResourceTimings', 'setResourceTimingBufferSize', 'getEntries', 'getEntriesByType', 'getEntriesByName', 'toJSON']) {
+    const { value } = Object.getOwnPropertyDescriptor(methods, name);
+    const { [name]: checked } = { [name](...args) {
+      if (!(this instanceof Performance)) throw new TypeError('Illegal invocation');
+      return Reflect.apply(value, this, args);
+    } };
+    Object.defineProperty(checked, 'length', { value: value.length, configurable: true });
+    methods[name] = checked;
+  }
+  const handler = Object.getOwnPropertyDescriptor(Performance.prototype, 'onresourcetimingbufferfull');
+  Object.defineProperty(methods, 'onresourcetimingbufferfull', { ...handler, set(f) { pull(); handler.set.call(this, f); } });
   for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(methods))) Object.defineProperty(Performance.prototype, name, d);
   for (const [name, type] of Object.entries({
-    PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming, PerformancePaintTiming,
+    PerformanceEntry, PerformanceServerTiming, PerformanceTimingConfidence, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming, PerformancePaintTiming,
     VisibilityStateEntry, PerformanceTiming, PerformanceNavigation, PerformanceObserverEntryList, PerformanceObserver,
   })) define(type, name);
 }"#
