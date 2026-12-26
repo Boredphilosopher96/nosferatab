@@ -18,7 +18,9 @@
 
 #ifdef __APPLE__
 #include <Security/Security.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include <sys/event.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
@@ -452,18 +454,71 @@ extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 enum { FILTER_PATH = 1, FILTER_GLOBAL_NAME = 2 };
 #endif
 
-int32_t nt_guard_confine(const uint8_t *policy_text, size_t policy_len) {
 #ifdef __APPLE__
-  char *policy = text(policy_text, policy_len), *error = NULL;
-  int result = sandbox_init(policy, 0, &error) == 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
-  if (error) {
-    fprintf(stderr, "nosferatab: sandbox: %s\n", error);
-    sandbox_free_error(error);
+/* What sandbox_init does in one step. Chromium uses these three as well. They are looked up when needed,
+ * so that a system without them falls back to sandbox_init. */
+typedef void *(*compile_fn)(const char *policy, void *params, char **error);
+typedef int (*apply_fn)(void *profile);
+typedef void (*free_fn)(void *profile);
+
+static struct {
+  pthread_t thread;
+  char *policy, *error;
+  void *profile;
+  apply_fn apply;
+  free_fn release;
+  int begun;
+} closing;
+
+static void *translate(void *unused) {
+  (void)unused;
+  void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!lib) return NULL;
+  compile_fn compile = (compile_fn)dlsym(lib, "sandbox_compile_string");
+  closing.apply = (apply_fn)dlsym(lib, "sandbox_apply");
+  closing.release = (free_fn)dlsym(lib, "sandbox_free_profile");
+  if (compile && closing.apply && closing.release) closing.profile = compile(closing.policy, NULL, &closing.error);
+  return NULL;
+}
+#endif
+
+int32_t nt_guard_confine_begin(const uint8_t *policy, size_t policy_len) {
+#ifdef __APPLE__
+  if (closing.begun) return NT_GUARD_FAILED;
+  memset(&closing, 0, sizeof closing);
+  closing.policy = text(policy, policy_len);
+  if (!closing.policy) return NT_GUARD_FAILED;
+  if (pthread_create(&closing.thread, NULL, translate, NULL) != 0) {
+    free(closing.policy);
+    return NT_GUARD_FAILED;
   }
-  free(policy);
-  return result;
+  closing.begun = 1;
+  return NT_GUARD_OK;
 #else
-  (void)policy_text, (void)policy_len;
+  (void)policy, (void)policy_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_confine_end(void) {
+#ifdef __APPLE__
+  if (!closing.begun) return NT_GUARD_FAILED;
+  closing.begun = 0;
+  pthread_join(closing.thread, NULL);
+  int done = 0;
+  if (closing.profile) {
+    done = closing.apply(closing.profile) == 0;
+    closing.release(closing.profile);
+  } else if (!closing.error) {
+    done = sandbox_init(closing.policy, 0, &closing.error) == 0;
+  }
+  if (closing.error) {
+    fprintf(stderr, "nosferatab: sandbox: %s\n", closing.error);
+    sandbox_free_error(closing.error);
+  }
+  free(closing.policy);
+  return done ? NT_GUARD_OK : NT_GUARD_FAILED;
+#else
   return NT_GUARD_UNSUPPORTED;
 #endif
 }

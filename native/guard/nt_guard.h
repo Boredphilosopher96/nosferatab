@@ -55,8 +55,12 @@ void nt_guard_harden(void);
 /* Whether the system keeps foreign libraries and debuggers out of this program, which on macOS depends on
  * how it was signed. */
 int32_t nt_guard_is_hardened(void);
-/* Enters the sandbox with a policy in the language of sandbox-exec, for good. */
-int32_t nt_guard_confine(const uint8_t *policy, size_t policy_len);
+
+/* Translates a policy in the language of sandbox-exec, on a thread of its own because that takes
+ * milliseconds. One at a time. */
+int32_t nt_guard_confine_begin(const uint8_t *policy, size_t policy_len);
+/* Waits for the translation and enters the sandbox with it, for good. */
+int32_t nt_guard_confine_end(void);
 /* Asks the sandbox of this process, without trying: 0 looks up a system service, 1 reads and 2 writes a
  * file, 3 starts a program. */
 int32_t nt_guard_is_denied(int32_t what, const uint8_t *name, size_t name_len);
