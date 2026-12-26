@@ -1,0 +1,167 @@
+/// Reads back a recording that [[Movie]] made: what [[Trace]] noted, and single pictures.
+///
+/// This is no player. It understands the boxes that [[Mp4]] writes and passes over the rest.
+namespace nt.capture
+
+/// A compressed frame: when it appears, and where its bytes are in the file.
+@derive(Copy)
+priv struct Unit { at: u64, from: u64, size: u64, key: bool }
+
+/// From a finished file, or as much as there is of one that ended without warning.
+pub struct Reel {
+    pub width: u32
+    pub height: u32
+    /// The pictures that differ from the one before, in order. Never empty.
+    states: Vec<State>
+    /// What changed from each state to the next, one after the other.
+    changes: Vec<Change>
+    /// From where to where the file holds the decoder configuration, and the frames of the video.
+    config: (u64, u64)
+    units: Vec<Unit>
+}
+
+/// One picture. Equal pictures have equal sums.
+@derive(Copy)
+struct State { at: u64, sum: u64, from: u64, to: u64 }
+@derive(Copy)
+struct Change { cell: u32, hash: u32 }
+
+/// `None` when this is no recording, or one from before there were notes.
+pub fn Reel.read(file: [u8]) -> Option<Reel> {
+    let r = Reel { width: 0, height: 0, states: [], changes: [], config: (0, 0), units: [] }
+    let cells: Vec<u32> = []
+    let at: u64 = 0
+    while next_box(file, at, file.len()) is .Some(b) {
+        if b.name == b"uuid" { r.read_notes(file[b.from..b.to], mut cells) }
+        if b.name == b"moov" { r.config = find_config(file, b) }
+        if b.name == b"moof" { r.read_piece(file, b) }
+        at = b.to
+    }
+    if r.states.is_empty() || r.units.is_empty() || r.config.0 == r.config.1 { return .None }
+    .Some(r)
+}
+
+/// The content of a box, after its name.
+@derive(Copy)
+priv struct Inside { name: [u8; 4], from: u64, to: u64 }
+
+/// The box at `at`, if all of it is there.
+priv fn next_box(b: [u8], at: u64, end: u64) -> Option<Inside> {
+    if at + 8 > end { return .None }
+    let size = number32(b, at)
+    if size < 8 || size > end - at { return .None }
+    .Some(Inside { name: [b[at + 4], b[at + 5], b[at + 6], b[at + 7]], from: at + 8, to: at + size })
+}
+
+/// The box with this name inside another, past the first `skip` bytes.
+priv fn child(b: [u8], of: Inside, skip: u64, name: [u8]) -> Option<Inside> {
+    let at = of.from + skip
+    while next_box(b, at, of.to) is .Some(c) {
+        if c.name == name { return .Some(c) }
+        at = c.to
+    }
+    .None
+}
+
+priv fn number32(b: [u8], at: u64) -> u64 { b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64() }
+
+/// The `avcC` record deep inside `moov`.
+priv fn find_config(b: [u8], moov: Inside) -> (u64, u64) {
+    let found = moov
+    // What stands before the first box: `stsd` counts its entries and `avc1` describes the picture.
+    for (name, skip) in [(b"trak", 0u64), (b"mdia", 0), (b"minf", 0), (b"stbl", 0), (b"stsd", 0), (b"avc1", 8), (b"avcC", 78)] {
+        let .Some(c) = child(b, found, skip, name) else { return (0, 0) }
+        found = c
+    }
+    (found.from, found.to)
+}
+
+/// Notes the frames of one piece, whose bytes lie in the `mdat` after this `moof`.
+priv fn Reel.read_piece(mut r: Reel, b: [u8], moof: Inside) {
+    let .Some(traf) = child(b, moof, 0, b"traf") else { return }
+    let .Some(tfdt) = child(b, traf, 0, b"tfdt") else { return }
+    let .Some(trun) = child(b, traf, 0, b"trun") else { return }
+    if tfdt.to - tfdt.from < 12 || trun.to - trun.from < 12 { return }
+    let at = number32(b, tfdt.from + 4) << 32 | number32(b, tfdt.from + 8)
+    let from = moof.from - 8 + number32(b, trun.from + 8)
+    let row = trun.from + 12
+    while row + 12 <= trun.to {
+        let size = number32(b, row + 4)
+        if from + size > b.len() { return }
+        r.units.push(Unit { at, from, size, key: number32(b, row + 8) & 0x1_0000 == 0 })
+        at = at.wrapping_add(number32(b, row))
+        from += size
+        row += 12
+    }
+}
+
+/// Reads one box of notes. `cells` are the hashes of the last state, for its sum.
+@overflow(wrap)
+fn Reel.read_notes(mut r: Reel, b: [u8], mut cells: Vec<u32>) {
+    if b.len() < 24 || b[0..16] != TRACE_ID { return }
+    if r.states.is_empty() {
+        r.width = number32(b, 16).to_u32()
+        r.height = number32(b, 20).to_u32()
+        if r.width < 2 || r.height < 2 || r.width > MAX_SIDE || r.height > MAX_SIDE { return }
+        cells = Vec.filled(columns(r.width) * columns(r.height), 0u32)
+    }
+    let last = if r.states.is_empty() { State { at: 0, sum: 0, from: 0, to: 0 } } else { r.states[r.states.len() - 1] }
+    let at: u64 = 24
+    while at < b.len() {
+        let s = State { at: last.at + take_varint(b, mut at), sum: last.sum, from: last.to, to: last.to }
+        let done: u64 = 0
+        loop {
+            let step = take_varint(b, mut at)
+            if step == 0 { break }
+            if step > cells.len() - done || at + 4 > b.len() { return }
+            done += step
+            let hash = b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+            at += 4
+            // A sum lets one cell change without looking at the others.
+            s.sum += std.hash.mix64(done << 32 | hash.to_u64()) - std.hash.mix64(done << 32 | cells[done - 1].to_u64())
+            cells[done - 1] = hash
+            r.changes.push(Change { cell: (done - 1).to_u32(), hash })
+        }
+        s.to = r.changes.len()
+        r.states.push(s)
+        last = s
+    }
+}
+
+/// The hashes of all cells in state `k`.
+fn Reel.cells_at(r: Reel, k: u64) -> Vec<u32> {
+    let cells = Vec.filled(columns(r.width) * columns(r.height), 0u32)
+    for c in r.changes.view_of()[0..r.states[k].to] { cells[c.cell.to_u64()] = c.hash }
+    cells
+}
+
+/// 0 past the end, which also ends a note.
+@overflow(wrap)
+priv fn take_varint(b: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let shift: u32 = 0
+    while at < b.len() && shift < 64 {
+        let c = b[at]
+        at += 1
+        v = v | (c & 127).to_u64() << shift
+        if c < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+/// The picture on show at time `at`. `file` is what the reel was read from.
+pub fn Reel.picture_at(r: Reel, file: [u8], at: u64) -> Option<Planes> needs { VideoDecoder } {
+    let key: u64 = 0
+    let end: u64 = 0
+    for i in 0..r.units.len() {
+        if r.units[i].at > at { break }
+        if r.units[i].key { key = i }
+        end = i + 1
+    }
+    let id = VideoDecoder.open(file[r.config.0..r.config.1], r.width, r.height)?
+    defer VideoDecoder.close(id)
+    for u in r.units.view_of()[key..end] { if !VideoDecoder.feed(id, file[u.from..u.from + u.size]) { return .None } }
+    let p = Planes.new(r.width, r.height)
+    if VideoDecoder.picture(id, mut p) { .Some(p) } else { .None }
+}
