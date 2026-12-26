@@ -60,6 +60,7 @@ namespace {
 struct Font {
   sk_sp<SkTypeface> face;
   bool bold, slanted;  // drawn by Skia, because the family has no such face
+  float reach;         // of any glyph from its origin, in font sizes
 };
 
 SkFontMgr *system_fonts() {
@@ -92,13 +93,22 @@ struct Table {
 // Never destroyed, because threads may still draw while the process exits.
 Table<Font> &fonts() { static auto *t = new Table<Font>; return *t; }
 
+// As GLYPH_REACH in engine/paint/strips.blood, or further when the font says that it has wider glyphs,
+// such as a word drawn as one. Skia's own bold and slant add to that.
+float reach_of(const SkTypeface &face) {
+  SkRect r = face.getBounds();
+  return std::max(3.0f, std::max({-r.fLeft, -r.fTop, r.fRight, r.fBottom}) * 1.25f + 0.1f);
+}
 uint32_t number_of(sk_sp<SkTypeface> face, bool bold, bool slanted) {
   if (!face) return 0;
   static std::mutex lock;
   static auto *known = new std::unordered_map<uint64_t, uint32_t>;
   std::lock_guard l(lock);
   uint32_t &id = (*known)[uint64_t(face->uniqueID()) << 2 | uint64_t(bold) << 1 | uint64_t(slanted)];
-  if (!id) id = fonts().add({std::move(face), bold, slanted});
+  if (!id) {
+    float reach = reach_of(*face);
+    id = fonts().add({std::move(face), bold, slanted, reach});
+  }
   return id;
 }
 SkFontStyle font_style(uint32_t weight, float stretch, uint32_t slant) {
@@ -754,19 +764,22 @@ class Cull {
 
  private:
   static SkRect grown(SkRect r, float by) { return r.makeOutset(std::abs(by), std::abs(by)); }
-  // Glyphs reach out of their font size, but not further than GLYPH_REACH in engine/paint/strips.blood.
-  static SkRect glyphs(const uint8_t *p, size_t n) {
+  // Glyphs reach out of their font size.
+  SkRect glyphs(const uint8_t *p, size_t n) {
+    if (word(p, 0) != font_) font_ = word(p, 0), reach_ = nt_sk_font_reach(font_);
     if (n < 6) return SkRect::MakeEmpty();
     float left = number(p, 4), top = number(p, 5), right = left, bottom = top;
     for (size_t i = 6; i < n; i += 3) {
       float x = number(p, i + 1), y = number(p, i + 2);
       left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
     }
-    return grown(SkRect::MakeLTRB(left, top, right, bottom), number(p, 1) * 3.0f);
+    return grown(SkRect::MakeLTRB(left, top, right, bottom), number(p, 1) * reach_);
   }
   const SkCanvas &canvas_;
   SkRect shown_;
   bool moved_ = true;
+  uint32_t font_ = 0;
+  float reach_ = 3;
 };
 
 // Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
@@ -1042,6 +1055,10 @@ uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_
     for (size_t i = 0; i < n; i++) if (settings[i].tag == c.axis) set(c, settings[i].value);
   }
   return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
+}
+float nt_sk_font_reach(uint32_t font) {
+  auto f = fonts().get(font);
+  return f ? f->reach : 3;
 }
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
   auto f = fonts().get(font);

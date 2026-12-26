@@ -33,6 +33,9 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 `claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
 as the engine learns it.
 
+A script that runs for 15 s without a pause is stopped (`script_stopped`). `--script-limit MS` changes that, and 0
+turns it off.
+
 | Tool | Answer |
 |---|---|
 | `open` | Status, title, console errors, failed requests, time to load, ledger |
@@ -43,11 +46,11 @@ as the engine learns it.
 | `layout` | Box model, position, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, and it says what the largest content was and what jumped, how far and why. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
-| `advance` | Moves page time on, for timers and animations. Replies as `act` does |
+| `advance` | Moves page time on, for timers and animations, or jumps to the end of all animations. Replies as `act` does |
 
 `snapshot` is made to be short. Wrappers without a meaning are gone, a name isn't repeated as text, and
 only states that matter are told. Its roles, names and states are Chromium's, so what it calls
@@ -123,6 +126,12 @@ What it needs from us, in order:
 4. **Input and geometry:** `Input.dispatch*`, `DOM.getContentQuads`, `DOM.scrollIntoViewIfNeeded`.
 5. **`Network` and `Fetch`** for `page.route`, then `Page.captureScreenshot`, `Emulation`,
    `Accessibility`, `Page.startScreencast`.
+
+**Where does the time of a test go?** `browser.startTracing(page)` and `browser.stopTracing()` record a
+trace, and the Performance panel of Chrome DevTools opens it. It holds the work of the page's thread:
+parsing, scripts, timers, events, style, layout, paint, V8's samples, layout shifts and the largest
+content. It has no screenshots and no network track. One connection records one page at a time.
+`agent/driver/trace.blood` writes the events.
 
 A command we don't support gets an error that names it, never an empty success. Success is measured
 with a set of ordinary Playwright scripts that must pass on both browsers.
