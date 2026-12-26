@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
-what it costs. It writes only below ./out and uses made-up files, no Keychain and no secrets.
+what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out and uses made-up files, no Keychain and no secrets.
 
     tools/check-sandbox.py out/nosferatab [--online]
 
@@ -109,7 +109,7 @@ if "--online" in sys.argv:
     check("a public server's certificate is accepted", good, said)
 
 if is_mac:
-    # Only tools/sign-mac.sh closes the loader. GitHub's job runs that first, and it fails if signing does.
+    # Only tools/sign-mac.sh closes the loader.
     signature = subprocess.run(["codesign", "--display", "--verbose=4", program], capture_output=True, text=True).stderr
     if re.search(r"flags=\S*\bruntime\b", signature):
         # The loader prints this for a program that accepts orders from its environment. Those could also
@@ -117,7 +117,7 @@ if is_mac:
         r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
         check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
     else:
-        print("--    not signed with tools/sign-mac.sh, so the loader takes orders from outside, and the Keychain is refused")
+        check("the loader takes no orders from outside", False, "the program isn't signed for that; run tools/sign-mac.sh on it first")
     said, good = a.tool("open", url=str(outside / "private.html"))
     check("a file elsewhere stays closed", not good, said)
     said, good = a.tool("open", url="/private/etc/zshrc")
