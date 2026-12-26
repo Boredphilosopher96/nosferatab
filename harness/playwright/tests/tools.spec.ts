@@ -98,3 +98,21 @@ test('text from an input method, and compressed streams', async ({ page }) => {
   })
   expect(said).toEqual(['120,156,75,76,74,78,4,35,0,17,61,3,115', 'abcabcabc'])
 })
+
+test('a picture from the clipboard comes with a paste', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.goto('/account.html')
+  const pasted = page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    const png = await new Promise<Blob>((done) => canvas.toBlob((b) => done(b!)))
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png, 'text/plain': new Blob(['Caption'], { type: 'text/plain' }) })])
+    document.body.dataset.ready = ''
+    return new Promise((done) => document.addEventListener('paste', (e) => {
+      const d = e.clipboardData!
+      done([[...d.types], d.files[0]?.name, d.files[0]?.type])
+    }))
+  })
+  await page.locator('body[data-ready]').waitFor()
+  await page.keyboard.press('Meta+v')
+  expect(await pasted).toEqual([['text/plain', 'Files'], 'image.png', 'image/png'])
+})
