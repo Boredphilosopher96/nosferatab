@@ -40,5 +40,14 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   link=(-Wl,--gc-sections -lfontconfig -lstdc++ -lm -pthread -ldl)
 fi
-clang -O2 -Wall -Wextra -Werror -I"$work" app/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$out"
+program() { # out, flags of the compiler
+  local to=$1
+  shift
+  clang -O2 -Wall -Wextra -Werror "$@" -I"$work" app/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$to"
+}
+# The first program sets one page's world up and writes it down. The second carries that along, so that
+# its pages start from a copy instead (native/v8/nt_v8.h has the details).
+program "$work/first"
+"$work/first" --write-snapshot "$work/snapshot.bin"
+program "$out" "-DNOSFERATAB_SNAPSHOT=\"$work/snapshot.bin\""
 echo "built $out" >&2

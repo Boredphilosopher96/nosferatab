@@ -18,6 +18,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-snapshot.h"
 #include "v8-fast-api-calls.h"
 
 using v8::Local;
@@ -75,6 +76,8 @@ struct Method {
   bool rest;
   double constant;
   char near;  // which answer about the tree a getter gives, see nt_v8_member
+  bool enumerable;  // of a late member
+  bool each;        // the group has a function that makes its members one by one
 };
 // The nodes of a page, which the host lent with its last answer. They stay as they are while the script
 // runs that got the answer: whatever enters the host or V8 again gives them back first.
@@ -90,6 +93,7 @@ struct Interface {
   int32_t parent;
   std::string setup;
   v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
+  bool is_worker = false;      // pages don't have it
   bool has_window = false;     // the global object is one of these, or inherits from it
   uint8_t type = 0;            // the `nodeType` of its nodes
   Method *construct = nullptr;
@@ -116,6 +120,8 @@ struct World {
   v8::Global<v8::Map> held;  // what the global object holds
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
+  uint64_t loaded = 0;      // the groups of late members that are here, one bit each
+  std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
@@ -193,6 +199,14 @@ struct Watch {
   bool stopped = false;
 };
 
+// What nt_v8_snapshot writes: this, a Kept for each interface, and V8's own blob.
+struct Snapshot {
+  uint64_t magic, table;  // of the interfaces that it was made with
+  uint32_t interfaces, dom_exception;
+};
+// `tmpl` and `dom_exception` are places in the blob plus one, or 0.
+struct Kept { uint32_t tmpl, ready; };
+
 struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
@@ -210,6 +224,15 @@ struct nt_v8_rt {
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
+  std::vector<std::vector<Method *>> late;  // by group
+  std::vector<Method *> hidden;
+  int loading = 0;               // groups of late members on their way
+  const Method *late_now = nullptr;  // the late member that scripts are being given
+  bool probe = false;            // is_stand_in asks
+  const Method *probed = nullptr;
+  const Snapshot *snapshot = nullptr;  // what new worlds are copied from
+  v8::StartupData blob = {};           // V8's part of it
+  v8::SnapshotCreator *recorder = nullptr;   // while the snapshot is made
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
