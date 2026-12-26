@@ -12,6 +12,15 @@ pub enum SameSite {
     None
 }
 
+/// The part of the jar that a `Partitioned` cookie is in, after net::CookiePartitionKey.
+@derive(std.Json, Eq, Show)
+pub struct Partition {
+    /// The site of the outermost page, such as `https://example.com`.
+    pub site: str
+    /// Whether another site is between that page and the cookie's own.
+    pub is_crossed: bool
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Cookie {
     pub name: str
@@ -28,6 +37,12 @@ pub struct Cookie {
     pub same_site: SameSite
     /// The order of creation, which decides between cookies with paths of equal length.
     pub made: u64
+    pub partition: Option<Partition> = .None
+}
+
+/// Whether one takes the place of the other.
+priv fn Cookie.is_same(a: Cookie, b: Cookie) -> bool {
+    a.name == b.name && a.domain == b.domain && a.host_only == b.host_only && a.path == b.path && a.partition == b.partition
 }
 
 /// Who caused a request, for `SameSite`.
@@ -74,7 +89,7 @@ pub fn Jar.put(mut j: Jar, move c: Cookie, now_ms: f64) {
     let made = j.made
     for i in 0..j.cookies.len() {
         let old = j.cookies[i]
-        if old.name == c.name && old.domain == c.domain && old.host_only == c.host_only && old.path == c.path {
+        if old.is_same(c) {
             made = old.made
             break
         }
@@ -118,8 +133,8 @@ priv fn domain_matches(host: view str, c: Cookie) -> bool {
 
 /// The `Cookie` header for a request to `url`, or empty. `safe_method` is whether the method only
 /// reads, since another site's form must not post with `Lax` cookies.
-pub fn Jar.header(j: Jar, url: Url, from: Origin, safe_method: bool, now_ms: f64) -> str {
-    j.text(url, now_ms) { c =>
+pub fn Jar.header(j: Jar, url: Url, from: Origin, safe_method: bool, now_ms: f64, partition: Option<Partition> = .None) -> str {
+    j.text(url, now_ms, partition) { c =>
         match from {
             .SameSite => true
             .CrossSiteVisit => c.same_site != .Strict && (safe_method || c.same_site == .None)
@@ -143,21 +158,23 @@ pub fn Jar.sent_to(j: Jar, urls: [Url], now_ms: f64) -> Vec<Cookie> {
 }
 
 /// What `document.cookie` has, as cookies.
-pub fn Jar.script_list(j: Jar, url: Url, now_ms: f64) -> Vec<Cookie> {
-    [j.cookies[i].clone() for i in j.fitting(url, now_ms, { c => !c.http_only })]
+pub fn Jar.script_list(j: Jar, url: Url, now_ms: f64, from: Origin = .SameSite, partition: Option<Partition> = .None) -> Vec<Cookie> {
+    [j.cookies[i].clone() for i in j.fitting(url, now_ms, partition, { c => !c.http_only && (from == .SameSite || c.same_site == .None) })]
 }
 
 /// `document.cookie`.
-pub fn Jar.script_cookies(j: Jar, url: Url, now_ms: f64) -> str { j.text(url, now_ms, { c => !c.http_only }) }
+pub fn Jar.script_cookies(j: Jar, url: Url, now_ms: f64, from: Origin = .SameSite, partition: Option<Partition> = .None) -> str {
+    j.text(url, now_ms, partition, { c => !c.http_only && (from == .SameSite || c.same_site == .None) })
+}
 
 /// The places of the cookies for `url`, in the order in which they are sent.
-priv fn Jar.fitting(j: Jar, url: Url, now_ms: f64, allow: Cookie -> bool) -> Vec<u64> {
+priv fn Jar.fitting(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>, allow: Cookie -> bool) -> Vec<u64> {
     if j.cookies.is_empty() || !url.is_http() { return [] }
     let found: Vec<u64> = []
     for i in 0..j.cookies.len() {
         let c = j.cookies[i]
         if domain_matches(url.host, c) && path_matches(url.path, c.path) && (c.expires ?? now_ms + 1.0) > now_ms
-            && (!c.secure || url.is_trustworthy()) && allow(c) { found.push(i) }
+            && (!c.secure || url.is_trustworthy()) && (c.partition.is_none() || c.partition == partition) && allow(c) { found.push(i) }
     }
     // Longer paths first, then older cookies.
     found.sort_by() { (a: u64, b: u64) -> std.Ordering =>
@@ -168,9 +185,9 @@ priv fn Jar.fitting(j: Jar, url: Url, now_ms: f64, allow: Cookie -> bool) -> Vec
     found
 }
 
-priv fn Jar.text(j: Jar, url: Url, now_ms: f64, allow: Cookie -> bool) -> str {
+priv fn Jar.text(j: Jar, url: Url, now_ms: f64, partition: Option<Partition>, allow: Cookie -> bool) -> str {
     let out = ""
-    for i in j.fitting(url, now_ms, allow) {
+    for i in j.fitting(url, now_ms, partition, allow) {
         let c = j.cookies[i]
         if !out.is_empty() { out.push("; ") }
         if !c.name.is_empty() {
@@ -183,19 +200,19 @@ priv fn Jar.text(j: Jar, url: Url, now_ms: f64, allow: Cookie -> bool) -> str {
 }
 
 /// Takes a `Set-Cookie` header of an answer from `url`.
-pub fn Jar.set_from_header(mut j: Jar, url: Url, text: view str, from: Origin, now_ms: f64) -> bool {
-    let .Some(c) = parse_cookie(url, text, now_ms) else { return false }
+pub fn Jar.set_from_header(mut j: Jar, url: Url, text: view str, from: Origin, now_ms: f64, partition: Option<Partition> = .None) -> bool {
+    let .Some(c) = parse_cookie(url, text, now_ms, partition) else { return false }
     // An embedded stranger can only set cookies that it could also receive.
     if from == .CrossSite && c.same_site != .None { return false }
     j.put_checked(url, move c, now_ms)
 }
 
 /// Assignment to `document.cookie`.
-pub fn Jar.set_from_script(mut j: Jar, url: Url, text: view str, now_ms: f64) -> bool {
-    let .Some(c) = parse_cookie(url, text, now_ms) else { return false }
-    if c.http_only { return false }
+pub fn Jar.set_from_script(mut j: Jar, url: Url, text: view str, now_ms: f64, from: Origin = .SameSite, partition: Option<Partition> = .None) -> bool {
+    let .Some(c) = parse_cookie(url, text, now_ms, partition) else { return false }
+    if c.http_only || from != .SameSite && c.same_site != .None { return false }
     for old in j.cookies {
-        if old.http_only && old.name == c.name && old.domain == c.domain && old.host_only == c.host_only && old.path == c.path { return false }
+        if old.http_only && old.is_same(c) { return false }
     }
     j.put_checked(url, move c, now_ms)
 }
@@ -219,8 +236,8 @@ priv fn trimmed(s: view str) -> view str from { s } {
     s[from..to]
 }
 
-/// Reads a cookie, or says `None` when Chromium refuses it.
-pub fn parse_cookie(url: Url, text: view str, now_ms: f64) -> Option<Cookie> {
+/// Reads a cookie, or says `None` when Chromium refuses it. `partition` is for one that wants to be `Partitioned`.
+pub fn parse_cookie(url: Url, text: view str, now_ms: f64, partition: Option<Partition> = .None) -> Option<Cookie> {
     if !url.is_http() || url.host.is_empty() { return .None }
     let end = text.len()
     for b in std.bytes.of_str(text)[0..end] { if b < 0x20 && b != '\t' || b == 0x7f { return .None } }
@@ -291,6 +308,7 @@ pub fn parse_cookie(url: Url, text: view str, now_ms: f64) -> Option<Cookie> {
     if c.expires is .Some(at_ms) { c.expires = .Some(std.num.min(at_ms, now_ms + MAX_AGE_MS)) }
     if c.secure && !url.is_trustworthy() { return .None }
     if (c.same_site == .None || is_partitioned) && !c.secure { return .None }
+    if is_partitioned { c.partition = partition.clone() }
     let name = std.text.ascii_lower_str(c.name)
     // A nameless cookie must not pass itself off as one with a prefix.
     if c.name.is_empty() { name = std.text.ascii_lower_str(c.value) }

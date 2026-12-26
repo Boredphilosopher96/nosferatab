@@ -17,8 +17,8 @@ pub struct Info {
 /// A message to send on a connection.
 pub struct Outgoing { pub link: u32, pub bytes: std.bytes.Bytes }
 
-/// `is_observed` is what its [[Command.Observe]] last said.
-priv struct Context { number: u32, id: str, link: u32, dispose_on_detach: bool, is_observed: bool }
+/// `is_observed` is what its [[Command.Observe]] last said, and `services` what [[Command.WatchServices]] did.
+priv struct Context { number: u32, id: str, link: u32, dispose_on_detach: bool, is_observed: bool, services: (bool, bool) }
 
 /// A page as drivers see it. Its main frame has the same id.
 priv struct Tab {
@@ -53,6 +53,9 @@ priv struct Tab {
     held: bool
     /// What the last [[nt.proto.Command.WatchWorkers]] said.
     watched: (bool, bool)
+    /// It is a service worker, which has no page, and whether its script ran.
+    is_service: bool
+    ready: bool
 }
 
 /// The request that brought a document has the name of the document, as drivers expect. All others are
@@ -97,6 +100,8 @@ priv struct Session {
     /// Gets the questions of servers for a password.
     asks_login: bool
     patterns: Vec<nt.proto.NetPattern>
+    /// What it knows of the script contexts of its page.
+    contexts: ContextNews
     dom: bool
     /// The nodes whose children this session was sent, with those children.
     shown: Map<u64, Vec<nt.proto.NodeInfo>>
@@ -128,6 +133,8 @@ priv enum Wanted {
     /// its driver while a file is chosen is heard before the command ends.
     Acted
     Blob
+    /// A file that is read with IO.read.
+    Stream
     /// The body of an answer, as text if it is text.
     Body
     /// Those for some URLs only, if given.
@@ -175,6 +182,14 @@ priv enum Wanted {
     Nothing
 }
 
+@derive(Copy, Eq)
+priv enum ContextNews {
+    Unknown
+    Told
+    /// It heard that all of the old document are gone, before V8 says so of each.
+    Cleared
+}
+
 priv enum Edited { Styles, Selector, Rule, Whole }
 
 pub struct Server {
@@ -204,6 +219,8 @@ pub struct Server {
     last_number: u32
     /// The proxy of contexts that name none, and which hosts are reached without it.
     proxy: (str, str)
+    /// What every page says it is, or empty for the usual text.
+    agent: str
     last_page: u32
     last_link: u32
     last_command: u64
@@ -220,10 +237,10 @@ const DEFAULT_CONTEXT: u32 = 1
 pub fn Server.new(move info: Info) -> Server {
     let s = Server {
         info: move info, contexts: [], tabs: [], workers: [], sessions: [], waiting: [], outgoing: [], commands: [], ended: [], worlds: [], documents: [], said_at: 0.0, ahead: 0.0, downloads: [], observes: false
-        tracers: [], streams: [], last_stream: 0, last_number: DEFAULT_CONTEXT, proxy: ("", ""), last_page: 0, last_link: 0, last_command: 0, closing: false, viewing: .None
+        tracers: [], streams: [], last_stream: 0, last_number: DEFAULT_CONTEXT, proxy: ("", ""), agent: "", last_page: 0, last_link: 0, last_command: 0, closing: false, viewing: .None
     }
     let id = s.make_id('C', DEFAULT_CONTEXT)
-    s.contexts.push(Context { number: DEFAULT_CONTEXT, id, link: 0, dispose_on_detach: false, is_observed: false })
+    s.contexts.push(Context { number: DEFAULT_CONTEXT, id, link: 0, dispose_on_detach: false, is_observed: false, services: (false, false) })
     s
 }
 
@@ -266,12 +283,12 @@ pub fn Server.get(mut s: Server, path: view str) -> (u32, str, str) {
     if name.ends_with("/") { name = name[0..name.len() - 1].clone() }
     let json = "application/json"
     match name {
-        "/json/version" => (200, json, "{\"Browser\":\"HeadlessChrome/${s.info.chromium}\",\"Protocol-Version\":\"1.3\",\"User-Agent\":${quoted(user_agent(s.info))},\"V8-Version\":\"${s.info.v8}\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://${s.info.address}/devtools/browser/${s.info.id}\"}")
+        "/json/version" => (200, json, "{\"Browser\":\"HeadlessChrome/${s.info.chromium}\",\"Protocol-Version\":\"1.3\",\"User-Agent\":${quoted(s.user_agent())},\"V8-Version\":\"${s.info.v8}\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://${s.info.address}/devtools/browser/${s.info.id}\"}")
         "/json" | "/json/list" => {
             let out = "["
             for t in s.tabs {
                 if out.len() > 1 { out.push(",") }
-                out.push("{\"id\":\"${t.id}\",\"type\":\"page\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"webSocketDebuggerUrl\":\"ws://${s.info.address}/devtools/page/${t.id}\"}")
+                out.push("{\"id\":\"${t.id}\",\"type\":\"${kind_of(t)}\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"webSocketDebuggerUrl\":\"ws://${s.info.address}/devtools/page/${t.id}\"}")
             }
             out.push("]")
             (200, json, out)
@@ -283,7 +300,9 @@ pub fn Server.get(mut s: Server, path: view str) -> (u32, str, str) {
 priv fn nothing_here() -> (u32, str, str) { (404, "text/plain", "There is nothing at this address.") }
 
 /// Chromium's on macOS, which freezes the system version.
-priv fn user_agent(i: Info) -> str {
+fn Server.user_agent(s: Server) -> str {
+    if !s.agent.is_empty() { return s.agent.clone() }
+    let i = s.info
     let major = i.chromium[0..i.chromium.find(".") ?? i.chromium.len()].clone()
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/$major.0.0.0 Safari/537.36"
 }
@@ -321,7 +340,7 @@ pub fn Server.disconnect(mut s: Server, link: u32) {
 fn Server.open_session(mut s: Server, link: u32, page: u32, move id: str, parent: u32) -> u32 {
     s.last_number += 1
     let number = s.last_number
-    s.sessions.push(Session { id: move id, link, page, worker: 0, parent, number, auto_attach: false, auto_wait: false, awake: false, told_ready: false, waits: false, discover: false, page_events: false, lifecycle: false, network: false, max_post: std.u64.MAX, log: false, fetches: false, asks_login: false, patterns: [], dom: false, shown: Map.new(), css: false, sheets: [], casts: false, downloads: [] })
+    s.sessions.push(Session { id: move id, link, page, worker: 0, parent, number, auto_attach: false, auto_wait: false, awake: false, told_ready: false, waits: false, discover: false, page_events: false, lifecycle: false, network: false, max_post: std.u64.MAX, log: false, fetches: false, asks_login: false, patterns: [], contexts: .Unknown, dom: false, shown: Map.new(), css: false, sheets: [], casts: false, downloads: [] })
     number
 }
 
@@ -339,9 +358,11 @@ fn Server.end_session(mut s: Server, i: u64) {
     for (context, _) in std.mem.take(mut s.sessions[i].downloads) {
         if s.contexts.any({ c => c.number == context }) { s.command_in(context, 0, .Downloads { folder: "", by_guid: false }) }
     }
+    let hears = page == 0 && (attaches || s.sessions[i].discover)
     let _ = try s.sessions.remove(i)
     // The workers' sessions came through this one.
     while s.sessions.find_index({ x => x.worker != 0 && x.parent == number }) is .Some(k) { s.end_session(k) }
+    if hears { s.watch_services() }
     if page == 0 { return }
     if worker != 0 { return s.leave_worker(page, worker, number) }
     if attaches { s.watch_workers(page) }
@@ -443,7 +464,7 @@ priv fn number_or(p: std.json.Cursor, name: str, fallback: f64) -> f64 fails { R
 }
 priv fn count_or(p: std.json.Cursor, name: str, fallback: u32) -> u32 fails { Refusal } {
     let n = number_or(p, name, fallback.to_f64())?
-    if !(n >= 0.0 && n <= 4_294_967_295.0) { fail bad(name) }
+    if !(n >= 0.0 && n <= 4_294_967_295.0) || n.floor() != n { fail bad(name) }
     n.to_u32()
 }
 priv fn flag_or(p: std.json.Cursor, name: str, fallback: bool) -> bool fails { Refusal } {
