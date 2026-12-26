@@ -258,6 +258,31 @@ a time.
 A command we don't support gets an error that names it, never an empty success. Success is measured
 with a set of ordinary Playwright scripts that must pass on both browsers.
 
+### Recordings in a pull request
+
+GitHub plays both kinds of recordings in the text of a pull request: the MP4 files (H.264) of `video` and
+the WebM files (VP8) that Playwright writes with `recordVideo`. A file may have 10 MB in a repository of the
+free plan, and 100 MB in one of a paid plan. GitHub recommends H.264, which plays everywhere.
+
+```js
+const context = await browser.newContext({ recordVideo: { dir: 'videos', size: { width: 1280, height: 720 } } });
+```
+
+Without `size`, Playwright shrinks the video to fit 800x800. The file is complete once the context is closed.
+GitHub's command line uploads it, for whoever may push to the repository. In the body file, the picture's
+line must stand alone, or GitHub shows a link and no player:
+
+```sh
+printf 'The checkout after this change:\n\n![](videos/checkout.webm)\n' > body.md
+gh pr comment 123 --body-file body.md --attach videos/checkout.webm
+```
+
+In Playwright's own test runner, `video: 'retain-on-failure'` records every test and deletes the files of those
+that passed. The browser can't know beforehand which will pass, so this costs as much as `'on'`: in a suite of 27
+short tests, a fifth of the time, most of it in Playwright's video encoder. With `video: 'on-first-retry'` and
+`retries: 1` only tests that failed are recorded, while they run again. What they show is the second try, so a test
+that fails only now and then may pass in its video.
+
 ## Waiting
 
 | Condition | Meaning |
