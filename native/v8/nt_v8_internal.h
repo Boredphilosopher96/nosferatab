@@ -25,17 +25,16 @@ struct World;
 struct Group;
 struct Inspector;
 
-struct Wrapper {
+// What a wrapper's field points to.
+struct Identity {
+  uint32_t iface = 0, id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
+  bool is_node = false;
+};
+struct Wrapper : Identity {
   v8::Global<v8::Object> handle;
   World *world;
-  bool is_node;
-  uint32_t id, extra;  // a node's generation, or an object's interface
-};
-struct Tree {
-  v8::Global<v8::Set> members;  // weak
-  World *world;
-  uint64_t root;
-  uint32_t size;
+  // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
+  Wrapper *next = this, *prev = this;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -50,6 +49,7 @@ struct Method {
   double constant;
 };
 struct Interface {
+  Identity blank;              // of a new object whose constructor has not answered yet
   std::string name;
   int32_t parent;
   std::string setup;
@@ -79,7 +79,6 @@ struct World {
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
-  std::unordered_map<uint64_t, Tree *> trees;
 };
 struct Failure {
   v8::Global<Value> value;
@@ -101,8 +100,10 @@ struct Place { std::string url, function; };
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
-  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
-  std::vector<uint64_t> dead_objects, dead_trees;
+  std::vector<World *> worlds;
+  std::unordered_map<uint64_t, Holders> object_holders;
+  std::vector<uint64_t> dead_objects;
+  std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
   std::deque<Import> imports;
 };
@@ -156,6 +157,7 @@ struct nt_v8_rt {
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
+  std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
   v8::Global<v8::Context> spare;  // for the next world

@@ -168,14 +168,19 @@ NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items,
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
 
 /* Wrappers. A world has one per node or object for as long as scripts can reach it. All wrappers
- * of a tree keep each other alive. Inside a constructor of the same interface, the first of these
+ * of a tree keep each other alive. `root` is the top of the node's tree, which gets a wrapper too,
+ * so that it has one whenever a node of its tree does. Inside a constructor of the same interface, the first of these
  * calls gives the object under construction its identity, so subclasses work. */
-NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root);
+NT_API nt_v8_val nt_v8_wrap_node(nt_v8_rt *, uint32_t world, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API nt_v8_val nt_v8_wrap_object(nt_v8_rt *, uint32_t world, nt_v8_object object);
-/* Only inside a host call, and for the nodes of its group. */
-NT_API void nt_v8_regroup(nt_v8_rt *, const nt_v8_node *nodes, size_t len, nt_v8_node root);
+/* Only inside a host call, and for the nodes of its group: the whole tree that
+ * had `top` as its root is now part of the tree of `root`, another one. */
+NT_API void nt_v8_tree_joined(nt_v8_rt *, nt_v8_node top, nt_v8_node root, uint32_t root_iface);
+/* `nodes` are now a tree of their own with `top` as its root. It can be among them.
+ * `group` is -1 for that of the current host call. */
+NT_API void nt_v8_tree_left(nt_v8_rt *, int64_t group, const nt_v8_node *nodes, size_t len, nt_v8_node top, uint32_t top_iface);
 /* Each moves up to `cap` entries out and returns their number. Repeat until it is 0. */
-NT_API size_t nt_v8_take_dead_trees(nt_v8_rt *, uint32_t group, nt_v8_node *out, size_t cap);
+NT_API size_t nt_v8_take_dead_nodes(nt_v8_rt *, uint32_t group, nt_v8_node *out, size_t cap);
 NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, uint32_t group, nt_v8_object *out, size_t cap);
 
 NT_API nt_v8_val nt_v8_keep(nt_v8_rt *, nt_v8_val);
@@ -193,7 +198,7 @@ NT_API void nt_v8_ret_number(nt_v8_rt *, double);
 NT_API void nt_v8_ret_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 /* The same as returning nt_v8_wrap_*, without making a value. */
-NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root);
+NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
