@@ -1190,8 +1190,8 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kClipRect:
       if (word(p, 4) & 8 && canvas.getTotalMatrix().isScaleTranslate()) clip_outward(canvas, rect_at(p, 0));
-      // The plane inside knows this rectangle, and cuts itself.
-      else if (word(p, 4) & 8 && !canvas.getTotalMatrix().rectStaysRect()) break;
+      // The plane inside knows this rectangle, and cuts itself, unless the clip is one of `clip-path`.
+      else if ((word(p, 4) & 24) == 8 && !canvas.getTotalMatrix().rectStaysRect()) break;
       else canvas.clipRect(rect_at(p, 0), clip_op(word(p, 4)), word(p, 4) & 1);
       break;
     case kClipRRect:
