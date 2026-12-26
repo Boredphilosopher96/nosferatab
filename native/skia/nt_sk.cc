@@ -366,7 +366,7 @@ enum Op : uint32_t {
   kImageTiles = 40, kSheet, kPlane, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 4, 14};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 4, 14};
 bool opens(uint32_t op) { return op == kSave || op == kLayer || op == kFilterLayer || op == kPlane || op == kSheet; }
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
@@ -772,8 +772,8 @@ SkRRect spread_by(const SkRRect &r, float spread) {
 
 void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
   auto f = font_at(p, 0);
-  const Glyphs &g = glyphs_at(p, 3, n);
-  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1), word(p, 0)), fill(word(p, 2)));
+  const Glyphs &g = glyphs_at(p, 5, n);
+  if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1), word(p, 0)), fill(word(p, 2)));
 }
 // As TextPainter::ClipDecorationLine: a line leaves room around the glyphs that it crosses.
 void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
@@ -1132,7 +1132,7 @@ class Reach {
       case kImageTiles: r.add(rect_at(p, 2)); break;
       case kWave: r.add(rect_at(p, 0)); break;
       case kLine: r.add(number(p, 0), number(p, 1)), r.add(number(p, 2), number(p, 3)), r.grow(number(p, 4)); break;
-      case kGlyphs: r.glyphs(p, 3, n, word(p, 0), number(p, 1)); break;
+      case kGlyphs: r.glyphs(p, 5, n, word(p, 0), number(p, 1)), r.r_.offset(number(p, 3), number(p, 4)); break;
       case kFillPath: if ((word(p, 1) & 3) == 2) return false; r.path(p, 2, n); break;
       // A miter reaches four half widths.
       case kStrokePath: r.path(p, 5, n), r.grow(number(p, 0) * 2); break;
@@ -1157,8 +1157,8 @@ class Reach {
     SkFontMetrics m;
     font.getMetrics(&m);
     Reach r;
-    for (size_t i = 3; i < n; i += 3) {
-      float x = number(p, i + 1), y = number(p, i + 2);
+    for (size_t i = 5; i < n; i += 3) {
+      float x = number(p, 3) + number(p, i + 1), y = number(p, 4) + number(p, i + 2);
       r.add(x, y - std::round(-m.fAscent)), r.add(x, y + std::round(m.fDescent));
       if (SkRect ink = font.getBounds(SkGlyphID(word(p, i)), nullptr); !ink.isEmpty()) r.add(ink.makeOffset(x, y));
     }
@@ -1343,7 +1343,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
     case kStrokeRRect: return grown(rect_at(p, 0), number(p, 12) / 2);
     case kImage: return rect_at(p, 5);
     case kImageTiles: return rect_at(p, 2);
-    case kGlyphs: return letters(0, 3);
+    case kGlyphs: return letters(0, 5).makeOffset(number(p, 3), number(p, 4));
     case kShadowGlyphs: return grown(letters(0, 6), 3 * number(p, 5)).makeOffset(number(p, 3), number(p, 4));
     case kLine: {
       SkRect r = SkRect::MakeLTRB(number(p, 0), number(p, 1), number(p, 2), number(p, 3));
@@ -1859,11 +1859,12 @@ SkRect with_letters(const uint8_t *list, size_t words, SkRect bounds) {
     else if (op == kTransform) canvas.concat(matrix_at(p, 0));
     else if (op == kTransform3d || op == kPlane) canvas.concat(matrix3_at(p));
     else if ((op == kClipRect && !(word(p, 4) & 2)) || (op == kClipRRect && !(word(p, 12) & 2))) { if (!clips.back().intersect(m.mapRect(rect_at(p, 0)))) clips.back().setEmpty(); }
-    else if ((op == kGlyphs && n > 5) || (op == kShadowGlyphs && n > 8)) {
-      size_t from = op == kGlyphs ? 3 : 6;
+    else if ((op == kGlyphs && n > 7) || (op == kShadowGlyphs && n > 8)) {
+      size_t from = op == kGlyphs ? 5 : 6;
       float room = 2 * number(p, 1);
       SkRect near = SkRect::MakeLTRB(number(p, from + 1), number(p, from + 2), number(p, n - 2), number(p, n - 1));
       near.sort();
+      if (op == kGlyphs) near.offset(number(p, 3), number(p, 4));
       if (m.isTranslate() && bounds.contains(near.makeOutset(room, room).makeOffset(m.getTranslateX(), m.getTranslateY()))) continue;
       SkRect r = m.mapRect(ink_of(op, p, n));
       if (r.intersect(clips.back())) all.join(r);
