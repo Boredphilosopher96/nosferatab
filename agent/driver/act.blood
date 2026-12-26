@@ -25,7 +25,8 @@ pub fn Try.new(settled: bool) -> Try { Try { at: nt.script.Attempt.new(), unsure
 priv fn gesture_of(c: nt.proto.Command) -> Option<nt.script.Gesture> {
     match c {
         .Click { button, count, .. } => .Some(.Click { button: button_number(.Some(button)), count: std.num.min(std.num.max(count, 1), 3) })
-        .Hover { .. } => .Some(.Hover)
+        // A drag begins with it.
+        .Hover { .. } | .Drag { .. } => .Some(.Hover)
         .Scroll { dx, dy, .. } => .Some(.Scroll { dx, dy })
         .Fill { text, .. } => .Some(.Fill { text: text.clone() })
         _ => .None
@@ -34,14 +35,14 @@ priv fn gesture_of(c: nt.proto.Command) -> Option<nt.script.Gesture> {
 
 priv fn target_of(c: nt.proto.Command) -> Option<view nt.proto.Target> {
     match c {
-        .Click { target, .. } | .Hover { target } | .Scroll { target, .. } | .Fill { target, .. } | .FillSecret { target, .. } => .Some(target)
+        .Click { target, .. } | .Hover { target } | .Drag { target, .. } | .Scroll { target, .. } | .Fill { target, .. } | .FillSecret { target, .. } => .Some(target)
         _ => .None
     }
 }
 
 /// Tries an action once.
 priv fn act(mut b: Browser, page: u32, command: nt.proto.Command, g: nt.script.Gesture, mut tried: Option<Try>) -> Step
-    needs { nt.script.Js, nt.text.Shaper } fails { nt.proto.Failure }
+    needs { nt.script.Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure }
 {
     let h = b.tabs[b.tab(page)?].host
     let t = tried ?? Try.new(false)
@@ -49,21 +50,42 @@ priv fn act(mut b: Browser, page: u32, command: nt.proto.Command, g: nt.script.G
     let .Some(target) = target_of(command) else { return .Done { answer: .Done } }
     // Whatever is there takes a click on a point.
     if target is .Point { x, y } && !(g is .Fill { .. }) {
-        nt.script.gesture_at(h, x, y, g, 0)
+        if command is .Drag { to, .. } { drag_to(b, page, h, x, y, to)? } else { nt.script.gesture_at(h, x, y, g, 0) }
         return .Done { answer: .Done }
     }
-    let .Some(node) = sought(h, target, g is .Fill { .. }, mut t)? else {
+    // It can be in a frame.
+    let own = document_with(h, target)?
+    let .Some(node) = sought(own, target, g is .Fill { .. }, mut t)? else {
         tried = .Some(t)
         return .Soon { within_ms: SECOND_LOOK_MS }
     }
-    match t.at.step(h, g, 0, node) {
-        .Some(.Ok(_)) => .Done { answer: .Done }
+    match t.at.step(own, g, 0, node) {
+        .Some(.Ok(spot)) => {
+            if command is .Drag { to, .. } { drag_to(b, page, h, spot.x, spot.y, to)? }
+            .Done { answer: .Done }
+        }
         .Some(.Err(stuck)) => { fail b.obstacle(page, command, stuck) }
         .None => {
             tried = .Some(t)
             .Later { within_ms: PATIENCE_MS }
         }
     }
+}
+
+priv fn drag_to(b: Browser, page: u32, h: nt.script.Host, x: f64, y: f64, to: nt.proto.Target)
+    needs { nt.script.Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure }
+{
+    let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
+    let point = Option<(f64, f64)>.None
+    if to is .Point { x: left, y: top } { point = .Some((left, top)) } else {
+        // A selector or reference that means nothing shall not begin a drag.
+        let _ = found(document_with(h, to)?.page.with({ mut p => try ref_to(mut p, to) }))?
+    }
+    let done = nt.script.drag_from(h, x, y, point, { from =>
+        let own = (try document_with(from, to)).ok() ?? from
+        (own, (try found(own.page.with({ mut p => try ref_to(mut p, to) }))).ok() ?? none)
+    })
+    if done is .Err(stuck) { fail b.obstacle(page, .Hover { target: to.clone() }, stuck) }
 }
 
 /// The element of an action, which is `NodeId.none()` if it may still come, or nothing if `t` should look
@@ -111,15 +133,18 @@ priv fn by_text(mut p: nt.page.Page, text: str, role: str, to_fill: bool, is_las
 
 /// Says why an action could not be done.
 fn Browser.obstacle(b: Browser, page: u32, command: nt.proto.Command, s: nt.script.Stuck) -> nt.proto.Failure {
-    let what = match target_of(command) { .Some(.Selector { css }) => css.clone(), .Some(.Ref { id, .. }) => "e$id", .Some(.Text { text, role }) => said(text, role), _ => "the element" }
+    let what = match target_of(command) { .Some(.Selector { css }) => css.clone(), .Some(.Ref { id, .. }) => "e$id", .Some(.FrameRef { frame, id, .. }) => "f${frame}e$id", .Some(.Text { text, role }) => said(text, role), _ => "the element" }
     let over = "another element"
     for t in b.tabs {
         if t.id != page { continue }
         if s.why == .Missing && target_of(command) is .Some(.Text { text, role }) {
             if t.host.page.with({ mut p => nothing_says(p, text, role) }) is .Some(f) { return f }
         }
-        if t.host.page.with({ mut p => named(p, s.node) }) is .Some(.Some(n)) { what = move n }
-        if t.host.page.with({ mut p => named(p, s.by) }) is .Some(.Some(n)) { over = move n }
+        for h in nt.script.family(t.host) {
+            let frame = nt.script.frame_number(h)
+            if frame == s.frame && h.page.with({ mut p => named(p, s.node) }) is .Some(.Some(n)) { what = move n }
+            if frame == s.by_frame && h.page.with({ mut p => named(p, s.by) }) is .Some(.Some(n)) { over = move n }
+        }
     }
     match s.why {
         .Missing => failure("not_found", "nothing matches $what", if target_of(command) is .Some(.Selector { css }) { as_text(css) } else { "" })

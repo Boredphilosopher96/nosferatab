@@ -32,6 +32,18 @@ priv struct Active {
 @derive(Copy)
 priv struct Place { parent: nt.base.NodeId, before: nt.base.NodeId }
 
+/// A `<template for>` that fills a marked place. Follows what Chromium 161 was seen to do, not Blink's source.
+@derive(Copy)
+priv struct Patch {
+    /// The node whose child the marker was. It stays the target wherever scripts move it.
+    parent: nt.base.NodeId
+    /// `<?start?>` or `<?marker?>`. Also stands for the template in the stack of open elements.
+    start: nt.base.NodeId
+    /// Content goes in front of this one while it is a child of `parent`, and to its end otherwise.
+    /// The same as `start` for a `<?marker?>`, none for a `<?start?>` without `<?end?>`.
+    end: nt.base.NodeId
+}
+
 priv struct Builder {
     mode: Mode
     /// Where to go on after `Text` or `InTableText`.
@@ -53,13 +65,20 @@ priv struct Builder {
     /// Set while a table's "anything else" rule runs.
     fostering: bool
     scripting: bool
+    is_srcdoc: bool
     shadow_roots: bool
+    /// The open `<template for>`s, the innermost last. Each has an entry in `open` with [[PATCH]].
+    patches: Vec<Patch>
+    /// Patches that the current token closed. Their markers are still there.
+    ended: Vec<Patch>
     table_text: str
     /// Asks the tokenizer to change state.
     next_state: Option<State>
     /// A script whose end tag was just read.
     script: nt.base.NodeId
     script_line: u32
+    /// For [[insert_careful]] and its relatives.
+    extra: Extra
 }
 
 /// Blink's kMaximumHTMLParserDOMTreeDepth. Deeper elements become siblings, so that nobody who walks
@@ -70,8 +89,8 @@ priv fn new_builder(root: nt.base.NodeId, scripting: bool) -> Builder {
     let none = nt.base.NodeId.none()
     Builder {
         mode: .Initial, resume: .Initial, template_modes: [], open: [], active: [], open_p: 0, root, context: .None
-        head: none, body: none, form: none, frameset_ok: true, skip_newline: false, fostering: false, scripting
-        shadow_roots: true, table_text: "", next_state: .None, script: none, script_line: 1
+        head: none, body: none, form: none, frameset_ok: true, skip_newline: false, fostering: false, scripting, is_srcdoc: false
+        shadow_roots: true, patches: [], ended: [], table_text: "", next_state: .None, script: none, script_line: 1, extra: no_extra()
     }
 }
 
@@ -89,6 +108,9 @@ priv fn pop(mut b: Builder) {
     let n = b.open.len()
     if n == 0 { return }
     if is_html(b.open[n - 1], nt.base.names.P) { b.open_p -= 1 }
+    if b.open[n - 1].facts & PATCH != 0 {
+        if (try b.patches.pop()).ok() is .Some(x) { b.ended.push(x) }
+    }
     b.open.truncate(n - 1)
 }
 
@@ -159,11 +181,12 @@ priv fn any_in_scope(b: Builder, facts: u32, ends: u32) -> bool {
     false
 }
 
+/// Not for the element that a stream was given, which only stands for the root of a fragment.
 priv fn node_in_scope(b: Builder, node: nt.base.NodeId) -> bool {
     let i = b.open.len()
     while i > 0 {
         i -= 1
-        if b.open[i].node == node { return true }
+        if b.open[i].node == node && i > 0 { return true }
         if b.open[i].facts & SCOPE != 0 { return false }
     }
     false
@@ -210,7 +233,16 @@ priv fn adjusted_top(b: Builder) -> Open {
 
 // Inserting nodes
 
-priv fn facts_of(name: nt.base.Atom, ns: nt.dom.Ns, attrs: [nt.dom.Attr]) -> u32 {
+priv fn facts_of(d: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom, ns: nt.dom.Ns) -> u32 {
+    if ns != .MathMl { return facts_with(name, ns, "") }
+    match d.attr(node, nt.base.names.ENCODING) {
+        .Some(encoding) => facts_with(name, ns, encoding)
+        .None => facts_with(name, ns, "")
+    }
+}
+
+/// `encoding` is that attribute of the element, which matters in MathML.
+priv fn facts_with(name: nt.base.Atom, ns: nt.dom.Ns, encoding: view str) -> u32 {
     match ns {
         .Html => known_tag(name).facts
         .Svg => {
@@ -219,14 +251,21 @@ priv fn facts_of(name: nt.base.Atom, ns: nt.dom.Ns, attrs: [nt.dom.Attr]) -> u32
         .MathMl => {
             if name == nt.base.names.MI || name == nt.base.names.MO || name == nt.base.names.MN || name == nt.base.names.MS || name == nt.base.names.MTEXT { return SPECIAL | SCOPE | MATH_TEXT_POINT }
             if name != nt.base.names.ANNOTATION_XML { return 0 }
-            for i in 0..attrs.len() {
-                let value = attrs[i].value
-                if attrs[i].name == nt.base.names.ENCODING && (eq_ignore_case(value, "text/html") || eq_ignore_case(value, "application/xhtml+xml")) { return SPECIAL | SCOPE | HTML_POINT }
-            }
+            if eq_ignore_case(encoding, "text/html") || eq_ignore_case(encoding, "application/xhtml+xml") { return SPECIAL | SCOPE | HTML_POINT }
             SPECIAL | SCOPE
         }
         .Other => 0
     }
+}
+
+/// Where the next child of an open element goes. An open patch is always the innermost one when the parser
+/// inserts into it, since all others are below its template on the stack.
+@inline priv fn place_in(b: Builder, d: nt.dom.Doc, o: Open) -> Place {
+    if o.facts & PATCH != 0 && b.patches.len() > 0 {
+        let end = b.patches[b.patches.len() - 1].end
+        if !end.is_none() && d.node(end).parent == o.into { return Place { parent: o.into, before: end } }
+    }
+    Place { parent: o.into, before: nt.base.NodeId.none() }
 }
 
 /// Where a node goes that belongs to `parent`'s table but may not be in it.
@@ -235,12 +274,13 @@ priv fn foster_place(b: Builder, d: nt.dom.Doc) -> Place {
     let table = last_named(b, nt.base.names.TABLE)
     let template = last_named(b, nt.base.names.TEMPLATE)
     if template is .Some(i) {
-        if table.is_none() || (table ?? 0) < i { return Place { parent: b.open[i].into, before: none } }
+        if table.is_none() || (table ?? 0) < i { return place_in(b, d, b.open[i]) }
     }
     let .Some(at) = table else { return Place { parent: b.open[0].into, before: none } }
+    if absent_at(b, b.open[at].node) is .Some(i) { return b.extra.absent[i].place ?? end_of(b.open[at - 1].into) }
     let parent = d.node(b.open[at].node).parent
     if !parent.is_none() { return Place { parent, before: b.open[at].node } }
-    Place { parent: b.open[at - 1].into, before: none }
+    place_in(b, d, b.open[at - 1])
 }
 
 priv fn must_foster(b: Builder) -> bool { b.fostering && top(b).facts & FOSTERS != 0 }
@@ -249,12 +289,12 @@ priv fn must_foster(b: Builder) -> bool { b.fostering && top(b).facts & FOSTERS 
 @inline
 priv fn next_place(b: Builder, d: nt.dom.Doc, depth: u64) -> Place {
     if must_foster(b) { return foster_place(b, d) }
-    let parent = top(b).into
-    if depth > MAX_DEPTH + 1 {
+    let place = place_in(b, d, top(b))
+    if depth > MAX_DEPTH + 1 && top(b).facts & PATCH == 0 {
         let up = d.node(top(b).node).parent
-        if !up.is_none() { parent = up }
+        if !up.is_none() { place.parent = up }
     }
-    Place { parent, before: nt.base.NodeId.none() }
+    place
 }
 
 /// Inserts a node. If a script has arranged the tree so that this would make a cycle, the node ends up
@@ -268,7 +308,7 @@ priv fn put(mut d: nt.dom.Doc, at: Place, node: nt.base.NodeId) {
 
 priv fn opened(d: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom, ns: nt.dom.Ns) -> Open {
     let contents = if name == nt.base.names.TEMPLATE { d.contents(node) } else { nt.base.NodeId.none() }
-    Open { node, into: if contents.is_none() { node } else { contents }, name, ns, facts: facts_of(name, ns, d.attrs(node)) }
+    Open { node, into: if contents.is_none() { node } else { contents }, name, ns, facts: facts_of(d, node, name, ns) }
 }
 
 priv fn add_element(mut s: Sink, at: Place, name: nt.base.Atom, ns: nt.dom.Ns, mut attrs: Vec<nt.dom.Attr>) -> nt.base.NodeId fails { nt.dom.Error } {
@@ -281,9 +321,10 @@ priv fn add_element(mut s: Sink, at: Place, name: nt.base.Atom, ns: nt.dom.Ns, m
 /// Inserts an element for the tag, and opens it unless `is_void`.
 priv fn insert_element(mut b: Builder, mut s: Sink, mut t: Tag, ns: nt.dom.Ns, is_void: bool) -> nt.base.NodeId fails { nt.dom.Error } {
     let at = next_place(b, s.doc, b.open.len() + (if is_void { 0 } else { 1 }))
+    if b.extra.is_on { return insert_careful(mut b, mut s, at, mut t, ns, is_void)? }
     let node = add_element(mut s, at, t.name, ns, mut t.attrs)?
     // What `innerHTML` makes never runs.
-    if t.name == nt.base.names.SCRIPT && b.context.is_some() { s.doc.set_flag(node, nt.dom.STARTED, true) }
+    if t.name == nt.base.names.SCRIPT && b.context.is_some() && !b.extra.runs_scripts { s.doc.set_flag(node, nt.dom.STARTED, true) }
     if !b.form.is_none() && ns == .Html { give_to_form(b, mut s, node) }
     if !is_void { push(mut b, opened(s.doc, node, t.name, ns)) }
     node
@@ -305,7 +346,7 @@ priv fn insert_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Erro
 priv fn insert_known(mut b: Builder, mut s: Sink, mut t: Tag, facts: u32) fails { nt.dom.Error } {
     let n = b.open.len()
     let name = t.name
-    if b.fostering || n > MAX_DEPTH || name == nt.base.names.TEMPLATE || name == nt.base.names.SCRIPT {
+    if b.fostering || b.extra.is_on || n > MAX_DEPTH || b.patches.len() > 0 || name == nt.base.names.TEMPLATE || name == nt.base.names.SCRIPT {
         let _ = insert_element(mut b, mut s, mut t, .Html, false)?
         return
     }
@@ -329,6 +370,7 @@ priv fn insert_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.
 @inline(always)
 priv fn add_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
     let at = next_place(b, s.doc, 0)
+    if b.extra.is_on { return add_text_careful(mut b, mut s, at, text)? }
     let parent = s.doc.node(at.parent)
     // Text directly in a document can't be shown and can't be in the tree.
     if parent.kind == .Document { return }
@@ -357,7 +399,7 @@ priv fn insert_other(mut b: Builder, mut s: Sink, node: nt.base.NodeId) {
             p
         }
     }
-    put(mut s.doc, at, node)
+    put_node(mut b, mut s.doc, at, node)
 }
 
 priv fn find_attr(attrs: [nt.dom.Attr], name: nt.base.Atom) -> Option<view str> {
@@ -375,7 +417,11 @@ priv fn is_hidden_input(attrs: [nt.dom.Attr]) -> bool {
 }
 
 /// A second `html` or `body` tag only adds the attributes that are missing.
-priv fn merge_attrs(mut s: Sink, node: nt.base.NodeId, mut t: Tag) {
+priv fn merge_attrs(b: Builder, mut s: Sink, node: nt.base.NodeId, mut t: Tag) {
+    if b.extra.is_on {
+        if absent_at(b, node).is_some() { return }
+        if b.extra.sanitizer is .Some(rules) { clean_attrs(rules, s.names, .Html, t.name, mut t.attrs) }
+    }
     for a in move std.mem.take(mut t.attrs) {
         if s.doc.attr(node, a.name).is_none() { s.doc.set_attr(mut s.names, node, a.name, move a.value) }
     }
@@ -414,24 +460,40 @@ priv fn clear_to_marker(mut b: Builder) {
     }
 }
 
-priv fn active_attrs(a: Active, d: nt.dom.Doc) -> [nt.dom.Attr] {
-    match a.saved {
-        .Some(v) => v.view_of()
-        .None => d.attrs(a.node)
+/// Whether the entry had, when it was opened, the attributes that `node` has.
+priv fn same_attrs(a: Active, d: nt.dom.Doc, node: nt.base.NodeId) -> bool {
+    if a.saved is .Some(all) {
+        if all.len() != d.attrs(node).len() { return false }
+        for x in all { if !has_attr_as(d, node, x.name, x.value) { return false } }
+        return true
     }
-}
-
-priv fn same_attrs(x: [nt.dom.Attr], y: [nt.dom.Attr]) -> bool {
-    if x.len() != y.len() { return false }
-    for i in 0..x.len() {
-        let .Some(v) = find_attr(y, x[i].name) else { return false }
-        if v != x[i].value { return false }
-    }
+    if d.attrs(a.node).len() != d.attrs(node).len() { return false }
+    for x in d.attrs(a.node) { if !has_attr_as(d, node, x.name, d.value(x)) { return false } }
     true
 }
 
-/// Adds the element on top of the stack, keeping at most three alike.
-priv fn add_active(mut b: Builder, d: nt.dom.Doc) {
+priv fn has_attr_as(d: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom, value: view str) -> bool {
+    match d.attr(node, name) {
+        .Some(v) => v == value
+        .None => false
+    }
+}
+
+/// Whether the entry had, when it was opened, the attributes `all`.
+priv fn same_saved(a: Active, d: nt.dom.Doc, all: [nt.dom.Attr]) -> bool {
+    let .Some(mine) = a.saved else {
+        if d.attrs(a.node).len() != all.len() { return false }
+        for x in all { if !has_attr_as(d, a.node, x.name, x.value) { return false } }
+        return true
+    }
+    if mine.len() != all.len() { return false }
+    for x in all { if mine.find_index({ y => y.name == x.name && y.value == x.value }).is_none() { return false } }
+    true
+}
+
+/// Adds the element on top of the stack, keeping at most three alike. `saved` has its attributes if it
+/// doesn't have them all itself.
+priv fn add_active(mut b: Builder, d: nt.dom.Doc, move saved: Option<Vec<nt.dom.Attr>>) {
     let o = top(b)
     let alike: u64 = 0
     let oldest: u64 = 0
@@ -439,26 +501,28 @@ priv fn add_active(mut b: Builder, d: nt.dom.Doc) {
     while i > 0 {
         i -= 1
         if b.active[i].node.is_none() { break }
-        if b.active[i].name == o.name && same_attrs(active_attrs(b.active[i], d), d.attrs(o.node)) {
+        if b.active[i].name == o.name && match saved { .Some(all) => same_saved(b.active[i], d, all), .None => same_attrs(b.active[i], d, o.node) } {
             alike += 1
             oldest = i
         }
     }
     if alike >= 3 { remove_active(mut b, oldest) }
-    b.active.push(Active { node: o.node, name: o.name, saved: .None })
+    b.active.push(Active { node: o.node, name: o.name, saved: move saved })
 }
 
 priv fn insert_formatting(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
     // Blink never reopens customized elements.
     let is_custom = find_attr(t.attrs, nt.base.names.IS).is_some()
+    let saved = if b.extra.is_on && !is_custom { Option.Some(t.attrs.clone()) } else { Option.None<Vec<nt.dom.Attr>> }
     insert_html(mut b, mut s, mut t)?
-    if !is_custom { add_active(mut b, s.doc) }
+    if !is_custom { add_active(mut b, s.doc, move saved) }
 }
 
 /// A fresh element with the name and the original attributes of an active one.
-priv fn recreate(b: Builder, mut s: Sink, at: u64) -> Open fails { nt.dom.Error } {
-    let attrs = active_attrs(b.active[at], s.doc).to_vec()
+priv fn recreate(mut b: Builder, mut s: Sink, at: u64) -> Open fails { nt.dom.Error } {
+    let attrs = match b.active[at].saved { .Some(v) => v.view_of().to_vec(), .None => s.doc.copy_attrs(b.active[at].node) }
     let name = b.active[at].name
+    if b.extra.is_on { return make_careful(mut b, mut s, name, .Html, mut attrs)? }
     let node = s.doc.create_element_with(mut s.names, name, .Html, mut attrs)?
     opened(s.doc, node, name, .Html)
 }
@@ -481,9 +545,9 @@ priv fn reopen_closed(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
         at -= 1
     }
     while at < b.active.len() {
-        let o = recreate(b, mut s, at)?
+        let o = recreate(mut b, mut s, at)?
         let place = next_place(b, s.doc, b.open.len() + 1)
-        put(mut s.doc, place, o.node)
+        put_node(mut b, mut s.doc, place, o.node)
         push(mut b, o)
         b.active[at].node = o.node
         at += 1
@@ -531,21 +595,23 @@ priv fn adopt(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Er
                 block -= 1
                 continue
             }
-            let copy = recreate(b, mut s, i)?
+            let copy = recreate(mut b, mut s, i)?
             b.active[i].node = copy.node
             b.open[at] = copy
             if last == furthest.node { bookmark = i + 1 }
-            put(mut s.doc, Place { parent: copy.node, before: nt.base.NodeId.none() }, last)
+            put_aside(mut b, mut s.doc, copy.node, last)
             last = copy.node
         }
-        let place = if common.facts & FOSTERS != 0 { foster_place(b, s.doc) } else { Place { parent: common.into, before: nt.base.NodeId.none() } }
-        put(mut s.doc, place, last)
-        let copy = recreate(b, mut s, formatting)?
-        while !s.doc.node(furthest.node).first.is_none() {
+        let place = if common.facts & FOSTERS != 0 { foster_place(b, s.doc) } else { place_in(b, s.doc, common) }
+        put_node(mut b, mut s.doc, place, last)
+        if b.extra.is_lost { return }
+        let copy = recreate(mut b, mut s, formatting)?
+        // Children can't move into a copy that will give them back.
+        while !s.doc.node(furthest.node).first.is_none() && !is_replaced(b, copy.node) {
             let child = s.doc.node(furthest.node).first
-            put(mut s.doc, Place { parent: copy.node, before: nt.base.NodeId.none() }, child)
+            put_aside(mut b, mut s.doc, copy.node, child)
         }
-        put(mut s.doc, Place { parent: furthest.node, before: nt.base.NodeId.none() }, copy.node)
+        put_node(mut b, mut s.doc, Place { parent: furthest.node, before: nt.base.NodeId.none() }, copy.node)
         let saved = std.mem.take(mut b.active[formatting].saved)
         remove_active(mut b, formatting)
         if formatting < bookmark { bookmark -= 1 }
@@ -554,6 +620,15 @@ priv fn adopt(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Er
         // `block` has moved down by one, so this is right above it.
         let _ = try b.open.insert(block, copy)
     }
+}
+
+/// Moves a node into a copy that is not in the tree yet. The log has only that it left: once the copy
+/// arrives, all that is in it does.
+priv fn put_aside(mut b: Builder, mut d: nt.dom.Doc, copy: nt.base.NodeId, node: nt.base.NodeId) {
+    d.detach(node)
+    let was = d.set_quiet(true)
+    put_node(mut b, mut d, Place { parent: copy, before: nt.base.NodeId.none() }, node)
+    let _ = d.set_quiet(was)
 }
 
 /// "Any other end tag" in body.
@@ -608,6 +683,11 @@ priv fn insert_raw(mut b: Builder, mut s: Sink, mut t: Tag, state: State) fails 
 }
 
 priv fn begin_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+    if b.extra.is_on {
+        let _ = insert_careful(mut b, mut s, end_of(b.root), mut t, .Html, false)?
+        b.mode = .BeforeHead
+        return
+    }
     let node = s.doc.create_element_with(mut s.names, nt.base.names.HTML, .Html, mut t.attrs)?
     put(mut s.doc, Place { parent: b.root, before: nt.base.NodeId.none() }, node)
     push(mut b, opened(s.doc, node, nt.base.names.HTML, .Html))
@@ -631,7 +711,7 @@ priv fn implied(name: nt.base.Atom) -> Tag { Tag { name, attrs: [], self_closing
 priv fn advance(mut b: Builder, mut s: Sink) -> bool fails { nt.dom.Error } {
     match b.mode {
         .Initial => {
-            s.doc.set_mode(.Quirks)
+            if !b.is_srcdoc { s.doc.set_mode(.Quirks) }
             b.mode = .BeforeHtml
         }
         .BeforeHtml => { begin_html(mut b, mut s, mut implied(nt.base.names.HTML))? }
@@ -653,15 +733,19 @@ priv fn advance(mut b: Builder, mut s: Sink) -> bool fails { nt.dom.Error } {
     true
 }
 
-/// Decides about text that was held back inside a table.
-priv fn end_table_text(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
+/// Decides about text that was held back inside a table. `ends` if a template or the document ends here.
+priv fn end_table_text(mut b: Builder, mut s: Sink, ends: bool) fails { nt.dom.Error } {
     let text = std.mem.take(mut b.table_text)
     b.mode = b.resume
     if text.len() == 0 { return }
     if is_all_space(text) { insert_text(mut b, mut s, text)?; return }
     b.fostering = true
     reopen_formatting(mut b, mut s)?
-    insert_text(mut b, mut s, text)?
+    // Chromium loses this text: it seems to insert it only after it has closed the patch, when the marker
+    // that it goes in front of is gone.
+    let at = next_place(b, s.doc, 0).before
+    let is_late = ends && !at.is_none() && s.doc.kind(at) == .Instruction
+    if !is_late { insert_text(mut b, mut s, text)? }
     b.fostering = false
     b.frameset_ok = false
 }
@@ -673,7 +757,7 @@ priv fn is_all_space(text: view str) -> bool { skip_space(text, 0) == text.len()
 /// `foreign` is [[in_foreign]].
 priv fn on_start(mut b: Builder, mut s: Sink, mut t: Tag, foreign: bool) fails { nt.dom.Error } {
     b.skip_newline = false
-    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode == .InTableText { end_table_text(mut b, mut s, false)? }
     if foreign {
         if start_foreign(mut b, mut s, mut t)? { return }
     } else if in_body(b) {
@@ -823,7 +907,7 @@ priv fn start(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
 
 priv fn start_html_again(mut b: Builder, mut s: Sink, mut t: Tag) {
     if last_named(b, nt.base.names.TEMPLATE).is_some() || b.context.is_some() { return }
-    merge_attrs(mut s, b.open[0].node, mut t)
+    merge_attrs(b, mut s, b.open[0].node, mut t)
 }
 
 /// `false` if the tag is not for the head.
@@ -1014,7 +1098,7 @@ priv fn start_in_body(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Er
         .Body => {
             if b.body.is_none() || b.open.len() == 1 || last_named(b, nt.base.names.TEMPLATE).is_some() { return }
             b.frameset_ok = false
-            merge_attrs(mut s, b.body, mut t)
+            merge_attrs(b, mut s, b.body, mut t)
         }
         .Frameset => {
             if b.body.is_none() || b.open.len() == 1 || !b.frameset_ok { return }
@@ -1085,7 +1169,7 @@ priv fn start_in_table(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.E
 priv fn start_template(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
     add_marker(mut b)
     b.frameset_ok = false
-    if !start_shadow_root(mut b, mut s, mut t)? { insert_html(mut b, mut s, mut t)? }
+    if !start_shadow_root(mut b, mut s, mut t)? && !start_patch(mut b, mut s, t)? { insert_html(mut b, mut s, mut t)? }
     b.mode = .InTemplate
     b.template_modes.push(.InTemplate)
 }
@@ -1093,6 +1177,10 @@ priv fn start_template(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.E
 /// `<template shadowrootmode>` fills a shadow root of its parent instead of being inserted.
 priv fn start_shadow_root(mut b: Builder, mut s: Sink, mut t: Tag) -> bool fails { nt.dom.Error } {
     if !b.shadow_roots || b.open.len() < 2 { return false }
+    if b.extra.is_on {
+        if fate_in(b, .Html, t.name) != .Keep || absent_at(b, top(b).node).is_some() { return false }
+        if b.extra.sanitizer is .Some(rules) { clean_attrs(rules, s.names, .Html, t.name, mut t.attrs) }
+    }
     let .Some(mode) = find_attr(t.attrs, nt.base.names.SHADOWROOTMODE) else { return false }
     let flags = if eq_ignore_case(mode, "closed") { nt.dom.SHADOW_CLOSED } else if eq_ignore_case(mode, "open") { 0 } else { return false }
     let host = top(b)
@@ -1100,9 +1188,75 @@ priv fn start_shadow_root(mut b: Builder, mut s: Sink, mut t: Tag) -> bool fails
     if find_attr(t.attrs, nt.base.names.SHADOWROOTDELEGATESFOCUS).is_some() { flags = flags | nt.dom.SHADOW_DELEGATES_FOCUS }
     if find_attr(t.attrs, nt.base.names.SHADOWROOTSERIALIZABLE).is_some() { flags = flags | nt.dom.SHADOW_SERIALIZABLE }
     if find_attr(t.attrs, nt.base.names.SHADOWROOTCLONABLE).is_some() { flags = flags | nt.dom.SHADOW_CLONABLE }
-    let shadow = s.doc.attach_shadow(host.node, flags)?
+    if find_attr(t.attrs, nt.base.names.SHADOWROOTSLOTASSIGNMENT) is .Some(v) { if eq_ignore_case(v, "manual") { flags = flags | nt.dom.SHADOW_MANUAL_SLOTS } }
+    let shadow = s.doc.attach_shadow(host.node, flags | nt.dom.SHADOW_DECLARATIVE)?
     push(mut b, Open { node: shadow, into: shadow, name: nt.base.names.TEMPLATE, ns: .Html, facts: known_tag(nt.base.names.TEMPLATE).facts })
     true
+}
+
+/// `<template for>` puts its content where a marker of that name stands, near the template, instead of being
+/// inserted. Markers directly in SVG or MathML take nothing, as in Chromium 161.
+priv fn start_patch(mut b: Builder, mut s: Sink, t: Tag) -> bool fails { nt.dom.Error } {
+    let .Some(name) = find_attr(t.attrs, nt.base.names.FOR) else { return false }
+    if name.is_empty() || b.open.len() == 0 { return false }
+    let scope = next_place(b, s.doc, 0).parent
+    // From the body, a template reaches the head too.
+    let up = s.doc.node(scope).parent
+    if b.context.is_none() && is_body(s.doc, scope) { scope = up }
+    let .Some(start) = s.doc.find_marker(mut s.names, scope, name) else { return false }
+    let parent = s.doc.node(start).parent
+    let ns = s.doc.node(parent).ns
+    if parent == b.root && b.context is .Some(c) { ns = c.ns }
+    if ns is .Svg | .MathMl { return false }
+    let end = start
+    if s.doc.node(start).name == nt.base.names.START {
+        end = range_end(s.doc, start)
+        while s.doc.node(start).next != end {
+            let old = s.doc.node(start).next
+            s.doc.detach(old)
+            s.doc.let_go(old)
+        }
+    }
+    b.patches.push(Patch { parent, start, end })
+    push(mut b, Open { node: start, into: parent, name: nt.base.names.TEMPLATE, ns: .Html, facts: known_tag(nt.base.names.TEMPLATE).facts | PATCH })
+    true
+}
+
+/// Whether `n` is the `document.body` of its document.
+priv fn is_body(d: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    let node = d.node(n)
+    if node.kind != .Element || node.name != nt.base.names.BODY || node.ns != .Html || node.parent.is_none() { return false }
+    let top = d.node(node.parent)
+    top.kind == .Element && top.name == nt.base.names.HTML && top.ns == .Html && !top.parent.is_none() && d.kind(top.parent) == .Document
+}
+
+/// The `<?end?>` of a `<?start?>`, with other pairs in between. None if it has none.
+priv fn range_end(d: nt.dom.Doc, start: nt.base.NodeId) -> nt.base.NodeId {
+    let depth: u64 = 0
+    let at = d.node(start).next
+    while !at.is_none() {
+        let n = d.node(at)
+        if n.kind == .Instruction {
+            if n.name == nt.base.names.START { depth += 1 }
+            if n.name == nt.base.names.END {
+                if depth == 0 { return at }
+                depth -= 1
+            }
+        }
+        at = n.next
+    }
+    at
+}
+
+/// Removes the markers of the patches that were just closed, wherever they are now.
+priv fn end_patches(mut b: Builder, mut s: Sink) {
+    for x in std.mem.take(mut b.ended) {
+        for n in [x.start, x.end] {
+            if n.is_none() || s.doc.node(n).parent.is_none() { continue }
+            s.doc.detach(n)
+            s.doc.let_go(n)
+        }
+    }
 }
 
 /// https://dom.spec.whatwg.org/#valid-shadow-host-name
@@ -1180,11 +1334,14 @@ priv fn end_column_group(mut b: Builder) -> bool {
 
 // End tags
 
-priv fn on_end(mut b: Builder, mut s: Sink, name: nt.base.Atom, foreign: bool) fails { nt.dom.Error } {
+priv fn on_end(mut b: Builder, mut s: Sink, tag: nt.base.Atom, foreign: bool) fails { nt.dom.Error } {
+    let name = tag
     b.skip_newline = false
-    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode == .InTableText { end_table_text(mut b, mut s, name == nt.base.names.TEMPLATE)? }
     if foreign {
-        if end_foreign(mut b, name) { return }
+        // Blink keeps the capitals for the rules of HTML, where no element has them.
+        if adjusted_top(b).ns == .Svg { name = fix_case(tag, .SvgTag) }
+        if end_foreign(mut b, tag) { return }
     } else if in_body(b) {
         if close_top(mut b, name) { return }
     }
@@ -1369,7 +1526,10 @@ priv fn end_in_body(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.
                 b.form = nt.base.NodeId.none()
                 if form.is_none() || !node_in_scope(b, form) { return }
                 close_implied_all(mut b)
-                if index_of(b, form) is .Some(i) { remove_open(mut b, i) }
+                if index_of(b, form) is .Some(i) {
+                    if b.extra.is_on { leave_early(mut b, i) }
+                    remove_open(mut b, i)
+                }
             } else {
                 close_other(mut b, name)
             }
@@ -1568,23 +1728,25 @@ priv fn on_nul(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
 
 priv fn on_comment(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
     b.skip_newline = false
-    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode == .InTableText { end_table_text(mut b, mut s, false)? }
+    if b.mode != .Initial && b.mode != .BeforeHtml && !keeps_comments(b) { return }
     let node = s.doc.create_text(.Comment, text.to_owned())?
     insert_other(mut b, mut s, node)
 }
 
 priv fn on_instruction(mut b: Builder, mut s: Sink, target: nt.base.Atom, data: view str) fails { nt.dom.Error } {
     b.skip_newline = false
-    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode == .InTableText { end_table_text(mut b, mut s, false)? }
+    if b.mode != .Initial && b.mode != .BeforeHtml && !keeps_instruction(b, target) { return }
     let node = s.doc.create_instruction(target, data.to_owned())?
     insert_other(mut b, mut s, node)
 }
 
 priv fn on_doctype(mut b: Builder, mut s: Sink, mut t: Doctype) fails { nt.dom.Error } {
     b.skip_newline = false
-    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode == .InTableText { end_table_text(mut b, mut s, false)? }
     if b.mode != .Initial { return }
-    s.doc.set_mode(doctype_mode(t))
+    s.doc.set_mode(if b.is_srcdoc { .NoQuirks } else { doctype_mode(t) })
     let name = s.names.intern(t.name)
     let node = s.doc.create_doctype(name, std.mem.take(mut t.public_id), std.mem.take(mut t.system_id))?
     put(mut s.doc, Place { parent: b.root, before: nt.base.NodeId.none() }, node)
@@ -1669,9 +1831,10 @@ priv const QUIRKS_PREFIXES: [str; 55] = [
 ]
 
 priv fn on_eof(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
-    if b.mode == .InTableText { end_table_text(mut b, mut s)? }
+    if b.mode == .InTableText { end_table_text(mut b, mut s, true)? }
     loop {
         if b.mode == .Text {
+            if is_html(top(b), nt.base.names.SCRIPT) { s.doc.set_flag(top(b).node, nt.dom.STARTED, true) }
             pop(mut b)
             b.mode = b.resume
         } else if !advance(mut b, mut s)? {
@@ -1679,5 +1842,6 @@ priv fn on_eof(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
         }
     }
     truncate(mut b, 0)
+    if b.ended.len() > 0 { end_patches(mut b, mut s) }
     b.active.clear()
 }
