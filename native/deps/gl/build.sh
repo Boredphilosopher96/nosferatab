@@ -70,9 +70,13 @@ grep -q nt_vulkan_find $driver || echo 'extern "C" __attribute__((visibility("de
 # Windows on the screen need frameworks that would make every start of the program slower.
 sed -i.bak -E '/^ +MetalSurface\.(mm|hpp)$/d' src/swiftshader/src/WSI/CMakeLists.txt
 sed -i.bak -E '/VK_USE_PLATFORM_(MACOS_MVK|METAL_EXT)"/d' src/swiftshader/CMakeLists.txt
+# The C++ library's own functions take memory that rest.cc can't count, and ours would let go of it. macOS has that library
+# only as a file of its own, so there its templates are compiled here. files.py does the same for ANGLE.
+templates=
+if [ $system = macos ]; then templates="'-D_LIBCPP_EXTERN_TEMPLATE(...)='"; fi
 cmake -G Ninja -S src/swiftshader -B swiftshader -DCMAKE_BUILD_TYPE=Release -DREACTOR_BACKEND=$backend \
   -DCMAKE_C_COMPILER="${cxx%++}" -DCMAKE_CXX_COMPILER="$cxx" \
-  -DCMAKE_CXX_FLAGS="-w -ffp-contract=off -fvisibility=hidden -ffunction-sections -fdata-sections -DSWIFTSHADER_LEGACY_PRECISION=true -DSWIFTSHADER_HIGH_PRECISION_FILTERING -DSWIFTSHADER_ZERO_INITIALIZE_DEVICE_MEMORY" \
+  -DCMAKE_CXX_FLAGS="-w -ffp-contract=off -fvisibility=hidden -ffunction-sections -fdata-sections -DSWIFTSHADER_LEGACY_PRECISION=true -DSWIFTSHADER_HIGH_PRECISION_FILTERING -DSWIFTSHADER_ZERO_INITIALIZE_DEVICE_MEMORY $templates" \
   -DSWIFTSHADER_BUILD_TESTS=0 -DSWIFTSHADER_BUILD_WSI_XCB=0 -DSWIFTSHADER_BUILD_WSI_WAYLAND=0 -DSWIFTSHADER_WARNINGS_AS_ERRORS=0 > swiftshader.log
 ninja -C swiftshader vk_swiftshader >> swiftshader.log || { tail -40 swiftshader.log; exit 1; }
 archives=$(find swiftshader -name '*.a')
@@ -120,7 +124,10 @@ if [ $system = macos ]; then
   python3 "$here/constructors.py" "$object"
 else
   echo 'SECTIONS { nt_gl_constructors : { nt_gl_first = .; KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*))) KEEP(*(.init_array)) nt_gl_last = .; } }' > sections
-  ld -r --force-group-allocation --gc-sections -u nt_angle_find -T sections -o linked.o @made/objects swiftshader.o
+  # With the C++ library, since the count of memory in rest.cc needs all of it.
+  ld -r --force-group-allocation --gc-sections -u nt_angle_find -T sections -o linked.o \
+    --start-group @made/objects swiftshader.o "$("$cxx" -print-file-name=libstdc++.a)" --end-group
+  python3 "$here/unique.py" linked.o
   # SwiftShader has assembly that says nothing about the stack, and then programs get one that can hold code.
   objcopy --remove-section .note.GNU-stack --add-section .note.GNU-stack=/dev/null --strip-debug --keep-global-symbol=nt_angle_find linked.o "$object"
   strip --strip-unneeded "$object"

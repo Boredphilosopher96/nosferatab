@@ -100,8 +100,8 @@ ANGLE_VULKAN_API_PERF_COUNTERS_MODE=0 ANGLE_VMA_VERSION=3003000 ANGLE_STATIC=1 L
 ANGLE_USE_ABSEIL ANGLE_CAPTURE_ENABLED=0 GL_GLES_PROTOTYPES=1 EGL_EGL_PROTOTYPES=1 GL_GLEXT_PROTOTYPES EGL_EGLEXT_PROTOTYPES
 EGL_NO_X11
 """.split() + ([] if mac else ["ANGLE_IS_LINUX"])
-# Strings would come from the C++ library's own functions, whose memory rest.cc can't count.
-defines += ["'_LIBCPP_EXTERN_TEMPLATE(...)='" if mac else "_GLIBCXX_EXTERN_TEMPLATE=0"]
+if mac:  # build.sh says why
+    defines.append("'_LIBCPP_EXTERN_TEMPLATE(...)='")
 for name in ("ANGLE_VK_SWIFTSHADER_ICD_JSON", "ANGLE_VK_LAYERS_DIR", "ANGLE_VK_MOCK_ICD_JSON"):
     defines.append(name + '=\\"\\"')
 for name in ("EGL_LIBRARY_NAME", "GLESV2_LIBRARY_NAME", "DISPATCH_LIBRARY"):
