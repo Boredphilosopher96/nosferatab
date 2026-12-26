@@ -83,9 +83,10 @@ NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t
 NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
 
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
- * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not
- * allow the size. */
-NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque);
+ * unlike those of images. Bit 0 of `format` starts it black instead of clear, bits 1 and 2 are the color
+ * space (sRGB, Display P3, and the two without a curve), and bit 3 gives it half floats. Returns 0 when
+ * Chromium does not allow the size. */
+NT_API uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format);
 /* Another bitmap with the same pixels, which are shared until one of the two changes. */
 NT_API uint32_t nt_sk_canvas_copy(uint32_t canvas);
 NT_API void nt_sk_canvas_close(uint32_t canvas);
@@ -93,8 +94,9 @@ NT_API void nt_sk_canvas_close(uint32_t canvas);
  * compares display lists then sees the change. The state of the context stays for the next list. For a
  * malformed list it does nothing and returns 0. */
 NT_API uint32_t nt_sk_canvas_draw(uint32_t canvas, const uint8_t *list, size_t len);
-/* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4. */
-NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len);
+/* R G B A, not premultiplied. What lies outside the canvas is transparent black. `len` is w * h * 4,
+ * or twice that for a `format` of half floats. */
+NT_API int32_t nt_sk_canvas_read(uint32_t canvas, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len);
 /* `kind` 0 PNG, 1 JPEG. This Skia has no WebP encoder. A quality outside of 0..1 asks for the default. Returns the size, and
  * writes what fits. */
 NT_API size_t nt_sk_canvas_encode(uint32_t canvas, uint32_t kind, float quality, uint8_t *out, size_t cap);

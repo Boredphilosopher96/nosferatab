@@ -192,6 +192,10 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 /* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
 NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
+/* A function of JavaScript, `(name, C, save, make)`, that lets structured clones keep objects of the class
+ * `C`. `save(object)` answers with what to clone in its place and throws for an object that only looks like
+ * one, and `make` turns that into an object again. */
+NT_API nt_v8_val nt_v8_clone_maker(nt_v8_rt *, uint32_t world);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);
