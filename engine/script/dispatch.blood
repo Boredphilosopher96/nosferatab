@@ -99,7 +99,9 @@ pub fn checkpoint(h: Host) needs { Js } {
     while true {
         Js.checkpoint()
         let problems: Vec<Uncaught> = []
-        Js.take_uncaught(h.group, mut problems)
+        let stops = Js.take_uncaught(h.group, mut problems)
+        // Events that the script asked for before come first, as from one queue in Blink.
+        if !problems.is_empty() { queue_waiting(h) }
         let again = false
         for u in move problems {
             match u.kind {
@@ -126,10 +128,30 @@ pub fn checkpoint(h: Host) needs { Js } {
                 }
             }
         }
+        if h.realm({ mut r => std.mem.replace(mut r.stops, stops) != stops }) == .Some(true) {
+            mend(h)
+            again = true
+        }
         if start_imports(h) { again = true }
         if !again { break }
     }
     let _ = h.realm() { mut r => r.depth = 0 }
+}
+
+/// After a script was stopped, here or in another page of the same V8. V8 then drops all microtasks, and what
+/// ran at that moment never came to its end, not even to a `finally`. So whoever remembers that a microtask is
+/// queued, or that a callback runs, forgets it here, and work that was waiting gets another microtask.
+/// In JavaScript, `inside.__mend(f)` adds a function to call.
+priv fn mend(h: Host) needs { Js } {
+    let _ = h.realm({ mut r => r.is_unwinding = false })
+    schedule_records(h, true)
+    call_motion(h, 3.0)
+    mend_custom(h)
+    for (world, f) in h.with_web({ mut w => w.watch.menders.clone() }) ?? [] {
+        let this = Js.undefined()
+        if invoke(h, world, f, this, []) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(this)
+    }
 }
 
 /// Keeps for agents that V8 stopped a script. The page itself can't notice. Its time moves on by what the
@@ -155,7 +177,7 @@ priv fn short_url(url: view str) -> str {
 }
 
 /// The page may have stopped halfway because of a gap in the engine, so its capture isn't exact.
-priv fn keep_problem(h: Host, e: Exception) {
+fn keep_problem(h: Host, e: Exception) {
     let _ = h.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.uncaught-error", nt.base.NodeId.none()) }
     add_problem(h, Problem { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone(), at: 0.0 })
 }
@@ -183,8 +205,13 @@ const TERMINATED: str = "execution was terminated"
 /// Fires `error` at the window for an exception that nothing caught, and keeps it for agents.
 pub fn report(h: Host, move e: Exception) needs { Js } {
     // [[keep_stop]] tells of it.
-    if e.message == TERMINATED { return Js.drop_value(e.value) }
+    if e.message == TERMINATED {
+        let _ = h.realm({ mut r => r.is_unwinding = true })
+        return Js.drop_value(e.value)
+    }
     e.message = "Uncaught ${e.message}"
+    place_error(h, mut e)
+    if is_worker(h) && is_unreadable(e) { let _ = with_duty(h, { mut d => d.is_unreadable = true }) }
     keep_problem(h, e)
     if h.realm({ mut r => if r.worlds.is_empty() { Option.None } else { Option.Some(r.worlds[0].world) } }) is .Some(.Some(world)) { Js.inspect_error(world, e) }
     // What a script of a stranger throws can tell the page what the stranger knows about the user.
@@ -215,8 +242,44 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
         Js.drop_value(wrapper)
         let _ = h.realm() { mut r => r.reporting = false }
     }
-    if !canceled { hand_up(h, Failure { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column }) }
+    let failure = Option.Some(Failure { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column })
+    if is_nested {
+        // As in Blink's ExecutionContext::DispatchErrorEvent, a worker's page hears of these after the first.
+        if is_worker(h) { let _ = h.realm({ mut r => if std.mem.replace(mut failure, .None) is .Some(f) { r.nested.push(f) } }) }
+    } else {
+        if failure is .Some(f) && !canceled { hand_up(h, f) }
+        if is_worker(h) { for f in h.realm({ mut r => std.mem.take(mut r.nested) }) ?? [] { hand_up(h, f) } }
+    }
     Js.drop_value(e.value)
+}
+
+/// Finds a better place for an error from code of ours, which has no address: that of the script that
+/// called it. What a script of `importScripts` threw belongs into that script.
+priv fn place_error(h: Host, mut e: Exception) {
+    if !e.url.is_empty() { return }
+    if import_failure(h, e) is .Some(f) {
+        e.url = f.url.clone()
+        e.line = f.line
+        e.column = f.column
+        return
+    }
+    let from: u64 = 0
+    let text: view str = e.stack
+    while (try text[from..text.len()].find("\n    at ")).ok() is .Some(at) {
+        from += at + 8
+        let end = from + (text[from..text.len()].find("\n") ?? text.len() - from)
+        let line: view str = text[from..end]
+        if line.contains("eval at ") { continue }
+        if line.ends_with(")") { line = line[(line.rfind(" (") ?? 0) + 2..line.len() - 1] }
+        let .Some(second) = (try line.rfind(":")).ok() else { continue }
+        let .Some(first) = (try line[0..second].rfind(":")).ok() else { continue }
+        let (row, column): (Option<u64>, Option<u64>) = (try std.text.parse_u64(line[first + 1..second]), try std.text.parse_u64(line[second + 1..line.len()]))
+        if first == 0 || line[0..first] == "<anonymous>" || row.is_none() || column.is_none() { continue }
+        e.url = "${line[0..first]}"
+        e.line = (row ?? 0).to_u32()
+        e.column = (column ?? 0).to_u32()
+        return
+    }
 }
 
 pub fn wrap_event(h: Host, world: World, id: u32) -> Value needs { Js } {
@@ -356,6 +419,8 @@ fn dispatch_along(h: Host, id: u32, move path: Vec<Step>) -> bool needs { Js } {
     let .Some(w) = move started else { return false }
     // One wrapper for the whole dispatch: a listener may leave properties on the event for the next.
     let wrappers: Vec<OpenWorld> = []
+    // And one of the current target, for all of its listeners.
+    let here: Option<(Target, World, Value)> = .None
     let piece = h.begin_piece()
     while true {
         let next = h.realm({ mut r => r.events.next_call(mut w) })
@@ -368,8 +433,17 @@ fn dispatch_along(h: Host, id: u32, move path: Vec<Step>) -> bool needs { Js } {
             wrappers.push(OpenWorld { world, global: made, ready: true })
             event = .Some(made)
         }
-        if event is .Some(value) { call_listener(h, id, value, hit) }
+        if here is .Some(old) {
+            if old.0 != hit.target || old.1 != world {
+                Js.drop_value(old.2)
+                here = .None
+            }
+        }
+        let this = if here is .Some(known) { known.2 } else { wrap_target(h, world, hit.target) }
+        here = .Some((hit.target, world, this))
+        if event is .Some(value) { call_listener(h, id, value, this, hit) }
     }
+    if here is .Some(last) { Js.drop_value(last.2) }
     let canceled = h.realm({ mut r => r.events.end(mut w) }) ?? false
     // Without a listener there was nothing to see.
     let name = h.realm({ mut r => r.events.event(id).name }) ?? nt.base.Atom.none()
@@ -405,9 +479,8 @@ pub fn fire(h: Host, target: Target, interface: u32, name: nt.base.Atom, init: I
     canceled
 }
 
-priv fn call_listener(h: Host, id: u32, event: Value, hit: Hit) needs { Js } {
+priv fn call_listener(h: Host, id: u32, event: Value, this: Value, hit: Hit) needs { Js } {
     let l = hit.listener
-    let this = wrap_target(h, l.world, hit.target)
     let callback = l.callback
     // Microtasks after the listener still see the event, by which React tells how urgent an update is.
     let before = h.realm({ mut r => std.mem.replace(mut r.current, .Some(Current { world: l.world, event, target: hit.target })) }) ?? .None
@@ -416,12 +489,12 @@ priv fn call_listener(h: Host, id: u32, event: Value, hit: Hit) needs { Js } {
         match l.kind {
             .Function => drop_some(invoke(h, l.world, callback, this, [event]))
             .Object => call_object(h, l.world, callback, event)
+            .Idle => {}
             .Handler | .Attribute => call_handler(h, id, l.world, callback, this, event, hit.target)
         }
     }
     let _ = h.realm({ mut r => r.current = before })
     if l.once && callback.raw != 0 { Js.drop_value(callback) }
-    Js.drop_value(this)
 }
 
 priv fn drop_some(v: Option<Value>) needs { Js } {
