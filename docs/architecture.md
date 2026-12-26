@@ -305,7 +305,7 @@ price is that the `Date` of a page that nobody uses falls behind the wall clock 
 use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
 "the page has settled" must mean that its workers are done, too.
 
-So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+So a worker shares no objects with its page. It has a global scope, an event loop, timers and requests of
 its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
 it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
 handle, no object number and no node:
@@ -357,6 +357,9 @@ do, so that "the page has settled" still covers it, and whether the page wants i
 the page's. So the session of a browser context is behind a lock that both threads take for some
 microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
 
+**And whose databases?** The page's, too. A worker is one more tab of the context's store, which a lock
+guards. The store remembers which threads wait for a database, and whoever frees it wakes them.
+
 **How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
 waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
 pages while their workers compute, load and start.
@@ -368,6 +371,33 @@ costs something only once somebody listens: the page then tells its workers so (
 and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
 workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
 letters, too, and a worker can be held before its first script until the client has set up its session.
+
+### Shared workers and channels
+
+**How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
+page of an origin that names it, and a `BroadcastChannel` reaches pages and workers alike. Both need one
+place to look, and the two places differ, because different threads look there:
+
+| | `SharedWorker` | `BroadcastChannel` |
+|---|---|---|
+| Who looks | Only pages, which are all on the lane of their browser context | Pages and workers, on any thread |
+| Where | A `Run` in the lane's `Hosts` (`engine/script/shared.blood`) | The `Air`, behind a lock (`engine/script/broadcast.blood`) |
+| By what | Context and origin, address, name | Context and origin, name |
+| What goes there | A connection: a message with a port | The message, copied for each listener as bytes |
+
+An origin without a name, such as that of a `data:` worker, has a place of its own that nobody else finds.
+
+**Who owns a shared worker?** All of its pages do, and it ends with the last one. It is the same kind of
+host as a dedicated worker, on a thread of its own or, with virtual time, in the lane. There any of its pages
+gives it turns, since the others may be asleep, and its clock only goes forward. Its letters go to a desk
+that no page owns. Whichever page has a turn next passes them on: a failure to load to all pages, and errors,
+console and gaps to the first of them, for agents. When that one closes, the next takes its place. CDP clients
+see a target of type `shared_worker` below the browser's session rather than a page's. It is that first
+page that tells of it, so it becomes a new target when the page closes. Chromium keeps the old one.
+
+**Can a message get lost while a page closes?** A sender hands out all copies while it holds the `Air`, and a
+host leaves the `Air` before it closes. So what arrives is read or freed, and never left behind. A page that
+uses neither pays for three more names on its window, and V8 makes those when a script asks.
 
 ### Frames: pictures, video and live view
 
@@ -426,6 +456,11 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 (`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
+
+A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
+task had not passed when it began. It waits for the jobs that were there before that, and goes before those that
+came later: timers whose time came during a long task, and messages to ports that the task sent. After 100 ms
+without a frame it goes before everything. `order` in `engine/script/loop_tests.blood` shows it case by case.
 
 Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
 cache shares, and then puts them on top, below `!important` for animations and above everything for
@@ -571,6 +606,24 @@ in a canvas through its SVG effects, which round otherwise. So both read the sam
 Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
 
+### Markup from scripts
+
+**What stands between a script's string and the tree?** `setHTML` must drop scripts and handlers,
+`setHTMLUnsafe` must not, and a stream gets its markup in pieces. All three are one parser with a
+`nt.html.Treatment`: which sanitizer applies, if any, and whether scripts may run.
+
+- The sanitizer works while the tree is built, or on the finished fragment, never on text. What it drops
+  is therefore never in the page, so no picture loads and no custom element is upgraded.
+- `Page.open_stream` keeps such a parser between two writes. Each step hands back a `StreamStep`, because
+  a script in the markup runs between two steps, when nobody holds the page.
+- The JavaScript half is a part that a page gets when it first uses it (`engine/script/parts.blood`).
+- **Trusted types** are asked for by `Page.requires_trust`, from the header or a `<meta>`. A member's letters
+  `m` and `M` in the tables mean what `S` and `E` do, and also hand over the object itself, so that Blood can
+  tell a `TrustedHTML` from a string that reads the same. `Js.code` tells V8 what a `TrustedScript` holds.
+
+Not there yet: the other sinks (`document.write`, `DOMParser`, `srcdoc`, `script.src`, `eval` of strings), the
+`trusted-types` directive, report-only policies and violation events.
+
 ### Device pixels
 
 **At a device pixel ratio of 2, where does a 0.5 px border go?** Two answers are possible. Style can
@@ -659,6 +712,18 @@ A reference is an index.
 - Freeing a page frees a few large buffers. Nothing is traced.
 - Ids can go stale. Inside one step they can't, because slots are freed only after the change log is
   drained. Across steps, code holds a `NodeRef`, whose generation is checked.
+
+**Attributes are columns too.** An element with attributes has one 32-byte row in `Doc.elements`. Its attributes
+lie side by side in a second column, 12 bytes each, and their values in one text (`engine/dom/attrs.blood`). So a
+new element needs no allocation, and 100,000 elements with four attributes take 20 MB where they took 36.
+A value that is replaced leaves waste, which goes once it is more than half.
+
+**JavaScript reads these columns in place.** With each answer to a DOM call, the engine lends its nodes, elements,
+attributes and values, and the nodes of a list that the call was about. Until the script calls the engine again
+or ends, nothing can change them, so C++ answers `nextSibling`, `className`, `getAttribute` or `list[i]` alone.
+A member with a letter at `nt.script.Member` can do so. Names of tags and values of `class` are atoms, and
+an atom never gets another text. So C++ keeps one JavaScript string for each atom that a script has read, and drops
+them all with the page. Other values become a new string each time.
 
 **Trees inside trees.** Template contents and shadow roots are separate trees that point to their host
 element, and the host points back. Plain walks (`next_in`, `next_after`) never cross that link, so
