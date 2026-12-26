@@ -2588,14 +2588,17 @@ static uint64_t used_bytes(v8::Isolate *iso) {
 static const v8::GCType kStops = v8::GCType(v8::kGCTypeScavenge | v8::kGCTypeMinorMarkSweep | v8::kGCTypeMarkSweepCompact);
 // Enough for a very long task. The engine takes them after every task.
 static const size_t kMaxCollections = 4096;
+// The nodes and styles that go with so many objects leave malloc with several times as much.
+static constexpr uint64_t kMuch = 16 << 20;
 static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
 static void collection_ends(v8::Isolate *iso, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
-  if (rt->collections.size() >= kMaxCollections) return;
   rt->collecting.after = used_bytes(iso);
+  if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
+  if (rt->collections.size() >= kMaxCollections) return;
   rt->collecting.ended = steady_ns();
   rt->collections.push_back(rt->collecting);
 }
@@ -2740,6 +2743,21 @@ void nt_v8_tidy(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   size_t now = heap_size(rt);
   if (now > 64 << 20 && now > rt->live + rt->live / 2) nt_v8_collect(rt);
+}
+void nt_v8_give_back(nt_v8_rt *rt) {
+  if (!std::exchange(rt->dropped_much, false)) return;
+#ifdef __APPLE__
+  malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+  // malloc_trim leaves out the end of each thread's heap. A call to free gives that of this thread back
+  // while the limit is low. The limits after it are those of nt_sk_rest_end.
+  mallopt(M_TRIM_THRESHOLD, 64 << 10);
+  void *volatile p = malloc(100 << 10);
+  free(p);
+  mallopt(M_TRIM_THRESHOLD, 8 << 20);
+  mallopt(M_MMAP_THRESHOLD, 4 << 20);
+  malloc_trim(0);
+#endif
 }
 uint64_t nt_v8_malloced(void) {
 #ifdef __APPLE__
