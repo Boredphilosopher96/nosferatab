@@ -1,12 +1,12 @@
 // Asks real Chromium what members of elements answer, for the V8 tests to compare.
 // Run from the repository root: node tools/dom-oracle/generate.js
-const { chromium } = require('playwright');
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const { PAGE, MEMBERS, IMAGES, DOCUMENTS } = require('./cases.js');
 const { XPATH_PAGE, XPATH } = require('./xpath.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\$/g, '$$$$') + '"';
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const ask = async list => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(list === XPATH ? XPATH_PAGE : list === DOCUMENTS ? '<!doctype html><title>Page</title><body>' : PAGE);
