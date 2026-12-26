@@ -32,7 +32,7 @@ enum nt_v8_kind { NT_V8_UNDEFINED, NT_V8_NULL, NT_V8_BOOL, NT_V8_NUMBER, NT_V8_T
 /* The order of nt.script.MemberKind. */
 enum nt_v8_member_kind {
   NT_V8_METHOD, NT_V8_GETTER, NT_V8_SETTER, NT_V8_STATIC, NT_V8_CONSTANT, NT_V8_CONSTRUCTOR,
-  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS
+  NT_V8_INDEX, NT_V8_NAMED, NT_V8_NAMED_SET, NT_V8_NAMED_DELETE, NT_V8_NAMED_KEYS, NT_V8_INDEX_SET
 };
 
 /* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
@@ -50,9 +50,16 @@ typedef struct { uint64_t page, objects, events, web; uint32_t group; } nt_v8_pa
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, op; nt_v8_arg self; } nt_v8_call;
 /* The operation of a call that carries others, which waited until the host was needed. `self` is empty,
- * and the arguments are those of all calls, each behind a head: `this`, with the number of arguments in
- * `pad` and the operation in `handle`. There is no answer, and scripts must not run. */
+ * there is no answer, and scripts must not run. The arguments are records, of which a call takes one, and
+ * one more for every four values after its second:
+ *
+ *   kind: the operation, `at` and `len`: `this`, as for OBJECT
+ *   pad: how many values, up to 12, and from bit 8 on two bits for each: NT_V8_VALUE_*
+ *   number, handle, and all of the next records: the values, 8 bytes each
+ *
+ * TEXT is `at | len << 32`, and the others are doubles. What is left of the last record is 0. */
 #define NT_V8_WAITING 0xffffffffu
+enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT };
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
  * an answer it is the system's. */
 #define NT_V8_CLOCK 0x4809u
@@ -100,6 +107,8 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
+/* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
+NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
 // Collects if the heap is large and has grown by half since the last full collection.
 NT_API void nt_v8_tidy(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
@@ -173,6 +182,9 @@ NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
  * Returns NULL and records an error, which names the running operation, when a value can't be cloned. */
 typedef struct nt_v8_packet nt_v8_packet;
 NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
+/* The ids of the `ImageBitmap`s in it that were not in `transfer`, up to `cap` of them, and how many there
+ * are. Whoever unpacks it gives a wrapper for a copy of each, after those for what moved. */
+NT_API size_t nt_v8_packet_copied(const nt_v8_packet *, uint32_t *out, size_t cap);
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
 NT_API void nt_v8_packet_free(nt_v8_packet *);
@@ -237,6 +249,14 @@ NT_API void nt_v8_ret_missing(nt_v8_rt *);
  * are until the script that called gives control back, by its next host call or its end. Until then the
  * getters that nt.script.Member describes as answers about the tree need no host call. */
 NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
+/* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
+ * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
+ * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
+enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE };
+#define NT_V8_QUICK 0x20000000u
+NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count);
+/* Of the member that was added last. */
+NT_API void nt_v8_quicken(nt_v8_rt *);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
