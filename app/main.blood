@@ -4,7 +4,7 @@ namespace nosferatab
 pub const VERSION: str = "0.0.1"
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native, HostSymbol, LaneSymbol } { run(std.os.args())? }
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native, nt.guard.Native, HostSymbol, LaneSymbol } { run(std.os.args())? }
 }
 
 /// What `app/main.c` calls. In a library, a failed check ends an exported call instead of the
@@ -20,7 +20,7 @@ pub fn library_main(args: [u8]) -> i32 {
             from = i + 1
         }
     }
-    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native, HostSymbol, LaneSymbol } {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native, nt.guard.Native, HostSymbol, LaneSymbol } {
         let done: Result<u8, std.sys.IoError> = try run(all)
         match done { .Ok(code) => code.to_i32(), .Err(_) => 1 }
     }
@@ -29,7 +29,7 @@ pub fn library_main(args: [u8]) -> i32 {
 priv fn run(args: [str]) -> u8
     needs {
         std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
-        nt.v8.Native, nt.tls.Native, nt.video.Native, HostSymbol, LaneSymbol, nt.text.Shaper, nt.paint.Raster
+        nt.v8.Native, nt.tls.Native, nt.video.Native, nt.guard.Native, HostSymbol, LaneSymbol, nt.text.Shaper, nt.paint.Raster
     } fails { std.sys.IoError }
 {
     let parsed: Result<Args, BadArgs> = try parse_args(args)
@@ -46,20 +46,26 @@ priv fn run(args: [str]) -> u8
             std.sys.Stdio.write_out("nosferatab $VERSION\n")?
             0
         }
+        .Ok(.Vault(a)) => run_vault(a)
         .Ok(command) => {
             // Costs nothing before the first request.
             let net = nt.tls.Transport.open("")
             let status = match command {
-                .Serve { port } => run_serve(port, net)
-                .Pipe => run_pipe(net)
+                .Serve { port, secrets, walls } => with_start(secrets, walls, true, net, { move s => run_serve(port, net, s) })
+                .Pipe => with_start([], Walls { files: [], open: false }, false, net, { move s => run_pipe(net, s) })
                 .Capture(a) => {
-                    let code = provide { nt.tls.Curl(net, 0), nt.capture.VideoEncoder.Plain } { run_capture(a) }
+                    let walls = Walls { files: [place_of(nt.driver.url_of(a.url, std.sys.Env.var("PWD") ?? "/"))], open: a.open }
+                    let code: u8 = match prepare_doors(walls, a.out, false) {
+                        .Some(doors) => provide { nt.tls.Curl(net, 0), nt.capture.VideoEncoder.Plain } { run_capture(a, move doors) }
+                        .None => 1
+                    }
                     // Skips V8's and the C++ libraries' own ends as well.
                     std.os.exit(code)
                     0
                 }
                 .Compare(a) => provide { nt.tls.Curl(net, 0), nt.capture.VideoEncoder.Plain } { run_compare(a) }
-                .Mcp(limit) => provide { nt.tls.Curl(net, 0) } { mcp(limit) }
+                .Mcp { script_limit, secrets, walls } => with_start(secrets, walls, false, net, { move s => mcp(script_limit, net, s) })
+                .Keeper { granted } => provide { nt.tls.Curl(net, 0) } { run_keeper(granted, net.wake_fd()) }
                 _ => 2
             }
             net.close()
@@ -68,18 +74,51 @@ priv fn run(args: [str]) -> u8
     }
 }
 
-/// MCP runs its page in this process without a lane.
-priv fn mcp(limit: u32) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.video.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster }
-{
-    if std.os.target() is .MacOs { provide { nt.video.Toolbox } { run_mcp(limit) } } else { provide { nt.capture.VideoEncoder.Plain } { run_mcp(limit) } }
+/// What a server needs before its first page.
+priv struct Start {
+    doors: Doors
+    kept: KeptRef
+    /// Readable when the network or the keeper has news.
+    network: i32
 }
 
-priv fn run_capture(a: CaptureArgs) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+/// Starts the keeper first if the agent may use stored passwords. Without any there is no second process.
+priv fn with_start(secrets: [str], walls: Walls, listens: bool, net: nt.tls.Transport, serve: (move Start) -> u8 from { serve }) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, nt.tls.Native, nt.guard.Native }
+{
+    if !walls.open && !nt.guard.has_sandbox() { std.sys.Stdio.eprintln("nosferatab: this system has no sandbox yet, so pages run without one") }
+    if secrets.is_empty() {
+        return match prepare_doors(walls, "", listens) { .Some(doors) => serve(Start { doors, kept: KeptRef.none(), network: net.wake_fd() }), .None => 1 }
+    }
+    let args: Vec<str> = ["keeper"]
+    for s in secrets { args.push(s.clone()) }
+    // The keeper inherits no sandbox, as it is started before. It enters its own.
+    let started: Result<nt.guard.Child, nt.guard.GuardError> = try nt.guard.start_self(args)
+    let .Ok(keeper) = move started else {
+        std.sys.Stdio.eprintln("nosferatab: can't start the process that holds the passwords")
+        return 1
+    }
+    let kept = KeptRef.open(keeper.line)
+    let status: u8 = match prepare_doors(walls, "", listens) { .Some(doors) => serve(Start { doors, kept, network: keeper.line.joined(net.wake_fd()) }), .None => 1 }
+    kept.close()
+    keeper.reap()
+    status
+}
+
+/// MCP runs its page in this process without a lane.
+priv fn mcp(limit: u32, net: nt.tls.Transport, move start: Start) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.tls.Native, nt.video.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster }
+{
+    provide { nt.tls.Curl(net, 0) } { provide { WithKeeper(start.kept, 0, net.wake_fd()) } {
+        if std.os.target() is .MacOs { provide { nt.video.Toolbox } { run_mcp(limit, move start.doors) } } else { provide { nt.capture.VideoEncoder.Plain } { run_mcp(limit, move start.doors) } }
+    } }
+}
+
+priv fn run_capture(a: CaptureArgs, move doors: Doors) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.guard.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     let cwd = std.sys.Env.var("PWD") ?? "/"
-    let done: Result<bool, CaptureError> = try capture(a, nt.driver.url_of(a.url, cwd))
+    let done: Result<bool, CaptureError> = try capture(a, nt.driver.url_of(a.url, cwd), move doors)
     match done {
         .Ok(reached) => {
             if reached { return 0 }
@@ -89,6 +128,10 @@ priv fn run_capture(a: CaptureArgs) -> u8
         .Err(.Load { reason }) => {
             std.sys.Stdio.eprintln("nosferatab: $reason")
             3
+        }
+        .Err(.NoSandbox) => {
+            tell_no_sandbox()
+            1
         }
         .Err(.Write { path }) => {
             std.sys.Stdio.eprintln("nosferatab: can't write $path")

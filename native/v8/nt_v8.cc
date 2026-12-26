@@ -1209,6 +1209,7 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
     return e;
   }
   v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override {
+    if (i >= from->modules.size()) return {};
     return local<v8::WasmModuleObject>(v8__WasmModuleObject__FromCompiledModule(iso, from->modules[i]));
   }
 };
@@ -1524,40 +1525,25 @@ static size_t heap_size(nt_v8_rt *rt) {
 // Shorter scripts compile fast enough, and all sources together stay below the second number.
 static constexpr int kLongScript = 16 << 10, kKnownScripts = 16 << 20;
 
-// The code of a script that ran before. The caller gives it to V8, which deletes it.
-static v8::ScriptCompiler::CachedData *code_of(nt_v8_rt *rt, Local<v8::String> source, bool module) {
+static Known *find_known(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, bool module) {
   if (source->Length() < kLongScript) return nullptr;
   for (auto i = rt->known.begin(); i != rt->known.end(); ++i) {
-    if (!i->code || i->module_code != module || !i->source.Get(rt->iso)->StringEquals(source)) continue;
+    if (i->script.IsEmpty() != module || i->url != url || i->line != line || !i->source.Get(rt->iso)->StringEquals(source)) continue;
     Known k = std::move(*i);
     rt->known.erase(i);
     rt->known.push_back(std::move(k));
-    v8::ScriptCompiler::CachedData &code = *rt->known.back().code;
-    return new v8::ScriptCompiler::CachedData(code.data, code.length);
+    return &rt->known.back();
   }
   return nullptr;
 }
-static void know(nt_v8_rt *rt, uint32_t world, Local<v8::String> source, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
+static void know(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
   if (source->Length() < kLongScript) return;
-  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), world, v8::Global<v8::UnboundScript>(rt->iso, script),
-                       v8::Global<v8::UnboundModuleScript>(rt->iso, module), !module.IsEmpty(), nullptr});
-}
-// The code of a page's scripts as it is at the end, with every function that ran.
-static void keep_code(nt_v8_rt *rt, uint32_t world, bool keep) {
-  Enter e(rt);
-  for (Known &k : rt->known) {
-    if (k.code || k.world != world) continue;
-    if (keep) k.code.reset(k.module_code ? v8::ScriptCompiler::CreateCodeCache(k.module.Get(rt->iso)) : v8::ScriptCompiler::CreateCodeCache(k.script.Get(rt->iso)));
-    k.script.Reset();
-    k.module.Reset();
-  }
-  std::erase_if(rt->known, [&](const Known &k) { return !k.code && k.world == world; });
+  rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
+                       v8::Global<v8::UnboundModuleScript>(rt->iso, module), nullptr});
   int all = 0;
-  for (size_t i = rt->known.size(); i-- > 0;) {
-    if (!rt->known[i].code) continue;
-    all += rt->known[i].source.Get(rt->iso)->Length();
-    if (all > kKnownScripts) rt->known.erase(rt->known.begin() + i);
-  }
+  size_t first = rt->known.size();
+  while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= kKnownScripts) first--;
+  rt->known.erase(rt->known.begin(), rt->known.begin() + first);
 }
 
 extern "C" {
@@ -1929,8 +1915,6 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   if (id >= rt->worlds.size() || !rt->worlds[id]) return;
-  // The collection at the end of closing would throw the code away.
-  if (rt->iso) keep_code(rt, id, !rt->frame && rt->worlds[id]->main && has_grown(rt, kMuchLitter));
   close_world(rt, id);
   if (!rt->iso || rt->frame) return;
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
@@ -1953,10 +1937,13 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
   v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0);
   Local<v8::Script> script;
-  v8::ScriptCompiler::CachedData *code = own ? nullptr : code_of(rt, s, false);
-  v8::ScriptCompiler::Source src(s, origin, code);
-  if (!v8::ScriptCompiler::Compile(cx, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
-  if (!own && !code) know(rt, world, s, script->GetUnboundScript(), {});
+  std::string_view from(reinterpret_cast<const char *>(url), url_len);
+  if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
+    script = k->script.Get(iso)->BindToCurrentContext();
+  } else {
+    if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script)) return caught(rt, cx, tc);
+    if (!own) know(rt, s, from, line, script->GetUnboundScript(), {});
+  }
   if (!script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   if (own && rt->own_scripts.size() < 16) rt->own_scripts.push_back({std::string(text), v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript())});
   return make(rt, r);
@@ -2044,11 +2031,16 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
   v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
-  v8::ScriptCompiler::CachedData *code = code_of(rt, s, true);
+  std::string_view from(reinterpret_cast<const char *>(url), url_len);
+  v8::ScriptCompiler::CachedData *code = nullptr;  // V8 deletes it
+  if (Known *k = find_known(rt, s, from, 0, true)) {
+    if (!k->code) k->code.reset(v8::ScriptCompiler::CreateCodeCache(k->module.Get(iso)));
+    if (k->code) code = new v8::ScriptCompiler::CachedData(k->code->data, k->code->length);
+  }
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
   if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
-  if (!code) know(rt, world, s, {}, m->GetUnboundModuleScript());
+  if (!code) know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
   rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}});
   return make(rt, m);
 }
@@ -2223,6 +2215,21 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
+int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
+  if (!p->buffers.empty() || !p->modules.empty()) return 0;
+  *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  return 1;
+}
+nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
+  auto packet = std::make_unique<nt_v8_packet>();
+  packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
+  if (!packet->bytes) abort();
+  if (n) memcpy(packet->bytes, bytes, n);
+  packet->len = n;
+  // Only the reader knows whether there are any.
+  packet->has_errors = true;
+  return packet.release();
+}
 int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   Enter e(rt);
   uint8_t *at = nullptr;
