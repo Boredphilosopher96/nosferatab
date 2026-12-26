@@ -1,0 +1,577 @@
+/// Whether a value matches an input's `pattern`: JavaScript's regular expressions with the `v` flag,
+/// anchored at both ends. Selectors ask this in the middle of matching, when V8 can't run.
+///
+/// The value is walked once with the set of places in the program that are still possible, so a
+/// hostile pattern can't take exponential time. Backreferences and lookbehind don't fit that and are
+/// answered with `Unsupported`.
+namespace nt.base
+
+@derive(Copy, Eq, Show)
+pub enum PatternAnswer {
+    Matches, Differs
+    /// Not a regular expression. Chromium then ignores the attribute.
+    Invalid
+    Unsupported
+}
+
+/// A set of characters as sorted ranges that don't touch, ends included.
+priv struct Set { ranges: Vec<(u32, u32)> }
+
+@derive(Copy)
+priv enum Step {
+    One { set: u32 }
+    Split { to: u32 }
+    Jump { to: u32 }
+    /// Goes on if what follows matches here, or doesn't when `not`. `to` is the end of that part.
+    Ahead { not: bool, to: u32 }
+    Start, End
+    Edge { not: bool }
+    Done
+}
+
+/// Bounds for what a page can ask for.
+priv const MAX_STEPS: u64 = 20_000
+priv const MAX_NESTING: u32 = 100
+priv const MAX_WORK: u64 = 5_000_000
+priv const LAST: u32 = 0x10ffff
+
+@derive(Copy, Eq)
+priv enum Trouble { None, Invalid, Unsupported }
+
+priv struct Compiler { text: Vec<u32>, at: u64, steps: Vec<Step>, sets: Vec<Set>, trouble: Trouble, depth: u32 }
+
+pub fn match_pattern(pattern: view str, value: view str) -> PatternAnswer {
+    let c = Compiler { text: chars_of(pattern), at: 0, steps: [], sets: [], trouble: .None, depth: 0 }
+    either(mut c)
+    if c.at < c.text.len() { fail_with(mut c, .Invalid) }
+    match c.trouble { .Invalid => { return .Invalid }, .Unsupported => { return .Unsupported }, .None => {} }
+    c.steps.push(.Done)
+    let run = Run { text: chars_of(value), work: 0 }
+    let hit = follow(c, mut run, 0, 0, true, 0)
+    if run.work > MAX_WORK { .Unsupported } else if hit { .Matches } else { .Differs }
+}
+
+priv fn chars_of(s: view str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+// Reading the pattern
+
+/// The first problem wins, and nothing is read after it.
+priv fn fail_with(mut c: Compiler, t: Trouble) {
+    if c.trouble == .None { c.trouble = t }
+    c.at = c.text.len()
+}
+
+priv fn peek(c: Compiler, ahead: u64) -> u32 { if c.at + ahead < c.text.len() { c.text[c.at + ahead] } else { 0xffff_ffff } }
+
+priv fn take(mut c: Compiler, want: u32) -> bool {
+    if peek(c, 0) != want { return false }
+    c.at += 1
+    true
+}
+
+priv fn emit(mut c: Compiler, s: Step) {
+    if c.steps.len() >= MAX_STEPS { return fail_with(mut c, .Unsupported) }
+    c.steps.push(s)
+}
+
+/// `a|b`
+priv fn either(mut c: Compiler) {
+    c.depth += 1
+    if c.depth > MAX_NESTING { return fail_with(mut c, .Unsupported) }
+    let start = c.steps.len()
+    let ends: Vec<u64> = []
+    sequence(mut c)
+    while take(mut c, '|') {
+        insert(mut c, start, .Split { to: 0 })
+        ends.push(c.steps.len())
+        emit(mut c, .Jump { to: 0 })
+        if c.trouble != .None { return }
+        c.steps[start] = .Split { to: c.steps.len().to_u32() }
+        start = c.steps.len()
+        sequence(mut c)
+    }
+    if c.trouble != .None { return }
+    for e in ends { c.steps[e] = .Jump { to: c.steps.len().to_u32() } }
+    c.depth -= 1
+}
+
+/// Puts a step before others. What they point to at or after that place moves along.
+priv fn insert(mut c: Compiler, at: u64, s: Step) {
+    if c.trouble != .None { return }
+    let moved: Vec<Step> = []
+    for i in at..c.steps.len() { moved.push(shifted(c.steps[i], 1)) }
+    c.steps.truncate(at)
+    emit(mut c, s)
+    for m in moved { emit(mut c, m) }
+}
+
+priv fn shifted(s: Step, by: u64) -> Step {
+    let d = by.to_u32()
+    match s {
+        .Split { to } => .Split { to: to + d }
+        .Jump { to } => .Jump { to: to + d }
+        .Ahead { not, to } => .Ahead { not, to: to + d }
+        _ => s
+    }
+}
+
+priv fn sequence(mut c: Compiler) {
+    while c.at < c.text.len() && peek(c, 0) != '|' && peek(c, 0) != ')' {
+        let start = c.steps.len()
+        let can_repeat = atom(mut c)
+        if c.trouble != .None { return }
+        repeat(mut c, start, can_repeat)
+    }
+}
+
+/// `*`, `+`, `?` and `{2,5}` after an atom, lazy or not: that makes no difference to whether the whole
+/// value matches.
+priv fn repeat(mut c: Compiler, start: u64, can_repeat: bool) {
+    let least: u64 = 0
+    let most: u64 = std.u64.MAX
+    match peek(c, 0) {
+        '*' => { c.at += 1 }
+        '+' => {
+            c.at += 1
+            least = 1
+        }
+        '?' => {
+            c.at += 1
+            most = 1
+        }
+        '{' => {
+            c.at += 1
+            let .Some(lo) = count(mut c) else { return fail_with(mut c, .Invalid) }
+            least = lo
+            most = lo
+            if take(mut c, ',') { most = count(mut c) ?? std.u64.MAX }
+            if !take(mut c, '}') || most < least { return fail_with(mut c, .Invalid) }
+        }
+        _ => { return }
+    }
+    if !can_repeat { return fail_with(mut c, .Invalid) }
+    let _ = take(mut c, '?')
+    let body: Vec<Step> = []
+    for i in start..c.steps.len() { body.push(c.steps[i]) }
+    c.steps.truncate(start)
+    let copies = if most == std.u64.MAX { std.num.max(least, 1) } else { most }
+    if body.len() > 0 && copies > MAX_STEPS { return fail_with(mut c, .Unsupported) }
+    if body.len() == 0 { return }
+    let skips: Vec<u64> = []
+    let last = start
+    for i in 0..copies {
+        if c.trouble != .None { return }
+        if i >= least {
+            skips.push(c.steps.len())
+            emit(mut c, .Split { to: 0 })
+        }
+        last = c.steps.len()
+        for s in body { emit(mut c, shifted(s, last - start)) }
+    }
+    if c.trouble != .None { return }
+    if most == std.u64.MAX {
+        // Back to the last copy, or on.
+        let after = c.steps.len().to_u32() + 2
+        emit(mut c, .Split { to: after })
+        emit(mut c, .Jump { to: last.to_u32() })
+    }
+    if c.trouble != .None { return }
+    for s in skips { c.steps[s] = .Split { to: c.steps.len().to_u32() } }
+}
+
+/// A count in braces. Large ones are all the same.
+priv fn count(mut c: Compiler) -> Option<u64> {
+    let start = c.at
+    let v: u64 = 0
+    while is_digit_char(peek(c, 0)) {
+        v = std.num.min(v * 10 + (peek(c, 0) - '0').to_u64(), 1_000_000_000)
+        c.at += 1
+    }
+    if c.at == start { .None } else { .Some(v) }
+}
+
+priv fn is_digit_char(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// Reads one thing that a quantifier can follow, and answers whether one can.
+priv fn atom(mut c: Compiler) -> bool {
+    let ch = peek(c, 0)
+    c.at += 1
+    match ch {
+        '^' => {
+            emit(mut c, .Start)
+            false
+        }
+        '$' => {
+            emit(mut c, .End)
+            false
+        }
+        '(' => group(mut c)
+        '[' => {
+            let s = class(mut c, 0)
+            one(mut c, move s)
+        }
+        '.' => one(mut c, inverted(Set { ranges: [(10, 10), (13, 13), (0x2028, 0x2029)] }))
+        '\\' => {
+            let e = peek(c, 0)
+            if e == 'b' || e == 'B' {
+                c.at += 1
+                emit(mut c, .Edge { not: e == 'B' })
+                return false
+            }
+            if e >= '1' && e <= '9' || e == 'k' {
+                fail_with(mut c, .Unsupported)
+                return false
+            }
+            let s = escape(mut c, false)
+            one(mut c, move s)
+        }
+        '*' | '+' | '?' | '{' | '}' | ']' => {
+            fail_with(mut c, .Invalid)
+            false
+        }
+        _ => one(mut c, single(ch))
+    }
+}
+
+priv fn one(mut c: Compiler, move s: Set) -> bool {
+    c.sets.push(move s)
+    let id = (c.sets.len() - 1).to_u32()
+    emit(mut c, .One { set: id })
+    true
+}
+
+priv fn group(mut c: Compiler) -> bool {
+    let ahead: Option<bool> = .None
+    if take(mut c, '?') {
+        let kind = peek(c, 0)
+        c.at += 1
+        if kind == '=' || kind == '!' { ahead = .Some(kind == '!') }
+        else if kind == '<' {
+            if peek(c, 0) == '=' || peek(c, 0) == '!' {
+                fail_with(mut c, .Unsupported)
+                return false
+            }
+            while c.at < c.text.len() && peek(c, 0) != '>' { c.at += 1 }
+            if !take(mut c, '>') { fail_with(mut c, .Invalid) }
+        } else if kind != ':' {
+            // `(?i:x)` changes flags.
+            fail_with(mut c, if kind == 'i' || kind == 'm' || kind == 's' || kind == '-' { Trouble.Unsupported } else { Trouble.Invalid })
+        }
+    }
+    let start = c.steps.len()
+    if ahead is .Some(not) { emit(mut c, .Ahead { not, to: 0 }) }
+    either(mut c)
+    if !take(mut c, ')') { fail_with(mut c, .Invalid) }
+    if ahead is .Some(not) && c.trouble == .None {
+        emit(mut c, .Done)
+        c.steps[start] = .Ahead { not, to: c.steps.len().to_u32() }
+    }
+    ahead.is_none()
+}
+
+// Sets of characters
+
+priv fn single(ch: u32) -> Set { Set { ranges: [(ch, ch)] } }
+
+/// Sorts the ranges and joins those that touch.
+priv fn tidied(move s: Set) -> Set {
+    let all = move s.ranges
+    all.sort_by_key({ r => r.0 })
+    let out: Vec<(u32, u32)> = []
+    for r in all {
+        let last = out.len()
+        if last > 0 && r.0 <= out[last - 1].1 + 1 {
+            if r.1 > out[last - 1].1 { out[last - 1] = (out[last - 1].0, r.1) }
+        } else { out.push(r) }
+    }
+    Set { ranges: move out }
+}
+
+priv fn inverted(move s: Set) -> Set {
+    let from = tidied(move s)
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for r in from.ranges {
+        if r.0 > next { out.push((next, r.0 - 1)) }
+        next = r.1 + 1
+    }
+    if next <= LAST { out.push((next, LAST)) }
+    Set { ranges: move out }
+}
+
+priv fn has(s: Set, ch: u32) -> bool {
+    let lo: u64 = 0
+    let hi = s.ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.ranges[mid].1 < ch { lo = mid + 1 } else { hi = mid }
+    }
+    lo < s.ranges.len() && s.ranges[lo].0 <= ch
+}
+
+/// What is in both.
+priv fn common(move a: Set, move b: Set) -> Set {
+    let out = inverted(move a)
+    for r in inverted(move b).ranges { out.ranges.push(r) }
+    inverted(move out)
+}
+
+priv fn digits_set() -> Set { Set { ranges: [('0', '9')] } }
+priv fn word_set() -> Set { Set { ranges: [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')] } }
+priv fn space_set() -> Set {
+    Set { ranges: [(9, 13), (32, 32), (0xa0, 0xa0), (0x1680, 0x1680), (0x2000, 0x200a), (0x2028, 0x2029), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000), (0xfeff, 0xfeff)] }
+}
+
+priv fn is_syntax(ch: u32) -> bool {
+    match ch {
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => true
+        _ => false
+    }
+}
+
+/// Punctuation that a class with the `v` flag takes only after a backslash or alone:
+/// ClassSetReservedPunctuator.
+priv fn is_reserved(ch: u32) -> bool {
+    match ch {
+        '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => true
+        _ => false
+    }
+}
+
+/// What may not stand twice in a row in a class: ClassSetReservedDoublePunctuator.
+priv fn is_double(ch: u32) -> bool {
+    match ch {
+        '&' | '!' | '#' | '$' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '`' | '~' => true
+        _ => false
+    }
+}
+
+/// After a backslash.
+priv fn escape(mut c: Compiler, in_class: bool) -> Set {
+    let ch = peek(c, 0)
+    c.at += 1
+    match ch {
+        'd' => digits_set()
+        'D' => inverted(digits_set())
+        'w' => word_set()
+        'W' => inverted(word_set())
+        's' => space_set()
+        'S' => inverted(space_set())
+        't' => single(9)
+        'n' => single(10)
+        'v' => single(11)
+        'f' => single(12)
+        'r' => single(13)
+        'b' if in_class => single(8)
+        '0' if !is_digit_char(peek(c, 0)) => single(0)
+        'c' => {
+            let letter = peek(c, 0) | 32
+            c.at += 1
+            if letter < 'a' || letter > 'z' { fail_with(mut c, .Invalid) }
+            single(letter % 32)
+        }
+        'x' => single(hex(mut c, 2))
+        'u' => {
+            if take(mut c, '{') {
+                let v: u32 = 0
+                let start = c.at
+                while hex_digit(peek(c, 0)) is .Some(d) && v <= LAST {
+                    v = v * 16 + d
+                    c.at += 1
+                }
+                if c.at == start || v > LAST || !take(mut c, '}') { fail_with(mut c, .Invalid) }
+                return single(v)
+            }
+            let v = hex(mut c, 4)
+            // Two halves of one character.
+            if v >= 0xd800 && v < 0xdc00 && peek(c, 0) == '\\' && peek(c, 1) == 'u' {
+                let back = c.at
+                c.at += 2
+                let low = hex(mut c, 4)
+                if low >= 0xdc00 && low < 0xe000 { return single(0x10000 + (v - 0xd800) * 1024 + (low - 0xdc00)) }
+                c.at = back
+            }
+            single(v)
+        }
+        'p' | 'P' => property(mut c, ch == 'P')
+        'q' if in_class => {
+            fail_with(mut c, .Unsupported)
+            single(0)
+        }
+        _ => {
+            if !is_syntax(ch) && !(in_class && is_reserved(ch)) { fail_with(mut c, .Invalid) }
+            single(ch)
+        }
+    }
+}
+
+priv fn hex_digit(ch: u32) -> Option<u32> {
+    if is_digit_char(ch) { return .Some(ch - '0') }
+    if ch >= 'a' && ch <= 'f' { return .Some(ch - 'a' + 10) }
+    if ch >= 'A' && ch <= 'F' { .Some(ch - 'A' + 10) } else { .None }
+}
+
+priv fn hex(mut c: Compiler, len: u64) -> u32 {
+    let v: u32 = 0
+    for _i in 0..len {
+        let .Some(d) = hex_digit(peek(c, 0)) else {
+            fail_with(mut c, .Invalid)
+            return 0
+        }
+        v = v * 16 + d
+        c.at += 1
+    }
+    v
+}
+
+/// `\p{...}` needs tables that this engine doesn't have, except for the few that ASCII settles.
+priv fn property(mut c: Compiler, not: bool) -> Set {
+    let name = ""
+    if !take(mut c, '{') { fail_with(mut c, .Invalid) }
+    while c.at < c.text.len() && peek(c, 0) != '}' {
+        std.text.push_char(mut name, std.text.Char(peek(c, 0)))
+        c.at += 1
+    }
+    if !take(mut c, '}') { fail_with(mut c, .Invalid) }
+    let s = match name {
+        "ASCII" => Set { ranges: [(0, 127)] }
+        "Any" => Set { ranges: [(0, LAST)] }
+        "ASCII_Hex_Digit" | "AHex" => Set { ranges: [('0', '9'), ('A', 'F'), ('a', 'f')] }
+        _ => {
+            fail_with(mut c, .Unsupported)
+            single(0)
+        }
+    }
+    if not { inverted(move s) } else { s }
+}
+
+/// One member of a class, and whether it is a single character, which can start a range.
+priv fn member(mut c: Compiler, depth: u32) -> (Set, bool) {
+    let ch = peek(c, 0)
+    let next = peek(c, 1)
+    c.at += 1
+    if ch == '[' { return (class(mut c, depth + 1), false) }
+    if ch == '\\' {
+        let s = escape(mut c, true)
+        let alone = s.ranges.len() == 1 && s.ranges[0].0 == s.ranges[0].1
+        return (move s, alone)
+    }
+    let bad = ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '/' || ch == '-' || ch == '|' || is_double(ch) && next == ch
+    if bad || c.at > c.text.len() { fail_with(mut c, .Invalid) }
+    (single(ch), true)
+}
+
+/// After the `[`: members and ranges side by side, or sets joined by `--` or by `&&`.
+priv fn class(mut c: Compiler, depth: u32) -> Set {
+    let all = Set { ranges: [] }
+    if depth > MAX_NESTING {
+        fail_with(mut c, .Unsupported)
+        return all
+    }
+    let not = take(mut c, '^')
+    let first = true
+    while c.at < c.text.len() && peek(c, 0) != ']' {
+        let (s, alone) = member(mut c, depth)
+        let operator = peek(c, 0)
+        if first && (operator == '-' || operator == '&') && peek(c, 1) == operator {
+            all = move s
+            while peek(c, 0) == operator && peek(c, 1) == operator {
+                c.at += 2
+                let (other, _) = member(mut c, depth)
+                if operator == '-' { other = inverted(move other) }
+                all = common(move all, move other)
+            }
+            if peek(c, 0) != ']' { fail_with(mut c, .Invalid) }
+            break
+        }
+        first = false
+        if operator == '-' {
+            c.at += 1
+            let (to, to_alone) = member(mut c, depth)
+            if !alone || !to_alone || c.trouble != .None || to.ranges[0].0 < s.ranges[0].0 {
+                fail_with(mut c, .Invalid)
+                return all
+            }
+            all.ranges.push((s.ranges[0].0, to.ranges[0].0))
+            continue
+        }
+        for r in s.ranges { all.ranges.push(r) }
+    }
+    if !take(mut c, ']') { fail_with(mut c, .Invalid) }
+    if not { inverted(move all) } else { tidied(move all) }
+}
+
+// Matching
+
+priv struct Run { text: Vec<u32>, work: u64 }
+
+/// The places that the program can be in after the characters so far, each once.
+priv struct Places { list: Vec<u32>, seen: Vec<u64> }
+
+/// Runs the program from `start` at character `at`. `whole` asks that it uses up the rest.
+priv fn follow(c: Compiler, mut run: Run, start: u32, at: u64, whole: bool, depth: u32) -> bool {
+    let now = Places { list: [], seen: Vec.filled(c.steps.len(), std.u64.MAX) }
+    let next = Places { list: [], seen: Vec.filled(c.steps.len(), std.u64.MAX) }
+    let pos = at
+    enter(c, mut run, mut now, start, pos, depth)
+    loop {
+        for i in 0..now.list.len() {
+            let pc = now.list[i]
+            match c.steps[pc.to_u64()] {
+                .Done => { if !whole || pos == run.text.len() { return true } }
+                .One { set } => {
+                    if pos < run.text.len() && has(c.sets[set.to_u64()], run.text[pos]) { enter(c, mut run, mut next, pc + 1, pos + 1, depth) }
+                }
+                _ => {}
+            }
+            if run.work > MAX_WORK { return false }
+        }
+        if pos >= run.text.len() || next.list.is_empty() { return false }
+        pos += 1
+        std.mem.swap(mut now, mut next)
+        next.list.clear()
+    }
+}
+
+/// Adds the place `pc` and all that can be reached from it without a character.
+priv fn enter(c: Compiler, mut run: Run, mut into: Places, pc: u32, pos: u64, depth: u32) {
+    let todo: Vec<u32> = [pc]
+    while (try todo.pop()).ok() is .Some(at) {
+        let i = at.to_u64()
+        run.work += 1
+        if run.work > MAX_WORK { return }
+        if into.seen[i] == pos { continue }
+        into.seen[i] = pos
+        let n = run.text.len()
+        match c.steps[i] {
+            .Jump { to } => todo.push(to)
+            .Split { to } => {
+                todo.push(to)
+                todo.push(at + 1)
+            }
+            .Start => { if pos == 0 { todo.push(at + 1) } }
+            .End => { if pos == n { todo.push(at + 1) } }
+            .Edge { not } => {
+                let w = word_set()
+                let before = pos > 0 && has(w, run.text[pos - 1])
+                let after = pos < n && has(w, run.text[pos])
+                if (before != after) != not { todo.push(at + 1) }
+            }
+            .Ahead { not, to } => {
+                if depth > MAX_NESTING {
+                    run.work = MAX_WORK + 1
+                    return
+                }
+                if follow(c, mut run, at + 1, pos, false, depth + 1) != not { todo.push(to) }
+            }
+            .One { .. } | .Done => into.list.push(at)
+        }
+    }
+}
