@@ -1,0 +1,169 @@
+/// Puts a password in place of its stand-in in the body of a request, escaped as the body's format needs it.
+///
+/// Only a stand-in that is the whole value of a field counts. Otherwise someone could wrap it in a text that
+/// the server shows to others.
+namespace nt.vault
+
+@derive(Copy, Eq, Show)
+pub enum Swap {
+    Done
+    /// The body has no stand-in.
+    Absent
+    /// It is part of a longer value, a name, or packed in a way that we can't follow.
+    Hidden
+    /// It is there more than once.
+    Twice
+}
+
+@derive(Copy)
+priv enum Format { Form, Multipart, Json }
+
+priv fn format_of(content_type: view str, body: [u8]) -> Option<Format> {
+    let kind = std.text.ascii_lower_str(content_type.to_owned())
+    if kind.starts_with("application/x-www-form-urlencoded") { return .Some(.Form) }
+    if kind.starts_with("multipart/form-data") { return .Some(.Multipart) }
+    // Scripts often send JSON without saying so.
+    for c in body {
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { continue }
+        return if c == '{' || c == '[' { .Some(.Json) } else { .None }
+    }
+    .None
+}
+
+/// Where `what` begins in `all` at or after `from`, or the length of `all`.
+priv fn find(all: [u8], what: [u8], from: u64) -> u64 {
+    let at = from
+    while what.len() > 0 && at + what.len() <= all.len() {
+        at = all.find_byte(at, all.len(), what[0])
+        if at + what.len() > all.len() { break }
+        if all[at..at + what.len()] == what { return at }
+        at += 1
+    }
+    all.len()
+}
+
+priv fn starts_at(all: [u8], at: u64, what: [u8]) -> bool { at + what.len() <= all.len() && all[at..at + what.len()] == what }
+
+/// Changes `body` only when it answers `Done`.
+pub fn swap(mut body: Vec<u8>, content_type: view str, stand_in: view str, real: view str) -> Swap {
+    let token = std.bytes.of_str(stand_in)
+    let at = find(body, token, 0)
+    if at == body.len() || token.is_empty() { return .Absent }
+    let end = at + token.len()
+    if find(body, token, end) < body.len() { return .Twice }
+    let .Some(format) = format_of(content_type, body) else { return .Hidden }
+    let put: Vec<u8> = match format {
+        .Form => {
+            if at == 0 || body[at - 1] != '=' || end < body.len() && body[end] != '&' { return .Hidden }
+            // The `=` has to be the one after the name.
+            let k = at - 1
+            while k > 0 && body[k - 1] != '&' {
+                k -= 1
+                if body[k] == '=' { return .Hidden }
+            }
+            form_escaped(real)
+        }
+        .Multipart => {
+            if at < 4 || body[at - 4..at] != std.bytes.of_str("\r\n\r\n")[..] || !starts_at(body, end, std.bytes.of_str("\r\n--")) { return .Hidden }
+            std.bytes.of_str(real)
+        }
+        .Json => {
+            if !is_json_value(body, at, end) { return .Hidden }
+            json_escaped(real)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(body.len() + put.len())
+    out.push_bytes(body[0..at])
+    out.push_bytes(put)
+    out.push_bytes(body[end..])
+    body = move out
+    .Done
+}
+
+/// Whether the text from `at` to `end` is a string of its own in a JSON text, and not a name.
+priv fn is_json_value(body: [u8], at: u64, end: u64) -> bool {
+    let i: u64 = 0
+    while i < at {
+        if body[i] != '"' {
+            i += 1
+            continue
+        }
+        let start = i + 1
+        i = start
+        while i < body.len() && body[i] != '"' { i += if body[i] == '\\' { 2 } else { 1 } }
+        if start == at {
+            if i != end || i >= body.len() { return false }
+            i += 1
+            while i < body.len() && (body[i] == ' ' || body[i] == '\n' || body[i] == '\r' || body[i] == '\t') { i += 1 }
+            return i == body.len() || body[i] != ':'
+        }
+        i += 1
+    }
+    false
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// https://url.spec.whatwg.org/#concept-urlencoded-byte-serializer
+priv fn form_escaped(s: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        if c == ' ' { out.push('+') }
+        else if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '*' || c == '-' || c == '.' || c == '_' { out.push(c) }
+        else {
+            out.push('%')
+            out.push(HEX.byte((c >> 4).to_u64()))
+            out.push(HEX.byte((c & 15).to_u64()))
+        }
+    }
+    out
+}
+
+/// As `JSON.stringify` writes it, without the quotes.
+priv fn json_escaped(s: view str) -> Vec<u8> {
+    let quoted = std.bytes.of_str(std.json.encode(s.to_owned()))
+    quoted[1..quoted.len() - 1].to_vec()
+}
+
+// Echoes
+
+priv fn html_escaped(s: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        match c {
+            '&' => out.push_bytes(std.bytes.of_str("&amp;"))
+            '<' => out.push_bytes(std.bytes.of_str("&lt;"))
+            '>' => out.push_bytes(std.bytes.of_str("&gt;"))
+            '"' => out.push_bytes(std.bytes.of_str("&quot;"))
+            '\'' => out.push_bytes(std.bytes.of_str("&#39;"))
+            _ => out.push(c)
+        }
+    }
+    out
+}
+
+/// Puts `stand_in` back where a server repeats the password, plain or escaped as forms, JSON or HTML do it.
+/// Returns how often. A server that packs it in another way gets past this.
+pub fn hide_echo(mut bytes: Vec<u8>, real: view str, stand_in: view str) -> u64 {
+    if real.is_empty() { return 0 }
+    let forms: Vec<Vec<u8>> = []
+    for f in move [std.bytes.of_str(real), form_escaped(real), json_escaped(real), html_escaped(real)].to_vec() { if !forms.contains(f) { forms.push(f) } }
+    let token = std.bytes.of_str(stand_in)
+    let count: u64 = 0
+    for f in forms {
+        let at = find(bytes, f, 0)
+        if at == bytes.len() { continue }
+        let out: Vec<u8> = []
+        let from: u64 = 0
+        while at < bytes.len() {
+            count += 1
+            out.push_bytes(bytes[from..at])
+            out.push_bytes(token)
+            from = at + f.len()
+            at = find(bytes, f, from)
+        }
+        out.push_bytes(bytes[from..])
+        bytes = move out
+    }
+    count
+}
