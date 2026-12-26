@@ -76,6 +76,17 @@ struct FleetClient {
     is_window: bool
     /// The version that controls it, or 0.
     crew: u32
+    /// The number of the page or worker that started this worker.
+    creator: u32
+}
+
+/// A visit whose document isn't there yet.
+struct Visit {
+    /// The number of the page to come in the network session, and of the one that it replaces.
+    owner: u32
+    from: u32
+    id: str
+    reloads: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -121,6 +132,9 @@ pub struct Fleet {
     crews: Vec<Crew>
     clients: Vec<FleetClient>
     errands: Vec<Errand>
+    visits: Vec<Visit>
+    /// Requests that wait for the answer of a version.
+    fetches: Vec<(nt.net.RequestId, u32)>
     /// Which worker's turn is next.
     next: u64
     /// Scopes or pages changed, so [[Fleet.settle]] has to look.
@@ -141,7 +155,7 @@ pub fn FleetRef.open(context: u32, net: nt.net.SessionRef, key: std.crypto.SipKe
     let loader = LOADER_OWNER + context
     let _ = net.with({ mut s => s.set_context(loader, context) })
     let fleet = Fleet {
-        context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], next: 0, is_stale: false
+        context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], visits: [], fetches: [], next: 0, is_stale: false
     }
     FleetRef { raw: std.hot.box_new(FleetSlot { inner: Box.new(move fleet) }) }
 }
@@ -220,10 +234,25 @@ fn enter_fleet(h: Host, creator: u32) {
         let crew: u32 = 0
         if inherits { for c in f.clients { if c.owner == creator { crew = c.crew } } }
         else if f.find_match(url) is .Some(i) { crew = f.registrations[i].active }
-        let id = f.new_client_id()
-        f.clients.push(FleetClient { id, owner, group: h.group, inbox, url: url.clone(), is_window, crew })
+        let id = ""
+        for v in f.visits { if v.owner == owner { id = v.id.clone() } }
+        f.visits.retain({ v => v.owner != owner })
+        if id.is_empty() { id = f.new_client_id() }
+        f.clients.push(FleetClient { id, owner, group: h.group, inbox, url: url.clone(), is_window, crew, creator })
+        // Its first requests may leave before the fleet has its next turn.
+        if f.hears_fetch(crew) { let _ = f.net.with({ mut s => s.guard(owner, true) }) }
         if crew != 0 { f.is_stale = true }
         if crew != 0 && is_window { f.look_for_update(crew) }
+    }
+}
+
+/// Says that a page is about to be replaced by the one that loads as `owner`, for the `fetch` event.
+pub fn Host.expect_visit(h: Host, owner: u32, reloads: bool) {
+    let from = h.page.with({ mut p => p.net_owner }) ?? 0
+    let _ = fleet_of(h).with() { mut f =>
+        f.visits.retain({ v => v.from != from })
+        let id = f.new_client_id()
+        f.visits.push(Visit { owner, from, id, reloads })
     }
 }
 
@@ -681,7 +710,7 @@ fn Fleet.claim(mut f: Fleet, crew: u32) -> bool {
 priv fn Fleet.hears_fetch(f: Fleet, crew: u32) -> bool { if f.find_crew(crew) is .Some(k) { f.crews[k].handles_fetch } else { false } }
 
 /// Tells the network session whose requests to hand over.
-priv fn Fleet.guard(f: Fleet) {
+priv fn Fleet.guard(mut f: Fleet) {
     let scopes: Vec<str> = []
     for r in f.registrations { if !r.is_gone && f.hears_fetch(r.active) { scopes.push(r.scope.clone()) } }
     let owners = [(c.owner, f.hears_fetch(c.crew)) for c in f.clients]
@@ -689,6 +718,79 @@ priv fn Fleet.guard(f: Fleet) {
         s.set_scopes(f.context, scopes)
         for o in owners { s.guard(o.0, o.1) }
     }
+    // Nobody may look again once the last registration is gone.
+    let _ = f.take_requests()
+}
+
+// Requests
+
+/// Orders `fetch` events for requests that the network session holds back. Answers whether there were
+/// any. https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+priv fn Fleet.take_requests(mut f: Fleet) -> bool {
+    let all = f.net.with({ mut s => s.take_handed(f.context) }) ?? []
+    let any = !all.is_empty()
+    for x in move all {
+        let client = f.clients.find_index({ c => c.owner == x.ask.owner })
+        let visits = x.ask.mode == .Navigate
+        let crew: u32 = 0
+        if visits { if f.find_match(x.url) is .Some(k) { crew = f.registrations[k].active } }
+        else if client is .Some(c) { crew = f.clients[c].crew }
+        let at = f.find_crew(crew)
+        if at is .Some(k) && f.crews[k].handles_fetch {
+            let about = f.fetch_json(x, client, k)
+            f.fetches.push((x.id, crew))
+            f.crews[k].queue.push(FleetNews { about, message: .None, body: x.ask.body.clone() })
+        } else { let _ = f.net.with({ mut s => s.pass_on(x.id) }) }
+    }
+    any
+}
+
+priv fn Fleet.fetch_json(f: Fleet, x: nt.net.Handed, client: Option<u64>, k: u64) -> str {
+    let ask = x.ask
+    let visits = ask.mode == .Navigate
+    // Whoever asked, and the page or worker that comes of it.
+    let (from, resulting, reloads) = ("", "", false)
+    if visits {
+        for v in f.visits { if v.owner == ask.owner {
+            resulting = v.id.clone()
+            reloads = v.reloads
+            for c in f.clients { if c.owner == v.from { from = c.id.clone() } }
+        } }
+    } else if client is .Some(c) {
+        if ask.destination == "worker" {
+            resulting = f.clients[c].id.clone()
+            for o in f.clients { if o.owner == f.clients[c].creator { from = o.id.clone() } }
+        } else { from = f.clients[c].id.clone() }
+    }
+    let mode = match ask.mode { .Navigate => "navigate", .NoCors => "no-cors", .Cors => "cors", .SameOrigin => "same-origin" }
+    let credentials = match ask.credentials { .Omit => "omit", .SameOrigin => "same-origin", .Include => "include" }
+    let redirect = if visits { "manual" } else { match ask.on_redirect { .Follow => "follow", .Error => "error", .Manual => "manual" } }
+    let cache = match ask.cache { .Default => "default", .NoStore => "no-store", .Reload => "reload", .NoCache => "no-cache", .ForceCache => "force-cache", .OnlyIfCached => "only-if-cached" }
+    let named = nt.net.destination_of(ask)
+    let destination = if named == "empty" { "" } else { named }
+    // A visit that nobody's link started has this policy in Chromium.
+    let policy: str = if visits && !ask.from.is_http() { "unsafe-url" } else { ask.policy.name().to_owned() }
+    let headers = ["[${std.json.encode(h.name)},${std.json.encode(h.value)}]" for h in x.headers]
+    let preload = "null"
+    if visits && f.find_registration(f.crews[k].registration) is .Some(r) && f.registrations[r].preloads { preload = std.json.encode(f.registrations[r].preload_header) }
+    let request = "\"url\":${std.json.encode(x.url.href())},\"method\":${std.json.encode(ask.method)},\"mode\":\"$mode\",\"credentials\":\"$credentials\",\"redirect\":\"$redirect\",\"cache\":\"$cache\",\"destination\":\"$destination\",\"referrer\":${std.json.encode(x.referrer)},\"referrerPolicy\":\"$policy\",\"integrity\":${std.json.encode(ask.integrity)},\"keepalive\":${ask.keepalive}"
+    "{\"k\":\"fetch\",\"id\":${x.id.raw},\"client\":\"$from\",\"resulting\":\"$resulting\",\"reload\":$reloads,\"preload\":$preload,\"headers\":[${std.text.join(headers, ",")}],\"request\":{$request}}"
+}
+
+/// Forgets requests that nobody waits for any more.
+priv fn Fleet.drop_requests(mut f: Fleet) {
+    if f.fetches.is_empty() { return }
+    let all = f.fetches.clone()
+    let open = f.net.with({ mut s => [s.is_at_worker(x.0) for x in all] }) ?? []
+    for i in 0..open.len() {
+        if !open[i] { f.fetches.retain({ x => x.0 != all[i].0 }) }
+    }
+}
+
+/// Lets the network answer what a version that ends has not.
+priv fn Fleet.give_back(mut f: Fleet, crew: u32) {
+    for x in f.fetches { if x.1 == crew { let _ = f.net.with({ mut s => s.pass_on(x.0) }) } }
+    f.fetches.retain({ x => x.1 != crew })
 }
 
 // Running them
@@ -704,7 +806,7 @@ fn is_fleet_awake(h: Host) -> bool {
 fn fleet_is_busy(h: Host) -> bool {
     if !is_fleet_awake(h) { return false }
     let fleet = fleet_of(h)
-    let is_due = fleet.with({ mut f => f.is_stale || f.errands.any({ e => e.due <= f.now }) || f.crews.any({ c => !c.queue.is_empty() || c.state == .Activating }) }) ?? false
+    let is_due = fleet.with({ mut f => f.is_stale || f.errands.any({ e => e.due <= f.now }) || f.net.with({ mut s => s.has_handed_for(f.context) }) == .Some(true) || f.crews.any({ c => !c.queue.is_empty() || c.state == .Activating }) }) ?? false
     if is_due { return true }
     for w in crew_hosts(h) {
         let loading = w.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
@@ -740,7 +842,8 @@ fn turn_fleet(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fet
     } ?? 0
     let moved = fleet.with() { mut f =>
         f.now += passed
-        f.hear() || f.advance() || f.settle()
+        f.drop_requests()
+        f.hear() || f.take_requests() || f.advance() || f.settle()
     }
     if moved == .Some(true) { return .Ran }
     let until: Option<u64> = .None
@@ -790,13 +893,14 @@ priv fn Fleet.next_turn(mut f: Fleet, n: u64) -> CrewTurn {
     if c.state == .Redundant {
         // Pages keep talking to an old version until they hear of the new one.
         if c.host.is_some() && f.has_clients(c.id) { return .Nothing }
+        f.give_back(c.id)
         if (try f.crews.remove(i)).ok() is .Some(gone) { return .Close { crew: gone } }
         return .Nothing
     }
     let .Some(host) = c.host else {
         return if c.is_new || !c.queue.is_empty() { .Open { id: c.id } } else { .Nothing }
     }
-    let rests = c.is_running && c.queue.is_empty() && c.state != .Installing && c.state != .Activating
+    let rests = c.is_running && c.queue.is_empty() && c.state != .Installing && c.state != .Activating && !f.fetches.any({ x => x.1 == c.id })
     if rests && !f.clients.any({ x => x.url.origin() == origin }) && !f.errands.any({ e => e.url.origin() == origin && e.stage != .New }) {
         // Its last page is gone. The next event starts it again.
         f.crews[i].host = .None
@@ -847,8 +951,11 @@ priv fn open_crew(h: Host, fleet: FleetRef, id: u32) needs { Js, std.sys.Clock }
 
 /// The script of a service worker ran.
 fn crew_ran(h: Host, crew: u32, ok: bool) {
+    let hears = h.page.with({ mut p => p.names.intern("fetch") }) is .Some(atom) && h.realm({ mut r => r.events.is_heard(atom) }) == .Some(true)
     let _ = fleet_of(h).with() { mut f =>
         let .Some(i) = f.find_crew(crew) else { return }
+        // What it listens to later doesn't count, as in Chromium.
+        if f.crews[i].state == .Parsed { f.crews[i].handles_fetch = hears }
         // One that worked before gets its events, whatever its script does now.
         if ok || f.crews[i].state != .Parsed { f.crews[i].is_running = true } else { f.crews[i].is_broken = true }
     }
