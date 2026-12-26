@@ -124,6 +124,9 @@ for p in props:
     if g and g["resolver"] in PHYSICAL: physical.setdefault(g["name"], []).append((PHYSICAL.index(g["resolver"]), p["name"]))
 physical = {g: [n for _, n in sorted(v)] for g, v in physical.items()} | EXTRA_PHYSICAL
 
+# Keywords that only a comment in css_properties.json5 or the parser's code names.
+MORE_KEYWORDS = {"text-align": ["-webkit-match-parent"]}
+
 flags, group, resolver, links, link_at, kws, kw_at = [0, 1], ["Rare"] * 2, [0, 0], [], [0, 0], [], [0, 0]
 for n in names:
     p, f = by_name[n], 0
@@ -139,6 +142,7 @@ for n in names:
     if logical: f |= 32
     if surrogate: f |= 64
     if n in GROUP_OF: f |= 128
+    if p.get("valid_for_marker"): f |= 256
     flags.append(f)
     group.append(GROUP_OF.get(n, "RareInherited" if p.get("inherited") else "Rare"))
     resolver.append(RESOLVERS.index(g["resolver"]) if logical else 0)
@@ -147,7 +151,7 @@ for n in names:
     kw_at.append(len(kws))
     if p.get("field_template") == "keyword":
         on = [w for flag, ws in p.get("runtime_enabled_keywords", {}).items() if flag not in OFF for w in ws]
-        kws += sorted({kw_id[k] for k in p.get("keywords", []) + on})
+        kws += sorted({kw_id[k] for k in p.get("keywords", []) + on + MORE_KEYWORDS.get(n, [])})
 link_at.append(len(links))
 kw_at.append(len(kws))
 
@@ -258,7 +262,7 @@ for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
         for n in left.split(", "):
             if n not in ident: raise SystemExit(f"grammar: no property {n!r}")
             grammar[ident[n]] = SHORT[right] if right[0] == "!" else Grammar(right, rules).whole()
-named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track")}
+named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track", "image", "transform-fn")}
 grammar_at = [0, 0]
 for n in names:
     i = ident[n]
@@ -292,7 +296,7 @@ out = [f"/// The property and keyword tables behind `PropId` and `Kw`. {HEAD}", 
        *(f"priv const G_{const(n)}: u64 = {at}" for n, at in named.items()), ""]
 out += array("By id, then the aliases.", "PROP_NAMES", "str", quoted(["", "--*"] + names + aliases))
 out += array("What each alias stands for.", "PROP_ALIASES", "u16", nums(ident[by_name[a]["alias_for"]] for a in aliases))
-out += array("Bits as in `PropId.is_inherited` and the functions after it.", "PROP_FLAGS", "u8", nums(flags))
+out += array("Bits as in `PropId.is_inherited` and the functions after it.", "PROP_FLAGS", "u16", nums(flags))
 out += array("Where the computed value lives.", "PROP_GROUPS", "Group", ["." + g for g in group])
 out += array("How a logical property finds its physical one, as in `PropId.to_physical`.", "PROP_RESOLVERS", "u8", nums(resolver))
 out += array("Start of each property's part of `PROP_LINKS`.", "PROP_LINK_AT", "u16", nums(link_at))

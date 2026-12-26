@@ -40,8 +40,21 @@ Work inside your package's directory. To change another package's public types, 
 ## Before you open a pull request
 
 `blood check && blood lint && blood test`, and run the harness fixtures for your area. While you
-work, re-run only the tests that failed. Keep pull requests small and self-contained. A change that
-lowers a fixture's score says so and why.
+work, re-run only the tests that failed. Keep pull requests small and self-contained.
+
+**CI holds every match with Chromium.** The Linux job runs all fixtures and fails, with a line that
+starts with `regressions:`, when a check in `harness/expected/linux-x64.json` stops matching. To see why:
+
+```sh
+blood build nosferatab.main -o out/nosferatab
+node harness/runner/bin/harness.mjs refs   # once, and after fixtures change
+node harness/runner/bin/harness.mjs run --browser "$PWD/out/nosferatab" --tolerance-channel 2 \
+  --expectations harness/expected/linux-x64.json
+```
+
+`harness/out/index.html` then shows both pictures and the wrong elements. When your change makes more
+match, add `--update-expectations` and commit the file. Taking a check off the list needs a reason in
+the pull request.
 
 Blood is pre-alpha: `blood guide` is the authority on syntax, and
 [docs/blood-notes.md](docs/blood-notes.md) lists what we learned the hard way. Add to it.
@@ -59,15 +72,21 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   `queue` by hand.
 - **Changes to `.github/` or `tools/merge.sh`** don't go through the queue, because they decide what it
   does. The design thread reads them and merges them.
-- **`tools/merge.sh --direct`** merges without the queue. Use it only when the queue or `main` is broken
-  and the coordinator says so.
+- **`tools/merge.sh --direct`** merges without the queue. It is only for a broken queue or a broken
+  `main`, when the coordinator says so: every direct merge makes the queue start its round again.
+- **What Sam decided on 2026-12-25,** until Sam says otherwise: changes may merge without the queue, and
+  a pass on Sam's Mac counts in place of GitHub's macOS runner. Linux on GitHub must pass before every
+  merge. The known costs: two changes merged directly can clash and break `main` for a while, and
+  Sam's Mac runs macOS 27, so a problem only on macOS 15 shows after the merge.
 - **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
   `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
+  The queue's own files (`.github/queue/`, `queue.yml`) don't either, because they run only on Linux.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
 - **A pass on Sam's Mac counts** in place of the runner: `tools/merge.sh --mac-tested <full commit>`.
   Use it only when the coordinator told you that this exact commit passed there. The pass stays valid
   when you merge `main` into your branch afterwards, or change other files. The tool refuses when your
-  own change to the files above is no longer the same. The merge message records both commits.
+  own change to the files above is no longer the same. If `main` changed lines right next to yours, it
+  also refuses when you committed to those files since. The merge message records both commits.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.

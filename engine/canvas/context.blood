@@ -1,0 +1,355 @@
+/// One 2D context: its state, and the drawing it has recorded since the bitmap last saw any. After
+/// Blink's `base_rendering_context_2d.cc` and `canvas_rendering_context_2d_state.cc`.
+namespace nt.canvas
+
+/// What a page set `fillStyle` or `strokeStyle` to.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Color(nt.base.Color)
+    /// A row of [[Canvases]].
+    Paint(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Start, End, Left, Right, Center }
+@derive(Copy, Eq, Show)
+pub enum Baseline { Alphabetic, Top, Middle, Bottom, Ideographic, Hanging }
+
+/// `font`, resolved against the canvas element.
+pub struct Font { pub css: str, pub families: Vec<str>, pub size: f32, pub style: nt.text.FontStyle }
+
+pub fn Font.initial() -> Font {
+    Font { css: "10px sans-serif", families: ["sans-serif"], size: 10.0, style: nt.text.FontStyle { weight: 400, stretch: 100.0, slant: .Upright } }
+}
+
+pub struct State {
+    pub matrix: Matrix
+    /// Nothing is drawn while the matrix can't be undone.
+    pub invertible: bool
+    /// Fill, then stroke.
+    pub styles: [Style; 2]
+    /// The version of a gradient that the bitmap has for each.
+    versions: [u32; 2]
+    pub width: f64
+    pub cap: u32
+    pub join: u32
+    pub miter: f64
+    pub dash: Vec<f64>
+    pub dash_offset: f64
+    pub alpha: f64
+    pub blend: u32
+    pub shadow: nt.base.Color
+    pub shadow_x: f64
+    pub shadow_y: f64
+    pub shadow_blur: f64
+    pub smooth: bool
+    /// 1 low, 2 medium, 3 high.
+    pub quality: u32
+    pub font: Font
+    pub align: Align
+    pub baseline: Baseline
+    /// `None` follows the element.
+    pub rtl: Option<bool>
+    /// Between letters and between words, in px.
+    pub letters: f64
+    pub words: f64
+    clipped: bool
+}
+
+pub fn State.initial() -> State {
+    State {
+        matrix: IDENTITY, invertible: true, styles: [.Color(nt.base.BLACK), .Color(nt.base.BLACK)], versions: [0, 0]
+        width: 1.0, cap: 0, join: 0, miter: 10.0, dash: [], dash_offset: 0.0, alpha: 1.0, blend: 0
+        shadow: nt.base.Color { rgba: 0 }, shadow_x: 0.0, shadow_y: 0.0, shadow_blur: 0.0, smooth: true, quality: 1
+        font: Font.initial(), align: .Start, baseline: .Alphabetic, rtl: .None, letters: 0.0, words: 0.0, clipped: false
+    }
+}
+
+pub struct Context {
+    pub state: State
+    priv saved: Vec<State>
+    pub path: Path
+    pub list: List
+    pub width: u32
+    pub height: u32
+    /// `{alpha: false}`
+    pub opaque: bool
+}
+
+pub const FILL: u64 = 0
+pub const STROKE: u64 = 1
+
+/// As much as Blink allows, and more than any page that works.
+priv const MAX_SAVED: u64 = 4000
+
+pub fn Context.new(width: u32, height: u32, opaque: bool) -> Context {
+    Context { state: State.initial(), saved: [], path: Path.new(), list: List.new(), width, height, opaque }
+}
+
+/// `reset()`, and what a new size does.
+pub fn Context.reset(mut c: Context) {
+    c.state = State.initial()
+    c.saved.clear()
+    c.path.clear()
+    c.list.bytes.clear()
+    c.list.op(OP_RESET, [])
+}
+
+pub fn Context.save(mut c: Context) {
+    if c.saved.len() >= MAX_SAVED { return }
+    let s = c.state
+    c.saved.push(State {
+        matrix: s.matrix, invertible: s.invertible, styles: s.styles, versions: s.versions, width: s.width, cap: s.cap, join: s.join
+        miter: s.miter, dash: s.dash.clone(), dash_offset: s.dash_offset, alpha: s.alpha, blend: s.blend, shadow: s.shadow
+        shadow_x: s.shadow_x, shadow_y: s.shadow_y, shadow_blur: s.shadow_blur, smooth: s.smooth, quality: s.quality
+        font: Font { css: s.font.css.clone(), families: s.font.families.clone(), size: s.font.size, style: s.font.style }
+        align: s.align, baseline: s.baseline, rtl: s.rtl, letters: s.letters, words: s.words, clipped: s.clipped
+    })
+    c.list.op(OP_SAVE, [])
+}
+
+pub fn Context.restore(mut c: Context) {
+    let .Some(old) = (try c.saved.pop()).ok() else { return }
+    let before = c.state.matrix
+    c.state = move old
+    c.list.op(OP_RESTORE, [])
+    c.follow(before)
+}
+
+// The path stays where it is on the canvas when the matrix changes, so it moves in the new space.
+priv fn Context.follow(mut c: Context, before: Matrix) {
+    if c.path.is_empty() || before == c.state.matrix || !c.state.invertible { return }
+    if c.state.matrix.invert() is .Some(back) { c.path.transform(back.mul(before)) }
+}
+
+pub fn Context.set_matrix(mut c: Context, m: Matrix) {
+    let before = c.state.matrix
+    c.state.invertible = m.invert().is_some()
+    // The path waits in the last space that could be drawn in.
+    if !c.state.invertible { return }
+    if m == before { return }
+    c.state.matrix = m
+    c.list.op(OP_MATRIX, [m.a, m.b, m.c, m.d, m.e, m.f])
+    c.follow(before)
+}
+pub fn Context.transform(mut c: Context, m: Matrix) { if c.state.invertible { c.set_matrix(c.state.matrix.mul(m)) } }
+
+// Alpha is a byte, while Blink keeps the 0.3 that a page wrote. A byte stands for at most one number
+// of two decimals, and pages write those far more often than others.
+priv fn alpha_of(byte: u32) -> f64 {
+    let short = (byte.to_f64() / 2.55).round() / 100.0
+    if (short * 255.0).round() == byte.to_f64() { short } else { byte.to_f64() / 255.0 }
+}
+
+fn channels(c: nt.base.Color) -> [f64; 4] {
+    let v = c.rgba
+    [(v >> 24).to_f64() / 255.0, (v >> 16 & 255).to_f64() / 255.0, (v >> 8 & 255).to_f64() / 255.0, alpha_of(v & 255)]
+}
+
+pub fn Context.set_color(mut c: Context, which: u64, color: nt.base.Color) {
+    if c.state.styles[which] == .Color(color) { return }
+    c.state.styles[which] = .Color(color)
+    put_color(mut c.list, which, color)
+}
+
+priv fn put_color(mut l: List, which: u64, color: nt.base.Color) {
+    l.head(OP_COLOR, 5)
+    l.word(which.to_u32())
+    for v in channels(color) { l.number(v) }
+}
+
+/// `row` is one of [[Canvases]], which sends it before the next drawing.
+pub fn Context.set_paint(mut c: Context, which: u64, row: u32) {
+    c.state.styles[which] = .Paint(row)
+    c.state.versions[which] = 0
+}
+
+/// After a change of the line's width, cap, join or miter limit.
+pub fn Context.send_line(mut c: Context) {
+    c.list.head(OP_LINE, 4)
+    c.list.number(c.state.width)
+    c.list.word(c.state.cap)
+    c.list.word(c.state.join)
+    c.list.number(c.state.miter)
+}
+pub fn Context.send_dash(mut c: Context) {
+    let n = c.state.dash.len()
+    // Dashes that are all 0 draw a solid line.
+    let sum = 0.0
+    for v in c.state.dash { sum += v }
+    if sum <= 0.0 { n = 0 }
+    c.list.head(OP_DASH, 1 + n)
+    c.list.number(c.state.dash_offset)
+    for i in 0..n { c.list.number(c.state.dash[i]) }
+}
+/// Ignores lists with a negative value. An odd one counts twice.
+pub fn Context.set_dash(mut c: Context, values: [f64]) {
+    if values.len() > MAX_WORDS / 4 { return }
+    for v in values { if !std.f64.is_finite(v) || v < 0.0 { return } }
+    c.state.dash = values.to_vec()
+    if values.len() % 2 == 1 { for v in values { c.state.dash.push(v) } }
+    c.send_dash()
+}
+pub fn Context.set_alpha(mut c: Context, v: f64) {
+    if !(v >= 0.0 && v <= 1.0) || v == c.state.alpha { return }
+    c.state.alpha = v
+    c.list.op(OP_ALPHA, [v])
+}
+pub fn Context.set_blend(mut c: Context, name: view str) {
+    for i in 0..BLENDS.len() {
+        if BLENDS[i] == name {
+            c.state.blend = i.to_u32()
+            put_blend(mut c.list, i.to_u32())
+            return
+        }
+    }
+}
+priv fn put_blend(mut l: List, row: u32) {
+    l.head(OP_BLEND, 1)
+    l.word(row)
+}
+pub fn Context.send_shadow(mut c: Context) {
+    let v = channels(c.state.shadow)
+    c.list.op(OP_SHADOW, [v[0], v[1], v[2], v[3], c.state.shadow_x, c.state.shadow_y, c.state.shadow_blur / 2.0])
+}
+pub fn Context.send_smoothing(mut c: Context) {
+    c.list.head(OP_SMOOTHING, 1)
+    c.list.word(if c.state.smooth { c.state.quality } else { 0 })
+}
+
+/// The whole state, for a bitmap that starts over.
+priv fn Context.send_state(mut c: Context) {
+    let s = c.state.matrix
+    if s != IDENTITY { c.list.op(OP_MATRIX, [s.a, s.b, s.c, s.d, s.e, s.f]) }
+    for which in 0u64..2 {
+        c.state.versions[which] = 0
+        if c.state.styles[which] is .Color(color) { if color != nt.base.BLACK { put_color(mut c.list, which, color) } }
+    }
+    c.send_line()
+    if !c.state.dash.is_empty() || c.state.dash_offset != 0.0 { c.send_dash() }
+    if c.state.alpha != 1.0 { c.list.op(OP_ALPHA, [c.state.alpha]) }
+    if c.state.blend != 0 { put_blend(mut c.list, c.state.blend) }
+    if c.state.shadow.rgba & 255 != 0 { c.send_shadow() }
+    c.send_smoothing()
+}
+
+/// Forgets drawing that nobody saw when a rectangle is about to cover all of it, so that an animation
+/// costs nothing until someone looks.
+priv fn Context.start_over(mut c: Context, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let m = c.state.matrix
+    if !c.saved.is_empty() || c.state.clipped || m.b != 0.0 || m.c != 0.0 { return false }
+    let (x0, y0) = m.apply(x, y)
+    let (x1, y1) = m.apply(x + w, y + h)
+    if std.f64.min(x0, x1) > 0.0 || std.f64.min(y0, y1) > 0.0 { return false }
+    if std.f64.max(x0, x1) < c.width.to_f64() || std.f64.max(y0, y1) < c.height.to_f64() { return false }
+    c.list.bytes.clear()
+    c.list.op(OP_RESET, [])
+    c.send_state()
+    true
+}
+
+pub fn Context.clear_rect(mut c: Context, x: f64, y: f64, w: f64, h: f64) {
+    if !c.can_draw([x, y, w, h]) || c.start_over(x, y, w, h) { return }
+    c.list.op(OP_CLEAR, [x, y, w, h])
+}
+
+pub fn Context.can_draw(c: Context, values: [f64]) -> bool {
+    for v in values { if !std.f64.is_finite(v.to_f32().to_f64()) { return false } }
+    c.state.invertible
+}
+
+/// A rectangle with positive sides.
+priv fn upright(x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
+    [std.f64.min(x, x + w), std.f64.min(y, y + h), std.f64.abs(w), std.f64.abs(h)]
+}
+
+pub fn Context.fill_rect(mut c: Context, x: f64, y: f64, w: f64, h: f64) {
+    if !c.can_draw([x, y, w, h]) || w == 0.0 || h == 0.0 { return }
+    let s = c.state
+    if s.styles[FILL] is .Color(color) {
+        if color.rgba & 255 == 255 && s.alpha == 1.0 && s.blend == 0 && s.shadow.rgba & 255 == 0 { let _ = c.start_over(x, y, w, h) }
+    }
+    c.list.op(OP_FILL_RECT, upright(x, y, w, h))
+}
+pub fn Context.stroke_rect(mut c: Context, x: f64, y: f64, w: f64, h: f64) {
+    if !c.can_draw([x, y, w, h]) || w == 0.0 && h == 0.0 { return }
+    c.list.op(OP_STROKE_RECT, upright(x, y, w, h))
+}
+
+priv fn put_path(mut c: Context, op: u32, rule: Option<bool>, path: [u8]) -> bool {
+    let words = path.len() / 4 + (if rule.is_some() { 1u64 } else { 0 })
+    if words > MAX_WORDS { return false }
+    c.list.head(op, words)
+    if rule is .Some(even_odd) { c.list.word(if even_odd { 1 } else { 0 }) }
+    c.list.bytes.push_bytes(path)
+    true
+}
+
+/// `path` is that of a `Path2D`, or none for the context's own.
+pub fn Context.fill(mut c: Context, path: Option<Vec<u8>>, even_odd: bool) {
+    if !c.can_draw([]) { return }
+    let _ = put_path(mut c, OP_FILL_PATH, .Some(even_odd), c.path_or(path))
+}
+pub fn Context.stroke(mut c: Context, path: Option<Vec<u8>>) {
+    if !c.can_draw([]) { return }
+    let _ = put_path(mut c, OP_STROKE_PATH, .None, c.path_or(path))
+}
+pub fn Context.clip(mut c: Context, path: Option<Vec<u8>>, even_odd: bool) {
+    if !c.can_draw([]) { return }
+    if put_path(mut c, OP_CLIP, .Some(even_odd), c.path_or(path)) { c.state.clipped = true }
+}
+pub fn Context.path_or(c: Context, path: Option<Vec<u8>>) -> Vec<u8> {
+    match path {
+        .Some(p) => p.clone()
+        .None => c.path.words.view_of().to_vec()
+    }
+}
+
+/// The parts of `image` that lie outside of its size are left out, and so is their share of the target.
+pub fn Context.image(mut c: Context, image: nt.base.ImageId, size: (f64, f64), source: [f64; 4], target: [f64; 4]) {
+    if !c.can_draw(source) || !c.can_draw(target) { return }
+    let s = upright(source[0], source[1], source[2], source[3])
+    let t = upright(target[0], target[1], target[2], target[3])
+    if s[2] == 0.0 || s[3] == 0.0 || t[2] == 0.0 || t[3] == 0.0 { return }
+    let (kx, ky) = (t[2] / s[2], t[3] / s[3])
+    let (w, h) = size
+    let (x0, y0) = (std.f64.max(s[0], 0.0), std.f64.max(s[1], 0.0))
+    let (x1, y1) = (std.f64.min(s[0] + s[2], w), std.f64.min(s[1] + s[3], h))
+    if x1 <= x0 || y1 <= y0 { return }
+    c.list.head(OP_IMAGE, 9)
+    c.list.word(image.raw)
+    for v in [x0, y0, x1 - x0, y1 - y0, t[0] + (x0 - s[0]) * kx, t[1] + (y0 - s[1]) * ky, (x1 - x0) * kx, (y1 - y0) * ky] { c.list.number(v) }
+}
+
+/// `putImageData` for the part of the pixels at `dx dy`, all of which `part` lies in.
+pub fn Context.put_pixels(mut c: Context, pixels: [u8], stride: u64, dx: i32, dy: i32, part: nt.base.PxRect) {
+    if part.w <= 0 || part.h <= 0 { return }
+    let row = part.w.to_u64() * 4
+    // A tall picture goes in bands, as an operation has a longest length.
+    let most = std.num.max((MAX_WORDS - 4) / part.w.to_u64(), 1)
+    let y: u64 = 0
+    while y < part.h.to_u64() {
+        let rows = std.num.min(most, part.h.to_u64() - y)
+        c.list.head(OP_PIXELS, 4 + rows * part.w.to_u64())
+        c.list.word(((dx.to_i64() + part.x.to_i64()) & 0xffff_ffff).to_u32())
+        c.list.word(((dy.to_i64() + part.y.to_i64() + y.to_i64()) & 0xffff_ffff).to_u32())
+        c.list.word(part.w.to_u32())
+        c.list.word(rows.to_u32())
+        for r in y..y + rows {
+            let at = (part.y.to_u64() + r) * stride + part.x.to_u64() * 4
+            c.list.bytes.push_bytes(pixels[at..at + row])
+        }
+        y += rows
+    }
+}
+
+/// How far left of its anchor a text of this width starts.
+pub fn Align.offset(a: Align, width: f64, rtl: bool) -> f64 {
+    match a {
+        .Left => 0.0
+        .Right => width
+        .Center => width / 2.0
+        .Start => if rtl { width } else { 0.0 }
+        .End => if rtl { 0.0 } else { width }
+    }
+}
