@@ -68,8 +68,9 @@ struct nt_net {
   /* Of the network thread. */
   long streams;
   /* A pipe that holds a byte while events wait. Made when somebody asks for it. */
-  int wake[2], has_wake;
-  int started, closing, full;
+  int wake[2], has_wake, holds_byte;
+  /* `fresh`: events came that nobody was told of yet. */
+  int started, closing, full, fresh;
   /* Of the thread that takes events. */
   char *ca_file;
 };
@@ -113,11 +114,22 @@ static _Thread_local event *lent;
 /* With the lock held. */
 static void set_wake(nt_net *net, int on) {
   char byte = 0;
-  if (!net->has_wake) return;
+  if (!net->has_wake || net->holds_byte == on) return;
+  net->holds_byte = on;
   while ((on ? write(net->wake[1], &byte, 1) : read(net->wake[0], &byte, 1)) < 0 && errno == EINTR) {}
 }
 
-/* With the lock held. Takes the buffer. */
+/* With the lock held. Wakes whoever waits for events. */
+static void tell(nt_net *net) {
+  if (!net->fresh) return;
+  net->fresh = 0;
+  if (net->first) set_wake(net, 1);
+  pthread_cond_broadcast(&net->ready);
+}
+
+/* With the lock held. Takes the buffer. The head, the body and the end of a small answer arrive
+ * together, and waking the page's thread for each took more time than its work on them. So the caller
+ * says `tell` when it has nothing more at hand. */
 static event *emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
   event *e = need(calloc(1, sizeof *e));
   e->e.kind = kind;
@@ -126,12 +138,9 @@ static event *emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
   e->body = body;
   net->queued += body.len;
   if (net->last) net->last->next = e;
-  else {
-    net->first = e;
-    set_wake(net, 1);
-  }
+  else net->first = e;
   net->last = e;
-  pthread_cond_broadcast(&net->ready);
+  net->fresh = 1;
   return e;
 }
 
@@ -453,8 +462,9 @@ static void begin(nt_net *net, job *j) {
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
   SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
   /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. The
-   * connection of a stream never tells, so beside one a request would wait for good. */
-  SET(CURLOPT_PIPEWAIT, net->streams ? 0L : 1L);
+   * connection of a stream never tells, so beside one a request would wait for good. Without TLS there
+   * is no HTTP/2, and waiting would only put a slow answer in the way of all others. */
+  SET(CURLOPT_PIPEWAIT, net->streams || !strncasecmp(j->url, "http:", 5) ? 0L : 1L);
   SET(CURLOPT_ACCEPT_ENCODING, "");
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
@@ -565,6 +575,9 @@ static void *run(void *user) {
         /* A stream that is still readable waits for room in the queue, not for its socket. */
         polled[streams++] = (struct curl_waitfd){.fd = j->socket, .events = (short)((j->readable ? 0 : CURL_WAIT_POLLIN) | (writes ? CURL_WAIT_POLLOUT : 0))};
       }
+    pthread_mutex_lock(&net->lock);
+    tell(net);
+    pthread_mutex_unlock(&net->lock);
     curl.multi_poll(net->multi, polled, streams, wait, NULL);
     streams = 0;
     for (job *j = net->running; j; j = j->next)
@@ -703,6 +716,7 @@ void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t metho
   pthread_mutex_lock(&net->lock);
   if (wrong) {
     emit_failure(net, key, name, wrong);
+    tell(net);
     pthread_mutex_unlock(&net->lock);
     job_free(j);
     return;
@@ -731,10 +745,11 @@ void nt_net_send(nt_net *net, uint64_t key, const uint8_t *bytes, size_t len) {
 /* Cancels every request whose key, without its lowest `shift` bits, is `key`. */
 static void cancel(nt_net *net, uint64_t key, int shift) {
   pthread_mutex_lock(&net->lock);
-  for (job *j = net->incoming; j; j = j->next)
-    if (j->key >> shift == key) j->cancelled = 1;
-  for (job *j = net->running; j; j = j->next)
-    if (j->key >> shift == key) j->cancelled = 1;
+  int found = 0;
+  job *lists[] = {net->incoming, net->running};
+  for (int i = 0; i < 2; i++)
+    for (job *j = lists[i]; j; j = j->next)
+      if (j->key >> shift == key) j->cancelled = found = 1;
   int waiting = net->first != NULL;
   net->last = NULL;
   for (event **at = &net->first; *at;) {
@@ -749,9 +764,10 @@ static void cancel(nt_net *net, uint64_t key, int shift) {
     }
   }
   if (waiting && !net->first) set_wake(net, 0);
-  int started = net->started;
+  /* Most pages close with nothing under way. A download that waits for room may have it now. */
+  int wanted = net->started && (found || net->full);
   pthread_mutex_unlock(&net->lock);
-  if (started) curl.multi_wakeup(net->multi);
+  if (wanted) curl.multi_wakeup(net->multi);
 }
 
 void nt_net_cancel(nt_net *net, uint64_t key) { cancel(net, key, 0); }

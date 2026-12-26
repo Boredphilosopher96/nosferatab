@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
@@ -1857,8 +1858,14 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }  // extern "C"
 
 static void fill_world(nt_v8_rt *rt, World *w);
+// Runtimes that have an isolate, on all threads.
+static std::atomic<size_t> g_isolates{0};
+
 void nt_wake(nt_v8_rt *rt) {
-  nt_v8_init(nullptr, 0, 0);
+  // V8 begins with half a megabyte for new objects, so a page's own were copied by some small
+  // collections before it closed. With 4 MB they are garbage by then. V8 takes the memory as it fills.
+  static const char flags[] = "--min-semi-space-size=4";
+  nt_v8_init(reinterpret_cast<const uint8_t *>(flags), sizeof flags - 1, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
   // As in Chromium. V8's own defaults are for small machines: they end a page at 1.4 GB, and collect
@@ -1868,6 +1875,7 @@ void nt_wake(nt_v8_rt *rt) {
   // Compressed pointers reach 4 GB. The rest is for a script that has to be stopped, see `near_limit`.
   params.constraints.set_max_old_generation_size_in_bytes(std::min(params.constraints.max_old_generation_size_in_bytes(), size_t(3) << 30));
   rt->iso = v8::Isolate::New(params);
+  g_isolates++;
   v8::Isolate::Scope is(rt->iso);
   v8::HandleScope hs(rt->iso);
   rt->iso->SetData(0, rt);
@@ -1905,6 +1913,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   if (!iso) return;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
+  g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
@@ -2062,7 +2071,9 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
-static constexpr size_t kMuchLitter = 16 << 20;
+// How much closed worlds may pile up while nobody waits. All isolates together keep to 8 MB, down to 1 MB
+// for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
+static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
 static bool has_grown(nt_v8_rt *rt, size_t most) { return heap_size(rt) >= rt->live + std::max(most, rt->live); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
 // doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
@@ -2075,7 +2086,7 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
 }
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
   Enter e(rt);
-  if (!rt->spare.IsEmpty()) return collect_worlds(rt, 4 << 20);
+  if (!rt->spare.IsEmpty()) return collect_worlds(rt, litter_limit());
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
@@ -2177,7 +2188,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
   // handles of `close_world` have to be gone, or the world survives.
   v8::Isolate::Scope is(rt->iso);
-  collect_worlds(rt, kMuchLitter);
+  collect_worlds(rt, 4 * litter_limit());
 }
 
 // ---- code
