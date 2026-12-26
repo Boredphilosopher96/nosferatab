@@ -113,7 +113,7 @@ struct Canvases {
   uint32_t last = 0;
   std::unordered_map<uint32_t, std::shared_ptr<Canvas>> rows;
 };
-Canvases &canvases() { static auto *t = new Canvases; return *t; }
+Canvases &canvases() { start_skia(); static auto *t = new Canvases; return *t; }
 // Images count up from 1, so the top bit is free.
 uint32_t add(std::shared_ptr<Canvas> c) {
   std::lock_guard l(canvases().lock);
