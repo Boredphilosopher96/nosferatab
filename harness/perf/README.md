@@ -9,6 +9,7 @@ node harness/perf/perf.mjs --browsers chrome,lightpanda,nosferatab --browser out
 node harness/perf/perf.mjs --only campfire,many --runs 9      # some suites
 harness/perf/floor/run.sh                                     # what V8 and system fonts cost by themselves
 harness/perf/run-mac.sh                                       # all of it, for the numbers we quote
+harness/perf/race.sh out/nosferatab                           # in rounds, on a Mac that is busy or on battery
 ```
 
 Only Apple silicon numbers count. Linux is for working on the suites.
@@ -23,6 +24,7 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `campfire` | Lightpanda's published test: load a shop page with two requests 100 times, each in a new context | both |
 | `crawl` | Lightpanda's published crawl of 939 pages, over 1 and 10 connections, from a local copy | both |
 | `many` | Memory with 0, 1, 10 and 50 pages open, 2 seconds after loading | both |
+| `cards` | The same memory with a static page: a style sheet and a web font, no script | both |
 | `update` | Change a class on an open page of 1,000 elements, then read a box or take a screenshot | both, pixels only Chromium |
 | `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
 | `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
@@ -46,7 +48,8 @@ many pages share an isolate.
 - **Chromium is `chrome-headless-shell`**, the lightest build there is, with the harness's flags. Full
   Chrome is slower and larger.
 - Every page comes from a local server that answers from memory. Lightpanda's published crawl goes over
-  the internet, so its published times are mostly network and don't compare with these.
+  the internet, so its published times are mostly network and don't compare with these. The crawl's pictures
+  are replaced by a local one, which Lightpanda doesn't load.
 - Memory is physical footprint on macOS and proportional set size on Linux, summed over all processes.
   `privateMB` leaves out shared and file-backed pages on Linux. On macOS both figures are the footprint.
 - A suite waits for the page's own data, not only for the load event.
