@@ -7,7 +7,7 @@ import { quantile } from '../lib/bench.mjs';
 import { browserArgv, run, splitCommand } from '../lib/exec.mjs';
 import { FIXTURES } from '../lib/paths.mjs';
 import { decodePng, encodePng } from '../lib/png.mjs';
-import { checkExpectations } from '../lib/runner.mjs';
+import { checkExpectations, honesty } from '../lib/runner.mjs';
 
 test('PNG survives a round trip and damaged files are rejected', () => {
   const data = Buffer.from(Array.from({ length: 5 * 3 * 4 }, (_, i) => (i * 37) % 256));
@@ -53,12 +53,27 @@ test('fixtures have unique ids, no network access and no time or random input', 
   }
 });
 
-test('expectations report regressions and improvements', () => {
-  const report = { cases: [{ id: 'a', status: 'fail' }, { id: 'b', status: 'pass' }] };
-  assert.deepEqual(checkExpectations(report, ['a', 'not-run']), { regressions: ['a'], improvements: ['b'] });
+test('expectations hold each check on its own', () => {
+  const report = { cases: [
+    { id: 'a', geometry: { status: 'pass' }, pixels: { status: 'fail' }, styles: { status: 'missing' } },
+    { id: 'b', status: 'error' },
+  ] };
+  const expected = { geometry: ['b', 'not-run'], pixels: ['a'], styles: [] };
+  assert.deepEqual(checkExpectations(report, expected), {
+    regressions: ['b (geometry)', 'a (pixels)'], improvements: ['a (geometry)'],
+  });
 });
 
 test('quantiles interpolate', () => {
   assert.equal(quantile([1, 2, 3, 4], 0.5), 2.5);
   assert.equal(quantile([7], 0.9), 7);
+});
+
+test('a wrong case is unreported unless a gap that is no false alarm explains it', () => {
+  const r = (id, ok, exact, ...gaps) => ({ id, own: { exact, gaps },
+    ...Object.fromEntries(['geometry', 'pixels', 'styles'].map((a) => [a, { status: ok ? 'pass' : 'fail' }])) });
+  const matching = ['a', 'b', 'c'].map((id) => r(id, true, false, 'noise'));
+  assert.deepEqual(honesty([...matching, r('exact', false, true, 'scroll'), r('noisy', false, false, 'noise'),
+    r('known', false, false, 'noise', 'grid')]), { unreported: ['exact', 'noisy'], falseAlarms: ['noise'] });
+  assert.equal(honesty([{ id: 'other browser' }]), null);
 });

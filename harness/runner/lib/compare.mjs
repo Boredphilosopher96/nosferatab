@@ -47,6 +47,7 @@ export function comparePixels(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
     };
   }
   const mask = new Uint8Array(width * height);
+  const samples = []; // the first few differing pixels, as [x, y, expected, actual]
   let differing = 0, maxDelta = 0, total = 0;
   let x0 = width, y0 = height, x1 = -1, y1 = -1;
   for (let i = 0, p = 0; i < mask.length; i++, p += 4) {
@@ -63,6 +64,7 @@ export function comparePixels(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
     if (x > x1) x1 = x;
     if (y < y0) y0 = y;
     if (y > y1) y1 = y;
+    if (samples.length < 40) samples.push([x, y, [...ref.data.subarray(p, p + 4)], [...act.data.subarray(p, p + 4)]]);
   }
   const result = {
     status: differing > tolerance.pixels ? 'fail' : 'pass',
@@ -71,6 +73,7 @@ export function comparePixels(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
   if (differing) {
     result.bounds = [x0, y0, x1 - x0 + 1, y1 - y0 + 1];
     result.elements = geometry ? blame(mask, width, height, geometry) : [];
+    result.samples = samples;
     result.mask = mask; // for the diff image; dropped from the JSON report
   }
   return result;
@@ -137,11 +140,22 @@ export function compareGeometry(ref, act, tolerance = DEFAULT_TOLERANCE) {
 }
 
 const NUMBER = /-?\d*\.?\d+(?:e[-+]?\d+)?/gi;
-function sameValue(a, b, eps) {
-  if (a === b) return true;
-  if (a.replace(NUMBER, '#') !== b.replace(NUMBER, '#') || !/px|matrix/.test(a)) return false;
+const within = (a, b, eps) => {
+  if (a.replace(NUMBER, '#') !== b.replace(NUMBER, '#')) return false;
   const x = a.match(NUMBER) ?? [], y = b.match(NUMBER) ?? [];
   return x.every((v, i) => Math.abs(v - y[i]) <= eps);
+};
+
+// Chromium computes these colors in 32-bit floats, so their last digits depend on the processor.
+const FLOAT_COLOR = /\b(?:ok)?(?:lab|lch)\([^()]*\)|\bcolor\([^()]*\)/g;
+const FLOAT_EPS = 2e-6;
+
+function sameValue(a, b, eps) {
+  if (a === b) return true;
+  const colors = [a, b].map((v) => (v.match(FLOAT_COLOR) ?? []).join());
+  if (!within(...colors, FLOAT_EPS)) return false;
+  const [x, y] = [a, b].map((v) => v.replace(FLOAT_COLOR, '<color>'));
+  return x === y || (/px|matrix/.test(x) && within(x, y, eps));
 }
 
 export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE) {
@@ -151,7 +165,7 @@ export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
   const known = Object.keys(ref.defaults);
   const diffs = [];
   const properties = {};
-  let compared = 0, expectedValues = 0, elements = 0;
+  let compared = 0, expectedValues = 0, elements = 0, excused = 0;
 
   const check = (path, refStyle, actStyle) => {
     const props = {};
@@ -165,7 +179,7 @@ export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
       }
       compared++;
       if (sameValue(want, String(got), eps)) continue;
-      if (wrongGeometry.has(path.split('::')[0]) && LAYOUT_DEPENDENT.test(name)) continue;
+      if (wrongGeometry.has(path.split('::')[0]) && LAYOUT_DEPENDENT.test(name)) { excused++; continue; }
       props[name] = { expected: want, actual: got };
     }
     if (!Object.keys(props).length) return;
@@ -186,9 +200,10 @@ export function compareStyles(ref, act, geometry, tolerance = DEFAULT_TOLERANCE)
     actual.delete(e.path);
   }
   for (const path of actual.keys()) diffs.push({ path, kind: 'extra' });
+  // With only excused values wrong, nothing blames the styles, but they don't match either.
   return {
-    status: diffs.length ? 'fail' : 'pass',
-    elements, differing: diffs.length, coverage: expectedValues ? compared / expectedValues : 1,
+    status: diffs.length ? 'fail' : excused ? 'unknown' : 'pass',
+    elements, differing: diffs.length, excused, coverage: expectedValues ? compared / expectedValues : 1,
     properties: Object.fromEntries(Object.entries(properties).sort((x, y) => y[1] - x[1])), diffs,
   };
 }
