@@ -214,6 +214,22 @@ pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
     }
 }
 
+/// `:hover` and the boundary events for a pointer that rests while the page moves under it. After
+/// Blink's MouseEventManager::RecomputeMouseHoverStateIfNeeded, but also when only paint changed.
+pub fn follow_pointer(h: Host) needs { Js, nt.text.Shaper } {
+    let found = h.page.with() { mut p =>
+        if p.input.over.node.is_none() { return Option.None }
+        // These keep the pointer wherever it is.
+        if p.connected(p.input.captured).is_some() || p.connected(p.input.dragged).is_some() { return Option.None }
+        p.bring_to(.Paint)
+        if !std.mem.replace(mut p.input.moved_under, false) { return Option.None }
+        let target = p.element_at(p.input.x, p.input.y)
+        set_pressed(mut p, target, .Move)
+        Option.Some((ref_of(p, target), At { x: p.input.x, y: p.input.y, dx: 0.0, dy: 0.0, buttons: p.input.buttons, modifiers: 0 }))
+    }
+    if found is .Some(.Some(f)) { cross(h, f.0, f.1) }
+}
+
 /// Tells elements that they lost or got the pointer, if a script asked for it since the last event.
 /// Blink's PointerEventManager::ProcessPendingPointerCapture.
 priv fn settle_capture(h: Host, x: f64, y: f64, modifiers: u32, button: i32) needs { Js } {
@@ -441,7 +457,11 @@ priv fn lift(h: Host, target: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.
     let .Some(hit) = place else { return }
     if hit.node.is_none() { return }
     if m.button != 0 {
-        let _ = fire_at(h, as_target(hit), "auxclick", .Click, at, m.button, clicks, .None, TRAVELS)
+        let canceled = fire_at(h, as_target(hit), "auxclick", .Click, at, m.button, clicks, .None, TRAVELS)
+        if m.button == 1 && !canceled {
+            let link = h.page.with({ mut p => ref_of(p, actor_of(p, p.connected(hit) ?? nt.base.NodeId.none())) }) ?? no_node()
+            if h.page.with({ mut p => is_link(p, link.node) }) == .Some(true) { follow_link(h, link, 1, at.modifiers) }
+        }
         return
     }
     click_on(h, hit, .Click, at, clicks)
@@ -549,13 +569,19 @@ priv fn fire_change(h: Host, node: nt.base.NodeRef, input_too: bool) needs { Js 
     let _ = fire(h, as_target(node), EVENT, find_name(h, "change"), Init { bubbles: true })
 }
 
+priv fn is_link(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if n.is_none() { return false }
+    let name = p.doc.node(n).name
+    (name == nt.base.names.A || name == nt.base.names.AREA) && p.doc.attr(n, nt.base.names.HREF).is_some()
+}
+
 /// The nearest element, from the click outward, that does something when clicked, or none.
 priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
     let at = n
     while !at.is_none() {
         let node = p.doc.node(at)
         if node.kind == .Element {
-            if (node.name == nt.base.names.A || node.name == nt.base.names.AREA) && p.doc.attr(at, nt.base.names.HREF).is_some() { return at }
+            if is_link(p, at) { return at }
             for name in [nt.base.names.BUTTON, nt.base.names.INPUT, nt.base.names.LABEL, nt.base.names.SELECT, nt.base.names.TEXTAREA] {
                 if p.is_html(at, name) { return at }
             }
@@ -604,7 +630,7 @@ priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Fa
             if can == .Some(true) { move_focus(h, node, .Mouse) }
             click_on(h, node, class, at, detail)
         }
-        .Follow => follow_link(h, actor)
+        .Follow => follow_link(h, actor, 0, at.modifiers)
         .Submit { form } => submit(h, form, actor)
         .Reset { form } => {
             if !fire(h, as_target(form), EVENT, find_name(h, "reset"), Init { bubbles: true, cancelable: true }) { note(h, "input.form-reset", form) }
@@ -613,8 +639,9 @@ priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Fa
     }
 }
 
-/// HTMLAnchorElement::HandleClick.
-priv fn follow_link(h: Host, link: nt.base.NodeRef) needs { Js } {
+/// HTMLAnchorElement::HandleClick. The middle button and the modifier keys ask for another tab, another
+/// window or a file, as in NavigationPolicyFromEvent.
+priv fn follow_link(h: Host, link: nt.base.NodeRef, button: i32, modifiers: u32) needs { Js } {
     let read = h.page.with() { mut p =>
         let .Some(n) = p.connected(link) else { return Option.None }
         let href = p.doc.attr(n, nt.base.names.HREF) ?? ""
@@ -622,7 +649,7 @@ priv fn follow_link(h: Host, link: nt.base.NodeRef) needs { Js } {
         let target = p.doc.attr(n, p.names.find("target") ?? nt.base.Atom.none()) ?? ""
         // There is one window without frames, so these mean the page itself.
         let here = target.is_empty() || ["_self", "_top", "_parent"].any({ t => t.eq_ignore_ascii_case(target) })
-        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), other || !here))
+        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), other || !here || button == 1 || modifiers != 0))
     }
     let .Some(.Some(found)) = move read else { return }
     let .Some(to) = found.0 else { return }
@@ -659,7 +686,13 @@ priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs
 // Focus
 
 @derive(Copy, Eq)
-pub enum FocusBy { Mouse, Keyboard, Script }
+pub enum FocusBy {
+    Mouse
+    Keyboard
+    Script
+    /// A script that asks not to scroll.
+    ScriptInPlace
+}
 
 /// Gives focus to a node, or takes it from the page when `to` is none, with the events of both. The
 /// caller has checked that `to` can take it.
@@ -688,13 +721,13 @@ pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text
         let .Some(n) = p.connected(to) else { return false }
         if !p.states.focus.is_none() { return false }
         // Document::ShouldShowFocusRing and Element::focusVisible.
-        let show = p.is_text_field(n) || by == .Keyboard || p.input.by_keyboard || by == .Script && showed
+        let show = p.is_text_field(n) || by == .Keyboard || p.input.by_keyboard || by is .Script | .ScriptInPlace && showed
         p.set_states({ mut s =>
             s.focus = n
             s.focus_visible = show
         })
         p.input.start = to
-        let _ = p.reveal_focus(n)
+        if by != .ScriptInPlace { let _ = p.reveal_focus(n) }
         true
     }
     if done != .Some(true) { return }
@@ -725,12 +758,17 @@ priv fn fire_focus(h: Host, target: nt.base.NodeRef, other: nt.base.NodeRef, nam
 }
 
 /// `element.focus()`. Does nothing for an element that can't take focus.
-pub fn focus_from_script(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+pub fn focus_from_script(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } { focus_if_possible(h, node, .Script) }
+
+/// `element.focus({preventScroll: true})`.
+pub fn focus_in_place(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } { focus_if_possible(h, node, .ScriptInPlace) }
+
+priv fn focus_if_possible(h: Host, node: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text.Shaper } {
     let can = h.page.with() { mut p =>
         p.bring_to(.Paint)
         p.connected(node) is .Some(n) && p.is_focusable(n)
     }
-    if can == .Some(true) { move_focus(h, node, .Script) }
+    if can == .Some(true) { move_focus(h, node, by) }
 }
 
 /// `element.blur()`.
@@ -826,7 +864,7 @@ priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js
         KeyEffect.None
     }
     match effect ?? .None {
-        .None => editing_key(h, k)
+        .None => editing_key(h, k) || k.key != " " && scroll_key(h, k)
         .Click => {
             click_by_key(h, target, k.modifiers)
             true
@@ -840,13 +878,44 @@ priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js
             false
         }
         .Step { to } => {
-            if !to.node.is_none() {
-                move_focus(h, to, .Keyboard)
-                click_by_key(h, to, k.modifiers)
-            }
+            // A button without a group leaves the arrows to the page.
+            if to.node.is_none() { return scroll_key(h, k) }
+            move_focus(h, to, .Keyboard)
+            click_by_key(h, to, k.modifiers)
             true
         }
     }
+}
+
+/// How far an arrow scrolls. cc::kPixelsPerLineStep.
+priv const LINE_STEP: f64 = 40.0
+/// Further than any page is long.
+priv const TO_END: f64 = 1.0e8
+
+/// Keys that scroll what has the focus, or what is around it. KeyboardEventManager's
+/// DefaultArrowEventHandler, DefaultSpaceEventHandler and the editing commands for the other keys.
+priv fn scroll_key(h: Host, k: Key) -> bool needs { nt.text.Shaper } {
+    let plain = k.modifiers & (ALT | CTRL | META) == 0
+    let back = k.modifiers & SHIFT != 0
+    let far = k.modifiers & (ALT | META) == 0
+    let step: (f64, f64, f64) = match k.key {
+        "ArrowLeft" if plain && !back => (-LINE_STEP, 0.0, 0.0)
+        "ArrowRight" if plain && !back => (LINE_STEP, 0.0, 0.0)
+        "ArrowUp" if plain && !back => (0.0, -LINE_STEP, 0.0)
+        "ArrowDown" if plain && !back => (0.0, LINE_STEP, 0.0)
+        "Home" if far => (0.0, -TO_END, 0.0)
+        "End" if far => (0.0, TO_END, 0.0)
+        "PageUp" if plain => (0.0, 0.0, -1.0)
+        "PageDown" if plain => (0.0, 0.0, 1.0)
+        " " if plain => (0.0, 0.0, if back { -1.0 } else { 1.0 })
+        _ => { return false }
+    }
+    let (dx, dy, pages) = step
+    let _ = h.page.with() { mut p =>
+        let from = if p.states.focus.is_none() { nt.dom.ROOT } else { p.states.focus }
+        if pages != 0.0 { p.scroll_pages(from, pages) } else { p.scroll_by_hand(from, dx, dy) }
+    }
+    true
 }
 
 priv fn is_button(p: nt.page.Page, n: nt.base.NodeId) -> bool {
@@ -887,7 +956,14 @@ priv fn character(h: Host, k: Key) needs { Js, nt.text.Shaper } {
         click_by_key(h, target, k.modifiers)
         return
     }
-    if enter { press_enter(h, target, k.modifiers) } else { insert_text(h, k.text) }
+    if enter { return press_enter(h, target, k.modifiers) }
+    // A space scrolls where it is not typed and presses nothing.
+    let scrolls = code == ' ' && h.page.with() { mut p =>
+        let n = p.states.focus
+        n.is_none() || !p.is_text_field(n) && !p.is_editing_host(n) && !is_button(p, n) && !p.is_html(n, nt.base.names.INPUT)
+            && !p.is_html(n, nt.base.names.SELECT) && !p.is_main_summary(n)
+    } == .Some(true)
+    if scrolls { let _ = scroll_key(h, k) } else { insert_text(h, k.text) }
 }
 
 priv fn first_char(s: str) -> u32 {
