@@ -506,7 +506,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level) {
           if (word(p, 0) & kShapeText ? n - at < (word(p, 0) & kShapeMarks ? 5 : 2) || (n - at) % 3 != 2 : !path_is_sound(p, at, n)) return false;
         } else if (!path_is_sound(p, at, n)) return false;
         break;
-      case kImage: if (word(p, 9) > 2) return false; break;
+      case kImage: if (word(p, 9) > 3) return false; break;
       case kImageTiles: if (word(p, 1) > 2) return false; break;
       case kFillPath: if ((word(p, 1) & ~kFillSharp) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;

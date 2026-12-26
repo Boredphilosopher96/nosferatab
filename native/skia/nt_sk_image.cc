@@ -66,6 +66,7 @@ std::unique_lock<std::mutex> large_turn(uint32_t id, SkISize size) {
 }
 
 constexpr uint32_t kAsStored = 0x8000;
+constexpr uint32_t kInFilter = 3;  // SAMPLE_IN_FILTER in engine/paint/ops.blood
 
 struct File {
   sk_sp<SkData> bytes;
@@ -531,7 +532,7 @@ sk_sp<SkImage> picture_of(uint32_t id) {
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
   SkISize size;
   SkEncodedOrigin turn;
-  if (canvas.quickReject(to) || !find(id, &size, &turn)) return;
+  if (sampling == kInFilter || canvas.quickReject(to) || !find(id, &size, &turn)) return;
   SkRect source = from, target = to;
   SkMatrix m = SkMatrix::Concat(canvas.getTotalMatrix(), turned(turn, size, &source, &target));
   ready_for(id, source, SkMatrix::Concat(m, SkMatrix::RectToRect(source, target)), sampling, false, true);
@@ -545,8 +546,18 @@ void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const
   ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() && part.isEmpty() ? sampling : 0, true, true);
 }
 
+// The image of an `feImage`, as cc's ImagePaintFilter draws it: from all pixels, and smoother the larger it gets.
+void draw_filter_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to) {
+  sk_sp<SkImage> image = picture_of(id);
+  if (!image) return;
+  bool grows = from.width() < to.width() && from.height() < to.height();
+  SkSamplingOptions how = grows ? SkSamplingOptions(SkCubicResampler::Mitchell()) : SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear);
+  canvas.drawImageRect(image, from, to, how, nullptr, SkCanvas::kStrict_SrcRectConstraint);
+}
+
 // As cc's DrawImageRectOp::RasterWithFlags.
 void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling, const SkPaint *paint) {
+  if (sampling == kInFilter) return draw_filter_image(canvas, id, from, to);
   if (is_canvas(id)) {
     // Chromium scales canvases without alpha with exact weights, and others as images.
     sk_sp<SkImage> image = nt_sk_canvas_image(id);
