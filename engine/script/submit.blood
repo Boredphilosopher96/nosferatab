@@ -1,0 +1,153 @@
+/// Sending forms. After Blink's core/html/forms/html_form_element.cc and
+/// core/loader/form_submission.cc.
+namespace nt.script
+
+pub const FORM_SUBMIT: u32 = 0x910
+pub const FORM_REQUEST_SUBMIT: u32 = 0x911
+pub const FORM_CHECK: u32 = 0x912
+pub const FORM_REPORT: u32 = 0x913
+
+/// `form.submit()`, `form.requestSubmit()`, and `checkValidity()` and `reportValidity()` of forms and
+/// their controls.
+priv fn submit_call(c: Call, node: nt.base.NodeRef, args: [Arg]) needs { Js, nt.text.Shaper } {
+    match c.op {
+        FORM_SUBMIT => send_form(c.host, node, no_node())
+        FORM_REQUEST_SUBMIT => {
+            let button = no_node()
+            if arg(args, 0).kind == NODE {
+                button = arg(args, 0).node_ref()
+                let fits = c.host.page.with() { mut p =>
+                    let n = p.doc.resolve(button) ?? nt.base.NodeId.none()
+                    (!n.is_none() && p.is_submit_button(n), !n.is_none() && p.form_of(n) == node.node)
+                } ?? (false, false)
+                if !fits.0 { return Js.throw_type("The specified element is not a submit button.") }
+                if !fits.1 { return Js.throw_dom("NotFoundError", "The specified element is not owned by this form element.") }
+            }
+            submit(c.host, node, button)
+        }
+        _ => return Js.ret_bool(check_validity(c.host, node, c.op == FORM_REPORT))
+    }
+    Js.ret_undefined()
+}
+
+/// Fires `invalid` at the controls that hold up a form, or at the one control `of`. `shows` moves focus
+/// to the first whose event nobody canceled.
+priv fn check_validity(h: Host, of: nt.base.NodeRef, shows: bool) -> bool needs { Js, nt.text.Shaper } {
+    let wrong = h.page.with() { mut p =>
+        let out: Vec<nt.base.NodeRef> = []
+        let .Some(n) = p.doc.resolve(of) else { return out }
+        let all: Vec<nt.base.NodeId> = if p.is_html(n, nt.base.names.FORM) { p.controls_of(n) } else { [n] }
+        for x in all {
+            if !nt.css.will_validate(p.doc, x) { continue }
+            note_pattern(mut p, x)
+            if nt.css.validity_of(p.doc, p.states, x) != 0 { out.push(p.doc.handle(x)) }
+        }
+        out
+    } ?? []
+    let first = no_node()
+    for r in wrong {
+        let canceled = fire(h, .Node { node: r }, EVENT, find_name(h, "invalid"), Init { cancelable: true })
+        if !canceled && first.node.is_none() { first = r }
+    }
+    if shows && !first.node.is_none() { focus_from_script(h, first) }
+    wrong.is_empty()
+}
+
+/// Submits a form as a person or `requestSubmit()` does: with a check of its controls and the event
+/// `submit`.
+priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let lax = h.page.with() { mut p =>
+        let .Some(f) = p.connected(form) else { return Option.None }
+        let button = p.doc.resolve(submitter)
+        Option.Some(p.doc.attr(f, nt.base.names.NOVALIDATE).is_some() || button is .Some(b) && p.doc.attr(b, nt.base.names.FORMNOVALIDATE).is_some())
+    }
+    let .Some(.Some(is_lax)) = lax else { return }
+    if !is_lax && !check_validity(h, form, true) { return }
+    let name = find_name(h, "submit")
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(name) { Option.None } else {
+            let id = r.events.create(SUBMIT_EVENT, name, Init { bubbles: true, cancelable: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            if !submitter.node.is_none() { r.events.set_field(id, field_key(SUBMIT_EVENT, "submitter"), .Target { target: as_target(submitter) }) }
+            Option.Some(id)
+        }
+    }
+    let canceled = false
+    if made is .Some(.Some(id)) {
+        canceled = dispatch(h, id, as_target(form))
+        let _ = h.realm({ mut r => r.events.done(id) })
+    }
+    if !canceled { send_form(h, form, submitter) }
+}
+
+/// What the attributes of a form and of the button say.
+priv struct Plan { to: Option<nt.net.Url>, posts: bool, is_dialog: bool, kind: str, target: str, rel: Rel }
+
+/// An attribute of the form, unless the button has its own word on it.
+priv fn said(p: nt.page.Page, form: nt.base.NodeId, button: Option<nt.base.NodeId>, own: nt.base.Atom, buttons: nt.base.Atom) -> str {
+    if button is .Some(b) && p.doc.attr(b, buttons) is .Some(v) { return v.to_owned() }
+    (p.doc.attr(form, own) ?? "").to_owned()
+}
+
+priv fn plan_of(p: nt.page.Page, form: nt.base.NodeId, button: Option<nt.base.NodeId>) -> Plan {
+    let method = said(p, form, button, nt.base.names.METHOD, nt.base.names.FORMMETHOD).lower()
+    let action = said(p, form, button, nt.base.names.ACTION, nt.base.names.FORMACTION).trim().clone()
+    let kind = said(p, form, button, nt.base.names.ENCTYPE, nt.base.names.FORMENCTYPE).lower()
+    if kind != "multipart/form-data" && kind != "text/plain" { kind = "application/x-www-form-urlencoded" }
+    // An empty action is the address of the document, whatever its base is.
+    let to = if action.is_empty() { Option.Some(p.url.clone()) } else { nt.net.Url.parse(action, .Some(p.base_url.clone())) }
+    Plan {
+        to, posts: method == "post", is_dialog: method == "dialog", kind
+        target: said(p, form, button, p.names.find("target") ?? nt.base.Atom.none(), nt.base.names.FORMTARGET), rel: Rel.of(p.doc.attr(form, nt.base.names.REL) ?? "")
+    }
+}
+
+/// Sends what is in the form, without asking anyone.
+priv fn send_form(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef) needs { Js } {
+    let read = h.page.with() { mut p =>
+        // Blink doesn't submit a form that is out of the document.
+        let .Some(f) = p.connected(form) else { return Option.None }
+        Option.Some(plan_of(p, f, p.doc.resolve(submitter)))
+    }
+    let .Some(.Some(plan)) = move read else { return }
+    if plan.is_dialog { return note(h, "input.form-dialog", form) }
+    let Plan { to: goal, posts, is_dialog: _, kind, target, rel } = move plan
+    let .Some(to) = goal else { return }
+    if to.scheme == "mailto" || to.scheme == "javascript" { return note(h, "input.form-to-${to.scheme}", form) }
+    let .Some(sent) = form_data(h, form, submitter, if posts { kind } else { "application/x-www-form-urlencoded" }) else { return }
+    let aim = Aim { has_opener: Rel.gives_opener(rel, target), target, has_referrer: !rel.noreferrer, is_apart: false, sent: .None, anew: true }
+    if posts { aim.sent = .Some(sent) } else {
+        let query = std.text.from_utf8_lossy(sent.body)
+        to.query = "?$query"
+    }
+    show_in(h, to, aim)
+}
+
+/// The names and values of a form, as [[NET_SOURCE]] writes them.
+priv fn form_data(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, kind: view str) -> Option<Sent> needs { Js } {
+    let world = main_world(h)
+    make_ready(h, world)
+    let own = h.with_web({ mut w => w.net_own }) ?? Value { raw: 0 }
+    if own.raw == 0 { return .None }
+    let is_latin = h.page.with({ mut p => {
+        let words = (p.doc.attr(p.doc.resolve(form) ?? nt.dom.ROOT, p.names.find("accept-charset") ?? nt.base.Atom.none()) ?? "").lower()
+        if words.trim().is_empty() { p.is_latin } else { !words.contains("utf-8") && words is "iso-8859-1" | "latin1" | "windows-1252" }
+    } }) ?? false
+    let args = [Js.text("submission"), wrap_node(h.page, world, form), if submitter.node.is_none() { Js.null() } else { wrap_node(h.page, world, submitter) }, Js.text(kind), Js.boolean(is_latin)]
+    let this = Js.undefined()
+    let made = invoke(h, world, own, this, args)
+    Js.drop_value(this)
+    for v in args { Js.drop_value(v) }
+    let pair = made?
+    let sent = Sent { body: [], mime: "" }
+    let text = std.bytes.Bytes.new()
+    let bytes: Result<Arg, Exception> = try Js.get(world, pair, "0", mut text)
+    if move bytes is .Ok(a) {
+        let _ = Js.read_bytes(Value { raw: a.handle }, mut sent.body)
+        if a.handle != 0 { Js.drop_value(Value { raw: a.handle }) }
+    }
+    let mime: Result<Arg, Exception> = try Js.get(world, pair, "1", mut text)
+    if move mime is .Ok(_) { sent.mime = property_text(text) }
+    Js.drop_value(pair)
+    .Some(sent)
+}
