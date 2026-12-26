@@ -1562,7 +1562,10 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::Integer::NewFromUnsigned(iso, uint32_t(iface)));
   Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
   // The members of a global object are its own properties, by Web IDL's [Global].
-  Local<v8::ObjectTemplate> holder = rt->window >= 0 && iface == size_t(rt->window) ? t->InstanceTemplate() : proto;
+  // Those of a `Location` too, and nobody can change them there, by its [LegacyUnforgeable].
+  bool is_location = k.name == "Location";
+  auto fixed = is_location ? static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete) : v8::None;
+  Local<v8::ObjectTemplate> holder = is_location || (rt->window >= 0 && iface == size_t(rt->window)) ? t->InstanceTemplate() : proto;
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
   if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
@@ -1572,6 +1575,13 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   k.type = type != types.end() ? type->second : k.parent >= 0 ? rt->interfaces[size_t(k.parent)].type : 0;
   t->ReadOnlyPrototype();
   t->InstanceTemplate()->SetInternalFieldCount(kFields);
+  if (is_location) {
+    auto hidden = static_cast<v8::PropertyAttribute>(fixed | v8::DontEnum);
+    holder->SetIntrinsicDataProperty(literal(iso, "valueOf"), v8::kObjProto_valueOf, hidden);
+    holder->Set(v8::Symbol::GetToPrimitive(iso), v8::Undefined(iso), hidden);
+  }
+  // `eval` and `Function` take these for the text that their `toString` gives.
+  if (k.name == "__Code") t->InstanceTemplate()->SetCodeLike();
   proto->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   if (k.construct) t->SetLength(int(k.construct->required));
   // As in Chromium, the window has its attributes itself. V8 can't remember where it found one on the
@@ -1594,7 +1604,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
         ? v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m->name), self, receiver)
         : local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m->near ? near_callback(m->near) : member_called, raw(self), raw(receiver), int(m->required),
                                                                 v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, m->near == 'T' ? &type_call : m->fast.data(), m->near == 'T' ? 1 : m->fast.size()));
-    if (m->kind == NT_V8_METHOD) { holder->Set(key, f); continue; }
+    if (m->kind == NT_V8_METHOD) { holder->Set(key, f, fixed); continue; }
     if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
     // A template keeps only the last definition of a name, so both halves always go together.
     auto &[get, set] = accessors[m->name];
@@ -1602,7 +1612,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     (m->kind == NT_V8_GETTER ? get : set) = f;
     // `isTrusted` can't be forged: each event has it as its own, by Web IDL's [LegacyUnforgeable].
     if (m->name == "isTrusted") { rt->trusted.Reset(iso, get); rt->trusted_owner = int(iface); continue; }
-    holder->SetAccessorProperty(key, get, set);
+    holder->SetAccessorProperty(key, get, set, is_location ? v8::DontDelete : v8::None);
   }
   for (int at = int(iface); at >= 0 && !rt->trusted.IsEmpty(); at = rt->interfaces[size_t(at)].parent)
     if (at == rt->trusted_owner) t->InstanceTemplate()->SetAccessorProperty(literal(iso, "isTrusted"), rt->trusted.Get(iso), {}, v8::DontDelete);
