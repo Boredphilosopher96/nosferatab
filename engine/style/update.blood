@@ -515,6 +515,7 @@ pub fn Styles.update(
                 if fresh { continue }
                 if doc.kind(node) == .Element { s.mark_children(doc, parent, doc.node(node).prev, doc.node(node).next, true, doc.node(node).name) }
                 else { s.mark_empty(doc, parent) }
+                if doc.kind(node) == .Element { s.mark_validity(doc, node) }
                 s.text_changed(doc, mut names, parent, mut space)
             }
             .Removed { parent, node, next } => {
@@ -534,6 +535,7 @@ pub fn Styles.update(
                     s.mark_children(doc, parent, prev, next, known, tag)
                     if !known { spread = parent }
                 }
+                s.mark_validity(doc, parent)
                 s.text_changed(doc, mut names, parent, mut space)
             }
             .TextSet { node } => {
@@ -607,6 +609,8 @@ pub fn Styles.update(
         s.engine.forget()
         s.tracking.mark(doc, nt.dom.ROOT, TREE)
     }
+    // A control whose direction follows its value.
+    if !fresh && s.tracking.has_auto_dir { for n in states.changes() { if lives(doc, n) && nt.css.dir_of(doc, n) == .Auto { s.text_changed(doc, mut names, n, mut space) } } }
     if s.mark_states(doc, changes, states, !fresh) == .Rebuild {
         damage = .Rebuild
         s.touched.rebuild = true
@@ -763,6 +767,7 @@ priv fn Styles.attr_changed(
     // No element of a drawing has a state from its attributes, but for links.
     if !nt.css.tells_state(name) || doc.node(n).ns == .Svg && doc.node(n).name != nt.base.names.A { return }
     for r in s.engine.features.of_states() { s.tracking.mark_reach(doc, s.engine.features, n, r) }
+    if doc.node(n).ns == .Html && nt.dom.is_listed(doc.node(n).name) { s.mark_validity(doc, n) }
     // A fieldset disables what is in it, and what is in an editable element is editable.
     if name == nt.base.names.DISABLED || name == nt.base.names.CONTENTEDITABLE { s.tracking.mark(doc, n, TREE) }
     // A radio group has a say about others, and so has the default button of a form.
@@ -829,21 +834,28 @@ priv fn Styles.mark_states(mut s: Styles, doc: nt.dom.Doc, changes: [nt.dom.Chan
     }
     s.modal = states.modal()
     // `:hover` and its like end at the top layer, so a change of it changes them for all around.
-    let whole = reordered || !states.on_top.is_empty()
+    // So does it at a picker.
+    let whole = reordered || !states.on_top.is_empty() || s.engine.has_base
     let old = s.shown
     let now = Shown {
         hover: states.hover, active: states.active, focus: states.focus, focus_visible: states.focus_visible, focus_part: states.focus_part, target: states.target
         hover_part: states.hover_parts.inner(), active_part: states.active_parts.inner()
     }
     s.shown = now
-    if mark { for n in states.changes() { if lives(doc, n) { for r in forms { s.tracking.mark_reach(doc, s.engine.features, n, r) } } } }
+    if mark {
+        for n in states.changes() {
+            if !lives(doc, n) { continue }
+            for r in forms { s.tracking.mark_reach(doc, s.engine.features, n, r) }
+            s.mark_validity(doc, n)
+        }
+    }
     // Even where the same element is hovered as before, it can have moved.
     if !mark { return if reordered { .Rebuild } else { .None } }
     s.mark_chains(doc, changes, old.hover, now.hover, .Hover, whole, reordered)
     s.mark_chains(doc, changes, old.active, now.active, .Active, whole, reordered)
     s.mark_chains(doc, changes, old.focus, now.focus, .FocusWithin, whole, reordered)
     // Moves inside a control.
-    if old.hover == now.hover && old.hover_part != now.hover_part && lives(doc, now.hover) {
+    if (old.hover == now.hover || s.engine.has_base) && old.hover_part != now.hover_part && lives(doc, now.hover) {
         let reach = s.engine.features.of_pseudo(.Hover)
         s.tracking.mark_reach(doc, s.engine.features, now.hover, reach)
     }
@@ -878,6 +890,27 @@ priv fn Styles.find_raised(mut s: Styles) -> bool {
     if raised == s.raised { return false }
     s.raised = raised
     true
+}
+
+/// Marks what may be valid or invalid because `n` is, or because of what came or went in it: the forms
+/// and fieldsets around it, the form that owns it, and all radio buttons with one of them.
+/// HTMLFormControlElement::SetNeedsValidityCheck.
+priv fn Styles.mark_validity(mut s: Styles, doc: nt.dom.Doc, n: nt.base.NodeId) {
+    let reaches: Vec<Reach> = []
+    for p in [nt.css.Pseudo.Valid, .Invalid, .UserValid, .UserInvalid] {
+        let r = s.engine.features.of_pseudo(p)
+        if r.bits != 0 { reaches.push(r) }
+    }
+    if reaches.is_empty() { return }
+    if doc.input_type(n) == .Some(.Radio) { return s.tracking.mark(doc, nt.dom.ROOT, TREE) }
+    let at = n
+    while !at.is_none() {
+        if doc.is_html(at, nt.base.names.FORM) || doc.is_html(at, nt.base.names.FIELDSET) { for r in reaches { s.tracking.mark_reach(doc, s.engine.features, at, r) } }
+        at = doc.node(at).parent
+    }
+    if doc.attr(n, nt.base.names.FORM).is_none() { return }
+    let owner = doc.form_owner(n)
+    if lives(doc, owner) { for r in reaches { s.tracking.mark_reach(doc, s.engine.features, owner, r) } }
 }
 
 priv fn lives(doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
@@ -1029,7 +1062,10 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
             line = s.resolve_line(doc, names, mut ledger, n, new, up.line, inline, mut rules, mut pseudos)
             s.motion.only_time = false
             if line.style.is_some() { force |= TREE }
+            let old_picker = s.picker_of(n)
             let made = s.replace_pseudos(n, mut pseudos)
+            // What is in a picker inherits from it.
+            if s.engine.has_base && doc.is_html(n, nt.base.names.SELECT) { force |= s.picker_changed(old, new, old_picker, s.picker_of(n)) }
             let most: Damage = if s.only_draws(doc, up.node) { .Paint } else { .Rebuild }
             // Text in a slot has the style of the slot, which can change without any damage.
             let slot_now = s.pseudo_of(n, .DetailsContent) ?? new
@@ -1090,7 +1126,7 @@ priv fn Styles.hide_below(mut s: Styles, doc: nt.dom.Doc, top: nt.base.NodeId) {
 }
 
 /// Whether children must be styled again because their parent went from `a` to `b`.
-priv fn Styles.children_differ(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> bool {
+fn Styles.children_differ(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> bool {
     if s.engine.inherits { return true }
     let x = s.style(a)
     let y = s.style(b)
