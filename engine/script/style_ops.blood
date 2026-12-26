@@ -34,6 +34,12 @@ pub struct Declared {
 /// wrong values are left out, as Chromium drops them.
 pub fn declared_in(mut names: nt.base.Atoms, text: view str, quirks: bool) -> Vec<Declared> { read_declared(mut names, text, quirks, false) }
 
+/// How [[exact_text]] writes that a longhand of the shorthand before it is not set. For an element
+/// `revert-layer` comes to the same. Nobody else writes it like this.
+priv const NOT_SET: str = "ReVeRt-LaYeR"
+/// The `whole` of such a longhand.
+priv const GONE: u16 = 0xffff
+
 /// With `keeps_all`, also names and values that are none, such as the descriptors of `@font-face`.
 priv fn read_declared(mut names: nt.base.Atoms, text: view str, quirks: bool, keeps_all: bool) -> Vec<Declared> {
     let read: Vec<Declared> = []
@@ -60,6 +66,10 @@ priv fn read_declared(mut names: nt.base.Atoms, text: view str, quirks: bool, ke
             }
             continue
         }
+        if raw == NOT_SET {
+            read.push(Declared { name: move name, prop: d.prop, value: .None, text: "", whole: GONE, important })
+            continue
+        }
         let values: Vec<nt.css.PropValue> = []
         if !nt.css.parse_property(d.prop, std.bytes.of_str(block.text), d.value, nt.css.ParseOptions { quirks }, mut values) {
             if keeps_all { read.push(Declared { name: move name, prop: d.prop, value: .None, text: move raw, whole: 0, important }) }
@@ -75,7 +85,9 @@ priv fn read_declared(mut names: nt.base.Atoms, text: view str, quirks: bool, ke
             read.push(Declared { name: v.prop.name(), prop: v.prop, value: .Some(v.value), text: move text, whole: 0, important })
         }
     }
-    last_of_each(move read)
+    let last = last_of_each(move read)
+    last.retain({ x => x.whole != GONE })
+    last
 }
 
 /// The declarations of the element whose `style` a script used last, and the attribute that they were
@@ -179,7 +191,8 @@ priv fn shorthand_of(all: [Declared], prop: nt.css.PropId) -> Option<(str, bool)
     }
     if all[first].whole != 0 { return if all[first].whole == prop.raw { .Some((all[first].text.clone(), all[first].important)) } else { .None } }
     let out = ""
-    if nt.css.write_shorthand(prop, values, mut out) { .Some((out, all[first].important)) } else { .None }
+    // Blink takes an empty text for a shorthand that can't say it, as for `border: none`.
+    if nt.css.write_shorthand(prop, values, mut out) && out.len() > 0 { .Some((out, all[first].important)) } else { .None }
 }
 
 /// `cssText`: shorthands where they can say it, else longhands. After `StylePropertySerializer::AsText`.
@@ -225,6 +238,51 @@ pub fn declared_text(all: [Declared]) -> str {
         if !done { push_declaration(mut out, d.name, if d.whole == 0 { d.text } else { "" }, d.important) }
     }
     out
+}
+
+/// The declarations as text from which they can be read again, or nothing when [[declared_text]] is that.
+/// It isn't after a script changed one longhand of a shorthand with `var()`, or set one to `initial` that
+/// the shorthand then names, as in `grid-row: 1 / initial`.
+priv fn exact_text(all: [Declared]) -> Option<str> {
+    let is_plain = true
+    for d in all {
+        if d.value is .Some(.Wide(.Initial)) { is_plain = false }
+        if d.whole == 0 { continue }
+        let prop = nt.css.PropId { raw: d.whole }
+        if prop.longhand_count() > 0 && shorthand_of(all, prop).is_none() { is_plain = false }
+    }
+    if is_plain { return .None }
+    let out = ""
+    let written = Vec.filled(all.len(), false)
+    for i in 0..all.len() {
+        if written[i] { continue }
+        push_exact(all, i, mut written, mut out)
+        if all[i].whole == 0 { continue }
+        // The shorthand has just set these again, and they stand behind it.
+        let again = Vec.filled(all.len(), true)
+        for k in 0..i {
+            let is_part = all[k].whole == all[i].whole && all[k].text == all[i].text
+            if !is_part && all[k].important == all[i].important && covers(nt.css.PropId { raw: all[i].whole }, all[k].prop) { again[k] = false }
+        }
+        for k in 0..i { if !again[k] { push_exact(all, k, mut again, mut out) } }
+    }
+    .Some(out)
+}
+
+/// Writes one declaration, or the shorthand that it is a part of.
+priv fn push_exact(all: [Declared], i: u64, mut written: Vec<bool>, mut out: str) {
+    let d = all[i]
+    if d.whole == 0 {
+        written[i] = true
+        push_declaration(mut out, d.name, d.text, d.important)
+        return
+    }
+    let prop = nt.css.PropId { raw: d.whole }
+    push_declaration(mut out, prop.name(), d.text, d.important)
+    for i in 0..prop.longhand_count() {
+        if find_declared(all, prop.longhand(i)).is_none() { push_declaration(mut out, prop.longhand(i).name(), NOT_SET, d.important) }
+    }
+    for k in 0..all.len() { if all[k].whole == d.whole && all[k].important == d.important && all[k].text == d.text { written[k] = true } }
 }
 
 priv fn push_declaration(mut out: str, name: view str, value: view str, important: bool) {
@@ -287,7 +345,7 @@ priv enum Holder { Node { n: nt.base.NodeId }, Rule { rule: u32 } }
 
 priv fn store_declared(mut p: nt.page.Page, to: Holder, all: [Declared]) {
     match to {
-        .Node { n } => p.doc.set_attr(mut p.names, n, nt.base.names.STYLE, declared_text(all))
+        .Node { n } => p.doc.set_style(mut p.names, n, declared_text(all), exact_text(all))
         .Rule { rule } => {
             p.cssom.rules[rule.to_u64()].decls = declared_text(all)
             p.touch_rule(rule)
@@ -422,12 +480,12 @@ priv fn style_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) ne
         p.open_rule(rule)
         rule_declared(mut p, rule)
     } else {
-        let old = if p.doc.attr(node, nt.base.names.STYLE) is .Some(v) { v.to_owned() } else { "" }
+        let old = if p.doc.style_text(node) is .Some(v) { v.to_owned() } else { "" }
         let last = c.host.with_web({ mut w => std.mem.replace(mut w.style, LastStyle.none()) }) ?? LastStyle.none()
         if last.node == node && last.text == old { std.mem.take(mut last.all) } else { declared_in(mut p.names, old, quirks) }
     }
     use_style(mut p, c, args, text, n, mut all)
-    if n is .Node { n: at } && p.doc.attr(at, nt.base.names.STYLE) is .Some(now) {
+    if n is .Node { n: at } && p.doc.style_text(at) is .Some(now) {
         let next = LastStyle { node: at, text: now.to_owned(), all: move all }
         let _ = c.host.with_web({ mut w => std.mem.swap(mut w.style, mut next) })
     }
