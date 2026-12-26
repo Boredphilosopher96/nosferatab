@@ -1861,7 +1861,7 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
 }
 v8::Intercepted index_put(uint32_t i, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   Local<v8::Context> cx = info.GetIsolate()->GetCurrentContext();
-  World *w = world_of(cx);
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX_SET);
   if (!m) return v8::Intercepted::kNo;
   Borrowed borrowed(w->rt);
@@ -2166,13 +2166,13 @@ uint32_t list_length(World *w, const v8::PropertyCallbackInfo<T> &info) {
   return n > 0 ? uint32_t(std::min(n, 4294967295.0)) : 0;
 }
 v8::Intercepted index_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   if (!w || i >= list_length(w, info)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(int32_t(v8::ReadOnly));
   return v8::Intercepted::kYes;
 }
 v8::Intercepted index_set(uint32_t, Local<Value>, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
   if (!m) return v8::Intercepted::kNo;
   refuse(*m, info, "set an indexed property on", "Indexed property setter is not supported.");
@@ -2182,7 +2182,7 @@ v8::Intercepted index_define(uint32_t, const v8::PropertyDescriptor &, const v8:
   return index_set(0, {}, info);
 }
 v8::Intercepted index_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
   if (!m) return v8::Intercepted::kNo;
   bool has = i < list_length(w, info);
@@ -2193,7 +2193,7 @@ v8::Intercepted index_delete(uint32_t i, const v8::PropertyCallbackInfo<v8::Bool
 // The indexes are own properties, so `for...in` and `Object.keys` of a list have them.
 void index_keys(const v8::PropertyCallbackInfo<v8::Array> &info) {
   v8::Isolate *iso = info.GetIsolate();
-  World *w = world_of(iso->GetCurrentContext());
+  World *w = world_of(info);
   uint32_t n = w ? list_length(w, info) : 0;
   std::vector<Local<Value>> all;
   for (uint32_t i = 0; i < n; i++) all.push_back(v8::Integer::NewFromUnsigned(iso, i));
@@ -2209,13 +2209,13 @@ bool has_name(Local<v8::Name> name, Method *m, World *w, const v8::PropertyCallb
   return ask(w, *m, info, &a, 1, text);
 }
 v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
   return v8::Intercepted::kYes;
 }
 v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
   if (!has_name(name, m, w, info)) return v8::Intercepted::kNo;
   refuse(*m, info, "set a named property on", "Named property setter is not supported.");
@@ -2223,7 +2223,7 @@ v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &
   return v8::Intercepted::kYes;
 }
 v8::Intercepted name_keep(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
-  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  World *w = world_of(info);
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
   if (!has_name(name, m, w, info)) return v8::Intercepted::kNo;
   refuse(*m, info, "delete a named property from", "Named property deleter is not supported.");
