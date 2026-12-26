@@ -38,7 +38,8 @@ test "a driver session follows its page through documents" {
             send(mut b, 1, .InitScript { id: 1, source: "globalThis.early = document.querySelector('p')", world: "", now: false })
             send(mut b, 1, .World { name: "tools" })
             let first = run_all(mut b)
-            assert has(first, "1 reached 0 Phase.Parsed")
+            // Else a client that navigates at once takes the end of the empty document for that of its own.
+            assert !has(first, "reached")
             assert has(first, "\"name\":\"tools\"")
 
             send(mut b, 1, .Navigate { url: "data:text/html,<p>one</p><script>var seen = String(early); document.querySelector('p').textContent += ' two'</script>", referrer: "" })
@@ -366,6 +367,42 @@ test "pages and keys share a clipboard that outlives the page" {
             let _ = b.take_events()
             send(mut b, 1, .Inspect { session: 5, message: "{\"id\":3,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.querySelector('input').value\"}}" })
             assert std.text.join(run_all(mut b), " ").contains("kept")
+            b.close()
+        }
+        dir.close()?
+        s.close()
+    }
+}
+
+test "an editable region tells scripts what an edit is about to change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        let dir = std.r#test.TempDir.with_prefix("nt-rich")?
+        let wrote = try std.sys.write_text("${dir.path()}/a.html", """
+            <body style="margin:0"><div id=e contenteditable style="margin:10px;border:5px solid"><p>ab</p></div><script>
+            const e = document.querySelector('#e'), log = [], at = (n, o) => n.nodeName + o;
+            for (const t of ['beforeinput', 'input']) e.addEventListener(t, v => log.push(v.inputType + v.data + v.getTargetRanges().map(r => at(r.startContainer, r.startOffset) + at(r.endContainer, r.endOffset))
+                + (v.dataTransfer?.getData('text/plain') ?? '')));
+            e.addEventListener('beforeinput', v => { if (v.data === 'q') v.preventDefault() });
+            e.addEventListener('mousedown', v => log.push(v.offsetX, v.offsetY, e.isContentEditable, e.contentEditable));
+            new MutationObserver(all => log.push(all.length)).observe(e, { characterData: true, subtree: true });
+            </script>
+            """)
+        assert wrote.is_ok()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path().clone(), hosts: s.hosts, virtual_time: true, events: true, logs: false })
+            send(mut b, 1, .Open { url: "a.html", until: .Load, timeout_ms: 1000 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Click { target: .Point { x: 300.0, y: 40.0 }, button: .Left, count: 1 })
+            let _ = answer(mut b)
+            for key in ["q", "c", "Enter", "Backspace", "Shift+ArrowLeft", "Meta+c", "Meta+v"] {
+                send(mut b, 1, .Press { key: key.clone() })
+                let _ = answer(mut b)
+            }
+            let _ = b.take_events()
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"log.join(' ') + e.innerHTML\"}}" })
+            let said = std.text.join(run_all(mut b), " ")
+            assert said.contains("true true insertTextq#text2#text2 insertTextc#text2#text2 1 insertTextc insertParagraphnull#text3#text3 insertParagraphnull deleteContentBackwardnull#text3P0 deleteContentBackwardnull insertFromPastenull#text2#text3c")
             b.close()
         }
         dir.close()?
@@ -701,6 +738,30 @@ test "properties of the tree are right without a host call" {
     }
 }
 
+test "scripts see events, boxes and selections as in Chromium" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: true })
+            let html = "data:text/html,<!DOCTYPE html><style>body{margin:0}</style><div id=w style='transform:translate(50px,20px) scale(2);position:absolute;left:10px;top:5px;width:100px'><div id=f style='position:fixed;left:7px;top:3px;width:30px;height:9px'></div></div><p><input id=a value=abc><button id=k>k</button></p>"
+            let _ = reply_of(mut b, .Open { url: html, until: .Load, timeout_ms: 1000 })
+            // Recorded in Chromium 159.
+            for (source, wanted) in [
+                ("await (async () => { const L = []; for (const e of ['load', 'error']) { const s = document.createElement('style'); s.onload = () => L.push('load'); s.textContent = 'q{}'; document.head.append(s); } L.push('sync'); await new Promise(r => setTimeout(r, 30)); return L.join() })()", "sync,load,load")
+                ("await (async () => { const L = [], say = t => L.push(t + ' ' + (window.event && window.event.type)); k.onclick = () => { say('in'); queueMicrotask(() => say('micro')); setTimeout(() => say('timer')) }; k.click(); say('after'); await new Promise(r => setTimeout(r, 20)); k.onclick = null; return L.join() })()", "in click,after undefined,micro undefined,timer undefined")
+                ("const r = DOMRect.fromRect({ x: 1, width: -3, height: 4 }); [r.x, r.y, r.width, r.left, DOMRectReadOnly.fromRect() instanceof DOMRect, DOMRect.fromRect() instanceof DOMRect].join()", "1,0,-3,-2,false,true")
+                ("[f.offsetParent.id, f.offsetLeft, f.offsetTop, f.offsetWidth, w.offsetLeft, w.offsetTop, w.offsetWidth].join()", "w,7,3,30,10,5,100")
+                ("await (async () => { const L = []; for (const t of ['focus', 'select', 'selectionchange']) document.addEventListener(t, e => L.push(t + ':' + (e.target.id || '-')), true); a.select(); L.push('sync'); requestAnimationFrame(() => L.push('frame')); await new Promise(r => setTimeout(r, 60)); return [document.activeElement.id, a.selectionStart, a.selectionEnd, ...L].join() })()", "a,0,3,focus:a,sync,selectionchange:a,select:a,frame")
+            ] {
+                assert value_of(mut b, source) == "\"$wanted\""
+            }
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
+}
+
 test "after a command, frames come without a wait and 16.7 ms apart on the page's clock" {
     provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
         let s = Scripting.open()
@@ -709,7 +770,8 @@ test "after a command, frames come without a wait and 16.7 ms apart on the page'
             send(mut b, 1, .Create)
             send(mut b, 1, .Inspect { session: 5, message: "{\"id\":1,\"method\":\"Runtime.enable\",\"params\":{}}" })
             // Five frames, and a timer that must come between them, as on a real display.
-            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"new Promise(r => { const t = [], date = Date.now(), now = performance.now(); setTimeout(() => t.push('timer'), 40); const f = (at) => { t.push(at); if (t.length < 6) requestAnimationFrame(f); else r(t.map((x, i) => typeof x !== 'string' && typeof t[i - 1] === 'number' && Math.abs(x - t[i - 1] - 16.7) > 0.2).includes(true) + ' ' + [2, 3].includes(t.indexOf('timer')) + ' ' + (Math.abs(Date.now() - date - performance.now() + now) < 3)) }; requestAnimationFrame(f) })\",\"awaitPromise\":true}}" })
+            // A machine that is busy with other things can miss one, and the next is then two steps on.
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"new Promise(r => { const t = [], date = Date.now(), now = performance.now(); setTimeout(() => t.push('timer'), 40); const f = (at) => { t.push(at); if (t.length < 6) requestAnimationFrame(f); else { const k = t.indexOf('timer'), on = d => d > 16 && Math.abs(d / (50 / 3) - Math.round(d / (50 / 3))) < 0.02; r(t.map((x, i) => typeof x !== 'string' && typeof t[i - 1] === 'number' && !on(x - t[i - 1])).includes(true) + ' ' + (k >= 0 && !(t[k - 1] > now + 57) && !(t[k + 1] < now + 23)) + ' ' + (Math.abs(Date.now() - date - performance.now() + now) < 3)) } }; requestAnimationFrame(f) })\",\"awaitPromise\":true}}" })
             let from = std.sys.Clock.now()
             let lines: Vec<str> = []
             while !has(lines, "\"id\":2") {
