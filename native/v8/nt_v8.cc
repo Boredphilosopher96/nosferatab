@@ -46,8 +46,9 @@ enum Own { kOwnStyle = 1, kOwnClasses = 2 };
 enum { kSelf, kNext, kHeld, kNode, kOwn, kFields };
 // The id of the page's document among its nodes.
 constexpr uint32_t kDocument = 1;
-// Those of a DOMException. V8 gives two to every buffer and view of one, so a third, which is empty, tells them apart.
-enum { kErrorName, kErrorMessage, kErrorSpare, kErrorFields };
+// Those of a DOMException. V8 gives two to every buffer and view of one, so this must not be two.
+// The last two are those of a QuotaExceededError, a number or null, and undefined in others.
+enum { kErrorName, kErrorMessage, kErrorQuota, kErrorRequested, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
@@ -372,6 +373,7 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
 }
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
 void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &info);
+void native_text(const v8::FunctionCallbackInfo<Value> &info);
 void add_clonable(const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Context> cx = iso->GetCurrentContext();
@@ -554,10 +556,19 @@ class Text {
   std::unique_ptr<char[]> heap_;
 };
 
+// The world whose page knows this wrapper's id. NULL for a window, for its `location`, and before a
+// constructor has answered.
+World *home_of(nt_v8_rt *rt, const Identity *who) {
+  if (!who || int32_t(who->iface) == rt->window || int32_t(who->iface) == rt->location) return nullptr;
+  uint32_t world = static_cast<const Wrapper *>(who)->world;
+  return world < rt->worlds.size() ? rt->worlds[world].get() : nullptr;
+}
 // The world of the page that a wrapper belongs to: `w`, or that of a page which shares scripts with it.
 // NULL when that page is gone.
 World *owner_of(World *w, Local<Value> v) {
   if (!w->rt->shares || !v->IsObject() || !is_wrapper(v.As<v8::Object>())) return w;
+  // Nodes and events can move to another page than the one whose script made them.
+  if (World *home = home_of(w->rt, identity(w->rt->iso, v.As<v8::Object>()))) return home->group == w->group ? w : home;
   Local<v8::Context> cx;
   if (!v.As<v8::Object>()->GetCreationContext(w->rt->iso).ToLocal(&cx)) return w;
   World *o = world_of(cx);
@@ -1018,12 +1029,14 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Context> cx = iso->GetCurrentContext();
   World *w = calling_world(m.rt);
+  // A node can outlive the page that made it, in another one.
+  if (!w && !construct && is_wrapper(info.This())) w = home_of(m.rt, identity(iso, info.This()));
   if (!w) return;
   uint32_t given = uint32_t(info.Length()), declared = uint32_t(m.args.size());
   if (w->rt->shares && !construct) {
     // A member borrowed from another page works on the object's own. So does `getComputedStyle`.
     w = owner_of(w, info.This());
-    if (w && given && declared && m.args[0] == 'N' && int32_t(m.iface) == w->rt->window) w = owner_of(w, info[0]);
+    if (w && given && m.follows) w = owner_of(w, info[0]);
     if (!w) return answer_orphan(m, info);
     // V8 checks members that are read from a window of another origin, not those that are lent to it.
     Local<v8::Context> to = w->context.Get(iso);
@@ -1048,6 +1061,7 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
     if (!k.blank) {
       Wrapper *blank = m.rt->wrappers.take();
       blank->iface = uint16_t(m.iface);
+      blank->world = UINT32_MAX;
       k.blank = blank->at;
     }
     identify(m.rt, info.This(), &m.rt->wrappers[k.blank]);
@@ -2429,18 +2443,32 @@ Local<v8::Promise::Resolver> request_of(nt_v8_rt *rt, nt_v8_val request) {
 // ---- structured clone
 
 v8::MaybeLocal<v8::Function> dom_exception(World *);
+// The engine's own scripts carry this, and functions know the script that they come from.
+constexpr double kOwnCode = 0x6e74;
+v8::ScriptOrigin own_origin(v8::Isolate *iso) {
+  Local<v8::PrimitiveArray> mark = v8::PrimitiveArray::New(iso, 1);
+  mark->Set(iso, 0, v8::Number::New(iso, kOwnCode));
+  return v8::ScriptOrigin(v8::String::Empty(iso), 0, 0, false, -1, {}, false, false, false, mark);
+}
+bool is_own_code(Local<v8::Function> f) {
+  Local<v8::Data> mark = f->GetScriptOrigin().GetHostDefinedOptions();
+  if (mark.IsEmpty() || !mark->IsFixedArray()) return false;
+  Local<v8::PrimitiveArray> a = mark.As<v8::PrimitiveArray>();
+  v8::Isolate *iso = v8::Isolate::GetCurrent();
+  return a->Length() == 1 && a->Get(iso, 0)->IsNumber() && a->Get(iso, 0).As<v8::Number>()->Value() == kOwnCode;
+}
 
+v8::MaybeLocal<v8::Object> new_error(World *, Local<Value> name, Local<Value> message);
 v8::MaybeLocal<v8::Object> error_object(World *, Local<Value> prototype, Local<Value> name, Local<Value> message);
+v8::MaybeLocal<v8::Function> quota_error(World *);
 // Makes the exception that Chromium throws, with the name of the running operation in front.
 Local<Value> dom_error(nt_v8_rt *rt, World *w, const char *name, const std::string &what) {
   v8::Isolate *iso = rt->iso;
   std::string text = rt->frame && rt->frame->method ? failed_to(*rt->frame->method) + what : what;
   Local<v8::String> s;
   if (!nt_str(iso, text.data(), text.size()).ToLocal(&s)) s = v8::String::Empty(iso);
-  Local<v8::Function> make_one;
   Local<v8::Object> e;
-  Local<Value> args[] = {s, literal(iso, name)};
-  if (!dom_exception(w).ToLocal(&make_one) || !make_one->NewInstance(w->context.Get(iso), 2, args).ToLocal(&e)) return {};
+  if (!new_error(w, literal(iso, name), s).ToLocal(&e)) return {};
   return e;
 }
 void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
@@ -2537,6 +2565,10 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       write_text(o->GetInternalField(kErrorMessage));
       if (!o->Get(iso->GetCurrentContext(), literal(iso, "stack")).ToLocal(&stack)) return v8::Nothing<bool>();
       write_text(stack->IsString() ? stack.As<v8::String>() : v8::String::Empty(iso));
+      out->WriteUint32(!o->GetInternalField(kErrorQuota).As<Value>()->IsUndefined());
+      if (o->GetInternalField(kErrorQuota).As<Value>()->IsUndefined()) return v8::Just(true);
+      for (int i : {kErrorQuota, kErrorRequested})
+        if (!out->WriteValue(iso->GetCurrentContext(), o->GetInternalField(i).As<Value>()).FromMaybe(false)) return v8::Nothing<bool>();
       return v8::Just(true);
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
@@ -2631,7 +2663,18 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
       p = s;
     }
     Local<v8::Object> e;
-    if (!error_object(w, error_prototype, part[0], part[1]).ToLocal(&e)) return {};
+    uint32_t is_quota;
+    if (!in->ReadUint32(&is_quota)) return {};
+    Local<Value> prototype = error_prototype;
+    Local<v8::Function> quota;
+    if (is_quota && (!quota_error(w).ToLocal(&quota) || !quota->Get(iso->GetCurrentContext(), literal(iso, "prototype")).ToLocal(&prototype))) return {};
+    if (!error_object(w, prototype, part[0], part[1]).ToLocal(&e)) return {};
+    for (int i : {kErrorQuota, kErrorRequested}) {
+      Local<Value> number;
+      if (!is_quota) break;
+      if (!in->ReadValue(iso->GetCurrentContext()).ToLocal(&number)) return {};
+      e->SetInternalField(i, number);
+    }
     if (!e->DefineOwnProperty(iso->GetCurrentContext(), literal(iso, "stack"), part[2], v8::DontEnum).FromMaybe(false)) return {};
     return e;
   }
@@ -2667,7 +2710,7 @@ bool memory_of(Local<Value> v, uint8_t **at, size_t *len) {
 
 // DOMException is a real error with a stack, but its name, message and code are getters of the
 // prototype. Internal fields put the state where no script can reach it, and where a clone finds it.
-constexpr char kDomException[] = R"js(((blank, field) => {
+constexpr char kDomException[] = R"js(((blank, field, own) => {
 const codes = {IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
   NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
   SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17,
@@ -2702,7 +2745,27 @@ for (let i = 0; i < legacy.length; i++) {
 }
 defineProperty(DOMException.prototype, Symbol.toStringTag, {value: 'DOMException', configurable: true});
 setPrototypeOf(DOMException.prototype, Error.prototype);
-return DOMException;
+// Chromium takes negative numbers and a request below the quota, which the standard refuses.
+const {isFinite} = Number, start = "Failed to construct 'QuotaExceededError': ";
+const amount = (options, key) => {
+  const v = options?.[key];
+  if (v === undefined) return null;
+  if (isFinite(+v)) return +v;
+  throw new TypeError(`${start}Failed to read the '${key}' property from 'QuotaExceededErrorOptions': The provided double value is non-finite.`);
+};
+class QuotaExceededError extends DOMException {
+  constructor(message = '', options = undefined) {
+    if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(start + "The provided value is not of type 'QuotaExceededErrorOptions'.");
+    message = `${message}`;
+    const quota = amount(options, 'quota'), requested = amount(options, 'requested');
+    own(super(message, 'QuotaExceededError'), quota, requested);
+  }
+  get quota() { return state(this, 2); }
+  get requested() { return state(this, 3); }
+}
+for (const key of ['quota', 'requested']) defineProperty(QuotaExceededError.prototype, key, {enumerable: true});
+defineProperty(QuotaExceededError.prototype, Symbol.toStringTag, {value: 'QuotaExceededError', configurable: true});
+return [DOMException, QuotaExceededError];
 }))js";
 
 v8::MaybeLocal<v8::Object> error_object(World *w, Local<Value> prototype, Local<Value> name, Local<Value> message) {
@@ -2717,7 +2780,15 @@ v8::MaybeLocal<v8::Object> error_object(World *w, Local<Value> prototype, Local<
   if (!rt->error_object.Get(rt->iso)->NewInstance(cx).ToLocal(&o) || !o->SetPrototype(cx, prototype).FromMaybe(false)) return {};
   o->SetInternalField(kErrorName, name);
   o->SetInternalField(kErrorMessage, message);
+  o->SetInternalField(kErrorQuota, v8::Undefined(rt->iso));
+  o->SetInternalField(kErrorRequested, v8::Undefined(rt->iso));
   return o;
+}
+// own(error, quota, requested) makes it a QuotaExceededError.
+void quota_called(const v8::FunctionCallbackInfo<Value> &info) {
+  Local<v8::Object> o = info[0].As<v8::Object>();
+  o->SetInternalField(kErrorQuota, info[1]);
+  o->SetInternalField(kErrorRequested, info[2]);
 }
 // blank(prototype, name, message)
 void blank_called(const v8::FunctionCallbackInfo<Value> &info) {
@@ -2732,6 +2803,9 @@ void field_called(const v8::FunctionCallbackInfo<Value> &info) {
 }
 bool is_error_object(v8::Isolate *, Local<v8::Object> o) { return o->InternalFieldCount() == kErrorFields; }
 
+// The class of quota errors belongs to that of the others, so that a snapshot has both.
+Local<v8::Private> quota_key(v8::Isolate *iso) { return v8::Private::ForApi(iso, literal(iso, "nt.quota")); }
+
 v8::MaybeLocal<v8::Function> dom_exception(World *w) {
   v8::Isolate *iso = w->rt->iso;
   if (!w->dom_exception.IsEmpty()) return w->dom_exception.Get(iso);
@@ -2739,13 +2813,33 @@ v8::MaybeLocal<v8::Function> dom_exception(World *w) {
   v8::Context::Scope cs(cx);
   Local<v8::Script> script;
   Local<Value> make, f;
-  Local<v8::Function> blank, field;
-  if (!v8::Script::Compile(cx, literal(iso, kDomException)).ToLocal(&script) || !script->Run(cx).ToLocal(&make)) return {};
-  if (!v8::Function::New(cx, blank_called).ToLocal(&blank) || !v8::Function::New(cx, field_called).ToLocal(&field)) return {};
-  Local<Value> args[] = {blank, field};
-  if (!make.As<v8::Function>()->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&f)) return {};
+  Local<v8::Function> blank, field, own;
+  v8::ScriptOrigin origin = own_origin(iso);
+  if (!v8::Script::Compile(cx, literal(iso, kDomException), &origin).ToLocal(&script) || !script->Run(cx).ToLocal(&make)) return {};
+  if (!v8::Function::New(cx, blank_called).ToLocal(&blank) || !v8::Function::New(cx, field_called).ToLocal(&field) || !v8::Function::New(cx, quota_called).ToLocal(&own)) return {};
+  Local<Value> args[] = {blank, field, own}, quota;
+  if (!make.As<v8::Function>()->Call(cx, v8::Undefined(iso), 3, args).ToLocal(&f)) return {};
+  Local<v8::Object> both = f.As<v8::Object>();
+  if (!both->Get(cx, 0).ToLocal(&f) || !both->Get(cx, 1).ToLocal(&quota) || !f.As<v8::Object>()->SetPrivate(cx, quota_key(iso), quota).FromMaybe(false)) return {};
   w->dom_exception.Reset(iso, f.As<v8::Function>());
   return f.As<v8::Function>();
+}
+v8::MaybeLocal<v8::Function> quota_error(World *w) {
+  v8::Isolate *iso = w->rt->iso;
+  Local<v8::Function> base;
+  Local<Value> f;
+  if (!dom_exception(w).ToLocal(&base) || !base->GetPrivate(w->context.Get(iso), quota_key(iso)).ToLocal(&f)) return {};
+  return f.As<v8::Function>();
+}
+// The exception that the engine throws under this name. Scripts that make one with `new DOMException` get
+// that class for every name.
+v8::MaybeLocal<v8::Object> new_error(World *w, Local<Value> name, Local<Value> message) {
+  v8::Isolate *iso = w->rt->iso;
+  Local<v8::Function> make_one;
+  Local<Value> args[] = {message, name};
+  bool is_quota = name->StrictEquals(literal(iso, "QuotaExceededError"));
+  if (!(is_quota ? quota_error(w) : dom_exception(w)).ToLocal(&make_one)) return {};
+  return make_one->NewInstance(w->context.Get(iso), is_quota ? 1 : 2, args);
 }
 // Interfaces appear on the global object the first time that a script asks for them.
 // ---- templates
@@ -2993,6 +3087,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   return hs.Escape(t);
 }
 
+// Those that no table has.
+enum { kQuotaError = -2, kDomError = -1 };
 void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
@@ -3007,7 +3103,7 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
   if (!other.IsEmpty()) {
     info.GetReturnValue().Set(other);
   } else if (i < 0) {
-    if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
+    if (w && (i == kQuotaError ? quota_error(w) : dom_exception(w)).ToLocal(&f)) info.GetReturnValue().Set(f);
   } else if (template_of(rt, size_t(i))->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
     // V8 links only the prototypes of templates. The constructors inherit from each other too.
@@ -3033,7 +3129,8 @@ void add_interfaces(nt_v8_rt *rt, Local<v8::ObjectTemplate> t) {
     has_dom_exception |= rt->interfaces[i].name == "DOMException";
     if (!rt->interfaces[i].is_worker && !is_late(rt, rt->interfaces[i].name)) t->SetLazyDataProperty(literal(iso, rt->interfaces[i].name), interface_wanted, v8::Integer::New(iso, int32_t(i)), v8::DontEnum);
   }
-  if (!has_dom_exception) t->SetLazyDataProperty(literal(iso, "DOMException"), interface_wanted, v8::Integer::New(iso, -1), v8::DontEnum);
+  if (!has_dom_exception) t->SetLazyDataProperty(literal(iso, "DOMException"), interface_wanted, v8::Integer::New(iso, kDomError), v8::DontEnum);
+  t->SetLazyDataProperty(literal(iso, "QuotaExceededError"), interface_wanted, v8::Integer::New(iso, kQuotaError), v8::DontEnum);
 }
 Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   v8::Isolate *iso = rt->iso;
@@ -3073,7 +3170,7 @@ const intptr_t *references() {
   static const std::vector<intptr_t> all = [] {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
-    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(blank_called), add(field_called);
+    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(blank_called), add(field_called), add(quota_called), add(native_text);
     add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_keys), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
@@ -3115,6 +3212,32 @@ const Snapshot *usable_snapshot(const nt_v8_rt *rt) {
 constexpr const char *kOriginals[] = {"setTimeout", "clearTimeout", "error"};
 
 // The global object of a worker is another one than that of the snapshot.
+// Function.prototype.toString. Pages must not see that a script made `fetch`: some look for `[native code]`
+// to tell a browser's own function from a replacement.
+void native_text(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  if (!info.This()->IsFunction()) return type_error(iso, "Function.prototype.toString requires that 'this' be a Function");
+  Local<v8::Function> f = info.This().As<v8::Function>();
+  Local<v8::String> text;
+  if (!f->FunctionProtoToString(iso->GetCurrentContext()).ToLocal(&text)) return;
+  if (!is_own_code(f)) return info.GetReturnValue().Set(text);
+  char start[4] = {};
+  text->WriteUtf8V2(iso, start, sizeof start);
+  v8::String::Utf8Value name(iso, f->GetDebugName());
+  std::string known(*name ? *name : "", size_t(name.length()));
+  bool is_half = !memcmp(start, "get ", 4) || !memcmp(start, "set ", 4);
+  if (is_half && known.compare(0, 4, start, 4)) known.insert(0, start, 4);
+  info.GetReturnValue().Set(literal(iso, "function " + known + "() { [native code] }"));
+}
+void hide_sources(nt_v8_rt *rt, Local<v8::Context> cx) {
+  v8::Isolate *iso = rt->iso;
+  Local<Value> any, prototype;
+  Local<v8::Function> f;
+  Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, native_text, {}, {}, 0, v8::ConstructorBehavior::kThrow);
+  t->SetClassName(literal(iso, "toString"));
+  if (!cx->Global()->Get(cx, literal(iso, "Function")).ToLocal(&any) || !any.As<v8::Object>()->Get(cx, literal(iso, "prototype")).ToLocal(&prototype)) return;
+  if (t->GetFunction(cx).ToLocal(&f)) (void)prototype.As<v8::Object>()->DefineOwnProperty(cx, literal(iso, "toString"), f, v8::DontEnum);
+}
 Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}, bool worker = false) {
   if (rt->snapshot && !worker) {
     Local<v8::Context> cx;
@@ -3123,6 +3246,7 @@ Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}, 
   }
   Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, worker ? worker_template(rt) : global_template(rt), window);
   if (cx.IsEmpty()) nt_die("no memory for another world");
+  hide_sources(rt, cx);
   if (rt->window >= 0) {
     // The document's comes with its wrapper.
     for (const char *name : {"window", "self", "frames", "document"}) {
@@ -3546,7 +3670,8 @@ void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
-  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false};
+  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false, false};
+  m.follows = args_len && args[0] == 'N' && (m.name == "getComputedStyle" || m.name == "createTreeWalker" || m.name == "createNodeIterator" || m.name == "serializeToString");
   if (kind == NT_V8_LATE) {
     if (!(constant >= 0 && constant < 64)) return -1;
     std::string_view how(reinterpret_cast<const char *>(args), args_len);
@@ -3909,7 +4034,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
-  v8::ScriptOrigin origin(n, line ? int(line) - 1 : 0);
+  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0);
   Local<v8::Script> script;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
@@ -4282,6 +4407,17 @@ int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   *o = {reinterpret_cast<const char *>(at), len};
   return 1;
 }
+int32_t nt_v8_view_kind(nt_v8_rt *rt, nt_v8_val v) {
+  Enter e(rt);
+  Local<Value> o = value(rt, v);
+  if (!o->IsArrayBufferView()) return 0;
+  if (Local<Value>(o.As<v8::ArrayBufferView>()->Buffer())->IsSharedArrayBuffer()) return 1;
+  bool kinds[] = {o->IsDataView(), o->IsInt8Array(), o->IsUint8Array(), o->IsUint8ClampedArray(), o->IsInt16Array(), o->IsUint16Array(), o->IsInt32Array(),
+    o->IsUint32Array(), o->IsBigInt64Array(), o->IsBigUint64Array(), o->IsFloat16Array(), o->IsFloat32Array(), o->IsFloat64Array()};
+  for (int i = 0; i < int(std::size(kinds)); i++)
+    if (kinds[i]) return i + 2;
+  return 0;
+}
 int32_t nt_v8_write_bytes(nt_v8_rt *rt, nt_v8_val v, const uint8_t *bytes, size_t n) {
   Enter e(rt);
   uint8_t *at = nullptr;
@@ -4381,6 +4517,70 @@ void nt_v8_tree_left(nt_v8_rt *rt, int64_t group, const nt_v8_node *nodes, size_
     if (wrapper_at(w, top)) continue;
     if (Wrapper *to = wrap_alone(w, top, top_iface)) join(rt, to, of);
   }
+}
+int32_t nt_v8_home(nt_v8_rt *rt, nt_v8_val v, nt_v8_page *page, uint32_t *world, nt_v8_arg *a) {
+  if (!rt->shares) return 0;
+  Enter e(rt);
+  Local<Value> o = value(rt, v);
+  if (!o->IsObject() || !is_wrapper(o.As<v8::Object>())) return 0;
+  const Identity *who = identity(rt->iso, o.As<v8::Object>());
+  World *w = home_of(rt, who);
+  if (!w && who && int32_t(who->iface) == rt->window && who->id < rt->worlds.size()) w = rt->worlds[who->id].get();
+  if (!w) return 0;
+  *page = w->group->page;
+  *world = w->id;
+  *a = {NT_V8_UNDEFINED, 0, 0, 0, 0, v};
+  describe_wrapper(rt->iso, o.As<v8::Object>(), *a);
+  return 1;
+}
+// Lists by node id have room for this one afterwards.
+static void make_room(World *w, uint32_t id) {
+  if (id >= w->nodes.size()) w->nodes.resize(std::max(size_t(id) + 1, w->nodes.size() + w->nodes.size() / 2));
+}
+void nt_v8_tree_moved(nt_v8_rt *rt, uint32_t group, uint32_t world, const nt_v8_node *nodes, size_t len) {
+  Group *g = group_at(rt, group);
+  if (!g) return;
+  Enter e(rt);
+  v8::HandleScope hs(rt->iso);
+  World *target = nt_world(rt, world);
+  // What was lent names nodes that are gone.
+  rt->loan = {};
+  for (World *w : g->worlds)
+    for (size_t i = 0; i + 1 < len; i += 2) {
+      const nt_v8_node &to = nodes[i + 1];
+      Wrapper *n = wrapper_at(w, nodes[i]);
+      if (!n) continue;
+      w->nodes[nodes[i].id] = nullptr;
+      w->ended++;
+      if (!w->main) {
+        // Those of a driver's world end here. Their neighbors do too, since the whole tree moves.
+        disown(rt, n);
+        continue;
+      }
+      n->id = to.id;
+      n->extra = to.generation;
+      n->world = target->id;
+      make_room(target, n->id);
+      target->nodes[n->id] = slot_of(*n);
+      Local<v8::Object> o = n->handle.Get(rt->iso);
+      set_near(rt, o, near_of(rt, *n, target->id));
+      // Objects such as its `style` belong to the old page.
+      o->SetInternalField(kOwn, v8::Undefined(rt->iso));
+    }
+}
+void nt_v8_object_moved(nt_v8_rt *rt, nt_v8_val v, uint32_t world, nt_v8_object to) {
+  Enter e(rt);
+  Local<Value> o = value(rt, v);
+  if (!o->IsObject() || !is_wrapper(o.As<v8::Object>())) return;
+  auto *who = static_cast<Wrapper *>(identity(rt->iso, o.As<v8::Object>()));
+  World *target = nt_world(rt, world);
+  if (!home_of(rt, who) || who->is_node) return;
+  forget(rt, who);
+  who->id = to.id;
+  who->world = target->id;
+  uint64_t key = key_of(to);
+  target->objects[key] = who;
+  hold(target->group->object_holders, key);
 }
 size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t cap) {
   Group *g = group_at(rt, group);
@@ -4611,7 +4811,6 @@ void nt_v8_throw_dom(nt_v8_rt *rt, const uint8_t *name, size_t len, const uint8_
   NT_ANSWER(rt);
   v8::Isolate *iso = rt->iso;
   v8::HandleScope hs(iso);
-  Local<v8::Function> make_one;
   Local<v8::Object> e;
   Local<Value> args[2];
   Local<v8::String> s;
@@ -4621,7 +4820,7 @@ void nt_v8_throw_dom(nt_v8_rt *rt, const uint8_t *name, size_t len, const uint8_
   if (nt_str(iso, text.data(), text.size()).ToLocal(&s)) args[0] = s;
   if (nt_str(iso, name, len).ToLocal(&s)) args[1] = s;
   // When this fails, for example by running out of stack, that exception is already pending.
-  if (dom_exception(f->world).ToLocal(&make_one) && make_one->NewInstance(f->world->context.Get(iso), 2, args).ToLocal(&e)) iso->ThrowException(e);
+  if (new_error(f->world, args[1], args[0]).ToLocal(&e)) iso->ThrowException(e);
 }
 
 }  // extern "C"

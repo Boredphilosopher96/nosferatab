@@ -28,7 +28,8 @@ priv fn service_call(c: Call, args: [Arg], text: view str) needs { Js, nt.paint.
     match c.op {
         FLEET_LOOK => {
             let fleet = need_fleet(h)
-            let (owner, url) = h.page.with({ mut p => (p.net_owner, p.url.clone()) }) ?? (0u32, nt.net.Url.blank())
+            let (owner, url, sealed) = h.page.with({ mut p => (p.net_owner, p.url.clone(), p.sealed.is_some()) }) ?? (0u32, nt.net.Url.blank(), true)
+            if sealed { return Js.ret_text("{\"sealed\":true,\"crew\":null,\"scope\":\"\",\"controller\":null,\"registration\":null,\"ready\":null}") }
             let crew = crew_of(h)
             Js.ret_text(fleet.with({ mut f => f.look(owner, url, crew) }) ?? "{}")
         }
@@ -125,9 +126,11 @@ priv fn ask_fleet(c: Call, args: [Arg], text: view str) needs { Js } {
     let (first, third) = (arg_text(args, 2, text), arg_text(args, 4, text))
     let fleet = need_fleet(h)
     let .Some(inbox) = h.with_web({ mut w => w.inbox }) else { return }
-    let .Some((base, own)) = h.page.with({ mut p => (p.base_url.clone(), p.url.clone()) }) else { return }
-    let origin = own.origin()
+    let .Some((base, own)) = h.page.with({ mut p => (p.base_url.clone(), p.asker()) }) else { return }
+    let origin = origin_of(own)
     let crew = crew_of(h)
+    // Any script can make up a question, but only a service worker has clients.
+    if crew == 0 && arg_text(args, 1, text) is "skip" | "claim" | "clients" | "client" | "visit" { return Js.throw_type("Illegal invocation") }
     let id: u32 = id_from(first)
     match arg_text(args, 1, text) {
         "register" => {
@@ -184,7 +187,7 @@ priv fn ask_fleet(c: Call, args: [Arg], text: view str) needs { Js } {
             let _ = fleet.with() { mut f =>
                 let out: Vec<str> = []
                 for x in f.clients {
-                    if x.url.origin() != origin && x.url.is_http() || x.crew != crew && (!first.contains("u") || !x.url.is_http()) { continue }
+                    if x.crew != crew && (!first.contains("u") || x.origin != origin || !x.url.is_http()) { continue }
                     if first.contains(if x.is_window { "w" } else { "d" }) { out.push(client_json(x)) }
                 }
                 settle_ticket(inbox, ticket, "[${std.text.join(out, ",")}]")
@@ -193,7 +196,7 @@ priv fn ask_fleet(c: Call, args: [Arg], text: view str) needs { Js } {
         "client" => {
             let _ = fleet.with() { mut f =>
                 let found = "null"
-                for x in f.clients { if x.id == first && (x.crew == crew || x.url.origin() == origin) { found = client_json(x) } }
+                for x in f.clients { if x.id == first && (x.crew == crew || x.origin == origin) { found = client_json(x) } }
                 settle_ticket(inbox, ticket, found)
             }
         }
@@ -226,7 +229,7 @@ priv fn ask_fleet(c: Call, args: [Arg], text: view str) needs { Js } {
 /// The checks that need no network. `how` has the words `module`, `imports`, `all` and `none`.
 priv fn register(c: Call, fleet: FleetRef, ticket: u32, word: view str, given: Option<str>, how: view str) needs { Js } {
     let .Some(inbox) = c.host.with_web({ mut w => w.inbox }) else { return }
-    let .Some((base, own)) = c.host.page.with({ mut p => (p.base_url.clone(), p.url.clone()) }) else { return }
+    let .Some((base, own)) = c.host.page.with({ mut p => (p.base_url.clone(), p.asker()) }) else { return }
     let start = "Failed to register a ServiceWorker: "
     let origin = own.origin()
     if !own.is_http() { return refuse_errand(c, "TypeError", "${start}The URL protocol of the current origin ('${if own.scheme == "file" { "null" } else { origin }}') is not supported.") }
@@ -253,15 +256,17 @@ priv fn register(c: Call, fleet: FleetRef, ticket: u32, word: view str, given: O
 }
 
 /// Sends a message to version `w3` of a service worker or to client `c5f0...`. In `w3/1`, the last
-/// port stands for a stream.
+/// port stands for a stream. Any script can make up `to`, so a message only goes to the sender's own
+/// origin or to a client of the service worker that sends it.
 priv fn post_to_fleet(c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
     let h = c.host
     let to = arg_text(args, 0, text)
+    if !to.starts_with("w") && !to.starts_with("c") { return Js.throw_type("Illegal invocation") }
     let given = own_arg(arg(args, 1), text)
     let made = make_message(c, given, arg(args, 2), .None)
     Js.drop_value(given)
     let .Some(message) = made else { return }
-    let owner = h.page.with({ mut p => p.net_owner }) ?? 0
+    let (owner, own) = h.page.with({ mut p => (p.net_owner, origin_of(p.asker())) }) ?? (0u32, "null")
     let crew = crew_of(h)
     let end = to.find("/") ?? to.len()
     let id = to[1..end]
@@ -270,7 +275,9 @@ priv fn post_to_fleet(c: Call, args: [Arg], text: view str) needs { Js, nt.paint
     let _ = fleet_of(h).with() { mut f =>
         let news = FleetNews { about: "", message: std.mem.replace(mut slot, .None), body: [] }
         if to.starts_with("w") {
-            let .Some(k) = f.find_crew(id_from(id)) else {
+            let at = f.find_crew(id_from(id))
+            if at is .Some(i) && f.crews[i].url.origin() != own { at = .None }
+            let .Some(k) = at else {
                 slot = std.mem.replace(mut news.message, .None)
                 return
             }
@@ -281,8 +288,8 @@ priv fn post_to_fleet(c: Call, args: [Arg], text: view str) needs { Js, nt.paint
             return
         }
         for x in f.clients {
-            if x.id != id { continue }
-            news.about = "{\"k\":\"message\",\"w\":${f.crew_json(crew)},\"o\":${std.json.encode(x.url.origin())}$streams}"
+            if x.id != id || x.origin != own && (crew == 0 || x.crew != crew) { continue }
+            news.about = "{\"k\":\"message\",\"w\":${f.crew_json(crew)},\"o\":${std.json.encode(own)}$streams}"
             if x.inbox is .Some(inbox) { inbox.put(.Fleet { news }) }
             return
         }

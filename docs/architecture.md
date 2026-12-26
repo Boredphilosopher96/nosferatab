@@ -822,6 +822,13 @@ live and die together, listeners and closures included, and V8's collector sees 
   (`Js.keep`). A root would keep a detached tree alive through its own listener.
 - Events, lists and other objects that are not nodes work the same way without an anchor: V8 reports
   a dead wrapper, and Blood frees the row (`Js.take_dead_objects`).
+- A node that a script puts into a document of another page (`engine/script/strangers.blood`) can't keep
+  its number. `Page.pack` describes the tree as text and places in a list, `Page.unpack` builds it there, and
+  `Js.tree_moved` lets the wrappers name the new nodes, so scripts of both pages keep their objects.
+  Listeners, control values and shadow trees move too. A custom element keeps its class through
+  `Page.brought`, which names the page that defined it. `Js.home` tells whose an object is.
+- Events and ranges move alike with `Js.object_moved`. An observer of another page's nodes has a stand-in
+  there that tells it.
 - When an anchor dies, V8 queues the tree's root, and Blood frees it later (`Js.take_dead`).
 - A detached tree that no script ever touched has no wrapper and is freed at once.
 
@@ -866,6 +873,7 @@ instead of corrupting memory.
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
 | Images with `loading=lazy` | They wait until they are less than 1250 px from what the window and the scroll containers show, as in the full Chrome. (`chrome-headless-shell`, which Playwright starts by default, takes 3000.) A frame looks for them only after a layout or a scroll (`engine/page/lazy.blood`). A picture of the full page does not load them, in either browser |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
+| `crypto.subtle` | BoringSSL at the commit that the pinned Chromium uses, behind `nt.script.Ciphers` (`native/crypto`): RSA, elliptic curves and AES. Keys cross as PKCS8 or SPKI bytes, so the C++ side keeps nothing. Digests, HMAC, HKDF and PBKDF2 are Blood's |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
 | Assembly | None now. Five routines were measured on the M1, and none made a whole step faster. One that does goes in `native/`, and the next section says what stands beside it |
