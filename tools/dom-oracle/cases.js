@@ -1,4 +1,42 @@
-// Scripts whose answers in Chromium the tests of app/dom_tests.blood compare with.
+// The page and the scripts of members of elements that generate.js runs in Chromium.
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AARwxYOQBrjAX7ixrWIwAAAABJRU5ErkJggg==';
+const PAGE = `<!doctype html><title>t</title><base href="https://site.test/x/"><img id=i3><table id=T><caption>c</caption><tr><td>1<td>2</table><a id=a href="https://u:p@ex.com:8080/a/b?q=1#h">x</a><a id=b>y</a><a id=c href="mailto:a@b.c">z</a><a id=d href="/rel?x">z</a><a id=e href="http://[bad">z</a>`;
+// Each takes a moment to load, which the next script then sees.
+const IMAGES = [
+  `G = new Image; log = []; G.onload = e => log.push(e.type); G.src = '${PNG}'; [G.width, log.length]`,
+  "[G.complete, G.naturalWidth, G.naturalHeight, G.width, G.height, G.currentSrc.length, G.x, log]",
+  "G.decode().then(() => log.push('decoded')); 0", "log",
+  "H = new Image; H.src = G.src; H.style.cssText = 'padding: 3px; border: 1px solid; width: 20px'; [H.complete, H.naturalWidth, H.width, (document.body.append(H), H.width), H.height]",
+  "H.src = 'data:image/png,no'; H.onerror = e => log.push(e.type); 0", "[H.complete, H.naturalWidth, log]",
+  "H.decode().catch(e => log.push(e.name + ': ' + e.message)); 0", "log",
+  "H.removeAttribute('src'); 0", "[H.complete, H.naturalWidth, H.currentSrc]", "H.remove(); new Image().complete",
+  `P = document.createElement('picture'); P.innerHTML = '<source srcset="${PNG} 3x"><img src="data:,x">'; document.body.append(P); 0`,
+  "[P.lastChild.naturalWidth, P.lastChild.naturalHeight, P.lastChild.currentSrc.length]", "P.remove(); G = H = P = null",
+];
+const MEMBERS = [
+  "G=new Image(10,20);[G.width,G.height,G.outerHTML,G instanceof HTMLImageElement,Image.prototype===HTMLImageElement.prototype,Image.name,G.complete,Image.length,G.constructor.name]",
+  "i3.width=55;i3.height=-4;[i3.outerHTML,i3.width]","G=new Image;G.width=7;[G.width,G.height,G.getAttribute('width')]",
+  "try{Image()}catch(e){e.message}","class My extends Image{};x=new My(3);[x instanceof My,x.outerHTML]",
+  "O=new Option('Text','v',true,true);[O.outerHTML,O.value,O instanceof HTMLOptionElement]","O=new Option();[O.outerHTML]","O=new Option('a',undefined,false);O.outerHTML","new Option('a<b',null).outerHTML",
+  "A=new Audio('x.mp3');[A.outerHTML,A instanceof HTMLAudioElement]",
+  ...['a','b','c','d','e'].map(x=>`[...['href','protocol','host','hostname','port','pathname','search','hash','username','password','origin'].map(k=>${x}[k]),String(${x})]`),
+  ...["hash='zz'","hash=''","search='a=b c'","pathname='q/w'","port='443'","port=''","hostname='other.org'","host='h.net:99'","protocol='http'","username='me'","password=''"].map(s=>`a.${s};a.href`),
+  "d.search='?new';d.getAttribute('href')","b.hash='x';b.outerHTML","c.hash='x';c.host='q';c.outerHTML","e.host='q';e.outerHTML",
+  "T.insertRow().insertCell().textContent='n';T.outerHTML","T.insertRow(0).insertCell(0);T.rows[0].insertCell(0).id='k';T.outerHTML","T.deleteRow(-1);T.deleteRow(0);T.outerHTML",
+  "[T.createTHead().outerHTML,T.createTFoot().outerHTML,T.createCaption().outerHTML,T.createTBody().outerHTML,T.outerHTML]","T.tHead.insertRow();T.tHead.insertRow(0).id='z';[T.tHead.rows.length,T.tHead.rows[1].sectionRowIndex,T.rows[1].rowIndex,T.outerHTML]",
+  "T.deleteTHead();T.deleteTFoot();T.deleteCaption();[T.tHead,T.tFoot,T.caption,T.outerHTML]","T.caption=null;T.tHead=document.createElement('thead');T.outerHTML",
+  ...["T.insertRow(9)","T.insertRow(-2)","T.deleteRow(9)","T.deleteRow(-2)","T.tBodies[0].insertRow(9)","T.tBodies[0].deleteRow(9)","T.rows[0].insertCell(9)","T.rows[0].deleteCell(9)","T.rows[0].deleteCell()","T.tHead=T.tBodies[0]","T.tHead=T","T.tHead={}"].map(s=>`try{${s}}catch(e){e.name+': '+e.message}`),
+  "t=document.createElement('table');t.insertRow();[t.outerHTML,(t.deleteRow(-1),t.deleteRow(-1),t.outerHTML)]","r=document.createElement('tr');[r.sectionRowIndex,r.rowIndex]",
+  "v=document.createEvent('Event');v.initEvent('foo',true,false);[v.type,v.bubbles,v.constructor.name]","['HTMLEvents','MouseEvents','UIEvent','KeyboardEvent','CustomEvent','FocusEvent'].map(x=>document.createEvent(x).constructor.name)","try{document.createEvent('nah')}catch(e){e.name+e.message}",
+  "v=document.createEvent('CustomEvent');v.initCustomEvent('b',false,true,{z:1});[v.type,v.detail]",
+  "document.body.innerHTML+='<svg><g/><a/></svg>';[document.getElementsByTagNameNS('http://www.w3.org/2000/svg','*').length,document.getElementsByTagNameNS('*','a').length,document.body.getElementsByTagNameNS(null,'a').length,document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','a').length]",
+  "document.createElement('link').relList.supports('modulepreload')","HTMLScriptElement.supports('importmap')","try{document.body.classList.supports('x')}catch(e){e.message}",
+  "T.getHTML()","x=document.createElement('div');x.ariaLabel='A';x.role='button';x.ariaExpanded=true;[x.outerHTML,x.ariaHidden,x.ariaLabel,(x.ariaLabel=null,x.outerHTML),(x.role=undefined,x.outerHTML)]",
+  "x=document.createElement('div');x.inputMode='numeric';x.enterKeyHint='send';x.spellcheck=false;x.draggable=true;x.translate=false;x.autocapitalize='off';[x.outerHTML,x.inputMode,x.enterKeyHint,x.spellcheck,x.draggable,x.translate,x.autocapitalize]",
+  "x.innerHTML='<b></b>';[x.firstChild.spellcheck,x.firstChild.draggable,x.firstChild.translate]",
+  "x=new Image;[x.crossOrigin,(x.crossOrigin='',x.crossOrigin),(x.crossOrigin='use-credentials',x.crossOrigin),(x.crossOrigin=null,x.outerHTML),x.referrerPolicy,x.fetchPriority,x.draggable]",
+  "O = T = null; 1",
+];
 // Documents that scripts make, and the internals of custom elements.
 const DOCUMENTS = [
   "new DOMParser().parseFromString('<p id=a>Hi<b>x','text/html').body.innerHTML",
@@ -26,4 +64,4 @@ const DOCUMENTS = [
   "document.head.insertAdjacentHTML('beforeend','<style>x-c:not(:defined){opacity:0.5}</style>');document.body.insertAdjacentHTML('beforeend','<x-c id=cc></x-c>');q=getComputedStyle(cc).opacity;customElements.define('x-c',class extends HTMLElement{});[q,getComputedStyle(cc).opacity]",
   "H=null;D=null;X=null;1",
 ];
-module.exports = { DOCUMENTS };
+module.exports = { PAGE, MEMBERS, IMAGES, DOCUMENTS };
