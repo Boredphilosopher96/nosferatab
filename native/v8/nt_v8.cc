@@ -29,6 +29,8 @@ namespace {
 // the ring of its tree, and kHeld the map of values kept on it. kNode has what the shortest answers
 // need, see near.
 enum { kSelf, kNext, kHeld, kNode, kFields };
+// The id of the page's document among its nodes.
+constexpr uint32_t kDocument = 1;
 // Those of a DOMException.
 enum { kErrorName, kErrorMessage, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
@@ -312,11 +314,16 @@ Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint3
   r->handle.SetWeak(r, wrapper_died, v8::WeakCallbackType::kParameter);
   return r;
 }
+Local<v8::Private> constant_key(v8::Isolate *iso, const std::string &name);
 // NULL when V8 is being stopped.
 Wrapper *wrap_alone(World *w, nt_v8_node n, uint32_t iface) {
   Local<v8::Object> o = new_object(w, iface);
   if (o.IsEmpty()) return nullptr;
   if (n.id >= w->nodes.size()) w->nodes.resize(std::max(size_t(n.id) + 1, w->nodes.size() * 2));
+  if (n.id == kDocument && w->rt->window >= 0) {
+    Local<v8::Context> cx = w->context.Get(w->rt->iso);
+    (void)cx->Global()->SetPrivate(cx, constant_key(w->rt->iso, "document"), o);
+  }
   return w->nodes[n.id] = bind(w, o, iface, true, n.id, n.generation);
 }
 Local<v8::Object> wrap(World *w, nt_v8_node n, uint32_t iface, nt_v8_node root, uint32_t root_iface) {
@@ -629,7 +636,6 @@ inline bool answer_node(const World &w, uint32_t id, const v8::FunctionCallbackI
 }
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
 constexpr uint16_t kConnected = 1;
-constexpr uint32_t kRoot = 1;
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -652,7 +658,7 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   switch (What) {
     case 'T': break;  // answered above
     case 'C': info.GetReturnValue().Set((n.flags & kConnected) != 0); return true;
-    case 'D': return answer_node(w, n.kind == kDocumentKind ? 0 : kRoot, info);
+    case 'D': return answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
     case 'P': return answer_node(w, n.parent, info);
     case 'E': return answer_node(w, t.nodes[n.parent].kind == kElementKind ? n.parent : 0, info);
     case 'F': return answer_node(w, n.first, info);
@@ -1151,6 +1157,11 @@ v8::MaybeLocal<v8::Function> dom_exception(World *w) {
 // Interfaces appear on the global object the first time that a script asks for them.
 // ---- templates
 
+// Attributes of the window that are always the same object. V8 reads them from a private property, which
+// must be there before any script runs, and never calls their getters.
+bool is_constant(const std::string &name) { return name == "document" || name == "window" || name == "self" || name == "frames"; }
+Local<v8::Private> constant_key(v8::Isolate *iso, const std::string &name) { return v8::Private::ForApi(iso, literal(iso, "nt.constant." + name)); }
+
 // The template of an interface, made when a script or a node first needs it. A page touches a few of
 // the hundreds of interfaces, and making them all takes longer than starting V8.
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
@@ -1172,6 +1183,9 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   t->InstanceTemplate()->SetInternalFieldCount(kFields);
   proto->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   if (k.construct) t->SetLength(int(k.construct->required));
+  // As in Chromium, the window has its attributes itself. V8 can't remember where it found one on the
+  // prototype of a global object, so each read there would start over.
+  bool is_window = rt->window >= 0 && iface == size_t(rt->window);
   std::unordered_map<std::string, std::pair<Local<v8::FunctionTemplate>, Local<v8::FunctionTemplate>>> accessors;
   for (Method *m : k.members) {
     Local<v8::String> key = literal(iso, m->name);
@@ -1183,16 +1197,18 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     }
     Local<v8::Signature> receiver;
     if (m->kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, t);
-    Local<v8::FunctionTemplate> f = local<v8::FunctionTemplate>(v8__FunctionTemplate__New(
-        iso, m->near ? near_callback(m->near) : member_called, raw(v8::Integer::NewFromUnsigned(iso, m->at)), raw(receiver), int(m->required),
-        v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &type_call, m->near == 'T'));
+    Local<v8::Integer> self = v8::Integer::NewFromUnsigned(iso, m->at);
+    Local<v8::FunctionTemplate> f = is_window && m->kind == NT_V8_GETTER && is_constant(m->name)
+        ? v8::FunctionTemplate::NewWithCache(iso, member_called, constant_key(iso, m->name), self, receiver)
+        : local<v8::FunctionTemplate>(v8__FunctionTemplate__New(iso, m->near ? near_callback(m->near) : member_called, raw(self), raw(receiver), int(m->required),
+                                                                v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &type_call, m->near == 'T'));
     if (m->kind == NT_V8_METHOD) { proto->Set(key, f); continue; }
     if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
     // A template keeps only the last definition of a name, so both halves always go together.
     auto &[get, set] = accessors[m->name];
     f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
     (m->kind == NT_V8_GETTER ? get : set) = f;
-    proto->SetAccessorProperty(key, get, set);
+    (is_window ? t->InstanceTemplate() : proto)->SetAccessorProperty(key, get, set);
   }
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
@@ -1249,6 +1265,14 @@ Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
 Local<v8::Context> new_context(nt_v8_rt *rt) {
   Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, global_template(rt));
   if (cx.IsEmpty()) nt_die("no memory for another world");
+  if (rt->window >= 0) {
+    // The document's comes with its wrapper.
+    for (const char *name : {"window", "self", "frames", "document"}) {
+      Local<Value> v = cx->Global();
+      if (!strcmp(name, "document")) v = v8::Undefined(rt->iso);
+      (void)cx->Global()->SetPrivate(cx, constant_key(rt->iso, name), v);
+    }
+  }
   return cx;
 }
 
