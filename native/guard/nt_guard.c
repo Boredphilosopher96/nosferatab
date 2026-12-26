@@ -21,6 +21,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/event.h>
 #include <sys/ptrace.h>
 #include <sys/sysctl.h>
@@ -39,6 +40,85 @@ static char *text(const uint8_t *data, size_t len) {
   if (len) memcpy(s, data, len);
   s[len] = 0;
   return s;
+}
+
+#ifdef __APPLE__
+/* LocalAuthentication has only an Objective-C interface. It is loaded when somebody has to be asked, because
+ * linking it would make every start slower. */
+typedef void *(*class_fn)(const char *name);
+typedef void *(*selector_fn)(const char *name);
+/* `objc_msgSend` has no type of its own. It is called as the method is that gets the message. */
+typedef void *(*plain_fn)(void *object, void *selector);
+typedef long (*number_fn)(void *object, void *selector);
+typedef void (*evaluate_fn)(void *object, void *selector, long policy, CFStringRef reason, void (^reply)(signed char ok, void *error));
+
+enum { POLICY_DEVICE_OWNER = 2, LA_FAILED = -1, LA_USER_CANCEL = -2 };
+
+static struct {
+  void *context;
+  /* Of its own, because the answer to a question that was taken away can still come. */
+  _Atomic int *answer;
+} asking;
+
+static struct {
+  class_fn class;
+  selector_fn selector;
+  plain_fn send;
+  number_fn send_for_number;
+  evaluate_fn send_evaluate;
+} objc;
+#endif
+
+int32_t nt_guard_ask(const uint8_t *reason, size_t reason_len) {
+#ifdef __APPLE__
+  if (asking.context) return NT_GUARD_FAILED;
+  if (!objc.send) {
+    if (!dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", RTLD_NOW)) return NT_GUARD_UNSUPPORTED;
+    objc.class = (class_fn)dlsym(RTLD_DEFAULT, "objc_getClass");
+    objc.selector = (selector_fn)dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    objc.send = (plain_fn)send;
+    objc.send_for_number = (number_fn)send;
+    objc.send_evaluate = (evaluate_fn)send;
+    if (!objc.class || !objc.selector || !objc.send) return NT_GUARD_UNSUPPORTED;
+  }
+  void *class = objc.class("LAContext");
+  void *context = class ? objc.send(class, objc.selector("new")) : NULL;
+  CFStringRef words = CFStringCreateWithBytes(NULL, reason, (CFIndex)reason_len, kCFStringEncodingUTF8, false);
+  _Atomic int *answer = calloc(1, sizeof *answer);
+  if (!context || !words || !answer) return NT_GUARD_FAILED;
+  asking.context = context;
+  asking.answer = answer;
+  void *code = objc.selector("code");
+  objc.send_evaluate(context, objc.selector("evaluatePolicy:localizedReason:reply:"), POLICY_DEVICE_OWNER, words, ^(signed char ok, void *error) {
+    long why = ok || !error ? 0 : objc.send_for_number(error, code);
+    atomic_store(answer, ok ? 1 : why == LA_FAILED || why == LA_USER_CANCEL ? 2 : 3);
+  });
+  CFRelease(words);
+  return NT_GUARD_OK;
+#else
+  (void)reason, (void)reason_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_ask_answer(void) {
+#ifdef __APPLE__
+  return asking.answer ? atomic_load(asking.answer) : 3;
+#else
+  return 3;
+#endif
+}
+
+void nt_guard_ask_stop(void) {
+#ifdef __APPLE__
+  if (!asking.context) return;
+  objc.send(asking.context, objc.selector("invalidate"));
+  objc.send(asking.context, objc.selector("release"));
+  /* The few bytes of the answer stay, since the block may still write there. */
+  asking.context = NULL;
+  asking.answer = NULL;
+#endif
 }
 
 void nt_guard_wipe(uint8_t *data, size_t len) {
@@ -265,8 +345,14 @@ static char *own_path(void) {
 #endif
 }
 
-/* Variables that make the system load other people's code into a program. */
-static int is_harmful(const char *variable) { return !strncmp(variable, "DYLD_", 5) || !strncmp(variable, "LD_", 3) || !strncmp(variable, "Malloc", 6); }
+/* Variables that make the system or the TLS library load other people's code into a program, or write down
+ * the keys of its connections. */
+static int is_harmful(const char *variable) {
+  static const char *const starts[] = {"DYLD_", "LD_", "Malloc", "SSLKEYLOGFILE=", "OPENSSL_CONF=", "OPENSSL_ENGINES=", "OPENSSL_MODULES="};
+  for (size_t i = 0; i < sizeof starts / sizeof *starts; i++)
+    if (!strncmp(variable, starts[i], strlen(starts[i]))) return 1;
+  return 0;
+}
 
 int32_t nt_guard_pair(int32_t *a, int32_t *b) {
   int ends[2];
@@ -426,6 +512,23 @@ void nt_guard_harden(void) {
   ptrace(PT_DENY_ATTACH, 0, 0, 0);
 #else
   prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+}
+
+#ifdef __APPLE__
+/* Not in a public header, but the system's own tools and Chromium call it. The flags are in cs_blobs.h of
+ * Apple's kernel sources. */
+extern int csops(pid_t pid, unsigned int what, void *out, size_t out_len);
+enum { CS_STATUS = 0, CS_VALID_FLAG = 0x1, CS_DEBUGGABLE_FLAG = 0x4, CS_RUNTIME_FLAG = 0x10000 };
+#endif
+
+int32_t nt_guard_is_hardened(void) {
+#ifdef __APPLE__
+  uint32_t flags = 0;
+  if (csops(getpid(), CS_STATUS, &flags, sizeof flags) != 0) return 0;
+  return (flags & CS_VALID_FLAG) && (flags & CS_RUNTIME_FLAG) && !(flags & CS_DEBUGGABLE_FLAG);
+#else
+  return 0;
 #endif
 }
 

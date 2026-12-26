@@ -1,0 +1,82 @@
+/// `nosferatab login`: a person signs in by hand, through a live view in their own browser, and the profile
+/// keeps it. It is the server of app/serve.blood, which serves one page and one viewer instead of drivers.
+/// docs/sign-ins.md.
+namespace nosferatab
+
+/// How long the program waits for someone to look at it.
+priv const ALONE_NS: u64 = 900_000_000_000
+/// A script can hold up the end, but not for longer than its own limit, so what the person did isn't lost.
+priv const LAST_SAVE_NS: u64 = 20_000_000_000
+
+pub struct LoginArgs { pub url: str, pub port: u16, pub profile: str }
+
+pub fn parse_login_args(args: [str]) -> LoginArgs fails { BadArgs } {
+    let a = LoginArgs { url: "", port: 0, profile: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] != "--profile" && args[i] != "--port" {
+            if args[i].starts_with("-") { fail BadArgs { message: "login takes only a URL, --profile NAME and --port N, not ${args[i]}" } }
+            if !a.url.is_empty() { fail BadArgs { message: "more than one URL: ${args[i]}" } }
+            a.url = args[i].clone()
+            i += 1
+            continue
+        }
+        if i + 1 == args.len() { fail BadArgs { message: "${args[i]} needs a value" } }
+        if args[i] == "--port" { a.port = parse_port(args[i + 1])? } else { a.profile = parse_profile(args[i + 1])? }
+        i += 2
+    }
+    let is_web = nt.net.Url.parse(a.url, .None) is .Some(u) && (u.scheme == "https" || u.scheme == "http")
+    if !is_web { fail BadArgs { message: "login needs a URL that begins with https:// or http://" } }
+    if a.profile.is_empty() { fail BadArgs { message: "login needs --profile NAME, because the sign-in is kept there and would be lost without it" } }
+    a
+}
+
+priv fn run_login(a: LoginArgs, net: nt.tls.Transport, move start: Start) -> u8
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol
+    }
+{
+    let opened: Result<(Front, Door), std.sys.IoError> = try Front.open(a.port, CHROMIUM, V8_VERSION)
+    let .Ok((front, door)) = move opened else {
+        std.sys.Stdio.eprintln("nosferatab: can't use port ${a.port}. Without --port it takes a free one")
+        return 1
+    }
+    let invited: Result<str, std.sys.IoError> = try front.invite(a.url)
+    let .Ok(address) = move invited else {
+        front.close(move door)
+        std.sys.Stdio.eprintln("nosferatab: the system has no random numbers")
+        return 1
+    }
+    // If nobody reads it, waiting would be in vain, but Ctrl-C and the time limit end that.
+    let _ = try std.sys.Stdio.write_out("Open this in your browser, sign in, and press Done:\n$address\n")
+    // Opened before other threads start, because they must leave these signals alone. Nobody reads them: the first
+    // one ends the program in good order.
+    let signals: Option<std.sys.SignalWatcher> = (try std.sys.Signals.open([.Int, .Term, .Hup])).ok()
+    if signals is .Some(w) && std.sys.Signals.poll_fd(w) is .Some(fd) { start.alarm = fd.raw_fd() }
+    let code = run_lanes(move front, move door, net, move start, std.sys.Env.var("PWD") ?? "/")
+    if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    if code == 0 { let _ = try std.sys.Stdio.write_out("Saved. This browser starts with it: nosferatab mcp --profile ${a.profile}\n") }
+    code
+}
+
+/// Ends a browser for a person that nobody looks on for too long, and never one for drivers.
+struct Patience {
+    priv is_login: bool
+    /// When somebody last looked on.
+    priv seen: u64
+}
+
+fn Patience.new(is_login: bool) -> Patience needs { std.sys.Clock } { Patience { is_login, seen: std.sys.Clock.now() } }
+
+fn Patience.is_over(mut p: Patience, is_watched: bool, now: u64) -> bool needs { std.sys.Stdio } {
+    if is_watched { p.seen = now }
+    if !p.is_login || now - p.seen < ALONE_NS { return false }
+    std.sys.Stdio.eprintln("nosferatab: nobody looked at the page for 15 minutes")
+    true
+}
+
+/// How long the porter can sleep.
+fn Patience.limit(p: Patience, now: u64) -> Option<u64> {
+    if p.is_login { .Some(std.num.clamp((p.seen + ALONE_NS).saturating_sub(now), 1, LONGEST_SLEEP)) } else { .None }
+}

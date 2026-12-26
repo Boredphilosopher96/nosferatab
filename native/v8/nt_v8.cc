@@ -1320,6 +1320,7 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
     return e;
   }
   v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate *iso, uint32_t i) override {
+    if (i >= from->modules.size()) return {};
     return local<v8::WasmModuleObject>(v8__WasmModuleObject__FromCompiledModule(iso, from->modules[i]));
   }
 };
@@ -1954,9 +1955,8 @@ static bool collect_worlds(nt_v8_rt *rt, size_t most) {
   return true;
 }
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
-  if (!rt->spare.IsEmpty()) return 0;
   Enter e(rt);
-  if (collect_worlds(rt, 4 << 20)) return 1;
+  if (!rt->spare.IsEmpty()) return collect_worlds(rt, 4 << 20);
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
@@ -2368,6 +2368,21 @@ nt_v8_packet::~nt_v8_packet() {
   for (v8::CompiledWasmModule *m : modules) v8__CompiledWasmModule__DELETE(m);
 }
 void nt_v8_packet_free(nt_v8_packet *p) { delete p; }
+int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
+  if (!p->buffers.empty() || !p->modules.empty()) return 0;
+  *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  return 1;
+}
+nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
+  auto packet = std::make_unique<nt_v8_packet>();
+  packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
+  if (!packet->bytes) abort();
+  if (n) memcpy(packet->bytes, bytes, n);
+  packet->len = n;
+  // Only the reader knows whether there are any.
+  packet->has_errors = true;
+  return packet.release();
+}
 int32_t nt_v8_buffer(nt_v8_rt *rt, nt_v8_val v, nt_v8_text *o) {
   Enter e(rt);
   uint8_t *at = nullptr;

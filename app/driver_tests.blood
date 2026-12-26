@@ -407,6 +407,78 @@ test "a recording in virtual time shows each step when the page saw it" {
     }
 }
 
+test "what a page stores outlives it, and other pages hear of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let path = "/tmp/nt-store-test.html"
+        std.sys.Fs.write(path, std.bytes.of_str("<script>log = []; addEventListener('storage', e => log.push(e.key, e.oldValue, e.newValue, e.url.slice(-4), e.storageArea === localStorage))</script>"))?
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false })
+            let _ = reply_of(mut b, .Open { url: "file://$path", until: .Load, timeout_ms: 1000 })
+            assert value_of(mut b, "localStorage.token = 'a'; sessionStorage.tab = 'b'; localStorage.length") == "1"
+            let _ = reply_of(mut b, .Open { url: "file://$path#two", until: .Load, timeout_ms: 1000 })
+            let _ = reply_of(mut b, .Open { url: "file://$path?two", until: .Load, timeout_ms: 1000 })
+            assert value_of(mut b, "[localStorage.token, sessionStorage.tab, log.length].join()") == "\"a,b,0\""
+            b.submit(nt.proto.Envelope { id: 9, context: 1, page: 2, command: .Open { url: "file://$path?2", until: .Load, timeout_ms: 1000 } })
+            while b.take_replies().is_empty() { let _ = b.turn() }
+            b.submit(nt.proto.Envelope { id: 10, context: 1, page: 2, command: .Evaluate { source: "localStorage.token = 'c'; localStorage.token = 'c'; localStorage.clear(); sessionStorage.length" } })
+            let there: Vec<nt.proto.Reply> = []
+            while there.is_empty() {
+                let _ = b.turn()
+                for r in b.take_replies() { there.push(r.clone()) }
+            }
+            assert there[0].answer is .Value { text } && text == "0"
+            while b.turn() == .Ran {}
+            assert value_of(mut b, "JSON.stringify(log) + localStorage.length") == "\"[\\\"token\\\",\\\"a\\\",\\\"c\\\",\\\"ml?2\\\",true,null,null,null,\\\"ml?2\\\",true]0\""
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+        std.sys.Fs.remove(path)?
+    }
+}
+
+/// The answer of another page than the first, once nothing is left to do.
+priv fn told_by(mut b: nt.driver.Browser, page: u32, move command: nt.proto.Command) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } {
+    b.submit(nt.proto.Envelope { id: 90, context: 1, page, command })
+    let out = ""
+    while true {
+        let ran = b.turn() == .Ran
+        for r in b.take_replies() { if r.answer is .Value { text } { out = text.clone() } }
+        if !ran { break }
+    }
+    out
+}
+
+test "pages take turns with a lock, and make room for a newer database" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let path = "/tmp/nt-turns-test.html"
+        std.sys.Fs.write(path, std.bytes.of_str("<script>log = []; ask = (name, version) => { const r = indexedDB.open(name, version); r.onupgradeneeded = () => { log.push('upgrade'); if (version === 1) r.result.createObjectStore('s').put('v', 'k') }; r.onblocked = () => log.push('blocked'); r.onsuccess = () => { log.push('open'); db = r.result } }; lock = () => { navigator.locks.request('turn', () => new Promise(r => { log.push('locked'); release = r })) }</script>"))?
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false })
+            for page in [1u32, 2] { let _ = told_by(mut b, page, .Open { url: "file://$path?$page", until: .Load, timeout_ms: 1000 }) }
+            let _ = told_by(mut b, 1, .Evaluate { source: "ask('d', 1); lock(); 1" })
+            let _ = told_by(mut b, 1, .Evaluate { source: "db.onversionchange = e => log.push('asked ' + e.newVersion); 1" })
+            let _ = told_by(mut b, 2, .Evaluate { source: "ask('d', 2); lock(); 1" })
+            assert told_by(mut b, 2, .Evaluate { source: "log.join()" }) == "\"blocked\""
+            assert told_by(mut b, 1, .Evaluate { source: "db.close(); release(); log.join()" }) == "\"upgrade,locked,open,asked 2\""
+            assert told_by(mut b, 2, .Evaluate { source: "db.transaction('s').objectStore('s').get('k').onsuccess = e => log.push(e.target.result); log.sort().join()" }) == "\"blocked,locked,open,upgrade\""
+            assert told_by(mut b, 2, .Evaluate { source: "log.at(-1)" }) == "\"v\""
+            // Another browser context has a store of its own, for as long as it is open.
+            let key = std.crypto.SipKey.from_bytes([5; 16])
+            let own = b.store_of(1, key)
+            assert own == b.store_of(1, key) && own != b.store_of(0, key) && own.with({ mut x => x.origins().len() }) == .Some(0)
+            b.close_context(1)
+            assert own.with({ mut x => x.version }).is_none() && b.store_of(0, key).with({ mut x => x.origins() }) == .Some(["file://"])
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+        std.sys.Fs.remove(path)?
+    }
+}
+
 test "scrolling tells observers what comes into view" {
     provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
         let s = Scripting.open()
