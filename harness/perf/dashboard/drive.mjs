@@ -100,7 +100,8 @@ const ANALYSIS = [
   ['choose two', async (p) => { for (let i = 0; i < 2; i++) await p.locator('.pop li input').nth(i).click(); }],
   ['close with Escape', async (p) => { await p.keyboard.press('Escape'); }],
   ['open the measures', async (p) => { await p.getByRole('combobox', { name: 'Measure' }).click(); }],
-  ['choose revenue with the keys', async (p) => { for (const k of ['ArrowDown', 'ArrowDown', 'Enter']) await p.keyboard.press(k); }],
+  // The list moves its focus in a timer. In Chromium a key that follows at once often comes before that.
+  ['choose revenue with the keys', async (p) => { for (const k of ['ArrowDown', 'ArrowDown', 'Enter']) { await p.keyboard.press(k); await frame(p); } }],
   ['drag the slider', async (p) => { await drag(p, ...await by(p.getByRole('slider', { name: 'Fewest sessions' }), 30)); await p.mouse.up(); }],
   ['side by side instead of stacked', async (p) => { await p.getByRole('switch').click(); }],
   ['point at the question mark', async (p) => { await p.getByRole('button', { name: 'About' }).hover(); await p.getByRole('tooltip').first().waitFor({ state: 'attached' }); }],

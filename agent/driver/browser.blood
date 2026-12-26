@@ -234,6 +234,9 @@ pub fn Browser.is_loading(b: Browser) -> bool {
     false
 }
 
+/// The same until its new document has loaded and the network has been quiet for a while.
+pub fn Browser.is_opening(b: Browser) -> bool { b.tabs.any({ t => t.loading.is_some() || t.reported < PHASES }) }
+
 /// A page itself, for what no command does.
 pub fn Browser.host(b: Browser, page: u32) -> Option<nt.script.Host> {
     for t in b.tabs { if t.id == page { return .Some(t.host) } }
@@ -370,7 +373,7 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     if b.tend_windows() { return .Ran }
     let saved = b.tend_downloads()
     // A client that asks again as soon as it has an answer must not keep the pages from their own work.
-    if b.owes_pages {
+    if b.owes_pages || b.is_ahead() {
         b.owes_pages = false
         if b.turn_pages() is .Ran { return .Ran }
     }
@@ -382,6 +385,14 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     let at: u64 = 0
     // The others wait in their order until the page may leave or stay.
     while at < b.queue.len() && b.is_asking(b.queue[at].page) && !(b.queue[at].command is .HandleDialog { .. } | .Close) { at += 1 }
+    if at < b.queue.len() && !may_only_read(b.queue[at].command) {
+        for t in b.tabs {
+            if t.id == b.queue[at].page && nt.script.end_put_off(t.host) {
+                b.owes_pages = true
+                return .Ran
+            }
+        }
+    }
     let next: Result<nt.proto.Envelope, std.NotFound> = try b.queue.remove(at)
     if move next is .Ok(e) {
         if e.command is .Batch { commands } {
@@ -410,6 +421,10 @@ pub fn Browser.turn(mut b: Browser) -> Turn
     if left is .Wait { until, network: false } && !b.downloads.is_empty() { return .Wait { until, network: true } }
     left
 }
+
+/// Whether a page has the elements of its new document, but the scripts between them have not run yet. No
+/// command may find it so.
+priv fn Browser.is_ahead(b: Browser) -> bool { b.tabs.any({ t => t.host.page.with({ mut p => p.is_ahead() }) == .Some(true) }) }
 
 /// One piece of the pages' own work, each page in its turn.
 priv fn Browser.turn_pages(mut b: Browser) -> Turn
@@ -477,11 +492,14 @@ priv fn Browser.start(mut b: Browser, move e: nt.proto.Envelope, batch: Option<u
 {
     let page = e.page
     // A command finds the page as it looks at this time, and what it changes begins to move now.
-    let may_only_read = e.command is .Inspect { .. } | .Evaluate { .. } | .Navigate { .. } | .Detach { .. } | .Close
-    for t in b.tabs { if t.id == page { if may_only_read { nt.script.show_before_change(t.host) } else { nt.script.show(t.host) } } }
+    let reads = may_only_read(e.command)
+    for t in b.tabs { if t.id == page { if reads { nt.script.show_before_change(t.host) } else { nt.script.show(t.host) } } }
     b.step(e, std.sys.Clock.now(), .None, batch, .None, 0)
-    for t in b.tabs { if t.id == page { if may_only_read { nt.script.show_changed(t.host) } else { nt.script.show(t.host) } } }
+    for t in b.tabs { if t.id == page { if reads { nt.script.show_changed(t.host) } else { nt.script.show(t.host) } } }
 }
+
+/// Whether a command may leave the page as it is, so that nothing has to be shown for it.
+priv fn may_only_read(c: nt.proto.Command) -> bool { c is .Inspect { .. } | .Evaluate { .. } | .Navigate { .. } | .Detach { .. } | .Close }
 
 /// Shows what the last command came to, before anything else happens. The next [[Browser.turn]] does it
 /// too, but whoever then waits for a command can do it now, so that the command finds it done.
@@ -619,7 +637,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
     }
     if advanced != .Ok(false) {
         let now = b.tabs[i].host.realm({ mut r => r.time.now }) ?? 0
-        b.retry(i, now)
+        if !b.is_ahead() { b.retry(i, now) }
         return .Ran
     }
     let h = b.tabs[i].host
@@ -685,6 +703,7 @@ priv fn Browser.turn_tab(mut b: Browser, i: u64) -> Turn
         let next = std.num.min(until ?? std.u64.MAX, limit ?? std.u64.MAX)
         if b.show(i, .Live) is .Some(due) { next = std.num.min(next, due) }
         let wake = clock.saturating_add(next.saturating_sub(time.now))
+        if b.net.with({ mut s => s.patience(clock) }) is .Some(.Some(left)) { wake = std.num.min(wake, clock.saturating_add(left)) }
         return .Wait { until: std.num.min(wake, quiet ?? wake), network: true }
     }
     b.tabs[i].online_since = 0
@@ -1017,7 +1036,7 @@ priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob
             .UsedRules { rules: [nt.proto.UsedRule { sheet: r.0, from: r.1, to: r.2 } for r in used] }
         }
         .Measures => measures(h)
-        .SheetText { sheet } => found(h.page.with({ mut p => try sheet_text(p, sheet) }))?
+        .SheetText { sheet } => found(h.page.with({ mut p => try sheet_text(mut p, sheet) }))?
         .EditStyles { edits } => {
             let direct: Vec<nt.proto.StyleEdit> = []
             for e in edits { direct.push(nt.proto.StyleEdit { owner: match e.owner { .Some(t) => .Some(sessionless(t)), .None => .None }, text: e.text.clone(), ..e }) }
@@ -1555,7 +1574,7 @@ priv fn Browser.turn_to_file(mut b: Browser, i: u64, move news: Vec<nt.net.News>
 }
 
 priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, sender: Sender, move next: nt.page.Page, file: nt.page.Fetched, asked: nt.net.Url, move mime: str)
-    needs { std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper }
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper }
 {
     let page = b.tabs[i].id
     let old = b.tabs[i].host
@@ -1575,11 +1594,16 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     b.tabs[i].console.frames = []
     b.tabs[i].console.errors = 0
     b.forget_workers(i)
-    // They went with the document.
-    b.tabs[i].frames = FrameWatch.new()
-    old.close()
     let url = nt.page.with_fragment(file.url, asked)
     b.tell(page, .Committed { document, url: url.href(), mime })
+    // A script of the driver's must see the document empty.
+    if !b.tabs[i].scripts.any({ s => !is_empty_script(s.source) }) {
+        next.begin_ahead(url.clone(), file.bytes, file.charset)
+        let _ = b.net.with({ mut s => s.step(0) })
+    }
+    // They went with the document, and nobody asks for them until the next one is there.
+    b.tabs[i].frames = FrameWatch.new()
+    old.close()
     let host = nt.script.Host.open(move next, b.options.hosts, old.group)
     b.windows.show(b.tabs[i].window, host)
     let _ = host.with_web() { mut w =>
@@ -1611,6 +1635,12 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     nt.script.begin_load(host, move url, file.bytes, file.charset)
     b.arrive(i, how, sender, move left)
     for s in b.tabs[i].scripts.clone() { b.run_init(i, s) }
+}
+
+/// Whether a script does nothing. Playwright sends one that only names itself, to get a world of its own.
+priv fn is_empty_script(source: view str) -> bool {
+    let text = source.trim()
+    text.is_empty() || text.starts_with("//") && !text.contains("\n") && !text.contains("\r") && !text.contains("\u{2028}") && !text.contains("\u{2029}")
 }
 
 fn Browser.run_init(mut b: Browser, i: u64, s: InitScript) needs { nt.script.Js } {

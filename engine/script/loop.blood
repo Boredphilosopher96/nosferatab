@@ -35,7 +35,9 @@ pub enum Turn {
 /// Runs one task, one animation frame or one step of loading, of the page or of one of its frames and workers.
 /// Then frees what scripts let go of.
 pub fn turn(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
-    if h.with_web({ mut w => w.workers.is_empty() && w.subframes.is_empty() }) == .Some(false) { take_turns(h) } else { turn_alone(h) }
+    let result = if h.with_web({ mut w => w.workers.is_empty() && w.subframes.is_empty() }) == .Some(false) { take_turns(h) } else { turn_alone(h) }
+    let _ = h.realm({ mut r => r.time.count(result == .Ran) })
+    result
 }
 
 priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -55,6 +57,7 @@ priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.ne
         // Also before a wait: a client's call can end with a collection, and no task may ever follow.
         free_unreachable(h)
         let _ = h.page.with({ mut p => h.realm({ mut r => r.events.sweep(p.doc) }) })
+        let _ = h.page.with({ mut p => if p.has_piled_up() { p.bring_to(.Layout) } })
         hand_gaps(h)
         hand_words(h)
     }
@@ -67,12 +70,17 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     show_frames(h)
     let letters = h.with_web({ mut w => w.inbox.take() }) ?? []
     let motion = motion_due(h)
-    let wanted = web_wants_frame(h)
+    let checks = wants_check(h)
+    let others = web_wants_frame(h)
+    let owes_styles = h.page.with({ mut p => p.owes_styles() }) == .Some(true)
+    let owes_layout = h.page.with({ mut p => p.owes_layout() }) == .Some(true)
+    let wanted = others || checks
     let held = frames_are_held(h)
     let frame = h.realm() { mut r =>
         let now = r.time.read(clock)
         r.task_from = .Some(now)
-        let is_due = !held && next_frame(mut r, wanted, motion) is .Some(at) && at <= now
+        r.put_off_check((checks || owes_styles || owes_layout) && !others && motion.is_none(), owes_layout)
+        let is_due = !held && next_frame(mut r, wanted, motion) is .Some(at) && at <= now && now >= (r.check_at ?? 0)
         // Before what became due or arrived while the last task ran, as in Chromium: its scheduler looks at
         // timers and other threads' messages only between tasks, and by then the frame is in line.
         if is_due { r.place_frame() } else { r.frame_place = .None }
@@ -107,17 +115,24 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     if hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h) { return .Ran }
     // Chromium shows what is there while it waits.
     h.look()
-    if h.page.with({ mut p => p.pump() }) == .Some(true) { return .Ran }
+    let waits = h.realm({ mut r => r.puts_off_check() }) == .Some(true)
+    if h.page.with({ mut p => if waits { p.pump_answers() } else { p.pump() } }) == .Some(true) { return .Ran }
     if Js.pump() {
         checkpoint(h)
         return .Ran
     }
+    // What the load didn't wait for.
+    if !waits && h.page.with({ mut p => p.lay_out_owed() }) == .Some(true) { return .Ran }
     if run_idle(h, false) { return .Ran }
     motion = motion_due(h)
     let (awaited, online) = network_state(h)
     let until = h.realm() { mut r =>
         let at = r.timers.next_due()
         if !r.delayed.is_empty() { at = .Some(std.num.min(at ?? r.delayed[0].0, r.delayed[0].0)) }
+        if r.puts_off_check() && r.check_at is .Some(later) {
+            r.time.idle = false
+            return Option.Some(Option.Some(std.num.min(at ?? later, later)))
+        }
         if !held && next_frame(mut r, wanted, motion) is .Some(f) {
             at = .Some(std.num.min(at ?? f, f))
             // A server doesn't hurry along, so a script's time limit for an answer must not either.
@@ -195,8 +210,8 @@ pub fn run_while_busy(h: Host, limit: u64, done: Host -> bool) -> bool needs { J
     while true {
         if done(h) { return true }
         let .Wait { until } = turn(h) else {
-            // Tasks can keep each other going for ever in real time.
-            let over = h.realm({ mut r => !r.time.stepped && r.time.now >= limit })
+            // Tasks can keep each other going for ever.
+            let over = h.realm({ mut r => r.time.is_moving() && r.time.now >= limit })
             if over == .Some(true) { return done(h) }
             continue
         }
@@ -311,6 +326,7 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
         .RunScript { node } => run_inserted(h, node)
         .Mirror { select } => fill_mirrors(h, select)
         .MirrorsDue => queue_mirrors(h)
+        .ImagesDue => queue_data_images(h)
         .Preload { node } => preload_module(h, node)
         .Handler { node, name } => handler_attribute_changed(h, node, name)
         .Custom { node, what } => run_reaction(h, node, what)
@@ -405,8 +421,15 @@ pub fn finish_motion(h: Host) needs { std.sys.Clock, nt.text.Shaper } {
 
 /// A driver sent a command, and is likely to wait for the frames that show what it did.
 pub fn expect_frames(h: Host) {
-    let _ = h.realm({ mut r => r.quick = QUICK_FRAMES })
+    let _ = h.realm() { mut r =>
+        r.quick = QUICK_FRAMES
+        // What input changes now can be put off again, also if the frame before it has not come yet.
+        if r.check_at == .Some(0) { r.check_at = .None }
+    }
 }
+
+/// Whether a frame is put off that input must not go ahead of. It then comes with the next turn.
+pub fn end_put_off(h: Host) -> bool { h.realm({ mut r => r.puts_off_check() && { r.check_at = .Some(0); true } }) == .Some(true) }
 
 /// A video needs a frame whenever something looks different.
 pub fn watch_frames(h: Host, on: bool) { let _ = h.realm({ mut r => r.watched = on }) }
@@ -429,6 +452,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
         r.last_frame = if r.time.stepped { r.time.now / FRAME * FRAME } else { r.time.now }
         r.frame_at = .None
         r.frame_place = .None
+        r.check_at = .None
         r.in_frame = true
         r.quick = r.quick.saturating_sub(1)
     }
@@ -524,8 +548,12 @@ priv fn run_rejection(h: Host, move u: Uncaught) needs { Js } {
 /// returns: runs scripts it inserted, notices handler attributes, and queues mutation records.
 /// Call it once per binding call, so that one call gives one set of records.
 pub fn settle(c: Call) needs { Js, nt.text.Shaper } {
-    let _ = c.host.page.with({ mut p => p.settle() })
+    let refused = c.host.page.with() { mut p =>
+        p.settle()
+        p.doc.take_refused()
+    }
     settle_page(c.host)
+    if refused == .Some(true) { Js.throw_dom("QuotaExceededError", "The page has more than 1 GB of text and attributes.") }
 }
 
 /// The same for changes that the page has logged already, such as the parser's.
