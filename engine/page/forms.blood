@@ -9,7 +9,10 @@ pub fn Page.value_of(p: Page, n: nt.base.NodeId) -> str {
         return if on.is_empty() { "" } else { p.doc.option_value(on[0]) }
     }
     if p.doc.is_html(n, nt.base.names.OPTION) { return p.doc.option_value(n) }
-    if p.doc.is_html(n, nt.base.names.INPUT) || p.doc.is_html(n, nt.base.names.TEXTAREA) { return p.doc.value_of(n) }
+    if p.doc.is_html(n, nt.base.names.INPUT) || p.doc.is_html(n, nt.base.names.TEXTAREA) {
+        let own = p.doc.value_of(n)
+        return if p.doc.input_type(n) == .Some(.Color) { nt.css.color_field_text(own) } else { own }
+    }
     if p.doc.attr(n, nt.base.names.VALUE) is .Some(v) { v.to_owned() } else { "" }
 }
 
@@ -28,8 +31,11 @@ pub fn Page.set_value(mut p: Page, n: nt.base.NodeId, text: view str) {
         return
     }
     let clean = if p.doc.input_type(n) is .Some(t) { p.doc.clean_value(n, t, text) } else { nt.dom.one_kind_of_newline(text) }
+    if p.doc.input_type(n) == .Some(.Color) { clean = nt.css.color_field_text(clean) }
     let changed = p.doc.shown_text(n) != clean
     let end = clean.len().to_u32()
+    // MultipleFieldsTemporalInputTypeView::DidSetValue.
+    if changed || clean.is_empty() { p.doc.forget_dates(n) }
     store(mut p, n, move clean, false)
     if changed { p.select(n, nt.dom.Selection.at(end)) }
 }
@@ -39,10 +45,36 @@ priv fn store(mut p: Page, n: nt.base.NodeId, move text: str, typed: bool) {
     let is_empty = text.is_empty()
     p.doc.set_control_value(n, move text, typed)
     p.set_states({ mut s =>
-        let f = s.get(n) & ~nt.css.VALUE_EMPTY | nt.css.VALUE_DIRTY
+        let f = s.get(n) & ~(nt.css.VALUE_EMPTY | nt.css.VALUE_PARTIAL) | nt.css.VALUE_DIRTY
         s.set(n, if is_empty { f | nt.css.VALUE_EMPTY } else { f })
     })
     p.content_changed(n)
+}
+
+/// Gives a file field one of the lists of [[nt.dom.Doc.add_files]]. The caller fires the events.
+pub fn Page.set_files(mut p: Page, n: nt.base.NodeId, list: u32) {
+    p.doc.set_files(n, list)
+    p.content_changed(n)
+    p.invalidate(.Style)
+}
+
+/// A list of files changed for all fields that share it. FileInputType::SetValue and SetFiles.
+pub fn Page.files_changed(mut p: Page, list: u32) {
+    if list == 0 { return }
+    for n in p.doc.fields_with_files(list) { p.content_changed(n) }
+    p.invalidate(.Style)
+}
+
+/// The type of an `input` changed, and [[nt.dom]] has moved its value. The states follow.
+priv fn input_type_changed(mut p: Page, n: nt.base.NodeId) {
+    let old = p.states.get(n)
+    let new = old & ~(nt.css.VALUE_DIRTY | nt.css.VALUE_EMPTY | nt.css.VALUE_PARTIAL)
+    if p.doc.input_type(n) == .Some(.Color) && old & nt.css.VALUE_DIRTY != 0 && p.doc.control(n) is .Some(c) && c.dirty {
+        let color = nt.css.color_field_text(c.value)
+        p.doc.set_control_value(n, move color)
+    }
+    if p.doc.control(n) is .Some(c) && c.dirty { new |= nt.css.VALUE_DIRTY | (if c.value.is_empty() { nt.css.VALUE_EMPTY } else { 0 }) }
+    if new != old { p.set_states({ mut s => s.set(n, new) }) }
 }
 
 /// The selection in a text control, in bytes of the text it shows.
@@ -68,11 +100,10 @@ pub fn Page.replace_selection(mut p: Page, n: nt.base.NodeId, text: view str) ->
     let from = old.floor_char_boundary(std.num.min(s.from.to_u64(), to))
     let one_line = p.doc.is_html(n, nt.base.names.INPUT)
     let clean = nt.dom.one_kind_of_newline(text)
+    // TextFieldInputType::FilterBeforeTextInserted.
     if one_line {
-        let end = clean.len()
-        while end > 0 && clean.byte(end - 1) == '\n' { end -= 1 }
-        let kept = "${clean[0..end]}"
-        clean = kept.replace("\n", " ")
+        while clean.ends_with("\n") { clean = clean[0..clean.len() - 1].clone() }
+        clean = clean.replace("\n", " ")
     }
     let room = p.room_left(n, old, from, to)
     let fits = clean[0..units_within(clean, room)]
@@ -84,18 +115,13 @@ pub fn Page.replace_selection(mut p: Page, n: nt.base.NodeId, text: view str) ->
     true
 }
 
-/// The same as [[Page.select]] for scripts: if it changes something, `selectionchange` follows, and with
-/// the next frame `select`. TextControlElement::ScheduleSelectEvent.
+/// The same as [[Page.select]] for scripts: if it changes something, `select` follows with the next frame. TextControlElement::ScheduleSelectEvent.
 pub fn Page.select_from_script(mut p: Page, n: nt.base.NodeId, s: nt.dom.Selection) {
     let old = p.selection_of(n)
     p.select(n, s)
     let new = p.selection_of(n)
     if old.from == new.from && old.to == new.to { return }
     let target = p.doc.handle(n)
-    let name = p.names.intern("selectionchange")
-    let told = false
-    for t in p.later { if t is .Dispatch { target: other, name: same, .. } && other == target && same == name { told = true } }
-    if !told { p.later.push(.Dispatch { target, name, bubbles: true, cancelable: false }) }
     if p.input.selected.len() < 1000 { p.input.selected.push(target) }
 }
 
@@ -144,73 +170,201 @@ pub fn Page.copy_control(mut p: Page, from: nt.base.NodeId, to: nt.base.NodeId) 
 /// The options of a `select` that are on, in tree order.
 pub fn Page.selected_options(p: Page, select: nt.base.NodeId) -> Vec<nt.base.NodeId> { p.states.selected_options(p.doc, select) }
 
-/// Turns exactly these options of a `select` on.
-pub fn Page.choose(mut p: Page, select: nt.base.NodeId, on: [nt.base.NodeId]) { choose(mut p, select, on, nt.css.CHECKED_DIRTY) }
-
-/// `dirty` is `CHECKED_DIRTY` for a choice that the `selected` attribute can't undo, or 0.
-priv fn choose(mut p: Page, select: nt.base.NodeId, on: [nt.base.NodeId], dirty: u32) {
-    let all = p.doc.options_of(select)
-    let many = p.doc.attr(select, nt.base.names.MULTIPLE).is_some()
-    p.set_states({ mut s =>
-        for o in all {
-            let f = s.get(o) & ~nt.css.CHECKED
-            let is_on = false
-            for x in on { if x == o { is_on = true } }
-            if is_on { s.set(o, f | nt.css.CHECKED | dirty) }
-            else { s.set(o, if many { f | nt.css.CHECKED_DIRTY } else { f }) }
-        }
-    })
-    let none = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
-    let shown = if on.len() == 0 { none } else { p.doc.handle(on[0]) }
-    p.doc.set_chosen(select, .Some(shown))
+/// Turns exactly these options of a `select` on, as a choice that the `selected` attribute can't undo.
+pub fn Page.choose(mut p: Page, select: nt.base.NodeId, on: [nt.base.NodeId]) {
+    if p.doc.attr(select, nt.base.names.MULTIPLE).is_none() {
+        return pick_option(mut p, select, if on.is_empty() { nt.base.NodeId.none() } else { on[0] }, true)
+    }
+    for o in p.doc.options_of(select) {
+        let stays = false
+        for x in on { if x == o { stays = true } }
+        if !stays { set_on(mut p, o, false, false) }
+    }
+    for o in on { set_on(mut p, o, true, true) }
     p.content_changed(select)
 }
 
-/// An option that a script turned on before it came into a drop-down is the one chosen now.
-/// HTMLSelectElement::OptionInserted.
-pub fn Page.option_inserted(mut p: Page, option: nt.base.NodeId) {
-    let select = drop_down_of(p, option)
-    if select.is_none() { return }
-    let f = p.states.get(option)
-    if f & nt.css.CHECKED != 0 { return choose(mut p, select, [option], f & nt.css.CHECKED_DIRTY) }
-    if f & nt.css.CHECKED_DIRTY == 0 && p.doc.attr(option, nt.base.names.SELECTED).is_some() && has_choice(p, select) { choose(mut p, select, [option], 0) }
+/// HTMLOptionElement::setSelectedForBinding.
+pub fn Page.set_option_selected(mut p: Page, option: nt.base.NodeId, on: bool) {
+    let select = p.doc.select_around(option).select
+    if select.is_none() { return set_on(mut p, option, on, true) }
+    if p.is_option_selected(option) == on { return }
+    if p.doc.attr(select, nt.base.names.MULTIPLE).is_some() {
+        set_on(mut p, option, on, true)
+        return p.content_changed(select)
+    }
+    if on { return pick_option(mut p, select, option, true) }
+    pick_option(mut p, select, nt.base.NodeId.none(), false)
+    ask_for_reset(mut p, select, nt.base.NodeId.none(), true)
+    // A drop-down may have turned the same one on again, and then nothing happened to it.
+    if !p.is_option_selected(option) { set_on(mut p, option, false, true) }
 }
 
-/// The `selected` attribute of an option changed. HTMLOptionElement::ParseAttribute.
+pub fn Page.is_option_selected(p: Page, option: nt.base.NodeId) -> bool {
+    let select = p.doc.select_around(option).select
+    let alone = select.is_none() || p.doc.attr(select, nt.base.names.MULTIPLE).is_some()
+    if alone { p.states.is_option_on(p.doc, option) } else { shown_now(p, select) == option }
+}
+
+/// The option that a `select` without `multiple` has on, or none.
+priv fn shown_now(p: Page, select: nt.base.NodeId) -> nt.base.NodeId {
+    let on = p.selected_options(select)
+    if on.is_empty() { nt.base.NodeId.none() } else { on[0] }
+}
+
+/// Turns one option on or off, and nothing else. An option that is as its attribute says needs no state,
+/// so thousands of plain options cost nothing. HTMLOptionElement::SetSelectedState.
+priv fn set_on(mut p: Page, option: nt.base.NodeId, on: bool, dirty: bool) {
+    let old = p.states.get(option)
+    let f = old & ~(nt.css.CHECKED | nt.css.OPTION_SET)
+    if dirty { f |= nt.css.CHECKED_DIRTY }
+    let marked = p.doc.attr(option, nt.base.names.SELECTED).is_some()
+    if f & nt.css.CHECKED_DIRTY == 0 && on != marked { f |= nt.css.OPTION_SET }
+    if on && f & (nt.css.CHECKED_DIRTY | nt.css.OPTION_SET) != 0 { f |= nt.css.CHECKED }
+    if f != old { p.set_states({ mut s => s.set(option, f) }) }
+}
+
+/// Makes `option`, or none, the only one that is on in a `select` without `multiple`. `Control.chosen` keeps
+/// it, so that this takes the same time however many options there are. HTMLSelectElement::SelectOption.
+priv fn pick_option(mut p: Page, select: nt.base.NodeId, option: nt.base.NodeId, dirty: bool) {
+    let old = nt.base.NodeId.none()
+    if chosen(p, select) is .Some(r) { old = p.doc.resolve(r) ?? old } else {
+        for o in p.doc.options_of(select) { if o != option && p.states.is_option_on(p.doc, o) { set_on(mut p, o, false, false) } }
+    }
+    if !old.is_none() && old != option { set_on(mut p, old, false, false) }
+    if !option.is_none() { set_on(mut p, option, true, dirty) }
+    p.doc.set_chosen(select, .Some(if option.is_none() { NOTHING_ON } else { p.doc.handle(option) }))
+    p.content_changed(select)
+}
+
+/// The choice of a `select` without `multiple` in which nothing is on.
+priv const NOTHING_ON: nt.base.NodeRef = nt.base.NodeRef { node: nt.base.NodeId { raw: 0 }, generation: 0 }
+
+/// What a `select` without `multiple` has on. `None` before anything was in it.
+priv fn chosen(p: Page, select: nt.base.NodeId) -> Option<nt.base.NodeRef> { if p.doc.control(select) is .Some(c) { c.chosen } else { .None } }
+priv fn has_choice(p: Page, select: nt.base.NodeId) -> bool { chosen(p, select) is .Some(r) && !r.node.is_none() }
+
+/// Gives a `select` without `multiple` a choice if it has none: an option that is on, or in a drop-down the
+/// first that isn't disabled. `none_on` says that no option can be on, `gone` is what is being removed.
+/// HTMLSelectElement::ResetToDefaultSelection.
+priv fn ask_for_reset(mut p: Page, select: nt.base.NodeId, gone: nt.base.NodeId, none_on: bool) {
+    if p.doc.attr(select, nt.base.names.MULTIPLE).is_some() || has_choice(p, select) { return }
+    let is_list = p.doc.select_size(select) > 1
+    if is_list && none_on { return }
+    // From here on nobody needs to look for a choice until something changes.
+    if chosen(p, select).is_none() { p.doc.set_chosen(select, .Some(NOTHING_ON)) }
+    let last = nt.base.NodeId.none()
+    let first = nt.base.NodeId.none()
+    let at = p.doc.next_option(select, first)
+    while !at.is_none() {
+        if gone.is_none() || !p.doc.is_within(at, gone) {
+            if p.states.is_option_on(p.doc, at) {
+                if !last.is_none() { set_on(mut p, last, false, false) }
+                last = at
+            }
+            if first.is_none() && !is_list && !p.doc.is_option_disabled(at) { first = at }
+            if none_on && !first.is_none() { break }
+        }
+        at = p.doc.next_option(select, at)
+    }
+    let next = if last.is_none() { first } else { last }
+    if !next.is_none() { pick_option(mut p, select, next, false) }
+}
+
+// What a changed document does to the choice. The page's change log calls these.
+
+/// `n` came in with `top`, which is `n` itself or around it.
+priv fn select_part_inserted(mut p: Page, n: nt.base.NodeId, top: nt.base.NodeId) {
+    // One that came with its options, as a clone does.
+    if p.doc.is_html(n, nt.base.names.SELECT) && chosen(p, n).is_none() { return ask_for_reset(mut p, n, nt.base.NodeId.none(), false) }
+    if !p.doc.is_html(n, nt.base.names.OPTION) { return }
+    let select = p.doc.select_around(n).select
+    if select.is_none() || n != top && p.doc.is_within(select, top) { return }
+    // HTMLSelectElement::OptionInserted.
+    if p.doc.attr(select, nt.base.names.MULTIPLE).is_some() { return }
+    if chosen(p, select).is_none() { return ask_for_reset(mut p, select, nt.base.NodeId.none(), false) }
+    if p.states.is_option_on(p.doc, n) { return pick_option(mut p, select, n, false) }
+    if !has_choice(p, select) && p.doc.select_size(select) <= 1 && !p.doc.is_option_disabled(n) { ask_for_reset(mut p, select, nt.base.NodeId.none(), false) }
+}
+
+/// The option `n` left with `top`, a child of `parent` until then. HTMLSelectElement::OptionRemoved.
+priv fn option_removed(mut p: Page, n: nt.base.NodeId, top: nt.base.NodeId, parent: nt.base.NodeId) {
+    let select = p.doc.select_past(n, top, parent).select
+    if select.is_none() || n != top && p.doc.is_within(select, top) || p.doc.attr(select, nt.base.names.MULTIPLE).is_some() { return }
+    let was_on = chosen(p, select) is .Some(r) && r.node == n
+    if was_on {
+        // It stays on outside, and takes that into the next `select`.
+        p.doc.set_chosen(select, .Some(NOTHING_ON))
+        p.content_changed(select)
+    }
+    ask_for_reset(mut p, select, top, was_on)
+}
+
+/// An attribute of a `select` or of something in it changed.
+priv fn select_attr_changed(mut p: Page, n: nt.base.NodeId, name: nt.base.Atom) {
+    let none = nt.base.NodeId.none()
+    let node = p.doc.node(n)
+    if node.ns != .Html { return }
+    if name == nt.base.names.SELECTED { if node.name == nt.base.names.OPTION { selected_changed(mut p, n) } }
+    else if name == nt.base.names.DISABLED {
+        if node.name != nt.base.names.OPTION && node.name != nt.base.names.OPTGROUP { return }
+        let select = p.doc.select_around(n).select
+        if !select.is_none() { ask_for_reset(mut p, select, none, false) }
+    } else if node.name == nt.base.names.SELECT {
+        if name == nt.base.names.SIZE { ask_for_reset(mut p, n, none, false) }
+        if name == nt.base.names.MULTIPLE { multiple_changed(mut p, n) }
+    }
+}
+
+/// HTMLSelectElement::ParseMultipleAttribute, which keeps the first option that is on.
+priv fn multiple_changed(mut p: Page, select: nt.base.NodeId) {
+    let many = p.doc.attr(select, nt.base.names.MULTIPLE).is_some()
+    // With `multiple` each option knows for itself.
+    if p.doc.control(select).is_some() { p.doc.set_chosen(select, .None) }
+    if many { return }
+    let at = p.doc.next_option(select, nt.base.NodeId.none())
+    while !at.is_none() && !p.states.is_option_on(p.doc, at) { at = p.doc.next_option(select, at) }
+    if at.is_none() { ask_for_reset(mut p, select, at, true) } else { pick_option(mut p, select, at, false) }
+}
+
+/// HTMLOptionElement::ParseAttribute and SetSelected, for `selected`.
 priv fn selected_changed(mut p: Page, option: nt.base.NodeId) {
-    if p.states.get(option) & nt.css.CHECKED_DIRTY != 0 { return }
-    let select = drop_down_of(p, option)
-    if select.is_none() { return }
-    let shown = p.doc.shown_option(select)
-    if p.doc.attr(option, nt.base.names.SELECTED).is_some() { return if shown != option { choose(mut p, select, [option], 0) } }
-    // Until someone chooses, the attributes alone say what is on.
-    if !has_choice(p, select) || shown != option { return }
-    let first = p.doc.first_option(select)
-    if first.is_none() || p.doc.is_list_box(select) { choose(mut p, select, [], 0) } else { choose(mut p, select, [first], 0) }
-}
-
-priv fn has_choice(p: Page, select: nt.base.NodeId) -> bool { p.doc.control(select) is .Some(c) && c.chosen.is_some() }
-
-/// The `select` without `multiple` that an option is in, or none.
-priv fn drop_down_of(p: Page, option: nt.base.NodeId) -> nt.base.NodeId {
-    let up = p.doc.node(option).parent
-    if p.doc.is_html(up, nt.base.names.OPTGROUP) { up = p.doc.node(up).parent }
-    if p.doc.is_html(up, nt.base.names.SELECT) && p.doc.attr(up, nt.base.names.MULTIPLE).is_none() { up } else { nt.base.NodeId.none() }
+    let f = p.states.get(option)
+    if f & nt.css.CHECKED_DIRTY != 0 { return }
+    let on = p.doc.attr(option, nt.base.names.SELECTED).is_some()
+    // One that is off against its attribute had the attribute before.
+    if on && f & (nt.css.OPTION_SET | nt.css.CHECKED) == nt.css.OPTION_SET { return }
+    set_on(mut p, option, on, false)
+    let select = p.doc.select_around(option).select
+    if select.is_none() || p.doc.attr(select, nt.base.names.MULTIPLE).is_some() { return }
+    let is_shown = chosen(p, select) is .Some(r) && r.node == option
+    if on { return if !is_shown { pick_option(mut p, select, option, false) } }
+    if !is_shown { return }
+    pick_option(mut p, select, nt.base.NodeId.none(), false)
+    ask_for_reset(mut p, select, nt.base.NodeId.none(), true)
 }
 
 // Forms
 
-/// The controls that belong to a form, in tree order, also those outside it that name it with their
-/// `form` attribute. What `form.elements` lists, and image buttons too.
-pub fn Page.controls_of(p: Page, form: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+/// The controls that belong to a form, in tree order, wherever they are. What `form.elements` lists,
+/// and image buttons too. HTMLFormElement::CollectListedElements.
+pub fn Page.controls_of(p: Page, form: nt.base.NodeId) -> Vec<nt.base.NodeId> { owned_by(p, form, { name => nt.dom.is_listed(name) }) }
+
+/// [[Page.controls_of]] with the custom elements that send something.
+fn Page.senders_of(p: Page, form: nt.base.NodeId) -> Vec<nt.base.NodeId> {
+    let custom: Vec<nt.base.Atom> = [p.doc.node(x.node.node).name for x in p.form_values if p.doc.resolve(x.node).is_some()]
+    owned_by(p, form, { name => nt.dom.is_listed(name) || custom.contains(name) })
+}
+
+/// The elements that a form owns, of those with these names.
+priv fn owned_by(p: Page, form: nt.base.NodeId, wants: nt.base.Atom -> bool) -> Vec<nt.base.NodeId> {
     let out: Vec<nt.base.NodeId> = []
-    let top = form
-    while !p.doc.node(top).parent.is_none() { top = p.doc.node(top).parent }
+    let top = p.doc.form_scope(form)
+    let owners = p.doc.owner_walk(top)
     let at = p.doc.next_in(top, top)
     while !at.is_none() {
         let node = p.doc.node(at)
-        let listed = node.kind == .Element && node.ns == .Html && is_listed(node.name)
-        if listed && p.form_of(at) == form { out.push(at) }
+        if node.kind == .Element && node.ns == .Html && wants(node.name) && owners.owner(p.doc, at) == form { out.push(at) }
         at = p.doc.next_in(at, top)
     }
     out
@@ -222,15 +376,10 @@ pub fn Page.listed_below(p: Page, top: nt.base.NodeId) -> Vec<nt.base.NodeId> {
     let at = p.doc.next_in(top, top)
     while !at.is_none() {
         let node = p.doc.node(at)
-        if node.kind == .Element && node.ns == .Html && is_listed(node.name) { out.push(at) }
+        if node.kind == .Element && node.ns == .Html && nt.dom.is_listed(node.name) { out.push(at) }
         at = p.doc.next_in(at, top)
     }
     out
-}
-
-priv fn is_listed(name: nt.base.Atom) -> bool {
-    name == nt.base.names.INPUT || name == nt.base.names.BUTTON || name == nt.base.names.SELECT || name == nt.base.names.TEXTAREA
-        || name == nt.base.names.FIELDSET || name == nt.base.names.OUTPUT || name == nt.base.names.OBJECT
 }
 
 /// Puts one control back to its attributes. HTMLFormControlElement::Reset.
@@ -240,12 +389,15 @@ pub fn Page.reset_control(mut p: Page, n: nt.base.NodeId) {
         options = p.doc.options_of(n)
         if p.doc.control(n).is_some() { p.doc.set_chosen(n, .None) }
     }
+    let files = p.doc.files_of(n)
     p.doc.clear_control_value(n)
-    let own = nt.css.CHECKED | nt.css.CHECKED_DIRTY | nt.css.VALUE_DIRTY | nt.css.VALUE_EMPTY | nt.css.USER_INTERACTED | nt.css.AUTOFILLED
+    p.files_changed(files)
+    let own = nt.css.CHECKED | nt.css.CHECKED_DIRTY | nt.css.OPTION_SET | nt.css.VALUE_DIRTY | nt.css.VALUE_EMPTY | nt.css.VALUE_PARTIAL | nt.css.USER_INTERACTED | nt.css.AUTOFILLED
     p.set_states({ mut s =>
         if s.get(n) != 0 { s.set(n, s.get(n) & ~own) }
         for o in options { if s.get(o) != 0 { s.set(o, s.get(o) & ~own) } }
     })
+    if p.doc.is_html(n, nt.base.names.SELECT) { ask_for_reset(mut p, n, nt.base.NodeId.none(), false) }
     p.content_changed(n)
 }
 
@@ -256,5 +408,7 @@ pub fn Page.mark_interacted(mut p: Page, all: [nt.base.NodeId]) {
 
 /// Puts every control of the form back. The caller has fired `reset` and it was not canceled.
 pub fn Page.reset_form(mut p: Page, form: nt.base.NodeId) {
-    for n in p.controls_of(form) { p.reset_control(n) }
+    let all = p.controls_of(form)
+    for n in all { p.reset_control(n) }
+    p.join_radios(all)
 }

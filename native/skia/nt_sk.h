@@ -16,6 +16,7 @@ extern "C" {
 
 typedef struct { float ascent, descent, leading, x_height, cap_height, underline_position, underline_thickness;
                  uint32_t units_per_em, tall_ascent;
+                 float avg_width, max_width;
                  float em_ascent; /* the part of the em box above the baseline, 0 to 1 */ } nt_sk_metrics;
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;

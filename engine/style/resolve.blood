@@ -33,13 +33,21 @@ pub fn Styles.resolve_element(
 }
 
 @derive(Copy)
-priv struct Who { node: nt.base.NodeId, tag: nt.base.Atom, pseudo: nt.css.Pseudo }
+priv struct Who {
+    node: nt.base.NodeId
+    /// The element's name, or that of the part of a control.
+    tag: nt.base.Atom
+    pseudo: nt.css.Pseudo
+    /// For a part, how its control looks.
+    look: Appearance = .None
+}
 
 /// Fills `matched` with what applies to the element or to one of its pseudo-elements, weakest first.
 priv fn match_rules(
     mut e: Engine, mut m: nt.css.Matcher, ancestors: nt.css.Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId
 ) {
     e.matched.clear()
+    let may_have_parts = has_parts(doc.node(node).name)
     let has_focus = m.has_focus(node)
     for author in [false, true] {
         e.candidates.clear()
@@ -48,6 +56,7 @@ priv fn match_rules(
         let kept: u64 = 0
         for i in 0..e.candidates.len() {
             let c = e.candidates[i]
+            if c.pseudo is .Vendor | .FileSelectorButton && !may_have_parts { continue }
             if c.asks == .Html { if doc.node(node).ns != .Html { continue } }
             else if c.asks != .Nothing {
                 let l = e.sheets[c.sheet.to_u64()]
@@ -85,18 +94,21 @@ priv fn collect_sources(mut e: Engine, pseudo: nt.css.Pseudo, hints: u32, inline
     for i in 0..e.matched.len() {
         let m = e.matched[i]
         if m.pseudo != pseudo { continue }
-        let items = e.items_of(m.sheet, m.rule)
-        if items.is_empty() { continue }
-        let l = e.sheets[m.sheet.to_u64()]
-        let source = Source { origin: l.origin, inline: false, layer: m.layer, block: l.block, from: items.start, to: items.end, entry: .Some(m) }
-        if source.origin == AUTHOR && !hinted {
+        if e.sheets[m.sheet.to_u64()].origin == AUTHOR && !hinted && !e.items_of(m.sheet, m.rule).is_empty() {
             e.cascade.sources.push(e.whole(hints, HINT, false))
             hinted = true
         }
-        e.cascade.sources.push(source)
+        e.add_source(m)
     }
     if !hinted { e.cascade.sources.push(e.whole(hints, HINT, false)) }
     if inline != 0 { e.cascade.sources.push(e.whole(inline, AUTHOR, true)) }
+}
+
+fn Engine.add_source(mut e: Engine, m: Entry) {
+    let items = e.items_of(m.sheet, m.rule)
+    if items.is_empty() { return }
+    let l = e.sheets[m.sheet.to_u64()]
+    e.cascade.sources.push(Source { origin: l.origin, inline: false, layer: m.layer, block: l.block, from: items.start, to: items.end, entry: .Some(m) })
 }
 
 /// The style that `s.engine.cascade` gives on top of the parent, from the cache when it is there.
@@ -118,7 +130,7 @@ priv fn compute_base(
     }
     s.engine.key.push(who.tag.raw)
     s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }) | (if who.pseudo == .FirstLine { 128u32 } else { 0 })
-        | (if who.pseudo == .Backdrop || who.pseudo == .None && s.layers.contains(who.node) { 256u32 } else { 0 }))
+        | (if who.pseudo == .Backdrop || who.pseudo == .None && s.layers.contains(who.node) { 256u32 } else { 0 }) | (if who.look == .None { 0u32 } else { 512 }))
     for i in 0..s.engine.cascade.sources.len() {
         let x = s.engine.cascade.sources[i]
         s.engine.key.push(x.block)
@@ -182,6 +194,8 @@ priv fn compute_new(
     parent.font.size = if above.is_root { initial.font.size } else { parent.font.plain_size }
     let c = Computed.initial(env)
     c.font = parent.font.clone()
+    // In Blink parts are `div` and `input` elements.
+    if is_part(who.tag) { c.box.display = if who.tag == nt.base.names.WEBKIT_FILE_UPLOAD_BUTTON { .InlineBlock } else { .Block } }
     c.text = parent.text
     c.rare_inherited = parent.rare_inherited.clone()
     let mode = mode_of(c)
@@ -294,7 +308,9 @@ priv fn compute_new(
     finish_lines(mut done)
     if who.pseudo == .Marker { adjust_marker(mut done, item, mode) }
     finish_colors(mut done, place)
-    let auto = auto_appearance(doc, who.node, who.tag)
+    let auto = part_appearance(who.tag) ?? auto_appearance(doc, who.node, who.tag)
+    // A thumb looks as its slider does, whatever its own `appearance` says. SliderThumbElement::AdjustStyle.
+    if auto == .SliderThumb && who.look is .Slider | .VerticalSlider { done.rare.set(nt.css.PropId { raw: nt.css.prop.APPEARANCE }, nt.css.Value.Kw(nt.css.Kw { raw: nt.css.kw.AUTO })) }
     if auto != .None { adjust_control(mut done, auto, s.engine.author_look(mode, rtl)) }
     adjust_overlay(mut done, who.pseudo == .None && s.layers.contains(who.node))
     let on_top = who.pseudo == .Backdrop || done.rare.get(nt.css.prop.OVERLAY) is .Some(v) && v.is_kw(nt.css.kw.AUTO)
@@ -585,16 +601,18 @@ pub fn Styles.resolve_pseudos(
         let text: str = match doc.attr(node, nt.base.names.PLACEHOLDER) { .Some(v) => v.to_owned(), .None => "" }
         if text.len() != 0 {
             collect_sources(mut s.engine, .Placeholder, 0, 0)
-            let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .Placeholder }, above).id
+            // HTMLInputElement::UpdatePlaceholderText gives it `display: block`.
+            let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .Placeholder }, Above { blockify: true, ..above }).id
             out.push(PseudoStyle { node, kind: .Placeholder, style, content: move text })
         }
     }
     if s.engine.has_match(.FirstLetter) && has_first_letter(display) {
         collect_sources(mut s.engine, .FirstLetter, 0, 0)
         s.letters.push(Letter { node, sources: s.engine.cascade.sources.clone() })
-        let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .FirstLetter }, above).id
+        let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .FirstLetter, look: .None }, above).id
         out.push(PseudoStyle { node, kind: .FirstLetter, style, content: "" })
     }
+    if has_parts(tag) { s.resolve_parts(doc, names, mut ledger, node, id, blockify, mut out) }
     if s.layers.contains(node) && has_overlay(s, id) {
         collect_sources(mut s.engine, .Backdrop, 0, 0)
         let style = compute(mut s, doc, names, mut ledger, Who { node, tag: nt.base.Atom.none(), pseudo: .Backdrop }, above).id
