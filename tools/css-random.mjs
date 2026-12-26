@@ -215,6 +215,6 @@ for (const [name, list] of sorted.slice(0, 80)) {
     const key = isPages ? `${d.expected} ${d.actual}` : mode === 'single' ? d.style.split(':')[0] : d.style;
     if (seen.has(key) || seen.size >= 4) continue;
     seen.add(key);
-    console.log(`        ${d.on} { ${d.style} }  want ${d.expected}  got ${d.actual}`.slice(0, 260));
+    console.log(`        ${d.on} { ${d.style} }  want ${d.expected}  got ${d.actual}`.slice(0, 460));
   }
 }
