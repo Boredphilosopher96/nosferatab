@@ -68,6 +68,8 @@ pub struct Duty {
     /// The `Worker` object.
     pub worker: u32
     pub name: str
+    /// Which service worker this is, or 0 for a dedicated one.
+    pub crew: u32
     priv is_module: bool
     priv phase: DutyPhase
     /// `close()` was called or the script is missing, so no task runs any more.
@@ -123,6 +125,12 @@ priv fn import_script(c: Call, word: view str) needs { Js, std.sys.Fs, std.sys.C
     let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
     let .Some(url) = nt.net.Url.parse(word, .Some(base)) else { return Js.throw_dom("SyntaxError", "The URL '$word' is invalid.") }
     let href = url.href()
+    let crew = crew_of(c.host)
+    let kept: Option<str> = if crew != 0 { kept_script(c.host, crew, href) } else { Option.None }
+    if crew != 0 && kept.is_none() && !can_import(c.host, crew) {
+        return Js.throw_dom("NetworkError", "The script at '$href' failed to load.")
+    }
+    if kept is .Some(code) { return run_import(c, code, href) }
     let id = c.host.page.with({ mut p => p.request(href, .Script, p.doc.handle(nt.dom.ROOT)) }) ?? nt.net.RequestId { raw: 0 }
     let source: Option<str> = .None
     Js.hold(true)
@@ -151,6 +159,11 @@ priv fn import_script(c: Call, word: view str) needs { Js, std.sys.Fs, std.sys.C
     }
     Js.hold(false)
     let .Some(code) = source else { return Js.throw_dom("NetworkError", "The script at '$href' failed to load.") }
+    if crew != 0 { keep_script(c.host, crew, href, code) }
+    run_import(c, code, href)
+}
+
+priv fn run_import(c: Call, code: view str, href: view str) needs { Js } {
     match try Js.run(c.world, code, href, 1) {
         .Ok(v) => Js.drop_value(v)
         .Err(e) => rethrow(move e)
@@ -239,14 +252,16 @@ pub fn stop_worker(h: Host, id: u32) needs { Js } {
 /// What a row of [[Workers]] is due for.
 priv enum Chore { Nothing, Birth { birth: Birth }, Turn { host: Host, since: u64 }, End { host: Option<Host>, birth: Option<Birth> } }
 
-/// Runs one task of the host itself or of one of its workers, who take turns. Time passes only when
+/// Runs one task of the host itself, of one of its workers or of a service worker, who take turns. Time passes only when
 /// all of them wait.
 pub fn take_turns(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
-    let (count, first) = h.with_web({ mut w => (w.workers.rows.len() + 1, w.workers.next) }) ?? (1, 0)
+    let has_fleet = is_fleet_awake(h)
+    let (rows, first) = h.with_web({ mut w => (w.workers.rows.len() + 1, w.workers.next) }) ?? (1, 0)
+    let count = if has_fleet { rows + 1 } else { rows }
     let until: Option<u64> = .None
     for i in 0..count {
         let who = (first + i) % count
-        match if who == 0 { turn_alone(h) } else { turn_worker(h, (who - 1).to_u32()) } {
+        match if who == 0 { turn_alone(h) } else if who == rows { turn_fleet(h) } else { turn_worker(h, (who - 1).to_u32()) } {
             .Ran => {
                 let _ = h.with_web({ mut w => w.workers.next = who + 1 })
                 return .Ran
@@ -304,20 +319,24 @@ priv fn open_worker(h: Host, id: u32, move birth: Birth) needs { Js, std.sys.Clo
     let Birth { url, name, is_module, end, creator } = move birth
     let clock = std.sys.Clock.now()
     let since = h.realm({ mut r => r.time.read(clock) }) ?? 0
-    let given = h.page.with({ mut p => (p.key, p.options.viewport, p.options.virtual_time, p.network()) })
+    let given = h.page.with({ mut p => (p.key, p.options.viewport, p.options.virtual_time, p.network(), p.storage(), p.net_owner, p.url.clone()) })
     let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
-    let .Some((key, viewport, virtual_time, net)) = given else { return }
+    let .Some((key, viewport, virtual_time, net, store, from, maker)) = given else { return }
     let page = nt.page.Page.new(key, nt.page.Options { viewport, virtual_time })
     let group = hosts.reserve()
     page.join(net, FIRST_OWNER + group)
+    let _ = net.with({ mut s => s.set_context(FIRST_OWNER + group, s.context_of(from)) })
+    // No tab of its own, since news in the store is for pages.
+    page.keep_in(store, 0)
     page.base_url = url.clone()
     let href = url.href()
     page.url = move url
     let request = nt.net.RequestId { raw: 0 }
     let none = page.doc.handle(nt.dom.ROOT)
-    if !is_module { request = page.request(href, .Script, none) }
-    let duty = Duty { end, creator, worker: id, name, is_module, phase: .Loading { request }, is_over: false }
-    let host = open_host(move page, hosts, group, .Some(duty))
+    if !is_module { request = page.request_worker(href, maker) }
+    let duty = Duty { end, creator, worker: id, crew: 0, name, is_module, phase: .Loading { request }, is_over: false }
+    let host = open_host(move page, hosts, group, .Some(duty), fleet_of(h))
+    enter_fleet(host, from)
     let _ = h.with_web() { mut w =>
         w.workers.rows[id.to_u64()].host = .Some(host)
         w.workers.rows[id.to_u64()].since = since
@@ -367,11 +386,17 @@ pub fn worker_hosts(h: Host) -> Vec<Host> {
     } ?? []
 }
 
-/// Whether a page or its workers wait for an answer that must come, and whether they have any request
+/// Whether a page, its workers or the service workers wait for an answer that must come, and whether they have any request
 /// open.
 pub fn network_state(h: Host) -> (bool, bool) {
     let (awaited, online) = h.page.with({ mut p => (p.awaited() > 0, p.is_online()) }) ?? (false, false)
-    for w in worker_hosts(h) {
+    if fleet_is_loading(h) {
+        awaited = true
+        online = true
+    }
+    let others = worker_hosts(h)
+    if is_fleet_awake(h) { for w in crew_hosts(h) { others.push(w) } }
+    for w in others {
         let (a, o) = network_state(w)
         awaited = awaited || a
         online = online || o
@@ -406,6 +431,7 @@ priv fn advance_worker(h: Host) -> bool needs { Js } {
         if d.phase is .Loaded { .. } || d.phase is .Module { .. } { Option.Some(std.mem.replace(mut d.phase, .Running)) } else { Option.None }
     } ?? .None
     let .Some(phase) = move slot else { return false }
+    let before = h.realm({ mut r => r.reports })
     let ran = match move phase {
         .Loaded { text } => {
             if text is .Some(source) {
@@ -425,9 +451,13 @@ priv fn advance_worker(h: Host) -> bool needs { Js } {
     }
     let own = with_duty(h) { mut d =>
         if !ran { d.is_over = true }
-        (d.end, d.creator, d.worker)
+        (d.end, d.creator, d.worker, d.crew)
     }
-    if own is .Some((end, creator, worker)) {
+    if own is .Some((end, creator, worker, crew)) {
+        if crew != 0 {
+            crew_ran(h, crew, ran && h.realm({ mut r => r.reports }) == before)
+            return true
+        }
         if ran { start_end(h, end, .Scope) } else { tell(h, creator, .Missing { worker }) }
     }
     true
@@ -462,8 +492,8 @@ priv fn hand_gaps(h: Host) {
 
 /// Tells the creator of a worker about an error that the worker did not handle.
 priv fn hand_up(h: Host, f: Failure) {
-    let up = with_duty(h, { mut d => (d.creator, d.worker) })
-    if up is .Some((creator, worker)) {
+    let up = with_duty(h, { mut d => (d.creator, d.worker, d.crew) })
+    if up is .Some((creator, worker, crew)) && crew == 0 {
         creator.put(.Failed { worker, failure: Failure { message: f.message.clone(), url: f.url.clone(), line: f.line, column: f.column } })
     }
 }

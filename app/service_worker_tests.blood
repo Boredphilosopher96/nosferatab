@@ -1,0 +1,121 @@
+/// Service workers with several pages, against a server that is made up here.
+namespace nosferatab
+
+priv struct Papers { events: Vec<nt.net.Event>, asked: Vec<str> }
+priv struct Desk { papers: Box<Papers> }
+
+priv fn at_desk<R>(h: u64, f: (mut Papers) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Desk>(h, std.hot.box_key<Desk>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.papers.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+priv fn asked_at(h: u64) -> str { at_desk(h, { mut d => std.text.join(std.mem.take(mut d.asked), " ") }) ?? "" }
+
+priv const WORKER: str = """
+let count = 0, seen = [];
+oninstall = () => skipWaiting();
+onactivate = e => e.waitUntil(clients.claim());
+onmessage = e => {
+  if (e.data === 1) return e.source.postMessage(seen.splice(0));
+  // A stream moves with the message. A database is the same for pages and workers.
+  const q = indexedDB.open('d'), body = new Response('a stream').body;
+  q.onsuccess = () => {
+    q.result.transaction('s').objectStore('s').get('k').onsuccess = got => e.source.postMessage({ stored: got.target.result, body }, [body]);
+  };
+};
+onfetch = e => {
+  const { pathname } = new URL(e.request.url), { mode, destination } = e.request;
+  seen.push([pathname, mode, destination, e.clientId.length, e.resultingClientId.length].join(' '));
+  if (pathname === '/count') e.respondWith(new Response('call ' + ++count, { status: 201, headers: { 'x-by': 'worker' } }));
+  if (pathname === '/late') e.respondWith(new Promise(r => setTimeout(() => r(fetch('/there')), 1000)));
+  if (pathname === '/bad') e.respondWith(Promise.reject(1));
+  if (pathname === '/made') e.respondWith(new Response('<title>made</title><script src="/made.js"></script>', { headers: { 'content-type': 'text/html' } }));
+  if (pathname === '/made.js') e.respondWith(new Response('document.title += " by a worker"', { headers: { 'content-type': 'text/javascript' } }));
+};
+"""
+
+/// Knows the worker's script and says of everything else what was asked.
+layer Site(h: u64): nt.net.Fetcher {
+    fn token() -> (u64, u32) { (0, 0) }
+    fn start(move request: nt.net.Request) {
+        let id = request.id
+        let path = request.url[(request.url.find(":3000") ?? 0) + 5..].clone()
+        let (mime, body) = match path { "/sw.js" => ("text/javascript", WORKER), "/" => ("text/html", "<title>page</title>"), _ => ("text/plain", "net $path") }
+        let _ = at_desk(h) { mut d =>
+            d.asked.push(path.clone())
+            d.events.push(.Response { id, status: 200, reason: "OK", http: 11, remote: "", headers: [nt.net.Header { name: "Content-Type", value: mime.clone() }].to_vec(), size: 0, timing: nt.net.Timing.none() })
+            d.events.push(.Data { id, bytes: std.bytes.of_str(body) })
+            d.events.push(.Finished { id, timing: nt.net.Timing.none(), received: 1 })
+        }
+    }
+    fn send(id: nt.net.RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        let all = at_desk(h, { mut d => std.mem.take(mut d.events) }) ?? []
+        for e in move all { out.push(move e) }
+    }
+}
+
+priv const GET: str = "log = []; get = path => fetch(path).then(async r => log.push(r.status + ' ' + r.type + ' ' + await r.text()), e => log.push(e.message)); 1"
+
+test "a service worker answers the requests of its pages" {
+    let desk = std.hot.box_new(Desk { papers: Box.new(Papers { events: [], asked: [] }) })
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, Site(desk) } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false })
+            let page = "http://localhost:3000"
+            let _ = told_by(mut b, 1, .Open { url: "$page/", until: .Idle, timeout_ms: 5000 })
+            let _ = told_by(mut b, 1, .Evaluate { source: GET })
+            // Nobody answers for the network before a worker is there.
+            let _ = told_by(mut b, 1, .Evaluate { source: "get('/count'); navigator.serviceWorker.oncontrollerchange = () => log.push('controlled'); navigator.serviceWorker.register('/sw.js'); 1" })
+            assert told_by(mut b, 1, .Evaluate { source: "log.join()" }) == "\"200 basic net /count,controlled\""
+            assert asked_at(desk) == "/ /count /sw.js"
+            let _ = told_by(mut b, 1, .Evaluate { source: "log = []; get('/count'); get('/other'); get('/bad'); 1" })
+            assert told_by(mut b, 1, .Evaluate { source: "log.sort().join()" }) == "\"200 basic net /other,201 basic call 1,Failed to fetch\""
+            assert asked_at(desk) == "/other"
+            // The clock jumps over a worker's timers too.
+            let _ = told_by(mut b, 1, .Evaluate { source: "log = []; start = performance.now(); get('/late').then(() => log.push(performance.now() - start >= 1000)); 1" })
+            let _ = told_by(mut b, 1, .Advance { ms: 1100.0 })
+            assert told_by(mut b, 1, .Evaluate { source: "log.join()" }) == "\"200 basic net /there,true\""
+
+            // A new page is controlled from its first request on, which is that for its document.
+            let _ = asked_at(desk)
+            let _ = told_by(mut b, 2, .Open { url: "$page/made", until: .Idle, timeout_ms: 5000 })
+            assert told_by(mut b, 2, .Evaluate { source: "document.title + ' ' + location.pathname" }) == "\"made by a worker /made\""
+            assert asked_at(desk) == ""
+            let _ = told_by(mut b, 2, .Evaluate { source: "navigator.serviceWorker.onmessage = e => told = e.data; navigator.serviceWorker.controller.postMessage(1); 1" })
+            assert told_by(mut b, 2, .Evaluate { source: "told.slice(-2).join()" }) == "\"/made navigate document 0 36,/made.js no-cors script 36 0\""
+            let _ = told_by(mut b, 2, .Evaluate { source: """
+                log = []; q = indexedDB.open('d', 1);
+                q.onupgradeneeded = () => q.result.createObjectStore('s').put('from a page', 'k');
+                q.onsuccess = () => navigator.serviceWorker.controller.postMessage(2);
+                navigator.serviceWorker.onmessage = async ({ data }) => log.push(data.stored, await new Response(data.body).text()); 1
+                """ })
+            assert told_by(mut b, 2, .Evaluate { source: "log.join()" }) == "\"from a page,a stream\""
+
+            // It ends with its last page, and starts again for the next, without the state it had.
+            for x in [1u32, 2] { let _ = told_by(mut b, x, .Close) }
+            let _ = told_by(mut b, 3, .Create)
+            let _ = told_by(mut b, 3, .Advance { ms: 10.0 })
+            let _ = told_by(mut b, 3, .Open { url: "$page/made", until: .Idle, timeout_ms: 5000 })
+            let _ = told_by(mut b, 3, .Evaluate { source: GET })
+            let _ = told_by(mut b, 3, .Evaluate { source: "get('/count'); 1" })
+            assert told_by(mut b, 3, .Evaluate { source: "log.join()" }) == "\"201 basic call 1\""
+            assert asked_at(desk) == ""
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
+    let _ = std.hot.try_box_drop<Desk>(desk)
+}
