@@ -17,6 +17,7 @@ set -euo pipefail
 rusty_v8=f7258fb721d8c52a96ea366a94f67c17c846fbfe # v158.1.0
 v8=15.8.62.23
 builtins_sha256=f3bd8a7f4f6422b493fd93bace0a012ea295d0e958b6ade4995a2412485efcab
+system_args=
 case $(uname -s)-$(uname -m) in
   Linux-x86_64)
     name=linux-x64 target=x86_64-unknown-linux-gnu
@@ -25,7 +26,9 @@ case $(uname -s)-$(uname -m) in
   Darwin-arm64)
     name=macos-arm64 target=aarch64-apple-darwin
     profile=chrome-mac-arm-8127-1796679728-c50ab82c3a5b3d7facdd6cfa2f6a5004a9756c00-f6f826c62ed8438d24d9bacf5ff6f5c252ec0d8f.profdata
-    sha256=2259d7e24f46a6426c089c94cd651b49b817e6986627cd06ffc0cc88c60b8d88 ;;
+    sha256=2259d7e24f46a6426c089c94cd651b49b817e6986627cd06ffc0cc88c60b8d88
+    # These only change how the build's helper programs are linked. rusty_v8 has no dsymutil.
+    system_args="enable_dsyms=false enable_stripping=false" ;;
   *) echo "native/deps/v8: no build for this system" >&2; exit 2 ;;
 esac
 
@@ -65,7 +68,7 @@ export V8_FROM_SOURCE=1
 export GN_ARGS="is_official_build=true is_cfi=false symbol_level=0 use_thin_lto=$lto $use_profile \
 v8_enable_builtins_optimization=true v8_typed_array_max_size_in_heap=64 \
 v8_enable_javascript_promise_hooks=false v8_promise_internal_field_count=0 \
-v8_enable_private_mapping_fork_optimization=false v8_use_default_hasher_secret=true"
+v8_enable_private_mapping_fork_optimization=false v8_use_default_hasher_secret=true $system_args"
 at=target/$target/release
 lib=$at/gn_out/obj/librusty_v8.a
 rm -f "$lib"
