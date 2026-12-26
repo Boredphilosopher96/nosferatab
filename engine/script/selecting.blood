@@ -1,137 +1,216 @@
-/// The user in a `select`, with the events of that, and `showPicker()`. What happens to the options is in
-/// `nt.page`.
-///
-/// After Blink's select_type.cc and html_select_element.cc.
+/// Selecting text with the mouse, on the page and in editable regions. After Blink's
+/// core/editing/selection_controller.cc, selection_adjuster.cc and Node::CanStartSelection. The
+/// sequences in the tests were recorded in Chromium.
 namespace nt.script
 
-pub const SHOW_SELECT_PICKER: u32 = 0xa2e
-
-/// A press with the left button that nobody canceled: it opens or closes a drop-down, and chooses in a list.
-priv fn press_select(h: Host, target: nt.base.NodeRef, m: Mouse) {
+/// A press puts the caret there, two select the word, three the paragraph, and with Shift the selection
+/// grows to there. While the button stays down, [[drag_selection]] goes on from what this selected.
+priv fn place_in_text(h: Host, target: nt.base.NodeRef, m: Mouse) needs { nt.text.Shaper } {
     let _ = h.page.with() { mut p =>
-        let n = p.connected(target) ?? nt.base.NodeId.none()
-        let select = if n.is_none() { n } else { p.select_for(n) }
-        if select.is_none() || !p.doc.is_list_box(select) {
-            p.open_picker(if p.is_picker_open(select) { nt.base.NodeId.none() } else { select })
+        let .Some(hit) = p.connected(target) else { return }
+        p.bring_to(.Paint)
+        if !can_select(mut p, hit) { return }
+        p.input.column_x = .None
+        p.input.undo.end_run()
+        let old = picked_ends(p, h)
+        if m.modifiers & SHIFT != 0 && m.clicks < 2 && old.is_some() {
+            grow_selection(mut p, h, m.x, m.y)
+            p.input.selecting.is_held = true
             return
         }
-        p.open_picker(nt.base.NodeId.none())
-        if !p.doc.is_html(n, nt.base.names.OPTION) || p.doc.is_option_disabled(n) { return }
-        if p.press_option(select, n, m.modifiers & (CTRL | META) != 0, m.modifiers & SHIFT != 0) { p.input.selecting.changed = p.doc.handle(select) }
+        let unit = unit_of(m.clicks)
+        let host = p.host_around(hit)
+        // Only the text around the pointer matters.
+        let found = unit_at(p, if host.is_none() { p.block_around(hit, p.root_element()) } else { host }, m.x, m.y, unit)
+        let .Some((from, to, ends)) = found else {
+            if old.is_some() { pick(mut p, h, NO_RANGE, false) }
+            return
+        }
+        p.input.line_end = ends
+        let (start, end) = if host.is_none() { with_whole(p, from, to) } else { (from, to) }
+        p.input.selecting = nt.page.Selecting { unit, from: p.spot(start), to: p.spot(end), is_held: true }
+        choose(mut p, h, start, end)
     }
 }
 
-/// A list tells on release what the press chose. ListBoxSelectType::HandleMouseRelease.
-priv fn release_select(h: Host) needs { Js } {
-    let list = h.page.with({ mut p => std.mem.replace(mut p.input.selecting.changed, no_node()) }) ?? no_node()
-    if !list.node.is_none() { fire_change(h, list, true) }
-}
+priv fn unit_of(clicks: u32) -> nt.page.SelectUnit { if clicks < 2 { .Character } else if clicks == 2 { .Word } else { .Paragraph } }
 
-priv fn close_picker(h: Host) { let _ = h.page.with({ mut p => p.open_picker(nt.base.NodeId.none()) }) }
-
-/// Opens a drop-down that a trusted click on its label reached.
-priv fn open_from_label(h: Host, node: nt.base.NodeRef) {
+/// The mouse moved with the button down.
+priv fn drag_selection(h: Host, m: Mouse) needs { nt.text.Shaper } {
     let _ = h.page.with() { mut p =>
-        let .Some(n) = p.connected(node) else { return }
-        if p.doc.is_html(n, nt.base.names.SELECT) && p.select_for(n) == n && !p.doc.is_list_box(n) { p.open_picker(n) }
+        if !p.input.selecting.is_held { return }
+        if p.input.buttons & 1 == 0 || p.input.silenced {
+            p.input.selecting.is_held = false
+            return
+        }
+        grow_selection(mut p, h, m.x, m.y)
     }
 }
 
-@derive(Copy)
-priv enum ByKey { Ignored, Used, Changed { select: nt.base.NodeRef } }
-
-/// `keydown` in a `select`. Answers whether that uses up the key.
-priv fn select_key(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
-    let done = h.page.with() { mut p =>
-        let .Some(n) = p.connected(target) else { return ByKey.Ignored }
-        if !p.doc.is_html(n, nt.base.names.SELECT) || p.select_for(n) != n { return ByKey.Ignored }
-        let is_list = p.doc.is_list_box(n)
-        let is_open = p.is_picker_open(n)
-        let arrow = k.key == "ArrowDown" || k.key == "ArrowUp"
-        if !is_list && !is_open && (arrow && k.modifiers & ALT != 0 || k.key == "F4" && k.modifiers & (ALT | CTRL) == 0) {
-            p.open_picker(n)
-            return ByKey.Used
+/// Selects from where the selection began to a point of the window, by what the last press selected:
+/// characters, words or paragraphs.
+priv fn grow_selection(mut p: nt.page.Page, h: Host, x: f64, y: f64) needs { nt.text.Shaper } {
+    let .Some(old) = picked_ends(p, h) else { return }
+    let unit = p.input.selecting.unit
+    let (first, last) = (old.anchor, old.anchor)
+    // A script may have selected something else since.
+    let kept = p.input.selecting
+    if unit != .Character && p.point_of(kept.from) is .Some(a) && p.point_of(kept.to) is .Some(b) && (old.anchor == a || old.anchor == b) {
+        first = a
+        last = b
+    } else { unit = .Character }
+    let hit = p.node_at(x, y)
+    if hit.is_none() { hit = p.root_element() }
+    let host = p.host_around(first.node)
+    let reached: Option<(nt.dom.Point, nt.dom.Point, bool)> = .None
+    if !host.is_none() {
+        // It stays in its region.
+        if p.doc.is_within_host(hit, host) || p.doc.is_within_host(host, hit) { reached = unit_at(p, host, x, y, unit) } else {
+            let v = p.visible_text(host)
+            let is_before = p.doc.compare_points(nt.dom.Point { node: hit, offset: 0 }, nt.dom.Point { node: host, offset: 0 }) == .Some(-1)
+            let to = p.text_point(v, if is_before { 0 } else { v.text.len().to_u32() }, .Before)
+            reached = .Some((to, to, false))
         }
-        if is_open && (k.key == "Escape" || arrow && k.modifiers & ALT != 0) {
-            p.open_picker(nt.base.NodeId.none())
-            return ByKey.Used
+    } else {
+        let island = p.host_around(hit)
+        if !island.is_none() {
+            // It takes a region as a whole or not at all.
+            let start = nt.dom.Point { node: island, offset: 0 }
+            let to = if p.doc.compare_points(start, first) == .Some(-1) { end_point(p, island) } else { start }
+            reached = .Some((to, to, false))
+        } else {
+            if p.text_choice(hit) != .None {
+                let block = p.block_around(hit, p.root_element())
+                if p.is_thing(block) && !is_button(p, block) { block = p.block_around(p.doc.node(block).parent, p.root_element()) }
+                reached = unit_at(p, block, x, y, unit)
+            }
+            if reached.is_none() {
+                // Nothing to select here, so the next text counts.
+                let v = p.visible_text(body_of(p.doc) ?? p.root_element())
+                if v.text.is_empty() { return }
+                let at = p.offset_in(v, nt.dom.Point { node: hit, offset: 0 })
+                reached = .Some((p.text_point(v, at, .After), p.unit_end(v, at), false))
+            }
         }
-        if is_open && k.key == "Enter" {
-            let at = p.connected(p.input.selecting.at)
-            p.open_picker(nt.base.NodeId.none())
-            return if at is .Some(o) && p.choose_by_hand(n, o) { ByKey.Changed { select: target } } else { ByKey.Used }
-        }
-        if k.modifiers & (ALT | CTRL | META) != 0 || !is_list && k.modifiers & SHIFT != 0 { return ByKey.Ignored }
-        let on = p.selected_options(n)
-        let last = if on.is_empty() { nt.base.NodeId.none() } else { on[on.len() - 1] }
-        let from = if is_open { p.connected(p.input.selecting.at) ?? last } else { last }
-        let to = p.option_by_key(n, from, k.key)
-        if to.is_none() { return if arrow { ByKey.Used } else { ByKey.Ignored } }
-        if is_open {
-            p.input.selecting.at = p.doc.handle(to)
-            return ByKey.Used
-        }
-        let changed = if is_list { p.press_option(n, to, false, k.modifiers & SHIFT != 0) } else { p.choose_by_hand(n, to) }
-        if changed { ByKey.Changed { select: target } } else { ByKey.Used }
     }
-    match done ?? .Ignored {
-        .Ignored => false
-        .Used => true
-        .Changed { select } => {
-            fire_change(h, select, true)
-            true
+    let .Some((from, to, ends)) = reached else { return }
+    let (start, end) = if host.is_none() { with_whole(p, from, to) } else { (from, to) }
+    p.input.line_end = ends
+    if p.doc.compare_points(start, first) == .Some(-1) { return choose(mut p, h, last, start) }
+    choose(mut p, h, first, if p.doc.compare_points(end, last) == .Some(-1) { last } else { end })
+}
+
+/// The place, word or paragraph at a point of the window, in the text of `root`, and whether the place is
+/// at the end of a line that wraps there. None without text. Layout must be up to date.
+priv fn unit_at(p: nt.page.Page, root: nt.base.NodeId, x: f64, y: f64, unit: nt.page.SelectUnit) -> Option<(nt.dom.Point, nt.dom.Point, bool)> {
+    let v = p.visible_text(root)
+    if v.text.is_empty() && p.host_around(root).is_none() { return .None }
+    let (at, ends) = p.offset_under(v, p.text_lines(v), x, y)
+    let to = p.text_point(v, at, .Before)
+    if unit == .Character { return .Some((to, to, ends)) }
+    let i = at.to_u64()
+    // The line break behind the last word and the start of the next paragraph can be outside of the block.
+    if p.host_around(root).is_none() && (unit == .Paragraph || i == v.text.len()) {
+        v = p.visible_text(body_of(p.doc) ?? p.root_element())
+        i = p.offset_in(v, to).to_u64()
+    }
+    let (a, b) = if unit == .Paragraph { paragraph_around(v.text, i) } else if i < v.text.len() && v.text.byte(i) == '\n' { (i, i + 1) } else { word_around(v.text, i) }
+    .Some((p.text_point(v, a.to_u32(), if unit == .Word && a == i && b == i + 1 && v.text.byte(i) == '\n' { .Before } else { .After }), p.unit_end(v, b.to_u32()), ends))
+}
+
+/// Text with `user-select: all` is selected as a whole.
+priv fn with_whole(p: nt.page.Page, from: nt.dom.Point, to: nt.dom.Point) -> (nt.dom.Point, nt.dom.Point) {
+    let (a, b) = (whole_around(p, from.node), whole_around(p, to.node))
+    let (start, end) = (from, to)
+    if !a.is_none() { start = p.text_point(p.visible_text(a), 0, .After) }
+    if !b.is_none() {
+        let v = p.visible_text(b)
+        if from == to || p.offset_in(v, to) > 0 { end = p.text_point(v, v.text.len().to_u32(), .Before) }
+    }
+    (start, end)
+}
+
+priv fn whole_around(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let found = NONE
+    let at = if p.doc.kind(n) == .Element { n } else { p.doc.parent_or_host(n) }
+    while !at.is_none() && p.doc.kind(at) == .Element && p.text_choice(at) == .All {
+        found = at
+        at = p.doc.parent_or_host(at)
+    }
+    found
+}
+
+/// Whether a press here can select text. If not, it leaves the selection alone.
+priv fn can_select(mut p: nt.page.Page, hit: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    if !p.host_around(hit).is_none() { return true }
+    if keeps_selection(mut p, hit) { return false }
+    let at = hit
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element && (is_link(p, at) || p.doc.attr(at, nt.base.names.DRAGGABLE) is .Some(v) && v.eq_ignore_ascii_case("true")) { return false }
+        at = p.doc.parent_or_host(at)
+    }
+    true
+}
+
+/// Whether something here has no text to select: a control, or what `user-select` leaves out.
+priv fn keeps_selection(mut p: nt.page.Page, hit: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    let at = hit
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element {
+            if is_button(p, at) || p.is_text_field(at) || p.is_html(at, nt.base.names.SELECT) || p.is_html(at, nt.base.names.INPUT) { return true }
+            if p.resolved_value(at, .None, "user-select") == "none" { return true }
         }
+        at = p.doc.parent_or_host(at)
+    }
+    false
+}
+
+/// `getSelection().toString()`: the selected text of the page, or that of the field that has the selection.
+priv fn picked_text(mut p: nt.page.Page, h: Host) -> str needs { nt.text.Shaper } {
+    let .Some(e) = picked_ends(p, h) else { return "" }
+    if e.anchor == e.focus {
+        let .Some(f) = picked_field(p, h) else { return "" }
+        let (n, s) = f
+        let shown = p.doc.shown_text(n)
+        let to = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
+        let part = shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), to))..to].clone()
+        if p.doc.input_type(n) != .Some(.Password) { return part }
+        let dots = ""
+        for _ in part.chars() { dots.push("\u{2022}") }
+        return dots
+    }
+    p.bring_to(.Paint)
+    let (a, b) = e.sorted(p)
+    if root_of(p, a.node) != nt.dom.ROOT { return text_between(p, a, b) }
+    let v = p.visible_text(p.block_around(p.doc.common_ancestor(a.node, b.node), p.root_element()))
+    p.plain_text(v, p.offset_in(v, a), p.offset_in(v, b), false)
+}
+
+/// The field that has the selection, and what is selected in there.
+priv fn picked_field(p: nt.page.Page, h: Host) -> Option<(nt.base.NodeId, nt.dom.Selection)> {
+    let e = picked_ends(p, h)?
+    if e.anchor != e.focus || p.doc.kind(e.anchor.node) == .Text { return .None }
+    let n = p.doc.child_at(e.anchor.node, e.anchor.offset)
+    if n.is_none() || !p.is_text_field(n) { return .None }
+    .Some((n, p.selection_of(n)))
+}
+
+/// The selection goes to the field that has the focus. The document isn't told, because the field is.
+priv fn pick_field(h: Host, field: nt.base.NodeRef) {
+    let _ = h.page.with() { mut p =>
+        let .Some(n) = p.connected(field) else { return }
+        if p.states.focus != n || p.doc.node(n).parent.is_none() { return }
+        let at = nt.dom.Point { node: p.doc.node(n).parent, offset: p.doc.child_index(n) }
+        if picked_ends(p, h) == .Some(Ends { anchor: at, focus: at }) { return }
+        let told = h.with_web({ mut w => std.mem.replace(mut w.picked.is_told, true) }) ?? true
+        pick_between(mut p, h, at, at)
+        let _ = h.with_web({ mut w => w.picked.is_told = told })
     }
 }
 
-/// A typed character in a `select`: a space opens a drop-down, others find an option by its label.
-/// HTMLSelectElement::TypeAheadFind. Answers whether there was a `select` for it.
-priv fn select_character(h: Host, target: nt.base.NodeRef, text: view str) -> bool needs { Js } {
-    let now = h.realm({ mut r => r.time.now }) ?? 0
-    let done = h.page.with() { mut p =>
-        let .Some(n) = p.connected(target) else { return ByKey.Ignored }
-        if !p.doc.is_html(n, nt.base.names.SELECT) || p.select_for(n) != n { return ByKey.Ignored }
-        let is_open = p.is_picker_open(n)
-        if text == " " && !p.is_finding(now) {
-            if !p.doc.is_list_box(n) && !is_open { p.open_picker(n) }
-            return ByKey.Used
-        }
-        let on = p.selected_options(n)
-        let from = if is_open && p.connected(p.input.selecting.at) is .Some(at) { at } else if on.is_empty() { nt.base.NodeId.none() } else { on[0] }
-        let to = p.find_option(n, from, text, now)
-        if to.is_none() { return ByKey.Used }
-        if is_open {
-            p.input.selecting.at = p.doc.handle(to)
-            return ByKey.Used
-        }
-        if p.choose_by_hand(n, to) { ByKey.Changed { select: target } } else { ByKey.Used }
-    }
-    if done is .Some(.Changed { select }) { fire_change(h, select, true) }
-    !((done ?? .Ignored) is .Ignored)
-}
-
-/// `select.showPicker()`. HTMLSelectElement::showPicker.
-priv fn show_select_picker(c: Call) needs { Js, nt.text.Shaper } {
-    let h = c.host
-    let is_active = is_activated(h)
-    let problem = h.page.with() { mut p =>
-        let n = arg_node(p, c.this)
-        if n.is_none() || !p.doc.is_html(n, nt.base.names.SELECT) { return 1u32 }
-        if p.is_disabled(n) { return 2 }
-        if !is_active { return 3 }
-        p.bring_to(.Paint)
-        if p.doc.node(n).flags & nt.dom.CONNECTED == 0 || p.first_fragment(n).is_none() { return 4 }
-        if !p.doc.is_list_box(n) { p.open_picker(n) }
-        0
-    } ?? 1
-    match problem {
-        0 => {
-            spend_activation(h)
-            Js.ret_undefined()
-        }
-        2 => Js.throw_dom("InvalidStateError", "showPicker() cannot be used on immutable controls.")
-        3 => Js.throw_dom("NotAllowedError", "showPicker() requires user activation.")
-        4 => Js.throw_dom("NotSupportedError", "showPicker() requires the select is rendered.")
-        _ => Js.throw_type("Illegal invocation")
-    }
+/// The element that a node is or is in, or none.
+priv fn element_around(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !at.is_none() && p.doc.kind(at) != .Element { at = p.doc.parent_or_host(at) }
+    at
 }

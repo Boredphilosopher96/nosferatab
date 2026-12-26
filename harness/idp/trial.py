@@ -13,6 +13,7 @@ import getpass
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import threading
@@ -36,6 +37,11 @@ def key_exists():
 def remove():
     for name in OURS + ([] if is_mac else ["key"]):
         (folder / name).unlink(missing_ok=True)
+    if is_mac:
+        # The sandbox rules that starts without NOSFERATAB_HOME keep, see docs/sign-ins.md.
+        cache = subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip()
+        if cache:
+            shutil.rmtree(pathlib.Path(cache) / "nosferatab-rules", ignore_errors=True)
     if key_exists():
         subprocess.run(["security", "delete-generic-password", "-s", "nosferatab", "-a", "vault"], capture_output=True)
     left = [n for n in OURS if (folder / n).exists()] + (["the key in the Keychain"] if key_exists() else [])
@@ -84,12 +90,16 @@ def sign_in():
         p.stdin.flush()
         return json.loads(p.stdout.readline() or "{}")
 
+    # A person has a minute to answer macOS. After three, something is wrong, and nothing waits for ever.
+    late = threading.Timer(180, p.kill)
+    late.start()
     ask(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "trial", "version": "1"}})
     p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
     ask(2, "tools/call", {"name": "open", "arguments": {"url": address}})
     said = ask(3, "tools/call", {"name": "sign_in", "arguments": {}})
     p.stdin.close()
     p.wait(20)
+    late.cancel()
     return " ".join(c.get("text", "") for c in said.get("result", {}).get("content", [])) or json.dumps(said)
 
 

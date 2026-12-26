@@ -358,7 +358,7 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 let some = !r.loader.waiting.is_empty()
                 for i in 0..r.jobs.len() {
                     match r.jobs.get(i) {
-                        .Some(.Page { .. }) | .Some(.Script { .. }) | .Some(.Fire { .. }) | .Some(.Web { job: .UrlScript { .. } }) => { some = true }
+                        .Some(.Page { .. }) | .Some(.Script { .. }) | .Some(.Fire { .. }) | .Some(.Web { job: .UrlScript { .. } | .Step { .. } }) => { some = true }
                         _ => {}
                     }
                 }
@@ -366,9 +366,12 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
             }
             if open || waiting == .Some(true) { return false }
             let _ = h.realm({ mut r => r.loader.phase = .Done })
+            // Not after a script has scrolled: ElementFragmentAnchor::DidScroll.
+            go_to_fragment(h, h.page.with({ mut p => p.window().y == 0.0 }) == .Some(true))
             reach(h, .LoadStart)
             reach(h, .Paint)
             set_ready(h, .Complete)
+            load_drawings(h)
             let _ = fire(h, .Window, EVENT, nt.base.names.LOAD, Init {})
             reach(h, .LoadEnd)
             let _ = fire(h, .Window, PAGE_TRANSITION_EVENT, nt.base.names.PAGESHOW, Init {})
@@ -377,7 +380,34 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
     }
 }
 
+/// Tells the `svg` elements of the document that it has loaded, right before the window hears it.
+priv fn load_drawings(h: Host) needs { Js, nt.text.Shaper } {
+    if !(h.realm({ mut r => r.events.is_heard(nt.base.names.LOAD) }) ?? false) { return }
+    let all = h.page.with() { mut p =>
+        let found: Vec<nt.base.NodeRef> = []
+        let at = nt.dom.ROOT
+        while !at.is_none() {
+            if p.doc.kind(at) == .Element && p.doc.node(at).ns == .Svg && p.doc.node(at).name == nt.base.names.SVG { found.push(p.doc.handle(at)) }
+            at = p.doc.next_in(at, nt.dom.ROOT)
+        }
+        found
+    } ?? []
+    for node in all { let _ = fire(h, .Node { node }, EVENT, nt.base.names.LOAD, Init {}) }
+}
+
 priv fn sheets_pending(h: Host) -> bool { h.page.with({ mut p => p.sheets_pending() }) ?? false }
+
+/// Whether the page can't draw yet, so that no frame runs.
+fn frames_are_held(h: Host) -> bool {
+    if h.page.with({ mut p => p.may_hold() }) != .Some(true) { return false }
+    let waiting = h.realm() { mut r =>
+        let out = [w.script.node for w in r.loader.waiting]
+        if r.loader.blocking is .Some(w) { out.push(w.script.node) }
+        for i in 0..r.jobs.len() { if r.jobs.get(i) is .Some(.Script { script }) { out.push(script.node) } }
+        out
+    } ?? []
+    h.page.with({ mut p => p.is_held({ n => waiting.contains(n) }) }) ?? false
+}
 
 priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     let state = h.realm() { mut r =>
@@ -407,7 +437,11 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 while advance_load(h) { }
                 return true
             }
-            .Script { node, line } => { if !run_parsed(h, node, line, false) { return true } }
+            .Script { node, line } => {
+                if !run_parsed(h, node, line, false) { return true }
+                // Chromium's parser gives way between scripts, so what a media element has to do comes before the next one.
+                if h.realm({ mut r => r.jobs.get(0) is .Some(.Web { job: .Step { .. } }) }) == .Some(true) { return true }
+            }
         }
     }
     false
@@ -594,7 +628,7 @@ pub struct LoadResult {
 
 /// Whether the page's load has got there.
 pub fn has_reached(h: Host, until: Until) -> bool {
-    let busy = h.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
+    let busy = h.page.with({ mut p => p.is_loading() || !p.later.is_empty() }) ?? false
     let elsewhere = until == .Idle && (has_letters(h) || workers_are_busy(h))
     h.realm() { mut r =>
         match until {
@@ -668,6 +702,7 @@ pub fn Host.open(move page: nt.page.Page, hosts: Hosts, group: u32) -> Host need
 /// The same for a worker, which has a `duty`.
 fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>) -> Host needs { Js, std.sys.Clock } {
     page.styles.motion.telling = true
+    page.defers_images = true
     let realm = Realm.new(mut page.names, Timeline.new(page.options.virtual_time, std.sys.Clock.now()))
     realm.started_ms = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     let state = WebState.new(page.key)
@@ -691,6 +726,12 @@ pub fn Host.close(h: Host) needs { Js } {
         for w in r.worlds { if w.net.raw != 0 { values.push(w.net) } }
         r.frames.held(mut values)
         for f in r.motion_frames { values.push(f.1) }
+        if std.mem.replace(mut r.touch_maker, .None) is .Some(f) { values.push(f) }
+        if std.mem.replace(mut r.own_event, .None) is .Some(o) { values.push(o.1) }
+        for a in r.media_apis {
+            values.push(a.api)
+            values.push(a.react)
+        }
         r.modules.held(mut values)
         r.observers.held(mut values)
         for i in 0..r.jobs.len() {
@@ -698,6 +739,7 @@ pub fn Host.close(h: Host) needs { Js } {
                 values.push(uncaught.promise)
                 values.push(uncaught.exception.value)
             }
+            if r.jobs.get(i) is .Some(.Web { job: .Step { function, .. } }) { values.push(function) }
         }
         (values, [w.world for w in std.mem.take(mut r.worlds)])
     }

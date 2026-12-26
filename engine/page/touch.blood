@@ -1,0 +1,185 @@
+/// Fingers on the page: where each is, what it began on, and which ways it may scroll. The events are in
+/// `engine/script/touch.blood`. Follows Blink's core/input/pointer_event_manager.cc and
+/// touch_event_manager.cc, and content's touch_action_filter.cc.
+namespace nt.page
+
+/// More than a hand has, for a driver that makes them up.
+pub const MOST_FINGERS: u64 = 16
+
+pub struct Finger {
+    /// The driver's name for it.
+    pub id: u32
+    /// `Touch.identifier`: the lowest number that no other finger has.
+    pub index: u32
+    /// `PointerEvent.pointerId`. Every touch gets another one.
+    pub pointer: u32
+    pub is_primary: bool
+    /// CSS px in the viewport.
+    pub x: f64
+    pub y: f64
+    pub start_x: f64
+    pub start_y: f64
+    pub radius_x: f64
+    pub radius_y: f64
+    pub force: f64
+    pub angle: f64
+    /// Where it began. Its touch events go there until it is lifted.
+    pub target: nt.base.NodeRef
+    /// The same as in [[Input]], for this pointer.
+    pub over: nt.base.NodeRef
+    pub over_gone: bool
+    pub wants_capture: nt.base.NodeRef
+    pub captured: nt.base.NodeRef
+    /// Its `pointerdown` was canceled, so no mouse events follow.
+    pub silenced: bool
+    /// It scrolls, and its pointer events have ended with `pointercancel`.
+    pub is_scrolling: bool
+}
+
+/// What becomes of the fingers' movement.
+@derive(Copy, Eq, Show)
+pub enum Pan {
+    /// Not decided yet.
+    Open
+    Scrolls
+    /// `touch-action` leaves it to the page.
+    Refused
+}
+
+/// One touch of the page, from the first finger down to the last one up, and what outlives it.
+pub struct Touches {
+    pub fingers: Vec<Finger>
+    /// The last `pointerId` that anything got. The mouse has 1.
+    last_pointer: u32
+    pub pan: Pan
+    /// A finger went too far for a tap, or there were several.
+    pub is_long: bool
+    /// `touchstart` was canceled, which ends all that the browser does itself.
+    pub is_kept: bool
+    /// A `touchmove` was not canceled, so the browser no longer waits for scripts.
+    pub is_free: bool
+    /// The pans that `touch-action` allows, as bits.
+    pub allowed: u32
+    /// What the pan scrolls, once something has moved.
+    pub scroller: Option<nt.base.NodeRef>
+    /// The way that the finger went before the pan began, which doesn't scroll, and how far it has scrolled.
+    pub lost: (f64, f64)
+    pub panned: (f64, f64)
+    /// When and where the last tap was, in page ms, and which one in a row.
+    pub tapped_at: f64
+    pub tapped_x: f64
+    pub tapped_y: f64
+    pub taps: u32
+}
+
+pub fn Touches.new() -> Touches {
+    Touches { fingers: [], last_pointer: 1, pan: .Open, is_long: false, is_kept: false, is_free: false, allowed: 0, scroller: .None, lost: (0.0, 0.0), panned: (0.0, 0.0), tapped_at: 0.0, tapped_x: 0.0, tapped_y: 0.0, taps: 0 }
+}
+
+/// A `pointerId` that nothing had before.
+@overflow(wrap) pub fn Touches.new_pointer(mut t: Touches) -> u32 {
+    t.last_pointer = if t.last_pointer >= 0x7fff_fffe { 2 } else { t.last_pointer + 1 }
+    t.last_pointer
+}
+
+pub fn Touches.by_pointer(t: Touches, pointer: u32) -> Option<u64> { t.fingers.find_index({ f => f.pointer == pointer }) }
+
+/// Fingers on something that was removed are over what was around it.
+priv fn lift_removed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId) {
+    if p.input.touch.fingers.is_empty() { return }
+    let left = element_of(p, parent)
+    for i in 0..p.input.touch.fingers.len() {
+        let over = p.input.touch.fingers[i].over
+        if p.doc.resolve(over) is .Some(at) && p.doc.is_within_host(at, node) {
+            p.input.touch.fingers[i].over = if left.is_none() { nothing() } else { p.doc.handle(left) }
+            p.input.touch.fingers[i].over_gone = !left.is_none()
+        }
+    }
+}
+
+pub const PAN_LEFT: u32 = 1
+pub const PAN_RIGHT: u32 = 2
+pub const PAN_UP: u32 = 4
+pub const PAN_DOWN: u32 = 8
+/// Two fingers that pinch or pull the page together.
+pub const PINCH: u32 = 16
+const PAN_ANY: u32 = 15
+const TOUCH_ANY: u32 = PAN_ANY | PINCH
+
+/// What fingers on this element may do: what `touch-action` allows on it and on all around it. For an
+/// axis that something scrolls, only what is inside of that counts. StyleAdjuster's
+/// AdjustEffectiveTouchAction. Styles must be current.
+pub fn Page.pans_from(p: Page, n: nt.base.NodeId) -> u32 {
+    let allowed = TOUCH_ANY
+    let settled: u32 = 0
+    let at = n
+    while !at.is_none() && allowed != 0 {
+        if p.doc.kind(at) == .Element {
+            let style = p.styles.of(at)
+            let b = p.styles.box_of(style)
+            if heeds_touch_action(p, at, b.display) { allowed &= settled | pans_of(p.styles.computed_value(style, nt.css.PropId { raw: nt.css.prop.TOUCH_ACTION }, false)) }
+            if !scrolls_window(p, at) {
+                if b.overflow_x is .Auto | .Scroll { settled |= PAN_LEFT | PAN_RIGHT }
+                if b.overflow_y is .Auto | .Scroll { settled |= PAN_UP | PAN_DOWN }
+            }
+        }
+        at = p.doc.parent_or_host(at)
+    }
+    allowed
+}
+
+/// Whether the `overflow` of this element is about the window: the root's, or else the body's.
+priv fn scrolls_window(p: Page, n: nt.base.NodeId) -> bool {
+    let root = p.root_element()
+    if n == root { return true }
+    if !p.is_html(n, nt.base.names.BODY) || p.doc.node(n).parent != root { return false }
+    let b = p.styles.box_of(p.styles.of(root))
+    b.overflow_x == .Visible && b.overflow_y == .Visible
+}
+
+/// Lines of text, rows and columns, and what is inside a drawing have no `touch-action`.
+priv fn heeds_touch_action(p: Page, n: nt.base.NodeId, display: nt.style.Display) -> bool {
+    match display {
+        .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup | .None | .Contents => false
+        .Inline => {
+            let node = p.doc.node(n)
+            if node.ns == .Svg { return node.parent.is_none() || p.doc.node(node.parent).ns != .Svg }
+            p.is_html(n, nt.base.names.IMG) || p.is_html(n, nt.base.names.CANVAS) || p.is_html(n, nt.base.names.INPUT)
+        }
+        _ => true
+    }
+}
+
+priv fn pans_of(v: nt.css.Value) -> u32 {
+    match v {
+        .Kw(k) => match k.raw {
+            nt.css.kw.AUTO | nt.css.kw.MANIPULATION => TOUCH_ANY
+            nt.css.kw.PINCH_ZOOM => PINCH
+            nt.css.kw.PAN_X => PAN_LEFT | PAN_RIGHT
+            nt.css.kw.PAN_Y => PAN_UP | PAN_DOWN
+            nt.css.kw.PAN_LEFT => PAN_LEFT
+            nt.css.kw.PAN_RIGHT => PAN_RIGHT
+            nt.css.kw.PAN_UP => PAN_UP
+            nt.css.kw.PAN_DOWN => PAN_DOWN
+            _ => 0
+        }
+        .List { items, .. } => {
+            let all: u32 = 0
+            for x in items { all |= pans_of(x) }
+            all
+        }
+        _ => 0
+    }
+}
+
+/// Moves the page under a finger by CSS px, and stays with the scroll container that moved first.
+pub fn Page.pan_by(mut p: Page, dx: f64, dy: f64) needs { nt.text.Shaper } {
+    if p.input.touch.scroller is .Some(k) {
+        if p.connected(k) is .Some(n) { let _ = p.scroll_by(n, dx, dy) }
+        else if p.doc.resolve(k) == .Some(nt.dom.ROOT) { let _ = p.scroll_by(nt.dom.ROOT, dx, dy) }
+        return
+    }
+    if p.input.touch.fingers.is_empty() { return }
+    let .Some(n) = p.connected(p.input.touch.fingers[0].target) else { return }
+    if p.scroll_by_hand(n, dx, dy) && p.scrolls.last is .Some(k) { p.input.touch.scroller = .Some(k) }
+}
