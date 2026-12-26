@@ -1457,10 +1457,16 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   s.getMetrics(&m);
   SkString family;
   f->face->getFamilyName(&family);
-  float x = m.fXHeight;
+  float x = m.fXHeight, x_width = 0;
+  SkGlyphID x_glyph = f->face->unicharToGlyph('x');
+  if (x_glyph) x_width = s.getWidth(x_glyph);
+  // SimpleFontData::PlatformGlyphInit has the average and the widest glyph for the width of text fields.
 #ifdef __APPLE__
-  // SimpleFontData measures the glyph here instead of trusting CoreText.
-  if (SkGlyphID g = x ? f->face->unicharToGlyph('x') : 0) x = -glyph_bounds(s, g).fTop;
+  // It measures the glyph here instead of trusting CoreText.
+  if (x && x_glyph) x = -glyph_bounds(s, x_glyph).fTop;
+  float avg = x_width, max = -1;
+#else
+  float avg = m.fAvgCharWidth ? m.fAvgCharWidth : x_width, max = SkScalarRoundToScalar(m.fXMax - m.fXMin);
 #endif
   // SimpleFontData::NormalizedTypoAscentAndDescent.
   uint8_t t[4];
@@ -1471,7 +1477,7 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   }
   if (up <= 0 || up > all) up = -m.fAscent, all = up + m.fDescent;
   *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
-        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"),
+        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"), avg, max,
         all > 0 ? up / all : 0};
 }
 void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n, float *o) {
