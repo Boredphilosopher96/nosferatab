@@ -644,7 +644,8 @@ void member_called(const v8::FunctionCallbackInfo<Value> &info) {
 // something can change them the getters read them there, which takes a tenth of a call to the host.
 
 // Answers with the node's wrapper. The host makes it if there is none.
-inline bool answer_node(const World &w, uint32_t id, const v8::FunctionCallbackInfo<Value> &info) {
+template <class Info>
+inline bool answer_node(const World &w, uint32_t id, const Info &info) {
   if (!id) { info.GetReturnValue().SetNull(); return true; }
   const auto &all = w.nodes;
   if (id >= all.size() || !all[id]) return false;
@@ -694,6 +695,165 @@ template <char What>
 void near_called(const v8::FunctionCallbackInfo<Value> &info) {
   if (!near_answer<What>(info)) member_called(info);
 }
+// Text of nodes and the members of lists, from the same loan. Names answer with the page's one string for
+// their atom. Other values become a new string each time, in one copy: most are read once, and a string
+// that is kept would have to follow the attribute.
+
+constexpr uint8_t kDoctypeKind = 2, kInstructionKind = 6, kHtmlNs = 0;
+constexpr size_t kMaxAsked = 1024;
+
+inline bool answer_string(const std::vector<v8::Global<v8::String>> &all, uint32_t atom, v8::ReturnValue<Value> rv) {
+  if (atom >= all.size() || all[atom].IsEmpty()) return false;
+  rv.SetNonEmpty(all[atom]);
+  return true;
+}
+Local<v8::String> keep_string(v8::Isolate *iso, std::vector<v8::Global<v8::String>> &all, uint32_t atom, const uint8_t *text, size_t len) {
+  Local<v8::String> s;
+  if (!nt_str(iso, text, len, v8::NewStringType::kInternalized).ToLocal(&s)) return s;
+  if (atom >= all.size()) all.resize(std::max(size_t(atom) + 1, all.size() * 2));
+  all[atom].Reset(iso, s);
+  return s;
+}
+inline bool is_ascii(const uint8_t *s, size_t n) {
+  uint64_t any = 0, w;
+  if (n >= 8) {
+    for (size_t i = 0; i + 8 < n; i += 8) { memcpy(&w, s + i, 8); any |= w; }
+    memcpy(&w, s + n - 8, 8);
+    any |= w;
+  } else {
+    for (size_t i = 0; i < n; i++) any |= s[i];
+  }
+  return !(any & 0x8080808080808080);
+}
+bool answer_text(v8::Isolate *iso, const uint8_t *s, size_t n, v8::ReturnValue<Value> rv) {
+  if (!n) { rv.SetEmptyString(); return true; }
+  Local<v8::String> r;
+  if (n > size_t(v8::String::kMaxLength)) return false;
+  if (!(is_ascii(s, n) ? v8::String::NewFromOneByte(iso, s, v8::NewStringType::kNormal, int(n)) : nt_str(iso, s, n)).ToLocal(&r)) return false;
+  rv.SetNonEmpty(r);
+  return true;
+}
+// The node that a getter or method was called on, or NULL when the host has to answer.
+inline const nt_v8_tree_node *lent_node(const Loan &t, Local<v8::Object> self) {
+  uint32_t v;
+  if (!near(self, &v)) return nullptr;
+  uint32_t id = v & ((1u << kIdBits) - 1);
+  return v >> (kIdBits + kTypeBits) != t.world || id >= t.count ? nullptr : &t.nodes[id];
+}
+inline const nt_v8_attr *attribute(const Loan &t, const nt_v8_tree_node &n, uint32_t name) {
+  const nt_v8_element &e = t.elements[n.data];
+  for (const nt_v8_attr *a = t.attrs + e.at, *end = a + e.count; a != end; a++)
+    if (a->name == name) return a;
+  return nullptr;
+}
+bool answer_attribute(nt_v8_rt *rt, const nt_v8_tree_node &n, const nt_v8_attr &a, v8::ReturnValue<Value> rv) {
+  const Loan &t = rt->loan;
+  // Many elements share few values of `class`, and scripts compare them.
+  if (a.name == rt->class_name && a.len) {
+    auto &all = t.owner->group->names.plain;
+    uint32_t atom = t.elements[n.data].class_name;
+    if (answer_string(all, atom, rv)) return true;
+    Local<v8::String> s = keep_string(rt->iso, all, atom, t.values + a.at, a.len);
+    if (s.IsEmpty()) return false;
+    rv.SetNonEmpty(s);
+    return true;
+  }
+  return answer_text(rt->iso, t.values + a.at, a.len, rv);
+}
+template <char What>
+bool text_answer(const v8::FunctionCallbackInfo<Value> &info) {
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  const Loan &t = rt->loan;
+  const nt_v8_tree_node *n = lent_node(t, info.This());
+  if (!n) return false;
+  bool element = n->kind == kElementKind;
+  switch (What) {
+    case 'M':
+      if (!element && n->kind != kDoctypeKind && n->kind != kInstructionKind) {
+        static const char *const names[] = {"", "#document", "", "", "#text", "#comment", "", "#document-fragment", "#document-fragment"};
+        static_assert(std::size(names) == std::extent_v<decltype(nt_v8_rt::node_names)>);
+        if (n->kind >= std::size(names)) return false;
+        v8::Global<v8::String> &name = rt->node_names[n->kind];
+        if (name.IsEmpty()) name.Reset(rt->iso, literal(rt->iso, names[n->kind]));
+        info.GetReturnValue().SetNonEmpty(name);
+        return true;
+      }
+      [[fallthrough]];
+    case 'G': case 'N': {
+      const Names &all = t.owner->group->names;
+      return answer_string(What != 'N' && element && n->ns == kHtmlNs ? all.upper : all.plain, n->name, info.GetReturnValue());
+    }
+    case 'R': {
+      if (!element) return false;
+      const nt_v8_attr *a = attribute(t, *n, rt->methods[info.Data().As<v8::Uint32>()->Value()].op & 0xffff);
+      if (a) return answer_attribute(rt, *n, *a, info.GetReturnValue());
+      info.GetReturnValue().SetEmptyString();
+      return true;
+    }
+  }
+  return false;
+}
+template <char What>
+void text_called(const v8::FunctionCallbackInfo<Value> &info) {
+  if (!text_answer<What>(info)) member_called(info);
+}
+
+// The place of a name in the table, or of the free row where it belongs.
+Names::Asked &asked_row(Names &all, Local<v8::String> name, int hash) {
+  size_t mask = all.asked.size() - 1, i = uint32_t(hash) & mask;
+  while (!all.asked[i].text.IsEmpty() && (all.asked[i].hash != hash || all.asked[i].text != name)) i = (i + 1) & mask;
+  return all.asked[i];
+}
+// The atom of an attribute's name as a script gives it, or 0. Names in the source are internalized, so
+// that two equal ones are one object, and others can be.
+uint32_t atom_of(v8::Isolate *iso, Names &all, Local<v8::String> name, bool html) {
+  if (all.asked.empty()) return 0;
+  int hash = name->GetIdentityHash();
+  Names::Asked *row = &asked_row(all, name, hash);
+  if (row->text.IsEmpty()) row = &asked_row(all, name->InternalizeString(iso), hash);
+  return row->atom[html];
+}
+// getAttribute and hasAttribute.
+template <bool Has>
+void attribute_called(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  const Loan &t = rt->loan;
+  const nt_v8_tree_node *n = lent_node(t, info.This());
+  if (!info.Length() || !info[0]->IsString()) return member_called(info);
+  Local<v8::String> name = info[0].As<v8::String>();
+  if (n && n->kind == kElementKind) {
+    if (uint32_t atom = atom_of(iso, t.owner->group->names, name, n->ns == kHtmlNs)) {
+      const nt_v8_attr *a = attribute(t, *n, atom);
+      if (Has) return info.GetReturnValue().Set(a != nullptr);
+      if (!a) return info.GetReturnValue().SetNull();
+      if (answer_attribute(rt, *n, *a, info.GetReturnValue())) return;
+    }
+  }
+  rt->asked = name;
+  member_called(info);
+  rt->asked = {};
+}
+
+// Whether the loan has the nodes of this list. `place` is where a node goes in it.
+inline bool has_list(const Loan &t, Local<v8::Object> self) {
+  if (!t.owner || !t.list) return false;
+  using I = v8::internal::Internals;
+  uint32_t v = I::ReadRawField<uint32_t>(v8::internal::ValueHelper::ValueAsAddress(*self), I::kJSAPIObjectWithEmbedderSlotsHeaderSize + I::kEmbedderDataSlotSize * kSelf);
+  return v == t.list_at << 1;
+}
+void length_called(const v8::FunctionCallbackInfo<Value> &info) {
+  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (!has_list(t, info.This())) return member_called(info);
+  info.GetReturnValue().Set(uint32_t(t.list_count));
+}
+void item_called(const v8::FunctionCallbackInfo<Value> &info) {
+  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (!info.Length() || !info[0]->IsUint32() || !has_list(t, info.This())) return member_called(info);
+  uint32_t i = info[0].As<v8::Uint32>()->Value();
+  if (!answer_node(*t.owner, i < t.list_count ? t.list[size_t(i) * t.step] : 0, info)) member_called(info);
+}
+
 // A getter that always answers with the same object, as `style` does. The node's wrapper keeps the object,
 // so the host is asked once.
 void own_called(const v8::FunctionCallbackInfo<Value> &info) {
@@ -725,6 +885,13 @@ v8::FunctionCallback near_callback(char what) {
     NT_NEAR('T'); NT_NEAR('C'); NT_NEAR('D'); NT_NEAR('P'); NT_NEAR('E'); NT_NEAR('F'); NT_NEAR('L'); NT_NEAR('B'); NT_NEAR('A');
     NT_NEAR('f'); NT_NEAR('l'); NT_NEAR('b'); NT_NEAR('a');
 #undef NT_NEAR
+#define NT_TEXT(c) case c: return text_called<c>
+    NT_TEXT('G'); NT_TEXT('N'); NT_TEXT('M'); NT_TEXT('R');
+#undef NT_TEXT
+    case '@': return attribute_called<false>;
+    case '?': return attribute_called<true>;
+    case 'Q': return length_called;
+    case '#': return item_called;
     case 'O': return own_called;
     case 'H': return handler_called;
   }
@@ -768,6 +935,11 @@ bool ask(World *w, const Method &m, const v8::PropertyCallbackInfo<T> &info, con
   return call_host(w, &m, m.op, info.Holder(), reinterpret_cast<v8::ReturnValue<Value> *>(&slot), {}, 0, args, argc, text);
 }
 v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &info) {
+  const Loan &t = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0))->loan;
+  if (has_list(t, info.Holder())) {
+    if (i >= t.list_count) return v8::Intercepted::kNo;
+    if (answer_node(*t.owner, t.list[size_t(i) * t.step], info)) return v8::Intercepted::kYes;
+  }
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_INDEX);
   if (!m) return v8::Intercepted::kNo;
@@ -775,6 +947,30 @@ v8::Intercepted index_get(uint32_t i, const v8::PropertyCallbackInfo<Value> &inf
   Text text;
   nt_v8_arg a{NT_V8_NUMBER, 0, 0, 0, double(i), 0};
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
+}
+// `[...list]` and `Array.from(list)`, for which V8 asks as long as nobody changed how lists iterate.
+void index_list(const v8::PropertyCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<v8::Object> self = info.Holder();
+  auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
+  std::vector<Local<Value>> all;
+  // The first call of the host lends the list. Another follows for each node that has no wrapper yet.
+  for (uint32_t i = 0;; i++) {
+    const Loan &t = rt->loan;
+    Local<Value> v;
+    if (has_list(t, self)) {
+      if (i >= t.list_count) break;
+      uint32_t id = t.list[size_t(i) * t.step];
+      const auto &nodes = t.owner->nodes;
+      if (id && id < nodes.size() && nodes[id]) v = nodes[id]->handle.Get(iso);
+      if (all.empty()) all.reserve(t.list_count);
+    }
+    if (v.IsEmpty() && !self->Get(cx, i).ToLocal(&v)) return;
+    if (v->IsUndefined()) break;
+    all.push_back(v);
+  }
+  info.GetReturnValue().Set(v8::Array::New(iso, all.data(), all.size()));
 }
 v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
@@ -1252,7 +1448,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   }
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, index_list, data));
     proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
   }
   if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
@@ -1536,11 +1732,16 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
   Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, 0};
   if (kind == NT_V8_GETTER && args_len) {
     m.near = char(args[0]);
-    if (args_len != 1 || m.near == 'H' || !near_callback(m.near)) return -1;
+    if (args_len != 1 || strchr("H@?#", m.near) || !near_callback(m.near)) return -1;
     args_len = 0;
+    if (m.near == 'R' && m.name == "className") rt->class_name = op & 0xffff;
   } else if (kind == NT_V8_SETTER && args_len == 1 && args[0] == 'H') {
     m.near = 'H';
     args = reinterpret_cast<const uint8_t *>("o");
+  }
+  if (kind == NT_V8_METHOD && args_len && strchr("@?#", args[0])) {
+    m.near = char(*args++);
+    args_len--;
   }
   bool optional = false;
   for (size_t i = 0; i < args_len && kind != NT_V8_CONSTANT; i++) {
@@ -1596,6 +1797,7 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
     g = std::make_unique<Group>();
     g->id = page->group;
   }
+  if (g->page.page != page->page) g->names = {};  // another page has other atoms
   g->page = *page;
   w->rt = rt;
   w->group = g.get();
@@ -2171,11 +2373,68 @@ void nt_v8_ret_object(nt_v8_rt *rt, nt_v8_object object) {
   v8::HandleScope hs(rt->iso);
   answer_object(rt, wrap(f->world, object));
 }
-void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count) {
-  if (rt->frame) {
-    World *w = rt->frame->world;
-    rt->frame->loan = {nodes, count, w, w->id < kNoWorld ? w->id : UINT32_MAX};
+void nt_v8_lend_tree(nt_v8_rt *rt, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t,
+                     const nt_v8_attr *attrs, size_t, const uint8_t *values, size_t) {
+  if (!rt->frame) return;
+  World *w = rt->frame->world;
+  Loan &t = rt->frame->loan;
+  t.nodes = nodes;
+  t.count = count;
+  t.elements = elements;
+  t.attrs = attrs;
+  t.values = values;
+  t.owner = w;
+  t.world = w->id < kNoWorld ? w->id : UINT32_MAX;
+}
+static void lend_list(nt_v8_rt *rt, const uint32_t *ids, size_t count, uint32_t step) {
+  Frame *f = rt->frame;
+  if (!f || f->self.IsEmpty() || !f->self->IsObject() || !is_wrapper(f->self.As<v8::Object>())) return;
+  const Identity *who = identity(rt->iso, f->self.As<v8::Object>());
+  if (!who) return;
+  static const uint32_t none = 0;
+  f->loan.list = ids ? ids : &none;
+  f->loan.step = step;
+  f->loan.list_count = count;
+  f->loan.list_at = who->at;
+}
+void nt_v8_lend_list(nt_v8_rt *rt, const uint32_t *ids, size_t count) { lend_list(rt, ids, count, 1); }
+void nt_v8_lend_refs(nt_v8_rt *rt, const nt_v8_node *nodes, size_t count) {
+  static_assert(sizeof *nodes == 8 && offsetof(nt_v8_node, id) == 0);
+  lend_list(rt, nodes ? &nodes->id : nullptr, count, 2);
+}
+void nt_v8_ret_name(nt_v8_rt *rt, uint32_t atom, int32_t upper, const uint8_t *text, size_t len) {
+  NT_ANSWER(rt);
+  if (!atom) return f->rv->SetEmptyString();
+  v8::HandleScope hs(rt->iso);
+  Names &all = f->world->group->names;
+  Local<v8::String> s = keep_string(rt->iso, upper ? all.upper : all.plain, atom, text, len);
+  if (!s.IsEmpty()) f->rv->Set(s);
+}
+int32_t nt_v8_wants_name(nt_v8_rt *rt) {
+  if (rt->asked.IsEmpty() || rt->frame->world->group->names.asked_count >= kMaxAsked) return 0;
+  // A name that a script put together may never come again.
+  return rt->asked->InternalizeString(rt->iso) == rt->asked;
+}
+void nt_v8_learn_name(nt_v8_rt *rt, uint32_t atom, int32_t html) {
+  if (rt->asked.IsEmpty()) return;
+  Names &all = rt->frame->world->group->names;
+  if (all.asked_count >= kMaxAsked) return;
+  if (all.asked_count * 2 >= all.asked.size()) {
+    std::vector<Names::Asked> old(std::max(size_t(32), all.asked.size() * 2));
+    old.swap(all.asked);
+    for (Names::Asked &a : old)
+      if (!a.text.IsEmpty()) { v8::HandleScope hs(rt->iso); asked_row(all, a.text.Get(rt->iso), a.hash) = std::move(a); }
   }
+  v8::HandleScope hs(rt->iso);
+  Local<v8::String> name = rt->asked->InternalizeString(rt->iso);
+  int hash = name->GetIdentityHash();
+  Names::Asked &row = asked_row(all, name, hash);
+  if (row.text.IsEmpty()) {
+    row.text.Reset(rt->iso, name);
+    row.hash = hash;
+    all.asked_count++;
+  }
+  row.atom[html != 0] = atom;
 }
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {

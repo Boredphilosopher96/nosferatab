@@ -1,0 +1,183 @@
+/// The attributes of all elements of a document. Each element has one record, its attributes lie side by
+/// side in a second column, and their values in one text. So an element costs no allocation, a walk over
+/// attributes stays in few cache lines, and JavaScript reads all of it in place: see `nt_v8_lend_tree`.
+///
+/// What a change leaves behind stays until half of a column is waste.
+namespace nt.dom
+
+/// An attribute on its way to an element.
+pub struct Attr { pub name: nt.base.Atom, pub value: str }
+
+/// An attribute of an element. [[Doc.value]] has the value. The layout is that of `nt_v8_attr`.
+@derive(Copy)
+@repr(C)
+pub struct Held { pub name: nt.base.Atom, priv at: u32, priv len: u32 }
+
+/// Only elements that have attributes, template contents or a shadow root get one of these. A
+/// doctype keeps its two identifiers as attributes. The layout is that of `nt_v8_element`.
+@derive(Copy)
+@repr(C)
+pub struct Element {
+    /// Where its attributes are among all, and how many.
+    priv at: u32
+    priv count: u32
+    /// The values of `id` and `class`, or none without the attribute. JavaScript and selectors read them most.
+    id: nt.base.Atom
+    class: nt.base.Atom
+    /// The names in `class`, as a row of [[Values]].
+    classes: u32
+    contents: nt.base.NodeId
+    shadow: nt.base.NodeId
+}
+
+fn Element.empty() -> Element {
+    let none = nt.base.NodeId.none()
+    Element { at: 0, count: 0, id: nt.base.Atom.none(), class: nt.base.Atom.none(), classes: 0, contents: none, shadow: none }
+}
+
+/// Where the names of one value of `class` are in `Values.names`.
+@derive(Copy)
+priv struct ClassList { at: u32, len: u32 }
+
+struct Values {
+    held: Vec<Held>
+    words: str
+    /// How much of the two belongs to no element.
+    priv idle: u64
+    priv idle_words: u64
+    /// The names in each value of `class` that the document has met, split once. Elements share few of
+    /// them. Row 0 has none.
+    priv lists: Vec<ClassList>
+    priv names: Vec<nt.base.Atom>
+    priv list_of: std.Map<u32, u32>
+}
+
+/// Less waste than this is not worth the move.
+priv const IDLE_MIN: u64 = 4096
+priv const IDLE_WORDS_MIN: u64 = 1 << 16
+
+fn Values.new() -> Values {
+    Values { held: [], words: "", idle: 0, idle_words: 0, lists: [ClassList { at: 0, len: 0 }], names: [], list_of: std.Map.new() }
+}
+
+@inline fn Values.of(v: Values, e: Element) -> [Held] { v.held[e.at.to_u64()..e.at.to_u64() + e.count.to_u64()] }
+@inline fn Values.text(v: Values, a: Held) -> view str { v.words[a.at.to_u64()..a.at.to_u64() + a.len.to_u64()] }
+
+fn Values.classes(v: Values, row: u32) -> [nt.base.Atom] {
+    let l = v.lists[row.to_u64()]
+    v.names[l.at.to_u64()..l.at.to_u64() + l.len.to_u64()]
+}
+
+/// The place of the attribute among those of the element.
+fn Values.find(v: Values, e: Element, name: nt.base.Atom) -> Option<u64> { v.of(e).find_index({ a => a.name == name }) }
+
+priv fn Values.keep(mut v: Values, name: nt.base.Atom, value: view str) -> Held {
+    let at = v.words.len().to_u32()
+    v.words.push(value)
+    Held { name, at, len: value.len().to_u32() }
+}
+
+/// One more attribute, whose name the element doesn't have yet.
+fn Values.push(mut v: Values, mut e: Element, name: nt.base.Atom, value: view str) {
+    let from = e.at.to_u64()
+    let count = e.count.to_u64()
+    if from + count != v.held.len() {
+        // Others follow, so all of them move to the end.
+        e.at = v.held.len().to_u32()
+        for i in from..from + count {
+            let a = v.held[i]
+            v.held.push(a)
+        }
+        v.idle += count
+    }
+    let made = v.keep(name, value)
+    v.held.push(made)
+    e.count += 1
+}
+
+fn Values.set(mut v: Values, e: Element, i: u64, value: view str) {
+    let at = e.at.to_u64() + i
+    let old = v.held[at]
+    if v.text(old) == value { return }
+    v.idle_words += old.len.to_u64()
+    v.held[at] = v.keep(old.name, value)
+}
+
+fn Values.remove(mut v: Values, mut e: Element, i: u64) {
+    let end = e.at.to_u64() + e.count.to_u64()
+    v.idle_words += v.held[e.at.to_u64() + i].len.to_u64()
+    for k in e.at.to_u64() + i + 1..end { v.held[k - 1] = v.held[k] }
+    v.idle += 1
+    e.count -= 1
+}
+
+/// The element is gone.
+fn Values.drop_all(mut v: Values, e: Element) {
+    v.idle += e.count.to_u64()
+    for i in e.at.to_u64()..e.at.to_u64() + e.count.to_u64() { v.idle_words += v.held[i].len.to_u64() }
+}
+
+/// Leaves out what belongs to no element, once that is more than half.
+@inline fn Values.tidy(mut v: Values, mut elements: Vec<Element>) {
+    if v.idle > IDLE_MIN && v.idle * 2 > v.held.len() || v.idle_words > IDLE_WORDS_MIN && v.idle_words * 2 > v.words.len() { v.pack(mut elements) }
+}
+
+@inline(never)
+priv fn Values.pack(mut v: Values, mut elements: Vec<Element>) {
+    let held = Vec.with_capacity<Held>(v.held.len() - v.idle)
+    let words = std.bytes.Bytes.with_capacity(v.words.len() - v.idle_words)
+    for i in 0..elements.len() {
+        let from = held.len().to_u32()
+        for a in v.of(elements[i]) {
+            held.push(Held { name: a.name, at: words.len().to_u32(), len: a.len })
+            words.push_str(v.text(a))
+        }
+        elements[i].at = from
+    }
+    v.held = move held
+    v.words = words.into_str() ?? ""
+    v.idle = 0
+    v.idle_words = 0
+}
+
+/// Notes what the value of `id` or `class` names.
+fn Values.parse(mut v: Values, mut e: Element, mut names: nt.base.Atoms, name: nt.base.Atom, value: view str) {
+    if name == nt.base.names.ID { e.id = names.intern(value) }
+    if name != nt.base.names.CLASS { return }
+    e.class = names.intern(value)
+    if e.class.is_none() {
+        e.classes = 0
+        return
+    }
+    e.classes = v.list_of.get(e.class.raw) ?? {
+        let at = v.names.len()
+        split_classes(mut names, value, mut v.names)
+        v.lists.push(ClassList { at: at.to_u32(), len: (v.names.len() - at).to_u32() })
+        let row = (v.lists.len() - 1).to_u32()
+        v.list_of.insert(e.class.raw, row)
+        row
+    }
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+fn among(all: [nt.base.Atom], name: nt.base.Atom) -> bool {
+    for a in all { if a == name { return true } }
+    false
+}
+
+/// Appends the names in the value, once each.
+priv fn split_classes(mut names: nt.base.Atoms, value: view str, mut out: Vec<nt.base.Atom>) {
+    let first = out.len()
+    let at: u64 = 0
+    while at < value.len() {
+        while at < value.len() && is_space(value.byte(at)) { at += 1 }
+        let start = at
+        while at < value.len() && !is_space(value.byte(at)) { at += 1 }
+        if at > start {
+            let name: view str = value[start..at]
+            let a = names.intern(name)
+            if !among(out[first..], a) { out.push(a) }
+        }
+    }
+}

@@ -490,6 +490,18 @@ A reference is an index.
 - Ids can go stale. Inside one step they can't, because slots are freed only after the change log is
   drained. Across steps, code holds a `NodeRef`, whose generation is checked.
 
+**Attributes are columns too.** An element with attributes has one 28-byte row in `Doc.elements`. Its attributes
+lie side by side in a second column, 12 bytes each, and their values in one text (`engine/dom/attrs.blood`). So a
+new element needs no allocation, and 100,000 elements with four attributes take 20 MB where they took 36.
+A value that is replaced leaves waste, which goes once it is more than half.
+
+**JavaScript reads these columns in place.** With each answer to a DOM call, the engine lends its nodes, elements,
+attributes and values, and the nodes of a list that the call was about. Until the script calls the engine again
+or ends, nothing can change them, so C++ answers `nextSibling`, `className`, `getAttribute` or `list[i]` alone.
+A member with a letter at `nt.script.Member` can do so. Names of tags and values of `class` are atoms, and
+an atom never gets another text. So C++ keeps one JavaScript string for each atom that a script has read, and drops
+them all with the page. Other values become a new string each time.
+
 **Trees inside trees.** Template contents and shadow roots are separate trees that point to their host
 element, and the host points back. Plain walks (`next_in`, `next_after`) never cross that link, so
 style and layout follow it on purpose. Whatever is about lifetime does cross it: `free`,
