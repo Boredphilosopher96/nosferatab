@@ -42,6 +42,9 @@ typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; }
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
 
+/* One node as the engine keeps it. Links are node ids, and 0 is none. */
+typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
+
 /* One call from a script. `self` is `this`. */
 typedef struct { nt_v8_rt *rt; uint64_t user; uint32_t group, world, op, pad; nt_v8_arg self; } nt_v8_call;
 /* The operation with which V8 asks for the time of day of the page that runs, in ms since 1970. Without
@@ -201,6 +204,10 @@ NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root);
 NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
+/* Beside the answer: the nodes of the call's page, with a node's id as its place. They must stay as they
+ * are until the script that called gives control back, by its next host call or its end. Until then the
+ * getters that nt.script.Member describes as answers about the tree need no host call. */
+NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);
