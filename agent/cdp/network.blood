@@ -12,8 +12,9 @@ priv struct NetworkState {
     offline: bool
     no_cache: bool
     skips_workers: bool
+    skips_policies: bool
 }
-fn NetworkState.new() -> NetworkState { NetworkState { headers: [], user_agent: "", languages: "", platform: "", hints: .None, offline: false, no_cache: false, skips_workers: false } }
+fn NetworkState.new() -> NetworkState { NetworkState { headers: [], user_agent: "", languages: "", platform: "", hints: .None, offline: false, no_cache: false, skips_workers: false, skips_policies: false } }
 
 priv const PAUSED: str = "interception-job-"
 
@@ -36,7 +37,7 @@ priv fn Server.name_of(s: Server, t: u64, request: u64) -> str {
 
 /// Starts or stops the reports, which cost time and memory, by whether some session wants them.
 fn Server.update_observing(mut s: Server) {
-    let wanted = s.sessions.any({ x => x.network || x.fetches })
+    let wanted = s.sessions.any({ x => x.network || x.fetches || x.log })
     if wanted == s.observes { return }
     s.observes = wanted
     if !wanted { s.documents.clear() }
@@ -61,7 +62,7 @@ fn Server.settings(s: Server, t: u64) -> nt.proto.Command {
         for p in x.patterns { patterns.push(nt.proto.NetPattern { url: p.url.clone(), kind: p.kind.clone(), at_response: p.at_response }) }
     }
     .NetSettings {
-        headers: [plain(h) for h in n.headers], user_agent: n.user_agent.clone(), languages: n.languages.clone(), platform: n.platform.clone(), hints: n.hints.clone(), offline: n.offline, no_cache: n.no_cache, skips_workers: n.skips_workers, patterns
+        headers: [plain(h) for h in n.headers], user_agent: n.user_agent.clone(), languages: n.languages.clone(), platform: n.platform.clone(), hints: n.hints.clone(), offline: n.offline, no_cache: n.no_cache, skips_workers: n.skips_workers, skips_policies: n.skips_policies, patterns
         asks_login: s.sessions.any({ x => x.page == s.tabs[t].page && x.asks_login })
     }
 }
@@ -70,7 +71,7 @@ fn Server.settings(s: Server, t: u64) -> nt.proto.Command {
 fn Server.forget_network(mut s: Server, page: u32, fetched: bool) {
     let .Some(t) = s.tab_at(page) else { return }
     let n = s.tabs[t].network
-    let is_set = !n.headers.is_empty() || !n.user_agent.is_empty() || !n.languages.is_empty() || n.offline || n.no_cache || n.skips_workers
+    let is_set = !n.headers.is_empty() || !n.user_agent.is_empty() || !n.languages.is_empty() || n.offline || n.no_cache || n.skips_workers || n.skips_policies
     let is_last = !s.sessions.any({ x => x.page == page })
     if is_last { s.tabs[t].network = NetworkState.new() }
     if fetched || is_last && is_set { s.command(page, s.settings(t)) }
@@ -432,6 +433,7 @@ priv fn timing_json(t: nt.proto.NetTiming, at: f64) -> str {
 
 fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: u32, frame: u32, news: nt.proto.NetNews, blob: [u8]) {
     let page = s.tabs[t].page
+    s.said_at = at
     if news is .Sent { kind: "Document", after: .None, .. } {
         // Only the last ones can still be asked for.
         if s.documents.len() >= 256 {
@@ -451,6 +453,7 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
     let time = "\"timestamp\":$at"
     match news {
         .Sent { url, method, headers, kind, after, wall } => {
+            s.ahead = wall - at
             let hash = url.find("#") ?? url.len()
             let about = if kind == "Document" { quoted(url[0..hash]) } else { quoted(asker) }
             let redirect = ""
@@ -465,12 +468,24 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
         }
         .Wire { headers } => s.emit_network(page, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$id\",\"associatedCookies\":[],\"headers\":${headers_json(headers)},\"connectTiming\":{\"requestTime\":$at}}")
         .Responded { kind, head } => {
+            if head.status >= 400 { s.emit_log(page, "network", "error", "Failed to load resource: the server responded with a status of ${head.status} (${head.reason})", head.url, 0, id) }
             if head.http > 0 { s.emit_extra(page, id, head) }
             s.emit_network(page, "Network.responseReceived", "{\"requestId\":\"$id\",\"loaderId\":\"$loader\",$time,\"type\":\"$kind\",\"response\":${head_json(head, at)},\"hasExtraInfo\":${head.http > 0},\"frameId\":\"$frame\"}")
         }
         .Received { bytes } => s.emit_network(page, "Network.dataReceived", "{\"requestId\":\"$id\",$time,\"dataLength\":$bytes,\"encodedDataLength\":0}")
         .Finished { received } => s.emit_network(page, "Network.loadingFinished", "{\"requestId\":\"$id\",$time,\"encodedDataLength\":$received}")
-        .Failed { kind, reason, canceled } => s.emit_network(page, "Network.loadingFailed", "{\"requestId\":\"$id\",$time,\"type\":\"$kind\",\"errorText\":${quoted(reason)},\"canceled\":$canceled}")
+        .Failed { kind, url, place, line, reason, detail, canceled } => {
+            let is_policy = reason == "csp"
+            let why = if is_policy { "\"errorText\":\"\",\"canceled\":false,\"blockedReason\":\"csp\"" } else { "\"errorText\":${quoted(reason)},\"canceled\":$canceled" }
+            s.emit_network(page, "Network.loadingFailed", "{\"requestId\":\"$id\",$time,\"type\":\"$kind\",$why}")
+            if canceled || is_policy || kind == "Document" { return }
+            let what = match kind { "Fetch" => "fetch", "XHR" => "XMLHttpRequest", "Image" => "image", "Script" => "script", "Stylesheet" => "CSS stylesheet", "Font" => "font", "Media" => "video", _ => "" }
+            if !what.is_empty() && detail.starts_with("Access to ") {
+                s.emit_log(page, "javascript", "error", "Access to $what at ${detail["Access to ".len()..]}", if place.is_empty() { asker } else { place }, line, "")
+            }
+            s.emit_log(page, "network", "error", "Failed to load resource: $reason", url, 0, id)
+        }
+        .Said { source, level, text, url, line } => s.emit_log(page, source, level, text, url, line, "")
         .Socket { what } => {
             let (method, more) = match what {
                 .Opening { url } => ("Created", "\"url\":${quoted(url)},\"initiator\":{\"type\":\"script\"}")
@@ -528,6 +543,17 @@ priv fn Server.emit_extra(mut s: Server, page: u32, id: view str, h: nt.proto.Ne
         text = ",\"headersText\":${quoted(all)}"
     }
     s.emit_network(page, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$id\",\"blockedCookies\":[],\"headers\":${joined_json(h.headers, "\n")},\"resourceIPAddressSpace\":\"Local\",\"statusCode\":${h.status}$text}")
+}
+
+/// A line of the browser's own in the console. Playwright shows it as one of the page's. Sessions hear of what comes
+/// from now on, where Chromium also tells of up to 1000 from before.
+priv fn Server.emit_log(mut s: Server, page: u32, source: str, level: str, text: str, url: str, line: u32, request: str) {
+    if !s.sessions.any({ x => x.page == page && x.log }) { return }
+    let more = if request.is_empty() { "" } else { ",\"networkRequestId\":\"$request\"" }
+    if line > 0 { more.push(",\"lineNumber\":${line - 1}") }
+    let now = (s.said_at + s.ahead) * 1000.0
+    let entry = "{\"entry\":{\"source\":\"$source\",\"level\":\"$level\",\"text\":${quoted(text)},\"timestamp\":$now,\"url\":${quoted(url)}$more}}"
+    for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].log { s.emit(i, "Log.entryAdded", entry) } }
 }
 
 priv fn Server.emit_network(mut s: Server, page: u32, method: view str, params: view str) {

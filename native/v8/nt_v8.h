@@ -321,6 +321,11 @@ NT_API nt_v8_val nt_v8_from_bytes(nt_v8_rt *, uint32_t world, const uint8_t *byt
 NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
 /* An object without properties for which `eval` runs `text`, as it does for a TrustedScript. */
 NT_API nt_v8_val nt_v8_code(nt_v8_rt *, uint32_t world, const uint8_t *text, size_t len);
+/* What `eval`, `Function` and string timers do in this world: with `error` they throw an EvalError that says so,
+   and with `watched` alone nt_v8_code_tried hears of them. */
+NT_API void nt_v8_code_limit(nt_v8_rt *, uint32_t world, const uint8_t *error, size_t len, int32_t watched);
+/* The place of one call since then that such a limit is about, until 0. */
+NT_API int32_t nt_v8_code_tried(nt_v8_rt *, uint32_t world, nt_v8_site *);
 NT_API nt_v8_val nt_v8_from_number(nt_v8_rt *, double);
 NT_API nt_v8_val nt_v8_from_bool(nt_v8_rt *, int32_t);
 NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
