@@ -49,7 +49,30 @@ pub struct Places {
     pub lasts: Vec<Typed>
 }
 
+/// A selector with `key` in a compound for an ancestor of its subject. `on` and `subject` are names that the
+/// element with the key and the subject must have, as [[pack]] writes them.
+@derive(Copy, Eq)
+pub struct Below { pub key: u32, pub on: u32, pub subject: u32 }
+
+/// A name and its kind in one number. 0 is no name.
+fn pack(kind: nt.css.KeyKind, name: nt.base.Atom) -> u32 {
+    let k: u32 = match kind { .Universal => return 0, .Tag => 1, .Class => 2, .Id => 3, .Attr => 4 }
+    k << 29 | name.raw & 0x1fff_ffff
+}
+
+/// The same for a state that comes and goes with input. 0 for others.
+fn pack_state(p: nt.css.Pseudo) -> u32 {
+    let k: u32 = match p { .Hover => 1, .Active => 2, .FocusWithin => 3, .Focus => 4, .FocusVisible => 5, .Target => 6, _ => return 0 }
+    5 << 29 | k
+}
+
+/// Past this many, changes style everything below again.
+priv const MAX_BELOW: u64 = 32768
+
 pub struct Features {
+    /// Sorted by key once [[Features.sort]] has run.
+    priv below: Vec<Below>
+    priv is_sorted: bool
     /// By atom.
     priv classes: Vec<u8>
     priv ids: Vec<u8>
@@ -63,6 +86,7 @@ pub struct Features {
 
 pub fn Features.new() -> Features {
     Features {
+        below: [], is_sorted: true
         classes: [], ids: [], attrs: [], pseudos: [], anchors: [], looks_ahead: false
         places: Places { after_change: 0, later: 0, before_change: 0, earlier: 0, firsts: [], lasts: [] }
     }
@@ -98,6 +122,44 @@ pub fn Features.of_states(f: Features) -> u8 {
     all
 }
 
+fn Features.sort(mut f: Features) {
+    if f.is_sorted { return }
+    f.below.sort_by({ (a: Below, b: Below) -> Ordering => if a.key != b.key { a.key.cmp(b.key) } else if a.on != b.on { a.on.cmp(b.on) } else { a.subject.cmp(b.subject) } })
+    let kept: u64 = 1
+    for i in 1..f.below.len() {
+        if f.below[i] == f.below[kept - 1] { continue }
+        f.below[kept] = f.below[i]
+        kept += 1
+    }
+    f.below.truncate(kept)
+    f.is_sorted = true
+}
+
+/// The selectors in which `key` is above the subject. `None` if they are not all known.
+fn Features.below_of(f: Features, key: u32) -> Option<[Below]> {
+    if !f.is_sorted || key == 0 || f.below.len() >= MAX_BELOW { return .None }
+    let lo: u64 = 0
+    let hi = f.below.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.below[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < f.below.len() && f.below[end].key == key { end += 1 }
+    .Some(f.below.view_of()[lo..end])
+}
+
+/// Notes a name of the compound `on` that is above `subject`.
+priv fn Features.add_below(mut f: Features, key: u32, reach: u8, on: Name, subject: Name) {
+    if reach != REACH_BELOW || key == 0 || f.below.len() >= MAX_BELOW { return }
+    // The name itself may be the one that went. When more went at once, each has its own entry.
+    let holder = pack(on.kind, on.name)
+    let new = Below { key, on: if holder == key { 0 } else { holder }, subject: pack(subject.kind, subject.name) }
+    if !f.below.is_empty() && f.below[f.below.len() - 1] == new { return }
+    f.below.push(new)
+    f.is_sorted = false
+}
+
 /// Adds every selector of a sheet that styles something.
 pub fn Features.add(mut f: Features, sheet: nt.css.Sheet) { f.add_rules(sheet, 0, sheet.rules.len()) }
 
@@ -109,10 +171,10 @@ pub fn Features.is_costly(f: Features) -> bool {
 
 pub fn Features.add_rules(mut f: Features, sheet: nt.css.Sheet, from: u64, to: u64) {
     for r in sheet.rules[from..to] {
-        if r.kind is .Style | .NestedDecls { f.add_list(sheet.selectors, r.selectors, REACH_SELF, ANY, 0) }
+        if r.kind is .Style | .NestedDecls { f.add_list(sheet.selectors, r.selectors, REACH_SELF, ANY, ANY, 0) }
         if r.kind == .Scope {
-            f.add_list(sheet.selectors, r.selectors, REACH_ALL, ANY, 0)
-            f.add_list(sheet.selectors, r.limits, REACH_ALL, ANY, 0)
+            f.add_list(sheet.selectors, r.selectors, REACH_ALL, ANY, ANY, 0)
+            f.add_list(sheet.selectors, r.limits, REACH_ALL, ANY, ANY, 0)
         }
     }
 }
@@ -168,16 +230,18 @@ priv fn has_combinator(set: nt.css.SelectorSet, list: nt.css.List) -> bool {
     false
 }
 
-/// `reach` is the reach of the compound that the list stands in, and `around` its name.
-priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, depth: u32) {
+/// `reach` is the reach of the compound that the list stands in, `around` its name, and `subject` that of the
+/// subject around the list.
+priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, subject: Name, depth: u32) {
     if depth > MAX_LISTS { return }
     for c in list.from..list.to {
         let x = set.complexes[c.to_u64()]
         let here = reach
         let name = name_of(set, x.from, x.to, around)
+        let subject = if reach == REACH_SELF { name } else { subject }
         for i in x.from..x.to {
             let s = set.simples[i.to_u64()]
-            f.add_simple(set, s, here, name, depth)
+            f.add_simple(set, s, here, name, subject, depth)
             if s.flags & nt.css.LAST == 0 { continue }
             if s.comb == .None { continue }
             let is_far = here == REACH_ALL || here == REACH_HAS
@@ -223,18 +287,23 @@ priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.c
     f.anchors.push(new)
 }
 
-priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, depth: u32) {
+priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, subject: Name, depth: u32) {
     match s.kind {
         .Class => {
             mark(mut f.classes, s.name, reach)
+            f.add_below(pack(.Class, s.name), reach, name, subject)
         }
         .Id => {
             mark(mut f.ids, s.name, reach)
+            f.add_below(pack(.Id, s.name), reach, name, subject)
         }
-        .Attr => { mark(mut f.attrs, s.name, reach) }
+        .Attr => {
+            mark(mut f.attrs, s.name, reach)
+            f.add_below(pack(.Attr, s.name), reach, name, subject)
+        }
         .Parent => {
             let list = nt.css.List { from: s.a, to: s.b }
-            f.add_list(set, list, if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }, name, depth + 1)
+            f.add_list(set, list, if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }, name, subject, depth + 1)
         }
         .PseudoClass => {
             let p = s.pseudo
@@ -263,7 +332,8 @@ priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.
                 _ => { }
             }
             if p is .NthChild | .NthLastChild || p != .Has && reach == REACH_HAS && has_combinator(set, list) { inner = REACH_ALL }
-            if !list.is_empty() { f.add_list(set, list, inner, if p == .Has { ANY } else { name }, depth + 1) }
+            if !list.is_empty() { f.add_list(set, list, inner, if p == .Has { ANY } else { name }, subject, depth + 1) }
+            f.add_below(pack_state(p), reach, name, subject)
             for x in mut f.pseudos {
                 if x.pseudo == p {
                     x.reach |= reach
