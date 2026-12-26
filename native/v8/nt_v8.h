@@ -58,6 +58,8 @@ typedef struct { nt_v8_rt *rt; uint64_t user; nt_v8_page page; uint32_t world, o
 typedef int32_t (*nt_v8_host)(const nt_v8_call *call, const nt_v8_arg *args, size_t argc, const uint8_t *text, size_t text_len);
 
 typedef struct { uint64_t used, committed, external; } nt_v8_heap;
+/* A garbage collection that stopped the script. Began and ended so many ns ago; used bytes before and after. */
+typedef struct { uint64_t began, ended, before, after; uint32_t major, pad; } nt_v8_collection;
 /* `value` is what was thrown; the reader drops it. */
 typedef struct {
   nt_v8_val value;
@@ -93,6 +95,8 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
+/* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
+NT_API int32_t nt_v8_take_collection(nt_v8_rt *, nt_v8_collection *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
 /* Who made the current host call: the name of the member, the innermost place in a script, and the
  * nearest caller in another file, if any. Walks the stack, so ask only when it matters. Returns 0 outside of a call. */
