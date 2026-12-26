@@ -25,6 +25,13 @@ int32_t nt_guard_key_keychain(const uint8_t *account, size_t account_len, int32_
 
 /* Makes a folder that only its owner can open, or checks that it is one. */
 int32_t nt_guard_private_dir(const uint8_t *path, size_t path_len);
+/* Reads a file that only we can have written: a plain one with a single name, ours, 0600, in a folder that is
+ * ours and 0700, without following links. NT_GUARD_UNSAFE for any other. */
+int32_t nt_guard_read_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len);
+/* Writes such a file at once, over any that has the name. The folder must be there. */
+int32_t nt_guard_write_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, const uint8_t *data, size_t len);
+/* The folder that the system gives each user for what can be made again. */
+int32_t nt_guard_cache_home(uint8_t *out, size_t out_len, uint64_t *len);
 
 /* Asks on the terminal itself, not on standard input, and shows nothing of what is typed. Writes the
  * number of bytes to `len`. */
