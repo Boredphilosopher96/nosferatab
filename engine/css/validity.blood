@@ -28,9 +28,7 @@ pub fn will_validate(d: nt.dom.Doc, n: nt.base.NodeId) -> bool {
     if input is .Some(t) {
         match t { .Hidden | .Image | .Reset | .Button => { return false }, _ => {} }
     } else if d.is_html(n, nt.base.names.BUTTON) {
-        if d.attr(n, nt.base.names.TYPE) is .Some(v) {
-            if std.text.eq_ignore_ascii_case(v, "button") || std.text.eq_ignore_ascii_case(v, "reset") { return false }
-        }
+        if !is_submit_button(d, n) { return false }
     } else if !d.is_html(n, nt.base.names.SELECT) && !d.is_html(n, nt.base.names.TEXTAREA) { return false }
     let reads_only = input.is_some() || d.is_html(n, nt.base.names.TEXTAREA)
     if reads_only && d.attr(n, nt.base.names.READONLY).is_some() || is_control_disabled(d, n) { return false }
@@ -61,10 +59,12 @@ pub fn validity_of(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> u32 {
     let value = d.value_of(n)
     if value.is_empty() {
         // The user is in the middle of a number, such as `1e`.
-        if t == .Number && !d.shown_text(n).is_empty() { out |= BAD_INPUT }
+        if t == .Number && !d.shown_text(n).is_empty() || d.has_partial_date(n) { out |= BAD_INPUT }
         let asked = d.attr(n, nt.base.names.REQUIRED).is_some() && t != .Range
-        // A disabled or read-only field can't be asked for a value.
-        return if asked && will_validate(d, n) { out | VALUE_MISSING } else { out }
+        // A disabled or read-only field can't be asked for a value, but for a file it can. An `input` in a
+        // `datalist` can't either, but a `textarea` can. HTMLTextAreaElement::ValueMissing.
+        let can = if area { d.attr(n, nt.base.names.READONLY).is_none() && !is_control_disabled(d, n) } else { t == .File || will_validate(d, n) }
+        return if asked && can { out | VALUE_MISSING } else { out }
     }
     if area || has_pattern(t) {
         if d.control(n) is .Some(c) && c.typed {
@@ -99,22 +99,20 @@ priv fn lacks_option(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> bool {
     if d.attr(n, nt.base.names.REQUIRED).is_none() { return false }
     let on = s.selected_options(d, n)
     if on.is_empty() { return true }
-    // The first option of a drop-down asks for a choice when its value is empty.
-    let all = d.options_of(n)
-    on[0] == all[0] && !d.is_list_box(n) && d.node(on[0]).parent == n && d.option_value(on[0]).is_empty()
+    on[0] == d.placeholder_option(n)
 }
 
 /// No button of the group is on, and one of them is required.
 priv fn lacks_radio(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> bool {
     let .Some(name) = d.attr(n, nt.base.names.NAME) else { return false }
     if name.is_empty() || s.is_on(d, n) { return false }
-    let form = form_owner(d, n)
-    let top = n
-    while !d.node(top).parent.is_none() { top = d.node(top).parent }
+    let top = d.tree_root(n)
+    let owners = d.owner_walk(top)
+    let form = owners.owner(d, n)
     let asked = false
     let at = top
     while !at.is_none() {
-        if d.input_type(at) is .Some(t) && t == .Radio && d.attr(at, nt.base.names.NAME) is .Some(other) && other == name && form_owner(d, at) == form {
+        if d.input_type(at) is .Some(t) && t == .Radio && d.attr(at, nt.base.names.NAME) is .Some(other) && other == name && owners.owner(d, at) == form {
             if s.is_on(d, at) { return false }
             if d.attr(at, nt.base.names.REQUIRED).is_some() { asked = true }
         }
@@ -260,8 +258,60 @@ priv fn Steps.count(r: Steps, v: f64) -> f64 {
 
 priv fn Steps.fits(r: Steps, v: f64) -> bool {
     if r.step == 0.0 || v.abs() >= 9007199254740992.0 { return true }
+    if (v - r.base).abs() / 9007199254740992.0 > r.step { return true }
+    if excess(v, r.base, r.step) is .Some(part) { return part <= 5.960464477539063e-8 || part >= 1.0 - 5.960464477539063e-8 }
     let k = r.count(v)
     k == k.floor()
+}
+
+/// A number as Blink's Decimal reads it: digits, and the power of ten that they count.
+@derive(Copy)
+priv struct Digits { value: u64, power: i32, negative: bool }
+
+priv fn digits_of(v: f64) -> Digits {
+    let text = std.text.show(v)
+    let out = Digits { value: 0, power: 0, negative: v < 0.0 }
+    let after_point = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '.' { after_point = true }
+        if c == 'e' || c == 'E' {
+            let from = if i < text.len() && text.byte(i) == '+' { i + 1 } else { i }
+            out.power += ((try std.num.parse_i64(text[from..text.len()])).ok() ?? 0).to_i32()
+            break
+        }
+        // A `f64` shows at most 17 digits, and the zeros of a large one fit too.
+        if c < '0' || c > '9' || out.value > 1_000_000_000_000_000_000 { continue }
+        out.value = out.value * 10 + (c - '0').to_u64()
+        if after_point { out.power -= 1 }
+    }
+    out
+}
+
+/// `d` in units of `10^power`, modulo `m`.
+priv fn units_modulo(d: Digits, power: i32, m: u64) -> u64 {
+    let out = d.value % m
+    for _ in power..d.power { out = out * 10 % m }
+    if d.negative && out != 0 { m - out } else { out }
+}
+
+/// What part of a step is left when full steps go from `base` to `v`, worked out in decimals.
+/// StepRange::StepMismatch. `None` when the numbers are too far apart to be written in one unit.
+priv fn excess(v: f64, base: f64, step: f64) -> Option<f64> {
+    let (a, b, s) = (digits_of(v), digits_of(base), digits_of(step))
+    let power = std.num.min(std.num.min(a.power, b.power), s.power)
+    if a.power - power > 700 || b.power - power > 700 { return .None }
+    let m = s.value
+    for _ in power..s.power {
+        if m > 100_000_000_000_000_000 { return .None }
+        m *= 10
+    }
+    // One more digit must fit into 64 bits.
+    if m == 0 || m > 1_000_000_000_000_000_000 { return .None }
+    let rest = (units_modulo(a, power, m) + m - units_modulo(b, power, m)) % m
+    .Some(rest.to_f64() / m.to_f64())
 }
 
 /// `stepUp(count)` from a value, or `None` when it stays put. InputType::ApplyStep.
@@ -281,6 +331,67 @@ pub fn Steps.moved(r: Steps, from: Option<f64>, count: f64) -> Option<f64> {
     if to < least || to > most || from.is_some() && count < 0.0 && to > v { .None } else { .Some(to) }
 }
 
+/// What a key or a button of the field makes of a number.
+@derive(Copy, Eq, Show)
+pub struct UserStep {
+    /// Set before anything else and without an event, when there was no number.
+    pub first: Option<f64>
+    pub to: Option<f64>
+    /// Whether `beforeinput` comes first. It doesn't for a value from outside of the limits.
+    pub asks: bool
+}
+
+/// One step up or down by the user from a value. InputType::StepUpFromLayoutObject and its ApplyStep.
+pub fn Steps.by_user(r: Steps, from: Option<f64>, count: f64) -> UserStep {
+    let is_any = r.step == 0.0
+    let s = if is_any { Steps { step: 1.0, ..r } } else { r }
+    let most = r.max ?? 1.7976931348623157e308
+    let least = r.min ?? -1.7976931348623157e308
+    let out = UserStep { first: .None, to: .None, asks: true }
+    let v = from ?? std.num.min(std.num.max(0.0, least - s.step * count), most - s.step * count)
+    if from.is_none() { out.first = .Some(v) }
+    if count > 0.0 && v < least || count < 0.0 && v > most { return UserStep { to: .Some(if count > 0.0 { least } else { most }), asks: false, ..out } }
+    if least > most || (if count > 0.0 { v >= most } else { v <= least }) || s.base - s.step == s.base { return out }
+    let to = v + count * s.step
+    if !is_any && !s.fits(v) {
+        let k = s.count(v)
+        to = s.base + (if count < 0.0 { k.floor() + count + 1.0 } else { k.ceil() + count - 1.0 }) * s.step
+    }
+    if to < least { to = s.base + s.count(least).ceil() * s.step }
+    if to > most { to = s.base + s.count(most).floor() * s.step }
+    if count < 0.0 && v < to || count > 0.0 && v > to { out } else { UserStep { to: .Some(to), ..out } }
+}
+
+// Ticks
+
+/// The `datalist` that a slider names. HTMLInputElement::DataList.
+pub fn slider_list(d: nt.dom.Doc, names: nt.base.Atoms, n: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    if d.input_type(n) != .Some(.Range) { return .None }
+    let id = d.attr(n, nt.base.names.LIST)?
+    if id.is_empty() { return .None }
+    let name = names.find(id)?
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if d.kind(at) == .Element && d.id_name(at) == name { return if d.is_html(at, nt.base.names.DATALIST) { .Some(at) } else { .None } }
+        at = d.next_in(at, nt.dom.ROOT)
+    }
+    .None
+}
+
+/// The values that a slider marks, in the order of the options. RangeInputType::UpdateTickMarkValues.
+pub fn slider_ticks(d: nt.dom.Doc, n: nt.base.NodeId, list: nt.base.NodeId) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let r = steps_of(d, n, .Range)
+    let at = d.next_in(list, list)
+    while !at.is_none() {
+        if d.is_html(at, nt.base.names.OPTION) && !is_control_disabled(d, at) && nt.dom.parse_number(d.option_value(at)) is .Some(v) {
+            if v >= (r.min ?? v) && v <= (r.max ?? v) && r.fits(v) { out.push(v) }
+        }
+        at = d.next_in(at, list)
+    }
+    out
+}
+
 // Messages
 
 /// What Chromium says about the control, empty when it is valid or isn't validated.
@@ -290,13 +401,13 @@ pub fn validation_message(d: nt.dom.Doc, s: States, n: nt.base.NodeId) -> str {
     let flags = validity_of(d, s, n)
     let t = d.input_type(n) ?? .Text
     if flags == 0 { return "" }
-    if flags & BAD_INPUT != 0 { return "Please enter a number." }
+    if flags & BAD_INPUT != 0 { return if t == .Number { "Please enter a number." } else { "Please enter a valid value. The field is incomplete or has an invalid date." } }
     if flags & VALUE_MISSING != 0 {
         if d.is_html(n, nt.base.names.SELECT) { return "Please select an item in the list." }
         return match t {
             .Checkbox => "Please check this box if you want to proceed."
             .Radio => "Please select one of these options."
-            .File => "Please select a file."
+            .File => if d.attr(n, nt.base.names.MULTIPLE).is_some() { "Please select one or more files." } else { "Please select a file." }
             _ => "Please fill out this field."
         }
     }

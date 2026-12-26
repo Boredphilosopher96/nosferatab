@@ -18,18 +18,47 @@ pub struct Matcher {
     /// to hang a browser come here. Report it, since the page may then look different in Chromium.
     pub gave_up: bool
     priv anchor: nt.base.NodeId
+    /// The part of a control that the rule is for.
+    priv part: nt.base.Atom
     priv depth: u32
     priv fuel: u32
+    /// What [[fuel]] was at the start of the question, and what costly questions may still use together.
+    priv given: u32
+    priv spare: u32
     /// 16 entries, or none yet.
     priv nth: Vec<NthEntry>
     /// 256 entries, or none yet.
     priv memo: Vec<Memo>
+    priv radios: RadioGroups
+    /// The element that a scoped rule was last asked about, after its ancestors from the top.
+    priv line: Vec<nt.base.NodeId>
+    /// One for each `@scope` rule asked about, and where each is by sheet and rule.
+    priv scopes: Vec<Scope>
+    priv scope_at: Map<u64, u32>
 }
+
+/// The roots of an `@scope` rule for every element of [[Matcher.line]]: an element has those of its
+/// parent, less those that it is a limit of or that the scope around them ends for, and itself if it
+/// starts the scope. Asked about in document order, elements share the work for their ancestors.
+priv struct Scope {
+    levels: Vec<ScopeLevel>
+    /// Places in the line, the outermost first.
+    roots: Vec<u32>
+}
+
+/// The roots for one element, `from..to` in [[Scope.roots]]. No later level begins before `to`, unless it
+/// has the same roots.
+@derive(Copy)
+priv struct ScopeLevel { node: nt.base.NodeId, from: u32, to: u32 }
 
 /// How deep [[match_from]] may recurse, and how often it may run for one question. `&` lets a short
 /// sheet name a selector of exponential size.
 priv const MAX_MATCH_DEPTH: u32 = 1024
 priv const MAX_FUEL: u32 = 1 << 22
+/// What every question may use, and how much more the questions to one matcher may use together. So a
+/// page can't hang the browser with many elements that each ask for just less than too much.
+priv const FREE_FUEL: u32 = 1 << 12
+priv const SPARE_FUEL: u32 = 1 << 23
 
 /// The position of the last element asked about, by parent and question. The next question is
 /// mostly about its next sibling.
@@ -37,10 +66,10 @@ priv const MAX_FUEL: u32 = 1 << 22
 priv struct NthEntry { parent: nt.base.NodeId, node: nt.base.NodeId, scope: nt.base.NodeId, question: u64, index: u32 }
 
 @derive(Copy, Eq)
-priv enum About { Nothing, Has, Parent, ScopeRoot }
+priv enum About { Nothing, Has, Parent }
 
-/// An answer about one node: `:has()` for selector `id`, `&` for the list that starts at `id`, or
-/// whether the node is a root of the `@scope` rule `id`. `scope` is what it depends on besides.
+/// An answer about one node: `:has()` for selector `id`, or `&` for the list that starts at `id`. `scope`
+/// is what it depends on besides.
 @derive(Copy)
 priv struct Memo { about: About, found: bool, sheet: u32, id: u32, node: nt.base.NodeId, scope: nt.base.NodeId }
 
@@ -51,9 +80,17 @@ priv enum Outcome { Matches, FailsHere, FailsSiblings, FailsEverywhere }
 pub fn Matcher.new(doc: view nt.dom.Doc, names: view nt.base.Atoms, states: view States, quirks: bool) -> Matcher {
     let none = nt.base.NodeId.none()
     Matcher {
-        doc, names, states, quirks, scope: none, owner: none, gave_up: false, anchor: none, depth: 0, fuel: 0
-        nth: [], memo: []
+        doc, names, states, quirks, scope: none, owner: none, gave_up: false, anchor: none, part: nt.base.Atom.none(), depth: 0, fuel: 0, given: 0, spare: SPARE_FUEL
+        nth: [], memo: [], radios: RadioGroups.new(doc, names.key()), line: [], scopes: [], scope_at: Map.new()
     }
+}
+
+/// Begins a question.
+@inline priv fn refuel(mut m: Matcher) {
+    let used = m.given - m.fuel
+    if used > FREE_FUEL { m.spare -= std.num.min(m.spare, used - FREE_FUEL) }
+    m.given = std.num.min(FREE_FUEL + m.spare, MAX_FUEL)
+    m.fuel = m.given
 }
 
 priv fn memo_slot(about: About, id: u32, n: nt.base.NodeId) -> u64 {
@@ -81,13 +118,15 @@ pub fn Matcher.has_focus(m: Matcher, n: nt.base.NodeId) -> bool { n == m.states.
 /// pseudo-element that it names. `sheet` is any number that tells `set` from the other sets this
 /// matcher sees.
 pub fn Matcher.matches(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> bool {
-    m.fuel = MAX_FUEL
+    refuel(mut m)
     match_one(mut m, set, sheet, i, n)
 }
 
 priv fn match_one(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.base.NodeId) -> bool {
-    let from = set.complexes[i.to_u64()].from.to_u64()
-    if set.complexes[i.to_u64()].to.to_u64() == from + 1 {
+    let x = set.complexes[i.to_u64()]
+    if x.pseudo != .None { m.part = if x.pseudo == .FileSelectorButton { nt.base.names.WEBKIT_FILE_UPLOAD_BUTTON } else { x.pseudo_arg } }
+    let from = x.from.to_u64()
+    if x.to.to_u64() == from + 1 {
         if is_simple(m, set.simples[from], n) is .Some(known) { return known }
         if set.simples[from].kind == .Attr { return match_attr(m, set, set.simples[from], n) }
     }
@@ -96,7 +135,7 @@ priv fn match_one(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, n: nt.ba
 
 /// Whether `n` matches any selector of a list, apart from those with a pseudo-element.
 pub fn Matcher.matches_any(mut m: Matcher, set: SelectorSet, sheet: u32, l: List, n: nt.base.NodeId) -> bool {
-    m.fuel = MAX_FUEL
+    refuel(mut m)
     match_list(mut m, set, sheet, l, n)
 }
 
@@ -154,7 +193,7 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
     while true {
         let s = set.simples[at]
         // With a default namespace, a compound without a type ends with one for the element.
-        let ok = if on_part && s.kind != .Universal { match_part(set, s) } else { is_simple(m, s, here) ?? match_simple(mut m, set, sheet, s, here) }
+        let ok = if on_part && s.kind != .Universal { match_part(m, set, s, n) } else { is_simple(m, s, here) ?? match_simple(mut m, set, sheet, s, here) }
         if !ok { return .FailsHere }
         if s.kind == .PseudoElement { on_part = true }
         at += 1
@@ -206,20 +245,26 @@ priv fn match_compounds(mut m: Matcher, set: SelectorSet, sheet: u32, i: u64, n:
 }
 
 /// Matches what follows a pseudo-element, as in `::-webkit-scrollbar-thumb:hover`. It is about the
-/// pseudo-element and not about the element it belongs to. Nothing tracks the state of
-/// pseudo-elements yet, so they are all enabled, and never hovered, pressed or focused. They have no
+/// pseudo-element `m.part` and not about the element it belongs to. Only parts of controls can be hovered
+/// or pressed, and only the fields of a date can have focus. All are enabled. They have no
 /// pseudo-elements of their own either, so `li::before::marker` must not match the marker of the `li`.
-priv fn match_part(set: SelectorSet, s: Simple) -> bool {
+priv fn match_part(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -> bool {
     if s.kind != .PseudoClass { return false }
     match s.pseudo {
+        .Hover => m.states.is_part_hovered(n, m.part)
+        .Active => m.states.is_part_active(n, m.part)
         .Enabled => true
+        .Focus | .FocusWithin => m.states.is_part_focused(n, m.part)
+        .FocusVisible => m.states.is_part_focused(n, m.part) && m.states.focus_visible
+        // Style resolution checks the look of the control, which no selector can see.
+        .Internal => s.name == nt.base.names.INTERNAL_SHADOW_HOST_HAS_NON_AUTO_APPEARANCE
         .Is | .Where | .Not => {
             let any = false
             for i in s.a..s.b {
                 let x = set.complexes[i.to_u64()]
                 let all = true
                 for j in x.from..x.to {
-                    if !match_part(set, set.simples[j.to_u64()]) { all = false }
+                    if !match_part(m, set, set.simples[j.to_u64()], n) { all = false }
                 }
                 if all { any = true }
             }
@@ -233,8 +278,12 @@ priv fn same_text(m: Matcher, a: nt.base.Atom, b: nt.base.Atom) -> bool {
     std.text.eq_ignore_ascii_case(m.names.text(a), m.names.text(b))
 }
 
-priv fn in_namespace(have: nt.dom.Ns, want: u32) -> bool {
+priv fn in_namespace(m: Matcher, n: nt.base.NodeId, have: nt.dom.Ns, want: u32) -> bool {
     if want == NS_ANY { return true }
+    if want >= NS_NEVER {
+        let own = m.doc.spelling(n).uri
+        return have == .Other && (if want == NS_NEVER { own.is_none() } else { own.raw == want - NS_FOREIGN })
+    }
     want == NS_HTML && have == .Html || want == NS_SVG && have == .Svg || want == NS_MATHML && have == .MathMl
 }
 
@@ -242,11 +291,11 @@ priv fn match_simple(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n:
     match s.kind {
         .Tag => {
             let node = m.doc.node(n)
-            if s.b != NS_ANY && !in_namespace(node.ns, s.b) { return false }
+            if s.b != NS_ANY && !in_namespace(m, n, node.ns, s.b) { return false }
             // `foreignObject` keeps its case in the tree.
-            node.name == s.name || node.ns != .Html && same_text(m, node.name, s.name)
+            node.name == s.name || node.ns != .Html && !m.doc.is_xml(n) && same_text(m, node.name, s.name)
         }
-        .Universal => in_namespace(m.doc.node(n).ns, s.b)
+        .Universal => in_namespace(m, n, m.doc.node(n).ns, s.b)
         .Id => {
             let id = m.doc.id_name(n)
             id == s.name || m.quirks && same_text(m, id, s.name)
@@ -297,8 +346,34 @@ priv fn find_attr(m: Matcher, s: Simple, n: nt.base.NodeId, html: bool) -> Optio
 }
 
 priv fn match_attr(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -> bool {
-    let html = m.doc.node(n).ns == .Html
+    if s.a != ATTR_PLAIN { return match_foreign_attr(m, set, s, n) }
+    let html = m.doc.node(n).ns == .Html || m.doc.is_xml(n)
     let .Some(value) = find_attr(m, s, n, html) else { return false }
+    match_value(set, s, value, html && !m.doc.is_xml(n))
+}
+
+/// `[a|b]` and `[*|b]`.
+priv fn match_foreign_attr(m: Matcher, set: SelectorSet, s: Simple, n: nt.base.NodeId) -> bool {
+    let fold = m.doc.node(n).ns == .Html && !m.doc.is_xml(n)
+    for a in m.doc.attrs(n) {
+        let (local, uri) = foreign_name(m, n, a.name)
+        if s.a != ATTR_ANY && (uri.is_none() || uri.raw + NS_FOREIGN != s.a) { continue }
+        if (local == s.name || !m.doc.is_xml(n) && same_text(m, local, s.name)) && match_value(set, s, a.value, fold) { return true }
+    }
+    false
+}
+
+/// The local name and the namespace of an attribute. The HTML parser puts `xlink:href` on SVG in one
+/// without saying so.
+priv fn foreign_name(m: Matcher, n: nt.base.NodeId, name: nt.base.Atom) -> (nt.base.Atom, nt.base.Atom) {
+    let none = nt.base.Atom.none()
+    let parts = nt.dom.attr_name(m.doc.node(n).ns, m.names.text(name))
+    if parts.uri == "" { return (name, none) }
+    // The selector has these names too, if they are the same.
+    (m.names.find(parts.local) ?? none, m.names.find(parts.uri) ?? none)
+}
+
+priv fn match_value(set: SelectorSet, s: Simple, value: view str, html: bool) -> bool {
     let op = s.flags & OP_MASK
     if op == OP_EXISTS { return true }
     let fold = s.flags & FOLD != 0 || html && s.flags & FOLD_HTML != 0
@@ -364,8 +439,15 @@ priv fn match_pseudo(mut m: Matcher, set: SelectorSet, sheet: u32, s: Simple, n:
             let step = nth.step.to_i64()
             if step == 0 { d == 0 } else { d % step == 0 && d / step >= 0 }
         }
-        _ => match_state(m, s, n)
+        _ => match_state(mut m, s, n)
     }
+}
+
+/// Whether two elements have the same name in the same namespace, as `:nth-of-type()` compares them.
+priv fn same_kind(doc: nt.dom.Doc, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
+    let x = doc.node(a)
+    let y = doc.node(b)
+    x.name == y.name && x.ns == y.ns && (x.ns != .Other || doc.spelling(a).uri == doc.spelling(b).uri)
 }
 
 /// Whether a sibling of the same type comes before `n`, or after it.
@@ -374,7 +456,7 @@ priv fn has_twin(m: Matcher, n: nt.base.NodeId, before: bool) -> bool {
     let at = if before { me.prev } else { me.next }
     while !at.is_none() {
         let o = m.doc.node(at)
-        if o.kind == .Element && o.name == me.name && o.ns == me.ns { return true }
+        if o.kind == .Element && same_kind(m.doc, n, at) { return true }
         at = if before { o.prev } else { o.next }
     }
     false
@@ -390,7 +472,7 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
     let none = nt.base.NodeId.none()
     if m.nth.len() == 0 { m.nth = Vec.filled(16, NthEntry { parent: none, node: none, scope: none, question: 0, index: 0 }) }
     let known = m.nth[slot]
-    let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && !known.node.is_none() && (!typed || m.doc.node(known.node).ns == me.ns)
+    let hit = known.question == question && known.parent == me.parent && known.scope == m.scope && !known.node.is_none() && (!typed || same_kind(m.doc, known.node, n))
     let count: u32 = 1
     let at = if from_end { me.next } else { me.prev }
     let found = false
@@ -407,13 +489,13 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
             }
             if back.is_none() { break }
             let o = m.doc.node(back)
-            if o.kind == .Element && counts(mut m, set, sheet, back, me, of, typed) { steps += 1 }
+            if o.kind == .Element && counts(mut m, set, sheet, back, n, of, typed) { steps += 1 }
             back = o.prev
         }
     }
     while !found && !at.is_none() {
         let o = m.doc.node(at)
-        if o.kind == .Element && counts(mut m, set, sheet, at, me, of, typed) {
+        if o.kind == .Element && counts(mut m, set, sheet, at, n, of, typed) {
             if hit && !from_end && at == known.node {
                 count += known.index
                 break
@@ -426,10 +508,9 @@ priv fn position_of(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.Nod
     count
 }
 
-priv fn counts(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.NodeId, me: nt.dom.Node, of: List, typed: bool) -> bool {
+priv fn counts(mut m: Matcher, set: SelectorSet, sheet: u32, n: nt.base.NodeId, me: nt.base.NodeId, of: List, typed: bool) -> bool {
     if typed {
-        let o = m.doc.node(n)
-        return o.name == me.name && o.ns == me.ns
+        return same_kind(m.doc, me, n)
     }
     of.is_empty() || match_list(mut m, set, sheet, of, n)
 }
@@ -476,7 +557,7 @@ priv fn search(mut m: Matcher, set: SelectorSet, sheet: u32, i: u32, anchor: nt.
 /// is the number of steps from the scope's root down to `n`, which the cascade compares, or
 /// `u32.MAX` outside any scope. [[Matcher.scope]] plays no part: a sheet has its own scopes.
 pub fn Matcher.matches_rule(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: u32, n: nt.base.NodeId) -> Option<u32> {
-    m.fuel = MAX_FUEL
+    refuel(mut m)
     let outer = m.scope
     m.scope = nt.base.NodeId.none()
     let r = match_rule(mut m, s, sheet, rule, i, n)
@@ -487,26 +568,50 @@ pub fn Matcher.matches_rule(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: 
 priv fn match_rule(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, i: u32, n: nt.base.NodeId) -> Option<u32> {
     let scope = scope_around(s, rule)
     if scope == NO_RULE { return if match_one(mut m, s.selectors, sheet, i, n) { .Some(std.u32.MAX) } else { .None } }
-    // Without limits an answer about scopes holds for every element below.
-    let subject = nt.base.NodeId.none()
-    let at = scope
-    while at != NO_RULE {
-        if !s.rules[at.to_u64()].limits.is_empty() { subject = n }
-        at = scope_around(s, at)
-    }
-    let steps: u32 = 0
-    let root = n
-    while !root.is_none() {
-        if in_scope(mut m, s, sheet, scope, root, subject) {
-            m.scope = root
-            let ok = match_one(mut m, s.selectors, sheet, i, n)
-            m.scope = nt.base.NodeId.none()
-            if ok { return .Some(steps) }
-        }
-        root = parent_element(m, root)
-        steps += 1
+    stand_on(mut m, n)
+    let .Some(at) = roots_of(mut m, s, sheet, scope) else { return .None }
+    let last = m.line.len() - 1
+    let level = m.scopes[at].levels[last]
+    // The nearest root is the one that counts.
+    let k = level.to.to_u64()
+    while k > level.from.to_u64() {
+        k -= 1
+        if !spend(mut m) { return .None }
+        let root = m.scopes[at].roots[k]
+        m.scope = m.line[root.to_u64()]
+        let ok = match_one(mut m, s.selectors, sheet, i, n)
+        m.scope = nt.base.NodeId.none()
+        if ok { return .Some(last.to_u32() - root) }
     }
     .None
+}
+
+/// Uses one step for work that isn't a selector's. False when there is none left.
+priv fn spend(mut m: Matcher) -> bool {
+    if m.fuel == 0 {
+        m.gave_up = true
+        return false
+    }
+    m.fuel -= 1
+    true
+}
+
+/// Makes `n` the end of the line. The next element is mostly a child, or a sibling of an ancestor.
+priv fn stand_on(mut m: Matcher, n: nt.base.NodeId) {
+    let len = m.line.len()
+    if len > 0 && m.line[len - 1] == n { return }
+    let parent = parent_element(m, n)
+    while len > 0 && m.line[len - 1] != parent { len -= 1 }
+    m.line.truncate(len)
+    if len == 0 {
+        let at = parent
+        while !at.is_none() {
+            m.line.push(at)
+            at = parent_element(m, at)
+        }
+        m.line.reverse()
+    }
+    m.line.push(n)
 }
 
 priv fn scope_around(s: Sheet, rule: u32) -> u32 {
@@ -515,39 +620,76 @@ priv fn scope_around(s: Sheet, rule: u32) -> u32 {
     at
 }
 
-/// Whether `root` is a root of `@scope` rule `rule`, with `subject` above the limits of this scope and
-/// of those around it. No subject is given when there are no limits. Recursion is as deep as rules
-/// nest, which the parser limits.
-priv fn in_scope(mut m: Matcher, s: Sheet, sheet: u32, rule: u32, root: nt.base.NodeId, subject: nt.base.NodeId) -> bool {
-    if recall(m, .ScopeRoot, sheet, rule, root, subject) is .Some(known) { return known }
-    let saved = m.scope
+/// The place of the `@scope` rule `rule` in [[Matcher.scopes]], with its roots for the whole line. None
+/// when that costs too much. Recursion is as deep as rules nest, which the parser limits.
+priv fn roots_of(mut m: Matcher, s: Sheet, sheet: u32, rule: u32) -> Option<u64> {
+    let key = sheet.to_u64() << 32 | rule.to_u64()
+    let at = (m.scope_at.get(key) ?? m.scopes.len().to_u32()).to_u64()
+    if at == m.scopes.len() {
+        m.scope_at.insert(key, at.to_u32())
+        m.scopes.push(Scope { levels: [], roots: [] })
+    }
+    let len = m.line.len()
+    // Two lines that share an element share all above it.
+    let known = std.num.min(m.scopes[at].levels.len(), len)
+    while known > 0 && m.scopes[at].levels[known - 1].node != m.line[known - 1] { known -= 1 }
+    if known == len { return .Some(at) }
     let r = s.rules[rule.to_u64()]
     let around = scope_around(s, rule)
-    let ok = false
-    if around == NO_RULE { ok = starts_scope(mut m, s, sheet, r, root) } else {
-        let up = root
-        while !up.is_none() && !ok && m.fuel > 0 {
-            m.fuel -= 1
-            if in_scope(mut m, s, sheet, around, up, subject) {
-                m.scope = up
-                ok = starts_scope(mut m, s, sheet, r, root)
-                m.scope = saved
+    let outer: Option<u64> = .None
+    if around != NO_RULE {
+        outer = roots_of(mut m, s, sheet, around)
+        if outer.is_none() { return .None }
+    }
+    m.scopes[at].levels.truncate(known)
+    let end = if known == 0 { 0u32 } else { m.scopes[at].levels[known - 1].to }
+    m.scopes[at].roots.truncate(end.to_u64())
+    for i in known..len {
+        let node = m.line[i]
+        let start = m.scopes[at].roots.len().to_u32()
+        let above = if i == 0 { ScopeLevel { node, from: 0, to: 0 } } else { m.scopes[at].levels[i - 1] }
+        let begins = false
+        if outer is .Some(o) {
+            let l = m.scopes[o].levels[i]
+            // A scope ends where the one around it does. As in Blink, that is where no root of that one is left
+            // above the element, even if others of its roots ended before.
+            if l.from == l.to || m.scopes[o].roots[l.from.to_u64()] == i.to_u32() { above = ScopeLevel { node, from: start, to: start } }
+            for k in l.from..l.to {
+                if begins || !spend(mut m) { break }
+                m.scope = m.line[m.scopes[o].roots[k.to_u64()].to_u64()]
+                begins = starts_scope(mut m, s, sheet, r, node)
             }
-            up = parent_element(m, up)
+            m.scope = nt.base.NodeId.none()
+        } else { begins = starts_scope(mut m, s, sheet, r, node) }
+        if !r.limits.is_empty() {
+            for k in above.from..above.to {
+                if !spend(mut m) { break }
+                let root = m.scopes[at].roots[k.to_u64()]
+                if !is_limit(mut m, s, sheet, r, root, node) { m.scopes[at].roots.push(root) }
+            }
+            begins = begins && !is_limit(mut m, s, sheet, r, i.to_u32(), node)
+        } else if begins {
+            for k in above.from..above.to { m.scopes[at].roots.push(m.scopes[at].roots[k.to_u64()]) }
         }
-        if m.fuel == 0 { m.gave_up = true }
-    }
-    if ok && !r.limits.is_empty() {
-        m.scope = root
-        let at = subject
-        while ok && !at.is_none() {
-            ok = !match_list(mut m, s.selectors, sheet, r.limits, at)
-            if at == root { break }
-            at = parent_element(m, at)
+        if begins { m.scopes[at].roots.push(i.to_u32()) }
+        if m.fuel == 0 {
+            m.gave_up = true
+            m.scopes[at].roots.truncate(start.to_u64())
+            return .None
         }
-        m.scope = saved
+        let to = m.scopes[at].roots.len().to_u32()
+        let same = !begins && (r.limits.is_empty() || to - start == above.to - above.from)
+        if same { m.scopes[at].roots.truncate(start.to_u64()) }
+        m.scopes[at].levels.push(if same { ScopeLevel { node, from: above.from, to: above.to } } else { ScopeLevel { node, from: start, to } })
     }
-    remember(mut m, .ScopeRoot, sheet, rule, root, subject, ok)
+    .Some(at)
+}
+
+/// Whether element `n` is a limit of the scope of `r` that starts at place `root` of the line.
+priv fn is_limit(mut m: Matcher, s: Sheet, sheet: u32, r: Rule, root: u32, n: nt.base.NodeId) -> bool {
+    m.scope = m.line[root.to_u64()]
+    let ok = match_list(mut m, s.selectors, sheet, r.limits, n)
+    m.scope = nt.base.NodeId.none()
     ok
 }
 
@@ -575,7 +717,7 @@ pub fn Ancestors.pop(mut f: Ancestors, doc: nt.dom.Doc, names: nt.base.Atoms, n:
 /// `linearGradient`, are not.
 @inline pub fn tag_key(doc: nt.dom.Doc, names: nt.base.Atoms, n: nt.base.NodeId) -> nt.base.Atom {
     let node = doc.node(n)
-    if node.ns == .Html { node.name } else { lower_name(names, node.name) }
+    if node.ns == .Html || doc.is_xml(n) { node.name } else { lower_name(names, node.name) }
 }
 
 priv fn lower_name(names: nt.base.Atoms, name: nt.base.Atom) -> nt.base.Atom {

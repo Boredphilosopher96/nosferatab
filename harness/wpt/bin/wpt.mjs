@@ -49,8 +49,6 @@ async function run(tests, name) {
   let count = 0, said = 0;
   try {
     const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds,
-      // Tests give up shortly before the runner does, so that they still report what they know.
-      scale: reference ? 1 : Math.max(0.1, (seconds - 1) / 10),
       jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
     await runner.all(tests, (test, result) => {
       results[test.url] = result;
@@ -75,7 +73,9 @@ else if (command === 'fetch') { fetchTests(); console.log(ROOT); }
 else if (command === 'run') {
   fetchTests();
   const name = opt.chromium ? 'chromium' : 'nosferatab';
-  const results = await run(pick(listTests(dirs)), name);
+  // Only what Chromium passes counts, so the rest need not run when that is known.
+  const theirs = opt.chromium ? {} : load('chromium');
+  const results = await run(pick(listTests(dirs)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length), name);
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(file(name), JSON.stringify({ ...load(name), ...results }));
 } else if (command === 'table' || command === 'failures') {
