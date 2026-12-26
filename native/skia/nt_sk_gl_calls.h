@@ -229,7 +229,7 @@ bool plain_call(Context &c, uint32_t op, const uint32_t *a, size_t words) {
     case 58: gl.ClearStencil(integer(a[0])); return true;  // clearStencil
     case 59: gl.ColorMask(flag(a[0]), flag(a[1]), flag(a[2]), flag(a[3])); return true;  // colorMask
     case 60: gl.CompileShader(c.name(6, a[0])); return true;  // compileShader
-    case 61: if (Reading r(c); true) gl.CopyTexImage2D(a[0], integer(a[1]), a[2], integer(a[3]), integer(a[4]), integer(a[5]), integer(a[6]), integer(a[7])); return true;  // copyTexImage2D
+    case 61: c.hold_texture(a[0], a[1], a[5], a[6], 4); if (Reading r(c); true) gl.CopyTexImage2D(a[0], integer(a[1]), a[2], integer(a[3]), integer(a[4]), integer(a[5]), integer(a[6]), integer(a[7])); return true;  // copyTexImage2D
     case 62: if (Reading r(c); true) gl.CopyTexSubImage2D(a[0], integer(a[1]), integer(a[2]), integer(a[3]), integer(a[4]), integer(a[5]), integer(a[6]), integer(a[7])); return true;  // copyTexSubImage2D
     case 63: gl.CullFace(a[0]); return true;  // cullFace
     case 64: gl.DepthFunc(a[0]); return true;  // depthFunc

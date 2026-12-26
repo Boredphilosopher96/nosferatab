@@ -45,6 +45,7 @@ constexpr size_t kMostWaiting = size_t(256) << 20;   // bytes of calls that the 
 constexpr size_t kMostNames = size_t(1) << 22;       // objects of one context
 constexpr size_t kMostShader = size_t(4) << 20;      // bytes of one shader
 constexpr size_t kMostAnswer = size_t(1) << 30;
+constexpr size_t kMostHeld = size_t(2) << 30;       // bytes of all pictures, textures and buffers in the process
 constexpr auto kPatience = std::chrono::seconds(10);  // for one list of calls
 
 struct Context;
@@ -80,6 +81,9 @@ struct Context {
   GLuint placed = 0;  // the program whose uniforms are in `places`, by location with their types, and how often it was linked then
   uint32_t placed_links = 0;
   std::unordered_map<GLint, GLenum> places;
+  // Bytes of what the page made, by kind and name, then by target and level, for the limit on all of them.
+  std::unordered_map<uint64_t, std::unordered_map<uint32_t, size_t>> held;
+  size_t held_bytes = 0;
   Answer answer;
   bool broken = false;             // seen by the thread alone
   std::atomic<bool> lost{false};   // seen by everybody
@@ -89,6 +93,10 @@ struct Context {
     if (id >= names.size() || kinds[id] != kind) { broken = true; return 0; }
     return names[id];
   }
+  ~Context();
+  void hold(uint32_t kind, GLuint name, uint32_t part, size_t bytes);
+  void let_go(uint32_t kind, GLuint name);
+  void hold_texture(GLenum target, uint32_t level, uint32_t w, uint32_t h, size_t pixel);
   void before_draw();
   void clear(GLbitfield mask);
   void bind_back();
@@ -125,6 +133,34 @@ struct {
 void Context::bind_back() { gl_bind(smooth ? drawing.many : drawing.plain[drawing.back]); }
 
 // Undoes changes to state that scripts can see.
+// Memory. OpenGL says nothing about how much there is, so this counts what pages ask for. A context that asks for
+// more than there may be is lost, as in Chromium when its GPU process runs out.
+std::atomic<size_t> all_held{0};
+Context::~Context() { all_held -= held_bytes; }
+void Context::let_go(uint32_t kind, GLuint name) {
+  const auto it = held.find(uint64_t(kind) << 32 | name);
+  if (it == held.end()) return;
+  size_t bytes = 0;
+  for (const auto &part : it->second) bytes += part.second;
+  held.erase(it);
+  held_bytes -= bytes;
+  all_held -= bytes;
+}
+void Context::hold(uint32_t kind, GLuint name, uint32_t part, size_t bytes) {
+  if (!name) return;
+  size_t &now = held[uint64_t(kind) << 32 | name][part];
+  held_bytes += bytes - now;
+  all_held += bytes - now;
+  now = bytes;
+  if (all_held > kMostHeld) broken = true;
+}
+void Context::hold_texture(GLenum target, uint32_t level, uint32_t w, uint32_t h, size_t pixel) {
+  GLint name = 0;
+  gl.GetIntegervRobustANGLE(target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_CUBE_MAP, 1, nullptr, &name);
+  // More than ANGLE takes is an error, and holds nothing.
+  if (w > 1 << 14 || h > 1 << 14 || level > 14) return;
+  hold(4, GLuint(name), target << 4 | level, size_t(w) * h * pixel);
+}
 struct Bindings {
   GLint texture = 0, renderbuffer = 0;
   Bindings() {
@@ -139,6 +175,9 @@ struct Bindings {
 bool Context::make(int w, int h) {
   Bindings before;
   unmake();
+  // Two pictures, their samples, and depth.
+  hold(8, 1, 0, size_t(w) * size_t(h) * 4 * (2 + (smooth ? 4 : 0) + (depth || stencil ? (smooth ? 4 : 1) : 0)));
+  if (broken) return false;
   Drawing &d = drawing;
   d.w = w;
   d.h = h;
@@ -498,7 +537,7 @@ void remove(Context &c, uint32_t kind, uint32_t id) {
   const GLuint name = c.name(kind, id);
   if (!name) return;
   switch (kind) {
-    case 1: gl.DeleteBuffers(1, &name); break;
+    case 1: gl.DeleteBuffers(1, &name); c.let_go(1, name); break;
     case 2:
       gl.DeleteFramebuffers(1, &name);
       if (c.bound == name) {
@@ -507,8 +546,8 @@ void remove(Context &c, uint32_t kind, uint32_t id) {
         c.apply_tests();
       }
       break;
-    case 3: gl.DeleteRenderbuffers(1, &name); break;
-    case 4: gl.DeleteTextures(1, &name); break;
+    case 3: gl.DeleteRenderbuffers(1, &name); c.let_go(3, name); break;
+    case 4: gl.DeleteTextures(1, &name); c.let_go(4, name); break;
     case 5: gl.DeleteProgram(name); c.placed = 0; break;
     case 6: gl.DeleteShader(name); break;
     case 7: gl.DeleteVertexArraysOES(1, &name); break;
@@ -571,6 +610,12 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
       return true;
     case kOpBufferData:  // target, usage, whether there are bytes, how many
       if (n < 4 || (a[2] ? !(bytes = tail(a, n, 4, &len)) : (n != 4))) return false;
+      {
+        GLint into = 0;
+        gl.GetIntegervRobustANGLE(a[0] == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING : GL_ELEMENT_ARRAY_BUFFER_BINDING, 1, nullptr, &into);
+        hold(1, GLuint(into), 0, a[3]);
+        if (broken) return true;
+      }
       gl.BufferData(a[0], GLsizeiptr(a[3]), a[2] ? bytes : nullptr, a[1]);
       return true;
     case kOpBufferSubData:
@@ -581,6 +626,8 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
       if (!(bytes = tail(a, n, 11, &len))) return false;
       Upload u;
       if (!prepare(u, a[0], integer(a[4]), integer(a[5]), a[7], a[8], a[9], bytes, len)) return false;
+      hold_texture(a[1], a[2], a[4], a[5], std::max(layout_of(a[7], a[8]).bytes, 4u));
+      if (broken) return true;
       Alignment tight(u.tight, a[9]);
       gl.TexImage2DRobustANGLE(a[1], integer(a[2]), integer(a[3]), integer(a[4]), integer(a[5]), integer(a[6]), a[7], a[8], GLsizei(u.size), u.data);
       return true;
@@ -595,6 +642,8 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
     }
     case kOpCompressedImage:
       if (!(bytes = tail(a, n, 7, &len))) return false;
+      hold_texture(a[0], a[1], uint32_t(len), 1, 1);
+      if (broken) return true;
       gl.CompressedTexImage2D(a[0], integer(a[1]), a[2], integer(a[3]), integer(a[4]), integer(a[5]), GLsizei(len), bytes);
       return true;
     case kOpCompressedSubImage:
@@ -681,6 +730,12 @@ bool Context::by_hand(uint32_t op, const uint32_t *a, size_t n) {
       return true;
     case kOpRenderbufferStorage:
       if (n != 4) return false;
+      {
+        GLint into = 0;
+        gl.GetIntegervRobustANGLE(GL_RENDERBUFFER_BINDING, 1, nullptr, &into);
+        if (a[2] <= 1 << 14 && a[3] <= 1 << 14) hold(3, GLuint(into), 0, size_t(a[2]) * a[3] * (a[1] == 0x8814 || a[1] == 0x881A ? 16 : 4));
+        if (broken) return true;
+      }
       gl.RenderbufferStorage(a[0], a[1], integer(a[2]), integer(a[3]));
       return true;
     case kOpIsEnabled: if (n != 1) return false; answer_number(*this, gl.IsEnabled(a[0])); return true;
@@ -971,6 +1026,13 @@ uint32_t nt_sk_gl_open(uint32_t w, uint32_t h, uint32_t attributes) {
     if (c->egl == EGL_NO_CONTEXT || !m.enter(*c)) return;
     for (const char *e : {"GL_ANGLE_framebuffer_multisample", "GL_ANGLE_framebuffer_blit", "GL_OES_rgb8_rgba8", "GL_EXT_texture_storage"}) gl.RequestExtensionANGLE(e);
     *made = c->make(int(w), int(h)) && gl.GetError() == GL_NO_ERROR;
+    if (!*made) {
+      c->unmake();
+      m.current = nullptr;
+      egl.MakeCurrent(m.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      egl.DestroyContext(m.display, c->egl);
+      return;
+    }
     gl.Viewport(0, 0, GLsizei(w), GLsizei(h));
     gl.Scissor(0, 0, GLsizei(w), GLsizei(h));
   }, 0, true);

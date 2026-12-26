@@ -147,6 +147,8 @@ def add(m, where):
         call = "c.clear(a[0]);"
     if name in READS:
         call = f"if (Reading r(c); true) {call}"
+    if name == "copyTexImage2D":
+        call = "c.hold_texture(a[0], a[1], a[5], a[6], 4); " + call
     cases.append(f"    case {number}: {before}{call} return true;  // {name}")
     counts.append((number, len(args)))
     return "    " + " ".join(line) + " },"
