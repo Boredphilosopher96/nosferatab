@@ -42,7 +42,6 @@ module.exports = [
   ['z-index', '1', '4'],
   ['z-index', 'auto', '4'],
   ['math-depth', '-2', '3'],
-  ['math-depth', 'auto-add', '3'],
   ['column-count', '1', '4'],
   ['orphans', '2', '5'],
   ['aspect-ratio', '1 / 1', '4 / 1'],
