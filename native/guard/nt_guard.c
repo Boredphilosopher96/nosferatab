@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +22,6 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <sys/event.h>
 #include <sys/ptrace.h>
 #include <sys/sysctl.h>
@@ -353,8 +353,9 @@ int32_t nt_guard_open_own(const uint8_t *folder, size_t folder_len, const uint8_
 int32_t nt_guard_write_own(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, const uint8_t *data, size_t len) {
   char *folder = text(folder_text, folder_len), *name = text(name_text, name_len), *draft = NULL;
   int result = NT_GUARD_FAILED, dir = open_private(folder);
-  /* As the sandbox lets drafts be called. */
-  if (asprintf(&draft, "%s.blood-tmp-%ld-0", name, (long)getpid()) < 0) abort();
+  /* As the sandbox lets drafts be called. Two threads can write the same file. */
+  static _Atomic unsigned drafts;
+  if (asprintf(&draft, "%s.blood-tmp-%ld-%u", name, (long)getpid(), atomic_fetch_add(&drafts, 1)) < 0) abort();
   if (dir >= 0) {
     /* One is left behind when a program of the same number was stopped here. */
     unlinkat(dir, draft, 0);

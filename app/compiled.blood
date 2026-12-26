@@ -17,6 +17,8 @@ priv const PIECES_MAX: u64 = 512
 /// More than any script that is worth it. A larger recording is left out.
 priv const NOTE_MAX: u64 = 64 << 20
 priv const NOTES_MAX: u64 = 4096
+/// All notes of a run together, since they are in memory at once.
+priv const ALL_NOTES_MAX: u64 = 512 << 20
 
 /// One script's bytecode.
 struct Piece { key: [u8; 32], code: Vec<u8> }
@@ -101,22 +103,25 @@ fn read_pack(secret: [u8], build: view str, tag: u32, bytes: [u8]) -> Vec<Piece>
     out
 }
 
-priv fn compiled_dir() -> str needs { std.sys.Env, std.sys.Fs, nt.guard.Native } fails { DataError } { "${data_dir()?}/compiled" }
+/// Makes nothing: a browser that finds no file and `--clear` leave no traces.
+priv fn compiled_place() -> str needs { std.sys.Env } fails { DataError } { "${data_place()?}/compiled" }
 
 /// Not the key of the vault: any program that runs as this person can read this one, and the
 /// Keychain would ask for each test run.
 priv fn compiled_secret(dir: view str, create: bool) -> Vec<u8> needs { nt.guard.Native } fails { nt.guard.GuardError } { nt.guard.root_key(.File("$dir/key"), create)? }
 
 /// Prepares a browser for compiled scripts, if its environment asks for that, before the doors close.
-/// Answers the folder that it has to write into, or an empty name.
-fn open_compiled() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, nt.guard.Native, nt.v8.Native } {
+/// Answers the folder that it has to write into, or an empty name. `is_personal` for a browser with a profile or
+/// secrets: sign-in pages put tokens into scripts, so nothing of its pages is kept.
+fn open_compiled(is_personal: bool) -> str needs { std.sys.Env, std.sys.Stdio, nt.guard.Native, nt.v8.Native } {
     let notes = std.sys.Env.var(RECORD_VARIABLE) ?? ""
     if !notes.is_empty() {
+        if is_personal { return "" }
         nt.v8.record_code(notes)
         return notes
     }
     if std.sys.Env.var(COMPILED_VARIABLE) != .Some("1") { return "" }
-    let dir = (try compiled_dir()).ok() ?? ""
+    let dir = (try compiled_place()).ok() ?? ""
     let opened: Result<(), nt.guard.GuardError> = try {
         let secret = compiled_secret(dir, false)?
         let f = nt.guard.open_own(dir, PACK_NAME, PACK_HEAD + PIECES_MAX * nt.v8.CODE_ENTRY)?
@@ -145,28 +150,40 @@ fn note_scripts(runtime: nt.v8.Runtime) needs { nt.v8.Native, nt.guard.Native } 
     }
 }
 
-priv fn read_note(folder: view str, name: view str) -> Option<nt.v8.Recorded> needs { nt.guard.Native } {
-    let got: Result<Vec<u8>, nt.guard.GuardError> = try {
-        let size = nt.guard.open_own(folder, name, 0)?
-        nt.guard.close_own(size)
-        if size.len > NOTE_MAX { fail nt.guard.GuardError.Failed }
-        nt.guard.read_own(folder, name, size.len)?
-    }
-    let .Ok(bytes) = move got else { return .None }
-    (try std.json.decode<nt.v8.Recorded>(std.text.from_utf8(bytes) ?? "")).ok()
-}
-
-/// What all browsers of a run noted, one for each script, with the functions of all of them.
-fn read_notes(folder: view str) -> (Vec<nt.v8.Recorded>, u64) needs { std.sys.Fs, nt.guard.Native } {
-    let out: Vec<nt.v8.Recorded> = []
-    let keys: Vec<[u8; 32]> = []
+/// What the browsers of a run noted, as it is, and how many notes were too large or damaged. No byte of it is
+/// looked at here, because the process isn't in its sandbox yet.
+fn take_notes(folder: view str) -> (Vec<Vec<u8>>, u64) needs { std.sys.Fs, nt.guard.Native } {
+    let out: Vec<Vec<u8>> = []
     let left_out: u64 = 0
-    let seen: u64 = 0
+    let room = ALL_NOTES_MAX
     for f in (try std.sys.Fs.list(folder.to_owned())).ok() ?? [] {
         if !f.name.ends_with(".json") { continue }
-        seen += 1
-        let .Some(r) = (if seen > NOTES_MAX { Option<nt.v8.Recorded>.None } else { read_note(folder, f.name) }) else {
-            left_out += 1
+        let got: Result<Vec<u8>, nt.guard.GuardError> = try {
+            let note = nt.guard.open_own(folder, f.name, 0)?
+            nt.guard.close_own(note)
+            if out.len() == NOTES_MAX || note.len > std.num.min(NOTE_MAX, room) { fail nt.guard.GuardError.Failed }
+            nt.guard.read_own(folder, f.name, note.len)?
+        }
+        match move got {
+            .Ok(bytes) => {
+                room -= bytes.len()
+                out.push(move bytes)
+            }
+            .Err(_) => { left_out += 1 }
+        }
+    }
+    (out, left_out)
+}
+
+/// One note for each script, with the functions of all, and how many were damaged.
+fn join_notes(notes: [Vec<u8>]) -> (Vec<nt.v8.Recorded>, u64) {
+    let out: Vec<nt.v8.Recorded> = []
+    let keys: Vec<[u8; 32]> = []
+    let damaged: u64 = 0
+    for bytes in notes {
+        let read: Result<nt.v8.Recorded, std.json.Bad> = try std.json.decode<nt.v8.Recorded>(std.text.from_utf8(bytes) ?? "")
+        let .Ok(r) = move read else {
+            damaged += 1
             continue
         }
         let key = nt.v8.code_key(r.source, r.is_module)
@@ -181,7 +198,7 @@ fn read_notes(folder: view str) -> (Vec<nt.v8.Recorded>, u64) needs { std.sys.Fs
             }
         }
     }
-    (out, left_out)
+    (out, damaged)
 }
 
 pub enum CompileArgs { Run(Vec<str>), Clear }
@@ -189,7 +206,7 @@ pub enum CompileArgs { Run(Vec<str>), Clear }
 priv fn run_compile(a: CompileArgs) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nt.guard.Native, nt.v8.Native, HostSymbol }
 {
-    let got: Result<str, DataError> = try compiled_dir()
+    let got: Result<str, DataError> = try compiled_place()
     let dir = match move got {
         .Ok(d) => d
         .Err(e) => {
@@ -208,6 +225,7 @@ priv fn run_compile(a: CompileArgs) -> u8
     let made: Result<Vec<u8>, nt.guard.GuardError> = try {
         if id.is_empty() { fail nt.guard.GuardError.Failed }
         nt.guard.private_dir(folder)?
+        if (try data_dir()) is .Err(_) { fail nt.guard.GuardError.Failed }
         nt.guard.private_dir(dir)?
         compiled_secret(dir, true)?
     }
@@ -216,19 +234,21 @@ priv fn run_compile(a: CompileArgs) -> u8
         return 1
     }
     let code = run_noting(command, folder)
-    let (notes, left_out) = read_notes(folder)
+    let (taken, left_out) = take_notes(folder)
     // They have the sources of the app.
     let _ = try std.sys.Fs.remove_tree(folder)
-    if left_out > 0 { std.sys.Stdio.eprintln("nosferatab: $left_out scripts are left out, because what the browser noted about them is damaged or too large") }
-    if notes.is_empty() {
+    if taken.is_empty() {
         std.sys.Stdio.eprintln("nosferatab: nothing to compile. The command started no nosferatab with scripts of 16 kB or more, or it stopped the browser without closing it")
         return code
     }
-    // From here on foreign text is compiled, though none of it runs.
-    if !confine_keeper(dir) { return 1 }
-    let old = (try nt.guard.read_own(dir, PACK_NAME, PACK_MAX)).ok() ?? []
     let s = Scripting.open()
+    // Starts V8, which then has its memory for code before the doors close.
     let (build, tag) = (nt.v8.code_build(), nt.v8.code_tag())
+    // From here on foreign text is read and compiled, though none of it runs.
+    if !confine_compiler(dir) { return 1 }
+    let (notes, damaged) = join_notes(taken)
+    if left_out + damaged > 0 { std.sys.Stdio.eprintln("nosferatab: ${left_out + damaged} notes are left out, because they are damaged or too large") }
+    let old = (try nt.guard.read_own(dir, PACK_NAME, PACK_MAX)).ok() ?? []
     let pieces: Vec<Piece> = []
     let size: u64 = 0
     for n in notes {

@@ -41,6 +41,8 @@ page('one')
 const plain = opens({}, 'one')
 assert(!fs.existsSync(home), 'without being asked it keeps nothing')
 assert.match(opens(use, 'one').stderr, refusal)
+assert.equal(run({}, ['compile', '--clear']).status, 0)
+assert(!fs.existsSync(home), 'looking for the file makes no folder')
 
 const made = run({}, ['compile', '--', program, ...capture])
 assert.equal(made.status, 0, made.stderr)

@@ -46,7 +46,8 @@ hash is its name.
 
 What is left: V8's parser reads foreign text in the compile command. That is the same parser that every page
 reaches, without any script that runs, so an attack would need an error in parsing alone. On macOS the
-command enters the keeper's kind of sandbox before that, with its own folder as the only one.
+command enters a sandbox before it looks at the first byte of a note. It has one folder there, `compiled`, and
+no network.
 
 ## The file
 
@@ -78,6 +79,11 @@ Whatever is wrong, the script is compiled as usual. A file for another build is 
 The file stays under 64 MB. New entries come first, and old ones stay behind them until the room is used up.
 The notes lie in a private folder among the temporary files, and are deleted before anything is compiled. If
 the command is killed, that folder stays. It holds the app's sources.
+
+**Secrets in scripts.** A page can put a token into a large inline script. Then the token is a string in the
+bytecode, readable for this user and their programs, until `--clear` or until newer entries push it out.
+Browsers with a profile or with secrets from the vault, `login` among them, never note anything, because sign-in
+pages do this often and a profile promises to be encrypted. They do use what others compiled.
 
 `tools/compiled-test.mjs` checks the command, a changed app, and damaged files.
 
