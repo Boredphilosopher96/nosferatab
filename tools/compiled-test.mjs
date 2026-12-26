@@ -39,11 +39,14 @@ const use = { NOSFERATAB_COMPILED: '1' }
 
 page('one')
 const plain = opens({}, 'one')
-assert(!fs.existsSync(home), 'without being asked it keeps nothing')
+// The home folder itself can be there: on macOS each start keeps its sandbox rules in it.
+const place = path.dirname(pack)
+assert(!fs.existsSync(place), 'without being asked it keeps nothing')
 assert.match(opens(use, 'one').stderr, refusal)
 assert.equal(run({}, ['compile', '--clear']).status, 0)
-assert(!fs.existsSync(home), 'looking for the file makes no folder')
+assert(!fs.existsSync(place), 'looking for the file makes no folder')
 
+// On macOS the command ends with 1 if it could still connect from its sandbox.
 const made = run({}, ['compile', '--', program, ...capture])
 assert.equal(made.status, 0, made.stderr)
 assert.match(made.stderr, /compiled 1 scripts to \d+ kB/)

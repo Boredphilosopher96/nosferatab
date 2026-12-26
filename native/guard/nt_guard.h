@@ -79,6 +79,8 @@ int32_t nt_guard_use_grant(const uint8_t *token, size_t token_len);
 int32_t nt_guard_system_build(uint8_t *out, size_t out_len, uint64_t *len);
 /* Asks the sandbox of this process, without trying: 0 looks up a system service, 1 reads and 2 writes a
  * file, 3 starts a program, and 4 is whether there is any sandbox. */
+/* Tries to connect, and says whether the system forbids it. */
+int32_t nt_guard_has_no_network(void);
 int32_t nt_guard_is_denied(int32_t what, const uint8_t *name, size_t name_len);
 /* Where a file really is, without links. */
 int32_t nt_guard_real_path(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len);

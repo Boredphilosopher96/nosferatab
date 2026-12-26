@@ -47,7 +47,7 @@ hash is its name.
 What is left: V8's parser reads foreign text in the compile command. That is the same parser that every page
 reaches, without any script that runs, so an attack would need an error in parsing alone. On macOS the
 command enters a sandbox before it looks at the first byte of a note. It has one folder there, `compiled`, and
-no network.
+no network. It tries to connect from inside, and compiles nothing if that isn't forbidden.
 
 ## The file
 

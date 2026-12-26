@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -770,6 +771,19 @@ int32_t nt_guard_system_build(uint8_t *out, size_t out_len, uint64_t *len) {
   (void)out, (void)out_len;
   return NT_GUARD_UNSUPPORTED;
 #endif
+}
+
+int32_t nt_guard_has_no_network(void) {
+  /* Really tried, on this machine only: nobody listens on port 1, and to connect for UDP sends nothing. */
+  struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(1), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  const int kinds[] = {SOCK_STREAM, SOCK_DGRAM};
+  for (int i = 0; i < 2; i++) {
+    int fd = socket(AF_INET, kinds[i], 0);
+    int denied = (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0) && (errno == EPERM || errno == EACCES);
+    if (fd >= 0) close(fd);
+    if (!denied) return 0;
+  }
+  return 1;
 }
 
 int32_t nt_guard_is_denied(int32_t what, const uint8_t *name_text, size_t name_len) {
