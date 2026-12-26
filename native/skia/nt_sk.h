@@ -20,7 +20,8 @@ typedef struct { float ascent, descent, leading, x_height, cap_height, underline
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
-typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
+typedef struct { int32_t x, y, w, h; float scale;
+                 uint32_t frame; /* of nt_sk_frame_open, or 0 */ } nt_sk_tile;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
@@ -75,6 +76,13 @@ NT_API void nt_sk_page_close(uint32_t page);
 /* Bytes of the pixels that stay. */
 NT_API size_t nt_sk_image_kept(void);
 
+/* What the tiles of one picture share. `area` is the whole picture, `rows` the height of its strips
+ * or 0 when it is drawn in tiles, and `limit_ms` how long drawing may take
+ * from now on, or 0. Tiles that name the frame must lie inside `area`, and must be of the same list. When the
+ * time is over, they return 0 with nothing sure about their pixels. The list must stay until the close, which
+ * answers whether the time was over. */
+NT_API uint32_t nt_sk_frame_open(const uint8_t *list, size_t len, const nt_sk_tile *area, uint32_t rows, uint32_t limit_ms);
+NT_API int32_t nt_sk_frame_close(uint32_t frame);
 /* Draws a display list as described in engine/paint/ops.blood. `stride` is in bytes. Returns 0,
  * when the list is malformed or the pixels are too few, and then leaves the pixels alone. With `across`,
  * it starts from nothing and draws tiles of that width, which overlap by 2 px, as Chromium does. */
