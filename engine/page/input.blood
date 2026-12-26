@@ -8,6 +8,9 @@ pub struct Input {
     /// CSS px in the viewport.
     pub x: f64
     pub y: f64
+    /// The pointer has been at `x` and `y`. Before that, and after a lock, nothing counts as movement.
+    pub is_placed: bool
+    pub lock: PointerLock
     /// Pressed buttons as in `MouseEvent.buttons`: 1 left, 2 right, 4 middle, 8 back, 16 forward.
     pub buttons: u32
     /// The element that last got the pointer's boundary events. Gone or detached counts as none.
@@ -58,6 +61,12 @@ pub struct Input {
     /// The field that the user changed since its last `change` event, and its value before that.
     pub edited: nt.base.NodeRef
     pub edited_from: str
+    /// The `iframe` whose document the pointer is in.
+    pub inside: nt.base.NodeRef
+    /// The `iframe` in which a button went down that is still held.
+    pub holding: nt.base.NodeRef
+    /// The `iframe` whose document has focus.
+    pub frame: nt.base.NodeRef
     /// Where the caret wants to be while the arrows move it over the lines of a field, in CSS px.
     pub column: Option<f64>
     /// The same in an editable region, in CSS px of the page.
@@ -112,10 +121,10 @@ priv fn nothing() -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId.no
 
 pub fn Input.new() -> Input {
     Input {
-        x: 0.0, y: 0.0, buttons: 0, over: nothing(), over_gone: false, pressed: nothing(), pressed_in: [], pressed_x: 0.0, pressed_y: 0.0, pressed_button: -1, silenced: false
+        x: 0.0, y: 0.0, is_placed: false, lock: PointerLock.new(), buttons: 0, over: nothing(), over_gone: false, pressed: nothing(), pressed_in: [], pressed_x: 0.0, pressed_y: 0.0, pressed_button: -1, silenced: false
         wants_capture: nothing(), captured: nothing(), selecting: Selecting { unit: .Character, from: NO_SPOT, to: NO_SPOT, is_held: false }, dragged: nothing(), dragged_from: "", held: .None, is_dragging: false, is_away: false, spinning: nothing(), space: nothing(), labels: []
         no_character: false, by_keyboard: false, focused_by_mouse: false, keeps_ring: false, edited: nothing(), edited_from: "", column: .None
-        column_x: .None, line_end: false, wraps: [], wraps_at: .None, pending: [], pending_at: .None, styles_with_css: false, date_selected: (nothing(), nt.base.Atom.none()), start: nothing(), selected: [], undo: Undo.new(), touch: Touches.new(), pen: 0, picking: Picking.new(), moved_under: false, is_same_place: false, focus_checked: 0, hits: .None
+        column_x: .None, line_end: false, wraps: [], wraps_at: .None, pending: [], pending_at: .None, styles_with_css: false, date_selected: (nothing(), nt.base.Atom.none()), inside: nothing(), holding: nothing(), frame: nothing(), start: nothing(), selected: [], undo: Undo.new(), touch: Touches.new(), pen: 0, picking: Picking.new(), moved_under: false, is_same_place: false, focus_checked: 0, hits: .None
     }
 }
 
@@ -135,6 +144,10 @@ pub fn Page.root_element(p: Page) -> nt.base.NodeId {
 /// Input, focus and pressing don't outlive what they are on. The pointer is then over what is left
 /// around it. Whoever wants the events of losing focus moves it away first.
 priv fn forget_removed(mut p: Page, node: nt.base.NodeId, parent: nt.base.NodeId) {
+    if !p.input.lock.element.node.is_none() {
+        let at = p.doc.resolve(p.input.lock.element) ?? nt.base.NodeId.none()
+        if at.is_none() || p.doc.is_within_host(at, node) { p.unlock_pointer() }
+    }
     if !p.input.start.node.is_none() && p.doc.resolve(p.input.start) is .Some(at) && !parent.is_none() && p.doc.is_within_host(at, node) { p.input.start = p.doc.handle(parent) }
     if p.doc.resolve(p.input.pressed) is .Some(at) && p.doc.is_within_host(at, node) { p.input.pressed = nothing() }
     if p.doc.resolve(p.input.over) is .Some(at) && p.doc.is_within_host(at, node) {
@@ -470,9 +483,36 @@ pub fn Page.is_skipped(p: Page, n: nt.base.NodeId) -> bool {
 
 /// Element::IsFocusable. Layout must be current.
 pub fn Page.is_focusable(p: Page, n: nt.base.NodeId) -> bool {
+    // What can be scrolled has focus for the keys that do it, but no click gives it that.
+    p.takes_focus(n) || p.can_scroll_by_key(n) && p.is_visible(n) && !p.is_inert(n)
+}
+
+/// Whether Tab stops at a focusable box that scrolls: only if it finds nothing in it.
+/// Element::IsKeyboardFocusableScroller in Blink.
+fn Page.is_empty_scroller(p: Page, n: nt.base.NodeId) -> bool {
+    let at = p.doc.next_in(n, n)
+    while !at.is_none() {
+        // A box that scrolls can have focus, or something in it can.
+        if p.doc.kind(at) == .Element && (p.tab_index(at) ?? 0) >= 0 && (p.takes_focus(at) || p.can_scroll_by_key(at)) { return false }
+        at = p.doc.next_in(at, n)
+    }
+    true
+}
+
+priv fn Page.can_scroll_by_key(p: Page, n: nt.base.NodeId) -> bool {
+    if p.doc.kind(n) != .Element || p.fragments.scrollers.len() < 2 { return false }
+    let .Some(f) = p.first_fragment(n) else { return false }
+    let .Some(k) = p.fragments.scroller_at(f) else { return false }
+    let s = p.fragments.scrollers[k]
+    let (by_x, by_y) = handles(p, k)
+    k != 0 && (by_x && s.most_x > s.least_x || by_y && s.most_y > s.least_y)
+}
+
+/// Whether the element can have focus for what it is, also by a click.
+fn Page.takes_focus(p: Page, n: nt.base.NodeId) -> bool {
     let node = p.doc.node(n)
     if p.is_html(n, nt.base.names.AREA) { return node.flags & nt.dom.CONNECTED != 0 && takes_focus(p, n) && map_shows(p, map_of_area(p, n)) }
-    if node.kind != .Element || node.flags & nt.dom.CONNECTED == 0 || p.is_disabled(n) || !p.is_visible(n) { return false }
+    if node.kind != .Element || node.flags & nt.dom.CONNECTED == 0 || p.is_disabled(n) || !p.is_visible(n) && !is_canvas_content(p, n) { return false }
     if p.is_inert(n) { return false }
     if node.name == nt.base.names.OPTION && node.ns == .Html {
         // HTMLOptionElement::SupportsFocus.
@@ -499,6 +539,31 @@ pub fn Page.doubts_focus(p: Page) -> bool {
 pub fn Page.is_main_summary(p: Page, n: nt.base.NodeId) -> bool {
     let up = p.doc.node(n).parent
     p.is_html(n, nt.base.names.SUMMARY) && p.is_html(up, nt.base.names.DETAILS) && first_child_named(p, up, nt.base.names.SUMMARY) == n
+}
+
+/// Whether the element stands for something drawn on a canvas, which can have focus without a box.
+priv fn is_canvas_content(p: Page, n: nt.base.NodeId) -> bool {
+    if p.styles.text_of(p.styles.of(n)).visibility != .Visible { return false }
+    let at = n
+    while !at.is_none() && p.doc.node(at).kind == .Element {
+        if at != n && p.is_html(at, nt.base.names.CANVAS) { return p.is_visible(at) }
+        if p.styles.box_of(p.styles.of(at)).display == .None || !has_slot(p, at) { return false }
+        at = p.doc.node(at).parent
+    }
+    false
+}
+
+/// Whether a child of a shadow host has a slot. Every other node has a place of its own.
+priv fn has_slot(p: Page, n: nt.base.NodeId) -> bool {
+    let root = p.doc.shadow(p.doc.node(n).parent)
+    if root.is_none() { return true }
+    let wanted = p.doc.attr(n, nt.base.names.SLOT) ?? ""
+    let at = p.doc.next_in(root, root)
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.SLOT) && (p.doc.attr(at, nt.base.names.NAME) ?? "") == wanted { return true }
+        at = p.doc.next_in(at, root)
+    }
+    false
 }
 
 /// Whether this is a `details` that can have focus because of the summary it makes when it has none.
@@ -532,7 +597,7 @@ pub fn Page.is_inert(p: Page, n: nt.base.NodeId) -> bool {
 /// The nearest element from `n` outward that can take focus, or none.
 pub fn Page.focusable_around(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
     let at = n
-    while !at.is_none() && !p.is_focusable(at) { at = p.doc.parent_or_host(at) }
+    while !at.is_none() && !p.takes_focus(at) { at = p.doc.parent_or_host(at) }
     at
 }
 
@@ -547,13 +612,11 @@ pub fn Page.is_checked(p: Page, n: nt.base.NodeId) -> bool {
 pub fn Page.set_checked(mut p: Page, n: nt.base.NodeId, on: bool) {
     let others: Vec<nt.base.NodeId> = []
     if is_radio(p.doc, n) {
-        if on { others = p.radio_group(n) }
+        if on { others = [o for o in p.radio_group(n) if o != n && p.is_checked(o)] }
         if on || p.radios.focused.any({ r => r.node == n }) { forget_radio_focus(mut p, n) }
     }
     p.set_states({ mut s =>
-        for o in others {
-            if o != n { s.set(o, s.get(o) & ~nt.css.CHECKED | nt.css.CHECKED_DIRTY) }
-        }
+        for o in others { s.set(o, s.get(o) & ~nt.css.CHECKED | nt.css.CHECKED_DIRTY) }
         let rest = s.get(n) & ~(nt.css.CHECKED | nt.css.INDETERMINATE) | nt.css.CHECKED_DIRTY
         s.set(n, if on { rest | nt.css.CHECKED } else { rest })
     })

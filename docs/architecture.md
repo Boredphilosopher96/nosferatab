@@ -261,7 +261,7 @@ price is that the `Date` of a page that nobody uses falls behind the wall clock 
 use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
 "the page has settled" must mean that its workers are done, too.
 
-So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+So a worker shares no objects with its page. It has a global scope, an event loop, timers and requests of
 its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
 it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
 handle, no object number and no node:
@@ -313,6 +313,9 @@ do, so that "the page has settled" still covers it, and whether the page wants i
 the page's. So the session of a browser context is behind a lock that both threads take for some
 microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
 
+**And whose databases?** The page's, too. A worker is one more tab of the context's store, which a lock
+guards. The store remembers which threads wait for a database, and whoever frees it wakes them.
+
 **How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
 waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
 pages while their workers compute, load and start.
@@ -324,6 +327,33 @@ costs something only once somebody listens: the page then tells its workers so (
 and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
 workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
 letters, too, and a worker can be held before its first script until the client has set up its session.
+
+### Shared workers and channels
+
+**How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
+page of an origin that names it, and a `BroadcastChannel` reaches pages and workers alike. Both need one
+place to look, and the two places differ, because different threads look there:
+
+| | `SharedWorker` | `BroadcastChannel` |
+|---|---|---|
+| Who looks | Only pages, which are all on the lane of their browser context | Pages and workers, on any thread |
+| Where | A `Run` in the lane's `Hosts` (`engine/script/shared.blood`) | The `Air`, behind a lock (`engine/script/broadcast.blood`) |
+| By what | Context and origin, address, name | Context and origin, name |
+| What goes there | A connection: a message with a port | The message, copied for each listener as bytes |
+
+An origin without a name, such as that of a `data:` worker, has a place of its own that nobody else finds.
+
+**Who owns a shared worker?** All of its pages do, and it ends with the last one. It is the same kind of
+host as a dedicated worker, on a thread of its own or, with virtual time, in the lane. There any of its pages
+gives it turns, since the others may be asleep, and its clock only goes forward. Its letters go to a desk
+that no page owns. Whichever page has a turn next passes them on: a failure to load to all pages, and errors,
+console and gaps to the first of them, for agents. When that one closes, the next takes its place. CDP clients
+see a target of type `shared_worker` below the browser's session rather than a page's. It is that first
+page that tells of it, so it becomes a new target when the page closes. Chromium keeps the old one.
+
+**Can a message get lost while a page closes?** A sender hands out all copies while it holds the `Air`, and a
+host leaves the `Air` before it closes. So what arrives is read or freed, and never left behind. A page that
+uses neither pays for three more names on its window, and V8 makes those when a script asks.
 
 ### Frames: pictures, video and live view
 
@@ -409,7 +439,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old. Passwords for Basic and Digest come from the address, from `Session.set_login`, or from what the server has taken before. The log and the notes never show them |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
@@ -420,8 +450,8 @@ list dependencies.
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
-| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
-| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
+| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness, and the pictures of the documents in its `iframe` elements |
+| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
 | 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
@@ -605,6 +635,33 @@ column ends inside of them (`reuse.blood`), so three columns cost hardly more th
 
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.
+
+**Vertical text is laid out as if it were horizontal.** Blink's algorithms ask for inline and block
+sizes everywhere. Ours know one direction: `x` runs along the lines, `y` from one line to the next. So
+before layout, `turn_boxes` (`engine/layout/turned/turn.blood`) gives each box in vertical text a style
+whose sides, sizes and overflow have traded places (`engine/style/turn.blood`), and when `flatten` writes
+the fragments, `to_page` turns each rectangle back. Fragments are always in the page's directions, so
+what reads boxes later needs no second case. Only what is about lines or the start of scrolling asks for
+the writing mode. A page without vertical text pays for one look
+at its styles, and the lists below stay empty.
+
+- **Two directions per box.** `Boxes.faces` says how a box itself is seen, which is how the block around
+  it is written, and `Boxes.frames` how its content is.
+- **Two rows where they differ.** The outer row (`TURNED`) looks to its parent like any box and only lays
+  out the inner one, its core, which holds the content. If one is vertical and the other isn't (`ACROSS`),
+  the space given to the core has width and height swapped. In the tree both are one fragment again.
+- **Paint reads the page's own styles.** Layout sees `BoxNode.style`, which is turned. The fragments get
+  the style from `Boxes.upright`. `Boxes.on_first` holds turned styles for `::first-line`.
+- **Lines have a central baseline** in `vertical-rl` and `vertical-lr`, unless `text-orientation` is
+  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Paint turns
+  the text with the page.
+- **Upright letters** are a matter of the font set (`nt.text.Orientation`), as in Blink, so shaped words
+  are kept apart by it. Text is split where the letters begin to stand (`orientation_run`), and such a run
+  (`Run.upright`) is shaped from top to bottom with the font's vertical metrics, or its height if it has
+  none. Paint turns these letters back.
+
+When something changes on such a page, results are reused as always, but the tree is written anew
+instead of patched.
 
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit

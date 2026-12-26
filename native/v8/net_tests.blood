@@ -25,16 +25,19 @@ fn open_line(h: u64, id: nt.net.RequestId, hello: str) {
     let key = Vec.filled<u8>(std.enc.base64_encoded_len(20, .Standard), 0)
     let n = std.enc.base64_encode_into(sum.finish(), .Standard, mut key)
     let chat = if hello.contains("Sec-WebSocket-Protocol: ") { "Sec-WebSocket-Protocol: chat\r\n" } else { "" }
-    let yes = "HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${chat}Sec-WebSocket-Accept: ${std.text.from_utf8_lossy(key[0..n])}\r\n\r\n"
+    let is_packed = hello.starts_with("GET /packed ")
+    let pack = if is_packed { "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=12\r\n" } else { "" }
+    let yes = "HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${chat}${pack}Sec-WebSocket-Accept: ${std.text.from_utf8_lossy(key[0..n])}\r\n\r\n"
     let refuses = hello.starts_with("GET /closed ")
     let answer = std.bytes.of_str(if refuses { "HTTP/1.1 403 No\r\n\r\n" } else { yes })
-    if !refuses { answer.push_bytes([0x81, 2, 'h', 'i']) }
+    if is_packed { answer.push_bytes([0xc1, 7, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0xc1, 5, 0xf2, 0, 0x11, 0, 0]) }
+    else if !refuses { answer.push_bytes([0x81, 2, 'h', 'i']) }
     let _ = with_inbox(h, { mut q => q.push(.Data { id, bytes: answer.clone() }) })
 }
 
 /// Tells what it was asked, unless the path asks for something else.
 layer Echo(h: u64): nt.net.Fetcher {
-    fn token() -> (u64, u32) { (0, 0) }
+    fn token() -> (u64, u32) { (h, 0) }
     fn start(move request: nt.net.Request) {
         let id = request.id
         if request.stream { return open_line(h, id, std.text.from_utf8_lossy(request.body)) }
@@ -52,6 +55,19 @@ layer Echo(h: u64): nt.net.Fetcher {
                 headers = [nt.net.Header { name: "Content-Type", value: "application/json" }, nt.net.Header { name: "Set-Cookie", value: "s=1; HttpOnly" }].to_vec()
                 body.push_bytes(std.bytes.of_str("{\"a\":[1,\"\u{e9}\"]}"))
             }
+            // Tells the module that imports it how it was asked for, and anyone may.
+            "/module" => {
+                let origin = nt.net.find_header(request.headers, "origin") ?? "none"
+                headers = [
+                    nt.net.Header { name: "Content-Type", value: "text/javascript" }, nt.net.Header { name: "Access-Control-Allow-Origin", value: origin.to_owned() }
+                    nt.net.Header { name: "Access-Control-Allow-Credentials", value: "true" }
+                ].to_vec()
+                body.push_bytes(std.bytes.of_str("export default '$origin ${nt.net.find_header(request.headers, "cookie") ?? "none"}'"))
+            }
+            "/worker" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "text/javascript" }].to_vec()
+                body.push_bytes(std.bytes.of_str("postMessage((await import('/module')).default)"))
+            }
             "/referer" => { body.push_bytes(std.bytes.of_str(nt.net.find_header(request.headers, "referer") ?? "none")) }
             "/kept" => {
                 headers.push(nt.net.Header { name: "Cache-Control", value: "max-age=60" })
@@ -60,6 +76,13 @@ layer Echo(h: u64): nt.net.Fetcher {
             "/gone" => {
                 status = 404
                 body.push_bytes(std.bytes.of_str("no"))
+            }
+            "/guard" => {
+                if nt.net.find_header(request.headers, "authorization") != Option.Some("Basic YW5uOnMzY3JldA==") {
+                    status = 401
+                    headers.push(nt.net.Header { name: "WWW-Authenticate", value: "Basic realm=\"g\"" })
+                }
+                body.push_bytes(std.bytes.of_str("$status"))
             }
             "/to" => {
                 status = 302
@@ -157,6 +180,10 @@ test "text encoders and decoders" {
                 "[[195,169,226,130,172],\"hi\u{fffd}\",\"windows-1252\",\"hi\"]")
             ("const d = new TextDecoder(); [d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }), d.decode(new Uint8Array([0xac])), new TextEncoder().encodeInto('a\u{20ac}', new Uint8Array(3))]", "[\"\",\"\u{20ac}\",{\"read\":1,\"written\":1}]")
             ("try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { e.name }", "\"TypeError\"")
+            ("[' CP1251 ', 'latin2', 'logical', '866', 'KOI', 'x-user-defined'].map(l => { const d = new TextDecoder(l); return d.encoding + ':' + d.decode(new Uint8Array([65, 0xe0, 0xef])); })",
+                "[\"windows-1251:A\u{430}\u{43f}\",\"iso-8859-2:A\u{155}\u{10f}\",\"iso-8859-8-i:A\u{5d0}\u{5df}\",\"ibm866:A\u{440}\u{44f}\",\"koi8-r:A\u{42e}\u{41e}\",\"x-user-defined:A\u{f7e0}\u{f7ef}\"]")
+            ("try { new TextDecoder('windows-874', { fatal: true }).decode(new Uint8Array([0xff])) } catch (e) { e.name }", "\"TypeError\"")
+            ("document.characterSet", "\"UTF-8\"")
             ("try { new TextDecoder('nope') } catch (e) { [e.name, e.message] }", "[\"RangeError\",\"Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.\"]")
         ])
     }
@@ -177,8 +204,15 @@ test "web sockets" {
         asks([
             ("{ $hear const s = new WebSocket('/live', ['chat', 'x']); s.onmessage = e => { if (e.data === 'hi') { s.send('\u{e9}'); s.send('end'); } else if (e.data === 'end') s.close(3000, 'done'); }; const all = await hear(s); return [s.url, s.protocol, s.bufferedAmount, all]; }",
                 "[\"wss://app.test/live\",\"chat\",0,[\"open\",\"hi\",\"\u{e9}\",\"end\",[\"close\",3000,\"done\",true,3]]]")
-            ("{ const s = new WebSocket('wss://app.test/b'); s.binaryType = 'arraybuffer'; const got = []; s.onmessage = e => { got.push(e.data); if (got.length === 2) s.binaryType = 'blob'; if (got.length === 3) s.close(); }; s.onopen = () => { s.send(new Uint8Array([1, 2]).subarray(1)); s.send(new Blob(['ab'])); }; await new Promise(f => { s.onclose = f; }); return [got[0], got[1] instanceof ArrayBuffer, [...new Uint8Array(got[1])], await got[2].text(), got[2] instanceof Blob]; }",
-                "[\"hi\",true,[2],\"ab\",true]")
+            ("{ const s = new WebSocket('wss://app.test/b'); s.binaryType = 'arraybuffer'; const got = []; s.onmessage = e => { got.push(e.data); if (got.length === 2) s.binaryType = 'blob'; if (got.length === 3) s.close(); }; s.onopen = () => { s.send(new Uint8Array([1, 2]).subarray(1)); s.send(new Blob(['ab'])); }; await new Promise(f => { s.onclose = f; }); return [got[0], [got[1].byteLength, new DataView(got[1]).getUint8(0)], await got[2].text(), got[2] instanceof Blob]; }",
+                "[\"hi\",[1,2],\"ab\",true]")
+            ("{ const s = new WebSocket('/packed'), got = [s.extensions]; s.onmessage = e => { got.push(e.data); if (got.length === 3) s.close(); }; await new Promise(f => { s.onclose = f; }); return [...got, s.extensions]; }",
+                "[\"\",\"Hello\",\"Hello\",\"permessage-deflate; server_max_window_bits=12\"]")
+            ("{ const w = new WebSocketStream('/live'), { readable, writable } = await w.opened, R = readable.getReader(), W = writable.getWriter(), got = [(await R.read()).value]; await W.write('a'); got.push((await R.read()).value); await W.write(new Uint8Array([7]).buffer); const b = (await R.read()).value; w.close({ closeCode: 3000, reason: 'done' }); return [...got, b instanceof ArrayBuffer, b.byteLength, await w.closed, (await R.read()).done, await W.write('x').catch(e => e.name)]; }",
+                "[\"hi\",\"a\",true,1,{\"closeCode\":3000,\"reason\":\"done\"},true,\"InvalidStateError\"]")
+            ("{ const w = new WebSocketStream('/live'), { writable } = await w.opened; await writable.close(); return w.closed; }", "{\"closeCode\":1005,\"reason\":\"\"}")
+            ("{ const w = new WebSocketStream('wss://app.test/closed'); return Promise.all([w.opened, w.closed].map(p => p.catch(e => [e.message, e.closeCode]))); }",
+                "[[\"WebSocket closed before handshake complete.\",null],[\"WebSocket was not cleanly closed.\",1006]]")
             ("{ $hear return hear(new WebSocket('wss://app.test/closed')); }", "[\"error\",[\"close\",1006,\"\",false,3]]")
             ("{ $hear const s = new WebSocket('/live'); s.close(); return hear(s); }", "[\"error\",[\"close\",1006,\"\",false,3]]")
             ("{ globalThis.why = f => { try { f(); return 'fine'; } catch (e) { return `$${e.name}: $${e.message}`; } }; return why(() => new WebSocket('ftp://x/')); }",
@@ -207,6 +241,15 @@ test "fetch says where it comes from as the page wants" {
     }
 }
 
+test "a module worker asks for modules as its creator says" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ await fetch('/json'); const hear = (url, credentials = 'same-origin') => new Promise((yes, no) => { const w = new Worker(url, { type: 'module', credentials }); w.onmessage = e => yes(e.data); w.onerror = () => no('no worker'); }); const at = 'https://app.test/module'; return [await hear('/worker'), await hear('/worker', 'omit'), await hear(`data:text/javascript,import x from '$${at}'; postMessage(x)`), await hear(`data:text/javascript,postMessage((await import('$${at}')).default)`)]; }",
+                "[\"none s=1\",\"none none\",\"none s=1\",\"null none\"]")
+        ])
+    }
+}
+
 test "fetch says how to use the cache" {
     provide { Native, WebSym } {
         asks([
@@ -227,12 +270,51 @@ test "fetch sends what it is given and reads what comes" {
             ("(await fetch('/p', { method: 'post', body: JSON.stringify({ a: 1 }), headers: { 'X-A': 'b', 'Content-Type': 'application/json' } })).text()",
                 "\"POST origin=https://app.test x-a=b content-type=application/json cookie=s=1|{\\\"a\\\":1}\"")
             ("(await fetch(new Request('/p', { method: 'PUT', body: new URLSearchParams({ q: 'a b' }) }))).text()", "\"PUT origin=https://app.test content-type=application/x-www-form-urlencoded;charset=UTF-8 cookie=s=1|q=a+b\"")
+            ("Promise.all(['sha256-CFeNCDpHwUhE0kBmoQ+5ZnzkPi02SMTqbcSsBwCVsz0=', 'x'].map(integrity => fetch('/gone', { integrity }).then(r => r.text(), e => e.message)))", "[\"Failed to fetch\",\"no\"]")
             ("fetch('/down')", "\"TypeError: Failed to fetch\"")
             ("fetch('https://other.test/closed')", "\"TypeError: Failed to fetch\"")
             ("{ const r = await fetch('https://other.test/open'); return [r.type, await r.text()]; }", "[\"cors\",\"GET origin=https://app.test|\"]")
             ("{ const c = new AbortController(); const p = fetch('/slow', { signal: c.signal }); setTimeout(() => c.abort(), 5); return p; }", "\"AbortError: signal is aborted without reason\"")
             ("{ let n = 0, all = ''; for await (const x of (await fetch('/json')).body.pipeThrough(new TextDecoderStream())) { n++; all += x; } return [n, all]; }", "[2,\"{\\\"a\\\":[1,\\\"\u{e9}\\\"]}\"]")
             ("{ const r = await fetch('/json'), s = r.clone(); return [await r.text() === await s.text(), (await new Response('x').blob()).type]; }", "[true,\"text/plain;charset=utf-8\"]")
+        ])
+    }
+}
+
+test "requests and their bodies are checked like Chromium does it" {
+    provide { Native, WebSym } {
+        asks([
+            (r#"{ const t = f => { try { f(); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } }; return [{ mode: 'no-cors', method: 'PUT' }, { cache: 'only-if-cached' }, { priority: 'x' }, { duplex: 'full' }].map(i => t(() => new Request('/', i))); }"#,
+                r#"["TypeError: Failed to construct 'Request': 'PUT' is unsupported in no-cors mode.","TypeError: Failed to construct 'Request': 'only-if-cached' can be set only with 'same-origin' mode","TypeError: Failed to construct 'Request': Failed to read the 'priority' property from 'RequestInit': The provided value 'x' is not a valid enum value of type FetchPriority.","TypeError: Failed to construct 'Request': Failed to read the 'duplex' property from 'RequestInit': The provided value 'full' is not a valid enum value of type RequestDuplex."]"#)
+            (r#"[new Request('/', { referrer: 'https://other.test/a' }).referrer, new Request('/', { referrer: '' }).referrer, new Request('/').isReloadNavigation]"#,
+                r#"["about:client","",false]"#)
+            (r#"{ const h = new Headers([['b', '1'], ['A', '2'], ['b', '3']]), i = h.entries(); return [String(i), i.next().value, [...h.keys()], String(new FormData().keys()), String(new URLSearchParams().values())]; }"#,
+                r#"["[object Headers Iterator]",["a","2"],["a","b"],"[object FormData Iterator]","[object URLSearchParams Iterator]"]"#)
+            (r#"{ const r = new Request('/', { mode: 'no-cors', headers: { accept: 'a', range: 'bytes=0-', 'x-a': '1', 'content-type': 'text/css' } }); r.headers.append('accept', 'b'.repeat(127)); return [...r.headers]; }"#,
+                r#"[["accept","a"]]"#)
+            (r#"{ const h = new Request('/', { headers: { 'X-HTTP-Method': 'get, trace', 'x-method-override': 'tracer' } }).headers; return [...h]; }"#,
+                r#"[["x-method-override","tracer"]]"#)
+            (r#"Promise.all(['Text/Html;charset=GBK', 'bogus', 'a/\u00ff'].map(async t => (await new Response('a', { headers: { 'content-type': t } }).blob()).type))"#,
+                r#"["text/html;charset=gbk","bogus",""]"#)
+            (r#"{ const r = new Response('ab'), c = r.clone(); let s = ''; for await (const x of r.textStream()) s += x; return [s, r.bodyUsed, await c.text(), await r.text().catch(e => e.message)]; }"#,
+                r#"["ab",true,"ab","Failed to execute 'text' on 'Response': body stream already read"]"#)
+            (r#"{ const x = new XMLHttpRequest(), t = f => { try { f(); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } }; x.open('GET', '/'); x.responseType = 'nonsense'; const kept = x.responseType; x.responseType = 'json'; return [kept, t(() => x.setRequestHeader('a', 'b\nc')), t(() => x.setRequestHeader('a', '\u1234')), t(() => x.responseXML), t(() => XMLHttpRequest.prototype.onload)]; }"#,
+                r#"["","SyntaxError: Failed to execute 'setRequestHeader' on 'XMLHttpRequest': 'b\nc' is not a valid HTTP header field value.","TypeError: Failed to execute 'setRequestHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.","InvalidStateError: Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document' (was 'json').","TypeError: Illegal invocation"]"#)
+            (r#"{ const i = document.createElement('img'), all = [i.crossOrigin]; for (const v of ['', 'USE-credentials', null]) { i.crossOrigin = v; all.push(i.crossOrigin); } return [...all, i.hasAttribute('crossorigin')]; }"#,
+                r#"[null,"anonymous","use-credentials",null,false]"#)
+            // The page's own type stays, and only its charset is made right.
+            (r#"(await fetch('/p', { method: 'POST', body: 'é', headers: { 'X-HTTP-Method': 'TRACE', 'x-a': '1' } })).text()"#, r#""POST origin=https://app.test x-a=1 content-type=text/plain;charset=UTF-8|é""#)
+            (r#"new Promise(done => { const x = new XMLHttpRequest(); x.open('POST', '/p'); x.setRequestHeader('content-type', 'a/b;charset=ascii'); x.onload = () => done(x.responseText); x.send('é'); })"#, r#""POST origin=https://app.test content-type=a/b;charset=UTF-8|é""#)
+        ])
+    }
+}
+
+test "requests answer a server that wants a password" {
+    let ask = "const ask = (...login) => new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', '/guard', true, ...login); x.onloadend = () => done([x.status, x.responseText]); x.send(); }), get = async o => (await fetch('/guard', o)).text();"
+    provide { Native, WebSym } {
+        asks([
+            ("{ $ask return [await get(), await ask('ann', 'no'), await get(), await ask('ann', 's3cret'), await ask(), await get(), await get({ credentials: 'omit' })]; }",
+                "[\"401\",[401,\"401\"],\"401\",[200,\"200\"],[200,\"200\"],\"200\",\"401\"]")
         ])
     }
 }
@@ -277,6 +359,139 @@ test "XMLHttpRequest, EventSource and sendBeacon" {
             ("new Promise(done => { const s = new EventSource('/events'), seen = []; s.onopen = e => seen.push(e.type); s.onmessage = e => seen.push([e.data, e.lastEventId, e.origin]); s.addEventListener('ping', e => { seen.push(e.data); s.close(); done([seen, s.readyState]); }); })",
                 "[[\"open\",[\"one\\ntwo\",\"7\",\"https://app.test\"],\"x\"],2]")
             ("navigator.sendBeacon('/b', 'x')", "true")
+        ])
+    }
+}
+
+test "the log names the script that asked" {
+    let inbox = std.hot.box_new(Inbox { events: Box.new([]) })
+    provide { Native, WebSym, Echo(inbox), std.sys.Clock.Test, std.sys.MemFs, nt.text.Shaper.Boxes } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000 })
+        start("", 1)
+        let page = nt.page.Page.new(std.crypto.SipKey.from_bytes([5; 16]), nt.page.Options { viewport: nt.layout.Viewport { size: nt.base.Size { w: nt.base.Lu.from_px(800), h: nt.base.Lu.from_px(600) }, dpr: 1.0 }, virtual_time: true })
+        let table = nt.script.interface_table(page.names)
+        let hosts = nt.script.Hosts.open()
+        let rt = Runtime.open(WebSym.host(), hosts.raw, 0)
+        provide { V8(rt) } {
+            nt.script.Js.install(table)
+            let host = nt.script.Host.open(move page, hosts, hosts.reserve())
+            let html = "<body><script>\nfunction ask() {\n  return fetch('/a');\n}\nask();\nconst x = new XMLHttpRequest(); x.open('GET', '/b'); x.send();\n(async function later() { await 1; await fetch('/c', {method: 'POST', body: new Blob(['x'])}); new WebSocket('/closed') })();\n</script>"
+            nt.script.begin_load(host, nt.net.Url.parse("https://app.test/", .None) ?? nt.net.Url.blank(), std.bytes.of_str(html), "utf-8")
+            let _ = nt.script.run_until(host, 100_000_000, { _ => false })
+            let said = host.page.with({ mut p => p.network().with({ mut s => [match e.by { .Some(b) => "${e.url} ${b.url} ${b.function} ${b.line}:${b.column}", .None => e.url.clone() } for e in s.log(0)] }) }) ?? .None
+            assert (said ?? []) == [
+                "https://app.test/a https://app.test/ ask 3:10"
+                "https://app.test/b https://app.test/  6:56"
+                "https://app.test/c https://app.test/ later 7:42"
+                "wss://app.test/closed https://app.test/ later 7:96"
+            ]
+            host.close()
+        }
+        rt.close()
+        hosts.close()
+    }
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}
+
+test "a synchronous XMLHttpRequest holds the script up" {
+    let go = "const go = (method, url, body, set) => { const x = new XMLHttpRequest(), log = []; for (const n of ['readystatechange', 'loadstart', 'progress', 'load', 'loadend', 'error']) x.addEventListener(n, () => log.push(n[0] + x.readyState)); Promise.resolve().then(() => log.push('micro')); let r = null; try { x.open(method, url, false); set?.(x); x.send(body); } catch (e) { r = [e.name, e.message]; } return [r, x.status, x.readyState, x.responseText, log]; };"
+    provide { Native, WebSym } {
+        asks([
+            ("{ $go const other = fetch('/other'); const r = await new Promise(f => { setTimeout(() => f(go('POST', '/a', 'hi'))); }); return [...r, await (await other).text()]; }", "[null,200,4,\"POST origin=https://app.test content-type=text/plain;charset=UTF-8|hi\",[\"r1\",\"r4\",\"l4\",\"l4\",\"micro\"],\"GET|\"]")
+            ("{ $go return [go('GET', '/gone').slice(0, 4), go('GET', '/to').slice(0, 4)]; }", "[[null,404,4,\"no\"],[null,200,4,\"{\\\"a\\\":[1,\\\"\u{e9}\\\"]}\"]]")
+            ("{ $go return go('GET', '/down').slice(0, 4); }", "[[\"NetworkError\",\"Failed to execute 'send' on 'XMLHttpRequest': Failed to load 'https://app.test/down'.\"],0,4,\"\"]")
+            ("{ $go return [go('GET', '/a', null, x => { x.timeout = 5; })[0], go('GET', '/a', null, x => { x.responseType = 'json'; })[0]]; }",
+                "[[\"InvalidAccessError\",\"Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.\"],[\"InvalidAccessError\",\"Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.\"]]")
+            ("{ const x = new XMLHttpRequest(); x.open('GET', '/a', undefined); x.send(); return x.readyState; }", "4")
+        ])
+    }
+}
+
+test "streams" {
+    provide { Native, WebSym } {
+        asks([
+            (r##"(async () => { const r = new ReadableStream({ start(c) { for (const x of ['a', 'b', 'c']) c.enqueue(x); c.close(); } }), all = []; for await (const x of r) all.push(x); return [all, r.locked]; })()"##,
+                r##"[["a","b","c"],false]"##)
+            (r##"(async () => { const log = [], r = new ReadableStream({ pull(c) { log.push('pull ' + c.desiredSize); c.enqueue(log.length); }, cancel(why) { log.push(why); } }, { highWaterMark: 2 }); for await (const x of r) if (x === 2) break; return log; })()"##,
+                r##"["pull 2","pull 2","pull 2","pull 1",null]"##)
+            (r##"(async () => { const of = all => new ReadableStream({ start(c) { for (const x of all) c.enqueue(x); c.close(); } }), [a, b] = of([1, 2, 3]).tee(), read = async s => { const all = []; for await (const x of s) all.push(x); return all; }; return [await read(a), await read(b)]; })()"##,
+                r##"[[1,2,3],[1,2,3]]"##)
+            (r##"(async () => { const of = all => new ReadableStream({ start(c) { for (const x of all) c.enqueue(x); c.close(); } }), up = new TransformStream({ transform(x, c) { c.enqueue(x.toUpperCase()); }, flush(c) { c.enqueue('!'); } }), out = []; await of(['a', 'b']).pipeThrough(up).pipeTo(new WritableStream({ write(x) { out.push(x); }, close() { out.push('end'); } })); return out; })()"##,
+                r##"["A","B","!","end"]"##)
+            (r##"(async () => { const r = new Response(new Uint8Array([0xe2, 0x82, 0xac, 33])).body.pipeThrough(new TextDecoderStream()); return (await r.getReader().read()).value; })()"##,
+                r##""€!""##)
+            (r##"(async () => { const b = new ReadableStream({ type: 'bytes', pull(c) { const v = c.byobRequest.view; v[0] = 7; v[1] = 8; c.byobRequest.respond(2); } }).getReader({ mode: 'byob' }), { value, done } = await b.read(new Uint16Array(2)); return [value.constructor.name, [...new Uint8Array(value.buffer, 0, 3)], value.length, done]; })()"##,
+                r##"["Uint16Array",[7,8,0],1,false]"##)
+            (r##"(async () => { const stop = new AbortController(), log = []; const p = new ReadableStream({ cancel(e) { log.push('cancel ' + e); } }).pipeTo(new WritableStream({ abort(e) { log.push('abort ' + e); } }), { signal: stop.signal }); stop.abort('enough'); await p.catch(e => log.push(e)); return log; })()"##,
+                r##"["abort enough","cancel enough","enough"]"##)
+            (r##"(async () => { const w = new WritableStream({ write() { throw 'bad'; } }).getWriter(), log = [w.desiredSize]; w.write(1).catch(e => log.push(e)); await w.closed.catch(e => log.push('closed ' + e)); return [...log, w.desiredSize]; })()"##,
+                r##"[1,"bad","closed bad",null]"##)
+            (r##"[() => new ReadableStreamDefaultController(), () => new ReadableStream({ type: 'x' }), () => new WritableStream({ type: 'x' }), () => new ReadableStream({}, { highWaterMark: -1 })].map(f => { try { f(); } catch (e) { return e.name; } })"##,
+                r##"["TypeError","RangeError","RangeError","RangeError"]"##)
+        ])
+    }
+}
+
+test "links and URL setters" {
+    provide { Native, WebSym } {
+        asks([
+            (r##"(() => { const a = document.createElement('a'); a.href = 'https://me:pw@a.test:8443/x/y?q=1#top'; return [a.protocol, a.username, a.password, a.host, a.hostname, a.port, a.pathname, a.search, a.hash, a.origin, `${a}`]; })()"##,
+                r##"["https:","me","pw","a.test:8443","a.test","8443","/x/y","?q=1","#top","https://a.test:8443","https://me:pw@a.test:8443/x/y?q=1#top"]"##)
+            (r##"(() => { const a = document.createElement('a'); a.href = '/p'; a.search = 'b=2'; a.hash = '#z'; return [a.pathname, a.getAttribute('href').replace(location.origin, '')]; })()"##,
+                r##"["/p","/p?b=2#z"]"##)
+            (r##"(() => { const a = document.createElement('a'); a.pathname = '/p'; return [a.pathname, a.protocol, a.hash, a.outerHTML]; })()"##,
+                r##"["",":","","<a></a>"]"##)
+            (r##"[['protocol', 'ftp:'], ['protocol', 'x'], ['protocol', '\0http'], ['host', 'c.test:80'], ['hostname', 'c.test:80'], ['host', ''], ['port', '90x'], ['port', 'x'], ['port', ''], ['username', 'a\tb'], ['password', ''], ['pathname', 'a?b#c'], ['search', '?a b '], ['search', ''], ['hash', 'a b']].map(([k, v]) => { const u = new URL('https://u:p@b.test:70/x?y#z'); u[k] = v; return u.href; })"##,
+                r##"["ftp://u:p@b.test:70/x?y#z","https://u:p@b.test:70/x?y#z","https://u:p@b.test:70/x?y#z","https://u:p@c.test:80/x?y#z","https://u:p@b.test:70/x?y#z","https://u:p@b.test:70/x?y#z","https://u:p@b.test:90/x?y#z","https://u:p@b.test:70/x?y#z","https://u:p@b.test/x?y#z","https://a%09b:p@b.test:70/x?y#z","https://u@b.test:70/x?y#z","https://u:p@b.test:70/a%3Fb%23c?y#z","https://u:p@b.test:70/x?a%20b%20#z","https://u:p@b.test:70/x#z","https://u:p@b.test:70/x?y#a%20b"]"##)
+            (r##"[['protocol', 'other'], ['protocol', 'http'], ['host', 'b'], ['username', 'b'], ['pathname', '/x']].map(([k, v]) => { const u = new URL('mailto:a@b.test'); u[k] = v; return u.href; })"##,
+                r##"["other:a@b.test","mailto:a@b.test","mailto:a@b.test","mailto:a@b.test","mailto:a@b.test"]"##)
+            (r##"[new URL('other://h/x').origin, new URL('file:///x').origin, new URL('blob:https://a.test/1').origin, [...new URLSearchParams({ '\ud800': 1, '\udfff': 2 })]]"##,
+                r##"["null","file://","https://a.test",[["�","2"]]]"##)
+            (r##"(() => { try { new URL('https://a.test/x').href = './y'; } catch (e) { return e.name; } })()"##,
+                r##""TypeError""##)
+        ])
+    }
+}
+
+test "Clones of blobs" {
+    provide { Native, WebSym } {
+        asks([
+            (r##"(async()=>{const o=[];const t=async f=>{try{o.push(await f())}catch(e){o.push(e.name+': '+e.message)}};
+await t(()=>JSON.stringify(Object.getOwnPropertyDescriptor(globalThis,'URL')));
+await t(()=>webkitURL===URL);
+await t(()=>JSON.stringify(Object.getOwnPropertyDescriptor(globalThis,'fetch')));
+const f=new File(['héy'],'a.txt',{type:'text/plain',lastModified:5});
+await t(async()=>{const c=structuredClone({f,g:f});return [c.f===c.g,c.f instanceof File,c.f.name,c.f.type,c.f.lastModified,await c.f.text()].join()});
+await t(async()=>{const c=structuredClone(new Blob(['xy']));return [c instanceof File,c instanceof Blob,c.size,await c.text()].join()});
+for(const x of ['new URL("http://a/")','new URLSearchParams("a=b")','new Headers','new Request("http://a/")','new Response','new FormData','{a:1}'])await t(()=>JSON.stringify(structuredClone(eval('('+x+')'))));
+return o.join('\n')})()"##,
+                r##""{\"writable\":true,\"enumerable\":false,\"configurable\":true}\ntrue\n{\"writable\":true,\"enumerable\":true,\"configurable\":true}\ntrue,true,a.txt,text/plain,5,héy\nfalse,true,2,xy\nDataCloneError: Failed to execute 'structuredClone' on 'Window': URL object could not be cloned.\nDataCloneError: Failed to execute 'structuredClone' on 'Window': URLSearchParams object could not be cloned.\nDataCloneError: Failed to execute 'structuredClone' on 'Window': Headers object could not be cloned.\nDataCloneError: Failed to execute 'structuredClone' on 'Window': Request object could not be cloned.\nDataCloneError: Failed to execute 'structuredClone' on 'Window': Response object could not be cloned.\nDataCloneError: Failed to execute 'structuredClone' on 'Window': FormData object could not be cloned.\n{\"a\":1}""##)
+        ])
+    }
+}
+
+test "bodies whose parts are odd" {
+    provide { Native, WebSym } {
+        asks([
+            (r##"Promise.all([['multipart/form-data;boundary="a\\"b"', '--a"b\r\nContent-Disposition: form-data; name=x\r\n\r\n\ufeff1\r\n--a"b--'], ['multipart/form-data;boundary=b', '--b--'], ['multipart/form-data;boundary=b', '--b--b--'], ['multipart/form-data;boundary=b', '--b\n--b--']].map(([type, body]) => new Response(body, { headers: { 'content-type': type } }).formData().then(f => [...f], e => e.name)))"##,
+                r##"[[["x","﻿1"]],[],"TypeError","TypeError"]"##)
+            (r##"(async () => { const r = new Request('/', { method: 'POST', body: 'one' }), old = r.body, next = new Request(r); return [r.body === old, r.bodyUsed, next.body === old, await next.text()]; })()"##,
+                r##"[true,true,false,"one"]"##)
+            (r##"(async () => { const r = new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hello')); c.close(); } })); Object.prototype.then = f => { delete Object.prototype.then; f({ done: false, value: new Uint8Array(1) }); }; const t = await r.text(); delete Object.prototype.then; return t; })()"##,
+                r##""hello""##)
+            (r##"(() => { const f = g => { try { return g(); } catch (e) { return `${e.name}: ${e.message}`; } }; const e = new WebSocketError('m', { reason: 'r' }); return [e.name, e.message, e.code, e.closeCode, e.reason, e instanceof DOMException, f(() => new WebSocketError('', { closeCode: 1 })), f(() => new WebSocketError('', { reason: 'x'.repeat(124) })), f(() => new WebSocketStream('ftp://x/')), f(() => new WebSocketStream('wss://x/', { protocols: 'hi' })), f(() => new WebSocketStream('wss://x/', { signal: 1 }))]; })()"##,
+                r##"["WebSocketError","m",0,1000,"r",true,"InvalidAccessError: Failed to construct 'WebSocketError': The close code must be either 1000, or between 3000 and 4999. 1 is neither.","SyntaxError: Failed to construct 'WebSocketError': The close reason must not be greater than 123 UTF-8 bytes.","SyntaxError: Failed to construct 'WebSocketStream': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.","TypeError: Failed to construct 'WebSocketStream': Failed to read the 'protocols' property from 'WebSocketStreamOptions': The provided value cannot be converted to a sequence.","TypeError: Failed to construct 'WebSocketStream': Failed to read the 'signal' property from 'WebSocketStreamOptions': Failed to convert value to 'AbortSignal'."]"##)
+            (r##"(async () => { const w = new WebSocketStream('wss://x.test/', { signal: AbortSignal.abort() }); return Promise.all([w.url, w.opened.catch(e => e.name + ': ' + e.message), w.closed.catch(e => e.name)]); })()"##,
+                r##"["","AbortError: WebSocket handshake was aborted","AbortError"]"##)
+        ])
+    }
+}
+
+test "progress is told once" {
+    provide { Native, WebSym } {
+        asks([
+            (r##"new Promise(done => { const x = new XMLHttpRequest(), all = []; for (const n of ['readystatechange', 'loadstart', 'progress', 'load', 'loadend']) x.addEventListener(n, e => all.push(n === 'readystatechange' ? x.readyState : `${n} ${e.loaded}`)); x.addEventListener('loadend', () => done(all)); x.open('GET', 'data:text/plain,abc'); x.send(); })"##,
+                r##"[1,"loadstart 0",2,3,"progress 3",4,"load 3","loadend 3"]"##)
         ])
     }
 }
