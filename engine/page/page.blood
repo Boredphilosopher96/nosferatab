@@ -10,6 +10,8 @@ pub enum Task {
     RunScript { node: nt.base.NodeRef }
     /// The element's event handler attribute was set or removed. Read its value now.
     Handler { node: nt.base.NodeRef, name: nt.base.Atom }
+    /// Runs before the current JavaScript call returns.
+    Custom { node: nt.base.NodeRef, what: Reaction }
     Dispatch { target: nt.base.NodeRef, name: nt.base.Atom, bubbles: bool, cancelable: bool }
     /// The answer to [[Page.request]].
     Loaded { id: nt.net.RequestId, node: nt.base.NodeRef, bytes: Vec<u8>, ok: bool }
@@ -26,6 +28,8 @@ pub struct Options {
     pub viewport: nt.layout.Viewport
     /// Time stands still until the driver advances it, so animations and timers repeat exactly.
     pub virtual_time: bool
+    /// What a test asks media queries to see, apart from the size and the scale.
+    pub media: nt.css.Media = nt.css.Media { width: 0.0, height: 0.0 }
 }
 
 /// How far the page is behind its document. Each stage implies the ones before it in this list.
@@ -56,10 +60,18 @@ pub struct Page {
     pub cssom: Cssom
     /// Input, focus and form state, which selectors ask about. Write through [[Page.set_states]].
     pub states: nt.css.States
+    /// Queries by selector, from scripts and agents.
+    pub finder: nt.css.Finder
     pub input: Input
+    /// Filled by `customElements.define`.
+    pub custom: Vec<CustomName>
+    /// The place of each name in `custom`, by atom.
+    priv custom_at: std.Map<u32, u32>
     pub scrolls: Scrolls
     pub options: Options
     pub fragments: nt.layout.Tree
+    /// What layout keeps for the next one.
+    pub boxes: nt.layout.Kept
     pub display: nt.paint.List
     pub canvases: nt.canvas.Canvases
     pub url: nt.net.Url
@@ -73,6 +85,7 @@ pub struct Page {
     pub stale: Stale
     pub times: Times
     priv record: Option<Record>
+    priv watch: Option<Watch>
     /// Drained before the current call into the page returns to JavaScript.
     pub now: Vec<Task>
     /// Drained by the event loop.
@@ -97,6 +110,9 @@ pub struct Page {
     priv marked: Vec<Marked>
     /// Rows of rare styles whose images have been asked for.
     priv seen_rare: u32
+    /// As much of `Styles.rare_reuses`, and the `Styles.sweeps` that both are good for.
+    priv seen_reused: u32
+    priv seen_sweeps: u32
     /// How many images start the next sweep.
     priv sweep_at: u64
     /// Detached trees that `changes` may still name.
@@ -114,16 +130,17 @@ pub struct Page {
 pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
     let names = nt.base.Atoms.new(key)
     let styles = nt.style.Styles.new(mut names)
+    styles.set_media(options.media)
     let none = StageTime { total_ms: 0.0, last_ms: 0.0, runs: 0 }
     Page {
         key
-        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), input: Input.new(), scrolls: Scrolls.new(), options
-        fragments: nt.layout.Tree.new(), display: nt.paint.List.new(), canvases: nt.canvas.Canvases.new()
+        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), custom: [], custom_at: std.Map.new(), options
+        fragments: nt.layout.Tree.new(), boxes: nt.layout.Kept.new(), display: nt.paint.List.new(), canvases: nt.canvas.Canvases.new()
         url: nt.net.Url.blank(), base_url: nt.net.Url.blank(), referrer: "", policy: .StrictOriginWhenCrossOrigin, ready: .Complete, stale: .Style
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
-        record: .None, now: [], later: [], observed: false, mutations: [], below: .Layout, changes: [], parser: .None
+        record: .None, watch: .None, now: [], later: [], observed: false, mutations: [], below: .Layout, changes: [], parser: .None
         open_scripts: 0, unfinished: [], pending: [], dead: [], net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, fonts: []
-        images: nt.image.Images.new(key), marked: [], seen_rare: 1, sweep_at: SWEEP_AT, written: false
+        images: nt.image.Images.new(key), marked: [], seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, written: false
     }
 }
 
@@ -148,8 +165,22 @@ pub fn Page.observe(mut p: Page, on: bool) {
     p.doc.keep_old(on)
 }
 
-/// Marks a stage and everything after it as out of date.
+/// Marks a stage and everything after it as out of date. `.Layout` is for changes that styles know
+/// nothing of, and lays everything out again.
 pub fn Page.invalidate(mut p: Page, from_stage: Stale) {
+    if from_stage == .Layout { p.boxes.forget() }
+    p.mark_stale(from_stage)
+}
+
+/// Marks layout as out of date because of what one element shows besides its style, such as an image
+/// or the text of a field.
+pub fn Page.content_changed(mut p: Page, node: nt.base.NodeId) {
+    p.styles.touched.nodes.push(node)
+    p.styles.touched.rebuild = true
+    p.mark_stale(.Layout)
+}
+
+fn Page.mark_stale(mut p: Page, from_stage: Stale) {
     if from_stage <= p.stale {
         if p.stale == .Style && from_stage > p.below && from_stage != .Style { p.below = from_stage }
         return
@@ -173,7 +204,7 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
         match p.stale {
             .Style => restyle(mut p)
             .Layout => {
-                nt.layout.layout_page(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments, mut p.ledger)
+                p.boxes.layout(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments, mut p.ledger)
                 request_fonts(mut p)
                 p.stale = .Paint
                 if rounds < MAX_ROUNDS && measure_containers(mut p) {
@@ -193,9 +224,47 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                 count(mut p.times.paint, start)
                 if p.is_recording() { p.did(.Paint, start) }
             }
-            .Nothing => { return }
+            .Nothing => { break }
         }
     }
+    if p.stale <= .Paint { p.styles.motion.containers_settled() }
+}
+
+/// Moves the document's timeline to `ms`, which transitions and animations follow. The styles are of
+/// that moment from then on. Going back works too.
+pub fn Page.set_time(mut p: Page, ms: f64) {
+    if p.styles.set_time(p.doc, ms) { p.invalidate(.Style) }
+}
+
+/// Whether transitions or animations may run, so that frames matter even if nobody looks.
+pub fn Page.moves(p: Page) -> bool { p.styles.moves() || p.styles.can_move() }
+
+/// Ends the frame that [[Page.set_time]] began. Only what a frame showed starts to run.
+pub fn Page.end_frame(mut p: Page) needs { nt.text.Shaper } {
+    if !p.moves() { return }
+    // Styles that ask for the size of a container are settled only after layout.
+    p.bring_to(if p.styles.wants_container_sizes() { .Paint } else { .Layout })
+    p.styles.end_frame()
+}
+
+/// Jumps to the end of all transitions and animations that have one, and of those that this starts.
+pub fn Page.finish_motion(mut p: Page) needs { nt.text.Shaper } {
+    p.end_frame()
+    // A page can keep starting new ones, such as below an element whose inherited color has moved.
+    for _ in 0..MAX_FINISHES {
+        if !p.styles.finish_motion() { return }
+        p.set_time(p.styles.motion.now)
+        p.end_frame()
+    }
+}
+priv const MAX_FINISHES: u32 = 64
+
+/// When the next frame has work for transitions and animations, in ms. A moment that has passed means
+/// as soon as possible. `every` asks for all frames that look different, as a video needs them.
+pub fn Page.frame_due(p: Page, every: bool) -> Option<f64> {
+    if p.ready == .Loading || !p.moves() { return .None }
+    if p.stale == .Style { return .Some(p.styles.motion.now) }
+    p.styles.frame_due(every)
 }
 
 /// Computes the styles that are out of date.
@@ -204,14 +273,18 @@ priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     flush_sheets(mut p)
     let v = p.options.viewport
     let changes = std.mem.take(mut p.changes)
+    if p.styles.wants_sweep() {
+        p.styles.sweep(p.boxes.styles_in(p.fragments))
+    }
     let damage = p.styles.update(p.doc, mut p.names, changes, p.states, v.size, v.dpr, mut p.ledger)
+    p.states.seen()
     let after = match damage { .None => Stale.Nothing, .Paint => Stale.Paint, .Layout | .Reshape | .Rebuild => Stale.Layout }
     p.stale = if after > p.below { after } else { p.below }
     p.below = .Nothing
     if p.stale != .Nothing { p.input.hits = .None }
+    if p.stale == .Paint && !p.boxes.recolor(p.doc, mut p.styles, mut p.fragments) { p.stale = .Layout }
     // It can be a transform.
     p.input.moved_under = p.input.moved_under || p.stale == .Paint
-    if p.stale == .Paint { p.fragments.restyle(p.doc, mut p.styles) }
     free_dead(mut p)
     count(mut p.times.style, start)
     if p.is_recording() { p.did(.Style, start) }
@@ -241,7 +314,18 @@ priv fn measure_containers(mut p: Page) -> bool {
 }
 
 /// One frame: styles, layout and display list are current afterwards.
-pub fn Page.update(mut p: Page) needs { nt.text.Shaper } { p.bring_to(.Nothing) }
+pub fn Page.update(mut p: Page) needs { nt.text.Shaper } {
+    p.end_frame()
+    p.bring_to(.Nothing)
+}
+
+/// `CSS.registerProperty()`. Answers why not, if so.
+pub fn Page.register_property(mut p: Page, name: view str, inherits: bool, syntax: str, initial: Option<str>) -> Option<nt.style.Refusal> needs { nt.text.Shaper } {
+    let done: Result<(), nt.style.Refusal> = try p.styles.register(mut p.names, name, inherits, syntax, initial)
+    if done is .Err(why) { return .Some(why) }
+    p.invalidate(.Style)
+    .None
+}
 
 /// Changes the viewport. Media queries and viewport units can change any style.
 pub fn Page.resize(mut p: Page, viewport: nt.layout.Viewport) {
@@ -249,6 +333,21 @@ pub fn Page.resize(mut p: Page, viewport: nt.layout.Viewport) {
     p.options.viewport = viewport
     mark_responsive(mut p)
     p.invalidate(.Layout)
+    p.invalidate(.Style)
+}
+
+/// What media queries see.
+pub fn Page.media(p: Page) -> nt.css.Media {
+    let v = p.options.viewport
+    nt.css.Media { width: v.size.w.to_f64(), height: v.size.h.to_f64(), dppx: v.dpr.to_f64(), ..p.options.media }
+}
+
+/// Changes what media queries see, such as a preference for dark colors. The size and the scale stay.
+pub fn Page.emulate(mut p: Page, media: nt.css.Media) {
+    if media == p.options.media { return }
+    p.options.media = media
+    p.styles.set_media(media)
+    mark_responsive(mut p)
     p.invalidate(.Style)
 }
 
@@ -265,17 +364,21 @@ priv fn free_dead(mut p: Page) {
     }
 }
 
-/// Frees the tree, and clears its form state so that the next nodes in those slots start clean.
+/// Frees the tree, and clears its form state and animations so that the next nodes in those slots start clean.
 priv fn release(mut p: Page, top: nt.base.NodeId) {
     let touched: Vec<nt.base.NodeId> = []
     let at = top
     while !at.is_none() {
-        if p.states.get(at) != 0 { touched.push(at) }
+        if p.states.get(at) != 0 || p.styles.motion.first(at) != 0 { touched.push(at) }
         at = p.doc.next_linked(at, top, true)
     }
     p.doc.free(top)
     // The document keeps a tree that something can still reach.
-    for n in touched { if p.doc.kind(n) == .Free { p.states.set(n, 0) } }
+    for n in touched {
+        if p.doc.kind(n) != .Free { continue }
+        p.states.set(n, 0)
+        p.styles.forget_motion(n)
+    }
 }
 
 /// What the host keeps in `std.hot`. Taking a page moves this one word, not the page.
@@ -285,11 +388,12 @@ pub fn Slot.new(move page: Page) -> Slot { Slot { page: Box.new(move page) } }
 
 /// The handle that C code carries for a page.
 @derive(Copy, Eq, Show)
+@repr(C)
 pub struct Handle { pub raw: u64 }
 
 priv const KEY: std.hot.BoxKey<Slot> = std.hot.box_key<Slot>()
 
-pub fn Handle.open(move page: Page) -> Handle { Handle { raw: std.hot.box_new(Slot.new(move page)) } }
+pub fn Handle.open(move page: Page) -> Handle { Handle { raw: std.hot.box_new_shared(Slot.new(move page)) } }
 pub fn Handle.close(h: Handle) {
     let _ = h.with({ mut p => p.leave() })
     let _ = std.hot.try_box_drop<Slot>(h.raw)

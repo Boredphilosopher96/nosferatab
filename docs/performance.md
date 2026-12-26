@@ -169,10 +169,15 @@ display list 40, everything else 20. Each package tests its own share.
   first 100 forced layouts only a random one in 16 is traced. Setting a width and reading it back 20,000 times
   took 146 ms without the record, 196 ms with every layout traced, and no more than without it when sampled
   (Linux x64, three runs each).
+- **What a viewer sees** (`engine/page/watch.blood`) is followed only while a profile or a timeline runs, since the page
+  has to be laid out whenever Chromium would show it. Layout shifts score as in Chromium: on 45 of 47 small pages
+  the sum is the same to six digits. Shadows and outlines are a little off. The largest content leaves out
+  background images, which aren't drawn yet. Without scroll anchoring, a page that grows above a scrolled view
+  shifts here and not in Chromium.
 - **A timeline** (`engine/page/record.blood`) has every task, parse, script, call, timer, frame, event, style, layout and
   paint with its start and end, and the calling lines of each forced layout. It runs only between
-  `Browser.start_record` and `Browser.take_record`, and goes on over navigations. It doesn't know layout shifts,
-  the largest contentful paint, garbage collection, raster or network times.
+  `Browser.start_record` and `Browser.take_record`, and goes on over navigations. It doesn't know
+  garbage collection, raster or network times.
 
 ## Where the time should go, and what we do about it
 
@@ -184,7 +189,7 @@ display list 40, everything else 20. Each package tests its own share.
 | Reading the DOM from script | V8 fast calls that read the node table directly, for the getters a profile shows |
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
 | Recomputing after a change | Invalidation sets built from the selectors, so that `.open` touches only what it can affect |
-| Layout | Results cached by constraint space. A changed subtree stops at the first ancestor whose result is unchanged |
+| Layout | Results cached by constraint space, and kept from one layout to the next. Only changed boxes and those around them are laid out again, with the same result as a full layout (`engine/layout/kept.blood`). Only what changed is copied into the fragment tree while every fragment keeps its row (`patch.blood`) |
 | Shaping | A cache by word, font and size, as in Blink |
 | Painting | Display list pieces kept per stacking context. Only tiles whose content changed are drawn |
 | Encoding | PNG bands compressed separately and in parallel. A band that did not change is not compressed again |

@@ -5,13 +5,13 @@
 /// again, with `V8(call.runtime)` among them, and passes the call to `nt.script`.
 namespace nt.v8
 
-/// Starts V8 in this process with settings of your own. Otherwise the first [[Runtime.open]] starts it,
+/// Starts V8 in this process with settings of your own. Otherwise a runtime starts it when it first needs it,
 /// and later calls do nothing. `flags` are V8's command line flags, and
 /// `workers` 0 starts one background thread per core.
 pub fn start(flags: view str, workers: i32) needs { Native } { Native.init(flags, workers) }
 
 /// `user` comes back in every [[Call]]. `heap_limit` is in bytes, and 0 leaves V8's own.
-pub fn Runtime.open(host: std.ffi.CFn<fn(Call, [nt.script.Arg], [u8])>, user: u64, heap_limit: u64) -> Runtime needs { Native } {
+pub fn Runtime.open(host: std.ffi.CFn<fn(Call, [nt.script.Arg], [u8]) -> i32>, user: u64, heap_limit: u64) -> Runtime needs { Native } {
     Native.rt_new(host, user, heap_limit)
 }
 /// Closes every world. No copy of the runtime may be used afterwards.
@@ -21,6 +21,11 @@ pub fn Runtime.set_user(rt: Runtime, user: u64) needs { Native } { Native.set_us
 pub fn Runtime.pump(rt: Runtime, max: i32) -> i32 needs { Native } { Native.pump(rt, max) }
 /// Stops the running script, from any thread.
 pub fn Runtime.terminate(rt: Runtime) needs { Native } { Native.terminate(rt) }
+/// The page group whose host call last ended in a failed check, once.
+pub fn Runtime.take_broken(rt: Runtime) -> Option<u32> needs { Native } {
+    let group = Native.take_broken(rt)
+    if group < 0 { .None } else { .Some(group.to_u32()) }
+}
 /// Makes the global object of the next world ahead of time. That is a third of the work of opening a
 /// page, so call it while nobody waits, after the interfaces are installed. False if one is there.
 pub fn Runtime.prepare(rt: Runtime) -> bool needs { Native } { Native.prepare(rt) != 0 }
@@ -99,7 +104,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
             }
         }
     }
-    fn open_world(group: u32, name: view str) -> nt.script.World { nt.script.World { raw: Native.world_open(rt, group, name) } }
+    fn open_world(host: nt.script.Host, name: view str) -> nt.script.World { nt.script.World { raw: Native.world_open(rt, host, name) } }
     fn close_world(world: nt.script.World) { Native.world_close(rt, world.raw) }
 
     fn run(world: nt.script.World, source: view str, url: view str, line: u32) -> nt.script.Value fails { nt.script.Exception } {
@@ -109,6 +114,8 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
         checked(rt, Native.invoke(rt, world.raw, function.raw, this.raw, args))?
     }
     fn checkpoint() { Native.checkpoint(rt) }
+    fn limit(ms: u32) { Native.limit(rt, ms) }
+    fn hold(on: bool) { Native.hold(rt, if on { 1i32 } else { 0i32 }) }
     fn enqueue(world: nt.script.World, function: nt.script.Value) { Native.enqueue(rt, world.raw, function.raw) }
     fn take_uncaught(group: u32, mut out: Vec<nt.script.Uncaught>) {
         let raw = UncaughtRaw { kind: 0, world: 0, promise: 0, failure: NO_FAILURE }
@@ -116,9 +123,10 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
             let kind: nt.script.UncaughtKind = match raw.kind {
                 0 => .Error
                 1 => .Rejected
+                3 => .Stopped
                 _ => .HandledLater
             }
-            out.push(nt.script.Uncaught { kind, promise: value(raw.promise), exception: exception(raw.failure) })
+            out.push(nt.script.Uncaught { kind, promise: value(raw.promise), exception: exception(raw.failure), limit_ms: if raw.kind == 3 { raw.world } else { 0u32 } })
         }
     }
     fn host_function(world: nt.script.World, op: u32, data: f64) -> nt.script.Value { value(Native.host_function(rt, world.raw, op, data)) }
@@ -192,8 +200,8 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn array(world: nt.script.World, items: [nt.script.Value]) -> nt.script.Value { value(Native.array(rt, world.raw, items)) }
     fn same(a: nt.script.Value, b: nt.script.Value) -> bool { Native.same(rt, a.raw, b.raw) != 0 }
 
-    fn node(world: nt.script.World, n: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef) -> nt.script.Value {
-        value(Native.wrap_node(rt, world.raw, node(n), interface, node(root)))
+    fn node(world: nt.script.World, n: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32) -> nt.script.Value {
+        value(Native.wrap_node(rt, world.raw, node(n), interface, node(root), root_interface))
     }
     fn object(world: nt.script.World, o: nt.script.ObjectRef) -> nt.script.Value {
         value(Native.wrap_object(rt, world.raw, ObjectRaw { interface: o.interface, id: o.id }))
@@ -206,15 +214,16 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
             for i in 0..n { out.push(nt.script.ObjectRef { interface: some[i].interface, id: some[i].id }) }
         }
     }
-    fn regroup(nodes: [nt.base.NodeRef], root: nt.base.NodeRef) {
+    fn tree_joined(top: nt.base.NodeRef, root: nt.base.NodeRef, root_interface: u32) { Native.tree_joined(rt, node(top), node(root), root_interface) }
+    fn tree_left(group: Option<u32>, nodes: [nt.base.NodeRef], top: nt.base.NodeRef, top_interface: u32) {
         let raw = Vec.with_capacity<NodeRaw>(nodes.len())
         for i in 0..nodes.len() { raw.push(node(nodes[i])) }
-        Native.regroup(rt, raw, node(root))
+        Native.tree_left(rt, if group is .Some(g) { g.to_i64() } else { -1 }, raw, node(top), top_interface)
     }
     fn take_dead(group: u32, mut out: Vec<nt.base.NodeRef>) {
         let some = [NodeRaw { id: 0, generation: 0 }; 64]
         loop {
-            let n = Native.take_dead_trees(rt, group, mut some)
+            let n = Native.take_dead_nodes(rt, group, mut some)
             if n == 0 { break }
             for i in 0..n { out.push(nt.base.NodeRef { node: nt.base.NodeId { raw: some[i].id }, generation: some[i].generation }) }
         }
@@ -230,6 +239,8 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn ret_number(v: f64) { Native.ret_number(rt, v) }
     fn ret_text(v: view str) { Native.ret_text(rt, v) }
     fn ret_value(v: nt.script.Value) { Native.ret_value(rt, v.raw) }
+    fn lend_tree(doc: nt.dom.Doc) { Native.lend_tree(rt, doc.all()) }
+    fn ret_node(n: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32) { Native.ret_node(rt, node(n), interface, node(root), root_interface) }
     fn ret_missing() { Native.ret_missing(rt) }
     fn throw_dom(name: view str, message: view str) { Native.throw_dom(rt, name, message) }
     fn throw_type(message: view str) { Native.throw_type(rt, message) }

@@ -19,6 +19,11 @@ pub fn invoke(h: Host, world: World, function: Value, this: Value, args: [Value]
 
 /// Runs a script and reports what it throws, with microtasks afterwards.
 pub fn run_script(h: Host, world: World, source: view str, url: view str, line: u32) -> Option<Value> needs { Js } {
+    make_ready(h, world)
+    run_now(h, world, source, url, line)
+}
+
+priv fn run_now(h: Host, world: World, source: view str, url: view str, line: u32) -> Option<Value> needs { Js } {
     let piece = h.begin_piece()
     enter(h)
     let result: Option<Value> = .None
@@ -29,6 +34,42 @@ pub fn run_script(h: Host, world: World, source: view str, url: view str, line: 
     if leave(h) is .Some(ms) { name_run(h, ms, .Some(Site { url: url.to_owned(), function: "", line, column: 1 })) }
     if piece is .Some(start) { h.end_piece(.Script { at: nt.page.Place { function: "", url: nt.page.recorded_url(url), line, column: 1 } }, start) }
     result
+}
+
+/// Sets a world up before its first script. Until then it costs nothing, and a page that never runs a
+/// script never starts V8. Every way into a world's JavaScript begins here.
+pub fn make_ready(h: Host, world: World) needs { Js } {
+    let first = h.realm() { mut r =>
+        let found = false
+        for i in 0..r.worlds.len() {
+            if r.worlds[i].world == world && !r.worlds[i].ready {
+                r.worlds[i].ready = true
+                found = true
+            }
+        }
+        found
+    }
+    if first != .Some(true) { return }
+    if run_now(h, world, "globalThis", "", 1) is .Some(global) {
+        let _ = h.realm({ mut r => for i in 0..r.worlds.len() { if r.worlds[i].world == world { r.worlds[i].global = global } } })
+    }
+    // Properties that a page sets on `document` must last. Before this, scripts see no document.
+    let document = h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) })
+    if document is .Some(node) {
+        let owner = wrap_target(h, world, .Window)
+        let wrapper = wrap_node(h.page, world, node)
+        let _ = Js.keep_on(owner, wrapper)
+        Js.drop_value(wrapper)
+        Js.drop_value(owner)
+    }
+    if is_worker(h) {
+        make_worker_world(h, world)
+        open_net(h, world)
+        return
+    }
+    for setup in [WORLD_SETUP, "$LAZY_SETUP(true)"] { if run_now(h, world, setup, "", 1) is .Some(v) { Js.drop_value(v) } }
+    set_up_motion(h, world)
+    open_net(h, world)
 }
 
 /// Goes around everything that runs JavaScript, with [[leave]].
@@ -53,6 +94,7 @@ fn leave(h: Host) -> Option<f64> needs { Js } {
 /// Gives V8's inspector one message of a driver, which can run scripts. `Js.take_inspected` has the
 /// answers.
 pub fn inspect(h: Host, session: u32, message: [u8]) needs { Js } {
+    for w in h.realm({ mut r => r.worlds.clone() }) ?? [] { make_ready(h, w.world) }
     enter(h)
     Js.inspect(h.group, session, message)
     let _ = leave(h)
@@ -81,6 +123,13 @@ pub fn checkpoint(h: Host) needs { Js } {
                     report(h, move exception)
                     again = true
                 }
+                .Stopped => {
+                    Js.drop_value(u.promise)
+                    let limit = u.limit_ms.to_u64() * 1_000_000
+                    let Uncaught { exception, .. } = move u
+                    keep_stop(h, move exception, limit)
+                    again = true
+                }
                 .Rejected | .HandledLater => {
                     if u.kind == .Rejected && is_module_run(h, u.promise) {
                         Js.drop_value(u.promise)
@@ -97,21 +146,53 @@ pub fn checkpoint(h: Host) needs { Js } {
     let _ = h.realm() { mut r => r.depth = 0 }
 }
 
+/// Keeps for agents that V8 stopped a script. The page itself can't notice. Its time moves on by what the
+/// script took, so that one that does it again and again can't keep a command waiting for long.
+priv fn keep_stop(h: Host, move e: Exception, took: u64) needs { Js } {
+    Js.drop_value(e.value)
+    let _ = h.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.stopped-script", nt.base.NodeId.none()) }
+    let place = if e.stack.is_empty() { "" } else { ", in ${e.stack}" }
+    let said = Option.Some("${e.message}, at ${short_url(e.url)}:${e.line}:${e.column}$place")
+    let _ = h.realm() { mut r =>
+        r.time.jump(r.time.now + took)
+        r.stopped = std.mem.replace(mut said, .None)
+    }
+    let message = h.realm({ mut r => r.stopped.clone() }) ?? .None
+    add_problem(h, Problem { message: message ?? "", url: e.url.clone(), line: e.line, column: e.column, stack: "", at: 0.0 })
+}
+
+/// The last part of an address, by which people know a script.
+priv fn short_url(url: view str) -> str {
+    let path = url[0..url.find("?") ?? url.len()]
+    let name = path[(if path.contains("/") { (path.rfind("/") ?? 0) + 1 } else { 0 })..]
+    if name.is_empty() || url.starts_with("data:") { "script" } else { "$name" }
+}
+
 /// The page may have stopped halfway because of a gap in the engine, so its capture isn't exact.
 priv fn keep_problem(h: Host, e: Exception) {
     let _ = h.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.uncaught-error", nt.base.NodeId.none()) }
+    add_problem(h, Problem { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone(), at: 0.0 })
+}
+
+/// Keeps a problem for agents, who look at the page. A worker sends its problems there.
+fn add_problem(h: Host, move p: Problem) {
+    if creator_of(h) is .Some(up) { return up.put(.Trouble { problem: p }) }
+    let slot = Option.Some(p)
     let _ = h.realm() { mut r =>
-        if r.problems.len() < PROBLEMS_MAX {
-            r.problems.push(Problem {
-                message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone()
-                at: r.now_ms()
-            })
+        if std.mem.replace(mut slot, .None) is .Some(one) && r.problems.len() < PROBLEMS_MAX {
+            one.at = r.now_ms()
+            r.problems.push(one)
         }
     }
 }
 
+/// What V8 says of a script that was stopped, in place of an error.
+const TERMINATED: str = "execution was terminated"
+
 /// Fires `error` at the window for an exception that nothing caught, and keeps it for agents.
 pub fn report(h: Host, move e: Exception) needs { Js } {
+    // [[keep_stop]] tells of it.
+    if e.message == TERMINATED { return Js.drop_value(e.value) }
     e.message = "Uncaught ${e.message}"
     keep_problem(h, e)
     if h.realm({ mut r => if r.worlds.is_empty() { Option.None } else { Option.Some(r.worlds[0].world) } }) is .Some(.Some(world)) { Js.inspect_error(world, e) }
@@ -127,16 +208,19 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
             Option.Some((id, r.worlds[0].world))
         }
     }
+    let is_nested = h.realm({ mut r => r.reporting }) == .Some(true) && !(event is .Some(.Some(_)))
+    let canceled = is_nested
     if event is .Some(.Some(made)) {
         let (id, world) = made
         let wrapper = wrap_event(h, world, id)
         let held = Js.keep_on(wrapper, e.value)
         let _ = h.realm() { mut r => r.events.set_field(id, field_key(ERROR_EVENT, "error"), .Held { value: held }) }
-        let _ = dispatch(h, id, .Window)
+        canceled = dispatch(h, id, .Window)
         let _ = h.realm({ mut r => r.events.done(id) })
         Js.drop_value(wrapper)
         let _ = h.realm() { mut r => r.reporting = false }
     }
+    if !canceled { hand_up(h, Failure { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column }) }
     Js.drop_value(e.value)
 }
 
@@ -155,6 +239,7 @@ pub fn wrap_target(h: Host, world: World, t: Target) -> Value needs { Js } {
         .Node { node } => wrap_node(h.page, world, node)
         .Object { object } => Js.object(world, object)
         .Window => {
+            make_ready(h, world)
             let global = h.realm() { mut r =>
                 let found: Option<Value> = .None
                 for w in r.worlds { if w.world == world { found = .Some(w.global) } }
@@ -217,7 +302,7 @@ pub fn dispatch(h: Host, id: u32, target: Target) -> bool needs { Js } {
         for known in wrappers { if known.world == world { event = .Some(known.global) } }
         if event.is_none() {
             let made = wrap_event(h, world, id)
-            wrappers.push(OpenWorld { world, global: made })
+            wrappers.push(OpenWorld { world, global: made, ready: true })
             event = .Some(made)
         }
         if event is .Some(value) { call_listener(h, id, value, hit) }
