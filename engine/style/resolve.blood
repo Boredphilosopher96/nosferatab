@@ -11,6 +11,8 @@ pub struct Above {
     /// The nearest ancestor with a box is a flex or grid container, whose children become blocks.
     pub blockify: bool
     pub is_root: bool
+    /// It is inside of an outer `svg`, which draws all that is in it by its own zoom.
+    pub in_svg: bool = false
 }
 
 /// Whether children become block-level. Those of the old flexbox do not.
@@ -26,7 +28,8 @@ pub fn Styles.resolve_element(
     let n = doc.node(node)
     let who = Who { node, tag: if n.ns == .Html { n.name } else { nt.base.Atom.none() }, pseudo: .None }
     collect_sources(mut s.engine, .None, s.hint_of(node), s.inline_of(node))
-    compute(mut s, doc, names, mut ledger, who, above)
+    let in_svg = n.ns == .Svg && doc.node(n.parent).ns == .Svg
+    compute(mut s, doc, names, mut ledger, who, Above { in_svg, ..above })
 }
 
 @derive(Copy)
@@ -114,16 +117,20 @@ priv fn compute_base(
         for part in [parent.font, parent.text, parent.rare_inherited, parent.vars] { s.engine.key.push(part) }
     }
     s.engine.key.push(who.tag.raw)
-    s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if who.pseudo == .FirstLine { 64u32 } else { 0 }))
+    s.engine.key.push((if above.blockify { 2u32 } else { 0 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { 4u32 } else { 0 }) | (if who.pseudo == .Marker { 8u32 } else { 0 }) | (if s.engine.uses_container_units { 16u32 } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }) | (if who.pseudo == .FirstLine { 128u32 } else { 0 }))
     for i in 0..s.engine.cascade.sources.len() {
         let x = s.engine.cascade.sources[i]
         s.engine.key.push(x.block)
         s.engine.key.push(x.from)
         s.engine.key.push((x.origin.to_u32() << 16) | x.layer.to_u32())
     }
-    if s.engine.asks_attrs() { return compute_new(mut s, doc, names, mut ledger, who, above, .None) }
+    if s.engine.asks_attrs() {
+        let id = compute_new(mut s, doc, names, mut ledger, who, above, .None, .None)
+        return with_tries(mut s, doc, names, mut ledger, who, above, .None, id)
+    }
     if s.engine.seen.find(s.engine.key) is .Some(row) { return s.engine.answers[row.to_u64()] }
-    let id = compute_new(mut s, doc, names, mut ledger, who, above, .None)
+    let id = compute_new(mut s, doc, names, mut ledger, who, above, .None, .None)
+    if s.style(id).rare != 0 { id = with_tries(mut s, doc, names, mut ledger, who, above, .None, id) }
     let _row = s.engine.seen.put(s.engine.key.clone())
     s.engine.answers.push(id)
     id
@@ -153,13 +160,16 @@ priv struct Work {
     mode: nt.css.WritingMode
     rtl: bool
     initial: Computed
+    /// See [[AnchoredGroup]].
+    anchored: Vec<nt.css.PropValue>
+    trying: Option<Trying>
     /// The parent's style.
     above: nt.base.StyleId
 }
 
 /// With `base`, the style without them, this puts what moves on top.
 priv fn compute_new(
-    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above, base: Option<nt.base.StyleId>
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above, base: Option<nt.base.StyleId>, trying: Option<Trying>
 ) -> nt.base.StyleId needs { nt.text.Shaper } {
     let from = s.style(above.parent)
     let parent = s.computed(above.parent)
@@ -168,7 +178,7 @@ priv fn compute_new(
     env.parent_rtl = parent.text.rtl
     env.dark = parent.text.dark
     let initial = Computed.initial(env)
-    if above.is_root { parent.font.size = initial.font.size }
+    parent.font.size = if above.is_root { initial.font.size } else { parent.font.plain_size }
     let c = Computed.initial(env)
     c.font = parent.font.clone()
     c.text = parent.text
@@ -183,13 +193,33 @@ priv fn compute_new(
     let start = s.engine.known.passed_on(mut s.engine.vars, from.vars)
     let vars = Substitution.new(s.engine.vars.row(start).to_owned(), s.engine.var_decls, s.engine.known, env)
     if start != from.vars { vars.whole = .Some(s.engine.vars.row(from.vars).to_owned()) }
-    if vars.is_typed() { vars.font = .Some(c.font.clone()) }
+    if vars.is_typed() {
+        // Custom properties have their lengths without the zoom.
+        let plain = c.font.clone()
+        plain.zoom = 1.0
+        vars.font = .Some(move plain)
+    }
     vars.line = c.text.line_height
     if s.engine.asks_attrs() { for a in doc.attrs(who.node) { vars.attrs.push(nt.dom.Attr { name: a.name, value: a.value.clone() }) } }
     let row = start
     if s.engine.var_decls.len() != 0 { row = s.engine.vars.put(vars.finish(names, s.engine.known, mut s.engine.texts)) }
 
-    let w = Work { c: move c, parent: move parent, vars: move vars, env, mode, rtl, initial: move initial, above: above.parent }
+    let w = Work { c: move c, parent: move parent, vars: move vars, env, mode, rtl, initial: move initial, above: above.parent, anchored: [], trying }
+    apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw: nt.css.prop.ZOOM })
+    let zoom = if above.in_svg { 1.0 } else { zoom_within(w.parent.font.zoom, w.c.rare.get(nt.css.prop.ZOOM)) }
+    if zoom != w.parent.font.zoom {
+        let k = zoom.to_f64() / w.parent.font.zoom.to_f64()
+        w.c.grow_inherited(k, mut s.calcs)
+        w.parent.grow(k, mut s.calcs)
+        w.c.font.zoom = zoom
+    }
+    if zoom != 1.0 {
+        // What the theme draws keeps its size.
+        if auto_appearance(doc, who.node, who.tag) != .None { ledger.note(.Paint, .Visual, "zoom.control", who.node) }
+        for i in 0..5 { w.c.lines[i] = 3.0 * zoom }
+        // The width of an outline prints even without a style.
+        w.c.touched |= group_bit(.Paint)
+    }
     // Then what others depend on: the writing direction, the font and the color, in that order.
     for raw in 2..nt.css.PROP_FIRST_END {
         apply_winner(mut s, names, mut ledger, who, mut w, nt.css.PropId { raw })
@@ -216,7 +246,9 @@ priv fn compute_new(
             if w.vars.waits {
                 w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
                 s.engine.uses_metrics = true
-                w.vars.set_font(w.c.font.clone(), w.c.text.line_height, w.env)
+                let plain = w.c.font.clone()
+                plain.zoom = 1.0
+                w.vars.set_font(move plain, w.c.text.line_height, w.env)
                 row = s.engine.vars.put(w.vars.finish(names, s.engine.known, mut s.engine.texts))
             }
         }
@@ -238,8 +270,25 @@ priv fn compute_new(
         }
     }
 
+    if trying is .Some(t) {
+        if t.flip != 0 {
+            // A property without declarations can get those of another one.
+            for raw in flip_targets() {
+                let prop = nt.css.PropId { raw }
+                if s.engine.cascade.winner(prop) is .None { apply_winner(mut s, names, mut ledger, who, mut w, prop) }
+            }
+        }
+        if t.area is .Some((a, b)) {
+            let prop = nt.css.PropId { raw: nt.css.prop.POSITION_AREA }
+            let is_strong = s.engine.cascade.winner(prop) is .Some(win) && s.engine.cascade.item(s.engine.blocks, win).important
+            if !is_strong { let _ = apply(mut w.c, prop, area_value(a, b), w.env, mut s.calcs) }
+        }
+    }
+
     let (mode, rtl, place) = (w.mode, w.rtl, w.env)
-    let Work { c: done, parent: item, .. } = move w
+    let Work { c: done, parent: item, anchored, .. } = move w
+    done.font.plain_size = done.font.size
+    done.font.size *= done.font.zoom
     finish_lines(mut done)
     if who.pseudo == .Marker { adjust_marker(mut done, item, mode) }
     finish_colors(mut done, place)
@@ -250,6 +299,14 @@ priv fn compute_new(
     if who.tag == nt.base.names.TABLE {
         adjust_text(mut done.text, who.tag)
         done.touched |= group_bit(.Text)
+    }
+    let anchors: u32 = 0
+    if has(done.touched, .Rare) || !anchored.is_empty() {
+        let uses = anchor_uses(done, mut s.anchor_use)
+        if (uses != 0 || !anchored.is_empty()) && done.box.position is .Absolute | .Fixed {
+            s.anchor_use.boxes = true
+            anchors = s.add_anchored(AnchoredGroup { values: move anchored, tries: [], mirrored: [], uses })
+        }
     }
     let touched = done.touched
     let Computed { box, surround, border, flex, font, text, paint, rare, rare_inherited, grid, place, .. } = move done
@@ -266,6 +323,7 @@ priv fn compute_new(
         vars: row
         grid: if has(touched, .Grid) { s.add_grid(move grid) } else { 0 }
         place: if has(touched, .Place) { s.add_place(move place) } else { 0 }
+        anchored: anchors
     }
     s.add(style)
 }
@@ -303,6 +361,27 @@ priv fn apply_winner(
 ) needs { nt.text.Shaper } {
     if who.pseudo == .FirstLetter && !styles_letters(prop) || who.pseudo == .FirstLine && !styles_lines(prop) { return }
     let at = s.engine.cascade.winner(prop)
+    // The property whose declarations count. Another one if a fallback flips the box.
+    let from = prop
+    let trying = w.trying
+    if w.trying is .Some(t) && t.flip != 0 {
+        let is_strong = at is .Some(win) && s.engine.cascade.item(s.engine.blocks, win).important
+        let other = flip_source(prop.raw, t.flip, w.rtl)
+        if !is_strong && other != prop.raw {
+            from = nt.css.PropId { raw: other }
+            at = s.engine.cascade.winner(from)
+        }
+        if is_strong { w.trying = .Some(Trying { flip: 0, ..t }) }
+    }
+    apply_from(mut s, names, mut ledger, who, mut w, prop, from, at)
+    w.trying = trying
+}
+
+/// Applies the declarations of `from`, strongest first from `at`, to `prop`.
+priv fn apply_from(
+    mut s: Styles, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, mut w: Work, prop: nt.css.PropId, from: nt.css.PropId, first: Option<Winner>
+) needs { nt.text.Shaper } {
+    let at = first
     while at is .Some(win) {
         let source = s.engine.cascade.sources[win.source.to_u64()]
         if who.pseudo == .Marker && source.origin != UA && !prop.fits_marker() { return }
@@ -317,6 +396,11 @@ priv fn apply_winner(
                             w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
                             s.engine.uses_metrics = true
                         }
+                        if is_moved(w, v) {
+                            let own = v.clone()
+                            apply_moved(mut s, mut w, prop, from, own)
+                            return
+                        }
                         let fits = apply(mut w.c, prop, v, w.env, mut s.calcs)
                         if source.origin == AUTHOR && (!fits || !prop.is_typed()) { note_gap(mut ledger, prop, v, who.node) }
                         .None
@@ -328,7 +412,7 @@ priv fn apply_winner(
                 let out = Joined.new()
                 if !w.vars.substitute(names, s.engine.known, mut s.engine.texts, raw, mut out, 0) { .Some(.Unset) }
                 else if wide_keyword(out.text) is .Some(k) { .Some(k) }
-                else { apply_text(mut s, mut ledger, who, mut w, source.block, property, prop, out.text) }
+                else { apply_text(mut s, mut ledger, who, mut w, source.block, property, prop, from, out.text) }
             }
             .Custom { .. } => .None
         }
@@ -345,7 +429,7 @@ priv fn apply_winner(
             // Nothing has touched the property yet, so it still has its inherited or initial value.
             .Unset => { return }
             .Revert | .RevertLayer | .RevertRule => {
-                at = s.engine.cascade.reverted(s.engine.blocks, prop, win, k, w.mode, w.rtl)
+                at = s.engine.cascade.reverted(s.engine.blocks, from, win, k, w.mode, w.rtl)
             }
         }
     }
@@ -354,11 +438,11 @@ priv fn apply_winner(
 /// Parses a value that had `var()` in it as `property`, and applies the part for `prop`. A value that
 /// is invalid only now counts as `unset`.
 priv fn apply_text(
-    mut s: Styles, mut ledger: nt.base.Ledger, who: Who, mut w: Work, block: u32, property: nt.css.PropId, prop: nt.css.PropId, text: view str
+    mut s: Styles, mut ledger: nt.base.Ledger, who: Who, mut w: Work, block: u32, property: nt.css.PropId, prop: nt.css.PropId, from: nt.css.PropId, text: view str
 ) -> Option<nt.css.Wide> needs { nt.text.Shaper } {
     let slot = s.engine.reparse(property, text)
     for v in s.engine.replaced[slot].values {
-        if v.prop.to_physical(w.mode, w.rtl) != prop { continue }
+        if v.prop.to_physical(w.mode, w.rtl) != from { continue }
         if v.value is .Wide(k) { return .Some(k) }
         if prop.raw == nt.css.prop.COLOR && v.value.is_kw(nt.css.kw.CURRENTCOLOR) { return .Some(.Inherit) }
         let value = with_base(v.value, s.engine.blocks[block.to_u64()].base)
@@ -366,11 +450,34 @@ priv fn apply_text(
             w.env.metrics = .Some(metrics_of(mut s.text, w.c.font))
             s.engine.uses_metrics = true
         }
+        if is_moved(w, value) {
+            apply_moved(mut s, mut w, prop, from, value)
+            return .None
+        }
         let fits = apply(mut w.c, prop, value, w.env, mut s.calcs)
         if !fits || !prop.is_typed() { note_gap(mut ledger, prop, v.value, who.node) }
         return .None
     }
     .Some(.Unset)
+}
+
+/// Whether a value needs [[apply_moved]].
+@inline priv fn is_moved(w: Work, v: nt.css.Value) -> bool { w.trying is .Some(t) && t.flip != 0 || v is .Func { .. } && has_anchor_function(v) }
+
+/// Applies a value that a flip changes, or that holds an anchor function.
+priv fn apply_moved(mut s: Styles, mut w: Work, prop: nt.css.PropId, from: nt.css.PropId, v: nt.css.Value) needs { nt.text.Shaper } {
+    let value = if w.trying is .Some(t) && t.flip != 0 { flip_value(from.raw, v, t.flip, t.rtl) } else { v.clone() }
+    if has_anchor_function(value) {
+        let whole = absolute(value, w.c.font, w.c.text.line_height, w.env)
+        w.anchored.push(nt.css.PropValue { prop, value: whole.clone() })
+        // Without any anchor the fallbacks count, and without those nothing does.
+        let .Some(plain) = with_anchors(whole, { _n, _a, _s => .None }) else {
+            copy_prop(mut w.c, prop, w.initial)
+            return
+        }
+        value = move plain
+    }
+    let _ = apply(mut w.c, prop, value, w.env, mut s.calcs)
 }
 
 /// Says that a page uses a property without a field, unless something reads it from the rare groups
@@ -380,7 +487,10 @@ priv fn note_gap(mut ledger: nt.base.Ledger, prop: nt.css.PropId, value: nt.css.
     match prop.raw {
         nt.css.prop.CONTENT | nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.USER_SELECT
         | nt.css.prop.WILL_CHANGE | nt.css.prop.TOUCH_ACTION | nt.css.prop.TEXT_RENDERING | nt.css.prop.RESIZE
-        | nt.css.prop.APPEARANCE => { }
+        | nt.css.prop.APPEARANCE | nt.css.prop.ZOOM => { }
+        // Layout of positioned boxes reads these: see nt.layout's anchored.blood.
+        nt.css.prop.ANCHOR_NAME | nt.css.prop.ANCHOR_SCOPE | nt.css.prop.POSITION_ANCHOR | nt.css.prop.POSITION_AREA
+        | nt.css.prop.POSITION_TRY_FALLBACKS | nt.css.prop.POSITION_TRY_ORDER | nt.css.prop.POSITION_VISIBILITY => { }
         // Lines of text read these.
         nt.css.prop.TEXT_WRAP_STYLE | nt.css.prop.TEXT_OVERFLOW | nt.css.prop.LIST_STYLE_TYPE | nt.css.prop.LIST_STYLE_POSITION
         | nt.css.prop.QUOTES | nt.css.prop.UNICODE_BIDI | nt.css.prop.FIELD_SIZING | nt.css.prop.FONT_SIZE_ADJUST => { }
