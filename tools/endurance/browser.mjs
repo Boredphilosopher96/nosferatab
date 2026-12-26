@@ -13,7 +13,18 @@ export function sample(pid) {
   return { rss: n('VmRSS'), data: n('VmData'), threads: n('Threads'), files: readdirSync(`/proc/${pid}/fd`).length };
 }
 
-/** The process, which is killed when it takes more than `cap` MB. */
+/** Memory in kB of a process and all that it started, since other browsers have several. */
+function whole(pid) {
+  let rss = sample(pid).rss;
+  for (const task of readdirSync(`/proc/${pid}/task`)) {
+    for (const child of readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8').split(' ')) {
+      try { if (child) rss += whole(child); } catch { /* it ended */ }
+    }
+  }
+  return rss;
+}
+
+/** The process, which is killed when it takes more than `cap` MB with its children. */
 class Process {
   constructor(path, args, cap) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_proxy$/i.test(k)));
@@ -26,7 +37,7 @@ class Process {
     this.child.stdin.on('error', () => {});
     this.guard = setInterval(() => {
       try {
-        const { rss } = sample(this.pid);
+        const rss = whole(this.pid);
         this.peak = Math.max(this.peak, rss);
         if (rss > cap * 1024) { this.capped = true; this.child.kill('SIGKILL'); }
       } catch { /* it ended */ }

@@ -2,7 +2,9 @@
 import { readFileSync } from 'node:fs'
 
 const PRELUDE = readFileSync(new URL('prelude.js', import.meta.url), 'utf8').replace(/^\s*\/\/.*\n/gm, '')
-const DECLARATIONS = readFileSync(new URL('../css-golden.txt', import.meta.url), 'utf8').split('\n').filter(l => l && !l.startsWith('#') && l.includes('|')).map(l => l.replace('|', ':'))
+/// Two small real fonts, so that text is really shaped with fonts that come and go.
+const FONTS = ['Ahem.ttf', 'inter-400.woff2'].map(f => readFileSync(new URL('../../harness/fixtures/assets/fonts/' + f, import.meta.url)).toString('base64'))
+export const DECLARATIONS = readFileSync(new URL('../css-golden.txt', import.meta.url), 'utf8').split('\n').filter(l => l && !l.startsWith('#') && l.includes('|')).map(l => l.replace('|', ':'))
 
 export function dice(seed) {
   let s = seed >>> 0
@@ -25,7 +27,7 @@ const LENGTHS = words('0 1px 10px 50% 100% 200% -5px 1e9px -1e9px 1e30px 3355443
 const TYPES = words('text checkbox radio number range date time color file hidden password submit reset button image email month week datetime-local search x')
 const STYLES = ['display:none', 'display:block', 'display:inline', 'display:inline-block', 'display:flex', 'display:inline-flex', 'display:grid', 'display:contents', 'display:table', 'display:table-row', 'display:table-cell', 'display:list-item', 'display:flow-root', 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical',
   'position:absolute', 'position:fixed', 'position:sticky;top:0', 'position:relative', 'float:left', 'float:right', 'clear:both', 'overflow:auto', 'overflow:hidden', 'overflow:scroll', 'overflow:clip', 'columns:3', 'column-count:1000', 'writing-mode:vertical-rl', 'direction:rtl', 'transform:rotate(9deg) scale(1e9)', 'transform:perspective(1px) rotateX(89deg)', 'filter:blur(9px)', 'filter:drop-shadow(1px 1px 9px red)', 'backdrop-filter:blur(3px)', 'opacity:.5', 'mix-blend-mode:multiply', 'clip-path:circle(40%)', 'mask-image:linear-gradient(red,transparent)', 'will-change:transform',
-  'container-type:size', 'container-type:inline-size', 'contain:strict', 'content-visibility:auto', 'content-visibility:hidden', 'white-space:pre-wrap', 'font-size:0', 'font-size:1e5px', 'line-height:0', 'zoom:.1', 'zoom:20', 'transition:all .05s', 'transition:width 1s -0.5s,color .01s', 'animation:k .05s infinite alternate', 'animation:k 1s steps(3) both', 'animation:q .01s 3', 'counter-increment:c 2147483647', 'content:counter(c) "x"', 'background:url(#a) 1px 1px/1px 1px,linear-gradient(red,blue)', 'box-shadow:0 0 1e4px 1e4px red', 'border:1e5px dashed blue', 'border-image:linear-gradient(red,blue) 30 round', 'border-radius:50%/1e9px', 'scroll-snap-type:both mandatory', 'scroll-behavior:smooth', 'overscroll-behavior:none', 'resize:both;overflow:hidden', 'position-area:top', 'grid-template:repeat(3,1fr)/repeat(auto-fill,minmax(1px,1fr))', 'grid-area:2/3/9/-1', 'inset:0', 'text-overflow:ellipsis;overflow:hidden;white-space:nowrap', '--a:var(--b)', '--b:var(--a)', 'width:var(--a,10px)', 'user-select:none', 'pointer-events:none', 'visibility:hidden', 'initial-letter:3', 'text-decoration:underline wavy red 1e4px', 'border-collapse:collapse', 'aspect-ratio:1/1e9', 'object-fit:cover', 'hyphens:auto', 'text-wrap:balance']
+  'container-type:size', 'container-type:inline-size', 'contain:strict', 'content-visibility:auto', 'content-visibility:hidden', 'white-space:pre-wrap', 'font-size:0', 'font-size:1e5px', 'line-height:0', 'zoom:.1', 'zoom:20', 'transition:all .05s', 'transition:width 1s -0.5s,color .01s', 'animation:k .05s infinite alternate', 'animation:k 1s steps(3) both', 'animation:q .01s 3', 'counter-increment:c 2147483647', 'content:counter(c) "x"', 'background:url(#a) 1px 1px/1px 1px,linear-gradient(red,blue)', 'box-shadow:0 0 1e4px 1e4px red', 'border:1e5px dashed blue', 'border-image:linear-gradient(red,blue) 30 round', 'border-radius:50%/1e9px', 'scroll-snap-type:both mandatory', 'scroll-behavior:smooth', 'overscroll-behavior:none', 'resize:both;overflow:hidden', 'position-area:top', 'grid-template:repeat(3,1fr)/repeat(auto-fill,minmax(1px,1fr))', 'grid-area:2/3/9/-1', 'inset:0', 'text-overflow:ellipsis;overflow:hidden;white-space:nowrap', '--a:var(--b)', '--b:var(--a)', 'width:var(--a,10px)', 'user-select:none', 'pointer-events:none', 'visibility:hidden', 'initial-letter:3', 'text-decoration:underline wavy red 1e4px', 'border-collapse:collapse', 'aspect-ratio:1/1e9', 'object-fit:cover', 'hyphens:auto', 'font-family:f0', 'font-family:f1,f2', 'font:20px f1', 'font:italic 700 12px/1 f2,f0', 'text-wrap:balance']
 const TEXT = ['x', 'word word word', ' ', '\u05d0\u05d1 abc \u05d2', '\u{1f600}', 'e\u0301\u0302', 'super\u00adcali\u200bfragilistic', '\u202e\u2066x', '1 2 3', '\u4e2d\u6587\u5b57', '\ud83d']
 
 /// `api` maps each interface to its members as `{ name, how }`, see [[members]] in fuzz.mjs.
@@ -48,7 +50,7 @@ export function makePage(seed, api) {
     if (which < 12) return `${selector()}{${style()}}`
     return [`@media (min-width:${roll(1500)}px){${which === 12 && inner()}}`, `@container (width > ${roll(500)}px){${which === 13 && inner()}}`, `@supports (display:grid){${which === 14 && inner()}}`, `@layer l${roll(3)}{${which === 15 && inner()}}`,
       `@keyframes ${pick(['k', 'q'])}{0%{${style()}}37%{${style()}}to{${style()}}}`, `@scope (.a) to (.b){${which === 17 && inner()}}`, `${selector()}{${style()};&:hover{${style()}} ${which === 18 && inner()}}`,
-      `@property --a{syntax:"<length>";inherits:${roll(2) === 1};initial-value:3px}`, `@font-face{font-family:f${roll(3)};src:url(data:font/woff2,x)}`, `@counter-style s{system:cyclic;symbols:"x" "y"}`][which - 12]
+      `@property --a{syntax:"<length>";inherits:${roll(2) === 1};initial-value:3px}`, `@font-face{font-family:f${roll(3)};src:${roll(3) ? `url(data:font/woff2;base64,${pick(FONTS)})` : 'url(data:font/woff2,x)'}${pick(['', ';unicode-range:U+61-7a', ';size-adjust:300%', ';font-display:block'])}}`, `@counter-style s{system:cyclic;symbols:"x" "y"}`][which - 12]
   }
   const attribute = () => {
     const name = pick(ATTRIBUTES)
@@ -93,9 +95,43 @@ export function makePage(seed, api) {
     if (how === 'call') return `${self}.${name}(${Array.from({ length: roll(5) }, () => value(depth)).join(',')})`
     return how === 'set' && roll(3) ? `${self}.${name}=${value(depth)}` : `${self}.${name}`
   }
+  /// What random calls of members alone don't get to work: each statement here has what the feature needs.
+  const topic = roll(4)
+  const topics = (a, b, depth, small) => {
+    const face = () => `O('FontFace',${n()})`, fontContext = `O('CanvasRenderingContext2D',${n()})`, later = depth > 2 ? '()=>1' : callback(depth), moves = () => `O('Animation',${n()})`
+    const fonts = [
+      () => `document.fonts.add(new FontFace('f${small()}',F(${n()})))`, () => `document.fonts.add(${face()})`, () => `document.fonts.delete(${face()})`, () => `document.fonts.clear()`, () => `R('font loaded',${face()}.load())`, () => `document.fonts.load('${pick(['12px f0', '700 20px f1', 'italic 9px f2'])}','ab').then(${later})`, () => `document.fonts.ready.then(${later})`, () => `document.fonts.check('9px f${small()}')`,
+      () => `${face()}.${pick(["family='f1'", "weight='100 900'", "unicodeRange='U+0-ff'", "sizeAdjust='50%'", "style='italic'", 'status'])}`, () => `[...document.fonts].forEach(f=>document.fonts.${pick(['delete', 'add'])}(f))`,
+      () => `(()=>{const c=${fontContext};c.font='${pick([10, 40, 900])}px f${small()}';c.${pick(['fillText', 'strokeText'])}(${quoted(text())},${small()},20);R('canvas text')})()`, () => `${fontContext}.measureText('word').width`, () => `${a}.style.font='${pick([10, 33])}px f${small()}'`, () => `(()=>{const s=document.createElement('style');s.textContent=${quoted(rule())}+'@font-face{font-family:f${small()};src:'+F(${4 * n()})+'}';document.head.append(s);keep(s)})()`,
+      () => `document.querySelectorAll('style').forEach((s,i)=>i%2&&s.remove())`,
+    ]
+    const messages = [
+      () => `W(${quoted(pick(['self', 'onmessage=null', 'close()', 'postMessage(new Uint8Array(9))', 'throw 1', "const c=new OffscreenCanvas(9,9);c.getContext('2d').fillText('x',1,9);postMessage(c.transferToImageBitmap?.())", 'const m=new MessageChannel();postMessage(m.port1,[m.port1]);m.port2.onmessage=e=>postMessage(e.data);m.port2.postMessage(1)', "new BroadcastChannel('b').postMessage(1)", 'setInterval(()=>postMessage(1),5)']))})`,
+      () => `O('Worker',${n()}).postMessage(${value(depth)})`, () => `(()=>{const m=new MessageChannel();m.port1.onmessage=e=>{keep(e);R('port answered');(${later})(e)};keep(m.port2);O('Worker',${n()}).postMessage({a:1},[m.port2])})()`, () => `O('Worker',${n()}).terminate()`, () => `(()=>{const m=new MessageChannel();m.port1.onmessage=${later};m.port2.postMessage(${value(depth)});keep(m.port1);keep(m.port2)})()`,
+      () => `O('MessagePort',${n()}).${pick(['close()', 'start()', `postMessage(${value(depth)})`, `postMessage(0,[O('MessagePort',${n()})])`])}`, () => `T('iframe',${n()}).contentWindow.postMessage(1,'*',[O('MessagePort',${n()})])`, () => `(()=>{const f=T('iframe',${n()}),w=f.contentWindow;f.remove();keep(w.document);w.postMessage(1);w.getComputedStyle(w.document.body).width;w.document.body.append(${a})})()`,
+      () => `structuredClone(${value(depth)})`, () => `O('BroadcastChannel',${n()}).${pick(['postMessage(1)', 'close()', `onmessage=${later}`])}`,
+    ]
+    const motion = [
+      () => `keep(${a}.animate(${pick(["[{width:'0'},{width:'90px'}]", "{transform:['none','rotate(1turn)'],offset:[0,.1]}", "[{font:'20px f1'},{font:'9px f2'}]", '[]', 'null', "[{left:'0',easing:'steps(2)'},{left:'1e9px'}]"])},${pick(['50', '0', '1e9', "{duration:20,iterations:Infinity,direction:'alternate'}", "{duration:30,fill:'both',composite:'add',pseudoElement:'::before'}", '{delay:-1e308,duration:1}'])}))`,
+      () => `${moves()}.${pick(['play()', 'pause()', 'cancel()', 'finish()', 'reverse()', 'commitStyles()', 'persist()', `currentTime=${pick(NUMBERS)}`, `playbackRate=${pick(NUMBERS)}`, `startTime=${pick(NUMBERS)}`, `effect=null`, `onfinish=${later}`, `finished.then(${later})`, `updatePlaybackRate(${pick(NUMBERS)})`])}`, () => `document.getAnimations().forEach(x=>{keep(x);x.${pick(['cancel()', 'pause()', 'finish()', 'effect.setKeyframes([{color:"red"}])', 'effect.updateTiming({duration:3})', `effect.target=${a}`])}})`,
+      () => `document.startViewTransition?.(${later})`, () => `${a}.style.transition='all .02s';${a}.offsetWidth;${a}.style.width='${small()}9px'`,
+    ]
+    const box = `T('x-box',${n()})`, field = `T('${pick(['input', 'textarea', 'select', 'button'])}',${n()})`, editing = `T('div',${n()})`
+    const elements = [
+      () => `customElements.define('${pick(['x-box', 'my-el', 'x-in'])}',class extends HTMLElement{static formAssociated=true;static observedAttributes=['class','slot'];constructor(){super();try{this.i=this.attachInternals();this.attachShadow({mode:'open',delegatesFocus:true}).innerHTML='<slot></slot><input>'}catch{}}connectedCallback(){R('custom element connected');${body(Math.max(depth, 2))}}disconnectedCallback(){${body(Math.max(depth, 2))}}attributeChangedCallback(){S(()=>this.remove())}formResetCallback(){R('form reset seen');this.i.setFormValue('x')}connectedMoveCallback(){this.remove()}})`,
+      () => `${box}.i.${pick(["setFormValue('v')", "setValidity({customError:true},'m',this)", 'states.add("on")', 'form', 'checkValidity()', 'reportValidity()'])}`, () => `customElements.upgrade(${a})`, () => `customElements.whenDefined('x-box').then(${later})`, () => `${a}.append(document.createElement('x-box'),new (customElements.get('x-box')))`, () => `${a}.moveBefore(${b},${a}.firstChild)`,
+      () => `(()=>{const e=${a};e.popover='${pick(['auto', 'manual', 'hint'])}';e.showPopover(${pick(['', `{source:${b}}`])});e.addEventListener('beforetoggle',${later},{once:true})})()`, () => `(()=>{const e=${a};e.popover='auto';e.showPopover();e.${pick(['remove()', "popover='manual'", 'removeAttribute("popover")', 'hidePopover()', `replaceWith(${b})`])}})()`, () => `(()=>{const d=T('dialog',${n()});d.isConnected||document.body.append(d);d.open||d.showModal();d.oncancel=${later};d.${pick(['close("r")', 'remove()', 'requestClose()', 'open=false', 'offsetWidth'])}})()`,
+      () => `(()=>{const b=document.createElement('button');b.commandForElement=${a};b.command='${pick(['toggle-popover', 'show-modal', 'close'])}';b.popoverTargetElement=${b};document.body.append(b);b.click()})()`,
+      () => `new FormData(T('form',${n()})).${pick(["append('a',new Blob(['x']))", 'forEach(keep)', "getAll('s').length"])}`, () => `${field}.${pick(["setCustomValidity('no')", 'reportValidity()', 'stepUp(3)', 'stepDown(1e9)', 'select()', 'showPicker()', 'form', 'labels.length', "valueAsNumber=1e300", 'valueAsDate=new Date(8.64e15)', 'willValidate', 'validity.valid', "setAttribute('form','i1')"])}`, () => `T('select',${n()}).${pick(['add(new Option("x"))', 'remove(0)', 'multiple=true', 'innerHTML="<optgroup><option selected>x"', 'options.selectedIndex=1', 'replaceChildren()'])}`,
+      () => `(()=>{const e=${editing};e.isConnected||document.body.append(e);e.contentEditable='${pick(['true', 'plaintext-only'])}';e.focus();getSelection().collapse(e.firstChild||e,0);document.execCommand('${pick(words('insertText insertHTML insertParagraph insertLineBreak delete forwardDelete bold formatBlock insertUnorderedList indent undo redo selectAll createLink removeFormat justifyCenter'))}',false,${string(depth)})})()`,
+      () => `(()=>{const f=T('iframe',${n()});f.isConnected||document.body.append(f);f.srcdoc=${quoted(markup(2))};f.onload=${later};keep(f.contentDocument)})()`, () => `(()=>{const f=T('iframe',${n()}),d=f.contentDocument;d.open();d.write(${quoted(markup(2))});d.close();${a}.append(d.body.firstChild);d.fonts?.forEach(x=>document.fonts.add(x))})()`, () => `T('iframe',${n()}).${pick(["src='about:blank'", 'remove()', 'contentWindow.stop()', 'contentWindow.location.reload()', `contentWindow.frameElement.replaceWith(${a})`, 'contentWindow.parent.document.title', 'contentWindow.history.length', "sandbox='allow-scripts'"])}`,
+    ]
+    return [fonts, messages, motion, elements][topic]
+  }
   const expression = depth => {
     if (depth < 4 && roll(5) === 0) return member(depth)
     const a = node(), b = node(), number = () => pick(NUMBERS), small = () => roll(4)
+    if (roll(3) === 0) return pick(topics(a, b, depth, small))()
     return pick([
       () => `${a}.append(${b})`, () => `${a}.insertBefore(${b},${a}.firstChild)`, () => `${a}.remove()`, () => `${a}.replaceWith(${b},'t')`, () => `${a}.innerHTML=${quoted(markup(1))}`, () => `${a}.outerHTML=${quoted(markup(2))}`,
       () => `${a}.textContent=${string(depth)}`, () => `${a}.replaceChildren(...${b}.childNodes)`, () => `${a}.normalize()`, () => `document.adoptNode(${a})`, () => `document.importNode(${a},true)`, () => `${a}.insertAdjacentHTML('${pick(words('beforebegin afterbegin beforeend afterend'))}',${quoted(markup(2))})`,
@@ -124,7 +160,9 @@ export function makePage(seed, api) {
   }
 
   const css = Array.from({ length: roll(12) }, rule).map(r => r + '\n').join('')
-  const html = Array.from({ length: 3 + roll(20) }, () => markup() + '\n').join('')
+  // What the page's topic works on is there from the start.
+  const ready = roll(4) ? ['<canvas id=i0></canvas><p style="font:20px f0">abc</p><p style="font:italic 9px f1,f2">word word</p>', '<iframe srcdoc="<p>x"></iframe>', '<div class=a style="animation:k 30ms infinite alternate">x</div><div class=b style="transition:all 20ms">y</div>', '<x-box class=a>x</x-box><form id=i1><input name=s required><textarea name=t>x</textarea><select><option>1<option selected>2</select><fieldset><button>b</button></fieldset></form><dialog>d</dialog><div popover>p</div><div contenteditable>edit <b>me</b></div><iframe srcdoc="<p>x"></iframe>'][topic] + '\n' : ''
+  const html = ready + Array.from({ length: 3 + roll(20) }, () => markup() + '\n').join('')
   const js = Array.from({ length: 5 + roll(50) }, () => `S(()=>${expression(0)});\n`).join('')
-  return `${roll(5) ? '<!DOCTYPE html>' : ''}<!-- seed ${seed} --><meta charset=utf-8>\n<style>\n${css}</style>\n<script>\n${PRELUDE}</script>\n${html}<script>\n${js}</script>\n`
+  return `${roll(5) ? '<!DOCTYPE html>' : ''}<!-- seed ${seed} --><meta charset=utf-8>\n<style>\n${css}</style>\n<script>\nconst FONTS=${JSON.stringify(FONTS)}\n${PRELUDE}</script>\n${html}<script>\n${js}</script>\n`
 }
