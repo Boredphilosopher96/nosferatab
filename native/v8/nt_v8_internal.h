@@ -220,7 +220,9 @@ struct World {
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
-  std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
+  // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
+  // its object without the row, whose place the object knows.
+  std::vector<v8::internal::Address *> nodes;
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
 struct Failure {

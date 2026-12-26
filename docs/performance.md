@@ -113,6 +113,12 @@ finishes only the classes that a page gets to see. The shipped program also carr
 context, 0.5 MB, which `tools/build.sh` makes, so it can't differ from the program. Copying it takes 7 million
 instructions instead of 13 to build one, and V8's own bare context is 4 of these. A snapshot of a context with
 the setup scripts run costs more than the scripts it saves: 0.12 MB in each page.
+The snapshot holds the classes of the document, a `div`, a style and a click, used once each: V8 sorts the
+methods of a class at its first use, and that took a third of the first click's instructions in every page.
+
+**What an answer doesn't wait for.** After a click a driver asks what came of it. New styles, and a frame that
+only looks for what is under the pointer and whether the focused element can keep focus, wait for that question,
+up to 0.5 ms (`Realm.put_off_check`). Further input lets them go first, as before.
 
 ## Budgets
 
