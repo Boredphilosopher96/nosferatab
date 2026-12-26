@@ -161,6 +161,19 @@ So the browser answers and opens pages while every lane runs a long script, and 
 being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
 crash their pages or close them half way, over a socket and over the pipes of Playwright.
 
+**What does `alert` do to a lane?** It has to stop the script in the middle, with V8 and the context's
+room taken. So the lane waits right there (`app/desk.blood`): it hands the hub all the page has told so
+far, with the dialog last, and sleeps without a lock. Another thread at the door brings the answer. If a
+driver closes the page or goes away, the protocol's state cancels the dialog, so the lane needs to know
+of only one way to wake up. The browser's own end is the other. What came for the lane meanwhile keeps its
+order and is done afterwards. The wait doesn't count for the script's time limit.
+
+While a dialog is open, **the other contexts of its lane wait too**. New ones go to other lanes. In
+Chromium they would go on. Once every lane waits at a dialog, new contexts wait as well. A driver's test that answers its dialogs doesn't notice, and one that opens a
+dialog in one context to work in an older one can hang, if they share a lane. `beforeunload` holds up only
+its page, since no script waits for that answer. Without a driver that has the `Page` domain on, and over
+MCP, dialogs close at once and the page's log has their text.
+
 **Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
 50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
 holds no lock, so ten pages take as long as one while there are cores.
@@ -174,6 +187,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
 | Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
+| Opens a dialog | Its script waits for the driver, or not at all when none listens | Wait, as above |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
 | Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
 

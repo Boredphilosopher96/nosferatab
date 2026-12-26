@@ -1,0 +1,83 @@
+/// Where a script waits for the driver's answer to a dialog.
+///
+/// The script stands still in the middle of its lane's turn, with V8 and the context's room taken, so
+/// the lane can't come back to [[run_lane]]. It hands its news to the hub from here, and sleeps until
+/// another thread brings the answer. The hub's lock is free while it sleeps.
+namespace nosferatab
+
+/// What a lane's thread needs for that. Its [[Scripting]] names it, for calls that come from JavaScript.
+priv linear struct Desk { hub: std.sync.Shared<std.sync.Mutex<Hub>>, lane: u32 }
+
+/// Lets dialogs of the lane's pages find their drivers. Without it they close at once.
+fn open_desk(hosts: nt.script.Hosts, move hub: std.sync.Shared<std.sync.Mutex<Hub>>, lane: u32) needs { std.sys.Net, std.sys.Poll } {
+    match std.hot.try_box_new<Desk>(Desk { hub: move hub, lane }) {
+        .Ok(raw) => hosts.set_desk(raw)
+        .Err(d) => leave_desk(move d)
+    }
+}
+
+fn close_desk(hosts: nt.script.Hosts) needs { std.sys.Net, std.sys.Poll } {
+    let raw = hosts.desk()
+    hosts.set_desk(0)
+    if raw != 0 && std.hot.try_box_into_inner<Desk>(raw) is .Some(d) { leave_desk(move d) }
+}
+
+priv fn leave_desk(move d: Desk) needs { std.sys.Net, std.sys.Poll } {
+    let Desk { hub, .. } = move d
+    std.sync.Shared.release_mutex_with(move hub) { move h => h.close() }
+}
+
+/// Dialogs of the pages that share a runtime.
+layer AtDesk(hosts: nt.script.Hosts): nt.script.Dialogs needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, nt.script.Js } {
+    fn ask(h: nt.script.Host, d: nt.script.Dialog) -> Option<nt.script.DialogAnswer> {
+        let desk = hosts.desk()
+        if desk == 0 { return .None }
+        let .Some((page, news)) = nt.driver.dialog_news(hosts, h.group, d) else { return .None }
+        let answer: Option<nt.script.DialogAnswer> = .None
+        let _ = std.hot.try_with_box<Desk, ()>(desk) { at =>
+            let got: Result<Option<nt.script.DialogAnswer>, std.sys.IoError> = try wait_at(at.hub, at.lane, page, mut news)
+            answer = got.ok() ?? .None
+        }
+        answer
+    }
+}
+
+/// Opens the dialog that ends the news, and waits until it is over.
+priv fn wait_at(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, page: u32, mut news: Vec<nt.proto.Event>) -> Option<nt.script.DialogAnswer>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, nt.script.Js } fails { std.sys.IoError }
+{
+    // The lane's own bell is out of reach, below the script on the stack.
+    let bell = std.sys.Poll.open()?
+    let slot: Option<std.sys.Waker> = .Some(bell.waker(std.sys.Token { raw: 0 })?)
+    let now = std.sys.Clock.now()
+    let said = hub.with_mutex() { mut h =>
+        std.mem.swap(mut slot, mut h.seats[me.to_u64()].waker)
+        h.open_dialog(me, page, mut news, now)
+        h.hear_dialog(me, now)
+    }
+    let failed: Option<std.sys.IoError> = .None
+    if said is .Waits {
+        // Nobody can say how long a person or a driver thinks, so this isn't the script's time.
+        nt.script.Js.hold(true)
+        let rung: Vec<std.sys.PollEvent> = []
+        while said is .Waits {
+            rung.clear()
+            let woke: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut bell, mut rung, .None)
+            if woke is .Err(e) {
+                failed = .Some(e)
+                break
+            }
+            let now = std.sys.Clock.now()
+            said = hub.with_mutex({ mut h => h.hear_dialog(me, now) })
+        }
+        nt.script.Js.hold(false)
+    }
+    hub.with_mutex() { mut h =>
+        h.end_dialog(me)
+        std.mem.swap(mut slot, mut h.seats[me.to_u64()].waker)
+    }
+    if move slot is .Some(w) { w.release() }
+    let _ = try std.sys.Poll.close(mut bell)
+    if failed is .Some(e) { fail e }
+    match said { .Answered { accept, text } => .Some(nt.script.DialogAnswer { accepted: accept, text }), .Unseen | .Waits => .None }
+}
