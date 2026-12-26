@@ -51,6 +51,7 @@ const stay = (setup, round) => async (b, url) => {
   // In a block, so that a constant can be declared again.
   return typeof round === 'string' ? i => p.run(/^(const|for|history)/.test(round) ? `{${round}}`.replaceAll('$I', i).replaceAll('$URL', url) : round.replaceAll('$I', i).replaceAll('$URL', url)) : i => round(p, i, url);
 };
+const letGo = async (p, i) => { if (i % 25 === 0) { await p.send('Runtime.discardConsoleEntries'); await p.send('Runtime.releaseObjectGroup', { objectGroup: 'console' }); } };
 const shot = p => p.send('Page.captureScreenshot', { format: 'png' });
 
 export const scenarios = {
@@ -96,8 +97,9 @@ export const scenarios = {
   evaluate: stay('', '[1, 2, { a: $I }]'),
   'new source': stay('', '(function f$I() { return "$I".length + $I })()'),
   screenshot: stay('', async (p, i) => { await p.run(`document.body.style.paddingTop = '${i % 50}px'`); await shot(p); }),
-  console: stay('', 'for (let i = 0; i < 20; i++) console.log("message $I", i, { a: i }, document.body); 1'),
-  exceptions: stay('', async (p, i) => { await p.send('Runtime.evaluate', { expression: `setTimeout(() => { throw new Error('late ${i}') }); Promise.reject(new Error('r${i}')); null.x${i}` }); }),
+  // V8 keeps what it told a client of until the client lets go, in Chromium too.
+  console: stay('', async (p, i) => { await p.run(`for (let i = 0; i < 20; i++) console.log("message ${i}", i, { a: i }, document.body); 1`); await letGo(p, i); }),
+  exceptions: stay('', async (p, i) => { await letGo(p, i); await p.send('Runtime.evaluate', { expression: `setTimeout(() => { throw new Error('late ${i}') }); Promise.reject(new Error('r${i}')); null.x${i}` }); await p.run('new Promise(r => setTimeout(r))'); }),
   'object handles': stay('', async (p, i) => {
     const { result } = await p.send('Runtime.evaluate', { expression: 'document.querySelector("ul")', objectGroup: 'g' });
     await p.send('DOM.describeNode', { objectId: result.objectId });

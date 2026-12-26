@@ -7,7 +7,8 @@
 //
 // The first quarter of the rounds only warms up. --rounds is for all of them and replaces --seconds, the time
 // for each scenario. Exit code: 0 when nothing grew, 1 when something did or failed, 2 for bad arguments.
-// A scenario grew when RSS rose by more than --limit kB a round, and by more than 2 MB, or threads or files did.
+// A scenario grew when RSS rose by more than --limit kB a round, and was still rising in the second half, by more
+// than 1.5 MB. Caches fill up in the first. Threads and files that rise count too.
 import { parseArgs } from 'node:util';
 import { serve, mcp, host, sample, sleep } from './browser.mjs';
 import { files, scenarios, mcpScenarios } from './scenarios.mjs';
@@ -19,7 +20,7 @@ try {
 } catch (e) { console.error(e.message); process.exit(2); }
 
 const SAMPLES = 7;
-const NOISE = 2048;
+const NOISE = 1536;
 
 /** The lowest of a few readings after the browser had time to collect. */
 async function rest(pid) {
@@ -58,7 +59,7 @@ async function measure(open, make, url) {
     }
     const [first, last] = [samples[0], samples.at(-1)];
     const r = { rounds: at, perRound: slope(samples, 'rss'), dataPerRound: slope(samples, 'data'), rss: samples.map(s => s.rss), threads: last.threads - first.threads, files: last.files - first.files };
-    r.grew = r.perRound > +o.limit && last.rss - first.rss > NOISE || Math.min(slope(samples, 'threads'), last.threads - first.threads) > 0 || slope(samples, 'files') > 0;
+    r.grew = r.perRound > +o.limit && last.rss - samples[SAMPLES >> 1].rss > NOISE || Math.min(slope(samples, 'threads'), last.threads - first.threads) > 0 || slope(samples, 'files') > 0;
     return r;
   } finally { await b.close(); }
 }
