@@ -1004,6 +1004,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   v8::EscapableHandleScope hs(iso);
   Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::External::New(iso, &k, kMethodTag));
   Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
+  // The members of a global object are its own properties, by Web IDL's [Global].
+  Local<v8::ObjectTemplate> holder = rt->window >= 0 && iface == size_t(rt->window) ? t->InstanceTemplate() : proto;
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
   if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
@@ -1017,19 +1019,19 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (m->kind == NT_V8_CONSTANT) {
       auto attrs = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete);
       t->Set(key, v8::Number::New(iso, m->constant), attrs);
-      proto->Set(key, v8::Number::New(iso, m->constant), attrs);
+      holder->Set(key, v8::Number::New(iso, m->constant), attrs);
       continue;
     }
     Local<v8::Signature> receiver;
     if (m->kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, t);
     Local<v8::FunctionTemplate> f = v8::FunctionTemplate::New(iso, member_called, v8::External::New(iso, m, kMethodTag), receiver, int(m->required), v8::ConstructorBehavior::kThrow);
-    if (m->kind == NT_V8_METHOD) { proto->Set(key, f); continue; }
+    if (m->kind == NT_V8_METHOD) { holder->Set(key, f); continue; }
     if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
     // A template keeps only the last definition of a name, so both halves always go together.
     auto &[get, set] = accessors[m->name];
     f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
     (m->kind == NT_V8_GETTER ? get : set) = f;
-    proto->SetAccessorProperty(key, get, set);
+    holder->SetAccessorProperty(key, get, set);
   }
   Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
   if (k.traps[NT_V8_INDEX]) {
@@ -1399,6 +1401,21 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   Local<Value> r;
   if (!v8::Script::Compile(cx, s, &origin).ToLocal(&script) || !script->Run(cx).ToLocal(&r)) return caught(rt, cx, tc);
   return make(rt, r);
+}
+nt_v8_val nt_v8_compile_handler(nt_v8_rt *rt, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count) {
+  NT_TRY(rt, world);
+  Local<v8::String> s, n, title;
+  if (!nt_str(iso, body, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n) || !nt_str(iso, name, name_len).ToLocal(&title)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
+  Local<v8::String> params[] = {literal(iso, "event"), literal(iso, "source"), literal(iso, "lineno"), literal(iso, "colno"), literal(iso, "error")};
+  Local<v8::Object> around[4];
+  size_t count = 0;
+  for (size_t i = 0; i < scope_count && count < 4; i++)
+    if (Local<Value> v = value(rt, scopes[i]); v->IsObject()) around[count++] = v.As<v8::Object>();
+  v8::ScriptCompiler::Source source(s, v8::ScriptOrigin(n));
+  Local<v8::Function> f;
+  if (!v8::ScriptCompiler::CompileFunction(cx, &source, on_error ? 5 : 1, params, count, around).ToLocal(&f)) return caught(rt, cx, tc);
+  f->SetName(title);
+  return make(rt, f);
 }
 nt_v8_val nt_v8_invoke(nt_v8_rt *rt, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc) {
   NT_TRY(rt, world);

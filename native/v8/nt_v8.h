@@ -110,6 +110,8 @@ NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
+/* The text of an `on...` attribute as a function. The last scope is the innermost. */
+NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */
 NT_API void nt_v8_checkpoint(nt_v8_rt *); /* (js) */
