@@ -98,6 +98,10 @@ said, good = a.tool("video", path="clip.mp4")
 a.tool("advance", ms=500)
 said2, good2 = a.tool("video")
 check("a recording is written", good and good2 and (work / "clip.mp4").exists(), f"{said} {said2}")
+if is_mac:
+    # Reading one back takes another part of the system than writing it.
+    said, good = a.tool("video", path="clip.mp4", baseline="clip.mp4")
+    check("a recording is read back", good, said)
 said, good = a.tool("open", url=f"http://127.0.0.1:{server.server_port}/")
 check("a local server is reached", good and "served" in said, said)
 if "--online" in sys.argv:
