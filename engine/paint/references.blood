@@ -15,6 +15,10 @@ priv struct Reference {
     passes: Vec<FilterPass>
     /// Where the results of these filters can be.
     area: Option<RectF>
+    /// The words of what `backdrop-filter` does, with a reference in it, for [[List.backdrop_of]]. They count from
+    /// the corner of the box, without its zoom.
+    behind: Vec<u32>
+    to_page: nt.svg.Affine
 }
 
 /// What a `mask` element draws, on the page. Nothing for a name that leads nowhere.
@@ -62,14 +66,15 @@ priv fn find_references(
         let clips = names_element(rare_value(styles, id, nt.css.prop.CLIP_PATH))
         let masks = !only_clips && names_element(rare_value(styles, id, nt.css.prop.MASK_IMAGE))
         let filters = !only_clips && names_element(rare_value(styles, id, nt.css.prop.FILTER))
-        if !(clips || masks || filters) { continue }
+        let behind = !only_clips && rare_value(styles, id, nt.css.prop.BACKDROP_FILTER) is .Some(v) && (filters || names_element(.Some(v)))
+        if !(clips || masks || filters || behind) { continue }
         let ground = ground_of(p, styles, tree, i)
         let zoom = styles.zoom_of(id)
         let at = unsnapped_rect(ground.at)
         let to_page = nt.svg.Affine.moving(at.x.to_f64(), at.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
         // Everything in the elements has its lengths without the zoom.
         let box = nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: at.w / zoom, y1: at.h / zoom }
-        let one = Reference { row: row.to_u32(), cut: .None, masks: [], passes: [], area: .None }
+        let one = Reference { row: row.to_u32(), cut: .None, masks: [], passes: [], area: .None, behind: [], to_page }
         let node = tree.fragments[i].node
         if clips {
             // All pieces of an inline box have the clip of the first.
@@ -78,13 +83,26 @@ priv fn find_references(
             one.cut = page_clip(page, mut styles, mut w, mut ledger, tree, id, node, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: first.w / zoom, y1: first.h / zoom }, from)
         }
         if masks { one.masks = page_masks(page, mut styles, mut w, mut ledger, tree, ground, zoom) }
+        let space = SvgSpace { w: box.x1, h: box.y1, to_box: to_page, depth: 0 }
+        if behind {
+            // PaintLayer::UpdateCompositorFilterOperationsForBackdropFilter.
+            for pass in page_filters(page, mut styles, mut w, mut ledger, [nt.css.prop.BACKDROP_FILTER, nt.css.prop.FILTER], id, node, box, space) {
+                match pass {
+                    .Functions(all) => { for v in filter_words(all.view_of(), zoom) { one.behind.push(v) } }
+                    .Steps { words, .. } => {
+                        one.behind.push(FILTER_GRAPH)
+                        one.behind.push(words.len().to_u32())
+                        for v in words { one.behind.push(v) }
+                    }
+                }
+            }
+        }
         if filters {
             // PaintLayer::UpdateFilterReferenceBox: shares count from all that is drawn, but from the corner of the box.
             if seen.is_empty() { seen = all_seen(p, page.doc, styles, tree) }
             let whole = if seen[i].is_empty() { at } else { at.union(seen[i]) }
             let around = nt.svg.Bounds { x0: (whole.x - at.x) / zoom, y0: (whole.y - at.y) / zoom, x1: (whole.right() - at.x) / zoom, y1: (whole.bottom() - at.y) / zoom }
-            let space = SvgSpace { w: box.x1, h: box.y1, to_box: to_page, depth: 0 }
-            one.passes = page_filters(page, mut styles, mut w, mut ledger, id, node, around, space)
+            one.passes = page_filters(page, mut styles, mut w, mut ledger, [nt.css.prop.FILTER], id, node, around, space)
             one.area = passes_area(one.passes, if p.inks.len() > 0 { p.inks[i] } else { at })
         }
         out.push(move one)
@@ -164,27 +182,35 @@ priv fn page_masks(
 
 /// BuildFilterOperations. Colors stay linear between two `filter` elements, and also in the functions after one.
 priv fn page_filters(
-    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, id: nt.base.StyleId, node: nt.base.NodeId, box: nt.svg.Bounds
-    space: SvgSpace
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, properties: [u16], id: nt.base.StyleId, node: nt.base.NodeId
+    box: nt.svg.Bounds, space: SvgSpace
 ) -> Vec<FilterPass> needs { nt.text.Shaper } {
     let out: Vec<FilterPass> = []
-    let .Some(all) = rare_value(styles, id, nt.css.prop.FILTER) else { return out }
-    let value = all.to_owned()
     let is_linear = false
+    // The backdrop is, and a color that a visited link could have.
+    let is_secret = properties[0] == nt.css.prop.BACKDROP_FILTER
     let functions: Vec<Filter> = []
-    for i in 0..part_count(value) {
-        match part(value, i) {
-            .Func { name, args } => { if filter_in(styles, id, name.raw, args) is .Some(f) { functions.push(f) } }
-            .Url(u) => {
-                let .Some(filter) = w.find(page, u) else { continue }
-                if page.doc.node(filter).name != nt.base.names.FILTER || page.doc.node(filter).ns != .Svg { continue }
-                if functions.len() > 0 { out.push(.Functions(std.mem.take(mut functions))) }
-                if filter_steps(page, mut styles, mut w, mut ledger, filter, node, space, box, is_linear) is .Some(g) {
-                    is_linear = g.ends_linear
-                    if g.count > 0 { out.push(.Steps { words: g.words, to_page: space.to_box, whole: g.whole }) }
+    for property in properties {
+        let .Some(all) = rare_value(styles, id, property) else { continue }
+        let value = all.to_owned()
+        for i in 0..part_count(value) {
+            match part(value, i) {
+                .Func { name, args } => {
+                    if filter_in(styles, id, name.raw, args) is .Some(f) { functions.push(f) }
+                    if name.raw == nt.css.kw.DROP_SHADOW && args.len() > 0 && !has_own_color(args[0]) { is_secret = true }
                 }
+                .Url(u) => {
+                    let .Some(filter) = w.find(page, u) else { continue }
+                    if page.doc.node(filter).name != nt.base.names.FILTER || page.doc.node(filter).ns != .Svg { continue }
+                    if functions.len() > 0 { out.push(.Functions(std.mem.take(mut functions))) }
+                    if filter_steps(page, mut styles, mut w, mut ledger, filter, node, space, box, is_linear, is_secret) is .Some(g) {
+                        is_linear = g.ends_linear
+                        is_secret = g.ends_secret
+                        if g.count > 0 { out.push(.Steps { words: g.words, to_page: space.to_box, whole: g.whole }) }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if functions.len() > 0 { out.push(.Functions(move functions)) }
@@ -192,6 +218,15 @@ priv fn page_filters(
         out.push(.Steps { words: steps_to_srgb(), to_page: nt.svg.IDENTITY, whole: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
     }
     out
+}
+
+/// Whether a shadow names a color other than `currentcolor`.
+priv fn has_own_color(shadow: nt.css.Value) -> bool {
+    for i in 0..part_count(shadow) {
+        let p = part(shadow, i)
+        if !p.is_kw(nt.css.kw.CURRENTCOLOR) && length_in(p, 0.0) is .None { return true }
+    }
+    false
 }
 
 /// Where the last of the filters can draw, for a picture within `ink`.
