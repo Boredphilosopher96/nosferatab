@@ -113,6 +113,8 @@ if is_mac:
     check("a file elsewhere stays closed", not good, said)
     said, good = a.tool("open", url="/private/etc/zshrc")
     check("a file of the system that nothing needs stays closed", not good, said)
+    said, good = a.tool("open", url=str([*home.glob("rules/*"), home][0]))
+    check("nosferatab's own folder is closed, also to the first start, which makes it", not good, said)
     a.tool("open", url="page.html")
     for name, path in [("elsewhere", outside / "shot.png"), ("with another ending", work / "package.json")]:
         said, good = a.tool("screenshot", path=str(path))
@@ -141,6 +143,8 @@ if is_mac:
     check("pages can't reach them", not good, said)
     said, good = c.tool("screenshot", path=str(home / "rules" / "x.png"))
     check("nor write beside them", not good and not (home / "rules" / "x.png").exists(), said)
+    said, good = c.tool("screenshot", path="shot.png")
+    check("while the folder around it stays open", good, said)
     c.end()
     # Bytes that are damaged, and ones that only the system can tell are wrong.
     wrong = b"no rules at all" * 9
