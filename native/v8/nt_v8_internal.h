@@ -3,6 +3,9 @@
 // archive carries Chromium's libc++ under the inline namespace std::__Cr. A V8 function whose
 // signature names a std type therefore does not link here (it never links wrongly). For those, the
 // shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -111,6 +114,7 @@ struct Frame {
   uint32_t fresh_iface = 0;
   bool answered = false;
   Frame *outer = nullptr;
+  double *number = nullptr;  // where a number goes when V8 itself asked
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
 };
 struct Module {
@@ -132,7 +136,21 @@ struct nt_v8_packet {
   ~nt_v8_packet();
 };
 
+// What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
+// parts are under its lock.
+struct Watch {
+  std::atomic<uint64_t> turn{0};  // odd while V8 is entered, and never the same twice
+  std::atomic<uint32_t> limit_ms{15000};
+  std::atomic<bool> held{false};
+  std::atomic<uint64_t> late{0};  // the turn to stop
+  uint64_t seen = 0, asked = 0;   // the watcher's
+  std::chrono::steady_clock::time_point since{};
+  uint32_t depth = 0;             // the runtime's thread
+  bool stopped = false;
+};
+
 struct nt_v8_rt {
+  Watch watch;
   v8::Isolate *iso;
   nt_v8_host host;
   uint64_t user;
@@ -161,11 +179,39 @@ struct nt_v8_rt {
   nt_v8_pause pause = nullptr;
 };
 
+extern std::atomic<bool> nt_watch_awake;
+void nt_watch_wake();
+void nt_watch_add(nt_v8_rt *);
+void nt_watch_remove(nt_v8_rt *);
+// Tells the page whose script runs that it is about to be stopped.
+void nt_report_stop(nt_v8_rt *, uint32_t ms);
+
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
-  explicit Enter(nt_v8_rt *rt) : isolate(rt->iso), handles(rt->iso) {}
+  nt_v8_rt *rt;
+  explicit Enter(nt_v8_rt *r) : isolate(r->iso), handles(r->iso), rt(r) {
+    if (rt->watch.depth++) return;
+    turn();
+    if (!nt_watch_awake.load(std::memory_order_relaxed)) nt_watch_wake();
+  }
+  ~Enter() {
+    if (--rt->watch.depth) {
+      // The scripts further out end as well, or they could call the next one that never does.
+      if (rt->watch.stopped) rt->iso->TerminateExecution();
+      return;
+    }
+    turn();
+    if (!rt->watch.stopped) return;
+    // All of the script has unwound, so later ones may run.
+    rt->watch.stopped = false;
+    rt->iso->CancelTerminateExecution();
+  }
+  Enter(const Enter &) = delete;
+
+ private:
+  void turn() { rt->watch.turn.store(rt->watch.turn.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 };
 
 template <class T>
