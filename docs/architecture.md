@@ -261,12 +261,21 @@ round trips than the engine spends on a small page. Style sheets and scripts tha
 contexts load are parsed and compiled once: the parsed sheet is shared by all lanes, the compiled
 script by its lane.
 
+**Who compiles a page's scripts?** Build tools cut an app into ten or more files, and the largest take 50 ms
+each. A lane that compiles them one by one reads no answers meanwhile either. So other threads compile files of
+16 kB or more as they arrive, the longest first, and the lane goes on with whatever else is there. A page of 12
+files with 4 MB loads 60 ms faster this way on 4 cores. The lane never waits inside a script: what isn't begun
+when a script needs it, or still under way, it compiles itself. A thread in the middle of a file may itself wait
+for a garbage collection, which only the lane can do. What nobody comes for goes when a page closes, and beyond
+32 MB of source. Nothing is compiled ahead that the lane has compiled before, or has bytecode for.
+
 ### Threads
 
 | Thread | Owns | Talks by |
 |---|---|---|
 | Porter | The sockets while lanes work | The hub, behind a lock |
 | Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Compiler, up to 6 for the process, only while there is something to compile | One script each, until it is done | A queue behind a lock (`nt_v8_ahead.cc`) |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per lane that uses it | Nothing. It goes on with requests (`native/tls`) when the lane hasn't looked at its answers for 4 ms, as while a script runs. Otherwise the lane does that itself | A lock, and a queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
@@ -504,6 +513,14 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 (`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
+
+Moving between pages has one history for the page and all its frames (`joint_history.blood`): a list of steps,
+each with the entry every frame shows at that step. Every way to leave a document (a link, a form, `location`,
+`history`, a meta refresh, an agent) first asks the documents concerned, outermost first, through the Navigation
+API. Its rules are JavaScript that is compiled when a page first touches `navigation` (`navigation_js.blood`),
+driven step by step from `navigation_api.blood`, so no page or realm is held while handlers run. A page that never
+uses it pays nothing. When the first document arrives in a new frame or window of the same origin, the window that
+scripts already hold stays, with what they set on it (`nt_v8_bequeath`).
 
 A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
 task had not passed when it began. It waits for the jobs that were there before that, and goes before those that

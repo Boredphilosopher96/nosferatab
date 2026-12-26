@@ -180,6 +180,12 @@ void nt_v8_inspect_frame(nt_v8_rt *rt, uint32_t group, uint32_t root, uint32_t f
   g->root = root;
   g->frame = frame;
 }
+uint32_t nt_v8_inspected_as(nt_v8_rt *rt, uint32_t world) {
+  if (!rt->inspector || world >= rt->worlds.size() || !rt->worlds[world] || rt->worlds[world]->context.IsEmpty()) return 0;
+  Enter e(rt);
+  int id = vi::V8ContextInfo::executionContextId(rt->worlds[world]->context.Get(rt->iso));
+  return id > 0 ? uint32_t(id) : 0;
+}
 void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
 void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *json, size_t len) {
   Enter e(rt);
