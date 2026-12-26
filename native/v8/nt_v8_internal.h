@@ -255,6 +255,8 @@ struct Frame {
   Frame *outer = nullptr;
   double *number = nullptr;  // where a number goes when V8 itself asked
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
+  // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
+  Local<Value> thrown = {};
 };
 struct Module {
   v8::Global<v8::Module> handle;

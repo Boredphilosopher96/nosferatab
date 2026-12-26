@@ -68,10 +68,14 @@ pub struct Observers {
     priv scheduled: bool
     /// Sweep dead registrations when this many nodes are watched.
     priv sweep_at: u64
+    /// While a batch is recorded: where each node is taken from in it, by the place of that entry, last first.
+    priv left: Map<u32, Vec<(u64, nt.base.NodeId)>>
+    /// The entry that is being recorded.
+    priv entry: u64
 }
 
 pub fn Observers.new() -> Observers {
-    Observers { rows: [], free: [], watched: Map.new(), transients: [], records: [], free_records: [], serial: 0, scheduled: false, sweep_at: 64 }
+    Observers { rows: [], free: [], watched: Map.new(), transients: [], records: [], free_records: [], serial: 0, scheduled: false, sweep_at: 64, left: Map.new(), entry: 0 }
 }
 
 /// Records that some script or queue still holds.
@@ -142,7 +146,7 @@ priv fn interested(p: nt.page.Page, o: Observers, target: nt.base.NodeId, kind: 
                 }
             }
         }
-        at = p.doc.node(at).parent
+        at = parent_after(p.doc, o, o.entry, at)
     }
     out
 }
@@ -198,7 +202,7 @@ priv fn follow_removed(d: nt.dom.Doc, mut o: Observers, parent: nt.base.NodeId, 
                 if x.subtree { more.push(Watch { transient: true, filter: x.filter.clone(), ..x }) }
             }
         }
-        at = d.node(at).parent
+        at = parent_after(d, o, o.entry, at)
     }
     let r = d.handle(node)
     if more.len() > 0 { o.transients.push(node.raw) }
@@ -217,7 +221,17 @@ priv fn watch(mut o: Observers, r: nt.base.NodeRef, move x: Watch) {
 }
 
 priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open: Vec<Group>) {
-    for g in move std.mem.take(mut open) {
+    let all = std.mem.take(mut open)
+    if all.len() > 1 {
+        // What was taken out of one parent to go into another left before it arrived.
+        let arrivals: Vec<Group> = []
+        let leaving: Vec<Group> = []
+        for g in move std.mem.take(mut all) { if g.added.is_empty() { leaving.push(move g) } else { arrivals.push(move g) } }
+        for g in move arrivals { leaving.push(move g) }
+        all = move leaving
+    }
+    for g in move all {
+        if is_fresh(g) { continue }
         let parent = g.parent
         add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move g))
     }
@@ -233,18 +247,17 @@ priv fn flush_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut g
 priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, batch: [nt.page.Mutation]) {
     // One operation can move nodes from one parent to another, one by one.
     let open: Vec<Group> = []
-    // Where each node is taken from later in the batch, by the place of that entry, last first.
-    let left: Map<u32, Vec<(u64, nt.base.NodeId)>> = Map.new()
     for i in 0..batch.len() {
         let at = batch.len() - 1 - i
         if batch[at].change is .Removed { parent, node, .. } {
-            let all = left.remove(node.raw) ?? []
+            let all = o.left.remove(node.raw) ?? []
             all.push((at, parent))
-            left.insert(node.raw, all)
+            o.left.insert(node.raw, all)
         }
     }
     for k in 0..batch.len() {
         let m = batch[k]
+        o.entry = k
         match m.change {
             .AttrSet { node, name, .. } => {
                 flush(p, mut o, mut objects, mut open)
@@ -255,18 +268,8 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 add_records(p, mut o, mut objects, node, .CharacterData, nt.base.Atom.none(), m.old, .None)
             }
             .Inserted { node } => {
-                let parent = p.doc.node(node).parent
-                let moved = false
-                if left.get_view(node.raw) is .Some(all) {
-                    // The nearest one after this entry says where the node was in between.
-                    for j in 0..all.len() {
-                        let x = all[j]
-                        if x.0 > k {
-                            parent = x.1
-                            moved = true
-                        }
-                    }
-                }
+                let parent = parent_after(p.doc, o, k, node)
+                let moved = o.left.get_view(node.raw) is .Some(all) && !all.is_empty() && all[0].0 > k
                 if parent.is_none() || p.doc.kind(node) == .ShadowRoot { continue }
                 let i = open_group(p.doc, mut open, parent)
                 if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) { flush_one(p, mut o, mut objects, mut open[i]) }
@@ -283,6 +286,14 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 open[i].next = next
                 open[i].prev = m.prev
                 follow_removed(p.doc, mut o, parent, node)
+                // Nodes that go elsewhere leave one by one, but those of a fragment together.
+                if p.doc.kind(parent) != .Fragment && k + 1 < batch.len() && batch[k + 1].change is .Inserted { node: moved } && moved == node && parent_after(p.doc, o, k + 1, node) != parent {
+                    if open[i].removed.len() == 1 && open[i].added.is_empty() && m.prev.is_none() {
+                        open[i].prev = .Some(before_gap(p.doc, batch[k + 1..], parent, next))
+                        open[i].after = .Some(next)
+                    }
+                    flush_one(p, mut o, mut objects, mut open[i])
+                }
             }
             // From [[nt.page.Page.end_records]].
             .HandlerSet { .. } => flush(p, mut o, mut objects, mut open)
@@ -290,6 +301,32 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
         }
     }
     flush(p, mut o, mut objects, mut open)
+    if o.left.len() > 0 { o.left = Map.new() }
+}
+
+/// The parent of `node` after entry `k`: where the next entry takes it from, or else where it is now.
+priv fn parent_after(d: nt.dom.Doc, o: Observers, k: u64, node: nt.base.NodeId) -> nt.base.NodeId {
+    let parent = d.node(node).parent
+    if o.left.get_view(node.raw) is .Some(all) {
+        for j in 0..all.len() {
+            let x = all[j]
+            if x.0 > k { parent = x.1 }
+        }
+    }
+    parent
+}
+
+/// What came before the place that a node of `parent` left in front of `next`, if the changes in `later` only take
+/// out more of its children.
+priv fn before_gap(d: nt.dom.Doc, later: [nt.page.Mutation], parent: nt.base.NodeId, next: nt.base.NodeId) -> nt.base.NodeId {
+    let at = next
+    for m in later {
+        if m.change is .Removed { parent: from, node, next: follows } && from == parent {
+            if follows == at { return node }
+            if node == at { at = follows }
+        }
+    }
+    if at.is_none() { d.node(parent).last } else { d.node(at).prev }
 }
 
 priv fn is_fresh(g: Group) -> bool { g.added.is_empty() && g.removed.is_empty() }

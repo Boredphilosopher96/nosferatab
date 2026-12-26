@@ -748,6 +748,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = f.outer;
   rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
+  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) rt->iso->ThrowException(f.thrown);
   return f.answered;
 }
 
@@ -4304,18 +4305,22 @@ void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t 
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {
   NT_ANSWER(rt);
+  v8::EscapableHandleScope hs(rt->iso);
   std::string text(reinterpret_cast<const char *>(message), len);
-  type_error(rt->iso, f->method ? failed_to(*f->method) + text : text);
+  if (f->method) text = failed_to(*f->method) + text;
+  Local<v8::String> s;
+  if (!nt_str(rt->iso, text.data(), text.size()).ToLocal(&s)) s = v8::String::Empty(rt->iso);
+  f->thrown = hs.Escape(v8::Exception::TypeError(s));
 }
 void nt_v8_throw_value(nt_v8_rt *rt, nt_v8_val v) {
   NT_ANSWER(rt);
-  v8::HandleScope hs(rt->iso);
-  rt->iso->ThrowException(value(rt, v));
+  v8::EscapableHandleScope hs(rt->iso);
+  f->thrown = hs.Escape(value(rt, v));
 }
 void nt_v8_throw_dom(nt_v8_rt *rt, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len) {
   NT_ANSWER(rt);
   v8::Isolate *iso = rt->iso;
-  v8::HandleScope hs(iso);
+  v8::EscapableHandleScope hs(iso);
   Local<v8::Function> make_one;
   Local<v8::Object> e;
   Local<Value> args[2];
@@ -4326,7 +4331,7 @@ void nt_v8_throw_dom(nt_v8_rt *rt, const uint8_t *name, size_t len, const uint8_
   if (nt_str(iso, text.data(), text.size()).ToLocal(&s)) args[0] = s;
   if (nt_str(iso, name, len).ToLocal(&s)) args[1] = s;
   // When this fails, for example by running out of stack, that exception is already pending.
-  if (dom_exception(f->world).ToLocal(&make_one) && make_one->NewInstance(f->world->context.Get(iso), 2, args).ToLocal(&e)) iso->ThrowException(e);
+  if (dom_exception(f->world).ToLocal(&make_one) && make_one->NewInstance(f->world->context.Get(iso), 2, args).ToLocal(&e)) f->thrown = hs.Escape(e.As<Value>());
 }
 
 }  // extern "C"
