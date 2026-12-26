@@ -111,6 +111,8 @@ pub struct Doc {
     priv elements: Vec<ElementData>
     priv attrs: AttrStore
     priv classes: ClassStore
+    /// Whether the document ever had a shadow root. Until then no walk looks for one.
+    priv has_shadows: bool
     priv texts: Vec<str>
     priv free_nodes: Vec<nt.base.NodeId>
     priv free_elements: Vec<u32>
@@ -158,7 +160,7 @@ pub fn Doc.new() -> Doc {
     let elements: Vec<ElementData> = []
     elements.push(empty_element())
     Doc {
-        nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, attrs: AttrStore.new(), classes: ClassStore.new(), texts: [""]
+        nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, attrs: AttrStore.new(), classes: ClassStore.new(), has_shadows: false, texts: [""]
         free_nodes: [], free_elements: [], free_texts: [], log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], ranges: Ranges.new(), index: Index.new()
     }
 }
@@ -276,7 +278,7 @@ pub fn Doc.append_text(mut d: Doc, parent: nt.base.NodeId, kind: Kind, text: vie
 @inline priv fn note_new(mut d: Doc, parent: nt.base.NodeId, id: nt.base.NodeId) {
     if d.is_quiet { return }
     range_inserted(mut d, parent, id)
-    if d.index.is_on { note_inserted(mut d, parent, id, true) }
+    if d.index.is_on { note_inserted(mut d, parent, id, 1) }
     d.log.push(.Inserted { node: id })
     d.shaped = d.version()
 }
@@ -544,6 +546,7 @@ pub fn Doc.attach_shadow(mut d: Doc, host: nt.base.NodeId, flags: u16) -> nt.bas
     let id = add(mut d, s)?
     let row = element_row(mut d, host)
     d.elements[row].shadow = id
+    d.has_shadows = true
     d.log.push(.Inserted { node: id })
     id
 }
@@ -618,13 +621,9 @@ pub fn Doc.copy_node(mut d: Doc, of: nt.base.NodeId, parent: nt.base.NodeId) -> 
         let e = d.elements[from.data.to_u64()]
         let row = element_row(mut d, id)
         d.classes.share(e.classes)
-        d.elements[row].id = e.id
-        d.elements[row].classes = e.classes
-        d.elements[row].attrs = d.attrs.duplicate(e.attrs)
-        for i in 0..e.attrs.len {
-            let name = d.attrs.slots[(e.attrs.from + i).to_u64()].name
-            if is_handler_name(name) { d.log.push(.HandlerSet { node: id, name }) }
-        }
+        let attrs = d.attrs.duplicate(e.attrs)
+        d.elements[row] = ElementData { attrs, id: e.id, classes: e.classes, contents: nt.base.NodeId.none(), shadow: nt.base.NodeId.none() }
+        for a in d.attrs.view(attrs) { if is_handler_name(a.name) { d.log.push(.HandlerSet { node: id, name: a.name }) } }
     }
     if from.kind == .Element && from.ns == .Html {
         if from.name == nt.base.names.TEMPLATE { add_contents(mut d, id)? }
@@ -683,13 +682,17 @@ priv fn unlink(mut d: Doc, n: nt.base.NodeId) {
     d.nodes[n.at()].next = nt.base.NodeId.none()
 }
 
-priv fn set_connected(mut d: Doc, top: nt.base.NodeId, on: bool) {
+/// Answers how many nodes it went over.
+priv fn set_connected(mut d: Doc, top: nt.base.NodeId, on: bool) -> u32 {
     let at = top
+    let count: u32 = 0
     while !at.is_none() {
+        count += 1
         let flags = d.nodes[at.at()].flags
         d.nodes[at.at()].flags = if on { flags | CONNECTED } else { flags & ~CONNECTED }
-        at = d.next_linked(at, top, false)
+        at = if d.has_shadows { d.next_linked(at, top, false) } else { d.next_in(at, top) }
     }
+    count
 }
 
 /// Moves `child` before `before`, or to the end when `before` is none. Moving a fragment moves its
@@ -718,12 +721,13 @@ pub fn Doc.insert(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, bef
     d.nodes[child.at()].next = before
     if prev.is_none() { d.nodes[parent.at()].first = child } else { d.nodes[prev.at()].next = child }
     if before.is_none() { d.nodes[parent.at()].last = child } else { d.nodes[before.at()].prev = child }
+    let count: u32 = 1
     if p.flags & CONNECTED != 0 {
-        if is_leaf { d.set_flag(child, CONNECTED, true) } else { set_connected(mut d, child, true) }
+        if is_leaf { d.set_flag(child, CONNECTED, true) } else { count = set_connected(mut d, child, true) }
     }
     range_inserted(mut d, parent, child)
     if d.is_quiet { return }
-    if d.index.is_on { note_inserted(mut d, parent, child, is_leaf) }
+    if d.index.is_on { note_inserted(mut d, parent, child, count) }
     d.log.push(.Inserted { node: child })
     d.shaped = d.version()
 }
@@ -746,9 +750,9 @@ pub fn Doc.insert_children(mut d: Doc, parent: nt.base.NodeId, from: nt.base.Nod
         d.nodes[child.at()].next = before
         if prev.is_none() { d.nodes[parent.at()].first = child } else { d.nodes[prev.at()].next = child }
         if before.is_none() { d.nodes[parent.at()].last = child } else { d.nodes[before.at()].prev = child }
-        if is_connected { set_connected(mut d, child, true) }
+        let count = if is_connected { set_connected(mut d, child, true) } else { 1 }
         if !d.is_quiet {
-            if d.index.is_on { note_inserted(mut d, parent, child, c.first.is_none()) }
+            if d.index.is_on { note_inserted(mut d, parent, child, count) }
             // Only an observer of the fragment could care.
             if d.keeps_old { d.log.push(.Removed { parent: from, node: child, next: c.next }) }
             d.log.push(.Inserted { node: child })
@@ -769,7 +773,7 @@ pub fn Doc.detach(mut d: Doc, n: nt.base.NodeId) {
     range_removing(mut d, node.parent, n)
     unlink(mut d, n)
     if node.flags & CONNECTED != 0 {
-        set_connected(mut d, n, false)
+        let _ = set_connected(mut d, n, false)
         if d.index.is_on { note_removed(mut d, n) }
     }
     if d.is_quiet { return }
