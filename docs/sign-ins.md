@@ -203,8 +203,9 @@ name everything is thrown away at the end, which is right for tests: a run must 
 | What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage` and IndexedDB. Not `sessionStorage`, which belongs to a tab |
 | How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read when a page first goes there, so a large one costs others nothing |
 | When is it written? | One second after a change and at the end, only the files that changed, each replaced in one step. A crash leaves the old or the new file, never half of one |
-| Two agents with one profile? | Each works on its own copy. Saving takes a lock, reads the file again, and takes over what the other changed and this one didn't. Sites that rotate a token on each use can still sign one of them out |
-| Who opens the files? | The keeper. The page process gets the cookies of its own profile and can't open another |
+| Two agents with one profile? | Each works on its own copy. A save names the version of the file that it began with. If the file is another one by now, the keeper writes nothing and gives back what is there. The browser then keeps what it changed itself, takes the rest from the other, and tries again. Sites that rotate a token on each use can still sign one of them out |
+| Who opens the files? | The keeper. It derives the profile's key, forgets the root key, and answers only for this profile. The page process gets the cookies of its own profile and can't open another |
+| What does it cost? | The second process, and one question at the start. Saving never holds up an answer: the browser sends the cookies and goes on |
 
 **A session cookie is nearly as good as a password.** So for a named profile, the values of `HttpOnly` cookies
 are left out of what a driver sees, CDP included, as they are for scripts. `storageState()` then returns them
@@ -273,7 +274,7 @@ Said plainly, so that nobody relies on it:
 |---|---|---|
 | `nt.vault` | `engine/vault`, pure Blood | Sealing, the vault and profile formats, stand-ins, swapping them in bodies, echoes, one-time codes, the keeper's messages |
 | Keychain, terminal, sandbox | `native/guard`, C | The key, reading without echo, starting the keeper and the socket to it, entering the sandbox, no core dumps |
-| Keeper | `app/keeper.blood` | The process with the passwords, with its own `Fetcher` |
+| Keeper | `app/keeper.blood`, `app/profile.blood` | The process with the passwords and the profile's files, with its own `Fetcher` |
 | `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
 | `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
 | `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/sign_in.blood` and `secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper`. MCP adds `sign_in` and `act`'s `secret` |
@@ -286,7 +287,7 @@ Said plainly, so that nobody relies on it:
 | `vault` commands, Keychain | Built |
 | `fill` with a secret | Built in the driver, not yet a tool of `mcp` |
 | `sign_in` | Built in the driver and for Chrome's protocol, not yet a tool of `mcp` |
-| Profiles | |
+| Profiles | Cookies are built (`app/profile.blood`, `agent/driver/profile.blood`). Storage comes with `nt.store` |
 | Sandbox | Written, not yet run on a Mac |
 | `login` with a live view | |
 | Asking the person, hardened runtime | Before anyone stores a real password |

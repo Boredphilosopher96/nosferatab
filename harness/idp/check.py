@@ -224,20 +224,33 @@ class Driver:
 code, said = in_terminal(["vault", "add", "okta", "--origin", idp.url, "--user", USER], [PASSWORD, CODE_KEY])
 check("the password is stored", code == 0, said)
 errors = open(root / "errors", "w+b")
-serving = subprocess.Popen([program, "serve", "--port", "0", "--secrets", "okta"], cwd=root, env=env, stdout=errors, stderr=errors)
-address = ""
-for _ in range(500):
-    words = (root / "errors").read_text()
-    if "ws://" in words:
-        address = words[words.index("ws://") :].split()[0]
-        break
-    time.sleep(0.01)
-if not address:
-    sys.exit("nosferatab serve did not start: " + words)
 
-d = Driver(address)
-tab = d.send("Target.createTarget", url="about:blank")["targetId"]
-d.session = d.send("Target.attachToTarget", targetId=tab, flatten=True)["sessionId"]
+
+def start(*flags):
+    """A running `nosferatab serve` and a driver with one page."""
+    begin = errors.seek(0, 2)
+    p = subprocess.Popen([program, "serve", "--port", "0", *flags], cwd=root, env=env, stdout=errors, stderr=errors)
+    words = ""
+    for _ in range(500):
+        words = (root / "errors").read_bytes()[begin:].decode()
+        if "ws://" in words:
+            break
+        time.sleep(0.01)
+    else:
+        sys.exit("nosferatab serve did not start: " + words)
+    d = Driver(words[words.index("ws://") :].split()[0])
+    tab = d.send("Target.createTarget", url="about:blank")["targetId"]
+    d.session = d.send("Target.attachToTarget", targetId=tab, flatten=True)["sessionId"]
+    return p, d
+
+
+def end(p, d):
+    d.session = None
+    d.send("Browser.close")
+    return p.wait(10) == 0
+
+
+serving, d = start("--secrets", "okta", "--profile", "acme")
 
 # An app sends us to its provider, which asks for a name, a password and a code.
 d.go(own["shop"].url + "/")
@@ -310,9 +323,30 @@ if sys.platform == "linux":
     check("it is not in the memory of the pages' process", not memory_of(serving.pid), memory_of(serving.pid))
     # Or the search above would prove nothing.
     check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
-d.session = None
-d.send("Browser.close")
-check("the program ends well, and its keeper with it", serving.wait(10) == 0)
+check("the program ends well, and its keeper with it", end(serving, d))
+
+# Tomorrow: the same profile, and no password granted.
+posts = sum(x.startswith("POST") for x in idp.seen)
+later, d = start("--profile", "acme")
+d.go(own["wiki"].url + "/")
+check("the next browser with the profile is still signed in", d.value("document.title") == "wiki", d.value("document.title"))
+d.value("document.cookie = 'theme=dark; max-age=9999'")
+other, e = start("--profile", "acme")
+e.go(own["wiki"].url + "/")
+e.value("document.cookie = 'lang=en; max-age=9999'")
+check("two browsers with one profile end well", end(later, d) and end(other, e))
+last, d = start("--profile", "acme")
+d.go(own["wiki"].url + "/")
+got = d.value("document.cookie") or ""
+check("and neither loses what it changed", "theme=dark" in got and "lang=en" in got, got)
+end(last, d)
+fresh, d = start()
+d.go(own["wiki"].url + "/")
+check("without the profile nobody is signed in", d.value("document.title") == "Acme sign-in", d.value("document.title"))
+end(fresh, d)
+check("none of this needed a password", sum(x.startswith("POST") for x in idp.seen) == posts)
+kept = [f for f in (root / "vault" / "profiles").rglob("*") if f.is_file()]
+check("the profile's files say nothing", kept and not any(w in f.read_bytes() for f in kept for w in (b"provider", b"wiki", b"theme")))
 errors.close()
 code, log = in_terminal(["vault", "log"], [])
 check("the log names each use and place", log.count("password filled") == 3 and log.count("  sent") >= 3, log)

@@ -1,0 +1,112 @@
+/// A profile: cookies that outlive the browser. The keeper holds the files and their key, and the browser
+/// asks it for one part after the other. docs/sign-ins.md has the whole way.
+namespace nt.driver
+
+priv const COOKIES: str = "cookies"
+/// Changes come in groups, and nobody loses much with a second.
+priv const SAVE_EVERY_NS: u64 = 1_000_000_000
+priv const PROFILE_PATIENCE_NS: u64 = 5_000_000_000
+
+priv struct Profile {
+    /// Names the content of the file that `base` was in.
+    stamp: str
+    base: Vec<nt.net.Cookie>
+    /// The version of the jar that was saved last, or is on its way.
+    version: u64
+    sent: Vec<nt.net.Cookie>
+    letter: Option<nt.net.RequestId>
+    /// When the last one was sent, on the system clock.
+    sent_at: u64
+}
+
+/// Takes the cookies of the profile that the keeper was started with, and keeps it up to date from now on.
+/// Call it before the first page.
+pub fn Browser.open_profile(mut b: Browser) needs { std.sys.Clock, nt.net.Fetcher } fails { nt.proto.Failure } {
+    let (reply, bytes) = b.converse(.Load { part: COOKIES })?
+    let .Part { stamp } = reply else { fail failure("internal", "the keeper answered another question", "") }
+    let base: Vec<nt.net.Cookie> = []
+    if !bytes.is_empty() {
+        let .Some(all) = nt.net.read_cookies(bytes) else { fail failure("bad_profile", "the profile's cookies can't be read", "") }
+        base = move all
+    }
+    b.replace_cookies(base)
+    b.profile = .Some(Profile { stamp, base, version: b.cookies_version(), sent: [], letter: .None, sent_at: 0 })
+}
+
+/// Sends the cookies to the keeper if they changed, without waiting for it to write them. With one
+/// save on its way the next has to wait.
+pub fn Browser.save_profile(mut b: Browser) needs { std.sys.Clock, nt.net.Fetcher } {
+    b.hear_keeper()
+    if b.profile_due().is_none() { return }
+    let version = b.cookies_version()
+    let .Some(p) = std.mem.replace(mut b.profile, .None) else { return }
+    let all = b.cookies()
+    let question = nt.vault.packed(nt.vault.Question.Save { part: COOKIES, stamp: p.stamp.clone() }, nt.net.write_cookies(all))
+    p.letter = b.net.with({ mut s => s.tell_keeper(question) })
+    p.sent = move all
+    p.version = version
+    p.sent_at = std.sys.Clock.now()
+    b.profile = .Some(move p)
+}
+
+/// When changes that nobody saved yet are due, on the system clock.
+fn Browser.profile_due(b: Browser) -> Option<u64> {
+    let .Some(p) = b.profile else { return .None }
+    if p.letter.is_some() || p.version == b.cookies_version() { return .None }
+    .Some(p.sent_at + SAVE_EVERY_NS)
+}
+
+/// Takes the keeper's answer to the last save, if it is here.
+fn Browser.hear_keeper(mut b: Browser) needs { std.sys.Clock } {
+    let .Some(p) = b.profile else { return }
+    let .Some(id) = p.letter else { return }
+    if b.net.with({ mut s => s.keeper_said(id) }) is .Some(.Some(answer)) { b.take_saved(answer) }
+}
+
+priv fn Browser.take_saved(mut b: Browser, answer: Option<Vec<u8>>) needs { std.sys.Clock } {
+    let .Some(p) = std.mem.replace(mut b.profile, .None) else { return }
+    p.letter = .None
+    // Without its keeper the browser goes on, and forgets at the end.
+    let .Some(bytes) = answer else { return }
+    let .Some((reply, raw)) = nt.vault.unpacked<nt.vault.Reply>(bytes) else { return }
+    match reply {
+        .Part { stamp } => {
+            p.stamp = stamp.clone()
+            p.base = std.mem.take(mut p.sent)
+        }
+        .Changed { stamp } => {
+            let theirs = nt.net.read_cookies(raw) ?? []
+            b.replace_cookies(nt.net.merge_cookies(p.base, b.cookies(), theirs))
+            p.stamp = stamp.clone()
+            p.base = move theirs
+            // What we changed still has to go there.
+            p.version = 0
+        }
+        _ => { return }
+    }
+    b.profile = .Some(move p)
+}
+
+/// Saves what is left and waits until it is written. Another browser can come in between, but not for ever.
+fn Browser.finish_profile(mut b: Browser) needs { std.sys.Clock, nt.net.Fetcher } {
+    for _ in 0..10 {
+        b.save_profile()
+        let .Some(p) = b.profile else { return }
+        let .Some(id) = p.letter else { return }
+        let answer = b.net.with({ mut s => s.await_keeper(id, PROFILE_PATIENCE_NS) }) ?? .None
+        b.take_saved(answer)
+    }
+}
+
+// Pages of other contexts than the first are strangers to the profile.
+
+priv fn Browser.cookies(b: Browser) -> Vec<nt.net.Cookie> {
+    b.net.with({ mut s => s.with_context(0, { mut c => [x.clone() for x in c.cookies.all()] }) ?? [] }) ?? []
+}
+
+priv fn Browser.cookies_version(b: Browser) -> u64 { b.net.with({ mut s => s.with_context(0, { mut c => c.cookies.version }) ?? 0 }) ?? 0 }
+
+priv fn Browser.replace_cookies(b: Browser, all: [nt.net.Cookie]) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+    let _ = b.net.with({ mut s => s.with_context(0, { mut c => c.cookies.replace(all, now) }) })
+}

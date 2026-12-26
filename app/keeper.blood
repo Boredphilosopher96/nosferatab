@@ -28,16 +28,16 @@ priv fn Post.flush(mut p: Post) needs { nt.guard.Native } fails { nt.guard.HungU
 
 /// `granted` are the names of the secrets that this browser may use, and `network` is readable while an
 /// answer waits.
-priv fn run_keeper(granted: [str], network: i32) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.net.Fetcher, nt.guard.Native }
+priv fn run_keeper(granted: [str], profile: view str, network: i32) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.net.Fetcher, nt.guard.Native }
 {
     nt.guard.Native.harden()
     let line = nt.guard.Line.of(nt.guard.PARENT_FD)
-    let opened: Result<(str, nt.vault.Keeper), nt.vault.Refusal> = try open_keeper(granted)
+    let opened: Result<(str, nt.vault.Keeper, Option<ProfileFiles>), nt.vault.Refusal> = try open_keeper(granted, profile)
     match move opened {
         .Ok(x) => {
-            let (dir, keeper) = move x
-            let k = Keeping.new(line, keeper, dir)
+            let (dir, keeper, files) = move x
+            let k = Keeping.new(line, keeper, files, dir)
             if !confine_keeper(dir) { return 1 }
             // The other process ending is how this one ends.
             while (try k.turn()) is .Ok(_) { k.wait(network) }
@@ -51,18 +51,20 @@ priv fn run_keeper(granted: [str], network: i32) -> u8
     0
 }
 
-priv fn open_keeper(granted: [str]) -> (str, nt.vault.Keeper) needs { std.sys.Env, std.sys.Fs, nt.guard.Native } fails { nt.vault.Refusal } {
-    let got: Result<(str, nt.vault.Vault), DataError> = try {
+priv fn open_keeper(granted: [str], profile: view str) -> (str, nt.vault.Keeper, Option<ProfileFiles>) needs { std.sys.Env, std.sys.Fs, nt.guard.Native } fails { nt.vault.Refusal } {
+    let got: Result<(str, nt.vault.Vault, Option<ProfileFiles>), DataError> = try {
         let dir = data_dir()?
-        let key = data_key(dir, false)?
-        let v = read_vault(dir, key)?
+        // The first profile can come before the first password.
+        let key = data_key(dir, !profile.is_empty())?
+        let v = if granted.is_empty() { nt.vault.Vault.new() } else { read_vault(dir, key)? }
+        let files: Option<ProfileFiles> = if profile.is_empty() { .None } else { .Some(ProfileFiles.open(dir, key, profile)?) }
         nt.guard.Native.wipe(mut key)
-        (dir, v)
+        (dir, v, files)
     }
     match move got {
         .Ok(x) => {
-            let (dir, v) = move x
-            (dir, nt.vault.Keeper.new(v, granted)?)
+            let (dir, v, files) = move x
+            (dir, nt.vault.Keeper.new(v, granted)?, files)
         }
         .Err(e) => { fail nt.vault.Refusal { code: "no_vault", message: e.message.clone(), hint: "" } }
     }
@@ -74,33 +76,39 @@ priv fn wall_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f6
 struct Keeping {
     priv post: Post
     priv keeper: nt.vault.Keeper
+    priv profile: Option<ProfileFiles>
     priv dir: str
     priv frames: nt.vault.Frames
     priv errands: Vec<Errand>
     priv room: Vec<u8>
 }
 
-fn Keeping.new(line: nt.guard.Line, move keeper: nt.vault.Keeper, dir: str) -> Keeping {
-    Keeping { post: Post { line, out: std.bytes.Bytes.new(), sent: 0 }, keeper: move keeper, dir: dir.clone(), frames: nt.vault.Frames.new(), errands: [], room: Vec.filled<u8>(READ_ROOM, 0) }
+fn Keeping.new(line: nt.guard.Line, move keeper: nt.vault.Keeper, move profile: Option<ProfileFiles>, dir: str) -> Keeping {
+    Keeping { post: Post { line, out: std.bytes.Bytes.new(), sent: 0 }, keeper: move keeper, profile: move profile, dir: dir.clone(), frames: nt.vault.Frames.new(), errands: [], room: Vec.filled<u8>(READ_ROOM, 0) }
 }
 
 fn Keeping.wait(k: Keeping, network: i32) needs { nt.guard.Native } { k.post.line.wait(network, k.post.out.len() > 0, .None) }
 
 /// Does everything that can be done without waiting. Fails when the other side is gone, or talks nonsense.
-fn Keeping.turn(mut k: Keeping) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Native } fails { nt.guard.HungUp } {
-    loop {
-        let n = k.post.line.receive(mut k.room)?
-        if n == 0 { break }
-        k.frames.push(k.room[0..n])
+fn Keeping.turn(mut k: Keeping) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.guard.Native } fails { nt.guard.HungUp } {
+    // What it said last still counts, such as the cookies at its end.
+    let is_gone = false
+    while !is_gone {
+        let n: Result<u64, nt.guard.HungUp> = try k.post.line.receive(mut k.room)
+        match n {
+            .Ok(0) => break
+            .Ok(m) => k.frames.push(k.room[0..m])
+            .Err(_) => { is_gone = true }
+        }
     }
     while k.frames.next() is .Some(m) {
         let ask: Result<nt.vault.KeeperAsk, std.json.Bad> = try std.json.decode<nt.vault.KeeperAsk>(m.json)
         match move ask {
-            .Ok(a) => take_ask(mut k.post, mut k.keeper, mut k.errands, a, m.raw, k.dir)
+            .Ok(a) => take_ask(mut k.post, mut k.keeper, k.profile, mut k.errands, a, m.raw, k.dir)
             .Err(_) => { fail nt.guard.HungUp { } }
         }
     }
-    if k.frames.is_broken() { fail nt.guard.HungUp { } }
+    if is_gone || k.frames.is_broken() { fail nt.guard.HungUp { } }
     if !k.errands.is_empty() {
         let events: Vec<nt.net.Event> = []
         nt.net.Fetcher.poll(0, mut events)
@@ -109,15 +117,18 @@ fn Keeping.turn(mut k: Keeping) needs { std.sys.Fs, std.sys.Random, std.sys.Cloc
     k.post.flush()?
 }
 
-priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, mut errands: Vec<Errand>, ask: nt.vault.KeeperAsk, raw: Vec<u8>, dir: str)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher }
+priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, profile: Option<ProfileFiles>, mut errands: Vec<Errand>, ask: nt.vault.KeeperAsk, raw: Vec<u8>, dir: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher }
 {
     match ask {
         .Ask { id } => {
-            let q: Result<nt.vault.Question, std.json.Bad> = try std.json.decode<nt.vault.Question>(std.text.from_utf8_lossy(raw))
-            let reply: nt.vault.Reply = match move q {
-                .Ok(.List) => .Granted { known: keeper.known(), blocked: keeper.blocked.clone() }
-                .Ok(.Issue { secret, part, origin, room }) => {
+            let bytes: Vec<u8> = []
+            let reply: nt.vault.Reply = match nt.vault.unpacked<nt.vault.Question>(raw) {
+                .None => .Refused { refusal: nt.vault.Refusal { code: "bad_question", message: "the keeper does not know this question", hint: "" } }
+                .Some((.Load { part }, _)) => load_part(profile, part, mut bytes)
+                .Some((.Save { part, stamp }, content)) => save_part(profile, part, stamp, content, mut bytes)
+                .Some((.List, _)) => .Granted { known: keeper.known(), blocked: keeper.blocked.clone() }
+                .Some((.Issue { secret, part, origin, room }, _)) => {
                     let now = wall_ms()
                     let r: Result<str, nt.vault.Refusal> = try keeper.issue(secret, part, origin, room, now)
                     match move r {
@@ -130,9 +141,8 @@ priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, mut errands: Vec<E
                         .Err(x) => .Refused { refusal: x }
                     }
                 }
-                .Err(_) => .Refused { refusal: nt.vault.Refusal { code: "bad_question", message: "the keeper does not know this question", hint: "" } }
             }
-            post.say(.Told { id }, std.bytes.of_str(std.json.encode(reply)))
+            post.say(.Told { id }, nt.vault.packed(reply, bytes))
         }
         .Send { id, url, method, headers, any_certificate } => {
             let list: Vec<nt.net.Header> = []
@@ -159,6 +169,33 @@ priv fn take_ask(mut post: Post, mut keeper: nt.vault.Keeper, mut errands: Vec<E
             if errands.any({ e => e.id == id }) { nt.net.Fetcher.cancel(nt.net.RequestId { raw: id }) }
             errands.retain({ e => e.id != id })
         }
+    }
+}
+
+priv fn no_profile(move message: str) -> nt.vault.Reply { .Refused { refusal: nt.vault.Refusal { code: "no_profile", message: move message, hint: "" } } }
+
+priv fn load_part(profile: Option<ProfileFiles>, part: view str, mut bytes: Vec<u8>) -> nt.vault.Reply needs { std.sys.Fs } {
+    let .Some(files) = profile else { return no_profile("this browser has no profile") }
+    let got: Result<(str, Vec<u8>), DataError> = try files.load(part)
+    match move got {
+        .Ok((stamp, content)) => {
+            bytes = move content
+            .Part { stamp: move stamp }
+        }
+        .Err(e) => no_profile(e.message.clone())
+    }
+}
+
+priv fn save_part(profile: Option<ProfileFiles>, part: view str, stamp: view str, content: [u8], mut bytes: Vec<u8>) -> nt.vault.Reply needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let .Some(files) = profile else { return no_profile("this browser has no profile") }
+    let got: Result<Saved, DataError> = try files.save(part, stamp, content)
+    match move got {
+        .Ok(.Done(now)) => .Part { stamp: move now }
+        .Ok(.Changed { stamp: now, bytes: theirs }) => {
+            bytes = move theirs
+            .Changed { stamp: move now }
+        }
+        .Err(e) => no_profile(e.message.clone())
     }
 }
 
