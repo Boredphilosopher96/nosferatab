@@ -6,6 +6,7 @@
 #include <stddef.h>
 
 #define NT_CURL_NUMBERS(X) \
+  X(CURLE_AGAIN, 81) \
   X(CURLE_BAD_CONTENT_ENCODING, 61) \
   X(CURLE_COULDNT_CONNECT, 7) \
   X(CURLE_COULDNT_RESOLVE_HOST, 6) \
@@ -29,12 +30,14 @@
   X(CURLOPT_ACCEPT_ENCODING, 10102) \
   X(CURLOPT_CAINFO, 10065) \
   X(CURLOPT_CONNECTTIMEOUT, 78) \
+  X(CURLOPT_CONNECT_ONLY, 141) \
   X(CURLOPT_CUSTOMREQUEST, 10036) \
   X(CURLOPT_ERRORBUFFER, 10010) \
   X(CURLOPT_FOLLOWLOCATION, 52) \
   X(CURLOPT_HEADERDATA, 10029) \
   X(CURLOPT_HEADERFUNCTION, 20079) \
   X(CURLOPT_HTTPHEADER, 10023) \
+  X(CURLOPT_HTTPPROXYTUNNEL, 61) \
   X(CURLOPT_HTTP_VERSION, 84) \
   X(CURLOPT_NOBODY, 44) \
   X(CURLOPT_NOSIGNAL, 99) \
@@ -51,6 +54,7 @@
   X(CURLOPT_URL, 10002) \
   X(CURLOPT_WRITEDATA, 10001) \
   X(CURLOPT_WRITEFUNCTION, 20011) \
+  X(CURLINFO_ACTIVESOCKET, 5242924) \
   X(CURLINFO_APPCONNECT_TIME_T, 6291512) \
   X(CURLINFO_CONNECT_TIME_T, 6291508) \
   X(CURLINFO_HTTP_VERSION, 2097198) \
@@ -72,9 +76,12 @@
   X(CURL_ERROR_SIZE, 256) \
   X(CURL_GLOBAL_DEFAULT, 3) \
   X(CURL_HTTP_VERSION_1_0, 1) \
+  X(CURL_HTTP_VERSION_1_1, 2) \
   X(CURL_HTTP_VERSION_2_0, 3) \
   X(CURL_HTTP_VERSION_2TLS, 4) \
   X(CURL_SSLVERSION_TLSv1_2, 6) \
+  X(CURL_WAIT_POLLIN, 1) \
+  X(CURL_WAIT_POLLOUT, 4) \
   X(CURL_WRITEFUNC_ERROR, 4294967295) \
   X(CURL_WRITEFUNC_PAUSE, 268435457)
 
@@ -89,6 +96,8 @@ typedef struct Curl_easy CURL;
 typedef struct Curl_multi CURLM;
 typedef int CURLcode, CURLMcode, CURLoption, CURLMoption, CURLINFO;
 struct curl_slist { char *data; struct curl_slist *next; };
+typedef int curl_socket_t;
+struct curl_waitfd { curl_socket_t fd; short events; short revents; };
 typedef struct { int msg; CURL *easy_handle; union { void *whatever; CURLcode result; } data; } CURLMsg;
 enum { NT_CURL_NUMBERS(NT_CURL_DEFINE) };
 #endif
@@ -101,6 +110,8 @@ enum { NT_CURL_NUMBERS(NT_CURL_DEFINE) };
   X(CURLcode, easy_setopt, (CURL *, CURLoption, ...)) \
   X(CURLcode, easy_getinfo, (CURL *, CURLINFO, ...)) \
   X(CURLcode, easy_pause, (CURL *, int)) \
+  X(CURLcode, easy_recv, (CURL *, void *, size_t, size_t *)) \
+  X(CURLcode, easy_send, (CURL *, const void *, size_t, size_t *)) \
   X(const char *, easy_strerror, (CURLcode)) \
   X(CURLM *, multi_init, (void)) \
   X(CURLMcode, multi_cleanup, (CURLM *)) \
@@ -108,7 +119,7 @@ enum { NT_CURL_NUMBERS(NT_CURL_DEFINE) };
   X(CURLMcode, multi_add_handle, (CURLM *, CURL *)) \
   X(CURLMcode, multi_remove_handle, (CURLM *, CURL *)) \
   X(CURLMcode, multi_perform, (CURLM *, int *)) \
-  X(CURLMcode, multi_poll, (CURLM *, void *, unsigned, int, int *)) \
+  X(CURLMcode, multi_poll, (CURLM *, struct curl_waitfd *, unsigned, int, int *)) \
   X(CURLMcode, multi_wakeup, (CURLM *)) \
   X(CURLMsg *, multi_info_read, (CURLM *, int *)) \
   X(struct curl_slist *, slist_append, (struct curl_slist *, const char *)) \

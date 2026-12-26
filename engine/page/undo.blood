@@ -1,0 +1,129 @@
+/// What the user changed in the fields of a page, for undo and redo. Blink's
+/// core/editing/commands/undo_stack.cc and typing_command.cc, on values instead of nodes.
+namespace nt.page
+
+/// As many steps as Blink keeps, and no more text than this in all of them.
+priv const STEPS_MAX: u64 = 1000
+priv const TEXT_MAX: u64 = 1 << 20
+
+/// Edits of the same kind in a row are one step, unless the kind is `Whole`.
+@derive(Copy, Eq)
+pub enum Run { Whole, Typing, Deleting }
+
+/// At `at`, `removed` gave way to `added`, which made the text `len` bytes long.
+pub struct Change {
+    pub field: nt.base.NodeRef
+    at: u64
+    removed: str
+    added: str
+    len: u64
+    before: nt.dom.Selection
+    run: Run
+}
+
+pub struct Undo { priv done: Vec<Change>, priv undone: Vec<Change>, priv held: u64 }
+
+pub fn Undo.new() -> Undo { Undo { done: [], undone: [], held: 0 } }
+
+priv fn Change.size(c: Change) -> u64 { c.removed.len() + c.added.len() }
+
+priv fn Undo.push(mut u: Undo, move c: Change) {
+    for old in move std.mem.take(mut u.undone) { u.held -= old.size() }
+    u.held += c.size()
+    if (try u.done.pop()).ok() is .Some(last) {
+        let kept = last
+        let was = kept.size()
+        if joined(mut kept, c) {
+            u.held = u.held - was - c.size() + kept.size()
+            u.done.push(move kept)
+            return
+        }
+        u.done.push(move kept)
+    }
+    u.done.push(move c)
+    while !u.done.is_empty() && (u.held > TEXT_MAX || u.done.len() > STEPS_MAX) {
+        if (try u.done.remove(0)).ok() is .Some(old) { u.held -= old.size() }
+    }
+}
+
+/// Lets a step go on with the next edit, if that is more of the same at the same place.
+priv fn joined(mut a: Change, b: Change) -> bool {
+    if a.run == .Whole || a.run != b.run || a.field != b.field { return false }
+    // Otherwise something else changed the text in between.
+    if b.len + b.removed.len() != a.len + b.added.len() { return false }
+    if a.run == .Typing {
+        if !b.removed.is_empty() || b.at != a.at + a.added.len() { return false }
+        a.added = "${a.added}${b.added}"
+    } else if b.at + b.removed.len() == a.at {
+        a.at = b.at
+        a.removed = "${b.removed}${a.removed}"
+    } else if b.at == a.at {
+        a.removed = "${a.removed}${b.removed}"
+    } else { return false }
+    a.len = b.len
+    true
+}
+
+/// [[Page.replace_selection]] that can be undone. `before` is the selection to go back to.
+pub fn Page.edit(mut p: Page, n: nt.base.NodeId, text: view str, run: Run, before: nt.dom.Selection) -> bool {
+    let old = p.doc.shown_text(n).clone()
+    let s = p.selection_of(n)
+    if !p.replace_selection(n, text) { return false }
+    let new = p.doc.shown_text(n)
+    let to = old.floor_char_boundary(std.num.min(s.to.to_u64(), old.len()))
+    let at = old.floor_char_boundary(std.num.min(s.from.to_u64(), to))
+    let kept = at + old.len() - to
+    let end = at + new.len().saturating_sub(kept)
+    // A field may clean up what it gets. Then there is no telling what went where.
+    if new.len() < kept || !new.is_char_boundary(end) || new[0..at] != old[0..at] || new[end..new.len()] != old[to..old.len()] { return true }
+    let field = p.doc.handle(n)
+    let change = Change { field, at, removed: old[at..to].clone(), added: new[at..end].clone(), len: new.len(), before, run }
+    p.input.undo.push(move change)
+    true
+}
+
+/// The field that undo, or redo with `again`, would change next. Drops the steps that no longer fit,
+/// because a script changed the text.
+pub fn Page.next_undo(mut p: Page, again: bool) -> Option<nt.base.NodeRef> {
+    loop {
+        let from = if again { p.input.undo.undone } else { p.input.undo.done }
+        if from.is_empty() { return .None }
+        let c = from[from.len() - 1]
+        let field = c.field
+        if p.connected(field) is .Some(n) && p.is_text_field(n) && fits(p.doc.shown_text(n), c, again) { return .Some(field) }
+        let size = c.size()
+        p.input.undo.held -= size
+        if again { let _ = try p.input.undo.undone.pop() } else { let _ = try p.input.undo.done.pop() }
+    }
+}
+
+priv fn fits(text: view str, c: Change, again: bool) -> bool {
+    if again { holds(text, c.at, c.removed, c.len + c.removed.len() - c.added.len()) } else { holds(text, c.at, c.added, c.len) }
+}
+
+priv fn holds(text: view str, at: u64, part: view str, len: u64) -> bool {
+    let end = at + part.len()
+    text.len() == len && end <= len && text.is_char_boundary(at) && text.is_char_boundary(end) && text[at..end] == part
+}
+
+/// Undoes or redoes the step of [[Page.next_undo]]. Answers whether there was one.
+pub fn Page.step_undo(mut p: Page, again: bool) -> bool {
+    let .Some(field) = p.next_undo(again) else { return false }
+    let taken = if again { (try p.input.undo.undone.pop()).ok() } else { (try p.input.undo.done.pop()).ok() }
+    let .Some(c) = move taken else { return false }
+    let n = field.node
+    let there = if again { c.removed.len() } else { c.added.len() }
+    p.select(n, nt.dom.Selection { from: c.at.to_u32(), to: (c.at + there).to_u32(), direction: .None })
+    let _ = p.replace_selection(n, if again { c.added } else { c.removed })
+    if !again { p.select(n, c.before) }
+    if again { p.input.undo.done.push(move c) } else { p.input.undo.undone.push(move c) }
+    // Typing after this is a step of its own.
+    p.input.undo.end_run()
+    true
+}
+
+/// The next edit begins a new step.
+pub fn Undo.end_run(mut u: Undo) {
+    let last = u.done.len()
+    if last > 0 { u.done[last - 1].run = .Whole }
+}

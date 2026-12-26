@@ -70,11 +70,21 @@ pub fn Page.first_fragment(p: Page, node: nt.base.NodeId) -> Option<nt.base.Frag
     .Some(at)
 }
 
-/// Appends one rectangle for each fragment of a node, as `getClientRects` does: the one around the
-/// fragment where a transform turned it.
+/// Appends one rectangle on the page for each fragment of a node.
 pub fn Page.boxes(p: Page, node: nt.base.NodeId, mut out: Vec<CssRect>) {
-    let .Some(first) = p.first_fragment(node) else { return }
     let all = p.fragments.fragments.view_of()
+    let letters = p.fragments.letters.view_of()
+    let (lo, hi) = (0u64, letters.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if letters[middle].node.raw < node.raw { lo = middle + 1 } else { hi = middle }
+    }
+    while lo < letters.len() && letters[lo].node == node {
+        let i = letters[lo].fragment.to_u64()
+        if all[i].edges & nt.layout.CONTINUES == 0 { out.push(p.rect_of(i)) }
+        lo += 1
+    }
+    let .Some(first) = p.first_fragment(node) else { return }
     let start = first.raw.to_u64()
     if all[start].kind == .Inline {
         p.inline_rects(node, start, mut out)
@@ -91,6 +101,12 @@ pub fn Page.boxes(p: Page, node: nt.base.NodeId, mut out: Vec<CssRect>) {
         // Of what is left only text breaks into several fragments.
         if all[i].kind == .Box || all[i].kind == .Image { return }
     }
+}
+
+/// From the page to the window that is scrolled over it, as `getBoundingClientRect` answers.
+pub fn Page.in_window(p: Page, r: CssRect) -> CssRect {
+    let from = p.fragments.window()
+    CssRect { x: r.x - from.x.to_f64(), y: r.y - from.y.to_f64(), ..r }
 }
 
 /// All pieces of an inline element or a text stand before this fragment. They are in lines of one block,
@@ -135,7 +151,7 @@ priv fn Page.text_rect(p: Page, first: u64) -> nt.base.Rect {
     rect
 }
 
-/// `getBoundingClientRect`: the union of the rectangles. One without an area only counts when all are like
+/// The union of the rectangles. One without an area only counts when all are like
 /// that, and then the last does, because gfx::RectF::Union in Blink replaces an empty rectangle.
 pub fn Page.border_box(p: Page, node: nt.base.NodeId) -> Option<CssRect> {
     let all: Vec<CssRect> = []
@@ -195,25 +211,40 @@ pub fn Page.client_box(p: Page, node: nt.base.NodeId) -> CssRect {
     CssRect { x: whole(left), y: whole(top), w: std.num.max(whole(inner.w), 0.0), h: whole(inner.h) }
 }
 
-/// `scrollLeft`, `scrollTop`, `scrollWidth` and `scrollHeight`. Nothing scrolls yet, so the first two
-/// are 0.
+/// `scrollLeft`, `scrollTop`, `scrollWidth` and `scrollHeight`.
 pub fn Page.scroll_box(p: Page, node: nt.base.NodeId) -> CssRect {
+    if scroller_for(p, node) is .Some(k) {
+        let s = p.fragments.scrollers[k]
+        return CssRect { x: s.x.to_f64(), y: s.y.to_f64(), w: s.width.to_f64(), h: s.height.to_f64() }
+    }
     let .Some(at) = p.first_fragment(node) else { return CssRect.zero() }
     let f = p.fragments.fragments[at.raw.to_u64()]
     if f.kind is .Inline | .Text { return CssRect.zero() }
-    let c = p.client_box(node)
-    if is_viewport_element(p, node) {
-        let s = p.fragments.fragments[0].scrollable
-        return CssRect { x: 0.0, y: 0.0, w: std.num.max(c.w, whole(s.w)), h: std.num.max(c.h, whole(s.h)) }
-    }
-    // `scrollable` starts from the border box, so it says nothing about what stays inside a border.
-    // Only what reaches past the border box's far edges makes the padding box scroll.
+    if p.doc.input_type(node) is .Some(t) && t.is_text() { return line_scroll_box(p, node, f) }
     let b = p.styles.border_of(f.style)
-    let right = f.scrollable.x.add(f.scrollable.w)
-    let bottom = f.scrollable.y.add(f.scrollable.h)
-    if is_table(p, f.style) { return CssRect { x: 0.0, y: 0.0, w: whole(right.max(f.rect.w).sub(edge(b.left))), h: whole(bottom.max(f.rect.h).sub(edge(b.top))) } }
-    let w = if right > f.rect.w { std.num.max(c.w, whole(right.sub(edge(b.left)))) } else { c.w }
-    let h = if bottom > f.rect.h { std.num.max(c.h, whole(bottom.sub(edge(b.top)))) } else { c.h }
+    let r = p.fragments.scroll_area(p.styles, at.raw.to_u64())
+    let zero = nt.base.Lu.zero()
+    // A table reaches to the far edges of its border box.
+    let far = if is_table(p, f.style) { (zero, zero) } else { (edge(b.right), edge(b.bottom)) }
+    let inner_w = f.rect.w.sub(edge(b.left)).sub(far.0).max(zero)
+    let inner_h = f.rect.h.sub(edge(b.top)).sub(far.1).max(zero)
+    // Content that sticks out to the left counts where text runs from right to left.
+    let w = if p.styles.text_of(f.style).rtl { inner_w.sub(r.x.sub(edge(b.left)).min(zero)) } else { inner_w.max(r.x.add(r.w).sub(edge(b.left))) }
+    let h = inner_h.max(r.y.add(r.h).sub(edge(b.top)))
+    CssRect { x: 0.0, y: 0.0, w: whole(w), h: whole(h) }
+}
+
+/// A line of text to edit answers with what its inner editor holds. HTMLInputElement::scrollWidth.
+priv fn line_scroll_box(p: Page, node: nt.base.NodeId, f: nt.layout.Fragment) -> CssRect {
+    let c = p.client_box(node)
+    let (w, h) = (c.w, c.h)
+    for i in f.first_child.to_u64()..f.first_child.to_u64() + f.child_count.to_u64() {
+        let inner = p.fragments.fragments[i]
+        if inner.pseudo != .Value { continue }
+        let r = p.fragments.scroll_area(p.styles, i)
+        w += std.num.max(whole(r.x.add(r.w).sub(inner.rect.w)), 0.0)
+        h += std.num.max(whole(r.y.add(r.h).sub(inner.rect.h)), 0.0)
+    }
     CssRect { x: 0.0, y: 0.0, w, h }
 }
 
@@ -226,6 +257,44 @@ priv fn is_viewport_element(p: Page, node: nt.base.NodeId) -> bool {
     let n = p.doc.node(node)
     if p.doc.mode() == .Quirks { return n.name == nt.base.names.BODY && p.doc.node(n.parent).parent == nt.dom.ROOT }
     n.parent == nt.dom.ROOT
+}
+
+/// The element that `scrollTop` of the viewport can be read from, or none. Quirks mode has none if
+/// the body scrolls by itself. Document::scrollingElement in Blink.
+pub fn Page.scrolling_element(mut p: Page) -> nt.base.NodeId needs { nt.text.Shaper } {
+    let root = p.root_element()
+    if root.is_none() || p.doc.mode() != .Quirks { return root }
+    p.bring_to(.Paint)
+    let at = p.doc.node(root).first
+    while !at.is_none() && p.doc.node(at).name != nt.base.names.BODY { at = p.doc.node(at).next }
+    if at.is_none() || own_scroller(p, at).is_some() { nt.base.NodeId.none() } else { at }
+}
+
+/// How far scrolling has moved a node's box relative to the box of `outer`, which is around it, or
+/// to the page if that is none. Adding it gives the place that `offsetLeft` counts, as if nothing
+/// was scrolled.
+pub fn Page.scrolled_between(p: Page, node: nt.base.NodeId, outer: nt.base.NodeId) -> CssRect {
+    let out = CssRect.zero()
+    let .Some(first) = p.first_fragment(node) else { return out }
+    let end = if outer.is_none() { first } else { p.first_fragment(outer) ?? first }
+    let all = p.fragments.fragments.view_of()
+    let at = first
+    while at.raw != 0 && (at == first || at != end) {
+        let up = all[at.raw.to_u64()].parent
+        if up.raw == 0 {
+            // A box fixed to the window moves over the page with it.
+            if p.styles.box_of(all[at.raw.to_u64()].style).position == .Fixed {
+                let from = p.fragments.window()
+                out.x -= from.x.to_f64()
+                out.y -= from.y.to_f64()
+            }
+        } else if p.fragments.scroller_at(up) is .Some(k) {
+            out.x += p.fragments.scrollers[k].x.to_f64()
+            out.y += p.fragments.scrollers[k].y.to_f64()
+        }
+        at = up
+    }
+    out
 }
 
 /// Appends the boxes of a range as `Range.getClientRects` lists them: elements that are in it as a

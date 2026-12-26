@@ -1,0 +1,435 @@
+/// Where the page and its scroll containers are scrolled to, and moving them.
+///
+/// `nt.layout` knows only the offsets of the last layout. What a scroll container was scrolled to
+/// must outlive that, also while the element has no box, so the page keeps it by node.
+namespace nt.page
+
+/// `node` is the document for the viewport.
+@derive(Copy)
+priv struct Offset {
+    node: nt.base.NodeRef
+    x: i32
+    y: i32
+    /// Is in `Scrolls.moved`.
+    is_moved: bool
+}
+
+pub struct Scrolls {
+    /// Sorted by node.
+    priv offsets: Vec<Offset>
+    priv moved: Vec<nt.base.NodeRef>
+    /// How often something was scrolled.
+    count: u64
+    /// Each `select` with a list and the option it was last scrolled to.
+    priv choices: Vec<(nt.base.NodeRef, nt.base.NodeRef)>
+}
+
+fn Scrolls.new() -> Scrolls { Scrolls { offsets: [], moved: [], count: 0, choices: [] } }
+
+/// Whether something moved that [[Page.take_scrolled]] has not reported.
+@inline pub fn Scrolls.has_moved(s: Scrolls) -> bool { !s.moved.is_empty() }
+
+/// The first row whose node is `node` or later.
+priv fn Scrolls.find(s: Scrolls, node: nt.base.NodeId) -> u64 {
+    let low: u64 = 0
+    let high = s.offsets.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.offsets[middle].node.node.raw < node.raw { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn Scrolls.keep(mut s: Scrolls, node: nt.base.NodeRef, x: i32, y: i32) {
+    let i = s.find(node.node)
+    if i == s.offsets.len() || s.offsets[i].node.node != node.node { let _ = try s.offsets.insert(i, Offset { node, x, y, is_moved: false }) }
+    if s.offsets[i].node != node { s.offsets[i] = Offset { node, x, y, is_moved: false } }
+    s.offsets[i].x = x
+    s.offsets[i].y = y
+    if !s.offsets[i].is_moved {
+        s.offsets[i].is_moved = true
+        s.moved.push(node)
+    }
+}
+
+/// The scroll containers that moved since the last call, in that order. Each gets a `scroll` event.
+pub fn Page.take_scrolled(mut p: Page) -> Vec<nt.base.NodeRef> {
+    for o in mut p.scrolls.offsets { o.is_moved = false }
+    p.scrolls.offsets.retain({ o => o.x != 0 || o.y != 0 })
+    std.mem.take(mut p.scrolls.moved)
+}
+
+/// An element that leaves the document starts at the top when it comes back.
+priv fn forget_offset(mut p: Page, node: nt.base.NodeId) {
+    if p.scrolls.offsets.is_empty() { return }
+    let i = p.scrolls.find(node)
+    if i == p.scrolls.offsets.len() || p.scrolls.offsets[i].node.node != node { return }
+    if p.scrolls.offsets[i].is_moved { p.scrolls.moved.retain({ n => n.node != node }) }
+    let _ = try p.scrolls.offsets.remove(i)
+}
+
+/// Scrolls a new layout to where the old one was, or as near as its ranges allow.
+priv fn restore_offsets(mut p: Page) {
+    if p.scrolls.offsets.is_empty() { return }
+    for i in 0..p.scrolls.offsets.len() {
+        let o = p.scrolls.offsets[i]
+        let .Some(n) = p.doc.resolve(o.node) else { continue }
+        let .Some(k) = own_scroller(p, n) else { continue }
+        let _ = p.fragments.scroll_to(k, o.x, o.y)
+        let s = p.fragments.scrollers[k]
+        if s.x != o.x || s.y != o.y { p.scrolls.keep(o.node, s.x, s.y) }
+    }
+    p.fragments.place_sticky(p.styles)
+}
+
+/// Scrolls each list of options to the first one that is on, once whenever that is another one.
+/// ListBoxSelectType::ScrollToSelection, whose end of the selection is the first one that came on.
+priv fn show_choices(mut p: Page) {
+    let old = std.mem.take(mut p.scrolls.choices)
+    for k in 0..p.fragments.scrollers.len() {
+        let node = p.fragments.fragments[p.fragments.scrollers[k].fragment.raw.to_u64()].node
+        if node.is_none() || !p.doc.is_html(node, nt.base.names.SELECT) { continue }
+        let on = p.selected_options(node)
+        if on.is_empty() { continue }
+        let chosen = on[0]
+        let entry = (p.doc.handle(node), p.doc.handle(chosen))
+        p.scrolls.choices.push(entry)
+        if old.any({ c => c == entry }) { continue }
+        let .Some(first) = p.first_fragment(chosen) else { continue }
+        let .Some(bounds) = p.border_box(chosen) else { continue }
+        let _ = reveal_rect(mut p, first, bounds, TO_NEAREST, TO_NEAREST, true, false)
+    }
+}
+
+/// The scroll container that a node's own box is. The document stands for the viewport.
+priv fn own_scroller(p: Page, node: nt.base.NodeId) -> Option<u64> {
+    if node == nt.dom.ROOT { return if p.fragments.scrollers.is_empty() { .None } else { .Some(0) } }
+    match p.first_fragment(node) {
+        .Some(f) => p.fragments.scroller_at(f)
+        .None => .None
+    }
+}
+
+/// What `scrollTop` and the like of an element are about: its own box, or the viewport.
+priv fn scroller_for(p: Page, node: nt.base.NodeId) -> Option<u64> { own_scroller(p, if is_viewport_element(p, node) { nt.dom.ROOT } else { node }) }
+
+/// Moves one scroll container, without the sticky boxes.
+priv fn move_scroller(mut p: Page, k: u64, x: i32, y: i32) -> bool {
+    if !p.fragments.scroll_to(k, x, y) { return false }
+    let s = p.fragments.scrollers[k]
+    let node = p.fragments.fragments[s.fragment.raw.to_u64()].node
+    let style = p.styles.of(if k == 0 { p.root_element() } else { node })
+    if p.styles.style(style).rare != 0 && p.styles.rare_of(style).get(nt.css.prop.SCROLL_SNAP_TYPE) is .Some(v) && !v.is_kw(nt.css.kw.NONE) {
+        p.ledger.note(.Layout, .Behavior, "css.scroll-snap", node)
+    }
+    p.scrolls.keep(p.doc.handle(node), s.x, s.y)
+    true
+}
+
+/// The drawing is of the whole page. So a window that moves over it needs a new one only if
+/// something moves along.
+priv fn after_scroll(mut p: Page, only_window: bool) {
+    let follows = p.fragments.follows_window()
+    p.input.moved_under = true
+    p.scrolls.count += 1
+    if !only_window || follows { p.fragments.place_sticky(p.styles) }
+    if only_window && !follows && !p.display.follows_window { return }
+    p.input.hits = .None
+    p.invalidate(.Paint)
+}
+
+/// Scrolls the box of an element, or the viewport for the document and the element that stands for
+/// it. `None` keeps an axis where it is. Answers whether anything moved.
+pub fn Page.scroll_to(mut p: Page, node: nt.base.NodeId, x: Option<f64>, y: Option<f64>) -> bool needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(k) = scroller_for(p, node) else { return false }
+    let s = p.fragments.scrollers[k]
+    let moved = move_scroller(mut p, k, if x is .Some(v) { whole_offset(v) } else { s.x }, if y is .Some(v) { whole_offset(v) } else { s.y })
+    if moved { after_scroll(mut p, k == 0) }
+    moved
+}
+
+/// The same, from where it is now.
+pub fn Page.scroll_by(mut p: Page, node: nt.base.NodeId, dx: f64, dy: f64) -> bool needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(k) = scroller_for(p, node) else { return false }
+    let s = p.fragments.scrollers[k]
+    p.scroll_to(node, .Some(s.x.to_f64() + finite(dx)), .Some(s.y.to_f64() + finite(dy)))
+}
+
+/// Offsets are whole px, and NaN and infinity count as 0. ScrollableArea::NormalizeNonFiniteScroll.
+priv fn whole_offset(v: f64) -> i32 {
+    let limit = 1.0e9
+    std.num.min(std.num.max(finite(v), -limit), limit).to_f32().to_f64().round().to_i32()
+}
+
+priv fn finite(v: f64) -> f64 { if v - v == 0.0 { v } else { 0.0 } }
+
+/// How far the window is scrolled over the page.
+pub fn Page.window(p: Page) -> CssRect {
+    let at = p.fragments.window()
+    let v = p.options.viewport.size
+    CssRect { x: at.x.to_f64(), y: at.y.to_f64(), w: v.w.to_f64(), h: v.h.to_f64() }
+}
+
+/// How far a page step goes, as a part of what a container shows. cc::kMinFractionToStepWhenPaging.
+const PAGE_STEP: f64 = 0.875
+
+/// Scrolls what is under a point of the window as a wheel does: the innermost scroll container that
+/// can still go that way, for each axis. `overflow: hidden` doesn't scroll by hand.
+/// `under` is the element at the point.
+pub fn Page.scroll_by_hand(mut p: Page, under: nt.base.NodeId, dx: f64, dy: f64) -> bool needs { nt.text.Shaper } {
+    p.scroll_outward(under, dx, dy, 0.0)
+}
+
+/// The same by pages, down for a positive count.
+pub fn Page.scroll_pages(mut p: Page, under: nt.base.NodeId, pages: f64) -> bool needs { nt.text.Shaper } {
+    p.scroll_outward(under, 0.0, 0.0, pages)
+}
+
+priv fn Page.scroll_outward(mut p: Page, under: nt.base.NodeId, dx: f64, dy: f64, pages: f64) -> bool needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let at = first_box_from(p, under)
+    let (x, y) = (finite(dx), finite(dy))
+    while x != 0.0 || y != 0.0 || pages != 0.0 {
+        let own = p.fragments.scroller_at(at)
+        if own is .Some(k) {
+            let s = p.fragments.scrollers[k]
+            let (by_x, by_y) = handles(p, k)
+            if pages != 0.0 { y = pages * std.num.max(((s.height - s.most_y + s.least_y).to_f64() * PAGE_STEP).floor(), 1.0) }
+            let to_x = if by_x { whole_offset(s.x.to_f64() + x) } else { s.x }
+            let to_y = if by_y { whole_offset(s.y.to_f64() + y) } else { s.y }
+            if move_scroller(mut p, k, to_x, to_y) {
+                after_scroll(mut p, k == 0)
+                return true
+            }
+        }
+        if at.raw == 0 { return false }
+        at = match p.fragments.scroller_around(p.styles, at) {
+            .Some(k) => p.fragments.scrollers[k].fragment
+            .None => { return false }
+        }
+    }
+    false
+}
+
+/// Which axes a person can scroll. PaintLayerScrollableArea::UserInputScrollable in Blink.
+priv fn handles(p: Page, k: u64) -> (bool, bool) {
+    let style = p.fragments.fragments[p.fragments.scrollers[k].fragment.raw.to_u64()].style
+    if k == 0 {
+        let from = p.root_element()
+        if from.is_none() { return (true, true) }
+        let b = p.styles.box_of(p.styles.of(from))
+        if b.overflow_x == .Visible && b.overflow_y == .Visible && p.doc.node(from).name == nt.base.names.HTML {
+            let at = p.doc.node(from).first
+            while !at.is_none() && p.doc.node(at).name != nt.base.names.BODY { at = p.doc.node(at).next }
+            if !at.is_none() { b = p.styles.box_of(p.styles.of(at)) }
+        }
+        return (b.overflow_x != .Hidden && b.overflow_x != .Clip, b.overflow_y != .Hidden && b.overflow_y != .Clip)
+    }
+    let b = p.styles.box_of(style)
+    (b.overflow_x is .Auto | .Scroll, b.overflow_y is .Auto | .Scroll)
+}
+
+/// The nearest box, from a node outward.
+priv fn first_box_from(p: Page, node: nt.base.NodeId) -> nt.base.FragmentId {
+    let at = node
+    while !at.is_none() {
+        if p.first_fragment(at) is .Some(f) { return f }
+        at = p.doc.parent_or_host(at)
+    }
+    nt.base.FragmentId { raw: 0 }
+}
+
+// Scrolling into view, after Blink's scroll_into_view_util.cc
+
+@derive(Copy, Eq, Show)
+pub enum Reveal {
+    Stay
+    /// To the left or the top.
+    First
+    Middle
+    /// To the right or the bottom.
+    Last
+    /// To the side that takes the shorter way.
+    Nearer
+}
+
+/// What to do in one axis, by how much of the box shows already.
+@derive(Copy, Eq, Show)
+pub struct Rule { pub shown: Reveal, pub hidden: Reveal, pub partly: Reveal }
+
+pub const TO_FIRST: Rule = Rule { shown: .First, hidden: .First, partly: .First }
+pub const TO_MIDDLE: Rule = Rule { shown: .Middle, hidden: .Middle, partly: .Middle }
+pub const TO_LAST: Rule = Rule { shown: .Last, hidden: .Last, partly: .Last }
+pub const TO_NEAREST: Rule = Rule { shown: .Stay, hidden: .Nearer, partly: .Nearer }
+pub const CENTER_IF_HIDDEN: Rule = Rule { shown: .Stay, hidden: .Middle, partly: .Nearer }
+/// For the horizontal axis when an element gets focus.
+pub const CENTER_ONLY_IF_HIDDEN: Rule = Rule { shown: .Stay, hidden: .Middle, partly: .Stay }
+
+/// `block` and `inline` of `scrollIntoView`.
+@derive(Copy, Eq, Show)
+pub enum LogicalPosition { Start, Center, End, Nearest }
+
+/// The rules for the two options, given that text of the element can run from right to left.
+pub fn Page.rules_for(p: Page, node: nt.base.NodeId, block: LogicalPosition, inline: LogicalPosition) -> (Rule, Rule) {
+    let rtl = p.styles.text_of(p.styles.of(node)).rtl
+    (rule_for(inline, rtl), rule_for(block, false))
+}
+
+priv fn rule_for(l: LogicalPosition, flips: bool) -> Rule {
+    match l {
+        .Start => if flips { TO_LAST } else { TO_FIRST }
+        .End => if flips { TO_FIRST } else { TO_LAST }
+        .Center => TO_MIDDLE
+        .Nearest => TO_NEAREST
+    }
+}
+
+/// Scrolls every container around an element so that it shows, from the inside out, or only the
+/// innermost one. With `from_itself`, only what the element shows of itself counts if it is a scroll
+/// container. Answers whether anything moved.
+pub fn Page.reveal(mut p: Page, node: nt.base.NodeId, x: Rule, y: Rule, only_nearest: bool, from_itself: bool) -> bool needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(first) = p.first_fragment(node) else { return false }
+    let .Some(bounds) = p.border_box(node) else { return false }
+    reveal_rect(mut p, first, bounds, x, y, only_nearest, from_itself)
+}
+
+/// Shows an element that gets focus. Of a text field it is the caret that has to show.
+/// Element::UpdateSelectionOnFocus in Blink.
+pub fn Page.reveal_focus(mut p: Page, node: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(first) = p.first_fragment(node) else { return false }
+    let .Some(r) = p.border_box(node) else { return false }
+    if !p.is_text_field(node) { return reveal_rect(mut p, first, r, CENTER_ONLY_IF_HIDDEN, CENTER_IF_HIDDEN, false, true) }
+    // Fields are not laid out inside yet. The caret starts on the first line, which `input` centers.
+    let line = std.num.min(r.h, 15.0)
+    let inset = std.num.min(p.client_box(node).x + 2.0, r.w)
+    let top = if p.is_html(node, nt.base.names.TEXTAREA) { std.num.min(p.client_box(node).y + 2.0, r.h - line) } else { (r.h - line) / 2.0 }
+    reveal_rect(mut p, first, CssRect { x: r.x + inset, y: r.y + top, w: 1.0, h: line }, CENTER_IF_HIDDEN, CENTER_IF_HIDDEN, false, true)
+}
+
+/// `bounds` is relative to the page, and moves with `first`.
+priv fn reveal_rect(mut p: Page, first: nt.base.FragmentId, bounds: CssRect, x: Rule, y: Rule, only_nearest: bool, from_itself: bool) -> bool {
+    let r = nt.base.Rect {
+        x: nt.base.Lu.from_f64(bounds.x), y: nt.base.Lu.from_f64(bounds.y), w: nt.base.Lu.from_f64(bounds.w), h: nt.base.Lu.from_f64(bounds.h)
+    }
+    let margin = scroll_sides(p, p.fragments.fragments[first.raw.to_u64()].style, nt.css.prop.SCROLL_MARGIN_TOP, .None)
+    let only_window = true
+    let moved = false
+    let at = first
+    // The window can't move what is fixed to it.
+    let own: Option<u64> = if from_itself { p.fragments.scroller_at(first) } else { .None }
+    while (if own.is_some() { own } else { p.fragments.scroller_around(p.styles, at) }) is .Some(k) {
+        own = .None
+        let s = p.fragments.scrollers[k]
+        let one = nt.base.Lu.from_px(1)
+        if r.w.raw <= 0 { r.w = one }
+        if r.h.raw <= 0 { r.h = one }
+        // Everything is relative to the page. `scroll-padding` of the root element is the viewport's.
+        let port = shown_by(p, k)
+        let style = if k == 0 { p.styles.of(p.root_element()) } else { p.fragments.fragments[s.fragment.raw.to_u64()].style }
+        let pad = scroll_sides(p, style, nt.css.prop.SCROLL_PADDING_TOP, .Some(port))
+        let to_x = expose(x, s.x, Span { from: port.x.add(pad.left), to: port.x.add(port.w).sub(pad.right) }, Span { from: r.x, to: r.x.add(r.w) }, margin.left, margin.right)
+        let to_y = expose(y, s.y, Span { from: port.y.add(pad.top), to: port.y.add(port.h).sub(pad.bottom) }, Span { from: r.y, to: r.y.add(r.h) }, margin.top, margin.bottom)
+        if move_scroller(mut p, k, to_x, to_y) {
+            moved = true
+            if k != 0 { only_window = false }
+        }
+        if k == 0 || only_nearest { break }
+        let now = p.fragments.scrollers[k]
+        r.x = r.x.sub(nt.base.Lu.from_px(now.x - s.x))
+        r.y = r.y.sub(nt.base.Lu.from_px(now.y - s.y))
+        // The containers further out show what is left of it, unless nothing is.
+        let left = common(r, port)
+        if left.w.raw > 0 && left.h.raw > 0 { r = left }
+        else if port.w.raw <= 0 || port.h.raw <= 0 {
+            // A container that shows nothing at all stands for its own corner in Blink.
+            r = nt.base.Rect { w: nt.base.Lu.zero(), h: nt.base.Lu.zero(), ..p.document_rect(s.fragment) }
+        }
+        at = s.fragment
+    }
+    if moved { after_scroll(mut p, only_window) }
+    moved
+}
+
+/// The padding box of a scroll container on the page, or the window.
+priv fn shown_by(p: Page, k: u64) -> nt.base.Rect {
+    let at = p.fragments.scrollers[k].fragment
+    if at.raw == 0 {
+        let from = p.fragments.window()
+        let v = p.options.viewport.size
+        return nt.base.Rect { x: from.x, y: from.y, w: v.w, h: v.h }
+    }
+    let r = p.document_rect(at)
+    let b = p.styles.border_of(p.fragments.fragments[at.raw.to_u64()].style)
+    let zero = nt.base.Lu.zero()
+    nt.base.Rect {
+        x: r.x.add(edge(b.left)), y: r.y.add(edge(b.top))
+        w: r.w.sub(edge(b.left)).sub(edge(b.right)).max(zero), h: r.h.sub(edge(b.top)).sub(edge(b.bottom)).max(zero)
+    }
+}
+
+priv fn common(a: nt.base.Rect, b: nt.base.Rect) -> nt.base.Rect {
+    let x = a.x.max(b.x)
+    let y = a.y.max(b.y)
+    let zero = nt.base.Lu.zero()
+    nt.base.Rect { x, y, w: a.x.add(a.w).min(b.x.add(b.w)).sub(x).max(zero), h: a.y.add(a.h).min(b.y.add(b.h)).sub(y).max(zero) }
+}
+
+/// `scroll-margin-*` or `scroll-padding-*`. `first` is the property for the top. Percentages refer
+/// to `base`, and margins have none.
+priv fn scroll_sides(p: Page, style: nt.base.StyleId, first: u16, base: Option<nt.base.Rect>) -> nt.style.Sides<nt.base.Lu> {
+    let zero = nt.base.Lu.zero()
+    let out = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
+    if p.styles.style(style).rare == 0 { return out }
+    let g = p.styles.rare_of(style)
+    let is_margin = first == nt.css.prop.SCROLL_MARGIN_TOP
+    let (w, h) = if base is .Some(r) { (r.w, r.h) } else { (zero, zero) }
+    out.top = side_of(g, first, h)
+    out.right = side_of(g, if is_margin { nt.css.prop.SCROLL_MARGIN_RIGHT } else { nt.css.prop.SCROLL_PADDING_RIGHT }, w)
+    out.bottom = side_of(g, if is_margin { nt.css.prop.SCROLL_MARGIN_BOTTOM } else { nt.css.prop.SCROLL_PADDING_BOTTOM }, h)
+    out.left = side_of(g, if is_margin { nt.css.prop.SCROLL_MARGIN_LEFT } else { nt.css.prop.SCROLL_PADDING_LEFT }, w)
+    out
+}
+
+priv fn side_of(g: nt.style.RareGroup, property: u16, base: nt.base.Lu) -> nt.base.Lu {
+    let .Some(v) = g.get(property) else { return nt.base.Lu.zero() }
+    match v {
+        .Num { value, unit: .Px } => nt.base.Lu.from_f64(value)
+        .Num { value, unit: .Percent } => nt.base.Lu.from_f64(base.to_f64() * value / 100.0)
+        _ => nt.base.Lu.zero()
+    }
+}
+
+/// One axis of a rectangle.
+@derive(Copy)
+priv struct Span { from: nt.base.Lu, to: nt.base.Lu }
+priv fn Span.size(s: Span) -> i64 { s.to.raw.to_i64() - s.from.raw.to_i64() }
+
+/// Where a container at offset `now` that shows `port` has to scroll in one axis to show `bare`.
+/// GetScrollOffsetToExpose and CalculateScrollAlignment in Blink.
+priv fn expose(rule: Rule, now: i32, port: Span, bare: Span, before: nt.base.Lu, after: nt.base.Lu) -> i32 {
+    let seen = port
+    if seen.size() <= 0 { seen.to = seen.from.add(nt.base.Lu { raw: 1 }) }
+    let box = Span { from: bare.from.sub(before), to: bare.to.add(after) }
+    let shared = Span { from: seen.from.max(box.from), to: seen.to.min(box.to) }.size()
+    let shared_bare = Span { from: seen.from.max(bare.from), to: seen.to.min(bare.to) }.size()
+    let how = if shared == seen.size() || shared == box.size() { rule.shown } else if shared_bare > 0 { rule.partly } else { rule.hidden }
+    if how == .Nearer {
+        let is_last = box.to > seen.to && box.size() < seen.size() || box.to < seen.to && box.size() > seen.size()
+        how = if is_last { .Last } else { .First }
+    }
+    let way = match how {
+        .Stay => { return now }
+        .First | .Nearer => box.from.raw.to_i64() - seen.from.raw.to_i64()
+        .Last => box.to.raw.to_i64() - seen.to.raw.to_i64()
+        .Middle => {
+            // Blink halves the sum with the offset in it, and drops what is left over.
+            let twice = box.from.raw.to_i64() + box.to.raw.to_i64() - seen.from.raw.to_i64() - seen.to.raw.to_i64()
+            (twice + 128 * now.to_i64()) / 2 - 64 * now.to_i64()
+        }
+    }
+    whole_offset(now.to_f64() + way.to_f64() / 64.0)
+}
