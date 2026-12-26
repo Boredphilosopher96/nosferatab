@@ -1,0 +1,270 @@
+/// Running JavaScript for an agent, and keeping what the page logs. Both go through an inspector
+/// session of the driver's own, which V8 makes only for pages that need one.
+namespace nt.driver
+
+/// Entries that a page keeps. The oldest go first.
+priv const MAX_LOGS: u64 = 1000
+/// Bytes kept of one entry.
+priv const MAX_LOG_TEXT: u64 = 4000
+
+/// The driver's sessions are numbered from here, by the page's group, and those of clients below it.
+pub const OWN_SESSIONS: u32 = 0x8000_0000
+
+/// What the driver's own session of a page has heard.
+pub struct Console {
+    /// The session exists.
+    open: bool
+    entries: Vec<nt.proto.LogEntry>
+    /// The number of the next entry. They count from 0 over all documents of the page.
+    next: u64
+    /// How many of the document's uncaught errors are among the entries.
+    problems: u64
+    errors: u64
+    /// The number of the last question to V8.
+    asked: u64
+    answers: Vec<Said>
+}
+
+/// An answer of V8, whole.
+pub struct Said { id: u64, message: str }
+
+pub fn Console.new() -> Console { Console { open: false, entries: [], next: 0, problems: 0, errors: 0, asked: 0, answers: [] } }
+
+pub fn Console.add(mut c: Console, at: f64, level: view str, text: view str, url: view str, line: u32) {
+    if level == "error" || level == "uncaught" { c.errors += 1 }
+    if c.entries.len() == MAX_LOGS { let _ = try c.entries.remove(0) }
+    c.entries.push(nt.proto.LogEntry { number: c.next, at_ms: at, level: level.to_owned(), text: shorten(text, MAX_LOG_TEXT), url: url.to_owned(), line })
+    c.next += 1
+}
+
+priv fn shorten(text: view str, max: u64) -> str {
+    if text.len() <= max { return text.to_owned() }
+    let end = max
+    while end > 0 && text.byte(end) & 0xC0 == 0x80 { end -= 1 }
+    "${text[0..end]}…"
+}
+
+/// Asks V8 something about the page. The answer can come later, when it waits for a promise.
+pub fn Browser.ask_v8(mut b: Browser, i: u64, method: view str, params: view str) -> u64 needs { nt.script.Js } {
+    let host = b.tabs[i].host
+    b.tabs[i].console.open = true
+    b.tabs[i].console.asked += 1
+    let id = b.tabs[i].console.asked
+    nt.script.inspect(host, OWN_SESSIONS + host.group, std.bytes.of_str("{\"id\":$id,\"method\":\"$method\",\"params\":$params}"))
+    id
+}
+
+/// Has the page's logs kept from now on.
+pub fn Browser.listen(mut b: Browser, i: u64) needs { nt.script.Js } {
+    let _ = b.ask_v8(i, "Runtime.enable", "{}")
+    b.hear(i)
+}
+
+/// Takes what the page logged and what V8 answered.
+pub fn Browser.hear(mut b: Browser, i: u64) needs { nt.script.Js } {
+    let host = b.tabs[i].host
+    let at = host.realm({ mut r => r.now_ms() }) ?? 0.0
+    // Telling V8 to let go runs microtasks, which can log again. What is left waits for the next time.
+    for _ in 0u64..3 {
+        if !b.tabs[i].console.open || !b.take_messages(i, at) { break }
+        // V8 holds on to everything that was logged until then.
+        let _ = b.ask_v8(i, "Runtime.discardConsoleEntries", "{}")
+        let _ = b.ask_v8(i, "Runtime.releaseObjectGroup", "{\"objectGroup\":\"console\"}")
+    }
+    let from = b.tabs[i].console.problems
+    let count = host.realm({ mut r => r.problems.len() }) ?? 0
+    for k in from..count {
+        let known = host.realm({ mut r => r.problems[k].clone() })
+        if known is .Some(p) {
+            // The stack repeats the message.
+            let text = if p.stack.is_empty() { p.message } else { p.stack }
+            b.tabs[i].console.add(p.at, "uncaught", text, p.url, p.line)
+        }
+    }
+    b.tabs[i].console.problems = std.num.max(from, count)
+}
+
+/// Whether the page logged something.
+pub fn Browser.take_messages(mut b: Browser, i: u64, at: f64) -> bool needs { nt.script.Js } {
+    let messages: Vec<str> = []
+    nt.script.Js.take_inspected(OWN_SESSIONS + b.tabs[i].host.group, mut messages)
+    let logged = false
+    for m in move messages {
+        if m.starts_with("{\"method\":\"Runtime.consoleAPICalled\"") {
+            let read: Result<(), std.json.Bad> = try add_call(mut b.tabs[i].console, m, at)
+            logged = logged || read.is_ok()
+        } else if !m.starts_with("{\"method\"") && !m.ends_with("\"result\":{}}") {
+            let id: Result<u64, std.json.Bad> = try std.json.Cursor.new(std.bytes.of_str(m)).u64_or("id", 0)
+            b.tabs[i].console.answers.push(Said { id: id.ok() ?? 0, message: move m })
+        }
+    }
+    logged
+}
+
+priv fn add_call(mut c: Console, message: view str, at: f64) fails { std.json.Bad } {
+    let p = std.json.Cursor.new(std.bytes.of_str(message)).field("params")?
+    let text = ""
+    let args = p.field("args")?
+    while args.next_elem()? is .Some(a) {
+        if !text.is_empty() { text.push(" ") }
+        push_value(mut text, a)?
+    }
+    let (url, line) = ("", 0u32)
+    if p.opt_field("stackTrace")? is .Some(s) {
+        let frames = s.field("callFrames")?
+        if frames.next_elem()? is .Some(f) {
+            url = f.str_or("url", "")?
+            line = f.u64_or("lineNumber", 0)?.to_u32() + 1
+        }
+    }
+    c.add(at, p.str_or("type", "log")?, text, url, line)
+}
+
+/// One value as the console of a browser shows it: objects as far as V8's preview goes.
+priv fn push_value(mut out: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let kind = v.str_or("type", "")?
+    if kind == "string" { out.push(v.str_or("value", "")?) } else if kind == "undefined" { out.push("undefined") }
+    else if v.str_or("subtype", "")? == "null" { out.push("null") }
+    else if v.opt_field("preview")? is .Some(p) {
+        let list = p.str_or("subtype", "")? == "array"
+        let named = p.str_or("description", "")?
+        let error = p.str_or("subtype", "")? == "error"
+        // The fields of an element are many and say little.
+        let element = named.starts_with("HTML") && named.ends_with("Element")
+        if error || element || p.opt_field("properties")?.is_none() {
+            out.push(named)
+            return
+        }
+        if !list && named != "Object" { out.push("$named ") }
+        if p.opt_field("entries")? is .Some(inside) {
+            let entries = inside
+            out.push("{")
+            let n: u64 = 0
+            while entries.next_elem()? is .Some(e) {
+                if n > 0 { out.push(", ") }
+                n += 1
+                if e.opt_field("key")? is .Some(k) { out.push("${k.str_or("description", "")?} => ") }
+                out.push(e.field("value")?.str_or("description", "")?)
+            }
+            out.push("}")
+            return
+        }
+        out.push(if list { "[" } else { "{" })
+        let n: u64 = 0
+        let fields = p.field("properties")?
+        while fields.next_elem()? is .Some(f) {
+            if n > 0 { out.push(", ") }
+            n += 1
+            if !list { out.push("${f.str_or("name", "")?}: ") }
+            let value = f.str_or("value", "")?
+            out.push(match f.str_or("type", "")? { "string" => "\"$value\"", "function" => "function", _ => value })
+        }
+        if p.opt_field("overflow")? is .Some(o) { if o.as_bool()? { out.push(", …") } }
+        out.push(if list { "]" } else { "}" })
+    } else if v.opt_field("description")? is .Some(d) { out.push(d.as_str()?) }
+    else if v.opt_field("value")? is .Some(x) { push_raw(mut out, x)? }
+    else { out.push(v.str_or("unserializableValue", kind)?) }
+}
+
+/// The value's JSON as it stands in the message.
+priv fn push_raw(mut out: str, v: std.json.Cursor) fails { std.json.Bad } { out.push(std.text.from_utf8_slice(v.raw()?) ?? "") }
+
+/// The entries from number `since` on.
+pub fn Browser.logs(mut b: Browser, i: u64, since: u64) -> nt.proto.Answer needs { nt.script.Js } {
+    if b.tabs[i].console.open { b.hear(i) } else { b.listen(i) }
+    let c = b.tabs[i].console
+    let first = c.next - c.entries.len()
+    let entries: Vec<nt.proto.LogEntry> = []
+    for e in c.entries { if e.number >= since { entries.push(e.clone()) } }
+    .Logs { entries, next: c.next, dropped: if since < first { first - since } else { 0 } }
+}
+
+// Evaluate
+
+/// How long, in page time, a promise may take that an evaluation awaits.
+priv const EVALUATE_MS: u32 = 30_000
+
+/// JSON for values that JSON has no words for: elements as their tag, sets and lists as arrays. It is
+/// called on the value.
+priv const TO_TEXT: str = r#"function(){const up=[];return JSON.stringify(this,function(k,v){const r=k===''?v:this[k];switch(typeof r){case'bigint':return r+'n';case'function':return'[function '+r.name+']';case'symbol':return String(r);case'undefined':return'[undefined]';case'number':return isFinite(r)?r:String(r)}if(typeof v!=='object'||v===null)return v;while(up.length&&up[up.length-1]!==this)up.pop();if(up.includes(v))return'[circular]';let o=v;if(v instanceof Error)return v.stack||String(v);if(typeof v.nodeType==='number'&&typeof v.nodeName==='string')return v.nodeType===1?v.cloneNode(false).outerHTML:v.nodeName+(v.nodeValue?' '+v.nodeValue:'');if(!Array.isArray(v)&&typeof v[Symbol.iterator]==='function')o=[...v];up.push(o);return o})}"#
+
+/// Starts `source` in the page's own world. A promise is awaited, and so is one at the top level.
+pub fn Browser.start_evaluate(mut b: Browser, i: u64, source: view str) -> u64 needs { nt.script.Js } {
+    b.ask_v8(i, "Runtime.evaluate", "{\"expression\":${std.json.encode(source.to_owned())},\"objectGroup\":\"agent\",\"awaitPromise\":true,\"replMode\":true,\"userGesture\":true}")
+}
+
+/// The answer to an evaluation, or the question to wait for.
+pub fn Browser.evaluated(mut b: Browser, i: u64, id: u64) -> Step needs { nt.script.Js } fails { nt.proto.Failure } {
+    b.hear(i)
+    let Option.Some(message) = b.said(i, id) else { return .Asked { question: id, within_ms: EVALUATE_MS } }
+    let read: Result<Outcome, std.json.Bad> = try outcome(message)
+    let .Ok(got) = move read else { fail failure("internal", "V8's answer can't be read", "") }
+    let text = match move got {
+        .Threw { why } => { fail failure("threw", move why, "") }
+        .Text { text } => text
+        .Promise { object } => {
+            let next = b.ask_v8(i, "Runtime.awaitPromise", "{\"promiseObjectId\":$object}")
+            return b.evaluated(i, next)?
+        }
+        .Object { object } => {
+            let next = b.ask_v8(i, "Runtime.callFunctionOn", "{\"objectId\":$object,\"returnByValue\":true,\"functionDeclaration\":${std.json.encode(TO_TEXT.clone())}}")
+            b.hear(i)
+            let worded = b.said(i, next) ?? ""
+            let _ = b.ask_v8(i, "Runtime.releaseObjectGroup", "{\"objectGroup\":\"agent\"}")
+            let read: Result<Outcome, std.json.Bad> = try outcome(worded)
+            match move read {
+                .Ok(.Text { text }) => {
+                    // The function answered with a string of JSON.
+                    let inner: Result<str, std.json.Bad> = try std.json.Cursor.new(std.bytes.of_str(text)).as_str()
+                    inner.ok() ?? text
+                }
+                .Ok(.Threw { why }) => { fail failure("threw", move why, "answer with a plain value") }
+                _ => { fail failure("internal", "the value can't be put into words", "answer with a plain value") }
+            }
+        }
+    }
+    .Done { answer: .Value { text } }
+}
+
+/// Takes the answer with this number.
+pub fn Browser.said(mut b: Browser, i: u64, id: u64) -> Option<str> {
+    let found: Option<str> = .None
+    for s in b.tabs[i].console.answers { if s.id == id { found = .Some(s.message.clone()) } }
+    if found.is_some() { b.tabs[i].console.answers.retain({ s => s.id != id }) }
+    found
+}
+
+priv enum Outcome {
+    Threw { why: str }
+    /// JSON, or a word for what JSON lacks.
+    Text { text: str }
+    /// V8's name for the object, as JSON.
+    Object { object: str }
+    /// The same, for a promise.
+    Promise { object: str }
+}
+
+priv fn outcome(message: view str) -> Outcome fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(message))
+    if c.opt_field("error")? is .Some(e) { return .Threw { why: e.str_or("message", "")? } }
+    let r = c.field("result")?
+    if r.opt_field("exceptionDetails")? is .Some(d) {
+        let why = d.str_or("text", "")?
+        if d.opt_field("exception")? is .Some(x) {
+            why = ""
+            push_value(mut why, x)?
+        }
+        return .Threw { why }
+    }
+    let v = r.field("result")?
+    let text = ""
+    if v.opt_field("objectId")? is .Some(o) {
+        push_raw(mut text, o)?
+        return if v.str_or("subtype", "")? == "promise" { .Promise { object: move text } } else { .Object { object: move text } }
+    }
+    if v.str_or("subtype", "")? == "null" { text = "null" }
+    // V8 escapes all but ASCII.
+    else if v.str_or("type", "")? == "string" { text = std.json.encode(v.str_or("value", "")?) }
+    else if v.opt_field("value")? is .Some(x) { push_raw(mut text, x)? } else { text = v.str_or("unserializableValue", v.str_or("type", "")?)? }
+    .Text { text: move text }
+}
