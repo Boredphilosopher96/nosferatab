@@ -20,6 +20,11 @@ line=$(for n in $(gh api --paginate "$api/issues?labels=queue&state=open&per_pag
     -q ".[] | select(.event == \"labeled\" and .label.name == \"queue\") | [.created_at, $n, .actor.login] | @tsv" | tail -1
 done | sort)
 echo "in line:"; echo "$line"
+first=$(goes_first)
+if [ -n "$first" ]; then
+  echo "#$first goes first, so nobody else lands before it"
+  line=$(awk -F'\t' -v n="$first" '$2 == n' <<< "$line")
+fi
 
 while IFS=$'\t' read -r _ n actor; do
   [ -n "$n" ] || continue
