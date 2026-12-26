@@ -204,6 +204,33 @@ void end(nt_v8_rt *rt, Wrapper *w) {
   rt->free_identities.push_back(w->at);
   w->~Wrapper();
   rt->wrappers.give(w);
+  rt->ended++;
+}
+template <class T>
+void settle(std::vector<T> &v) {
+  if (v.capacity() > 256 && v.size() < v.capacity() / 4) v.shrink_to_fit();
+}
+// Makes the lists of wrappers smaller once most of them went. Those that are left keep their places, so
+// one at the end keeps the ones before it, and new ones take the lowest first.
+void give_back(nt_v8_rt *rt) {
+  size_t places = rt->identities.size();
+  if (rt->ended < 1024 || rt->ended < places / 4 || rt->free_identities.size() < places / 2) return;
+  rt->ended = 0;
+  while (places > 1 && !rt->identities[places - 1]) places--;
+  rt->identities.resize(places);
+  rt->free_identities.clear();
+  for (size_t i = places; --i;)
+    if (!rt->identities[i]) rt->free_identities.push_back(uint32_t(i));
+  settle(rt->identities);
+  settle(rt->free_identities);
+  rt->wrappers.trim();
+  for (auto &w : rt->worlds) {
+    if (!w) continue;
+    size_t n = w->nodes.size();
+    while (n && !w->nodes[n - 1]) n--;
+    w->nodes.resize(n);
+    settle(w->nodes);
+  }
 }
 // An object that another world still holds, after its own world closed.
 void disown(nt_v8_rt *rt, Wrapper *w) {
@@ -264,7 +291,7 @@ Wrapper *wrapper_at(World *w, nt_v8_node n) {
 void forget(Wrapper *w) {
   World *world = w->world;
   if (w->is_node) {
-    if (world->nodes[w->id] == w) world->nodes[w->id] = nullptr;
+    if (w->id < world->nodes.size() && world->nodes[w->id] == w) world->nodes[w->id] = nullptr;
     world->group->dead_nodes.push_back({w->id, w->extra});
   } else {
     uint64_t key = key_of(nt_v8_object{w->extra, w->id});
@@ -1911,6 +1938,7 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   std::erase(w->group->worlds, w);
   if (!--w->group->open) rt->groups.erase(w->group->id);
   rt->worlds[id].reset();
+  give_back(rt);
   rt->litter = true;
 }
 void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
@@ -2326,6 +2354,10 @@ size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t
     g->dead_nodes.pop_back();
     // Another world may hold it, or this one again.
     if (std::none_of(g->worlds.begin(), g->worlds.end(), [&](World *w) { return wrapper_at(w, d); })) o[n++] = d;
+  }
+  if (g->dead_nodes.empty()) {
+    settle(g->dead_nodes);
+    give_back(rt);
   }
   return n;
 }
