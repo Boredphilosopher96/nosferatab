@@ -85,6 +85,8 @@ export const scenarios = {
   'network page': visit('/a', `for (let i = 0; i < 3; i++) { fetch('/hang?' + i).catch(() => {}); fetch('/drip').then(r => r.text()).catch(() => {}); }
     const x = new XMLHttpRequest(); x.open('GET', '/hang'); x.send();
     const w = new WebSocket('$URL/ws'.replace('http', 'ws')); new Promise(r => { w.onopen = w.onerror = () => r(1) })`),
+  // Bodies that nobody reads. Their servers have to wait.
+  'unread page': visit('/a', `Promise.all([1, 2, 3].map(() => fetch('/flood'))).then(all => { window.all = all; return new Promise(r => setTimeout(r, 50)) })`),
   'screencast page': visit('/a', '', async p => {
     let frames = 0;
     const off = p.on(m => { if (m.method === 'Page.screencastFrame') { frames++; p.send('Page.screencastFrameAck', { sessionId: m.params.sessionId }).catch(() => {}); } });
@@ -121,7 +123,7 @@ export const scenarios = {
     d.addEventListener('x', () => d); const r = document.createRange(); r.selectNode(d.firstChild); d.querySelectorAll('b'); d.dispatchEvent(new Event('x')); }`),
   canvas: stay('', `const c = document.createElement('canvas'); c.width = 200 + $I % 50; const x = c.getContext('2d'); x.font = (10 + $I % 40) + 'px serif'; x.fillText('text $I', 10, 50);
     const g = x.createLinearGradient(0, 0, 9, 9); g.addColorStop(0, 'red'); x.fillStyle = g; x.fillRect(0, 0, 50, 50); x.drawImage(c, 5, 5); x.getImageData(0, 0, 200, 100); document.body.append(c); c.offsetWidth; c.remove()`),
-  styles: stay('', `const s = document.createElement('style'); s.textContent = '.r$I { width: $Ipx; --v$I: 1; font-size: ' + (10 + $I % 977 / 7) + 'px; background: url("/x$I.png") } @keyframes k$I { to { left: $Ipx } }';
+  styles: stay('', `const s = document.createElement('style'); s.textContent = '.r$I { width: $Ipx; --v$I: 1; font-size: ' + (10 + $I % 97 / 7) + 'px; background: url("/x$I.png") } @keyframes k$I { to { left: $Ipx } }';
     document.head.append(s); const e = document.querySelector('li'); e.className = 'r$I'; getComputedStyle(e).width; e.style.cssText = 'margin-left: $Ipx; color: rgb($I 1 2)'; e.offsetTop; s.remove()`),
   // A dashboard: a virtual table, text that changes, a chart, unique names.
   dashboard: stay(`document.body.innerHTML = '<style>#t div{display:flex;height:20px}#t span{flex:1;overflow:hidden}.up{color:green}</style><h1 id=h></h1><div id=t></div><div id=chart></div>';
@@ -149,7 +151,7 @@ export const mcpScenarios = {
       await b.tool('snapshot');
       await b.tool('style', { target: 'li', properties: ['color'] });
       await b.tool('logs', { since: i });
-      await b.tool('advance', { ms: 20 });
+      await b.tool('act', { steps: [{ do: 'wait', ms: 20 }] });
       await b.tool('perf');
     };
   },

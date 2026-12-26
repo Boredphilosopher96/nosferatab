@@ -111,12 +111,27 @@ void queue(Session &s, std::string r) {
   }
   s.replies.push_back(std::move(r));
 }
+// What a client hears in place of one log longer than all that are kept. Empty for other messages.
+std::string short_log(vi::StringView v) {
+  std::string_view all(reinterpret_cast<const char *>(v.characters8()), v.length());
+  if (!is_log(std::string(all.substr(0, 64)))) return {};
+  // The fields after the arguments. Quotes inside a text are escaped.
+  size_t from = all.rfind("],\"executionContextId\":");
+  if (from == all.npos) return {};
+  return "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":\"A log of " +
+         std::to_string(all.size() >> 20) + " MB was left out.\"}" + std::string(all.substr(from));
+}
 void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
   static_assert(sizeof v == sizeof raw);
   memcpy(static_cast<void *>(&v), &raw, sizeof v);
   std::string r;
+  if (v.length() > kLogBytes && v.is8Bit()) r = short_log(v);
+  if (!r.empty()) {
+    v8_inspector__StringBuffer__DELETE(b);
+    return queue(*static_cast<Session *>(channel), std::move(r));
+  }
   r.reserve(v.length());
   for (size_t k = 0; k < v.length(); k++) {
     uint32_t c = v.is8Bit() ? v.characters8()[k] : v.characters16()[k];
