@@ -30,16 +30,18 @@ const TRANSFER_IS_OPEN: u32 = 0x5a17
 const NEW_BLOB: u32 = 0x5a18
 /// `ImageData`, or what [[NET_SOURCE]] made, by its interface.
 const KIND_OF: u32 = 0x5a19
+/// A request for which the script waits.
+const FETCH_NOW: u32 = 0x5a1a
 const INTERNALS_SAY: u32 = 0x5a20
 const INTERNALS_ROOT: u32 = 0x5a21
 /// What a form-associated custom element sends: `FormEntries`, and whether they have names of their own.
 const INTERNALS_VALUE: u32 = 0x5a22
 
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 28] = [
+priv const NET_FUNCTIONS: [u32; 29] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
     OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, NEW_BLOB, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE, TRANSFER_IS_OPEN
-    INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE, KIND_OF
+    INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE, KIND_OF, FETCH_NOW
 ]
 
 /// How the parts of a URL follow each other in what `parseUrl` gives. `changeUrl` names them by index.
@@ -128,7 +130,7 @@ priv fn files_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
 }
 
 /// The first argument of each call is the function's own number, which nothing here uses.
-priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     if c.op >= FILES_NEW && c.op <= TRANSFER_IS_OPEN { return files_call(c, args, text) }
     match c.op {
         NET_LOAD => load_net(c, args)
@@ -195,6 +197,7 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
             let a = arg(args, 1)
             if arg_is(a, IMAGE_DATA) { Js.ret_text("ImageData") } else if arg_is(a, BLOB) || arg_is(a, FILE) { Js.ret_text("Blob") } else { Js.ret_text("") }
         }
+        FETCH_NOW => fetch_now(c, args, text)
         START_REQUEST => start_request(c, args, text)
         CANCEL_REQUEST => {
             let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
@@ -351,25 +354,29 @@ priv fn write_headers(headers: [nt.net.Header]) -> str {
     out
 }
 
-priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
+/// The address, method, headers, body, mode and credentials of a request, which its functions get first.
+priv fn read_ask(c: Call, args: [Arg], text: view str) -> nt.net.Ask needs { Js } {
     let url = nt.net.Url.parse(arg_text(args, 1, text), .None) ?? nt.net.Url { path: "invalid", ..nt.net.Url.blank() }
-    let headers = read_headers(arg_text(args, 3, text).to_owned())
-    let body = bytes_of(args, 4)
-    let method = arg_text(args, 2, text).to_owned()
-    let slot = Option.Some((move url, move headers, move body, move method))
+    let (owner, from, policy) = c.host.page.with({ mut p => (p.net_owner, p.url.clone(), p.policy) }) ?? (0, nt.net.Url.blank(), nt.net.ReferrerPolicy.StrictOriginWhenCrossOrigin)
+    let ask = nt.net.Ask.get(url, .Fetch, owner, from)
+    ask.method = arg_text(args, 2, text).to_owned()
+    ask.headers = read_headers(arg_text(args, 3, text).to_owned())
+    ask.body = bytes_of(args, 4)
+    ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 => .SameOrigin, _ => .Cors }
+    ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
+    ask.policy = policy
+    ask.stream = true
+    ask
+}
+
+priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
+    let ask = read_ask(c, args, text)
+    ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
+    ask.cache = match arg(args, 8).number.to_u32() { 1 => .NoStore, 2 => .Reload, 3 => .NoCache, 4 => .ForceCache, 5 => .OnlyIfCached, _ => .Default }
+    if nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) is .Some(policy) { ask.policy = policy }
+    let slot = Option.Some(move ask)
     let id = c.host.page.with() { mut p =>
-        let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
-        let (url, headers, body, method) = move given
-        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.url)
-        ask.method = move method
-        ask.headers = move headers
-        ask.body = move body
-        ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 => .SameOrigin, _ => .Cors }
-        ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
-        ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
-        ask.cache = match arg(args, 8).number.to_u32() { 1 => .NoStore, 2 => .Reload, 3 => .NoCache, 4 => .ForceCache, 5 => .OnlyIfCached, _ => .Default }
-        ask.stream = true
-        ask.policy = nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) ?? p.policy
+        let .Some(ask) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
         let named = arg_text(args, 10, text)
         if named != "about:client" {
             let r = nt.net.Url.parse(named, .None) ?? nt.net.Url.blank()
@@ -379,6 +386,68 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         p.start(move ask)
     } ?? nt.net.RequestId { raw: 0 }
     keep_call(c, args, 9, id)
+}
+
+/// The longest single wait of a script for the network, in ns.
+priv const FETCH_STEP: u64 = 1_000_000_000
+
+/// Gives the parts of the answer, or a text that says why there is none. Everything else waits meanwhile.
+priv fn fetch_now(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let limit = arg(args, 7).number.to_u64() * 1_000_000
+    let slot = Option.Some(read_ask(c, args, text))
+    let id = c.host.page.with({ mut p => match std.mem.replace(mut slot, .None) { .Some(a) => p.start(move a), .None => nt.net.RequestId { raw: 0 } } }) ?? nt.net.RequestId { raw: 0 }
+    let from = std.sys.Clock.now()
+    let head: Option<nt.net.Head> = .None
+    let body: Vec<u8> = []
+    let why: Option<str> = .None
+    Js.hold(true)
+    while true {
+        let news: Vec<nt.net.News> = []
+        let is_open = c.host.page.with() { mut p =>
+            // Answers to other requests stay where they are, for the event loop.
+            let kept: Vec<nt.page.Task> = []
+            for t in move std.mem.take(mut p.later) {
+                match move t {
+                    .Answer { news: n } => if nt.net.news_id(n) == id { news.push(n) } else { kept.push(.Answer { news: n }) }
+                    other => kept.push(other)
+                }
+            }
+            p.later = move kept
+            if news.is_empty() { let _ = p.wait(if limit > 0 { std.num.min(limit, FETCH_STEP) } else { FETCH_STEP }) }
+            // The page can close meanwhile, and no answer comes any more.
+            p.network().with({ mut _ => true }).is_some()
+        }
+        let is_over = false
+        for n in move news {
+            match move n {
+                .Began { id: _, head: h } => { head = .Some(h) }
+                .Piece { id: _, bytes } => body.push_bytes(bytes)
+                .Ended { .. } => { is_over = true }
+                .Failed { id: _, reason: _, detail } => {
+                    why = .Some(detail)
+                    is_over = true
+                }
+                _ => {}
+            }
+        }
+        if is_over { break }
+        if is_open != .Some(true) {
+            why = .Some("closed")
+            break
+        }
+        if limit > 0 && std.sys.Clock.now() - from >= limit {
+            why = .Some("timeout")
+            let _ = c.host.page.with({ mut p => p.cancel(id) })
+            break
+        }
+    }
+    Js.hold(false)
+    if why is .Some(reason) { return Js.ret_text(if reason.is_empty() { "failed" } else { reason }) }
+    let .Some(h) = head else { return Js.ret_text("failed") }
+    ret_values(c, [
+        Js.number(match h.access { .Basic => 0.0, .Cors => 1.0, .Opaque => 2.0, .OpaqueRedirect => 3.0 }), Js.number(h.status.to_f64()), Js.text(h.reason), Js.text(h.url)
+        Js.text(write_headers(h.headers)), Js.bytes(c.world, body)
+    ])
 }
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
