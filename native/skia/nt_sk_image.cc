@@ -508,7 +508,8 @@ void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect 
   SkRect source = SkRect::MakeXYWH((part.x() - r->corner.x()) * r->scale.x(), (part.y() - r->corner.y()) * r->scale.y(), part.width() * r->scale.x(), part.height() * r->scale.y());
   SkPaint plain;
   plain.setAntiAlias(true);
-  canvas.drawImageRect(r->image, source, target, sampler(sampling != 0), paint ? paint : &plain, SkCanvas::kStrict_SrcRectConstraint);
+  // On a canvas, what is beside the part mixes into its edges: kDoNotClampImageToSourceRect in Blink.
+  canvas.drawImageRect(r->image, source, target, sampler(sampling != 0), paint ? paint : &plain, paint ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
 }
 
 // As Image::DrawPattern.

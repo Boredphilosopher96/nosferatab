@@ -35,12 +35,12 @@ namespace {
 // The numbers of engine/canvas/ops.blood.
 enum Op : uint32_t {
   kReset = 1, kSave, kRestore, kMatrix, kColor, kGradient, kPattern, kLine, kDash, kAlpha, kBlend, kShadow, kSmoothing,
-  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kFilter, kOps
+  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kFilter, kFile, kOps
 };
 // Words of each operation. Those with an open end have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 2, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0, 0};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 2, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0, 0, 8};
 constexpr bool open_ended(uint32_t op) {
-  return op == kColor || op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels || op == kFilter;
+  return op == kColor || op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels || op == kFilter || op == kFile;
 }
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRRect, kEllipse, kArcTo, kTransform, kConic, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 12, 7, 5, 6, 5};
@@ -177,6 +177,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kStrokePath: if (!path_is_sound(p, 0, n)) return false; break;
       case kGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kFilter: if (!filter_is_sound(p, n)) return false; break;
+      case kFile: if (!nt_sk_list_is_sound(p + 8 * 4, n - 8)) return false; break;
       case kPixels: {
         uint64_t w = word(p, 2) & 0xffffff, h = word(p, 3), each = word(p, 2) >> 24 & kFloat ? 2 : 1;
         if (w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h * each != n - 4) return false;
@@ -575,6 +576,18 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
         // Files are made smaller beforehand, as on a page.
         shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { draw_image(k, id, from, to, s.smoothing, &q); });
       }
+      break;
+    }
+    case kFile: {  // SVGImage::DrawInternal
+      c.now = c.pixels = nullptr;
+      SkRect from = rect_at(p, 0), to = rect_at(p, 4);
+      shape(c, paint_of(s, Style{}), true, [&](SkCanvas &k, const SkPaint &q) {
+        SkAutoCanvasRestore back(&k, true);
+        if (q.getAlphaf() != 1 || !q.isSrcOver()) k.saveLayer(&to, &q);
+        k.clipRect(SkRect::Make(to.roundOut()));
+        k.concat(SkMatrix::RectToRectOrIdentity(from, to));
+        nt_sk_play(k, p + 8 * 4, n - 8);
+      });
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
