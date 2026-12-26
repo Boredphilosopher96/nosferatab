@@ -1,0 +1,161 @@
+/// The canvases of one page, with the gradients and patterns that their contexts draw with.
+namespace nt.canvas
+
+@derive(Copy, Eq, Show)
+pub struct Stop { pub offset: f64, pub color: nt.base.Color }
+
+pub enum Paint {
+    Free
+    /// Kinds and geometry are those of [[OP_GRADIENT]].
+    Gradient { kind: u32, geometry: [f64; 6], stops: Vec<Stop> }
+    /// The bitmap is a copy made for this pattern.
+    Pattern { image: nt.base.ImageId, repeat: u32, matrix: Matrix }
+}
+
+priv struct PaintRow {
+    paint: Paint
+    /// Counts changes, so that a context sends a gradient again after `addColorStop`. Never 0.
+    version: u32
+    /// JavaScript can reach it.
+    held: bool
+}
+
+pub struct Canvas {
+    pub node: nt.base.NodeRef
+    pub context: Option<Box<Context>>
+    /// The bitmap. It gets a new number whenever its pixels change, so that who compares display lists
+    /// sees it. 0 while nothing was drawn.
+    pub image: nt.base.ImageId
+    pub width: u32
+    pub height: u32
+}
+
+pub struct Canvases {
+    pub all: Vec<Canvas>
+    /// Bitmaps to free, by whoever can reach them next.
+    pub old: Vec<nt.base.ImageId>
+    priv paints: Vec<PaintRow>
+    priv free: Vec<u32>
+    /// Look for unused rows when there are this many.
+    priv sweep_at: u64
+}
+
+pub const NO_IMAGE: nt.base.ImageId = nt.base.ImageId { raw: 0 }
+
+pub fn Canvases.new() -> Canvases { Canvases { all: [], old: [], paints: [PaintRow { paint: .Free, version: 1, held: true }], free: [], sweep_at: 64 } }
+
+/// The canvas of a node that has asked for a context.
+pub fn Canvases.find(c: Canvases, node: nt.base.NodeId) -> Option<u64> {
+    for i in 0..c.all.len() { if c.all[i].node.node == node { return .Some(i) } }
+    .None
+}
+
+/// Lends the context of a canvas to `f`.
+pub fn Canvases.with<R>(mut c: Canvases, i: u64, f: (mut Context) -> R from { f }) -> Option<R> {
+    let .Some(b) = std.mem.take(mut c.all[i].context) else { return .None }
+    let slot = b.view_of_mut()
+    let r = f(mut slot[0])
+    c.all[i].context = .Some(move b)
+    .Some(r)
+}
+
+pub fn Canvases.add_paint(mut c: Canvases, move paint: Paint) -> u32 {
+    if c.free.is_empty() && c.paints.len() >= c.sweep_at { c.sweep() }
+    if (try c.free.pop()).ok() is .Some(id) {
+        let old = c.paints[id.to_u64()].version
+        c.paints[id.to_u64()] = PaintRow { paint: move paint, version: old + 1, held: true }
+        return id
+    }
+    c.paints.push(PaintRow { paint: move paint, version: 1, held: true })
+    (c.paints.len() - 1).to_u32()
+}
+
+/// JavaScript let go of the object of this row.
+pub fn Canvases.release_paint(mut c: Canvases, row: u32) { if row.to_u64() < c.paints.len() { c.paints[row.to_u64()].held = false } }
+
+priv fn Canvases.sweep(mut c: Canvases) {
+    let used: Vec<bool> = [r.held || r.paint is .Free for r in c.paints]
+    for i in 0..c.all.len() {
+        let _ = c.with(i) { mut x =>
+            for s in x.state.styles { if s is .Paint(row) { used[row.to_u64()] = true } }
+            for old in x.saved { for s in old.styles { if s is .Paint(row) { used[row.to_u64()] = true } } }
+        }
+    }
+    for i in 0..used.len() {
+        if used[i] { continue }
+        if c.paints[i].paint is .Pattern { image, .. } { c.old.push(image) }
+        c.paints[i].paint = .Free
+        c.free.push(i.to_u32())
+    }
+    c.sweep_at = std.num.max(64, (c.paints.len() - c.free.len()) * 2)
+}
+
+pub fn Canvases.is_pattern(c: Canvases, row: u32) -> bool { c.paints[row.to_u64()].paint is .Pattern { .. } }
+
+pub fn Canvases.add_stop(mut c: Canvases, row: u32, stop: Stop) {
+    let i = row.to_u64()
+    if i >= c.paints.len() { return }
+    if c.paints[i].paint is .Gradient { kind, geometry, stops } {
+        // Later stops of one offset come after earlier ones.
+        let at = stops.len()
+        while at > 0 && stops[at - 1].offset > stop.offset { at -= 1 }
+        let all: Vec<Stop> = []
+        for k in 0..stops.len() + 1 {
+            if k < at { all.push(stops[k]) } else if k == at { all.push(stop) } else { all.push(stops[k - 1]) }
+        }
+        c.paints[i].paint = .Gradient { kind, geometry, stops: move all }
+        c.paints[i].version += 1
+    }
+}
+pub fn Canvases.set_pattern_matrix(mut c: Canvases, row: u32, m: Matrix) {
+    let i = row.to_u64()
+    if i >= c.paints.len() { return }
+    if c.paints[i].paint is .Pattern { image, repeat, .. } {
+        c.paints[i].paint = .Pattern { image, repeat, matrix: m }
+        c.paints[i].version += 1
+    }
+}
+
+/// Sends the gradient or pattern that the next drawing needs, unless the bitmap has it.
+pub fn Canvases.send_paint(mut c: Canvases, i: u64, which: u64) {
+    let .Some(style) = c.with(i, { mut x => (x.state.styles[which], x.state.versions[which]) }) else { return }
+    let (.Paint(row), sent) = style else { return }
+    let r = c.paints[row.to_u64()]
+    if r.version == sent { return }
+    let l = List.new()
+    match r.paint {
+        .Gradient { kind, geometry, stops } => {
+            if 8 + 5 * stops.len() > MAX_WORDS { return }
+            l.head(OP_GRADIENT, 8 + 5 * stops.len())
+            l.word(which.to_u32())
+            l.word(kind)
+            for v in geometry { l.number(v) }
+            for s in stops {
+                l.number(s.offset)
+                for v in channels(s.color) { l.number(v) }
+            }
+        }
+        .Pattern { image, repeat, matrix, .. } => {
+            l.head(OP_PATTERN, 9)
+            l.word(which.to_u32())
+            l.word(image.raw)
+            l.word(repeat)
+            for v in [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f] { l.number(v) }
+        }
+        .Free => { return }
+    }
+    let version = r.version
+    let _ = c.with(i) { mut x =>
+        x.list.bytes.push_bytes(l.bytes.view_of())
+        x.state.versions[which] = version
+    }
+}
+
+/// Leaves nothing but [[Canvases.old]].
+pub fn Canvases.drop_all(mut c: Canvases) {
+    for x in c.all { c.old.push(x.image) }
+    for r in c.paints { if r.paint is .Pattern { image, .. } { c.old.push(image) } }
+    c.all.clear()
+    c.paints.truncate(1)
+    c.free.clear()
+}
