@@ -1,4 +1,4 @@
-/// `crypto`: random values and digests. After Blink's modules/crypto/crypto.cc.
+/// `crypto`: random values, digests, and the way to [[Ciphers]]. After Blink's modules/crypto/crypto.cc.
 namespace nt.script
 
 const CRYPTO_GET: u32 = 0x5500
@@ -6,6 +6,19 @@ const SUBTLE_GET: u32 = 0x5501
 const RANDOM_VALUES: u32 = 0x5502
 const RANDOM_UUID: u32 = 0x5503
 const DIGEST: u32 = 0x5504
+const MAC: u32 = 0x5505
+const STRETCH: u32 = 0x5506
+const CRYPTO_GAP: u32 = 0x5507
+const KEY_NEW: u32 = 0x5508
+const KEY_PUBLIC: u32 = 0x5509
+const KEY_READ: u32 = 0x550a
+const KEY_TAKE_APART: u32 = 0x550b
+const KEY_PUT_TOGETHER: u32 = 0x550c
+const KEY_SIGN: u32 = 0x550d
+const KEY_VERIFY: u32 = 0x550e
+const KEY_OAEP: u32 = 0x550f
+const KEY_AGREE: u32 = 0x5510
+const AES: u32 = 0x5511
 
 /// Unpredictable bytes, expanded from a secret that the system made for the page.
 pub struct Dice { priv secret: [u8; 32], priv drawn: u64 }
@@ -44,6 +57,62 @@ priv fn crypto_members() -> Vec<Member> {
     t
 }
 
+/// What `crypto_js.blood` calls.
+priv fn crypto_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__random", "o", RANDOM_VALUES)
+    m(mut t, "__digest", "So", DIGEST)
+    m(mut t, "__mac", "Soo", MAC)
+    m(mut t, "__stretch", "Soodd", STRETCH)
+    m(mut t, "__keyNew", "ddd", KEY_NEW)
+    m(mut t, "__keyPublic", "o", KEY_PUBLIC)
+    m(mut t, "__keyRead", "ddo", KEY_READ)
+    m(mut t, "__keyTakeApart", "bo", KEY_TAKE_APART)
+    m(mut t, "__keyPutTogether", "dbo", KEY_PUT_TOGETHER)
+    m(mut t, "__keySign", "oddo", KEY_SIGN)
+    m(mut t, "__keyVerify", "oddoo", KEY_VERIFY)
+    m(mut t, "__keyOaep", "bodoo", KEY_OAEP)
+    m(mut t, "__keyAgree", "oo", KEY_AGREE)
+    m(mut t, "__aes", "dboodoo", AES)
+    m(mut t, "__cryptoGap", "", CRYPTO_GAP)
+}
+
+priv fn bytes_at(args: [Arg], i: u64) -> Vec<u8> needs { Js } {
+    let out: Vec<u8> = []
+    let _ = Js.read_bytes(Value { raw: arg(args, i).handle }, mut out)
+    out
+}
+
+/// HMAC, RFC 2104.
+priv fn mac_of(hash: view str, key: [u8], data: [u8]) -> Vec<u8> {
+    match hash {
+        "SHA-1" => std.crypto.hmac_sha1(key, data).to_vec()
+        "SHA-256" => std.crypto.hmac_sha256(key, data).to_vec()
+        "SHA-384" => std.crypto.hmac_sha384(key, data).to_vec()
+        _ => std.crypto.hmac_sha512(key, data).to_vec()
+    }
+}
+
+/// PBKDF2, RFC 8018. The library has the usual hash, with the key's part done once.
+priv fn stretched(hash: view str, password: [u8], salt: [u8], rounds: u64, len: u64) -> Vec<u8> {
+    if len == 0 { return [] }
+    if hash == "SHA-256" && (try std.crypto.pbkdf2_hmac_sha256(password, salt, rounds.to_u32(), len)) is .Ok(out) { return out }
+    let out: Vec<u8> = []
+    let block: u64 = 1
+    while out.len() < len {
+        let first = salt.to_vec()
+        for shift in [24u32, 16, 8, 0] { first.push((block >> shift & 0xff).to_u8()) }
+        let last = mac_of(hash, password, first)
+        let sum = last.clone()
+        for _ in 1..rounds {
+            last = mac_of(hash, password, last)
+            for i in 0..sum.len() { sum[i] = sum[i] ^ last[i] }
+        }
+        for b in sum { if out.len() < len { out.push(b) } }
+        block += 1
+    }
+    out
+}
+
 /// Version 4 of RFC 9562.
 priv fn uuid(move b: [u8; 16]) -> str {
     b[6] = b[6] & 0x0f | 0x40
@@ -57,7 +126,16 @@ priv fn uuid(move b: [u8; 16]) -> str {
     out
 }
 
-priv fn crypto_call(c: Call, args: [Arg], text: view str) needs { Js } {
+/// The bytes, or the number of the error.
+priv fn ret_done(c: Call, done: Result<Vec<u8>, i64>) needs { Js } {
+    match done {
+        .Ok(out) => ret_own(Js.bytes(c.world, out))
+        .Err(n) => Js.ret_number(n.to_f64())
+    }
+}
+priv fn count_at(args: [Arg], i: u64) -> u32 { arg(args, i).number.to_u32() }
+
+priv fn crypto_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers } {
     let first = Value { raw: arg(args, 0).handle }
     match c.op {
         CRYPTO_GET => ret_single(c, CRYPTO, 0)
@@ -69,9 +147,13 @@ priv fn crypto_call(c: Call, args: [Arg], text: view str) needs { Js } {
         }
         RANDOM_VALUES => {
             let bytes: Vec<u8> = []
-            if arg(args, 0).kind != OBJECT || !Js.read_bytes(first, mut bytes) {
-                return Js.throw_type("parameter 1 is not of type 'ArrayBufferView'.")
+            let kind: Option<str> = if arg(args, 0).kind == OBJECT { Js.view_name(first) } else { .None }
+            let .Some(kind) = kind else { return Js.throw_type("parameter 1 is not of type 'ArrayBufferView'.") }
+            if kind == "Shared" { return Js.throw_type("The provided ArrayBufferView value must not be shared.") }
+            if kind == "DataView" || kind.starts_with("Float") {
+                return Js.throw_dom("TypeMismatchError", "The provided ArrayBufferView is of type '$kind', which is not an integer array type.")
             }
+            let _ = Js.read_bytes(first, mut bytes)
             if bytes.len() > 65536 {
                 return Js.throw_dom("QuotaExceededError", "The ArrayBufferView's byte length (${bytes.len()}) exceeds the number of bytes of entropy available via this API (65536).")
             }
@@ -79,19 +161,37 @@ priv fn crypto_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let _ = Js.write_bytes(first, bytes)
             Js.ret_value(first)
         }
-        // The setup script wraps this in the promise that `crypto.subtle.digest` returns.
+        // The rest is for `crypto_js.blood`, which has checked what it gives.
         DIGEST => {
-            let bytes: Vec<u8> = []
-            if !Js.read_bytes(Value { raw: arg(args, 1).handle }, mut bytes) { return Js.throw_type("parameter 2 is not of type 'BufferSource'.") }
-            let out: Vec<u8> = []
-            match arg_text(args, 0, text) {
-                "SHA-1" => out.push_bytes(std.crypto.sha1(bytes))
-                "SHA-256" => out.push_bytes(std.crypto.sha256(bytes))
-                "SHA-384" => out.push_bytes(std.crypto.sha384(bytes))
-                "SHA-512" => out.push_bytes(std.crypto.sha512(bytes))
-                _ => { return Js.throw_dom("NotSupportedError", "Unrecognized name.") }
-            }
+            let data = bytes_at(args, 1)
+            ret_own(Js.bytes(c.world, match arg_text(args, 0, text) {
+                "SHA-1" => std.crypto.sha1(data).to_vec()
+                "SHA-256" => std.crypto.sha256(data).to_vec()
+                "SHA-384" => std.crypto.sha384(data).to_vec()
+                _ => std.crypto.sha512(data).to_vec()
+            }))
+        }
+        MAC => ret_own(Js.bytes(c.world, mac_of(arg_text(args, 0, text), bytes_at(args, 1), bytes_at(args, 2))))
+        STRETCH => {
+            let out = stretched(arg_text(args, 0, text), bytes_at(args, 1), bytes_at(args, 2), arg(args, 3).number.to_u64(), arg(args, 4).number.to_u64())
             ret_own(Js.bytes(c.world, out))
+        }
+        KEY_NEW => ret_done(c, Ciphers.generate(count_at(args, 0), count_at(args, 1), count_at(args, 2)))
+        KEY_PUBLIC => ret_done(c, Ciphers.public_of(bytes_at(args, 0)))
+        KEY_READ => ret_done(c, Ciphers.read(count_at(args, 0), count_at(args, 1), bytes_at(args, 2)))
+        KEY_TAKE_APART => ret_done(c, Ciphers.take_apart(arg_bool(args, 0), bytes_at(args, 1)))
+        KEY_PUT_TOGETHER => ret_done(c, Ciphers.put_together(count_at(args, 0), arg_bool(args, 1), bytes_at(args, 2)))
+        KEY_SIGN => ret_done(c, Ciphers.sign(bytes_at(args, 0), count_at(args, 1), arg(args, 2).number.to_i64(), bytes_at(args, 3)))
+        KEY_VERIFY => match Ciphers.verify(bytes_at(args, 0), count_at(args, 1), arg(args, 2).number.to_i64(), bytes_at(args, 3), bytes_at(args, 4)) {
+            .Ok(is_right) => Js.ret_bool(is_right)
+            .Err(n) => Js.ret_number(n.to_f64())
+        }
+        KEY_OAEP => ret_done(c, Ciphers.oaep(arg_bool(args, 0), bytes_at(args, 1), count_at(args, 2), bytes_at(args, 3), bytes_at(args, 4)))
+        KEY_AGREE => ret_done(c, Ciphers.agree(bytes_at(args, 0), bytes_at(args, 1)))
+        AES => ret_done(c, Ciphers.aes(count_at(args, 0), arg_bool(args, 1), bytes_at(args, 2), bytes_at(args, 3), count_at(args, 4), bytes_at(args, 5), bytes_at(args, 6)))
+        CRYPTO_GAP => {
+            let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "crypto.subtle.algorithm", nt.dom.ROOT) })
+            Js.ret_undefined()
         }
         _ => Js.throw_type("Illegal invocation")
     }

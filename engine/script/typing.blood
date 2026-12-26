@@ -43,32 +43,43 @@ priv fn is_word_char(c: u32) -> bool {
 
 priv fn is_blank(c: u32) -> bool { c == ' ' || c == '\n' || c == '\t' || c == 0xa0 }
 
-/// The end of the word or sign that starts at `at`. A sign between two letters or digits, as in
-/// `don't` and `3.5`, does not end a word.
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' || c >= 0x660 && c <= 0x669 || c >= 0x6f0 && c <= 0x6f9 }
+
+/// Whether a sign keeps what is around it in one word: `don't`, `3.5` and `1,799`, but not `a.b` or `a,b`.
+/// The rules WB6, WB7, WB11 and WB12 of https://www.unicode.org/reports/tr29/ as ICU has them, where a full
+/// stop and a colon part letters.
+priv fn joins(before: u32, sign: u32, after: u32) -> bool {
+    if is_digit(before) && is_digit(after) { return sign is '\'' | '.' | ',' | ';' | 0x2018 | 0x2019 | 0x2024 | 0x60c | 0x66c | 0x2044 | 0xff0c | 0xff0e | 0xff1b }
+    if is_digit(before) || is_digit(after) || before == '_' || after == '_' { return false }
+    is_word_char(after) && sign is '\'' | 0xb7 | 0x2018 | 0x2019 | 0x2027 | 0x5f4
+}
+
+/// The end of the word or sign that starts at `at`.
 priv fn word_end(b: [u8], at: u64) -> u64 {
     let i = at
+    let last: u32 = 0
     while i < b.len() {
         let c = nt.text.unicode.char_at(b, i)
         if !is_word_char(c.c) {
-            if i == at { return i + c.len }
-            let joins = c.c == '\'' || c.c == '.' || c.c == 0x2019
+            if i == at { return nt.text.unicode.next_cluster(b, 0, at) }
             let next = i + c.len
-            if !joins || next >= b.len() || !is_word_char(nt.text.unicode.char_at(b, next).c) { return i }
+            if next >= b.len() || !joins(last, c.c, nt.text.unicode.char_at(b, next).c) { return i }
         }
+        // An accent belongs to its letter.
+        if !nt.text.unicode.props(c.c).is_mark() { last = c.c }
         i += c.len
     }
     i
 }
 
-priv fn skip_blanks(b: [u8], at: u64) -> u64 {
-    let i = at
-    while i < b.len() {
-        let c = nt.text.unicode.char_at(b, i)
-        if !is_blank(c.c) { return i }
-        i += c.len
-    }
+/// Where a step by words that begins at the word or sign at `at` ends. Signs in a row are one step.
+priv fn step_end(b: [u8], at: u64) -> u64 {
+    let i = word_end(b, at)
+    while i < b.len() && i > at && is_sign(nt.text.unicode.char_before(b, i).c) && is_sign(nt.text.unicode.char_at(b, i).c) { i = word_end(b, i) }
     i
 }
+
+priv fn is_sign(c: u32) -> bool { c == '_' || !is_word_char(c) && !is_blank(c) }
 
 /// What a double click selects: the word, sign or run of blanks that starts at or goes on past the
 /// caret, the line break at the end of a line, or the last word of the text.
@@ -110,12 +121,19 @@ priv fn step_from(b: [u8], at: u64, way: Way, reach: Reach) -> u64 {
             i
         }
         .Word => {
-            if !back { return word_end(b, skip_blanks(b, at)) }
-            let start: u64 = 0
-            let i = skip_blanks(b, 0)
+            // The end of a paragraph is a step of its own.
+            if !back {
+                let i = skip_blanks_in_line(b, at)
+                return if i < b.len() && b[i] == '\n' { std.num.max(i, at + 1) } else { step_end(b, i) }
+            }
+            let start = step_from(b, at, .Back, .Line)
+            let edge = start
+            while edge < at && (b[edge] == ' ' || b[edge] == '\t') { edge += 1 }
+            if start > 0 && edge == at { return start - 1 }
+            let i = skip_blanks_in_line(b, start)
             while i < at {
                 start = i
-                i = skip_blanks(b, word_end(b, i))
+                i = skip_blanks_in_line(b, step_end(b, i))
             }
             start
         }
@@ -495,7 +513,7 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
         .Some(.Underline) => return shape_text(h, node, place, "underline")
         _ => {}
     }
-    if place == .Nowhere { return slide(h, k) || found is .Some(.SelectAll) && select_page(h) || found is .Some(.Move { way, reach }) && k.modifiers & SHIFT != 0 && extend_on_page(h, way, reach) }
+    if place == .Nowhere { return slide(h, k) || found is .Some(.SelectAll) && select_page(h) || found is .Some(.Move { way, reach }) && k.modifiers & SHIFT != 0 && extend_on_page(h, way, reach, k.key == "ArrowLeft" || k.key == "ArrowRight") }
     if k.key == "Escape" { return place == .Field && clear_search(h, node) }
     // The arrows change a number instead. TextFieldInputType::HandleKeydownEventForSpinButton.
     if k.key == "ArrowUp" || k.key == "ArrowDown" && k.modifiers & ALT == 0 {
@@ -526,20 +544,23 @@ priv fn editing_key(h: Host, k: Key) -> bool needs { Js, nt.text.Shaper } {
         }
         _ => { return false }
     }
+    let turns = k.key == "ArrowLeft" || k.key == "ArrowRight"
     if place == .Region {
         let _ = h.page.with({ mut p => enter_region(mut p, h, node.node) })
+        if turns { way = seen_way(h, node.node, way, reach) }
         move_in_region(h, node.node, way, reach, shift)
         return true
     }
+    if turns && is_rtl_field(h, node) { way = turned_way(way) }
     move_caret(h, node, way, reach, shift)
     true
 }
 
 /// Shift with a key that moves the caret changes what is selected on the page, if anything is.
-priv fn extend_on_page(h: Host, way: Way, reach: Reach) -> bool needs { nt.text.Shaper } {
+priv fn extend_on_page(h: Host, way: Way, reach: Reach, turns: bool) -> bool needs { nt.text.Shaper } {
     let has = h.page.with({ mut p => if picked_ends(p, h) is .Some(e) && e.anchor != e.focus { body_of(p.doc) } else { Option.None } })
     if has is .Some(.Some(body)) {
-        move_in_region(h, body, way, reach, true)
+        move_in_region(h, body, if turns { seen_way(h, body, way, reach) } else { way }, reach, true)
         return true
     }
     false

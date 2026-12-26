@@ -18,12 +18,38 @@ priv struct Builder {
     images: view nt.image.Images
     /// The `select` whose picker is open, if that is made of boxes.
     picker: nt.base.NodeId
+    /// Bytes that `content` may still make.
+    content_left: u64
+    /// The first box made by this builder, when it works on boxes that are there already. See mend.blood.
+    first_new: u32
+    /// Boxes of elements that didn't change can be used again here.
+    may_reuse: bool
+    /// The box that the next one to be attached was before.
+    again: BoxId
+    /// See [[Mending]].
+    marks: Vec<u8>
 }
+
+fn Builder.new(move boxes: Boxes, styles: nt.style.Styles, images: nt.image.Images) -> Builder {
+    Builder { boxes: move boxes, previous: BoxId.none(), images, lists: Lists.new(styles), first_new: 0, raised: nt.base.NodeId.none(), picker: nt.base.NodeId.none(), may_reuse: false, again: BoxId.none(), marks: [], content_left: MAX_CONTENT }
+}
+
+/// Adds the box of an element or a text, or takes the one that it had.
+priv fn Builder.place(mut b: Builder, row: BoxNode) -> BoxId {
+    let old = b.again
+    b.again = BoxId.none()
+    if !old.is_none() && b.boxes.put_back(old, row) { return old }
+    b.boxes.add(row)
+}
+
+/// How much text `content` can make in one page. Each byte of it takes over 100 in layout, and a rule of
+/// 1 kB can give every element 300 kB with a few `var()` that double each other.
+const MAX_CONTENT: u64 = 4 << 20
 
 /// The boxes of the whole document. Row 1 is the initial containing block. Writes `styles` only to
 /// intern the styles of anonymous boxes and of vertical text.
 pub fn build_boxes(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger) -> Boxes {
-    let b = Builder { boxes: Boxes.new(), previous: BoxId.none(), images, lists: Lists.new(styles), raised: nt.base.NodeId.none(), picker: nt.base.NodeId.none() }
+    let b = Builder.new(Boxes.new(), styles, images)
     b.boxes.by_node = Vec.filled(doc.bound(), BoxId.none())
     let root = doc.node(nt.dom.ROOT).first
     while !root.is_none() && doc.kind(root) != .Element { root = doc.node(root).next }
@@ -63,7 +89,7 @@ priv fn is_in_hidden(doc: nt.dom.Doc, styles: nt.style.Styles, n: nt.base.NodeId
 }
 
 /// The style whose direction and writing mode count for the viewport and the root element: that of
-/// `body`, or the root's own without one. HTMLHtmlElement::LayoutStyleForElement and PropagateStyleToViewport in Blink.
+/// `body`, or the root's own without one or with containment on either. HTMLHtmlElement::LayoutStyleForElement and PropagateStyleToViewport in Blink.
 priv fn page_style(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeId) -> nt.base.StyleId {
     let from = styles.of(root)
     let at = if doc.node(root).ns == .Html && doc.node(root).name == nt.base.names.HTML { doc.node(root).first } else { nt.base.NodeId.none() }
@@ -71,7 +97,8 @@ priv fn page_style(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeI
         let n = doc.node(at)
         if doc.kind(at) == .Element && n.ns == .Html && n.name == nt.base.names.BODY {
             let style = styles.of(at)
-            if !(styles.box_of(style).display is .None | .Contents) { from = style }
+            // Nothing that contains anything tells the page how to run.
+            if !(styles.box_of(style).display is .None | .Contents) && styles.box_containment(style) == 0 && styles.box_containment(from) == 0 { from = style }
             break
         }
         at = n.next
@@ -147,7 +174,7 @@ priv fn attach_item(mut b: Builder, mut styles: nt.style.Styles, row: BoxNode, p
         if item.kind == .Inline { item.kind = .Block }
         item.flags = item.flags & ~(INLINE_LEVEL | FLOATING) | NEW_CONTEXT
     }
-    let id = b.boxes.add(item)
+    let id = b.place(item)
     if item.in_flow() { b.previous = id }
     id
 }
@@ -163,7 +190,7 @@ priv fn attach(mut b: Builder, mut styles: nt.style.Styles, row: BoxNode, parent
         if home.is_none() { return home }
     }
     if holder_of(styles, b.boxes.get(home)) == .Any { return attach_flow(mut b, mut styles, row, home) }
-    let id = b.boxes.add(BoxNode { parent: home, ..row })
+    let id = b.place(BoxNode { parent: home, ..row })
     b.previous = id
     id
 }
@@ -194,7 +221,7 @@ priv fn attach_flow(mut b: Builder, mut styles: nt.style.Styles, row: BoxNode, p
     if home != parent && row.in_flow() && !is_block {
         b.boxes.rows[home.at()].flags = b.boxes.get(home).flags | INLINE_CHILDREN
     }
-    let id = b.boxes.add(BoxNode { parent: home, ..row })
+    let id = b.place(BoxNode { parent: home, ..row })
     if row.in_flow() { b.previous = id }
     id
 }
@@ -230,8 +257,10 @@ priv fn add_anonymous(mut b: Builder, mut styles: nt.style.Styles, parent: BoxId
 
 /// Puts an anonymous block around a box that is out of the flow, because inline-level content comes
 /// right after it. ReparentPrecedingFloatingOrOutOfFlow in Blink, which moves just the last one too.
-/// The block takes the box's row, since siblings don't know what is before them.
+/// The block takes the box's row, since siblings don't know what is before them. But a row that layout
+/// has seen always stands for the same box.
 priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxId {
+    if id.raw < b.first_new { return surround_old(mut b, mut styles, id) }
     let inner = b.boxes.get(id)
     let moved = BoxId { raw: b.boxes.rows.len().to_u32() }
     let row = anonymous_row(b, mut styles, inner.parent)
@@ -244,6 +273,7 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
     row.flags = row.flags | (inner.flags & ANCHOR_BELOW)
     b.boxes.is_shuffled = true
     b.boxes.rows[id.at()] = row
+    b.boxes.rows[inner.parent.at()].is_mixed = true
     b.boxes.rows.push(BoxNode { parent: id, next: BoxId.none(), ..inner })
     if !inner.node.is_none() && inner.pseudo == .None && inner.node.at() < b.boxes.by_node.len() { b.boxes.by_node[inner.node.at()] = moved }
     let at = inner.first
@@ -252,6 +282,23 @@ priv fn surround(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxI
         at = b.boxes.get(at).next
     }
     id
+}
+
+priv fn surround_old(mut b: Builder, mut styles: nt.style.Styles, id: BoxId) -> BoxId {
+    let inner = b.boxes.get(id)
+    let parent = inner.parent
+    let before = BoxId.none()
+    let at = b.boxes.get(parent).first
+    while at != id {
+        before = at
+        at = b.boxes.get(at).next
+    }
+    if before.is_none() { b.boxes.rows[parent.at()].first = before } else { b.boxes.rows[before.at()].next = BoxId.none() }
+    b.boxes.rows[parent.at()].last = before
+    let around = add_anonymous(mut b, mut styles, parent)
+    b.boxes.rows[id.at()].parent = around
+    b.boxes.append(id)
+    around
 }
 
 /// Moves the inline-level children of a block into an anonymous block, because a block-level
@@ -283,6 +330,7 @@ priv fn wrap_lines(mut b: Builder, mut styles: nt.style.Styles, parent: BoxId) {
     }
     if before.is_none() { b.boxes.rows[parent.at()].first = id } else { b.boxes.rows[before.at()].next = id }
     b.boxes.rows[parent.at()].last = id
+    b.boxes.rows[parent.at()].is_mixed = true
     b.boxes.rows[parent.at()].flags = p.flags & ~INLINE_CHILDREN
 }
 
@@ -292,7 +340,7 @@ priv fn add_children(
 ) {
     add_generated(mut b, doc, mut styles, mut ledger, node, .Before, parent)
     if doc.is_html(node, nt.base.names.DETAILS) { add_details(mut b, doc, mut styles, mut ledger, node, parent, depth) }
-    else { add_nodes(mut b, doc, mut styles, mut ledger, node, style, parent, depth, nt.base.NodeId.none()) }
+    else { add_nodes(mut b, doc, mut styles, mut ledger, node, doc.flat_first(node), nt.base.NodeId.none(), style, parent, depth, nt.base.NodeId.none()) }
     add_generated(mut b, doc, mut styles, mut ledger, node, .After, parent)
     b.lists.leave(node)
 }
@@ -320,7 +368,7 @@ priv fn add_details(
     let .Some(style) = styles.pseudo_of(node, .DetailsContent) else { return }
     match styles.box_of(style).display {
         .None => {}
-        .Contents => add_nodes(mut b, doc, mut styles, mut ledger, node, style, parent, depth, summary)
+        .Contents => add_nodes(mut b, doc, mut styles, mut ledger, node, doc.node(node).first, nt.base.NodeId.none(), style, parent, depth, summary)
         _ => {
             let row = element_row(styles, mut ledger, node, style)
             row.pseudo = .DetailsContent
@@ -329,28 +377,33 @@ priv fn add_details(
             let id = attach(mut b, mut styles, row, parent)
             if id.is_none() { return }
             b.previous = BoxId.none()
-            add_nodes(mut b, doc, mut styles, mut ledger, node, style, id, depth, summary)
+            add_nodes(mut b, doc, mut styles, mut ledger, node, doc.node(node).first, nt.base.NodeId.none(), style, id, depth, summary)
             b.previous = if b.boxes.get(id).in_flow() { id } else { before }
         }
     }
 }
 
-/// The boxes of the children of `node`, short of `but`.
+/// The boxes of the children of `node`, from `from` up to `end` and short of `but`. `style` is what they inherit.
 priv fn add_nodes(
     mut b: Builder, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger
-    node: nt.base.NodeId, style: nt.base.StyleId, parent: BoxId, depth: u32, but: nt.base.NodeId
+    node: nt.base.NodeId, from: nt.base.NodeId, end: nt.base.NodeId, style: nt.base.StyleId, parent: BoxId, depth: u32, but: nt.base.NodeId
 ) {
     // A list has no place for text of its own.
     let is_list = (doc.is_html(node, nt.base.names.SELECT) || doc.is_html(node, nt.base.names.OPTGROUP)) && !shows_all(doc, styles, node)
-    let at = doc.flat_first(node)
-    while !at.is_none() {
+    let at = from
+    while at != end {
         if at == but {
             at = doc.node(at).next
             continue
         }
         match doc.kind(at) {
             .Element => add_element(mut b, doc, mut styles, mut ledger, at, parent, depth + 1)
-            .Text => if !is_list {
+            .Text => {
+                if b.first_new != 0 { b.marks[at.at()] &= ~REMADE }
+                if is_list {
+                    at = doc.flat_next(at)
+                    continue
+                }
                 let t = doc.text(at)
                 let white_space = styles.text_of(style).white_space
                 if !t.is_empty() && (!has_only_spaces(t) || keeps_space(b, doc, styles, white_space, parent)) {
@@ -399,9 +452,21 @@ priv fn add_generated(
     for p in styles.pseudos_of(node) {
         if p.kind == which { content = p.content.clone() }
     }
+    if styles.box_of(style).display.is_list_item() {
+        let number = b.lists.number(doc, styles, node, which, style)
+        add_marker(mut b, doc, mut styles, node, which.marker(), style, number, id)
+    }
     b.lists.ends.clear()
-    if b.lists.content(doc, styles, node, which, style) is .Some(t) { content = move t }
+    if b.lists.content(doc, styles, node, which, style) is .Some(t) {
+        content = move t
+        b.boxes.is_counted = true
+    }
     if content.is_empty() { return }
+    if content.len() > b.content_left {
+        ledger.note(.Layout, .Visual, "css.content.too-much", node)
+        return
+    }
+    b.content_left -= content.len()
     add_content(mut b, mut styles, node, which, style, content, .Text, id)
     b.previous = id
 }
@@ -414,7 +479,8 @@ priv fn add_content(mut b: Builder, mut styles: nt.style.Styles, node: nt.base.N
         for part in piece.text.split(nt.style.IMAGE_IN_CONTENT) {
             if !is_first {
                 image += 1
-                let plain = styles.anonymous(style, .Inline)
+                let c = content_image(b.images, styles, node, which, image)
+                let plain = styles.content_image(style, c is .Some(x) && !(x.image is .Url(_)))
                 attach(mut b, mut styles, BoxNode { node, pseudo: which, style: plain, text: image, kind: .Replaced, flags: INLINE_LEVEL | NEW_CONTEXT, ..empty_box() }, id)
             }
             is_first = false
@@ -439,12 +505,12 @@ priv fn element_row(styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: n
     if s.float != .None && flags & OUT_OF_FLOW == 0 { flags = flags | FLOATING | NEW_CONTEXT }
     let is_loose = flags & (FLOATING | OUT_OF_FLOW) != 0
     match s.display {
-        .Inline => { if !is_loose {
+        .Inline | .InlineListItem => { if !is_loose {
             row.kind = .Inline
             flags = flags | INLINE_LEVEL
         } }
-        .InlineBlock => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
-        .FlowRoot => { flags = flags | NEW_CONTEXT }
+        .InlineBlock | .InlineFlowRootListItem => { flags = flags | NEW_CONTEXT | INLINE_LEVEL }
+        .FlowRoot | .FlowRootListItem => { flags = flags | NEW_CONTEXT }
         .Flex | .Grid => {
             flags = flags | NEW_CONTEXT
         }
@@ -499,7 +565,32 @@ priv fn is_replaced(n: nt.dom.Node) -> bool {
         || name == nt.base.names.IFRAME || name == nt.base.names.EMBED)
 }
 
+/// Whose boxes are made without a look at `content`.
+priv fn is_control(n: nt.dom.Node) -> bool {
+    if n.ns != .Html { return false }
+    for x in [nt.base.names.INPUT, nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.METER, nt.base.names.PROGRESS, nt.base.names.FIELDSET] {
+        if n.name == x { return true }
+    }
+    false
+}
+
 priv fn add_element(
+    mut b: Builder, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger
+    node: nt.base.NodeId, parent: BoxId, depth: u32
+) {
+    let could_reuse = b.may_reuse
+    // Numbers of nodes are used again, so what is in a new element can't be told from what is gone.
+    if b.first_new != 0 && b.marks[node.at()] & REMADE != 0 {
+        b.may_reuse = false
+        // It is up to date now.
+        b.marks[node.at()] &= ~REMADE
+    }
+    add_known(mut b, doc, mut styles, mut ledger, node, parent, depth)
+    b.may_reuse = could_reuse
+}
+
+/// The same for an element that has a mark no more.
+priv fn add_known(
     mut b: Builder, doc: nt.dom.Doc, mut styles: nt.style.Styles, mut ledger: nt.base.Ledger
     node: nt.base.NodeId, parent: BoxId, depth: u32
 ) {
@@ -523,8 +614,12 @@ priv fn add_element(
         b.lists.end_quotes(styles, style, quotes)
         return
     }
+    let n = doc.node(node)
+    // What it holds is for pages without scripts. HTMLNoScriptElement::LayoutObjectIsNeeded.
+    if n.ns == .Html && n.name == nt.base.names.NOSCRIPT { return }
     let row = element_row(styles, mut ledger, node, style)
     let home = parent
+    b.again = b.known(node)
     let justify = styles.flex_of(style).justify_self
     if justify != .Auto && justify != .Normal && !row.has(INLINE_LEVEL) && styles.box_of(b.boxes.get(parent).style).display == .Block {
         ledger.note(.Layout, .Visual, "css.justify-self.block", node)
@@ -533,9 +628,15 @@ priv fn add_element(
         row.kind = if n.name == nt.base.names.BR { .Break } else { .WordBreak }
         row.flags = INLINE_LEVEL
         attach(mut b, mut styles, row, parent)
+        b.again = BoxId.none()
         return
     }
-    if n.ns == .Html && n.name == nt.base.names.IMG && shows_alt(b.images, doc, node) {
+    let is_image = n.ns == .Html && n.name == nt.base.names.IMG
+    if (is_image || !is_replaced(n) && !is_control(n)) && styles.is_replaced(style) && !(is_image && is_broken(b.images, content_image(b.images, styles, node, .None, 1))) {
+        attach(mut b, mut styles, BoxNode { kind: .Replaced, text: 1, flags: row.flags | NEW_CONTEXT, ..row }, parent)
+        return
+    }
+    if is_image && (styles.is_replaced(style) || shows_alt(b.images, doc, node)) {
         add_alt(mut b, doc, mut styles, row, parent)
         return
     }
@@ -543,7 +644,11 @@ priv fn add_element(
         row.kind = .Replaced
         row.flags = row.flags | NEW_CONTEXT
         let id = attach(mut b, mut styles, row, parent)
-        if n.ns == .Svg && !id.is_none() && styles.has_foreign { add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth) }
+        b.again = BoxId.none()
+        if n.ns == .Svg && !id.is_none() && id.raw >= b.first_new && styles.has_foreign {
+            b.may_reuse = false
+            add_foreign(mut b, doc, mut styles, mut ledger, node, id, depth)
+        }
         return
     }
     if n.ns == .Html {
@@ -580,12 +685,27 @@ priv fn add_element(
     } else { .None }
     if split is .Some(s) { row.style = s.0 }
     let id = attach(mut b, mut styles, row, home)
+    b.again = BoxId.none()
     if id.is_none() { return }
+    // A `fieldset` is always a box of its own kind.
+    let is_item = display.is_list_item() && n.name != nt.base.names.FIELDSET
+    if id.raw < b.first_new {
+        if is_item { b.lists.is_loose = true }
+        b.previous = if b.boxes.get(id).in_flow() { id } else { before }
+        return
+    }
+    // What is in another box can be another one too, even if it looks the same.
+    if row.kind != .Inline { b.may_reuse = false }
     let inside = id
     if split is .Some(s) { inside = attach(mut b, mut styles, BoxNode { style: s.1, flags: ANONYMOUS | NEW_CONTEXT | PERCENT_HEIGHT, ..empty_box() }, id) }
+    let ruby = nt.style.ruby_part(styles, style)
+    if ruby == .Text { b.boxes.has_ruby = true }
+    else if ruby == .BlockRuby {
+        let within = styles.ruby_inside(style)
+        inside = attach(mut b, mut styles, BoxNode { style: within, kind: .Inline, flags: INLINE_LEVEL, ..empty_box() }, id)
+    }
     b.previous = BoxId.none()
-    let is_item = display == .ListItem
-    let number = if is_item { b.lists.number(doc, styles, node, style) } else { 0 }
+    let number = if is_item { b.lists.number(doc, styles, node, .None, style) } else { 0 }
     let quotes = b.lists.quote_depth()
     b.lists.enter(doc, styles, node, style)
     if is_item { add_marker(mut b, doc, mut styles, node, .Marker, style, number, id) }
@@ -614,3 +734,14 @@ priv fn add_element(
     }
     b.previous = if b.boxes.get(id).in_flow() { id } else { before }
 }
+
+/// The box that an element had, if it is free to be used again. See [[Kept.refill]], which takes it out.
+priv fn Builder.known(b: Builder, node: nt.base.NodeId) -> BoxId {
+    if !b.may_reuse { return BoxId.none() }
+    let id = b.boxes.of(node)
+    if id.is_none() || id.raw >= b.first_new || b.boxes.get(id).parent != TAKEN || b.boxes.get(id).kind == .Inline { return BoxId.none() }
+    id
+}
+
+/// The parent of a box that is taken out, and that can go back where it finds a place.
+priv const TAKEN: BoxId = BoxId { raw: 4294967295 }

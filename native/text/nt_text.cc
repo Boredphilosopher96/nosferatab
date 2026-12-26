@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "hb-aat.h"
@@ -214,6 +215,13 @@ struct Close {
 template <class T>
 using Owned = std::unique_ptr<T, Close>;
 
+// The shaping plans that a face keeps, by a hash of what they are for.
+struct Plans {
+  std::mutex lock;
+  std::unordered_set<uint64_t> known;
+};
+hb_user_data_key_t plans_key;
+
 // One face per font, which also caches the shaping plans. The caller gets a share of it.
 Owned<hb_face_t> face_of(uint32_t font) {
   static std::mutex lock;
@@ -234,9 +242,52 @@ Owned<hb_face_t> face_of(uint32_t font) {
     nt_sk_metrics m;
     nt_sk_font_metrics(font, 16, &m);
     if (m.units_per_em) hb_face_set_upem(f, m.units_per_em);
+    hb_face_set_user_data(f, &plans_key, new Plans, [](void *p) { delete static_cast<Plans *>(p); }, true);
     hb_face_make_immutable(f);
   }
   return Owned<hb_face_t>(hb_face_reference(f));
+}
+
+// A face keeps every plan it made in a list that it walks each time, and a page can ask for any number of
+// font features and languages. So plans beyond this many for a font are made for one run and forgotten.
+constexpr size_t kMostPlans = 256;
+bool plan_stays(hb_face_t *face, const nt_hb_run *run, const uint8_t *lang, size_t lang_len, const nt_hb_feature *features, size_t nf) {
+  if (!nf && !lang_len) return true;
+  std::string key(reinterpret_cast<const char *>(lang), lang_len);
+  key.append(reinterpret_cast<const char *>(features), nf * sizeof *features);
+  uint64_t hash = std::hash<std::string>()(key) * 31 + run->script + uint64_t(run->rtl != 0);
+  auto *plans = static_cast<Plans *>(hb_face_get_user_data(face, &plans_key));
+  if (!plans) return false;
+  std::lock_guard l(plans->lock);
+  auto &known = plans->known;
+  if (known.contains(hash)) return true;
+  if (known.size() >= kMostPlans) return false;
+  known.insert(hash);
+  return true;
+}
+
+// A font may turn a character into many glyphs, over and over: HarfBuzz stops at 64 for each, and all that
+// follows costs hundreds of bytes a glyph. Real text stays far below this many.
+bool is_flood(unsigned glyphs, size_t bytes) { return glyphs > 4096 + 8 * bytes; }
+// One glyph for each character, without anything that the font wants to do to them.
+void shape_plainly(hb_font_t *font, hb_buffer_t *b, const uint8_t *text, const nt_hb_run *run) {
+  hb_direction_t direction = hb_buffer_get_direction(b);
+  hb_buffer_reset(b);
+  for (int32_t i = int32_t(run->start), end = int32_t(run->end); i < end;) {
+    uint32_t at = uint32_t(i);
+    UChar32 c;
+    U8_NEXT_OR_FFFD(text, i, end, c);
+    hb_codepoint_t glyph = 0;
+    hb_font_get_nominal_glyph(font, hb_codepoint_t(c), &glyph);
+    hb_buffer_add(b, glyph, at);
+  }
+  hb_buffer_set_content_type(b, HB_BUFFER_CONTENT_TYPE_GLYPHS);
+  hb_buffer_set_direction(b, direction);
+  unsigned n = 0;
+  hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b, &n);
+  hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &n);
+  for (unsigned i = 0; i < n; i++) pos[i].x_advance = hb_font_get_glyph_h_advance(font, info[i].codepoint);
+  if (HB_DIRECTION_IS_BACKWARD(direction)) hb_buffer_reverse(b);
 }
 
 const char *chars(const uint8_t *p) { return reinterpret_cast<const char *>(p); }
@@ -508,7 +559,26 @@ int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const
   if (lang_len) hb_buffer_set_language(b, hb_language_from_string(chars(lang), int(lang_len)));
   hb_buffer_guess_segment_properties(b);
   static_assert(sizeof(nt_hb_feature) == sizeof(hb_feature_t));
-  hb_shape(f.font.get(), b, reinterpret_cast<const hb_feature_t *>(features), unsigned(nf));
+  auto *wanted = reinterpret_cast<const hb_feature_t *>(features);
+  if (plan_stays(hb_font_get_face(f.font.get()), run, lang, lang_len, features, nf)) {
+    hb_shape(f.font.get(), b, wanted, unsigned(nf));
+  } else {
+    hb_segment_properties_t props;
+    hb_buffer_get_segment_properties(b, &props);
+    unsigned count = 0;
+    const int *coords = hb_font_get_var_coords_normalized(f.font.get(), &count);
+    hb_shape_plan_t *plan = hb_shape_plan_create2(hb_font_get_face(f.font.get()), &props, wanted, unsigned(nf), coords, count, nullptr);
+    hb_shape_plan_execute(plan, f.font.get(), b, wanted, unsigned(nf));
+    hb_shape_plan_destroy(plan);
+  }
+  if (is_flood(hb_buffer_get_length(b), run->end - run->start)) {
+    // The large buffer goes too.
+    hb_direction_t direction = hb_buffer_get_direction(b);
+    buffer.reset(hb_buffer_create());
+    b = buffer.get();
+    hb_buffer_set_direction(b, direction);
+    shape_plainly(f.font.get(), b, text, run);
+  }
 
   unsigned n = 0;
   hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b, &n);
@@ -556,7 +626,8 @@ int32_t nt_hb_pairwise(const nt_hb_run *run, const uint8_t *lang, size_t lang_le
   std::vector<hb_feature_t> wanted;
   for (hb_tag_t tag : {HB_TAG('f', 'r', 'a', 'c'), HB_TAG('n', 'u', 'm', 'r'), HB_TAG('d', 'n', 'o', 'm')}) wanted.push_back({tag, 0, 0, UINT32_MAX});
   for (size_t i = 0; i < nf; i++) wanted.push_back({features[i].tag, features[i].value, features[i].start, features[i].end});
-  hb_shape_plan_t *plan = hb_shape_plan_create_cached2(face, &props, wanted.data(), unsigned(wanted.size()), coords, ncoords, nullptr);
+  auto *make = plan_stays(face, run, lang, lang_len, features, nf) ? hb_shape_plan_create_cached2 : hb_shape_plan_create2;
+  hb_shape_plan_t *plan = make(face, &props, wanted.data(), unsigned(wanted.size()), coords, ncoords, nullptr);
   for (hb_tag_t tag : {HB_OT_TAG_GSUB, HB_OT_TAG_GPOS}) {
     bool sub = tag == HB_OT_TAG_GSUB;
     Table t(face, tag);
@@ -689,6 +760,70 @@ int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
   hb_ot_tags_from_script_and_language(hb_script_from_iso15924_tag(script), HB_LANGUAGE_INVALID, &n, tags, nullptr, nullptr);
   hb_ot_layout_table_select_script(face, HB_OT_TAG_GSUB, n, tags, &index, nullptr);
   return hb_ot_layout_language_find_feature(face, HB_OT_TAG_GSUB, index, HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX, feature, nullptr);
+}
+
+// The side of its box that a glyph from `from` to `to` leaves empty, as HanKerningCharType: 1 opens, so its first half is, 2 closes, 3 stands
+// in the middle, 0 is none of these. `CharTypeFromBounds`.
+static uint32_t han_type(float half, float from, float to) {
+  if (to <= half) return 2;
+  if (from >= half) return 1;
+  return to - from <= half && from >= half / 2 ? 3 : 0;
+}
+
+uint32_t nt_hb_han_kerning(const nt_hb_run *run, const uint8_t *lang, size_t lang_len) {
+  if (!run->font) return 0;
+  const bool down = run->upright;
+  Owned<hb_face_t> held = face_of(run->font);
+  bool halt = false, chws = false;
+  hb_tag_t tags[32];
+  for (unsigned start = 0, n = 32; n == 32; start += n) {
+    hb_ot_layout_table_get_feature_tags(held.get(), HB_OT_TAG_GPOS, start, &n, tags);
+    for (unsigned i = 0; i < n; i++) {
+      halt |= tags[i] == (down ? HB_TAG('v', 'h', 'a', 'l') : HB_TAG('h', 'a', 'l', 't'));
+      chws |= tags[i] == (down ? HB_TAG('v', 'c', 'h', 'w') : HB_TAG('c', 'h', 'w', 's'));
+    }
+  }
+  if (!halt) return 0;
+  // Dots, then the colon and the semicolon, then opening and closing quotes. Languages draw them differently.
+  static const uint16_t kChars[] = {0x3001, 0x3002, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0x201C, 0x2018, 0x201D, 0x2019};
+  constexpr unsigned kCount = std::size(kChars);
+  Owned<hb_buffer_t> b(hb_buffer_create());
+  hb_buffer_add_utf16(b.get(), kChars, int(kCount), 0, int(kCount));
+  hb_buffer_set_direction(b.get(), down ? HB_DIRECTION_TTB : HB_DIRECTION_LTR);
+  hb_buffer_set_script(b.get(), HB_SCRIPT_HAN);
+  if (lang_len) hb_buffer_set_language(b.get(), hb_language_from_string(chars(lang), int(lang_len)));
+  SizedFont &f = font_of(run->font, run->size);
+  f.sized.ascent = run->ascent;
+  f.sized.descent = run->descent;
+  hb_shape(f.font.get(), b.get(), nullptr, 0);
+  unsigned n = 0;
+  hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b.get(), &n);
+  hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b.get(), &n);
+  if (n != kCount) return 0;
+  uint32_t type[kCount];
+  float advance[kCount];
+  for (unsigned i = 0; i < n; i++) {
+    if (info[i].cluster != i) return 0;
+    uint16_t id = uint16_t(info[i].codepoint);
+    nt_sk_rect r{};
+    nt_sk_font_bounds(run->font, run->size, &id, 1, &r);
+    float shift = down ? -units(pos[i].y_offset) : units(pos[i].x_offset);
+    advance[i] = down ? -units(pos[i].y_advance) : units(pos[i].x_advance);
+    type[i] = han_type(advance[i] / 2, (down ? r.top : r.left) + shift, (down ? r.bottom : r.right) + shift);
+  }
+  // Characters that the font lacks don't count, and the others must agree.
+  auto of_all = [&](unsigned from, unsigned to) -> uint32_t {
+    int first = -1;
+    for (unsigned i = from; i < to; i++) {
+      if (!info[i].codepoint) continue;
+      if (first < 0) first = int(i);
+      else if (advance[i] != advance[first] || type[i] != type[first]) return 0;
+    }
+    return first < 0 ? 0 : type[first];
+  };
+  auto of_one = [&](unsigned i) { return info[i].codepoint ? type[i] : 0; };
+  bool quotes = of_all(6, 8) == 1 && of_all(8, 10) == 2;
+  return 1u | uint32_t(chws) << 1 | uint32_t(quotes) << 2 | of_all(0, 4) << 4 | of_one(4) << 6 | of_one(5) << 8;
 }
 
 int64_t nt_icu_breaks(int32_t kind, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len, uint32_t *o, size_t cap) {

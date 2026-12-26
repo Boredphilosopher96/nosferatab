@@ -1,0 +1,179 @@
+/// `text-spacing-trim`: fullwidth punctuation loses its empty half beside other punctuation. Ports Blink's
+/// HanKerning (platform/fonts/shaping/han_kerning.cc).
+namespace nt.text
+
+/// What a character does to its neighbours (`HanKerningCharType`). From `Dot` on, the font decides which
+/// of the others it is.
+@derive(Copy, Eq, Show)
+pub enum HanType { Other, Open, Close, Middle, OpenNarrow, CloseNarrow, Dot, Colon, Semicolon, OpenQuote, CloseQuote }
+
+/// How a font whose punctuation can be narrowed (`halt`) draws it (`HanKerning::FontData`).
+@derive(Copy, Eq, Show)
+pub struct HanFont {
+    /// It narrows pairs of punctuation by itself (`chws`).
+    pub pairs: bool
+    /// Curly quotes are fullwidth, as in most Chinese fonts.
+    pub wide_quotes: bool
+    pub dot: HanType
+    pub colon: HanType
+    pub semicolon: HanType
+}
+
+/// The first four types by number.
+pub fn han_type(code: u32) -> HanType { match code { 1 => .Open, 2 => .Close, 3 => .Middle, _ => .Other } }
+
+priv fn plain_type(c: u32) -> HanType {
+    match nt.text.unicode.props(c).han_kerning() {
+        1 => .Open
+        2 => .Close
+        3 => .Middle
+        4 => .OpenNarrow
+        5 => .CloseNarrow
+        6 => .Dot
+        7 => .Colon
+        8 => .Semicolon
+        9 => .OpenQuote
+        10 => .CloseQuote
+        _ => .Other
+    }
+}
+
+fn HanFont.type_of(f: HanFont, c: u32) -> HanType {
+    match plain_type(c) {
+        .Dot => f.dot
+        .Colon => f.colon
+        .Semicolon => f.semicolon
+        .OpenQuote => if f.wide_quotes { .Open } else { .OpenNarrow }
+        .CloseQuote => if f.wide_quotes { .Close } else { .CloseNarrow }
+        t => t
+    }
+}
+
+/// Whether a line may narrow this character at its start, if the font has it fullwidth.
+pub fn may_open(c: u32) -> bool { is_near(c) && plain_type(c) is .Open | .OpenQuote }
+/// The same for its end. As in Blink, full stops and commas don't count here.
+pub fn may_close(c: u32) -> bool { is_near(c) && plain_type(c) is .Close | .CloseQuote }
+
+/// `MaybeHanKerningOpenOrCloseFast`
+@inline priv fn is_near(c: u32) -> bool { c >= 0x2018 && c <= 0x301f || c >= 0xff08 && c <= 0xff60 }
+
+/// The same for any character of the text. Plain text ends here, so this only looks at bytes.
+fn may_kern(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        let x = b[i]
+        if x < 0xe2 || x > 0xe3 && x != 0xef { continue }
+        let y = (b[i + 1].to_u32() << 8) | b[i + 2].to_u32()
+        if x == 0xe2 { if y >= 0x8098 { return true } }
+        else if x == 0xe3 { if y <= 0x809f { return true } }
+        else if y >= 0xbc88 && y <= 0xbda0 { return true }
+    }
+    false
+}
+
+/// `ShouldKern`: `t` loses its left half after `last`.
+priv fn kerns(t: HanType, last: HanType) -> bool { t == .Open && last is .Open | .Middle | .Close | .OpenNarrow }
+/// `ShouldKernLast`: `last` loses its right half before `t`.
+priv fn kerns_last(t: HanType, last: HanType) -> bool { last == .Close && t is .Close | .Middle | .CloseNarrow }
+
+/// The types of characters that fonts were chosen for, so that a font that is asked later goes by what its
+/// neighbours will look like. Only for text that takes more than one font.
+struct HanTypes { types: Vec<Option<HanType>>, base: u64 }
+
+fn HanTypes.new() -> HanTypes { HanTypes { types: [], base: 0 } }
+
+fn HanTypes.clear(mut h: HanTypes) { h.types.clear() }
+
+/// `GetCharType`. `keep` prefers what is known already.
+priv fn HanTypes.at(mut h: HanTypes, f: HanFont, b: [u8], at: u64, keep: bool) -> HanType {
+    if h.types.is_empty() { return f.type_of(nt.text.unicode.char_at(b, at).c) }
+    let i = at - h.base
+    if keep { if h.types[i] is .Some(t) { return t } }
+    let t = f.type_of(nt.text.unicode.char_at(b, at).c)
+    h.types[i] = .Some(t)
+    t
+}
+
+/// One piece of a segment that is shaped in one font.
+@derive(Copy)
+struct HanPiece {
+    start: u64
+    end: u64
+    /// No text comes before it on its line.
+    line_start: bool
+    trim_start: bool
+    trim_end: bool
+    upright: bool
+}
+
+/// `AppendFontFeatures`: adds what narrows single characters to `features`, and to `unsafe` the places where
+/// a line can't be cut without shaping again.
+fn HanTypes.add_features(mut h: HanTypes, f: HanFont, b: [u8], p: HanPiece, mut features: Vec<Feature>, mut unsafe: Vec<u32>) {
+    let last_at = p.end - nt.text.unicode.char_before(b, p.end).len
+    let last = h.at(f, b, p.start, false)
+    if p.trim_start {
+        push_halt(mut features, p.upright, p.start)
+        unsafe.push(p.start.to_u32())
+    } else if p.start > 0 && !p.line_start {
+        if kerns(last, h.at(f, b, p.start - nt.text.unicode.char_before(b, p.start).len, true)) {
+            push_halt(mut features, p.upright, p.start)
+            unsafe.push(p.start.to_u32())
+        }
+    }
+    if f.pairs {
+        // The font does the rest, except at the edge of the run.
+        if last_at > p.start { last = f.type_of(nt.text.unicode.char_at(b, last_at).c) }
+    } else {
+        let before = p.start
+        let at = p.start + nt.text.unicode.char_at(b, p.start).len
+        while at < p.end {
+            let t = h.at(f, b, at, false)
+            if kerns_last(t, last) || kerns(t, last) {
+                push_halt(mut features, p.upright, if kerns_last(t, last) { before } else { at })
+                unsafe.push(at.to_u32())
+            }
+            last = t
+            before = at
+            at += nt.text.unicode.char_at(b, at).len
+        }
+    }
+    if p.trim_end { push_halt(mut features, p.upright, last_at) }
+    else if p.end < b.len() {
+        let next = if f.pairs { f.type_of(nt.text.unicode.char_at(b, p.end).c) } else { h.at(f, b, p.end, true) }
+        if kerns_last(next, last) { push_halt(mut features, p.upright, last_at) }
+    }
+}
+
+/// `PrepareFallback`: remembers the types that this font gave a piece. `start..end` is the segment.
+fn HanTypes.remember(mut h: HanTypes, f: HanFont, b: [u8], p: HanPiece, start: u64, end: u64) {
+    if h.types.is_empty() {
+        h.base = if start > 0 { start - nt.text.unicode.char_before(b, start).len } else { 0 }
+        for _ in h.base..end + 1 { h.types.push(.None) }
+    }
+    let from = p.start
+    if from > 0 && !p.trim_start && !p.line_start {
+        let before = from - nt.text.unicode.char_before(b, from).len
+        if h.types[before - h.base] is .None { from = before }
+    }
+    let to = p.end
+    if to < b.len() && !p.trim_end && h.types[to - h.base] is .None { to += 1 }
+    while from < to {
+        let c = nt.text.unicode.char_at(b, from)
+        h.types[from - h.base] = .Some(f.type_of(c.c))
+        from += c.len
+    }
+}
+
+priv fn push_halt(mut features: Vec<Feature>, upright: bool, at: u64) {
+    features.push(Feature { tag: tag(if upright { "vhal" } else { "halt" }), value: 1, start: at.to_u32(), end: at.to_u32() + 1 })
+}
+
+priv const WIDTHS: [str; 9] = ["halt", "hwid", "palt", "pwid", "qwid", "twid", "valt", "vhal", "vpal"]
+
+/// `IsExclusiveFeature`: the page sets the width of such characters itself.
+fn sets_width(features: [Feature]) -> bool {
+    for f in features {
+        if f.value == 0 { continue }
+        for name in WIDTHS { if f.tag == tag(name) { return true } }
+    }
+    false
+}

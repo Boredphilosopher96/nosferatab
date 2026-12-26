@@ -150,7 +150,7 @@ priv fn lay_text(
         t.spans[i].to = std.num.min(t.spans[i].to, n)
     }
     settle_spots(mut t)
-    cut_text(mut styles, t, styles.text_of(id).rtl, mut out)
+    cut_text(mut styles, mut ledger, node, t, styles.text_of(id).rtl, mut out)
     if out.pieces.is_empty() { return out }
     let all = place_line(t, out)
     let across = nt.base.Lu.zero()
@@ -291,7 +291,7 @@ priv fn settle_spots(mut t: TextWork) {
 priv fn sum_of(a: Option<f32>, b: Option<f32>) -> Option<f32> { if a is .Some(x) { .Some(x + (b ?? 0.0)) } else { b } }
 
 /// Shapes the text and cuts it where letters are placed on their own. LineBreaker::SplitTextIntoSegments.
-priv fn cut_text(mut styles: nt.style.Styles, t: TextWork, rtl: bool, mut out: SvgText) needs { nt.text.Shaper } {
+priv fn cut_text(mut styles: nt.style.Styles, mut ledger: nt.base.Ledger, node: nt.base.NodeId, t: TextWork, rtl: bool, mut out: SvgText) needs { nt.text.Shaper } {
     let n = t.spots.len()
     let cuts: Vec<bool> = Vec.filled(n + 1, false)
     // Shaping doesn't go on over these, so that a text always has its own letters.
@@ -351,8 +351,16 @@ priv fn cut_text(mut styles: nt.style.Styles, t: TextWork, rtl: bool, mut out: S
             continue
         }
         let set = styles.text.font_set(families, face, size, features, "")
-        let text = styles.text_of(s.style)
-        let options = nt.text.ShapeOptions { rtl: level & 1 == 1, letter_spacing: text.letter_spacing * t.scale, word_spacing: text.word_spacing * t.scale, preserve_spaces: false }
+        let space_all = false
+        if styles.style(s.style).rare_inherited != 0 {
+            let rare = styles.rare_inherited_of(s.style)
+            space_all = nt.layout.trim_of(rare) == .SpaceAll
+            if rare.get(nt.css.prop.TEXT_AUTOSPACE) is .Some(v) && !v.is_kw(nt.css.kw.NO_AUTOSPACE) { ledger.note(.Paint, .Visual, "svg.text.autospace", node) }
+        }
+        let options = nt.text.ShapeOptions {
+            rtl: level & 1 == 1, letter_spacing: styles.spacing_of(s.style, nt.css.prop.LETTER_SPACING) * t.scale
+            word_spacing: styles.spacing_of(s.style, nt.css.prop.WORD_SPACING) * t.scale, preserve_spaces: false, space_all
+        }
         let shaped = nt.text.Shaped.new()
         let heads: Vec<bool> = []
         loop {
@@ -925,10 +933,9 @@ priv fn TextSpot.put(mut s: TextSpot, which: u8, v: f32, inside: bool) {
 priv fn add_letters(styles: nt.style.Styles, mut t: TextWork, source: view str, id: nt.base.StyleId, path: u32, lift: f32) {
     let keeps = keeps_spaces(styles, id)
     let change = styles.text_of(id).transform
-    let dotted = nt.text.is_dotted(styles.font_of(id).locale)
     let at: u64 = 0
-    let inside = false
-    let shown = ""
+    let shown = std.bytes.Bytes.new()
+    let r = nt.text.Recaser.start(change, nt.text.CaseRules.of(styles.font_of(id).locale), source, 0, 0)
     while at < source.len() && t.spots.len() <= MAX_SVG_LETTERS {
         let c = std.text.decode_char(source, at)
         let from = at
@@ -936,31 +943,23 @@ priv fn add_letters(styles: nt.style.Styles, mut t: TextWork, source: view str, 
         let blank = c.c == ' ' || c.c == '\t' || c.c == '\n' || c.c == '\r'
         if blank && !keeps && t.space { continue }
         t.space = blank
+        let i = t.text.len()
         shown.clear()
-        if blank { shown.push(" ") } else {
-            match change {
-                .Uppercase => nt.text.push_upper(c.c, dotted, mut shown)
-                .Lowercase => nt.text.push_lower(c.c, dotted, mut shown)
-                .Capitalize => if inside { let _ = shown.push_scalar(c.c) } else { let _ = shown.push_scalar(nt.text.upper_of(c.c, dotted)) }
-                .None => { let _ = shown.push_scalar(c.c) }
-            }
-        }
-        inside = !blank
+        if change != .None { at = r.step(source, from, mut shown) }
+        if blank { t.text.push(" ") } else if change == .None { let _ = t.text.push_scalar(c.c) } else { t.text.push(shown.to_str() ?? "") }
         // One letter can become two.
-        let i: u64 = 0
-        while i < shown.len() {
-            let one = std.text.decode_char(shown, i)
-            t.spots.push(TextSpot { at: (t.text.len() + i).to_u32(), source: from.to_u32(), wide: one.c > 0xffff, joins: nt.text.unicode.extends(one.c), style: id, path, lift })
+        while i < t.text.len() {
+            let one = std.text.decode_char(t.text, i)
+            t.spots.push(TextSpot { at: i.to_u32(), source: from.to_u32(), wide: one.c > 0xffff, joins: nt.text.unicode.extends(one.c), style: id, path, lift })
             i += one.len
         }
-        t.text.push(shown)
     }
 }
 
 /// How many operations drawing takes: with one, opacity needs no layer.
-pub fn SvgText.runs(t: SvgText) -> u64 {
+pub fn SvgText.runs(t: SvgText, styles: nt.style.Styles) -> u64 {
     let n: u64 = 0
-    for p in t.pieces { if !p.hidden && !p.waits { n += p.shaped.runs.len() } }
+    for p in t.pieces { if !p.hidden && !p.waits { n += p.shaped.runs.len() * if text_shadow_of(styles, p.style) is .Some(_) { 2 } else { 1 } } }
     n
 }
 
@@ -981,22 +980,68 @@ priv fn draw_text(
         w.list.transform(matrix_from(small.then(own)))
         // Gradients and patterns stay where the element has them.
         let still = back.then(large)
-        for part in paint_order(styles, p.style) {
-            let pen: f32 = 0.0
-            for r in p.shaped.runs {
-                let font = smoothed(styles, p.style, r.font)
-                let glyphs = p.shaped.glyphs.view_of()[r.glyph_start..r.glyph_end]
-                let x = cut_lu(p.left) + pen
-                let y = cut_lu(p.top) + p.ascent
-                pen += r.width
-                if part == nt.css.kw.FILL && fill is .Some(ink) { w.list.letters(font, r.size, glyphs, x, y, ink, Inking { alpha, matrix: still }, .None) }
-                if part == nt.css.kw.STROKE && line is .Some(k) {
-                    let wide = Pen { width: k.pen.width * t.scale, cap: k.pen.cap, join: k.pen.join, miter: k.pen.miter, offset: k.pen.offset * t.scale, dashes: k.pen.dashes.clone() }
-                    for i in 0..wide.dashes.len() { wide.dashes[i] *= t.scale }
-                    w.list.letters(font, r.size, glyphs, x, y, k.ink, Inking { alpha, matrix: still }, .Some(wide))
+        // The shadows are of what is drawn first.
+        if text_shadow_of(styles, p.style) is .Some(all) {
+            let of_line = fill.is_none() || !fills_first(styles, p.style)
+            let y = cut_lu(p.top) + p.ascent
+            let wide: f32 = 0.0
+            for r in p.shaped.runs { wide += r.width }
+            for back in 0..entry_count(all) {
+                let .Some(s) = shadow_in(styles, p.style, entry(all, entry_count(all) - 1 - back)) else { continue }
+                if s.color.rgba & 0xff == 0 { continue }
+                let x = cut_lu(p.left)
+                if line is .Some(k) && of_line {
+                    let pen = scaled_pen(k.pen, t.scale)
+                    let room = 2.0 * t.scale * styles.font_of(p.style).size + pen.width * pen.miter
+                    // Letters of another color would be a little thinner or thicker.
+                    let ink = ColorF.of(s.color)
+                    ink.a = 1.0
+                    w.list.shadow_layer(s, RectF { x: x - room, y: y - room, w: wide + 2.0 * room, h: 2.0 * room })
+                    put_letters(mut w.list, styles, p, SvgInk { color: ink }, Inking {}, .Some(pen))
+                    w.list.restore()
+                    continue
+                }
+                for r in p.shaped.runs {
+                    let from = r.glyph_start
+                    let pen = x
+                    while from < r.glyph_end {
+                        let to = std.num.min(r.glyph_end, from + MAX_GLYPHS)
+                        w.list.shadow_glyphs(smoothed(styles, p.style, r.font), r.size, s, (to - from).to_u32())
+                        put_glyphs(mut w.list, p.shaped.glyphs.view_of()[from..to], pen, y)
+                        for i in from..to { pen += p.shaped.glyphs[i].advance }
+                        from = to
+                    }
+                    x += r.width
                 }
             }
         }
+        for part in paint_order(styles, p.style) {
+            if part == nt.css.kw.FILL && fill is .Some(ink) { put_letters(mut w.list, styles, p, ink, Inking { alpha, matrix: still }, .None) }
+            if part == nt.css.kw.STROKE && line is .Some(k) { put_letters(mut w.list, styles, p, k.ink, Inking { alpha, matrix: still }, .Some(scaled_pen(k.pen, t.scale))) }
+        }
         w.list.restore()
     }
+}
+
+priv fn put_letters(mut l: List, styles: nt.style.Styles, p: TextPiece, ink: SvgInk, by: Inking, pen: Option<view Pen>) {
+    let x = cut_lu(p.left)
+    for r in p.shaped.runs {
+        l.letters(smoothed(styles, p.style, r.font), r.size, p.shaped.glyphs.view_of()[r.glyph_start..r.glyph_end], x, cut_lu(p.top) + p.ascent, ink, by, pen)
+        x += r.width
+    }
+}
+
+priv fn scaled_pen(pen: Pen, scale: f32) -> Pen {
+    let dashes = pen.dashes.clone()
+    for i in 0..dashes.len() { dashes[i] *= scale }
+    Pen { width: pen.width * scale, cap: pen.cap, join: pen.join, miter: pen.miter, offset: pen.offset * scale, dashes }
+}
+
+/// Markers have no place in text.
+priv fn fills_first(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    for part in paint_order(styles, id) {
+        if part == nt.css.kw.FILL { return true }
+        if part == nt.css.kw.STROKE { return false }
+    }
+    true
 }

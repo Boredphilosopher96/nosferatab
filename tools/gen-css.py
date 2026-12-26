@@ -115,6 +115,10 @@ rest = {p["name"] for p in props} - set(aliases) - set(short) - set(FIRST)
 names = FIRST + sorted(rest, key=vendor) + short
 ident = {n: i + 2 for i, n in enumerate(names)}
 kw_id = {k: i + 1 for i, k in enumerate(keywords)}
+# What the grammar allows for properties that are one word.
+PLAIN_WORDS = {n: {w.strip() for w in right.split("|")} for n, right in (
+    line.split(": ", 1) for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines()
+    if re.fullmatch(r"[\w-]+: [\w-]+( \| [\w-]+)*", line))}
 for n in GROUP_OF:
     if n not in ident: raise SystemExit(f"{n} is not a property")
 
@@ -151,7 +155,9 @@ for n in names:
     kw_at.append(len(kws))
     if p.get("field_template") == "keyword":
         on = [w for flag, ws in p.get("runtime_enabled_keywords", {}).items() if flag not in OFF for w in ws]
-        kws += sorted({kw_id[k] for k in p.get("keywords", []) + on + MORE_KEYWORDS.get(n, [])})
+        words = {k for k in p.get("keywords", []) + on + MORE_KEYWORDS.get(n, [])}
+        # Some that Blink stores can't be written.
+        kws += sorted({kw_id[k] for k in words & PLAIN_WORDS.get(n, words)})
 link_at.append(len(links))
 kw_at.append(len(kws))
 

@@ -37,6 +37,8 @@ pub struct Listener {
     pub capture: bool
     pub once: bool
     pub passive: bool
+    /// Of the callback, from [[Js.hash]]. 0 until the target has so many listeners that it matters.
+    pub hash: u32 = 0
 }
 
 pub fn ListenerKind.is_handler(k: ListenerKind) -> bool { k == .Handler || k == .Attribute || k == .Idle }
@@ -128,6 +130,10 @@ pub struct Event {
 /// The listeners and event objects of one page.
 pub struct EventState {
     priv listeners: Map<Target, Vec<Listener>>
+    /// Targets with many listeners, whose callbacks all have hashes. The rest never pays for that.
+    priv crowded: Set<Target>
+    /// How many listeners of crowded targets share a name and a hash.
+    priv hashed: Map<(Target, nt.base.Atom, u32), u32>
     /// Look for targets that are gone when there are this many.
     priv sweep_at: u64
     /// How many nodes the document had freed at the last look.
@@ -154,7 +160,7 @@ pub fn EventState.new(mut names: nt.base.Atoms) -> EventState {
         (names.intern("animationiteration"), names.intern("webkitAnimationIteration"))
         (nt.base.names.WHEEL, names.intern("mousewheel"))
     ]
-    EventState { listeners: Map.new(), sweep_at: 256, swept_freed: 0, counts: Map.new(), last_listener: 0, events: [], free: [], legacy: move legacy, iteration: names.intern("animationiteration"), nobody: [], lenders: [] }
+    EventState { listeners: Map.new(), crowded: Set.new(), hashed: Map.new(), sweep_at: 256, swept_freed: 0, counts: Map.new(), last_listener: 0, events: [], free: [], legacy: move legacy, iteration: names.intern("animationiteration"), nobody: [], lenders: [] }
 }
 
 // Listeners
@@ -192,21 +198,66 @@ pub fn EventState.add(mut s: EventState, t: Target, listener: Listener) -> u32 {
     if !s.listeners.contains(t) { s.listeners.insert(t, Vec.with_capacity<Listener>(1)) }
     s.listeners.push_entry(t, l)
     count(mut s, l.name, true)
+    count_hash(mut s, t, l, true)
     l.id
 }
+
+/// Where a target's listener is. They stand in the order of their ids.
+priv fn index_of(list: [Listener], id: u32) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, list.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if list[mid].id < id { low = mid + 1 } else { high = mid }
+    }
+    if low < list.len() && list[low].id == id { .Some(low) } else { .None }
+}
+
+priv fn count_hash(mut s: EventState, t: Target, l: Listener, up: bool) {
+    if l.hash == 0 { return }
+    let key = (t, l.name, l.hash)
+    let now = s.hashed.get_cloned(key) ?? 0
+    if up { s.hashed.insert(key, now + 1) }
+    else if now <= 1 { let _ = s.hashed.remove(key) }
+    else { s.hashed.insert(key, now - 1) }
+}
+
+/// Whether a new listener here needs the hash of its callback, because comparing it with each of the
+/// others would take too long. Those come first: give each of [[EventState.crowd]] its hash.
+pub fn EventState.is_crowded(s: EventState, t: Target) -> bool { s.crowded.contains(t) }
+
+/// The listeners that need a hash now, when the target has just got many of them.
+pub fn EventState.crowd(mut s: EventState, t: Target) -> Vec<Listener> {
+    if s.crowded.contains(t) || s.listeners(t).len() < MANY { return [] }
+    s.crowded.insert(t)
+    [l for l in s.listeners(t) if !l.kind.is_handler()]
+}
+priv const MANY: u64 = 16
+
+/// Keeps what [[Js.hash]] says about a listener's callback.
+pub fn EventState.set_hash(mut s: EventState, t: Target, id: u32, hash: u32) {
+    let changed: Option<Listener> = .None
+    let _ = s.listeners.modify(t) { mut list =>
+        if index_of(list.view_of(), id) is .Some(i) {
+            list[i].hash = hash
+            changed = .Some(list[i])
+        }
+    }
+    if changed is .Some(l) { count_hash(mut s, t, l, true) }
+}
+
+/// Whether a crowded target may have a listener with this name and a callback with this hash.
+pub fn EventState.may_have(s: EventState, t: Target, name: nt.base.Atom, hash: u32) -> bool { hash == 0 || s.hashed.contains((t, name, hash)) }
 
 /// Removes a listener and returns it, so that its callback can be released.
 pub fn EventState.remove(mut s: EventState, t: Target, id: u32) -> Option<Listener> {
     let found: Option<Listener> = .None
     let _ = s.listeners.modify(t) { mut list =>
-        if list.find_index({ l => l.id == id }) is .Some(i) {
-            found = .Some(list[i])
-            list.retain({ l => l.id != id })
-        }
+        if index_of(list.view_of(), id) is .Some(i) { found = list.try_remove(i) }
     }
     if found is .Some(l) {
         count(mut s, l.name, false)
-        if s.listeners(t).is_empty() { let _ = s.listeners.remove(t) }
+        count_hash(mut s, t, l, false)
+        if s.listeners(t).is_empty() { s.forget(t) }
     }
     found
 }
@@ -245,19 +296,32 @@ pub fn EventState.replace_callback(mut s: EventState, t: Target, id: u32, callba
 /// Forgets a target that is gone. Its callbacks died with its wrapper.
 pub fn EventState.forget(mut s: EventState, t: Target) {
     match move s.listeners.remove(t) {
-        .Some(list) => { for l in list { count(mut s, l.name, false) } }
+        .Some(list) => {
+            for l in list {
+                count(mut s, l.name, false)
+                count_hash(mut s, t, l, false)
+            }
+        }
         .None => {}
     }
+    if !s.crowded.is_empty() { let _ = s.crowded.remove(t) }
+}
+
+/// The same for one that goes to another page with its wrapper and them.
+pub fn EventState.take_target(mut s: EventState, t: Target) -> Vec<Listener> {
+    let out = [l for l in s.listeners(t)]
+    if !out.is_empty() { s.forget(t) }
+    out
 }
 
 /// Takes all listeners of the window and of the nodes in the document, as `document.open` does.
-pub fn EventState.take_document(mut s: EventState, d: nt.dom.Doc) -> Vec<Value> {
+pub fn EventState.take_document(mut s: EventState, d: nt.dom.Doc, top: nt.base.NodeId) -> Vec<Value> {
     let gone: Vec<Target> = []
     for t in s.listeners.keys_view() {
         match t {
-            .Window => gone.push(t)
+            .Window => if top == nt.dom.ROOT { gone.push(t) }
             .Node { node } => {
-                if d.resolve(node) is .Some(n) { if n == nt.dom.ROOT || d.node(n).flags & nt.dom.CONNECTED != 0 { gone.push(t) } }
+                if d.resolve(node) is .Some(n) { if n == top || d.group_root(n) == top { gone.push(t) } }
             }
             _ => {}
         }
@@ -334,6 +398,28 @@ pub fn EventState.done(mut s: EventState, id: u32) {
 /// V8 has collected the event's wrappers.
 pub fn EventState.free_event(mut s: EventState, id: u32) {
     if id.to_u64() < s.events.len() { release(mut s, id) }
+}
+
+/// An event on its way to another page. Names of attributes mean the same everywhere.
+pub struct Carried { interface: u32, init: Init, trusted: bool, initialized: bool, canceled: bool, time: f64, pub fields: Vec<Field> }
+
+/// Takes out what an event is made of. Nothing for one that is on its way to listeners.
+pub fn EventState.lift(mut s: EventState, id: u32) -> Option<Carried> {
+    let at = id.to_u64()
+    if at >= s.events.len() || !s.events[at].used || s.events[at].dispatching { return .None }
+    let fields = std.mem.take(mut s.events[at].fields)
+    .Some(Carried { interface: s.events[at].interface, init: s.events[at].init, trusted: s.events[at].trusted, initialized: s.events[at].initialized, canceled: s.events[at].canceled, time: s.events[at].time, fields })
+}
+
+pub fn EventState.land(mut s: EventState, name: nt.base.Atom, move e: Carried) -> u32 {
+    let id = s.create(e.interface, name, e.init, e.time)
+    let at = id.to_u64()
+    s.events[at].trusted = e.trusted
+    s.events[at].initialized = e.initialized
+    s.events[at].canceled = e.canceled
+    s.events[at].wrapped = true
+    s.events[at].fields = std.mem.take(mut e.fields)
+    id
 }
 
 pub fn EventState.live_events(s: EventState) -> u64 { s.events.len() - s.free.len() }
@@ -474,7 +560,7 @@ pub fn EventState.next_call(mut s: EventState, mut w: Walk) -> Option<Hit> {
             while i < list.len() && list[i].id != id { i += 1 }
             if i >= list.len() {
                 // Those before it left, or it did.
-                let .Some(found) = list.find_index({ l => l.id == id }) else { continue }
+                let .Some(found) = index_of(list, id) else { continue }
                 i = found
             }
             let listener = list[i]

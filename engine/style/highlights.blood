@@ -27,9 +27,10 @@ fn Styles.highlight_parent(mut s: Styles, own: nt.base.StyleId, up: Option<nt.ba
     // Blink keeps these two in the font.
     text.letter_spacing = mine.letter_spacing
     text.word_spacing = mine.word_spacing
+    text.dark = mine.dark
     if !colored { text.color = mine.color }
     let rare = s.rare_inherited_of(up ?? INITIAL).to_owned()
-    for raw in [nt.css.prop.WRITING_MODE, nt.css.prop.FORCED_COLOR_ADJUST] {
+    for raw in [nt.css.prop.WRITING_MODE, nt.css.prop.FORCED_COLOR_ADJUST, nt.css.prop.COLOR_SCHEME] {
         match s.rare_inherited_of(own).get(raw) {
             .Some(v) => rare.set(nt.css.PropId { raw }, v.to_owned())
             .None => rare.unset(nt.css.PropId { raw })
@@ -50,4 +51,112 @@ fn Engine.color_set(e: Engine, above: bool) -> bool {
         .Kw(k) => k.raw != nt.css.kw.CURRENTCOLOR
         _ => true
     }
+}
+
+/// How a highlight looks on the text of one element. HighlightStyleUtils::HighlightPseudoStyle in Blink.
+@derive(Copy, Eq, Show)
+pub struct Light {
+    /// `None` without a rule for it.
+    pub style: Option<nt.base.StyleId>
+    /// It has a color other than `currentcolor`.
+    pub colored: bool
+    /// The page chose its color or background, so the browser's own colors don't count. Blink's HasAuthorHighlightColors.
+    pub paired: bool
+}
+
+pub const PLAIN_LIGHT: Light = Light { style: .None, colored: false, paired: false }
+
+/// Whether the argument of a pseudo-element is the one asked for, as `*` is for each highlight.
+fn Engine.is_asked(e: Engine, arg: nt.base.Atom) -> bool { arg == e.asked_arg || e.asked == .Highlight && arg == e.any_name }
+
+/// Whether any rule is about the pseudo-element.
+fn Engine.has_rules_for(e: Engine, kind: nt.css.Pseudo) -> bool {
+    for r in e.ua.unseen_entries() { if r.pseudo == kind { return true } }
+    for r in e.author.unseen_entries() { if r.pseudo == kind { return true } }
+    for scope in e.scopes { for r in scope.unseen_entries() { if r.pseudo == kind { return true } } }
+    false
+}
+
+/// The highlight `kind(arg)` on the text of `node`. The page's styles must be up to date. `known` keeps
+/// what was found for its ancestors, by node, for the next question about the same highlight.
+pub fn Styles.light_of(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, node: nt.base.NodeId, kind: nt.css.Pseudo, arg: nt.base.Atom
+    mut known: std.Map<u32, Light>
+) -> Light needs { nt.text.Shaper } {
+    if known.lookup(node.raw) is .Some(l) { return l }
+    if !s.engine.has_rules_for(kind) { return PLAIN_LIGHT }
+    let path: Vec<nt.base.NodeId> = []
+    let up = node
+    while up != nt.dom.ROOT && !up.is_none() {
+        path.push(up)
+        up = doc.parent_or_host(up)
+    }
+    let ledger = nt.base.Ledger.new()
+    let m = nt.css.Matcher.new(doc, names, states, s.engine.quirks)
+    let ancestors = nt.css.Ancestors.new()
+    s.engine.asked = kind
+    s.engine.asked_arg = arg
+    defer { s.engine.asked = .None }
+    let light = PLAIN_LIGHT
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let n = path[i]
+        if known.lookup(n.raw) is .Some(l) { light = l } else {
+            if doc.kind(n) == .Element {
+                match_rules(mut s.engine, mut m, ancestors, doc, names, n, tree_of(doc, n), 0)
+                s.drop_unmet(doc, names, n, true)
+                if s.engine.has_match(kind) { light = s.light_from(doc, names, mut ledger, n, kind, light) }
+            }
+            let _ = known.insert(n.raw, light)
+        }
+        if i > 0 { ancestors.push(doc, names, n) }
+    }
+    light
+}
+
+/// The highlight that the matched rules make on `node`, with `above` on its parent.
+fn Styles.light_from(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, node: nt.base.NodeId, kind: nt.css.Pseudo, above: Light
+) -> Light needs { nt.text.Shaper } {
+    collect_sources(mut s.engine, kind, 0, 0)
+    if s.engine.uses_container_units { s.engine.env.container = s.container_base(doc, node) }
+    let who = Who { node, tag: nt.base.Atom.none(), pseudo: kind }
+    let up = above.style
+    let colored = above.colored
+    let id = s.of(node)
+    loop {
+        let parent = s.highlight_parent(id, up, colored)
+        let own = compute_new(mut s, doc, names, mut ledger, who, Above { parent, after: parent, turns: .Keep, is_root: false }, .None, .None)
+        let sets = s.engine.color_set(colored)
+        // `currentcolor` is the color of the element, whatever the highlight above has.
+        let again = colored && !sets
+        colored = sets
+        if !again { return Light { style: .Some(own), colored, paired: above.paired || s.engine.sets_colors() } }
+    }
+}
+
+/// Whether a rule of the page set one of the colors that are a pair in the last cascade.
+priv fn Engine.sets_colors(e: Engine) -> bool {
+    for raw in [nt.css.prop.COLOR, nt.css.prop.BACKGROUND_COLOR] {
+        let .Some(w) = e.cascade.winner(nt.css.PropId { raw }) else { continue }
+        if e.cascade.sources[w.source.to_u64()].origin != AUTHOR { continue }
+        let .Value(row) = e.cascade.item(e.blocks, w).set else { return true }
+        // Rolled back to the browser's own.
+        if e.blocks[e.cascade.sources[w.source.to_u64()].block.to_u64()].values[row.to_u64()].value is .Wide(k) && k is .Revert | .RevertLayer { continue }
+        return true
+    }
+    false
+}
+
+/// Whether text with this style can be selected. ComputedStyle::IsSelectable.
+pub fn Styles.is_selectable(s: Styles, id: nt.base.StyleId) -> bool {
+    !(s.rare_inherited_of(id).get(nt.css.prop.USER_SELECT) is .Some(v) && v.is_kw(nt.css.kw.NONE))
+}
+
+/// The width of a space, which stands for the end of a selected line.
+pub fn Styles.space_width(mut s: Styles, id: nt.base.StyleId) -> f32 needs { nt.text.Shaper } {
+    let font = s.font_of(id).to_owned()
+    let rare = s.rare_inherited_of(id).to_owned()
+    metrics_of(mut s.text, font, rare).space_width
 }
