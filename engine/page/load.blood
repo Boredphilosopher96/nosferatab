@@ -120,6 +120,7 @@ priv fn step(mut p: Page) -> Progress {
     p.ledger = move ledger
     settle(mut p, true)
     count(mut p.times.parse, start)
+    if p.is_recording() { p.did(.Parse { url: recorded_url(p.url.href()) }, start) }
     match got {
         .Ok(.Script { node, line }) => {
             p.open_scripts += 1
@@ -199,9 +200,10 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             }
             let at = node
             while !at.is_none() {
+                forget_offset(mut p, at)
                 let name = p.doc.node(at).name
                 if name == nt.base.names.STYLE || name == nt.base.names.LINK {
-                    p.styles.drop_sheet(at)
+                    drop_sheet(mut p, at)
                     cancel_sheets(mut p, at)
                 }
                 at = p.doc.next_in(at, node)
@@ -212,11 +214,13 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             if nt.dom.is_handler_name(name) { p.now.push(.Handler { node: p.doc.handle(node), name }) }
             let n = p.doc.node(node)
             image_changed(mut p, node, n.parent, .Some(name))
+            canvas_changed(mut p, node, name)
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
             if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
             if n.name == nt.base.names.SCRIPT && name == nt.base.names.SRC && !from_parser { queue_script(mut p, node) }
             if n.name == nt.base.names.BASE { find_base(mut p) }
+            if n.name == nt.base.names.META && (name == nt.base.names.NAME || name == nt.base.names.CONTENT) { read_policy(mut p, node) }
         }
         .HandlerSet { node, name } => { p.now.push(.Handler { node: p.doc.handle(node), name }) }
         .TextSet { node } => { refresh_parent(mut p, p.doc.node(node).parent) }
@@ -233,6 +237,7 @@ priv fn connected(mut p: Page, node: nt.base.NodeId, from_parser: bool) {
     if n.name == nt.base.names.STYLE { refresh_style(mut p, node) }
     else if n.name == nt.base.names.LINK { refresh_link(mut p, node) }
     else if n.name == nt.base.names.BASE { find_base(mut p) }
+    else if n.name == nt.base.names.META { read_policy(mut p, node) }
     else if n.name == nt.base.names.SCRIPT {
         // The parser hands its own scripts out through `Progress.Script`.
         if !from_parser { queue_script(mut p, node) }
@@ -270,7 +275,7 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
     }
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
-        p.styles.drop_sheet(node)
+        drop_sheet(mut p, node)
         return
     }
     let text = ""
@@ -284,11 +289,21 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
 }
 
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
+    p.cssom.forget(node)
     p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
+    note_wanted(mut p)
+    p.invalidate(.Style)
+}
+
+priv fn drop_sheet(mut p: Page, node: nt.base.NodeId) {
+    p.cssom.forget(node)
+    p.styles.drop_sheet(node)
+}
+
+priv fn note_wanted(mut p: Page) {
     for w in p.styles.take_wanted() {
         p.ledger.note(.Css, .Visual, match w.kind { .Import => "css.import" }, w.owner)
     }
-    p.invalidate(.Style)
 }
 
 /// Requests the sheet of a `link` element when it asks for one.
@@ -305,10 +320,32 @@ priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
     let href = attr_or_empty(p, node, nt.base.names.HREF)
     let disabled = p.doc.attr(node, nt.base.names.DISABLED).is_some()
     if !sheet || alternate || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
-        p.styles.drop_sheet(node)
+        drop_sheet(mut p, node)
         return
     }
     let _id = ask(mut p, href, .Style, p.doc.handle(node), .Sheet)
+}
+
+/// https://html.spec.whatwg.org/#meta-referrer. Chromium also knows the words of an old draft.
+priv fn read_policy(mut p: Page, node: nt.base.NodeId) {
+    if !attr_or_empty(p, node, nt.base.names.NAME).eq_ignore_ascii_case("referrer") { return }
+    let word = std.text.ascii_lower_str(attr_or_empty(p, node, nt.base.names.CONTENT).trim())
+    let found: Option<nt.net.ReferrerPolicy> = match word {
+        "never" => .Some(.NoReferrer)
+        "always" => .Some(.UnsafeUrl)
+        "default" => .Some(.StrictOriginWhenCrossOrigin)
+        "origin-when-crossorigin" => .Some(.OriginWhenCrossOrigin)
+        _ => nt.net.ReferrerPolicy.parse(word)
+    }
+    if found is .Some(policy) { p.policy = policy }
+}
+
+/// The policy for what `node` asks for: its own, or the document's.
+pub fn Page.policy_of(p: Page, node: nt.base.NodeId) -> nt.net.ReferrerPolicy {
+    for word in std.text.split_whitespace(attr_or_empty(p, node, nt.base.names.REL)) {
+        if word.eq_ignore_ascii_case("noreferrer") { return .NoReferrer }
+    }
+    nt.net.ReferrerPolicy.parse(attr_or_empty(p, node, nt.base.names.REFERRERPOLICY)) ?? p.policy
 }
 
 /// The first `base` element with a usable `href` decides.
@@ -339,8 +376,10 @@ priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.N
     // A URL that doesn't parse fails like a file that isn't there.
     let full = nt.net.Url.parse(url, .Some(p.base_url.clone())) ?? missing_url()
     let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.url)
+    ask.policy = p.policy
     let crossorigin: Option<str> = .None
     if p.doc.resolve(node) is .Some(n) {
+        ask.policy = p.policy_of(n)
         if p.doc.attr(n, nt.base.names.CROSSORIGIN) is .Some(v) { crossorigin = .Some(v.to_owned()) }
     }
     if crossorigin is .Some(c) {
@@ -361,6 +400,25 @@ pub fn Page.start(mut p: Page, move ask: nt.net.Ask) -> nt.net.RequestId {
         match std.mem.replace(mut slot, .None) { .Some(a) => s.start(a), .None => nt.net.RequestId { raw: 0 } }
     }
     id ?? nt.net.RequestId { raw: 0 }
+}
+
+/// Gives up on a request of [[Page.start]].
+pub fn Page.cancel(mut p: Page, id: nt.net.RequestId) { let _ = p.net.with({ mut s => s.cancel(id) }) }
+
+/// Opens a WebSocket in this page's name.
+pub fn Page.connect(mut p: Page, url: nt.net.Url, protocols: Vec<str>, random: [u8; 32]) -> nt.net.RequestId {
+    let ask = Option.Some(nt.net.Connect { url: url.clone(), protocols: protocols.clone(), owner: p.net_owner, from: p.url.clone(), random })
+    let id = p.network().with() { mut s =>
+        match std.mem.replace(mut ask, .None) { .Some(a) => s.connect(a), .None => nt.net.RequestId { raw: 0 } }
+    }
+    id ?? nt.net.RequestId { raw: 0 }
+}
+
+/// Answers requests for the `blob:` address `url` with `bytes`, for as long as the page lives.
+pub fn Page.keep_blob(mut p: Page, url: view str, mime: view str, move bytes: Vec<u8>) {
+    let owner = p.net_owner
+    let blob = Option.Some(nt.net.Blob { url: url.to_owned(), mime: mime.to_owned(), bytes: move bytes, owner })
+    let _ = p.network().with({ mut s => if std.mem.replace(mut blob, .None) is .Some(b) { s.keep_blob(b) } })
 }
 
 /// The session of the page's browser context. A page that joined none gets one of its own.
@@ -399,11 +457,11 @@ priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
 
 /// Sends new requests and queues what has arrived, without waiting. Answers whether anything got
 /// further. Call it when no task is ready.
-pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } { p.wait(0) }
+pub fn Page.pump(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } { p.wait(0) }
 
 /// Like [[Page.pump]], but waits up to `wait_ns` for the network when nothing has arrived.
-pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
-    let chose = choose_images(mut p)
+pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let chose = p.find_images()
     if p.net.raw == 0 { return chose }
     let start = std.perf.now_ns()
     let owner = p.net_owner
@@ -417,9 +475,12 @@ pub fn Page.wait(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.
     for n in move news {
         match move n {
             .Loaded { id, head, body } => { finish(mut p, id, .Some(head), move body) }
-            .Failed { id, reason: _, detail: _ } => { finish(mut p, id, .None, []) }
-            // Only scripts ask for pieces, and `nt.script` takes those itself.
-            .Began { .. } | .Piece { .. } | .Ended { .. } => {}
+            .Failed { id, reason, detail } => {
+                if p.pending.find_index({ x => x.id == id }).is_some() { finish(mut p, id, .None, []) }
+                else { p.later.push(.Answer { news: .Failed { id, reason, detail } }) }
+            }
+            // Only scripts ask for pieces.
+            other => { p.later.push(.Answer { news: move other }) }
         }
     }
     true
@@ -469,7 +530,7 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
 }
 
 priv fn sheet_done(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, ok: bool) {
-    if !ok { p.styles.drop_sheet(node) }
+    if !ok { drop_sheet(mut p, node) }
     let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
     p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
 }
@@ -489,7 +550,7 @@ priv fn is_usable(mut p: Page, job: Pending, h: nt.net.Head) -> bool {
         .Script => good && !(mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime == "text/csv")
             && (!strict || is_script_type(mime))
         .Module => good && (is_script_type(mime) || mime == "application/json" || mime == "text/css" || mime == "application/wasm")
-        .Font | .Fetch | .Other | .Media => good
+        .Font | .Fetch | .Other | .Media | .WebSocket => good
         .Image | .Document => true
     }
 }
@@ -557,7 +618,7 @@ pub fn Page.sheets_pending(p: Page) -> bool {
     false
 }
 
-/// Requests whose answers this page still waits for, not counting streams that are open for good.
+/// Requests that this page still waits for, not counting server-sent events that are open for good.
 pub fn Page.awaited(p: Page) -> u64 {
     let owner = p.net_owner
     p.net.with({ mut s => s.awaited(owner) }) ?? 0

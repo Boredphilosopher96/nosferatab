@@ -13,9 +13,10 @@
 # the same, so merging main into the branch doesn't lose the pass. The merge message records it. A macOS
 # job that failed always stops the merge, also on an earlier commit when macOS has not passed since.
 #
-# --direct merges without the queue. It is for a queue that is broken, for a broken main, and for changes
-# to the queue itself, and only when the coordinator says so. It tests the branch with the newest main in
-# a separate checkout here, merges, and waits until Linux is green on main.
+# --direct merges without the queue, and so spoils the round that the queue is testing. It is for a
+# queue that is broken, for a broken main, and for changes to the queue itself, and only when the
+# coordinator says so. It tests the branch with the newest main in a separate checkout here, merges, and
+# waits until Linux is green on main.
 #
 # The branch gets no new commits, so running this again keeps its CI results and its place in the queue
 # for a macOS runner. Your checkout stays as it is.
@@ -32,6 +33,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --squash) method=squash; shift ;;
     --direct) direct=1; shift ;;
+    --queue) shift ;; # What happens anyway.
     --mac-tested) mac=${2:?name the commit that passed on the Mac}; shift 2 ;;
     *) stop "unknown option $1" ;;
   esac
@@ -128,6 +130,11 @@ passes() {
     sleep 20
   done
 }
+# Gets in line and starts the queue. A round that is under way goes on, and one more waits behind it.
+join() {
+  gh api "$api/issues/$number/labels" -f 'labels[]=queue' --silent
+  gh api "$api/actions/workflows/queue.yml/dispatches" -f ref=main --silent
+}
 # The queue lives on GitHub. This joins it and waits for the outcome.
 queue() {
   local pr state idle=0 kicked='' runs body
@@ -140,7 +147,7 @@ queue() {
     fi
   fi
   if [ $method = squash ]; then gh api "$api/issues/$number/labels" -f 'labels[]=squash' --silent; fi
-  gh api "$api/issues/$number/labels" -f 'labels[]=queue' --silent
+  join
   say "#$number is in line"
   while :; do
     sleep 15
@@ -159,7 +166,7 @@ queue() {
     [ -z "$kicked" ] || stop "the queue is broken: #$number waits and nothing runs. Tell the coordinator, who can allow --direct. See https://github.com/$repo/actions/workflows/queue.yml"
     say "the queue stands still, so starting it again"
     gh api -X DELETE "$api/issues/$number/labels/queue" --silent
-    gh api "$api/issues/$number/labels" -f 'labels[]=queue' --silent
+    join
     kicked=1 idle=0
   done
 }
