@@ -195,7 +195,7 @@ if (opt.replay) { const found = await check(JSON.parse(readFileSync(opt.replay, 
     if (count % 100 === 99) console.log(`${count + 1} pages, ${same.compared} comparisons`)
     if (!found) continue
     seen.set(found.kind, (seen.get(found.kind) ?? 0) + 1)
-    if (seen.get(found.kind) > 1) continue
+    if (seen.get(found.kind) > 1) { console.log(`seed ${seed}: ${found.kind} again, ${found.detail.split('\n')[0]}`); writeFileSync(path.join(opt.out, `${seed}.json`), JSON.stringify(c)); continue }
     const small = await shrink(c, found), last = await check(small, false)
     writeFileSync(path.join(opt.out, `${seed}.json`), JSON.stringify(small))
     console.log(`\nseed ${seed}: ${last?.kind} (${path.join(opt.out, `${seed}.json`)})\n${last?.detail ?? found.detail}\n${show(small)}`)
