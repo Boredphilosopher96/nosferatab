@@ -1,0 +1,434 @@
+/// Fingers on a touch screen: their pointer and touch events, scrolling, and the mouse events and click
+/// after a tap. After Blink's pointer_event_manager.cc, touch_event_manager.cc and gesture_manager.cc,
+/// and ui/events/gesture_detection. The sequences in the tests were recorded in Chromium.
+///
+/// A lifted finger doesn't throw the page, and two of them don't zoom it.
+namespace nt.script
+
+@derive(Copy, Eq, Show)
+pub enum TouchKind { Start, Move, End, Cancel }
+
+/// One finger as a driver tells it. `x` and `y` are CSS px in the window.
+@derive(Copy)
+pub struct Finger {
+    pub x: f64
+    pub y: f64
+    pub radius_x: f64
+    pub radius_y: f64
+    pub rotation: f64
+    pub force: f64
+    pub tilt_x: f64
+    pub tilt_y: f64
+    pub twist: f64
+    pub tangential: f64
+    pub id: Option<f64>
+}
+
+/// How far a finger may stray and still tap, in px of the screen. ViewConfiguration::GetScaledTouchSlop.
+priv const SLOP: f64 = 15.0
+/// The time and the distance between the taps of a double tap.
+priv const DOUBLE_TAP: u64 = 300_000_000
+priv const DOUBLE_TAP_SLOP: f64 = 100.0
+
+const TOUCHES: u32 = field_key(TOUCH_EVENT, "touches")
+const TARGET_TOUCHES: u32 = field_key(TOUCH_EVENT, "targetTouches")
+const CHANGED_TOUCHES: u32 = field_key(TOUCH_EVENT, "changedTouches")
+const TOUCH_ALT: u32 = field_key(TOUCH_EVENT, "altKey")
+const TOUCH_CTRL: u32 = field_key(TOUCH_EVENT, "ctrlKey")
+const TOUCH_META: u32 = field_key(TOUCH_EVENT, "metaKey")
+const TOUCH_SHIFT: u32 = field_key(TOUCH_EVENT, "shiftKey")
+
+/// All fingers for `Start` and `Move`. `End` lifts those that it names, or all. Answers why it can't.
+pub fn touch(h: Host, kind: TouchKind, points: [Finger], modifiers: u32) -> Option<str> needs { Js, nt.text.Shaper } {
+    if (kind == .Start || kind == .Move) && points.is_empty() { return .Some("TouchStart and TouchMove must have at least one touch point.") }
+    if kind == .Cancel && !points.is_empty() { return .Some("TouchCancel must not have any touch points.") }
+    let keyed: u64 = 0
+    for f in points { if f.id.is_some() { keyed += 1 } }
+    if keyed != 0 && keyed != points.len() { return .Some("All or none of the provided TouchPoints must supply ids.") }
+    let down = h.page.with({ mut p => [f.key for f in p.input.touching.fingers] }) ?? []
+    let given: Vec<(f64, Finger)> = []
+    for i in 0..points.len() { given.push((points[i].id ?? i.to_f64(), points[i])) }
+    if kind != .Start && (down.is_empty() || given.any({ g => !down.contains(g.0) })) { return .Some("Must send a TouchStart first to start a new touch.") }
+    match kind {
+        .Start => { for g in given { if !down.contains(g.0) { put_down(h, g.0, g.1, modifiers) } } }
+        .Move => move_fingers(h, given, modifiers)
+        .End => { for key in down { if given.is_empty() || given.any({ g => g.0 == key }) { lift_finger(h, key, modifiers) } } }
+        .Cancel => cancel_fingers(h, modifiers)
+    }
+    .None
+}
+
+priv fn fingers(h: Host) -> Vec<nt.page.Finger> { h.page.with({ mut p => p.input.touching.fingers.clone() }) ?? [] }
+
+priv fn finger_of(h: Host, key: f64) -> Option<nt.page.Finger> {
+    for f in fingers(h) { if f.key == key { return .Some(f) } }
+    .None
+}
+
+/// Changes what is kept of a finger, if it is still down.
+priv fn change_finger(h: Host, key: f64, change: (mut nt.page.Finger) -> ()) {
+    let _ = h.page.with({ mut p => for f in mut p.input.touching.fingers { if f.key == key { change(mut f) } } })
+}
+
+/// Where the pointer of a finger is, pressed or not.
+priv fn at_finger(f: nt.page.Finger, pressed: bool, modifiers: u32) -> At {
+    let contact = Contact { pointer: f.pointer, is_primary: f.is_primary, width: 1.0, height: 1.0, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0, tangential: 0.0 }
+    if pressed {
+        contact = Contact {
+            width: f.radius_x * 2.0, height: f.radius_y * 2.0, pressure: f.force, tilt_x: f.tilt_x, tilt_y: f.tilt_y, twist: f.twist, tangential: f.tangential, ..contact
+        }
+    }
+    At { x: f.x, y: f.y, dx: 0.0, dy: 0.0, buttons: if pressed { 1 } else { 0 }, modifiers, contact: .Some(contact) }
+}
+
+priv fn put_down(h: Host, key: f64, given: Finger, modifiers: u32) needs { Js, nt.text.Shaper } {
+    let made = h.page.with() { mut p =>
+        let target = ref_of(p, p.element_at(given.x, given.y))
+        let t = p.input.touching
+        let first = t.fingers.is_empty()
+        if first {
+            p.input.touching.from = (given.x, given.y)
+            p.input.touching.strayed = false
+            p.input.touching.many = false
+            p.input.touching.refused = false
+            p.input.touching.settled = false
+            p.input.touching.scrolls = false
+            p.input.touching.silenced = false
+        } else { p.input.touching.many = true }
+        p.input.touching.last_pointer += 1
+        // An identifier that scripts can tell apart, whatever the driver chose.
+        let f = nt.page.Finger {
+            key, id: to_long(key), pointer: p.input.touching.last_pointer, is_primary: first, target, over: no_node(), wants_capture: target, captured: no_node()
+            x: given.x, y: given.y, radius_x: given.radius_x, radius_y: given.radius_y, rotation: given.rotation, force: given.force.to_f32().to_f64()
+            tilt_x: given.tilt_x, tilt_y: given.tilt_y, twist: given.twist, tangential: given.tangential
+        }
+        p.input.touching.fingers.push(f)
+        f
+    }
+    let .Some(f) = made else { return }
+    let at = at_finger(f, true, modifiers)
+    cross_finger(h, key, f.target, at, 0)
+    let canceled = fire_at(h, as_target(f.target), "pointerdown", .Pointer, at, 0, 0, .None, TRAVELS)
+    if canceled { let _ = h.page.with({ mut p => p.input.touching.silenced = true }) }
+    if fire_touch(h, "touchstart", f.target, fingers(h), [f], true, modifiers) { let _ = h.page.with({ mut p => p.input.touching.refused = true }) }
+}
+
+/// Tells elements that the pointer of a finger left and entered. `cross` for the mouse has the rest.
+priv fn cross_finger(h: Host, key: f64, to: nt.base.NodeRef, at: At, button: i32) needs { Js } {
+    let paths = h.page.with() { mut p =>
+        let from = no_node()
+        for f in mut p.input.touching.fingers {
+            if f.key != key { continue }
+            from = f.over
+            f.over = to
+        }
+        boundary(p, from, to)
+    }
+    if paths is .Some(.Some(b)) { tell_boundary(h, b, to, .Pointer, at, button) }
+}
+
+/// [[settle_capture]] for a finger.
+priv fn settle_finger(h: Host, key: f64, at: At, button: i32) needs { Js } {
+    let change = h.page.with() { mut p =>
+        for f in mut p.input.touching.fingers {
+            if f.key != key || f.wants_capture == f.captured { continue }
+            let old = f.captured
+            f.captured = f.wants_capture
+            return Option.Some((old, f.captured))
+        }
+        Option.None
+    }
+    let .Some(.Some(c)) = change else { return }
+    let still = At { dx: 0.0, dy: 0.0, ..at }
+    let init = Init { bubbles: true, cancelable: false, composed: true }
+    let _ = fire_at(h, as_target(live(h, c.0)), "lostpointercapture", .Pointer, still, button, 0, .None, init)
+    let new = live(h, c.1)
+    if !new.node.is_none() { cross_finger(h, key, new, still, button) }
+    let _ = fire_at(h, as_target(new), "gotpointercapture", .Pointer, still, button, 0, .None, init)
+}
+
+priv fn live(h: Host, n: nt.base.NodeRef) -> nt.base.NodeRef { if h.page.with({ mut p => p.connected(n).is_some() }) == .Some(true) { n } else { no_node() } }
+
+/// What the pointer of a finger is on: what captured it, or what is below it.
+priv fn under_finger(h: Host, key: f64) -> nt.base.NodeRef needs { nt.text.Shaper } {
+    h.page.with() { mut p =>
+        for f in p.input.touching.fingers.clone() {
+            if f.key != key { continue }
+            return ref_of(p, p.connected(f.captured) ?? p.element_at(f.x, f.y))
+        }
+        no_node()
+    } ?? no_node()
+}
+
+priv fn move_fingers(h: Host, given: [(f64, Finger)], modifiers: u32) needs { Js, nt.text.Shaper } {
+    let changed: Vec<f64> = []
+    let step: (f64, f64) = (0.0, 0.0)
+    let is_pointer = h.page.with({ mut p => !p.input.touching.scrolls }) ?? false
+    for (key, to) in given {
+        let .Some(old) = finger_of(h, key) else { continue }
+        if old.x == to.x && old.y == to.y && old.force == to.force.to_f32().to_f64() && old.radius_x == to.radius_x && old.radius_y == to.radius_y && old.rotation == to.rotation { continue }
+        changed.push(key)
+        change_finger(h, key) { mut f =>
+            f.x = to.x
+            f.y = to.y
+            f.radius_x = to.radius_x
+            f.radius_y = to.radius_y
+            f.rotation = to.rotation
+            f.force = to.force.to_f32().to_f64()
+            f.tilt_x = to.tilt_x
+            f.tilt_y = to.tilt_y
+            f.twist = to.twist
+            f.tangential = to.tangential
+        }
+        step = (to.x - old.x, to.y - old.y)
+        if !is_pointer { continue }
+        let .Some(now) = finger_of(h, key) else { continue }
+        let at = At { dx: to.x.floor() - old.x.floor(), dy: to.y.floor() - old.y.floor(), ..at_finger(now, true, modifiers) }
+        settle_finger(h, key, at, -1)
+        let target = under_finger(h, key)
+        cross_finger(h, key, target, at, -1)
+        let _ = fire_at(h, as_target(target), "pointermove", .Pointer, at, -1, 0, .None, TRAVELS)
+    }
+    if changed.is_empty() { return }
+    let all = fingers(h)
+    let state = h.page.with() { mut p =>
+        let slop = SLOP / p.zoom()
+        let far = p.input.touching.strayed
+        for f in all { if changed.contains(f.key) && !p.input.touching.many { far = far || distance((f.x, f.y), p.input.touching.from) > slop } }
+        p.input.touching.strayed = far
+        let t = p.input.touching
+        (far, t.many, t.refused, t.settled, t.scrolls)
+    }
+    let .Some((strayed, many, refused, settled, scrolls)) = state else { return }
+    // Such small moves are kept from scripts, which may take them for the end of a tap.
+    if !strayed && !many && !refused { return }
+    if scrolls { if all.len() > 0 { scroll_finger(h, all[0].target, step) } }
+    let canceled = false
+    let told: Vec<nt.base.NodeRef> = []
+    for f in all {
+        if !changed.contains(f.key) || told.contains(f.target) { continue }
+        told.push(f.target)
+        let own = [x for x in all if changed.contains(x.key) && x.target == f.target]
+        canceled = fire_touch(h, "touchmove", f.target, all, own, !settled, modifiers) || canceled
+    }
+    if refused || scrolls { return }
+    if canceled {
+        if all.len() > 0 { let _ = h.page.with({ mut p => p.input.touching.from = (all[0].x, all[0].y) }) }
+        return
+    }
+    let _ = h.page.with({ mut p => p.input.touching.settled = true })
+    if many {
+        note(h, "input.pinch", all[0].target)
+        return
+    }
+    begin_scroll(h, all[0], modifiers)
+}
+
+priv fn distance(a: (f64, f64), b: (f64, f64)) -> f64 { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
+
+/// The browser takes the finger over from scripts, unless `touch-action` forbids it.
+priv fn begin_scroll(h: Host, f: nt.page.Finger, modifiers: u32) needs { Js, nt.text.Shaper } {
+    let begun = h.page.with() { mut p =>
+        let from = p.input.touching.from
+        let (dx, dy) = (f.x - from.0, f.y - from.1)
+        let (by_x, by_y) = panning(mut p, p.connected(f.target) ?? nt.base.NodeId.none())
+        if !(if dx.abs() > dy.abs() { by_x } else { by_y }) { return Option.None }
+        p.input.touching.scrolls = true
+        let far = std.num.max((dx * dx + dy * dy).sqrt(), 0.001)
+        let part = std.num.max(1.0 - SLOP / p.zoom() / far, 0.0)
+        Option.Some((if by_x { dx * part } else { 0.0 }, if by_y { dy * part } else { 0.0 }))
+    }
+    let .Some(.Some(by)) = begun else { return }
+    // It is nowhere then.
+    cancel_pointer(h, f, At { x: 0.0, y: 0.0, ..at_finger(f, false, modifiers) }, 0)
+    scroll_finger(h, f.target, by)
+}
+
+/// Whether a finger on the element may scroll in each axis. An element allows what all around it allow,
+/// but what is around a scroll container has no say in how that scrolls.
+priv fn panning(mut p: nt.page.Page, node: nt.base.NodeId) -> (bool, bool) needs { nt.text.Shaper } {
+    let (by_x, by_y) = (true, true)
+    let at = node
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element {
+            let action = p.resolved_value(at, .None, "touch-action")
+            let any = action is "" | "auto" | "manipulation"
+            by_x = by_x && (any || action.contains("pan-x") || action.contains("pan-left") || action.contains("pan-right"))
+            by_y = by_y && (any || action.contains("pan-y") || action.contains("pan-up") || action.contains("pan-down"))
+            if p.first_fragment(at) is .Some(k) && p.fragments.scroller_at(k).is_some() { break }
+        }
+        at = p.doc.parent_or_host(at)
+    }
+    (by_x, by_y)
+}
+
+/// The page follows the finger.
+priv fn scroll_finger(h: Host, target: nt.base.NodeRef, by: (f64, f64)) needs { nt.text.Shaper } {
+    let _ = h.page.with() { mut p =>
+        if p.connected(target) is .Some(n) {
+            let _ = p.scroll_by_hand(n, -by.0, 0.0)
+            let _ = p.scroll_by_hand(n, 0.0, -by.1)
+        }
+    }
+}
+
+/// `pointercancel` and what follows it.
+priv fn cancel_pointer(h: Host, f: nt.page.Finger, at: At, button: i32) needs { Js, nt.text.Shaper } {
+    let target = under_finger(h, f.key)
+    let _ = fire_at(h, as_target(target), "pointercancel", .Pointer, at, button, 0, .None, Init { bubbles: true, cancelable: false, composed: true })
+    change_finger(h, f.key, { mut x => x.wants_capture = no_node() })
+    settle_finger(h, f.key, at, button)
+    cross_finger(h, f.key, no_node(), at, button)
+}
+
+priv fn cancel_fingers(h: Host, modifiers: u32) needs { Js, nt.text.Shaper } {
+    let all = fingers(h)
+    let is_pointer = h.page.with({ mut p => !p.input.touching.scrolls }) ?? false
+    for f in all {
+        if !is_pointer { break }
+        let still = at_finger(f, true, modifiers)
+        let at = At { buttons: 0, contact: if still.contact is .Some(c) { .Some(Contact { pressure: 0.0, ..c }) } else { .None }, ..still }
+        settle_finger(h, f.key, at, -1)
+        cancel_pointer(h, f, at, -1)
+    }
+    let _ = h.page.with({ mut p => p.input.touching.fingers = [] })
+    let told: Vec<nt.base.NodeRef> = []
+    for f in all {
+        if told.contains(f.target) { continue }
+        told.push(f.target)
+        let _ = fire_touch(h, "touchcancel", f.target, [], [x for x in all if x.target == f.target], false, modifiers)
+    }
+}
+
+priv fn lift_finger(h: Host, key: f64, modifiers: u32) needs { Js, nt.text.Shaper } {
+    let .Some(f) = finger_of(h, key) else { return }
+    activate(h)
+    if h.page.with({ mut p => p.input.touching.scrolls }) == .Some(false) {
+        let at = at_finger(f, false, modifiers)
+        settle_finger(h, key, at, 0)
+        let target = under_finger(h, key)
+        cross_finger(h, key, target, at, 0)
+        let _ = fire_at(h, as_target(target), "pointerup", .Pointer, at, 0, 0, .None, TRAVELS)
+        change_finger(h, key, { mut x => x.wants_capture = no_node() })
+        settle_finger(h, key, at, 0)
+        cross_finger(h, key, no_node(), at, 0)
+    }
+    let state = h.page.with() { mut p =>
+        p.input.touching.fingers.retain({ x => x.key != key })
+        let t = p.input.touching
+        (t.fingers.is_empty() && !t.strayed && !t.many && !t.refused, t.settled)
+    }
+    let .Some((is_tap, settled)) = state else { return }
+    let canceled = fire_touch(h, "touchend", f.target, fingers(h), [f], !settled, modifiers)
+    if is_tap && !canceled { tap(h, f, modifiers) }
+}
+
+/// The mouse goes to where the finger was and clicks. GestureManager::HandleGestureTap.
+priv fn tap(h: Host, f: nt.page.Finger, modifiers: u32) needs { Js, nt.text.Shaper } {
+    h.saw_input()
+    let now = h.realm({ mut r => r.time.now }) ?? 0
+    let up = at_finger(f, false, modifiers)
+    let found = h.page.with() { mut p =>
+        let count: u32 = 1
+        if p.input.touching.tapped is .Some((time, x, y, before)) {
+            if now - time <= DOUBLE_TAP && distance((x, y), (f.x, f.y)) < DOUBLE_TAP_SLOP { count = before % 3 + 1 }
+        }
+        p.input.touching.tapped = .Some((now, f.x, f.y, count))
+        p.input.x = f.x
+        p.input.y = f.y
+        p.input.by_keyboard = false
+        let target = ref_of(p, p.element_at(f.x, f.y))
+        let from = p.connected(p.input.over) ?? nt.base.NodeId.none()
+        p.input.over = target
+        set_pressed(mut p, target.node, .Move)
+        (target, count, p.input.touching.silenced, boundary(p, ref_of(p, from), target))
+    }
+    let .Some((target, count, silenced, around)) = move found else { return }
+    if around is .Some(b) { tell_boundary(h, b, target, .Mouse, up, 0) }
+    if !silenced { let _ = fire_at(h, as_target(target), "mousemove", .Mouse, up, 0, 0, .None, TRAVELS) }
+    let m = Mouse { kind: .Down, x: f.x, y: f.y, button: 0, clicks: count, modifiers }
+    let disabled = h.page.with() { mut p =>
+        let there = p.connected(target)
+        set_pressed(mut p, there ?? nt.base.NodeId.none(), .Down)
+        there is .Some(n) && p.is_in_disabled(n)
+    } ?? true
+    if !silenced {
+        let handled = !disabled && fire_at(h, as_target(target), "mousedown", .Mouse, At { buttons: 1, ..up }, 0, count, .None, TRAVELS)
+        if !handled {
+            grab(h, target, m)
+            focus_by_mouse(h, target)
+            place_caret(h, target, m)
+        }
+    }
+    let _ = h.page.with({ mut p => set_pressed(mut p, p.connected(target) ?? nt.base.NodeId.none(), .Up) })
+    if !silenced && !disabled { let _ = fire_at(h, as_target(target), "mouseup", .Mouse, up, 0, count, .None, TRAVELS) }
+    let_go(h)
+    if disabled || h.page.with({ mut p => p.connected(target).is_some() }) != .Some(true) { return }
+    click_on(h, target, .Click, up, count)
+    if count == 2 && h.page.with({ mut p => p.connected(target).is_some() }) == .Some(true) {
+        let _ = fire_at(h, as_target(target), "dblclick", .Mouse, up, 0, 2, .None, TRAVELS)
+    }
+}
+
+/// Fires a touch event and says whether a listener canceled it.
+priv fn fire_touch(h: Host, name: view str, target: nt.base.NodeRef, all: [nt.page.Finger], changed: [nt.page.Finger], cancelable: bool, modifiers: u32) -> bool needs { Js } {
+    if target.node.is_none() { return false }
+    let atom = find_name(h, name)
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let id = r.events.create(TOUCH_EVENT, atom, Init { bubbles: true, cancelable, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            r.events.set_field(id, TOUCHES, .Touches { points: all.to_vec() })
+            r.events.set_field(id, TARGET_TOUCHES, .Touches { points: [f for f in all if f.target == target] })
+            r.events.set_field(id, CHANGED_TOUCHES, .Touches { points: changed.to_vec() })
+            for pair in [(TOUCH_ALT, ALT), (TOUCH_CTRL, CTRL), (TOUCH_META, META), (TOUCH_SHIFT, SHIFT)] {
+                if modifiers & pair.1 != 0 { r.events.set_field(id, pair.0, .Bool { on: true }) }
+            }
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return false }
+    let canceled = dispatch(h, id, as_target(target))
+    let _ = h.realm({ mut r => r.events.done(id) })
+    canceled
+}
+
+/// Fingers as lists of numbers and their target, for the class `TouchList` in [[DEVICE_SOURCE]].
+priv fn ret_touches(c: Call, points: [nt.page.Finger]) needs { Js } {
+    let (window, pan, zoom) = c.host.page.with({ mut p => (p.window(), p.pan(), p.zoom()) }) ?? (nt.page.CssRect.zero(), (0.0, 0.0), 1.0)
+    let rows: Vec<Value> = []
+    for f in points {
+        let row: Vec<Value> = [wrap_target(c.host, c.world, as_target(f.target))]
+        for n in [
+            f.id.to_f64(), (f.x - pan.0) * zoom, (f.y - pan.1) * zoom, f.x, f.y, f.x + window.x, f.y + window.y, f.radius_x, f.radius_y, f.rotation, f.force
+        ] { row.push(Js.number(n)) }
+        rows.push(Js.array(c.world, row))
+        for v in row { Js.drop_value(v) }
+    }
+    let list = Js.array(c.world, rows)
+    for v in rows { Js.drop_value(v) }
+    ret_own(list)
+}
+
+/// How the device is held: `type` and `angle` of `screen.orientation`, or as the window's shape tells.
+/// Only a phone tells its window too.
+pub fn turn_device(h: Host, to: Option<(str, u32)>, mobile: bool) needs { Js } {
+    let changed = h.page.with() { mut p =>
+        let before = turn_of(p)
+        p.emulated.turned = to.clone()
+        before != turn_of(p)
+    }
+    if changed != .Some(true) { return }
+    if mobile { let _ = fire(h, .Window, EVENT, find_name(h, "orientationchange"), Init {}) }
+    let _ = fire(h, .Object { object: ObjectRef { interface: SCREEN_ORIENTATION, id: 0 } }, EVENT, find_name(h, "change"), Init {})
+}
+
+/// The driver took the network away, or gave it back.
+pub fn tell_network(h: Host, online: bool) needs { Js } { let _ = fire(h, .Window, EVENT, find_name(h, if online { "online" } else { "offline" }), Init {}) }
+
+priv fn turn_of(p: nt.page.Page) -> (str, u32) {
+    if p.emulated.turned is .Some(t) { return (t.0.clone(), t.1) }
+    let size = p.screen().0.size
+    (if size.w >= size.h { "landscape-primary" } else { "portrait-primary" }, 0)
+}

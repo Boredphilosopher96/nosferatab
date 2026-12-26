@@ -176,6 +176,8 @@ pub struct Browser {
     /// Whether requests are reported.
     priv observes: bool
     priv owned: Vec<Owned>
+    /// What the person allowed.
+    priv permissions: Vec<nt.page.Permission>
     /// The last turn went to a command, so the next one belongs to the pages.
     priv owes_pages: bool
 }
@@ -198,7 +200,7 @@ pub fn Browser.new(move options: Options) -> Browser {
     let windows = nt.script.Windows.open(nt.script.WindowOptions { hosts: options.hosts, net, virtual_time: options.virtual_time, numbers_nodes: options.events, canvas_words: options.canvas_words, limit: MAX_PAGES })
     Browser {
         options: move options, net, windows, folder: Folder { path: "", by_guid: false }, downloads: [], offered: [], opened: [], tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0
-        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, observes: false, heads: [], parts: [], owned: []
+        replies: [], outbox, seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, observes: false, heads: [], parts: [], owned: [], permissions: []
     }
 }
 
@@ -703,7 +705,13 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .SetViewport { width, height, dpr } => {
             let view = viewport(width, height, dpr)?
             let i = b.tab_or_new(page)?
-            let _ = b.tabs[i].host.page.with({ mut p => p.resize(view) })
+            set_device(b.tabs[i].host, view, false, .None, .None)
+            return .Done { answer: .Done }
+        }
+        .SetDevice { width, height, dpr, mobile, screen, turned } => {
+            let view = viewport(width, height, dpr)?
+            let i = b.tab_or_new(page)?
+            set_device(b.tabs[i].host, view, mobile, screen, turned)
             return .Done { answer: .Done }
         }
         .Wait { until, timeout_ms } => {
@@ -758,6 +766,26 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             b.set_cookies(cookies)?
             return .Done { answer: .Done }
         }
+        .Grant { origin: named, kinds } => {
+            let origin = origin_named(named)
+            b.permissions.retain({ r => r.origin != origin })
+            b.permissions.push(nt.page.Permission { origin: origin.clone(), kind: "*", state: .Denied })
+            for k in kinds { b.permissions.push(nt.page.Permission { origin: origin.clone(), kind: k.clone(), state: .Granted }) }
+            b.share_permissions()
+            return .Done { answer: .Done }
+        }
+        .Allow { origin: named, kind, state } => {
+            let origin = origin_named(named)
+            b.permissions.retain({ r => r.origin != origin || r.kind != kind })
+            b.permissions.push(nt.page.Permission { origin: origin.clone(), kind: kind.clone(), state: match state { .Granted => .Granted, .Denied => .Denied, .Prompt => .Prompt } })
+            b.share_permissions()
+            return .Done { answer: .Done }
+        }
+        .ForgetGrants => {
+            b.permissions.clear()
+            b.share_permissions()
+            return .Done { answer: .Done }
+        }
         .ClearCookies => {
             let _ = b.net.with({ mut s => s.with_context(0, { mut c => c.cookies.clear() }) })
             return .Done { answer: .Done }
@@ -775,7 +803,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         return .Later { within_ms: FRAME_MS }
     }
     // What a driver does to a page can keep it as busy as its own tasks.
-    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Key { .. } | .InsertText { .. }
+    let is_action = command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .Key { .. } | .InsertText { .. } | .Emulate { .. }
     let task: Option<nt.script.Task> = if is_action { .Some(nt.script.begin_task(h)) } else { .None }
     let answer: nt.proto.Answer = match command {
         .Screenshot { path, full_page, target, max_pixels } => screenshot(mut b, i, path, full_page, target, max_pixels, mut blob)?
@@ -837,7 +865,10 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             .Done
         }
         .NetSettings { .. } => {
+            let before = h.page.with({ mut p => p.has_network() })
             b.set_network(i, command)
+            let now = h.page.with({ mut p => p.has_network() })
+            if now != before { nt.script.tell_network(h, now == .Some(true)) }
             .Done
         }
         .Decide { request, decision } => {
@@ -890,7 +921,18 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             }
             .Done
         }
-        .Mouse { kind, x, y, button, count, modifiers, dx, dy } => {
+        .Emulate { what } => {
+            emulate(h, what)?
+            .Done
+        }
+        .Touch { kind, points, modifiers } => {
+            touch(h, kind, points, modifiers)?
+            .Done
+        }
+        .Mouse { kind, x: on_x, y: on_y, button, count, modifiers, dx, dy } => {
+            // From the screen to the window.
+            let pan = h.page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+            let (x, y) = (on_x + pan.0, on_y + pan.1)
             match kind {
                 .Move => nt.script.mouse(h, nt.script.Mouse { kind: .Move, x, y, button: button_number(button), clicks: count, modifiers })
                 .Down => nt.script.mouse(h, nt.script.Mouse { kind: .Down, x, y, button: button_number(button), clicks: count, modifiers })
@@ -1105,6 +1147,7 @@ priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport, media: nt.css.Med
     let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
     let p = nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: b.options.virtual_time, media })
     p.join(b.net, owner)
+    p.emulated.permissions = b.permissions.clone()
     // Ids that a driver kept from the document before must not name something in this one.
     if b.options.events { p.set_number(owner) }
     p.images.page = nt.paint.Raster.open_page()
@@ -1209,9 +1252,11 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
                 b.turn_to_file(i, move whole)
                 return true
             }
-            let view = b.tabs[i].host.page.with({ mut p => p.options.viewport }) ?? viewport(1280, 720, 1.0)?
+            let (view, mobile) = b.tabs[i].host.page.with({ mut p => p.screen() }) ?? (viewport(1280, 720, 1.0)?, false)
             let media = b.tabs[i].host.page.with({ mut p => p.options.media }) ?? nt.css.Media { width: 0.0, height: 0.0 }
             let next = b.new_page(view, media, owner)?
+            next.emulated = b.tabs[i].host.page.with({ mut p => p.emulated.clone() }) ?? nt.page.Emulated {}
+            if mobile { next.set_screen(view, true) }
             let mime = head.mime()
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
             match move shown {
