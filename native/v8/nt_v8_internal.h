@@ -83,10 +83,12 @@ struct Failure {
   uint32_t line = 0, column = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+struct Attributes { std::string type, unknown; };
 // A call of import() that waits for its module.
 struct Import {
   uint32_t world;
   std::string specifier, referrer;
+  Attributes with;
   v8::Global<v8::Promise::Resolver> promise;
 };
 
@@ -115,6 +117,18 @@ struct Module {
   uint32_t world;
   std::string url;                          // for import.meta
   std::vector<v8::Global<v8::Module>> to;  // until it is linked
+  v8::Global<Value> json;                   // the export of a JSON module
+};
+
+// A std::shared_ptr of the archive's C++ library, which is not ours.
+struct SharedStore { void *at, *count; };
+struct nt_v8_packet {
+  uint8_t *bytes = nullptr;
+  size_t len = 0;
+  std::vector<SharedStore> buffers;
+  std::vector<v8::CompiledWasmModule *> modules;
+  bool has_errors = false;
+  ~nt_v8_packet();
 };
 
 struct nt_v8_rt {
@@ -141,6 +155,8 @@ struct nt_v8_rt {
   Failure failure;
   Report taken;
   std::string lent;
+  Attributes lent_attributes;
+  v8::Global<v8::ObjectTemplate> error_object;  // of DOMExceptions
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
@@ -166,6 +182,13 @@ inline const void *raw(Local<T> v) {
   const void *p;
   memcpy(&p, &v, sizeof p);
   return p;
+}
+// The other way, for what the archive's C functions return.
+template <class T>
+inline Local<T> local(const void *p) {
+  Local<T> v;
+  memcpy(static_cast<void *>(&v), &p, sizeof p);
+  return v;
 }
 [[noreturn]] void nt_die(const char *);
 World *nt_world(nt_v8_rt *, uint32_t);
