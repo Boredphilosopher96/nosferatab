@@ -1,0 +1,352 @@
+/// Scroll anchoring: when a new layout moves what a scroll container shows, for example because an image
+/// above it arrived, the scroll offset goes along and the view stays still. Ports ScrollAnchor in Blink.
+///
+/// An anchor is a box or a text that shows. It is chosen just before a layout, in the boxes of the one
+/// before, and kept until somebody scrolls. Generated content is no anchor here, which it is in Blink.
+namespace nt.page
+
+@derive(Copy)
+priv struct Anchor {
+    /// The document for the viewport.
+    scroller: nt.base.NodeRef
+    node: nt.base.NodeRef
+    /// Its top from that of the scroll container, in whole px.
+    y: i32
+    /// A style changed that means the page places things itself.
+    is_off: bool
+}
+
+pub struct Anchors {
+    priv held: Vec<Anchor>
+    /// What came into the document since the last layout. The old boxes with these ids are of other nodes.
+    priv fresh: Vec<nt.base.NodeId>
+}
+
+fn Anchors.new() -> Anchors { Anchors { held: [], fresh: [] } }
+
+@derive(Copy, Eq)
+priv enum Look { Skip, Pass, Partly, Whole }
+
+/// The scroll container that anchors are looked for in, and the part of it that shows, both in the
+/// coordinates of [[Page.document_rect]].
+@derive(Copy)
+priv struct View { k: u64, top: nt.base.FragmentId, y: f64, port: CssRect }
+
+/// Call it with the changes that the next layout will show, before nodes are freed.
+fn note_fresh(mut p: Page, changes: [nt.dom.Change]) {
+    if !p.scrolls.is_down() { return }
+    for c in changes { if c is .Inserted { node } { p.anchors.fresh.push(node) } }
+}
+
+/// Chooses an anchor for each scroll container that is scrolled down. Styles are new and boxes old.
+fn hold_anchors(mut p: Page) {
+    if !p.scrolls.is_down() {
+        p.anchors.held.clear()
+        p.anchors.fresh.clear()
+        return
+    }
+    p.anchors.fresh.sort_by(|a, b| a.raw.cmp(b.raw))
+    let before = std.mem.take(mut p.anchors.held)
+    let held: Vec<Anchor> = []
+    for (node, down) in p.scrolls.places() {
+        if down == 0 { continue }
+        let .Some(n) = p.doc.resolve(node) else { continue }
+        if is_fresh(p, n) { continue }
+        let .Some(k) = own_scroller(p, n) else { continue }
+        let own = p.styles.of(if k == 0 { p.root_element() } else { n })
+        if gives_up(p, own) { continue }
+        let kept: Option<Anchor> = .None
+        for a in before { if a.scroller == node { kept = .Some(a) } }
+        if kept is .Some(a) && p.doc.resolve(a.node) is .Some(old) && still_there(p, old) {
+            held.push(Anchor { is_off: false, ..a })
+            continue
+        }
+        let v = view_of(p, k)
+        let found = find_anchor(p, v, n)
+        if !found.is_none() { held.push(Anchor { scroller: node, node: p.doc.handle(found), y: place_of(p, v, found), is_off: false }) }
+    }
+    if !held.is_empty() { turn_off(p, mut held) }
+    p.anchors.held = move held
+    p.anchors.fresh.clear()
+}
+
+/// Scrolls the new boxes so that every anchor is where it was.
+fn follow_anchors(mut p: Page) {
+    let held = std.mem.take(mut p.anchors.held)
+    if held.is_empty() { return }
+    let moved = false
+    for a in held {
+        let .Some(n) = p.doc.resolve(a.node) else { continue }
+        let .Some(home) = p.doc.resolve(a.scroller) else { continue }
+        if p.first_fragment(n).is_none() { continue }
+        let .Some(k) = own_scroller(p, home) else { continue }
+        let by = place_of(p, view_of(p, k), n) - a.y
+        if by != 0 {
+            if a.is_off { continue }
+            let s = p.fragments.scrollers[k]
+            if p.fragments.scroll_to(k, s.x, s.y.saturating_add(by)) {
+                let now = p.fragments.scrollers[k]
+                p.scrolls.keep(a.scroller, now.x, now.y, true)
+                p.scrolls.count += 1
+                moved = true
+            }
+        }
+        p.anchors.held.push(a)
+    }
+    if moved { p.fragments.place_sticky(p.styles) }
+}
+
+/// After somebody scrolled `node`, it and the scroll containers around it choose anew.
+fn drop_anchors(mut p: Page, node: nt.base.NodeId) {
+    if p.anchors.held.is_empty() { return }
+    let kept: Vec<Anchor> = []
+    for a in p.anchors.held {
+        let .Some(home) = p.doc.resolve(a.scroller) else { continue }
+        if home != nt.dom.ROOT && !p.doc.is_within(node, home) { kept.push(a) }
+    }
+    p.anchors.held = move kept
+}
+
+priv fn is_fresh(p: Page, n: nt.base.NodeId) -> bool {
+    let all = p.anchors.fresh.view_of()
+    let (low, high) = (0u64, all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].raw < n.raw { low = middle + 1 } else { high = middle }
+    }
+    low < all.len() && all[low] == n
+}
+
+/// Whether the old box of a node is still its box.
+priv fn still_there(p: Page, n: nt.base.NodeId) -> bool {
+    if p.doc.node(n).flags & nt.dom.CONNECTED == 0 || p.first_fragment(n).is_none() { return false }
+    let at = n
+    while !at.is_none() && at != nt.dom.ROOT {
+        if is_fresh(p, at) || p.doc.kind(at) == .Element && is_rebuilt(p, at) { return false }
+        at = p.doc.node(at).parent
+    }
+    true
+}
+
+/// Another `display` makes a new box.
+priv fn is_rebuilt(p: Page, n: nt.base.NodeId) -> bool {
+    let display = p.styles.box_of(p.styles.of(n)).display
+    match p.first_fragment(n) {
+        .Some(f) => p.styles.box_of(p.fragments.fragments[f.raw.to_u64()].style).display != display
+        .None => display != .Contents
+    }
+}
+
+priv fn gives_up(p: Page, style: nt.base.StyleId) -> bool {
+    p.styles.style(style).rare != 0 && p.styles.rare_of(style).get(nt.css.prop.OVERFLOW_ANCHOR) is .Some(v) && v.is_kw(nt.css.kw.NONE)
+}
+
+priv fn view_of(p: Page, k: u64) -> View {
+    let top = p.fragments.scrollers[k].fragment
+    let port = shown_by(p, k)
+    let style = if k == 0 { p.styles.of(p.root_element()) } else { p.fragments.fragments[top.raw.to_u64()].style }
+    let pad = scroll_sides(p, style, nt.css.prop.SCROLL_PADDING_TOP, .Some(port))
+    let y = if k == 0 { port.y } else { p.document_rect(top).y }
+    let inner = nt.base.Rect {
+        x: port.x.add(pad.left), y: port.y.add(pad.top)
+        w: port.w.sub(pad.left).sub(pad.right), h: port.h.sub(pad.top).sub(pad.bottom)
+    }
+    View { k, top, y: y.to_f64(), port: p.css_rect(inner) }
+}
+
+/// Where a node is that has a box. RelativeBounds in Blink, on the page instead of in the container.
+priv fn bounds_of(p: Page, v: View, n: nt.base.NodeId) -> CssRect {
+    let .Some(at) = p.first_fragment(n) else { return CssRect.zero() }
+    let i = at.raw.to_u64()
+    if p.fragments.fragments[i].kind is .Text | .Inline {
+        // A transform between them and the container is rare, and moves them both before and after.
+        let all: Vec<CssRect> = []
+        p.boxes(n, mut all)
+        return union_of(all) ?? CssRect.zero()
+    }
+    let r = p.document_rect(at)
+    let b = p.styles.box_of(p.fragments.fragments[i].style)
+    // What sticks out below counts, unless it is cut off.
+    if b.overflow_x == .Visible && b.overflow_y == .Visible {
+        let s = p.fragments.fragments[i].scrollable
+        r.h = r.h.max(s.y.add(s.h))
+    }
+    p.shown_below(at, r, v.top)
+}
+
+priv fn place_of(p: Page, v: View, n: nt.base.NodeId) -> i32 { (bounds_of(p, v, n).y - v.y + 0.5).floor().to_i32() }
+
+/// ScrollAnchor::Examine.
+priv fn look(p: Page, v: View, n: nt.base.NodeId) -> Look {
+    let kind = p.doc.kind(n)
+    if kind != .Element && kind != .Text || is_fresh(p, n) { return .Skip }
+    let is_element = kind == .Element
+    let style = p.styles.of(n)
+    if is_element {
+        let display = p.styles.box_of(style).display
+        if display == .None || is_rebuilt(p, n) { return .Skip }
+        if display == .Contents { return .Pass }
+        if gives_up(p, style) { return .Skip }
+    }
+    let .Some(at) = p.first_fragment(n) else { return .Skip }
+    let f = p.fragments.fragments[at.raw.to_u64()]
+    if f.kind == .Inline { return .Pass }
+    if is_element && f.kind != .Text && !moves_along(p, v, style, at) { return .Skip }
+    let r = bounds_of(p, v, n)
+    let w = v.port
+    if !(r.w > 0.0 && r.h > 0.0 && r.x < w.x + w.w && r.x + r.w > w.x && r.y < w.y + w.h && r.y + r.h > w.y) { return .Skip }
+    if r.x >= w.x && r.y >= w.y && r.x + r.w <= w.x + w.w && r.y + r.h <= w.y + w.h { .Whole } else { .Partly }
+}
+
+/// Whether scrolling moves a box. CandidateMayMoveWithScroller.
+priv fn moves_along(p: Page, v: View, style: nt.base.StyleId, at: nt.base.FragmentId) -> bool {
+    match p.styles.box_of(style).position {
+        .Static | .Relative => true
+        .Fixed => false
+        .Sticky => {
+            let i = p.styles.surround_of(style).inset
+            i.top == .Auto && i.right == .Auto && i.bottom == .Auto && i.left == .Auto
+        }
+        .Absolute => {
+            let up = at
+            while up != v.top && up.raw != 0 { up = p.fragments.fragments[up.raw.to_u64()].parent }
+            up == v.top
+        }
+    }
+}
+
+/// ScrollAnchor::FindAnchor: the first thing in the document that shows whole, inside of the first
+/// ones that show in part. `home` is the node of the container.
+priv fn find_anchor(p: Page, v: View, home: nt.base.NodeId) -> nt.base.NodeId {
+    let found = nt.base.NodeId.none()
+    let top = home
+    let focus = edited_box(p, v, home)
+    if !focus.is_none() {
+        match look(p, v, focus) {
+            .Whole => { return focus }
+            .Partly => {
+                found = focus
+                top = focus
+            }
+            .Skip | .Pass => {}
+        }
+    }
+    while true {
+        let at = p.doc.node(top).first
+        while !at.is_none() {
+            let into = false
+            match look(p, v, at) {
+                .Whole => { return at }
+                .Partly => {
+                    // Nothing after it can win, only something in it.
+                    found = at
+                    top = at
+                    into = true
+                }
+                .Pass => into = true
+                .Skip => {}
+            }
+            let below = p.doc.node(at).first
+            at = if into && !below.is_none() { below } else { after(p, at, top) }
+        }
+        let next = positioned_in(p, v, top)
+        if next.0.is_none() { return found }
+        found = next.0
+        if next.1 == .Whole { return found }
+        top = found
+    }
+    found
+}
+
+/// The next node in document order that is not in `n`, inside `top`.
+priv fn after(p: Page, n: nt.base.NodeId, top: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while at != top && !at.is_none() {
+        let next = p.doc.node(at).next
+        if !next.is_none() { return next }
+        at = p.doc.node(at).parent
+    }
+    nt.base.NodeId.none()
+}
+
+/// Out-of-flow boxes that `n` holds may stand in elements that do not show. FindAnchorInOOFs.
+priv fn positioned_in(p: Page, v: View, n: nt.base.NodeId) -> (nt.base.NodeId, Look) {
+    let none = (nt.base.NodeId.none(), Look.Skip)
+    let .Some(at) = p.first_fragment(n) else { return none }
+    let f = p.fragments.fragments[at.raw.to_u64()]
+    if f.kind != .Box { return none }
+    for i in f.first_child.to_u64()..(f.first_child + f.child_count).to_u64() {
+        let c = p.fragments.fragments[i]
+        if c.node.is_none() || c.node == n || c.pseudo != .None || p.doc.kind(c.node) != .Element { continue }
+        if !(p.styles.box_of(c.style).position is .Absolute | .Fixed) || !still_there(p, c.node) { continue }
+        let l = look(p, v, c.node)
+        if l is .Whole | .Partly { return (c.node, l) }
+    }
+    none
+}
+
+/// The box around what is being edited, which goes before everything else, or none.
+/// FindAnchorInPriorityCandidates.
+priv fn edited_box(p: Page, v: View, home: nt.base.NodeId) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    let at = p.states.focus
+    if at.is_none() || !p.is_editing_host(at) { return none }
+    while !at.is_none() && at != nt.dom.ROOT {
+        if p.first_fragment(at) is .Some(f) && p.fragments.fragments[f.raw.to_u64()].kind != .Inline { break }
+        at = p.doc.node(at).parent
+    }
+    let up = at
+    while !up.is_none() && up != home {
+        if up == nt.dom.ROOT || gives_up(p, p.styles.of(up)) { return none }
+        if p.first_fragment(up) is .Some(f) { if !moves_along(p, v, p.styles.of(up), f) { return none } }
+        up = p.doc.node(up).parent
+    }
+    if up.is_none() || at == home || !still_there(p, at) { none } else { at }
+}
+
+/// Turns anchors off whose page seems to move things itself: see "suppression triggers" in CSS Scroll
+/// Anchoring.
+priv fn turn_off(p: Page, mut held: Vec<Anchor>) {
+    for a in mut held {
+        let at = a.node.node
+        while !at.is_none() && at != nt.dom.ROOT {
+            if p.doc.kind(at) == .Element && p.first_fragment(at) is .Some(f) && is_replaced(p, p.fragments.fragments[f.raw.to_u64()].style, p.styles.of(at)) {
+                a.is_off = true
+                break
+            }
+            if at == a.scroller.node { break }
+            at = p.doc.node(at).parent
+        }
+    }
+    let all = p.fragments.fragments.view_of()
+    for i in 1..all.len() {
+        let n = all[i].node
+        if n.is_none() || all[i].pseudo != .None || !(all[i].kind is .Box | .Image) { continue }
+        let new = p.styles.of(n)
+        if new == all[i].style || is_out(p, new) == is_out(p, all[i].style) || !still_there(p, n) { continue }
+        // A box went out of the flow or came back.
+        let k = p.fragments.scroller_around(p.styles, nt.base.FragmentId { raw: i.to_u32() }) ?? 0
+        let home = p.fragments.scrollers[k].fragment
+        let node = if k == 0 { nt.dom.ROOT } else { all[home.raw.to_u64()].node }
+        for a in mut held { if a.scroller.node == node { a.is_off = true } }
+    }
+}
+
+priv fn is_out(p: Page, style: nt.base.StyleId) -> bool { p.styles.box_of(style).position is .Absolute | .Fixed }
+
+/// The properties with `scroll-anchor` under `invalidate` in Blink's css_properties.json5, and transforms.
+priv fn is_replaced(p: Page, old: nt.base.StyleId, new: nt.base.StyleId) -> bool {
+    if old == new { return false }
+    let a = p.styles.box_of(old)
+    let b = p.styles.box_of(new)
+    if a.position != b.position || a.width != b.width || a.height != b.height || a.min_width != b.min_width || a.min_height != b.min_height
+        || a.max_width != b.max_width || a.max_height != b.max_height { return true }
+    let c = p.styles.surround_of(old)
+    let d = p.styles.surround_of(new)
+    if c.margin != d.margin || c.padding != d.padding || c.inset != d.inset { return true }
+    if p.styles.style(old).rare == p.styles.style(new).rare { return false }
+    let e = p.styles.rare_of(old)
+    let f = p.styles.rare_of(new)
+    for name in [nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE] { if e.get(name) != f.get(name) { return true } }
+    false
+}
