@@ -218,6 +218,7 @@ struct World {
   bool main;  // the first of its group
   bool worker = false;
   bool bequeaths = false;  // see nt_v8_bequeath
+  bool shares_memory = false;  // see nt_v8_share_memory
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
@@ -315,6 +316,7 @@ struct nt_v8_packet {
   uint8_t *bytes = nullptr;
   size_t len = 0;
   std::vector<SharedStore> buffers;
+  std::vector<SharedStore> shared;  // of each `SharedArrayBuffer`
   std::vector<v8::CompiledWasmModule *> modules;
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
@@ -402,6 +404,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  bool may_wait = false;  // see nt_v8_may_wait
   int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;

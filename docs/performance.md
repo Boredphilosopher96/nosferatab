@@ -222,7 +222,8 @@ None of these was a slow loop. So look for work that nobody needs before you mak
 - **Frames without a wait** (`Timeline.hurry`). For 8 frames after a command, the page's clock moves on to the
   next frame when the page waits for nothing else. The page still sees frames 16.7 ms apart, and its timers,
   `Date` and `performance.now()` move along. It doesn't happen while a request is open, since servers don't
-  hurry, nor while somebody records.
+  hurry, nor while somebody records. While a button is held it is 1 frame, because pages measure how long a drag
+  takes.
 - **The compiler sees the whole program.** Blood inlines nothing from one source file into another without
   `--lto thin`. With it a page takes 14 to 23% fewer instructions. Profiles for the compiler (`--pgo`) add nothing.
 
