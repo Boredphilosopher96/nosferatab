@@ -1,0 +1,310 @@
+/// The origin private file system: what `navigator.storage.getDirectory` gives. A file or folder is known by
+/// its path from the root, as in Chromium's storage/browser/file_system, so a handle is no more than that.
+/// The names, the rules for arguments and the streams are for the scripts of `nt.script`.
+namespace nt.store
+
+/// Bytes that the files of one origin may take. Chromium goes by the disk, but these are in memory.
+pub const FILE_QUOTA: u64 = 1 << 30
+
+/// Why something can't be done with a file.
+@derive(Copy, Eq, Show)
+pub enum FileFault { Missing, WrongKind, Busy, Full, NotEmpty }
+
+struct FileNode {
+    id: u32
+    origin: str
+    /// Names with `/` between them. The root has none and is always there.
+    path: str
+    is_folder: bool
+    bytes: Vec<u8>
+    /// In ms since 1970.
+    modified: f64
+    /// Like those of a cache.
+    dirty: bool
+    sent: bool
+}
+
+/// Who may have a file open at the same time: everyone with the same mode, or nobody else.
+/// https://fs.spec.whatwg.org/#file-entry-lock
+@derive(Copy, Eq, Show)
+pub enum FileMode { ReadWrite, ReadOnly, Unsafe, Siloed, Exclusive }
+
+priv struct Grip {
+    id: u32
+    tab: u32
+    node: u32
+    mode: FileMode
+    /// What a writable stream has written. It becomes the file's when the stream closes.
+    draft: Vec<u8>
+}
+
+priv fn FileMode.has_draft(m: FileMode) -> bool { m is .Siloed | .Exclusive }
+
+/// All files of a browser context.
+struct Files {
+    /// In the order in which they were made.
+    nodes: Vec<FileNode>
+    grips: Vec<Grip>
+    last: u32
+    /// What was deleted since the last pack, as origin and path.
+    gone: Vec<(str, str)>
+    /// Those that the last pack left out, for [[Store.take_back]].
+    gone_sent: Vec<(str, str)>
+}
+
+fn Files.new() -> Files { Files { nodes: [], grips: [], last: 0, gone: [], gone_sent: [] } }
+
+fn Files.next_id(mut f: Files) -> u32 {
+    f.last += 1
+    f.last
+}
+
+fn Files.at(f: Files, origin: view str, path: view str) -> Option<u64> { f.nodes.find_index({ n => n.path == path && n.origin == origin }) }
+
+/// Whether a path is that of the folder or below it.
+priv fn is_within(path: view str, folder: view str) -> bool {
+    folder.is_empty() || path == folder || path.len() > folder.len() && path.byte(folder.len()) == '/' && path.starts_with(folder)
+}
+
+priv fn folder_of(path: view str) -> view str from { path } { path[0..path.rfind("/") ?? 0] }
+
+priv fn Files.is_folder(f: Files, origin: view str, path: view str) -> bool {
+    if path.is_empty() { return true }
+    match f.at(origin, path) { .Some(i) => f.nodes[i].is_folder, .None => false }
+}
+
+priv fn Files.is_open(f: Files, node: u32) -> bool { f.grips.any({ g => g.node == node }) }
+
+/// Bytes that an origin's files take, with their names, and with what isn't in place yet.
+fn Files.size(f: Files, origin: view str) -> u64 {
+    let all: u64 = 0
+    for n in f.nodes {
+        if n.origin != origin { continue }
+        all += n.path.len() + n.bytes.len()
+        for g in f.grips { if g.node == n.id { all += g.draft.len() } }
+    }
+    all
+}
+
+/// Finds a file or folder, or makes it when `now` is there: its time in ms since 1970.
+pub fn Store.file_entry(mut s: Store, origin: view str, path: view str, is_folder: bool, now: Option<f64>) -> Option<FileFault> {
+    if path.is_empty() { return if is_folder { .None } else { .Some(.WrongKind) } }
+    if s.files.at(origin, path) is .Some(i) { return if s.files.nodes[i].is_folder == is_folder { .None } else { .Some(.WrongKind) } }
+    if !s.files.is_folder(origin, folder_of(path)) { return .Some(.Missing) }
+    let .Some(modified) = now else { return .Some(.Missing) }
+    if s.files.size(origin) + path.len() > FILE_QUOTA { return .Some(.Full) }
+    let id = s.files.next_id()
+    s.files.nodes.push(FileNode { id, origin: origin.to_owned(), path: path.to_owned(), is_folder, bytes: [], modified, dirty: true, sent: false })
+    s.files.gone.retain({ g => g.0 != origin || g.1 != path })
+    s.version += 1
+    .None
+}
+
+/// The names in a folder with whether they are folders, or `None` without the folder.
+pub fn Store.file_names(s: Store, origin: view str, folder: view str) -> Option<Vec<(str, bool)>> {
+    if !s.files.is_folder(origin, folder) { return .None }
+    let out: Vec<(str, bool)> = []
+    let start = if folder.is_empty() { 0u64 } else { folder.len() + 1 }
+    for n in s.files.nodes {
+        if n.origin != origin || n.path.len() <= start || folder_of(n.path) != folder { continue }
+        out.push((n.path[start..].clone(), n.is_folder))
+    }
+    .Some(out)
+}
+
+/// A copy of a file's bytes with its time.
+pub fn Store.file_bytes(s: Store, origin: view str, path: view str) -> Option<(Vec<u8>, f64)> {
+    let i = s.files.at(origin, path)?
+    if s.files.nodes[i].is_folder { return .None }
+    .Some((s.files.nodes[i].bytes.clone(), s.files.nodes[i].modified))
+}
+
+/// When a file was changed, by which [[Store.file_bytes]] can be told to be old.
+pub fn Store.file_time(s: Store, origin: view str, path: view str) -> Option<f64> {
+    let i = s.files.at(origin, path)?
+    .Some(s.files.nodes[i].modified)
+}
+
+/// Deletes a file or a folder, which must be empty unless `whole`.
+pub fn Store.remove_file(mut s: Store, origin: view str, path: view str, whole: bool) -> Option<FileFault> {
+    if !path.is_empty() && s.files.at(origin, path).is_none() { return .Some(.Missing) }
+    let doomed: Vec<u32> = []
+    for n in s.files.nodes {
+        if n.origin != origin || !is_within(n.path, path) { continue }
+        if s.files.is_open(n.id) { return .Some(.Busy) }
+        doomed.push(n.id)
+    }
+    if !whole && (doomed.len() > 1 || path.is_empty() && !doomed.is_empty()) { return .Some(.NotEmpty) }
+    for n in s.files.nodes { if doomed.contains(n.id) { s.files.gone.push((origin.to_owned(), n.path.clone())) } }
+    s.files.nodes.retain({ n => !doomed.contains(n.id) })
+    s.version += 1
+    .None
+}
+
+/// Gives a file another path, where it takes the place of another file.
+pub fn Store.move_file(mut s: Store, origin: view str, from: view str, to: view str) -> Option<FileFault> {
+    let i = s.files.at(origin, from) ?? return .Some(.Missing)
+    if s.files.nodes[i].is_folder { return .Some(.WrongKind) }
+    if s.files.is_open(s.files.nodes[i].id) { return .Some(.Busy) }
+    if from == to { return .None }
+    if to.is_empty() || !s.files.is_folder(origin, folder_of(to)) { return .Some(.Missing) }
+    if s.files.at(origin, to) is .Some(k) {
+        if s.files.nodes[k].is_folder { return .Some(.WrongKind) }
+        if s.files.is_open(s.files.nodes[k].id) { return .Some(.Busy) }
+    }
+    s.files.nodes.retain({ n => n.path != to || n.origin != origin })
+    s.files.gone.retain({ g => g.0 != origin || g.1 != to })
+    s.files.gone.push((origin.to_owned(), from.to_owned()))
+    if s.files.at(origin, from) is .Some(k) {
+        s.files.nodes[k].path = to.to_owned()
+        s.files.nodes[k].dirty = true
+    }
+    s.version += 1
+    .None
+}
+
+/// Opens a file for [[Store.read_file]] and the like, until [[Store.close_file]] or the end of the tab. With the
+/// modes of a writable stream they work on a draft, which begins empty unless `keeps` it.
+pub fn Store.open_file(mut s: Store, tab: u32, origin: view str, path: view str, mode: FileMode, keeps: bool) -> Result<u32, FileFault> {
+    let i = s.files.at(origin, path) ?? return .Err(.Missing)
+    if s.files.nodes[i].is_folder { return .Err(.WrongKind) }
+    let node = s.files.nodes[i].id
+    for g in s.files.grips { if g.node == node && (g.mode != mode || mode is .ReadWrite | .Exclusive) { return .Err(.Busy) } }
+    let draft: Vec<u8> = if mode.has_draft() && keeps { s.files.nodes[i].bytes.clone() } else { [] }
+    if s.files.size(origin) + draft.len() > FILE_QUOTA { return .Err(.Full) }
+    let id = s.files.next_id()
+    s.files.grips.push(Grip { id, tab, node, mode, draft })
+    .Ok(id)
+}
+
+/// The places of an open file and its node. The number alone is not enough, because a page can make one up.
+priv fn Files.held(f: Files, tab: u32, grip: u32) -> Option<(u64, u64)> {
+    let g = f.grips.find_index({ g => g.id == grip && g.tab == tab })?
+    let n = f.nodes.find_index({ n => n.id == f.grips[g].node })?
+    .Some((g, n))
+}
+
+/// Lends `f` the bytes of an open file.
+pub fn Store.read_file<R>(s: Store, tab: u32, grip: u32, f: view Vec<u8> -> R) -> Option<R> {
+    let (g, n) = s.files.held(tab, grip)?
+    .Some(if s.files.grips[g].mode.has_draft() { f(s.files.grips[g].draft) } else { f(s.files.nodes[n].bytes) })
+}
+
+/// Writes bytes at a place, with zeros before it where the file is shorter. `None` for a file that isn't open.
+pub fn Store.write_file(mut s: Store, tab: u32, grip: u32, at: u64, bytes: [u8], now: f64) -> Option<Option<FileFault>> {
+    s.change_file(tab, grip, now, at.saturating_add(bytes.len())) { mut b =>
+        while b.len() < at { b.push(0) }
+        let over = std.num.min(b.len() - at, bytes.len())
+        for i in 0..over { b[at + i] = bytes[i] }
+        b.push_bytes(bytes[over..])
+    }
+}
+
+/// Cuts a file, or fills it with zeros up to `size`.
+pub fn Store.cut_file(mut s: Store, tab: u32, grip: u32, size: u64, now: f64) -> Option<Option<FileFault>> {
+    s.change_file(tab, grip, now, size) { mut b =>
+        b.truncate(size)
+        while b.len() < size { b.push(0) }
+    }
+}
+
+priv fn Store.change_file<R>(mut s: Store, tab: u32, grip: u32, now: f64, size: u64, f: (mut Vec<u8>) -> R) -> Option<Option<FileFault>> {
+    let (g, n) = s.files.held(tab, grip)?
+    let is_draft = s.files.grips[g].mode.has_draft()
+    let has = if is_draft { s.files.grips[g].draft.len() } else { s.files.nodes[n].bytes.len() }
+    if size > has && (size > FILE_QUOTA || s.files.size(s.files.nodes[n].origin) + (size - has) > FILE_QUOTA) { return .Some(.Some(.Full)) }
+    if is_draft {
+        let _ = f(mut s.files.grips[g].draft)
+        return .Some(.None)
+    }
+    let _ = f(mut s.files.nodes[n].bytes)
+    s.files.nodes[n].touch(now)
+    s.version += 1
+    .Some(.None)
+}
+
+/// Two changes never have the same time, or a script couldn't tell that its copy is old.
+priv fn FileNode.touch(mut n: FileNode, now: f64) {
+    n.modified = if now > n.modified { now } else { n.modified + 0.001 }
+    n.dirty = true
+}
+
+/// Ends what [[Store.open_file]] began. `keeps` puts a draft in place of the file's bytes.
+pub fn Store.close_file(mut s: Store, tab: u32, grip: u32, keeps: bool, now: f64) {
+    let (g, n) = s.files.held(tab, grip) ?? return
+    let is_draft = s.files.grips[g].mode.has_draft()
+    let draft = std.mem.take(mut s.files.grips[g].draft)
+    s.files.grips.retain({ x => x.id != grip })
+    if !keeps || !is_draft { return }
+    s.files.nodes[n].bytes = move draft
+    s.files.nodes[n].touch(now)
+    s.version += 1
+}
+
+fn Store.drop_grips(mut s: Store, tab: u32) { s.files.grips.retain({ g => g.tab != tab }) }
+
+/// Deletes all files of an origin, also open ones.
+fn Store.drop_files(mut s: Store, origin: view str) {
+    let doomed = [n.id for n in s.files.nodes if n.origin == origin]
+    if doomed.is_empty() { return }
+    for n in s.files.nodes { if n.origin == origin { s.files.gone.push((origin.to_owned(), n.path.clone())) } }
+    s.files.grips.retain({ g => !doomed.contains(g.node) })
+    s.files.nodes.retain({ n => n.origin != origin })
+    s.version += 1
+}
+
+/// Bytes that an origin takes in files, in `caches` and in IndexedDB.
+pub fn Store.usage(s: Store, origin: view str) -> (u64, u64, u64) {
+    let (caches, databases) = (0u64, 0u64)
+    for c in s.shed.caches { if c.origin == origin { for e in c.entries { caches += e.size() } } }
+    for d in s.library.databases {
+        if d.origin != origin { continue }
+        for x in d.shelves {
+            let at = x.rows.seek("")
+            while !x.rows.is_end(at) {
+                let row = x.rows.at(at)
+                databases += row.key.len() + row.value.len()
+                at = x.rows.next(at)
+            }
+        }
+    }
+    (s.files.size(origin), caches, databases)
+}
+
+fn put_file(mut out: Vec<u8>, n: FileNode) {
+    out.push(FILE)
+    put_bytes(mut out, std.bytes.of_str(n.path))
+    out.push(if n.is_folder { 1 } else { 0 })
+    put_double(mut out, n.modified)
+    put_bytes(mut out, n.bytes)
+}
+
+/// The id is 0 until [[Files.add]].
+fn read_file_node(b: [u8], mut at: u64, origin: view str) -> Option<FileNode> {
+    let path = read_text(b, mut at)?
+    if path.is_empty() { return .None }
+    .Some(FileNode { id: 0, origin: origin.to_owned(), path, is_folder: read_byte(b, mut at)? == 1, modified: read_double(b, mut at)?, bytes: read_blob(b, mut at)?, dirty: false, sent: false })
+}
+
+/// Adds what a profile had, unless something is there.
+fn Files.add(mut f: Files, move n: FileNode) {
+    if f.at(n.origin, n.path).is_some() { return }
+    n.id = f.next_id()
+    f.nodes.push(move n)
+}
+
+/// Makes the folders of an origin that only one of two browsers had, but whose files the other changed.
+fn Files.mend(mut f: Files, origin: view str) {
+    let i: u64 = 0
+    while i < f.nodes.len() {
+        let folder = folder_of(f.nodes[i].path).to_owned()
+        if f.nodes[i].origin == origin && !folder.is_empty() && f.at(origin, folder).is_none() {
+            let (id, modified) = (f.next_id(), f.nodes[i].modified)
+            f.nodes.push(FileNode { id, origin: origin.to_owned(), path: folder, is_folder: true, bytes: [], modified, dirty: true, sent: false })
+        }
+        i += 1
+    }
+    // A file can't hold another one.
+    let files = [n.path.clone() for n in f.nodes if n.origin == origin && !n.is_folder]
+    f.nodes.retain({ n => n.origin != origin || !files.any({ p => n.path.len() > p.len() && is_within(n.path, p) }) })
+}
