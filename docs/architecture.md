@@ -636,6 +636,30 @@ column ends inside of them (`reuse.blood`), so three columns cost hardly more th
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.
 
+**Vertical text is laid out as if it were horizontal.** Blink's algorithms ask for inline and block
+sizes everywhere. Ours know one direction: `x` runs along the lines, `y` from one line to the next. So
+before layout, `turn_boxes` (`engine/layout/turned/turn.blood`) gives each box in vertical text a style
+whose sides, sizes and overflow have traded places (`engine/style/turn.blood`), and when `flatten` writes
+the fragments, `to_page` turns each rectangle back. Fragments are always in the page's directions, so
+what reads boxes later needs no second case. Only what is about lines or the start of scrolling asks for
+the writing mode. A page without vertical text pays for one look
+at its styles, and the lists below stay empty.
+
+- **Two directions per box.** `Boxes.faces` says how a box itself is seen, which is how the block around
+  it is written, and `Boxes.frames` how its content is.
+- **Two rows where they differ.** The outer row (`TURNED`) looks to its parent like any box and only lays
+  out the inner one, its core, which holds the content. If one is vertical and the other isn't (`ACROSS`),
+  the space given to the core has width and height swapped. In the tree both are one fragment again.
+- **Paint reads the page's own styles.** Layout sees `BoxNode.style`, which is turned. The fragments get
+  the style from `Boxes.upright`. `Boxes.on_first` holds turned styles for `::first-line`.
+- **Lines have a central baseline** in `vertical-rl` and `vertical-lr`, unless `text-orientation` is
+  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Shapes are those of horizontal text,
+  and paint turns them. Letters that should stand upright, as in Japanese, lie on their side for now, and
+  the ledger notes `layout.text.upright`.
+
+When something changes on such a page, results are reused as always, but the tree is written anew
+instead of patched.
+
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:

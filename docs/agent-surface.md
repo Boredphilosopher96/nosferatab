@@ -147,11 +147,20 @@ too, and explains the difference with the same machinery as `diff`:
 ```text
 $ nosferatab compare shop.html --reference chromium --out out
 Chromium -> nosferatab (Chrome/161.0.8219.4, pictures in out)
-2540 px differ, by up to 255 of 255
-[255,132 254x34] 2540 px in body e8
-  div.side e21
-    size 18x26.6719 -> 1280x18, the styles are the same, so the layout differs
-not supported yet: css.property.writing-mode
+914 px differ, by up to 255 of 255
+[11,8 13x49] 355 px in body e5
+  div.side e6
+    size 18x102 -> 18x46.6562, the styles are the same, so the layout differs
+[9,74 37x33] 317 px
+  div.side e6, as above
+[9,129 37x12] 242 px
+  html e3
+    size 1280x160 -> 1280x104.656
+  body e5
+    size 1264x136 -> 1264x80.6562
+  p e8
+    y 126 -> 70.6562, follows from the box of div.side
+not supported yet: css.property.text-orientation
 ```
 
 Chromium gets a fresh profile and is driven over its debugging pipe. A script reads each element's box
