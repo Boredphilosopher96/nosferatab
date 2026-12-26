@@ -385,8 +385,17 @@ struct Kept { uint32_t tmpl, ready; };
 // A long script or module that ran. Its compiled code, with every function that ran, stays when its
 // page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
 // each full collection, and has none for modules.
+// The text of a long script, see nt_v8_sources.cc.
+constexpr size_t kShareText = 32 << 10;
+struct SharedText {
+  std::string bytes;
+  size_t units;  // of UTF-16
+  bool is_ascii, is_latin;
+};
+class Widened;
 struct Known {
   v8::Global<v8::String> source;
+  std::shared_ptr<const SharedText> text;  // the same if it is long enough
   std::string url;
   uint32_t line;
   // One of them.
@@ -399,6 +408,7 @@ struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
   std::deque<Known> known;     // the most recent last
+  std::vector<Widened *> widened;
   std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
   uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
@@ -583,6 +593,11 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
   if (n > size_t(v8::String::kMaxLength)) return {};
   return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
 }
+// The one copy of a long text, or nothing if it is short or not UTF-8. Equal texts have the same.
+std::shared_ptr<const SharedText> nt_share_text(const uint8_t *s, size_t len);
+void nt_sources_end(nt_v8_rt *);
+// The source of a script. `text` is what nt_share_text said.
+v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *, const std::shared_ptr<const SharedText> &text, const uint8_t *s, size_t len);
 // Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
 bool nt_node_of(const Value *v, nt_v8_node *);
 bool nt_is_dom_exception(Local<Value>);

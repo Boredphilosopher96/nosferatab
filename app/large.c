@@ -9,7 +9,8 @@
  * a list grows in place, and most copies go away.
  *
  * Everything smaller goes on to the system's malloc. The system's own libraries call that one directly, so a
- * large block must never be given to one of them to free. */
+ * large block must never be given to one of them to free, grow or measure: no *NoCopy of Core Foundation with an
+ * allocator, no getline into one. What our own code calls has to be here in full, malloc_size too. */
 #ifndef __APPLE__
 #define _GNU_SOURCE
 #endif
@@ -20,9 +21,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
-#ifdef __APPLE__
 #include <dlfcn.h>
-#endif
 
 #define kLarge ((size_t)512 << 10)
 #define kRoom 8
@@ -61,6 +60,10 @@ static void find_system(void) {
   sys_free = (void (*)(void *))dlsym(RTLD_NEXT, "free");
   sys_malloc = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
 }
+/* How much a block has room for. The system's own knows nothing of ours and says 0. */
+#define usable malloc_size
+#define kUsable "malloc_size"
+#define kConst const
 /* Constructors of other files may allocate before one of this file could run. */
 #define FIND() do { if (__builtin_expect(!sys_malloc, 0)) find_system(); } while (0)
 #else
@@ -77,7 +80,19 @@ static int sys_memalign(void **out, size_t align, size_t size) {
   return 0;
 }
 #define FIND() ((void)0)
+#define usable malloc_usable_size
+#define kUsable "malloc_usable_size"
+#define kConst
 #endif
+static size_t sys_usable(kConst void *p) {
+  static _Atomic(size_t (*)(kConst void *)) known;
+  size_t (*f)(kConst void *) = atomic_load_explicit(&known, memory_order_relaxed);
+  if (!f) {
+    f = (size_t (*)(kConst void *))dlsym(RTLD_NEXT, kUsable);
+    atomic_store_explicit(&known, f, memory_order_relaxed);
+  }
+  return f(p);
+}
 
 /* `used`: how much of it has pages, because it was written to at some time. The ones from `ours` on are lent. */
 typedef struct { uintptr_t at; size_t size, ours, used, room; uint64_t freed; } Block;
@@ -279,6 +294,12 @@ void free(void *p) {
   if (__builtin_expect(maybe_ours(p), 0) && give(p)) return;
   sys_free(p);
 }
+/* V8 asks this on macOS after each block of its zones and uses all of what it hears. */
+size_t usable(kConst void *p) {
+  if (!p) return 0;
+  size_t n = __builtin_expect(maybe_ours(p), 0) ? size_of(p) : 0;
+  return n ? n : sys_usable(p);
+}
 int posix_memalign(void **out, size_t align, size_t size) {
   FIND();
   if (__builtin_expect(size >= kLarge, 0) && align <= 4096) { void *p = take(size, 0); if (p) { *out = p; return 0; } }
@@ -332,13 +353,7 @@ void *realloc(void *old, size_t size) {
   if (__builtin_expect(size >= kLarge, 0)) {
     /* From here on it is ours, so it is moved once. */
     if (!old) return malloc(size);
-#ifdef __APPLE__
-    extern size_t malloc_size(const void *);
-    size_t had = malloc_size(old);
-#else
-    extern size_t malloc_usable_size(void *);
-    size_t had = malloc_usable_size(old);
-#endif
+    size_t had = sys_usable(old);
     void *p = take(size, 0);
     if (p) {
       memcpy(p, old, had < size ? had : size);
@@ -348,3 +363,20 @@ void *realloc(void *old, size_t size) {
   }
   return sys_realloc(old, size);
 }
+
+/* The rest of the ways to say realloc and free. The system's would not find blocks from here. */
+#ifdef __APPLE__
+void *reallocf(void *old, size_t size) {
+  void *p = realloc(old, size);
+  if (!p && size) free(old);
+  return p;
+}
+#endif
+void *reallocarray(void *old, size_t n, size_t each) {
+  size_t size;
+  if (!__builtin_mul_overflow(n, each, &size)) return realloc(old, size);
+  errno = ENOMEM;
+  return NULL;
+}
+void free_sized(void *p, size_t size) { (void)size; free(p); }
+void free_aligned_sized(void *p, size_t align, size_t size) { (void)align; (void)size; free(p); }

@@ -12,6 +12,13 @@ cat > "$work/test.c" <<'C'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#define usable malloc_size
+#else
+#include <malloc.h>
+#define usable malloc_usable_size
+#endif
 size_t nosferatab_large_bytes(void);
 void nosferatab_large_rest(void);
 typedef struct { uint64_t *p; size_t n; uint64_t key; } Held;
@@ -20,6 +27,12 @@ static void fail(const char *why) { fprintf(stderr, "large-test: %s\n", why); ab
 /* Marks each page's first word and the last word. */
 static void mark(Held *h, size_t from) { for (size_t i = from / 512 * 512; i < h->n; i += 512) h->p[i] = h->key + i; h->p[h->n - 1] = h->key; }
 static void check(const Held *h, size_t n) { for (size_t i = 0; i < n; i += 512) if (h->p[i] != h->key + i && i != h->n - 1) fail("a block lost what was in it"); }
+/* V8 uses all that a block says to have room for, so each byte beyond the ones asked for has to be there. */
+static void fill(const Held *h) {
+  size_t asked = h->n * 8, room = usable(h->p);
+  if (room < asked) fail("a block says it has less room than was asked for");
+  memset((char *)h->p + asked, 0xa5, room - asked);
+}
 static uint64_t next(uint64_t *s) { *s ^= *s << 13; *s ^= *s >> 7; return *s ^= *s << 17; }
 static void *work(void *arg) {
   uint64_t seed = (uintptr_t)arg * 0x9e3779b97f4a7c15u + 1;
@@ -38,6 +51,7 @@ static void *work(void *arg) {
     }
     if (!h->p) fail("no memory");
     mark(h, 0);
+    fill(h);
     for (int j = RANDOM() % 4; j > 0; j--) {
       size_t n = RANDOM() % 4 ? h->n * 2 : h->n / 3 + 1, both = n < h->n ? n : h->n;
       if (n > (size_t)4 << 20) break;
@@ -48,6 +62,7 @@ static void *work(void *arg) {
       check(&old, both - 1);
       h->n = n;
       mark(h, 0);
+      fill(h);
     }
     check(h, h->n);
     h = atomic_exchange(&shelf[RANDOM() % 64], h);
