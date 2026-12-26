@@ -348,7 +348,7 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
  * array names the prototypes of those that have clones. The function that makes the late member `Blob`
  * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
  * it can't be cloned, and `clone(undefined, description)` makes the copy. */
-NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
+NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes, int32_t moves);
 /* The bytes of a packet, which it keeps, with the files in it. 0 when it holds what has no bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 /* Another like it, or NULL if it holds what only one can have, such as moved buffers. */
