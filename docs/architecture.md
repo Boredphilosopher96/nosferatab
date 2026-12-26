@@ -464,6 +464,14 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
 
+Moving between pages has one history for the page and all its frames (`joint_history.blood`): a list of steps,
+each with the entry every frame shows at that step. Every way to leave a document (a link, a form, `location`,
+`history`, a meta refresh, an agent) first asks the documents concerned, outermost first, through the Navigation
+API. Its rules are JavaScript that is compiled when a page first touches `navigation` (`navigation_js.blood`),
+driven step by step from `navigation_api.blood`, so no page or realm is held while handlers run. A page that never
+uses it pays nothing. When the first document arrives in a new frame or window of the same origin, the window that
+scripts already hold stays, with what they set on it (`nt_v8_bequeath`).
+
 A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
 task had not passed when it began. It waits for the jobs that were there before that, and goes before those that
 came later: timers whose time came during a long task, and messages to ports that the task sent. After 100 ms
