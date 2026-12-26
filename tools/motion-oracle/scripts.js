@@ -34,4 +34,10 @@ module.exports = [
   `const out = [typeof Animation, typeof KeyframeEffect, 'animate' in Element.prototype, document.timeline instanceof DocumentTimeline, typeof document.timeline.currentTime, Object.prototype.toString.call(document.timeline)]; const m = new Animation(new KeyframeEffect(a, {width: ['0px', '10px']}, 100)); out.push(m.playState, m.currentTime, m.effect.target === a); m.play(); out.push(m.playState, m.timeline === document.timeline); const c = new KeyframeEffect(m.effect); out.push(c.target === a, c.getKeyframes().length); const e = new AnimationPlaybackEvent('x', {currentTime: 3}); out.push(e.currentTime, e.timelineTime, e.type); return out`,
   // Out of the document and back.
   `const m = a.animate({width: ['0px', '100px']}, {duration: 100, fill: 'forwards'}); const p = a.parentNode; a.remove(); const out = [m.playState, a.getAnimations().length]; await wait(200); out.push(m.playState); p.append(a); out.push(getComputedStyle(a).width); return out`,
+  // On elements that have no style yet.
+  `const p = document.createElement('p'); const n = document.createElement('i'); n.style.display = 'block'; p.append(n); a.after(p); n.animate({width: ['0px', '50px']}, {duration: 50, fill: 'forwards'}); await wait(150); return [getComputedStyle(n).width, n.getAnimations().length]`,
+  // Taken back before a frame showed it, nobody hears of a CSS animation.
+  `const out = []; for (const t of ['animationstart', 'animationcancel', 'animationend']) document.addEventListener(t, e => out.push(t)); await frame(); a.className = 'run'; getComputedStyle(a).height; a.className = ''; getComputedStyle(a).height; await wait(100); out.push('then'); a.className = 'run'; await wait(100); a.className = ''; await wait(100); return out`,
+  // Sizes in whole px, wherever the box is.
+  `const out = []; for (const [x, w] of [[0.39, 76.27], [0.78, 76.54], [0.5, 20.4], [0.25, 20.5]]) { a.style.cssText = 'position:absolute;left:' + x + 'px;top:' + x + 'px;width:' + w + 'px;height:' + w + 'px'; out.push(a.offsetWidth, a.offsetHeight, a.offsetLeft) } return out`,
 ];

@@ -34,8 +34,14 @@ Work inside your package's directory. To change another package's public types, 
    and sizes. Use `@overflow(wrap)` or `Lu` for arithmetic on page data, since an overflow trap ends
    the context. `std.Unsafe` belongs in `native/` only.
 8. **Hot loops do not allocate.** Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper. Add
-   assembly only with a benchmark that shows the gain, and keep a Blood version that tests compare
-   it against.
+   assembly only with a benchmark that shows the gain.
+9. **Don't tie the design to Macs.** Sam wants other chips and systems later (2026-12-26). Whatever
+   depends on one, such as assembly, Metal, VideoToolbox, the sandbox, the Keychain, system fonts or a
+   system folder, sits behind a small interface in one place in `native/`. A portable version stands
+   beside it, and a test shows that both give the same result. Choose when building, so that the M1
+   pays nothing. Don't assume the page size, the size of a cache line or unused address bits.
+   [The design](docs/architecture.md#what-if-the-next-machine-isnt-a-mac) has the list. This asks for
+   no port now: tune for the M1.
 
 ## Before you open a pull request
 
@@ -70,6 +76,9 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   first pull request that breaks it, merges those before it, drops that one, and goes on with the rest.
   So `main` always holds exactly what was tested. Don't merge around it, and don't set its label
   `queue` by hand.
+- **`tools/merge.sh --first`** holds the queue for one pull request, so that nothing else lands before it,
+  also while its tests still run. It is for a large one that others keep getting in the way of, when the
+  coordinator says so. Your own `tools/merge.sh` then waits and says for whom.
 - **Changes to `.github/` or `tools/merge.sh`** don't go through the queue, because they decide what it
   does. The design thread reads them and merges them.
 - **`tools/merge.sh --direct`** merges without the queue. It is only for a broken queue or a broken
