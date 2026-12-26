@@ -637,6 +637,7 @@ static int feed(nt_conn *c, const uint8_t *at, size_t len) {
     }
     if (h->state != HEAD) {
       if (h->state == TRAILER) h->head_len += n;
+      h->received += n; /* What frames the chunks counts, as in Chromium. */
       if (!chunk_line(h, (const char *)line, n)) {
         fail(c, "net::ERR_INVALID_CHUNKED_ENCODING", "");
         return 0;

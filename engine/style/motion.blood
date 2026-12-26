@@ -40,6 +40,11 @@ pub struct Running {
     pub steered: bool = false
     /// A script has canceled it. It stays, or its element's style would start it again.
     pub off: bool = false
+    /// The parts of `timing` that a script has set, one bit for each of [[OWN_DELAY]] to [[OWN_EASING]]. Styles
+    /// leave them alone from then on.
+    pub own: u32 = 0
+    /// A script's keyframes in place of those that styles gave it.
+    pub own_frames: Option<(u32, Stack)> = .None
     /// [[Motion.turn]] when it came. Transitions are in that order.
     priv round: u32 = 0
     /// What the styles show.
@@ -47,12 +52,43 @@ pub struct Running {
     /// No frame has ended since styles started it. Chromium says nothing of a CSS animation until then,
     /// so scripts can take one back that they only looked at.
     priv is_fresh: bool = false
+    /// It has reached its end, or its start on the way back, which a script waits for.
+    pub over: bool = false
     /// What events have been told about.
     pub told: Phase
     pub told_turn: Option<f64>
     /// The next one on the same element, or the next free row, plus one.
     priv next: u32
     priv used: bool
+}
+
+pub const OWN_DELAY: u32 = 1
+pub const OWN_END_DELAY: u32 = 2
+pub const OWN_DURATION: u32 = 4
+pub const OWN_ITERATIONS: u32 = 8
+pub const OWN_START: u32 = 16
+pub const OWN_DIRECTION: u32 = 32
+pub const OWN_FILL: u32 = 64
+pub const OWN_EASING: u32 = 128
+
+/// `styled` with the parts of `mine` that a script has set. After `AnimationEffect::UpdateSpecifiedTiming`.
+pub fn Timing.with_own(styled: Timing, mine: Timing, own: u32) -> Timing {
+    let out = styled.clone()
+    if own & OWN_DELAY != 0 { out.delay = mine.delay }
+    if own & OWN_END_DELAY != 0 { out.end_delay = mine.end_delay }
+    if own & OWN_DURATION != 0 { out.duration = mine.duration }
+    if own & OWN_ITERATIONS != 0 { out.iterations = mine.iterations }
+    if own & OWN_START != 0 { out.iteration_start = mine.iteration_start }
+    if own & OWN_DIRECTION != 0 { out.direction = mine.direction }
+    if own & OWN_FILL != 0 { out.fill = mine.fill }
+    if own & OWN_EASING != 0 { out.easing = mine.easing.clone() }
+    out
+}
+
+/// The keyframes that it shows, if it isn't just between two values.
+pub fn Running.frames(r: Running) -> Option<(u32, Easing, Stack)> {
+    if r.own_frames is .Some((set, stack)) { return .Some((set, .Linear, stack)) }
+    match r.what { .Frames { set, easing, stack, .. } => .Some((set, easing.clone(), stack)), _ => .None }
 }
 
 /// A value that is on top of what the cascade says.
@@ -85,6 +121,8 @@ pub struct Motion {
     pub calls: bool = false
     pub began: f64 = 0.0
     pub asked: bool = false
+    /// Some script's keyframes have logical properties, so what covers what can change with any style.
+    pub turned: bool = false
     priv serials: u32 = 0
     /// By node id, the round of layout in which it was first styled. Empty without containers.
     priv born: Vec<u32> = []
@@ -107,6 +145,8 @@ pub struct Motion {
     asked_frame: Option<(u32, f64)> = .None
     /// Somebody asks what shows without what is above a row. See [[Styles.committed]].
     asked_below: Option<(u32, bool)> = .None
+    /// The boxes of the element being styled that only an animation hides, which goes on.
+    priv hidden: Vec<Pseudo> = []
     /// Counts the times at which styles were brought up to date.
     turn: u32 = 0
 }
@@ -123,6 +163,11 @@ pub struct Happening {
     pub name: str
     /// In ms.
     pub elapsed: f64
+    /// Which row it came from.
+    pub row: u32
+    pub serial: u32
+    /// Transitions that started together have the same.
+    priv round: u32
 }
 
 pub fn Motion.new() -> Motion { Motion { now: 0.0, rows: [], heads: [], free: 0, live: 0, sets: [], layers: [] } }
@@ -236,7 +281,18 @@ pub fn label_of(prop: nt.css.PropId, label: str) -> str { if label.is_empty() { 
 priv fn Motion.note(mut m: Motion, i: u64, kind: HappeningKind, elapsed: f64) {
     let r = m.rows[i]
     let name: str = match r.what { .Transition { prop, label, .. } => label_of(prop, label), .Frames { name, .. } => name.clone() }
-    m.happened.push(Happening { kind, who: r.who, pseudo: r.pseudo, name: move name, elapsed })
+    let at = m.happened.len()
+    while at != 0 {
+        let last = m.happened[at - 1]
+        // The end of an older transition is told before the start of those that replace it and its like.
+        let is_newer = kind == .TransitionCancel && last.kind is .TransitionRun | .TransitionStart && last.serial > r.serial
+        // Those of one element that change together come by name.
+        let is_alike = if kind == .TransitionCancel { last.kind == kind } else { kind is .TransitionRun | .TransitionStart && last.kind is .TransitionRun | .TransitionStart }
+        let is_later = is_newer || is_alike && last.round == r.round && last.who == r.who && last.pseudo == r.pseudo && last.name.cmp(name) == .Greater
+        if !is_later { break }
+        at -= 1
+    }
+    let _ = try m.happened.insert(at, Happening { kind, who: r.who, pseudo: r.pseudo, name: move name, elapsed, row: i.to_u32() + 1, serial: r.serial, round: r.round })
 }
 
 /// Takes away the row `at`, a number as [[Motion.first]] gives.
@@ -245,9 +301,18 @@ pub fn Motion.remove(mut m: Motion, at: u32) {
     if m.rows[i].scripted {
         if m.rows[i].what is .Frames { set, .. } {
             m.sets[set.to_u64()].tracks = []
+            m.sets[set.to_u64()].logical = .None
             m.spare_sets.push(set)
         }
     } else {
+        if m.rows[i].own_frames is .Some((set, _)) {
+            m.sets[set.to_u64()].tracks = []
+            m.sets[set.to_u64()].logical = .None
+            m.spare_sets.push(set)
+        }
+        // A transition that has got to its end by now was not cut short.
+        let last = m.rows[i].moment(m.now)
+        if last.phase == .After && m.rows[i].what is .Transition { .. } { m.tell(i, last) }
         if m.telling && (m.rows[i].told == .Before || m.rows[i].told == .Active) { m.note_cancel(i) }
         if m.rows[i].held { m.calls = true }
     }
@@ -330,7 +395,7 @@ pub fn Engine.frame_set(mut e: Engine, mut m: Motion, name: view str, mode: nt.c
             if s.block == block && s.start == start && s.mode == mode && s.rtl == rtl { return .Some(k.to_u32()) }
         }
         for r in rule + 1..e.sheets[sheet.to_u64()].sheet.rules[rule.to_u64()].end { let _ = e.items_of(sheet, r) }
-        m.sets.push(FrameSet.build(e.sheets[sheet.to_u64()], e.blocks[block.to_u64()], rule, mode, rtl))
+        m.sets.push(FrameSet.build(e.sheets[sheet.to_u64()], e.blocks[block.to_u64()], rule, mode, rtl, false))
         return .Some((m.sets.len() - 1).to_u32())
     }
     .None
@@ -607,8 +672,15 @@ pub fn Styles.set_time(mut s: Styles, doc: nt.dom.Doc, now: f64) -> bool {
         if !r.used { continue }
         let node = r.node
         let to = r.moment(now)
+        let local = r.local(now)
+        let over = if r.rate >= 0.0 { local >= r.timing.end() } else { local <= 0.0 }
         if r.told != to.phase || r.told_turn != to.iteration { told.push(i.to_u32()) }
-        if to == r.shown || !lives(doc, node) { continue }
+        let (turned, stays) = (over != r.over, to == r.shown || !lives(doc, node))
+        if turned {
+            if s.motion.rows[i].held { s.motion.calls = true }
+            s.motion.rows[i].over = over
+        }
+        if stays { continue }
         s.tracking.mark(doc, node, TICK)
         changed = true
     }

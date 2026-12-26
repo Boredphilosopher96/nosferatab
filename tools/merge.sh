@@ -83,7 +83,7 @@ reach() {
     if grep -qxF "$d" <<< "$done"; then continue; fi
     done+="$d"$'\n'
     for name in $(grep -oE 'Dep \{ name: "[^"]+"' "$d/package.blood" | cut -d'"' -f2); do
-      dep=$(grep -lE "^ *name: \"$name\"" -- */*/package.blood app/package.blood | head -1 || true)
+      dep=$(grep -lE "^ *name: \"$name\"" -- */*/package.blood */package.blood | head -1 || true)
       if [ -n "$dep" ]; then todo+=$'\n'$(dirname "$dep"); fi
     done
     todo=$(sed '/^$/d' <<< "$todo")
@@ -105,7 +105,7 @@ tests() {
   if native/deps/build.sh; then
     blood test || stop "tests fail with the newest main merged in"
   else
-    all=$(packages "origin/main...$head" | grep -vE '^(native|app)' || true)
+    all=$(packages "origin/main...$head" | grep -vE '^(native|app|program|tests)' || true)
     say "the native libraries don't build here, so testing only: ${all:-nothing}"
     # shellcheck disable=SC2086
     if [ -n "$all" ]; then blood test $all || stop "tests fail with the newest main merged in"; fi
