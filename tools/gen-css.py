@@ -262,7 +262,7 @@ for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
         for n in left.split(", "):
             if n not in ident: raise SystemExit(f"grammar: no property {n!r}")
             grammar[ident[n]] = SHORT[right] if right[0] == "!" else Grammar(right, rules).whole()
-named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track")}
+named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track", "image", "transform-fn")}
 grammar_at = [0, 0]
 for n in names:
     i = ident[n]
