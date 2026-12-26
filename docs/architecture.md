@@ -234,7 +234,7 @@ opened (`exclusive`), which is right for measuring a page's performance.
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
 this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
 callback, while other threads kept working. So `tools/build.sh` links a small C `main` with Blood built as
-a library, and every turn of a context is an exported function (`app/lane.blood`). `chrome://crash` trips a
+a library, and every turn of a context is an exported function (`program/calls.blood`). `chrome://crash` trips a
 check on purpose, and `tools/crash-test.mjs` uses it. A program from `blood build` ends at the first trap.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
@@ -593,13 +593,15 @@ list dependencies.
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
-| 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
+| 11 | `nosferatab` | `app/run.blood` | Front door, lanes, command line |
+| 12 | `nosferatab.program` | `program/main.blood` | The executable: real layers, and what V8 and the lanes call through C |
+| 12 | `nosferatab.tests` | `tests/host_tests.blood` | Tests of the whole browser with stand-ins |
 
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
 waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
 
-`native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
+`native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` and `program` connect
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
 `Shaper.Boxes`, whose characters are all squares. Expected layouts can then be worked out by hand.
 
