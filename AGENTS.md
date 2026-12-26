@@ -61,6 +61,8 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 
 ## CI and merging
 
+- **The merge queue is switched off for now,** because its workflow doesn't start. `tools/merge.sh`
+  tests your branch with the newest `main` here and merges directly, as before. Don't use `--queue`.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they
