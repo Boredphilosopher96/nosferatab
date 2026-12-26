@@ -129,6 +129,37 @@ this protects from other users only.
 `nosferatab mcp --secrets okta,github`. Without the flag there is no keeper and no secret. The person who
 registers the server decides, in one place, and it costs the agent no context.
 
+### When is the person asked?
+
+`--secrets` says yes in advance, and an agent with a shell can write that flag itself. So the keeper asks too, with
+Touch ID or the Mac's password. This is a plan, not built yet:
+
+| The secret is for | Asked by default | Why |
+|---|---|---|
+| Loopback origins only | Never | Test accounts on the person's own machine, and tests must run with nobody there |
+| Anything else | At the first password that a browser session sends to an origin | One question for one sign-in, at the moment that it says something: "Sign in to acme.okta.com with okta?" |
+| Anything, stored with `--ask always` | Each time it is sent | For accounts that can do harm |
+
+- The keeper asks when the password is about to leave, not when a field is filled, so the question names the real address.
+- The rule is sealed in the vault. Making it weaker asks as well.
+- If nobody answers within a minute, the agent gets `needs_person` and can go on with other work.
+- Asking at every use by default would teach people to say yes without reading.
+- It doesn't limit what an agent does once it is signed in.
+
+**This only holds if nobody can go around our program.** Another program that wants the key gets the Keychain's prompt.
+But our builds are signed without the hardened runtime, so a shell could load a library into ours
+(`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. Builds for real passwords need the hardened runtime, with
+the exception for V8's compiler, and that has to be measured and tested on a Mac.
+
+### Can one signature stop the prompt after each build?
+
+A certificate that we make ourselves probably can't. The Keychain checks two things, and
+[both must hold](https://developer.apple.com/forums/thread/845980): the entry's access list, which would accept a
+stable certificate, and its partition list. Someone whose builds had such a certificate
+[found a new hash of the program in that second list after each upgrade](https://developer.apple.com/forums/thread/98484),
+and was asked again. That is one old report, not Apple's word. A signature with a team from Apple should be stable in both. A free
+Apple ID in Xcode may be enough for one's own builds. Both are to be tried on a Mac with a made-up password before we rely on them.
+
 ## 4. SSO: one password, many sites
 
 **The app is at `shop.acme.test`, and the password belongs to `acme.okta.com`. Whose secret is it?**
@@ -246,7 +277,8 @@ Said plainly, so that nobody relies on it:
 | Profiles | |
 | Sandbox, measured on Apple silicon | Before anyone stores a real password |
 | `login` with a live view | |
-| `--in-page`, `--ask` | |
+| Asking the person, hardened runtime | Before anyone stores a real password |
+| `--in-page` | |
 
 **How it is tested:** a local identity provider (`harness/idp`) with made-up accounts, a user, password and code step, two
 apps behind it, and pages that attack: a look-alike origin, a script that sends the field elsewhere, a `307`
