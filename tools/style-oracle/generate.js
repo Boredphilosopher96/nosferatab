@@ -1,12 +1,12 @@
 // Asks real Chromium for computed styles and writes them as Blood data.
-// Run from the repository root with Playwright's Chromium: node tools/style-oracle/generate.js
-const { chromium } = require('playwright');
+// Run from the repository root with Playwright installed: node tools/style-oracle/generate.js
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const pages = require('./pages.js');
 const props = require('./props.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\$/g, '$$$$') + '"';
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const out = [];
   const read = ([props, only]) => {
