@@ -7,7 +7,7 @@ and uses made-up files, no Keychain and no secrets.
 
 --online also opens https://example.com, for the certificate check inside the sandbox.
 """
-import ctypes, hashlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, threading, time
+import ctypes, hashlib, json, os, pathlib, plistlib, re, shutil, statistics, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 program = os.path.abspath(sys.argv[1])
@@ -113,10 +113,19 @@ if is_mac:
     # Only tools/sign-mac.sh closes the loader.
     signature = subprocess.run(["codesign", "--display", "--verbose=4", program], capture_output=True, text=True).stderr
     if re.search(r"flags=\S*\bruntime\b", signature):
-        # The loader prints this for a program that accepts orders from its environment. Those could also
-        # name a library to load.
-        r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
-        check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
+        given_up = subprocess.run(["codesign", "--display", "--entitlements", "-", "--xml", program], capture_output=True).stdout
+        given_up = plistlib.loads(given_up) if given_up else {}
+        check("the signature gives up only what V8's compiler needs", given_up == {"com.apple.security.cs.allow-jit": True}, given_up)
+        # Without System Integrity Protection macOS lets everybody give the loader orders, whatever a
+        # program's signature says. Any other answer, or none, counts as protected.
+        protection = subprocess.run(["csrutil", "status"], capture_output=True, text=True).stdout.strip()
+        if re.search(r"status: disabled\b", protection):
+            print(f"--    not tried whether the loader takes orders from outside, because this Mac allows them for all programs: {protection}")
+        else:
+            # The loader prints this for a program that accepts orders from its environment. Those could
+            # also name a library to load.
+            r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
+            check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, f"{protection} {r.stderr[:200]}")
     else:
         check("the loader takes no orders from outside", False, "the program isn't signed for that; run tools/sign-mac.sh on it first")
     said, good = a.tool("open", url=str(outside / "private.html"))
