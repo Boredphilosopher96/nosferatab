@@ -137,6 +137,10 @@ pub struct Session {
     /// Of the current step.
     priv now: f64
     priv wall: f64
+    /// The pages on other threads than the rest, which are workers, and how to call them.
+    priv away: Vec<(u32, Caller)>
+    /// Calls the thread of all others, once there is one elsewhere.
+    priv home: Caller
 }
 
 /// Chromium stops here too.
@@ -148,7 +152,7 @@ priv const MAX_KEPT: u64 = 100 << 20
 pub fn Session.new() -> Session {
     Session {
         contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
-        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, now: 0.0, wall: 0.0
+        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
 
@@ -227,6 +231,7 @@ pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
+    if owner % OWNER_BLOCK == 0 { s.away.retain({ a => a.0 != owner / OWNER_BLOCK }) }
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
@@ -254,6 +259,34 @@ priv fn Session.stop(mut s: Session, i: u64) {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
+}
+
+/// Owners whose numbers differ only below this are on the same thread.
+pub const OWNER_BLOCK: u32 = 4096
+
+/// From now on the block of `owner` belongs to another thread, which `caller` wakes. `home` wakes the
+/// one of all others.
+pub fn Session.send_away(mut s: Session, owner: u32, caller: Caller, home: Caller) {
+    s.away.push((owner / OWNER_BLOCK, caller))
+    s.home = home
+}
+
+/// Whether several threads use the session. None of them may wait while it holds it then.
+pub fn Session.is_shared(s: Session) -> bool { !s.away.is_empty() }
+
+/// Tells the threads of the other pages what came for them while `owner` looked.
+pub fn Session.call_others(s: Session, owner: u32) {
+    let block = owner / OWNER_BLOCK
+    let is_away = s.away.any({ a => a.0 == block })
+    let home = is_away && !s.notes.is_empty()
+    for m in s.mail {
+        if m.owner / OWNER_BLOCK == block { continue }
+        match s.away.find({ a => a.0 == m.owner / OWNER_BLOCK }) {
+            .Some(a) => a.1.call()
+            .None => { home = home || is_away }
+        }
+    }
+    if home { s.home.call() }
 }
 
 /// What happened to the requests of a page since the last call.
@@ -939,18 +972,30 @@ pub fn SessionRef.open(move s: Session) -> SessionRef { SessionRef { raw: std.ho
 pub fn SessionRef.none() -> SessionRef { SessionRef { raw: 0 } }
 pub fn SessionRef.close(r: SessionRef) { let _ = std.hot.try_box_drop<SessionSlot>(r.raw) }
 
-/// Lends the session to `f`. Answers `None` when it is taken already or gone. `f` must not run
-/// JavaScript, which may need the session.
+/// How long a thread waits for another that holds the session. That takes some microseconds, unless
+/// the other one failed a check and holds it for ever.
+priv const PATIENCE_NS: u64 = 2_000_000_000
+
+/// Lends the session to `f`. Answers `None` when it is gone. `f` must not run JavaScript, which may
+/// need the session, and must not ask for it again.
 pub fn SessionRef.with<R>(r: SessionRef, f: (mut Session) -> R from { f }) -> Option<R> {
-    match std.hot.try_box_ticket<SessionSlot>(r.raw, KEY) {
-        .Claimed(ticket) => {
-            let (lease, slot) = std.hot.box_open(move ticket)
-            let s = slot.session.view_of_mut()
-            let out = f(mut s[0])
-            std.hot.box_restore(move lease, move slot)
-            .Some(out)
+    let end: u64 = 0
+    while true {
+        match std.hot.try_box_ticket<SessionSlot>(r.raw, KEY) {
+            .Claimed(ticket) => {
+                let (lease, slot) = std.hot.box_open(move ticket)
+                let s = slot.session.view_of_mut()
+                let out = f(mut s[0])
+                std.hot.box_restore(move lease, move slot)
+                return .Some(out)
+            }
+            .Busy => {
+                let now = std.perf.now_ns()
+                if end == 0 { end = now + PATIENCE_NS }
+                if now >= end { return .None }
+            }
+            .Invalid => { return .None }
         }
-        .Busy => .None
-        .Invalid => .None
     }
+    .None
 }
