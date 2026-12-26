@@ -82,11 +82,13 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   broken queue or a broken `main`, when the coordinator says so.
 - **What must be green to merge:** Linux, always. macOS only when the pull request changes `native/`,
   `.github/`, `workspace.blood` or `tools/install-blood.sh`; nothing else waits for a macOS runner.
+  The queue's own files (`.github/queue/`, `queue.yml`) don't either, because they run only on Linux.
   A macOS job that failed stops the merge in every case, until macOS passes on a newer commit.
 - **A pass on Sam's Mac counts** in place of the runner: `tools/merge.sh --mac-tested <full commit>`.
   Use it only when the coordinator told you that this exact commit passed there. The pass stays valid
   when you merge `main` into your branch afterwards, or change other files. The tool refuses when your
-  own change to the files above is no longer the same. The merge message records both commits.
+  own change to the files above is no longer the same. If `main` changed lines right next to yours, it
+  also refuses when you committed to those files since. The merge message records both commits.
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.

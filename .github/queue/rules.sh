@@ -2,8 +2,9 @@
 # What a pull request needs before it may be merged. tools/merge.sh and the merge queue both read this.
 # Expects $api (repos/OWNER/NAME) and a clone with an up-to-date origin/main.
 
-# A change to these needs a pass on macOS.
-mac_paths=(native .github workspace.blood tools/install-blood.sh)
+# A change to these needs a pass on macOS. The queue itself runs only on Linux.
+mac_paths=(native .github workspace.blood tools/install-blood.sh ':!.github/queue' ':!.github/workflows/queue.yml')
+mac_names="native/, .github/ (without the queue), workspace.blood and tools/install-blood.sh"
 
 needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 # These decide what gets merged, so a pull request that changes them doesn't go through the queue.
@@ -32,7 +33,7 @@ mac_problem() {
   elif git merge-base --is-ancestor "$1" origin/main; then
     echo "the Mac tested $1, which is main, not this branch"
   elif ! same_change "$1" "$2"; then
-    echo "the Mac tested $1, but since then the branch changed what it does in: ${mac_paths[*]}"
+    echo "the Mac tested $1, but since then the branch changed what it does in $mac_names"
   fi
 }
 # checks COMMIT: the newest run of each check, as NAME STATUS CONCLUSION, without the queue's own jobs.
@@ -70,7 +71,7 @@ macos_state() {
 mac_note() {
   printf "macOS: passed on Sam's Mac at %s." "$1"
   if [ "$1" != "$2" ]; then
-    printf " The merged commit is %s, which was not tested there. The branch's own change to %s is identical in both." "$2" "${mac_paths[*]}"
+    printf " The merged commit is %s, which was not tested there. The branch's own change to %s is identical in both." "$2" "$mac_names"
   fi
 }
 # merge NUMBER HEAD METHOD [MAC]: merges on GitHub and prints the new commit of main. GitHub needs a
