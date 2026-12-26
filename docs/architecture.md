@@ -334,7 +334,18 @@ differently.
 the finished size of its containing block. So layout of the flow only leaves a placeholder at its
 static position (`Work.put_positioned`), and one walk afterwards sizes and places each box
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
-children. `Fragment.order` keeps the document order that painting needs.
+children. `Fragment.order` keeps the document order that painting needs, with `Tree.ranks` where an
+anonymous block has changed it.
+
+**CSS anchors are found on the same walk** (`engine/layout/anchored.blood`; `engine/page/anchor.blood` is
+about scroll anchoring, which is something else). By the time that a box is placed, the walk has passed
+all that Blink lets it be anchored to, so it notes where anchors are and which scroll containers, sticky
+boxes and transforms are around them. The style of an anchored box holds its anchor functions
+unevaluated, and one more style for each `position-try-fallbacks`; layout evaluates them and tries the
+styles one after the other. The box goes to where its anchor shows now, so scrolling an anchor needs a new layout
+(`Tree.follows_anchors`), in which only anchored boxes are laid out again. Blink moves the box by a
+translation instead and lays it out later. A page without `position-anchor`, `position-area` or an anchor
+function skips all of it after one check of `Styles.anchor_use`.
 
 **What a table says beside its fragments.** The fragment of a table covers its captions too. When it has
 captions, columns or collapsed borders, `Fragment.text` points into `Tree.tables`: where the grid is,
@@ -342,7 +353,8 @@ which columns have a background and where, and one entry per edge of the grid wi
 won. That is why a cell, row or section in a table with collapsed borders has a style of its own in the
 tree: its borders have the widths that layout used and no color, so painting draws only the edges.
 `HIDDEN` in `Fragment.edges` marks rows and cells that `visibility: collapse` took out. They keep their
-place in the tree, because scripts can still ask for their rectangle.
+place in the tree, because scripts can still ask for their rectangle. `position-visibility` hides boxes
+the same way.
 
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
