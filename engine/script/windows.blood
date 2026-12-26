@@ -13,6 +13,16 @@ const CONTENT_WINDOW: u32 = 0x5f45
 const CONTENT_DOCUMENT: u32 = 0x5f46
 const WINDOW_NAME: u32 = 0x5f47
 const WINDOW_STOP: u32 = 0x5f60
+const WINDOW_CLOSED: u32 = 0x5f48
+const WINDOW_FOCUS: u32 = 0x5f49
+const WINDOW_IDLE: u32 = 0x5f4a
+const OPENER: u32 = 0x5f4b
+const CLUSTER: u32 = 0x5f4c
+const BAR_VISIBLE: u32 = 0x5f4d
+const DOMAIN: u32 = 0x5f4e
+const WINDOW_EVENT: u32 = 0x5f4f
+const WINDOW_STATUS: u32 = 0x5f5e
+const HAS_FOCUS: u32 = 0x5f5f
 // Functions for [[STRANGER_SOURCE]].
 const ASK_STRANGER: u32 = 0x5f50
 const POST_TO_STRANGER: u32 = 0x5f51
@@ -20,6 +30,9 @@ const MOVE_STRANGER: u32 = 0x5f52
 const OWN_ORIGIN: u32 = 0x5f53
 /// What V8 calls by itself, `NT_V8_STAND_IN` there.
 const STAND_IN: u32 = 0x5f54
+/// The parts of a browser's window from here on, in the order of [[BARS]].
+const BAR_GET: u32 = 0x5f58
+const BARS: [str; 6] = ["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"]
 
 /// `null`, so that a page can test for `parent === null`.
 priv fn ret_window(c: Call, to: Option<Host>) needs { Js } {
@@ -30,8 +43,20 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
     if (c.op == WINDOW_PARENT || c.op == WINDOW_TOP) && leaving_of(c.host) == .Removed { return Js.ret_null() }
     match c.op & ~SETS {
         WINDOW_STOP => stop_loading(c.host)
+        WINDOW_PARENT | WINDOW_TOP if is_detached(c.host) => Js.ret_null()
+        WINDOW_CLOSED => Js.ret_bool(is_detached(c.host))
+        HAS_FOCUS => Js.ret_bool(has_focus(c.host))
+        WINDOW_FOCUS => focus_window(c.host)
+        // Only a window that a script opened closes or goes to the back.
+        WINDOW_IDLE => {}
+        OPENER => Js.ret_null()
+        CLUSTER => Js.ret_bool(c.host.page.with({ mut p => is_secure(p.maker()) }) ?? false)
+        BAR_VISIBLE => Js.ret_bool(!is_detached(c.host))
+        x if x >= BAR_GET && x < BAR_GET + 6 => ret_single(c, BAR_PROP, x - BAR_GET)
         WINDOW_PARENT => ret_window(c, .Some(match around(c.host) { .Some(a) => a.host, .None => c.host }))
         WINDOW_TOP => ret_window(c, .Some(topmost(c.host)))
+        FRAME_COUNT if is_detached(c.host) => Js.ret_number(0.0)
+        FRAME_AT if is_detached(c.host) => Js.ret_missing()
         FRAME_COUNT => Js.ret_number(frame_nodes(c.host).len().to_f64())
         FRAME_AT => {
             let nodes = frame_nodes(c.host)
@@ -41,7 +66,7 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
         }
         FRAME_ELEMENT => {
             let .Some(a) = around(c.host) else { return Js.ret_null() }
-            if !shares_origin(c.host, a.host) { return Js.ret_null() }
+            if is_detached(c.host) || !shares_origin(c.host, a.host) { return Js.ret_null() }
             ret_own(wrap_node(a.host.page, open_main(a.host), a.node))
         }
         CONTENT_WINDOW => ret_window(c, subframe_host(c.host, node_ref_of(c.this)))
@@ -50,11 +75,25 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
             if !shares_origin(c.host, h) { return Js.ret_null() }
             ret_own(wrap_target(h, open_main(h), .Node { node: h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) ?? node_ref_of(c.this) }))
         }
+        WINDOW_NAME if is_detached(c.host) => if c.op & SETS == 0 { Js.ret_text("") }
+        DOMAIN => if c.op & SETS != 0 { set_domain(c.host, arg_text(args, 0, text)) } else { Js.ret_text(domain_of(c.host)) }
         WINDOW_NAME if c.op & SETS != 0 => {
             let name = arg_text(args, 0, text).to_owned()
-            let _ = c.host.with_web({ mut w => w.subframes.name = .Some(name.clone()) })
+            if around(c.host) is .Some(a) { let _ = with_subframe(a.host, a.node, { mut f => f.name = name.clone() }) }
+            else { let _ = c.host.with_web({ mut w => w.subframes.name = name.clone() }) }
         }
         WINDOW_NAME => Js.ret_text(window_name(c.host))
+        WINDOW_STATUS if c.op & SETS != 0 => {
+            let status = arg_text(args, 0, text).to_owned()
+            let _ = c.host.with_web({ mut w => w.subframes.status = status.clone() })
+        }
+        WINDOW_STATUS => Js.ret_text(c.host.with_web({ mut w => w.subframes.status.clone() }) ?? "")
+        WINDOW_EVENT => {
+            let .Some(.Some((id, target))) = c.host.realm({ mut r => r.events.running }) else { return Js.ret_undefined() }
+            // Scripts outside of a shadow tree could see into it.
+            if target is .Node { node } && c.host.page.with({ mut p => p.doc.resolve(node) is .Some(n) && p.doc.node(root_of(p, n)).kind == .ShadowRoot }) == .Some(true) { return Js.ret_undefined() }
+            ret_own(wrap_event(c.host, c.world, id))
+        }
         // The first argument of each of these is the function's own number, which nothing here uses.
         STAND_IN if args.len() < 2 => {
             let own = c.host.page.with({ mut p => shown_origin(p) }) ?? "null"
@@ -62,8 +101,9 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
         }
         STAND_IN => {
             let group = arg(args, 1).number.to_u32()
-            for to in family(topmost(c.host)) { if to.group == group { return ret_own(stand_in(c.host, c.world, to)) } }
-            Js.ret_null()
+            let key: u32 = std.u32.MAX
+            for to in family(topmost(c.host)) { if to.group == group { key = to.with_web({ mut w => w.subframes.key }) ?? 0 } }
+            ret_own(stand_in(c.host, c.world, key, arg(args, 2).number != 0.0))
         }
         OWN_ORIGIN => Js.ret_text(c.host.page.with({ mut p => shown_origin(p) }) ?? "null")
         ASK_STRANGER => {
@@ -79,6 +119,8 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
                     "parent" => ret_window(c, .Some(match around(to) { .Some(a) => a.host, .None => to }))
                     "top" => ret_window(c, .Some(topmost(to)))
                     "window" => ret_window(c, .Some(to))
+                    "location" => ret_own(single(to, main_world(to), LOCATION, 0))
+                    "frame" => if !ret_frame_named(Call { host: to, ..c }, arg_text(args, 3, text)) { Js.ret_undefined() }
                     _ => Js.ret_number(frame_nodes(to).len().to_f64())
                 }
                 _ => Js.ret_null()
@@ -93,7 +135,8 @@ priv fn windows_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.C
             let word = arg_text(args, 2, text)
             let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
             let .Some(url) = nt.net.Url.parse(word, .Some(base)) else {
-                return Js.throw_dom("SyntaxError", "Failed to set the 'href' property on 'Location': '$word' is not a valid URL.")
+                let how = if arg(args, 3).number == 0.0 { "set the 'href' property" } else { "execute 'replace'" }
+                return Js.throw_dom("SyntaxError", "Failed to $how on 'Location': '$word' is not a valid URL.")
             }
             if url.scheme == "javascript" || !may_navigate(c.host, to) {
                 let how = if arg(args, 3).number == 0.0 { "set a named property 'href' on" } else { "execute 'replace' on" }
@@ -118,27 +161,94 @@ priv fn frame_nodes(h: Host) -> Vec<nt.base.NodeRef> { h.with_web({ mut w => [r.
 
 /// What scripts named the window, or the frame's `name`.
 priv fn window_name(h: Host) -> str {
-    if h.with_web({ mut w => w.subframes.name.clone() }) is .Some(.Some(name)) { return name }
-    let .Some(a) = around(h) else { return "" }
-    frame_name(a.host, a.node)
+    match around(h) { .Some(a) => frame_name(a.host, a.node), .None => h.with_web({ mut w => w.subframes.name.clone() }) ?? "" }
 }
 
 priv fn frame_name(h: Host, node: nt.base.NodeRef) -> str {
-    h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { (p.doc.attr(n, nt.base.names.NAME) ?? "").to_owned() } else { "" } }) ?? ""
+    h.with_web() { mut w =>
+        let at = w.subframes.find(node)
+        if at < w.subframes.rows.len() { w.subframes.rows[at].name.clone() } else { "" }
+    } ?? ""
 }
 
-/// The window of a frame whose element has this name, for `window.preview`. Answers whether there is one.
+/// The window of the first frame with this name, for `window.preview`. Answers whether there is one.
 fn ret_frame_named(c: Call, name: view str) -> bool needs { Js, std.sys.Clock, nt.text.Shaper } {
+    if is_detached(c.host) { return false }
     for node in frame_nodes(c.host) {
         if name.is_empty() || frame_name(c.host, node) != name { continue }
+        // A page of another origin can't take a name that its frame's element doesn't give it.
+        if host_in(c.host, node) is .Some(inner) && !shares_origin(c.host, inner) {
+            let given = c.host.page.with({ mut p => p.doc.resolve(node) is .Some(n) && p.doc.attr(n, nt.base.names.NAME) == .Some(name) })
+            if given != .Some(true) { return false }
+        }
         ret_window(c, subframe_host(c.host, node))
         return true
     }
     false
 }
 
-/// Whether scripts of one page may use everything of the other.
+/// Whether the document is out of its frame, though scripts can still hold its window.
+fn is_detached(h: Host) -> bool {
+    let .Some(a) = around(h) else { return false }
+    if host_in(a.host, a.node) is .Some(there) { there.group != h.group || is_detached(a.host) } else { true }
+}
+
+/// Whether scripts of one page may use everything of the other. Pages that both set the same
+/// `document.domain` may, and one that did without the other may not.
 pub fn shares_origin(a: Host, b: Host) -> bool {
+    if a.group == b.group { return true }
+    let x = a.with_web({ mut w => w.subframes.domain.clone() }) ?? .None
+    let y = b.with_web({ mut w => w.subframes.domain.clone() }) ?? .None
+    if x.is_none() && y.is_none() { return has_same_origin(a, b) }
+    x == y && scheme_of(a) == scheme_of(b)
+}
+
+priv fn scheme_of(h: Host) -> str { h.page.with({ mut p => p.asker().scheme.clone() }) ?? "" }
+
+/// `document.domain`.
+priv fn domain_of(h: Host) -> str {
+    if h.with_web({ mut w => w.subframes.domain.clone() }) is .Some(.Some(name)) { return name }
+    h.page.with({ mut p => if p.is_denied(nt.page.NO_ORIGIN) { "" } else { p.asker().host.clone() } }) ?? ""
+}
+
+/// `document.domain = …`, after Blink's Document::setDomain.
+priv fn set_domain(h: Host, value: view str) needs { Js } {
+    if is_detached(h) { return Js.throw_dom("SecurityError", "A browsing context is required to set a domain.") }
+    if h.page.with({ mut p => p.sandbox != 0 }) == .Some(true) { return Js.throw_dom("SecurityError", "Assignment is forbidden for sandboxed iframes.") }
+    let scheme = scheme_of(h)
+    if !is_in(["http", "https"], scheme) { return Js.throw_dom("SecurityError", "Assignment is forbidden for the '$scheme' scheme.") }
+    if value.is_empty() { return Js.throw_dom("SecurityError", "'' is an empty domain.") }
+    let parsed = nt.net.Url.parse("http://$value/", .None)
+    let own = domain_of(h)
+    let .Some(u) = parsed else { return Js.throw_dom("SecurityError", "'$value' could not be parsed properly.") }
+    if u.path != "/" || u.port.is_some() || !u.credentials.is_empty() { return Js.throw_dom("SecurityError", "'$value' could not be parsed properly.") }
+    let to = u.host.clone()
+    if to != own && (!own.ends_with(".$to") || nt.net.site_of(own) == own) {
+        return Js.throw_dom("SecurityError", "'$to' is not a suffix of '$own'.")
+    }
+    if to != own && nt.net.is_public_suffix(to) { return Js.throw_dom("SecurityError", "'$to' is a top-level domain.") }
+    // The origins of a secure site are kept apart, so this does nothing there.
+    if h.page.with({ mut p => is_secure(p.maker()) }) == .Some(true) { return note(h, "document.domain", no_node()) }
+    let first = giver_of(h)
+    for x in family(topmost(h)) {
+        if giver_of(x).group != first.group { continue }
+        let _ = x.with_web({ mut w => w.subframes.domain = .Some(to.clone()) })
+        Js.set_token(main_world(x), "domain $scheme://$to")
+    }
+}
+
+/// The document whose origin an empty one or a `srcdoc` shares, whatever becomes of it.
+priv fn giver_of(h: Host) -> Host {
+    let at = h
+    while page_url(at).scheme == "about" && around(at) is .Some(a) {
+        if !has_same_origin(at, a.host) { break }
+        at = a.host
+    }
+    at
+}
+
+/// Whether two pages come from the same place, whatever they set `document.domain` to.
+fn has_same_origin(a: Host, b: Host) -> bool {
     if a.group == b.group { return true }
     let u = a.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()
     let v = b.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank()
@@ -160,6 +270,11 @@ pub fn family(top: Host) -> Vec<Host> {
 
 /// Lets a new document and those of its origin reach each other.
 fn join_family(h: Host) needs { Js } {
+    let giver = giver_of(h)
+    if giver.group != h.group {
+        let domain = giver.with_web({ mut w => w.subframes.domain.clone() }) ?? .None
+        let _ = h.with_web({ mut w => w.subframes.domain = domain.clone() })
+    }
     for x in family(topmost(h)) {
         if x.group != h.group && shares_origin(x, h) { return Js.share(main_world(x), main_world(h)) }
     }
@@ -172,9 +287,30 @@ fn window_for(h: Host, world: World, to: Host) -> Value needs { Js } {
     if to.group == h.group { wrap_target(h, world, .Window) } else { wrap_target(to, main_world(to), .Window) }
 }
 
-/// The object that answers for the window of `to` when scripts of another origin use it.
-priv fn stand_in(h: Host, world: World, to: Host) -> Value needs { Js } {
-    let key = to.with_web({ mut w => w.subframes.key }) ?? 0
+/// Whether every page around it says that the focus is in here. The window itself always has it.
+priv fn has_focus(h: Host) -> bool {
+    let .Some(a) = around(h) else { return true }
+    !is_detached(h) && a.host.page.with({ mut p => p.input.frame == a.node }) == .Some(true) && has_focus(a.host)
+}
+
+/// `focus()` of a window takes the keyboard from the frames inside of it and from the pages around it.
+priv fn focus_window(h: Host) needs { Js, nt.text.Shaper } {
+    if is_detached(h) { return }
+    if focused_frame(h) is .Some(inner) {
+        move_focus(inner, no_node(), .Script)
+        claim_focus(h, no_node())
+        let _ = fire(h, .Window, FOCUS_EVENT, nt.base.names.FOCUS, Init { composed: true })
+    }
+    let at = h
+    while around(at) is .Some(a) {
+        focus_frame(a.host, a.node)
+        at = a.host
+    }
+}
+
+/// The object that answers for a window when scripts of another origin use it, or for its `location`.
+/// No window has the last of all keys, which stands for those that are gone.
+priv fn stand_in(h: Host, world: World, key: u32, is_place: bool) -> Value needs { Js } {
     let known = h.with_web() { mut w =>
         let i = w.subframes.strangers.find_index({ s => s.0 == world })
         if i is .Some(k) { Option.Some(w.subframes.strangers[k].1) } else { Option.None }
@@ -197,8 +333,10 @@ priv fn stand_in(h: Host, world: World, to: Host) -> Value needs { Js } {
     }
     let this = Js.undefined()
     let number = Js.number(key.to_f64())
-    let shown = invoke(h, world, make, this, [number])
+    let place = Js.boolean(is_place)
+    let shown = invoke(h, world, make, this, [number, place])
     Js.drop_value(number)
+    Js.drop_value(place)
     Js.drop_value(this)
     shown ?? Js.null()
 }
@@ -289,7 +427,7 @@ priv fn post_between(c: Call, to: Host, args: [Arg], text: view str) needs { Js 
     } else if second.kind != UNDEFINED { wanted = arg_string(args, 1, text) }
     let own = c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
     let allowed = true
-    if wanted == "/" { allowed = shares_origin(c.host, to) }
+    if wanted == "/" { allowed = has_same_origin(c.host, to) }
     else if wanted != "*" {
         let .Some(u) = nt.net.Url.parse(wanted, .None) else {
             return Js.throw_dom("SyntaxError", "Invalid target origin '$wanted' in a call to 'postMessage'.")
@@ -306,7 +444,7 @@ priv fn post_between(c: Call, to: Host, args: [Arg], text: view str) needs { Js 
     // A document without an origin says "null", and so does a local file.
     let origin = if own == "file://" { "null" } else { own }
     let source = c.host.with_web({ mut w => w.subframes.key }) ?? 0
-    queue(to, .Web { job: .WindowMessage { message, origin, source } })
+    queue(to, .Web { job: .WindowMessage { message, origin, source, from: full_origin(c.host) } })
 }
 
 /// Who made the current call: `c.host`, or a page of its origin that called its function.
@@ -322,57 +460,75 @@ priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } { post
 /// Makes stand-ins for the windows of other origins, one per window.
 priv const STRANGER_SOURCE: str = r#"(ask, post, move, origin) => {
 'use strict';
-const all = new Map(), quiet = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
+const all = new Map(), quiet = new Set([Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
 const refuse = (what, of) => {
   throw new DOMException(`Failed to ${what} '${of}': Blocked a frame with origin "${origin()}" from accessing a cross-origin frame.`, 'SecurityError');
 };
-// `read` gives a member's value, or `undefined` for one that strangers don't see.
-const guard = (of, read, write, names) => new Proxy({}, {
-  get(_, name) {
-    const v = typeof name === 'string' ? read(name) : undefined;
-    return v !== undefined || quiet.has(name) ? v : refuse(`read a named property '${String(name)}' from`, of);
-  },
-  set(_, name, v) { return write(name, v) || refuse(`set a named property '${String(name)}' on`, of); },
-  has(_, name) {
-    if (typeof name === 'string' && read(name) !== undefined || quiet.has(name)) return true;
-    return refuse(`read a named property '${String(name)}' from`, of);
-  },
-  getOwnPropertyDescriptor(_, name) {
-    const value = typeof name === 'string' ? read(name) : undefined;
-    if (value === undefined && !quiet.has(name)) refuse(`read a named property '${String(name)}' from`, of);
-    return { value, writable: false, enumerable: false, configurable: true };
-  },
-  defineProperty(_, name) { return refuse(`set a named property '${String(name)}' on`, of); },
-  deleteProperty(_, name) { return refuse(`delete a named property '${String(name)}' from`, of); },
-  ownKeys: () => [...names, ...quiet],
-  getPrototypeOf: () => null,
-  setPrototypeOf: (_, to) => to === null,
-  preventExtensions: () => false,
-});
+// `own` has the descriptors of what strangers see. `more` finds the frames.
+const guard = (of, own, more) => {
+  const look = name => typeof name === 'symbol' ? quiet.has(name) ? { value: undefined } : undefined : own[name] ?? more(name) ?? (name === 'then' ? { value: undefined } : undefined);
+  const named = name => typeof name === 'symbol' ? '' : ` '${name}'`;
+  const see = name => look(name) ?? refuse(`read a named property${named(name)} from`, of);
+  return new Proxy({}, {
+    get(_, name) {
+      const d = see(name);
+      return 'value' in d ? d.value : d.get ? d.get() : refuse(`read a named property '${name}' from`, of);
+    },
+    set(_, name, v) {
+      const d = look(name);
+      return d?.set ? (d.set(v), true) : refuse(`set a named property '${String(name)}' on`, of);
+    },
+    has(_, name) { return !!see(name); },
+    getOwnPropertyDescriptor(_, name) {
+      const d = see(name);
+      return 'value' in d ? { value: d.value, writable: false, enumerable: /^[0-9]+$/.test(String(name)), configurable: true } : { get: d.get, set: d.set, enumerable: false, configurable: true };
+    },
+    defineProperty(_, name) { return refuse(`set a named property '${String(name)}' on`, of); },
+    deleteProperty(_, name) { return refuse(`delete a named property '${String(name)}' from`, of); },
+    ownKeys() {
+      const names = Object.keys(own).filter(n => n !== 'then');
+      if (of === 'Window') for (let i = (own.length.get()) - 1; i >= 0; i--) names.unshift(`${i}`);
+      return [...names, 'then', ...[...quiet].filter(n => typeof n === 'symbol')];
+    },
+    getPrototypeOf: () => null,
+    setPrototypeOf: (_, to) => to === null,
+    preventExtensions: () => false,
+  });
+};
+const methods = all => Object.entries(all).map(([name, value]) => [name, { value }]);
+const accessors = all => Object.entries(Object.getOwnPropertyDescriptors(all)).map(([name, { get, set }]) => [name, { get, set }]);
 const make = key => {
-  const go = url => { move(key, `${url}`, 0); return true; };
-  const place = { replace: { replace(url) { move(key, `${url}`, 1); } }.replace };
-  const location = guard('Location', name => name === 'replace' ? place.replace : undefined, (name, v) => name === 'href' && go(v), ['href', 'replace']);
-  const own = {
-    postMessage: { postMessage(...args) {
-      try { post(key, ...args); } catch (e) {
+  const place = guard('Location', { __proto__: null, ...Object.fromEntries([...accessors({
+    set href(url) { move(key, `${url}`, 0); },
+  }), ...methods({ replace(url) { move(key, `${url}`, 1); } })]) }, () => undefined);
+  const window = guard('Window', { __proto__: null, ...Object.fromEntries([...accessors({
+    get window() { return ask(key, 'window'); },
+    get self() { return ask(key, 'window'); },
+    get location() { return ask(key, 'location') ?? place; },
+    set location(url) { move(key, `${url}`, 0); },
+    get closed() { return ask(key, 'length') === null; },
+    get frames() { return ask(key, 'window'); },
+    get length() { return ask(key, 'length') ?? 0; },
+    get top() { return ask(key, 'top'); },
+    get opener() { return null; },
+    get parent() { return ask(key, 'parent'); },
+  }), ...methods({
+    blur() {},
+    close() {},
+    focus() {},
+    postMessage(message) {
+      try { post(key, ...arguments); } catch (e) {
         throw e instanceof DOMException ? new DOMException(`Failed to execute 'postMessage' on 'Window': ${e.message}`, e.name) : e;
       }
-    } }.postMessage,
-    focus: { focus() {} }.focus, blur: { blur() {} }.blur, close: { close() {} }.close,
-  };
-  return guard('Window', name => {
-    if (Object.hasOwn(own, name)) return own[name];
-    switch (name) {
-      case 'window': case 'self': case 'frames': return ask(key, 'window');
-      case 'location': return location;
-      case 'parent': case 'top': return ask(key, name);
-      case 'opener': return null;
-      case 'closed': return ask(key, 'length') === null;
-      case 'length': return ask(key, name) ?? 0;
-    }
-    if (/^(0|[1-9][0-9]*)$/.test(name)) return ask(key, Number(name)) ?? undefined;
-  }, (name, v) => name === 'location' && go(v), ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'focus', 'blur', 'close']);
+    },
+  })]) }, name => {
+    const value = /^(0|[1-9][0-9]*)$/.test(name) ? ask(key, Number(name)) ?? undefined : ask(key, 'frame', name) ?? undefined;
+    return value && { value };
+  });
+  return [window, place];
 };
-return key => all.get(key) ?? (all.set(key, make(key)), all.get(key));
+return (key, isPlace) => {
+  if (!all.has(key)) all.set(key, make(key));
+  return all.get(key)[isPlace ? 1 : 0];
+};
 }"#
