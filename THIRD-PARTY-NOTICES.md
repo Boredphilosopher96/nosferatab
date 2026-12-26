@@ -20,6 +20,4 @@
   google/woff2 (both MIT, https://opensource.org/license/mit).
 - `engine/text/woff_tests.blood` has three glyphs of the Inter typeface, SIL Open Font License 1.1
   (https://openfontlicense.org).
-- `native/skia/nt_sk_sample.cc` is a port of Skia's legacy image sampler (Copyright 2011 Google Inc.,
-  [BSD 3-Clause](https://github.com/google/skia/blob/main/LICENSE)).
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.

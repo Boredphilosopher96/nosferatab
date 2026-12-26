@@ -223,36 +223,13 @@ SkSamplingOptions sampling(uint32_t quality) {
     default: return SkSamplingOptions(SkCubicResampler::Mitchell());
   }
 }
-// How `drawImage` samples. Unlike images on a page, those on a canvas are not scaled down beforehand.
-class Resampler {
- public:
-  Resampler(SkImage &image, uint32_t quality, const SkMatrix &all) : image_(image), how_(sampling(quality)), blends_(quality != 0), old_(quality < 2) {
-    if (quality < 2) return;
-    float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
-    // The cubic filter is only for making images larger, and smaller copies only for making them smaller.
-    if (area < 1) how_ = sampling(2); else if (quality == 2 || all.getMinScale() <= 1) how_ = sampling(1);
-  }
-  void draw(SkCanvas &k, const SkRect &from, const SkRect &to, const SkPaint &paint) const {
-    SkMatrix local = SkMatrix::RectToRectOrIdentity(from, to), ctm = k.getTotalMatrix(), back;
-    SkIRect area = ctm.mapRect(to).roundOut();
-    SkPixmap px;
-    if (old_ && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
-      if (!area.intersect(k.getDeviceClipBounds())) return;
-      if (sk_sp<SkImage> ready = sampled(px, SkMatrix::Concat(ctm, local), area, {0, 0}, kTopLeft_SkEncodedOrigin, blends_, false)) {
-        back.preTranslate(float(area.left()), float(area.top()));
-        SkPaint p = paint;
-        p.setShader(ready->makeShader(SkSamplingOptions(SkFilterMode::kNearest), back));
-        return k.drawRect(to, p);
-      }
-    }
-    k.drawImageRect(&image_, from, to, how_, &paint, SkCanvas::kFast_SrcRectConstraint);
-  }
-
- private:
-  SkImage &image_;
-  SkSamplingOptions how_;
-  bool blends_, old_;
-};
+// How `drawImage` samples a canvas, or an image that it makes larger with the cubic filter. The cubic
+// filter is only for making images larger, and smaller copies only for making them smaller.
+SkSamplingOptions sampling_for(uint32_t quality, const SkMatrix &all) {
+  if (quality < 2) return sampling(quality);
+  float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
+  return sampling(area < 1 ? 2 : quality == 2 || all.getMinScale() <= 1 ? 1 : quality);
+}
 // which, kind, six numbers, then offset r g b a of every stop. Linear: x0 y0 x1 y1. Radial: x0 y0 r0
 // x1 y1 r1. Conic: angle, x, y.
 Style gradient_at(const uint8_t *p, size_t n) {
@@ -404,7 +381,8 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
 #endif
   auto c = std::make_shared<Canvas>();
   c->opaque = opaque;
-  // Skia's native order (native/deps/skia/config.h), as in Chromium, or it rounds by other code.
+  // In Skia's native order, which the older drawing code asks for. It rounds otherwise than the raster
+  // pipeline, as in Chromium's canvases.
   c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
   return c->surface ? c : nullptr;
 }
@@ -485,15 +463,20 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kImage: {
       c.now = c.pixels = nullptr;
-      sk_sp<SkImage> i = picture_of(word(p, 0));
-      if (!i) break;
+      uint32_t id = word(p, 0);
       SkRect from = rect_at(p, 1), to = rect_at(p, 5);
       SkPaint q = paint_of(s, Style{});
       SkMatrix m = k.getTotalMatrix();
       // Whole pixels, unless the image is turned or thinner than one.
       if (m.isScaleTranslate() && std::fabs(to.width() * m.getScaleX()) >= 1 && std::fabs(to.height() * m.getScaleY()) >= 1) q.setAntiAlias(false);
-      Resampler how(*i, s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
-      shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { how.draw(k, from, to, q); });
+      SkSamplingOptions how = sampling_for(s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
+      if (is_canvas(id) || how.useCubic) {
+        sk_sp<SkImage> i = picture_of(id);
+        if (i) shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { k.drawImageRect(i, from, to, how, &q, SkCanvas::kFast_SrcRectConstraint); });
+      } else {
+        // Files are made smaller beforehand, as on a page.
+        shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { draw_image(k, id, from, to, s.smoothing, &q); });
+      }
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
