@@ -40,7 +40,7 @@ priv struct Load {
     /// Where the current request goes. Starts as `ask.url` and follows redirects.
     url: Url
     /// What a driver put in place of `url`.
-    wire_url: Option<str>
+    wire_url: Option<Url>
     /// What a driver put in place of the headers.
     wire_headers: Option<Vec<Header>>
     state: State
@@ -106,7 +106,12 @@ pub struct Entry {
 /// How many entries stay.
 priv const MAX_LOG: u64 = 1000
 
-priv struct Kept { id: RequestId, body: Vec<u8> }
+priv struct Kept {
+    id: RequestId
+    /// While it still comes in.
+    parts: Vec<u8>
+    body: Body
+}
 
 /// What the pages of one browser context share. Every session has context 0, where owners begin.
 pub struct Context {
@@ -132,13 +137,21 @@ pub struct Session {
     priv notes: Vec<Note>
     /// Bodies for [[Session.body]], oldest first.
     priv kept: Vec<Kept>
+    /// Of all of them, counting equal ones each time.
     priv kept_bytes: u64
+    priv bodies: Bodies
     priv blobs: Vec<Blob>
     priv log: std.VecDeque<Entry>
     priv logged: u64
+    /// Questions to the keeper of secrets that someone still wants the answer of.
+    priv letters: Vec<Letter>
     /// Of the current step.
     priv now: f64
     priv wall: f64
+    /// The pages on other threads than the rest, which are workers, and how to call them.
+    priv away: Vec<(u32, Caller)>
+    /// Calls the thread of all others, once there is one elsewhere.
+    priv home: Caller
 }
 
 /// Chromium stops here too.
@@ -150,7 +163,7 @@ priv const MAX_KEPT: u64 = 100 << 20
 pub fn Session.new() -> Session {
     Session {
         contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
-        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, now: 0.0, wall: 0.0
+        kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
 
@@ -186,6 +199,7 @@ pub fn Session.with_context<R>(mut s: Session, context: u32, f: (mut Context) ->
 pub fn Session.close_context(mut s: Session, context: u32) {
     s.homes.retain({ h => h.1 != context })
     if context == 0 { s.contexts[0] = new_context(0) } else { s.contexts.retain({ c => c.id != context }) }
+    s.sweep_bodies()
 }
 
 /// Where the context of a page is in `contexts`.
@@ -236,6 +250,7 @@ pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
+    if owner % OWNER_BLOCK == 0 { s.away.retain({ a => a.0 != owner / OWNER_BLOCK }) }
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
@@ -283,6 +298,34 @@ priv fn Session.stop(mut s: Session, i: u64) {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now
         })
     }
+}
+
+/// Owners whose numbers differ only below this are on the same thread.
+pub const OWNER_BLOCK: u32 = 4096
+
+/// From now on the block of `owner` belongs to another thread, which `caller` wakes. `home` wakes the
+/// one of all others.
+pub fn Session.send_away(mut s: Session, owner: u32, caller: Caller, home: Caller) {
+    s.away.push((owner / OWNER_BLOCK, caller))
+    s.home = home
+}
+
+/// Whether several threads use the session. None of them may wait while it holds it then.
+pub fn Session.is_shared(s: Session) -> bool { !s.away.is_empty() }
+
+/// Tells the threads of the other pages what came for them while `owner` looked.
+pub fn Session.call_others(s: Session, owner: u32) {
+    let block = owner / OWNER_BLOCK
+    let is_away = s.away.any({ a => a.0 == block })
+    let home = is_away && !s.notes.is_empty()
+    for m in s.mail {
+        if m.owner / OWNER_BLOCK == block { continue }
+        match s.away.find({ a => a.0 == m.owner / OWNER_BLOCK }) {
+            .Some(a) => a.1.call()
+            .None => { home = home || is_away }
+        }
+    }
+    if home { s.home.call() }
 }
 
 /// What happened to the requests of a page since the last call.
@@ -411,6 +454,7 @@ pub fn Session.observe(mut s: Session, on: bool) {
         s.notes.clear()
         s.kept.clear()
         s.kept_bytes = 0
+        s.sweep_bodies()
     }
 }
 
@@ -437,7 +481,7 @@ pub fn Session.settings_of(s: Session, owner: u32) -> Option<view Settings> from
 /// The body of an answer, while its request is paused or if the log was on.
 pub fn Session.body(s: Session, id: RequestId) -> Option<Vec<u8>> {
     for l in s.loads { if l.id == id && l.state == .PausedResponse { return .Some(l.body.clone()) } }
-    for k in s.kept { if k.id == id { return .Some(k.body.clone()) } }
+    for k in s.kept { if k.id == id { return .Some(if k.parts.is_empty() { s.bodies.get(k.body).to_vec() } else { k.parts.clone() }) } }
     .None
 }
 
@@ -454,7 +498,16 @@ pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
             }
             if method is .Some(m) { s.loads[i].ask.method = m.clone() }
             if body is .Some(b) { s.loads[i].ask.body = b.clone() }
-            s.loads[i].wire_url = move url
+            if url is .Some(given) {
+                // Only ever a server's address, as others mean something to whoever sends requests.
+                let read = Url.parse(given, .None)
+                let known = read is .Some(u) && u.is_http() && s.loads[i].url.is_http()
+                if !known {
+                    give_up(mut s, i, "net::ERR_INVALID_URL", "")
+                    return true
+                }
+                s.loads[i].wire_url = move read
+            }
             s.loads[i].wire_headers = move headers
             s.loads[i].state = .Ready
         }
@@ -494,8 +547,11 @@ priv fn pauses(s: Session, i: u64, stage: Stage) -> bool {
 }
 
 /// The cookies for the current URL of a load.
+/// Where a request goes, which a driver may have changed. The page never learns of it.
+priv fn address(l: Load) -> Url { match l.wire_url { .Some(u) => u.clone(), .None => l.url.clone() } }
+
 priv fn cookies_for(s: Session, i: u64) -> str {
-    let url = s.loads[i].url.clone()
+    let url = address(s.loads[i])
     if !takes_cookies(s, i) { return "" }
     s.contexts[s.place(s.loads[i].ask.owner)].cookies.header(url, cause(s, i), is_safe_method(s.loads[i].ask.method), s.wall)
 }
@@ -504,12 +560,12 @@ priv fn takes_cookies(s: Session, i: u64) -> bool {
     match s.loads[i].ask.credentials {
         .Omit => false
         .Include => true
-        .SameOrigin => !is_foreign(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed)
+        .SameOrigin => !is_foreign(s.loads[i].ask, address(s.loads[i]), s.loads[i].strayed)
     }
 }
 
 priv fn cause(s: Session, i: u64) -> Origin {
-    if !s.loads[i].ask.from.is_http() && s.loads[i].ask.mode == .Navigate || same_site(s.loads[i].ask.from, s.loads[i].url) { .SameSite }
+    if !s.loads[i].ask.from.is_http() && s.loads[i].ask.mode == .Navigate || same_site(s.loads[i].ask.from, address(s.loads[i])) { .SameSite }
     else if s.loads[i].ask.mode == .Navigate { .CrossSiteVisit } else { .CrossSite }
 }
 
@@ -573,7 +629,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         return
     }
     let id = s.loads[i].id
-    if !s.loads[i].preflighted && needs_preflight(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed) {
+    if !s.loads[i].preflighted && needs_preflight(s.loads[i].ask, address(s.loads[i]), s.loads[i].strayed) {
         s.loads[i].state = .Preflight
         let ask = [
             Header { name: "Accept", value: "*/*" }, Header { name: "Access-Control-Request-Method", value: s.loads[i].ask.method.clone() }
@@ -581,15 +637,16 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         ].to_vec()
         let names = unsafe_headers(s.loads[i].ask)
         if !names.is_empty() { ask.push(Header { name: "Access-Control-Request-Headers", value: std.text.join(names, ",") }) }
-        Fetcher.start(Request { id, url: s.loads[i].url.without_fragment(), method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
+        Fetcher.start(Request { id, url: address(s.loads[i]).without_fragment(), method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
         return
     }
     let cookies = cookies_for(s, i)
     if !cookies.is_empty() { put_header(mut headers, "Cookie", cookies) }
     // Credentials in the address become a header, as nothing else would carry them.
-    if !s.loads[i].url.credentials.is_empty() && find_header(headers, "authorization").is_none() {
+    let goal = address(s.loads[i])
+    if !goal.credentials.is_empty() && find_header(headers, "authorization").is_none() {
         let plain = ""
-        std.enc.push_percent_decode_lossy(mut plain, s.loads[i].url.credentials)
+        std.enc.push_percent_decode_lossy(mut plain, goal.credentials)
         if plain.ends_with("@") { plain = plain[0..plain.len() - 1].clone() }
         if !plain.contains(":") { plain.push(":") }
         put_header(mut headers, "Authorization", "Basic ${base64(plain)}")
@@ -604,13 +661,12 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     }
     if s.tells(i) {
         // The library adds this one.
-        let wire = [Header { name: "Host", value: s.loads[i].url.host_port() }].to_vec()
+        let wire = [Header { name: "Host", value: goal.host_port() }].to_vec()
         for h in headers { wire.push(h.clone()) }
         s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire })
     }
     s.loads[i].state = .Sent
-    let to = Url { credentials: "", ..s.loads[i].url.clone() }.without_fragment()
-    if s.loads[i].wire_url is .Some(w) { to = w.clone() }
+    let to = Url { credentials: "", ..goal }.without_fragment()
     Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
 }
 
@@ -624,6 +680,7 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
 }
 
 priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
+    if !s.letters.is_empty() && s.letters.any({ l => l.id == event_id(e) }) { return take_letter(mut s, move e) }
     if s.find_socket(event_id(e)) is .Some(i) { return take_socket_event(mut s, i, move e) }
     match move e {
         .Response { id, status, reason, http, remote, headers, size, timing } => {
@@ -707,7 +764,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
 
 priv fn keep_cookies(mut s: Session, i: u64, headers: [Header]) {
     if !takes_cookies(s, i) { return }
-    let url = s.loads[i].url.clone()
+    let url = address(s.loads[i])
     let from = cause(s, i)
     let k = s.place(s.loads[i].ask.owner)
     for h in headers {
@@ -768,7 +825,7 @@ priv fn look_up(mut s: Session, i: u64) -> bool {
 priv fn serve_stored(mut s: Session, i: u64, e: Stored) {
     s.loads[i].cached = true
     s.loads[i].state = .Sent
-    s.loads[i].body = e.body.clone()
+    s.loads[i].body = s.bodies.get(e.body).to_vec()
     take_head(mut s, i, e.status, e.reason.clone(), e.http, e.remote.clone(), e.headers.clone())
 }
 
@@ -778,15 +835,16 @@ priv fn store(mut s: Session, i: u64) {
     let k = s.place(s.loads[i].ask.owner)
     let copy = std.mem.take(mut s.loads[i].copy)
     if s.loads[i].head is .Some(h) {
-        let body = if copy.is_empty() { s.loads[i].body.clone() } else { move copy }
+        let body = if copy.is_empty() { s.bodies.put(s.loads[i].body) } else { s.bodies.put(copy) }
         let vary = varied(h.headers, s.loads[i].sent)
         let headers: Vec<Header> = []
         for x in h.headers { if !keeps_out(x.name) { headers.push(x.clone()) } }
         s.contexts[k].cache.put(Stored {
-            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body: move body
+            key, status: h.status, reason: h.reason.clone(), http: h.http, remote: h.remote.clone(), headers: move headers, body
             vary: move vary, checked: s.wall, age: age_at(h.headers, s.wall - (s.now - s.loads[i].started), s.wall), used: 0
         })
     }
+    if s.bodies.wants_sweep() { s.sweep_bodies() }
 }
 
 priv fn refuse_cors(mut s: Session, i: u64, problem: str) {
@@ -893,6 +951,7 @@ priv fn conclude(mut s: Session, i: u64) {
     let body = std.mem.take(mut s.loads[i].body)
     if s.tells(i) {
         if !live { keep_body(mut s, id, body) }
+        seal(mut s, id)
         s.notes.push(.Finished { id, owner, received, timing, at: s.now })
     }
     if live {
@@ -971,14 +1030,32 @@ priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
     let last = s.kept.len()
     let known = false
     for k in 0..last { if s.kept[k].id == id {
-        s.kept[k].body.push_bytes(bytes)
+        s.kept[k].parts.push_bytes(bytes)
         known = true
     } }
-    if !known { s.kept.push(Kept { id, body: bytes.to_vec() }) }
+    if !known { s.kept.push(Kept { id, parts: bytes.to_vec(), body: Body { row: 0, size: 0 } }) }
     while s.kept_bytes > MAX_KEPT && s.kept.len() > 1 {
-        s.kept_bytes -= s.kept[0].body.len()
-        let _ = s.kept.remove(0) ?? Kept { id, body: [] }
+        s.kept_bytes -= s.kept[0].body.size + s.kept[0].parts.len()
+        let _ = s.kept.remove(0) ?? Kept { id, parts: [], body: Body { row: 0, size: 0 } }
     }
+}
+
+/// All of the body is here, so an equal one that something else keeps can stand for it.
+priv fn seal(mut s: Session, id: RequestId) {
+    for k in 0..s.kept.len() { if s.kept[k].id == id && !s.kept[k].parts.is_empty() {
+        let whole = std.mem.take(mut s.kept[k].parts)
+        s.kept[k].body = s.bodies.put(whole)
+    } }
+    if s.bodies.wants_sweep() { s.sweep_bodies() }
+}
+
+/// Forgets the bodies that nothing has any more.
+priv fn Session.sweep_bodies(mut s: Session) {
+    let live: Vec<bool> = Vec.filled(s.bodies.count(), false)
+    for k in s.kept { live[k.body.row.to_u64()] = true }
+    for c in s.contexts { c.cache.mark(mut live) }
+    for l in s.loads { if l.stale is .Some(e) { live[e.body.row.to_u64()] = true } }
+    s.bodies.sweep(live)
 }
 
 /// Which request it is about.
@@ -1006,18 +1083,30 @@ pub fn SessionRef.open(move s: Session) -> SessionRef { SessionRef { raw: std.ho
 pub fn SessionRef.none() -> SessionRef { SessionRef { raw: 0 } }
 pub fn SessionRef.close(r: SessionRef) { let _ = std.hot.try_box_drop<SessionSlot>(r.raw) }
 
-/// Lends the session to `f`. Answers `None` when it is taken already or gone. `f` must not run
-/// JavaScript, which may need the session.
+/// How long a thread waits for another that holds the session. That takes some microseconds, unless
+/// the other one failed a check and holds it for ever.
+priv const PATIENCE_NS: u64 = 2_000_000_000
+
+/// Lends the session to `f`. Answers `None` when it is gone. `f` must not run JavaScript, which may
+/// need the session, and must not ask for it again.
 pub fn SessionRef.with<R>(r: SessionRef, f: (mut Session) -> R from { f }) -> Option<R> {
-    match std.hot.try_box_ticket<SessionSlot>(r.raw, KEY) {
-        .Claimed(ticket) => {
-            let (lease, slot) = std.hot.box_open(move ticket)
-            let s = slot.session.view_of_mut()
-            let out = f(mut s[0])
-            std.hot.box_restore(move lease, move slot)
-            .Some(out)
+    let end: u64 = 0
+    while true {
+        match std.hot.try_box_ticket<SessionSlot>(r.raw, KEY) {
+            .Claimed(ticket) => {
+                let (lease, slot) = std.hot.box_open(move ticket)
+                let s = slot.session.view_of_mut()
+                let out = f(mut s[0])
+                std.hot.box_restore(move lease, move slot)
+                return .Some(out)
+            }
+            .Busy => {
+                let now = std.perf.now_ns()
+                if end == 0 { end = now + PATIENCE_NS }
+                if now >= end { return .None }
+            }
+            .Invalid => { return .None }
         }
-        .Busy => .None
-        .Invalid => .None
     }
+    .None
 }

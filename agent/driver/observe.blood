@@ -8,18 +8,18 @@ priv struct Owned { owner: u32, page: u32, document: u32 }
 priv const MAX_OWNED: u64 = 256
 
 /// The frames so far of a WebSocket's message in one direction.
-priv struct Part { socket: u32, sent: bool, is_text: bool, body: Vec<u8> }
+priv struct Fragment { socket: u32, sent: bool, is_text: bool, body: Vec<u8> }
 /// A longer message is cut in the report.
 priv const MAX_MESSAGE: u64 = 16 << 20
 
 /// Adds a frame, and gives back the message that it ends.
-priv fn Browser.add_frame(mut b: Browser, socket: u32, sent: bool, opcode: u8, is_last: bool, move body: Vec<u8>) -> Option<Part> {
+priv fn Browser.add_frame(mut b: Browser, socket: u32, sent: bool, opcode: u8, is_last: bool, move body: Vec<u8>) -> Option<Fragment> {
     // Pings and the like come between the frames of a message, and Chromium doesn't report them.
     if opcode >= 8 { return .None }
     let at = b.parts.len()
     for k in 0..b.parts.len() { if b.parts[k].socket == socket && b.parts[k].sent == sent { at = k } }
     if at == b.parts.len() {
-        let part = Part { socket, sent, is_text: opcode == 1, body: move body }
+        let part = Fragment { socket, sent, is_text: opcode == 1, body: move body }
         if is_last { return .Some(move part) }
         b.parts.push(move part)
         return .None
@@ -77,6 +77,26 @@ priv fn Browser.head_size(mut b: Browser, request: u32) -> u64 {
     size
 }
 
+/// Whether pages can be signed in with what a person keeps from the driver. Cookies that scripts can't read
+/// are then a secret of theirs.
+priv fn Browser.hides_cookies(b: Browser) -> bool { b.options.has_secrets || b.profile.is_some() }
+
+priv fn Browser.shown_headers(b: Browser, all: [nt.net.Header]) -> Vec<nt.proto.NetHeader> {
+    let out = plain_headers(all)
+    if b.hides_cookies() {
+        for h in mut out {
+            if h.name.eq_ignore_ascii_case("cookie") || h.name.eq_ignore_ascii_case("set-cookie") && h.value.lower().contains("httponly") { h.value = "(hidden)" }
+        }
+    }
+    out
+}
+
+priv fn Browser.shown_head(b: Browser, h: nt.net.Head) -> nt.proto.NetHead {
+    let out = plain_head(h)
+    out.headers = b.shown_headers(h.headers)
+    out
+}
+
 /// Reports what happened to requests so far. Comes before every event that a request leads to.
 fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
     if !b.observes { return }
@@ -89,14 +109,14 @@ fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
             .Sent { id, owner, url, method, headers, body, purpose, after, at: when, wall } => {
                 at = when
                 blob = move body
-                let head: Option<nt.proto.NetHead> = match after { .Some(h) => .Some(plain_head(h)), .None => .None }
-                (id, owner, .Sent { url, method, headers: plain_headers(headers), kind: kind_name(purpose), after: head, wall: wall / 1000.0 })
+                let head: Option<nt.proto.NetHead> = match after { .Some(h) => .Some(b.shown_head(h)), .None => .None }
+                (id, owner, .Sent { url, method, headers: b.shown_headers(headers), kind: kind_name(purpose), after: head, wall: wall / 1000.0 })
             }
-            .Wire { id, owner, headers } => (id, owner, .Wire { headers: plain_headers(headers) })
+            .Wire { id, owner, headers } => (id, owner, .Wire { headers: b.shown_headers(headers) })
             .Responded { id, owner, purpose, head, at: when } => {
                 at = when
                 b.heads.push((id.raw, head.size))
-                (id, owner, .Responded { kind: kind_name(purpose), head: plain_head(head) })
+                (id, owner, .Responded { kind: kind_name(purpose), head: b.shown_head(head) })
             }
             .Received { id, owner, bytes, at: when } => {
                 at = when
@@ -114,18 +134,18 @@ fn Browser.report_requests(mut b: Browser) needs { std.sys.Clock } {
             }
             .Paused { id, owner, url, method, headers, body, purpose, head } => {
                 blob = move body
-                let answer: Option<nt.proto.NetHead> = match head { .Some(h) => .Some(plain_head(h)), .None => .None }
-                (id, owner, .Paused { url, method, headers: plain_headers(headers), kind: kind_name(purpose), head: answer })
+                let answer: Option<nt.proto.NetHead> = match head { .Some(h) => .Some(b.shown_head(h)), .None => .None }
+                (id, owner, .Paused { url, method, headers: b.shown_headers(headers), kind: kind_name(purpose), head: answer })
             }
             .Socket { id, owner, what, at: when, wall } => {
                 at = when
                 let told: nt.proto.SocketNews = match move what {
                     .Opening { url } => .Opening { url }
-                    .Request { headers } => .Request { headers: plain_headers(headers), wall: wall / 1000.0 }
-                    .Opened { status, reason, headers } => .Opened { status: status.to_u32(), reason, headers: plain_headers(headers) }
+                    .Request { headers } => .Request { headers: b.shown_headers(headers), wall: wall / 1000.0 }
+                    .Opened { status, reason, headers } => .Opened { status: status.to_u32(), reason, headers: b.shown_headers(headers) }
                     .Frame { sent, is_last, opcode, masked: _, body } => {
                         let .Some(whole) = b.add_frame(id.raw, sent, opcode, is_last, body) else { continue }
-                        let Part { is_text, body: all, .. } = move whole
+                        let Fragment { is_text, body: all, .. } = move whole
                         blob = move all
                         .Message { sent, is_text }
                     }
@@ -203,10 +223,12 @@ priv fn plain_cookie(c: nt.net.Cookie) -> nt.proto.Cookie {
     }
 }
 
-fn Browser.cookies(b: Browser) -> nt.proto.Answer needs { std.sys.Clock } {
+fn Browser.list_cookies(b: Browser) -> nt.proto.Answer needs { std.sys.Clock } {
     let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     let found = b.net.with({ mut s => s.with_context(0, { mut x => [plain_cookie(c) for c in x.cookies.all() if (c.expires ?? now + 1.0) > now] }) })
-    .Cookies { cookies: match move found { .Some(.Some(all)) => all, _ => [] } }
+    let all: Vec<nt.proto.Cookie> = match move found { .Some(.Some(x)) => x, _ => [] }
+    if b.hides_cookies() { for c in mut all { if c.http_only { c.value = "" } } }
+    .Cookies { cookies: all }
 }
 
 priv fn is_cookie_text(s: view str) -> bool {

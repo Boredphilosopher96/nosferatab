@@ -27,6 +27,13 @@ priv struct StandIn {
 pub struct Keeper {
     priv vault: Vault
     priv stand_ins: Vec<StandIn>
+    /// Why the last request was refused, since something was filled last.
+    pub blocked: Option<Refusal>
+    /// Name and place of what a person allowed for as long as this keeper runs. The place has the path, since
+    /// the right server at another path may store a password where the next page shows it.
+    priv allowed: Vec<(str, str)>
+    /// Names that a person said no to, and until when they rest.
+    priv resting: Vec<(str, f64)>
 }
 
 /// A line of the record that `vault log` shows.
@@ -41,6 +48,8 @@ priv const LIFE_MS: f64 = 300_000.0
 /// A redirect or two, and a page that sends its form again.
 priv const MAX_SENDS: u32 = 4
 priv const MAX_LIVE: u64 = 64
+/// After a no. Whoever took over the pages could have the person asked until they give in.
+priv const REST_MS: f64 = 600_000.0
 
 /// With only the secrets that were granted. A name that the vault doesn't have is an error, or an agent
 /// would look for it in vain.
@@ -52,7 +61,7 @@ pub fn Keeper.new(vault: Vault, granted: [str]) -> Keeper fails { Refusal } {
         }
         mine.secrets.push(s.to_owned())
     }
-    Keeper { vault: move mine, stand_ins: [] }
+    Keeper { vault: move mine, stand_ins: [], blocked: .None, allowed: [], resting: [] }
 }
 
 pub fn Keeper.known(k: Keeper) -> Vec<Known> {
@@ -70,6 +79,10 @@ pub fn Keeper.issue(mut k: Keeper, name: view str, part: SecretPart, origin: vie
     let s = k.vault.secrets[at]
     if !s.origins.any({ o => o == origin }) {
         fail Refusal { code: "wrong_origin", message: "$name belongs to ${std.text.join(s.origins, " and ")}, and this page is $origin", hint: "check the address; if the site asks for this password here too, the person adds a secret for it" }
+    }
+    k.blocked = .None
+    if k.resting.any({ r => r.0 == name && now_ms < r.1 }) {
+        fail Refusal { code: "needs_person", message: "the person at the computer said no to $name, so it rests for ten minutes", hint: "don't try again; ask them in your answer. A browser started anew asks them again" }
     }
     match part {
         .User => {
@@ -106,22 +119,65 @@ priv fn random_text(len: u64) -> str needs { std.sys.Random } fails { std.os.Err
 
 /// A request that may go out, with the password in its body.
 pub struct Admitted {
+    /// As this process read it, so that nobody after it can read another place in it.
+    pub url: str
+    pub headers: Vec<nt.net.Header>
     pub body: Vec<u8>
     pub used: Vec<Use>
-    /// Indexes of stand-ins, for [[Keeper.hide]].
+    /// Where the request goes: the origin and the path.
+    priv place: str
+    /// Stand-ins and the indexes of their secrets.
     priv swapped: Vec<(str, u64)>
 }
 
 priv fn blocked(move what: str, move hint: str) -> Refusal { Refusal { code: "secret_blocked", message: move what, hint: move hint } }
 
-/// Checks a request that carries stand-ins, by the rules in docs/sign-ins.md. `url` is where it really goes.
-pub fn Keeper.admit(mut k: Keeper, url: view str, method: view str, content_type: view str, body: [u8], any_certificate: bool, now_ms: f64) -> Admitted fails { Refusal } {
+/// Headers that say where a request goes, where its body ends or how the answer is cut and packed. The
+/// process with the pages could send the password elsewhere with them, or read an echo in parts, so the
+/// keeper's own connection sets them or they stay away.
+priv const OWN_HEADERS: [str; 15] = [
+    "host", "content-length", "transfer-encoding", "te", "trailer", "connection", "keep-alive", "upgrade", "expect"
+    "accept-encoding", "range", "if-range", "x-original-url", "x-rewrite-url", "x-http-method-override"
+]
+
+/// The record of uses must not run full with the address of one request.
+priv const MAX_PLACE: u64 = 200
+
+/// A question on a screen has less room.
+priv const MAX_ASKED: u64 = 80
+
+/// Says so when it leaves something out. A path that was parsed has only ASCII.
+priv fn shortened(path: view str, len: u64) -> str { if path.len() <= len { path.to_owned() } else { "${path[0..len]}…" } }
+
+/// Whether a page of the secret's own origins sent the request. A stranger's page that got hold of a
+/// stand-in could otherwise have it sent from there. Browsers write these headers and no script can.
+priv fn is_from_home(headers: [nt.net.Header], origins: [str]) -> bool {
+    let site = nt.net.find_header(headers, "sec-fetch-site") ?? "same-origin"
+    if site == "same-origin" { return true }
+    let from = nt.net.find_header(headers, "origin") ?? ""
+    origins.any({ o => o == from })
+}
+
+/// Checks a request that carries stand-ins, by the rules in docs/sign-ins.md. The other process can say
+/// anything here.
+pub fn Keeper.admit(mut k: Keeper, url: view str, method: view str, headers: [nt.net.Header], body: [u8], any_certificate: bool, now_ms: f64) -> Admitted fails { Refusal } {
     let .Some(u) = nt.net.Url.parse(url, .None) else { fail blocked("the address is not valid", "") }
     if any_certificate { fail blocked("certificates are not checked, so a password would go to anyone", "start without ignoring certificate errors") }
     if !u.is_trustworthy() || !u.is_http() { fail blocked("$url is not encrypted", "") }
     if method != "POST" && method != "PUT" && method != "PATCH" { fail blocked("a $method request can't carry a password", "") }
     let origin = u.origin()
-    let out = Admitted { body: body.to_vec(), used: [], swapped: [] }
+    let clean = nt.net.Url { credentials: "", ..u.clone() }.without_fragment()
+    let content_type = ""
+    let types: u32 = 0
+    let out = Admitted { url: move clean, headers: [], body: body.to_vec(), used: [], place: "$origin${u.path}", swapped: [] }
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("content-type") {
+            content_type = h.value.clone()
+            types += 1
+        }
+        if !OWN_HEADERS.any({ n => h.name.eq_ignore_ascii_case(n) }) { out.headers.push(h.clone()) }
+    }
+    if types > 1 { fail blocked("the request names two formats for its body", "") }
     for i in 0..k.stand_ins.len() {
         let text = k.stand_ins[i].text.clone()
         let s = k.vault.secrets[k.stand_ins[i].secret]
@@ -133,13 +189,14 @@ pub fn Keeper.admit(mut k: Keeper, url: view str, method: view str, content_type
             .Twice => { fail blocked("the page sends the password more than once in one request", "the person can store ${s.name} again with --in-page") }
             .Done => {}
         }
+        if !is_from_home(headers, s.origins) { fail blocked("a page of another site sends the password that was filled at $origin", "") }
         if now_ms - k.stand_ins[i].made_ms > LIFE_MS { fail blocked("the password was filled more than 5 minutes ago", "fill it again") }
         if k.stand_ins[i].sent >= MAX_SENDS { fail blocked("the page sent the password $MAX_SENDS times already", "fill it again") }
         if !s.path.is_empty() && s.path != u.path { fail blocked("${s.name} may only be sent to ${s.path}, and this is ${u.path}", "") }
         if k.stand_ins[i].sent > 0 && k.stand_ins[i].path != u.path { fail blocked("the password went to ${k.stand_ins[i].path} first, and now to ${u.path}", "fill it again") }
         k.stand_ins[i].path = u.path.clone()
         k.stand_ins[i].sent += 1
-        out.used.push(Use { at: now_ms, secret: s.name.clone(), what: "sent", place: "$origin${u.path}" })
+        out.used.push(Use { at: now_ms, secret: s.name.clone(), what: "sent", place: "$origin${shortened(u.path, MAX_PLACE)}" })
         out.swapped.push((text, k.stand_ins[i].secret))
     }
     if out.swapped.is_empty() { fail blocked("the request has no password that belongs to $origin", "") }
@@ -151,9 +208,44 @@ pub fn Keeper.hide(k: Keeper, a: Admitted, mut answer: Vec<u8>) {
     for s in a.swapped { let _ = hide_echo(mut answer, k.vault.secrets[s.1].password, s.0) }
 }
 
+/// The same for a header, whose bytes are a letter each by the time that they are here.
 pub fn Keeper.hide_text(k: Keeper, a: Admitted, move text: str) -> str {
-    let bytes = std.bytes.of_str(text)
+    let bytes: Vec<u8> = []
+    for c in text.chars() {
+        let n: u32 = c
+        if n < 256 { bytes.push(n.to_u8()) } else { bytes.push_bytes(std.bytes.of_str(std.text.from_scalar(n))) }
+    }
     let count: u64 = 0
     for s in a.swapped { count += hide_echo(mut bytes, k.vault.secrets[s.1].password, s.0) }
-    if count == 0 { text } else { std.text.from_utf8_lossy(bytes) }
+    if count == 0 { return text }
+    let out = ""
+    for b in bytes { std.text.push_char(mut out, std.text.Char(b.to_u32())) }
+    out
+}
+
+/// The name of the secret that a person has to allow before `a` goes out, and where it goes.
+pub fn Keeper.to_allow(k: Keeper, a: Admitted) -> Option<(str, str)> {
+    for x in a.swapped {
+        let s = k.vault.secrets[x.1]
+        let is_allowed = match s.asking() {
+            .Never => true
+            .Always => false
+            .First => k.allowed.any({ y => y.0 == s.name && y.1 == a.place })
+        }
+        if !is_allowed { return .Some((s.name.clone(), shortened(a.place, MAX_ASKED))) }
+    }
+    .None
+}
+
+/// The person said yes to `a`, and to the same secret at the same place later on.
+pub fn Keeper.allow(mut k: Keeper, a: Admitted) { for x in a.swapped { k.allowed.push((k.vault.secrets[x.1].name.clone(), a.place.clone())) } }
+
+/// The person did not say yes. What was filled is worthless from here on, so that the page can't have the
+/// person asked again.
+pub fn Keeper.deny(mut k: Keeper, a: Admitted) { k.stand_ins.retain({ t => !a.swapped.any({ x => x.0 == t.text }) }) }
+
+/// The person said no to `a`, and isn't asked about its secrets for a while.
+pub fn Keeper.rest(mut k: Keeper, a: Admitted, now_ms: f64) {
+    k.resting.retain({ r => now_ms < r.1 })
+    for x in a.swapped { k.resting.push((k.vault.secrets[x.1].name.clone(), now_ms + REST_MS)) }
 }

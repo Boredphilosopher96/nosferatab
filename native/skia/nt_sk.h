@@ -16,6 +16,7 @@ extern "C" {
 
 typedef struct { float ascent, descent, leading, x_height, cap_height, underline_position, underline_thickness;
                  uint32_t units_per_em, tall_ascent;
+                 float avg_width, max_width;
                  float em_ascent; /* the part of the em box above the baseline, 0 to 1 */ } nt_sk_metrics;
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
@@ -44,9 +45,10 @@ NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
 enum { NT_SK_WEIGHT_AUTO = 1, NT_SK_STRETCH_AUTO = 2, NT_SK_SLOPE_AUTO = 4, NT_SK_ITALIC = 8, NT_SK_EMBOLDEN = 16, NT_SK_SKEW = 32, NT_SK_OPTICAL = 64, NT_SK_NO_EMBOLDEN = 128, NT_SK_NO_SKEW = 256 };
 typedef struct { uint32_t tag; float value; } nt_sk_setting;
 NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
-/* An installed font at an optical size and with the page's settings. */
-NT_API uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
+/* An installed font for text of a size, with the page's settings. NT_SK_OPTICAL is `font-optical-sizing: auto`. */
+NT_API uint32_t nt_sk_font_tune(uint32_t font, float size, uint32_t flags, const nt_sk_setting *settings, size_t n);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
+NT_API float nt_sk_font_reach(uint32_t font); /* of any glyph from its origin, in font sizes, at least 3 */
 NT_API void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *out);
 /* Unrounded. `out` holds one entry per glyph. */
 NT_API void nt_sk_font_advances(uint32_t font, float size, const uint16_t *glyphs, size_t n, float *out);
@@ -69,11 +71,16 @@ NT_API void nt_sk_page_close(uint32_t page);
 /* Bytes of the pixels that stay. */
 NT_API size_t nt_sk_image_kept(void);
 
-/* Draws a display list as described in engine/paint/ops.blood. `stride` is in bytes. Returns 0,
- * when the list is malformed or the pixels are too few, and then leaves the pixels alone. With `across`,
- * it starts from nothing and draws tiles of that width, which overlap by 2 px, as Chromium does. */
+/* Finds out what the parts of a display list, as described in engine/paint/ops.blood, have in common, so that
+ * drawing many takes less time. All parts have to lie in `area`. 0 is no drawing: the list is malformed, or
+ * has filters that look at what is around them. The list must stay as it is until the drawing is closed. */
+NT_API uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *area);
+NT_API void nt_sk_drawing_close(uint32_t drawing);
+/* Draws a part of a display list. `drawing` is 0 or the list's own. `stride` is in bytes. Returns 0, when the
+ * list is malformed or the pixels are too few, and then leaves the pixels alone. */
+NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride);
+/* Decodes the images that `tile` shows and that no other thread has begun. */
 NT_API void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *tile);
-NT_API int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *tile, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride);
 
 /* The bitmap of a canvas element, under a number that a page's display list can draw as an image. It is
  * unlike those of images. `opaque` starts it black instead of clear. Returns 0 when Chromium does not

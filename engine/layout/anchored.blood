@@ -1,0 +1,752 @@
+/// CSS anchor positioning: boxes out of the flow whose place or size depends on other boxes, their anchors.
+/// Follows Blink's anchor_map.cc, anchor_evaluator_impl.cc and the parts of out_of_flow_layout_part.cc
+/// that choose among `position-try-fallbacks`. The styles are ready: see `engine/style/anchored.blood`.
+/// (Scroll anchoring is something else: `engine/page/anchor.blood`.)
+///
+/// The walk in positioned.blood lays out a positioned box when all that Blink would have placed before it
+/// has its place. On the way it notes every anchor in a [[Anchor]]. An anchored box then gets a style with
+/// the lengths that its anchors make of it, and that style is laid out like any other.
+///
+/// Layout knows nothing of scrolling, but anchored boxes follow their anchors through scroll containers.
+/// So the page hands over how far things were scrolled, in [[Moves]], and lays out again when that
+/// changes something. In Blink, painting moves the box until scrolling ends, and then layout does the same.
+namespace nt.layout
+
+/// An anchor at its place in the page, as if nothing between it and the walk was scrolled.
+@derive(Copy)
+priv struct Anchor {
+    box: BoxId
+    /// x and y of the corners, clockwise from the top left.
+    corners: [f64; 8]
+    /// How far scroll containers around it have moved it to the left and up, less what sticky boxes moved it back.
+    moved: (f64, f64)
+    /// Left, top, right and bottom of what the boxes around it show of it, where it is after all scrolling.
+    shown: [f64; 4]
+    is_unseen: bool
+    /// The next box around it that scrolls in either axis, as far as the walk has left them.
+    scroll_x: BoxId
+    scroll_y: BoxId
+    /// It is in a box fixed to the viewport.
+    is_fixed: bool
+}
+
+/// An anchor under one of its names. `scope` is the element whose `anchor-scope` keeps the name to itself.
+@derive(Copy)
+priv struct Named { spot: u32, order: u32, scope: nt.base.NodeId }
+
+/// Every anchor that the walk has met.
+struct Anchors {
+    /// Some box on the page asks for anchors. Without one, nothing below is ever filled.
+    is_on: bool
+    spots: Vec<Anchor>
+    /// By row in `names`, in the order of the document.
+    lists: Vec<Vec<Named>>
+    names: std.SecureMap<str, u32>
+    /// Row in `spots` plus 1, by box.
+    of_box: Vec<u32>
+    /// Where each box comes in the tree. Ids alone don't tell, since anonymous boxes take those of others.
+    order: Vec<u32>
+    /// Whose overflow the viewport took over.
+    taken: BoxId
+}
+
+fn Anchors.new(key: std.crypto.SipKey, is_on: bool, input: Input) -> Anchors {
+    let count = if is_on { input.boxes.rows.len() } else { 0 }
+    Anchors { is_on, spots: [], lists: [[]], names: std.SecureMap.with_key(key), of_box: Vec.filled(count, 0), order: if is_on { tree_order(input.boxes) } else { [] }, taken: if is_on { overflow_taken(input) } else { BoxId.none() } }
+}
+
+priv fn tree_order(boxes: Boxes) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(boxes.rows.len(), 0)
+    let at = VIEWPORT_BOX
+    let count: u32 = 0
+    while !at.is_none() {
+        count += 1
+        out[at.at()] = count
+        let c = boxes.get(at)
+        if !c.first.is_none() {
+            at = c.first
+            continue
+        }
+        while !at.is_none() && boxes.get(at).next.is_none() { at = boxes.get(at).parent }
+        if !at.is_none() { at = boxes.get(at).next }
+    }
+    out
+}
+
+/// How far one node's content or, for a sticky box, the box itself was moved.
+@derive(Copy, Eq, Show)
+pub struct Move { pub node: nt.base.NodeId, pub x: nt.base.Lu, pub y: nt.base.Lu }
+
+/// What layout has to know about scrolling. Both lists are sorted by node.
+@derive(Eq)
+pub struct Moves { pub scrolled: Vec<Move>, pub stuck: Vec<Move> }
+pub fn Moves.new() -> Moves { Moves { scrolled: [], stuck: [] } }
+
+priv fn move_of(all: Vec<Move>, node: nt.base.NodeId) -> (f64, f64) {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].node.raw < node.raw { low = middle + 1 } else { high = middle }
+    }
+    if low < all.len() && all[low].node == node { (all[low].x.to_f64(), all[low].y.to_f64()) } else { (0.0f64, 0.0f64) }
+}
+
+/// What is kept about an anchored box from one layout to the next.
+priv struct AnchoredRow {
+    node: nt.base.NodeId
+    pseudo: nt.style.Pseudo
+    box: BoxId
+    /// The style that the cascade gave the box. `Boxes` has the one it was laid out with last.
+    base: nt.base.StyleId
+    /// The one that the answers in `Work.memos` are about.
+    laid: nt.base.StyleId
+    /// The fallback in use, from 1, or 0 for the style itself. OutOfFlowData in Blink: the box keeps what fitted
+    /// last while it fits, but what a layout chose counts only from the end of the frame.
+    last: Option<u8>
+    chosen: Option<u8>
+    fallbacks: Option<nt.css.Value>
+}
+
+/// What the page asks of an anchored box after layout, or of one with a `safe` alignment.
+@derive(Copy, Eq, Show)
+pub struct Held {
+    /// The containing block that its insets and percentages refer to, seen from the corner of its border box.
+    pub around: nt.base.Rect
+    /// What insets of `auto` come to.
+    pub insets: nt.style.Sides<nt.base.Lu>
+    pub margins: nt.style.Sides<nt.base.Lu>
+    /// `position-visibility` hides it.
+    pub is_hidden: bool
+    /// It has a default anchor, and hides boxes that have theirs in it when it is hidden itself.
+    pub is_linked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnchoredBox { pub fragment: u32, pub held: Held }
+
+/// The anchored box that a fragment is.
+pub fn Tree.anchored_at(t: Tree, fragment: nt.base.FragmentId) -> Option<Held> {
+    let low: u64 = 0
+    let high = t.anchored.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.anchored[middle].fragment < fragment.raw { low = middle + 1 } else { high = middle }
+    }
+    if low < t.anchored.len() && t.anchored[low].fragment == fragment.raw { .Some(t.anchored[low].held) } else { .None }
+}
+
+// Between layouts
+
+/// Takes back the styles that anchors made, so that boxes compare by the styles of the cascade.
+fn Kept.forget_anchored(mut k: Kept) {
+    for r in k.work.anchored { if r.box.at() < k.boxes.rows.len() { k.boxes.rows[r.box.at()].style = r.base } }
+}
+
+/// Forgets elements that joined the document: they may have got the id of another.
+fn Kept.follow_anchored(mut k: Kept, touched: nt.style.Touched) {
+    if k.work.anchored.is_empty() || touched.inserted.is_empty() { return }
+    k.work.anchored.retain({ r => !touched.inserted.contains(r.node) })
+}
+
+/// The end of a frame: the fallbacks in use are the ones to keep.
+pub fn Kept.keep_fallbacks(mut k: Kept) { for r in mut k.work.anchored { r.last = r.chosen } }
+
+/// Tells the next layout what is scrolled how far. Answers whether that changes the last one.
+pub fn Kept.set_moves(mut k: Kept, tree: Tree, move scrolled: Vec<Move>) -> bool {
+    if !tree.follows_anchors { return false }
+    let stuck: Vec<Move> = []
+    for s in tree.stuck {
+        let node = tree.fragments[s.fragment.to_u64()].node
+        if s.x.by.raw != 0 || s.y.by.raw != 0 { stuck.push(Move { node, x: s.x.by, y: s.y.by }) }
+    }
+    stuck.sort_by(|a, b| a.node.raw.cmp(b.node.raw))
+    let new = Moves { scrolled: move scrolled, stuck: move stuck }
+    if new == k.work.moves { return false }
+    k.work.moves = move new
+    true
+}
+
+// Noting anchors
+
+@inline priv fn as_px(v: nt.base.Lu) -> f64 { v.to_f64() }
+
+priv fn corners_of(r: nt.base.Rect) -> [f64; 8] {
+    let (l, t, e, b) = (as_px(r.x), as_px(r.y), as_px(r.x) + as_px(r.w), as_px(r.y) + as_px(r.h))
+    [l, t, e, t, e, b, l, b]
+}
+
+/// Left, top, right and bottom.
+priv fn bounds_of(c: [f64; 8]) -> [f64; 4] {
+    [
+        std.num.min(std.num.min(c[0], c[2]), std.num.min(c[4], c[6])), std.num.min(std.num.min(c[1], c[3]), std.num.min(c[5], c[7]))
+        std.num.max(std.num.max(c[0], c[2]), std.num.max(c[4], c[6])), std.num.max(std.num.max(c[1], c[3]), std.num.max(c[5], c[7]))
+    ]
+}
+
+/// A block in inline elements stands beside them in the line, not in them, but is part of them.
+fn Walk.note_around(mut s: Walk, input: Input, item: Item, at: nt.base.Point) {
+    let up = input.boxes.get(item.box).parent
+    while !up.is_none() && input.boxes.get(up).kind == .Inline {
+        if input.boxes.get(up).has(IS_ANCHOR) { s.note_anchor(input, up, item.size, at) }
+        up = input.boxes.get(up).parent
+    }
+}
+
+/// Notes a box, or one line's part of it, at `at`.
+fn Walk.note_anchor(mut s: Walk, input: Input, box: BoxId, size: nt.base.Size, at: nt.base.Point) {
+    // An inline element has all its parts in one block.
+    let from = if s.owners.is_empty() { 0 } else { s.owners[s.owners.len() - 1].spots.to_u64() }
+    let r = nt.base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }
+    let c = corners_of(r)
+    let old = s.anchors.of_box[box.at()]
+    if old != 0 && (old - 1).to_u64() >= from {
+        // Another part of an inline element. An empty part counts only as long as all are.
+        let was = bounds_of(s.anchors.spots[(old - 1).to_u64()].corners)
+        let more = [c[0], c[1], c[4], c[5]]
+        let is_empty = r.w.raw <= 0 || r.h.raw <= 0
+        let was_empty = was[2] <= was[0] || was[3] <= was[1]
+        if is_empty { return }
+        let b = if was_empty { more } else { [std.num.min(was[0], more[0]), std.num.min(was[1], more[1]), std.num.max(was[2], more[2]), std.num.max(was[3], more[3])] }
+        s.anchors.spots[(old - 1).to_u64()].corners = [b[0], b[1], b[2], b[1], b[2], b[3], b[0], b[3]]
+        s.anchors.spots[(old - 1).to_u64()].shown = b
+        return
+    }
+    let id = s.anchors.spots.len().to_u32()
+    s.anchors.of_box[box.at()] = id + 1
+    let none = BoxId.none()
+    let order = s.anchors.order[box.at()]
+    s.anchors.spots.push(Anchor { box, corners: c, moved: (0.0, 0.0), shown: [c[0], c[1], c[4], c[5]], is_unseen: false, scroll_x: none, scroll_y: none, is_fixed: false })
+    let row = input.boxes.get(box)
+    let .Some(v) = nt.style.rare_value(input.styles, row.style, nt.css.prop.ANCHOR_NAME) else { return }
+    for name in nt.style.names_in(v) {
+        let scope = scope_of(input, row, name)
+        // Row 0 has no names.
+        let list = s.anchors.names.get(name) ?? 0
+        if list == 0 {
+            list = s.anchors.lists.len().to_u32()
+            s.anchors.lists.push([])
+            let _ = s.anchors.names.insert(name.clone(), list)
+        }
+        let i = s.anchors.lists[list.to_u64()].len()
+        while i > 0 && s.anchors.lists[list.to_u64()][i - 1].order > order { i -= 1 }
+        let _ = try s.anchors.lists[list.to_u64()].insert(i, Named { spot: id, order, scope })
+    }
+}
+
+/// The nearest element around a box, or its own, whose `anchor-scope` has the name. FindScopeElement in Blink.
+priv fn scope_of(input: Input, row: BoxNode, name: view str) -> nt.base.NodeId {
+    if !input.styles.anchor_use.scopes { return nt.base.NodeId.none() }
+    let at = row.node
+    while !at.is_none() && input.doc.kind(at) == .Element {
+        if nt.style.rare_value(input.styles, input.styles.of(at), nt.css.prop.ANCHOR_SCOPE) is .Some(v) {
+            if v.is_kw(nt.css.kw.ALL) { return at }
+            for n in nt.style.names_in(v) { if n == name { return at } }
+        }
+        at = input.doc.parent_or_host(at)
+    }
+    nt.base.NodeId.none()
+}
+
+/// Takes the anchors noted since `from` out of the box `item` at `at`, which `up` is around. The first of
+/// them that belong to the box itself are not inside of it.
+/// AnchorMap::SetFromChild, and AnchorPositionScrollData::ComputeAdjustmentContainersData for the scrolling.
+fn Walk.leave_box(mut s: Walk, w: Work, input: Input, item: Item, at: nt.base.Point, from: u64, up: Option<Owner>) {
+    let row = input.boxes.get(item.box)
+    let count = s.anchors.spots.len()
+    let is_inside = count > from
+    if row.has(IS_ANCHOR) { s.note_anchor(input, item.box, item.size, at) }
+    if !(is_inside || row.has(IS_ANCHOR)) || row.has(ANONYMOUS) || item.box == VIEWPORT_BOX { return }
+    let b = input.styles.box_of(row.style)
+    if is_inside && item.box != s.anchors.taken && row.kind == .Block {
+        let is_scroller = clips(b)
+        let hides = input.styles.box_containment(row.style) & nt.style.CONTAINS_PAINT != 0
+        let x_clips = hides || b.overflow_x != .Visible
+        let y_clips = hides || b.overflow_y != .Visible
+        if is_scroller || x_clips || y_clips {
+            let (dx, dy) = if is_scroller { move_of(w.moves.scrolled, row.node) } else { (0.0f64, 0.0f64) }
+            let e = borders_of(input, row.style)
+            let left = as_px(at.x) + as_px(e.left)
+            let top = as_px(at.y) + as_px(e.top)
+            let right = left + as_px(at_least_zero(item.size.w.sub(across(e))))
+            let bottom = top + as_px(at_least_zero(item.size.h.sub(down(e))))
+            for i in from..count {
+                let p = s.anchors.spots[i]
+                p.moved = (p.moved.0 + dx, p.moved.1 + dy)
+                if is_scroller {
+                    if p.scroll_x.is_none() && scrolls(b.overflow_x) { p.scroll_x = item.box }
+                    if p.scroll_y.is_none() && scrolls(b.overflow_y) { p.scroll_y = item.box }
+                }
+                let v = [p.shown[0] - dx, p.shown[1] - dy, p.shown[2] - dx, p.shown[3] - dy]
+                let had_area = v[2] > v[0] && v[3] > v[1]
+                if x_clips {
+                    v[0] = std.num.max(v[0], left)
+                    v[2] = std.num.min(v[2], right)
+                }
+                if y_clips {
+                    v[1] = std.num.max(v[1], top)
+                    v[3] = std.num.min(v[3], bottom)
+                }
+                if v[2] < v[0] || v[3] < v[1] || had_area && (v[2] == v[0] || v[3] == v[1]) { p.is_unseen = true }
+                p.shown = v
+                s.anchors.spots[i] = p
+            }
+            if is_scroller { s.follows = true }
+        }
+    }
+    if row.kind != .Block && row.kind != .Replaced { return }
+    let now = s.anchors.spots.len()
+    let around_ = up ?? s.owners[0]
+    let outer = w.item(around_.result).size
+    let holder = input.boxes.get(around_.box).style
+    let m = nt.style.whole_matrix(
+        input.styles, row.style, as_f32(item.size.w), as_f32(item.size.h)
+        if is_parent(input, item.box, around_.box) { holder } else { nt.style.INITIAL }, as_f32(outer.w), as_f32(outer.h)
+    )
+    if m is .Some(matrix) {
+        for i in from..now {
+            let p = s.anchors.spots[i]
+            for k in 0..4u64 {
+                let (x, y) = matrix.point(p.corners[k * 2] - as_px(at.x), p.corners[k * 2 + 1] - as_px(at.y))
+                p.corners[k * 2] = x.to_f32().to_f64() + as_px(at.x)
+                p.corners[k * 2 + 1] = y.to_f32().to_f64() + as_px(at.y)
+            }
+            let o = matrix.point(0.0, 0.0)
+            let to = matrix.point(p.moved.0, p.moved.1)
+            p.moved = (to.0 - o.0, to.1 - o.1)
+            let v = [p.shown[0] - as_px(at.x), p.shown[1] - as_px(at.y), p.shown[2] - as_px(at.x), p.shown[3] - as_px(at.y)]
+            let (a, c, d, e) = (matrix.point(v[0], v[1]), matrix.point(v[2], v[1]), matrix.point(v[2], v[3]), matrix.point(v[0], v[3]))
+            let r = bounds_of([a.0, a.1, c.0, c.1, d.0, d.1, e.0, e.1])
+            p.shown = [r[0] + as_px(at.x), r[1] + as_px(at.y), r[2] + as_px(at.x), r[3] + as_px(at.y)]
+            s.anchors.spots[i] = p
+        }
+    }
+    if b.position == .Sticky {
+        s.follows = true
+        let (dx, dy) = move_of(w.moves.stuck, row.node)
+        // Blink measures this from inside the box, so its own transform changes the distance.
+        let by = (dx, dy)
+        if m is .Some(matrix) {
+            let (o, to) = (matrix.point(0.0, 0.0), matrix.point(dx, dy))
+            by = (to.0 - o.0, to.1 - o.1)
+        }
+        for i in from..now {
+            let p = s.anchors.spots[i]
+            p.moved = (p.moved.0 - by.0, p.moved.1 - by.1)
+            p.shown = [p.shown[0] + dx, p.shown[1] + dy, p.shown[2] + dx, p.shown[3] + dy]
+            s.anchors.spots[i] = p
+        }
+    }
+}
+
+// Finding anchors
+
+/// Looks at no more anchors of one name than this. Only `anchor-scope` makes it look at many.
+priv const MAX_LOOKS: u32 = 4096
+
+/// An anchored box and what it is placed in, before any of its styles has a say.
+priv struct Setting {
+    box: BoxId
+    owner: Owner
+    /// The containing block of a box without a default anchor.
+    c: Containing
+    /// The same before a grid took its area out of it.
+    whole: nt.base.Rect
+    /// With all that can be scrolled to. Boxes with a default anchor use this one.
+    /// https://drafts.csswg.org/css-position-4/#scrollable-containing-block
+    scrollable: Option<nt.base.Rect>
+    /// How far the page reaches, for a box fixed to the viewport.
+    page: Option<nt.base.Rect>
+    /// Fixed to the viewport, and how far that is scrolled.
+    window: Option<(f64, f64)>
+}
+
+/// PhysicalAnchorReference::AcceptableAnchor: anchors inside the containing block, and among those out of the
+/// flow in it only the ones that come before.
+fn Walk.accepts(s: Walk, g: Setting, spot: u32) -> bool {
+    let box = s.anchors.spots[spot.to_u64()].box
+    spot >= g.owner.spots && box != g.box && (spot < g.owner.late || s.anchors.order[box.at()] < s.anchors.order[g.box.at()])
+}
+
+fn Walk.find_named(s: Walk, input: Input, g: Setting, name: view str) -> Option<u32> {
+    let k = s.anchors.names.get("${name}") ?? 0
+    let list = s.anchors.lists[k.to_u64()].view_of()
+    let row = input.boxes.get(g.box)
+    let scope = scope_of(input, row, name)
+    let i = list.len()
+    let looks: u32 = 0
+    while i > 0 && looks < MAX_LOOKS {
+        i -= 1
+        looks += 1
+        if list[i].scope == scope && s.accepts(g, list[i].spot) { return .Some(list[i].spot) }
+    }
+    .None
+}
+
+fn Walk.find_default(s: Walk, input: Input, g: Setting, style: nt.base.StyleId) -> Option<u32> {
+    match input.styles.default_anchor(style) {
+        .None => .None
+        .Named(name) => s.find_named(input, g, name)
+        .Implicit => {
+            // Of generated boxes. Popovers don't know yet which element opened them.
+            let row = input.boxes.get(g.box)
+            if row.pseudo == .None { return .None }
+            let up = input.boxes.of(row.node)
+            if up.is_none() || s.anchors.of_box[up.at()] == 0 { return .None }
+            let spot = s.anchors.of_box[up.at()] - 1
+            if s.accepts(g, spot) { .Some(spot) } else { .None }
+        }
+    }
+}
+
+/// Whether scrolling moves the box along with this anchor. ShouldUseScrollAdjustmentFor in Blink.
+fn Walk.follows_spot(s: Walk, spot: u32, default: Option<u32>) -> (bool, bool) {
+    let .Some(d) = default else { return (false, false) }
+    if d == spot { return (true, true) }
+    let a = s.anchors.spots[spot.to_u64()]
+    let b = s.anchors.spots[d.to_u64()]
+    (a.scroll_x == b.scroll_x && a.is_fixed == b.is_fixed, a.scroll_y == b.scroll_y && a.is_fixed == b.is_fixed)
+}
+
+/// Where the anchor is for a box with this default anchor. CalculateAnchorRectWithScrollOffset in Blink.
+fn Walk.rect_of(s: Walk, g: Setting, spot: u32, default: Option<u32>) -> nt.base.Rect {
+    let p = s.anchors.spots[spot.to_u64()]
+    let (by_x, by_y) = s.follows_spot(spot, default)
+    let (dx, dy) = p.moved
+    if g.window is .Some(at) && !p.is_fixed {
+        dx += at.0
+        dy += at.1
+    }
+    let b = bounds_of(p.corners)
+    // PhysicalRect::EnclosingRect.
+    let left = nt.base.Lu.from_f64((b[0] * 64.0).floor() / 64.0)
+    let top = nt.base.Lu.from_f64((b[1] * 64.0).floor() / 64.0)
+    let right = nt.base.Lu.from_f64((b[2] * 64.0).ceil() / 64.0)
+    let bottom = nt.base.Lu.from_f64((b[3] * 64.0).ceil() / 64.0)
+    nt.base.Rect {
+        x: if by_x { left.sub(nt.base.Lu.from_f64(dx)) } else { left }, y: if by_y { top.sub(nt.base.Lu.from_f64(dy)) } else { top }
+        w: right.sub(left), h: bottom.sub(top)
+    }
+}
+
+// Working out anchor functions
+
+/// `anchor()` in the inset property `prop`, for an anchor at `a` in the containing block `c`. `None` for a
+/// side of the other axis. ResolveAnchorValue in Blink.
+priv fn anchor_value(prop: u16, side: nt.css.Value, a: nt.base.Rect, c: nt.base.Rect, container_rtl: bool, own_rtl: bool) -> Option<nt.base.Lu> {
+    let down_ = prop is nt.css.prop.TOP | nt.css.prop.BOTTOM
+    let is_end = prop is nt.css.prop.RIGHT | nt.css.prop.BOTTOM
+    let (start, size) = if down_ { (a.y.sub(c.y), a.h) } else { (a.x.sub(c.x), a.w) }
+    let end = start.add(size)
+    let flips = !down_ && container_rtl
+    let own_flips = !down_ && own_rtl
+    let at = match side {
+        .Kw(k) => match k.raw {
+            nt.css.kw.CENTER => start.add(rounded(as_px(size) * 0.5))
+            nt.css.kw.LEFT => if down_ { return .None } else { start }
+            nt.css.kw.RIGHT => if down_ { return .None } else { end }
+            nt.css.kw.TOP => if down_ { start } else { return .None }
+            nt.css.kw.BOTTOM => if down_ { end } else { return .None }
+            nt.css.kw.START => if flips { end } else { start }
+            nt.css.kw.END => if flips { start } else { end }
+            nt.css.kw.SELF_START => if own_flips { end } else { start }
+            nt.css.kw.SELF_END => if own_flips { start } else { end }
+            nt.css.kw.INSIDE => if is_end { end } else { start }
+            nt.css.kw.OUTSIDE => if is_end { start } else { end }
+            _ => { return .None }
+        }
+        _ => {
+            let percent = (nt.style.length_in(side, 100.0) ?? 0.0).to_f64()
+            if flips { percent = 100.0 - percent }
+            start.add(rounded((as_px(size).to_f32() * percent.to_f32() / 100.0f32).to_f64()))
+        }
+    }
+    .Some(if is_end { (if down_ { c.h } else { c.w }).sub(at) } else { at })
+}
+
+/// `anchor-size()` in the property `prop`. ResolveAnchorSizeValue in Blink.
+priv fn anchor_size_value(prop: u16, word: Option<nt.css.Value>, a: nt.base.Rect) -> nt.base.Lu {
+    let tall = prop is nt.css.prop.HEIGHT | nt.css.prop.MIN_HEIGHT | nt.css.prop.MAX_HEIGHT | nt.css.prop.TOP | nt.css.prop.BOTTOM
+        | nt.css.prop.MARGIN_TOP | nt.css.prop.MARGIN_BOTTOM
+    let k = if word is .Some(.Kw(k)) { k.raw } else { 0 }
+    match k {
+        nt.css.kw.WIDTH | nt.css.kw.INLINE | nt.css.kw.SELF_INLINE => a.w
+        nt.css.kw.HEIGHT | nt.css.kw.BLOCK | nt.css.kw.SELF_BLOCK => a.h
+        _ => if tall { a.h } else { a.w }
+    }
+}
+
+/// How far a `position-area` takes the edges of the containing block in. ComputePositionAreaOffsetsForLayout.
+priv fn area_insets(x: (u8, u8), y: (u8, u8), a: nt.base.Rect, c: nt.base.Rect) -> nt.style.Sides<nt.base.Lu> {
+    let left = a.x.sub(c.x)
+    let top = a.y.sub(c.y)
+    let (l, r) = span_insets(x, left, left.add(a.w), c.w)
+    let (t, b) = span_insets(y, top, top.add(a.h), c.h)
+    nt.style.Sides { top: t, right: r, bottom: b, left: l }
+}
+
+priv fn span_insets(span: (u8, u8), start: nt.base.Lu, end: nt.base.Lu, size: nt.base.Lu) -> (nt.base.Lu, nt.base.Lu) {
+    let first = if span.0 == 0 { start.min(zero()) } else if span.0 == 2 { end } else { start }
+    let last = if span.1 == 2 { size.sub(end).min(zero()) } else if span.1 == 0 { size.sub(start) } else { size.sub(end) }
+    (first, last)
+}
+
+/// The alignment that `normal` stands for in a `position-area`. AlignJustifySelfFromPhysical in Blink.
+priv fn area_alignment(span: (u8, u8), across_: bool) -> SelfAlign {
+    let how: nt.style.Align = if span == (0, 2) || span == (1, 1) { .Center }
+        else if span.0 == 0 { if across_ { .Right } else { .End } }
+        else if across_ { .Left } else { .Start }
+    SelfAlign { how, by_anchor: span == (0, 2), is_safe: false, is_unsafe: false }
+}
+
+// Placing
+
+/// One of the styles of an anchored box, laid out.
+@derive(Copy)
+priv struct Attempt {
+    index: u8
+    style: nt.base.StyleId
+    done: Settled
+    rect: nt.base.Rect
+    zero_x: bool
+    zero_y: bool
+    default: Option<u32>
+    /// Some length follows the default anchor.
+    follows: bool
+}
+
+/// What an anchored box asks for by name and the anchor it gets.
+priv struct Asked { name: str, rect: nt.base.Rect, follows: (bool, bool) }
+
+/// No more different anchors for one box than this.
+priv const MAX_ASKED: u64 = 64
+
+/// Works out the style `raw` of the box, lays it out and answers where it goes. TryCalculateOffset in Blink.
+priv fn attempt(
+    mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, s: Walk, g: Setting, it: Waiting, index: u8, raw: nt.base.StyleId, mut laid: nt.base.StyleId
+) -> Attempt needs { nt.text.Shaper } {
+    let row = boxes.get(g.box)
+    let own_rtl = styles.text_of(raw).rtl
+    let c = g.c
+    let default: Option<u32> = .None
+    let asked: Vec<Asked> = []
+    let anchor: Option<nt.base.Rect> = .None
+    {
+        let input = Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }
+        default = s.find_default(input, g, raw)
+        if default is .Some(d) { anchor = .Some(s.rect_of(g, d, default)) }
+        for name in styles.anchors_asked(raw) {
+            if asked.len() == MAX_ASKED {
+                w.ledger.note(.Layout, .Visual, "css.anchor.many", row.node)
+                break
+            }
+            if s.find_named(input, g, name) is .Some(a) { asked.push(Asked { name: name.clone(), rect: s.rect_of(g, a, default), follows: s.follows_spot(a, default) }) }
+        }
+    }
+    let limit = g.whole
+    if anchor.is_some() {
+        if g.scrollable is .Some(r) {
+            limit = r
+            // A grid area that no line bounds grows along.
+            if c.rect == g.whole { c.rect = r }
+        }
+        if g.page is .Some(r) { limit = r }
+    }
+    let extra = Pull { zero_x: false, zero_y: false, center_x: .None, center_y: .None, x: own_alignment(styles, raw, true), y: own_alignment(styles, raw, false) }
+    let area: Option<(nt.style.Sides<nt.base.Lu>, (u8, u8), (u8, u8))> = .None
+    if anchor is .Some(a) && nt.style.rare_value(styles, raw, nt.css.prop.POSITION_AREA) is .Some(v) && nt.style.area_words(v) is .Some((first, second)) {
+        let first_across = match (nt.style.area_axis(first), nt.style.area_axis(second)) {
+            (.Some(yes), _) => yes
+            (_, .Some(yes)) => !yes
+            _ => false
+        }
+        let one = nt.style.area_span(first, first_across, c.rtl, own_rtl)
+        let two = nt.style.area_span(second, !first_across, c.rtl, own_rtl)
+        let (x, y) = if first_across { (one, two) } else { (two, one) }
+        let insets = area_insets(x, y, a, c.rect)
+        c.rect = contracted(c.rect, insets)
+        area = .Some((insets, x, y))
+    }
+    let style = styles.with_anchor_values(raw, { prop, function, name, side =>
+        let found: Option<nt.base.Rect> = match name {
+            .None => anchor
+            .Some(n) => rect_named(asked, n)
+        }
+        match found {
+            .None => .None
+            .Some(a) => if function == nt.css.kw.ANCHOR { anchor_value(prop.raw, side ?? .Kw(nt.css.Kw { raw: 0 }), a, c.rect, c.rtl, own_rtl) }
+                else { .Some(anchor_size_value(prop.raw, side, a)) }
+        }
+    })
+    let follows = anchor.is_some() && (area.is_some() || styles.asks_anchor_by(raw, .None))
+    for a in asked { if (a.follows.0 || a.follows.1) && styles.asks_anchor_by(raw, .Some("${a.name}")) { follows = true } }
+    if area is .Some((_, x, y)) {
+        let inset = styles.surround_of(style).inset
+        if is_normal(extra.x.how) {
+            extra.x = area_alignment(x, true)
+            if is_auto(inset.left) != is_auto(inset.right) { extra.x = SelfAlign { how: if is_auto(inset.right) { .Left } else { .Right }, by_anchor: false, is_safe: false, is_unsafe: true } }
+        }
+        if is_normal(extra.y.how) {
+            extra.y = area_alignment(y, false)
+            if is_auto(inset.top) != is_auto(inset.bottom) { extra.y = SelfAlign { how: if is_auto(inset.bottom) { .Start } else { .End }, by_anchor: false, is_safe: false, is_unsafe: true } }
+        }
+        extra.zero_x = true
+        extra.zero_y = true
+    }
+    if anchor is .Some(a) {
+        if extra.x.by_anchor {
+            extra.zero_x = true
+            extra.center_x = .Some(a.x.sub(c.rect.x).add(rounded(as_px(a.w) * 0.5)))
+            follows = true
+        }
+        if extra.y.by_anchor {
+            extra.zero_y = true
+            extra.center_y = .Some(a.y.sub(c.rect.y).add(rounded(as_px(a.h) * 0.5)))
+            follows = true
+        }
+    }
+    let l = c.limits
+    c.limits = nt.style.Sides {
+        top: if l.top == NEVER { NEVER } else { limit.y.sub(c.rect.y) }
+        right: if l.right == NEVER { NEVER } else { c.rect.x.add(c.rect.w).sub(limit.x).sub(limit.w) }
+        bottom: if l.bottom == NEVER { NEVER } else { c.rect.y.add(c.rect.h).sub(limit.y).sub(limit.h) }
+        left: if l.left == NEVER { NEVER } else { limit.x.sub(c.rect.x) }
+    }
+    boxes.rows[g.box.at()].style = style
+    if laid != style {
+        // The boxes inside find their answers again.
+        w.drop(g.box)
+        laid = style
+    }
+    let input = Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }
+    let done = layout_positioned(mut w, input, g.box, c, nt.base.Point { x: it.at.x.sub(c.rect.x), y: it.at.y.sub(c.rect.y) }, it.edges, extra)
+    Attempt { index, style, done, rect: c.rect, zero_x: extra.zero_x, zero_y: extra.zero_y, default, follows }
+}
+
+priv fn rect_named(asked: Vec<Asked>, name: view str) -> Option<nt.base.Rect> {
+    for a in asked { if a.name == name { return .Some(a.rect) } }
+    .None
+}
+
+/// Lays out an anchored box in the style that suits it. CalculateOffset in Blink.
+priv fn place_anchored(
+    mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, mut s: Walk, g: Setting, it: Waiting
+) -> (ResultId, nt.base.Point, Held) needs { nt.text.Shaper } {
+    let row = boxes.get(g.box)
+    let base = row.style
+    let known = find_row(s.old_rows, g.box)
+    // Without a row, nobody knows which style the answers are about.
+    if known.is_none() { w.drop(g.box) }
+    let laid = match known { .Some(k) => w.anchored[k].laid, .None => base }
+    let fallbacks: Option<nt.css.Value> = match nt.style.rare_value(styles, base, nt.css.prop.POSITION_TRY_FALLBACKS) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    let last: Option<u8> = .None
+    if known is .Some(k) && w.anchored[k].fallbacks == fallbacks { last = w.anchored[k].last }
+    let list: Vec<nt.base.StyleId> = [base]
+    let group = styles.anchored_of(base)
+    for t in if g.c.rtl && !group.mirrored.is_empty() { group.mirrored } else { group.tries } { list.push(t) }
+    let uses = styles.anchored_of(base).uses
+    let must_fit = list.len() > 1 || uses & nt.style.HIDES_OVERFLOW != 0
+    if last is .Some(i) && i.to_u64() >= list.len() { last = .None }
+    let order = match nt.style.rare_value(styles, base, nt.css.prop.POSITION_TRY_ORDER) { .Some(.Kw(k)) => k.raw, _ => nt.css.kw.NORMAL }
+    let best: Option<Attempt> = .None
+    let latest: Option<Attempt> = .None
+    for i in 0..list.len() {
+        let a = attempt(mut w, p, mut styles, mut boxes, s, g, it, i.to_u8(), list[i], mut laid)
+        latest = .Some(a)
+        if !must_fit || !a.done.fits { continue }
+        if last == .Some(a.index) {
+            best = .Some(a)
+            break
+        }
+        let is_better = match best {
+            .None => true
+            .Some(b) => match order {
+                nt.css.kw.MOST_WIDTH | nt.css.kw.MOST_INLINE_SIZE => a.done.room.w.raw > b.done.room.w.raw
+                nt.css.kw.MOST_HEIGHT | nt.css.kw.MOST_BLOCK_SIZE => a.done.room.h.raw > b.done.room.h.raw
+                _ => false
+            }
+        }
+        if is_better { best = .Some(a) }
+        if last.is_none() && order == nt.css.kw.NORMAL { break }
+    }
+    let overflows = must_fit && best.is_none()
+    let chosen: u8 = match best { .Some(b) => b.index, .None => last ?? 0 }
+    let a = if latest is .Some(l) && l.index == chosen { l } else { attempt(mut w, p, mut styles, mut boxes, s, g, it, chosen, list[chosen.to_u64()], mut laid) }
+    let keeps = if best.is_some() { Option.Some(chosen) } else { last }
+    if known is .Some(k) {
+        w.anchored[k].chosen = keeps
+        w.anchored[k].last = last
+        w.anchored[k].laid = laid
+        if w.anchored[k].fallbacks != fallbacks { w.anchored[k].fallbacks = move fallbacks }
+        s.used_rows[k] = true
+    } else {
+        w.anchored.push(AnchoredRow { node: row.node, pseudo: row.pseudo, box: g.box, base, laid, last: .None, chosen: keeps, fallbacks: move fallbacks })
+        s.used_rows.push(true)
+    }
+    let is_hidden = uses & nt.style.HIDES_OVERFLOW != 0 && overflows
+    if uses & nt.style.NEEDS_VALID_ANCHOR != 0 && a.default.is_none() && refers_to_default(styles, a.style) { is_hidden = true }
+    if a.follows && a.default is .Some(d) && shows_with_anchor(styles, a.style) {
+        let spot = s.anchors.spots[d.to_u64()]
+        if spot.is_unseen || styles.text_of(boxes.get(spot.box).style).visibility != .Visible { is_hidden = true }
+    }
+    // NeedsAnchorPositionScrollData in Blink.
+    let is_linked = a.default.is_some() || styles.default_anchor(a.style) is .Named(_)
+    if g.window.is_some() && !s.anchors.spots.is_empty() { s.follows = true }
+    let around_ = nt.base.Rect { x: zero().sub(a.done.at.x), y: zero().sub(a.done.at.y), w: a.rect.w, h: a.rect.h }
+    // With an area or `anchor-center` insets of `auto` are 0.
+    let insets = a.done.insets
+    if a.zero_x { insets = nt.style.Sides { left: zero(), right: zero(), ..insets } }
+    if a.zero_y { insets = nt.style.Sides { top: zero(), bottom: zero(), ..insets } }
+    (a.done.result, nt.base.Point { x: a.rect.x.add(a.done.at.x), y: a.rect.y.add(a.done.at.y) }, Held { around: around_, insets, margins: a.done.margins, is_hidden, is_linked })
+}
+
+/// ReferencesDefaultAnchor in Blink: a style that counts on the default anchor.
+priv fn refers_to_default(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
+    styles.anchored_of(style).uses & (nt.style.USES_AREA | nt.style.USES_CENTER) != 0 || styles.asks_anchor_by(style, .None)
+}
+
+/// `anchors-visible`, which is where `position-visibility` starts.
+priv fn shows_with_anchor(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
+    match nt.style.rare_value(styles, style, nt.css.prop.POSITION_VISIBILITY) {
+        .None => true
+        .Some(v) => names_word(v, nt.css.kw.ANCHORS_VISIBLE) || names_word(v, nt.css.kw.ANCHOR_VISIBLE)
+    }
+}
+
+/// The row of a box: `by_box` has it from earlier layouts.
+priv fn find_row(by_box: Vec<u32>, box: BoxId) -> Option<u64> {
+    if box.at() >= by_box.len() || by_box[box.at()] == 0 { return .None }
+    .Some((by_box[box.at()] - 1).to_u64())
+}
+
+/// Finds the rows of earlier layouts again, by element, and lists them by box.
+fn Work.match_anchored(mut w: Work, boxes: Boxes) -> Vec<u32> {
+    if w.anchored.is_empty() { return [] }
+    let out: Vec<u32> = Vec.filled(boxes.rows.len(), 0)
+    for i in 0..w.anchored.len() {
+        let (node, pseudo) = (w.anchored[i].node, w.anchored[i].pseudo)
+        let box = boxes.of(node)
+        if pseudo != .None && !box.is_none() {
+            let at = boxes.get(box).first
+            let inside = false
+            while !at.is_none() {
+                let c = boxes.get(at)
+                if c.pseudo == pseudo && c.node == node { break }
+                // It can be in an anonymous block.
+                if !inside && c.has(ANONYMOUS) && !c.first.is_none() {
+                    inside = true
+                    at = c.first
+                } else if inside && c.next.is_none() {
+                    inside = false
+                    at = boxes.get(c.parent).next
+                } else { at = c.next }
+            }
+            box = at
+        }
+        if box.is_none() { continue }
+        w.anchored[i].box = box
+        w.anchored[i].base = boxes.get(box).style
+        out[box.at()] = i.to_u32() + 1
+    }
+    out
+}

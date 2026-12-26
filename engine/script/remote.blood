@@ -1,0 +1,178 @@
+/// Workers on threads of their own. The page's thread leaves a [[Seed]] in its [[Hosts]], from which
+/// whoever runs the pages starts a thread. That one opens the worker with [[open_remote]] and calls
+/// [[turn_remote]]. Page and worker exchange letters as always, and what the page has to know beyond
+/// that is in a [[Remote]].
+///
+/// Only for pages in real time. With virtual time, a worker takes turns with its page, so that runs
+/// repeat exactly.
+namespace nt.script
+
+/// All that a worker's thread needs to know.
+pub struct Seed {
+    priv birth: Birth
+    priv worker: u32
+    priv key: std.crypto.SipKey
+    priv viewport: nt.layout.Viewport
+    priv emulated: nt.page.Emulated
+    priv net: nt.net.SessionRef
+    /// The worker's number in `net`.
+    priv owner: u32
+    /// Of the page's thread.
+    priv home: nt.net.Caller
+    /// What [[nt.net.Fetcher.token]] says at the page.
+    pub fetcher: (u64, u32)
+    pub remote: Remote
+}
+
+/// What a page and the thread of its worker know of each other.
+@derive(Copy, Eq, Show)
+pub struct Remote { pub raw: u64 }
+
+priv struct RemoteSlot {
+    /// Of the worker, once it is open.
+    inbox: Option<Inbox>
+    /// Wakes the worker's thread.
+    caller: nt.net.Caller
+    /// Wakes the page's thread.
+    home: nt.net.Caller
+    /// Who gets letters about the worker, and its number there.
+    creator: (Inbox, u32)
+    /// The worker's JavaScript runtime while it can be told to stop.
+    runtime: u64
+    is_busy: bool
+    awaited: bool
+    online: bool
+    is_ending: bool
+    is_over: bool
+    /// The page or the thread has let go of this. The other one frees it.
+    is_left: bool
+}
+
+priv const REMOTE_KEY: std.hot.BoxKey<RemoteSlot> = std.hot.box_key<RemoteSlot>()
+
+priv fn Remote.with<R>(r: Remote, f: (mut RemoteSlot) -> R from { f }) -> Option<R> { with_shared(r.raw, REMOTE_KEY, f) }
+
+fn Remote.open(home: nt.net.Caller, creator: Inbox, worker: u32) -> Remote {
+    Remote { raw: std.hot.box_new_shared(RemoteSlot { inbox: .None, caller: nt.net.Caller.none(), home, creator: (creator, worker), runtime: 0, is_busy: true, awaited: true, online: true, is_ending: false, is_over: false, is_left: false }) }
+}
+
+/// The page's side calls this once it has reached for the worker's scripts.
+pub fn Remote.leave(r: Remote) {
+    let is_last = r.with({ mut s => std.mem.replace(mut s.is_left, true) })
+    if is_last == .Some(true) { let _ = std.hot.try_box_drop<RemoteSlot>(r.raw) }
+}
+
+// The page's side
+
+/// Tells the worker to end. A script that runs has to be stopped through [[Remote.reach]].
+fn Remote.end(r: Remote) {
+    let caller = r.with() { mut s =>
+        s.is_ending = true
+        s.caller
+    }
+    if caller is .Some(c) { c.call() }
+}
+pub fn Remote.is_over(r: Remote) -> bool { r.with({ mut s => s.is_over }) ?? true }
+/// Whether the worker has something to do that is ready or on its way.
+fn Remote.is_busy(r: Remote) -> bool {
+    let found = r.with({ mut s => (s.is_busy, s.is_over, s.inbox) })
+    match found {
+        .Some((busy, over, inbox)) => !over && (busy || match inbox { .Some(i) => !i.is_empty(), .None => false })
+        .None => false
+    }
+}
+fn Remote.network_state(r: Remote) -> (bool, bool) { r.with({ mut s => (s.awaited && !s.is_over, s.online && !s.is_over) }) ?? (false, false) }
+
+/// Lends the worker's runtime to `f`, which can stop its script but not wait for it. For a worker that
+/// is over there is nothing to lend.
+pub fn Remote.reach(r: Remote, f: u64 -> () from { f }) {
+    let _ = r.with({ mut s => if s.runtime != 0 { f(s.runtime) } })
+}
+
+// The worker's side
+
+/// The first call of a worker's thread. False if the page doesn't want the worker any more.
+pub fn Remote.begin(r: Remote, caller: nt.net.Caller, runtime: u64) -> bool {
+    r.with() { mut s =>
+        s.caller = caller
+        s.runtime = runtime
+        !s.is_ending
+    } ?? false
+}
+
+pub fn Remote.is_online(r: Remote) -> bool { r.with({ mut s => s.online }) ?? false }
+
+/// Lets the page know that a failed check ended its worker.
+pub fn Remote.crash(r: Remote, reason: str) {
+    if r.with({ mut s => s.creator }) is .Some((inbox, worker)) {
+        inbox.put(.Failed { worker, failure: Failure { message: "The worker crashed: $reason", url: "", line: 0, column: 0 } })
+    }
+}
+
+/// The last call, before the runtime closes.
+pub fn Remote.finish(r: Remote) {
+    let home = r.with() { mut s =>
+        s.runtime = 0
+        s.caller = nt.net.Caller.none()
+        s.is_over = true
+        s.home
+    }
+    r.leave()
+    if home is .Some(c) { c.call() }
+}
+
+/// Opens the worker of a seed, on its thread.
+pub fn open_remote(move seed: Seed, hosts: Hosts) -> Host needs { Js, std.sys.Clock } {
+    let Seed { birth, worker, key, viewport, emulated, net, owner, home, fetcher: _, remote } = move seed
+    let page = nt.page.Page.new(key, nt.page.Options { viewport, virtual_time: false })
+    page.join(net, owner)
+    page.emulated = move emulated
+    hosts.set_owners(owner)
+    let caller = hosts.caller()
+    let _ = net.with({ mut s => s.send_away(owner, caller, home) })
+    let host = open_worker_host(move page, hosts, hosts.reserve(), worker, birth)
+    let inbox = host.with_web({ mut w => w.inbox })
+    let _ = remote.with({ mut s => s.inbox = inbox })
+    host
+}
+
+/// Gives up on a worker that got no thread.
+pub fn refuse_worker(move seed: Seed) {
+    let Seed { birth, worker, remote, .. } = move seed
+    birth.creator.put(.Missing { worker })
+    let unread: Vec<Message> = []
+    let _ = birth.end.close(mut unread)
+    remote.finish()
+}
+
+pub enum RemoteTurn {
+    Ran
+    /// Nothing is ready for this many ns, if anything waits at all.
+    Wait { left: Option<u64> }
+    /// The worker has ended. Close it.
+    Over
+}
+
+/// Does one piece of the worker's work.
+pub fn turn_remote(h: Host, r: Remote) -> RemoteTurn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    // Before the letters are out of the inbox, so that the page never sees neither.
+    let was_busy = r.with({ mut s => std.mem.replace(mut s.is_busy, true) }) ?? false
+    if r.with({ mut s => s.is_ending }) != .Some(false) || is_duty_over(h) { return .Over }
+    match turn(h) {
+        .Ran => .Ran
+        .Wait { until } => {
+            let (awaited, online) = network_state(h)
+            let busy = is_busy_here(h)
+            let home = r.with() { mut s =>
+                let is_news = was_busy && !busy || s.awaited != awaited || s.online != online
+                s.is_busy = busy
+                s.awaited = awaited
+                s.online = online
+                if is_news { s.home } else { nt.net.Caller.none() }
+            }
+            if home is .Some(c) { c.call() }
+            let now = h.realm({ mut r => r.time.now }) ?? 0
+            .Wait { left: match until { .Some(at) => .Some(at.saturating_sub(now)), .None => .None } }
+        }
+    }
+}

@@ -48,38 +48,52 @@ turns it off.
 |---|---|
 | `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
 | `act` | Clicks, hovers, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
-| `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it |
+| `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
 | `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
 | `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
-| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, and it says what the largest content was and what jumped, how far and why. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, profile (up to about 550 tokens) |
-| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video |
+| `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
+| `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |
 | `run` | Several of these in one call, in order, up to the first failure |
+| `sign_in` | Only with `--secrets`. Signs in with a stored secret and answers where that led, and an outline if the page still asks something. [Sign-ins](sign-ins.md) has the design |
 
 ### What it costs an agent
 
 An agent pays for every word it reads and waits for every call. So:
 
 - **Nothing is said twice.** `act` answers only lines that are new or say something else now, and the
-  references of those that are gone. Rendering gaps come with pictures, not with `open`.
+  references of those that are gone. When most of the page is new, such as another view of an app, it shows
+  what is new the way `open` does. Rendering gaps come with pictures, not with `open`.
 - **No call only to look or to wait.** `open` answers the outline too. `act` runs the page for up to half
   a second of page time, which takes no real time when nothing is due. Requests that run by then are
   waited for, for up to 3 s. One that never ends is waited for once.
-- **Long pages stay short.** A table row is one line. Over 4 KB with `open` and 10 KB with `snapshot`,
+- **Long pages stay short.** A table row is one line, also when a grid keeps its pinned columns elsewhere, and a grid
+  says how many of its columns are in the page. Over 4 KB with `open` and 10 KB with `snapshot`,
   siblings that are alike are folded after the fifth, and the rest is cut. `find` gets at all of it.
 - **Pictures are the dearest answer.** A viewport of 1280x720 costs about 1,200 tokens, ten times what
   `layout` does. So one that is shown is drawn at about 800x450, where text stays legible, and `detail`
   gets all of it. `layout` also says how an element is out of line with the sibling beside or above it.
+- **A target can be what the page says.** `text=Last 7 days` finds the element with this text or accessible
+  name, so an agent opens a menu and chooses from it in one `act`, without a snapshot in between. An exact
+  match beats one that ignores case, which beats a part. Controls beat plain text, and an open menu or
+  dialog beats what it lies over. When several are left, the answer names them with their references.
+  An action takes text that is no control, or a match in part, only after 100 ms of page time, in which
+  something better can come.
 - **What isn't in the document can be reached all the same.** A virtual table holds only the rows that
   show. `act` with `scroll` and `text` moves down until the text shows, in one call, and answers that row
   and the two around it. A canvas chart is only pixels, but scripts draw its texts through this engine, so
   the outline lists them with their places: `drawn at y=516: 01-01 x=308 | 01-09 x=359`. An agent hovers
-  the point `359,420` and reads the tooltip. `nt.canvas` forgets a text once something covers or clears
+  the point `359,420` and reads the tooltip. A canvas that is out of view gives its texts without places, and
+  the reference to scroll to. `nt.canvas` forgets a text once something covers or clears
   it, and keeps none unless a front end asks for them.
-- **Tool descriptions are short.** They are paid for in every conversation, used or not.
+- **Tool descriptions are short.** They are paid for in every conversation, used or not. `sign_in`, and `secret` and
+  `part` in the steps of `act`, are listed only when a person granted secrets. They add about 510 bytes then.
+- **A sign-in is one call.** When `open`, or an `act` that leads there, ends on a sign-in form that a granted secret
+  fits, the last line says `sign_in fits this page, secret: okta`. `open` and `sign_in` took 288 bytes in
+  `harness/idp/check.py`. Filling the same three forms with `act` took 4 calls and 802 bytes.
 
 `app/agent_cost_tests.blood` holds whole tasks to a limit in bytes. `harness/agent/cost.mjs` does the same
 tasks with Playwright's MCP server on Chromium, and compares tokens, calls, time, memory and CPU.
@@ -178,8 +192,9 @@ What it needs from us, in order:
 
 **Where does the time of a test go?** `browser.startTracing(page)` and `browser.stopTracing()` record a
 trace, and the Performance panel of Chrome DevTools opens it. It holds the work of the page's thread:
-parsing, scripts, timers, events, style, layout, paint, V8's samples, layout shifts and the largest
-content. It has no screenshots and no network track. One connection records one page at a time.
+parsing, scripts, timers, events, style, layout, paint, garbage collection, V8's samples, layout shifts
+and the largest content. It has no screenshots and no network track. One connection records one page at
+a time.
 `agent/driver/trace.blood` writes the events.
 
 A command we don't support gets an error that names it, never an empty success. Success is measured
