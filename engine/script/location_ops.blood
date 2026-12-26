@@ -75,6 +75,8 @@ pub struct History {
     priv steps: Vec<u32>
     /// How many of them lead to the current entry.
     priv step: u64
+    /// Where the calls of `history.go()` lead that wait for their turn.
+    priv heading: Option<i64>
     pub leaving: Leaving
     /// `pagereveal` had its turn.
     pub revealed: bool
@@ -82,7 +84,7 @@ pub struct History {
     pub shown: bool
 }
 
-pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, frames: [], back: .No, parsing: false, wanted: .None, before: 0, after: 0, steps: [], step: 0, leaving: .No, revealed: false, shown: false } }
+pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, frames: [], back: .No, parsing: false, wanted: .None, before: 0, after: 0, steps: [], step: 0, heading: .None, leaving: .No, revealed: false, shown: false } }
 
 /// The document that the page wants to be replaced by, once.
 pub fn take_navigation(h: Host) -> Option<Navigation> {
@@ -206,7 +208,7 @@ priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
     if c.op & SETS != 0 && c.op & ~SETS != SCROLL_RESTORATION {
         let u = page_url(c.host)
         let op = if c.op & ~SETS == LOCATION_GET { HREF } else { c.op & ~SETS }
-        let base = if op == HREF { c.host.page.with({ mut p => p.base_url.clone() }) ?? u.clone() } else { u.clone() }
+        let base = if op == HREF { base_of(caller_of(c).host) } else { u.clone() }
         return match with_part(base, op, word) {
             // Setting the same fragment again does nothing. The other parts would load the page anew.
             .Some(to) => if op != HASH || to.fragment != u.fragment && (to.fragment.len() > 1 || u.fragment.len() > 1) { go_as(c, move to, false) }
@@ -217,8 +219,7 @@ priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
         LOCATION_GET => ret_single(c, if is_worker(c.host) { WORKER_LOCATION } else { LOCATION }, 0)
         HISTORY_GET => ret_single(c, HISTORY, 0)
         ASSIGN | REPLACE_URL => {
-            let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
-            match nt.net.Url.parse(word, .Some(base)) {
+            match nt.net.Url.parse(word, .Some(base_of(caller_of(c).host))) {
                 .Some(to) => go_as(c, move to, c.op == REPLACE_URL)
                 .None => Js.throw_dom("SyntaxError", "'$word' is not a valid URL.")
             }
@@ -241,10 +242,10 @@ priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
         HISTORY_GO => {
             let delta = to_long(arg(args, 0).number)
             if delta == 0 { return want(c.host, Navigation { replaces: true, reloads: true, ..navigation(c.host, page_url(c.host).href()) }) }
-            queue(c.host, .Web { job: .Traverse { delta } })
+            head_for(c.host, delta)
         }
-        HISTORY_BACK => queue(c.host, .Web { job: .Traverse { delta: -1 } })
-        HISTORY_FORWARD => queue(c.host, .Web { job: .Traverse { delta: 1 } })
+        HISTORY_BACK => head_for(c.host, -1)
+        HISTORY_FORWARD => head_for(c.host, 1)
         PUSH_STATE | REPLACE_STATE => change_state(c, args, text)
         // Chromium's `location` keeps name and password to itself, though `document.URL` doesn't.
         HREF => Js.ret_text(page_url(c.host).shown())
@@ -255,9 +256,23 @@ priv fn location_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
 
 /// Follows `to` for the script that made the call, which can be one of another frame.
 priv fn go_as(c: Call, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } {
-    if !may_navigate(caller_of(c).host, c.host) { return throw_kept(to) }
-    follow(c.host, move to, replaces)
+    let caller = caller_of(c).host
+    if !may_navigate(caller, c.host) { return throw_kept(to) }
+    if caller.group == c.host.group || to.scheme == "javascript" || is_within(c.host, to) { return follow(c.host, move to, replaces) }
+    want(c.host, Navigation { replaces: replaces || is_early(c.host), ..navigation(caller, to.href()) })
 }
+priv fn base_of(h: Host) -> nt.net.Url { h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank() }
+
+/// `history.go()`. Counts from where the calls before it lead, whatever happens until it is its turn.
+priv fn head_for(h: Host, delta: i32) {
+    let to = topmost(h).with_web() { mut w =>
+        let to = (w.history.heading ?? w.history.step.to_i64()) + delta.to_i64()
+        w.history.heading = .Some(to)
+        to
+    } ?? 0
+    queue(h, .Web { job: .Traverse { to } })
+}
+
 priv fn throw_kept(to: nt.net.Url) needs { Js } {
     Js.throw_dom("SecurityError", "The current window does not have permission to navigate the target frame to '${to.href()}'.")
 }
@@ -288,11 +303,11 @@ fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net
         // SecurityOrigin::CanDisplay and the block of top-level data URLs.
         if to.scheme == "data" && around(h).is_none() || to.scheme == "file" && from.scheme != "file" { return note(h, "navigate.blocked", no_node()) }
         let made = navigation(h, to.href())
-        return want(h, Navigation { replaces: replaces || !is_link && is_early(h), policy: policy ?? made.policy, ..made })
+        return want(h, Navigation { replaces: replaces || is_first_document(h) || !is_link && is_early(h), policy: policy ?? made.policy, ..made })
     }
     let same = to.fragment == from.fragment
     let new_hash = to.href()
-    let old = record(h, move to, Value { raw: 0 }, [], replaces || same || !is_link && is_early(h))
+    let old = record(h, move to, Value { raw: 0 }, [], replaces || same || is_first_document(h) || !is_link && is_early(h))
     drop_states(old)
     fire_pop_state(h)
     go_to_fragment(h)
@@ -433,7 +448,7 @@ priv fn set_target(h: Host) -> nt.base.NodeRef {
 priv fn may_show(from: nt.net.Url, to: nt.net.Url) -> bool {
     if from.scheme != to.scheme || from.host != to.host || from.port != to.port || from.credentials != to.credentials { return false }
     let is_web = from.has_host && from.scheme != "file"
-    is_web || from.path == to.path
+    is_web || from.path == to.path && from.query == to.query
 }
 
 priv fn change_state(c: Call, args: [Arg], text: view str) needs { Js } {
@@ -453,7 +468,8 @@ priv fn change_state(c: Call, args: [Arg], text: view str) needs { Js } {
     if arg(args, 2).kind == TEXT {
         let word = arg_text(args, 2, text)
         let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? from.clone()
-        let parsed = nt.net.Url.parse(word, .Some(base))
+        // An empty address is that of the document, whatever `<base>` says.
+        let parsed = if word.is_empty() { Option.Some(from.clone()) } else { nt.net.Url.parse(word, .Some(base)) }
         let is_allowed = if parsed is .Some(u) {
             to = u.clone()
             may_show(from, to)
@@ -476,6 +492,8 @@ priv fn traverse_own(h: Host, delta: i64) -> bool needs { Js, nt.text.Shaper } {
         w.history.entries[w.history.at].x = window.x
         w.history.entries[w.history.at].y = window.y
         w.history.at = at.to_u64()
+        // Going back wins over a document that was asked for before.
+        if w.history.wanted is .Some(n) { if n.delta == 0 { w.history.wanted = .None } }
         let e = w.history.entries[w.history.at]
         Option.Some((e.url.clone(), e.x, e.y))
     }
