@@ -177,6 +177,8 @@ struct nt_v8_rt {
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
+  std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
+  nt_v8_collection collecting = {};
 };
 
 extern std::atomic<bool> nt_watch_awake;

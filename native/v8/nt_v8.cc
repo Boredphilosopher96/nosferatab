@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 
@@ -1162,6 +1163,38 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
   });
 }
 
+static uint64_t steady_ns() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+static uint64_t used_bytes(v8::Isolate *iso) {
+  v8::HeapStatistics h;
+  iso->GetHeapStatistics(&h);
+  return h.used_heap_size();
+}
+static const v8::GCType kStops = v8::GCType(v8::kGCTypeScavenge | v8::kGCTypeMinorMarkSweep | v8::kGCTypeMarkSweepCompact);
+// Enough for a very long task. The engine takes them after every task.
+static const size_t kMaxCollections = 4096;
+static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
+}
+static void collection_ends(v8::Isolate *iso, v8::GCType, v8::GCCallbackFlags, void *data) {
+  auto *rt = static_cast<nt_v8_rt *>(data);
+  if (rt->collections.size() >= kMaxCollections) return;
+  rt->collecting.after = used_bytes(iso);
+  rt->collecting.ended = steady_ns();
+  rt->collections.push_back(rt->collecting);
+}
+int32_t nt_v8_take_collection(nt_v8_rt *rt, nt_v8_collection *o) {
+  if (rt->collections.empty()) return 0;
+  uint64_t now = steady_ns();
+  *o = rt->collections.front();
+  rt->collections.pop_front();
+  o->began = now - o->began;
+  o->ended = now - o->ended;
+  return 1;
+}
+
 nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   nt_v8_init(nullptr, 0, 0);
   v8::Isolate::CreateParams params;
@@ -1184,6 +1217,8 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
   rt->iso->SetIsJSApiWrapperNativeErrorCallback(is_error_object);
   nt_watch_add(rt);
+  rt->iso->AddGCPrologueCallback(collection_begins, rt, kStops);
+  rt->iso->AddGCEpilogueCallback(collection_ends, rt, kStops);
   return rt;
 }
 void nt_v8_rt_free(nt_v8_rt *rt) {
@@ -1194,6 +1229,8 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   nt_inspector_free(rt);
   // Every handle goes before the isolate.
   v8::Isolate *iso = rt->iso;
+  iso->RemoveGCPrologueCallback(collection_begins, rt);
+  iso->RemoveGCEpilogueCallback(collection_ends, rt);
   delete rt;
   v8__Platform__NotifyIsolateShutdown(g_platform, iso);
   iso->Dispose();
