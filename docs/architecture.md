@@ -402,8 +402,8 @@ flowchart LR
   with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
   therefore stays as written, and anything that reads sees all that came before. V8 may call such
   members straight from compiled code.
-- `nt.canvas.Memo` keeps what charts ask again on each redraw: fonts whose text means the same on
-  every element, and the numbers of `measureText`.
+- Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
+  such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
 
