@@ -139,14 +139,14 @@ build_v8() {
   # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
   local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
     -DV8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT=0 -DV8_ARRAY_BUFFER_VIEW_INTERNAL_FIELD_COUNT=0 -DV8_PROMISE_INTERNAL_FIELD_COUNT=0)
-  for src in nt_v8 nt_v8_cbor nt_v8_code nt_v8_inspector nt_v8_watch; do
+  for src in nt_v8 nt_v8_ahead nt_v8_cbor nt_v8_code nt_v8_inspector nt_v8_watch; do
     # $want has all that this library is made from. Kept bytecode is only good for the same one.
     compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" "${defs[@]}" "-DNT_V8_BUILD=\"$want\""
   done
   # V8's Temporal is a Rust library that rusty_v8 leaves to its embedder.
   CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
   seal "$native/v8/lib/libnt_v8.a" "$native/v8/nt_v8.h" nt_v8_ \
-    "$tmp/nt_v8.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
+    "$tmp/nt_v8.o" "$tmp/nt_v8_ahead.o" "$tmp/nt_v8_cbor.o" "$tmp/nt_v8_code.o" "$tmp/nt_v8_inspector.o" "$tmp/nt_v8_watch.o" "$tmp/libv8.a" "$cache/cargo/$rust_target/release/libnt_temporal.a"
   if [ $os = macos ]; then
     clang -arch arm64 -O2 -Wall -Werror -c "$native/v8/nt_v8_rust.c" -o "$tmp/nt_v8_rust.o"
     ar rcs "$native/v8/lib/libnt_v8.a" "$tmp/nt_v8_rust.o"

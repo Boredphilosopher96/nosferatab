@@ -1,0 +1,547 @@
+/// What scroll buttons and scroll markers show and do: which marker of a group is current, which button has
+/// nowhere to go, and where they scroll. Ports ScrollMarkerGroupData, ScrollMarkerChooser, ScrollMarkerPseudoElement
+/// and ScrollButtonPseudoElement of Blink's core/dom, and FindScrollMarkerForTargetedScroll of
+/// core/scroll/scroll_into_view_util.cc. Styles and boxes are in the files of the same name of nt.style and nt.layout.
+namespace nt.page
+
+/// A group of markers, or of links in a `scroll-target-group`, and what it shows.
+priv struct Guide {
+    holder: nt.base.NodeRef
+    is_links: bool
+    marks: Vec<nt.style.Ride>
+    /// Where the links go. Empty for markers, which stand for their own elements.
+    targets: Vec<nt.base.NodeId>
+    /// A place in `marks`.
+    current: Option<u64>
+    /// Something scrolled to what the marker stands for, so it stays current until something else scrolls.
+    pinned: bool
+    /// The group has to scroll to the marker, and whether as the marker's `scroll-snap-align` says.
+    shows: Option<bool>
+}
+
+/// Styles that change with the state can move boxes, and that can change the state.
+priv const MAX_GUIDES: u32 = 6
+priv const MAX_NESTED: u32 = 64
+/// kScrollMarkerSelectionReserveRatio.
+priv const RESERVED: f64 = 0.125
+
+@inline fn Page.wants_guides(p: Page) -> bool { p.scrolls.guides_due && p.styles.can_ride() }
+
+/// Finds the state again after a layout or a scroll. If that changes a style, styles are stale.
+fn settle_guides(mut p: Page) needs { nt.text.Shaper } {
+    p.scrolls.guides_due = false
+    let columns = count_columns(p)
+    if p.styles.set_columns(p.doc, move columns) {
+        p.invalidate(.Style)
+        return
+    }
+    let old = std.mem.take(mut p.scrolls.guides)
+    let new = p.boxes.ride_groups()
+    let guides = [Guide { holder: p.doc.handle(g.holder), is_links: false, marks: g.marks.clone(), targets: [], current: .None, pinned: false, shows: .None } for g in new]
+    if p.styles.groups_links() { link_guides(p, mut guides) }
+    for i in 0..guides.len() {
+        if old.find_index({ o => o.holder == guides[i].holder && o.is_links == guides[i].is_links }) is .Some(k) { take_over(mut guides[i], old[k]) }
+        if guides[i].pinned && guides[i].current.is_some() { continue }
+        guides[i].pinned = false
+        let found = choose_mark(p, guides[i])
+        if found.is_some() && found != guides[i].current {
+            if p.styles.rides.focus is .Some(x) && guides[i].current is .Some(was) && guides[i].marks[was] == x && !guides[i].is_links { p.input.refocus = .Some(guides[i].marks[found ?? 0]) }
+            guides[i].current = found
+            if !guides[i].is_links { guides[i].shows = .Some(true) }
+        }
+    }
+    p.scrolls.guides = move guides
+    if tell_state(mut p) { return }
+    for i in 0..p.scrolls.guides.len() {
+        if std.mem.replace(mut p.scrolls.guides[i].shows, .None) is .Some(snaps) { show_current(mut p, i, snaps) }
+    }
+}
+
+/// What was current stays so until something is chosen. RemoveFromFocusGroup.
+priv fn take_over(mut g: Guide, old: Guide) {
+    let .Some(at) = old.current else { return }
+    if g.marks.is_empty() { return }
+    let mark = old.marks[at]
+    g.current = .Some(g.marks.find_index({ m => m == mark }) ?? std.num.min(at, g.marks.len() - 1))
+    g.pinned = old.pinned
+    g.shows = old.shows
+}
+
+/// Hands the state to the styles, and answers whether some are stale now.
+priv fn tell_state(mut p: Page) -> bool {
+    let now = nt.style.Rides { groups: [], off: buttons_off(p), ..p.styles.rides.without_groups() }
+    let is_new = false
+    for i in 0..p.scrolls.guides.len() {
+        let g = p.scrolls.guides[i]
+        if !g.is_links {
+            now.groups.push(nt.style.RideGroup { holder: g.holder.node, marks: g.marks.clone(), current: g.current })
+            continue
+        }
+        for m in 0..g.marks.len() {
+            let n = g.marks[m].node
+            let bit = if g.current is .Some(at) { if m == at { nt.css.TARGET_CURRENT } else if m < at { nt.css.TARGET_BEFORE } else { nt.css.TARGET_AFTER } } else { 0u32 }
+            is_new = set_place(mut p, n, bit) || is_new
+        }
+    }
+    if p.styles.groups_links() { is_new = forget_places(mut p) || is_new }
+    is_new = p.styles.set_rides(p.doc, move now) || is_new
+    if is_new { p.invalidate(.Style) }
+    is_new
+}
+
+priv const PLACES: u32 = nt.css.TARGET_CURRENT | nt.css.TARGET_BEFORE | nt.css.TARGET_AFTER
+
+priv fn set_place(mut p: Page, n: nt.base.NodeId, bit: u32) -> bool {
+    let old = p.states.get(n)
+    if old & PLACES == bit { return false }
+    p.states.set(n, old & ~PLACES | bit)
+    true
+}
+
+/// Links that are in no group any more.
+priv fn forget_places(mut p: Page) -> bool {
+    let out = false
+    for raw in 0..p.states.bound() {
+        let n = nt.base.NodeId { raw: raw.to_u32() }
+        if p.states.get(n) & PLACES == 0 || p.scrolls.guides.any({ g => g.is_links && g.marks.any({ m => m.node == n }) }) { continue }
+        out = set_place(mut p, n, 0) || out
+    }
+    out
+}
+
+/// The columns of the elements with a `::column`.
+priv fn count_columns(p: Page) -> Vec<(nt.base.NodeId, u32)> {
+    let out: Vec<(nt.base.NodeId, u32)> = []
+    for r in p.fragments.column_rules {
+        if !r.is_column { continue }
+        let n = p.fragments.fragments[r.fragment.raw.to_u64()].node
+        let last = out.len()
+        if last != 0 && out[last - 1].0 == n { out[last - 1].1 += 1 } else { out.push((n, 1)) }
+    }
+    out
+}
+
+/// A column of `n` on the page, and the box that it is in.
+priv fn nth_column(p: Page, n: nt.base.NodeId, index: u32) -> Option<(nt.base.FragmentId, nt.base.Rect)> {
+    let left = index
+    for r in p.fragments.column_rules {
+        if !r.is_column || p.fragments.fragments[r.fragment.raw.to_u64()].node != n { continue }
+        if left == 0 { return .Some((r.fragment, column_on_page(p, r))) }
+        left -= 1
+    }
+    .None
+}
+
+priv fn column_on_page(p: Page, r: nt.layout.ColumnRule) -> nt.base.Rect {
+    let box = p.document_rect(r.fragment)
+    let out = nt.base.Rect { x: box.x.add(r.rect.x), y: box.y.add(r.rect.y), ..r.rect }
+    if p.fragments.scroller_at(r.fragment) is .Some(k) {
+        out.x = out.x.sub(nt.base.Lu.from_px(p.fragments.scrollers[k].x))
+        out.y = out.y.sub(nt.base.Lu.from_px(p.fragments.scrollers[k].y))
+    }
+    out
+}
+
+// Links
+
+/// Adds the links that are in an element with `scroll-target-group` and go somewhere on this page.
+priv fn link_guides(p: Page, mut out: Vec<Guide>) {
+    let at = p.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !at.is_none() {
+        if p.is_html(at, nt.base.names.A) && link_group(p, at) is .Some(holder) && link_target(p, at) is .Some(to) {
+            let own = p.doc.handle(holder)
+            let mark = nt.style.Ride { node: at, pseudo: .None }
+            if out.find_index({ g => g.is_links && g.holder == own }) is .Some(i) {
+                out[i].marks.push(mark)
+                out[i].targets.push(to)
+            } else { out.push(Guide { holder: own, is_links: true, marks: [mark], targets: [to], current: .None, pinned: false, shows: .None }) }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+}
+
+priv fn link_group(p: Page, link: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    let at = p.doc.flat_parent(link)
+    while !at.is_none() && at != nt.dom.ROOT {
+        let id = p.styles.of(at)
+        if p.styles.style(id).rare != 0 {
+            let groups = match p.styles.rare_of(id).get(nt.css.prop.SCROLL_TARGET_GROUP) { .Some(v) => !v.is_kw(nt.css.kw.NONE), .None => false }
+            if groups { return .Some(at) }
+        }
+        at = p.doc.flat_parent(at)
+    }
+    .None
+}
+
+/// The element that the fragment of a link names, whatever document the link is to. HTMLAnchorElement::ResolveScrollTargetElement.
+priv fn link_target(p: Page, link: nt.base.NodeId) -> Option<nt.base.NodeId> {
+    let href = p.doc.attr(link, nt.base.names.HREF)?
+    let hash: Option<u64> = try href.find("#")
+    let raw = href[hash? + 1..].trim()
+    let n = p.anchor_named(raw)
+    if n.is_none() {
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, raw)
+        n = p.anchor_named(plain)
+    }
+    if n.is_none() { .None } else { .Some(n) }
+}
+
+/// The element with this id, or the `<a>` with this name. TreeScope::FindAnchor.
+pub fn Page.anchor_named(p: Page, name: view str) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    if name.is_empty() { return none }
+    let id = p.names.find(name)
+    let named = none
+    let at = p.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element {
+            if id is .Some(a) && p.doc.id_name(at) == a { return at }
+            if named.is_none() && p.is_html(at, nt.base.names.A) && p.doc.attr(at, nt.base.names.NAME) is .Some(v) && v == name { named = at }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    named
+}
+
+// Which marker is current
+
+/// A marker by its place in the group, or a scroll container that has some of them in it.
+@derive(Copy, Eq)
+priv enum Pick { Mark { at: u64 }, Port { node: nt.base.NodeId } }
+
+/// ChooseMarkerRecursively.
+priv fn choose_mark(p: Page, g: Guide) -> Option<u64> {
+    if g.marks.is_empty() { return .None }
+    // A marker counts as in its element, so that can be the container.
+    let homes = [if g.is_links { port_around(p, g.targets[i]) } else { port_from(p, g.marks[i].node) } for i in 0..g.marks.len()]
+    let port = common_port(p, homes)
+    for _ in 0..MAX_NESTED {
+        let picks: Vec<Pick> = []
+        for i in 0..homes.len() {
+            if homes[i] == port { picks.push(.Mark { at: i }) }
+            if homes[i] != nt.dom.ROOT && port_around(p, homes[i]) == port { picks.push(.Port { node: homes[i] }) }
+        }
+        if picks.is_empty() { return .None }
+        let .Some(k) = own_scroller(p, port) else { return .None }
+        match choose_one(p, g, k, picks)? {
+            .Mark { at } => { return .Some(at) }
+            .Port { node } => { port = node }
+        }
+    }
+    .None
+}
+
+/// The scroll container that a node is, or that is around it. The document stands for the window.
+priv fn port_from(p: Page, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = n
+    while !at.is_none() && at != nt.dom.ROOT {
+        if own_scroller(p, at).is_some() { return at }
+        at = p.doc.flat_parent(at)
+    }
+    nt.dom.ROOT
+}
+priv fn port_around(p: Page, n: nt.base.NodeId) -> nt.base.NodeId { port_from(p, p.doc.flat_parent(n)) }
+
+/// The innermost container that all of these are, or are in.
+priv fn common_port(p: Page, homes: Vec<nt.base.NodeId>) -> nt.base.NodeId {
+    let chain: Vec<nt.base.NodeId> = [homes[0]]
+    while chain[chain.len() - 1] != nt.dom.ROOT { chain.push(port_around(p, chain[chain.len() - 1])) }
+    let from: u64 = 0
+    for h in homes {
+        let at = h
+        while true {
+            if chain.find_index({ c => c == at }) is .Some(i) {
+                from = std.num.max(from, i)
+                break
+            }
+            at = port_around(p, at)
+        }
+    }
+    chain[from]
+}
+
+/// ChooseMarker: by the axis in which blocks stack first.
+priv fn choose_one(p: Page, g: Guide, k: u64, picks: Vec<Pick>) -> Option<Pick> {
+    let on_x = p.styles.writing_mode(style_of_scroller(p, k)) != .HorizontalTb
+    let first = leading_picks(p, g, k, on_x, picks)
+    if first.len() == 1 { return .Some(first[0]) }
+    let second = leading_picks(p, g, k, !on_x, if first.is_empty() { picks } else { first })
+    if second.is_empty() { .None } else { .Some(second[second.len() - 1]) }
+}
+
+/// ScrollMarkerChooser::Choose.
+priv fn leading_picks(p: Page, g: Guide, k: u64, on_x: bool, picks: Vec<Pick>) -> Vec<Pick> {
+    let s = p.fragments.scrollers[k]
+    let (least, most) = if on_x { (s.least_x.to_f64(), s.most_x.to_f64()) } else { (s.least_y.to_f64(), s.most_y.to_f64()) }
+    if least == most { return picks.clone() }
+    let port = shown_by(p, k)
+    let shown = (if on_x { port.w } else { port.h }).round().to_f64()
+    let all: Vec<(Pick, f64)> = []
+    for x in picks { if place_for(p, g, k, x) is .Some(at) { all.push((x, if on_x { at.0 } else { at.1 })) } }
+    spread_out(mut all, least, most, shown * RESERVED)
+    let forward = most > 0.0
+    all.sort_by({ a, b => if forward { a.1.cmp(b.1) } else { b.1.cmp(a.1) } })
+    let aim = goal_of(p, k)
+    let now = (if on_x { aim.0 } else { aim.1 }).to_f64().abs()
+    let before: Vec<Pick> = []
+    let after: Vec<Pick> = []
+    let (best_before, best_after): (f64, f64) = (0.0, 0.0)
+    for i in 0..all.len() {
+        let at = all[i].1.abs()
+        if i == 0 {
+            best_before = at
+            before.push(all[i].0)
+        } else if at <= now {
+            if at > best_before {
+                best_before = at
+                before.clear()
+            }
+            if at == best_before { before.push(all[i].0) }
+        } else if at < now + shown / 2.0 {
+            if after.is_empty() { best_after = at }
+            if at == best_after { after.push(all[i].0) }
+        }
+    }
+    if !after.is_empty() && best_after - now < now - best_before { after } else { before }
+}
+
+/// Places that the container can't scroll to share an eighth of what it shows at either end, so that each has
+/// its turn. ComputeTargetPositions.
+priv fn spread_out(mut all: Vec<(Pick, f64)>, least: f64, most: f64, room: f64) {
+    if all.is_empty() { return }
+    let (low, high) = (all[0].1, all[0].1)
+    for x in all {
+        low = std.num.min(low, x.1)
+        high = std.num.max(high, x.1)
+    }
+    for i in 0..all.len() {
+        let at = all[i].1
+        if at < least + room { all[i].1 = (at - low) / (least + room - low) * room + least }
+        else if at > most - room { all[i].1 = (at - (most - room)) / (high - (most - room)) * room + most - room }
+    }
+}
+
+/// Where container `k` will be once it is there.
+priv fn goal_of(p: Page, k: u64) -> (i32, i32) {
+    let s = p.fragments.scrollers[k]
+    let .Some(i) = p.scrolls.glide_of(node_of_scroller(p, k)) else { return (s.x, s.y) }
+    let g = p.scrolls.glides[i]
+    if g.rest > 0.0 { (s.x, s.y) } else { (within(g.to_x, s.least_x, s.most_x), within(g.to_y, s.least_y, s.most_y)) }
+}
+
+/// The offsets that would show what a marker stands for. GetScrollTargetPosition.
+priv fn place_for(p: Page, g: Guide, k: u64, x: Pick) -> Option<(f64, f64)> {
+    let mark = match x {
+        .Mark { at } if g.is_links => nt.style.Ride { node: g.targets[at], pseudo: .None }
+        .Mark { at } => g.marks[at]
+        .Port { node } => nt.style.Ride { node, pseudo: .None }
+    }
+    let (first, r) = shown_target(p, mark)?
+    let style = p.fragments.fragments[first.raw.to_u64()].style
+    // Blink adds the margins once here, and once more below.
+    let sides = scroll_sides(p, style, nt.css.prop.SCROLL_MARGIN_TOP, .None)
+    let s = p.fragments.scrollers[k]
+    let port = shown_by(p, k)
+    let pad = scroll_sides(p, style_of_scroller(p, k), nt.css.prop.SCROLL_PADDING_TOP, .Some(port))
+    let (to_x, to_y) = target_rules(p, mark.node)
+    let across = Span { from: r.x.sub(sides.left), to: r.x.add(r.w).add(sides.right) }
+    let along = Span { from: r.y.sub(sides.top), to: r.y.add(r.h).add(sides.bottom) }
+    let x = expose_exactly(to_x, s.x, Span { from: port.x.add(pad.left), to: port.x.add(port.w).sub(pad.right) }, across, sides.left, sides.right)
+    let y = expose_exactly(to_y, s.y, Span { from: port.y.add(pad.top), to: port.y.add(port.h).sub(pad.bottom) }, along, sides.top, sides.bottom)
+    .Some((x, y))
+}
+
+/// What a marker scrolls to: its element or column on the page, and the first box of it.
+priv fn shown_target(p: Page, mark: nt.style.Ride) -> Option<(nt.base.FragmentId, nt.base.Rect)> {
+    if mark.pseudo is .ColumnMarker { index } { return nth_column(p, mark.node, index) }
+    let r = p.border_box(mark.node)?
+    .Some((p.first_fragment(mark.node)?, nt.base.Rect { x: nt.base.Lu.from_f64(r.x), y: nt.base.Lu.from_f64(r.y), w: nt.base.Lu.from_f64(r.w), h: nt.base.Lu.from_f64(r.h) }))
+}
+
+/// `scroll-snap-align` of an element, or its start. GetAlignmentForScrollTarget.
+priv fn target_rules(p: Page, n: nt.base.NodeId) -> (Rule, Rule) {
+    let align = snap_align(p, p.styles.of(n))
+    p.rules_for(n, position_named(align[1]), position_named(align[0]))
+}
+priv fn position_named(a: SnapAlign) -> LogicalPosition { match a { .None | .Start => .Start, .Center => .Center, .End => .End } }
+
+// Scrolling
+
+/// The container that the buttons and the group of an element are for.
+priv fn port_of_holder(p: Page, n: nt.base.NodeId) -> Option<u64> { if n == p.root_element() { own_scroller(p, nt.dom.ROOT) } else { own_scroller(p, n) } }
+
+/// The group of container `k`.
+priv fn guide_of(p: Page, k: u64) -> Option<u64> {
+    if p.scrolls.guides.is_empty() { return .None }
+    let node = if k == 0 { p.root_element() } else { p.fragments.fragments[p.fragments.scrollers[k].fragment.raw.to_u64()].node }
+    p.scrolls.guides.find_index({ g => !g.is_links && g.holder.node == node })
+}
+
+/// Container `k` scrolls to no marker's element in particular.
+fn unpin(mut p: Page, k: u64) {
+    let .Some(i) = guide_of(p, k) else { return }
+    if std.mem.replace(mut p.scrolls.guides[i].pinned, false) { p.scrolls.guides_due = true }
+}
+
+priv fn pin(mut p: Page, guide: u64, mark: u64, snaps: bool) {
+    if p.scrolls.guides[guide].current != .Some(mark) { p.scrolls.guides[guide].shows = .Some(snaps) }
+    p.scrolls.guides[guide].current = .Some(mark)
+    p.scrolls.guides[guide].pinned = true
+    p.scrolls.guides_due = true
+}
+
+/// Container `k` scrolls to the box of fragment `at` or something in it, so the marker for that is current.
+priv fn pin_target(mut p: Page, k: u64, at: nt.base.FragmentId) {
+    let .Some(i) = guide_of(p, k) else { return }
+    if mark_for(p, i, at) is .Some(m) { pin(mut p, i, m, true) } else { unpin(mut p, k) }
+}
+
+/// FindScrollMarkerForTargetedScroll.
+priv fn mark_for(p: Page, guide: u64, at: nt.base.FragmentId) -> Option<u64> {
+    let g = p.scrolls.guides[guide]
+    let node = p.fragments.fragments[at.raw.to_u64()].node
+    if node.is_none() || node == g.holder.node { return .None }
+    let places = tree_places(p)
+    let own = places[p.fragments.fragments[at.raw.to_u64()].order.to_u64()]
+    let found: Option<u64> = .None
+    let best: u32 = 0
+    for m in 0..g.marks.len() {
+        if g.marks[m].pseudo != .ScrollMarker { continue }
+        let .Some(f) = p.first_fragment(g.marks[m].node) else { continue }
+        let place = places[p.fragments.fragments[f.raw.to_u64()].order.to_u64()]
+        if place <= own && (found.is_none() || place >= best) {
+            found = .Some(m)
+            best = place
+        }
+    }
+    if found is .Some(m) && g.marks[m].node == node { return found }
+    let target = p.document_rect(at)
+    for m in 0..g.marks.len() {
+        let .ColumnMarker { index } = g.marks[m].pseudo else { continue }
+        if g.marks[m].node != g.holder.node { continue }
+        let .Some((_, r)) = nth_column(p, g.marks[m].node, index) else { continue }
+        if !meets(r, target) { continue }
+        // The marker of an element in the same column goes first.
+        if found is .Some(x) && p.first_fragment(g.marks[x].node) is .Some(f) && meets(r, p.document_rect(f)) { return found }
+        return .Some(m)
+    }
+    found
+}
+
+priv fn meets(a: nt.base.Rect, b: nt.base.Rect) -> bool {
+    let r = common(a, b)
+    r.w.raw > 0 && r.h.raw > 0
+}
+
+/// Keeps the current marker in view if its group scrolls. ScrollMarkerPseudoElement::ScrollIntoView.
+priv fn show_current(mut p: Page, guide: u64, snaps: bool) {
+    let g = p.scrolls.guides[guide]
+    let .Some(at) = g.current else { return }
+    let (mark, holder) = (g.marks[at], g.holder.node)
+    let .Some(group) = ride_box(p, nt.style.Ride { node: holder, pseudo: .ScrollMarkerGroup }) else { return }
+    let .Some(k) = p.fragments.scroller_at(group) else { return }
+    let .Some(f) = ride_box(p, mark) else { return }
+    let r = p.shown_rect(f)
+    let style = p.fragments.fragments[f.raw.to_u64()].style
+    let (x, y) = (TO_NEAREST, TO_NEAREST)
+    let axis = snap_axes(p, k)
+    if snaps && (axis.0 || axis.1) {
+        let align = snap_align(p, style)
+        // Blink asks for the inline axis both times.
+        if align[0] != .None {
+            let (to_x, to_y) = rules_in(p, style, position_named(align[1]), position_named(align[0]))
+            if axis.0 { x = to_x }
+            if axis.1 { y = to_y }
+        }
+    }
+    let _ = reveal_rect(mut p, f, r, x, y, true, false, .Auto)
+}
+
+/// The axes in which container `k` snaps.
+priv fn snap_axes(p: Page, k: u64) -> (bool, bool) {
+    match snap_type(p, style_of_scroller(p, k), p.styles.writing_mode(style_of_scroller(p, k)) != .HorizontalTb) {
+        .None => (false, false)
+        .Some((axis, _)) => (axis != .Y, axis != .X)
+    }
+}
+
+/// The box of a button, a marker or a group.
+fn ride_box(p: Page, x: nt.style.Ride) -> Option<nt.base.FragmentId> {
+    let i = p.fragments.fragments.find_index({ f => f.node == x.node && f.pseudo == x.pseudo })?
+    .Some(nt.base.FragmentId { raw: i.to_u32() })
+}
+
+/// Which buttons would not scroll. CalculateEnabledState.
+priv fn buttons_off(p: Page) -> Vec<nt.style.Ride> {
+    let out: Vec<nt.style.Ride> = []
+    for x in p.boxes.ride_buttons() {
+        let .ScrollButton { way } = x.pseudo else { continue }
+        let goes = false
+        if port_of_holder(p, x.node) is .Some(k) {
+            let (on_x, forward) = p.styles.way_on_page(p.styles.of(x.node), way)
+            let s = p.fragments.scrollers[k]
+            let now = from_least(s, s.x, s.y)
+            let (page, step) = page_along(p, k, on_x)
+            let d: u64 = if on_x { 0 } else { 1 }
+            let to = now[d].to_f64() + (if forward { step } else { -step })
+            if rest_of(p, k, SnapAim.page(now, d, if forward { 1.0f32 } else { -1.0f32 }, page, step.to_i32())) is .Some((_, rest)) && rest.at is .Some(at) { to = at[d].to_f64() }
+            let most = (if on_x { s.most_x - s.least_x } else { s.most_y - s.least_y }).to_f64()
+            to = std.num.min(std.num.max(to, 0.0), most).round()
+            goes = if forward { to > now[d].to_f64().round() } else { to < now[d].to_f64().round() }
+        }
+        if !goes { out.push(x) }
+    }
+    out
+}
+
+/// Does what a click on a button or a marker does. `snaps` is for keys. Answers whether there was such a thing.
+pub fn Page.use_ride(mut p: Page, x: nt.style.Ride, snaps: bool) -> bool needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    if x.pseudo is .ScrollButton { way } {
+        let .Some(k) = port_of_holder(p, x.node) else { return false }
+        let (on_x, forward) = p.styles.way_on_page(p.styles.of(x.node), way)
+        let s = p.fragments.scrollers[k]
+        let (page, step) = page_along(p, k, on_x)
+        let by = if forward { step } else { -step }
+        let (dx, dy): (f64, f64) = if on_x { (by, 0.0) } else { (0.0, by) }
+        let aim = SnapAim.page(from_least(s, s.x, s.y), if on_x { 0 } else { 1 }, if forward { 1.0f32 } else { -1.0f32 }, page, step.to_i32())
+        let (to_x, to_y) = snap(mut p, k, aim) ?? (whole_offset(s.x.to_f64() + dx), whole_offset(s.y.to_f64() + dy))
+        if send_scroller(mut p, k, to_x, to_y, .Auto) { note_way(mut p, k, (s.x, s.y), (to_x, to_y)) }
+        return true
+    }
+    let .Some((guide, mark)) = find_mark(p, x) else { return false }
+    let holder = p.scrolls.guides[guide].holder.node
+    if shown_target(p, x) is .Some((first, r)) {
+        let (to_x, to_y) = target_rules(p, x.node)
+        let bounds = CssRect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
+        let until = if holder == p.root_element() { Option<u64>.None } else { port_of_holder(p, holder) }
+        let _ = reveal_rect(mut p, first, bounds, to_x, to_y, false, x.node == holder, .Auto, until)
+    }
+    if find_mark(p, x) is .Some((i, m)) { pin(mut p, i, m, snaps) }
+    true
+}
+
+/// Whether an element has a `::scroll-marker` in some group.
+pub fn Page.is_marked(mut p: Page, n: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    if !p.styles.can_ride() { return false }
+    p.bring_to(.Paint)
+    find_mark(p, nt.style.Ride { node: n, pseudo: .ScrollMarker }).is_some()
+}
+
+priv fn find_mark(p: Page, x: nt.style.Ride) -> Option<(u64, u64)> {
+    for i in 0..p.scrolls.guides.len() {
+        if p.scrolls.guides[i].is_links { continue }
+        if p.scrolls.guides[i].marks.find_index({ m => m == x }) is .Some(at) { return .Some((i, at)) }
+    }
+    .None
+}
+
+/// The marker after or before the current one of the group that `x` is in, around its ends.
+pub fn Page.ride_beside(p: Page, x: nt.style.Ride, forward: bool) -> Option<nt.style.Ride> {
+    let (guide, at) = find_mark(p, x)?
+    let g = p.scrolls.guides[guide]
+    let now = g.current ?? at
+    let count = g.marks.len()
+    .Some(g.marks[if forward { (now + 1) % count } else { (now + count - 1) % count }])
+}
