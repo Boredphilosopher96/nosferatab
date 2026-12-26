@@ -146,6 +146,8 @@ NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
 NT_API void nt_v8_give_back(nt_v8_rt *);
+// The program's own allocator for large blocks (program/large.c) empties its reserve then, too.
+NT_API void nt_v8_use_reserve(void (*give_back)(void));
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
@@ -381,6 +383,11 @@ NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
 NT_API uint64_t nt_v8_roots(nt_v8_rt *);
 
 /* Answers to the innermost host call. They do nothing outside of one. */
+/* The current call answers with a promise from here on, also for what it throws. */
+NT_API void nt_v8_promise(nt_v8_rt *);
+/* A promise of `{interrupted: false}`, kept already or by nt_v8_end_scroll, which drops the handle. 0 for a kept one. */
+NT_API nt_v8_val nt_v8_ret_scroll(nt_v8_rt *, int32_t is_there);
+NT_API void nt_v8_end_scroll(nt_v8_rt *, nt_v8_val promise, int32_t was_interrupted); /* (js) */
 NT_API void nt_v8_ret_undefined(nt_v8_rt *);
 NT_API void nt_v8_ret_null(nt_v8_rt *);
 NT_API void nt_v8_ret_bool(nt_v8_rt *, int32_t);

@@ -41,15 +41,8 @@ const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, '
 const SLOW = 1000;
 // Needs a font with Japanese glyphs, which GitHub's machines don't have: there it compares empty boxes.
 const NEEDS_FONTS = ['/html/semantics/text-level-semantics/the-ruby-element/ruby-usage.html'];
-// Left out of the check for now. The CSS ones are fixed in 595f06680 (PR 274), so take them back in once that has joined;
-// the last one expects the messages of two frames in one order, which a busy machine changes.
-const LEFT_OUT = [
-  '/css/css-conditional/container-queries/style-query-with-unknown-width.html',
-  '/css/css-properties-values-api/register-property.html',
-  '/css/css-color/animation/color-composition.html',
-  '/css/css-images/animation/object-view-box-interpolation.html',
-  '/webmessaging/with-ports/021.html',
-];
+// Left out of the check: it expects the messages of two frames in one order, which a busy machine changes.
+const LEFT_OUT = ['/webmessaging/with-ports/021.html'];
 const EXPECTED = path.join(HERE, 'expected.json');
 const file = (name) => path.join(opt.out, `${name}.json`);
 const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(withoutPorts(fs.readFileSync(file(name), 'utf8'))) : {});
@@ -63,7 +56,7 @@ async function run(tests, name) {
   const results = {}, start = Date.now();
   let count = 0, said = 0;
   try {
-    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds,
+    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds, long: reference ? 3 : 12,
       jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
     await runner.all(tests, (test, result) => {
       results[test.url] = result;
