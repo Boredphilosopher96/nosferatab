@@ -18,6 +18,11 @@ pub struct WebState {
     pub history: History
     pub media: MediaState
     pub ports: Ports
+    pub workers: Workers
+    /// Only a worker's host has one.
+    pub duty: Option<Duty>
+    /// Where other hosts put letters for this one.
+    pub inbox: Inbox
     pub idle: Idle
     pub random: Dice
     pub clipboard: Clipboard
@@ -37,7 +42,7 @@ pub struct WebState {
 pub fn WebState.new(key: std.crypto.SipKey) -> WebState {
     WebState {
         stores: Stores.new(key), history: History.new(), media: MediaState.new()
-        ports: Ports.new(), idle: Idle.new(), random: Dice.new(key), watch: WatchState.new(), picked: Picked.new(), activated: .None, reached: Milestones.new(), style: LastStyle.none(), fonts_waiting: [], calls: [], clipboard: Clipboard.new(), singles: []
+        ports: Ports.new(), workers: Workers.new(), duty: .None, inbox: Inbox.open(), idle: Idle.new(), random: Dice.new(key), watch: WatchState.new(), picked: Picked.new(), activated: .None, reached: Milestones.new(), style: LastStyle.none(), fonts_waiting: [], calls: [], clipboard: Clipboard.new(), singles: []
     }
 }
 
@@ -83,7 +88,7 @@ pub fn ret_single(c: Call, interface: u32, id: u32) needs { Js } {
 }
 
 /// Answers every operation from [[WEB_OPS]] up to [[WEB_OPS_END]].
-pub fn web_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+pub fn web_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     match (c.op & ~SETS) >> 8 {
         0x50 => storage_call(c, args, text)
         0x51 => navigator_call(c, args, text)
@@ -97,6 +102,7 @@ pub fn web_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper
         0x59 => part_call(c, args, text)
         0x5a => net_call(c, args, text)
         0x5d => clipboard_call(c, args, text)
+        0x5e => worker_call(c, args, text)
         _ => Js.throw_type("Illegal invocation")
     }
 }
@@ -105,9 +111,8 @@ pub fn web_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper
 
 /// Work that waits its turn in the event loop's queue.
 pub enum WebJob {
-    /// A message arrived at a port.
-    PortMessage { port: u32, data: Value }
-    WindowMessage { data: Value, origin: str }
+    Letter { letter: Letter }
+    WindowMessage { message: Message, origin: str }
     HashChange { from: str, to: str }
     /// `history.go()`.
     Traverse { delta: i32 }
@@ -116,8 +121,8 @@ pub enum WebJob {
 
 pub fn run_web_job(h: Host, move job: WebJob) needs { Js } {
     match move job {
-        .PortMessage { port, data } => deliver_to_port(h, port, data)
-        .WindowMessage { data, origin } => fire_message(h, .Window, data, origin)
+        .Letter { letter } => run_letter(h, letter)
+        .WindowMessage { message, origin } => fire_message(h, .Window, message, origin)
         .HashChange { from, to } => fire_hash_change(h, from, to)
         .Traverse { delta } => traverse(h, delta)
         .SelectionChange => fire_selection_change(h)
@@ -125,7 +130,7 @@ pub fn run_web_job(h: Host, move job: WebJob) needs { Js } {
 }
 
 /// Whether something other than `requestAnimationFrame` needs a frame.
-pub fn web_wants_frame(h: Host) -> bool { media_wants_frame(h) || observing_wants_frame(h) || h.page.with({ mut p => p.scrolls.has_moved() }) == .Some(true) }
+pub fn web_wants_frame(h: Host) -> bool { media_wants_frame(h) || observing_wants_frame(h) || doubts_focus(h) || h.page.with({ mut p => p.scrolls.has_moved() }) == .Some(true) }
 
 /// The part of a frame that comes before the animation frame callbacks.
 pub fn before_frame(h: Host) needs { Js } { report_media(h) }
@@ -160,18 +165,19 @@ pub fn web_listeners_changed(h: Host, object: ObjectRef, wrapper: Value, by_hand
 
 /// Frees the rows of objects whose wrappers V8 has collected.
 pub fn free_web_objects(h: Host, dead: [ObjectRef]) needs { Js } {
-    let gone: Vec<Value> = []
+    let gone: Vec<ChannelEnd> = []
     let _ = h.with_web() { mut w =>
         for o in dead {
             match o.interface {
                 x if x == MEDIA_QUERY_LIST => w.media.release(o.id)
-                x if x == MESSAGE_PORT => w.ports.release(o.id, mut gone)
+                x if x == WORKER => w.workers.release(o.id)
+                x if x == MESSAGE_PORT => { if w.ports.release(o.id) is .Some(e) { gone.push(e) } }
                 x if x == DATA_TRANSFER => w.clipboard.release(o.id)
                 _ => {}
             }
         }
     }
-    for v in gone { Js.drop_value(v) }
+    close_ends(h, gone)
     let _ = h.page.with() { mut p =>
         for o in dead {
             if o.interface == RANGE { release_range(mut p, h, o.id, true) }
@@ -191,10 +197,14 @@ priv struct NewEvent { id: u32, wrapper: Value }
 /// Creates a trusted event, or `None` when no listener on the page wants it. Follow it with
 /// [[send_event]].
 priv fn prepare_event(h: Host, interface: u32, name: view str) -> Option<NewEvent> needs { Js } {
+    prepare_with(h, interface, name, Init {})
+}
+
+priv fn prepare_with(h: Host, interface: u32, name: view str, init: Init) -> Option<NewEvent> needs { Js } {
     let atom = h.page.with({ mut p => p.names.intern(name) }) ?? nt.base.Atom.none()
     let made = h.realm() { mut r =>
         if !r.events.is_heard(atom) { Option.None } else {
-            let id = r.events.create(interface, atom, Init {}, r.now_ms())
+            let id = r.events.create(interface, atom, init, r.now_ms())
             r.events.set_trusted(id, true)
             Option.Some(id)
         }
