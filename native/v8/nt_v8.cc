@@ -365,6 +365,8 @@ Local<v8::Private> constant_key(v8::Isolate *iso, const std::string &name);
 Wrapper *wrap_alone(World *w, nt_v8_node n, uint32_t iface) {
   Local<v8::Object> o = new_object(w, iface);
   if (o.IsEmpty()) return nullptr;
+  // The setup of its interface can run code of the page, which may have got there first.
+  if (Wrapper *known = wrapper_at(w, n)) return known;
   if (n.id >= w->nodes.size()) w->nodes.resize(std::max(size_t(n.id) + 1, w->nodes.size() * 2));
   if (n.id == kDocument && w->rt->window >= 0) {
     Local<v8::Context> cx = w->context.Get(w->rt->iso);
@@ -380,7 +382,7 @@ Local<v8::Object> wrap(World *w, nt_v8_node n, uint32_t iface, nt_v8_node root, 
   if (root.id != n.id) {
     Wrapper *top = wrapper_at(w, root);
     if (!top) top = wrap_alone(w, root, root_iface);
-    if (top) join(iso, top, made);
+    if (top && made->next == made) join(iso, top, made);
   }
   return made->handle.Get(iso);
 }
@@ -390,6 +392,9 @@ Local<v8::Object> wrap(World *w, nt_v8_object x) {
   if (found != w->objects.end()) return found->second->handle.Get(w->rt->iso);
   Local<v8::Object> o = new_object(w, x.iface);
   if (o.IsEmpty()) return o;
+  // As in wrap_alone.
+  found = w->objects.find(key);
+  if (found != w->objects.end()) return found->second->handle.Get(w->rt->iso);
   w->objects[key] = bind(w, o, x.iface, false, x.id, x.iface);
   hold(w->group->object_holders, key);
   return o;
