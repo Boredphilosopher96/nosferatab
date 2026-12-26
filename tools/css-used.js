@@ -1,5 +1,6 @@
 // Asks Chromium for used values, which need layout, and writes engine/page/used_table.blood.
 // Needs Playwright with Chromium.
+// CHROMIUM is the path of the pinned one, which harness.mjs fetch downloads.
 //   node tools/css-used.js
 const { chromium } = require("playwright");
 const fs = require("fs");
@@ -25,6 +26,16 @@ const cases = [
   [plain, "box-sizing: border-box; width: 80px; height: 50px; padding: 5px; border: 1px solid; perspective-origin: 10px 50%; transform-origin: 0 100% 5px"],
   [plain, "display: inline; margin: 1px 2px; padding: 3px 4px; width: 50px; transform-origin: 50% 50%"],
   [plain, "display: none; width: 50%; margin: 10%; padding: 1em 2em; inset: 1px 2px; transform-origin: 50% 50%"],
+  [plain, "font-size: 12px; padding: .35em .65em; margin: .35em .65em; top: .35em; position: relative; height: 10px"],
+  [plain, "font-size: 12px; position: absolute; inset: .35em .65em; padding: 1.3%; margin: 1.3%"],
+  [flex, "width: 7.7px; height: 3.3px; margin: .35px; padding: .35px"],
+  [plain, "display: inline; margin: .35px; padding: .35px"],
+  [plain, "-webkit-transform-origin-x: 10px; -webkit-perspective-origin-y: 20%; width: 50px; height: 40px"],
+  [plain, "-webkit-transform-origin-x: 10px; transform-origin: left; -webkit-transform-origin-z: 3px; width: 50px; height: 40px"],
+  ["position: relative; width: 400px", "position: relative; top: 10%; left: 10%; height: 10px"],
+  ["position: relative; width: 400px", "position: relative; bottom: 3px; top: 10%; height: 10px"],
+  [plain, "display: inline; padding: 10% 5%"],
+  [plain, "writing-mode: tb-rl; margin-inline: 1px 2px; padding-block-start: 3px; width: 30px"],
   [flex, "width: 50px; height: 20px; margin-left: auto", "<p style='width: 30px; margin: 0 10px'></p>"],
   [flex, "width: 50px; height: 20px; margin: auto", "<p style='width: 30px; margin: 0 auto'></p>"],
   [flex + "; direction: rtl", "width: 50px; height: 20px; margin: auto 5% auto auto"],
@@ -42,6 +53,9 @@ const cases = [
   ["text-decoration: underline", "position: absolute", "", lines],
   ["text-decoration: underline overline", "display: flex", "", lines],
   ["text-decoration: underline; display: contents", "", "", lines],
+  ["text-decoration: blink", "text-decoration: underline", "", lines],
+  ["text-decoration: blink", "text-decoration: spelling-error", "", lines],
+  ["", "text-decoration: grammar-error", "", lines],
 ]).concat([
   ["display: grid; width: 400px; grid-template-columns: [a] 100px [b c] 1fr [d]"],
   ["display: grid; width: 400px; grid-template-columns: [a] repeat(auto-fill, [x] 100px [y z] 50px [w]) [e] 20px [f]; grid-gap: 5px"],
@@ -59,7 +73,7 @@ const cases = [
 ].map(([box, more]) => [box, "width: 10px; height: 5px", more, tracks]));
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   let out = "", count = 0;
   for (const [box, own, more, names] of cases) {
