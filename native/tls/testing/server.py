@@ -57,6 +57,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(1)
             self.answer(b"slow")
+        elif path in ("/trailers", "/headers"):
+            self.close_connection = True
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n" + (b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n" if path == "/trailers" else b""))
+            # Without end, but not for longer than the reader stays.
+            while True: self.wfile.write(b"A: b\r\n" * 1000)
+        elif path == "/slow-redirect":
+            self.send_response(302)
+            self.send_header("Location", "/hello")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            time.sleep(0.2)
+            self.wfile.write(b"ok")
         elif path == "/nothing":
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)

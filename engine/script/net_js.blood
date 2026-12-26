@@ -23,7 +23,7 @@ priv const FILES_SETUP: str = r#"inside => {
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]], timers and an error log as
 /// they were before the page could replace them, and a `FormEntries`. Answers with a function that gives
 /// one of these things by its name.
-pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, say, shadowOf, giveValue, waitFor, mimeParts, isPlain, loadStreams, fire, originIn, isSameSite, markHosted, setTimeout, clearTimeout, complain, anyEntries) => {
+pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, say, shadowOf, giveValue, about, waitFor, holdRequest, mimeParts, isPlain, loadStreams, fire, originIn, isSameSite, markHosted, setTimeout, clearTimeout, complain, anyEntries) => {
 'use strict';
 const FormEntries = anyEntries.constructor;
 /**
@@ -34,6 +34,8 @@ const FormEntries = anyEntries.constructor;
 const part = make => { let made = null; return (build = true) => build ? made ??= make() : made; };
 /** Whether `v` is of a class in a part. While nothing made the part, nothing is. */
 const isA = (home, name, v) => { const made = home(false); return made !== null && v instanceof made[name]; };
+/** The longest string of V8, and what a body may have in all. Chromium fails longer texts too. */
+const MAX_TEXT = 2 ** 29 - 24, MAX_BODY = 2 ** 30;
 const text = v => `${v}`.toWellFormed();
 const later = f => setTimeout(f, 0);
 const expose = (C, name = C.name) => {
@@ -222,7 +224,9 @@ class URL {
   static createObjectURL(blob) {
     need(arguments, 1, "execute 'createObjectURL' on 'URL'");
     if (!isA(blobsPart, 'Blob', blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
-    return keepBlob(blobsPart().rawBytes(blob), blob.type);
+    const url = keepBlob(blobsPart().rawBytes(blob), blob.type);
+    if (url.endsWith(' ')) complain('The blobs with a URL are larger than 512 MB together, so this one can not be loaded. Use URL.revokeObjectURL() for those that are done.');
+    return url.trimEnd();
   }
   static revokeObjectURL(url) {
     need(arguments, 1, "execute 'revokeObjectURL' on 'URL'");
@@ -783,27 +787,89 @@ return { Headers, guard, headerList, filledHeaders };
 const bodiesPart = part(() => {
 // ---- bodies
 
+/** Unread bodies wait at their servers once they hold this much together, and that much each. */
+const MAX_UNREAD = 32 << 20, MAX_UNREAD_EACH = 1 << 20;
+const DECODE_AT = 16 << 20;
+let unread = 0, left = null;
+const tooLong = () => new TypeError('Failed to fetch');
 /** Bytes that are still arriving. */
 class Feed {
-  chunks = []; done = false; failed = false; error = undefined; wake = null; stop = null; broken = null;
-  push(bytes) { this.chunks.push(bytes); this.#tell(); }
-  end() { this.done = true; this.#tell(); }
-  fail(e) { if (this.done) return; this.done = this.failed = true; this.error = e; this.chunks = []; this.broken?.(e); this.#tell(); }
+  chunks = []; size = 0; done = false; failed = false; error = undefined; wake = null; stop = null; broken = null;
+  /** `most` is set once a script wants the whole body. `hold` lets the server wait or go on. */
+  most = 0; hold = null; held = false; owner = null;
+  push(bytes) {
+    if (this.done) return;
+    this.chunks.push(bytes);
+    this.size += bytes.length;
+    if (this.most) {
+      if (this.size > this.most) { this.stop?.(); this.fail(tooLong()); return; }
+    } else {
+      unread += bytes.length;
+      if (!this.held && unread > MAX_UNREAD && this.size > MAX_UNREAD_EACH && this.hold) this.#wait();
+    }
+    this.#tell();
+  }
+  #wait() {
+    this.held = true;
+    this.hold(true);
+    // Nobody can read the body of a collected Response, and it would keep its connection for good.
+    const r = this.owner?.deref();
+    if (r) (left ??= new FinalizationRegistry(f => { if (f.held) f.stop?.(); })).register(r, this);
+  }
+  /** The bytes so far are read, or never will be. */
+  #seen() {
+    if (!this.most && !this.done) unread -= this.size;
+    if (!this.held) return;
+    this.held = false;
+    if (!this.done) this.hold(false);
+  }
+  end() { this.#seen(); this.done = true; this.#tell(); }
+  fail(e) { if (this.done) return; this.#seen(); this.done = this.failed = true; this.error = e; this.chunks = []; this.broken?.(e); this.#tell(); }
   #tell() { const w = this.wake; this.wake = null; w?.(); }
   change() { return new Promise(r => this.wake = r); }
+  #want(most) {
+    this.#seen();
+    this.most = most;
+    if (this.size > most) { this.stop?.(); this.fail(tooLong()); }
+  }
+  take() {
+    const c = this.chunks;
+    this.#seen();
+    this.chunks = [];
+    this.size = 0;
+    return c;
+  }
   async all() {
+    this.#want(MAX_BODY);
     while (!this.done) await this.change();
     if (this.failed) throw this.error;
     const c = this.chunks;
     this.chunks = [];
     return join(c);
   }
+  /** Long texts are decoded on the way, which saves holding them twice. */
+  async text() {
+    this.#want(MAX_TEXT);
+    let out = '', known = 0, decoder = null;
+    while (!this.done) {
+      await this.change();
+      if (this.size - known < DECODE_AT || this.done) continue;
+      known = this.size;
+      out += (decoder ??= new (decodersPart().TextDecoder)()).decode(join(this.chunks.splice(0)), { stream: true });
+    }
+    if (this.failed) throw this.error;
+    const c = this.chunks;
+    this.chunks = [];
+    return decoder ? out + decoder.decode(join(c)) : utf8(join(c));
+  }
   stream() {
     const feed = this;
+    // The stream may outlive the Response.
+    feed.owner = null;
     return streams().bytes(async (push, close) => {
       while (!feed.chunks.length && !feed.done) await feed.change();
       if (feed.failed) throw feed.error;
-      for (const b of feed.chunks.splice(0)) if (b.length) push(b);
+      for (const b of feed.take()) if (b.length) push(b);
       if (feed.done) close();
     }, () => { feed.stop?.(); }, fail => { feed.broken = fail; });
   }
@@ -823,8 +889,10 @@ const bodyOf = init => {
 /** Never settles with the bytes themselves, whose `then` a page could make up. */
 const collect = (stream, convert) => {
   const chunks = [];
+  let size = 0;
   return streams().drain(stream, chunk => {
     if (!(chunk instanceof Uint8Array)) throw new TypeError('Received non-Uint8Array chunk');
+    if ((size += chunk.length) > MAX_BODY) throw tooLong();
     chunks.push(chunk);
   }).then(() => convert(join(chunks)));
 };
@@ -836,8 +904,10 @@ const checkUnread = (s, name) => {
   if (isUsed(s)) throw new TypeError(`Failed to execute '${name}' on '${s.kind}': body stream already read`);
   if (isHeld(s)) throw new TypeError(`Failed to execute '${name}' on '${s.kind}': body stream is locked`);
 };
-/** Reads the body once, whole, and gives what `convert` makes of it. A failure that is known already rejects at once. */
-const consume = (owner, name, convert) => {
+/** Bytes that the script may change. Those that came from the network belong to nobody else. */
+const own = (s, bytes) => s.body?.feed && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+/** Reads the body once, whole, and gives what `convert` makes of its bytes or its text. A failure that is known already rejects at once. */
+const consume = (owner, name, convert, asText = false) => {
   try {
     const s = states.get(owner);
     if (!s) throw new TypeError('Illegal invocation');
@@ -845,17 +915,17 @@ const consume = (owner, name, convert) => {
     if (b?.feed?.failed) throw b.feed.error;
     checkUnread(s, name);
     s.used = b !== null;
-    if (b?.stream) return collect(b.stream, convert);
-    if (b?.feed) return b.feed.all().then(convert);
-    return Promise.resolve(convert(b ? b.bytes : new Uint8Array(0)));
+    if (b?.stream) return collect(b.stream, asText ? all => convert(utf8(all)) : convert);
+    if (b?.feed) return (asText ? b.feed.text() : b.feed.all()).then(convert);
+    return Promise.resolve(convert(asText ? b ? utf8(b.bytes) : '' : b ? b.bytes : new Uint8Array(0)));
   } catch (e) { return Promise.reject(e); }
 };
 const blobType = type => /[^ -~]/.test(type) ? '' : type.toLowerCase();
 const withBody = C => {
   const methods = {
-    arrayBuffer() { return consume(this, 'arrayBuffer', b => b.slice().buffer); },
+    arrayBuffer() { return consume(this, 'arrayBuffer', b => own(states.get(this), b).buffer); },
     blob() { return consume(this, 'blob', b => blobsPart().makeBlob(b, blobType(this.headers.get('content-type') ?? ''))); },
-    bytes() { return consume(this, 'bytes', b => b.slice()); },
+    bytes() { return consume(this, 'bytes', b => own(states.get(this), b)); },
     formData() { return consume(this, 'formData', bytes => {
       const type = this.headers.get('content-type') ?? '';
       let form = null;
@@ -864,8 +934,8 @@ const withBody = C => {
       if (!form) throw new TypeError(`Failed to fetch`);
       return form;
     }); },
-    json() { return consume(this, 'json', b => JSON.parse(utf8(b))); },
-    text() { return consume(this, 'text', utf8); },
+    json() { return consume(this, 'json', all => JSON.parse(all), true); },
+    text() { return consume(this, 'text', all => all, true); },
     textStream() {
       const s = states.get(this);
       if (!s) throw new TypeError('Illegal invocation');
@@ -1066,24 +1136,10 @@ const MODES = ['no-cors', 'cors', 'same-origin'], CREDENTIALS = ['omit', 'same-o
   CACHES = ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'];
 const TYPES = ['basic', 'cors', 'opaque', 'opaqueredirect'];
 const BEGAN = 0, PIECE = 1, ENDED = 2;
-/** What a page's script may see of an answer's headers. */
-const seenHeaders = (type, list, withCookies) => {
-  const h = new (headersPart().Headers)();
-  if (type === 'opaque' || type === 'opaqueredirect') return h;
-  const all = list.split('\0');
-  let shown = null;
-  if (type === 'cors') {
-    shown = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
-    const named = [];
-    for (let i = 0; i + 1 < all.length; i += 2) if (all[i].toLowerCase() === 'access-control-expose-headers') for (const n of all[i + 1].split(',')) named.push(trimmed(n).toLowerCase());
-    // A list with nonsense in it counts for nothing.
-    if (named.every(n => !n || TOKEN.test(n))) for (const n of named) shown.add(n);
-  }
-  for (let i = 0; i + 1 < all.length; i += 2) {
-    const n = all[i].toLowerCase();
-    if (n === 'set-cookie' || n === 'set-cookie2' || shown && !shown.has(n) && !(shown.has('*') && !withCookies)) continue;
-    try { h.append(n, all[i + 1]); } catch {}
-  }
+/** The headers of an answer. Those that the page may not see never come here. */
+const seenHeaders = list => {
+  const h = new (headersPart().Headers)(), all = list.split('\0');
+  for (let i = 0; i + 1 < all.length; i += 2) try { h.append(all[i].toLowerCase(), all[i + 1]); } catch {}
   return h;
 };
 /** Sends a request. `on` hears of the answer, before this returns if `r.waits`. Gives the function that stops it. */
@@ -1091,18 +1147,19 @@ const send = (r, on) => {
   const id = start(r.url, r.method, headersPart().headerList(r.headers), r.bytes ?? undefined, MODES.indexOf(r.mode), CREDENTIALS.indexOf(r.credentials),
     REDIRECTS.indexOf(r.redirect), CACHES.indexOf(r.cache),
     (what, a, b, c, d, e, f) => {
-      if (what === BEGAN) on.began(TYPES[a], b, c, d, seenHeaders(TYPES[a], e, r.credentials === 'include'), f);
+      if (what === BEGAN) on.began(TYPES[a], b, c, d, seenHeaders(e), f);
       else if (what === PIECE) on.piece(a);
       else if (what === ENDED) on.ended();
       else {
         // The promise must not say why, but a developer may know.
-        if (a.startsWith('Access to ')) complain(a.replace('Access to ', `Access to ${r.kind === 'Request' ? 'fetch' : 'XMLHttpRequest'} at `));
-        else if (/ digest | Integrity: /.test(a)) complain(a);
+        if (a) complain(r.kind === 'Request' ? a : b);
         on.failed(a);
       }
     }, r.referrer ?? 'about:client', r.referrerPolicy ?? '', r.integrity ?? '', r.preflight ?? 0);
   if (r.waits && !waitFor(id, r.timeout)) { cancel(id); on.late(); }
-  return () => cancel(id);
+  const stop = () => cancel(id);
+  stop.hold = on => holdRequest(id, on ? 1 : 0);
+  return stop;
 };
 function fetch(input, init = undefined) {
   return new Promise((resolve, reject) => {
@@ -1129,9 +1186,12 @@ function fetch(input, init = undefined) {
         began(type, status, statusText, url, headers, redirected) {
           feed = new (bodiesPart().Feed)();
           feed.stop = () => { finish(); stop(); };
+          feed.hold = on => stop.hold(on);
           const hidden = type === 'opaque' || type === 'opaqueredirect';
           const none = hidden || status === 204 || status === 205 || status === 304 || s.method === 'HEAD';
-          resolve(responsesPart().answer(type, type === 'opaque' ? '' : url, hidden ? 0 : status, hidden ? '' : statusText, headersPart().guard(headers, 'immutable'), none ? null : feed, redirected && !hidden));
+          const made = responsesPart().answer(type, type === 'opaque' ? '' : url, hidden ? 0 : status, hidden ? '' : statusText, headersPart().guard(headers, 'immutable'), none ? null : feed, redirected && !hidden);
+          feed.owner = new WeakRef(made);
+          resolve(made);
         },
         piece(bytes) { feed.push(bytes); },
         ended() { finish(); feed.end(); },
@@ -1322,6 +1382,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
         if (turn !== this.#turn) return;
         this.#chunks.push(b);
         this.#size += b.length;
+        if (this.#size > (['', 'text', 'json', 'document'].includes(this.#type) ? MAX_TEXT : MAX_BODY)) return this.#lose('error');
         const now = performance.now();
         const quiet = this.#state === 3 && now - this.#told < PROGRESS_EVERY;
         // Blink tells of each piece this way, but limits how often `progress` fires.
@@ -1825,13 +1886,14 @@ class CustomStateSet {
 alias(CustomStateSet, Symbol.iterator, 'values');
 expose(CustomStateSet);
 
+// In the order of their bits.
 const FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
 class ElementInternals {
-  #element; #isField; #states; #flags = {}; #message = ''; #anchor = null;
+  #element; #isField; #states; #validity;
   constructor(key, element) {
     if (key !== secret) throw new TypeError("Failed to construct 'ElementInternals': Illegal constructor");
     this.#element = element;
-    this.#isField = !!element.constructor.formAssociated;
+    this.#isField = (about(element, 0) & 1) !== 0;
   }
   #field(what) {
     if (!this.#isField) throw new DOMException(`Failed to ${what} 'ElementInternals': The target element is not a form-associated custom element.`, 'NotSupportedError');
@@ -1845,39 +1907,25 @@ class ElementInternals {
     const all = isA(formsPart, 'FormData', value);
     giveValue(e, formsPart().entriesFor(all ? formsPart().entriesOf(value) : [['', isA(blobsPart, 'Blob', value) ? isA(blobsPart, 'File', value) ? value : new (blobsPart().File)([value], 'blob', { type: value.type }) : text(value)]]), all);
   }
-  get form() {
-    const e = this.#field("read the 'form' property from"), id = e.getAttribute('form');
-    if (id === null) return e.closest('form');
-    const other = e.isConnected ? e.getRootNode().getElementById(id) : null;
-    return other instanceof HTMLFormElement ? other : null;
+  get form() { return about(this.#field("read the 'form' property from"), 1); }
+  get labels() { return about(this.#field("read the 'labels' property from"), 2); }
+  setValidity(flags = undefined, message = undefined, anchor = undefined) {
+    const e = this.#field("execute 'setValidity' on"), what = "Failed to execute 'setValidity' on 'ElementInternals': ";
+    if (flags !== undefined && flags !== null && typeof flags !== 'object' && typeof flags !== 'function') throw new TypeError(`${what}The provided value is not of type 'ValidityStateFlags'.`);
+    let bits = 0;
+    for (const f of [...FLAGS].sort()) if (flags?.[f]) bits |= 1 << FLAGS.indexOf(f);
+    message = message === undefined ? '' : text(message);
+    if (anchor !== undefined && !(anchor instanceof HTMLElement)) throw new TypeError(`${what}parameter 3 is not of type 'HTMLElement'.`);
+    if (bits !== 0 && message === '') throw new TypeError(`${what}The second argument should not be empty if one or more flags in the first argument are true.`);
+    for (let at = anchor; at !== undefined && at !== e; at = at.parentNode ?? at.host)
+      if (!at) throw new DOMException(`${what}The provided anchor element is not a shadow-including descendant of the target element.`, 'NotFoundError');
+    about(e, 4, bits, bits === 0 ? '' : message);
   }
-  get labels() {
-    const e = this.#field("read the 'labels' property from"), id = e.id;
-    return [...e.getRootNode().querySelectorAll?.('label') ?? []].filter(l => l.hasAttribute('for') ? id && l.htmlFor === id : l.contains(e));
-  }
-  setValidity(flags = {}, message = undefined, anchor = undefined) {
-    this.#field("execute 'setValidity' on");
-    const next = {};
-    for (const f of FLAGS) if (flags[f]) next[f] = true;
-    const isBad = Object.keys(next).length > 0;
-    if (isBad && !message) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
-    this.#flags = next; this.#message = isBad ? text(message) : ''; this.#anchor = anchor ?? null;
-  }
-  get willValidate() { const e = this.#field("read the 'willValidate' property from"); return !e.matches(':disabled') && !e.hasAttribute('readonly') && !e.closest('datalist'); }
-  get validity() {
-    this.#field("read the 'validity' property from");
-    const v = Object.create(globalThis.ValidityState?.prototype ?? Object.prototype);
-    for (const f of FLAGS) Object.defineProperty(v, f, { value: !!this.#flags[f], enumerable: true });
-    return Object.defineProperty(v, 'valid', { value: !this.#message, enumerable: true });
-  }
-  get validationMessage() { this.#field("read the 'validationMessage' property from"); return this.#message; }
-  checkValidity() {
-    const e = this.#field("execute 'checkValidity' on");
-    if (!this.#message || !this.willValidate) return true;
-    e.dispatchEvent(new Event('invalid', { cancelable: true }));
-    return false;
-  }
-  reportValidity() { this.#field("execute 'reportValidity' on"); return this.checkValidity(); }
+  get willValidate() { return about(this.#field("read the 'willValidate' property from"), 3); }
+  get validity() { const e = this.#field("read the 'validity' property from"); return this.#validity ??= about(e, 7); }
+  get validationMessage() { return about(this.#field("read the 'validationMessage' property from"), 8); }
+  checkValidity() { return about(this.#field("execute 'checkValidity' on"), 5); }
+  reportValidity() { return about(this.#field("execute 'reportValidity' on"), 6); }
   static {
     const own = new WeakMap();
     for (const name of ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel', 'ariaBrailleRoleDescription', 'ariaBusy', 'ariaChecked', 'ariaColCount', 'ariaColIndex', 'ariaColIndexText', 'ariaColSpan', 'ariaCurrent',
@@ -1901,8 +1949,10 @@ expose(ElementInternals);
 const attach = e => {
   const fail = why => { throw new DOMException(`Failed to execute 'attachInternals' on 'HTMLElement': ${why}`, 'NotSupportedError'); };
   if (!(e instanceof HTMLElement)) throw new TypeError('Illegal invocation');
-  if (!e.localName.includes('-') || e.constructor === HTMLElement) fail('Unable to attach ElementInternals to non-custom elements.');
-  if (e.constructor.disabledFeatures?.includes('internals')) fail('ElementInternals is disabled by disabledFeature static field.');
+  const facts = about(e, 0);
+  if (!e.localName.includes('-')) fail('Unable to attach ElementInternals to a customized built-in or non-custom element.');
+  if (facts & 2) fail('ElementInternals is disabled by disabledFeature static field.');
+  if (!(facts & 4)) fail('The attachInternals() function cannot be called prior to the execution of the custom element constructor.');
   if (attached.has(e)) fail('ElementInternals for the specified element was already attached.');
   attached.add(e);
   return new ElementInternals(secret, e);
