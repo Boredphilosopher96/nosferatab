@@ -168,6 +168,21 @@ int32_t nt_guard_key_keychain(const uint8_t *account_text, size_t account_len, i
 #endif
 }
 
+int32_t nt_guard_real_path(const uint8_t *path_text, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+  char *path = text(path_text, path_len), *real = realpath(path, NULL);
+  free(path);
+  if (!real) return NT_GUARD_NONE;
+  size_t n = strlen(real);
+  int result = n <= out_len ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (result == NT_GUARD_OK) {
+    memcpy(out, real, n);
+    *len = n;
+  }
+  free(real);
+  return result;
+}
+
 int32_t nt_guard_private_dir(const uint8_t *path_text, size_t path_len) {
   char *path = text(path_text, path_len);
   int result = NT_GUARD_FAILED;
@@ -405,5 +420,46 @@ void nt_guard_harden(void) {
   ptrace(PT_DENY_ATTACH, 0, 0, 0);
 #else
   prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+}
+
+#ifdef __APPLE__
+/* Part of the system's library. The first is public but marked as outdated since 10.8, without anything
+ * in its place for command-line tools. Chromium and Safari use it. The second is how both test theirs. */
+extern int sandbox_init(const char *profile, uint64_t flags, char **error);
+extern void sandbox_free_error(char *error);
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+enum { FILTER_PATH = 1, FILTER_GLOBAL_NAME = 2 };
+#endif
+
+int32_t nt_guard_confine(const uint8_t *policy_text, size_t policy_len) {
+#ifdef __APPLE__
+  char *policy = text(policy_text, policy_len), *error = NULL;
+  int result = sandbox_init(policy, 0, &error) == 0 ? NT_GUARD_OK : NT_GUARD_FAILED;
+  if (error) {
+    fprintf(stderr, "nosferatab: sandbox: %s\n", error);
+    sandbox_free_error(error);
+  }
+  free(policy);
+  return result;
+#else
+  (void)policy_text, (void)policy_len;
+  return NT_GUARD_UNSUPPORTED;
+#endif
+}
+
+int32_t nt_guard_is_denied(int32_t what, const uint8_t *name_text, size_t name_len) {
+#ifdef __APPLE__
+  char *name = text(name_text, name_len);
+  int denied = what == 0   ? sandbox_check(getpid(), "mach-lookup", FILTER_GLOBAL_NAME, name)
+               : what == 1 ? sandbox_check(getpid(), "file-read-data", FILTER_PATH, name)
+               : what == 2 ? sandbox_check(getpid(), "file-write-data", FILTER_PATH, name)
+                           : sandbox_check(getpid(), "process-exec*", FILTER_PATH, "/bin/sh");
+  free(name);
+  /* -1 means that it did not understand the question. */
+  return denied == 1;
+#else
+  (void)what, (void)name_text, (void)name_len;
+  return 0;
 #endif
 }

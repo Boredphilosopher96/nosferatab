@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
+what it costs. It writes only below ./out and uses made-up files, no Keychain and no secrets.
+
+    tools/check-sandbox.py out/nosferatab [--online]
+
+--online also opens https://example.com, for the certificate check inside the sandbox.
+"""
+import json, os, pathlib, shutil, statistics, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+program = os.path.abspath(sys.argv[1])
+is_mac = sys.platform == "darwin"
+# Not a temporary folder, because those are open.
+root = pathlib.Path("out/sandbox-check").resolve()
+shutil.rmtree(root, ignore_errors=True)
+work, outside = root / "work", root / "outside"
+work.mkdir(parents=True)
+outside.mkdir()
+failed = []
+
+
+def check(name, good, detail=""):
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"))
+    if not good:
+        failed.append(name)
+
+
+class Agent:
+    """Speaks MCP with `nosferatab mcp`, started in the working folder."""
+
+    def __init__(self, *flags):
+        self.p = subprocess.Popen([program, "mcp", *flags], cwd=work, env={**os.environ, "PWD": str(work)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.n = 0
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, m):
+        self.p.stdin.write(json.dumps(m) + "\n")
+        self.p.stdin.flush()
+
+    def ask(self, method, params):
+        self.n += 1
+        self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise SystemExit(f"nosferatab ended during {method}, code {self.p.wait()}")
+            m = json.loads(line)
+            if m.get("id") == self.n:
+                return m.get("result") or {"isError": True, "content": [{"type": "text", "text": json.dumps(m.get("error"))}]}
+
+    def tool(self, name, **args):
+        """The words of the answer, and whether it worked."""
+        r = self.ask("tools/call", {"name": name, "arguments": args})
+        return " ".join(c.get("text", "") for c in r["content"]), not r.get("isError")
+
+    def end(self):
+        self.p.stdin.close()
+        return self.p.wait(10)
+
+
+class Site(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<title>served</title><p>hello"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+server = HTTPServer(("127.0.0.1", 0), Site)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+(outside / "private.html").write_text("<title>private</title>")
+(work / "page.html").write_text(
+    "<title>page</title><style>body{font:20px system-ui}h1{font-family:Georgia}div{width:50px;height:50px;background:red}"
+    "@keyframes m{to{transform:translateX(200px)}}div{animation:m 1s infinite}</style><h1>Text</h1><p>Text<div></div>"
+)
+
+a = Agent()
+said, good = a.tool("open", url="page.html")
+check("a page in the working folder opens", good, said)
+# Long enough for V8's compilers.
+said, good = a.tool("evaluate", source="let s = 0; for (let i = 0; i < 3e7; i++) s = (s + i * 7) % 1000003; s")
+check("compiled JavaScript runs", good and said.strip().isdigit(), said)
+said, good = a.tool("screenshot", path="shot.png")
+check("a screenshot is written", good and (work / "shot.png").exists(), said)
+said, good = a.tool("video", path="clip.mp4")
+a.tool("advance", ms=500)
+said2, good2 = a.tool("video")
+check("a recording is written", good and good2 and (work / "clip.mp4").exists(), f"{said} {said2}")
+said, good = a.tool("open", url=f"http://127.0.0.1:{server.server_port}/")
+check("a local server is reached", good and "served" in said, said)
+if "--online" in sys.argv:
+    said, good = a.tool("open", url="https://example.com/")
+    check("a public server's certificate is accepted", good, said)
+
+if is_mac:
+    said, good = a.tool("open", url=str(outside / "private.html"))
+    check("a file elsewhere stays closed", not good, said)
+    said, good = a.tool("open", url="/private/etc/zshrc")
+    check("a file of the system that nothing needs stays closed", not good, said)
+    a.tool("open", url="page.html")
+    for name, path in [("elsewhere", outside / "shot.png"), ("with another ending", work / "package.json")]:
+        said, good = a.tool("screenshot", path=str(path))
+        check(f"nothing is written {name}", not good and not path.exists(), said)
+    check("it ends well", a.end() == 0)
+    b = Agent("--files", str(outside))
+    said, good = b.tool("open", url=str(outside / "private.html"))
+    check("--files opens a folder", good, said)
+    b.end()
+else:
+    a.end()
+    print("--    there is no sandbox on this system, so nothing is closed")
+
+(work / "blank.html").write_text("")
+times = {"with": [], "without": []}
+for _ in range(25):
+    for kind, flags in [("with", []), ("without", ["--no-sandbox"])]:
+        start = time.perf_counter()
+        r = subprocess.run([program, "capture", "blank.html", "--out", "shots", *flags], cwd=work, env={**os.environ, "PWD": str(work)}, capture_output=True, text=True)
+        times[kind].append((time.perf_counter() - start) * 1000)
+        if r.returncode:
+            check(f"capture {kind} the sandbox", False, r.stderr)
+            sys.exit(1)
+on, off = (statistics.median(times[k]) for k in ("with", "without"))
+print(f"blank page, median of 25: {on:.2f} ms with the sandbox, {off:.2f} ms without, so it costs {on - off:.2f} ms")
+print("fastest: %.2f and %.2f ms" % (min(times["with"]), min(times["without"])))
+shutil.rmtree(root)
+sys.exit(1 if failed else 0)

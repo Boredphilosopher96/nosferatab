@@ -231,7 +231,15 @@ is permanent, inherited, and costs no extra process or memory worth naming. The 
 some system parts must work inside: fonts, the certificate service, VideoToolbox. So the order is: start the keeper, close the
 door, then load anything of a page.
 
-- **Reading**: system files, fonts, the working folder and the folders of opened files. Everything else in the home folder is closed.
+- **Reading**: system files, fonts, the working folder, temporary folders, the folder of the page given to
+  `capture`, and what the person adds with `--files DIR`. Everything else in the home folder is closed. A browser that was started
+  in the home folder or above it gets nothing of it, or `~/.ssh` would come along.
+- **Writing**: in those folders only names that end in `.png`, `.jpg` or `.mp4`, and JSON too in `--out`. Otherwise a page that took
+  over the process could write a git hook or change a project's code, and run later without any sandbox.
+- **Closed in any case**: our own data folder, the Keychain's service and starting programs. After entering, the process asks the
+  system whether programs and the Keychain are really closed, and refuses to load anything if not.
+- `--no-sandbox` turns it off for one run, and doesn't go together with `--secrets`. The rules are in `native/guard/sandbox.blood`,
+  and `tools/check-sandbox.py` checks them from outside.
 - `compare --reference chromium` starts a program, so it runs without the sandbox and says so.
 - **Two ways it could fail to hold**, which tests must cover: a system service that does work on our behalf, and a descriptor that was open before the door closed.
 - If it costs more than 1 ms of the 17.5 ms start, we look for a cheaper way before we ship it, such as entering it beside V8's start.
@@ -240,7 +248,7 @@ door, then load anything of a page.
 memory. Against machine code in the page's process it only holds together with the sandbox, which has to close
 the data folder and the Keychain. Until the sandbox is built, store only made-up passwords.
 
-The keeper gets a stricter one: its own folder, the Keychain and the network, and nothing else. It runs no
+The keeper gets a stricter one, which it enters after it has read the vault: its own folder and the network, and nothing else. It runs no
 page code and decodes no images. It turns off core dumps and refuses debuggers.
 
 ## 7. What this does not protect from
@@ -275,7 +283,7 @@ Said plainly, so that nobody relies on it:
 | `vault` commands, Keychain | Built |
 | `fill` with a secret, `sign_in` | Next |
 | Profiles | |
-| Sandbox, measured on Apple silicon | Before anyone stores a real password |
+| Sandbox | Written, not yet run on a Mac |
 | `login` with a live view | |
 | Asking the person, hardened runtime | Before anyone stores a real password |
 | `--in-page` | |

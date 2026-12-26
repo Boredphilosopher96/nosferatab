@@ -51,5 +51,12 @@ int32_t nt_guard_either(int32_t a, int32_t b);
 
 /* Keeps debuggers away, and memory out of crash files. Can't be undone. */
 void nt_guard_harden(void);
+/* Enters the sandbox with a policy in the language of sandbox-exec, for good. */
+int32_t nt_guard_confine(const uint8_t *policy, size_t policy_len);
+/* Asks the sandbox of this process, without trying: 0 looks up a system service, 1 reads and 2 writes a
+ * file, 3 starts a program. */
+int32_t nt_guard_is_denied(int32_t what, const uint8_t *name, size_t name_len);
+/* Where a file really is, without links. */
+int32_t nt_guard_real_path(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_len, uint64_t *len);
 /* Overwrites memory in a way that a compiler can't leave out. */
 void nt_guard_wipe(uint8_t *data, size_t len);
