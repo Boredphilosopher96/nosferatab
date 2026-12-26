@@ -229,16 +229,18 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers,
         return
     }
     if c.op >> 4 == ASSIGNED_NODES >> 4 { return slot_call(c, args) }
-    if c.op is CUSTOM_REGISTRY | CUSTOM_REGISTRY_CLASS | CUSTOM_CONSTRUCT { return custom_script_call(c, args) }
+    if c.op is CUSTOM_UPGRADE | CUSTOM_INITIALIZE { return custom_tree_call(c, args) }
+    if c.op is CUSTOM_REGISTRY | CUSTOM_REGISTRY_CLASS | CUSTOM_CONSTRUCT | CUSTOM_REGISTRY_OF { return custom_script_call(c, args) }
     if (c.op == CREATE_ELEMENT || c.op == CREATE_ELEMENT_NS) && create_custom(c, args, text) { return }
+    if c.op == IMPORT_NODE && arg(args, 1).kind == OBJECT { return import_with_options(c, args) }
     if is_input_action(c.op) { return input_action(c, args) }
     if c.op == WINDOW_NAMED && ret_frame_named(c, arg_text(args, 0, text)) { return }
     if c.op == SHOW_SELECT_PICKER { return show_select_picker(c) }
     if is_form_action(c.op) { return form_action(c, args) }
     if is_top_layer_action(c.op) { return top_layer_action(c, args, text) }
     // Reading the options runs getters, so it happens before the page is taken.
-    let shadow_flags = if c.op == ATTACH_SHADOW { read_shadow_options(c, args) } else { Option.Some(0u16) }
-    let .Some(flags) = shadow_flags else { return }
+    let shadow_flags = if c.op == ATTACH_SHADOW { read_shadow_options(c, args) } else { Option.Some((0u16, Option.None<u32>)) }
+    let .Some((flags, registry)) = shadow_flags else { return }
     let markup = Option.None<Markup>
     if is_markup_method(c.op) {
         markup = read_markup(c, args, text)
@@ -267,12 +269,13 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers,
         // One that the page already has goes right on to its event.
         let marks = p.marked_images() + p.later.len()
         pieces = p.pieces()
-        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else if markup is .Some(m) {
+        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags, registry) } else if markup is .Some(m) {
             let queued = p.now.len()
             if c.op & MARKUP_STREAM != 0 { stream = open_markup_stream(mut p, c, m) } else { markup_method(mut p, c, m) }
             p.settle()
             p.now.len() > queued || !p.mutations.is_empty()
         } else if shadows is .Some(s) {
+            p.sync_styles_in(arg_node(p, c.this))
             Js.ret_text(nt.html.serialize_with(p.doc, p.names, arg_node(p, c.this), true, s.all, s.roots))
             false
         } else { dom_call(mut p, c, args, text, vetted) }
@@ -297,7 +300,7 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers,
 /// Whether the operation got a node of another document that it can't do without. An operation that
 /// takes any value, such as `postMessage`, still gets the object.
 priv fn has_stranger(op: u32, args: [Arg]) -> bool {
-    if op == CONTAINS || op == IS_SAME_NODE { return false }
+    if op is CONTAINS | IS_SAME_NODE | CUSTOM_UPGRADE | CUSTOM_INITIALIZE { return false }
     let takes_nodes = op & REFLECTED == 0 && op & ~SETS < EVENT_OPS
     args.any({ a => a.pad == 2 || (a.pad == 1 && takes_nodes) })
 }
@@ -423,10 +426,21 @@ priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, vett
 }
 
 /// The `SHADOW_*` flags of `attachShadow({mode, ...})`, or `None` after throwing. Runs JavaScript.
-priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<u16> needs { Js } {
+priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<(u16, Option<u32>)> needs { Js } {
     let flags: u16 = 0
+    let registry: Option<u32> = .None
     let bytes = std.bytes.Bytes.new()
     let options = Value { raw: arg(args, 0).handle }
+    // A shadow root has all of these properties itself.
+    if arg(args, 0).kind == NODE {
+        let like = c.host.page.with() { mut p =>
+            let from = arg_node(p, arg(args, 0))
+            if p.doc.kind(from) != .ShadowRoot { return Option.None }
+            let kept = nt.dom.SHADOW_CLOSED | nt.dom.SHADOW_DELEGATES_FOCUS | nt.dom.SHADOW_SERIALIZABLE | nt.dom.SHADOW_CLONABLE | nt.dom.SHADOW_MANUAL_SLOTS
+            Option.Some((p.doc.node(from).flags & kept, Option.Some(p.registry_of(from))))
+        }
+        if like is .Some(.Some(found)) { return .Some(found) }
+    }
     if arg(args, 0).kind != OBJECT {
         Js.throw_type("The provided value is not of type 'ShadowRootInit'.")
         return .None
@@ -452,6 +466,8 @@ priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<u16> needs { Js } {
                 return .None
             }
         }
+        let given = Js.get(c.world, options, "customElementRegistry", mut bytes)?
+        if given.kind != UNDEFINED { registry = .Some(registry_option(c, given) ?? { return .None }) }
     } catch {
         // The page's own getter threw, and its exception goes on to the caller.
         e => {
@@ -459,13 +475,19 @@ priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<u16> needs { Js } {
             return .None
         }
     }
-    .Some(flags)
+    .Some((flags, registry))
 }
 
-priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16) -> bool needs { Js } {
+/// `registry` is the one the options name.
+priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16, registry: Option<u32>) -> bool needs { Js } {
     let n = arg_node(p, c.this)
     if !can_have_shadow(p, n) {
         Js.throw_dom("NotSupportedError", "This element does not support attachShadow")
+        return false
+    }
+    let is_off = match p.custom_of(n) { .Some(i) => p.custom_def(i).has & nt.page.NO_SHADOW != 0, .None => false }
+    if is_off {
+        Js.throw_dom("NotSupportedError", "attachShadow() is disabled by disabledFeatures static field.")
         return false
     }
     let old = p.doc.shadow(n)
@@ -477,6 +499,7 @@ priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16) -> bool needs { 
         }
         p.doc.set_flag(old, nt.dom.SHADOW_DECLARATIVE, false)
         remove_children(mut p, c, old)
+        p.set_registry(old, registry ?? p.registry_of(p.doc.owner(n)))
         ret_node(mut p, c, old)
         p.settle()
         return true
@@ -486,7 +509,11 @@ priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16) -> bool needs { 
         return false
     }
     let made = p.doc.attach_shadow(n, flags) ?? nt.base.NodeId.none()
-    if made.is_none() { throw_full() } else { ret_node(mut p, c, made) }
+    if made.is_none() { throw_full() } else {
+        if p.doc.node(n).flags & (nt.dom.CUSTOM | nt.dom.FAILED) == 0 && p.names.text(p.doc.node(n).name).contains("-") { p.doc.set_shadow_early(n) }
+        if registry is .Some(r) { p.set_registry(made, r) } else { p.take_document_registry(made, p.doc.owner(n)) }
+        ret_node(mut p, c, made)
+    }
     p.settle()
     true
 }
