@@ -193,9 +193,43 @@ flowchart LR
 - A question it doesn't know, such as "Stay signed in?", ends the walk with what is on the page, and the
   agent goes on by itself.
 - When `open` lands on a sign-in page that a granted secret fits, its answer says so in one line.
-- **Push messages, captchas and passkeys need a person.** `nosferatab login URL --profile acme` shows the
-  page in the person's own browser, as a live picture from `127.0.0.1`, and passes on their clicks and
-  keys. What they type never passes through the agent. Passkeys don't work, since they are bound to a device's own browser.
+- **Push messages and questions that nobody foresaw need a person**, as the next part says.
+
+### What if only a person can sign in?
+
+```text
+$ nosferatab login https://shop.acme.test/ --profile acme
+Open this in your browser, sign in, and press Done:
+http://127.0.0.1:41873/5C0B…
+Saved. This browser starts with it: nosferatab mcp --profile acme
+```
+
+The person's own browser shows the page as a live picture, and passes on clicks, keys and what is pasted. A click is
+in the picture after about 10 ms. Done, Ctrl-C, or 15 minutes without a viewer save the profile and end the program. It is the
+server of `serve` in another mode, so there is no second one to keep safe.
+
+**The person's browser is full of strangers, so who can reach that address?**
+
+- **The address holds 128 random bits**, and without them there is nothing: no page, no socket, no `/json`, no DevTools.
+- **Websites can't get in.** `Host` must be the printed one, so a DNS name that points here is refused. The socket also
+  wants the page's own `Origin`. No other page can show it in a frame, and it sends no `Referer`.
+- **One viewer at a time.** A second one is refused while the first looks on.
+- **The socket takes eleven calls**: pictures, input, size, back, reload, history and the end. None runs a script, reads a cookie or
+  opens an address. The picture's page never handles anything of the site as HTML.
+- **The bar shows where the page really is** and says "Not encrypted" if it isn't `https`. That is above the picture,
+  where the site can't draw. The title beside it is the site's own words.
+
+What the person types goes to the page's process, not to the keeper, and *the site's scripts can read it*, as in any browser. It isn't written
+anywhere. An agent with a shell can start `login` itself, and then it knows the address. While the person looks on, it can't. So
+start it in your own terminal.
+
+What doesn't work yet, because the engine lacks it:
+
+- **Forms that the browser itself has to send.** Only sign-ins whose scripts send the form work.
+- **Frames**, and with them most captchas.
+- **New windows**, such as "Sign in with …" in a popup, and links with `target=_blank`. Nothing happens.
+- The list of a `<select>`, files and dialogs. The picture shows no caret, and what is copied there stays there.
+- **Passkeys** never will, since they are bound to a device's own browser.
 
 ## 5. Profiles
 
@@ -305,6 +339,7 @@ Said plainly, so that nobody relies on it:
 | Keeper | `app/keeper.blood`, `app/profile.blood` | The process with the passwords and the profile's files, with its own `Fetcher` |
 | `WithKeeper` | `app/kept.blood` | A `Fetcher` for the pages' process. It hands a request with a live stand-in to the keeper, and all others to libcurl, so the session knows nothing of all this |
 | `vault` commands | `app/vault.blood`, `app/data.blood` | What a person types, and the files |
+| `login` | `app/login.blood`, `agent/cdp/viewer.blood` and `viewer_page.blood` | The command, what a viewer may ask, and the page with the live picture |
 | `SignIn`, `FillSecret` | `agent/proto`, `agent/driver/sign_in.blood` and `secrets.blood` | The commands. They ask the keeper with `Session.ask_keeper`. MCP adds `sign_in` and `act`'s `secret` |
 | `Nosferatab.signIn`, `Nosferatab.fillSecret` | `agent/cdp/sign_ins.blood` | The same for drivers that speak Chrome's protocol, such as Playwright with a `CDPSession` |
 
@@ -317,7 +352,7 @@ Said plainly, so that nobody relies on it:
 | `sign_in` | Built in the driver and for Chrome's protocol, not yet a tool of `mcp` |
 | Profiles | Cookies are built (`app/profile.blood`, `agent/driver/profile.blood`). Storage comes with `nt.store` |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
-| `login` with a live view | |
+| `login` with a live view | Built, and tried with Chromium on Linux. Not yet tried on a Mac |
 | Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
 | Asking the person | Built (`app/keeper.blood`, `nt_guard_ask`), not yet tried with a person on a Mac |
 | `--in-page` | |
@@ -327,6 +362,9 @@ a user, a password and a code, two apps behind it, and pages that attack: a look
 field elsewhere, puts it in an address, in another text or twice in one request, a `307` to a stranger, and an echo in the answer.
 Then it searches everything that the browser put out and wrote, and on Linux the memory of the pages' process, for the password. The
 same search must find it in the keeper's memory, or it would prove nothing.
+
+`node harness/idp/login-check.mjs out/nosferatab` signs in at the same provider by hand, with Chromium as the person's browser, and then
+looks whether `serve` with that profile is signed in. It also tries addresses, hosts, origins and calls that must be refused.
 
 ## 9. How to think about this
 

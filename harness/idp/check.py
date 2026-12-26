@@ -147,6 +147,13 @@ own = {}
 for name in ("shop", "wiki"):
     own[name] = Site("localhost", app(name))
 
+if "--servers" in sys.argv:
+    # For login-check.mjs, which signs in by hand. Each line on standard input gets the code of the moment.
+    print(json.dumps({"idp": idp.url, "shop": own["shop"].url, "wiki": own["wiki"].url, "user": USER, "password": PASSWORD}), flush=True)
+    for _ in sys.stdin:
+        print(json.dumps({"code": codes()[0], "sent": idp.seen}), flush=True)
+    sys.exit()
+
 # The program
 
 env = {**os.environ, "NOSFERATAB_HOME": str(root / "vault"), "PWD": str(root)}

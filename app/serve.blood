@@ -11,6 +11,7 @@ priv const PORTER_STACK_BYTES: u64 = 524_288
 /// Tokens of what wakes a lane that is not at the door.
 priv const BELL: u64 = 0
 priv const BELL_NETWORK: u64 = 1
+priv const BELL_ALARM: u64 = 2
 /// How long lanes may take to finish what they do when the browser ends.
 priv const LAST_WORDS_NS: u64 = 300_000_000
 
@@ -54,7 +55,7 @@ priv fn run_lanes(move front: Front, move door: Door, net: nt.tls.Transport, mov
         .Ok(waker) => {
             // The keeper has one line, which one thread can use.
             let most = if start.kept.is_none() { lanes_max() } else { 1 }
-            run_hub(Hub.new(move front, move door, move waker, most), Ways { net, kept: start.kept, profile: start.profile, network: start.network }, move cwd)
+            run_hub(Hub.new(move front, move door, move waker, most), Ways { net, kept: start.kept, profile: start.profile, network: start.network, alarm: start.alarm }, move cwd)
         }
         .Err(e) => {
             front.close(move door)
@@ -72,6 +73,8 @@ priv struct Ways {
     profile: bool
     /// Readable when one of them has news.
     network: i32
+    /// Readable once someone asked the program to end, or -1.
+    alarm: i32
 }
 
 priv fn run_hub(move start: Hub, ways: Ways, move cwd: str) -> u8
@@ -81,7 +84,7 @@ priv fn run_hub(move start: Hub, ways: Ways, move cwd: str) -> u8
     }
 {
     let hub = std.sync.Shared.new_mutex<Hub>(move start)
-    start_porter(hub, cwd)
+    start_porter(hub, cwd, ways.alarm)
     let code = lane_thread(hub.share(), FIRST, ways, move cwd)
     // Threads that a lane started while it ended are in the list by the time it has ended.
     while hub.with_mutex({ mut h => try h.threads.pop_linear() }) is .Ok(t) { t.join() }
@@ -105,17 +108,23 @@ priv fn lane_thread(move hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, way
 {
     let s = Scripting.open()
     let is_ready = true
+    let is_saved = true
     let done: Result<(), std.sys.IoError> = provide { nt.v8.V8(s.runtime) } {
         let lane = Lane.open(s, ways.net, ways.kept, cwd.clone(), false)
         is_ready = !ways.profile || lane.open_profile()
         if !is_ready { hub.with_mutex({ mut h => h.end() }) }
         let done: Result<(), std.sys.IoError> = try run_lane(hub, me, s.runtime, ways.network, cwd, mut lane)
-        lane.close()
+        is_saved = lane.close()
         done
     }
     s.close()
     let code: u8 = match done {
-        .Ok(_) => if is_ready { 0 } else { 1 }
+        .Ok(_) => {
+            // Drivers don't wait for the profile, but a person signed in for nothing else.
+            let is_lost = is_ready && !is_saved && hub.with_mutex({ mut h => h.front.server.is_for_person() })
+            if is_lost { std.sys.Stdio.eprintln("nosferatab: the profile could not be saved") }
+            if is_ready && !is_lost { 0 } else { 1 }
+        }
         .Err(e) => {
             std.sys.Stdio.eprintln("nosferatab: the drivers can't be reached any more: $e")
             hub.with_mutex({ mut h => h.end() })
@@ -136,22 +145,22 @@ priv fn start_lane(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, u32, str))
 {
     let (hub, me, cwd) = move from
     let net = nt.tls.Transport.open("")
-    let _ = lane_thread(move hub, me, Ways { net, kept: KeptRef.none(), profile: false, network: net.wake_fd() }, move cwd)
+    let _ = lane_thread(move hub, me, Ways { net, kept: KeptRef.none(), profile: false, network: net.wake_fd(), alarm: -1 }, move cwd)
     net.close()
 }
 
 /// Without a porter, nobody answers while all lanes work.
-priv fn start_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str)
+priv fn start_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, alarm: i32)
     needs {
         std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
         nt.v8.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol
     }
 {
     let options = std.sys.Thread.Options { name: .Some("porter"), stack_bytes: .Some(PORTER_STACK_BYTES) }
-    match std.sys.Thread.spawn((hub.share(), cwd.clone()), options, { move a => porter_thread(move a) }) {
+    match std.sys.Thread.spawn((hub.share(), cwd.clone(), alarm), options, { move a => porter_thread(move a) }) {
         .Ok(t) => keep_thread(hub, move t)
         .Err(e) => {
-            let (left, _) = move e.arg
+            let (left, _, _) = move e.arg
             std.sync.Shared.release_mutex_with(move left) { move h => h.close() }
         }
     }
@@ -163,14 +172,14 @@ priv fn keep_thread(hub: std.sync.Shared<std.sync.Mutex<Hub>>, move t: std.sys.T
     if move slot is .Some(t) { t.join() }
 }
 
-priv fn porter_thread(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, str))
+priv fn porter_thread(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, str, i32))
     needs {
         std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
         nt.v8.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol
     }
 {
-    let (hub, cwd) = move from
-    let done: Result<(), std.sys.IoError> = try run_porter(hub, cwd)
+    let (hub, cwd, alarm) = move from
+    let done: Result<(), std.sys.IoError> = try run_porter(hub, cwd, alarm)
     if done is .Err(e) {
         std.sys.Stdio.eprintln("nosferatab: the drivers can't be reached any more: $e")
         hub.with_mutex({ mut h => h.end() })
@@ -179,7 +188,7 @@ priv fn porter_thread(move from: (std.sync.Shared<std.sync.Mutex<Hub>>, str))
 }
 
 /// Watches the door while lanes work, and sees to it that the browser ends when it should.
-priv fn run_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str)
+priv fn run_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, alarm: i32)
     needs {
         std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
         nt.v8.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol
@@ -187,6 +196,31 @@ priv fn run_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str)
 {
     let bell = std.sys.Poll.open()?
     hang_bell(hub, PORTER, mut bell)?
+    let is_login = hub.with_mutex({ mut h => h.front.server.is_for_person() })
+    keep_door(hub, cwd, mut bell, Patience.new(is_login), alarm)?
+    if alarm >= 0 { std.sys.Poll.deregister(mut bell, alarm)? }
+    // Drivers wait for the process to end, so a script that goes on must not hold it up.
+    let end = std.sys.Clock.now().saturating_add(if is_login { LAST_SAVE_NS } else { LAST_WORDS_NS })
+    let rung: Vec<std.sys.PollEvent> = []
+    while hub.with_mutex({ h => h.seats.any({ s => s.is_running }) }) {
+        let now = std.sys.Clock.now()
+        if now >= end {
+            if is_login { std.sys.Stdio.eprintln("nosferatab: a script of the page didn't stop, so the profile may lack the last second") }
+            std.os.exit(if is_login { 1 } else { 0 })
+        }
+        rung.clear()
+        let _ = std.sys.Poll.wait(mut bell, mut rung, .Some(end - now))?
+    }
+    let _ = try std.sys.Poll.close(mut bell)
+}
+
+priv fn keep_door(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, mut bell: std.sys.Poller, move patience: Patience, alarm: i32)
+    needs {
+        std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Threads
+        nt.v8.Native, nt.tls.Native, nt.guard.Native, HostSymbol, LaneSymbol
+    } fails { std.sys.IoError }
+{
+    if alarm >= 0 { std.sys.Poll.register(mut bell, alarm, std.sys.Token { raw: BELL_ALARM }, std.sys.Interest.of(.Readable))? }
     let rung: Vec<std.sys.PollEvent> = []
     let work = Work { commands: [], ended: [], is_closing: false }
     let (replies, events): (Vec<nt.proto.Reply>, Vec<nt.proto.Event>) = ([], [])
@@ -194,6 +228,15 @@ priv fn run_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str)
         let nap = false
         let needs_threads = false
         let now = std.sys.Clock.now()
+        let is_called_off = false
+        if alarm >= 0 {
+            // What woke the porter apart from this is in the hub.
+            rung.clear()
+            let _ = std.sys.Poll.wait(mut bell, mut rung, .Some(0))?
+            is_called_off = rung.any({ e => e.token.raw == BELL_ALARM })
+        }
+        hub.with_mutex({ mut h => if patience.is_over(h.front.server.is_watched(), now) || is_called_off { h.end() } })
+        let limit = patience.limit(now)
         let door = hub.with_mutex() { mut h =>
             h.meet(PORTER, mut replies, mut events, false, now, mut work)
             needs_threads = !h.wanted.is_empty()
@@ -202,25 +245,16 @@ priv fn run_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str)
         }
         if needs_threads { start_wanted(hub, cwd) }
         match move door {
-            .Some(d) => { let _ = watch_door(hub, PORTER, -1, move d, .None, mut work)? }
+            .Some(d) => { let _ = watch_door(hub, PORTER, alarm, move d, limit, mut work)? }
             .None => {
                 if work.is_closing { break }
                 rung.clear()
-                let _ = std.sys.Poll.wait(mut bell, mut rung, if nap { Option.Some(NAP_NS) } else { .None })?
+                let _ = std.sys.Poll.wait(mut bell, mut rung, if nap { Option.Some(NAP_NS) } else { limit })?
                 let now = std.sys.Clock.now()
                 hub.with_mutex({ mut h => h.rise(PORTER, nap, now, mut work) })
             }
         }
     }
-    // Drivers wait for the process to end, so a script that goes on must not hold it up.
-    let end = std.sys.Clock.now().saturating_add(LAST_WORDS_NS)
-    while hub.with_mutex({ h => h.seats.any({ s => s.is_running }) }) {
-        let now = std.sys.Clock.now()
-        if now >= end { std.os.exit(0) }
-        rung.clear()
-        let _ = std.sys.Poll.wait(mut bell, mut rung, .Some(end - now))?
-    }
-    let _ = try std.sys.Poll.close(mut bell)
 }
 
 /// Lets others wake thread `me` while it isn't at the door.
