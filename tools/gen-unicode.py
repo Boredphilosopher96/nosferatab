@@ -19,9 +19,11 @@ err = ctypes.c_int(0)
 # UProperty and UScriptCode values from unicode/uchar.h and unicode/uscript.h.
 GCB, LB, EAW, BRACKET, INCB = 0x1012, 0x1008, 0x1004, 0x1015, 0x101A
 DEFAULT_IGNORABLE, IDEOGRAPHIC, EXT_PICT = 5, 17, 64
+SOFT_DOTTED, CASED, CASE_IGNORABLE = 27, 49, 50
 COMMON, INHERITED, BOPOMOFO, HAN, HIRAGANA, KATAKANA, LATIN, KANA_HIRA, UNKNOWN = 0, 1, 5, 17, 20, 22, 25, 54, 103
 fn("uscript_getShortName").restype = ctypes.c_char_p
 for name in ("u_charType", "u_hasBinaryProperty", "ubrk_isBoundary"): fn(name).restype = ctypes.c_int8
+fn("u_getCombiningClass").restype = ctypes.c_uint8
 
 def prop(c, p): return fn("u_getIntPropertyValue")(c, p)
 def binary(c, p): return bool(fn("u_hasBinaryProperty")(c, p))
@@ -118,6 +120,11 @@ def record(c):
     r |= likely_script(c) << 36
     r |= (0xD800 <= c <= 0xDFFF) << 37
     r |= (script_of(c) in (COMMON, INHERITED)) << 38
+    r |= binary(c, CASED) << 39
+    r |= binary(c, CASE_IGNORABLE) << 40
+    r |= binary(c, SOFT_DOTTED) << 41
+    ccc = fn("u_getCombiningClass")(c)
+    r |= (2 if ccc == 230 else 1 if ccc else 0) << 42 # combining class: 1 not above, 2 above
     return records.setdefault(r, len(records))
 
 starts, values, pages = [], [], []
