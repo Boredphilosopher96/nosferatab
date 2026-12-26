@@ -39,7 +39,8 @@ enum nt_v8_member_kind {
 /* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
  * has its id in `at` and its generation in `len`; OBJECT has its id in `at` and its interface plus
  * 1 in `len`, or zeros for an object that scripts made. `pad` is 1 for an OBJECT that is a node of
- * another page, and 2 where the member wants a node. */
+ * another page, 2 where the member wants a node, and NT_V8_PROXY for a Proxy. */
+enum { NT_V8_PROXY = 3 };
 typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; } nt_v8_arg;
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;
@@ -136,8 +137,9 @@ NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 /* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
 NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
-// Collects if the heap is large and has grown by half since the last full collection.
-NT_API void nt_v8_tidy(nt_v8_rt *);
+// For a heap that is large and has grown by half since the last time: starts a collection that runs beside
+// scripts, or does all that nt_v8_collect does if `fully`.
+NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
 /* Gives the memory back to the system that malloc keeps after it was freed, if a collection has made V8's
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
@@ -187,6 +189,7 @@ NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
  * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
  * argument. */
 NT_API void nt_v8_share(nt_v8_rt *, uint32_t from, uint32_t to);
+NT_API void nt_v8_bequeath(nt_v8_rt *, uint32_t world);  // what scripts add to its window goes to the world that takes it
 NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
@@ -218,6 +221,12 @@ NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
 NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len); /* (js) */
+/* Compiles a long script on another thread, for nt_v8_run or nt_v8_module with the same text later. `id` is
+ * for nt_v8_is_ahead: 1 while it waits for a thread, 2 while one is at it, 3 when it is done, 0 otherwise.
+ * Whoever runs the script before it is done compiles it here. While it is 2 that would be done twice, so do
+ * something else, or wait here for a moment. */
+NT_API void nt_v8_ahead(nt_v8_rt *, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module);
+NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
 NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */
@@ -420,6 +429,8 @@ NT_API void nt_v8_on_pause(nt_v8_rt *, nt_v8_pause pause);
 NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const uint8_t *json, size_t len); /* (js) */
 /* Before the first world of a document in a frame: its worlds belong to the sessions of the group `root`,
  * which hear of them with the frame's number in `auxData`. */
+// The number that the inspector gave this world, or 0 before anybody inspected.
+NT_API uint32_t nt_v8_inspected_as(nt_v8_rt *, uint32_t world);
 NT_API void nt_v8_inspect_frame(nt_v8_rt *, uint32_t group, uint32_t root, uint32_t frame);
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */

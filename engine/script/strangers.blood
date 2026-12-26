@@ -48,7 +48,12 @@ priv fn stranger_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers,
             let comes_later = if other is .Some(x) { x.host.group > c.host.group } else { true }
             return Js.ret_number(if comes_later { 37.0 } else { 35.0 })
         }
-        IS_EQUAL_NODE | IMPORT_NODE => return copy_call(c, args)
+        IS_EQUAL_NODE | IMPORT_NODE => {
+            let deep = arg_bool(args, 1)
+            if arg(args, 1).kind != OBJECT || op == IS_EQUAL_NODE { return copy_call(c, args, deep, .None) }
+            let .Some((whole, registry)) = read_import_options(c, args) else { return }
+            return copy_call(c, args, whole, registry)
+        }
         _ => {}
     }
     if op >= RANGE_SET_START && op <= RANGE_SELECT_CONTENTS && op != RANGE_COLLAPSE { return range_goes(c, args, text) }
@@ -83,14 +88,14 @@ priv fn refuse_stranger(h: Host) needs { Js } {
 }
 
 /// `importNode` and `isEqualNode`, which look at a copy.
-priv fn copy_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+priv fn copy_call(c: Call, args: [Arg], deep: bool, registry: Option<u32>) needs { Js, nt.text.Shaper } {
     let .Some(from) = Js.home(Value { raw: arg(args, 0).handle }) else { return refuse_stranger(c.host) }
     let is_import = c.op & ~QUICK == IMPORT_NODE
     let packed = from.host.page.with() { mut p =>
         let n = arg_node(p, from.what)
         if is_import && p.doc.kind(n) is .Document | .ShadowRoot | .Free { return Option.None }
         // Documents and shadow roots compare by what is in them, which is enough here: their kind is told apart below.
-        Option.Some((p.doc.kind(n), p.pack(n, if is_import && !arg_bool(args, 1) { .ShallowCopy } else { .Copy })))
+        Option.Some((p.doc.kind(n), p.pack(n, if is_import && !deep { .ShallowCopy } else { .Copy })))
     }
     let .Some(.Some((kind, parcel))) = move packed else {
         return refuse_import(from.host.page.with({ mut p => p.doc.kind(arg_node(p, from.what)) == .ShadowRoot }) == .Some(true))
@@ -100,7 +105,9 @@ priv fn copy_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
         if made.is_empty() { return throw_full() }
         if is_import {
             let own = this_document(p, c)
-            if own == nt.dom.ROOT { p.upgrade_below(made[0].1) }
+            if own != nt.dom.ROOT { p.doc.set_owner(made[0].1, own) }
+            p.import_registries(made[0].1, if registry.is_some() { nt.page.NO_REGISTRY } else { nt.page.GLOBAL_REGISTRY }, own, registry)
+            if own == nt.dom.ROOT || p.doc.has_registries() { p.upgrade_below(made[0].1) }
             return ret_new_in(mut p, c, own, made[0].1)
         }
         let n = arg_node(p, c.this)
@@ -207,7 +214,7 @@ priv fn move_over(c: Call, from: Home, a: Arg) -> Option<Arg> needs { Js, nt.tex
     let there = Call { host: from.host, world: from.world, op: REMOVE, this: from.what }
     let _ = let_focus_go(there, [])
     let was_in = from.host.page.with() { mut p =>
-        if p.owes_frame { p.end_frame() }
+        if p.owes_frame { p.pay_frame() }
         let n = arg_node(p, from.what)
         if n.is_none() || p.doc.node(n).parent.is_none() { return false }
         take_out_for_user(mut p, from.host, n)
@@ -250,17 +257,26 @@ priv fn move_over(c: Call, from: Home, a: Arg) -> Option<Arg> needs { Js, nt.tex
 
 /// Hands the listeners of nodes over. Those of a driver's worlds end.
 priv fn bring_listeners(from: Host, to: Host, nodes: [(nt.base.NodeRef, nt.base.NodeRef)]) needs { Js } {
-    let (old, new) = (main_world(from), main_world(to))
-    for x in nodes {
-        let all = from.realm({ mut r => r.events.take_target(.Node { node: x.0 }) }) ?? []
-        if all.is_empty() { continue }
-        let names = from.page.with({ mut p => [p.names.text(l.name).to_owned() for l in all] }) ?? []
-        let atoms = to.page.with({ mut p => [p.names.intern(n) for n in names] }) ?? []
-        let _ = to.realm() { mut r =>
-            r.events.forget(.Node { node: x.1 })
-            for i in 0..std.num.min(all.len(), atoms.len()) {
-                if all[i].world == old { let _ = r.events.add(.Node { node: x.1 }, Listener { name: atoms[i], world: new, ..all[i] }) }
-            }
+    for x in nodes { take_listeners(to, .Node { node: x.1 }, give_listeners(from, .Node { node: x.0 })) }
+}
+
+/// What listens to a target of a page, by the names of the events, for another page.
+struct Handover { from: World, listeners: Vec<Listener>, names: Vec<str> }
+
+fn give_listeners(from: Host, at: Target) -> Handover {
+    let listeners = from.realm({ mut r => r.events.take_target(at) }) ?? []
+    let names = if listeners.is_empty() { [] } else { from.page.with({ mut p => [p.names.text(l.name).to_owned() for l in listeners] }) ?? [] }
+    Handover { from: main_world(from), listeners, names }
+}
+
+fn take_listeners(to: Host, at: Target, all: Handover) {
+    if all.listeners.is_empty() { return }
+    let world = main_world(to)
+    let atoms = to.page.with({ mut p => [p.names.intern(n) for n in all.names] }) ?? []
+    let _ = to.realm() { mut r =>
+        r.events.forget(at)
+        for i in 0..std.num.min(all.listeners.len(), atoms.len()) {
+            if all.listeners[i].world == all.from { let _ = r.events.add(at, Listener { name: atoms[i], world, ..all.listeners[i] }) }
         }
     }
 }
@@ -268,15 +284,15 @@ priv fn bring_listeners(from: Host, to: Host, nodes: [(nt.base.NodeRef, nt.base.
 /// Custom elements keep the class that they have, and hear that they moved.
 priv fn bring_definitions(from: Host, c: Call, nodes: [(nt.base.NodeRef, nt.base.NodeRef)]) {
     let found = from.page.with() { mut p =>
-        let out: Vec<(nt.base.NodeRef, u32, u32, str, Vec<str>, [bool; 4])> = []
+        let out: Vec<(nt.base.NodeRef, u32, u32, str, str, Vec<str>, u32)> = []
         if !p.has_custom() { return out }
         for x in nodes {
             let .Some(n) = p.doc.resolve(x.0) else { continue }
             if p.doc.node(n).flags & nt.dom.CUSTOM == 0 { continue }
             let .Some(i) = p.custom_of(n) else { continue }
-            let (group, index) = if i >= nt.page.BROUGHT { let b = p.brought[(i - nt.page.BROUGHT).to_u64()]; (b.group, b.index) } else { (from.group, i) }
+            let (group, index) = if i >= nt.page.BROUGHT { let b = p.customs.brought[(i - nt.page.BROUGHT).to_u64()]; (b.group, b.index) } else { (from.group, i) }
             let d = p.custom_def(i)
-            out.push((x.1, group, index, p.names.text(d.name).to_owned(), [p.names.text(a).to_owned() for a in d.observed], [d.connected, d.disconnected, d.adopted, d.is_field]))
+            out.push((x.1, group, index, p.names.text(d.name).to_owned(), p.names.text(d.local).to_owned(), [p.names.text(a).to_owned() for a in d.observed], d.has))
         }
         out
     } ?? []
@@ -286,7 +302,7 @@ priv fn bring_definitions(from: Host, c: Call, nodes: [(nt.base.NodeRef, nt.base
         for x in found {
             let .Some(n) = p.doc.resolve(x.0) else { continue }
             if x.1 == c.host.group { continue }
-            let def = nt.page.CustomName { name: p.names.intern(x.3), observed: [p.names.intern(a) for a in x.4], connected: x.5[0], disconnected: x.5[1], adopted: x.5[2], is_field: x.5[3] }
+            let def = nt.page.CustomName { name: p.names.intern(x.3), local: p.names.intern(x.4), registry: nt.page.GLOBAL_REGISTRY, observed: [p.names.intern(a) for a in x.5], has: x.6 }
             p.bring_custom(n, nt.page.ForeignName { group: x.1, index: x.2, def })
         }
         if p.doc.resolve(nodes[0].1) is .Some(top) { p.tell_adopted(top, .Some(from.group), old, p.doc.handle(nt.dom.ROOT)) }

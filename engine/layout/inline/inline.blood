@@ -40,11 +40,23 @@ pub struct LineSpace {
     /// Where the line starts that [[TRIM_END]] is about, once that is known. Until then it is the line
     /// that ends the content.
     pub forced_end: Option<LineCursor> = .None
+    /// Room above that annotations and marks may take, or below 0 how far those of the text before stick out.
+    pub annotation: nt.base.Lu = nt.base.Lu { raw: 0 }
+    /// The document has annotations.
+    pub is_annotated: bool = false
 }
 
 /// How far a block's inline content is laid out. Only inline layout looks inside.
 @derive(Copy, Eq, Show)
-pub struct LineCursor { pub item: u32, pub byte: u32, pub line: u32 }
+pub struct LineCursor {
+    pub item: u32
+    pub byte: u32
+    pub line: u32
+    /// The next line starts within a base that has an annotation.
+    pub ruby: Option<RubyBreak> = .None
+    /// The scale that all lines share with `text-fit`, once it is known.
+    pub fit: f32 = 0.0
+}
 pub fn LineCursor.start() -> LineCursor { LineCursor { item: 0, byte: 0, line: 0 } }
 
 @derive(Copy, Eq, Show)
@@ -73,6 +85,11 @@ pub struct LinesOut {
     pub trimmed: u8 = 0
     /// Where the last line box starts.
     pub last_line: Option<LineCursor> = .None
+    /// Room below the last line's text that annotations may take, or below 0 how far its own annotations stick out.
+    /// They are part of `height`.
+    pub annotation: nt.base.Lu = nt.base.Lu { raw: 0 }
+    /// The first line went below floats that left no room at the top.
+    pub is_lower: bool = false
 }
 
 /// `text-align` as an offset from the left of the room. Ports LineOffsetForTextAlign.
@@ -186,7 +203,7 @@ pub fn layout_lines(mut w: Work, input: Input, container: BoxId, space: LineSpac
         if out.block.is_none() && out.cut.is_none() && !out.is_empty && out.cursor.item.to_u64() < s.p.items.len() {
             let below = LineSpace {
                 flow: nt.base.Point { x: space.flow.x, y: space.flow.y.add(out.height) }, inside: nt.base.Point { x: space.inside.x, y: space.inside.y.add(out.height) }
-                needs_line: false, trims: space.trims & ~out.trimmed, ..space
+                needs_line: false, annotation: out.annotation, trims: space.trims & ~out.trimmed, ..space
             }
             out = out.then(lines(mut w, input, container, below, out.cursor, .Rest, input.boxes.get(container).style, s, mut breaks, mut b[0], mut m[0]))
         }
@@ -214,24 +231,31 @@ priv fn LinesOut.then(a: LinesOut, b: LinesOut) -> LinesOut {
         last_baseline: if b.last_baseline.is_some() { add_to(b.last_baseline, a.height) } else { a.last_baseline }
         is_empty: a.is_empty && b.is_empty
         clamped: if a.clamped.is_some() { a.clamped } else { add_to(b.clamped, a.height) }
-        floats: a.floats | b.floats, block: b.block, block_shift: b.block_shift, cursor: b.cursor, cut: b.cut
+        floats: a.floats | b.floats, block: b.block, block_shift: b.block_shift, cursor: b.cursor, cut: b.cut, annotation: if b.is_empty { a.annotation } else { b.annotation }
         trimmed: a.trimmed | b.trimmed, last_line: if b.last_line.is_some() { b.last_line } else { a.last_line }
+        is_lower: if a.is_empty { b.is_lower } else { a.is_lower }
     }
 }
 
 priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, from: LineCursor, which: Which, own: nt.base.StyleId, s: Prepared, mut breaks: nt.text.LineBreaks, mut b: LineBreaker, mut m: LineMaker) -> LinesOut needs { nt.text.Shaper } {
     let zero = nt.base.Lu.zero()
     let style = input.boxes.get(container).style
-    let root = w.inlines.looks.find(input.styles, mut w.text, own)
+    let root = if s.p.letter != 0 { s.p.letter - 1 } else { w.inlines.looks.find(input.styles, mut w.text, own) }
     let text = input.styles.text_of(style)
     // Limited quirks keep the old line heights too.
     let quirks = input.doc.mode() != .NoQuirks
     let last_look = b.look_now()
+    let from = from
+    let fit: Option<TextFit> = if s.p.letter != 0 { .None } else { TextFit.of(input.styles, style, s) }
+    if from.fit == 0.0 && fit is .Some(f) && f.is_consistent() { from.fit = f.of_block(mut w, input, container, space, root, s, mut breaks, mut b, mut m) }
     b.reset(.Content, container, space, root, w.inlines.looks.at(root).rtl, quirks, which == .First)
+    // The text of a letter never wraps.
+    b.is_whole = s.p.letter != 0
     std.mem.swap(mut b.breaks, mut breaks)
     b.set_align(text)
     m.reset(w.inlines.looks.at(root), space, quirks, input.styles.box_of(style).display.is_list_item())
     m.is_first = which == .First
+    m.fits = fit.is_some()
     let count = s.p.items.len()
     if from.item.to_u64() < count && from.item > 0 {
         let next = s.p.items[from.item.to_u64()]
@@ -246,6 +270,7 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
     let first: Option<nt.base.Lu> = .None
     let last: Option<nt.base.Lu> = .None
     let empty = true
+    let is_lower = false
     let clamped: Option<nt.base.Lu> = .None
     let block = BoxId.none()
     let block_shift = zero
@@ -255,13 +280,21 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
     let cut: Option<LineCut> = .None
     let indents = indent_of(input, container, space.width)
     let is_start = is_first_text(input, container)
-    let plan = if which == .All { Plan.new(input, style, s, w.inlines.looks) } else { Plan.greedy() }
+    let marked = has_marks(w.inlines.looks, s.p, root)
+    let plan = if which == .All || s.p.has_ruby { Plan.new(input, style, s, w.inlines.looks) } else { Plan.greedy() }
+    if s.p.has_ruby {
+        b.keeps_ruby = !plan.is_greedy()
+        if which != .All { plan = Plan.greedy() }
+    }
+    let annotation = space.annotation
+    // The upper side of a line comes last.
+    let flips = input.boxes.inside(container) == .VerticalLr
     while at.item.to_u64() < count || space.needs_line && empty {
         if at.item.to_u64() < count && s.p.items[at.item.to_u64()].kind == .BlockInside {
             let next = s.p.items[at.item.to_u64()]
             block = next.box
             block_shift = m.shift_of_block(input, w.inlines.looks, s.p, container, block)
-            at = LineCursor { item: at.item + 1, byte: next.end, line: at.line }
+            at = LineCursor { item: at.item + 1, byte: next.end, line: at.line, fit: at.fit }
             break
         }
         let placed = w.begin()
@@ -273,19 +306,41 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
         let room = w.floats.find(start, space.width, text.rtl, nt.base.Size { w: zero, h: zero })
         let height = Height { over: zero, under: zero }
         let shown = false
+        // How far annotations move the line down, and how far they stick out below it.
+        let push = zero
+        let beyond = zero
+        let next_annotation = zero
+        // Room between the floats that an initial letter needs.
+        let letter = LetterPlace { push: zero, top: zero, bottom: zero }
         m.save()
         while true {
             if !plan.is_greedy() { room = plan.prepare(mut b, s, mut w, input, at, room, start, space.width, indents, is_first) }
             b.begin(w.inlines.looks, at.item, at.byte, room, w.floats.is_last(room), indent)
             if !plan.is_greedy() { plan.apply(mut b) }
+            b.ruby = at.ruby
             b.next_line(s, mut w, input)
             shown = b.makes_line() || space.needs_line && empty && b.item.to_u64() >= count
             // Floats within the line shrink its room, but which room it gets was decided before them.
             room = b.opening
             let narrow = b.has_overflow && (b.makes_line() || b.placed_floats == 0) && room.width().raw < space.width.raw && w.inlines.looks.at(root).wraps()
             if !narrow || b.opening_is_last {
+                if fit is .Some(f) { m.scale = if f.is_consistent() { at.fit } else { f.of_line(b, s, w.inlines.looks) } }
                 height = m.build(b, s, w, input, !shown)
-                if !shown || b.opening_is_last || height.tall().raw <= room.bottom.sub(room.top).raw { break }
+                // The last line may hold a box with marks of its own.
+                if shown && (s.p.has_ruby || marked || b.last_line && (space.is_annotated || w.inlines.looks.has_marks)) {
+                    let notes = if m.has_notes() { m.place_notes(b, s, w, input, height) } else { zero_height() }
+                    let around = m.note_room(b, s, w, input, height, notes, flips)
+                    push = around.shift(annotation)
+                    beyond = around.under
+                    next_annotation = around.below()
+                }
+                let high = height.tall().add(push).add(beyond)
+                if m.letter != 0 && shown {
+                    letter = m.place_letter(input, w, s, height, push, flips)
+                    push = letter.push
+                    high = high.max(letter.bottom.sub(letter.top))
+                }
+                if !shown || b.opening_is_last || high.raw <= room.bottom.sub(room.top).raw { break }
             }
             // Too wide or too tall for the room between the floats. Try the next one.
             b.undo_floats(mut w)
@@ -295,9 +350,17 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
         }
         if !plan.is_greedy() { plan.did_line(b.last_line) }
         let Hang { width: hang, end: solid } = b.hang(s, w.inlines.looks)
+        if s.p.letter != 0 && shown {
+            let plain = w.inlines.looks.find(input.styles, mut w.text, own)
+            height = m.fit_letter(s, w, font_height(w.inlines.looks.at(plain)))
+            b.position = letter_width(b, s, w, indent).add(hang)
+        }
+        b.position = b.position.add(m.grown)
         let spare = b.room.width().sub(b.position.sub(hang))
         let align = align_of(text, b.last_line)
-        if align == .Justify && !m.justify(b, s, w.inlines.looks, spare, solid) { align = .Start }
+        let is_justified = align == .Justify
+        if is_justified && !m.justify(b, s, w.inlines.looks, spare, solid) { align = .Start }
+        if m.has_notes() { m.align_notes(b, s, w.inlines.looks, input, if is_justified || b.last_line && text.align == .Justify { .Some((b.room.width(), is_justified)) } else { .None }) }
         let mark = w.begin()
         let from = if b.line_rtl { zero.sub(hang) } else { zero }
         // The last line before -webkit-line-clamp cuts always gets its ellipsis.
@@ -305,34 +368,49 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
         let end = if shown && (ends_here || cuts && b.has_overflow) { m.write_cut(b, s, mut w, input, from, height.over, container, b.room.width().sub(indent), hang, ends_here, !ends_here && cuts_middle(input, container)) }
             else { m.write(b, s, mut w, input, from, height.over) }
         // Ports ApplyTextBoxTrim. The line box keeps its size, but sits higher or lets the next one in.
-        let above = zero
-        let below = zero
+        let cut_above = zero
+        let cut_below = zero
         if shown && trims != 0 {
-            let edge = w.inlines.looks.at(root).edge
-            if trims & TRIM_START != 0 && is_first { above = edge.over.sub(height.over) }
+            let edge = w.inlines.looks.at(root).scaled(input.styles, m.scale).edge
+            // What comes first and last down the page.
+            let (at_over, at_under) = (height.over.sub(edge.over), height.under.sub(edge.under))
+            if trims & TRIM_START != 0 && is_first {
+                cut_above = zero.sub(if flips { at_under } else { at_over })
+                // Annotations and initial letters may reach into what is above.
+                letter = LetterPlace { push: zero, top: letter.top.sub(push), bottom: letter.bottom.sub(push) }
+                push = zero
+            }
             let is_last = trims & TRIM_END != 0 && (b.item.to_u64() >= count || space.forced_end is .Some(f) && f.item == at.item && f.byte == at.byte)
             if is_last || trims & TRIM_CLAMPED != 0 && ends_here {
-                below = height.under.sub(edge.under)
+                cut_below = if flips { at_over } else { at_under }
                 trims = trims & ~(TRIM_END | TRIM_CLAMPED)
             }
             trims = trims & ~TRIM_START
         }
         if shown { last_line = .Some(at) }
-        let bottom = if shown { b.room.top.add(above).add(height.tall()).sub(below) } else { top }
+        let line_top = if shown { b.room.top.add(push).add(cut_above) } else { top }
+        let bottom = if shown { line_top.add(height.tall()).sub(cut_below) } else { top }
         if shown || w.begin() > mark || m.has_absent() {
             let content = zero.max(if b.line_rtl { end } else { end.sub(hang) })
             let offset = if align == .Justify && spare.raw > 0 { zero } else { align_offset(align, b.line_rtl, spare) }
             if !b.line_rtl { offset = offset.add(indent) }
             let place = nt.base.Point {
                 x: space.inside.x.add(b.room.left.sub(space.flow.x)).add(offset)
-                y: space.inside.y.add((if shown { b.room.top.add(above) } else { top }).sub(space.flow.y))
+                y: space.inside.y.add(line_top.sub(space.flow.y))
+            }
+            if m.letter != 0 && shown {
+                let x = b.room.left.add(offset).add(m.letter_x)
+                let wide = w.item(m.bits[(m.letter - 1).to_u64()].result).size.w
+                let sides = m.letter_margin
+                let left = if b.line_rtl { x.add(wide).add(sides.right).sub(zero.max(wide.add(sides.left).add(sides.right))) } else { x.sub(sides.left) }
+                w.floats.add_letter(left, b.room.top.add(letter.top), left.add(zero.max(wide.add(sides.left).add(sides.right))), b.room.top.add(letter.bottom), !b.line_rtl, if b.item.to_u64() >= count { .None } else { .Some(bottom) })
             }
             let line = Item.new(.Line, BoxId.none(), nt.base.Size { w: content, h: height.tall() })
             if shown {
                 line.first_baseline = .Some(height.over)
                 line.last_baseline = .Some(height.over)
                 // In `vertical-lr` the upper side of a line is the one that comes last.
-                let ascent = if input.boxes.inside(container) == .VerticalLr { height.under } else { height.over }
+                let ascent = if flips { height.under } else { height.over }
                 let baseline = place.y.sub(space.inside.y).add(ascent)
                 if !w.floats.is_clamped() {
                     if first.is_none() { first = .Some(baseline) }
@@ -349,46 +427,61 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
                 w.put(result, place)
             }
             if m.place_absent(mut w, input, b.line_rtl, place, space.inside.x, height.tall()) { b.placed_floats = b.placed_floats | INLINE_POSITIONED }
+            if m.has_notes() && m.place_absent_notes(mut w, input, b.line_rtl, place, space.inside.x, height.tall()) { b.placed_floats = b.placed_floats | INLINE_POSITIONED }
         }
         if shown && w.strip.is_on && w.strip.ends_with(input, container, before, b.room.top, height.tall()) { break }
         let had_line = !empty
         if shown {
+            if empty { is_lower = b.room.top.raw > space.flow.y.raw }
             empty = false
+            annotation = next_annotation
             w.floats.count_line()
         }
-        top = bottom
-        // Floats that did not fit beside the text go below it, in the order that the line shows.
+        top = bottom.add(beyond)
+        // Floats that did not fit beside the text go below it, in the order that the line shows. They
+        // take no notice of its marks.
         let below_line = if shown { b.room.top.add(height.tall()) } else { top }
         let late = w.begin()
         for i in 0..m.count() {
             let .Some(found) = m.float_at(i) else { continue }
-            let .Some(at) = b.piece_of(found) else { continue }
-            let piece = b.pieces[at]
-            let item = s.p.items[piece.item.to_u64()]
-            if !piece.placed && piece.item >= b.leading {
+            let item = s.p.items[found.to_u64()]
+            let is_placed = if b.piece_of(found) is .Some(at) { b.pieces[at].placed } else { !s.p.has_ruby }
+            if !is_placed && found >= b.leading {
                 let side = place_line_float(mut w, input, container, item.box, b.float_space(below_line))
                 b.placed_floats = b.placed_floats | side
             }
         }
-        if above.raw != 0 {
+        if m.has_notes() {
+            let floats: Vec<u32> = []
+            m.note_floats(mut floats)
+            for found in floats {
+                let side = place_line_float(mut w, input, container, s.p.items[found.to_u64()].box, b.float_space(below_line))
+                b.placed_floats = b.placed_floats | side
+            }
+        }
+        if cut_above.raw != 0 {
             // Floats of the line show where it went, but leave the room they took before.
-            w.shift(late, above)
-            for i in placed..mark { w.open[i].at.y = w.open[i].at.y.add(above) }
+            w.shift(late, cut_above)
+            for i in placed..mark { w.open[i].at.y = w.open[i].at.y.add(cut_above) }
         }
         if b.pieces.len() > 0 {
             let item = s.p.items[b.pieces[b.pieces.len() - 1].item.to_u64()]
             if item.kind == .NewLine && input.boxes.get(item.box).kind == .Break {
-                top = top.max(w.floats.clearance(clear_of(input, style, input.boxes.get(item.box).style)))
+                let end = top.sub(beyond)
+                let clear = w.floats.clearance(clear_of(input, style, input.boxes.get(item.box).style))
+                // Only what the annotation needs beyond that may still go away.
+                if annotation.raw < 0 { annotation = zero.min(end.max(clear).sub(top)) }
+                top = top.max(clear)
             }
         }
-        if shown && !had_line && space.needs_line && space.trims & TRIM_START == 0 && space.least_ascent.raw > height.over.raw {
+        if shown && !had_line && space.needs_line && space.trims & TRIM_START == 0 && space.least_ascent.raw > height.over.add(push).raw {
             // A list marker with a higher baseline pushes the first line down, and what is in it.
             // The room that floats take from later lines stays where it was.
-            let push = space.least_ascent.sub(height.over)
-            w.shift(placed, push)
-            top = top.add(push)
-            first = add_to(first, push)
-            last = add_to(last, push)
+            let by = space.least_ascent.sub(height.over).sub(push)
+            w.shift(placed, by)
+            top = top.add(by)
+            first = add_to(first, by)
+            last = add_to(last, by)
         }
         if clamped.is_none() && w.floats.is_clamped() { clamped = .Some(top.sub(space.flow.y)) }
         if b.item == at.item && b.byte == at.byte && at.item.to_u64() < count {
@@ -396,8 +489,9 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
             w.ledger.note(.Layout, .Visual, "layout.inline.stuck", nt.base.NodeId.none())
             b.item += 1
             b.byte = s.p.items[at.item.to_u64()].end
+            b.ruby = .None
         }
-        at = LineCursor { item: b.item, byte: b.byte, line: at.line + (if shown { 1 } else { 0 }) }
+        at = LineCursor { item: b.item, byte: b.byte, line: at.line + (if shown { 1 } else { 0 }), ruby: b.ruby, fit: at.fit }
         if shown && which == .First { break }
     }
     // After the first line alone, more lines decide where to cut, unless it is over already.
@@ -426,7 +520,7 @@ priv fn lines(mut w: Work, input: Input, container: BoxId, space: LineSpace, fro
     std.mem.swap(mut b.breaks, mut breaks)
     LinesOut {
         height: top.sub(space.flow.y), first_baseline: first, last_baseline: last, is_empty: empty, clamped
-        floats: b.placed_floats, block, block_shift, cursor: at, cut, trimmed: space.trims & ~trims, last_line
+        floats: b.placed_floats, block, block_shift, cursor: at, cut, annotation, is_lower, trimmed: space.trims & ~trims, last_line
     }
 }
 
@@ -470,16 +564,18 @@ priv fn least_and_most(
 priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, percent_block: Option<nt.base.Lu>, floats: nt.base.Lu, own: nt.base.StyleId, s: Prepared, mut breaks: nt.text.LineBreaks, mut b: LineBreaker) -> nt.base.Lu needs { nt.text.Shaper } {
     let zero = nt.base.Lu.zero()
     let style = input.boxes.get(container).style
-    let root = w.inlines.looks.find(input.styles, mut w.text, own)
+    let root = if s.p.letter != 0 { s.p.letter - 1 } else { w.inlines.looks.find(input.styles, mut w.text, own) }
     let space = LineSpace {
         width: zero, flow: nt.base.Point { x: zero, y: zero }, inside: nt.base.Point { x: zero, y: zero }, least_ascent: zero, needs_line: false, percent_block
     }
     let quirks = input.doc.mode() != .NoQuirks
     b.reset(mode, container, space, root, w.inlines.looks.at(root).rtl, quirks, own != style)
+    b.is_whole = s.p.letter != 0
     std.mem.swap(mut b.breaks, mut breaks)
+    if s.p.has_ruby { b.keeps_ruby = !Plan.new(input, style, s, w.inlines.looks).is_greedy() }
     // One less than the largest length, so that the epsilon does not overflow.
     let right = if mode == .Max { nt.base.Lu { raw: FAR.raw - 1 } } else { zero }
-    let room = Opening { left: zero, top: zero, right, bottom: FAR, is_closed: false }
+    let room = Opening { left: zero, top: zero, right, bottom: FAR, is_closed: false, from: zero }
     let best = zero
     let beside = floats
     let item: u32 = 0
@@ -501,6 +597,7 @@ priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, per
         b.next_line(s, mut w, input)
         // Spaces that hang count too. The least width has none, since they are measured as zero for it.
         let line = if mode == .Max { b.position.max(zero) } else { b.position }
+        if s.p.letter != 0 { line = letter_width(b, s, w, b.indent) }
         let previous = nt.style.Float.None
         for i in 0..b.pieces.len() {
             let piece = s.p.items[b.pieces[i].item.to_u64()]
@@ -529,6 +626,7 @@ priv fn widest(mut w: Work, input: Input, container: BoxId, mode: BreakMode, per
         if b.item == item && b.byte == byte {
             b.item += 1
             b.byte = next.end
+            b.ruby = .None
         }
         item = b.item
         byte = b.byte

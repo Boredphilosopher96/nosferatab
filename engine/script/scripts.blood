@@ -169,7 +169,7 @@ priv fn prepare(mut p: nt.page.Page, mut l: Loader, node: nt.base.NodeRef, by_pa
     }
     let trimmed = source.trim()
     if trimmed.is_empty() { return .Bad }
-    let .Some(url) = nt.net.Url.parse(trimmed, .Some(p.base_url.clone())) else { return .Bad }
+    let .Some(url) = p.link(trimmed) else { return .Bad }
     let href = url.href()
     let integrity = attribute(p, n, nt.base.names.INTEGRITY)
     if kind == .Module { return .Module { node, start: ModuleStart { source: .None, url: if url.credentials == p.url.credentials { url.shown() } else { href }, line: 1, fetch, integrity }, order } }
@@ -291,6 +291,33 @@ fn script_text(b: [u8]) -> str {
     std.text.from_utf8_lossy(b[from..])
 }
 
+/// How long a page waits at a time for the thread that compiles the next script, in microseconds. More files
+/// may arrive meanwhile.
+priv const COMPILE_STEP: u32 = 300
+
+/// Lets other threads compile the scripts that arrived, while this one takes in the next files. Pages come
+/// in many parts, and one thread would compile them one after the other.
+priv fn compile_ahead(h: Host, later: [nt.page.Task]) needs { Js } {
+    for t in later {
+        let .Loaded { id, head: .Some(head), bytes, ok: true, .. } = t else { continue }
+        if !nt.page.is_script_type(head.mime()) { continue }
+        let found = h.realm() { mut r =>
+            for m in r.modules.rows { if m.state == .Loading && m.request == id { return if m.kind.is_empty() { Option.Some((m.base.href(), true)) } else { Option.None } } }
+            if r.loader.blocking is .Some(w) && w.id == id { return Option.Some((w.script.url.clone(), false)) }
+            for w in r.loader.waiting { if w.id == id { return Option.Some((w.script.url.clone(), false)) } }
+            Option.None
+        }
+        let .Some(.Some((url, is_module))) = move found else { continue }
+        Js.compile_ahead(id.raw.to_u64(), script_text(bytes), url, is_module)
+    }
+}
+
+/// Whether the next task is a script that another thread still compiles.
+priv fn waits_for_compiler(h: Host, wait_us: u32) -> bool needs { Js } {
+    let next = h.realm({ mut r => match r.jobs.get(0) { .Some(.Page { task: .Loaded { id, .. } }) => Option.Some(id.raw.to_u64()), _ => Option.None } }) ?? .None
+    match next { .Some(id) => Js.is_compiling(id, wait_us), .None => false }
+}
+
 /// The answer to a request, if it was for a script.
 priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, answer: Option<ScriptAnswer>) needs { Js } {
     if worker_loaded(h, id, answer) { return }
@@ -409,18 +436,21 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 }
                 some
             }
-            if open || waiting == .Some(true) || subframes_are_loading(h) { return false }
+            if open || waiting == .Some(true) || subframes_are_loading(h) || waits_for_letters(h) { return false }
             let _ = h.realm({ mut r => r.loader.phase = .Done })
             // Not after a script has scrolled: ElementFragmentAnchor::DidScroll.
-            if !go_back_to_place(h, true) { go_to_fragment(h, h.page.with({ mut p => p.window().y == 0.0 }) == .Some(true)) }
+            if !go_back_to_place(h, true) { let _ = go_to_fragment(h, h.page.with({ mut p => p.window().y == 0.0 }) == .Some(true)) }
             reach(h, .LoadStart)
             reach(h, .Paint)
             set_ready(h, .Complete)
             load_drawings(h)
             let _ = fire(h, .Window, EVENT, nt.base.names.LOAD, Init {})
             reach(h, .LoadEnd)
+            tell_frame_loaded(h)
+            if is_gone(h) { return true }
             let _ = fire(h, .Window, PAGE_TRANSITION_EVENT, nt.base.names.PAGESHOW, Init { bubbles: true, cancelable: true })
             let _ = h.with_web({ mut w => w.history.shown = true })
+            start_refresh(h)
             true
         }
     }
@@ -476,6 +506,8 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
         checkpoint(h)
         match progress {
             .NeedInput => return false
+            .Custom => make_parsed(h, false)
+            .Placed => {}
             .Parsed => {
                 let _ = h.realm({ mut r => r.loader.phase = .Deferred })
                 reach(h, .Parsed)
@@ -565,6 +597,12 @@ priv fn advance_deferred(h: Host) -> bool needs { Js, nt.text.Shaper } {
             reach(h, .ContentStart)
             let _ = fire(h, .Node { node }, EVENT, nt.base.names.DOMCONTENT_LOADED, Init { bubbles: true })
             reach(h, .ContentEnd)
+            // Document::FinishedParsing brings the styles up to date here, so what `load` changes can move.
+            // Only the text of the sheets tells whether something can.
+            let _ = h.page.with() { mut p =>
+                p.read_sheets()
+                p.owe_frame()
+            }
         }
         // Document::FinishedParsing: what `load` changes can start transitions.
         let _ = h.page.with({ mut p => if p.styles.can_move() { p.settle_styles() } })
@@ -653,8 +691,12 @@ pub fn write_document(c: Call, text: view str) needs { Js, nt.text.Shaper } {
     let got = h.page.with({ mut p => p.write(text) })
     while true {
         settle_page(h)
-        let .Some(.Script { node, line }) = got else { return }
-        if !run_parsed(h, node, line, true) { return }
+        match got {
+            .Some(.Script { node, line }) => if !run_parsed(h, node, line, true) { return }
+            .Some(.Custom) => make_parsed(h, true)
+            .Some(.Placed) => {}
+            _ => { return }
+        }
         got = h.page.with({ mut p => p.advance() })
     }
 }
@@ -713,8 +755,9 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
             p.begin(u, bytes, charset)
             p.reached(.Began)
         }
+        p.owes_frame = false
         let tab = p.tab
-        let origin = origin_of(p.asker())
+        let origin = storage_key(p)
         let _ = p.store.with({ mut s => s.enter(tab, origin) })
         nt.page.call_waiting(p.store)
     }

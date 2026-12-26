@@ -137,6 +137,13 @@ NT_API void nt_sk_canvas_ink(const uint8_t *list, size_t len, float *out, size_t
  * `cap`, only the start was written. 0 is a failure. */
 NT_API size_t nt_sk_png(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height, uint32_t stride, int32_t level, uint8_t *out, size_t cap);
 
+/* zlib. `format` is 0 gzip, 1 zlib or 2 neither. All state is in `room`, which may not move, and which nobody
+ * has to close. 256 kB and some are needed to compress, and 64 kB to decompress. 0 is a failure. */
+NT_API int32_t nt_sk_zip_open(uint8_t *room, size_t len, uint32_t format, uint32_t opens);
+/* Takes some of `data` and writes some of the answer: `told` gets how much of each. Answers 1 at the end
+ * of what was compressed, 0 before it, and -1 for bad data, with the reason in `out`. */
+NT_API int32_t nt_sk_zip_feed(uint8_t *room, size_t len, const uint8_t *data, size_t size, uint32_t ends, uint8_t *out, size_t cap, uint64_t *told, size_t numbers);
+
 #ifdef __cplusplus
 }
 #endif
