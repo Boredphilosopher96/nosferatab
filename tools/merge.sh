@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # The only way to merge a pull request. Run it on the pull request's branch with everything committed:
 #
-#   tools/merge.sh [--squash] [--mac-tested COMMIT] [--direct | --queue]
-#
-# For now --direct is the default, by Sam's decision (AGENTS.md). What follows describes --queue.
+#   tools/merge.sh [--squash] [--mac-tested COMMIT] [--direct]
 #
 # It pushes the branch, waits until its checks are green, puts the pull request in the merge queue (the
 # label "queue") and waits until it is merged or dropped. The queue is .github/workflows/queue.yml: it
@@ -15,7 +13,7 @@
 # the same, so merging main into the branch doesn't lose the pass. The merge message records it. A macOS
 # job that failed always stops the merge, also on an earlier commit when macOS has not passed since.
 #
-# --direct merges without the queue. It is for a queue that is broken, for a broken main, and for changes
+# --direct merges without the queue, and so spoils the round that the queue is testing. It is for a queue that is broken, for a broken main, and for changes
 # to the queue itself, and only when the coordinator says so. It tests the branch with the newest main in
 # a separate checkout here, merges, and waits until Linux is green on main.
 #
@@ -29,13 +27,12 @@ export PATH="$HOME/.local/blood:$PATH"
 stop() { echo "merge: $*" >&2; exit 1; }
 say() { echo "merge: $*" >&2; }
 
-# Direct by default until everyone moves to the queue at once: a direct merge spoils the queue's round.
-method=merge mac='' direct=1
+method=merge mac='' direct=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --squash) method=squash; shift ;;
     --direct) direct=1; shift ;;
-    --queue) direct=''; shift ;;
+    --queue) shift ;; # What happens anyway.
     --mac-tested) mac=${2:?name the commit that passed on the Mac}; shift 2 ;;
     *) stop "unknown option $1" ;;
   esac
