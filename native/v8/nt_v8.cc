@@ -2007,6 +2007,12 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
     v8::HandleScope hs(rt->iso);
     Local<v8::Context> cx = w->context.Get(rt->iso);
     Local<v8::Object> g = cx->Global();
+    // Every page that runs a script has a document, so its prototypes come along. Those of elements would
+    // make each copy larger, also for pages that have no use for them.
+    for (size_t i = 0; i < rt->interfaces.size(); i++) {
+      Local<v8::Function> made;
+      if (rt->interfaces[i].name == "HTMLDocument" && !template_of(rt, i)->GetFunction(cx).ToLocal(&made)) nt_die("no prototypes for the document");
+    }
     if (is_wrapper(g)) identify(rt, g, nullptr);
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), nullptr);
