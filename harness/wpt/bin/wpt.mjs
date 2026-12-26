@@ -21,7 +21,7 @@ const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
   expect                add what now passes to expected.json, from the last runs
 
   --jobs N              how many tests at once (default: twice the processor's cores)
-  --seconds N           time limit of an ordinary test (default 5; 11 for Chromium)
+  --seconds N           time limit of an ordinary test (default 5, then 11 for what was stopped; 11 for Chromium)
   --memory N            most MB that a test may use (default 1024)
   --out DIR             where results go (default harness/out/wpt)
   --match TEXT          only tests whose URL contains the text
@@ -81,7 +81,14 @@ else if (command === 'run') {
   const name = opt.chromium ? 'chromium' : 'nosferatab';
   // Only what Chromium passes counts, so the rest need not run when that is known.
   const theirs = opt.chromium ? {} : load('chromium');
-  const results = await run(pick(listTests(dirs, opt.https)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length), name);
+  const tests = pick(listTests(dirs, opt.https)).filter((t) => !theirs[t.url] || passes(theirs[t.url]).length);
+  const results = await run(tests, name);
+  // Most of what is stopped would hang for ever. The rest gets the time that Chromium had.
+  const stopped = tests.filter((t) => results[t.url]?.status === 'TIMEOUT' && theirs[t.url] && theirs[t.url].status !== 'TIMEOUT');
+  if (!opt.seconds && stopped.length) {
+    opt.seconds = '11';
+    Object.assign(results, await run(stopped, name));
+  }
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(file(name), JSON.stringify({ ...load(name), ...results }));
 } else if (command === 'table' || command === 'failures') {
