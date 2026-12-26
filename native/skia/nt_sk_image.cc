@@ -413,13 +413,13 @@ sk_sp<SkImage> picture_of(uint32_t id) {
 void prepare_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect &to, uint32_t sampling) {
   if (!canvas.quickReject(to)) ready_for(id, from, SkMatrix::Concat(canvas.getTotalMatrix(), SkMatrix::RectToRect(from, to)), sampling, false, true);
 }
-void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+void prepare_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (canvas.quickReject(target.rect()) || !(scale.x() > 0) || !(scale.y() > 0)) return;
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());
-  // Copies with room between them are drawn from all pixels.
+  // Copies of a part, or with room between them, are drawn from all pixels.
   constexpr float kAll = 1 << 30;
-  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() ? sampling : 0, true, true);
+  ready_for(id, {0, 0, kAll, kAll}, SkMatrix::Concat(canvas.getTotalMatrix(), local), room.isZero() && part.isEmpty() ? sampling : 0, true, true);
 }
 
 // As cc's DrawImageRectOp::RasterWithFlags.
@@ -454,18 +454,20 @@ void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect 
 }
 
 // As Image::DrawPattern.
-void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room) {
+void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const SkRRect &target, SkPoint first, SkVector scale, SkVector room, const SkRect &part) {
   if (!(scale.x() > 0) || !(scale.y() > 0) || !(room.x() >= 0) || !(room.y() >= 0)) return;
   SkISize size;
   SkEncodedOrigin turn;
   if (!find(id, &size, &turn)) return;
   SkRect whole = SkRect::Make(size), dest = target.rect();
+  if (!part.isEmpty() && !whole.intersect(SkRect::Make(part.roundOut()))) return;
+  bool is_whole = whole == SkRect::Make(size);
   SkMatrix local = SkMatrix::Translate(first.x(), first.y());
   local.preScale(scale.x(), scale.y());
   float right = first.x() + whole.width() * scale.x() + room.x(), bottom = first.y() + whole.height() * scale.y() + room.y();
   SkTileMode across = dest.left() >= first.x() && dest.right() <= right ? SkTileMode::kClamp : SkTileMode::kRepeat;
   SkTileMode down = dest.top() >= first.y() && dest.bottom() <= bottom ? SkTileMode::kClamp : SkTileMode::kRepeat;
-  if (room.isZero()) {
+  if (room.isZero() && is_whole) {
     auto r = ready_for(id, whole, SkMatrix::Concat(canvas.getTotalMatrix(), local), sampling, true);
     if (!r) return;
     local.preScale(1 / r->scale.x(), 1 / r->scale.y());
@@ -486,7 +488,7 @@ void draw_image_tiles(SkCanvas &canvas, uint32_t id, uint32_t sampling, const Sk
   }
   SkRect tile = SkRect::MakeWH(whole.width() + room.x() / scale.x(), whole.height() + room.y() / scale.y());
   SkPictureRecorder recorder;
-  recorder.beginRecording(tile)->drawImageRect(image.get(), whole, whole, how, &paint, SkCanvas::kFast_SrcRectConstraint);
+  recorder.beginRecording(tile)->drawImageRect(image.get(), whole, SkRect::MakeWH(whole.width(), whole.height()), how, &paint, is_whole ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
   paint.setShader(recorder.finishRecordingAsPicture()->makeShader(across, down, SkFilterMode::kLinear, &local, &tile));
   if (paint.getShader()) canvas.drawRRect(target, paint);
 }

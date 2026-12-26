@@ -106,6 +106,10 @@ pub struct Page {
     priv unfinished: Vec<nt.base.NodeId>
     priv pending: Vec<Pending>
     pub images: nt.image.Images
+    /// How its SVG files look at the sizes they are shown at.
+    priv files: nt.paint.SvgFiles
+    /// Boxes inside `svg` elements, by node, once [[Page.find_boxes]] has looked.
+    priv svg_boxes: Option<std.Map<u32, nt.paint.SvgBox>>
     /// Elements whose image must be chosen again.
     priv marked: Vec<Marked>
     /// How many of them [[take_known]] has seen.
@@ -134,6 +138,8 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
     let styles = nt.style.Styles.new(mut names)
     styles.set_media(options.media)
     let none = StageTime { total_ms: 0.0, last_ms: 0.0, runs: 0 }
+    let images = nt.image.Images.new(key)
+    images.dpr = options.viewport.dpr
     Page {
         key
         doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), custom: [], custom_at: std.Map.new(), options
@@ -142,7 +148,7 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
         record: .None, watch: .None, now: [], later: [], observed: false, mutations: [], below: .Layout, changes: [], parser: .None
         open_scripts: 0, unfinished: [], pending: [], dead: [], net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, fonts: []
-        images: nt.image.Images.new(key), marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, written: false
+        images: move images, files: nt.paint.SvgFiles.new(key), svg_boxes: .None, marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, written: false
     }
 }
 
@@ -170,6 +176,7 @@ pub fn Page.observe(mut p: Page, on: bool) {
 /// Marks a stage and everything after it as out of date. `.Layout` is for changes that styles know
 /// nothing of, and lays everything out again.
 pub fn Page.invalidate(mut p: Page, from_stage: Stale) {
+    p.svg_boxes = .None
     if from_stage == .Layout { p.boxes.forget() }
     if from_stage == .Paint { p.fragments.changes.all() }
     p.mark_stale(from_stage)
@@ -216,13 +223,14 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                     p.invalidate(.Style)
                 }
                 p.input.hits = .None
+                p.svg_boxes = .None
                 p.input.moved_under = true
                 restore_offsets(mut p)
                 count(mut p.times.layout, start)
                 if p.is_recording() { p.did(.Layout { boxes: p.fragments.fragments.len().to_u32() }, start) }
             }
             .Paint => {
-                nt.paint.paint_page(p.doc, p.names, p.states, mut p.styles, p.images, p.fragments, p.options.viewport, mut p.display, mut p.ledger)
+                nt.paint.paint_page(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, mut p.display, mut p.ledger)
                 p.fragments.changes.clear()
                 p.stale = .Nothing
                 if p.times.paint.runs == 0 { p.reached(.FirstPaint) }
@@ -233,6 +241,38 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
         }
     }
     if p.stale <= .Paint { p.styles.motion.containers_settled() }
+    if may_stay == .Paint && !p.fragments.foreign.is_empty() && p.svg_boxes.is_none() { place_foreign(mut p) }
+}
+
+/// Tells the fragments where each drawing puts its `foreignObject` elements.
+priv fn place_foreign(mut p: Page) needs { nt.text.Shaper } {
+    look_inside_svgs(mut p)
+    let .Some(all) = p.svg_boxes else { return }
+    for f in mut p.fragments.foreign {
+        if all.lookup(p.fragments.fragments[f.fragment.to_u64()].node.raw) is .Some(b) { f.to_root = b.to_root }
+    }
+}
+
+/// Brings the boxes up to date, also those inside an `svg`, which take a walk of their own. `node` is
+/// the only one that is asked for, or none for all.
+pub fn Page.find_boxes(mut p: Page, node: nt.base.NodeId) needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    if p.svg_boxes.is_some() || !node.is_none() && !p.is_inside_svg(node) { return }
+    look_inside_svgs(mut p)
+}
+
+priv fn look_inside_svgs(mut p: Page) needs { nt.text.Shaper } {
+    let all: std.Map<u32, nt.paint.SvgBox> = std.Map.new()
+    for b in nt.paint.svg_boxes(nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images), mut p.styles, p.fragments) { let _ = all.insert(b.node.raw, b) }
+    p.svg_boxes = .Some(move all)
+}
+
+pub fn Page.svg_page(p: Page) -> nt.paint.SvgPage { nt.paint.SvgPage.new(p.doc, p.names, p.states, p.options.viewport.size, p.images) }
+
+/// Whether the node is an SVG element, or text in one.
+pub fn Page.is_inside_svg(p: Page, node: nt.base.NodeId) -> bool {
+    let at = if p.doc.kind(node) == .Text { p.doc.node(node).parent } else { node }
+    !at.is_none() && p.doc.kind(at) == .Element && p.doc.node(at).ns == .Svg
 }
 
 /// Moves the document's timeline to `ms`, which transitions and animations follow. The styles are of
@@ -286,6 +326,7 @@ priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     let after = match damage { .None => Stale.Nothing, .Paint => Stale.Paint, .Layout | .Reshape | .Rebuild => Stale.Layout }
     p.stale = if after > p.below { after } else { p.below }
     p.below = .Nothing
+    p.svg_boxes = .None
     if p.stale != .Nothing { p.input.hits = .None }
     if p.stale == .Paint && !p.boxes.recolor(p.doc, mut p.styles, mut p.fragments) { p.stale = .Layout }
     // It can be a transform.
@@ -335,7 +376,10 @@ pub fn Page.register_property(mut p: Page, name: view str, inherits: bool, synta
 /// Changes the viewport. Media queries and viewport units can change any style.
 pub fn Page.resize(mut p: Page, viewport: nt.layout.Viewport) {
     if viewport == p.options.viewport { return }
+    // Another resolution can choose other images from a set.
+    if viewport.dpr != p.options.viewport.dpr { p.seen_rare = 1 }
     p.options.viewport = viewport
+    p.images.dpr = viewport.dpr
     mark_responsive(mut p)
     p.invalidate(.Layout)
     p.invalidate(.Style)

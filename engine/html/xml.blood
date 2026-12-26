@@ -1,339 +1,413 @@
-/// XML for `DOMParser`, and back to XML for `XMLSerializer`. After Blink's
-/// core/xml/parser/xml_document_parser.cc and core/editing/serializers/markup_accumulator.cc.
-///
-/// Elements keep their qualified name. Of the namespaces, the document knows HTML, SVG and MathML.
+/// Reads XML, for SVG image files. Where libxml2 finds a mistake, Chromium shows a broken image, so this
+/// stops at the first one and says no more than that. Declarations of a DTD count only as far as they
+/// define entities.
 namespace nt.html
 
-priv struct XmlOpen { node: nt.base.NodeId, name: str, spaces: u64 }
+priv const SVG_NS: str = "http://www.w3.org/2000/svg"
+priv const XLINK_NS: str = "http://www.w3.org/1999/xlink"
+priv const XHTML_NS: str = "http://www.w3.org/1999/xhtml"
+priv const MATHML_NS: str = "http://www.w3.org/1998/Math/MathML"
 
-/// A prefix, or "" for elements without one, and what it stands for.
-priv struct XmlSpace { prefix: str, ns: nt.dom.Ns }
+/// Entities can stand for each other, so a short file can make a very long one.
+priv const MAX_EXPANSION: u64 = 8 << 20
+priv const MAX_ENTITY_DEPTH: u32 = 20
 
-priv struct XmlReader { text: str, at: u64, open: Vec<XmlOpen>, spaces: Vec<XmlSpace>, has_root: bool }
+priv struct Binding { prefix: str, uri: str }
+priv struct Entity { name: str, text: str }
+priv struct Element { node: nt.base.NodeId, name: str, bindings: u64 }
 
-/// Parses `text` into the document `root`. What is not well-formed leaves the part before it, with
-/// a `parsererror` element in it, as in Chromium.
-pub fn parse_xml(mut sink: Sink, root: nt.base.NodeId, text: view str) fails { nt.dom.Error } {
-    let cr = false
-    let r = XmlReader { text: "", at: 0, open: [], spaces: [], has_root: false }
-    push_lines(mut cr, text, mut r.text)
-    if r.text.starts_with("\u{FEFF}") { r.at = 3 }
-    while true {
-        if xml_step(mut r, mut sink, root)? is .Some(problem) {
-            if problem.len() > 0 { put_xml_error(r, mut sink, root, problem)? }
-            return
-        }
-    }
+priv struct Xml {
+    open: Vec<Element>
+    bindings: Vec<Binding>
+    entities: Vec<Entity>
+    /// What entities may still add.
+    left: u64
+    /// Text that has no node yet.
+    text: str
+    has_root: bool
+    has_doctype: bool
 }
 
-/// Takes one piece of markup. `Some` at the end, with what is wrong or "".
-priv fn xml_step(mut r: XmlReader, mut sink: Sink, root: nt.base.NodeId) -> Option<str> fails { nt.dom.Error } {
-    let into = if r.open.is_empty() { root } else { r.open[r.open.len() - 1].node }
-    let rest: view str = r.text[r.at..]
-    if rest.len() == 0 {
-        if !r.open.is_empty() { return .Some("Premature end of data in tag ${r.open[r.open.len() - 1].name}") }
-        return .Some(if r.has_root { "" } else { "Document is empty" })
+/// Reads a whole file into the empty document of `sink`. Answers whether it was well formed. Otherwise
+/// the document holds what came before the mistake.
+pub fn parse_xml(mut sink: Sink, bytes: [u8]) -> bool {
+    let d = new_decoder(xml_encoding(bytes), false)
+    let text = ""
+    decode(mut d, bytes, true, mut sink.names, mut sink.ledger, mut text)
+    let x = Xml { open: [], bindings: [], entities: [], left: MAX_EXPANSION, text: "", has_root: false, has_doctype: false }
+    let start: u64 = 0
+    if text.starts_with("<?xml") && text.len() > 5 && is_blank(text.byte(5)) {
+        let .Some(end) = find_text(text, 0, "?>") else { return false }
+        start = end + 2
     }
-    if rest.byte(0) != '<' {
-        let end = rest.find("<") ?? rest.len()
-        let raw = rest[0..end].clone()
-        r.at += end
-        if r.open.is_empty() {
-            if raw.trim().is_empty() { return .None }
-            r.at -= end
-            return .Some(if r.has_root { "Extra content at the end of the document" } else { "Start tag expected, '<' not found" })
-        }
-        let .Some(shown) = xml_text(raw) else { return .Some("EntityRef: expecting ';'") }
-        add_xml_text(mut sink, into, shown)?
-        return .None
-    }
-    for (start, close) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
-        if !rest.starts_with(start) { continue }
-        let .Some(end) = (try rest[start.len()..].find(close)).ok() else { return .Some("Markup is not terminated") }
-        let body = rest[start.len()..start.len() + end].clone()
-        r.at += start.len() + end + close.len()
-        if start == "<!--" {
-            let n = sink.doc.create_text(.Comment, move body)?
-            sink.doc.append(into, n)?
-        } else if start == "<?" {
-            let cut = xml_name_end(body, 0)
-            if cut == 0 { return .Some("xmlParsePI : no target name") }
-            if body[0..cut] == "xml" { return .None }
-            let n = sink.doc.create_instruction(sink.names.intern(body[0..cut]), std.text.trim_start(body[cut..]).clone())?
-            sink.doc.append(into, n)?
-        } else {
-            if r.open.is_empty() { return .Some("Start tag expected, '<' not found") }
-            add_xml_text(mut sink, into, body)?
-        }
-        return .None
-    }
-    if rest.starts_with("<!DOCTYPE") && !r.has_root { return xml_doctype(mut r, mut sink, root)? }
-    if rest.starts_with("</") {
-        let end = xml_name_end(r.text, r.at + 2)
-        let name = r.text[r.at + 2..end].clone()
-        let close = xml_space_end(r.text, end)
-        if r.open.is_empty() || name != r.open[r.open.len() - 1].name || close >= r.text.len() || r.text.byte(close) != '>' {
-            let was = if r.open.is_empty() { "" } else { r.open[r.open.len() - 1].name.clone() }
-            return .Some("Opening and ending tag mismatch: $was and $name")
-        }
-        r.at = close + 1
-        if (try r.open.pop()).ok() is .Some(done) { r.spaces.truncate(done.spaces) }
-        return .None
-    }
-    xml_element(mut r, mut sink, into)?
+    content(mut x, mut sink, text[start..text.len()], 0) && x.open.is_empty() && x.has_root
 }
 
-priv fn xml_element(mut r: XmlReader, mut sink: Sink, into: nt.base.NodeId) -> Option<str> fails { nt.dom.Error } {
-    let at = xml_name_end(r.text, r.at + 1)
-    let name = r.text[r.at + 1..at].clone()
-    if name.len() == 0 { return .Some("StartTag: invalid element name") }
-    if r.open.is_empty() && r.has_root { return .Some("Extra content at the end of the document") }
-    if r.open.len() >= MAX_XML_DEPTH { return .Some("Excessive depth in document") }
-    let had = r.spaces.len()
-    let attrs: Vec<(str, str)> = []
-    let is_closed = false
-    while true {
-        let from = at
-        at = xml_space_end(r.text, at)
-        if at >= r.text.len() { return .Some("Couldn't find end of Start Tag $name") }
-        if r.text.byte(at) == '>' { at += 1; break }
-        if r.text[at..].starts_with("/>") { at += 2; is_closed = true; break }
-        let end = xml_name_end(r.text, at)
-        if end == at || from == at { r.at = at; return .Some("attributes construct error") }
-        let key = r.text[at..end].clone()
-        at = xml_space_end(r.text, end)
-        if at >= r.text.len() || r.text.byte(at) != '=' { r.at = at; return .Some("Specification mandates value for attribute $key") }
-        at = xml_space_end(r.text, at + 1)
-        let quote = if at < r.text.len() { r.text.byte(at) } else { 0 }
-        if quote != '"' && quote != '\'' { r.at = at; return .Some("AttValue: \" or ' expected") }
-        let .Some(len) = (try r.text[at + 1..].find(if quote == '"' { "\"" } else { "'" })).ok() else { return .Some("AttValue: ' expected") }
-        let raw = r.text[at + 1..at + 1 + len].clone()
-        if raw.contains("<") { return .Some("Unescaped '<' not allowed in attributes values") }
-        let .Some(value) = xml_text(raw.replace("\n", " ").replace("\t", " ")) else { return .Some("EntityRef: expecting ';'") }
-        at += len + 2
-        for (k, _) in attrs { if k == key { return .Some("Attribute $key redefined") } }
-        if key == "xmlns" { r.spaces.push(XmlSpace { prefix: "", ns: xml_ns(value) }) }
-        if key.starts_with("xmlns:") { r.spaces.push(XmlSpace { prefix: key[6..].clone(), ns: xml_ns(value) }) }
-        attrs.push((move key, move value))
+/// The label in the declaration at the start, or UTF-8. A byte order mark wins over both.
+priv fn xml_encoding(b: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 200)])
+    if !head.starts_with("<?xml") { return "utf-8" }
+    let end = head.find("?>") ?? head.len()
+    let .Some(at) = find_text(head, 0, "encoding") else { return "utf-8" }
+    let i = at + 8
+    while i < end && (is_blank(head.byte(i)) || head.byte(i) == '=') { i += 1 }
+    if i >= end || head.byte(i) != '"' && head.byte(i) != '\'' { return "utf-8" }
+    let from = i + 1
+    i = from
+    while i < end && head.byte(i) != '"' && head.byte(i) != '\'' { i += 1 }
+    let label = lowered(head[from..i])
+    // The text can't be read as UTF-16 if this could be read as ASCII.
+    if label.starts_with("utf-16") { "utf-8" } else { label }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+priv fn is_name_start(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ':' || c >= 0x80 }
+priv fn is_name_part(c: u8) -> bool { is_name_start(c) || c >= '0' && c <= '9' || c == '-' || c == '.' }
+priv fn is_forbidden(c: u8) -> bool { c < ' ' && c != '\n' && c != '\t' && c != '\r' }
+
+priv fn find_text(text: view str, from: u64, what: view str) -> Option<u64> {
+    let rest: view str = text[from..text.len()]
+    let found: Result<u64, std.NotFound> = try rest.find(what)
+    match found { .Ok(i) => .Some(from + i), .Err(_) => .None }
+}
+
+priv fn cut(text: view str, from: u64, to: u64) -> str {
+    let part: view str = text[from..to]
+    part.to_owned()
+}
+
+priv fn has_at(text: view str, at: u64, what: view str) -> bool {
+    let all: [u8] = text
+    let sought: [u8] = what
+    all.len() - at >= sought.len() && all[at..at + sought.len()] == sought
+}
+
+/// Moves over blanks. Answers whether there were any.
+priv fn skip_blanks(text: view str, mut at: u64) -> bool {
+    let from = at
+    while at < text.len() && is_blank(text.byte(at)) { at += 1 }
+    at > from
+}
+
+/// The end of the name at `at`, which is `at` when there is none.
+priv fn name_end(text: view str, at: u64) -> u64 {
+    if at >= text.len() || !is_name_start(text.byte(at)) { return at }
+    let i = at + 1
+    while i < text.len() && is_name_part(text.byte(i)) { i += 1 }
+    i
+}
+
+/// Reads `text` up to its end. Elements that start in an entity must end there too.
+priv fn content(mut x: Xml, mut sink: Sink, text: view str, level: u32) -> bool {
+    let outer = x.open.len()
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let c = text.byte(at)
+        if c == '&' {
+            if x.open.is_empty() { return false }
+            let .Some(end) = find_text(text, at, ";") else { return false }
+            let name: view str = text[at + 1..end]
+            at = end + 1
+            if character(name) is .Some(v) {
+                std.text.push_scalar(mut x.text, v)
+                continue
+            }
+            if level >= MAX_ENTITY_DEPTH { return false }
+            let .Some(inner) = x.entity(name) else { return false }
+            if !content(mut x, mut sink, inner, level + 1) { return false }
+            continue
+        }
+        if c != '<' {
+            let from = at
+            while at < n && text.byte(at) != '<' && text.byte(at) != '&' {
+                if is_forbidden(text.byte(at)) { return false }
+                at += 1
+            }
+            let run: view str = text[from..at]
+            if x.open.is_empty() {
+                for i in from..at { if !is_blank(text.byte(i)) { return false } }
+                continue
+            }
+            if run.contains("]]>") { return false }
+            x.text.push(run)
+            continue
+        }
+        if has_at(text, at, "<![CDATA[") {
+            let .Some(end) = find_text(text, at, "]]>") else { return false }
+            if x.open.is_empty() { return false }
+            x.text.push(text[at + 9..end])
+            at = end + 3
+            continue
+        }
+        // Text on both sides of a comment makes two nodes.
+        if !x.flush(mut sink) { return false }
+        if has_at(text, at, "<!--") {
+            let .Some(end) = find_text(text, at + 4, "--") else { return false }
+            if end + 2 >= n || text.byte(end + 2) != '>' { return false }
+            at = end + 3
+        } else if has_at(text, at, "<?") {
+            let from = at + 2
+            let end = name_end(text, from)
+            if end == from || lowered(text[from..end]) == "xml" { return false }
+            let .Some(stop) = find_text(text, end, "?>") else { return false }
+            if stop != end && !is_blank(text.byte(end)) { return false }
+            let target = sink.names.intern(text[from..end])
+            let made: Result<nt.base.NodeId, nt.dom.Error> = try sink.doc.create_instruction(target, cut(text, end, stop))
+            let .Ok(node) = made else { return false }
+            if !x.add(mut sink, node) { return false }
+            at = stop + 2
+        } else if has_at(text, at, "<!DOCTYPE") {
+            if x.has_root || x.has_doctype || level != 0 { return false }
+            x.has_doctype = true
+            at += 9
+            if !doctype(mut x, text, mut at) { return false }
+        } else if has_at(text, at, "</") {
+            let end = name_end(text, at + 2)
+            if x.open.len() <= outer || x.open[x.open.len() - 1].name != text[at + 2..end] { return false }
+            at = end
+            let _ = skip_blanks(text, mut at)
+            if at >= n || text.byte(at) != '>' { return false }
+            at += 1
+            x.close()
+        } else if !start_tag(mut x, mut sink, text, mut at) { return false }
     }
-    let colon = (try name.find(":")).ok()
-    let prefix = if colon is .Some(i) { name[0..i].clone() } else { "" }
-    let ns: Option<nt.dom.Ns> = .None
-    for s in r.spaces { if s.prefix == prefix { ns = .Some(s.ns) } }
-    if ns.is_none() && prefix.len() > 0 { return .Some("Namespace prefix $prefix on ${name[prefix.len() + 1..]} is not defined") }
-    // The prefix says nothing more once the namespace is known.
-    let kept = if ns is .Some(.Html) | .Some(.Svg) | .Some(.MathMl) && prefix.len() > 0 { name[prefix.len() + 1..].clone() } else { name.clone() }
-    let n = sink.doc.create_element(sink.names.intern(kept), ns ?? .Other)?
-    for (key, value) in move attrs {
-        let atom = sink.names.intern(key)
-        sink.doc.set_attr(mut sink.names, n, atom, move value)
+    x.flush(mut sink) && x.open.len() == outer
+}
+
+/// `amp` and its like, and references by number.
+priv fn character(name: view str) -> Option<u32> {
+    match name {
+        "lt" => { return .Some(60) }
+        "gt" => { return .Some(62) }
+        "amp" => { return .Some(38) }
+        "quot" => { return .Some(34) }
+        "apos" => { return .Some(39) }
+        _ => {}
     }
-    sink.doc.append(into, n)?
-    r.at = at
-    r.has_root = true
-    if is_closed { r.spaces.truncate(had) } else { r.open.push(XmlOpen { node: n, name: move name, spaces: had }) }
+    if !name.starts_with("#") { return .None }
+    let hex = name.starts_with("#x")
+    let v: u32 = 0
+    let from: u64 = if hex { 2 } else { 1 }
+    if name.len() == from { return .None }
+    for i in from..name.len() {
+        let c = name.byte(i)
+        let digit: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+            else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+            else if hex && c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+            else { return .None }
+        v = v * (if hex { 16 } else { 10 }) + digit
+        if v > 0x10ffff { return .None }
+    }
+    if v >= 0xd800 && v < 0xe000 || v == 0xfffe || v == 0xffff || v < 32 && v != 9 && v != 10 && v != 13 { return .None }
+    .Some(v)
+}
+
+/// The text of an entity, as long as all of them together stay short.
+priv fn Xml.entity(mut x: Xml, name: view str) -> Option<str> {
+    for i in 0..x.entities.len() {
+        if x.entities[i].name != name { continue }
+        let text = x.entities[i].text.clone()
+        if text.len() + 1 > x.left { return .None }
+        x.left -= text.len() + 1
+        return .Some(move text)
+    }
     .None
 }
 
-priv const MAX_XML_DEPTH: u64 = 5000
-
-priv fn xml_ns(uri: view str) -> nt.dom.Ns {
-    match uri {
-        "http://www.w3.org/1999/xhtml" => .Html
-        "http://www.w3.org/2000/svg" => .Svg
-        "http://www.w3.org/1998/Math/MathML" => .MathMl
-        _ => .Other
-    }
+/// Makes a node of the text so far.
+priv fn Xml.flush(mut x: Xml, mut sink: Sink) -> bool {
+    if x.text.is_empty() { return true }
+    let made: Result<nt.base.NodeId, nt.dom.Error> = try sink.doc.create_text(.Text, std.mem.take(mut x.text))
+    let .Ok(node) = made else { return false }
+    x.add(mut sink, node)
 }
 
-priv fn xml_doctype(mut r: XmlReader, mut sink: Sink, root: nt.base.NodeId) -> Option<str> fails { nt.dom.Error } {
-    let from = xml_space_end(r.text, r.at + 9)
-    let end = xml_name_end(r.text, from)
-    let name = r.text[from..end].clone()
-    let quoted: Vec<str> = []
-    let is_public = r.text[end..].trim_start().starts_with("PUBLIC")
-    let depth: u32 = 0
-    let at = end
-    while at < r.text.len() {
-        let b = r.text.byte(at)
-        if b == '"' || b == '\'' {
-            let .Some(len) = (try r.text[at + 1..].find(if b == '"' { "\"" } else { "'" })).ok() else { break }
-            if depth == 0 { quoted.push(r.text[at + 1..at + 1 + len].clone()) }
-            at += len + 1
-        } else if b == '[' { depth += 1 } else if b == ']' && depth > 0 { depth -= 1 } else if b == '>' && depth == 0 {
-            r.at = at + 1
-            let system = if quoted.is_empty() { "" } else { quoted[quoted.len() - 1].clone() }
-            let public = if is_public && !quoted.is_empty() { quoted[0].clone() } else { "" }
-            let n = sink.doc.create_doctype(sink.names.intern(name), move public, move system)?
-            sink.doc.append(root, n)?
-            return .None
+priv fn Xml.add(x: Xml, mut sink: Sink, node: nt.base.NodeId) -> bool {
+    let parent = if x.open.is_empty() { nt.dom.ROOT } else { x.open[x.open.len() - 1].node }
+    let done: Result<(), nt.dom.Error> = try sink.doc.append(parent, node)
+    done is .Ok(_)
+}
+
+priv fn Xml.close(mut x: Xml) {
+    if (try x.open.pop()).ok() is .Some(e) { x.bindings.truncate(e.bindings) }
+}
+
+priv fn Xml.uri_of(x: Xml, prefix: view str) -> Option<view str> {
+    if prefix == "xml" { return .Some("http://www.w3.org/XML/1998/namespace") }
+    let i = x.bindings.len()
+    while i > 0 {
+        i -= 1
+        if x.bindings[i].prefix == prefix { return if x.bindings[i].uri.is_empty() { .None } else { .Some(x.bindings[i].uri) } }
+    }
+    .None
+}
+
+/// `None` when a colon has nothing on one side.
+priv fn split_name(name: view str) -> Option<(str, str)> {
+    let .Some(i) = find_text(name, 0, ":") else { return .Some(("", name.to_owned())) }
+    let local: view str = name[i + 1..name.len()]
+    if i == 0 || local.is_empty() || local.contains(":") { return .None }
+    .Some((cut(name, 0, i), local.to_owned()))
+}
+
+/// `at` is at the `<`, and then past the `>`.
+priv fn start_tag(mut x: Xml, mut sink: Sink, text: view str, mut at: u64) -> bool {
+    let n = text.len()
+    if x.open.is_empty() && x.has_root || x.open.len() >= MAX_DEPTH { return false }
+    let from = at + 1
+    let end = name_end(text, from)
+    if end == from { return false }
+    let name = cut(text, from, end)
+    at = end
+    let pairs: Vec<(str, str)> = []
+    let before = x.bindings.len()
+    let empty = false
+    while true {
+        let spaced = skip_blanks(text, mut at)
+        if at >= n { return false }
+        if text.byte(at) == '>' {
+            at += 1
+            break
         }
+        if text.byte(at) == '/' {
+            if at + 1 >= n || text.byte(at + 1) != '>' { return false }
+            at += 2
+            empty = true
+            break
+        }
+        let stop = name_end(text, at)
+        if stop == at || !spaced { return false }
+        let key = cut(text, at, stop)
+        at = stop
+        let _ = skip_blanks(text, mut at)
+        if at >= n || text.byte(at) != '=' { return false }
         at += 1
-    }
-    .Some("DOCTYPE improperly terminated")
-}
-
-priv fn add_xml_text(mut sink: Sink, into: nt.base.NodeId, text: view str) fails { nt.dom.Error } {
-    if text.len() == 0 { return }
-    let last = sink.doc.node(into).last
-    if !last.is_none() && sink.doc.kind(last) == .Text { return sink.doc.set_text(last, "${sink.doc.text(last)}$text") }
-    let n = sink.doc.create_text(.Text, text.to_owned())?
-    sink.doc.append(into, n)?
-}
-
-/// Text with its references put in. `None` for one that XML doesn't have.
-priv fn xml_text(raw: view str) -> Option<str> {
-    if !raw.contains("&") { return .Some(raw.to_owned()) }
-    let out = ""
-    let rest = raw.to_owned()
-    while (try rest.find("&")).ok() is .Some(at) {
-        out.push(rest[0..at])
-        let len = (try rest[at..].find(";")).ok()?
-        let name = rest[at + 1..at + len].clone()
-        match name {
-            "amp" => out.push("&")
-            "lt" => out.push("<")
-            "gt" => out.push(">")
-            "quot" => out.push("\"")
-            "apos" => out.push("'")
-            _ => {
-                if !name.starts_with("#") { return .None }
-                let code = xml_number(name[1..])?
-                if code == 0 || code > 0x10_FFFF || code >= 0xD800 && code < 0xE000 { return .None }
-                std.text.push_scalar(mut out, code.to_u32())
-            }
+        let _ = skip_blanks(text, mut at)
+        if at >= n || text.byte(at) != '"' && text.byte(at) != '\'' { return false }
+        let .Some(close) = find_text(text, at + 1, if text.byte(at) == '"' { "\"" } else { "'" }) else { return false }
+        let value = ""
+        if !attribute_value(mut x, text[at + 1..close], mut value, 0) { return false }
+        at = close + 1
+        for p in pairs { if p.0 == key { return false } }
+        if key == "xmlns" { x.bindings.push(Binding { prefix: "", uri: value.clone() }) }
+        else if key.starts_with("xmlns:") {
+            if value.is_empty() || key.len() == 6 { return false }
+            x.bindings.push(Binding { prefix: cut(key, 6, key.len()), uri: value.clone() })
         }
-        rest = rest[at + len + 1..].clone()
+        pairs.push((move key, move value))
     }
-    out.push(rest)
-    .Some(out)
-}
-
-/// `65` or `x41`.
-priv fn xml_number(digits: view str) -> Option<u64> {
-    let is_hex = digits.starts_with("x")
-    let from: u64 = if is_hex { 1 } else { 0 }
-    if digits.len() == from { return .None }
-    let out: u64 = 0
-    for i in from..digits.len() {
-        let b = digits.byte(i)
-        let d: u8 = if std.text.is_ascii_digit(b) { b - '0' } else if is_hex && (b | 32) >= 'a' && (b | 32) <= 'f' { (b | 32) - 'a' + 10 } else { return .None }
-        out = std.num.min(out * (if is_hex { 16u64 } else { 10 }) + d.to_u64(), 0x20_0000)
+    let .Some((prefix, local)) = split_name(name) else { return false }
+    let uri = x.uri_of(prefix) ?? ""
+    if uri.is_empty() && !prefix.is_empty() { return false }
+    let ns: nt.dom.Ns = if uri == SVG_NS { .Svg } else if uri == XHTML_NS { .Html } else if uri == MATHML_NS { .MathMl } else { .Other }
+    let attrs: Vec<nt.dom.Attr> = []
+    for p in pairs {
+        let key = p.0.clone()
+        if key == "xmlns" || key.starts_with("xmlns:") { continue }
+        let .Some((space, word)) = split_name(key) else { return false }
+        if !space.is_empty() {
+            let .Some(bound) = x.uri_of(space) else { return false }
+            if bound == XLINK_NS { key = "xlink:$word" }
+        }
+        let atom = sink.names.intern(key)
+        // Two prefixes of one namespace.
+        for a in attrs { if a.name == atom { return false } }
+        attrs.push(nt.dom.Attr { name: atom, value: p.1.clone() })
     }
-    .Some(out)
+    let tag = sink.names.intern(local)
+    let made: Result<nt.base.NodeId, nt.dom.Error> = try sink.doc.create_element_with(mut sink.names, tag, ns, move attrs)
+    let .Ok(node) = made else { return false }
+    if !x.add(mut sink, node) { return false }
+    x.has_root = true
+    x.open.push(Element { node, name: move name, bindings: before })
+    if empty { x.close() }
+    true
 }
 
-priv fn xml_space_end(text: view str, from: u64) -> u64 {
-    let at = from
-    while at < text.len() && text.byte(at) is ' ' | '\n' | '\t' | '\r' { at += 1 }
-    at
-}
-
-priv fn xml_name_end(text: view str, from: u64) -> u64 {
-    let at = from
+/// Appends a value with its references replaced and each blank as a space.
+priv fn attribute_value(mut x: Xml, text: view str, mut out: str, level: u32) -> bool {
+    let at: u64 = 0
     while at < text.len() {
-        let b = text.byte(at)
-        let starts = std.text.is_ascii_alpha(b) || b == '_' || b == ':' || b >= 0x80
-        if !starts && (at == from || !(std.text.is_ascii_digit(b) || b == '-' || b == '.')) { break }
-        at += 1
-    }
-    at
-}
-
-/// Says what went wrong where a reader of the document can find it.
-priv fn put_xml_error(r: XmlReader, mut sink: Sink, root: nt.base.NodeId, problem: view str) fails { nt.dom.Error } {
-    let line: u64 = 1
-    let column: u64 = 1
-    for i in 0..std.num.min(r.at, r.text.len()) {
-        column += 1
-        if r.text.byte(i) == '\n' { line += 1; column = 1 }
-    }
-    let box = sink.doc.create_element(sink.names.intern("parsererror"), .Html)?
-    sink.doc.set_attr(mut sink.names, box, nt.base.names.STYLE, "display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black")
-    for (tag, words) in [
-        ("h3", "This page contains the following errors:"), ("div", "error on line $line at column $column: $problem\n")
-        ("h3", "Below is a rendering of the page up to the first error.")
-    ] {
-        let part = sink.doc.create_element(sink.names.intern(tag), .Html)?
-        let text = sink.doc.create_text(.Text, words.clone())?
-        sink.doc.append(part, text)?
-        sink.doc.append(box, part)?
-    }
-    let top = sink.doc.node(root).first
-    while !top.is_none() && sink.doc.kind(top) != .Element { top = sink.doc.node(top).next }
-    if top.is_none() {
-        top = sink.doc.create_element(nt.base.names.HTML, .Html)?
-        let body = sink.doc.create_element(nt.base.names.BODY, .Html)?
-        sink.doc.append(top, body)?
-        sink.doc.append(root, top)?
-        top = body
-    }
-    sink.doc.insert(top, box, sink.doc.node(top).first)?
-}
-
-/// `XMLSerializer.serializeToString`.
-pub fn serialize_xml(doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId) -> str {
-    let out = ""
-    // What is still to be closed, with the namespace that holds inside.
-    let open: Vec<(nt.base.NodeId, nt.dom.Ns)> = []
-    let at = node
-    let around: nt.dom.Ns = .Other
-    loop {
-        let first = nt.base.NodeId.none()
-        if !at.is_none() {
-            let n = doc.node(at)
-            first = n.first
-            if n.kind == .Element {
-                let contents = doc.contents(at)
-                if !contents.is_none() { first = doc.node(contents).first }
-                out.push("<")
-                out.push(names.text(n.name))
-                let says = false
-                for a in doc.attrs(at) { if names.text(a.name) == "xmlns" { says = true } }
-                if !says && n.ns != around && !names.text(n.name).contains(":") { out.push(" xmlns=\"${ns_uri(n.ns)}\"") }
-                for a in doc.attrs(at) {
-                    out.push(" ${names.text(a.name)}=\"")
-                    push_xml(mut out, a.value, true)
-                    out.push("\"")
-                }
-                if first.is_none() {
-                    if n.ns != .Html { out.push("/>") } else if is_void(n) { out.push(" />") } else { out.push("></${names.text(n.name)}>") }
-                } else { out.push(">") }
-            } else if n.kind == .Text { push_xml(mut out, doc.text(at), false) } else { let _ = starts(doc, names, at, mut out) }
-            if !first.is_none() {
-                open.push((at, around))
-                if n.kind == .Element { around = n.ns }
-                at = first
+        let c = text.byte(at)
+        if c == '<' || is_forbidden(c) { return false }
+        if c == '&' {
+            let .Some(end) = find_text(text, at, ";") else { return false }
+            let name: view str = text[at + 1..end]
+            at = end + 1
+            if character(name) is .Some(v) {
+                std.text.push_scalar(mut out, v)
                 continue
             }
+            if level >= MAX_ENTITY_DEPTH { return false }
+            let .Some(inner) = x.entity(name) else { return false }
+            if !attribute_value(mut x, inner, mut out, level + 1) { return false }
+            continue
         }
-        // Up to the next one that isn't written yet.
-        while true {
-            if at.is_none() || at == node { return out }
-            let next = doc.node(at).next
-            if !next.is_none() { at = next; break }
-            let .Ok((done, was)) = try open.pop() else { return out }
-            if doc.kind(done) == .Element { out.push("</${names.text(doc.node(done).name)}>") }
-            around = was
-            at = done
+        let from = at
+        while at < text.len() && text.byte(at) != '&' && text.byte(at) != '<' && text.byte(at) >= ' ' { at += 1 }
+        out.push(text[from..at])
+        if at < text.len() && is_blank(text.byte(at)) {
+            out.push(" ")
+            at += 1
         }
     }
+    true
 }
 
-priv fn ns_uri(ns: nt.dom.Ns) -> str {
-    match ns { .Html => "http://www.w3.org/1999/xhtml", .Svg => "http://www.w3.org/2000/svg", .MathMl => "http://www.w3.org/1998/Math/MathML", .Other => "" }
-}
-
-priv fn push_xml(mut out: str, text: view str, in_attr: bool) {
-    let from: u64 = 0
-    for i in 0..text.len() {
-        let with = match text.byte(i) {
-            '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' if in_attr => "&quot;", '\t' if in_attr => "&#9;", '\n' if in_attr => "&#10;", '\r' => "&#13;", _ => ""
-        }
-        if with.len() == 0 { continue }
-        out.push(text[from..i])
-        out.push(with)
-        from = i + 1
+/// After `<!DOCTYPE`, up to the `>` that ends it.
+priv fn doctype(mut x: Xml, text: view str, mut at: u64) -> bool {
+    if !skip_blanks(text, mut at) || name_end(text, at) == at { return false }
+    let inside = false
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '"' || c == '\'' {
+            let .Some(end) = find_text(text, at + 1, if c == '"' { "\"" } else { "'" }) else { return false }
+            at = end + 1
+        } else if c == '[' && !inside {
+            inside = true
+            at += 1
+        } else if c == ']' && inside {
+            inside = false
+            at += 1
+        } else if c == '>' && !inside {
+            at += 1
+            return true
+        } else if c == '<' {
+            if !inside { return false }
+            if has_at(text, at, "<!--") {
+                let .Some(end) = find_text(text, at + 4, "-->") else { return false }
+                at = end + 3
+            } else if has_at(text, at, "<?") {
+                let .Some(end) = find_text(text, at, "?>") else { return false }
+                at = end + 2
+            } else {
+                if has_at(text, at, "<!ENTITY") { entity_declaration(mut x, text, at + 8) }
+                at += 1
+                while at < text.len() && text.byte(at) != '>' {
+                    let q = text.byte(at)
+                    at += 1
+                    if q != '"' && q != '\'' { continue }
+                    let .Some(end) = find_text(text, at, if q == '"' { "\"" } else { "'" }) else { return false }
+                    at = end + 1
+                }
+                at += 1
+            }
+        } else { at += 1 }
     }
-    out.push(text[from..])
+    false
+}
+
+/// Keeps an entity whose text stands in the file. The first declaration of a name counts.
+priv fn entity_declaration(mut x: Xml, text: view str, from: u64) {
+    let at = from
+    let _ = skip_blanks(text, mut at)
+    let end = name_end(text, at)
+    let name: view str = text[at..end]
+    at = end
+    let _ = skip_blanks(text, mut at)
+    if name.is_empty() || at >= text.len() || text.byte(at) != '"' && text.byte(at) != '\'' { return }
+    let .Some(close) = find_text(text, at + 1, if text.byte(at) == '"' { "\"" } else { "'" }) else { return }
+    for e in x.entities { if e.name == name { return } }
+    x.entities.push(Entity { name: name.to_owned(), text: cut(text, at + 1, close) })
 }
