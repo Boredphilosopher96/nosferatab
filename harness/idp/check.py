@@ -189,6 +189,9 @@ def in_terminal(args, answers):
     if pid == 0:
         os.execve(program, [program, *args], env)
     said = b""
+    # Where the text after the last answer starts. The line break that follows an answer can come by itself,
+    # and then the question before it must not be taken for the next one.
+    after = 0
     while True:
         try:
             more = os.read(fd, 4096)
@@ -197,9 +200,10 @@ def in_terminal(args, answers):
         if not more:
             break
         said += more
-        if answers and said.rstrip().endswith(b":"):
+        if answers and said[after:].rstrip().endswith(b":"):
             os.write(fd, answers.pop(0).encode() + b"\n")
             said += b"\n"
+            after = len(said)
     outputs.append(said)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), said.decode()
 
