@@ -130,6 +130,24 @@ def provider(method, path, query, form, raw, cookie):
     return json.dumps({"got": raw}), {}, 200
 
 
+# An app that keeps its session itself, as many single-page apps do. Its first script decides who is there.
+TOKEN = "made-up-session-7f3a91"
+KEEPER = """<!doctype html><title>notes</title><script>
+document.title = localStorage.session ? 'signed in' : 'signed out';
+const records = new Promise(r => {
+    const q = indexedDB.open('notes', 1);
+    q.onupgradeneeded = () => q.result.createObjectStore('drafts');
+    q.onsuccess = () => r(q.result);
+});
+const act = f => records.then(db => new Promise(r => {
+    const t = db.transaction('drafts', 'readwrite'), q = f(t.objectStore('drafts'));
+    t.oncomplete = () => r(q.result ?? null);
+}));
+</script>"""
+SIGN_IN = "localStorage.session = 'TOKEN'; act(s => s.put('draft of TOKEN', 'first')).then(() => 'kept')".replace("TOKEN", TOKEN)
+STORED = "act(s => s.get('first')).then(d => [document.title, localStorage.session, d, Object.keys(localStorage).sort().join()].join(' | '))"
+
+
 def app(name):
     def answer(method, path, query, form, raw, cookie):
         if path == "/back":
@@ -146,6 +164,7 @@ idp = Site("127.0.0.1", provider)
 own = {}
 for name in ("shop", "wiki"):
     own[name] = Site("localhost", app(name))
+notes = Site("localhost", lambda *_: (KEEPER, {}, 200))
 
 # The program
 
@@ -335,31 +354,50 @@ check("the program ends well, and its keeper with it", end(serving, d))
 
 # Tomorrow: the same profile, and no password granted.
 posts = sum(x.startswith("POST") for x in idp.seen)
+everything = f"signed in | {TOKEN} | draft of {TOKEN} | "
+nothing = "signed out |  |  | "
 passes = sum("pass=" in x for x in idp.seen)
 later, d = start("--profile", "acme")
 d.go(own["wiki"].url + "/")
 check("the next browser with the profile is still signed in", d.value("document.title") == "wiki", d.value("document.title"))
 d.value("document.cookie = 'theme=dark; max-age=9999'")
+d.go(notes.url + "/")
+check("an app that keeps its session itself begins with nothing", d.value(STORED) == nothing and d.value(SIGN_IN) == "kept", d.value(STORED))
+check("the browser ends well after that", end(later, d))
+later, d = start("--profile", "acme")
+d.go(notes.url + "/")
+check("tomorrow its first script finds the session, and its database is there", d.value(STORED) == everything + "session", d.value(STORED))
 other, e = start("--profile", "acme")
 e.go(own["wiki"].url + "/")
 e.value("document.cookie = 'lang=en; max-age=9999'")
+e.go(notes.url + "/")
+d.value("localStorage.mine = 1")
+e.value("localStorage.theirs = 2")
 check("two browsers with one profile end well", end(later, d) and end(other, e))
 last, d = start("--profile", "acme")
 d.go(own["wiki"].url + "/")
 got = d.value("document.cookie") or ""
 check("and neither loses what it changed", "theme=dark" in got and "lang=en" in got, got)
+d.go(notes.url + "/")
+check("nor what its pages stored", d.value(STORED) == everything + "mine,session,theirs", d.value(STORED))
 if "crash" in d.send("Page.navigate", url="chrome://crash").get("error", ""):
     d.open()
     d.go(own["wiki"].url + "/")
     check("a page after a crash is still signed in", d.value("document.title") == "wiki", d.value("document.title"))
+    d.go(notes.url + "/")
+    check("and still finds what the app stored", d.value(STORED) == everything + "mine,session,theirs", d.value(STORED))
 d.session = None
 d.open(browserContextId=d.send("Target.createBrowserContext")["browserContextId"])
 d.go(own["wiki"].url + "/")
 check("a new context begins without the profile", d.value("document.title") == "Acme sign-in", d.value("document.title"))
+d.go(notes.url + "/")
+check("and without anything stored", d.value(STORED) == nothing, d.value(STORED))
 end(last, d)
 fresh, d = start()
 d.go(own["wiki"].url + "/")
 check("without the profile nobody is signed in", d.value("document.title") == "Acme sign-in", d.value("document.title"))
+d.go(notes.url + "/")
+check("and nothing is stored", d.value(STORED) == nothing, d.value(STORED))
 end(fresh, d)
 check("none of this needed a password", sum(x.startswith("POST") for x in idp.seen) == posts)
 if sys.platform != "darwin" or "--ask" in sys.argv:
@@ -374,6 +412,9 @@ if sys.platform != "darwin" or "--ask" in sys.argv:
     check("a browser that waits for a person ends well", end(asking, d))
 kept = [f for f in (root / "vault" / "profiles").rglob("*") if f.is_file()]
 check("the profile's files say nothing", kept and not any(w in f.read_bytes() for f in kept for w in (b"provider", b"wiki", b"theme")))
+origin = notes.url.removeprefix("http://")
+files = [f for f in (root / "vault").rglob("*")]
+check("no file of the vault has the app's session or its address, not even as a name", len(kept) == 3 and not any(w in str(f.relative_to(root)) or f.is_file() and w.encode() in f.read_bytes() for f in files for w in (TOKEN, origin, "drafts", "localhost")), files)
 errors.close()
 code, log = in_terminal(["vault", "log"], [])
 check("the log names each use and place", log.count("okta  password filled") == 3 and log.count("  sent") >= 3, log)
