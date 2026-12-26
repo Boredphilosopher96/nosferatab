@@ -1,0 +1,472 @@
+/// `text-transform`, after ComputedStyle::ApplyTextTransform in Blink and the case mappings of ICU that its
+/// case_map.cc asks for (ucase.cpp and ustrcase.cpp). Text goes through one letter at a time, so that the caller
+/// knows which letter of the source each piece came from.
+namespace nt.text
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Transform {
+    None
+    Uppercase
+    Lowercase
+    Capitalize
+    /// The italic letters of mathematics, for text of one letter.
+    MathAuto
+}
+
+/// Languages whose letters have rules of their own (`CaseMap::Locale`).
+@derive(Copy, Eq, Show)
+pub enum CaseRules { Common, Turkish, Greek, Lithuanian, Dutch }
+
+pub fn CaseRules.of(locale: view str) -> CaseRules {
+    if locale.len() < 2 { return .Common }
+    if locale.len() > 2 && locale.byte(2) != '-' && locale.byte(2) != '_' && locale.byte(2) != '@' { return .Common }
+    let a = locale.byte(0) | 32
+    let b = locale.byte(1) | 32
+    if a == 't' && b == 'r' || a == 'a' && b == 'z' { return .Turkish }
+    if a == 'e' && b == 'l' { return .Greek }
+    if a == 'l' && b == 't' { return .Lithuanian }
+    if a == 'n' && b == 'l' { return .Dutch }
+    .Common
+}
+
+/// Bits of the tables in case_data.blood and, above them, of what follows a Greek letter.
+priv const CAPITAL: u32 = 0x3ff
+priv const VOWEL: u32 = 0x1000
+priv const IOTA: u32 = 0x2000
+priv const ACCENT: u32 = 0x4000
+priv const DIALYTIKA: u32 = 0x8000
+priv const LOOSE_DIALYTIKA: u32 = 0x10000
+priv const OTHER_MARK: u32 = 0x20000
+
+/// What came before a Greek letter.
+priv const AFTER_CASED: u8 = 1
+priv const AFTER_ACCENTED_VOWEL: u8 = 2
+priv const AFTER_LOOSE_ACCENT: u8 = 4
+
+/// Longest run of marks that a rule looks past. Real ones are far shorter, and without a limit a page of marks
+/// would take quadratic time.
+priv const MAX_MARKS: u32 = 64
+
+/// Goes through a text and writes it transformed.
+pub struct Recaser {
+    how: Transform
+    rules: CaseRules
+    words: WordStart
+    greek: u8
+}
+
+/// Starts at byte `from` of `b`, which is a whole text node, since its other letters may matter. `previous` is the
+/// last character before the node, or 0.
+pub fn Recaser.start(how: Transform, rules: CaseRules, b: [u8], from: u64, previous: u32) -> Recaser {
+    let words = if how == .Capitalize { WordStart.before(b, from, previous) } else { WordStart.after(0) }
+    let r = Recaser { how, rules, words, greek: 0 }
+    if how == .MathAuto && (b.len() == 0 || b.len() > 3 || nt.text.unicode.char_at(b, 0).len != b.len()) { r.how = .None }
+    if how == .Uppercase && rules == .Greek && from > 0 && is_after_cased(b, from) { r.greek = AFTER_CASED }
+    r
+}
+
+/// Writes what stands for the letter at byte `at`, and answers where the next one is. That may be past the marks
+/// after the letter, and nothing may be written.
+pub fn Recaser.step(mut r: Recaser, b: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let first = b[at]
+    if first < 0x80 {
+        // Most text, where only the rules of some languages could matter.
+        let is_letter = (first | 32) >= 'a' && (first | 32) <= 'z'
+        match r.how {
+            .Uppercase if r.rules != .Greek && (r.rules != .Turkish || first != 'i') => {
+                out.push_byte(if is_letter { first & 0xdf } else { first })
+                return at + 1
+            }
+            .Lowercase if r.rules is .Common | .Greek | .Dutch => {
+                out.push_byte(if is_letter { first | 32 } else { first })
+                return at + 1
+            }
+            _ => ()
+        }
+    }
+    let c = nt.text.unicode.char_at(b, at)
+    let next = at + c.len
+    match r.how {
+        .None => put(c.c, mut out)
+        .MathAuto => put(math_italic(c.c), mut out)
+        .Uppercase => {
+            if r.rules == .Greek { return r.greek_upper(b, at, mut out) }
+            r.upper(b, at, c.c, false, mut out)
+        }
+        .Lowercase => r.lower(b, at, c, mut out)
+        .Capitalize => {
+            if !r.words.starts(c.c) {
+                put(c.c, mut out)
+                return next
+            }
+            r.upper(b, at, c.c, true, mut out)
+            if r.rules == .Dutch { return r.dutch_ij(b, c.c, next, mut out) }
+        }
+    }
+    next
+}
+
+/// A whole text in another case. `previous` is the last character before it, or 0.
+pub fn transformed(text: view str, how: Transform, rules: CaseRules, previous: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let r = Recaser.start(how, rules, text, 0, previous)
+    let at: u64 = 0
+    while at < text.len() { at = r.step(text, at, mut out) }
+    out.into_str_lossy()
+}
+
+priv fn put(c: u32, mut out: std.bytes.Bytes) { let _ = out.push_scalar(c) }
+
+/// Ports toUpperOrTitle in ucase.cpp.
+priv fn Recaser.upper(r: Recaser, b: [u8], at: u64, c: u32, title: bool, mut out: std.bytes.Bytes) {
+    if r.rules == .Turkish && c == 'i' { return put(0x130, mut out) }
+    // The dot of a small letter goes when the letter gets large.
+    if r.rules == .Lithuanian && c == 0x307 && stands_on(b, at, true) { return }
+    let special = special_case(c)
+    if special < nt.text.case_data.SPECIAL.len() {
+        let (_, upper, start) = nt.text.case_data.SPECIAL[special]
+        return out.push_str(if title { start } else { upper })
+    }
+    put(if title { title_of(c) } else { upper_of(c) }, mut out)
+}
+
+/// Ports ucase_toFullLower.
+priv fn Recaser.lower(r: Recaser, b: [u8], at: u64, c: nt.text.unicode.Char, mut out: std.bytes.Bytes) {
+    let next = at + c.len
+    match c.c {
+        0x3a3 if !is_before_cased(b, next) && is_after_cased(b, at) => return put(0x3c2, mut out)
+        0x130 => return out.push_str(if r.rules == .Turkish { "i" } else { "i\u{307}" })
+        _ => ()
+    }
+    if r.rules == .Turkish {
+        if c.c == 0x307 && stands_on(b, at, false) { return }
+        if c.c == 'I' && !has_mark_above(b, next, true) { return put(0x131, mut out) }
+    }
+    if r.rules == .Lithuanian {
+        // The dot stays under another accent.
+        let dotted = match c.c {
+            0xcc => "i\u{307}\u{300}"
+            0xcd => "i\u{307}\u{301}"
+            0x128 => "i\u{307}\u{303}"
+            'I' | 'J' | 0x12e if has_mark_above(b, next, false) => {
+                put(lower_of(c.c), mut out)
+                "\u{307}"
+            }
+            _ => ""
+        }
+        if dotted.len() != 0 { return out.push_str(dotted) }
+    }
+    put(lower_of(c.c), mut out)
+}
+
+/// Capitals lose their accents in Greek. Ports GreekUpper::toUpper in ustrcase.cpp.
+priv fn Recaser.greek_upper(mut r: Recaser, b: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let c = nt.text.unicode.char_at(b, at)
+    let next = at + c.len
+    let before = r.greek
+    let p = nt.text.unicode.props(c.c)
+    r.greek = if p.is_case_ignorable() { before & AFTER_CASED } else if p.is_cased() { AFTER_CASED } else { 0 }
+    let data = greek_letter(c.c)
+    if data == 0 {
+        r.upper(b, at, c.c, false, mut out)
+        return next
+    }
+    let upper = data & CAPITAL
+    // The accent that the vowel before has lost had kept the two vowels apart.
+    if data & VOWEL != 0 && before & (AFTER_ACCENTED_VOWEL | AFTER_LOOSE_ACCENT) != 0 && (upper == 0x399 || upper == 0x3a5) {
+        data = data | (if before & AFTER_ACCENTED_VOWEL != 0 { DIALYTIKA } else { LOOSE_DIALYTIKA })
+    }
+    let iotas: u32 = if data & IOTA != 0 { 1 } else { 0 }
+    let accented = data & ACCENT != 0
+    while next < b.len() {
+        let m = nt.text.unicode.char_at(b, next)
+        let mark = greek_mark(m.c)
+        if mark == 0 { break }
+        data = data | mark
+        if mark & IOTA != 0 { iotas += 1 }
+        next += m.len
+    }
+    if data & (VOWEL | ACCENT | DIALYTIKA) == (VOWEL | ACCENT) {
+        r.greek = r.greek | (if accented { AFTER_ACCENTED_VOWEL } else { AFTER_LOOSE_ACCENT })
+    }
+    let tonos = false
+    if upper == 0x397 && data & ACCENT != 0 && iotas == 0 && before & AFTER_CASED == 0 && !is_before_cased(b, next) {
+        // The word for "or" keeps its accent.
+        if accented { upper = 0x389 } else { tonos = true }
+    } else if data & DIALYTIKA != 0 && (upper == 0x399 || upper == 0x3a5) {
+        upper = if upper == 0x399 { 0x3aa } else { 0x3ab }
+        data = data & ~(DIALYTIKA | LOOSE_DIALYTIKA)
+    }
+    put(upper, mut out)
+    if data & (DIALYTIKA | LOOSE_DIALYTIKA) != 0 { put(0x308, mut out) }
+    if tonos { put(0x301, mut out) }
+    for _ in 0..iotas { put(0x399, mut out) }
+    next
+}
+
+/// The letter pair ij gets large as one, also with an acute on both. `c` was the first letter of a word and `at` is
+/// what follows it. Ports maybeTitleDutchIJ.
+priv fn Recaser.dutch_ij(mut r: Recaser, b: [u8], c: u32, at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if c != 'i' && c != 'I' && c != 0xed && c != 0xcd { return at }
+    let i = at
+    let acute = c == 0xed || c == 0xcd
+    if !acute && is_acute(b, i) {
+        acute = true
+        i += 2
+    }
+    if i >= b.len() || b[i] | 32 != 'j' { return at }
+    let j = i
+    i += 1
+    if acute {
+        if !is_acute(b, i) { return at }
+        i += 2
+    }
+    if i < b.len() && nt.text.unicode.props(nt.text.unicode.char_at(b, i).c).is_mark() { return at }
+    if j > at { put(0x301, mut out) }
+    put('J', mut out)
+    if acute { put(0x301, mut out) }
+    r.words = WordStart.after('J')
+    i
+}
+priv fn is_acute(b: [u8], at: u64) -> bool { at + 1 < b.len() && b[at] == 0xcc && b[at + 1] == 0x81 }
+
+/// The next letter after `at` has a case, whatever marks come first (isFollowedByCasedLetter).
+priv fn is_before_cased(b: [u8], at: u64) -> bool {
+    let i = at
+    for _ in 0..MAX_MARKS {
+        if i >= b.len() { return false }
+        let c = nt.text.unicode.char_at(b, i)
+        let p = nt.text.unicode.props(c.c)
+        if !p.is_case_ignorable() { return p.is_cased() }
+        i += c.len
+    }
+    false
+}
+priv fn is_after_cased(b: [u8], at: u64) -> bool {
+    let i = at
+    for _ in 0..MAX_MARKS {
+        if i == 0 { return false }
+        let c = nt.text.unicode.char_before(b, i)
+        let p = nt.text.unicode.props(c.c)
+        if !p.is_case_ignorable() { return p.is_cased() }
+        i -= c.len
+    }
+    false
+}
+
+/// A mark above the letter follows, or the dot with `dot` (isFollowedByMoreAbove, isFollowedByDotAbove).
+priv fn has_mark_above(b: [u8], at: u64, dot: bool) -> bool {
+    let i = at
+    for _ in 0..MAX_MARKS {
+        if i >= b.len() { return false }
+        let c = nt.text.unicode.char_at(b, i)
+        if dot && c.c == 0x307 { return true }
+        let accent = nt.text.unicode.props(c.c).accent()
+        if accent != 1 { return !dot && accent == 2 }
+        i += c.len
+    }
+    false
+}
+
+/// The mark at `at` stands on an `I`, or with `soft` on a letter with a dot (isPrecededBy_I, isPrecededBySoftDotted).
+priv fn stands_on(b: [u8], at: u64, soft: bool) -> bool {
+    let i = at
+    for _ in 0..MAX_MARKS {
+        if i == 0 { return false }
+        let c = nt.text.unicode.char_before(b, i)
+        let p = nt.text.unicode.props(c.c)
+        if if soft { p.is_soft_dotted() } else { c.c == 'I' } { return true }
+        if p.accent() != 1 { return false }
+        i -= c.len
+    }
+    false
+}
+
+/// GreekUpper::getLetterData
+priv fn greek_letter(c: u32) -> u32 {
+    if c >= 0x370 && c <= 0x3ff { return nt.text.case_data.GREEK[(c - 0x370).to_u64()].to_u32() }
+    if c >= 0x1f00 && c <= 0x1fff { return nt.text.case_data.GREEK_EXTENDED[(c - 0x1f00).to_u64()].to_u32() }
+    if c == 0x2126 { 0x3a9 | VOWEL } else { 0 }
+}
+
+/// GreekUpper::getDiacriticData
+priv fn greek_mark(c: u32) -> u32 {
+    match c {
+        0x300 | 0x301 | 0x302 | 0x303 | 0x311 | 0x342 => ACCENT
+        0x308 => LOOSE_DIALYTIKA
+        0x344 => LOOSE_DIALYTIKA | ACCENT
+        0x345 => IOTA
+        0x304 | 0x306 | 0x313 | 0x314 | 0x343 => OTHER_MARK
+        _ => 0
+    }
+}
+
+/// The row of a letter in `SPECIAL`, or how many there are.
+fn special_case(c: u32) -> u64 {
+    let hi: u64 = nt.text.case_data.SPECIAL.len()
+    let count = hi
+    if c < 0xdf || c > 0x1f0 && c < 0x390 || c > 0x587 && c < 0x1e96 || c > 0x1ffc && c < 0xfb00 || c > 0xfb17 { return count }
+    let lo: u64 = 0
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if nt.text.case_data.SPECIAL[mid].0 < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < count && nt.text.case_data.SPECIAL[lo].0 == c { lo } else { count }
+}
+
+/// Letters that got a capital after Unicode 17, which Blood's tables know and Chromium's ICU doesn't.
+priv fn is_too_new(c: u32) -> bool {
+    match c {
+        0x277 | 0x27c | 0xa7dd | 0xa7e2 | 0xab4b | 0xab4c | 0xab6c | 0xab6d => true
+        _ => c >= 0x1df00 && c <= 0x1dfff
+    }
+}
+
+/// The small letter of a character, where that is one character.
+pub fn lower_of(c: u32) -> u32 {
+    if is_too_new(c) { return c }
+    if std.text.Char.check(c) is .Some(x) { std.text.lower_char(x) } else { c }
+}
+
+/// The capital of a character, where that is one character.
+pub fn upper_of(c: u32) -> u32 {
+    if is_too_new(c) { return c }
+    if std.text.Char.check(c) is .Some(x) { std.text.upper_char(x) } else { c }
+}
+
+/// The capital of a letter at the start of a word (`u_totitle`).
+priv fn title_of(c: u32) -> u32 {
+    match c {
+        0x1c4 | 0x1c5 | 0x1c6 => 0x1c5
+        0x1c7 | 0x1c8 | 0x1c9 => 0x1c8
+        0x1ca | 0x1cb | 0x1cc => 0x1cb
+        0x1f1 | 0x1f2 | 0x1f3 => 0x1f2
+        // Georgian has capitals for whole words only.
+        _ if c >= 0x10d0 && c <= 0x10ff => c
+        _ => upper_of(c)
+    }
+}
+
+/// Finds where words start, for `text-transform: capitalize` (CaseMapType::kTitle in case_map.cc, which
+/// asks ICU for the words). Only a letter can change, so these are the rules that keep a letter with what
+/// is before it.
+priv struct WordStart {
+    /// The last character is part of a word that a letter continues.
+    letter: bool
+    /// The last character is a letter itself.
+    alpha: bool
+    /// The last character continues a word only when a letter follows it, as in `it's`.
+    joined: bool
+    /// The word has only connectors such as `_` so far. Its first letter is still to come.
+    bare: bool
+}
+
+/// After the last character of the text before this one, or 0. Only a letter lets a word go on.
+priv fn WordStart.after(c: u32) -> WordStart {
+    let letter = nt.text.unicode.props(c).is_letter_or_number() && !is_number(c)
+    WordStart { letter, alpha: letter, joined: false, bare: false }
+}
+
+/// The state before byte `at` of `source`. A few characters tell, unless there are many marks.
+priv fn WordStart.before(b: [u8], at: u64, previous: u32) -> WordStart {
+    let from = at
+    let steps: u32 = 0
+    while from > 0 && steps < 8 {
+        from -= 1
+        while from > 0 && b[from] & 0xc0 == 0x80 { from -= 1 }
+        steps += 1
+    }
+    let w = WordStart.after(if from == 0 { previous } else { 0 })
+    while from < at {
+        let c = nt.text.unicode.char_at(b, from)
+        let _ = w.starts(c.c)
+        from += c.len
+    }
+    w
+}
+
+/// `c` is the first letter of a word. Then moves past it.
+priv fn WordStart.starts(mut w: WordStart, c: u32) -> bool {
+    let go_on = w.letter || w.joined
+    let first = !go_on || w.bare
+    if c < 128 {
+        let lower = c | 32
+        if lower >= 'a' && lower <= 'z' {
+            w = WordStart { letter: true, alpha: true, joined: false, bare: false }
+            return first
+        }
+        let connects = c == '_'
+        w = WordStart {
+            letter: c >= '0' && c <= '9' || connects
+            alpha: false
+            joined: w.alpha && (c == '\'' || c == '.')
+            bare: connects && first
+        }
+        return false
+    }
+    if joins(c) { return false }
+    let p = nt.text.unicode.props(c)
+    // ICU looks for the words of Chinese, Japanese and Korean by itself, so Latin letters start anew.
+    let script = nt.text.unicode.script_at(p.script_list(), 0)
+    let apart = script == nt.text.unicode.SCRIPT_HAN || script == nt.text.unicode.SCRIPT_HIRAGANA
+        || script == nt.text.unicode.SCRIPT_KATAKANA || c >= 0xac00 && c <= 0xd7a3
+    // The letters in circles are symbols.
+    let is_letter = !apart && (p.is_letter_or_number() && !is_number(c) || c >= 0x24b6 && c <= 0x24e9)
+    // MidLetter and MidNumLet of WordBreakProperty.txt.
+    let middle = match c {
+        0xb7 | 0x387 | 0x55f | 0x5f4 | 0x2018 | 0x2019 | 0x2024 | 0x2027 | 0xfe13 | 0xfe52 | 0xff07 | 0xff0e => true
+        _ => false
+    }
+    // ExtendNumLet.
+    let connects = match c {
+        0x202f | 0x203f | 0x2040 | 0x2054 | 0xfe33 | 0xfe34 | 0xfe4d | 0xfe4e | 0xfe4f | 0xff3f => true
+        _ => false
+    }
+    w = WordStart {
+        letter: is_letter || connects || p.line_break() == nt.text.unicode.LB_NUMERIC
+        alpha: is_letter
+        joined: w.alpha && middle
+        bare: connects && first
+    }
+    is_letter && first
+}
+
+/// Digits, and numbers such as `²` and `½`. Roman numerals are letters.
+priv fn is_number(c: u32) -> bool {
+    c >= '0' && c <= '9' || c == 0xb2 || c == 0xb3 || c == 0xb9 || c >= 0xbc && c <= 0xbe
+        || c >= 0x2070 && c <= 0x2089 && c != 0x2071 && c != 0x207f || c >= 0x2150 && c <= 0x215f || c == 0x2189
+        || c >= 0x2460 && c <= 0x249b || c >= 0x2776 && c <= 0x2793
+        || c >= 128 && nt.text.unicode.props(c).line_break() == nt.text.unicode.LB_NUMERIC
+}
+
+/// Marks and invisible characters belong to what is before them (rule WB4).
+priv fn joins(c: u32) -> bool {
+    if c < 0xad || c == 0x200b || c == 0xa0 { return false }
+    let p = nt.text.unicode.props(c)
+    p.is_mark() || p.is_default_ignorable()
+}
+
+/// Blink's ItalicMathVariant in math_transform.cc.
+priv fn math_italic(c: u32) -> u32 {
+    match c {
+        // It was in Unicode before the other italic letters.
+        'h' => 0x210e
+        0x131 => 0x1d6a4
+        0x237 => 0x1d6a5
+        _ if c >= 'A' && c <= 'Z' => c - 'A' + 0x1d434
+        _ if c >= 'a' && c <= 'z' => c - 'a' + 0x1d44e
+        0x3a2 => c
+        _ if c >= 0x391 && c <= 0x3a9 => c - 0x391 + 0x1d6e2
+        _ if c >= 0x3b1 && c <= 0x3c9 => c - 0x3b1 + 0x1d6fc
+        0x3f4 => 0x1d6f3
+        0x2207 => 0x1d6fb
+        0x2202 => 0x1d715
+        0x3f5 => 0x1d716
+        0x3d1 => 0x1d717
+        0x3f0 => 0x1d718
+        0x3d5 => 0x1d719
+        0x3f1 => 0x1d71a
+        0x3d6 => 0x1d71b
+        _ => c
+    }
+}

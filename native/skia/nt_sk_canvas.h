@@ -12,6 +12,8 @@
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out);
 // The largest scale at which the outline of a line is worked out.
 float nt_sk_finest(const SkPath &path, const SkPaint &paint);
+// Whether a line can be drawn as it is. nt_sk_draw_stroke does something about the others.
+bool nt_sk_is_fine(const SkCanvas &canvas, const SkPath &path, const SkPaint &paint);
 // Draws a line with that limit.
 void nt_sk_draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint paint);
 
