@@ -1,12 +1,12 @@
 // Asks real Chromium how values mix and how easing curves run, and writes the answers as Blood data.
-// Run from the repository root with Playwright's Chromium: node tools/motion-oracle/generate.js
-const { chromium } = require('playwright');
+// Run from the repository root with Playwright installed: node tools/motion-oracle/generate.js
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const pairs = require('./pairs.js');
 const scenes = require('./scenes.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$') + '"';
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const page = await browser.newPage();
   await page.setContent('<!doctype html><div><p id=a>x</div>');
   const mixes = await page.evaluate(pairs => {

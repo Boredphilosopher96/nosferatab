@@ -10,9 +10,8 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compareStyles, compareGeometry } from '../harness/runner/lib/compare.mjs';
-import { fetchChromium } from '../harness/runner/lib/chromium.mjs';
 
-const { chromium } = createRequire(import.meta.url)('playwright');
+const { launch } = createRequire(import.meta.url)('./pinned.js');
 const [mode = 'single', arg = '', count = '20'] = process.argv.slice(2);
 const OUT = process.env.OUT ?? '/tmp/css-random';
 const BROWSER = path.resolve(process.env.BROWSER ?? 'out/nosferatab');
@@ -71,7 +70,7 @@ const escape = (s) => s.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
 const html = (cases) => `<!doctype html><meta charset=utf-8><style>@font-face { font-family: Inter; src: url(${FONT}) } html { font-family: Inter }\nsection { position: relative; width: 400px; height: 100px; overflow: hidden }</style><body>` +
   cases.map((c) => `<section style="${escape(c[0] ?? '')}"><div title=t style="${escape(c[1])}">Some text<b style="${escape(c[2] ?? '')}">bold</b></div></section>`).join('\n');
 
-const browser = await chromium.launch({ executablePath: process.env.CHROMIUM ?? await fetchChromium('chrome-headless-shell') });
+const browser = await launch();
 const accepted = async () => {
   const page = await browser.newPage();
   const lists = await page.evaluate(([names, keywords, colors, generic, corpus]) => {
