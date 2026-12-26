@@ -68,7 +68,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| Not planned | WebGL, WebGPU, video playback, PDF, printing. The ledger reports them |
+| Not planned | WebGL, WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:

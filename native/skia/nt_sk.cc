@@ -2366,6 +2366,25 @@ bool nt_sk_list_is_sound(const uint8_t *list, size_t words) {
   return list_is_sound(list, words, looks);
 }
 void nt_sk_play(SkCanvas &canvas, const uint8_t *list, size_t words) { play(canvas, list, words); }
+bool nt_sk_play_seen(SkCanvas &canvas, const uint8_t *list, size_t words, const std::function<bool(const SkPoint *)> &before) {
+  Cull cull(canvas);
+  bool ok = true;
+  for (size_t at = 0; at < words && ok; at += 1 + (word(list, at) >> 8)) {
+    uint32_t op = word(list, at) & 0xff, n = word(list, at) >> 8;
+    const uint8_t *p = list + (at + 1) * 4;
+    if (cull.skips(op, p, n)) continue;
+    if (op == kGlyphs) {
+      SkPoint start = {number(p, 3) + (n > 5 ? number(p, 6) : 0), number(p, 4) + (n > 5 ? number(p, 7) : 0)};
+      start = canvas.getTotalMatrix().mapPoint(start);
+      ok = before(&start);
+    } else {
+      ok = before(nullptr);
+    }
+    if (ok) draw(canvas, op, p, n);
+  }
+  nt_sk_drew();
+  return ok;
+}
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
   auto f = fonts().get(font);
   if (f) *out = sized(*f, size);
