@@ -4469,7 +4469,7 @@ nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
 }
 nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
   auto packet = std::make_unique<nt_v8_packet>();
-  if (n > 9 && !bytes[0]) {  // see nt_v8_packet_bytes; sizes that don't fit leave bytes that V8 refuses
+  if (n > 9 && !bytes[0]) {  // see nt_v8_packet_bytes
     auto size_at = [&](size_t i) { uint64_t v; memcpy(&v, bytes + 1 + 8 * i, 8); return v; };
     uint64_t count = size_at(0);
     size_t left = n - 9;
@@ -4496,9 +4496,16 @@ nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
       }
     }
   }
-  packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
+  // V8 would take bytes without its mark for some of its oldest format. It refuses a mark without a version.
+  static const uint8_t bad = 0xff;
+  if (!n || bytes[0] != bad) {
+    packet->described.clear();
+    bytes = &bad;
+    n = 1;
+  }
+  packet->bytes = static_cast<uint8_t *>(malloc(n));
   if (!packet->bytes) abort();
-  if (n) memcpy(packet->bytes, bytes, n);
+  memcpy(packet->bytes, bytes, n);
   packet->len = n;
   // Only the reader knows whether there are any.
   packet->has_errors = true;
