@@ -185,6 +185,14 @@ NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, si
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
 NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);
+// The page and world whose ids name this object of ours, and what it is there. 0 for anything else, and
+// while no pages share their objects.
+NT_API int32_t nt_v8_home(nt_v8_rt *, nt_v8_val, nt_v8_page *page, uint32_t *world, nt_v8_arg *);
+// A whole tree went to another page, where each node with an even place is the one after it. Its wrappers stay as they are and name the
+// new nodes, except for those of a driver's worlds, which end.
+NT_API void nt_v8_tree_moved(nt_v8_rt *, uint32_t group, uint32_t world, const nt_v8_node *nodes, size_t len);
+// The same for an object, which keeps its interface.
+NT_API void nt_v8_object_moved(nt_v8_rt *, nt_v8_val, uint32_t world, nt_v8_object to);
 /* Shows an interface of workers in a world, which has the others from the start. */
 NT_API void nt_v8_expose(nt_v8_rt *, uint32_t world, uint32_t iface);
 /* A function as it was before any script could replace it: "setTimeout", "clearTimeout" or "error" of the console. */

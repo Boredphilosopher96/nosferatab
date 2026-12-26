@@ -799,6 +799,13 @@ live and die together, listeners and closures included, and V8's collector sees 
   (`Js.keep`). A root would keep a detached tree alive through its own listener.
 - Events, lists and other objects that are not nodes work the same way without an anchor: V8 reports
   a dead wrapper, and Blood frees the row (`Js.take_dead_objects`).
+- A node that a script puts into a document of another page (`engine/script/strangers.blood`) can't keep
+  its number. `Page.pack` describes the tree as text and places in a list, `Page.unpack` builds it there, and
+  `Js.tree_moved` lets the wrappers name the new nodes, so scripts of both pages keep their objects.
+  Listeners, control values and shadow trees move too. A custom element keeps its class through
+  `Page.brought`, which names the page that defined it. `Js.home` tells whose an object is.
+- Events and ranges move alike with `Js.object_moved`. An observer of another page's nodes has a stand-in
+  there that tells it.
 - When an anchor dies, V8 queues the tree's root, and Blood frees it later (`Js.take_dead`).
 - A detached tree that no script ever touched has no wrapper and is freed at once.
 

@@ -156,6 +156,7 @@ struct Method {
   bool enumerable;  // of a late member
   uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
+  bool follows;     // works on the page of its first argument, a node
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };

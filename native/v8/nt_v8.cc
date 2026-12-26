@@ -556,10 +556,19 @@ class Text {
   std::unique_ptr<char[]> heap_;
 };
 
+// The world whose page knows this wrapper's id. NULL for a window, for its `location`, and before a
+// constructor has answered.
+World *home_of(nt_v8_rt *rt, const Identity *who) {
+  if (!who || int32_t(who->iface) == rt->window || int32_t(who->iface) == rt->location) return nullptr;
+  uint32_t world = static_cast<const Wrapper *>(who)->world;
+  return world < rt->worlds.size() ? rt->worlds[world].get() : nullptr;
+}
 // The world of the page that a wrapper belongs to: `w`, or that of a page which shares scripts with it.
 // NULL when that page is gone.
 World *owner_of(World *w, Local<Value> v) {
   if (!w->rt->shares || !v->IsObject() || !is_wrapper(v.As<v8::Object>())) return w;
+  // Nodes and events can move to another page than the one whose script made them.
+  if (World *home = home_of(w->rt, identity(w->rt->iso, v.As<v8::Object>()))) return home->group == w->group ? w : home;
   Local<v8::Context> cx;
   if (!v.As<v8::Object>()->GetCreationContext(w->rt->iso).ToLocal(&cx)) return w;
   World *o = world_of(cx);
@@ -1020,12 +1029,14 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   Local<v8::Context> cx = iso->GetCurrentContext();
   World *w = calling_world(m.rt);
+  // A node can outlive the page that made it, in another one.
+  if (!w && !construct && is_wrapper(info.This())) w = home_of(m.rt, identity(iso, info.This()));
   if (!w) return;
   uint32_t given = uint32_t(info.Length()), declared = uint32_t(m.args.size());
   if (w->rt->shares && !construct) {
     // A member borrowed from another page works on the object's own. So does `getComputedStyle`.
     w = owner_of(w, info.This());
-    if (w && given && declared && m.args[0] == 'N' && int32_t(m.iface) == w->rt->window) w = owner_of(w, info[0]);
+    if (w && given && m.follows) w = owner_of(w, info[0]);
     if (!w) return answer_orphan(m, info);
     // V8 checks members that are read from a window of another origin, not those that are lent to it.
     Local<v8::Context> to = w->context.Get(iso);
@@ -1050,6 +1061,7 @@ void called(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
     if (!k.blank) {
       Wrapper *blank = m.rt->wrappers.take();
       blank->iface = uint16_t(m.iface);
+      blank->world = UINT32_MAX;
       k.blank = blank->at;
     }
     identify(m.rt, info.This(), &m.rt->wrappers[k.blank]);
@@ -3658,7 +3670,8 @@ void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
-  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false};
+  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false, false};
+  m.follows = args_len && args[0] == 'N' && (m.name == "getComputedStyle" || m.name == "createTreeWalker" || m.name == "createNodeIterator" || m.name == "serializeToString");
   if (kind == NT_V8_LATE) {
     if (!(constant >= 0 && constant < 64)) return -1;
     std::string_view how(reinterpret_cast<const char *>(args), args_len);
@@ -4504,6 +4517,70 @@ void nt_v8_tree_left(nt_v8_rt *rt, int64_t group, const nt_v8_node *nodes, size_
     if (wrapper_at(w, top)) continue;
     if (Wrapper *to = wrap_alone(w, top, top_iface)) join(rt, to, of);
   }
+}
+int32_t nt_v8_home(nt_v8_rt *rt, nt_v8_val v, nt_v8_page *page, uint32_t *world, nt_v8_arg *a) {
+  if (!rt->shares) return 0;
+  Enter e(rt);
+  Local<Value> o = value(rt, v);
+  if (!o->IsObject() || !is_wrapper(o.As<v8::Object>())) return 0;
+  const Identity *who = identity(rt->iso, o.As<v8::Object>());
+  World *w = home_of(rt, who);
+  if (!w && who && int32_t(who->iface) == rt->window && who->id < rt->worlds.size()) w = rt->worlds[who->id].get();
+  if (!w) return 0;
+  *page = w->group->page;
+  *world = w->id;
+  *a = {NT_V8_UNDEFINED, 0, 0, 0, 0, v};
+  describe_wrapper(rt->iso, o.As<v8::Object>(), *a);
+  return 1;
+}
+// Lists by node id have room for this one afterwards.
+static void make_room(World *w, uint32_t id) {
+  if (id >= w->nodes.size()) w->nodes.resize(std::max(size_t(id) + 1, w->nodes.size() + w->nodes.size() / 2));
+}
+void nt_v8_tree_moved(nt_v8_rt *rt, uint32_t group, uint32_t world, const nt_v8_node *nodes, size_t len) {
+  Group *g = group_at(rt, group);
+  if (!g) return;
+  Enter e(rt);
+  v8::HandleScope hs(rt->iso);
+  World *target = nt_world(rt, world);
+  // What was lent names nodes that are gone.
+  rt->loan = {};
+  for (World *w : g->worlds)
+    for (size_t i = 0; i + 1 < len; i += 2) {
+      const nt_v8_node &to = nodes[i + 1];
+      Wrapper *n = wrapper_at(w, nodes[i]);
+      if (!n) continue;
+      w->nodes[nodes[i].id] = nullptr;
+      w->ended++;
+      if (!w->main) {
+        // Those of a driver's world end here. Their neighbors do too, since the whole tree moves.
+        disown(rt, n);
+        continue;
+      }
+      n->id = to.id;
+      n->extra = to.generation;
+      n->world = target->id;
+      make_room(target, n->id);
+      target->nodes[n->id] = slot_of(*n);
+      Local<v8::Object> o = n->handle.Get(rt->iso);
+      set_near(rt, o, near_of(rt, *n, target->id));
+      // Objects such as its `style` belong to the old page.
+      o->SetInternalField(kOwn, v8::Undefined(rt->iso));
+    }
+}
+void nt_v8_object_moved(nt_v8_rt *rt, nt_v8_val v, uint32_t world, nt_v8_object to) {
+  Enter e(rt);
+  Local<Value> o = value(rt, v);
+  if (!o->IsObject() || !is_wrapper(o.As<v8::Object>())) return;
+  auto *who = static_cast<Wrapper *>(identity(rt->iso, o.As<v8::Object>()));
+  World *target = nt_world(rt, world);
+  if (!home_of(rt, who) || who->is_node) return;
+  forget(rt, who);
+  who->id = to.id;
+  who->world = target->id;
+  uint64_t key = key_of(to);
+  target->objects[key] = who;
+  hold(target->group->object_holders, key);
 }
 size_t nt_v8_take_dead_nodes(nt_v8_rt *rt, uint32_t group, nt_v8_node *o, size_t cap) {
   Group *g = group_at(rt, group);
