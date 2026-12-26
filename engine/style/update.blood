@@ -35,6 +35,44 @@ pub struct Shown {
     pub target: nt.base.NodeId
 }
 
+/// What changed since the last layout. Layout reads it and clears it, so it is one list for as many
+/// style updates as there were in between. Nodes can be in it twice, or be gone by now.
+pub struct Touched {
+    /// Elements whose style changed, or that of one of their generated boxes.
+    pub nodes: Vec<nt.base.NodeId>
+    /// Text nodes with new text.
+    pub texts: Vec<nt.base.NodeId>
+    /// The tops of trees that joined the document.
+    pub inserted: Vec<nt.base.NodeId>
+    /// Boxes appear or go.
+    pub rebuild: bool
+    /// Style ids mean something else than before.
+    pub is_renewed: bool
+}
+pub fn Touched.new() -> Touched { Touched { nodes: [], texts: [], inserted: [], rebuild: false, is_renewed: false } }
+pub fn Touched.clear(mut t: Touched) {
+    t.nodes.clear()
+    t.texts.clear()
+    t.inserted.clear()
+    t.rebuild = false
+    t.is_renewed = false
+}
+
+/// Keeps the list short while only colors change, which layout doesn't come to see.
+priv fn Touched.trim(mut t: Touched, bound: u64) {
+    if t.nodes.len() <= 2 * bound { return }
+    let seen: Vec<bool> = Vec.filled(bound, false)
+    let kept: u64 = 0
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if seen[n.at()] { continue }
+        seen[n.at()] = true
+        t.nodes[kept] = n
+        kept += 1
+    }
+    t.nodes.truncate(kept)
+}
+
 /// Per-node facts that only updates need, by node id.
 pub struct Tracking {
     priv nodes: Vec<NodeState>
@@ -242,6 +280,8 @@ pub fn Styles.update(
     }
     let space = ""
     if fresh {
+        // Other sheets can also mean other `@counter-style` rules.
+        s.touched.rebuild = true
         s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
         s.tracking.mark(doc, nt.dom.ROOT, TREE)
     }
@@ -257,7 +297,11 @@ pub fn Styles.update(
             .Inserted { node } => {
                 if doc.kind(node) == .Free || !doc.is_within(node, nt.dom.ROOT) { continue }
                 let parent = doc.node(node).parent
-                if doc.kind(node) == .Element || doc.kind(node) == .Text { damage = .Rebuild }
+                if doc.kind(node) == .Element || doc.kind(node) == .Text {
+                    damage = .Rebuild
+                    s.touched.inserted.push(node)
+                    s.touched.rebuild = true
+                }
                 if fresh { continue }
                 s.read_tree(doc, mut names, node, mut space)
                 if doc.kind(node) == .Element { s.mark_children(doc, parent, doc.node(node).prev, doc.node(node).next, true, doc.node(node).name) }
@@ -267,6 +311,7 @@ pub fn Styles.update(
             .Removed { parent, node, next } => {
                 damage = .Rebuild
                 if s.motion.live != 0 { s.motion.drop_dead(doc) }
+                s.touched.rebuild = true
                 if fresh || doc.kind(parent) == .Free || !doc.is_within(parent, nt.dom.ROOT) { continue }
                 // Where it was is known only while its next sibling is still in place.
                 let tag = if doc.kind(node) == .Element { doc.node(node).name } else { nt.base.Atom.none() }
@@ -282,14 +327,24 @@ pub fn Styles.update(
                 if doc.kind(node) != .Text || !doc.is_within(node, nt.dom.ROOT) { continue }
                 // Text that becomes blank, or stops being blank, can lose or gain its box.
                 damage = .Rebuild
+                s.touched.texts.push(node)
                 if fresh { continue }
                 s.mark_empty(doc, doc.node(node).parent)
                 s.text_changed(doc, mut names, doc.node(node).parent, mut space)
             }
             .AttrSet { node, name } => {
                 if fresh || doc.kind(node) != .Element || !doc.is_within(node, nt.dom.ROOT) { continue }
+                if doc.node(node).ns != .Svg && is_read_by_layout(name) {
+                    damage = .Rebuild
+                    s.touched.nodes.push(node)
+                    s.touched.rebuild = true
+                }
                 s.attr_changed(doc, mut names, node, name, mut space)
-                if doc.node(node).ns == .Svg { damage = std.num.max(damage, svg_cost(doc.node(node).name, name)) }
+                if doc.node(node).ns == .Svg {
+                    let cost = svg_cost(doc.node(node).name, name)
+                    if cost == .Layout { s.touched.nodes.push(node) }
+                    damage = std.num.max(damage, cost)
+                }
             }
             .HandlerSet { .. } => { }
         }
@@ -298,6 +353,7 @@ pub fn Styles.update(
     // What a `use` copies may have no style of its own to compare.
     if s.has_use && damage == .None && s.tracking.nodes[nt.dom.ROOT.at()].marks != 0 { damage = .Paint }
     damage = std.num.max(damage, s.walk(doc, names, states, mut ledger))
+    s.touched.trim(doc.bound())
     if s.limit == 0 { s.set_limit() }
     if s.row_count() <= s.limit { return damage }
     // Only now, so that what looks at the old and the new style of an element has seen this change.
@@ -374,6 +430,21 @@ priv fn Tracking.mark_twin(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.
 /// Text came, went or changed in `parent`.
 priv fn Styles.mark_empty(mut s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId) {
     if doc.kind(parent) == .Element { s.tracking.mark_reach(doc, s.engine.features, parent, s.engine.features.of_pseudo(.Empty)) }
+}
+
+/// Whether boxes are built or sized from an attribute itself, as those of tables, lists, form
+/// controls and images are. Others work through styles.
+priv fn is_read_by_layout(name: nt.base.Atom) -> bool {
+    for n in [
+        nt.base.names.VALUE, nt.base.names.STEP, nt.base.names.SIZE, nt.base.names.COLS, nt.base.names.ROWS
+        nt.base.names.TYPE, nt.base.names.MIN, nt.base.names.MAX, nt.base.names.REVERSED, nt.base.names.START
+        nt.base.names.COLSPAN, nt.base.names.ROWSPAN, nt.base.names.SPAN, nt.base.names.NOWRAP
+        nt.base.names.WIDTH, nt.base.names.HEIGHT, nt.base.names.PLACEHOLDER, nt.base.names.MULTIPLE
+        nt.base.names.LABEL, nt.base.names.WRAP
+    ] {
+        if n == name { return true }
+    }
+    false
 }
 
 priv fn Styles.attr_changed(
@@ -496,7 +567,10 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
             s.nodes[n.at()] = new
             s.resolve_pseudos(doc, names, mut ledger, n, new, after, up.blockify, mut pseudos)
             s.motion.only_time = false
-            damage = std.num.max(damage, s.replace_pseudos(n, mut pseudos))
+            let made = s.replace_pseudos(n, mut pseudos)
+            damage = std.num.max(damage, made)
+            if made != .None || new != old { s.touched.nodes.push(n) }
+            if made == .Rebuild { s.touched.rebuild = true }
             if new != old {
                 damage = std.num.max(damage, s.difference(old, new))
                 if s.children_differ(old, new) { force |= SELF }
