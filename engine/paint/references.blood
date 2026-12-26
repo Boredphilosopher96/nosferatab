@@ -45,22 +45,24 @@ priv fn reference_of(all: Vec<Reference>, row: u64) -> Option<view Reference> {
     if from < all.len() && all[from].row.to_u64() == row { .Some(all[from]) } else { .None }
 }
 
-/// Whether a value of `filter` or `mask-image` names an element of the page.
+/// Whether a value of `filter`, `clip-path` or `mask-image` names an element of the page or, as far as its address
+/// tells, of another file.
 priv fn names_element(v: Option<view nt.css.Value>) -> bool {
     let .Some(v) = v else { return false }
-    if is_page_reference(v) { return true }
+    if is_reference(v) { return true }
     if v is .List { items, .. } {
-        for x in items { if is_page_reference(x) { return true } }
+        for x in items { if is_reference(x) { return true } }
     }
     false
 }
 
 /// Draws and measures all that the layers of the page refer to, or only finds the clips.
 priv fn find_references(
-    page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, mut ledger: nt.base.Ledger, only_clips: bool
+    page: SvgPage, mut styles: nt.style.Styles, mut files: Option<SvgFiles>, tree: nt.layout.Tree, p: Plan, mut ledger: nt.base.Ledger, only_clips: bool
 ) -> Vec<Reference> needs { nt.text.Shaper } {
     let out: Vec<Reference> = []
     let w = SvgWork.new()
+    w.files = std.mem.take(mut files)
     // What each layer and all in it can draw on, for the regions of filters.
     let seen: Vec<RectF> = []
     for row in 1..p.layers.len() {
@@ -85,7 +87,7 @@ priv fn find_references(
             // All pieces of an inline box have the clip of the first.
             let first = unsnapped_rect(clip_ground(p, styles, tree, i).at)
             let from = nt.svg.Affine.moving(first.x.to_f64(), first.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
-            page_clip(mut one, only_clips, page, mut styles, mut w, mut ledger, tree, id, node, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: first.w / zoom, y1: first.h / zoom }, from)
+            page_clip(mut one, only_clips, page, mut styles, mut w, mut ledger, tree, id, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: first.w / zoom, y1: first.h / zoom }, from)
         }
         if masks { one.masks = page_masks(page, mut styles, mut w, mut ledger, tree, ground, zoom) }
         let space = SvgSpace { w: box.x1, h: box.y1, to_box: to_page, depth: 0 }
@@ -113,12 +115,14 @@ priv fn find_references(
         out.push(move one)
     }
     if w.left == 0 { ledger.note(.Paint, .Visual, "svg.too-many", nt.dom.ROOT) }
+    files = std.mem.take(mut w.files)
     out
 }
 
 /// SVGViewportResolver: the size that percentages in a resource refer to, which is that of the `svg` around it.
 priv fn space_around(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, node: nt.base.NodeId) -> SvgSpace {
     let out = SvgSpace { w: 0.0, h: 0.0, to_box: nt.svg.IDENTITY, depth: 0 }
+    if page.in_file { return file_space(page) }
     let n = page.doc.node(node).parent
     while !n.is_none() && !(page.doc.node(n).name == nt.base.names.SVG && page.doc.node(n).ns == .Svg) { n = page.doc.node(n).parent }
     if n.is_none() { return out }
@@ -139,11 +143,33 @@ priv fn space_around(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tre
 }
 
 priv fn page_clip(
-    mut out: Reference, only_clips: bool, page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, tree: nt.layout.Tree, id: nt.base.StyleId, node: nt.base.NodeId
+    mut out: Reference, only_clips: bool, page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, tree: nt.layout.Tree, id: nt.base.StyleId
     box: nt.svg.Bounds, to_page: nt.svg.Affine
 ) needs { nt.text.Shaper } {
     let url = ""
     if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(.Url(u)) { url = u.clone() }
+    if is_outside(url) {
+        let o = match w.take_outside(page, mut ledger, url, page.images.reference_key(url)) {
+            .Missing => { return }
+            .Loading => {
+                // Nothing shows before the file is here.
+                out.cut = .Some((nt.svg.Path.new(), 0))
+                return
+            }
+            .Here(o) => o
+        }
+        let own = SvgPage { doc: o.doc, names: o.names, states: o.states, view: page.view, images: page.images, in_file: true }
+        page_clip_named(mut out, only_clips, own, mut o.styles, mut o.w, mut ledger, tree, fragment_of(url), box, to_page)
+        w.put_outside(move o)
+        return
+    }
+    page_clip_named(mut out, only_clips, page, mut styles, mut w, mut ledger, tree, url, box, to_page)
+}
+
+priv fn page_clip_named(
+    mut out: Reference, only_clips: bool, page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, tree: nt.layout.Tree, url: str
+    box: nt.svg.Bounds, to_page: nt.svg.Affine
+) needs { nt.text.Shaper } {
     let .Some(clip) = clip_named(page, mut styles, mut w, mut ledger, url) else { return }
     let space = space_around(page, styles, tree, clip)
     if clip_of(page, mut styles, mut w, mut ledger, clip, .Some(box), space, to_page) is .Some(paths) {
@@ -165,33 +191,46 @@ priv fn page_masks(
     let named: Vec<(u32, str, Area)> = []
     if rare_value(styles, ground.style, nt.css.prop.MASK_IMAGE) is .Some(v) {
         for k in 0..entry_count(v) {
-            if entry(v, k) is .Url(u) && u.starts_with("#") { named.push((k.to_u32(), u.clone(), mask_fill_of(styles.rare_of(ground.style), k).origin)) }
+            if entry(v, k) is .Url(u) && u.contains("#") { named.push((k.to_u32(), u.clone(), mask_fill_of(styles.rare_of(ground.style), k).origin)) }
         }
     }
     for (layer, url, origin) in named {
-        let one = MaskContent { layer, list: List.new(), by_lightness: false }
-        if w.find(page, url) is .Some(mask) && page.doc.node(mask).name == nt.base.names.MASK && page.doc.node(mask).ns == .Svg {
-            let inset = match origin {
-                .Padding => edges_in(ground.border, -1.0)
-                .Content => edges_in(summed(ground.border, ground.padding), -1.0)
-                _ => EdgesF { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
-            }
-            let at = unsnapped_rect(ground.at).outset(inset)
-            let to_page = nt.svg.Affine.moving(at.x.to_f64(), at.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
-            let own = w.style_anywhere(page, mut styles, mut ledger, mask)
-            let matches = true
-            if layer_value(styles.rare_of(ground.style), nt.css.prop.MASK_MODE, layer.to_u64()) is .Some(m) { matches = !(m.is_kw(nt.css.kw.LUMINANCE) || m.is_kw(nt.css.kw.ALPHA)) }
-            one.by_lightness = matches && is_bright_mask(styles, own)
-            w.list.save()
-            w.list.transform(matrix_from(to_page))
-            let space = SvgSpace { to_box: to_page, ..space_around(page, styles, tree, mask) }
-            draw_mask_content(page, mut styles, mut w, mut ledger, mask, own, space, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: at.w / zoom, y1: at.h / zoom })
-            w.list.restore()
-            one.list = std.mem.replace(mut w.list, List.new())
+        let inset = match origin {
+            .Padding => edges_in(ground.border, -1.0)
+            .Content => edges_in(summed(ground.border, ground.padding), -1.0)
+            _ => EdgesF { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
         }
-        out.push(move one)
+        let at = unsnapped_rect(ground.at).outset(inset)
+        let by_type = true
+        if layer_value(styles.rare_of(ground.style), nt.css.prop.MASK_MODE, layer.to_u64()) is .Some(m) { by_type = !(m.is_kw(nt.css.kw.LUMINANCE) || m.is_kw(nt.css.kw.ALPHA)) }
+        if !is_outside(url) {
+            out.push(page_mask(page, mut styles, mut w, mut ledger, tree, url, layer, at, zoom, by_type) ?? MaskContent { layer, list: List.new(), by_lightness: false })
+            continue
+        }
+        // Without a `mask` in the file, the file is the picture.
+        if !may_hold_mask(page, url) { continue }
+        let .Here(o) = w.take_outside(page, mut ledger, url, page.images.mask_key(url)) else { continue }
+        let o = o
+        let own = SvgPage { doc: o.doc, names: o.names, states: o.states, view: page.view, images: page.images, in_file: true }
+        if page_mask(own, mut o.styles, mut o.w, mut ledger, tree, fragment_of(url), layer, at, zoom, by_type) is .Some(one) { out.push(move one) }
+        w.put_outside(move o)
     }
     out
+}
+
+/// What the `mask` that `url` names draws for a box at `at`. `None` if it names none.
+priv fn page_mask(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, tree: nt.layout.Tree, url: str, layer: u32, at: RectF, zoom: f32, by_type: bool
+) -> Option<MaskContent> needs { nt.text.Shaper } {
+    let mask = mask_named(page, mut w, url)?
+    let to_page = nt.svg.Affine.moving(at.x.to_f64(), at.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
+    let own = w.style_anywhere(page, mut styles, mut ledger, mask)
+    w.list.save()
+    w.list.transform(matrix_from(to_page))
+    let space = SvgSpace { to_box: to_page, ..space_around(page, styles, tree, mask) }
+    draw_mask_content(page, mut styles, mut w, mut ledger, mask, own, space, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: at.w / zoom, y1: at.h / zoom })
+    w.list.restore()
+    .Some(MaskContent { layer, list: std.mem.replace(mut w.list, List.new()), by_lightness: by_type && is_bright_mask(styles, own) })
 }
 
 /// BuildFilterOperations. Colors stay linear between two `filter` elements, and also in the functions after one.
@@ -214,10 +253,13 @@ priv fn page_filters(
                     if name.raw == nt.css.kw.DROP_SHADOW && args.len() > 0 && !has_own_color(args[0]) { is_secret = true }
                 }
                 .Url(u) => {
-                    let .Some(filter) = w.find(page, u) else { continue }
-                    if page.doc.node(filter).name != nt.base.names.FILTER || page.doc.node(filter).ns != .Svg { continue }
+                    let made = match find_filter(page, mut styles, mut w, mut ledger, u.clone(), node, space, box, is_linear, is_secret) {
+                        .Absent => { continue }
+                        .Hides => Option<Graph>.None
+                        .Steps(g) => Option<Graph>.Some(move g)
+                    }
                     if functions.len() > 0 { out.push(.Functions(std.mem.take(mut functions))) }
-                    if filter_steps(page, mut styles, mut w, mut ledger, filter, node, space, box, is_linear, is_secret) is .Some(g) {
+                    if made is .Some(g) {
                         is_linear = g.ends_linear
                         is_secret = g.ends_secret
                         if g.count > 0 { out.push(.Steps { words: g.words, to_page: space.to_box, whole: g.whole }) }
