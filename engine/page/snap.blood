@@ -1,0 +1,672 @@
+/// Where a scroll container with `scroll-snap-type` comes to rest. Ports cc/input/scroll_snap_data.cc
+/// and cc/input/snap_selection_strategy.cc, and the measuring of Blink's snap_coordinator.cc.
+///
+/// Positions count from the left and top end of the range, as in Blink, so they are never negative.
+/// They are `f32` because ties between areas depend on how Blink rounds. Pairs hold the horizontal
+/// axis first, and `d` is the axis at hand.
+namespace nt.page
+
+@derive(Copy, Eq, Show)
+priv enum SnapAlign { None, Start, Center, End }
+
+/// An element with `scroll-snap-align`, relative to the padding box of its scroll container.
+@derive(Copy, Eq, Show)
+priv struct SnapArea {
+    node: nt.base.NodeId
+    align: [SnapAlign; 2]
+    from: [f32; 2]
+    to: [f32; 2]
+    /// `scroll-snap-stop: always`
+    always: bool
+    /// Row of the nearest area around this one in the same container.
+    around: Option<u64>
+}
+
+/// `None` has no use for the areas.
+@derive(Copy, Eq, Show)
+priv enum SnapAxis { X, Y, Both, Pair }
+
+/// A scroll container that snaps, and what it can snap to: SnapContainerData in Chromium.
+priv struct SnapPort {
+    node: nt.base.NodeRef
+    axis: SnapAxis
+    mandatory: bool
+    /// The padding box without `scroll-padding`.
+    from: [f32; 2]
+    to: [f32; 2]
+    most: [f32; 2]
+    /// How far away an area can be.
+    reach: [f32; 2]
+    /// The area that `:target` names or is in.
+    targeted: nt.base.NodeId
+    areas: Vec<SnapArea>
+    /// The areas that it snapped to last. It stays with them when layout changes.
+    held: [nt.base.NodeId; 2]
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way {
+    /// To the nearest place.
+    End
+    /// To the next place in a direction, as an arrow key does.
+    Next
+    /// In a direction, but as near as possible to a distance.
+    Far
+}
+
+/// What a scroll asks for: SnapSelectionStrategy in Chromium.
+@derive(Copy, Show)
+priv struct Aim {
+    way: Way
+    now: [f32; 2]
+    /// 0 for an axis that isn't scrolled.
+    step: [f32; 2]
+    /// Only for `End`.
+    scrolled: [bool; 2]
+    /// Stay with the areas of the last time.
+    keeps: bool
+    /// Only areas with `scroll-snap-stop: always` count.
+    only_always: bool
+    /// Places nearer or farther than these are the second choice.
+    least: [f32; 2]
+    most: [f32; 2]
+}
+
+priv const FAR: f32 = 3.0e38
+priv const NOBODY: nt.base.NodeId = nt.base.NodeId { raw: 0xffff_ffff }
+
+fn Aim.end(at: [f32; 2], x: bool, y: bool) -> Aim {
+    Aim { way: .End, now: at, step: [0.0; 2], scrolled: [x, y], keeps: false, only_always: false, least: [0.0; 2], most: [FAR; 2] }
+}
+fn Aim.next(now: [f32; 2], step: [f32; 2]) -> Aim { Aim { way: .Next, step, most: [0.0; 2], ..Aim.end(now, false, false) } }
+fn Aim.far(now: [f32; 2], step: [f32; 2]) -> Aim { Aim { way: .Far, step, ..Aim.end(now, false, false) } }
+/// `page` is the size of what shows, and `down` is 1 or -1.
+fn Aim.page(now: [f32; 2], down: f32, page: i32, step: i32) -> Aim {
+    let least = std.num.max((page.to_f32() * 0.4).to_i32(), 1).to_f32()
+    Aim { least: [0.0, least], most: [FAR, std.num.max(page, 1).to_f32()], ..Aim.far(now, [0.0, down * step.to_f32()]) }
+}
+
+fn Aim.scrolls(a: Aim, d: u64) -> bool { if a.way == .End { a.scrolled[d] } else { a.step[d] != 0.0 } }
+fn Aim.goal(a: Aim, d: u64) -> f32 { if a.way == .End { a.now[d] } else { a.now[d] + a.step[d] } }
+/// Distances count from here.
+fn Aim.base(a: Aim, d: u64) -> f32 { if a.way == .Far { a.now[d] + a.step[d] } else { a.now[d] } }
+/// Offsets are whole px, so a place within 1 px counts as where it is.
+fn Aim.allows(a: Aim, d: u64, at: f32) -> bool {
+    if a.way == .End { return a.scrolled[d] }
+    let by = at - a.now[d]
+    a.step[d] > 0.0 && by >= 1.0 || a.step[d] < 0.0 && by <= -1.0
+}
+fn Aim.likes(a: Aim, d: u64, at: f32) -> bool {
+    if a.way == .End { return true }
+    let by = (at - a.now[d]).abs()
+    by >= a.least[d] && by <= a.most[d]
+}
+
+/// A place in one axis: SnapSearchResult in Chromium.
+@derive(Copy, Show)
+priv struct SnapStop {
+    at: f32
+    axis: u64
+    /// Row of the area. `None` for where the container is now.
+    area: Option<u64>
+    /// Where the container has to be in the other axis so that the area shows.
+    shows: Option<(f32, f32)>
+    /// The area is larger than what shows, and all of this range is as good.
+    covers: Option<(f32, f32)>
+    /// Another area at the same place that snaps in both axes, and its place in the other axis.
+    other: Option<(u64, f32)>
+}
+
+priv fn limited(v: f32, least: f32, most: f32) -> f32 { std.num.min(std.num.max(v, least), most) }
+
+fn SnapPort.size(p: SnapPort, d: u64) -> f32 { p.to[d] - p.from[d] }
+fn SnapPort.snaps(p: SnapPort, d: u64) -> bool { p.axis is .Both | .Pair || p.axis == (if d == 0 { SnapAxis.X } else { .Y }) }
+fn SnapArea.size(a: SnapArea, d: u64) -> f32 { a.to[d] - a.from[d] }
+fn SnapArea.snaps(a: SnapArea, d: u64) -> bool { a.align[d] != .None }
+fn SnapArea.is_dual(a: SnapArea) -> bool { a.snaps(0) && a.snaps(1) }
+
+/// IsValidSnapArea.
+fn SnapPort.takes(p: SnapPort, a: SnapArea, d: u64, aim: Aim) -> bool {
+    a.snaps(d) && (!aim.only_always || a.always) && (p.axis != .Pair || a.is_dual())
+}
+
+fn SnapPort.covered_by(p: SnapPort, a: SnapArea, d: u64) -> bool { a.size(d) >= p.size(d) }
+
+priv fn is_within_range(v: f32, r: Option<(f32, f32)>) -> bool { r is .Some(x) && v >= x.0 && v <= x.1 }
+
+/// IsMutualVisible.
+priv fn show_together(a: SnapStop, b: SnapStop) -> bool { is_within_range(b.at, a.shows) && is_within_range(a.at, b.shows) }
+
+/// GetSnapSearchResult. `goal` is where the scroll would end by itself.
+fn SnapPort.place(p: SnapPort, i: u64, d: u64, goal: f32, at_goal: bool) -> SnapStop {
+    let a = p.areas[i]
+    let at = match a.align[d] {
+        .Center => (a.from[d] + a.to[d]) / 2.0 - (p.from[d] + p.to[d]) / 2.0
+        .End => a.to[d] - p.to[d]
+        _ => a.from[d] - p.from[d]
+    }
+    let c = 1 - d
+    let first = std.num.max(a.from[c] - p.to[c], 0.0)
+    let last = std.num.min(a.to[c] - p.from[c], p.most[c])
+    let plain = SnapStop { at: limited(at, 0.0, p.most[d]), axis: d, area: .Some(i), shows: if first <= last { .Some((first, last)) } else { .None }, covers: .None, other: .None }
+    if p.covered_by(a, d) && p.covering(i, d, plain, goal) is .Some(k) && k.covers is .Some(r) {
+        if at_goal && k.at == goal || r.0 < plain.at && plain.at < r.1 { return k }
+    }
+    plain
+}
+
+/// FindCoveringCandidate: a place where area `i`, which is larger than what shows, fills all of it, and no
+/// area inside it is cut.
+fn SnapPort.covering(p: SnapPort, i: u64, d: u64, plain: SnapStop, goal: f32) -> Option<SnapStop> {
+    let c = 1 - d
+    let a = p.areas[i]
+    let start = goal + p.from[d]
+    let end = start + p.size(d)
+    let back = (a.from[d], a.to[d])
+    let middle = back
+    let ahead = back
+    for b in p.areas {
+        if !b.snaps(d) || p.axis == .Pair && !b.is_dual() { continue }
+        let gap = std.num.max(b.from[c] - a.to[c], a.from[c] - b.to[c])
+        let apart = gap >= (if p.axis is .Both | .Pair { 0.0 } else { p.size(c) })
+        let (from, to) = (b.from[d], b.to[d])
+        if from >= a.to[d] || to <= a.from[d] || apart { continue }
+        if from <= a.from[d] && to >= a.to[d] { continue }
+        if to < start { back.0 = std.num.max(back.0, to) } else { back.1 = std.num.min(back.1, from) }
+        if from > end { ahead.1 = std.num.min(ahead.1, from) } else { ahead.0 = std.num.max(ahead.0, to) }
+        if holds_range((from, to), (start, end)) || holds_range((start, end), (from, to)) { middle = (0.0, 0.0) }
+        else if from <= start { middle.0 = std.num.max(middle.0, to) }
+        else { middle.1 = std.num.min(middle.1, from) }
+    }
+    if p.dodging(a, d, middle, plain, goal) is .Some(x) { return .Some(x) }
+    let before = p.dodging(a, d, back, plain, goal)
+    let after = p.dodging(a, d, ahead, plain, goal)
+    let .Some(x) = before else { return after }
+    let .Some(y) = after else { return before }
+    .Some(if (x.at - goal).abs() < (y.at - goal).abs() { x } else { y })
+}
+
+/// RangeF::Contains, where a range doesn't hold an empty one at its end.
+priv fn holds_range(a: (f32, f32), b: (f32, f32)) -> bool {
+    b.0 >= a.0 && b.1 <= a.1 && (b.1 != a.1 || (b.0 == b.1) == (a.0 == a.1))
+}
+
+/// SearchResultForDodgingRange.
+fn SnapPort.dodging(p: SnapPort, a: SnapArea, d: u64, free: (f32, f32), plain: SnapStop, goal: f32) -> Option<SnapStop> {
+    if free.0 >= free.1 { return .None }
+    let first = free.0 - p.from[d]
+    let last = free.1 - p.from[d] - p.size(d)
+    if last > first { return .Some(SnapStop { at: limited(goal, first, last), covers: .Some((first, last)), ..plain }) }
+    let at = match a.align[d] { .Center => (first + last) / 2.0, .End => last, _ => first }
+    let least = a.from[d] - p.from[d]
+    let most = a.to[d] - p.from[d] - p.size(d)
+    if most < least { return .None }
+    .Some(SnapStop { at: limited(at, least, most), ..plain })
+}
+
+/// IsSnappedToAreaOnAxis.
+fn SnapPort.rests_at(p: SnapPort, i: u64, d: u64, at: f32) -> bool {
+    let a = p.areas[i]
+    if !a.snaps(d) { return false }
+    if p.covered_by(a, d) && at >= a.from[d] - p.from[d] - 0.5 && at <= a.to[d] - p.to[d] + 0.5 { return true }
+    (p.place(i, d, at, true).at - at).abs() <= 1.0
+}
+
+/// Whether area `i` is somewhere in `outer`.
+fn SnapPort.is_in(p: SnapPort, i: u64, outer: u64) -> bool {
+    let at = p.areas[i].around
+    while at is .Some(k) {
+        if k == outer { return true }
+        at = p.areas[k].around
+    }
+    false
+}
+
+/// The best place so far.
+@derive(Copy)
+priv struct Race { best: Option<SnapStop>, liked: bool, distance: f32 }
+
+/// The lambda `evaluate` of FindClosestValidAreaInternal.
+fn SnapPort.weigh(p: SnapPort, mut r: Race, aim: Aim, cross: SnapStop, focused: [bool], c: SnapStop, i: u64) {
+    let d = c.axis
+    if !show_together(c, cross) || !aim.allows(d, c.at) { return }
+    let distance = (c.at - aim.base(d)).abs()
+    if distance > p.reach[d] { return }
+    let likes = aim.likes(d, c.at) && !(p.axis == .Pair && !aim.scrolls(1 - d) && !p.rests_at(i, 1 - d, cross.at))
+    if r.liked && !likes || distance > r.distance && (r.liked || !likes) { return }
+    if distance < r.distance || likes && (!r.liked || focused[i]) {
+        r = Race { best: .Some(c), liked: likes, distance }
+        return
+    }
+    let .Some(best) = r.best else { return }
+    let .Some(k) = best.area else { return }
+    if focused[k] || p.areas[k].node == p.targeted { return }
+    if p.areas[i].node == p.targeted {
+        r.best = .Some(c)
+        r.liked = likes
+        return
+    }
+    // The first one wins, but an area inside another at the same place comes before it.
+    if c.at == best.at && p.is_in(i, k) { r = Race { best: .Some(c), liked: likes, distance } }
+    else if p.axis is .Both | .Pair && p.areas[i].is_dual() && likes == r.liked { r.best = .Some(p.with_other(best, k, i, aim)) }
+}
+
+/// UpdateSearchAlternative.
+fn SnapPort.with_other(p: SnapPort, best: SnapStop, k: u64, i: u64, aim: Aim) -> SnapStop {
+    let c = 1 - best.axis
+    let base = aim.base(c)
+    let out = best
+    if out.other.is_none() && p.areas[k].is_dual() { out.other = .Some((k, p.place(k, c, base, true).at)) }
+    let mine = p.place(i, c, base, true).at
+    if out.other is .Some(o) {
+        let (a, b) = ((base - mine).abs(), (base - o.1).abs())
+        if a > b || a == b && !p.is_in(i, o.0) { return out }
+    }
+    out.other = .Some((i, mine))
+    out
+}
+
+/// FindClosestValidAreaInternal. With `within`, only areas count that reach into that range.
+fn SnapPort.closest(p: SnapPort, d: u64, aim: Aim, cross: SnapStop, focused: [bool], covering: bool, within: Option<(f32, f32)>) -> Option<SnapStop> {
+    let race = Race { best: .None, liked: false, distance: p.reach[d] }
+    let goal = aim.goal(d)
+    let kept: Option<SnapStop> = .None
+    for i in 0..p.areas.len() {
+        let a = p.areas[i]
+        if !p.takes(a, d, aim) { continue }
+        if within is .Some(w) {
+            let own = (a.from[d], a.to[d])
+            if std.num.max(w.0, own.0) >= std.num.min(w.1, own.1) && !holds_range(w, own) && !holds_range(own, w) { continue }
+        }
+        let c = p.place(i, d, goal, false)
+        let at_goal: Option<SnapStop> = .None
+        if c.covers.is_some() {
+            if c.at == goal { at_goal = .Some(c) } else { p.weigh(mut race, aim, cross, focused, c, i) }
+        } else {
+            p.weigh(mut race, aim, cross, focused, c, i)
+            if covering && p.covered_by(a, d) && p.covering(i, d, c, goal) is .Some(k) {
+                if k.at == goal { at_goal = .Some(k) } else { p.weigh(mut race, aim, cross, focused, k, i) }
+            }
+        }
+        if covering && at_goal is .Some(k) && show_together(k, cross) {
+            // SetOrUpdateResult.
+            if kept is .Some(first) {
+                let old = first
+                if old.shows is .Some(x) && k.shows is .Some(y) { old.shows = .Some((std.num.min(x.0, y.0), std.num.max(x.1, y.1))) }
+                if focused[i] { old.area = .Some(i) }
+                kept = .Some(old)
+            } else { kept = at_goal }
+        }
+    }
+    if p.axis == .Pair && !aim.scrolls(1 - d) && kept is .Some(k) && race.best is .Some(b) {
+        if p.rests_at(k.area ?? 0, 1 - d, cross.at) && !p.rests_at(b.area ?? 0, 1 - d, cross.at) { race.best = .None }
+    }
+    // PickBestResult.
+    let .Some(b) = race.best else { return kept }
+    let .Some(k) = kept else { return race.best }
+    if aim.way == .Next && b.area != k.area {
+        let ahead = aim.step[0] > 0.0 || aim.step[1] > 0.0
+        let behind = aim.step[0] < 0.0 || aim.step[1] < 0.0
+        if ahead && b.at < k.at || behind && b.at > k.at { return race.best }
+    }
+    kept
+}
+
+/// FindClosestValidArea.
+fn SnapPort.search(p: SnapPort, d: u64, aim: Aim, cross: SnapStop, focused: [bool]) -> Option<SnapStop> {
+    let found = p.closest(d, aim, cross, focused, true, .None)
+    if found is .Some(f) && aim.way != .End {
+        // What always stops the scroll comes first if it is nearer.
+        let stop = p.closest(d, Aim { only_always: true, ..Aim.next(aim.now, aim.step) }, cross, focused, false, .None)
+        if stop is .Some(s) {
+            let passes = p.axis == .Pair && p.rests_at(f.area ?? 0, 1 - d, cross.at) && !p.rests_at(s.area ?? 0, 1 - d, cross.at)
+            if !passes && (f.at - aim.now[d]).abs() > (s.at - aim.now[d]).abs() { return stop }
+        }
+    }
+    if found.is_some() || !p.mandatory || aim.way == .End { return found }
+    // Nothing in that direction, so the nearest one will do.
+    p.closest(d, Aim.end(aim.now, aim.scrolls(0), aim.scrolls(1)), cross, focused, true, .None)
+}
+
+/// GetTargetSnapAreaSearchResult: the area that it snapped to last, wherever layout put it.
+fn SnapPort.search_held(p: SnapPort, d: u64, aim: Aim, cross: SnapStop, focused: [bool]) -> Option<SnapStop> {
+    if p.held[d].is_none() { return .None }
+    for i in 0..p.areas.len() {
+        let a = p.areas[i]
+        if a.node != p.held[d] || !p.takes(a, d, aim) { continue }
+        let own = p.place(i, d, aim.goal(d), true)
+        if !p.covered_by(a, d) { return .Some(own) }
+        return .Some(p.closest(d, aim, cross, focused, true, .Some((a.from[d], a.to[d]))) ?? own)
+    }
+    .None
+}
+
+/// Where a scroll ends, and the areas that it snapped to.
+@derive(Copy)
+priv struct Rest { at: Option<[f32; 2]>, held: [nt.base.NodeId; 2] }
+
+/// FindSnapPosition.
+fn SnapPort.rest(p: SnapPort, aim: Aim, focused: [bool]) -> Rest {
+    let none = [nt.base.NodeId.none(); 2]
+    let on = [aim.scrolls(0) && p.snaps(0), aim.scrolls(1) && p.snaps(1)]
+    if !on[0] && !on[1] {
+        // It stays with what it has in the axis that snaps.
+        return Rest { at: .None, held: [if p.snaps(0) { p.held[0] } else { none[0] }, if p.snaps(1) { p.held[1] } else { none[1] }] }
+    }
+    let found: [Option<SnapStop>; 2] = [Option<SnapStop>.None; 2]
+    for d in 0..2 {
+        if !on[d] { continue }
+        let c = 1 - d
+        let cross = SnapStop { at: limited(aim.base(c), 0.0, p.most[c]), axis: c, area: .None, shows: .Some((0.0, p.most[d])), covers: .None, other: .None }
+        if aim.keeps { found[d] = p.search_held(d, aim, cross, focused) }
+        if found[d].is_none() { found[d] = p.search(d, aim, cross, focused) }
+    }
+    if found[0].is_none() && found[1].is_none() {
+        if on[0] && on[1] && aim.way == .End { return p.rest_at_one(aim) }
+        return Rest { at: .None, held: none }
+    }
+    if p.axis != .Pair && on[0] && on[1] {
+        let together = found[0] is .Some(x) && found[1] is .Some(y) && show_together(x, y)
+        if !together {
+            let first = p.leading(aim, found, focused)
+            if found[first] is .Some(lead) { found[1 - first] = p.search(1 - first, aim, lead, focused) }
+        }
+    }
+    // SelectAlternativeIdForSearchResult, the vertical axis first.
+    for d in [1u64, 0] {
+        let c = 1 - d
+        if found[d] is .Some(f) && f.other is .Some(o) {
+            let at = if found[c] is .Some(x) { x.at } else { limited(aim.now[c], 0.0, p.most[c]) }
+            if (at - o.1).abs() <= 1.0 { found[d] = .Some(SnapStop { area: .Some(o.0), ..f }) }
+        }
+    }
+    if p.axis == .Pair { p.pair_up(mut found, aim) }
+    let at = aim.now
+    let held = none
+    for d in 0..2 {
+        if p.areas.view_of().any({ a => a.node == p.held[d] }) { held[d] = p.held[d] }
+        if found[d] is .Some(f) {
+            at[d] = f.at
+            held[d] = p.areas[f.area ?? 0].node
+        }
+    }
+    Rest { at: .Some(at), held }
+}
+
+/// FindSnapPositionForMutualSnap: an area out of sight in both axes.
+fn SnapPort.rest_at_one(p: SnapPort, aim: Aim) -> Rest {
+    let out = Rest { at: .None, held: [nt.base.NodeId.none(); 2] }
+    let best = [FAR; 2]
+    for i in 0..p.areas.len() {
+        let a = p.areas[i]
+        if !a.is_dual() { continue }
+        let at = [p.place(i, 0, aim.goal(0), true).at, p.place(i, 1, aim.goal(1), true).at]
+        let by = [at[0] - aim.now[0], at[1] - aim.now[1]]
+        if by[0].abs() > p.reach[0] || by[1].abs() > p.reach[1] { continue }
+        // DistanceFromCorridor.
+        for d in 0..2 { by[d] = if by[d] < 0.0 { -by[d] } else { std.num.max(by[d] - p.size(d), 0.0) } }
+        if by[1] < best[1] || by[1] == best[1] && by[0] < best[0] {
+            best = by
+            out = Rest { at: .Some(at), held: [a.node; 2] }
+        }
+    }
+    out
+}
+
+/// SelectAxisToFollowForMutualVisibility: the axis that keeps its place when the two don't go together.
+fn SnapPort.leading(p: SnapPort, aim: Aim, found: [Option<SnapStop>; 2], focused: [bool]) -> u64 {
+    let .Some(x) = found[0] else { return 1 }
+    let .Some(y) = found[1] else { return 0 }
+    if aim.keeps {
+        if p.held[0].is_none() { return 1 }
+        if p.held[1].is_none() { return 0 }
+        let (a, b) = (x.area ?? 0, y.area ?? 0)
+        if focused[a] { return 0 }
+        if focused[b] { return 1 }
+        if p.areas[a].node == p.targeted { return 0 }
+        return 1
+    }
+    if (x.at - aim.base(0)).abs() <= (y.at - aim.base(1)).abs() { 0 } else { 1 }
+}
+
+/// With `pair`, both axes go to the same area.
+fn SnapPort.pair_up(p: SnapPort, mut found: [Option<SnapStop>; 2], aim: Aim) {
+    for d in 0..2 {
+        if found[d].is_none() && found[1 - d] is .Some(f) { found[d] = .Some(p.place(f.area ?? 0, d, aim.goal(d), true)) }
+    }
+    let .Some(x) = found[0] else { return }
+    let .Some(y) = found[1] else { return }
+    if x.area == y.area { return }
+    let x_cross = p.place(x.area ?? 0, 1, aim.goal(1), true)
+    let y_cross = p.place(y.area ?? 0, 0, aim.goal(0), true)
+    if compare_places(aim, [x.at, x_cross.at], [y_cross.at, y.at]) >= 0 { found[0] = .Some(y_cross) } else { found[1] = .Some(x_cross) }
+}
+
+/// Compare2dCandidates: below 0 when `a` is better.
+priv fn compare_places(aim: Aim, a: [f32; 2], b: [f32; 2]) -> i32 {
+    let p = [a[0] - aim.base(0), a[1] - aim.base(1)]
+    let q = [b[0] - aim.base(0), b[1] - aim.base(1)]
+    let p_long = p[0] * p[0] + p[1] * p[1]
+    let q_long = q[0] * q[0] + q[1] * q[1]
+    if aim.way != .End && p_long > 0.0 && q_long > 0.0 {
+        let x = (aim.step[0] * p[0] + aim.step[1] * p[1]) / p_long.sqrt()
+        let y = (aim.step[0] * q[0] + aim.step[1] * q[1]) / q_long.sqrt()
+        if x != y { return if x > y { -1 } else { 1 } }
+    }
+    if p_long < q_long { -1 } else if p_long > q_long { 1 } else { 0 }
+}
+
+// Measuring. SnapCoordinator::UpdateSnapContainerData in Blink.
+
+/// `scroll-snap-type`, or `None` for a container that doesn't snap.
+priv fn snap_type(p: Page, style: nt.base.StyleId) -> Option<(SnapAxis, bool)> {
+    if p.styles.style(style).rare == 0 { return .None }
+    let v = p.styles.rare_of(style).get(nt.css.prop.SCROLL_SNAP_TYPE)?
+    let (word, mandatory) = if v is .List { items, .. } && items.len() == 2 { (keyword_of(items[0]), items[1].is_kw(nt.css.kw.MANDATORY)) } else { (keyword_of(v), false) }
+    match word {
+        nt.css.kw.X | nt.css.kw.INLINE => .Some((.X, mandatory))
+        nt.css.kw.Y | nt.css.kw.BLOCK => .Some((.Y, mandatory))
+        nt.css.kw.BOTH => .Some((.Both, mandatory))
+        nt.css.kw.PAIR => .Some((.Pair, mandatory))
+        _ => .None
+    }
+}
+
+priv fn keyword_of(v: nt.css.Value) -> u16 { if v is .Kw(k) { k.raw } else { nt.css.kw.NONE } }
+
+priv fn align_named(word: u16) -> SnapAlign {
+    match word {
+        nt.css.kw.START => .Start
+        nt.css.kw.CENTER => .Center
+        nt.css.kw.END => .End
+        _ => .None
+    }
+}
+
+/// `scroll-snap-align`: first the vertical axis, then the horizontal one.
+priv fn snap_align(p: Page, style: nt.base.StyleId) -> [SnapAlign; 2] {
+    if p.styles.style(style).rare == 0 { return [SnapAlign.None; 2] }
+    let .Some(v) = p.styles.rare_of(style).get(nt.css.prop.SCROLL_SNAP_ALIGN) else { return [SnapAlign.None; 2] }
+    if v is .List { items, .. } && items.len() == 2 { return [align_named(keyword_of(items[1])), align_named(keyword_of(items[0]))] }
+    [align_named(keyword_of(v)); 2]
+}
+
+/// The element whose style tells how scroll container `k` snaps.
+priv fn style_of_scroller(p: Page, k: u64) -> nt.base.StyleId {
+    if k == 0 { p.styles.of(p.root_element()) } else { p.fragments.fragments[p.fragments.scrollers[k].fragment.raw.to_u64()].style }
+}
+
+priv fn float(v: nt.base.Lu) -> f32 { v.to_f64().to_f32() }
+
+/// Measures scroll container `k` if it snaps.
+priv fn measure_port(p: Page, k: u64) -> Option<SnapPort> {
+    if p.root_element().is_none() { return .None }
+    let style = style_of_scroller(p, k)
+    let (axis, mandatory) = snap_type(p, style)?
+    let s = p.fragments.scrollers[k]
+    let outer = s.fragment.raw.to_u64()
+    let node = if k == 0 { nt.dom.ROOT } else { p.fragments.fragments[outer].node }
+    if node.is_none() { return .None }
+    let box = shown_by(p, k)
+    let pad = scroll_sides(p, style, nt.css.prop.SCROLL_PADDING_TOP, .Some(box))
+    let w = box.w.sub(pad.left).sub(pad.right)
+    let h = box.h.sub(pad.top).sub(pad.bottom)
+    let out = SnapPort {
+        node: p.doc.handle(node), axis, mandatory, from: [float(pad.left), float(pad.top)]
+        to: [float(pad.left.add(w)), float(pad.top.add(h))], most: [(s.most_x - s.least_x).to_f32(), (s.most_y - s.least_y).to_f32()]
+        reach: if mandatory { [FAR; 2] } else { [third(w), third(h)] }
+        targeted: NOBODY, areas: [], held: [nt.base.NodeId.none(); 2]
+    }
+    let whole = p.document_rect(s.fragment)
+    let from = nt.base.Point { x: box.x.sub(nt.base.Lu.from_px(s.x - s.least_x)), y: box.y.sub(nt.base.Lu.from_px(s.y - s.least_y)) }
+    collect_areas(p, mut out, outer, from, nt.base.Size { w: whole.w, h: whole.h }, p.styles.text_of(style).rtl)
+    .Some(move out)
+}
+
+/// kProximityRatio.
+priv fn third(v: nt.base.Lu) -> f32 { (v.raw.to_f32() * (1.0f32 / 3.0f32)).to_i32_sat().to_f32() / 64.0 }
+
+/// Finds the areas of the container at fragment `outer`: those in it with no other scroll container in
+/// between, in document order. `from` is the corner of what can be scrolled to, on the page.
+priv fn collect_areas(p: Page, mut out: SnapPort, outer: u64, from: nt.base.Point, whole: nt.base.Size, rtl: bool) {
+    let all = p.fragments.fragments.view_of()
+    let found: Vec<u64> = []
+    // The fragments of one depth stand together, so what is below `outer` is one range for each depth.
+    let todo: Vec<u64> = [outer]
+    while !todo.is_empty() {
+        let i = todo.pop() ?? outer
+        let first = all[i].first_child.to_u64()
+        for c in first..first + all[i].child_count.to_u64() {
+            if (all[c].kind == .Box || all[c].kind == .Image) && all[c].pseudo == .None && !all[c].node.is_none() && snap_align(p, all[c].style) != [SnapAlign.None; 2] { found.push(c) }
+            if all[c].child_count != 0 && p.fragments.scroller_at(nt.base.FragmentId { raw: c.to_u32() }).is_none() { todo.push(c) }
+        }
+    }
+    found.sort_by({ a, b => all[a].order.cmp(all[b].order) })
+    for f in 0..found.len() {
+        let i = found[f]
+        // The pieces of a box in several columns are one area.
+        if f > 0 && all[found[f - 1]].order == all[i].order { continue }
+        let node = all[i].node
+        let style = all[i].style
+        let area: Option<CssRect> = .None
+        for j in f..found.len() {
+            if all[found[j]].order != all[i].order { break }
+            let r = p.shown_below(nt.base.FragmentId { raw: found[j].to_u32() }, p.document_rect(nt.base.FragmentId { raw: found[j].to_u32() }), nt.base.FragmentId { raw: outer.to_u32() })
+            if r.w == 0.0 && r.h == 0.0 { continue }
+            area = .Some(if area is .Some(a) { around_both(a, r) } else { r })
+        }
+        let sides = scroll_sides(p, style, nt.css.prop.SCROLL_MARGIN_TOP, .None)
+        let r = area ?? CssRect { x: from.x.to_f64(), y: from.y.to_f64(), w: 0.0, h: 0.0 }
+        let left = down_to_lu(r.x).sub(from.x).sub(sides.left)
+        let top = down_to_lu(r.y).sub(from.y).sub(sides.top)
+        let right = up_to_lu(r.x + r.w).sub(from.x).add(sides.right)
+        let bottom = up_to_lu(r.y + r.h).sub(from.y).add(sides.bottom)
+        let align = snap_align(p, style)
+        // An area that is too wide starts where its own text does. GetPhysicalAlignment.
+        let flips = if right.sub(left) > whole.w { p.styles.text_of(style).rtl } else { rtl }
+        if flips { align[0] = match align[0] { .Start => SnapAlign.End, .End => .Start, a => a } }
+        let around: Option<u64> = .None
+        let up = all[i].parent.raw.to_u64()
+        while up != outer && up != 0 && around.is_none() {
+            // Only an area can be in the list, which is long to go through.
+            if all[up].pseudo == .None && snap_align(p, all[up].style) != [SnapAlign.None; 2] { around = out.areas.view_of().find_index({ a => a.node == all[up].node }) }
+            up = all[up].parent.raw.to_u64()
+        }
+        let always = p.styles.rare_of(style).get(nt.css.prop.SCROLL_SNAP_STOP) is .Some(v) && v.is_kw(nt.css.kw.ALWAYS)
+        out.areas.push(SnapArea { node, align, from: [float(left), float(top)], to: [float(right), float(bottom)], always, around })
+    }
+    if !p.states.target.is_none() { out.targeted = targeted_area(p, out, outer) }
+}
+
+priv fn around_both(a: CssRect, b: CssRect) -> CssRect {
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    CssRect { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+priv fn down_to_lu(v: f64) -> nt.base.Lu { nt.base.Lu.from_f64((v * 64.0).floor() / 64.0) }
+priv fn up_to_lu(v: f64) -> nt.base.Lu { nt.base.Lu.from_f64((v * 64.0).ceil() / 64.0) }
+
+/// The innermost area that `:target` is or is in. Element::SetTargetedSnapAreaIdsForSnapContainers.
+priv fn targeted_area(p: Page, port: SnapPort, outer: u64) -> nt.base.NodeId {
+    let .Some(f) = p.first_fragment(p.states.target) else { return NOBODY }
+    let at = f.raw.to_u64()
+    while at != outer && at != 0 {
+        let node = p.fragments.fragments[at].node
+        if port.areas.view_of().any({ a => a.node == node }) { return node }
+        at = p.fragments.fragments[at].parent.raw.to_u64()
+    }
+    NOBODY
+}
+
+// Using it
+
+/// Measures again after a layout, and snaps the containers in which something changed. Blink does this
+/// once per frame, so scripts see the offsets before it. LocalFrameView::ExecutePendingSnapUpdates.
+pub fn Page.settle_snaps(mut p: Page) needs { nt.text.Shaper } {
+    if !p.styles.can_snap() || !p.wants_settling() { return }
+    p.bring_to(.Paint)
+    if p.scrolls.targeted != p.states.target {
+        // An element that is no longer `:target` counts until the next layout.
+        p.scrolls.targeted = p.states.target
+        if !p.states.target.is_none() { p.scrolls.unsettled = true }
+    }
+    if !p.scrolls.unsettled { return }
+    p.scrolls.unsettled = false
+    let old = std.mem.take(mut p.scrolls.ports)
+    let changed: Vec<nt.base.NodeRef> = []
+    for k in 0..p.fragments.scrollers.len() {
+        let .Some(port) = measure_port(p, k) else { continue }
+        let row = old.view_of().find_index({ o => o.node == port.node })
+        if row is .Some(i) {
+            for d in 0..2 {
+                if port.areas.view_of().any({ a => a.node == old[i].held[d] }) { port.held[d] = old[i].held[d] }
+            }
+        }
+        if row is .None || !is_same_port(old[row ?? 0], port) { changed.push(port.node) }
+        p.scrolls.ports.push(move port)
+    }
+    let moved = false
+    let only_window = true
+    for n in changed {
+        let .Some(node) = p.doc.resolve(n) else { continue }
+        let .Some(k) = own_scroller(p, node) else { continue }
+        let at = position_of_scroller(p, k)
+        if snap(mut p, k, Aim { keeps: true, ..Aim.end(at, true, true) }) is .Some(to) && move_scroller(mut p, k, to.0, to.1) {
+            moved = true
+            if k != 0 { only_window = false }
+        }
+    }
+    if moved { after_scroll(mut p, only_window) }
+}
+
+/// Whether [[Page.settle_snaps]] has work, so that the page needs a frame.
+pub fn Page.wants_settling(p: Page) -> bool {
+    p.styles.can_snap() && p.ready != .Loading && (p.stale > .Paint || p.scrolls.unsettled || p.scrolls.targeted != p.states.target)
+}
+
+priv fn is_same_port(a: SnapPort, b: SnapPort) -> bool {
+    a.axis == b.axis && a.mandatory == b.mandatory && a.from == b.from && a.to == b.to && a.most == b.most && a.reach == b.reach
+        && a.targeted == b.targeted && a.areas == b.areas && a.held == b.held
+}
+
+priv fn position_of_scroller(p: Page, k: u64) -> [f32; 2] {
+    let s = p.fragments.scrollers[k]
+    [(s.x - s.least_x).to_f32(), (s.y - s.least_y).to_f32()]
+}
+
+/// The offsets at which scroll container `k` comes to rest instead of where `aim` says, or `None` if
+/// it doesn't snap. GetSnapPositionAndSetTarget.
+priv fn snap(mut p: Page, k: u64, aim: Aim) -> Option<(i32, i32)> {
+    if p.scrolls.ports.is_empty() { return .None }
+    let s = p.fragments.scrollers[k]
+    let node = if k == 0 { nt.dom.ROOT } else { p.fragments.fragments[s.fragment.raw.to_u64()].node }
+    let own = p.doc.handle(node)
+    let row = p.scrolls.ports.view_of().find_index({ o => o.node == own })?
+    let focus = p.states.focus
+    let focused = [!focus.is_none() && is_within(p.doc, focus, a.node) for a in p.scrolls.ports[row].areas]
+    let rest = p.scrolls.ports[row].rest(aim, focused.view_of())
+    p.scrolls.ports[row].held = rest.held
+    let at = rest.at?
+    .Some((whole_offset(at[0].to_f64()) + s.least_x, whole_offset(at[1].to_f64()) + s.least_y))
+}
