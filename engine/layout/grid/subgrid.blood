@@ -1,0 +1,671 @@
+/// Grids whose items share their tracks: `grid-template-columns: subgrid`.
+///
+/// A grid container with subgrids becomes a list of grids, parents before children. The items of a
+/// subgrid are also items of the grid above for every direction in which it shares tracks, with their
+/// spans moved to that grid's lines, so sizing tracks sees them like any other item. What an item needs
+/// to know about the grid it really lives in is noted in its [[Extra]] before each step. Afterwards the
+/// subgrid takes its part of the tracks, less its own margin, border and padding.
+///
+/// After GridSizingTree and GridLayoutTrackCollection::CreateSubgridTrackCollection in Blink.
+namespace nt.layout
+
+/// About an item that is a subgrid or lives in one.
+@derive(Copy)
+priv struct Extra {
+    /// The grid that has the item as its own, and the row there.
+    home: u32
+    at: u32
+    /// The grid that the item is, or 0.
+    sub: u32
+    shares: [bool; 2]
+    /// Whether its items count in this grid too.
+    holds: [bool; 2]
+    // As of the last step.
+    /// Size of its area.
+    areas: [Option<nt.base.Lu>; 2]
+    /// What the subgrids around it add to its margins.
+    margins: [(nt.base.Lu, nt.base.Lu); 2]
+    /// What the item, as a subgrid, takes from the first and last track it shares.
+    ends: (nt.base.Lu, nt.base.Lu)
+    /// Content sizes with padding and border in the direction being sized.
+    content: Option<MinMax>
+    laid: Option<ResultId>
+}
+
+priv const NO_SIZES: MinMax = MinMax { min: nt.base.Lu { raw: 0 }, max: nt.base.Lu { raw: 0 } }
+
+pub fn Extra.new() -> Extra {
+    let none: (nt.base.Lu, nt.base.Lu) = (zero(), zero())
+    Extra {
+        home: 0, at: 0, sub: 0, shares: [false, false], holds: [false, false], areas: [.None, .None], margins: [none, none], ends: none
+        content: .None, laid: .None
+    }
+}
+
+/// Subgrids nested deeper than this are grids of their own.
+priv const MAX_NESTING: u32 = 32
+
+/// For each direction, whether a grid item asks to share the tracks. `None` if in neither.
+priv fn shares_tracks(mut w: Work, input: Input, c: BoxNode) -> Option<[bool; 2]> {
+    if c.kind != .Block || c.has(ANONYMOUS) || c.widget != .None || !(input.styles.box_of(c.style).display is .Grid | .InlineGrid) { return .None }
+    let g = input.styles.grid_of(c.style)
+    if !g.columns.subgrid && !g.rows.subgrid { return .None }
+    // As the constructor of GridItemData in Blink: contained content can't take part in tracks outside.
+    if contains_layout(input.styles, c.style) || input.styles.container_axes(c.style) != 0 { return .None }
+    if w.nesting >= MAX_NESTING {
+        w.ledger.note(.Layout, .Visual, "css.grid.subgrid", c.node)
+        return .None
+    }
+    .Some([g.columns.subgrid, g.rows.subgrid])
+}
+
+priv fn is_turned(input: Input, a: nt.base.StyleId, b: nt.base.StyleId, d: u64) -> bool {
+    d == COLUMNS && input.styles.text_of(a).rtl != input.styles.text_of(b).rtl
+}
+
+// Building the list
+
+/// Adds the subgrids of grid `n` to the list, and their items to it. BuildGridSizingSubtree in Blink.
+priv fn add_subgrids(mut f: Vec<Grid>, mut w: Work, input: Input, n: u64) needs { nt.text.Shaper } {
+    if f[n].extras.is_empty() { return }
+    w.nesting += 1
+    // The areas of subgrids can decide how often their own tracks repeat.
+    for d in 0..2 {
+        if f[n].shares[d] {
+            share_tracks(mut f, input, n, d)
+            f[n].index_items(d)
+        } else {
+            f[n].make_sets(input, d)
+            f[n].index_items(d)
+            f[n].axes[d].note_definite()
+        }
+    }
+    for i in 0..f[n].own.to_u64() {
+        if f[n].items[i].extra == 0 { continue }
+        let row = (f[n].items[i].extra - 1).to_u64()
+        let box = f[n].items[i].box
+        let m = f.len()
+        let g = new_grid(input.boxes.get(box).style, zero(), [zero(), zero()])
+        g.parent = n.to_u32()
+        g.row = i.to_u32()
+        g.shares = f[n].extras[row].shares
+        f.push(g)
+        f[n].extras[row].home = n.to_u32()
+        f[n].extras[row].at = i.to_u32()
+        f[n].extras[row].sub = m.to_u32()
+        f[n].extras[row].holds = f[m].shares
+        fit(mut f, mut w, input, m, false)
+        inherit_lines(mut f, input, m)
+        f[m].set_up(mut w, input, box)
+        add_subgrids(mut f, mut w, input, m)
+    }
+    w.nesting -= 1
+    adopt_items(mut f, input, n)
+    f[n].make_ranges(input)
+}
+
+/// AppendSubgriddedItems and AdjustSubgriddedItemSpan in Blink.
+priv fn adopt_items(mut f: Vec<Grid>, input: Input, n: u64) {
+    let i: u64 = 0
+    while i < f[n].items.len() {
+        let x = f[n].items[i]
+        i += 1
+        if x.extra == 0 { continue }
+        let from = f[n].extras[(x.extra - 1).to_u64()]
+        if from.sub == 0 || !from.holds[COLUMNS] && !from.holds[ROWS] { continue }
+        let m = from.sub.to_u64()
+        for k in 0..f[m].own.to_u64() {
+            let y = f[m].items[k]
+            let extra = Extra { home: m.to_u32(), at: k.to_u32(), ..Extra.new() }
+            let shares: [bool; 2] = [false, false]
+            if y.extra != 0 {
+                extra.sub = f[m].extras[(y.extra - 1).to_u64()].sub
+                shares = f[m].extras[(y.extra - 1).to_u64()].shares
+                extra.shares = shares
+            }
+            for d in 0..2 {
+                y.covers[d] = from.holds[d]
+                y.counts[d] = from.holds[d] && !shares[d]
+                extra.holds[d] = from.holds[d] && shares[d]
+                if !from.holds[d] { continue }
+                let s = y.axes[d].span
+                let around = x.axes[d].span
+                if is_turned(input, f[m].style, f[n].style, d) {
+                    let size = around.end - around.start
+                    s = Span { start: size - s.end, end: size - s.start, is_open: false }
+                }
+                y.axes[d].span = Span { start: s.start + around.start, end: s.end + around.start, is_open: false }
+            }
+            f[n].extras.push(extra)
+            y.extra = f[n].extras.len().to_u32()
+            f[n].items.push(y)
+        }
+    }
+}
+
+// Names
+
+/// Finds the explicit lines of a subgrid and joins their names and areas with those of the grid
+/// above. After GridLineResolver's constructor for subgrids in Blink, which also decides where names
+/// end up around an automatic `repeat()`.
+priv fn inherit_lines(mut f: Vec<Grid>, input: Input, m: u64) {
+    let n = f[m].parent.to_u64()
+    let item = f[n].items[f[m].row.to_u64()]
+    let own = input.styles.grid_of(f[m].style)
+    let out = own.to_owned()
+    for d in 0..2 {
+        if !f[m].shares[d] { continue }
+        let span = item.axes[d].span
+        let list = track_list(own, d)
+        // Blink turns the names of rows around as well when the text direction differs.
+        let e = Explicit { repetitions: 0, auto_size: list.auto_lists, auto_first: list.auto_line, count: span.size() }
+        if list.auto_lists != 0 && list.lists <= span.size() && list.auto_lists <= span.size() {
+            e.repetitions = (span.size() - list.lists + 1) / list.auto_lists
+        }
+        f[m].explicit[d] = e
+        let names = join_names(list, f[n].names_of(input, d), d, f[n].explicit[d], f[n].shares[d], span, is_turned(input, f[m].style, f[n].style, COLUMNS))
+        if d == COLUMNS {
+            out.columns.names = move names
+            out.columns.subgrid = false
+        } else {
+            out.rows.names = move names
+            out.rows.subgrid = false
+        }
+    }
+    let above = if f[n].lines is .Some(v) { v.areas.clone() } else { input.styles.grid_of(f[n].style).areas.clone() }
+    out.areas = join_areas(own.areas, above, f[m].shares, [item.axes[COLUMNS].span, item.axes[ROWS].span])
+    f[m].lines = .Some(move out)
+}
+
+/// The most names a subgrid takes over.
+priv const MAX_INHERITED: u64 = 10000
+
+priv fn join_names(own: nt.style.TrackList, above: nt.style.GridGroup, d: u64, e: Explicit, is_nested: bool, span: Span, turned: bool) -> Vec<nt.style.LineName> {
+    let list = track_list(above, d)
+    let out: Vec<nt.style.LineName> = own.names.clone()
+    let from = span.start.to_i64()
+    let to = span.end.to_i64()
+    // The names of a `subgrid` list count even if the grid above has nothing to share.
+    for x in list.names {
+        let at = x.line.to_i64()
+        if at < from || at > to || out.len() >= MAX_INHERITED { continue }
+        out.push(nt.style.LineName { name: x.name.clone(), line: (if turned { to - at } else { at - from }).to_u32() })
+    }
+    let total = (e.auto_size * e.repetitions).to_i64()
+    if total != 0 {
+        let first = e.auto_first.to_i64()
+        if !is_nested {
+            // Names after the run move on by its length. One that would only be left outside stays.
+            out.sort_by({ (a: nt.style.LineName, b: nt.style.LineName) -> Ordering => if a.name != b.name { a.name.cmp(b.name) } else { a.line.cmp(b.line) } })
+            let kept: Vec<nt.style.LineName> = []
+            let start: u64 = 0
+            while start < out.len() {
+                let end = start
+                let had = kept.len()
+                while end < out.len() && out[end].name == out[start].name {
+                    let at = out[end].line.to_i64()
+                    let moved = if at < first { at } else { at + total - 1 }
+                    if at < first || moved >= from && moved <= to { kept.push(nt.style.LineName { name: out[end].name.clone(), line: moved.to_u32() }) }
+                    end += 1
+                }
+                if kept.len() == had { for k in start..end { kept.push(out[k].clone()) } }
+                start = end
+            }
+            out = move kept
+        }
+        for x in list.auto_names {
+            let start = std.num.max(first + x.line.to_i64(), from)
+            let last = std.num.min(first + x.line.to_i64() + e.repetitions.to_i64() + e.auto_size.to_i64() - 2, to)
+            let at = start
+            while at <= last && out.len() < MAX_INHERITED {
+                out.push(nt.style.LineName { name: x.name.clone(), line: (if turned { to - at } else { at - from }).to_u32() })
+                at += 1
+            }
+        }
+    }
+    out.sort_by({ (a: nt.style.LineName, b: nt.style.LineName) -> Ordering => a.line.cmp(b.line) })
+    out
+}
+
+/// As GridSpan::Intersect in Blink.
+priv fn cut(start: u32, end: u32, from: i32, to: i32) -> (i32, i32) {
+    let a = std.num.max(start.to_i32(), from)
+    (a, std.num.max(std.num.min(end.to_i32(), to), a + 1))
+}
+
+priv fn join_areas(own: Vec<nt.style.Area>, above: Vec<nt.style.Area>, shares: [bool; 2], spans: [Span; 2]) -> Vec<nt.style.Area> {
+    let out: Vec<nt.style.Area> = []
+    for a in own {
+        let b = a.clone()
+        if shares[COLUMNS] {
+            let (start, end) = cut(a.column_start, a.column_end, 0, spans[COLUMNS].size().to_i32())
+            b.column_start = start.to_u32()
+            b.column_end = end.to_u32()
+        }
+        if shares[ROWS] {
+            let (start, end) = cut(a.row_start, a.row_end, 0, spans[ROWS].size().to_i32())
+            b.row_start = start.to_u32()
+            b.row_end = end.to_u32()
+        }
+        out.push(move b)
+    }
+    let owned = out.len()
+    for a in above {
+        let (cols, rows) = (spans[COLUMNS], spans[ROWS])
+        // An area that begins where the subgrid ends counts, as in Blink.
+        let has_column = shares[COLUMNS] && a.column_start.to_i32() <= cols.end && a.column_end.to_i32() > cols.start
+        let has_row = shares[ROWS] && a.row_start.to_i32() <= rows.end && a.row_end.to_i32() > rows.start
+        if !has_column && !has_row { continue }
+        let b = a.clone()
+        let known = owned
+        for i in 0..owned { if out[i].name == a.name { known = i } }
+        if shares[COLUMNS] {
+            let (start, end) = cut(a.column_start, a.column_end, cols.start, cols.end)
+            b.column_start = std.num.max(start - cols.start, 0).to_u32()
+            b.column_end = std.num.max(end - cols.start, 0).to_u32()
+            if known < owned {
+                b.column_start = std.num.min(b.column_start, out[known].column_start)
+                b.column_end = std.num.min(b.column_end, out[known].column_end)
+            }
+        }
+        if shares[ROWS] {
+            let (start, end) = cut(a.row_start, a.row_end, rows.start, rows.end)
+            b.row_start = std.num.max(start - rows.start, 0).to_u32()
+            b.row_end = std.num.max(end - rows.start, 0).to_u32()
+            if known < owned {
+                b.row_start = std.num.min(b.row_start, out[known].row_start)
+                b.row_end = std.num.min(b.row_end, out[known].row_end)
+            }
+        }
+        if known < owned { out[known] = move b } else { out.push(move b) }
+    }
+    out
+}
+
+// Sizes of a subgrid
+
+/// A subgrid fills its area where it shares tracks, whatever its own `width` and `height` say.
+priv fn filling(input: Input, box: BoxId, space: Space, shares: [bool; 2]) -> Space {
+    let margins = margins_of(input, input.boxes.get(box).style, space.percent_inline ?? zero())
+    let out = space
+    if shares[COLUMNS] && space.percent_inline is .Some(v) {
+        out.available_inline = at_least_zero(v.sub(across(margins)))
+        out.fixed_inline = true
+    }
+    if shares[ROWS] && space.percent_block is .Some(v) {
+        out.available_block = .Some(at_least_zero(v.sub(down(margins))))
+        out.fixed_block = true
+    }
+    out
+}
+
+/// Works out the size of subgrid `m` as far as its area is known, for percentages and `1fr`. With
+/// `measures` set, its content may be asked too. CalculateInitialFragmentGeometryForSubgrid in Blink.
+priv fn fit(mut f: Vec<Grid>, mut w: Work, input: Input, m: u64, measures: bool) needs { nt.text.Shaper } {
+    let n = f[m].parent.to_u64()
+    let i = f[m].row.to_u64()
+    let box = f[n].items[i].box
+    let style = f[m].style
+    let space = filling(input, box, item_space(f[n].items[i], f[n].area(i, COLUMNS), f[n].area(i, ROWS)), f[m].shares)
+    let edges = edges_of(input, style, space.percent_inline ?? zero())
+    f[m].percent = space.percent_inline ?? zero()
+    f[m].margins = margins_of(input, style, space.percent_inline ?? zero())
+    f[m].pads = edges
+    f[m].start = [if input.styles.text_of(style).rtl { edges.right } else { edges.left }, edges.top]
+    let asks = asks_content(input, style, space)
+    let width: Option<nt.base.Lu> = if space.percent_inline.is_none() {
+        // Without an area, a width that refers to it is as small as its limits allow, not unknown.
+        if asks { .None } else { .Some(least_width(mut w, input, box, space)) }
+    }
+        else if space.fixed_inline { .Some(space.available_inline) }
+        else if f[m].shares[COLUMNS] { .None }
+        else if measures && asks {
+            let outer = w.set_natural(box, .Some(natural_sizes(mut f, mut w, input, m, COLUMNS)))
+            let v = width_of(mut w, input, box, space, edges)
+            w.unset_natural(outer)
+            .Some(v)
+        } else if asks { .None } else { .Some(width_of(mut w, input, box, space, edges)) }
+    f[m].space[COLUMNS] = if width is .Some(v) { .Some(at_least_zero(v.sub(across(edges)))) } else { .None }
+    f[m].space[ROWS] = if height_of(input, style, space, edges, .None, width) is .Some(v) { .Some(at_least_zero(v.sub(down(edges)))) } else { .None }
+    f[m].limit_height(input, space, edges)
+    if width.is_none() { f[m].limit_width(input, space, edges) }
+}
+
+/// Whether nothing but the style decides on the width.
+priv fn is_plain_width(input: Input, style: nt.base.StyleId) -> bool {
+    let s = input.styles.box_of(style)
+    s.width is .Px(_) && !is_keyword(s.min_width) && !is_keyword(s.max_width)
+}
+
+/// Whether the width depends on the content.
+priv fn asks_content(input: Input, style: nt.base.StyleId, space: Space) -> bool {
+    let s = input.styles.box_of(style)
+    if space.percent_inline.is_none() && s.width == .FitContent { return is_keyword(s.min_width) || is_keyword(s.max_width) }
+    is_keyword(s.width) || is_keyword(s.min_width) || is_keyword(s.max_width) || is_auto(s.width) && space.auto_inline == .Fit || s.aspect_ratio > 0.0
+}
+
+/// Smallest and largest content size of a subgrid in a direction with tracks of its own, with
+/// padding and border. ComputeSubgridIntrinsicSize in Blink.
+priv fn natural_sizes(mut f: Vec<Grid>, mut w: Work, input: Input, m: u64, d: u64) -> MinMax needs { nt.text.Shaper } {
+    if f[m].natural[d] is .Some(v) { return v }
+    let space = f[m].space[d]
+    let edges = if d == COLUMNS { across(f[m].pads) } else { down(f[m].pads) }
+    f[m].space[d] = .None
+    if d == ROWS {
+        // Only a height that does not refer to the area counts.
+        let n = f[m].parent.to_u64()
+        let i = f[m].row.to_u64()
+        let within = filling(input, f[n].items[i].box, item_space(f[n].items[i], f[n].area(i, COLUMNS), .None), f[m].shares)
+        if height_of(input, f[m].style, within, f[m].pads, .None, .None) is .Some(v) { f[m].space[d] = .Some(at_least_zero(v.sub(edges))) }
+    }
+    note_extras(mut f, mut w, input, m, d)
+    f[m].size_tracks(mut w, input, d, .MinContent)
+    let small = f[m].axes[d].used().add(edges)
+    let large = small
+    if d == COLUMNS {
+        f[m].size_tracks(mut w, input, d, .MaxContent)
+        large = f[m].axes[d].used().add(edges)
+    }
+    // The sets stay as they are, as in Blink, where tracks of a known size keep the gap from here.
+    f[m].space[d] = space
+    // Blink does not say here that they depend on heights.
+    let sizes = MinMax { min: small, max: large }
+    f[m].natural[d] = .Some(sizes)
+    f[m].natural_for = f[m].axes[1 - d].stamp()
+    sizes
+}
+
+/// Forgets the content sizes that no longer hold. They stay for as long as the tracks that a subgrid
+/// shares in the other direction do, even if its margins have changed since. Returns whether any went.
+/// ValidateMinMaxSizesCache in Blink.
+priv fn forget_natural(mut f: Vec<Grid>, n: u64, d: u64) -> bool {
+    let changed = false
+    if !f[n].extras.is_empty() {
+        for i in 0..f[n].own.to_u64() { if f[n].is_sub(i) && forget_natural(mut f, f[n].extra_of(i).sub.to_u64(), d) { changed = true } }
+    }
+    if f[n].shares[d] || !f[n].shares[1 - d] { return changed }
+    if f[n].natural[d].is_some() && f[n].axes[1 - d].stamp() != f[n].natural_for { changed = true }
+    if changed { f[n].natural[d] = .None }
+    changed
+}
+
+/// A number that differs when the tracks do.
+priv fn Tracks.stamp(t: Tracks) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for v in [t.gap.raw, t.gap_extra.raw, t.start_extra.raw, t.end_extra.raw] { h = stamped(h, v.to_i64()) }
+    for v in t.offsets { h = stamped(h, v.raw.to_i64()) }
+    for v in t.unknown { h = stamped(h, v.to_i64()) }
+    for r in t.ranges { h = stamped(stamped(h, r.count.to_i64()), r.flags.to_i64()) }
+    h
+}
+
+@inline priv fn stamped(h: u64, v: i64) -> u64 { (h ^ (v & 0xffffffff).to_u64()).wrapping_mul(0x100000001b3) }
+
+// Tracks
+
+/// Gives subgrid `m` its part of the tracks above. CreateSubgridTrackCollection in Blink.
+priv fn share_tracks(mut f: Vec<Grid>, input: Input, m: u64, d: u64) {
+    let n = f[m].parent.to_u64()
+    let a = f[n].items[f[m].row.to_u64()].axes[d]
+    let turned = is_turned(input, f[m].style, f[n].style, d)
+    let rtl = input.styles.text_of(f[m].style).rtl
+    let (margins, pads) = (f[m].margins, f[m].pads)
+    let (margin_start, margin_end) = if d == ROWS { (margins.top, margins.bottom) } else if rtl { (margins.right, margins.left) } else { (margins.left, margins.right) }
+    let (pad_start, pad_end) = if d == ROWS { (pads.top, pads.bottom) } else if rtl { (pads.right, pads.left) } else { (pads.left, pads.right) }
+    let t = f[n].axes[d]
+    let gap = own_gap(input, f[m], d) ?? t.gap
+    let more = gap.sub(t.gap)
+    let (start_extra, end_extra) = t.extras_at(a.first_set, a.end_set)
+    let out = Tracks.new()
+    out.gap = gap
+    out.gap_extra = more.add(t.gap_extra)
+    out.start_extra = margin_start.add(pad_start).add(if turned { end_extra } else { start_extra })
+    out.end_extra = margin_end.add(pad_end).add(if turned { start_extra } else { end_extra })
+
+    let first = t.range_at(a.span.start.to_u32())
+    let last = t.range_at((a.span.end - 1).to_u32())
+    let (line, set): (u32, u32) = (0, 0)
+    for k in first..last + 1 {
+        let r = t.ranges[if turned { last - (k - first) } else { k }]
+        r.start = line
+        r.first_set = set
+        line += r.count
+        set += r.sets
+        out.flags = out.flags | r.flags
+        out.ranges.push(r)
+    }
+    let from = a.first_set.to_u64()
+    let to = a.end_set.to_u64()
+    let count = to - from
+    let origin = if turned { t.offsets[to].sub(margin_start) } else { t.offsets[from].add(margin_start) }
+    out.offsets.push(pad_start)
+    for k in 1..count + 1 {
+        out.sets.push(t.sets[if turned { to - k } else { from + k - 1 }])
+        let at = if turned { origin.sub(t.offsets[to - k]) } else { t.offsets[from + k].sub(origin) }
+        out.offsets.push(at.add(if k == count { more.sub(margin_end).sub(pad_end) } else { half(more) }))
+    }
+    if !t.unknown.is_empty() {
+        out.unknown.push(0)
+        let unknown: u32 = 0
+        for k in 1..count + 1 {
+            let i = if turned { to - k } else { from + k - 1 }
+            if t.unknown[i + 1].to_u64() == i + 1 { unknown = k.to_u32() }
+            out.unknown.push(unknown)
+        }
+    }
+    f[m].axes[d] = move out
+    share_baselines(mut f, input, m, d)
+}
+
+/// `None` for `normal`, which takes the gap of the grid above.
+priv fn own_gap(input: Input, g: Grid, d: u64) -> Option<nt.base.Lu> {
+    let flex = input.styles.flex_of(g.style)
+    if is_auto(if d == COLUMNS { flex.column_gap } else { flex.row_gap }) { return .None }
+    .Some(gap_of(input.styles, flex, d, g.space[d]))
+}
+
+/// What an item over these sets adds to its margins. StartExtraMargin and EndExtraMargin in Blink.
+pub fn Tracks.extras_at(t: Tracks, first: u32, end: u32) -> (nt.base.Lu, nt.base.Lu) {
+    (if first == 0 { t.start_extra } else { half(t.gap_extra) }, if end.to_u64() < t.sets.len() { half(t.gap_extra) } else { t.end_extra })
+}
+
+/// CreateSubgridBaselines in Blink.
+priv fn share_baselines(mut f: Vec<Grid>, input: Input, m: u64, d: u64) {
+    let n = f[m].parent.to_u64()
+    f[m].axes[d].has_baselines = false
+    if !f[n].axes[d].has_baselines || f[n].axes[d].first_baselines.is_empty() { return }
+    let a = f[n].items[f[m].row.to_u64()].axes[d]
+    let turned = is_turned(input, f[m].style, f[n].style, d)
+    let rtl = input.styles.text_of(f[m].style).rtl
+    let sum = f[m].margins
+    let pads = f[m].pads
+    let (start, end) = if d == ROWS { (sum.top.add(pads.top), sum.bottom.add(pads.bottom)) }
+        else if rtl { (sum.right.add(pads.right), sum.left.add(pads.left)) } else { (sum.left.add(pads.left), sum.right.add(pads.right)) }
+    let between = half(f[m].axes[d].gap.sub(f[n].axes[d].gap))
+    let first: Vec<Option<nt.base.Lu>> = []
+    let last: Vec<Option<nt.base.Lu>> = []
+    let count = (a.end_set - a.first_set).to_u64()
+    for k in 0..count {
+        let i = if turned { a.end_set.to_u64() - k - 1 } else { a.first_set.to_u64() + k }
+        let before = if k == 0 { start } else { between }
+        let after = if k == count - 1 { end } else { between }
+        let up: Option<nt.base.Lu> = if f[n].axes[d].first_baselines[i] is .Some(v) { .Some(v.sub(if turned { after } else { before })) } else { .None }
+        let low: Option<nt.base.Lu> = if f[n].axes[d].last_baselines[i] is .Some(v) { .Some(v.sub(if turned { before } else { after })) } else { .None }
+        first.push(if turned { low } else { up })
+        last.push(if turned { up } else { low })
+    }
+    f[m].axes[d].first_baselines = move first
+    f[m].axes[d].last_baselines = move last
+    f[m].axes[d].has_baselines = true
+}
+
+// Steps over the whole list
+
+/// InitializeTrackSizes in Blink, for grid `n` and all below it.
+priv fn start_axes(mut f: Vec<Grid>, mut w: Work, input: Input, n: u64, from: u64, to: u64) needs { nt.text.Shaper } {
+    for d in from..to {
+        if f[n].shares[d] {
+            share_tracks(mut f, input, n, d)
+            f[n].index_items(d)
+        } else { f[n].start_axis(input, d) }
+    }
+    if f[n].extras.is_empty() { return }
+    for i in 0..f[n].own.to_u64() {
+        if !f[n].is_sub(i) { continue }
+        let m = f[n].extra_of(i).sub.to_u64()
+        fit(mut f, mut w, input, m, false)
+        start_axes(mut f, mut w, input, m, from, to)
+    }
+}
+
+/// Brings one direction to its final sizes. With `watches` set, returns whether that changed the
+/// area of an item whose width depends on it. CompleteTrackSizingAlgorithm in Blink.
+priv fn complete(mut f: Vec<Grid>, mut w: Work, input: Input, d: u64, pass: Pass, watches: bool) -> bool needs { nt.text.Shaper } {
+    let _changed = forget_natural(mut f, 0, d)
+    find_all_baselines(mut f, mut w, input, 0, d, false)
+    complete_below(mut f, mut w, input, 0, d, pass, watches)
+}
+
+priv fn complete_below(mut f: Vec<Grid>, mut w: Work, input: Input, n: u64, d: u64, pass: Pass, watches: bool) -> bool needs { nt.text.Shaper } {
+    let changed = false
+    if f[n].axes[d].flags & UNSETTLED != 0 {
+        if f[n].shares[d] { share_tracks(mut f, input, n, d) } else {
+            note_extras(mut f, mut w, input, n, d)
+            changed = f[n].complete_axis(mut w, input, d, pass, watches)
+        }
+    }
+    if f[n].extras.is_empty() { return changed }
+    for i in 0..f[n].own.to_u64() {
+        if !f[n].is_sub(i) { continue }
+        let m = f[n].extra_of(i).sub.to_u64()
+        fit(mut f, mut w, input, m, true)
+        if complete_below(mut f, mut w, input, m, d, pass, watches) { changed = true }
+    }
+    changed
+}
+
+/// Notes what the items of grid `n` need to know from other grids before direction `d` is sized.
+priv fn note_extras(mut f: Vec<Grid>, mut w: Work, input: Input, n: u64, d: u64) needs { nt.text.Shaper } {
+    if f[n].extras.is_empty() { return }
+    note_places(mut f, input, n)
+    for i in 0..f[n].items.len() {
+        if f[n].items[i].extra == 0 { continue }
+        let row = (f[n].items[i].extra - 1).to_u64()
+        let e = f[n].extras[row]
+        if e.sub != 0 {
+            let m = e.sub.to_u64()
+            if e.holds[d] {
+                let t = f[m].axes[d]
+                e.ends = if is_turned(input, f[m].style, f[n].style, d) { (t.end_extra, t.start_extra) } else { (t.start_extra, t.end_extra) }
+            }
+            e.content = if (d == ROWS || !is_plain_width(input, input.boxes.get(f[n].items[i].box).style)) && f[n].items[i].counts[d] && f[n].items[i].axes[d].flags & (INTRINSIC_MIN | INTRINSIC_MAX | FLEX_MAX) != 0 { .Some(natural_sizes(mut f, mut w, input, m, d)) } else { .None }
+        }
+        f[n].extras[row] = e
+    }
+}
+
+/// Whether widths have to be found again now that the rows of subgrids are known.
+priv fn follow_rows(f: Vec<Grid>) -> bool {
+    if f.len() == 1 || !is_by_height(f) { return false }
+    for n in 1..f.len() { for d in 0..2 { if !f[n].shares[d] && f[n].axes[d].flags & UNSETTLED != 0 { return true } } }
+    false
+}
+
+// Baselines
+
+/// ComputeBaselineAlignment in Blink, for grid `n` and all below it.
+priv fn find_all_baselines(mut f: Vec<Grid>, mut w: Work, input: Input, n: u64, d: u64, is_final: bool) needs { nt.text.Shaper } {
+    if f[n].shares[d] { share_baselines(mut f, input, n, d) } else if f[n].axes[d].has_baselines {
+        lay_for_baselines(mut f, mut w, input, n, d, is_final)
+        f[n].find_baselines(mut w, input, d, is_final)
+    }
+    if f[n].extras.is_empty() { return }
+    for i in 0..f[n].own.to_u64() {
+        if !f[n].is_sub(i) { continue }
+        let m = f[n].extra_of(i).sub.to_u64()
+        fit(mut f, mut w, input, m, true)
+        find_all_baselines(mut f, mut w, input, m, d, is_final)
+    }
+}
+
+priv fn is_settled(f: Vec<Grid>, n: u64) -> bool {
+    if !f[n].axes[COLUMNS].unknown.is_empty() || !f[n].axes[ROWS].unknown.is_empty() { return false }
+    for i in 0..f[n].own.to_u64() { if f[n].is_sub(i) && !is_settled(f, f[n].extra_of(i).sub.to_u64()) { return false } }
+    true
+}
+
+/// Lays out the subgrids of grid `n` that take part in baselines. While tracks are sized, those
+/// without a size yet are left out.
+priv fn lay_for_baselines(mut f: Vec<Grid>, mut w: Work, input: Input, n: u64, d: u64, is_final: bool) needs { nt.text.Shaper } {
+    if f[n].extras.is_empty() { return }
+    note_places(mut f, input, n)
+    for i in 0..f[n].items.len() {
+        if !f[n].is_sub(i) || !f[n].items[i].counts[d] || !is_baseline(f[n].items[i].axes[d].asked) { continue }
+        let m = f[n].extra_of(i).sub.to_u64()
+        let laid: Option<ResultId> = .None
+        if (is_final || is_settled(f, m)) && w.may_repeat(input.boxes.get(f[n].items[i].box).node) {
+            let space = if is_final { item_space(f[n].items[i], f[n].area(i, COLUMNS), f[n].area(i, ROWS)) } else { f[n].measure_space(input, i, d) }
+            laid = .Some(layout_subgrid(mut f, mut w, input, m, f[n].items[i].box, space))
+        }
+        let row = (f[n].items[i].extra - 1).to_u64()
+        f[n].extras[row].laid = laid
+    }
+}
+
+/// The area and the additional margins of items from subgrids.
+priv fn note_places(mut f: Vec<Grid>, input: Input, n: u64) {
+    for i in f[n].own.to_u64()..f[n].items.len() {
+        let row = (f[n].items[i].extra - 1).to_u64()
+        let e = f[n].extras[row]
+        let (home, at) = (e.home.to_u64(), e.at.to_u64())
+        for k in 0..2 {
+            e.areas[k] = f[home].area(at, k)
+            let a = f[home].items[at].axes[k]
+            let (start, end) = f[home].axes[k].extras_at(a.first_set, a.end_set)
+            e.margins[k] = if is_turned(input, f[home].style, f[n].style, k) { (end, start) } else { (start, end) }
+        }
+        f[n].extras[row] = e
+    }
+}
+
+/// The baselines to place items by, once all tracks have their sizes. Those of a subgrid can depend on
+/// subgrids in it, so the innermost come first. ResolveBaselinesInStandaloneAxes and
+/// CompleteFinalBaselineAlignment in Blink.
+priv fn finish_baselines(mut f: Vec<Grid>, mut w: Work, input: Input) needs { nt.text.Shaper } {
+    let n = f.len()
+    while n > 1 {
+        n -= 1
+        for d in 0..2 {
+            if f[n].shares[d] || !f[n].axes[d].has_baselines { continue }
+            lay_for_baselines(mut f, mut w, input, n, d, true)
+            f[n].find_baselines(mut w, input, d, true)
+        }
+    }
+    for d in 0..2 { find_all_baselines(mut f, mut w, input, 0, d, true) }
+}
+
+// Layout
+
+/// Lays out subgrid `m`, whose tracks are all known by now.
+priv fn layout_subgrid(mut f: Vec<Grid>, mut w: Work, input: Input, m: u64, box: BoxId, space: Space) -> ResultId needs { nt.text.Shaper } {
+    let style = f[m].style
+    if !w.go_deeper(input.boxes.get(box).node) { return w.leaf(Item.new(.Box, box, nt.base.Size { w: space.available_inline, h: zero() })) }
+    let space = filling(input, box, space, f[m].shares)
+    let edges = f[m].pads
+    // By now the tracks say how wide the content is, percentages included.
+    let columns = f[m].axes[COLUMNS].total().add(across(edges))
+    let outer = w.set_natural(box, if f[m].shares[COLUMNS] { .None } else { .Some(MinMax { min: columns, max: columns }) })
+    let width = width_of(mut w, input, box, space, edges)
+    w.unset_natural(outer)
+    let content = at_least_zero(f[m].axes[ROWS].total()).add(down(edges))
+    // Where it shares rows they decide, even if its area is smaller.
+    let height = if f[m].shares[ROWS] { content } else { height_of(input, style, space, edges, .Some(content), .Some(width)) ?? content }
+    f[m].content_height = content
+    // Items that can't share a baseline are placed as if they did: Blink forgets about them here.
+    for x in mut f[m].items { for d in 0..2 { x.axes[d].edge = x.axes[d].asked } }
+    let floats = w.floats.enter()
+    let result = place_grid(mut f, mut w, input, m, box, width, height)
+    w.floats.leave(floats)
+    w.come_back()
+    result
+}
