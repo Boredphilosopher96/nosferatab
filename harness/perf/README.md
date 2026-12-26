@@ -76,6 +76,10 @@ node harness/perf/video.mjs --browser out/nosferatab --only memory    # or --onl
   nothing drawn, after one screenshot, and while recording an MP4 file. Page time is virtual, so `Real ms`
   is what those 5 seconds took. Only macOS records in hardware, so only its figures count.
 
+## SVG charts
+
+[charts](charts/README.md) draws dashboards with Recharts, D3, visx and Highcharts and compares pictures, boxes, time and memory with Chromium.
+
 ## Cost on shared machines
 
 Times on a CI runner mean nothing, but instruction counts repeat within 0.1%. `cost.mjs` counts them for

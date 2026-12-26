@@ -2,6 +2,7 @@
 #include "nt_sk_canvas.h"
 #include "nt_sk_image.h"
 
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -101,6 +102,10 @@ struct Table {
     std::unique_lock l(lock);
     rows.emplace(next, std::make_shared<const T>(std::move(row)));
     return next++;
+  }
+  void drop(uint32_t id) {
+    std::unique_lock l(lock);
+    rows.erase(id);
   }
 };
 // Never destroyed, because threads may still draw while the process exits.
@@ -533,11 +538,23 @@ sk_sp<SkShader> shape_pattern(const uint8_t *p) {
   play(*recorder.beginRecording(tile), p + 11 * 4, word(p, 10));
   return recorder.finishRecordingAsPicture()->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat, SkFilterMode::kLinear, &to, &tile);
 }
-void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
+// Where the path or the letters of a shape start.
+size_t shape_start(const uint8_t *p) {
+  size_t at = 11 + word(p, 10);
+  if (word(p, 0) & kShapeGradient) return at + 15 + 5 * word(p, at + 14);
+  return word(p, 0) & kShapePattern ? at + 11 + word(p, at + 10) : at;
+}
+void set_pen(SkPaint &paint, const uint8_t *p) {
+  paint.setStyle(SkPaint::kStroke_Style);
+  paint.setStrokeWidth(number(p, 5));
+  paint.setStrokeCap(static_cast<SkPaint::Cap>(word(p, 6)));
+  paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
+  paint.setStrokeMiter(number(p, 8));
+}
+// What there is to fill may be known already, from `LongPath`.
+void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n, const SkPath *known = nullptr) {
   uint32_t flags = word(p, 0), dashes = word(p, 10);
-  size_t at = 11 + dashes, shades = at;
-  if (flags & kShapeGradient) at += 15 + 5 * word(p, at + 14);
-  else if (flags & kShapePattern) at += 11 + word(p, at + 10);
+  size_t at = shape_start(p), shades = 11 + dashes;
   SkPaint paint;
   paint.setAntiAlias(!(flags & kShapeSharp));
   paint.setColor4f({number(p, 1), number(p, 2), number(p, 3), number(p, 4)});
@@ -551,12 +568,9 @@ void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
     paint.setShader(shape_pattern(p + shades * 4));
     if (!paint.getShader()) return;
   }
+  if (known) return canvas.drawPath(*known, paint);
   if (flags & kShapeStroke) {
-    paint.setStyle(SkPaint::kStroke_Style);
-    paint.setStrokeWidth(number(p, 5));
-    paint.setStrokeCap(static_cast<SkPaint::Cap>(word(p, 6)));
-    paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
-    paint.setStrokeMiter(number(p, 8));
+    set_pen(paint, p);
     if (dashes) {
       std::vector<float> dash(dashes);
       memcpy(dash.data(), p + 11 * 4, dashes * 4);
@@ -901,45 +915,179 @@ void play(SkCanvas &canvas, const uint8_t *list, size_t words) {
   }
 }
 
-// Skips what lies outside of the part of the page that is being drawn, before anything is made for Skia.
-// Most of a page does, and each part goes through the whole list.
-class Cull {
+// Around all that an operation draws, before transforms and clips. False when that isn't known.
+class Reach {
  public:
-  explicit Cull(const SkCanvas &canvas) : canvas_(canvas) {}
-  bool skips(uint32_t op, const uint8_t *p, size_t n) {
-    SkRect r;
+  static constexpr SkRect kNowhere = {SK_ScalarInfinity, SK_ScalarInfinity, SK_ScalarNegativeInfinity, SK_ScalarNegativeInfinity};
+  static bool of(uint32_t op, const uint8_t *p, size_t n, SkRect &out) {
+    Reach r;
     switch (op) {
-      case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: r = rect_at(p, 0); break;
-      case kStrokeRect: r = grown(rect_at(p, 0), number(p, 4)); break;
-      case kStrokeRRect: r = grown(rect_at(p, 0), number(p, 12)); break;
-      case kImage: r = rect_at(p, 5); break;
-      case kImageTiles: r = rect_at(p, 2); break;
-      case kGlyphs: r = glyphs(p, n); break;
-      default:
-        moved_ = true;
-        return false;
+      case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: r.add(rect_at(p, 0)); break;
+      case kStrokeRect: r.add(rect_at(p, 0)), r.grow(number(p, 4)); break;
+      case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(number(p, 12)); break;
+      case kImage: r.add(rect_at(p, 5)); break;
+      case kImageTiles: r.add(rect_at(p, 2)); break;
+      case kLine: r.add(number(p, 0), number(p, 1)), r.add(number(p, 2), number(p, 3)), r.grow(number(p, 4)); break;
+      case kGlyphs: r.glyphs(p, 3, n, number(p, 1)); break;
+      case kFillPath: if (word(p, 1) == 2) return false; r.path(p, 2, n); break;
+      // A miter reaches four half widths.
+      case kStrokePath: r.path(p, 5, n), r.grow(number(p, 0) * 2); break;
+      case kShape:
+        if (size_t at = shape_start(p); word(p, 0) & kShapeText) r.glyphs(p, at + 2, n, number(p, at + 1));
+        else r.path(p, at, n);
+        // Square ends reach further than half the width, and a miter as far as its limit.
+        if (word(p, 0) & kShapeStroke) r.grow(number(p, 5) * std::max(1.f, number(p, 8)));
+        break;
+      default: return false;
     }
-    if (moved_) shown_ = canvas_.getLocalClipBounds();
-    moved_ = false;
-    return r.fRight <= shown_.fLeft || r.fLeft >= shown_.fRight || r.fBottom <= shown_.fTop || r.fTop >= shown_.fBottom;
+    out = r.r_;
+    return out.isFinite();
   }
 
  private:
-  static SkRect grown(SkRect r, float by) { return r.makeOutset(std::abs(by), std::abs(by)); }
+  void add(float x, float y) { r_.setLTRB(std::min(r_.fLeft, x), std::min(r_.fTop, y), std::max(r_.fRight, x), std::max(r_.fBottom, y)); }
+  void add(const SkRect &a) { add(a.fLeft, a.fTop), add(a.fRight, a.fBottom); }
+  void grow(float by) { r_.outset(std::abs(by), std::abs(by)); }
   // Glyphs reach out of their font size, but not further than GLYPH_REACH in engine/paint/strips.blood.
-  static SkRect glyphs(const uint8_t *p, size_t n) {
-    if (n < 6) return SkRect::MakeEmpty();
-    float left = number(p, 4), top = number(p, 5), right = left, bottom = top;
-    for (size_t i = 6; i < n; i += 3) {
-      float x = number(p, i + 1), y = number(p, i + 2);
-      left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
-    }
-    return grown(SkRect::MakeLTRB(left, top, right, bottom), number(p, 1) * 3.0f);
+  void glyphs(const uint8_t *p, size_t i, size_t n, float size) {
+    for (; i < n; i += 3) add(number(p, i + 1), number(p, i + 2));
+    grow(size * 3.0f);
   }
-  const SkCanvas &canvas_;
-  SkRect shown_;
-  bool moved_ = true;
+  // A curve stays between its end and control points.
+  void path(const uint8_t *p, size_t i, size_t n) {
+    while (i < n) {
+      uint32_t v = word(p, i++);
+      if (v == kRect || v == kRRect || v == kOval) add(rect_at(p, i));
+      else if (v == kUnion) add(-SK_ScalarInfinity, 0);
+      else for (size_t k = 0; k + 1 < kVerbWords[v]; k += 2) add(number(p, i + k), number(p, i + k + 1));
+      i += kVerbWords[v];
+    }
+  }
+  SkRect r_ = kNowhere;
 };
+
+// What a shape with many points fills. Making the outline of a line takes longer than filling it, so it is
+// made once for all tiles, by the first thread that needs it.
+class LongPath {
+ public:
+  LongPath(const uint8_t *p, size_t n, const SkMatrix &m) : p_(p), n_(n), m_(m) {}
+  static bool fits(const uint8_t *p, size_t n, const SkMatrix &m) {
+    constexpr size_t kLong = 100;
+    if (word(p, 0) & kShapeText || n - shape_start(p) < kLong) return false;
+    // Skia draws a line of up to 1 px by other means, and dashes depend on what is seen.
+    return !(word(p, 0) & kShapeStroke) || (!word(p, 10) && !m.hasPerspective() && m.getMinScale() * number(p, 5) > 1.01f);
+  }
+  // Makes it, unless another thread has begun to. So threads that need the same ones share the work.
+  void begin() const { if (!begun_.exchange(true)) get(); }
+  const SkPath &get() const {
+    std::call_once(once_, [this] {
+      path_ = path_at(p_, shape_start(p_), n_, word(p_, 0) & kShapeEvenOdd ? 1 : 0);
+      if (!(word(p_, 0) & kShapeStroke)) return;
+      SkPaint pen;
+      set_pen(pen, p_);
+      SkPathBuilder outline;
+      skpathutils::FillPathWithPaint(path_, pen, &outline, nullptr, m_);
+      path_ = outline.detach();
+    });
+    return path_;
+  }
+
+ private:
+  const uint8_t *p_;
+  size_t n_;
+  SkMatrix m_;
+  mutable std::atomic<bool> begun_ = false;
+  mutable std::once_flag once_;
+  mutable SkPath path_;
+};
+
+// A list with what is known about it before its parts are drawn. Most of a page lies outside of a part, and
+// is skipped before anything is made for Skia. The list has to be sound, and must outlive this.
+struct Drawing {
+  struct Item {
+    uint32_t at;     // the word where the operation starts
+    uint32_t after;  // the item that follows. For a group it is the one behind the group's end.
+    SkRect where;    // in px from the corner of `area`, or before the transforms when `filtered`
+    bool filtered = false;
+    std::unique_ptr<LongPath> path;
+  };
+  const uint8_t *list;
+  size_t words;
+  nt_sk_tile area;
+  std::vector<Item> items;
+  std::vector<uint32_t> paths;  // the items that have one
+
+  Drawing(const uint8_t *from, size_t count, const nt_sk_tile &t) : list(from), words(count), area(t) {
+    SkNoDrawCanvas canvas(t.w, t.h);
+    canvas.translate(SkIntToScalar(-t.x), SkIntToScalar(-t.y));
+    canvas.scale(t.scale, t.scale);
+    std::vector<uint32_t> open;
+    // Filters bring in what is drawn elsewhere, so nothing in such a layer is left out for its place on the
+    // page. This is how many groups are open, counted from the filter.
+    size_t filtered = 0;
+    SkMatrix m;
+    SkRect clip;
+    bool moved = true;
+    for (size_t at = 0; at < words;) {
+      uint32_t head = word(list, at), op = head & 0xff, me = uint32_t(items.size());
+      const uint8_t *p = list + (at + 1) * 4;
+      size_t n = head >> 8;
+      if (moved) m = canvas.getTotalMatrix(), clip = SkRect::Make(canvas.getDeviceClipBounds());
+      moved = false;
+      Item &item = items.emplace_back(Item{uint32_t(at), me + 1, kEverywhere, false, nullptr});
+      at += 1 + n;
+      switch (op) {
+        case kSave: case kLayer: case kFilterLayer:
+          canvas.save();
+          open.push_back(me);
+          if (filtered) filtered++;
+          else if (op == kFilterLayer) filtered = 1, item.where = clip;
+          // Other ways to blend change the picture even where the layer is empty.
+          else item.where = op == kSave || word(p, 1) == 0 ? Reach::kNowhere : clip;
+          break;
+        case kRestore: {
+          Item &start = items[open.back()];
+          open.pop_back();
+          start.after = me + 1;
+          canvas.restore();
+          moved = true;
+          if (filtered) filtered--;
+          if (!filtered && !open.empty()) join(items[open.back()].where, start.where);
+          break;
+        }
+        case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); moved = true; break;
+        case kClipPath: case kClipInk: break;
+        default: {
+          SkRect r;
+          bool known = Reach::of(op, p, n, r);
+          if (filtered) {
+            if (known) item.where = r, item.filtered = true;
+            break;
+          }
+          item.where = clip;
+          if (known && !m.hasPerspective() && (r = m.mapRect(r)).isFinite())
+            item.where = {std::max(r.fLeft, clip.fLeft), std::max(r.fTop, clip.fTop), std::min(r.fRight, clip.fRight), std::min(r.fBottom, clip.fBottom)};
+          if (!open.empty()) join(items[open.back()].where, item.where);
+          if (op == kShape && LongPath::fits(p, n, m)) item.path = std::make_unique<LongPath>(p, n, m), paths.push_back(me);
+        }
+      }
+    }
+    for (uint32_t i : open) items[i].where = kEverywhere;
+  }
+
+  // Whether `t` is a part of it.
+  bool is_of(const uint8_t *from, size_t count, const nt_sk_tile &t) const {
+    return from == list && count == words && t.scale == area.scale && t.x >= area.x && t.y >= area.y && int64_t(t.x) + t.w <= int64_t(area.x) + area.w &&
+           int64_t(t.y) + t.h <= int64_t(area.y) + area.h;
+  }
+
+ private:
+  static constexpr SkRect kEverywhere = {SK_ScalarNegativeInfinity, SK_ScalarNegativeInfinity, SK_ScalarInfinity, SK_ScalarInfinity};
+  static void join(SkRect &a, const SkRect &b) {
+    a = {std::min(a.fLeft, b.fLeft), std::min(a.fTop, b.fTop), std::max(a.fRight, b.fRight), std::max(a.fBottom, b.fBottom)};
+  }
+};
+Table<Drawing> &drawings() { static auto *t = new Table<Drawing>; return *t; }
 
 // Draws with `alpha` on top of what each paint has.
 class Fainter final : public SkPaintFilterCanvas {
@@ -965,9 +1113,8 @@ bool takes_alpha(uint32_t op) {
   }
 }
 
-// Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
-// start at these words.
-bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, float scale, const std::vector<uint32_t> *kept) {
+// Draws the part of a list that has the page's px `x`, `y` in the corner of `out`.
+bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y) {
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
   // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
 #ifdef __APPLE__
@@ -979,45 +1126,56 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   if (!canvas) return false;
   drawing_corner = {int32_t(x), int32_t(y)};
   canvas->translate(SkScalar(-x), SkScalar(-y));
-  canvas->scale(scale, scale);
-  Cull cull(*canvas);
+  canvas->scale(d.area.scale, d.area.scale);
   constexpr size_t kNone = SIZE_MAX;
-  // Operations are counted in `kept`, or without it by the words where they start.
-  auto start = [&](size_t i) { return kept ? (i < kept->size() ? size_t((*kept)[i]) : words) : i; };
-  auto after = [&](size_t i) { return kept ? i + 1 : i + 1 + (word(list, i) >> 8); };
+  // Smooth edges and rounding stay within a px.
+  SkRect seen = SkRect::Make(out.bounds()).makeOffset(SkScalar(x - d.area.x), SkScalar(y - d.area.y)).makeOutset(1, 1);
+  auto shows = [&](const Drawing::Item &i) {
+    if (i.filtered) return !canvas->quickReject(i.where);
+    return i.where.fRight > seen.fLeft && i.where.fLeft < seen.fRight && i.where.fBottom > seen.fTop && i.where.fTop < seen.fBottom;
+  };
+  for (uint32_t i : d.paths) if (shows(d.items[i])) d.items[i].path->begin();
   // As PlaybackFoldingIterator in cc/paint: a layer that only makes things fainter and shows a single
   // drawing here is no layer. The drawing gets its alpha, which rounds differently. Returns where the layer
   // ends, and in `only` the drawing, or `kNone` for an empty layer.
   auto fold = [&](size_t i, size_t &only) {
     only = kNone;
     size_t depth = 0;  // of groups in the layer, which count for nothing while nothing shows in them
-    for (i = after(i); start(i) < words; i = after(i)) {
-      size_t at = start(i);
-      uint32_t head = word(list, at), op = head & 0xff;
+    for (i++; i < d.items.size();) {
+      if (!shows(d.items[i])) {
+        i = d.items[i].after;
+        continue;
+      }
+      size_t at = d.items[i].at, op = word(d.list, at) & 0xff;
       if (op == kRestore) {
         if (!depth) return i;
         depth--;
-      } else if (op == kSave || (op == kLayer && kBlends[word(list, at + 2)] != SkBlendMode::kDstIn && kBlends[word(list, at + 2)] != SkBlendMode::kSrcOut)) {
+      } else if (op == kSave || (op == kLayer && kBlends[word(d.list, at + 2)] != SkBlendMode::kDstIn && kBlends[word(d.list, at + 2)] != SkBlendMode::kSrcOut)) {
         depth++;
-      } else if (depth && (op == kClipRect || op == kClipRRect || op == kClipPath)) {
-      } else if (!cull.skips(op, list + (at + 1) * 4, head >> 8)) {
-        if (depth || only != kNone || !takes_alpha(op)) break;
+      } else if (!depth || (op != kClipRect && op != kClipRRect && op != kClipPath)) {
+        if (depth || only != kNone || !takes_alpha(uint32_t(op))) break;
         only = at;
       }
+      i++;
     }
     return kNone;
   };
-  for (size_t i = 0; start(i) < words; i = after(i)) {
-    size_t at = start(i);
-    uint32_t head = word(list, at), op = head & 0xff;
-    const uint8_t *p = list + (at + 1) * 4;
-    if (cull.skips(op, p, head >> 8)) continue;
+  for (size_t i = 0; i < d.items.size(); i++) {
+    const Drawing::Item &item = d.items[i];
+    if (!shows(item)) {
+      i = item.after - 1;
+      continue;
+    }
+    uint32_t head = word(d.list, item.at), op = head & 0xff;
+    const uint8_t *p = d.list + (size_t(item.at) + 1) * 4;
     if (size_t only, end; op == kLayer && word(p, 1) == 0 && (end = fold(i, only)) != kNone) {
       if (only != kNone) {
         Fainter fainter(canvas.get(), number(p, 0));
-        draw(fainter, word(list, only) & 0xff, list + (only + 1) * 4, word(list, only) >> 8);
+        draw(fainter, word(d.list, only) & 0xff, d.list + (only + 1) * 4, word(d.list, only) >> 8);
       }
       i = end;
+    } else if (item.path) {
+      draw_shape(*canvas, p, head >> 8, &item.path->get());
     } else {
       draw(*canvas, op, p, head >> 8);
     }
@@ -1026,56 +1184,8 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   return true;
 }
 
-// The operations that matter to `area` of the page, by the words where they start.
-void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, std::vector<uint32_t> &kept) {
-  SkNoDrawCanvas canvas(area.width(), area.height());
-  canvas.translate(SkIntToScalar(-area.x()), SkIntToScalar(-area.y()));
-  canvas.scale(scale, scale);
-  Cull cull(canvas);
-  kept.clear();
-  // Filters bring in what is drawn elsewhere, so nothing in such a layer is left out. This is how many
-  // layers and saves are open, counted from the filter.
-  size_t filtered = 0;
-  for (size_t at = 0; at < words;) {
-    uint32_t head = word(list, at), op = head & 0xff;
-    const uint8_t *p = list + (at + 1) * 4;
-    size_t n = head >> 8;
-    if (filtered) {
-      kept.push_back(uint32_t(at));
-      if (op == kSave || op == kLayer || op == kFilterLayer) filtered++;
-      if (op == kRestore) filtered--;
-    } else if (!cull.skips(op, p, n)) {
-      kept.push_back(uint32_t(at));
-      switch (op) {
-        case kSave: case kRestore: case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); break;
-        case kLayer: canvas.save(); break;
-        case kFilterLayer: filtered = 1; break;
-        default: break;
-      }
-    }
-    at += 1 + n;
-  }
-}
-
 void copy_rows(const SkPixmap &from, int32_t x, int32_t y, uint8_t *to, uint32_t stride, int32_t w, int32_t h) {
   for (int32_t i = 0; i < h; i++) memcpy(to + size_t(i) * stride, from.addr32(x, y + i), size_t(w) * 4);
-}
-
-// Draws one row of tiles like Chromium's compositor (cc/tiles/picture_layer_tiling.cc): each tile by
-// itself, and each overlaps its neighbors by 2 px, of which it shows one. Skia draws a curve a little
-// differently when the edge of the canvas cuts it, so this gives the same pixels where tiles meet.
-bool draw_tiles(const uint8_t *list, size_t words, const nt_sk_tile &t, int32_t across, uint8_t *pixels, uint32_t stride) {
-  std::vector<uint32_t> kept, edge(static_cast<size_t>(t.h));
-  keep_near(list, words, SkIRect::MakeXYWH(t.x, t.y, t.w, t.h), t.scale, kept);
-  for (int32_t x = 0; x == 0 || x + 1 < t.w; x += across - 2) {
-    SkPixmap part(pixel_info(uint32_t(std::min(across, t.w - x)), uint32_t(t.h)), pixels + size_t(x) * 4, stride);
-    // The first column is the last one that the tile before shows.
-    for (int32_t y = 0; x && y < t.h; y++) edge[size_t(y)] = *part.addr32(0, y);
-    part.erase(SK_ColorTRANSPARENT);
-    if (!draw_part(list, words, part, int64_t(t.x) + x, t.y, t.scale, &kept)) return false;
-    for (int32_t y = 0; x && y < t.h; y++) *part.writable_addr32(0, y) = edge[size_t(y)];
-  }
-  return true;
 }
 
 SkString string(const uint8_t *p, size_t n) { return SkString(reinterpret_cast<const char *>(p), n); }
@@ -1352,26 +1462,29 @@ void nt_sk_decode(const uint8_t *list, size_t len, const nt_sk_tile *t) {
   if (len % 4 || !(t->scale > 0) || t->w <= 0 || t->h <= 0 || !list_is_sound(list, len / 4, looks)) return;
   prepare(list, len / 4, *t);
 }
-int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t across, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
-  size_t words = len / 4;
+uint32_t nt_sk_drawing_open(const uint8_t *list, size_t len, const nt_sk_tile *area) {
   bool looks = false;
-  if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words, looks)) return 0;
+  if (len % 4 || !(area->scale > 0) || area->w <= 0 || area->h <= 0 || !list_is_sound(list, len / 4, looks) || looks) return 0;
+  return drawings().add(Drawing(list, len / 4, *area));
+}
+void nt_sk_drawing_close(uint32_t drawing) { drawings().drop(drawing); }
+int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
+  size_t words = len / 4;
+  if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride)) return 0;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
-  // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
-  if (!looks && across > 2) return draw_tiles(list, words, *t, int32_t(std::min(across, 1u << 20)), pixels, stride);
-  if (across) SkPixmap(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride).erase(SK_ColorTRANSPARENT);
+  // Pixels outside the tile's own size exist only as padding of the rows.
+  SkPixmap out(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride);
+  if (auto d = drawing ? drawings().get(drawing) : nullptr; d && d->is_of(list, words, *t)) return draw_part(*d, out, t->x, t->y);
+  bool looks = false;
+  if (!list_is_sound(list, words, looks)) return 0;
   int64_t top = t->y, bottom = top + t->h;
   if (looks) add_seen_rows(list, words, *t, top, bottom);
-  if (bottom - top == t->h) {
-    // Pixels outside the tile's own size exist only as padding of the rows.
-    SkPixmap out(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride);
-    return draw_part(list, words, out, t->x, top, t->scale, nullptr);
-  }
+  if (bottom - top == t->h) return draw_part(Drawing(list, words, *t), out, t->x, top);
   SkBitmap taller;
   if (!taller.tryAllocPixels(pixel_info(uint32_t(t->w), uint32_t(bottom - top)))) return 0;
   taller.eraseColor(SK_ColorTRANSPARENT);
-  if (!draw_part(list, words, taller.pixmap(), t->x, top, t->scale, nullptr)) return 0;
+  if (!draw_part(Drawing(list, words, {t->x, int32_t(top), t->w, int32_t(bottom - top), t->scale}), taller.pixmap(), t->x, top)) return 0;
   copy_rows(taller.pixmap(), 0, int32_t(t->y - top), pixels, stride, t->w, t->h);
   return 1;
 }
