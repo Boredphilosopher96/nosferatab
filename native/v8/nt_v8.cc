@@ -1468,6 +1468,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     holder->SetIntrinsicDataProperty(literal(iso, "valueOf"), v8::kObjProto_valueOf, hidden);
     holder->Set(v8::Symbol::GetToPrimitive(iso), v8::Undefined(iso), hidden);
   }
+  // `eval` and `Function` take these for the text that their `toString` gives.
+  if (k.name == "__Code") t->InstanceTemplate()->SetCodeLike();
   proto->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
   if (k.construct) t->SetLength(int(k.construct->required));
   // As in Chromium, the window has its attributes itself. V8 can't remember where it found one on the
