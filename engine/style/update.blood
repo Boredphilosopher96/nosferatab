@@ -173,6 +173,7 @@ priv fn Styles.read_attrs(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Ato
     state.inline = 0
     state.hints = 0
     state.reach = s.reach_of(doc, names, n)
+    if doc.node(n).name == nt.base.names.META { s.engine.metas_changed = true }
     if doc.node(n).name == nt.base.names.USE { s.has_use = true }
     if doc.attrs(n).len() != 0 || takes_hints(doc.node(n).name) {
         push_hints(doc, n, mut space)
@@ -226,9 +227,46 @@ priv fn Styles.reach_of(s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, n: nt.
 priv fn Styles.read_tree(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, top: nt.base.NodeId, mut space: str) {
     let n = top
     while !n.is_none() {
-        if doc.kind(n) == .Element { s.read_attrs(doc, mut names, n, mut space) }
+        if doc.kind(n) == .Element {
+            s.read_attrs(doc, mut names, n, mut space)
+        }
         n = doc.next_in(n, top)
     }
+}
+
+/// After a change of the sheets: marks what a changed rule can match, and reads again how far names reach.
+priv fn Styles.read_changed(mut s: Styles, doc: nt.dom.Doc, mut names: nt.base.Atoms, mut space: str) {
+    // Quirks mode compares names in lowercase, which the lists of changed names don't know.
+    if s.engine.quirks {
+        s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
+        return
+    }
+    let n = nt.dom.ROOT
+    while !n.is_none() {
+        if doc.kind(n) == .Element {
+            let bits = s.engine.changed.of(doc, n)
+            if bits & HAS_REACH != 0 { s.tracking.nodes[n.at()].reach = s.reach_of(doc, names, n) }
+            if bits & HAS_KEY != 0 && !s.engine.changed.all { s.tracking.mark(doc, n, SELF) }
+        }
+        n = doc.next_in(n, nt.dom.ROOT)
+    }
+}
+
+/// Whether something that comes or goes in `parent` can change boxes, going by the last styles.
+/// Libraries put new style elements into the `head`, which must not lay the page out again. SVG is
+/// drawn from places without boxes too, and so is the text of a `select`.
+priv fn Styles.can_show(s: Styles, doc: nt.dom.Doc, parent: nt.base.NodeId) -> bool {
+    let at = parent
+    // What is in a new element comes with it, so ask about where that is.
+    while doc.kind(at) == .Element && s.tracking.nodes[at.at()].marks & NEW != 0 { at = doc.node(at).parent }
+    let hidden = false
+    while doc.kind(at) == .Element && s.of(at) == HIDDEN {
+        if doc.node(at).ns != .Html { return true }
+        hidden = true
+        at = doc.node(at).parent
+    }
+    if doc.kind(at) != .Element || doc.node(at).ns != .Html || between(doc, at) != .Nothing { return true }
+    !hidden && s.box_of(s.of(at)).display != .None
 }
 
 priv fn body_of(doc: nt.dom.Doc) -> nt.base.NodeId {
@@ -239,6 +277,41 @@ priv fn child_named(doc: nt.dom.Doc, parent: nt.base.NodeId, name: nt.base.Atom)
     let at = doc.node(parent).first
     while !at.is_none() && !(doc.kind(at) == .Element && doc.node(at).name == name) { at = doc.node(at).next }
     at
+}
+
+/// Document::ColorSchemeMetaChanged: the first `<meta name=color-scheme>` with a value that is valid sets
+/// the scheme of elements whose own is `normal`. Answers whether that changed.
+priv fn Styles.read_scheme(mut s: Styles, doc: nt.dom.Doc) -> bool {
+    s.engine.metas_changed = false
+    s.engine.scheme_meta = .None
+    let dark = false
+    let n = nt.dom.ROOT
+    while !n.is_none() {
+        if doc.kind(n) == .Element && doc.node(n).name == nt.base.names.META && scheme_in(doc, n) is .Some(v) {
+            s.engine.scheme_meta = .Some(doc.handle(n))
+            dark = is_dark(v, s.engine.env)
+            break
+        }
+        n = doc.next_in(n, nt.dom.ROOT)
+    }
+    let changed = dark != s.engine.env.page_dark
+    s.engine.env.page_dark = dark
+    changed
+}
+
+priv fn scheme_in(doc: nt.dom.Doc, meta: nt.base.NodeId) -> Option<nt.css.Value> {
+    let name = doc.attr(meta, nt.base.names.NAME)?.to_owned()
+    if std.text.ascii_lower_str(name) != "color-scheme" { return .None }
+    let content = doc.attr(meta, nt.base.names.CONTENT)?.to_owned()
+    let out: Vec<nt.css.PropValue> = []
+    let is_valid = nt.css.parse_property(nt.css.PropId { raw: nt.css.prop.COLOR_SCHEME }, content, whole(content), nt.css.ParseOptions { }, mut out)
+    if is_valid && out.len() == 1 { .Some(out[0].value.clone()) } else { .None }
+}
+
+/// What the user prefers changed, such as dark colors. The size and the scale come with each update.
+pub fn Styles.set_media(mut s: Styles, media: nt.css.Media) {
+    s.engine.media = media
+    s.engine.stale = true
 }
 
 /// The page's web fonts changed, as when one arrived. Answers whether the next update can change any
@@ -271,13 +344,15 @@ pub fn Styles.update(
         s.engine.env.container = size
         s.engine.env.text = text
         s.engine.env.link = link
+        s.engine.env.prefers_dark = s.engine.media.dark
         s.engine.env.quirks = s.engine.quirks
         s.engine.env.root_font_size = 16.0
         s.engine.media.width = size.w.to_f64()
         s.engine.media.height = size.h.to_f64()
         s.engine.media.dppx = dpr.to_f64()
         s.engine.forget()
-        s.engine.refresh(doc, mut names)
+        let _redo = s.engine.refresh(doc, mut names)
+        s.engine.changed = Subjects.new()
         s.engine.uses_metrics = false
         if s.text.set_faces(std.mem.take(mut s.engine.faces)) { damage = .Reshape }
         s.styled = true
@@ -288,6 +363,17 @@ pub fn Styles.update(
         s.touched.rebuild = true
         s.read_tree(doc, mut names, nt.dom.ROOT, mut space)
         s.tracking.mark(doc, nt.dom.ROOT, TREE)
+    }
+    // Computed values stay valid when only the list of sheets changes.
+    let resheeted = !fresh && s.engine.resheeted
+    if resheeted {
+        let redo = s.engine.refresh(doc, mut names)
+        if s.text.set_faces(std.mem.take(mut s.engine.faces)) {
+            damage = .Reshape
+            redo = redo || s.engine.uses_metrics
+        }
+        if redo { s.engine.forget() }
+        if redo || s.engine.changed.all { s.tracking.mark(doc, nt.dom.ROOT, TREE) }
     }
     if !fresh {
         for c in changes {
@@ -301,7 +387,7 @@ pub fn Styles.update(
             .Inserted { node } => {
                 if doc.kind(node) == .Free || !doc.is_within(node, nt.dom.ROOT) { continue }
                 let parent = doc.node(node).parent
-                if doc.kind(node) == .Element || doc.kind(node) == .Text {
+                if (doc.kind(node) == .Element || doc.kind(node) == .Text) && s.can_show(doc, parent) {
                     damage = .Rebuild
                     s.touched.inserted.push(node)
                     s.touched.rebuild = true
@@ -313,9 +399,11 @@ pub fn Styles.update(
                 s.text_changed(doc, mut names, parent, mut space)
             }
             .Removed { parent, node, next } => {
-                damage = .Rebuild
+                if s.can_show(doc, parent) {
+                    damage = .Rebuild
+                    s.touched.rebuild = true
+                }
                 if s.motion.live != 0 { s.motion.drop_dead(doc) }
-                s.touched.rebuild = true
                 if fresh || doc.kind(parent) == .Free || !doc.is_within(parent, nt.dom.ROOT) { continue }
                 // Where it was is known only while its next sibling is still in place.
                 let tag = if doc.kind(node) == .Element { doc.node(node).name } else { nt.base.Atom.none() }
@@ -330,8 +418,10 @@ pub fn Styles.update(
             .TextSet { node } => {
                 if doc.kind(node) != .Text || !doc.is_within(node, nt.dom.ROOT) { continue }
                 // Text that becomes blank, or stops being blank, can lose or gain its box.
-                damage = .Rebuild
-                s.touched.texts.push(node)
+                if s.can_show(doc, doc.node(node).parent) {
+                    damage = .Rebuild
+                    s.touched.texts.push(node)
+                }
                 if fresh { continue }
                 s.mark_empty(doc, doc.node(node).parent)
                 s.text_changed(doc, mut names, doc.node(node).parent, mut space)
@@ -352,6 +442,14 @@ pub fn Styles.update(
             }
             .HandlerSet { .. } => { }
         }
+    }
+    // Only now, since what a changed attribute reaches counts the names that were there before.
+    if resheeted { s.read_changed(doc, mut names, mut space) }
+    s.engine.changed = Subjects.new()
+    let has_lost = s.engine.scheme_meta is .Some(m) && !(doc.resolve(m) is .Some(n) && doc.is_within(n, nt.dom.ROOT))
+    if (s.engine.metas_changed || has_lost) && s.read_scheme(doc) {
+        s.engine.forget()
+        s.tracking.mark(doc, nt.dom.ROOT, TREE)
     }
     s.mark_states(doc, states, !fresh)
     // What a `use` copies may have no style of its own to compare.
@@ -646,10 +744,10 @@ pub fn Styles.difference(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> D
     let x = s.style(a)
     let y = s.style(b)
     let out: Damage = .None
+    if s.box_of(a).display == .None && s.box_of(b).display == .None { return .None }
     if x.box != y.box {
         let p = s.box_of(a)
         let q = s.box_of(b)
-        if p.display == .None && q.display == .None { return .None }
         out = if p.display != q.display || p.position != q.position || p.float != q.float { .Rebuild } else { .Layout }
     }
     if x.surround != y.surround || x.flex != y.flex || x.grid != y.grid || x.place != y.place { out = std.num.max(out, .Layout) }
@@ -665,6 +763,7 @@ pub fn Styles.difference(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> D
         let q = s.text_of(b)
         if p.transform != q.transform || p.white_space != q.white_space || p.rtl != q.rtl { out = std.num.max(out, .Reshape) }
         p.color = q.color
+        p.dark = q.dark
         p.visibility = q.visibility
         p.underline_offset = q.underline_offset
         out = std.num.max(out, if p == q { .Paint } else { .Layout })
