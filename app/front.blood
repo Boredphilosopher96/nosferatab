@@ -1,6 +1,8 @@
 /// The front door: listens on a port of this machine and carries bytes between drivers and
 /// [[nt.cdp.Server]]. It never waits for a page, and a driver that doesn't read holds up no other.
 ///
+/// A driver that starts the browser itself may talk over two pipes instead, and is then the only one.
+///
 /// It has two halves, so that several threads can use it. All of them share the [[Front]] under a lock,
 /// and any of them sends its own answers. Only the one that holds the [[Door]] waits for drivers, without
 /// the lock.
@@ -11,6 +13,8 @@ priv const UNREAD_MAX: u64 = 1_073_741_824
 /// Larger buffers go back to the system once they are sent.
 priv const KEEP_MAX: u64 = 65_536
 priv const READ_MAX: u64 = 262_144
+/// What a pipe holds at most on Linux and macOS.
+priv const PIPE_MAX: u64 = 65_536
 /// Connections beyond this wait in the system's queue.
 priv const PEERS_MAX: u64 = 1024
 
@@ -24,6 +28,8 @@ priv const WAKE: u64 = std.u64.MAX
 priv linear struct Peer {
     id: u64
     fd: std.os.Fd
+    /// Where answers go if `fd` is only for reading, as with a pipe.
+    out: Option<std.os.Fd>
     link: nt.cdp.Link
     /// The number that the server knows it by, or 0 before the WebSocket opens.
     number: u32
@@ -47,11 +53,14 @@ pub linear struct Front {
     priv message: std.bytes.Bytes
     /// Whether [[Front.settle]] has something to do.
     pub is_unsettled: bool
+    /// The driver on the pipes has gone, and no other can come.
+    pub is_over: bool
 }
 
 /// The right to wait for drivers.
 pub linear struct Door {
-    priv listener: std.os.Fd
+    /// `None` with pipes.
+    priv listener: Option<std.os.Fd>
     priv is_full: bool
     priv poller: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
@@ -71,8 +80,30 @@ pub fn Front.open(port: u16, chromium: view str, v8: view str) -> (Front, Door)
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let info = nt.cdp.Info { chromium: chromium.to_owned(), v8: v8.to_owned(), id, address: "127.0.0.1:$bound" }
-    let front = Front { server: nt.cdp.Server.new(move info), port: bound, peers: Vec.new_linear<Peer>(), last_id: 0, message: std.bytes.Bytes.new(), is_unsettled: false }
-    let door = Door { listener: move listener, is_full: false, poller: move poller, ready: [], networks: [] }
+    let front = Front { server: nt.cdp.Server.new(move info), port: bound, peers: Vec.new_linear<Peer>(), last_id: 0, message: std.bytes.Bytes.new(), is_unsettled: false, is_over: false }
+    let door = Door { listener: Option.Some(move listener), is_full: false, poller: move poller, ready: [], networks: [] }
+    (move front, move door)
+}
+
+/// Talks over descriptors that the driver opened before it started this program.
+pub fn Front.open_pipe(from: i32, to: i32, chromium: view str, v8: view str) -> (Front, Door)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError }
+{
+    let id = random_id()?
+    let input = std.os.from_raw(from)
+    errdefer std.sys.Net.close_quiet(move input)
+    let output = std.os.from_raw(to)
+    errdefer std.sys.Net.close_quiet(move output)
+    std.sys.Net.set_nonblocking(input, true)?
+    std.sys.Net.set_nonblocking(output, true)?
+    let server = nt.cdp.Server.new(nt.cdp.Info { chromium: chromium.to_owned(), v8: v8.to_owned(), id: id.clone(), address: "" })
+    let number = server.connect("/devtools/browser/$id") ?? 0
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, input.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let peers = Vec.new_linear<Peer>()
+    peers.push_linear(Peer { id: 1, fd: move input, out: Option.Some(move output), link: nt.cdp.Link.pipe(), number, sent: 0, is_watched: false, is_blocked: false, is_gone: false })
+    let front = Front { server: move server, port: 0, peers: move peers, last_id: 1, message: std.bytes.Bytes.new(), is_unsettled: false, is_over: false }
+    let door = Door { listener: Option<std.os.Fd>.None, is_full: false, poller: move poller, ready: [], networks: [] }
     (move front, move door)
 }
 
@@ -146,7 +177,7 @@ pub fn Front.settle(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll
 }
 
 /// Sends what the server has for the drivers. Call it after each piece of work.
-pub fn Front.flush(mut f: Front) needs { std.sys.Net } {
+pub fn Front.flush(mut f: Front) needs { std.sys.Net, std.os.Libc } {
     for m in move f.server.take_outgoing() {
         for i in 0..f.peers.len_linear() {
             if f.peers[i].number == m.link { f.peers[i].link.send(m.bytes) }
@@ -165,7 +196,7 @@ pub fn Front.close(move f: Front, move d: Door) needs { std.sys.Net, std.sys.Pol
 fn Door.close(move d: Door) needs { std.sys.Net, std.sys.Poll } {
     let Door { listener, poller, .. } = move d
     let _ = try std.sys.Poll.close(mut poller)
-    std.sys.Net.close_quiet(move listener)
+    if move listener is .Some(l) { std.sys.Net.close_quiet(move l) }
 }
 
 /// The same when the door is lost.
@@ -175,8 +206,9 @@ fn Front.abandon(move f: Front) needs { std.sys.Net } {
 }
 
 priv fn release(move p: Peer) needs { std.sys.Net } {
-    let Peer { fd, .. } = move p
+    let Peer { fd, out, .. } = move p
     std.sys.Net.close_quiet(move fd)
+    if move out is .Some(o) { std.sys.Net.close_quiet(move o) }
 }
 
 fn Front.peer(f: Front, id: u64) -> Option<u64> {
@@ -185,8 +217,9 @@ fn Front.peer(f: Front, id: u64) -> Option<u64> {
 }
 
 fn Front.accept(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let .Some(listener) = d.listener else { return }
     while f.peers.len_linear() < PEERS_MAX {
-        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(d.listener)
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
         let .Ok(fd) = move got else { return }
         // Answers are small and a driver waits for each, so none may wait to be joined by another.
         let _ = try std.os.Libc.setsockopt(fd.borrow().raw_fd(), std.os.IPPROTO_TCP, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4)
@@ -196,26 +229,26 @@ fn Front.accept(mut f: Front, mut d: Door) needs { std.sys.Net, std.sys.Poll, st
             std.sys.Net.close_quiet(move fd)
             return
         }
-        f.peers.push_linear(Peer { id: f.last_id, fd: move fd, link: nt.cdp.Link.socket(), number: 0, sent: 0, is_watched: false, is_blocked: false, is_gone: false })
+        f.peers.push_linear(Peer { id: f.last_id, fd: move fd, out: Option<std.os.Fd>.None, link: nt.cdp.Link.socket(), number: 0, sent: 0, is_watched: false, is_blocked: false, is_gone: false })
     }
     // The listening socket stays readable, so stop asking until someone leaves.
-    let done: Result<(), std.sys.IoError> = try std.sys.Poll.deregister_fd(mut d.poller, d.listener.borrow())
+    let done: Result<(), std.sys.IoError> = try std.sys.Poll.deregister_fd(mut d.poller, listener.borrow())
     d.is_full = done is .Ok(_)
 }
 
 /// Reads what is there. False when the connection is over.
-fn Front.read(mut f: Front, i: u64) -> bool needs { std.sys.Net } {
+fn Front.read(mut f: Front, i: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     let bytes = std.bytes.Bytes.new()
     while true {
         bytes.clear()
-        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f.peers[i].fd, mut bytes, READ_MAX)
+        let got: Result<u64, std.sys.IoError> = try f.peers[i].receive(mut bytes)
         match got {
             .Ok(n) => {
                 if n == 0 { return false }
                 f.peers[i].link.push(bytes)
                 f.handle(i)
                 // A short read emptied the socket, which saves asking once more.
-                if n < READ_MAX || f.peers[i].link.is_closed() { return true }
+                if n < f.peers[i].most() || f.peers[i].link.is_closed() { return true }
             }
             .Err(e) => { return e.kind == .WouldBlock || e.is_interrupted() }
         }
@@ -244,10 +277,10 @@ fn Front.handle(mut f: Front, i: u64) {
 }
 
 /// Sends as much as the socket takes. False when the connection is over.
-fn Front.write(mut f: Front, i: u64) -> bool needs { std.sys.Net } {
+fn Front.write(mut f: Front, i: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     let size = f.peers[i].link.output.len()
     while f.peers[i].sent < size {
-        let got: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f.peers[i].fd, f.peers[i].link.output, f.peers[i].sent)
+        let got: Result<u64, std.sys.IoError> = try f.peers[i].send()
         match got {
             .Ok(n) => { f.peers[i].sent += n }
             .Err(e) => {
@@ -267,6 +300,28 @@ fn Front.write(mut f: Front, i: u64) -> bool needs { std.sys.Net } {
     true
 }
 
+/// The most that one read gives.
+fn Peer.most(p: Peer) -> u64 { if p.out.is_none() { READ_MAX } else { PIPE_MAX } }
+
+/// Sockets and pipes have calls of their own.
+fn Peer.receive(p: Peer, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if p.out.is_none() { return std.sys.Net.recv_upto(p.fd, mut into, READ_MAX)? }
+    let room = Vec.filled<u8>(PIPE_MAX, 0)
+    let n: Result<i64, std.os.Errno> = try std.os.Libc.read(p.fd.borrow().raw_fd(), mut room)
+    match n {
+        .Ok(n) => {
+            into.push_bytes(room[0..n.to_u64()])
+            n.to_u64()
+        }
+        .Err(e) => { fail std.sys.io_of(e.code, "the driver's pipe") }
+    }
+}
+fn Peer.send(p: Peer) -> u64 needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(out) = p.out else { return std.sys.Net.send_from(p.fd, p.link.output, p.sent)? }
+    let n: Result<i64, std.os.Errno> = try std.os.Libc.write(out.borrow().raw_fd(), p.link.output.view_of()[p.sent..p.link.output.len()])
+    match n { .Ok(n) => n.to_u64(), .Err(e) => { fail std.sys.io_of(e.code, "the driver's pipe") } }
+}
+
 fn Front.want_room(mut f: Front, i: u64, on: bool) {
     f.peers[i].is_blocked = on
     f.is_unsettled = f.is_unsettled || f.peers[i].is_watched != on
@@ -275,6 +330,15 @@ fn Front.want_room(mut f: Front, i: u64, on: bool) {
 /// Says to the poller whether a connection waits for room to write. False when it can't.
 fn Front.watch(mut f: Front, mut d: Door, i: u64) -> bool needs { std.sys.Poll } {
     f.peers[i].is_watched = f.peers[i].is_blocked
+    if f.peers[i].out is .Some(out) {
+        let token = std.sys.Token { raw: f.peers[i].id }
+        let done: Result<(), std.sys.IoError> = if f.peers[i].is_blocked {
+            try std.sys.Poll.register_fd(mut d.poller, out.borrow(), token, std.sys.Interest.of(.Writable))
+        } else {
+            try std.sys.Poll.deregister_fd(mut d.poller, out.borrow())
+        }
+        return done is .Ok(_)
+    }
     let both = std.sys.Interest.of(.Readable)
     if f.peers[i].is_blocked { both = both.with(.Writable) }
     let done: Result<(), std.sys.IoError> = try std.sys.Poll.modify_fd(mut d.poller, f.peers[i].fd.borrow(), std.sys.Token { raw: f.peers[i].id }, both)
@@ -286,6 +350,7 @@ fn Front.leave(mut f: Front, i: u64) {
     if f.peers[i].is_gone { return }
     f.peers[i].is_gone = true
     f.is_unsettled = true
+    f.is_over = f.is_over || f.peers[i].out.is_some()
     if f.peers[i].number != 0 { f.server.disconnect(f.peers[i].number) }
 }
 
@@ -294,8 +359,9 @@ fn Front.drop(mut f: Front, mut d: Door, i: u64) needs { std.sys.Net, std.sys.Po
     let _ = try std.sys.Poll.deregister_fd(mut d.poller, f.peers[i].fd.borrow())
     let taken: Result<Peer, std.NotFound> = try f.peers.swap_remove(i)
     match move taken { .Ok(p) => release(move p), .Err(_) => {} }
+    let .Some(listener) = d.listener else { return }
     if d.is_full {
-        let done: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut d.poller, d.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
+        let done: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut d.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
         d.is_full = done is .Err(_)
     }
 }

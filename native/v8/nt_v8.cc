@@ -1,8 +1,10 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
+#include <thread>
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -1413,6 +1415,11 @@ int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
   Enter e(rt);
   int32_t n = 0;
   while (n < max && v8__Platform__PumpMessageLoop(g_platform, rt->iso, false)) n++;
+  // WebAssembly compiles on other threads, and nothing says when they are done.
+  if (!n && rt->iso->HasPendingBackgroundTasks()) {
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    n = 1;
+  }
   return n;
 }
 int64_t nt_v8_take_broken(nt_v8_rt *rt) { return std::exchange(rt->broken, -1); }
