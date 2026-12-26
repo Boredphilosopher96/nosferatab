@@ -37,7 +37,8 @@ enum nt_v8_member_kind {
 
 /* nt.script.Arg: TEXT is `at`, `len` in the text of the call; BOOL and NUMBER are in `number`; NODE
  * has its id in `at` and its generation in `len`; OBJECT has its id in `at` and its interface plus
- * 1 in `len`, or zeros for an object that scripts made. */
+ * 1 in `len`, or zeros for an object that scripts made. `pad` is 1 for an OBJECT that is a node of
+ * another page, and 2 where the member wants a node. */
 typedef struct { uint32_t kind, at, len, pad; double number; nt_v8_val handle; } nt_v8_arg;
 typedef struct { uint32_t id, generation; } nt_v8_node;
 typedef struct { uint32_t iface, id; } nt_v8_object;

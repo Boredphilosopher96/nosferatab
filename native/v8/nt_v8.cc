@@ -422,7 +422,11 @@ void describe_object(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   if (rt->shares) {
     World *w = rt->asked ? rt->asked : rt->frame ? rt->frame->world : nullptr;
-    if (w && owner_of(w, o) != w) return;
+    if (w && owner_of(w, o) != w) {
+      const Identity *who = identity(iso, o);
+      a.pad = who && who->is_node;
+      return;
+    }
   }
   describe_wrapper(iso, o, a);
 }
@@ -499,7 +503,9 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     }
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
-      if (a.kind != NT_V8_NODE) { wrong_type(m, i, "Node"); return false; }
+      // The host refuses a node of another page, since that is a gap of ours and it keeps the list.
+      if (a.pad) a.pad = 2;
+      else if (a.kind != NT_V8_NODE) { wrong_type(m, i, "Node"); return false; }
       a.handle = lend(rt, v);
       return true;
     case 'f': case 'g':
