@@ -23,11 +23,14 @@ struct World;
 struct Group;
 struct Inspector;
 
-struct Wrapper {
+// What a wrapper's field points to.
+struct Identity {
+  uint32_t iface = 0, id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
+  bool is_node = false;
+};
+struct Wrapper : Identity {
   v8::Global<v8::Object> handle;
   World *world;
-  bool is_node;
-  uint32_t id, extra;  // a node's generation, or an object's interface
 };
 struct Tree {
   v8::Global<v8::Set> members;  // weak
@@ -48,6 +51,7 @@ struct Method {
   double constant;
 };
 struct Interface {
+  Identity blank;              // of a new object whose constructor has not answered yet
   std::string name;
   int32_t parent;
   v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
@@ -138,6 +142,7 @@ struct nt_v8_rt {
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
+  std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
   v8::Global<v8::Context> spare;  // for the next world
