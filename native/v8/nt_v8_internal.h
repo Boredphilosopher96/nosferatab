@@ -28,42 +28,79 @@ struct World;
 struct Group;
 struct Inspector;
 
-// What a wrapper's field names.
+// What a wrapper's field names. A page that shows a big table has a row like this for every node, so
+// rows name each other by their places in nt_v8_rt::wrappers, which take half the room of pointers.
 struct Identity {
-  uint32_t iface = 0, id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
-  bool is_node = false;
-  uint8_t type = 0;  // a node's `nodeType`
+  uint32_t id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
+  uint16_t iface : 14 = 0, is_node : 1 = 0;
+  uint16_t leaves : 1 = 0;  // while a tree splits, see split
   uint16_t only_by = 0;  // the operation of this node that kept `only`
-  uint32_t at = 0;  // its place in nt_v8_rt::identities, once an object has it
   uint32_t only = 0;  // the slot, from 1, of the one value kept on a node's wrapper, see nt_v8_keep_on
 };
 struct Wrapper : Identity {
-  v8::Global<v8::Object> handle;
-  World *world;
+  uint32_t at = 0;  // its own place
+  uint32_t world = 0;
   // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
-  Wrapper *next = this, *prev = this;
+  uint32_t next = 0, prev = 0;
+  v8::Global<v8::Object> handle;  // empty for a window and for an object under construction
 };
-// Memory for wrappers, in blocks that are used again but not returned before the runtime ends. A page
-// can make and drop them by the hundred thousand.
-class WrapperPool {
+static_assert(sizeof(Wrapper) == 40);
+// Rows for wrappers, in blocks that stay where they are. A page can make and drop them by the hundred
+// thousand, so a block without any goes back, and one takes memory only as far as it was used. Place 0
+// stays free.
+class Wrappers {
  public:
-  void *take() {
-    if (!free_) grow();
-    Cell *c = free_;
-    free_ = c->next;
-    return c;
+  Wrapper &operator[](uint32_t at) { return blocks_[at / kBlock].rows[at % kBlock].wrapper; }
+  Wrapper *take() {
+    if (blocks_.empty() || is_full(blocks_[current_])) next_block();
+    Block &b = blocks_[current_];
+    uint32_t i = b.free;
+    if (i) b.free = b.rows[i - 1].next; else i = ++b.used;
+    b.live++;
+    auto *w = new (&b.rows[--i]) Wrapper;
+    w->at = w->next = w->prev = current_ * kBlock + i;
+    return w;
   }
-  void give(void *at) { free_ = new (at) Cell{free_}; }
+  void give(Wrapper *w) {
+    uint32_t at = w->at;
+    w->~Wrapper();
+    Block &b = blocks_[at / kBlock];
+    // The current block is never in the list, and every other one with room is there once.
+    if (is_full(b) && at / kBlock != current_) roomy_.push_back(at / kBlock);
+    b.rows[at % kBlock].next = b.free;
+    b.free = at % kBlock + 1;
+    if (!--b.live && at / kBlock != current_) b = {};
+  }
 
  private:
-  union Cell { Cell *next; alignas(Wrapper) char room[sizeof(Wrapper)]; };
-  void grow() {
-    size_t n = blocks_.size() < 6 ? size_t(64) << blocks_.size() : 4096;
-    blocks_.emplace_back(new Cell[n]);
-    for (size_t i = n; i--;) give(&blocks_.back()[i]);
+  static constexpr uint32_t kBlock = 2048;
+  union Row {
+    Row() {}
+    ~Row() {}
+    Wrapper wrapper;
+    uint32_t next;  // of the free ones in this block, from 1
+  };
+  struct Block {
+    std::unique_ptr<Row[]> rows;
+    uint32_t used = 0, live = 0, free = 0;
+  };
+  static bool is_full(const Block &b) { return !b.free && b.used == kBlock; }
+  void next_block() {
+    if (roomy_.empty()) {
+      if (blocks_.size() >= UINT32_MAX / kBlock) abort();
+      current_ = uint32_t(blocks_.size());
+      blocks_.emplace_back();
+    } else {
+      current_ = roomy_.back();
+      roomy_.pop_back();
+    }
+    Block &b = blocks_[current_];
+    if (!b.rows) b.rows.reset(new Row[kBlock]);
+    if (!current_ && !b.used) b.used = b.live = 1;
   }
-  Cell *free_ = nullptr;
-  std::vector<std::unique_ptr<Cell[]>> blocks_;
+  std::vector<Block> blocks_;
+  std::vector<uint32_t> roomy_;
+  uint32_t current_ = 0;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -93,7 +130,7 @@ struct Loan {
   uint32_t world = UINT32_MAX;
 };
 struct Interface {
-  Identity blank;              // of a new object whose constructor has not answered yet
+  uint32_t blank = 0;          // the identity of a new object whose constructor has not answered yet
   std::string name;
   int32_t parent;
   std::string setup;
@@ -125,7 +162,8 @@ struct World {
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
-  std::vector<Wrapper *> nodes;  // by node id
+  size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
+  std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
 struct Failure {
@@ -239,13 +277,10 @@ struct nt_v8_rt {
   std::deque<Method> methods;  // stable addresses
   std::vector<Quick> quick;    // by the place of a method
   std::deque<Interface> interfaces;
-  WrapperPool wrappers;
-  std::vector<Identity *> identities{nullptr};
-  std::vector<uint32_t> free_identities;
+  Wrappers wrappers;
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
-  std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
@@ -260,6 +295,10 @@ struct nt_v8_rt {
   uint32_t serial = 0;
   Loan loan;
   Frame *frame = nullptr;
+  // The call in short form that the host is in, see quick_called, and its answer.
+  World *short_world = nullptr;
+  uint32_t changed = 0, made_iface = 0;
+  nt_v8_node made{};
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world
