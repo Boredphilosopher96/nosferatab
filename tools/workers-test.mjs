@@ -1,4 +1,4 @@
-// Checks web workers on threads of their own, against a server of this script's:
+// Checks web workers, shared ones and channels on threads of their own, against a server of this script's:
 //
 //   node tools/workers-test.mjs out/nosferatab [ROUNDS]
 //
@@ -32,6 +32,14 @@ const files = {
   '/close.js': 'postMessage("bye"); close()',
   '/log.js': 'console.log("up", self.name); postMessage("up"); onmessage = (e) => { console.warn("got", e.data); throw new Error("no") }',
   '/logs.js': 'const w = new Worker("/log.js", { name: "in" }); w.onerror = (e) => e.preventDefault(); w.postMessage(1); console.log("out")',
+  '/shared.js': `let n = 0; const all = new BroadcastChannel('all'); console.log('shared up')
+    onconnect = ({ ports: [p] }) => { n++; p.onmessage = async ({ data }) => {
+      if (data === 'end') return close()
+      if (data === 'loop') for (;;);
+      if (data === 'throw') throw new Error('shared oops')
+      if (data === 'tell') return all.postMessage('from ' + name)
+      p.postMessage([name, n, await (await fetch('/data')).text(), data])
+    } }`,
   '/timer.js': 'let n = 0; const i = setInterval(() => { if (++n === 5) { clearInterval(i); postMessage("five") } }, 5)',
 }
 const server = http.createServer((request, response) => {
@@ -82,13 +90,14 @@ const ask = (method, params = {}, sessionId) => new Promise((done) => {
 })
 const evaluate = async (session, expression) =>
   (await ask('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, session)).result?.result.value
-const open = async () => {
-  const { browserContextId } = (await ask('Target.createBrowserContext')).result
+/** `beside` is a page whose browser context the new one shares. */
+const open = async (beside) => {
+  const browserContextId = beside?.browserContextId ?? (await ask('Target.createBrowserContext')).result.browserContextId
   const { targetId } = (await ask('Target.createTarget', { url: 'about:blank', browserContextId })).result
   const { sessionId } = (await ask('Target.attachToTarget', { targetId, flatten: true })).result
   await ask('Page.navigate', { url: `${base}/page.html` }, sessionId)
   while (await evaluate(sessionId, 'typeof go') !== 'function');
-  return { session: sessionId, close: () => ask('Target.disposeBrowserContext', { browserContextId }) }
+  return { session: sessionId, browserContextId, closePage: () => ask('Target.closeTarget', { targetId }), close: () => ask('Target.disposeBrowserContext', { browserContextId }) }
 }
 
 const { session, close } = await open()
@@ -169,7 +178,63 @@ assert.equal(await run(`(async () => {
   await page.close()
 }
 
-const kinds = ['go("/loop.js")', 'go("/fetch.js"); 0', 'go("/busy.js").then(() => { w.postMessage(20); return 0 })', 'go("/outer.js"); 0', 'go("/imports.js")', 'new Worker("/echo.js"); 0', 'go("/module.js", { type: "module" }); 0']
+// Two pages of a context share channels and workers, and one of another context doesn't.
+{
+  const auto = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }
+  const one = await open(), two = await open(one), other = await open()
+  const start = (p, options = { name: 's' }) => evaluate(p.session, `(() => {
+    window.heard = []; window.c = new BroadcastChannel('all'); c.onmessage = (e) => heard.push(e.data)
+    window.s = new SharedWorker('/shared.js', ${JSON.stringify(options)}); s.onerror = () => heard.push('error')
+    window.ask = (what) => new Promise((done) => { s.port.onmessage = (e) => done(e.data.join()); s.port.postMessage(what) })
+    return ask('hi')
+  })()`)
+  const until = async (p, expression) => { while (!await evaluate(p.session, expression)) await new Promise((done) => setTimeout(done, 5)) }
+  assert.equal(await start(one), 's,1,data,hi')
+  assert.equal(await start(two), 's,2,data,hi')
+  assert.equal(await start(other), 's,1,data,hi')
+  await evaluate(one.session, 'c.postMessage({ from: "one", blob: new Blob(["xyz"]) }); s.port.postMessage("tell")')
+  await until(two, 'heard.length === 2')
+  await until(one, 'heard.length === 1')
+  assert.deepEqual(await evaluate(two.session, 'heard.map((x) => x.from ?? x).sort()'), ['from s', 'one'])
+  assert.equal(await evaluate(two.session, 'heard.find((x) => x.blob).blob.text()'), 'xyz')
+  assert.deepEqual(await evaluate(other.session, 'heard'), [])
+  // Other options for the same worker are an error. An error in the worker is none for its pages.
+  assert.equal(await evaluate(two.session, 'new Promise((done) => { new SharedWorker("/shared.js", { name: "s", type: "module" }).onerror = (e) => done(e.type) })'), 'error')
+  await evaluate(two.session, 's.port.postMessage("throw")')
+  // The worker goes on without the page that began it.
+  await one.closePage()
+  assert.equal(await evaluate(two.session, 'ask("still")'), 's,2,data,still')
+  assert.deepEqual(await evaluate(two.session, 'heard.length'), 2)
+  // After its last page, the next one gets a new worker.
+  await ask('Page.navigate', { url: `${base}/page.html?again` }, two.session)
+  while (await evaluate(two.session, 'location.search') !== '?again' || await evaluate(two.session, 'typeof go') !== 'function');
+  assert.equal(await start(two), 's,1,data,hi')
+  await evaluate(two.session, 's.port.postMessage("end")')
+  await new Promise((done) => setTimeout(done, 50))
+  assert.equal(await start(two), 's,1,data,hi')
+
+  // Clients get it as a target of the browser, and can hold it.
+  await ask('Target.setAutoAttach', auto, two.session)
+  await ask('Target.setAutoAttach', auto)
+  const targets = () => (heard.get(undefined) ?? []).filter((m) => m.method === 'Target.attachedToTarget').map((m) => m.params).filter((p) => p.targetInfo.type === 'shared_worker')
+  const later = evaluate(two.session, `(() => { const s = new SharedWorker('/shared.js', 'held'); s.port.postMessage(1); return new Promise((done) => { s.port.onmessage = (e) => done(e.data.join()) }) })()`)
+  while (!targets().some((p) => p.waitingForDebugger)) await new Promise((done) => setTimeout(done, 5))
+  const { sessionId, targetInfo } = targets().find((p) => p.waitingForDebugger)
+  assert.equal(targetInfo.url, `${base}/shared.js`)
+  await ask('Runtime.enable', {}, sessionId)
+  await ask('Runtime.runIfWaitingForDebugger', {}, sessionId)
+  assert.equal(await later, 'held,1,data,1')
+  assert.equal(await evaluate(sessionId, 'name + n'), 'held1')
+  assert.ok(heard.get(sessionId).some((m) => m.method === 'Runtime.consoleAPICalled' && m.params.args[0].value === 'shared up'))
+  await ask('Target.setAutoAttach', { ...auto, autoAttach: false })
+  // Pages close while the worker never ends its script.
+  await evaluate(two.session, 's.port.postMessage("loop")')
+  await two.close()
+  await other.close()
+  assert.ok(heard.get(undefined).some((m) => m.method === 'Target.detachedFromTarget' && m.params.sessionId === sessionId))
+}
+
+const kinds = ['go("/loop.js")', 'go("/fetch.js"); 0', 'go("/busy.js").then(() => { w.postMessage(20); return 0 })', 'go("/outer.js"); 0', 'go("/imports.js")', 'new Worker("/echo.js"); 0', 'go("/module.js", { type: "module" }); 0', 'new SharedWorker("/shared.js").port.postMessage("loop"); 0', 'new SharedWorker("/shared.js", "b").port.postMessage("tell"); new BroadcastChannel("all").postMessage(1); 0']
 let pages = 0
 await Promise.all(Array.from({ length: 8 }, async (_, who) => {
   for (let round = 0; round < Number(rounds); round++) {
