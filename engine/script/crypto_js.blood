@@ -1,0 +1,372 @@
+/// `crypto.subtle` and `CryptoKey`. After Blink's modules/crypto/ and components/webcrypto/. The arithmetic is in
+/// `crypto_ops.blood`. A key's bytes stay in a private field, so a page can only read those of a key that says so.
+/// Known to be missing: RSA, elliptic curves, AES in other modes than GCM, and GCM with an `iv` that isn't 12 bytes.
+namespace nt.script
+
+pub const CRYPTO_SETUP: str = r#"(inside) => {
+'use strict';
+const USAGES = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'wrapKey', 'unwrapKey', 'deriveBits'];
+const FORMATS = ['raw', 'pkcs8', 'spki', 'jwk'];
+// The sizes of a block and of a digest, in bytes, and the name in a JWK.
+const HASHES = { 'SHA-1': [64, 20, 'HS1'], 'SHA-256': [64, 32, 'HS256'], 'SHA-384': [128, 48, 'HS384'], 'SHA-512': [128, 64, 'HS512'] };
+const CIPHER = ['generateKey', 'importKey', 'encrypt', 'decrypt'], SIGNER = ['generateKey', 'importKey', 'sign', 'verify'], AGREEMENT = ['generateKey', 'importKey', 'deriveBits'], DERIVER = ['importKey', 'deriveBits'];
+const ALGORITHMS = {
+  'AES-CBC': CIPHER, 'AES-CTR': CIPHER, 'AES-GCM': CIPHER, 'AES-KW': ['generateKey', 'importKey', 'wrapKey', 'unwrapKey'], 'RSA-OAEP': CIPHER, HMAC: SIGNER, 'RSASSA-PKCS1-v1_5': SIGNER,
+  'RSA-PSS': SIGNER, ECDSA: SIGNER, Ed25519: SIGNER, ECDH: AGREEMENT, X25519: AGREEMENT, HKDF: DERIVER, PBKDF2: DERIVER,
+};
+for (const hash in HASHES) ALGORITHMS[hash] = ['digest'];
+const DONE = [...Object.keys(HASHES), 'HMAC', 'AES-GCM', 'HKDF', 'PBKDF2'];
+const FITS = { HMAC: ['sign', 'verify'], 'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], HKDF: ['deriveKey', 'deriveBits'], PBKDF2: ['deriveKey', 'deriveBits'] };
+
+const failure = (name, message = '') => new DOMException(message, name);
+const isObject = v => typeof v === 'object' && v !== null || typeof v === 'function';
+const byteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const isBuffer = v => { if (ArrayBuffer.isView(v)) return true; try { byteLength.call(v); return true; } catch { return false; } };
+const copy = v => ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice() : new Uint8Array(v).slice();
+const mac = (hash, key, data) => inside.__mac(hash, key, data);
+
+const secret = {};
+let read, isKey;
+class CryptoKey {
+  #data; #type; #extractable; #algorithm; #usages;
+  static { read = k => ({ data: k.#data, algorithm: k.#algorithm, extractable: k.#extractable, usages: k.#usages }); isKey = v => isObject(v) && #data in v; }
+  constructor() {
+    if (arguments[0] !== secret) throw new TypeError("Failed to construct 'CryptoKey': Illegal constructor");
+    [, this.#data, this.#algorithm, this.#extractable, this.#usages] = arguments;
+    this.#type = 'secret';
+  }
+  get type() { return this.#type; }
+  get extractable() { return this.#extractable; }
+  // Pages may change these two, so the engine doesn't go by them.
+  get algorithm() { return shown(this, 'algorithm'); }
+  get usages() { return shown(this, 'usages'); }
+}
+const views = new WeakMap();
+const shown = (key, what) => {
+  const own = read(key);
+  if (!views.has(key)) views.set(key, { algorithm: { ...own.algorithm, ...own.algorithm.hash && { hash: { ...own.algorithm.hash } } }, usages: [...own.usages] });
+  return views.get(key)[what];
+};
+
+/** Reads an algorithm as Blink's normalize_algorithm.cc does. `method` stands in the errors. */
+const normalize = (given, op, method, where = '') => {
+  const fail = why => `Failed to execute '${method}' on 'SubtleCrypto': ${where}${why}`;
+  let name = given;
+  if (isObject(given)) {
+    name = given.name;
+    if (typeof name !== 'string') throw new TypeError(fail('Algorithm: name: Missing or not a string'));
+  }
+  const upper = `${name}`.toUpperCase(), known = Object.keys(ALGORITHMS).find(n => n.toUpperCase() === upper);
+  if (!known) throw failure('NotSupportedError', fail('Algorithm: Unrecognized name'));
+  if (!ALGORITHMS[known].includes(op)) throw failure('NotSupportedError', fail(`${known}: Unsupported operation: ${op}`));
+  if (!DONE.includes(known)) {
+    inside.__cryptoGap();
+    throw failure('NotSupportedError', fail(`${known} is not supported yet`));
+  }
+  const from = isObject(given) ? given : {}, out = { name: known };
+  const bytes = (type, field, optional) => {
+    const v = from[field];
+    if (v === undefined) { if (optional) return undefined; throw new TypeError(fail(`${type}: ${field}: Missing required property`)); }
+    if (!isBuffer(v)) throw new TypeError(fail(`${type}: ${field}: Not a BufferSource`));
+    return copy(v);
+  };
+  const number = (type, field, most, optional) => {
+    const v = from[field];
+    if (v === undefined) { if (optional) return undefined; throw new TypeError(fail(`${type}: ${field}: Missing required property`)); }
+    const n = Math.trunc(+v);
+    if (!Number.isFinite(n)) throw new TypeError(fail(`${type}: ${field}: Is not a number`));
+    if (n < 0 || n > most) throw new TypeError(fail(`${type}: ${field}: Outside of numeric range`));
+    return n;
+  };
+  const hash = type => {
+    const v = from.hash;
+    if (typeof v !== 'string' && !isObject(v)) throw new TypeError(fail(`${type}: hash: Missing or not an AlgorithmIdentifier`));
+    return normalize(v, 'digest', method, `${where}${type}: hash: `).name;
+  };
+  if (known === 'HMAC' && (op === 'importKey' || op === 'generateKey')) {
+    const type = op === 'importKey' ? 'HmacImportParams' : 'HmacKeyGenParams';
+    out.hash = hash(type);
+    out.length = number(type, 'length', 0xffffffff, true);
+  } else if (known === 'AES-GCM') {
+    if (op === 'generateKey' || op === 'keyLength') out.length = number('AesKeyGenParams', 'length', 0xffff);
+    if (op === 'encrypt' || op === 'decrypt') {
+      out.iv = bytes('AeadParams', 'iv');
+      out.additionalData = bytes('AeadParams', 'additionalData', true);
+      out.tagLength = number('AeadParams', 'tagLength', 0xff, true) ?? 128;
+    }
+  } else if (known === 'PBKDF2' && op === 'deriveBits') {
+    out.salt = bytes('Pbkdf2Params', 'salt');
+    out.iterations = number('Pbkdf2Params', 'iterations', 0xffffffff);
+    out.hash = hash('Pbkdf2Params');
+  } else if (known === 'HKDF' && op === 'deriveBits') {
+    out.hash = hash('HkdfParams');
+    out.salt = bytes('HkdfParams', 'salt');
+    out.info = bytes('HkdfParams', 'info');
+  }
+  return out;
+};
+
+/** What comes before the work in every method: the receiver and the number of arguments. */
+const begin = (self, args, count, method) => {
+  if (!(self instanceof SubtleCrypto)) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': Illegal invocation`);
+  if (args.length < count) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': ${count} argument${count > 1 ? 's' : ''} required, but only ${args.length} present.`);
+};
+const keyArgument = (v, at, method) => { if (!isKey(v)) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': parameter ${at} is not of type 'CryptoKey'.`); };
+const dataArgument = (v, method) => {
+  if (!isBuffer(v)) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.`);
+  return copy(v);
+};
+const formatOf = (v, method) => {
+  const format = `${v}`;
+  if (!FORMATS.includes(format)) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': Invalid keyFormat argument: ${format}`);
+  return format;
+};
+const usagesOf = (v, method) => {
+  if (!isObject(v)) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': The provided value cannot be converted to a sequence.`);
+  const given = Array.from(v, String);
+  if (given.some(u => !USAGES.includes(u))) throw new TypeError(`Failed to execute '${method}' on 'SubtleCrypto': Invalid keyUsages argument`);
+  return USAGES.filter(u => given.includes(u));
+};
+const allow = (key, algorithm, usage) => {
+  if (read(key).algorithm.name !== algorithm.name) throw failure('InvalidAccessError', 'key.algorithm does not match that of operation');
+  if (!read(key).usages.includes(usage)) throw failure('InvalidAccessError', 'key.usages does not permit this operation');
+};
+
+const checkUsages = (name, usages) => {
+  if (usages.some(u => !FITS[name].includes(u))) throw failure('SyntaxError', 'Cannot create a key using the specified key usages.');
+  if (!usages.length) throw failure('SyntaxError', 'Usages cannot be empty when creating a key.');
+};
+const checkAes = (bits, error, what) => {
+  if (bits === 192) throw failure('OperationError', '192-bit AES keys are not supported');
+  if (bits !== 128 && bits !== 256) throw failure(error, `${what} must be 128 or 256 bits`);
+};
+const make = (data, a, extractable, usages) => {
+  checkUsages(a.name, usages);
+  if (a.name === 'HMAC') {
+    if (!data.length) throw failure('DataError', 'HMAC key data must not be empty');
+    let length = data.length * 8;
+    if (a.length !== undefined) {
+      if (a.length > length || a.length <= length - 8) throw failure('DataError', 'The optional HMAC key length must be shorter than the key data, and by no more than 7 bits.');
+      length = a.length;
+      if (length % 8) data[data.length - 1] &= 0xff << 8 - length % 8;
+    }
+    return new CryptoKey(secret, data, { name: 'HMAC', hash: { name: a.hash }, length }, extractable, usages);
+  }
+  if (a.name === 'AES-GCM') {
+    checkAes(data.length * 8, 'DataError', 'AES key data');
+    return new CryptoKey(secret, data, { name: 'AES-GCM', length: data.length * 8 }, extractable, usages);
+  }
+  if (extractable) throw failure('SyntaxError', 'KDF keys must set extractable=false');
+  return new CryptoKey(secret, data, { name: a.name }, false, usages);
+};
+
+const wrong = message => failure('DataError', message);
+const OPS = 'The JWK usage must be a superset of those requested';
+const readJwk = (jwk, a, extractable, usages) => {
+  if (a.name !== 'HMAC' && a.name !== 'AES-GCM') throw failure('NotSupportedError', 'Unsupported import key format for algorithm');
+  checkUsages(a.name, usages);
+  const text = field => { const v = jwk[field]; return v === undefined ? undefined : `${v}`; };
+  const kty = text('kty'), k = text('k'), alg = text('alg'), use = text('use'), ops = jwk.key_ops === undefined ? undefined : Array.from(jwk.key_ops, String), ext = jwk.ext === undefined ? undefined : !!jwk.ext;
+  if (kty === undefined) throw wrong('The required JWK member "kty" was missing');
+  if (kty !== 'oct') throw wrong('The JWK "kty" member was not "oct"');
+  if (ext === false && extractable) throw wrong('The "ext" member of the JWK dictionary is inconsistent what that specified by the Web Crypto call');
+  const bits = { A128GCM: 128, A192GCM: 192, A256GCM: 256 }[alg];
+  if (alg !== undefined && (a.name === 'HMAC' ? alg !== HASHES[a.hash][2] : !bits)) throw wrong('The JWK "alg" member was inconsistent with that specified by the Web Crypto call');
+  if (use !== undefined && use !== (a.name === 'HMAC' ? 'sig' : 'enc')) throw wrong(`The JWK "use" member was inconsistent with that specified by the Web Crypto call. ${OPS}`);
+  if (ops) {
+    if (new Set(ops).size < ops.length) throw wrong('The "key_ops" member of the JWK dictionary contains duplicate usages.');
+    if (usages.some(u => !ops.includes(u))) throw wrong(`The JWK "key_ops" member was inconsistent with that specified by the Web Crypto call. ${OPS}`);
+  }
+  if (k === undefined) throw wrong('The required JWK member "k" was missing');
+  let data;
+  try {
+    if (/[^\w-]/.test(k)) throw 0;
+    data = Uint8Array.fromBase64(k, { alphabet: 'base64url' });
+  } catch { throw wrong('The JWK member "k" could not be base64url decoded or contained padding'); }
+  if (bits && data.length * 8 !== bits) throw wrong('The JWK "k" member did not include the right length of key data for the given algorithm.');
+  return data;
+};
+const importAs = (format, data, a, extractable, usages) => {
+  if (format === 'jwk') data = readJwk(data, a, extractable, usages);
+  else if (format !== 'raw') throw failure('NotSupportedError', 'Unsupported import key format for algorithm');
+  return make(data, a, extractable, usages);
+};
+const exportAs = (format, key) => {
+  const { data, algorithm: a, usages } = read(key);
+  if (format === 'raw') return copy(data).buffer;
+  if (format !== 'jwk') throw failure('NotSupportedError', 'Unsupported export key format for algorithm');
+  return { alg: a.name === 'HMAC' ? HASHES[a.hash.name][2] : `A${a.length}GCM`, ext: true, k: data.toBase64({ alphabet: 'base64url', omitPadding: true }), key_ops: [...usages], kty: 'oct' };
+};
+
+const cipher = (a, key, data, opens) => {
+  if (![32, 64, 96, 104, 112, 120, 128].includes(a.tagLength)) throw failure('OperationError', 'The tag length is invalid: Must be 32, 64, 96, 104, 112, 120, or 128 bits');
+  if (opens && data.length < a.tagLength / 8) throw failure('OperationError', 'The provided data is too small');
+  if (!a.iv.length) throw failure('OperationError');
+  if (a.iv.length !== 12) {
+    inside.__cryptoGap();
+    throw failure('NotSupportedError', 'An iv of other than 12 bytes is not supported yet');
+  }
+  const out = inside.__gcm(read(key).data, a.iv, a.additionalData ?? new Uint8Array(0), data, a.tagLength / 8, opens);
+  if (!out) throw failure('OperationError');
+  return out.buffer;
+};
+const derive = (a, key, bits) => {
+  if (bits === null) throw failure('OperationError', `No length was specified for the ${a.name} Derive Bits operation.`);
+  if (a.name === 'PBKDF2') {
+    if (bits % 8) throw failure('OperationError', 'Length for PBKDF2 key derivation must be a multiple of 8 bits.');
+    if (!a.iterations) throw failure('OperationError', 'PBKDF2 requires iterations > 0');
+    return inside.__stretch(a.hash, read(key).data, a.salt, a.iterations, bits / 8);
+  }
+  if (bits % 8) throw failure('OperationError', 'The length provided for HKDF is not a multiple of 8 bits.');
+  const size = HASHES[a.hash][1], out = new Uint8Array(bits / 8);
+  if (out.length > 255 * size) throw failure('OperationError', 'The length provided for HKDF is too large.');
+  const root = mac(a.hash, a.salt, read(key).data);
+  let last = new Uint8Array(0);
+  for (let i = 1, at = 0; at < out.length; i++, at += size) {
+    const block = new Uint8Array(last.length + a.info.length + 1);
+    block.set(last);
+    block.set(a.info, last.length);
+    block[block.length - 1] = i;
+    last = mac(a.hash, root, block);
+    out.set(last.subarray(0, out.length - at), at);
+  }
+  return out;
+};
+const lengthOf = (a, method) => {
+  if (a.name === 'HMAC') {
+    if (a.length === 0) throw failure('OperationError', 'HMAC key length must not be zero');
+    return a.length ?? HASHES[a.hash][0] * 8;
+  }
+  if (a.name !== 'AES-GCM') return null;
+  checkAes(a.length, 'OperationError', 'AES key length');
+  return a.length;
+};
+/** The algorithm of a key to derive, which has to say how long the key is. */
+const derivedAlgorithm = (given, method) => {
+  const a = normalize(given, 'importKey', method);
+  return a.name === 'AES-GCM' ? { ...a, length: normalize(given, 'generateKey', method).length } : a;
+};
+
+const methods = {
+  async encrypt(algorithm, key, data) {
+    begin(this, arguments, 3, 'encrypt');
+    keyArgument(key, 2, 'encrypt');
+    data = dataArgument(data, 'encrypt');
+    const a = normalize(algorithm, 'encrypt', 'encrypt');
+    allow(key, a, 'encrypt');
+    return cipher(a, key, data, false);
+  },
+  async decrypt(algorithm, key, data) {
+    begin(this, arguments, 3, 'decrypt');
+    keyArgument(key, 2, 'decrypt');
+    data = dataArgument(data, 'decrypt');
+    const a = normalize(algorithm, 'decrypt', 'decrypt');
+    allow(key, a, 'decrypt');
+    return cipher(a, key, data, true);
+  },
+  async sign(algorithm, key, data) {
+    begin(this, arguments, 3, 'sign');
+    keyArgument(key, 2, 'sign');
+    data = dataArgument(data, 'sign');
+    const a = normalizeFor(algorithm, key, 'sign');
+    allow(key, a, 'sign');
+    return mac(read(key).algorithm.hash.name, read(key).data, data).buffer;
+  },
+  async verify(algorithm, key, signature, data) {
+    begin(this, arguments, 4, 'verify');
+    keyArgument(key, 2, 'verify');
+    signature = dataArgument(signature, 'verify');
+    data = dataArgument(data, 'verify');
+    const a = normalizeFor(algorithm, key, 'verify');
+    allow(key, a, 'verify');
+    const right = mac(read(key).algorithm.hash.name, read(key).data, data);
+    let differs = right.length ^ signature.length;
+    for (let i = 0; i < right.length; i++) differs |= right[i] ^ signature[i];
+    return !differs;
+  },
+  async digest(algorithm, data) {
+    begin(this, arguments, 2, 'digest');
+    data = dataArgument(data, 'digest');
+    return inside.__digest(normalize(algorithm, 'digest', 'digest').name, data).buffer;
+  },
+  async generateKey(algorithm, extractable, keyUsages) {
+    begin(this, arguments, 3, 'generateKey');
+    const usages = usagesOf(keyUsages, 'generateKey'), a = normalize(algorithm, 'generateKey', 'generateKey');
+    checkUsages(a.name, usages);
+    const bits = lengthOf(a), data = new Uint8Array(Math.ceil(bits / 8));
+    inside.__random(data);
+    return make(data, a.name === 'HMAC' ? { ...a, length: bits } : a, !!extractable, usages);
+  },
+  async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+    begin(this, arguments, 5, 'deriveKey');
+    keyArgument(baseKey, 2, 'deriveKey');
+    const usages = usagesOf(keyUsages, 'deriveKey'), a = normalize(algorithm, 'deriveBits', 'deriveKey'), next = derivedAlgorithm(derivedKeyType, 'deriveKey');
+    allow(baseKey, a, 'deriveKey');
+    return make(derive(a, baseKey, lengthOf(next)), next, !!extractable, usages);
+  },
+  async deriveBits(algorithm, baseKey, length = null) {
+    begin(this, arguments, 2, 'deriveBits');
+    keyArgument(baseKey, 2, 'deriveBits');
+    if (length !== null) length >>>= 0;
+    const a = normalize(algorithm, 'deriveBits', 'deriveBits');
+    allow(baseKey, a, 'deriveBits');
+    return derive(a, baseKey, length).buffer;
+  },
+  async importKey(format, keyData, algorithm, extractable, keyUsages) {
+    begin(this, arguments, 5, 'importKey');
+    if (!isObject(keyData)) throw new TypeError("Failed to execute 'importKey' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView or JsonWebKey)'.");
+    format = formatOf(format, 'importKey');
+    const usages = usagesOf(keyUsages, 'importKey'), isBytes = isBuffer(keyData);
+    if (format === 'jwk' && isBytes) throw new TypeError("Failed to execute 'importKey' on 'SubtleCrypto': Key data must be an object for JWK import");
+    if (format !== 'jwk' && !isBytes) throw new TypeError("Failed to execute 'importKey' on 'SubtleCrypto': Key data must be a BufferSource for non-JWK formats");
+    const data = isBytes ? copy(keyData) : keyData;
+    return importAs(format, data, normalize(algorithm, 'importKey', 'importKey'), !!extractable, usages);
+  },
+  async exportKey(format, key) {
+    begin(this, arguments, 2, 'exportKey');
+    keyArgument(key, 2, 'exportKey');
+    format = formatOf(format, 'exportKey');
+    if (!read(key).extractable) throw failure('InvalidAccessError', "Failed to execute 'exportKey' on 'SubtleCrypto': key is not extractable");
+    return exportAs(format, key);
+  },
+  async wrapKey(format, key, wrappingKey, wrapAlgorithm) {
+    begin(this, arguments, 4, 'wrapKey');
+    keyArgument(key, 2, 'wrapKey');
+    keyArgument(wrappingKey, 3, 'wrapKey');
+    format = formatOf(format, 'wrapKey');
+    const a = normalize(wrapAlgorithm, 'encrypt', 'wrapKey');
+    if (!read(key).extractable) throw failure('InvalidAccessError', 'key is not extractable');
+    allow(wrappingKey, a, 'wrapKey');
+    const plain = exportAs(format, key);
+    return cipher(a, wrappingKey, format === 'jwk' ? new TextEncoder().encode(JSON.stringify(plain)) : new Uint8Array(plain), false);
+  },
+  async unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, keyUsages) {
+    begin(this, arguments, 7, 'unwrapKey');
+    keyArgument(unwrappingKey, 3, 'unwrapKey');
+    format = formatOf(format, 'unwrapKey');
+    const usages = usagesOf(keyUsages, 'unwrapKey'), data = dataArgument(wrappedKey, 'unwrapKey');
+    const a = normalize(unwrapAlgorithm, 'decrypt', 'unwrapKey'), next = normalize(unwrappedKeyAlgorithm, 'importKey', 'unwrapKey');
+    allow(unwrappingKey, a, 'unwrapKey');
+    let plain = new Uint8Array(cipher(a, unwrappingKey, data, true));
+    if (format === 'jwk') {
+      try { plain = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain)); } catch { plain = undefined; }
+      if (!isObject(plain)) throw wrong('JWK input could not be parsed to a JSON dictionary');
+    }
+    return importAs(format, plain, next, !!extractable, usages);
+  },
+};
+/** A key of another algorithm than the named one is refused before the engine's own gaps are. */
+const normalizeFor = (given, key, op) => {
+  const name = isObject(given) ? given.name : given, own = Object.keys(ALGORITHMS).find(n => n.toUpperCase() === `${name}`.toUpperCase());
+  if (own && ALGORITHMS[own].includes(op) && own !== read(key).algorithm.name) throw failure('InvalidAccessError', 'key.algorithm does not match that of operation');
+  return normalize(given, op, op);
+};
+for (const [name, value] of Object.entries(methods)) {
+  if (name === 'deriveBits') Object.defineProperty(value, 'length', { value: 2, configurable: true });
+  Object.defineProperty(SubtleCrypto.prototype, name, { value, writable: true, enumerable: true, configurable: true });
+}
+for (const name of ['type', 'extractable', 'algorithm', 'usages']) Object.defineProperty(CryptoKey.prototype, name, { enumerable: true });
+Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag, { value: 'CryptoKey', configurable: true });
+Object.defineProperty(globalThis, 'CryptoKey', { value: CryptoKey, writable: true, enumerable: false, configurable: true });
+inside.__clones()('CryptoKey', CryptoKey, k => { const { data, algorithm, extractable, usages } = read(k); return [data, algorithm, extractable, usages]; }, all => new CryptoKey(secret, ...all));
+}"#
