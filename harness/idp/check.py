@@ -69,21 +69,21 @@ CARRY = """<!doctype html><title>One moment</title><body onload="document.forms[
 <input type=hidden name=SAMLResponse value="PHNhbWw+"><input type=hidden name=RelayState value="/"><noscript><button>Continue</button></noscript></form>"""
 
 
-def plain(method, path, query, form, raw):
+def bare(method, path, query, form, raw):
     to = query.get("to", [""])[0]
     where = "?to=" + quote(to, safe="")
     page = lambda at, fields, alert="": (PLAIN.replace("PATH", at + where).replace("FIELDS", fields).replace("ALERT", alert), {}, 200)
     if method == "GET":
-        return {"/plain": page("/plain/in", WHO + WORD), "/plain/long": page("/plain/who", WHO), "/plain/code": page("/plain/code", CODE)}[path]
+        return {"/bare": page("/bare/in", WHO + WORD), "/bare/long": page("/bare/who", WHO), "/bare/code": page("/bare/code", CODE)}[path]
     if form.get("csrf") != ["c5rf"]:
         return "<p>stale", {}, 403
-    if path == "/plain/who":
-        return page("/plain/in", f'<input type=hidden name=user value="{form["user"][0]}">' + WORD)
-    if path == "/plain/in":
+    if path == "/bare/who":
+        return page("/bare/in", f'<input type=hidden name=user value="{form["user"][0]}">' + WORD)
+    if path == "/bare/in":
         if form.get("user") == [USER] and form.get("pass") == [PASSWORD] and "refuse" not in to:
-            return "", {"Location": "/plain/code" + where}, 303
-        return page("/plain/in", WHO + WORD, "Wrong password.")
-    if path == "/plain/code" and form.get("code", [""])[0] in codes():
+            return "", {"Location": "/bare/code" + where}, 303
+        return page("/bare/in", WHO + WORD, "Wrong password.")
+    if path == "/bare/code" and form.get("code", [""])[0] in codes():
         return CARRY.replace("PLACE", to), {}, 200
     return "<p>no", {}, 403
 
@@ -153,8 +153,8 @@ def provider(method, path, query, form, raw, cookie):
     to = query.get("to", [""])[0]
     if method == "GET" and path == "/sso":
         return ("", {"Location": to + "/back?ticket=1"}, 302) if "provider=1" in cookie and to else (FORM, {}, 200)
-    if path.startswith("/plain"):
-        return plain(method, path, query, form, raw)
+    if path.startswith("/bare"):
+        return bare(method, path, query, form, raw)
     if path == "/forms":
         return "<!doctype html><title>forms</title>" + FORMS[query["kind"][0]].replace("STRANGER", stranger.url), {}, 200
     if path == "/who":
@@ -213,7 +213,7 @@ stranger = Site("localhost", lambda method, path, *_: (FORM if path == "/" else 
 idp = Site("127.0.0.1", provider)
 own = {}
 # Apps whose way in has no script.
-WAYS = {"mail": "/plain", "chat": "/plain/long"}
+WAYS = {"mail": "/bare", "chat": "/bare/long"}
 for name in ("shop", "wiki", *WAYS):
     own[name] = Site("localhost", app(name))
 notes = Site("localhost", lambda *_: (KEEPER, {}, 200))
@@ -372,7 +372,7 @@ for name, words in (("mail", "a provider without scripts, and an app that gets t
     check(f"one call signs in through {words}", r.get("url") == own[name].url + "/" and r.get("title") == name and not r.get("stays"), (r, idp.seen[sent:]))
     print(f"--    it took {r['ms']:.0f} ms")
     check("the password went out once in it", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
-d.go(idp.url + "/plain?to=refuse")
+d.go(idp.url + "/bare?to=refuse")
 r = d.sign_in()
 check("a form that comes back with a complaint is not sent again", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
 got = {}
