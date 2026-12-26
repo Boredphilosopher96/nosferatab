@@ -53,7 +53,7 @@ static int wait_for(int fd, struct epoll_event *got, int cap, int64_t wait_ns) {
   static int is_missing; /* Before Linux 5.11, and in some sandboxes. */
   if (!__atomic_load_n(&is_missing, __ATOMIC_RELAXED)) {
     struct timespec t = {.tv_sec = wait_ns / 1000000000, .tv_nsec = wait_ns % 1000000000};
-    int n = (int)syscall(SYS_epoll_pwait2, fd, got, cap, &t, NULL, 8);
+    int n = (int)syscall(SYS_epoll_pwait2, fd, got, cap, &t, NULL, (size_t)8);
     if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return n;
     __atomic_store_n(&is_missing, 1, __ATOMIC_RELAXED);
   }

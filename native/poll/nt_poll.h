@@ -28,8 +28,8 @@ NT_API nt_poll *nt_poll_open(void);
 NT_API void nt_poll_close(nt_poll *);
 /* Readable while an event waits. */
 NT_API int32_t nt_poll_fd(nt_poll *);
-/* Changes what `fd` is watched for from `was` to `want`. 0 is nothing. Forget a descriptor before it is
- * closed. Returns 0 when it can't be watched. */
+/* Changes what `fd` is watched for from `was` to `want`. 0 is nothing. The system forgets a
+ * closed descriptor by itself. Returns 0 when it can't be watched. */
 NT_API int32_t nt_poll_watch(nt_poll *, int32_t fd, uint64_t token, uint32_t was, uint32_t want);
 /* Waits for at most `wait_ns`, or for ever when that is negative. Writes at most `cap` events, 64 at
  * most, and returns how many. The rest comes next time. Returns -1 when the set is unusable. */

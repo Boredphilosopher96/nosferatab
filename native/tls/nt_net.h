@@ -1,9 +1,9 @@
 /* HTTP and HTTPS over the operating system's libcurl, shaped after the Fetcher service of nt.net.
  *
- * libcurl loads with the first request, so a page from a file does not pay for it.
+ * nt_http.c carries out plain HTTP to this machine itself. libcurl loads with the first request that needs it.
  *
- * The caller starts requests and takes events, and never waits unless it asks to. Both calls also run
- * libcurl, so a request usually needs no other thread. Every transport has one more all the same, started
+ * The caller starts requests and takes events, and never waits unless it asks to. Both calls also do
+ * the work, so a request usually needs no other thread. Every transport has one more all the same, started
  * by its first request: it goes on with downloads and TLS when the caller doesn't come by, as while a
  * script runs.
  * Certificates are checked against the system's trust store unless a request says otherwise. Redirects are not followed and
