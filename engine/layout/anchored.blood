@@ -32,9 +32,9 @@ priv struct Anchor {
     is_fixed: bool
 }
 
-/// An anchor under one of its names. `scope` is the element whose `anchor-scope` keeps the name to itself.
+/// An anchor under one of its names, which only the tree of its rule knows. `scope` is the element whose `anchor-scope` keeps the name to itself.
 @derive(Copy)
-priv struct Named { spot: u32, order: u32, scope: nt.base.NodeId }
+priv struct Named { spot: u32, order: u32, tree: nt.base.NodeId, scope: nt.base.NodeId }
 
 /// Every anchor that the walk has met.
 struct Anchors {
@@ -210,6 +210,13 @@ pub fn Kept.fallbacks_in_use(k: Kept, styles: nt.style.Styles) -> Vec<nt.style.F
     out
 }
 
+/// What the lengths came to of boxes that only layout can tell about, for [[nt.style.Styles.settle]].
+pub fn Kept.settled_boxes(k: Kept, doc: nt.dom.Doc, styles: nt.style.Styles) -> Vec<nt.style.Settled> {
+    let out = [nt.style.Settled { node: doc.handle(r.node), pseudo: r.pseudo, style: r.laid } for r in k.work.anchored if styles.depends_on_layout(r.base)]
+    out.sort_by({ a, b => a.node.node.raw.cmp(b.node.node.raw).then(a.pseudo.cmp(b.pseudo)) })
+    out
+}
+
 /// Tells the next layout what is scrolled how far. Answers whether that changes the last one.
 pub fn Kept.set_moves(mut k: Kept, tree: Tree, move scrolled: Vec<Move>) -> bool {
     if !tree.follows_anchors { return false }
@@ -277,8 +284,9 @@ fn Walk.note_anchor(mut s: Walk, input: Input, box: BoxId, size: nt.base.Size, a
     s.anchors.spots.push(Anchor { box, corners: c, moved: (0.0, 0.0), by_sticky: (0.0, 0.0), shown: [c[0], c[1], c[4], c[5]], is_unseen: false, scroll_x: none, scroll_y: none, is_fixed: false })
     let row = input.boxes.get(box)
     let .Some(v) = nt.style.rare_value(input.styles, row.style, nt.css.prop.ANCHOR_NAME) else { return }
+    let tree = nt.style.tree_at(input.doc, row.node, input.styles.rare_of(row.style).level(nt.css.prop.ANCHOR_NAME))
     for name in nt.style.names_in(v) {
-        let scope = scope_of(input, row, name)
+        let scope = scope_of(input, row, name, tree)
         // Row 0 has no names.
         let list = s.anchors.names.get(name) ?? 0
         if list == 0 {
@@ -288,20 +296,21 @@ fn Walk.note_anchor(mut s: Walk, input: Input, box: BoxId, size: nt.base.Size, a
         }
         let i = s.anchors.lists[list.to_u64()].len()
         while i > 0 && s.anchors.lists[list.to_u64()][i - 1].order > order { i -= 1 }
-        let _ = try s.anchors.lists[list.to_u64()].insert(i, Named { spot: id, order, scope })
+        let _ = try s.anchors.lists[list.to_u64()].insert(i, Named { spot: id, order, tree, scope })
     }
 }
 
 /// The nearest element around a box, or its own, whose `anchor-scope` has the name. FindScopeElement in Blink.
-priv fn scope_of(input: Input, row: BoxNode, name: view str) -> nt.base.NodeId {
+priv fn scope_of(input: Input, row: BoxNode, name: view str, tree: nt.base.NodeId) -> nt.base.NodeId {
     if !input.styles.anchor_use.scopes { return nt.base.NodeId.none() }
     let at = row.node
     while !at.is_none() && input.doc.kind(at) == .Element {
-        if nt.style.rare_value(input.styles, input.styles.of(at), nt.css.prop.ANCHOR_SCOPE) is .Some(v) {
+        let style = input.styles.of(at)
+        if nt.style.rare_value(input.styles, style, nt.css.prop.ANCHOR_SCOPE) is .Some(v) && nt.style.tree_at(input.doc, at, input.styles.rare_of(style).level(nt.css.prop.ANCHOR_SCOPE)) == tree {
             if v.is_kw(nt.css.kw.ALL) { return at }
             for n in nt.style.names_in(v) { if n == name { return at } }
         }
-        at = input.doc.parent_or_host(at)
+        at = input.doc.flat_parent(at)
     }
     nt.base.NodeId.none()
 }
@@ -457,30 +466,39 @@ fn Walk.accepts(s: Walk, input: Input, g: Setting, spot: u32) -> bool {
     shows_to(input, box, g.box) && spot >= g.owner.spots && box != g.box && (spot < g.owner.late || s.anchors.order[box.at()] < s.anchors.order[g.box.at()])
 }
 
-fn Walk.find_named(s: Walk, input: Input, g: Setting, name: view str) -> Option<u32> {
+/// `level` is that of the rule that asks.
+fn Walk.find_named(s: Walk, input: Input, g: Setting, name: view str, level: u8) -> Option<u32> {
     let k = s.anchors.names.get("${name}") ?? 0
     let list = s.anchors.lists[k.to_u64()].view_of()
     let row = input.boxes.get(g.box)
-    let scope = scope_of(input, row, name)
+    let tree = nt.style.tree_at(input.doc, row.node, level)
+    let scope = scope_of(input, row, name, tree)
     let i = list.len()
     let looks: u32 = 0
     while i > 0 && looks < MAX_LOOKS {
         i -= 1
         looks += 1
-        if list[i].scope == scope && s.accepts(input, g, list[i].spot) { return .Some(list[i].spot) }
+        if list[i].scope == scope && list[i].tree == tree && s.accepts(input, g, list[i].spot) { return .Some(list[i].spot) }
     }
     .None
+}
+
+/// The box of what opened a popover. HTMLElement::implicitAnchor.
+priv fn opener_of(input: Input, popover: nt.base.NodeId) -> BoxId {
+    for x in input.styles.openers {
+        if input.doc.resolve(x.0) != .Some(popover) || input.doc.attr(popover, nt.base.names.POPOVER).is_none() { continue }
+        return if input.doc.resolve(x.1) is .Some(n) { input.boxes.of(n) } else { BoxId.none() }
+    }
+    BoxId.none()
 }
 
 fn Walk.find_default(s: Walk, input: Input, g: Setting, style: nt.base.StyleId) -> Option<u32> {
     match input.styles.default_anchor(style) {
         .None => .None
-        .Named(name) => s.find_named(input, g, name)
+        .Named(name) => s.find_named(input, g, name, input.styles.rare_of(style).level(nt.css.prop.POSITION_ANCHOR))
         .Implicit => {
-            // Of generated boxes. Popovers don't know yet which element opened them.
             let row = input.boxes.get(g.box)
-            if row.pseudo == .None { return .None }
-            let up = input.boxes.of(row.node)
+            let up = if row.pseudo == .None { opener_of(input, row.node) } else { input.boxes.of(row.node) }
             if up.is_none() || s.anchors.of_box[up.at()] == 0 { return .None }
             let spot = s.anchors.of_box[up.at()] - 1
             if s.accepts(input, g, spot) { .Some(spot) } else { .None }
@@ -621,7 +639,7 @@ priv struct Attempt {
 }
 
 /// What an anchored box asks for by name and the anchor it gets.
-priv struct Asked { name: str, rect: nt.base.Rect, follows: (bool, bool) }
+priv struct Asked { name: str, level: u8, rect: nt.base.Rect, follows: (bool, bool) }
 
 /// No more different anchors for one box than this.
 priv const MAX_ASKED: u64 = 64
@@ -645,12 +663,12 @@ priv fn attempt(
         let input = Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }
         default = s.find_default(input, g, raw)
         if default is .Some(d) { anchor = .Some(g.owner.near(s.rect_of(g, d, default))) }
-        for name in styles.anchors_asked(raw) {
+        for (name, level) in styles.anchors_asked(raw) {
             if asked.len() == MAX_ASKED {
                 w.ledger.note(.Layout, .Visual, "css.anchor.many", row.node)
                 break
             }
-            if s.find_named(input, g, name) is .Some(a) { asked.push(Asked { name: name.clone(), rect: g.owner.near(s.rect_of(g, a, default)), follows: s.follows_spot(a, default) }) }
+            if s.find_named(input, g, name, level) is .Some(a) { asked.push(Asked { name: name.clone(), level, rect: g.owner.near(s.rect_of(g, a, default)), follows: s.follows_spot(a, default) }) }
         }
     }
     let limit = g.whole
@@ -679,10 +697,10 @@ priv fn attempt(
         c.rect = from_page(g.frame, area_on_page, g.owner.size)
         area = .Some(turned_spans(g.frame, x, y))
     }
-    let style = styles.with_anchor_values(raw, { prop, function, name, side =>
+    let style = styles.with_anchor_values(raw, { prop, level, function, name, side =>
         let found: Option<nt.base.Rect> = match name {
             .None => anchor
-            .Some(n) => rect_named(asked, n)
+            .Some(n) => rect_named(asked, n, level)
         }
         match found {
             .None => .None
@@ -742,8 +760,8 @@ priv fn attempt(
     Attempt { index, style, done, rect: c.rect, zero_x: extra.zero_x, zero_y: extra.zero_y, default, follows }
 }
 
-priv fn rect_named(asked: Vec<Asked>, name: view str) -> Option<nt.base.Rect> {
-    for a in asked { if a.name == name { return .Some(a.rect) } }
+priv fn rect_named(asked: Vec<Asked>, name: view str, level: u8) -> Option<nt.base.Rect> {
+    for a in asked { if a.level == level && a.name == name { return .Some(a.rect) } }
     .None
 }
 

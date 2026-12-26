@@ -38,11 +38,21 @@ priv fn compute(
         // Styled once more now that its container has a size, it still is as new as it was.
         let is_again = s.motion.is_new(who.node)
         if !was_shown && s.wants_container_sizes() { s.motion.note_new(who.node) }
-        if was_shown && !is_again { s.update_transitions(names, doc.handle(who.node), kind, old, still) }
+        if was_shown && !is_again {
+            // An anchored box comes from where layout put it, and only layout can tell where it goes.
+            let is_open = s.depends_on_layout(still)
+            if is_open != s.depends_on_layout(old) {
+                match s.settled_at(doc.handle(who.node), kind) {
+                    .Ok(i) => { if !is_open { old = s.settled[i].style } }
+                    .Err(i) => { if is_open { let _ = try s.settled.insert(i, Settled { node: doc.handle(who.node), pseudo: kind, style: old }) } }
+                }
+            }
+            s.update_transitions(names, doc.handle(who.node), kind, old, still, if is_open { .Rest } else { .All })
+        }
         // What was not displayed has nothing to come from but `@starting-style`.
         else {
             if is_again { s.motion.drop_transitions(who.node, kind) }
-            if s.starting_style(doc, names, mut ledger, who, above, still) is .Some(from) { s.update_transitions(names, doc.handle(who.node), kind, from, still) }
+            if s.starting_style(doc, names, mut ledger, who, above, still) is .Some(from) { s.update_transitions(names, doc.handle(who.node), kind, from, still, .All) }
         }
     }
     if !s.collect_layers(who.node, kind, true) {
@@ -333,9 +343,81 @@ pub fn Styles.has_transitions(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -
     false
 }
 
+/// Which properties [[Styles.update_transitions]] looks at.
+@derive(Copy, Eq)
+pub enum Moving {
+    All
+    /// Those of an anchored box that layout has no say in.
+    Rest
+    /// The ones that it has.
+    Placed
+}
+
+/// What the lengths of an anchored box came to.
+@derive(Copy, Eq)
+pub struct Settled { pub node: nt.base.NodeRef, pub pseudo: Pseudo, pub style: nt.base.StyleId }
+
+/// The row of a box in `settled`, which is sorted, or where it would be.
+priv fn Styles.settled_at(s: Styles, node: nt.base.NodeRef, pseudo: Pseudo) -> Result<u64, u64> {
+    let low: u64 = 0
+    let high = s.settled.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let x = s.settled[middle]
+        if (x.node.node.raw, x.pseudo) < (node.node.raw, pseudo) { low = middle + 1 } else { high = middle }
+    }
+    if low < s.settled.len() && s.settled[low].node == node && s.settled[low].pseudo == pseudo { .Ok(low) } else { .Err(low) }
+}
+
+/// The style of a box with what layout made of its anchors, if it has any.
+pub fn Styles.settled_style(s: Styles, node: nt.base.NodeRef, pseudo: Pseudo) -> Option<nt.base.StyleId> {
+    if s.settled_at(node, pseudo) is .Ok(i) { .Some(s.settled[i].style) } else { .None }
+}
+
+/// Whether only layout knows some of the lengths.
+pub fn Styles.depends_on_layout(s: Styles, id: nt.base.StyleId) -> bool {
+    let g = s.anchored_of(id)
+    !g.values.is_empty() || !g.tries.is_empty()
+}
+
+/// Takes what a layout made of all anchored boxes, sorted, and starts the transitions that follow from it.
+/// Answers whether there are any, which the next update shows. In Blink layout itself does this, in
+/// StyleEngine::UpdateStyleForOutOfFlow.
+pub fn Styles.settle(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, move now: Vec<Settled>) -> bool {
+    if s.settled == now { return false }
+    let any = false
+    for i in 0..now.len() {
+        let x = now[i]
+        let .Ok(at) = s.settled_at(x.node, x.pseudo) else { continue }
+        let old = s.settled[at].style
+        if old == x.style || s.motion.quiet { continue }
+        let started = s.motion.live
+        s.update_transitions(names, x.node, x.pseudo, old, x.style, .Placed)
+        if s.motion.live != started {
+            s.tracking.mark(doc, x.node.node, SELF)
+            any = true
+        } else if s.moves_placed(x.node.node, x.pseudo) {
+            // It is under way to where the last one ends.
+            now[i].style = old
+        }
+    }
+    s.settled = move now
+    any
+}
+
+priv fn Styles.moves_placed(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -> bool {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let r = s.motion.rows[at.to_u64() - 1]
+        if r.pseudo == pseudo { if r.what is .Transition { prop, .. } { if fits_try(prop.raw) { return true } } }
+        at = r.next
+    }
+    false
+}
+
 /// Starts and ends transitions between the style that shows and the one that comes. This is
 /// CalculateTransitionUpdate.
-pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId) {
+pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, which: Moving) {
     let node = who.node
     let running = s.has_transitions(node, pseudo)
     let g = s.rare_of(new)
@@ -359,11 +441,11 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
             if !running && timing.delay + timing.duration <= 0.0 { continue }
             for k in 0..nt.css.computed_prop_count() {
                 let p = nt.css.computed_prop(k)
-                if !p.is_shorthand() { s.transit(names, who, pseudo, old, new, p, NO_NAME, timing, discrete, running, mut seen) }
+                if !p.is_shorthand() { s.transit(names, who, pseudo, old, new, p, NO_NAME, timing, discrete, running, mut seen, which) }
             }
             // Computed styles only list their shorthands.
             for p in [nt.css.prop.BACKGROUND_POSITION_X, nt.css.prop.BACKGROUND_POSITION_Y, nt.css.prop.WEBKIT_BORDER_HORIZONTAL_SPACING, nt.css.prop.WEBKIT_BORDER_VERTICAL_SPACING] {
-                s.transit(names, who, pseudo, old, new, nt.css.PropId { raw: p }, NO_NAME, timing, discrete, running, mut seen)
+                s.transit(names, who, pseudo, old, new, nt.css.PropId { raw: p }, NO_NAME, timing, discrete, running, mut seen, which)
             }
             // Custom properties without a registration are not among `all`.
             if s.engine.known.all.is_empty() || !running && s.style(old).vars == s.style(new).vars { continue }
@@ -371,7 +453,7 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
                 let name = s.engine.known.all[k].name
                 if seen_names.contains(name) { continue }
                 seen_names.push(name)
-                s.transit(names, who, pseudo, old, new, .custom(), name, timing, discrete, running, mut seen)
+                s.transit(names, who, pseudo, old, new, .custom(), name, timing, discrete, running, mut seen, which)
             }
             continue
         }
@@ -381,16 +463,16 @@ pub fn Styles.update_transitions(mut s: Styles, names: nt.base.Atoms, who: nt.ba
             let .Some(atom) = names.find(name) else { continue }
             if seen_names.contains(atom) { continue }
             seen_names.push(atom)
-            s.transit(names, who, pseudo, old, new, p, atom, timing, discrete, running, mut seen)
+            s.transit(names, who, pseudo, old, new, p, atom, timing, discrete, running, mut seen, which)
             continue
         }
         if !p.is_shorthand() {
-            s.transit(names, who, pseudo, old, new, p.to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen)
+            s.transit(names, who, pseudo, old, new, p.to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which)
             continue
         }
-        for k in 0..p.longhand_count() { s.transit(names, who, pseudo, old, new, p.longhand(k).to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen) }
+        for k in 0..p.longhand_count() { s.transit(names, who, pseudo, old, new, p.longhand(k).to_physical(mode, rtl), NO_NAME, timing, discrete, running, mut seen, which) }
     }
-    if !running { return }
+    if !running || which == .Placed { return }
     let at = s.motion.first(node)
     while at != 0 {
         let next = s.motion.after(at)
@@ -405,13 +487,18 @@ priv const NO_NAME: nt.base.Atom = nt.base.Atom.none()
 /// Decides about one property, or with a `name` about a custom one. This is CalculateTransitionUpdateForPropertyHandle.
 pub fn Styles.transit(
     mut s: Styles, names: nt.base.Atoms, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, prop: nt.css.PropId, name: nt.base.Atom
-    timing: Timing, discrete: bool, running: bool, mut seen: PropSet
+    timing: Timing, discrete: bool, running: bool, mut seen: PropSet, which: Moving
 ) {
     let node = who.node
     let is_custom = !name.is_none()
     if !is_custom {
         if seen.contains(prop) { return }
         seen.add(prop)
+    }
+    if which != .All && (!is_custom && fits_try(prop.raw)) != (which == .Placed) {
+        // Where this one goes is only known later. One that runs ends if no other could take over.
+        if which == .Rest && running && timing.delay + timing.duration <= 0.0 { s.end_transition(who.node, pseudo, prop) }
+        return
     }
     let how = mix_of(prop)
     if how == .Never { return }
@@ -424,6 +511,8 @@ pub fn Styles.transit(
             at = r.next
         }
     }
+    // Layout doesn't know the end of one that runs.
+    if which == .Placed && row.is_some() { return }
     if is_custom {
         if row is .None && s.style(old).vars == s.style(new).vars { return }
     } else if row is .None && (how.is_discrete() && !discrete || s.same_row(old, new, prop)) { return }
@@ -480,6 +569,15 @@ pub fn Styles.transit(
         node, who, pseudo, what: .Transition { prop, name, label: if is_custom { names.text(name).to_owned() } else { "" }, from: move from, to: move to, back: move first, share }, timing: move shorter, place: 0
         start: .None, hold: 0.0, pending: true, paused: false, shown: IDLE, told: .Idle, told_turn: .None, next: 0, used: true
     })
+}
+
+priv fn Styles.end_transition(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo, of: nt.css.PropId) {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let next = s.motion.after(at)
+        if s.motion.rows[at.to_u64() - 1].pseudo == pseudo && s.motion.rows[at.to_u64() - 1].what is .Transition { prop, .. } && prop == of { s.motion.remove(at) }
+        at = next
+    }
 }
 
 /// `blend`, or a jump halfway. At both ends too: `none` that mixes with a transform is one that does
