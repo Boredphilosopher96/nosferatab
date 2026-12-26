@@ -4,6 +4,7 @@
 #ifndef NT_CURL_H
 #define NT_CURL_H
 #include <stddef.h>
+#include <sys/select.h>
 
 #define NT_CURL_NUMBERS(X) \
   X(CURLE_AGAIN, 81) \
@@ -121,6 +122,8 @@ enum { NT_CURL_NUMBERS(NT_CURL_DEFINE) };
   X(CURLMcode, multi_perform, (CURLM *, int *)) \
   X(CURLMcode, multi_poll, (CURLM *, struct curl_waitfd *, unsigned, int, int *)) \
   X(CURLMcode, multi_wakeup, (CURLM *)) \
+  X(CURLMcode, multi_fdset, (CURLM *, fd_set *, fd_set *, fd_set *, int *)) \
+  X(CURLMcode, multi_timeout, (CURLM *, long *)) \
   X(CURLMsg *, multi_info_read, (CURLM *, int *)) \
   X(struct curl_slist *, slist_append, (struct curl_slist *, const char *)) \
   X(void, slist_free_all, (struct curl_slist *))
