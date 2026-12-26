@@ -165,18 +165,42 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
     // Reading the options runs getters, so it happens before the page is taken.
     let shadow_flags = if c.op == ATTACH_SHADOW { read_shadow_options(c, args) } else { Option.Some(0u16) }
     let .Some(flags) = shadow_flags else { return }
+    let markup = Option.None<Markup>
+    if is_markup_method(c.op) {
+        markup = read_markup(c, args, text)
+        if markup.is_none() { return }
+    }
+    let vetted = Option.None<Markup>
+    if (c.op == INNER_HTML | SETS || c.op == OUTER_HTML | SETS || c.op == INSERT_HTML) && requires_trust(c) {
+        vetted = vet_markup(c, args, text)
+        if vetted.is_none() { return }
+    }
+    let shadows = Option.None<ShadowChoice>
+    if c.op == GET_HTML {
+        shadows = read_shadow_choice(c, args, text)
+        if shadows.is_none() { return }
+    }
     if !let_focus_go(c, args) { return }
     let selecting = moves_selection(c.op)
     let old: Option<(nt.base.NodeRef, nt.dom.Selection)> = if selecting { script_selection(c) } else { .None }
     let impact = Impact.Nothing
     let pieces: u64 = 0
+    let stream: u32 = 0
     let loads = false
     let has_more = c.host.page.with() { mut p =>
         if p.owes_frame && !only_reads(c.op) { p.end_frame() }
         let was = before(p)
         let marks = p.marked_images()
         pieces = p.pieces()
-        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else { dom_call(mut p, c, args, text) }
+        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else if markup is .Some(m) {
+            let queued = p.now.len()
+            if c.op & MARKUP_STREAM != 0 { stream = open_markup_stream(mut p, c, m) } else { markup_method(mut p, c, m) }
+            p.settle()
+            p.now.len() > queued || !p.mutations.is_empty()
+        } else if shadows is .Some(s) {
+            Js.ret_text(nt.html.serialize_with(p.doc, p.names, arg_node(p, c.this), true, s.all, s.roots))
+            false
+        } else { dom_call(mut p, c, args, text, vetted) }
         impact = was.impact(p)
         loads = p.marked_images() != marks && c.this.kind == NODE && is_image_alone(p, c)
         // What is left can run scripts that change the tree.
@@ -192,6 +216,7 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
         .Some(false) => {}
         .None => return Js.throw_dom("InvalidStateError", "The page is busy or closed.")
     }
+    if stream != 0 { ret_stream(c, stream) }
 }
 
 /// Whether an operation reads the document and nothing else: no styles, and no change. What is missing
@@ -280,7 +305,7 @@ fn Waited.args(w: Waited, records: [Arg]) -> [Arg; 12] {
 }
 
 /// Runs one DOM operation and says whether it left something to do once the page is back.
-priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> bool needs { Js, nt.text.Shaper, nt.paint.Raster } {
+priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str, vetted: Option<Markup>) -> bool needs { Js, nt.text.Shaper, nt.paint.Raster } {
     let queued = p.now.len()
     if c.op & REFLECTED != 0 { reflect_call(mut p, c, args, text) }
     else if c.op & ~SETS >= CANVAS_OPS && c.op & ~SETS < CANVAS_OPS_END { canvas_call(mut p, c, args, text) }
@@ -298,7 +323,7 @@ priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> b
             7 => window_call(mut p, c, args, text)
             8 if c.op & ~SETS >= DIALOG_SHOW => top_layer_call(mut p, c, args, text)
             8 if c.op >= CUSTOM_DEFINE && c.op & SETS == 0 => custom_call(mut p, c, args, text)
-            8 if c.op & ~SETS >= INNER_HTML => markup_call(mut p, c, args, text)
+            8 if c.op & ~SETS >= INNER_HTML => markup_call(mut p, c, args, text, vetted)
             8 => query_call(mut p, c, args, text)
             9 => input_call(mut p, c, args, text)
             10 => form_call(mut p, c, args, text)
@@ -331,6 +356,14 @@ priv fn read_shadow_options(c: Call, args: [Arg]) -> Option<u16> needs { Js } {
             let v = Js.get(c.world, options, name, mut bytes)?
             if v.number != 0.0 { flags |= flag }
         }
+        let slots = Js.get(c.world, options, "slotAssignment", mut bytes)?
+        if slots.kind != UNDEFINED {
+            let kind = if slots.kind == TEXT { bytes.to_str() ?? "" } else { "null" }
+            if kind == "manual" { flags |= nt.dom.SHADOW_MANUAL_SLOTS } else if kind != "named" {
+                Js.throw_type("Failed to read the 'slotAssignment' property from 'ShadowRootInit': The provided value '$kind' is not a valid enum value of type SlotAssignmentMode.")
+                return .None
+            }
+        }
     } catch {
         // The page's own getter threw, and its exception goes on to the caller.
         e => {
@@ -347,7 +380,20 @@ priv fn attach_shadow(mut p: nt.page.Page, c: Call, flags: u16) -> bool needs { 
         Js.throw_dom("NotSupportedError", "This element does not support attachShadow")
         return false
     }
-    if !p.doc.shadow(n).is_none() {
+    let old = p.doc.shadow(n)
+    if !old.is_none() && p.doc.node(old).flags & nt.dom.SHADOW_DECLARATIVE != 0 {
+        // A component takes over what the markup made for it. After `Element::attachShadow`.
+        if (p.doc.node(old).flags ^ flags) & nt.dom.SHADOW_CLOSED != 0 {
+            Js.throw_dom("NotSupportedError", "The requested mode does not match the existing declarative shadow root's mode")
+            return false
+        }
+        p.doc.set_flag(old, nt.dom.SHADOW_DECLARATIVE, false)
+        remove_children(mut p, c, old)
+        ret_node(mut p, c, old)
+        p.settle()
+        return true
+    }
+    if !old.is_none() {
         Js.throw_dom("NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree.")
         return false
     }
