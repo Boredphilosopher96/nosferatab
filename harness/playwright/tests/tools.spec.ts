@@ -116,3 +116,26 @@ test('a picture from the clipboard comes with a paste', async ({ page, context }
   await page.keyboard.press('Meta+v')
   expect(await pasted).toEqual([['text/plain', 'Files'], 'image.png', 'image/png'])
 })
+
+test('focus goes at once with the attribute that allowed it, and later with everything else', async ({ page }) => {
+  await page.goto('/account.html')
+  const said = await page.evaluate(async () => {
+    const after = async (change: (b: HTMLButtonElement) => void) => {
+      document.body.insertAdjacentHTML('beforeend', '<button tabindex=0>x</button>')
+      const b = document.body.lastElementChild as HTMLButtonElement
+      const log: string[] = []
+      b.focus()
+      b.addEventListener('blur', () => log.push('blur'))
+      change(b)
+      log.push(document.activeElement === b ? 'has it' : 'lost it')
+      await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 20)))
+      b.remove()
+      return log.join()
+    }
+    return [
+      await after((b) => { b.disabled = true }), await after((b) => { b.removeAttribute('tabindex') }), await after((b) => { b.hidden = true }),
+      await after((b) => { b.disabled = true; b.removeAttribute('tabindex') }), await after((b) => { b.disabled = true; b.setAttribute('tabindex', '-1') }),
+    ]
+  })
+  expect(said).toEqual(['has it,blur', 'has it', 'blur,lost it', 'blur,lost it', 'blur,lost it'])
+})
