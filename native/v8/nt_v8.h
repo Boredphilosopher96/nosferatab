@@ -120,6 +120,8 @@ NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
+/* The text of an `on...` attribute as a function. The last scope is the innermost. */
+NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */
 NT_API void nt_v8_checkpoint(nt_v8_rt *); /* (js) */
@@ -196,6 +198,8 @@ NT_API size_t nt_v8_take_dead_objects(nt_v8_rt *, uint32_t group, nt_v8_object *
 NT_API nt_v8_val nt_v8_keep(nt_v8_rt *, nt_v8_val);
 NT_API nt_v8_val nt_v8_keep_on(nt_v8_rt *, nt_v8_val owner, nt_v8_val);
 NT_API int32_t nt_v8_is_alive(nt_v8_rt *, nt_v8_val);
+// Bit 0: nothing handles the promise. Bit 1: marked by `tell`, which marks it if nothing handles it.
+NT_API int32_t nt_v8_promise_state(nt_v8_rt *, nt_v8_val, int32_t tell);
 NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
 /* Values that are roots right now, for leak checks. */
 NT_API uint64_t nt_v8_roots(nt_v8_rt *);
