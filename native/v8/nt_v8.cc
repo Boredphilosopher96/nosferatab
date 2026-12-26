@@ -3735,7 +3735,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
     rt->late[size_t(constant)].push_back(kept);
   }
   if (kind == NT_V8_CONSTRUCTOR) k.construct = kept;
-  else if (kind >= NT_V8_INDEX && kind <= NT_V8_NAMED_KEYS) k.traps[kind] = kept;
+  else if (kind >= NT_V8_INDEX && kind <= NT_V8_INDEX_SET) k.traps[kind] = kept;
   else k.members.push_back(kept);
   return 0;
 }
