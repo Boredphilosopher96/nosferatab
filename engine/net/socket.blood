@@ -1,5 +1,5 @@
 /// WebSocket, RFC 6455: the handshake, frames and the end of a connection, on top of a stream of
-/// bytes from the [[Fetcher]]. Extensions are not offered, so nothing is compressed.
+/// bytes from the [[Fetcher]]. Compressed messages are in `deflate.blood`.
 namespace nt.net
 
 pub struct Connect {
@@ -18,7 +18,8 @@ pub struct Connect {
 
 @derive(Eq, Show)
 pub enum SocketNews {
-    Opened { protocol: str }
+    /// `extensions` is the header as the server wrote it.
+    Opened { protocol: str, extensions: str }
     /// A whole message. Text is valid UTF-8.
     Message { is_text: bool, bytes: Vec<u8> }
     /// So many bytes of messages went out since the last time.
@@ -40,6 +41,9 @@ priv enum Phase {
     Done
 }
 
+/// `is_packed` when it is compressed.
+priv struct Part { is_text: bool, is_packed: bool, bytes: Vec<u8> }
+
 priv struct Socket {
     id: RequestId
     ask: Connect
@@ -56,7 +60,9 @@ priv struct Socket {
     /// Of the server, not yet understood.
     data: Vec<u8>
     /// The message whose frames are arriving.
-    part: Option<(bool, Vec<u8>)>
+    part: Option<Part>
+    /// How the server compresses, if it does.
+    packing: Option<Packing>
     started: f64
     /// When to stop waiting for the server to end it.
     deadline: f64
@@ -82,7 +88,7 @@ pub fn Session.connect(mut s: Session, move ask: Connect) -> RequestId {
     let n = std.enc.base64_encode_into(nonce, .Standard, mut out)
     s.sockets.push(Socket {
         id, ask: move ask, phase: .New, key: std.text.from_utf8_lossy(out[0..n]), mask: std.crypto.SipKey.from_bytes(secret), frames: 0, out: [], given: 0
-        ends: [], data: [], part: .None, started: -1.0, deadline: 0.0, received: 0
+        ends: [], data: [], part: .None, packing: .None, started: -1.0, deadline: 0.0, received: 0
     })
     id
 }
@@ -189,6 +195,7 @@ priv fn open_socket(mut s: Session, i: u64) needs { Fetcher } {
     let cookies = s.contexts[s.place(owner)].cookies.header(url, site, true, s.wall)
     if !cookies.is_empty() { put_header(mut headers, "Cookie", cookies) }
     put_header(mut headers, "Sec-WebSocket-Key", s.sockets[i].key)
+    put_header(mut headers, "Sec-WebSocket-Extensions", DEFLATE_OFFER)
     if !s.sockets[i].ask.protocols.is_empty() { put_header(mut headers, "Sec-WebSocket-Protocol", std.text.join(s.sockets[i].ask.protocols, ", ")) }
     // A line break would let a value pass for another header.
     headers.retain({ h => is_one_line(h.name) && is_one_line(h.value) })
@@ -325,8 +332,9 @@ priv fn read_handshake(mut s: Session, i: u64) -> str {
     if (joined_header(headers, "sec-websocket-accept") ?? "") != accept_of_key(s.sockets[i].key) {
         return "Error during WebSocket handshake: Incorrect 'Sec-WebSocket-Accept' header value"
     }
-    if joined_header(headers, "sec-websocket-extensions") is .Some(x) && !x.is_empty() {
-        return "Error during WebSocket handshake: Found an unsupported extension '$x' in 'Sec-WebSocket-Extensions' header"
+    match agreed_packing(headers) {
+        .Ok(p) => { s.sockets[i].packing = move p }
+        .Err(why) => { return "Error during WebSocket handshake: $why" }
     }
     let protocol = joined_header(headers, "sec-websocket-protocol") ?? ""
     let asked = !s.sockets[i].ask.protocols.is_empty()
@@ -334,10 +342,11 @@ priv fn read_handshake(mut s: Session, i: u64) -> str {
         return "Error during WebSocket handshake: 'Sec-WebSocket-Protocol' header value '$protocol' in response does not match any of sent values"
     }
     if asked && protocol.is_empty() { return "Error during WebSocket handshake: Sent non-empty 'Sec-WebSocket-Protocol' header but no response was received" }
+    let extensions = joined_header(headers, "sec-websocket-extensions") ?? ""
     s.sockets[i].phase = .Open
     note_socket(mut s, i, .Opened { status: 101, reason: std.text.join(words[2..].to_vec(), " "), headers: move headers })
     log_socket(mut s, i, 101, "")
-    tell_socket(mut s, i, .Opened { protocol: move protocol })
+    tell_socket(mut s, i, .Opened { protocol: move protocol, extensions: move extensions })
     ""
 }
 
@@ -402,7 +411,9 @@ priv fn read_frames(mut s: Session, i: u64) -> str {
         let (first, second) = (data[at], data[at + 1])
         let opcode = first & 15
         let is_last = first & 0x80 != 0
-        if first & 0x70 != 0 { return "One or more reserved bits are on: reserved1 = ${(first >> 6) & 1}, reserved2 = ${(first >> 5) & 1}, reserved3 = ${(first >> 4) & 1}" }
+        let is_packed = first & 0x40 != 0
+        let unknown = if opcode < 8 && s.sockets[i].packing.is_some() { first & 0x30 } else { first & 0x70 }
+        if unknown != 0 { return "One or more reserved bits are on: reserved1 = ${unknown >> 6}, reserved2 = ${(first >> 5) & 1}, reserved3 = ${(first >> 4) & 1}" }
         if second & 0x80 != 0 { return "A server must not mask any frames that it sends to the client." }
         let size = (second & 127).to_u64()
         let head: u64 = 2
@@ -422,7 +433,9 @@ priv fn read_frames(mut s: Session, i: u64) -> str {
         if left - head < size { break }
         let body = data[at + head..at + head + size]
         at += head + size
-        if s.observed { note_socket(mut s, i, .Frame { sent: false, is_last, opcode, masked: false, body: body.to_vec() }) }
+        // A compressed message is noted once it can be read.
+        let is_hidden = opcode < 8 && (is_packed || opcode == MORE && match s.sockets[i].part { .Some(p) => p.is_packed, .None => false })
+        if s.observed && !is_hidden { note_socket(mut s, i, .Frame { sent: false, is_last, opcode, masked: false, body: body.to_vec() }) }
         match opcode {
             PING => { send_frame(mut s, i, PONG, body) }
             PONG => {}
@@ -434,14 +447,30 @@ priv fn read_frames(mut s: Session, i: u64) -> str {
                 let part = std.mem.take(mut s.sockets[i].part)
                 if opcode == MORE && part.is_none() { return "Received unexpected continuation frame." }
                 if opcode != MORE && part.is_some() { return "Received start of new message but previous message is unfinished." }
-                let (is_text, all) = move part ?? (opcode == TEXT, [])
-                if all.len() + size > MAX_MESSAGE { return "Max frame length exceeded" }
-                all.push_bytes(body)
-                if !is_last { s.sockets[i].part = .Some((is_text, move all)) } else {
-                    if is_text && !std.bytes.is_valid_utf8(all) { return "Could not decode a text frame as UTF-8." }
-                    // After its own goodbye a page hears no more.
-                    if s.sockets[i].phase == .Open { tell_socket(mut s, i, .Message { is_text, bytes: move all }) }
+                // Only the first frame of a message says that it is compressed.
+                if opcode == MORE && is_packed { return "Invalid frame header" }
+                let whole = move part ?? Part { is_text: opcode == TEXT, is_packed, bytes: [] }
+                if whole.bytes.len() + size > MAX_MESSAGE { return "Max frame length exceeded" }
+                whole.bytes.push_bytes(body)
+                if !is_last {
+                    s.sockets[i].part = .Some(move whole)
+                    continue
                 }
+                let is_text = whole.is_text
+                let all = move whole.bytes
+                if is_hidden {
+                    let .Some(p) = std.mem.take(mut s.sockets[i].packing) else { return "Invalid frame header" }
+                    match unpack(mut p, all, MAX_MESSAGE) {
+                        .Whole(plain) => { all = move plain }
+                        .Malformed => { return "Invalid frame header" }
+                        .TooLarge => { return "Max frame length exceeded" }
+                    }
+                    s.sockets[i].packing = .Some(move p)
+                    if s.observed { note_socket(mut s, i, .Frame { sent: false, is_last: true, opcode: if is_text { TEXT } else { BINARY }, masked: false, body: all.clone() }) }
+                }
+                if is_text && !std.bytes.is_valid_utf8(all) { return "Could not decode a text frame as UTF-8." }
+                // After its own goodbye a page hears no more.
+                if s.sockets[i].phase == .Open { tell_socket(mut s, i, .Message { is_text, bytes: move all }) }
             }
         }
     }
