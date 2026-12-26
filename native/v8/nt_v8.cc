@@ -373,19 +373,29 @@ class Text {
  public:
   const uint8_t *data() const { return reinterpret_cast<const uint8_t *>(data_); }
   size_t size() const { return size_; }
-  void add(v8::Isolate *iso, Local<v8::String> s, nt_v8_arg &a) {
+  // False, with an exception pending, when a call has more text than any one string can hold.
+  bool add(v8::Isolate *iso, Local<v8::String> s, nt_v8_arg &a) {
     size_t n = s->Utf8Length(iso);
-    if (n > cap_ - size_) grow(n);
+    if (n > cap_ - size_) {
+      if (n > kMax - size_) {
+        iso->ThrowException(v8::Exception::RangeError(v8::String::NewFromUtf8Literal(iso, "Invalid string length")));
+        return false;
+      }
+      grow(n);
+    }
     a.kind = NT_V8_TEXT;
     a.at = uint32_t(size_);
     a.len = uint32_t(s->WriteUtf8(iso, data_ + size_, n, v8::String::WriteFlags::kReplaceInvalidUtf8));
     size_ += a.len;
+    return true;
   }
 
  private:
+  // V8's allocator ends the process when asked for 2 GB.
+  static constexpr size_t kMax = size_t(v8::String::kMaxLength) * 3;
+  static_assert(kMax < size_t(1) << 31);
   void grow(size_t n) {
-    size_t cap = std::max(cap_ * 2, size_ + n);
-    if (cap > UINT32_MAX) nt_die("the text of one call is too long");
+    size_t cap = std::min(std::max(cap_ * 2, size_ + n), kMax);
     std::unique_ptr<char[]> bigger(new char[cap]);
     memcpy(bigger.get(), data_, size_);
     heap_ = std::move(bigger);
@@ -423,9 +433,11 @@ bool describe(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
   else a.kind = NT_V8_OBJECT;  // a symbol or a BigInt
   return true;
 }
-void put_value(nt_v8_rt *rt, Local<Value> v, Text &text, nt_v8_arg &a) {
+// False means that an exception is pending.
+bool put_value(nt_v8_rt *rt, Local<Value> v, Text &text, nt_v8_arg &a) {
   if (describe(rt->iso, v, a)) a.handle = lend(rt, v);
-  else if (a.kind == NT_V8_TEXT) text.add(rt->iso, v.As<v8::String>(), a);
+  else if (a.kind == NT_V8_TEXT) return text.add(rt->iso, v.As<v8::String>(), a);
+  return true;
 }
 
 void type_error(v8::Isolate *iso, const std::string &text) {
@@ -477,8 +489,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     case 'S': case 's': case 'E': {
       Local<v8::String> s;
       if (!v->ToString(cx).ToLocal(&s)) return false;
-      text.add(iso, s, a);
-      return true;
+      return text.add(iso, s, a);
     }
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
@@ -504,7 +515,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
       a.kind = NT_V8_BOOL;
       a.number = v->BooleanValue(iso);
       return true;
-    default: put_value(rt, v, text, a); return true;
+    default: return put_value(rt, v, text, a);
   }
 }
 
@@ -751,7 +762,8 @@ void function_called(const v8::FunctionCallbackInfo<Value> &info) {
   Args args(argc);
   Text text;
   put_value(w->rt, data->Get(cx, 1).ToLocalChecked(), text, args.at[0]);
-  for (size_t i = 1; i < argc; i++) put_value(w->rt, info[int(i) - 1], text, args.at[i]);
+  for (size_t i = 1; i < argc; i++)
+    if (!put_value(w->rt, info[int(i) - 1], text, args.at[i])) return;
   v8::ReturnValue<Value> rv = info.GetReturnValue();
   call_host(w, nullptr, op, info.This(), &rv, {}, 0, args.at, argc, text);
 }
@@ -783,7 +795,7 @@ v8::Intercepted name_get(Local<v8::Name> name, const v8::PropertyCallbackInfo<Va
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a{};
-  text.add(w->rt->iso, name.As<v8::String>(), a);
+  if (!text.add(w->rt->iso, name.As<v8::String>(), a)) return v8::Intercepted::kYes;
   return ask(w, *m, info, &a, 1, text) ? v8::Intercepted::kYes : v8::Intercepted::kNo;
 }
 v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
@@ -794,7 +806,7 @@ v8::Intercepted name_set(Local<v8::Name> name, Local<Value> v, const v8::Propert
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a[2] = {};
-  text.add(w->rt->iso, name.As<v8::String>(), a[0]);
+  if (!text.add(w->rt->iso, name.As<v8::String>(), a[0])) return v8::Intercepted::kYes;
   if (!convert(*m, cx, 0, m->args.empty() ? 'o' : m->args.back(), v, text, a[1])) return v8::Intercepted::kYes;
   if (!ask(w, *m, info, a, 2, text)) return v8::Intercepted::kNo;
   // The slot must hold a boolean, whatever the host answered.
@@ -808,7 +820,7 @@ v8::Intercepted name_delete(Local<v8::Name> name, const v8::PropertyCallbackInfo
   Borrowed borrowed(w->rt);
   Text text;
   nt_v8_arg a{};
-  text.add(w->rt->iso, name.As<v8::String>(), a);
+  if (!text.add(w->rt->iso, name.As<v8::String>(), a)) return v8::Intercepted::kYes;
   if (!ask(w, *m, info, &a, 1, text)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(true);
   return v8::Intercepted::kYes;
