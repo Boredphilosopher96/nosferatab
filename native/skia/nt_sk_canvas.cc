@@ -305,6 +305,9 @@ bool only_arc(const uint8_t *p, size_t i, size_t n, Arc *out) {
   return true;
 }
 
+// The same for a path that is one line. Skia has a way of its own to draw such a line with dashes.
+bool only_line(const uint8_t *p, size_t n) { return n == 6 && word(p, 0) == kMove && word(p, 3) == kLineTo; }
+
 // ---- drawing
 
 SkSamplingOptions sampling(uint32_t quality) {
@@ -583,7 +586,10 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       SkPath path = path_at(p, 0, n, SkPathFillType::kWinding);
       // A lone point has no line, not even round ends.
       if (path.getBounds().width() == 0 && path.getBounds().height() == 0) break;
-      shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) { nt_sk_draw_stroke(k, path, q); });
+      shape(c, line_of(s), false, [&](SkCanvas &k, const SkPaint &q) {
+        if (only_line(p, n) && nt_sk_is_fine(k, path, q)) k.drawLine(number(p, 1), number(p, 2), number(p, 4), number(p, 5), q);
+        else nt_sk_draw_stroke(k, path, q);
+      });
       break;
     }
     case kClip: k.clipPath(path_at(p, 1, n, word(p, 0) ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding), SkClipOp::kIntersect, true); break;

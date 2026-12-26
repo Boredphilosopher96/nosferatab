@@ -556,6 +556,7 @@ list dependencies.
 | Order | Package | Contract | Job |
 |---|---|---|---|
 | 1 | `nt.base` | `engine/base/*.blood` | Ids, `Lu` lengths, atoms, feature ledger |
+| 1 | `nt.coding` | `engine/coding/legacy.blood` | Text in the encodings older than UTF-8, both ways. The tables come from `tools/gen-encodings.mjs` |
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |

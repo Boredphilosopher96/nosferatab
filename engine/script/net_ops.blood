@@ -45,11 +45,12 @@ const SAME_SITE: u32 = 0x5a37
 priv const WAIT_STEP: u64 = 1_000_000_000
 
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 36] = [
+priv const NET_FUNCTIONS: [u32; 39] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
     OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE
     INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE
     WAIT_REQUEST, HOLD_REQUEST, TRUTH_DROP, TRUTH_WANT, MIME_PARTS, PLAIN_HEADER, LOAD_STREAMS, FIRE_EVENT, ORIGIN_IN, SAME_SITE, MARK_HOSTED
+    ZIP_OPEN, ZIP_FEED, ZIP_DROP
 ]
 
 /// Who asks, by the number that the script gives.
@@ -176,6 +177,9 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
         NET_DECODE => {
             let bytes = bytes_of(args, 1)
             let flags = arg(args, 3).number.to_u32()
+            if nt.coding.legacy(arg_text(args, 2, text)) is .Some(kind) {
+                if kind != .Single(0) { return ret_legacy(c, kind, bytes, arg_u32(args, 4), flags & 4 == 0, flags & 2 != 0) }
+            }
             match decode_text(bytes, arg_text(args, 2, text), flags & 1 != 0, flags & 2 != 0) {
                 .Some(s) => Js.ret_text(s)
                 .None => Js.ret_null()
@@ -183,8 +187,8 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
         }
         NET_ENCODING_OF => {
             let label = arg_text(args, 1, text)
-            match nt.html.encoding_name(label) {
-                .Some(name) => Js.ret_text(name)
+            match nt.html.known_charset(label) {
+                .Some(found) => Js.ret_text(found.label())
                 .None => {
                     let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.encoding.other", nt.base.NodeId.none()) })
                     Js.ret_null()
@@ -288,7 +292,8 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
             let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.end_socket(id, arg(args, 2).number.to_u16(), arg_text(args, 3, text)) }) })
             Js.ret_undefined()
         }
-        WAIT_REQUEST => Js.ret_bool(await_answer(c.host, nt.net.RequestId { raw: arg(args, 1).number.to_u32() }, arg(args, 2).number))
+        // `null` asks for another call, for which [[held_request]] says who to ask.
+        WAIT_REQUEST => match await_answer(c.host, nt.net.RequestId { raw: arg(args, 1).number.to_u32() }, arg(args, 2).number) { .Some(x) => Js.ret_bool(x), .None => Js.ret_null() }
         MIME_PARTS => {
             let given: str = arg_text(args, 1, text).to_owned()
             match if arg_bool(args, 2) { nt.net.Mime.extract(given) } else { nt.net.Mime.parse(given) } {
@@ -460,7 +465,6 @@ priv fn ret_url(u: Option<nt.net.Url>) needs { Js } {
 /// https://encoding.spec.whatwg.org/#decode. `x-bytes` makes one character of each byte. `None` when
 /// `fatal` and something is malformed.
 priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bool) -> Option<str> {
-    if nt.html.known_charset(encoding.to_owned()) is .Some(c) && c is .Single { .. } { return single_text(c, bytes, fatal) }
     let out = match encoding {
         "x-bytes" => {
             let out = ""
@@ -474,6 +478,7 @@ priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bo
             for i in 0..bytes.len() / 2 { units.push(bytes[i * 2 + low].to_u16() | (bytes[i * 2 + 1 - low].to_u16() << 8)) }
             if bytes.len() % 2 != 0 {
                 if fatal { return .None }
+                if units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) { let _ = try units.pop() }
                 units.push(0xfffd)
             }
             let made = std.utf16.utf16_to_utf8_lossy(units)
@@ -491,12 +496,6 @@ priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bo
     }
     if !keeps_mark && out.starts_with("\u{feff}") { return .Some(out[3..].clone()) }
     .Some(out)
-}
-
-/// `None` when `fatal` and a byte stands for nothing.
-priv fn single_text(c: nt.html.Charset, bytes: [u8], fatal: bool) -> Option<str> {
-    let text = nt.html.text_in(c, bytes)
-    if fatal && text.contains("\u{fffd}") { .None } else { .Some(move text) }
 }
 
 /// `n\0v\0`, which no header can contain.
@@ -535,7 +534,7 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
     let id = c.host.page.with() { mut p =>
         let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
         let (url, headers, body, method) = move given
-        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.asker())
+        let ask = nt.net.Ask.get(url, if arg(args, 15).number == 1.0 { .Xhr } else if arg(args, 13).number == 2.0 { .EventSource } else { .Fetch }, p.net_owner, p.asker())
         ask.method = move method
         ask.headers = move headers
         ask.body = move body
@@ -573,8 +572,8 @@ priv fn owns(h: Host, id: u32) -> bool {
 }
 
 /// Holds the script up until a request has ended, and tells it so meanwhile. False when `limit_ms` ran
-/// out, unless that is 0.
-priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+/// out, unless that is 0, and `None` while a driver holds the request.
+priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> Option<bool> needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let start = std.sys.Clock.now()
     let seen = start
     // The limit for scripts without an end doesn't count the wait.
@@ -582,7 +581,7 @@ priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs
     defer Js.hold(false)
     while find_call(h, id).is_some() {
         let left = if limit_ms > 0.0 { (limit_ms * 1_000_000.0).to_u64().saturating_sub(std.sys.Clock.now() - start) } else { WAIT_STEP }
-        if left == 0 { return false }
+        if left == 0 { return .Some(false) }
         let found = h.page.with() { mut p =>
             let news: Vec<nt.net.News> = []
             // Answers to other requests stay where they are, for the event loop.
@@ -594,17 +593,21 @@ priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs
                 }
             }
             p.later = move kept
-            if news.is_empty() { let _ = p.wait(std.num.min(left, WAIT_STEP)) }
-            news
+            if news.is_empty() {
+                if p.network().with({ mut s => s.is_paused(id) }) == .Some(true) { return Option.None<Vec<nt.net.News>> }
+                let _ = p.wait(std.num.min(left, WAIT_STEP))
+            }
+            .Some(news)
         }
-        let .Some(all) = move found else { return false }
+        let .Some(told) = move found else { return .Some(false) }
+        let .Some(all) = move told else { return .None }
         for n in move all { run_net_task(h, move n) }
         // Nobody can jump over a server's delay, so page time goes with the clock.
         let now = std.sys.Clock.now()
         let _ = h.realm({ mut r => r.time.jump(r.time.now + (now - seen)) })
         seen = now
     }
-    true
+    .Some(true)
 }
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {

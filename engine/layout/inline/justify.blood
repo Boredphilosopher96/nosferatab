@@ -17,6 +17,12 @@ pub struct Gaps {
 }
 pub const NO_GAPS: Gaps = Gaps { count: 0, each: 0, spare: 0, end: 0, after: true, way: .Auto, last: .None }
 
+/// Gives `space` to `count` places of the text before byte `end`.
+fn Gaps.new(count: u64, space: nt.base.Lu, end: u32) -> Gaps {
+    let spare = space.raw.to_i64() << 10
+    Gaps { count, each: spare / count.to_i64(), spare, end, ..NO_GAPS }
+}
+
 /// What the last character was, since `text-justify: inter-character` keeps joined letters together.
 @derive(Copy, Eq)
 priv enum Joining { None, Atomic, Cursive }
@@ -82,6 +88,12 @@ pub fn Gaps.take(mut g: Gaps, text: view str, at: u32) -> (i64, i64) {
     let left = if before { g.next() } else { 0 }
     (left, if after { g.next() } else { 0 })
 }
+/// The room before something that counts as a box.
+fn Gaps.take_box(mut g: Gaps) -> i64 {
+    if g.count == 0 { return 0 }
+    let (before, _) = g.at("\u{FFFC}", 0)
+    if before { g.next() } else { 0 }
+}
 priv fn Gaps.next(mut g: Gaps) -> i64 {
     if g.count == 0 { return 0 }
     g.count -= 1
@@ -101,10 +113,47 @@ priv fn Gaps.count_in(mut g: Gaps, text: view str, start: u32, end: u32, backwar
     }
 }
 
+/// How many places of `pieces` up to byte `end` get room when that line is justified. Ports
+/// SetupJustificationOpportunity.
+pub fn LineBreaker.count_gaps(b: LineBreaker, s: Prepared, looks: Looks, pieces: [LinePiece], hyphen: u64, end: u32) -> u64 {
+    let g = NO_GAPS
+    b.count_line(s, looks, pieces, hyphen, end, mut g)
+    // None after the last one.
+    if g.after && g.count > 0 { g.count - 1 } else { g.count }
+}
+
+priv fn LineBreaker.count_line(b: LineBreaker, s: Prepared, looks: Looks, pieces: [LinePiece], hyphen: u64, end: u32, mut g: Gaps) {
+    if b.line_rtl { count_hyphen(s, looks, pieces, mut g, true) }
+    for k in 0..pieces.len() {
+        let piece = pieces[if b.line_rtl { pieces.len() - 1 - k } else { k }]
+        if piece.start >= end || piece.hangs { continue }
+        let item = s.p.items[piece.item.to_u64()]
+        g.way = looks.at(item.look).justify
+        if piece.column != 0 {
+            let c = b.columns[(piece.column - 1).to_u64()]
+            if item.box.is_none() { g.way = .None }
+            // A base shorter than its annotation counts as a box.
+            if piece.width.raw > c.base.width.raw { g.count_in("\u{FFFC}", 0, 3, b.line_rtl) }
+            else if c.base.pieces.len() > 0 { b.count_line(s, looks, c.base.pieces, c.base.hyphen, std.num.min(c.base.pieces[c.base.pieces.len() - 1].end, end), mut g) }
+        } else if item.kind is .Text | .Tab | .Atomic { g.count_in(s.p.text, piece.start, std.num.min(piece.end, end), b.line_rtl) }
+    }
+    if !b.line_rtl { count_hyphen(s, looks, pieces, mut g, false) }
+}
+
+/// The hyphen after the last piece counts even when it was taken away again, since RemoveHyphen in Blink keeps its text.
+priv fn count_hyphen(s: Prepared, looks: Looks, pieces: [LinePiece], mut g: Gaps, backward: bool) {
+    if pieces.is_empty() || !pieces[pieces.len() - 1].had_hyphen { return }
+    let look = looks.at(s.p.items[pieces[pieces.len() - 1].item.to_u64()].look)
+    let text = looks.hyphen_of(look)
+    g.way = look.justify
+    g.count_in(text, 0, text.len().to_u32(), backward)
+}
+
 /// Spreads `space` over the gaps of the line up to byte `limit`. Answers whether there
 /// are any. Ports ApplyJustificationInternal.
 pub fn LineMaker.justify(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: Looks, space: nt.base.Lu, limit: u32) -> bool {
     if space.raw <= 0 { return false }
+    if m.has_notes() { return m.spread_out(b, s, looks, b.pieces, b.hyphen, limit, (0, m.bits.len()), 0, space, .Line, 0.0).is_some() }
     let text: view str = s.p.text
     let end: u32 = 0
     for i in 0..m.bits.len() {
@@ -137,8 +186,7 @@ pub fn LineMaker.justify(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: L
     // None after the last one.
     if g.after && g.count > 0 { g.count -= 1 }
     if g.count == 0 { return false }
-    let spare = space.raw.to_i64() << 10
-    g = Gaps { count: g.count, each: spare / g.count.to_i64(), spare, end, ..NO_GAPS }
+    g = Gaps.new(g.count, space, end)
     // Room is given out in the order of the text, whatever the order on the line.
     for i in 0..m.bits.len() {
         let bit = m.bits[i]
@@ -149,19 +197,44 @@ pub fn LineMaker.justify(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: L
         let item = s.p.items[bit.item.to_u64()]
         g.way = looks.at(item.look).justify
         m.spread.push(g)
-        if bit.kind == .Text { g.pass(b, s, bit) }
-        else if bit.kind == .Blank {
-            let all: i64 = 0
-            for at in bit.start..bit.end { all += g.take(text, at).1 }
-            m.bits[i].width = ceil_lu((bit.width.raw.to_i64() << 10) + all)
-        } else if item.start < end {
-            let (before, _) = g.take(text, item.start)
-            let room = nt.base.Lu { raw: (before >> 10).to_i32() }
-            m.bits[i].left = bit.left.add(room)
-            m.bits[i].width = bit.width.add(room)
-        }
+        let _ = m.give_bit(b, s, mut g, i)
     }
     true
+}
+
+/// Gives bit `i` its share. Answers the room after its last letter.
+fn LineMaker.give_bit(mut m: LineMaker, b: LineBreaker, s: Prepared, mut g: Gaps, i: u64) -> i64 {
+    let text: view str = s.p.text
+    let bit = m.bits[i]
+    let item = s.p.items[bit.item.to_u64()]
+    if bit.kind == .Text {
+        let spare = g.spare
+        let last = g.pass(b, s, bit)
+        if m.has_notes() {
+            // Bases are measured with what they got.
+            let (from, to) = whole_part(bit)
+            m.bits[i].width = ceil_lu(b.again_width(bit.ends.head) + (if to > from { s.fixed(from, to) } else { 0 }) + b.again_width(bit.ends.tail) + spare - g.spare)
+        }
+        return last
+    }
+    if bit.kind == .Blank {
+        if item.kind != .Tab { return 0 }
+        let all: i64 = 0
+        let last: i64 = 0
+        for at in bit.start..bit.end {
+            last = g.take(text, at).1
+            all += last
+        }
+        m.bits[i].width = ceil_lu((bit.width.raw.to_i64() << 10) + all)
+        return last
+    }
+    if item.start < g.end {
+        let (before, _) = g.take(text, item.start)
+        let room = nt.base.Lu { raw: (before >> 10).to_i32() }
+        m.bits[i].left = bit.left.add(room)
+        m.bits[i].width = bit.width.add(room)
+    }
+    0
 }
 
 /// Text, tabs and boxes can take room.
@@ -171,24 +244,27 @@ pub fn LineMaker.justify(mut m: LineMaker, b: LineBreaker, s: Prepared, looks: L
 
 /// Goes past the glyphs of `bit` from left to right, as [[LineMaker.write_text]] does later. A ligature
 /// takes room once, however many letters were counted.
-priv fn Gaps.pass(mut g: Gaps, b: LineBreaker, s: Prepared, bit: Bit) {
+priv fn Gaps.pass(mut g: Gaps, b: LineBreaker, s: Prepared, bit: Bit) -> i64 {
+    let last: i64 = 0
     let rtl = bit.level & 1 == 1
     let (from, to) = whole_part(bit)
     for i in 0..3 {
         let part = if rtl { 2 - i } else { i }
         if part == 1 {
-            g.pass_runs(s, s.runs, s.clusters, from, to, rtl)
+            if from < to { last = g.pass_runs(s, s.runs, s.clusters, from, to, rtl) }
             continue
         }
         let row = if part == 0 { bit.ends.head } else { bit.ends.tail }
         if row == 0 { continue }
         let a = b.again[(row - 1).to_u64()]
-        g.pass_runs(s, b.runs[a.first.to_u64()..a.end.to_u64()], b.clusters, if part == 0 { bit.start } else { to }, if part == 0 { from } else { bit.end }, rtl)
+        last = g.pass_runs(s, b.runs[a.first.to_u64()..a.end.to_u64()], b.clusters, if part == 0 { bit.start } else { to }, if part == 0 { from } else { bit.end }, rtl)
     }
+    last
 }
 
-priv fn Gaps.pass_runs(mut g: Gaps, s: Prepared, runs: [ShapedRun], clusters: [u32], from: u32, to: u32, rtl: bool) {
-    if from >= to { return }
+priv fn Gaps.pass_runs(mut g: Gaps, s: Prepared, runs: [ShapedRun], clusters: [u32], from: u32, to: u32, rtl: bool) -> i64 {
+    let after: i64 = 0
+    if from >= to { return after }
     let first = run_at(runs, from)
     let last = first
     while last < runs.len() && runs[last].start < to { last += 1 }
@@ -197,9 +273,10 @@ priv fn Gaps.pass_runs(mut g: Gaps, s: Prepared, runs: [ShapedRun], clusters: [u
         let (lo, hi) = glyph_range(clusters, r, std.num.max(r.start, from), std.num.min(r.end, to))
         for i in lo..hi {
             let at = cluster_at(clusters, r, i)
-            if i + 1 == hi || cluster_at(clusters, r, i + 1) != at { let _ = g.take(s.p.text, at) }
+            if i + 1 == hi || cluster_at(clusters, r, i + 1) != at { after = g.take(s.p.text, at).1 }
         }
     }
+    after
 }
 
 /// The code points that are IsCjkIdeographOrSymbol in Blink, as pairs of first and last: its
@@ -230,7 +307,7 @@ priv const CJK: [u32; 266] = [
     0x1fac6, 0x1fac8, 0x1fadc, 0x1fadf, 0x1faea, 0x1faef, 0x1faf8, 0x20000, 0x2ffff
 ]
 
-priv fn is_cjk(c: u32) -> bool {
+pub fn is_cjk(c: u32) -> bool {
     if c < 0x2C7 { return false }
     // The first pair that ends at or after `c`.
     let lo: u64 = 0
