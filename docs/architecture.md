@@ -320,6 +320,10 @@ its content stays at its place in the document and the window moves over it, bec
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
 boxes are placed again after each scroll.
 
+A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
+boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
+not scrolled down pay nothing for this.
+
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
 new styles give a `Damage`, and the damage says which arrows run again.
