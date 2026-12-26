@@ -224,6 +224,12 @@ static bool has_aat_feature(hb_face_t *face, uint32_t feature) {
          has_aat_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS);
 }
 
+// SimpleFontData::GlyphForCharacter, by way of HarfBuzzFace::HbGlyphForCharacter.
+uint32_t nt_hb_char_glyph(uint32_t font, uint32_t codepoint) {
+  hb_codepoint_t glyph = 0;
+  return font && hb_font_get_nominal_glyph(font_of(font, 16).font.get(), codepoint, &glyph) ? glyph : 0;
+}
+
 int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
   if (!font) return 0;
   hb_face_t *face = face_of(font);
