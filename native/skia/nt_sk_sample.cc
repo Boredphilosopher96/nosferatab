@@ -19,7 +19,8 @@
 
 namespace {
 
-int64_t fixed32(float v) { return int64_t(v * 4294967296.f); }  // the caller keeps v within bounds
+// Beyond `most` lies no image, and sums of these must not overflow. A page can make them infinite.
+int64_t fixed32(float v, float most) { return v == v ? int64_t(std::clamp(v, -most, most) * 4294967296.f) : 0; }
 int32_t fixed16(int64_t v) { return int32_t(v >> 16); }
 
 struct Axis {
@@ -27,7 +28,7 @@ struct Axis {
   int size;
   bool repeats, blends;
   int32_t one() const { return repeats ? 65536 / size : 65536; }
-  int64_t at(int device) const { return fixed32((float(device) + .5f) * scale + offset) - (int64_t(blends ? one() >> 1 : 1) << 16); }
+  int64_t at(int device) const { return fixed32((float(device) + .5f) * scale + offset, 1 << 29) - (int64_t(blends ? one() >> 1 : 1) << 16); }
   int pixel(int32_t f) const { return repeats ? int(uint32_t(f & 0xffff) * uint32_t(size) >> 16) : std::clamp(f >> 16, 0, size - 1); }
   uint32_t weight(int32_t f) const { return (repeats ? uint32_t(f & 0xffff) * uint32_t(size) >> 12 : uint32_t(f) >> 12) & 15; }
 };
@@ -110,7 +111,7 @@ sk_sp<SkImage> sampled(const SkPixmap &from, const SkMatrix &to_device, const Sk
     int first = std::max(area.left(), start);
     for (int run = first; run < end; run += most) {
       int count = std::min(end - run, most);
-      int64_t f = across.at(run - start), step = fixed32(across.scale);
+      int64_t f = across.at(run - start), step = fixed32(across.scale, 1 << 20);
       if (!blends && !repeats && !SkEncodedOriginSwapsWidthHeight(turn) && fixed16(step) > 256) {
         // Inside the image it drops the lower halves.
         int64_t last = int64_t(fixed16(f)) + int64_t(fixed16(step)) * (count - 1);
