@@ -1,6 +1,6 @@
 // Asks real Chromium which style the attributes of SVG elements stand for, as Blood tests.
 // Run from the repository root, with Playwright installed: node tools/svg-style-oracle.js
-const { chromium } = require('playwright');
+const { launch } = require('./pinned.js');
 const fs = require('fs');
 const words = {
   fill: ['red', '#F00', 'url(#a)', 'url(#a) red', 'none', 'currentColor', 'context-fill', 'red;stroke:blue', 'red blue', 'rgb(1 2 3/.5)', 'rgb(1 2 3', 'transparent', 'inherit', 'var(--x,blue)', 'f00', 'RED ', 'url("#a;b") none', 'url("#a', 'red url(#a)', ''],
@@ -34,9 +34,7 @@ const boxes = around.flatMap(([a, b]) => sized.map(t => a + '|' + t + '|' + b));
 const quote = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$') + '"';
 const escape = s => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 (async () => {
-  // The pinned Chromium. Playwright's own is older.
-  const { fetchChromium } = await import('../harness/runner/lib/chromium.mjs');
-  const browser = await chromium.launch({ executablePath: await fetchChromium('chrome-headless-shell') });
+  const browser = await launch();
   const page = await browser.newPage();
   const html = '<!doctype html><style>svg.one{fill:lime}</style><body style="font-size:20px"><svg class=one width=300 height=150>' + cases.map(([t, a, v]) => `<${t} ${a}="${escape(v)}"></${t}>`).join('') + '</svg>';
   await page.setContent(html);

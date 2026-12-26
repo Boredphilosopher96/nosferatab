@@ -18,6 +18,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-external-memory-accounter.h"
 #include "v8-fast-api-calls.h"
 
 using v8::Local;
@@ -98,6 +99,8 @@ struct Method {
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
 };
+// What a call that waits needs of its method.
+struct Quick { uint32_t op, radii; };
 // The nodes of a page, which the host lent with its last answer. They stay as they are while the script
 // runs that got the answer: whatever enters the host or V8 again gives them back first.
 struct Loan {
@@ -116,7 +119,7 @@ struct Interface {
   uint8_t type = 0;            // the `nodeType` of its nodes
   Method *construct = nullptr;
   std::vector<Method *> members;  // everything but the constructor and the traps
-  Method *traps[NT_V8_NAMED_KEYS + 1] = {};
+  Method *traps[NT_V8_INDEX_SET + 1] = {};
 };
 
 struct Slot {
@@ -199,17 +202,17 @@ struct nt_v8_packet {
   size_t len = 0;
   std::vector<SharedStore> buffers;
   std::vector<v8::CompiledWasmModule *> modules;
+  std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   ~nt_v8_packet();
 };
 
-// Calls that answer nothing, kept until the host has to run anyway: a head, then the arguments, for
-// each. The head is `this`, with the number of arguments in `pad` and the operation in `handle`.
+// Calls that answer nothing, kept until the host has to run anyway, in the form of NT_V8_WAITING.
 struct Waiting {
-  static constexpr size_t kArgs = 1024, kText = 16384;
+  static constexpr size_t kRecords = 1024, kText = 16384;
   World *world = nullptr;
   size_t count = 0, text_len = 0;
-  std::unique_ptr<nt_v8_arg[]> args;
+  std::unique_ptr<nt_v8_arg[]> records;
   std::unique_ptr<char[]> text;
 };
 
@@ -251,6 +254,7 @@ struct nt_v8_rt {
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
+  std::vector<Quick> quick;    // by the place of a method
   std::deque<Interface> interfaces;
   WrapperPool wrappers;
   std::vector<Identity *> identities{nullptr};
@@ -262,6 +266,7 @@ struct nt_v8_rt {
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
+  v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
@@ -274,7 +279,7 @@ struct nt_v8_rt {
   Loan loan;
   Frame *frame = nullptr;
   // The call in short form that the host is in, see quick_called, and its answer.
-  World *quick = nullptr;
+  World *short_world = nullptr;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
   std::vector<OwnScript> own_scripts;

@@ -1,0 +1,272 @@
+/// Submitting, resetting and validating forms, which fire events, and `FormData`. After Blink's
+/// core/html/forms/html_form_element.cc and core/html/forms/form_data.cc.
+namespace nt.script
+
+pub const FORM_SUBMIT: u32 = 0xa60
+pub const FORM_REQUEST_SUBMIT: u32 = 0xa61
+pub const FORM_RESET: u32 = 0xa62
+pub const CHECK_VALIDITY: u32 = 0xa63
+pub const REPORT_VALIDITY: u32 = 0xa64
+pub const NEW_FORM_DATA: u32 = 0xa65
+pub const ENTRY_APPEND: u32 = 0xa68
+pub const ENTRIES_CLEAR: u32 = 0xa69
+/// Name, value, whether it is a file, or the list and the place of that file, by the second argument.
+pub const ENTRY_AT: u32 = 0xa6a
+
+/// The body of a request that a form makes.
+pub struct FormBody { pub mime: str, pub bytes: std.bytes.Bytes }
+
+/// Whether an operation fires events, so that it must run while the page is free.
+pub fn is_form_action(op: u32) -> bool { op >= FORM_SUBMIT && op <= NEW_FORM_DATA }
+
+/// `FormEntries`, from which [[NET_SOURCE]] makes the `FormData` that pages see.
+pub fn form_entries_members() -> Vec<Member> {
+    [
+        row("", .Constructor, NEW_FORM_DATA, "|oo"), row("append", .Method, ENTRY_APPEND, "SSb|ll"), row("clear", .Method, ENTRIES_CLEAR, "")
+        row("entryAt", .Method, ENTRY_AT, "ll")
+    ]
+}
+
+priv fn arg_ref(a: Arg) -> nt.base.NodeRef {
+    if a.kind == NODE { nt.base.NodeRef { node: nt.base.NodeId { raw: a.at }, generation: a.len } } else { no_node() }
+}
+
+pub fn form_action(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    if c.op == NEW_FORM_DATA { return new_form_data(c, args) }
+    if c.this.kind != NODE { return Js.throw_type("Illegal invocation") }
+    let node = arg_ref(c.this)
+    match c.op {
+        FORM_SUBMIT => send_form(c.host, node, no_node(), (0, 0))
+        FORM_REQUEST_SUBMIT => {
+            let button = arg_ref(arg(args, 0))
+            if arg(args, 0).kind != UNDEFINED && arg(args, 0).kind != NULL {
+                let problem = c.host.page.with() { mut p =>
+                    let b = p.doc.resolve(button) ?? nt.base.NodeId.none()
+                    if b.is_none() || p.doc.kind(b) != .Element || p.doc.node(b).ns != .Html { 3u32 } else if !p.is_submit_button(b) { 1 } else if p.form_of(b) != (p.doc.resolve(node) ?? nt.base.NodeId.none()) { 2 } else { 0 }
+                } ?? 1
+                if problem == 3 { return Js.throw_type("parameter 1 is not of type 'HTMLElement'.") }
+                if problem == 1 { return Js.throw_type("The specified element is not a submit button.") }
+                if problem == 2 { return Js.throw_dom("NotFoundError", "The specified element is not owned by this form element.") }
+            }
+            submit(c.host, node, button, (0, 0))
+        }
+        FORM_RESET => reset(c.host, node)
+        CHECK_VALIDITY => { return Js.ret_bool(find_problems(c.host, node).is_none()) }
+        _ => { return Js.ret_bool(!show_problem(c.host, node)) }
+    }
+    Js.ret_undefined()
+}
+
+// Validity
+
+/// Fires `invalid` at the controls that are invalid. Answers with those whose event nobody canceled,
+/// or `None` when all is well.
+priv fn find_problems(h: Host, n: nt.base.NodeRef) -> Option<Vec<nt.base.NodeRef>> needs { Js } {
+    let bad = h.page.with() { mut p =>
+        let .Some(x) = p.doc.resolve(n) else { return [] }
+        [p.doc.handle(b) for b in p.invalid_controls(x)]
+    } ?? []
+    if bad.is_empty() { return .None }
+    let name = find_name(h, "invalid")
+    let left: Vec<nt.base.NodeRef> = []
+    for b in bad { if !fire(h, as_target(b), EVENT, name, Init { cancelable: true }) { left.push(b) } }
+    .Some(left)
+}
+
+/// Shows the user the first problem, by giving that control focus. Answers whether there is one.
+priv fn show_problem(h: Host, n: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
+    let .Some(left) = find_problems(h, n) else { return false }
+    for b in left {
+        let can = h.page.with() { mut p =>
+            p.bring_to(.Paint)
+            p.connected(b) is .Some(x) && p.is_focusable(x)
+        }
+        if can == .Some(true) {
+            move_focus(h, b, .Script)
+            break
+        }
+    }
+    true
+}
+
+// Submitting
+
+/// Submits a form as a user does: validates it and asks the page with a `submit` event.
+/// HTMLFormElement::PrepareForSubmission.
+priv fn submit(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (i32, i32)) needs { Js, nt.text.Shaper } {
+    let validates = h.page.with() { mut p =>
+        let .Some(f) = p.connected(form) else { return Option.None }
+        let free = p.doc.attr(f, nt.base.names.NOVALIDATE).is_some()
+        if p.doc.resolve(submitter) is .Some(b) && p.doc.attr(b, nt.base.names.FORMNOVALIDATE).is_some() { free = true }
+        if p.submitting.contains(form) { return Option.None }
+        p.submitting.push(form)
+        p.mark_interacted(p.controls_of(f))
+        Option.Some(!free)
+    }
+    let .Some(.Some(asks)) = validates else { return }
+    let goes = asks_page(h, form, submitter, asks)
+    let _ = h.page.with({ mut p => p.submitting.retain({ x => x != form }) })
+    if goes { send_form(h, form, submitter, at) }
+}
+
+/// Whether the form is valid, if that matters, and no `submit` listener is against it.
+priv fn asks_page(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, validates: bool) -> bool needs { Js, nt.text.Shaper } {
+    if validates && show_problem(h, form) { return false }
+    let name = find_name(h, "submit")
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(name) { Option.None } else {
+            let id = r.events.create(SUBMIT_EVENT, name, Init { bubbles: true, cancelable: true, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            if !submitter.node.is_none() { r.events.set_field(id, field_key(SUBMIT_EVENT, "submitter"), .Target { target: as_target(submitter) }) }
+            Option.Some(id)
+        }
+    }
+    let canceled = false
+    if made is .Some(.Some(id)) {
+        canceled = dispatch(h, id, as_target(form))
+        let _ = h.realm({ mut r => r.events.done(id) })
+    }
+    !canceled
+}
+
+/// Makes the request, without asking anyone. FormSubmission::Create.
+priv fn send_form(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (i32, i32)) needs { Js, nt.text.Shaper } {
+    let about = h.page.with() { mut p =>
+        let .Some(f) = p.connected(form) else { return Option.None }
+        Option.Some(p.form_target(f, p.doc.resolve(submitter) ?? nt.base.NodeId.none()))
+    }
+    let .Some(.Some(t)) = move about else { return }
+    if t.method == .Dialog { return submit_to_dialog(h, form, submitter, at) }
+    let .Some(entries) = entries_to_send(h, form, submitter, at) else { return }
+    let .Some(to) = t.url else { return note(h, "input.form-submit", form) }
+    // The same as for links, which can't show local files either. `mailto:` and scripts are missing.
+    let is_local = to.scheme == "file" && page_url(h).scheme == "file"
+    if to.scheme != "http" && to.scheme != "https" && !is_local { return note(h, "input.form-submit", form) }
+    // There is only one frame and one window.
+    if !t.frame.is_empty() && !["_self", "_top", "_parent"].any({ x => t.frame.eq_ignore_ascii_case(x) }) { note(h, "input.form-target", form) }
+    let url = to.clone()
+    if t.method == .Get {
+        let query = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, .Url, "") }) ?? std.bytes.Bytes.new()
+        url.query = "?${std.text.from_utf8_lossy(query.view_of())}"
+        return want(h, Navigation { url: url.href(), replaces: false, reloads: false, frame: t.frame })
+    }
+    let boundary = boundary_for(h)
+    let mime = t.named.mime()
+    if t.named == .Multipart { mime = "$mime; boundary=$boundary" }
+    let bytes = h.page.with({ mut p => nt.page.encode_entries(p.doc, entries, t.encoding, boundary) }) ?? std.bytes.Bytes.new()
+    want(h, Navigation { url: url.href(), replaces: false, reloads: false, body: .Some(FormBody { mime, bytes }), frame: t.frame })
+}
+
+/// FormDataEncoder::GenerateUniqueBoundaryString.
+priv fn boundary_for(h: Host) -> str {
+    let raw: [u8; 16] = [0; 16]
+    let _ = h.with_web({ mut w => w.random.fill(mut raw) })
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB"
+    let out = std.bytes.of_str("----WebKitFormBoundary")
+    for b in raw { out.push_byte(letters.byte((b & 63).to_u64())) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The form's entries after its `formdata` listeners had their say. `None` while the form is being
+/// read already, which a listener can cause.
+priv fn entries_to_send(h: Host, form: nt.base.NodeRef, submitter: nt.base.NodeRef, at: (i32, i32)) -> Option<Vec<nt.page.FormEntry>> needs { Js, nt.text.Shaper } {
+    let read = h.page.with() { mut p =>
+        let .Some(f) = p.doc.resolve(form) else { return Option.None }
+        if p.busy_forms.contains(form) { return Option.None }
+        p.busy_forms.push(form)
+        if p.controls_of(f).any({ n => p.wraps_hard(n) }) { p.bring_to(.Paint) }
+        Option.Some(p.form_entries(f, p.doc.resolve(submitter) ?? nt.base.NodeId.none(), at))
+    }
+    let .Some(.Some(entries)) = move read else { return .None }
+    if prepare_event(h, FORM_DATA_EVENT, "formdata") is .Some(e) {
+        let id = with_objects(h.objects, { mut o => o.add(.FormData { entries: std.mem.take(mut entries) }) }) ?? 0
+        let data = Js.object(main_world(h), ObjectRef { interface: FORM_DATA, id })
+        hold_field(h, e, FORM_DATA_EVENT, "formData", data)
+        let _ = h.realm({ mut r => r.events.events[e.id.to_u64()].init.bubbles = true })
+        send_event(h, e, as_target(form))
+        entries = with_objects(h.objects, { mut o => o.form_entries(id) }) ?? []
+        Js.drop_value(data)
+    }
+    let _ = h.page.with({ mut p => p.busy_forms.retain({ x => x != form }) })
+    .Some(entries)
+}
+
+/// HTMLFormElement::reset.
+priv fn reset(h: Host, form: nt.base.NodeRef) needs { Js, nt.text.Shaper } {
+    let starts = h.page.with() { mut p =>
+        if p.busy_forms.contains(form) { return false }
+        p.busy_forms.push(form)
+        true
+    }
+    if starts != .Some(true) { return }
+    let canceled = fire(h, as_target(form), EVENT, find_name(h, "reset"), Init { bubbles: true, cancelable: true })
+    let c = Call { host: h, world: main_world(h), op: FORM_RESET, this: Arg.undefined() }
+    let _ = h.page.with() { mut p =>
+        p.busy_forms.retain({ x => x != form })
+        if canceled { return }
+        let .Some(f) = p.doc.resolve(form) else { return }
+        let all = p.controls_of(f)
+        for n in all {
+            if p.doc.is_html(n, nt.base.names.OUTPUT) && p.doc.control(n) is .Some(k) && k.dirty {
+                let usual = k.value.clone()
+                set_text_content(mut p, c, n, usual)
+            }
+            p.reset_control(n)
+        }
+        p.join_radios(all)
+    }
+    settle(c)
+}
+
+// FormData
+
+priv fn new_form_data(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let entries: Vec<nt.page.FormEntry> = []
+    if arg(args, 0).kind != UNDEFINED {
+        let form = arg_ref(arg(args, 0))
+        let button = arg_ref(arg(args, 1))
+        let problem = c.host.page.with() { mut p =>
+            let f = p.doc.resolve(form) ?? nt.base.NodeId.none()
+            if f.is_none() || !p.doc.is_html(f, nt.base.names.FORM) { return 1u32 }
+            if arg(args, 1).kind == UNDEFINED || arg(args, 1).kind == NULL { return 0 }
+            let b = p.doc.resolve(button) ?? nt.base.NodeId.none()
+            if b.is_none() || !p.is_submit_button(b) { 2 } else if p.form_of(b) != f { 3 } else { 0 }
+        } ?? 1
+        if problem == 1 { return Js.throw_type("parameter 1 is not of type 'HTMLFormElement'.") }
+        if problem == 2 { return Js.throw_type("The specified element is not a submit button.") }
+        if problem == 3 { return Js.throw_dom("NotFoundError", "The specified element is not owned by this form element.") }
+        let .Some(found) = entries_to_send(c.host, form, button, (0, 0)) else {
+            return Js.throw_dom("InvalidStateError", "The form is constructing entry list.")
+        }
+        entries = found
+    }
+    ret_object(c, FORM_DATA, .FormData { entries })
+}
+
+/// An argument that counts something, 0 when it is missing.
+priv fn count_arg(args: [Arg], i: u64) -> u32 { if arg(args, i).kind == NUMBER { arg(args, i).number.to_u32() } else { 0 } }
+
+/// The methods of `FormEntries`.
+pub fn form_data_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
+    let at = arg(args, 0).number
+    let which = arg(args, 1).number
+    let found: Option<nt.page.FormEntry> = .None
+    let known = with_row(c) { mut row =>
+        if !(row.what is .FormData { .. }) { return false }
+        let entries = match move std.mem.replace(mut row.what, .Free) { .FormData { entries } => entries, _ => [] }
+        match c.op {
+            ENTRY_APPEND => entries.push(nt.page.FormEntry { name: arg_text(args, 0, text).to_owned(), value: arg_text(args, 1, text).to_owned(), is_file: arg(args, 2).number != 0.0, list: count_arg(args, 3), place: count_arg(args, 4) })
+            ENTRIES_CLEAR => entries.clear()
+            _ => if at >= 0.0 && at < entries.len().to_f64() {
+                let e = entries[at.to_u64()]
+                found = .Some(nt.page.FormEntry { name: e.name.clone(), value: e.value.clone(), is_file: e.is_file, list: e.list, place: e.place })
+            }
+        }
+        row.what = .FormData { entries: move entries }
+        true
+    }
+    if known != .Some(true) { return Js.throw_type("Illegal invocation") }
+    let .Some(e) = move found else { return Js.ret_undefined() }
+    if which > 2.0 { return Js.ret_number((if which == 3.0 { e.list } else { e.place }).to_f64()) }
+    if which == 2.0 { Js.ret_bool(e.is_file) } else { Js.ret_text(if which == 1.0 { e.value } else { e.name }) }
+}
