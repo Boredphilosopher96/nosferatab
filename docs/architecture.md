@@ -454,7 +454,12 @@ but pictures don't: a new one replaces one that the page has not taken, and what
 goes back the same way for the worker to free. So a worker that draws faster than the page looks costs
 three bitmaps and not hundreds.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
+`filter` takes the functions of CSS. Page painting draws those as the compositor does, but Blink draws them
+in a canvas through its SVG effects, which round otherwise. So both read the same parsed value, and
+`nt.paint.canvas_filter` writes words of its own for the canvas.
+
+Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
+properties other than spacing and `fontVariantCaps`.
 
 ### Device pixels
 
