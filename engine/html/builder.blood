@@ -86,9 +86,10 @@ priv fn push(mut b: Builder, o: Open) {
 }
 
 priv fn pop(mut b: Builder) {
-    if (try b.open.pop()).ok() is .Some(o) {
-        if is_html(o, nt.base.names.P) { b.open_p -= 1 }
-    }
+    let n = b.open.len()
+    if n == 0 { return }
+    if is_html(b.open[n - 1], nt.base.names.P) { b.open_p -= 1 }
+    b.open.truncate(n - 1)
 }
 
 priv fn remove_open(mut b: Builder, at: u64) {
@@ -176,7 +177,11 @@ priv fn close_implied(mut b: Builder, except: nt.base.Atom) {
 
 priv fn close_implied_all(mut b: Builder) { close_implied(mut b, nt.base.Atom.none()) }
 
-priv fn close_p(mut b: Builder) {
+@inline priv fn close_p(mut b: Builder) {
+    if b.open_p > 0 { close_open_p(mut b) }
+}
+
+priv fn close_open_p(mut b: Builder) {
     if !p_in_button_scope(b) { return }
     close_implied(mut b, nt.base.names.P)
     pop_through(mut b, nt.base.names.P)
@@ -189,6 +194,19 @@ priv fn adjusted_top(b: Builder) -> Open {
     }
     top(b)
 }
+
+/// Whether [[adjusted_top]] is foreign. Asked for every token.
+@inline priv fn in_foreign(b: Builder) -> bool {
+    let n = b.open.len()
+    if n == 0 { return false }
+    if n == 1 {
+        if b.context is .Some(c) { return c.ns != .Html }
+    }
+    b.open[n - 1].ns != .Html
+}
+
+/// Whether most content goes by the rules for a body: in a cell, only parts of tables don't.
+@inline priv fn in_body(b: Builder) -> bool { b.mode == .InBody || b.mode == .InCell }
 
 // Inserting nodes
 
@@ -228,6 +246,7 @@ priv fn foster_place(b: Builder, d: nt.dom.Doc) -> Place {
 priv fn must_foster(b: Builder) -> bool { b.fostering && top(b).facts & FOSTERS != 0 }
 
 /// Where the next child goes. `depth` counts the child if it will be pushed.
+@inline
 priv fn next_place(b: Builder, d: nt.dom.Doc, depth: u64) -> Place {
     if must_foster(b) { return foster_place(b, d) }
     let parent = top(b).into
@@ -252,17 +271,47 @@ priv fn opened(d: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom, ns: nt.d
     Open { node, into: if contents.is_none() { node } else { contents }, name, ns, facts: facts_of(name, ns, d.attrs(node)) }
 }
 
+priv fn add_element(mut s: Sink, at: Place, name: nt.base.Atom, ns: nt.dom.Ns, mut attrs: Vec<nt.dom.Attr>) -> nt.base.NodeId fails { nt.dom.Error } {
+    if at.before.is_none() { return s.doc.append_element(mut s.names, at.parent, name, ns, mut attrs)? }
+    let node = s.doc.create_element_with(mut s.names, name, ns, mut attrs)?
+    put(mut s.doc, at, node)
+    node
+}
+
 /// Inserts an element for the tag, and opens it unless `is_void`.
 priv fn insert_element(mut b: Builder, mut s: Sink, mut t: Tag, ns: nt.dom.Ns, is_void: bool) -> nt.base.NodeId fails { nt.dom.Error } {
     let at = next_place(b, s.doc, b.open.len() + (if is_void { 0 } else { 1 }))
-    let node = s.doc.create_element_with(mut s.names, t.name, ns, std.mem.take(mut t.attrs))?
-    put(mut s.doc, at, node)
+    let node = add_element(mut s, at, t.name, ns, mut t.attrs)?
+    // What `innerHTML` makes never runs.
+    if t.name == nt.base.names.SCRIPT && b.context.is_some() { s.doc.set_flag(node, nt.dom.STARTED, true) }
+    if !b.form.is_none() && ns == .Html { give_to_form(b, mut s, node) }
     if !is_void { push(mut b, opened(s.doc, node, t.name, ns)) }
     node
 }
 
-priv fn insert_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
-    let _ = insert_element(mut b, mut s, mut t, .Html, false)?
+/// Controls belong to the form that is open in the source, wherever the tree puts them.
+/// HTMLConstructionSite::CreateElement.
+priv fn give_to_form(b: Builder, mut s: Sink, node: nt.base.NodeId) {
+    let name = s.doc.node(node).name
+    if name != nt.base.names.IMG && !nt.dom.is_listed(name) { return }
+    if name != nt.base.names.IMG && s.doc.attr(node, nt.base.names.FORM).is_some() || last_named(b, nt.base.names.TEMPLATE).is_some() { return }
+    s.doc.own_by_parser(node, b.form)
+}
+
+priv fn insert_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } { insert_known(mut b, mut s, mut t, known_tag(t.name).facts)? }
+
+/// [[insert_element]] for an HTML element with these facts, which most elements are.
+@inline(always)
+priv fn insert_known(mut b: Builder, mut s: Sink, mut t: Tag, facts: u32) fails { nt.dom.Error } {
+    let n = b.open.len()
+    let name = t.name
+    if b.fostering || n > MAX_DEPTH || name == nt.base.names.TEMPLATE || name == nt.base.names.SCRIPT {
+        let _ = insert_element(mut b, mut s, mut t, .Html, false)?
+        return
+    }
+    let node = s.doc.append_element(mut s.names, b.open[n - 1].into, name, .Html, mut t.attrs)?
+    if !b.form.is_none() { give_to_form(b, mut s, node) }
+    push(mut b, Open { node, into: node, name, ns: .Html, facts })
 }
 
 priv fn insert_void(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
@@ -275,12 +324,20 @@ priv fn insert_implied(mut b: Builder, mut s: Sink, name: nt.base.Atom) -> nt.ba
     insert_element(mut b, mut s, mut t, .Html, false)?
 }
 
-priv fn insert_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
+priv fn insert_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } { add_text(mut b, mut s, text)? }
+
+@inline(always)
+priv fn add_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
     let at = next_place(b, s.doc, 0)
+    let parent = s.doc.node(at.parent)
     // Text directly in a document can't be shown and can't be in the tree.
-    if s.doc.kind(at.parent) == .Document { return }
-    let prev = if at.before.is_none() { s.doc.node(at.parent).last } else { s.doc.node(at.before).prev }
+    if parent.kind == .Document { return }
+    let prev = if at.before.is_none() { parent.last } else { s.doc.node(at.before).prev }
     if !prev.is_none() && s.doc.kind(prev) == .Text { s.doc.push_text(prev, text); return }
+    if at.before.is_none() {
+        let _ = s.doc.append_text(at.parent, .Text, text)?
+        return
+    }
     let node = s.doc.create_text(.Text, text.to_owned())?
     put(mut s.doc, at, node)
 }
@@ -352,7 +409,7 @@ priv fn add_marker(mut b: Builder) { b.active.push(Active { node: nt.base.NodeId
 priv fn clear_to_marker(mut b: Builder) {
     while b.active.len() > 0 {
         let was_marker = b.active[b.active.len() - 1].node.is_none()
-        remove_active(mut b, b.active.len() - 1)
+        let _ = try b.active.pop()
         if was_marker { return }
     }
 }
@@ -402,12 +459,21 @@ priv fn insert_formatting(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.do
 priv fn recreate(b: Builder, mut s: Sink, at: u64) -> Open fails { nt.dom.Error } {
     let attrs = active_attrs(b.active[at], s.doc).to_vec()
     let name = b.active[at].name
-    let node = s.doc.create_element_with(mut s.names, name, .Html, move attrs)?
+    let node = s.doc.create_element_with(mut s.names, name, .Html, mut attrs)?
     opened(s.doc, node, name, .Html)
 }
 
 /// Reopens formatting that a block closed: in `<p><b>x<p>y`, `y` is bold too.
+@inline
 priv fn reopen_formatting(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
+    let n = b.active.len()
+    if n == 0 { return }
+    let last = b.active[n - 1].node
+    if last.is_none() || last == top(b).node { return }
+    reopen_closed(mut b, mut s)?
+}
+
+priv fn reopen_closed(mut b: Builder, mut s: Sink) fails { nt.dom.Error } {
     let at = b.active.len()
     while at > 0 {
         let node = b.active[at - 1].node
@@ -542,7 +608,7 @@ priv fn insert_raw(mut b: Builder, mut s: Sink, mut t: Tag, state: State) fails 
 }
 
 priv fn begin_html(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
-    let node = s.doc.create_element_with(mut s.names, nt.base.names.HTML, .Html, std.mem.take(mut t.attrs))?
+    let node = s.doc.create_element_with(mut s.names, nt.base.names.HTML, .Html, mut t.attrs)?
     put(mut s.doc, Place { parent: b.root, before: nt.base.NodeId.none() }, node)
     push(mut b, opened(s.doc, node, nt.base.names.HTML, .Html))
     b.mode = .BeforeHead
@@ -604,11 +670,21 @@ priv fn is_all_space(text: view str) -> bool { skip_space(text, 0) == text.len()
 
 // Start tags
 
-priv fn on_start(mut b: Builder, mut s: Sink, mut t: Tag) fails { nt.dom.Error } {
+/// `foreign` is [[in_foreign]].
+priv fn on_start(mut b: Builder, mut s: Sink, mut t: Tag, foreign: bool) fails { nt.dom.Error } {
     b.skip_newline = false
     if b.mode == .InTableText { end_table_text(mut b, mut s)? }
-    if b.open.len() > 0 && adjusted_top(b).ns != .Html {
+    if foreign {
         if start_foreign(mut b, mut s, mut t)? { return }
+    } else if in_body(b) {
+        // Most tags. The rules for a body, without going through the modes.
+        let tag = known_tag(t.name)
+        if tag.part == .No {
+            if tag.opens == .Ordinary { reopen_formatting(mut b, mut s)? }
+            else if tag.opens == .Block { close_p(mut b) }
+            else { return start_in_body(mut b, mut s, mut t)? }
+            return insert_known(mut b, mut s, mut t, tag.facts)?
+        }
     }
     start(mut b, mut s, mut t)?
 }
@@ -1104,13 +1180,45 @@ priv fn end_column_group(mut b: Builder) -> bool {
 
 // End tags
 
-priv fn on_end(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
+priv fn on_end(mut b: Builder, mut s: Sink, name: nt.base.Atom, foreign: bool) fails { nt.dom.Error } {
     b.skip_newline = false
     if b.mode == .InTableText { end_table_text(mut b, mut s)? }
-    if b.open.len() > 0 && adjusted_top(b).ns != .Html {
+    if foreign {
         if end_foreign(mut b, name) { return }
+    } else if in_body(b) {
+        if close_top(mut b, name) { return }
     }
     end(mut b, mut s, name)?
+}
+
+/// The end tag of the element on top of the stack, in a body or cell: what the rules for all but a few
+/// names come to when nothing is in between. `false`, with nothing done, for the rest.
+priv fn close_top(mut b: Builder, name: nt.base.Atom) -> bool {
+    let o = top(b)
+    if !is_html(o, name) || o.facts & TABLE_SCOPE != 0 { return false }
+    let tag = known_tag(name)
+    if tag.part != .No {
+        if tag.part != .Cell || b.mode != .InCell { return false }
+        pop(mut b)
+        clear_to_marker(mut b)
+        b.mode = .InRow
+        return true
+    }
+    match tag.closes {
+        .Ordinary | .Block | .P | .Li | .DdDt | .Heading => {
+            pop(mut b)
+            true
+        }
+        .Formatting => {
+            let n = b.active.len()
+            if n == 0 { return false }
+            if b.active[n - 1].node != o.node { return false }
+            pop(mut b)
+            let _ = try b.active.pop()
+            true
+        }
+        _ => false
+    }
 }
 
 priv fn end(mut b: Builder, mut s: Sink, name: nt.base.Atom) fails { nt.dom.Error } {
@@ -1356,12 +1464,21 @@ priv fn end_foreign(mut b: Builder, tag: nt.base.Atom) -> bool {
 
 // Other tokens
 
-priv fn on_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
+/// [[on_text]] in HTML content where [[in_body]] holds.
+priv fn on_body_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Error } {
+    if text.len() == 0 { return }
+    reopen_formatting(mut b, mut s)?
+    add_text(mut b, mut s, text)?
+    note_frameset(mut b, text)
+}
+
+/// `foreign` is [[in_foreign]].
+priv fn on_text(mut b: Builder, mut s: Sink, text: view str, foreign: bool) fails { nt.dom.Error } {
     if text.len() == 0 { return }
     let rest: view str = text
-    if b.open.len() > 0 {
+    if foreign {
         let at = adjusted_top(b)
-        if at.ns != .Html && at.facts & (HTML_POINT | MATH_TEXT_POINT) == 0 {
+        if at.facts & (HTML_POINT | MATH_TEXT_POINT) == 0 {
             note_frameset(mut b, rest)
             return insert_text(mut b, mut s, rest)?
         }
@@ -1430,12 +1547,16 @@ priv fn on_text(mut b: Builder, mut s: Sink, text: view str) fails { nt.dom.Erro
 }
 
 /// Text that shows rules out a `frameset`.
-priv fn note_frameset(mut b: Builder, text: view str) {
-    if !b.frameset_ok { return }
+@inline priv fn note_frameset(mut b: Builder, text: view str) {
+    if b.frameset_ok { b.frameset_ok = shows_nothing(text) }
+}
+
+priv fn shows_nothing(text: view str) -> bool {
     let at: u64 = 0
     while at < text.len() {
-        if is_space(text.byte(at)) { at += 1 } else if text[at..].starts_with("\u{FFFD}") { at += 3 } else { b.frameset_ok = false; return }
+        if is_space(text.byte(at)) { at += 1 } else if text[at..].starts_with("\u{FFFD}") { at += 3 } else { return false }
     }
+    true
 }
 
 /// U+0000 is replaced in foreign content and dropped in HTML.
