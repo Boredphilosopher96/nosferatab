@@ -1,0 +1,460 @@
+/// The parser for XHTML, SVG and other XML documents, with the behavior of Blink's
+/// xml_document_parser.cc and the well-formedness rules that libxml2 enforces there. Unlike HTML, XML
+/// has no error recovery: the first mistake ends the document, and a box above it says what was wrong.
+namespace nt.html
+
+priv const XHTML_NS: str = "http://www.w3.org/1999/xhtml"
+
+/// Blink's kMaxXMLTreeDepth.
+priv const MAX_XML_DEPTH: u64 = 5_000
+/// The most text that entities of the document's own may add.
+priv const MAX_EXPANSION: u64 = 1_000_000
+/// What each use of an entity counts, since it moves the text behind it.
+priv const EXPANSION_COST: u64 = 100
+
+priv struct XmlOpen {
+    node: nt.base.NodeId
+    /// Where children go: the node, or the contents of a `template`.
+    into: nt.base.NodeId
+    /// The name as written, which the end tag must repeat.
+    tag: str
+    /// How many bindings were in force outside.
+    bindings: u64
+}
+
+priv struct Binding { prefix: str, uri: str }
+
+priv struct XmlEntity { name: str, value: str }
+
+priv struct XmlParser {
+    at: u64
+    root: nt.base.NodeId
+    open: Vec<XmlOpen>
+    bindings: Vec<Binding>
+    entities: Vec<XmlEntity>
+    expanded: u64
+    /// Whether the document type declares the names of HTML's entities.
+    has_html_entities: bool
+    seen_root: bool
+    seen_doctype: bool
+    /// Text that is not in the document yet.
+    text: str
+}
+
+priv fn new_xml(root: nt.base.NodeId) -> XmlParser {
+    XmlParser {
+        at: 0, root, open: [], bindings: [Binding { prefix: "xml", uri: "http://www.w3.org/XML/1998/namespace" }], entities: [], expanded: 0
+        has_html_entities: false, seen_root: false, seen_doctype: false, text: ""
+    }
+}
+
+/// Parses `text` below `root`, an empty document. Scripts are not handed out. Answers what was wrong
+/// first, which the document then also says, as in Chromium.
+pub fn parse_xml(mut sink: Sink, root: nt.base.NodeId, text: view str) -> Option<str> fails { nt.dom.Error } {
+    let buf = ""
+    let cr = false
+    push_lines(mut cr, text, mut buf)
+    let x = new_xml(root)
+    loop {
+        match xml_step(mut x, mut sink, mut buf)? {
+            .Script(_) => {}
+            .Done => { return .None }
+            .Wrong(why) => {
+                report_xml_error(mut x, mut sink, buf, why)?
+                return .Some(why)
+            }
+        }
+    }
+}
+
+priv enum XmlStep {
+    /// This script element is complete.
+    Script(nt.base.NodeId)
+    Done
+    Wrong(str)
+}
+
+/// Parses up to the end of the next script or of the document.
+priv fn xml_step(mut x: XmlParser, mut s: Sink, mut buf: str) -> XmlStep fails { nt.dom.Error } {
+    loop {
+        let b: [u8] = buf
+        let n = b.len()
+        if x.at >= n {
+            if x.open.len() > 0 {
+                flush_xml_text(mut x, mut s)?
+                return .Wrong("Premature end of data in tag ${xml_top(x)}")
+            }
+            if !x.seen_root { return .Wrong("Document is empty") }
+            return .Done
+        }
+        let c = b[x.at]
+        if c == '<' {
+            let next = if x.at + 1 < n { b[x.at + 1] } else { 0u8 }
+            if next == '/' {
+                flush_xml_text(mut x, mut s)?
+                let end = xml_name_end(b, x.at + 2)
+                let name = buf[x.at + 2..end].clone()
+                let close = skip_space(b, end)
+                if close >= n || b[close] != '>' { return .Wrong("expected '>'") }
+                let .Some(o) = (try x.open.pop()).ok() else { return .Wrong("Extra content at the end of the document") }
+                if o.tag != name {
+                    let tag = o.tag.clone()
+                    x.open.push(move o)
+                    return .Wrong("Opening and ending tag mismatch: $tag and $name")
+                }
+                x.at = close + 1
+                x.bindings.truncate(o.bindings)
+                if is_script_node(s, o.node) { return .Script(o.node) }
+            } else if next == '!' {
+                if xml_markup(mut x, mut s, buf)? is .Some(why) { return .Wrong(why) }
+            } else if next == '?' {
+                flush_xml_text(mut x, mut s)?
+                let end = xml_name_end(b, x.at + 2)
+                let .Some(close) = find_text(b, end, "?>") else { return .Wrong("PI ${buf[x.at + 2..end]} never end ...") }
+                let target = buf[x.at + 2..end].clone()
+                if target == "" { return .Wrong("xmlParsePI : no target name") }
+                if target.eq_ignore_ascii_case("xml") {
+                    if x.at != 0 || target != "xml" { return .Wrong("XML declaration allowed only at the start of the document") }
+                } else {
+                    let node = s.doc.create_instruction(s.names.intern(target), buf[skip_space(b, end)..std.num.max(close, skip_space(b, end))].clone())?
+                    s.doc.append(xml_parent(x), node)?
+                }
+                x.at = close + 2
+            } else {
+                flush_xml_text(mut x, mut s)?
+                if x.open.is_empty() && x.seen_root { return .Wrong("Extra content at the end of the document") }
+                match xml_start(mut x, mut s, buf)? {
+                    .Ok(script) => { if !script.is_none() { return .Script(script) } }
+                    .Err(why) => { return .Wrong(why) }
+                }
+            }
+        } else if x.open.is_empty() {
+            let end = skip_space(b, x.at)
+            if end == x.at { return .Wrong(if x.seen_root { "Extra content at the end of the document" } else { "Start tag expected, '<' not found" }) }
+            x.at = end
+        } else if c == '&' {
+            let own = xml_own_entity(x, buf, x.at)
+            if own is .Some((index, end)) {
+                // Its value can hold markup, so it is parsed in place of the reference.
+                let value = x.entities[index].value.clone()
+                x.expanded += value.len() + EXPANSION_COST
+                if x.expanded > MAX_EXPANSION { return .Wrong("Detected an entity reference loop") }
+                let rest = buf[end..].clone()
+                buf = "$value$rest"
+                x.at = 0
+            } else {
+                match xml_reference(x, b, x.at) {
+                    .Some((first, second, end)) => {
+                        push_reference(mut x.text, first, second)
+                        x.at = end
+                    }
+                    .None => { return .Wrong("Entity '${buf[x.at + 1..xml_name_end(b, x.at + 1)]}' not defined") }
+                }
+            }
+        } else {
+            let end = find_either(b, x.at, '<', '&')
+            x.text.push(buf[x.at..end])
+            x.at = end
+        }
+    }
+}
+
+/// A start tag. Answers the element if it is a script that ends at once.
+priv fn xml_start(mut x: XmlParser, mut s: Sink, buf: str) -> Result<nt.base.NodeId, str> fails { nt.dom.Error } {
+    let b: [u8] = buf
+    let n = b.len()
+    let end = xml_name_end(b, x.at + 1)
+    let tag = buf[x.at + 1..end].clone()
+    if tag == "" { return .Err("StartTag: invalid element name") }
+    if x.open.len() >= MAX_XML_DEPTH { return .Err("Excessive node nesting.") }
+    let outside = x.bindings.len()
+    let attrs: Vec<nt.dom.Attr> = []
+    let at = end
+    let empty = false
+    loop {
+        let next = skip_space(b, at)
+        if next >= n { return .Err("Couldn't find end of Start Tag $tag") }
+        if b[next] == '>' { at = next + 1; break }
+        if b[next] == '/' && next + 1 < n && b[next + 1] == '>' { at = next + 2; empty = true; break }
+        if next == at { return .Err("attributes construct error") }
+        let name_end = xml_name_end(b, next)
+        if name_end == next { return .Err("error parsing attribute name") }
+        let name = buf[next..name_end].clone()
+        let equals = skip_space(b, name_end)
+        if equals >= n || b[equals] != '=' { return .Err("Specification mandates value for attribute $name") }
+        let open = skip_space(b, equals + 1)
+        if open >= n || b[open] != '"' && b[open] != '\'' { return .Err("AttValue: \" or ' expected") }
+        let close = find(b, open + 1, b[open])
+        if close >= n { return .Err("AttValue: ' expected") }
+        let value = ""
+        if xml_value(mut x, buf[open + 1..close], 0, mut value) is .Some(why) { return .Err(why) }
+        at = close + 1
+        if name == "xmlns" { x.bindings.push(Binding { prefix: "", uri: value.clone() }) }
+        else if name.starts_with("xmlns:") { x.bindings.push(Binding { prefix: name[6..].clone(), uri: value.clone() }) }
+        let atom = s.names.intern(name)
+        if has_attr(attrs, atom) { return .Err("Attribute $name redefined") }
+        attrs.push(nt.dom.Attr { name: atom, value: move value })
+    }
+    let colon = find(b[..end], x.at + 1, ':')
+    let is_prefixed = colon < end
+    let prefix = if is_prefixed { buf[x.at + 1..colon].clone() } else { "" }
+    let local = if is_prefixed { buf[colon + 1..end].clone() } else { tag.clone() }
+    let uri = ""
+    let known = !is_prefixed
+    for w in x.bindings { if w.prefix == prefix { uri = w.uri.clone(); known = true } }
+    if !known { return .Err("Namespace prefix $prefix on $local is not defined") }
+    let atom = s.names.intern(local)
+    let node = s.doc.create_element_with(mut s.names, atom, xml_ns(uri), move attrs)?
+    s.doc.append(xml_parent(x), node)?
+    x.seen_root = true
+    x.at = at
+    if empty {
+        x.bindings.truncate(outside)
+        return .Ok(if is_script_node(s, node) { node } else { nt.base.NodeId.none() })
+    }
+    let contents = s.doc.contents(node)
+    x.open.push(XmlOpen { node, into: if contents.is_none() { node } else { contents }, tag: move tag, bindings: outside })
+    .Ok(nt.base.NodeId.none())
+}
+
+/// Comments, CDATA sections and the document type.
+priv fn xml_markup(mut x: XmlParser, mut s: Sink, buf: str) -> Option<str> fails { nt.dom.Error } {
+    let b: [u8] = buf
+    if has_text(b, x.at, "<!--") {
+        flush_xml_text(mut x, mut s)?
+        let .Some(end) = find_text(b, x.at + 4, "--") else { return .Some("Comment not terminated") }
+        if end + 2 >= b.len() || b[end + 2] != '>' { return .Some("Double hyphen within comment") }
+        let node = s.doc.create_text(.Comment, buf[x.at + 4..end].clone())?
+        s.doc.append(xml_parent(x), node)?
+        x.at = end + 3
+        return .None
+    }
+    if has_text(b, x.at, "<![CDATA[") && !x.open.is_empty() {
+        flush_xml_text(mut x, mut s)?
+        let .Some(end) = find_text(b, x.at + 9, "]]>") else { return .Some("CData section not finished") }
+        x.text = buf[x.at + 9..end].clone()
+        flush_xml_text(mut x, mut s)?
+        x.at = end + 3
+        return .None
+    }
+    if !has_text(b, x.at, "<!DOCTYPE") || x.seen_root || x.seen_doctype { return .Some("StartTag: invalid element name") }
+    let from = skip_space(b, x.at + 9)
+    let name_end = xml_name_end(b, from)
+    if name_end == from { return .Some("xmlParseDocTypeDecl : no DOCTYPE name !") }
+    let at = name_end
+    let ids: Vec<str> = []
+    let is_public = false
+    loop {
+        at = skip_space(b, at)
+        if at >= b.len() { return .Some("DOCTYPE improperly terminated") }
+        match b[at] {
+            '>' => { break }
+            '"' | '\'' => {
+                let close = find(b, at + 1, b[at])
+                if close >= b.len() { return .Some("SystemLiteral \" or ' expected") }
+                ids.push(buf[at + 1..close].clone())
+                at = close + 1
+            }
+            '[' => {
+                let .Some(end) = xml_subset(mut x, buf, at + 1) else { return .Some("internal error: xmlParseInternalSubset") }
+                at = end
+            }
+            _ => {
+                if has_text(b, at, "PUBLIC") { is_public = true } else if !has_text(b, at, "SYSTEM") { return .Some("DOCTYPE improperly terminated") }
+                at += 6
+            }
+        }
+    }
+    let public_id = if is_public && ids.len() > 0 { ids[0].clone() } else { "" }
+    let system_id = if is_public { if ids.len() > 1 { ids[1].clone() } else { "" } } else if ids.len() > 0 { ids[0].clone() } else { "" }
+    x.has_html_entities = public_id.starts_with("-//W3C//DTD XHTML") || public_id.starts_with("-//W3C//DTD MathML") || public_id.starts_with("-//WAPFORUM//DTD XHTML")
+    let node = s.doc.create_doctype(s.names.intern(buf[from..name_end]), move public_id, move system_id)?
+    s.doc.append(x.root, node)?
+    x.seen_doctype = true
+    x.at = at + 1
+    .None
+}
+
+/// The declarations between brackets in a document type. Only entities with a value have an effect.
+priv fn xml_subset(mut x: XmlParser, buf: str, from: u64) -> Option<u64> {
+    let b: [u8] = buf
+    let at = from
+    while at < b.len() {
+        if b[at] == ']' { return .Some(at + 1) }
+        if has_text(b, at, "<!--") { at = find_text(b, at + 4, "-->")? + 3 }
+        else if has_text(b, at, "<?") { at = find_text(b, at + 2, "?>")? + 2 }
+        else if b[at] == '<' {
+            let is_entity = has_text(b, at, "<!ENTITY")
+            let name_from = skip_space(b, at + 8)
+            let name_end = xml_name_end(b, name_from)
+            let is_first = true
+            at += 1
+            while at < b.len() && b[at] != '>' {
+                if b[at] == '"' || b[at] == '\'' {
+                    let close = find(b, at + 1, b[at])
+                    if close >= b.len() { return .None }
+                    if is_entity && is_first && name_end > name_from && skip_space(b, name_end) == at && x.entities.len() < 10_000 {
+                        x.entities.push(XmlEntity { name: buf[name_from..name_end].clone(), value: buf[at + 1..close].clone() })
+                    }
+                    is_first = false
+                    at = close
+                }
+                at += 1
+            }
+            at += 1
+        } else { at += 1 }
+    }
+    .None
+}
+
+/// Appends the value of an attribute, with its references resolved and its white space as spaces.
+priv fn xml_value(mut x: XmlParser, raw: view str, depth: u32, mut out: str) -> Option<str> {
+    let b: [u8] = raw
+    let at: u64 = 0
+    while at < b.len() {
+        match b[at] {
+            '<' => { return .Some("Unescaped '<' not allowed in attributes values") }
+            '&' => {
+                if xml_own_entity(x, raw, at) is .Some((index, end)) {
+                    let value = x.entities[index].value.clone()
+                    x.expanded += value.len() + EXPANSION_COST
+                    if depth > 20 || x.expanded > MAX_EXPANSION { return .Some("Detected an entity reference loop") }
+                    if xml_value(mut x, value, depth + 1, mut out) is .Some(why) { return .Some(why) }
+                    at = end
+                } else {
+                    let .Some((first, second, end)) = xml_reference(x, b, at) else { return .Some("Entity '${raw[at + 1..xml_name_end(b, at + 1)]}' not defined") }
+                    push_reference(mut out, first, second)
+                    at = end
+                }
+            }
+            '\t' | '\n' => { out.push(" "); at += 1 }
+            _ => {
+                let end = at
+                while end < b.len() && b[end] != '<' && b[end] != '&' && b[end] != '\t' && b[end] != '\n' { end += 1 }
+                out.push(raw[at..end])
+                at = end
+            }
+        }
+    }
+    .None
+}
+
+/// The entity of the document's own that the reference at `at` names, and where the reference ends.
+priv fn xml_own_entity(x: XmlParser, buf: view str, at: u64) -> Option<(u64, u64)> {
+    if x.entities.is_empty() { return .None }
+    let b: [u8] = buf
+    let end = xml_name_end(b, at + 1)
+    if end == at + 1 || end >= b.len() || b[end] != ';' { return .None }
+    for i in 0..x.entities.len() {
+        if x.entities[i].name == buf[at + 1..end] { return .Some((i, end + 1)) }
+    }
+    .None
+}
+
+/// A character reference, or an entity that needs no declaration here.
+priv fn xml_reference(x: XmlParser, b: [u8], at: u64) -> Option<(u32, u32, u64)> {
+    let is_known = x.has_html_entities || at + 1 < b.len() && b[at + 1] == '#'
+    for name in ["&amp;", "&lt;", "&gt;", "&quot;"] { if has_text(b, at, name) { is_known = true } }
+    if has_text(b, at, "&apos;") { return .Some((39, 0, at + 6)) }
+    if !is_known { return .None }
+    if read_reference(b, at, true, false) is .Found { first, second, end } {
+        if b[end - 1] == ';' { return .Some((first, second, end)) }
+    }
+    .None
+}
+
+/// Blink's XMLErrors::InsertErrorMessageBlock.
+priv fn report_xml_error(mut x: XmlParser, mut s: Sink, buf: str, why: view str) fails { nt.dom.Error } {
+    let line: u32 = 1
+    let column: u64 = 1
+    let b: [u8] = buf
+    for i in 0..std.num.min(x.at, b.len()) { if b[i] == '\n' { line += 1; column = 1 } else { column += 1 } }
+    let top = s.doc.node(x.root).first
+    while !top.is_none() && s.doc.kind(top) != .Element { top = s.doc.node(top).next }
+    if top.is_none() {
+        top = s.doc.create_element(nt.base.names.HTML, .Html)?
+        s.doc.append(x.root, top)?
+        let body = s.doc.create_element(nt.base.names.BODY, .Html)?
+        s.doc.append(top, body)?
+        top = body
+    } else if s.doc.node(top).ns == .Svg {
+        let html = s.doc.create_element(nt.base.names.HTML, .Html)?
+        let body = s.doc.create_element(nt.base.names.BODY, .Html)?
+        s.doc.append(html, body)?
+        s.doc.detach(top)
+        s.doc.append(x.root, html)?
+        s.doc.append(body, top)?
+        top = body
+    }
+    let box = xml_box(mut s, "parsererror", "display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black", "")?
+    let title = xml_box(mut s, "h3", "", "This page contains the following errors:")?
+    s.doc.append(box, title)?
+    let detail = xml_box(mut s, "div", "font-family:monospace;font-size:12px", "error on line $line at column $column: $why\n")?
+    s.doc.append(box, detail)?
+    let below = xml_box(mut s, "h3", "", "Below is a rendering of the page up to the first error.")?
+    s.doc.append(box, below)?
+    s.doc.insert(top, box, s.doc.node(top).first)?
+    x.open.clear()
+}
+
+priv fn xml_box(mut s: Sink, name: view str, style: view str, text: view str) -> nt.base.NodeId fails { nt.dom.Error } {
+    let attrs: Vec<nt.dom.Attr> = []
+    if style != "" { attrs.push(nt.dom.Attr { name: nt.base.names.STYLE, value: style.to_owned() }) }
+    let atom = s.names.intern(name)
+    let node = s.doc.create_element_with(mut s.names, atom, .Html, move attrs)?
+    if text != "" {
+        let t = s.doc.create_text(.Text, text.to_owned())?
+        s.doc.append(node, t)?
+    }
+    node
+}
+
+priv fn flush_xml_text(mut x: XmlParser, mut s: Sink) fails { nt.dom.Error } {
+    if x.text == "" { return }
+    let node = s.doc.create_text(.Text, std.mem.take(mut x.text))?
+    s.doc.append(xml_parent(x), node)?
+}
+
+priv fn xml_parent(x: XmlParser) -> nt.base.NodeId { if x.open.is_empty() { x.root } else { x.open[x.open.len() - 1].into } }
+
+priv fn xml_top(x: XmlParser) -> str { x.open[x.open.len() - 1].tag.clone() }
+
+priv fn is_script_node(s: Sink, n: nt.base.NodeId) -> bool {
+    let at = s.doc.node(n)
+    at.name == nt.base.names.SCRIPT && (at.ns == .Html || at.ns == .Svg)
+}
+
+/// The namespaces that mean something to the engine.
+priv fn xml_ns(uri: view str) -> nt.dom.Ns {
+    if uri == XHTML_NS { .Html } else if uri == "http://www.w3.org/2000/svg" { .Svg } else if uri == "http://www.w3.org/1998/Math/MathML" { .MathMl } else { .Other }
+}
+
+/// Where the name that starts at `from` ends. Letters outside of ASCII are all taken.
+priv fn xml_name_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() {
+        let c = b[at]
+        let is_first = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ':' || c >= 128
+        if !is_first && (at == from || !(c >= '0' && c <= '9' || c == '-' || c == '.')) { break }
+        at += 1
+    }
+    std.num.min(at, b.len())
+}
+
+priv fn has_text(b: [u8], at: u64, text: view str) -> bool {
+    let want: [u8] = std.bytes.of_str(text)
+    if at + want.len() > b.len() { return false }
+    for i in 0..want.len() { if b[at + i] != want[i] { return false } }
+    true
+}
+
+priv fn find_text(b: [u8], from: u64, text: view str) -> Option<u64> {
+    let first = std.bytes.of_str(text)[0]
+    let at = from
+    while at < b.len() {
+        at = find(b, at, first)
+        if at < b.len() && has_text(b, at, text) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
