@@ -37,12 +37,8 @@ struct Identity {
 struct Wrapper : Identity {
   v8::Global<v8::Object> handle;
   World *world;
-};
-struct Tree {
-  v8::Global<v8::Set> members;  // weak
-  World *world;
-  uint64_t root;
-  uint32_t size;
+  // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
+  Wrapper *next = this, *prev = this;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -100,7 +96,6 @@ struct World {
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<Wrapper *> nodes;  // by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
-  std::unordered_map<uint64_t, Tree *> trees;
 };
 struct Failure {
   v8::Global<Value> value;
@@ -122,8 +117,10 @@ struct Place { std::string url, function; };
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
-  std::unordered_map<uint64_t, Holders> object_holders, tree_holders;
-  std::vector<uint64_t> dead_objects, dead_trees;
+  std::vector<World *> worlds;
+  std::unordered_map<uint64_t, Holders> object_holders;
+  std::vector<uint64_t> dead_objects;
+  std::vector<nt_v8_node> dead_nodes;
   std::deque<Report> reports;
   std::deque<Import> imports;
 };
