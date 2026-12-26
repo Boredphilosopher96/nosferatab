@@ -5,22 +5,27 @@ namespace nt.paint
 @derive(Copy, Eq, Show)
 pub struct Waypoint { x: f64, y: f64, angle: f64 }
 
-/// How the path moves fragment `i`, whose transform origin is at `ox oy`. `None` without a path, or with one that
-/// names an element.
-priv fn motion_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, ox: f64, oy: f64) -> Option<nt.style.Matrix4> {
+/// How the path moves fragment `i`, whose transforms refer to `area`. `None` without a path.
+priv fn motion_of(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, area: [f32; 4]) -> Option<nt.style.PathStep> {
     let id = tree.fragments[i].style
     let v = rare_value(styles, id, nt.css.prop.OFFSET_PATH)?
-    let box: u16 = nt.css.kw.BORDER_BOX
-    let shape: Option<u64> = .None
-    for k in 0..part_count(v) {
-        match part(v, k) {
-            .Kw(w) => { box = w.raw }
-            .Func { .. } => { shape = .Some(k) }
-            _ => return .None
-        }
+    let to = way_of_element(page, styles, .Some(tree), id, v) ?? way_in_box(styles, tree, i, v)?
+    .Some(motion_to(styles, id, to, area))
+}
+
+/// The same for an element inside an `svg`, which has no box around it that a path could refer to.
+priv fn svg_motion_of(page: SvgPage, styles: nt.style.Styles, tree: Option<view nt.layout.Tree>, id: nt.base.StyleId, area: [f32; 4]) -> Option<nt.style.PathStep> {
+    let v = rare_value(styles, id, nt.css.prop.OFFSET_PATH)?
+    let to = Waypoint { x: 0.0, y: 0.0, angle: 0.0 }
+    if way_of_element(page, styles, tree, id, v) is .Some(w) { to = w } else {
+        // GetReferenceBox and GetOffsetFromContainingBox without a box.
+        let (shape, _) = path_parts(v)
+        if shape is .Some(k) { to = way_from(styles, id, part(v, k), at(0.0, 0.0), NO_RECT, 0.0)? }
     }
-    let r = tree.fragments[i].rect
-    let to = way_along(styles, tree, i, if shape is .Some(k) { .Some(part(v, k)) } else { .None }, box)?
+    .Some(motion_to(styles, id, to, area))
+}
+
+priv fn motion_to(styles: nt.style.Styles, id: nt.base.StyleId, to: Waypoint, area: [f32; 4]) -> nt.style.PathStep {
     let turn = to.angle
     let more = 0.0f64
     if styles.rare_of(id).get(nt.css.prop.OFFSET_ROTATE) is .Some(how) {
@@ -35,26 +40,67 @@ priv fn motion_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, ox: f64
         }
         if !follows { turn = 0.0 }
     }
-    let out = nt.style.moving(to.x - ox, to.y - oy, 0.0).then(nt.style.turning(0.0, 0.0, 1.0, turn + more))
+    let (ox, oy, _) = nt.style.origin_in(styles, id, area)
+    let back = (0.0f32, 0.0f32)
     if styles.rare_of(id).get(nt.css.prop.OFFSET_ANCHOR) is .Some(a) && !a.is_kw(nt.css.kw.AUTO) {
-        let (ax, ay, _) = position_in(styles, id, nt.css.prop.OFFSET_ANCHOR, r.w.to_f64().to_f32(), r.h.to_f64().to_f32())
-        out = out.then(nt.style.moving(ox - ax, oy - ay, 0.0))
+        let (ax, ay, _) = position_in(styles, id, nt.css.prop.OFFSET_ANCHOR, area[2], area[3])
+        back = ((ox - ax).to_f32() - area[0], (oy - ay).to_f32() - area[1])
     }
-    .Some(out)
+    nt.style.PathStep { to: ((to.x - ox).to_f32(), (to.y - oy).to_f32()), turn: turn + more, back }
 }
 
-/// The place on the path, from the corner of fragment `i`. Without a `shape` the path is the reference box itself.
-priv fn way_along(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, shape: Option<view nt.css.Value>, box: u16) -> Option<Waypoint> {
-    let id = tree.fragments[i].style
-    if shape is .Some(.Func { name, args }) && name.raw == nt.css.kw.PATH {
-        // This one alone counts from the box.
-        let .Path { path, .. } = basic_shape(name.raw, args, NO_RECT, .None, 1.0)? else { return .None }
-        let way = Trail.of(path, true)
-        let long = way.length.to_f64()
-        let d = distance_of(styles, id, long)
-        let is_closed = path.verbs.len() > 0 && path.verbs[path.verbs.len() - 1] == nt.svg.CLOSE
-        return .Some(way.at_length((if is_closed { wrapped(d, long) } else { std.num.clamp(d, 0.0, long) }).to_f32()))
+/// Which part of `offset-path` is a shape, and the name of the reference box.
+priv fn path_parts(v: nt.css.Value) -> (Option<u64>, u16) {
+    let box: u16 = nt.css.kw.BORDER_BOX
+    let shape: Option<u64> = .None
+    for k in 0..part_count(v) {
+        match part(v, k) {
+            .Kw(w) => { box = w.raw }
+            .Func { .. } => { shape = .Some(k) }
+            _ => {}
+        }
     }
+    (shape, box)
+}
+
+/// The place on a path that counts from the box itself: that of `path()` or of another element. `None` for others.
+priv fn way_of_element(page: SvgPage, styles: nt.style.Styles, tree: Option<view nt.layout.Tree>, id: nt.base.StyleId, v: nt.css.Value) -> Option<Waypoint> {
+    let path = nt.svg.Path.new()
+    match part(v, 0) {
+        .Url(u) => if !shape_named(page, styles, tree, u, mut path) { return .Some(Waypoint { x: 0.0, y: 0.0, angle: 0.0 }) }
+        .Func { name, args } => {
+            if name.raw != nt.css.kw.PATH { return .None }
+            let .Path { path: own, .. } = basic_shape(name.raw, args, NO_RECT, .None, styles.zoom_of(id))? else { return .None }
+            path = own
+        }
+        _ => return .None
+    }
+    let way = Trail.of(path, true)
+    let long = way.length.to_f64()
+    let d = distance_of(styles, id, long)
+    let is_closed = path.verbs.len() > 0 && !(path.verbs[path.verbs.len() - 1] is nt.svg.LINE | nt.svg.MOVE | nt.svg.QUAD | nt.svg.CUBIC | nt.svg.CONIC)
+    .Some(way.at_length((if is_closed { wrapped(d, long) } else { std.num.clamp(d, 0.0, long) }).to_f32()))
+}
+
+/// SVGGeometryElement::AsPath of the element that `url` names. False without such a shape.
+priv fn shape_named(page: SvgPage, styles: nt.style.Styles, tree: Option<view nt.layout.Tree>, url: view str, mut out: nt.svg.Path) -> bool {
+    let t = url.trim()
+    if !t.starts_with("#") { return false }
+    let .Some(name) = page.names.find(t[1..]) else { return false }
+    let n = nt.dom.ROOT
+    while !n.is_none() && !(page.doc.kind(n) == .Element && page.doc.id_name(n) == name) { n = page.doc.next_in(n, nt.dom.ROOT) }
+    if n.is_none() || page.doc.node(n).ns != .Svg || kind_of(page.doc.node(n).name) != .Shape { return false }
+    let id = styles.of(n)
+    if id == nt.style.HIDDEN || styles.box_of(id).display == .None { return false }
+    let (w, h) = if tree is .Some(t) { svg_view_size(page, styles, n, t) } else { (0.0f32, 0.0f32) }
+    shape_of(page, styles, n, page.doc.node(n).name, id, SvgSpace { w, h, to_box: nt.svg.IDENTITY, depth: 0 }, mut out)
+}
+
+/// The place on a path in the box around fragment `i`, from the corner of the fragment. Without a shape the path is
+/// the reference box itself.
+priv fn way_in_box(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, v: nt.css.Value) -> Option<Waypoint> {
+    let id = tree.fragments[i].style
+    let (shape, box) = path_parts(v)
     // GetReferenceBox and GetOffsetFromContainingBox.
     let (x, y) = (0.0f64, 0.0f64)
     let k = i
@@ -75,26 +121,30 @@ priv fn way_along(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, shape: 
     x -= around.x.to_f64()
     y -= around.y.to_f64()
     let r = RectF { x: 0.0, y: 0.0, w: around.w.to_f64().to_f32(), h: around.h.to_f64().to_f32() }
+    let to = if shape is .Some(k) {
+        let own = tree.fragments[i].rect
+        way_from(styles, id, part(v, k), at(x.to_f32(), y.to_f32()), r, own.w.max(own.h).to_f64().to_f32())?
+    } else {
+        let own = border_box(styles, f.style, nt.base.Rect { x: zero, y: zero, ..around }, nt.layout.ALL_EDGES).outer
+        way_on_shape(styles, id, .Round(if own.is_plain() { RRect { rect: r, radii: own.radii }.constrain() } else { own.around(r) }), false)
+    }
+    .Some(Waypoint { x: to.x - x, y: to.y - y, ..to })
+}
 
+/// The place on a shape within the reference box `r`, from the corner of that box. The element stands at `from` in
+/// there, and `widest` is its longer side.
+priv fn way_from(styles: nt.style.Styles, id: nt.base.StyleId, shape: nt.css.Value, from: PointF, r: RectF, widest: f32) -> Option<Waypoint> {
+    let .Func { name, args } = shape else { return .None }
     // GetStartingPointOfThePath.
     let start = at(r.w / 2.0, r.h / 2.0)
     if rare_value(styles, id, nt.css.prop.OFFSET_POSITION) is .Some(v) && !v.is_kw(nt.css.kw.NORMAL) {
-        if v.is_kw(nt.css.kw.AUTO) { start = at(x.to_f32(), y.to_f32()) } else {
+        if v.is_kw(nt.css.kw.AUTO) { start = from } else {
             let (sx, sy, _) = position_in(styles, id, nt.css.prop.OFFSET_POSITION, r.w, r.h)
             start = at(sx.to_f32(), sy.to_f32())
         }
     }
-    let to = Waypoint { x: 0.0, y: 0.0, angle: 0.0 }
-    if shape is .Some(.Func { name, args }) {
-        if name.raw == nt.css.kw.RAY {
-            let own = tree.fragments[i].rect
-            to = way_on_ray(styles, id, args, start, r, own.w.max(own.h).to_f64().to_f32())?
-        } else { to = way_on_shape(styles, id, basic_shape(name.raw, args, r, .Some(start), 1.0)?) }
-    } else {
-        let own = border_box(styles, f.style, nt.base.Rect { x: zero, y: zero, ..around }, nt.layout.ALL_EDGES).outer
-        to = way_on_shape(styles, id, .Round(if own.is_plain() { RRect { rect: r, radii: own.radii }.constrain() } else { own.around(r) }))
-    }
-    .Some(Waypoint { x: to.x - x, y: to.y - y, ..to })
+    if name.raw == nt.css.kw.RAY { return way_on_ray(styles, id, args, start, r, widest) }
+    .Some(way_on_shape(styles, id, basic_shape(name.raw, args, r, .Some(start), 1.0)?, name.raw is nt.css.kw.CIRCLE | nt.css.kw.ELLIPSE))
 }
 
 /// `offset-distance`.
@@ -109,8 +159,8 @@ priv fn wrapped(d: f64, long: f64) -> f64 {
     if rest < 0.0 { rest + long } else { rest }
 }
 
-/// CalculatePointAndTangentOnBasicShape.
-priv fn way_on_shape(styles: nt.style.Styles, id: nt.base.StyleId, shape: Shape) -> Waypoint {
+/// CalculatePointAndTangentOnBasicShape. A circle or ellipse starts at its right, a round box after its first corner.
+priv fn way_on_shape(styles: nt.style.Styles, id: nt.base.StyleId, shape: Shape, is_oval: bool) -> Waypoint {
     let path = nt.svg.Path.new()
     match shape {
         .Round(b) => {
@@ -118,7 +168,7 @@ priv fn way_on_shape(styles: nt.style.Styles, id: nt.base.StyleId, shape: Shape)
             let q = b.radii
             if !b.is_plain() { path = b.outline() }
             else if !b.is_rounded() { path.rect(r.x, r.y, r.w, r.h) }
-            else if q[0].x * 2.0 == r.w && q[0].y * 2.0 == r.h && q[2] == q[0] { path.oval(r.x, r.y, r.w, r.h) }
+            else if is_oval { path.oval(r.x, r.y, r.w, r.h) }
             else {
                 path.verbs.push(nt.svg.RRECT)
                 for n in [r.x, r.y, r.w, r.h, q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y] { path.coords.push(n) }
@@ -167,8 +217,10 @@ priv fn way_on_ray(styles: nt.style.Styles, id: nt.base.StyleId, args: [nt.css.V
 priv fn ray_length(size: u16, angle: f64, p: PointF, r: RectF) -> f32 {
     if size == nt.css.kw.SIDES {
         if p.x < 0.0 || p.y < 0.0 || p.x > r.w || p.y > r.h { return 0.0 }
-        let c = std.f64.cos(angle * std.f64.PI / HALF_TURN).to_f32()
-        let s = std.f64.sin(angle * std.f64.PI / HALF_TURN).to_f32()
+        // As a float, a right angle is a little wider than it should be, which picks the side.
+        let turned = (angle * std.f64.PI / HALF_TURN).to_f32().to_f64()
+        let c = std.f64.cos(turned).to_f32()
+        let s = std.f64.sin(turned).to_f32()
         let down = if c >= 0.0 { p.y } else { r.h - p.y }
         let across = if s >= 0.0 { r.w - p.x } else { p.x }
         return if down * absf(s) > across * absf(c) { across / absf(s) } else { down / absf(c) }
