@@ -99,7 +99,7 @@ struct Interface {
   uint8_t type = 0;            // the `nodeType` of its nodes
   Method *construct = nullptr;
   std::vector<Method *> members;  // everything but the constructor and the traps
-  Method *traps[NT_V8_NAMED_KEYS + 1] = {};
+  Method *traps[NT_V8_INDEX_SET + 1] = {};
 };
 
 struct Slot {

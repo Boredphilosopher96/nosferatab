@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Checks the sandbox of a built nosferatab from outside: what must work inside it, what must not, and
-what it costs. It writes only below ./out and uses made-up files, no Keychain and no secrets.
+what it costs. On macOS, sign it with tools/sign-mac.sh first. It writes only below ./out
+and uses made-up files, no Keychain and no secrets.
 
     tools/check-sandbox.py out/nosferatab [--online]
 
 --online also opens https://example.com, for the certificate check inside the sandbox.
 """
-import hashlib, json, os, pathlib, shutil, statistics, subprocess, sys, threading, time
+import hashlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 program = os.path.abspath(sys.argv[1])
@@ -109,10 +110,15 @@ if "--online" in sys.argv:
     check("a public server's certificate is accepted", good, said)
 
 if is_mac:
-    # The loader prints this for a program that accepts orders from its environment. Those could also name
-    # a library to load.
-    r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
-    check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
+    # Only tools/sign-mac.sh closes the loader.
+    signature = subprocess.run(["codesign", "--display", "--verbose=4", program], capture_output=True, text=True).stderr
+    if re.search(r"flags=\S*\bruntime\b", signature):
+        # The loader prints this for a program that accepts orders from its environment. Those could also
+        # name a library to load.
+        r = subprocess.run([program, "--version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"}, capture_output=True, text=True)
+        check("the loader takes no orders from outside", r.returncode == 0 and "dyld" not in r.stderr, r.stderr[:200])
+    else:
+        check("the loader takes no orders from outside", False, "the program isn't signed for that; run tools/sign-mac.sh on it first")
     said, good = a.tool("open", url=str(outside / "private.html"))
     check("a file elsewhere stays closed", not good, said)
     said, good = a.tool("open", url="/private/etc/zshrc")
@@ -138,6 +144,15 @@ else:
 def capture(*flags, page="blank.html"):
     return subprocess.run([program, "capture", page, "--out", "shots", *flags], cwd=work, env={**os.environ, "PWD": str(work), "NOSFERATAB_HOME": str(home)}, capture_output=True, text=True)
 
+
+# Somebody who has no profile and no password, and set nothing.
+person = work / "person"
+person.mkdir()
+plain = {k: v for k, v in os.environ.items() if k not in ("NOSFERATAB_HOME", "XDG_DATA_HOME")} | {"PWD": str(work), "HOME": str(person)}
+r = subprocess.run([program, "capture", "blank.html", "--out", "shots"], cwd=work, env=plain, capture_output=True, text=True)
+check("without a profile it runs", r.returncode == 0, r.stderr)
+r = subprocess.run([program, "mcp"], cwd=work, env=plain, input="", capture_output=True, text=True)
+check("and leaves nothing among a person's own files", r.returncode == 0 and not list(person.iterdir()), f"{r.stderr} {list(person.rglob('*'))}")
 
 if is_mac:
     kept = list((home / "rules").iterdir())
