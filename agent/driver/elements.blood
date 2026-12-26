@@ -142,21 +142,48 @@ priv fn selects(mut p: nt.page.Page, n: nt.base.NodeId, selector: view str) -> b
     m.matches_any(q.set, 0, q.list, n) || m.gave_up
 }
 
+/// Says of every selector that it matches.
+fn rule_info(mut p: nt.page.Page, r: nt.style.MatchedRule) -> nt.proto.RuleInfo {
+    let selectors = if r.selector.is_empty() { Vec.new() } else { split_selectors(r.selector) }
+    let places: Vec<u32> = []
+    let at: u64 = 0
+    for s in selectors {
+        at += r.selector[at..].find(s) ?? 0
+        for end in [at, at + s.len()] {
+            let (line, column) = place_in(r.selector, (r.line, r.column), end)
+            places.push(line)
+            places.push(column)
+        }
+        at += s.len()
+    }
+    let is_written = r.origin == .Author || r.origin == .StyleAttribute
+    let declared: Vec<nt.proto.DeclInfo> = []
+    let off = if is_written { disabled(mut p.names, r.body, r.body_from) } else { Vec.new() }
+    let k: u64 = 0
+    for d in r.declared {
+        while k < off.len() && (off[k].line < d.line || off[k].line == d.line && off[k].column < d.column) {
+            declared.push(off[k].clone())
+            k += 1
+        }
+        declared.push(nt.proto.DeclInfo {
+            name: d.name.clone(), value: d.value.replace("__qem", "em").trim().clone(), important: d.important, valid: d.outcome != .Invalid, disabled: false
+            line: d.line, column: d.column, end_line: d.end.0, end_column: d.end.1, text: d.text.clone()
+        })
+    }
+    for d in off[k..] { declared.push(d.clone()) }
+    nt.proto.RuleInfo {
+        origin: match r.origin { .UserAgent => "user-agent", .Attributes => "attributes", .Author => if p.styles.is_by_tools(r.sheet ?? 0) { "inspector" } else { "author" }, .StyleAttribute => "inline" }
+        selectors: selectors.clone(), matches: [true for _ in selectors], places, within: r.within.clone(), sheet: if r.origin == .Author { r.sheet } else { .None }, line: r.line, column: r.column
+        body: if is_written { r.body.clone() } else { "" }, body_line: r.body_from.0, body_column: r.body_from.1, end_line: r.body_to.0, end_column: r.body_to.1, declared
+    }
+}
+
 priv fn style_level(mut p: nt.page.Page, n: nt.base.NodeId, pseudo: nt.style.Pseudo, name: view str) -> nt.proto.StyleLevel needs { nt.text.Shaper } {
     let rules: Vec<nt.proto.RuleInfo> = []
     for r in p.styles.matched_rules(p.doc, mut p.names, p.states, n, pseudo) {
-        let selectors = if r.selector.is_empty() { Vec.new() } else { split_selectors(r.selector) }
-        let matches: Vec<bool> = []
-        for s in selectors { matches.push(selectors.len() == 1 || selects(mut p, n, s)) }
-        rules.push(nt.proto.RuleInfo {
-            origin: match r.origin { .UserAgent => "user-agent", .Attributes => "attributes", .Author => "author", .StyleAttribute => "inline" }
-            selectors, matches, within: r.within.clone(), sheet: if r.origin == .Author { r.sheet } else { .None }, line: r.line, column: r.column
-            body: if r.origin == .Author || r.origin == .StyleAttribute { r.body.clone() } else { "" }, body_line: r.body_from.0, body_column: r.body_from.1, end_line: r.body_to.0, end_column: r.body_to.1
-            declared: [nt.proto.DeclInfo {
-                name: d.name.clone(), value: d.value.replace("__qem", "em").trim().clone(), important: d.important, valid: d.outcome != .Invalid
-                line: d.line, column: d.column, end_line: d.end.0, end_column: d.end.1, text: d.text.clone()
-            } for d in r.declared]
-        })
+        let info = rule_info(mut p, r)
+        for k in 0..info.selectors.len() { info.matches[k] = info.selectors.len() == 1 || selects(mut p, n, info.selectors[k]) }
+        rules.push(move info)
     }
     let h = p.doc.handle(n)
     nt.proto.StyleLevel { id: h.node.raw, generation: h.generation, pseudo: name.to_owned(), rules }
@@ -173,10 +200,15 @@ priv fn matched(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answer
     let n = element_at(mut p, target)?
     p.bring_to(.Layout)
     let levels: Vec<nt.proto.StyleLevel> = [style_level(mut p, n, .None, "")]
+    // An element without a `style` attribute can get one.
+    if !levels[0].rules.any({ r => r.origin == "inline" }) {
+        let text = (p.doc.attr(n, nt.base.names.STYLE) ?? "").to_owned()
+        levels[0].rules.push(rule_info(mut p, inline_rule(n, text)))
+    }
     for (pseudo, name) in [(nt.style.Pseudo.Before, "before"), (nt.style.Pseudo.After, "after"), (nt.style.Pseudo.Marker, "marker")] {
         let level = style_level(mut p, n, pseudo, name)
         // Those that only Blink's own sheet styles are of no interest.
-        if level.rules.any({ r => r.origin == "author" }) { levels.push(move level) }
+        if level.rules.any({ r => r.origin is "author" | "inspector" }) { levels.push(move level) }
     }
     let up = p.doc.node(n).parent
     while !up.is_none() && p.doc.kind(up) == .Element {
@@ -207,7 +239,7 @@ priv fn sheets(p: nt.page.Page) -> nt.proto.Answer {
         let is_style = !l.owner.is_none() && p.doc.node(l.owner).name == nt.base.names.STYLE
         let owner = if l.owner.is_none() { nt.base.NodeRef { node: nt.base.NodeId { raw: 0 }, generation: 0 } } else { p.doc.handle(l.owner) }
         out.push(nt.proto.SheetInfo {
-            sheet: l.row, url: if is_style { "" } else { l.url.clone() }, id: owner.node.raw, generation: owner.generation, bytes: l.bytes, lines: l.lines
+            sheet: l.serial, by_tools: l.by_tools, url: if is_style { "" } else { l.url.clone() }, id: owner.node.raw, generation: owner.generation, bytes: l.bytes, lines: l.lines
         })
     }
     .Sheets { sheets: out }
