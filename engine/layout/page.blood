@@ -1,7 +1,7 @@
 /// Layout of a whole page: boxes from the document, results from the boxes, fragments from the results.
 namespace nt.layout
 
-pub fn Tree.new() -> Tree { Tree { fragments: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], first_lines: [], margins: [], scrollers: [], fixed: [], stuck: [], ranks: [], anchored: [], follows_anchors: false, grids: [], foreign: [], track_ranges: [], track_sizes: [], changes: Changes.new() } }
+pub fn Tree.new() -> Tree { Tree { fragments: [], extents: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], first_lines: [], margins: [], scrollers: [], fixed: [], stuck: [], ranks: [], anchored: [], follows_anchors: false, grids: [], foreign: [], track_ranges: [], track_sizes: [], column_rules: [], changes: Changes.new() } }
 
 /// Lays a page out from nothing. See [[Kept.layout]].
 pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
@@ -10,7 +10,7 @@ pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.imag
 }
 
 /// Replaces the content of `tree`. Fragment 0 is the initial containing block: as big as the
-/// viewport, its node is the document, and its `scrollable` is the size of the whole page. Nothing is
+/// viewport, its node is the document, and what can be scrolled to in it is the size of the whole page. Nothing is
 /// scrolled yet, but sticky boxes are in their place. In `by_node`, 0 means no box for every node but
 /// the document. `styles` is written only to intern the styles of anonymous boxes. Goes on from the
 /// last layout where it can.
@@ -32,7 +32,8 @@ pub fn Kept.layout(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, im
         k.work.track_sizes.clear()
     }
     run(mut k.work, Reads { doc, images, viewport }, mut styles, mut k.boxes, mut tree)
-    k.finished(is_new)
+    k.finished(is_new, mut tree)
+    hand_over(mut k.work, mut tree)
     std.mem.swap(mut ledger, mut k.work.ledger)
     std.mem.swap(mut styles.text, mut k.work.text)
 }
@@ -53,6 +54,10 @@ priv fn run(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes
     if !is_plain || !patch(w, input, root, mut shown, mut tree) { flatten(w, input, root, mut shown, mut tree) }
     w.shown = move shown
     tree.place_sticky(styles)
+}
+
+/// The tree gets the lists that its fragments point into.
+priv fn hand_over(mut w: Work, mut tree: Tree) {
     tree.pieces = std.mem.take(mut w.pieces)
     tree.glyphs = std.mem.take(mut w.glyphs)
     tree.track_ranges = std.mem.take(mut w.track_ranges)
@@ -67,6 +72,8 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
     // Only what the last layout wrote, because removed nodes can leave many times more slots.
     for f in tree.fragments { if f.node.at() < tree.by_node.len() { tree.by_node[f.node.at()] = nt.base.FragmentId { raw: 0 } } }
     tree.fragments.clear()
+    tree.extents.clear()
+    tree.fragments.reserve(w.items.len())
     tree.letters.clear()
     tree.first_lines.clear()
     tree.scrollers.clear()
@@ -74,6 +81,7 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
     tree.stuck.clear()
     tree.anchored.clear()
     tree.tables.clear()
+    tree.column_rules.clear()
     tree.foreign.clear()
     tree.margins.clear()
     while tree.by_node.len() < input.doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) }
@@ -87,10 +95,11 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
             tree.tables.push(table_frame(w, input, item))
             tree.fragments[i].text = tree.tables.len().to_u32()
         }
+        if item.kind == .Box && !w.rules.is_empty() { keep_rules(w, results[i], i, mut tree) }
         w.list_margins(results[i], mut tree.margins)
         tree.fragments[i].first_child = tree.fragments.len().to_u32()
         for k in item.first_child..item.first_child + item.child_count {
-            let p = w.placed[k.to_u64()]
+            let p = w.child(k)
             if w.item(p.result).waiting.is_some() { continue }
             results.push(p.result)
             push_fragment(w, input, p.result, p.at, i.to_u32(), mut tree)
@@ -112,6 +121,9 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
             }
         }
         tree.fragments[i].child_count = tree.fragments.len().to_u32() - tree.fragments[i].first_child
+        if item.kind == .Box && input.styles.hides_content(tree.fragments[i].style) {
+            for k in tree.fragments[i].first_child.to_u64()..tree.fragments.len() { tree.fragments[k].edges |= HIDDEN }
+        }
         i += 1
     }
     find_scrollers(w, input, results, mut tree)
@@ -129,7 +141,7 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
         // Its own coordinates say nothing about where it is in the `svg`, which clips it.
         if tree.fragments[up].kind == .Image { continue }
         let ink = ink_around(input, tree, i, w.item(results[i]).box == taken)
-        tree.fragments[up].ink = joined(tree.fragments[up].ink, ink)
+        if tree.fragments[i].edges & HIDDEN == 0 { tree.set_ink(up, joined(tree.ink(up), ink)) }
     }
     tree.stuck.reverse()
     tree.letters.sort_by(|a, b| if a.node != b.node { a.node.raw.cmp(b.node.raw) } else { a.fragment.cmp(b.fragment) })
@@ -138,14 +150,14 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
 /// What fragment `i` paints, for the one around it. `is_open` if the page took over its `overflow`.
 fn ink_around(input: Input, tree: Tree, i: u64, is_open: bool) -> nt.base.Rect {
     let r = tree.fragments[i].rect
-    let ink = moved(tree.fragments[i].ink, r)
+    let ink = moved(tree.ink(i), r)
     if is_open || !is_box(tree.fragments[i].kind) { return ink }
-    let s = input.styles.box_of(tree.fragments[i].style)
-    if s.overflow_x != .Visible {
+    let (clip_x, clip_y) = input.styles.clip_axes(tree.fragments[i].style)
+    if clip_x {
         ink.x = r.x
         ink.w = r.w
     }
-    if s.overflow_y != .Visible {
+    if clip_y {
         ink.y = r.y
         ink.h = r.h
     }
@@ -178,7 +190,7 @@ priv fn push_fragment(w: Work, input: Input, result: ResultId, at: nt.base.Point
         tree.first_lines.push(FirstLineBox { fragment: id.raw, style, rect: nt.base.Rect { x: zero(), y: top, w: item.size.w, h: look.ascent.add(look.descent) } })
     }
     tree.fragments.push(Fragment {
-        rect: nt.base.Rect { x: at.x, y: at.y, ..own }, ink: own, scrollable: own, node: box.node, pseudo: box.pseudo
+        rect: nt.base.Rect { x: at.x, y: at.y, ..own }, node: box.node, pseudo: box.pseudo
         style: if is_line { own_style } else { style }, parent: nt.base.FragmentId { raw: parent }, first_child: 0, child_count: item.child_count
         order: item.box.raw, text: if is_line { 0 } else { item.text }, kind: item.kind, edges: item.edges
     })
