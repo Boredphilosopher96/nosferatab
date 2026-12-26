@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # The only way to merge a pull request. Run it on the pull request's branch with everything committed:
 #
-#   tools/merge.sh [--squash] [--mac-tested COMMIT] [--direct]
+#   tools/merge.sh [--squash] [--mac-tested COMMIT] [--direct | --queue]
+#
+# For now --direct is the default, because the queue doesn't start on GitHub yet. What follows describes
+# --queue.
 #
 # It pushes the branch, waits until its checks are green, puts the pull request in the merge queue (the
 # label "queue") and waits until it is merged or dropped. The queue is .github/workflows/queue.yml: it
@@ -27,11 +30,13 @@ export PATH="$HOME/.local/blood:$PATH"
 stop() { echo "merge: $*" >&2; exit 1; }
 say() { echo "merge: $*" >&2; }
 
-method=merge mac='' direct=''
+# The queue doesn't start on GitHub yet, so merge directly unless told otherwise.
+method=merge mac='' direct=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --squash) method=squash; shift ;;
     --direct) direct=1; shift ;;
+    --queue) direct=''; shift ;;
     --mac-tested) mac=${2:?name the commit that passed on the Mac}; shift 2 ;;
     *) stop "unknown option $1" ;;
   esac
