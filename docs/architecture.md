@@ -235,6 +235,7 @@ list dependencies.
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
 | 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
+| 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |

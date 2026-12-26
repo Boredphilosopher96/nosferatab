@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -42,6 +43,7 @@
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkImageFilters.h"
 #include "include/encode/SkPngEncoder.h"
+#include "include/pathops/SkPathOps.h"
 #include "include/utils/SkNoDrawCanvas.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
@@ -247,15 +249,16 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
 enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
-  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kReserved, kBackdrop,
+  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop,
   kImageTiles = 40, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20};
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4};
-enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kVerbs };
-constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4};
+enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
+constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4};
+constexpr uint32_t kShapeSharp = 1, kShapeEvenOdd = 2, kShapeStroke = 4;
 constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
     SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
@@ -295,10 +298,10 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks) {
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at++), op = head & 0xff;
     size_t n = head >> 8;
-    if (op == 0 || op == kReserved || op >= kOps || (op > kBackdrop && op < kImageTiles) || n > words - at) return false;
+    if (op == 0 || op >= kOps || (op > kBackdrop && op < kImageTiles) || n > words - at) return false;
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
-                op == kGradient || op == kFilterLayer || op == kBackdrop;
+                op == kGradient || op == kFilterLayer || op == kShape || op == kBackdrop;
     if (open ? n < kWords[op] : n != kWords[op]) return false;
     switch (op) {
       case kSave: depth++; break;
@@ -309,6 +312,10 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks) {
       case kGradient: if ((n - kWords[op]) % 5 || word(p, 18) > 2 || word(p, 20) >= std::size(kSpaces) || word(p, 21) > 3) return false; break;
       case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
       case kGlyphs: case kClipInk: case kShadowGlyphs: if ((n - kWords[op]) % 3) return false; break;
+      case kShape:
+        if (word(p, 6) > 2 || word(p, 7) > 2 || word(p, 10) % 2 || word(p, 10) > n - kWords[op]) return false;
+        if (!path_is_sound(p, kWords[op] + word(p, 10), n)) return false;
+        break;
       case kImage: if (word(p, 9) > 2) return false; break;
       case kImageTiles: if (word(p, 1) > 2) return false; break;
       case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
@@ -329,11 +336,12 @@ SkRRect rrect_at(const uint8_t *p, size_t i) {
   return r;
 }
 SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
+  std::optional<SkPath> before;
   SkPathBuilder b(rule == 1 ? SkPathFillType::kEvenOdd : rule == 2 ? SkPathFillType::kInverseWinding : SkPathFillType::kWinding);
   while (i < n) {
     uint32_t v = word(p, i++);
     float a[6];
-    if (v < kClose || v == kArc) memcpy(a, p + i * 4, kVerbWords[v] * 4);
+    if (v < kClose || v == kArc || v == kConic) memcpy(a, p + i * 4, kVerbWords[v] * 4);
     switch (v) {
       case kMove: b.moveTo(a[0], a[1]); break;
       case kLineTo: b.lineTo(a[0], a[1]); break;
@@ -342,10 +350,18 @@ SkPath path_at(const uint8_t *p, size_t i, size_t n, uint32_t rule) {
       case kArc: b.conicTo(a[0], a[1], a[2], a[3], SK_ScalarRoot2Over2); break;
       case kClose: b.close(); break;
       case kRect: b.addRect(rect_at(p, i), SkPathDirection::kCW, 0); break;
+      case kOval: b.addOval(rect_at(p, i), SkPathDirection::kCW, 1); break;
+      case kConic: b.conicTo(a[0], a[1], a[2], a[3], a[4]); break;
+      case kUnion:
+        if (before) before = ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
+        else before = b.detach();
+        b.setFillType(number(p, i) == 1 ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding);
+        break;
       default: b.addRRect(rrect_at(p, i), SkPathDirection::kCW, 0); break;
     }
     i += kVerbWords[v];
   }
+  if (before) return ::Op(*before, b.detach(), kUnion_SkPathOp).value_or(SkPath());
   return b.detach();
 }
 
@@ -394,6 +410,47 @@ void draw_stroke(SkCanvas &canvas, const SkPath &path, SkPaint p) {
   p.setPathEffect(nullptr);
   p.setStyle(SkPaint::kFill_Style);
   canvas.drawPath(outline.detach(), p);
+}
+void draw_shape(SkCanvas &canvas, const uint8_t *p, size_t n) {
+  uint32_t flags = word(p, 0), dashes = word(p, 10);
+  size_t at = 11 + dashes;
+  SkPath path = path_at(p, at, n, flags & kShapeEvenOdd ? 1 : 0);
+  SkPaint paint;
+  paint.setAntiAlias(!(flags & kShapeSharp));
+  paint.setColor4f({number(p, 1), number(p, 2), number(p, 3), number(p, 4)});
+  if (flags & kShapeStroke) {
+    paint.setStyle(SkPaint::kStroke_Style);
+    paint.setStrokeWidth(number(p, 5));
+    paint.setStrokeCap(static_cast<SkPaint::Cap>(word(p, 6)));
+    paint.setStrokeJoin(static_cast<SkPaint::Join>(word(p, 7)));
+    paint.setStrokeMiter(number(p, 8));
+    if (dashes) {
+      std::vector<float> dash(dashes);
+      memcpy(dash.data(), p + 11 * 4, dashes * 4);
+      paint.setPathEffect(SkDashPathEffect::Make({dash.data(), dash.size()}, number(p, 9)));
+    }
+  }
+  // Skia has its own ways to draw these two, which Blink uses.
+  bool alone = at < n && at + 1 + kVerbWords[word(p, at)] == n;
+  SkMatrix m = canvas.getTotalMatrix();
+  // Skia works out anew whether a path it has scaled is convex, and rounding can change the answer with
+  // the place on the page. These shapes scale without a path.
+  bool rounded = alone && (word(p, at) == kOval || word(p, at) == kRRect);
+  if (rounded && !(flags & kShapeStroke) && m.isScaleTranslate()) {
+    SkRRect r = word(p, at) == kOval ? SkRRect::MakeOval(rect_at(p, at + 1)) : rrect_at(p, at + 1);
+    if (std::optional<SkRRect> there = r.transform(m)) {
+      canvas.save();
+      canvas.resetMatrix();
+      if (there->isOval()) canvas.drawOval(there->rect(), paint);
+      else canvas.drawRRect(*there, paint);
+      canvas.restore();
+      return;
+    }
+  }
+  if (dashes) draw_stroke(canvas, path, paint);
+  else if (alone && word(p, at) == kRect) canvas.drawRect(rect_at(p, at + 1), paint);
+  else if (alone && word(p, at) == kOval) canvas.drawOval(rect_at(p, at + 1), paint);
+  else draw_stroke(canvas, path, paint);
 }
 SkClipOp clip_op(uint32_t flags) { return flags & 2 ? SkClipOp::kDifference : SkClipOp::kIntersect; }
 
@@ -641,6 +698,7 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       break;
     }
     case kShadowGlyphs: draw_glyph_shadow(canvas, p, n); break;
+    case kShape: draw_shape(canvas, p, n); break;
     case kGradient: draw_gradient(canvas, p, n); break;
     case kBackdrop: {
       // As SoftwareRenderer::GetBackdropFilterShader in Chromium's viz has it. Under a transform or at a
