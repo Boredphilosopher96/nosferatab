@@ -231,8 +231,8 @@ Said plainly, so that nobody relies on it:
 
 | Step | State |
 |---|---|
-| Vault format, stand-ins, one-time codes | Next |
-| Keeper process and guarded requests | |
+| Vault format, stand-ins, one-time codes | Built (`engine/vault`) |
+| Keeper process and guarded requests | Next |
 | `vault` commands, Keychain | |
 | `fill` with a secret, `sign_in` | |
 | Profiles | |
