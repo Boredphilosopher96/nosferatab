@@ -1,0 +1,417 @@
+/// Fragments that come and go in a tree that stays otherwise.
+///
+/// [[flatten]] puts fragments level by level, those of one parent after those of the parent before. So a
+/// box that comes or goes moves all that lies behind it, on its own level and on those below. But long
+/// stretches move by the same distance, and nothing in them changes except the numbers of parents and
+/// children. [[patch]] therefore only notes what comes and goes, in the old numbers, and the tree is put
+/// together at the end by moving the stretches in between.
+namespace nt.layout
+
+/// What the walk over the tree has to look at, in the order of the new fragments.
+@derive(Copy)
+enum Visit {
+    /// An old fragment with another result, by its old number.
+    Changed(u32)
+    /// A new one, by its row in `Splice.fresh`.
+    Fresh(u32)
+    /// Old ones that are gone: the first, and the one after the last.
+    Gone(u32, u32)
+}
+
+/// A new fragment. `before` is the old number that it comes before. `at` becomes its own number.
+/// `parent` is a row of `Splice.fresh`, or an old number if `is_in_old`.
+@derive(Copy)
+struct Fresh { result: ResultId, place: nt.base.Point, is_hidden: bool, before: u32, parent: u32, is_in_old: bool, first_child: u32, count: u32, at: u32 }
+
+/// `gone` old fragments from `at` on give way to `count` new ones, from the row `first` of `Splice.fresh` on.
+@derive(Copy)
+struct Exchange { at: u32, gone: u32, first: u32, count: u32 }
+
+/// Old fragments from `from` up to `to` that move by `by`.
+@derive(Copy)
+priv struct Shift { from: u64, to: u64, by: i64 }
+
+/// Old fragments whose parents all move by `parent`, and their children by `child`.
+@derive(Copy)
+priv struct Slide { all: Shift, parent: i32, child: i32 }
+
+/// From old fragment `from` on, up to the next of these, children move by `by`.
+@derive(Copy)
+priv struct ChildShift { from: u64, by: i64 }
+
+struct Splice {
+    visits: Vec<Visit>
+    fresh: Vec<Fresh>
+    /// By old number, since visits come in the order of the fragments and so do the children of each.
+    exchanges: Vec<Exchange>
+    /// Where the children of old fragments move by another distance than those before.
+    child_shifts: Vec<ChildShift>
+    /// How far children move after what was visited so far.
+    child_by: i64
+    /// Whether the page has boxes out of the flow.
+    has_positioned: bool
+    /// The new children of the fragment that is looked at.
+    now: Vec<Placed>
+    /// Rows to take out of `Tree.margins`, and those to add then.
+    old_margins: Vec<ItemMargins>
+    new_margins: Vec<ItemMargins>
+}
+
+fn Splice.new(has_positioned: bool) -> Splice {
+    Splice { has_positioned, visits: [.Changed(0)], fresh: [], exchanges: [], child_shifts: [], child_by: 0, now: [], old_margins: [], new_margins: [] }
+}
+
+/// How far to look for the next child that is in both lists.
+priv const LOOK_AHEAD: u64 = 8
+
+/// Lists the children that a result has in the tree.
+priv fn Splice.list_children(mut s: Splice, w: Work, input: Input, result: ResultId) {
+    s.now.clear()
+    let item = w.item(result)
+    for k in item.first_child..item.first_child + item.child_count {
+        let p = w.placed[k.to_u64()]
+        if !s.has_positioned || w.item(p.result).waiting.is_none() { s.now.push(p) }
+    }
+    if !s.has_positioned || !input.boxes.get(item.box).has(POSITIONED_BELOW) { return }
+    let (from, to) = w.positioned_in(result)
+    for k in from..to { s.now.push(w.positioned[k].placed) }
+}
+
+/// Whether an old fragment can stand for a child: it has the same box. What has no box is a line.
+@inline priv fn fits(w: Work, tree: Tree, p: Placed, at: u64) -> bool {
+    let item = w.item(p.result)
+    item.box.raw == tree.fragments[at].order && item.kind == tree.fragments[at].kind
+}
+
+/// Goes through the children of old fragment `at`, whose result is another one now. `false` if the tree
+/// has to be made from nothing.
+fn Splice.compare(mut s: Splice, w: Work, input: Input, at: u32, mut results: Vec<ResultId>, mut tree: Tree, mut changed: Vec<Before>) -> bool {
+    s.list_children(w, input, results[at.to_u64()])
+    let old = tree.fragments[at.to_u64()].first_child.to_u64()
+    let end = old + tree.fragments[at.to_u64()].child_count.to_u64()
+    let count = s.now.len()
+    let i: u64 = 0
+    while i < count || old < end {
+        if i < count && old < end && (s.now[i].result == results[old] || fits(w, tree, s.now[i], old)) {
+            if !patch_child(w, input, s.now[i], old, mut results, mut tree, mut s, mut changed) { return false }
+            i += 1
+            old += 1
+            continue
+        }
+        let (skipped, added) = if i == count { (end - old, 0u64) } else if old == end { (0u64, count - i) } else { s.next_in_both(w, input, tree, i, old, end) }
+        if skipped != 0 { s.leave_out(tree, old.to_u32(), (old + skipped).to_u32()) }
+        for k in i..i + added { if !s.add(w, input, s.now[k], (old + skipped).to_u32(), at, true) { return false } }
+        old += skipped
+        i += added
+    }
+    let had = tree.fragments[at.to_u64()].child_count
+    tree.fragments[at.to_u64()].child_count = count.to_u32()
+    s.shift_children(at + 1, count.to_i64() - had.to_i64())
+    true
+}
+
+/// How many old and how many new children to skip, when the ones at `old` and `i` have different boxes. Any
+/// answer gives the right tree, but one that finds more of the old children again leaves less to do.
+priv fn Splice.next_in_both(s: Splice, w: Work, input: Input, tree: Tree, i: u64, old: u64, end: u64) -> (u64, u64) {
+    for d in 1..LOOK_AHEAD + 1 {
+        if i + d < s.now.len() && fits(w, tree, s.now[i + d], old) { return (0, d) }
+        if old + d < end && fits(w, tree, s.now[i], old + d) { return (d, 0) }
+    }
+    let box = input.boxes.get(w.item(s.now[i].result).box)
+    if !box.node.is_none() && box.pseudo == .None && box.node.at() < tree.by_node.len() {
+        let at = tree.by_node[box.node.at()].raw.to_u64()
+        if at > old && at < end && fits(w, tree, s.now[i], at) { return (at - old, 0) }
+    }
+    (0, 1)
+}
+
+/// The children of old fragments from `from` on move by `by` more.
+priv fn Splice.shift_children(mut s: Splice, from: u32, by: i64) {
+    if by == 0 { return }
+    s.child_by += by
+    s.child_shifts.push(ChildShift { from: from.to_u64(), by: s.child_by })
+}
+
+priv fn Splice.leave_out(mut s: Splice, tree: Tree, from: u32, to: u32) {
+    let last = s.exchanges.len()
+    if last != 0 && s.exchanges[last - 1].at + s.exchanges[last - 1].gone == from { s.exchanges[last - 1].gone += to - from }
+    else { s.exchanges.push(Exchange { at: from, gone: to - from, first: s.fresh.len().to_u32(), count: 0 }) }
+    s.visits.push(.Gone(from, to))
+}
+
+/// `false` for what only [[flatten]] knows how to place.
+priv fn Splice.add(mut s: Splice, w: Work, input: Input, p: Placed, before: u32, parent: u32, is_in_old: bool) -> bool {
+    let item = w.item(p.result)
+    if item.is_first || is_box(item.kind) && input.styles.box_of(input.boxes.get(item.box).style).position == .Sticky { return false }
+    let last = s.exchanges.len()
+    let row = s.fresh.len().to_u32()
+    if last != 0 && s.exchanges[last - 1].at + s.exchanges[last - 1].gone == before { s.exchanges[last - 1].count += 1 }
+    else { s.exchanges.push(Exchange { at: before, gone: 0, first: row, count: 1 }) }
+    s.fresh.push(Fresh { result: p.result, place: p.at, is_hidden: p.is_hidden, before, parent, is_in_old, first_child: 0, count: 0, at: 0 })
+    s.visits.push(.Fresh(row))
+    true
+}
+
+/// Where the children of old fragment `at` start, and those of the last one end.
+@inline priv fn children_from(tree: Tree, at: u32) -> u32 {
+    if at.to_u64() < tree.fragments.len() { tree.fragments[at.to_u64()].first_child } else { tree.fragments.len().to_u32() }
+}
+
+/// What was in fragments that are gone is gone too.
+fn Splice.go_below(mut s: Splice, tree: Tree, from: u32, to: u32) {
+    let first = children_from(tree, from)
+    let end = children_from(tree, to)
+    if first != end { s.leave_out(tree, first, end) }
+    s.shift_children(to, first.to_i64() - end.to_i64())
+}
+
+/// Everything in a new fragment is new.
+fn Splice.fill(mut s: Splice, w: Work, input: Input, tree: Tree, row: u32) -> bool {
+    let f = s.fresh[row.to_u64()]
+    s.list_children(w, input, f.result)
+    s.fresh[row.to_u64()].count = s.now.len().to_u32()
+    // They come after the children of all that lies before `f`.
+    let before = children_from(tree, f.before)
+    s.fresh[row.to_u64()].first_child = (before.to_i64() + s.child_by).to_u32()
+    for k in 0..s.now.len() { if !s.add(w, input, s.now[k], before, row, false) { return false } }
+    s.shift_children(f.before, s.now.len().to_i64())
+    true
+}
+
+/// The new number of an old fragment, `None` if it is gone.
+priv fn moved_to(shifts: [Shift], at: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = shifts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if shifts[middle].to <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == shifts.len() || shifts[low].from > at { return .None }
+    .Some((at.to_i64() + shifts[low].by).to_u64())
+}
+
+/// Puts the tree together. The numbers in `s.visits` become new ones.
+fn Splice.apply(mut s: Splice, w: Work, input: Input, mut results: Vec<ResultId>, mut tree: Tree) {
+    let before = tree.fragments.len()
+    let lost: Vec<nt.base.NodeId> = []
+    let has_tables = s.forget_gone(w, input, results, mut tree, mut lost)
+    let shifts: Vec<Shift> = []
+    let from: u64 = 0
+    let by: i64 = 0
+    for c in s.exchanges {
+        shifts.push(Shift { from, to: c.at.to_u64(), by })
+        for k in c.first..c.first + c.count { s.fresh[k.to_u64()].at = (c.at.to_i64() + by).to_u32() + k - c.first }
+        from = (c.at + c.gone).to_u64()
+        by += c.count.to_i64() - c.gone.to_i64()
+    }
+    shifts.push(Shift { from, to: before, by })
+    let after = (before.to_i64() + by).to_u64()
+    let slides = s.slides(shifts, tree)
+    for _ in before..after {
+        tree.fragments.push(tree.fragments[0])
+        results.push(ResultId.none())
+    }
+    // Those that move down go first to last and the others last to first, so none lands on one that
+    // still has to move.
+    for t in slides { if t.all.by <= 0 { move_down(t, mut results, mut tree) } }
+    let i = slides.len()
+    while i > 0 {
+        i -= 1
+        if slides[i].all.by > 0 { move_up(slides[i], mut results, mut tree) }
+    }
+    tree.fragments.truncate(after)
+    results.truncate(after)
+    s.place_fresh(w, input, shifts, mut results, mut tree)
+    if !lost.is_empty() { find_lost(lost, mut tree) }
+    if has_tables || tree.tables.len() != 0 && s.has_tables(w) { renumber_tables(mut tree) }
+    for x in mut tree.scrollers { x.fragment.raw = (moved_to(shifts, x.fragment.raw.to_u64()) ?? 0).to_u32() }
+    for i in 0..s.visits.len() {
+        match s.visits[i] {
+            .Changed(at) => { s.visits[i] = .Changed((moved_to(shifts, at.to_u64()) ?? 0).to_u32()) }
+            _ => {}
+        }
+    }
+    s.renew_lists(w, input, shifts, results, mut tree)
+}
+
+/// Takes what is gone out of the lists that go by node. Answers whether a table is gone. `lost` are the nodes
+/// that lost their first piece and may have others.
+priv fn Splice.forget_gone(mut s: Splice, w: Work, input: Input, results: Vec<ResultId>, mut tree: Tree, mut lost: Vec<nt.base.NodeId>) -> bool {
+    let has_tables = false
+    for c in s.exchanges {
+        for i in c.at..c.at + c.gone {
+            let f = tree.fragments[i.to_u64()]
+            if f.kind == .Box && f.text != 0 { has_tables = true }
+            if !w.margins.is_empty() { w.list_margins(results[i.to_u64()], mut s.old_margins) }
+            if f.node.is_none() || f.pseudo != .None || tree.by_node[f.node.at()].raw != i { continue }
+            tree.by_node[f.node.at()].raw = 0
+            if f.kind is .Inline | .Text && !input.boxes.of(f.node).is_none() && !s.is_block_gone(tree, i) { lost.push(f.node) }
+        }
+    }
+    has_tables
+}
+
+/// Whether the element whose lines hold old fragment `i` is gone. Then so are all pieces of the same node.
+priv fn Splice.is_block_gone(s: Splice, tree: Tree, i: u32) -> bool {
+    let at = tree.fragments[i.to_u64()].parent.raw
+    while at != 0 && (tree.fragments[at.to_u64()].kind != .Box || tree.fragments[at.to_u64()].node.is_none()) { at = tree.fragments[at.to_u64()].parent.raw }
+    let low: u64 = 0
+    let high = s.exchanges.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.exchanges[middle].at + s.exchanges[middle].gone <= at { low = middle + 1 } else { high = middle }
+    }
+    low < s.exchanges.len() && s.exchanges[low].at <= at
+}
+
+/// `Tree.margins` has at most one row for a node.
+fn Splice.renew_margins(mut s: Splice, mut tree: Tree) {
+    if !s.old_margins.is_empty() {
+        let is_gone: Vec<bool> = Vec.filled(tree.by_node.len(), false)
+        for m in s.old_margins { is_gone[m.node.at()] = true }
+        tree.margins.retain({ m => !is_gone[m.node.at()] })
+    }
+    tree.margins.append_copy(s.new_margins)
+}
+
+/// Cuts `shifts` where parents or children start to move by another distance.
+priv fn Splice.slides(s: Splice, shifts: [Shift], tree: Tree) -> Vec<Slide> {
+    let out: Vec<Slide> = []
+    // The shift of the parents, and the row after that of the children.
+    let p: u64 = 0
+    let c: u64 = 0
+    for m in shifts {
+        let from = m.from
+        while from < m.to {
+            // The page has no parent.
+            let parent = if from == 0 { 0u64 } else { tree.fragments[from].parent.raw.to_u64() }
+            while shifts[p].to <= parent { p += 1 }
+            while c < s.child_shifts.len() && s.child_shifts[c].from <= from { c += 1 }
+            let to = std.num.min(m.to, children_from(tree, shifts[p].to.to_u32()).to_u64())
+            if c < s.child_shifts.len() { to = std.num.min(to, s.child_shifts[c].from) }
+            let child = if c == 0 { 0i64 } else { s.child_shifts[c - 1].by }
+            out.push(Slide { all: Shift { from, to, by: m.by }, parent: shifts[p].by.to_i32(), child: child.to_i32() })
+            from = to
+        }
+    }
+    out
+}
+
+/// How many fragments to move at a time. They are still in the nearest cache then when they get their new
+/// numbers, and to read them again later would take longer than all that is done with them.
+priv const AT_ONCE: u64 = 64
+
+priv fn move_down(m: Slide, mut results: Vec<ResultId>, mut tree: Tree) {
+    if m.all.by == 0 && m.parent == 0 && m.child == 0 { return }
+    let from = m.all.from
+    while from < m.all.to {
+        let count = std.num.min(m.all.to - from, AT_ONCE)
+        tree.move_some(from, count, m)
+        from += count
+    }
+    if m.all.by != 0 { results.copy_within((m.all.from.to_i64() + m.all.by).to_u64(), m.all.from, m.all.to - m.all.from) }
+}
+
+priv fn move_up(m: Slide, mut results: Vec<ResultId>, mut tree: Tree) {
+    let to = m.all.to
+    while to > m.all.from {
+        let count = std.num.min(to - m.all.from, AT_ONCE)
+        to -= count
+        tree.move_some(to, count, m)
+    }
+    results.copy_within(m.all.from + m.all.by.to_u64(), m.all.from, m.all.to - m.all.from)
+}
+
+/// What to add with `wrapping_add` to move a number by `by`.
+priv fn to_wrap(by: i32) -> u32 { if by < 0 { 0u32.wrapping_sub((0 - by).to_u32()) } else { by.to_u32() } }
+
+priv fn Tree.move_some(mut t: Tree, from: u64, count: u64, m: Slide) {
+    let to = (from.to_i64() + m.all.by).to_u64()
+    if to != from { t.fragments.copy_within(to, from, count) }
+    let parent = to_wrap(m.parent)
+    let child = to_wrap(m.child)
+    for k in 0..count {
+        let i = if m.all.by > 0 { to + count - 1 - k } else { to + k }
+        t.fragments[i].parent.raw = t.fragments[i].parent.raw.wrapping_add(parent)
+        t.fragments[i].first_child = t.fragments[i].first_child.wrapping_add(child)
+        let node = t.fragments[i].node.at()
+        if node == 0 || t.fragments[i].pseudo != .None { continue }
+        // An element in several pieces is known by the first. A number in the list is an old one, or that of a
+        // piece before this one, which can't be that of `i` in the order in which they move.
+        if t.by_node[node].raw.to_u64() == i - to + from { t.by_node[node].raw = i.to_u32() }
+    }
+}
+
+priv fn Splice.place_fresh(mut s: Splice, w: Work, input: Input, shifts: [Shift], mut results: Vec<ResultId>, mut tree: Tree) {
+    for f in s.fresh {
+        let i = f.at.to_u64()
+        let made = fragment_of(w, input, f.result, f.place, 0)
+        made.parent.raw = if f.is_in_old { (moved_to(shifts, f.parent.to_u64()) ?? 0).to_u32() } else { s.fresh[f.parent.to_u64()].at }
+        made.first_child = f.first_child
+        made.child_count = f.count
+        if f.is_hidden { made.edges |= CUT_OFF }
+        if made.kind == .Box && made.text != 0 {
+            tree.tables.push(table_frame(w, input, w.item(f.result)))
+            made.text = tree.tables.len().to_u32()
+        }
+        results[i] = f.result
+        tree.fragments[i] = made
+        if !w.margins.is_empty() { w.list_margins(f.result, mut s.new_margins) }
+        if made.node.is_none() || made.pseudo != .None { continue }
+        let first = tree.by_node[made.node.at()].raw
+        if first == 0 || first > f.at { tree.by_node[made.node.at()].raw = f.at }
+    }
+}
+
+priv fn find_lost(lost: Vec<nt.base.NodeId>, mut tree: Tree) {
+    for n in lost { tree.by_node[n.at()].raw = 0 }
+    for i in 1..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if !f.node.is_none() && f.pseudo == .None && tree.by_node[f.node.at()].raw == 0 { tree.by_node[f.node.at()].raw = i.to_u32() }
+    }
+}
+
+priv fn Splice.has_tables(s: Splice, w: Work) -> bool {
+    for f in s.fresh { if w.item(f.result).kind == .Box && w.item(f.result).text != 0 { return true } }
+    false
+}
+
+/// Tables are listed in the order of their fragments.
+priv fn renumber_tables(mut tree: Tree) {
+    let old = std.mem.take(mut tree.tables)
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if f.kind != .Box || f.text == 0 { continue }
+        tree.tables.push(std.mem.replace(mut old[(f.text - 1).to_u64()], TableFrame { grid: f.rect, columns: [], borders: .None, column_lines: [], row_lines: [] }))
+        tree.fragments[i].text = tree.tables.len().to_u32()
+    }
+}
+
+/// Brings the lists that go by fragment up to date, but for new scroll containers. Those that are gone
+/// are at 0 in `Tree.scrollers`.
+priv fn Splice.renew_lists(s: Splice, w: Work, input: Input, shifts: [Shift], results: Vec<ResultId>, mut tree: Tree) {
+    // The page itself comes first.
+    let kept: u64 = 1
+    for i in 1..tree.scrollers.len() {
+        if tree.scrollers[i].fragment.raw == 0 { continue }
+        tree.scrollers[kept] = tree.scrollers[i]
+        kept += 1
+    }
+    tree.scrollers.truncate(kept)
+    let fixed: Vec<u32> = []
+    for i in tree.fixed { if moved_to(shifts, i.to_u64()) is .Some(to) { fixed.push(to.to_u32()) } }
+    let grids: Vec<UsedGrid> = []
+    for g in tree.grids { if moved_to(shifts, g.grid.to_u64()) is .Some(to) { grids.push(UsedGrid { grid: to.to_u32(), ..g }) } }
+    let had_grids = grids.len()
+    for f in s.fresh {
+        let made = tree.fragments[f.at.to_u64()]
+        if !is_box(made.kind) { continue }
+        let style = input.styles.box_of(made.style)
+        if made.parent.raw == 0 && style.position == .Fixed { fixed.push(f.at) }
+        if made.kind == .Box && !w.grids.is_empty() && style.display is .Grid | .InlineGrid && w.grid_of(f.result) is .Some(g) { grids.push(UsedGrid { grid: f.at, ..g }) }
+    }
+    fixed.sort_by(|a, b| b.cmp(a))
+    if grids.len() != had_grids { grids.sort_by(|a, b| a.grid.cmp(b.grid)) }
+    tree.fixed = move fixed
+    tree.grids = move grids
+}
