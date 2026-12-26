@@ -1,0 +1,784 @@
+/// HTML drag and drop with the mouse. After Blink's core/input/mouse_event_manager.cc (HandleDrag),
+/// core/input/event_handler.cc (UpdateDragAndDrop, CancelDragAndDrop, PerformDragAndDrop),
+/// core/page/drag_controller.cc and core/clipboard/data_transfer.cc. The sequences in the tests were
+/// recorded in Chromium.
+///
+/// A driver can take what is dragged and then says itself where it goes, as Playwright does. Then the
+/// mouse does nothing until the drag is over. Without that, the mouse drags.
+namespace nt.script
+
+// The bits of `effectAllowed`, as in the DevTools protocol.
+const COPY: u32 = 1
+const LINK: u32 = 2
+const MOVE: u32 = 16
+const EVERY: u32 = 19
+/// Nothing was said, which allows everything.
+const UNSET: u32 = 0xffff_ffff
+
+/// How far the mouse goes with the button down before a drag starts, in CSS px on either axis.
+priv const THRESHOLD: f64 = 4.0
+
+/// A place where something was dropped can't take more text than this.
+priv const DROP_MAX: u64 = 16_777_216
+
+priv fn effect_word(bits: u32) -> view str {
+    match bits {
+        0 => "none"
+        1 => "copy"
+        2 => "link"
+        3 => "copyLink"
+        16 => "move"
+        17 => "copyMove"
+        18 => "linkMove"
+        19 => "all"
+        _ => "uninitialized"
+    }
+}
+
+priv fn effect_bits(word: view str) -> Option<u32> {
+    for b in [0u32, COPY, LINK, COPY | LINK, MOVE, COPY | MOVE, LINK | MOVE, EVERY, UNSET] { if effect_word(b) == word { return .Some(b) } }
+    .None
+}
+
+/// What `preventDefault` on `dragover` means without a `dropEffect`. DefaultOperationForDrag.
+priv fn default_effect(allowed: u32) -> u32 {
+    if allowed & EVERY == EVERY { COPY } else if allowed & MOVE != 0 { MOVE } else if allowed & COPY != 0 { COPY } else { allowed & LINK }
+}
+
+/// A drag that is under way.
+pub struct Drag {
+    /// The node that the source's events go to, or none when what is dragged came from outside.
+    source: nt.base.NodeRef
+    /// The editable region around the source. It hears of the end when the source went with the text.
+    home: nt.base.NodeRef
+    /// The `DataTransfer` of the source.
+    transfer: Option<u32>
+    /// What targets get to see.
+    items: Vec<Clip>
+    allowed: u32
+    /// The element that the drag is over.
+    over: nt.base.NodeRef
+    is_over_page: bool
+    /// `dragenter` has just told, so the next `dragover` comes without `drag`.
+    has_told: bool
+    /// What a drop would do now, and whether a listener said so.
+    effect: u32
+    by_page: bool
+    /// A driver says where it goes.
+    is_led: bool
+    /// What an edit is inserting right now.
+    dropping: Vec<Clip>
+    /// Hand the next drag to the driver.
+    pub is_wanted: bool
+    /// A drag that the driver has not taken yet.
+    pub handed: Option<Handed>
+}
+
+/// What a driver gets of a drag that started.
+pub struct Handed { pub items: Vec<HandedItem>, pub allowed: u32 }
+
+/// `title` is a link's text, and `base` what addresses in markup are relative to.
+pub struct HandedItem { pub kind: str, pub text: str, pub title: str, pub base: str }
+
+pub fn Drag.new() -> Drag {
+    Drag {
+        source: no_node(), home: no_node(), transfer: .None, items: [], allowed: 0, over: no_node(), is_over_page: false, has_told: false
+        effect: 0, by_page: false, is_led: false, dropping: [], is_wanted: false, handed: .None
+    }
+}
+
+// The start
+
+/// Keeps in mind where the button went down. Answers whether that was on selected text, which then stays
+/// selected until the button goes up.
+priv fn hold_press(h: Host, m: Mouse) -> bool needs { nt.text.Shaper } {
+    h.page.with() { mut p =>
+        p.input.held = .None
+        if m.button != 0 || m.clicks > 1 { return false }
+        // With Shift held, the press changes the selection.
+        let on_text = m.modifiers & SHIFT == 0 && !selected_at(mut p, h, m.x, m.y).node.is_none()
+        p.input.held = .Some(nt.page.Held { x: m.x, y: m.y, modifiers: m.modifiers, on_text })
+        on_text
+    } ?? false
+}
+
+/// The button went up without a drag. A press on selected text puts the caret there only now.
+priv fn end_press(h: Host, target: nt.base.NodeRef, m: Mouse) needs { nt.text.Shaper } {
+    let held = h.page.with({ mut p => std.mem.replace(mut p.input.held, .None) })
+    if held is .Some(.Some(x)) && x.on_text { place_caret(h, target, Mouse { modifiers: 0, clicks: 1, ..m }) }
+}
+
+/// The field or the text node whose selected text is at a point, or none. FrameSelection::Contains.
+priv fn selected_at(mut p: nt.page.Page, h: Host, x: f64, y: f64) -> nt.base.NodeRef needs { nt.text.Shaper } {
+    let focus = p.states.focus
+    let in_field = !focus.is_none() && p.is_text_field(focus)
+    let picked = picked_ends(p, h)
+    let has_picked = picked is .Some(e) && e.anchor != e.focus
+    if !in_field && !has_picked { return no_node() }
+    let hit = p.element_at(x, y)
+    if hit.is_none() { return no_node() }
+    if in_field && p.doc.is_within_host(hit, focus) {
+        let s = p.selection_of(focus)
+        if s.from == s.to { return no_node() }
+        let at = p.text_offset_at(focus, x, y)
+        return if at >= s.from && at <= s.to { p.doc.handle(focus) } else { no_node() }
+    }
+    let .Some(ends) = picked else { return no_node() }
+    if !has_picked || p.host_around(hit).is_none() && keeps_selection(mut p, hit) { return no_node() }
+    let point = point_under(p, hit, x, y)
+    let (from, to) = ends.sorted(p)
+    if p.doc.compare_points(point, from) == .Some(-1) || p.doc.compare_points(point, to) == .Some(1) || !is_text(p, point.node) { return no_node() }
+    p.doc.handle(point.node)
+}
+
+/// The place in the text around `hit` that is nearest to a point of the window.
+priv fn point_under(p: nt.page.Page, hit: nt.base.NodeId, x: f64, y: f64) -> nt.dom.Point {
+    let host = p.host_around(hit)
+    let v = p.visible_text(if host.is_none() { p.block_around(hit, p.root_element()) } else { host })
+    let (at, _) = p.offset_under(v, p.text_lines(v), x, y)
+    p.text_point(v, at, .Before)
+}
+
+@derive(Copy, Eq)
+priv enum Dragged { Element, Link, Image, Text }
+
+/// What a drag from this point takes along, if anything. DragController::DraggableNode.
+priv fn draggable_at(mut p: nt.page.Page, h: Host, x: f64, y: f64) -> Option<(nt.base.NodeRef, Dragged)> needs { nt.text.Shaper } {
+    let hit = p.element_at(x, y)
+    if hit.is_none() { return .None }
+    let text = selected_at(mut p, h, x, y)
+    let on_text = if text.node.is_none() { Option<(nt.base.NodeRef, Dragged)>.None } else { Option.Some((text, Dragged.Text)) }
+    // Text that can be edited is there to be selected.
+    if on_text.is_none() && !p.host_around(hit).is_none() && p.is_text_at(x, y) { return .None }
+    let at = hit
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element {
+            let drags = p.resolved_value(at, .None, "-webkit-user-drag")
+            if drags != "none" {
+                if p.is_html(at, nt.base.names.IMG) && p.images.natural(p.doc.handle(at)).is_some() { return .Some((p.doc.handle(at), .Image)) }
+                if drags == "element" { return if on_text.is_some() { on_text } else { .Some((p.doc.handle(at), Dragged.Element)) } }
+                if is_link(p, at) { return .Some((p.doc.handle(at), .Link)) }
+            }
+        }
+        at = p.doc.parent_or_host(at)
+    }
+    on_text
+}
+
+/// Starts a drag once the mouse is far enough from where the button went down. Answers whether the move
+/// belongs to a drag, so that it selects nothing.
+priv fn start_drag(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
+    let found = h.page.with() { mut p =>
+        let .Some(held) = p.input.held else { return Option.None }
+        if p.input.silenced || p.input.buttons & 1 == 0 {
+            p.input.held = .None
+            return Option.None
+        }
+        let .Some(what) = draggable_at(mut p, h, held.x, held.y) else {
+            // Whatever a listener makes draggable later waits for the next press.
+            p.input.held = .None
+            return Option.None
+        }
+        let is_far = (m.x - held.x).abs() >= THRESHOLD || (m.y - held.y).abs() >= THRESHOLD
+        if is_far { p.input.held = .None }
+        Option.Some((held, what.0, what.1, is_far))
+    }
+    let .Some(.Some(f)) = found else { return false }
+    let (held, source, what, is_far) = f
+    if !is_far { return true }
+    let taken = h.page.with() { mut p =>
+        // A slider or a selection in a field doesn't go along.
+        p.input.dragged = no_node()
+        taken_along(mut p, h, source, what, held.on_text)
+    }
+    let .Some((items, title, home)) = move taken else { return true }
+    let given = Option.Some(move items)
+    let id = h.with_web() { mut w =>
+        let id = w.clipboard.open(std.mem.replace(mut given, .None) ?? [], .All)
+        let t = id.to_u64()
+        w.clipboard.transfers[t].is_drag = true
+        w.clipboard.transfers[t].is_pinned = true
+        w.clipboard.transfers[t].is_loose = true
+        id
+    }
+    let .Some(transfer) = id else { return true }
+    let at = At { x: held.x, y: held.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: held.modifiers }
+    let canceled = fire_drag(h, source, "dragstart", at, no_node(), transfer, true)
+    // The text of a password can be looked at here, but goes nowhere.
+    let is_secret = h.page.with({ mut p => p.doc.resolve(source) is .Some(n) && p.doc.input_type(n) == .Some(.Password) && what == .Text }) ?? true
+    if canceled || is_secret {
+        unpin(h, transfer, true)
+        return true
+    }
+    let base = h.page.with() { mut p =>
+        match what {
+            .Text => p.base_url.href()
+            .Link => if p.doc.resolve(source) is .Some(n) { address_of(p, n, nt.base.names.HREF) } else { "" }
+            _ => ""
+        }
+    } ?? ""
+    let led = h.with_web() { mut w =>
+        let t = transfer.to_u64()
+        let sent = as_sent(w.clipboard.transfers[t].items)
+        let items = for_targets(sent)
+        let allowed = w.clipboard.transfers[t].allowed
+        w.clipboard.transfers[t].access = .Types
+        let led = w.clipboard.drag.is_wanted
+        if led {
+            let shown: Vec<HandedItem> = []
+            for i in sent {
+                if i.is_file { continue }
+                let from = if i.kind != "text/html" { "" } else if base.is_empty() { "about:blank#blocked" } else { base }
+                shown.push(HandedItem { kind: i.kind.clone(), text: i.text.clone(), title: if i.kind == "text/uri-list" { title.clone() } else { "" }, base: from.clone() })
+            }
+            w.clipboard.drag.handed = .Some(Handed { items: move shown, allowed })
+        }
+        w.clipboard.drag.source = source
+        w.clipboard.drag.home = home
+        w.clipboard.drag.transfer = .Some(transfer)
+        w.clipboard.drag.items = move items
+        w.clipboard.drag.allowed = allowed & EVERY
+        w.clipboard.drag.over = no_node()
+        w.clipboard.drag.is_over_page = !led
+        w.clipboard.drag.has_told = false
+        w.clipboard.drag.effect = 0
+        w.clipboard.drag.by_page = false
+        w.clipboard.drag.is_led = led
+        led
+    } ?? false
+    lose_pointer(h)
+    if !led { for _ in 0..2 { drag_to(h, At { x: m.x, y: m.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: m.modifiers }) } }
+    true
+}
+
+/// The pointer is gone for the page while something is dragged. The mouse stays where it was.
+priv fn lose_pointer(h: Host) needs { Js } {
+    let lost = h.page.with() { mut p =>
+        p.input.buttons = 0
+        p.input.pressed = no_node()
+        p.input.pressed_button = -1
+        p.input.silenced = false
+        p.input.wants_capture = no_node()
+        p.input.is_dragging = true
+        p.input.is_away = true
+        let over = p.connected(p.input.captured) ?? p.connected(p.input.over) ?? nt.base.NodeId.none()
+        // What was under the pointer can be gone, and then what is around it hears of the end.
+        (ref_of(p, if over.is_none() { p.states.hover } else { over }), if over.is_none() { [] } else { path_below(p, over, nt.base.NodeId.none()) })
+    }
+    let .Some((target, left)) = move lost else { return }
+    let nowhere = At { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, buttons: 0, modifiers: 0 }
+    let _ = fire_at(h, as_target(target), "pointercancel", .Pointer, nowhere, 0, 0, .None, Init { cancelable: false, ..TRAVELS })
+    settle_capture(h, 0.0, 0.0, 0, 0)
+    if left.is_empty() { return }
+    let _ = fire_at(h, as_target(target), "pointerout", .Pointer, nowhere, 0, 0, .None, TRAVELS)
+    for n in left { let _ = fire_at(h, as_target(n), "pointerleave", .Pointer, nowhere, 0, 0, .None, Init { bubbles: false, cancelable: false, composed: false }) }
+}
+
+/// Tells elements that the pointer is back after a drag. Answers whether it had been away.
+priv fn return_pointer(h: Host, to: nt.base.NodeRef, at: At) -> bool needs { Js } {
+    let entered = h.page.with() { mut p =>
+        if !p.input.is_away { return Option.None }
+        p.input.is_away = false
+        Option.Some(path_below(p, to.node, nt.base.NodeId.none()))
+    }
+    let .Some(.Some(path)) = move entered else { return false }
+    let _ = fire_at(h, as_target(to), "pointerover", .Pointer, at, -1, 0, .None, TRAVELS)
+    for i in 0..path.len() {
+        let _ = fire_at(h, as_target(path[path.len() - 1 - i]), "pointerenter", .Pointer, at, -1, 0, .None, Init { bubbles: false, cancelable: false, composed: false })
+    }
+    true
+}
+
+/// What a drag of this kind takes along before a listener adds to it, the title of a link, and the
+/// editable region around it. DragController::PopulateDragDataTransfer.
+priv fn taken_along(mut p: nt.page.Page, h: Host, source: nt.base.NodeRef, what: Dragged, on_text: bool) -> (Vec<Clip>, str, nt.base.NodeRef) needs { nt.text.Shaper } {
+    let out: Vec<Clip> = []
+    let title = ""
+    let .Some(n) = p.connected(source) else { return (move out, title, no_node()) }
+    let home = ref_of(p, p.host_around(n))
+    let text = match what {
+        .Text | .Link => if p.is_text_field(n) { Option<(str, str)>.None } else { copied(mut p, h) }
+        _ => Option<(str, str)>.None
+    }
+    match what {
+        .Element => {}
+        .Text => {
+            if p.is_text_field(n) {
+                let s = p.selection_of(n)
+                let shown = p.doc.shown_text(n)
+                let to = shown.floor_char_boundary(std.num.min(s.to.to_u64(), shown.len()))
+                let chosen = shown[shown.floor_char_boundary(std.num.min(s.from.to_u64(), to))..to].clone()
+                if p.doc.input_type(n) == .Some(.Password) {
+                    let dots = ""
+                    for _ in chosen.chars() { dots.push("\u{2022}") }
+                    chosen = move dots
+                }
+                out.push(Clip { kind: "text/plain", text: move chosen })
+            }
+        }
+        .Link => {
+            let href = address_of(p, n, nt.base.names.HREF)
+            out.push(Clip { kind: "text/uri-list", text: href.clone() })
+            let given = p.doc.attr(n, p.names.find("title") ?? nt.base.Atom.none()) ?? ""
+            title = given.to_owned()
+            if title.is_empty() { title = p.visible_text(n).text.clone() }
+            if !on_text { text = .None }
+            if text.is_none() {
+                out.push(Clip { kind: "text/plain", text: href })
+                out.push(Clip { kind: "text/html", text: whole_markup(mut p, n) })
+            }
+        }
+        .Image => {
+            let src = address_of(p, n, nt.base.names.SRC)
+            let link = p.doc.node(n).parent
+            while !link.is_none() && !is_link(p, link) { link = p.doc.parent_or_host(link) }
+            out.push(Clip { kind: "text/uri-list", text: if link.is_none() { src.clone() } else { address_of(p, link, nt.base.names.HREF) } })
+            out.push(Clip { kind: image_type(src), text: "image", is_file: true })
+            out.push(Clip { kind: "text/html", text: whole_markup(mut p, n) })
+        }
+    }
+    if text is .Some(t) {
+        out.push(Clip { kind: "text/html", text: t.1.clone() })
+        out.push(Clip { kind: "text/plain", text: t.0.clone() })
+    }
+    (move out, title, home)
+}
+
+priv fn address_of(p: nt.page.Page, n: nt.base.NodeId, name: nt.base.Atom) -> str {
+    let given = p.doc.attr(n, name) ?? ""
+    match nt.net.Url.parse(given, .Some(p.base_url.clone())) { .Some(u) => u.href(), .None => given.to_owned() }
+}
+
+/// The element with everything in it, and with whole addresses.
+priv fn whole_markup(mut p: nt.page.Page, n: nt.base.NodeId) -> str {
+    let made = clone_tree(mut p, n, true)
+    if made.is_none() { return "" }
+    let at = made
+    while !at.is_none() {
+        for name in [nt.base.names.HREF, nt.base.names.SRC] {
+            if p.doc.kind(at) == .Element && p.doc.attr(at, name).is_some() {
+                let whole = address_of(p, at, name)
+                p.doc.set_attr(mut p.names, at, name, whole)
+            }
+        }
+        at = p.doc.next_in(at, made)
+    }
+    let html = nt.html.serialize(p.doc, p.names, made, false)
+    p.free_detached(made)
+    html
+}
+
+priv fn image_type(address: view str) -> str {
+    let end = address.find("?") ?? address.find("#") ?? address.len()
+    let path = address[0..end].lower()
+    if address.starts_with("data:") { return address[5..address.find(";") ?? address.find(",") ?? 5].clone() }
+    for (end, kind) in [(".jpg", "jpeg"), (".jpeg", "jpeg"), (".gif", "gif"), (".webp", "webp"), (".svg", "svg+xml"), (".avif", "avif")] {
+        if path.ends_with(end) { return "image/$kind" }
+    }
+    "image/png"
+}
+
+/// What leaves the page of all that the source set. Of a file that a script made, only the name does, as
+/// text. DataObject::ToWebDragData.
+priv fn as_sent(items: [Clip]) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    let has_text = items.any({ i => !i.is_file && i.kind == "text/plain" })
+    for i in items {
+        if !i.is_file || !i.text.contains("/") { out.push(Clip { kind: i.kind.clone(), text: i.text.clone(), is_file: i.is_file }) } else if !has_text {
+            let at = i.text.find("/") ?? 0
+            out.push(Clip { kind: "text/plain", text: i.text[at + 1..i.text.len()].clone() })
+            has_text = true
+        }
+    }
+    out
+}
+
+/// Text first, then addresses, markup, what scripts named themselves, and files. WebDragData keeps these apart.
+priv fn for_targets(items: [Clip]) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for rank in 0..5u32 {
+        for i in items {
+            let r: u32 = if i.is_file { 4 } else { match i.kind { "text/plain" => 0, "text/uri-list" => 1, "text/html" => 2, _ => 3 } }
+            if r == rank { out.push(Clip { kind: i.kind.clone(), text: i.text.clone(), is_file: i.is_file }) }
+        }
+    }
+    out
+}
+
+/// The drag needs this `DataTransfer` no longer. Scripts that keep it see it empty.
+priv fn unpin(h: Host, id: u32, is_empty: bool) {
+    let _ = h.with_web() { mut w =>
+        let t = id.to_u64()
+        w.clipboard.transfers[t].access = .Nothing
+        if is_empty { w.clipboard.transfers[t].items.clear() }
+        w.clipboard.transfers[t].is_pinned = false
+        if w.clipboard.transfers[t].is_loose { w.clipboard.release(id) }
+    }
+}
+
+// Events
+
+/// Fires an event that shows this `DataTransfer`, and says whether a listener canceled it.
+priv fn fire_drag(h: Host, target: nt.base.NodeRef, name: view str, at: At, related: nt.base.NodeRef, transfer: u32, cancelable: bool) -> bool needs { Js } {
+    let atom = find_name(h, name)
+    if h.page.with({ mut p => p.doc.resolve(target).is_some() }) != .Some(true) || h.realm({ mut r => r.events.is_heard(atom) }) != .Some(true) {
+        // Nobody else frees what no script has seen.
+        let _ = h.with_web({ mut w => if w.clipboard.transfers[transfer.to_u64()].is_loose || !w.clipboard.transfers[transfer.to_u64()].is_pinned { w.clipboard.release(transfer) } })
+        return false
+    }
+    let made = prepare_with(h, DRAG_EVENT, name, Init { bubbles: true, cancelable, composed: true })
+    let .Some(e) = made else { return false }
+    let _ = h.realm() { mut r =>
+        let (x, y) = (at.x.floor(), at.y.floor())
+        for pair in [(CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, x), (SCREEN_Y, y), (BUTTONS, at.buttons.to_f64())] {
+            if pair.1 != 0.0 { r.events.set_field(e.id, pair.0, .Number { number: pair.1 }) }
+        }
+        for pair in [(MOUSE_ALT, ALT), (MOUSE_CTRL, CTRL), (MOUSE_META, META), (MOUSE_SHIFT, SHIFT)] {
+            if at.modifiers & pair.1 != 0 { r.events.set_field(e.id, pair.0, .Bool { on: true }) }
+        }
+        r.events.set_field(e.id, VIEW, .Target { target: .Window })
+        if !related.node.is_none() { r.events.set_field(e.id, MOUSE_RELATED, .Target { target: as_target(related) }) }
+    }
+    let _ = h.with_web({ mut w => w.clipboard.transfers[transfer.to_u64()].is_loose = false })
+    let data = Js.object(main_world(h), ObjectRef { interface: DATA_TRANSFER, id: transfer })
+    hold_field(h, e, DRAG_EVENT, "dataTransfer", data)
+    let canceled = dispatch(h, e.id, as_target(target))
+    let _ = h.realm({ mut r => r.events.done(e.id) })
+    Js.drop_value(data)
+    Js.drop_value(e.wrapper)
+    canceled
+}
+
+/// Fires an event at a target. Answers `dropEffect` if a listener canceled the event.
+priv fn tell_target(h: Host, target: nt.base.NodeRef, name: view str, at: At, related: nt.base.NodeRef, shown: u32, effect: u32) -> Option<u32> needs { Js } {
+    let atom = find_name(h, name)
+    if h.realm({ mut r => r.events.is_heard(atom) }) != .Some(true) { return .None }
+    let reads = name == "drop"
+    let id = h.with_web() { mut w =>
+        let items = copy_clips(w.clipboard.drag.items)
+        let id = w.clipboard.open(move items, if reads { .Read } else { .Types })
+        w.clipboard.transfers[id.to_u64()].is_drag = true
+        w.clipboard.transfers[id.to_u64()].allowed = shown
+        w.clipboard.transfers[id.to_u64()].effect = effect
+        id
+    }
+    let .Some(transfer) = id else { return .None }
+    let canceled = fire_drag(h, target, name, at, related, transfer, name != "dragleave")
+    h.with_web() { mut w =>
+        let t = transfer.to_u64()
+        w.clipboard.transfers[t].access = .Nothing
+        w.clipboard.transfers[t].items.clear()
+        if canceled { Option.Some(w.clipboard.transfers[t].effect) } else { Option.None }
+    } ?? .None
+}
+
+/// Fires an event at the source, while it is on the page.
+priv fn tell_source(h: Host, name: view str, at: At) needs { Js } {
+    let found = h.with_web({ mut w => (w.clipboard.drag.source, w.clipboard.drag.home, w.clipboard.drag.transfer) })
+    let .Some((source, home, .Some(transfer))) = found else { return }
+    let to = h.page.with() { mut p =>
+        if p.connected(source).is_some() { source } else if name == "dragend" && p.connected(home).is_some() { home } else { no_node() }
+    } ?? no_node()
+    if !to.node.is_none() { let _ = fire_drag(h, to, name, at, no_node(), transfer, name != "dragend") }
+}
+
+// On the way
+
+/// Takes a mouse event while something is dragged, or says that nothing is.
+priv fn drag_takes(h: Host, m: Mouse) -> bool needs { Js, nt.text.Shaper } {
+    if h.page.with({ mut p => p.input.is_dragging }) != .Some(true) { return false }
+    if h.with_web({ mut w => w.clipboard.drag.is_led }) != .Some(false) { return true }
+    let at = At { x: m.x, y: m.y, dx: 0.0, dy: 0.0, buttons: 1, modifiers: m.modifiers }
+    match m.kind {
+        .Move => drag_to(h, at)
+        .Up if m.button == 0 => let_fall(h, at, At { buttons: 0, ..at }, UNSET)
+        _ => {}
+    }
+    true
+}
+
+/// Tells the page that the drag is at a point, and finds out what a drop would do there.
+priv fn drag_to(h: Host, at: At) needs { Js, nt.text.Shaper } {
+    let found = h.with_web({ mut w => (w.clipboard.drag.over, w.clipboard.drag.allowed, w.clipboard.drag.has_told) })
+    let .Some((old, allowed, has_told)) = found else { return }
+    let new = h.page.with({ mut p => { let n = p.element_at(at.x, at.y); ref_of(p, n) } }) ?? no_node()
+    let effect = default_effect(allowed)
+    // It is there before any listener hears of it, since one can start or end things.
+    let _ = h.with_web() { mut w =>
+        w.clipboard.drag.over = new
+        w.clipboard.drag.has_told = new != old && !new.node.is_none()
+        w.clipboard.drag.effect = 0
+        w.clipboard.drag.by_page = false
+    }
+    let said: Option<u32> = .None
+    if new != old {
+        if !new.node.is_none() {
+            tell_source(h, "drag", at)
+            said = tell_target(h, new, "dragenter", at, old, allowed, effect)
+        }
+        if !old.node.is_none() { let _ = tell_target(h, old, "dragleave", at, new, allowed, 0) }
+    } else if !new.node.is_none() {
+        if !has_told { tell_source(h, "drag", at) }
+        said = tell_target(h, new, "dragover", at, no_node(), allowed, effect)
+    }
+    let by_page = said.is_some()
+    let does = said ?? edit_effect(h, new, at)
+    let _ = h.with_web() { mut w =>
+        w.clipboard.drag.effect = does & allowed
+        w.clipboard.drag.by_page = by_page
+    }
+}
+
+/// Whether an element takes dropped text by itself.
+priv fn takes_text(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    if n.is_none() { return false }
+    if p.is_text_field(n) { return !p.is_disabled(n) && !is_read_only(p, n) }
+    !p.host_around(n).is_none()
+}
+
+/// Whether what is selected can be edited, so that dragging it moves it.
+priv fn is_selection_editable(h: Host) -> bool {
+    let (node, place) = typing_place(h)
+    match place {
+        .Field => h.page.with({ mut p => takes_text(p, node.node) }) ?? false
+        .Region => h.page.with({ mut p => !picked_region(p, h).is_none() }) ?? false
+        .Nowhere => false
+    }
+}
+
+/// What dropping text into a field or a region would do, and nothing elsewhere. DragController::
+/// TryDocumentDrag, CanProcessDrag and DragIsMove.
+priv fn edit_effect(h: Host, target: nt.base.NodeRef, at: At) -> u32 needs { nt.text.Shaper } {
+    let has_text = h.with_web({ mut w => w.clipboard.drag.items.any({ i => i.is_file || i.kind == "text/plain" || i.kind == "text/html" || i.kind == "text/uri-list" }) })
+    if has_text != .Some(true) { return 0 }
+    let is_ours = h.with_web({ mut w => w.clipboard.drag.transfer.is_some() }) == .Some(true)
+    let takes = h.page.with() { mut p =>
+        let .Some(n) = p.connected(target) else { return false }
+        // What is selected can't go into itself.
+        takes_text(p, n) && !(is_ours && !selected_at(mut p, h, at.x, at.y).node.is_none())
+    }
+    if takes != .Some(true) { return 0 }
+    if is_ours && at.modifiers & (ALT | CTRL) == 0 && is_selection_editable(h) { MOVE } else { COPY }
+}
+
+// The end
+
+/// Drops what is dragged, or gives up when nothing takes it here. `last` is the state after the button went
+/// up. `shown` is what `effectAllowed` tells the last target when everything is allowed.
+priv fn let_fall(h: Host, at: At, last: At, shown: u32) needs { Js, nt.text.Shaper } {
+    let found = h.with_web({ mut w => (w.clipboard.drag.over, w.clipboard.drag.allowed, w.clipboard.drag.effect, w.clipboard.drag.by_page) })
+    let .Some((over, allowed, effect, by_page)) = found else { return }
+    let word = if allowed == EVERY { shown } else { allowed }
+    if effect == 0 || over.node.is_none() {
+        if !over.node.is_none() {
+            tell_source(h, "drag", last)
+            let _ = tell_target(h, over, "dragleave", last, no_node(), word, 0)
+        }
+        return end_drag(h, last, 0)
+    }
+    let canceled = tell_target(h, over, "drop", at, no_node(), word, effect).is_some()
+    if !canceled && !by_page { drop_text(h, over, at, effect == MOVE) }
+    end_drag(h, last, effect)
+}
+
+/// The source hears how it ended, and the mouse is a mouse again.
+priv fn end_drag(h: Host, at: At, effect: u32) needs { Js, nt.text.Shaper } {
+    let transfer = h.with_web() { mut w =>
+        let t = w.clipboard.drag.transfer
+        if t is .Some(id) { w.clipboard.transfers[id.to_u64()].effect = effect }
+        t
+    } ?? .None
+    let _ = h.page.with() { mut p =>
+        if !p.input.is_dragging { return }
+        p.input.is_dragging = false
+        let hover = p.element_at(at.x, at.y)
+        p.set_states({ mut s =>
+            s.hover = hover
+            s.active = nt.base.NodeId.none()
+        })
+    }
+    tell_source(h, "dragend", at)
+    if transfer is .Some(id) { unpin(h, id, true) }
+    let _ = h.with_web() { mut w =>
+        // A listener can't have started another one, since that takes a mouse.
+        let is_wanted = w.clipboard.drag.is_wanted
+        w.clipboard.drag = Drag { is_wanted, ..Drag.new() }
+    }
+}
+
+// What a field or a region does with a drop
+
+/// Moves or copies the text to where it was dropped, and selects it there. DragController::ConcludeEditDrag.
+priv fn drop_text(h: Host, target: nt.base.NodeRef, at: At, moves: bool) needs { Js, nt.text.Shaper } {
+    let found = h.page.with() { mut p =>
+        let .Some(n) = p.connected(target) else { return Option.None }
+        if p.is_text_field(n) { return Option.Some((target, true, p.text_offset_at(n, at.x, at.y), 0u32)) }
+        let host = p.host_around(n)
+        if host.is_none() { return Option.None }
+        p.bring_to(.Paint)
+        // It stays right while the text goes away elsewhere.
+        let place = p.doc.add_range()
+        let point = point_under(p, n, at.x, at.y)
+        p.doc.set_range(place, point, point)
+        Option.Some((p.doc.handle(host), false, 0u32, place))
+    }
+    let .Some(.Some(f)) = found else { return }
+    let (node, is_field, offset, place) = f
+    let items = h.with_web({ mut w => copy_clips(w.clipboard.drag.items) }) ?? []
+    let text = text_in(items, "text/plain") ?? ""
+    let size: u64 = 0
+    for i in items { size += i.text.len() }
+    // Fields take only text, and a region also takes a link.
+    let is_empty = if is_field { text.is_empty() } else { !items.any({ i => !i.is_file && !i.text.is_empty() }) }
+    if !is_empty && size <= DROP_MAX {
+        let (from, kind) = typing_place(h)
+        if moves { offset = take_away(h, from, kind, node, offset) }
+        if h.page.with({ mut p => p.states.focus == node.node }) != .Some(true) {
+            let near = h.page.with({ mut p => { p.bring_to(.Paint); ref_of(p, p.focusable_around(p.connected(node) ?? nt.base.NodeId.none())) } }) ?? no_node()
+            if !near.node.is_none() { move_focus(h, near, .Mouse) }
+        }
+        let kept = h.with_web({ mut w => std.mem.replace(mut w.clipboard.drag.dropping, copy_clips(items)) }) ?? []
+        if is_field { fill_drop(h, node, offset, text) } else {
+            let ready = h.page.with() { mut p =>
+                let (point, _) = p.doc.range(place)
+                if p.connected(node) is .Some(host) && p.host_around(point.node) == host {
+                    choose(mut p, h, point, point)
+                    true
+                } else { false }
+            }
+            if ready == .Some(true) { edit_region(h, node, .Drop { moves }, text) }
+        }
+        let back = Option.Some(move kept)
+        let _ = h.with_web({ mut w => w.clipboard.drag.dropping = std.mem.replace(mut back, .None) ?? [] })
+    }
+    if !is_field { let _ = h.page.with({ mut p => p.doc.drop_range(place) }) }
+}
+
+/// Deletes the dragged text where it was. Answers where the drop goes now, which is further left when the
+/// text stood before it in the same field.
+priv fn take_away(h: Host, from: nt.base.NodeRef, kind: Place, to: nt.base.NodeRef, offset: u32) -> u32 needs { Js, nt.text.Shaper } {
+    match kind {
+        .Field => {
+            let before = h.page.with({ mut p => (p.selection_of(from.node), p.value_of(from.node).len()) })
+            edit_field(h, from, .TakeAway, "")
+            let after = h.page.with({ mut p => p.value_of(from.node).len() })
+            if before is .Some((s, was)) && after is .Some(is) && from == to && offset >= s.to { return offset - std.num.min(was.saturating_sub(is), offset.to_u64()).to_u32() }
+        }
+        .Region => edit_region(h, from, .TakeAway, "")
+        .Nowhere => {}
+    }
+    offset
+}
+
+priv fn fill_drop(h: Host, node: nt.base.NodeRef, offset: u32, text: view str) needs { Js } {
+    let ready = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return false }
+        if !p.is_text_field(n) { return false }
+        p.select(n, nt.dom.Selection.at(offset))
+        true
+    }
+    if ready != .Some(true) { return }
+    edit_field(h, node, .Drop { moves: false }, text)
+    let _ = h.page.with() { mut p =>
+        let .Some(n) = p.connected(node) else { return }
+        let end = p.selection_of(n)
+        // What was inserted stays selected.
+        if end.from == end.to && end.to > offset { p.select(n, nt.dom.Selection { from: offset, to: end.to, direction: .None }) }
+    }
+}
+
+/// The markup that a region takes from a drop, or nothing if plain text goes in.
+priv fn dropped_markup(items: [Clip]) -> str {
+    if text_in(items, "text/html") is .Some(html) && !html.is_empty() { return html }
+    let url = first_url(text_in(items, "text/uri-list") ?? "")
+    if url.is_empty() { return "" }
+    let text = text_in(items, "text/plain") ?? url
+    "<a href=\"${markup_safe(url)}\">${markup_safe(text)}</a>"
+}
+
+priv fn markup_safe(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
+
+/// Text that is copied into a region gets a space on each side where it would touch a word.
+/// ReplaceSelectionCommand::AddSpacesForSmartReplace. Answers which sides need one.
+priv fn needs_spaces(h: Host, p: nt.page.Page, host: nt.base.NodeId, at: nt.dom.Point) -> (bool, bool) {
+    let is_text_only = h.with_web() { mut w =>
+        text_in(w.clipboard.drag.dropping, "text/plain").is_some() && text_in(w.clipboard.drag.dropping, "text/uri-list").is_none()
+    }
+    if is_text_only != .Some(true) || p.is_plain_host(host) { return (false, false) }
+    let v = p.visible_text(host)
+    let i = p.offset_in(v, at).to_u64()
+    let before = i > 0 && !stands_alone(nt.text.unicode.char_before(v.text, i).c, true)
+    let after = i < v.text.len() && !stands_alone(nt.text.unicode.char_at(v.text, i).c, false)
+    (before, after)
+}
+
+/// Whether a character needs no space between itself and a word. IsCharacterSmartReplaceExempt.
+priv fn stands_alone(c: u32, is_before: bool) -> bool {
+    if is_blank(c) || c == '\r' { return true }
+    // Ideographs, kana and hangul.
+    if c >= 0x1100 && c <= 0x11ff || c >= 0x2e80 && c <= 0x319f || c >= 0x31f0 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7af || c >= 0xf900 && c <= 0xfaff || c >= 0x20000 && c <= 0x2fa1f { return true }
+    let signs = if is_before { "([\"'#$/-`{" } else { ")].,;:?'!\"%*-/}" }
+    for s in signs.chars() { if s == c { return true } }
+    false
+}
+
+/// Puts the spaces into parsed markup, inside its first and last text.
+priv fn space_nodes(mut p: nt.page.Page, root: nt.base.NodeId, needs: (bool, bool)) {
+    let (first, last) = (nt.base.NodeId.none(), nt.base.NodeId.none())
+    let at = p.doc.next_in(root, root)
+    while !at.is_none() {
+        if is_text(p, at) {
+            if first.is_none() { first = at }
+            last = at
+        }
+        at = p.doc.next_in(at, root)
+    }
+    if first.is_none() { return }
+    if needs.0 { p.doc.set_text(first, " ${p.doc.text(first)}") }
+    if needs.1 { p.doc.set_text(last, "${p.doc.text(last)} ") }
+}
+
+// What a driver does
+
+@derive(Copy, Eq, Show)
+pub enum LedDrag { Enter, Over, Drop, Cancel }
+
+/// Moves, drops or cancels a drag as `Input.dispatchDragEvent` does. `items` is what is dragged, also from
+/// outside of the page.
+pub fn lead_drag(h: Host, kind: LedDrag, x: f64, y: f64, modifiers: u32, move items: Vec<Clip>, allowed: u32) needs { Js, nt.text.Shaper } {
+    let given = Option.Some(move items)
+    let is_ours = false
+    let ready = h.with_web() { mut w =>
+        // The mouse has it.
+        if w.clipboard.drag.transfer.is_some() && !w.clipboard.drag.is_led { return false }
+        if kind == .Enter { w.clipboard.drag.is_over_page = true }
+        if kind == .Cancel {
+            // The button is still down.
+            is_ours = w.clipboard.drag.transfer.is_some()
+            return true
+        }
+        if !w.clipboard.drag.is_over_page { return false }
+        w.clipboard.drag.items = for_targets(std.mem.replace(mut given, .None) ?? [])
+        w.clipboard.drag.allowed = allowed & EVERY
+        true
+    }
+    if ready != .Some(true) { return }
+    let at = At { x, y, dx: 0.0, dy: 0.0, buttons: 0, modifiers }
+    match kind {
+        .Enter | .Over => drag_to(h, at)
+        .Drop => {
+            drag_to(h, at)
+            let_fall(h, at, At { modifiers: 0, ..at }, EVERY)
+        }
+        .Cancel => {
+            end_drag(h, At { modifiers: 0, ..at }, 0)
+            if is_ours { let _ = h.page.with({ mut p => p.input.buttons = 1 }) }
+        }
+    }
+}
+
+/// A drag that started since the last call, for the driver that asked for it.
+pub fn take_handed(h: Host) -> Option<Handed> { h.with_web({ mut w => std.mem.replace(mut w.clipboard.drag.handed, .None) }) ?? .None }
+
+/// Whether drags that start from now on are for the driver to lead.
+pub fn hand_over_drags(h: Host, on: bool) { let _ = h.with_web({ mut w => w.clipboard.drag.is_wanted = on }) }
