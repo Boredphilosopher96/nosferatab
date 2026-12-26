@@ -14,6 +14,8 @@ priv struct Open {
     images: view nt.image.Images
     /// Clip rows, outermost first. Each took one `save`.
     rows: Vec<u32>
+    /// `filter: url()` around the current place, and those within the outermost one that are done.
+    openings: Vec<Run> = []
     /// Clips below this one belong to the group around the current one and stay open.
     base: u64
     /// The transform that the group around the current clips begins with, and all that it includes.
@@ -54,7 +56,7 @@ pub fn paint_page(
     doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, mut styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
     viewport: nt.layout.Viewport, below: Option<nt.base.Color>, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
 ) needs { nt.text.Shaper } {
-    let map = HitMap.new(doc, styles, tree)
+    let map = HitMap.new(SvgPage.new(doc, names, states, viewport.size, images), styles, tree)
     paint_mapped(doc, names, states, mut styles, images, mut files, tree, viewport, below, mut map, mut list, mut ledger, marks, Highlights.none())
 }
 
@@ -67,7 +69,9 @@ pub fn paint_mapped(
     files.begin(viewport.dpr)
     map.plan.svgs = draw_svgs(SvgPage.new(doc, names, states, viewport.size, images), mut styles, mut files, tree, map.plan, mut ledger)
     map.plan.lights = move lights
-    map.plan.references = find_references(SvgPage.new(doc, names, states, viewport.size, images), mut styles, tree, map.plan, mut ledger, false)
+    let shown: Option<SvgFiles> = .Some(std.mem.replace(mut files, SvgFiles.new(files.key)))
+    map.plan.references = find_references(SvgPage.new(doc, names, states, viewport.size, images), mut styles, mut shown, tree, map.plan, mut ledger, false)
+    if shown is .Some(own) { files = move own }
     find_faces(mut map.plan, mut styles, viewport.dpr)
     if map.plan.has_insets { find_runs(mut map.plan, styles, tree) }
     paint_planned(doc, states, styles, images, mut files, tree, viewport, below, mut map.plan, mut list, mut ledger, marks)
@@ -170,10 +174,18 @@ priv fn clip_ground(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u
 }
 
 priv fn ground_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> Ground {
+    let g = plain_ground(styles, tree, p.places[i], i)
+    g.scrolled = scrolled_of(styles, tree, i, g.at)
+    if !is_transformed_at(p, styles, tree, i) { g.viewport = .Some(p.view) }
+    g
+}
+
+/// The same without what only some backgrounds need.
+priv fn plain_ground(styles: nt.style.Styles, tree: nt.layout.Tree, place: Place, i: u64) -> Ground {
     let id = tree.fragments[i].style
     let b = styles.border_of(id)
     let edges = tree.fragments[i].edges
-    let at = rect_at(p.places[i], tree.fragments[i].rect)
+    let at = rect_at(place, tree.fragments[i].rect)
     // The captions of a table lie outside its own box.
     if tree.fragments[i].kind == .Box && tree.fragments[i].text != 0 {
         let grid = tree.tables[(tree.fragments[i].text - 1).to_u64()].grid
@@ -184,8 +196,8 @@ priv fn ground_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64
         border: nt.style.Sides { top: kept(edges, 1, b.top.width), right: kept(edges, 2, b.right.width), bottom: kept(edges, 4, b.bottom.width), left: kept(edges, 8, b.left.width) }
         padding: padding_of(styles, tree, i)
         around: tree.fragments[tree.fragments[i].parent.raw.to_u64()].rect.w
-        root: .None, viewport: if is_transformed_at(p, styles, tree, i) { .None } else { .Some(p.view) }, scrolled: scrolled_of(styles, tree, i, at)
-        border_hides_nothing: tree.fragments[i].kind == .Inline || has_open_border(styles, id)
+        root: .None, viewport: .None
+        border_hides_nothing: tree.fragments[i].kind == .Inline || has_open_border(styles, id) || has_contour(styles, id)
     }
 }
 
@@ -301,7 +313,8 @@ priv fn move_clip(mut l: List, mut rows: Vec<u32>, base: u64, p: Plan, to: u32, 
                 l.plane(around, 1.0, p.dpr, PLANE_SNAPPED, [[left, top, 0.0], [right, top, 0.0], [right, bottom, 0.0], [left, bottom, 0.0]])
             }
             l.transform(flat(nt.style.moving(-at.x.to_f64(), -at.y.to_f64(), 0.0)))
-        } else { l.clip_rrect(p.clips[row.to_u64()].shape, CLIP_ANTIALIAS) }
+        } else if p.clips[row.to_u64()].contour != 0 { l.clip_to(p.contours[(p.clips[row.to_u64()].contour - 1).to_u64()].inside(), 0) }
+        else { l.clip_rrect(p.clips[row.to_u64()].shape, CLIP_ANTIALIAS) }
         rows.push(row)
     }
 }
@@ -327,7 +340,7 @@ priv fn paint_layer(
     }
     let layer = p.layers[row]
     let i = layer.fragment.to_u64()
-    let id = tree.fragments[i].style
+    let id = style_of_layer(layer, tree)
     let bare = layer.keeps_depth || rare_value(styles, id, nt.css.prop.BACKDROP_FILTER) is .Some(_)
     let filters = filters_of(styles, id)
     let clips = rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(_)
@@ -337,12 +350,56 @@ priv fn paint_layer(
     if bare || layer.matrix != 0 || layer.isolates || is_group(styles, id) || filters.len() > 0 || clips {
         let m = p.matrices[layer.matrix.to_u64()]
         let way: Way = if mixes { .Blends } else if bare { .Bare } else { .Shared }
-        start_chunk(mut l, mut open, p.places[i].space, layer.clip, m.bounds(filtered_ink(filters.view_of(), p.seen[i])), way)
+        start_chunk(mut l, mut open, p.places[i].space, layer.clip, m.bounds(filtered_ink(filters.view_of(), if layer.wraps.is_some() { ink_around(p, row, p.seen) } else { p.seen[i] })), way)
         open.splits = false
     }
     paint_whole_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
     open.splits = true
     open.is_fresh = true
+}
+
+/// What the block in a layer of an inline box draws on, from one row per fragment.
+priv fn ink_around(p: Plan, row: u64, all: Vec<RectF>) -> RectF {
+    let i = p.layers[row].fragment.to_u64()
+    p.matrices[p.layers[p.places[i].layer.to_u64()].matrix.to_u64()].bounds(all[i])
+}
+
+/// A block with the effects of an inline box around it.
+priv fn paint_wrapped(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, id: nt.base.StyleId, depth: u32
+) needs { nt.text.Shaper } {
+    let layer = p.layers[row]
+    let opacity = styles.paint_of(id).opacity
+    if opacity < 0.0004 { return }
+    let filters = filters_of(styles, id)
+    let is_grouped = layer.isolates || is_group(styles, id)
+    if !is_grouped && filters.is_empty() {
+        paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+        return
+    }
+    for property in [nt.css.prop.CLIP_PATH, nt.css.prop.MASK_IMAGE, nt.css.prop.BACKDROP_FILTER] {
+        if rare_value(styles, id, property) is .Some(_) { ledger.note(.Paint, .Visual, "paint.effect-on-inline", tree.fragments[layer.fragment.to_u64()].node) }
+    }
+    let base = open.base
+    let turn = open.turn
+    let outside = open.outside
+    let bounds = ink_around(p, row, p.inks)
+    switch_clip(mut l, mut open, p, layer.clip)
+    if is_grouped { l.layer(opacity, mix_of(styles, id), whole_px(filtered_ink(filters.view_of(), bounds))) }
+    if !filters.is_empty() { l.filter_layer(whole_px(bounds), filters.view_of()) }
+    open.turn = .None
+    open.base = open.rows.len()
+    open.outside = p.clips[layer.clip.to_u64()].depth
+    open.nested += 1
+    paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    open.nested -= 1
+    end_clips(mut l, mut open, p)
+    if !filters.is_empty() { l.restore() }
+    if is_grouped { l.restore() }
+    open.base = base
+    open.outside = outside
+    open.turn = turn
 }
 
 /// PaintLayerPainter::Paint. A layer that is not a stacking context has an empty list, because what
@@ -357,6 +414,10 @@ priv fn paint_whole_layer(
     }
     let layer = p.layers[row]
     let i = layer.fragment.to_u64()
+    if layer.wraps is .Some(id) {
+        paint_wrapped(mut l, mut open, mut ledger, doc, styles, tree, p, row, id, depth)
+        return
+    }
     let opacity = styles.paint_of(tree.fragments[i].style).opacity
     // PaintedOutputInvisible.
     if opacity < 0.0004 { return }
@@ -435,13 +496,25 @@ priv fn paint_whole_layer(
         switch_clip(mut l, mut open, p, layer.clip)
         l.save()
         cut_out(mut l, shape, layer.holds_plane)
+        if reference is .Some(r) { for (path, rule) in r.more { l.clip_shape(path, CLIP_ANTIALIAS | rule) } }
         // What comes before the first layer of the compositor is part of the page, where Skia does the clip.
         if layer.holds_plane && !layer.holds_scroller && shape is .Round(r) && !r.is_rounded() { soft = .Some(shape) }
         open.turn = .None
         open.base = open.rows.len()
         groups += 1
     }
+    // ClipPathMask: everything in the box is drawn aside, and then the picture of what stays.
+    let shaded: u32 = 0
+    if reference is .Some(r) && r.shade is .Some(_) {
+        switch_clip(mut l, mut open, p, layer.clip)
+        l.layer(1.0, BLEND_NORMAL, EVERYTHING)
+        open.turn = .None
+        open.base = open.rows.len()
+        groups += 1
+        shaded = groups
+    }
     if unknown { ledger.note(.Paint, .Visual, "paint.clip-path", node) }
+    let filters_around = open.openings.len()
     let holds_canvas = node == p.root && !node.is_none() && is_canvas_inside(styles, tree, p)
     let filters = filters_of(styles, id)
     let passes = if reference is .Some(r) { r.passes.len() } else { 0 }
@@ -474,7 +547,11 @@ priv fn paint_whole_layer(
     }
     if filters.len() + passes > 0 {
         switch_clip(mut l, mut open, p, if layer.cut != 0 { layer.cut } else { layer.clip })
-        if passes == 0 { l.filter_layer(whole_px(bounds), filters.view_of()) } else if reference is .Some(r) { start_passes(mut l, r.passes, whole_px(bounds)) }
+        let from = l.bytes.len()
+        if passes == 0 { l.filter_layer(whole_px(bounds), filters.view_of()) } else if reference is .Some(r) {
+            start_passes(mut l, r.passes, whole_px(bounds))
+            open.openings.push(Run { from, to: l.bytes.len() })
+        }
         open.turn = .None
         open.base = open.rows.len()
         groups += 1
@@ -497,11 +574,21 @@ priv fn paint_whole_layer(
         open.nested -= 1
         end_clips(mut l, mut open, p)
         if filters.len() + passes > 0 {
-            if passes == 0 { l.restore() } else if reference is .Some(r) { end_passes(mut l, r.passes) }
+            if passes == 0 { l.restore() } else if reference is .Some(r) {
+                end_passes(mut l, r.passes)
+                if filters_around == 0 {
+                    l.free_foreign(open.openings[0].from, open.openings.view_of())
+                    open.openings.clear()
+                }
+            }
             groups -= 1
         }
         if mask_of(styles, id) is .Some(all) { mask_layer(mut l, mut open, mut ledger, styles, tree, p, i, all, outside, reference) }
-        for _ in 0..groups { l.restore() }
+        while groups > 0 {
+            if groups == shaded && reference is .Some(r) && r.shade is .Some(s) { l.append(s) }
+            l.restore()
+            groups -= 1
+        }
         open.turned = turned
         open.base = base
         open.outside = outside_before
@@ -542,8 +629,12 @@ priv fn paint_behind(
     if reference is .Some(r) && !r.behind.is_empty() { to_page = r.to_page }
     let back = to_page.inverse() ?? nt.svg.IDENTITY
     let radii = shape.radii
-    let is_plain = to_page == nt.svg.IDENTITY && mask is .None
+    let is_plain = to_page == nt.svg.IDENTITY && mask is .None && shape.is_plain()
     if !is_plain { l.save() }
+    if !shape.is_plain() {
+        l.clip_rrect(shape, CLIP_ANTIALIAS)
+        radii = NO_RADII
+    }
     if to_page != nt.svg.IDENTITY {
         // The steps of an SVG filter count from the corner of the box.
         l.transform(matrix_from(to_page))
@@ -606,14 +697,16 @@ priv fn paint_in_layer(
     let i = p.layers[row].fragment.to_u64()
     let from = p.lists[row].to_u64()
     let end = p.lists[row + 1].to_u64()
-    paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, true, false, depth)
+    // Of a layer around another one for the same box, only that other one shows.
+    let own = p.places[i].layer.to_u64() == row
+    if own { paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, true, false, depth) }
     let k = from
     while k < end && p.layers[p.order[k].to_u64()].z < 0 {
         if p.layers[p.order[k].to_u64()].holds_plane { end_soft_clip(mut l, mut open, p) }
         paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, p.order[k].to_u64(), depth + 1)
         k += 1
     }
-    paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, false, true, depth)
+    if own { paint_own_part(mut l, mut open, mut ledger, doc, styles, tree, p, i, false, true, depth) }
     while k < end {
         if p.layers[p.order[k].to_u64()].holds_plane { end_soft_clip(mut l, mut open, p) }
         paint_layer(mut l, mut open, mut ledger, doc, styles, tree, p, p.order[k].to_u64(), depth + 1)
@@ -837,7 +930,7 @@ priv fn is_hidden_in(styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: 
         if all.x < own.x || all.y < own.y { return false }
         if all.x.add(all.w) > own.x.add(own.w) || all.y.add(all.h) > own.y.add(own.h) { continue }
         if box.appearance == .None && has_full_color(styles, id) && alpha(color_of(styles, id, styles.paint_of(id).background)) == 255
-            && !border_box(styles, id, own, nt.layout.ALL_EDGES).outer.is_rounded() { return true }
+            && !has_contour(styles, id) && !border_box(styles, id, own, nt.layout.ALL_EDGES).outer.is_rounded() { return true }
         if is_hidden_in(styles, tree, p, c, all, depth - 1) { return true }
     }
     false
@@ -1141,11 +1234,11 @@ priv fn paint_replaced(
         if paint_inset(mut l, mut open, styles, tree, p, i) { return }
         // A frame without a document is empty.
         if open.doc.node(node).name == nt.base.names.IFRAME { return }
-        if !is_canvas && !open.doc.shows_image(node) {
+        if !is_canvas && !open.doc.shows_image(node) && (open.doc.picture_attr(node).is_none() || picture_of(open.images, open.doc, styles, tree.fragments[i].style, node).is_none()) {
             ledger.note(.Paint, .Visual, "paint.replaced", node)
             return
         }
-        let picture = if tree.fragments[i].pseudo == .Alt { icon_of(open.images) } else if is_canvas { canvas_picture(open.images, open.doc, node) } else { picture_of(open.images, open.doc, node) }
+        let picture = if tree.fragments[i].pseudo == .Alt { icon_of(open.images) } else if is_canvas { canvas_picture(open.images, open.doc, node) } else { picture_of(open.images, open.doc, styles, tree.fragments[i].style, node) }
         if is_canvas && picture.is_none() { return }
         // A canvas is a layer of its own, which has no tiles.
         let is_layer = is_canvas && open.splits
@@ -1204,18 +1297,24 @@ priv fn paint_inset(mut l: List, mut open: Open, styles: nt.style.Styles, tree: 
     let at = RectF.from_px(content.pixel_snapped())
     if at.w <= 0.0 || at.h <= 0.0 { return true }
     switch_clip(mut l, mut open, p, p.places[i].clip)
+    let start = l.bytes.len()
     l.save()
     // Round corners cut off the document as they cut off a picture.
     let inner = border_box(styles, id, g.at, tree.fragments[i].edges).inner()
     if inner.is_rounded() { l.clip_rrect(inner, CLIP_ANTIALIAS) }
     l.clip_rect(at, CLIP_ANTIALIAS)
-    let bytes = l.insets[k].list.view_of()[0].bytes.clone()
+    let shown = List.new()
+    shown.append(l.insets[k].list.view_of()[0])
+    let is_foreign = l.insets[k].is_foreign
     l.save()
     let from = l.insets[k].from
     l.transform(Matrix { m: [1.0, 0.0, at.x.to_f64() - from.x.to_f64(), 0.0, 1.0, at.y.to_f64() - from.y.to_f64(), 0.0, 0.0, 1.0] })
-    l.bytes.push_bytes(bytes.view_of())
+    let row = l.foreign.len()
+    if is_foreign { l.foreign.push(Foreign { from: start, to: start }) }
+    l.append(shown)
     l.restore()
     l.restore()
+    if is_foreign { l.foreign[row].to = l.bytes.len() }
     true
 }
 

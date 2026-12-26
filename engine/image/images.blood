@@ -23,6 +23,11 @@ pub struct Image {
     pub info: Info
     /// Of an SVG file, which has no pixels: `info` says only the format then.
     pub vector: Option<Vector>
+    /// The rows of images that an SVG file brings along, which stay as long as it does.
+    parts: Vec<u32>
+    /// The row with the file, if this one shows only the part of it that `fragment` names.
+    whole: u32 = 0
+    fragment: str = ""
     /// The file until the raster layer has it.
     priv bytes: Vec<u8>
     /// It came from another site, which did not say that this page may read it.
@@ -100,17 +105,21 @@ pub struct Images {
     /// What was added, while the store is lent to another document.
     priv is_lent: bool = false
     priv added: Vec<u32> = []
+    /// Some row shows a part of a file.
+    priv has_parts: bool = false
 }
 
 /// A canvas that something was drawn on.
 @derive(Copy)
 pub struct Bitmap { pub node: nt.base.NodeRef, pub image: nt.base.ImageId, pub width: u32, pub height: u32 }
 
-/// More images than this in one page are treated as broken. Ids have 16 bits for the row.
-pub const MAX_IMAGES: u64 = 65_535
+/// More images than this in one page are treated as broken. Ids have 16 bits for the row and [[AS_STORED]].
+pub const MAX_IMAGES: u64 = 32_767
+/// Added to a row, or to an id, for the image without the turn that EXIF asks for.
+pub const AS_STORED: u32 = 0x8000
 
 priv fn no_info() -> Info { Info { format: .Png, width: 0, height: 0, orientation: 1, shown_width: 0, shown_height: 0 } }
-priv fn free_row() -> Image { Image { state: .Free, info: no_info(), vector: .None, bytes: [], is_foreign: false, is_sent: false, size: 0, key: 0, waiting: [] } }
+priv fn free_row() -> Image { Image { state: .Free, info: no_info(), vector: .None, parts: [], bytes: [], is_foreign: false, is_sent: false, size: 0, key: 0, waiting: [] } }
 
 pub fn Images.new(key: std.crypto.SipKey) -> Images {
     Images { hash_key: key, rows: [free_row()], by_url: std.SecureMap.with_key(key), by_node: std.SecureMap.with_key(key), free: [], unsent: [], bytes: 0, dropped: [], icon: .None, page: 0, dpr: 1.0, shape_boxes: false, bitmaps: [] }
@@ -120,24 +129,63 @@ priv fn node_key(n: nt.base.NodeRef) -> u64 { n.generation.to_u64() << 32 | n.no
 
 pub fn Image.natural(i: Image) -> Vector {
     if i.vector is .Some(v) { return v }
-    let (w, h) = i.info.natural()
+    size_in(i.info)
+}
+
+priv fn size_in(i: Info) -> Vector {
+    let (w, h) = i.natural()
     Vector { width: .Some(w.to_f64()), height: .Some(h.to_f64()), ratio: if w > 0 && h > 0 { w.to_f64() / h.to_f64() } else { 0.0 } }
 }
 
 /// The text of an SVG file.
-pub fn Images.file(s: Images, id: nt.base.ImageId) -> [u8] { s.rows[(id.raw & 0xffff).to_u64()].bytes.view_of() }
+pub fn Images.file(s: Images, id: nt.base.ImageId) -> [u8] {
+    let row = (id.raw & 0xffff).to_u64()
+    if s.rows[row].whole != 0 { row = s.rows[row].whole.to_u64() }
+    s.rows[row].bytes.view_of()
+}
 
-pub fn Images.get(s: Images, row: u32) -> view Image { s.rows[row.to_u64()] }
+/// The part of an SVG file that this image shows: what follows the `#` in its address, or nothing.
+pub fn Images.fragment(s: Images, id: nt.base.ImageId) -> view str { s.rows[(id.raw & 0xffff).to_u64()].fragment }
+
+
+pub fn Images.get(s: Images, row: u32) -> view Image { s.rows[(row & ~AS_STORED).to_u64()] }
+/// The row to show with `image-orientation: none`. How an image of another site is turned stays secret, so that
+/// one is always turned. StyleImage::ForceOrientationIfNecessary.
+pub fn Images.stored(s: Images, row: u32) -> u32 {
+    let i = s.rows[row.to_u64()]
+    if i.info.orientation == 1 || i.vector.is_some() || i.is_foreign { row } else { row | AS_STORED }
+}
+/// What is known of the image in `row`, which can be one of [[Images.stored]].
+pub fn Images.info(s: Images, row: u32) -> Info {
+    let i = s.get(row).info
+    if row & AS_STORED == 0 { i } else { Info { orientation: 1, ..i } }
+}
 /// Without the icon.
 pub fn Images.count(s: Images) -> u64 { s.rows.len() - 1 - s.free.len() - if s.icon.is_some() { 1u64 } else { 0 } }
 pub fn Images.id(s: Images, row: u32) -> nt.base.ImageId { nt.base.ImageId { raw: s.page.to_u32() << 16 | row } }
 
-/// The hash of a complete URL. The fragment doesn't matter, except inside SVG images.
-pub fn Images.key_of(s: Images, url: view str) -> u64 { s.hash_key.hash24(std.bytes.of_str(url[0..url.find("#") ?? url.len()])) }
+/// The hash of a complete URL. The fragment only matters where [[names_part]] says so.
+pub fn Images.key_of(s: Images, url: view str) -> u64 { if names_part(url) { s.hash_key.hash24(std.bytes.of_str(url)) } else { s.whole_key(url) } }
+
+/// The same for the file, whatever part of it the URL names.
+pub fn Images.whole_key(s: Images, url: view str) -> u64 { s.hash_key.hash24(std.bytes.of_str(without_fragment(url))) }
+
+priv fn without_fragment(url: view str) -> str { url[0..url.find("#") ?? url.len()] }
+
+/// Whether a URL is that of an SVG file, as far as it tells, and names a part of it. Such an image has a row of
+/// its own, next to that of the file.
+pub fn names_part(url: view str) -> bool {
+    let at = url.find("#") ?? return false
+    let file = url[..at]
+    at + 1 < url.len() && (file.ends_with(".svg") || file.contains(".svg?") || file.starts_with("data:image/svg"))
+}
 
 /// For the image of a mask, or of an element with `crossorigin`. Chromium asks for those as scripts ask for
 /// files of other sites, which can fail where a plain request doesn't, so the two don't share an answer.
 pub fn Images.mask_key(s: Images, url: view str) -> u64 { s.key_of(url) ^ 1 << 63 }
+
+/// For a file with an element that `filter` or `clip-path` names, which has to come from the page's own site.
+pub fn Images.reference_key(s: Images, url: view str) -> u64 { s.whole_key(url) ^ 1 << 61 }
 
 /// Like [[Images.mask_key]], for an element whose `crossorigin` also sends cookies.
 pub fn Images.signed_in_key(s: Images, url: view str) -> u64 { s.key_of(url) ^ 1 << 62 }
@@ -170,6 +218,39 @@ pub fn Images.add(mut s: Images, key: u64) -> Option<u32> {
 pub fn Images.postpone(mut s: Images, row: u32) { s.rows[row.to_u64()].state = .Wanted }
 /// The same row once somebody has.
 pub fn Images.begin(mut s: Images, row: u32) { s.rows[row.to_u64()].state = .Loading }
+
+/// Makes `row` the part of the file in `whole` that `url` names. See [[names_part]].
+pub fn Images.be_part(mut s: Images, row: u32, whole: u32, url: view str) {
+    let i = row.to_u64()
+    s.rows[i].whole = whole
+    s.rows[i].fragment = url[(url.find("#") ?? url.len() - 1) + 1..].clone()
+    s.rows[i].parts = [whole]
+    s.has_parts = true
+}
+
+/// The rows that show parts of the file in `whole`.
+pub fn Images.parts_of(s: Images, whole: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.has_parts { for i in 1..s.rows.len() { if s.rows[i].whole == whole { out.push(i.to_u32()) } } }
+    out
+}
+
+/// Gives `row` what is known of its file by now, and answers who waited for it. `vector` reads the size of the part.
+pub fn Images.settle_part(mut s: Images, row: u32, vector: |[u8], view str| -> Option<Vector>) -> Vec<nt.base.NodeRef> {
+    let i = row.to_u64()
+    let from = s.rows[i].whole.to_u64()
+    let state = s.rows[from].state
+    let size: Option<Vector> = .None
+    if state == .Ready {
+        if s.rows[from].vector.is_some() { size = vector(s.rows[from].bytes.view_of(), s.rows[i].fragment) }
+        if size.is_none() { state = .Broken }
+    }
+    s.rows[i].state = state
+    s.rows[i].is_foreign = s.rows[from].is_foreign
+    s.rows[i].info = s.rows[from].info
+    s.rows[i].vector = size
+    std.mem.take(mut s.rows[i].waiting)
+}
 
 /// Asks that `node` be in the answer of [[Images.arrived]].
 pub fn Images.wait(mut s: Images, row: u32, node: nt.base.NodeRef) {
@@ -220,6 +301,9 @@ pub fn Images.shown(s: Images, node: nt.base.NodeRef) -> Option<Shown> {
     match got { .Ok(v) => .Some(v), .Err(_) => .None }
 }
 
+/// Keeps `part` for as long as the SVG file in `row` is here.
+pub fn Images.hold(mut s: Images, row: u32, part: u32) { s.rows[row.to_u64()].parts.push(part) }
+
 /// Makes the icon for broken images ready to draw, for a screen of `dpr` px per CSS px.
 pub fn Images.need_icon(mut s: Images, dpr: f32) {
     if s.icon.is_some() { return }
@@ -232,6 +316,9 @@ pub fn Images.need_icon(mut s: Images, dpr: f32) {
 }
 pub fn Images.broken_icon(s: Images) -> Option<Shown> { s.icon }
 
+/// The size in pixels, or what an SVG file says.
+pub fn Images.natural_of(s: Images, row: u32) -> Vector { if row & AS_STORED == 0 { s.get(row).natural() } else { size_in(s.info(row)) } }
+
 /// Natural size of an element's image in CSS px, or `None` while there is no usable image. Only an SVG
 /// file can lack a side.
 pub fn Images.natural(s: Images, node: nt.base.NodeRef) -> Option<Vector> {
@@ -241,9 +328,8 @@ pub fn Images.natural(s: Images, node: nt.base.NodeRef) -> Option<Vector> {
 
 /// The same for an image that isn't an element's.
 pub fn Images.size_of(s: Images, v: Shown) -> Option<Vector> {
-    let image = s.rows[v.row.to_u64()]
-    if image.state != .Ready { return .None }
-    .Some(image.natural().at(v.density))
+    if s.get(v.row).state != .Ready { return .None }
+    .Some(s.natural_of(v.row).at(v.density))
 }
 
 /// Forgets elements that `is_alive` refuses and images that no element shows, no element waits for and
@@ -254,6 +340,13 @@ pub fn Images.sweep(mut s: Images, is_alive: |nt.base.NodeRef| -> bool, is_used:
     s.by_node.retain() { _k, v =>
         used[v.row.to_u64()] = true
         true
+    }
+    // The file of a part can have parts itself.
+    for _round in 0..2 {
+        for i in 1..s.rows.len() {
+            if s.rows[i].parts.is_empty() || !used[i] && !is_used(i.to_u32()) { continue }
+            for k in s.rows[i].parts { used[k.to_u64()] = true }
+        }
     }
     for i in 1..s.rows.len() {
         let state = s.rows[i].state
