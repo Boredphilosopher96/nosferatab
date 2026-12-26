@@ -1,7 +1,8 @@
 // Opens random pages whose HTML, CSS and scripts work on each other, and looks for what ends the browser:
 // a failed check, a report of AddressSanitizer, 10 s without an answer, or more than 2 GB of memory.
 //
-//   node tools/fuzz-pages/fuzz.mjs BROWSER [--seeds FROM:TO] [--minutes N] [--jobs N] [--out DIR]
+//   node tools/fuzz-pages/fuzz.mjs BROWSER [--seeds FROM:TO] [--minutes N] [--jobs N] [--out DIR] [--reach]
+//     --reach says at the end how many pages got a worker's answer, a loaded font and so on
 //   node tools/fuzz-pages/fuzz.mjs BROWSER --replay PAGE.html [--times N]     opens one page and says what happens
 //   node tools/fuzz-pages/fuzz.mjs BROWSER --shrink PAGE.html [--kind REGEXP]   writes PAGE.min.html
 //
@@ -17,7 +18,7 @@ import { dice, makePage } from './page.mjs'
 
 const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
   seeds: { type: 'string', default: '1:1000000' }, minutes: { type: 'string', default: '5' }, jobs: { type: 'string', default: '2' }, out: { type: 'string', default: '/tmp/fuzz-pages' },
-  replay: { type: 'string' }, shrink: { type: 'string' }, times: { type: 'string', default: '3' }, kind: { type: 'string' }, capture: { type: 'boolean' } } })
+  replay: { type: 'string' }, shrink: { type: 'string' }, times: { type: 'string', default: '3' }, kind: { type: 'string' }, capture: { type: 'boolean' }, reach: { type: 'boolean' } } })
 const EXE = positionals[0]
 mkdirSync(opt.out, { recursive: true })
 
@@ -28,16 +29,19 @@ async function members() {
   const expression = `(() => {
     const out = {}, skip = /^(constructor|reload|assign|replace|close|print|alert|confirm|prompt|then)$/, language = new Set(['Object', 'Function', 'Window'])
     for (const name of Object.getOwnPropertyNames(window)) {
+      // By name first: reading localStorage of about:blank is refused.
+      if (!/^[A-Z]/.test(name)) continue
       const face = window[name]
-      if (!/^[A-Z]/.test(name) || typeof face !== 'function' || !face.prototype || face.prototype[Symbol.toStringTag] !== name || /^(Promise|Map|Set|WeakMap|WeakSet|BigInt|Symbol|DataView|ArrayBuffer|Iterator|.*Stack|WeakRef|FinalizationRegistry|Location)$/.test(name)) continue
+      if (typeof face !== 'function' || !face.prototype || face.prototype[Symbol.toStringTag] !== name || /^(Promise|Map|Set|WeakMap|WeakSet|BigInt|Symbol|DataView|ArrayBuffer|Iterator|.*Stack|WeakRef|FinalizationRegistry|Location)$/.test(name)) continue
       const list = Object.entries(Object.getOwnPropertyDescriptors(face.prototype)).filter(([k]) => !skip.test(k) && !/^on/.test(k) && !/^[A-Z_]+$/.test(k))
         .map(([k, d]) => ({ name: k, how: typeof d.value === 'function' ? 'call' : d.set ? 'set' : 'get' }))
       if (list.length) out[name] = list
     }
     return out
   })()`
-  const { result } = await page.send('Runtime.evaluate', { expression, returnByValue: true })
+  const { result, exceptionDetails: failed } = await page.send('Runtime.evaluate', { expression, returnByValue: true })
   browser.kill('done')
+  if (failed || !result.value) throw new Error(`can't list the browser's interfaces: ${failed?.exception?.description ?? failed?.text ?? JSON.stringify(result)}`)
   return result.value
 }
 
@@ -61,8 +65,14 @@ async function visit(browser, file, seed) {
   await ask('Page.captureScreenshot', { format: 'png' })
   for (let i = 0; i < 14; i++) await pick(steps)()
   await ask('Page.captureScreenshot', { format: 'png' })
+  if (opt.reach) {
+    const { result } = await page.send('Runtime.evaluate', { expression: 'survey()', returnByValue: true }).catch(e => { if (browser.end) throw e; return {} })
+    for (const [k, v] of Object.entries(result?.value ?? {})) reach[k] = [(reach[k]?.[0] ?? 0) + 1, (reach[k]?.[1] ?? 0) + v]
+  }
   await page.close()
 }
+/// How many pages got to something, and how often.
+const reach = {}
 
 /// One line that names a finding: the kind of end and the innermost place in our code.
 function name(end, err) {
@@ -153,6 +163,7 @@ async function search() {
   }
   await Promise.all(Array.from({ length: Number(opt.jobs) }, worker))
   console.log(`\n${pages} pages, seeds ${from} to ${seed}`)
+  for (const [k, [n, times]] of Object.entries(reach).sort((a, b) => b[1][0] - a[1][0])) console.log(`${String(n).padStart(6)} pages, ${times} times: ${k}`)
   for (const [key, f] of [...found].sort((a, b) => b[1].count - a[1].count)) console.log(`${String(f.count).padStart(5)}  ${key}\n       seeds ${f.seeds.join(' ')}`)
 }
 

@@ -33,6 +33,7 @@ const made = {
   IntersectionObserver: () => new IntersectionObserver(l => l.forEach(keep)), Event: () => new Event('x', { bubbles: true, cancelable: true }),
   FontFaceSet: () => document.fonts, MediaQueryList: () => matchMedia('(min-width:500px)'), VisualViewport: () => visualViewport, Location: () => location,
   Element: () => $(left), HTMLElement: () => $(left), Node: () => N(left), SVGElement: () => T('svg', left), Crypto: () => crypto, SubtleCrypto: () => crypto.subtle,
+  FontFace: () => new FontFace('f' + left % 3, F(left)), Worker: () => W('self'), BroadcastChannel: () => new BroadcastChannel('b'), Animation: () => $(left).animate([{ opacity: 0 }, { width: '9px' }], 50),
   Clipboard: () => navigator.clipboard, MessagePort: () => new MessageChannel().port1, StaticRange: () => new StaticRange({ startContainer: $(1), startOffset: 0, endContainer: $(2), endOffset: 0 }),
   StyleSheet: () => at(document.styleSheets, left), CSSRule: () => at(at(document.styleSheets, left).cssRules, left), CharacterData: () => document.createTextNode('data'),
 }
@@ -40,6 +41,12 @@ function O(name, i) {
   const list = pool[name], have = list?.length && i % 5 ? at(list, i) : made[name] ? made[name]() : undefined
   return keep(have ?? new window[name](...at([[], ['x'], ['x', {}], [{}], [2, 2]], i)))
 }
+/// A real font, whole or broken off, as bytes for `new FontFace` or a url() for a rule.
+const F = i => i % 4 ? Uint8Array.from(atob(FONTS[i % FONTS.length]), c => c.charCodeAt(0)).slice(0, i % 9 ? undefined : i % 5000).buffer : `url(data:font/woff2;base64,${FONTS[i % FONTS.length]})`
+const A = i => `f${i % 3}`
+/// A worker that runs `code`.
+let workers = 0
+const W = code => { if (++workers > 6) throw 1; const w = new Worker(URL.createObjectURL(new Blob([`onmessage=e=>{try{for(const p of e.ports)p.postMessage(e.data,p===e.ports[0]?[]:[p])}catch{};postMessage(e.data)};postMessage('up');try{${code}}catch{}`]))); w.onmessage = e => { keep(e); R('worker answered') }; w.onerror = () => R('worker failed'); return keep(w) }
 /// Calls a random member of a random object, and says which on the console.
 function X(seed) {
   let s = seed >>> 0; const r = n => (s = Math.imul(s ^ s >>> 15, 1 | s) + 0x6d2b79f5 >>> 0) % n
@@ -62,3 +69,15 @@ function hostile(i) {
   return v
 }
 [document, document.documentElement].forEach(keep)
+
+/// What the page has reached, which the driver adds up with --reach. `R('x')` counts one, `R('x', promise)` one when it is fulfilled.
+const reached = {}
+function R(name, v) { if (typeof v?.then === 'function') v.then(() => R(name), () => {}); else reached[name] = (reached[name] ?? 0) + 1; return v }
+for (const [type, name] of Object.entries({ toggle: 'toggle event', close: 'dialog closed', animationend: 'animation ended', animationiteration: 'animation went round', transitionend: 'transition ended', submit: 'form submitted', invalid: 'field invalid', beforeinput: 'text edited', slotchange: 'slot changed' })) addEventListener(type, () => R(name), true)
+function survey() {
+  const count = (name, f) => { try { if (f()) R(name) } catch {} }
+  count('popover open', () => document.querySelector(':popover-open')); count('dialog modal', () => document.querySelector(':modal')); count('custom element defined', () => customElements.get('x-box') && document.querySelector('x-box:defined'))
+  count('iframe with content', () => [...document.querySelectorAll('iframe')].some(f => f.contentDocument?.body?.childNodes.length)); count('animations running', () => document.getAnimations().length)
+  count('font in document.fonts', () => [...document.fonts].some(f => f.status === 'loaded')); count('contenteditable', () => document.querySelector('[contenteditable]')?.isContentEditable); count('canvas', () => document.querySelector('canvas')); count('pages', () => true)
+  return reached
+}

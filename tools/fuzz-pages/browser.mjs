@@ -13,7 +13,7 @@ export class Browser {
     this.waiting = new Map()
     this.peak = 0
     const env = { ...process.env, ASAN_OPTIONS: 'detect_leaks=0:abort_on_error=0:symbolize=1' }
-    this.child = spawn(exe, ['--remote-debugging-pipe'], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env })
+    this.child = spawn(exe, ['--remote-debugging-pipe', ...(process.env.CHROMIUM ? ['--headless', '--no-sandbox', '--hide-scrollbars', `--user-data-dir=/tmp/fuzz-chromium-${process.pid}`] : [])], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env })
     this.child.stderr.on('data', d => { this.err = (this.err + d).slice(0, 200_000) })
     for (const s of [this.child.stdio[3], this.child.stdio[4]]) s.on('error', () => {})
     let rest = Buffer.alloc(0)
