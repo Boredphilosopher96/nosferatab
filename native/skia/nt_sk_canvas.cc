@@ -29,6 +29,7 @@
 #include "include/encode/SkPngEncoder.h"
 #include "nt_sk.h"
 #include "nt_sk_image.h"
+#include "webp/encode.h"
 
 namespace {
 
@@ -761,6 +762,28 @@ int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_
   c->surface->readPixels(page_info(w, h, format), out, w * each, x, y);
   return 1;
 }
+// A WebP file, with the settings of SkWebpEncoder in Chromium. A quality of 100 keeps every pixel.
+static bool encode_webp(SkWStream *to, const SkPixmap &px, float quality) {
+  WebPConfig config;
+  WebPPicture picture;
+  if (px.width() > WEBP_MAX_DIMENSION || px.height() > WEBP_MAX_DIMENSION || !WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, quality) || !WebPPictureInit(&picture)) return false;
+  config.lossless = picture.use_argb = quality == 100;
+  config.method = config.lossless ? 0 : 3;
+  SkBitmap plain;
+  if (!plain.tryAllocPixels(SkImageInfo::Make(px.dimensions(), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB())) || !px.readPixels(plain.pixmap())) return false;
+  picture.width = px.width();
+  picture.height = px.height();
+  picture.custom_ptr = to;
+  picture.writer = [](const uint8_t *data, size_t size, const WebPPicture *p) { return int(static_cast<SkWStream *>(p->custom_ptr)->write(data, size)); };
+  bool done = WebPPictureImportRGBA(&picture, static_cast<const uint8_t *>(plain.getPixels()), int(plain.rowBytes())) && WebPEncode(&config, &picture);
+  WebPPictureFree(&picture);
+  return done;
+}
+size_t nt_sk_webp(const uint8_t *pixels, size_t len, uint32_t w, uint32_t h, uint32_t quality, uint8_t *out, size_t cap) {
+  if (!w || !h || w > WEBP_MAX_DIMENSION || h > WEBP_MAX_DIMENSION || len != size_t(w) * h * 4 || quality > 100) return 0;
+  Capped to(out, cap);
+  return encode_webp(&to, SkPixmap(SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), pixels, size_t(w) * 4), float(quality)) ? to.bytesWritten() : 0;
+}
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
   auto c = canvas_of(id);
   SkPixmap px;
@@ -779,6 +802,8 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
     sk_sp<SkColorSpace> curved = px.colorSpace() ? px.colorSpace()->makeSRGBGamma() : SkColorSpace::MakeSRGB();
     if ((c->floats || !SkColorSpace::Equals(curved.get(), px.colorSpace())) && b.tryAllocPixels(px.info().makeColorType(kN32_SkColorType).makeColorSpace(curved)) && px.readPixels(b.pixmap())) px = b.pixmap();
     done = SkJpegEncoder::Encode(&to, px, o);
+  } else if (kind == 2) {
+    done = encode_webp(&to, px, quality >= 0 && quality <= 1 ? quality * 100 : 80);
   } else {
     SkPngEncoder::Options o;
     o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;

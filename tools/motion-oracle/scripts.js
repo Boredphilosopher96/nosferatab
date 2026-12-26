@@ -52,4 +52,8 @@ module.exports = [
   `const l = []; for (const t of ['run', 'start', 'end', 'cancel']) b.addEventListener('transition' + t, () => l.push(t)); b.style.transition = 'transform 1s'; getComputedStyle(b).left; b.style.transform = 'translateX(100px)'; getComputedStyle(b).transform; b.style.transform = 'none'; l.push(getComputedStyle(b).transform); await wait(100); return l`,
   // Hidden before it is over, and after.
   `await frame(); const l = []; for (const t of ['run', 'start', 'end', 'cancel']) b.addEventListener('transition' + t, () => l.push(t)); b.style.transition = 'left 50ms'; getComputedStyle(b).left; b.style.left = '100px'; await frame(); b.style.display = 'none'; await wait(100); b.style.cssText = 'transition:left 50ms'; getComputedStyle(b).left; b.style.left = '30px'; await wait(120); b.style.display = 'none'; await wait(50); return l`,
+  // A transition that is over plays again, also one that was canceled.
+  `const out = []; b.style.transition = 'left 1s linear'; getComputedStyle(b).left; b.style.left = '100px'; const m = b.getAnimations()[0]; m.finish(); await m.finished; m.play(); out.push(getComputedStyle(b).left, m.playState); m.finish(); m.cancel(); out.push(getComputedStyle(b).left); m.play(); out.push(getComputedStyle(b).left); await m.ready; out.push(m.playState); m.pause(); out.push(m.pending); return out`,
+  // Writing down what is there already changes nothing.
+  `a.style.opacity = '0.2'; const m = a.animate({opacity: 0.2}, 1); m.finish(); let n = 0; const o = new MutationObserver(l => { n += l.length }); o.observe(a, {attributes: true}); m.commitStyles(); await frame(); return [n, a.style.cssText]`,
 ];

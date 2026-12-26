@@ -37,3 +37,29 @@ test('a request that fails is an error in the console', async ({ page }) => {
   expect((await said).type()).toBe('error')
   expect((await said).location().url).toContain('/not-there')
 })
+
+test('an isolated page shares memory with its worker, which may sleep', async ({ page }) => {
+  const alone = { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' }
+  await page.route('**/alone', r => r.fulfill({ contentType: 'text/html', headers: alone, body: '<!DOCTYPE html><body>' }))
+  await page.route('**/plain', r => r.fulfill({ contentType: 'text/html', body: '<!DOCTYPE html><body>' }))
+  await page.route('**/sleeper.js', r => r.fulfill({
+    contentType: 'text/javascript', headers: alone,
+    body: 'onmessage = e => { const a = new Int32Array(e.data); postMessage("here"); postMessage([crossOriginIsolated, Atomics.wait(a, 0, 0), a[1]]) }',
+  }))
+  await page.goto('/plain')
+  expect(await page.evaluate(() => [crossOriginIsolated, typeof SharedArrayBuffer])).toEqual([false, 'undefined'])
+  await page.goto('/alone')
+  expect(await page.evaluate(() => new Promise((done) => {
+    const memory = new Int32Array(new SharedArrayBuffer(8)), worker = new Worker('/sleeper.js')
+    const wake = () => { if (!Atomics.notify(memory, 0)) setTimeout(wake, 1) }
+    worker.onmessage = (e) => { if (e.data === 'here') { memory[1] = 7; wake() } else done([crossOriginIsolated, ...e.data]) }
+    worker.postMessage(memory.buffer)
+  }))).toEqual([true, true, 'ok', 7])
+  // One that nobody wakes ends with its page.
+  await page.evaluate(() => new Promise((done) => {
+    const worker = new Worker('/sleeper.js')
+    worker.onmessage = done
+    worker.postMessage(new SharedArrayBuffer(8))
+  }))
+  await page.goto('/plain')
+})
