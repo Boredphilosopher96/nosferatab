@@ -59,7 +59,7 @@ test('fixtures have unique ids, no network access and no time or random input', 
   assert.equal(new Set(ids).size, ids.length);
   for (const c of loadCases({ bench: true })) {
     const html = fs.readFileSync(c.file, 'utf8').replaceAll('http://www.w3.org/', '');
-    assert.doesNotMatch(html, /https?:|Math\.random|Date\.now|new Date/, c.id);
+    assert.doesNotMatch(html, /https?:|Math\.random|Date\.now|new Date(?!\([^)])/, c.id);
     for (const [, ref] of html.matchAll(/\.\.\/(assets\/[\w./-]+)/g)) assert.ok(fs.existsSync(path.join(FIXTURES, ref)), `${c.id}: ${ref}`);
   }
 });

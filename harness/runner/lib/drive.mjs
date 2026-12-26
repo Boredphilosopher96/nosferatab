@@ -73,7 +73,8 @@ async function act(page, input, mouse, step) {
     const [dx, dy] = step.at ?? [box[2] / 2, box[3] / 2];
     return { x: box[0] + dx, y: box[1] + dy };
   };
-  const move = async (to) => { Object.assign(mouse, to); await input.mouse('mouseMoved', mouse); };
+  // A move names the button that is held, or Chromium takes captured pointers away.
+  const move = async (to) => { Object.assign(mouse, to); await input.mouse('mouseMoved', mouse, { button: mouse.buttons ? 'left' : 'none' }); };
   if (step.hover) await move(await place(step.hover));
   else if (step.move) await move({ x: step.move[0], y: step.move[1] });
   else if (step.down) { await move(await place(step.down)); await input.press(mouse, 0); }
