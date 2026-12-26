@@ -187,6 +187,11 @@ NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8
  * no longer reach the host. */
 NT_API void nt_v8_world_close(nt_v8_rt *, uint32_t world);
 
+/* Gives a world `SharedArrayBuffer`, whose memory structured clones then share, also between threads. For
+ * documents and workers that are cross-origin isolated. */
+NT_API void nt_v8_share_memory(nt_v8_rt *, uint32_t world); /* (js) */
+/* Lets scripts sleep in `Atomics.wait`, on a thread that has nothing else to do. */
+NT_API void nt_v8_may_wait(nt_v8_rt *);
 /* Lets scripts of either world reach the objects of the other, as pages of one origin may. A member
  * then always works on the page of its `this`, and a wrapper of another page is no wrapper as an
  * argument. */
@@ -312,7 +317,7 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
  * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
  * it can't be cloned, and `clone(undefined, description)` makes the copy. */
 NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
-/* The bytes of a packet, which it keeps. 0 when it holds more than bytes. */
+/* The bytes of a packet, which it keeps, with the files in it. 0 when it holds what has no bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 /* Another like it, or NULL if it holds what only one can have, such as moved buffers. */
 NT_API nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *);
@@ -447,7 +452,7 @@ NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t 
  * without a session. */
 NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);
 /* Tells every session of the world's group about an exception that nothing caught. */
-NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script);
+NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script, uint32_t muted);
 
 #ifdef __cplusplus
 }

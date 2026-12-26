@@ -47,6 +47,8 @@ priv struct Load {
     wire_url: Option<Url>
     /// What a driver put in place of the headers.
     wire_headers: Option<Vec<Header>>
+    /// A redirect made it a GET, so not even a driver sends what its headers say of the body.
+    lost_body: bool = false
     state: State
     /// The answer that led here.
     after: Option<Head>
@@ -238,6 +240,8 @@ pub struct Session {
     priv helpers: Vec<(u32, u32)>
     /// What documents may ask for, where a server said so.
     priv policies: Vec<(u32, Vec<Policy>)>
+    /// Documents that want something of what others put into them.
+    priv embeddings: Vec<(u32, Embedding)>
     /// What that kept out, for [[Session.take_breaches]].
     priv breaches: Vec<(u32, Breach)>
     /// Canceled requests that the network has not been told about.
@@ -285,7 +289,7 @@ priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], gone: [], helpers: [], policies: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], gone: [], helpers: [], policies: [], embeddings: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
@@ -383,6 +387,16 @@ pub fn Session.cancel_all(mut s: Session, owner: u32) {
     s.mail.retain({ m => m.owner != owner })
 }
 
+/// Ends all requests of a page, which hears of each that it failed.
+pub fn Session.break_off(mut s: Session, owner: u32) {
+    for i in 0..s.loads.len() {
+        if s.loads[i].ask.owner != owner || s.loads[i].state == .Done { continue }
+        s.stop(i)
+        s.mail.retain({ m => !(news_id(m.news) == s.loads[i].id) })
+        s.mail.push(Mail { owner, news: .Failed { id: s.loads[i].id, reason: "net::ERR_ABORTED", detail: "" } })
+    }
+}
+
 /// Gives a new document the context and settings of the one before it.
 pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
     let copy: Option<Settings> = .None
@@ -390,6 +404,9 @@ pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
     if copy is .Some(x) { s.set(move x) }
     s.set_context(owner, s.context_of(from))
 }
+
+/// Whether somebody reads the notes.
+pub fn Session.is_observed(s: Session) -> bool { s.observed }
 
 /// Puts a line of the browser's own among the notes.
 pub fn Session.say(mut s: Session, owner: u32, move line: Said) { if s.observed { s.notes.push(.Said { owner, line }) } }
@@ -434,6 +451,7 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.homes.retain({ h => h.0 != owner })
     s.policies.retain({ x => x.0 != owner })
     s.breaches.retain({ x => x.0 != owner })
+    s.embeddings.retain({ x => x.0 != owner })
     s.drop_blobs_of(owner)
     s.guard(owner, false)
 }
@@ -500,6 +518,12 @@ priv fn Session.find_blob(s: Session, url: Url, owner: u32) -> Option<Local> {
 
 priv fn Session.stop(mut s: Session, i: u64) {
     if s.loads[i].state == .Done { return }
+    // Chromium's request is out before the script that asked goes on.
+    let is_eager = s.loads[i].ask.purpose is .Document | .Fetch | .Xhr
+    if is_eager && s.loads[i].state == .New && !s.loads[i].passed && s.tells(i) && !s.keeps_out(i) {
+        let headers = first_headers(s, i)
+        note_sent(mut s, i, headers)
+    }
     if s.loads[i].state == .Sent || s.loads[i].state == .Preflight { s.doomed.push(s.loads[i].id) }
     s.write_log(i, "net::ERR_ABORTED", false)
     s.loads[i].state = .Done
@@ -816,7 +840,11 @@ pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
                 return true
             }
             if method is .Some(m) { s.loads[i].ask.method = m.clone() }
-            if body is .Some(b) { s.loads[i].ask.body = b.clone() }
+            if body is .Some(b) {
+                s.loads[i].ask.body = b.clone()
+                s.loads[i].ask.files = []
+                s.loads[i].ask.has_blobs = false
+            }
             if url is .Some(given) {
                 // Only ever a server's address, as others mean something to whoever sends requests.
                 let read = Url.parse(given, .None)
@@ -975,7 +1003,10 @@ priv fn cookies_for(s: Session, i: u64) -> str {
 priv fn takes_cookies(s: Session, i: u64) -> bool {
     match s.loads[i].ask.credentials {
         .Omit => false
-        .Include => true
+        .Include => {
+            let l = s.loads[i]
+            l.ask.mode != .NoCors || s.embedding_of(l.ask.owner) != .Nameless || !is_foreign(l.ask, address(l), l.strayed)
+        }
         .SameOrigin => !is_foreign(s.loads[i].ask, address(s.loads[i]), s.loads[i].strayed)
     }
 }
@@ -1038,26 +1069,19 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         give_up(mut s, i, "net::ERR_FAILED", HIDDEN_LOGIN)
         return
     }
-    let agent = USER_AGENT
-    let languages = ""
-    let extra: Vec<Header> = []
     let offline = false
     let no_cache = false
-    let hints: Option<Hints> = .None
     if s.settings_of(s.loads[i].ask.owner) is .Some(x) {
-        hints = x.shown_hints()
-        if !x.user_agent.is_empty() { agent = x.user_agent.clone() }
-        languages = x.languages.clone()
-        extra = x.extra_headers.clone()
         offline = x.offline
         no_cache = x.no_cache
-    } else { hints = .Some(Hints.own()) }
+    }
     let is_http = s.loads[i].url.is_http()
     let headers: Vec<Header> = []
-    if s.loads[i].wire_headers.is_some() { headers = s.loads[i].wire_headers.clone() ?? [] } else if is_http {
-        headers = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent, languages, hints)
-        for h in extra { put_header(mut headers, h.name, h.value) }
-        for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(headers, h.name).is_none() { headers.push(h.clone()) } }
+    if s.loads[i].wire_headers is .Some(given) {
+        headers = given.clone()
+        if s.loads[i].lost_body { drop_content_headers(mut headers) }
+    } else if is_http {
+        headers = first_headers(s, i)
     }
     let fresh = s.loads[i].state == .New
     let cookies = cookies_for(s, i)
@@ -1075,7 +1099,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         if is_http && !cookies.is_empty() { put_header(mut headers, "Cookie", as_bytes(cookies)) }
         s.notes.push(.Paused {
             id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone()
-            headers: move headers, body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: .None
+            headers: move headers, body: s.loads[i].ask.told_body(true), purpose: s.loads[i].ask.purpose, head: .None
         })
         return
     }
@@ -1093,7 +1117,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if !s.loads[i].preflighted && needs_preflight(s.loads[i].ask, address(s.loads[i]), s.loads[i].strayed) && !is_permitted(s, i) {
         let ask = [
             Header { name: "Accept", value: "*/*" }, Header { name: "Access-Control-Request-Method", value: s.loads[i].ask.method.clone() }
-            Header { name: "Origin", value: origin_header(s.loads[i].ask) }, Header { name: "User-Agent", value: agent }
+            Header { name: "Origin", value: origin_header(s.loads[i].ask) }, Header { name: "User-Agent", value: (find_header(headers, "user-agent") ?? USER_AGENT).to_owned() }
         ].to_vec()
         for name in ["Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site"] {
             if find_header(headers, name) is .Some(v) { ask.push(Header { name: name.clone(), value: v.to_owned() }) }
@@ -1140,6 +1164,25 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[k].any_certificate, stream: false, proxy: s.loads[i].proxy.clone() })
 }
 
+/// The headers that a request sets out with, before cookies and logins.
+priv fn first_headers(s: Session, i: u64) -> Vec<Header> {
+    let agent = USER_AGENT
+    let languages = ""
+    let no_cache = false
+    let hints: Option<Hints> = .None
+    let set = s.settings_of(s.loads[i].ask.owner)
+    if set is .Some(x) {
+        hints = x.shown_hints()
+        if !x.user_agent.is_empty() { agent = x.user_agent.clone() }
+        languages = x.languages.clone()
+        no_cache = x.no_cache
+    } else { hints = .Some(Hints.own()) }
+    let out = default_headers(s.loads[i].ask, s.loads[i].url, s.loads[i].strayed, agent, languages, hints)
+    if set is .Some(x) { for h in x.extra_headers { put_header(mut out, h.name, h.value) } }
+    for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(out, h.name).is_none() { out.push(h.clone()) } }
+    out
+}
+
 /// Where a request goes, without what must stay secret.
 priv fn shown_url(s: Session, i: u64) -> str { without_password(s.loads[i].url) }
 /// What goes to the server.
@@ -1150,7 +1193,7 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
     if !s.tells(i) { return }
     s.notes.push(.Sent {
         id: s.loads[i].id, owner: s.loads[i].ask.owner, url: s.loads[i].url.shown(), method: s.loads[i].ask.method.clone(), headers: headers.clone()
-        body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, after: move after, by: s.loads[i].ask.by.clone(), at: s.now, wall: s.wall
+        body: s.loads[i].ask.told_body(false), posts: !s.loads[i].ask.body.is_empty(), purpose: s.loads[i].ask.purpose, after: move after, by: s.loads[i].ask.by.clone(), at: s.now, wall: s.wall
     })
 }
 
@@ -1442,11 +1485,11 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
             return
         }
     }
-    if mode == .NoCors && foreign && !same_origin(s.loads[i].ask.from, url) && find_header(headers, "cross-origin-resource-policy") is .Some(who) {
-        // https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check. A page over http may not read what came over https.
-        let near = site_of(s.loads[i].ask.from.host) == site_of(url.host) && (s.loads[i].ask.from.scheme == "https" || url.scheme != "https")
-        if who == "same-origin" || who == "same-site" && !near {
-            give_up(mut s, i, "net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin", "")
+    if mode == .NoCors && foreign {
+        let e = s.embedding_of(s.loads[i].ask.owner)
+        if !may_enter(headers, s.loads[i].ask.from, url, e) {
+            let word = if e == .Allowed && may_enter(headers, s.loads[i].ask.from, url, .Anything) { "NotSameOriginAfterDefaultedToSameOriginByCoep" } else { "NotSameOrigin" }
+            give_up(mut s, i, "net::ERR_BLOCKED_BY_RESPONSE.$word", "")
             return
         }
     }
@@ -1548,7 +1591,7 @@ priv fn conclude(mut s: Session, i: u64) {
         s.loads[i].state = .PausedResponse
         s.notes.push(.Paused {
             id, owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone(), headers: s.loads[i].ask.headers.clone()
-            body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: match s.loads[i].head { .Some(h) => .Some(public_head(h)), .None => .None }
+            body: s.loads[i].ask.told_body(true), purpose: s.loads[i].ask.purpose, head: match s.loads[i].head { .Some(h) => .Some(public_head(h)), .None => .None }
         })
         return
     }
@@ -1557,6 +1600,13 @@ priv fn conclude(mut s: Session, i: u64) {
         return
     }
     // Only now is it certain what the driver answers.
+    if s.loads[i].ask.framed && s.loads[i].head is .Some(h) {
+        let lines: Vec<Said> = []
+        let fits = may_frame(s.loads[i].url, h.headers, s.loads[i].ask.outer, mut lines)
+        if !fits { give_up(mut s, i, "net::ERR_BLOCKED_BY_RESPONSE", "") }
+        for line in move lines { s.say(owner, move line) }
+        if !fits { return }
+    }
     if brings_file(s.loads[i]) { become_file(mut s, i) }
     if s.loads[i].checks {
         let problem = digest_problem(s.loads[i])
@@ -1628,6 +1678,10 @@ priv fn digest_problem(l: Load) -> str {
     ""
 }
 
+priv fn drop_content_headers(mut headers: Vec<Header>) {
+    headers.retain({ h => !["content-type", "content-language", "content-encoding", "content-location"].any({ n => h.name.eq_ignore_ascii_case(n) }) })
+}
+
 /// https://fetch.spec.whatwg.org/#http-redirect-fetch
 priv fn follow(mut s: Session, i: u64, next: Url) {
     s.write_log(i, "", true)
@@ -1648,7 +1702,8 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     if (status == 301 || status == 302) && post || status == 303 && s.loads[i].ask.method != "HEAD" && s.loads[i].ask.method != "GET" {
         s.loads[i].ask.method = "GET"
         s.loads[i].ask.body.clear()
-        s.loads[i].ask.headers.retain({ h => !h.name.eq_ignore_ascii_case("content-type") && !h.name.eq_ignore_ascii_case("content-language") && !h.name.eq_ignore_ascii_case("content-encoding") && !h.name.eq_ignore_ascii_case("content-location") })
+        s.loads[i].lost_body = true
+        drop_content_headers(mut s.loads[i].ask.headers)
     }
     if !same_origin(s.loads[i].url, next) {
         s.loads[i].ask.headers.retain({ h => !h.name.eq_ignore_ascii_case("authorization") })

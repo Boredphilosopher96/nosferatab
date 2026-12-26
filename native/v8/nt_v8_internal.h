@@ -218,6 +218,7 @@ struct World {
   bool main;  // the first of its group
   bool worker = false;
   bool bequeaths = false;  // see nt_v8_bequeath
+  bool shares_memory = false;  // see nt_v8_share_memory
   std::string name;
   World *friend_of = nullptr;  // whose objects its scripts may use, until both have globals
   v8::Global<v8::Context> context;
@@ -315,6 +316,7 @@ struct nt_v8_packet {
   uint8_t *bytes = nullptr;
   size_t len = 0;
   std::vector<SharedStore> buffers;
+  std::vector<SharedStore> shared;  // of each `SharedArrayBuffer`
   std::vector<v8::CompiledWasmModule *> modules;
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
@@ -403,6 +405,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  bool may_wait = false;  // see nt_v8_may_wait
   int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;
@@ -458,6 +461,7 @@ struct nt_v8_rt {
   Import import;  // the one taken last, for its texts
   Failure failure;
   Report taken;
+  v8::Global<v8::StackTrace> thrown_at;  // of the last failure that was no error object
   std::string lent;
   Attributes lent_attributes;
   v8::Global<v8::FunctionTemplate> worker_scope;  // of a worker's global object, whose prototype is not the window's
@@ -591,4 +595,5 @@ bool nt_inspected(const nt_v8_rt *, uint32_t group);
 void nt_inspector_free(nt_v8_rt *);
 // A message for V8's inspector as CBOR, and one of its messages as JSON. False for what V8 must convert.
 bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out);
-bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out);
+// `deep` is where too many levels began, or left alone.
+bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out, size_t *deep);

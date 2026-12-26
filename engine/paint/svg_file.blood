@@ -18,8 +18,8 @@ priv fn read_document(key: std.crypto.SipKey, bytes: [u8]) -> Option<SvgDocument
     .Some(SvgDocument { doc: move doc, names: move names, root })
 }
 
-/// The natural size of an SVG file, or `None` when it is damaged.
-pub fn svg_file_size(key: std.crypto.SipKey, bytes: [u8]) -> Option<nt.image.Vector> {
+/// The natural size of an SVG file, or of the part of it that `fragment` names. `None` when it is damaged.
+pub fn svg_file_size(key: std.crypto.SipKey, bytes: [u8], fragment: view str) -> Option<nt.image.Vector> {
     let .Some(d) = read_document(key, bytes) else { return .None }
     let width = side_of(d.doc, d.root, nt.base.names.WIDTH)
     let height = side_of(d.doc, d.root, nt.base.names.HEIGHT)
@@ -28,7 +28,8 @@ pub fn svg_file_size(key: std.crypto.SipKey, bytes: [u8]) -> Option<nt.image.Vec
         return .Some(nt.image.Vector { width: .None, height: .None, ratio: 0.0 })
     }
     let ratio: f64 = 0.0
-    if nt.svg.parse_view_box(d.doc.attr(d.root, nt.base.names.VIEW_BOX) ?? "") is .Some(b) && b.w > 0.0 && b.h > 0.0 { ratio = b.w.to_f64() / b.h.to_f64() }
+    let shown = view_of(d.doc, d.root, fragment)
+    if nt.svg.parse_view_box(shown.box ?? (d.doc.attr(d.root, nt.base.names.VIEW_BOX) ?? "").to_owned()) is .Some(b) && b.w > 0.0 && b.h > 0.0 { ratio = b.w.to_f64() / b.h.to_f64() }
     // LayoutSVGRoot::UnscaledNaturalSizingInfo: an empty size says nothing of the ratio.
     if width is .Some(w) && height is .Some(h) && w > 0.0 && h > 0.0 { ratio = w / h }
     if ratio > 0.0 {
@@ -36,6 +37,22 @@ pub fn svg_file_size(key: std.crypto.SipKey, bytes: [u8]) -> Option<nt.image.Vec
         if height.is_none() && width is .Some(w) { height = .Some(w / ratio) }
     }
     .Some(nt.image.Vector { width, height, ratio })
+}
+
+/// The `data:` addresses of the images in an SVG file. Nothing else loads there.
+pub fn svg_file_images(key: std.crypto.SipKey, bytes: [u8]) -> Vec<str> {
+    // Most files have none, and reading one again for that would be a waste.
+    if std.bytes.find(bytes, 0, bytes.len(), b"data:") == bytes.len() { return [] }
+    let .Some(d) = read_document(key, bytes) else { return [] }
+    let out: Vec<str> = []
+    let n = d.root
+    while !n.is_none() {
+        if d.doc.kind(n) == .Element && d.doc.node(n).ns == .Svg && (d.doc.node(n).name == nt.base.names.IMAGE || d.doc.node(n).name == nt.base.names.FE_IMAGE) {
+            if address_of(d.doc, n) is .Some(a) && a.starts_with("data:") { out.push(a.to_owned()) }
+        }
+        n = d.doc.next_in(n, d.root)
+    }
+    out
 }
 
 /// A percentage is no size. The document has no window, and its root has the initial font here.
@@ -53,13 +70,13 @@ priv fn side_of(doc: nt.dom.Doc, root: nt.base.NodeId, name: nt.base.Atom) -> Op
     .Some(std.num.min(px, 33554428.0))
 }
 
-/// Whether the document needs a page of its own, with layout for HTML, and pictures and fonts that it carries.
+/// Whether the document needs a page of its own, with layout for HTML, and backgrounds and fonts that it carries.
 priv fn needs_page(d: SvgDocument) -> bool {
     let n = d.root
     while !n.is_none() {
         if d.doc.kind(n) == .Element {
             let name = d.doc.node(n).name
-            if name == nt.base.names.FOREIGN_OBJECT || name == nt.base.names.IMAGE { return true }
+            if name == nt.base.names.FOREIGN_OBJECT { return true }
             if d.doc.attr(n, nt.base.names.STYLE) is .Some(s) && names_file(s) { return true }
         } else if d.doc.kind(n) == .Text && d.doc.node(d.doc.node(n).parent).name == nt.base.names.STYLE && names_file(d.doc.text(n)) { return true }
         n = d.doc.next_in(n, d.root)
@@ -79,23 +96,16 @@ priv fn names_file(css: str) -> bool {
 }
 
 /// Draws the document at the size `w` by `h`, in whole CSS px.
-priv fn draw_document(move d: SvgDocument, w: f32, h: f32, dpr: f32, mut ledger: nt.base.Ledger) -> List needs { nt.text.Shaper } {
+priv fn draw_document(move d: SvgDocument, part: FileView, mut files: SvgFiles, images: nt.image.Images, w: f32, h: f32, dpr: f32, mut ledger: nt.base.Ledger) -> List needs { nt.text.Shaper } {
     let SvgDocument { doc, names, root } = move d
     let size = nt.base.Size { w: lu(w), h: lu(h) }
-    let styles = nt.style.Styles.new(mut names)
-    styles.locks.is_off = true
-    let n = root
-    while !n.is_none() {
-        if doc.kind(n) == .Element && doc.node(n).name == nt.base.names.STYLE { add_sheet(mut styles, mut names, mut ledger, doc, n) }
-        n = doc.next_in(n, root)
-    }
-    if styles.take_wanted().len() != 0 { ledger.note(.Css, .Visual, "css.import", root) }
-    let states = nt.css.States.new()
-    let _ = styles.update(doc, mut names, [], states, size, dpr, mut ledger)
+    let (styles, states) = style_document(doc, mut names, root, part.target, size, dpr, mut ledger)
     let id = styles.of(root)
     if id == nt.style.HIDDEN { return List.new() }
-    let page = SvgPage { doc, names, states, view: size, images: .None }
+    let page = SvgPage { doc, names, states, view: size, images, in_file: true }
     let work = SvgWork.new()
+    work.view_turn = part.turn
+    work.files = .Some(std.mem.replace(mut files, SvgFiles.new(files.key)))
     let ground = color_of(styles, id, styles.paint_of(id).background)
     if alpha(ground) != 0 { work.list.fill_rect(RectF { x: 0.0, y: 0.0, w, h }, ground) }
     if background_images(styles, id) is .Some(_) || has_border(border_box(styles, id, nt.base.Rect { x: ZERO, y: ZERO, w: size.w, h: size.h }, nt.layout.ALL_EDGES)) {
@@ -105,8 +115,31 @@ priv fn draw_document(move d: SvgDocument, w: f32, h: f32, dpr: f32, mut ledger:
     if doc.attr(root, nt.base.names.VIEW_BOX) is .None && side_of(doc, root, nt.base.names.WIDTH) is .Some(a) && side_of(doc, root, nt.base.names.HEIGHT) is .Some(b) {
         if a > 0.0 && b > 0.0 { work.stand_in = .Some(nt.svg.ViewBox { x: 0.0, y: 0.0, w: a.to_f32(), h: b.to_f32() }) }
     }
+    // An image is a drawing of its own, so nothing in it mixes with what is below the image.
+    let isolates = blends_within(doc, styles, root)
+    if isolates { work.list.layer(1.0, BLEND_NORMAL, EVERYTHING) }
     draw_root(page, mut styles, mut work, mut ledger, root, id, nt.base.Rect { x: ZERO, y: ZERO, w: size.w, h: size.h }, nt.layout.ALL_EDGES)
+    if isolates { work.list.restore() }
+    if std.mem.take(mut work.files) is .Some(own) { files = move own }
     std.mem.replace(mut work.list, List.new())
+}
+
+/// The styles of a document that is no page, in a window of `size`. `target` is what `:target` matches, or none.
+priv fn style_document(
+    doc: nt.dom.Doc, mut names: nt.base.Atoms, root: nt.base.NodeId, target: nt.base.NodeId, size: nt.base.Size, dpr: f32, mut ledger: nt.base.Ledger
+) -> (nt.style.Styles, nt.css.States) needs { nt.text.Shaper } {
+    let styles = nt.style.Styles.new(mut names)
+    styles.locks.is_off = true
+    let n = root
+    while !n.is_none() {
+        if doc.kind(n) == .Element && doc.node(n).name == nt.base.names.STYLE { add_sheet(mut styles, mut names, mut ledger, doc, n) }
+        n = doc.next_in(n, root)
+    }
+    if styles.take_wanted().len() != 0 { ledger.note(.Css, .Visual, "css.import", root) }
+    let states = nt.css.States.new()
+    states.target = target
+    let _ = styles.update(doc, mut names, [], states, size, dpr, mut ledger)
+    (move styles, move states)
 }
 
 priv fn add_sheet(mut styles: nt.style.Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, doc: nt.dom.Doc, node: nt.base.NodeId) {
@@ -121,15 +154,15 @@ priv fn add_sheet(mut styles: nt.style.Styles, mut names: nt.base.Atoms, mut led
     styles.put_sheet(mut names, mut ledger, node, text, "", doc.attr(node, nt.base.names.MEDIA) ?? "")
 }
 
+/// `fit` is the `preserveAspectRatio` of the element that shows it, if that counts for the file.
 priv struct SvgFileDrawing {
-    id: nt.base.ImageId, w: f32, h: f32, dpr: f32, list: List, is_used: bool
+    id: nt.base.ImageId, w: f32, h: f32, dpr: f32, fit: str, list: List, is_used: bool
     /// Of one that was drawn as a page: its rows in the images of this page, and its fonts.
     rows: Vec<u32> = [], text: Option<nt.text.Text> = .None
 }
 
 /// A file that has to be drawn as a page of its own, laid out at its `natural` size.
-@derive(Copy)
-pub struct WantedFile { pub id: nt.base.ImageId, pub natural: (f32, f32), pub dpr: f32, w: f32, h: f32, is_stretched: bool }
+pub struct WantedFile { pub id: nt.base.ImageId, pub fit: str, pub natural: (f32, f32), pub dpr: f32, w: f32, h: f32, is_stretched: bool }
 
 /// What came of it.
 pub struct FilePage { pub list: List, pub rows: Vec<u32>, pub text: Option<nt.text.Text> }
@@ -163,7 +196,7 @@ pub fn SvgFiles.end(mut s: SvgFiles) {
 pub fn SvgFiles.take_wanted(mut s: SvgFiles) -> Vec<WantedFile> { std.mem.take(mut s.wanted) }
 
 pub fn SvgFiles.fill(mut s: SvgFiles, w: WantedFile, move page: FilePage) {
-    let .Some(i) = s.drawn.find_index({ d => d.id == w.id && d.w == w.w && d.h == w.h && d.dpr == w.dpr }) else { return }
+    let .Some(i) = s.drawn.find_index({ d => d.id == w.id && d.w == w.w && d.h == w.h && d.dpr == w.dpr && d.fit == w.fit }) else { return }
     let list = List.new()
     let (x, y) = (w.w / w.natural.0, w.h / w.natural.1)
     if x != 1.0 || y != 1.0 {
@@ -196,30 +229,36 @@ pub fn SvgFiles.drop_fonts(mut s: SvgFiles) needs { nt.text.Shaper } {
 }
 
 /// The place in `drawn` of file `p` at a size in whole CSS px.
-priv fn SvgFiles.at_size(mut s: SvgFiles, mut ledger: nt.base.Ledger, images: nt.image.Images, file: nt.base.ImageId, w: f32, h: f32, node: nt.base.NodeId) -> u64 needs { nt.text.Shaper } {
+priv fn SvgFiles.at_size(mut s: SvgFiles, mut ledger: nt.base.Ledger, images: nt.image.Images, file: nt.base.ImageId, w: f32, h: f32, fit: view str, node: nt.base.NodeId) -> u64 needs { nt.text.Shaper } {
     for i in 0..s.drawn.len() {
         let d = s.drawn[i]
-        if d.id == file && d.w == w && d.h == h && d.dpr == s.dpr {
+        if d.id == file && d.w == w && d.h == h && d.dpr == s.dpr && d.fit == fit {
             s.drawn[i].is_used = true
             return i
         }
     }
     let own = nt.base.Ledger.new()
     let list = match read_document(s.key, images.file(file)) {
-        .Some(d) => if needs_page(d) {
-            let natural = match (side_of(d.doc, d.root, nt.base.names.WIDTH), side_of(d.doc, d.root, nt.base.names.HEIGHT)) {
-                (.Some(a), .Some(b)) if a > 0.0 && b > 0.0 => (a.to_f32(), b.to_f32())
-                _ => (w, h)
-            }
-            let is_stretched = (d.doc.attr(d.root, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").trim().starts_with("none")
-            s.wanted.push(WantedFile { id: file, natural, dpr: s.dpr, w, h, is_stretched })
-            List.new()
-        } else { draw_document(move d, w, h, s.dpr, mut own) }
+        .Some(d) => {
+            let d = d
+            let part = view_of(d.doc, d.root, images.fragment(file))
+            show_part(mut d.doc, mut d.names, d.root, part)
+            if !fit.is_empty() { d.doc.put_attr(mut d.names, d.root, nt.base.names.PRESERVE_ASPECT_RATIO, fit) }
+            if needs_page(d) {
+                let natural = match (side_of(d.doc, d.root, nt.base.names.WIDTH), side_of(d.doc, d.root, nt.base.names.HEIGHT)) {
+                    (.Some(a), .Some(b)) if a > 0.0 && b > 0.0 => (a.to_f32(), b.to_f32())
+                    _ => (w, h)
+                }
+                let is_stretched = (d.doc.attr(d.root, nt.base.names.PRESERVE_ASPECT_RATIO) ?? "").trim().starts_with("none")
+                s.wanted.push(WantedFile { id: file, fit: fit.to_owned(), natural, dpr: s.dpr, w, h, is_stretched })
+                List.new()
+            } else { draw_document(move d, part, mut s, images, w, h, s.dpr, mut own) }
+        }
         .None => List.new()
     }
     // The nodes that it names are not of this page.
     for g in own.gaps() { ledger.note(g.area, g.impact, g.what, node) }
-    s.drawn.push(SvgFileDrawing { id: file, w, h, dpr: s.dpr, list: move list, is_used: true })
+    s.drawn.push(SvgFileDrawing { id: file, w, h, dpr: s.dpr, fit: fit.to_owned(), list: move list, is_used: true })
     s.drawn.len() - 1
 }
 
@@ -233,7 +272,7 @@ pub fn SvgFiles.for_script(
     s.dpr = dpr
     if s.drawn.len() >= DRAWN_BY_SCRIPTS { s.clear() }
     let z = file_size(w.to_f32(), h.to_f32())
-    let i = s.at_size(mut ledger, images, file, z.w, z.h, node)
+    let i = s.at_size(mut ledger, images, file, z.w, z.h, "", node)
     (s.drawn[i].list.view_of().to_vec(), z.w.to_f64(), z.h.to_f64())
 }
 
@@ -254,11 +293,11 @@ priv fn file_size(w: f32, h: f32) -> FileSize {
 
 /// Draws the part `source` of the file, laid out at `w` by `h`, into `target`.
 priv fn draw_file(
-    mut l: List, mut files: SvgFiles, mut ledger: nt.base.Ledger, images: nt.image.Images, p: Picture, w: f32, h: f32, source: RectF, target: RectF, node: nt.base.NodeId
+    mut l: List, mut files: SvgFiles, mut ledger: nt.base.Ledger, images: nt.image.Images, p: Picture, w: f32, h: f32, source: RectF, target: RectF, fit: view str, node: nt.base.NodeId
 ) needs { nt.text.Shaper } {
     if !(w > 0.0 && h > 0.0 && source.w > 0.0 && source.h > 0.0) { return }
     let s = file_size(w, h)
-    let i = files.at_size(mut ledger, images, p.id, s.w, s.h, node)
+    let i = files.at_size(mut ledger, images, p.id, s.w, s.h, fit, node)
     let x = target.w / source.w
     let y = target.h / source.h
     l.save()
@@ -277,7 +316,7 @@ priv fn tile_file(
     if !(tile.w > 0.0 && tile.h > 0.0) { return }
     let r = target.rect
     let s = file_size(tile.w, tile.h)
-    let i = files.at_size(mut ledger, images, p.id, s.w, s.h, node)
+    let i = files.at_size(mut ledger, images, p.id, s.w, s.h, "", node)
     let list = List.new()
     // The tile keeps its exact size, as Skia rounds it up to whole px of the screen.
     if s.across != 1.0 || s.down != 1.0 { list.transform(Matrix { m: [s.across.to_f64(), 0.0, 0.0, 0.0, s.down.to_f64(), 0.0, 0.0, 0.0, 1.0] }) }

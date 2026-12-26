@@ -17,6 +17,7 @@ const TELL: u32 = 0x5605
 const REPORT_ERROR: u32 = 0x560f
 const NUMBERS: u32 = 0x5606
 const OBSERVER_MEND: u32 = 0x5607
+const LOOKS: u32 = 0x5608
 
 pub struct WatchState {
     /// What each world runs at the end of a frame.
@@ -27,11 +28,15 @@ pub struct WatchState {
     priv is_on: bool
     /// Something new is observed, or a callback ran, so the next frame must look.
     priv is_new: bool
-    /// `places_version` at the last look.
+    /// `shows_around` at the last look.
     priv seen: u64
+    /// Some target is inside of an `svg`, where attributes can move it without a new style.
+    priv in_svg: bool
+    /// Some observer asks for `isVisible`, so whatever looks different counts.
+    priv tracks: bool
 }
 
-pub fn WatchState.new() -> WatchState { WatchState { hooks: [], menders: [], is_on: false, is_new: false, seen: 0 } }
+pub fn WatchState.new() -> WatchState { WatchState { hooks: [], menders: [], is_on: false, is_new: false, seen: 0, in_svg: false, tracks: false } }
 
 /// Whether a script observes sizes or crossings.
 fn is_observing(h: Host) -> bool { h.with_web({ mut w => w.watch.is_on }) ?? false }
@@ -39,7 +44,44 @@ fn is_observing(h: Host) -> bool { h.with_web({ mut w => w.watch.is_on }) ?? fal
 priv fn observing_wants_frame(h: Host) -> bool {
     let state = h.with_web({ mut w => (w.watch.is_on, w.watch.is_new, w.watch.seen) }) ?? (false, false, 0u64)
     if !state.0 { return false }
-    state.1 || (h.page.with({ mut p => p.stale > .Paint }) ?? false) || places_around(h) != state.2
+    state.1 || is_stale_around(h) || shows_around(h) != state.2
+}
+
+/// Whether this page or one around it has yet to be laid out.
+priv fn is_stale_around(h: Host) -> bool {
+    let at = h
+    while true {
+        if at.page.with({ mut p => p.stale > .Paint }) ?? false { return true }
+        let .Some(a) = around(at) else { return false }
+        at = a.host
+    }
+    false
+}
+
+/// The page of the window that all frames around this one are in, and whether scripts here may use it.
+priv fn outermost_of(h: Host) -> (Host, bool) {
+    let at = h
+    while around(at) is .Some(a) { at = a.host }
+    (at, shares_origin(h, at))
+}
+
+priv fn note_svg(h: Host, target: nt.base.NodeId) {
+    if h.page.with({ mut p => p.is_inside_svg(target) }) == .Some(true) { let _ = h.with_web({ mut w => w.watch.in_svg = true }) }
+}
+
+/// Changes whenever something in this page or in those around it may show elsewhere, or look different if an observer
+/// asks for that.
+priv fn shows_around(h: Host) -> u64 {
+    let tracks = h.with_web({ mut w => w.watch.tracks }) ?? false
+    let sum: u64 = 1
+    if h.with_web({ mut w => w.watch.in_svg }) == .Some(true) { sum += h.page.with({ mut p => p.doc.version() }) ?? 0 }
+    let at = h
+    while true {
+        sum += at.page.with({ mut p => if tracks { p.looks_version() + p.shows_version() } else { p.shows_version() } }) ?? 0
+        let .Some(a) = around(at) else { return sum }
+        at = a.host
+    }
+    sum
 }
 
 priv fn run_observers(h: Host) needs { Js } {
@@ -76,20 +118,23 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
             Js.ret_undefined()
         }
         OBSERVER_WAKE => {
+            let tracks = arg(args, 0).number == 1.0
             let _ = h.with_web() { mut w =>
                 w.watch.is_on = true
                 w.watch.is_new = true
+                w.watch.tracks = w.watch.tracks || tracks
             }
             Js.ret_undefined()
         }
         OBSERVER_CHANGED => {
+            fit_to_around(h)
             let _ = h.page.with() { mut p =>
                 p.bring_to(.Paint)
                 // What a callback's layout scrolled is news of this frame, as each pass of
                 // LocalFrameView::UpdateLifecyclePhasesInternal ends with the deferred scroll events.
                 p.settle_scrolls()
             }
-            let places = places_around(h)
+            let places = shows_around(h)
             let changed = h.with_web() { mut w =>
                 let is_changed = w.watch.is_new || w.watch.seen != places
                 w.watch.is_new = false
@@ -100,33 +145,43 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
         }
         MEASURE => {
             let .Some(target) = numbered_node(h, args, 0) else { return Js.ret_null() }
+            note_svg(h, target)
             let found = h.page.with() { mut p =>
                 // Nothing is told of what is skipped. ResizeObservation::ObservationSizeOutOfSync.
+                p.find_boxes(target)
                 (p.is_in_skipped(target), p.measure(target), p.corner_of(target))
             } ?? (false, .None, (0.0, 0.0))
             if found.0 { return Js.ret_bool(false) }
             let (_, .Some(m), corner) = found else { return Js.ret_undefined() }
-            ret_numbers(c, [m.content.x, m.content.y, m.content.w, m.content.h, m.border.0, m.border.1, if m.vertical { 1.0 } else { 0.0 }, corner.0, corner.1])
+            ret_numbers(c, [m.content.x, m.content.y, m.content.w, m.content.h, m.border.0, m.border.1, if m.vertical { 1.0 } else { 0.0 }, corner.0, corner.1, m.zoomed.0, m.zoomed.1])
         }
         MEET => {
             let .Some(target) = numbered_node(h, args, 0) else { return Js.ret_null() }
             let root = numbered_node(h, args, 2) ?? nt.base.NodeId.none()
             let margins = [nt.page.Margin { px: arg(args, i * 2 + 4).number, percent: arg(args, i * 2 + 5).number } for i in 0u64..4]
             let edges: [nt.page.Margin; 4] = [margins[0], margins[1], margins[2], margins[3]]
-            // Only the window of the outermost page has the margins. -2 stands for the document as the root.
+            // Only the window of the outermost page has the margins, and only for its own origin, which alone hears
+            // where it is. -2 stands for the document as the root.
             let is_outer = around(h).is_none() || !root.is_none() || arg(args, 2).number == -2.0
-            let none: [nt.page.Margin; 4] = [nt.page.Margin { px: 0.0, percent: 0.0 }; 4]
+            let is_open = is_outer || outermost_of(h).1
+            let tracks = arg(args, 20).number == 1.0
+            let more = [nt.page.Margin { px: arg(args, i * 2 + 12).number, percent: arg(args, i * 2 + 13).number } for i in 0u64..4]
+            let scrolled: [nt.page.Margin; 4] = [more[0], more[1], more[2], more[3]]
+            note_svg(h, target)
             let found = h.page.with() { mut p =>
                 if p.is_in_skipped(target) { return Option.None }
-                p.meet(target, root, if is_outer { edges } else { none })
+                p.find_boxes(target)
+                p.meet_scrolled(target, root, if is_outer { edges } else { nt.page.NO_MARGINS }, scrolled)
             } ?? .None
-            if !is_outer && found is .Some(m) { found = .Some(meet_through(h, m, edges)) }
+            let shows = tracks && found is .Some(m) && m.meets && (h.page.with({ mut p => p.is_uncovered(target, m.target) }) ?? false)
+            if !is_outer && found is .Some(m) { found = .Some(meet_through(h, m, if is_open { edges } else { nt.page.NO_MARGINS }, scrolled, mut shows)) }
             let .Some(m) = found else { return Js.ret_undefined() }
             let all: Vec<f64> = []
             for r in [m.target, m.root, m.common] { for v in [r.x, r.y, r.w, r.h] { all.push(v) } }
-            all.push(if m.meets { 1.0 } else { 0.0 })
+            for yes in [m.meets, shows, !is_open] { all.push(if yes { 1.0 } else { 0.0 }) }
             ret_numbers(c, all)
         }
+        LOOKS => Js.ret_number(shows_around(h).to_f64())
         NUMBERS => ret_numbers(c, [arg(args, 0).at.to_f64(), arg(args, 0).len.to_f64()])
         REPORT_ERROR => {
             // The function throws the value. One that isn't an error has no place of its own, so it gets that of
@@ -157,12 +212,12 @@ priv fn observe_call(c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
     }
 }
 
-/// What the pages around a frame leave of `m`, up to the window of the outermost one.
-/// IntersectionGeometry, for targets in local frames.
-priv fn meet_through(h: Host, m: nt.page.Meeting, margins: [nt.page.Margin; 4]) -> nt.page.Meeting needs { nt.text.Shaper } {
+/// What the pages around a frame leave of `m`, up to the window of the outermost one. `shows` stays only while
+/// nothing in them is drawn over the target. IntersectionGeometry, for targets in local frames.
+priv fn meet_through(h: Host, m: nt.page.Meeting, margins: [nt.page.Margin; 4], scrolled: [nt.page.Margin; 4], mut shows: bool) -> nt.page.Meeting needs { nt.text.Shaper } {
     let path: Vec<nt.script.Around> = []
     let out = m
-    let none: [nt.page.Margin; 4] = [nt.page.Margin { px: 0.0, percent: 0.0 }; 4]
+    let target = m.target
     let at = h
     while around(at) is .Some(a) {
         let is_last = around(a.host).is_none()
@@ -170,12 +225,22 @@ priv fn meet_through(h: Host, m: nt.page.Meeting, margins: [nt.page.Margin; 4]) 
         let next = a.host.page.with() { mut p =>
             p.bring_to(.Paint)
             let .Some(n) = p.doc.resolve(a.node) else { return Option.None }
-            p.meet_inside(n, part, if is_last { margins } else { none })
+            p.meet_inside(n, part, if is_last { margins } else { nt.page.NO_MARGINS }, scrolled)
         } ?? .None
         let .Some(there) = next else {
             out.meets = false
             out.common = nt.page.CssRect.zero()
             break
+        }
+        if shows {
+            let r = target
+            let next = a.host.page.with() { mut p =>
+                let .Some(n) = p.doc.resolve(a.node) else { return Option.None }
+                let .Some(shown) = p.rect_from_frame(a.node, r) else { return Option.None }
+                Option.Some((shown, p.is_uncovered(n, shown)))
+            } ?? .None
+            shows = next is .Some(x) && x.1
+            if next is .Some(x) { target = x.0 }
         }
         out.root = there.root
         out.meets = out.meets && there.meets
@@ -213,19 +278,20 @@ priv fn ret_numbers(c: Call, all: [f64]) needs { Js } {
 priv fn observer_members_inside(mut t: Vec<Member>) {
     m(mut t, "__hook", "f", OBSERVER_HOOK)
     m(mut t, "__mend", "f", OBSERVER_MEND)
-    m(mut t, "__wake", "", OBSERVER_WAKE)
+    m(mut t, "__wake", "d", OBSERVER_WAKE)
     m(mut t, "__changed", "", OBSERVER_CHANGED)
     m(mut t, "__measure", "dd", MEASURE)
     m(mut t, "__numbers", "N", NUMBERS)
     m(mut t, "__tell", "foo", TELL)
     m(mut t, "__report", "fo", REPORT_ERROR)
-    m(mut t, "__meet", "dddddddddddd", MEET)
+    m(mut t, "__meet", "ddddddddddddddddddddd", MEET)
+    m(mut t, "__looks", "", LOOKS)
 }
 
 pub const OBSERVER_SETUP: str = r#"inside => {
   const key = {};
   const native = name => inside[name].bind(inside);
-  const [hook, wake, changed, measure, meet, tell, numbers] = ['__hook', '__wake', '__changed', '__measure', '__meet', '__tell', '__numbers'].map(native);
+  const [hook, wake, changed, measure, meet, tell, numbers, looks] = ['__hook', '__wake', '__changed', '__measure', '__meet', '__tell', '__numbers', '__looks'].map(native);
   const { setTimeout } = globalThis;
   const define = (type, name) => {
     for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
@@ -245,11 +311,11 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   const kind = node => { try { return kindOf.call(node); } catch { return 0; } };
   const viewOf = e => (e.ownerDocument ?? e).defaultView;
   const isFar = e => { const view = viewOf(e); return view !== null && view !== globalThis; };
-  // An observer in the page of `target` stands in for ours there.
-  const standIn = (others, self, call, target, name, options) => {
+  // An observer in the page of `target` stands in for ours there. `own` makes entries of ours from its entries.
+  const standIn = (others, self, call, target, name, own, options) => {
     const view = viewOf(target);
     let mine = others.find(o => o.view === view);
-    if (!mine) others.push(mine = { view, inner: new view[name](entries => tell(call, self, entries), options) });
+    if (!mine) others.push(mine = { view, inner: new view[name](entries => tell(call, self, entries.map(e => own(e, view))), options) });
     return mine.inner;
   };
   const element = (e, count, method, name) => {
@@ -261,6 +327,15 @@ pub const OBSERVER_SETUP: str = r#"inside => {
   // What an element is observed by. This is what keeps an observer alive that no script holds.
   const watchers = new WeakMap();
   let isHooked = false, serial = 0;
+  const start = () => {
+    if (!isHooked) {
+      hook(frame);
+      // A generator that was stopped counts as running for good.
+      native('__mend')(() => { if (steps) { steps = null; wake(0); } });
+    }
+    isHooked = true;
+    wake(0);
+  };
   // The targets of one observer. `list` holds those of all observers of its kind that have any, in the
   // order in which the observers were made, as rows that keep neither targets nor observers alive.
   class Targets {
@@ -285,13 +360,7 @@ pub const OBSERVER_SETUP: str = r#"inside => {
         if (this.#list[at - 1] !== all) this.#list.splice(at, 0, all);
       }
       all.rows.push(row);
-      if (!isHooked) {
-        hook(frame);
-        // A generator that was stopped counts as running for good.
-        native('__mend')(() => { if (steps) { steps = null; wake(); } });
-      }
-      isHooked = true;
-      wake();
+      start();
     }
     drop(target, observer) {
       const row = this.#seen.get(target);
@@ -330,11 +399,11 @@ pub const OBSERVER_SETUP: str = r#"inside => {
 
   class ResizeObserverSize {
     #inline; #block;
-    constructor(secret, inline, block) { only(secret, 'ResizeObserverSize'); this.#inline = inline; this.#block = block; }
+    constructor() { const [secret, inline, block] = arguments; only(secret, 'ResizeObserverSize'); this.#inline = inline; this.#block = block; }
     get inlineSize() { return this.#inline; }
     get blockSize() { return this.#block; }
   }
-  const NOTHING = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const NOTHING = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   const BOXES = ['content-box', 'border-box', 'device-pixel-content-box'];
   // SnapSizeToPixel in Blink: how many px a length covers depends on where it starts.
   const snap = (length, at) => {
@@ -346,11 +415,11 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     if (box === 1) return [m[4], m[5]];
     if (box === 0) return [m[2], m[3]];
     const r = devicePixelRatio;
-    return [snap(m[2] * r, m[7] * r), snap(m[3] * r, m[8] * r)];
+    return [snap(m[9] * r, m[7] * r), snap(m[10] * r, m[8] * r)];
   };
   class ResizeObserverEntry {
     #target; #size; #rect; #lists = [];
-    constructor(secret, target, m) { only(secret, 'ResizeObserverEntry'); this.#target = target; this.#size = m; }
+    constructor() { const [secret, target, m] = arguments; only(secret, 'ResizeObserverEntry'); this.#target = target; this.#size = m; }
     #list(box) {
       const [w, h] = size(this.#size, box);
       return this.#lists[box] ??= Object.freeze([this.#size[6] ? new ResizeObserverSize(key, h, w) : new ResizeObserverSize(key, w, h)]);
@@ -361,6 +430,12 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     get borderBoxSize() { return this.#list(1); }
     get devicePixelContentBoxSize() { return this.#list(2); }
   }
+  // The size that a page of another window measured, as an entry of ours.
+  const ownSize = e => {
+    const { x, y, width, height } = e.contentRect, border = e.borderBoxSize[0], device = e.devicePixelContentBoxSize[0];
+    const isAcross = e.contentBoxSize[0].inlineSize !== width, side = s => isAcross ? [s.blockSize, s.inlineSize] : [s.inlineSize, s.blockSize];
+    return new ResizeObserverEntry(key, e.target, [x, y, width, height, ...side(border), isAcross ? 1 : 0, 0, 0, ...side(device).map(v => v / devicePixelRatio)]);
+  };
   const resizing = [];
   class ResizeObserver {
     #callback; #targets = new Targets(resizing, this); #others = [];
@@ -370,14 +445,14 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       const asked = options?.box;
       const box = asked === undefined ? 0 : BOXES.indexOf(String(asked));
       if (box < 0) throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '${asked}' is not a valid enum value of type ResizeObserverBoxOptions.`);
-      if (isFar(target)) return standIn(this.#others, this, this.#callback, target, 'ResizeObserver').observe(target, options);
+      if (isFar(target)) return standIn(this.#others, this, this.#callback, target, 'ResizeObserver', ownSize).observe(target, options);
       if (this.#targets.get(target)?.box === box) return;
       this.#targets.drop(target, this);
       this.#targets.add(target, this, { box, w: -1, h: -1 });
     }
     unobserve(target) {
       element(target, arguments.length, 'unobserve', 'ResizeObserver');
-      if (isFar(target)) return standIn(this.#others, this, this.#callback, target, 'ResizeObserver').unobserve(target);
+      if (isFar(target)) return standIn(this.#others, this, this.#callback, target, 'ResizeObserver', ownSize).unobserve(target);
       this.#targets.drop(target, this);
     }
     disconnect() {
@@ -403,7 +478,8 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       if (m === null) { row.isGone = state.isStale = true; continue; }
       if (m === false) continue;
       m ??= NOTHING;
-      const [w, h] = size(m, row.box);
+      // Along the text and across, so that turning the text alone can count as a change.
+      const [w, h] = m[6] ? size(m, row.box).reverse() : size(m, row.box);
       if (w === row.w && h === row.h) continue;
       const target = row.target.deref();
       if (!target) continue;
@@ -428,7 +504,7 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       if (!due.length) {
         if (state.skipped) {
           // The next frame goes on with them.
-          wake();
+          wake(0);
           dispatchEvent(new ErrorEvent('error', { message: 'ResizeObserver loop completed with undelivered notifications.', cancelable: true }));
         }
         return;
@@ -437,24 +513,26 @@ pub const OBSERVER_SETUP: str = r#"inside => {
         deliver(o, found);
         yield;
       }
-      if (!changed()) return;
+      // Those that lie too high for this pass still have to be told of.
+      if (!changed() && !state.skipped) return;
       depth = state.shallowest;
     }
   };
 
   class IntersectionObserverEntry {
     #target; #m; #ratio; #hit; #time; #rects = [];
-    constructor(secret, target, m, ratio, hit, time) {
+    constructor(init) {
+      const [secret, target, m, ratio, hit, time] = arguments;
       only(secret, 'IntersectionObserverEntry');
       this.#target = target; this.#m = m; this.#ratio = ratio; this.#hit = hit; this.#time = time;
     }
     #rect(i) { const m = this.#m, k = i * 4; return this.#rects[i] ??= new DOMRectReadOnly(m[k], m[k + 1], m[k + 2], m[k + 3]); }
     get time() { return this.#time; }
-    get rootBounds() { return this.#rect(1); }
+    get rootBounds() { return this.#m[14] === 1 ? null : this.#rect(1); }
     get boundingClientRect() { return this.#rect(0); }
     get intersectionRect() { return this.#rect(2); }
     get isIntersecting() { return this.#hit; }
-    get isVisible() { return false; }
+    get isVisible() { return this.#hit && this.#m[13] === 1; }
     get intersectionRatio() { return this.#ratio; }
     get target() { return this.#target; }
   }
@@ -475,12 +553,20 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     const all = [top, right, bottom, left];
     return [all.flat(), all.map(([px, percent]) => percent ? `${+percent.toPrecision(6)}%` : `${px}px`).join(' ')];
   };
-  const AWAY = new Array(12).fill(0);
+  const AWAY = new Array(15).fill(0);
+  // What a page of another window saw, as an entry of ours with the time of our page.
+  const ownCrossing = (e, view) => {
+    const rect = r => r ? [r.x, r.y, r.width, r.height] : [0, 0, 0, 0], yes = v => v ? 1 : 0;
+    const m = [...rect(e.boundingClientRect), ...rect(e.rootBounds), ...rect(e.intersectionRect), yes(e.isIntersecting), yes(e.isVisible), yes(!e.rootBounds)];
+    return new IntersectionObserverEntry(key, e.target, m, e.intersectionRatio, e.isIntersecting, e.time + view.performance.timeOrigin - performance.timeOrigin);
+  };
+  // New targets in other documents than the root. They get one entry, which says that they are not in it.
+  const strays = [];
   const crossing = [];
   // The observers that have something to report once their tasks run.
   const waiting = new Set();
   class IntersectionObserver {
-    #callback; #root = null; #margin; #scrollMargin; #thresholds; #delay; #tracks; #targets; #records = []; #others = [];
+    #callback; #root = null; #margin; #scrollMargin; #thresholds; #delay; #tracks; #targets; #records = []; #others = []; #strays = new WeakSet();
     constructor(callback_, options = undefined) {
       this.#callback = callback(callback_, arguments.length, 'IntersectionObserver');
       const root = options?.root ?? null;
@@ -497,7 +583,7 @@ pub const OBSERVER_SETUP: str = r#"inside => {
       this.#tracks = !!options?.trackVisibility;
       if (this.#tracks && this.#delay < 100) throw new DOMException(INIT + "To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option.", 'NotSupportedError');
       this.#targets = new Targets(crossing, this, {
-        root: kind(root) === 1 && !isFar(root) ? numbers(root) : [root === null ? -1 : -2, 0], margin: this.#margin[0], thresholds: this.#thresholds,
+        root: kind(root) === 1 && !isFar(root) ? numbers(root) : [root === null ? -1 : -2, 0], hasRoot: root !== null, margins: [...this.#margin[0], ...this.#scrollMargin[0], this.#tracks ? 1 : 0], thresholds: this.#thresholds, delay: this.#delay,
       });
     }
     get root() { return this.#root; }
@@ -508,45 +594,73 @@ pub const OBSERVER_SETUP: str = r#"inside => {
     get trackVisibility() { return this.#tracks; }
     observe(target) {
       element(target, arguments.length, 'observe', 'IntersectionObserver');
-      if (isFar(target)) return this.#far(target)?.observe(target);
-      if (!this.#targets.get(target)) this.#targets.add(target, this, { index: -1 });
+      if (isFar(target)) {
+        const there = this.#far(target);
+        if (there) return there.observe(target);
+        if (this.#strays.has(target)) return;
+        this.#strays.add(target);
+        strays.push([this, target]);
+        return start();
+      }
+      if (this.#targets.get(target)) return;
+      this.#targets.add(target, this, { index: -1, isVisible: false, seen: -1, at: -Infinity });
+      if (this.#tracks) wake(1);
     }
     #far(target) {
       // A root says nothing about elements of other documents.
       const root = this.#root;
       if (root && viewOf(root) !== viewOf(target)) return;
       const options = { root, rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds, delay: this.#delay, trackVisibility: this.#tracks };
-      return standIn(this.#others, this, this.#callback, target, 'IntersectionObserver', options);
+      return standIn(this.#others, this, this.#callback, target, 'IntersectionObserver', ownCrossing, options);
     }
     unobserve(target) {
       element(target, arguments.length, 'unobserve', 'IntersectionObserver');
-      if (isFar(target)) return this.#far(target)?.unobserve(target);
+      if (isFar(target)) this.#far(target)?.unobserve(target);
+      this.#strays.delete(target);
       this.#targets.drop(target, this);
+      if (this.#records.length) this.#records = this.#records.filter(e => e.target !== target);
     }
     disconnect() {
       this.#targets.clear(this);
+      this.#strays = new WeakSet();
       this.#records = [];
       for (const o of this.#others.splice(0)) o.inner.disconnect();
     }
-    takeRecords() { const all = this.#records; this.#records = []; return all.concat(...this.#others.map(o => o.inner.takeRecords())); }
+    takeRecords() { const all = this.#records; this.#records = []; return all.concat(...this.#others.map(o => o.inner.takeRecords().map(e => ownCrossing(e, o.view)))); }
     static own(o) { const all = o.#records; o.#records = []; return all; }
     static record(o, entry) { o.#records.push(entry); }
+    static isStray(o, target) { return o.#strays.has(target); }
     static report(o) {
       const records = own(o);
       if (records.length) tell(o.#callback, o, records);
     }
   }
-  const { record, report, own } = IntersectionObserver;
+  const { record, report, own, isStray } = IntersectionObserver;
+  delete IntersectionObserver.isStray;
   delete IntersectionObserver.own;
   delete IntersectionObserver.record;
   delete IntersectionObserver.report;
+  const promise = o => {
+    if (waiting.has(o)) return;
+    waiting.add(o);
+    setTimeout(() => {
+      waiting.delete(o);
+      report(o);
+    }, 0);
+  };
+  let alarm = 0;
   const cross = () => {
-    const time = performance.now();
-    let isStale = false;
-    for (const { rows, root, margin, thresholds, observer } of crossing) {
+    const time = performance.now(), version = looks();
+    let isStale = false, wait = Infinity;
+    for (const { rows, root, hasRoot, margins, thresholds, delay, observer } of crossing) {
       let due = null;
       for (const row of rows) {
-        const m = meet(row.id, row.generation, ...root, ...margin);
+        // What this one is asked about hasn't changed since its last look.
+        if (row.seen === version) continue;
+        if (time < row.at + delay) { wait = Math.min(wait, row.at + delay - time); continue; }
+        row.seen = version;
+        row.at = time;
+        const m = meet(row.id, row.generation, ...root, ...margins);
         if (m === null) { row.isGone = isStale = true; continue; }
         let ratio = 0, index = 0;
         if (m?.[12]) {
@@ -555,28 +669,32 @@ pub const OBSERVER_SETUP: str = r#"inside => {
           const next = thresholds.findIndex(t => t > ratio);
           index = next < 0 ? thresholds.length : next;
         }
-        if (index === row.index) continue;
+        const isVisible = index > 0 && m[13] === 1;
+        if (index === row.index && isVisible === row.isVisible) continue;
         const target = row.target.deref(), o = observer.deref();
         if (!target || !o) continue;
+        // Nobody looks at documents without a window.
+        if (row.index < 0 && !hasRoot && viewOf(target) === null) { row.seen = -1; continue; }
         row.index = index;
+        row.isVisible = isVisible;
         record(o, new IntersectionObserverEntry(key, target, m ?? AWAY, ratio, index > 0, time));
         due = o;
       }
-      if (!due || waiting.has(due)) continue;
-      const o = due;
-      waiting.add(o);
-      setTimeout(() => {
-        waiting.delete(o);
-        report(o);
-      }, 0);
+      if (due) promise(due);
+    }
+    for (const [o, target] of strays.splice(0)) {
+      if (!isStray(o, target)) continue;
+      record(o, new IntersectionObserverEntry(key, target, AWAY, 0, false, time));
+      promise(o);
     }
     if (isStale) sweep(crossing);
+    if (wait < Infinity && !alarm) alarm = setTimeout(() => { alarm = 0; wake(0); }, Math.ceil(wait));
   };
   for (const [name, type] of Object.entries({ ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry })) define(type, name);
   const look = function* () {
     if (!changed()) return;
     if (resizing.length) yield* resize();
-    if (crossing.length) cross();
+    if (crossing.length || strays.length) cross();
   };
   // Returns to the event loop after each callback, whose microtasks run before the next look, and is
   // called again as long as it answers `true`.
