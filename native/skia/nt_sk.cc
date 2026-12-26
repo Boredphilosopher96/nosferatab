@@ -1057,8 +1057,17 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   SkString family;
   f->face->getFamilyName(&family);
   // As SimpleFontData, which measures the glyph instead of trusting the font's table.
-  float x = 0;
-  if (SkGlyphID g = f->face->unicharToGlyph('x')) x = -s.getBounds(g, nullptr).fTop;
+  float x = 0, x_width = 0;
+  if (SkGlyphID g = f->face->unicharToGlyph('x')) {
+    x = -s.getBounds(g, nullptr).fTop;
+    x_width = s.getWidth(g);
+  }
+  // SimpleFontData::PlatformGlyphInit, for the width of text fields. It doesn't trust the font on macOS.
+#ifdef __APPLE__
+  float avg = x_width, max = -1;
+#else
+  float avg = m.fAvgCharWidth ? m.fAvgCharWidth : x_width, max = SkScalarRoundToScalar(m.fXMax - m.fXMin);
+#endif
   // SimpleFontData::NormalizedTypoAscentAndDescent.
   uint8_t t[4];
   float up = 0, all = 0;
@@ -1068,7 +1077,7 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   }
   if (up <= 0 || up > all) up = -m.fAscent, all = up + m.fDescent;
   *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
-        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"),
+        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"), avg, max,
         all > 0 ? up / all : 0};
 }
 void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n, float *o) {
