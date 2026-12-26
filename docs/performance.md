@@ -120,6 +120,12 @@ methods of a class at its first use, and that took a third of the first click's 
 only looks for what is under the pointer and whether the focused element can keep focus, wait for that question,
 up to 0.5 ms (`Realm.put_off_check`). Further input lets them go first, as before.
 
+**What a load doesn't wait for.** A document's bytes are parsed to the first script before its page has a world for
+scripts (`Page.begin_ahead`), so that the server works on the style sheets meanwhile. No command finds the page
+like that, and a driver with a script of its own for each new document gets the plain order. Once every web font
+that a style names is here, the `load` event doesn't wait for the layout, which follows after 0.5 ms or when
+something asks for it (`Page.lay_out_owed`). On the page with one card this took a quarter off the time to the `load` event.
+
 ## Budgets
 
 These are targets, and nothing of ours is measured against them yet. A target that proves wrong is
