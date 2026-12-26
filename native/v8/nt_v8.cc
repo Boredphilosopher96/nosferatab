@@ -3901,8 +3901,21 @@ static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
 }
 static void make_friends(nt_v8_rt *rt, World *w) {
   Enter e(rt);
-  w->context.Get(rt->iso)->SetSecurityToken(nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken());
+  Local<Value> token = w->friend_of ? nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken() : w->friend_token.Get(rt->iso);
+  w->context.Get(rt->iso)->SetSecurityToken(token);
   w->friend_of = nullptr;
+  w->friend_token.Reset();
+}
+// Those who wait for the globals of a world that closes still belong together.
+static void leave_friends(nt_v8_rt *rt, World *w) {
+  for (auto &o : rt->worlds) {
+    if (!o || o.get() == w || o->friend_of != w) continue;
+    o->friend_of = w->friend_of == w ? nullptr : w->friend_of;
+    if (w->context.IsEmpty() && w->friend_token.IsEmpty()) continue;
+    Enter e(rt);
+    o->friend_of = nullptr;
+    o->friend_token.Reset(rt->iso, w->context.IsEmpty() ? w->friend_token.Get(rt->iso) : w->context.Get(rt->iso)->GetSecurityToken());
+  }
 }
 // Gives a world its globals, when something needs them for the first time.
 static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
@@ -3971,13 +3984,14 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     }
     (void)cx->Global()->CreateDataProperty(cx, key, value);
   }
-  if (w->friend_of) make_friends(rt, w);
+  if (w->friend_of || !w->friend_token.IsEmpty()) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
 void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   rt->shares = true;
   World *w = rt->worlds[to].get();
   w->friend_of = rt->worlds[from].get();
+  w->friend_token.Reset();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
 void nt_v8_share_memory(nt_v8_rt *rt, uint32_t world) {
@@ -4028,9 +4042,8 @@ static void drop_values(nt_v8_rt *rt, World *w) {
 }
 static void close_world(nt_v8_rt *rt, uint32_t id) {
   World *w = rt->worlds[id].get();
+  leave_friends(rt, w);
   if (w->context.IsEmpty()) {
-    for (auto &o : rt->worlds)
-      if (o && o->friend_of == w) o->friend_of = nullptr;
     std::erase(w->group->worlds, w);
     if (!--w->group->open) rt->groups.erase(w->group->id);
     rt->worlds[id].reset();
