@@ -1,0 +1,867 @@
+Applies to fd1d6938fbcc4216d1d3e156e820b14d5f9df663
+
+diff --git a/engine/layout/scroll.blood b/engine/layout/scroll.blood
+index 8e1b5c0d..1f0348ec 100644
+--- a/engine/layout/scroll.blood
++++ b/engine/layout/scroll.blood
+@@ -551,6 +551,24 @@ priv fn Tree.shift(mut t: Tree, i: u64, dx: nt.base.Lu, dy: nt.base.Lu) {
+ /// Whether something on the page moves when the window does.
+ pub fn Tree.follows_window(t: Tree) -> bool { !t.fixed.is_empty() || !t.stuck.is_empty() }
+ 
++/// Whether Chromium gives fragment `i` a layer of its own because it stays while something scrolls.
++/// CompositingReasonsForScrollDependentPosition.
++pub fn Tree.stays(t: Tree, styles: nt.style.Styles, i: u64) -> bool {
++    let f = t.fragments[i]
++    match styles.box_of(f.style).position {
++        .Fixed => f.parent.raw == 0 && !t.scrollers.is_empty() && t.scrollers[0].fragment.raw == 0 && (t.scrollers[0].overflows_x() || t.scrollers[0].overflows_y())
++        .Sticky => {
++            let inset = styles.surround_of(f.style).inset
++            let .Some(k) = t.scroller_around(styles, nt.base.FragmentId { raw: i.to_u32() }) else { return false }
++            !(is_auto(inset.left) && is_auto(inset.right)) && t.scrollers[k].overflows_x() || !(is_auto(inset.top) && is_auto(inset.bottom)) && t.scrollers[k].overflows_y()
++        }
++        _ => false
++    }
++}
++
++priv fn Scroller.overflows_x(s: Scroller) -> bool { s.most_x > s.least_x }
++priv fn Scroller.overflows_y(s: Scroller) -> bool { s.most_y > s.least_y }
++
+ /// How far the window is scrolled over the page.
+ pub fn Tree.window(t: Tree) -> nt.base.Point {
+     if t.scrollers.is_empty() { return nt.base.Point { x: zero(), y: zero() } }
+diff --git a/engine/paint/dump.blood b/engine/paint/dump.blood
+index 2893e84f..60c3cd7e 100644
+--- a/engine/paint/dump.blood
++++ b/engine/paint/dump.blood
+@@ -18,6 +18,7 @@ priv fn words_of(op: u32) -> view str {
+     else if op == OP_LAYER { "fuffff" }
+     else if op == OP_LINE { "fffffffuc" }
+     else if op == OP_WAVE { "fffffffffc" }
++    else if op == OP_OWN { "ffffffff" }
+     else if op == OP_BOX_SHADOW { "ffffffffffffffffc" }
+     else if op == OP_CLIP_PATH { "uP" }
+     else if op == OP_FILL_PATH { "cuP" }
+@@ -50,6 +51,7 @@ priv fn name_of(op: u32) -> view str {
+     else if op == OP_LAYER { "layer" }
+     else if op == OP_LINE { "line" }
+     else if op == OP_WAVE { "wave" }
++    else if op == OP_OWN { "own" }
+     else if op == OP_BOX_SHADOW { "box_shadow" }
+     else if op == OP_CLIP_PATH { "clip_path" }
+     else if op == OP_FILL_PATH { "fill_path" }
+diff --git a/engine/paint/ops.blood b/engine/paint/ops.blood
+index 9837049b..f3f511bb 100644
+--- a/engine/paint/ops.blood
++++ b/engine/paint/ops.blood
+@@ -132,6 +132,10 @@ pub const OP_BACKDROP: u32 = 26
+ /// control points lie from the middle, the width of the line, where the rectangle starts above the middle
+ /// and the color.
+ pub const OP_WAVE: u32 = 27
++/// Starts what Chromium gives a layer of its own in the compositor: the rectangle of that layer, in px that
++/// only a transform moves, and one around all that is drawn in it. Everything is cut into tiles from the corner of the layer on, instead of
++/// from that of the page. Ends like `Save`.
++pub const OP_OWN: u32 = 28
+ 
+ /// 20 words: image, sampling as in `Image`, target x y w h and radii, corner x y of the first copy,
+ /// px per pixel of the file across and down, room between copies across and down. An axis repeats
+@@ -303,6 +307,11 @@ priv fn put_stroke(mut l: List, s: Stroke, color: nt.base.Color) {
+ }
+ 
+ pub fn List.save(mut l: List) { head(mut l, OP_SAVE, 0) }
++pub fn List.own(mut l: List, bounds: RectF, most: RectF) {
++    head(mut l, OP_OWN, 8)
++    put_rect(mut l, bounds)
++    put_rect(mut l, most)
++}
+ pub fn List.restore(mut l: List) { head(mut l, OP_RESTORE, 0) }
+ 
+ pub fn List.transform(mut l: List, m: Matrix) {
+diff --git a/engine/paint/page.blood b/engine/paint/page.blood
+index c34ef9b0..a6aa2f23 100644
+--- a/engine/paint/page.blood
++++ b/engine/paint/page.blood
+@@ -129,7 +129,7 @@ priv fn ground_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64
+         style: id, at
+         border: nt.style.Sides { top: kept(edges, 1, b.top.width), right: kept(edges, 2, b.right.width), bottom: kept(edges, 4, b.bottom.width), left: kept(edges, 8, b.left.width) }
+         padding: padding_of(styles, tree, i)
+-        root: .None, viewport: if is_transformed_at(p, tree, i) { .None } else { .Some(p.view) }, scrolled: scrolled_of(styles, tree, i, at), border_hides_nothing: false
++        root: .None, viewport: view_from(p, tree, i), scrolled: scrolled_of(styles, tree, i, at), border_hides_nothing: false
+     }
+ }
+ 
+@@ -213,18 +213,23 @@ priv fn padding_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> nt.
+ /// The width of a side that a piece of a broken box may lack.
+ priv fn kept(edges: u8, side: u8, v: nt.base.Lu) -> nt.base.Lu { if edges & side != 0 { v } else { nt.base.Lu.zero() } }
+ 
+-/// Whether a transform applies to fragment `i`, which makes a fixed background scroll with it.
+-priv fn is_transformed_at(p: Plan, tree: nt.layout.Tree, i: u64) -> bool {
+-    if p.matrices.len() == 1 && tree.foreign.is_empty() { return false }
++/// The viewport in the coordinates of fragment `i`, or `None` within a transform, which makes a fixed
++/// background scroll with it.
++priv fn view_from(p: Plan, tree: nt.layout.Tree, i: u64) -> Option<nt.base.Rect> {
++    if p.matrices.len() == 1 && tree.foreign.is_empty() { return .Some(p.view) }
++    let base: Option<nt.base.Point> = .None
+     let at = i
+     while at != 0 {
+         let layer = p.layers[p.places[at].layer.to_u64()]
+-        if layer.matrix != 0 || layer.context == IN_DRAWING { return true }
++        if layer.matrix != 0 && !layer.only_moves || layer.context == IN_DRAWING { return .None }
++        if layer.only_moves && base is .None { base = .Some(layer.base) }
+         at = tree.fragments[at].parent.raw.to_u64()
+     }
+-    false
++    .Some(if base is .Some(b) { counted_from(b, p.view) } else { p.view })
+ }
+ 
++priv fn counted_from(base: nt.base.Point, r: nt.base.Rect) -> nt.base.Rect { nt.base.Rect { x: r.x.sub(base.x), y: r.y.sub(base.y), ..r } }
++
+ /// Color::Blend on an opaque color.
+ priv fn laid_on(below: nt.base.Color, c: nt.base.Color) -> nt.base.Color {
+     let a = alpha(c)
+@@ -282,7 +287,7 @@ priv fn paint_layer(
+         return
+     }
+     // Of a layer with others in it, those can be elsewhere.
+-    if layer.matrix == 0 && p.lists[row] == p.lists[row + 1] && !style_paints_alone(styles, tree.fragments[i].style) && is_cut_away(open, tree, p, i) { return }
++    if (layer.matrix == 0 || layer.only_moves) && p.lists[row] == p.lists[row + 1] && !style_paints_alone(styles, tree.fragments[i].style) && is_cut_away(open, tree, p, i) { return }
+     let base = open.base
+     let outside_before = open.outside
+     let groups: u32 = 0
+@@ -296,6 +301,13 @@ priv fn paint_layer(
+         groups += 1
+     }
+     let id = tree.fragments[i].style
++    if layer.own {
++        switch_clip(mut l, mut open, p, layer.clip)
++        let (least, most) = p.owns[row]
++        l.own(whole_px(least), whole_px(most))
++        open.base = open.rows.len()
++        groups += 1
++    }
+     let node = tree.fragments[i].node
+     let unknown = false
+     if clip_shape(styles, ground_of(p, styles, tree, i), tree.fragments[i].edges, mut unknown) is .Some(shape) {
+@@ -317,7 +329,7 @@ priv fn paint_layer(
+         if behind.len() > 0 && styles.text_of(id).visibility == .Visible {
+             let shape = border_box(styles, id, rect_at(p.places[i], tree.fragments[i].rect), nt.layout.ALL_EDGES).outer
+             // Chromium has no more than the page to look at, so what is mirrored at its edge is the page.
+-            let seen = if layer.matrix == 0 { shape.rect.overlap(snapped_rect(p.page)) } else { shape.rect }
++            let seen = if layer.matrix == 0 || layer.only_moves { shape.rect.overlap(snapped_rect(counted_from(base_at(p, tree, i), p.page))) } else { shape.rect }
+             if !seen.is_empty() { l.backdrop(seen, shape, opacity, behind.view_of()) }
+             if mask_of(styles, id) is .Some(_) { ledger.note(.Paint, .Visual, "paint.backdrop-filter-mask", node) }
+         }
+@@ -394,6 +406,13 @@ priv fn is_cut_away(open: Open, tree: nt.layout.Tree, p: Plan, i: u64) -> bool {
+     let ink = tree.ink(i)
+     let x = at.x.add(ink.x).to_f64().to_f32()
+     let y = at.y.add(ink.y).to_f64().to_f32()
++    let own = p.layers[at.layer.to_u64()]
++    if at.layer != 0 && own.only_moves {
++        // Its clip counts from the corner of what is around it.
++        let m = p.matrices[own.matrix.to_u64()].m
++        x += m[2].to_f32()
++        y += m[5].to_f32()
++    }
+     let r = clip.shape.rect
+     y - p.reach > r.bottom() || y + ink.h.to_f64().to_f32() + p.reach < r.y || x - p.reach > r.right() || x + ink.w.to_f64().to_f32() + p.reach < r.x
+ }
+@@ -531,7 +550,7 @@ priv fn paint_first_line(mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+     let none = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
+     paint_decoration(mut l, mut open.files, mut ledger, open.images, styles, id, nt.base.NodeId.none(), Ground {
+         style: id, at: nt.base.Rect { x: here.x.add(line.rect.x), y: here.y.add(line.rect.y), ..line.rect }, border: none, padding: none
+-        root: .None, viewport: if is_transformed_at(p, tree, i) { .None } else { .Some(p.view) }, scrolled: .None, border_hides_nothing: false
++        root: .None, viewport: view_from(p, tree, i), scrolled: .None, border_hides_nothing: false
+     }, nt.layout.ALL_EDGES, true, false, .None)
+ }
+ 
+diff --git a/engine/paint/plan.blood b/engine/paint/plan.blood
+index 2f8156be..7f889710 100644
+--- a/engine/paint/plan.blood
++++ b/engine/paint/plan.blood
+@@ -68,6 +68,12 @@ priv struct Layer {
+     keeps_depth: bool
+     /// Something in it blends with what is below, but not beyond this stacking context.
+     isolates: bool
++    /// Chromium's compositor has a layer for it.
++    own: bool = false
++    /// Its matrix has no transform. It is there because Chromium counts from the box's own corner, too.
++    only_moves: bool = false
++    /// Where the coordinates in it start, in those of the page or of the transformed box around it.
++    base: nt.base.Point = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+ }
+ 
+ /// One element's `text-decoration`, and its place in the chain of those around it.
+@@ -84,6 +90,8 @@ priv struct Decor {
+ priv struct Plan {
+     /// Some box has a `clip`.
+     cuts: bool
++    /// Some layer [[Layer.only_moves]].
++    has_moved: bool = false
+     places: Vec<Place>
+     clips: Vec<Clip>
+     layers: Vec<Layer>
+@@ -99,6 +107,9 @@ priv struct Plan {
+     /// What each fragment and all it contains can draw on, inside its own transform and
+     /// filters. Only for a page with groups, otherwise empty.
+     inks: Vec<RectF>
++    /// For every layer, where the one is that Chromium's compositor has for it, and all that may be drawn in it.
++    /// Empty when there is none.
++    owns: Vec<(RectF, RectF)> = []
+     /// How far anything draws beyond its box at most: shadows, outlines, letters.
+     reach: f32
+     /// What is inside each `svg`, by fragment. The caller fills it in.
+@@ -234,6 +245,7 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
+     p.sort_layers(tree)
+     p.find_isolation(styles, tree)
+     p.find_inks(doc, styles, tree)
++    p.find_owns(doc, styles, tree)
+     p
+ }
+ 
+@@ -363,6 +375,78 @@ priv fn Plan.find_inks(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tr
+     }
+ }
+ 
++/// Fills [[Plan.owns]] if any layer is [[Layer.own]].
++priv fn Plan.find_owns(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree) {
++    let any = false
++    for l in p.layers { if l.own { any = true } }
++    if !any { return }
++    p.owns = Vec.filled<(RectF, RectF)>(p.layers.len(), (NOTHING, NOTHING))
++    // The layer that each fragment is drawn in. What is in a `foreignObject` stays in the box of its drawing.
++    let rows = Vec.filled<u32>(p.places.len(), 0)
++    for i in 1..p.places.len() {
++        if p.places[i].below & UNSEEN != 0 {
++            rows[i] = IN_DRAWING
++            continue
++        }
++        let row = p.places[i].layer
++        if row == 0 { row = rows[tree.fragments[i].parent.raw.to_u64()] } else if p.layers[row.to_u64()].context == IN_DRAWING { row = IN_DRAWING }
++        rows[i] = row
++        if row == IN_DRAWING || row == 0 { continue }
++        let most = own_ink(doc, styles, tree, p.places[i], i)
++        // Chromium counts the box that a pointer can hit, also where nothing is drawn. How far letters reach
++        // out of their line isn't known here.
++        let r = tree.fragments[i].rect
++        let least = if tree.fragments[i].kind is .Text | .Box { floats_of(rect_at(p.places[i], r)) } else { NOTHING }
++        if tree.fragments[i].kind != .Text { least = around_both(least, most) }
++        let inner = p.places[i].clip
++        let outer = p.layers[row.to_u64()].clip
++        p.add_own(row, p.within(least, inner, outer), p.within(most, inner, outer))
++    }
++    // Contexts come before what is in them.
++    for back in 1..p.layers.len() {
++        let row = p.layers.len() - back
++        let l = p.layers[row]
++        if l.context == IN_DRAWING { continue }
++        let filters = filters_of(styles, tree.fragments[l.fragment.to_u64()].style)
++        let m = p.matrices[l.matrix.to_u64()]
++        let (least, most) = p.owns[row]
++        if !most.is_empty() { most = m.bounds(filtered_ink(filters.view_of(), most)) }
++        if !least.is_empty() { least = m.bounds(filtered_ink(filters.view_of(), least)) }
++        let to = l.context
++        // The matrix covers the whole scene.
++        if l.in_scene {
++            while p.layers[to.to_u64()].in_scene { to = p.layers[to.to_u64()].context }
++            to = p.layers[to.to_u64()].context
++        }
++        if to == 0 || to == IN_DRAWING { continue }
++        let outer = p.layers[to.to_u64()].clip
++        // One in another has its own place there, but still has to be drawn.
++        p.add_own(to, if l.own { NOTHING } else { p.within(least, l.clip, outer) }, p.within(most, l.clip, outer))
++    }
++}
++
++priv fn Plan.add_own(mut p: Plan, row: u32, least: RectF, most: RectF) {
++    let (a, b) = p.owns[row.to_u64()]
++    p.owns[row.to_u64()] = (around_both(a, least), around_both(b, most))
++}
++
++priv const NOTHING: RectF = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
++
++priv fn around_both(a: RectF, b: RectF) -> RectF { if b.is_empty() { a } else if a.is_empty() { b } else { a.union(b) } }
++
++priv fn floats_of(r: nt.base.Rect) -> RectF { RectF { x: r.x.to_f64().to_f32(), y: r.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() } }
++
++/// What the clips from `inner` out to `outer` leave of `r`.
++priv fn Plan.within(p: Plan, r: RectF, inner: u32, outer: u32) -> RectF {
++    let out = r
++    let at = inner
++    while p.clips[at.to_u64()].depth > p.clips[outer.to_u64()].depth && !out.is_empty() {
++        out = out.overlap(p.clips[at.to_u64()].shape.rect)
++        at = p.clips[at.to_u64()].parent
++    }
++    out
++}
++
+ priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, into: u64, from: u64, by_context: bool) {
+     let to = into
+     let b = p.inks[from]
+@@ -522,13 +606,30 @@ priv fn Plan.place(
+             // A generated box hangs below its own element.
+             within = context_in_document(doc, tree, p, if own { doc.parent_or_host(node) } else { node }, context)
+         }
++        if p.has_moved && (on_top || box.position == .Absolute || box.position == .Fixed) {
++            // It is drawn among boxes that can count from another corner than the box that it hangs in.
++            let from = base_at(p, tree, parent)
++            let to = base_at(p, tree, p.layers[within.to_u64()].fragment.to_u64())
++            here.x = here.x.add(from.x).sub(to.x)
++            here.y = here.y.add(from.y).sub(to.y)
++        }
+         let z = if on_top { std.i32.MAX } else if has_z { look.z_index ?? 0 } else { 0 }
+         let matrix: u32 = 0
+         let solid: u32 = 0
+         let outer = p.places[box_around(tree, i)].layer.to_u64()
+         let in_scene = transforms && p.layers[outer].keeps_depth && outer.to_u32() == within
+         let keeps_depth = kind != .Inline && !(own && node == root) && preserves_depth(styles, id)
+-        if transforms && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth) is .Some(m) {
++        // NeedsPaintOffsetTranslation.
++        let is_own = kind != .Inline && !(own && node == root) && !in_scene && !keeps_depth && !on_top && mix_of(styles, id) == BLEND_NORMAL
++            && (will & nt.style.WILL_LAYER != 0 || styles.motion.is_composited(node, tree.fragments[i].pseudo) || tree.stays(styles, i))
++        let moves = kind != .Inline && !on_top && (is_own || box.position == .Sticky || box.position == .Fixed && parent == 0)
++        let only_moves = false
++        let base = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
++        if moves {
++            let around = base_at(p, tree, p.layers[within.to_u64()].fragment.to_u64())
++            base = nt.base.Point { x: around.x.add(nt.base.Lu.from_px(here.x.round())), y: around.y.add(nt.base.Lu.from_px(here.y.round())) }
++        }
++        if (transforms || moves) && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth || moves) is .Some(m) {
+             let shown = flat(m)
+             // A box that keeps depth hides its own back alone, when it is drawn.
+             if hides_back(styles, id) && shows_back(m) && !keeps_depth { shown = Matrix { m: [0.0; 9] } }
+@@ -538,10 +639,12 @@ priv fn Plan.place(
+             }
+             if shown != Matrix.identity() {
+                 matrix = p.matrices.len().to_u32()
++                only_moves = moves && !in_scene && !keeps_depth && shown.is_step()
+                 p.matrices.push(shown)
++                if only_moves { p.has_moved = true } else { base = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() } }
+             }
+         }
+-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false })
++        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false, own: is_own, only_moves, base })
+         p.widen_clips(within, here.clip)
+         here.layer = row
+         if p.cuts && box.position == .Fixed { p.cut_like_ancestors(doc, tree, i, mut here) }
+@@ -599,6 +702,17 @@ priv fn Plan.place(
+     within
+ }
+ 
++/// [[Layer.base]] of the innermost layer around what is in fragment `i`.
++priv fn base_at(p: Plan, tree: nt.layout.Tree, i: u64) -> nt.base.Point {
++    let at = i
++    while p.has_moved && at != 0 {
++        let layer = p.layers[p.places[at].layer.to_u64()]
++        if layer.matrix != 0 { return layer.base }
++        at = tree.fragments[at].parent.raw.to_u64()
++    }
++    nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
++}
++
+ priv fn Plan.cut(mut p: Plan, mut here: Place, shape: RRect) {
+     p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
+     here.clip = (p.clips.len() - 1).to_u32()
+diff --git a/engine/paint/strips.blood b/engine/paint/strips.blood
+index 40c58531..56580c47 100644
+--- a/engine/paint/strips.blood
++++ b/engine/paint/strips.blood
+@@ -197,6 +197,12 @@ pub fn Hasher.hash(mut h: Hasher, list: List, area: Tile, rows: u32, across: u32
+                 h.stack.push(s)
+                 s.layer = .None
+             }
++            OP_OWN => {
++                step.kind = .Open
++                h.stack.push(s)
++                s.layer = .None
++                s.hash = mix(s.hash, code)
++            }
+             OP_RESTORE => {
+                 step.kind = .Close
+                 if s.layer is .Some(reach) { let _ = grid.touch(mut out, mut beyond, reach, ~s.hash) }
+diff --git a/engine/paint/transform.blood b/engine/paint/transform.blood
+index bc771c16..2e342eab 100644
+--- a/engine/paint/transform.blood
++++ b/engine/paint/transform.blood
+@@ -17,6 +17,10 @@ priv fn flat(a: nt.style.Matrix4) -> Matrix {
+     Matrix { m: [a.m[0], a.m[1], a.m[3], a.m[4], a.m[5], a.m[7], a.m[12], a.m[13], a.m[15]] }
+ }
+ 
++/// Whether it only moves things by whole px.
++pub fn Matrix.is_step(m: Matrix) -> bool {
++    m.is_affine() && m.m[0] == 1.0 && m.m[1] == 0.0 && m.m[3] == 0.0 && m.m[4] == 1.0 && m.m[2] == m.m[2].floor() && m.m[5] == m.m[5].floor()
++}
+ pub fn Matrix.is_affine(m: Matrix) -> bool { m.m[6] == 0.0 && m.m[7] == 0.0 && m.m[8] == 1.0 }
+ pub fn Matrix.determinant(a: Matrix) -> f64 {
+     let m = a.m
+diff --git a/engine/style/animate.blood b/engine/style/animate.blood
+index 11da00e3..ca9c36fa 100644
+--- a/engine/style/animate.blood
++++ b/engine/style/animate.blood
+@@ -245,6 +245,29 @@ pub fn Motion.animates(m: Motion, node: nt.base.NodeId, pseudo: Pseudo, prop: nt
+     false
+ }
+ 
++/// Whether something that has not ended moves the box or makes it fainter, which Chromium leaves to its compositor.
++/// CompositingReasonsForAnimation. One that is paused counts too.
++pub fn Motion.is_composited(m: Motion, node: nt.base.NodeId, pseudo: Pseudo) -> bool {
++    let at = m.first(node)
++    while at != 0 {
++        let r = m.rows[at.to_u64() - 1]
++        at = r.next
++        if r.pseudo != pseudo || r.off || !(r.shown.phase is .Before | .Active) { continue }
++        match r.what {
++            .Transition { prop, .. } => if is_for_compositor(prop) { return true }
++            .Frames { set, .. } => for t in m.sets[set.to_u64()].tracks { if is_for_compositor(t.prop) { return true } }
++        }
++    }
++    false
++}
++
++priv fn is_for_compositor(prop: nt.css.PropId) -> bool {
++    for p in [nt.css.prop.TRANSFORM, nt.css.prop.OPACITY, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE, nt.css.prop.FILTER, nt.css.prop.BACKDROP_FILTER] {
++        if prop.raw == p { return true }
++    }
++    false
++}
++
+ pub fn Styles.has_transitions(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -> bool {
+     let at = s.motion.first(node)
+     while at != 0 {
+diff --git a/engine/style/will_change.blood b/engine/style/will_change.blood
+index 00e572d5..814f4917 100644
+--- a/engine/style/will_change.blood
++++ b/engine/style/will_change.blood
+@@ -2,28 +2,30 @@
+ namespace nt.style
+ 
+ /// Makes a stacking context.
+-pub const WILL_STACK: u8 = 1
++pub const WILL_STACK: u16 = 1
+ /// Names a property that transforms.
+-pub const WILL_TRANSFORM: u8 = 2
++pub const WILL_TRANSFORM: u16 = 2
+ /// Names `filter` or `backdrop-filter`.
+-pub const WILL_FILTER: u8 = 4
++pub const WILL_FILTER: u16 = 4
+ /// Names `position`.
+-pub const WILL_POSITION: u8 = 8
++pub const WILL_POSITION: u16 = 8
+ /// Names `contain`.
+-pub const WILL_CONTAIN: u8 = 16
++pub const WILL_CONTAIN: u16 = 16
+ /// Names `z-index`, which stacks only where that property applies.
+-pub const WILL_ORDER: u8 = 32
++pub const WILL_ORDER: u16 = 32
+ /// Is drawn in a layer of its own from whole px on.
+-pub const WILL_SNAP: u8 = 64
++pub const WILL_SNAP: u16 = 64
+ /// Also stacks for an inline box, which the others don't.
+-pub const WILL_GROUP: u8 = 128
++pub const WILL_GROUP: u16 = 128
++/// Gets a layer of its own in Chromium's compositor.
++pub const WILL_LAYER: u16 = 256
+ 
+ /// HasPropertyThatCreatesStackingContext and StyleWillChangeData in Blink's computed_style.cc.
+-pub fn Styles.will_change(s: Styles, id: nt.base.StyleId) -> u8 {
++pub fn Styles.will_change(s: Styles, id: nt.base.StyleId) -> u16 {
+     if s.style(id).rare == 0 { return 0 }
+     match s.rare_of(id).get(nt.css.prop.WILL_CHANGE) {
+         .Some(.List { items, .. }) => {
+-            let out: u8 = 0
++            let out: u16 = 0
+             for i in items { out |= change_of(i) }
+             out
+         }
+@@ -32,7 +34,7 @@ pub fn Styles.will_change(s: Styles, id: nt.base.StyleId) -> u8 {
+     }
+ }
+ 
+-priv fn change_of(v: nt.css.Value) -> u8 {
++priv fn change_of(v: nt.css.Value) -> u16 {
+     match v {
+         .Ident(t) => change_named(t)
+         .Kw(k) => change_named(k.name())
+@@ -40,19 +42,20 @@ priv fn change_of(v: nt.css.Value) -> u8 {
+     }
+ }
+ 
+-priv fn change_named(property: view str) -> u8 {
++priv fn change_named(property: view str) -> u16 {
+     match property {
+         // CompositingReason::kPreventingSubpixelAccumulationReasons.
+         "transform" | "-webkit-transform" | "rotate" | "scale" | "perspective" | "-webkit-perspective"
+-        | "transform-style" | "-webkit-transform-style" => WILL_STACK | WILL_TRANSFORM | WILL_SNAP
+-        "translate" | "offset-path" | "offset-position" | "offset" => WILL_STACK | WILL_TRANSFORM
+-        "filter" | "-webkit-filter" | "backdrop-filter" => WILL_STACK | WILL_FILTER | WILL_GROUP
++        | "transform-style" | "-webkit-transform-style" => WILL_STACK | WILL_TRANSFORM | WILL_SNAP | WILL_LAYER
++        "translate" | "offset-path" | "offset-position" | "offset" => WILL_STACK | WILL_TRANSFORM | WILL_LAYER
++        "filter" | "-webkit-filter" | "backdrop-filter" => WILL_STACK | WILL_FILTER | WILL_GROUP | WILL_LAYER
+         "position" => WILL_STACK | WILL_POSITION
+         "contain" => WILL_STACK | WILL_CONTAIN
+         "z-index" => WILL_ORDER
+-        "opacity" => WILL_STACK | WILL_GROUP
+-        "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "-webkit-mask-box-image" | "-webkit-mask-box-image-source"
+-        | "clip-path" | "-webkit-clip-path" | "-webkit-box-reflect" | "mix-blend-mode" | "isolation" | "view-transition-name" => WILL_STACK
++        "opacity" => WILL_STACK | WILL_GROUP | WILL_LAYER
++        "top" | "right" | "bottom" | "left" | "inset" => WILL_LAYER
++        "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "clip-path" | "-webkit-clip-path" | "mix-blend-mode" => WILL_STACK | WILL_LAYER
++        "-webkit-mask-box-image" | "-webkit-mask-box-image-source" | "-webkit-box-reflect" | "isolation" | "view-transition-name" => WILL_STACK
+         _ => 0
+     }
+ }
+diff --git a/native/skia/nt_sk.cc b/native/skia/nt_sk.cc
+index daa6125d..7fa8e2d0 100644
+--- a/native/skia/nt_sk.cc
++++ b/native/skia/nt_sk.cc
+@@ -28,6 +28,7 @@
+ #include "include/core/SkFontMgr.h"
+ #include "include/core/SkFontParameters.h"
+ #include "include/core/SkGraphics.h"
++#include "include/core/SkImage.h"
+ #include "include/core/SkMaskFilter.h"
+ #include "include/core/SkPaint.h"
+ #include "include/core/SkPathBuilder.h"
+@@ -361,11 +362,11 @@ bool fits(const uint8_t *p, size_t len, int64_t w, int64_t h, uint32_t stride) {
+ enum Op : uint32_t {
+   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
+   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
+-  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop, kWave,
++  kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop, kWave, kOwn,
+   kImageTiles = 40, kOps
+ };
+ // Words of each operation. The ones that end in a path or in glyphs have at least this many.
+-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24};
++constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 3, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24};
+ enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
+ constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
+ enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
+@@ -444,13 +445,13 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
+   for (size_t at = 0; at < words;) {
+     uint32_t head = word(list, at++), op = head & 0xff;
+     size_t n = head >> 8;
+-    if (op == 0 || op >= kOps || (op > kWave && op < kImageTiles) || n > words - at) return false;
++    if (op == 0 || op >= kOps || (op > kOwn && op < kImageTiles) || n > words - at) return false;
+     const uint8_t *p = list + at * 4;
+     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
+                 op == kGradient || op == kFilterLayer || op == kShape || op == kBackdrop;
+     if (open ? n < kWords[op] : n != kWords[op]) return false;
+     switch (op) {
+-      case kSave: depth++; break;
++      case kSave: case kOwn: depth++; break;
+       case kRestore: if (!depth--) return false; break;
+       case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
+       case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n)) return false; depth++; break;
+@@ -911,7 +912,7 @@ void add_seen_rows(const uint8_t *list, size_t words, const nt_sk_tile &t, int64
+     const uint8_t *p = list + at * 4;
+     size_t n = head >> 8;
+     at += n;
+-    if (op == kSave || op == kLayer || op == kFilterLayer) outer.push_back(m);
++    if (op == kSave || op == kOwn || op == kLayer || op == kFilterLayer) outer.push_back(m);
+     else if (op == kRestore) { m = outer.back(); outer.pop_back(); }
+     else if (op == kTransform) m.preConcat(SkMatrix::MakeAll(number(p, 0), number(p, 2), number(p, 4), number(p, 1), number(p, 3), number(p, 5), 0, 0, 1));
+     else if (op == kTransform3d) {
+@@ -938,7 +939,7 @@ void add_seen_rows(const uint8_t *list, size_t words, const nt_sk_tile &t, int64
+ 
+ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
+   switch (op) {
+-    case kSave: canvas.save(); break;
++    case kSave: case kOwn: canvas.save(); break;
+     case kRestore: canvas.restore(); break;
+     case kTransform:
+       canvas.concat(SkMatrix::MakeAll(number(p, 0), number(p, 2), number(p, 4), number(p, 1), number(p, 3), number(p, 5), 0, 0, 1));
+@@ -1124,12 +1125,22 @@ class LongPath {
+ // A list with what is known about it before its parts are drawn. Most of a page lies outside of a part, and
+ // is skipped before anything is made for Skia. The list has to be sound, and must outlive this.
+ struct Drawing {
++  // What Chromium gives a layer of its own. It draws the tiles of one by themselves, and a turned box of a
++  // single color in one piece. Where our tiles cut the same shapes, smooth edges come out a bit different.
++  struct Own {
++    enum { kNot, kTiled, kTurned } how = kNot;
++    SkIRect px;         // where it lies, in px from the corner of `area`
++    SkIRect most;       // around all that is drawn in it
++    uint32_t shapes = 0;
++    bool plain = true;  // nothing but rectangles of one color in it
++  };
+   struct Item {
+     uint32_t at;     // the word where the operation starts
+     uint32_t after;  // the item that follows. For a group it is the one behind the group's end.
+     SkRect where;    // in px from the corner of `area`, or before the transforms when `filtered`
+     bool filtered = false;
+     std::unique_ptr<LongPath> path;
++    std::unique_ptr<Own> own;
+   };
+   const uint8_t *list;
+   size_t words;
+@@ -1145,6 +1156,7 @@ struct Drawing {
+     // Filters bring in what is drawn elsewhere, so nothing in such a layer is left out for its place on the
+     // page. This is how many groups are open, counted from the filter.
+     size_t filtered = 0, faint = 0;  // and of those that only make things fainter
++    size_t owned = 0;                // and of those that are `Own`
+     SkMatrix m;
+     SkRect clip;
+     bool moved = true;
+@@ -1154,22 +1166,30 @@ struct Drawing {
+       size_t n = head >> 8;
+       if (moved) m = canvas.getTotalMatrix(), clip = SkRect::Make(canvas.getDeviceClipBounds());
+       moved = false;
+-      Item &item = items.emplace_back(Item{uint32_t(at), me + 1, kEverywhere, false, nullptr});
++      Item &item = items.emplace_back(Item{uint32_t(at), me + 1, kEverywhere, false, nullptr, nullptr});
+       at += 1 + n;
+       switch (op) {
+-        case kSave: case kLayer: case kFilterLayer:
++        case kSave: case kOwn: case kLayer: case kFilterLayer:
++          // One that blends with what is below has nothing to blend with in a bitmap of its own.
++          if (op == kLayer && word(p, 1) != 0 && !open.empty() && items[open.back()].own) items[open.back()].own->how = Own::kNot;
+           canvas.save();
+           open.push_back(me);
++          if (op == kOwn && !filtered) item.own = own_at(m, rect_at(p, 0), rect_at(p, 4), faint > 0), owned += item.own != nullptr;
+           if (op == kLayer) faint++;
+           if (filtered) filtered++;
+           else if (op == kFilterLayer) filtered = 1, item.where = clip;
+           // Other ways to blend change the picture even where the layer is empty.
+-          else item.where = op == kSave || word(p, 1) == 0 ? Reach::kNowhere : clip;
++          else item.where = op == kSave || op == kOwn || word(p, 1) == 0 ? Reach::kNowhere : clip;
+           break;
+         case kRestore: {
+           Item &start = items[open.back()];
+           open.pop_back();
+           if ((word(list, start.at) & 0xff) == kLayer) faint--;
++          if (start.own) {
++            owned--;
++            if (start.own->how == Own::kTurned && (start.own->shapes != 1 || !start.own->plain)) start.own->how = Own::kNot;
++            if (start.own->how == Own::kNot) start.own = nullptr;
++          }
+           start.after = me + 1;
+           canvas.restore();
+           moved = true;
+@@ -1180,6 +1200,13 @@ struct Drawing {
+         case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); moved = true; break;
+         case kClipPath: case kClipInk: break;
+         default: {
++          if (owned)
++            for (uint32_t i : open)
++              if (Own *own = items[i].own.get()) {
++                own->shapes++;
++                own->plain &= op == kFillRect;
++                if (op == kBackdrop) own->how = Own::kNot;
++              }
+           SkRect r;
+           bool known = Reach::of(op, p, n, r);
+           // Whether a group shows a single drawing in a tile depends on where its text ends exactly.
+@@ -1207,6 +1234,26 @@ struct Drawing {
+ 
+  private:
+   static constexpr SkRect kEverywhere = {SK_ScalarNegativeInfinity, SK_ScalarNegativeInfinity, SK_ScalarInfinity, SK_ScalarInfinity};
++  // Side bitmaps get no larger than what this many px take, so whole pages are drawn as if they were no layer.
++  static constexpr int64_t kMostOwn = 1 << 20;
++  std::unique_ptr<Own> own_at(const SkMatrix &m, const SkRect &r, const SkRect &all, bool in_group) const {
++    if (r.isEmpty() || !r.isFinite() || !all.isFinite() || m.hasPerspective()) return nullptr;
++    SkRect to = m.mapRect(r), around = m.mapRect(all);
++    around.join(to);
++    if (!around.isFinite() || !SkRect::MakeLTRB(-1e6f, -1e6f, 1e6f, 1e6f).contains(around)) return nullptr;
++    SkIRect px = to.roundOut(), most = around.roundOut();
++    if (int64_t(most.width()) * most.height() > kMostOwn) return nullptr;
++    auto own = std::make_unique<Own>();
++    own->px = px;
++    own->most = most;
++    // What is drawn so far can be read back only outside of groups.
++    if (!m.rectStaysRect() && in_group) return nullptr;
++    if (!m.rectStaysRect()) own->how = Own::kTurned;
++    // Moved by less than a px, or scaled, it is drawn elsewhere and then moved, which we don't follow.
++    else if (m.isScaleTranslate() && m.getScaleX() == area.scale && m.getScaleY() == area.scale && to.fLeft == std::floor(to.fLeft) && to.fTop == std::floor(to.fTop)) own->how = Own::kTiled;
++    else return nullptr;
++    return own;
++  }
+   static void join(SkRect &a, const SkRect &b) {
+     a = {std::min(a.fLeft, b.fLeft), std::min(a.fTop, b.fTop), std::max(a.fRight, b.fRight), std::max(a.fBottom, b.fBottom)};
+   }
+@@ -1237,35 +1284,25 @@ bool takes_alpha(uint32_t op) {
+   }
+ }
+ 
+-// Draws the part of a list that has the page's px `x`, `y` in the corner of `out`.
+-// Of `out`, only the first `w` by `h` px have to be right.
+-bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y, int32_t w, int32_t h) {
+-  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
+-  // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
+-#ifdef __APPLE__
+-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
+-#else
+-  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
+-#endif
+-  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
+-  if (!canvas) return false;
+-  canvas->translate(SkScalar(-x), SkScalar(-y));
+-  canvas->scale(d.area.scale, d.area.scale);
++bool draw_own(const Drawing &d, SkCanvas &canvas, size_t i, const SkIRect &part);
++
++// Draws the items from `first` up to `end` that show in `part`, in px from the corner of `d.area`. Its corner
++// is that of the canvas.
++void draw_items(const Drawing &d, SkCanvas &canvas, size_t first, size_t end, const SkIRect &part) {
+   constexpr size_t kNone = SIZE_MAX;
+   // Smooth edges and rounding stay within a px.
+-  SkRect seen = SkRect::MakeIWH(w, h).makeOffset(SkScalar(x - d.area.x), SkScalar(y - d.area.y)).makeOutset(1, 1);
++  SkRect seen = SkRect::Make(part).makeOutset(1, 1);
+   auto shows = [&](const Drawing::Item &i) {
+-    if (i.filtered) return !canvas->quickReject(i.where);
++    if (i.filtered) return !canvas.quickReject(i.where);
+     return i.where.fRight > seen.fLeft && i.where.fLeft < seen.fRight && i.where.fBottom > seen.fTop && i.where.fTop < seen.fBottom;
+   };
+-  for (uint32_t i : d.paths) if (shows(d.items[i])) d.items[i].path->begin();
+   // As PlaybackFoldingIterator in cc/paint: a layer that only makes things fainter and shows a single
+   // drawing here is no layer. The drawing gets its alpha, which rounds differently. Returns where the layer
+   // ends, and in `only` the drawing, or `kNone` for an empty layer.
+   auto fold = [&](size_t i, size_t &only) {
+     only = kNone;
+     size_t depth = 0;  // of groups in the layer, which count for nothing while nothing shows in them
+-    for (i++; i < d.items.size();) {
++    for (i++; i < end;) {
+       if (!shows(d.items[i])) {
+         i = d.items[i].after;
+         continue;
+@@ -1284,7 +1321,7 @@ bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y, int3
+     }
+     return kNone;
+   };
+-  for (size_t i = 0; i < d.items.size(); i++) {
++  for (size_t i = first; i < end; i++) {
+     const Drawing::Item &item = d.items[i];
+     if (!shows(item)) {
+       i = item.after - 1;
+@@ -1292,18 +1329,123 @@ bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y, int3
+     }
+     uint32_t head = word(d.list, item.at), op = head & 0xff;
+     const uint8_t *p = d.list + (size_t(item.at) + 1) * 4;
+-    if (size_t only, end; op == kLayer && word(p, 1) == 0 && (end = fold(i, only)) != kNone) {
++    if (size_t only, last; op == kLayer && word(p, 1) == 0 && (last = fold(i, only)) != kNone) {
+       if (only != kNone) {
+-        Fainter fainter(canvas.get(), number(p, 0));
++        Fainter fainter(&canvas, number(p, 0));
+         draw(fainter, word(d.list, only) & 0xff, d.list + (only + 1) * 4, word(d.list, only) >> 8);
+       }
+-      i = end;
++      i = last;
++    } else if (item.own && draw_own(d, canvas, i, part)) {
++      i = item.after - 1;
+     } else if (item.path) {
+-      draw_shape(*canvas, p, head >> 8, &item.path->get());
++      draw_shape(canvas, p, head >> 8, &item.path->get());
+     } else {
+-      draw(*canvas, op, p, head >> 8);
++      draw(canvas, op, p, head >> 8);
++    }
++  }
++}
++
++
++// As TileSizeCalculator in cc/layers does without a GPU, with the settings that Chromium has.
++SkISize own_tile(int w, int h) {
++  constexpr int kUsual = 256, kMost = 512;
++  bool one = w < kMost && h < kMost;
++  int across = one || h < kUsual ? kMost : kUsual, down = one || w < kUsual ? kMost : kUsual;
++  return {std::min(across, (w + 63) / 64 * 64), std::min(down, (h + 63) / 64 * 64)};
++}
++
++// Draws the group at item `i`, which has a layer of its own in Chromium. Returns false to have it drawn like others.
++bool draw_own(const Drawing &d, SkCanvas &canvas, size_t i, const SkIRect &part) {
++  const Drawing::Item &item = d.items[i];
++  const Drawing::Own &own = *item.own;
++  SkIRect to = canvas.getDeviceClipBounds();  // in px of the canvas, as all that follows
++  SkIRect all = own.px.makeOffset(-part.x(), -part.y()), most = own.most.makeOffset(-part.x(), -part.y());
++  SkMatrix m = canvas.getTotalMatrix();
++  SkBitmap side;
++  auto start = [&](const SkIRect &r) {
++    if (!side.tryAllocPixels(canvas.imageInfo().makeWH(r.width(), r.height()))) return false;
++    side.eraseColor(SK_ColorTRANSPARENT);
++    return true;
++  };
++  SkSurfaceProps props;
++  canvas.getProps(&props);
++  auto draw_in = [&](const SkIRect &r) {
++    SkCanvas c(side, props);
++    c.translate(SkIntToScalar(-r.x()), SkIntToScalar(-r.y()));
++    c.concat(m);
++    draw_items(d, c, i + 1, item.after - 1, r.makeOffset(part.x(), part.y()));
++  };
++  auto put = [&](const SkIRect &r, SkBlendMode mode) {
++    SkPaint paint;
++    paint.setBlendMode(mode);
++    canvas.drawImage(SkImages::RasterFromPixmap(side.pixmap(), nullptr, nullptr), SkIntToScalar(r.x()), SkIntToScalar(r.y()), SkSamplingOptions(), &paint);
++  };
++  if (own.how == Drawing::Own::kTurned) {
++    all = most.makeOutset(2, 2);
++    // In one piece anyway.
++    if (SkIRect::MakeSize(canvas.getBaseLayerSize()).contains(all)) return false;
++    if (!SkIRect::Intersects(all, to)) return true;
++    if (!start(all) || !canvas.readPixels(side, all.x(), all.y())) return false;
++    draw_in(all);
++    canvas.save();
++    canvas.resetMatrix();
++    canvas.clipIRect(all.makeInset(1, 1));
++    put(all, SkBlendMode::kSrc);
++    canvas.restore();
++    return true;
++  }
++  // Tiles share a border of 1 px with their neighbors.
++  SkISize size = own_tile(all.width(), all.height());
++  int step_x = size.width() - 2, step_y = size.height() - 2;
++  auto count = [](int length, int size) { return length <= size ? 1 : (length - 2 + size - 3) / (size - 2); };
++  int columns = count(all.width(), size.width()), rows = count(all.height(), size.height());
++  for (int y = 0; y < rows; y++)
++    for (int x = 0; x < columns; x++) {
++      SkIRect tile = SkIRect::MakeXYWH(all.x() + x * step_x, all.y() + y * step_y, size.width(), size.height()), shown = tile;
++      shown.adjust(x ? 1 : 0, y ? 1 : 0, x + 1 < columns ? -1 : 0, y + 1 < rows ? -1 : 0);
++      if (!shown.intersect(all) || !SkIRect::Intersects(shown, to)) continue;
++      // What cannot be had is drawn as if it was cut like the page.
++      if (!start(tile)) return x + y > 0;
++      draw_in(tile);
++      canvas.save();
++      canvas.resetMatrix();
++      canvas.clipIRect(shown);
++      put(tile, SkBlendMode::kSrcOver);
++      canvas.restore();
+     }
++  // Letters that reach out of the layer show too.
++  if (!all.contains(most) && most.intersect(to) && !all.contains(most)) {
++    canvas.save();
++    canvas.resetMatrix();
++    canvas.clipIRect(all, SkClipOp::kDifference);
++    canvas.setMatrix(m);
++    draw_items(d, canvas, i + 1, item.after - 1, part);
++    canvas.restore();
++  }
++  return true;
++}
++
++// Draws the part of a list that has the page's px `x`, `y` in the corner of `out`.
++// Of `out`, only the first `w` by `h` px have to be right.
++bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y, int32_t w, int32_t h) {
++  // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
++  // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
++#ifdef __APPLE__
++  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
++#else
++  SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
++#endif
++  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
++  if (!canvas) return false;
++  canvas->translate(SkScalar(-x), SkScalar(-y));
++  canvas->scale(d.area.scale, d.area.scale);
++  SkIRect part = SkIRect::MakeXYWH(int(x - d.area.x), int(y - d.area.y), w, h);
++  SkRect seen = SkRect::Make(part).makeOutset(1, 1);
++  for (uint32_t i : d.paths) {
++    const Drawing::Item &item = d.items[i];
++    if (item.filtered || SkRect::Intersects(item.where, seen)) item.path->begin();
+   }
++  draw_items(d, *canvas, 0, d.items.size(), part);
+   canvas->restoreToCount(1);
+   return true;
+ }
+@@ -1346,7 +1488,7 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
+       case kImageTiles:
+         prepare_image_tiles(canvas, word(p, 0), word(p, 1), rrect_at(p, 2), {number(p, 14), number(p, 15)}, {number(p, 16), number(p, 17)}, {number(p, 18), number(p, 19)}, rect_at(p, 20));
+         break;
+-      case kSave: case kRestore: case kTransform: case kClipRect: case kClipRRect: case kTransform3d: draw(canvas, head & 0xff, p, head >> 8); break;
++      case kSave: case kOwn: case kRestore: case kTransform: case kClipRect: case kClipRRect: case kTransform3d: draw(canvas, head & 0xff, p, head >> 8); break;
+       // Their effects reach further than they draw, but where doesn't matter for the size.
+       case kLayer: case kFilterLayer: canvas.save(); break;
+       default: break;
