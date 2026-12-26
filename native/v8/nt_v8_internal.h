@@ -32,7 +32,8 @@ struct Inspector;
 // rows name each other by their places in nt_v8_rt::wrappers, which take half the room of pointers.
 struct Identity {
   uint32_t id = 0, extra = 0;  // `extra` is a node's generation, or an object's interface
-  uint16_t iface : 15 = 0, is_node : 1 = 0;
+  uint16_t iface : 14 = 0, is_node : 1 = 0;
+  uint16_t leaves : 1 = 0;  // while a tree splits, see split
   uint16_t only_by = 0;  // the operation of this node that kept `only`
   uint32_t only = 0;  // the slot, from 1, of the one value kept on a node's wrapper, see nt_v8_keep_on
 };
@@ -161,6 +162,7 @@ struct World {
   v8::Global<v8::Function> dom_exception;
   std::vector<bool> ready;  // interfaces that were set up here
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
+  size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
@@ -293,6 +295,10 @@ struct nt_v8_rt {
   uint32_t serial = 0;
   Loan loan;
   Frame *frame = nullptr;
+  // The call in short form that the host is in, see quick_called, and its answer.
+  World *short_world = nullptr;
+  uint32_t changed = 0, made_iface = 0;
+  nt_v8_node made{};
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world

@@ -1,0 +1,690 @@
+/// The animation elements of SVG in the page: `animate`, `set`, `animateTransform` and `animateMotion`.
+/// `nt.smil` knows when they run and what lies between their values. Here they find their targets, move
+/// with the clock of the page, and put together what several of them make of one attribute.
+///
+/// What they make goes into the document as another value of the attribute for drawing, see [[Doc.show]].
+/// Nothing here costs anything on a page without such elements.
+namespace nt.page
+
+priv struct Animation {
+    node: nt.base.NodeRef
+    target: nt.base.NodeId
+    name: nt.base.Atom
+    /// `None` for `animateMotion`, and when it can't change that attribute.
+    aim: Option<Aim>
+    is_motion: bool
+    is_set: bool
+    /// Known until an attribute changes.
+    script: Option<Script>
+}
+
+/// Its values, read.
+priv struct Script {
+    effect: nt.smil.Effect
+    is_valid: bool
+    values: Vec<nt.smil.Value>
+    inherits: Vec<bool>
+    walker: nt.svg.Walker
+    stops: Vec<(f32, f32)>
+    /// It depends on units, on the text color or on another element, so it is read again every time.
+    is_loose: bool
+}
+
+/// A condition such as `button.click`.
+priv struct Ear { row: u32, is_end: bool, offset: i64, node: nt.base.NodeId, name: nt.base.Atom }
+
+/// An event to come.
+pub struct Beat { pub node: nt.base.NodeRef, pub told: nt.smil.Told }
+
+pub struct Smil {
+    pub timing: nt.smil.Timing
+    /// By row of `timing`.
+    priv rows: Vec<Animation>
+    /// The `svg` of each line.
+    priv lines: Vec<nt.base.NodeRef>
+    priv ears: Vec<Ear>
+    /// Animations that came to the document, and those whose attributes changed.
+    priv fresh: Vec<nt.base.NodeId>
+    priv changed: Vec<(nt.base.NodeId, nt.base.Atom)>
+    /// Targets, ids and the order have to be looked up again.
+    priv is_loose: bool
+    priv is_due: bool
+    /// What they make of attributes now.
+    priv shown: Vec<(nt.base.NodeId, nt.base.Atom)>
+}
+fn Smil.new() -> Smil { Smil { timing: nt.smil.Timing.new(), rows: [], lines: [], ears: [], fresh: [], changed: [], is_loose: false, is_due: false, shown: [] } }
+
+fn Smil.is_idle(s: Smil) -> bool { s.rows.is_empty() && s.fresh.is_empty() }
+
+pub fn is_animation(n: nt.dom.Node) -> bool {
+    n.ns == .Svg && (n.name == nt.base.names.ANIMATE || n.name == nt.base.names.SET || n.name == nt.base.names.ANIMATE_TRANSFORM || n.name == nt.base.names.ANIMATE_MOTION)
+}
+
+// Changes of the document
+
+/// An element came to the document.
+fn smil_connected(mut p: Page, node: nt.base.NodeId) {
+    let n = p.doc.node(node)
+    if is_animation(n) {
+        p.smil.fresh.push(node)
+        p.smil.is_loose = true
+    } else if p.smil.is_idle() { return }
+    else if n.ns == .Svg && n.name == nt.base.names.MPATH || !p.doc.id_name(node).is_none() { p.smil.is_loose = true } else { return }
+    p.invalidate(.Style)
+}
+
+fn smil_removed(mut p: Page) {
+    if p.smil.is_idle() { return }
+    p.smil.is_loose = true
+    p.invalidate(.Style)
+}
+
+fn smil_attr_changed(mut p: Page, node: nt.base.NodeId, name: nt.base.Atom) {
+    if p.smil.is_idle() { return }
+    let n = p.doc.node(node)
+    if is_animation(n) { p.smil.changed.push((node, name)) }
+    // Adding starts from the attribute, and `mpath` takes that of another element.
+    else if n.ns != .Svg && name != nt.base.names.ID { return }
+    if name == nt.base.names.ID || name == nt.base.names.HREF || name == nt.base.names.XLINK_HREF || name == nt.base.names.SYSTEM_LANGUAGE || name == nt.base.names.REQUIRED_EXTENSIONS { p.smil.is_loose = true }
+    p.smil.is_due = true
+    p.invalidate(.Style)
+}
+
+// Time
+
+/// Moves the lines that have something to do.
+fn smil_tick(mut p: Page, ms: f64) {
+    p.smil.timing.now = nt.smil.from_seconds(ms / 1000.0)
+    if p.smil.is_idle() || p.ready != .Complete { return }
+    smil_sync(mut p)
+    for i in 0..p.smil.lines.len() {
+        let line = i.to_u32()
+        if !p.smil.timing.lines[i].started { p.smil.timing.start(line) }
+        else if p.smil.timing.lines[i].wake <= p.smil.timing.now { p.smil.timing.advance(line) } else { continue }
+        p.smil.is_due = true
+    }
+    smil_tell(mut p)
+    if p.smil.is_due { p.invalidate(.Style) }
+}
+
+/// When the next frame has work for them, in ms.
+fn smil_due(p: Page) -> Option<f64> {
+    if p.smil.is_idle() || p.ready != .Complete { return .None }
+    let at = if p.smil.fresh.is_empty() { nt.smil.UNRESOLVED } else { p.smil.timing.now }
+    for l in p.smil.timing.lines { at = std.num.min(at, if l.started { l.wake } else { p.smil.timing.now }) }
+    if nt.smil.is_finite(at) { .Some(nt.smil.to_seconds(at) * 1000.0) } else { .None }
+}
+
+/// Hands the events over to the queue of tasks.
+priv fn smil_tell(mut p: Page) {
+    for t in std.mem.take(mut p.smil.timing.told) {
+        let node = p.smil.rows[t.0.to_u64()].node
+        p.later.push(.Animation { about: Beat { node, told: t.1 } })
+    }
+}
+
+/// The event `name` goes along `path`: animations can begin and end with it.
+pub fn Page.smil_hear(mut p: Page, path: Vec<nt.base.NodeId>, name: nt.base.Atom) {
+    let heard = false
+    for i in 0..p.smil.ears.len() {
+        let e = p.smil.ears[i]
+        if e.name != name || !path.contains(e.node) { continue }
+        p.smil.timing.add(e.row, e.is_end, e.offset, .Event)
+        heard = true
+    }
+    if heard { p.smil.is_due = true }
+}
+pub fn Page.smil_listens(mut p: Page, name: nt.base.Atom) -> bool {
+    if p.smil.is_idle() && p.doc.logged() == 0 { return false }
+    p.settle()
+    if p.smil.is_loose { smil_sync(mut p) }
+    for e in p.smil.ears { if e.name == name { return true } }
+    false
+}
+
+// Scripts
+
+/// The row of an animation element, with everything up to date.
+priv fn smil_row(mut p: Page, node: nt.base.NodeId) -> Option<u32> {
+    p.settle()
+    if p.smil.is_idle() { return .None }
+    smil_sync(mut p)
+    row_of(p, node)
+}
+priv fn row_of(p: Page, node: nt.base.NodeId) -> Option<u32> {
+    let at = p.doc.handle(node)
+    for i in 0..p.smil.rows.len() { if p.smil.rows[i].node == at && !p.smil.timing.timed[i].is_free { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// `beginElementAt` and `endElementAt`.
+pub fn Page.smil_begin(mut p: Page, node: nt.base.NodeId, is_end: bool, seconds: f64) {
+    let .Some(row) = smil_row(mut p, node) else { return }
+    p.smil.timing.add(row, is_end, nt.smil.from_seconds(seconds), .Script)
+    p.smil.is_due = true
+    p.invalidate(.Style)
+}
+
+/// A link to an animation begins it.
+pub fn Page.smil_link(mut p: Page, node: nt.base.NodeId) {
+    let .Some(row) = smil_row(mut p, node) else { return }
+    p.smil.timing.add(row, false, 0, .Link)
+    p.smil.is_due = true
+    p.invalidate(.Style)
+}
+
+pub fn Page.smil_target(mut p: Page, node: nt.base.NodeId) -> nt.base.NodeId {
+    match smil_row(mut p, node) { .Some(row) => p.smil.rows[row.to_u64()].target, .None => nt.base.NodeId.none() }
+}
+
+/// Where its current interval begins, or not a number.
+pub fn Page.smil_start_time(mut p: Page, node: nt.base.NodeId) -> f64 {
+    let .Some(row) = smil_row(mut p, node) else { return std.f64.NAN }
+    let t = p.smil.timing.timed[row.to_u64()]
+    if t.now.is_real() { nt.smil.to_seconds(t.now.begin) } else { std.f64.NAN }
+}
+
+pub fn Page.smil_duration(mut p: Page, node: nt.base.NodeId) -> f64 {
+    let .Some(row) = smil_row(mut p, node) else { return std.f64.NAN }
+    let d = p.smil.timing.timed[row.to_u64()].simple()
+    if nt.smil.is_finite(d) { nt.smil.to_seconds(d) } else { std.f64.NAN }
+}
+
+/// The time line of an `svg`. It can be set before there is anything on it.
+priv fn line_of(mut p: Page, svg: nt.base.NodeId) -> u32 {
+    let at = p.doc.handle(svg)
+    for i in 0..p.smil.lines.len() { if p.smil.lines[i] == at { return i.to_u32() } }
+    p.smil.lines.push(at)
+    p.smil.timing.add_line()
+}
+
+/// `getCurrentTime` of an `svg`, or of the one around an animation element.
+pub fn Page.smil_time(mut p: Page, node: nt.base.NodeId) -> f64 {
+    p.settle()
+    let svg = if p.doc.node(node).name == nt.base.names.SVG { node } else { p.svg_viewport(node) }
+    if svg.is_none() { return 0.0 }
+    let line = line_of(mut p, svg)
+    if p.ready == .Complete && !p.smil.timing.lines[line.to_u64()].started { p.smil.timing.start(line) }
+    nt.smil.to_seconds(p.smil.timing.elapsed(line))
+}
+pub fn Page.smil_seek(mut p: Page, svg: nt.base.NodeId, seconds: f64) {
+    p.settle()
+    let line = line_of(mut p, svg)
+    smil_sync(mut p)
+    p.smil.timing.seek(line, nt.smil.from_seconds(std.num.max(seconds, 0.0)))
+    smil_tell(mut p)
+    p.smil.is_due = true
+    p.invalidate(.Style)
+}
+pub fn Page.smil_pause(mut p: Page, svg: nt.base.NodeId, on: bool) {
+    p.settle()
+    let line = line_of(mut p, svg)
+    if on { p.smil.timing.pause(line) } else { p.smil.timing.go_on(line) }
+}
+pub fn Page.smil_is_paused(mut p: Page, svg: nt.base.NodeId) -> bool {
+    let line = line_of(mut p, svg)
+    p.smil.timing.lines[line.to_u64()].paused
+}
+
+// Targets
+
+priv const TIMES: [(nt.base.Atom, str); 9] = [
+    (nt.base.names.BEGIN, "begin"), (nt.base.names.END, "end"), (nt.base.names.DUR, "dur"), (nt.base.names.REPEAT_DUR, "repeatDur")
+    (nt.base.names.REPEAT_COUNT, "repeatCount"), (nt.base.names.MIN, "min"), (nt.base.names.MAX, "max")
+    (nt.base.names.FILL, "fill"), (nt.base.names.RESTART, "restart")
+]
+
+priv fn other_end(name: nt.base.Atom) -> nt.base.Atom { if name == nt.base.names.BEGIN { nt.base.names.END } else { nt.base.names.BEGIN } }
+
+/// Follows what changed in the document.
+fn smil_sync(mut p: Page) {
+    if p.smil.is_loose {
+        for i in 0..p.smil.rows.len() {
+            if p.smil.timing.timed[i].is_free { continue }
+            let still = p.doc.resolve(p.smil.rows[i].node) is .Some(n) && p.doc.node(n).flags & nt.dom.CONNECTED != 0 && p.smil.lines[p.smil.timing.timed[i].line.to_u64()] == p.doc.handle(p.svg_viewport(n))
+            if still { continue }
+            if p.doc.resolve(p.smil.rows[i].node) is .Some(n) && p.doc.node(n).flags & nt.dom.CONNECTED != 0 { p.smil.fresh.push(n) }
+            p.smil.timing.close(i.to_u32())
+            smil_tell(mut p)
+            p.smil.is_due = true
+        }
+    }
+    for node in std.mem.take(mut p.smil.fresh) {
+        if !is_animation(p.doc.node(node)) || p.doc.node(node).flags & nt.dom.CONNECTED == 0 || row_of(p, node).is_some() { continue }
+        let svg = p.svg_viewport(node)
+        if svg.is_none() { continue }
+        let line = line_of(mut p, svg)
+        let row = p.smil.timing.open(line).to_u64()
+        let name = p.doc.node(node).name
+        let a = Animation {
+            node: p.doc.handle(node), target: nt.base.NodeId.none(), name: nt.base.Atom.none(), aim: .None
+            is_motion: name == nt.base.names.ANIMATE_MOTION, is_set: name == nt.base.names.SET, script: .None
+        }
+        if row < p.smil.rows.len() { p.smil.rows[row] = move a } else { p.smil.rows.push(move a) }
+        p.smil.timing.timed[row].is_set = name == nt.base.names.SET
+        for t in TIMES { p.smil.timing.timed[row].set(t.1, p.doc.attr(node, t.0), p.doc.attr(node, other_end(t.0))) }
+        p.smil.is_loose = true
+    }
+    for c in std.mem.take(mut p.smil.changed) {
+        let (node, name) = c
+        if p.doc.kind(node) != .Element { continue }
+        let .Some(row) = row_of(p, node) else { continue }
+        p.smil.rows[row.to_u64()].script = .None
+        p.smil.is_due = true
+        if name == nt.base.names.ATTRIBUTE_NAME { p.smil.is_loose = true }
+        for t in TIMES {
+            if t.0 != name { continue }
+            let is_list = name == nt.base.names.BEGIN || name == nt.base.names.END
+            if is_list { p.smil.timing.stop_waiting(row) }
+            p.smil.timing.timed[row.to_u64()].set(t.1, p.doc.attr(node, name), p.doc.attr(node, other_end(name)))
+            if is_list {
+                p.smil.is_loose = true
+                p.smil.timing.lists_changed(row)
+            } else { p.smil.timing.doubt(row) }
+        }
+    }
+    if !p.smil.is_loose { return }
+    p.smil.is_loose = false
+    p.smil.is_due = true
+    p.smil.ears.clear()
+    set_order(mut p)
+    for i in 0..p.smil.rows.len() {
+        if p.smil.timing.timed[i].is_free { continue }
+        let row = i.to_u32()
+        let .Some(node) = p.doc.resolve(p.smil.rows[i].node) else { continue }
+        let target = target_of(mut p, node)
+        let before = p.smil.rows[i].target
+        p.smil.rows[i].target = target
+        p.smil.rows[i].script = .None
+        aim_row(mut p, i, node, target)
+        // Conditions first, so that the first interval knows them.
+        let more = false
+        for c in 0..p.smil.timing.timed[i].conditions.len() {
+            let id = p.smil.timing.timed[i].conditions[c].id.clone()
+            let found = match id { .Some(x) => find_id(mut p, node, x), .None => target }
+            if p.smil.timing.timed[i].conditions[c].signal == .Event {
+                if found.is_none() { continue }
+                let name = p.names.intern(p.smil.timing.timed[i].conditions[c].event)
+                let (is_end, offset) = (p.smil.timing.timed[i].conditions[c].is_end, p.smil.timing.timed[i].conditions[c].offset)
+                p.smil.ears.push(Ear { row, is_end, offset, node: found, name })
+                continue
+            }
+            let base: Option<u32> = if found.is_none() { .None } else { row_of(p, found) }
+            if p.smil.timing.timed[i].conditions[c].base == base { continue }
+            p.smil.timing.timed[i].conditions[c].base = base
+            more = true
+        }
+        if more { for c in 0..p.smil.timing.timed[i].conditions.len() { if p.smil.timing.timed[i].conditions[c].base is .Some(b) { p.smil.timing.wait_for(row, b) } } }
+        if before == target { continue }
+        if !before.is_none() { p.smil.timing.turn_off(row) }
+        if !target.is_none() { p.smil.timing.turn_on(row) }
+    }
+    smil_tell(mut p)
+}
+
+priv fn aim_row(mut p: Page, i: u64, node: nt.base.NodeId, target: nt.base.NodeId) {
+    p.smil.rows[i].aim = .None
+    p.smil.rows[i].name = nt.base.Atom.none()
+    if target.is_none() { return }
+    let tag = p.doc.node(target).name
+    if p.smil.rows[i].is_motion { return }
+    let name = p.names.intern((p.doc.attr(node, nt.base.names.ATTRIBUTE_NAME) ?? "").trim())
+    let prop = nt.style.hinted_prop(tag, name)
+    let found = aim_at(p.names.text(tag), p.names.text(name), prop)
+    // Steps of a transform have an element of their own.
+    let is_turn = p.doc.node(node).name == nt.base.names.ANIMATE_TRANSFORM
+    if found is .Some(a) && (a.kind == .Turn) == is_turn {
+        p.smil.rows[i].aim = found
+        p.smil.rows[i].name = name
+    }
+}
+
+/// The place in the document decides between animations that begin together.
+priv fn set_order(mut p: Page) {
+    let left: u64 = 0
+    for t in p.smil.timing.timed { if !t.is_free { left += 1 } }
+    if left < 2 { return }
+    let at = nt.dom.ROOT
+    let n: u32 = 0
+    while !at.is_none() && left != 0 {
+        if is_animation(p.doc.node(at)) && row_of(p, at) is .Some(row) {
+            n += 1
+            left -= 1
+            p.smil.timing.timed[row.to_u64()].order = n
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+}
+
+/// The first element with this id in the same tree.
+priv fn find_id(mut p: Page, node: nt.base.NodeId, id: view str) -> nt.base.NodeId {
+    let none = nt.base.NodeId.none()
+    if id.len() == 0 { return none }
+    let .Some(name) = p.names.find(id) else { return none }
+    let top = node
+    while !p.doc.node(top).parent.is_none() { top = p.doc.node(top).parent }
+    if p.doc.find_id(name, top) is .Some(n) { return n }
+    let at = p.doc.next_in(top, top)
+    while !at.is_none() && p.doc.id_name(at) != name { at = p.doc.next_in(at, top) }
+    at
+}
+
+/// What `href` says, with or without a namespace.
+priv fn link_of(p: Page, node: nt.base.NodeId) -> view str {
+    if p.doc.attr(node, nt.base.names.HREF) is .Some(h) { h } else { p.doc.attr(node, nt.base.names.XLINK_HREF) ?? "" }
+}
+
+priv fn target_of(mut p: Page, node: nt.base.NodeId) -> nt.base.NodeId {
+    // SVGAnimationElement::IsValid
+    let up = node
+    while !up.is_none() && p.doc.kind(up) == .Element {
+        if p.doc.node(up).ns == .Svg && !nt.style.passes_tests(p.doc, up) { return nt.base.NodeId.none() }
+        up = p.doc.node(up).parent
+    }
+    let link = link_of(p, node).to_owned()
+    let at = if link.len() == 0 { p.doc.node(node).parent } else if link.starts_with("#") { find_id(mut p, node, link[1..]) } else { nt.base.NodeId.none() }
+    if at.is_none() || p.doc.kind(at) != .Element || p.doc.node(at).ns != .Svg { nt.base.NodeId.none() } else { at }
+}
+
+// Values
+
+/// Shows what the animations make of the attributes now.
+fn smil_apply(mut p: Page) needs { nt.text.Shaper } {
+    smil_sync(mut p)
+    if !p.smil.is_due { return }
+    p.smil.is_due = false
+    let before = std.mem.take(mut p.smil.shown)
+    let n = p.smil.rows.len()
+    let done: Vec<bool> = [false for _ in 0..n]
+    for i in 0..n {
+        if done[i] || p.smil.timing.timed[i].is_free || !p.smil.timing.timed[i].is_on { continue }
+        if p.smil.rows[i].aim.is_none() && !(p.smil.rows[i].is_motion && nt.style.takes_transform(p.doc.node(p.smil.rows[i].target).name)) { continue }
+        let layers: Vec<u32> = []
+        for k in i..n {
+            if p.smil.timing.timed[k].is_free || p.smil.rows[k].target != p.smil.rows[i].target || p.smil.rows[k].name != p.smil.rows[i].name || p.smil.rows[k].is_motion != p.smil.rows[i].is_motion { continue }
+            done[k] = true
+            let at = p.smil.timing.elapsed(p.smil.timing.timed[k].line)
+            if p.smil.timing.timed[k].is_on && p.smil.timing.timed[k].contributes(at) { insert_layer(p.smil.timing, mut layers, k.to_u32(), at) }
+        }
+        if layers.is_empty() { continue }
+        let (target, name) = (p.smil.rows[i].target, p.smil.rows[i].name)
+        if p.smil.rows[i].is_motion {
+            let m = move_along(mut p, layers)
+            p.doc.set_motion(target, .Some([m.a, m.b, m.c, m.d, m.e, m.f]))
+        } else {
+            let text = mix(mut p, target, layers)
+            p.doc.show(mut p.names, target, name, .Some(move text))
+        }
+        p.smil.shown.push((target, name))
+    }
+    for s in before {
+        if p.smil.shown.contains(s) { continue }
+        if s.1.is_none() { p.doc.set_motion(s.0, .None) } else { p.doc.show(mut p.names, s.0, s.1, .None) }
+    }
+}
+
+/// Keeps the layers in order, lowest first.
+priv fn insert_layer(t: nt.smil.Timing, mut layers: Vec<u32>, row: u32, at: i64) {
+    let i = layers.len()
+    while i > 0 && !t.is_above(row, layers[i - 1], at) { i -= 1 }
+    let _ = try layers.insert(i, row)
+}
+
+/// The value of an attribute that some animations make together.
+priv fn mix(mut p: Page, target: nt.base.NodeId, layers: Vec<u32>) -> str needs { nt.text.Shaper } {
+    let first: u64 = layers.len()
+    while first != 0 {
+        first -= 1
+        read_script(mut p, layers[first].to_u64())
+        if p.smil.rows[layers[first].to_u64()].script is .Some(s) && s.effect.covers() { break }
+    }
+    let row = layers[0].to_u64()
+    let .Some(aim) = p.smil.rows[row].aim else { return "" }
+    let name = p.smil.rows[row].name
+    let base = base_of(mut p, target, name, aim)
+    let under = nt.smil.parse_value(aim.kind, base) ?? (nt.smil.parse_value(aim.kind, "") ?? .Text(""))
+    let around = nt.smil.NOWHERE
+    let needs = under.is_relative() || under is .CurrentColor
+    for l in layers { if p.smil.rows[l.to_u64()].script is .Some(s) && s.is_loose { needs = true } }
+    if needs { around = around_of(mut p, target, name) }
+    for i in first..layers.len() {
+        let l = layers[i].to_u64()
+        let at = p.smil.timing.elapsed(p.smil.timing.timed[l].line)
+        let (progress, turn) = p.smil.timing.timed[l].place_at(at)
+        let simple = p.smil.timing.timed[l].simple()
+        let parent = p.doc.node(target).parent
+        let taken: Option<nt.smil.Value> = if p.smil.rows[l].script is .Some(s) && s.inherits.contains(true) { inherited(mut p, parent, aim) } else { .None }
+        let .Some(s) = p.smil.rows[l].script else { continue }
+        if !s.is_valid { continue }
+        let count = s.values.len()
+        let jumps = aim.kind == .Text
+        let (a, b, t) = s.effect.at(progress, count, jumps, simple)
+        if p.smil.rows[l].is_set { t = 1.0 }
+        let is_to = s.effect.mode == .To
+        if jumps {
+            let later = s.effect.mode is .FromTo | .To && (if s.effect.pace == .Discrete { t >= 0.5 } else { t > 0.5 }) || t == 1.0
+            if later { under = value_at(s, b, taken) } else if !is_to { under = value_at(s, a, taken) }
+            continue
+        }
+        if s.effect.pace == .Discrete && s.effect.mode != .Values { t = if t < 0.5 { 0.0 } else { 1.0 } }
+        let from = if is_to { under.duplicate() } else { value_at(s, a, taken) }
+        let to = value_at(s, b, taken)
+        s.effect.mixing().apply(aim.kind, t, turn, mut under, from, to, value_at(s, count - 1, taken), around)
+    }
+    let out = ""
+    under.write(mut out)
+    out
+}
+
+priv fn value_at(s: Script, i: u64, taken: Option<nt.smil.Value>) -> nt.smil.Value {
+    if s.inherits[i] && taken is .Some(v) { v.duplicate() } else { s.values[i].duplicate() }
+}
+
+/// What the lowest layer starts from.
+priv fn base_of(mut p: Page, target: nt.base.NodeId, name: nt.base.Atom, aim: Aim) -> str needs { nt.text.Shaper } {
+    if aim.is_attr {
+        if p.doc.attr(target, name) is .Some(v) { return v.to_owned() }
+        return usual(p.names.text(p.doc.node(target).name), p.names.text(name))
+    }
+    let out = ""
+    if aim.prop == 0 { return out }
+    p.bring_to(.Layout)
+    p.styles.write_bare(p.doc, p.names, p.states, target, name, nt.css.PropId { raw: aim.prop }, mut out)
+    out
+}
+
+priv fn inherited(mut p: Page, parent: nt.base.NodeId, aim: Aim) -> Option<nt.smil.Value> needs { nt.text.Shaper } {
+    if parent.is_none() || p.doc.kind(parent) != .Element || p.doc.node(parent).ns != .Svg || aim.prop == 0 { return .None }
+    p.bring_to(.Layout)
+    let out = ""
+    let id = p.styles.of(parent)
+    p.styles.write_computed_for(p.doc, parent, id, nt.css.PropId { raw: aim.prop }, mut out)
+    if aim.kind == .Path && out.starts_with("path(") && out.len() > 8 { return nt.smil.parse_value(.Path, out[6..out.len() - 2]) }
+    nt.smil.parse_value(aim.kind, out)
+}
+
+/// The units and the text color at the target.
+priv fn around_of(mut p: Page, target: nt.base.NodeId, name: nt.base.Atom) -> nt.smil.Around needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let out = nt.smil.NOWHERE
+    let way = way_of(p.names.text(name))
+    for i in 1..out.units.len() { out.units[i] = p.svg_unit(target, nt.smil.UNITS[i], way) }
+    let ink = ""
+    let id = p.styles.of(target)
+    p.styles.write_computed(id, nt.css.PropId { raw: nt.css.prop.COLOR }, mut ink)
+    if nt.css.parse_color(ink, nt.base.BLACK, false, false) is .Some(c) { out.ink = nt.smil.Rgba.of(c) }
+    out
+}
+
+priv fn told_by(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> Option<str> {
+    match p.doc.attr(node, name) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+/// Reads the values of an animation, unless they are known.
+priv fn read_script(mut p: Page, row: u64) needs { nt.text.Shaper } {
+    if p.smil.rows[row].script is .Some(s) && !s.is_loose { return }
+    let .Some(node) = p.doc.resolve(p.smil.rows[row].node) else { return }
+    let (is_set, is_motion) = (p.smil.rows[row].is_set, p.smil.rows[row].is_motion)
+    let w = nt.smil.Written {
+        values: told_by(p, node, nt.base.names.VALUES), from: told_by(p, node, nt.base.names.FROM), to: told_by(p, node, nt.base.names.TO), by: told_by(p, node, nt.base.names.BY)
+        key_times: told_by(p, node, nt.base.names.KEY_TIMES), key_points: told_by(p, node, nt.base.names.KEY_POINTS), key_splines: told_by(p, node, nt.base.names.KEY_SPLINES)
+        pace: told_by(p, node, nt.base.names.CALC_MODE) ?? "", adds: p.doc.attr(node, nt.base.names.ADDITIVE) == .Some("sum")
+        piles: p.doc.attr(node, nt.base.names.ACCUMULATE) == .Some("sum")
+    }
+    let s = Script { effect: nt.smil.Effect.new(w, is_set, is_motion), is_valid: false, values: [], inherits: [], walker: nt.svg.Walker.new(), stops: [], is_loose: false }
+    if is_motion { read_path(mut p, node, mut s) }
+    let kind: nt.smil.Kind = if is_motion { .Points } else if p.smil.rows[row].aim is .Some(a) { a.kind } else { .Text }
+    let is_style = p.smil.rows[row].aim is .Some(a) && a.prop != 0
+    let step: Option<u8> = if kind != .Turn { .None } else {
+        match p.doc.attr(node, nt.base.names.TYPE) ?? "translate" { "translate" => .Some('t'), "scale" => .Some('s'), "rotate" => .Some('r'), "skewX" => .Some('x'), "skewY" => .Some('y'), _ => .Some(0) }
+    }
+    s.is_valid = read_values(mut s, w, kind, step, is_style)
+    if s.effect.mode is .By | .FromBy && s.is_valid {
+        let around = nt.smil.NOWHERE
+        if s.is_loose && kind != .Text { around = around_of(mut p, p.smil.rows[row].target, p.smil.rows[row].name) }
+        s.is_valid = match nt.smil.sum(s.values[0], s.values[1], around) {
+            .Some(v) => {
+                s.values[1] = move v
+                kind != .Text
+            }
+            .None => false
+        }
+        if kind == .Text { s.effect.mode = .None }
+    }
+    if s.is_valid && s.effect.mode == .Values && s.effect.pace == .Paced && s.values.len() > 1 {
+        let around = if s.is_loose { around_of(mut p, p.smil.rows[row].target, p.smil.rows[row].name) } else { nt.smil.NOWHERE }
+        let gaps: Vec<f32> = []
+        let is_known = true
+        for i in 1..s.values.len() {
+            let d = if is_motion { gap_between(s.values[i - 1], s.values[i]) } else { nt.smil.distance(kind, s.values[i - 1], s.values[i], around) }
+            match d { .Some(x) => gaps.push(x), .None => { is_known = false } }
+        }
+        s.effect.set_pace(if is_known { .Some(gaps) } else { .None })
+    }
+    if s.is_valid { s.is_valid = s.effect.is_valid(if s.effect.mode == .Path { s.stops.len() } else { s.values.len() }) }
+    p.smil.rows[row].script = .Some(move s)
+}
+
+/// False when they can't be used.
+priv fn read_values(mut s: Script, w: nt.smil.Written, kind: nt.smil.Kind, step: Option<u8>, is_style: bool) -> bool {
+    let texts: Vec<str> = []
+    match s.effect.mode {
+        .None => { return false }
+        .Path => { return true }
+        .Values => { texts = nt.smil.parts_of(w.values ?? "") ?? [] }
+        _ => {
+            texts.push(if s.effect.mode is .FromTo | .FromBy { (w.from ?? "").clone() } else { "" })
+            texts.push(if s.effect.mode is .FromTo | .To { (w.to ?? "").clone() } else { (w.by ?? "").clone() })
+        }
+    }
+    if s.effect.mode == .FromBy && texts[0].len() == 0 { return false }
+    for i in 0..texts.len() {
+        let is_inherited = is_style && texts[i] == "inherit"
+        let can_lack = s.effect.mode != .Values && i == 0 && texts[i].len() == 0
+        let v = if step is .Some(k) { nt.smil.parse_turn(k, texts[i]) } else { nt.smil.parse_value(kind, texts[i]) }
+        match move v {
+            .Some(x) => {
+                if x.is_relative() || x is .CurrentColor { s.is_loose = true }
+                s.values.push(move x)
+            }
+            .None => {
+                if !is_inherited && !can_lack { return false }
+                s.values.push(empty_value(kind, step))
+            }
+        }
+        if is_inherited { s.is_loose = true }
+        s.inherits.push(is_inherited)
+    }
+    true
+}
+
+priv fn empty_value(kind: nt.smil.Kind, step: Option<u8>) -> nt.smil.Value {
+    if step is .Some(k) { return .Turns([nt.smil.Turn { kind: k, v: [0.0; 6] }]) }
+    nt.smil.parse_value(kind, "") ?? .Text("")
+}
+
+// Motion
+
+priv fn gap_between(a: nt.smil.Value, b: nt.smil.Value) -> Option<f32> {
+    let (x, y) = (point_of(a), point_of(b))
+    .Some(std.f64.hypot((y.0 - x.0).to_f64(), (y.1 - x.1).to_f64()).to_f32())
+}
+priv fn point_of(v: nt.smil.Value) -> (f32, f32) {
+    if v is .Numbers(all) && all.len() == 2 { (all[0], all[1]) } else { (0.0, 0.0) }
+}
+
+/// The path of an `animateMotion`: that of an `mpath`, or its own.
+priv fn read_path(mut p: Page, node: nt.base.NodeId, mut s: Script) needs { nt.text.Shaper } {
+    let at = p.doc.node(node).first
+    let found = false
+    let path = nt.svg.Path.new()
+    path.cubic = true
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element && p.doc.node(at).ns == .Svg && p.doc.node(at).name == nt.base.names.MPATH {
+            let link = link_of(p, at).to_owned()
+            let to = if link.starts_with("#") { find_id(mut p, node, link[1..]) } else { nt.base.NodeId.none() }
+            if !to.is_none() && p.doc.node(to).ns == .Svg && p.doc.node(to).name == nt.base.names.PATH {
+                p.bring_to(.Layout)
+                path = p.svg_outline(to, true)
+                s.is_loose = true
+                found = true
+                break
+            }
+        }
+        at = p.doc.node(at).next
+    }
+    if !found && p.doc.attr(node, nt.base.names.PATH) is .Some(d) { let _whole = path.data(d) }
+    if path.verbs.len() == 0 { return }
+    s.effect.mode = .Path
+    s.stops = path.stops()
+    s.walker.enter(path)
+}
+
+priv fn move_along(mut p: Page, layers: Vec<u32>) -> nt.svg.Affine needs { nt.text.Shaper } {
+    let out = nt.svg.IDENTITY
+    for l in layers {
+        let row = l.to_u64()
+        read_script(mut p, row)
+        let at = p.smil.timing.elapsed(p.smil.timing.timed[row].line)
+        let (progress, turn) = p.smil.timing.timed[row].place_at(at)
+        let simple = p.smil.timing.timed[row].simple()
+        let node = p.smil.rows[row].node.node
+        let .Some(s) = p.smil.rows[row].script else { continue }
+        if !s.is_valid { continue }
+        let mixing = s.effect.mixing()
+        let (a, b, t) = s.effect.at(progress, if s.effect.mode == .Path { s.stops.len() } else { s.values.len() }, false, simple)
+        let (x, y): (f64, f64) = (0.0, 0.0)
+        let angle: f64 = 0.0
+        if s.effect.mode == .Path {
+            let is_stop = s.effect.pace == .Discrete && !s.effect.has_key_points()
+            let end = s.stops[s.stops.len() - 1]
+            if is_stop {
+                x = s.stops[a].0.to_f64()
+                y = s.stops[a].1.to_f64()
+            } else if s.walker.at(s.walker.length() * t) is .Some(q) {
+                x = q.0.to_f64()
+                y = q.1.to_f64()
+                angle = q.2.to_f64()
+            }
+            if turn != 0 && mixing.piles {
+                x += end.0.to_f64() * turn.to_f64()
+                y += end.1.to_f64() * turn.to_f64()
+            }
+        } else {
+            let (from, to, end) = (point_of(s.values[a]), point_of(s.values[b]), point_of(s.values[s.values.len() - 1]))
+            x = mixing.number(t, turn, from.0, to.0, end.0).to_f64()
+            y = mixing.number(t, turn, from.1, to.1, end.1).to_f64()
+            angle = std.f64.atan2((to.1 - from.1).to_f64(), (to.0 - from.0).to_f64()) * 180.0 / std.f64.PI
+        }
+        let rotate = p.doc.attr(node, nt.base.names.ROTATE) ?? ""
+        if rotate == "auto-reverse" { angle += 180.0 } else if rotate != "auto" { angle = nt.smil.whole_number(rotate) ?? 0.0 }
+        if !mixing.adds { out = nt.svg.IDENTITY }
+        out = out.then(nt.svg.Affine.moving(x, y))
+        if angle != 0.0 {
+            let r = angle * std.f64.PI / 180.0
+            let (sin, cos) = (std.f64.sin(r), std.f64.cos(r))
+            out = out.then(nt.svg.Affine { a: cos, b: sin, c: -sin, d: cos, e: 0.0, f: 0.0 })
+        }
+    }
+    out
+}
