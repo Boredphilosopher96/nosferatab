@@ -377,7 +377,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
         if (word(p, 6) > 2 || word(p, 7) > 2 || word(p, 10) % 2 || word(p, 10) > n - kWords[op]) return false;
         if (size_t at = kWords[op] + word(p, 10); word(p, 0) & (kShapeGradient | kShapePattern | kShapeText)) {
           if (word(p, 0) & kShapeGradient) {
-            if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) > 6 || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
+            if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) >> 2 >= std::size(kSpaces) || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
             at += 15 + 5 * word(p, at + 14);
           } else if (word(p, 0) & kShapePattern) {
             if (n - at < 11 || word(p, at + 10) > n - at - 11 || !list_is_sound(p + (at + 11) * 4, word(p, at + 10), looks, level + 1)) return false;
@@ -513,9 +513,7 @@ sk_sp<SkShader> shape_gradient(const uint8_t *p) {
   if (number(p, 15) > 0) stop(0, 15);
   for (size_t i = 15; i < end; i += 5) stop(number(p, i), i);
   if (at.back() < 1) stop(1, end - 5);
-  Mix mix;
-  mix.fInPremul = Mix::InPremul::kNo;
-  if (word(p, 1) & 4) mix.fColorSpace = Mix::ColorSpace::kSRGBLinear;
+  Mix mix{Mix::InPremul::kNo, kSpaces[word(p, 1) >> 2]};
   SkGradient g({{colors.data(), colors.size()}, {at.data(), at.size()}, modes[word(p, 1) & 3]}, mix);
   float v[6];
   memcpy(v, p + 2 * 4, sizeof v);
