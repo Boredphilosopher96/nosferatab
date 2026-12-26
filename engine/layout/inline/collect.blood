@@ -47,6 +47,7 @@ priv struct Packed {
     bidi: bool
     base: BaseDirection
     has_boxed: bool
+    has_ruby: bool
 }
 
 /// Set for a paragraph that was laid out and then dropped. If a later layout needs it again, it stays.
@@ -138,7 +139,7 @@ priv fn Paragraphs.pack(mut p: Paragraphs, s: Prepared, looks: Looks) -> Packed 
     p.clusters.append_copy(s.clusters)
     let row = Packed {
         text: stretch_of(text, p.text.len()), items: stretch_of(items, p.items.len()), origins: stretch_of(origins, p.origins.len()), runs: stretch_of(runs, p.runs.len())
-        clusters: stretch_of(clusters, p.clusters.len()), breaks: Stretch { first: 0, end: 0 }, asked: .None, locale: 0, bidi: s.p.bidi, base: s.base, has_boxed: !s.p.boxed.is_empty()
+        clusters: stretch_of(clusters, p.clusters.len()), breaks: Stretch { first: 0, end: 0 }, asked: .None, locale: 0, bidi: s.p.bidi, base: s.base, has_boxed: !s.p.boxed.is_empty(), has_ruby: s.p.has_ruby
     }
     p.pack_breaks(s, looks, mut row)
     row
@@ -162,6 +163,7 @@ priv fn Paragraphs.unpack(p: Paragraphs, r: Packed, looks: Looks, glyphs: [nt.te
     copy_rows(mut s.clusters, p.clusters, r.clusters)
     if r.has_boxed { s.p.boxed = boxed_of(s.p.items) }
     s.p.bidi = r.bidi
+    s.p.has_ruby = r.has_ruby
     s.base = r.base
     s.is_written = true
     s.segments.fill(s.p.text)
@@ -229,6 +231,12 @@ pub fn give_paragraph(mut w: Work, container: BoxId, move s: Prepared) {
 
 /// Gives back a paragraph that is `done`: laid out to its end, not only measured.
 pub fn drop_paragraph(mut w: Work, container: BoxId, move s: Prepared, done: bool) {
+    // The look of an initial letter comes from outside its box.
+    if s.p.letter != 0 {
+        w.drop_measured(s)
+        w.spare_paragraph(move s)
+        return
+    }
     let row = w.inlines.paragraphs.by_box[container.at()]
     let now = DROPPED | w.round & (DROPPED - 1)
     // Too wide for its line this time, and no longer than what is dropped below.
@@ -284,7 +292,10 @@ priv struct Around {
     item: u32
     /// See [[InlineItem.decorated]].
     decorated: bool
+    ruby: nt.style.RubyPart = .None
 }
+/// Ruby that is nested deeper is like any other element.
+priv const MOST_RUBY: u32 = 16
 priv const NO_OPEN: u32 = std.u32.MAX
 
 /// Whether an element needs a box for a child with this style. Ports ShouldCreateBoxFragmentForChild.
@@ -317,21 +328,27 @@ priv fn bidi_style(input: Input, container: BoxId) -> nt.base.StyleId {
 
 priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs { nt.text.Shaper } {
     let spare = w.inlines.paragraphs.spare.pop() ?? Prepared.empty()
-    let p = gather(mut w.inlines, mut w.text, mut w.ledger, input, container, mut spare)
+    let style = input.boxes.get(container).style
+    let letter: Option<InitialLetter> = letter_of(input, container)
+    let root = if letter is .Some(l) {
+        let around = look_around_letter(mut w, input, container)
+        w.inlines.looks.find_letter(input.styles, mut w.text, style, around, l.size)
+    } else { w.inlines.looks.find(input.styles, mut w.text, style) }
+    let p = gather(mut w.inlines, mut w.text, mut w.ledger, input, container, root, letter.is_some(), mut spare)
     let rtl = input.styles.text_of(input.boxes.get(container).style).rtl
     let base: BaseDirection = if is_plaintext(input.styles, bidi_style(input, container)) { .Plain } else if rtl { .Rtl } else { .Ltr }
     let done = prepare(move p, move spare, w.inlines.looks, base, mut w.text, mut w.inlines.paragraphs.shaped, mut w.glyphs)
+    if letter.is_some() { done.p.letter = root + 1 }
     // Boxes stand in the text too, but need no font.
     if done.runs.is_empty() && !done.p.text.trim().is_empty() && done.p.items.any({ i => i.kind == .Text }) { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
     done
 }
 
 /// Walks the container's content in tree order. Ports InlineNode::CollectInlines. Uses the memory of
-/// `spare`.
+/// `spare`. In the box of an initial letter all text has the look `root`.
 priv fn gather(
-    mut s: InlineState, mut fonts: nt.text.Text, mut ledger: nt.base.Ledger, input: Input, container: BoxId, mut spare: Prepared
+    mut s: InlineState, mut fonts: nt.text.Text, mut ledger: nt.base.Ledger, input: Input, container: BoxId, root: u32, is_letter: bool, mut spare: Prepared
 ) -> Paragraph needs { nt.text.Shaper } {
-    let root = s.looks.find(input.styles, mut fonts, input.boxes.get(container).style)
     let b = ItemsBuilder.reusing(std.mem.take(mut spare.p.items), std.mem.take(mut spare.p.origins))
     let at = input.boxes.get(container).first
     let around = std.mem.take(mut s.paragraphs.around)
@@ -341,7 +358,7 @@ priv fn gather(
     b.enter_bidi(marks, container, root)
     while !at.is_none() {
         let row = input.boxes.get(at)
-        let look = s.looks.find(input.styles, mut fonts, row.style)
+        let look = if is_letter { root } else { s.looks.find(input.styles, mut fonts, row.style) }
         let mark = InlineKind.Atomic
         if row.has(FLOATING) { mark = .Float }
         else if row.has(OUTSIDE_MARKER) { mark = .Ignored }
@@ -352,7 +369,7 @@ priv fn gather(
                 .Break => mark = .NewLine
                 .WordBreak => mark = .BreakHint
                 .Inline => mark = .Open
-                .Block | .Replaced => if !row.has(INLINE_LEVEL) { mark = .BlockInside }
+                .Block | .Replaced => if !row.has(INLINE_LEVEL) && b.in_ruby == 0 { mark = .BlockInside }
             }
         }
         match mark {
@@ -376,6 +393,7 @@ priv fn gather(
             }
             .Open => {
                 let item = NO_OPEN
+                let ruby: nt.style.RubyPart = .None
                 if around.len() < MAX_DEPTH.to_u64() {
                     let marks = bidi_marks(input.styles, row.style)
                     b.enter_bidi(marks, at, look)
@@ -383,12 +401,24 @@ priv fn gather(
                     if up.item != NO_OPEN && needs_box(input.styles, s.looks.at(up.look), s.looks.at(look), row.style) {
                         b.mark_boxed(up.item)
                     }
+                    ruby = if b.in_ruby < MOST_RUBY { s.looks.at(look).ruby } else { .None }
+                    if ruby == .Text {
+                        b.enter_ruby()
+                        if up.ruby == .Ruby { b.gap(input.boxes.get(at).parent, up.look) } else { b.open_ruby(s.looks.at(look).rtl, BoxId.none(), up.look) }
+                    }
                     item = b.count()
                     b.open(at, look)
+                    if ruby == .Text {
+                        b.mark_note()
+                        b.gap(at, look)
+                    } else if ruby == .Ruby {
+                        b.enter_ruby()
+                        b.open_ruby(s.looks.at(look).rtl, at, look)
+                    }
                     // Blink gives these a box so that they can be hit. Ports CanBeHitTestTargetPseudoNodeStyle.
                     if row.pseudo is .Before | .After | .FirstLetter { b.mark_boxed(item) }
                 } else { ledger.note(.Layout, .Visual, "layout.inline.depth", row.node) }
-                around.push(Around { look, style: row.style, item, decorated: around[around.len() - 1].decorated || has_decoration(input.styles, row.style) })
+                around.push(Around { look, style: row.style, item, decorated: around[around.len() - 1].decorated || has_decoration(input.styles, row.style), ruby })
                 if !row.first.is_none() {
                     at = row.first
                     continue
@@ -396,8 +426,10 @@ priv fn gather(
                 end_inline(mut b, s.looks, input.styles, mut around, at)
             }
             _ => {
-                b.mark_boxed(around[around.len() - 1].item)
-                b.atomic(at, look)
+                if row.pseudo == .FirstLetter && letter_of(input, at).is_some() { b.initial_letter(at, look) } else {
+                    b.mark_boxed(around[around.len() - 1].item)
+                    b.atomic(at, look)
+                }
             }
         }
         while !at.is_none() && input.boxes.get(at).next.is_none() {
@@ -465,8 +497,26 @@ priv fn end_inline(mut b: ItemsBuilder, looks: Looks, styles: nt.style.Styles, m
     let a = around[around.len() - 1]
     around.truncate(around.len() - 1)
     if around.len() >= MAX_DEPTH.to_u64() { return }
+    match a.ruby {
+        .Ruby => {
+            b.leave_ruby()
+            b.end_ruby(box, a.look)
+        }
+        .Text => b.gap(box, a.look)
+        _ => ()
+    }
     if a.item != NO_OPEN { b.mark_empty(a.item, looks) }
     b.close(box, a.look)
+    if a.ruby == .Text {
+        b.leave_ruby()
+        let up = around[around.len() - 1]
+        if up.ruby == .Ruby {
+            let holder = b.items[up.item.to_u64()].box
+            b.close_ruby(holder, up.look)
+            // Goes away again when the ruby ends here.
+            b.open_ruby(looks.at(up.look).rtl, holder, up.look)
+        } else { b.close_ruby(BoxId.none(), up.look) }
+    }
     b.exit_bidi(bidi_marks(styles, a.style), box, a.look)
 }
 

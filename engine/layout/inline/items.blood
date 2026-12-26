@@ -24,6 +24,11 @@ pub enum InlineKind {
     OutOfFlow
     /// A block inside an inline element, which ends the line before it.
     BlockInside
+    /// Where a base with its annotation starts and ends, see ruby.blood. Direction marks isolate it.
+    OpenRuby
+    CloseRuby
+    /// Stands at both ends of a base and of an annotation, where they get room or hang over.
+    Gap
 }
 
 /// How the end of an item takes part in collapsing.
@@ -54,6 +59,10 @@ pub struct InlineItem {
     pub decorated: bool = false
     /// For `Open`: something in the element makes Blink give it a box, which a plain one does without.
     pub boxed: bool = false
+    /// For `Open`: an annotation in ruby starts.
+    pub is_note: bool = false
+    /// For `Atomic`: the box of an initial letter.
+    pub is_letter: bool = false
     /// Bytes in the paragraph's text.
     pub start: u32
     pub end: u32
@@ -77,6 +86,9 @@ pub struct Paragraph {
     pub bidi: bool
     /// With blocks among the lines: the elements that have a box because of their content, in tree order.
     pub boxed: Vec<BoxId>
+    pub has_ruby: bool = false
+    /// In the box of an initial letter: the look of its text plus one.
+    pub letter: u32 = 0
 }
 
 /// The element has a box because of its content, in a paragraph with blocks among the lines.
@@ -129,24 +141,27 @@ pub struct ItemsBuilder {
     /// The last character of the text before the next one, or 0.
     priv previous: u32
     priv has_blocks: bool
+    /// How many bases and annotations are open. Lines can't be forced to break in them.
+    priv in_ruby: u32
+    priv has_ruby: bool
 }
 
 pub fn ItemsBuilder.new() -> ItemsBuilder {
-    ItemsBuilder { text: std.bytes.Bytes.new(), items: [], origins: [], last: 0, bidi: false, contexts: [], fresh: true, base: 0, previous: 0, has_blocks: false }
+    ItemsBuilder { text: std.bytes.Bytes.new(), items: [], origins: [], last: 0, bidi: false, contexts: [], fresh: true, base: 0, previous: 0, has_blocks: false, in_ruby: 0, has_ruby: false }
 }
 
 /// Starts over with empty lists that already have memory.
 pub fn ItemsBuilder.reusing(move items: Vec<InlineItem>, move origins: Vec<Origin>) -> ItemsBuilder {
-    ItemsBuilder { text: std.bytes.Bytes.new(), items: move items, origins: move origins, last: 0, bidi: false, contexts: [], fresh: true, base: 0, previous: 0, has_blocks: false }
+    ItemsBuilder { text: std.bytes.Bytes.new(), items: move items, origins: move origins, last: 0, bidi: false, contexts: [], fresh: true, base: 0, previous: 0, has_blocks: false, in_ruby: 0, has_ruby: false }
 }
 
 /// Spaces at the end of a block go away as if a line break followed.
 pub fn ItemsBuilder.finish(move b: ItemsBuilder, marks: [u32; 4], box: BoxId, look: u32) -> Paragraph {
     b.drop_trailing_space()
     b.exit_bidi(marks, box, look)
-    let ItemsBuilder { text, items, origins, bidi, has_blocks, .. } = b
+    let ItemsBuilder { text, items, origins, bidi, has_blocks, has_ruby, .. } = b
     let boxed: Vec<BoxId> = if has_blocks { boxed_of(items) } else { [] }
-    Paragraph { text: text.into_str_lossy(), items: move items, origins: move origins, bidi, boxed: move boxed }
+    Paragraph { text: text.into_str_lossy(), items: move items, origins: move origins, bidi, boxed: move boxed, has_ruby }
 }
 
 fn boxed_of(items: [InlineItem]) -> Vec<BoxId> {
@@ -178,7 +193,7 @@ pub fn ItemsBuilder.mark_empty(mut b: ItemsBuilder, at: u32, looks: Looks) {
         let is_empty = match item.kind {
             .Open => !looks.at(item.look).starts
             .Close => !looks.at(item.look).ends
-            .Float | .OutOfFlow | .Ignored | .Bidi => true
+            .Float | .OutOfFlow | .Ignored | .Bidi | .OpenRuby | .CloseRuby | .Gap => true
             .Text => item.len() == 0 || item.len() == 1 && item.ending != .Solid
             _ => false
         }
@@ -234,7 +249,8 @@ pub fn ItemsBuilder.enter_bidi(mut b: ItemsBuilder, marks: [u32; 4], box: BoxId,
     let ends = [if marks[3] != 0 { marks[3] } else { marks[2] }, marks[2]]
     for i in 0..2 {
         if marks[i] == 0 { continue }
-        b.bidi = true
+        // Isolates and overrides from left to right change nothing in such text.
+        if marks[i] != 0x202a && marks[i] != 0x202d && marks[i] != 0x2066 { b.bidi = true }
         b.add_mark(.Bidi, marks[i], .Opaque, box, look)
         b.contexts.push((marks[i], ends[i]))
     }
@@ -249,6 +265,11 @@ pub fn ItemsBuilder.exit_bidi(mut b: ItemsBuilder, marks: [u32; 4], box: BoxId, 
 pub fn ItemsBuilder.set_bidi(mut b: ItemsBuilder) { b.bidi = true }
 
 pub fn ItemsBuilder.atomic(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add_mark(.Atomic, OBJECT, .Solid, box, look) }
+/// Spaces around it come together as if it weren't there.
+pub fn ItemsBuilder.initial_letter(mut b: ItemsBuilder, box: BoxId, look: u32) {
+    b.add_mark(.Atomic, OBJECT, .Opaque, box, look)
+    b.items[b.items.len() - 1].is_letter = true
+}
 pub fn ItemsBuilder.float(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.Float, b.at(), .Opaque, box, look) }
 pub fn ItemsBuilder.out_of_flow(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.OutOfFlow, b.at(), .Opaque, box, look) }
 pub fn ItemsBuilder.word_break(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add_mark(.BreakHint, ZERO_WIDTH_SPACE, .Opaque, box, look) }
@@ -261,9 +282,48 @@ pub fn ItemsBuilder.block_inside(mut b: ItemsBuilder, box: BoxId, look: u32) {
 
 /// `<br>`. Spaces around it vanish: before it here, after it because it counts as a space.
 pub fn ItemsBuilder.line_break(mut b: ItemsBuilder, box: BoxId, look: u32) {
+    if b.in_ruby > 0 {
+        b.fresh = true
+        b.space_for_line(0, box, look)
+        return
+    }
     b.drop_trailing_space()
     b.fresh = true
     b.new_line(0, box, look)
+}
+
+/// In ruby a space takes the place of a forced break.
+priv fn ItemsBuilder.space_for_line(mut b: ItemsBuilder, source: u64, box: BoxId, look: u32) {
+    let start = b.at()
+    b.map(source)
+    b.text.push_byte(' ')
+    b.add(.Text, start, .Solid, box, look)
+}
+
+// Ruby. Ports EnterInline and ExitInline of inline_items_builder.cc.
+
+pub fn ItemsBuilder.open_ruby(mut b: ItemsBuilder, rtl: bool, box: BoxId, look: u32) {
+    b.has_ruby = true
+    if rtl { b.bidi = true }
+    b.add_mark(.OpenRuby, if rtl { 0x2067 } else { 0x2066 }, .Opaque, box, look)
+    b.gap(box, look)
+}
+pub fn ItemsBuilder.close_ruby(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add_mark(.CloseRuby, 0x2069, .Opaque, box, look) }
+pub fn ItemsBuilder.gap(mut b: ItemsBuilder, box: BoxId, look: u32) { b.add(.Gap, b.at(), .Opaque, box, look) }
+pub fn ItemsBuilder.enter_ruby(mut b: ItemsBuilder) { b.in_ruby += 1 }
+pub fn ItemsBuilder.leave_ruby(mut b: ItemsBuilder) { b.in_ruby -= 1 }
+/// The element that just opened is an annotation.
+pub fn ItemsBuilder.mark_note(mut b: ItemsBuilder) { b.items[b.items.len() - 1].is_note = true }
+
+/// The end of a `<ruby>`. The base that began after its last annotation goes away when nothing is in it.
+pub fn ItemsBuilder.end_ruby(mut b: ItemsBuilder, box: BoxId, look: u32) {
+    let n = b.items.len()
+    if n < 3 || b.items[n - 3].kind != .CloseRuby || b.items[n - 2].kind != .OpenRuby || b.items[n - 1].kind != .Gap {
+        b.close_ruby(box, look)
+        return
+    }
+    b.text.truncate(b.items[n - 2].start.to_u64())
+    b.items.truncate(n - 2)
 }
 
 /// A forced break ends all directions, and they start again after it. Ports AppendForcedBreak.
@@ -330,7 +390,7 @@ pub fn ItemsBuilder.text(mut b: ItemsBuilder, source: view str, looks: Looks, bo
     b.fresh = true
     match looks.at(look).space {
         .Normal | .NoWrap => b.collapsed(source, 0, source.len(), looks, box, look)
-        .PreLine | .PreLineNoWrap => b.lines(source, looks, box, look)
+        .PreLine | .PreLineNoWrap => if b.in_ruby > 0 { b.collapsed(source, 0, source.len(), looks, box, look) } else { b.lines(source, looks, box, look) }
         .Pre | .PreWrap | .BreakSpaces | .BreakSpacesNoWrap => b.preserved(source, looks, box, look)
     }
 }
@@ -457,7 +517,10 @@ priv fn ItemsBuilder.preserved(mut b: ItemsBuilder, source: view str, looks: Loo
     let at = b.leading_spaces(source, 0, me, box, look)
     while at < source.len() {
         let c = source.byte(at)
-        if c == '\n' {
+        if c == '\n' && b.in_ruby > 0 {
+            b.space_for_line(at, box, look)
+            at += 1
+        } else if c == '\n' {
             b.new_line(at, box, look)
             at = b.leading_spaces(source, at + 1, me, box, look)
         } else if c == '\t' {
