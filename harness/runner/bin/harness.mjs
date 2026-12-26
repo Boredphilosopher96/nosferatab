@@ -27,7 +27,6 @@ const USAGE = `usage: harness.mjs COMMAND [options]
 
 run:
   --browser CMD         browser command (see CONTRACT.md)
-  --driver CMD          command for cases with input, dark mode or print (default: drive the browser's executable over CDP)
   --platform NAME       references to compare with (default ${refsPlatform()})
   --require A,B         checks a case must pass: ${ASPECTS.join(', ')} (default all)
   --tolerance-channel N, --tolerance-pixels N, --tolerance-geometry PX
@@ -45,7 +44,7 @@ const text = { type: 'string' };
 const { values: o, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    filter: text, out: text, browser: text, driver: text, platform: text, require: text, expectations: text,
+    filter: text, out: text, browser: text, platform: text, require: text, expectations: text,
     'update-expectations': { type: 'boolean' }, 'tolerance-channel': text, 'tolerance-pixels': text,
     'tolerance-geometry': text, jobs: text, timeout: text, record: text, 'start-command': text, ready: text, runs: text,
     help: { type: 'boolean' },
@@ -96,7 +95,7 @@ const commands = {
     if (o['update-expectations'] && !o.expectations) throw new Error('--update-expectations needs --expectations');
     fs.mkdirSync(out, { recursive: true });
     const report = await runSuite(cases(), {
-      command: o.browser, driver: o.driver, platform: o.platform ?? refsPlatform(), out, require,
+      command: o.browser, platform: o.platform ?? refsPlatform(), out, require,
       jobs: number('jobs', Math.max(1, os.availableParallelism() - 1), 1), timeout: number('timeout', 30000, 1),
       tolerance: {
         channel: number('tolerance-channel', DEFAULT_TOLERANCE.channel),
