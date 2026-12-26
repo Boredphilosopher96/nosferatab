@@ -1,13 +1,14 @@
 /// XML for `DOMParser`, and back to XML for `XMLSerializer`. After Blink's
 /// core/xml/parser/xml_document_parser.cc and core/editing/serializers/markup_accumulator.cc.
 ///
-/// Elements keep their qualified name. Of the namespaces, the document knows HTML, SVG and MathML.
+/// Elements of HTML, SVG and MathML lose their prefix. Others keep their qualified name, with the address
+/// of the namespace in [[nt.dom.Doc.space]].
 namespace nt.html
 
 priv struct XmlOpen { node: nt.base.NodeId, name: str, spaces: u64 }
 
 /// A prefix, or "" for elements without one, and what it stands for.
-priv struct XmlSpace { prefix: str, ns: nt.dom.Ns }
+priv struct XmlSpace { prefix: str, ns: nt.dom.Ns, space: nt.base.Atom }
 
 priv struct XmlReader { text: str, at: u64, open: Vec<XmlOpen>, spaces: Vec<XmlSpace>, has_root: bool }
 
@@ -112,18 +113,21 @@ priv fn xml_element(mut r: XmlReader, mut sink: Sink, into: nt.base.NodeId) -> O
         let .Some(value) = xml_text(raw.replace("\n", " ").replace("\t", " ")) else { return .Some("EntityRef: expecting ';'") }
         at += len + 2
         for (k, _) in attrs { if k == key { return .Some("Attribute $key redefined") } }
-        if key == "xmlns" { r.spaces.push(XmlSpace { prefix: "", ns: xml_ns(value) }) }
-        if key.starts_with("xmlns:") { r.spaces.push(XmlSpace { prefix: key[6..].clone(), ns: xml_ns(value) }) }
+        if key == "xmlns" { r.spaces.push(XmlSpace { prefix: "", ns: xml_ns(value), space: sink.names.intern(value) }) }
+        if key.starts_with("xmlns:") { r.spaces.push(XmlSpace { prefix: key[6..].clone(), ns: xml_ns(value), space: sink.names.intern(value) }) }
         attrs.push((move key, move value))
     }
     let colon = (try name.find(":")).ok()
     let prefix = if colon is .Some(i) { name[0..i].clone() } else { "" }
     let ns: Option<nt.dom.Ns> = .None
-    for s in r.spaces { if s.prefix == prefix { ns = .Some(s.ns) } }
+    let space = nt.base.Atom.none()
+    for s in r.spaces { if s.prefix == prefix { ns = .Some(s.ns); space = s.space } }
+    if prefix == "xml" { ns = .Some(.Other); space = sink.names.intern(XML_SPACE) }
     if ns.is_none() && prefix.len() > 0 { return .Some("Namespace prefix $prefix on ${name[prefix.len() + 1..]} is not defined") }
     // The prefix says nothing more once the namespace is known.
     let kept = if ns is .Some(.Html) | .Some(.Svg) | .Some(.MathMl) && prefix.len() > 0 { name[prefix.len() + 1..].clone() } else { name.clone() }
     let n = sink.doc.create_element(sink.names.intern(kept), ns ?? .Other)?
+    if (ns ?? .Other) == .Other { sink.doc.set_space(n, space) }
     for (key, value) in move attrs {
         let atom = sink.names.intern(key)
         sink.doc.set_attr(mut sink.names, n, atom, move value)
@@ -134,6 +138,9 @@ priv fn xml_element(mut r: XmlReader, mut sink: Sink, into: nt.base.NodeId) -> O
     if is_closed { r.spaces.truncate(had) } else { r.open.push(XmlOpen { node: n, name: move name, spaces: had }) }
     .None
 }
+
+/// What the prefix `xml` stands for in every document.
+pub const XML_SPACE: str = "http://www.w3.org/XML/1998/namespace"
 
 priv const MAX_XML_DEPTH: u64 = 5000
 
@@ -275,9 +282,9 @@ priv fn put_xml_error(r: XmlReader, mut sink: Sink, root: nt.base.NodeId, proble
 pub fn serialize_xml(doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId) -> str {
     let out = ""
     // What is still to be closed, with the namespace that holds inside.
-    let open: Vec<(nt.base.NodeId, nt.dom.Ns)> = []
+    let open: Vec<(nt.base.NodeId, (nt.dom.Ns, nt.base.Atom))> = []
     let at = node
-    let around: nt.dom.Ns = .Other
+    let around: (nt.dom.Ns, nt.base.Atom) = (.Other, nt.base.Atom.none())
     loop {
         let first = nt.base.NodeId.none()
         if !at.is_none() {
@@ -288,9 +295,25 @@ pub fn serialize_xml(doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId
                 if !contents.is_none() { first = doc.node(contents).first }
                 out.push("<")
                 out.push(names.text(n.name))
-                let says = false
-                for a in doc.attrs(at) { if names.text(a.name) == "xmlns" { says = true } }
-                if !says && n.ns != around && !names.text(n.name).contains(":") { out.push(" xmlns=\"${ns_uri(n.ns)}\"") }
+                let space = doc.space(at)
+                let colon = (try names.text(n.name).find(":")).ok()
+                if colon is .Some(i) {
+                    let prefix = names.text(n.name)[0..i].clone()
+                    if !space.is_none() && prefix != "xml" && !knows_prefix(doc, names, at, node, "xmlns:$prefix", names.text(space)) {
+                        out.push(" xmlns:$prefix=\"")
+                        push_xml(mut out, names.text(space), true)
+                        out.push("\"")
+                    }
+                } else {
+                    let says = false
+                    for a in doc.attrs(at) { if names.text(a.name) == "xmlns" { says = true } }
+                    if !says && (n.ns, space) != around {
+                        out.push(" xmlns=\"")
+                        let uri = if n.ns == .Other { names.text(space).to_owned() } else { ns_uri(n.ns) }
+                        push_xml(mut out, uri, true)
+                        out.push("\"")
+                    }
+                }
                 for a in doc.attrs(at) {
                     out.push(" ${names.text(a.name)}=\"")
                     push_xml(mut out, a.value, true)
@@ -302,7 +325,8 @@ pub fn serialize_xml(doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId
             } else if n.kind == .Text { push_xml(mut out, doc.text(at), false) } else { let _ = starts(doc, names, at, mut out) }
             if !first.is_none() {
                 open.push((at, around))
-                if n.kind == .Element { around = n.ns }
+                // A prefix says nothing about the names without one.
+                if n.kind == .Element && !names.text(n.name).contains(":") { around = (n.ns, doc.space(at)) }
                 at = first
                 continue
             }
@@ -318,6 +342,19 @@ pub fn serialize_xml(doc: nt.dom.Doc, names: nt.base.Atoms, node: nt.base.NodeId
             at = done
         }
     }
+}
+
+/// Whether `at` or an element around it, up to `top`, declares the prefix of `key` as `space`.
+priv fn knows_prefix(doc: nt.dom.Doc, names: nt.base.Atoms, at: nt.base.NodeId, top: nt.base.NodeId, key: view str, space: view str) -> bool {
+    let e = at
+    while !e.is_none() {
+        for a in doc.attrs(e) { if names.text(a.name) == key { return a.value == space } }
+        if e == top { return false }
+        e = doc.node(e).parent
+        // One that was given above for the name of the element itself.
+        if !e.is_none() && names.text(doc.space(e)) == space && names.text(doc.node(e).name).starts_with("${key[6..]}:") { return true }
+    }
+    false
 }
 
 priv fn ns_uri(ns: nt.dom.Ns) -> str {

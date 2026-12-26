@@ -7,6 +7,7 @@ const ENCODE_INTO: u32 = 0x5911
 const ENCODING_OF: u32 = 0x5912
 const DECODE: u32 = 0x5913
 const DECODE_TAIL: u32 = 0x5914
+const DECODE_LEGACY: u32 = 0x5915
 
 priv fn coding_call(c: Call, args: [Arg], text: view str) needs { Js } {
     let first = arg(args, 0)
@@ -20,8 +21,11 @@ priv fn coding_call(c: Call, args: [Arg], text: view str) needs { Js } {
             ret_numbers(c, [utf16_len(source[..end]).to_f64(), end.to_f64()])
         }
         ENCODING_OF => {
-            let found = c.host.page.with({ mut p => nt.html.charset_of(arg_text(args, 0, text), mut p.ledger) }) ?? .None
-            Js.ret_number(match found { .Some(.Utf8) => 0.0, .Some(.Windows1252) => 1.0, .Some(.Utf16Le) => 2.0, .Some(.Utf16Be) => 3.0, .None => -1.0 })
+            let found = nt.html.known_charset(arg_text(args, 0, text))
+            // The bytes of this one are not to be read at all.
+            if found == .Some(.Other(.Replacement)) { found = .None }
+            let kind: u32 = match found { .Some(.Utf8) => 0, .Some(.Windows1252) => 1, .Some(.Utf16Le) => 2, .Some(.Utf16Be) => 3, .Some(.Other(k)) => k.number(), .None => return Js.ret_null() }
+            ret_values(c, [Js.number(kind.to_f64()), Js.text((found ?? .Utf8).label())])
         }
         DECODE => {
             let bytes: Vec<u8> = []
@@ -31,6 +35,11 @@ priv fn coding_call(c: Call, args: [Arg], text: view str) needs { Js } {
                 .None => Js.ret_null()
             }
         }
+        DECODE_LEGACY => {
+            let bytes: Vec<u8> = []
+            let _ = Js.read_bytes(Value { raw: arg(args, 1).handle }, mut bytes)
+            ret_legacy(c, nt.coding.numbered(first.number.to_u32()) ?? .Replacement, bytes, arg_u32(args, 2), arg(args, 3).number != 0.0, arg(args, 4).number != 0.0)
+        }
         DECODE_TAIL => {
             let bytes: Vec<u8> = []
             let _ = Js.read_bytes(Value { raw: arg(args, 1).handle }, mut bytes)
@@ -38,6 +47,14 @@ priv fn coding_call(c: Call, args: [Arg], text: view str) needs { Js } {
         }
         _ => Js.throw_type("Illegal invocation")
     }
+}
+
+/// The text, or null for a mistake when `fatal`, and what to give as `state` with the next piece.
+priv fn ret_legacy(c: Call, kind: nt.coding.Legacy, bytes: [u8], state: u32, last: bool, fatal: bool) needs { Js } {
+    let d = nt.coding.Decoder.resume(kind, state)
+    let out = ""
+    let good = d.push(bytes, last, fatal, mut out)
+    ret_values(c, [if good { Js.text(out) } else { Js.null() }, Js.number((if good && !last { d.state() } else { 0 }).to_f64())])
 }
 
 /// How many bytes at the end are the start of a character that needs more. `kind` is what
@@ -70,6 +87,8 @@ priv fn decoded(kind: u32, bytes: [u8], fatal: bool, skips_mark: bool) -> Option
     }
     if at < bytes.len() {
         if fatal { return .None }
+        // An unfinished character is one mistake, however much of it is there.
+        if units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) { let _ = try units.pop() }
         units.push(0xfffd)
     }
     if fatal && !is_paired(units) { return .None }
@@ -94,7 +113,7 @@ priv fn is_paired(units: [u16]) -> bool {
 
 pub const CODING_SETUP: str = r#"inside => {
   const scope = 'Window' in globalThis ? 'Window' : 'WorkerGlobalScope';
-  const [encode, encodeInto, encoding, decode, tail, tell] = ['__encode', '__encodeInto', '__encoding', '__decode', '__tail', '__tell']
+  const [encode, encodeInto, encoding, decode, tail, legacy, tell] = ['__encode', '__encodeInto', '__encoding', '__decode', '__tail', '__legacy', '__tell']
     .map(name => inside[name].bind(inside));
   const define = (type, name) => {
     for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
@@ -115,23 +134,29 @@ pub const CODING_SETUP: str = r#"inside => {
     }
   }
 
-  const NAMES = ['utf-8', 'windows-1252', 'utf-16le', 'utf-16be'];
   const NOTHING = new Uint8Array();
   class TextDecoder {
-    #kind; #fatal; #ignoreBOM; #held = NOTHING; #isInside = false;
+    #kind; #name; #fatal; #ignoreBOM; #held = NOTHING; #isInside = false; #state = 0;
     constructor(label = 'utf-8', options) {
-      this.#kind = encoding(label);
-      if (this.#kind < 0) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+      const found = encoding(label);
+      if (!found) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+      [this.#kind, this.#name] = found;
       this.#fatal = !!options?.fatal;
       this.#ignoreBOM = !!options?.ignoreBOM;
     }
-    get encoding() { return NAMES[this.#kind]; }
+    get encoding() { return this.#name; }
     get fatal() { return this.#fatal; }
     get ignoreBOM() { return this.#ignoreBOM; }
     decode(input, options) {
       let bytes = input === undefined ? NOTHING : input;
       if (!ArrayBuffer.isView(bytes) && !(bytes instanceof ArrayBuffer) && !(globalThis.SharedArrayBuffer && bytes instanceof SharedArrayBuffer)) {
         throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
+      }
+      if (this.#kind > 3) {
+        const [text, state] = legacy(this.#kind, bytes, this.#state, !options?.stream, this.#fatal);
+        this.#state = state;
+        if (text === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
+        return text;
       }
       if (this.#held.length) {
         const size = bytes.byteLength;

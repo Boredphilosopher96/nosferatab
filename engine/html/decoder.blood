@@ -3,7 +3,7 @@
 namespace nt.html
 
 @derive(Copy, Eq, Show)
-pub enum Charset { Utf8, Windows1252, Utf16Le, Utf16Be }
+pub enum Charset { Utf8, Windows1252, Utf16Le, Utf16Be, Other(nt.coding.Legacy) }
 
 priv struct Decoder {
     /// Not known until the start of the input has been looked at.
@@ -17,52 +17,87 @@ priv struct Decoder {
     held: Vec<u8>
     /// The last text ended with a carriage return, so a line feed that follows is part of it.
     after_cr: bool
+    /// Reads `Charset.Other`.
+    legacy: Option<nt.coding.Decoder>
 }
 
 /// How much input to wait for before giving up on a `meta` tag.
 priv const PRESCAN: u64 = 1024
 
 priv fn new_decoder(move label: str, is_local: bool) -> Decoder {
-    Decoder { charset: .None, label, is_local, held: [], after_cr: false }
+    Decoder { charset: .None, label, is_local, held: [], after_cr: false, legacy: .None }
 }
 
-/// The encodings that this decoder has, by the labels of https://encoding.spec.whatwg.org/#names-and-labels.
-priv fn known_charset(name: str) -> Option<Charset> {
+/// The encoding with this label, by https://encoding.spec.whatwg.org/#names-and-labels.
+pub fn known_charset(label: view str) -> Option<Charset> {
+    let name = lowered(trimmed(label))
     match name {
         "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8" => .Some(.Utf8)
-        "windows-1252" | "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100" | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "x-cp1252" => .Some(.Windows1252)
         "utf-16le" | "utf-16" | "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" => .Some(.Utf16Le)
         "utf-16be" | "unicodefffe" => .Some(.Utf16Be)
-        _ => .None
+        _ => match nt.coding.legacy(name) {
+            // A third of what remains on the web, and nearly ASCII. So it has a faster way of its own.
+            .Some(.Single(0)) => .Some(.Windows1252)
+            .Some(kind) => .Some(.Other(kind))
+            .None => .None
+        }
     }
 }
 
-/// The standard's name, in lower case, of an encoding that this engine can read.
-pub fn encoding_name(label: view str) -> Option<str> {
-    match known_charset(lowered(label.trim())) {
-        .Some(.Utf8) => .Some("utf-8")
-        .Some(.Windows1252) => .Some("windows-1252")
-        .Some(.Utf16Le) => .Some("utf-16le")
-        .Some(.Utf16Be) => .Some("utf-16be")
-        .None => .None
-    }
+/// Without ASCII white space around it. Other spaces make a label unknown.
+priv fn trimmed(label: view str) -> view str from { label } {
+    let from: u64 = 0
+    let to = label.len()
+    while from < to && is_label_space(label.byte(from)) { from += 1 }
+    while to > from && is_label_space(label.byte(to - 1)) { to -= 1 }
+    label[from..to]
+}
+
+priv fn is_label_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c }
+
+/// The standard's name, as `document.characterSet` gives it.
+pub fn Charset.name(c: Charset) -> str {
+    match c { .Utf8 => "UTF-8", .Windows1252 => "windows-1252", .Utf16Le => "UTF-16LE", .Utf16Be => "UTF-16BE", .Other(kind) => kind.name() }
+}
+
+/// The name in lower case, as `TextDecoder.encoding` gives it.
+pub fn Charset.label(c: Charset) -> str { lowered(c.name()) }
+
+/// The encoding of addresses and forms, when it isn't UTF-8.
+pub fn Charset.legacy(c: Charset) -> Option<nt.coding.Legacy> {
+    match c { .Windows1252 => .Some(.Single(0)), .Other(.Replacement) => .None, .Other(kind) => .Some(kind), _ => .None }
 }
 
 pub fn charset_of(label: view str, mut ledger: nt.base.Ledger) -> Option<Charset> {
-    let name = lowered(label.trim())
-    let found = known_charset(name)
-    if found.is_none() && !name.is_empty() {
-        let what = "html.charset.other"
-        for known in OTHER_CHARSETS {
-            if name == known { what = "html.charset.${known}" }
-        }
-        ledger.note(.Html, .Visual, what, nt.base.NodeId.none())
-    }
+    let found = known_charset(label)
+    if found.is_none() && !trimmed(label).is_empty() { ledger.note(.Html, .Visual, "html.charset.other", nt.base.NodeId.none()) }
     found
 }
 
-/// Encodings that pages do use and that a report should name.
-priv const OTHER_CHARSETS: [str; 9] = ["shift_jis", "euc-jp", "iso-2022-jp", "gbk", "gb2312", "gb18030", "big5", "euc-kr", "windows-1251"]
+/// All of `bytes` as text. A byte order mark wins over `charset`, and goes.
+pub fn text_in(bytes: [u8], charset: Charset) -> str {
+    let (mark, skip) = byte_order_mark(bytes)
+    let b = bytes[skip..]
+    match mark ?? charset {
+        .Utf8 => std.text.from_utf8_lossy(b)
+        .Windows1252 => std.text.from_windows_1252(b)
+        .Utf16Le => utf16_text(b, 0)
+        .Utf16Be => utf16_text(b, 1)
+        .Other(kind) => {
+            let d = nt.coding.Decoder.new(kind)
+            let out = ""
+            let _ = d.push(b, true, false, mut out)
+            out
+        }
+    }
+}
+
+priv fn utf16_text(b: [u8], low: u64) -> str {
+    let units: Vec<u16> = []
+    for i in 0..b.len() / 2 { units.push(b[i * 2 + low].to_u16() | (b[i * 2 + 1 - low].to_u16() << 8)) }
+    if b.len() % 2 != 0 { push_unfinished(mut units) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
 
 /// Appends `bytes` as text to `out`, or keeps them for the next call. `last` says that no more follow.
 priv fn decode(mut d: Decoder, bytes: [u8], last: bool, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, mut out: str) {
@@ -107,7 +142,20 @@ priv fn decode_known(mut d: Decoder, bytes: [u8], last: bool, mut out: str) {
         .Windows1252 => { push_lines(mut d.after_cr, std.text.from_windows_1252(bytes), mut out) }
         .Utf16Le => { decode_utf16(mut d, bytes, 0, last, mut out) }
         .Utf16Be => { decode_utf16(mut d, bytes, 1, last, mut out) }
+        .Other(kind) => {
+            let reader = std.mem.replace(mut d.legacy, .None) ?? nt.coding.Decoder.new(kind)
+            let text = ""
+            let _ = reader.push(bytes, last, false, mut text)
+            d.legacy = .Some(move reader)
+            push_lines(mut d.after_cr, text, mut out)
+        }
     }
+}
+
+/// An unfinished character is one mistake, however much of it is there.
+priv fn push_unfinished(mut units: Vec<u16>) {
+    if units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) { let _ = try units.pop() }
+    units.push(0xFFFD)
 }
 
 /// `low` is where in each pair the low byte sits: 0 for little endian, 1 for big.
@@ -119,7 +167,7 @@ priv fn decode_utf16(mut d: Decoder, bytes: [u8], low: u64, last: bool, mut out:
         at += 2
     }
     if last {
-        if at < bytes.len() { units.push(0xFFFD) }
+        if at < bytes.len() { push_unfinished(mut units) }
     } else if units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) {
         let _ = try units.pop()
         at -= 2

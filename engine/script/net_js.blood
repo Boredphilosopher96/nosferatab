@@ -18,7 +18,33 @@ pub const NET_SETUP: str = r#"load => {
   const isPage = typeof HTMLElement !== 'undefined';
   if (isPage) names.push('ElementInternals', 'CustomStateSet', 'DataTransferItem', 'DataTransferItemList');
   let made = null;
-  const get = name => (made ??= load(setTimeout, clearTimeout, complain))[name];
+  // Structured clones of what is written in JavaScript: the members that make each object again. The
+  // engine calls this with `describe` and an object, and with `revive` and what that gave.
+  const { getOwnPropertyDescriptor, getPrototypeOf, get: read } = Reflect, tag = Symbol.toStringTag;
+  const POINT = ['x', 'y', 'z', 'w'], RECT = ['x', 'y', 'width', 'height'], FLAT = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const MATRIX = [1, 2, 3, 4].flatMap(c => [1, 2, 3, 4].map(r => `m${c}${r}`));
+  const clones = {
+    __proto__: null, DOMPoint: POINT, DOMPointReadOnly: POINT, DOMRect: RECT, DOMRectReadOnly: RECT, DOMMatrix: MATRIX, DOMMatrixReadOnly: MATRIX,
+    DOMQuad: ['p1', 'p2', 'p3', 'p4'], ImageData: ['data', 'width', 'height'], Blob: [], File: [],
+  };
+  const describe = o => {
+    for (let p = getPrototypeOf(o); p; p = getPrototypeOf(p)) {
+      const kind = getOwnPropertyDescriptor(p, tag)?.value, members = typeof kind === 'string' ? clones[kind] : undefined;
+      if (!members) continue;
+      // An object that only looks like one fails here, and is copied like any other.
+      try {
+        if (members.length === 0) return made ? [kind, ...made.inner.describe(o)] : undefined;
+        const all = (kind.startsWith('DOMMatrix') && read(p, 'is2D', o) ? FLAT : members).map(name => read(p, name, o));
+        return [kind, ...kind === 'DOMQuad' ? all.map(({ x, y, z, w }) => ({ x, y, z, w })) : all];
+      } catch { return; }
+    }
+  };
+  const revive = ([kind, ...all]) => {
+    if (kind === 'Blob' || kind === 'File') return get('inner').revive(...all);
+    const C = globalThis[kind];
+    return kind.startsWith('DOMMatrix') ? new C(all) : new C(...all);
+  };
+  const get = (name, given) => name === 'describe' ? describe(given) : name === 'revive' ? revive(given) : (made ??= load(setTimeout, clearTimeout, complain))[name];
   for (const name of names) {
     const enumerable = name === 'fetch';
     const put = value => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable });
@@ -243,7 +269,7 @@ expose(URL);
 
 // ---- text
 
-const KEEP_BOM = 1, FATAL = 2;
+const KEEP_BOM = 1, FATAL = 2, MORE = 4, READS_ALL = {};
 /** How many bytes at the end begin a character that is not complete. */
 const cutOff = (b, encoding) => {
   if (encoding === 'utf-8') {
@@ -263,10 +289,10 @@ const cutOff = (b, encoding) => {
 };
 /** For use in here. Scripts get the one of `CODING_SETUP`. */
 class TextDecoder {
-  #encoding; #fatal; #ignoreBOM; #rest = null; #begun = false;
+  #encoding; #fatal; #ignoreBOM; #rest = null; #begun = false; #state = 0;
   constructor(label = 'utf-8', options = undefined) {
     const found = encodingOf(text(label));
-    if (found === null) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+    if (found === null || found === 'replacement' && options !== READS_ALL) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
     this.#encoding = found;
     this.#fatal = !!options?.fatal;
     this.#ignoreBOM = !!options?.ignoreBOM;
@@ -283,7 +309,12 @@ class TextDecoder {
       const n = cutOff(bytes, this.#encoding);
       if (n) { this.#rest = bytes.slice(bytes.length - n); bytes = bytes.subarray(0, bytes.length - n); }
     }
-    const out = bytes.length ? decode(bytes, this.#encoding, (this.#ignoreBOM || this.#begun ? KEEP_BOM : 0) | (this.#fatal ? FATAL : 0)) : '';
+    let out = '';
+    if (bytes.length || this.#state) {
+      out = decode(bytes, this.#encoding, (this.#ignoreBOM || this.#begun ? KEEP_BOM : 0) | (this.#fatal ? FATAL : 0) | (stream ? MORE : 0), this.#state);
+      // The legacy encodings tell what to go on with.
+      if (Array.isArray(out)) [out, this.#state] = out;
+    }
     this.#begun = stream && (this.#begun || bytes.length > 0);
     if (out === null) {
       this.#rest = null;
@@ -714,7 +745,7 @@ expose(TextDecoderStream);
 
 // ---- Blob, File, FormData, FileReader
 
-let rawBytes, makeBlob, diskOf, makeFile;
+let rawBytes, makeBlob, diskOf, makeFile, blobParts, fileParts;
 /** A piece of a file that an agent chose, read only when someone wants its bytes. No `to` means up to the end it has then. */
 class OnDisk {
   constructor(disk, from, to) { this.disk = disk; this.from = from; this.to = to; }
@@ -737,6 +768,7 @@ class Blob {
       return b.#parts[0];
     };
     makeBlob = (bytes, type) => { const b = new Blob(); b.#parts = [bytes]; b.#type = type; return b; };
+    blobParts = b => [rawBytes(b), b.#type];
     // The number of the file that a blob is the whole of, or 0.
     diskOf = b => { const [p, more] = b.#parts; return !more && p instanceof OnDisk && p.from === 0 && p.to === undefined ? p.disk : 0; };
     makeFile = (part, name, type, time, folder) => { const f = new File([], name, { lastModified: time }); f.#parts = [part]; f.#type = type; folders.set(f, folder); return f; };
@@ -809,6 +841,9 @@ const streamOf = (size, read) => {
 const folders = new WeakMap();
 class File extends Blob {
   #name; #time;
+  static {
+    fileParts = b => #name in b ? [b.#name, b.#time] : [];
+  }
   constructor(parts, name, options = undefined) {
     need(arguments, 2, "construct 'File'");
     super(parts, options);
@@ -1147,7 +1182,7 @@ class FileReader extends EventTarget {
   }
   readAsArrayBuffer(blob) { this.#read(blob, 'readAsArrayBuffer', b => b.slice().buffer); }
   readAsBinaryString(blob) { this.#read(blob, 'readAsBinaryString', b => decode(b, 'x-bytes', 0)); }
-  readAsText(blob, label = undefined) { this.#read(blob, 'readAsText', b => decode(b, label === undefined ? 'utf-8' : encodingOf(text(label)) ?? 'utf-8', 0)); }
+  readAsText(blob, label = undefined) { this.#read(blob, 'readAsText', b => new TextDecoder(label !== undefined && encodingOf(text(label)) || 'utf-8', READS_ALL).decode(b)); }
   readAsDataURL(blob) { this.#read(blob, 'readAsDataURL', b => `data:${blob.type || 'application/octet-stream'};base64,${btoa(decode(b, 'x-bytes', 0))}`); }
   abort() {
     if (this.#state !== 1) return;
@@ -1764,7 +1799,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     return label && encodingOf(label[1]) || 'utf-8';
   }
   #words() {
-    if (this.#text === null) { this.#text = ''; this.#decoder = new TextDecoder(this.#encoding()); }
+    if (this.#text === null) { this.#text = ''; this.#decoder = new TextDecoder(this.#encoding(), READS_ALL); }
     for (const c of this.#chunks.splice(0)) this.#text += this.#decoder.decode(c, { stream: true });
     if (this.#state === 4) this.#text += this.#decoder.decode();
     return this.#text;
@@ -1773,11 +1808,32 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (this.#type !== '' && this.#type !== 'text') throw new DOMException(`Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text' (was '${this.#type}').`, 'InvalidStateError');
     return this.#state < 3 || this.#failed ? '' : this.#words();
   }
-  get responseXML() { return null; }
+  /** https://xhr.spec.whatwg.org/#document-response. */
+  #page() {
+    if (this.#made !== undefined) return this.#made;
+    this.#made = null;
+    if (typeof Document === 'undefined') return null;
+    const type = (this.#mime ?? this.#answer?.get('content-type') ?? 'text/xml').split(';')[0].trim().toLowerCase(), isPage = type === 'text/html';
+    if (isPage ? this.#type !== 'document' : !/^(text|application)\/xml$|\+xml$/.test(type)) return null;
+    const bytes = join(this.#chunks);
+    if (!bytes.length) return null;
+    // A document may name its encoding itself.
+    const start = decode(bytes.subarray(0, 1024), 'x-bytes', 0), said = isPage ? /<meta[^>]*charset=["']?([^"'\s>;]+)/i.exec(start) : /^<\?xml[^>]*encoding=["']([^"']+)/.exec(start);
+    const label = /charset=/i.test(this.#mime ?? this.#answer?.get('content-type') ?? '') ? this.#encoding() : said && encodingOf(said[1]) || 'utf-8';
+    const made = new DOMParser().parseFromString(new TextDecoder(label, READS_ALL).decode(bytes), isPage || type === 'image/svg+xml' || type === 'application/xhtml+xml' ? type : 'application/xml');
+    // A file with a mistake gives no document at all.
+    if (!isPage && made.getElementsByTagName('parsererror').length) return null;
+    return this.#made = made;
+  }
+  get responseXML() {
+    if (this.#type !== '' && this.#type !== 'document') throw new DOMException(`Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document' (was '${this.#type}').`, 'InvalidStateError');
+    return this.#state === 4 && !this.#failed ? this.#page() : null;
+  }
   get response() {
     if (this.#type === '' || this.#type === 'text') return this.responseText;
     if (this.#state !== 4 || this.#failed) return null;
     if (this.#made !== undefined) return this.#made;
+    if (this.#type === 'document') return this.#page();
     const bytes = join(this.#chunks);
     switch (this.#type) {
       case 'arraybuffer': return this.#made = bytes.slice().buffer;
@@ -2055,6 +2111,10 @@ return {
   TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextEncoderStream,
   TextDecoderStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, WebSocket, CloseEvent, ElementInternals, CustomStateSet, FileList, DataTransferItem, DataTransferItemList, attach, fetch, beacon,
   filesOf, useFiles, filesIn, typesOf, itemsOf: makeItems, holdPicture, submitForm, isSubmitButton,
-  inner: { states, answer, takeAll, headerList },
+  inner: {
+    states, answer, takeAll, headerList,
+    describe: b => [...blobParts(b), ...fileParts(b)],
+    revive: (bytes, type, name, time) => name === undefined ? makeBlob(bytes, type) : makeFile(bytes, name, type, time, ''),
+  },
 };
 }"#
