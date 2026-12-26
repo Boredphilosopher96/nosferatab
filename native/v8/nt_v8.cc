@@ -288,16 +288,27 @@ void split(nt_v8_rt *rt, size_t len, F at) {
   }
   if (last && next(last) != first) link(last, last->handle.Get(iso), first, first->handle.Get(iso));
 }
-Wrapper *wrapper_at(World *w, nt_v8_node n) {
-  uint32_t at = n.id < w->nodes.size() ? w->nodes[n.id] : 0;
-  Wrapper *found = at ? &w->rt->wrappers[at] : nullptr;
-  return found && found->extra == n.generation ? found : nullptr;
+v8::internal::Address *slot_of(const Wrapper &w) {
+  static_assert(sizeof w.handle == sizeof(void *));
+  return *reinterpret_cast<v8::internal::Address *const *>(&w.handle);
 }
+inline Wrapper *wrapper_in(nt_v8_rt *rt, v8::internal::Address *slot) {
+  uint32_t at = 0;
+  field(*reinterpret_cast<const Local<v8::Object> *>(&slot), kSelf, &at);
+  return &rt->wrappers[at];
+}
+Wrapper *wrapper_at(World *w, nt_v8_node n) {
+  auto *slot = n.id < w->nodes.size() ? w->nodes[n.id] : nullptr;
+  if (!slot) return nullptr;
+  Wrapper *found = wrapper_in(w->rt, slot);
+  return found->extra == n.generation ? found : nullptr;
+}
+// Before its handle goes.
 void forget(nt_v8_rt *rt, Wrapper *w) {
   World *world = rt->worlds[w->world].get();
   if (w->is_node) {
     // The list may have got smaller since a newer wrapper took this place.
-    if (w->id < world->nodes.size() && world->nodes[w->id] == w->at) world->nodes[w->id] = 0;
+    if (w->id < world->nodes.size() && world->nodes[w->id] == slot_of(*w)) world->nodes[w->id] = nullptr;
     world->ended++;
     world->group->dead_nodes.push_back({w->id, w->extra});
   } else {
@@ -309,11 +320,11 @@ void forget(nt_v8_rt *rt, Wrapper *w) {
 void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   Wrapper *w = info.GetParameter();
   auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
-  w->handle.Reset();
   // The others of the ring die in this same collection.
   rt->wrappers[w->prev].next = w->next;
   rt->wrappers[w->next].prev = w->prev;
   forget(rt, w);
+  w->handle.Reset();
   rt->wrappers.give(w);
 }
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
@@ -401,7 +412,7 @@ Wrapper *wrap_alone(World *w, nt_v8_node n, uint32_t iface) {
     (void)cx->Global()->SetPrivate(cx, constant_key(w->rt->iso, "document"), o);
   }
   Wrapper *made = bind(w, o, iface, true, n.id, n.generation);
-  w->nodes[n.id] = made->at;
+  w->nodes[n.id] = slot_of(*made);
   return made;
 }
 Local<v8::Object> wrap(World *w, nt_v8_node n, uint32_t iface, nt_v8_node root, uint32_t root_iface) {
@@ -1141,7 +1152,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
   if (!id) { info.GetReturnValue().SetNull(); return true; }
   const auto &all = w.nodes;
   if (id >= all.size() || !all[id]) return false;
-  info.GetReturnValue().SetNonEmpty(w.rt->wrappers[all[id]].handle);
+  info.GetReturnValue().SetNonEmpty(reinterpret_cast<const v8::Global<v8::Object> &>(all[id]));
   return true;
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
@@ -1642,7 +1653,7 @@ void index_list(const v8::PropertyCallbackInfo<Value> &info) {
       if (i >= t.list_count) break;
       uint32_t id = t.list[size_t(i) * t.step];
       const auto &nodes = t.owner->nodes;
-      if (id && id < nodes.size() && nodes[id]) v = rt->wrappers[nodes[id]].handle.Get(iso);
+      if (id && id < nodes.size() && nodes[id]) v = reinterpret_cast<const v8::Global<v8::Object> &>(nodes[id]).Get(iso);
       if (all.empty()) all.reserve(t.list_count);
     }
     if (v.IsEmpty() && !self->Get(cx, i).ToLocal(&v)) return;
@@ -3490,9 +3501,9 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
   drop_values(rt, w);
   // Scripts of another world may still hold functions of this one. They then find no host.
   w->context.Get(rt->iso)->SetAlignedPointerInEmbedderData(kWorldSlot, nullptr, kTag);
-  for (uint32_t &at : w->nodes) {
-    if (!at) continue;
-    Wrapper *n = &rt->wrappers[std::exchange(at, 0)];
+  for (auto &slot : w->nodes) {
+    if (!slot) continue;
+    Wrapper *n = wrapper_in(rt, std::exchange(slot, nullptr));
     w->group->dead_nodes.push_back({n->id, n->extra});
     disown(rt, n);
   }
@@ -3550,7 +3561,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   World *w = nt_world(rt, id);
   v8::SnapshotCreator *recorder = rt->recorder;
   if (!recorder || !rt->iso) nt_die("nothing was recorded");
-  for (uint32_t n : w->nodes)
+  for (auto *n : w->nodes)
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
