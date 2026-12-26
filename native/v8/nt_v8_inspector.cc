@@ -26,7 +26,7 @@ bool v8_inspector__V8InspectorSession__unwrapObject(vi::V8InspectorSession *, vi
 void *v8_inspector__V8InspectorSession__wrapObject(vi::V8InspectorSession *, const v8::Context *, const Value *, vi::StringView group, bool preview);
 void *v8_inspector__RemoteObject__toBytes(const void *);
 void v8_inspector__RemoteObject__DELETE(void *);
-unsigned v8_inspector__V8Inspector__exceptionThrown(vi::V8Inspector *, const v8::Context &, vi::StringView message, const Value &, vi::StringView detailed, vi::StringView url, unsigned line, unsigned column, void *stack, int script);
+unsigned v8_inspector__V8Inspector__exceptionThrown(vi::V8Inspector *, const v8::Context &, vi::StringView message, const Value *error, vi::StringView detailed, vi::StringView url, unsigned line, unsigned column, void *stack, int script);
 void *v8_inspector__V8Inspector__createStackTrace(vi::V8Inspector *, const v8::StackTrace &);
 // Byte vectors of V8's own C++ library.
 void *crdtp__vec_u8__new();
@@ -88,10 +88,15 @@ struct Wide {
     text = {units.data(), units.size()};
   }
 };
-// CBOR of the inspector as JSON.
-std::string json_of(const uint8_t *cbor, size_t len) {
+// CBOR of the inspector as JSON. `id` is that of the call that it answers, if any.
+std::string json_of(const uint8_t *cbor, size_t len, int id = 0) {
   std::string r;
-  if (nt_to_json(cbor, len, &r)) return r;
+  size_t deep = 0;
+  if (nt_to_json(cbor, len, &r, &deep)) return r;
+  if (deep && id) {
+    return "{\"id\":" + std::to_string(id) + ",\"error\":{\"code\":-32603,\"message\":\"Failed to convert response to JSON: CBOR: stack limit exceeded at position " +
+           std::to_string(deep) + "\"}}";
+  }
   void *v = crdtp__vec_u8__new();
   bool ok = crdtp__json__ConvertCBORToJSON(cbor, len, v);
   r = bytes_of(v);
@@ -120,14 +125,14 @@ std::string short_log(std::string_view all) {
   return "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":\"A log of " +
          std::to_string(all.size() >> 20) + " MB was left out.\"}" + std::string(all.substr(from));
 }
-void deliver(void *channel, vi::StringBuffer *b) {
+void deliver(void *channel, vi::StringBuffer *b, int id = 0) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
   static_assert(sizeof v == sizeof raw);
   memcpy(static_cast<void *>(&v), &raw, sizeof v);
   std::string r;
   if (v.is8Bit() && v.length() && v.characters8()[0] == 0xd8) {
-    r = json_of(v.characters8(), v.length());
+    r = json_of(v.characters8(), v.length(), id);
   } else {
     // A session that has had no message in CBOR yet answers in JSON, which V8 writes in ASCII.
     for (size_t k = 0; k < v.length(); k++) r += char(v.is8Bit() ? v.characters8()[k] : v.characters16()[k]);
@@ -255,7 +260,7 @@ int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, n
   *o = {rt->lent.data(), rt->lent.size()};
   return 1;
 }
-void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script) {
+void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script, uint32_t muted) {
   Inspector *i = rt->inspector;
   if (!i) return;
   Enter e(rt);
@@ -264,15 +269,21 @@ void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const ui
   Local<Value> v = nt_value(rt, error);
   Wide text(rt->iso, message, len), from(rt->iso, url, url_len);
   Local<v8::StackTrace> stack = v8::Exception::GetStackTrace(v);
+  // Only errors know their stack. That of anything else is the one of the last that was thrown.
+  if (stack.IsEmpty() && !v->IsNativeError() && !rt->thrown_at.IsEmpty()) {
+    stack = rt->thrown_at.Get(rt->iso);
+    if (!stack->GetFrameCount() || uint32_t(stack->GetFrame(rt->iso, 0)->GetLineNumber()) != line || uint32_t(stack->GetFrame(rt->iso, 0)->GetScriptId()) != script) stack.Clear();
+  }
   void *trace = stack.IsEmpty() ? nullptr : v8_inspector__V8Inspector__createStackTrace(i->inspector, *static_cast<const v8::StackTrace *>(raw(stack)));
   constexpr std::string_view kRejected = "Uncaught (in promise)";
   bool rejected = std::string_view(reinterpret_cast<const char *>(message), len).substr(0, kRejected.size()) == kRejected;
   vi::StringView title = view(kRejected.data(), rejected ? kRejected.size() : 8);
-  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), title, *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, int(script));
+  if (muted) title = text.text;
+  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), title, muted ? nullptr : static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, int(script));
 }
 
 // Callbacks of rusty_v8's channel and client.
-void v8_inspector__V8Inspector__Channel__BASE__sendResponse(void *self, int, vi::StringBuffer *b) { deliver(self, b); }
+void v8_inspector__V8Inspector__Channel__BASE__sendResponse(void *self, int id, vi::StringBuffer *b) { deliver(self, b, id); }
 void v8_inspector__V8Inspector__Channel__BASE__sendNotification(void *self, vi::StringBuffer *b) { deliver(self, b); }
 void v8_inspector__V8Inspector__Channel__BASE__flushProtocolNotifications(void *) {}
 // Runtimes on several threads share the count, so no two of them give the same id.

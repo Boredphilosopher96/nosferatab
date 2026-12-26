@@ -303,6 +303,7 @@ struct nt_v8_packet {
   std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   std::vector<std::unique_ptr<nt_v8_packet>> described;  // what `clone` said of objects
+  mutable std::vector<uint8_t> joined;  // what nt_v8_packet_bytes lent out, if that is more than `bytes`
   ~nt_v8_packet();
 };
 
@@ -436,6 +437,7 @@ struct nt_v8_rt {
   Import import;  // the one taken last, for its texts
   Failure failure;
   Report taken;
+  v8::Global<v8::StackTrace> thrown_at;  // of the last failure that was no error object
   std::string lent;
   Attributes lent_attributes;
   v8::Global<v8::FunctionTemplate> worker_scope;  // of a worker's global object, whose prototype is not the window's
@@ -538,4 +540,5 @@ bool nt_inspected(const nt_v8_rt *, uint32_t group);
 void nt_inspector_free(nt_v8_rt *);
 // A message for V8's inspector as CBOR, and one of its messages as JSON. False for what V8 must convert.
 bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out);
-bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out);
+// `deep` is where too many levels began, or left alone.
+bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out, size_t *deep);

@@ -2286,6 +2286,17 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
     Local<Value> url = m->GetScriptResourceName();
     if (!url.IsEmpty() && url->IsString()) f.url = utf8(iso, url.As<v8::String>());
   }
+  rt->thrown_at.Reset();
+  if (!m.IsEmpty() && !thrown->IsNativeError()) rt->thrown_at.Reset(iso, m->GetStackTrace());
+  // What isn't an error is reported as `String()` writes it. That runs code of the page only if it has a `toString` of
+  // its own, and then V8's own words stay.
+  if (f.message.rfind("#<", 0) == 0 && thrown->IsObject() && !thrown->IsProxy()) {
+    Local<Value> own, usual;
+    Local<v8::String> text;
+    if (thrown.As<v8::Object>()->Get(cx, literal(iso, "toString")).ToLocal(&own) && v8::Object::New(iso)->Get(cx, literal(iso, "toString")).ToLocal(&usual) &&
+        own->StrictEquals(usual) && thrown.As<v8::Object>()->ObjectProtoToString(cx).ToLocal(&text))
+      f.message = utf8(iso, text);
+  }
   World *w = world_of(cx);
   bool ours;
   if (w && !w->dom_exception.IsEmpty() && thrown->IsObject() && thrown->InstanceOf(cx, w->dom_exception.Get(iso)).To(&ours) && ours) {
@@ -4040,6 +4051,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   rt->own_scripts.clear();
   rt->error_object.Reset();
   rt->trusted.Reset();
+  rt->thrown_at.Reset();
   rt->last_context.Reset();
   rt->failure = {};
   rt->taken = {};
@@ -4410,9 +4422,35 @@ size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   std::copy_n(p->copied.begin(), std::min(cap, p->copied.size()), out);
   return p->copied.size();
 }
+// One run of bytes for a packet with described objects, such as files: kManyParts, how many there are,
+// then the length and the bytes of the packet itself and of each. V8's own begin with 0xff.
+constexpr uint8_t kManyParts = 0xfe;
 int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
-  if (!p->buffers.empty() || !p->modules.empty() || !p->copied.empty() || !p->described.empty()) return 0;
-  *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  if (!p->buffers.empty() || !p->modules.empty() || !p->copied.empty()) return 0;
+  if (p->described.empty()) {
+    *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+    return 1;
+  }
+  size_t total = 1 + sizeof(uint32_t) + sizeof(uint64_t) + p->len;
+  for (auto &d : p->described) {
+    if (!d->buffers.empty() || !d->modules.empty() || !d->copied.empty() || !d->described.empty()) return 0;
+    total += sizeof(uint64_t) + d->len;
+  }
+  std::vector<uint8_t> &all = p->joined;
+  all.clear();
+  all.reserve(total);
+  auto put = [&](const void *at, size_t n) { all.insert(all.end(), static_cast<const uint8_t *>(at), static_cast<const uint8_t *>(at) + n); };
+  auto put_part = [&](const nt_v8_packet &x) {
+    uint64_t n = x.len;
+    put(&n, sizeof n);
+    put(x.bytes, x.len);
+  };
+  uint32_t count = uint32_t(p->described.size());
+  put(&kManyParts, 1);
+  put(&count, sizeof count);
+  put_part(*p);
+  for (auto &d : p->described) put_part(*d);
+  *o = {reinterpret_cast<const char *>(all.data()), all.size()};
   return 1;
 }
 nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
@@ -4427,6 +4465,23 @@ nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
   return to.release();
 }
 nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
+  if (n && bytes[0] == kManyParts) {
+    // What a file on disk says is checked. V8 refuses what is cut short, so that needs no error here.
+    const uint8_t *at = bytes + 1, *end = bytes + n;
+    uint32_t count = 0;
+    if (size_t(end - at) >= sizeof count) { memcpy(&count, at, sizeof count); at += sizeof count; }
+    auto part = [&]() -> nt_v8_packet * {
+      uint64_t len = 0;
+      if (size_t(end - at) >= sizeof len) { memcpy(&len, at, sizeof len); at += sizeof len; }
+      len = std::min<uint64_t>(len, uint64_t(end - at));
+      const uint8_t *from = at;
+      at += len;
+      return nt_v8_packet_of(len && from[0] == kManyParts ? nullptr : from, len && from[0] == kManyParts ? 0 : size_t(len));
+    };
+    std::unique_ptr<nt_v8_packet> whole(part());
+    for (uint32_t i = 0; i < count && at < end; i++) whole->described.emplace_back(part());
+    return whole.release();
+  }
   auto packet = std::make_unique<nt_v8_packet>();
   packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
   if (!packet->bytes) abort();

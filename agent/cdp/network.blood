@@ -122,6 +122,7 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
     match r.method {
         "Network.enable" => {
             s.sessions[i].network = true
+            s.sessions[i].max_post = count_or(p, "maxPostDataSize", std.u32.MAX)?.to_u64()
             s.update_observing()
             ok()
         }
@@ -387,19 +388,33 @@ priv fn joined_json(all: [nt.proto.NetHeader], mark: str) -> str {
     out
 }
 
-priv fn request_json(url: view str, method: view str, headers: [nt.proto.NetHeader], body: [u8]) -> str {
+priv fn request_json(url: view str, method: view str, headers: [nt.proto.NetHeader], body: [u8], posts: bool) -> str {
     let hash = url.find("#") ?? url.len()
     let out = "{\"url\":${quoted(url[0..hash])},\"method\":${quoted(method)},\"headers\":${headers_json(headers)},\"mixedContentType\":\"none\",\"initialPriority\":\"High\",\"referrerPolicy\":\"strict-origin-when-cross-origin\",\"isSameSite\":true"
     if hash < url.len() { out.push(",\"urlFragment\":${quoted(url[hash..])}") }
     if body.len() > 0 {
         out.push(",\"hasPostData\":true,\"postDataEntries\":[{\"bytes\":\"${base64(body)}\"}]")
-        if plain_text(body) is .Some(text) { out.push(",\"postData\":${quoted(text)}") }
-    }
+        out.push(",\"postData\":${quoted(posted_text(body))}")
+    } else if posts { out.push(",\"hasPostData\":true") }
     out.push("}")
     out
 }
 
 /// The bytes as text, unless they are something else.
+/// String::FromUTF8WithLatin1Fallback.
+priv fn posted_text(bytes: [u8]) -> str {
+    let got = try std.text.from_utf8_slice(bytes)
+    if move got is .Ok(text) { return text }
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b < 0x80 { out.push_byte(b) } else {
+            out.push_byte(0xc0 | b >> 6)
+            out.push_byte(0x80 | b & 0x3f)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 fn plain_text(bytes: [u8]) -> Option<str> {
     for b in bytes { if b == 0 { return .None } }
     let got = try std.text.from_utf8_slice(bytes)
@@ -419,7 +434,7 @@ priv fn head_json(h: nt.proto.NetHead, at: f64) -> str {
     let remote = if colon < h.remote.len() { ",\"remoteIPAddress\":${quoted(h.remote[0..colon])},\"remotePort\":${h.remote[colon + 1..]}" } else { "" }
     let protocol = match h.http { 10 => "http/1.0", 11 => "http/1.1", 20 => "h2", _ => if h.url.starts_with("file:") { "file" } else if h.url.starts_with("data:") { "data" } else { "http/1.1" } }
     let is_safe = h.url.starts_with("https:") || h.url.starts_with("http://localhost") || h.url.starts_with("http://127.") || h.url.starts_with("file:")
-    "{\"url\":${quoted(h.url)},\"status\":${h.status},\"statusText\":${quoted(h.reason)},\"headers\":${headers_json(h.headers)},\"mimeType\":${quoted(h.mime)},\"charset\":${quoted(h.charset)},\"connectionReused\":false,\"connectionId\":0$remote,\"fromDiskCache\":false,\"fromServiceWorker\":false,\"fromPrefetchCache\":false,\"encodedDataLength\":${h.size}$timing,\"protocol\":\"$protocol\",\"securityState\":\"${if is_safe { "secure" } else { "insecure" }}\"}"
+    "{\"url\":${quoted(h.url)},\"status\":${h.status},\"statusText\":${quoted(h.reason)},\"headers\":${headers_json(h.headers)},\"mimeType\":${quoted(h.mime)},\"charset\":${quoted(h.charset)},\"connectionReused\":false,\"connectionId\":0$remote,\"fromDiskCache\":false,\"fromServiceWorker\":${h.by_worker},\"fromPrefetchCache\":false,\"encodedDataLength\":${h.size}$timing,\"protocol\":\"$protocol\",\"securityState\":\"${if is_safe { "secure" } else { "insecure" }}\"}"
 }
 
 /// Stages in ms since `requestTime`, which is in seconds. `at` is when the answer was here.
@@ -452,7 +467,7 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
     let frame = frame_id(s.tabs[t], frame)
     let time = "\"timestamp\":$at"
     match news {
-        .Sent { url, method, headers, kind, after, wall } => {
+        .Sent { url, method, headers, kind, after, posts, wall } => {
             s.ahead = wall - at
             let hash = url.find("#") ?? url.len()
             let about = if kind == "Document" { quoted(url[0..hash]) } else { quoted(asker) }
@@ -464,7 +479,14 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
             let extra = match after { .Some(h) => h.http > 0, .None => false }
             // Which line asked is not known yet.
             let initiator = match kind { "Document" => "{\"type\":\"other\"}", "Fetch" | "XHR" | "EventSource" => "{\"type\":\"script\"}", _ => "{\"type\":\"parser\",\"url\":$about}" }
-            s.emit_network(page, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":\"$loader\",\"documentURL\":$about,\"request\":${request_json(url, method, headers, blob)},$time,\"wallTime\":$wall,\"initiator\":$initiator,\"redirectHasExtraInfo\":$extra$redirect,\"type\":\"$kind\",\"frameId\":\"$frame\",\"hasUserGesture\":false}")
+            let start = "{\"requestId\":\"$id\",\"loaderId\":\"$loader\",\"documentURL\":$about,\"request\":"
+            let end = ",$time,\"wallTime\":$wall,\"initiator\":$initiator,\"redirectHasExtraInfo\":$extra$redirect,\"type\":\"$kind\",\"frameId\":\"$frame\",\"hasUserGesture\":false}"
+            let whole = "$start${request_json(url, method, headers, blob, posts)}$end"
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].page != page || !s.sessions[i].network { continue }
+                if blob.len() <= s.sessions[i].max_post { s.emit(i, "Network.requestWillBeSent", whole) }
+                else { s.emit(i, "Network.requestWillBeSent", "$start${request_json(url, method, headers, [], posts)}$end") }
+            }
         }
         .Wire { headers } => s.emit_network(page, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$id\",\"associatedCookies\":[],\"headers\":${headers_json(headers)},\"connectTiming\":{\"requestTime\":$at}}")
         .Responded { kind, head } => {
@@ -501,12 +523,12 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
             s.emit_network(page, "Network.webSocket$method", "{\"requestId\":\"$id\",$more}")
         }
         .LoginAsked { url, method, headers, kind, origin, scheme, realm, by_proxy } => {
-            let what = "{\"requestId\":\"$PAUSED$request\",\"request\":${request_json(url, method, headers, [])},\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"authChallenge\":{\"source\":\"${if by_proxy { "Proxy" } else { "Server" }}\",\"origin\":${quoted(origin)},\"scheme\":\"$scheme\",\"realm\":${quoted(realm)}}}"
+            let what = "{\"requestId\":\"$PAUSED$request\",\"request\":${request_json(url, method, headers, [], false)},\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"authChallenge\":{\"source\":\"${if by_proxy { "Proxy" } else { "Server" }}\",\"origin\":${quoted(origin)},\"scheme\":\"$scheme\",\"realm\":${quoted(realm)}}}"
             for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].asks_login { return s.emit(i, "Fetch.authRequired", what) } }
             s.command(page, .DecideLogin { request, login: .None })
         }
         .Preflight { url, headers, wall } => {
-            let what = request_json(url, "OPTIONS", headers, [])
+            let what = request_json(url, "OPTIONS", headers, [], false)
             s.emit_network(page, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":\"\",\"documentURL\":${quoted(asker)},\"request\":$what,$time,\"wallTime\":$wall,\"initiator\":{\"type\":\"preflight\"},\"redirectHasExtraInfo\":false,\"type\":\"Preflight\",\"hasUserGesture\":false}")
             let paused = "{\"requestId\":\"$PAUSED$request\",\"request\":$what,\"frameId\":\"$frame\",\"resourceType\":\"Preflight\",\"networkId\":\"$id\"}"
             for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].fetches { return s.emit(i, "Fetch.requestPaused", paused) } }
@@ -514,7 +536,7 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
         }
         .Paused { url, method, headers, kind, head } => {
             let answer = match head { .Some(h) => ",\"responseStatusCode\":${h.status},\"responseStatusText\":${quoted(h.reason)},\"responseHeaders\":${header_list_json(h.headers)}", .None => "" }
-            let what = "{\"requestId\":\"$PAUSED$request\",\"request\":${request_json(url, method, headers, blob)},\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"networkId\":\"$id\"$answer}"
+            let what = "{\"requestId\":\"$PAUSED$request\",\"request\":${request_json(url, method, headers, blob, !blob.is_empty())},\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"networkId\":\"$id\"$answer}"
             // One session decides.
             for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].fetches { return s.emit(i, "Fetch.requestPaused", what) } }
             s.command(page, .Decide { request, decision: .Continue { url: .None, method: .None, headers: .None, body: .None } })
