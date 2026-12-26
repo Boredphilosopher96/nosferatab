@@ -216,6 +216,33 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   delete w;
 }
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
+// Runs the setup of an interface and of its parents, before any script of this world can see it.
+// Answers what stands in for the interface, if anything.
+Local<Value> prepare(World *w, uint32_t iface) {
+  nt_v8_rt *rt = w->rt;
+  if (w->ready.size() < rt->interfaces.size()) w->ready.resize(rt->interfaces.size());
+  if (w->ready[iface]) return {};
+  w->ready[iface] = true;
+  const Interface &k = rt->interfaces[iface];
+  if (k.parent >= 0) prepare(w, uint32_t(k.parent));
+  if (k.setup.empty()) return {};
+  v8::Isolate *iso = rt->iso;
+  Local<v8::Context> cx = w->context.Get(iso);
+  v8::Context::Scope cs(cx);
+  v8::TryCatch tc(iso);
+  Local<v8::String> source;
+  Local<v8::Script> script;
+  Local<v8::Function> own;
+  Local<Value> f, r;
+  if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && v8::Script::Compile(cx, source).ToLocal(&script) && script->Run(cx).ToLocal(&f) &&
+      f->IsFunction() && template_of(rt, iface)->GetFunction(cx).ToLocal(&own)) {
+    Local<Value> args[] = {own};
+    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
+  }
+  // A page that is being stopped or has no stack left gets another chance.
+  w->ready[iface] = false;
+  return {};
+}
 // The object of a new wrapper: the one that a constructor is making, or a fresh one.
 Local<v8::Object> new_object(World *w, uint32_t iface) {
   Frame *f = w->rt->frame;
@@ -226,6 +253,7 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
   }
   Local<v8::Object> o;
   if (iface >= w->rt->interfaces.size()) nt_die("no such interface");
+  prepare(w, iface);
   (void)template_of(w->rt, iface)->InstanceTemplate()->NewInstance(w->context.Get(w->rt->iso)).ToLocal(&o);
   return o;
 }
@@ -960,8 +988,12 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
   Local<v8::Context> cx = iso->GetCurrentContext();
   int32_t i = info.Data().As<v8::Int32>()->Value();
   Local<v8::Function> f;
-  if (i < 0) {
-    World *w = world_of(cx);
+  World *w = world_of(cx);
+  Local<Value> other;
+  if (i >= 0 && w) other = prepare(w, uint32_t(i));
+  if (!other.IsEmpty()) {
+    info.GetReturnValue().Set(other);
+  } else if (i < 0) {
     if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
   } else if (template_of(rt, size_t(i))->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
@@ -1145,6 +1177,9 @@ int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t p
   k.parent = parent;
   if (k.name == "Window") rt->window = id;
   return id;
+}
+void nt_v8_interface_setup(nt_v8_rt *rt, uint32_t iface, const uint8_t *source, size_t len) {
+  if (iface < rt->interfaces.size()) rt->interfaces[iface].setup.assign(reinterpret_cast<const char *>(source), len);
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_NAMED_KEYS) return -1;

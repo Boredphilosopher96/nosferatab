@@ -48,7 +48,7 @@ const pages = [
   // Drawings
   'a<svg><text>b</text><text>c</text></svg>d', 'a<svg><g> <text> b  <tspan>x</tspan> <tspan> y</tspan> </text> </g><rect/><title>t</title></svg>d',
   '<svg><text>b</text></svg><svg><text>c</text></svg>', '<svg style="display:block"><text>b</text></svg>d', '<svg><text style="white-space:pre">a  b</text></svg>',
-  '<svg><defs><text>q</text></defs><text style="display:none">h</text><text style="visibility:hidden">v</text><a href=x>z<text>k</text></a><style>x</style><desc>e</desc></svg>',
+  '<svg><defs><text>q</text></defs><text display=none>h</text><text visibility=hidden>v</text><a href=x>z<text>k</text></a><style>x</style><desc>e</desc></svg>',
   // Whole parts of an app
   '<nav><a href=x>Home</a> <a href=y>Reports</a></nav><main><h2>Users</h2><div><span>Active</span><strong>1,204</strong></div></main>',
   '<button><span>Save</span>\n <span>all</span></button><label>Name <input></label>', '<div role=grid><div role=row style="display:flex"><div>a</div><div>b</div></div><div role=row style="display:flex"><div>c</div><div>d</div></div></div>',
