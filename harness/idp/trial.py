@@ -13,6 +13,7 @@ import getpass
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import threading
@@ -36,6 +37,11 @@ def key_exists():
 def remove():
     for name in OURS + ([] if is_mac else ["key"]):
         (folder / name).unlink(missing_ok=True)
+    if is_mac:
+        # The sandbox rules that starts without NOSFERATAB_HOME keep, see docs/sign-ins.md.
+        cache = subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip()
+        if cache:
+            shutil.rmtree(pathlib.Path(cache) / "nosferatab-rules", ignore_errors=True)
     if key_exists():
         subprocess.run(["security", "delete-generic-password", "-s", "nosferatab", "-a", "vault"], capture_output=True)
     left = [n for n in OURS if (folder / n).exists()] + (["the key in the Keychain"] if key_exists() else [])
