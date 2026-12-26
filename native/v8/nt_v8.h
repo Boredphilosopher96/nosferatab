@@ -217,6 +217,12 @@ NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
 NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 
 NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len); /* (js) */
+/* Compiles a long script on another thread, for nt_v8_run or nt_v8_module with the same text later. `id` is
+ * for nt_v8_is_ahead: 1 while it waits for a thread, 2 while one is at it, 3 when it is done, 0 otherwise.
+ * Whoever runs the script before it is done compiles it here. While it is 2 that would be done twice, so do
+ * something else, or wait here for a moment. */
+NT_API void nt_v8_ahead(nt_v8_rt *, uint64_t id, const uint8_t *text, size_t len, const uint8_t *url, size_t url_len, int32_t module);
+NT_API int32_t nt_v8_is_ahead(nt_v8_rt *, uint64_t id, uint32_t wait_us);
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
 NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */

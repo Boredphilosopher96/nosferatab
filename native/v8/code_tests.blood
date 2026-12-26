@@ -85,3 +85,83 @@ test "a new runtime runs a long script from bytecode that a clean one made" {
         let _ = try std.sys.Fs.remove(path)
     }
 }
+
+/// Runs a script that another thread was asked to compile first. Answers whether it had, too.
+/// `url` is where the page got it, by which a runtime knows what it has compiled.
+priv fn after_others(rt: Runtime, w: nt.script.World, source: view str, url: str = "https://example.test/new.js") -> (str, bool) needs { Native, TestSym, nt.script.Js } {
+    nt.script.Js.compile_ahead(1, source, url, false)
+    let state = Native.is_ahead(rt, 1, 0)
+    while state == 1 || state == 2 {
+        let _ = rt.pump(16)
+        state = Native.is_ahead(rt, 1, 0)
+    }
+    let said = eval(w, source)
+    assert Native.is_ahead(rt, 1, 0) == 0
+    (said, state == 3)
+}
+
+test "another thread compiles a long script ahead, and it runs like any other" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            let plain = long_source("used(1) + f7(1)")
+            assert after_others(rt, w, plain) == ("\"27some text to be long\"", true)
+            // V8 keeps it from now on, and short ones aren't worth it.
+            assert after_others(rt, w, plain, "https://example.test/a.js") == ("\"27some text to be long\"", false)
+            assert after_others(rt, w, "1 + 1") == ("2", false)
+            // Characters of one to four bytes, also where the text is taken from a function.
+            assert after_others(rt, w, long_source("`$${used(1)}é€𝒳` + (() => 'ü𝒳').toString() + '\\u{1d4b3}'.length")) == ("\"2é€𝒳() => 'ü𝒳'2\"", true)
+            let same = eval(w, long_source("null.x"))
+            let (said, was) = after_others(rt, w, long_source("null.x "))
+            assert was && said == same && said.starts_with("TypeError: ")
+            let wrong = eval(w, long_source("let 1"))
+            let (told, had) = after_others(rt, w, long_source("let 1 "))
+            assert had && told == wrong && told.starts_with("SyntaxError: ")
+
+            let module = long_source("globalThis.got = import.meta.url + used(2); export const é = 1")
+            nt.script.Js.compile_ahead(2, module, "https://example.test/m.js", true)
+            while Native.is_ahead(rt, 2, 0) == 1 || nt.script.Js.is_compiling(2, 100) { let _ = rt.pump(16) }
+            let m = nt.script.Js.compile_module(w, module, "https://example.test/m.js")?
+            nt.script.Js.link_module(m, [])
+            let done = nt.script.Js.evaluate_module(w, m)?
+            assert eval(w, "got") == "\"https://example.test/m.js3\""
+            for v in [m, done] { nt.script.Js.drop_value(v) }
+            assert rt.roots() == 0
+            // Nobody comes for these, or before they are ready.
+            for i in 0u64..40 { nt.script.Js.compile_ahead(10 + i, long_source("$i"), "https://example.test/$i.js", i % 2 == 0) }
+            assert eval(w, long_source("39")) == "39"
+        }
+        rt.close()
+    }
+}
+
+test "a module is compiled once for all pages" {
+    provide { Native, TestSym } {
+        let rt = open()
+        provide { V8(rt) } {
+            let module = long_source("import { step } from './step.js'; export let n = 0; n += step; globalThis.got = [import.meta.url, n, used(n)]; export function later() { return n }")
+            let step = long_source("export const step = globalThis.by")
+            for by in 1u32..5 {
+                let w = nt.script.Js.open_world(host_of(PAGE), "page$by")
+                assert eval(w, "globalThis.by = $by") == "$by"
+                let a = nt.script.Js.compile_module(w, module, "https://example.test/m.js")?
+                let b = nt.script.Js.compile_module(w, step, "https://example.test/step.js")?
+                let asked: Vec<nt.script.ModuleRequest> = []
+                nt.script.Js.module_requests(a, mut asked)
+                assert [r.specifier.clone() for r in asked] == ["./step.js"]
+                nt.script.Js.link_module(a, [b])
+                nt.script.Js.link_module(b, [])
+                let done = nt.script.Js.evaluate_module(w, a)?
+                nt.script.Js.checkpoint()
+                // Each page has its own values, whatever the ones before did with the module.
+                assert eval(w, "got") == "[\"https://example.test/m.js\",$by,${by + 1}]"
+                for v in [a, b, done] { nt.script.Js.drop_value(v) }
+                nt.script.Js.close_world(w)
+                rt.collect()
+            }
+            assert rt.roots() == 0
+        }
+        rt.close()
+    }
+}

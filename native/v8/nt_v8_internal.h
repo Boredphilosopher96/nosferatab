@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -22,6 +23,13 @@
 #include "v8-external-memory-accounter.h"
 #include "v8-snapshot.h"
 #include "v8-fast-api-calls.h"
+
+// A function inside V8, by its full name, for the few that its interface leaves out.
+#ifdef __APPLE__
+#define NT_SYMBOL(name) __asm__("_" name)
+#else
+#define NT_SYMBOL(name) __asm__(name)
+#endif
 
 using v8::Local;
 using v8::Value;
@@ -367,14 +375,14 @@ struct Known {
   // One of them.
   v8::Global<v8::UnboundScript> script;
   v8::Global<v8::UnboundModuleScript> module;
-  // V8 binds a module to another page only by way of its serialized code.
-  std::unique_ptr<v8::ScriptCompiler::CachedData> code;
 };
 
+struct Ahead;
 struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
   std::deque<Known> known;     // the most recent last
+  std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
@@ -444,6 +452,11 @@ struct nt_v8_rt {
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
+// Drops what other threads have compiled or not begun with. nt_ahead_end waits for the rest.
+void nt_ahead_forget(nt_v8_rt *);
+void nt_ahead_end(nt_v8_rt *);
+// Hands over a script that another thread has compiled. False if none has.
+bool nt_ahead_take(nt_v8_rt *, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();

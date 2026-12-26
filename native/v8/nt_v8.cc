@@ -17,6 +17,12 @@
 
 // From native/deps/v8/patches/release-pool.patch.
 namespace v8 { void ReleasePooledMemoryInBackground(Isolate *); }
+// `Factory::NewSourceTextModule`: a new module from what V8 has compiled for another page, as `UnboundScript`
+// makes scripts. V8's interface has no such thing for modules, only a way through their serialized code, which
+// takes as long as compiling. A factory is its isolate, and V8's handles are locations like ours. V8 never
+// drops the bytecode of a module itself. The test "a module is compiled once for all pages" is about this.
+Local<v8::Module> nt_new_module(v8::Isolate *factory, Local<v8::UnboundModuleScript> compiled)
+    NT_SYMBOL("_ZN2v88internal7Factory19NewSourceTextModuleENS0_12DirectHandleINS0_18SharedFunctionInfoEEE");
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -3373,7 +3379,7 @@ static Known *find_known(nt_v8_rt *rt, Local<v8::String> source, std::string_vie
 static void know(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
   if (source->Length() < kLongScript) return;
   rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
-                       v8::Global<v8::UnboundModuleScript>(rt->iso, module), nullptr});
+                       v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
   int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
   size_t first = rt->known.size();
   while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= most) first--;
@@ -3526,6 +3532,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   nt_watch_remove(rt);
   rt->live = SIZE_MAX / 4;  // nothing is worth collecting any more
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
+  nt_ahead_end(rt);
   nt_inspector_free(rt);
   // Every handle goes before the isolate.
   v8::Isolate *iso = rt->iso;
@@ -3931,6 +3938,10 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
   // handles of `close_world` have to be gone, or the world survives.
   v8::Isolate::Scope is(rt->iso);
+  if (!rt->ahead.empty()) {
+    v8::HandleScope hs(rt->iso);
+    nt_ahead_forget(rt);
+  }
   collect_worlds(rt, 4 * litter_limit());
 }
 
@@ -4059,8 +4070,10 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
   if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
+    bool is_ahead = !own && !code_len && nt_ahead_take(rt, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); });
+    if (is_ahead && script.IsEmpty()) return caught(rt, cx, tc);
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
-    if (!v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+    if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
     if (!own) know(rt, s, from, line, script->GetUnboundScript(), {});
   }
@@ -4176,21 +4189,22 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
   v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  v8::ScriptCompiler::CachedData *code = nullptr;  // V8 deletes it
-  // A copy from its code would keep to itself which functions ran.
-  if (Known *k = nt_recording() ? nullptr : find_known(rt, s, from, 0, true)) {
-    if (!k->code) k->code.reset(v8::ScriptCompiler::CreateCodeCache(k->module.Get(iso)));
-    if (k->code) code = new v8::ScriptCompiler::CachedData(k->code->data, k->code->length);
-  }
-  bool is_known = code;
-  if (!code) code = nt_saved_code(saved, saved_len);
+  // From its compiled form it would keep to itself which functions ran.
+  Known *k = nt_recording() ? nullptr : find_known(rt, s, from, 0, true);
+  auto keep = [&](Local<v8::Module> m) {
+    rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), {}, {}});
+    return make(rt, m);
+  };
+  if (k) return keep(nt_new_module(iso, k->module.Get(iso)));
+  v8::ScriptCompiler::CachedData *code = nt_saved_code(saved, saved_len);  // V8 deletes it
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
-  if (!is_known) nt_count_code(code);
-  if (!is_known) know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
-  rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}});
-  return make(rt, m);
+  bool is_ahead = !code && nt_ahead_take(rt, {reinterpret_cast<const char *>(source), len}, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
+  if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
+  if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
+  nt_count_code(code);
+  know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
+  return keep(m);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
   Enter e(rt);
