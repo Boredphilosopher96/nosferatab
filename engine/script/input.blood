@@ -434,7 +434,11 @@ priv fn focus_by_mouse(h: Host, target: nt.base.NodeRef) needs { Js, nt.text.Sha
         // A label passes the click on, and its control takes focus then.
         Option.Some(ref_of(p, p.focusable_around(n)))
     }
-    if next is .Some(.Some(n)) { move_focus(h, n, .Mouse) }
+    if next is .Some(.Some(n)) {
+        let part = h.page.with({ mut p => p.date_stop_at(n.node, p.input.x, p.input.y) }) ?? nt.base.Atom.none()
+        move_focus(h, n, .Mouse)
+        if !part.is_none() { move_in_date(h, n, part) }
+    }
 }
 
 priv fn lift(h: Host, target: nt.base.NodeRef, m: Mouse, at: At) needs { Js, nt.text.Shaper } {
@@ -692,14 +696,17 @@ priv fn spot_in(h: Host, node: nt.base.NodeRef, at: At) -> (i32, i32) {
 pub enum FocusBy {
     Mouse
     Keyboard
+    /// Tab with Shift.
+    KeyboardBack
     Script
     /// A script that asks not to scroll.
     ScriptInPlace
 }
 
-/// Gives focus to a node, or takes it from the page when `to` is none, with the events of both. The
-/// caller has checked that `to` can take it.
-pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text.Shaper } {
+/// Takes focus from what has it, with the events of that, unless that is `to`. Answers what it was and
+/// whether its focus showed.
+priv fn drop_focus(h: Host, to: nt.base.NodeRef) -> Option<(nt.base.NodeRef, bool)> needs { Js } {
+    if h.page.with({ mut p => p.states.focus != to.node }) == .Some(true) { leave_date(h) }
     let last = h.page.with({ mut p => if p.states.focus == to.node { no_node() } else { p.input.edited } }) ?? no_node()
     if !last.node.is_none() { commit_edit(h, last) }
     let old = h.page.with() { mut p =>
@@ -716,22 +723,32 @@ pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text
         p.input.region_selected = false
         Option.Some((ref_of(p, n), n.is_none() || shown))
     }
-    let .Some(.Some(o)) = old else { return }
+    let .Some(.Some(o)) = old else { return .None }
     let (from, showed) = o
     if !from.node.is_none() {
         fire_focus(h, from, to, "blur", false)
         fire_focus(h, from, to, "focusout", true)
     }
+    .Some((from, showed))
+}
+
+/// Gives focus to a node, or takes it from the page when `to` is none, with the events of both. The
+/// caller has checked that `to` can take it.
+pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text.Shaper } {
+    let .Some((from, showed)) = drop_focus(h, to) else { return }
     if to.node.is_none() { return }
     let done = h.page.with() { mut p =>
         // A listener may have moved focus elsewhere or removed the element.
         let .Some(n) = p.connected(to) else { return false }
         if !p.states.focus.is_none() { return false }
         // Document::ShouldShowFocusRing and Element::focusVisible.
-        let show = p.is_text_field(n) || by == .Keyboard || p.input.by_keyboard || by is .Script | .ScriptInPlace && showed
+        let show = p.is_text_field(n) || p.is_date(n) || by is .Keyboard | .KeyboardBack || p.input.by_keyboard || by is .Script | .ScriptInPlace && showed
+        let stops = p.date_stops(n)
+        let part = if stops.is_empty() { nt.base.Atom.none() } else { stops[if by == .KeyboardBack { stops.len() - 1 } else { 0 }] }
         p.set_states({ mut s =>
             s.focus = n
             s.focus_visible = show
+            s.focus_part = part
         })
         p.input.start = to
         if by != .ScriptInPlace { let _ = p.reveal_focus(n) }
@@ -740,10 +757,11 @@ pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text
     if done != .Some(true) { return }
     fire_focus(h, to, from, "focus", false)
     if h.page.with({ mut p => p.states.focus == to.node }) == .Some(true) { fire_focus(h, to, from, "focusin", true) }
+    tell_date_selection(h)
     let field = h.page.with({ mut p => p.states.focus == to.node && p.is_text_field(to.node) })
     if field != .Some(true) || by == .Mouse { return }
     // Tab selects what is in an `input`.
-    let whole = h.page.with({ mut p => by == .Keyboard && p.is_html(to.node, nt.base.names.INPUT) })
+    let whole = h.page.with({ mut p => by is .Keyboard | .KeyboardBack && p.is_html(to.node, nt.base.names.INPUT) })
     let selected = whole == .Some(true) && select_all(h, to)
     if !selected { queue_event(h, to, "selectionchange") }
 }
@@ -850,13 +868,14 @@ priv enum KeyEffect { None, Click, Space, Step { to: nt.base.NodeRef } }
 priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js, nt.text.Shaper } {
     let commands = k.modifiers & (ALT | CTRL | META) != 0
     if k.key == "Tab" && !commands {
+        if tab_in_date(h, k.modifiers & SHIFT != 0) { return true }
         let next = h.page.with() { mut p =>
             let n = p.tab_stop(k.modifiers & SHIFT != 0)
             // Past the end focus leaves the page, and comes back in at either end.
             if n.is_none() { p.input.start = no_node() }
             ref_of(p, n)
         }
-        move_focus(h, next ?? no_node(), .Keyboard)
+        move_focus(h, next ?? no_node(), if k.modifiers & SHIFT != 0 { .KeyboardBack } else { .Keyboard })
         return true
     }
     let effect = h.page.with() { mut p =>
@@ -871,7 +890,7 @@ priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js
         KeyEffect.None
     }
     match effect ?? .None {
-        .None => editing_key(h, k) || k.key != " " && scroll_key(h, k)
+        .None => date_key(h, k) || editing_key(h, k) || k.key != " " && scroll_key(h, k)
         .Click => {
             click_by_key(h, target, k.modifiers)
             true
@@ -954,6 +973,7 @@ priv fn character(h: Host, k: Key) needs { Js, nt.text.Shaper } {
     let (canceled, target) = fire_key(h, nt.base.names.KEYPRESS, k, code)
     if canceled { return }
     let enter = code == 13 || code == 10
+    if !enter && date_character(h, code) { return }
     let effect = h.page.with() { mut p =>
         let .Some(n) = p.connected(target) else { return KeyEffect.None }
         let clicks = enter && (is_button(p, n) || p.is_main_summary(n))
@@ -978,8 +998,8 @@ priv fn first_char(s: str) -> u32 {
     0
 }
 
-/// Enter in a field submits its form through the default button, which gets a click. Without one, a
-/// form submits if it has no other text field. HTMLFormElement::SubmitImplicitly.
+/// Enter in an `input` submits its form through the default button, which gets a click. Without one,
+/// Enter in the only text field does. HTMLFormElement::SubmitImplicitly.
 priv fn press_enter(h: Host, target: nt.base.NodeRef, modifiers: u32) needs { Js, nt.text.Shaper } {
     let about = h.page.with() { mut p =>
         let .Some(n) = p.connected(target) else { return Option.None }
@@ -988,7 +1008,7 @@ priv fn press_enter(h: Host, target: nt.base.NodeRef, modifiers: u32) needs { Js
         if form.is_none() { return Option.None }
         let button = p.default_button(form)
         let usable = button.is_none() || !p.is_disabled(button)
-        Option.Some((ref_of(p, form), ref_of(p, button), usable, blocking_fields(p, form)))
+        Option.Some((ref_of(p, form), ref_of(p, button), usable, p.is_text_field(n) && text_fields(p, form) == 1))
     }
     let (node, place) = typing_place(h)
     match place {
@@ -1002,21 +1022,17 @@ priv fn press_enter(h: Host, target: nt.base.NodeRef, modifiers: u32) needs { Js
         .Nowhere => {}
     }
     let .Some(.Some(a)) = about else { return }
-    let (form, button, usable, fields) = a
+    let (form, button, usable, only) = a
     if !button.node.is_none() {
         if usable { click_by_key(h, button, modifiers) }
-    } else if fields <= 1 { submit(h, form, no_node(), (0, 0)) }
+    } else if only { submit(h, form, no_node(), (0, 0)) }
 }
 
-/// Fields that stop a form without a button from submitting on Enter when there are two of them.
-priv fn blocking_fields(p: nt.page.Page, form: nt.base.NodeId) -> u32 {
+priv fn text_fields(p: nt.page.Page, form: nt.base.NodeId) -> u32 {
     let count: u32 = 0
     let at = nt.dom.ROOT
     while !at.is_none() {
-        if p.is_html(at, nt.base.names.INPUT) && p.form_of(at) == form {
-            let t = p.input_type(at)
-            if p.is_text_field(at) || t == "date" || t == "month" || t == "week" || t == "time" || t == "datetime-local" { count += 1 }
-        }
+        if p.is_html(at, nt.base.names.INPUT) && p.is_text_field(at) && p.form_of(at) == form { count += 1 }
         at = p.doc.next_in(at, nt.dom.ROOT)
     }
     count
@@ -1024,6 +1040,7 @@ priv fn blocking_fields(p: nt.page.Page, form: nt.base.NodeId) -> u32 {
 
 priv fn key_up(h: Host, k: Key) needs { Js, nt.text.Shaper } {
     let (canceled, target) = fire_key(h, nt.base.names.KEYUP, k, 0)
+    commit_date(h)
     if k.key != " " { return }
     let held = h.page.with() { mut p =>
         let was = p.input.space
