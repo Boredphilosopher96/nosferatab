@@ -8,8 +8,8 @@ namespace nt.script
 /// gone keeps its steps, which then lead nowhere.
 priv const OWN_STEP: u32 = 0
 
-/// An entry without its document.
-pub struct KeptEntry { url: str, state: Vec<u8> = [], x: f64 = 0.0, y: f64 = 0.0, manual: bool = false }
+/// An entry without its document, which `hides` its address from others.
+pub struct KeptEntry { url: str, state: Vec<u8> = [], x: f64 = 0.0, y: f64 = 0.0, manual: bool = false, key: str = "", id: str = "", nav: Vec<u8> = [], hides: bool = false }
 
 /// A document that a frame had, or gets.
 priv struct Stop {
@@ -26,7 +26,7 @@ priv struct Stop {
     frames: Vec<KeptFrame>
 }
 
-fn Stop.new(n: Navigation, markup: Option<str>) -> Stop { Stop { entries: [KeptEntry { url: n.url.clone() }], at: 0, markup: markup.clone(), from: n.from.clone(), policy: n.policy, body: n.body.clone(), frames: [] } }
+fn Stop.new(n: Navigation, markup: Option<str>) -> Stop { Stop { entries: [KeptEntry { url: n.url.clone(), nav: n.state.clone() }], at: 0, markup: markup.clone(), from: n.from.clone(), policy: n.policy, body: n.body.clone(), frames: [] } }
 
 /// A frame of a document that was left.
 pub struct KeptFrame { place: str, key: u32, stops: Vec<Stop>, stop: u64 }
@@ -90,9 +90,65 @@ priv fn add_step_of(top: Host, key: u32) {
 }
 
 /// Goes to another entry. One of another document of the outermost page is for the driver to load.
-priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
+priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } { traverse_as(h, delta, false) }
+
+/// How far a traversal takes each window, by its key.
+priv fn crossed_by(top: Host, delta: i32) -> Vec<(u32, i64)> {
+    top.with_web() { mut w =>
+        let far: Vec<(u32, i64)> = []
+        let (was, to) = (w.history.step.to_i64(), w.history.step.to_i64() + delta.to_i64())
+        if to < 0 || to > w.history.steps.len().to_i64() { return far }
+        for k in std.num.min(was, to).to_u64()..std.num.max(was, to).to_u64() {
+            let key = w.history.steps[k]
+            let way: i64 = if to < was { -1 } else { 1 }
+            match far.find_index({ f => f.0 == key }) {
+                .Some(i) => { far[i].1 += way }
+                .None => far.push((key, way))
+            }
+        }
+        far
+    } ?? []
+}
+
+/// Fires `navigate` in every window that goes elsewhere. `None` when one of them says no, or later. Else
+/// the keys of those that do the rest by themselves.
+priv fn ask_traversed(top: Host, delta: i32, crossed: [(u32, i64)]) -> Option<Vec<u32>> needs { Js } {
+    let own: Vec<u32> = []
+    // To another document of the page itself.
+    let all = crossed.to_vec()
+    if all.is_empty() { all.push((OWN_STEP, 0)) }
+    for (key, way) in all {
+        let x = if key == OWN_STEP { top } else {
+            let .Some(f) = frame_of_key(top, key) else { continue }
+            let .Some(inner) = host_in(f.0, f.1) else { continue }
+            inner
+        }
+        if nav_hook(x).is_none() { continue }
+        let .Some(l) = listed(x) else { continue }
+        let index = if way != 0 { l.at.to_i64() + way } else {
+            let found: i64 = -1
+            for i in 0..l.entries.len() { if !l.same[i] && delta_to(x, l, i) == delta { found = i.to_i64() } }
+            found
+        }
+        if index < 0 || index >= l.entries.len().to_i64() { continue }
+        let i = index.to_u64()
+        match ask_page(x, Asking { kind: .Traverse, url: nt.net.Url.parse(l.entries[i].url, .None) ?? nt.net.Url.blank(), same: l.same[i], delta, id: l.entries[i].id.clone() }) {
+            .Stop | .Later => { return .None }
+            .Own => own.push(key)
+            .Go => {}
+        }
+    }
+    .Some(own)
+}
+
+priv fn traverse_as(h: Host, delta: i32, was_asked: bool) needs { Js, nt.text.Shaper } {
     let top = topmost(h)
     let from = page_url(h)
+    let own: Vec<u32> = []
+    if !was_asked && family(top).any({ x => nav_hook(x).is_some() }) {
+        let .Some(all) = ask_traversed(top, delta, crossed_by(top, delta)) else { return }
+        own = all
+    }
     let crossed = top.with_web() { mut w =>
         let last = w.history.steps.len().to_i64()
         let (was, to) = (w.history.step.to_i64(), w.history.step.to_i64() + delta.to_i64())
@@ -116,8 +172,8 @@ priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
     } ?? []
     for (key, way) in crossed {
         if key == OWN_STEP {
-            let _ = traverse_own(top, way)
-        } else if frame_of_key(top, key) is .Some(f) { traverse_frame(f.0, f.1, way) } else {
+            let _ = traverse_own(top, way, !was_asked && !own.contains(key))
+        } else if frame_of_key(top, key) is .Some(f) { traverse_frame(f.0, f.1, way, !was_asked && !own.contains(key)) } else {
             // It may be inside of a document that comes back with this.
             for x in family(top) { let _ = x.with_web({ mut w => for r in mut w.subframes.rows { for s in mut r.stops { let _ = move_kept(mut s.frames, key, way) } } }) }
         }
@@ -168,10 +224,10 @@ priv fn move_kept(mut frames: Vec<KeptFrame>, key: u32, way: i64) -> bool {
 }
 
 /// Goes so many entries on in the history of one frame.
-priv fn traverse_frame(h: Host, node: nt.base.NodeRef, way: i64) needs { Js, nt.text.Shaper } {
+priv fn traverse_frame(h: Host, node: nt.base.NodeRef, way: i64, scrolls: bool) needs { Js, nt.text.Shaper } {
     let ahead: Option<u64> = .None
     let _ = with_subframe(h, node, { mut f => if f.arriving.is_some() && f.coming is .Some((_, .Stop { at })) { ahead = .Some(at) } })
-    if ahead.is_none() && host_in(h, node) is .Some(inner) { if traverse_own(inner, way) {
+    if ahead.is_none() && host_in(h, node) is .Some(inner) { if traverse_own(inner, way, scrolls) {
         // Going back wins over a document that is on its way.
         return stop_arriving(h, node)
     } }
@@ -239,12 +295,22 @@ priv fn claim_frame(h: Host, place: str) -> Option<KeptFrame> {
     } ?? .None
 }
 
+/// Every entry has its names from here on.
 priv fn own_entries(h: Host) -> (Vec<KeptEntry>, u64) {
     let now = page_url(h).href()
-    let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
+    let (window, hides) = h.page.with({ mut p => (p.window(), p.policy == .NoReferrer || p.policy == .Origin) }) ?? (nt.page.CssRect.zero(), false)
+    begin_entries(h)
     h.with_web() { mut w =>
-        if w.history.entries.is_empty() { return ([KeptEntry { url: now.clone(), x: window.x, y: window.y }].to_vec(), 0u64) }
-        let out: Vec<KeptEntry> = [KeptEntry { url: e.url.href(), state: e.parcel.clone(), x: e.x, y: e.y, manual: e.manual } for e in w.history.entries]
+        for e in mut w.history.entries {
+            for word in 0..2 {
+                if (if word == 0 { e.key.is_empty() } else { e.id.is_empty() }) {
+                    let raw: [u8; 16] = [0; 16]
+                    w.random.fill(mut raw)
+                    if word == 0 { e.key = uuid(raw) } else { e.id = uuid(raw) }
+                }
+            }
+        }
+        let out: Vec<KeptEntry> = [KeptEntry { url: e.url.href(), state: e.parcel.clone(), x: e.x, y: e.y, manual: e.manual, key: e.key.clone(), id: e.id.clone(), nav: e.nav.clone(), hides } for e in w.history.entries]
         out[w.history.at].x = window.x
         out[w.history.at].y = window.y
         (out, w.history.at)
@@ -261,10 +327,11 @@ fn is_first_document(h: Host) -> bool {
 
 /// The document that a frame waited for takes its place in the history, just before it replaces the one
 /// that is there. Answers whether it was there before.
-priv fn enter_history(h: Host, node: nt.base.NodeRef) -> Back {
+priv fn enter_history(h: Host, node: nt.base.NodeRef) -> (Back, Came) {
     keep_entries(h, node)
     let new_step: Option<u32> = .None
     let back = Back.No
+    let came = Came { kind: .Push, from: .None }
     let _ = with_subframe(h, node) { mut f =>
         let .Some((stop, placing)) = std.mem.replace(mut f.coming, .None) else { return }
         let s = f.stops.len()
@@ -274,6 +341,9 @@ priv fn enter_history(h: Host, node: nt.base.NodeRef) -> Back {
             return
         }
         let (i, at) = (f.stop, f.stops[f.stop].at)
+        let old = f.stops[i].entries[at].clone()
+        let is_there = f.stops[i].entries[at].url == stop.entries[0].url
+        came = Came { kind: match placing { .Stop { .. } => .Traverse, .Reload => .Reload, .Replace => .Replace, .New => if is_there { .Replace } else { .Push } }, from: .Some(old) }
         match placing {
             .Stop { at: to } => {
                 f.stop = to
@@ -284,6 +354,8 @@ priv fn enter_history(h: Host, node: nt.base.NodeRef) -> Back {
             _ if placing is .Replace || f.stops[i].entries[at].url == stop.entries[0].url => {
                 // The others that the old document had are still there, and load it again.
                 let rest = f.stops[i].clone()
+                let (was, now) = (origin_at(rest.entries[at].url, rest.from), origin_at(stop.entries[0].url, stop.from))
+                if was == now { stop.entries[0].key = rest.entries[at].key.clone() }
                 f.stops[i] = stop
                 if at + 1 < rest.entries.len() { let _ = try f.stops.insert(i + 1, Stop { entries: rest.entries[at + 1..].to_vec(), at: 0, ..rest.clone() }) }
                 if at > 0 {
@@ -302,7 +374,7 @@ priv fn enter_history(h: Host, node: nt.base.NodeRef) -> Back {
         }
     }
     if new_step is .Some(key) { add_step_of(topmost(h), key) }
-    back
+    (back, came)
 }
 
 /// Gives a document that came back to a frame what it had there.
@@ -315,7 +387,7 @@ priv fn bring_entries(h: Host, node: nt.base.NodeRef, inner: Host, back: Back) {
 priv fn bring(h: Host, entries: [KeptEntry], at: u64, frames: Vec<KeptFrame>, back: Back) {
     let _ = h.with_web() { mut w =>
         w.history.at = at
-        w.history.entries = [Entry { url: nt.net.Url.parse(e.url, .None) ?? nt.net.Url.blank(), parcel: e.state.clone(), x: e.x, y: e.y, manual: e.manual } for e in entries]
+        w.history.entries = [Entry { url: nt.net.Url.parse(e.url, .None) ?? nt.net.Url.blank(), key: e.key.clone(), id: e.id.clone(), nav: e.nav.clone(), parcel: e.state.clone(), x: e.x, y: e.y, manual: e.manual } for e in entries]
         w.history.back = back
         if back == .No { return }
         w.history.frames = frames.clone()
@@ -376,13 +448,22 @@ pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64, back: Back) {
     own.truncate(trail.own_at + 1 + ahead)
     // A reload can end somewhere else.
     own[trail.own_at].url = trail.urls[trail.at].clone()
-    if own.len() > 1 || back != .No { bring(h, own, trail.own_at, trail.frames, back) }
+    if own.len() > 1 || back != .No || !own[0].key.is_empty() || !own[0].nav.is_empty() { bring(h, own, trail.own_at, trail.frames, back) }
     let _ = h.with_web() { mut w =>
         w.history.before = before
         w.history.after = after
         w.history.steps = steps.clone()
         w.history.step = trail.at
         w.subframes.last_key = trail.last_key
+    }
+}
+
+/// Tells a new document of those before and after it, and how it came.
+pub fn set_near(h: Host, move near: Vec<Near>, kind: Kind, move from: Option<KeptEntry>) {
+    let slot = Option.Some(Came { kind, from: move from })
+    let _ = h.with_web() { mut w =>
+        w.history.nav.near = std.mem.take(mut near)
+        w.history.nav.came = std.mem.replace(mut slot, .None)
     }
 }
 
