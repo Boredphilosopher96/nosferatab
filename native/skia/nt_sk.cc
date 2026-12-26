@@ -155,7 +155,10 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
   if (weight != 400 || stretch != 100) {
     struct Wanted { uint32_t tag; double value, usual; } wanted[] = {{SkSetFourByteTag('w', 'g', 'h', 't'), double(weight), 400}, {SkSetFourByteTag('w', 'd', 't', 'h'), double(stretch), 100}};
     CFMutableDictionaryRef values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFArrayRef axes = CTFontCopyVariationAxes(font);
+    // CTFontCopyVariationAxes also translates the names of the axes, which takes 10 ms the first time.
+    CTFontDescriptorRef about = CTFontCopyFontDescriptor(font);
+    auto axes = static_cast<CFArrayRef>(CTFontDescriptorCopyAttribute(about, kCTFontVariationAxesAttribute));
+    CFRelease(about);
     for (Wanted &w : wanted) {
       for (CFIndex i = 0; axes && i < CFArrayGetCount(axes); i++) {
         auto axis = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(axes, i));
