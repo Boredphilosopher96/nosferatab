@@ -147,8 +147,11 @@ int32_t nt_poll_wait(nt_poll *p, int64_t wait_ns, nt_poll_event *out, size_t cap
   int n = kevent(p->fd, NULL, 0, got, cap < MOST ? (int)cap : MOST, wait_ns < 0 ? NULL : &t);
   if (n < 0) return errno == EINTR ? 0 : -1;
   for (int i = 0; i < n; i++) {
+    int reads = got[i].filter == EVFILT_READ;
+    /* A plain hang-up is something to read: whoever does gets the last bytes, then the end. */
+    int broken = got[i].flags & EV_ERROR || (got[i].flags & EV_EOF && (!reads || got[i].fflags));
     out[i].token = (uint64_t)(uintptr_t)got[i].udata;
-    out[i].what = (got[i].filter == EVFILT_READ ? NT_POLL_READ : got[i].filter == EVFILT_WRITE ? NT_POLL_WRITE : 0) | (got[i].flags & (EV_EOF | EV_ERROR) ? NT_POLL_BROKEN : 0);
+    out[i].what = (reads ? NT_POLL_READ : got[i].filter == EVFILT_WRITE ? NT_POLL_WRITE : 0) | (broken ? NT_POLL_BROKEN : 0);
   }
   return n;
 }

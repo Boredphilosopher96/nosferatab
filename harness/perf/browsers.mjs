@@ -8,6 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromiumFlags, fetchChromium, PIN } from '../runner/lib/chromium.mjs';
 import { CACHE, PLATFORM } from '../runner/lib/paths.mjs';
+import { Peer } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VERSIONS = JSON.parse(fs.readFileSync(path.join(HERE, 'versions.json'), 'utf8'));
@@ -131,7 +132,7 @@ export class Server {
     for (;;) {
       if (failed) throw failed;
       if (self.child.exitCode !== null) throw new Error(`${subject.name} stopped with ${self.child.exitCode}`);
-      if (performance.now() - t0 > 15000) { self.stop(); throw new Error(`${subject.name} did not start`); }
+      if (performance.now() - t0 > (subject.patience ?? 15000)) { self.stop(); throw new Error(`${subject.name} did not start`); }
       try {
         const r = await fetch(`http://127.0.0.1:${self.port}/json/version`);
         self.ws = (await r.json()).webSocketDebuggerUrl;
@@ -160,35 +161,21 @@ export class Server {
 }
 
 // One CDP connection with at most one open page, in a browser context of its own.
-export class Page {
+export class Page extends Peer {
   static async open(server) {
     const self = new Page();
-    self.pending = new Map();
-    self.waiters = new Map();
-    self.nextId = 0;
     self.ws = new WebSocket(server.ws);
     await new Promise((resolve, reject) => { self.ws.onopen = resolve; self.ws.onerror = () => reject(new Error('cannot connect')); });
-    self.ws.onclose = () => { for (const p of self.pending.values()) p.reject(new Error('the browser closed the connection')); };
-    self.ws.onmessage = ({ data }) => {
-      const m = JSON.parse(data);
-      if (m.id) {
-        const p = self.pending.get(m.id);
-        self.pending.delete(m.id);
-        if (m.error) p?.reject(new Error(`${p.method}: ${m.error.message}`)); else p?.resolve(m.result);
-      } else { const w = self.waiters.get(m.method); self.waiters.delete(m.method); w?.(m.params); }
-    };
+    self.ws.onclose = () => self.fail(new Error('the browser closed the connection'));
+    self.ws.onmessage = ({ data }) => self.take(JSON.parse(data));
     return self;
   }
 
-  send(method, params = {}, session = this.session) {
-    const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.ws.send(JSON.stringify({ id, method, params, sessionId: session ?? undefined }));
-    });
-  }
+  tell(message) { this.ws.send(JSON.stringify(message)); }
 
-  event(method) { return new Promise((r) => this.waiters.set(method, r)); }
+  send(method, params = {}, session = this.session) { return super.send(method, params, { sessionId: session ?? undefined }); }
+
+  event(method) { return new Promise((r) => this.waiters.set(method, (params) => { this.waiters.delete(method); r(params); })); }
 
   async create() {
     this.context = (await this.send('Target.createBrowserContext', {}, null)).browserContextId;

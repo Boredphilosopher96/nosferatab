@@ -46,6 +46,11 @@ typedef struct { uint32_t iface, id; } nt_v8_object;
 
 /* One node as the engine keeps it. Links are node ids, and 0 is none. */
 typedef struct { uint32_t parent, first, last, prev, next, name, data; uint8_t kind, ns; uint16_t flags; } nt_v8_tree_node;
+/* What an element has besides, in the row that `data` names. Its attributes are `count` of all from `at`
+ * on. Names are the page's atoms, and 0 is the empty one. */
+typedef struct { uint32_t at, count, id, class_name, classes, contents, shadow; uint8_t style, was_styled; } nt_v8_element;
+/* An attribute, whose value is at `at..at + len` of the page's text of values. */
+typedef struct { uint32_t name, at, len; } nt_v8_attr;
 
 /* What the host knows the page of a group by: nt.script.Host. Only `group` means something here. */
 typedef struct { uint64_t page, objects, events, web; uint32_t group; } nt_v8_page;
@@ -188,7 +193,8 @@ NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t
 NT_API nt_v8_val nt_v8_invoke(nt_v8_rt *, uint32_t world, nt_v8_val function, nt_v8_val self, const nt_v8_val *args, size_t argc); /* (js) */
 NT_API void nt_v8_checkpoint(nt_v8_rt *); /* (js) */
 NT_API void nt_v8_enqueue(nt_v8_rt *, uint32_t world, nt_v8_val function);
-/* Takes the group's oldest report. Returns 0 when there is none. */
+/* Takes the group's oldest report and returns 1. When there is none, returns 0 or less: minus how many scripts
+ * were stopped in this runtime so far, after each of which V8 may have dropped the microtasks of all groups. */
 NT_API int32_t nt_v8_take_uncaught(nt_v8_rt *, uint32_t group, nt_v8_uncaught *out);
 NT_API nt_v8_val nt_v8_host_function(nt_v8_rt *, uint32_t world, uint32_t op, double data);
 NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *out); /* (js) */
@@ -230,11 +236,14 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
 /* Objects that the host wrote in JavaScript are plain ones to V8, which would copy them as `{}`. The
  * array names the prototypes of those that have clones. The function that makes the late member `Blob`
  * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
- * it can't be cloned, and `clone(undefined, description)` makes the copy. */
+ * it can't be cloned, and `clone(undefined, description)` makes the copy. An `ImageData`, which is the
+ * engine's, comes as `clone(object, undefined, true)`. */
 NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
 /* The bytes of a packet, which it keeps. 0 when it holds more than bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
 /* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
+// Another like it, or null if it holds what only one can have, such as moved buffers.
+NT_API nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *);
 NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
@@ -291,18 +300,34 @@ NT_API void nt_v8_ret_value(nt_v8_rt *, nt_v8_val);
 NT_API void nt_v8_ret_node(nt_v8_rt *, nt_v8_node node, uint32_t iface, nt_v8_node root, uint32_t root_iface);
 NT_API void nt_v8_ret_object(nt_v8_rt *, nt_v8_object object);
 NT_API void nt_v8_ret_missing(nt_v8_rt *);
-/* Beside the answer: the nodes of the call's page, with a node's id as its place. They must stay as they
+/* Beside the answer: the nodes of the call's page, with a node's id as its place, the rows of its elements,
+ * all their attributes and the text of all values. They must stay as they
  * are until the script that called gives control back, by its next host call or its end. Until then the
- * getters that nt.script.Member describes as answers about the tree need no host call. */
-NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count);
+ * members that nt.script.Member describes as answers about the tree need no host call. */
+NT_API void nt_v8_lend_tree(nt_v8_rt *, const nt_v8_tree_node *nodes, size_t count, const nt_v8_element *elements, size_t element_count,
+                            const nt_v8_attr *attrs, size_t attr_count, const uint8_t *values, size_t len, uint32_t rules);
+/* Bits of `rules`, which nt.dom.Doc.lent_rules explains. */
+enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
 enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE };
 #define NT_V8_QUICK 0x20000000u
-NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count);
+NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
+                               const nt_v8_element *elements, size_t element_count, const nt_v8_attr *attrs, size_t attr_count,
+                               const uint8_t *values, size_t len, uint32_t rules);
 /* Of the member that was added last. */
 NT_API void nt_v8_quicken(nt_v8_rt *);
+/* Also beside the answer, and for as long: the nodes of the list that the call was made on. */
+NT_API void nt_v8_lend_list(nt_v8_rt *, const uint32_t *ids, size_t count);
+NT_API void nt_v8_lend_refs(nt_v8_rt *, const nt_v8_node *nodes, size_t count);
+/* Answers with the text of an atom of the page, in capitals if `upper`. An atom never gets another text, so
+ * the string is made once and kept for the page. */
+NT_API void nt_v8_ret_name(nt_v8_rt *, uint32_t atom, int32_t upper, const uint8_t *text, size_t len);
+/* Inside a call that asks for an attribute by its name: whether it is worth making an atom of the name. */
+NT_API int32_t nt_v8_wants_name(nt_v8_rt *);
+/* The atom that the name stands for, on an HTML element or on others. */
+NT_API void nt_v8_learn_name(nt_v8_rt *, uint32_t atom, int32_t html);
 /* These put Chromium's words in front, such as "Failed to execute 'appendChild' on 'Node': ". */
 NT_API void nt_v8_throw_dom(nt_v8_rt *, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len);
 NT_API void nt_v8_throw_type(nt_v8_rt *, const uint8_t *message, size_t len);

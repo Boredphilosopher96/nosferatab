@@ -129,6 +129,14 @@ struct Quick { uint32_t op, radii; };
 struct Loan {
   const nt_v8_tree_node *nodes = nullptr;
   size_t count = 0;
+  const nt_v8_element *elements = nullptr;
+  const nt_v8_attr *attrs = nullptr;
+  const uint8_t *values = nullptr;
+  uint32_t rules = 0;  // see nt_v8_lend_tree
+  // The nodes of one list: every `step`th of these numbers is an id.
+  const uint32_t *list = nullptr;
+  uint32_t step = 0, list_at = 0;  // Wrapper::at of the list
+  size_t list_count = 0;
   const World *owner = nullptr;  // of the script
   uint32_t world = UINT32_MAX;
 };
@@ -193,11 +201,22 @@ struct Import {
 
 struct Place { std::string url, function; };
 
+// JavaScript's strings for the names of one page. The page keeps an atom and its text for good, so nothing
+// here ever goes out of date. A string is made when a script first reads the name.
+struct Names {
+  std::vector<v8::Global<v8::String>> plain, upper;  // by atom
+  // The other way, for the names of attributes that scripts ask for. An open table, by V8's own hash.
+  struct Asked { v8::Global<v8::String> text; int hash = 0; uint32_t atom[2] = {}; };  // atom[1] is for HTML elements
+  std::vector<Asked> asked;
+  size_t asked_count = 0;
+};
+
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
+  Names names;
   std::unordered_map<uint64_t, Holders> object_holders;
   std::vector<uint64_t> dead_objects;
   std::vector<nt_v8_node> dead_nodes;
@@ -289,6 +308,7 @@ struct nt_v8_rt {
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
+  int32_t stops = 0;  // how many scripts were stopped
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
@@ -301,6 +321,9 @@ struct nt_v8_rt {
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
+  uint32_t class_name = 0;     // the atom of `class`, the same in every page
+  v8::Global<v8::String> node_names[9];  // by nt.dom.Kind, of nodes without a name of their own
+  Local<v8::String> asked_name;     // what the current call asks for, see nt_v8_wants_name
   bool has_global = false;     // the global object's template is complete
   v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   std::vector<std::vector<Method *>> late;  // by group
@@ -360,6 +383,13 @@ inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
   return rt->iso;
 }
 
+// Scripts may run again after one was stopped. V8 may have thrown away all queued microtasks, which hosts
+// notice by the count.
+inline void nt_go_on(nt_v8_rt *rt) {
+  rt->iso->CancelTerminateExecution();
+  rt->stops = (rt->stops + 1) & 0x3fffffff;
+}
+
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
   v8::Isolate::Scope isolate;
@@ -383,7 +413,7 @@ struct Enter {
     if (!rt->watch.stopped) return;
     // All of the script has unwound, so later ones may run.
     rt->watch.stopped = false;
-    rt->iso->CancelTerminateExecution();
+    nt_go_on(rt);
   }
   Enter(const Enter &) = delete;
 
