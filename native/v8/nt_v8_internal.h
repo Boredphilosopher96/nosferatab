@@ -335,6 +335,11 @@ inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
 }
 
 // Entered around everything that is not already inside a host call of the right world.
+// nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
+bool nt_recording();
+v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
+void nt_count_code(const v8::ScriptCompiler::CachedData *code);
+
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;

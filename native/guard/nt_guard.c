@@ -299,8 +299,17 @@ static int open_private(const char *path) {
   return fd;
 }
 
-int32_t nt_guard_read_own(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len) {
-  *len = 0;
+/* Reads up to `len` bytes, and says how many there were. */
+static size_t read_all(int fd, uint8_t *out, size_t len) {
+  size_t done = 0;
+  ssize_t n = 1;
+  while (done < len && ((n = read(fd, out + done, len - done)) > 0 || (n < 0 && errno == EINTR)))
+    if (n > 0) done += (size_t)n;
+  return done;
+}
+
+/* Opens a plain file with a single name and 0600, and nothing that is reached through a link. */
+static int32_t open_own(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, int32_t *out, uint64_t *len) {
   char *folder = text(folder_text, folder_len), *name = text(name_text, name_len);
   int result = NT_GUARD_NONE, dir = open_private(folder);
   /* Without waiting, or a pipe with this name would hold up the start. */
@@ -308,18 +317,11 @@ int32_t nt_guard_read_own(const uint8_t *folder_text, size_t folder_len, const u
   struct stat s;
   if (fd >= 0) {
     result = NT_GUARD_UNSAFE;
-    if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_uid == geteuid() && (s.st_mode & 07777) == 0600 && s.st_nlink == 1 && s.st_size >= 0 &&
-        (uint64_t)s.st_size <= out_len) {
-      size_t done = 0, size = (size_t)s.st_size;
-      ssize_t n = 1;
-      while (done < size && ((n = read(fd, out + done, size - done)) > 0 || (n < 0 && errno == EINTR)))
-        if (n > 0) done += (size_t)n;
-      if (done == size) {
-        *len = size;
-        result = NT_GUARD_OK;
-      }
-    }
-    close(fd);
+    if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_uid == geteuid() && (s.st_mode & 07777) == 0600 && s.st_nlink == 1 && s.st_size >= 0) {
+      *out = fd;
+      *len = (uint64_t)s.st_size;
+      result = NT_GUARD_OK;
+    } else close(fd);
   }
   if (dir >= 0) close(dir);
   free(folder);
@@ -327,10 +329,32 @@ int32_t nt_guard_read_own(const uint8_t *folder_text, size_t folder_len, const u
   return result;
 }
 
+int32_t nt_guard_read_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len) {
+  *len = 0;
+  int32_t fd;
+  uint64_t size;
+  int32_t result = open_own(folder, folder_len, name, name_len, &fd, &size);
+  if (result != NT_GUARD_OK) return result;
+  if (size <= out_len && read_all(fd, out, (size_t)size) == size) *len = size;
+  else result = NT_GUARD_UNSAFE;
+  close(fd);
+  return result;
+}
+
+int32_t nt_guard_open_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, int32_t *fd, uint64_t *len) {
+  int32_t result = open_own(folder, folder_len, name, name_len, fd, len);
+  if (result != NT_GUARD_OK) return result;
+  size_t want = *len < out_len ? (size_t)*len : out_len;
+  if (read_all(*fd, out, want) == want) return NT_GUARD_OK;
+  close(*fd);
+  return NT_GUARD_UNSAFE;
+}
+
 int32_t nt_guard_write_own(const uint8_t *folder_text, size_t folder_len, const uint8_t *name_text, size_t name_len, const uint8_t *data, size_t len) {
   char *folder = text(folder_text, folder_len), *name = text(name_text, name_len), *draft = NULL;
   int result = NT_GUARD_FAILED, dir = open_private(folder);
-  if (asprintf(&draft, "%s.%ld", name, (long)getpid()) < 0) abort();
+  /* As the sandbox lets drafts be called. */
+  if (asprintf(&draft, "%s.blood-tmp-%ld-0", name, (long)getpid()) < 0) abort();
   if (dir >= 0) {
     /* One is left behind when a program of the same number was stopped here. */
     unlinkat(dir, draft, 0);

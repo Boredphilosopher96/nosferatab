@@ -27,6 +27,8 @@ int32_t nt_guard_key_keychain(const uint8_t *account, size_t account_len, int32_
 int32_t nt_guard_private_dir(const uint8_t *path, size_t path_len);
 /* Reads a file that only we can have written: a plain one with a single name, ours, 0600, in a folder that is
  * ours and 0700, without following links. NT_GUARD_UNSAFE for any other. */
+/* The same without a copy: the open file and its size, and in `out` how it begins. */
+int32_t nt_guard_open_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, int32_t *fd, uint64_t *len);
 int32_t nt_guard_read_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len, uint64_t *len);
 /* Writes such a file at once, over any that has the name. The folder must be there. */
 int32_t nt_guard_write_own(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len, const uint8_t *data, size_t len);
