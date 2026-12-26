@@ -1,0 +1,171 @@
+/// Using an element inside a frame. An agent acts through the outermost window, as a person does, so the
+/// element must show there and nothing on any page around it may be in front of it.
+namespace nt.script
+
+/// Which document of the browser tab this is, as `f2` in `f2e12`. 0 is the outermost.
+pub fn frame_number(h: Host) -> u32 { h.page.with({ mut p => p.frame }) ?? 0 }
+
+/// The frames around a document, from the inside out.
+priv fn frames_around(h: Host) -> Vec<Around> {
+    let out: Vec<Around> = []
+    let at = h
+    while around(at) is .Some(a) {
+        out.push(a)
+        at = a.host
+    }
+    out
+}
+
+/// Frames get their size from the pages around them, so those are laid out first.
+priv fn lay_out_around(outer: [Around]) needs { nt.text.Shaper } {
+    for k in 0..outer.len() { let _ = outer[outer.len() - 1 - k].host.page.with({ mut p => p.bring_to(.Paint) }) }
+}
+
+priv fn window_size(p: nt.page.Page) -> nt.page.CssRect {
+    let v = p.options.viewport.size
+    nt.page.CssRect { x: 0.0, y: 0.0, w: v.w.to_f64(), h: v.h.to_f64() }
+}
+
+/// What both have in common, with a size of 0 when that is nothing.
+fn overlap(a: nt.page.CssRect, b: nt.page.CssRect) -> nt.page.CssRect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    nt.page.CssRect { x, y, w: std.num.max(std.num.min(a.x + a.w, b.x + b.w) - x, 0.0), h: std.num.max(std.num.min(a.y + a.h, b.y + b.h) - y, 0.0) }
+}
+
+/// One look at an element, through all frames around its document. The answer is in terms of the
+/// outermost window. Scrolls all pages to an element that could be used.
+priv fn look_through(h: Host, node: nt.base.NodeRef, need: Need) -> Option<Look> needs { nt.text.Shaper } {
+    let outer = frames_around(h)
+    lay_out_around(outer)
+    let look = h.page.with({ mut p => examine(mut p, node, need, p.in_window(p.seen())) })?
+    look.by_frame = frame_number(h)
+    if outer.is_empty() || !(look.trouble is .None | .Some(.OffScreen) | .Some(.Covered)) { return .Some(look) }
+    // A frame without a box shows nothing of its document.
+    for a in outer {
+        let shows = a.host.page.with({ mut p => if p.connected(a.node) is .Some(n) { p.border_box(n).is_some() && p.is_visible(n) } else { false } })
+        if shows != .Some(true) {
+            look.trouble = .Some(.Hidden)
+            return .Some(look)
+        }
+    }
+    if need == .Fill { return .Some(look) }
+
+    let (rect, size) = h.page.with({ mut p => (p.in_window(look.box), window_size(p)) })?
+    for a in outer {
+        // What the frame itself cuts off can't be shown by scrolling around it.
+        let part = overlap(rect, size)
+        if part.w <= 0.0 || part.h <= 0.0 { part = rect }
+        let (box, around_it) = a.host.page.with() { mut p =>
+            p.reveal_in_frame(a.node, part)
+            (p.rect_from_frame(a.node, rect) ?? nt.page.CssRect.zero(), window_size(p))
+        }?
+        rect = box
+        size = around_it
+    }
+    // From here on nothing scrolls. Of each window only the part counts that the windows around it show.
+    let limit = size
+    for k in 0..outer.len() {
+        let at = outer.len() - 1 - k
+        let inner = if at == 0 { h } else { outer[at - 1].host }
+        let through = outer[at].host.page.with({ mut p => p.rect_in_frame(outer[at].node, limit) ?? nt.page.CssRect.zero() })?
+        limit = inner.page.with({ mut p => overlap(through, window_size(p)) })?
+    }
+    look = h.page.with({ mut p => examine(mut p, node, need, limit) })?
+    look.by_frame = frame_number(h)
+    for a in outer {
+        let (x, y) = (look.x, look.y)
+        let seen = a.host.page.with() { mut p =>
+            let .Some(place) = p.point_from_frame(a.node, x, y) else { return Option.None }
+            let hit = p.element_at(place.0, place.1)
+            Option.Some((place, ref_of(p, hit)))
+        }?
+        if look.trouble.is_some() { break }
+        let .Some((place, hit)) = seen else {
+            look.trouble = .Some(.OffScreen)
+            break
+        }
+        look.x = place.0
+        look.y = place.1
+        if hit != a.node {
+            look.trouble = if hit.node.is_none() { .Some(.OffScreen) } else { .Some(.Covered) }
+            look.by = hit
+            look.by_frame = frame_number(a.host)
+        }
+    }
+    // Where it is on the outermost page, to see whether it moves there.
+    look.box = outer[outer.len() - 1].host.page.with() { mut p =>
+        let w = p.window()
+        nt.page.CssRect { x: rect.x + w.x, y: rect.y + w.y, ..rect }
+    }?
+    .Some(look)
+}
+
+/// An element of a frame as the outermost page shows it.
+@derive(Copy)
+pub struct Outside {
+    /// On the outermost page, all of it, also what a frame cuts off.
+    pub box: nt.page.CssRect
+    /// The part that no frame cuts off. Its size can be 0.
+    pub shown: nt.page.CssRect
+    /// What a page around the frame has in front of the middle of that part, and the number of that page's document.
+    pub by: nt.base.NodeRef
+    pub by_frame: u32
+}
+
+/// `None` when the element or a frame around it has no box. With `scroll`, the frames first scroll to the element,
+/// but the outermost page doesn't.
+pub fn seen_outside(h: Host, node: nt.base.NodeRef, scroll: bool) -> Option<Outside> needs { nt.text.Shaper } {
+    let outer = frames_around(h)
+    lay_out_around(outer)
+    let found = h.page.with() { mut p =>
+        p.bring_to(.Paint)
+        let .Some(n) = p.connected(node) else { return Option.None }
+        if scroll { let _ = p.reveal(n, nt.page.CENTER_IF_HIDDEN, nt.page.CENTER_IF_HIDDEN, false, true) }
+        let .Some(box) = p.border_box(n) else { return Option.None }
+        Option.Some((p.in_window(box), window_size(p)))
+    }
+    let .Some(.Some((rect, size))) = found else { return .None }
+    let out = Outside { box: rect, shown: rect, by: no_node(), by_frame: 0 }
+    let middle: Option<(f64, f64)> = .None
+    for k in 0..outer.len() {
+        let a = outer[k]
+        out.shown = overlap(out.shown, size)
+        if out.shown.w > 0.0 && out.shown.h > 0.0 && middle.is_none() { middle = .Some((out.shown.x + out.shown.w / 2.0, out.shown.y + out.shown.h / 2.0)) }
+        let is_last = k + 1 == outer.len()
+        let part = out.shown
+        let next = a.host.page.with() { mut p =>
+            if scroll && !is_last { p.reveal_in_frame(a.node, part) }
+            let .Some(box) = p.rect_from_frame(a.node, out.box) else { return Option.None }
+            let .Some(shown) = p.rect_from_frame(a.node, part) else { return Option.None }
+            let place: Option<(f64, f64)> = match middle { .Some(m) => p.point_from_frame(a.node, m.0, m.1), .None => .None }
+            let hit = match place { .Some(m) => ref_of(p, p.element_at(m.0, m.1)), .None => no_node() }
+            Option.Some((box, shown, place, hit, window_size(p)))
+        } ?? .None
+        let .Some((box, shown, place, hit, around_it)) = next else { return .None }
+        out.box = box
+        out.shown = shown
+        middle = place
+        size = around_it
+        if hit != a.node && !hit.node.is_none() && out.by.node.is_none() {
+            out.by = hit
+            out.by_frame = frame_number(a.host)
+        }
+    }
+    let w = topmost(h).page.with({ mut p => p.window() })?
+    out.box = nt.page.CssRect { x: out.box.x + w.x, y: out.box.y + w.y, ..out.box }
+    out.shown = nt.page.CssRect { x: out.shown.x + w.x, y: out.shown.y + w.y, ..out.shown }
+    .Some(out)
+}
+
+/// Whether a frame is about to go to another document.
+pub fn frames_leave(h: Host) -> bool {
+    for x in family(h) { if x != h && x.with_web({ mut w => w.history.wanted.is_some() }) == .Some(true) { return true } }
+    false
+}
+
+/// Whether a frame has not loaded its document yet, or is about to go to another.
+pub fn frames_load(h: Host) -> bool {
+    for x in family(h) { if subframes_are_loading(x) { return true } }
+    frames_leave(h)
+}

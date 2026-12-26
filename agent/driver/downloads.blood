@@ -1,0 +1,174 @@
+/// Files that pages save. They belong to the browser and not to a page, so they go on when their page
+/// goes away. Bytes go to the disk as they come, and only into the folder that the driver named.
+namespace nt.driver
+
+/// What [[nt.proto.Command.Downloads]] said.
+struct Folder {
+    /// Empty when nothing may be saved.
+    path: str
+    /// Files are called by their number instead of the name that the page wants.
+    by_guid: bool
+}
+
+/// A request whose answer goes to the disk.
+struct Download {
+    page: u32
+    owner: u32
+    /// Of its own request, or the address that a page made up. Without a fragment.
+    url: str
+    /// The name that a link asks for.
+    asked: str
+    /// Where the link is, whose wish for a name counts only there.
+    from: str
+    /// What came before anyone looked.
+    news: Vec<nt.net.News>
+    /// Empty until the answer begins.
+    guid: str
+    /// Where the bytes go, and the name they get at the end.
+    part: str
+    path: str
+    total: u64
+    received: u64
+    /// On the system clock.
+    told: u64
+}
+
+/// How many can run at a time. A page can start them in a loop.
+priv const MAX_DOWNLOADS: u64 = 64
+/// How often a driver hears how far one is, as from Chromium.
+priv const TELL_NS: u64 = 500_000_000
+
+/// Goes on with a request whose answer turned out to be a file.
+fn Browser.save(mut b: Browser, page: u32, owner: u32, url: str, asked: str, from: str, move news: Vec<nt.net.News>) {
+    if b.downloads.len() >= MAX_DOWNLOADS {
+        let _ = b.net.with({ mut s => s.close_owner(owner) })
+        return
+    }
+    b.downloads.push(Download { page, owner, url: url.clone(), asked: asked.clone(), from: from.clone(), news: move news, guid: "", part: "", path: "", total: 0, received: 0, told: 0 })
+}
+
+/// Takes what the network has brought for files. Answers whether there was anything.
+fn Browser.tend_downloads(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher } {
+    if b.downloads.is_empty() { return false }
+    let _ = b.net.with({ mut s => s.step(0) })
+    let moved = false
+    for d in move std.mem.take(mut b.downloads) {
+        let owner = d.owner
+        let news = std.mem.take(mut d.news)
+        let more = b.net.with({ mut s => s.take_news(owner) }) ?? []
+        for n in move more { news.push(move n) }
+        moved = moved || !news.is_empty()
+        if b.go_on(mut d, move news) { b.downloads.push(move d) } else { let _ = b.net.with({ mut s => s.close_owner(owner) }) }
+    }
+    moved
+}
+
+/// Answers false when the download is over.
+priv fn Browser.go_on(mut b: Browser, mut d: Download, move news: Vec<nt.net.News>) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    // All pieces of one turn are one write.
+    let bytes: Vec<u8> = []
+    let is_whole = false
+    for n in move news {
+        match move n {
+            .Began { head, .. } => { if !b.begin(mut d, head) { return false } }
+            .Piece { bytes: more, .. } => { if bytes.is_empty() { bytes = move more } else { bytes.push_bytes(more) } }
+            .Ended { .. } => { is_whole = true }
+            .Failed { .. } => {
+                b.give_up(d)
+                return false
+            }
+            .Loaded { .. } | .Socket { .. } => {}
+        }
+    }
+    if !bytes.is_empty() {
+        if !put(d.part, .Append, bytes) {
+            b.give_up(d)
+            return false
+        }
+        d.received += bytes.len()
+    }
+    if is_whole {
+        let done: Result<(), std.sys.IoError> = try std.sys.Fs.rename(d.part, d.path)
+        if done is .Err(_) {
+            b.give_up(d)
+            return false
+        }
+        b.tell(d.page, .Downloaded { guid: d.guid.clone(), total: d.received, received: d.received, state: .Completed, path: d.path.clone() })
+        return false
+    }
+    let now = std.sys.Clock.now()
+    if !bytes.is_empty() && now - d.told >= TELL_NS {
+        d.told = now
+        b.tell(d.page, .Downloaded { guid: d.guid.clone(), total: d.total, received: d.received, state: .InProgress, path: "" })
+    }
+    true
+}
+
+/// The answer is here: gives the file its names and creates it.
+priv fn Browser.begin(mut b: Browser, mut d: Download, head: nt.net.Head) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    // Chromium says nothing about these.
+    if head.status >= 400 { return false }
+    let random: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(16)
+    let .Ok(raw) = move random else { return false }
+    let url = nt.net.Url.parse(head.url, .None) ?? nt.net.Url.blank()
+    let from = nt.net.Url.parse(d.from, .None) ?? nt.net.Url.blank()
+    // Only the site itself has a say in what its files are called.
+    let asked = if url.is_http() && !nt.net.same_origin(url, from) { "" } else { d.asked.clone() }
+    let name = nt.net.file_name(url, head.headers, asked, head.mime())
+    d.guid = guid_of(raw)
+    d.url = head.url.clone()
+    d.told = std.sys.Clock.now()
+    if nt.net.find_header(head.headers, "content-encoding").is_none() {
+        let n: Option<u64> = try std.num.parse_u64(nt.net.find_header(head.headers, "content-length") ?? "")
+        // Drivers read these as doubles.
+        d.total = std.num.min(n ?? 0, 1 << 53)
+    }
+    if !b.options.events { b.offered.push(name.clone()) }
+    b.tell(d.page, .Download { guid: d.guid.clone(), url: d.url.clone(), name: name.clone() })
+    b.tell(d.page, .Downloaded { guid: d.guid.clone(), total: d.total, received: 0, state: .InProgress, path: "" })
+    if !b.folder.path.is_empty() {
+        // The file has the name that the page chose only once it is complete.
+        d.part = "${b.folder.path}/${d.guid}.crdownload"
+        d.path = "${b.folder.path}/${if b.folder.by_guid { d.guid.clone() } else { name }}"
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(b.folder.path)
+        if put(d.part, .CreateNew, []) { return true }
+        d.part = ""
+    }
+    b.give_up(d)
+    false
+}
+
+priv fn Browser.give_up(mut b: Browser, d: Download) needs { std.sys.Fs, std.sys.Clock } {
+    if !d.part.is_empty() { let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(d.part) }
+    if !d.guid.is_empty() { b.tell(d.page, .Downloaded { guid: d.guid.clone(), total: d.total, received: d.received, state: .Canceled, path: "" }) }
+}
+
+fn Browser.cancel_download(mut b: Browser, guid: view str) -> nt.proto.Answer needs { std.sys.Fs, std.sys.Clock } fails { nt.proto.Failure } {
+    let .Some(k) = b.downloads.find_index({ d => !guid.is_empty() && d.guid == guid }) else { fail failure("not_found", "No download item found for the given GUID", "") }
+    let taken: Result<Download, std.NotFound> = try b.downloads.remove(k)
+    if move taken is .Ok(d) {
+        let owner = d.owner
+        let _ = b.net.with({ mut s => s.close_owner(owner) })
+        b.give_up(d)
+    }
+    .Done
+}
+
+/// Half a file is of no use to anyone.
+fn Browser.drop_downloads(mut b: Browser) needs { std.sys.Fs, std.sys.Clock } {
+    for d in move std.mem.take(mut b.downloads) { b.give_up(d) }
+}
+
+/// The names of files that pages offered since the last call. Only for a browser without events.
+pub fn Browser.take_offered(mut b: Browser) -> Vec<str> { std.mem.take(mut b.offered) }
+
+/// A random UUID, version 4.
+priv fn guid_of(raw: [u8]) -> str {
+    let out = ""
+    for i in 0..std.num.min(raw.len(), 16) {
+        let v = if i == 6 { raw[i] & 0x0f | 0x40 } else if i == 8 { raw[i] & 0x3f | 0x80 } else { raw[i] }
+        if i is 4 | 6 | 8 | 10 { out.push("-") }
+        for d in [(v >> 4).to_u64(), (v & 15).to_u64()] { out.push("0123456789abcdef"[d..d + 1]) }
+    }
+    out
+}

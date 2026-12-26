@@ -41,7 +41,25 @@ pub struct Ask {
     pub cache: CacheMode
     /// Hands the answer over piece by piece instead of at its end.
     pub stream: bool
+    /// The answer goes to the disk, whatever it is, and drivers don't hear of the request.
+    pub saves: bool
+    /// Digests of which the answer must have one, as in the `integrity` attribute. Empty for any answer.
+    pub integrity: str = ""
+    /// Asks first even when nothing else calls for that, as for a script that watches its upload.
+    pub preflight: bool = false
+    /// The headers are the browser's own, about which no server is asked.
+    pub own_headers: bool = false
+    /// A redirect has led from one stranger to another, so nobody may know who asked.
+    priv tainted: bool = false
+    /// The script that asks. `None` when the document or the driver does.
+    pub by: Option<Starter> = .None
+    /// The document is for a frame inside `from`.
+    pub framed: bool
 }
+
+/// The place in a script that started a request, for people to read. `line` and `column` count from 1.
+@derive(Eq, Show)
+pub struct Starter { pub url: str, pub function: str, pub line: u32, pub column: u32 }
 
 /// Who asks when a document or worker at this address does. One with a `blob:` address belongs to the
 /// origin that made it.
@@ -59,8 +77,16 @@ pub fn Ask.get(url: Url, purpose: Purpose, owner: u32, from: Url) -> Ask {
         policy: .StrictOriginWhenCrossOrigin
         mode: match purpose { .Document => .Navigate, .Font | .Fetch | .Module => .Cors, _ => .NoCors }
         credentials: match purpose { .Font | .Fetch | .Module => .SameOrigin, _ => .Include }
-        on_redirect: .Follow, cache: .Default, stream: false
+        on_redirect: .Follow, cache: .Default, stream: false, saves: false, framed: false
     }
+}
+
+/// Makes it the request of a form with the method POST.
+pub fn Ask.send_form(mut a: Ask, mime: str, bytes: [u8]) {
+    a.method = "POST"
+    a.headers.push(Header { name: "Content-Type", value: mime.clone() })
+    a.headers.push(Header { name: "Cache-Control", value: "max-age=0" })
+    a.body.push_bytes(bytes)
 }
 
 /// https://fetch.spec.whatwg.org/#concept-response-type
@@ -124,20 +150,29 @@ pub fn is_xml_type(mime: view str) -> bool { mime == "text/xml" || mime == "appl
 /// no sense.
 pub fn Head.mime(h: Head) -> str {
     let all = find_header(h.headers, "content-type") ?? ""
-    let end = all.len()
-    for i in 0..all.len() {
-        if all.byte(i) == ';' {
-            end = i
-            break
-        }
-    }
-    let mime = std.text.ascii_lower_str(all[0..end].trim())
+    if has_many(h, all) { return match Mime.extract(joined_header(h.headers, "content-type") ?? "") { .Some(m) => m.essence.clone(), .None => "" } }
+    // Like Chromium's HttpUtil::ParseContentType, less strict than for a `Blob`.
+    let s = stripped(std.bytes.of_str(all))
+    let end: u64 = 0
+    while end < s.len() && !is_blank(s[end]) && s[end] != ';' && s[end] != '(' { end += 1 }
+    let mime = lower(s[0..end])
     if mime.contains("/") { mime } else { "" }
+}
+
+/// Whether the type of an answer comes in several parts, which is rare.
+priv fn has_many(h: Head, first: view str) -> bool {
+    let n: u64 = 0
+    for x in h.headers { if x.name.eq_ignore_ascii_case("content-type") { n += 1 } }
+    n > 1 || first.contains(",")
 }
 
 /// The `charset` parameter, or empty.
 pub fn Head.charset(h: Head) -> str {
     let all: str = (find_header(h.headers, "content-type") ?? "").to_owned()
+    if has_many(h, all) {
+        let .Some(m) = Mime.extract(joined_header(h.headers, "content-type") ?? "") else { return "" }
+        return (find_header(m.parameters, "charset") ?? "").to_owned()
+    }
     let first = true
     for part in all.split(";") {
         let p: str = part.trim()
@@ -202,32 +237,35 @@ priv fn is_foreign(ask: Ask, url: Url, strayed: bool) -> bool {
 }
 
 /// Everything that goes out with a request but its cookies.
-priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str) -> Vec<Header> {
+priv fn default_headers(ask: Ask, url: Url, strayed: bool, user_agent: str, languages: str, hints: Option<Hints>) -> Vec<Header> {
     let out: Vec<Header> = []
+    if url.is_trustworthy() && hints is .Some(h) { out = hint_headers(h) }
     if ask.mode == .Navigate { out.push(Header { name: "Upgrade-Insecure-Requests", value: "1" }) }
     out.push(Header { name: "User-Agent", value: user_agent.clone() })
     out.push(Header { name: "Accept", value: accept_of(ask.purpose) })
-    out.push(Header { name: "Accept-Language", value: "en-US" })
+    out.push(Header { name: "Accept-Language", value: accepted_languages(languages) })
     if url.is_trustworthy() {
         let site = if !ask.from.is_http() { if ask.mode == .Navigate { "none" } else { "cross-site" } }
             else if !strayed && same_origin(ask.from, url) { "same-origin" }
             else if same_site(ask.from, url) { "same-site" } else { "cross-site" }
         out.push(Header { name: "Sec-Fetch-Site", value: move site })
         out.push(Header { name: "Sec-Fetch-Mode", value: mode_name(ask.mode) })
-        if ask.mode == .Navigate { out.push(Header { name: "Sec-Fetch-User", value: "?1" }) }
-        out.push(Header { name: "Sec-Fetch-Dest", value: destination(ask.purpose) })
+        if ask.mode == .Navigate && !ask.framed { out.push(Header { name: "Sec-Fetch-User", value: "?1" }) }
+        out.push(Header { name: "Sec-Fetch-Dest", value: if ask.framed { "iframe" } else { destination(ask.purpose) } })
     }
     let referer = referrer_of(ask, url)
     if !referer.is_empty() { out.push(Header { name: "Referer", value: move referer }) }
     if ask.mode == .Cors && is_foreign(ask, url, strayed) || !is_safe_method(ask.method) && ask.from.is_http() {
         out.push(Header { name: "Origin", value: sent_origin(ask, url) })
     }
+    // A piece of a compressed answer could not be unpacked.
+    if find_header(ask.headers, "range").is_some() { out.push(Header { name: "Accept-Encoding", value: "identity" }) }
     for h in ask.headers { put_header(mut out, h.name, h.value) }
     out
 }
 
 /// A file has no origin that a server could know.
-priv fn origin_header(ask: Ask) -> str { if ask.from.is_http() { ask.from.origin() } else { "null" } }
+priv fn origin_header(ask: Ask) -> str { if ask.from.is_http() && !ask.tainted { ask.from.origin() } else { "null" } }
 
 /// https://fetch.spec.whatwg.org/#append-a-request-origin-header. Without CORS the policy has a say.
 priv fn sent_origin(ask: Ask, url: Url) -> str {
@@ -241,29 +279,72 @@ priv fn sent_origin(ask: Ask, url: Url) -> str {
 }
 
 /// https://fetch.spec.whatwg.org/#cors-safelisted-request-header
-priv fn is_simple_header(h: Header) -> bool {
-    let n = std.text.ascii_lower_str(h.name)
+pub fn is_simple_header(h: Header) -> bool {
     if h.value.len() > 128 { return false }
-    if n == "accept" || n == "accept-language" || n == "content-language" { return true }
-    if n == "range" { return h.value.starts_with("bytes=") }
-    if n != "content-type" { return false }
-    let mime: str = std.text.ascii_lower_str(h.value).split(";")[0].trim()
-    mime == "application/x-www-form-urlencoded" || mime == "multipart/form-data" || mime == "text/plain"
+    if h.name.eq_ignore_ascii_case("accept") { return !has_unsafe_byte(h.value) }
+    if h.name.eq_ignore_ascii_case("accept-language") || h.name.eq_ignore_ascii_case("content-language") {
+        for b in std.bytes.of_str(h.value) {
+            let fits = b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == ' ' || b == '*' || b == ',' || b == '-' || b == '.' || b == ';' || b == '='
+            if !fits { return false }
+        }
+        return true
+    }
+    if h.name.eq_ignore_ascii_case("range") { return is_simple_range(h.value) }
+    if !h.name.eq_ignore_ascii_case("content-type") || has_unsafe_byte(h.value) { return false }
+    let .Some(mime) = Mime.parse(h.value) else { return false }
+    mime.essence == "application/x-www-form-urlencoded" || mime.essence == "multipart/form-data" || mime.essence == "text/plain"
+}
+
+/// https://fetch.spec.whatwg.org/#cors-unsafe-request-header-byte
+priv fn has_unsafe_byte(s: view str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32 && b != '\t' || b == 127 { return true }
+        for c in [34u8, '(', ')', ':', '<', '>', '?', '@', '[', 92, ']', 123, 125] { if b == c { return true } }
+    }
+    false
+}
+
+/// `bytes=5-` or `bytes=5-9`, with nothing around it.
+priv fn is_simple_range(v: view str) -> bool {
+    if !v.starts_with("bytes=") { return false }
+    let s = std.bytes.of_str(v)
+    let dash = index_from(s, 0, '-')
+    if dash == s.len() || dash == 6 { return false }
+    let (from, to) = (digits(s[6..dash]), digits(s[dash + 1..]))
+    let .Some(a) = from else { return false }
+    if dash + 1 == s.len() { return true }
+    match to { .Some(b) => a <= b, .None => false }
+}
+
+priv fn digits(s: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    let zeros: u64 = 0
+    while zeros < s.len() && s[zeros] == '0' { zeros += 1 }
+    if s.is_empty() || s.len() - zeros > 18 { return .None }
+    for b in s {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
 }
 
 /// The names that a preflight has to ask about, in lowercase and sorted.
 priv fn unsafe_headers(ask: Ask) -> Vec<str> {
     let out: Vec<str> = []
+    let size: u64 = 0
+    if ask.own_headers { return out }
     for h in ask.headers {
-        if !is_simple_header(h) { out.push(std.text.ascii_lower_str(h.name)) }
+        if is_simple_header(h) { size += h.value.len() } else { out.push(std.text.ascii_lower_str(h.name)) }
     }
+    // Together they may not smuggle more either.
+    if size > 1024 { for h in ask.headers { if is_simple_header(h) { out.push(std.text.ascii_lower_str(h.name)) } } }
     out.sort()
     out
 }
 
 priv fn needs_preflight(ask: Ask, url: Url, strayed: bool) -> bool {
     ask.mode == .Cors && is_foreign(ask, url, strayed)
-        && (ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" || !unsafe_headers(ask).is_empty())
+        && (ask.preflight || ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" || !unsafe_headers(ask).is_empty())
 }
 
 /// https://fetch.spec.whatwg.org/#cors-check. Answers what is wrong, in the words of Chromium's console,
@@ -294,13 +375,41 @@ priv fn listed(headers: [Header], name: view str, item: view str, any_counts: bo
     false
 }
 
+/// Whether a header holds a list of names, or is missing.
+priv fn lists_names(headers: [Header], name: view str) -> bool {
+    let .Some(all) = joined_header(headers, name) else { return true }
+    for part in all.split(",") {
+        let p: str = part.trim()
+        if !p.is_empty() && !is_token(std.bytes.of_str(p)) { return false }
+    }
+    true
+}
+
+/// Unlike header names, methods have to match exactly.
+priv fn allows_method(headers: [Header], method: str, any_counts: bool) -> bool {
+    let all = joined_header(headers, "access-control-allow-methods") ?? ""
+    for part in all.split(",") {
+        let p = part.trim()
+        if p == method || any_counts && p == "*" { return true }
+    }
+    false
+}
+
 /// The same for the answer to a preflight.
 priv fn preflight_problem(ask: Ask, status: u16, headers: [Header]) -> str {
     let cors = cors_problem(ask, headers)
     if !cors.is_empty() { return "Response to preflight request doesn't pass access control check: $cors" }
     if status < 200 || status > 299 { return "Response to preflight request doesn't pass access control check: It does not have HTTP ok status." }
+    for n in ["Access-Control-Allow-Methods", "Access-Control-Allow-Headers"] {
+        if !lists_names(headers, n) { return "Cannot parse $n response header field in preflight response." }
+    }
+    unpermitted(ask, headers)
+}
+
+/// What of `ask` the headers of a preflight don't allow, or empty.
+priv fn unpermitted(ask: Ask, headers: [Header]) -> str {
     let any = ask.credentials != .Include
-    if ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" && !listed(headers, "access-control-allow-methods", ask.method, any) {
+    if ask.method != "GET" && ask.method != "HEAD" && ask.method != "POST" && !allows_method(headers, ask.method, any) {
         return "Method ${ask.method} is not allowed by Access-Control-Allow-Methods in preflight response."
     }
     for n in unsafe_headers(ask) {
@@ -327,6 +436,9 @@ priv fn is_bad_port(port: u16) -> bool {
 priv fn refusal(ask: Ask, url: Url) -> str {
     if url.scheme == "file" && ask.from.scheme != "file" && ask.from.scheme != "about" { return "net::ERR_ACCESS_DENIED" }
     if ask.mode == .SameOrigin && is_foreign(ask, url, false) { return "net::ERR_FAILED" }
+    // Whoever may not read the answer may not learn that it is a redirect either.
+    if ask.mode == .NoCors && ask.on_redirect != .Follow && is_foreign(ask, url, false) { return "net::ERR_FAILED" }
+    if url.scheme == "blob" && ask.method != "GET" { return "net::ERR_METHOD_NOT_SUPPORTED" }
     if url.is_http() && url.port is .Some(p) {
         if is_bad_port(p) { return "net::ERR_UNSAFE_PORT" }
     }

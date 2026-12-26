@@ -1,0 +1,152 @@
+/// What a document hears before another one takes its place: `beforeunload`, `pageswap`, `pagehide`
+/// and `visibilitychange`. Chromium no longer fires `unload`. After Blink's Document::DispatchBeforeUnloadEvent
+/// and Document::DispatchUnloadEvents.
+namespace nt.script
+
+@derive(Copy, Eq, Show)
+pub enum Leaving {
+    No
+    /// `beforeunload` runs, which can't send the page elsewhere.
+    Asked
+    /// Another document takes its place.
+    Gone
+    /// Its frame was taken out of the page.
+    Removed
+}
+
+priv fn leaving_of(h: Host) -> Leaving { h.with_web({ mut w => w.history.leaving }) ?? .No }
+
+/// Whether the document can't go elsewhere any more.
+fn is_leaving(h: Host) -> bool { leaving_of(h) != .No }
+
+/// Whether the document is no longer the one that its window shows.
+fn is_gone(h: Host) -> bool { leaving_of(h) is .Gone | .Removed }
+
+/// `document.hidden`.
+fn is_hidden(h: Host) -> bool { is_gone(h) }
+
+priv fn set_leaving(h: Host, to: Leaving) { let _ = h.with_web({ mut w => w.history.leaving = to }) }
+
+/// A document and those in its frames, each before what is inside of it.
+fn tree_of(h: Host) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let open: Vec<Host> = [h]
+    while open.try_pop() is .Some(x) {
+        out.push(x)
+        let inner = subframe_hosts(x)
+        for k in 0..inner.len() { open.push(inner[inner.len() - 1 - k]) }
+    }
+    out
+}
+
+/// What a page says to being left.
+@derive(Copy, Eq, Show)
+pub enum Parting {
+    Leaves
+    /// Someone has to be asked, because the page wants to stay.
+    Asks
+}
+
+/// Fires `beforeunload` in the document and its frames. A page may only object when the user has used it.
+/// Nobody is asked about a frame, which goes in any case.
+pub fn ask_to_leave(h: Host) -> Parting needs { Js } {
+    if is_leaving(h) { return .Leaves }
+    let out = Parting.Leaves
+    for x in tree_of(h) {
+        if is_leaving(x) { continue }
+        let .Some(e) = prepare_with(x, BEFORE_UNLOAD_EVENT, "beforeunload", Init { cancelable: true }) else { continue }
+        set_leaving(x, .Asked)
+        let canceled = dispatch(x, e.id, .Window)
+        let words = x.realm({ mut r => r.events.text_field(e.id, "returnValue") }) ?? ""
+        let _ = x.realm({ mut r => r.events.done(e.id) })
+        Js.drop_value(e.wrapper)
+        if leaving_of(x) == .Asked { set_leaving(x, .No) }
+        if (canceled || !words.is_empty()) && x.with_web({ mut w => w.activated.is_some() }) == .Some(true) {
+            out = .Asks
+            if around(h).is_some() { note(x, "navigate.beforeunload-dialog", no_node()) }
+        }
+    }
+    out
+}
+
+/// What `onbeforeunload = f` gave back: anything but nothing asks for the dialog. Takes `got`.
+priv fn take_prompt(h: Host, id: u32, world: World, got: Value) needs { Js } {
+    let list = Js.array(world, [got])
+    Js.drop_value(got)
+    let bytes = std.bytes.Bytes.new()
+    let result = (try Js.get(world, list, "0", mut bytes)).ok()
+    Js.drop_value(list)
+    let .Some(a) = result else { return }
+    if a.handle != 0 { Js.drop_value(Value { raw: a.handle }) }
+    if a.kind is UNDEFINED | NULL { return }
+    let words = if a.kind == TEXT { property_text(bytes) } else { text_of(a, "") }
+    let _ = h.realm() { mut r =>
+        if r.events.event(id).interface != BEFORE_UNLOAD_EVENT { return }
+        r.events.cancel(id)
+        if r.events.text_field(id, "returnValue").is_empty() { r.events.set_field(id, field_key(BEFORE_UNLOAD_EVENT, "returnValue"), .Text { text: words.clone() }) }
+    }
+}
+
+/// Tells a document and those in its frames that they are over. `swaps` when another one comes.
+pub fn say_goodbye(h: Host, swaps: bool) needs { Js } {
+    if is_gone(h) { return }
+    let all = tree_of(h)
+    if swaps && prepare_event(h, PAGE_SWAP_EVENT, "pageswap") is .Some(e) {
+        note(h, "js.api.pageswap.activation", no_node())
+        send_event(h, e, .Window)
+    }
+    for x in all {
+        if is_gone(x) { continue }
+        set_leaving(x, .Asked)
+        if prepare_with(x, PAGE_TRANSITION_EVENT, "pagehide", Init { bubbles: true, cancelable: true }) is .Some(e) { send_event(x, e, .Window) }
+        set_leaving(x, .Gone)
+        if prepare_with(x, EVENT, "visibilitychange", Init { bubbles: true }) is .Some(e) {
+            if x.page.with({ mut p => p.doc.handle(nt.dom.ROOT) }) is .Some(node) { send_event(x, e, .Node { node }) }
+        }
+    }
+}
+
+/// Whether the first frame of a page is still to come that listens for `pagereveal`.
+fn awaits_reveal(h: Host) -> bool {
+    if h.with_web({ mut w => w.history.revealed }) != .Some(false) || is_worker(h) { return false }
+    let (name, is_shown) = h.page.with({ mut p => (p.names.find("pagereveal") ?? nt.base.Atom.none(), body_of(p.doc).is_some()) }) ?? (nt.base.Atom.none(), false)
+    is_shown && !name.is_none() && h.realm({ mut r => r.events.is_heard(name) }) == .Some(true)
+}
+
+/// Fires `pagereveal` before the first animation frame.
+fn reveal(h: Host) needs { Js } {
+    if h.with_web({ mut w => w.history.revealed }) != .Some(false) { return }
+    if h.page.with({ mut p => body_of(p.doc).is_some() }) != .Some(true) { return }
+    let _ = h.with_web({ mut w => w.history.revealed = true })
+    if prepare_event(h, PAGE_REVEAL_EVENT, "pagereveal") is .Some(e) { send_event(h, e, .Window) }
+}
+
+/// What members of `history` do in a document that no window shows.
+priv fn refuse_gone(op: u32) needs { Js } {
+    let how = match op & ~SETS {
+        HISTORY_LENGTH => "read the 'length' property from"
+        HISTORY_STATE => "read the 'state' property from"
+        SCROLL_RESTORATION if op & SETS != 0 => "set the 'scrollRestoration' property on"
+        SCROLL_RESTORATION => "read the 'scrollRestoration' property from"
+        HISTORY_GO => "execute 'go' on"
+        HISTORY_BACK => "execute 'back' on"
+        HISTORY_FORWARD => "execute 'forward' on"
+        PUSH_STATE => "execute 'pushState' on"
+        _ => "execute 'replaceState' on"
+    }
+    Js.throw_dom("SecurityError", "Failed to $how 'History': May not use a History object associated with a Document that is not fully active")
+}
+
+/// `window.stop()`: gives up on what is on its way, in the document and in its frames.
+fn stop_loading(h: Host) needs { Js } {
+    let _ = h.with_web({ mut w => if w.history.wanted is .Some(n) { if n.delta == 0 { w.history.wanted = .None } } })
+    for x in tree_of(h) {
+        for node in frame_nodes(x) {
+            stop_arriving(x, node)
+            let _ = with_subframe(x, node) { mut f =>
+                f.told = true
+                f.coming = .None
+            }
+        }
+    }
+}

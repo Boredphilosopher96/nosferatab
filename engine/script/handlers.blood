@@ -131,13 +131,31 @@ priv fn body_handler_members(mut out: Vec<Member>) {
     for i in 0..WINDOW_FIRST { if is_in(BODY_HANDLERS, handler_name(i)) { push_handler(mut out, i) } }
 }
 
-/// Where a handler lives: some of those on `<body>` are the window's.
+/// Whether a window shows the node's document, or would once the node is in it. Handlers from attributes
+/// need one: they don't run in templates and in documents that a script made. ScriptState and
+/// `CanExecuteScripts` in Blink's js_event_handler_for_content_attribute.cc.
+priv fn has_window(d: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    if d.node(n).flags & nt.dom.CONNECTED != 0 { return true }
+    let at = n
+    loop {
+        let up = d.node(at).parent
+        if up.is_none() {
+            up = d.host(at)
+            if up.is_none() { return !d.is_inert(at) }
+            if d.kind(at) != .ShadowRoot { return false }
+        }
+        at = up
+    }
+}
+
+/// Where a handler lives: some of those on `<body>` are the window's, or nobody's without a window.
 pub fn handler_target(d: nt.dom.Doc, t: Target, name: view str) -> Target {
     let .Node { node } = t else { return t }
     let .Some(n) = d.resolve(node) else { return t }
     let tag = d.node(n).name
     if tag != nt.base.names.BODY && tag != nt.base.names.FRAMESET || d.kind(n) != .Element || d.node(n).ns != .Html { return t }
-    if is_in(ON_BODY, name) || is_in(BODY_HANDLERS, name) { .Window } else { t }
+    if !is_in(ON_BODY, name) && !is_in(BODY_HANDLERS, name) { return t }
+    if has_window(d, n) { .Window } else { .None }
 }
 
 priv fn find_handler(c: Call, index: u32) -> Option<(Target, nt.base.Atom, Option<Listener>)> {
@@ -154,7 +172,7 @@ priv fn find_handler(c: Call, index: u32) -> Option<(Target, nt.base.Atom, Optio
 priv fn get_handler(c: Call, index: u32) needs { Js } {
     if find_handler(c, index) is .Some(found) {
         if found.2 is .Some(l) {
-            if l.kind == .Handler {
+            if l.kind.is_set() {
                 // One that didn't compile keeps its place only.
                 if l.callback.raw == 0 { Js.ret_null() } else { Js.ret_value(l.callback) }
                 return
@@ -178,18 +196,18 @@ priv fn set_handler(c: Call, index: u32, a: Arg) needs { Js } {
         if a.handle != 0 {
             let callback = Value { raw: a.handle }
             // Frameworks set the same function again on every render.
-            if old is .Some(l) { if l.kind == .Handler && l.callback.raw != 0 && Js.same(l.callback, callback) { return Js.ret_undefined() } }
+            if old is .Some(l) { if l.kind.is_set() && l.callback.raw != 0 && Js.same(l.callback, callback) { return Js.ret_undefined() } }
             let held = if target == c.this.target() { Js.keep_on(Value { raw: c.this.handle }, callback) } else {
                 let owner = wrap_target(c.host, c.world, target)
                 let held = Js.keep_on(owner, callback)
                 Js.drop_value(owner)
                 held
             }
-            put_handler(c.host, target, name, c.world, held, .Handler)
+            put_handler(c.host, target, name, c.world, held, if a.kind == FUNCTION { .Handler } else { .Idle })
         } else if old is .Some(l) {
             let _ = c.host.realm({ mut r => r.events.remove(target, l.id) })
         }
-        if old is .Some(l) { if l.kind == .Handler { Js.drop_value(l.callback) } }
+        if old is .Some(l) { if l.kind.is_set() { Js.drop_value(l.callback) } }
         if target is .Object { object } { web_listeners_changed(c.host, object, Value { raw: c.this.handle }, true) }
     }
     Js.ret_undefined()
@@ -223,6 +241,7 @@ pub fn handler_attribute_changed(h: Host, node: nt.base.NodeRef, attribute: nt.b
             .None => false
         }
         let target = handler_target(p.doc, .Node { node }, name)
+        if target == .None { return .None }
         // Elsewhere than on a body, the window's own handlers are ordinary attributes.
         if target != .Window && is_in(ON_BODY, name) { return .None }
         Option.Some((target, p.names.intern(handled_event(name)), set))
@@ -240,7 +259,7 @@ pub fn handler_attribute_changed(h: Host, node: nt.base.NodeRef, attribute: nt.b
     } else if old is .Some(l) {
         let _ = h.realm({ mut r => r.events.remove(target, l.id) })
     }
-    if old is .Some(l) { if l.kind == .Handler { Js.drop_value(l.callback) } }
+    if old is .Some(l) { if l.kind.is_set() { Js.drop_value(l.callback) } }
 }
 
 /// Elements with a form owner. Others can stand inside a form without it.
@@ -253,9 +272,14 @@ priv const OWNED_BY_FORMS: [nt.base.Atom; 8] = [
 /// first, then its form, then the document. `None` when the attribute is gone or doesn't compile, which is
 /// reported once.
 pub fn compile_attribute(h: Host, hit: Hit, this: Value) -> Option<Value> needs { Js } {
+    if !runs_scripts(h) { return .None }
     let l = hit.listener
     let on_window = hit.target == .Window
     let lender: Option<nt.base.NodeRef> = if on_window { h.realm({ mut r => r.events.window_lender(l.name) }) ?? .None } else { .None }
+    // Without a window it waits, since the node may still move into the page.
+    if hit.target is .Node { node } {
+        if h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { has_window(p.doc, n) } else { false } }) != .Some(true) { return .None }
+    }
     let found = h.page.with() { mut p =>
         let name = "on${lowered(p.names.text(l.name))}"
         if name == "onbeginevent" || name == "onendevent" || name == "onrepeatevent" { name = "${name[..name.len() - 5]}" }
@@ -269,6 +293,8 @@ pub fn compile_attribute(h: Host, hit: Hit, this: Value) -> Option<Value> needs 
         Option.Some((name, text.to_owned(), p.url.href(), p.doc.handle(nt.dom.ROOT), form))
     }
     let .Some(.Some((name, body, url, document, form))) = move found else { return .None }
+    // Nothing else may have run on the page yet.
+    make_ready(h, l.world)
     let scopes: Vec<Value> = []
     if !on_window {
         scopes.push(wrap_node(h.page, l.world, document))

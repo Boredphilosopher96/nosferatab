@@ -18,6 +18,9 @@ const LOCATION_ORIGIN: u32 = 0x5209
 const ASSIGN: u32 = 0x520a
 const REPLACE_URL: u32 = 0x520b
 const RELOAD: u32 = 0x520c
+const ANCESTOR_ORIGINS: u32 = 0x520d
+const STRINGS_LENGTH: u32 = 0x520e
+const STRINGS_ITEM: u32 = 0x520f
 const HISTORY_GET: u32 = 0x5210
 const HISTORY_LENGTH: u32 = 0x5211
 const HISTORY_STATE: u32 = 0x5212
@@ -27,21 +30,18 @@ const HISTORY_FORWARD: u32 = 0x5215
 const PUSH_STATE: u32 = 0x5216
 const REPLACE_STATE: u32 = 0x5217
 const SCROLL_RESTORATION: u32 = 0x5218
+const STRINGS_INDEX: u32 = 0x5219
+const STRINGS_CONTAINS: u32 = 0x521a
+
+/// What a window can show. Other addresses belong to programs outside of the browser.
+priv const SHOWN_SCHEMES: [str; 6] = ["http", "https", "about", "blob", "data", "file"]
 
 /// Chromium keeps this many entries.
 priv const HISTORY_MAX: u64 = 50
 
-/// One entry of the session history. `state` is a copy that belongs to the entry.
-priv struct Entry {
-    url: nt.net.Url
-    state: Value
-    /// Where the window was when the page left the entry, or `None` if that is not known.
-    window: Option<(f64, f64)>
-    /// `history.scrollRestoration` was `manual`.
-    manual_scroll: bool
-}
-
-priv fn Entry.new(move url: nt.net.Url, state: Value) -> Entry { Entry { url: move url, state, window: .None, manual_scroll: false } }
+/// One entry of the session history. `state` is a copy that belongs to the entry, made from `parcel` when a
+/// script first asks. `x` and `y` are how far the window was scrolled when the page left it.
+priv struct Entry { url: nt.net.Url, state: Value = Value { raw: 0 }, parcel: Vec<u8> = [], x: f64 = 0.0, y: f64 = 0.0, manual: bool = false }
 
 /// Another document that the page asked for.
 pub struct Navigation {
@@ -51,27 +51,34 @@ pub struct Navigation {
     /// Not 0 when the page went this far in its history, to an entry of another document. The URL is
     /// then empty.
     pub delta: i32 = 0
+    /// The page that asks, and what the server may learn about it.
+    pub from: nt.net.Url
+    pub policy: nt.net.ReferrerPolicy
+    /// The document that goes was not complete, so its `load` event never comes.
+    pub cuts: bool = false
+    /// The page wants to stay, so somebody has to be asked.
+    pub asks: Parting = .Leaves
     /// Makes it a POST request.
     pub body: Option<FormBody> = .None
-    /// What the `target` attribute of a form says.
-    pub frame: str = ""
 }
 
-/// The entries of one document in the session history. Whoever drives the page keeps those of the
-/// documents before and after.
-pub struct Trail {
-    pub urls: Vec<str>
-    pub at: u64
-    /// How many entries of later documents can still be reached.
-    pub after: u64
+/// What `h` asks for in the simplest case.
+fn navigation(h: Host, url: view str) -> Navigation {
+    let (from, policy) = h.page.with({ mut p => (p.asker(), p.policy) }) ?? (nt.net.Url.blank(), .NoReferrer)
+    Navigation { url: url.to_owned(), replaces: false, reloads: false, delta: 0, from, policy }
 }
 
 pub struct History {
     /// Empty until the page changes something. Then the first entry is the URL it began with.
     priv entries: Vec<Entry>
     priv at: u64
-    /// Of the current entry, and of those that follow it.
-    priv manual_scroll: bool
+    /// Where the window was when the document was left to which this one goes back.
+    priv scroll: Option<(f64, f64)>
+    /// The frames that it had then, for those that the parser finds again.
+    priv frames: Vec<KeptFrame>
+    priv back: Back
+    /// The parser runs, and no script.
+    priv parsing: bool
     /// The document put the window back once. Until then Blink also scrolls to the fragment on the way
     /// back, which can move the focus. `did_restore_from_history`.
     priv has_restored: bool
@@ -79,9 +86,20 @@ pub struct History {
     /// Entries of other documents.
     priv before: u64
     priv after: u64
+    /// Of the outermost page: what the entries of the page and its frames came from, see [[travel]].
+    priv steps: Vec<u32>
+    /// How many of them lead to the current entry.
+    priv step: u64
+    /// Where the calls of `history.go()` lead that wait for their turn.
+    priv heading: Option<i64>
+    pub leaving: Leaving
+    /// `pagereveal` had its turn.
+    pub revealed: bool
+    /// `pageshow` is over.
+    pub shown: bool
 }
 
-pub fn History.new() -> History { History { entries: [], at: 0, manual_scroll: false, has_restored: false, wanted: .None, before: 0, after: 0 } }
+pub fn History.new() -> History { History { entries: [], at: 0, scroll: .None, has_restored: false, frames: [], back: .No, parsing: false, wanted: .None, before: 0, after: 0, steps: [], step: 0, heading: .None, leaving: .No, revealed: false, shown: false } }
 
 /// The document that the page wants to be replaced by, once.
 pub fn take_navigation(h: Host) -> Option<Navigation> {
@@ -89,43 +107,23 @@ pub fn take_navigation(h: Host) -> Option<Navigation> {
     if found is .Some(n) { n } else { .None }
 }
 
-/// The document's own entries. There is always one.
-pub fn trail(h: Host) -> Trail {
-    let now = page_url(h).href()
-    let t = h.with_web() { mut w =>
-        if w.history.entries.is_empty() { return Trail { urls: [now.clone()], at: 0, after: w.history.after } }
-        Trail { urls: [e.url.href() for e in w.history.entries], at: w.history.at, after: w.history.after }
-    }
-    t ?? Trail { urls: [now.clone()], at: 0, after: 0 }
-}
-
-/// Gives a new document its place in the session history. `trail` is from when it was left, and its
-/// states are lost.
-pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64) {
-    let entries: Vec<Entry> = []
-    for url in trail.urls { entries.push(Entry.new(nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), Value { raw: 0 })) }
-    let _ = h.with_web() { mut w =>
-        w.history.before = before
-        w.history.after = after
-        if entries.len() > 1 {
-            w.history.at = trail.at
-            w.history.entries = std.mem.take(mut entries)
-        }
-    }
-}
-
-/// Goes to another entry of the same document.
-pub fn go_within(h: Host, delta: i32) needs { Js, nt.text.Shaper } { traverse(h, delta) }
-
 priv fn location_members() -> Vec<Member> {
     let t: Vec<Member> = []
-    let parts = [("href", HREF), ("protocol", PROTOCOL), ("host", HOST_PORT), ("hostname", HOST_NAME), ("port", PORT), ("pathname", PATH_NAME), ("search", SEARCH), ("hash", HASH)]
-    for (name, op) in parts { gs(mut t, name, "S", op) }
+    g(mut t, "ancestorOrigins", ANCESTOR_ORIGINS)
+    gs(mut t, "href", "S", HREF)
     g(mut t, "origin", LOCATION_ORIGIN)
+    let parts = [("protocol", PROTOCOL), ("host", HOST_PORT), ("hostname", HOST_NAME), ("port", PORT), ("pathname", PATH_NAME), ("search", SEARCH), ("hash", HASH)]
+    for (name, op) in parts { gs(mut t, name, "S", op) }
     m(mut t, "assign", "S", ASSIGN)
-    m(mut t, "replace", "S", REPLACE_URL)
     m(mut t, "reload", "", RELOAD)
+    m(mut t, "replace", "S", REPLACE_URL)
     m(mut t, "toString", "", HREF)
+    t
+}
+
+priv fn string_list_members() -> Vec<Member> {
+    let t = list_members(STRINGS_ITEM, STRINGS_INDEX, STRINGS_LENGTH)
+    m(mut t, "contains", "S", STRINGS_CONTAINS)
     t
 }
 
@@ -148,6 +146,68 @@ priv fn history_members() -> Vec<Member> {
     m(mut t, "pushState", "oS|s", PUSH_STATE)
     m(mut t, "replaceState", "oS|s", REPLACE_STATE)
     t
+}
+
+/// The address as `location` tells it. A document that is out of its window has none.
+priv fn location_url(h: Host) -> nt.net.Url { if is_detached(h) { nt.net.Url.parse("about:blank", .None) ?? nt.net.Url.blank() } else { page_url(h) } }
+
+/// The origins of the documents around this one, from the inside out.
+priv fn ancestor_origins(h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = h
+    while !is_detached(h) && around(at) is .Some(a) {
+        out.push(a.host.page.with({ mut p => shown_origin(p.asker()) }) ?? "null")
+        at = a.host
+    }
+    out
+}
+
+/// An address as the page writes it: from its base, and with a query in its encoding.
+priv fn complete(h: Host, word: view str) -> Option<nt.net.Url> {
+    h.page.with() { mut p =>
+        let made = nt.net.Url.parse(word, .Some(p.base_url.clone()))
+        let .Some(u) = made else { return Option.None }
+        if p.charset is .Utf8 | .Utf16Le | .Utf16Be || !u.is_http() || word.is_ascii() { return Option.Some(u) }
+        let end = word.find("#") ?? word.len()
+        let from = word[0..end].find("?") ?? end
+        if word[from..end].is_ascii() { return Option.Some(u) }
+        let text = word[0..from].clone()
+        for ch in word[from..end].chars() { if ch < 0x80 { std.text.push_char(mut text, ch) } else { push_encoded(mut text, p.charset, ch) } }
+        text.push(word[end..word.len()])
+        nt.net.Url.parse(text, .Some(p.base_url.clone()))
+    } ?? .None
+}
+
+/// A character outside of ASCII as an address has it in an encoding of one byte each. Without a byte it
+/// becomes a character reference, as in Blink's EncodeForSubmission.
+priv fn push_encoded(mut to: str, charset: nt.html.Charset, ch: std.text.Char) {
+    let digits = "0123456789ABCDEF"
+    let code: u32 = ch
+    let wanted = ""
+    std.text.push_char(mut wanted, ch)
+    for b in 0x80u8..=0xffu8 {
+        if nt.html.text_in(charset, [b]) != wanted { continue }
+        to.push("%${digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]}${digits[(b & 15).to_u64()..(b & 15).to_u64() + 1]}")
+        return
+    }
+    to.push("%26%23$code%3B")
+}
+
+/// `location.protocol = …`: `None` when that is no scheme. A page of the web only changes to another of
+/// its kind. After Blink's KURL::SetProtocol.
+priv fn with_protocol(u: nt.net.Url, value: view str) -> Option<nt.net.Url> {
+    let head: str = value[0..value.find(":") ?? value.len()].clone()
+    let word = lowered(head.replace("\t", "").replace("\n", "").replace("\r", ""))
+    if word.is_empty() || !(word.byte(0) >= 'a' && word.byte(0) <= 'z') { return .None }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.') { return .None }
+    }
+    let web = ["http", "https", "ws", "wss", "ftp"]
+    let is_web = is_in(web, word)
+    if is_in(web, u.scheme) != is_web || word == "file" || u.scheme == "file" { return .Some(u.clone()) }
+    if !is_web { return .Some(nt.net.Url { scheme: word, ..u.clone() }) }
+    .Some(with_part(u, PROTOCOL, word) ?? u.clone())
 }
 
 priv fn page_url(h: Host) -> nt.net.Url { h.page.with({ mut p => p.url.clone() }) ?? nt.net.Url.blank() }
@@ -185,62 +245,21 @@ priv fn user_of(u: nt.net.Url) -> (str, str) {
     (name, password)
 }
 
-priv fn escaped(part: str) -> str {
-    part.replace("/", "%2F").replace("?", "%3F").replace("#", "%23").replace("@", "%40").replace(":", "%3A").replace("\\", "%5C")
-}
-
-/// `name:password@`. Escapes what would end a part, and the parser escapes the rest.
-priv fn userinfo(name: str, password: str) -> str {
-    if name.is_empty() && password.is_empty() { return "" }
-    if password.is_empty() { "${escaped(name)}@" } else { "${escaped(name)}:${escaped(password)}@" }
-}
-
-/// `u` with one part replaced, as the setters of KURL do it. A part that can't be used leaves the URL as it
-/// is, and `None` means that the result would be none.
+/// `u` with one part replaced, or `None` when that gives no URL.
 priv fn with_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url> {
-    let special = u.is_special()
-    // Without a host there is no place for these, and a path without segments can't be replaced.
-    if u.opaque && !(op is HREF | PROTOCOL | SEARCH | HASH) { return .Some(u.clone()) }
-    if op is PORT | USER_NAME | PASSWORD && (u.host.is_empty() || u.scheme == "file") { return .Some(u.clone()) }
-    let text = match op {
-        HASH => {
-            let rest = nt.net.Url { fragment: "", ..u.clone() }
-            // The parser would trim a space at the end.
-            return nt.net.Url.parse("#${without_mark(value, "#").replace(" ", "%20")}", .Some(rest))
-        }
-        SEARCH => {
-            // The query is escaped by the rules of the scheme, whatever the rest of the URL is.
-            let alike = if special { "http" } else { "x" }
-            let made = nt.net.Url.parse("$alike://h/?${without_mark(value, "?").replace("#", "%23")}#", .None)?
-            return .Some(nt.net.Url { query: made.query.clone(), ..u.clone() })
-        }
-        PATH_NAME => {
-            let path = value.to_owned().replace("?", "%3F").replace("#", "%23")
-            let slash = if path.starts_with("/") || special && path.starts_with("\\") || path.is_empty() && !u.host.is_empty() { "" } else { "/" }
-            let front = if special || !u.host.is_empty() { "${u.scheme}://${u.credentials}${url_part(u, HOST_PORT)}" } else { "" }
-            "$front$slash$path${u.query}"
-        }
-        PROTOCOL => return with_scheme(u, value[0..value.find(":") ?? value.len()])
-        HOST_NAME => {
-            let host = host_part(value, special)
-            // A colon belongs only into the brackets of an address.
-            if !host.starts_with("[") && host.contains(":") || host.is_empty() && (special && u.scheme != "file" || u.port.is_some()) { return .None }
-            "${u.scheme}://${u.credentials}$host${port_part(u)}${u.path}${u.query}"
-        }
-        HOST_PORT => return with_host(u, host_part(value, special))
-        PORT => {
-            if value.is_empty() { return .Some(nt.net.Url { port: .None, ..u.clone() }) }
-            let port = leading_port(value)
-            if port.is_empty() { return .Some(u.clone()) }
-            "${u.scheme}://${u.credentials}${u.host}:$port${u.path}${u.query}"
-        }
-        USER_NAME => "${u.scheme}://${userinfo(value, user_of(u).1)}${url_part(u, HOST_PORT)}${u.path}${u.query}"
-        PASSWORD => "${u.scheme}://${userinfo(user_of(u).0, value)}${url_part(u, HOST_PORT)}${u.path}${u.query}"
-        _ => value.to_owned()
+    let part: nt.net.UrlPart = match op {
+        HASH => .Fragment
+        SEARCH => .Query
+        PATH_NAME => .Path
+        PROTOCOL => .Protocol
+        HOST_NAME => .HostName
+        HOST_PORT => .Host
+        PORT => .Port
+        USER_NAME => .UserName
+        PASSWORD => .Password
+        _ => { return nt.net.Url.parse(value, .Some(u.clone())) }
     }
-    let made = nt.net.Url.parse(text, .Some(u.clone()))
-    if op != HREF && made is .Some(m) { return .Some(nt.net.Url { fragment: u.fragment.clone(), ..m }) }
-    made
+    u.with(part, value)
 }
 
 /// The same for `a`, `area` and `URL`, where an empty query or fragment leaves no lone mark behind.
@@ -248,179 +267,197 @@ priv fn with_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url>
 priv fn with_link_part(u: nt.net.Url, op: u32, value: view str) -> Option<nt.net.Url> {
     if op == HASH && value.is_empty() { return .Some(nt.net.Url { fragment: "", ..u.clone() }) }
     if op == SEARCH && (value.is_empty() || value == "?") { return .Some(nt.net.Url { query: "", ..u.clone() }) }
-    if op == PROTOCOL { return .Some(with_part(u, op, value) ?? u.clone()) }
     with_part(u, op, value)
 }
 
-/// KURL::SetProtocol. A special scheme stays one, and any other stays another.
-priv fn with_scheme(u: nt.net.Url, name: view str) -> Option<nt.net.Url> {
-    // Whether it is a scheme at all shows when it is parsed as one.
-    let .Some(probe) = nt.net.Url.parse("$name:x", .None) else { return .None }
-    let special = probe.is_special()
-    if special != u.is_special() { return .Some(u.clone()) }
-    if probe.scheme == "file" && u.scheme != "file" && (u.port.is_some() || !u.credentials.is_empty()) { return .Some(u.clone()) }
-    if u.scheme == "file" && u.host.is_empty() { return .Some(u.clone()) }
-    let made = nt.net.Url.parse(nt.net.Url { scheme: probe.scheme.clone(), ..u.clone() }.href(), .None)
-    if made.is_some() { made } else { .Some(u.clone()) }
-}
-
-/// KURL::SetHostAndPort. A bad port counts as none, and the old one stays.
-priv fn with_host(u: nt.net.Url, host: view str) -> Option<nt.net.Url> {
-    let from = if host.starts_with("[") { host.find("]") ?? host.len() } else { 0 }
-    let colon = from
-    while colon < host.len() && host.byte(colon) != ':' { colon += 1 }
-    if colon == 0 && !host.is_empty() { return .Some(u.clone()) }
-    let made = with_part(u, HOST_NAME, host[0..colon])?
-    if colon + 1 >= host.len() || made.scheme == "file" { return .Some(move made) }
-    let port = leading_port(host[colon + 1..])
-    .Some(if port.is_empty() { made } else { with_part(made, PORT, port) ?? made })
-}
-
-/// The part of a host before what would end it. FindHostPart in kurl.cc.
-priv fn host_part(value: view str, special: bool) -> str {
-    let plain = value.to_owned().replace("\t", "").replace("\n", "").replace("\r", "")
-    let end: u64 = 0
-    while end < plain.len() && !(plain.byte(end) is '/' | '?' | '#') && !(special && plain.byte(end) == '\\') { end += 1 }
-    plain[0..end].clone()
-}
-
-/// The digits that the text begins with, if they are a port. ParsePortFromString in kurl.cc.
-priv fn leading_port(value: view str) -> str {
-    let port: u32 = 0
-    let digits: u64 = 0
-    let plain = value.to_owned().replace("\t", "").replace("\n", "").replace("\r", "")
-    for c in std.bytes.of_str(plain) {
-        if !std.text.is_ascii_digit(c) { break }
-        digits += 1
-        port = port * 10 + (c - '0').to_u32()
-        if port > 65535 { return "" }
-    }
-    if digits == 0 { "" } else { "$port" }
-}
-
-priv fn without_mark(value: view str, mark: view str) -> str {
-    if value.starts_with(mark) { value[1..].clone() } else { value.to_owned() }
-}
-
 priv fn location_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, nt.text.Shaper } {
+    if c.op >= HISTORY_LENGTH && c.op != HISTORY_GET && is_gone(c.host) { return refuse_gone(c.op) }
     let word = arg_text(args, 0, text)
     if c.op & SETS != 0 && c.op & ~SETS != SCROLL_RESTORATION {
+        if is_detached(c.host) { return }
         let u = page_url(c.host)
         let op = if c.op & ~SETS == LOCATION_GET { HREF } else { c.op & ~SETS }
-        let base = if op == HREF { c.host.page.with({ mut p => p.base_url.clone() }) ?? u.clone() } else { u.clone() }
-        return match with_part(base, op, word) {
+        let made = match op {
+            HREF => complete(caller_of(c).host, word)
+            PROTOCOL => with_protocol(u, word)
+            // Unlike the one of a link, an empty fragment stays as a `#`, which leads to the top.
+            HASH if word == "" || word == "#" => Option.Some(nt.net.Url { fragment: "#", ..u.clone() })
+            _ => with_part(u, op, word)
+        }
+        return match move made {
             // Setting the same fragment again does nothing. The other parts would load the page anew.
-            .Some(to) => if op != HASH || to.fragment != u.fragment { follow(c.host, move to, false) }
-            .None => if op == HREF { Js.throw_dom("SyntaxError", "'$word' is not a valid URL.") }
+            .Some(to) => if op != HASH || to.fragment != u.fragment && (to.fragment.len() > 1 || u.fragment.len() > 1) { go_as(c, move to, false) }
+            .None => match op {
+                HREF => Js.throw_dom("SyntaxError", "'$word' is not a valid URL.")
+                PROTOCOL => Js.throw_dom("SyntaxError", "'$word' is an invalid protocol.")
+                _ => {}
+            }
         }
     }
     match c.op & ~SETS {
         LOCATION_GET => ret_single(c, if is_worker(c.host) { WORKER_LOCATION } else { LOCATION }, 0)
         HISTORY_GET => ret_single(c, HISTORY, 0)
         ASSIGN | REPLACE_URL => {
-            let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
-            match nt.net.Url.parse(word, .Some(base)) {
-                .Some(to) => follow(c.host, move to, c.op == REPLACE_URL)
+            if is_detached(c.host) { return }
+            match complete(caller_of(c).host, word) {
+                .Some(to) => go_as(c, move to, c.op == REPLACE_URL)
                 .None => Js.throw_dom("SyntaxError", "'$word' is not a valid URL.")
             }
         }
-        RELOAD => want(c.host, Navigation { url: page_url(c.host).href(), replaces: true, reloads: true, delta: 0 })
-        HISTORY_LENGTH => Js.ret_number((c.host.with_web({ mut w => std.num.max(w.history.entries.len(), 1) + w.history.before + w.history.after }) ?? 1).to_f64())
+        RELOAD if is_detached(c.host) => {}
+        ANCESTOR_ORIGINS => ret_single(c, DOM_STRING_LIST, if is_detached(c.host) { 0 } else { 1 })
+        STRINGS_LENGTH => Js.ret_number(if c.this.at == 0 { 0.0 } else { ancestor_origins(c.host).len().to_f64() })
+        STRINGS_ITEM | STRINGS_INDEX => {
+            let all = if c.this.at == 0 { [] } else { ancestor_origins(c.host) }
+            let at = arg(args, 0).number
+            if at >= 0.0 && at < all.len().to_f64() { Js.ret_text(all[at.to_u64()]) } else if c.op == STRINGS_INDEX { Js.ret_missing() } else { Js.ret_null() }
+        }
+        STRINGS_CONTAINS => Js.ret_bool(c.this.at != 0 && ancestor_origins(c.host).contains(word))
+        RELOAD => want(c.host, Navigation { replaces: true, reloads: true, ..navigation(c.host, page_url(c.host).href()) })
+        HISTORY_LENGTH => Js.ret_number((topmost(c.host).with_web({ mut w => w.history.steps.len() + 1 + w.history.before + w.history.after }) ?? 1).to_f64())
         HISTORY_STATE => {
-            let v = c.host.with_web({ mut w => if w.history.entries.is_empty() { Value { raw: 0 } } else { w.history.entries[w.history.at].state } })
-            if v is .Some(state) { if state.raw != 0 { return Js.ret_value(state) } }
-            Js.ret_null()
+            let state = current_state(c.host)
+            if state.raw != 0 { Js.ret_value(state) } else { Js.ret_null() }
         }
         SCROLL_RESTORATION => {
             if c.op & SETS == 0 {
-                return Js.ret_text(if c.host.with_web({ mut w => w.history.manual_scroll }) == .Some(true) { "manual" } else { "auto" })
+                return Js.ret_text(if scrolls_by_hand(c.host) { "manual" } else { "auto" })
             }
-            if word == "manual" || word == "auto" { let _ = c.host.with_web({ mut w => w.history.manual_scroll = word == "manual" }) }
+            if word == "manual" || word == "auto" {
+                begin_entries(c.host)
+                let _ = c.host.with_web({ mut w => w.history.entries[w.history.at].manual = word == "manual" })
+            }
         }
         HISTORY_GO => {
             let delta = to_long(arg(args, 0).number)
-            if delta == 0 { return want(c.host, Navigation { url: page_url(c.host).href(), replaces: true, reloads: true, delta: 0 }) }
-            queue(c.host, .Web { job: .Traverse { delta } })
+            if delta == 0 { return want(c.host, Navigation { replaces: true, reloads: true, ..navigation(c.host, page_url(c.host).href()) }) }
+            head_for(c.host, delta)
         }
-        HISTORY_BACK => queue(c.host, .Web { job: .Traverse { delta: -1 } })
-        HISTORY_FORWARD => queue(c.host, .Web { job: .Traverse { delta: 1 } })
+        HISTORY_BACK => head_for(c.host, -1)
+        HISTORY_FORWARD => head_for(c.host, 1)
         PUSH_STATE | REPLACE_STATE => change_state(c, args, text)
-        HREF | PROTOCOL | HOST_PORT | HOST_NAME | PORT | PATH_NAME | SEARCH | HASH | LOCATION_ORIGIN => Js.ret_text(url_part(page_url(c.host), c.op))
+        // Chromium's `location` keeps name and password to itself, though `document.URL` doesn't.
+        HREF => Js.ret_text(location_url(c.host).shown())
+        PROTOCOL | HOST_PORT | HOST_NAME | PORT | PATH_NAME | SEARCH | HASH | LOCATION_ORIGIN => Js.ret_text(url_part(location_url(c.host), c.op))
         _ => Js.throw_type("Illegal invocation")
     }
 }
 
-/// Records that the page asked for another document.
-priv fn want(h: Host, move n: Navigation) {
+/// Follows `to` for the script that made the call, which can be one of another frame.
+priv fn go_as(c: Call, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } {
+    let caller = caller_of(c).host
+    if !may_navigate(caller, c.host) { return throw_kept(to) }
+    if caller.group == c.host.group || to.scheme == "javascript" || is_within(c.host, to) { return follow(c.host, move to, replaces) }
+    want(c.host, Navigation { replaces: replaces || is_early(c.host), ..navigation(caller, to.href()) })
+}
+priv fn base_in(h: Host) -> nt.net.Url { h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank() }
+
+/// `history.go()`. Counts from where the calls before it lead, whatever happens until it is its turn.
+priv fn head_for(h: Host, delta: i32) {
+    let to = topmost(h).with_web() { mut w =>
+        let to = (w.history.heading ?? w.history.step.to_i64()) + delta.to_i64()
+        w.history.heading = .Some(to)
+        to
+    } ?? 0
+    queue(h, .Web { job: .Traverse { to } })
+}
+
+priv fn throw_kept(to: nt.net.Url) needs { Js } {
+    Js.throw_dom("SecurityError", "The current window does not have permission to navigate the target frame to '${to.href()}'.")
+}
+
+priv fn phase_of(h: Host) -> LoadPhase { h.realm({ mut r => r.loader.phase }) ?? .Idle }
+
+/// Records that the page asked for another document, once `beforeunload` had its say.
+priv fn want(h: Host, move n: Navigation) needs { Js } {
+    if is_leaving(h) { return }
+    n.asks = ask_to_leave(h)
+    if is_leaving(h) { return }
+    n.cuts = phase_of(h) != .Done
     let slot = Option.Some(move n)
     let _ = h.with_web() { mut w => w.history.wanted = std.mem.replace(mut slot, .None) }
 }
 
 /// Follows `to` inside the document when only the fragment differs. Other documents are for the
 /// driver to load.
-pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } {
-    if to.scheme == "javascript" {
-        let source = ""
-        std.enc.push_percent_decode_lossy(mut source, to.href()["javascript:".len()..])
-        return queue(h, .Web { job: .UrlScript { source } })
-    }
+pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } { follow_as(h, move to, replaces, .None) }
+
+/// The same for a link with its own referrer policy.
+fn follow_as(h: Host, move to: nt.net.Url, replaces: bool, policy: Option<nt.net.ReferrerPolicy>) needs { Js, nt.text.Shaper } {
     let from = page_url(h)
+    let is_link = policy.is_some()
     if to.fragment.is_empty() || to.without_fragment() != from.without_fragment() {
+        if to.scheme == "javascript" { return queue_script_url(h, .None, to) }
         // A page can't show local files or a page of its own making under the user's eyes: Blink's
         // SecurityOrigin::CanDisplay and the block of top-level data URLs.
-        if to.scheme == "data" || to.scheme == "file" && from.scheme != "file" { return note(h, "navigate.blocked", no_node()) }
-        return want(h, Navigation { url: to.href(), replaces, reloads: false, delta: 0 })
+        if !is_in(SHOWN_SCHEMES, to.scheme) || to.scheme == "data" && around(h).is_none() || to.scheme == "file" && from.scheme != "file" { return note(h, "navigate.blocked", no_node()) }
+        let made = navigation(h, to.href())
+        return want(h, Navigation { replaces: replaces || is_first_document(h) || !is_link && is_early(h), policy: policy ?? made.policy, ..made })
     }
     let same = to.fragment == from.fragment
     let new_hash = to.href()
-    let old = record(h, move to, Value { raw: 0 }, replaces || same)
+    let old = record(h, move to, Value { raw: 0 }, [], replaces || same || is_first_document(h) || !is_link && is_early(h))
     drop_states(old)
     fire_pop_state(h)
     go_to_fragment(h, true)
     if !same { queue(h, .Web { job: .HashChange { from: from.href(), to: new_hash } }) }
 }
 
-/// Runs the script of a `javascript:` URL. Its result, when that is text, would be the next document.
-fn run_url_script(h: Host, source: str) needs { Js } {
-    let world = main_world(h)
-    let .Some(got) = run_script(h, world, source, page_url(h).href(), 1) else { return }
-    defer Js.drop_value(got)
-    let nothing = Js.undefined()
-    let is_nothing = Js.same(got, nothing)
-    Js.drop_value(nothing)
-    if is_nothing { return }
-    let is_text = try {
-        let ask = Js.run(world, "v => { if (typeof v != 'string') throw 0 }", "", 1)?
-        defer Js.drop_value(ask)
-        Js.drop_value(Js.call(world, ask, got, [got])?)
-        true
-    } catch { Exception { value, .. } => {
-        Js.drop_value(value)
-        false
-    } }
-    if is_text { note(h, "navigate.javascript-text", no_node()) }
+/// A document whose own scripts send the user on before it is complete leaves no entry, and neither does
+/// the empty one that a frame begins with.
+fn is_early(h: Host) -> bool {
+    if is_first_document(h) { return true }
+    phase_of(h) != .Idle && h.with_web({ mut w => w.reached.at[5] == 0.0 || !w.history.shown }) == .Some(true) && !is_activated(h)
 }
+
+/// Makes sure that the current entry exists, which carries what is about to be set.
+priv fn begin_entries(h: Host) {
+    let url = page_url(h)
+    let _ = h.with_web({ mut w => if w.history.entries.is_empty() { w.history.entries.push(Entry { url: url.clone() }) } })
+}
+
+/// `history.state`, which the entry holds. 0 for `null`.
+priv fn current_state(h: Host) -> Value needs { Js } {
+    let (state, parcel) = h.with_web() { mut w =>
+        if w.history.entries.is_empty() { return (Value { raw: 0 }, Vec.new<u8>()) }
+        let e = w.history.entries[w.history.at]
+        (e.state, if e.state.raw == 0 { e.parcel.clone() } else { [] })
+    } ?? (Value { raw: 0 }, Vec.new<u8>())
+    if parcel.is_empty() { return state }
+    match try Js.unpack(main_world(h), Js.packet_of(parcel), []) {
+        .Ok(made) => {
+            let _ = h.with_web({ mut w => w.history.entries[w.history.at].state = made })
+            made
+        }
+        .Err(e) => {
+            Js.drop_value(e.value)
+            Value { raw: 0 }
+        }
+    }
+}
+
+/// `history.scrollRestoration == 'manual'`.
+priv fn scrolls_by_hand(h: Host) -> bool { h.with_web({ mut w => !w.history.entries.is_empty() && w.history.entries[w.history.at].manual }) == .Some(true) }
 
 /// Makes `to` the page's URL, in a new entry or in the current one. Answers with the states that
 /// nothing refers to any more.
-priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Vec<Value> {
-    let from = page_url(h)
+priv fn record(h: Host, move to: nt.net.Url, state: Value, move parcel: Vec<u8>, replaces: bool) -> Vec<Value> {
+    begin_entries(h)
     show_url(h, to)
-    let window = window_place(h)
-    let slot = Option.Some(Entry.new(move to, state))
-    h.with_web() { mut w =>
+    let slot = Option.Some(Entry { url: move to, state, parcel: move parcel })
+    let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
+    let gone = h.with_web() { mut w =>
         let gone: Vec<Value> = []
         let .Some(entry) = std.mem.replace(mut slot, .None) else { return gone }
-        let s = w.history.entries.len()
-        if s == 0 { w.history.entries.push(Entry.new(from.clone(), Value { raw: 0 })) }
+        entry.manual = w.history.entries[w.history.at].manual
         if replaces {
             gone.push(w.history.entries[w.history.at].state)
             w.history.entries[w.history.at] = entry
             return gone
         }
-        leave_entry(mut w.history, window)
+        w.history.entries[w.history.at].x = window.x
+        w.history.entries[w.history.at].y = window.y
         // A new entry cuts off the ones ahead.
-        w.history.after = 0
         for i in w.history.at + 1..w.history.entries.len() { gone.push(w.history.entries[i].state) }
         w.history.entries.truncate(w.history.at + 1)
         w.history.entries.push(entry)
@@ -430,6 +467,8 @@ priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Ve
         w.history.at = w.history.entries.len() - 1
         gone
     } ?? []
+    if !replaces { add_step(h) }
+    gone
 }
 
 /// The states of a document that goes away, which its history still holds.
@@ -448,78 +487,72 @@ priv fn show_url(h: Host, to: nt.net.Url) {
     }
 }
 
-/// Where the window is, for the entry that the page leaves. FrameLoader::SaveScrollState.
-priv fn window_place(h: Host) -> Option<(f64, f64)> {
-    let at = h.page.with({ mut p => p.window() })?
-    .Some((at.x, at.y))
-}
-
-priv fn leave_entry(mut history: History, window: Option<(f64, f64)>) {
-    history.entries[history.at].window = window
-    history.entries[history.at].manual_scroll = history.manual_scroll
-}
-
 /// CanChangeToUrlForHistoryApi of core/frame/history_util.cc.
 priv fn may_show(from: nt.net.Url, to: nt.net.Url) -> bool {
     if from.scheme != to.scheme || from.host != to.host || from.port != to.port || from.credentials != to.credentials { return false }
     let is_web = from.has_host && from.scheme != "file"
-    is_web || from.path == to.path
+    is_web || from.path == to.path && from.query == to.query
 }
 
 priv fn change_state(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
     let given = own_arg(arg(args, 0), text)
-    let copy = clone_value(c, given, Arg.undefined())
+    let packed: Result<Packet, Exception> = try Js.pack(c.world, given, [])
     Js.drop_value(given)
-    let .Some(state) = copy else { return }
+    let parcel: Vec<u8> = []
+    match move packed {
+        .Ok(p) => {
+            // What bytes can't hold, such as a `Blob`, is there until the document goes.
+            if !Js.packet_bytes(p, mut parcel) { let _ = c.host.page.with({ mut q => q.ledger.note(.Script, .Behavior, "history.state-of-blobs", nt.dom.ROOT) }) }
+            Js.drop_packet(p)
+        }
+        .Err(e) => { return rethrow(move e) }
+    }
     let from = page_url(c.host)
     let to = from.clone()
     if arg(args, 2).kind == TEXT {
         let word = arg_text(args, 2, text)
         let base = c.host.page.with({ mut p => p.base_url.clone() }) ?? from.clone()
-        let parsed = nt.net.Url.parse(word, .Some(base))
+        // An empty address is that of the document, whatever `<base>` says.
+        let parsed = if word.is_empty() { Option.Some(from.clone()) } else { nt.net.Url.parse(word, .Some(base)) }
         let is_allowed = if parsed is .Some(u) {
             to = u.clone()
             may_show(from, to)
         } else { false }
         if !is_allowed {
-            Js.drop_value(state)
             let shown = if parsed.is_some() { to.href() } else { word.to_owned() }
-            return Js.throw_dom("SecurityError", "A history state object with URL '$shown' cannot be created in a document with origin '${origin_of(from)}' and URL '${from.href()}'.")
+            return Js.throw_dom("SecurityError", "A history state object with URL '$shown' cannot be created in a document with origin '${c.host.page.with({ mut p => origin_of(p.asker()) }) ?? "null"}' and URL '${from.href()}'.")
         }
     }
-    drop_states(record(c.host, move to, state, c.op == REPLACE_STATE))
+    drop_states(record(c.host, move to, Value { raw: 0 }, move parcel, c.op == REPLACE_STATE || is_first_document(c.host)))
 }
 
-/// Goes to another entry. One of another document is for the driver to load.
-priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
+/// Goes to another entry of the document itself. False when it has none there.
+priv fn traverse_own(h: Host, delta: i64) -> bool needs { Js, nt.text.Shaper } {
     let from = page_url(h)
-    let window = window_place(h)
+    let window = h.page.with({ mut p => p.window() }) ?? nt.page.CssRect.zero()
     let to = h.with_web() { mut w =>
-        let at = w.history.at.to_i64() + delta.to_i64()
-        let last = std.num.max(w.history.entries.len(), 1).to_i64() - 1
-        if at < 0 || at > last {
-            let there = if at < 0 { -at <= w.history.before.to_i64() } else { at - last <= w.history.after.to_i64() }
-            if there { w.history.wanted = .Some(Navigation { url: "", replaces: false, reloads: false, delta }) }
-            return Option.None
-        }
-        if w.history.entries.is_empty() { return Option.None }
-        leave_entry(mut w.history, window)
+        let at = w.history.at.to_i64() + delta
+        if at < 0 || at >= w.history.entries.len().to_i64() { return Option.None }
+        w.history.entries[w.history.at].x = window.x
+        w.history.entries[w.history.at].y = window.y
         w.history.at = at.to_u64()
-        let now = w.history.at
-        w.history.manual_scroll = w.history.entries[now].manual_scroll
-        Option.Some((w.history.entries[now].url.clone(), w.history.entries[now].window, w.history.manual_scroll, std.mem.replace(mut w.history.has_restored, true)))
+        // Going back wins over a document that was asked for before.
+        if w.history.wanted is .Some(n) { if n.delta == 0 { w.history.wanted = .None } }
+        let e = w.history.entries[w.history.at]
+        Option.Some((e.url.clone(), e.x, e.y, std.mem.replace(mut w.history.has_restored, true)))
     }
-    let .Some(.Some(found)) = to else { return }
-    let (url, place, manual, has_restored) = found
+    let .Some(.Some((url, x, y, has_restored))) = to else { return false }
     show_url(h, url)
     fire_pop_state(h)
-    go_to_fragment(h, !manual && !has_restored)
-    if !manual && place is .Some(at) { let _ = h.page.with({ mut p => p.restore_window(at.0, at.1) }) }
+    let restores = !scrolls_by_hand(h)
+    go_to_fragment(h, restores && !has_restored)
+    if restores { let _ = h.page.with({ mut p => p.restore_window(x, y) }) }
     if from.fragment != url.fragment && from.without_fragment() == url.without_fragment() { fire_hash_change(h, from.href(), url.href()) }
+    true
 }
 
 priv fn fire_pop_state(h: Host) needs { Js } {
-    let state = h.with_web({ mut w => if w.history.entries.is_empty() { Value { raw: 0 } } else { w.history.entries[w.history.at].state } }) ?? Value { raw: 0 }
+    let state = current_state(h)
     let .Some(e) = prepare_event(h, POP_STATE_EVENT, "popstate") else { return }
     if state.raw != 0 { hold_field(h, e, POP_STATE_EVENT, "state", state) }
     send_event(h, e, .Window)

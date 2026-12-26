@@ -9,6 +9,8 @@ priv struct Tab {
     news: Vec<Change>
     /// Something happened that a script may wait for, see [[Store.take_wake]].
     woken: bool
+    /// Whom to call then. The number means something to `nt.net` only.
+    home: u64
 }
 
 /// `None` for the key means that all is gone.
@@ -32,14 +34,21 @@ pub struct Store {
     library: Library
     /// First come, first served.
     locks: Vec<Lock>
+    /// The thread of the pages, once a worker has one of its own.
+    home: u64
+    calls: Vec<u64>
+    last_worker: u32
     /// Goes up with each change that a profile should save.
     pub version: u64
 }
 
+/// Workers have numbers from here on. They see databases, but no `localStorage`.
+priv const WORKER_TABS: u32 = 0x8000_0000
+
 /// More news than this means that a page isn't running. It then misses the oldest.
 priv const MAX_NEWS: u64 = 10_000
 
-pub fn Store.new(key: std.crypto.SipKey) -> Store { Store { key, places: [], tabs: [], library: Library.new(), locks: [], version: 0 } }
+pub fn Store.new(key: std.crypto.SipKey) -> Store { Store { key, places: [], tabs: [], library: Library.new(), locks: [], home: 0, calls: [], last_worker: WORKER_TABS, version: 0 } }
 
 /// A document of `origin` is now in the tab. Its number is not 0.
 pub fn Store.enter(mut s: Store, tab: u32, origin: view str) {
@@ -52,7 +61,19 @@ pub fn Store.enter(mut s: Store, tab: u32, origin: view str) {
             return
         }
     }
-    s.tabs.push(Tab { id: tab, origin: origin.to_owned(), news: [], woken: false })
+    s.tabs.push(Tab { id: tab, origin: origin.to_owned(), news: [], woken: false, home: s.home })
+}
+
+/// Gives a worker a number of its own. `home` and `own` say whom to call when something happens that the
+/// pages or the worker may wait for, or are 0 when all of them share a thread.
+pub fn Store.enter_worker(mut s: Store, origin: view str, home: u64, own: u64) -> u32 {
+    s.last_worker = s.last_worker.wrapping_add(1) | WORKER_TABS
+    if home != own && s.home == 0 {
+        s.home = home
+        for i in 0..s.tabs.len() { s.tabs[i].home = home }
+    }
+    s.tabs.push(Tab { id: s.last_worker, origin: origin.to_owned(), news: [], woken: false, home: own })
+    s.last_worker
 }
 
 /// The tab is closed, and its `sessionStorage` with it.
@@ -62,6 +83,19 @@ pub fn Store.close_tab(mut s: Store, tab: u32) {
     s.tabs.retain({ t => t.id != tab })
     for i in 0..s.places.len() {
         if s.places[i].tab == tab && tab != 0 { s.places[i] = Place { origin: "", tab: 0, area: Area.new(s.key), saved: 0 } }
+    }
+}
+
+/// Gives a new tab a copy of the `sessionStorage` of the one that opened it.
+pub fn Store.copy_session(mut s: Store, from: u32, to: u32) {
+    for i in 0..s.places.len() {
+        if from == 0 || s.places[i].tab != from { continue }
+        let origin = s.places[i].origin.clone()
+        let place = s.place(origin, to).to_u64()
+        for k in s.places[i].area.items.keys() {
+            let v = (s.places[i].area.items.get_view_str(k) ?? "").to_owned()
+            let _ = s.places[place].area.set(k, v)
+        }
     }
 }
 
@@ -99,7 +133,7 @@ pub fn Store.is_shared(s: Store, place: u32, from: u32) -> bool {
     let p = s.places[place.to_u64()]
     // `sessionStorage` has one page.
     if p.tab != 0 { return false }
-    for t in s.tabs { if t.id != from && t.origin == p.origin { return true } }
+    for t in s.tabs { if t.id != from && t.id < WORKER_TABS && t.origin == p.origin { return true } }
     false
 }
 
@@ -107,7 +141,7 @@ pub fn Store.is_shared(s: Store, place: u32, from: u32) -> bool {
 pub fn Store.tell(mut s: Store, place: u32, from: u32, change: Change) {
     let origin = s.places[place.to_u64()].origin.clone()
     for i in 0..s.tabs.len() {
-        if s.tabs[i].id == from || s.tabs[i].origin != origin { continue }
+        if s.tabs[i].id == from || s.tabs[i].id >= WORKER_TABS || s.tabs[i].origin != origin { continue }
         if s.tabs[i].news.len() >= MAX_NEWS { let _ = try s.tabs[i].news.remove(0) }
         s.tabs[i].news.push(change.clone())
     }
@@ -124,4 +158,13 @@ pub fn Store.take_wake(mut s: Store, tab: u32) -> bool {
     false
 }
 
-fn Store.wake(mut s: Store) { for i in 0..s.tabs.len() { s.tabs[i].woken = true } }
+fn Store.wake(mut s: Store) {
+    for i in 0..s.tabs.len() {
+        s.tabs[i].woken = true
+        let home = s.tabs[i].home
+        if home != 0 && !s.calls.contains(home) { s.calls.push(home) }
+    }
+}
+
+/// Whom to call now, because they may sleep while something here is ready for them.
+pub fn Store.take_calls(mut s: Store) -> Vec<u64> { std.mem.take(mut s.calls) }

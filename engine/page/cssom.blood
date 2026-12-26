@@ -83,7 +83,7 @@ priv fn Cssom.add_sheet(mut o: Cssom, move row: SheetRow) -> u32 {
     (o.sheets.len() - 1).to_u32()
 }
 
-priv fn Cssom.add_rule(mut o: Cssom, sheet: u32, parent: u32, kind: nt.css.RuleKind, move text: str) -> u32 {
+fn Cssom.add_rule(mut o: Cssom, sheet: u32, parent: u32, kind: nt.css.RuleKind, move text: str) -> u32 {
     let row = RuleRow {
         sheet, parent, kind, text: move text, head: "", decls: "", set: .None, rules: [], has_block: true, is_open: false, is_gone: false, is_seen: false
     }
@@ -103,14 +103,21 @@ pub fn Cssom.make_sheet(mut o: Cssom, url: view str, media: view str, disabled: 
     })
 }
 
-/// The element's sheet is another one now, or none. Scripts keep the old one, which styles nothing.
-pub fn Cssom.forget(mut o: Cssom, owner: nt.base.NodeId) {
+/// The element's sheet is another one now, or none. A sheet that a script has keeps its rules, whose text
+/// goes with the cascade's copy.
+fn Page.forget_sheet(mut p: Page, owner: nt.base.NodeId) {
+    let id = p.cssom.by_owner.get(owner.raw) ?? NO_ROW
+    if id != NO_ROW && p.cssom.sheets[id.to_u64()].is_seen { split_sheet(mut p, id) }
+    p.cssom.forget(owner)
+}
+
+/// Scripts keep the old sheet, which styles nothing.
+priv fn Cssom.forget(mut o: Cssom, owner: nt.base.NodeId) {
     let id = o.by_owner.get(owner.raw) ?? NO_ROW
     if id == NO_ROW { return }
     let _ = o.by_owner.remove(owner.raw)
     let nobody = nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     o.sheets[id.to_u64()].owner = nobody
-    // Its text went with the cascade's copy.
     o.sheets[id.to_u64()].is_split = true
     o.sheets[id.to_u64()].is_stale = false
     o.free_sheet(id)
@@ -121,7 +128,7 @@ pub fn Page.sheet_of(mut p: Page, owner: nt.base.NodeId) -> Option<u32> {
     p.settle()
     let old = p.cssom.by_owner.get(owner.raw) ?? NO_ROW
     if old != NO_ROW { return .Some(old) }
-    read_sheets(mut p)
+    p.read_sheets()
     let .Some((url, media)) = p.styles.sheet_source(owner) else { return .None }
     let id = p.cssom.add_sheet(SheetRow {
         owner: p.doc.handle(owner), url: move url, media: move media, disabled: false, made: false, rules: [], is_split: false, is_live: true, is_seen: false, is_stale: false, adopters: 0, is_placed: false
@@ -161,7 +168,7 @@ priv fn split_sheet(mut p: Page, id: u32) {
         while i < sheet.rules.len() {
             let r = sheet.rules[i]
             let start = r.start.to_u64()
-            if whole_rule(sheet.text[start..]) is .Some(part) { found.push((r.kind, move part.text)) }
+            if stands(sheet, i) && whole_rule(sheet.text[start..]) is .Some(part) { found.push((r.kind, move part.text)) }
             i = r.end.to_u64()
         }
     }
@@ -170,11 +177,26 @@ priv fn split_sheet(mut p: Page, id: u32) {
     p.cssom.sheets[id.to_u64()].rules = move rows
 }
 
+/// Whether a rule that the parser took is in the lists of rules: an `@property` rule needs valid descriptors.
+priv fn stands(sheet: nt.css.Sheet, i: u64) -> bool {
+    sheet.rules[i].kind != .Property || nt.style.described(sheet, i.to_u32()).is_some()
+}
+
+/// What an `@property` rule that scripts look at says.
+pub fn Page.property_rule(mut p: Page, id: u32) -> Option<nt.style.Described> {
+    p.open_rule(id)
+    let r = p.cssom.rules[id.to_u64()]
+    let whole = "${r.head}{${r.decls}}"
+    let sheet = nt.css.Sheet.parse(mut p.names, move whole, nt.css.Options {})
+    if sheet.rules.is_empty() { return .None }
+    nt.style.described(sheet, 0)
+}
+
 priv struct RulePart { text: str, len: u64 }
 
 /// The one rule that `text` starts with, closed where the source ends too early. `None` when closing
 /// it doesn't work, as after a comment without an end.
-priv fn whole_rule(text: view str) -> Option<RulePart> {
+fn whole_rule(text: view str) -> Option<RulePart> {
     let part = measure(text)
     if part.closers.len() == 0 { return .Some(RulePart { text: text[0..part.len].clone(), len: part.len }) }
     let closed = "${text[0..part.len]}${part.closers}"
@@ -280,14 +302,17 @@ pub fn Page.open_rule(mut p: Page, id: u32) {
     while i < r.end.to_u64() {
         let x = sheet.rules[i]
         if first == sheet.text.len() { first = x.start.to_u64() }
-        if x.kind == .NestedDecls {
+        // In `@page` they belong to the rule itself.
+        if x.kind == .NestedDecls && r.kind == .Page { p.cssom.rules[at].decls.push(" ${decls_text(sheet, x.decls)}") }
+        else if x.kind == .NestedDecls {
             kids.push(p.cssom.add_rule(p.cssom.rules[at].sheet, id, x.kind, decls_text(sheet, x.decls)))
-        } else if whole_rule(sheet.text[x.start.to_u64()..]) is .Some(part) {
+        } else if stands(sheet, i) && whole_rule(sheet.text[x.start.to_u64()..]) is .Some(part) {
             kids.push(p.cssom.add_rule(p.cssom.rules[at].sheet, id, x.kind, move part.text))
         }
         i = x.end.to_u64()
     }
-    p.cssom.rules[at].decls = decls_text(sheet, r.decls)
+    let late = std.mem.take(mut p.cssom.rules[at].decls)
+    p.cssom.rules[at].decls = if r.kind == .FontFeatureValues { nt.css.feature_values_text(text[brace + 1..]) } else { "${decls_text(sheet, r.decls)}$late" }
     p.cssom.rules[at].rules = move kids
 }
 
@@ -485,7 +510,7 @@ priv fn read_one(mut p: Page, parent: u32, text: view str) -> Option<(nt.css.Rul
     let whole = if frame.is_empty() { part.text.clone() } else { "$frame${part.text}}" }
     let parsed = nt.css.Sheet.parse(mut p.names, move whole, nt.css.Options {})
     let me: u64 = if frame.is_empty() { 0 } else { 1 }
-    if parsed.rules.len() <= me || parsed.rules[me].end.to_u64() != parsed.rules.len() { return .None }
+    if parsed.rules.len() <= me || parsed.rules[me].end.to_u64() != parsed.rules.len() || !stands(parsed, me) { return .None }
     .Some((parsed.rules[me].kind, move part.text))
 }
 
@@ -497,7 +522,7 @@ priv fn read_declarations(mut p: Page, parent: u32, text: view str) -> Option<st
     let all = parsed.rules[2].decls
     for i in all.start.to_u64()..all.end.to_u64() {
         let d = parsed.decls[i]
-        if d.is_custom() || nt.css.supports(d.prop, parsed.text, d.value) { return .Some(decls_text(parsed, all)) }
+        if d.is_custom() || nt.css.supports(d.prop, parsed.text, d.value, d.flags & nt.css.ALIAS != 0) { return .Some(decls_text(parsed, all)) }
     }
     .None
 }
@@ -529,7 +554,7 @@ pub fn Page.replace_rules(mut p: Page, id: u32, text: view str) {
 }
 
 /// A rule left its sheet. Its row stays while a script has an object for it or for one inside.
-priv fn Cssom.take_out(mut o: Cssom, id: u32) {
+fn Cssom.take_out(mut o: Cssom, id: u32) {
     let at = id.to_u64()
     o.rules[at].is_gone = true
     o.rules[at].parent = NO_ROW

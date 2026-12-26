@@ -141,6 +141,36 @@ Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One wit
 100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
 
+### What happens when a page opens a page?
+
+`window.open`, a link with a `target` or a form makes a page in the same context, so in the same lane,
+the same `nt.driver.Browser` and the same isolate. Three things follow from that:
+
+- **Who numbers it?** Drivers number the pages that they make, and nobody can ask them in the middle of
+  a script. So each context has 16,384 numbers of its own above `0x8000_0000` (`own_pages` in
+  `app/lane.blood`), and the browser tells the front end about the new page with the event `Opened`.
+  Agents count their pages in the order in which they see them, so there it simply takes the next number.
+- **When may it run?** At once for an agent. For a CDP client the page is `held`: it loads nothing until
+  the command `Release` comes, which the server sends when every session that waits for the debugger has
+  let go. Routes and init scripts are in place by then.
+- **What do two windows see of each other?** They share one table, `nt.script.Windows`: names, openers,
+  origins and storage. A window of another page is an object with the interface `OtherWindow`, which looks
+  up each global in the other page's own context, or refuses if the origins differ. Nobody holds the table
+  while a script runs, and microtasks wait until no script of any page is on the stack.
+
+A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
+
+### Where do downloads go?
+
+An answer that Chromium would save (`nt.net.Head.is_file`) turns into a stream as soon as its headers are
+here, however large it is. It leaves its page and becomes a `Download` of the `Browser`, which writes the
+pieces as they come and goes on when the page closes. Links with `download` start such a request themselves.
+
+**A page chooses the name, the driver chooses the folder.** `nt.net.file_name` cuts everything out of the
+name that could lead elsewhere, by Chromium's rules, and the file is called by a random number until it is
+complete. Without `Browser.setDownloadBehavior` nothing is written: the driver hears of the download, and that
+it was canceled.
+
 ### Who waits for the drivers?
 
 **Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every
@@ -164,6 +194,19 @@ waking it would cost every command two changes of thread. With one lane it naps 
 could take a command earlier. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
 crash their pages or close them half way, over a socket and over the pipes of Playwright.
 
+**What does `alert` do to a lane?** It has to stop the script in the middle, with V8 and the context's
+room taken. So the lane waits right there (`app/desk.blood`): it hands the hub all the page has told so
+far, with the dialog last, and sleeps without a lock. Another thread at the door brings the answer. If a
+driver closes the page or goes away, the protocol's state cancels the dialog, so the lane needs to know
+of only one way to wake up. The browser's own end is the other. What came for the lane meanwhile keeps its
+order and is done afterwards. The wait doesn't count for the script's time limit.
+
+While a dialog is open, **the other contexts of its lane wait too**. New ones go to other lanes. In
+Chromium they would go on. Once every lane waits at a dialog, new contexts wait as well. A driver's test that answers its dialogs doesn't notice, and one that opens a
+dialog in one context to work in an older one can hang, if they share a lane. `beforeunload` holds up only
+its page, since no script waits for that answer. Without a driver that has the `Page` domain on, and over
+MCP, dialogs close at once and the page's log has their text.
+
 **Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
 50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
 holds no lock, so ten pages take as long as one while there are cores.
@@ -177,6 +220,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
 | Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
+| Opens a dialog | Its script waits for the driver, or not at all when none listens | Wait, as above |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
 | Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
 
@@ -261,7 +305,7 @@ price is that the `Date` of a page that nobody uses falls behind the wall clock 
 use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
 "the page has settled" must mean that its workers are done, too.
 
-So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+So a worker shares no objects with its page. It has a global scope, an event loop, timers and requests of
 its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
 it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
 handle, no object number and no node:
@@ -313,6 +357,9 @@ do, so that "the page has settled" still covers it, and whether the page wants i
 the page's. So the session of a browser context is behind a lock that both threads take for some
 microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
 
+**And whose databases?** The page's, too. A worker is one more tab of the context's store, which a lock
+guards. The store remembers which threads wait for a database, and whoever frees it wakes them.
+
 **How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
 waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
 pages while their workers compute, load and start.
@@ -324,6 +371,33 @@ costs something only once somebody listens: the page then tells its workers so (
 and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
 workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
 letters, too, and a worker can be held before its first script until the client has set up its session.
+
+### Shared workers and channels
+
+**How do two pages find each other, when nothing is shared between them?** A `SharedWorker` serves every
+page of an origin that names it, and a `BroadcastChannel` reaches pages and workers alike. Both need one
+place to look, and the two places differ, because different threads look there:
+
+| | `SharedWorker` | `BroadcastChannel` |
+|---|---|---|
+| Who looks | Only pages, which are all on the lane of their browser context | Pages and workers, on any thread |
+| Where | A `Run` in the lane's `Hosts` (`engine/script/shared.blood`) | The `Air`, behind a lock (`engine/script/broadcast.blood`) |
+| By what | Context and origin, address, name | Context and origin, name |
+| What goes there | A connection: a message with a port | The message, copied for each listener as bytes |
+
+An origin without a name, such as that of a `data:` worker, has a place of its own that nobody else finds.
+
+**Who owns a shared worker?** All of its pages do, and it ends with the last one. It is the same kind of
+host as a dedicated worker, on a thread of its own or, with virtual time, in the lane. There any of its pages
+gives it turns, since the others may be asleep, and its clock only goes forward. Its letters go to a desk
+that no page owns. Whichever page has a turn next passes them on: a failure to load to all pages, and errors,
+console and gaps to the first of them, for agents. When that one closes, the next takes its place. CDP clients
+see a target of type `shared_worker` below the browser's session rather than a page's. It is that first
+page that tells of it, so it becomes a new target when the page closes. Chromium keeps the old one.
+
+**Can a message get lost while a page closes?** A sender hands out all copies while it holds the `Air`, and a
+host leaves the `Air` before it closes. So what arrives is read or freed, and never left behind. A page that
+uses neither pays for three more names on its window, and V8 makes those when a script asks.
 
 ### Frames: pictures, video and live view
 
@@ -383,6 +457,11 @@ not run one for a spinner that nobody watches. A recording asks for every frame 
 `requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
 same between frames, without callbacks, after each command of an agent.
 
+A frame has a place in line, as in Chromium. It is due at the first beat since the last frame that the asking
+task had not passed when it began. It waits for the jobs that were there before that, and goes before those that
+came later: timers whose time came during a long task, and messages to ports that the task sent. After 100 ms
+without a frame it goes before everything. `order` in `engine/script/loop_tests.blood` shows it case by case.
+
 Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
 cache shares, and then puts them on top, below `!important` for animations and above everything for
 transitions. Both kinds need the style of the element *without* them again and again, which is why the
@@ -404,7 +483,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old. Passwords for Basic and Digest come from the address, from `Session.set_login`, or from what the server has taken before. The log and the notes never show them |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
@@ -415,8 +494,8 @@ list dependencies.
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
-| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
-| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
+| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness, and the pictures of the documents in its `iframe` elements |
+| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
 | 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
@@ -601,6 +680,33 @@ column ends inside of them (`reuse.blood`), so three columns cost hardly more th
 `Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
 fragment of the container. They can't come from the fragments, since an empty column still has a line.
 
+**Vertical text is laid out as if it were horizontal.** Blink's algorithms ask for inline and block
+sizes everywhere. Ours know one direction: `x` runs along the lines, `y` from one line to the next. So
+before layout, `turn_boxes` (`engine/layout/turned/turn.blood`) gives each box in vertical text a style
+whose sides, sizes and overflow have traded places (`engine/style/turn.blood`), and when `flatten` writes
+the fragments, `to_page` turns each rectangle back. Fragments are always in the page's directions, so
+what reads boxes later needs no second case. Only what is about lines or the start of scrolling asks for
+the writing mode. A page without vertical text pays for one look
+at its styles, and the lists below stay empty.
+
+- **Two directions per box.** `Boxes.faces` says how a box itself is seen, which is how the block around
+  it is written, and `Boxes.frames` how its content is.
+- **Two rows where they differ.** The outer row (`TURNED`) looks to its parent like any box and only lays
+  out the inner one, its core, which holds the content. If one is vertical and the other isn't (`ACROSS`),
+  the space given to the core has width and height swapped. In the tree both are one fragment again.
+- **Paint reads the page's own styles.** Layout sees `BoxNode.style`, which is turned. The fragments get
+  the style from `Boxes.upright`. `Boxes.on_first` holds turned styles for `::first-line`.
+- **Lines have a central baseline** in `vertical-rl` and `vertical-lr`, unless `text-orientation` is
+  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Paint turns
+  the text with the page.
+- **Upright letters** are a matter of the font set (`nt.text.Orientation`), as in Blink, so shaped words
+  are kept apart by it. Text is split where the letters begin to stand (`orientation_run`), and such a run
+  (`Run.upright`) is shaped from top to bottom with the font's vertical metrics, or its height if it has
+  none. Paint turns these letters back.
+
+When something changes on such a page, results are reused as always, but the tree is written anew
+instead of patched.
+
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
@@ -633,6 +739,18 @@ A reference is an index.
 - Freeing a page frees a few large buffers. Nothing is traced.
 - Ids can go stale. Inside one step they can't, because slots are freed only after the change log is
   drained. Across steps, code holds a `NodeRef`, whose generation is checked.
+
+**Attributes are columns too.** An element with attributes has one 32-byte row in `Doc.elements`. Its attributes
+lie side by side in a second column, 12 bytes each, and their values in one text (`engine/dom/attrs.blood`). So a
+new element needs no allocation, and 100,000 elements with four attributes take 20 MB where they took 36.
+A value that is replaced leaves waste, which goes once it is more than half.
+
+**JavaScript reads these columns in place.** With each answer to a DOM call, the engine lends its nodes, elements,
+attributes and values, and the nodes of a list that the call was about. Until the script calls the engine again
+or ends, nothing can change them, so C++ answers `nextSibling`, `className`, `getAttribute` or `list[i]` alone.
+A member with a letter at `nt.script.Member` can do so. Names of tags and values of `class` are atoms, and
+an atom never gets another text. So C++ keeps one JavaScript string for each atom that a script has read, and drops
+them all with the page. Other values become a new string each time.
 
 **Trees inside trees.** Template contents and shadow roots are separate trees that point to their host
 element, and the host points back. Plain walks (`next_in`, `next_after`) never cross that link, so

@@ -4,7 +4,7 @@
 namespace nt.driver
 
 /// The entries of one document. `trail` is current only for documents that are not there.
-struct Stop { key: u32, trail: nt.script.Trail }
+struct Stop { key: u32, trail: nt.script.Trail, sender: Sender }
 
 struct Past {
     /// Oldest first.
@@ -18,12 +18,27 @@ priv const KEY_STEP: u32 = 64
 /// Chromium keeps this many entries. Here it bounds the documents.
 priv const MAX_STOPS: u64 = 50
 
-fn Past.new() -> Past { Past { stops: [Stop { key: 1, trail: nt.script.Trail { urls: ["about:blank"], at: 0, after: 0 } }], at: 0, last_key: 1 } }
+fn Past.new() -> Past { Past { stops: [Stop { key: 1, trail: nt.script.Trail.new("about:blank"), sender: Sender.nobody("") }], at: 0, last_key: 1 } }
 
 priv fn Past.count(p: Past, from: u64, to: u64) -> u64 {
     let n: u64 = 0
     for k in from..to { n += p.stops[k].trail.urls.len() }
     n
+}
+
+/// Who sent the page to a document, which its server learns from `Referer`, `Origin` and the like. A
+/// reload says the same again.
+@derive(Eq)
+struct Sender {
+    /// Blank for the address bar or a driver.
+    from: nt.net.Url
+    /// What a driver gave as the referrer.
+    referrer: Option<nt.net.Url>
+    policy: nt.net.ReferrerPolicy
+}
+
+fn Sender.nobody(referrer: view str) -> Sender {
+    Sender { from: nt.net.Url.blank(), referrer: if referrer.is_empty() { .None } else { nt.net.Url.parse(referrer, .None) }, policy: .StrictOriginWhenCrossOrigin }
 }
 
 /// What a document that arrives does to the session history.
@@ -48,29 +63,32 @@ fn Browser.goes_within(mut b: Browser, i: u64, url: view str) -> bool needs { nt
 }
 
 /// Gives the document that has just arrived its place. `left` is from the one before it.
-fn Browser.arrive(mut b: Browser, i: u64, how: Arrival, move left: nt.script.Trail) {
+fn Browser.arrive(mut b: Browser, i: u64, how: Arrival, sender: Sender, move left: nt.script.Trail) {
     let p = b.tabs[i].past.clone()
     let url = b.tabs[i].url.href()
     // The document went elsewhere inside itself, which cut off what was ahead.
     if left.after == 0 { p.stops.truncate(p.at + 1) }
     let place: Option<u64> = .None
     if how is .Entry { entry } { for k in 0..p.stops.len() { if p.stops[k].key == entry / KEY_STEP { place = .Some(k) } } }
+    let back = nt.script.Back.No
     match how {
         .Reload => {
             left.urls[left.at] = move url
             p.stops[p.at].trail = left
+            back = .Reloaded
         }
         .Entry { entry } if place.is_some() => {
             p.stops[p.at].trail = left
             p.at = place ?? p.at
             let at = std.num.min((entry % KEY_STEP).to_u64(), p.stops[p.at].trail.urls.len() - 1)
-            p.stops[p.at].trail.at = at
+            p.stops[p.at].trail.go(at)
+            back = .Traversed
         }
         _ => {
             // Loading the URL that is there adds no entry, as in Chromium.
             let replaces = how is .Replace || left.urls[left.at] == url
             p.last_key += 1
-            let stop = Stop { key: p.last_key, trail: nt.script.Trail { urls: [move url], at: 0, after: 0 } }
+            let stop = Stop { key: p.last_key, trail: nt.script.Trail.new(move url), sender: sender.clone() }
             left.urls.truncate(left.at + 1)
             p.stops.truncate(p.at + 1)
             if replaces {
@@ -85,13 +103,13 @@ fn Browser.arrive(mut b: Browser, i: u64, how: Arrival, move left: nt.script.Tra
         }
     }
     let (before, after) = (p.count(0, p.at), p.count(p.at + 1, p.stops.len()))
-    nt.script.set_trail(b.tabs[i].host, p.stops[p.at].trail, before, after)
+    nt.script.set_trail(b.tabs[i].host, p.stops[p.at].trail, before, after, back)
     b.tabs[i].past = p
 }
 
 fn Browser.reload(mut b: Browser, i: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } fails { nt.proto.Failure } {
     let trail = nt.script.trail(b.tabs[i].host)
-    b.navigate(i, trail.urls[trail.at], .Reload, .None)?
+    b.navigate(i, trail.urls[trail.at], .Reload, b.tabs[i].past.stops[b.tabs[i].past.at].sender.clone(), .None)?
 }
 
 priv fn push_entries(mut out: Vec<nt.proto.Visited>, key: u32, trail: nt.script.Trail) {
@@ -116,7 +134,7 @@ fn Browser.history(b: Browser, i: u64) -> nt.proto.Answer {
 }
 
 /// Goes to an entry by its number.
-fn Browser.visit(mut b: Browser, i: u64, entry: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure } {
+fn Browser.visit(mut b: Browser, i: u64, entry: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } fails { nt.proto.Failure } {
     let index = (entry % KEY_STEP).to_u64()
     let here = nt.script.trail(b.tabs[i].host)
     for k in 0..if here.after == 0 { b.tabs[i].past.at + 1 } else { b.tabs[i].past.stops.len() } {
@@ -128,14 +146,14 @@ fn Browser.visit(mut b: Browser, i: u64, entry: u32) needs { std.sys.Fs, std.sys
         }
         let trail = b.tabs[i].past.stops[k].trail.clone()
         if index >= trail.urls.len() { break }
-        return b.navigate(i, trail.urls[index], .Entry { entry }, .None)?
+        return b.navigate(i, trail.urls[index], .Entry { entry }, b.tabs[i].past.stops[k].sender.clone(), .None)?
     }
     fail failure("bad_argument", "No entry with passed id", "")
 }
 
 /// Does what the page asked for by itself: another document, or a new URL for this one. Answers whether
-/// a document is on its way.
-fn Browser.follow_page(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } {
+/// a document is on its way, or would be if a driver let the page leave.
+fn Browser.follow_page(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } {
     let i = (try b.tab(page)).ok() ?? b.tabs.len()
     if i == b.tabs.len() { return false }
     let h = b.tabs[i].host
@@ -150,12 +168,14 @@ fn Browser.follow_page(mut b: Browser, page: u32) -> bool needs { std.sys.Fs, st
     b.tabs[i].followed += 1
     if b.options.virtual_time && b.tabs[i].followed > MAX_FOLLOWED { return false }
     let old = b.tabs[i].document
-    let gone: Result<(), nt.proto.Failure> = if n.delta != 0 { try b.travel(i, n.delta) } else if n.reloads { try b.reload(i) } else { try b.navigate(i, n.url, if n.replaces { .Replace } else { .New }, n.body) }
-    gone.is_ok() && (b.tabs[i].loading.is_some() || b.tabs[i].document != old)
+    b.tabs[i].stays = .Some(n.asks)
+    let gone: Result<(), nt.proto.Failure> = if n.delta != 0 { try b.travel(i, n.delta) } else if n.reloads { try b.reload(i) } else { try b.navigate(i, n.url, if n.replaces { .Replace } else { .New }, Sender { from: n.from.clone(), referrer: .None, policy: n.policy }, n.body) }
+    b.tabs[i].stays = .None
+    gone.is_ok() && (b.tabs[i].loading.is_some() || b.tabs[i].asking.is_some() || b.tabs[i].document != old)
 }
 
 /// Goes back or forward by so many entries, or nowhere when there are fewer.
-priv fn Browser.travel(mut b: Browser, i: u64, delta: i32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure } {
+priv fn Browser.travel(mut b: Browser, i: u64, delta: i32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, nt.script.Js, nt.paint.Raster, nt.text.Shaper } fails { nt.proto.Failure } {
     let .History { at, entries } = b.history(i) else { return }
     let to = at.to_i64() + delta.to_i64()
     if to >= 0 && to < entries.len().to_i64() { b.visit(i, entries[to.to_u64()].entry)? }
