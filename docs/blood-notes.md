@@ -71,3 +71,4 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
 - **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
   a `priv fn px`.
+- **`std.Map.get` fails with `std.NotFound`** instead of giving an `Option`: `m.get(k) catch { std.NotFound { .. } => return .None }`.

@@ -312,6 +312,19 @@ tree: its borders have the widths that layout used and no color, so painting dra
 `HIDDEN` in `Fragment.edges` marks rows and cells that `visibility: collapse` took out. They keep their
 place in the tree, because scripts can still ask for their rectangle.
 
+**Columns are laid out as one long strip.** Blink lays out one column after another and hands a break
+token from each to the next. Here the content of a row of columns is laid out once in a strip that is as
+wide as a column, and every column is a stretch of it (`Work.strip`). Where something may not be cut, the
+rest starts at the next column's top. Only at the end does `slice.blood` turn the strip into one piece per
+column, side by side. A box that is in more than one column then has a fragment for each, with
+`CONTINUES` in `edges` where the box goes on, as inline boxes in several lines have. The height of
+balanced columns is a search: a first pass without an end tells how tall the content is, further passes
+stretch the columns until everything fits. Those take boxes from the first pass as they are when no
+column ends inside of them (`reuse.blood`), so three columns cost hardly more than one.
+
+`Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
+fragment of the container. They can't come from the fragments, since an empty column still has a line.
+
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
