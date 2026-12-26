@@ -5,8 +5,6 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Chromium, PIN } from './chromium.mjs';
 import { sourceHasher } from './cases.mjs';
-import { captureDriven } from './drive.mjs';
-import { Browser } from '../../wpt/lib/browser.mjs';
 import { pinFontRendering } from './fonts.mjs';
 import { OWN_REFS, refsDir } from './paths.mjs';
 
@@ -55,12 +53,10 @@ export async function generate(cases, { all, log = () => {} }) {
   const entries = {};
   pinFontRendering();
   const browser = await Chromium.launch();
-  const driven = cases.some((c) => c.driven) ? await Browser.chromium() : null;
-  const capture = (c) => (c.driven ? captureDriven(driven, c) : browser.capture(c));
   try {
     for (const c of cases) {
-      const first = await capture(c);
-      const second = await capture(c);
+      const first = await browser.capture(c);
+      const second = await browser.capture(c);
       const problems = [...first.problems];
       if (!first.png.equals(second.png) || JSON.stringify(first.snapshot) !== JSON.stringify(second.snapshot)) {
         problems.push('two captures of the same page differ');
@@ -72,7 +68,7 @@ export async function generate(cases, { all, log = () => {} }) {
       entries[c.id] = hash(c);
       log(`wrote ${c.id}`);
     }
-  } finally { await browser.close(); await driven?.kill(); }
+  } finally { await browser.close(); }
   if (broken.length) throw new Error(`these fixtures can't be used as references: ${broken.join(', ')}`);
   if (all) {
     for (const id of Object.keys(previous?.cases ?? {})) {

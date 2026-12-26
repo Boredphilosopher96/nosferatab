@@ -1,0 +1,133 @@
+/// `<link rel="preload">`: requests ahead of time, whose answer goes to whoever asks for the same thing
+/// next, and the `load` or `error` event of the element. After Blink's preload_helper.cc and
+/// ResourceFetcher::MatchPreload.
+namespace nt.page
+
+/// How a preload answered.
+priv struct Answer { head: Option<nt.net.Head>, body: Vec<u8> }
+
+priv struct PreloadRow {
+    id: nt.net.RequestId
+    url: str
+    purpose: nt.net.Purpose
+    /// Of the element's `crossorigin`. Only a request with the same one gets the answer.
+    cors: Option<str>
+    answer: Option<Answer>
+    is_used: bool
+}
+
+pub struct Preloads {
+    priv rows: Vec<PreloadRow>
+    /// Preloads that had their answer before somebody asked for it.
+    ready: Vec<nt.net.RequestId>
+}
+pub fn Preloads.new() -> Preloads { Preloads { rows: [], ready: [] } }
+
+/// How many answers may wait for somebody who asks. A page that preloads more doesn't use them.
+priv const MAX_KEPT: u64 = 256
+
+/// What `as` stands for, and nothing for words that Chromium doesn't preload.
+priv fn purpose_of(word: view str) -> Option<nt.net.Purpose> {
+    match std.text.ascii_lower_str(word.trim()) {
+        "script" => .Some(.Script)
+        "style" => .Some(.Style)
+        "image" => .Some(.Image)
+        "font" => .Some(.Font)
+        "track" => .Some(.Media)
+        "fetch" => .Some(.Fetch)
+        _ => .None
+    }
+}
+
+/// Whether `type` names something that the page could use.
+priv fn can_use(purpose: nt.net.Purpose, kind: view str) -> bool {
+    let end = kind.find(";") ?? kind.len()
+    let k = std.text.ascii_lower_str(kind[0..end].trim())
+    if k.is_empty() { return true }
+    match purpose {
+        .Script => is_script_type(k)
+        .Style => k == "text/css"
+        .Image => k.starts_with("image/")
+        .Font => k.starts_with("font/") || k.starts_with("application/font-") || k.starts_with("application/x-font-")
+        _ => true
+    }
+}
+
+/// Requests what a `link` element preloads, unless it did so for the same address.
+fn preload(mut p: Page, node: nt.base.NodeId) {
+    let .Some(purpose) = purpose_of(attr_or_empty(p, node, nt.base.names.AS)) else { return }
+    let href = attr_or_empty(p, node, nt.base.names.HREF)
+    if href.trim().is_empty() || !can_use(purpose, attr_or_empty(p, node, nt.base.names.TYPE)) { return }
+    let query = attr_or_empty(p, node, nt.base.names.MEDIA)
+    if !query.is_empty() && !nt.css.media_matches(query, nt.css.Span { start: 0, end: query.len().to_u32() }, p.media()) { return }
+    if p.preloads.rows.len() >= MAX_KEPT { return }
+    let url = full_href(p, href)
+    let r = p.doc.handle(node)
+    for x in p.pending { if x.goal == .Preload && x.node == r && url_of(p, x.id) == url { return } }
+    let cors = cors_of(p, node)
+    let id = ask(mut p, href, purpose, r, .Preload)
+    p.preloads.rows.push(PreloadRow { id, url, purpose, cors, answer: .None, is_used: false })
+}
+
+fn full_href(p: Page, url: view str) -> str { (nt.net.Url.parse(url, .Some(p.base_url.clone())) ?? missing_url()).without_fragment() }
+
+fn cors_of(p: Page, node: nt.base.NodeId) -> Option<str> {
+    match p.doc.attr(node, nt.base.names.CROSSORIGIN) {
+        .Some(v) => .Some(if v.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" })
+        .None => .None
+    }
+}
+
+priv fn url_of(p: Page, id: nt.net.RequestId) -> str {
+    for x in p.preloads.rows { if x.id == id { return x.url.clone() } }
+    ""
+}
+
+/// The request of a preload that nobody has used yet and that fits. Its answer goes to the caller, too.
+fn claim_preload(mut p: Page, url: view str, purpose: nt.net.Purpose, cors: Option<str>) -> Option<nt.net.RequestId> {
+    let at = p.preloads.rows.find_index({ x => !x.is_used && x.purpose == purpose && x.url == url && x.cors == cors }) ?? p.preloads.rows.len()
+    if at == p.preloads.rows.len() { return .None }
+    let id = p.preloads.rows[at].id
+    p.preloads.rows[at].is_used = true
+    if p.preloads.rows[at].answer.is_some() { p.preloads.ready.push(id) }
+    .Some(id)
+}
+
+/// Whoever claimed a preload doesn't want it any more, as when a link changes again before anything ran.
+/// Its answer stays for the next one. Answers false for a request that is none.
+fn release_preload(mut p: Page, id: nt.net.RequestId) -> bool {
+    let at = p.preloads.rows.find_index({ x => x.id == id }) ?? p.preloads.rows.len()
+    if at == p.preloads.rows.len() { return false }
+    p.preloads.rows[at].is_used = false
+    p.preloads.ready.retain({ x => x != id })
+    true
+}
+
+/// Keeps the answer of a preload that nobody has asked for yet, and tells its element.
+fn preload_arrived(mut p: Page, job: Pending, head: Option<nt.net.Head>, body: [u8]) {
+    let ok = false
+    if head is .Some(h) { ok = job.purpose == .Image || h.status >= 200 && h.status <= 299 }
+    let at = p.preloads.rows.find_index({ x => x.id == job.id }) ?? p.preloads.rows.len()
+    if at < p.preloads.rows.len() {
+        if p.preloads.rows[at].is_used { let _ = p.preloads.rows.try_remove(at) }
+        else { p.preloads.rows[at].answer = .Some(Answer { head: head.clone(), body: body.to_vec() }) }
+    }
+    let .Some(node) = p.doc.resolve(job.node) else { return }
+    if p.doc.node(node).flags & nt.dom.CONNECTED == 0 { return }
+    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
+    p.later.push(.Dispatch { target: job.node, name, bubbles: false, cancelable: false })
+}
+
+/// Hands over the answers that were there before somebody asked. Answers whether there were any.
+fn take_preloads(mut p: Page) -> bool {
+    if p.preloads.ready.is_empty() { return false }
+    for id in std.mem.take(mut p.preloads.ready) {
+        let at = p.preloads.rows.find_index({ x => x.id == id }) ?? p.preloads.rows.len()
+        if at == p.preloads.rows.len() { continue }
+        let .Some(row) = p.preloads.rows.try_remove(at) else { continue }
+        if row.answer is .Some(a) { finish(mut p, id, a.head.clone(), a.body.clone()) }
+    }
+    true
+}
+
+fn drop_preloads(mut p: Page) { p.preloads = Preloads.new() }

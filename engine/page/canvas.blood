@@ -27,8 +27,8 @@ priv fn canvas_side(text: Option<view str>, otherwise: u32) -> u32 {
     if at == from { otherwise } else { v.to_u32() }
 }
 
-/// Gives the canvas a context, unless it has one. Answers with its row.
-pub fn Page.open_canvas(mut p: Page, node: nt.base.NodeId, opaque: bool) -> u64 {
+/// The row of a canvas, new if it had none.
+pub fn Page.canvas_row(mut p: Page, node: nt.base.NodeId) -> u64 {
     if p.canvases.find(node) is .Some(i) {
         if p.doc.resolve(p.canvases.all[i].node).is_some() { return i }
         // The node before this one in the same slot is gone.
@@ -36,11 +36,39 @@ pub fn Page.open_canvas(mut p: Page, node: nt.base.NodeId, opaque: bool) -> u64 
         let _ = p.canvases.all.try_remove(i)
     }
     let (width, height) = p.canvas_size(node)
-    let made = nt.canvas.Context.new(width, height, opaque)
-    made.keeps_words = p.canvases.keep_words
-    let context = Box.new(move made)
-    p.canvases.all.push(nt.canvas.Canvas { node: p.doc.handle(node), context: .Some(move context), image: nt.canvas.NO_IMAGE, width, height })
+    p.canvases.all.push(nt.canvas.Canvas { node: p.doc.handle(node), used_for: .None, is_given: false, context: .None, image: nt.canvas.NO_IMAGE, width, height })
     p.canvases.all.len() - 1
+}
+
+/// Gives the canvas a context, unless it has one. Answers with its row.
+pub fn Page.open_canvas(mut p: Page, node: nt.base.NodeId, opaque: bool) -> u64 {
+    let i = p.canvas_row(node)
+    if p.canvases.all[i].used_for != .None { return i }
+    let first = nt.canvas.Context.new(p.canvases.all[i].width, p.canvases.all[i].height, opaque)
+    first.keeps_words = p.canvases.keep_words
+    p.canvases.all[i].context = .Some(Box.new(move first))
+    p.canvases.all[i].used_for = .Drawing
+    i
+}
+
+/// Shows a bitmap that was drawn elsewhere, and answers with the one before.
+pub fn Page.show_bitmap(mut p: Page, i: u64, image: nt.base.ImageId, width: u32, height: u32) -> nt.base.ImageId {
+    let old = p.canvases.all[i].image
+    p.canvases.all[i].image = image
+    p.canvases.all[i].width = width
+    p.canvases.all[i].height = height
+    p.invalidate(.Paint)
+    old
+}
+
+/// Takes the pixels out of a canvas, which goes on with a clear bitmap and the same state.
+pub fn Page.take_bitmap(mut p: Page, i: u64) -> nt.base.ImageId needs { nt.paint.Raster } {
+    let drawn = p.draw_canvas(i)
+    let (width, height) = (p.canvases.all[i].width, p.canvases.all[i].height)
+    if drawn == nt.canvas.NO_IMAGE { return nt.paint.Raster.open_canvas(width, height, false) }
+    let taken = nt.paint.Raster.copy_canvas(drawn)
+    let _ = p.canvases.with(i, { mut x => x.erase() })
+    taken
 }
 
 /// A text that shows on a canvas, by its middle in the window. A slanted one goes by its upper end, which is
@@ -72,6 +100,8 @@ pub fn Page.canvas_texts(p: Page, node: nt.base.NodeId) -> Vec<CanvasText> {
 priv fn canvas_changed(mut p: Page, node: nt.base.NodeId, name: nt.base.Atom) {
     if name != nt.base.names.WIDTH && name != nt.base.names.HEIGHT || p.doc.node(node).name != nt.base.names.CANVAS { return }
     let .Some(i) = p.canvases.find(node) else { return }
+    // The size came with the bitmap.
+    if p.canvases.all[i].used_for == .None { return }
     let (width, height) = p.canvas_size(node)
     p.canvases.old.push(p.canvases.all[i].image)
     p.canvases.all[i].image = nt.canvas.NO_IMAGE
@@ -109,19 +139,28 @@ pub fn Page.draw_canvas(mut p: Page, i: u64) -> nt.base.ImageId needs { nt.paint
     image
 }
 
-/// Draws what scripts have recorded. Call it before the page is brought up to date for a picture, and
-/// never while its display list is replayed.
-pub fn Page.draw_canvases(mut p: Page) needs { nt.paint.Raster } {
+/// Forgets canvases whose elements are gone, and answers with the bytes of the bitmaps of the others.
+pub fn Page.weigh_canvases(mut p: Page) -> u64 {
     let i: u64 = 0
+    let bytes: u64 = 0
     while i < p.canvases.all.len() {
-        if p.doc.resolve(p.canvases.all[i].node).is_some() {
-            let _ = p.draw_canvas(i)
+        let c = p.canvases.all[i]
+        if p.doc.resolve(c.node).is_some() {
+            if c.image != nt.canvas.NO_IMAGE { bytes += c.width.to_u64() * c.height.to_u64() * 4 }
             i += 1
         } else {
-            p.canvases.old.push(p.canvases.all[i].image)
+            p.canvases.old.push(c.image)
             let _ = p.canvases.all.try_remove(i)
         }
     }
+    bytes
+}
+
+/// Draws what scripts have recorded. Call it before the page is brought up to date for a picture, and
+/// never while its display list is replayed.
+pub fn Page.draw_canvases(mut p: Page) needs { nt.paint.Raster } {
+    let _ = p.weigh_canvases()
+    for i in 0..p.canvases.all.len() { let _ = p.draw_canvas(i) }
     p.free_bitmaps()
     p.images.bitmaps.clear()
     for c in p.canvases.all {
@@ -131,7 +170,7 @@ pub fn Page.draw_canvases(mut p: Page) needs { nt.paint.Raster } {
 
 /// Whether scripts drew on a canvas since [[Page.draw_canvases]].
 pub fn Page.has_new_drawing(p: Page) -> bool {
-    for c in p.canvases.all { if c.context is .Some(x) { if !x.view().list.bytes.is_empty() { return true } } }
+    for i in 0..p.canvases.all.len() { if p.canvases.is_ahead(i) { return true } }
     false
 }
 
