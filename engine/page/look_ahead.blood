@@ -1,0 +1,161 @@
+/// Requests for what the page needs behind the script that its parser waits for. The elements find the
+/// answers as if a `<link rel="preload">` had asked. After Blink's TokenPreloadScanner and HTMLResourcePreloader.
+namespace nt.page
+
+priv struct Glance {
+    policy: nt.net.ReferrerPolicy
+    has_base: bool
+    /// Images and what follows the start of the body don't hold back the first picture.
+    is_in_body: bool
+    is_in_picture: bool
+    /// Of the first `source` that fits, or empty.
+    picked: str
+}
+
+pub fn Page.look_ahead(mut p: Page) {
+    if !p.has_scripts() || !p.url.is_http() { return }
+    let .Some(parser) = std.mem.replace(mut p.parser, .None) else { return }
+    let found = parser.look_ahead(mut p.names)
+    p.parser = .Some(move parser)
+    if found.is_empty() { return }
+    let base = p.base_url.clone()
+    let g = Glance { policy: p.policy, has_base: p.has_base_element(), is_in_body: p.has_body, is_in_picture: false, picked: "" }
+    for a in found { glance(mut p, mut g, a) }
+    p.base_url = move base
+}
+
+priv fn Page.has_base_element(p: Page) -> bool { p.base_url != p.url && p.home_base.is_none() }
+
+priv fn glance(mut p: Page, mut g: Glance, a: nt.html.Ahead) {
+    match a.kind {
+        .Body => {
+            g.is_in_body = true
+            g.is_in_picture = false
+        }
+        .Base => {
+            let .Some(href) = a.value(nt.base.names.HREF) else { return }
+            if std.mem.replace(mut g.has_base, true) { return }
+            if nt.net.Url.parse(href.trim(), .Some(p.url.clone())) is .Some(to) && to.scheme != "data" && to.scheme != "javascript" { p.base_url = to }
+        }
+        .Meta => {
+            if (a.value(nt.base.names.NAME) ?? "").eq_ignore_ascii_case("referrer") && policy_named(a.value(nt.base.names.CONTENT) ?? "") is .Some(to) { g.policy = to }
+        }
+        .Picture => {
+            g.is_in_picture = true
+            g.picked = ""
+        }
+        .PictureEnd => { g.is_in_picture = false }
+        .Source => {
+            if !g.is_in_picture || !g.picked.is_empty() || !fits_media(p, a) { return }
+            if a.value(nt.base.names.TYPE) is .Some(kind) && !kind[0..kind.find(";") ?? kind.len()].trim().is_empty() && !nt.image.is_image_type(kind) { return }
+            g.picked = best_address(p, .None, a.value(nt.base.names.SRCSET) ?? "", a.value(nt.base.names.SIZES) ?? "")
+        }
+        .Image => {
+            g.is_in_body = true
+            let src = a.value(nt.base.names.SRC) ?? ""
+            if (a.value(nt.base.names.LOADING) ?? "").eq_ignore_ascii_case("lazy") || std.text.ascii_lower_str(src).starts_with("data:") { return }
+            let url = if g.is_in_picture && !g.picked.is_empty() { g.picked.clone() } else { best_address(p, .Some(src), a.value(nt.base.names.SRCSET) ?? "", a.value(nt.base.names.SIZES) ?? "") }
+            ask_ahead(mut p, g, a, url, .Image, .Img)
+        }
+        .SvgImage => ask_ahead(mut p, g, a, svg_address(a), .Image, .Img)
+        .SvgScript => ask_script(mut p, g, a, svg_address(a))
+        .Script => ask_script(mut p, g, a, a.value(nt.base.names.SRC) ?? "")
+        .Input => {
+            if (a.value(nt.base.names.TYPE) ?? "").eq_ignore_ascii_case("image") { ask_ahead(mut p, g, a, a.value(nt.base.names.SRC) ?? "", .Image, .Input) }
+            g.is_in_picture = false
+        }
+        .Video => {
+            ask_ahead(mut p, g, a, a.value(nt.base.names.POSTER) ?? "", .Image, .Other)
+            g.is_in_picture = false
+        }
+        .Link => glance_link(mut p, g, a)
+    }
+}
+
+priv fn svg_address(a: nt.html.Ahead) -> str { a.value(nt.base.names.HREF) ?? a.value(nt.base.names.XLINK_HREF) ?? "" }
+
+priv fn fits_media(p: Page, a: nt.html.Ahead) -> bool {
+    let query = a.value(nt.base.names.MEDIA) ?? ""
+    query.is_empty() || nt.css.media_matches(query, nt.css.Span { start: 0, end: query.len().to_u32() }, p.media())
+}
+
+/// The address that an image takes from its attributes.
+priv fn best_address(p: Page, src: Option<view str>, srcset: view str, sizes: view str) -> str {
+    let media = p.media()
+    let best = nt.image.choose(src, srcset, read_sizes(sizes, media).width ?? media.width.to_f32(), media.dppx.to_f32(), { _url => false })
+    match best { .Some(c) => c.url.clone(), .None => "" }
+}
+
+priv fn ask_script(mut p: Page, g: Glance, a: nt.html.Ahead, url: str) {
+    let kind = a.value(nt.base.names.TYPE) ?? ""
+    let is_module = kind.trim().eq_ignore_ascii_case("module")
+    if !is_module {
+        let is_script = if kind.is_empty() { is_script_language(a.value(nt.base.names.LANGUAGE) ?? "") } else { is_script_type(std.text.ascii_lower_str(kind.trim())) }
+        if !is_script || a.value(nt.base.names.NOMODULE).is_some() { return }
+    }
+    ask_ahead(mut p, g, a, url, if is_module { .Module } else { .Script }, .Script)
+}
+
+priv fn is_script_language(name: str) -> bool {
+    let kind = "text/${std.text.ascii_lower_str(name)}"
+    name.is_empty() || is_script_type(kind)
+}
+
+priv fn glance_link(mut p: Page, g: Glance, a: nt.html.Ahead) {
+    let rel = [std.text.ascii_lower_str(w) for w in std.text.split_whitespace(a.value(nt.base.names.REL) ?? "")]
+    let href = a.value(nt.base.names.HREF) ?? ""
+    let kind = a.value(nt.base.names.TYPE) ?? ""
+    if !fits_media(p, a) { return }
+    if rel.contains("preload") {
+        let .Some(purpose) = purpose_of(a.value(nt.base.names.AS) ?? "") else { return }
+        if !can_use(purpose, kind) { return }
+        if purpose == .Image { href = best_address(p, .Some(href), a.value(nt.base.names.IMAGESRCSET) ?? "", a.value(nt.base.names.IMAGESIZES) ?? "") }
+        ask_ahead(mut p, g, a, href, purpose, .Link)
+    } else if rel.contains("modulepreload") { ask_ahead(mut p, g, a, href, .Module, .Script) }
+    else if rel.contains("stylesheet") && !rel.contains("alternate") && a.value(nt.base.names.DISABLED).is_none() && (kind.is_empty() || kind.eq_ignore_ascii_case("text/css")) {
+        ask_ahead(mut p, g, a, href, .Style, .Link)
+    }
+}
+
+priv fn ask_ahead(mut p: Page, g: Glance, a: nt.html.Ahead, href: view str, purpose: nt.net.Purpose, cause: nt.net.Initiator) {
+    if href.trim().is_empty() || p.preloads.rows.len() >= MAX_KEPT { return }
+    let .Some(full) = p.link(href) else { return }
+    if !full.is_http() { return }
+    let url = full.without_fragment()
+    let cors: Option<str> = .None
+    if a.value(nt.base.names.CROSSORIGIN) is .Some(v) { cors = .Some(if v.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" }) }
+    if purpose == .Module { cors = .Some(cors ?? "anonymous") }
+    if p.preloads.rows.any({ x => x.purpose == purpose && x.url == url && x.cors == cors }) || purpose == .Image && p.images.find(p.images.key_of(full.href())).is_some() { return }
+    let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.asker())
+    ask.policy = nt.net.ReferrerPolicy.parse(a.value(nt.base.names.REFERRERPOLICY) ?? "") ?? g.policy
+    if (purpose == .Script || purpose == .Style) && a.value(nt.base.names.INTEGRITY) is .Some(hash) { ask.integrity = hash }
+    if p.has_rules() {
+        ask.nonce = a.value(nt.base.names.NONCE) ?? ""
+        ask.by_parser = true
+    }
+    if cors is .Some(c) {
+        if purpose != .Module { ask.mode = .Cors }
+        ask.credentials = if c == "use-credentials" { .Include } else { .SameOrigin }
+    }
+    ask.cause = cause
+    ask.blocks = !g.is_in_body && (purpose == .Style || purpose == .Script && a.value(nt.base.names.ASYNC).is_none() && a.value(nt.base.names.DEFER).is_none())
+    let id = p.start(move ask)
+    p.pending.push(Pending { id, node: no_element(), purpose, goal: .Preload })
+    p.preloads.rows.push(PreloadRow { id, url, purpose, cors, answer: .None, is_used: false, is_early: true })
+}
+
+priv fn no_element() -> nt.base.NodeRef { nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 } }
+
+/// A `<link rel="preload">` finds the request that was sent before it was parsed. True if there is one.
+fn adopt_preload(mut p: Page, node: nt.base.NodeRef, purpose: nt.net.Purpose, url: view str, cors: Option<str>) -> bool {
+    let at = p.preloads.rows.find_index({ x => x.is_early && !x.is_used && x.purpose == purpose && x.url == url && x.cors == cors }) ?? p.preloads.rows.len()
+    if at == p.preloads.rows.len() { return false }
+    p.preloads.rows[at].is_early = false
+    let id = p.preloads.rows[at].id
+    for x in mut p.pending { if x.id == id && x.goal == .Preload { x.node = node } }
+    if p.preloads.rows[at].answer is .Some(a) {
+        let ok = a.head is .Some(h) && (purpose == .Image || h.status >= 200 && h.status <= 299)
+        p.later.push(.Dispatch { target: node, name: if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }, bubbles: false, cancelable: false })
+    }
+    true
+}

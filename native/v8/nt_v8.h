@@ -195,7 +195,11 @@ NT_API void nt_v8_bequeath(nt_v8_rt *, uint32_t world);  // what scripts add to 
 NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
+/* What `import()` in the script that is compiled next passes on, behind a zero byte after its referrer. */
+NT_API void nt_v8_nonce(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);
+NT_API void nt_v8_running_nonce(nt_v8_rt *, nt_v8_text *);
+NT_API int32_t nt_v8_entered(nt_v8_rt *, nt_v8_page *);
 // The page and world whose ids name this object of ours, and what it is there. 0 for anything else, and
 // while no pages share their objects.
 NT_API int32_t nt_v8_home(nt_v8_rt *, nt_v8_val, nt_v8_page *page, uint32_t *world, nt_v8_arg *);

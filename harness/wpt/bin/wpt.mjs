@@ -7,7 +7,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { HARNESS } from '../../runner/lib/paths.mjs';
 import { HERE, ROOT, Server, fetchTests, listTests } from '../lib/wpt.mjs';
-import { Runner } from '../lib/run.mjs';
+import { Runner, withoutPorts } from '../lib/run.mjs';
 import { FIRST, compareRuns, markdown, passes } from '../lib/table.mjs';
 
 const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
@@ -41,7 +41,7 @@ const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, '
 const SLOW = 1000;
 const EXPECTED = path.join(HERE, 'expected.json');
 const file = (name) => path.join(opt.out, `${name}.json`);
-const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(fs.readFileSync(file(name), 'utf8')) : {});
+const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(withoutPorts(fs.readFileSync(file(name), 'utf8'))) : {});
 const inPlaces = (url) => !places.length || dirs.some((d) => url === `/${d}` || url.startsWith(`/${d}/`));
 
 async function run(tests, name) {

@@ -58,18 +58,23 @@ pub struct Loader {
     priv ordered: Map<nt.base.NodeRef, bool>
     /// `document.currentScript`.
     pub current: Option<nt.base.NodeRef>
-    /// An external script runs, whose `document.write` must not replace the document.
+    /// An external script or a module runs, whose `document.write` must not replace the document.
     priv external: bool
     /// How many scripts of the parser run right now, one inside the other.
     priv running: u32
     /// How often `document.open` started the document over.
     priv openings: u32
+    /// `window.stop()` ended the parser, after which nothing opens the document again.
+    priv aborted: bool
+    /// The `load` events of the window and its frame run. A document that is opened then has none of its own.
+    priv in_load: bool
+    priv is_quiet: bool
     /// Streams of markup that are not closed yet.
     priv streams: Set<u32>
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, running: 0, openings: 0, streams: Set.new() }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, running: 0, openings: 0, aborted: false, in_load: false, is_quiet: false, streams: Set.new() }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -235,7 +240,9 @@ priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
     tell_barred(h)
     let target = Target.Node { node: s.node }
     if s.module is .Some(root) {
+        let was_external = h.realm({ mut r => std.mem.replace(mut r.loader.external, true) }) ?? false
         let name = if run_module(h, root) { nt.base.names.LOAD } else { nt.base.names.ERROR }
+        let _ = h.realm({ mut r => r.loader.external = was_external })
         if s.external || name == nt.base.names.ERROR { let _ = fire(h, target, EVENT, name, Init {}) }
         return
     }
@@ -244,6 +251,7 @@ priv fn execute(h: Host, move s: ReadyScript) needs { Js } {
         let is_shown = h.page.with({ mut p => match p.doc.resolve(s.node) { .Some(n) => p.doc.kind(root_of(p, n)) != .ShadowRoot, .None => true } }) ?? true
         let outer = h.realm({ mut r => std.mem.replace(mut r.loader.current, if is_shown { .Some(s.node) } else { .None }) })
         let was_external = h.realm({ mut r => std.mem.replace(mut r.loader.external, s.external) }) ?? false
+        pass_nonce(h, h.page.with({ mut p => match p.doc.resolve(s.node) { .Some(n) => attribute(p, n, nt.base.names.NONCE) ?? "", .None => "" } }) ?? "")
         if run_script(h, main_world(h), text, s.url, s.line) is .Some(v) { Js.drop_value(v) }
         let _ = h.realm() { mut r =>
             r.loader.current = outer ?? .None
@@ -419,16 +427,25 @@ priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 some
             }
             if open || waiting == .Some(true) || subframes_are_loading(h) || waits_for_letters(h) { return false }
-            let _ = h.realm({ mut r => r.loader.phase = .Done })
+            let is_quiet = h.realm() { mut r =>
+                r.loader.phase = .Done
+                r.loader.is_quiet
+            }
+            if is_quiet == .Some(true) {
+                set_ready(h, .Complete)
+                return true
+            }
             // Not after a script has scrolled: ElementFragmentAnchor::DidScroll.
             if !go_back_to_place(h, true) { let _ = go_to_fragment(h, h.page.with({ mut p => p.window().y == 0.0 }) == .Some(true)) }
             reach(h, .LoadStart)
             reach(h, .Paint)
             set_ready(h, .Complete)
+            let _ = h.realm({ mut r => r.loader.in_load = true })
             load_drawings(h)
             let _ = fire(h, .Window, EVENT, nt.base.names.LOAD, Init {})
             reach(h, .LoadEnd)
             tell_frame_loaded(h)
+            let _ = h.realm({ mut r => r.loader.in_load = false })
             if is_gone(h) { return true }
             let _ = fire(h, .Window, PAGE_TRANSITION_EVENT, nt.base.names.PAGESHOW, Init { bubbles: true, cancelable: true })
             let _ = h.with_web({ mut w => w.history.shown = true })
@@ -476,9 +493,11 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
     }
     if state == .Some(1) || (state == .Some(2) && sheets_pending(h)) { return false }
     let blocked = h.realm({ mut r => std.mem.replace(mut r.loader.blocking, .None) })
+    // Whatever runs here can open the document anew or stop its parser.
+    let opening = openings(h)
     if blocked is .Some(.Some(w)) {
         checkpoint(h)
-        if !execute_parsed(h, w.script) { return true }
+        if openings(h) != opening || !execute_parsed(h, w.script) || openings(h) != opening { return true }
     }
     while true {
         let .Some(progress) = h.page.with({ mut p => p.advance() }) else { return false }
@@ -486,6 +505,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
         settle_page(h)
         let _ = h.with_web({ mut w => w.history.parsing = false })
         checkpoint(h)
+        if openings(h) != opening { return true }
         match progress {
             .NeedInput => return false
             .Custom => make_parsed(h, false)
@@ -500,7 +520,7 @@ priv fn advance_parser(h: Host) -> bool needs { Js, nt.text.Shaper } {
                 return true
             }
             .Script { node, line } => {
-                if !run_parsed(h, node, line, false) { return true }
+                if !run_parsed(h, node, line, false) || openings(h) != opening { return true }
                 // Chromium's parser gives way between scripts, so what a media element has to do comes before the next one.
                 if h.realm({ mut r => r.jobs.get(0) is .Some(.Web { job: .Step { .. } }) }) == .Some(true) { return true }
             }
@@ -528,7 +548,9 @@ priv fn execute_parsed(h: Host, move s: ReadyScript) -> bool needs { Js } {
 /// A script element that the parser finished. False when the parser has to wait for it. One in the text of
 /// `document.write` doesn't wait for style sheets.
 priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, is_written: bool) -> bool needs { Js } {
+    let opening = openings(h)
     checkpoint(h)
+    if openings(h) != opening { return false }
     let _ = h.page.with({ mut p => p.rules.line = line })
     let made = prepare_script(h, node, true)
     let _ = h.page.with({ mut p => p.rules.line = 0 })
@@ -563,6 +585,7 @@ priv fn run_parsed(h: Host, node: nt.base.NodeRef, line: u32, is_written: bool) 
 priv fn block(h: Host, move w: Waiting) {
     let slot = Option.Some(move w)
     let _ = h.realm({ mut r => r.loader.blocking = std.mem.replace(mut slot, .None) })
+    let _ = h.page.with({ mut p => p.look_ahead() })
 }
 
 priv fn advance_deferred(h: Host) -> bool needs { Js, nt.text.Shaper } {
@@ -605,82 +628,10 @@ priv fn advance_deferred(h: Host) -> bool needs { Js, nt.text.Shaper } {
     }
     checkpoint(h)
     if next is .Some(.Some(s)) { execute(h, s) }
+    // What follows the last one belongs to the same task, so a timer of that script comes later.
+    let is_last = h.realm({ mut r => r.loader.phase == .Deferred && !r.loader.waiting.any({ w => w.order == .Defer }) }) == .Some(true)
+    if is_last { let _ = advance_deferred(h) }
     true
-}
-
-/// `document.open`: empties the document and waits for what scripts write. Follows Blink's
-/// Document::open. While the parser is at work it does nothing.
-pub fn open_document(c: Call) needs { Js, nt.text.Shaper } {
-    let h = c.host
-    if h.realm({ mut r => r.loader.is_parsing() }) != .Some(false) { return }
-    let heard = h.page.with({ mut p => h.realm({ mut r => r.events.take_document(p.doc, nt.dom.ROOT) }) })
-    if heard is .Some(.Some(all)) { for v in all { Js.drop_value(v) } }
-    let _ = h.page.with() { mut p =>
-        remove_children(mut p, c, nt.dom.ROOT)
-        p.settle()
-        p.begin_written()
-    }
-    let _ = h.realm() { mut r =>
-        r.loader.phase = .Parsing
-        r.loader.blocking = .None
-        r.loader.waiting.clear()
-        r.loader.openings += 1
-    }
-    expect_frame_load(h)
-    settle_page(h)
-}
-
-/// How often `document.open` started the document over, each time with a load of its own.
-pub fn openings(h: Host) -> u32 { h.realm({ mut r => r.loader.openings }) ?? 0 }
-
-/// `document.close`, for a document that [[open_document]] opened. The events of a finished load
-/// fire before this returns, unless something is still loading.
-pub fn close_document(h: Host) needs { Js, nt.text.Shaper } {
-    if h.realm({ mut r => r.loader.is_parsing() }) != .Some(true) { return }
-    let written = h.page.with() { mut p =>
-        if p.written { p.end_written() }
-        p.written
-    }
-    // Inside a script of the text, the call that runs the script goes on to the end.
-    let running = h.realm({ mut r => r.loader.running }) ?? 0
-    if written == .Some(true) && running == 0 && !is_inside_parser(h) { while advance_load(h) {} }
-}
-
-/// Whether a script of the parser is running, and not only waited for.
-priv fn is_inside_parser(h: Host) -> bool {
-    let waits = h.realm({ mut r => r.loader.blocking.is_some() }) ?? false
-    !waits && (h.page.with({ mut p => p.is_in_script() }) ?? false)
-}
-
-/// `document.write`. Scripts in the text run before this returns.
-pub fn write_document(c: Call, text: view str) needs { Js, nt.text.Shaper } {
-    let h = c.host
-    let state = h.realm({ mut r => (r.loader.is_parsing(), r.loader.external) }) ?? (true, true)
-    if !state.0 {
-        if state.1 { return }
-        open_document(c)
-    }
-    let waits = h.realm({ mut r => (r.loader.blocking.is_some(), r.loader.running > 0) }) ?? (false, false)
-    if waits.0 && (waits.1 || h.page.with({ mut p => p.written }) != .Some(true)) {
-        let _ = h.page.with({ mut p => p.write_later(text) })
-        return
-    }
-    if h.page.with({ mut p => p.written }) == .Some(true) && !is_inside_parser(h) {
-        let _ = h.page.with({ mut p => p.append_written(text) })
-        let _ = advance_parser(h)
-        return
-    }
-    let got = h.page.with({ mut p => p.write(text) })
-    while true {
-        settle_page(h)
-        match got {
-            .Some(.Script { node, line }) => if !run_parsed(h, node, line, true) { return }
-            .Some(.Custom) => make_parsed(h, true)
-            .Some(.Placed) => {}
-            _ => { return }
-        }
-        got = h.page.with({ mut p => p.advance() })
-    }
 }
 
 // Loading a page
