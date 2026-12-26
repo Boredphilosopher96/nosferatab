@@ -329,3 +329,6 @@ bool nt_node_of(const Value *v, nt_v8_node *);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 void nt_inspector_free(nt_v8_rt *);
+// A message for V8's inspector as CBOR, and one of its messages as JSON. False for what V8 must convert.
+bool nt_to_cbor(const uint8_t *json, size_t len, std::string *out);
+bool nt_to_json(const uint8_t *cbor, size_t len, std::string *out);
