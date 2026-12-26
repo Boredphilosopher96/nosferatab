@@ -33,9 +33,9 @@ pub fn Runtime.take_broken(rt: Runtime) -> Option<u32> needs { Native } {
 /// Tasks between two looks at the page.
 priv const TASKS_MAX: i32 = 16
 /// Makes the global object of the next world ahead of time, which a page's first script would wait for.
-/// Without `sure`, only when an open world still needs one. Call it while nobody waits, after the
-/// interfaces are installed. False if nothing was left to do.
-pub fn Runtime.prepare(rt: Runtime, sure: bool) -> bool needs { Native } { Native.prepare(rt, if sure { 1 } else { 0 }) != 0 }
+/// Without `sure`, only when an open world still needs one. With `has_time` it also
+/// collects closed worlds. Call it while nobody waits, after the interfaces are installed. False if nothing was left to do.
+pub fn Runtime.prepare(rt: Runtime, sure: bool, has_time: bool) -> bool needs { Native } { Native.prepare(rt, if sure { 1 } else { 0 }, if has_time { 1 } else { 0 }) != 0 }
 /// Call it first on a runtime that ends with [[Runtime.snapshot]].
 pub fn Runtime.record(rt: Runtime) needs { Native } { Native.record(rt) }
 /// The state of a world that new ones can start from, for the program to carry along. Only
@@ -60,13 +60,19 @@ pub fn Runtime.tidy(rt: Runtime) needs { Native } { Native.tidy(rt) }
 /// Gives the system what malloc still holds of freed memory, if a collection has let go of a lot since the
 /// last call. For a quiet moment after what it let go of was freed.
 pub fn Runtime.give_back(rt: Runtime) needs { Native } { Native.give_back(rt) }
+/// Gives the system the empty pages that V8 holds in reserve since its last collection, on another thread.
+/// For a page that is idle: the next work takes new ones, about 0.2 ms for each MB.
+pub fn Runtime.empty_pool(rt: Runtime) needs { Native } { Native.empty_pool(rt) }
+/// Whether pages are opening documents. What a page makes then mostly stays, so V8 puts off collections of
+/// the whole heap, for 7 s at most and until it is far over its limit. Chromium says the same.
+pub fn Runtime.set_loading(rt: Runtime, on: bool) needs { Native } { Native.set_loading(rt, if on { 1 } else { 0 }) }
 /// Values that were made and not dropped. A test that ends with more than it began with leaks.
 pub fn Runtime.roots(rt: Runtime) -> u64 needs { Native } { Native.roots(rt) }
 
 const NOTHING: Lent = Lent { data: 0, len: 0 }
 const NO_REQUEST: RequestRaw = RequestRaw { specifier: NOTHING, kind: NOTHING, unknown: NOTHING }
 const NO_SITE: SiteRaw = SiteRaw { url: NOTHING, function: NOTHING, line: 0, column: 0 }
-const NO_FAILURE: Failure = Failure { value: 0, message: NOTHING, url: NOTHING, stack: NOTHING, line: 0, column: 0 }
+const NO_FAILURE: Failure = Failure { value: 0, message: NOTHING, url: NOTHING, stack: NOTHING, line: 0, column: 0, script: 0, pad: 0 }
 
 /// The shim only writes well-formed UTF-8, so the check never fails.
 fn owned(from: Lent) -> str needs { Native } {
@@ -83,6 +89,7 @@ fn exception(f: Failure) -> nt.script.Exception needs { Native } {
         line: f.line
         column: f.column
         stack: owned(f.stack)
+        script: f.script
     }
 }
 fn site(s: SiteRaw) -> nt.script.Site needs { Native } {
@@ -133,7 +140,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
                 let ok = Native.member(rt, id.to_u32(), kind_number(table[i].members[j].kind), table[i].members[j].op, table[i].members[j].name, table[i].members[j].args, table[i].members[j].constant)
                 // Otherwise `args` has a letter that is not described at `Member`.
                 assert ok == 0
-                if nt.script.is_quick(table[i].members[j].op) { Native.quicken(rt) }
+                if nt.script.is_quick(table[i].members[j].op) { Native.quicken(rt, nt.script.note_of(table[i].members[j].op)) }
             }
         }
     }
@@ -145,13 +152,19 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
         let page = nt.script.Host { page: nt.page.Handle { raw: 0 }, objects: 0, events: 0, group: 0 }
         if Native.incumbent(rt, mut page) != 0 { .Some(page) } else { .None }
     }
+    fn home(v: nt.script.Value) -> Option<nt.script.Home> {
+        let host = nt.script.Host { page: nt.page.Handle { raw: 0 }, objects: 0, events: 0, group: 0 }
+        let world: u32 = 0
+        let what = nt.script.Arg.undefined()
+        if Native.home(rt, v.raw, mut host, mut world, mut what) != 0 { .Some(nt.script.Home { host, world: nt.script.World { raw: world }, what }) } else { .None }
+    }
     fn expose(world: nt.script.World, interface: u32) { Native.expose(rt, world.raw, interface) }
     fn original(world: nt.script.World, name: view str) -> nt.script.Value { value(Native.original(rt, world.raw, name)) }
     fn show_touch(world: nt.script.World) { Native.show_touch(rt, world.raw) }
     fn close_world(world: nt.script.World) { Native.world_close(rt, world.raw) }
 
     fn run(world: nt.script.World, source: view str, url: view str, line: u32) -> nt.script.Value fails { nt.script.Exception } {
-        checked(rt, Native.run(rt, world.raw, source, url, line))?
+        checked(rt, Native.run(rt, world.raw, source, url, line, saved_code(rt, source, url, line, false)))?
     }
     fn call(world: nt.script.World, function: nt.script.Value, this: nt.script.Value, args: [nt.script.Value]) -> nt.script.Value fails { nt.script.Exception } {
         checked(rt, Native.invoke(rt, world.raw, function.raw, this.raw, args))?
@@ -195,7 +208,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     }
 
     fn compile_module(world: nt.script.World, source: view str, url: view str) -> nt.script.Value fails { nt.script.Exception } {
-        checked(rt, Native.module(rt, world.raw, source, url))?
+        checked(rt, Native.module(rt, world.raw, source, url, saved_code(rt, source, url, 0, true)))?
     }
     fn json_module(world: nt.script.World, source: view str, url: view str) -> nt.script.Value fails { nt.script.Exception } {
         checked(rt, Native.json_module(rt, world.raw, source, url))?
@@ -260,6 +273,12 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
         let _ = Native.copy(from, mut out.items.slice_mut(start, start + from.len))
         true
     }
+    fn view_name(v: nt.script.Value) -> Option<str> {
+        let kind = Native.view_kind(rt, v.raw)
+        if kind == 0 { return .None }
+        let names: [str; 14] = ["Shared", "DataView", "Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "BigInt64", "BigUint64", "Float16", "Float32", "Float64"]
+        .Some(names[(kind - 1).to_u64()].clone())
+    }
     fn write_bytes(v: nt.script.Value, bytes: [u8]) -> bool { Native.write_bytes(rt, v.raw, bytes) != 0 }
     fn bytes(world: nt.script.World, bytes: [u8]) -> nt.script.Value { value(Native.from_bytes(rt, world.raw, bytes)) }
 
@@ -271,6 +290,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
     fn null() -> nt.script.Value { value(Native.null(rt)) }
     fn array(world: nt.script.World, items: [nt.script.Value]) -> nt.script.Value { value(Native.array(rt, world.raw, items)) }
     fn same(a: nt.script.Value, b: nt.script.Value) -> bool { Native.same(rt, a.raw, b.raw) != 0 }
+    fn hash(value: nt.script.Value) -> u32 { Native.hash(rt, value.raw) }
 
     fn node(world: nt.script.World, n: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32) -> nt.script.Value {
         value(Native.wrap_node(rt, world.raw, node(n), interface, node(root), root_interface))
@@ -293,6 +313,15 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
         for i in 0..nodes.len() { raw.push(node(nodes[i])) }
         Native.tree_left(rt, if group is .Some(g) { g.to_i64() } else { -1 }, raw, node(top), top_interface)
     }
+    fn tree_moved(group: u32, world: nt.script.World, nodes: [(nt.base.NodeRef, nt.base.NodeRef)]) {
+        let raw = Vec.with_capacity<NodeRaw>(nodes.len() * 2)
+        for x in nodes {
+            raw.push(node(x.0))
+            raw.push(node(x.1))
+        }
+        Native.tree_moved(rt, group, world.raw, raw)
+    }
+    fn object_moved(v: nt.script.Value, world: nt.script.World, to: nt.script.ObjectRef) { Native.object_moved(rt, v.raw, world.raw, ObjectRaw { interface: to.interface, id: to.id }) }
     fn take_dead(group: u32, mut out: Vec<nt.base.NodeRef>) {
         let some = [NodeRaw { id: 0, generation: 0 }; 64]
         loop {
@@ -352,6 +381,7 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
         if Native.site_of(rt, function.raw, mut at) == 0 { .None } else { .Some(site(at)) }
     }
     fn inspect(group: u32, session: u32, message: [u8]) { Native.inspect(rt, group, session, message) }
+    fn inspect_frame(group: u32, root: u32, frame: u32) { Native.inspect_frame(rt, group, root, frame) }
     fn close_session(session: u32) { Native.inspect_close(rt, session) }
     fn take_inspected(session: u32, mut out: Vec<str>) {
         let text = NOTHING
@@ -368,6 +398,6 @@ pub layer V8(rt: Runtime): nt.script.Js needs { Native } {
         .Some(owned(text))
     }
     fn inspect_error(world: nt.script.World, e: nt.script.Exception) {
-        Native.inspect_error(rt, world.raw, e.value.raw, e.message, e.url, e.line, e.column)
+        Native.inspect_error(rt, world.raw, e.value.raw, e.message, e.url, e.line, e.column, e.script)
     }
 }

@@ -58,7 +58,7 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.leave_dialog(page)
             ok()
         }
-        "Page.getFrameTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])}}}" }
+        "Page.getFrameTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])}${child_frames(s.tabs[t], 0)}}}" }
         "Page.getResourceTree" => .Now { result: "{\"frameTree\":{\"frame\":${frame_info(s.tabs[t])},\"resources\":[]}}" }
         "Page.setLifecycleEventsEnabled" => {
             let on = flag_or(p, "enabled", false)?
@@ -68,6 +68,12 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
                 for k in 0..s.tabs[t].reached.len() {
                     let what = milestone(s.tabs[t], s.tabs[t].reached[k])
                     s.emit(i, "Page.lifecycleEvent", what)
+                }
+                for f in 0..s.tabs[t].frames.len() {
+                    for k in 0..s.tabs[t].frames[f].reached.len() {
+                        let what = frame_milestone(s.tabs[t], s.tabs[t].frames[f], s.tabs[t].frames[f].reached[k])
+                        s.emit(i, "Page.lifecycleEvent", what)
+                    }
                 }
             }
             ok()
@@ -85,15 +91,16 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             .Later
         }
         "Page.createIsolatedWorld" => {
-            if text_param(p, "frameId")? != s.tabs[t].id { fail refuse_with("No frame for given id found") }
+            let .Some(frame) = frame_named(s.tabs[t], text_param(p, "frameId")?) else { fail refuse_with("No frame for given id found") }
             let name = text_or_empty(p, "worldName")?
-            s.ask(r, link, page, .World { name: name.clone() }, .World { name })
+            s.ask(r, link, page, if frame == 0 { .World { name: name.clone() } } else { .FrameWorld { frame, name: name.clone() } }, .World { frame, name })
             .Later
         }
         "Page.navigate" => {
-            let frame = text_or_empty(p, "frameId")?
-            if !frame.is_empty() && frame != s.tabs[t].id { fail refuse_with("No frame with given id found") }
-            s.ask(r, link, page, .Navigate { url: text_param(p, "url")?, referrer: text_or_empty(p, "referrer")? }, .Navigated)
+            let id = text_or_empty(p, "frameId")?
+            let .Some(frame) = (if id.is_empty() { Option.Some(0u32) } else { frame_named(s.tabs[t], id) }) else { fail refuse_with("No frame with given id found") }
+            let url = text_param(p, "url")?
+            s.ask(r, link, page, if frame == 0 { .Navigate { url, referrer: text_or_empty(p, "referrer")?, policy: with_dashes(text_or_empty(p, "referrerPolicy")?) } } else { .NavigateFrame { frame, url } }, .Navigated { frame })
             .Later
         }
         "Page.reload" => {
@@ -271,6 +278,12 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
             s.ask(r, link, page, .Describe { target: s.target(i, p)? }, .Node)
             .Later
         }
+        "DOM.getFrameOwner" => {
+            let .Some(frame) = frame_named(s.tabs[t], text_param(p, "frameId")?) else { fail refuse_with("Frame with the given id was not found.") }
+            if frame == 0 { fail refuse_with("Frame with the given id does not belong to the target.") }
+            s.ask(r, link, page, .FrameOwner { frame }, .Owner)
+            .Later
+        }
         "DOM.getContentQuads" => {
             s.ask(r, link, page, .Boxes { target: s.target(i, p)? }, .Quads)
             .Later
@@ -285,14 +298,18 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         }
         "DOM.resolveNode" => {
             let world = ""
+            let frame: Option<u32> = .None
             let id = number_or(p, "executionContextId", 0.0)?
             if id != 0.0 {
-                let known: Option<str> = .None
-                for k in s.worlds { if k.page == page && k.id.to_f64() == id { known = .Some(k.name.clone()) } }
-                let .Some(name) = known else { fail refuse_with("Node with given id does not belong to the document") }
-                world = name
+                for k in s.worlds {
+                    if k.page == page && k.id.to_f64() == id {
+                        world = k.name.clone()
+                        frame = .Some(k.frame)
+                    }
+                }
+                if frame.is_none() { fail refuse_with("Node with given id does not belong to the document") }
             }
-            s.ask(r, link, page, .Wrap { target: s.target(i, p)?, session: s.sessions[i].number, world, group: text_or_empty(p, "objectGroup")? }, .Object)
+            s.ask(r, link, page, .Wrap { target: s.target(i, p)?, session: s.sessions[i].number, frame, world, group: text_or_empty(p, "objectGroup")? }, .Object)
             .Later
         }
 
@@ -324,6 +341,12 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         }
 
         m if m.starts_with("Nosferatab.") => s.secret_call(link, i, r, p)?
+
+        "Performance.enable" | "Performance.disable" | "Performance.setTimeDomain" => ok()
+        "Performance.getMetrics" => {
+            s.ask(r, link, page, .Measures, .Measures)
+            .Later
+        }
 
         // Entries for these come later. Until then there is nothing to report.
         "Log.enable" | "Log.disable" | "Log.clear" | "Inspector.enable" => ok()
@@ -451,18 +474,28 @@ priv fn key(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
     }
 }
 
+/// Say this after the replies and events of one turn: whoever waited for an event with them has all there is.
+pub fn Server.end_turn(mut s: Server) {
+    while s.waiting.find_index({ w => w.is_late }) is .Some(i) {
+        let id = s.waiting[i].command
+        s.reply(nt.proto.Reply { id, answer: .Done, blob: [] })
+    }
+}
+
 /// The answer of a page to one of [[Server.take_commands]].
 pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
     let at: Option<u64> = .None
     for i in 0..s.waiting.len() { if s.waiting[i].command == r.id { at = .Some(i) } }
     let .Some(i) = at else { return }
+    // V8 has the message, and its answer can come much later, as when it waits for a promise.
+    if s.waiting[i].wanted is .Inspected && !(r.answer is .Failed { .. }) { return }
     let taken: Result<Waiting, std.NotFound> = try s.waiting.remove(i)
     let .Ok(w) = move taken else { return }
     if w.wanted is .Trace { return s.traced(w, r.blob) }
     if r.answer is .Failed { failure } {
         if w.wanted is .Sheets { asked: false } | .Changes { return }
         // A document that can't load is an answer of its own.
-        if w.wanted is .Navigated && failure.code is "load_failed" | "download" {
+        if w.wanted is .Navigated { .. } && failure.code is "load_failed" | "download" {
             let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
             if failure.code == "download" { return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)},\"isDownload\":true}") }
             return s.answer_with(w.link, w.id, w.session, "{\"frameId\":\"$frame\",\"errorText\":${quoted(failure.message)}}")
@@ -480,22 +513,30 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             write_blob(mut out, w.id, w.session, r.blob)
             s.send(w.link, move out)
         }
-        .Navigated => {
+        .Navigated { frame } => {
             let .Some(t) = s.tab_at(s.page_of(w.link, w.session)) else { return }
             let document = if r.answer is .Navigating { document: d } { d } else { 0 }
             // Playwright takes a missing loader for a navigation inside the document.
             let loader = if document == 0 { "" } else { "\"loaderId\":\"${loader_of(s.tabs[t], document)}\"," }
-            let result = "{\"frameId\":\"${s.tabs[t].id}\",$loader\"isDownload\":false}"
+            let result = "{\"frameId\":\"${frame_id(s.tabs[t], frame)}\",$loader\"isDownload\":false}"
             s.answer_with(w.link, w.id, w.session, result)
         }
-        .World { name } => {
+        .World { frame, name } => {
             let page = s.page_of(w.link, w.session)
-            for k in s.worlds { if k.page == page && k.name == name { return s.answer_with(w.link, w.id, w.session, "{\"executionContextId\":${k.id}}") } }
+            for k in s.worlds { if k.page == page && k.frame == frame && k.name == name { return s.answer_with(w.link, w.id, w.session, "{\"executionContextId\":${k.id}}") } }
+            if !w.is_late {
+                // The event with the number follows the reply, see [[Server.end_turn]].
+                s.waiting.push(Waiting { command: w.command, link: w.link, session: w.session.clone(), id: w.id, wanted: .World { frame, name: name.clone() }, is_late: true })
+                return
+            }
             s.refuse(w.link, w.id, w.session, refuse_with("The world is open, but its number is known only after Runtime.enable"))
         }
         .Node => {
-            let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
-            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_json(node, frame, false)}}") }
+            let .Some(t) = s.tab_at(s.page_of(w.link, w.session)) else { return }
+            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_json(node, s.tabs[t], false)}}") }
+        }
+        .Owner => {
+            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"backendNodeId\":${number_of(node.id, node.generation)}}") }
         }
         .Object => {
             if r.answer is .Object { json } { s.answer_with(w.link, w.id, w.session, "{\"object\":$json}") }
@@ -526,14 +567,20 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             s.answer_with(w.link, w.id, w.session, result)
         }
         .Changes => s.compare_shown(w, r.answer)
-        .Document | .Children | .Paths { .. } | .Matched | .InlineStyles | .Computed | .Sheets { .. } | .SheetText | .AddedSheet | .Markup | .Edited { .. } => s.elements_reply(w, r.answer)
+        .Document | .Children | .Paths { .. } | .Matched | .InlineStyles | .Computed | .Sheets { .. } | .SheetText | .UsedRules | .Measures | .AddedSheet | .Markup | .Edited { .. } => s.elements_reply(w, r.answer)
         .Quads => {
-            if r.answer is .Boxes { boxes } {
+            if r.answer is .Boxes { boxes, turned } {
                 if boxes.is_empty() { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute content quads.")) }
                 let out = "{\"quads\":["
                 for k in 0..boxes.len() {
                     if k > 0 { out.push(",") }
-                    out.push(quad(boxes[k]))
+                    let is_turned = false
+                    for t in turned {
+                        if t.box.to_u64() != k { continue }
+                        is_turned = true
+                        push_quad(mut out, t.corners)
+                    }
+                    if !is_turned { out.push(quad(boxes[k])) }
                 }
                 out.push("]}")
                 s.answer_with(w.link, w.id, w.session, out)
@@ -555,6 +602,15 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
 /// The corners from the top left, clockwise.
 priv fn quad(b: nt.proto.Box) -> str {
     "[${b.x},${b.y},${b.x + b.w},${b.y},${b.x + b.w},${b.y + b.h},${b.x},${b.y + b.h}]"
+}
+
+priv fn push_quad(mut out: str, corners: [f64]) {
+    out.push("[")
+    for k in 0..corners.len() {
+        if k > 0 { out.push(",") }
+        out.push("${corners[k]}")
+    }
+    out.push("]")
 }
 
 /// `sides` are computed values in the order top, right, bottom, left. `sign` is 1 to go outwards.
@@ -602,6 +658,8 @@ fn Server.leave_dialog(mut s: Server, page: u32) {
 }
 
 /// Whether the page is still there for its scripts.
+/// The browser context of a page, as [[nt.proto.Envelope]] says it.
+pub fn Server.context_of(s: Server, page: u32) -> u32 { if s.tab_at(page) is .Some(i) { s.tabs[i].context_number } else { 0 } }
 pub fn Server.has_page(s: Server, page: u32) -> bool { s.tab_at(page).is_some() }
 
 fn Server.pass(mut s: Server, t: u64, name: Name, at: f64) {
@@ -631,6 +689,9 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             s.tabs[t].url = url.clone()
             s.tabs[t].mime = mime.clone()
             s.tabs[t].reached = []
+            // They went with the old document.
+            s.tabs[t].frames = []
+            s.worlds.retain({ w => w.page != e.page || w.frame == 0 })
             s.pass(t, .Init, e.at)
             let frame = frame_info(s.tabs[t])
             s.emit_page(e.page, "Page.frameNavigated", "{\"frame\":$frame,\"type\":\"Navigation\"}")
@@ -651,12 +712,18 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
                 s.emit_page(e.page, "Page.frameStoppedLoading", "{\"frameId\":\"$id\"}")
             }
         }
+        .Wanted { frame, url } => {
+            let target = frame_id(s.tabs[t], frame)
+            s.emit_page(e.page, "Page.frameRequestedNavigation", "{\"frameId\":\"$target\",\"reason\":\"scriptInitiated\",\"url\":${quoted(url)},\"disposition\":\"currentTab\"}")
+        }
         .Moved { url } => {
             s.tabs[t].url = url.clone()
             s.emit_page(e.page, "Page.navigatedWithinDocument", "{\"frameId\":\"$id\",\"url\":${quoted(url)},\"navigationType\":\"other\"}")
         }
         .Changed => s.follow(e.page)
-        .Net { request, document, news } => s.network_event(t, e.at, request, document, news, e.blob)
+        .SheetsSeen { sheets } => { for i in 0..s.sessions.len() { if s.sessions[i].page == e.page { s.tell_sheets(i, t, sheets) } } }
+        .Net { request, document, frame, news } => s.network_event(t, e.at, request, document, frame, news, e.blob)
+        .FrameAttached { .. } | .FrameNavigating { .. } | .FrameCommitted { .. } | .FrameStayed { .. } | .FrameMoved { .. } | .FrameReached { .. } | .FrameDetached { .. } => s.frame_event(t, e.at, e.kind)
         .Reached { document, phase } => {
             if document != s.tabs[t].document { return }
             match phase {
@@ -702,14 +769,16 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
             for i in 0..s.sessions.len() {
                 if s.sessions[i].number != session { continue }
                 let in_page = s.sessions[i].worker == 0
-                if in_page && message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { s.learn_world(e.page, message) }
+                let frame: u32 = 0
+                if in_page && message.starts_with("{\"method\":\"Runtime.executionContextCreated\"") { frame = s.learn_world(e.page, message) }
+                if message.starts_with("{\"id\":") { s.inspected(i, message) }
                 let out = std.bytes.Bytes.new()
-                write_inspected(mut out, s.sessions[i].id, message, if in_page { id } else { "" })
+                write_inspected(mut out, s.sessions[i].id, message, if in_page { frame_id(s.tabs[t], frame) } else { "" })
                 s.send(s.sessions[i].link, move out)
                 return
             }
         }
-        .WorkerOpened { worker, parent, url, waits, is_shared } => s.worker_opened(t, worker, parent, url, waits, is_shared)
+        .WorkerOpened { worker, parent, frame, url, waits, is_shared } => s.worker_opened(t, worker, parent, frame, url, waits, is_shared)
         .WorkerReady { worker } => { if s.worker_at(e.page, worker) is .Some(w) { s.worker_ready(w) } }
         .WorkerClosed { worker } => { if s.worker_at(e.page, worker) is .Some(w) { s.drop_worker(w) } }
         .Dialog { kind, url, message, start } => {
@@ -734,17 +803,38 @@ pub fn Server.event(mut s: Server, move e: nt.proto.Event) {
     }
 }
 
-/// Remembers which number V8 gave a world. A message that can't be read teaches nothing.
-fn Server.learn_world(mut s: Server, page: u32, message: view str) {
+/// V8 answered a message of session `i`, so nobody waits for that any more.
+priv fn Server.inspected(mut s: Server, i: u64, message: view str) {
+    let (link, session) = (s.sessions[i].link, s.sessions[i].id.clone())
+    let at = s.waiting.find_index({ w => w.wanted is .Inspected && w.link == link && w.session == session && (message.starts_with("{\"id\":${w.id},") || message.starts_with("{\"id\":${w.id}}")) })
+    if at is .Some(k) { let _ = try s.waiting.remove(k) }
+}
+
+/// `unsafeUrl` as `unsafe-url`.
+priv fn with_dashes(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' { out.push("-") }
+        std.text.push_scalar(mut out, c)
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// Remembers which number V8 gave a world, and answers with its frame. A message that can't be read teaches nothing.
+fn Server.learn_world(mut s: Server, page: u32, message: view str) -> u32 {
     let bytes = std.bytes.of_str(message)
     let read: Result<KnownWorld, std.json.Bad> = try read_world(page, bytes)
     if move read is .Ok(w) {
-        s.worlds.retain({ k => k.page != w.page || k.name != w.name })
+        let frame = w.frame
+        s.worlds.retain({ k => k.page != w.page || k.frame != w.frame || k.name != w.name })
         s.worlds.push(move w)
+        return frame
     }
+    0
 }
 
 priv fn read_world(page: u32, message: [u8]) -> KnownWorld fails { std.json.Bad } {
     let c = std.json.Cursor.new(message).field("params")?.field("context")?
-    KnownWorld { page, name: c.str_or("name", "")?, id: c.field("id")?.as_u64()? }
+    let aux = c.field("auxData")?
+    KnownWorld { page, frame: aux.u64_or("frame", 0)?.to_u32(), name: c.str_or("name", "")?, id: c.field("id")?.as_u64()? }
 }

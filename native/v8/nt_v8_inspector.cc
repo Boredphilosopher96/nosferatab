@@ -43,6 +43,7 @@ struct Session {
   vi::V8InspectorSession *session = nullptr;
   uint32_t group = 0;
   std::deque<std::string> replies;
+  size_t logged = 0;  // bytes of replies that are logs
   std::string taken;
 };
 struct Inspector {
@@ -96,6 +97,29 @@ std::string json_of(const uint8_t *cbor, size_t len) {
   r = bytes_of(v);
   return ok ? r : std::string();
 }
+// A script that logs in a loop is not heard until it ends, so the oldest of its logs go.
+constexpr size_t kLogBytes = 64 << 20;
+bool is_log(const std::string &r) { return r.rfind("{\"method\":\"Runtime.consoleAPICalled\"", 0) == 0; }
+void queue(Session &s, std::string r) {
+  if (is_log(r)) {
+    s.logged += r.size();
+    for (auto i = s.replies.begin(); s.logged > kLogBytes && i != s.replies.end();) {
+      if (!is_log(*i)) { ++i; continue; }
+      s.logged -= i->size();
+      i = s.replies.erase(i);
+    }
+  }
+  s.replies.push_back(std::move(r));
+}
+// What a client hears in place of one log longer than all that are kept. Empty for other messages.
+std::string short_log(std::string_view all) {
+  if (!is_log(std::string(all.substr(0, 64)))) return {};
+  // The fields after the arguments. Quotes inside a text are escaped.
+  size_t from = all.rfind("],\"executionContextId\":");
+  if (from == all.npos) return {};
+  return "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":\"A log of " +
+         std::to_string(all.size() >> 20) + " MB was left out.\"}" + std::string(all.substr(from));
+}
 void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
@@ -109,8 +133,13 @@ void deliver(void *channel, vi::StringBuffer *b) {
     for (size_t k = 0; k < v.length(); k++) r += char(v.is8Bit() ? v.characters8()[k] : v.characters16()[k]);
   }
   v8_inspector__StringBuffer__DELETE(b);
-  if (!r.empty()) static_cast<Session *>(channel)->replies.push_back(std::move(r));
+  if (r.size() > kLogBytes) {
+    if (std::string less = short_log(r); !less.empty()) r = std::move(less);
+  }
+  if (!r.empty()) queue(*static_cast<Session *>(channel), std::move(r));
 }
+// The group whose sessions see the worlds of `g`.
+uint32_t root_of(const Group &g) { return g.frame ? g.root : g.id; }
 }  // namespace
 
 void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
@@ -119,11 +148,13 @@ void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   Local<v8::Context> cx = w->context.Get(rt->iso);
   auto &c = *static_cast<const v8::Context *>(raw(cx));
   if (!open) return v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
-  std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"}";
-  v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(w->group->id), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
+  std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"" + (w->group->frame ? ",\"frame\":" + std::to_string(w->group->frame) : "") + "}";
+  v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(root_of(*w->group)), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
 }
 bool nt_inspected(const nt_v8_rt *rt, uint32_t group) {
   if (!rt->inspector) return false;
+  auto g = rt->groups.find(group);
+  if (g != rt->groups.end()) group = root_of(*g->second);
   for (auto &[id, s] : rt->inspector->sessions)
     if (s->group == group) return true;
   return false;
@@ -140,6 +171,15 @@ void nt_inspector_free(nt_v8_rt *rt) {
 
 extern "C" {
 
+void nt_v8_inspect_frame(nt_v8_rt *rt, uint32_t group, uint32_t root, uint32_t frame) {
+  std::unique_ptr<Group> &g = rt->groups[group];
+  if (!g) {
+    g = std::make_unique<Group>();
+    g->id = group;
+  }
+  g->root = root;
+  g->frame = frame;
+}
 void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
 void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *json, size_t len) {
   Enter e(rt);
@@ -158,7 +198,7 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     s = std::make_unique<Session>();
     s->group = group;
     for (size_t k = 0; k < rt->worlds.size(); k++)
-      if (rt->worlds[k] && rt->worlds[k]->group->id == group) nt_world(rt, uint32_t(k));
+      if (rt->worlds[k] && root_of(*rt->worlds[k]->group) == group) nt_world(rt, uint32_t(k));
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
@@ -181,6 +221,7 @@ int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   if (!s || s->replies.empty()) return 0;
   s->taken = std::move(s->replies.front());
   s->replies.pop_front();
+  if (is_log(s->taken)) s->logged -= s->taken.size();
   *o = {s->taken.data(), s->taken.size()};
   return 1;
 }
@@ -214,7 +255,7 @@ int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, n
   *o = {rt->lent.data(), rt->lent.size()};
   return 1;
 }
-void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column) {
+void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script) {
   Inspector *i = rt->inspector;
   if (!i) return;
   Enter e(rt);
@@ -224,7 +265,10 @@ void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const ui
   Wide text(rt->iso, message, len), from(rt->iso, url, url_len);
   Local<v8::StackTrace> stack = v8::Exception::GetStackTrace(v);
   void *trace = stack.IsEmpty() ? nullptr : v8_inspector__V8Inspector__createStackTrace(i->inspector, *static_cast<const v8::StackTrace *>(raw(stack)));
-  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), view("Uncaught", 8), *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, 0);
+  constexpr std::string_view kRejected = "Uncaught (in promise)";
+  bool rejected = std::string_view(reinterpret_cast<const char *>(message), len).substr(0, kRejected.size()) == kRejected;
+  vi::StringView title = view(kRejected.data(), rejected ? kRejected.size() : 8);
+  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), title, *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, int(script));
 }
 
 // Callbacks of rusty_v8's channel and client.
@@ -250,7 +294,10 @@ void v8_inspector__V8InspectorClient__BASE__runIfWaitingForDebugger(void *, int)
 void v8_inspector__V8InspectorClient__BASE__consoleAPIMessage(void *, int, int, const vi::StringView &, const vi::StringView &, unsigned, unsigned, void *) {}
 void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, const Value *v) {
   nt_v8_node node;
-  return nt_node_of(v, &node) ? v8_inspector__StringBuffer__create(view("node", 4)) : nullptr;
+  if (nt_node_of(v, &node)) return v8_inspector__StringBuffer__create(view("node", 4));
+  Local<Value> l;
+  memcpy(static_cast<void *>(&l), &v, sizeof v);
+  return nt_is_dom_exception(l) ? v8_inspector__StringBuffer__create(view("error", 5)) : nullptr;
 }
 // The inspector ignores the subtype of an object without a description. Chromium's is like `div#id.class`.
 void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *self, const void *, const Value *v) {

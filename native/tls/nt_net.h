@@ -49,14 +49,20 @@ NT_API nt_net *nt_net_open(const uint8_t *ca_file, size_t ca_file_len);
 NT_API void nt_net_close(nt_net *);
 /* Several clients can share the connections. `key` has the client's number in its upper half and the
  * request's, which its events carry, in the lower. `headers` is like the bytes of a response, but may hold only what HTTP allows. A bad request
- * is reported by a FAILED event, like any other failure. */
+ * is reported by a FAILED event, like any other failure. `proxy` is an address as curl takes it, with a login
+ * if there is one, or empty. When a proxy wants a login before it opens a tunnel, the request fails with
+ * ERR_PROXY_AUTH_REQUESTED, and the detail is its challenge. */
 NT_API void nt_net_start(nt_net *, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
-                         const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags);
+                         const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
+                         const uint8_t *proxy, size_t proxy_len, uint32_t flags);
 /* More bytes for a stream. They wait until it is connected. */
 NT_API void nt_net_send(nt_net *, uint64_t key, const uint8_t *bytes, size_t len);
 /* Ends a request or a stream. No event for `key` follows. */
 NT_API void nt_net_cancel(nt_net *, uint64_t key);
-/* The same for all requests of a client. */
+/* Reads no more of an answer's body from its connection until told to go on, so the server has to wait.
+ * Events that are there already still come. */
+NT_API void nt_net_hold(nt_net *, uint64_t key, uint32_t on);
+/* The same as nt_net_cancel for all requests of a client. */
 NT_API void nt_net_leave(nt_net *, uint32_t client);
 /* A descriptor that is readable while nt_net_take has something to do, for those who sleep on several
  * things at once. It doesn't tell of events that nt_net_start or nt_net_send left behind, so take events

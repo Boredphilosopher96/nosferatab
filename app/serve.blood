@@ -1,8 +1,9 @@
 /// `nosferatab serve`: one process that keeps many pages open for drivers such as Playwright.
 namespace nosferatab
 
-/// How long drivers must be silent before memory is given back.
-priv const QUIET_NS: u64 = 100_000_000
+/// How long drivers must be silent before memory is given back. An agent that thinks for less finds what V8
+/// had ready for its next command, which takes a sixth longer after a collection.
+priv const QUIET_NS: u64 = 1_000_000_000
 /// How much V8's heap may grow before a collection is worth its time, in bytes.
 priv const GROWTH_MIN: u64 = 512 << 10
 /// A heap above this is heavy, and its garbage waits for the pause. `nt_v8_tidy` has the same number.
@@ -58,7 +59,7 @@ priv fn run_lanes(move front: Front, move door: Door, threads: u64, net: nt.tls.
     let waker = door.waker()
     // The keeper has one line, which one thread can use.
     let most = if !start.kept.is_none() { 1 } else if threads == 0 { lanes_max() } else { threads }
-    run_hub(Hub.new(move front, move door, waker, most), Ways { net, kept: start.kept, profile: start.profile, network: start.network, alarm: start.alarm }, move cwd)
+    run_hub(Hub.new(move front, move door, waker, most), Ways { net, kept: start.kept, profile: start.profile, is_shown: start.is_shown, network: start.network, alarm: start.alarm }, move cwd)
 }
 
 /// How a lane reaches the network and the keeper.
@@ -67,6 +68,8 @@ priv struct Ways {
     net: nt.tls.Transport
     kept: KeptRef
     profile: bool
+    /// The profile is in a folder that the driver named.
+    is_shown: bool = false
     /// Readable when one of them has news.
     network: i32
     /// Readable once someone asked the program to end, or -1.
@@ -109,11 +112,12 @@ priv fn lane_thread(move hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, way
         let lane = Lane.open(s, ways.net, ways.kept, cwd.clone(), false)
         open_desk(s.hosts, hub.share(), me)
         let crew = Crew.new()
-        is_ready = !ways.profile || lane.open_profile()
+        is_ready = !ways.profile || lane.open_profile(ways.is_shown)
         if !is_ready { hub.with_mutex({ mut h => h.end() }) }
         let done: Result<(), std.sys.IoError> = try run_lane(hub, me, s.runtime, ways.network, cwd, mut lane, mut crew)
         close_desk(s.hosts)
         is_saved = lane.close()
+        note_scripts(s.runtime)
         crew.attend(s.hosts, ways.net)
         crew.close()
         done
@@ -202,7 +206,7 @@ priv fn run_porter(hub: std.sync.Shared<std.sync.Mutex<Hub>>, cwd: str, alarm: i
     keep_door(hub, cwd, bell, Patience.new(is_login), alarm)?
     if alarm >= 0 { let _ = bell.watch(alarm, BELL_ALARM, nt.poll.READ, 0) }
     // Drivers wait for the process to end, so a script that goes on must not hold it up.
-    let end = std.sys.Clock.now().saturating_add(if is_login { LAST_SAVE_NS } else { LAST_WORDS_NS })
+    let end = std.sys.Clock.now().saturating_add(if is_login || !nt.v8.recording().is_empty() { LAST_SAVE_NS } else { LAST_WORDS_NS })
     let rung = Vec.filled<nt.poll.Event>(2, nt.poll.Event { token: 0, what: 0 })
     while hub.with_mutex({ h => h.seats.any({ s => s.is_running }) }) {
         let now = std.sys.Clock.now()
@@ -334,6 +338,7 @@ priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt
     let (pause, pixels) = (Pause.new(REST_NS), Pause.new(PIXELS_NS))
     let documents = lane.documents()
     let is_silent = false
+    let is_opening = false
     while !work.is_closing {
         // A lane whose last context has closed ends after a while, too.
         if !work.ended.is_empty() { is_tidy = false }
@@ -344,12 +349,22 @@ priv fn run_lane(hub: std.sync.Shared<std.sync.Mutex<Hub>>, me: u32, runtime: nt
         if crew.has_workers() { messenger.start() }
         let (replies, events) = (lane.take_replies(), lane.take_events())
         let ran = turn == .Ran
+        if lane.is_opening() != is_opening {
+            is_opening = !is_opening
+            runtime.set_loading(is_opening)
+        }
         // After the turn, which has freed the nodes and styles that V8 let go of.
-        if is_silent && !ran && !had_work { runtime.give_back() }
-        // Get ready for the next document while a page waits for its bytes. After a load, the client's next
-        // command would wait for this instead. A lane without a page, or one that has been silent, has time.
+        if is_silent && !ran && !had_work {
+            runtime.give_back()
+            runtime.empty_pool()
+        }
+        // Get the global object for the next script ready while nobody waits. A page that has just loaded
+        // without one gets it now, since a driver usually asks it something. The next document's own comes
+        // while that waits for its bytes, or while the lane has no page or has been silent. After a load, the
+        // client's next command would wait for more than one page needs.
         let has_time = is_silent || lane.is_loading() || lane.homes.is_empty()
-        if !ran && replies.is_empty() && events.is_empty() && has_time && runtime.prepare(lane.owes() || lane.homes.is_empty()) { continue }
+        let is_sure = has_time && (lane.owes() || lane.homes.is_empty())
+        if !ran && replies.is_empty() && events.is_empty() && runtime.prepare(is_sure, has_time) { continue }
         is_silent = false
         let nap = false
         let needs_threads = false

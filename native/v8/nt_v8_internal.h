@@ -117,6 +117,26 @@ class Wrappers {
   std::vector<uint32_t> roomy_;
   uint32_t current_ = 0;
 };
+// What names of style properties mean to the host, by the string itself: the name in `e.style.width = x` is the
+// same string each time. Only its number is kept, never a value.
+class StyleNames {
+ public:
+  struct Name { v8::Global<v8::String> string; uint32_t means[2] = {0, 0}; };
+  // One of the two places of a string, which another one may have. Strings that the collector moved are learned
+  // again.
+  Name &at(Local<v8::String> s) {
+    if (!all_) all_.reset(new Name[kCount]);
+    size_t i = size_t(uint64_t(v8::internal::ValueHelper::ValueAsAddress(*s)) * 0x9e3779b97f4a7c15u >> 56);
+    if (all_[i].string == s) return all_[i];
+    size_t other = i ^ 1;
+    return all_[other].string == s || all_[other].string.IsEmpty() || (++turn_ & 1) ? all_[other] : all_[i];
+  }
+
+ private:
+  static constexpr size_t kCount = 256;
+  std::unique_ptr<Name[]> all_;
+  uint32_t turn_ = 0;
+};
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
 
@@ -134,7 +154,9 @@ struct Method {
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
   bool enumerable;  // of a late member
+  uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
+  bool follows;     // works on the page of its first argument, a node
 };
 // What a call that waits needs of its method.
 struct Quick { uint32_t op, radii; };
@@ -197,14 +219,17 @@ struct World {
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
+  v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
-  std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
+  // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
+  // its object without the row, whose place the object knows.
+  std::vector<v8::internal::Address *> nodes;
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
 struct Failure {
   v8::Global<Value> value;
   std::string message, url, stack;
-  uint32_t line = 0, column = 0;
+  uint32_t line = 0, column = 0, script = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
 struct Attributes { std::string type, unknown; };
@@ -231,6 +256,9 @@ struct Names {
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
+  // Of a document in a frame: the group of the outermost page, whose inspector sessions see this one too,
+  // and the frame's number there.
+  uint32_t root = 0, frame = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
   Names names;
@@ -282,6 +310,34 @@ struct Waiting {
   size_t count = 0, text_len = 0;
   std::unique_ptr<nt_v8_arg[]> records;
   std::unique_ptr<char[]> text;
+  // All of them are changes to nodes of Fresh, which the next call in short form can take along.
+  bool notes = false;
+  void prepare() {
+    if (records) return;
+    records.reset(new nt_v8_arg[kRecords]);
+    text.reset(new char[kText]);
+  }
+};
+// Elements that a script made last, while nothing else could learn of them: no other call reached the host
+// since, so nothing observes them, and only the shim's own calls gave them a parent or children. What the
+// script does to them then can't fail or run a script, and waits until the host is needed.
+struct Fresh {
+  static constexpr uint32_t kMost = 4;
+  // Whether it has a parent, anything below it, and an element below it.
+  struct One { uint32_t id; bool placed, filled, parent; };
+  World *world = nullptr;
+  uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
+  One all[kMost];
+  void add(World *w, uint32_t id) {
+    if (world != w) count = 0;
+    world = w;
+    all[count++ % kMost] = {id, false, false, false};
+  }
+  One *find(const World *w, uint32_t id) {
+    if (w != world) return nullptr;
+    for (uint32_t i = 0; i < std::min(count, kMost); i++) if (all[i].id == id) return &all[i];
+    return nullptr;
+  }
 };
 
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
@@ -335,6 +391,8 @@ struct nt_v8_rt {
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
+  StyleNames style_names;
+  uint32_t own_iface[2] = {UINT32_MAX, UINT32_MAX};  // CSSStyleDeclaration and DOMTokenList, once a node has one
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
@@ -365,6 +423,7 @@ struct nt_v8_rt {
   World *short_world = nullptr;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
+  Fresh fresh;
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
@@ -384,6 +443,7 @@ struct nt_v8_rt {
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
+  bool has_pool = false;  // a collection since the last nt_v8_empty_pool
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);
@@ -409,6 +469,11 @@ inline void nt_go_on(nt_v8_rt *rt) {
 }
 
 // Entered around everything that is not already inside a host call of the right world.
+// nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
+bool nt_recording();
+v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
+void nt_count_code(const v8::ScriptCompiler::CachedData *code);
+
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
@@ -422,6 +487,7 @@ struct Enter {
   ~Enter() {
     // The host looks at what scripts did as soon as they are done.
     if (rt->waiting.count) nt_send_waiting(rt);
+    rt->fresh.count = 0;
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();
@@ -461,6 +527,7 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
 }
 // Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
 bool nt_node_of(const Value *v, nt_v8_node *);
+bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 // Whether a session looks at the page.

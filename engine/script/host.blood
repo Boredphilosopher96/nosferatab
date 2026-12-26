@@ -177,24 +177,46 @@ pub const WAITING_CALLS: u32 = 0xffff_ffff
 /// Whether an operation waits for the network, so that its call needs the page's real fetcher.
 pub fn needs_fetcher(op: u32) -> bool { op == IMPORT_SCRIPTS || op == WAIT_REQUEST }
 
+/// The request that a call waits for, when a driver holds it. The script stands still, so somebody has to
+/// tell the driver of it and get its answer.
+pub fn held_request(c: Call, args: [Arg]) -> Option<(nt.net.SessionRef, nt.net.RequestId)> {
+    if c.op != WAIT_REQUEST { return .None }
+    let net = c.host.page.with({ mut p => p.network() })?
+    let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
+    if net.with({ mut s => s.is_paused(id) }) == .Some(true) { .Some((net, id)) } else { .None }
+}
+
 /// Answers a call from V8 where no network is at hand, as in most tests: a worker's `importScripts`
 /// then finds only what needs no server.
 pub fn host_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper, nt.paint.Raster } {
-    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None } { connected_call(c, args, text) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, Ciphers.None } { connected_call(c, args, text) }
 }
 
 /// Answers a call from V8. The operations that [[needs_fetcher]] names wait for the network.
-pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, Ciphers, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper, nt.paint.Raster } {
+    // A host that has no short way: without its answer the long one follows.
+    if is_quick_op(c.op) { return }
     if is_dialog(c.op) {
         // Nobody can answer here.
         provide { Dialogs.None } { dialog_call(c, args, text) }
         return
     }
     if c.op == WAITING_CALLS { return waiting_calls(c, args, text) }
-    if has_stranger(c.op & ~QUICK, args) { return refuse_stranger(c.host) }
+    // The shim offers only nodes of this page here.
     if c.op & QUICK != 0 { return quick_call(c, args, text) }
+    if has_stranger(c.op, args) { return stranger_call(c, args, text) }
+    if c.op == DISPATCH && args.len() > 0 && args[0].kind == OBJECT && args[0].len == 0 {
+        // An event of another page comes over to the one where it happens.
+        match event_from_afar(c, args[0]) {
+            .Here { event } => return connected_call(c, [event], text)
+            .Refused => return
+            .Other => {}
+        }
+    }
+    if asks_for_size(c.op) { fit_around(c.host) }
     let is_direct = c.op & REFLECTED != 0 || c.op & ~SETS < EVENT_OPS && !is_scroll_op(c.op) && !is_input_action(c.op)
     if !is_direct { let _ = c.host.page.with({ mut p => if p.owes_frame { p.end_frame() } }) }
+    if asks_size(c.op) { fit_to_around(c.host) }
     if c.op == MOTION_LOAD || c.op == MOTION_HOST { return motion_call(c, args, text) }
     if (c.op & ~SETS) >> 8 == WINDOW_OPEN >> 8 || c.op == DOCUMENT_OPEN && args.len() > 2 { return if c.op == DOCUMENT_OPEN { open_window(c, args, text) } else { window_op(c, args, text) } }
     if c.op == MEDIA_API || c.op == MEDIA_HOST { return media_element_call(c, args) }
@@ -202,7 +224,7 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
     if c.op >= QUERY_STATE && c.op <= QUERY_INDETERMINATE { return query_command(c, text_of(arg(args, 0), text)) }
     if is_scroll_op(c.op) { return scroll_call(c, args, text) }
     if c.op & REFLECTED == 0 && c.op & ~SETS >= EVENT_OPS {
-        if is_unshown_call(c) { return }
+        if is_unshown_call(c, args, text) { return }
         if c.op & ~SETS >= WEB_OPS { return web_call(c, args, text) }
         loop_call(c, args, text)
         return
@@ -273,18 +295,18 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
     if stream != 0 { ret_stream(c, stream) }
 }
 
+/// Whether the answer can depend on how large the window is.
+priv fn asks_for_size(op: u32) -> bool {
+    op == STYLE_GET || op == STYLE_NAMED || op >= BOUNDING_RECT && op <= SCROLL_HEIGHT || op == INNER_WIDTH || op == INNER_HEIGHT
+        || op == MATCH_MEDIA || op == MEDIA_MATCHES
+}
+
 /// Whether the operation got a node of another document that it can't do without. An operation that
 /// takes any value, such as `postMessage`, still gets the object.
 priv fn has_stranger(op: u32, args: [Arg]) -> bool {
     if op == CONTAINS || op == IS_SAME_NODE { return false }
     let takes_nodes = op & REFLECTED == 0 && op & ~SETS < EVENT_OPS
     args.any({ a => a.pad == 2 || (a.pad == 1 && takes_nodes) })
-}
-
-/// Chromium adopts such a node or compares it. Here its id means nothing outside of its own page.
-priv fn refuse_stranger(h: Host) needs { Js } {
-    let _ = h.page.with({ mut p => p.ledger.note(.Script, .Behavior, "node.other-document", nt.dom.ROOT) })
-    Js.throw_dom("NotSupportedError", "Nodes of another document are not supported yet. Create the node with the document that it goes into.")
 }
 
 /// Whether an operation reads the document and nothing else: no styles, and no change. What is missing
@@ -311,6 +333,11 @@ priv fn waiting_calls(c: Call, args: [Arg], text: view str) needs { Js, nt.text.
         while at < args.len() {
             at = recorded_calls(mut p, c, args, at, text)
             if at >= args.len() { break }
+            if args[at].kind & QUICK != 0 {
+                noted_calls(mut p, args[at..at + 1], text)
+                at += 1
+                continue
+            }
             let w = Waited.at(args, at)
             let all = w.args(args)
             canvas_call(mut p, Call { op: w.op, this: w.this, ..c }, all[0..w.count], text)

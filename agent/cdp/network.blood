@@ -61,6 +61,7 @@ fn Server.settings(s: Server, t: u64) -> nt.proto.Command {
     }
     .NetSettings {
         headers: [plain(h) for h in n.headers], user_agent: n.user_agent.clone(), languages: n.languages.clone(), platform: n.platform.clone(), hints: n.hints.clone(), offline: n.offline, no_cache: n.no_cache, patterns
+        asks_login: s.sessions.any({ x => x.page == s.tabs[t].page && x.asks_login })
     }
 }
 
@@ -176,6 +177,7 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             } else { patterns.push(nt.proto.NetPattern { url: "*", kind: "", at_response: false }) }
             s.sessions[i].patterns = patterns
             s.sessions[i].fetches = true
+            s.sessions[i].asks_login = flag_or(p, "handleAuthRequests", false)?
             s.update_observing()
             s.ask(r, link, page, s.settings(t), .Empty)
             .Later
@@ -184,6 +186,7 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             if !s.sessions[i].fetches { return ok() }
             s.sessions[i].patterns = []
             s.sessions[i].fetches = false
+            s.sessions[i].asks_login = false
             s.ask(r, link, page, s.settings(t), .Empty)
             s.update_observing()
             .Later
@@ -191,6 +194,17 @@ fn Server.network_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
         "Fetch.continueRequest" | "Fetch.continueResponse" => {
             let decision: nt.proto.NetDecision = .Continue { url: optional_text(p, "url")?, method: optional_text(p, "method")?, headers: read_header_list(p, "headers")?, body: read_bytes(p, "postData")? }
             s.ask(r, link, page, .Decide { request: s.request_of(page, p)?, decision }, .Empty)
+            .Later
+        }
+        "Fetch.continueWithAuth" => {
+            let given: Result<Option<std.json.Cursor>, std.json.Bad> = try p.opt_field("authChallengeResponse")
+            let .Ok(.Some(c)) = given else { fail bad("authChallengeResponse") }
+            let login: Option<nt.proto.NetLogin> = match text_param(c, "response")? {
+                "Default" | "CancelAuth" => .None
+                "ProvideCredentials" => .Some(nt.proto.NetLogin { name: text_or_empty(c, "username")?, password: text_or_empty(c, "password")? })
+                _ => { fail bad("response") }
+            }
+            s.ask(r, link, page, .DecideLogin { request: s.request_of(page, p)?, login }, .Empty)
             .Later
         }
         "Fetch.fulfillRequest" => {
@@ -343,8 +357,11 @@ fn belongs(c: nt.proto.Cookie, url: view str) -> bool {
     same_host && below && (!c.secure || url.starts_with("https:") || host == "localhost" || host.starts_with("127."))
 }
 
-/// Values of one name stand on lines of their own, as Chromium does for `Set-Cookie`, or after commas.
-priv fn headers_json(all: [nt.proto.NetHeader]) -> str {
+/// Values of one name stand on lines of their own, as Chromium does for `Set-Cookie` and for all headers of
+/// an answer as it came, or after commas.
+priv fn headers_json(all: [nt.proto.NetHeader]) -> str { joined_json(all, ", ") }
+
+priv fn joined_json(all: [nt.proto.NetHeader], mark: str) -> str {
     let out = "{"
     for k in 0..all.len() {
         let is_repeated = false
@@ -353,7 +370,7 @@ priv fn headers_json(all: [nt.proto.NetHeader]) -> str {
         let value = all[k].value.clone()
         for j in k + 1..all.len() {
             if !all[j].name.eq_ignore_ascii_case(all[k].name) { continue }
-            value.push(if all[k].name.eq_ignore_ascii_case("set-cookie") { "\n" } else { ", " })
+            value.push(if all[k].name.eq_ignore_ascii_case("set-cookie") { "\n" } else { mark })
             value.push(all[j].value)
         }
         if out.len() > 1 { out.push(",") }
@@ -407,14 +424,14 @@ priv fn timing_json(t: nt.proto.NetTiming, at: f64) -> str {
     "{\"requestTime\":${at - std.num.max(t.first_byte, 0.0) / 1000.0},\"proxyStart\":-1,\"proxyEnd\":-1,\"dnsStart\":$dns_start,\"dnsEnd\":${t.dns},\"connectStart\":$connect_start,\"connectEnd\":$connected,\"sslStart\":${if t.tls < 0.0 { -1.0 } else { t.connect }},\"sslEnd\":${t.tls},\"workerStart\":-1,\"workerReady\":-1,\"workerFetchStart\":-1,\"workerRespondWithSettled\":-1,\"sendStart\":$sent,\"sendEnd\":$sent,\"pushStart\":0,\"pushEnd\":0,\"receiveHeadersStart\":${t.first_byte},\"receiveHeadersEnd\":${t.first_byte}}"
 }
 
-fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: u32, news: nt.proto.NetNews, blob: [u8]) {
+fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: u32, frame: u32, news: nt.proto.NetNews, blob: [u8]) {
     let page = s.tabs[t].page
     if news is .Sent { kind: "Document", after: .None, .. } {
         // Only the last ones can still be asked for.
         if s.documents.len() >= 256 {
             for k in 0..s.documents.len() {
                 let d = s.documents[k]
-                if s.tab_at(d.page) is .Some(at) && (s.tabs[at].document == d.document || s.tabs[at].loading == d.document) { continue }
+                if s.tab_at(d.page) is .Some(at) && (s.tabs[at].document == d.document || s.tabs[at].loading == d.document || s.tabs[at].frames.any({ f => f.document == d.document || f.loading == d.document })) { continue }
                 let _ = s.documents.try_remove(k)
                 break
             }
@@ -423,12 +440,13 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
     }
     let id = s.name_of(t, request)
     let loader = loader_of(s.tabs[t], document)
-    let frame = s.tabs[t].id.clone()
+    let asker = match frame_at(s.tabs[t], frame) { .Some(k) => s.tabs[t].frames[k].url.clone(), .None => s.tabs[t].url.clone() }
+    let frame = frame_id(s.tabs[t], frame)
     let time = "\"timestamp\":$at"
     match news {
         .Sent { url, method, headers, kind, after, wall } => {
             let hash = url.find("#") ?? url.len()
-            let about = if kind == "Document" { quoted(url[0..hash]) } else { quoted(s.tabs[t].url) }
+            let about = if kind == "Document" { quoted(url[0..hash]) } else { quoted(asker) }
             let redirect = ""
             if after is .Some(h) {
                 if h.http > 0 { s.emit_extra(page, id, h) }
@@ -436,7 +454,7 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
             }
             let extra = match after { .Some(h) => h.http > 0, .None => false }
             // Which line asked is not known yet.
-            let initiator = match kind { "Document" => "{\"type\":\"other\"}", "Fetch" => "{\"type\":\"script\"}", _ => "{\"type\":\"parser\",\"url\":$about}" }
+            let initiator = match kind { "Document" => "{\"type\":\"other\"}", "Fetch" | "XHR" | "EventSource" => "{\"type\":\"script\"}", _ => "{\"type\":\"parser\",\"url\":$about}" }
             s.emit_network(page, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":\"$loader\",\"documentURL\":$about,\"request\":${request_json(url, method, headers, blob)},$time,\"wallTime\":$wall,\"initiator\":$initiator,\"redirectHasExtraInfo\":$extra$redirect,\"type\":\"$kind\",\"frameId\":\"$frame\",\"hasUserGesture\":false}")
         }
         .Wire { headers } => s.emit_network(page, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$id\",\"associatedCookies\":[],\"headers\":${headers_json(headers)},\"connectTiming\":{\"requestTime\":$at}}")
@@ -460,6 +478,18 @@ fn Server.network_event(mut s: Server, t: u64, at: f64, request: u64, document: 
                 .Closed => ("Closed", time.clone())
             }
             s.emit_network(page, "Network.webSocket$method", "{\"requestId\":\"$id\",$more}")
+        }
+        .LoginAsked { url, method, headers, kind, origin, scheme, realm, by_proxy } => {
+            let what = "{\"requestId\":\"$PAUSED$request\",\"request\":${request_json(url, method, headers, [])},\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"authChallenge\":{\"source\":\"${if by_proxy { "Proxy" } else { "Server" }}\",\"origin\":${quoted(origin)},\"scheme\":\"$scheme\",\"realm\":${quoted(realm)}}}"
+            for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].asks_login { return s.emit(i, "Fetch.authRequired", what) } }
+            s.command(page, .DecideLogin { request, login: .None })
+        }
+        .Preflight { url, headers, wall } => {
+            let what = request_json(url, "OPTIONS", headers, [])
+            s.emit_network(page, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":\"\",\"documentURL\":${quoted(asker)},\"request\":$what,$time,\"wallTime\":$wall,\"initiator\":{\"type\":\"preflight\"},\"redirectHasExtraInfo\":false,\"type\":\"Preflight\",\"hasUserGesture\":false}")
+            let paused = "{\"requestId\":\"$PAUSED$request\",\"request\":$what,\"frameId\":\"$frame\",\"resourceType\":\"Preflight\",\"networkId\":\"$id\"}"
+            for i in 0..s.sessions.len() { if s.sessions[i].page == page && s.sessions[i].fetches { return s.emit(i, "Fetch.requestPaused", paused) } }
+            s.command(page, .Decide { request, decision: .Continue { url: .None, method: .None, headers: .None, body: .None } })
         }
         .Paused { url, method, headers, kind, head } => {
             let answer = match head { .Some(h) => ",\"responseStatusCode\":${h.status},\"responseStatusText\":${quoted(h.reason)},\"responseHeaders\":${header_list_json(h.headers)}", .None => "" }
@@ -491,7 +521,7 @@ priv fn Server.emit_extra(mut s: Server, page: u32, id: view str, h: nt.proto.Ne
         all.push("\r\n")
         text = ",\"headersText\":${quoted(all)}"
     }
-    s.emit_network(page, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$id\",\"blockedCookies\":[],\"headers\":${headers_json(h.headers)},\"resourceIPAddressSpace\":\"Local\",\"statusCode\":${h.status}$text}")
+    s.emit_network(page, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$id\",\"blockedCookies\":[],\"headers\":${joined_json(h.headers, "\n")},\"resourceIPAddressSpace\":\"Local\",\"statusCode\":${h.status}$text}")
 }
 
 priv fn Server.emit_network(mut s: Server, page: u32, method: view str, params: view str) {

@@ -9,6 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Chromium's limit for the headers of an answer. For all heads of a request together, with the trailers. */
+#define HEAD_MAX (256u << 10)
+/* What Chromium still reads of a body that nobody wants, so that the connection can be used again. */
+#define DRAIN_MAX (16u << 10)
+#define DRAIN_NS 5000000000
+
 /* Chunks of a body are joined up to this size, so that one event carries much data. */
 #define JOIN_MAX (256u << 10)
 /* Downloads pause while this much waits for the engine, and go on at half of it. */
@@ -43,10 +49,16 @@ typedef struct job {
   struct curl_slist *list; /* The headers, for curl. */
   buffer headers; /* Name, 0, value, 0, and so on. Checked. */
   char *url, *method;
+  char *proxy; /* May be empty. */
+  /* Of a tunnel through it: how far it is, the status of the proxy's last answer, and its challenge. */
+  enum { UNKNOWN_WAY, IN_TUNNEL, NO_TUNNEL } way;
+  uint32_t proxy_status;
+  char *challenge;
   uint8_t *body;
   size_t body_len;
   buffer head, reason;
-  size_t head_bytes;
+  /* Of the last head, and of all with their trailers. */
+  size_t head_bytes, all_head_bytes;
   /* Of a stream: `out` from `out_at` waits for the socket. */
   buffer out;
   size_t out_at;
@@ -56,7 +68,10 @@ typedef struct job {
   int is_open, readable, writable;
   uint64_t key;
   uint32_t status, flags;
-  int answered, paused;
+  int answered, paused, held;
+  /* Once nobody wants the answer any more: how much of it came since, and until when more may come. */
+  size_t drained;
+  int64_t drain_until;
   int64_t started; /* In ns. */
   char detail[CURL_ERROR_SIZE];
 } job;
@@ -85,6 +100,8 @@ struct nt_net {
    * for the next one. */
   crowd crowds[2];
   nt_conn *conns;
+  /* How many requests have a `drain_until`. */
+  int drains;
   /* A connection got free or was closed, and a request may wait for one. */
   int has_room;
   /* When the timer of `set` goes off, in ns. */

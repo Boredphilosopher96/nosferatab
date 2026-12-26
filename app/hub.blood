@@ -41,6 +41,10 @@ priv struct Seat {
     is_running: bool
     /// The page whose dialog its script waits at, or 0. Then `is_asleep` means that sleep.
     dialog: u32
+    /// It waits for a request that a driver holds, and not at a dialog.
+    judged: bool
+    /// The browser context of the page of `dialog`.
+    context: u32
     /// Ends the sleep of a lane that doesn't hold the door. `None` while its thread starts.
     waker: Option<nt.poll.Waker>
 }
@@ -76,7 +80,7 @@ fn Hub.new(move front: Front, move door: Door, door_waker: nt.poll.Waker, most: 
 }
 
 priv fn empty_seat() -> Seat {
-    Seat { contexts: [], commands: [], ended: [], is_asleep: false, since: 0, owes: false, is_running: true, dialog: 0, waker: .None }
+    Seat { contexts: [], commands: [], ended: [], is_asleep: false, since: 0, owes: false, is_running: true, dialog: 0, judged: false, context: 0, waker: .None }
 }
 
 fn Hub.add_seat(mut h: Hub) -> u32 {
@@ -134,10 +138,15 @@ priv fn Hub.is_called(h: Hub, i: u64) -> bool {
     let page = h.seats[i].dialog
     if page == 0 { return !h.seats[i].commands.is_empty() || !h.seats[i].ended.is_empty() }
     // All else waits with the script.
-    h.is_closing || !h.front.server.has_page(page) || h.seats[i].commands.any({ e => answers_dialog(e, page) })
+    h.is_closing || !h.front.server.has_page(page) || h.seats[i].commands.any({ e => if h.seats[i].judged { judges(e, page, h.seats[i].context) } else { answers_dialog(e, page) } })
 }
 
 priv fn answers_dialog(e: nt.proto.Envelope, page: u32) -> bool { e.page == page && e.command is .HandleDialog { .. } }
+
+priv fn judges(e: nt.proto.Envelope, page: u32, context: u32) -> bool {
+    // To fetch in place of the page, a driver asks for the cookies first.
+    e.page == page && e.command is .Decide { .. } | .DecideLogin { .. } || e.context == context && e.command is .Cookies | .SetCookies { .. }
+}
 
 /// Gives each lane its commands. Answers whether that woke another than `me`.
 fn Hub.route(mut h: Hub, me: u32, now: u64) -> bool needs { std.sys.Net, std.os.Libc, nt.poll.Native } {
@@ -171,11 +180,14 @@ fn Hub.route(mut h: Hub, me: u32, now: u64) -> bool needs { std.sys.Net, std.os.
 fn Hub.meet(mut h: Hub, me: u32, mut replies: Vec<nt.proto.Reply>, mut events: Vec<nt.proto.Event>, owes: bool, now: u64, mut work: Work) needs { std.sys.Net, nt.poll.Native, std.sys.Stdio, std.os.Libc } {
     h.seats[me.to_u64()].owes = owes
     // Replies come before the events of the same turn, as the server wants them.
+    for e in events { if e.kind is .Wanted { .. } { h.front.server.event(e.clone()) } }
     for r in move std.mem.take(mut replies) { h.front.server.reply(r) }
     for e in move std.mem.take(mut events) {
+        if e.kind is .Wanted { .. } { continue }
         if e.kind is .Crashed { reason } { std.sys.Stdio.eprintln("nosferatab: page ${e.page} crashed: $reason") }
         h.front.server.event(e)
     }
+    h.front.server.end_turn()
     let _ = h.route(me, now)
     h.front.flush()
     if h.front.is_unsettled && h.holder != NOBODY { h.door_waker.wake() }
@@ -203,6 +215,7 @@ enum Said {
 /// Hands over what lane `me` has to tell before its script waits at a dialog, and the dialog itself.
 fn Hub.open_dialog(mut h: Hub, me: u32, page: u32, mut news: Vec<nt.proto.Event>, now: u64) needs { std.sys.Net, nt.poll.Native, std.os.Libc } {
     h.seats[me.to_u64()].dialog = page
+    h.seats[me.to_u64()].context = h.front.server.context_of(page)
     for e in move std.mem.take(mut news) { h.front.server.event(e) }
     let _ = h.route(me, now)
     h.front.flush()
@@ -228,7 +241,33 @@ fn Hub.hear_dialog(mut h: Hub, me: u32, now: u64) -> Said needs { nt.poll.Native
     .Waits
 }
 
+/// Takes what a driver has decided about the requests of a page whose script waits for one of them, or puts
+/// lane `me` to sleep until there is something. `None` when nobody can decide any more.
+fn Hub.hear_judge(mut h: Hub, me: u32, now: u64) -> Option<Vec<nt.proto.Envelope>> needs { nt.poll.Native } {
+    let i = me.to_u64()
+    let page = h.seats[i].dialog
+    h.wake_up(me, now)
+    let out: Vec<nt.proto.Envelope> = []
+    while h.seats[i].commands.find_index({ e => judges(e, page, h.seats[i].context) }) is .Some(k) {
+        let taken: Result<nt.proto.Envelope, std.NotFound> = try h.seats[i].commands.remove(k)
+        if move taken is .Ok(e) { out.push(move e) }
+    }
+    if !out.is_empty() { return .Some(move out) }
+    if h.is_closing || !h.front.server.has_page(page) { return .None }
+    h.seats[i].is_asleep = true
+    if h.napper == me { h.napper = NOBODY }
+    h.call_porter()
+    .Some(move out)
+}
+
+fn Hub.answer_judge(mut h: Hub, move replies: Vec<nt.proto.Reply>) needs { std.sys.Net, nt.poll.Native, std.os.Libc } {
+    for r in move replies { h.front.server.reply(r) }
+    h.front.flush()
+    if h.front.is_unsettled && h.holder != NOBODY { h.door_waker.wake() }
+}
+
 fn Hub.end_dialog(mut h: Hub, me: u32) {
+    h.seats[me.to_u64()].judged = false
     h.seats[me.to_u64()].is_asleep = false
     h.seats[me.to_u64()].dialog = 0
 }

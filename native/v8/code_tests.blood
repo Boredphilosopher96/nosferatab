@@ -1,0 +1,87 @@
+/// Bytecode from one process for the next. Here they are runtimes.
+namespace nt.v8
+
+/// Long enough to count, with functions that run and functions that don't.
+priv fn long_source(last: view str) -> str {
+    let out = "function used(a) { return (() => a + 1)() }\nfunction never() { return 'never' }\n"
+    for i in 0..400 { out.push("function f$i(x) { return x * $i + 'some text to be long' }\n") }
+    out.push(last)
+    out
+}
+
+/// The number of an entry in 8 bytes, the lowest first.
+priv fn wide(mut to: Vec<u8>, n: u64) { for i in 0..8u64 { to.push((n >> (i * 8) & 255).to_u8()) } }
+
+/// A new runtime, a page in it, and how often V8 took saved code and refused it while the page ran this.
+priv fn next_run(source: view str) -> (str, u32, u32) needs { Native, TestSym } {
+    let rt = open()
+    let (used, refused) = code_counts()
+    let got = provide { V8(rt) } { eval(nt.script.Js.open_world(host_of(PAGE), "page"), source) }
+    rt.close()
+    let (now, then) = code_counts()
+    (got, now - used, then - refused)
+}
+
+/// Puts one entry with this code into a file and hands that over.
+priv fn serve(path: view str, code: [u8], sum: [u8], key: [u8], tag: u32) needs { Native, std.sys.Fs } {
+    let entry: Vec<u8> = []
+    entry.push_bytes(key)
+    entry.push_bytes(sum)
+    wide(mut entry, 0)
+    wide(mut entry, code.len())
+    let _ = try std.sys.Fs.write(path.to_owned(), code.to_vec())
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.to_owned(), .Read)
+    if move opened is .Ok(fd) { use_code(std.os.into_raw(move fd), tag, entry) }
+}
+
+test "a new runtime runs a long script from bytecode that a clean one made" {
+    provide { Native, TestSym, std.sys.SystemFs } {
+        let source = long_source("used(1) + f7(1)")
+        let module = long_source("globalThis.got = used(2); export {}")
+        record_code("/tmp")
+        let rt = open()
+        let seen: Vec<Recorded> = []
+        provide { V8(rt) } {
+            let w = nt.script.Js.open_world(host_of(PAGE), "page")
+            assert eval(w, source) == "\"27some text to be long\""
+            let m = nt.script.Js.compile_module(w, module, "https://example.test/m.js")?
+            let _ = nt.script.Js.link_module(m, [])
+            let _ = nt.script.Js.evaluate_module(w, m)?
+            assert eval(w, "got") == "3"
+            seen = rt.recorded()
+        }
+        rt.close()
+        record_code("")
+        assert [(s.is_module, s.source == if s.is_module { module } else { source }) for s in seen] == [(false, true), (true, true)]
+        // `used`, and in the script `f7`. V8 compiles the arrow function together with `used`.
+        assert [s.functions.trim().split(" ").len() for s in seen] == [2, 1]
+
+        let clean = open()
+        let whole = clean.make_code(seen[0]) ?? []
+        let other = clean.make_code(seen[1]) ?? []
+        assert clean.make_code(Recorded { source: long_source("var = 1"), functions: "1 2 x 99999999999", is_module: false }) == .None
+        clean.close()
+        // Another runtime, because V8 keeps what it compiled by its source.
+        let plain = open()
+        let bare = plain.make_code(Recorded { source: source.clone(), functions: "", is_module: false }) ?? []
+        plain.close()
+        // The functions that ran are in it.
+        assert bare.len() > 0 && whole.len() > bare.len() && other.len() > 0
+
+        let path = "/tmp/nt-code-${std.perf.now_ns()}"
+        let key = code_key(source, false)
+        serve(path, whole, code_sum(whole), key, code_tag())
+        assert next_run(source) == ("\"27some text to be long\"", 1, 0)
+        // Another text, another version, damaged code, and code that V8 itself refuses.
+        assert next_run(long_source("used(1) + f8(1)")) == ("\"28some text to be long\"", 0, 0)
+        serve(path, whole, code_sum(whole), key, code_tag() + 1)
+        assert next_run(source) == ("\"27some text to be long\"", 0, 0)
+        serve(path, whole, code_sum(bare), key, code_tag())
+        assert next_run(source) == ("\"27some text to be long\"", 0, 0)
+        let short = whole[0..whole.len() / 2]
+        serve(path, short, code_sum(short), key, code_tag())
+        assert next_run(source) == ("\"27some text to be long\"", 0, 1)
+        use_code(-1, 0, [])
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
