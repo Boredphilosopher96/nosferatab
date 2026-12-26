@@ -382,6 +382,7 @@ constexpr Mix::ColorSpace kSpaces[] = {
     Mix::ColorSpace::kOKLab, Mix::ColorSpace::kLCH, Mix::ColorSpace::kOKLCH, Mix::ColorSpace::kHSL, Mix::ColorSpace::kHWB};
 
 uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4); return v; }
+constexpr uint32_t kFillSharp = 4;  // FILL_SHARP in engine/paint/ops.blood
 std::shared_ptr<const Font> font_at(const uint8_t *p, size_t i) { return fonts().get(word(p, i) & kFontNumber); }
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
 
@@ -469,7 +470,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
         break;
       case kImage: if (word(p, 9) > 2) return false; break;
       case kImageTiles: if (word(p, 1) > 2) return false; break;
-      case kFillPath: if (word(p, 1) > 2) return false; [[fallthrough]];
+      case kFillPath: if ((word(p, 1) & ~kFillSharp) > 2) return false; [[fallthrough]];
       case kClipPath: case kStrokePath: if (!path_is_sound(p, kWords[op], n)) return false; break;
       default: break;
     }
@@ -926,7 +927,12 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kFillRect: canvas.drawRect(rect_at(p, 0), fill(word(p, 4))); break;
     case kFillRRect: canvas.drawRRect(rrect_at(p, 0), fill(word(p, 12))); break;
     case kFillDRRect: canvas.drawDRRect(rrect_at(p, 0), rrect_at(p, 12), fill(word(p, 24))); break;
-    case kFillPath: canvas.drawPath(path_at(p, 2, n, word(p, 1)), fill(word(p, 0))); break;
+    case kFillPath: {
+      SkPaint paint = fill(word(p, 0));
+      if (word(p, 1) & kFillSharp) paint.setAntiAlias(false);
+      canvas.drawPath(path_at(p, 2, n, word(p, 1) & ~kFillSharp), paint);
+      break;
+    }
     case kStrokePath: draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
     case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
@@ -1003,7 +1009,7 @@ class Reach {
       case kImageTiles: r.add(rect_at(p, 2)); break;
       case kLine: r.add(number(p, 0), number(p, 1)), r.add(number(p, 2), number(p, 3)), r.grow(number(p, 4)); break;
       case kGlyphs: r.glyphs(p, 3, n, word(p, 0), number(p, 1)); break;
-      case kFillPath: if (word(p, 1) == 2) return false; r.path(p, 2, n); break;
+      case kFillPath: if ((word(p, 1) & 3) == 2) return false; r.path(p, 2, n); break;
       // A miter reaches four half widths.
       case kStrokePath: r.path(p, 5, n), r.grow(number(p, 0) * 2); break;
       case kShape:
