@@ -34,10 +34,10 @@ namespace {
 // The numbers of engine/canvas/ops.blood.
 enum Op : uint32_t {
   kReset = 1, kSave, kRestore, kMatrix, kColor, kGradient, kPattern, kLine, kDash, kAlpha, kBlend, kShadow, kSmoothing,
-  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kOps
+  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kOps
 };
 // Words of each operation. Those with an open end have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 5, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 5, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0};
 constexpr bool open_ended(uint32_t op) {
   return op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels;
 }
@@ -420,6 +420,12 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
   State &s = c.states.back();
   switch (op) {
     case kReset: reset(c); break;
+    case kErase: {
+      SkPixmap px;
+      c.surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+      if (c.surface->peekPixels(&px)) px.erase(c.opaque ? SkColors::kBlack : SkColors::kTransparent);
+      break;
+    }
     case kSave: if (c.states.size() < kMaxStates) { c.states.push_back(State(s)); k.save(); } break;
     case kRestore: if (c.states.size() > 1) { c.states.pop_back(); k.restore(); } break;
     case kMatrix: k.setMatrix(matrix_at(p, 0)); break;
@@ -601,9 +607,9 @@ int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
   auto c = canvas_of(id);
   SkPixmap px;
-  if (!c || !c->surface) return 0;
+  if (!c) return 0;
   std::lock_guard l(c->lock);
-  if (!c->surface->peekPixels(&px)) return 0;
+  if (!(c->surface ? c->surface->peekPixels(&px) : c->still->peekPixels(&px))) return 0;
   Capped to(out, cap);
   bool done;
   // 92 is what ImageEncoder takes when the page names no quality.

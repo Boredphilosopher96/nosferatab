@@ -86,6 +86,8 @@ NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
 /* While a host call waits for something else, such as the network, its time doesn't count. */
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_collect(nt_v8_rt *);
+/* Bytes outside of V8 that go when wrappers do, more or fewer than before. V8 collects sooner. */
+NT_API void nt_v8_weigh(nt_v8_rt *, int64_t bytes);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
 /* Who made the current host call: the name of the member, the innermost place in a script, and the

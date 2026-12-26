@@ -17,6 +17,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-external-memory-accounter.h"
 #include "v8-fast-api-calls.h"
 
 using v8::Local;
@@ -172,6 +173,7 @@ struct nt_v8_rt {
   std::deque<Interface> interfaces;
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
+  v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;

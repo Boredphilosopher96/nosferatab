@@ -935,7 +935,7 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     }
     uint32_t k = is_wrapper(o) ? field(o, kClass) >> 1 : 0;
     std::string name = k ? rt->interfaces[k - 1].name : "Object";
-    throw_uncloneable(rt, w, name == "MessagePort" ? "A MessagePort could not be cloned because it was not transferred." : name + " object could not be cloned.");
+    throw_uncloneable(rt, w, name == "MessagePort" || name == "OffscreenCanvas" ? (name == "MessagePort" ? "A " : "An ") + name + " could not be cloned because it was not transferred." : name + " object could not be cloned.");
     return v8::Nothing<bool>();
   }
   // No page here is cross-origin isolated.
@@ -1315,6 +1315,11 @@ void nt_v8_terminate(nt_v8_rt *rt) { rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
+}
+void nt_v8_weigh(nt_v8_rt *rt, int64_t bytes) {
+  Enter e(rt);
+  if (bytes > 0) rt->outside.Increase(rt->iso, size_t(bytes));
+  else rt->outside.Decrease(rt->iso, size_t(-bytes));
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   v8::Isolate::Scope is(rt->iso);
