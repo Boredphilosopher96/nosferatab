@@ -406,6 +406,18 @@ flowchart LR
   such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
+- An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
+  kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+- An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
+  worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
+  drops big bitmaps would never make it collect.
+
+**How does a worker's drawing get onto the page, when neither may touch the other?** The worker draws on
+a hidden canvas of its own empty page. After each task that drew, `show_drawings` copies the bitmap, which
+shares its memory until the next drawing, and puts it into the page's `Inbox`. Letters queue up there,
+but pictures don't: a new one replaces one that the page has not taken, and what the page no longer shows
+goes back the same way for the worker to free. So a worker that draws faster than the page looks costs
+three bitmaps and not hundreds.
 
 Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
 
