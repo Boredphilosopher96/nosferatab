@@ -25,6 +25,3 @@ had nothing to do, `who.c` samples whether a thread of the browser runs, and the
 The time of a wait is the browser's if it ran, else the network's if a request was under way, else nobody's: timers of
 the app, animations, and Playwright's own pauses. What is left is Playwright and Node. The app's own scripts are part
 of the browser's time. `SCRIPTS=FILE` in the environment of the suite notes how long they took.
-
-On Linux ours says that it runs on a Mac, and Playwright presses Control for `ControlOrMeta` there. `mac.cjs` makes it
-press Meta, so that both browsers do the same work.

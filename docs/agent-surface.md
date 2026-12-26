@@ -28,6 +28,21 @@ All of them translate to `nt.proto.Command`.
 | `nosferatab <command>` | Scripts and CI | `app` |
 | `nosferatab run steps.json` | A whole flow in one call | `app` |
 
+## Is the new deployment still right?
+
+    nosferatab compare https://app.example https://preview.app.example \
+      --state before.json --state after.json --path / --path /orders --hide .clock --out check
+
+opens each page in both deployments, waits for its data and the end of its animations, and says which elements and
+styles changed and what fails only in the new one: script errors, requests, status codes, and pages that lead
+elsewhere, such as to the sign-in. `check/` gets both pictures of every page, one that shows the change in both,
+and `report.md`. The last line of the answer is a `gh pr comment` command that puts report and pictures into a pull
+request. It exits with 0 if nothing changed, 5 if something did and 3 if a page could not be opened.
+
+The files of `--state` are what Playwright's `context.storageState({ path })` writes after a sign-in. Cookies only go
+to the sites they belong to, so two deployments mostly need one each. The report leaves out what follows a `?` in
+the two addresses, but paths, elements and texts that changed are in it.
+
 ## Chrome's DevTools
 
 Start `nosferatab serve --port 9222 --allow-origin devtools://devtools`, take the `webSocketDebuggerUrl` of a
