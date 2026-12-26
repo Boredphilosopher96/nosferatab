@@ -416,7 +416,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
         if (word(p, 6) > 2 || word(p, 7) > 2 || word(p, 10) % 2 || word(p, 10) > n - kWords[op]) return false;
         if (size_t at = kWords[op] + word(p, 10); word(p, 0) & (kShapeGradient | kShapePattern | kShapeText)) {
           if (word(p, 0) & kShapeGradient) {
-            if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) > 6 || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
+            if (n - at < 15 || word(p, at) > 1 || (word(p, at + 1) & 3) > 2 || word(p, at + 1) >> 2 >= std::size(kSpaces) || !word(p, at + 14) || word(p, at + 14) > (n - at - 15) / 5) return false;
             at += 15 + 5 * word(p, at + 14);
           } else if (word(p, 0) & kShapePattern) {
             if (n - at < 11 || word(p, at + 10) > n - at - 11 || !list_is_sound(p + (at + 11) * 4, word(p, at + 10), looks, level + 1)) return false;
@@ -552,9 +552,7 @@ sk_sp<SkShader> shape_gradient(const uint8_t *p) {
   if (number(p, 15) > 0) stop(0, 15);
   for (size_t i = 15; i < end; i += 5) stop(number(p, i), i);
   if (at.back() < 1) stop(1, end - 5);
-  Mix mix;
-  mix.fInPremul = Mix::InPremul::kNo;
-  if (word(p, 1) & 4) mix.fColorSpace = Mix::ColorSpace::kSRGBLinear;
+  Mix mix{Mix::InPremul::kNo, kSpaces[word(p, 1) >> 2]};
   SkGradient g({{colors.data(), colors.size()}, {at.data(), at.size()}, modes[word(p, 1) & 3]}, mix);
   float v[6];
   memcpy(v, p + 2 * 4, sizeof v);
@@ -1459,10 +1457,16 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   s.getMetrics(&m);
   SkString family;
   f->face->getFamilyName(&family);
-  float x = m.fXHeight;
+  float x = m.fXHeight, x_width = 0;
+  SkGlyphID x_glyph = f->face->unicharToGlyph('x');
+  if (x_glyph) x_width = s.getWidth(x_glyph);
+  // SimpleFontData::PlatformGlyphInit has the average and the widest glyph for the width of text fields.
 #ifdef __APPLE__
-  // SimpleFontData measures the glyph here instead of trusting CoreText.
-  if (SkGlyphID g = x ? f->face->unicharToGlyph('x') : 0) x = -glyph_bounds(s, g).fTop;
+  // It measures the glyph here instead of trusting CoreText.
+  if (x && x_glyph) x = -glyph_bounds(s, x_glyph).fTop;
+  float avg = x_width, max = -1;
+#else
+  float avg = m.fAvgCharWidth ? m.fAvgCharWidth : x_width, max = SkScalarRoundToScalar(m.fXMax - m.fXMin);
 #endif
   // SimpleFontData::NormalizedTypoAscentAndDescent.
   uint8_t t[4];
@@ -1473,7 +1477,7 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   }
   if (up <= 0 || up > all) up = -m.fAscent, all = up + m.fDescent;
   *o = {-m.fAscent, m.fDescent, m.fLeading, x, m.fCapHeight, m.fUnderlinePosition, m.fUnderlineThickness, uint32_t(f->face->getUnitsPerEm()),
-        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"),
+        family.equals("Times") || family.equals("Helvetica") || family.equals("Courier"), avg, max,
         all > 0 ? up / all : 0};
 }
 void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n, float *o) {

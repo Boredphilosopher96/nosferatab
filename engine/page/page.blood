@@ -8,19 +8,23 @@ pub enum Task {
     /// A script element was connected or got its source. Runs before the current JavaScript call
     /// returns, as the DOM standard requires. `nt.script` decides whether it runs at all.
     RunScript { node: nt.base.NodeRef }
+    /// A `link` element asks for a module that a script will want.
+    Preload { node: nt.base.NodeRef }
     /// The element's event handler attribute was set or removed. Read its value now.
     Handler { node: nt.base.NodeRef, name: nt.base.Atom }
     /// Runs before the current JavaScript call returns.
     Custom { node: nt.base.NodeRef, what: Reaction }
     Dispatch { target: nt.base.NodeRef, name: nt.base.Atom, bubbles: bool, cancelable: bool }
+    /// An attribute of the date that has focus has made its fields anew or disabled it.
+    FocusedDate { node: nt.base.NodeRef }
     /// A `toggle` event, unless a newer one took its place.
     Toggle { toggle: Toggle }
     /// The `popover` attribute of an open popover got another meaning.
     ClosePopover { node: nt.base.NodeRef }
     /// The user has shown interest in an element, or none any more, for as long as its delay.
     Interest { turn: Turn }
-    /// The answer to [[Page.request]].
-    Loaded { id: nt.net.RequestId, node: nt.base.NodeRef, bytes: Vec<u8>, ok: bool }
+    /// The answer to [[Page.request]]. `head` is missing when there was none.
+    Loaded { id: nt.net.RequestId, node: nt.base.NodeRef, head: Option<nt.net.Head>, bytes: Vec<u8>, ok: bool }
     /// What became of a request of [[Page.start]] that `nt.script` sent.
     Answer { news: nt.net.News }
 }
@@ -70,6 +74,16 @@ pub struct Page {
     /// Queries by selector, from scripts and agents.
     pub finder: nt.css.Finder
     pub input: Input
+    /// Forms whose entries are being read or that are being reset, which listeners can't start again.
+    pub busy_forms: Vec<nt.base.NodeRef>
+    /// Sorted by when they were given.
+    pub form_values: Vec<FormValue>
+    /// Forms that ask their listeners whether to submit, who can't ask that again.
+    pub submitting: Vec<nt.base.NodeRef>
+    pub radios: Radios
+    /// Names and controls of the form that a script asked about last.
+    priv form_names: Option<FormNames>
+    priv past_names: std.Map<u32, PastNames>
     /// Filled by `customElements.define`.
     pub custom: Vec<CustomName>
     /// The place of each name in `custom`, by atom.
@@ -120,6 +134,7 @@ pub struct Page {
     priv unfinished: Vec<nt.base.NodeId>
     priv pending: Vec<Pending>
     imports: Imports
+    preloads: Preloads
     pub images: nt.image.Images
     /// How its SVG files look at the sizes they are shown at.
     priv files: nt.paint.SvgFiles
@@ -163,12 +178,12 @@ pub fn Page.new(key: std.crypto.SipKey, options: Options) -> Page {
     images.dpr = options.viewport.dpr
     Page {
         key
-        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), anchors: Anchors.new(), custom: [], custom_at: std.Map.new(), options
+        doc: nt.dom.Doc.new(), names: move names, ledger: nt.base.Ledger.new(), styles: move styles, cssom: Cssom.new(), states: nt.css.States.new(), finder: nt.css.Finder.new(), input: Input.new(), scrolls: Scrolls.new(), anchors: Anchors.new(), busy_forms: [], form_values: [], submitting: [], radios: Radios.new(), form_names: .None, past_names: std.Map.new(), custom: [], custom_at: std.Map.new(), options
         fragments: nt.layout.Tree.new(), boxes: nt.layout.Kept.new(), display: nt.paint.List.new(), canvases: nt.canvas.Canvases.new()
         url: nt.net.Url.blank(), base_url: nt.net.Url.blank(), referrer: "", policy: .StrictOriginWhenCrossOrigin, ready: .Complete, stale: .Style
         times: Times { parse: none, load: none, style: none, layout: none, paint: none }
         record: .None, watch: .None, now: [], later: [], observed: false, observes_old_style: false, mutations: [], below: .Layout, changes: [], mime: "", modified: "", parser: .None
-        open_scripts: 0, unfinished: [], pending: [], imports: Imports.new(), dead: [], net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: [], overlays: Overlays.new()
+        open_scripts: 0, unfinished: [], pending: [], imports: Imports.new(), preloads: Preloads.new(), dead: [], net: nt.net.SessionRef.none(), net_owner: 0, owns_net: false, store: nt.store.StoreRef.none(), tab: 0, owns_store: false, fonts: [], overlays: Overlays.new()
         images: move images, files: nt.paint.SvgFiles.new(key), svg_boxes: .None, marked: [], looked: 0, seen_rare: 1, seen_reused: 0, seen_sweeps: 0, sweep_at: SWEEP_AT, written: false
     }
 }
@@ -250,7 +265,8 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
         match p.stale {
             .Style => restyle(mut p)
             .Layout => {
-                hold_anchors(mut p)
+                if p.anchors.is_chosen { p.anchors.fresh.clear() } else { hold_anchors(mut p) }
+                p.anchors.is_chosen = false
                 p.boxes.layout(p.doc, mut p.styles, p.images, p.options.viewport, mut p.fragments, mut p.ledger)
                 request_fonts(mut p)
                 p.stale = .Paint
@@ -262,13 +278,15 @@ pub fn Page.bring_to(mut p: Page, may_stay: Stale) needs { nt.text.Shaper } {
                 p.svg_boxes = .None
                 p.input.moved_under = true
                 restore_offsets(mut p)
+                show_choices(mut p)
                 follow_moves(mut p)
                 follow_anchors(mut p)
                 count(mut p.times.layout, start)
                 if p.is_recording() { p.did(.Layout { boxes: p.fragments.fragments.len().to_u32() }, start) }
             }
             .Paint => {
-                nt.paint.paint_page(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, mut p.display, mut p.ledger)
+                let marks = p.edit_marks()
+                nt.paint.paint_page(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, mut p.display, mut p.ledger, marks)
                 p.fragments.changes.clear()
                 p.stale = .Nothing
                 // Text in a drawing asks for its fonts only now.
@@ -386,6 +404,13 @@ priv fn restyle(mut p: Page) needs { nt.text.Shaper } {
     let damage = p.styles.update(p.doc, mut p.names, changes, p.states, v.size, v.dpr, mut p.ledger)
     // What that was the last of looks different at once.
     if p.finish_leaving() { damage = std.num.max(damage, p.styles.update(p.doc, mut p.names, [], p.states, v.size, v.dpr, mut p.ledger)) }
+    if p.styles.is_overgrown() {
+        // The boxes name their styles, and anchors are chosen by both.
+        if p.anchors.is_chosen { p.anchors.fresh.clear() } else { hold_anchors(mut p) }
+        p.anchors.is_chosen = true
+        p.styles.start_again(p.doc, mut p.names, p.states, mut p.ledger)
+        damage = .Rebuild
+    }
     p.states.seen()
     let after = match damage { .None => Stale.Nothing, .Paint => Stale.Paint, .Layout | .Reshape | .Rebuild => Stale.Layout }
     p.stale = if after > p.below { after } else { p.below }
