@@ -1,0 +1,252 @@
+/// What drivers hear of a page's frames.
+namespace nt.driver
+
+/// A frame that drivers know.
+priv struct SeenFrame {
+    key: u32
+    parent: u32
+    host: Option<nt.script.Host>
+    /// The number of its document, or 0 before the first.
+    document: u32
+    /// The document on its way: its number in the network session, and its own.
+    arriving: u32
+    next: u32
+    /// The document is new and nobody has heard of it. `asked` if it was on its way before.
+    is_new: bool
+    asked: bool
+    url: str
+    name: str
+    reported: u8
+    openings: u32
+}
+
+struct FrameWatch {
+    /// [[nt.script.frame_changes]] when the frames were looked at.
+    changes: u32
+    frames: Vec<SeenFrame>
+}
+fn FrameWatch.new() -> FrameWatch { FrameWatch { changes: 0, frames: [] } }
+
+/// The number of the document that a frame shows, or 0.
+fn FrameWatch.document_of(w: FrameWatch, key: u32) -> u32 {
+    for f in w.frames { if f.key == key { return f.document } }
+    0
+}
+
+priv fn Browser.put_event(b: Browser, page: u32, move kind: nt.proto.EventKind) needs { std.sys.Clock } {
+    b.outbox.put(nt.proto.Event { page, at: std.sys.Clock.now().to_f64() / 1_000_000_000.0, kind, blob: [] })
+}
+
+priv fn Browser.next_document(mut b: Browser, i: u64) -> u32 {
+    b.tabs[i].last_document += 1
+    b.tabs[i].last_document
+}
+
+/// Learns which frames came and went and what they load, so that requests find their documents. The new
+/// documents themselves are told of after the requests that brought them, by [[Browser.show_frames]].
+fn Browser.meet_frames(mut b: Browser, i: u64) needs { std.sys.Clock } {
+    let host = b.tabs[i].host
+    let changes = nt.script.frame_changes(host)
+    if changes == b.tabs[i].frames.changes { return }
+    b.tabs[i].frames.changes = changes
+    let page = b.tabs[i].id
+    let views = nt.script.frame_views(host)
+    let known = std.mem.take(mut b.tabs[i].frames.frames)
+    // The inner ones go first.
+    let k = known.len()
+    while k > 0 {
+        k -= 1
+        let key = known[k].key
+        if !views.any({ v => v.key == key }) { b.put_event(page, .FrameDetached { frame: key }) }
+    }
+    let now: Vec<SeenFrame> = []
+    for v in views {
+        let f = SeenFrame { key: v.key, parent: v.parent, host: .None, document: 0, arriving: 0, next: 0, is_new: false, asked: false, url: "", name: "", reported: PHASES, openings: 0 }
+        if known.find_index({ x => x.key == v.key }) is .Some(at) {
+            f = std.mem.replace(mut known[at], f)
+        } else { b.put_event(page, .FrameAttached { frame: v.key, parent: v.parent }) }
+        if v.host is .Some(h) && f.host != .Some(h) {
+            let owner = h.page.with({ mut p => p.net_owner }) ?? 0
+            f.asked = f.arriving != 0 && f.arriving == owner
+            f.document = if f.asked { f.next } else { b.next_document(i) }
+            b.own(owner, page, f.document, v.key)
+            f.host = .Some(h)
+            f.is_new = true
+            if f.asked { f.arriving = 0 }
+        }
+        f.name = v.name.clone()
+        if v.arriving != f.arriving {
+            // Nothing came of the one before.
+            if f.arriving != 0 { b.put_event(page, .FrameStayed { frame: v.key, document: f.next }) }
+            f.arriving = v.arriving
+            if v.arriving != 0 {
+                f.next = b.next_document(i)
+                b.own(v.arriving, page, f.next, v.key)
+                b.put_event(page, .FrameNavigating { frame: v.key, document: f.next, url: v.asked.clone() })
+            }
+        }
+        now.push(move f)
+    }
+    b.tabs[i].frames.frames = move now
+}
+
+/// Tells of new documents in frames and of new addresses.
+fn Browser.show_frames(mut b: Browser, i: u64) needs { std.sys.Clock } {
+    let page = b.tabs[i].id
+    for k in 0..b.tabs[i].frames.frames.len() {
+        let f = b.tabs[i].frames.frames[k]
+        let .Some(h) = f.host else { continue }
+        let (key, document, asked, name, is_new) = (f.key, f.document, f.asked, f.name.clone(), f.is_new)
+        let url = h.page.with({ mut p => p.url.href() }) ?? { continue }
+        if !is_new && url == f.url { continue }
+        b.tabs[i].frames.frames[k].url = url.clone()
+        if !is_new {
+            b.put_event(page, .FrameMoved { frame: key, url })
+            continue
+        }
+        b.tabs[i].frames.frames[k].is_new = false
+        b.tabs[i].frames.frames[k].reported = 0
+        b.tabs[i].frames.frames[k].openings = nt.script.openings(h)
+        b.put_event(page, .FrameCommitted { frame: key, document, url, name, asked })
+    }
+}
+
+/// Tells how far the documents in frames are. Comes after what V8 has to say, which begins with their worlds.
+fn Browser.report_frame_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
+    let page = b.tabs[i].id
+    let count = b.tabs[i].frames.frames.len()
+    // The inner ones load first.
+    for n in 0..count {
+        let k = count - 1 - n
+        let f = b.tabs[i].frames.frames[k]
+        let .Some(h) = f.host else { continue }
+        if f.is_new { continue }
+        let (key, document) = (f.key, f.document)
+        // `document.open()` starts it over.
+        let openings = nt.script.openings(h)
+        if openings != f.openings {
+            b.tabs[i].frames.frames[k].openings = openings
+            b.tabs[i].frames.frames[k].reported = 0
+        }
+        let phases = [(nt.script.Until.Parsed, nt.proto.Phase.Parsed), (nt.script.Until.Load, nt.proto.Phase.Loaded), (nt.script.Until.Idle, nt.proto.Phase.Idle)]
+        for step in b.tabs[i].frames.frames[k].reported.to_u64()..phases.len() {
+            if !nt.script.has_reached(h, phases[step].0) { break }
+            b.tabs[i].frames.frames[k].reported += 1
+            b.put_event(page, .FrameReached { frame: key, document, phase: phases[step].1 })
+        }
+    }
+}
+
+/// Whether frames have something to tell that is not in the outbox yet.
+fn Browser.look_at_frames(mut b: Browser, i: u64) needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } {
+    if nt.script.frame_changes(b.tabs[i].host) != b.tabs[i].frames.changes { nt.script.fill_frames(b.tabs[i].host) }
+}
+
+/// Lets the documents of frames run what every new document has to.
+fn Browser.share_scripts(b: Browser, i: u64) {
+    let all = [nt.script.FrameScript { source: s.source.clone(), world: s.world.clone() } for s in b.tabs[i].scripts]
+    let _ = b.tabs[i].host.with_web({ mut w => w.subframes.scripts = std.mem.take(mut all) })
+}
+
+// Nodes in frames
+
+/// The document that a node is in, and the node without an inspector session.
+priv fn placed(top: nt.script.Host, target: nt.proto.Target) -> (nt.script.Host, nt.proto.Target) needs { nt.script.Js } {
+    let t = sessionless(target)
+    if t is .Ref { id, generation } {
+        let node = nt.base.NodeRef { node: nt.base.NodeId { raw: id }, generation }
+        if home_of(top, node) is .Some(h) { return (h, t) }
+    }
+    (top, t)
+}
+
+/// The document among those of a page that has this node.
+priv fn home_of(top: nt.script.Host, node: nt.base.NodeRef) -> Option<nt.script.Host> {
+    let all = nt.script.family(top)
+    if all.len() == 1 { return .Some(top) }
+    for h in all {
+        // Without numbers, two documents can have the same references.
+        if h.page.with({ mut p => p.doc.is_numbered() && p.doc.resolve(node).is_some() }) == .Some(true) { return .Some(h) }
+    }
+    .None
+}
+
+/// Puts the frames into what [[node_info]] says about the nodes of `h`.
+priv fn with_frames(h: nt.script.Host, move n: nt.proto.NodeInfo) -> nt.proto.NodeInfo {
+    let frame: u32 = if n.is_root { nt.script.frame_key(h) } else { 0 }
+    let nodes: Vec<nt.proto.NodeInfo> = []
+    for c in move n.nodes { nodes.push(with_frames(h, move c)) }
+    let inner: Vec<nt.proto.NodeInfo> = []
+    for c in move n.inner { inner.push(with_frames(h, move c)) }
+    if n.kind == 1 && n.local_name == "iframe" {
+        frame = nt.script.frame_shown_by(h, nt.base.NodeRef { node: nt.base.NodeId { raw: n.id }, generation: n.generation })
+        for x in nt.script.subframe_hosts(h) {
+            if nt.script.frame_key(x) != frame { continue }
+            let document = x.page.with({ mut p => node_info(mut p, nt.dom.ROOT, 0, false) })
+            if move document is .Some(d) { inner.push(move d) }
+        }
+    }
+    nt.proto.NodeInfo {
+        id: n.id, generation: n.generation, kind: n.kind, name: n.name, local_name: n.local_name, value: n.value, children: n.children, attributes: n.attributes, is_root: n.is_root
+        frame, nodes: move nodes, inner: move inner
+    }
+}
+
+priv fn marked(h: nt.script.Host, move answer: nt.proto.Answer) -> nt.proto.Answer {
+    match move answer {
+        .Node { node } => .Node { node: with_frames(h, move node) }
+        other => move other
+    }
+}
+
+/// The boxes of a node on the screen, wherever its document is.
+priv fn boxes_of(h: nt.script.Host, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    if nt.script.frame_key(h) == 0 { return found(h.page.with({ mut p => try boxes(mut p, target) }))? }
+    let all = found(h.page.with({ mut p => try boxes_in_window(mut p, target) }))?
+    let out: Vec<nt.proto.Box> = []
+    for r in all { if on_screen(h, r) is .Some(x) { out.push(x) } }
+    .Boxes { boxes: out }
+}
+
+priv fn boxes_in_window(mut p: nt.page.Page, target: nt.proto.Target) -> Vec<nt.page.CssRect> needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let n = node_at(mut p, target)?
+    p.bring_to(.Paint)
+    let all: Vec<nt.page.CssRect> = []
+    p.boxes(n, mut all)
+    [p.in_window(r) for r in all]
+}
+
+/// From the window of a document in a frame to what the screen shows.
+priv fn on_screen(h: nt.script.Host, r: nt.page.CssRect) -> Option<nt.proto.Box> needs { nt.text.Shaper } {
+    let at = nt.script.in_outermost(h, r)?
+    let pan = nt.script.topmost(h).page.with({ mut p => p.pan() }) ?? (0.0, 0.0)
+    .Some(nt.proto.Box { x: at.x - pan.0, y: at.y - pan.1, w: at.w, h: at.h })
+}
+
+priv fn box_model_of(h: nt.script.Host, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    if nt.script.frame_key(h) == 0 { return found(h.page.with({ mut p => try box_model(mut p, target) }))? }
+    let answer = found(h.page.with({ mut p => try layout_in_window(mut p, target) }))?
+    let .Layout { element, bounds, edges, scroll_width, scroll_height, display, position, notes } = move answer else { return .Done }
+    let at: Option<nt.proto.Box> = if bounds is .Some(r) { on_screen(h, nt.page.CssRect { x: r.x, y: r.y, w: r.w, h: r.h }) } else { .None }
+    .Layout { element: move element, bounds: at, edges: move edges, scroll_width, scroll_height, display: move display, position: move position, notes: move notes }
+}
+
+priv fn layout_in_window(mut p: nt.page.Page, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let .Layout { element, bounds, edges, scroll_width, scroll_height, display, position, notes } = layout(mut p, target)? else { return .Done }
+    let at: Option<nt.proto.Box> = if bounds is .Some(b) { .Some(box_of(p.in_window(nt.page.CssRect { x: b.x, y: b.y, w: b.w, h: b.h }))) } else { .None }
+    .Layout { element: move element, bounds: at, edges: move edges, scroll_width, scroll_height, display: move display, position: move position, notes: move notes }
+}
+
+priv fn reveal_node(h: nt.script.Host, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let _ = found(h.page.with({ mut p => try reveal(mut p, target) }))?
+    if nt.script.frame_key(h) == 0 { return .Done }
+    let at = found(h.page.with({ mut p => try border_in_window(mut p, target) }))?
+    if at is .Some(r) { nt.script.reveal_around(h, r) }
+    .Done
+}
+
+priv fn border_in_window(mut p: nt.page.Page, target: nt.proto.Target) -> Option<nt.page.CssRect> needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let n = node_at(mut p, target)?
+    let .Some(r) = p.border_box(n) else { return .None }
+    .Some(p.in_window(r))
+}

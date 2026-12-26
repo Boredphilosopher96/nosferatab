@@ -37,6 +37,8 @@ priv struct Tab {
     /// The session that gets what the mouse drags, or 0.
     drags_to: u32
     console: Console
+    /// What drivers know of its frames.
+    frames: FrameWatch
     workers: TabWorkers
     /// The numbers of its documents in the network session, oldest first.
     owners: Vec<u32>
@@ -67,7 +69,7 @@ priv struct Tab {
 fn Tab.new(id: u32, host: nt.script.Host, window: u32, owner: u32) -> Tab {
     Tab {
         id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], past: Past.new(), workers: TabWorkers.new(), url: nt.net.Url.blank(), loading: .None, asking: .None, error: "", saved: false
-        given_up: 0, extended: false, online_since: 0, watched: .None, drags_to: 0, console: Console.new(), owners: [owner], profile: .None, window, held: false, stays: .None
+        given_up: 0, extended: false, online_since: 0, watched: .None, drags_to: 0, console: Console.new(), frames: FrameWatch.new(), owners: [owner], profile: .None, window, held: false, stays: .None
     }
 }
 
@@ -743,11 +745,14 @@ priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
 }
 
 /// See [[Outbox.collect_inspected]].
-priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js } {
+priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js, nt.text.Shaper } {
+    if b.options.events { for i in 0..b.tabs.len() { b.look_at_frames(i) } }
     b.report_requests()
     let any = false
     for i in 0..b.tabs.len() { any = b.hear_workers(i) || any }
-    b.outbox.collect_inspected() || any
+    any = b.outbox.collect_inspected() || any
+    if b.options.events { for i in 0..b.tabs.len() { b.report_frame_phases(i) } }
+    any
 }
 
 // Commands
@@ -759,7 +764,7 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { nt.proto.Failure }
 {
     if command is .Inspect { .. } | .Mouse { .. } | .Touch { .. } | .DragInput { .. } | .Key { .. } | .InsertText { .. } | .Paste { .. } | .Press { .. } { return hand_in(mut b, page, command)? }
-    if command is .Open { .. } | .Wait { .. } | .Evaluate { .. } | .SignIn { .. } | .Navigate { .. } { return set_out(mut b, page, command)? }
+    if command is .Open { .. } | .Wait { .. } | .Evaluate { .. } | .SignIn { .. } | .Navigate { .. } | .NavigateFrame { .. } { return set_out(mut b, page, command)? }
     carry_out(mut b, page, command, mut blob)?
 }
 
@@ -860,6 +865,12 @@ priv fn set_out(mut b: Browser, page: u32, command: nt.proto.Command) -> Step
             let clock = std.sys.Clock.now()
             resume(mut b, page, command, clock, 0)?
         }
+        .NavigateFrame { frame, url } => {
+            let i = b.tab(page)?
+            let before = b.tabs[i].frames.document_of(frame)
+            if !nt.script.go_in_frame(b.tabs[i].host, frame, url) { fail failure("not_found", "No frame with given id found", "") }
+            .Asked { question: before.to_u64(), within_ms: DOCUMENT_MS }
+        }
         _ => .Done { answer: .Done }
     }
 }
@@ -959,16 +970,32 @@ priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob
         .Screenshot { path, full_page, target, max_pixels } => screenshot(mut b, i, path, full_page, target, max_pixels, mut blob)?
         .Capture { clip, scale, format, quality } => capture(mut b, i, clip, scale, if format == .Jpeg { .Some(quality) } else { .None }, mut blob)?
         .Compare { baseline, path } => compare(mut b, i, baseline, path)?
-        .Describe { target } => found(h.page.with({ mut p => try describe_node(mut p, sessionless(target)) }))?
-        .Tree { target, depth } => found(h.page.with({ mut p => try tree(mut p, target, depth) }))?
+        .Describe { target } => {
+            let (x, t) = placed(h, target)
+            marked(x, found(x.page.with({ mut p => try describe_node(mut p, t) }))?)
+        }
+        .Tree { target, depth } => {
+            let (x, t) = match target { .Some(t) => placed(h, t), .None => (h, nt.proto.Target.Selector { css: "" }) }
+            marked(x, found(x.page.with({ mut p => try tree(mut p, if target.is_some() { .Some(t.clone()) } else { .None }, depth) }))?)
+        }
+        .FrameOwner { frame } => {
+            let .Some(at) = nt.script.frame_owner(h, frame) else { fail failure("not_found", "Frame with the given id was not found.", "") }
+            marked(at.host, found(at.host.page.with({ mut p => try describe_node(mut p, .Ref { id: at.node.node.raw, generation: at.node.generation }) }))?)
+        }
         .Follow { targets } => b.follow_nodes(i, targets)
         .Paths { targets } => {
             let direct: Vec<nt.proto.Target> = []
             for t in targets { direct.push(sessionless(t)) }
-            h.page.with({ mut p => paths(mut p, direct) }) ?? .Done
+            paths(h, direct)
         }
-        .Matched { target } => found(h.page.with({ mut p => try matched(mut p, sessionless(target)) }))?
-        .Computed { target } => found(h.page.with({ mut p => try computed(mut p, sessionless(target)) }))?
+        .Matched { target } => {
+            let (x, t) = placed(h, target)
+            found(x.page.with({ mut p => try matched(mut p, t) }))?
+        }
+        .Computed { target } => {
+            let (x, t) = placed(h, target)
+            found(x.page.with({ mut p => try computed(mut p, t) }))?
+        }
         .Sheets => h.page.with({ mut p => sheets(mut p) }) ?? .Done
         .SheetText { sheet } => found(h.page.with({ mut p => try sheet_text(p, sheet) }))?
         .EditStyles { edits } => {
@@ -981,20 +1008,33 @@ priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob
             sheets(mut p)
         }) ?? .Done
         .Alter { target, change } => b.alter(i, target, change)?
-        .Markup { target } => found(h.page.with({ mut p => try markup(mut p, sessionless(target)) }))?
-        .Boxes { target } => found(h.page.with({ mut p => try boxes(mut p, sessionless(target)) }))?
-        .Reveal { target } => found(h.page.with({ mut p => try reveal(mut p, sessionless(target)) }))?
+        .Markup { target } => {
+            let (x, t) = placed(h, target)
+            found(x.page.with({ mut p => try markup(mut p, t) }))?
+        }
+        .Boxes { target } => {
+            let (x, t) = placed(h, target)
+            boxes_of(x, t)?
+        }
+        .Reveal { target } => {
+            let (x, t) = placed(h, target)
+            reveal_node(x, t)?
+        }
         .Wrap { target, session, world, group } => {
-            let into = b.world(i, world)
-            let node = found(h.page.with({ mut p => try handle_of(mut p, sessionless(target)) }))?
-            let v = nt.script.wrap_node(h.page, into, node)
+            let (x, t) = placed(h, target)
+            let into = if x == h { b.world(i, world) } else { nt.script.frame_world(x, world) }
+            let node = found(x.page.with({ mut p => try handle_of(mut p, t) }))?
+            let v = nt.script.wrap_node(x.page, into, node)
             let json = nt.script.Js.inspected_object(into, session, v, group)
             nt.script.Js.drop_value(v)
             let .Some(made) = json else { fail failure("no_session", "the inspector session is not open", "") }
             .Object { json: made }
         }
         .Styles { target, properties } => found(document_with(h, target)?.page.with({ mut p => try styles(mut p, target, properties) }))?
-        .BoxModel { target } => found(h.page.with({ mut p => try box_model(mut p, sessionless(target)) }))?
+        .BoxModel { target } => {
+            let (x, t) = placed(h, target)
+            box_model_of(x, t)?
+        }
         .Layout { target } => layout_in(document_with(h, target)?, sessionless(target))?
         .Logs { since } => b.logs(i, since)
         .Requests { since } => b.requests(i, since)
@@ -1020,7 +1060,7 @@ priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob
             let before = h.page.with({ mut p => p.has_network() })
             b.set_network(i, command)
             let now = h.page.with({ mut p => p.has_network() })
-            if now != before { nt.script.tell_network(h, now == .Some(true)) }
+            if now != before { for x in nt.script.family(h) { nt.script.tell_network(x, now == .Some(true)) } }
             .Done
         }
         .Decide { request, decision } => {
@@ -1064,30 +1104,42 @@ priv fn carry_out(mut b: Browser, page: u32, command: nt.proto.Command, mut blob
             let _ = b.world(i, name)
             .Done
         }
+        .FrameWorld { frame, name } => {
+            let .Some(x) = nt.script.host_of_frame(h, frame) else { fail failure("not_found", "No frame for given id found", "") }
+            let _ = nt.script.frame_world(x, name)
+            .Done
+        }
         .InitScript { id, source, world, now } => {
             let s = InitScript { id, source: source.clone(), world: world.clone() }
             if now { b.run_init(i, s) } else if !s.world.is_empty() { let _ = b.world(i, s.world) }
+            for x in nt.script.family(h) {
+                if x == h || !now && s.world.is_empty() { continue }
+                let into = nt.script.frame_world(x, s.world)
+                if now && nt.script.run_script(x, into, s.source, "", 1) is .Some(v) { nt.script.Js.drop_value(v) }
+            }
             b.tabs[i].scripts.push(move s)
+            b.share_scripts(i)
             .Done
         }
         .DropInitScript { id } => {
             b.tabs[i].scripts.retain({ s => s.id != id })
+            b.share_scripts(i)
             .Done
         }
         .Media { kind, features } => {
             let (media, known) = emulated(kind, features)
-            let _ = h.page.with() { mut p =>
-                p.emulate(nt.css.Media { touch: p.options.media.touch, ..media })
-                if !known { p.ledger.note(.Css, .Visual, "emulated-media", nt.dom.ROOT) }
+            for x in nt.script.family(h) {
+                let _ = x.page.with({ mut p => p.emulate(nt.css.Media { touch: p.options.media.touch, ..media }) })
             }
+            if !known { let _ = h.page.with({ mut p => p.ledger.note(.Css, .Visual, "emulated-media", nt.dom.ROOT) }) }
             .Done
         }
         .Emulate { what } => {
-            emulate(h, what)?
+            for x in nt.script.family(h) { if x == h || !(what is .Ground { .. }) { emulate(x, what)? } }
             .Done
         }
         .TouchScreen { points } => {
-            let _ = h.page.with({ mut p => p.set_touches(points) })
+            for x in nt.script.family(h) { let _ = x.page.with({ mut p => p.set_touches(points) }) }
             .Done
         }
         .InterceptDrags { session, on } => {
@@ -1171,6 +1223,14 @@ priv fn resume(mut b: Browser, page: u32, command: nt.proto.Command, since: u64,
             }
             .Done { answer: opened ?? .Done }
         }
+        .NavigateFrame { frame, .. } => {
+            if nt.script.frame_is_going(h, frame) { return .Later { within_ms: DOCUMENT_MS } }
+            b.report_requests()
+            let document = b.tabs[i].frames.document_of(frame)
+            if document == 0 { fail failure("not_found", "Frame was detached", "") }
+            // The same one is there after a step inside of it.
+            .Done { answer: .Navigating { document: if document.to_u64() == question { 0 } else { document } } }
+        }
         .Click { .. } | .Press { .. } => if b.tabs[i].loading.is_none() && !nt.script.wants_navigation(h) && nt.script.has_reached(h, .Load) && !nt.script.frames_load(h) { .Done { answer: .Done } } else { .Later { within_ms: 0 } }
         .Advance { .. } | .Finish => .Later { within_ms: 0 }
         _ => .Done { answer: .Done }
@@ -1204,7 +1264,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
     nt.script.Js.limit(b.options.script_limit_ms)
     let owner = b.new_owner()
-    b.own(owner, id, 0)
+    b.own(owner, id, 0, 0)
     let page = b.new_page(viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     b.options.hosts.set_owner(nt.script.Owner { group: host.group, outbox: b.outbox.raw, page: id })
@@ -1229,7 +1289,7 @@ fn Browser.close_tab(mut b: Browser, i: u64)
     b.drop_loading(i)
     let host = b.tabs[i].host
     if b.tabs[i].console.open { nt.script.Js.close_session(OWN_SESSIONS + host.group) }
-    b.forget_frames(i)
+    b.tabs[i].console.frames = []
     nt.inspect.drop_profile(host)
     let page = b.tabs[i].id
     nt.script.say_goodbye(host, false)
@@ -1369,7 +1429,7 @@ fn Browser.set_off(mut b: Browser, i: u64, url: view str, how: Arrival, sender: 
         return
     }
     let owner = b.new_owner()
-    b.own(owner, page, document)
+    b.own(owner, page, document, 0)
     let old = b.tabs[i].host.page.with({ mut p => p.net_owner }) ?? 0
     b.tabs[i].owners.push(owner)
     let request = b.net.with() { mut s =>
@@ -1478,9 +1538,11 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     if old.page.with({ mut p => p.move_record() }) is .Some(.Some(r)) { next.continue_record(r) }
     b.hear(i)
     b.tabs[i].console.problems = 0
-    b.forget_frames(i)
+    b.tabs[i].console.frames = []
     b.tabs[i].console.errors = 0
     b.forget_workers(i)
+    // They went with the document.
+    b.tabs[i].frames = FrameWatch.new()
     old.close()
     let url = nt.page.with_fragment(file.url, asked)
     b.tell(page, .Committed { document, url: url.href(), mime })
@@ -1509,6 +1571,8 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, send
     b.tabs[i].loading = .None
     b.tabs[i].online_since = 0
     b.tabs[i].url = url.clone()
+    b.tabs[i].frames = FrameWatch.new()
+    b.share_scripts(i)
     if b.profile.is_some() { b.bring_storage(host, nt.script.origin_of(url)) }
     nt.script.begin_load(host, move url, file.bytes, file.charset)
     b.arrive(i, how, sender, move left)

@@ -231,6 +231,9 @@ struct Names {
 // The worlds of one page. Node and object ids mean something only within one.
 struct Group {
   uint32_t id, open = 0;
+  // Of a document in a frame: the group of the outermost page, whose inspector sessions see this one too,
+  // and the frame's number there.
+  uint32_t root = 0, frame = 0;
   nt_v8_page page;  // goes with every call from its scripts
   std::vector<World *> worlds;
   Names names;

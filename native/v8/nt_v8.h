@@ -348,6 +348,9 @@ NT_API void nt_v8_throw_value(nt_v8_rt *, nt_v8_val);
 typedef void (*nt_v8_pause)(uint64_t user);
 NT_API void nt_v8_on_pause(nt_v8_rt *, nt_v8_pause pause);
 NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const uint8_t *json, size_t len); /* (js) */
+/* Before the first world of a document in a frame: its worlds belong to the sessions of the group `root`,
+ * which hear of them with the frame's number in `auxData`. */
+NT_API void nt_v8_inspect_frame(nt_v8_rt *, uint32_t group, uint32_t root, uint32_t frame);
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);

@@ -111,6 +111,8 @@ void deliver(void *channel, vi::StringBuffer *b) {
   v8_inspector__StringBuffer__DELETE(b);
   if (!r.empty()) static_cast<Session *>(channel)->replies.push_back(std::move(r));
 }
+// The group whose sessions see the worlds of `g`.
+uint32_t root_of(const Group &g) { return g.frame ? g.root : g.id; }
 }  // namespace
 
 void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
@@ -119,11 +121,13 @@ void nt_inspector_world(nt_v8_rt *rt, World *w, bool open) {
   Local<v8::Context> cx = w->context.Get(rt->iso);
   auto &c = *static_cast<const v8::Context *>(raw(cx));
   if (!open) return v8_inspector__V8Inspector__contextDestroyed(i->inspector, c);
-  std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"}";
-  v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(w->group->id), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
+  std::string aux = std::string("{\"isDefault\":") + (w->main ? "true" : "false") + ",\"type\":\"" + (w->main ? "default" : "isolated") + "\"" + (w->group->frame ? ",\"frame\":" + std::to_string(w->group->frame) : "") + "}";
+  v8_inspector__V8Inspector__contextCreated(i->inspector, c, number(root_of(*w->group)), view(w->name.data(), w->name.size()), view(aux.data(), aux.size()));
 }
 bool nt_inspected(const nt_v8_rt *rt, uint32_t group) {
   if (!rt->inspector) return false;
+  auto g = rt->groups.find(group);
+  if (g != rt->groups.end()) group = root_of(*g->second);
   for (auto &[id, s] : rt->inspector->sessions)
     if (s->group == group) return true;
   return false;
@@ -140,6 +144,15 @@ void nt_inspector_free(nt_v8_rt *rt) {
 
 extern "C" {
 
+void nt_v8_inspect_frame(nt_v8_rt *rt, uint32_t group, uint32_t root, uint32_t frame) {
+  std::unique_ptr<Group> &g = rt->groups[group];
+  if (!g) {
+    g = std::make_unique<Group>();
+    g->id = group;
+  }
+  g->root = root;
+  g->frame = frame;
+}
 void nt_v8_on_pause(nt_v8_rt *rt, nt_v8_pause pause) { rt->pause = pause; }
 void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *json, size_t len) {
   Enter e(rt);
@@ -158,7 +171,7 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     s = std::make_unique<Session>();
     s->group = group;
     for (size_t k = 0; k < rt->worlds.size(); k++)
-      if (rt->worlds[k] && rt->worlds[k]->group->id == group) nt_world(rt, uint32_t(k));
+      if (rt->worlds[k] && root_of(*rt->worlds[k]->group) == group) nt_world(rt, uint32_t(k));
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
