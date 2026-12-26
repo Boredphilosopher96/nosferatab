@@ -71,6 +71,8 @@ pub enum Refusal {
     Syntax
     /// An `@import` behind other rules, or another rule before one.
     Order
+    /// An `@namespace` where other rules than imports exist, since it changes what their selectors mean.
+    Namespace
 }
 
 priv fn Cssom.add_sheet(mut o: Cssom, move row: SheetRow) -> u32 {
@@ -328,8 +330,34 @@ priv fn flush_sheets(mut p: Page) {
     note_wanted(mut p)
 }
 
-/// In which part of a sheet a rule must stand. Layer names can come before imports.
-priv fn rank(kind: nt.css.RuleKind) -> u32 { match kind { .LayerStatement => 0, .Import => 1, .Namespace => 2, _ => 3 } }
+/// Where the parts of a sheet begin that rules must keep to: layer names, imports, namespaces, the others.
+@derive(Copy)
+priv struct Parts { imports: u32, namespaces: u32, others: u32, count: u32 }
+
+/// The first place at or behind `from` whose rule is of another kind.
+priv fn skip_kind(styles: nt.style.Styles, slot: u32, from: u32, kind: nt.css.RuleKind) -> u32 {
+    let i = from
+    while i < styles.rule_count(slot) && styles.rule_kind(slot, i) == kind { i += 1 }
+    i
+}
+
+priv fn parts(styles: nt.style.Styles, slot: u32) -> Parts {
+    let count = styles.rule_count(slot)
+    let imports = skip_kind(styles, slot, 0, .LayerStatement)
+    let namespaces = skip_kind(styles, slot, imports, .Import)
+    let others = skip_kind(styles, slot, namespaces, .Namespace)
+    // Layer names without imports or namespaces behind them are rules like the others.
+    if others == imports { Parts { imports: 0, namespaces: 0, others: 0, count } } else { Parts { imports, namespaces, others, count } }
+}
+
+priv fn Parts.takes(o: Parts, kind: nt.css.RuleKind, index: u32) -> bool {
+    match kind {
+        .LayerStatement => index <= o.imports || index >= o.others
+        .Import => index >= o.imports && index <= o.namespaces
+        .Namespace => o.count == o.others && index >= o.namespaces
+        _ => index >= o.others
+    }
+}
 
 /// Inserts a rule into a sheet, or into `parent` unless that is [[NO_ROW]].
 pub fn Page.insert_rule(mut p: Page, sheet: u32, parent: u32, text: view str, index: u32) -> Option<Refusal> {
@@ -338,19 +366,18 @@ pub fn Page.insert_rule(mut p: Page, sheet: u32, parent: u32, text: view str, in
     let slot = p.cssom.sheets[at].slot
     let count = p.styles.rule_count(slot)
     if index > count { return .Some(.Index { most: count }) }
-    let before = if index == 0 { 0u32 } else { rank(p.styles.rule_kind(slot, index - 1)) }
-    let after = if index == count { 3u32 } else { rank(p.styles.rule_kind(slot, index)) }
-    let done = p.styles.insert_rule(mut p.names, mut p.ledger, slot, index, text, { k => fits_between(k, before, after) })
+    let places = parts(p.styles, slot)
+    let done = p.styles.insert_rule(mut p.names, mut p.ledger, slot, index, text, { k => places.takes(k, index) })
     if done == .Syntax {
         // CSS closes what the end of the text leaves open.
         let start = text.len() - std.text.trim_start(text).len()
         let .Some(part) = nt.css.whole_rule(text[start..]) else { return .Some(.Syntax) }
         if part.text.len() == part.len || !is_blank(text[start + part.len..]) { return .Some(.Syntax) }
-        done = p.styles.insert_rule(mut p.names, mut p.ledger, slot, index, part.text, { k => fits_between(k, before, after) })
+        done = p.styles.insert_rule(mut p.names, mut p.ledger, slot, index, part.text, { k => places.takes(k, index) })
     }
     match done {
         .Syntax => { return .Some(.Syntax) }
-        .Order => { return .Some(.Order) }
+        .Order => { return .Some(if starts_with_word(text, "@namespace") { .Namespace } else { .Order }) }
         .Rules(_) => { }
     }
     if p.cssom.sheets[at].made && p.styles.rule_kind(slot, index) == .Import {
@@ -364,21 +391,21 @@ pub fn Page.insert_rule(mut p: Page, sheet: u32, parent: u32, text: view str, in
     .None
 }
 
-priv fn fits_between(kind: nt.css.RuleKind, before: u32, after: u32) -> bool {
-    let k = rank(kind)
-    k == 0 || k >= before && (after == 0 || k <= after)
-}
-
 priv fn insert_inside(mut p: Page, sheet: u32, parent: u32, text: view str, index: u32) -> Option<Refusal> {
     p.open_rule(parent)
     let count = p.cssom.rules[parent.to_u64()].rules.len().to_u32()
     if index > count { return .Some(.Index { most: count }) }
     let .Some((kind, whole)) = read_one(mut p, parent, text) else { return .Some(.Syntax) }
-    if rank(kind) == 1 || rank(kind) == 2 { return .Some(.Order) }
+    if kind is .Import | .Namespace { return .Some(.Order) }
     let id = p.cssom.add_rule(sheet, parent, kind, move whole)
     let _ = try p.cssom.rules[parent.to_u64()].rules.insert(index.to_u64(), id)
     p.touch_rule(parent)
     .None
+}
+
+priv fn starts_with_word(text: view str, word: view str) -> bool {
+    let from = std.text.trim_start(text)
+    from.len() >= word.len() && from.is_char_boundary(word.len()) && from[..word.len()].eq_ignore_ascii_case(word)
 }
 
 /// The one rule in `text`, for a place inside `parent`.
@@ -392,6 +419,13 @@ priv fn read_one(mut p: Page, parent: u32, text: view str) -> Option<(nt.css.Rul
     let me: u64 = if frame.is_empty() { 0 } else { 1 }
     if parsed.rules.len() <= me || parsed.rules[me].end.to_u64() != parsed.rules.len() { return .None }
     .Some((parsed.rules[me].kind, move part.text))
+}
+
+/// Whether a rule is an `@namespace` that has to stay, since other rules than imports exist.
+pub fn Page.must_stay(p: Page, sheet: u32, index: u32) -> bool {
+    let slot = p.cssom.sheets[sheet.to_u64()].slot
+    let count = p.styles.rule_count(slot)
+    index < count && p.styles.rule_kind(slot, index) == .Namespace && parts(p.styles, slot).others < count
 }
 
 /// Takes a rule out. False when there is none at `index`.
