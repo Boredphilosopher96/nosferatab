@@ -166,6 +166,8 @@ Touch ID or the Mac's password. This is built, and not yet tried with a person:
 But a shell could load a library into ours (`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. The hardened
 runtime of macOS stops that. `tools/sign-mac.sh` signs a build with it, and gives up only what V8's compiler needs.
 A build without it refuses to use the Keychain and says why.
+On a Mac whose System Integrity Protection was switched off, macOS takes such orders for every program, so there the
+signature doesn't help, and we don't notice it. Don't keep real passwords in the vault of such a Mac.
 
 ### Can one signature stop the prompt after each build?
 
@@ -392,7 +394,7 @@ Said plainly, so that nobody relies on it:
 | Profiles | Built: cookies, `localStorage` and IndexedDB (`app/profile.blood`, `agent/driver/profile.blood`, `engine/store/profile.blood`). |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | Built, and tried with Chromium on Linux. Not yet tried on a Mac |
-| Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
+| Hardened runtime | Built (`tools/sign-mac.sh`), and checked on an M1: its loader takes no orders. GitHub's machines can't check that if their System Integrity Protection is off |
 | Asking the person | Built (`app/keeper.blood`, `nt_guard_ask`), not yet tried with a person on a Mac |
 | `--in-page` | |
 

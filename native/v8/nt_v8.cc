@@ -318,6 +318,16 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
 }
 Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
 void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &info);
+void add_clonable(const v8::FunctionCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  World *w = world_of(cx);
+  Local<Value> prototype;
+  if (!w || info.Length() != 4 || !info[0]->IsString() || !info[1]->IsObject() || !info[2]->IsFunction() || !info[3]->IsFunction()) return;
+  if (!info[1].As<v8::Object>()->Get(cx, literal(iso, "prototype")).ToLocal(&prototype) || !prototype->IsObject()) return;
+  w->rt->hosted = true;
+  w->clonable.push_back({utf8(iso, info[0].As<v8::String>()), {iso, prototype.As<v8::Object>()}, {iso, info[2].As<v8::Function>()}, {iso, info[3].As<v8::Function>()}});
+}
 // Runs the setup of an interface and of its parents, before any script of this world can see it.
 // Answers what stands in for the interface, if anything.
 Local<Value> prepare(World *w, uint32_t iface) {
@@ -338,8 +348,10 @@ Local<Value> prepare(World *w, uint32_t iface) {
   Local<Value> f, r;
   if (nt_str(iso, k.setup.data(), k.setup.size()).ToLocal(&source) && v8::Script::Compile(cx, source).ToLocal(&script) && script->Run(cx).ToLocal(&f) &&
       f->IsFunction() && template_of(rt, iface)->GetFunction(cx).ToLocal(&own)) {
-    Local<Value> args[] = {own};
-    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
+    Local<v8::Function> maker;
+    if (!v8::Function::New(cx, add_clonable).ToLocal(&maker)) return {};
+    Local<Value> args[] = {own, maker};
+    if (f.As<v8::Function>()->Call(cx, v8::Undefined(iso), 2, args).ToLocal(&r)) return r->IsObject() ? r : Local<Value>();
   }
   // A page that is being stopped or has no stack left gets another chance.
   w->ready[iface] = false;
@@ -586,6 +598,11 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
       if ((letter == 'm' || letter == 'M') && v->IsObject()) a.handle = lend(rt, v);
       return true;
     }
+    case 'P':  // an object of ours, or else its text
+      if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
+      if (a.kind == NT_V8_OBJECT && a.len) { a.handle = lend(rt, v); return true; }
+      a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
+      return convert(m, cx, i, 'S', v, text, a);
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
       // The host refuses a node of another page, since that is a gap of ours and it keeps the list.
@@ -2195,14 +2212,17 @@ v8::MaybeLocal<Value> call_cloner(World *w, int argc, Local<Value> *args) {
   if (w->cloner.IsEmpty()) return {};
   return w->cloner.Get(rt->iso)->Call(cx, v8::Undefined(rt->iso), argc, args);
 }
-constexpr uint32_t kDescribed = UINT32_MAX;
-std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object> o, bool is_picture);
+// In the place of a number of [WriteHostObject].
+constexpr uint32_t kDescribed = UINT32_MAX, kIsClass = UINT32_MAX - 1;
+std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object> o);
 struct PacketWriter final : v8::ValueSerializer::Delegate {
   nt_v8_rt *rt;
   World *w;
   nt_v8_packet *to;
   v8::ValueSerializer *out = nullptr;
   std::vector<Local<v8::Object>> moving = {};  // wrappers, for each of which the reader has another
+  const Clonable *kind = nullptr;  // of the object that V8 asked for last, and what stands for it
+  Local<Value> state = {};
   PacketWriter(nt_v8_rt *r, World *in, nt_v8_packet *p) : rt(r), w(in), to(p) {}
   void ThrowDataCloneError(Local<v8::String> message) override { throw_uncloneable(rt, w, utf8(rt->iso, message)); }
   void write_text(Local<v8::Data> v) {
@@ -2210,17 +2230,42 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     out->WriteUint32(uint32_t(s.size()));
     out->WriteRawBytes(s.data(), s.size());
   }
+  // V8 only asks about each object when some class wants it.
   bool HasCustomHostObject(v8::Isolate *) override { return rt->hosted; }
   v8::Maybe<bool> IsHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
+    kind = nullptr;
     if (o->InternalFieldCount()) return v8::Just(true);
+    if (o->IsProxy()) return v8::Just(false);
     Local<v8::Private> mark = constant_key(iso, "hosted");
-    for (Local<Value> up = o->GetPrototype(); up->IsObject() && !up->IsProxy(); up = up.As<v8::Object>()->GetPrototype())
-      if (up.As<v8::Object>()->HasPrivate(iso->GetCurrentContext(), mark).FromMaybe(false)) return v8::Just(true);
+    World *maker = maker_of(iso, o);  // an object of another frame has its classes there
+    if (!maker) return v8::Just(false);
+    Local<Value> at = o->GetPrototype();
+    for (int depth = 0; depth < 8 && at->IsObject() && !at->IsProxy(); depth++, at = at.As<v8::Object>()->GetPrototype()) {
+      if (at.As<v8::Object>()->HasPrivate(iso->GetCurrentContext(), mark).FromMaybe(false)) return v8::Just(true);
+      for (const Clonable &c : maker->clonable) {
+        if (c.prototype != at) continue;
+        v8::TryCatch tc(iso);
+        Local<Value> args[] = {o};
+        if (!c.save.Get(iso)->Call(iso->GetCurrentContext(), v8::Undefined(iso), 1, args).ToLocal(&state)) {
+          if (tc.HasTerminated()) { tc.ReThrow(); return v8::Nothing<bool>(); }
+          return v8::Just(false);
+        }
+        kind = &c;
+        return v8::Just(true);
+      }
+    }
     return v8::Just(false);
   }
   // Wrappers and DOMExceptions have internal fields, so V8 asks here for them. The number written
   // first is the place among those that move, from 1, or 0 for an exception. Copies come after what moves.
+  // Objects of a class of World::clonable have kIsClass there.
   v8::Maybe<bool> WriteHostObject(v8::Isolate *iso, Local<v8::Object> o) override {
+    if (kind) {
+      out->WriteUint32(kIsClass);
+      out->WriteUint32(uint32_t(kind->name.size()));
+      out->WriteRawBytes(kind->name.data(), kind->name.size());
+      return out->WriteValue(iso->GetCurrentContext(), state);
+    }
     auto place = std::find(moving.begin(), moving.end(), o);
     if (place != moving.end()) {
       out->WriteUint32(uint32_t(place - moving.begin()) + 1);
@@ -2238,8 +2283,8 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     }
     const Identity *who = is_wrapper(o) ? identity(iso, o) : nullptr;
     std::string name = who ? rt->interfaces[who->iface].name : "Object";
-    if (!o->InternalFieldCount() || name == "ImageData") {
-      std::unique_ptr<nt_v8_packet> about = describe(rt, w, o, name == "ImageData");
+    if (!o->InternalFieldCount()) {
+      std::unique_ptr<nt_v8_packet> about = describe(rt, w, o);
       if (!about) return v8::Nothing<bool>();
       out->WriteUint32(kDescribed);
       out->WriteUint32(uint32_t(to->described.size()));
@@ -2264,12 +2309,12 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
     return v8::Just(uint32_t(to->modules.size() - 1));
   }
 };
-std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object> o, bool is_picture) {
+std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object> o) {
   v8::Isolate *iso = rt->iso;
   Local<v8::Context> cx = iso->GetCurrentContext();
   World *maker = maker_of(iso, o);
-  Local<Value> given[] = {o, v8::Undefined(iso), v8::Boolean::New(iso, is_picture)}, about;
-  if (maker && !call_cloner(maker, 3, given).ToLocal(&about)) return nullptr;
+  Local<Value> given[] = {o, v8::Undefined(iso)}, about;
+  if (maker && !call_cloner(maker, 2, given).ToLocal(&about)) return nullptr;
   if (about.IsEmpty() || !about->IsArray()) {
     throw_uncloneable(rt, w, utf8(iso, o->GetConstructorName()) + " object could not be cloned.");
     return nullptr;
@@ -2283,7 +2328,7 @@ std::unique_ptr<nt_v8_packet> describe(nt_v8_rt *rt, World *w, Local<v8::Object>
   std::tie(packet->bytes, packet->len) = out.Release();
   return packet;
 }
-// V8 allows no JavaScript while it reads.
+// V8 allows no JavaScript while it reads, except where this says so.
 struct PacketReader final : v8::ValueDeserializer::Delegate {
   World *w;
   const nt_v8_packet *from;
@@ -2296,6 +2341,28 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
     uint32_t place;
     if (!in->ReadUint32(&place)) return {};
     if (place == kDescribed) return in->ReadUint32(&place) && place < copies.size() ? copies[place] : v8::MaybeLocal<v8::Object>();
+    if (place == kIsClass) {
+      uint32_t n;
+      const void *at;
+      Local<Value> state, made;
+      Local<v8::Context> cx = iso->GetCurrentContext();
+      if (!in->ReadUint32(&n) || !in->ReadRawBytes(n, &at)) return {};
+      std::string name(static_cast<const char *>(at), n);
+      if (!in->ReadValue(cx).ToLocal(&state)) return {};
+      v8::Isolate::AllowJavascriptExecutionScope allow(iso);
+      auto find = [&] { return std::find_if(w->clonable.begin(), w->clonable.end(), [&](const Clonable &c) { return c.name == name; }); };
+      auto c = find();
+      if (c == w->clonable.end()) {  // it loads when something reads its name
+        Local<v8::String> s;
+        Local<Value> ignored;
+        if (!nt_str(iso, name.data(), name.size()).ToLocal(&s) || !cx->Global()->Get(cx, s).ToLocal(&ignored)) return {};
+        c = find();
+      }
+      if (c == w->clonable.end()) return {};
+      Local<Value> args[] = {state};
+      if (!c->make.Get(iso)->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&made) || !made->IsObject()) return {};
+      return made.As<v8::Object>();
+    }
     if (place) return place <= moved.size() ? moved[place - 1] : v8::MaybeLocal<v8::Object>();
     Local<Value> part[3];
     for (Local<Value> &p : part) {
@@ -2549,10 +2616,11 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::Integer::NewFromUnsigned(iso, uint32_t(iface)));
   Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
   // The members of a global object are its own properties, by Web IDL's [Global].
-  Local<v8::ObjectTemplate> holder = rt->window >= 0 && iface == size_t(rt->window) ? t->InstanceTemplate() : proto;
+  // Those of a `Location` too, and nobody can change them there, by its [LegacyUnforgeable].
+  bool is_window = rt->window >= 0 && iface == size_t(rt->window), is_location = int32_t(iface) == rt->location;
+  Local<v8::ObjectTemplate> holder = is_window || is_location ? t->InstanceTemplate() : proto;
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
-  bool is_window = rt->window >= 0 && iface == size_t(rt->window), is_location = int32_t(iface) == rt->location;
   if (is_window) t->Inherit(names_of_window(rt, uint32_t(iface)));
   else if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
   classify(rt, iface);
@@ -2745,7 +2813,7 @@ const intptr_t *references() {
   static const std::vector<intptr_t> all = [] {
     std::vector<intptr_t> r;
     auto add = [&r](auto f) { r.push_back(reinterpret_cast<intptr_t>(f)); };
-    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(blank_called), add(field_called);
+    add(member_called), add(interface_called), add(interface_wanted), add(function_called), add(add_clonable), add(blank_called), add(field_called);
     add(late_get), add(late_set), add(late_wanted), add(index_get), add(name_get), add(name_set), add(name_delete), add(name_list);
     add(index_put), add(index_query), add(index_set), add(index_define), add(index_delete), add(index_list);
     add(name_query), add(name_define), add(name_keep), add(name_set_over);
@@ -3225,7 +3293,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsETmMNnfgdrlbot", c)) return -1;
+    if (!c || !strchr("SsETmMNnfgdrlbotP", c)) return -1;
     if (c == 'r') m.radii |= 1u << m.args.size();
     m.args += c;
     if (!optional) m.required++;
@@ -3832,6 +3900,13 @@ nt_v8_val nt_v8_unpack(nt_v8_rt *rt, uint32_t world, nt_v8_packet *taken, const 
   Local<Value> r;
   if (!in.ReadHeader(cx).FromMaybe(false) || !in.ReadValue(cx).ToLocal(&r)) return caught(rt, cx, tc);
   return make(rt, r);
+}
+nt_v8_val nt_v8_clone_maker(nt_v8_rt *rt, uint32_t world) {
+  Enter e(rt);
+  Local<v8::Context> cx = nt_world(rt, world)->context.Get(rt->iso);
+  v8::Context::Scope cs(cx);
+  Local<v8::Function> f;
+  return v8::Function::New(cx, add_clonable).ToLocal(&f) ? make(rt, f) : nt_v8_undefined(rt);
 }
 nt_v8_packet::~nt_v8_packet() {
   free(bytes);
