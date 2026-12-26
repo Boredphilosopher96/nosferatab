@@ -54,7 +54,7 @@ pub fn make_ready(h: Host, world: World) needs { Js } {
     if document is .Some(node) { Js.drop_value(wrap_node(h.page, world, node)) }
     if is_worker(h) { return make_worker_world(h, world) }
     if touch_points(h) != 0 { show_touch(world, h) }
-    if h.page.with({ mut p => is_secure_host(h, p.url) }) != .Some(true) { hide_secure(world, h) }
+    if h.page.with({ mut p => is_secure_host(h, p.maker()) }) != .Some(true) { hide_secure(world, h) }
     wake_media(h)
 }
 
@@ -177,7 +177,7 @@ priv fn short_url(url: view str) -> str {
 }
 
 /// The page may have stopped halfway because of a gap in the engine, so its capture isn't exact.
-priv fn keep_problem(h: Host, e: Exception) {
+fn keep_problem(h: Host, e: Exception) {
     let _ = h.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.uncaught-error", nt.base.NodeId.none()) }
     add_problem(h, Problem { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column, stack: e.stack.clone(), at: 0.0 })
 }
@@ -188,6 +188,7 @@ fn add_problem(h: Host, move p: Problem) {
         if p.worker.is_empty() { p.worker = h.page.with({ mut q => q.url.href() }) ?? "" }
         return up.put(.Trouble { problem: p })
     }
+    if around(h) is .Some(a) { return add_problem(a.host, move p) }
     let slot = Option.Some(p)
     let _ = h.realm() { mut r =>
         r.reports += 1
@@ -209,6 +210,8 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
         return Js.drop_value(e.value)
     }
     e.message = "Uncaught ${e.message}"
+    place_error(h, mut e)
+    if is_worker(h) && is_unreadable(e) { let _ = with_duty(h, { mut d => d.is_unreadable = true }) }
     keep_problem(h, e)
     if h.realm({ mut r => if r.worlds.is_empty() { Option.None } else { Option.Some(r.worlds[0].world) } }) is .Some(.Some(world)) { Js.inspect_error(world, e) }
     // What a script of a stranger throws can tell the page what the stranger knows about the user.
@@ -239,8 +242,44 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
         Js.drop_value(wrapper)
         let _ = h.realm() { mut r => r.reporting = false }
     }
-    if !canceled { hand_up(h, Failure { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column }) }
+    let failure = Option.Some(Failure { message: e.message.clone(), url: e.url.clone(), line: e.line, column: e.column })
+    if is_nested {
+        // As in Blink's ExecutionContext::DispatchErrorEvent, a worker's page hears of these after the first.
+        if is_worker(h) { let _ = h.realm({ mut r => if std.mem.replace(mut failure, .None) is .Some(f) { r.nested.push(f) } }) }
+    } else {
+        if failure is .Some(f) && !canceled { hand_up(h, f) }
+        if is_worker(h) { for f in h.realm({ mut r => std.mem.take(mut r.nested) }) ?? [] { hand_up(h, f) } }
+    }
     Js.drop_value(e.value)
+}
+
+/// Finds a better place for an error from code of ours, which has no address: that of the script that
+/// called it. What a script of `importScripts` threw belongs into that script.
+priv fn place_error(h: Host, mut e: Exception) {
+    if !e.url.is_empty() { return }
+    if import_failure(h, e) is .Some(f) {
+        e.url = f.url.clone()
+        e.line = f.line
+        e.column = f.column
+        return
+    }
+    let from: u64 = 0
+    let text: view str = e.stack
+    while (try text[from..text.len()].find("\n    at ")).ok() is .Some(at) {
+        from += at + 8
+        let end = from + (text[from..text.len()].find("\n") ?? text.len() - from)
+        let line: view str = text[from..end]
+        if line.contains("eval at ") { continue }
+        if line.ends_with(")") { line = line[(line.rfind(" (") ?? 0) + 2..line.len() - 1] }
+        let .Some(second) = (try line.rfind(":")).ok() else { continue }
+        let .Some(first) = (try line[0..second].rfind(":")).ok() else { continue }
+        let (row, column): (Option<u64>, Option<u64>) = (try std.text.parse_u64(line[first + 1..second]), try std.text.parse_u64(line[second + 1..line.len()]))
+        if first == 0 || line[0..first] == "<anonymous>" || row.is_none() || column.is_none() { continue }
+        e.url = "${line[0..first]}"
+        e.line = (row ?? 0).to_u32()
+        e.column = (column ?? 0).to_u32()
+        return
+    }
 }
 
 pub fn wrap_event(h: Host, world: World, id: u32) -> Value needs { Js } {
@@ -450,6 +489,7 @@ priv fn call_listener(h: Host, id: u32, event: Value, this: Value, hit: Hit) nee
         match l.kind {
             .Function => drop_some(invoke(h, l.world, callback, this, [event]))
             .Object => call_object(h, l.world, callback, event)
+            .Idle => {}
             .Handler | .Attribute => call_handler(h, id, l.world, callback, this, event, hit.target)
         }
     }
@@ -489,6 +529,8 @@ priv fn call_handler(h: Host, id: u32, world: World, function: Value, this: Valu
             ))
         } else { Option.None }
     }
+    // `window.onbeforeunload` has rules of its own, whatever event it gets.
+    let is_prompt = target == .Window && h.realm({ mut r => r.events.event(id).name == nt.base.names.BEFOREUNLOAD }) == .Some(true)
     let result: Option<Value> = .None
     let cancels = false
     if parts is .Some(.Some(p)) {
@@ -502,6 +544,7 @@ priv fn call_handler(h: Host, id: u32, world: World, function: Value, this: Valu
         result = invoke(h, world, function, this, [event])
     }
     let .Some(got) = result else { return }
+    if is_prompt { return take_prompt(h, id, world, got) }
     let answer = Js.boolean(cancels)
     if Js.same(got, answer) { let _ = h.realm({ mut r => r.events.cancel(id) }) }
     Js.drop_value(answer)

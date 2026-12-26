@@ -25,6 +25,8 @@ typedef struct {
   uint32_t script; /* ISO 15924 tag */
   uint32_t start, end;
   uint32_t vs; /* one of nt_hb_vs */
+  uint32_t upright; /* letters stand above each other: advances go down, dx and dy are physical */
+  float ascent, descent; /* rounded, for upright letters of a font without vertical metrics */
 } nt_hb_run;
 /* What to do about variation selectors. All but NT_HB_VS_IGNORE answer with glyph UINT32_MAX for a
  * presentation that the font lacks. The last three also ask for one where the text has no selector. */
