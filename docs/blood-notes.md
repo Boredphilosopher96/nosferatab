@@ -95,3 +95,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
 - **`std.Map.get` fails with `std.NotFound`** instead of giving an `Option`: `m.get(k) catch { std.NotFound { .. } => return .None }`.
 - A `for` loop only lends its items, also those of a list that nobody else has. `Vec.drain_with { move x => … }`
   gives them away, from first to last.
+- **`is .Some(x)` binds a copy** when the value can be copied, so changing `x` changes nothing outside.
+- **In an `is` pattern, `A | B` means either of the two,** also for flags. To ask for both bits, write
+  `c.op == A | B`.
