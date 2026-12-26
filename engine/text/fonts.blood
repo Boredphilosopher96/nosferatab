@@ -1,6 +1,5 @@
 /// From a CSS family list to installed fonts. Ported from Blink's FontFallbackList, FontSelector and
-/// FontCache (platform/fonts/), with the settings that Chromium ships for macOS
-/// (chrome/app/resources/locale_settings_mac.grd). The reference headless shell uses them too.
+/// FontCache (platform/fonts/).
 namespace nt.text
 
 /// A family list with its size, style and features, interned in a [[Text]].
@@ -120,6 +119,9 @@ pub struct Text {
     /// The page's `@font-face` rules, in the order of the cascade.
     faces: Vec<Face>
     next_face: u32
+    /// The web fonts that this page added, and whether some may belong to no face any more.
+    opened: Vec<nt.base.FontId>
+    lost: bool
     wanted: Vec<u32>
     priv scratch: Scratch
     /// Whether [[Text.prepare]] ran.
@@ -135,7 +137,7 @@ priv const MAX_FAMILIES: u64 = 256
 pub fn Text.new(key: std.crypto.SipKey) -> Text {
     Text {
         key, resets: 0, sets: [], set_ids: std.SecureMap.with_key(key), matches: std.SecureMap.with_key(key), infos: std.SecureMap.with_key(key), adjusts: [Adjust { }]
-        words: Words.new(key), plain: [], rules: [], faces: [], next_face: 1, wanted: [], scratch: Scratch.new(), prepared: false
+        words: Words.new(key), plain: [], rules: [], faces: [], next_face: 1, opened: [], lost: false, wanted: [], scratch: Scratch.new(), prepared: false
     }
 }
 
@@ -257,10 +259,6 @@ fn Text.system_adjust(mut t: Text, set: u64) -> u32 needs { Shaper } {
     t.adjust_id(Adjust { size })
 }
 
-/// Scripts with their own font settings on macOS.
-@derive(Copy, Eq, Show)
-priv enum SettingScript { Common, Japanese, Korean, Hans, Hant, Devanagari, Nastaliq }
-
 /// `LocaleToScriptCodeForFontSelection`, for the scripts that matter here.
 priv fn setting_script(locale: view str) -> SettingScript {
     let name = std.text.ascii_lower_str(locale.to_owned()).replace("_", "-")
@@ -296,50 +294,6 @@ priv fn setting_script(locale: view str) -> SettingScript {
     .Common
 }
 
-fn is_generic(family: view str) -> bool { family == "system-ui" || setting(family, .Common) != "" }
-
-/// The family that a generic one stands for, or "" when `family` isn't generic. Commas
-/// separate a list, of which the first installed one counts.
-priv fn setting(family: view str, script: SettingScript) -> str {
-    let own: str = match script {
-        .Japanese => match family {
-            "standard" | "sans-serif" => "Hiragino Kaku Gothic ProN"
-            "serif" => "Hiragino Mincho ProN"
-            "monospace" => "Osaka-Mono,BIZ UDGothic,Menlo"
-            _ => ""
-        }
-        .Korean => match family { "standard" | "sans-serif" => "Apple SD Gothic Neo", "serif" => "AppleMyungjo", _ => "" }
-        .Hans => match family { "standard" | "sans-serif" => "PingFang SC,STHeiti", "serif" => "Songti SC", "cursive" => "Kaiti SC", _ => "" }
-        .Hant => match family { "standard" | "sans-serif" => "PingFang TC,Heiti TC", "serif" => "Songti TC", "cursive" => "Kaiti TC", _ => "" }
-        .Devanagari => match family { "standard" | "serif" => "Devanagari MT", "sans-serif" => "Kohinoor Devanagari", _ => "" }
-        .Nastaliq => match family { "standard" | "serif" | "sans-serif" => "Noto Nastaliq Urdu", _ => "" }
-        .Common => ""
-    }
-    if own != "" { return own }
-    match family {
-        "standard" | "serif" => "Times"
-        "sans-serif" => "Helvetica"
-        "monospace" => "Menlo"
-        "cursive" => "Apple Chancery"
-        "fantasy" => "Papyrus"
-        "math" => "STIX Two Math"
-        _ => ""
-    }
-}
-
-/// `AlternateFamilyName`
-priv fn alias(family: view str) -> str {
-    match std.text.ascii_lower_str(family.to_owned()) {
-        "courier" => "Courier New"
-        "courier new" => "Courier"
-        "times" => "Times New Roman"
-        "times new roman" => "Times"
-        "arial" => "Helvetica"
-        "helvetica" => "Arial"
-        _ => ""
-    }
-}
-
 /// Asks for the font that a family list will most likely need, before layout does. Call it as soon as
 /// the page's first text and its families are known. `families` must not name web fonts, and a page
 /// that uses only those should not call this. Calls after the first do nothing.
@@ -358,7 +312,7 @@ priv fn system_names(families: [str], script: SettingScript) -> Vec<str> {
         if names == "" { push_name(mut out, family) } else { for n in names.split(",") { push_name(mut out, n) } }
     }
     for n in setting("standard", script).split(",") { push_name(mut out, n) }
-    push_name(mut out, "Times")
+    for n in last_resorts().split(",") { push_name(mut out, n) }
     out
 }
 
@@ -409,8 +363,7 @@ fn Text.candidate(mut t: Text, set: u64, i: u64) -> Option<Candidate> needs { Sh
             if names != "" { found = t.first_match(names, style) } else { found = t.match_name(family, style) }
         } else {
             found = t.first_match(setting("standard", script), style)
-            if found is .None { found = t.match_name("Times", style) }
-            if found is .None { found = t.match_name("Lucida Grande", style) }
+            if found is .None { found = t.first_match(last_resorts(), style) }
         }
         if found is .Some(plain) {
             let font = t.tuned(set, plain, t.sets[set].variations)
@@ -432,7 +385,7 @@ fn Text.tuned(t: Text, set: u64, font: nt.base.FontId, settings: [Variation]) ->
     Shaper.tune_font(font, effective(t.sets[set].size), v.optical, v.make_bold, v.make_slant, settings)
 }
 
-priv fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
+fn Text.first_match(mut t: Text, names: str, style: FontStyle) -> Option<nt.base.FontId> needs { Shaper } {
     for n in names.split(",") { if t.match_name(n, style) is .Some(f) { return .Some(f) } }
     .None
 }

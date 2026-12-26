@@ -92,11 +92,31 @@ hb_font_funcs_t *funcs() {
   return all;
 }
 
-// One face per font, which also caches the shaping plans.
-hb_face_t *face_of(uint32_t font) {
+struct Close {
+  void operator()(UText *t) const { utext_close(t); }
+  void operator()(UBiDi *b) const { ubidi_close(b); }
+  void operator()(UCaseMap *m) const { ucasemap_close(m); }
+  void operator()(hb_buffer_t *b) const { hb_buffer_destroy(b); }
+  void operator()(hb_face_t *f) const { hb_face_destroy(f); }
+  void operator()(hb_font_t *f) const { hb_font_destroy(f); }
+};
+template <class T>
+using Owned = std::unique_ptr<T, Close>;
+
+// One face per font, which also caches the shaping plans. The caller gets a share of it.
+Owned<hb_face_t> face_of(uint32_t font) {
   static std::mutex lock;
   static auto *all = new std::unordered_map<uint32_t, hb_face_t *>;
+  static uint32_t gone = 0;
   std::lock_guard l(lock);
+  if (uint32_t now = nt_sk_fonts_gone(); now != gone) {
+    gone = now;
+    std::erase_if(*all, [](const auto &k) {
+      if (nt_sk_font_exists(k.first)) return false;
+      hb_face_destroy(k.second);
+      return true;
+    });
+  }
   hb_face_t *&f = (*all)[font];
   if (!f) {
     f = hb_face_create_for_tables(table, reinterpret_cast<void *>(uintptr_t(font)), nullptr);
@@ -105,20 +125,11 @@ hb_face_t *face_of(uint32_t font) {
     if (m.units_per_em) hb_face_set_upem(f, m.units_per_em);
     hb_face_make_immutable(f);
   }
-  return f;
+  return Owned<hb_face_t>(hb_face_reference(f));
 }
 
 const char *chars(const uint8_t *p) { return reinterpret_cast<const char *>(p); }
 
-struct Close {
-  void operator()(UText *t) const { utext_close(t); }
-  void operator()(UBiDi *b) const { ubidi_close(b); }
-  void operator()(UCaseMap *m) const { ucasemap_close(m); }
-  void operator()(hb_buffer_t *b) const { hb_buffer_destroy(b); }
-  void operator()(hb_font_t *f) const { hb_font_destroy(f); }
-};
-template <class T>
-using Owned = std::unique_ptr<T, Close>;
 
 // The fonts a thread shaped with, by font and size.
 struct SizedFont {
@@ -127,13 +138,18 @@ struct SizedFont {
 };
 SizedFont &font_of(uint32_t font, float size) {
   thread_local std::unordered_map<uint64_t, std::unique_ptr<SizedFont>> cache;
+  thread_local uint32_t gone = 0;
+  if (uint32_t now = nt_sk_fonts_gone(); now != gone) {
+    gone = now;
+    std::erase_if(cache, [](const auto &k) { return !nt_sk_font_exists(uint32_t(k.first >> 32)); });
+  }
   uint32_t bits;
   memcpy(&bits, &size, 4);
   uint64_t key = uint64_t(font) << 32 | bits;
   auto found = cache.find(key);
   if (found != cache.end()) return *found->second;
   if (cache.size() >= 256) cache.clear();
-  Owned<hb_font_t> base(hb_font_create(face_of(font)));
+  Owned<hb_font_t> base(hb_font_create(face_of(font).get()));
   hb_font_set_scale(base.get(), fixed(size), fixed(size));
   hb_font_set_ptem(base.get(), size);
   nt_sk_axis axes[16];
@@ -528,7 +544,8 @@ uint32_t nt_hb_char_glyph(uint32_t font, uint32_t codepoint) {
 
 int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
   if (!font) return 0;
-  hb_face_t *face = face_of(font);
+  Owned<hb_face_t> held = face_of(font);
+  hb_face_t *face = held.get();
   if (hb_aat_layout_has_substitution(face) && !hb_ot_layout_has_substitution(face)) return has_aat_feature(face, feature);
   hb_tag_t tags[2];
   unsigned n = 2, index = 0;

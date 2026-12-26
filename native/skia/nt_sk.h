@@ -34,10 +34,16 @@ NT_API void nt_sk_font_prepare(const uint8_t *families, size_t len, uint32_t wei
 /* The system's choice for a character that `base` lacks. */
 NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t weight, float stretch, uint32_t slant, float size, int32_t emoji,
                                     const uint8_t *locale, size_t locale_len);
-/* Copies the bytes of an OpenType font. */
-// `file` is the font as it was served, by which every page finds it again, and `plain` the same as OpenType.
+/* Copies the bytes of an OpenType font: `file` as it was served, by which every page finds it again with
+ * nt_sk_font_known, and `plain` the same as OpenType. Both count as a use, and a drop ends one. Fonts
+ * without a use stay for the next page while they are few. Then the number stands for no font, nor do
+ * those that nt_sk_font_vary made of it. */
 NT_API uint32_t nt_sk_font_known(const uint8_t *file, size_t len);
 NT_API uint32_t nt_sk_font_add(const uint8_t *file, size_t len, const uint8_t *plain, size_t plain_len);
+NT_API void nt_sk_font_drop(uint32_t font);
+NT_API int32_t nt_sk_font_exists(uint32_t font);
+/* Grows whenever fonts went away. */
+NT_API uint32_t nt_sk_fonts_gone(void);
 /* The installed font with this full name or PostScript name. Always 0 on Linux. */
 NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
 /* A web font as an element asks for it: `nt.text.Instance`, with NT_SK_* in `flags`. */
