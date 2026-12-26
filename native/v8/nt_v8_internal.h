@@ -18,6 +18,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-external-memory-accounter.h"
 #include "v8-fast-api-calls.h"
 
 using v8::Local;
@@ -41,9 +42,9 @@ struct Wrapper : Identity {
   World *world;
   // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
   Wrapper *next = this, *prev = this;
+  bool leaves = false;  // while a tree splits, see split
 };
-// Memory for wrappers, in blocks that are used again but not returned before the runtime ends. A page
-// can make and drop them by the hundred thousand.
+// Memory for wrappers. A page can make and drop them by the hundred thousand.
 class WrapperPool {
  public:
   void *take() {
@@ -53,16 +54,33 @@ class WrapperPool {
     return c;
   }
   void give(void *at) { free_ = new (at) Cell{free_}; }
+  // Returns the blocks in which nothing is left. Takes a look at every free cell.
+  void trim() {
+    std::sort(blocks_.begin(), blocks_.end(), [](const Block &a, const Block &b) { return std::less<Cell *>()(a.cells.get(), b.cells.get()); });
+    auto block_of = [&](Cell *c) -> Block & {
+      return *--std::upper_bound(blocks_.begin(), blocks_.end(), c, [](Cell *at, const Block &b) { return std::less<Cell *>()(at, b.cells.get()); });
+    };
+    for (Block &b : blocks_) b.unused = 0;
+    for (Cell *c = free_; c; c = c->next) block_of(c).unused++;
+    Cell *all = std::exchange(free_, nullptr);
+    while (all) {
+      Cell *c = std::exchange(all, all->next);
+      Block &b = block_of(c);
+      if (b.unused < b.size) give(c);
+    }
+    std::erase_if(blocks_, [](const Block &b) { return b.unused == b.size; });
+  }
 
  private:
   union Cell { Cell *next; alignas(Wrapper) char room[sizeof(Wrapper)]; };
   void grow() {
     size_t n = blocks_.size() < 6 ? size_t(64) << blocks_.size() : 4096;
-    blocks_.emplace_back(new Cell[n]);
-    for (size_t i = n; i--;) give(&blocks_.back()[i]);
+    blocks_.push_back({std::unique_ptr<Cell[]>(new Cell[n]), n, 0});
+    for (size_t i = n; i--;) give(&blocks_.back().cells[i]);
   }
+  struct Block { std::unique_ptr<Cell[]> cells; size_t size, unused; };
   Cell *free_ = nullptr;
-  std::vector<std::unique_ptr<Cell[]>> blocks_;
+  std::vector<Block> blocks_;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -81,6 +99,8 @@ struct Method {
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
 };
+// What a call that waits needs of its method.
+struct Quick { uint32_t op, radii; };
 // The nodes of a page, which the host lent with its last answer. They stay as they are while the script
 // runs that got the answer: whatever enters the host or V8 again gives them back first.
 struct Loan {
@@ -99,7 +119,7 @@ struct Interface {
   uint8_t type = 0;            // the `nodeType` of its nodes
   Method *construct = nullptr;
   std::vector<Method *> members;  // everything but the constructor and the traps
-  Method *traps[NT_V8_NAMED_KEYS + 1] = {};
+  Method *traps[NT_V8_INDEX_SET + 1] = {};
 };
 
 struct Slot {
@@ -182,17 +202,17 @@ struct nt_v8_packet {
   size_t len = 0;
   std::vector<SharedStore> buffers;
   std::vector<v8::CompiledWasmModule *> modules;
+  std::vector<uint32_t> copied;  // ids of the `ImageBitmap`s in it that do not move
   bool has_errors = false;
   ~nt_v8_packet();
 };
 
-// Calls that answer nothing, kept until the host has to run anyway: a head, then the arguments, for
-// each. The head is `this`, with the number of arguments in `pad` and the operation in `handle`.
+// Calls that answer nothing, kept until the host has to run anyway, in the form of NT_V8_WAITING.
 struct Waiting {
-  static constexpr size_t kArgs = 1024, kText = 16384;
+  static constexpr size_t kRecords = 1024, kText = 16384;
   World *world = nullptr;
   size_t count = 0, text_len = 0;
-  std::unique_ptr<nt_v8_arg[]> args;
+  std::unique_ptr<nt_v8_arg[]> records;
   std::unique_ptr<char[]> text;
 };
 
@@ -234,16 +254,19 @@ struct nt_v8_rt {
   nt_v8_host host;
   uint64_t user;
   std::deque<Method> methods;  // stable addresses
+  std::vector<Quick> quick;    // by the place of a method
   std::deque<Interface> interfaces;
   WrapperPool wrappers;
   std::vector<Identity *> identities{nullptr};
   std::vector<uint32_t> free_identities;
+  size_t ended = 0;  // wrappers that went since the last give_back
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   std::deque<Identity> windows;    // global objects can outlive their world
   int32_t window = -1;
   bool has_global = false;     // the global object's template is complete
+  v8::ExternalMemoryAccounter outside;  // see nt_v8_weigh
   v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
@@ -255,6 +278,10 @@ struct nt_v8_rt {
   uint32_t serial = 0;
   Loan loan;
   Frame *frame = nullptr;
+  // The call in short form that the host is in, see quick_called, and its answer.
+  World *short_world = nullptr;
+  uint32_t changed = 0, made_iface = 0;
+  nt_v8_node made{};
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   std::unordered_map<uint32_t, std::unique_ptr<Group>> groups;  // those with an open world

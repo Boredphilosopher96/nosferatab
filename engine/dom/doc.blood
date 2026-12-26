@@ -37,6 +37,10 @@ pub const STARTED: u16 = 512
 pub const CUSTOM: u16 = 1024
 /// The constructor of its custom element class threw. It is never tried again.
 pub const FAILED: u16 = 2048
+/// A child of a shadow host that a slot shows.
+priv const SLOTTED: u16 = 4096
+/// A slot that shows children of its host.
+priv const FILLED: u16 = 8192
 
 /// Its layout is shared with `nt_v8_tree_node`, which reads the links of a lent document.
 @derive(Copy)
@@ -102,6 +106,8 @@ pub enum Change {
     /// A new element came with an event handler attribute such as `onclick`. Other attributes of a new
     /// element need no entry, because `Inserted` covers them.
     HandlerSet { node: nt.base.NodeId, name: nt.base.Atom }
+    /// Children of this host moved to another slot. The page adds it from [[Doc.assign_slots]].
+    Reslotted { host: nt.base.NodeId }
     /// Matches `:defined` or a `:state()` that it didn't before, or the other way round.
     StateSet { node: nt.base.NodeId }
     /// An element of the document gained or lost a class or an id. Follows its `AttrSet`.
@@ -130,12 +136,16 @@ pub struct Doc {
     priv elements: Vec<ElementData>
     priv attrs: AttrStore
     priv classes: ClassStore
-    /// Whether the document ever had a shadow root. Until then no walk looks for one.
-    priv has_shadows: bool
     priv texts: Vec<str>
     priv free_nodes: Vec<nt.base.NodeId>
     priv free_elements: Vec<u32>
     priv free_texts: Vec<u32>
+    /// The generation of slots that are new. [[Doc.cut]] raises it past all handles to slots it dropped.
+    priv floor: u32
+    /// How many nodes were free at the last cut, or fewer.
+    priv spare: u64
+    /// Nodes freed since the document began.
+    priv freed: u64
     priv log: Vec<Change>
     /// Set while a tree is made that nobody has seen. Its insertion will cover all of it.
     priv is_quiet: bool
@@ -149,6 +159,11 @@ pub struct Doc {
     priv mode: Mode
     /// Sorted by node. Only controls whose value or selection has changed have a row.
     priv controls: Vec<Control>
+    priv slots: Slots
+    /// Lists of files, by the number that fields and scripts know them by. The first is for those without one.
+    priv files: Vec<Vec<HeldFile>>
+    priv owners: Vec<ParserOwner>
+    priv orphans: Vec<nt.base.NodeId>
     /// Sorted by node.
     priv internals: Vec<Said>
     priv ranges: Ranges
@@ -172,7 +187,7 @@ priv fn empty_element() -> ElementData {
     ElementData { attrs: Span { from: 0, len: 0, room: 0 }, id: nt.base.Atom.none(), classes: 0, contents: none, shadow: none, style: .Text, was_styled: false }
 }
 
-/// One more than the highest node id so far, for a walk over all nodes, attached or not. Free ones
+/// One more than the highest node id, for a walk over all nodes, attached or not. Free ones
 /// have the kind `Free`.
 pub fn Doc.slots(d: Doc) -> u32 { d.nodes.len().to_u32() }
 
@@ -183,16 +198,17 @@ pub fn Doc.new() -> Doc {
     let elements: Vec<ElementData> = []
     elements.push(empty_element())
     Doc {
-        nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, attrs: AttrStore.new(), classes: ClassStore.new(), has_shadows: false, texts: [""]
-        free_nodes: [], free_elements: [], free_texts: [], log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], internals: [], ranges: Ranges.new(), index: Index.new(), others: Others.new()
+        nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, attrs: AttrStore.new(), classes: ClassStore.new(), texts: [""]
+        free_nodes: [], free_elements: [], free_texts: [], floor: 0, spare: 0, freed: 0, log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], files: [[]], owners: [], orphans: [], slots: Slots.new(), internals: [], ranges: Ranges.new(), index: Index.new(), others: Others.new()
     }
 }
 
-/// A copy of the node's links and flags. Reading a freed node gives `Kind.Free`.
-@inline pub fn Doc.node(d: Doc, n: nt.base.NodeId) -> Node { d.nodes[n.at()] }
+/// A copy of the node's links and flags. Reading a freed node gives `Kind.Free`, also when its slot is
+/// gone, so an old id is as harmless after [[Doc.cut]] as before.
+@inline pub fn Doc.node(d: Doc, n: nt.base.NodeId) -> Node { if n.at() < d.nodes.len() { d.nodes[n.at()] } else { d.nodes[0] } }
 /// Every node, with its id as its place.
 pub fn Doc.all(d: Doc) -> [Node] { d.nodes.view_of() }
-@inline pub fn Doc.kind(d: Doc, n: nt.base.NodeId) -> Kind { d.nodes[n.at()].kind }
+@inline pub fn Doc.kind(d: Doc, n: nt.base.NodeId) -> Kind { if n.at() < d.nodes.len() { d.nodes[n.at()].kind } else { .Free } }
 
 pub fn Doc.mode(d: Doc) -> Mode { d.mode }
 pub fn Doc.set_mode(mut d: Doc, mode: Mode) { d.mode = mode }
@@ -200,8 +216,8 @@ pub fn Doc.set_mode(mut d: Doc, mode: Mode) { d.mode = mode }
 /// One more than the largest id in use, for sizing side columns.
 pub fn Doc.bound(d: Doc) -> u64 { d.nodes.len() }
 
-/// Ids that wait for a new node.
-pub fn Doc.free_count(d: Doc) -> u64 { d.free_nodes.len() }
+/// How many nodes were freed so far, for whoever keeps something by node and looks for those that are gone.
+pub fn Doc.freed(d: Doc) -> u64 { d.freed }
 
 pub fn Doc.handle(d: Doc, n: nt.base.NodeId) -> nt.base.NodeRef {
     nt.base.NodeRef { node: n, generation: d.generations[n.at()] }
@@ -223,7 +239,7 @@ priv fn add(mut d: Doc, node: Node) -> nt.base.NodeId fails { Error } {
     if d.nodes.len() >= MAX_NODES { fail .TooLarge }
     let id = nt.base.NodeId { raw: d.nodes.len().to_u32() }
     d.nodes.push(node)
-    d.generations.push(0)
+    d.generations.push(d.floor)
     if d.index.is_on { note_node(mut d, id) }
     id
 }
@@ -391,6 +407,7 @@ priv fn store_text(mut d: Doc, n: nt.base.NodeId, move text: str) {
     let before = std.mem.replace(mut d.texts[node.data.to_u64()], move text)
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(move before) }) }
     d.log.push(.TextSet { node: n })
+    cut_selection(mut d, node.parent)
 }
 
 /// Appends during parsing, where the parser merges adjacent text.
@@ -521,7 +538,11 @@ pub fn Doc.log_style(mut d: Doc, n: nt.base.NodeId, move old: Option<str>) {
 pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, name: nt.base.Atom, move value: str) {
     let node = d.nodes[n.at()]
     if node.kind != .Element { return }
-    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { type_changes(mut d, mut names, n, value) }
+    if name == nt.base.names.FORM && node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.IMG { forget_parser_owner(mut d, n) }
+    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT && type_changes(mut d, n, type_named(value)) is .Some(kept) {
+        d.set_attr(mut names, n, nt.base.names.VALUE, move kept)
+    }
+    if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
     let row = element_row(mut d, n)
     if d.index.is_on { note_old_attr(mut d, n, name) }
     let had = d.elements[row]
@@ -547,6 +568,7 @@ pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, nam
         }
     }
     if d.index.is_on { note_attr(mut d, n, name) }
+    touch_slot_attr(mut d, n, name)
     d.log.push(.AttrSet { node: n, name, same })
     if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had) }
     if name == nt.base.names.CLASS { d.classes.release(had.classes) }
@@ -558,6 +580,9 @@ pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     let row = node.data.to_u64()
     let had = d.elements[row]
     let .Some(i) = d.attrs.view(had.attrs).find_index({ a => a.name == name }) else { return }
+    // The new type is `text`, which never moves a value into the attribute.
+    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { let _ = type_changes(mut d, n, .Text) }
+    if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.attrs.view(had.attrs)[i].value.clone()) }) }
     if d.index.is_on { note_old_attr(mut d, n, name) }
     let span = had.attrs
@@ -570,6 +595,7 @@ pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     if name == nt.base.names.ID { d.elements[row].id = nt.base.Atom.none() }
     if name == nt.base.names.CLASS { d.elements[row].classes = 0 }
     if d.index.is_on { note_attr(mut d, n, name) }
+    touch_slot_attr(mut d, n, name)
     d.log.push(.AttrSet { node: n, name, same: false })
     if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had) }
     if name == nt.base.names.CLASS { d.classes.release(had.classes) }
@@ -631,7 +657,7 @@ pub fn Doc.attach_shadow(mut d: Doc, host: nt.base.NodeId, flags: u16) -> nt.bas
     let id = add(mut d, s)?
     let row = element_row(mut d, host)
     d.elements[row].shadow = id
-    d.has_shadows = true
+    touch_root(mut d, id)
     d.log.push(.Inserted { node: id })
     id
 }
@@ -724,18 +750,21 @@ pub fn Doc.copy_node(mut d: Doc, of: nt.base.NodeId, parent: nt.base.NodeId) -> 
 
 /// The node after `n` in document order, staying inside `root`. It never enters a shadow root or
 /// template contents.
+///
+/// Lookups by id walk the whole document with this. The compiler sometimes leaves the call of `is_none`
+/// in place, which makes them take more than twice as long, so the loops compare the number.
 pub fn Doc.next_in(d: Doc, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
     let node = d.nodes[n.at()]
-    if !node.first.is_none() { return node.first }
+    if node.first.raw != 0 { return node.first }
     d.next_after(n, root)
 }
 
 /// The node after `n` and everything below it, staying inside `root`.
 pub fn Doc.next_after(d: Doc, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
     let at = n
-    while at != root && !at.is_none() {
+    while at != root && at.raw != 0 {
         let node = d.nodes[at.at()]
-        if !node.next.is_none() { return node.next }
+        if node.next.raw != 0 { return node.next }
         at = node.parent
     }
     nt.base.NodeId.none()
@@ -778,9 +807,15 @@ priv fn set_connected(mut d: Doc, top: nt.base.NodeId, on: bool) -> u32 {
         count += 1
         let flags = d.nodes[at.at()].flags
         d.nodes[at.at()].flags = if on { flags | CONNECTED } else { flags & ~CONNECTED }
-        at = if d.has_shadows { d.next_linked(at, top, false) } else { d.next_in(at, top) }
+        at = if d.has_shadows() { d.next_linked(at, top, false) } else { d.next_in(at, top) }
     }
     count
+}
+
+/// Whether nothing is below `n`, be it a child, a shadow tree or the contents of a template.
+@inline pub fn Doc.is_leaf(d: Doc, n: nt.base.NodeId) -> bool {
+    let node = d.nodes[n.at()]
+    node.first.is_none() && (node.kind != .Element || node.data == 0 || d.contents(n).is_none() && d.shadow(n).is_none())
 }
 
 /// Moves `child` before `before`, or to the end when `before` is none. Moving a fragment moves its
@@ -791,7 +826,7 @@ pub fn Doc.insert(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, bef
     let c = d.nodes[child.at()]
     if c.kind == .Free || c.kind == .Document || c.kind == .ShadowRoot { fail .Hierarchy }
     if parent == child { fail .Hierarchy }
-    let is_leaf = c.first.is_none() && (c.kind != .Element || c.data == 0 || (d.contents(child).is_none() && d.shadow(child).is_none()))
+    let is_leaf = d.is_leaf(child)
     if !is_leaf && d.is_within_host(parent, child) { fail .Hierarchy }
     if !before.is_none() && d.nodes[before.at()].parent != parent { fail .NotFound }
     if c.kind == .Fragment {
@@ -803,6 +838,7 @@ pub fn Doc.insert(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, bef
     }
     if before == child { return }
     if !c.parent.is_none() { d.detach(child) }
+    touch_slots(mut d, parent, child)
     if d.has_documents() { forget_owner(mut d, child) }
     let prev = if before.is_none() { d.nodes[parent.at()].last } else { d.nodes[before.at()].prev }
     d.nodes[child.at()].parent = parent
@@ -833,6 +869,8 @@ pub fn Doc.insert_children(mut d: Doc, parent: nt.base.NodeId, from: nt.base.Nod
     d.nodes[from.at()].last = nt.base.NodeId.none()
     while !child.is_none() {
         let c = d.nodes[child.at()]
+        touch_slots(mut d, parent, child)
+        if d.has_documents() { forget_owner(mut d, child) }
         let prev = if before.is_none() { d.nodes[parent.at()].last } else { d.nodes[before.at()].prev }
         d.nodes[child.at()].parent = parent
         d.nodes[child.at()].prev = prev
@@ -859,17 +897,20 @@ pub fn Doc.append(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) fai
 pub fn Doc.detach(mut d: Doc, n: nt.base.NodeId) {
     let node = d.nodes[n.at()]
     if node.parent.is_none() { return }
+    touch_slots(mut d, node.parent, n)
     range_removing(mut d, node.parent, n)
     let owner = d.owner(n)
     unlink(mut d, n)
     if owner != ROOT { d.set_owner(n, owner) }
     if node.flags & CONNECTED != 0 {
-        let _ = set_connected(mut d, n, false)
+        if d.is_leaf(n) { d.set_flag(n, CONNECTED, false) } else { let _ = set_connected(mut d, n, false) }
         if d.index.is_on { note_removed(mut d, n) }
     }
+    if d.owners.len() > 0 { part_from_forms(mut d, n) }
     if d.is_quiet { return }
     d.log.push(.Removed { parent: node.parent, node: n, next: node.next })
     d.shaped = d.version()
+    cut_selection(mut d, node.parent)
 }
 
 pub fn Doc.set_wrapped(mut d: Doc, n: nt.base.NodeId, on: bool) { d.set_flag(n, WRAPPED, on) }
@@ -904,6 +945,7 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
         all.push(at)
         at = d.next_linked(at, top, true)
     }
+    d.freed += all.len()
     for id in all {
         let node = d.nodes[id.at()]
         if has_text(node.kind) {
@@ -916,6 +958,7 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
             d.elements[node.data.to_u64()] = empty_element()
             d.free_elements.push(node.data)
         }
+        if node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.FORM { forget_parser_owner(mut d, id) }
         if node.kind == .Element {
             drop_control(mut d, id)
             drop_said(mut d, id)
