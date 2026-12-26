@@ -2,38 +2,109 @@
 namespace nosferatab
 
 priv fn run_mcp(script_limit_ms: u32) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, HostSymbol, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
 {
     let s = Scripting.open()
     defer s.close()
     provide { nt.v8.V8(s.runtime) } {
         let browser = nt.driver.Browser.new(nt.driver.Options { cwd: std.sys.Env.var("PWD") ?? "/", hosts: s.hosts, virtual_time: true, events: false, logs: true, canvas_words: true, script_limit_ms })
-        let code = serve_mcp(mut browser)
+        let code: u8 = 0
+        let done: Result<(), McpEnded> = try serve_mcp(s.runtime, mut browser)
+        if done is .Err(e) {
+            std.sys.Stdio.eprintln("nosferatab: ${e.message}")
+            code = 1
+        }
         browser.close()
         code
     }
 }
 
-priv fn serve_mcp(mut browser: nt.driver.Browser) -> u8
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Stdio, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+/// Collects garbage, and frees what only garbage held on to.
+fn give_back(runtime: nt.v8.Runtime, mut browser: nt.driver.Browser) needs { nt.v8.Native, nt.script.Js, nt.paint.Raster } {
+    // The first call runs what V8 put off, and the second what it does about the objects that died.
+    let _ = runtime.pump(MAX_V8_TASKS)
+    runtime.collect()
+    let _ = runtime.pump(MAX_V8_TASKS)
+    browser.free_unreachable()
+}
+priv const MAX_V8_TASKS: i32 = 64
+
+/// Why the server can't go on.
+priv struct McpEnded { message: str }
+
+priv const STDIN: i32 = 0
+priv const READ_BYTES: u64 = 65_536
+
+/// Like `mcp.stdio.Runner`, which can't say whether it is about to wait. That is the moment to give
+/// memory back.
+priv fn serve_mcp(runtime: nt.v8.Runtime, mut browser: nt.driver.Browser)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, nt.v8.Native, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } fails { McpEnded }
 {
-    try {
-        let session = nt.mcp.new_session(VERSION)?
-        let runner = mcp.stdio.Runner.new()
-        while runner.next(mut session)? is .Some(event) {
-            answer_event(mut browser, mut session, event)
+    let session = nt.mcp.new_session(VERSION) catch { mcp.Error { message, .. } => fail McpEnded { message } }
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { mcp.Error { message, .. } => fail McpEnded { message } }
+    // A file as input can't be waited for, and is always ready.
+    let poller = std.sys.Poll.open() catch { e => fail McpEnded { message: "can't wait for input: ${e.kind.message()}" } }
+    let watched: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut poller, STDIN, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let can_wait = watched.is_ok()
+    let (read, line) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let is_tidy = true
+    while true {
+        let at: u64 = 0
+        while at < read.len() {
+            match framer.feed(read.view_range(at, read.len()), mut line) {
+                .Line(n) => {
+                    at += n
+                    if session.feed(line.view_of()) is .Some(event) {
+                        answer_event(mut browser, mut session, event)
+                        is_tidy = false
+                    }
+                }
+                .TooLong(n) => {
+                    at += n
+                    session.reject_oversized()
+                }
+                .NeedMore => { at = read.len() }
+            }
+            if !send_frames(mut session)? { return }
         }
-        0
-    } catch {
-        mcp.Error { message, .. } => {
-            std.sys.Stdio.eprintln("nosferatab: $message")
-            1
+        read.clear()
+        if !is_tidy && can_wait {
+            let ready: Vec<std.sys.PollEvent> = []
+            let n: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut ready, .Some(QUIET_NS))
+            if n == .Ok(0) {
+                give_back(runtime, mut browser)
+                is_tidy = true
+            }
         }
-        mcp.stdio.Error { message, .. } => {
-            std.sys.Stdio.eprintln("nosferatab: $message")
-            1
+        let n = std.sys.Stdio.read_in_max(mut read, READ_BYTES) catch { std.sys.IoError { kind, path } => fail McpEnded { message: "$path: ${kind.message()}" } }
+        if n > 0 { continue }
+        match framer.finish_into(mut line) {
+            .Line => { if session.feed(line.view_of()) is .Some(event) { answer_event(mut browser, mut session, event) } }
+            .TooLong => session.reject_oversized()
+            .Empty => {}
+        }
+        let _ = send_frames(mut session)?
+        return
+    }
+}
+
+/// Writes one message a line. False when nobody reads them any more.
+priv fn send_frames(mut session: mcp.Session) -> bool needs { std.sys.Stdio } fails { McpEnded } {
+    for f in move session.take_outbound() {
+        let bytes = f.bytes.view_of()
+        if std.bytes.find_byte2(bytes, 0, bytes.len(), '\r', '\n') < bytes.len() { fail McpEnded { message: "a message has a line break" } }
+        let out = std.bytes.Bytes.new()
+        out.reserve(bytes.len() + 1)
+        out.push_bytes(bytes)
+        out.push_byte('\n')
+        std.sys.Stdio.write_out_no_sigpipe(out.view_of()) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe { return false }
+                fail McpEnded { message: "$path: ${kind.message()}" }
+            }
         }
     }
+    true
 }
 
 /// How long a page may take over what happened between two calls, such as an edit that a dev server
