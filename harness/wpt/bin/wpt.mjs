@@ -1,0 +1,123 @@
+#!/usr/bin/env node
+// The web platform tests in Nosferatab and in Chromium. See ../README.md.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { HARNESS } from '../../runner/lib/paths.mjs';
+import { HERE, ROOT, Server, fetchTests, listTests } from '../lib/wpt.mjs';
+import { Runner } from '../lib/run.mjs';
+import { FIRST, compareRuns, markdown, passes } from '../lib/table.mjs';
+
+const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
+
+  fetch                 download the tests
+  run --browser EXE     run tests in Nosferatab
+  run --chromium        run tests in the pinned Chromium
+  table                 compare the last two runs, area by area
+  failures              list what Chromium passes and Nosferatab doesn't
+  check --browser EXE   run the tests of expected.json; fails when one that must pass doesn't
+  expect                add what now passes to expected.json, from the last runs
+
+  --jobs N              how many tests at once (default: twice the processor's cores)
+  --seconds N           time limit of an ordinary test (default 5; 11 for Chromium)
+  --memory N            most MB that a test may use (default 1024)
+  --out DIR             where results go (default harness/out/wpt)
+  --match TEXT          only tests whose URL contains the text
+  --type TYPE           only testharness, reftest or crashtest
+  --verbose             print each failure
+
+Without directories: ${FIRST.join(', ')}.`;
+
+const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
+  browser: { type: 'string' }, chromium: { type: 'boolean' }, jobs: { type: 'string' }, seconds: { type: 'string' },
+  memory: { type: 'string', default: '1024' }, out: { type: 'string', default: path.join(HARNESS, 'out', 'wpt') },
+  match: { type: 'string' }, type: { type: 'string' }, verbose: { type: 'boolean' }, help: { type: 'boolean' } } });
+const [command, ...places] = positionals;
+const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, ''));
+const EXPECTED = path.join(HERE, 'expected.json');
+const file = (name) => path.join(opt.out, `${name}.json`);
+const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(fs.readFileSync(file(name), 'utf8')) : {});
+const inPlaces = (url) => !places.length || dirs.some((d) => url === `/${d}` || url.startsWith(`/${d}/`));
+
+async function run(tests, name) {
+  if (!name.startsWith('chromium') && !opt.browser) throw new Error('--browser EXE is missing');
+  const reference = name === 'chromium';
+  const seconds = Number(opt.seconds ?? (reference ? 11 : 5));
+  const server = await Server.start();
+  const results = {}, start = Date.now();
+  let count = 0, said = 0;
+  try {
+    const runner = new Runner({ exe: reference ? null : path.resolve(opt.browser), origin: server.origin, seconds,
+      // Tests give up shortly before the runner does, so that they still report what they know.
+      scale: reference ? 1 : Math.max(0.1, (seconds - 1) / 10),
+      jobs: Number(opt.jobs ?? os.availableParallelism() * 2), memory: Number(opt.memory) });
+    await runner.all(tests, (test, result) => {
+      results[test.url] = result;
+      if (opt.verbose) {
+        const bad = Object.entries(result.tests ?? {}).filter(([, s]) => s !== 'PASS');
+        if (bad.length || !['OK', 'PASS'].includes(result.status)) {
+          console.log(`${result.status} ${test.url} ${result.message ?? ''}`);
+          for (const [k, s] of bad) console.log(`  ${s} ${k}: ${result.why?.[k] ?? ''}`);
+        }
+      }
+      if (++count % 25 === 0 && Date.now() - said > 10_000) { said = Date.now(); console.error(`${count} of ${tests.length}, ${Math.round((said - start) / 1000)} s`); }
+    });
+  } finally { server.stop(); }
+  console.error(`${count} tests in ${Math.round((Date.now() - start) / 1000)} s`);
+  return results;
+}
+
+const pick = (tests) => tests.filter((t) => (!opt.match || t.url.includes(opt.match)) && (!opt.type || t.type === opt.type));
+
+if (opt.help || !command) console.log(USAGE);
+else if (command === 'fetch') { fetchTests(); console.log(ROOT); }
+else if (command === 'run') {
+  fetchTests();
+  const name = opt.chromium ? 'chromium' : 'nosferatab';
+  const results = await run(pick(listTests(dirs)), name);
+  fs.mkdirSync(opt.out, { recursive: true });
+  fs.writeFileSync(file(name), JSON.stringify({ ...load(name), ...results }));
+} else if (command === 'table' || command === 'failures') {
+  const { rows, missing } = compareRuns(load('chromium'), load('nosferatab'), dirs);
+  if (command === 'table') console.log(markdown(rows));
+  else for (const m of missing.filter((x) => inPlaces(x.url) && (!opt.match || x.url.includes(opt.match)))) {
+    console.log(`${m.status} ${m.url} ${m.lost.length} of ${m.of} ${m.message ?? ''}`);
+    if (opt.verbose) for (const [k, s, why] of m.lost) if (k) console.log(`  ${s} ${k}: ${why}`);
+  }
+} else if (command === 'check') {
+  // expected.json holds how many checks of each file must pass.
+  fetchTests();
+  const expected = JSON.parse(fs.readFileSync(EXPECTED, 'utf8'));
+  let tests = pick(listTests(FIRST)).filter((t) => t.url in expected && inPlaces(t.url));
+  const enough = (t, r) => passes(r).length >= expected[t.url];
+  let bad = [], results = {};
+  // A busy machine can stop a test that passes, so what fails runs again, with fewer at once.
+  for (const jobs of [undefined, 4, 1]) {
+    if (jobs) opt.jobs = String(jobs);
+    results = await run(tests, 'nosferatab');
+    bad = tests.filter((t) => !enough(t, results[t.url]));
+    if (!bad.length || (jobs === undefined && bad.length > 300)) break;
+    tests = bad;
+  }
+  console.log(`${bad.length ? 'regressions' : 'no regressions'}: ${bad.length} of ${Object.keys(expected).length} test files`);
+  for (const t of bad) {
+    const r = results[t.url], lost = Object.entries(r.tests ?? {}).filter(([, s]) => s !== 'PASS');
+    console.log(`  ${t.url}: ${passes(r).length} of ${expected[t.url]} checks pass, ${r.status} ${r.message ?? ''}`);
+    for (const [k, s] of lost.slice(0, 5)) console.log(`    ${s} ${k}: ${r.why?.[k] ?? ''}`);
+  }
+  process.exitCode = bad.length ? 1 : 0;
+} else if (command === 'expect') {
+  const theirs = load('chromium'), ours = load('nosferatab');
+  const expected = fs.existsSync(EXPECTED) ? JSON.parse(fs.readFileSync(EXPECTED, 'utf8')) : {};
+  for (const [url, r] of Object.entries(ours)) {
+    const both = new Set(passes(theirs[url]));
+    const n = passes(r).filter((k) => both.has(k)).length;
+    // A test that was stopped passes some checks only when the machine is fast enough.
+    if (n && ['OK', 'PASS'].includes(r.status)) expected[url] = Math.max(n, expected[url] ?? 0);
+  }
+  const lines = Object.keys(expected).sort().map((k) => `${JSON.stringify(k)}: ${expected[k]}`);
+  fs.writeFileSync(EXPECTED, `{\n${lines.join(',\n')}\n}\n`);
+  console.log(`${lines.length} test files, ${Object.values(expected).reduce((a, b) => a + b, 0)} checks`);
+} else { console.error(USAGE); process.exitCode = 2; }
+process.exitCode ??= 0;
