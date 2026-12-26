@@ -10,6 +10,8 @@ priv const TREE: u8 = 2
 priv const PATH: u8 = 4
 /// It is new in its place since the last update.
 priv const NEW: u8 = 8
+/// The time has changed for what moves on this element.
+priv const TICK: u8 = 16
 
 @derive(Copy)
 priv struct NodeState {
@@ -88,7 +90,7 @@ pub fn Styles.restyled(s: Styles) -> u64 { s.tracking.restyled }
 pub fn Styles.inline_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].inline } else { 0 } }
 pub fn Styles.hint_of(s: Styles, n: nt.base.NodeId) -> u32 { if n.at() < s.tracking.nodes.len() { s.tracking.nodes[n.at()].hints } else { 0 } }
 
-fn Tracking.mark(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, marks: u8) {
+pub fn Tracking.mark(mut t: Tracking, doc: nt.dom.Doc, n: nt.base.NodeId, marks: u8) {
     if n.is_none() { return }
     t.nodes[n.at()].marks |= marks
     let up = doc.node(n).parent
@@ -308,6 +310,7 @@ pub fn Styles.update(
             }
             .Removed { parent, node, next } => {
                 damage = .Rebuild
+                if s.motion.live != 0 { s.motion.drop_dead(doc) }
                 s.touched.rebuild = true
                 if fresh || doc.kind(parent) == .Free || !doc.is_within(parent, nt.dom.ROOT) { continue }
                 // Where it was is known only while its next sibling is still in place.
@@ -531,7 +534,7 @@ priv fn Styles.mark_chains(mut s: Styles, doc: nt.dom.Doc, a: nt.base.NodeId, b:
 
 /// An open element of the walk.
 @derive(Copy)
-priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, blockify: bool, force: u8, way: Between }
+priv struct Open { node: nt.base.NodeId, style: nt.base.StyleId, after: nt.base.StyleId, blockify: bool, force: u8, way: Between }
 
 /// Styles the marked elements. The stack is a list, since a page decides how deep it nests.
 priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: nt.css.States, mut ledger: nt.base.Ledger) -> Damage needs { nt.text.Shaper } {
@@ -541,7 +544,7 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
     let pseudos: Vec<PseudoStyle> = []
     let top = s.tracking.nodes[nt.dom.ROOT.at()].marks
     s.tracking.nodes[nt.dom.ROOT.at()].marks = 0
-    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, blockify: false, force: top & TREE, way: .Nothing }]
+    let open: Vec<Open> = [Open { node: nt.dom.ROOT, style: INITIAL, after: INITIAL, blockify: false, force: top & TREE, way: .Nothing }]
     let at = if top == 0 { nt.base.NodeId.none() } else { doc.node(nt.dom.ROOT).first }
     while open.len() != 0 {
         let up = open[open.len() - 1]
@@ -560,13 +563,18 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
         s.tracking.nodes[n.at()].marks = 0
         let old = s.nodes[n.at()]
         let new = old
+        let after = old
         let force = (marks | up.force) & TREE
-        if (marks | up.force) & (SELF | TREE) != 0 {
+        if (marks | up.force) & (SELF | TREE | TICK) != 0 {
             s.tracking.restyled += 1
             let is_root = up.node == nt.dom.ROOT
-            new = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, up.way, Above { parent: up.style, blockify: up.blockify, is_root }, n))
+            s.motion.only_time = (marks | up.force) & (SELF | TREE) == 0
+            let r = s.resolve_element(mut m, ancestors, doc, names, mut ledger, n, s.above_child(doc, up.way, Above { parent: up.style, after: up.after, blockify: up.blockify, is_root }, n))
+            new = r.id
+            after = r.after
             s.nodes[n.at()] = new
-            s.resolve_pseudos(doc, names, mut ledger, n, new, up.blockify, mut pseudos)
+            s.resolve_pseudos(doc, names, mut ledger, n, new, after, up.blockify, mut pseudos)
+            s.motion.only_time = false
             let made = s.replace_pseudos(n, mut pseudos)
             damage = std.num.max(damage, made)
             if made != .None || new != old { s.touched.nodes.push(n) }
@@ -592,7 +600,7 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
         }
         if s.box_of(old).display == .None { force |= TREE }
         if force != 0 || marks & PATH != 0 {
-            open.push(Open { node: n, style: new, blockify: if display == .Contents { up.blockify } else { s.box_of(new).holds_items() }, force, way })
+            open.push(Open { node: n, style: new, after, blockify: if display == .Contents { up.blockify } else { s.box_of(new).holds_items() }, force, way })
             ancestors.push(doc, names, n)
             at = doc.node(n).first
         }
@@ -608,6 +616,7 @@ priv fn Styles.hide_below(mut s: Styles, doc: nt.dom.Doc, top: nt.base.NodeId) {
         s.tracking.nodes[n.at()].marks = 0
         if s.nodes[n.at()] != HIDDEN {
             s.nodes[n.at()] = HIDDEN
+            s.motion.cancel(n, .None)
             let _damage = s.replace_pseudos(n, mut none)
         }
         n = doc.next_in(n, top)
@@ -668,11 +677,17 @@ priv fn rare_difference(a: RareGroup, b: RareGroup) -> Damage {
         let p: u16 = if i < a.values.len() { a.values[i].prop.raw } else { std.u16.MAX }
         let q: u16 = if j < b.values.len() { b.values[j].prop.raw } else { std.u16.MAX }
         let same = p == q && a.values[i].value == b.values[j].value
-        if !same { out = std.num.max(out, cost(std.num.min(p, q))) }
+        if !same { out = std.num.max(out, if p == q && keeps_boxes(p) { .Paint } else { cost(std.num.min(p, q)) }) }
         if p <= q { i += 1 }
         if q <= p { j += 1 }
     }
     out
+}
+
+/// Layout asks only whether these are `none`, since they make a box hold positioned ones.
+priv fn keeps_boxes(prop: u16) -> bool {
+    prop is nt.css.prop.TRANSFORM | nt.css.prop.TRANSLATE | nt.css.prop.ROTATE | nt.css.prop.SCALE | nt.css.prop.TRANSFORM_ORIGIN
+        | nt.css.prop.FILTER | nt.css.prop.BACKDROP_FILTER | nt.css.prop.PERSPECTIVE | nt.css.prop.PERSPECTIVE_ORIGIN
 }
 
 /// What a change of a property without a field costs. Anything not known better gets new boxes.
@@ -680,7 +695,10 @@ priv fn cost(prop: u16) -> Damage {
     match prop {
         nt.css.prop.CURSOR | nt.css.prop.POINTER_EVENTS | nt.css.prop.USER_SELECT | nt.css.prop.TOUCH_ACTION
         | nt.css.prop.TRANSITION_PROPERTY | nt.css.prop.TRANSITION_DURATION | nt.css.prop.TRANSITION_DELAY
-        | nt.css.prop.TRANSITION_TIMING_FUNCTION | nt.css.prop.TRANSITION_BEHAVIOR => .None
+        | nt.css.prop.TRANSITION_TIMING_FUNCTION | nt.css.prop.TRANSITION_BEHAVIOR | nt.css.prop.ANIMATION_NAME
+        | nt.css.prop.ANIMATION_DURATION | nt.css.prop.ANIMATION_DELAY | nt.css.prop.ANIMATION_TIMING_FUNCTION
+        | nt.css.prop.ANIMATION_ITERATION_COUNT | nt.css.prop.ANIMATION_DIRECTION | nt.css.prop.ANIMATION_FILL_MODE
+        | nt.css.prop.ANIMATION_PLAY_STATE | nt.css.prop.ANIMATION_COMPOSITION => .None
         nt.css.prop.BACKGROUND_IMAGE | nt.css.prop.BACKGROUND_POSITION_X | nt.css.prop.BACKGROUND_POSITION_Y
         | nt.css.prop.BACKGROUND_SIZE | nt.css.prop.BACKGROUND_REPEAT | nt.css.prop.BACKGROUND_CLIP
         | nt.css.prop.BACKGROUND_ORIGIN | nt.css.prop.BACKGROUND_ATTACHMENT | nt.css.prop.BOX_SHADOW
