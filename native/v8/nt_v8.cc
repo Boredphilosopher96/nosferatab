@@ -3843,6 +3843,14 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   if (old || nt_inspected(rt, page->group)) fill_world(rt, w, old);
   return id;
 }
+static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
+  v8::String::Utf8Value text(iso, s);
+  for (size_t i = 0; i < text.length(); i++) {
+    char c = (*text)[i];
+    if (!(isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$' || (i > 0 && isdigit(static_cast<unsigned char>(c))))) return false;
+  }
+  return text.length() > 0;
+}
 static void make_friends(nt_v8_rt *rt, World *w) {
   Enter e(rt);
   w->context.Get(rt->iso)->SetSecurityToken(nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken());
@@ -3857,9 +3865,21 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   Local<v8::Context> cx;
+  // What the window of the page before has of its own.
+  std::vector<Local<v8::String>> left;
   if (heir) {
     Local<v8::Context> old = heir->context.Get(iso);
     Local<v8::Object> window = old->Global();
+    if (heir->bequeaths) {
+      v8::Context::Scope cs(old);
+      Local<v8::Array> names;
+      if (window->GetOwnPropertyNames(old, v8::ALL_PROPERTIES, v8::KeyConversionMode::kConvertToString).ToLocal(&names))
+        for (uint32_t i = 0; i < names->Length(); i++) {
+          Local<Value> key;
+          // Names that are no word in a script are rare enough to be left out.
+          if (names->Get(old, i).ToLocal(&key) && key->IsString() && is_word(iso, key.As<v8::String>())) left.push_back(key.As<v8::String>());
+        }
+    }
     old->DetachGlobal();
     cx = new_context(rt, window);
     // Unless told otherwise the token is the window itself, which pages of the old origin may have.
@@ -3890,6 +3910,19 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), own);
   }
+  for (Local<v8::String> key : left) {
+    if (cx->Global()->HasOwnProperty(cx, key).FromMaybe(true)) continue;
+    Local<v8::Context> old = heir->context.Get(iso);
+    // V8 gives nobody the object behind a window that is detached, but the names of its scripts still lead to it.
+    v8::TryCatch quiet(iso);
+    Local<v8::Script> read;
+    Local<Value> value;
+    {
+      v8::Context::Scope os(old);
+      if (!v8::Script::Compile(old, key).ToLocal(&read) || !read->Run(old).ToLocal(&value)) continue;
+    }
+    (void)cx->Global()->CreateDataProperty(cx, key, value);
+  }
   if (w->friend_of) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
@@ -3899,6 +3932,7 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   w->friend_of = rt->worlds[from].get();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
+void nt_v8_bequeath(nt_v8_rt *rt, uint32_t world) { rt->worlds[world]->bequeaths = true; }
 void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t len) {
   rt->shares = true;
   Enter e(rt);
