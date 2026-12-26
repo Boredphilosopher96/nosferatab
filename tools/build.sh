@@ -37,6 +37,13 @@ if [ "$(uname -s)" = Darwin ]; then
   link=(-arch arm64 -mmacosx-version-min=15.0 -Wl,-dead_strip -lc++)
   # shellcheck disable=SC2207
   for f in $(printf '%s\n' "${frameworks[@]}" | sort -u); do link+=(-framework "$f"); done
+  # app/entry_mac.c knows how this version of Blood enters a call. Other versions use their own entry.
+  inner=$(nm "$work/libnosferatab.a" 2>/dev/null | awk '$2 == "T" && $3 ~ /^_blood\$nosferatab_nosferatab\.on_host_call\$[0-9a-f]+$/ { print $3 }')
+  if [[ $(blood --version) == "blood 0.0.23 "* && $inner == _blood* && $inner != *$'\n'* ]]; then
+    link+=(-DNT_QUICK_ENTRY app/entry_mac.c "-Wl,-alias,$inner,_nosferatab_on_host_call")
+  else
+    echo "tools/build.sh: this Blood has no quick entry, so property reads are slower" >&2
+  fi
 else
   link=(-Wl,--gc-sections -lfontconfig -lstdc++ -lm -pthread -ldl)
 fi
