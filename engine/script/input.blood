@@ -562,12 +562,48 @@ priv fn click_by_key(h: Host, node: nt.base.NodeRef, modifiers: u32) needs { Js,
     click_on(h, node, .Synthetic, At { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, buttons: 0, modifiers }, 0)
 }
 
-/// Fires `click` and then does what the element does when clicked. A checkbox changes before the
-/// event, so that listeners see the new state, and changes back if one cancels.
+/// Fires `click` and then does what the element does when clicked.
 priv fn click_on(h: Host, node: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
-    let before = h.page.with() { mut p =>
+    let .Some(c) = before_click(h, node, true) else { return }
+    let canceled = fire_at(h, as_target(node), "click", class, at, 0, detail, .None, TRAVELS)
+    after_click(h, c, canceled, class, at, detail)
+}
+
+/// `dispatchEvent` with a `click` of a script. Answers whether it was canceled. EventDispatcher::Dispatch.
+pub fn dispatch_click(h: Host, node: nt.base.NodeRef, id: u32) -> bool needs { Js, nt.text.Shaper } {
+    let about = h.realm() { mut r =>
+        let at = At { x: r.events.number_field(id, "clientX"), y: r.events.number_field(id, "clientY"), dx: 0.0, dy: 0.0, buttons: SCRIPTED, modifiers: 0 }
+        for pair in [("altKey", ALT), ("ctrlKey", CTRL), ("metaKey", META), ("shiftKey", SHIFT)] {
+            if r.events.bool_field(id, pair.0) { at.modifiers |= pair.1 }
+        }
+        (r.events.event(id).init.bubbles, at)
+    }
+    let .Some((bubbles, at)) = about else { return false }
+    let click = before_click(h, node, bubbles)
+    let canceled = dispatch(h, id, as_target(node))
+    if click is .Some(c) { after_click(h, c, canceled, .Synthetic, at, 0) }
+    canceled
+}
+
+/// A click under way. Its way outward is fixed before listeners run, which can take elements out.
+priv struct Click {
+    path: Vec<nt.base.NodeRef>
+    /// The checkbox or radio button that changed already, whether it was on, and which of its group was.
+    box: nt.base.NodeRef, changed: bool, on: bool, was: nt.base.NodeRef
+}
+
+/// A checkbox changes before the event, so that listeners see the new state, and changes back if one
+/// cancels.
+priv fn before_click(h: Host, node: nt.base.NodeRef, bubbles: bool) -> Option<Click> {
+    h.page.with() { mut p =>
         let .Some(n) = p.doc.resolve(node) else { return Option.None }
-        let actor = actor_of(p, n)
+        let path: Vec<nt.base.NodeRef> = []
+        let at = n
+        while !at.is_none() {
+            if p.doc.kind(at) == .Element { path.push(p.doc.handle(at)) }
+            at = if bubbles { p.doc.parent_or_host(at) } else { nt.base.NodeId.none() }
+        }
+        let actor = if bubbles || p.doc.input_type(n).is_some() { actor_of(p, n) } else { nt.base.NodeId.none() }
         let kind = if p.is_html(actor, nt.base.names.INPUT) { p.input_type(actor) } else { "" }
         let was = nt.base.NodeId.none()
         let on = false
@@ -577,29 +613,29 @@ priv fn click_on(h: Host, node: nt.base.NodeRef, class: Family, at: At, detail: 
         }
         if kind == "radio" {
             was = p.checked_radio(actor)
-            on = p.is_checked(actor)
+            on = was == actor
             if !on { p.set_checked(actor, true) }
         }
-        Option.Some((ref_of(p, actor), kind == "checkbox" || kind == "radio" && !on, on, ref_of(p, was)))
-    }
-    let .Some(.Some(b)) = before else { return }
-    let (actor, changed, on, was) = b
-    let canceled = fire_at(h, as_target(node), "click", class, at, 0, detail, .None, TRAVELS)
+        let is_box = kind == "checkbox" || kind == "radio"
+        Option.Some(Click { path, box: if is_box { p.doc.handle(actor) } else { no_node() }, changed: kind == "checkbox" || is_box && !on, on, was: ref_of(p, was) })
+    } ?? .None
+}
+
+priv fn after_click(h: Host, c: Click, canceled: bool, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
     if canceled {
-        if changed {
-            let _ = h.page.with() { mut p =>
-                if p.doc.resolve(was) is .Some(old) { p.set_checked(old, true) }
-                else if p.doc.resolve(actor) is .Some(n) { p.set_checked(n, on) }
-            }
-        }
+        if c.changed { let _ = h.page.with({ mut p => undo_click(mut p, c) }) }
         return
     }
-    if actor.node.is_none() { return }
-    if changed {
-        if h.page.with({ mut p => p.connected(actor).is_some() }) == .Some(true) { fire_change(h, actor, true) }
-        return
-    }
-    act(h, node, actor, class, at, detail)
+    if c.box.node.is_none() { return act(h, c.path, class, at, detail) }
+    if c.changed && h.page.with({ mut p => p.connected(c.box).is_some() }) == .Some(true) { fire_change(h, c.box, true) }
+}
+
+/// The radio button that was on gets back on only while it is still in the group.
+/// RadioInputType::RunInputActivationBehavior.
+priv fn undo_click(mut p: nt.page.Page, c: Click) {
+    let .Some(n) = p.doc.resolve(c.box) else { return }
+    if c.was.node.is_none() { return p.set_checked(n, c.on) }
+    if p.doc.resolve(c.was) is .Some(old) && p.radio_group(n).contains(old) { p.set_checked(old, true) }
 }
 
 priv fn fire_change(h: Host, node: nt.base.NodeRef, input_too: bool) needs { Js } {
@@ -631,45 +667,87 @@ priv fn actor_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeId {
 }
 
 @derive(Copy)
-priv enum Effect { None, Control { node: nt.base.NodeRef }, Follow, Submit { form: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle }
+priv enum Effect { None, Control { node: nt.base.NodeRef }, Follow { link: nt.base.NodeRef }, Submit { form: nt.base.NodeRef, button: nt.base.NodeRef }, Reset { form: nt.base.NodeRef }, Toggle }
 
-/// The element's own answer to a click that nobody canceled.
-priv fn act(h: Host, clicked: nt.base.NodeRef, actor: nt.base.NodeRef, class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
-    let effect = h.page.with() { mut p =>
-        let .Some(n) = p.doc.resolve(actor) else { return Effect.None }
-        let name = p.doc.node(n).name
-        if name == nt.base.names.A || name == nt.base.names.AREA { return Effect.Follow }
-        if name == nt.base.names.LABEL {
+/// HTMLElement::IsInteractiveContent of each element: a click on it is not one on the label around it.
+priv fn is_interactive(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    let node = p.doc.node(n)
+    if node.ns != .Html { return false }
+    if node.name == nt.base.names.INPUT { return p.doc.input_type(n) != .Some(.Hidden) }
+    if node.name == nt.base.names.A { return p.doc.attr(n, nt.base.names.HREF).is_some() }
+    if node.name == nt.base.names.IMG { return p.doc.attr(n, nt.base.names.USEMAP).is_some() }
+    if node.name == nt.base.names.AUDIO || node.name == nt.base.names.VIDEO { return p.doc.attr(n, nt.base.names.CONTROLS).is_some() }
+    has_atom([
+        nt.base.names.BUTTON, nt.base.names.SELECT, nt.base.names.TEXTAREA, nt.base.names.LABEL, nt.base.names.DETAILS
+        nt.base.names.EMBED, nt.base.names.IFRAME
+    ], node.name)
+}
+
+/// What the click does: the first element on its way that has something to do. A button that does
+/// nothing by itself leaves the click to a link around it, as in Blink.
+priv fn effect_of(mut p: nt.page.Page, path: [nt.base.NodeRef]) -> Effect {
+    let .Some(clicked) = p.doc.resolve(path[0]) else { return .None }
+    let on_control = false
+    let interactive = false
+    for r in path {
+        let .Some(n) = p.doc.resolve(r) else { continue }
+        if is_link(p, n) { return .Follow { link: r } }
+        if p.is_html(n, nt.base.names.LABEL) {
             let c = p.labeled_control(n)
             // A click inside the control has reached it already.
-            let inside = !c.is_none() && (p.doc.resolve(clicked) is .Some(k) && p.doc.is_within_host(k, c))
-            return if c.is_none() || inside || p.is_disabled(c) { Effect.None } else { Effect.Control { node: p.doc.handle(c) } }
+            if !c.is_none() && !interactive && !p.doc.is_within_host(clicked, c) && !p.input.labels.contains(r) {
+                return if p.is_disabled(c) { .None } else { .Control { node: p.doc.handle(c) } }
+            }
         }
-        if p.is_main_summary(n) {
+        if !on_control && p.is_main_summary(n) {
             let details = p.doc.node(n).parent
             if p.doc.attr(details, nt.base.names.OPEN).is_some() { p.doc.remove_attr(details, nt.base.names.OPEN) }
             else { p.doc.set_attr(mut p.names, details, nt.base.names.OPEN, "") }
-            return Effect.Toggle
+            return .Toggle
         }
-        if p.is_disabled(n) { return Effect.None }
+        if is_interactive(p, n) { interactive = true }
+        let is_button = p.is_html(n, nt.base.names.BUTTON)
+        let kind = p.doc.input_type(n)
+        if !is_button && kind.is_none() {
+            if p.is_html(n, nt.base.names.SELECT) || p.is_html(n, nt.base.names.TEXTAREA) { on_control = true }
+            continue
+        }
+        on_control = true
+        // These open something.
+        if p.is_disabled(n) || kind is .Some(.File) | .Some(.Color) { return .None }
         let form = p.form_of(n)
-        if form.is_none() { return Effect.None }
-        if p.is_submit_button(n) { return Effect.Submit { form: p.doc.handle(form) } }
-        let reset = p.doc.attr(n, nt.base.names.TYPE) is .Some(t) && t.eq_ignore_ascii_case("reset")
-        if reset { Effect.Reset { form: p.doc.handle(form) } } else { Effect.None }
+        if form.is_none() { continue }
+        if p.is_submit_button(n) { return .Submit { form: p.doc.handle(form), button: r } }
+        let word = p.doc.attr(n, nt.base.names.TYPE) ?? ""
+        if (is_button || kind == .Some(.Reset)) && word.eq_ignore_ascii_case("reset") { return .Reset { form: p.doc.handle(form) } }
+        // HTMLButtonElement::HandleButtonActivation: a command without `type=button` does nothing in a form.
+        if is_button && !word.eq_ignore_ascii_case("button") { return .None }
     }
-    match effect ?? .None {
+    .None
+}
+
+/// The elements' own answer to a click that nobody canceled.
+priv fn act(h: Host, path: [nt.base.NodeRef], class: Family, at: At, detail: u32) needs { Js, nt.text.Shaper } {
+    if path.is_empty() { return }
+    match h.page.with({ mut p => effect_of(mut p, path) }) ?? .None {
         .None => {}
         .Control { node } => {
             let can = h.page.with() { mut p =>
                 p.bring_to(.Paint)
                 p.connected(node) is .Some(n) && p.is_focusable(n)
             }
-            if can == .Some(true) { move_focus(h, node, .Mouse) }
+            if can == .Some(true) { move_focus(h, node, if at.buttons & SCRIPTED != 0 { .Script } else { .Mouse }) }
+            // Labels of controls inside each other must not click around in a circle.
+            let labels: Vec<nt.base.NodeRef> = h.page.with() { mut p =>
+                let before = p.input.labels.clone()
+                for r in path { if p.is_html(r.node, nt.base.names.LABEL) { p.input.labels.push(r) } }
+                before
+            } ?? []
             click_on(h, node, class, at, detail)
+            let _ = h.page.with({ mut p => p.input.labels = std.mem.take(mut labels) })
         }
-        .Follow => follow_link(h, actor, 0, at.modifiers)
-        .Submit { form } => submit(h, form, actor, spot_in(h, actor, at))
+        .Follow { link } => follow_link(h, link, 0, at.modifiers)
+        .Submit { form, button } => submit(h, form, button, spot_in(h, button, at))
         .Reset { form } => reset(h, form)
         .Toggle => settle_page(h)
     }
@@ -774,6 +852,7 @@ pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text
             s.focus_part = part
         })
         p.input.start = to
+        p.radio_got_focus(n)
         // A press doesn't scroll to what it hit: MouseEventManager gives focus without Element::Focus.
         if by is .Keyboard | .Script { let _ = p.reveal_focus(n) }
         true
@@ -813,11 +892,16 @@ pub fn focus_from_script(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Sha
 pub fn focus_in_place(h: Host, node: nt.base.NodeRef) needs { Js, nt.text.Shaper } { focus_if_possible(h, node, .ScriptInPlace) }
 
 priv fn focus_if_possible(h: Host, node: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text.Shaper } {
-    let can = h.page.with() { mut p =>
+    let to = h.page.with() { mut p =>
         p.bring_to(.Paint)
-        p.connected(node) is .Some(n) && p.is_focusable(n)
+        let .Some(n) = p.connected(node) else { return Option.None }
+        if p.is_focusable(n) { return Option.Some(node) }
+        // HTMLLabelElement::Focus.
+        if !p.is_html(n, nt.base.names.LABEL) { return Option.None }
+        let c = p.labeled_control(n)
+        if c.is_none() || !p.is_focusable(c) { Option.None } else { Option.Some(p.doc.handle(c)) }
     }
-    if can == .Some(true) { move_focus(h, node, by) }
+    if to is .Some(.Some(r)) { move_focus(h, r, by) }
 }
 
 /// `element.blur()`.
@@ -907,10 +991,13 @@ priv fn key_default(h: Host, k: Key, target: nt.base.NodeRef) -> bool needs { Js
         let .Some(n) = p.connected(target) else { return KeyEffect.None }
         let kind = if p.is_html(n, nt.base.names.INPUT) { p.input_type(n) } else { "" }
         if k.key == "Enter" && p.doc.node(n).name == nt.base.names.A && p.doc.attr(n, nt.base.names.HREF).is_some() { return KeyEffect.Click }
-        if k.key == " " && (is_button(p, n) || kind == "checkbox" || kind == "radio" || p.is_main_summary(n)) { return KeyEffect.Space }
+        if k.key == " " && (is_button(p, n) || kind == "checkbox" || kind == "radio" || p.is_main_summary(n)) {
+            // A listener may have disabled it just now.
+            return if p.is_disabled(n) { KeyEffect.None } else { KeyEffect.Space }
+        }
         if kind == "radio" && !commands {
             let forward = k.key == "ArrowRight" || k.key == "ArrowDown"
-            if forward || k.key == "ArrowLeft" || k.key == "ArrowUp" { return KeyEffect.Step { to: ref_of(p, radio_beside(mut p, n, forward)) } }
+            if forward || k.key == "ArrowLeft" || k.key == "ArrowUp" { return KeyEffect.Step { to: ref_of(p, p.radio_beside(n, forward)) } }
         }
         KeyEffect.None
     }
@@ -978,19 +1065,6 @@ priv fn is_button(p: nt.page.Page, n: nt.base.NodeId) -> bool {
     }
 }
 
-/// The next usable radio button of the group, around the end. RadioInputType::HandleKeydownEvent.
-priv fn radio_beside(mut p: nt.page.Page, n: nt.base.NodeId, forward: bool) -> nt.base.NodeId needs { nt.text.Shaper } {
-    p.bring_to(.Paint)
-    let group = p.radio_group(n)
-    let len = group.len()
-    let at = group.find_index({ x => x == n }) ?? 0
-    for step in 1..len {
-        let other = group[(if forward { at + step } else { at + len - step }) % len]
-        if p.is_focusable(other) { return other }
-    }
-    nt.base.NodeId.none()
-}
-
 /// `keypress` and what typing the character does.
 priv fn character(h: Host, k: Key) needs { Js, nt.text.Shaper } {
     if k.text.is_empty() || h.page.with({ mut p => p.input.no_character }) != .Some(false) { return }
@@ -1055,11 +1129,7 @@ priv fn press_enter(h: Host, target: nt.base.NodeRef, modifiers: u32) needs { Js
 
 priv fn text_fields(p: nt.page.Page, form: nt.base.NodeId) -> u32 {
     let count: u32 = 0
-    let at = nt.dom.ROOT
-    while !at.is_none() {
-        if p.is_html(at, nt.base.names.INPUT) && p.is_text_field(at) && p.form_of(at) == form { count += 1 }
-        at = p.doc.next_in(at, nt.dom.ROOT)
-    }
+    for n in p.controls_of(form) { if p.is_html(n, nt.base.names.INPUT) && p.is_text_field(n) { count += 1 } }
     count
 }
 
@@ -1072,7 +1142,8 @@ priv fn key_up(h: Host, k: Key) needs { Js, nt.text.Shaper } {
         p.input.space = no_node()
         if was.node.is_none() { return false }
         p.set_states({ mut s => s.active = nt.base.NodeId.none() })
-        was == target && p.connected(was).is_some()
+        // A radio button that is on has nothing to do. RadioInputType::HandleKeyupEvent.
+        was == target && p.connected(was) is .Some(n) && !(p.doc.input_type(n) == .Some(.Radio) && p.is_checked(n))
     }
     if held == .Some(true) && !canceled { click_by_key(h, target, k.modifiers) }
 }
