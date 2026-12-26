@@ -1,0 +1,186 @@
+/// The storage of a browser context. All its pages share one, through a [[StoreRef]].
+namespace nt.store
+
+/// Which page reads and writes. Numbers are the driver's, one for each tab.
+priv struct Tab {
+    id: u32
+    origin: str
+    /// What other pages changed, for `storage` events. Oldest first.
+    news: Vec<Change>
+}
+
+/// `None` for the key means that all is gone.
+@derive(Eq, Show)
+pub struct Change { pub key: Option<str>, pub old: Option<str>, pub new: Option<str>, pub url: str, pub is_session: bool }
+
+priv struct Place {
+    origin: str
+    /// The tab that a `sessionStorage` belongs to, or 0 for `localStorage`.
+    tab: u32
+    area: Area
+    /// The version that was packed last.
+    saved: u64
+}
+
+pub struct Store {
+    priv key: std.crypto.SipKey
+    /// Never moves, so a page can keep the index. An empty origin marks a free one.
+    priv places: Vec<Place>
+    priv tabs: Vec<Tab>
+    /// Goes up with each change that a profile should save.
+    pub version: u64
+}
+
+/// More news than this means that a page isn't running. It then misses the oldest.
+priv const MAX_NEWS: u64 = 10_000
+
+pub fn Store.new(key: std.crypto.SipKey) -> Store { Store { key, places: [], tabs: [], version: 0 } }
+
+/// A document of `origin` is now in the tab. Its number is not 0.
+pub fn Store.enter(mut s: Store, tab: u32, origin: view str) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id == tab {
+            s.tabs[i].origin = origin.to_owned()
+            s.tabs[i].news.clear()
+            return
+        }
+    }
+    s.tabs.push(Tab { id: tab, origin: origin.to_owned(), news: [] })
+}
+
+/// The tab is closed, and its `sessionStorage` with it.
+pub fn Store.close_tab(mut s: Store, tab: u32) {
+    s.tabs.retain({ t => t.id != tab })
+    for i in 0..s.places.len() {
+        if s.places[i].tab == tab && tab != 0 { s.places[i] = Place { origin: "", tab: 0, area: Area.new(s.key), saved: 0 } }
+    }
+}
+
+priv fn Store.find(s: Store, origin: view str, tab: u32) -> Option<u64> {
+    for i in 0..s.places.len() { if s.places[i].tab == tab && s.places[i].origin == origin { return .Some(i) } }
+    .None
+}
+
+/// The index of an origin's `localStorage`, or with a `tab` of its `sessionStorage` there. Made on first use.
+pub fn Store.place(mut s: Store, origin: view str, tab: u32) -> u32 {
+    if s.find(origin, tab) is .Some(i) { return i.to_u32() }
+    let new = Place { origin: origin.to_owned(), tab, area: Area.new(s.key), saved: 0 }
+    if s.find("", 0) is .Some(i) {
+        s.places[i] = move new
+        return i.to_u32()
+    }
+    s.places.push(move new)
+    s.places.len().to_u32() - 1
+}
+
+/// The area that [[Store.place]] named.
+pub fn Store.area(s: Store, place: u32) -> view Area { s.places[place.to_u64()].area }
+
+/// Lends the area to `f`.
+pub fn Store.change<R>(mut s: Store, place: u32, f: (mut Area) -> R from { f }) -> R {
+    let i = place.to_u64()
+    let before = s.places[i].area.version
+    let r = f(mut s.places[i].area)
+    if s.places[i].tab == 0 && s.places[i].area.version != before { s.version += 1 }
+    r
+}
+
+/// Whether another page would hear of a change, which costs copies of the values.
+pub fn Store.is_shared(s: Store, place: u32, from: u32) -> bool {
+    let p = s.places[place.to_u64()]
+    // `sessionStorage` has one page.
+    if p.tab != 0 { return false }
+    for t in s.tabs { if t.id != from && t.origin == p.origin { return true } }
+    false
+}
+
+/// Leaves a change for the other pages of the origin.
+pub fn Store.tell(mut s: Store, place: u32, from: u32, change: Change) {
+    let origin = s.places[place.to_u64()].origin.clone()
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id == from || s.tabs[i].origin != origin { continue }
+        if s.tabs[i].news.len() >= MAX_NEWS { let _ = try s.tabs[i].news.remove(0) }
+        s.tabs[i].news.push(change.clone())
+    }
+}
+
+pub fn Store.take_news(mut s: Store, tab: u32) -> Vec<Change> {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == tab { return std.mem.take(mut s.tabs[i].news) } }
+    []
+}
+
+// For profiles. `sessionStorage` is never part of one, as in Chromium.
+
+/// Origins that have something in `localStorage`.
+pub fn Store.origins(s: Store) -> Vec<str> {
+    [p.origin.clone() for p in s.places if p.tab == 0 && !p.origin.is_empty() && !p.area.items.is_empty()]
+}
+
+/// Origins that changed since [[Store.pack]] or [[Store.unpack]]. Cheaper to ask is whether
+/// `Store.version` went up.
+pub fn Store.changed(s: Store) -> Vec<str> { [p.origin.clone() for p in s.places if p.tab == 0 && p.area.version != p.saved] }
+
+/// Deletes what the origin stored. Its pages keep working and find nothing. Later, [[Store.changed]] has it.
+pub fn Store.remove(mut s: Store, origin: view str) {
+    let .Some(i) = s.find(origin, 0) else { return }
+    let _ = s.change(i.to_u32(), { mut a => a.clear() })
+}
+
+/// Everything that the origin stored, as bytes for [[Store.unpack]]. It no longer counts as changed.
+/// They hold secrets of the sites.
+pub fn Store.pack(mut s: Store, origin: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(MAGIC) { out.push(b) }
+    let .Some(i) = s.find(origin, 0) else { return out }
+    s.places[i].area.touched.clear()
+    s.places[i].saved = s.places[i].area.version
+    put_area(mut out, s.places[i].area)
+    out
+}
+
+/// What [[Store.pack]] put into bytes, or `None` for others.
+priv fn read_items_of(bytes: [u8]) -> Option<Vec<(str, str)>> {
+    let at: u64 = 0
+    for want in std.bytes.of_str(MAGIC) { if read_byte(bytes, mut at) != .Some(want) { return .None } }
+    let items: Option<Vec<(str, str)>> = .None
+    while at < bytes.len() {
+        let kind = read_byte(bytes, mut at)?
+        if kind != ITEMS || items.is_some() { return .None }
+        items = .Some(read_items(bytes, mut at)?)
+    }
+    .Some(items ?? [])
+}
+
+/// Puts back what [[Store.pack]] gave, in place of what is there. False, and no change, for other bytes.
+pub fn Store.unpack(mut s: Store, origin: view str, bytes: [u8]) -> bool {
+    let items = read_items_of(bytes) ?? return false
+    let i = s.place(origin, 0).to_u64()
+    let area = Area.new(s.key)
+    for (k, v) in items { if !area.set(k, v) { return false } }
+    area.touched.clear()
+    // An object that a page has goes on from here.
+    area.version = s.places[i].area.version + 1
+    s.places[i].area = move area
+    s.places[i].saved = s.places[i].area.version
+    true
+}
+
+/// Takes over what another browser packed in the meantime, and keeps the changes made here since the last
+/// pack or unpack. False, and no change, for bytes that [[Store.pack]] didn't give.
+pub fn Store.absorb(mut s: Store, origin: view str, bytes: [u8]) -> bool {
+    let items = read_items_of(bytes) ?? return false
+    let i = s.place(origin, 0).to_u64()
+    let area = Area.new(s.key)
+    for (k, v) in items { if !area.set(k, v) { return false } }
+    for k in s.places[i].area.touched.keys() {
+        match s.places[i].area.items.get_view_str(k) {
+            // Both together may be over the quota. Then what is saved already stays.
+            .Some(v) => { let _ = area.set(k, v) }
+            .None => { let _ = area.remove(k) }
+        }
+    }
+    std.mem.swap(mut area.touched, mut s.places[i].area.touched)
+    area.version = s.places[i].area.version
+    s.places[i].area = move area
+    true
+}
