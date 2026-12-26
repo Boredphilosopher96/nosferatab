@@ -15,6 +15,8 @@ pub enum News {
     Ended { id: RequestId }
     /// `reason` is Chromium's name. `detail` explains it to a developer, and scripts must not see it.
     Failed { id: RequestId, reason: str, detail: str }
+    /// For [[Session.connect]].
+    Socket { id: RequestId, what: SocketNews }
 }
 
 priv struct Mail { owner: u32, news: News }
@@ -53,6 +55,7 @@ priv struct Load {
     next: Option<Url>
     preflighted: bool
     timing: Timing
+    head_size: u64
     received: u64
     /// When the current request began.
     started: f64
@@ -92,11 +95,20 @@ priv const MAX_LOG: u64 = 1000
 
 priv struct Kept { id: RequestId, body: Vec<u8> }
 
-pub struct Session {
+/// What the pages of one browser context share. Every session has context 0, where owners begin.
+pub struct Context {
+    pub id: u32
     pub cookies: Jar
     /// `ignoreHTTPSErrors`.
     pub any_certificate: bool
+}
+
+pub struct Session {
+    priv contexts: Vec<Context>
+    /// Owners that are not in context 0, with their context.
+    priv homes: Vec<(u32, u32)>
     priv loads: Vec<Load>
+    priv sockets: Vec<Socket>
     priv mail: Vec<Mail>
     priv settings: Vec<Settings>
     /// Canceled requests that the network has not been told about.
@@ -123,9 +135,43 @@ priv const MAX_KEPT: u64 = 100 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        cookies: Jar.new(), any_certificate: false, loads: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, now: 0.0, wall: 0.0
     }
+}
+
+priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), any_certificate: false } }
+
+/// Puts a page into a browser context, which begins empty. Call it before the page loads anything.
+pub fn Session.set_context(mut s: Session, owner: u32, context: u32) {
+    s.homes.retain({ h => h.0 != owner })
+    if context == 0 { return }
+    s.homes.push((owner, context))
+    if s.contexts.find_index({ c => c.id == context }).is_none() { s.contexts.push(new_context(context)) }
+}
+
+pub fn Session.context_of(s: Session, owner: u32) -> u32 {
+    for h in s.homes { if h.0 == owner { return h.1 } }
+    0
+}
+
+/// Works on a context that exists, for example on its cookies.
+pub fn Session.with_context<R>(mut s: Session, context: u32, f: (mut Context) -> R from { f }) -> Option<R> {
+    let i = s.contexts.find_index({ c => c.id == context }) ?? s.contexts.len()
+    if i == s.contexts.len() { return .None }
+    .Some(f(mut s.contexts[i]))
+}
+
+/// Forgets a context and what it knows. Its pages have to be gone.
+pub fn Session.close_context(mut s: Session, context: u32) {
+    s.homes.retain({ h => h.1 != context })
+    if context == 0 { s.contexts[0] = new_context(0) } else { s.contexts.retain({ c => c.id != context }) }
+}
+
+/// Where the context of a page is in `contexts`.
+fn Session.place(s: Session, owner: u32) -> u64 {
+    let id = s.context_of(owner)
+    s.contexts.find_index({ c => c.id == id }) ?? 0
 }
 
 // The page's side
@@ -138,7 +184,7 @@ pub fn Session.start(mut s: Session, move ask: Ask) -> RequestId {
     let blob = s.find_blob(url)
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
-        strayed: false, next: .None, preflighted: false, timing: Timing.none(), received: 0, started: -1.0, blob: move blob
+        strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
     })
     id
 }
@@ -152,22 +198,25 @@ pub fn Session.cancel(mut s: Session, id: RequestId) {
 
 /// Gives up on everything that a page asked for, as when it goes away.
 pub fn Session.cancel_all(mut s: Session, owner: u32) {
+    s.drop_sockets(owner)
     for i in 0..s.loads.len() { if s.loads[i].ask.owner == owner { s.stop(i) } }
     s.loads.retain({ l => l.state != .Done })
     s.mail.retain({ m => m.owner != owner })
 }
 
-/// Gives a new document the settings of the one before it.
+/// Gives a new document the context and settings of the one before it.
 pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
     let copy: Option<Settings> = .None
     if s.settings_of(from) is .Some(x) { copy = .Some(Settings { owner, ..x.to_owned() }) }
     if copy is .Some(x) { s.set(move x) }
+    s.set_context(owner, s.context_of(from))
 }
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
+    s.homes.retain({ h => h.0 != owner })
     s.blobs.retain({ b => b.owner != owner })
 }
 
@@ -205,18 +254,20 @@ pub fn Session.take_news(mut s: Session, owner: u32) -> Vec<News> {
     out
 }
 
-/// Requests of a page that are not finished.
+/// Requests of a page that are not finished, and its open sockets.
 pub fn Session.busy(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
     for l in s.loads { if l.ask.owner == owner && l.state != .Done { n += 1 } }
+    for x in s.sockets { if x.ask.owner == owner && x.phase != .Over { n += 1 } }
     n
 }
 
-/// Requests of a page that are not finished, without server-sent events that have begun. Those stay
-/// open for good, and must not keep a page from being idle.
+/// Requests of a page that are not finished, without sockets that are open and server-sent events that
+/// have begun. Those stay open for good, and must not keep a page from being idle.
 pub fn Session.awaited(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
     for l in s.loads { if l.ask.owner == owner && l.state != .Done && !is_endless(l) { n += 1 } }
+    for x in s.sockets { if x.ask.owner == owner && (x.phase == .New || x.phase == .Handshake) { n += 1 } }
     n
 }
 
@@ -225,13 +276,13 @@ priv fn is_endless(l: Load) -> bool { l.ask.stream && match l.head { .Some(h) =>
 /// Whether [[Session.step]] has something to do without waiting for the network.
 pub fn Session.is_ready(s: Session) -> bool {
     for l in s.loads { if l.state == .New || l.state == .Ready { return true } }
-    !s.mail.is_empty() || !s.doomed.is_empty()
+    !s.mail.is_empty() || !s.doomed.is_empty() || sockets_ready(s)
 }
 
 /// Whether an answer is due from the network, so that waiting in [[Session.step]] makes sense.
 pub fn Session.is_waiting(s: Session) -> bool {
     for l in s.loads { if l.state == .Sent || l.state == .Preflight { return true } }
-    false
+    !s.sockets.is_empty()
 }
 
 /// Sends what is new and takes what has arrived. Waits up to `wait_ns` for something when there is
@@ -241,6 +292,7 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     s.wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
     for id in std.mem.take(mut s.doomed) { Fetcher.cancel(id) }
     let moved = s.send_new()
+    moved = step_sockets(mut s) || moved
     if s.is_waiting() {
         let events: Vec<Event> = []
         Fetcher.poll(if moved || !s.mail.is_empty() { 0 } else { wait_ns }, mut events)
@@ -251,7 +303,10 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
         }
         // A redirect goes on at once.
         let _ = s.send_new()
+        let _ = step_sockets(mut s)
     }
+    for id in std.mem.take(mut s.doomed) { Fetcher.cancel(id) }
+    s.sockets.retain({ x => x.phase != .Done })
     s.loads.retain({ l => l.state != .Done })
     moved
 }
@@ -283,16 +338,21 @@ pub fn Session.log(s: Session, after: u64) -> Vec<Entry> {
 pub fn Session.logged(s: Session) -> u64 { s.logged }
 
 priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: bool) {
-    s.logged += 1
-    if s.log.len() == MAX_LOG { let _ = s.log.pop_front() }
     let url = s.loads[i].url.without_fragment()
     if url.starts_with("data:") && url.len() > 200 { url = "${url[0..std.text.floor_char_boundary(url, 200)]}…" }
     let (status, mime) = match s.loads[i].head { .Some(h) => (h.status, h.mime()), .None => (0u16, "") }
-    s.log.push_back(Entry {
-        number: s.logged, owner: s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
+    s.add_entry(Entry {
+        number: 0, owner: s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
         ended: s.now, redirected
     })
+}
+
+fn Session.add_entry(mut s: Session, move e: Entry) {
+    s.logged += 1
+    if s.log.len() == MAX_LOG { let _ = s.log.pop_front() }
+    e.number = s.logged
+    s.log.push_back(move e)
 }
 
 /// Starts or stops the log. Notes cost nothing while it is off.
@@ -381,7 +441,7 @@ priv fn pauses(s: Session, i: u64, stage: Stage) -> bool {
 priv fn cookies_for(s: Session, i: u64) -> str {
     let url = s.loads[i].url.clone()
     if !takes_cookies(s, i) { return "" }
-    s.cookies.header(url, cause(s, i), is_safe_method(s.loads[i].ask.method), s.wall)
+    s.contexts[s.place(s.loads[i].ask.owner)].cookies.header(url, cause(s, i), is_safe_method(s.loads[i].ask.method), s.wall)
 }
 
 priv fn takes_cookies(s: Session, i: u64) -> bool {
@@ -458,7 +518,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         ].to_vec()
         let names = unsafe_headers(s.loads[i].ask)
         if !names.is_empty() { ask.push(Header { name: "Access-Control-Request-Headers", value: std.text.join(names, ",") }) }
-        Fetcher.start(Request { id, url: s.loads[i].url.without_fragment(), method: "OPTIONS", headers: move ask, body: [], any_certificate: s.any_certificate })
+        Fetcher.start(Request { id, url: s.loads[i].url.without_fragment(), method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
         return
     }
     let cookies = cookies_for(s, i)
@@ -471,11 +531,16 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         if !plain.contains(":") { plain.push(":") }
         put_header(mut headers, "Authorization", "Basic ${base64(plain)}")
     }
-    if s.observed { s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: headers.clone() }) }
+    if s.observed {
+        // The library adds this one.
+        let wire = [Header { name: "Host", value: s.loads[i].url.host_port() }].to_vec()
+        for h in headers { wire.push(h.clone()) }
+        s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire })
+    }
     s.loads[i].state = .Sent
     let to = Url { credentials: "", ..s.loads[i].url.clone() }.without_fragment()
     if s.loads[i].wire_url is .Some(w) { to = w.clone() }
-    Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.any_certificate })
+    Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
 }
 
 priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
@@ -488,8 +553,9 @@ priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
 }
 
 priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
+    if s.find_socket(event_id(e)) is .Some(i) { return take_socket_event(mut s, i, move e) }
     match move e {
-        .Response { id, status, reason, http, remote, headers } => {
+        .Response { id, status, reason, http, remote, headers, size, timing } => {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Preflight {
                 let problem = preflight_problem(s.loads[i].ask, status, headers)
@@ -499,6 +565,8 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 }
                 return
             }
+            s.loads[i].timing = timing
+            s.loads[i].head_size = size
             take_head(mut s, i, status, move reason, http, move remote, move headers)
             if s.loads[i].state == .Done { Fetcher.cancel(id) }
         }
@@ -516,6 +584,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
             } else if s.loads[i].body.is_empty() { s.loads[i].body = move bytes } else { s.loads[i].body.push_bytes(bytes) }
         }
+        .Sent { .. } => {}
         .Finished { id, timing, received } => {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Preflight {
@@ -551,8 +620,9 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let url = s.loads[i].url.clone()
     if takes_cookies(s, i) {
         let from = cause(s, i)
+        let k = s.place(s.loads[i].ask.owner)
         for h in headers {
-            if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.cookies.set_from_header(url, h.value, from, s.wall) }
+            if h.name.eq_ignore_ascii_case("set-cookie") { let _ = s.contexts[k].cookies.set_from_header(url, h.value, from, s.wall) }
         }
     }
     let foreign = is_foreign(s.loads[i].ask, url, s.loads[i].strayed)
@@ -567,6 +637,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let access = if !foreign { Access.Basic } else if mode == .Cors { Access.Cors } else if mode == .NoCors { Access.Opaque } else { Access.Basic }
     let head = Head {
         url: url.without_fragment(), status, reason: move reason, headers: move headers, http, remote: move remote, access, redirected: s.loads[i].redirects > 0
+        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing
     }
     s.loads[i].next = .None
     let target = find_header(head.headers, "location") ?? ""
@@ -674,6 +745,9 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
         s.loads[i].ask.headers.retain({ h => !h.name.eq_ignore_ascii_case("authorization") })
         if s.loads[i].ask.from.is_http() && !same_origin(s.loads[i].ask.from, next) { s.loads[i].strayed = true }
     }
+    if old is .Some(h) { if header_policy(h.headers) is .Some(p) { s.loads[i].ask.policy = p } }
+    s.loads[i].timing = Timing.none()
+    s.loads[i].head_size = 0
     s.loads[i].after = move old
     s.loads[i].head = .None
     s.loads[i].body.clear()
@@ -712,7 +786,11 @@ priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
 
 /// Which request it is about.
 pub fn news_id(n: News) -> RequestId {
-    match n { .Loaded { id, .. } => id, .Began { id, .. } => id, .Piece { id, .. } => id, .Ended { id } => id, .Failed { id, .. } => id }
+    match n { .Loaded { id, .. } => id, .Began { id, .. } => id, .Piece { id, .. } => id, .Ended { id } => id, .Failed { id, .. } => id, .Socket { id, .. } => id }
+}
+
+priv fn event_id(e: Event) -> RequestId {
+    match e { .Response { id, .. } => id, .Data { id, .. } => id, .Sent { id, .. } => id, .Finished { id, .. } => id, .Failed { id, .. } => id }
 }
 
 // Sharing it
