@@ -1,6 +1,6 @@
 // Records what Chromium's accessibility tree says about the pages in engine/inspect/ax_cases.txt.
 //
-//   node tools/ax-oracle/generate.js <chrome-headless-shell of the pinned version> <cases file> [out file]
+//   node tools/ax-oracle/generate.js <cases file> [out file]
 //
 // The file holds cases of the form
 //   #page <name>
@@ -10,7 +10,7 @@
 // and this script rewrites every #tree part. Ignored nodes are left out, and so are the boxes of single
 // lines (InlineTextBox) and the properties that name other nodes.
 const fs = require('fs')
-const { chromium } = require('playwright')
+const { launch } = require('../pinned.js')
 
 const RELATED = new Set(['activedescendant', 'controls', 'describedby', 'details', 'errormessage', 'flowto', 'labelledby', 'owns', 'root', 'hiddenRoot', 'actions'])
 
@@ -40,12 +40,12 @@ function print(nodes) {
 }
 
 async function main() {
-  const [chrome, path, to] = process.argv.slice(2)
+  const [path, to] = process.argv.slice(2)
   const cases = fs.readFileSync(path, 'utf8').split(/^#page /m).slice(1).map(text => {
     const end = text.indexOf('\n')
     return { name: text.slice(0, end), html: text.slice(end + 1).split(/^#tree\n?/m)[0].replace(/\n+$/, '') }
   })
-  const browser = await chromium.launch({ executablePath: chrome })
+  const browser = await launch()
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Accessibility.enable')
