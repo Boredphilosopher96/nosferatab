@@ -154,7 +154,7 @@ for name in ("shop", "wiki"):
 
 # The program
 
-env = {**os.environ, "NOSFERATAB_HOME": str(root / "vault"), "PWD": str(root)}
+env = {**os.environ, "NOSFERATAB_HOME": str(root / "vault"), "PWD": str(root), "SSLKEYLOGFILE": str(root / "keys")}
 outputs = []
 
 
@@ -344,6 +344,7 @@ if sys.platform == "linux":
     keeper = int(subprocess.run(["pgrep", "-P", str(serving.pid)], capture_output=True, text=True).stdout.split()[0])
     check("it is not in the memory of the pages' process", not memory_of(serving.pid), memory_of(serving.pid))
     # Or the search above would prove nothing.
+    check("it isn't told to write down the keys of its connections", b"SSLKEYLOGFILE" not in open(f"/proc/{keeper}/environ", "rb").read())
     check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
 check("the program ends well, and its keeper with it", end(serving, d))
 
