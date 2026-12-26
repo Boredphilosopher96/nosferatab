@@ -80,6 +80,9 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   first pull request that breaks it, merges those before it, drops that one, and goes on with the rest.
   So `main` always holds exactly what was tested. Don't merge around it, and don't set its label
   `queue` by hand.
+- **`tools/merge.sh --first`** holds the queue for one pull request, so that nothing else lands before it,
+  also while its tests still run. It is for a large one that others keep getting in the way of, when the
+  coordinator says so. Your own `tools/merge.sh` then waits and says for whom.
 - **Changes to `.github/` or `tools/merge.sh`** don't go through the queue, because they decide what it
   does. The design thread reads them and merges them.
 - **`tools/merge.sh --direct`** merges without the queue. It is only for a broken queue or a broken
