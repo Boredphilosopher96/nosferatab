@@ -118,13 +118,14 @@ priv fn idle_members() -> Vec<Member> {
     t
 }
 
-/// What a `transfer` list names: the values themselves, and the rows of the ports among them.
-priv struct Moving { values: Vec<Value>, ports: Vec<u32> }
+/// What a `transfer` list names: the values themselves, those of `freight` last, and the rows of the ports
+/// among them.
+priv struct Moving { values: Vec<Value>, ports: Vec<u32>, freight: Vec<Arg> }
 
 /// `transfer` is the array of what to move instead of copying, or an object with a property of that
 /// name. `None` after throwing.
 priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
-    let out = Moving { values: [], ports: [] }
+    let out = Moving { values: [], ports: [], freight: [] }
     if given.handle == 0 { return .Some(out) }
     let bytes = std.bytes.Bytes.new()
     let list = given
@@ -142,6 +143,16 @@ priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
             Js.throw_type("Failed to convert value to 'object'.")
             return .None
         }
+        if is_freight(v) {
+            if out.freight.find_index({ x => x.at == v.at && x.len == v.len }).is_some() {
+                Js.throw_dom("DataCloneError", "${if v.len == IMAGE_BITMAP + 1 { "ImageBitmap" } else { "OffscreenCanvas" }} at index $i is a duplicate of an earlier ${if v.len == IMAGE_BITMAP + 1 { "ImageBitmap" } else { "OffscreenCanvas" }}.")
+                return .None
+            }
+            let _ = check_freight(c, v)?
+            out.freight.push(v)
+            i += 1
+            continue
+        }
         if v.kind == NODE || v.kind == OBJECT && v.len != 0 && !is_port {
             Js.throw_dom("DataCloneError", "Value at index $i does not have a transferable type.")
             return .None
@@ -156,12 +167,13 @@ priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
         out.values.push(Value { raw: v.handle })
         i += 1
     }
+    for v in out.freight { out.values.push(Value { raw: v.handle }) }
     .Some(out)
 }
 
 /// Clones `v` and takes along what `transfer` names. `source` is the port that will send it.
 /// `None` after throwing. Runs JavaScript.
-priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> Option<Message> needs { Js } {
+priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> Option<Message> needs { Js, nt.paint.Raster } {
     let moving = transfer_list(c, transfer)?
     let packet = match try Js.pack(c.world, v, moving.values) {
         .Ok(p) => p
@@ -169,6 +181,12 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> O
             rethrow(move e)
             return .None
         }
+    }
+    let copies = Js.packet_copies(packet)
+    for id in copies {
+        if check_freight(c, Arg { kind: OBJECT, at: id, len: IMAGE_BITMAP + 1, ..Arg.undefined() }).is_some() { continue }
+        Js.drop_packet(packet)
+        return .None
     }
     for i in 0..moving.ports.len() {
         let moved = c.host.with_web({ mut w => w.ports.rows[moving.ports[i].to_u64()].was_moved }) ?? true
@@ -187,11 +205,13 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> O
             ports.push(e)
         } else { ports.push(closed_end()) }
     }
-    .Some(Message { packet, ports })
+    let freight = [load_freight(c, a) for a in moving.freight]
+    for id in copies { freight.push(copy_bitmap(c, id)) }
+    .Some(Message { packet, ports, freight })
 }
 
 /// A structured clone, or `None` after throwing. Runs JavaScript.
-priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { Js } {
+priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { Js, nt.paint.Raster } {
     let message = make_message(c, v, transfer, .None)?
     match try open_message(c.host, c.world, message) {
         .Ok(o) => {
@@ -227,7 +247,11 @@ priv fn open_message(h: Host, world: World, move message: Message) -> Opened nee
         } ?? 0
         ports.push(Js.object(world, ObjectRef { interface: MESSAGE_PORT, id }))
     }
-    match try Js.unpack(world, message.packet, ports) {
+    let wrappers = [p for p in ports]
+    for f in message.freight { wrappers.push(unload_freight(h, world, f)) }
+    let made: Result<Value, Exception> = try Js.unpack(world, message.packet, wrappers)
+    for i in ports.len()..wrappers.len() { Js.drop_value(wrappers[i]) }
+    match move made {
         .Ok(data) => Opened { data, ports }
         .Err(e) => {
             for p in ports { Js.drop_value(p) }
@@ -236,7 +260,7 @@ priv fn open_message(h: Host, world: World, move message: Message) -> Opened nee
     }
 }
 
-priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
     match c.op {
         NEW_CHANNEL => {
             let id = c.host.with_web() { mut w =>
@@ -361,6 +385,7 @@ pub fn run_letter(h: Host, move letter: Letter) needs { Js } {
         .Failed { worker, failure } => worker_failed(h, worker, failure)
         .Missing { worker } => { let _ = fire(h, .Object { object: ObjectRef { interface: WORKER, id: worker } }, EVENT, nt.base.names.ERROR, Init { cancelable: true }) }
         .Trouble { problem } => add_problem(h, problem)
+        .Frame { id, image, width, height } => { let _ = h.page.with({ mut p => p.show_frame(id, image, width, height) }) }
         .Gaps { gaps } => {
             let _ = h.page.with({ mut p => for g in gaps { p.ledger.note(g.area, g.impact, g.what, nt.base.NodeId.none()) } })
         }
@@ -414,7 +439,7 @@ priv fn fire_message(h: Host, target: Target, move message: Message, origin: vie
 }
 
 /// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin })`.
-priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
     let second = arg(args, 1)
     let wanted = "/"
     if second.kind == OBJECT {

@@ -162,6 +162,9 @@ NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_
 /* Frees the packet too, also when it fails. */
 NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
 NT_API void nt_v8_packet_free(nt_v8_packet *);
+/* The ids of the ImageBitmaps that a packet names without moving them. Their wrappers follow those of
+   `transfer` in nt_v8_unpack. Returns how many there are, which can be more than `cap`. */
+NT_API size_t nt_v8_packet_copies(const nt_v8_packet *, uint32_t *out, size_t cap);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

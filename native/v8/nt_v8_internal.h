@@ -180,6 +180,7 @@ struct nt_v8_packet {
   std::vector<SharedStore> buffers;
   std::vector<v8::CompiledWasmModule *> modules;
   bool has_errors = false;
+  std::vector<uint32_t> copies;  // ids of ImageBitmaps
   ~nt_v8_packet();
 };
 

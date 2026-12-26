@@ -49,7 +49,8 @@ pub const CTX_WORDS: u32 = 0x3035
 /// Properties of fonts that only have their first value here, from [[FONT_WORDS]].
 pub const CTX_FONT_WORDS: u32 = 0x3038
 pub const CTX_LOST: u32 = 0x303d
-pub const CTX_OPAQUE: u32 = 0x303e
+/// The bits that `_context` got.
+pub const CTX_ATTRIBUTES: u32 = 0x303e
 
 pub const CTX_CLEAR_RECT: u32 = 0x3040
 pub const CTX_FILL_RECT: u32 = 0x3041
@@ -127,6 +128,7 @@ priv fn is_finite(args: [Arg], count: u64) -> bool {
 fn canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper, nt.paint.Raster } {
     let op = c.op & ~SETS
     if op < CTX_CANVAS { return element_canvas_call(mut p, c, args, text) }
+    if op >= NEW_OFFSCREEN { return offscreen_call(mut p, c, args) }
     if op >= NEW_PATH || op >= PATH_OPS && arg_is(c.this, PATH_2D) { return canvas_object_call(mut p, c, args, text) }
     let .Some(i) = canvas_of(mut p, c) else { return }
     if op >= PATH_OPS {
@@ -151,12 +153,12 @@ fn canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
             let _ = p.canvases.with(i, { mut k => if op == CTX_FILL_RECT { k.fill_rect(x, y, w, h) } else { k.stroke_rect(x, y, w, h) } })
         }
         CTX_FILL_TEXT | CTX_STROKE_TEXT | CTX_MEASURE => text_call_2d(mut p, i, op, args, text)
-        CTX_DRAW_IMAGE => draw_image(mut p, i, args)
+        CTX_DRAW_IMAGE => draw_image(mut p, c, i, args)
         CTX_LINEAR | CTX_RADIAL | CTX_CONIC => new_gradient(mut p, c, args)
         CTX_PATTERN => new_pattern(mut p, c, args, text)
         CTX_READ => read_pixels(mut p, c, i, args)
         CTX_WRITE => write_pixels(mut p, i, args)
-        CTX_CANVAS => ret_node(mut p, c, p.canvases.all[i].node.node)
+        CTX_CANVAS => if p.canvases.all[i].is_offscreen { ret_offscreen(c, p.canvases.all[i].node) } else { ret_node(mut p, c, p.canvases.all[i].node.node) }
         CTX_FILTER => {
             if c.op & SETS == 0 { Js.ret_text("none") } else if arg_text(args, 0, text).trim() != "none" {
                 p.ledger.note(.Script, .Visual, "canvas.filter", p.canvases.all[i].node.node)
@@ -173,7 +175,7 @@ fn canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
             let _ = p.canvases.with(i, { mut x => if op == CTX_LETTERS { x.state.letters = v } else { x.state.words = v } })
         }
         CTX_LOST => Js.ret_bool(false)
-        CTX_OPAQUE => Js.ret_bool(p.canvases.with(i, { mut x => x.opaque }) ?? false)
+        CTX_ATTRIBUTES => Js.ret_number(p.canvases.all[i].attributes.to_f64())
         CTX_GET_TRANSFORM => {
             let m = p.canvases.with(i, { mut x => x.state.matrix }) ?? nt.canvas.IDENTITY
             ret_numbers(c, [m.a, m.b, m.c, m.d, m.e, m.f])
@@ -185,6 +187,8 @@ fn canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs 
         }
     }
     p.bound_recording(i)
+    // Every operation up to the clearing of a rectangle only reads or changes the state.
+    if op >= CTX_CLEAR_RECT && op != CTX_MEASURE && op != CTX_READ || op == CTX_RESET { plan_frame(mut p, c, p.canvases.all[i].node) }
 }
 
 priv fn arg_is(a: Arg, interface: u32) -> bool { a.kind == OBJECT && a.len == interface + 1 }
@@ -311,7 +315,13 @@ priv fn fill_or_stroke_style(mut p: nt.page.Page, c: Call, i: u64, args: [Arg], 
     }
     let a = arg(args, 0)
     if arg_is(a, CANVAS_GRADIENT) || arg_is(a, CANVAS_PATTERN) {
-        if paint_row(c, a) is .Some(row) { let _ = p.canvases.with(i, { mut x => x.set_paint(which, row) }) }
+        if paint_row(c, a) is .Some(row) {
+            let tainted = p.canvases.is_tainted(row)
+            let _ = p.canvases.with(i) { mut x =>
+                x.set_paint(which, row)
+                x.tainted = x.tainted || tainted
+            }
+        }
         return
     }
     if a.kind != TEXT { return }
@@ -326,7 +336,11 @@ priv fn paint_row(c: Call, a: Arg) -> Option<u32> {
 
 /// Tells the page which gradients and patterns JavaScript let go of.
 priv fn forget_paints(mut p: nt.page.Page, c: Call) {
-    let gone = with_objects(c.host.objects, { mut o => std.mem.take(mut o.dropped_paints) }) ?? []
+    release_paints(mut p, c.host)
+}
+
+fn release_paints(mut p: nt.page.Page, h: Host) {
+    let gone = with_objects(h.objects, { mut o => std.mem.take(mut o.dropped_paints) }) ?? []
     for row in gone { p.canvases.release_paint(row) }
 }
 
@@ -350,21 +364,43 @@ priv struct Source {
     height: f64
     /// Its row, if it is a canvas.
     canvas: Option<u64>
+    /// It has pixels of another origin.
+    tainted: bool
 }
 
 /// `None` when there is nothing to draw, or after throwing.
-priv fn source_of(mut p: nt.page.Page, a: Arg) -> Option<Source> needs { Js, nt.paint.Raster } {
-    let node = arg_node(p, a)
+priv fn source_of(mut p: nt.page.Page, c: Call, a: Arg) -> Option<Source> needs { Js, nt.paint.Raster } {
+    if arg_is(a, IMAGE_BITMAP) {
+        let bits: Option<nt.canvas.Bits> = match paint_row(c, a) { .Some(row) => p.canvases.bitmap(row), .None => Option.None }
+        let .Some(b) = bits else {
+            Js.throw_dom("InvalidStateError", "The image source is detached.")
+            return .None
+        }
+        return .Some(Source { image: b.image, width: b.width.to_f64(), height: b.height.to_f64(), canvas: .None, tainted: b.tainted })
+    }
+    let node = canvas_node(p, c, a)
+    if node.is_none() && arg_is(a, OFFSCREEN_CANVAS) {
+        Js.throw_dom("InvalidStateError", "The image source is detached.")
+        return .None
+    }
     if !node.is_none() && p.doc.node(node).ns == .Html && p.doc.node(node).name == nt.base.names.CANVAS {
         let (width, height) = p.canvas_size(node)
         if width == 0 || height == 0 {
-            Js.throw_dom("InvalidStateError", "The image argument is a canvas element with a width or height of 0.")
+            Js.throw_dom("InvalidStateError", "The image argument is ${if a.kind == NODE { "a canvas element" } else { "an OffscreenCanvas element" }} with a width or height of 0.")
             return .None
         }
-        let .Some(i) = p.canvases.find(node) else { return .None }
+        if p.canvases.shown_at(p.doc.handle(node)) is .Some(k) {
+            let s = p.canvases.shown[k]
+            if s.image == nt.canvas.NO_IMAGE { return blank_source(mut p, width, height) }
+            return .Some(Source { image: s.image, width: width.to_f64(), height: height.to_f64(), canvas: .None, tainted: false })
+        }
+        let .Some(i) = p.canvases.find(node) else { return blank_source(mut p, width, height) }
         let image = p.draw_canvas(i)
-        if image == nt.canvas.NO_IMAGE { return .None }
-        return .Some(Source { image, width: width.to_f64(), height: height.to_f64(), canvas: .Some(i) })
+        if image == nt.canvas.NO_IMAGE { return blank_source(mut p, width, height) }
+        // The bitmap of a bitmap renderer can have another size than the element.
+        let (w, h) = (p.canvases.all[i].width, p.canvases.all[i].height)
+        let tainted = p.canvases.with(i, { mut x => x.tainted }) ?? false
+        return .Some(Source { image, width: w.to_f64(), height: h.to_f64(), canvas: .Some(i), tainted })
     }
     if !node.is_none() && p.doc.node(node).name == nt.base.names.IMG {
         let .Some(shown) = p.images.shown(p.doc.handle(node)) else { return .None }
@@ -375,11 +411,20 @@ priv fn source_of(mut p: nt.page.Page, a: Arg) -> Option<Source> needs { Js, nt.
         }
         if image.state != .Ready { return .None }
         let (width, height) = image.info.natural()
+        let is_foreign = image.is_foreign
         p.send_images()
-        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None })
+        return .Some(Source { image: p.images.id(shown.row), width: width.to_f64(), height: height.to_f64(), canvas: .None, tainted: is_foreign && p.doc.attr(node, nt.base.names.CROSSORIGIN).is_none() })
     }
     Js.throw_type("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
     .None
+}
+
+/// A canvas that nobody drew on. It is clear, but drawing it can still matter to `copy` and its like.
+priv fn blank_source(mut p: nt.page.Page, width: u32, height: u32) -> Option<Source> needs { nt.paint.Raster } {
+    let blank = nt.paint.Raster.open_canvas(width, height, false)
+    if blank == nt.canvas.NO_IMAGE { return .None }
+    p.canvases.old.push(blank)
+    .Some(Source { image: blank, width: width.to_f64(), height: height.to_f64(), canvas: .None, tainted: false })
 }
 
 priv fn new_pattern(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
@@ -391,16 +436,16 @@ priv fn new_pattern(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) n
         "no-repeat" => 0
         _ => { return Js.throw_dom("SyntaxError", "The provided type ('$word') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.") }
     }
-    let .Some(s) = source_of(mut p, arg(args, 0)) else { return Js.ret_null() }
+    let .Some(s) = source_of(mut p, c, arg(args, 0)) else { return Js.ret_null() }
     forget_paints(mut p, c)
     let image = nt.paint.Raster.copy_canvas(s.image)
     if image == nt.canvas.NO_IMAGE { return Js.ret_null() }
-    let row = p.canvases.add_paint(.Pattern { image, repeat, matrix: nt.canvas.IDENTITY })
+    let row = p.canvases.add_paint(.Pattern { image, repeat, matrix: nt.canvas.IDENTITY, tainted: s.tainted })
     ret_object(c, CANVAS_PATTERN, .CanvasPaint { row })
 }
 
-priv fn draw_image(mut p: nt.page.Page, i: u64, args: [Arg]) needs { Js, nt.paint.Raster } {
-    let .Some(s) = source_of(mut p, arg(args, 0)) else { return }
+priv fn draw_image(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js, nt.paint.Raster } {
+    let .Some(s) = source_of(mut p, c, arg(args, 0)) else { return }
     // Those left out are there as `undefined`.
     let n: u64 = 0
     for a in args { if a.kind != UNDEFINED { n += 1 } }
@@ -419,8 +464,9 @@ priv fn draw_image(mut p: nt.page.Page, i: u64, args: [Arg]) needs { Js, nt.pain
             x.copy_words(words, from, to)
         }
     }
-    // The other canvas can change before this one is looked at.
-    if s.canvas.is_some() { let _ = p.draw_canvas(i) }
+    if s.tainted { let _ = p.canvases.with(i, { mut x => x.tainted = true }) }
+    // The other canvas or bitmap can change or go before this one is looked at.
+    if s.image.raw >> 31 != 0 { let _ = p.draw_canvas(i) }
 }
 
 // Paths
@@ -700,6 +746,7 @@ priv fn text_call_2d(mut p: nt.page.Page, i: u64, op: u32, args: [Arg], text: vi
 priv fn read_pixels(mut p: nt.page.Page, c: Call, i: u64, args: [Arg]) needs { Js, nt.paint.Raster } {
     let area = nt.base.PxRect { x: num(args, 0).to_i32_sat(), y: num(args, 1).to_i32_sat(), w: num(args, 2).to_i32_sat(), h: num(args, 3).to_i32_sat() }
     if area.w <= 0 || area.h <= 0 || area.w.to_i64() * area.h.to_i64() > 1 << 29 { return Js.ret_null() }
+    if p.canvases.with(i, { mut x => x.tainted }) == .Some(true) { return Js.throw_dom("SecurityError", "The canvas has been tainted by cross-origin data.") }
     let image = p.draw_canvas(i)
     let pixels = Vec.filled<u8>(area.w.to_u64() * area.h.to_u64() * 4, 0)
     if image != nt.canvas.NO_IMAGE { let _ = nt.paint.Raster.read_canvas(image, area, mut pixels) }
@@ -731,25 +778,42 @@ priv fn write_pixels(mut p: nt.page.Page, i: u64, args: [Arg]) needs { Js } {
 // The element
 
 priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js, nt.paint.Raster } {
-    let node = arg_node(p, c.this)
-    if node.is_none() { return Js.throw_type("Illegal invocation") }
+    let node = canvas_node(p, c, c.this)
+    let is_offscreen = c.this.kind != NODE
+    if node.is_none() {
+        if c.op == GET_CONTEXT { return Js.ret_number(IS_DETACHED) }
+        return if is_offscreen { Js.ret_number(IS_DETACHED) } else { Js.throw_type("Illegal invocation") }
+    }
     let (width, height) = p.canvas_size(node)
     match c.op & ~SETS {
         CANVAS_WIDTH | CANVAS_HEIGHT => {
             let is_width = c.op & ~SETS == CANVAS_WIDTH
             if c.op & SETS == 0 { return Js.ret_number((if is_width { width } else { height }).to_f64()) }
+            if p.canvases.shown_at(p.doc.handle(node)).is_some() { return Js.throw_dom("InvalidStateError", "Cannot resize canvas after call to transferControlToOffscreen().") }
             let v = num(args, 0)
             let name = if is_width { nt.base.names.WIDTH } else { nt.base.names.HEIGHT }
             // A negative number wraps past the largest one that counts, and gives the default.
             p.doc.set_attr(mut p.names, node, name, if v < 0.0 { if is_width { "300" } else { "150" } } else { number_text(v) })
         }
         GET_CONTEXT => {
-            if arg_text(args, 0, text) != "2d" {
+            let word = arg_text(args, 0, text)
+            let handle = p.doc.handle(node)
+            if p.canvases.shown_at(handle).is_some() { return Js.ret_number(GAVE_CONTROL_AWAY) }
+            let is_plain = word == "bitmaprenderer"
+            if word != "2d" && !is_plain {
                 p.ledger.note(.Script, .Visual, "canvas.context", node)
                 return Js.ret_null()
             }
-            let _ = p.open_canvas(node, !arg_bool(args, 1))
-            ret_object(c, CANVAS_CONTEXT, .Context2d { owner: p.doc.handle(node) })
+            let is_new = p.canvases.find(node).is_none()
+            let attributes = num(args, 1).to_u32_sat()
+            let i = p.open_canvas(node, attributes & 1 != 0)
+            if is_new {
+                p.canvases.all[i].is_plain = is_plain
+                p.canvases.all[i].is_offscreen = is_offscreen
+                p.canvases.all[i].attributes = attributes
+            } else if p.canvases.all[i].is_plain != is_plain { return Js.ret_null() }
+            let interface = if is_plain { BITMAP_CONTEXT } else if is_offscreen { OFFSCREEN_CONTEXT } else { CANVAS_CONTEXT }
+            ret_object(c, interface, .Context2d { owner: handle })
         }
         _ => {
             let as_url = c.op == TO_DATA_URL
@@ -758,12 +822,22 @@ priv fn element_canvas_call(mut p: nt.page.Page, c: Call, args: [Arg], text: vie
             let is_jpeg = kind.eq_ignore_ascii_case("image/jpeg")
             if kind.eq_ignore_ascii_case("image/webp") { p.ledger.note(.Script, .Visual, "canvas.webp", node) }
             let quality = if arg(args, 1).kind == NUMBER { num(args, 1).to_f32() } else { -1.0 }
-            let image = match p.canvases.find(node) { .Some(i) => p.draw_canvas(i), .None => nt.canvas.NO_IMAGE }
+            if p.canvases.find(node) is .Some(i) {
+                if p.canvases.with(i, { mut x => x.tainted }) == .Some(true) { return Js.throw_dom("SecurityError", "Tainted canvases may not be exported.") }
+            }
+            let shown = p.canvases.shown_at(p.doc.handle(node))
+            let image = if shown is .Some(k) { p.canvases.shown[k].image } else { match p.canvases.find(node) { .Some(i) => p.draw_canvas(i), .None => nt.canvas.NO_IMAGE } }
             // One that nobody drew on is clear.
             let blank = image == nt.canvas.NO_IMAGE
-            if blank { image = nt.paint.Raster.open_canvas(width, height, false) }
+            if blank { image = nt.paint.Raster.open_canvas(width, height, false) } else if shown.is_some() {
+                // A frame can only be drawn, so it goes on a bitmap for the time being.
+                let x = nt.canvas.Context.new(width, height, false)
+                let all: [f64; 4] = [0.0, 0.0, width.to_f64(), height.to_f64()]
+                x.image(image, (width.to_f64(), height.to_f64()), all, all)
+                image = nt.paint.Raster.draw_canvas(nt.paint.Raster.open_canvas(width, height, false), x.list.bytes.view_of())
+            }
             let file = nt.paint.Raster.encode_canvas(image, is_jpeg, quality)
-            if blank { nt.paint.Raster.close_canvas(image) }
+            if blank || shown.is_some() { nt.paint.Raster.close_canvas(image) }
             if !as_url { return if file.is_empty() { Js.ret_null() } else { ret_own(Js.bytes(c.world, file)) } }
             if file.is_empty() { return Js.ret_text("data:,") }
             Js.ret_text("data:image/${if is_jpeg { "jpeg" } else { "png" }};base64,${std.enc.base64_str(file, .Standard)}")

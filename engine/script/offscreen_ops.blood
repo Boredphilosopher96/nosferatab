@@ -1,0 +1,399 @@
+/// `OffscreenCanvas`, `ImageBitmap` and the contexts that show them. After Blink's
+/// `core/offscreencanvas/offscreen_canvas.cc`, `core/imagebitmap/image_bitmap.cc` and
+/// `modules/canvas/imagebitmap/image_bitmap_rendering_context.cc`.
+///
+/// An `OffscreenCanvas` has a canvas element of its own that no script can reach, so its contexts work
+/// like those of any other. It can be in a worker, whose page has such elements, too.
+namespace nt.script
+
+pub const NEW_OFFSCREEN: u32 = 0x3080
+const OFFSCREEN_WIDTH: u32 = 0x3081
+const OFFSCREEN_HEIGHT: u32 = 0x3082
+const TO_BITMAP: u32 = 0x3083
+pub const TRANSFER_CONTROL: u32 = 0x3084
+const SEND_FRAME: u32 = 0x3085
+const BITMAP_WIDTH: u32 = 0x3088
+const BITMAP_HEIGHT: u32 = 0x3089
+const BITMAP_CLOSE: u32 = 0x308a
+const MAKE_BITMAP: u32 = 0x308b
+const SHOW_BITMAP: u32 = 0x308c
+
+/// What `_context` answers when there is no context, for the scripts that throw then.
+priv const GAVE_CONTROL_AWAY: f64 = 1.0
+priv const IS_DETACHED: f64 = 2.0
+
+pub fn offscreen_members() -> Vec<Member> {
+    let t: Vec<Member> = [row("", .Constructor, NEW_OFFSCREEN, "dd")]
+    gs(mut t, "width", "d", OFFSCREEN_WIDTH)
+    gs(mut t, "height", "d", OFFSCREEN_HEIGHT)
+    m(mut t, "transferToImageBitmap", "", TO_BITMAP)
+    m(mut t, "_context", "Sl", GET_CONTEXT)
+    m(mut t, "_encode", "|So", ENCODE_CANVAS)
+    handler_pair(mut t, "contextlost")
+    handler_pair(mut t, "contextrestored")
+    t
+}
+
+pub fn bitmap_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    g(mut t, "width", BITMAP_WIDTH)
+    g(mut t, "height", BITMAP_HEIGHT)
+    m(mut t, "close", "", BITMAP_CLOSE)
+    t
+}
+
+pub fn bitmap_context_members() -> Vec<Member> {
+    let t: Vec<Member> = []
+    g(mut t, "canvas", CTX_CANVAS)
+    m(mut t, "transferFromImageBitmap", "o", SHOW_BITMAP)
+    t
+}
+
+/// The node behind a canvas element or an `OffscreenCanvas`. None for a detached one.
+priv fn canvas_node(p: nt.page.Page, c: Call, a: Arg) -> nt.base.NodeId {
+    if a.kind == NODE { return arg_node(p, a) }
+    if !arg_is(a, OFFSCREEN_CANVAS) { return nt.base.NodeId.none() }
+    let owner = with_row(Call { this: a, ..c }, { mut row => if row.what is .Offscreen { node } { node } else { Option.None } }) ?? .None
+    let .Some(node) = owner else { return nt.base.NodeId.none() }
+    p.doc.resolve(node) ?? nt.base.NodeId.none()
+}
+
+/// The `OffscreenCanvas` of a hidden canvas element.
+priv fn ret_offscreen(c: Call, node: nt.base.NodeRef) needs { Js } {
+    ret_object(c, OFFSCREEN_CANVAS, .Offscreen { node: .Some(node) })
+}
+
+/// A canvas element that belongs to an `OffscreenCanvas`.
+priv fn hidden_canvas(mut p: nt.page.Page, width: u32, height: u32) -> nt.base.NodeRef {
+    let node = p.doc.create_element(nt.base.names.CANVAS, .Html) ?? nt.base.NodeId.none()
+    p.doc.set_attr(mut p.names, node, nt.base.names.WIDTH, "$width")
+    p.doc.set_attr(mut p.names, node, nt.base.names.HEIGHT, "$height")
+    p.doc.handle(node)
+}
+
+/// A side as `[EnforceRange] unsigned long long` reads it, or `None` after throwing.
+priv fn side_of(v: f64) -> Option<u32> needs { Js } {
+    if !std.f64.is_finite(v) || v.trunc() < 0.0 || v.trunc() > 9007199254740991.0 {
+        Js.throw_type(if std.f64.is_finite(v) { "Value is outside the 'unsigned long long' value range." } else { "Value is not of type 'unsigned long long'." })
+        return .None
+    }
+    .Some(std.f64.min(v.trunc(), 2147483647.0).to_u32_sat())
+}
+
+priv fn offscreen_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.paint.Raster } {
+    match c.op & ~SETS {
+        NEW_OFFSCREEN => {
+            let .Some(width) = side_of(num(args, 0)) else { return }
+            let .Some(height) = side_of(num(args, 1)) else { return }
+            ret_offscreen(c, hidden_canvas(mut p, width, height))
+        }
+        OFFSCREEN_WIDTH | OFFSCREEN_HEIGHT => {
+            let is_width = c.op & ~SETS == OFFSCREEN_WIDTH
+            let node = canvas_node(p, c, c.this)
+            if c.op & SETS != 0 {
+                let .Some(v) = side_of(num(args, 0)) else { return }
+                if node.is_none() { return }
+                p.doc.set_attr(mut p.names, node, if is_width { nt.base.names.WIDTH } else { nt.base.names.HEIGHT }, "$v")
+                p.settle()
+                if p.canvases.find(node).is_some() { plan_frame(mut p, c, p.doc.handle(node)) }
+                return
+            }
+            let (width, height) = if node.is_none() { (0u32, 0u32) } else { p.canvas_size(node) }
+            Js.ret_number((if is_width { width } else { height }).to_f64())
+        }
+        TO_BITMAP => {
+            let node = canvas_node(p, c, c.this)
+            if node.is_none() { return Js.throw_dom("InvalidStateError", "Cannot transfer an ImageBitmap from a detached OffscreenCanvas") }
+            let .Some(i) = p.canvases.find(node) else { return Js.throw_dom("InvalidStateError", "Cannot transfer an ImageBitmap from an OffscreenCanvas with no context") }
+            let (width, height) = p.canvas_size(node)
+            if width == 0 || height == 0 { return Js.throw_dom("InvalidStateError", "The OffscreenCanvas has a width or height of 0.") }
+            let image = still_of(mut p, i)
+            let tainted = p.canvases.with(i, { mut x => x.tainted }) ?? false
+            let _ = p.canvases.with(i, { mut x => x.wipe() })
+            ret_bitmap(mut p, c, image, width, height, tainted)
+            plan_frame(mut p, c, p.doc.handle(node))
+        }
+        TRANSFER_CONTROL => transfer_control(mut p, c)
+        SEND_FRAME => send_frame(mut p, c, num(args, 0).to_u32_sat())
+        BITMAP_WIDTH | BITMAP_HEIGHT => {
+            let .Some(row) = paint_row(c, c.this) else { return Js.throw_type("Illegal invocation") }
+            let bits = p.canvases.bitmap(row)
+            Js.ret_number(match bits { .Some(b) => (if c.op == BITMAP_WIDTH { b.width } else { b.height }).to_f64(), .None => 0.0 })
+        }
+        BITMAP_CLOSE => {
+            let .Some(row) = paint_row(c, c.this) else { return Js.throw_type("Illegal invocation") }
+            if p.canvases.take_bitmap(row) is .Some(b) { p.canvases.old.push(b.image) }
+        }
+        MAKE_BITMAP => make_bitmap(mut p, c, args)
+        _ => show_bitmap(mut p, c, arg(args, 0))
+    }
+    p.free_bitmaps()
+}
+
+/// The pixels of a canvas as they are now, which its next drawing leaves alone.
+priv fn still_of(mut p: nt.page.Page, i: u64) -> nt.base.ImageId needs { nt.paint.Raster } {
+    let image = p.draw_canvas(i)
+    if image != nt.canvas.NO_IMAGE { return nt.paint.Raster.copy_canvas(image) }
+    let (width, height) = (p.canvases.all[i].width, p.canvases.all[i].height)
+    let blank = nt.paint.Raster.open_canvas(width, height, false)
+    let still = nt.paint.Raster.copy_canvas(blank)
+    nt.paint.Raster.close_canvas(blank)
+    still
+}
+
+priv fn ret_bitmap(mut p: nt.page.Page, c: Call, image: nt.base.ImageId, width: u32, height: u32, tainted: bool) needs { Js } {
+    if image == nt.canvas.NO_IMAGE { return Js.throw_dom("InvalidStateError", "The ImageBitmap could not be allocated.") }
+    forget_paints(mut p, c)
+    let .Some(row) = p.canvases.add_bitmap(image, width, height, tainted) else {
+        return Js.throw_dom("InvalidStateError", "The ImageBitmap could not be allocated.")
+    }
+    ret_object(c, IMAGE_BITMAP, .CanvasPaint { row })
+}
+
+// A canvas element that shows an `OffscreenCanvas`
+
+priv fn transfer_control(mut p: nt.page.Page, c: Call) needs { Js } {
+    let node = arg_node(p, c.this)
+    if node.is_none() { return Js.throw_type("Illegal invocation") }
+    let handle = p.doc.handle(node)
+    if p.canvases.shown_at(handle).is_some() { return Js.throw_dom("InvalidStateError", "Cannot transfer control from a canvas for more than one time.") }
+    if p.canvases.find(node).is_some() { return Js.throw_dom("InvalidStateError", "Cannot transfer control from a canvas that has a rendering context.") }
+    let .Some(inbox) = c.host.with_web({ mut w => w.inbox }) else { return Js.throw_type("Illegal invocation") }
+    let (width, height) = p.canvas_size(node)
+    p.canvases.shown.push(nt.canvas.Shown { node: handle, image: nt.canvas.NO_IMAGE, width, height })
+    let hidden = hidden_canvas(mut p, width, height)
+    p.canvases.link(hidden, nt.canvas.Link { inbox: inbox.raw, id: (p.canvases.shown.len() - 1).to_u32() })
+    ret_offscreen(c, hidden)
+}
+
+/// After something changed on a canvas: whoever shows it gets a frame once the script is done.
+priv fn plan_frame(mut p: nt.page.Page, c: Call, node: nt.base.NodeRef) needs { Js } {
+    if !p.canvases.frame_due(node) { return }
+    let send = Js.host_function(c.world, SEND_FRAME, node.node.raw.to_f64())
+    Js.enqueue(c.world, send)
+    Js.drop_value(send)
+}
+
+priv fn send_frame(mut p: nt.page.Page, c: Call, raw: u32) needs { Js, nt.paint.Raster } {
+    let .Some(i) = p.canvases.find(nt.base.NodeId { raw }) else { return }
+    let node = p.canvases.all[i].node
+    let .Some(to) = p.canvases.link_of(node) else { return }
+    p.canvases.frame_sent(node)
+    let (width, height) = (p.canvases.all[i].width, p.canvases.all[i].height)
+    let image = if width == 0 || height == 0 { nt.canvas.NO_IMAGE } else { still_of(mut p, i) }
+    tell(c.host, Inbox { raw: to.inbox }, .Frame { id: to.id, image, width, height })
+}
+
+// Bitmaps
+
+/// `source, kind, width, height, sx, sy, sw, sh, dw, dh, flags`. Kind 0 is something that `drawImage` can
+/// take, 1 a typed array of that many pixels, 2 the bytes of a file. A crop without a width is all of the
+/// source, and a side of 0 follows the other. Flag 1 turns it upside down, and the next two bits are the quality.
+priv fn make_bitmap(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.paint.Raster } {
+    let found: Option<Source> = .None
+    let own = nt.canvas.NO_IMAGE
+    match num(args, 1).to_u32_sat() {
+        0 => {
+            found = source_of(mut p, c, arg(args, 0))
+            if found.is_none() { return Js.throw_dom("InvalidStateError", "The source image could not be decoded.") }
+        }
+        1 => {
+            let pixels: Vec<u8> = []
+            let (w, h) = (num(args, 2).to_u32_sat(), num(args, 3).to_u32_sat())
+            if !Js.read_bytes(Value { raw: arg(args, 0).handle }, mut pixels) || w == 0 || h == 0 || w > 65535 || h > 65535 || pixels.len() != w.to_u64() * h.to_u64() * 4 {
+                return Js.throw_dom("InvalidStateError", "The source data has been detached.")
+            }
+            let x = nt.canvas.Context.new(w, h, false)
+            x.put_pixels(pixels, w.to_u64() * 4, 0, 0, nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() })
+            own = drawn(w, h, x)
+            found = .Some(Source { image: own, width: w.to_f64(), height: h.to_f64(), canvas: .None, tainted: false })
+        }
+        _ => {
+            let file: Vec<u8> = []
+            let _ = Js.read_bytes(Value { raw: arg(args, 0).handle }, mut file)
+            found = source_in_file(mut p, move file)
+            if found is .Some(s) { own = s.image }
+        }
+    }
+    let .Some(s) = found else { return Js.throw_dom("InvalidStateError", "The source image could not be decoded.") }
+    let from = [num(args, 4), num(args, 5), num(args, 6), num(args, 7)]
+    if !std.f64.is_finite(from[2]) { from = [0.0, 0.0, s.width, s.height] }
+    let (dw, dh) = (num(args, 8), num(args, 9))
+    let (w, h) = (std.f64.abs(from[2]), std.f64.abs(from[3]))
+    let (tw, th) = if dw > 0.0 && dh > 0.0 { (dw, dh) } else if dw > 0.0 { (dw, (dw * h / w).ceil()) } else if dh > 0.0 { ((dh * w / h).ceil(), dh) } else { (w, h) }
+    let (width, height) = (tw.to_u32_sat(), th.to_u32_sat())
+    // Refused before any memory is taken.
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() > 1 << 28 {
+        if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
+        return Js.throw_dom("InvalidStateError", "The ImageBitmap could not be allocated.")
+    }
+    let flags = num(args, 10).to_u32_sat()
+    let x = nt.canvas.Context.new(width, height, false)
+    x.state.quality = std.num.max(flags >> 1 & 3, 1)
+    x.state.smooth = flags >> 1 & 3 != 0
+    x.send_smoothing()
+    if flags & 1 != 0 { x.set_matrix(nt.canvas.Matrix { d: -1.0, f: th, ..nt.canvas.IDENTITY }) }
+    x.image(s.image, (s.width, s.height), from, [0.0, 0.0, tw, th])
+    let image = drawn(width, height, x)
+    if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
+    ret_bitmap(mut p, c, image, width, height, s.tainted)
+}
+
+/// A bitmap of its own with what the context recorded.
+priv fn drawn(width: u32, height: u32, x: nt.canvas.Context) -> nt.base.ImageId needs { nt.paint.Raster } {
+    let open = nt.paint.Raster.open_canvas(width, height, false)
+    if open == nt.canvas.NO_IMAGE { return open }
+    let done = nt.paint.Raster.draw_canvas(open, x.list.bytes.view_of())
+    if done != nt.canvas.NO_IMAGE { open = done }
+    let still = nt.paint.Raster.copy_canvas(open)
+    nt.paint.Raster.close_canvas(open)
+    still
+}
+
+/// Decodes a file into a bitmap that the caller frees.
+priv fn source_in_file(mut p: nt.page.Page, move file: Vec<u8>) -> Option<Source> needs { nt.paint.Raster } {
+    let key = p.images.key_of("nt:createImageBitmap")
+    let row = p.images.add(key)?
+    let _ = p.images.arrived(row, move file, false, true)
+    let image = p.images.get(row)
+    let found: Option<Source> = .None
+    if image.state == .Ready {
+        let (width, height) = image.info.natural()
+        p.send_images()
+        // What the raster has goes with the row, so the pixels move to a bitmap.
+        let x = nt.canvas.Context.new(width, height, false)
+        let all: [f64; 4] = [0.0, 0.0, width.to_f64(), height.to_f64()]
+        x.image(p.images.id(row), (width.to_f64(), height.to_f64()), all, all)
+        let own = drawn(width, height, x)
+        if own != nt.canvas.NO_IMAGE { found = .Some(Source { image: own, width: width.to_f64(), height: height.to_f64(), canvas: .None, tainted: false }) }
+    }
+    p.images.forget(row)
+    p.send_images()
+    found
+}
+
+/// `transferFromImageBitmap`.
+priv fn show_bitmap(mut p: nt.page.Page, c: Call, a: Arg) needs { Js, nt.paint.Raster } {
+    let .Some(i) = canvas_of(mut p, c) else { return }
+    let bits: Option<nt.canvas.Bits> = .None
+    if arg_is(a, IMAGE_BITMAP) {
+        if paint_row(c, a) is .Some(row) { bits = p.canvases.take_bitmap(row) }
+        if bits.is_none() { return Js.throw_dom("InvalidStateError", "The input ImageBitmap has been detached") }
+    } else if a.kind != NULL && a.kind != UNDEFINED { return Js.throw_type("parameter 1 is not of type 'ImageBitmap'.") }
+    let node = p.canvases.all[i].node
+    let size = match bits { .Some(b) => (b.width, b.height), .None => (p.canvases.all[i].width, p.canvases.all[i].height) }
+    p.canvases.old.push(p.canvases.all[i].image)
+    p.canvases.all[i].image = nt.canvas.NO_IMAGE
+    p.canvases.all[i].width = size.0
+    p.canvases.all[i].height = size.1
+    let _ = p.canvases.with(i) { mut x =>
+        x.width = size.0
+        x.height = size.1
+        x.reset()
+        if bits is .Some(b) {
+            let all: [f64; 4] = [0.0, 0.0, size.0.to_f64(), size.1.to_f64()]
+            x.image(b.image, (size.0.to_f64(), size.1.to_f64()), all, all)
+            x.tainted = b.tainted
+        }
+    }
+    let _ = p.draw_canvas(i)
+    if bits is .Some(b) { p.canvases.old.push(b.image) }
+    p.invalidate(.Paint)
+    plan_frame(mut p, c, node)
+}
+
+// Moving to other pages and workers
+
+/// An object of this file on its way in a [[Message]].
+@derive(Copy)
+pub enum Freight {
+    Bitmap { bits: nt.canvas.Bits }
+    Canvas { width: u32, height: u32, link: Option<nt.canvas.Link> }
+}
+
+/// Whether an argument is one of the objects that can move this way.
+priv fn is_freight(a: Arg) -> bool { arg_is(a, IMAGE_BITMAP) || arg_is(a, OFFSCREEN_CANVAS) }
+
+/// Whether an object can move. `None` after throwing.
+priv fn check_freight(c: Call, a: Arg) -> Option<bool> needs { Js } {
+    let is_bitmap = arg_is(a, IMAGE_BITMAP)
+    let state = c.host.page.with() { mut p =>
+        if is_bitmap {
+            let row = paint_row(c, a) ?? 0
+            return if p.canvases.bitmap(row).is_some() { 0u32 } else { 1 }
+        }
+        let node = canvas_node(p, c, a)
+        if node.is_none() { 2 } else if p.canvases.find(node).is_some() { 3 } else { 0 }
+    } ?? 1
+    match state {
+        0 => return .Some(true)
+        1 => Js.throw_dom("DataCloneError", "An ImageBitmap is detached and could not be cloned.")
+        2 => Js.throw_dom("DataCloneError", "An OffscreenCanvas could not be cloned because it was detached.")
+        _ => Js.throw_dom("InvalidStateError", "An OffscreenCanvas could not be transferred because it had a rendering context.")
+    }
+    .None
+}
+
+/// Takes an object out of this host, which keeps an empty one.
+priv fn load_freight(c: Call, a: Arg) -> Freight {
+    let none = Freight.Canvas { width: 0, height: 0, link: .None }
+    if arg_is(a, IMAGE_BITMAP) {
+        let row = paint_row(c, a) ?? 0
+        let bits = c.host.page.with({ mut p => p.canvases.take_bitmap(row) }) ?? .None
+        return match bits { .Some(b) => .Bitmap { bits: b }, .None => none }
+    }
+    c.host.page.with() { mut p =>
+        let node = canvas_node(p, c, a)
+        if node.is_none() { return none }
+        let handle = p.doc.handle(node)
+        let (width, height) = p.canvas_size(node)
+        let link = p.canvases.link_of(handle)
+        p.canvases.unlink(handle)
+        let _ = with_objects(c.host.objects, { mut o => o.detach_canvas(a.at) })
+        Freight.Canvas { width, height, link }
+    } ?? none
+}
+
+/// The wrapper of an object that arrived.
+priv fn unload_freight(h: Host, world: World, f: Freight) -> Value needs { Js } {
+    match f {
+        .Bitmap { bits } => {
+            let id = h.page.with() { mut p =>
+                let row = p.canvases.add_bitmap(bits.image, bits.width, bits.height, bits.tainted) ?? 0
+                with_objects(h.objects, { mut o => o.add(.CanvasPaint { row }) }) ?? 0
+            } ?? 0
+            Js.object(world, ObjectRef { interface: IMAGE_BITMAP, id })
+        }
+        .Canvas { width, height, link } => {
+            let id = h.page.with() { mut p =>
+                let node = hidden_canvas(mut p, width, height)
+                if link is .Some(to) { p.canvases.link(node, to) }
+                with_objects(h.objects, { mut o => o.find_or_add(.Offscreen { node: .Some(node) }) }) ?? 0
+            } ?? 0
+            Js.object(world, ObjectRef { interface: OFFSCREEN_CANVAS, id })
+        }
+    }
+}
+
+/// A copy of an `ImageBitmap` that a message names without moving it. Both share the pixels.
+priv fn copy_bitmap(c: Call, id: u32) -> Freight needs { nt.paint.Raster } {
+    let row = paint_row(c, Arg { kind: OBJECT, at: id, len: IMAGE_BITMAP + 1, ..Arg.undefined() }) ?? 0
+    let bits = c.host.page.with({ mut p => p.canvases.bitmap(row) }) ?? .None
+    match bits {
+        .Some(b) => .Bitmap { bits: nt.canvas.Bits { image: nt.paint.Raster.copy_canvas(b.image), ..b } }
+        .None => .Canvas { width: 0, height: 0, link: .None }
+    }
+}
+
+/// Frees what a lost message held.
+priv fn drop_freight(h: Host, all: [Freight]) {
+    if all.is_empty() { return }
+    let images: Vec<nt.base.ImageId> = []
+    for f in all { if f is .Bitmap { bits } { images.push(bits.image) } }
+    give_back(h, images)
+}
+
+/// Bitmaps that nothing refers to any more. The page frees them, or whoever closes it.
+fn give_back(h: Host, images: [nt.base.ImageId]) {
+    let _ = h.page.with({ mut p => for i in images { p.canvases.old.push(i) } })
+}

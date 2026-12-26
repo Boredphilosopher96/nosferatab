@@ -9,7 +9,9 @@ pub enum Paint {
     /// Kinds and geometry are those of [[OP_GRADIENT]].
     Gradient { kind: u32, geometry: [f64; 6], stops: Vec<Stop> }
     /// The bitmap is a copy made for this pattern.
-    Pattern { image: nt.base.ImageId, repeat: u32, matrix: Matrix }
+    Pattern { image: nt.base.ImageId, repeat: u32, matrix: Matrix, tainted: bool }
+    /// Not a paint, but an `ImageBitmap`, which lives by the same rules. Closed when the image is 0.
+    Bitmap { image: nt.base.ImageId, width: u32, height: u32, tainted: bool }
 }
 
 priv struct PaintRow {
@@ -28,6 +30,12 @@ pub struct Canvas {
     pub image: nt.base.ImageId
     pub width: u32
     pub height: u32
+    /// Only takes whole bitmaps, as `getContext('bitmaprenderer')` says.
+    pub is_plain: bool
+    /// Its node stands for an `OffscreenCanvas`.
+    pub is_offscreen: bool
+    /// What `getContext` was given, one bit for each attribute.
+    pub attributes: u32
 }
 
 pub struct Canvases {
@@ -36,6 +44,11 @@ pub struct Canvases {
     pub old: Vec<nt.base.ImageId>
     /// Contexts made from now on keep the texts that show on them, in [[Context.words]].
     pub keep_words: bool
+    /// Look for canvases without nodes when there are this many.
+    pub sweep_canvases_at: u64
+    pub shown: Vec<Shown>
+    linked: Vec<Linked>
+    bitmap_pixels: u64
     priv paints: Vec<PaintRow>
     priv free: Vec<u32>
     /// Look for unused rows when there are this many.
@@ -44,7 +57,7 @@ pub struct Canvases {
 
 pub const NO_IMAGE: nt.base.ImageId = nt.base.ImageId { raw: 0 }
 
-pub fn Canvases.new() -> Canvases { Canvases { all: [], old: [], keep_words: false, paints: [PaintRow { paint: .Free, version: 1, held: true }], free: [], sweep_at: 64 } }
+pub fn Canvases.new() -> Canvases { Canvases { all: [], old: [], keep_words: false, sweep_canvases_at: 16, shown: [], linked: [], bitmap_pixels: 0, paints: [PaintRow { paint: .Free, version: 1, held: true }], free: [], sweep_at: 64 } }
 
 /// The canvas of a node that has asked for a context.
 pub fn Canvases.find(c: Canvases, node: nt.base.NodeId) -> Option<u64> {
@@ -73,7 +86,28 @@ pub fn Canvases.add_paint(mut c: Canvases, move paint: Paint) -> u32 {
 }
 
 /// JavaScript let go of the object of this row.
-pub fn Canvases.release_paint(mut c: Canvases, row: u32) { if row.to_u64() < c.paints.len() { c.paints[row.to_u64()].held = false } }
+pub fn Canvases.release_paint(mut c: Canvases, row: u32) {
+    if row.to_u64() >= c.paints.len() { return }
+    c.paints[row.to_u64()].held = false
+    if c.paints[row.to_u64()].paint is .Bitmap { .. } {
+        // No context can still draw with it.
+        if c.take_bitmap(row) is .Some(b) { c.old.push(b.image) }
+        c.paints[row.to_u64()].paint = .Free
+        c.free.push(row)
+    }
+}
+
+pub fn Canvases.link(mut c: Canvases, node: nt.base.NodeRef, to: Link) { c.linked.push(Linked { node, to, is_due: false }) }
+
+/// What an `ImageBitmap` holds. `None` when it was closed.
+pub fn Canvases.bitmap(c: Canvases, row: u32) -> Option<Bits> {
+    if row.to_u64() >= c.paints.len() { return .None }
+    if c.paints[row.to_u64()].paint is .Bitmap { image, width, height, tainted } {
+        if image != NO_IMAGE { return .Some(Bits { image, width, height, tainted }) }
+    }
+    .None
+}
+fn Canvases.set_paint(mut c: Canvases, row: u32, move paint: Paint) { c.paints[row.to_u64()].paint = move paint }
 
 priv fn Canvases.sweep(mut c: Canvases) {
     let used: Vec<bool> = [r.held || r.paint is .Free for r in c.paints]
@@ -94,6 +128,8 @@ priv fn Canvases.sweep(mut c: Canvases) {
 
 pub fn Canvases.is_pattern(c: Canvases, row: u32) -> bool { c.paints[row.to_u64()].paint is .Pattern { .. } }
 
+pub fn Canvases.is_tainted(c: Canvases, row: u32) -> bool { if c.paints[row.to_u64()].paint is .Pattern { tainted, .. } { tainted } else { false } }
+
 pub fn Canvases.add_stop(mut c: Canvases, row: u32, stop: Stop) {
     let i = row.to_u64()
     if i >= c.paints.len() { return }
@@ -112,8 +148,8 @@ pub fn Canvases.add_stop(mut c: Canvases, row: u32, stop: Stop) {
 pub fn Canvases.set_pattern_matrix(mut c: Canvases, row: u32, m: Matrix) {
     let i = row.to_u64()
     if i >= c.paints.len() { return }
-    if c.paints[i].paint is .Pattern { image, repeat, .. } {
-        c.paints[i].paint = .Pattern { image, repeat, matrix: m }
+    if c.paints[i].paint is .Pattern { image, repeat, tainted, .. } {
+        c.paints[i].paint = .Pattern { image, repeat, matrix: m, tainted }
         c.paints[i].version += 1
     }
 }
@@ -144,7 +180,7 @@ pub fn Canvases.send_paint(mut c: Canvases, i: u64, which: u64) {
             l.word(repeat)
             for v in [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f] { l.number(v) }
         }
-        .Free => { return }
+        .Free | .Bitmap { .. } => { return }
     }
     let version = r.version
     let _ = c.with(i) { mut x =>
@@ -156,7 +192,11 @@ pub fn Canvases.send_paint(mut c: Canvases, i: u64, which: u64) {
 /// Leaves nothing but [[Canvases.old]].
 pub fn Canvases.drop_all(mut c: Canvases) {
     for x in c.all { c.old.push(x.image) }
-    for r in c.paints { if r.paint is .Pattern { image, .. } { c.old.push(image) } }
+    for r in c.paints { if r.paint is .Pattern { image, .. } | .Bitmap { image, .. } { c.old.push(image) } }
+    for s in c.shown { c.old.push(s.image) }
+    c.shown.clear()
+    c.linked.clear()
+    c.bitmap_pixels = 0
     c.all.clear()
     c.paints.truncate(1)
     c.free.clear()
