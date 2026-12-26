@@ -28,6 +28,8 @@ enum Goal {
     Image { row: u32 }
     /// Nobody yet. The `load` event of the page doesn't wait for it.
     Preload
+    /// Nobody. The answer only goes to the cache.
+    Prefetch
 }
 
 /// Why parsing stopped.
@@ -434,7 +436,7 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             // The option's end tag, in effect: what the parser puts into the chosen one is shown.
             if from_parser && p.has_mirrors { filled_option(mut p, n.parent) }
             // A script element that was empty runs as soon as it gets some text, before one inside of it.
-            if !from_parser { complete_script(mut p, n.parent) }
+            if !from_parser && !p.is_moving() { complete_script(mut p, n.parent) }
             if n.kind != .Element && n.kind != .ShadowRoot {
                 if n.kind == .Doctype { read_doctype(mut p) }
                 return
@@ -480,11 +482,19 @@ priv fn apply(mut p: Page, c: nt.dom.Change, from_parser: bool, deep: bool) {
             smil_attr_changed(mut p, node, name)
             overlay_attribute(mut p, node, name)
             canvas_changed(mut p, node, name)
+            if n.name == nt.base.names.LINK && name == nt.base.names.DISABLED {
+                // Taking the attribute away turns it on whatever set it belongs to.
+                let link = p.doc.handle(node)
+                p.enabled_links.retain({ x => x != link })
+                if p.doc.attr(node, name).is_none() { p.enabled_links.push(link) }
+            }
             if n.kind != .Element || n.flags & nt.dom.CONNECTED == 0 { return }
             if may_name_file(name) { see_inline(mut p, node) }
             if n.name == nt.base.names.INPUT { date_attribute_changed(mut p, node, name) }
             if n.name == nt.base.names.STYLE && (name == nt.base.names.MEDIA || name == nt.base.names.TYPE) { refresh_style(mut p, node) }
-            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) { refresh_link(mut p, node) }
+            if n.name == nt.base.names.LINK && (name == nt.base.names.HREF || name == nt.base.names.REL || name == nt.base.names.MEDIA || name == nt.base.names.TYPE || name == nt.base.names.DISABLED) {
+                refresh_link(mut p, node)
+            }
             if n.name == nt.base.names.IFRAME && (name == nt.base.names.SRC || name == nt.base.names.SRCDOC) { queue_frame(mut p, node) }
             if n.name == nt.base.names.IFRAME && name == nt.base.names.LOADING { p.now.push(.FrameLoading { node: p.doc.handle(node) }) }
             if n.name == nt.base.names.LINK && name == nt.base.names.AS {
@@ -533,7 +543,7 @@ priv fn came(mut p: Page, node: nt.base.NodeId, top: nt.base.NodeId, is_connecte
         radio_joins(mut p, node)
         image_changed(mut p, node, n.parent, .None)
         select_part_inserted(mut p, node, top)
-        overlay_arrived(mut p, node, is_connected)
+        if !p.is_moving() { overlay_arrived(mut p, node, is_connected) }
         if !p.mirrors_due.is_empty() && p.doc.is_html(node, nt.base.names.OPTION) {
             // HTMLOptionElement::DidNotifySubtreeInsertionsToDocument.
             let select = p.doc.select_around(node).select
@@ -543,18 +553,21 @@ priv fn came(mut p: Page, node: nt.base.NodeId, top: nt.base.NodeId, is_connecte
             p.has_mirrors = true
             if is_connected { p.mirror_changed(select_of_mirror(p, node)) }
         }
-        if is_connected { connected(mut p, node, from_parser) }
+        if is_connected && !p.is_moving() { connected(mut p, node, from_parser) }
+        if p.is_moving() && (n.name == nt.base.names.STYLE || n.name == nt.base.names.LINK) { p.styles.sheet_moved() }
     } else if is_connected && !p.doc.attrs(node).is_empty() {
         see_inline(mut p, node)
-        overlay_arrived(mut p, node, true)
+        if !p.is_moving() { overlay_arrived(mut p, node, true) }
     }
 }
 
 /// A node that left with the tree at `top`, which was a child of `parent`.
 priv fn went(mut p: Page, node: nt.base.NodeId, name: nt.base.Atom, top: nt.base.NodeId, parent: nt.base.NodeId) {
-    forget_offset(mut p, node)
     radio_left(mut p, node, parent)
     if p.doc.is_html(node, nt.base.names.OPTION) { option_removed(mut p, node, top, parent) }
+    // What `moveBefore` moves keeps all of the rest.
+    if p.is_moving() { return }
+    forget_offset(mut p, node)
     overlay_left(mut p, node)
     if name == nt.base.names.STYLE || name == nt.base.names.LINK {
         drop_sheet(mut p, node)
@@ -716,6 +729,7 @@ priv fn read_style(mut p: Page, node: nt.base.NodeId) -> bool {
     }
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
     cancel_sheets(mut p, node)
+    note_title(mut p, node)
     put_sheet(mut p, node, text, p.base_url.href(), media)
     true
 }
@@ -730,7 +744,7 @@ priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view s
     if !p.from_parser { p.scripted_styles.push(node) }
     p.invalidate(.Style)
     if must_read_now(text) {
-        p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
+        hand_over(mut p, node, text, url, media)
         note_wanted(mut p)
         return
     }
@@ -753,11 +767,33 @@ priv fn must_read_now(text: view str) -> bool {
     false
 }
 
+priv fn hand_over(mut p: Page, owner: nt.base.NodeId, text: view str, url: view str, media: view str) {
+    p.styles.put_sheet(mut p.names, mut p.ledger, owner, text, url, media)
+    p.styles.set_aside(owner, is_set_aside(p, owner))
+}
+
+/// Whether the sheet belongs to a set that isn't in use: it has another title than the first one with a
+/// title, or is an alternate without any. After `CSSStyleSheet::CanBeActivated`.
+priv fn is_set_aside(p: Page, owner: nt.base.NodeId) -> bool {
+    let title = attr_or_empty(p, owner, nt.base.names.TITLE)
+    if title.is_empty() && p.doc.node(owner).name != nt.base.names.LINK { return false }
+    if !p.doc.host(p.doc.tree_root(owner)).is_none() { return false }
+    if p.enabled_links.contains(p.doc.handle(owner)) { return false }
+    if !title.is_empty() { return title != p.sheet_title }
+    for word in std.text.split_whitespace(attr_or_empty(p, owner, nt.base.names.REL)) { if word.eq_ignore_ascii_case("alternate") { return true } }
+    false
+}
+
+/// The first sheet with a title that is no alternate names the set in use.
+priv fn note_title(mut p: Page, owner: nt.base.NodeId) {
+    if p.sheet_title.is_empty() { p.sheet_title = attr_or_empty(p, owner, nt.base.names.TITLE) }
+}
+
 /// Parses the sheets that nobody has needed so far.
 pub fn Page.read_sheets(mut p: Page) {
     read_changed(mut p)
     if p.unread.is_empty() { return }
-    for x in std.mem.take(mut p.unread) { p.styles.put_sheet(mut p.names, mut p.ledger, x.owner, x.text, x.url, x.media) }
+    for x in std.mem.take(mut p.unread) { hand_over(mut p, x.owner, x.text, x.url, x.media) }
     note_wanted(mut p)
 }
 
@@ -782,14 +818,16 @@ priv fn refresh_link(mut p: Page, node: nt.base.NodeId) {
         if word.eq_ignore_ascii_case("alternate") { alternate = true }
         if word.eq_ignore_ascii_case("modulepreload") { queue_preload(mut p, node) }
         if word.eq_ignore_ascii_case("preload") { preload(mut p, node) }
+        if word.eq_ignore_ascii_case("prefetch") { prefetch(mut p, node) }
     }
     let kind = attr_or_empty(p, node, nt.base.names.TYPE)
     let href = attr_or_empty(p, node, nt.base.names.HREF)
     let disabled = p.doc.attr(node, nt.base.names.DISABLED).is_some()
-    if !sheet || alternate || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+    if !sheet || disabled || href.is_empty() || !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
         drop_sheet(mut p, node)
         return
     }
+    if !alternate { note_title(mut p, node) }
     let _id = ask(mut p, href, .Style, p.doc.handle(node), .Sheet)
 }
 
@@ -865,9 +903,20 @@ fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRe
     ask_checked(mut p, url, purpose, node, goal, integrity)
 }
 
+/// Asks as the modifiers of a `url()` in CSS say.
+fn modify_ask(mut ask: nt.net.Ask, url: view str) {
+    if !url.contains("\0") { return }
+    if nt.css.modifier(url, "cross-origin") is .Some(word) {
+        ask.mode = .Cors
+        ask.credentials = if word == "use-credentials" { .Include } else { .SameOrigin }
+    }
+    if nt.css.modifier(url, "integrity") is .Some(x) { ask.integrity = move x }
+    if nt.css.modifier(url, "referrer-policy") is .Some(word) && nt.net.ReferrerPolicy.parse(word) is .Some(x) { ask.policy = x }
+}
+
 priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.NodeRef, goal: Goal, integrity: str) -> nt.net.RequestId {
     // A URL that doesn't parse fails like a file that isn't there.
-    let full = p.link(url) ?? missing_url()
+    let full = p.link(nt.css.plain_address(url)) ?? missing_url()
     let ask = nt.net.Ask.get(full, purpose, p.net_owner, p.asker())
     ask.policy = p.policy
     ask.integrity = integrity.clone()
@@ -884,6 +933,7 @@ priv fn ask_checked(mut p: Page, url: view str, purpose: nt.net.Purpose, node: n
         ask.mode = .Cors
         ask.credentials = if c.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin }
     }
+    modify_ask(mut ask, url)
     ask.cause = initiator(p, purpose, node)
     ask.blocks = blocks_rendering(p, purpose, node)
     let id = nt.net.RequestId { raw: 0 }
@@ -1161,6 +1211,10 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
     if found == p.pending.len() { return }
     let job = p.pending[found]
     let _ = p.pending.try_remove(found)
+    if job.goal == .Prefetch {
+        tell_link(mut p, job.node, head.is_some())
+        return
+    }
     if job.goal == .Preload {
         preload_arrived(mut p, job, head, body)
         finish(mut p, id, move head, move body)
@@ -1199,7 +1253,7 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
             import_arrived(mut p, job.node, row, if ok { move head } else { .None }, body)
             return
         }
-        .Sheet | .Preload => {}
+        .Sheet | .Preload | .Prefetch => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
     let .Some(h) = head else {
@@ -1215,7 +1269,10 @@ fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>, mov
 }
 
 priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
-    drop_sheet(mut p, node)
+    // It counts as an empty one (`LinkStyle::NotifyFinished`).
+    let href = attr_or_empty(p, node, nt.base.names.HREF)
+    let url = if nt.net.Url.parse(href, .Some(p.base_url.clone())) is .Some(u) { u.href() } else { move href }
+    put_sheet(mut p, node, "", url, attr_or_empty(p, node, nt.base.names.MEDIA))
     p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
@@ -1279,8 +1336,10 @@ priv fn use_fonts(mut p: Page) needs { nt.text.Shaper } {
 /// Requests the web fonts that text turned out to need.
 fn request_fonts(mut p: Page) {
     for r in p.styles.text.take_face_requests() {
-        let url = nt.net.Url.parse(r.url, .None) ?? missing_url()
-        let id = claim_preload(mut p, url.without_fragment(), .Font, .Some("anonymous")) ?? p.start(nt.net.Ask.get(url, .Font, p.net_owner, p.asker()))
+        let url = nt.net.Url.parse(nt.css.plain_address(r.url), .None) ?? missing_url()
+        let ask = nt.net.Ask.get(url, .Font, p.net_owner, p.asker())
+        modify_ask(mut ask, r.url)
+        let id = claim_preload(mut p, url.without_fragment(), .Font, .Some("anonymous")) ?? p.start(move ask)
         p.pending.push(Pending { id, node: p.doc.handle(nt.dom.ROOT), purpose: .Font, goal: .Font { face: r.face } })
     }
 }

@@ -1228,7 +1228,12 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kStrokePath: nt_sk_draw_stroke(canvas, path_at(p, 5, n, 0), stroke_at(p, 0)); break;
     case kStrokeRect: canvas.drawRect(rect_at(p, 0), stroke(number(p, 4), word(p, 5))); break;
-    case kStrokeRRect: canvas.drawRRect(rrect_at(p, 0), stroke(number(p, 12), word(p, 13))); break;
+    case kStrokeRRect: {
+      SkPaint line = stroke(std::abs(number(p, 12)), word(p, 13));
+      line.setAntiAlias(number(p, 12) >= 0);
+      canvas.drawRRect(rrect_at(p, 0), line);
+      break;
+    }
     case kLine: canvas.drawLine(number(p, 0), number(p, 1), number(p, 2), number(p, 3), stroke_at(p, 4)); break;
     case kGlyphs: draw_glyphs(canvas, p, n); break;
     case kClipInk: clip_ink(canvas, p, n); break;
@@ -1329,7 +1334,7 @@ class Reach {
     switch (op) {
       case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: r.add(rect_at(p, 0)); break;
       case kStrokeRect: r.add(rect_at(p, 0)), r.grow(number(p, 4)); break;
-      case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(number(p, 12)); break;
+      case kStrokeRRect: r.add(rect_at(p, 0)), r.grow(std::abs(number(p, 12))); break;
       case kImage: r.add(rect_at(p, 5)); break;
       case kImageTiles: r.add(rect_at(p, 2)); break;
       case kWave: r.add(rect_at(p, 0)); break;
@@ -1584,7 +1589,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: case kBackdrop: case kBackdropLayer: case kWave: return rect_at(p, 0);
     case kStrokeRect: return grown(rect_at(p, 0), number(p, 4) / 2);
-    case kStrokeRRect: return grown(rect_at(p, 0), number(p, 12) / 2);
+    case kStrokeRRect: return grown(rect_at(p, 0), std::abs(number(p, 12)) / 2);
     case kImage: return rect_at(p, 5);
     case kImageTiles: return rect_at(p, 2);
     case kGlyphs: return letters(0, 5).makeOffset(number(p, 3), number(p, 4));
