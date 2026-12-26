@@ -185,7 +185,7 @@ skia_file() {
   esac
   if [ "$os" = macos ]; then more+=(-arch arm64); else more+=(-fPIC); fi
   local from=$1 p
-  for p in glyphs-linux picture-tiles; do
+  for p in glyphs-linux fonts-macos picture-tiles; do
     if { [ $p = glyphs-linux ] && [ "$os" != linux ]; } || ! grep -q "^+++ b/$1$" "$here/skia/$p.patch"; then continue; fi
     if [ "$from" = "$1" ]; then
       from=$dir/patched/$1

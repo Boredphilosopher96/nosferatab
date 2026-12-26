@@ -68,7 +68,14 @@ struct Font {
 SkFontMgr *system_fonts() {
   static SkFontMgr *mgr = [] {
 #ifdef __APPLE__
-    return SkFontMgr_New_CoreText(nullptr).release();
+    // Of its own accord, Skia lists every font of the system here, which takes longer than all else about the
+    // first font. Only its functions that name families need the list, and we don't call those.
+    CFArrayRef none = CFArrayCreate(nullptr, nullptr, 0, &kCFTypeArrayCallBacks);
+    CTFontCollectionRef empty = CTFontCollectionCreateWithFontDescriptors(none, nullptr);
+    SkFontMgr *made = SkFontMgr_New_CoreText(empty).release();
+    CFRelease(empty);
+    CFRelease(none);
+    return made;
 #else
     return SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType()).release();
 #endif
@@ -144,7 +151,10 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
   if (weight != 400 || stretch != 100) {
     struct Wanted { uint32_t tag; double value, usual; } wanted[] = {{SkSetFourByteTag('w', 'g', 'h', 't'), double(weight), 400}, {SkSetFourByteTag('w', 'd', 't', 'h'), double(stretch), 100}};
     CFMutableDictionaryRef values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFArrayRef axes = CTFontCopyVariationAxes(font);
+    // CTFontCopyVariationAxes also translates the names of the axes, which takes 10 ms the first time.
+    CTFontDescriptorRef about = CTFontCopyFontDescriptor(font);
+    auto axes = static_cast<CFArrayRef>(CTFontDescriptorCopyAttribute(about, kCTFontVariationAxesAttribute));
+    CFRelease(about);
     for (Wanted &w : wanted) {
       for (CFIndex i = 0; axes && i < CFArrayGetCount(axes); i++) {
         auto axis = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(axes, i));
