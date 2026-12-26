@@ -52,6 +52,8 @@ const PICKED_CONTAINS: u32 = 0x5733
 const PICKED_TEXT: u32 = 0x5734
 const PICKED_MODIFY: u32 = 0x5735
 const PICKED_COMPOSED: u32 = 0x5736
+/// The place at a point of the window: its node, its offset, or for a field the box of the caret there.
+const SPOT_PLACE: u32 = 0x5737
 
 const NO_RANGE: u32 = 0xffff_ffff
 
@@ -528,7 +530,10 @@ priv fn picked_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.te
             let at = if which < 2.0 { from } else { to }
             if which == 0.0 || which == 2.0 { ret_node(mut p, c, at.node) } else { Js.ret_number(at.offset.to_f64()) }
         }
-        PICKED_TEXT => Js.ret_text(picked_text(mut p, c.host))
+        PICKED_TEXT => {
+            if p.moves() { p.settle_styles() }
+            Js.ret_text(picked_text(mut p, c.host))
+        }
         _ => Js.throw_type("Illegal invocation")
     }
 }
@@ -588,9 +593,25 @@ priv fn place_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
         let _ = c.host.page.with({ mut p => range_call(mut p, c, args) })
         return
     }
-    let was = picked_range(c.host)
+    if c.op == SPOT_PLACE {
+        let _ = c.host.page.with({ mut p => spot_call(mut p, c, args) })
+        return
+    }
+    let was = (picked_range(c.host), c.host.page.with({ mut p => picked_ends(p, c.host) }))
     let _ = c.host.page.with({ mut p => picked_call(mut p, c, args) })
-    if picked_range(c.host) != was { focus_picked(c.host) }
+    // The same selection once more moves no focus.
+    if picked_range(c.host) != was.0 && c.host.page.with({ mut p => picked_ends(p, c.host) }) != was.1 { focus_picked(c.host) }
+}
+
+priv fn spot_call(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.text.Shaper } {
+    let .Some(at) = spot_under(mut p, arg(args, 0).number, arg(args, 1).number) else { return Js.ret_null() }
+    let part = arg(args, 2).number
+    if part == 0.0 { return ret_node(mut p, c, at.node) }
+    if part == 1.0 { return Js.ret_number(at.offset.to_f64()) }
+    if !p.is_text_field(at.node) { return Js.ret_null() }
+    let to = p.text_offset_at(at.node, arg(args, 0).number, arg(args, 1).number)
+    let .Some(r) = p.caret_rect_at(at.node, to) else { return Js.ret_null() }
+    Js.ret_number(if part == 2.0 { r.x } else if part == 3.0 { r.y } else { r.h })
 }
 
 priv fn fire_selection_change(h: Host) needs { Js } {
@@ -690,6 +711,52 @@ pub const RANGE_SETUP: str = r#"inside => {
     },
   });
   put(Selection, { deleteFromDocument() { if (this.rangeCount) this.getRangeAt(0).deleteContents(); } });
+  const spot = inside.__spot.bind(inside);
+  const kept = new WeakMap();
+  class CaretPosition {
+    constructor() { throw new TypeError("Failed to construct 'CaretPosition': Illegal constructor"); }
+    get offsetNode() { return kept.get(this).node; }
+    get offset() { return kept.get(this).offset; }
+    getClientRect() {
+      const { node, offset, box } = kept.get(this);
+      if (box) return new DOMRect(...box);
+      const at = document.createRange();
+      at.setStart(node, offset);
+      return at.getBoundingClientRect();
+    }
+  }
+  Object.defineProperty(CaretPosition.prototype, Symbol.toStringTag, { value: 'CaretPosition', configurable: true });
+  for (const name of ['offsetNode', 'offset', 'getClientRect']) Object.defineProperty(CaretPosition.prototype, name, { enumerable: true });
+  Reflect.defineProperty(globalThis, 'CaretPosition', { value: CaretPosition, writable: true, configurable: true, enumerable: false });
+  // The place at a point, moved out of the shadow trees that the caller doesn't know.
+  const spotFrom = (x, y, known) => {
+    let node = spot(x, y, 0), offset = spot(x, y, 1);
+    if (!node) return null;
+    for (let root; (root = node.getRootNode()) instanceof ShadowRoot && !known.some(r => { for (; r instanceof ShadowRoot; r = r.host.getRootNode()) if (r === root) return true; return false; });) {
+      node = root.host.parentNode;
+      offset = indexOf(root.host);
+    }
+    return { node, offset };
+  };
+  const isField = n => n.localName === 'input' || n.localName === 'textarea';
+  put(Document, {
+    caretRangeFromPoint() {
+      const [x, y] = arguments, at = spotFrom(+(x ?? 0), +(y ?? 0), []);
+      if (!at) return null;
+      const range = document.createRange();
+      if (isField(at.node)) range.setStart(at.node.parentNode, indexOf(at.node));
+      else range.setStart(at.node, at.offset);
+      range.collapse(true);
+      return range;
+    },
+    caretPositionFromPoint(x, y) {
+      if (arguments.length < 2) throw new TypeError(`Failed to execute 'caretPositionFromPoint' on 'Document': 2 arguments required, but only ${arguments.length} present.`);
+      const at = spotFrom(+x, +y, [...arguments[2]?.shadowRoots ?? []]);
+      if (!at) return null;
+      if (isField(at.node)) at.box = [spot(+x, +y, 2), spot(+x, +y, 3), 0, spot(+x, +y, 4)];
+      return Reflect.setPrototypeOf(at, null), kept.set(at.shown = Object.create(CaretPosition.prototype), at), at.shown;
+    },
+  });
   class StaticRange {
     #init;
     constructor(init) {

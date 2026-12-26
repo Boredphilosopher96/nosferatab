@@ -49,6 +49,7 @@ pub fn Styles.put_scripted(
             let set = s.scripted_set(mut names, text, x.who.node)
             s.motion.rows[i].what = .Frames { name: "", nth: 0, set, easing: .Linear, stack: x.stack }
         }
+        if s.motion.rows[i].what is .Frames { set, .. } { s.motion.rows[i].what = .Frames { name: "", nth: 0, set, easing: .Linear, stack: x.stack } }
         s.motion.rows[i].timing = x.timing.clone()
         s.motion.rows[i].start = x.start
         s.motion.rows[i].hold = x.hold
@@ -73,8 +74,9 @@ priv fn Styles.mark_moved(mut s: Styles, doc: nt.dom.Doc, node: nt.base.NodeId) 
     if node.at() < s.nodes.len() && lives(doc, node) { s.tracking.mark(doc, node, TICK) }
 }
 
-/// Changes the time of an animation that styles started. `off` ends it for good.
-pub fn Styles.steer(mut s: Styles, doc: nt.dom.Doc, at: u32, serial: u32, start: Option<f64>, hold: f64, rate: f64, pending: bool, off: bool) -> bool {
+/// Changes the time of an animation that styles started. `off` ends it for good. With `own` it runs or rests as
+/// the script said, whatever `animation-play-state` says.
+pub fn Styles.steer(mut s: Styles, doc: nt.dom.Doc, at: u32, serial: u32, start: Option<f64>, hold: f64, rate: f64, pending: bool, off: bool, own: bool) -> bool {
     if s.motion.named(at, serial) is .None { return false }
     let i = at.to_u64() - 1
     s.motion.rows[i].start = start
@@ -83,7 +85,7 @@ pub fn Styles.steer(mut s: Styles, doc: nt.dom.Doc, at: u32, serial: u32, start:
     s.motion.rows[i].pending = pending
     s.motion.rows[i].paused = start is .None && !pending
     s.motion.rows[i].off = off
-    s.motion.rows[i].steered = true
+    s.motion.rows[i].steered = own
     s.steer_done(doc, at)
     true
 }
@@ -152,4 +154,88 @@ priv fn Styles.scripted_set(mut s: Styles, mut names: nt.base.Atoms, frames: vie
     s.engine.blocks.push(move b)
     s.motion.sets.push(move set)
     (s.motion.sets.len() - 1).to_u32()
+}
+
+/// A keyframe of an animation that styles started, as scripts see it.
+pub struct ShownFrame {
+    pub offset: f64
+    pub easing: str
+    /// `None` takes what the element says.
+    pub stack: Option<Stack>
+    /// Names as in style sheets, and computed values.
+    pub values: Vec<(str, str)>
+}
+
+/// The keyframes of row `i`. Those of a transition are its two ends. After `CssKeyframeEffectModel::GetComputedKeyframes`.
+pub fn Styles.frames_of(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, i: u64) -> Vec<ShownFrame> needs { nt.text.Shaper } {
+    let out: Vec<ShownFrame> = []
+    let (set, usual): (u32, str) = match s.motion.rows[i].what {
+        .Transition { prop, label, from, to, .. } => {
+            let name = label_of(prop, label)
+            out.push(ShownFrame { offset: 0.0, easing: "linear", stack: .None, values: [(name.clone(), "$from")] })
+            out.push(ShownFrame { offset: 1.0, easing: "linear", stack: .None, values: [(move name, "$to")] })
+            return out
+        }
+        .Frames { set, easing, .. } => (set, easing.text())
+    }
+    let (node, pseudo) = (s.motion.rows[i].node, s.motion.rows[i].pseudo)
+    // Keys that the rule has, in its order, and then those it lacks at both ends.
+    let keys: Vec<(f64, u32, u64, u64)> = []
+    let tracks = s.motion.sets[set.to_u64()].tracks
+    for t in 0..tracks.len() { for k in 0..tracks[t].keys.len() { keys.push((tracks[t].keys[k].at, tracks[t].keys[k].item ?? std.u32.MAX, t, k)) } }
+    keys.sort_by({ (a: (f64, u32, u64, u64), b: (f64, u32, u64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } })
+    let at = -1.0
+    let id = HIDDEN
+    let first: u64 = 0
+    defer { s.motion.asked_frame = .None }
+    for (offset, item, t, k) in keys {
+        if offset != at {
+            at = offset
+            first = out.len()
+            s.motion.asked_frame = .Some((i.to_u32(), offset))
+            id = s.style_of(doc, names, states, node, pseudo)
+        }
+        let track = s.motion.sets[set.to_u64()].tracks[t]
+        let easing = if track.keys[k].easing is .Some(e) { e.text() } else { usual.clone() }
+        let stack = track.keys[k].stack
+        let .Some(v) = s.shown_text(id, track.prop, track.name) else { continue }
+        let one = (if track.name.is_none() { track.prop.name() } else { names.text(track.name).to_owned() }, move v)
+        let place: Option<u64> = .None
+        let is_missing = item == std.u32.MAX
+        for n in first..out.len() { if out[n].easing == easing && (out[n].stack == stack || is_missing && out[n].stack == .Some(.Replace)) && place is .None { place = .Some(n) } }
+        if place is .Some(n) { out[n].values.push(move one) } else {
+            out.push(ShownFrame { offset, easing: move easing, stack: if is_missing { .Some(.Replace) } else { stack }, values: [move one] })
+        }
+    }
+    out
+}
+
+/// What the element of row `i` would show if only that row and what lies below it moved, for the properties of the
+/// row, which says nothing itself when it is `idle`. `None` for an element without a box.
+pub fn Styles.committed(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, i: u64, idle: bool
+) -> Option<Vec<(str, str)>> needs { nt.text.Shaper } {
+    let (node, pseudo) = (s.motion.rows[i].node, s.motion.rows[i].pseudo)
+    if s.of(node) == HIDDEN || s.box_of(s.of(node)).display == .None { return .None }
+    s.motion.asked_below = .Some((i.to_u32(), idle))
+    let id = s.style_of(doc, names, states, node, pseudo)
+    s.motion.asked_below = .None
+    let out: Vec<(str, str)> = []
+    match s.motion.rows[i].what {
+        .Transition { prop, name, label, .. } => if s.shown_text(id, prop, name) is .Some(v) { out.push((label_of(prop, label), v)) }
+        .Frames { set, .. } => for t in s.motion.sets[set.to_u64()].tracks {
+            if s.shown_text(id, t.prop, t.name) is .Some(v) { out.push((if t.name.is_none() { t.prop.name() } else { names.text(t.name).to_owned() }, v)) }
+        }
+    }
+    .Some(move out)
+}
+
+/// The computed value of a property, or of the custom one with this name.
+priv fn Styles.shown_text(s: Styles, id: nt.base.StyleId, prop: nt.css.PropId, name: nt.base.Atom) -> Option<str> {
+    if name.is_none() {
+        let v = s.computed_value(id, prop, false)
+        return .Some("$v")
+    }
+    let v = s.custom_text(id, name)?
+    .Some("$v")
 }

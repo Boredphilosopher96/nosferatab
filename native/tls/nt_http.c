@@ -104,7 +104,7 @@ static int is_curls(const char *name) {
 }
 
 int nt_http_takes(job *j) {
-  if (j->flags & NT_NET_STREAM || !strcmp(j->method, "CONNECT") || strncmp(j->url, "http://", 7)) return 0;
+  if (*j->proxy || j->flags & NT_NET_STREAM || !strcmp(j->method, "CONNECT") || strncmp(j->url, "http://", 7)) return 0;
   const char *at = j->url + 7;
   size_t len = strcspn(at, "/?#");
   if (!len || len >= HOST_MAX) return 0;
@@ -247,7 +247,7 @@ static void write_request(nt_conn *c, job *j) {
   nt_push(b, j->method, strlen(j->method));
   nt_push(b, *path == '/' ? " " : " /", *path == '/' ? 1 : 2);
   nt_push(b, path, strlen(path));
-  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nAccept-Encoding: deflate, gzip\r\n";
+  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nAccept-Encoding: gzip, deflate\r\n";
   nt_push(b, version, sizeof version - 1);
   nt_push(b, h->origin, strlen(h->origin));
   nt_push(b, coding, sizeof coding - 1);

@@ -45,18 +45,21 @@ const SAME_SITE: u32 = 0x5a37
 priv const WAIT_STEP: u64 = 1_000_000_000
 
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 34] = [
+priv const NET_FUNCTIONS: [u32; 39] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
     OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE
     INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE
-    WAIT_REQUEST, HOLD_REQUEST, MIME_PARTS, PLAIN_HEADER, LOAD_STREAMS, FIRE_EVENT, ORIGIN_IN, SAME_SITE, MARK_HOSTED
+    WAIT_REQUEST, HOLD_REQUEST, TRUTH_DROP, TRUTH_WANT, MIME_PARTS, PLAIN_HEADER, LOAD_STREAMS, FIRE_EVENT, ORIGIN_IN, SAME_SITE, MARK_HOSTED
+    ZIP_OPEN, ZIP_FEED, ZIP_DROP
 ]
+
+/// Who asks, by the number that the script gives.
+priv const CAUSES: [nt.net.Initiator; 4] = [.Fetch, .Xhr, .Beacon, .Other]
 
 /// How the parts of a URL follow each other in what `parseUrl` gives. `changeUrl` names them by index.
 priv const URL_PARTS: [u32; 11] = [HREF, PROTOCOL, USER_NAME, PASSWORD, HOST_PORT, HOST_NAME, PORT, PATH_NAME, SEARCH, HASH, LOCATION_ORIGIN]
 
 /// A request or WebSocket of a script, and the function that hears of its answer.
-@derive(Copy)
 pub struct NetCall {
     pub id: nt.net.RequestId
     pub world: World
@@ -65,6 +68,11 @@ pub struct NetCall {
     pub with_cookies: bool = false
     /// The page may not know what the answer says.
     pub is_hidden: bool = false
+    /// It is for `fetch`, whose answers can go on to a cache or a page of a service worker.
+    pub is_fetch: bool = false
+    /// Where it goes, and the line that asked, for messages about it.
+    pub url: str = ""
+    pub by: Option<nt.net.Starter> = .None
 }
 
 /// Runs [[NET_SOURCE]], and answers with what it does. The library keeps its own timers, and its errors go to
@@ -109,11 +117,11 @@ priv fn files_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
             if place >= files.len().to_f64() { return Option.None }
             let f = files[place.to_u64()]
             let none: Vec<u8> = []
-            Option.Some((if which == 1.0 { f.mime.clone() } else { f.name.clone() }, if which == 2.0 { f.bytes.clone() } else { move none }))
+            Option.Some((if which == 1.0 { f.mime.clone() } else if which == 4.0 { f.folder.clone() } else { f.name.clone() }, if which == 2.0 { f.bytes.clone() } else { move none }, f.modified))
         }
         let .Some(.Some(x)) = move part else { return Js.ret_undefined() }
-        let (said, bytes) = move x
-        return if which == 2.0 { ret_own(Js.bytes(c.world, bytes)) } else { Js.ret_text(said) }
+        let (said, bytes, modified) = move x
+        return if which == 3.0 { Js.ret_number(modified) } else if which == 2.0 { ret_own(Js.bytes(c.world, bytes)) } else { Js.ret_text(said) }
     }
     let bytes = Option.Some(if c.op == FILES_ADD { bytes_of(args, 4) } else { [] })
     let answer = c.host.page.with() { mut p =>
@@ -123,7 +131,10 @@ priv fn files_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
             FILES_OF => p.doc.files_of(arg_node(p, arg(args, 1)))
             FILES_ADD | FILES_CLEAR => {
                 if c.op == FILES_CLEAR { p.doc.clear_files(id) } else {
-                    p.doc.add_file(id, nt.dom.HeldFile { name: arg_text(args, 2, text).to_owned(), mime: arg_text(args, 3, text).to_owned(), bytes: std.mem.replace(mut bytes, .None) ?? [] })
+                    p.doc.add_file(id, nt.dom.HeldFile {
+                        name: arg_text(args, 2, text).to_owned(), mime: arg_text(args, 3, text).to_owned(), bytes: std.mem.replace(mut bytes, .None) ?? []
+                        modified: arg(args, 5).number, folder: arg_text(args, 6, text).to_owned()
+                    })
                 }
                 p.files_changed(id)
                 0
@@ -168,6 +179,9 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
         NET_DECODE => {
             let bytes = bytes_of(args, 1)
             let flags = arg(args, 3).number.to_u32()
+            if nt.coding.legacy(arg_text(args, 2, text)) is .Some(kind) {
+                if kind != .Single(0) { return ret_legacy(c, kind, bytes, arg_u32(args, 4), flags & 4 == 0, flags & 2 != 0) }
+            }
             match decode_text(bytes, arg_text(args, 2, text), flags & 1 != 0, flags & 2 != 0) {
                 .Some(s) => Js.ret_text(s)
                 .None => Js.ret_null()
@@ -175,8 +189,8 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
         }
         NET_ENCODING_OF => {
             let label = arg_text(args, 1, text)
-            match nt.html.encoding_name(label) {
-                .Some(name) => Js.ret_text(name)
+            match nt.html.known_charset(label) {
+                .Some(found) => Js.ret_text(found.label())
                 .None => {
                     let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.encoding.other", nt.base.NodeId.none()) })
                     Js.ret_null()
@@ -243,10 +257,11 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
             let random: [u8; 32] = [0; 32]
             let _ = c.host.with_web({ mut w => w.random.fill(mut random) })
             let by = starter()
+            let asked = url.shown()
             let id = c.host.page.with({ mut p => p.connect(url, protocols, random, by) }) ?? nt.net.RequestId { raw: 0 }
             // A `WebSocketStream` that nobody reads should slow the server down.
             if arg_bool(args, 4) { let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.websocketstream.backpressure", nt.base.NodeId.none()) }) }
-            keep_call(c, args, 3, id)
+            keep_call(c, args, 3, id, asked, starter())
         }
         SEND_SOCKET => {
             let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
@@ -258,6 +273,14 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
                 let bytes = bytes_of(args, 2)
                 let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.send_message(id, false, bytes) }) })
             }
+            Js.ret_undefined()
+        }
+        TRUTH_DROP => {
+            drop_truth(c.host, arg(args, 1).number.to_u32())
+            Js.ret_undefined()
+        }
+        TRUTH_WANT => {
+            want_truth(c.host, arg(args, 1).number.to_u32())
             Js.ret_undefined()
         }
         HOLD_REQUEST => {
@@ -272,7 +295,8 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
             let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.end_socket(id, arg(args, 2).number.to_u16(), arg_text(args, 3, text)) }) })
             Js.ret_undefined()
         }
-        WAIT_REQUEST => Js.ret_bool(await_answer(c.host, nt.net.RequestId { raw: arg(args, 1).number.to_u32() }, arg(args, 2).number))
+        // `null` asks for another call, for which [[held_request]] says who to ask.
+        WAIT_REQUEST => match await_answer(c.host, nt.net.RequestId { raw: arg(args, 1).number.to_u32() }, arg(args, 2).number) { .Some(x) => Js.ret_bool(x), .None => Js.ret_null() }
         MIME_PARTS => {
             let given: str = arg_text(args, 1, text).to_owned()
             match if arg_bool(args, 2) { nt.net.Mime.extract(given) } else { nt.net.Mime.parse(given) } {
@@ -329,6 +353,15 @@ pub fn net_parts(h: Host, world: World) -> str needs { Js } {
     }
 }
 
+/// The `FormData` of the page for a `FormEntries`.
+fn form_data_of(h: Host, world: World, entries: Value) -> Option<Value> needs { Js } {
+    let maker = (try net_thing(h, world, "dataOf")).ok()
+    let .Some(make) = maker else { return .None }
+    let made = call_own(h, world, make, [entries])
+    Js.drop_value(make)
+    made
+}
+
 priv fn net_thing(h: Host, world: World, name: view str) -> Value needs { Js } fails { Exception } {
     let .Some(give) = net_of(h, world) else { return Js.undefined() }
     let (this, word) = (Js.undefined(), Js.text(name))
@@ -340,10 +373,11 @@ priv fn net_thing(h: Host, world: World, name: view str) -> Value needs { Js } f
 }
 
 /// Lets the function in argument `at` hear of `id`, and gives the script its number.
-priv fn keep_call(c: Call, args: [Arg], at: u64, id: nt.net.RequestId) needs { Js } {
+priv fn keep_call(c: Call, args: [Arg], at: u64, id: nt.net.RequestId, url: str, by: Option<nt.net.Starter>) needs { Js } {
     let function = Js.keep(Value { raw: arg(args, at).handle })
     let with_cookies = c.op == START_REQUEST && arg(args, 6).number == 2.0
-    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function, with_cookies }) })
+    let is_fetch = c.op == START_REQUEST && arg(args, 16).number == 1.0
+    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function, with_cookies, is_fetch, url: url.clone(), by: by.clone() }) })
     Js.ret_number(id.raw.to_f64())
 }
 
@@ -443,7 +477,6 @@ priv fn ret_url(u: Option<nt.net.Url>) needs { Js } {
 /// https://encoding.spec.whatwg.org/#decode. `x-bytes` makes one character of each byte. `None` when
 /// `fatal` and something is malformed.
 priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bool) -> Option<str> {
-    if nt.html.known_charset(encoding.to_owned()) is .Some(c) && c is .Single { .. } { return single_text(c, bytes, fatal) }
     let out = match encoding {
         "x-bytes" => {
             let out = ""
@@ -457,6 +490,7 @@ priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bo
             for i in 0..bytes.len() / 2 { units.push(bytes[i * 2 + low].to_u16() | (bytes[i * 2 + 1 - low].to_u16() << 8)) }
             if bytes.len() % 2 != 0 {
                 if fatal { return .None }
+                if units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) { let _ = try units.pop() }
                 units.push(0xfffd)
             }
             let made = std.utf16.utf16_to_utf8_lossy(units)
@@ -474,12 +508,6 @@ priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bo
     }
     if !keeps_mark && out.starts_with("\u{feff}") { return .Some(out[3..].clone()) }
     .Some(out)
-}
-
-/// `None` when `fatal` and a byte stands for nothing.
-priv fn single_text(c: nt.html.Charset, bytes: [u8], fatal: bool) -> Option<str> {
-    let text = nt.html.text_in(c, bytes)
-    if fatal && text.contains("\u{fffd}") { .None } else { .Some(move text) }
 }
 
 /// `n\0v\0`, which no header can contain.
@@ -515,14 +543,15 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
     let method = arg_text(args, 2, text).to_owned()
     let slot = Option.Some((move url, move headers, move body, move method))
     let by = starter()
+    let asked = arg_text(args, 1, text).to_owned()
     let id = c.host.page.with() { mut p =>
         let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
         let (url, headers, body, method) = move given
-        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.asker())
+        let ask = nt.net.Ask.get(url, if arg(args, 15).number == 1.0 { .Xhr } else if arg(args, 13).number == 2.0 { .EventSource } else { .Fetch }, p.net_owner, p.asker())
         ask.method = move method
         ask.headers = move headers
         ask.body = move body
-        ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 => .SameOrigin, _ => .Cors }
+        ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 | 3 => .SameOrigin, _ => .Cors }
         // A page can change what its JavaScript calls, so nothing there decides what may go out.
         ask.headers.retain({ h => !is_forbidden(h) && (ask.mode != .NoCors || nt.net.is_no_cors_header(h)) })
         ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
@@ -533,6 +562,8 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         ask.integrity = arg_text(args, 12, text).to_owned()
         ask.preflight = arg(args, 13).number == 1.0
         ask.own_headers = arg(args, 13).number == 2.0 && !ask.headers.any({ h => !is_own_header(h.name) })
+        ask.keepalive = arg(args, 14).number != 0.0
+        ask.cause = CAUSES[std.num.min(arg(args, 15).number.to_u64(), 3)]
         ask.policy = nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) ?? p.policy
         let named = arg_text(args, 10, text)
         if named != "about:client" {
@@ -542,7 +573,7 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         }
         p.start(move ask)
     } ?? nt.net.RequestId { raw: 0 }
-    keep_call(c, args, 9, id)
+    keep_call(c, args, 9, id, asked, by)
 }
 
 /// Whether this page asked for the request or WebSocket with that number.
@@ -554,8 +585,8 @@ priv fn owns(h: Host, id: u32) -> bool {
 }
 
 /// Holds the script up until a request has ended, and tells it so meanwhile. False when `limit_ms` ran
-/// out, unless that is 0.
-priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+/// out, unless that is 0, and `None` while a driver holds the request.
+priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> Option<bool> needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let start = std.sys.Clock.now()
     let seen = start
     // The limit for scripts without an end doesn't count the wait.
@@ -563,7 +594,7 @@ priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs
     defer Js.hold(false)
     while find_call(h, id).is_some() {
         let left = if limit_ms > 0.0 { (limit_ms * 1_000_000.0).to_u64().saturating_sub(std.sys.Clock.now() - start) } else { WAIT_STEP }
-        if left == 0 { return false }
+        if left == 0 { return .Some(false) }
         let found = h.page.with() { mut p =>
             let news: Vec<nt.net.News> = []
             // Answers to other requests stay where they are, for the event loop.
@@ -575,22 +606,26 @@ priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs
                 }
             }
             p.later = move kept
-            if news.is_empty() { let _ = p.wait(std.num.min(left, WAIT_STEP)) }
-            news
+            if news.is_empty() {
+                if p.network().with({ mut s => s.is_paused(id) }) == .Some(true) { return Option.None<Vec<nt.net.News>> }
+                let _ = p.wait(std.num.min(left, WAIT_STEP))
+            }
+            .Some(news)
         }
-        let .Some(all) = move found else { return false }
+        let .Some(told) = move found else { return .Some(false) }
+        let .Some(all) = move told else { return .None }
         for n in move all { run_net_task(h, move n) }
         // Nobody can jump over a server's delay, so page time goes with the clock.
         let now = std.sys.Clock.now()
         let _ = h.realm({ mut r => r.time.jump(r.time.now + (now - seen)) })
         seen = now
     }
-    true
+    .Some(true)
 }
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
     h.with_web() { mut w =>
-        for x in w.calls { if x.id == id { return Option.Some(x) } }
+        for x in w.calls { if x.id == id { return Option.Some(x.clone()) } }
         Option.None
     } ?? .None
 }
@@ -599,6 +634,14 @@ priv fn forget_call(h: Host, id: nt.net.RequestId) needs { Js } {
     let .Some(x) = find_call(h, id) else { return }
     let _ = h.with_web({ mut w => w.calls.retain({ x => x.id != id }) })
     Js.drop_value(x.function)
+}
+
+/// Tells developers why a request failed, at the line that made it. Without a `source` drivers know it already. False in a worker, whose own console tells.
+priv fn complain(h: Host, call: NetCall, source: str, text: str) -> bool {
+    if is_worker(h) { return false }
+    let (url, line) = match call.by { .Some(b) => (b.url.clone(), b.line), .None => (h.page.with({ mut p => p.url.shown() }) ?? "", 0u32) }
+    say(h, source, "error", text, url, line)
+    true
 }
 
 /// Tells a script what became of its request. Each piece of news is a task.
@@ -611,17 +654,13 @@ priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
     match move news {
         .Began { id: _, head } => {
             // All that the page may not have stays here, since it can change what the JavaScript calls.
-            let access = match head.access { .Basic => 0.0, .Cors => 1.0, .Opaque => 2.0, .OpaqueRedirect => 3.0 }
-            let hidden = head.access is .Opaque | .OpaqueRedirect
-            if hidden { let _ = h.with_web({ mut w => for x in mut w.calls { if x.id == id { x.is_hidden = true } } }) }
-            args = [
-                Js.number(0.0), Js.number(access), Js.number(if hidden { 0.0 } else { head.status.to_f64() }), Js.text(if hidden { "" } else { head.reason })
-                Js.text(if head.access == .Opaque { "" } else { head.url }), Js.text(write_headers(seen_headers(head, call.with_cookies)))
-                Js.boolean(head.redirected && !hidden)
-            ]
+            if is_hidden_kind(head.access) { let _ = h.with_web({ mut w => for x in mut w.calls { if x.id == id { x.is_hidden = true } } }) }
+            let number = if call.is_fetch { keep_truth(h, id, head, call.with_cookies, []) } else { 0 }
+            args = [Js.number(0.0)]
+            for v in shown_values(head, call.with_cookies, number) { args.push(v) }
         }
         .Piece { id: _, bytes } => {
-            if call.is_hidden { return }
+            if call.is_hidden { return hear_hidden(h, id, bytes) }
             args = [Js.number(1.0), Js.bytes(call.world, bytes)]
         }
         .Ended { .. } => {
@@ -634,14 +673,17 @@ priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
                 .Message { is_text, bytes } => { args = [Js.number(1.0), if is_text { Js.text(std.text.from_utf8_lossy(bytes)) } else { Js.bytes(call.world, bytes) }] }
                 .Drained { bytes } => { args = [Js.number(2.0), Js.number(bytes.to_f64())] }
                 .Closed { code, reason, clean, detail } => {
+                    if !detail.is_empty() && complain(h, call, "network", "WebSocket connection to '${call.url}' failed: $detail") { detail = "" }
                     args = [Js.number(3.0), Js.number(code.to_f64()), Js.text(reason), Js.boolean(clean), Js.text(detail)]
                     last = true
                 }
             }
         }
-        .Failed { id: _, reason: _, detail } => {
+        .Failed { id: _, reason, detail } => {
+            if reason == nt.net.BY_POLICY && call.is_fetch { let _ = complain(h, call, "javascript", "Fetch API cannot load ${call.url}. Refused to connect because it violates the document's Content Security Policy.") }
             // Both go straight to the console. One is for `fetch` and one for the others.
             let why = if detail.starts_with("Access to ") { detail[10..].clone() } else { "" }
+            if !why.is_empty() && complain(h, call, "", "Access to ${if call.is_fetch { "fetch" } else { "XMLHttpRequest" }} at $why") { why = "" }
             let digest = if detail.contains(" digest ") || detail.contains(" Integrity: ") { detail } else { "" }
             args = [Js.number(3.0), Js.text(if why.is_empty() { digest } else { "Access to fetch at $why" }), Js.text(if why.is_empty() { digest } else { "Access to XMLHttpRequest at $why" })]
             last = true

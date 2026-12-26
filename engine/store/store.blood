@@ -4,6 +4,8 @@ namespace nt.store
 /// Which page reads and writes. Numbers are the driver's, one for each tab.
 priv struct Tab {
     id: u32
+    /// The tab around a frame, which has its `sessionStorage`. For others, the same as `id`.
+    top: u32
     origin: str
     /// What other pages changed, for `storage` events. Oldest first.
     news: Vec<Change>
@@ -15,7 +17,7 @@ priv struct Tab {
 
 /// `None` for the key means that all is gone.
 @derive(Eq, Show)
-pub struct Change { pub key: Option<str>, pub old: Option<str>, pub new: Option<str>, pub url: str }
+pub struct Change { pub key: Option<str>, pub old: Option<str>, pub new: Option<str>, pub url: str, pub in_session: bool = false }
 
 priv struct Place {
     origin: str
@@ -34,34 +36,61 @@ pub struct Store {
     library: Library
     /// First come, first served.
     locks: Vec<Lock>
+    shed: Shed
+    files: Files
     /// The thread of the pages, once a worker has one of its own.
     home: u64
     calls: Vec<u64>
     last_worker: u32
+    last_frame: u32
+    /// Frames share what other sites keep outside of frames, as when Playwright turns
+    /// `ThirdPartyStoragePartitioning` off in Chromium.
+    pub joins_sites: bool
     /// Goes up with each change that a profile should save.
     pub version: u64
 }
 
 /// Workers have numbers from here on. They see databases, but no `localStorage`.
 priv const WORKER_TABS: u32 = 0x8000_0000
+/// Frames have numbers from here on.
+priv const FRAME_TABS: u32 = 0x4000_0000
 
 /// More news than this means that a page isn't running. It then misses the oldest.
 priv const MAX_NEWS: u64 = 10_000
 
-pub fn Store.new(key: std.crypto.SipKey) -> Store { Store { key, places: [], tabs: [], library: Library.new(), locks: [], home: 0, calls: [], last_worker: WORKER_TABS, version: 0 } }
+pub fn Store.new(key: std.crypto.SipKey) -> Store { Store { key, places: [], tabs: [], library: Library.new(), locks: [], shed: Shed.new(), files: Files.new(), home: 0, calls: [], last_worker: WORKER_TABS, last_frame: 0, joins_sites: false, version: 0 } }
 
 /// A document of `origin` is now in the tab. Its number is not 0.
 pub fn Store.enter(mut s: Store, tab: u32, origin: view str) {
     s.drop_links(tab)
     s.drop_locks(tab)
+    s.drop_grips(tab)
     for i in 0..s.tabs.len() {
         if s.tabs[i].id == tab {
             s.tabs[i].origin = origin.to_owned()
             s.tabs[i].news.clear()
+            s.sweep_caches()
             return
         }
     }
-    s.tabs.push(Tab { id: tab, origin: origin.to_owned(), news: [], woken: false, home: s.home })
+    s.tabs.push(Tab { id: tab, top: tab, origin: origin.to_owned(), news: [], woken: false, home: s.home })
+}
+
+/// Gives the document in a frame a number of its own. `top` is the tab around it.
+pub fn Store.enter_frame(mut s: Store, top: u32) -> u32 {
+    s.last_frame = (s.last_frame + 1) & (FRAME_TABS - 1)
+    let id = s.last_frame | FRAME_TABS
+    s.tabs.push(Tab { id, top, origin: "", news: [], woken: false, home: s.home })
+    id
+}
+
+/// Whether [[Store.enter_frame]] gave this number.
+pub fn is_frame_tab(tab: u32) -> bool { tab >= FRAME_TABS && tab < WORKER_TABS }
+
+/// Whose `sessionStorage` a document has.
+pub fn Store.session_tab(s: Store, tab: u32) -> u32 {
+    for t in s.tabs { if t.id == tab { return t.top } }
+    tab
 }
 
 /// Gives a worker a number of its own. `home` and `own` say whom to call when something happens that the
@@ -72,7 +101,7 @@ pub fn Store.enter_worker(mut s: Store, origin: view str, home: u64, own: u64) -
         s.home = home
         for i in 0..s.tabs.len() { s.tabs[i].home = home }
     }
-    s.tabs.push(Tab { id: s.last_worker, origin: origin.to_owned(), news: [], woken: false, home: own })
+    s.tabs.push(Tab { id: s.last_worker, top: s.last_worker, origin: origin.to_owned(), news: [], woken: false, home: own })
     s.last_worker
 }
 
@@ -80,7 +109,9 @@ pub fn Store.enter_worker(mut s: Store, origin: view str, home: u64, own: u64) -
 pub fn Store.close_tab(mut s: Store, tab: u32) {
     s.drop_links(tab)
     s.drop_locks(tab)
+    s.drop_grips(tab)
     s.tabs.retain({ t => t.id != tab })
+    s.sweep_caches()
     for i in 0..s.places.len() {
         if s.places[i].tab == tab && tab != 0 { s.places[i] = Place { origin: "", tab: 0, area: Area.new(s.key), saved: 0 } }
     }
@@ -131,17 +162,16 @@ pub fn Store.change<R>(mut s: Store, place: u32, f: (mut Area) -> R from { f }) 
 /// Whether another page would hear of a change, which costs copies of the values.
 pub fn Store.is_shared(s: Store, place: u32, from: u32) -> bool {
     let p = s.places[place.to_u64()]
-    // `sessionStorage` has one page.
-    if p.tab != 0 { return false }
-    for t in s.tabs { if t.id != from && t.id < WORKER_TABS && t.origin == p.origin { return true } }
-    false
+    s.tabs.any({ t => t.id != from && t.sees(p) })
 }
+
+/// Whether a document in the tab shares this area. That of `sessionStorage` has only the frames of one tab.
+priv fn Tab.sees(t: Tab, p: Place) -> bool { t.id < WORKER_TABS && t.origin == p.origin && (p.tab == 0 || t.top == p.tab) }
 
 /// Leaves a change for the other pages of the origin.
 pub fn Store.tell(mut s: Store, place: u32, from: u32, change: Change) {
-    let origin = s.places[place.to_u64()].origin.clone()
     for i in 0..s.tabs.len() {
-        if s.tabs[i].id == from || s.tabs[i].id >= WORKER_TABS || s.tabs[i].origin != origin { continue }
+        if s.tabs[i].id == from || !s.tabs[i].sees(s.places[place.to_u64()]) { continue }
         if s.tabs[i].news.len() >= MAX_NEWS { let _ = try s.tabs[i].news.remove(0) }
         s.tabs[i].news.push(change.clone())
     }
@@ -158,7 +188,8 @@ pub fn Store.take_wake(mut s: Store, tab: u32) -> bool {
     false
 }
 
-fn Store.wake(mut s: Store) {
+/// Everybody looks again, once.
+pub fn Store.wake(mut s: Store) {
     for i in 0..s.tabs.len() {
         s.tabs[i].woken = true
         let home = s.tabs[i].home

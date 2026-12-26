@@ -17,6 +17,12 @@
 
 // From native/deps/v8/patches/release-pool.patch.
 namespace v8 { void ReleasePooledMemoryInBackground(Isolate *); }
+// `Factory::NewSourceTextModule`: a new module from what V8 has compiled for another page, as `UnboundScript`
+// makes scripts. V8's interface has no such thing for modules, only a way through their serialized code, which
+// takes as long as compiling. A factory is its isolate, and V8's handles are locations like ours. V8 never
+// drops the bytecode of a module itself. The test "a module is compiled once for all pages" is about this.
+Local<v8::Module> nt_new_module(v8::Isolate *factory, Local<v8::UnboundModuleScript> compiled)
+    NT_SYMBOL("_ZN2v88internal7Factory19NewSourceTextModuleENS0_12DirectHandleINS0_18SharedFunctionInfoEEE");
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -53,6 +59,8 @@ constexpr uint32_t kDocument = 1;
 // The last two are those of a QuotaExceededError, a number or null, and undefined in others.
 enum { kErrorName, kErrorMessage, kErrorQuota, kErrorRequested, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
+// The inspector shows what a script threw only if its origin says so.
+constexpr bool kOpen = true;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
 // What nt.script.quick_style calls the name of any custom property.
@@ -587,7 +595,10 @@ void describe_wrapper(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
 }
 void describe_object(v8::Isolate *iso, Local<v8::Object> o, nt_v8_arg &a) {
   a.kind = NT_V8_OBJECT;
-  if (!is_wrapper(o)) return;
+  if (!is_wrapper(o)) {
+    if (o->IsProxy()) a.pad = NT_V8_PROXY;
+    return;
+  }
   // Ids mean something only within one page.
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
   if (rt->shares) {
@@ -691,7 +702,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
       // The host refuses a node of another page, since that is a gap of ours and it keeps the list.
-      if (a.pad) a.pad = 2;
+      if (a.pad && a.pad != NT_V8_PROXY) a.pad = 2;
       else if (a.kind != NT_V8_NODE && !is_like_node(rt, a)) { wrong_type(m, i, "Node"); return false; }
       a.handle = lend(rt, v);
       return true;
@@ -822,6 +833,7 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = f.outer;
   rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
+  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) rt->iso->ThrowException(f.thrown);
   return f.answered;
 }
 
@@ -1346,7 +1358,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
-constexpr uint16_t kConnected = 1, kCdata = 4096, kPrefixed = 8192;  // of nt.dom
+constexpr uint16_t kConnected = 1, kCdata = 8, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -2214,6 +2226,14 @@ v8::Intercepted name_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<
   info.GetReturnValue().Set(int32_t(v8::ReadOnly | v8::DontEnum));
   return v8::Intercepted::kYes;
 }
+// Of names that scripts can set and delete, such as the items of a Storage.
+v8::Intercepted item_query(Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer> &info) {
+  World *w = world_of(info.GetIsolate()->GetCurrentContext());
+  if (!has_name(name, trap_of(w, info.Data(), NT_V8_NAMED), w, info)) return v8::Intercepted::kNo;
+  info.GetReturnValue().Set(int32_t(v8::None));
+  return v8::Intercepted::kYes;
+}
+v8::Intercepted digits_query(uint32_t i, const v8::PropertyCallbackInfo<v8::Integer> &info) { return item_query(digits(info, i), info); }
 v8::Intercepted name_define(Local<v8::Name> name, const v8::PropertyDescriptor &, const v8::PropertyCallbackInfo<v8::Boolean> &info) {
   World *w = world_of(info.GetIsolate()->GetCurrentContext());
   Method *m = trap_of(w, info.Data(), NT_V8_NAMED);
@@ -2276,6 +2296,7 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
   f = Failure();
   f.value.Reset(iso, thrown);
   if (!m.IsEmpty()) {
+    f.script = uint32_t(std::max(m->GetScriptOrigin().ScriptId(), 0));
     f.message = utf8(iso, m->Get());
     if (f.message.rfind("Uncaught ", 0) == 0) f.message.erase(0, 9);
     f.line = uint32_t(m->GetLineNumber(cx).FromMaybe(0));
@@ -2317,7 +2338,7 @@ nt_v8_val caught(nt_v8_rt *rt, Local<v8::Context> cx, v8::TryCatch &tc) {
 void lend_failure(nt_v8_rt *rt, Failure &f, nt_v8_failure *o) {
   Enter e(rt);
   *o = {f.value.IsEmpty() ? 0 : make(rt, f.value.Get(rt->iso)),
-        {f.message.data(), f.message.size()}, {f.url.data(), f.url.size()}, {f.stack.data(), f.stack.size()}, f.line, f.column};
+        {f.message.data(), f.message.size()}, {f.url.data(), f.url.size()}, {f.stack.data(), f.stack.size()}, f.line, f.column, f.script, 0};
   f.value.Reset();
 }
 
@@ -2479,7 +2500,7 @@ void throw_uncloneable(nt_v8_rt *rt, World *w, const std::string &what) {
   // When there is none, for example without stack left, that exception is already pending.
   if (!e.IsEmpty()) rt->iso->ThrowException(e);
 }
-constexpr uint32_t kIsClass = UINT32_MAX - 1, kDescribed = UINT32_MAX;
+constexpr uint32_t kIsRect = UINT32_MAX - 2, kIsClass = UINT32_MAX - 1, kDescribed = UINT32_MAX;
 // The world that made an object, whose `clone` knows it.
 World *maker_of(v8::Isolate *iso, Local<v8::Object> o) {
   Local<v8::Context> cx;
@@ -2584,6 +2605,16 @@ struct PacketWriter final : v8::ValueSerializer::Delegate {
       to->described.push_back(std::move(about));
       return v8::Just(true);
     }
+    if (name == "DOMRect" || name == "DOMRectReadOnly") {
+      out->WriteUint32(kIsRect);
+      out->WriteUint32(name == "DOMRect");
+      for (const char *side : {"x", "y", "width", "height"}) {
+        Local<Value> v;
+        if (!o->Get(iso->GetCurrentContext(), literal(iso, side)).ToLocal(&v)) return v8::Nothing<bool>();
+        out->WriteDouble(v->IsNumber() ? v.As<v8::Number>()->Value() : 0);
+      }
+      return v8::Just(true);
+    }
     if (name == "ImageBitmap") {
       to->copied.push_back(who->id);
       out->WriteUint32(uint32_t(moving.size() + to->copied.size()));
@@ -2633,6 +2664,20 @@ struct PacketReader final : v8::ValueDeserializer::Delegate {
   v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate *iso) override {
     uint32_t place;
     if (!in->ReadUint32(&place)) return {};
+    if (place == kIsRect) {
+      uint32_t is_writable;
+      Local<v8::Context> cx = iso->GetCurrentContext();
+      Local<Value> sides[4], f;
+      if (!in->ReadUint32(&is_writable)) return {};
+      for (Local<Value> &side : sides) {
+        double d;
+        if (!in->ReadDouble(&d)) return {};
+        side = v8::Number::New(iso, d);
+      }
+      v8::Isolate::AllowJavascriptExecutionScope allow(iso);
+      if (!cx->Global()->Get(cx, literal(iso, is_writable ? "DOMRect" : "DOMRectReadOnly")).ToLocal(&f) || !f->IsFunction()) return {};
+      return f.As<v8::Function>()->NewInstance(cx, 4, sides);
+    }
     if (place == kIsClass) {
       uint32_t n;
       const void *at;
@@ -3071,7 +3116,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
       proto->SetIntrinsicDataProperty(literal(iso, "entries"), v8::kArrayProto_entries);
     }
   } else if (k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE]) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, nullptr, digits_delete, nullptr, data));
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(digits_get, digits_set, digits_query, digits_delete, nullptr, data));
   }
   if (is_window) {
     // Its names are on the prototype of its prototype.
@@ -3083,7 +3128,8 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     if (k.traps[NT_V8_INDEX] && k.traps[NT_V8_NAMED] && !k.traps[NT_V8_NAMED_SET])
       t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(name_get, nullptr, name_query, name_keep, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, name_define, nullptr, data, kNamesOnly));
     else t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
+        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr,
+        k.traps[NT_V8_NAMED] && k.traps[NT_V8_NAMED_SET] && k.traps[NT_V8_NAMED_DELETE] ? item_query : nullptr,
         k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, kNamesOnly));
   }
   k.tmpl.Reset(iso, t);
@@ -3274,6 +3320,7 @@ Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}, 
 }  // namespace
 
 Local<Value> nt_value(nt_v8_rt *rt, nt_v8_val v) { return value(rt, v); }
+bool nt_is_dom_exception(Local<Value> v) { return v->IsObject() && !is_wrapper(v.As<v8::Object>()) && v.As<v8::Object>()->InternalFieldCount() == kErrorFields; }
 bool nt_node_of(const Value *v, nt_v8_node *out) {
   if (!v) return false;
   Local<Value> l;
@@ -3373,7 +3420,7 @@ static Known *find_known(nt_v8_rt *rt, Local<v8::String> source, std::string_vie
 static void know(nt_v8_rt *rt, Local<v8::String> source, std::string_view url, uint32_t line, Local<v8::UnboundScript> script, Local<v8::UnboundModuleScript> module) {
   if (source->Length() < kLongScript) return;
   rt->known.push_back({v8::Global<v8::String>(rt->iso, source), std::string(url), line, v8::Global<v8::UnboundScript>(rt->iso, script),
-                       v8::Global<v8::UnboundModuleScript>(rt->iso, module), nullptr});
+                       v8::Global<v8::UnboundModuleScript>(rt->iso, module)});
   int all = 0, most = nt_recording() ? kRecordedScripts : kKnownScripts;
   size_t first = rt->known.size();
   while (first && (all += rt->known[first - 1].source.Get(rt->iso)->Length()) <= most) first--;
@@ -3447,9 +3494,24 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 // V8 asks this only about what is no string. After Blink's CodeGenerationCheckCallbackInMainThread.
 static Local<v8::Private> code_key(v8::Isolate *iso) { return v8::Private::ForApi(iso, v8::String::NewFromUtf8Literal(iso, "nt.code")); }
 static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, Local<Value> source, bool) {
+  v8::Isolate *iso = v8::Isolate::GetCurrent();
   Local<Value> text;
-  if (source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(v8::Isolate::GetCurrent())).ToLocal(&text) && text->IsString())
-    return {true, text.As<v8::String>()};
+  bool marked = source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(iso)).ToLocal(&text) && text->IsString();
+  if (!cx->IsCodeGenerationFromStringsAllowed() && (marked || source->IsString())) {
+    World *w = world_of(cx);
+    if (w && w->barred.size() < 100) {
+      Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
+      Tried p;
+      if (trace->GetFrameCount()) {
+        Local<v8::StackFrame> f = trace->GetFrame(iso, 0);
+        Local<v8::String> url = f->GetScriptNameOrSourceURL();
+        p = {url.IsEmpty() ? "" : utf8(iso, url), f->GetLineNumber(), f->GetColumn()};
+      }
+      w->barred.push_back(std::move(p));
+    }
+    if (w && w->bars_code) return {false, {}};
+  }
+  if (marked) return {true, text.As<v8::String>()};
   return {true, {}};
 }
 
@@ -3526,6 +3588,7 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   nt_watch_remove(rt);
   rt->live = SIZE_MAX / 4;  // nothing is worth collecting any more
   for (size_t i = 0; i < rt->worlds.size(); i++) nt_v8_world_close(rt, uint32_t(i));
+  nt_ahead_end(rt);
   nt_inspector_free(rt);
   // Every handle goes before the isolate.
   v8::Isolate *iso = rt->iso;
@@ -3568,14 +3631,20 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = heap_size(rt);
+  rt->live = rt->cleaned = heap_size(rt);
 }
-// A collection takes as long as marking what is alive, so there has to be enough to gain.
-void nt_v8_tidy(nt_v8_rt *rt) {
+// A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
+// nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
+// on a heavy page a second of processor time, and a quarter more for the next steps. So for a short pause V8
+// marks on its other threads and tidies up in its own tasks.
+void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
-  size_t now = heap_size(rt);
-  if (now > 64 << 20 && now > rt->live + rt->live / 2) nt_v8_collect(rt);
+  size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->live;
+  if (now <= 64 << 20 || now <= before + before / 2) return;
+  if (fully) return nt_v8_collect(rt);
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
+  rt->live = now;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
@@ -3796,6 +3865,14 @@ uint32_t nt_v8_world_open(nt_v8_rt *rt, const nt_v8_page *page, const uint8_t *n
   if (old || nt_inspected(rt, page->group)) fill_world(rt, w, old);
   return id;
 }
+static bool is_word(v8::Isolate *iso, Local<v8::String> s) {
+  v8::String::Utf8Value text(iso, s);
+  for (size_t i = 0; i < text.length(); i++) {
+    char c = (*text)[i];
+    if (!(isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$' || (i > 0 && isdigit(static_cast<unsigned char>(c))))) return false;
+  }
+  return text.length() > 0;
+}
 static void make_friends(nt_v8_rt *rt, World *w) {
   Enter e(rt);
   w->context.Get(rt->iso)->SetSecurityToken(nt_world(rt, w->friend_of->id)->context.Get(rt->iso)->GetSecurityToken());
@@ -3810,9 +3887,21 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   v8::Isolate *iso = rt->iso;
   uint32_t id = w->id;
   Local<v8::Context> cx;
+  // What the window of the page before has of its own.
+  std::vector<Local<v8::String>> left;
   if (heir) {
     Local<v8::Context> old = heir->context.Get(iso);
     Local<v8::Object> window = old->Global();
+    if (heir->bequeaths) {
+      v8::Context::Scope cs(old);
+      Local<v8::Array> names;
+      if (window->GetOwnPropertyNames(old, v8::ALL_PROPERTIES, v8::KeyConversionMode::kConvertToString).ToLocal(&names))
+        for (uint32_t i = 0; i < names->Length(); i++) {
+          Local<Value> key;
+          // Names that are no word in a script are rare enough to be left out.
+          if (names->Get(old, i).ToLocal(&key) && key->IsString() && is_word(iso, key.As<v8::String>())) left.push_back(key.As<v8::String>());
+        }
+    }
     old->DetachGlobal();
     cx = new_context(rt, window);
     // Unless told otherwise the token is the window itself, which pages of the old origin may have.
@@ -3843,6 +3932,19 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
     Local<Value> inner = g->GetPrototype();
     if (inner->IsObject() && is_wrapper(inner.As<v8::Object>())) identify(rt, inner.As<v8::Object>(), own);
   }
+  for (Local<v8::String> key : left) {
+    if (cx->Global()->HasOwnProperty(cx, key).FromMaybe(true)) continue;
+    Local<v8::Context> old = heir->context.Get(iso);
+    // V8 gives nobody the object behind a window that is detached, but the names of its scripts still lead to it.
+    v8::TryCatch quiet(iso);
+    Local<v8::Script> read;
+    Local<Value> value;
+    {
+      v8::Context::Scope os(old);
+      if (!v8::Script::Compile(old, key).ToLocal(&read) || !read->Run(old).ToLocal(&value)) continue;
+    }
+    (void)cx->Global()->CreateDataProperty(cx, key, value);
+  }
   if (w->friend_of) make_friends(rt, w);
   nt_inspector_world(rt, w, true);
 }
@@ -3852,6 +3954,7 @@ void nt_v8_share(nt_v8_rt *rt, uint32_t from, uint32_t to) {
   w->friend_of = rt->worlds[from].get();
   if (!w->context.IsEmpty()) make_friends(rt, w);
 }
+void nt_v8_bequeath(nt_v8_rt *rt, uint32_t world) { rt->worlds[world]->bequeaths = true; }
 void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t len) {
   rt->shares = true;
   Enter e(rt);
@@ -3931,6 +4034,10 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle. The
   // handles of `close_world` have to be gone, or the world survives.
   v8::Isolate::Scope is(rt->iso);
+  if (!rt->ahead.empty()) {
+    v8::HandleScope hs(rt->iso);
+    nt_ahead_forget(rt);
+  }
   collect_worlds(rt, 4 * litter_limit());
 }
 
@@ -4018,6 +4125,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   // V8 refuses while anyone still holds a handle.
   for (uint32_t i = 0; i < rt->slots.size(); i++)
     if (rt->slots[i].live) free_slot(rt, i);
+  rt->keys = {};
   rt->own_scripts.clear();
   rt->error_object.Reset();
   rt->trusted.Reset();
@@ -4038,6 +4146,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   v8__Platform__NotifyIsolateShutdown(g_platform, rt->iso);
   delete recorder;
   rt->iso = nullptr;
+  rt->stack_limit = 0;
   g_isolates--;
 }
 
@@ -4053,14 +4162,16 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
-  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0);
+  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen);
   Local<v8::Script> script;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
     script = k->script.Get(iso)->BindToCurrentContext();
   } else {
+    bool is_ahead = !own && !code_len && nt_ahead_take(rt, text, false, [&](auto *from_ahead) { (void)v8::ScriptCompiler::Compile(cx, from_ahead, s, origin).ToLocal(&script); });
+    if (is_ahead && script.IsEmpty()) return caught(rt, cx, tc);
     v8::ScriptCompiler::Source src(s, origin, nt_saved_code(code, code_len));
-    if (!v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
+    if (!is_ahead && !v8::ScriptCompiler::Compile(cx, &src, code_len ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return caught(rt, cx, tc);
     nt_count_code(src.GetCachedData());
     if (!own) know(rt, s, from, line, script->GetUnboundScript(), {});
   }
@@ -4077,7 +4188,7 @@ nt_v8_val nt_v8_compile_handler(nt_v8_rt *rt, uint32_t world, const uint8_t *nam
   size_t count = 0;
   for (size_t i = 0; i < scope_count && count < 4; i++)
     if (Local<Value> v = value(rt, scopes[i]); v->IsObject()) around[count++] = v.As<v8::Object>();
-  v8::ScriptCompiler::Source source(s, v8::ScriptOrigin(n));
+  v8::ScriptCompiler::Source source(s, v8::ScriptOrigin(n, 0, 0, kOpen));
   Local<v8::Function> f;
   if (!v8::ScriptCompiler::CompileFunction(cx, &source, on_error ? 5 : 1, params, count, around).ToLocal(&f)) return caught(rt, cx, tc);
   f->SetName(title);
@@ -4147,6 +4258,17 @@ int32_t nt_v8_to_json(nt_v8_rt *rt, uint32_t world, nt_v8_val v, nt_v8_text *o) 
   *o = {rt->lent.data(), rt->lent.size()};
   return 0;
 }
+// The names the host asks for are nearly all constants of its program, so where one stands tells which it is.
+// To find a string in V8's table takes longer than to read the property.
+static Local<v8::String> key_named(nt_v8_rt *rt, const uint8_t *name, size_t len) {
+  Key &k = rt->keys[(reinterpret_cast<uintptr_t>(name) >> 2 ^ len) % rt->keys.size()];
+  std::string_view text(reinterpret_cast<const char *>(name), len);
+  if (k.name.IsEmpty() || k.text != text) {
+    k.name.Reset(rt->iso, nt_str(rt->iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked());
+    k.text = text;
+  }
+  return k.name.Get(rt->iso);
+}
 int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *o, nt_v8_text *text) {
   NT_TRY(rt, world);
   *o = {};
@@ -4154,7 +4276,7 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   Local<Value> from = value(rt, object), v;
   Local<v8::Object> target;
   if (!from->ToObject(cx).ToLocal(&target)) { caught(rt, cx, tc); return -1; }
-  if (!target->Get(cx, nt_str(iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked()).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
+  if (!target->Get(cx, key_named(rt, name, len)).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
   // Its ids are those of this world's page, whichever window's member is running.
   Asked asked(w);
   if (describe(iso, v, *o)) {
@@ -4174,23 +4296,24 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   NT_TRY(rt, world);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
+  v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, {}, false, false, true);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
-  v8::ScriptCompiler::CachedData *code = nullptr;  // V8 deletes it
-  // A copy from its code would keep to itself which functions ran.
-  if (Known *k = nt_recording() ? nullptr : find_known(rt, s, from, 0, true)) {
-    if (!k->code) k->code.reset(v8::ScriptCompiler::CreateCodeCache(k->module.Get(iso)));
-    if (k->code) code = new v8::ScriptCompiler::CachedData(k->code->data, k->code->length);
-  }
-  bool is_known = code;
-  if (!code) code = nt_saved_code(saved, saved_len);
+  // From its compiled form it would keep to itself which functions ran.
+  Known *k = nt_recording() ? nullptr : find_known(rt, s, from, 0, true);
+  auto keep = [&](Local<v8::Module> m) {
+    rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(from), {}, {}});
+    return make(rt, m);
+  };
+  if (k) return keep(nt_new_module(iso, k->module.Get(iso)));
+  v8::ScriptCompiler::CachedData *code = nt_saved_code(saved, saved_len);  // V8 deletes it
   v8::ScriptCompiler::Source src(s, origin, code);
   Local<v8::Module> m;
-  if (!v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
-  if (!is_known) nt_count_code(code);
-  if (!is_known) know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
-  rt->modules.emplace(m->GetIdentityHash(), Module{v8::Global<v8::Module>(iso, m), world, std::string(reinterpret_cast<const char *>(url), url_len), {}, {}});
-  return make(rt, m);
+  bool is_ahead = !code && nt_ahead_take(rt, {reinterpret_cast<const char *>(source), len}, true, [&](auto *from_ahead) { (void)v8::ScriptCompiler::CompileModule(cx, from_ahead, s, origin).ToLocal(&m); });
+  if (is_ahead && m.IsEmpty()) return caught(rt, cx, tc);
+  if (!is_ahead && !v8::ScriptCompiler::CompileModule(iso, &src, code ? v8::ScriptCompiler::kConsumeCodeCache : nt_recording() ? v8::ScriptCompiler::kProduceCompileHints : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return caught(rt, cx, tc);
+  nt_count_code(code);
+  know(rt, s, from, 0, {}, m->GetUnboundModuleScript());
+  return keep(m);
 }
 uint32_t nt_v8_module_requests(nt_v8_rt *rt, nt_v8_val v) {
   Enter e(rt);
@@ -4392,8 +4515,28 @@ size_t nt_v8_packet_copied(const nt_v8_packet *p, uint32_t *out, size_t cap) {
   return p->copied.size();
 }
 int32_t nt_v8_packet_bytes(const nt_v8_packet *p, nt_v8_text *o) {
-  if (!p->buffers.empty() || !p->modules.empty() || !p->copied.empty() || !p->described.empty()) return 0;
+  auto is_plain = [](const nt_v8_packet *q) { return q->buffers.empty() && q->modules.empty() && q->copied.empty(); };
+  if (!is_plain(p)) return 0;
   *o = {reinterpret_cast<const char *>(p->bytes), p->len};
+  if (p->described.empty()) return 1;
+  // V8's own bytes begin with 0xff. After a 0 come the number of described objects, their sizes,
+  // their bytes, and then the value's own.
+  std::vector<uint8_t> &all = p->bundle;
+  auto add = [&](const void *at, size_t n) { all.insert(all.end(), static_cast<const uint8_t *>(at), static_cast<const uint8_t *>(at) + n); };
+  auto add_size = [&](uint64_t n) { add(&n, sizeof n); };
+  size_t total = 1 + 8 * (1 + p->described.size()) + p->len;
+  for (auto &d : p->described) {
+    if (!is_plain(d.get()) || !d->described.empty()) return 0;
+    total += d->len;
+  }
+  all.clear();
+  all.reserve(total);
+  all.push_back(0);
+  add_size(p->described.size());
+  for (auto &d : p->described) add_size(d->len);
+  for (auto &d : p->described) add(d->bytes, d->len);
+  add(p->bytes, p->len);
+  *o = {reinterpret_cast<const char *>(all.data()), all.size()};
   return 1;
 }
 nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
@@ -4409,9 +4552,43 @@ nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *p) {
 }
 nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t n) {
   auto packet = std::make_unique<nt_v8_packet>();
-  packet->bytes = static_cast<uint8_t *>(malloc(n ? n : 1));
+  if (n > 9 && !bytes[0]) {  // see nt_v8_packet_bytes
+    auto size_at = [&](size_t i) { uint64_t v; memcpy(&v, bytes + 1 + 8 * i, 8); return v; };
+    uint64_t count = size_at(0);
+    size_t left = n - 9;
+    if (count <= left / 8) {
+      const uint8_t *at = bytes + 9 + 8 * count;
+      left -= 8 * count;
+      uint64_t i = 0;
+      for (; i < count && size_at(i + 1) <= left; i++) {
+        size_t size = size_at(i + 1);
+        auto one = std::make_unique<nt_v8_packet>();
+        one->bytes = static_cast<uint8_t *>(malloc(size ? size : 1));
+        if (!one->bytes) abort();
+        if (size) memcpy(one->bytes, at, size);
+        one->len = size;
+        packet->described.push_back(std::move(one));
+        at += size;
+        left -= size;
+      }
+      if (i == count) {
+        bytes = at;
+        n = left;
+      } else {
+        packet->described.clear();
+      }
+    }
+  }
+  // V8 would take bytes without its mark for some of its oldest format. It refuses a mark without a version.
+  static const uint8_t bad = 0xff;
+  if (!n || bytes[0] != bad) {
+    packet->described.clear();
+    bytes = &bad;
+    n = 1;
+  }
+  packet->bytes = static_cast<uint8_t *>(malloc(n));
   if (!packet->bytes) abort();
-  if (n) memcpy(packet->bytes, bytes, n);
+  memcpy(packet->bytes, bytes, n);
   packet->len = n;
   // Only the reader knows whether there are any.
   packet->has_errors = true;
@@ -4468,6 +4645,23 @@ nt_v8_val nt_v8_code(nt_v8_rt *rt, uint32_t world, const uint8_t *text, size_t l
   Local<v8::String> s;
   if (!nt_str(iso, text, len).ToLocal(&s) || o->SetPrivate(cx, code_key(iso), s).IsNothing()) return nt_v8_undefined(rt);
   return make(rt, o);
+}
+void nt_v8_code_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t len, int32_t watched) {
+  NT_TRY(rt, world);
+  w->bars_code = len > 0;
+  cx->AllowCodeGenerationFromStrings(!len && !watched);
+  Local<v8::String> s;
+  if (len && nt_str(iso, error, len).ToLocal(&s)) cx->SetErrorMessageForCodeGenerationFromStrings(s);
+}
+int32_t nt_v8_code_tried(nt_v8_rt *rt, uint32_t world, nt_v8_site *o) {
+  *o = {};
+  World *w = nt_world(rt, world);
+  if (!w || w->barred.empty()) return 0;
+  Tried t = std::move(w->barred.front());
+  w->barred.erase(w->barred.begin());
+  Place &p = rt->places[0] = {std::move(t.url), ""};
+  *o = {{p.url.data(), p.url.size()}, {}, uint32_t(t.line), uint32_t(t.column)};
+  return 1;
 }
 nt_v8_val nt_v8_from_number(nt_v8_rt *rt, double d) { Enter e(rt); return make(rt, v8::Number::New(rt->iso, d)); }
 nt_v8_val nt_v8_from_bool(nt_v8_rt *rt, int32_t b) { Enter e(rt); return make(rt, v8::Boolean::New(rt->iso, b != 0)); }
@@ -4818,18 +5012,22 @@ void nt_v8_ret_changed(nt_v8_rt *rt, uint32_t answer, nt_v8_node node, uint32_t 
 void nt_v8_ret_missing(nt_v8_rt *rt) { if (rt->frame) rt->frame->answered = false; }
 void nt_v8_throw_type(nt_v8_rt *rt, const uint8_t *message, size_t len) {
   NT_ANSWER(rt);
+  v8::EscapableHandleScope hs(rt->iso);
   std::string text(reinterpret_cast<const char *>(message), len);
-  type_error(rt->iso, f->method ? failed_to(*f->method) + text : text);
+  if (f->method) text = failed_to(*f->method) + text;
+  Local<v8::String> s;
+  if (!nt_str(rt->iso, text.data(), text.size()).ToLocal(&s)) s = v8::String::Empty(rt->iso);
+  f->thrown = hs.Escape(v8::Exception::TypeError(s));
 }
 void nt_v8_throw_value(nt_v8_rt *rt, nt_v8_val v) {
   NT_ANSWER(rt);
-  v8::HandleScope hs(rt->iso);
-  rt->iso->ThrowException(value(rt, v));
+  v8::EscapableHandleScope hs(rt->iso);
+  f->thrown = hs.Escape(value(rt, v));
 }
 void nt_v8_throw_dom(nt_v8_rt *rt, const uint8_t *name, size_t len, const uint8_t *message, size_t message_len) {
   NT_ANSWER(rt);
   v8::Isolate *iso = rt->iso;
-  v8::HandleScope hs(iso);
+  v8::EscapableHandleScope hs(iso);
   Local<v8::Object> e;
   Local<Value> args[2];
   Local<v8::String> s;
@@ -4839,7 +5037,7 @@ void nt_v8_throw_dom(nt_v8_rt *rt, const uint8_t *name, size_t len, const uint8_
   if (nt_str(iso, text.data(), text.size()).ToLocal(&s)) args[0] = s;
   if (nt_str(iso, name, len).ToLocal(&s)) args[1] = s;
   // When this fails, for example by running out of stack, that exception is already pending.
-  if (new_error(f->world, args[1], args[0]).ToLocal(&e)) iso->ThrowException(e);
+  if (new_error(f->world, args[1], args[0]).ToLocal(&e)) f->thrown = hs.Escape(e.As<Value>());
 }
 
 }  // extern "C"
