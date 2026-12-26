@@ -275,19 +275,32 @@ flowchart LR
 - The clock belongs to the page. With virtual time it jumps only when the page and all of its workers
   wait.
 
-**Where does a worker run?** That changes in two steps, and only the second needs threads:
+**Where does a worker run?** That depends on the page's clock. With virtual time, runs must repeat exactly,
+so page and worker take turns in a fixed order. In real time, as for Playwright, a worker gets a thread:
 
-| | Now: in the page's lane | Then: in a lane of its own |
+| | Virtual time: in the page's lane | Real time: a thread of its own |
 |---|---|---|
 | Thread and V8 isolate | The page's | Its own |
-| Memory for each worker | One V8 context | About 2 MB more, for pages with workers only |
+| Memory for each worker | One V8 context, 0.5 MB | 3 MB, for pages with workers only |
+| Until its first message | 3 ms | 5 ms |
 | A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
 | Turns | One task, then the other side's | Both at once |
 | `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
 | `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
 
-The step is small because `ports.blood` is already safe between threads, and `worker.blood` is the only
-place that knows that a worker's host can be called directly.
+The page's lane leaves what the worker needs to know as a `Seed`, and `app/crew.blood` starts a thread from
+it. Beside letters, the two sides share one small record, the `Remote`: whether the worker has something to
+do, so that "the page has settled" still covers it, and whether the page wants it to end.
+
+**Whose network is it?** The page's. A worker sends the page's cookies, and a driver sees its requests among
+the page's. So the session of a browser context is behind a lock that both threads take for some
+microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
+
+**How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
+waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
+pages while their workers compute, load and start.
+
+Workers that a worker makes share its thread.
 
 ### Frames: pictures, video and live view
 
@@ -443,10 +456,18 @@ flowchart LR
   Chromium's canvases go through the older code.
 - `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
   while a display list is replayed.
+- **Why doesn't each `lineTo` cross into Blood?** The crossing costs more than the line. A member whose
+  `args` start with `~` in `canvas_table.blood` answers nothing and can't fail in Blood, so
+  `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
+  with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
+  therefore stays as written, and anything that reads sees all that came before. V8 may call such
+  members straight from compiled code.
+- Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
+  such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
 
 ### Device pixels
 
@@ -591,7 +612,7 @@ instead of corrupting memory.
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
-| Assembly | `native/asm`, C calling convention. The next section says what stands beside it |
+| Assembly | None now. Five routines were measured on the M1, and none made a whole step faster. One that does goes in `native/`, and the next section says what stands beside it |
 
 **Where assembly may pay:** scanning HTML and CSS bytes, comparing images, PNG filters, and pixel
 format conversion. Try Blood's `std.simd` first. V8 and Skia already carry their own.
@@ -619,7 +640,7 @@ Linux test everything above it, and it is the first version on the next machine.
 
 | What depends on the machine | The interface | On the Mac | The portable one | What must be equal |
 |---|---|---|---|---|
-| Assembly | `native/asm/nt_asm.h` | arm64 | plain C | Every byte |
+| Assembly, once we have some | A C header in `native/` | arm64 | plain C | Every byte |
 | SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
 | Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
 | Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
