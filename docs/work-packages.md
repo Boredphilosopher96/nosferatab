@@ -155,7 +155,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 
 | Package | Directory | Size | Needs | Scope |
 |---|---|---|---|---|
-| `incremental` | `engine/style`, `engine/layout`, `engine/paint` | M | Wave 2 layout | Reuse on small changes, to the budgets |
+| `incremental` (layout done) | `engine/style`, `engine/layout`, `engine/paint` | M | Wave 2 layout | Reuse on small changes, to the budgets |
 | `animations` | `engine/style`, `engine/page` | M | `paint-effects` | Transitions, keyframes, Web Animations, virtual time |
 | `layout-table` | `engine/layout/table` | M | `layout-block` | `core/layout/table/` |
 | `svg` | `engine/svg`, `engine/layout`, `engine/paint` | M | `paint-effects` | Inline SVG and SVG images: shapes, paths, text, gradients, `use` |
