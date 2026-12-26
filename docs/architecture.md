@@ -268,6 +268,8 @@ flowchart LR
 ```
 
 - A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- V8 can't clone a `Blob` or `File`. When it stops at one, the message is written again with a stand-in for
+  each, and their bytes go along as a second clone. Messages without blobs pay nothing for this.
 - A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
   `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
   gets lost on the way.
@@ -301,6 +303,12 @@ waits for its workers before it closes its connections, which they use. `tools/w
 pages while their workers compute, load and start.
 
 Workers that a worker makes share its thread.
+
+**Who hears a worker?** Its uncaught errors always go to the page, for `logs`. What it writes to its console
+costs something only once somebody listens: the page then tells its workers so (`engine/script/ears.blood`),
+and each of them, however deep, sends its lines straight to the page's inbox. A CDP client that attaches to
+workers gets a target and a session of V8's inspector for each, as in Chromium. Protocol messages travel as
+letters, too, and a worker can be held before its first script until the client has set up its session.
 
 ### Frames: pictures, video and live view
 
@@ -432,6 +440,20 @@ flowchart LR
   doc -.change log.-> style
 ```
 
+### Images
+
+**What stays in memory of an image?** Its file, once for all pages that show it. Pixels are made while a
+picture is drawn, at about the size drawn, and up to 32 MB of them stay for the next picture. When nothing
+has drawn them for two seconds they go too, with what malloc still holds from the drawing. Each lane looks
+once, two seconds after its last work, when it also collects the garbage of a heavy page (`app/rest.blood`).
+So nothing keeps an idle process awake. While pictures
+follow each other within two seconds, or a video is recorded, pixels that fit the 32 MB are decoded once. The price is the first
+picture after a pause: on a 4-core Linux machine 118 ms instead of 10 for a page with eight photos, while
+the process shrinks from 31 to 17 MB. A page without photos draws as fast as before.
+
+A page lets go of image files that it no longer shows when it has 64 images or 8 MB of them, and then
+whenever either has doubled. At rest it keeps at most 8 MB that it doesn't show.
+
 ### Canvas
 
 **When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
@@ -533,12 +555,27 @@ tree: its borders have the widths that layout used and no color, so painting dra
 place in the tree, because scripts can still ask for their rectangle. `position-visibility` hides boxes
 the same way.
 
+**Columns are laid out as one long strip.** Blink lays out one column after another and hands a break
+token from each to the next. Here the content of a row of columns is laid out once in a strip that is as
+wide as a column, and every column is a stretch of it (`Work.strip`). Where something may not be cut, the
+rest starts at the next column's top. Only at the end does `slice.blood` turn the strip into one piece per
+column, side by side. A box that is in more than one column then has a fragment for each, with
+`CONTINUES` in `edges` where the box goes on, as inline boxes in several lines have. The height of
+balanced columns is a search: a first pass without an end tells how tall the content is, further passes
+stretch the columns until everything fits. Those take boxes from the first pass as they are when no
+column ends inside of them (`reuse.blood`), so three columns cost hardly more than one.
+
+`Tree.column_rules` has one rectangle for each line between two columns (`column-rule`), sorted by the
+fragment of the container. They can't come from the fragments, since an empty column still has a line.
+
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
 testing and geometry read final positions and know nothing of offsets. The viewport is the exception:
 its content stays at its place in the document and the window moves over it, because a full page
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
-boxes are placed again after each scroll.
+boxes are placed again after each scroll. A container that snaps is the one thing that waits for a frame:
+each frame measures its snap areas again (`engine/page/snap.blood`), and scrolls until the next one use
+those.
 
 A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
 boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
@@ -630,6 +667,7 @@ instead of corrupting memory.
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
+| Images with `loading=lazy` | They wait until they are less than 1250 px from what the window and the scroll containers show, as in the full Chrome. (`chrome-headless-shell`, which Playwright starts by default, takes 3000.) A frame looks for them only after a layout or a scroll (`engine/page/lazy.blood`). A picture of the full page does not load them, in either browser |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |

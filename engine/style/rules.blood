@@ -15,6 +15,8 @@ pub struct Entry {
     pub complex: u32
     /// Position of the cascade layer. Later layers win, and [[UNLAYERED]] wins over all.
     pub layer: u16
+    /// Which tree the rule comes from, as [[OWN_TREE]] says. Matching fills it in.
+    pub level: u8
     /// The pseudo-element it styles, or `None`.
     pub pseudo: nt.css.Pseudo
     pub asks: Asks
@@ -44,10 +46,10 @@ priv struct Bucket { entries: Vec<Entry>, starts: Vec<u32> }
 }
 
 /// Where rules are looked for. What has no name to go by is mostly about the root or the element with
-/// the focus, and Blink keeps those apart too. `Foreign` ones are about SVG or MathML, and `Part` ones about
+/// the focus, and Blink keeps those apart too. `Foreign` ones are about SVG or MathML, and `Unseen` ones about
 /// pseudo-elements that nothing draws, whose styles only a script asks for.
 @derive(Copy, Eq)
-priv enum Shelf { Id, Class, Attr, Tag, Root, Focus, Foreign, Part, Any }
+priv enum Shelf { Id, Class, Attr, Tag, Root, Focus, Foreign, Unseen, Any, Host, Slotted, Part }
 
 /// An entry that waits to be grouped, with the name it goes under.
 @derive(Copy)
@@ -95,8 +97,13 @@ pub struct Rules {
     priv root: Bucket
     priv focus: Bucket
     priv foreign: Bucket
-    priv parts: Bucket
+    priv unseen: Bucket
     priv any: Bucket
+    /// Rules of a shadow tree for its host, and for the nodes that its slots show.
+    priv hosts: Bucket
+    priv slotted: Bucket
+    /// Rules for the parts of shadow trees inside this one.
+    priv parts: Bucket
     /// Ids and classes ignore ASCII case, and stand here in lowercase.
     priv quirks: bool
 }
@@ -136,13 +143,13 @@ pub fn RulesBuilder.add(
                         let .Some(shelf) = shelf_of(sheet.selectors, x) else { continue }
                         let name = x.key.name
                         if b.quirks && x.key.kind is .Id | .Class { name = fold(mut names, name) }
-                        b.items.push(Keyed {
-                            shelf, name: if x.key.kind == .Universal || shelf == .Part { nt.base.Atom.none() } else { name }
-                            entry: Entry {
-                                order: b.order, specificity: x.specificity, steps: std.u32.MAX, sheet: number, rule: i, complex: c
-                                layer, pseudo: x.pseudo, asks: if scoped { .Scoped } else if shelf == .Part { .Selector } else { asks_of(sheet.selectors, x) }
-                            }
-                        })
+                        let entry = Entry {
+                            order: b.order, specificity: x.specificity, steps: std.u32.MAX, sheet: number, rule: i, complex: c
+                            layer, level: OWN_TREE, pseudo: styled_part(x), asks: if scoped { .Scoped } else if shelf == .Unseen { .Selector } else { asks_of(sheet.selectors, x) }
+                        }
+                        let named = shelf != .Unseen && x.key.kind is .Id | .Class | .Attr | .Tag
+                        b.items.push(Keyed { shelf, name: if named { name } else { nt.base.Atom.none() }, entry })
+                        if sheet.selectors.may_match_host(x) { b.items.push(Keyed { shelf: .Host, name: nt.base.Atom.none(), entry }) }
                     }
                     b.order += 1
                 }
@@ -178,26 +185,31 @@ pub fn RulesBuilder.finish(b: RulesBuilder) -> Rules {
         ids: group(b.items, .Id, layers), classes: group(b.items, .Class, layers)
         attrs: group(b.items, .Attr, layers), tags: group(b.items, .Tag, layers)
         root: group(b.items, .Root, layers), focus: group(b.items, .Focus, layers), foreign: group(b.items, .Foreign, layers)
-        parts: group(b.items, .Part, layers)
-        any: group(b.items, .Any, layers), quirks: b.quirks
+        unseen: group(b.items, .Unseen, layers)
+        any: group(b.items, .Any, layers), hosts: group(b.items, .Host, layers)
+        slotted: group(b.items, .Slotted, layers), parts: group(b.items, .Part, layers), quirks: b.quirks
     }
 }
 
 /// Appends the rules about pseudo-elements that nothing draws.
-fn Rules.parts(r: Rules, mut out: Vec<Entry>) { for e in r.parts.of(nt.base.Atom.none()) { out.push(e) } }
+fn Rules.unseen(r: Rules, mut out: Vec<Entry>) { for e in r.unseen.of(nt.base.Atom.none()) { out.push(e) } }
 
 /// The pseudo-elements that get a style of their own, and the element itself.
-pub fn is_drawn(p: nt.css.Pseudo) -> bool { p is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter | .FirstLine | .Backdrop | .DetailsContent | .Vendor | .FileSelectorButton }
+pub fn is_drawn(p: nt.css.Pseudo) -> bool { p is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter | .FirstLine | .Backdrop | .DetailsContent | .Vendor | .FileSelectorButton | .Checkmark | .Picker | .PickerIcon }
+
+/// The pseudo-element that a selector styles. The node behind `::slotted()` and `::part()` is an
+/// element like others.
+priv fn styled_part(x: nt.css.Complex) -> nt.css.Pseudo { if x.pseudo is .Slotted | .Part { .None } else { x.pseudo } }
 
 /// Where to file a selector, or `None` when it can't match.
 priv fn shelf_of(set: nt.css.SelectorSet, x: nt.css.Complex) -> Option<Shelf> {
-    if !is_drawn(x.pseudo) { return .Some(.Part) }
+    if !is_drawn(styled_part(x)) && !(x.key.kind is .Host | .Slotted | .Part) { return .Some(.Unseen) }
     let any: Shelf = .Any
     let on_part = false
     for i in x.from..x.to {
         let s = set.simples[i.to_u64()]
         if on_part && s.kind == .PseudoElement { return .None }
-        if s.kind == .PseudoElement { on_part = true }
+        if s.kind == .PseudoElement && !(s.pseudo is .Slotted | .Part) { on_part = true }
         if s.kind == .Universal && s.b != nt.css.NS_ANY && s.b != nt.css.NS_HTML { any = .Foreign }
         if s.kind == .PseudoClass && !on_part {
             if nt.css.matches_nothing(s.pseudo) { return .None }
@@ -206,11 +218,12 @@ priv fn shelf_of(set: nt.css.SelectorSet, x: nt.css.Complex) -> Option<Shelf> {
         }
         if s.flags & nt.css.LAST != 0 { break }
     }
-    .Some(match x.key.kind { .Id => .Id, .Class => .Class, .Attr => .Attr, .Tag => .Tag, .Universal => any })
+    .Some(match x.key.kind { .Id => .Id, .Class => .Class, .Attr => .Attr, .Tag => .Tag, .Host => .Host, .Slotted => .Slotted, .Part => .Part, .Universal => any })
 }
 
 /// What to ask an element that has the key of the selector.
 priv fn asks_of(set: nt.css.SelectorSet, x: nt.css.Complex) -> Asks {
+    if x.key.kind is .Host | .Slotted | .Part { return .Selector }
     let ns = nt.css.NS_ANY
     for i in x.from..x.to {
         let s = set.simples[i.to_u64()]
@@ -246,15 +259,17 @@ pub struct Subjects {
     pub all: bool
     /// There is something in here.
     pub some: bool
+    /// Names of `@position-try` rules.
+    pub tries: Vec<str>
 }
 
-pub fn Subjects.new() -> Subjects { Subjects { ids: [], classes: [], attrs: [], tags: [], all: false, some: false } }
+pub fn Subjects.new() -> Subjects { Subjects { ids: [], classes: [], attrs: [], tags: [], all: false, some: false, tries: [] } }
 
 /// Only these keys from now on. `before` are those it holds.
 pub fn Subjects.set(mut s: Subjects, before: [nt.css.Key], keys: [nt.css.Key]) {
     for (list, bit) in [(before, 0u8), (keys, 1u8)] { for k in list { s.put(k, bit) } }
     s.all = false
-    for k in keys { if k.kind == .Universal { s.all = true } }
+    for k in keys { if k.kind is .Universal | .Host | .Slotted | .Part { s.all = true } }
 }
 
 priv fn Subjects.put(mut s: Subjects, k: nt.css.Key, bit: u8) {
@@ -263,7 +278,7 @@ priv fn Subjects.put(mut s: Subjects, k: nt.css.Key, bit: u8) {
         .Class => { put_at(mut s.classes, k.name, bit) }
         .Attr => { put_at(mut s.attrs, k.name, bit) }
         .Tag => { put_at(mut s.tags, k.name, bit) }
-        .Universal => { s.all = true }
+        .Universal | .Host | .Slotted | .Part => { s.all = true }
     }
 }
 
@@ -282,10 +297,17 @@ pub fn Subjects.add_rules(mut s: Subjects, sheet: nt.css.Sheet, from: u64, to: u
         match r.kind {
             .Style | .NestedDecls => {
                 for c in r.selectors.from..r.selectors.to {
-                    s.put(sheet.selectors.complexes[c.to_u64()].key, 1)
+                    let key = sheet.selectors.complexes[c.to_u64()].key
+                    // In the sheets of a page these find nothing, and shadow trees change as a whole.
+                    if key.kind is .Host | .Slotted { continue }
+                    s.put(key, 1)
                 }
             }
             .Media | .Supports | .StartingStyle | .FontFace | .Property | .CounterStyle => { }
+            .PositionTry => {
+                s.all = true
+                s.tries.push(sheet.slice(r.prelude).to_owned())
+            }
             // Layers change the order of rules in other sheets, and the rest is read elsewhere.
             _ => { s.all = true }
         }
@@ -329,6 +351,12 @@ pub fn Rules.candidates(r: Rules, doc: nt.dom.Doc, names: nt.base.Atoms, node: n
     if doc.node(node).ns != .Html { for e in r.foreign.of(none) { out.push(e) } }
     if has_focus { for e in r.focus.of(none) { out.push(e) } }
     for e in r.any.of(none) { out.push(e) }
+}
+
+/// The rules that cross the border of a tree, by [[nt.css.KeyKind]].
+pub fn Rules.crossing(r: Rules, kind: nt.css.KeyKind, mut out: Vec<Entry>) {
+    let all: [Entry] = match kind { .Host => r.hosts.entries, .Slotted => r.slotted.entries, _ => r.parts.entries }
+    for e in all { out.push(e) }
 }
 
 @inline pub fn Rules.key(r: Rules, names: nt.base.Atoms, name: nt.base.Atom) -> nt.base.Atom {

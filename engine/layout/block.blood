@@ -13,7 +13,8 @@ pub fn Input.text(input: Input, b: BoxNode) -> view str {
 }
 
 /// A block being laid out.
-priv struct Block {
+@derive(Copy)
+struct Block {
     box: BoxId
     /// Where its children start in `Work.open`.
     mark: u64
@@ -51,6 +52,7 @@ priv struct Block {
     marker: Marker
     /// Floats from here on were placed inside this box.
     own_floats: u64
+    cutting: Cutting
     /// The legend of a `fieldset`, and how far it moves the content down.
     legend: BoxId
     legend_room: nt.base.Lu
@@ -59,7 +61,7 @@ priv struct Block {
 }
 
 /// The origin of `y` in the formatting context.
-@inline priv fn Block.origin(f: Block) -> nt.base.Lu { f.top ?? f.flow.at.y }
+@inline fn Block.origin(f: Block) -> nt.base.Lu { f.top ?? f.flow.at.y }
 /// Where the next child's border edge goes if it has no margin of its own.
 @inline priv fn Block.next_edge(f: Block) -> nt.base.Lu { f.origin().add(f.y).add(f.strut.sum()) }
 
@@ -79,7 +81,7 @@ priv fn Block.fix_top(mut f: Block, at: nt.base.Lu) -> bool {
     f.strut = MarginStrut.new()
     true
 }
-priv fn Block.fix_top_here(mut f: Block) -> bool {
+fn Block.fix_top_here(mut f: Block) -> bool {
     let at = f.flow.forced ?? f.next_edge()
     f.fix_top(at)
 }
@@ -93,14 +95,19 @@ pub fn layout_box(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
         if at != 0 { return isolated(w.cached[at.to_u64()].result, zero()) }
         w.wake(input, box)
         let result = reuse(mut w, input, box, space) ?? {
+            // Its result counts wherever the box goes, so no column may end inside.
+            let was_cut = w.strip.is_on
+            w.strip.is_on = false
             let outer = w.floats.enter()
             let laid = layout_deeper(mut w, input, box, space, Flow.fresh())
             w.floats.leave(outer)
+            w.strip.is_on = was_cut
             laid.result
         }
         w.keep(box, space, result, 0)
         return isolated(result, zero())
     }
+    if w.strip.is_on { return layout_cut(mut w, input, box, space, flow) }
     // Next to floats, among counted lines, and near the largest offset there is, too much depends on
     // where the box is.
     let is_simple = is_far_from_end(flow.at.y) && w.floats.is_untouched() && flow.adjoining == 0 && flow.clearance.is_none() && !flow.pushed_by_floats && !flow.clears_adjoining
@@ -112,6 +119,29 @@ pub fn layout_box(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     let laid = layout_deeper(mut w, input, box, space, flow)
     if is_simple && w.floats.is_untouched() && is_far_from_end(w.item(laid.result).size.h) { w.keep_flow(box, space, flow, laid) } else { w.memos[box.at()].is_lost = true }
     laid
+}
+
+/// Lays out a box that a column may cut, so the result is good only where the box is now.
+priv fn layout_cut(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flow) -> Laid needs { nt.text.Shaper } {
+    w.wake(input, box)
+    let laid = layout_deeper(mut w, input, box, space, flow)
+    w.memos[box.at()].is_lost = true
+    laid
+}
+
+/// Lays out a box that starts a formatting context `at` in the strip of columns, which may cut it.
+/// The result is good only there.
+priv fn layout_at(mut w: Work, input: Input, box: BoxId, space: Space, at: nt.base.Lu) -> ResultId needs { nt.text.Shaper } {
+    if !w.strip.is_on || is_whole(input, input.boxes.get(box)) { return layout_box(mut w, input, box, space, Flow.fresh()).result }
+    let outer = w.floats.enter()
+    let (base, is_column) = (w.strip.base, w.strip.is_column)
+    w.strip.base = at
+    w.strip.is_column = false
+    let laid = layout_cut(mut w, input, box, space, Flow.fresh())
+    w.strip.base = base
+    w.strip.is_column = is_column
+    w.floats.leave(outer)
+    laid.result
 }
 
 /// Two such lengths can be added.
@@ -136,7 +166,7 @@ priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<Res
     let is_known = known.is_some() && !space.indefinite_block
     let s = input.styles.box_of(row.style)
     // Their children follow the height of the container even without percentages.
-    let deals_height = s.display is .Flex | .InlineFlex | .Grid | .InlineGrid
+    let deals_height = s.display is .Flex | .InlineFlex | .Grid | .InlineGrid || has_columns(input.styles, row)
     let has_percents = row.has(PERCENT_INSIDE) || is_quirks(input)
     while at != 0 {
         let (old, result, next) = w.answer(at)
@@ -185,13 +215,13 @@ priv fn layout_deeper(mut w: Work, input: Input, box: BoxId, space: Space, flow:
         let result = if row.kind == .Replaced && !row.first.is_none() { layout_foreign(mut w, input, box, item, edges) } else { w.leaf(item) }
         return isolated(result, flow.expected())
     }
-    // Only a button can be a flex or grid container.
-    let is_sealed = row.widget.is_control() && !(row.widget is .Button | .Menu | .Slider)
+    // Controls that Blink gives a LayoutObject of its own are never flex or grid containers.
+    let is_sealed = row.widget is .Field | .Area | .List | .File
     let laid = if is_sealed { layout_block(mut w, input, box, space, flow) } else { match input.styles.box_of(row.style).display {
         .Flex | .InlineFlex => isolated(layout_flex(mut w, input, box, space), zero())
         .Grid | .InlineGrid => isolated(layout_grid(mut w, input, box, space), zero())
         .Table | .InlineTable => isolated(layout_table(mut w, input, box, space), zero())
-        _ => layout_block(mut w, input, box, space, flow)
+        _ => if has_columns(input.styles, row) { isolated(layout_columns(mut w, input, box, space), zero()) } else { layout_block(mut w, input, box, space, flow) }
     } }
     // The constructor of PhysicalBoxFragment drops baselines, except those of table cells.
     if !laid.aborted && input.styles.box_containment(row.style) & nt.style.CONTAINS_LAYOUT != 0 && input.styles.box_of(row.style).display != .TableCell {
@@ -226,6 +256,12 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     // An anonymous flex or grid item has a size of its own, like any other item.
     let is_anonymous = row.has(ANONYMOUS) && !space.new_context
     let edges = edges_of(input, row.style, space.percent_inline ?? zero())
+    let cutting = Cutting { spills: w.strip.spills.len(), hollows: w.strip.hollows.len(), ..uncut() }
+    if w.strip.resumed_at(box) is .Some(r) {
+        cutting.is_resumed = true
+        cutting.consumed = r.consumed
+        if r.consumed.raw != 0 { edges.top = zero() }
+    }
     let width = if is_anonymous { space.available_inline } else { width_of(mut w, input, box, space, edges) }
     let known = height_of(input, row.style, space, edges, .None, .Some(width))
     let fills = fills_viewport(input, row)
@@ -241,19 +277,12 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
         inner_height, percent_block: if is_anonymous || inner_height.is_none() && passes_percentages(input, row) { space.percent_block } else { inner_height }
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
         y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), beyond: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
-        fills, is_quirky: is_quirky_container(input, row), marker: no_marker(), own_floats: w.floats.mark()
+        fills, is_quirky: is_quirky_container(input, row), marker: no_marker(), own_floats: w.floats.mark(), cutting
         legend: legend_of(input, row), legend_room: zero(), raise: zero()
     }
-    if !f.legend.is_none() { add_legend(mut w, input, mut f) }
-    if !row.first.is_none() { f.marker = marker_of(mut w, input, row.first, f.inner_width, f.percent_block) }
-    let start = f
+    if !f.legend.is_none() && !cutting.is_resumed { add_legend(mut w, input, mut f) }
+    if !row.first.is_none() && !cutting.is_resumed { f.marker = marker_of(mut w, input, row.first, f.inner_width, f.percent_block) }
     let is_done = layout_children(mut w, input, mut f, row)
-    if row.widget == .Area && needs_bar(mut w, input, f, row) {
-        w.reset(mark)
-        f = start
-        f.inner_width = at_least_zero(f.inner_width.sub(nt.base.Lu.from_px(SCROLLBAR)))
-        is_done = layout_children(mut w, input, mut f, row)
-    }
     let height: Option<nt.base.Lu> = if is_done { finish_height(mut w, input, mut f, known) } else { .None }
     let .Some(h) = height else {
         w.reset(mark)
@@ -276,7 +305,10 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     item.first_baseline = f.first_baseline
     if !(space.inline_block && scrolls) { item.last_baseline = f.last_baseline }
     if scrolls && space.cell == .None { item.keep_baselines_inside() }
+    if f.cutting.is_resumed && f.cutting.consumed.raw != 0 { item.edges &= ~1u8 }
+    if f.cutting.is_stopped { item.edges = item.edges & ~4u8 | CONTINUES }
     let result = w.finish(mark, item)
+    if w.strip.is_on { note_cuts(mut w, f, result, h) }
     Laid {
         result, top: f.top, strut: f.strut, adjoining: if is_open { f.adjoining } else { 0 }
         self_collapsing: is_open, pushed_by_floats: f.pushed_by_floats, aborted: false
@@ -285,34 +317,67 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
 
 /// `false` when the attempt was given up.
 priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -> bool needs { nt.text.Shaper } {
-    if f.edges.top.raw != 0 || f.space.new_context {
+    // Edges are not cut. SetupFragmentBuilderForFragmentation in Blink.
+    if w.strip.is_on && w.strip.height.is_none() { w.strip.need(f.edges.top.max(f.edges.bottom)) }
+    if f.edges.top.raw != 0 || f.space.new_context || f.cutting.is_resumed {
         if !f.fix_top_here() { return false }
         f.y = f.edges.top
+        if w.strip.is_on && f.y.raw > 0 { cut_top(mut w, mut f) }
     }
     if f.is_quirky { f.strut.drops_quirky = true }
     // The marker gives a list item a first line, even without content.
     if has_lines(input, row) {
         let cursor = LineCursor.start()
+        if f.cutting.is_resumed && w.strip.resumed_at(f.box) is .Some(r) && r.lines is .Some(c) {
+            if !r.next.is_none() {
+                if !place_child(mut w, input, mut f, r.next, input.boxes.get(r.next)) { return false }
+                if w.strip.again || f.cutting.is_stopped {
+                    f.cutting.stopped_at = r.lines
+                    return true
+                }
+                f.cutting.lines += 1
+            }
+            cursor = c
+        }
         while true {
             let .Some(out) = add_lines(mut w, input, mut f, cursor) else { return false }
+            if out.cut is .Some(c) {
+                if w.strip.again { return true }
+                w.strip.cut(c.column, c.appeal, c.shortage)
+                go_on_at(mut w, mut f, w.strip.end_of(c.column), false)
+                f.cutting.has_lines_above = true
+                cursor = out.cursor
+                continue
+            }
             if out.block.is_none() { return true }
             let lines = w.floats.lines_left()
             let before = f.y
             f.raise = out.block_shift
-            if !add_child(mut w, input, mut f, out.block) { return false }
+            let is_whole = place_child(mut w, input, mut f, out.block, input.boxes.get(out.block))
             f.raise = zero()
+            if !is_whole { return false }
+            if w.strip.again { return true }
+            if f.cutting.is_stopped {
+                f.cutting.stopped_at = .Some(out.cursor)
+                if w.strip.spanner == out.block { f.cutting.next = BoxId.none() }
+                return true
+            }
             f.clamp_child(mut w, lines)
+            // For `orphans` and `widows` it counts as a line.
+            f.cutting.lines += 1
             cursor = out.cursor
             // The next line is still the first one if this block takes no room.
             if f.y != before { cursor.line += 1 }
         }
     }
     let at = row.first
+    if f.cutting.is_resumed && w.strip.resumed_at(f.box) is .Some(r) { at = r.next }
     while !at.is_none() {
         let id = at
         let c = input.boxes.get(id)
         at = c.next
         let lines = w.floats.lines_left()
+        if f.cutting.after == .Force && w.strip.is_on && c.has(FLOATING | OUT_OF_FLOW) { force_break(mut w, mut f) }
         let is_fine = if id == f.legend || c.has(OUTSIDE_MARKER) && !takes_line(input, c) { true } else if c.pseudo == .Placeholder {
             add_placeholder(mut w, input, mut f, id)
             true
@@ -322,12 +387,11 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         } else if c.has(FLOATING) {
             add_float(mut w, input, mut f, id)
             true
-        } else if c.has(NEW_CONTEXT) {
-            add_context(mut w, input, mut f, id)
         } else {
-            add_child(mut w, input, mut f, id)
+            place_child(mut w, input, mut f, id, c)
         }
         if !is_fine { return false }
+        if w.strip.is_on && (w.strip.again || f.cutting.is_stopped) { return true }
         if c.in_flow() && id != f.legend { f.clamp_child(mut w, lines) }
     }
     true
@@ -347,8 +411,9 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
 priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.base.Lu>) -> Option<nt.base.Lu> needs { nt.text.Shaper } {
     let row = input.boxes.get(f.box)
     if f.last_baseline.is_none() && row.first.is_none() && has_empty_line(input, row) { add_empty_line(mut w, input, mut f) }
-    let content = f.edges.top
+    let content = f.cutting.edge ?? f.edges.top
     let last = f.strut
+    let bottom_edge = if f.cutting.is_stopped { zero() } else { f.edges.bottom }
     if f.clamped is .Some(y) {
         content = y.add(f.edges.bottom)
         last = MarginStrut.new()
@@ -357,9 +422,11 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
         if f.top.is_none() {
             if !f.fix_top_here() { return .None }
         } else {
-            content = content.max(f.y.add(if f.is_quirky { last.plain_sum() } else { last.sum() }))
+            let margin = if f.is_quirky { last.plain_sum() } else { last.sum() }
+            if w.strip.is_on { margin = margin.min(room_for_margin(w, f)) }
+            content = content.max(f.y.add(margin))
         }
-        content = content.add(f.edges.bottom)
+        content = content.add(bottom_edge)
         last = MarginStrut.new()
     } else {
         content = content.max(f.y)
@@ -377,13 +444,17 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     // CalculateIntrinsicBlockSizeIgnoringChildren.
     if input.styles.assumed_height(f.style) is .Some(v) { content = v.add(down(f.edges)).sub(f.legend_room) }
     let hidden = unaligned.sub(content)
+    let more = if w.strip.is_on { spilled(w, f) } else { zero() }
+    content = content.add(more)
     if f.fills && is_auto(input.styles.box_of(f.style).height) && f.space.available_block is .Some(room) {
         content = content.max(at_least_zero(room.sub(margins_around(input, f, last))))
     }
     f.natural_height = content
     let own_edges = nt.style.Sides { top: f.edges.top.sub(f.legend_room), ..f.edges }
-    let height = height_of(input, f.style, f.space, own_edges, .Some(content), .Some(f.width)) ?? content
-    if f.top.is_none() && height.raw != 0 {
+    let height = height_of(input, f.style, f.space, own_edges, .Some(content.add(f.cutting.consumed)), .Some(f.width)) ?? content
+    if f.cutting.is_resumed { height = at_least_zero(height.sub(f.cutting.consumed)) }
+    if f.cutting.is_stopped { height = height.min(content) }
+    if f.top.is_none() && (height.raw != 0 || f.cutting.is_stopped) {
         if !f.fix_top_here() { return .None }
     }
     // A height of its own keeps the last child's margin away from what follows.
@@ -398,6 +469,12 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     }
     if hidden.raw != 0 && input.styles.ignores_content_height(f.style) { f.beyond = hidden }
     f.strut = last
+    if w.strip.is_on && !w.strip.again {
+        if more.raw != 0 { height = take_spills(mut w, f, height, f.cutting.spills) }
+        take_hollows(mut w, f, known.is_none())
+        height = cut_end(mut w, mut f, height, content.sub(more), known.is_some())
+        if f.cutting.is_stopped { w.strip.stops.push(Resumed { box: f.box, next: f.cutting.next, lines: f.cutting.stopped_at, consumed: f.cutting.consumed.add(height) }) }
+    }
     if aligns_content(input, input.boxes.get(f.box)) { align_content(mut w, input, mut f, height.sub(unaligned)) }
     .Some(height)
 }
@@ -438,6 +515,8 @@ priv fn margins_around(input: Input, f: Block, last: MarginStrut) -> nt.base.Lu 
 priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> Option<LinesOut> needs { nt.text.Shaper } {
     let mark = w.begin()
     let floats = w.floats.save()
+    let strip = w.strip.save()
+    if w.strip.is_on { begin_lines(mut w, f) }
     let is_fixed = f.top.is_some()
     let inside = if is_fixed { f.y.add(f.strut.sum()) } else { zero() }
     let edge = if is_fixed { f.next_edge() } else { f.flow.forced ?? f.next_edge() }
@@ -455,6 +534,8 @@ priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> 
         if f.top != .Some(edge) {
             w.reset(mark)
             w.floats.restore(floats)
+            w.strip.restore(strip)
+            if w.strip.is_on { begin_lines(mut w, f) }
             out = lines_at(mut w, input, f, from, f.top ?? edge, inside)
         }
     }
@@ -467,6 +548,7 @@ priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> 
     if f.clamped.is_none() && out.clamped is .Some(y) { f.clamped = .Some(inside.add(y)) }
     f.strut = MarginStrut.new()
     f.collapsed_after_clear = false
+    if w.strip.is_on { end_lines(mut w, mut f, out) }
     .Some(out)
 }
 
@@ -482,6 +564,7 @@ priv fn lines_at(mut w: Work, input: Input, f: Block, from: LineCursor, edge: nt
 priv fn add_float(mut w: Work, input: Input, mut f: Block, id: BoxId) needs { nt.text.Shaper } {
     let expected = f.flow.expected()
     let y = if f.top.is_some() { f.next_edge() } else { expected }
+    if w.strip.is_on { w.strip.lines.column = w.strip.column_at(w.strip.base.add(f.origin()).add(f.y)) }
     let side = place_float(mut w, input, id, FloatSpace {
         flow: nt.base.Point { x: f.flow.at.x.add(f.edges.left), y }
         container: nt.base.Point { x: f.flow.at.x, y: f.top ?? expected }
@@ -541,6 +624,8 @@ priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: R
         around = up.parent
     }
     w.put(result, nt.base.Point { x: at.x.add(moved.x), y: at.y.add(moved.y) })
+    w.strip.set_move(result, moved)
+    f.cutting.result = result
     if (end_margin != bottom_margin || moved.x.raw != 0 || moved.y.raw != 0) && clips(input.styles.box_of(f.style)) {
         w.put_tail(result, Tail { margin: end_margin, moved })
     }
@@ -644,6 +729,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     }
     let space = child_space(input, f, c)
     let margins = margins_of(input, c.style, f.inner_width)
+    if w.strip.resumed_at(id).is_some() { margins.top = zero() }
     let top_quirk = has_quirk(input, c.style, nt.style.QUIRKY_TOP)
     let bottom_quirk = has_quirk(input, c.style, nt.style.QUIRKY_BOTTOM)
     let raw = input.styles.surround_of(c.style).margin
@@ -671,7 +757,8 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     }
     let is_cut = w.floats.is_clamped()
     let before = w.floats.save()
-    let laid = layout_box(mut w, input, id, space, flow)
+    let strip = w.strip.save()
+    let laid = if w.strip.is_on && !space.new_context { layout_in_strip(mut w, input, id, space, flow) } else { layout_box(mut w, input, id, space, flow) }
 
     let top = laid.top
     let is_pushed = laid.pushed_by_floats && !laid.self_collapsing
@@ -711,11 +798,13 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
     }
     if again && top.is_some() {
         w.floats.restore(before)
+        w.strip.restore(strip)
         let retry = Flow { strut, forced: top, pushed_by_floats: laid.pushed_by_floats, clears_adjoining: false, adjoining: 0, ..flow }
         laid = layout_box(mut w, input, id, space, retry)
         if laid.aborted {
             top = laid.top
             w.floats.restore(before)
+            w.strip.restore(strip)
             laid = layout_box(mut w, input, id, space, Flow { forced: top, ..retry })
         }
     }
@@ -731,6 +820,8 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         (.Some(a), .Some(b)) => a.sub(b)
         _ => zero()
     }
+    if top.is_some() && f.top.is_some() { f.cutting.top = .Some(y) }
+    f.cutting.is_pushed = laid.pushed_by_floats && !f.pushed_by_floats
     let end = laid.strut.with(margins.bottom, bottom_quirk || laid.self_collapsing && top_quirk).sum()
     if !laid.self_collapsing { f.raise = zero() }
     y = put_child(
@@ -798,6 +889,8 @@ priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool 
     }
     let .Some(s) = spot else { return false }
     let y = s.at.y.sub(f.top ?? zero())
+    f.cutting.top = .Some(y)
+    f.cutting.is_pushed = s.at.y.raw > edge.raw
     y = put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom, margins.bottom, w.floats.is_clamped())
     f.y = y.add(w.item(s.result).size.h)
     f.strut = MarginStrut.new().with(margins.bottom, has_quirk(input, c.style, nt.style.QUIRKY_BOTTOM))
@@ -823,6 +916,7 @@ priv fn find_spot(
     // Blink compares with the edge after clearance, so `clear` alone is no reason to start over.
     let end = origin.x.add(f.inner_width)
     let room = w.floats.find(origin, f.inner_width, rtl, nt.base.Size { w: zero(), h: zero() })
+    let strip = w.strip.save()
     while true {
         if may_abort && origin.y.raw < room.top.raw { return .None }
         let left_floats = room.left != origin.x
@@ -836,7 +930,10 @@ priv fn find_spot(
             available_inline: available, new_context: true, ..child_space(input, f, c)
         }
         if display == .Table && c.kind == .Block { space = table_space(mut w, input, id, space) }
-        let result = layout_box(mut w, input, id, space, Flow.fresh()).result
+        w.strip.restore(strip)
+        let result = if w.strip.is_on {
+            layout_in_strip(mut w, input, id, space, Flow { at: nt.base.Point { x: zero(), y: room.top }, ..Flow.fresh() }).result
+        } else { layout_box(mut w, input, id, space, Flow.fresh()).result }
         let size = w.item(result).size
         let used = if c.has(OUTSIDE_MARKER) {
             // It has a line of its own, and sits there as far outside as beside a line.

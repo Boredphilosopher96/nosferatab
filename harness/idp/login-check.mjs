@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Signs in by hand through the live view of `nosferatab login`, with Playwright's Chromium as the person's own
+// Signs in by hand through the live view of `nosferatab login`, with the pinned Chromium as the person's own
 // browser, and then looks whether an agent's browser with the same profile is signed in. The servers and the
 // made-up account are those of check.py.
 //
@@ -15,6 +15,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
+const { launch } = require('../../tools/pinned.js');
 
 const program = path.resolve(process.argv[2]), pictures = process.argv[3];
 const root = path.resolve('out/login-check');
@@ -22,6 +23,8 @@ rmSync(root, { recursive: true, force: true });
 mkdirSync(root, { recursive: true });
 const env = { ...process.env, NOSFERATAB_HOME: path.join(root, 'vault'), PWD: root };
 let failed = 0;
+// Nothing here takes a minute, so whatever still waits then never ends.
+setTimeout(() => { console.log('FAIL  no end after 5 minutes, see the last line above'); for (const p of running) p.kill('SIGKILL'); process.exit(1) }, 300_000).unref();
 const check = (name, good, detail = '') => {
   console.log((good ? 'ok    ' : 'FAIL  ') + name + (good ? '' : `: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`));
   if (!good) failed++;
@@ -64,7 +67,7 @@ const raw = (port, lines, body = '') => new Promise(answer => {
 const UPGRADE = ['Upgrade: websocket', 'Connection: Upgrade', 'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='];
 
 /** A person's browser with the live view open. */
-const browser = await chromium.launch();
+const browser = await launch();
 const look = async (address, options = {}) => {
   const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, ...options });
   const view = await context.newPage();
