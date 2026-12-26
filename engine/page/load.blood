@@ -20,11 +20,16 @@ priv enum Goal {
     Caller
     /// The page itself, for the sheet of `node`.
     Sheet
+    /// The page itself, for a row of [[Page.imports]]. The sheet or the one around it belongs to `node`.
+    Import { row: u32 }
     /// The page itself, for the face that `nt.text.FaceRequest` numbers.
     Font { face: u32 }
     /// The page itself, for a row of its images.
     Image { row: u32 }
 }
+
+/// `base` and `url` are what [[nt.style.Styles.put_import]] knows a sheet by.
+priv struct ImportAsk { base: str, url: str, depth: u32 }
 
 /// Why parsing stopped.
 @derive(Copy, Eq, Show)
@@ -371,7 +376,7 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
     p.cssom.forget(node)
     p.styles.put_sheet(mut p.names, mut p.ledger, node, text, url, media)
-    note_wanted(mut p)
+    ask_imports(mut p, p.doc.handle(node), 0)
     p.invalidate(.Style)
 }
 
@@ -380,9 +385,48 @@ priv fn drop_sheet(mut p: Page, node: nt.base.NodeId) {
     p.styles.drop_sheet(node)
 }
 
-priv fn note_wanted(mut p: Page) {
+/// Requests what sheets import. `node` is the element that all of it is for, and `depth` how many sheets
+/// lie between.
+priv fn ask_imports(mut p: Page, node: nt.base.NodeRef, depth: u32) {
     for w in p.styles.take_wanted() {
-        p.ledger.note(.Css, .Visual, match w.kind { .Import => "css.import" }, w.owner)
+        if depth >= nt.style.MAX_IMPORTS || is_coming(p, w.base, w.url) { continue }
+        let base = nt.net.Url.parse(w.base, .None) ?? p.base_url.clone()
+        let ask = nt.net.Ask.get(nt.net.Url.parse(w.url, .Some(base.clone())) ?? missing_url(), .Style, p.net_owner, p.url)
+        ask.policy = p.policy
+        if base.is_http() { ask.referrer = .Some(base) }
+        let row = p.imports.len().to_u32()
+        p.imports.push(ImportAsk { base: w.base.clone(), url: w.url.clone(), depth })
+        let id = p.start(move ask)
+        p.pending.push(Pending { id, node, purpose: .Style, goal: .Import { row } })
+    }
+}
+
+priv fn is_coming(p: Page, base: view str, url: view str) -> bool {
+    for x in p.pending {
+        if x.goal is .Import { row } && p.imports[row.to_u64()].url == url && p.imports[row.to_u64()].base == base { return true }
+    }
+    false
+}
+
+priv fn imports_pending(p: Page, node: nt.base.NodeRef) -> bool {
+    for x in p.pending { if x.goal is .Import { .. } && x.node == node { return true } }
+    false
+}
+
+/// An imported sheet is here. One that could not be loaded stays as an empty one, so that nobody asks again.
+priv fn import_arrived(mut p: Page, job: Pending, row: u32, head: Option<nt.net.Head>, body: [u8], ok: bool) {
+    let ImportAsk { base, url, depth } = std.mem.replace(mut p.imports[row.to_u64()], ImportAsk { base: "", url: "", depth: 0 })
+    let (text, from) = if ok && head is .Some(h) { (css_text(mut p, body, h.charset(), nt.dom.ROOT), h.url.clone()) } else { ("", url.clone()) }
+    p.styles.put_import(mut p.names, mut p.ledger, base, url, text, from)
+    ask_imports(mut p, job.node, depth + 1)
+    p.invalidate(.Style)
+    let at = p.importing.find_index({ x => x.0 == job.node })
+    if at is .Some(i) {
+        let all = p.importing[i].1 && ok
+        p.importing[i].1 = all
+        if imports_pending(p, job.node) { return }
+        let _ = p.importing.try_remove(i)
+        tell_sheet(mut p, job.node, all)
     }
 }
 
@@ -573,9 +617,10 @@ pub fn Page.leave(mut p: Page) {
 /// Gives up on the sheet that an element waits for.
 priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
     for x in p.pending {
-        if x.goal == .Sheet && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
+        if x.goal is .Sheet | .Import { .. } && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
     }
-    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == node) })
+    p.pending.retain({ x => !(x.goal is .Sheet | .Import { .. } && x.node.node == node) })
+    p.importing.retain({ x => x.0.node != node })
 }
 
 /// Sends new requests and queues what has arrived, without waiting. Answers whether anything got
@@ -651,6 +696,7 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
             p.invalidate(.Layout)
             return
         }
+        .Import { row } => return import_arrived(mut p, job, row, head, body, ok)
         .Sheet => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
@@ -668,6 +714,10 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
 
 priv fn sheet_done(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, ok: bool) {
     if !ok { drop_sheet(mut p, node) }
+    if imports_pending(p, target) { p.importing.push((target, ok)) } else { tell_sheet(mut p, target, ok) }
+}
+
+priv fn tell_sheet(mut p: Page, target: nt.base.NodeRef, ok: bool) {
     let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
     p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
 }
@@ -753,7 +803,7 @@ pub fn Page.fonts_loading(p: Page) -> bool {
 /// Whether a sheet that scripts must wait for is still loading.
 pub fn Page.sheets_pending(p: Page) -> bool {
     for x in p.pending {
-        if x.goal == .Sheet { return true }
+        if x.goal is .Sheet | .Import { .. } { return true }
     }
     false
 }
