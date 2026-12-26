@@ -58,6 +58,9 @@ function makeCase(seed) {
   const part = depth => { const p = Array.from({ length: roll(3) ? 1 : 2 }, () => simple(depth)); const tag = p.filter(s => s[0] === 'tag').slice(0, 1); return [...tag, ...p.filter(s => s[0] !== 'tag')] }
   const complex = depth => Array.from({ length: roll(3) + (depth ? 0 : 1) || 1 }, (_, i) => [i ? pick([' ', ' ', '>', '+', '~']) : '', part(depth)])
   const list = depth => Array.from({ length: roll(4) ? 1 : 2 }, () => complex(depth))
+  // Those that the browser answers from its lists of names.
+  const named = () => pick([['class', pick(CLASSES)], ['class', pick(CLASSES)], ['tag', pick(TAGS)], ['id', 'i' + roll(4)]])
+  const names = () => Array.from({ length: roll(3) ? 1 : 2 }, () => Array.from({ length: 1 + roll(3) }, (_, i) => [i ? pick([' ', ' ', '>', '+', '~']) : '', [named(), ...(roll(3) ? [] : [['class', pick(CLASSES)]])].sort((a, b) => (b[0] === 'tag') - (a[0] === 'tag'))]))
   // Most rules should match something, and what matches should change.
   const likely = () => pick([() => '.' + pick(CLASSES), () => '.' + pick(CLASSES), () => pick(TAGS), () => `.${pick(CLASSES)} .${pick(CLASSES)}`, () => `.${pick(CLASSES)}${pick(['>', '+', '~', ' '])}*`, () => `*:${pick(['first-child', 'last-child', 'nth-child(2n)', 'empty', 'only-child', 'first-of-type', `not(.${pick(CLASSES)})`, `has(> .${pick(CLASSES)})`, `has(+ *)`, 'disabled', 'checked'])}`, () => `body ${pick(TAGS)}`, () => `[title]`])()
   const selector = () => roll(5) ? likely() : write(list(0))
@@ -93,7 +96,7 @@ function makeCase(seed) {
   ])()
   const steps = []
   for (let i = 0; i < 12; i++) { steps.push(change()); if (roll(2)) steps.push(roll(6) ? ['look', any(), roll(4)] : ['shot']) }
-  return { doc, steps, queries: Array.from({ length: 6 }, () => { const l = list(0); if (roll(8) === 0) l[0] = [['', [['scope']]], ...l[0].map(([c, p], i) => [i ? c : pick([' ', '>', '+', '~']), p])]; return { text: write(l), list: l } }) }
+  return { doc, steps, queries: Array.from({ length: 10 }, (_, i) => { const l = i % 2 ? list(0) : names(); if (roll(8) === 0) l[0] = [['', [['scope']]], ...l[0].map(([c, p], i) => [i ? c : pick([' ', '>', '+', '~']), p])]; return { text: write(l), list: l } }) }
 }
 
 const nth = (a, b) => `${a}n${b < 0 ? b : '+' + b}`
