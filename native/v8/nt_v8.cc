@@ -835,7 +835,16 @@ bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::Re
   rt->frame = f.outer;
   rt->asked = asked;
   for (nt_v8_val v : f.read) drop(rt, v);
-  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) rt->iso->ThrowException(f.thrown);
+  if (!f.thrown.IsEmpty() && !rt->iso->IsExecutionTerminating()) {
+    Local<v8::Context> cx = w->context.Get(rt->iso);
+    Local<v8::Promise::Resolver> d;
+    if (f.promises && v8::Promise::Resolver::New(cx).ToLocal(&d)) {
+      (void)d->Reject(cx, f.thrown);
+      rv->Set(d->GetPromise());
+    } else {
+      rt->iso->ThrowException(f.thrown);
+    }
+  }
   return f.answered;
 }
 
@@ -4957,6 +4966,34 @@ uint64_t nt_v8_roots(nt_v8_rt *rt) { return rt->roots; }
   Frame *f = (rt)->frame;    \
   if (!f || f->number) return; \
   f->answered = true
+void nt_v8_promise(nt_v8_rt *rt) { if (rt->frame) rt->frame->promises = true; }
+static void nt_keep_scroll(v8::Isolate *iso, Local<v8::Context> cx, Local<v8::Promise::Resolver> d, bool was_interrupted) {
+  Local<v8::Object> result = v8::Object::New(iso);
+  (void)result->CreateDataProperty(cx, literal(iso, "interrupted"), v8::Boolean::New(iso, was_interrupted));
+  (void)d->Resolve(cx, result);
+}
+nt_v8_val nt_v8_ret_scroll(nt_v8_rt *rt, int32_t is_there) {
+  Frame *f = rt->frame;
+  if (!f || f->number) return 0;
+  f->answered = true;
+  v8::HandleScope hs(rt->iso);
+  Local<v8::Context> cx = f->world->context.Get(rt->iso);
+  Local<v8::Promise::Resolver> d;
+  if (!v8::Promise::Resolver::New(cx).ToLocal(&d)) return 0;
+  f->rv->Set(d->GetPromise());
+  if (!is_there) return make(rt, d);
+  nt_keep_scroll(rt->iso, cx, d, false);
+  return 0;
+}
+void nt_v8_end_scroll(nt_v8_rt *rt, nt_v8_val promise, int32_t was_interrupted) {
+  Enter e(rt);
+  Local<v8::Promise::Resolver> d = request_of(rt, promise);
+  Local<v8::Context> cx;
+  if (!d.IsEmpty() && d.As<v8::Object>()->GetCreationContext(rt->iso).ToLocal(&cx)) {
+    v8::Context::Scope cs(cx);
+    nt_keep_scroll(rt->iso, cx, d, was_interrupted != 0);
+  }
+}
 void nt_v8_ret_undefined(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetUndefined(); }
 void nt_v8_ret_null(nt_v8_rt *rt) { NT_ANSWER(rt); f->rv->SetNull(); }
 void nt_v8_ret_bool(nt_v8_rt *rt, int32_t b) { NT_ANSWER(rt); f->rv->Set(b != 0); }

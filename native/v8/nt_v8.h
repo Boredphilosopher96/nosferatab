@@ -375,6 +375,11 @@ NT_API void nt_v8_drop(nt_v8_rt *, nt_v8_val);
 NT_API uint64_t nt_v8_roots(nt_v8_rt *);
 
 /* Answers to the innermost host call. They do nothing outside of one. */
+/* The current call answers with a promise from here on, also for what it throws. */
+NT_API void nt_v8_promise(nt_v8_rt *);
+/* A promise of `{interrupted: false}`, kept already or by nt_v8_end_scroll, which drops the handle. 0 for a kept one. */
+NT_API nt_v8_val nt_v8_ret_scroll(nt_v8_rt *, int32_t is_there);
+NT_API void nt_v8_end_scroll(nt_v8_rt *, nt_v8_val promise, int32_t was_interrupted); /* (js) */
 NT_API void nt_v8_ret_undefined(nt_v8_rt *);
 NT_API void nt_v8_ret_null(nt_v8_rt *);
 NT_API void nt_v8_ret_bool(nt_v8_rt *, int32_t);

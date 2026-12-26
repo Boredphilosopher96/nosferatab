@@ -298,6 +298,7 @@ struct Frame {
   std::vector<nt_v8_val> read = {};  // what nt_v8_get handed out, dropped with the frame
   // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
   Local<Value> thrown = {};
+  bool promises = false;  // what is thrown rejects a promise
 };
 struct Key {
   std::string text;
