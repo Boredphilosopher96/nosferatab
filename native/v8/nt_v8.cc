@@ -215,6 +215,7 @@ void wrapper_died(const v8::WeakCallbackInfo<Wrapper> &info) {
   forget(w);
   delete w;
 }
+Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface);
 // The object of a new wrapper: the one that a constructor is making, or a fresh one.
 Local<v8::Object> new_object(World *w, uint32_t iface) {
   Frame *f = w->rt->frame;
@@ -225,7 +226,7 @@ Local<v8::Object> new_object(World *w, uint32_t iface) {
   }
   Local<v8::Object> o;
   if (iface >= w->rt->interfaces.size()) nt_die("no such interface");
-  (void)w->rt->interfaces[iface].tmpl.Get(w->rt->iso)->InstanceTemplate()->NewInstance(w->context.Get(w->rt->iso)).ToLocal(&o);
+  (void)template_of(w->rt, iface)->InstanceTemplate()->NewInstance(w->context.Get(w->rt->iso)).ToLocal(&o);
   return o;
 }
 Wrapper *bind(World *w, Local<v8::Object> o, uint32_t iface, bool is_node, uint32_t id, uint32_t extra) {
@@ -909,6 +910,60 @@ v8::MaybeLocal<v8::Function> dom_exception(World *w) {
   return f.As<v8::Function>();
 }
 // Interfaces appear on the global object the first time that a script asks for them.
+// ---- templates
+
+// The template of an interface, made when a script or a node first needs it. A page touches a few of
+// the hundreds of interfaces, and making them all takes longer than starting V8.
+Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
+  v8::Isolate *iso = rt->iso;
+  Interface &k = rt->interfaces[iface];
+  if (!k.tmpl.IsEmpty()) return k.tmpl.Get(iso);
+  v8::EscapableHandleScope hs(iso);
+  Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::External::New(iso, &k, kMethodTag));
+  Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
+  Local<v8::String> title = literal(iso, k.name);
+  t->SetClassName(title);
+  if (k.parent >= 0) t->Inherit(template_of(rt, size_t(k.parent)));  // parents come first in the table
+  t->ReadOnlyPrototype();
+  t->InstanceTemplate()->SetInternalFieldCount(kFields);
+  proto->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
+  if (k.construct) t->SetLength(int(k.construct->required));
+  std::unordered_map<std::string, std::pair<Local<v8::FunctionTemplate>, Local<v8::FunctionTemplate>>> accessors;
+  for (Method *m : k.members) {
+    Local<v8::String> key = literal(iso, m->name);
+    if (m->kind == NT_V8_CONSTANT) {
+      auto attrs = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete);
+      t->Set(key, v8::Number::New(iso, m->constant), attrs);
+      proto->Set(key, v8::Number::New(iso, m->constant), attrs);
+      continue;
+    }
+    Local<v8::Signature> receiver;
+    if (m->kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, t);
+    Local<v8::FunctionTemplate> f = v8::FunctionTemplate::New(iso, member_called, v8::External::New(iso, m, kMethodTag), receiver, int(m->required), v8::ConstructorBehavior::kThrow);
+    if (m->kind == NT_V8_METHOD) { proto->Set(key, f); continue; }
+    if (m->kind == NT_V8_STATIC) { t->Set(key, f); continue; }
+    // A template keeps only the last definition of a name, so both halves always go together.
+    auto &[get, set] = accessors[m->name];
+    f->SetClassName(literal(iso, (m->kind == NT_V8_GETTER ? "get " : "set ") + m->name));
+    (m->kind == NT_V8_GETTER ? get : set) = f;
+    proto->SetAccessorProperty(key, get, set);
+  }
+  Local<Value> data = v8::Integer::NewFromUnsigned(iso, uint32_t(iface));
+  if (k.traps[NT_V8_INDEX]) {
+    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, data));
+    proto->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
+  }
+  if (k.traps[NT_V8_NAMED] || k.traps[NT_V8_NAMED_SET] || k.traps[NT_V8_NAMED_DELETE] || k.traps[NT_V8_NAMED_KEYS]) {
+    // Ordinary properties (methods, attributes) win over named ones, and symbols never reach the host.
+    auto flags = static_cast<v8::PropertyHandlerFlags>(int(v8::PropertyHandlerFlags::kOnlyInterceptStrings) | int(v8::PropertyHandlerFlags::kNonMasking));
+    t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
+        k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
+        k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, flags));
+  }
+  k.tmpl.Reset(iso, t);
+  return hs.Escape(t);
+}
+
 void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &info) {
   v8::Isolate *iso = info.GetIsolate();
   auto *rt = static_cast<nt_v8_rt *>(iso->GetData(0));
@@ -918,14 +973,15 @@ void interface_wanted(Local<v8::Name>, const v8::PropertyCallbackInfo<Value> &in
   if (i < 0) {
     World *w = world_of(cx);
     if (w && dom_exception(w).ToLocal(&f)) info.GetReturnValue().Set(f);
-  } else if (rt->interfaces[size_t(i)].tmpl.Get(iso)->GetFunction(cx).ToLocal(&f)) {
+  } else if (template_of(rt, size_t(i))->GetFunction(cx).ToLocal(&f)) {
     info.GetReturnValue().Set(f);
   }
 }
 Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   v8::Isolate *iso = rt->iso;
-  Local<v8::ObjectTemplate> t = rt->window < 0 ? v8::ObjectTemplate::New(iso) : rt->interfaces[size_t(rt->window)].tmpl.Get(iso)->InstanceTemplate();
-  if (!rt->worlds.empty() && rt->window >= 0) return t;
+  Local<v8::ObjectTemplate> t = rt->window < 0 ? v8::ObjectTemplate::New(iso) : template_of(rt, size_t(rt->window))->InstanceTemplate();
+  if (rt->has_global && rt->window >= 0) return t;
+  rt->has_global = true;
   bool has_dom_exception = false;
   for (size_t i = 0; i < rt->interfaces.size(); i++) {
     has_dom_exception |= rt->interfaces[i].name == "DOMException";
@@ -934,8 +990,11 @@ Local<v8::ObjectTemplate> global_template(nt_v8_rt *rt) {
   if (!has_dom_exception) t->SetLazyDataProperty(literal(iso, "DOMException"), interface_wanted, v8::Integer::New(iso, -1), v8::DontEnum);
   return t;
 }
-
-Local<v8::External> external(Method &m) { return v8::External::New(m.rt->iso, &m, kMethodTag); }
+Local<v8::Context> new_context(nt_v8_rt *rt) {
+  Local<v8::Context> cx = v8::Context::New(rt->iso, nullptr, global_template(rt));
+  if (cx.IsEmpty()) nt_die("no memory for another world");
+  return cx;
+}
 
 }  // namespace
 
@@ -1089,41 +1148,19 @@ void nt_v8_error(nt_v8_rt *rt, nt_v8_failure *o) { lend_failure(rt, rt->failure,
 
 int32_t nt_v8_interface(nt_v8_rt *rt, const uint8_t *name, size_t len, int32_t parent) {
   if (!rt->worlds.empty() || parent >= int32_t(rt->interfaces.size())) return -1;
-  Enter e(rt);
-  v8::Isolate *iso = rt->iso;
   int32_t id = int32_t(rt->interfaces.size());
   rt->interfaces.emplace_back();
   Interface &k = rt->interfaces.back();
   k.name.assign(reinterpret_cast<const char *>(name), len);
   k.parent = parent;
   if (k.name == "Window") rt->window = id;
-  Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::External::New(iso, &k, kMethodTag));
-  Local<v8::String> title = literal(iso, k.name);
-  t->SetClassName(title);
-  if (parent >= 0) t->Inherit(rt->interfaces[size_t(parent)].tmpl.Get(iso));
-  t->ReadOnlyPrototype();
-  t->InstanceTemplate()->SetInternalFieldCount(kFields);
-  t->PrototypeTemplate()->Set(v8::Symbol::GetToStringTag(iso), title, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum));
-  k.tmpl.Reset(iso, t);
   return id;
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_NAMED_KEYS) return -1;
-  Enter e(rt);
-  v8::Isolate *iso = rt->iso;
-  Interface &k = rt->interfaces[iface];
-  Local<v8::FunctionTemplate> t = k.tmpl.Get(iso);
-  std::string title(reinterpret_cast<const char *>(name), len);
-  Local<v8::String> key = literal(iso, title);
-  if (kind == NT_V8_CONSTANT) {
-    auto attrs = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete);
-    t->Set(key, v8::Number::New(iso, constant), attrs);
-    t->PrototypeTemplate()->Set(key, v8::Number::New(iso, constant), attrs);
-    return 0;
-  }
-  Method m{rt, kind, op, iface, title, {}, 0, false};
+  Method m{rt, kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant};
   bool optional = false;
-  for (size_t i = 0; i < args_len; i++) {
+  for (size_t i = 0; i < args_len && kind != NT_V8_CONSTANT; i++) {
     char c = char(args[i]);
     if (c == '|' && !optional) { optional = true; continue; }
     if (c == '*' && !m.args.empty() && i + 1 == args_len) {
@@ -1136,52 +1173,27 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
     if (!optional) m.required++;
   }
   rt->methods.push_back(std::move(m));
-  Method &kept = rt->methods.back();
-  switch (kind) {
-    case NT_V8_CONSTRUCTOR:
-      k.construct = &kept;
-      t->SetLength(int(kept.required));
-      return 0;
-    case NT_V8_METHOD: case NT_V8_STATIC: case NT_V8_GETTER: case NT_V8_SETTER: {
-      Local<v8::Signature> receiver;
-      if (kind != NT_V8_STATIC) receiver = v8::Signature::New(iso, t);
-      Local<v8::FunctionTemplate> f = v8::FunctionTemplate::New(iso, member_called, external(kept), receiver, int(kept.required), v8::ConstructorBehavior::kThrow);
-      if (kind == NT_V8_METHOD) { t->PrototypeTemplate()->Set(key, f); return 0; }
-      if (kind == NT_V8_STATIC) { t->Set(key, f); return 0; }
-      // A template keeps only the last definition of a name, so both halves always go together.
-      size_t i = 0;
-      while (i < k.accessors.size() && k.accessors[i].name != title) i++;
-      if (i == k.accessors.size()) k.accessors.push_back({title, {}, {}});
-      Accessor &a = k.accessors[i];
-      f->SetClassName(literal(iso, (kind == NT_V8_GETTER ? "get " : "set ") + title));
-      (kind == NT_V8_GETTER ? a.get : a.set).Reset(iso, f);
-      t->PrototypeTemplate()->SetAccessorProperty(key, a.get.Get(iso), a.set.Get(iso));
-      return 0;
-    }
-    default: break;
-  }
-  k.traps[kind] = &kept;
-  Local<Value> data = v8::Integer::NewFromUnsigned(iso, iface);
-  if (kind == NT_V8_INDEX) {
-    t->InstanceTemplate()->SetHandler(v8::IndexedPropertyHandlerConfiguration(index_get, nullptr, nullptr, nullptr, nullptr, data));
-    t->PrototypeTemplate()->SetIntrinsicDataProperty(v8::Symbol::GetIterator(iso), v8::kArrayProto_values, v8::DontEnum);
-    return 0;
-  }
-  // Ordinary properties (methods, attributes) win over named ones, and symbols never reach the host.
-  auto flags = static_cast<v8::PropertyHandlerFlags>(int(v8::PropertyHandlerFlags::kOnlyInterceptStrings) | int(v8::PropertyHandlerFlags::kNonMasking));
-  t->InstanceTemplate()->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      k.traps[NT_V8_NAMED] ? name_get : nullptr, k.traps[NT_V8_NAMED_SET] ? name_set : nullptr, nullptr,
-      k.traps[NT_V8_NAMED_DELETE] ? name_delete : nullptr, k.traps[NT_V8_NAMED_KEYS] ? name_list : nullptr, data, flags));
+  Method *kept = &rt->methods.back();
+  Interface &k = rt->interfaces[iface];
+  if (kind == NT_V8_CONSTRUCTOR) k.construct = kept;
+  else if (kind >= NT_V8_INDEX) k.traps[kind] = kept;
+  else k.members.push_back(kept);
   return 0;
 }
 
 // ---- worlds
 
+int32_t nt_v8_prepare(nt_v8_rt *rt) {
+  if (!rt->spare.IsEmpty()) return 0;
+  Enter e(rt);
+  rt->spare.Reset(rt->iso, new_context(rt));
+  return 1;
+}
 uint32_t nt_v8_world_open(nt_v8_rt *rt, uint32_t group, const uint8_t *name, size_t len) {
   Enter e(rt);
   v8::Isolate *iso = rt->iso;
-  Local<v8::Context> cx = v8::Context::New(iso, nullptr, global_template(rt));
-  if (cx.IsEmpty()) nt_die("no memory for another world");
+  Local<v8::Context> cx = rt->spare.IsEmpty() ? new_context(rt) : rt->spare.Get(iso);
+  rt->spare.Reset();
   uint32_t id = uint32_t(rt->worlds.size());
   rt->worlds.push_back(std::make_unique<World>());
   World *w = rt->worlds.back().get();
