@@ -248,7 +248,7 @@ static void write_request(nt_conn *c, job *j) {
   nt_push(b, j->method, strlen(j->method));
   nt_push(b, *path == '/' ? " " : " /", *path == '/' ? 1 : 2);
   nt_push(b, path, strlen(path));
-  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nAccept-Encoding: deflate, gzip\r\n";
+  static const char version[] = " HTTP/1.1\r\nHost: ", coding[] = "\r\nAccept-Encoding: gzip, deflate\r\n";
   nt_push(b, version, sizeof version - 1);
   nt_push(b, h->origin, strlen(h->origin));
   nt_push(b, coding, sizeof coding - 1);

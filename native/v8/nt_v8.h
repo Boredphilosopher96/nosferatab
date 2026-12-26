@@ -89,6 +89,7 @@ typedef struct {
   nt_v8_val value;
   nt_v8_text message, url, stack;
   uint32_t line, column; /* from 1, or 0 when unknown */
+  uint32_t script, pad; /* V8's number of the script, or 0 */
 } nt_v8_failure;
 /* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
 typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
@@ -360,7 +361,7 @@ NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t 
  * without a session. */
 NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);
 /* Tells every session of the world's group about an exception that nothing caught. */
-NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column);
+NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script);
 
 #ifdef __cplusplus
 }

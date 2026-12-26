@@ -227,7 +227,7 @@ int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, n
   *o = {rt->lent.data(), rt->lent.size()};
   return 1;
 }
-void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column) {
+void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script) {
   Inspector *i = rt->inspector;
   if (!i) return;
   Enter e(rt);
@@ -237,7 +237,10 @@ void nt_v8_inspect_error(nt_v8_rt *rt, uint32_t world, nt_v8_val error, const ui
   Wide text(rt->iso, message, len), from(rt->iso, url, url_len);
   Local<v8::StackTrace> stack = v8::Exception::GetStackTrace(v);
   void *trace = stack.IsEmpty() ? nullptr : v8_inspector__V8Inspector__createStackTrace(i->inspector, *static_cast<const v8::StackTrace *>(raw(stack)));
-  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), view("Uncaught", 8), *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, 0);
+  constexpr std::string_view kRejected = "Uncaught (in promise)";
+  bool rejected = std::string_view(reinterpret_cast<const char *>(message), len).substr(0, kRejected.size()) == kRejected;
+  vi::StringView title = view(kRejected.data(), rejected ? kRejected.size() : 8);
+  v8_inspector__V8Inspector__exceptionThrown(i->inspector, *static_cast<const v8::Context *>(raw(cx)), title, *static_cast<const Value *>(raw(v)), text.text, from.text, line, column, trace, int(script));
 }
 
 // Callbacks of rusty_v8's channel and client.
@@ -263,7 +266,10 @@ void v8_inspector__V8InspectorClient__BASE__runIfWaitingForDebugger(void *, int)
 void v8_inspector__V8InspectorClient__BASE__consoleAPIMessage(void *, int, int, const vi::StringView &, const vi::StringView &, unsigned, unsigned, void *) {}
 void *v8_inspector__V8InspectorClient__BASE__valueSubtype(void *, const void *, const Value *v) {
   nt_v8_node node;
-  return nt_node_of(v, &node) ? v8_inspector__StringBuffer__create(view("node", 4)) : nullptr;
+  if (nt_node_of(v, &node)) return v8_inspector__StringBuffer__create(view("node", 4));
+  Local<Value> l;
+  memcpy(static_cast<void *>(&l), &v, sizeof v);
+  return nt_is_dom_exception(l) ? v8_inspector__StringBuffer__create(view("error", 5)) : nullptr;
 }
 // The inspector ignores the subtype of an object without a description. Chromium's is like `div#id.class`.
 void *v8_inspector__V8InspectorClient__BASE__descriptionForValueSubtype(void *self, const void *, const Value *v) {

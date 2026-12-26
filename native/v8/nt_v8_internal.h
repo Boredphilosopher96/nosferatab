@@ -204,7 +204,7 @@ struct World {
 struct Failure {
   v8::Global<Value> value;
   std::string message, url, stack;
-  uint32_t line = 0, column = 0;
+  uint32_t line = 0, column = 0, script = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
 struct Attributes { std::string type, unknown; };
@@ -464,6 +464,7 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
 }
 // Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
 bool nt_node_of(const Value *v, nt_v8_node *);
+bool nt_is_dom_exception(Local<Value>);
 Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 // Whether a session looks at the page.
