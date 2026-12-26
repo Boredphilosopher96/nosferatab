@@ -107,8 +107,9 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
 - **Never push to a branch that is not your own.** `main` changes only through pull requests.
 - **When `main` is broken,** the queue drops everyone and says so. The thread whose merge broke it posts
   the only fix, at once. Everyone else waits, and does not send a fix of their own.
-- Linux always runs. macOS arm64 runs for changes to `native/`, `.github/`, `workspace.blood` and the
-  Blood installer, for any pull request labeled `macos`, and on `main`. Its runners are scarce, so
+- Linux always runs. macOS arm64 runs for merge trains (branches named `train-N`), for changes to
+  `.github/`, for any pull request labeled `macos`, and on `main`. Its runners are scarce, so a change to
+  `native/` that wants to merge without a train needs that label first, and
   everything else is confirmed on macOS after the merge. A newer push cancels the older run of the
   same pull request, and so does merging or closing it.
 - On `main`, Linux runs after every batch. macOS runs one job at a time, always finishes it, and tests
