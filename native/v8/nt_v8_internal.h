@@ -224,6 +224,9 @@ struct Known {
 };
 
 struct nt_v8_rt {
+  // The getter of `Event.isTrusted`, which every kind of event has as its own.
+  v8::Global<v8::FunctionTemplate> trusted;
+  int trusted_owner = -1;
   std::deque<Known> known;     // the most recent last
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
