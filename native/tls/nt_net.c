@@ -17,6 +17,8 @@
 #define JOIN_MAX (256u << 10)
 /* Downloads pause while this much waits for the engine, and go on at half of it. */
 #define QUEUE_MAX (8u << 20)
+/* An event takes at least this much, so that many tiny chunks from two servers in turn count too. */
+#define EVENT_COST 640u
 /* What Chromium allows for HTTP/1.1. */
 #define HOST_CONNECTIONS 6L
 #define TOTAL_CONNECTIONS 256L
@@ -111,6 +113,8 @@ static char *text(const uint8_t *data, size_t len) {
   return s;
 }
 
+static size_t cost(const event *e) { return e->body.len + EVENT_COST; }
+
 static void event_free(event *e) {
   if (!e) return;
   free(e->body.data);
@@ -131,7 +135,7 @@ static event *emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
   e->key = key;
   e->e.id = (uint32_t)key;
   e->body = body;
-  net->queued += body.len;
+  net->queued += cost(e);
   if (net->last) net->last->next = e;
   else {
     net->first = e;
@@ -422,7 +426,8 @@ static int stream_step(job *j) {
       break;
     }
     if (code != CURLE_OK || n == 0) {
-      finish(j, code);
+      /* This one means that curl has noticed the end and closed the connection already. */
+      finish(j, code == CURLE_UNSUPPORTED_PROTOCOL ? CURLE_RECV_ERROR : code);
       return 0;
     }
     on_body((char *)chunk, 1, n, j);
@@ -687,7 +692,7 @@ static int is_token(const uint8_t *s, size_t len) {
 
 /* Reads the pairs into curl's list. Returns 0 for a header that could smuggle in another one. */
 static int read_headers(job *j, const uint8_t *at, size_t len) {
-  const uint8_t *end = at + len;
+  const uint8_t *end = len ? at + len : at;
   while (at < end) {
     const uint8_t *name = at, *name_end = memchr(at, 0, (size_t)(end - at));
     if (!name_end || !is_token(name, (size_t)(name_end - name))) return 0;
@@ -770,7 +775,7 @@ static void cancel(nt_net *net, uint64_t key, int shift) {
     event *e = *at;
     if (e->key >> shift == key) {
       *at = e->next;
-      net->queued -= e->body.len;
+      net->queued -= cost(e);
       event_free(e);
     } else {
       net->last = e;
@@ -837,7 +842,7 @@ int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event
       for (event *k = net->first; k; k = k->next) net->last = k;
     }
     if (!net->first) set_wake(net, 0);
-    net->queued -= e->body.len;
+    net->queued -= cost(e);
     resume = net->full && net->queued <= QUEUE_MAX / 2;
   }
   pthread_mutex_unlock(&net->lock);
