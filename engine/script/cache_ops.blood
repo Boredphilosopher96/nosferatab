@@ -1,0 +1,264 @@
+/// `caches`: what it asks of the store, and its objects. After Blink's modules/cache_storage/cache.cc and
+/// cache_storage.cc. The store finds entries by address; the rest of the rules is in [[CACHE_SETUP]].
+namespace nt.script
+
+const CACHE_OPEN: u32 = 0x5c00
+const CACHE_HAS: u32 = 0x5c01
+const CACHE_DROP: u32 = 0x5c02
+const CACHE_NAMES: u32 = 0x5c03
+const CACHE_FIND: u32 = 0x5c04
+const CACHE_BODY: u32 = 0x5c05
+const CACHE_PUT: u32 = 0x5c06
+const CACHE_ERASE: u32 = 0x5c07
+/// The function that gives what [[NET_SOURCE]] makes, by its name.
+const NET_PARTS: u32 = 0x5c08
+
+priv fn cache_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__cacheOpen", "S", CACHE_OPEN)
+    m(mut t, "__cacheHas", "S", CACHE_HAS)
+    m(mut t, "__cacheDrop", "S", CACHE_DROP)
+    m(mut t, "__cacheNames", "", CACHE_NAMES)
+    m(mut t, "__cacheFind", "lsb", CACHE_FIND)
+    m(mut t, "__cacheBody", "ll", CACHE_BODY)
+    m(mut t, "__cachePut", "lSSo", CACHE_PUT)
+    m(mut t, "__cacheErase", "ll", CACHE_ERASE)
+    m(mut t, "__net", "", NET_PARTS)
+}
+
+priv fn cache_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    let h = c.host
+    match c.op {
+        NET_PARTS => {
+            let found = h.with_web() { mut w =>
+                for x in w.net_parts { if x.0 == c.world { return Option.Some(x.1) } }
+                .None
+            } ?? .None
+            if found is .Some(f) { Js.ret_value(f) } else { Js.ret_undefined() }
+        }
+        CACHE_OPEN | CACHE_HAS | CACHE_DROP | CACHE_NAMES => {
+            let origin = h.page.with() { mut p =>
+                let _ = p.storage()
+                origin_of(p.url)
+            } ?? "null"
+            if origin == "null" { return Js.throw_dom("SecurityError", "Access to storage is denied because the context is sandboxed and lacks the 'allow-same-origin' flag.") }
+            let name = arg_text(args, 0, text)
+            match c.op {
+                CACHE_OPEN => Js.ret_number((with_store(h, { mut s => s.open_cache(origin, name) }) ?? 0).to_f64())
+                CACHE_HAS => Js.ret_bool(with_store(h, { mut s => s.has_cache(origin, name) }) ?? false)
+                CACHE_DROP => Js.ret_bool(with_store(h, { mut s => s.drop_cache(origin, name) }) ?? false)
+                _ => ret_texts(c, with_store(h, { mut s => s.cache_names(origin) }) ?? [])
+            }
+        }
+        CACHE_FIND => {
+            let url: Option<str> = if arg(args, 1).kind == TEXT { Option.Some(arg_text(args, 1, text).to_owned()) } else { Option.None }
+            let out: Vec<Value> = []
+            for (id, about) in with_store(h, { mut s => s.find_cached(arg_u32(args, 0), url, arg_bool(args, 2)) }) ?? [] {
+                out.push(Js.number(id.to_f64()))
+                out.push(Js.text(about))
+            }
+            ret_values(c, out)
+        }
+        CACHE_BODY => ret_own(Js.bytes(c.world, with_store(h, { mut s => s.cached_body(arg_u32(args, 0), arg_u32(args, 1)) }) ?? []))
+        CACHE_PUT => {
+            let body = bytes_of(args, 3)
+            Js.ret_bool(with_store(h, { mut s => s.put_cached(arg_u32(args, 0), arg_text(args, 1, text), arg_text(args, 2, text), std.mem.take(mut body)) }) ?? false)
+        }
+        CACHE_ERASE => Js.ret_bool(with_store(h, { mut s => s.erase_cached(arg_u32(args, 0), arg_u32(args, 1)) }) ?? false)
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+pub const CACHE_SETUP: str = r#"inside => {
+  const secret = {}, net = inside.__net(), { states, answer, takeAll, headerList } = net('inner'), send = net('fetch');
+  const [openCache, hasCache, dropCache, namesOf, find, bodyOf, putEntry, erase, later] =
+    ['__cacheOpen', '__cacheHas', '__cacheDrop', '__cacheNames', '__cacheFind', '__cacheBody', '__cachePut', '__cacheErase', '__dbLater'].map(name => inside[name].bind(inside));
+  const Request = net('Request'), Response = net('Response'), Headers = net('Headers');
+  // Each step is a task, so steps run in the order in which scripts asked for them.
+  const turn = () => new Promise(resolve => later(resolve));
+  const only = (given, name) => { if (given !== secret) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+  const bare = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
+  const text = v => `${v}`.toWellFormed();
+  const rules = (options, type) => {
+    if (options === undefined || options === null) return {};
+    if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`The provided value is not of type '${type}'.`);
+    const { ignoreMethod, ignoreSearch, ignoreVary } = options;
+    return { ignoreMethod: !!ignoreMethod, ignoreSearch: !!ignoreSearch, ignoreVary: !!ignoreVary };
+  };
+  const requestOf = input => {
+    if (input instanceof Request) return states.get(input);
+    const r = new Request(input);
+    return states.get(r);
+  };
+  const usable = r => {
+    const scheme = r.url.slice(0, r.url.indexOf(':'));
+    if (scheme !== 'http' && scheme !== 'https') throw new TypeError(`Request scheme '${scheme}' is unsupported`);
+    if (r.method !== 'GET') throw new TypeError(`Request method '${r.method}' is unsupported`);
+    return r;
+  };
+  const pairs = list => { const all = list.split('\0'), out = []; for (let i = 0; i + 1 < all.length; i += 2) out.push([all[i], all[i + 1]]); return out; };
+  // The headers that the server sent, also where scripts may not see them.
+  const sentBy = a => new Headers(pairs((a.veiled ?? a).raw ?? a.headers));
+  const varies = a => (sentBy(a).get('vary') ?? '').split(',').map(n => n.trim()).filter(n => n);
+  const suits = (r, kept) => {
+    const names = varies(kept.answer);
+    if (!names.length) return true;
+    const old = new Headers(kept.headers);
+    return names.every(n => n !== '*' && r.headers.get(n) === old.get(n));
+  };
+  const matching = (cache, r, how) => {
+    if (r && r.method !== 'GET' && !how.ignoreMethod) return [];
+    const out = [], all = find(cache, r ? bare(r.url) : null, !!how.ignoreSearch);
+    for (let i = 0; i < all.length; i += 2) {
+      const kept = JSON.parse(all[i + 1]);
+      if (!r || how.ignoreVary || suits(r, kept)) out.push({ id: all[i], kept });
+    }
+    return out;
+  };
+  const revive = (cache, { id, kept }) => {
+    const a = kept.answer, body = a.hasBody ? { bytes: bodyOf(cache, id), type: null } : null;
+    const r = answer(a.type, a.url, a.status, a.statusText, new Headers(pairs(a.headers)), null, a.redirected), s = states.get(r);
+    s.raw = a.raw;
+    if (a.veiled) s.veiled = { ...a.veiled, body }; else s.body = body;
+    return r;
+  };
+  const describe = (request, s) => {
+    const { type, url, status, statusText, redirected, raw } = s, v = s.veiled;
+    return JSON.stringify({ url: request.url, headers: [...request.headers], answer: {
+      type, url, status, statusText, redirected, raw, headers: headerList(s.headers), hasBody: !!(v ?? s).body,
+      veiled: v && { status: v.status, statusText: v.statusText, raw: v.raw },
+    } });
+  };
+  const check = response => {
+    const s = states.get(response);
+    if (varies({ headers: headerList(s.headers), raw: s.raw, veiled: s.veiled }).includes('*')) throw new TypeError('Vary header contains *');
+    if ((s.veiled ?? s).status === 206) throw new TypeError('Partial response (status code 206) is unsupported');
+    if (response.bodyUsed || s.body?.stream?.locked) throw new TypeError('Response body is already used');
+    return s;
+  };
+  const keep = (cache, request, about, bytes) => {
+    if (!putEntry(cache, bare(request.url), about, bytes)) throw new DOMException('Quota exceeded.', 'QuotaExceededError');
+  };
+
+  const addTo = async (id, requests) => {
+    requests.forEach(usable);
+    const stop = new AbortController();
+    try {
+      const got = await Promise.all(requests.map(async r => {
+        const { signal } = r;
+        if (signal.aborted) throw signal.reason;
+        signal.addEventListener('abort', () => stop.abort(signal.reason), { once: true });
+        const init = new Request(r.url, { headers: r.headers, signal: stop.signal });
+        Object.assign(states.get(init), { mode: r.mode, credentials: r.credentials, cache: r.cache, redirect: r.redirect, referrer: r.referrer, referrerPolicy: r.referrerPolicy });
+        const response = await send(init);
+        const s = check(response), { status } = s.veiled ?? s;
+        if (status < 200 || status > 299) throw new TypeError('Request failed');
+        return [r, describe(r, s), await takeAll(s)];
+      }));
+      const seen = new Set();
+      for (const [r] of got) {
+        const url = bare(r.url);
+        if (seen.has(url)) throw new DOMException(`Cache.addAll(): duplicate requests (${url})`, 'InvalidStateError');
+        seen.add(url);
+      }
+      await turn();
+      for (const [r, about, bytes] of got) keep(id, r, about, bytes);
+    } catch (e) {
+      stop.abort();
+      throw e;
+    }
+  };
+
+  const idOf = new WeakMap();
+  class Cache {
+    constructor(given, id) { only(given, 'Cache'); idOf.set(this, id); }
+    async match(request, options) {
+      const r = requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
+      await turn();
+      const first = matching(id, r, how)[0];
+      return first && revive(id, first);
+    }
+    async matchAll(request, options) {
+      const r = request === undefined ? null : requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
+      await turn();
+      return matching(id, r, how).map(x => revive(id, x));
+    }
+    async add(request) { await addTo(idOf.get(this), [requestOf(request)]); }
+    async addAll(requests) {
+      if (requests === null || typeof requests !== 'object' || typeof requests[Symbol.iterator] !== 'function') throw new TypeError('The provided value cannot be converted to a sequence.');
+      await addTo(idOf.get(this), [...requests].map(requestOf));
+    }
+    async put(request, response) {
+      if (!(response instanceof Response)) throw new TypeError("parameter 2 is not of type 'Response'.");
+      const r = usable(requestOf(request)), s = check(response), about = describe(r, s), id = idOf.get(this);
+      let bytes;
+      try { bytes = await takeAll(s); } catch { throw new DOMException('Cache.put() encountered a network error', 'NetworkError'); }
+      await turn();
+      keep(id, r, about, bytes);
+    }
+    async delete(request, options) {
+      const r = requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
+      await turn();
+      const found = matching(id, r, how);
+      for (const x of found) erase(id, x.id);
+      return found.length > 0;
+    }
+    async keys(request, options) {
+      const r = request === undefined ? null : requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
+      await turn();
+      return matching(id, r, how).map(({ kept }) => {
+        const k = new Request(kept.url, { headers: kept.headers });
+        Object.assign(states.get(k), { mode: 'no-cors', credentials: 'omit', referrer: '' });
+        return k;
+      });
+    }
+  }
+  class CacheStorage {
+    #own = true;
+    constructor(given) { only(given, 'CacheStorage'); }
+    static isOwn(v) { return typeof v === 'object' && v !== null && #own in v; }
+    async open(name) { name = text(name); await turn(); return new Cache(secret, openCache(name)); }
+    async has(name) { name = text(name); await turn(); return hasCache(name); }
+    async delete(name) { name = text(name); await turn(); return dropCache(name); }
+    async keys() { await turn(); return namesOf(); }
+    async match(request, options) {
+      const r = requestOf(request), how = rules(options, 'MultiCacheQueryOptions'), name = options?.cacheName;
+      const only = name === undefined ? null : text(name);
+      await turn();
+      for (const each of only === null ? namesOf() : hasCache(only) ? [only] : []) {
+        const id = openCache(each), first = matching(id, r, how)[0];
+        if (first) return revive(id, first);
+      }
+    }
+  }
+  const { isOwn } = CacheStorage;
+  delete CacheStorage.isOwn;
+
+  // A method checks its object and the count of its arguments, and names itself in what goes wrong.
+  const least = { match: 1, matchAll: 0, add: 1, addAll: 1, put: 2, delete: 1, keys: 0, open: 1, has: 1 };
+  for (const [type, isIt] of [[Cache, v => idOf.has(v)], [CacheStorage, isOwn]]) {
+    const { name, prototype } = type;
+    for (const method of Object.getOwnPropertyNames(prototype).filter(n => n !== 'constructor').sort()) {
+      const run = prototype[method], count = least[method], what = `Failed to execute '${method}' on '${name}': `;
+      delete prototype[method];
+      const f = { async [method](...args) {
+        try {
+          if (!isIt(this)) throw new TypeError('Illegal invocation');
+          if (args.length < count) throw new TypeError(`${count} argument${count > 1 ? 's' : ''} required, but only ${args.length} present.`);
+          return await Reflect.apply(run, this, args);
+        } catch (e) {
+          if (e instanceof TypeError) throw new TypeError(what + e.message.replace(/^Failed to (execute|construct) '\w+'( on '\w+')?: /, ''));
+          if (e instanceof DOMException && e.name !== 'AbortError') throw new DOMException(what + e.message, e.name);
+          throw e;
+        }
+      } }[method];
+      Object.defineProperty(f, 'length', { value: count, configurable: true });
+      Object.defineProperty(prototype, method, { value: f, writable: true, enumerable: true, configurable: true });
+    }
+    Object.defineProperty(type, 'length', { value: 0, configurable: true });
+    Object.defineProperty(prototype, Symbol.toStringTag, { value: name, configurable: true });
+    Object.defineProperty(globalThis, name, { value: type, writable: true, configurable: true, enumerable: false });
+  }
+  const storage = new CacheStorage(secret), own = { get caches() { return storage; } };
+  const holder = typeof WorkerGlobalScope === 'undefined' ? globalThis : WorkerGlobalScope.prototype;
+  Object.defineProperty(holder, 'caches', Object.getOwnPropertyDescriptor(own, 'caches'));
+}"#
