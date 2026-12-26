@@ -8,7 +8,7 @@ It aims to render what Chromium renders. It is not built for scraping.
 
 **Status: early development.** Only `nosferatab --version` works today.
 
-- Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only.
+- Target: Apple silicon Macs, macOS 15 or later. Linux x86-64 is used for development and tests only. Other chips and systems come later.
 - Design: [docs/architecture.md](docs/architecture.md)
 - Build order: [docs/work-packages.md](docs/work-packages.md)
 - Contributing, for people and agents: [AGENTS.md](AGENTS.md)
@@ -18,7 +18,7 @@ tools/install-blood.sh                 # Blood 0.0.23 into ~/.local/blood, check
 export PATH="$HOME/.local/blood:$PATH"
 blood pkg fetch                        # dependencies pinned in package.lock
 blood check && blood test
-blood build nosferatab.main -o out/nosferatab && out/nosferatab --version
+tools/build.sh && out/nosferatab --version   # what is shipped: a crash ends one page, not the process
 ```
 
 MIT licensed.
