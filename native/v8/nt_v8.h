@@ -75,6 +75,8 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
  * argument after the function's own is the group of that window. Without one the host throws what
  * strangers get. */
 #define NT_V8_STAND_IN 0x5f54u
+// Answers the address that a module specifier, the second argument, has for the module at the first.
+#define NT_V8_RESOLVE 0x5c05u
 // The name with which a worker's world opens. No page or driver can give it.
 #define NT_V8_WORKER "\x01worker"
 /* The short way for what scripts do most, setting one property of a node's inline style: by its JavaScript name, or by
@@ -228,6 +230,9 @@ NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, si
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
 NT_API int32_t nt_v8_incumbent(nt_v8_rt *, int32_t first, nt_v8_page *);
+/* What `import()` in the script that is compiled next passes on, behind a zero byte after its referrer. */
+NT_API void nt_v8_terms(nt_v8_rt *, const uint8_t *text, size_t len);
+NT_API void nt_v8_running_terms(nt_v8_rt *, nt_v8_text *);
 // The page and world whose ids name this object of ours, and what it is there. 0 for anything else, and
 // while no pages share their objects.
 NT_API int32_t nt_v8_home(nt_v8_rt *, nt_v8_val, nt_v8_page *page, uint32_t *world, nt_v8_arg *);
