@@ -42,8 +42,7 @@ struct Wrapper : Identity {
   // Its neighbors in the ring of its tree. The wrapper's own field holds `next` too, for V8 to follow.
   Wrapper *next = this, *prev = this;
 };
-// Memory for wrappers, in blocks that are used again but not returned before the runtime ends. A page
-// can make and drop them by the hundred thousand.
+// Memory for wrappers. A page can make and drop them by the hundred thousand.
 class WrapperPool {
  public:
   void *take() {
@@ -53,16 +52,33 @@ class WrapperPool {
     return c;
   }
   void give(void *at) { free_ = new (at) Cell{free_}; }
+  // Returns the blocks in which nothing is left. Takes a look at every free cell.
+  void trim() {
+    std::sort(blocks_.begin(), blocks_.end(), [](const Block &a, const Block &b) { return std::less<Cell *>()(a.cells.get(), b.cells.get()); });
+    auto block_of = [&](Cell *c) -> Block & {
+      return *--std::upper_bound(blocks_.begin(), blocks_.end(), c, [](Cell *at, const Block &b) { return std::less<Cell *>()(at, b.cells.get()); });
+    };
+    for (Block &b : blocks_) b.unused = 0;
+    for (Cell *c = free_; c; c = c->next) block_of(c).unused++;
+    Cell *all = std::exchange(free_, nullptr);
+    while (all) {
+      Cell *c = std::exchange(all, all->next);
+      Block &b = block_of(c);
+      if (b.unused < b.size) give(c);
+    }
+    std::erase_if(blocks_, [](const Block &b) { return b.unused == b.size; });
+  }
 
  private:
   union Cell { Cell *next; alignas(Wrapper) char room[sizeof(Wrapper)]; };
   void grow() {
     size_t n = blocks_.size() < 6 ? size_t(64) << blocks_.size() : 4096;
-    blocks_.emplace_back(new Cell[n]);
-    for (size_t i = n; i--;) give(&blocks_.back()[i]);
+    blocks_.push_back({std::unique_ptr<Cell[]>(new Cell[n]), n, 0});
+    for (size_t i = n; i--;) give(&blocks_.back().cells[i]);
   }
+  struct Block { std::unique_ptr<Cell[]> cells; size_t size, unused; };
   Cell *free_ = nullptr;
-  std::vector<std::unique_ptr<Cell[]>> blocks_;
+  std::vector<Block> blocks_;
 };
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
@@ -207,6 +223,7 @@ struct nt_v8_rt {
   WrapperPool wrappers;
   std::vector<Identity *> identities{nullptr};
   std::vector<uint32_t> free_identities;
+  size_t ended = 0;  // wrappers that went since the last give_back
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
