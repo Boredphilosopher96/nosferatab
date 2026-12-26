@@ -1,0 +1,90 @@
+name: v8
+# Builds V8 the way Chrome does and publishes it as a release, from which native/deps/lock.txt takes
+# it. rusty_v8 has the sources and the build scripts; its own binaries lack the profile of built-in
+# functions, the settings of official builds and typed arrays inside the heap. To build another one,
+# change `RELEASE` and push to the branch build-v8.
+on:
+  push:
+    branches: [build-v8]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  RUSTY_V8: f7258fb721d8c52a96ea366a94f67c17c846fbfe # v158.1.0
+  RELEASE: v8-15.8.62.23-1
+  PROFILE: https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/15.8.62.23/x64.profile
+  PROFILE_SHA256: f3bd8a7f4f6422b493fd93bace0a012ea295d0e958b6ade4995a2412485efcab
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: denoland/rusty_v8
+          ref: ${{ env.RUSTY_V8 }}
+          persist-credentials: false
+      - run: ./tools/clone_submodules.sh
+      - name: Get Chrome's profile of the built-in functions
+        run: |
+          mkdir -p v8/tools/builtins-pgo/profiles
+          curl -fsSL --retry 4 -o v8/tools/builtins-pgo/profiles/x64.profile "$PROFILE"
+          echo "$PROFILE_SHA256  v8/tools/builtins-pgo/profiles/x64.profile" | shasum -a 256 -c
+      - if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          V8_FROM_SOURCE: "1"
+          # An official build would ask for Chrome's own profile and for link-time optimization, whose
+          # objects only Chrome's linker reads. The rest is what Chrome has and rusty_v8 changes.
+          GN_ARGS: >-
+            is_official_build=true chrome_pgo_phase=0 use_thin_lto=false is_cfi=false symbol_level=0
+            v8_enable_builtins_optimization=true v8_typed_array_max_size_in_heap=64
+            v8_enable_javascript_promise_hooks=false v8_promise_internal_field_count=0
+            v8_enable_private_mapping_fork_optimization=false v8_use_default_hasher_secret=true
+        run: |
+          lib=target/${{ matrix.target }}/release/gn_out/obj/librusty_v8.a
+          # After the library come Rust bindings, which nobody needs here and which want a libclang.
+          cargo build -vv --locked --release --target ${{ matrix.target }} --features v8_enable_sandbox 2>&1 | tee build.log | grep -vE '^\[v8 [^]]*\] \[[0-9]+/' || test -f "$lib"
+          mkdir out
+          gzip -9c "$lib" > "out/v8-${{ matrix.target }}.a.gz"
+          cp target/${{ matrix.target }}/release/gn_out/args.gn "out/v8-${{ matrix.target }}.gn"
+          grep -ciE 'profile data|rejected' build.log || true
+          (cd out && shasum -a 256 ./*)
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: log-${{ matrix.target }}
+          path: build.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: v8-${{ matrix.target }}
+          path: out
+  # Each platform is published as soon as it is there, by a job that runs no code from elsewhere.
+  publish:
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: v8-*
+          merge-multiple: true
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd out && sha256sum ./* | tee sums.txt)
+          gh release create "$RELEASE" --prerelease --target "$GITHUB_SHA" --title "$RELEASE" \
+            --notes "V8 for native/deps/build.sh, built by .github/workflows/v8.yml from denoland/rusty_v8 $RUSTY_V8." out/*
