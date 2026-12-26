@@ -10,6 +10,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -57,9 +58,13 @@ namespace {
 
 // ---- fonts
 
+using Position = std::vector<SkFontArguments::VariationPosition::Coordinate>;
 struct Font {
   sk_sp<SkTypeface> face;
   bool bold, slanted;  // drawn by Skia, because the family has no such face
+  // A font that was moved along its axes has these in the table instead of a face.
+  uint32_t base = 0;
+  Position at = {};
 };
 
 SkFontMgr *system_fonts() {
@@ -186,18 +191,59 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
 }
 #endif
 // Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers.
-using Position = std::vector<SkFontArguments::VariationPosition::Coordinate>;
-sk_sp<SkTypeface> moved(uint32_t font, const Font &f, const Position &at) {
-  std::string key(reinterpret_cast<const char *>(&font), sizeof font);
+uint32_t moved(uint32_t base, Position at, bool bold, bool slanted) {
+  std::string key(reinterpret_cast<const char *>(&base), sizeof base);
+  key += char(bold << 1 | int(slanted));
   key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
   static std::mutex lock;
-  static auto *known = new std::unordered_map<std::string, sk_sp<SkTypeface>>;
+  static auto *known = new std::unordered_map<std::string, uint32_t>;
   std::lock_guard l(lock);
-  sk_sp<SkTypeface> &face = (*known)[key];
-  if (!face) face = f.face->makeClone(SkFontArguments().setVariationDesignPosition({at.data(), int(at.size())}));
-  if (!face) face = f.face;
-  return face;
+  uint32_t &id = (*known)[key];
+  if (!id) id = fonts().add({nullptr, bold, slanted, base, std::move(at)});
+  return id;
 }
+// The font with this number, or null. An animation can move a font along its axes without end, so only
+// this many of the typefaces stay, and others are made again.
+constexpr size_t kMostMoved = 256;
+std::shared_ptr<const Font> font_of(uint32_t id) {
+  thread_local uint32_t last = 0;
+  thread_local std::shared_ptr<const Font> last_font;
+  if (id && id == last) return last_font;
+  auto f = fonts().get(id);
+  if (!f || f->face) return f;
+  struct Moved { std::shared_ptr<const Font> font; uint64_t used; };
+  static std::mutex lock;
+  static auto *made = new std::unordered_map<uint32_t, Moved>;
+  static uint64_t now = 0;
+  std::shared_ptr<const Font> r;
+  {
+    std::lock_guard l(lock);
+    if (auto m = made->find(id); m != made->end()) {
+      m->second.used = ++now;
+      r = m->second.font;
+    }
+  }
+  if (!r) {
+    auto base = fonts().get(f->base);
+    if (!base || !base->face) return nullptr;
+    sk_sp<SkTypeface> face = base->face->makeClone(SkFontArguments().setVariationDesignPosition({f->at.data(), int(f->at.size())}));
+    std::lock_guard l(lock);
+    Moved &m = (*made)[id];
+    if (!m.font) m.font = std::make_shared<const Font>(Font{face ? std::move(face) : base->face, f->bold, f->slanted, f->base, f->at});
+    m.used = ++now;
+    r = m.font;
+    if (made->size() > kMostMoved) {
+      auto oldest = made->begin();
+      for (auto i = made->begin(); i != made->end(); ++i) if (i->second.used < oldest->second.used) oldest = i;
+      made->erase(oldest);
+    }
+  }
+  last = id;
+  last_font = r;
+  return r;
+}
+// The same font, drawn bolder or slanted.
+uint32_t styled(const Font &f, bool bold, bool slanted) { return f.base ? moved(f.base, f.at, bold, slanted) : number_of(f.face, bold, slanted); }
 // The system takes milliseconds to answer, so every answer is kept, also the ones that say no.
 uint32_t match(const std::string &family, uint32_t weight, float stretch, uint32_t slant) {
   static std::shared_mutex lock;
@@ -230,9 +276,14 @@ struct Early {
 Early &early() { static auto *e = new Early; return *e; }
 // The files of web fonts with the faces made from them. Faces last as long as the process.
 struct WebFonts {
+  struct Row { sk_sp<SkData> served; uint32_t font; size_t bytes; };
   std::mutex lock;
-  std::vector<std::pair<sk_sp<SkData>, uint32_t>> rows;
+  std::unordered_multimap<size_t, Row> rows;  // by the hash of the file
+  size_t all = 0;
+  static size_t hash(const uint8_t *file, size_t n) { return std::hash<std::string_view>()({reinterpret_cast<const char *>(file), n}); }
 };
+// A process that was given this much takes no more.
+constexpr size_t kMostWebFonts = size_t(1) << 30;
 WebFonts &web_fonts() { static auto *w = new WebFonts; return *w; }
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
@@ -509,13 +560,13 @@ const Glyphs &glyphs_at(const uint8_t *p, size_t i, size_t n) {
   return g;
 }
 void draw_glyphs(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
+  auto f = font_of(word(p, 0));
   const Glyphs &g = glyphs_at(p, 3, n);
   if (f && !g.ids.empty()) canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {0, 0}, sized(*f, number(p, 1)), ink(word(p, 2)));
 }
 // As TextPainter::ClipDecorationLine: a line leaves room around the glyphs that it crosses.
 void clip_ink(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
+  auto f = font_of(word(p, 0));
   const Glyphs &g = glyphs_at(p, 5, n);
   if (!f || g.ids.empty()) return;
   float top = number(p, 2), bottom = number(p, 3), reach = number(p, 4);
@@ -530,7 +581,7 @@ SkPaint shadow(uint32_t rgba, float sigma, SkPaint (*base)(uint32_t) = fill) {
   return p;
 }
 void draw_glyph_shadow(SkCanvas &canvas, const uint8_t *p, size_t n) {
-  auto f = fonts().get(word(p, 0));
+  auto f = font_of(word(p, 0));
   const Glyphs &g = glyphs_at(p, 6, n);
   if (f && !g.ids.empty())
     canvas.drawGlyphs({g.ids.data(), g.ids.size()}, {g.at.data(), g.at.size()}, {number(p, 3), number(p, 4)}, sized(*f, number(p, 1)), shadow(word(p, 2), number(p, 5), ink));
@@ -944,7 +995,7 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
 }  // namespace
 
 bool nt_sk_glyph_font(uint32_t font, float size, SkFont *out) {
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (f) *out = sized(*f, size);
   return f != nullptr;
 }
@@ -1017,26 +1068,39 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
     if (f && f->unicharToGlyph(SkUnichar(cp))) return number_of(std::move(f), false, false);
   }
   SkString name, tag = string(locale, locale_len);
-  if (auto b = fonts().get(base)) b->face->getFamilyName(&name);
+  if (auto b = font_of(base)) b->face->getFamilyName(&name);
   const char *tags[] = {tag.c_str()};
   return with_style(system_fonts()->matchFamilyStyleCharacter(name.isEmpty() ? nullptr : name.c_str(), want, tags, locale_len ? 1 : 0, SkUnichar(cp)), weight, slant);
 }
 uint32_t nt_sk_font_known(const uint8_t *file, size_t n) {
   WebFonts &w = web_fonts();
+  size_t hash = WebFonts::hash(file, n);
   std::lock_guard l(w.lock);
-  for (const auto &[bytes, id] : w.rows) if (bytes->size() == n && !memcmp(bytes->data(), file, n)) return id;
+  auto [from, to] = w.rows.equal_range(hash);
+  for (auto r = from; r != to; ++r) if (r->second.served->size() == n && !memcmp(r->second.served->data(), file, n)) return r->second.font;
   return 0;
 }
 uint32_t nt_sk_font_add(const uint8_t *file, size_t n, const uint8_t *plain, size_t plain_len) {
-  sk_sp<SkData> served = SkData::MakeWithCopy(file, n);
+  if (uint32_t font = nt_sk_font_known(file, n)) return font;
+  WebFonts &w = web_fonts();
   bool same = file == plain && n == plain_len;
-  uint32_t id = number_of(system_fonts()->makeFromData(same ? served : SkData::MakeWithCopy(plain, plain_len)), false, false);
-  if (id) {
-    WebFonts &w = web_fonts();
+  size_t bytes = same ? n : n + plain_len, hash = WebFonts::hash(file, n);
+  {
     std::lock_guard l(w.lock);
-    w.rows.emplace_back(std::move(served), id);
+    if (bytes > kMostWebFonts - w.all) return 0;
   }
-  return id;
+  sk_sp<SkData> served = SkData::MakeWithCopy(file, n);
+  uint32_t font = number_of(system_fonts()->makeFromData(same ? served : SkData::MakeWithCopy(plain, plain_len)), false, false);
+  if (font) {
+    std::lock_guard l(w.lock);
+    w.rows.emplace(hash, WebFonts::Row{std::move(served), font, bytes});
+    w.all += bytes;
+  }
+  return font;
+}
+uint32_t nt_sk_font_base(uint32_t font) {
+  auto f = fonts().get(font);
+  return f && f->base ? f->base : font;
 }
 uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
 #ifdef __APPLE__
@@ -1060,14 +1124,14 @@ uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
 #endif
 }
 uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n) {
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (!f) return 0;
   using Axis = SkFontParameters::Variation::Axis;
   bool bold = flags & NT_SK_EMBOLDEN, slanted = flags & NT_SK_SKEW;
   int count = f->face->getVariationDesignParameters({});
   std::vector<Axis> axes(size_t(std::max(count, 0)));
   if (!axes.empty()) axes.resize(size_t(std::clamp(f->face->getVariationDesignParameters(axes), 0, count)));
-  if (axes.empty()) return number_of(f->face, bold, slanted);
+  if (axes.empty()) return styled(*f, bold, slanted);
   // The first of each, as in GetTypefaceAxes.
   auto find = [&](SkFourByteTag tag) -> const Axis * {
     for (const Axis &a : axes) if (a.tag == tag) return &a;
@@ -1105,16 +1169,16 @@ uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope
     auto same = std::find_if(at.begin(), at.end(), [&](const auto &c) { return c.axis == settings[i].tag; });
     if (same == at.end()) at.push_back({settings[i].tag, settings[i].value}); else same->value = settings[i].value;
   }
-  return number_of(moved(font, *f, at), bold, slanted);
+  return moved(f->base ? f->base : font, std::move(at), bold, slanted);
 }
 uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n) {
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (!f) return 0;
   // FontPlatformDataFromCTFont in font_platform_data_mac.mm.
   bool bold = f->bold && !(flags & NT_SK_NO_EMBOLDEN), slanted = f->slanted && !(flags & NT_SK_NO_SKEW);
   int count = f->face->getVariationDesignPosition({});
   Position at(size_t(std::max(count, 0)));
-  if (at.empty() || f->face->getVariationDesignPosition(at) != count) return number_of(f->face, bold, slanted);
+  if (at.empty() || f->face->getVariationDesignPosition(at) != count) return styled(*f, bold, slanted);
   std::vector<SkFontParameters::Variation::Axis> axes(size_t(std::max(f->face->getVariationDesignParameters({}), 0)));
   if (!axes.empty()) f->face->getVariationDesignParameters(axes);
   bool changed = false;
@@ -1127,15 +1191,15 @@ uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_
     if (c.axis == SkSetFourByteTag('o', 'p', 's', 'z') && flags & NT_SK_OPTICAL) set(c, optical);
     for (size_t i = 0; i < n; i++) if (settings[i].tag == c.axis) set(c, settings[i].value);
   }
-  return number_of(changed ? moved(font, *f, at) : f->face, bold, slanted);
+  return changed ? moved(f->base ? f->base : font, std::move(at), bold, slanted) : styled(*f, bold, slanted);
 }
 uint32_t nt_sk_font_glyph(uint32_t font, uint32_t cp) {
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   return f && cp <= 0x10ffff ? f->face->unicharToGlyph(SkUnichar(cp)) : 0;
 }
 void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
   *o = {};
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (!f) return;
   SkFontMetrics m;
   SkFont s = sized(*f, size);
@@ -1158,23 +1222,23 @@ void nt_sk_font_metrics(uint32_t font, float size, nt_sk_metrics *o) {
         all > 0 ? up / all : 0};
 }
 void nt_sk_font_advances(uint32_t font, float size, const uint16_t *g, size_t n, float *o) {
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (f && n) sized(*f, size).getWidths({g, n}, {o, n}); else std::fill_n(o, n, 0.f);
 }
 void nt_sk_font_bounds(uint32_t font, float size, const uint16_t *g, size_t n, nt_sk_rect *o) {
   static_assert(sizeof(nt_sk_rect) == sizeof(SkRect));
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (f && n) sized(*f, size).getWidthsBounds({g, n}, {}, {reinterpret_cast<SkRect *>(o), n}, nullptr); else std::fill_n(o, n, nt_sk_rect{});
 }
 size_t nt_sk_font_axes(uint32_t font, nt_sk_axis *o, size_t cap) {
   using Axis = SkFontArguments::VariationPosition::Coordinate;
   static_assert(sizeof(nt_sk_axis) == sizeof(Axis));
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   int n = f ? f->face->getVariationDesignPosition({reinterpret_cast<Axis *>(o), cap}) : 0;
   return n > 0 && size_t(n) <= cap ? size_t(n) : 0;
 }
 size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *o, size_t cap) {
-  auto f = fonts().get(font);
+  auto f = font_of(font);
   if (!f) return 0;
   size_t n = f->face->getTableSize(tag);
   if (cap) f->face->getTableData(tag, 0, std::min(n, cap), o);

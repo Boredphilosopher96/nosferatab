@@ -91,8 +91,10 @@ hb_font_funcs_t *funcs(bool own_advances) {
   return own_advances ? font : skia;
 }
 
-// One face per font, which also caches the shaping plans.
+// One face per font, which also caches the shaping plans. It holds copies of tables, and a page can animate
+// a font along its axes, so all positions share one.
 hb_face_t *face_of(uint32_t font) {
+  font = nt_sk_font_base(font);
   static std::mutex lock;
   static auto *all = new std::unordered_map<uint32_t, hb_face_t *>;
   std::lock_guard l(lock);

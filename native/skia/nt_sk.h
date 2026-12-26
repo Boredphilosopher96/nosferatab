@@ -36,6 +36,7 @@ NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t 
                                     const uint8_t *locale, size_t locale_len);
 /* Copies the bytes of an OpenType font. */
 // `file` is the font as it was served, by which every page finds it again, and `plain` the same as OpenType.
+// The same file gives the same number. 0 also when the process has 1 GB of them.
 NT_API uint32_t nt_sk_font_known(const uint8_t *file, size_t len);
 NT_API uint32_t nt_sk_font_add(const uint8_t *file, size_t len, const uint8_t *plain, size_t plain_len);
 /* The installed font with this full name or PostScript name. Always 0 on Linux. */
@@ -44,6 +45,8 @@ NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
 enum { NT_SK_WEIGHT_AUTO = 1, NT_SK_STRETCH_AUTO = 2, NT_SK_SLOPE_AUTO = 4, NT_SK_ITALIC = 8, NT_SK_EMBOLDEN = 16, NT_SK_SKEW = 32, NT_SK_OPTICAL = 64, NT_SK_NO_EMBOLDEN = 128, NT_SK_NO_SKEW = 256 };
 typedef struct { uint32_t tag; float value; } nt_sk_setting;
 NT_API uint32_t nt_sk_font_vary(uint32_t font, float weight, float stretch, float slope, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
+/* The font that vary or tune moved along its axes to get this one, or the font itself. Both have the same tables. */
+NT_API uint32_t nt_sk_font_base(uint32_t font);
 /* An installed font at an optical size and with the page's settings. */
 NT_API uint32_t nt_sk_font_tune(uint32_t font, float optical, uint32_t flags, const nt_sk_setting *settings, size_t n);
 NT_API uint32_t nt_sk_font_glyph(uint32_t font, uint32_t codepoint); /* 0 when absent */
