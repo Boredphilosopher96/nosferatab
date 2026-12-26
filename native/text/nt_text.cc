@@ -691,24 +691,25 @@ int32_t nt_hb_has_feature(uint32_t font, uint32_t script, uint32_t feature) {
   return hb_ot_layout_language_find_feature(face, HB_OT_TAG_GSUB, index, HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX, feature, nullptr);
 }
 
-// The side of its box that a glyph leaves empty, as HanKerningCharType: 1 opens, so its left half is, 2 closes, 3 stands
+// The side of its box that a glyph from `from` to `to` leaves empty, as HanKerningCharType: 1 opens, so its first half is, 2 closes, 3 stands
 // in the middle, 0 is none of these. `CharTypeFromBounds`.
-static uint32_t han_type(float half, const nt_sk_rect &r) {
-  if (r.right <= half) return 2;
-  if (r.left >= half) return 1;
-  return r.right - r.left <= half && r.left >= half / 2 ? 3 : 0;
+static uint32_t han_type(float half, float from, float to) {
+  if (to <= half) return 2;
+  if (from >= half) return 1;
+  return to - from <= half && from >= half / 2 ? 3 : 0;
 }
 
-uint32_t nt_hb_han_kerning(uint32_t font, float size, const uint8_t *lang, size_t lang_len) {
-  if (!font) return 0;
-  Owned<hb_face_t> held = face_of(font);
+uint32_t nt_hb_han_kerning(const nt_hb_run *run, const uint8_t *lang, size_t lang_len) {
+  if (!run->font) return 0;
+  const bool down = run->upright;
+  Owned<hb_face_t> held = face_of(run->font);
   bool halt = false, chws = false;
   hb_tag_t tags[32];
   for (unsigned start = 0, n = 32; n == 32; start += n) {
     hb_ot_layout_table_get_feature_tags(held.get(), HB_OT_TAG_GPOS, start, &n, tags);
     for (unsigned i = 0; i < n; i++) {
-      halt |= tags[i] == HB_TAG('h', 'a', 'l', 't');
-      chws |= tags[i] == HB_TAG('c', 'h', 'w', 's');
+      halt |= tags[i] == (down ? HB_TAG('v', 'h', 'a', 'l') : HB_TAG('h', 'a', 'l', 't'));
+      chws |= tags[i] == (down ? HB_TAG('v', 'c', 'h', 'w') : HB_TAG('c', 'h', 'w', 's'));
     }
   }
   if (!halt) return 0;
@@ -717,25 +718,27 @@ uint32_t nt_hb_han_kerning(uint32_t font, float size, const uint8_t *lang, size_
   constexpr unsigned kCount = std::size(kChars);
   Owned<hb_buffer_t> b(hb_buffer_create());
   hb_buffer_add_utf16(b.get(), kChars, int(kCount), 0, int(kCount));
-  hb_buffer_set_direction(b.get(), HB_DIRECTION_LTR);
+  hb_buffer_set_direction(b.get(), down ? HB_DIRECTION_TTB : HB_DIRECTION_LTR);
   hb_buffer_set_script(b.get(), HB_SCRIPT_HAN);
   if (lang_len) hb_buffer_set_language(b.get(), hb_language_from_string(chars(lang), int(lang_len)));
-  SizedFont &f = font_of(font, size);
+  SizedFont &f = font_of(run->font, run->size);
+  f.sized.ascent = run->ascent;
+  f.sized.descent = run->descent;
   hb_shape(f.font.get(), b.get(), nullptr, 0);
   unsigned n = 0;
   hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b.get(), &n);
   hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b.get(), &n);
   if (n != kCount) return 0;
   uint32_t type[kCount];
+  float advance[kCount];
   for (unsigned i = 0; i < n; i++) {
     if (info[i].cluster != i) return 0;
     uint16_t id = uint16_t(info[i].codepoint);
     nt_sk_rect r{};
-    nt_sk_font_bounds(font, size, &id, 1, &r);
-    float dx = units(pos[i].x_offset);
-    r.left += dx;
-    r.right += dx;
-    type[i] = han_type(units(pos[i].x_advance) / 2, r);
+    nt_sk_font_bounds(run->font, run->size, &id, 1, &r);
+    float shift = down ? -units(pos[i].y_offset) : units(pos[i].x_offset);
+    advance[i] = down ? -units(pos[i].y_advance) : units(pos[i].x_advance);
+    type[i] = han_type(advance[i] / 2, (down ? r.top : r.left) + shift, (down ? r.bottom : r.right) + shift);
   }
   // Characters that the font lacks don't count, and the others must agree.
   auto of_all = [&](unsigned from, unsigned to) -> uint32_t {
@@ -743,7 +746,7 @@ uint32_t nt_hb_han_kerning(uint32_t font, float size, const uint8_t *lang, size_
     for (unsigned i = from; i < to; i++) {
       if (!info[i].codepoint) continue;
       if (first < 0) first = int(i);
-      else if (pos[i].x_advance != pos[first].x_advance || type[i] != type[first]) return 0;
+      else if (advance[i] != advance[first] || type[i] != type[first]) return 0;
     }
     return first < 0 ? 0 : type[first];
   };
