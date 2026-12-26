@@ -144,8 +144,6 @@ NT_API void nt_v8_tidy(nt_v8_rt *, int32_t fully);
  * heap much smaller since the last call. Call it when what the collection let go of is freed, and nobody
  * waits: it takes some ms. */
 NT_API void nt_v8_give_back(nt_v8_rt *);
-// The program's own allocator for large blocks (program/large.c) empties its reserve then, too.
-NT_API void nt_v8_use_reserve(void (*give_back)(void));
 // Gives the empty pages that V8 holds in reserve since the last collection back to the system, on another
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);

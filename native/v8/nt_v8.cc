@@ -3698,10 +3698,7 @@ void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
 void nt_v8_empty_pool(nt_v8_rt *rt) {
   if (rt->iso && std::exchange(rt->has_pool, false)) v8::ReleasePooledMemoryInBackground(rt->iso);
 }
-static void (*g_reserve)(void);
-void nt_v8_use_reserve(void (*give_back)(void)) { g_reserve = give_back; }
 void nt_v8_give_back(nt_v8_rt *rt) {
-  if (g_reserve) g_reserve();
   if (!std::exchange(rt->dropped_much, false)) return;
 #ifdef __APPLE__
   malloc_zone_pressure_relief(nullptr, 0);
