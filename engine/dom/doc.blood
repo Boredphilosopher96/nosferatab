@@ -111,11 +111,14 @@ pub enum Error {
     Hierarchy
     /// The reference child is not a child of the parent.
     NotFound
-    /// More nodes than one page may have.
+    /// More nodes or more text than one page may have.
     TooLarge
 }
 
 pub const MAX_NODES: u64 = 16_000_000
+/// Bytes of all texts and attributes together. A script can hold one string and fill any number of
+/// nodes with copies of it.
+pub const MAX_TEXT: u64 = 1 << 30
 
 pub struct Doc {
     priv nodes: Vec<Node>
@@ -124,6 +127,11 @@ pub struct Doc {
     priv values: Values
     priv classes: ClassStore
     priv texts: Vec<str>
+    /// How long the texts, the attributes and the values of controls are together.
+    priv text_bytes: u64
+    priv most_text: u64
+    /// A change was left out because of [[MAX_TEXT]].
+    priv refused: bool
     priv free_nodes: Vec<nt.base.NodeId>
     priv free_elements: Vec<u32>
     priv free_texts: Vec<u32>
@@ -182,7 +190,7 @@ pub fn Doc.new() -> Doc {
     let root = blank(.Document)
     root.flags = CONNECTED
     Doc {
-        nodes: [blank(.Free), root], generations: [0, 0], elements: [Element.empty()], values: Values.new(), classes: ClassStore.new(), texts: [""]
+        nodes: [blank(.Free), root], generations: [0, 0], elements: [Element.empty()], values: Values.new(), classes: ClassStore.new(), texts: [""], text_bytes: 0, most_text: MAX_TEXT, refused: false
         free_nodes: [], free_elements: [], free_texts: [], floor: 0, spare: 0, freed: 0, log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], files: [[]], owners: [], orphans: [], slots: Slots.new(), internals: [], ranges: Ranges.new(), index: Index.new(), shows: Shows.new(), markers: Markers.new(), loose: [], others: Others.new()
     }
 }
@@ -212,6 +220,36 @@ pub fn Doc.resolve(d: Doc, r: nt.base.NodeRef) -> Option<nt.base.NodeId> {
     if r.node.at() >= d.nodes.len() || r.node.is_none() { return .None }
     if d.generations[r.node.at()] != r.generation || d.kind(r.node) == .Free { return .None }
     .Some(r.node)
+}
+
+/// Counts text that takes the place of `old` bytes. False, and nothing counted, when there is no room.
+priv fn has_room(mut d: Doc, old: u64, new: u64) -> bool {
+    let rest = d.text_bytes.saturating_sub(old)
+    if new > old && rest + new > d.most_text {
+        d.refused = true
+        return false
+    }
+    d.text_bytes = rest + new
+    true
+}
+
+/// Allows less than [[MAX_TEXT]].
+pub fn Doc.limit_text(mut d: Doc, bytes: u64) { d.most_text = std.num.min(bytes, MAX_TEXT) }
+
+/// Whether a change was left out since the last call because the page has too much text.
+pub fn Doc.take_refused(mut d: Doc) -> bool { std.mem.replace(mut d.refused, false) }
+
+priv fn attrs_len(attrs: [Attr]) -> u64 {
+    let sum: u64 = 0
+    for a in attrs { sum += a.value.len() }
+    sum
+}
+
+/// How long the values are that an element has.
+priv fn held_len(d: Doc, e: Element) -> u64 {
+    let sum: u64 = 0
+    for a in d.values.of(e) { sum += d.values.text(a).len() }
+    sum
 }
 
 priv fn add(mut d: Doc, node: Node) -> nt.base.NodeId fails { Error } {
@@ -247,11 +285,13 @@ pub fn Doc.create_element(mut d: Doc, name: nt.base.Atom, ns: Ns) -> nt.base.Nod
 /// For the parser: takes all attributes at once and logs no `AttrSet`, only `HandlerSet`, since the element is not in the
 /// tree yet. No two attributes may have the same name. `attrs` is empty afterwards and keeps its memory.
 pub fn Doc.create_element_with(mut d: Doc, mut names: nt.base.Atoms, name: nt.base.Atom, ns: Ns, mut attrs: Vec<Attr>) -> nt.base.NodeId fails { Error } {
+    if !attrs.is_empty() && !has_room(mut d, 0, attrs_len(attrs)) { fail .TooLarge }
     let id = d.create_element(name, ns)?
     if !attrs.is_empty() { take_attrs(mut d, mut names, id, mut attrs) }
     id
 }
 
+/// The caller has counted them.
 priv fn take_attrs(mut d: Doc, mut names: nt.base.Atoms, id: nt.base.NodeId, mut attrs: Vec<Attr>) {
     let row = element_row(mut d, id)
     for i in 0..attrs.len() {
@@ -266,6 +306,7 @@ priv fn take_attrs(mut d: Doc, mut names: nt.base.Atoms, id: nt.base.NodeId, mut
 /// For the parser: a new element as the last child of `parent`. Like [[Doc.create_element_with]] and
 /// [[Doc.append]], without looking at what a new node can't have.
 pub fn Doc.append_element(mut d: Doc, mut names: nt.base.Atoms, parent: nt.base.NodeId, name: nt.base.Atom, ns: Ns, mut attrs: Vec<Attr>) -> nt.base.NodeId fails { Error } {
+    if !attrs.is_empty() && !has_room(mut d, 0, attrs_len(attrs)) { fail .TooLarge }
     let n = blank(.Element)
     n.name = name
     n.ns = ns
@@ -278,6 +319,7 @@ pub fn Doc.append_element(mut d: Doc, mut names: nt.base.Atoms, parent: nt.base.
 
 /// For the parser: a new text or comment as the last child of `parent`.
 pub fn Doc.append_text(mut d: Doc, parent: nt.base.NodeId, kind: Kind, text: view str) -> nt.base.NodeId fails { Error } {
+    if !has_room(mut d, 0, text.len()) { fail .TooLarge }
     let n = blank(kind)
     n.data = store_new_text(mut d, text.to_owned())
     let id = append_new(mut d, parent, n)?
@@ -320,6 +362,7 @@ pub fn Doc.create_plain(mut d: Doc, kind: Kind, name: nt.base.Atom) -> nt.base.N
 pub fn Doc.create_doctype(mut d: Doc, name: nt.base.Atom, move public_id: str, move system_id: str) -> nt.base.NodeId fails { Error } {
     let n = blank(.Doctype)
     n.name = name
+    if !has_room(mut d, 0, public_id.len() + system_id.len()) { fail .TooLarge }
     let id = add(mut d, n)?
     if public_id.len() + system_id.len() > 0 {
         let row = element_row(mut d, id)
@@ -353,6 +396,7 @@ priv fn has_text(kind: Kind) -> bool { kind is .Text | .Comment | .Instruction }
 
 /// `kind` is `Text` or `Comment`.
 pub fn Doc.create_text(mut d: Doc, kind: Kind, move text: str) -> nt.base.NodeId fails { Error } {
+    if !has_room(mut d, 0, text.len()) { fail .TooLarge }
     let n = blank(kind)
     n.data = store_new_text(mut d, move text)
     add(mut d, n)?
@@ -386,7 +430,7 @@ pub fn Doc.set_text(mut d: Doc, n: nt.base.NodeId, move text: str) {
 
 priv fn store_text(mut d: Doc, n: nt.base.NodeId, move text: str) {
     let node = d.nodes[n.at()]
-    if !has_text(node.kind) { return }
+    if !has_text(node.kind) || !has_room(mut d, d.texts[node.data.to_u64()].len(), text.len()) { return }
     let before = std.mem.replace(mut d.texts[node.data.to_u64()], move text)
     if node.kind == .Instruction { note_instruction(mut d, n) }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(move before) }) }
@@ -397,7 +441,7 @@ priv fn store_text(mut d: Doc, n: nt.base.NodeId, move text: str) {
 /// Appends during parsing, where the parser merges adjacent text.
 pub fn Doc.push_text(mut d: Doc, n: nt.base.NodeId, more: str) {
     let node = d.nodes[n.at()]
-    if node.kind != .Text { return }
+    if node.kind != .Text || !has_room(mut d, 0, more.len()) { return }
     if d.is_quiet {
         d.texts[node.data.to_u64()].push(more)
         return
@@ -492,6 +536,7 @@ pub fn Doc.was_styled(d: Doc, n: nt.base.NodeId) -> bool { d.elements[row_at(d, 
 
 /// Brings the `style` attribute up to date with the declarations, which is no change of the document.
 pub fn Doc.write_style(mut d: Doc, n: nt.base.NodeId, text: view str) {
+    if !has_room(mut d, (d.attr(n, nt.base.names.STYLE) ?? "").len(), text.len()) { return }
     let row = element_row(mut d, n)
     d.elements[row].style = .Same
     let had = d.elements[row]
@@ -514,7 +559,7 @@ pub fn Doc.log_style(mut d: Doc, n: nt.base.NodeId, move old: Option<str>) {
 
 pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, name: nt.base.Atom, move value: str) {
     let node = d.nodes[n.at()]
-    if node.kind != .Element { return }
+    if node.kind != .Element || !has_room(mut d, (d.attr(n, name) ?? "").len(), value.len()) { return }
     if name == nt.base.names.FORM && node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.IMG { forget_parser_owner(mut d, n) }
     if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT && type_changes(mut d, n, type_named(value)) is .Some(kept) {
         d.set_attr(mut names, n, nt.base.names.VALUE, move kept)
@@ -566,6 +611,7 @@ pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: old_value(d, had, .Some(i)) }) }
     if d.index.is_on { note_old_attr(mut d, n, name) }
+    d.text_bytes = d.text_bytes.saturating_sub(d.values.text(d.values.of(had)[i]).len())
     d.values.remove(mut d.elements[row], i)
     if name == nt.base.names.STYLE {
         d.elements[row].style = .Text
@@ -708,6 +754,8 @@ pub fn Doc.next_linked(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId, contents:
 /// has work to do outside of the document too.
 pub fn Doc.copy_node(mut d: Doc, of: nt.base.NodeId, parent: nt.base.NodeId) -> nt.base.NodeId fails { Error } {
     let from = d.nodes[of.at()]
+    let more = if has_text(from.kind) { d.texts[from.data.to_u64()].len() } else if from.kind is .Element | .Doctype && from.data != 0 { held_len(d, d.elements[from.data.to_u64()]) } else { 0 }
+    if more > 0 && !has_room(mut d, 0, more) { fail .TooLarge }
     let n = blank(from.kind)
     n.name = from.name
     n.ns = from.ns
@@ -946,10 +994,12 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
     for id in all {
         let node = d.nodes[id.at()]
         if has_text(node.kind) {
+            d.text_bytes = d.text_bytes.saturating_sub(d.texts[node.data.to_u64()].len())
             d.texts[node.data.to_u64()] = ""
             d.free_texts.push(node.data)
         } else if (node.kind == .Element || node.kind == .Doctype) && node.data != 0 {
             let e = d.elements[node.data.to_u64()]
+            d.text_bytes = d.text_bytes.saturating_sub(held_len(d, e))
             d.values.drop_all(e)
             d.classes.release(e.classes)
             d.elements[node.data.to_u64()] = Element.empty()
