@@ -1,0 +1,144 @@
+namespace nt.store
+
+/// A new database with one object store that has a unique index. Answers link, store and index.
+priv fn made(mut s: Store) -> (u32, u32, u32) {
+    let .Upgrade { link, deal, old, new } = s.open_database(1, 0, "o", "d", 0.0, 0) else { return (0, 0, 0) }
+    if old != 0.0 || new != 1.0 { return (0, 0, 0) }
+    let shelf = s.add_shelf(deal, "s", "")
+    let index = s.add_index(deal, shelf, "i", "", true)
+    s.end(deal, true)
+    (link, shelf, index)
+}
+
+priv fn two_tabs() -> Store {
+    let s = Store.new(std.crypto.SipKey.from_bytes([5; 16]))
+    s.enter(1, "o")
+    s.enter(2, "o")
+    s
+}
+
+priv fn keys(s: Store, link: u32, table: u32) -> str { std.text.join([f.key.clone() for f in s.find_records(link, table, "", "~", false, 0, 1000000, false)], " ") }
+
+test "rows stay in order however they come" {
+    let r = Rows.new()
+    let n: u64 = 5
+    for i in 0u64..5000 {
+        n = (n * 7919 + 13) % 10007
+        let _ = r.put(Row { key: "${10000 + n}", value: [], refs: [] })
+        if i % 3 == 0 { let _ = r.remove("${10000 + (n * 31) % 10007}") }
+    }
+    let count: u64 = 0
+    let last = ""
+    let s = r.seek("")
+    while !r.is_end(s) {
+        assert r.at(s).key > last && r.rank(s) == count && r.find(r.at(s).key) == .Some(s)
+        last = r.at(s).key.clone()
+        count += 1
+        s = r.next(s)
+    }
+    assert count == r.len() && r.before(s).is_some()
+}
+
+test "transactions undo what they changed, also in indexes" {
+    let s = two_tabs()
+    let (link, shelf, index) = made(mut s)
+    let one = s.begin(link, .Write, [shelf])
+    let two = s.begin(link, .Write, [shelf])
+    let read = s.begin(link, .Read, [index])
+    assert s.can_start(one) && !s.can_start(two) && s.can_start(read)
+    assert s.put(one, shelf, "a", [1], [Ref { table: index, key: "x" }], true) == .Done
+    assert s.put(one, shelf, "b", [2], [Ref { table: index, key: "y" }], true) == .Done
+    assert s.put(one, shelf, "b", [2], [], true) == .Exists
+    assert s.put(one, shelf, "c", [2], [Ref { table: index, key: "y" }], false) == .Taken { index: "i" }
+    assert s.next_number(one, shelf, 0.0) == 1.0 && s.next_number(one, shelf, 4.5) == 1.0
+    s.end(one, true)
+    assert s.can_start(two) && s.take_wake(1) && !s.take_wake(1)
+    assert keys(s, link, shelf) == "a b" && keys(s, link, index) == "xa yb"
+    assert s.put(two, shelf, "a", [3], [Ref { table: index, key: "z" }], false) == .Done
+    s.drop_records(two, shelf, "b", "~")
+    assert keys(s, link, index) == "za" && s.next_number(two, shelf, 5.0) == 5.0
+    s.end(two, false)
+    assert keys(s, link, shelf) == "a b" && keys(s, link, index) == "xa yb" && s.count_records(link, index, "x", "y") == 1
+    let last = s.find_records(link, index, "", "~", true, 0, 1, true)
+    assert last == [Found { key: "yb", primary: "b", value: [2] }]
+    let three = s.begin(link, .Write, [shelf])
+    assert s.next_number(three, shelf, 0.0) == 5.0
+}
+
+test "who opens a newer version waits for the others to close" {
+    let s = two_tabs()
+    let (link, shelf, _) = made(mut s)
+    let .Wait { wish, .. } = s.open_database(2, 0, "o", "d", 2.0, 0) else { assert false; return }
+    // Who comes later waits behind, and each connection hears of it once.
+    assert s.open_database(2, 0, "o", "d", 0.0, 0) is .Wait { .. }
+    assert s.take_asked(1, 0) == [(link, 2.0)] && s.take_asked(1, 0).is_empty()
+    assert s.open_database(2, 0, "o", "d", 2.0, wish) == .Wait { wish, told: false }
+    s.told(link)
+    assert s.open_database(2, 0, "o", "d", 2.0, wish) == .Wait { wish, told: true }
+    s.close_link(link)
+    let .Upgrade { deal, link: other, .. } = s.open_database(2, 0, "o", "d", 2.0, wish) else { assert false; return }
+    s.alter(deal, shelf, .None)
+    // The page goes away in the middle, and with it the upgrade.
+    s.enter(2, "o")
+    assert s.databases("o") == [("d", 1.0)] && s.database_of(other).is_none()
+    let .Open { link: again, .. } = s.open_database(1, 0, "o", "d", 0.0, 0) else { assert false; return }
+    let .Some(d) = s.database_of(again) else { assert false; return }
+    assert d.shelves.len() == 1
+    s.close_link(again)
+    assert s.open_database(1, 0, "o", "d", 0.5, 0) == .Older { version: 1.0 }
+    assert s.delete_database(1, "o", "d", 0) == .Dropped { version: 1.0 } && s.databases("o").is_empty()
+}
+
+test "databases come back from bytes, without what a transaction has not finished" {
+    let s = two_tabs()
+    let (link, shelf, index) = made(mut s)
+    let one = s.begin(link, .Write, [shelf])
+    assert s.put(one, shelf, "a", [1, 2], [Ref { table: index, key: "x" }], true) == .Done
+    let _ = s.next_number(one, shelf, 7.0)
+    let empty = s.pack("o")
+    s.end(one, true)
+    assert s.changed() == ["o"] && s.origins() == ["o"]
+    let bytes = s.pack("o")
+    assert s.changed().is_empty() && bytes.len() > empty.len()
+    let t = two_tabs()
+    assert t.unpack("o", empty) && t.unpack("o", bytes) && t.databases("o") == [("d", 1.0)]
+    let .Open { link: own, .. } = t.open_database(1, 0, "o", "d", 0.0, 0) else { assert false; return }
+    assert t.find_records(own, index, "", "~", false, 0, 9, true) == [Found { key: "xa", primary: "a", value: [1, 2] }]
+    let two = t.begin(own, .Write, [shelf])
+    assert t.next_number(two, shelf, 0.0) == 8.0
+    t.end(two, true)
+    for n in 9u64..bytes.len() { assert !t.unpack("o", bytes[..n]) }
+    // The other one adds a record and here nothing changed, so it arrives, although the database is open.
+    let three = s.begin(link, .Write, [shelf])
+    assert s.put(three, shelf, "b", [3], [], true) == .Done
+    s.end(three, true)
+    let news = s.pack("o")
+    assert t.absorb("o", news) && keys(t, own, shelf) == "a b"
+    // With changes on both sides, what is here stays.
+    let four = t.begin(own, .Write, [shelf])
+    t.drop_records(four, shelf, "a", "b")
+    t.end(four, true)
+    assert t.absorb("o", news) && keys(t, own, shelf) == "b"
+    t.remove("o")
+    assert keys(t, own, shelf) == "" && t.changed() == ["o"]
+    s.close_link(link)
+    assert s.delete_database(1, "o", "d", 0) == .Dropped { version: 1.0 } && s.changed() == ["o"]
+    assert s.absorb("o", news) && s.databases("o").is_empty()
+    assert t.absorb("o", s.pack("o")) && t.databases("o") == [("d", 1.0)]
+}
+
+test "a lock goes to who waited longest, also in another tab" {
+    let s = two_tabs()
+    let a = s.ask_lock(1, "o", "n", true, false, false)
+    let b = s.ask_lock(2, "o", "n", true, false, false)
+    let c = s.ask_lock(2, "o", "n", false, false, false)
+    let d = s.ask_lock(1, "o", "n", true, false, false)
+    assert s.has_lock(a) == .Some(true) && s.has_lock(b) == .Some(true) && s.has_lock(c) == .Some(false) && s.has_lock(d) == .Some(false)
+    assert s.ask_lock(1, "o", "n", true, false, true) == 0 && s.ask_lock(1, "o", "other", false, false, true) != 0
+    s.drop_lock(b)
+    assert s.has_lock(c) == .Some(false)
+    s.enter(1, "o")
+    assert s.has_lock(c) == .Some(true) && s.locks_of("o") == [LockInfo { name: "n", shared: false, held: true, tab: 2 }]
+    let e = s.ask_lock(1, "o", "n", false, true, false)
+    assert s.has_lock(c).is_none() && s.has_lock(e) == .Some(true) && s.locks_of("p").is_empty()
+}

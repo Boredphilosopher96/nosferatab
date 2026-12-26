@@ -16,6 +16,7 @@ case "$1" in
     sudo rm -f /var/lib/man-db/auto-update
     # Updating the package lists is slow, so do it only when the image's own lists don't work.
     sudo apt-get install -yq "${packages[@]}" || { sudo apt-get update -q && sudo apt-get install -yq "${packages[@]}"; }
+    echo "installing took $SECONDS s"
     ;;
   wait)
     "$0" start
