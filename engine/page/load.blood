@@ -4,7 +4,7 @@ namespace nt.page
 
 /// A request whose answer has not arrived.
 @derive(Copy)
-priv struct Pending {
+struct Pending {
     id: nt.net.RequestId
     node: nt.base.NodeRef
     purpose: nt.net.Purpose
@@ -13,11 +13,13 @@ priv struct Pending {
 
 /// Who gets the answer.
 @derive(Copy, Eq)
-priv enum Goal {
+enum Goal {
     /// The caller of [[Page.request]].
     Caller
     /// The page itself, for the sheet of `node`.
     Sheet
+    /// The page itself, for an `@import` below the sheet of `node`: a row of `Page.imports`.
+    Import { row: u32 }
     /// The page itself, for the face that `nt.text.FaceRequest` numbers.
     Font { face: u32 }
     /// The page itself, for a row of its images.
@@ -295,7 +297,7 @@ priv fn refresh_parent(mut p: Page, parent: nt.base.NodeId) {
     if n.kind == .Element && n.name == nt.base.names.STYLE && n.flags & nt.dom.CONNECTED != 0 { refresh_style(mut p, parent) }
 }
 
-priv fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
+fn attr_or_empty(p: Page, node: nt.base.NodeId, name: nt.base.Atom) -> str {
     match p.doc.attr(node, name) { .Some(v) => v.to_owned(), .None => "" }
 }
 
@@ -319,7 +321,9 @@ priv fn refresh_style(mut p: Page, node: nt.base.NodeId) {
         at = p.doc.node(at).next
     }
     let media = attr_or_empty(p, node, nt.base.names.MEDIA)
+    cancel_sheets(mut p, node)
     put_sheet(mut p, node, text, p.base_url.href(), media)
+    sheet_ready(mut p, node)
 }
 
 priv fn put_sheet(mut p: Page, node: nt.base.NodeId, text: view str, url: view str, media: view str) {
@@ -334,10 +338,8 @@ priv fn drop_sheet(mut p: Page, node: nt.base.NodeId) {
     p.styles.drop_sheet(node)
 }
 
-priv fn note_wanted(mut p: Page) {
-    for w in p.styles.take_wanted() {
-        p.ledger.note(.Css, .Visual, match w.kind { .Import => "css.import" }, w.owner)
-    }
+fn note_wanted(mut p: Page) {
+    for w in p.styles.take_wanted() { ask_import(mut p, w) }
 }
 
 /// Requests the sheet of a `link` element when it asks for one.
@@ -425,7 +427,7 @@ priv fn ask(mut p: Page, url: view str, purpose: nt.net.Purpose, node: nt.base.N
     id
 }
 
-priv fn missing_url() -> nt.net.Url { nt.net.Url { path: "invalid", ..nt.net.Url.blank() } }
+fn missing_url() -> nt.net.Url { nt.net.Url { path: "invalid", ..nt.net.Url.blank() } }
 
 /// Sends a request in this page's name, for whoever builds one by hand.
 pub fn Page.start(mut p: Page, move ask: nt.net.Ask) -> nt.net.RequestId {
@@ -484,9 +486,10 @@ pub fn Page.leave(mut p: Page) {
 /// Gives up on the sheet that an element waits for.
 priv fn cancel_sheets(mut p: Page, node: nt.base.NodeId) {
     for x in p.pending {
-        if x.goal == .Sheet && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
+        if is_for_sheet(x.goal) && x.node.node == node { let _ = p.net.with({ mut s => s.cancel(x.id) }) }
     }
-    p.pending.retain({ x => !(x.goal == .Sheet && x.node.node == node) })
+    p.pending.retain({ x => !(is_for_sheet(x.goal) && x.node.node == node) })
+    p.imports.broken.retain({ x => x != node })
 }
 
 /// Sends new requests and queues what has arrived, without waiting. Answers whether anything got
@@ -548,25 +551,28 @@ priv fn finish(mut p: Page, id: nt.net.RequestId, move head: Option<nt.net.Head>
             p.invalidate(.Layout)
             return
         }
+        .Import { row } => {
+            import_arrived(mut p, job.node, row, if ok { move head } else { .None }, body)
+            return
+        }
         .Sheet => {}
     }
     let .Some(node) = p.doc.resolve(job.node) else { return }
     let .Some(h) = head else {
-        sheet_done(mut p, job.node, node, false)
+        sheet_failed(mut p, job.node, node)
         return
     }
     if ok {
         let media = attr_or_empty(p, node, nt.base.names.MEDIA)
         let text = css_text(mut p, body, h.charset(), node)
         put_sheet(mut p, node, text, h.url, media)
-    }
-    sheet_done(mut p, job.node, node, ok)
+        sheet_ready(mut p, node)
+    } else { sheet_failed(mut p, job.node, node) }
 }
 
-priv fn sheet_done(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId, ok: bool) {
-    if !ok { drop_sheet(mut p, node) }
-    let name = if ok { nt.base.names.LOAD } else { nt.base.names.ERROR }
-    p.later.push(.Dispatch { target, name, bubbles: false, cancelable: false })
+priv fn sheet_failed(mut p: Page, target: nt.base.NodeRef, node: nt.base.NodeId) {
+    drop_sheet(mut p, node)
+    p.later.push(.Dispatch { target, name: nt.base.names.ERROR, bubbles: false, cancelable: false })
 }
 
 /// Whether an answer may be what it was asked for. Pictures count whatever the status, but an error page
@@ -592,7 +598,7 @@ priv fn is_usable(mut p: Page, job: Pending, h: nt.net.Head) -> bool {
 priv fn is_script_type(mime: str) -> bool { mime.ends_with("javascript") || mime.ends_with("ecmascript") || mime.starts_with("text/javascript1.") || mime == "text/jscript" || mime == "text/livescript" }
 
 /// https://drafts.csswg.org/css-syntax/#input-byte-stream, for UTF-8 and what it contains.
-priv fn css_text(mut p: Page, b: [u8], charset: str, node: nt.base.NodeId) -> str {
+fn css_text(mut p: Page, b: [u8], charset: str, node: nt.base.NodeId) -> str {
     if !charset.is_empty() && !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") && !charset.eq_ignore_ascii_case("us-ascii") {
         p.ledger.note(.Css, .Visual, "css.encoding.$charset", node)
     }
@@ -650,7 +656,7 @@ pub fn Page.fonts_loading(p: Page) -> bool {
 /// Whether a sheet that scripts must wait for is still loading.
 pub fn Page.sheets_pending(p: Page) -> bool {
     for x in p.pending {
-        if x.goal == .Sheet { return true }
+        if is_for_sheet(x.goal) { return true }
     }
     false
 }
