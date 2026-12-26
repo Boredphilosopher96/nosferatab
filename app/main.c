@@ -7,6 +7,11 @@
 #include "nosferatab.h"
 
 void nosferatab_trap_source(const char *(*f)(void));
+#ifdef NT_QUICK_ENTRY
+typedef int32_t host_call(const void *, const void *, size_t, const uint8_t *, size_t);
+host_call nosferatab_quick_host_call;
+void nosferatab_enter_by(host_call *f);
+#endif
 
 int main(int argc, char **argv) {
   size_t size = 0;
@@ -20,6 +25,9 @@ int main(int argc, char **argv) {
     at += n;
   }
   nosferatab_trap_source(blood_last_trap_msg);
+#ifdef NT_QUICK_ENTRY
+  nosferatab_enter_by(nosferatab_quick_host_call);
+#endif
   int32_t code = nosferatab_main(args, size);
   free(args);
   if (blood_last_trap_code() == 0) return code;

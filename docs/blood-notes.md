@@ -74,6 +74,12 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   `write_atomic`, which doesn't, unless a file must survive a power cut.
 - **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
   call returns zero. What it had open stays behind: `defer` does not run.
+- **An exported function costs 25 thread-local lookups to enter and leave on macOS,** where each one is a
+  call: 40 ns on an M1 Max, for every property that a script reads. `app/entry_mac.c` does the same steps with
+  one lookup. It knows Blood 0.0.23 from the inside, so every other version and every other system gets Blood's
+  own entry (`tools/build.sh` chooses). When you change the version of Blood, compare the two again, and run
+  `tools/crash-test.mjs --in-call`. Blood could make this file unnecessary by keeping what
+  `__blood_export_enter` saves in one thread-local struct.
 - **`--emit staticlib` refuses packages that name libraries to link.** `tools/build.sh` builds a copy
   without the names and links them itself.
 - **An exported function has no `needs`,** so it provides its services itself.
