@@ -3187,6 +3187,9 @@ void nt_v8_tidy(nt_v8_rt *rt) {
   size_t now = heap_size(rt);
   if (now > 64 << 20 && now > rt->live + rt->live / 2) nt_v8_collect(rt);
 }
+void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
+  if (rt->iso) rt->iso->SetIsLoading(on != 0);
+}
 void nt_v8_empty_pool(nt_v8_rt *rt) {
   if (rt->iso && std::exchange(rt->has_pool, false)) v8::ReleasePooledMemoryInBackground(rt->iso);
 }
