@@ -54,7 +54,41 @@ priv struct Load {
     preflighted: bool
     timing: Timing
     received: u64
+    /// When the current request began.
+    started: f64
+    /// What a `blob:` address stands for, taken at once because the page may drop the address.
+    blob: Option<Local>
 }
+
+/// What `URL.createObjectURL` made an address for.
+pub struct Blob { pub url: str, pub mime: str, pub bytes: Vec<u8>, pub owner: u32 }
+
+/// One finished exchange, for a developer who asks what a page fetched. A redirect has its own.
+pub struct Entry {
+    /// Counts up from 1 and never repeats.
+    pub number: u64
+    /// Of the document that asked.
+    pub owner: u32
+    /// Long `data:` URLs are cut.
+    pub url: str
+    pub method: str
+    pub purpose: Purpose
+    /// 0 when no answer came.
+    pub status: u16
+    /// Chromium's name for what went wrong, or empty.
+    pub error: str
+    pub mime: str
+    /// Bytes of the body as they came over the wire.
+    pub received: u64
+    /// On the system clock, in ms.
+    pub started: f64
+    pub ended: f64
+    /// Whether the answer led on to another request.
+    pub redirected: bool
+}
+
+/// How many entries stay.
+priv const MAX_LOG: u64 = 1000
 
 priv struct Kept { id: RequestId, body: Vec<u8> }
 
@@ -73,6 +107,9 @@ pub struct Session {
     /// Bodies for [[Session.body]], oldest first.
     priv kept: Vec<Kept>
     priv kept_bytes: u64
+    priv blobs: Vec<Blob>
+    priv log: std.VecDeque<Entry>
+    priv logged: u64
     /// Of the current step.
     priv now: f64
     priv wall: f64
@@ -87,7 +124,7 @@ priv const MAX_KEPT: u64 = 100 << 20
 pub fn Session.new() -> Session {
     Session {
         cookies: Jar.new(), any_certificate: false, loads: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
-        kept: [], kept_bytes: 0, now: 0.0, wall: 0.0
+        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, now: 0.0, wall: 0.0
     }
 }
 
@@ -98,9 +135,10 @@ pub fn Session.start(mut s: Session, move ask: Ask) -> RequestId {
     let id = RequestId { raw: s.next_id }
     s.next_id += 1
     let url = ask.url.clone()
+    let blob = s.find_blob(url)
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
-        strayed: false, next: .None, preflighted: false, timing: Timing.none(), received: 0
+        strayed: false, next: .None, preflighted: false, timing: Timing.none(), received: 0, started: -1.0, blob: move blob
     })
     id
 }
@@ -130,11 +168,24 @@ pub fn Session.inherit(mut s: Session, owner: u32, from: u32) {
 pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.cancel_all(owner)
     s.settings.retain({ x => x.owner != owner })
+    s.blobs.retain({ b => b.owner != owner })
+}
+
+/// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page.
+pub fn Session.keep_blob(mut s: Session, move b: Blob) { s.blobs.push(move b) }
+pub fn Session.drop_blob(mut s: Session, url: view str) { s.blobs.retain({ b => b.url != url }) }
+
+priv fn Session.find_blob(s: Session, url: Url) -> Option<Local> {
+    if url.scheme != "blob" { return .None }
+    let name = url.without_fragment()
+    for b in s.blobs { if b.url == name { return .Some(Local { mime: b.mime.clone(), charset: "", bytes: b.bytes.clone() }) } }
+    .None
 }
 
 priv fn Session.stop(mut s: Session, i: u64) {
     if s.loads[i].state == .Done { return }
     if s.loads[i].state == .Sent || s.loads[i].state == .Preflight { s.doomed.push(s.loads[i].id) }
+    s.write_log(i, "net::ERR_ABORTED", false)
     s.loads[i].state = .Done
     if s.observed {
         s.notes.push(.Failed {
@@ -161,13 +212,15 @@ pub fn Session.busy(s: Session, owner: u32) -> u64 {
     n
 }
 
-/// Requests of a page whose answer has not begun, or that want it whole. A stream that is open for
-/// good, such as server-sent events, doesn't keep a page from being idle.
+/// Requests of a page that are not finished, without server-sent events that have begun. Those stay
+/// open for good, and must not keep a page from being idle.
 pub fn Session.awaited(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
-    for l in s.loads { if l.ask.owner == owner && l.state != .Done && !(l.ask.stream && l.head.is_some()) { n += 1 } }
+    for l in s.loads { if l.ask.owner == owner && l.state != .Done && !is_endless(l) { n += 1 } }
     n
 }
+
+priv fn is_endless(l: Load) -> bool { l.ask.stream && match l.head { .Some(h) => h.mime() == "text/event-stream", .None => false } }
 
 /// Whether [[Session.step]] has something to do without waiting for the network.
 pub fn Session.is_ready(s: Session) -> bool {
@@ -218,6 +271,29 @@ fn Session.send_new(mut s: Session) -> bool needs { Fetcher, std.sys.Fs } {
 }
 
 // The driver's side
+
+/// What has finished since entry `after`, oldest first. Only the last 1000 are kept, for all pages.
+pub fn Session.log(s: Session, after: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..s.log.len() { if s.log.get(i) is .Some(e) && e.number > after { out.push(e.to_owned()) } }
+    out
+}
+
+/// The number of the last entry, or 0.
+pub fn Session.logged(s: Session) -> u64 { s.logged }
+
+priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: bool) {
+    s.logged += 1
+    if s.log.len() == MAX_LOG { let _ = s.log.pop_front() }
+    let url = s.loads[i].url.without_fragment()
+    if url.starts_with("data:") && url.len() > 200 { url = "${url[0..std.text.floor_char_boundary(url, 200)]}…" }
+    let (status, mime) = match s.loads[i].head { .Some(h) => (h.status, h.mime()), .None => (0u16, "") }
+    s.log.push_back(Entry {
+        number: s.logged, owner: s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
+        status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
+        ended: s.now, redirected
+    })
+}
 
 /// Starts or stops the log. Notes cost nothing while it is off.
 pub fn Session.observe(mut s: Session, on: bool) {
@@ -322,6 +398,7 @@ priv fn cause(s: Session, i: u64) -> Origin {
 }
 
 priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
+    if s.loads[i].started < 0.0 { s.loads[i].started = s.now }
     let refused = refusal(s.loads[i].ask, s.loads[i].url)
     if !refused.is_empty() {
         note_sent(mut s, i, [])
@@ -354,7 +431,8 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     }
     if !is_http {
         let url = s.loads[i].url.clone()
-        match move load_local(url) {
+        let blob = std.mem.take(mut s.loads[i].blob)
+        match if url.scheme == "blob" { local_blob(blob) } else { load_local(url) } {
             .Some(.Ok(f)) => {
                 let kind = if f.charset.is_empty() { f.mime.clone() } else { "${f.mime};charset=${f.charset}" }
                 s.loads[i].received = f.bytes.len()
@@ -554,6 +632,7 @@ priv fn conclude(mut s: Session, i: u64) {
     let timing = s.loads[i].timing
     let received = s.loads[i].received
     // The driver may have answered in place of the server after pieces were held back.
+    s.write_log(i, "", false)
     let live = streams(s, i)
     if !live { note_response(mut s, i) }
     s.loads[i].state = .Done
@@ -576,6 +655,8 @@ priv fn conclude(mut s: Session, i: u64) {
 
 /// https://fetch.spec.whatwg.org/#http-redirect-fetch
 priv fn follow(mut s: Session, i: u64, next: Url) {
+    s.write_log(i, "", true)
+    s.loads[i].started = s.now
     s.loads[i].redirects += 1
     if s.loads[i].redirects > MAX_REDIRECTS {
         give_up(mut s, i, "net::ERR_TOO_MANY_REDIRECTS", "")
@@ -606,6 +687,7 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
 priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     let id = s.loads[i].id
     let owner = s.loads[i].ask.owner
+    s.write_log(i, reason, false)
     s.loads[i].state = .Done
     if s.observed { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
     s.mail.push(Mail { owner, news: .Failed { id, reason: move reason, detail: detail.clone() } })
@@ -628,7 +710,8 @@ priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
     }
 }
 
-priv fn news_id(n: News) -> RequestId {
+/// Which request it is about.
+pub fn news_id(n: News) -> RequestId {
     match n { .Loaded { id, .. } => id, .Began { id, .. } => id, .Piece { id, .. } => id, .Ended { id } => id, .Failed { id, .. } => id }
 }
 

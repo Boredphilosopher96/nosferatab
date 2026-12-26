@@ -44,17 +44,14 @@ struct Method {
   std::string args;  // one letter per declared argument
   uint32_t required;
   bool rest;
-};
-struct Accessor {
-  std::string name;
-  v8::Global<v8::FunctionTemplate> get, set;
+  double constant;
 };
 struct Interface {
   std::string name;
   int32_t parent;
-  v8::Global<v8::FunctionTemplate> tmpl;
+  v8::Global<v8::FunctionTemplate> tmpl;  // empty until something needs it, see template_of
   Method *construct = nullptr;
-  std::deque<Accessor> accessors;
+  std::vector<Method *> members;  // everything but the constructor and the traps
   Method *traps[NT_V8_NAMED_KEYS + 1] = {};
 };
 
@@ -85,10 +82,12 @@ struct Failure {
   uint32_t line = 0, column = 0;
 };
 struct Report { uint32_t kind = 0, world = 0; v8::Global<v8::Promise> promise; Failure failure; };
+struct Attributes { std::string type, unknown; };
 // A call of import() that waits for its module.
 struct Import {
   uint32_t world;
   std::string specifier, referrer;
+  Attributes with;
   v8::Global<v8::Promise::Resolver> promise;
 };
 
@@ -117,6 +116,18 @@ struct Module {
   uint32_t world;
   std::string url;                          // for import.meta
   std::vector<v8::Global<v8::Module>> to;  // until it is linked
+  v8::Global<Value> json;                   // the export of a JSON module
+};
+
+// A std::shared_ptr of the archive's C++ library, which is not ours.
+struct SharedStore { void *at, *count; };
+struct nt_v8_packet {
+  uint8_t *bytes = nullptr;
+  size_t len = 0;
+  std::vector<SharedStore> buffers;
+  std::vector<v8::CompiledWasmModule *> modules;
+  bool has_errors = false;
+  ~nt_v8_packet();
 };
 
 struct nt_v8_rt {
@@ -126,6 +137,8 @@ struct nt_v8_rt {
   std::deque<Method> methods;  // stable addresses
   std::deque<Interface> interfaces;
   int32_t window = -1;
+  bool has_global = false;     // the global object's template is complete
+  v8::Global<v8::Context> spare;  // for the next world
   std::vector<std::unique_ptr<World>> worlds;
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
@@ -139,6 +152,8 @@ struct nt_v8_rt {
   Failure failure;
   Report taken;
   std::string lent;
+  Attributes lent_attributes;
+  v8::Global<v8::ObjectTemplate> error_object;  // of DOMExceptions
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
@@ -158,11 +173,21 @@ inline const void *raw(Local<T> v) {
   memcpy(&p, &v, sizeof p);
   return p;
 }
+// The other way, for what the archive's C functions return.
+template <class T>
+inline Local<T> local(const void *p) {
+  Local<T> v;
+  memcpy(static_cast<void *>(&v), &p, sizeof p);
+  return v;
+}
 [[noreturn]] void nt_die(const char *);
 World *nt_world(nt_v8_rt *, uint32_t);
 inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t n, v8::NewStringType t = v8::NewStringType::kNormal) {
   if (n > size_t(v8::String::kMaxLength)) return {};
   return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
 }
+// Whether a value is the wrapper of a node, and which. `v` points to where its handle does.
+bool nt_node_of(const Value *v, nt_v8_node *);
+Local<Value> nt_value(nt_v8_rt *, nt_v8_val);
 void nt_inspector_world(nt_v8_rt *, World *, bool open);
 void nt_inspector_free(nt_v8_rt *);
