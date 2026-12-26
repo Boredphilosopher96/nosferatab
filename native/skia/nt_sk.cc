@@ -803,6 +803,34 @@ void draw_wave(SkCanvas &canvas, const SkRect &r, float shift, float length, flo
   canvas.translate(r.x() - shift, r.y());
   canvas.drawRect(SkRect::MakeXYWH(shift, 0, r.width(), r.height()), paint);
 }
+// To blur a tile, Skia needs all that lies up to 3 sigma around it, and for blurs inside of blurs the sum
+// of them, in memory and on every side. A page can have any number of those, so blurs that work on each
+// other look no further than this many device px together, which is one of the widest that Skia makes.
+// What would be blurred more is an even smear already.
+constexpr float kMostReach = 1600, kWidestSigma = 532;
+// How far the filters around what is being drawn may still look, for the save counts where that changed.
+struct Reach {
+  struct Level { int saves; float left; };
+  std::vector<Level> levels;
+  float left() const { return levels.empty() ? kMostReach : levels.back().left; }
+};
+thread_local Reach reaching;
+// Device px of one px at the middle of `r`.
+float scale_near(const SkMatrix &m, const SkRect &r) {
+  if (!m.hasPerspective()) return m.getMaxScale();
+  SkPoint c = r.center(), at = m.mapPoint(c), x = m.mapPoint({c.x() + 1, c.y()}), y = m.mapPoint({c.x(), c.y() + 1});
+  return std::max(SkPoint::Distance(at, x), SkPoint::Distance(at, y));
+}
+// Cuts a sigma of filters to what `left` allows, and takes that from it.
+float bounded(float sigma, float scale, float &left) {
+  if (!std::isfinite(scale)) return 0;
+  if (!(sigma > 0) || !(scale > 0)) return sigma;
+  float wants = std::min(sigma * scale, kWidestSigma) * 3;
+  if (wants > left) sigma = left / 3 / scale;
+  left = std::max(left - wants, 0.f);
+  return sigma;
+}
+
 // As cc's render_surface_filters.cc.
 // As Blink's fe_*.cc build cc's paint filters, which are these.
 sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_sp<SkImageFilter> &source) {
@@ -851,7 +879,7 @@ sk_sp<SkImageFilter> graph_at(const uint8_t *p, size_t i, size_t end, const sk_s
   }
   return made.back();
 }
-sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
+sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n, float scale, float &left) {
   sk_sp<SkImageFilter> f;
   while (i < n) {
     uint32_t kind = word(p, i++);
@@ -865,9 +893,13 @@ sk_sp<SkImageFilter> filters_at(const uint8_t *p, size_t i, size_t n) {
     memcpy(v, p + i * 4, kFilterWords[kind] * 4);
     switch (kind) {
       case kMatrix: f = SkImageFilters::ColorFilter(SkColorFilters::Matrix(v), std::move(f)); break;
-      case kBlur: f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f)); break;
+      case kBlur:
+        v[0] = bounded(v[0], scale, left);
+        f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f));
+        break;
       case kLightness: f = SkImageFilters::ColorFilter(SkLumaColorFilter::Make(), std::move(f)); break;
       default: {
+        v[2] = bounded(v[2], scale, left);
         auto make = [&](auto shadow_of) { f = shadow_of(v[0], v[1], v[2], v[2], color_of(word(p, i + 3)), nullptr, std::move(f)); };
         if (kind == kDropShadow) make([](auto... a) { return SkImageFilters::DropShadow(std::move(a)...); });
         else make([](auto... a) { return SkImageFilters::DropShadowOnly(std::move(a)...); });
@@ -939,7 +971,10 @@ void add_seen_rows(const uint8_t *list, size_t words, const nt_sk_tile &t, int64
 void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
   switch (op) {
     case kSave: canvas.save(); break;
-    case kRestore: canvas.restore(); break;
+    case kRestore:
+      canvas.restore();
+      if (!reaching.levels.empty() && canvas.getSaveCount() <= reaching.levels.back().saves) reaching.levels.pop_back();
+      break;
     case kTransform:
       canvas.concat(SkMatrix::MakeAll(number(p, 0), number(p, 2), number(p, 4), number(p, 1), number(p, 3), number(p, 5), 0, 0, 1));
       break;
@@ -988,8 +1023,9 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       SkAutoCanvasRestore restore(&canvas, true);
       SkRect seen = whole_px(canvas.getTotalMatrix(), rect_at(p, 0));
       canvas.clipRRect(rrect_at(p, 4), true);
+      float left = reaching.left();
       sk_sp<SkImageFilter> source = SkImageFilters::Crop(seen, SkTileMode::kMirror, nullptr);
-      sk_sp<SkImageFilter> f = SkImageFilters::Compose(filters_at(p, 17, n), std::move(source));
+      sk_sp<SkImageFilter> f = SkImageFilters::Compose(filters_at(p, 17, n, scale_near(canvas.getTotalMatrix(), rect_at(p, 0)), left), std::move(source));
       SkPaint paint;
       paint.setAlphaf(number(p, 16));
       canvas.saveLayer(SkCanvas::SaveLayerRec(&seen, &paint, f.get(), 0));
@@ -1000,7 +1036,11 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
       // The bounds tell how much to keep, not what to cut off: Skia grows them for the filters.
       SkRect bounds = rect_at(p, 2);
       SkPaint paint;
-      if (op == kFilterLayer) paint.setImageFilter(filters_at(p, 6, n));
+      if (op == kFilterLayer) {
+        float left = reaching.left();
+        paint.setImageFilter(filters_at(p, 6, n, scale_near(canvas.getTotalMatrix(), bounds), left));
+        reaching.levels.push_back({canvas.getSaveCount(), left});
+      }
       paint.setAlphaf(number(p, 0));
       paint.setBlendMode(kBlends[word(p, 1)]);
       canvas.saveLayer(&bounds, &paint);
@@ -1249,6 +1289,7 @@ bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y, int3
 #endif
   std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
   if (!canvas) return false;
+  reaching.levels.clear();
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->scale(d.area.scale, d.area.scale);
   constexpr size_t kNone = SIZE_MAX;
