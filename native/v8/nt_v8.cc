@@ -642,8 +642,10 @@ inline bool answer_node(const World &w, uint32_t id, const v8::FunctionCallbackI
   return true;
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
-constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
+constexpr uint8_t kDocumentKind = 1, kElementKind = 3, kTextKind = 4;  // of nt.dom.Kind
 constexpr uint16_t kConnected = 1;
+// Any other node that isn't connected may be in a document that a script made, which the host finds out.
+inline bool is_alone(const nt_v8_tree_node &n) { return !n.parent && (n.kind == kElementKind || n.kind == kTextKind); }
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -665,8 +667,13 @@ bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   auto before = [](const nt_v8_tree_node &m) { return m.prev; };
   switch (What) {
     case 'T': break;  // answered above
-    case 'C': info.GetReturnValue().Set((n.flags & kConnected) != 0); return true;
-    case 'D': return answer_node(w, n.kind == kDocumentKind ? 0 : kDocument, info);
+    case 'C':
+      if (!(n.flags & kConnected) && !is_alone(n)) return false;
+      info.GetReturnValue().Set((n.flags & kConnected) != 0);
+      return true;
+    case 'D':
+      if (n.kind == kDocumentKind) return answer_node(w, 0, info);
+      return (n.flags & kConnected || is_alone(n)) && answer_node(w, kDocument, info);
     case 'P': return answer_node(w, n.parent, info);
     case 'E': return answer_node(w, t.nodes[n.parent].kind == kElementKind ? n.parent : 0, info);
     case 'F': return answer_node(w, n.first, info);
