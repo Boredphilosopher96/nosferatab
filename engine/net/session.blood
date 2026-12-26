@@ -335,6 +335,12 @@ pub fn Session.start_for(mut s: Session, move ask: Ask, reader: u32) -> RequestI
     id
 }
 
+/// Whether the request or WebSocket `id` is that of the page `owner`. Pages of all sites share a session,
+/// and a script can make up any number.
+pub fn Session.owns(s: Session, owner: u32, id: RequestId) -> bool {
+    s.loads.any({ l => l.id == id && l.ask.owner == owner }) || s.sockets.any({ x => x.id == id && x.ask.owner == owner })
+}
+
 /// Gives up on a request. No news of it follows.
 pub fn Session.cancel(mut s: Session, id: RequestId) {
     let .Some(i) = s.find(id) else { return }
@@ -554,6 +560,29 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     moved
 }
 
+/// Answers those of the requests `ids` whose address holds the answer, and that nothing holds up.
+pub fn Session.answer_data(mut s: Session, owner: u32, ids: [RequestId]) -> Vec<News> needs { std.sys.Clock } {
+    s.now = std.sys.Clock.now().to_f64() / 1_000_000.0
+    for i in 0..s.loads.len() {
+        if s.loads[i].state == .New && s.loads[i].url.scheme == "data" && s.loads[i].ask.owner == owner && ids.any({ x => x == s.loads[i].id }) { answer_data(mut s, i) }
+    }
+    let out: Vec<News> = []
+    let rest: Vec<Mail> = []
+    for m in move std.mem.take(mut s.mail) {
+        if m.owner == owner && ids.any({ x => x == news_id(m.news) }) { out.push(move m.news) } else { rest.push(move m) }
+    }
+    s.mail = move rest
+    s.loads.retain({ l => l.state != .Done })
+    out
+}
+
+priv fn answer_data(mut s: Session, i: u64) {
+    s.loads[i].started = s.now
+    note_sent(mut s, i, [])
+    let refused = refusal(s.loads[i].ask, s.loads[i].url)
+    if refused.is_empty() { take_local(mut s, i, .Some(load_data(s.loads[i].url))) } else { give_up(mut s, i, move refused, "") }
+}
+
 fn Session.send_new(mut s: Session) -> bool needs { Fetcher, std.sys.Fs } {
     let moved = false
     let i: u64 = 0
@@ -754,6 +783,38 @@ priv fn cause(s: Session, i: u64) -> Origin {
     else if s.loads[i].ask.mode == .Navigate && !s.loads[i].ask.framed { .CrossSiteVisit } else { .CrossSite }
 }
 
+/// Answers a request from this machine. `None` stands for a scheme that nobody knows.
+priv fn take_local(mut s: Session, i: u64, move answer_of: Option<Result<Local, str>>) {
+    let url = s.loads[i].url.clone()
+    match move answer_of {
+        .Some(.Ok(f)) => {
+            let status: u16 = 200
+            let answer = [Header { name: "Content-Type", value: f.kind.clone() }].to_vec()
+            if url.scheme == "blob" {
+                let size = f.bytes.len()
+                if find_header(s.loads[i].ask.headers, "range") is .Some(asked) {
+                    let .Some((a, b)) = blob_range(asked.to_owned(), size) else {
+                        give_up(mut s, i, "net::ERR_REQUEST_RANGE_NOT_SATISFIABLE", "")
+                        return
+                    }
+                    status = 206
+                    answer.push(Header { name: "Content-Range", value: "bytes $a-${b - 1}/$size" })
+                    f.bytes = f.bytes[a..b].to_vec()
+                }
+                answer.push(Header { name: "Content-Length", value: "${f.bytes.len()}" })
+            }
+            s.loads[i].received = f.bytes.len()
+            s.loads[i].past.encoded = f.bytes.len()
+            s.loads[i].past.decoded = f.bytes.len()
+            s.loads[i].body = if s.loads[i].ask.method == "HEAD" { [] } else { move f.bytes }
+            take_head(mut s, i, status, if status == 206 { "Partial Content" } else { "OK" }, 0, "", move answer)
+            conclude(mut s, i)
+        }
+        .Some(.Err(reason)) => { give_up(mut s, i, reason.clone(), "") }
+        .None => { give_up(mut s, i, "net::ERR_UNKNOWN_URL_SCHEME", "") }
+    }
+}
+
 priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if s.loads[i].started < 0.0 { s.loads[i].started = s.now }
     if s.loads[i].past.begun < 0.0 { s.loads[i].past.begun = s.now }
@@ -810,33 +871,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if !is_http {
         let url = s.loads[i].url.clone()
         let blob = std.mem.take(mut s.loads[i].blob)
-        match if url.scheme == "blob" { local_blob(blob) } else { load_local(url) } {
-            .Some(.Ok(f)) => {
-                let status: u16 = 200
-                let answer = [Header { name: "Content-Type", value: f.kind.clone() }].to_vec()
-                if url.scheme == "blob" {
-                    let size = f.bytes.len()
-                    if find_header(s.loads[i].ask.headers, "range") is .Some(asked) {
-                        let .Some((a, b)) = blob_range(asked.to_owned(), size) else {
-                            give_up(mut s, i, "net::ERR_REQUEST_RANGE_NOT_SATISFIABLE", "")
-                            return
-                        }
-                        status = 206
-                        answer.push(Header { name: "Content-Range", value: "bytes $a-${b - 1}/$size" })
-                        f.bytes = f.bytes[a..b].to_vec()
-                    }
-                    answer.push(Header { name: "Content-Length", value: "${f.bytes.len()}" })
-                }
-                s.loads[i].received = f.bytes.len()
-                s.loads[i].past.encoded = f.bytes.len()
-                s.loads[i].past.decoded = f.bytes.len()
-                s.loads[i].body = if s.loads[i].ask.method == "HEAD" { [] } else { move f.bytes }
-                take_head(mut s, i, status, if status == 206 { "Partial Content" } else { "OK" }, 0, "", move answer)
-                conclude(mut s, i)
-            }
-            .Some(.Err(reason)) => { give_up(mut s, i, reason.clone(), "") }
-            .None => { give_up(mut s, i, "net::ERR_UNKNOWN_URL_SCHEME", "") }
-        }
+        take_local(mut s, i, if url.scheme == "blob" { local_blob(blob) } else { load_local(url) })
         return
     }
     if offline {

@@ -263,6 +263,33 @@ sk_sp<SkImage> shrink(const File &file, SkISize to, bool upright) {
   return finished(out);
 }
 
+// Some pixels of a large file in full size, a row at a time. Null where the format can't.
+sk_sp<SkImage> cut_out(const File &file, const SkIRect &part) {
+  std::unique_ptr<SkCodec> codec = codec_of(file.bytes);
+  if (!codec) return nullptr;
+  SkISize size = codec->dimensions();
+  SkImageInfo info = pixel_info(size.width(), size.height()).makeAlphaType(codec->getInfo().alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : kPremul_SkAlphaType);
+  // As for whole images.
+  SkBitmap out;
+  if (info.computeMinByteSize() > kLargest || !allocate(out, part.size(), info.alphaType())) return nullptr;
+  // PNG has a way of its own.
+  SkCodec::Options some;
+  some.fSubset = &part;
+  if (codec->startIncrementalDecode(info, out.getPixels(), out.rowBytes(), &some) == SkCodec::kSuccess) {
+    // What a damaged file lacks stays clear, as in a whole image.
+    codec->incrementalDecode();
+    return finished(out);
+  }
+  if (codec->startScanlineDecode(info) != SkCodec::kSuccess || codec->getScanlineOrder() != SkCodec::kTopDown_SkScanlineOrder) return nullptr;
+  std::vector<uint32_t> row(size_t(size.width()));
+  if (part.y() > 0 && !codec->skipScanlines(part.y())) return nullptr;
+  for (int y = 0; y < part.height(); y++) {
+    codec->getScanlines(row.data(), 1, row.size() * 4);
+    memcpy(out.getAddr32(0, y), row.data() + part.x(), size_t(part.width()) * 4);
+  }
+  return finished(out);
+}
+
 sk_sp<SkImage> pixels_of(Key key, bool ahead = false);
 
 // SoftwareImageDecodeCache::DecodeImageIfNecessary.
@@ -278,6 +305,7 @@ sk_sp<SkImage> make(const File &file, const Key &key) {
     if (auto b = decode(file, key.level, key.upright)) return finished(*b);
     if (auto small = shrink(file, at_level(size, key.level), key.upright)) return small;
   }
+  if (key.level == 0) return key.upright ? nullptr : cut_out(file, key.part);
   // Other parts of the same image probably follow, so then all of it is worth keeping.
   sk_sp<SkImage> kept;
   SkBitmap alone;
@@ -328,7 +356,8 @@ sk_sp<SkImage> pixels_of(Key key, bool ahead) {
     s.decoded.wait(l, [&] { return e->ready; });
     return e->image;
   }
-  bool large = is_large(file->second->size) && (key.level == 0 || key.part != SkIRect::MakeSize(file->second->size));
+  bool whole = key.part == SkIRect::MakeSize(asked.upright ? file->second->size : file->second->own_size());
+  bool large = is_large(file->second->size) && (key.level == 0) == whole;
   if (ahead && (large || s.kept > kKept / 2)) return nullptr;
   auto e = std::make_shared<Entry>(Entry{key, false, nullptr});
   s.recent.push_front(e);
@@ -433,6 +462,14 @@ std::optional<Ready> ready_for(uint32_t id, const SkRect &from, const SkMatrix &
   int level = sampling == 0 || !is_flat ? 0 : level_for(part.size(), target);
   // Tiles of a turned photo are made from a turned copy, which cc doesn't scale.
   if (upright && turn != kTopLeft_SkEncodedOrigin) level = 0;
+  // Of a large image in full size, only what the picture shows.
+  if (SkMatrix back; level == 0 && !upright && !is_canvas(id) && is_large(size) && !drawing_picture.isEmpty() && !to_device.hasPerspective() && to_device.invert(&back)) {
+    SkIRect seen = back.mapRect(drawing_picture).makeOutset(4, 4).roundOut();
+    if (!seen.intersect(part)) return {};
+    if (seen.width64() * seen.height64() < size.area() / 4)
+      if (sk_sp<SkImage> image = pixels_of({id, seen, 0, false}, ahead)) return Ready{{}, std::move(image), {float(seen.x()), float(seen.y())}, {1, 1}};
+    if (ahead) return {};
+  }
   std::unique_lock<std::mutex> lock;
   if (!ahead && (level == 0 || part != all)) lock = large_turn(id, size);
   if (level == 0) {
@@ -479,6 +516,8 @@ SkMatrix turned(SkEncodedOrigin turn, SkISize size, SkRect *from, SkRect *to) {
 
 }  // namespace
 
+thread_local SkRect drawing_picture = SkRect::MakeEmpty();
+
 uint64_t nt_sk_now() { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 void nt_sk_drew() { last_drawing.store(nt_sk_now(), std::memory_order_relaxed); }
 
@@ -522,7 +561,8 @@ void draw_image(SkCanvas &canvas, uint32_t id, const SkRect &from, const SkRect 
   SkRect source = SkRect::MakeXYWH((part.x() - r->corner.x()) * r->scale.x(), (part.y() - r->corner.y()) * r->scale.y(), part.width() * r->scale.x(), part.height() * r->scale.y());
   SkPaint plain;
   plain.setAntiAlias(true);
-  canvas.drawImageRect(r->image, source, target, sampler(sampling != 0), paint ? paint : &plain, SkCanvas::kStrict_SrcRectConstraint);
+  // On a canvas, what is beside the part mixes into its edges: kDoNotClampImageToSourceRect in Blink.
+  canvas.drawImageRect(r->image, source, target, sampler(sampling != 0), paint ? paint : &plain, paint ? SkCanvas::kFast_SrcRectConstraint : SkCanvas::kStrict_SrcRectConstraint);
 }
 
 // As Image::DrawPattern.
