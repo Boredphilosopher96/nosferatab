@@ -2,7 +2,7 @@
 // because some of these change the layout of classes.
 //
 // From skia/config/SkUserConfig.h and skia/BUILD.gn of the Chromium in harness/chromium.json, without
-// what concerns GPUs, PDF and Windows. When Chromium moves, compare both files with this one.
+// what concerns GPUs and Windows. When Chromium moves, compare both files with this one.
 #pragma once
 
 // How the edges, blurs and layers of Chromium come out. Skia has newer code that rounds differently.
@@ -36,6 +36,7 @@
 #define SK_CODEC_ENCODES_JPEG
 #define SK_CODEC_ENCODES_PNG
 #define SK_HAS_WUFFS_LIBRARY
+#define SK_PDF_USE_HARFBUZZ_SUBSET
 
 #ifdef __APPLE__
 #define SK_GAMMA_CONTRAST 0.0f

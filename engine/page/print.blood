@@ -1,0 +1,152 @@
+/// The page on sheets of paper: laid out for `print` media while a file is made of it, and then as it was before. No
+/// script runs in between, so none can see it.
+namespace nt.page
+
+/// What printing changed, to put back.
+pub struct Unprinted {
+    priv media: nt.css.Media
+    priv viewport: nt.layout.Viewport
+    priv phone: Option<Phone>
+    priv ground: Option<nt.base.Color>
+    priv scrolls: Scrolls
+}
+
+/// Content that is too wide makes sheets this much wider at most, which are then drawn smaller.
+/// kPrintingMaximumShrinkFactor in Blink.
+priv const MOST_SHRINK: f64 = 1.5
+
+/// Lays the page out on sheets with this much room, in CSS px. With `on_screen` media queries still find a screen.
+pub fn Page.begin_print(mut p: Page, w: f64, h: f64, saves_ink: bool, on_screen: bool) -> Unprinted needs { nt.text.Shaper } {
+    p.bring_to(.Nothing)
+    let scrolls = Scrolls.new()
+    // Containers show what they are scrolled to, and the page starts at its top.
+    for o in p.scrolls.offsets { if element_of_scroller(o.node).node != nt.dom.ROOT { scrolls.offsets.push(o) } }
+    let old = Unprinted { media: p.options.media, viewport: p.options.viewport, phone: std.mem.replace(mut p.phone, .None), ground: p.emulated.ground, scrolls: std.mem.replace(mut p.scrolls, move scrolls) }
+    p.styles.saves_ink = saves_ink
+    p.set_ground(.Some(nt.base.TRANSPARENT))
+    if !on_screen { p.emulate(nt.css.Media { print: true, ..old.media }) }
+    p.set_sheet(w, h)
+    let wide = p.fragments.scrollable(0)
+    let need = wide.x.add(wide.w).to_f64()
+    // Less than a px is only rounding.
+    if need > w + 1.0 {
+        let by = std.num.min(need / w, MOST_SHRINK)
+        p.set_sheet(w * by, h * by)
+    }
+    old
+}
+
+/// What moves between paper and screen doesn't take the view along.
+priv fn Page.let_view_be(mut p: Page) {
+    p.anchors.held.clear()
+    p.anchors.is_chosen = true
+}
+
+priv fn Page.set_sheet(mut p: Page, w: f64, h: f64) needs { nt.text.Shaper } {
+    p.let_view_be()
+    let size = nt.base.Size { w: nt.base.Lu.from_f64(w), h: nt.base.Lu.from_f64(h) }
+    p.apply_size(nt.layout.Viewport { size, dpr: p.options.viewport.dpr, sheet: .Some(size.h) })
+    p.bring_to(.Nothing)
+}
+
+/// How many sheets there are.
+pub fn Page.sheet_count(p: Page) -> u32 {
+    let all = p.fragments.scrollable(0)
+    let h = p.options.viewport.size.h
+    if h.raw <= 0 { return 1 }
+    // A sliver of less than a px gets no sheet of its own.
+    let bottom = std.num.max(all.y.add(all.h).raw - 63, 1)
+    std.num.clamp((bottom - 1) / h.raw + 1, 1, MOST_SHEETS).to_u32()
+}
+priv const MOST_SHEETS: i32 = 10000
+
+/// Brings what is fixed to the window onto sheet `k`, and answers where that is on the page.
+pub fn Page.show_sheet(mut p: Page, k: u32) -> nt.paint.RectF needs { nt.text.Shaper } {
+    let size = p.options.viewport.size
+    let top = size.h.to_f64() * k.to_f64()
+    if p.fragments.follows_window() && !p.fragments.scrollers.is_empty() {
+        // The last sheet may reach beyond the end of the page. Offsets are whole px, as they are for a window.
+        p.fragments.scrollers[0].most_y = std.num.max(p.fragments.scrollers[0].most_y, whole_offset(top))
+        if move_scroller(mut p, 0, 0, whole_offset(top), .Other) { after_scroll(mut p, true) }
+        p.bring_to(.Nothing)
+    }
+    nt.paint.RectF { x: 0.0, y: top.to_f32(), w: size.w.to_f64().to_f32(), h: size.h.to_f64().to_f32() }
+}
+
+pub fn Page.end_print(mut p: Page, move old: Unprinted) needs { nt.text.Shaper } {
+    p.styles.saves_ink = false
+    p.phone = move old.phone
+    p.scrolls = move old.scrolls
+    p.set_ground(old.ground)
+    p.emulate(old.media)
+    p.apply_size(old.viewport)
+    p.invalidate(.Layout)
+    p.let_view_be()
+    p.bring_to(.Nothing)
+}
+
+/// Headings and paragraphs, for readers of a file: 1 to 6 for a heading of that level and 7 for a paragraph.
+pub fn Page.parts(p: Page) -> Vec<(CssRect, u32)> {
+    let names = [nt.base.names.H1, nt.base.names.H2, nt.base.names.H3, nt.base.names.H4, nt.base.names.H5, nt.base.names.H6, nt.base.names.P]
+    let out: Vec<(CssRect, u32)> = []
+    let at = p.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !at.is_none() {
+        let name = p.doc.node(at).name
+        for k in 0..names.len() { if name == names[k] && p.border_box(at) is .Some(r) { out.push((r, k.to_u32() + 1)) } }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    out
+}
+
+/// What stands for the classes of a header or footer: `date`, `title`, `url`, `pageNumber` and `totalPages`.
+pub struct SheetWords { pub list: Vec<(str, str)> }
+
+/// The drawing of `html` above and below the content of a sheet of this size. Scripts don't run in it, and it has no
+/// styles but its own. `own` stays open until the drawing is no longer needed. See [[Page.close_margins]].
+pub fn Page.draw_margins(mut p: Page, header: str, footer: str, words: SheetWords, w: f64, h: f64) -> Page needs { nt.text.Shaper } {
+    p.last_file += 1
+    let hash = p.key.hash24(std.bytes.of_str("margins ${p.last_file}"))
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16u64 { raw[i] = (hash >> (i % 8 * 8) & 0xff).to_u8() }
+    let key = std.crypto.SipKey.from_bytes(raw)
+    let size = nt.base.Size { w: nt.base.Lu.from_f64(w), h: nt.base.Lu.from_f64(h) }
+    let c = Page.new(key, Options { viewport: nt.layout.Viewport { size, dpr: p.options.viewport.dpr }, virtual_time: true, media: nt.css.Media { width: 0.0, height: 0.0, print: true } })
+    c.file_depth = p.file_depth + 1
+    c.emulated.without_scripts = true
+    c.styles.set_scripting(false)
+    c.set_ground(.Some(nt.base.TRANSPARENT))
+    c.images = p.images.lend(key)
+    // As print_header_footer_template_page.html in Chromium.
+    let style = "body{margin:0;font:1px system-ui;height:100vh;display:flex;flex-direction:column;overflow:hidden}#header,#footer{display:flex;flex:none}#header{align-items:flex-start;padding-top:15pt}#footer{align-items:flex-end;padding-bottom:15pt;margin-top:auto}"
+    c.begin(nt.net.Url.blank(), std.bytes.of_str("<!doctype html><style>$style</style><div id=header>$header</div><div id=footer>$footer</div>"), "utf-8")
+    while c.advance() is .Script { .. } { }
+    fill_words(mut c, words)
+    c.ready = .Interactive
+    let round: u32 = 0
+    while round < MAX_FILE_ROUNDS {
+        round += 1
+        c.find_images()
+        c.bring_to(.Nothing)
+        if !take_held(mut c) { break }
+    }
+    c.bring_to(.Nothing)
+    c
+}
+
+pub fn Page.close_margins(mut p: Page, mut c: Page) {
+    c.leave()
+    p.images.take_back(std.mem.replace(mut c.images, nt.image.Images.new(p.key)))
+}
+
+priv fn fill_words(mut c: Page, words: SheetWords) {
+    let found: Vec<(nt.base.NodeId, str)> = []
+    let at = c.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    while !at.is_none() {
+        if c.doc.node(at).kind == .Element && c.doc.attr(at, nt.base.names.CLASS) is .Some(held) {
+            let all = held.to_owned()
+            for name in all.split(" ") { for w in words.list { if name == w.0 { found.push((at, w.1.clone())) } } }
+        }
+        at = c.doc.next_in(at, nt.dom.ROOT)
+    }
+    for (n, text) in move found { let _ = try c.doc.append_text(n, .Text, text) }
+}
