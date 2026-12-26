@@ -1,0 +1,293 @@
+/// `setHTML`, `appendHTML`, `Document.parseHTML` and their relatives. After Blink's core/dom/element.cc,
+/// core/dom/node.cc and core/sanitizer/. Options and sanitizers are read in JavaScript, see
+/// `sanitizer_js.blood`, but a call without them never leaves Blood.
+namespace nt.script
+
+/// The operation of a method is this, a [[MarkupPlace]], and the bits below.
+const MARKUP_METHODS: u32 = 0xb00
+const MARKUP_UNSAFE: u32 = 0x10
+
+const AT_SET: u32 = 0
+const AT_APPEND: u32 = 1
+const AT_PREPEND: u32 = 2
+const AT_BEFORE: u32 = 3
+const AT_AFTER: u32 = 4
+const AT_REPLACE: u32 = 5
+const AT_PARSE: u32 = 6
+
+/// The names of the places, as methods have them in front of `HTML`.
+priv const MARKUP_NAMES: [str; 7] = ["set", "append", "prepend", "before", "after", "replaceWith", "parse"]
+
+/// A call of one of these methods with its options read.
+priv struct Markup {
+    text: str
+    runs_scripts: bool
+    /// The words of the sanitizer, or `None` for the usual one.
+    rules: Option<str>
+    is_sanitized: bool
+}
+
+/// What `getHTML` was asked to write.
+priv struct ShadowChoice { all: bool, roots: Vec<nt.base.NodeId> }
+
+priv fn is_markup_method(op: u32) -> bool { op >> 8 == MARKUP_METHODS >> 8 }
+
+// Tables
+
+priv fn markup_methods(mut t: Vec<Member>, places: [u32]) {
+    for at in places {
+        for unsafe_bit in [0u32, MARKUP_UNSAFE] {
+            let name = "${MARKUP_NAMES[at.to_u64()]}HTML${if unsafe_bit != 0 { "Unsafe" } else { "" }}"
+            t.push(row(name, if at == AT_PARSE { .StaticMethod } else { .Method }, MARKUP_METHODS | unsafe_bit | at, "o|o"))
+        }
+    }
+}
+
+/// What elements and shadow roots have.
+priv fn markup_of_containers(mut t: Vec<Member>) { markup_methods(mut t, [AT_SET, AT_APPEND, AT_PREPEND]) }
+/// What elements and character data have.
+priv fn markup_of_children(mut t: Vec<Member>) { markup_methods(mut t, [AT_BEFORE, AT_AFTER, AT_REPLACE]) }
+priv fn markup_of_document(mut t: Vec<Member>) { markup_methods(mut t, [AT_PARSE]) }
+
+// JavaScript
+
+/// The function that [[MARKUP_SOURCE]] makes in this world. None after throwing. The caller must not drop it.
+priv fn markup_helper(c: Call) -> Option<Value> needs { Js } {
+    let known = with_objects(c.host.objects) { mut o =>
+        for r in o.markup { if r.world == c.world { return Option.Some(r.function) } }
+        Option.None<Value>
+    }
+    if known is .Some(.Some(f)) { return .Some(f) }
+    let factory = match try Js.run(c.world, MARKUP_SOURCE, "", 1) {
+        .Ok(v) => v
+        .Err(e) => {
+            rethrow(move e)
+            return .None
+        }
+    }
+    let this = Js.undefined()
+    let given = [Js.text(nt.html.DEFAULT_SANITIZER), Js.text(nt.html.HANDLER_NAMES)]
+    let made = try Js.call(c.world, factory, this, given)
+    for v in given { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(factory)
+    match made {
+        .Ok(f) => {
+            let _ = with_objects(c.host.objects, { mut o => o.markup.push(React { world: c.world, function: f }) })
+            .Some(f)
+        }
+        .Err(e) => {
+            rethrow(move e)
+            .None
+        }
+    }
+}
+
+/// Asks the helper for something. None after throwing. The caller drops the answer.
+priv fn ask_markup(c: Call, args: [Value]) -> Option<Value> needs { Js } {
+    let .Some(f) = markup_helper(c) else { return .None }
+    let this = Js.undefined()
+    let answer = try Js.call(c.world, f, this, args)
+    Js.drop_value(this)
+    match answer {
+        .Ok(v) => .Some(v)
+        .Err(e) => {
+            rethrow(move e)
+            .None
+        }
+    }
+}
+
+/// Defines `Sanitizer` in the world, for the first look at it.
+priv fn install_markup(c: Call) needs { Js } {
+    let zero = Js.number(0.0)
+    if ask_markup(c, [zero]) is .Some(v) {
+        Js.drop_value(v)
+        Js.ret_undefined()
+    }
+    Js.drop_value(zero)
+}
+
+/// Reads the arguments, which can run the page's code. None after throwing.
+priv fn read_markup(c: Call, args: [Arg], text: view str) -> Option<Markup> needs { Js } {
+    let is_safe = c.op & MARKUP_UNSAFE == 0
+    if is_a(arg(args, 0), .Text) && is_a(arg(args, 1), .Undefined) {
+        return .Some(Markup { text: arg_text(args, 0, text).to_owned(), runs_scripts: false, rules: .None, is_sanitized: is_safe })
+    }
+    let on = if c.op & 0xf == AT_PARSE { "Document" } else {
+        c.host.page.with() { mut p =>
+            match p.doc.kind(arg_node(p, c.this)) { .Element => "Element", .ShadowRoot => "ShadowRoot", _ => "CharacterData" }
+        } ?? "Element"
+    }
+    let name = "${MARKUP_NAMES[(c.op & 0xf).to_u64()]}HTML${if is_safe { "" } else { "Unsafe" }}"
+    let given = [Js.number(1.0), Js.text(name), Js.text(on), own_arg(arg(args, 0), text), own_arg(arg(args, 1), text)]
+    let answer = ask_markup(c, given)
+    for v in given { Js.drop_value(v) }
+    let .Some(how) = answer else { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let out = Markup { text: "", runs_scripts: false, rules: .None, is_sanitized: false }
+    try {
+        let _ = Js.get(c.world, how, "markup", mut bytes)?
+        out.text = bytes.to_str() ?? ""
+        out.runs_scripts = Js.get(c.world, how, "runs", mut bytes)?.number != 0.0
+        if is_a(Js.get(c.world, how, "words", mut bytes)?, .Text) {
+            out.is_sanitized = true
+            out.rules = .Some(bytes.to_str() ?? "")
+        }
+    } catch { e => rethrow(move e) }
+    Js.drop_value(how)
+    .Some(move out)
+}
+
+// The methods
+
+/// How [[nt.html.parse_fragment_with]] treats the text. The usual sanitizer is made once for a page.
+priv fn treatment_of(mut p: nt.page.Page, c: Call, m: Markup) -> nt.html.Treatment {
+    let is_safe = c.op & MARKUP_UNSAFE == 0
+    let rules: Option<nt.html.Sanitizer> = .None
+    if m.is_sanitized {
+        rules = match m.rules {
+            .Some(words) => .Some(nt.html.Sanitizer.new(mut p.names, is_safe, words))
+            .None => {
+                let kept = with_objects(c.host.objects, { mut o => std.mem.take(mut o.usual_rules) })
+                match move kept { .Some(.Some(s)) => .Some(move s), _ => .Some(nt.html.Sanitizer.new(mut p.names, true, nt.html.DEFAULT_SANITIZER)) }
+            }
+        }
+    }
+    nt.html.Treatment { shadow_roots: true, run_scripts: m.runs_scripts, sanitizer: move rules }
+}
+
+/// Puts the usual sanitizer back for the next call.
+priv fn keep_rules(c: Call, m: Markup, mut how: nt.html.Treatment) {
+    if !m.is_sanitized || m.rules.is_some() { return }
+    let slot = std.mem.take(mut how.sanitizer)
+    let _ = with_objects(c.host.objects, { mut o => o.usual_rules = std.mem.take(mut slot) })
+}
+
+priv const HTML_CHILD: str = "Cannot insert HTML into or around a child of an html element. Use setHTML() or setHTMLUnsafe() to replace its children."
+
+/// The options of `getHTML`: which shadow roots it writes. None after throwing.
+priv fn read_shadow_choice(c: Call, args: [Arg], text: view str) -> Option<ShadowChoice> needs { Js } {
+    let out = ShadowChoice { all: false, roots: [] }
+    if is_a(arg(args, 0), .Undefined) || is_a(arg(args, 0), .Null) { return .Some(move out) }
+    let on = c.host.page.with({ mut p => p.doc.kind(arg_node(p, c.this)) == .ShadowRoot }) ?? false
+    let given = [Js.number(2.0), Js.text(if on { "ShadowRoot" } else { "Element" }), own_arg(arg(args, 0), text)]
+    let answer = ask_markup(c, given)
+    for v in given { Js.drop_value(v) }
+    let .Some(list) = answer else { return .None }
+    let bytes = std.bytes.Bytes.new()
+    try {
+        out.all = Js.get(c.world, list, "all", mut bytes)?.number != 0.0
+        let count = Js.get(c.world, list, "count", mut bytes)?.number.to_u32()
+        for i in 0..count {
+            let root = Js.get(c.world, list, std.text.show(i), mut bytes)?
+            let _ = c.host.page.with({ mut p => out.roots.push(arg_node(p, root)) })
+        }
+    } catch { e => rethrow(move e) }
+    Js.drop_value(list)
+    .Some(move out)
+}
+
+/// Whether `n` is a script, into which nothing safe can go.
+priv fn is_script_element(p: nt.page.Page, n: nt.base.NodeId) -> bool {
+    let node = p.doc.node(n)
+    node.kind == .Element && node.name == nt.base.names.SCRIPT && (node.ns == .Html || node.ns == .Svg)
+}
+
+/// The element that decides how markup for `parent` is read, or none if nothing can go there.
+priv fn markup_host(p: nt.page.Page, parent: nt.base.NodeId) -> nt.base.NodeId {
+    match p.doc.kind(parent) {
+        .Element => parent
+        .ShadowRoot | .Fragment => p.doc.host(parent)
+        _ => nt.base.NodeId.none()
+    }
+}
+
+/// Where a method inserts: the parent, the node behind, and the element for the parser. None after
+/// throwing, or when there is nothing to do.
+priv fn markup_target(p: nt.page.Page, n: nt.base.NodeId, at: u32) -> Option<(nt.base.NodeId, nt.base.NodeId, nt.base.NodeId)> needs { Js } {
+    let none = nt.base.NodeId.none()
+    if at < AT_BEFORE {
+        if at != AT_SET && p.doc.is_html(n, nt.base.names.HTML) {
+            Js.throw_dom("HierarchyRequestError", HTML_CHILD)
+            return .None
+        }
+        let contents = p.doc.contents(n)
+        let into = if contents.is_none() { n } else { contents }
+        return .Some((into, if at == AT_PREPEND { p.doc.node(into).first } else { none }, markup_host(p, n)))
+    }
+    let parent = p.doc.node(n).parent
+    if parent.is_none() { return .None }
+    let host = markup_host(p, parent)
+    let wrong = if host.is_none() { "Invalid parent for HTML insertion" }
+        else if p.doc.is_html(parent, nt.base.names.HTML) { HTML_CHILD }
+        else if p.doc.is_html(parent, nt.base.names.TEMPLATE) { "Cannot insert HTML around a direct child of a template element." }
+        else { "" }
+    if wrong != "" {
+        Js.throw_dom("HierarchyRequestError", wrong)
+        return .None
+    }
+    .Some((parent, if at == AT_BEFORE { n } else { p.doc.node(n).next }, host))
+}
+
+/// Throws if the sanitizer's configuration contradicts itself. The helper leaves this to the methods,
+/// because Blink checks it after the place.
+priv fn has_bad_rules(m: Markup) -> bool needs { Js } {
+    if m.rules != .Some("!") { return false }
+    Js.throw_type("Invalid Sanitizer configuration.")
+    true
+}
+
+priv fn markup_method(mut p: nt.page.Page, c: Call, m: Markup) needs { Js } {
+    let at = c.op & 0xf
+    if at == AT_PARSE { return parse_markup(mut p, c, m) }
+    let is_safe = c.op & MARKUP_UNSAFE == 0
+    let n = arg_node(p, c.this)
+    let .Some((parent, before, host)) = markup_target(p, n, at) else { return }
+    if has_bad_rules(m) { return }
+    if is_safe && is_script_element(p, host) { return }
+    let how = treatment_of(mut p, c, m)
+    let scripting = scripts_run_at(p, host)
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let made = try nt.html.parse_fragment_with(mut sink, host, m.text, scripting, mut how)
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    keep_rules(c, m, mut how)
+    let .Ok(done) = made else { return throw_full() }
+    if scripting { p.upgrade_below(done.root) }
+    if at == AT_SET { remove_children(mut p, c, parent) }
+    if at == AT_REPLACE { take_out(mut p, c, n) }
+    place(mut p, parent, done.root, before)
+    discard(p, c, done.root)
+    if !done.waste.is_none() { discard(p, c, done.waste) }
+}
+
+/// `Document.parseHTML` and `Document.parseHTMLUnsafe`.
+priv fn parse_markup(mut p: nt.page.Page, c: Call, m: Markup) needs { Js } {
+    if has_bad_rules(m) { return }
+    let top = make_document(mut p, .Html, "text/html", "about:blank")
+    if top.is_none() { return throw_full() }
+    let how = treatment_of(mut p, c, m)
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let made = try nt.html.parse_document_with(mut sink, top, m.text, mut how)
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    keep_rules(c, m, mut how)
+    let .Ok(waste) = made else { return throw_full() }
+    if !waste.is_none() { discard(p, c, waste) }
+    stop_scripts(mut p, top)
+    ret_node(mut p, c, top)
+}
+
+/// The scripts of a document that no window shows never run, also when they move to the page's.
+priv fn stop_scripts(mut p: nt.page.Page, top: nt.base.NodeId) {
+    let at = top
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.SCRIPT { p.doc.set_flag(at, nt.dom.STARTED, true) }
+        at = p.doc.next_linked(at, top, true)
+    }
+}
