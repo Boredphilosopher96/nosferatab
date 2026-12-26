@@ -206,7 +206,7 @@ priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut
     p.canvas = canvas_source(doc, styles, root)
     p.sort_layers(tree)
     p.find_isolation(styles, tree)
-    p.find_inks(styles, tree)
+    p.find_inks(doc, styles, tree)
     p
 }
 
@@ -233,7 +233,11 @@ priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i
     if !straight || m[0] != 1.0 { here.x = nt.base.Lu.from_px(here.x.round()) }
     if !straight || m[5] != 1.0 { here.y = nt.base.Lu.from_px(here.y.round()) }
     let up = p.places[tree.fragments[i].parent.raw.to_u64()]
-    let whole = placed(styles, tree, i, own, nt.base.Point { x: here.x, y: here.y }, nt.base.Point { x: up.x, y: up.y })
+    let corner = nt.base.Point { x: nt.base.Lu.from_px(here.x.round()), y: nt.base.Lu.from_px(here.y.round()) }
+    // A PaintOffsetTranslation: the px come out as in Chromium only when the numbers inside are as small.
+    here.x = here.x.sub(corner.x)
+    here.y = here.y.sub(corner.y)
+    let whole = placed(styles, tree, i, own, corner, nt.base.Point { x: up.x, y: up.y })
     .Some(scene.then(whole))
 }
 
@@ -246,13 +250,17 @@ priv fn Plan.find_isolation(mut p: Plan, styles: nt.style.Styles, tree: nt.layou
 }
 
 /// The transform `own` of fragment `i` about its origin, with its parent's perspective. `at` and `up`
-/// are where the fragment and its parent are on the page.
+/// are where the fragment and its parent are on the page, or in the transformed box around them. The
+/// matrix is for points counted from `at`.
 priv fn placed(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, own: Matrix4, at: nt.base.Point, parent_at: nt.base.Point) -> Matrix4 {
     let up = parent_at
     let id = tree.fragments[i].style
     let r = tree.fragments[i].rect
     let (ox, oy, oz) = position_in(styles, id, nt.css.prop.TRANSFORM_ORIGIN, r.w.to_f64().to_f32(), r.h.to_f64().to_f32())
-    let whole = about(own, at.x.to_f64() + ox, at.y.to_f64() + oy, oz)
+    // Blink keeps these numbers as f32.
+    let inside = IDENTITY
+    for k in 0..16u64 { inside.m[k] = own.m[k].to_f32().to_f64() }
+    let whole = moving(at.x.to_f64(), at.y.to_f64(), 0.0).then(about(inside, ox, oy, oz))
     // The perspective of the box around it acts on this box's depth.
     let k = tree.fragments[i].parent.raw.to_u64()
     while k != 0 && tree.fragments[k].kind == .Line {
@@ -274,11 +282,11 @@ pub fn transform_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, at: n
     let f = tree.fragments[i]
     if f.kind is .Inline | .Text | .Line { return .None }
     let own = own_matrix(styles, f.style, f.rect.w.to_f64().to_f32(), f.rect.h.to_f64().to_f32())?
-    .Some(flat(placed(styles, tree, i, own, at, up)))
+    .Some(flat(placed(styles, tree, i, own, at, up).then(moving(-at.x.to_f64(), -at.y.to_f64(), 0.0))))
 }
 
 /// Fills [[Plan.inks]] if a group will need the bounds of what is in it.
-priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree) {
+priv fn Plan.find_inks(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree) {
     let any = false
     for l in p.layers {
         let id = tree.fragments[l.fragment.to_u64()].style
@@ -286,7 +294,7 @@ priv fn Plan.find_inks(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tre
     }
     if !any { return }
     p.inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
-    for i in 0..p.places.len() { p.inks[i] = own_ink(styles, tree, p.places[i], i) }
+    for i in 0..p.places.len() { p.inks[i] = own_ink(doc, styles, tree, p.places[i], i) }
     // Children come after their parents.
     for back in 1..p.places.len() {
         let i = p.places.len() - back
@@ -314,15 +322,32 @@ priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree
     if !b.is_empty() { p.inks[to] = if a.is_empty() { b } else { a.union(b) } }
 }
 
+/// Whether fragment `i` certainly draws nothing but its children. Chromium makes a group no larger than
+/// what is drawn in it, and where the group starts decides which px a gradient rounds up.
+priv fn is_blank(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> bool {
+    let kind = tree.fragments[i].kind
+    if i == 0 || kind == .Line { return true }
+    if kind != .Box && kind != .Inline { return false }
+    let id = tree.fragments[i].style
+    let box = styles.box_of(id)
+    box.display is .Block | .Inline | .InlineBlock | .FlowRoot | .Flex | .InlineFlex | .Grid | .InlineGrid && box.appearance == .None
+        && styles.style(id).border == 0 && !has_background(styles, id) && box_shadow_of(styles, id) is .None
+        && styles.paint_of(id).outline.width.raw == 0 && !styles.paint_of(id).outline.auto
+        && !is_resizable(styles, id) && rare_value(styles, id, nt.css.prop.COLUMN_RULE_STYLE) is .None
+}
+
 /// What a fragment draws itself: its box with shadows and outline, or its text with room for glyphs
 /// that reach out of their line.
-priv fn own_ink(styles: nt.style.Styles, tree: nt.layout.Tree, at: Place, i: u64) -> RectF {
+priv fn own_ink(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, at: Place, i: u64) -> RectF {
+    if is_blank(styles, tree, i) { return RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     let r = tree.fragments[i].rect
     let out = RectF { x: at.x.to_f64().to_f32(), y: at.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() }
     let id = tree.fragments[i].style
-    if tree.fragments[i].kind == .Line { return out }
     if tree.fragments[i].kind == .Text {
-        let room = 2.0 * styles.font_of(id).size
+        // Spaces between boxes have no letters that need the room.
+        let node = tree.fragments[i].node
+        let empty = !node.is_none() && tree.fragments[i].pseudo == .None && doc.text(node).trim().len() == 0
+        let room = if empty { 0.0 } else { 2.0 * styles.font_of(id).size }
         out = out.outset(EdgesF { top: room, right: room, bottom: room, left: room })
         if text_shadow_of(styles, id) is .Some(v) { return with_shadows(styles, id, v, out) }
         return out

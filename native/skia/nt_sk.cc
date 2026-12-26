@@ -43,6 +43,7 @@
 #include "include/effects/SkImageFilters.h"
 #include "include/encode/SkPngEncoder.h"
 #include "include/utils/SkNoDrawCanvas.h"
+#include "include/utils/SkPaintFilterCanvas.h"
 #ifdef __APPLE__
 #include "include/ports/SkFontMgr_mac_ct.h"
 #include "include/ports/SkTypeface_mac.h"
@@ -711,6 +712,30 @@ class Cull {
   bool moved_ = true;
 };
 
+// Draws with `alpha` on top of what each paint has.
+class Fainter final : public SkPaintFilterCanvas {
+ public:
+  Fainter(SkCanvas *to, float alpha) : SkPaintFilterCanvas(to), alpha_(alpha) {}
+
+ protected:
+  bool onFilter(SkPaint &paint) const override {
+    paint.setAlphaf(paint.getAlphaf() * alpha_);
+    return true;
+  }
+
+ private:
+  float alpha_;
+};
+// As PaintFlags::SupportsFoldingAlpha in cc/paint. Shadows and text always get a layer.
+bool takes_alpha(uint32_t op) {
+  switch (op) {
+    case kFillRect: case kFillRRect: case kFillDRRect: case kFillPath: case kStrokePath: case kStrokeRect: case kStrokeRRect: case kLine:
+    case kGradient: case kImage: case kImageTiles:
+      return true;
+    default: return false;
+  }
+}
+
 // Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
 // start at these words.
 bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, float scale, const std::vector<uint32_t> *kept) {
@@ -727,16 +752,46 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->scale(scale, scale);
   Cull cull(*canvas);
-  auto play = [&](size_t at) {
+  constexpr size_t kNone = SIZE_MAX;
+  // Operations are counted in `kept`, or without it by the words where they start.
+  auto start = [&](size_t i) { return kept ? (i < kept->size() ? size_t((*kept)[i]) : words) : i; };
+  auto after = [&](size_t i) { return kept ? i + 1 : i + 1 + (word(list, i) >> 8); };
+  // As PlaybackFoldingIterator in cc/paint: a layer that only makes things fainter and shows a single
+  // drawing here is no layer. The drawing gets its alpha, which rounds differently. Returns where the layer
+  // ends, and in `only` the drawing, or `kNone` for an empty layer.
+  auto fold = [&](size_t i, size_t &only) {
+    only = kNone;
+    size_t depth = 0;  // of groups in the layer, which count for nothing while nothing shows in them
+    for (i = after(i); start(i) < words; i = after(i)) {
+      size_t at = start(i);
+      uint32_t head = word(list, at), op = head & 0xff;
+      if (op == kRestore) {
+        if (!depth) return i;
+        depth--;
+      } else if (op == kSave || (op == kLayer && kBlends[word(list, at + 2)] != SkBlendMode::kDstIn && kBlends[word(list, at + 2)] != SkBlendMode::kSrcOut)) {
+        depth++;
+      } else if (depth && (op == kClipRect || op == kClipRRect || op == kClipPath)) {
+      } else if (!cull.skips(op, list + (at + 1) * 4, head >> 8)) {
+        if (depth || only != kNone || !takes_alpha(op)) break;
+        only = at;
+      }
+    }
+    return kNone;
+  };
+  for (size_t i = 0; start(i) < words; i = after(i)) {
+    size_t at = start(i);
     uint32_t head = word(list, at), op = head & 0xff;
     const uint8_t *p = list + (at + 1) * 4;
-    if (!cull.skips(op, p, head >> 8)) draw(*canvas, op, p, head >> 8);
-    return at + 1 + (head >> 8);
-  };
-  if (kept) {
-    for (uint32_t at : *kept) play(at);
-  } else {
-    for (size_t at = 0; at < words;) at = play(at);
+    if (cull.skips(op, p, head >> 8)) continue;
+    if (size_t only, end; op == kLayer && word(p, 1) == 0 && (end = fold(i, only)) != kNone) {
+      if (only != kNone) {
+        Fainter fainter(canvas.get(), number(p, 0));
+        draw(fainter, word(list, only) & 0xff, list + (only + 1) * 4, word(list, only) >> 8);
+      }
+      i = end;
+    } else {
+      draw(*canvas, op, p, head >> 8);
+    }
   }
   canvas->restoreToCount(1);
   return true;
