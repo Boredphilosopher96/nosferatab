@@ -3484,8 +3484,9 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
-static void collection_ends(v8::Isolate *iso, v8::GCType, v8::GCCallbackFlags, void *data) {
+static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
+  if (type == v8::kGCTypeMarkSweepCompact) rt->patient_until = 0;
   rt->collecting.after = used_bytes(iso);
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
@@ -3629,8 +3630,15 @@ void nt_v8_rt_free(nt_v8_rt *rt) {
   g_isolates--;
 }
 void nt_v8_set_user(nt_v8_rt *rt, uint64_t user) { rt->user = user; }
+void nt_v8_give_way(nt_v8_rt *rt, uint64_t ns) { rt->quiet_until = steady_ns() + ns; }
+uint64_t nt_v8_gives_way(nt_v8_rt *rt) {
+  uint64_t until = std::min(rt->patient_until, rt->quiet_until);
+  if (!until) return 0;
+  uint64_t now = steady_ns();
+  return now < until ? until - now : 0;
+}
 int32_t nt_v8_pump(nt_v8_rt *rt, int32_t max) {
-  if (!rt->iso) return 0;
+  if (!rt->iso || nt_v8_gives_way(rt)) return 0;
   int32_t n = 0;
   // Each task is a turn of its own for the watcher, since it can run scripts: those of a FinalizationRegistry.
   for (bool more = true; more && n < max;) {
@@ -3682,6 +3690,8 @@ void nt_v8_start_marking(nt_v8_rt *rt) {
   rt->iso->AdjustAmountOfExternalAllocatedMemory(enough);
   rt->iso->AdjustAmountOfExternalAllocatedMemory(-enough);
   rt->live = heap_size(rt);
+  // What scripts make while V8 marks counts as alive, so it must not take long.
+  rt->patient_until = steady_ns() + 200'000'000;
 }
 void nt_v8_set_loading(nt_v8_rt *rt, int32_t on) {
   if (rt->iso) rt->iso->SetIsLoading(on != 0);
