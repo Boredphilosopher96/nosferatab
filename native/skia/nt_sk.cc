@@ -369,11 +369,12 @@ enum Op : uint32_t {
   kSave = 1, kRestore, kTransform, kClipRect, kClipRRect, kFillRect, kFillRRect, kFillDRRect, kGlyphs, kImage, kLayer, kLine,
   kBoxShadow, kClipPath, kFillPath, kStrokePath, kStrokeRect, kStrokeRRect, kClipInk,
   kShadowPath, kShadowGlyphs, kGradient, kTransform3d, kFilterLayer, kShape, kBackdrop, kWave,
-  kImageTiles = 40, kSheet, kPlane, kOps
+  kImageTiles = 40, kSheet, kPlane, kBackdropLayer, kOps
 };
 // Words of each operation. The ones that end in a path or in glyphs have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 4, 14};
-bool opens(uint32_t op) { return op == kSave || op == kLayer || op == kFilterLayer || op == kPlane || op == kSheet; }
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 6, 5, 13, 5, 13, 25, 5, 10, 6, 9, 17, 1, 2, 5, 6, 14, 5, 5, 6, 28, 9, 6, 11, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 4, 14, 17};
+bool opens(uint32_t op) { return op == kSave || op == kLayer || op == kFilterLayer || op == kPlane || op == kSheet || op == kBackdropLayer; }
+bool looks_below(uint32_t op) { return op == kBackdrop || op == kBackdropLayer; }
 enum Filter : uint32_t { kMatrix, kBlur, kDropShadow, kShadowOnly, kLightness, kGraph, kFilters };
 constexpr uint32_t kFilterWords[kFilters] = {20, 1, 4, 4, 0, 1};
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRect, kRRect, kArc, kConic, kUnion, kOval, kVerbs };
@@ -457,7 +458,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
     if (op == 0 || op >= kOps || (op > kWave && op < kImageTiles) || n > words - at) return false;
     const uint8_t *p = list + at * 4;
     bool open = op == kGlyphs || op == kClipInk || op == kClipPath || op == kFillPath || op == kStrokePath || op == kShadowPath || op == kShadowGlyphs ||
-                op == kGradient || op == kFilterLayer || op == kShape || op == kBackdrop || op == kPlane;
+                op == kGradient || op == kFilterLayer || op == kShape || looks_below(op) || op == kPlane;
     bool has_corner = (op == kImage || op == kImageTiles) && n == kWords[op] + 2;
     if (open ? n < kWords[op] : n != kWords[op] && !has_corner) return false;
     switch (op) {
@@ -470,6 +471,7 @@ bool list_is_sound(const uint8_t *list, size_t words, bool &looks, int level = 0
       case kRestore: if (!depth--) return false; break;
       case kLayer: if (word(p, 1) >= std::size(kBlends)) return false; depth++; break;
       case kFilterLayer: if (word(p, 1) >= std::size(kBlends) || !filters_are_sound(p, 6, n)) return false; depth++; break;
+      case kBackdropLayer: depth++; [[fallthrough]];
       case kBackdrop: if (!filters_are_sound(p, 17, n)) return false; looks = true; break;
       case kGradient: if ((n - kWords[op]) % 5 || word(p, 18) > 2 || word(p, 19) >> 8 >= std::size(kBlends) || word(p, 20) >= std::size(kSpaces) || word(p, 21) > 3) return false; break;
       case kShadowPath: if (word(p, 4) > 2 || !path_is_sound(p, 5, n)) return false; break;
@@ -1091,6 +1093,11 @@ float filter_reach(const uint8_t *p, size_t i, size_t n) {
   return sum;
 }
 
+bool has_graph(const uint8_t *p, size_t i, size_t n) {
+  for (; i < n; i += 1 + kFilterWords[word(p, i)]) if (word(p, i) == kGraph) return true;
+  return false;
+}
+
 // Grows a tile by the rows that its pixels depend on through backdrop filters. Skia blurs no wider than
 // a sigma of 532, so more than kMostRows takes a pile of them, and then the rest is left out.
 constexpr int64_t kMostRows = 4096;
@@ -1109,11 +1116,13 @@ void add_seen_rows(const uint8_t *list, size_t words, const nt_sk_tile &t, int64
     else if (op == kRestore) { m = outer.back(); outer.pop_back(); }
     else if (op == kTransform) m.preConcat(SkMatrix::MakeAll(number(p, 0), number(p, 2), number(p, 4), number(p, 1), number(p, 3), number(p, 5), 0, 0, 1));
     else if (op == kTransform3d) m.preConcat(matrix3_at(p));
-    else if (op == kBackdrop) {
+    else if (looks_below(op)) {
       float reach = filter_reach(p, 17, n);
-      if (reach == 0) continue;
+      // Where the steps of an SVG filter look isn't known, but they see no further than the box.
+      bool far = has_graph(p, 17, n);
+      if (reach == 0 && !far) continue;
       SkRect r = m.mapRect(rect_at(p, 0));
-      float scale = m.hasPerspective() ? -1 : m.getMaxScale();
+      float scale = far || m.hasPerspective() ? -1 : m.getMaxScale();
       looks.push_back({r.top() - 1, r.bottom() + 1, scale < 0 ? r.height() : reach * scale + 1});
     }
   }
@@ -1225,21 +1234,22 @@ void draw(SkCanvas &canvas, uint32_t op, const uint8_t *p, size_t n) {
     case kShape: draw_shape(canvas, p, n); break;
     case kGradient: draw_gradient(canvas, p, n); break;
     case kWave: draw_wave(canvas, rect_at(p, 0), number(p, 4), number(p, 5), number(p, 6), number(p, 7), number(p, 8), word(p, 9)); break;
-    case kBackdrop: {
+    case kBackdrop: case kBackdropLayer: {
       // As SoftwareRenderer::GetBackdropFilterShader in Chromium's viz has it. Under a transform or at a
       // scale of 2, that one takes the mirror's place in the wrong px, so that the blur fades out before
       // the right and lower edges. Chromium's GPU renderer doesn't, and neither does this.
-      SkAutoCanvasRestore restore(&canvas, true);
+      int count = canvas.getSaveCount();
+      if (op == kBackdrop) canvas.save();
       SkRect seen = whole_px(canvas.getTotalMatrix(), rect_at(p, 0));
       canvas.clipRRect(rrect_at(p, 4), true);
       float left = reaching.left();
-      if (SkRect near; near_enough(canvas, seen, filter_reach(p, 17, n), &near)) seen = near;
+      if (SkRect near; !has_graph(p, 17, n) && near_enough(canvas, seen, filter_reach(p, 17, n), &near)) seen = near;
       sk_sp<SkImageFilter> source = SkImageFilters::Crop(seen, SkTileMode::kMirror, nullptr);
       sk_sp<SkImageFilter> f = SkImageFilters::Compose(filters_at(p, 17, n, scale_near(canvas.getTotalMatrix(), rect_at(p, 0)), left), std::move(source));
       SkPaint paint;
       paint.setAlphaf(number(p, 16));
       canvas.saveLayer(SkCanvas::SaveLayerRec(&seen, &paint, f.get(), 0));
-      canvas.restore();
+      if (op == kBackdrop) canvas.restoreToCount(count);
       break;
     }
     case kLayer: case kFilterLayer: {
@@ -1426,7 +1436,7 @@ struct Drawing {
       uint32_t op = word(list, at) & 0xff;
       const uint8_t *p = list + (at + 1) * 4;
       size_t n = word(list, at) >> 8;
-      filters |= op == kFilterLayer || op == kBackdrop;
+      filters |= op == kFilterLayer || looks_below(op);
       if (plane) {
         if (opens(op)) plane++;
         if (op == kRestore) plane--;
@@ -1531,7 +1541,7 @@ SkRect ink_of(uint32_t op, const uint8_t *p, size_t n) {
   };
   auto path = [&](size_t from) { return path_at(p, from, n, 0).getBounds(); };
   switch (op) {
-    case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: case kBackdrop: case kWave: return rect_at(p, 0);
+    case kFillRect: case kFillRRect: case kFillDRRect: case kGradient: case kBackdrop: case kBackdropLayer: case kWave: return rect_at(p, 0);
     case kStrokeRect: return grown(rect_at(p, 0), number(p, 4) / 2);
     case kStrokeRRect: return grown(rect_at(p, 0), number(p, 12) / 2);
     case kImage: return rect_at(p, 5);
@@ -1635,7 +1645,7 @@ std::optional<SkColor4f> color_of_list(const uint8_t *list, size_t words, const 
         }
         continue;
       }
-      case kLayer: case kFilterLayer: case kClipPath: case kPlane: return std::nullopt;
+      case kLayer: case kFilterLayer: case kClipPath: case kPlane: case kBackdropLayer: return std::nullopt;
       default: if (!canvas.quickReject(ink_of(op, p, n))) return std::nullopt;
     }
   }
@@ -1662,7 +1672,7 @@ std::optional<SkColor4f> ground_of_list(const uint8_t *list, size_t words, const
       else if (op == kRestore) inside--;
       continue;
     }
-    if (op == kLayer || op == kFilterLayer || op == kPlane) { inside = 1; continue; }
+    if (op == kLayer || op == kFilterLayer || op == kPlane || op == kBackdropLayer) { inside = 1; continue; }
     if (op == kSave || op == kRestore || op == kTransform || op == kTransform3d || op == kClipRect || op == kClipRRect || op == kClipPath) { draw(canvas, op, p, n); continue; }
     if ((op != kFillRect && op != kFillRRect) || !canvas.getTotalMatrix().rectStaysRect()) continue;
     SkRect r = rect_at(p, 0);
@@ -1892,7 +1902,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
     const uint8_t *p = list + (at + 1) * 4;
     if (cull.skips(op, p, head >> 8)) continue;
     uint32_t before = std::exchange(last, op);
-    if (budget_now && (++count % 8 == 0 || op == kRestore || op == kBackdrop || op == kImage || op == kImageTiles || op == kBoxShadow || op == kPlane) && budget_now->is_over()) return leave(false);
+    if (budget_now && (++count % 8 == 0 || op == kRestore || looks_below(op) || op == kImage || op == kImageTiles || op == kBoxShadow || op == kPlane) && budget_now->is_over()) return leave(false);
     drawing_picture = reaching.levels.empty() ? shown : SkRect::MakeEmpty();
     if (composes && at < from) {
       uint32_t only = opens(op) ? uint32_t(kSave) : op;
@@ -1962,7 +1972,7 @@ void keep_near(const uint8_t *list, size_t words, SkIRect area, float scale, std
       kept.push_back(uint32_t(at));
       switch (op) {
         case kSave: case kRestore: case kTransform: case kTransform3d: case kClipRect: case kClipRRect: draw(canvas, op, p, n); break;
-        case kLayer: case kSheet: canvas.save(); break;
+        case kLayer: case kSheet: case kBackdropLayer: canvas.save(); break;
         case kFilterLayer: case kPlane: filtered = 1; break;
         default: break;
       }
@@ -1997,7 +2007,7 @@ size_t end_of_tiles(const uint8_t *list, size_t words) {
   size_t depth = 0, layer = 0, first = 0;  // the depth and place of the outermost open layer
   for (size_t at = 0; at < words; at += 1 + (word(list, at) >> 8)) {
     uint32_t op = word(list, at) & 0xff;
-    if (op == kBackdrop || op == kSheet) return layer ? first : at;
+    if (looks_below(op) || op == kSheet) return layer ? first : at;
     if (opens(op)) {
       depth++;
       if (!layer && op != kSave) layer = depth, first = at;
@@ -2113,9 +2123,9 @@ struct Work {
       if (op == kRestore) { s = outer.back(); outer.pop_back(); }
       else if (op == kTransform) s.m.preConcat(matrix_at(p, 0));
       else if (op == kTransform3d || op == kPlane) s.m.preConcat(matrix3_at(p));
-      else if (op == kFilterLayer || op == kBackdrop) {
-        size_t first = op == kBackdrop ? 17 : 6;
-        SkRect box = rect_at(p, op == kBackdrop ? 0 : 2);
+      else if (op == kFilterLayer || looks_below(op)) {
+        size_t first = op == kFilterLayer ? 6 : 17;
+        SkRect box = rect_at(p, op == kFilterLayer ? 2 : 0);
         float scale = scale_near(s.m, box), left = s.left, cost = 1, reach = s.reach;
         for (size_t i = first; i < n;) {
           uint32_t f = word(p, i++);
@@ -2138,7 +2148,7 @@ struct Work {
         }
         if (!(reach >= 0)) reach = most;
         layers.push_back({s.m.mapRect(box).makeOutset(reach - s.reach, reach - s.reach), reach, cost});
-        looks |= op == kBackdrop;
+        looks |= looks_below(op);
         if (op == kFilterLayer) s.left = left, s.reach = reach;
       }
     }
@@ -2267,7 +2277,7 @@ void prepare(const uint8_t *list, size_t words, const nt_sk_tile &t) {
         break;
       }
       // Their effects reach further than they draw, but where doesn't matter for the size.
-      case kLayer: case kFilterLayer: case kSheet: canvas.save(); break;
+      case kLayer: case kFilterLayer: case kSheet: case kBackdropLayer: canvas.save(); break;
       default: break;
     }
     at += head >> 8;

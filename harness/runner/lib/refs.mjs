@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { Chromium, PIN } from './chromium.mjs';
+import { Chromium, chromiumFlags, PIN } from './chromium.mjs';
 import { sourceHasher } from './cases.mjs';
 import { captureDriven } from './drive.mjs';
 import { Browser } from '../../wpt/lib/browser.mjs';
@@ -31,10 +31,14 @@ export function readManifest(platform) {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
 }
 
+// The flags that a platform's references are made with, short of the profile, which is a new one each time.
+const flagsOn = (platform) => chromiumFlags('', platform.startsWith('linux')).filter((f) => !f.startsWith('--user-data-dir')).join(' ');
+
 // Why a reference can't be trusted for this case, or null when it is current.
 function staleReason(manifest, c, hash) {
   if (!manifest) return 'no references for this platform';
   if (manifest.chromium !== PIN.version) return `references are from Chromium ${manifest.chromium}, the pin is ${PIN.version}`;
+  if (manifest.flags !== flagsOn(manifest.platform)) return 'references were made with other flags';
   if (!manifest.cases[c.id]) return 'no reference for this case';
   if (manifest.cases[c.id] !== hash(c)) return 'fixture changed after its reference was made';
   return null;
@@ -79,9 +83,9 @@ export async function generate(cases, { all, log = () => {} }) {
       if (!entries[id]) fs.rmSync(path.join(dir, id), { recursive: true, force: true });
     }
   }
-  const keep = !all && previous?.chromium === PIN.version ? previous.cases : {};
+  const keep = !all && previous?.chromium === PIN.version && previous.flags === flagsOn(OWN_REFS) ? previous.cases : {};
   const merged = Object.fromEntries(Object.entries({ ...keep, ...entries }).sort(([a], [b]) => (a < b ? -1 : 1)));
   fs.writeFileSync(path.join(dir, 'manifest.json'),
-    `${JSON.stringify({ platform: OWN_REFS, chromium: PIN.version, os: osVersion(), cases: merged }, null, 1)}\n`);
+    `${JSON.stringify({ platform: OWN_REFS, chromium: PIN.version, flags: flagsOn(OWN_REFS), os: osVersion(), cases: merged }, null, 1)}\n`);
   return dir;
 }
