@@ -132,7 +132,9 @@ void nt_want(nt_net *net, int fd, unsigned what) {
 
 static int on_socket(CURL *c, curl_socket_t fd, int what, void *user, void *unused) {
   (void)c, (void)unused;
-  nt_want(user, fd, what == CURL_POLL_REMOVE ? 0 : (what & CURL_POLL_IN ? NT_POLL_READ : 0) | (what & CURL_POLL_OUT ? NT_POLL_WRITE : 0));
+  crowd *all = user;
+  nt_watch_of(all->net, fd)->crowd = all;
+  nt_want(all->net, fd, what == CURL_POLL_REMOVE ? 0 : (what & CURL_POLL_IN ? NT_POLL_READ : 0) | (what & CURL_POLL_OUT ? NT_POLL_WRITE : 0));
   return 0;
 }
 
@@ -150,7 +152,7 @@ static int on_close(void *user, curl_socket_t fd) {
 
 static int on_timer(CURLM *multi, long ms, void *user) {
   (void)multi;
-  ((nt_net *)user)->due = ms < 0 ? NEVER : ms == 0 ? 0 : nt_now() + (int64_t)ms * 1000000;
+  ((crowd *)user)->due = ms < 0 ? NEVER : ms == 0 ? 0 : nt_now() + (int64_t)ms * 1000000;
   return 0;
 }
 
@@ -318,6 +320,8 @@ static const char *failure_name(job *j, CURLcode code) {
   }
 }
 
+static crowd *crowd_of(const job *j) { return &j->net->crowds[(j->flags & NT_NET_STREAM) != 0]; }
+
 /* Takes it off the list and frees it. */
 static void drop(job *j) {
   nt_net *net = j->net;
@@ -327,7 +331,7 @@ static void drop(job *j) {
       break;
     }
   if (j->is_open) nt_want(net, j->socket, 0);
-  if (j->curl) curl.multi_remove_handle(net->multi, j->curl);
+  if (j->curl) curl.multi_remove_handle(crowd_of(j)->multi, j->curl);
   if (j->http) nt_http_drop(j);
   job_free(j);
 }
@@ -355,14 +359,9 @@ static void finish(job *j, CURLcode code) {
 
 /* ---- Streams. */
 
-/* Curl counts connections of streams too, and they must not keep requests from getting one. */
-static void make_room(nt_net *net) {
-  long streams = 0;
-  for (job *j = net->running; j; j = j->next) streams += (j->flags & NT_NET_STREAM) != 0;
-  if (streams == net->streams) return;
-  net->streams = streams;
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS + streams);
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS + streams);
+static void count_streams(nt_net *net) {
+  net->streams = 0;
+  for (job *j = net->running; j; j = j->next) net->streams += (j->flags & NT_NET_STREAM) != 0;
 }
 
 /* Writes what waits and reads what is there. Frees the stream when it has ended. */
@@ -460,14 +459,15 @@ static void load_curl(void) {
   if (!curl_missing && curl.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) curl_missing = "libcurl does not start";
 }
 
-static void open_multi(nt_net *net) {
-  net->multi = nt_need(curl.multi_init());
-  curl.multi_setopt(net->multi, CURLMOPT_SOCKETFUNCTION, on_socket);
-  curl.multi_setopt(net->multi, CURLMOPT_SOCKETDATA, net);
-  curl.multi_setopt(net->multi, CURLMOPT_TIMERFUNCTION, on_timer);
-  curl.multi_setopt(net->multi, CURLMOPT_TIMERDATA, net);
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS);
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
+static void open_crowd(nt_net *net, crowd *all) {
+  *all = (crowd){net, nt_need(curl.multi_init()), NEVER};
+  curl.multi_setopt(all->multi, CURLMOPT_SOCKETFUNCTION, on_socket);
+  curl.multi_setopt(all->multi, CURLMOPT_SOCKETDATA, all);
+  curl.multi_setopt(all->multi, CURLMOPT_TIMERFUNCTION, on_timer);
+  curl.multi_setopt(all->multi, CURLMOPT_TIMERDATA, all);
+  if (all != net->crowds) return;
+  curl.multi_setopt(all->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS);
+  curl.multi_setopt(all->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
 }
 
 /* The headers as curl wants them. */
@@ -499,8 +499,9 @@ void nt_begin_curl(job *j) {
     nt_fail(j, "net::ERR_FAILED", curl_missing);
     return;
   }
-  if (!net->multi) open_multi(net);
-  make_room(net);
+  crowd *all = crowd_of(j);
+  if (!all->multi) open_crowd(net, all);
+  count_streams(net);
   j->list = header_list(&j->headers);
   CURL *c = j->curl = nt_need(curl.easy_init());
   int ok = 1;
@@ -519,8 +520,9 @@ void nt_begin_curl(job *j) {
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
   SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
   /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. The
-   * connection of a stream never tells, so beside one a request would wait for good. */
-  SET(CURLOPT_PIPEWAIT, net->streams ? 0L : 1L);
+   * connection of a stream never tells, so beside one a request would wait for good. Without TLS there
+   * is no HTTP/2, and waiting would only put a slow answer in the way of all others. */
+  SET(CURLOPT_PIPEWAIT, net->streams || !strncasecmp(j->url, "http:", 5) ? 0L : 1L);
   SET(CURLOPT_ACCEPT_ENCODING, "");
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
@@ -556,20 +558,20 @@ void nt_begin_curl(job *j) {
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
   }
 #undef SET
-  if (!ok || curl.multi_add_handle(net->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
+  if (!ok || curl.multi_add_handle(all->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
 }
 
-/* Does what curl and the streams can do without waiting for a socket. */
-static void settle(nt_net *net) {
+/* Does what curl can do without waiting for a socket. */
+static void settle_crowd(crowd *all) {
   int active = 0, left = 0;
   /* Curl asks for another call right away when it has more to do. The limit only keeps a bug from holding up the page. */
-  for (int i = 0; net->multi && i < 1000; i++) {
-    if (net->due == 0 || (net->due != NEVER && net->due <= nt_now())) {
-      net->due = NEVER;
-      curl.multi_socket_action(net->multi, CURL_SOCKET_TIMEOUT, 0, &active);
+  for (int i = 0; all->multi && i < 1000; i++) {
+    if (all->due == 0 || (all->due != NEVER && all->due <= nt_now())) {
+      all->due = NEVER;
+      curl.multi_socket_action(all->multi, CURL_SOCKET_TIMEOUT, 0, &active);
     }
     CURLMsg *m;
-    while ((m = curl.multi_info_read(net->multi, &left)))
+    while ((m = curl.multi_info_read(all->multi, &left)))
       if (m->msg == CURLMSG_DONE) {
         job *j = NULL;
         CURLcode code = m->data.result;
@@ -577,8 +579,14 @@ static void settle(nt_net *net) {
         if (code == CURLE_OK && j->flags & NT_NET_STREAM) stream_opened(j);
         else finish(j, code);
       }
-    if (net->due != 0) break;
+    if (all->due != 0) break;
   }
+}
+
+/* Does what curl and the streams can do without waiting for a socket. */
+static void settle(nt_net *net) {
+  settle_crowd(&net->crowds[0]);
+  settle_crowd(&net->crowds[1]);
   if (net->streams)
     for (job *j = net->running, *next; j; j = next) {
       next = j->next;
@@ -586,7 +594,9 @@ static void settle(nt_net *net) {
     }
   if (net->has_room || net->patience != NEVER) nt_http_settle(net);
   /* An alarm that comes too early does no harm, so setting it back would only cost. */
-  int64_t next = net->due < net->patience ? net->due : net->patience;
+  int64_t next = net->patience;
+  for (int i = 0; i < 2; i++)
+    if (net->crowds[i].due < next) next = net->crowds[i].due;
   if (next < net->alarm) {
     int64_t wait = next - nt_now();
     nt_poll_timer(net->set, wait > 0 ? (uint64_t)wait : 1);
@@ -617,9 +627,9 @@ static int handle(nt_net *net, const nt_poll_event *got, int n) {
       /* Errors and hang-ups show in a read. */
       if (got[i].what & ~(unsigned)NT_POLL_WRITE) stream->readable = 1;
     } else if (!w->wants) set_watch(net, fd, w, 0); /* An idle connection that the server closed. Curl finds out when it wants to use it. */
-    else {
+    else if (w->crowd) {
       unsigned what = (unsigned)got[i].what;
-      curl.multi_socket_action(net->multi, fd, (what & NT_POLL_READ ? CURL_CSELECT_IN : 0) | (what & NT_POLL_WRITE ? CURL_CSELECT_OUT : 0) | (what & NT_POLL_BROKEN ? CURL_CSELECT_ERR : 0), &active);
+      curl.multi_socket_action(w->crowd->multi, fd, (what & NT_POLL_READ ? CURL_CSELECT_IN : 0) | (what & NT_POLL_WRITE ? CURL_CSELECT_OUT : 0) | (what & NT_POLL_BROKEN ? CURL_CSELECT_ERR : 0), &active);
     }
   }
   settle(net);
@@ -682,7 +692,7 @@ nt_net *nt_net_open(const uint8_t *ca_file, size_t ca_file_len) {
   nt_net *net = nt_need(calloc(1, sizeof *net));
   if (ca_file_len) net->ca_file = text(ca_file, ca_file_len);
   net->set = nt_poll_open();
-  net->due = net->alarm = net->patience = NEVER;
+  net->alarm = net->patience = net->crowds[0].due = net->crowds[1].due = NEVER;
   pthread_mutex_init(&net->lock, NULL);
 #ifdef __APPLE__
   pthread_cond_init(&net->end, NULL);
@@ -712,7 +722,8 @@ void nt_net_close(nt_net *net) {
     pthread_join(net->thread, NULL);
     while (net->running) drop(net->running);
     nt_http_close(net);
-    if (net->multi) curl.multi_cleanup(net->multi);
+    for (int i = 0; i < 2; i++)
+      if (net->crowds[i].multi) curl.multi_cleanup(net->crowds[i].multi);
   }
   while (net->first) {
     event *next = net->first->next;
@@ -822,7 +833,7 @@ static void cancel(nt_net *net, uint64_t key, int shift) {
     }
   }
   if (some) {
-    if (net->multi) make_room(net);
+    count_streams(net);
     /* Another request may get the connection. */
     settle(net);
   }

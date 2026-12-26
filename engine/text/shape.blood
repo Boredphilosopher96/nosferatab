@@ -12,6 +12,9 @@ pub struct ShapeOptions {
     pub word_spacing: f32 = 0.0
     /// A space at the very start of the text gets word spacing only when spaces are preserved.
     pub preserve_spaces: bool = false
+    /// Nothing changes across a space, as in Blink's canvas (`CachingWordShapeIterator`). Layout shapes
+    /// lines as a whole instead, where fonts can move a letter and a space closer together.
+    pub word_by_word: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -71,24 +74,22 @@ pub fn Shaped.clear(mut s: Shaped) {
     s.places.clear()
 }
 
-/// What the letters cover, from the start of the text on its baseline. `ShapeResult::ComputeInkBounds`
+/// What the letters color, from the start of the text on its baseline. ShapeResultView::ComputeInkBounds.
 pub fn Shaped.ink(s: Shaped) -> Option<Ink> needs { Shaper } {
     let all: Option<Ink> = .None
-    let start: f32 = 0.0
-    let ids: Vec<u16> = []
+    // In 1/65536 px, as HarfBuzz positions.
+    let pen: f64 = 0.0
     let inks: Vec<Ink> = []
     for r in s.runs {
-        ids.clear()
+        let glyphs = s.glyphs.view_of()[r.glyph_start..r.glyph_end]
         inks.clear()
-        for g in s.glyphs[r.glyph_start..r.glyph_end] { ids.push(g.id.to_u16()) }
-        Shaper.ink(r.font, r.size, ids, mut inks)
-        let x = start
-        for i in 0..inks.len() {
-            let g = s.glyphs[r.glyph_start + i]
-            let k = inks[i]
-            if k.x1 > k.x0 && k.y1 > k.y0 {
-                let (dx, dy) = (x + g.dx, g.dy)
-                let at = Ink { x0: k.x0 + dx, y0: k.y0 + dy, x1: k.x1 + dx, y1: k.y1 + dy }
+        Shaper.ink(r.font, r.size, [(g.id & 0xffff).to_u16() for g in glyphs], mut inks)
+        for i in 0..glyphs.len() {
+            let g = glyphs[i]
+            if i < inks.len() && inks[i].x1 > inks[i].x0 && inks[i].y1 > inks[i].y0 {
+                let k = inks[i]
+                let x = (pen / 65536.0).to_f32() + g.dx
+                let at = Ink { x0: x + k.x0, y0: g.dy + k.y0, x1: x + k.x1, y1: g.dy + k.y1 }
                 all = .Some(match all {
                     .Some(a) => Ink {
                         x0: std.num.min(a.x0, at.x0), y0: std.num.min(a.y0, at.y0), x1: std.num.max(a.x1, at.x1), y1: std.num.max(a.y1, at.y1)
@@ -96,9 +97,8 @@ pub fn Shaped.ink(s: Shaped) -> Option<Ink> needs { Shaper } {
                     .None => at
                 })
             }
-            x += g.advance
+            pen += (g.advance.to_f64() * 65536.0).trunc()
         }
-        start += r.width
     }
     all
 }
@@ -175,6 +175,7 @@ pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segment
     out.start = start
     out.end = end
     out.rtl = options.rtl
+    t.last_word = .None
     if start >= end { return }
     let i = segments.find(start)
     let at = start
@@ -186,7 +187,10 @@ pub fn Text.shape(mut t: Text, set: FontSetId, text: view str, segments: Segment
         i += 1
     }
     out.sort_runs()
-    if options.letter_spacing != 0.0 || options.word_spacing != 0.0 { out.add_spacing(text, options) }
+    if options.letter_spacing != 0.0 || options.word_spacing != 0.0 {
+        out.add_spacing(text, options)
+        t.last_word = .None
+    }
     out.sum_runs()
 }
 
@@ -210,6 +214,17 @@ fn Text.shape_segment(mut t: Text, set: u64, text: view str, start: u64, end: u6
     let fallback = Fallback { stage: .Families, index: 0, first: .None }
     let vs: VsMode = .Strict
     let head: u64 = 0
+    if options.word_by_word {
+        let part = ShapeOptions { word_by_word: false, ..options }
+        let at = start
+        while at < end {
+            let to = at + 1
+            if b[at] != ' ' { while to < end && b[to] != ' ' { to += 1 } }
+            t.shape_segment(set, text, at, to, segment, part, mut out)
+            at = to
+        }
+        return
+    }
     t.scratch.queue.clear()
     t.scratch.asked.clear()
     t.scratch.returned.clear()
@@ -455,12 +470,14 @@ priv fn Shaped.sort_runs(mut s: Shaped) {
     s.runs.sort_unstable_by({ a, b => if rtl { b.start.cmp(a.start) } else { a.start.cmp(b.start) } })
 }
 
-/// `IsCursiveScript`: letters join, so nothing goes between them.
-priv fn is_cursive(script: u8) -> bool {
-    match nt.text.unicode.script_tag(script) {
-        0x41726162 | 0x526f6867 | 0x4d616e64 | 0x4d6f6e67 | 0x4e6b6f6f | 0x50686167 | 0x53797263 => true // Arab Rohg Mand Mong Nkoo Phag Syrc
-        _ => false
+priv fn has_own_script(b: [u8], start: u64, end: u64) -> bool {
+    let at = start
+    while at < end {
+        let c = nt.text.unicode.char_at(b, at)
+        if !nt.text.unicode.props(c.c).is_common() { return true }
+        at += c.len
     }
+    false
 }
 
 /// `ApplySpacing`
@@ -469,7 +486,8 @@ priv fn Shaped.add_spacing(mut s: Shaped, text: view str, options: ShapeOptions)
     let letter = spacing(options.letter_spacing)
     let word = spacing(options.word_spacing)
     for r in s.runs {
-        let cursive = is_cursive(r.script)
+        // A word by itself, such as a number, doesn't take the script of its neighbors.
+        let cursive = nt.text.unicode.is_cursive(r.script) && (!options.word_by_word || has_own_script(b, r.start, r.end))
         for i in r.glyph_start..r.glyph_end {
             // Only after the last glyph of a cluster.
             if i + 1 < r.glyph_end && s.glyphs[i].cluster == s.glyphs[i + 1].cluster { continue }

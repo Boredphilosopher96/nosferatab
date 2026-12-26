@@ -63,7 +63,11 @@ typedef struct job {
 
 /* What `set` knows of a descriptor. `wants` is what curl or a stream asked for last. The socket of an
  * idle connection stays registered, so that using it again costs no system call. */
-typedef struct watch { uint8_t on, wants, is_ours; nt_conn *conn; } watch;
+typedef struct watch { uint8_t on, wants, is_ours; nt_conn *conn; struct crowd *crowd; } watch;
+
+/* Handles that share connections, and when curl wants to be called again for them, in ns. `multi` is NULL
+ * until one of them needs curl. */
+typedef struct crowd { struct nt_net *net; CURLM *multi; int64_t due; } crowd;
 
 /* Whoever has the lock does the work, and never waits meanwhile. That is the engine's thread, each time it
  * looks for events, so a request needs no other thread. While a script holds that thread up, the network
@@ -77,12 +81,14 @@ struct nt_net {
   nt_poll *set;
   watch *watches;
   size_t watches_len;
-  CURLM *multi; /* NULL until a request needs curl. */
+  /* Requests, and streams while they connect. Beside requests, curl would close an open stream to make room
+   * for the next one. */
+  crowd crowds[2];
   nt_conn *conns;
   /* A connection got free or was closed, and a request may wait for one. */
   int has_room;
-  /* When curl wants to be called again, and when the timer of `set` goes off, in ns. */
-  int64_t due, alarm;
+  /* When the timer of `set` goes off, in ns. */
+  int64_t alarm;
   /* When we give up on the first connection that isn't open yet. */
   int64_t patience;
   job *running; /* Newest first. */
