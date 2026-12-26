@@ -1,0 +1,462 @@
+/// Finds an element by the words that a person or an outline sees on it: its text, or its accessible name.
+///
+/// An exact match beats one that ignores case, and that beats a part of a longer text. Among equals, what
+/// is covered by something loses, then plain text loses to controls, then the page to an open menu or
+/// dialog in front of it. If several are left, nobody can tell which one is meant, so all are named.
+namespace nt.inspect
+
+pub enum ByText {
+    /// `sure` when it is something to act on that says exactly this. Otherwise something better may be on
+    /// its way, such as the menu that the last click opens.
+    One { node: nt.base.NodeId, sure: bool }
+    /// The first few in the words of an outline, and how many there are.
+    Several { some: Vec<str>, count: u64 }
+    None
+}
+
+/// Places of a part of a text that are looked at. With more, the answer is `Several` anyway.
+priv const MAX_PLACES: u64 = 500
+/// Elements that a failure names.
+priv const MAX_NAMED: u64 = 5
+/// A control with more in it than this is no simple button.
+priv const MAX_INSIDE: u32 = 200
+
+priv const PART: u64 = 0
+priv const ANY_CASE: u64 = 1
+priv const EXACT: u64 = 2
+
+/// The text of the page as it shows, with white space collapsed, and where each element's part of it is.
+priv struct Words {
+    all: str
+    /// The same in lower case, with everything in the same place.
+    low: str
+    /// White space is due before the next word.
+    gap: bool
+    /// Where each row of the tree starts and ends.
+    from: Vec<u64>
+    to: Vec<u64>
+    /// Rows in the order of their start.
+    order: Vec<u32>
+}
+
+/// An element that says it.
+priv struct Hit {
+    node: nt.base.NodeId
+    row: u32
+    acts: bool
+    /// Transparent, as controls behind a drawn one and buttons that wait for the pointer are.
+    faint: bool
+    /// The menu or dialog around it that lies over other content, or none.
+    layer: nt.base.NodeId
+    words: str
+}
+
+/// Brings layout up to date and looks for `text`. With `to_fill`, fields come first.
+pub fn by_text(mut p: nt.page.Page, text: view str, to_fill: bool) -> ByText needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let wanted = nt.inspect.ax.simplify(text)
+    if wanted.is_empty() { return .None }
+    let (hits, tier) = gather(p, wanted, to_fill)
+    if hits.len() > 1 { hits = in_front(mut p, move hits) }
+    if hits.len() > 1 { hits = prefer(move hits, { h => !h.faint }) }
+    if hits.len() > 1 { hits = prefer(move hits, { h => h.acts }) }
+    if hits.len() > 1 { hits = on_top(mut p, move hits) }
+    if hits.is_empty() { return .None }
+    if hits.len() == 1 { return .One { node: hits[0].node, sure: hits[0].acts && tier >= ANY_CASE } }
+    let some: Vec<str> = []
+    for i in 0..std.num.min(hits.len(), MAX_NAMED) { some.push(hits[i].words.clone()) }
+    .Several { some, count: hits.len() }
+}
+
+/// Keeps those for which `good` holds, unless it holds for none.
+priv fn prefer(move hits: Vec<Hit>, good: view Hit -> bool) -> Vec<Hit> {
+    if hits.any({ h => good(h) }) { hits.retain({ h => good(h) }) }
+    hits
+}
+
+/// The best kind of match that something visible has.
+priv fn gather(p: view nt.page.Page, wanted: str, to_fill: bool) -> (Vec<Hit>, u64) {
+    let x = nt.inspect.ax.read(p)
+    let count = x.t.rows.len()
+    let w = Words { all: "", low: "", gap: false, from: Vec.filled(count, 0u64), to: Vec.filled(count, 0u64), order: [] }
+    w.gather_row(x, 1)
+    let low = lower(wanted)
+    let tiers: [Vec<u32>; 3] = [[], [], []]
+    for id in 1..count.to_u32() {
+        let r = x.t.get(id)
+        if r.kind != .Node || !x.c.is_element(r.node) || r.box == 0 || r.has(nt.inspect.ax.HIDDEN | nt.inspect.ax.INERT | nt.inspect.ax.IN_POPUP) { continue }
+        let (from, to) = w.span(id)
+        if to - from == low.len() && w.low[from..to] == low { tiers[if w.all[from..to] == wanted { EXACT } else { ANY_CASE }].push(id) }
+        if r.has(nt.inspect.ax.IGNORED) || !(from == to || acts(x, id) || is_labeled(x, id)) { continue }
+        let name = nt.inspect.ax.simplify(x.name(id).text)
+        if name.len() < wanted.len() { continue }
+        if name == wanted { tiers[EXACT].push(id) } else {
+            let small = lower(name)
+            if small == low { tiers[ANY_CASE].push(id) } else if find_whole(small, low).is_some() { tiers[PART].push(id) }
+        }
+    }
+    for tier in [EXACT, ANY_CASE, PART] {
+        if tier == PART { w.places(x, low, mut tiers[PART]) }
+        let hits = settle(x, tiers[tier], to_fill)
+        if hits.is_empty() { continue }
+        if hits.len() > 1 {
+            for i in 0..std.num.min(hits.len(), MAX_PLACES) { hits[i].words = describe_row(x, w, hits[i].row) }
+            find_layers(x, mut hits)
+        }
+        return (move hits, tier)
+    }
+    ([], PART)
+}
+
+/// Characters keep their places, so the few that take more or fewer bytes in lower case stay as they are.
+priv fn lower(s: view str) -> str {
+    let low = s.lower()
+    if low.len() == s.len() { return low }
+    let out = ""
+    for c in s.chars() { out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+priv fn Words.add(mut w: Words, s: view str) {
+    let from: u64 = 0
+    while from < s.len() {
+        if nt.inspect.ax.is_space(s.byte(from)) {
+            w.gap = true
+            from += 1
+            continue
+        }
+        let end = from
+        while end < s.len() && !nt.inspect.ax.is_space(s.byte(end)) { end += 1 }
+        if w.gap && !w.all.is_empty() {
+            w.all.push(" ")
+            w.low.push(" ")
+        }
+        w.gap = false
+        w.all.push(s[from..end])
+        w.low.push(lower(s[from..end]))
+        from = end
+    }
+}
+
+/// Reads what is in a row, whose place in the text it notes. What a field holds and the list of a closed
+/// `select` don't count.
+priv fn Words.gather_row(mut w: Words, x: nt.inspect.ax.Ax, id: u32) {
+    let r = x.t.get(id)
+    w.from[id.to_u64()] = w.all.len()
+    w.order.push(id)
+    if r.role == nt.inspect.role.STATIC_TEXT && r.first == 0 {
+        if r.box != 0 && !r.has(nt.inspect.ax.HIDDEN | nt.inspect.ax.INERT) {
+            if r.kind == .Node { w.add(x.t.flow.text(r.box)) } else { w.add(x.t.own_text(id)) }
+        }
+    } else if r.role == nt.inspect.role.LINE_BREAK { w.gap = true }
+    else if !(r.kind is .Editor | .Popup | .Marker) {
+        let apart = r.box != 0 && (!x.t.flow.get(r.box).has(nt.inspect.ax.INLINE) || x.t.flow.get(r.box).has(nt.inspect.ax.ATOMIC))
+        if apart { w.gap = true }
+        let at = r.first
+        while at != 0 {
+            w.gather_row(x, at)
+            at = x.t.get(at).next
+        }
+        if apart { w.gap = true }
+    }
+    w.to[id.to_u64()] = w.all.len()
+}
+
+/// Where the text of a row is, without the space before it.
+priv fn Words.span(w: Words, id: u32) -> (u64, u64) {
+    let from = w.from[id.to_u64()]
+    let to = w.to[id.to_u64()]
+    if from < to && w.all.byte(from) == ' ' { from += 1 }
+    (from, to)
+}
+
+/// Adds the innermost element around each place where the text is.
+priv fn Words.places(w: Words, x: nt.inspect.ax.Ax, low: str, mut out: Vec<u32>) {
+    let from: u64 = 0
+    for _ in 0..MAX_PLACES {
+        let at = from + (find_whole(w.low[from..], low) ?? { return })
+        from = at + low.len()
+        // The last row that starts here or before. The one wanted is that or one around it.
+        let (a, b) = (0u64, w.order.len())
+        while a < b {
+            let middle = (a + b) / 2
+            if w.from[w.order[middle].to_u64()] <= at { a = middle + 1 } else { b = middle }
+        }
+        if a == 0 { continue }
+        let id = w.order[a - 1]
+        while id != 0 && (w.to[id.to_u64()] < from || x.t.get(id).kind != .Node || !x.c.is_element(x.t.get(id).node)) { id = x.t.get(id).parent }
+        if id != 0 { out.push(id) }
+    }
+}
+
+/// Where a text is. A number at either end of it is not a part of a longer one, so that row 3 is not
+/// row 30.
+pub fn find_whole(all: view str, wanted: view str) -> Option<u64> {
+    let from: u64 = 0
+    while from < all.len() {
+        let at = from + (all[from..].find(wanted) ?? { return .None })
+        let end = at + wanted.len()
+        let cuts_front = at > 0 && is_digit(wanted.byte(0)) && is_digit(all.byte(at - 1))
+        let cuts_back = end < all.len() && is_digit(wanted.byte(wanted.len() - 1)) && is_digit(all.byte(end))
+        if !cuts_front && !cuts_back { return .Some(at) }
+        // A digit is one byte, so this starts a character.
+        from = if cuts_front { at + 1 } else { end }
+    }
+    .None
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether a click on it is meant to do something.
+priv fn is_control(x: nt.inspect.ax.Ax, id: u32) -> bool {
+    let r = x.t.get(id)
+    r.kind == .Node && x.c.is_element(r.node) && (r.is(nt.inspect.role.CONTROL | nt.inspect.role.LINK_LIKE) || nt.inspect.ax.is_clickable(x.c, x.t, id))
+}
+
+/// That, or it takes the focus, or it is a choice in a menu.
+priv fn acts(x: nt.inspect.ax.Ax, id: u32) -> bool {
+    let r = x.t.get(id)
+    r.has(nt.inspect.ax.FOCUSABLE) || is_control(x, id) || x.t.get(r.parent).role is nt.inspect.role.MENU | nt.inspect.role.LIST_BOX
+}
+
+priv fn is_labeled(x: nt.inspect.ax.Ax, id: u32) -> bool {
+    let n = x.t.get(id).node
+    x.c.has(n, nt.base.names.ARIA_LABEL) || x.c.has(n, nt.base.names.ARIA_LABELLEDBY)
+}
+
+/// Turns rows that say it into elements to choose from: the button around a word in its place, only
+/// visible ones, and none that holds another one.
+priv fn settle(x: nt.inspect.ax.Ax, rows: Vec<u32>, to_fill: bool) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let taken: Vec<u32> = []
+    for row in rows {
+        let id = button_around(x, row)
+        // Without a box of its own, what is around it stands for it.
+        while x.t.get(id).box == 0 && x.t.get(id).parent != 0 { id = x.t.get(id).parent }
+        if x.t.get(id).kind != .Node || !x.c.is_element(x.t.get(id).node) { continue }
+        taken.push(id)
+    }
+    taken.sort_by_key({ t => t })
+    taken.dedup()
+    for id in taken {
+        let node = x.t.get(id).node
+        let .Some(faint) = look(x.c.page, node) else { continue }
+        out.push(Hit { node, row: id, acts: acts(x, id), faint, layer: nt.base.NodeId.none(), words: "" })
+    }
+    // A row comes before the rows in it, so only the next one needs a look.
+    let inner: Vec<Hit> = []
+    for i in 0..out.len() {
+        if i + 1 < out.len() && is_row_in(x, out[i + 1].row, out[i].row) { continue }
+        inner.push(out[i].clone())
+    }
+    if to_fill && inner.any({ h => is_field(x, h.row) }) { inner.retain({ h => is_field(x, h.row) }) }
+    inner
+}
+
+priv fn is_row_in(x: nt.inspect.ax.Ax, id: u32, top: u32) -> bool {
+    let at = x.t.get(id).parent
+    while at > top { at = x.t.get(at).parent }
+    at == top
+}
+
+priv fn is_field(x: nt.inspect.ax.Ax, id: u32) -> bool {
+    x.is_text_field(id) || x.c.is_html(x.t.get(id).node, nt.base.names.SELECT) || x.c.input(x.t.get(id).node) is .Color | .Date | .Range
+}
+
+/// The nearest control around a row, if there is no other one in it. A card that opens on a click and has
+/// buttons of its own is not what its title means.
+priv fn button_around(x: nt.inspect.ax.Ax, id: u32) -> u32 {
+    let at = id
+    while at != 0 && !is_control(x, at) { at = x.t.get(at).parent }
+    if at == 0 || at == id { return id }
+    let row = x.t.get(at).first
+    let steps: u32 = 0
+    while row != 0 {
+        steps += 1
+        if steps > MAX_INSIDE || is_control(x, row) { return id }
+        if x.t.get(row).first != 0 { row = x.t.get(row).first } else {
+            while row != at && x.t.get(row).next == 0 { row = x.t.get(row).parent }
+            if row == at { break }
+            row = x.t.get(row).next
+        }
+    }
+    at
+}
+
+/// None when nobody can see it. Else whether it is transparent.
+priv fn look(p: view nt.page.Page, node: nt.base.NodeId) -> Option<bool> {
+    if !p.is_visible(node) { return .None }
+    let at = node
+    let faint = false
+    while !at.is_none() && at != nt.dom.ROOT {
+        let style = p.styles.of(at)
+        let box = p.styles.box_of(style)
+        // Texts for screen readers sit in a box of 1 px, and closed parts have no height.
+        if at == node || box.overflow_x != .Visible || box.overflow_y != .Visible {
+            if p.border_box(at) is .Some(r) { if r.w <= 1.0 || r.h <= 1.0 { return .None } }
+        }
+        if p.styles.paint_of(style).opacity == 0.0 { faint = true }
+        at = p.doc.parent_or_host(at)
+    }
+    .Some(faint)
+}
+
+/// The words for it in an outline, and what it is in.
+priv fn describe_row(x: nt.inspect.ax.Ax, w: Words, id: u32) -> str {
+    let r = x.t.get(id)
+    let out = role_word(x.role(id))
+    let name = nt.inspect.ax.simplify(x.name(id).text)
+    let (from, to) = w.span(id)
+    let said: view str = if name.is_empty() { w.all[from..to] } else { name }
+    push_quoted(mut out, said, MAX_WORDS)
+    push_reference(x, r.node, mut out)
+    if x.is_disabled(id) { out.push(" disabled") }
+    let up = x.t.shown_parent(id)
+    while up > 1 {
+        let role = x.t.get(up).role
+        let is_row = role is nt.inspect.role.ROW | nt.inspect.role.LAYOUT_TABLE_ROW | nt.inspect.role.LIST_ITEM | nt.inspect.role.ARTICLE
+        let named = nt.inspect.ax.simplify(x.name(up).text)
+        if named.is_empty() && is_row { named = w.all[w.span(up).0..w.span(up).1].clone() }
+        // A cell or wrapper with nothing else in it tells nothing.
+        let tells = !named.is_empty() && named != name || role is nt.inspect.role.NAVIGATION | nt.inspect.role.BANNER | nt.inspect.role.DIALOG | nt.inspect.role.MENU | nt.inspect.role.LIST_BOX
+        if tells {
+            out.push(" in ${if role == nt.inspect.role.LAYOUT_TABLE_ROW { "row" } else { role_word(x.role(up)) }}")
+            if !named.is_empty() { push_quoted(mut out, named, MAX_WORDS) }
+            break
+        }
+        up = x.t.shown_parent(up)
+    }
+    out
+}
+
+priv const MAX_WORDS: u64 = 50
+
+// What is in front
+
+/// Leaves out what is behind something else at its middle. What has to be scrolled to may be free.
+priv fn in_front(mut p: nt.page.Page, move hits: Vec<Hit>) -> Vec<Hit> needs { nt.text.Shaper } {
+    let free: Vec<Hit> = []
+    for h in hits {
+        let .Some(on_page) = p.border_box(h.node) else { continue }
+        let r = p.in_window(on_page)
+        let top = p.element_at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+        if top.is_none() || p.doc.is_within_host(top, h.node) || p.doc.is_within_host(h.node, top) { free.push(h.clone()) }
+    }
+    if free.is_empty() { hits } else { free }
+}
+
+/// Finds the menu or dialog that each is in, if that lies over other content. A menu that is a part of
+/// the page, such as one at its side, is no better than the rest.
+priv fn find_layers(x: nt.inspect.ax.Ax, mut hits: Vec<Hit>) {
+    let p = x.c.page
+    let known: Vec<(nt.base.NodeId, bool)> = []
+    for h in mut hits {
+        let layer = layer_of(x, h.row)
+        if layer.is_none() { continue }
+        let over: Option<bool> = .None
+        for (n, is_over) in known { if n == layer { over = .Some(is_over) } }
+        let is_over = over ?? (p.states.get(layer) & (nt.css.MODAL | nt.css.POPOVER_OPEN) != 0 || lies_over(x, layer))
+        if over.is_none() { known.push((layer, is_over)) }
+        if is_over { h.layer = layer }
+    }
+}
+
+/// The nearest menu, list, dialog or popover around a row that is placed freely.
+priv fn layer_of(x: nt.inspect.ax.Ax, id: u32) -> nt.base.NodeId {
+    let p = x.c.page
+    let at = id
+    let found = nt.base.NodeId.none()
+    while at != 0 {
+        let r = x.t.get(at)
+        if r.kind == .Node && x.c.is_element(r.node) {
+            if found.is_none() && (r.role is nt.inspect.role.DIALOG | nt.inspect.role.ALERT_DIALOG | nt.inspect.role.MENU | nt.inspect.role.LIST_BOX || p.states.get(r.node) & (nt.css.MODAL | nt.css.POPOVER_OPEN) != 0) { found = r.node }
+            if !found.is_none() && p.styles.box_of(p.styles.of(r.node)).position is .Absolute | .Fixed { return found }
+        }
+        at = r.parent
+    }
+    nt.base.NodeId.none()
+}
+
+/// Whether some text, picture or control of the page is where the layer is.
+priv fn lies_over(x: nt.inspect.ax.Ax, layer: nt.base.NodeId) -> bool {
+    let p = x.c.page
+    let .Some(l) = p.border_box(layer) else { return false }
+    for id in 1..x.t.rows.len().to_u32() {
+        let r = x.t.get(id)
+        if r.kind != .Node || r.box == 0 || r.first != 0 || r.has(nt.inspect.ax.HIDDEN | nt.inspect.ax.IN_POPUP) || p.doc.is_within_host(r.node, layer) { continue }
+        if p.border_box(r.node) is .Some(b) { if shared_middle(l, b).is_some() { return true } }
+    }
+    false
+}
+
+/// The middle of what two boxes share.
+priv fn shared_middle(a: nt.page.CssRect, b: nt.page.CssRect) -> Option<(f64, f64)> {
+    let left = std.num.max(a.x, b.x)
+    let top = std.num.max(a.y, b.y)
+    let right = std.num.min(a.x + a.w, b.x + b.w)
+    let bottom = std.num.min(a.y + a.h, b.y + b.h)
+    if right - left < 1.0 || bottom - top < 1.0 { .None } else { .Some(((left + right) / 2.0, (top + bottom) / 2.0)) }
+}
+
+/// What is in an open menu or dialog beats what is not, and the front one of two beats the other.
+priv fn on_top(mut p: nt.page.Page, move hits: Vec<Hit>) -> Vec<Hit> needs { nt.text.Shaper } {
+    let best = nt.base.NodeId.none()
+    for h in hits {
+        if h.layer.is_none() || h.layer == best { continue }
+        if best.is_none() || is_above(mut p, h.layer, best) { best = h.layer }
+    }
+    if best.is_none() { return hits }
+    let out: Vec<Hit> = []
+    for h in hits { if h.layer == best || !h.layer.is_none() && !is_above(mut p, best, h.layer) { out.push(h.clone()) } }
+    out
+}
+
+priv fn is_above(mut p: nt.page.Page, a: nt.base.NodeId, b: nt.base.NodeId) -> bool needs { nt.text.Shaper } {
+    if p.doc.is_within_host(a, b) { return true }
+    if p.doc.is_within_host(b, a) { return false }
+    let .Some(ra) = p.border_box(a) else { return false }
+    let .Some(rb) = p.border_box(b) else { return false }
+    let .Some((px, py)) = shared_middle(p.in_window(ra), p.in_window(rb)) else { return false }
+    let top = p.element_at(px, py)
+    p.doc.is_within_host(top, a)
+}
+
+// When nothing says it
+
+/// What says nearly the same, best first, in the words of an outline. Styles and layout must be current.
+pub fn like_text(p: view nt.page.Page, text: view str) -> Vec<str> {
+    let x = nt.inspect.ax.read(p)
+    let count = x.t.rows.len()
+    let w = Words { all: "", low: "", gap: false, from: Vec.filled(count, 0u64), to: Vec.filled(count, 0u64), order: [] }
+    w.gather_row(x, 1)
+    let low = lower(nt.inspect.ax.simplify(text))
+    let parts = std.text.split_whitespace(low)
+    let best: Vec<(u64, u32)> = []
+    for id in 1..count.to_u32() {
+        let r = x.t.get(id)
+        if r.kind != .Node || !x.c.is_element(r.node) || r.has(nt.inspect.ax.IGNORED) { continue }
+        // The list of a closed `select` has no boxes, but `fill` takes what it says.
+        let is_option = r.has(nt.inspect.ax.IN_POPUP) && x.c.is_html(r.node, nt.base.names.OPTION)
+        if !is_option && (r.box == 0 || !acts(x, id) && !r.is(nt.inspect.role.HEADING_LIKE)) { continue }
+        let name = lower(nt.inspect.ax.simplify(x.name(id).text))
+        if name.len() > MAX_NAME { continue }
+        let score: u64 = 0
+        for s in parts { if find_whole(name, s).is_some() { score += s.len() } }
+        // Less than half of it is another text.
+        if score * 2 < low.len() || name != low && (is_option || look(p, r.node).is_none()) { continue }
+        let at = best.len()
+        while at > 0 && best[at - 1].0 < score { at -= 1 }
+        if at >= MAX_LIKE { continue }
+        let _ = try best.insert(at, (score, id))
+        best.truncate(MAX_LIKE)
+    }
+    let out: Vec<str> = []
+    for (_, id) in best {
+        let words = describe_row(x, w, id)
+        if !x.t.get(id).has(nt.inspect.ax.IN_POPUP) && look(p, x.t.get(id).node).is_none() { words.push(", which has no visible box") }
+        out.push(words)
+    }
+    out
+}
+
+priv const MAX_LIKE: u64 = 3

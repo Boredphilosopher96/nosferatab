@@ -61,6 +61,12 @@ An agent pays for every word it reads and waits for every call. So:
 - **Pictures are the dearest answer.** A viewport of 1280x720 costs about 1,200 tokens, ten times what
   `layout` does. So one that is shown is drawn at about 800x450, where text stays legible, and `detail`
   gets all of it. `layout` also says how an element is out of line with the sibling beside or above it.
+- **A target can be what the page says.** `text=Last 7 days` finds the element with this text or accessible
+  name, so an agent opens a menu and chooses from it in one `act`, without a snapshot in between. An exact
+  match beats one that ignores case, which beats a part. Controls beat plain text, and an open menu or
+  dialog beats what it lies over. When several are left, the answer names them with their references.
+  An action takes text that is no control, or a match in part, only after 100 ms of page time, in which
+  something better can come.
 - **What isn't in the document can be reached all the same.** A virtual table holds only the rows that
   show. `act` with `scroll` and `text` moves down until the text shows, in one call, and answers that row
   and the two around it. A canvas chart is only pixels, but scripts draw its texts through this engine, so
