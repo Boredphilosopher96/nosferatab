@@ -83,6 +83,8 @@ NT_API void nt_v8_limit(nt_v8_rt *, uint32_t ms);
 NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
+/* The bytes that the whole process has from malloc now, V8's heap not included. Slow: for tests. */
+NT_API uint64_t nt_v8_malloced(void);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
 /* Who made the current host call: the name of the member, the innermost place in a script, and the
  * nearest caller in another file, if any. Walks the stack, so ask only when it matters. Returns 0 outside of a call. */

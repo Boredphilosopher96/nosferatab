@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
@@ -1209,6 +1214,16 @@ void nt_v8_terminate(nt_v8_rt *rt) { rt->iso->TerminateExecution(); }
 void nt_v8_collect(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
+}
+uint64_t nt_v8_malloced(void) {
+#ifdef __APPLE__
+  malloc_statistics_t s;
+  malloc_zone_statistics(nullptr, &s);
+  return s.size_in_use;
+#else
+  struct mallinfo2 m = mallinfo2();
+  return uint64_t(m.uordblks) + m.hblkhd;
+#endif
 }
 void nt_v8_heap_stats(nt_v8_rt *rt, nt_v8_heap *o) {
   v8::Isolate::Scope is(rt->iso);
