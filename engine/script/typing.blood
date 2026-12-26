@@ -147,43 +147,6 @@ priv fn backspace_from(b: [u8], at: u64) -> u64 {
     one
 }
 
-/// The place in the line above or below at the same distance from the line's start, in characters.
-priv fn line_beside(b: [u8], at: u64, way: Way, column: u64) -> u64 {
-    let start = step_from(b, at, .Back, .Line)
-    let to: u64 = 0
-    if way == .Up {
-        if start == 0 { return 0 }
-        to = step_from(b, start - 1, .Back, .Line)
-    } else {
-        let end = step_from(b, at, .On, .Line)
-        if end == b.len() { return end }
-        to = end + 1
-    }
-    for _ in 0..column {
-        if to >= b.len() || b[to] == '\n' { return to }
-        to = nt.text.unicode.next_cluster(b, 0, to)
-    }
-    to
-}
-
-/// As many lines up or down. Past the first and the last line are the ends of the text.
-priv fn page_beside(b: [u8], at: u64, way: Way, column: u64, lines: u64) -> u64 {
-    let to = at
-    for _ in 0..lines { to = line_beside(b, to, way, column) }
-    if way == .Up { if step_from(b, to, .Back, .Line) == 0 { 0 } else { to } }
-    else if step_from(b, to, .On, .Line) == b.len() { b.len() } else { to }
-}
-
-priv fn column_of(b: [u8], at: u64) -> u64 {
-    let i = step_from(b, at, .Back, .Line)
-    let n: u64 = 0
-    while i < at {
-        i = nt.text.unicode.next_cluster(b, 0, i)
-        n += 1
-    }
-    n
-}
-
 // Events
 
 /// Fires `beforeinput` or `input` and says whether a listener canceled it.
@@ -278,7 +241,7 @@ priv fn edit_kind(e: Edit) -> str {
 }
 
 /// Changes the focused field as the user does. `text` is only for `.Insert` and `.Paste`.
-priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js } {
+priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js, nt.text.Shaper } {
     let deletes = e is .Delete { .. } | .Cut | .TakeAway
     let locked = h.page.with({ mut p => p.is_disabled(node.node) || deletes && is_read_only(p, node.node) }) ?? true
     if locked { return }
@@ -298,7 +261,13 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
                 if before.from == before.to {
                     let shown = p.doc.shown_text(n)
                     let at = before.from.to_u64()
-                    let to = if way == .Back && reach == .Character { backspace_from(shown, at) } else { step_from(shown, at, way, reach) }
+                    let to = if way == .Back && reach == .Character { backspace_from(shown, at) } else if reach == .Line && p.is_html(n, nt.base.names.TEXTAREA) {
+                        let rows = p.field_rows(n)
+                        let row = rows.row_at(at, p.input.line_end)
+                        let edge = if way == .Back { rows.start(row) } else { rows.end(row) }
+                        // At the edge it takes what is beside it.
+                        if edge == at { step_from(shown, at, way, .Character) } else { edge }
+                    } else { step_from(shown, at, way, reach) }
                     p.select(n, nt.dom.Selection { from: std.num.min(at, to).to_u32(), to: std.num.max(at, to).to_u32(), direction: .None })
                 }
                 ""
@@ -403,7 +372,6 @@ priv fn add_mark(mut m: NumberMarks, c: u32) {
 priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, extend: bool) needs { nt.text.Shaper } {
     let moved = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return false }
-        let page = if reach == .Page { p.lines_per_page(n) } else { 0 }
         let old = p.selection_of(n)
         let shown = p.doc.shown_text(n)
         let back = old.direction == .Backward
@@ -412,12 +380,30 @@ priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, exten
         let vertical = way == .Up || way == .Down
         // Without Shift it starts at the end of the selection that it goes past.
         if vertical && !extend { loose = (if way == .Up { old.from } else { old.to }).to_u64() }
-        let column = if vertical { p.input.column ?? column_of(shown, loose) } else { 0 }
         let one_line = !p.is_html(n, nt.base.names.TEXTAREA)
-        let to = if vertical {
-            if one_line { if way == .Up { 0 } else { shown.len() } }
-            else if reach == .Page { page_beside(shown, loose, way, column, page) }
-            else { line_beside(shown, loose, way, column) }
+        let column: Option<f64> = .None
+        // The new place is at the end of a line that wraps there.
+        let ends = false
+        let to = if one_line && vertical { if way == .Up { 0 } else { shown.len() } }
+        else if vertical || reach == .Line && !one_line {
+            let rows = p.field_rows(n)
+            let row = rows.row_at(loose, p.input.line_end)
+            if vertical {
+                let x = p.input.column ?? p.caret_x_in(rows, row, loose)
+                let lines = if reach == .Page { p.lines_per_page(n).to_i64() } else { 1 }
+                let found = p.field_offset_beside(rows, row, if way == .Up { 0 - lines } else { lines }, x)
+                // A page that ends in the first or the last row goes on to the end.
+                if reach == .Page {
+                    let there = rows.row_at(found.0, found.1)
+                    if way == .Up && there == 0 { found = (0, false) }
+                    if way == .Down && rows.row_at(shown.len(), false) == there { found = (shown.len(), false) }
+                } else { column = .Some(x) }
+                ends = found.1
+                found.0
+            } else if way == .Back { rows.start(row) } else {
+                ends = rows.wraps(row)
+                rows.end(row)
+            }
         } else if !extend && old.from != old.to && reach == .Character {
             // An arrow first gives up the selection, on the side it points to.
             (if way == .Back { old.from } else { old.to }).to_u64()
@@ -429,10 +415,14 @@ priv fn move_caret(h: Host, node: nt.base.NodeRef, way: Way, reach: Reach, exten
                 direction: if to == fixed { .None } else if backward { .Backward } else { .Forward }
             }
         }
-        p.input.column = if vertical && reach != .Page { .Some(column) } else { .None }
-        if new.from == old.from && new.to == old.to { return false }
-        p.select(n, new)
-        true
+        p.input.column = column
+        if new.from != old.from || new.to != old.to {
+            p.select(n, new)
+            p.input.line_end = ends
+            return true
+        }
+        p.input.line_end = ends
+        false
     }
     if moved == .Some(true) { selection_changed(h, node) }
 }
