@@ -121,6 +121,8 @@ pub struct Browser {
     priv options: Options
     /// Connections, cookies and requests, which all pages share.
     pub net: nt.net.SessionRef
+    /// What the pages of each browser context store, by the context's number in `net`.
+    stores: Vec<(u32, nt.store.StoreRef)>
     /// What the next document is called in `net`.
     priv next_owner: u32
     priv tabs: Vec<Tab>
@@ -164,7 +166,7 @@ pub enum Turn {
 }
 
 pub fn Browser.new(move options: Options) -> Browser {
-    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), next_owner: 1, tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, walks: [], last_walk: 0, profile: .None }
+    Browser { options: move options, net: nt.net.SessionRef.open(nt.net.Session.new()), stores: [], next_owner: 1, tabs: [], next: 0, queue: [], waiting: [], batches: [], last_batch: 0, replies: [], events: [], seeks: [], films: [], casts: [], unshown: .None, owes_pages: false, walks: [], last_walk: 0, profile: .None }
 }
 
 pub fn Browser.submit(mut b: Browser, move e: nt.proto.Envelope) { b.queue.push(move e) }
@@ -193,6 +195,7 @@ pub fn Browser.close(mut b: Browser) needs { nt.net.Fetcher, std.sys.Fs, std.sys
     while !b.tabs.is_empty() { b.close_tab(b.tabs.len() - 1) }
     b.finish_profile()
     b.net.close()
+    for x in b.stores { x.1.close() }
 }
 
 /// Sleeps after [[Turn.Wait]] until something can happen. For a caller that waits for nothing else.
@@ -907,7 +910,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     if b.tabs.len() >= MAX_PAGES { fail failure("too_many_pages", "$MAX_PAGES pages are open", "close one, or open the URL in an existing page") }
     nt.script.Js.limit(b.options.script_limit_ms)
     let owner = b.new_owner()
-    let page = b.new_page(viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
+    let page = b.new_page(id, viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
     b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", given_up: 0, extended: false, online_since: 0, console: Console.new(), owners: [owner], profile: .None })
@@ -930,6 +933,7 @@ priv fn Browser.close_tab(mut b: Browser, i: u64)
     let _ = host.page.with({ mut p => p.close_images() })
     host.close()
     b.options.hosts.release(host.group)
+    for x in b.stores { let _ = x.1.with({ mut s => s.close_tab(store_tab(page)) }) }
     b.tabs.retain({ t => t.id != page })
     b.casts.retain({ c => c.page != page })
     b.walks.retain({ w => w.page != page })
@@ -948,6 +952,24 @@ priv fn Browser.drop_loading(mut b: Browser, i: u64) {
     let old = std.mem.replace(mut b.tabs[i].loading, .None)
     if old is .Some(l) { let _ = b.net.with({ mut s => s.close_owner(l.owner) }) }
 }
+
+/// The storage of a browser context, 0 for the default one. Empty the first time.
+pub fn Browser.store_of(mut b: Browser, context: u32, key: std.crypto.SipKey) -> nt.store.StoreRef {
+    for x in b.stores { if x.0 == context { return x.1 } }
+    let store = nt.store.StoreRef.open(nt.store.Store.new(key))
+    b.stores.push((context, store))
+    store
+}
+
+/// Forgets a browser context with its cookies and storage. Its pages have to be closed.
+pub fn Browser.close_context(mut b: Browser, context: u32) {
+    let _ = b.net.with({ mut s => s.close_context(context) })
+    for x in b.stores { if x.0 == context { x.1.close() } }
+    b.stores.retain({ x => x.0 != context })
+}
+
+/// A page's number in the store, where 0 is none.
+priv fn store_tab(page: u32) -> u32 { page.wrapping_add(1) }
 
 priv fn Browser.new_owner(mut b: Browser) -> u32 {
     b.next_owner += 1
@@ -983,11 +1005,13 @@ priv fn emulated(kind: str, features: [nt.proto.MediaFeature]) -> (nt.css.Media,
     (m, known)
 }
 
-priv fn Browser.new_page(b: Browser, view: nt.layout.Viewport, media: nt.css.Media, owner: u32) -> nt.page.Page needs { std.sys.Random, nt.paint.Raster } fails { nt.proto.Failure } {
+priv fn Browser.new_page(mut b: Browser, tab: u32, view: nt.layout.Viewport, media: nt.css.Media, owner: u32) -> nt.page.Page needs { std.sys.Random, nt.paint.Raster } fails { nt.proto.Failure } {
     let key: Result<std.crypto.SipKey, std.os.Errno> = try std.crypto.SipKey.random()
     let .Ok(sip) = move key else { fail failure("internal", "the system gave no random numbers", "") }
     let p = nt.page.Page.new(sip, nt.page.Options { viewport: view, virtual_time: b.options.virtual_time, media })
     p.join(b.net, owner)
+    let context = b.net.with({ mut s => s.context_of(owner) }) ?? 0
+    p.keep_in(b.store_of(context, sip), store_tab(tab))
     p.images.page = nt.paint.Raster.open_page()
     p.canvases.keep_words = b.options.canvas_words
     p
@@ -1055,7 +1079,7 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
         .Some(.Loaded { id: _, head, body }) => {
             let view = b.tabs[i].host.page.with({ mut p => p.options.viewport }) ?? viewport(1280, 720, 1.0)?
             let media = b.tabs[i].host.page.with({ mut p => p.options.media }) ?? nt.css.Media { width: 0.0, height: 0.0 }
-            let next = b.new_page(view, media, owner)?
+            let next = b.new_page(b.tabs[i].id, view, media, owner)?
             let mime = head.mime()
             let shown: Result<nt.page.Fetched, nt.page.LoadFailed> = try next.show(head, move body)
             match move shown {
