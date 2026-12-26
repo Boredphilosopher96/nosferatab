@@ -161,7 +161,9 @@ assert.equal(await run(`(async () => {
   const outer = await attach(page.session, '/logs.js')
   const inner = await attach(outer, '/log.js')
   const [thrown] = await until(() => all('Runtime.exceptionThrown', inner).length && all('Runtime.exceptionThrown', inner))
-  assert.match(thrown.exceptionDetails.text, /Error: no/)
+  // As in Chromium: what was thrown has the message.
+  assert.equal(thrown.exceptionDetails.text, 'Uncaught')
+  assert.match(thrown.exceptionDetails.exception.description, /^Error: no/)
   assert.ok(thrown.exceptionDetails.url.endsWith('/log.js'))
   assert.deepEqual([logged(outer), logged(inner), logged(page.session)], [['log out /logs.js'], ['log up in /log.js', 'warning got 1 /log.js'], []])
   assert.equal(await evaluate(inner, 'new Promise((done) => setTimeout(() => done(name), 5))'), 'in')
