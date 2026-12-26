@@ -1,11 +1,13 @@
 /// `Content-Security-Policy`: which scripts, styles and requests a document may have. After
 /// https://w3c.github.io/webappsec-csp/ and Blink's core/frame/csp/csp_directive_list.cc, whose words are
-/// also those of the messages. `sandbox`, `frame-ancestors` and `require-trusted-types-for` are read elsewhere.
+/// also those of the messages. `require-trusted-types-for` is read elsewhere.
 namespace nt.net
 
+@derive(Eq)
 priv struct Directive { name: str, values: Vec<str>, text: str }
 
 /// One policy of a document. All of them have to agree.
+@derive(Eq)
 pub struct Policy {
     priv directives: Vec<Directive>
     priv text: str
@@ -28,6 +30,8 @@ pub struct Breach {
     pub reports: bool
     /// The script that asked, if a request did it.
     pub by: Option<Starter> = .None
+    /// Where the policy wants to hear of it.
+    pub to: Vec<str> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -54,15 +58,39 @@ priv fn push_policies(mut out: Vec<Policy>, text: str, reports: bool, own: Url) 
     for one in text.split(",") {
         let directives: Vec<Directive> = []
         for part in one.split(";") {
-            let words: Vec<str> = [w.clone() for w in std.text.split_whitespace(part)]
+            let words = words_of(part)
             if words.is_empty() { continue }
             let name = std.text.ascii_lower_str(words[0])
-            // The first of a name counts.
-            if directives.any({ d => d.name == name }) { continue }
-            directives.push(Directive { name, values: words[1..].to_vec(), text: part.trim() })
+            // The first of a name counts, and none with a letter that has no place there.
+            if directives.any({ d => d.name == name }) || !is_plain(part) { continue }
+            directives.push(Directive { name, values: words[1..].to_vec(), text: without_spaces(part) })
         }
-        if !directives.is_empty() { out.push(Policy { directives: move directives, text: one.trim(), reports, own: own.clone() }) }
+        if !directives.is_empty() { out.push(Policy { directives: move directives, text: without_spaces(one), reports, own: own.clone() }) }
     }
+}
+
+/// Only the spaces of ASCII separate words, and a policy has no other letters.
+priv fn is_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 && b != 11 }
+priv fn is_plain(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if (b < 33 || b > 126) && !is_space(b) { return false } }
+    true
+}
+priv fn without_spaces(text: str) -> str {
+    let (from, to) = (0u64, text.len())
+    while from < to && is_space(text.byte(from)) { from += 1 }
+    while to > from && is_space(text.byte(to - 1)) { to -= 1 }
+    text[from..to].clone()
+}
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        while i < text.len() && !is_space(text.byte(i)) { i += 1 }
+        if i > from { out.push(text[from..i].clone()) }
+        i += 1
+    }
+    out
 }
 
 /// Whether a list has something to say about more than trusted types and frames.
@@ -78,7 +106,8 @@ priv fn chain_of(name: str) -> Vec<str> {
         "style-src-elem" | "style-src-attr" => [name.clone(), "style-src", "default-src"]
         "worker-src" => [name.clone(), "child-src", "script-src", "default-src"]
         "frame-src" => [name.clone(), "child-src", "default-src"]
-        "base-uri" | "form-action" => [name.clone()]
+        "base-uri" | "form-action" | "frame-ancestors" | "sandbox" => [name.clone()]
+        "prefetch-src" => ["default-src"]
         _ => [name.clone(), "default-src"]
     }
 }
@@ -103,14 +132,13 @@ priv fn hash_bits(v: str) -> u32 {
 
 priv fn knows_nonce(l: [str], nonce: str) -> bool { !nonce.is_empty() && l.any({ v => is_nonce(v) && v[7..v.len() - 1] == nonce }) }
 
-priv fn knows_hash(l: [str], text: str) -> bool {
-    for v in l {
-        let bits = hash_bits(v)
-        if bits == 0 { continue }
-        if decoded(v[8..v.len() - 1]) is .Some(value) && has_digest(Digest { bits, value }, std.bytes.of_str(text)) { return true }
-    }
-    false
+priv fn hash_of(v: str) -> Option<Digest> {
+    let bits = hash_bits(v)
+    if bits == 0 { return .None }
+    .Some(Digest { bits, value: decoded(v[8..v.len() - 1])? })
 }
+
+priv fn knows_hash(l: [str], text: str) -> bool { l.any({ v => if hash_of(v) is .Some(d) { has_digest(d, std.bytes.of_str(text)) } else { false } }) }
 
 /// `'unsafe-inline'` says nothing next to something that is more exact.
 priv fn frees_inline(l: [str]) -> bool { has_word(l, "'unsafe-inline'") && !l.any({ v => is_nonce(v) || hash_bits(v) != 0 || is_word(v, "'strict-dynamic'") }) }
@@ -146,7 +174,7 @@ pub fn inline_breaches(all: [Policy], kind: Inline, nonce: str, text: str, by_pa
         }
         message.push(p.outcome())
         let sample = if has_word(d.values, "'report-sample'") { cut_sample(text) } else { "" }
-        out.push(Breach { directive: name.clone(), policy: p.text.clone(), blocked: "inline", sample, message, reports: p.reports })
+        out.push(Breach { directive: name.clone(), policy: p.text.clone(), blocked: "inline", sample, message, reports: p.reports, to: p.listeners() })
     }
     out
 }
@@ -170,14 +198,14 @@ priv fn cut_sample(text: str) -> str {
 
 /// The same for code that comes as a text, as with `eval`. V8 throws the message of the first that does more
 /// than report, see [[eval_error]].
-pub fn eval_breaches(all: [Policy]) -> Vec<Breach> {
+pub fn eval_breaches(all: [Policy], text: str) -> Vec<Breach> {
     let out: Vec<Breach> = []
     for p in all {
         let .Some(at) = p.deciding("script-src") else { continue }
         let d = p.directives[at]
         if has_word(d.values, "'unsafe-eval'") { continue }
         let message = "$EVALUATING \"${d.text}\".${stand_in("script-src", d.name)}\n${p.outcome()}"
-        out.push(Breach { directive: "script-src", policy: p.text.clone(), blocked: "eval", message, reports: p.reports })
+        out.push(Breach { directive: "script-src", policy: p.text.clone(), blocked: "eval", sample: if has_word(d.values, "'report-sample'") { cut_sample(text) } else { "" }, message, reports: p.reports, to: p.listeners() })
     }
     out
 }
@@ -193,6 +221,31 @@ pub fn eval_error(all: [Policy]) -> Option<str> {
     }
     .None
 }
+
+/// The same two for WebAssembly.
+pub fn wasm_breaches(all: [Policy]) -> Vec<Breach> {
+    let out: Vec<Breach> = []
+    for p in all {
+        let .Some(at) = p.deciding("script-src") else { continue }
+        let d = p.directives[at]
+        if frees_wasm(d.values) { continue }
+        let message = "Compiling or instantiating a WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script: \"${d.text}\".${stand_in("script-src", d.name)}\n${p.outcome()}"
+        out.push(Breach { directive: "script-src", policy: p.text.clone(), blocked: "wasm-eval", message, reports: p.reports, to: p.listeners() })
+    }
+    out
+}
+
+pub fn wasm_error(all: [Policy]) -> Option<str> {
+    for p in all {
+        let .Some(at) = p.deciding("script-src") else { continue }
+        let d = p.directives[at]
+        if p.reports || frees_wasm(d.values) { continue }
+        return .Some("Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"${d.text}\".")
+    }
+    .None
+}
+
+priv fn frees_wasm(l: [str]) -> bool { has_word(l, "'unsafe-eval'") || has_word(l, "'wasm-unsafe-eval'") }
 
 /// Why a request failed that a policy kept out. Drivers get this word.
 pub const BY_POLICY: str = "csp"
@@ -233,20 +286,48 @@ fn Session.keeps_socket_out(mut s: Session, i: u64) -> bool {
     is_out
 }
 
+/// A policy that a document on its way has to pass at each redirect: that of the page around its frame, or of
+/// the one with the form. They looked at the first address themselves.
+@derive(Eq, Show)
+pub struct PolicyGuard { pub owner: u32, pub directive: str }
+
+priv fn Session.passes_guards(mut s: Session, i: u64) -> bool {
+    if s.loads[i].redirects == 0 { return true }
+    let (url, from) = (s.loads[i].url.clone(), s.loads[i].ask.url.clone())
+    let is_out = false
+    for g in s.loads[i].ask.guards.clone() {
+        for b in url_breaches(s.policies_of(g.owner), Wanted { directive: g.directive.clone(), url: url.clone(), from: .Some(from.clone()) }) {
+            is_out = is_out || !b.reports
+            s.breaches.push((g.owner, b.clone()))
+        }
+    }
+    !is_out
+}
+
+/// The policies of whoever made a worker. They hold for the modules that it begins with.
+pub fn Session.set_maker_policies(mut s: Session, owner: u32, all: Vec<Policy>) { if !all.is_empty() { s.maker_policies.push((owner, all.clone())) } }
+
 /// Whether the page's policy keeps a request out, on its way through redirects too.
 fn Session.keeps_out(mut s: Session, i: u64) -> bool {
-    if s.policies.is_empty() { return false }
+    if s.policies.is_empty() && s.maker_policies.is_empty() { return false }
     let owner = s.loads[i].ask.owner
+    if s.loads[i].ask.purpose == .Document { return !s.passes_guards(i) }
+    if s.loads[i].ask.destination == "worker" {
+        let .Some(at) = s.maker_policies.find_index({ x => x.0 == owner }) else { return false }
+        return url_breaches(s.maker_policies[at].1, Wanted { directive: "worker-src", url: s.loads[i].url.clone(), by_parser: false }).any({ b => !b.reports })
+    }
     let .Some(at) = s.policies.find_index({ x => x.0 == owner }) else { return false }
     let a = s.loads[i].ask
     let directive = match a.purpose {
-        .Script | .Module => if a.destination == "worker" { return false } else { "script-src-elem" }
+        .Script => "script-src-elem"
+        .Module => match a.destination { "json" | "text" => "connect-src", "style" => "style-src-elem", _ => "script-src-elem" }
         .Style => "style-src-elem"
         .Image => "img-src"
         .Font => "font-src"
         .Fetch | .Xhr | .EventSource | .WebSocket => "connect-src"
         .Media => "media-src"
-        .Document | .Other => { return false }
+        .Other => if a.is_ahead() { "prefetch-src" } else { return false }
+        .Document => { return false }
     }
     let from: Option<Url> = if s.loads[i].redirects > 0 { .Some(a.url.clone()) } else { .None }
     let found = url_breaches(s.policies[at].1, Wanted { directive, url: s.loads[i].url.clone(), from, nonce: a.nonce.clone(), integrity: a.integrity.clone(), by_parser: a.by_parser })
@@ -266,6 +347,79 @@ pub struct Wanted {
     pub by_parser: bool = true
 }
 
+/// What a report says of an address. What is in a frame of another origin is not the page's to know.
+/// StripURLForUseInReport in Blink's core/frame/csp/content_security_policy.cc.
+fn told_url(url: Url, own: Url, directive: str) -> str {
+    if !url.is_http() && url.scheme != "ws" && url.scheme != "wss" { return url.scheme.clone() }
+    if (directive == "frame-src" || directive == "object-src") && !same_origin(url, own) { return url.origin() }
+    Url { credentials: "", ..url.clone() }.without_fragment()
+}
+
+/// The addresses of `report-uri`, which `report-to` replaces. They don't follow a `base` element.
+fn Policy.listeners(p: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.directives.any({ d => d.name == "report-to" }) { return out }
+    let .Some(i) = p.directives.find_index({ d => d.name == "report-uri" }) else { return out }
+    for v in p.directives[i].values { if Url.parse(v, .Some(p.own.clone())) is .Some(u) { if u.is_http() { out.push(u.href()) } } }
+    out
+}
+
+/// Where something happened that a policy is against. No line is 0, and no script an empty `source`.
+pub struct ReportPlace { pub url: str, pub referrer: str = "", pub status: u32 = 0, pub source: str = "", pub line: u32 = 0, pub column: u32 = 0 }
+
+/// What `report-uri` gets, in the order of ContentSecurityPolicy::PostViolationReport.
+pub fn report_text(b: Breach, at: ReportPlace) -> str {
+    let out = "{\"csp-report\":{"
+    for (key, text) in [
+        ("document-uri", at.url.clone()), ("referrer", at.referrer.clone()), ("violated-directive", b.directive.clone()), ("effective-directive", b.directive.clone())
+        ("original-policy", b.policy.clone()), ("disposition", if b.reports { "report" } else { "enforce" }), ("blocked-uri", b.blocked.clone())
+    ] { out.push("\"$key\":${std.json.encode(text)},") }
+    if at.line > 0 { out.push("\"line-number\":${at.line},") }
+    if at.column > 0 { out.push("\"column-number\":${at.column},") }
+    if !at.source.is_empty() { out.push("\"source-file\":${std.json.encode(at.source)},") }
+    out.push("\"status-code\":${at.status},\"script-sample\":${std.json.encode(b.sample)}}}")
+    out
+}
+
+/// Sends a report to each address, for the document `from`. Nobody hears of the answers, and the page may go
+/// meanwhile. PingLoader::SendViolationReport.
+pub fn Session.send_report(mut s: Session, owner: u32, from: Url, policy: ReferrerPolicy, to: [str], text: str) {
+    for address in to {
+        let .Some(url) = Url.parse(address, .None) else { continue }
+        let ask = Ask.get(url, .Other, owner, from)
+        ask.method = "POST"
+        ask.headers.push(Header { name: "Content-Type", value: "application/csp-report" })
+        ask.body.push_bytes(std.bytes.of_str(text))
+        ask.policy = policy
+        ask.credentials = .SameOrigin
+        ask.on_redirect = .Error
+        ask.destination = "report"
+        ask.keepalive = true
+        ask.at = s.now
+        let _ = s.start(move ask)
+    }
+}
+
+/// What one policy says of the pages around a document. `wrong` if it doesn't want them.
+struct Ancestors { reports: bool, values: Vec<str>, wrong: Option<Breach> }
+
+/// What the `frame-ancestors` of each policy that has some hold against the origins around a document from `own`.
+/// Paths don't count, as nobody tells the document where in its origin a page is.
+fn ancestors_of(all: [Policy], own: Url, outer: [str]) -> Vec<Ancestors> {
+    let out: Vec<Ancestors> = []
+    for p in all {
+        let .Some(at) = p.deciding("frame-ancestors") else { continue }
+        let d = p.directives[at]
+        let is_wrong = outer.any({ o => {
+            let .Some(u) = Url.parse(o, .None) else { return true }
+            !d.values.any({ v => matches_source(v, own, u, true) })
+        } })
+        let wrong: Option<Breach> = if is_wrong { .Some(Breach { directive: "frame-ancestors", policy: p.text.clone(), blocked: told_url(own, own, ""), message: "", reports: p.reports, to: p.listeners() }) } else { .None }
+        out.push(Ancestors { reports: p.reports, values: d.values.clone(), wrong })
+    }
+    out
+}
+
 /// What the policies hold against a request.
 pub fn url_breaches(all: [Policy], w: Wanted) -> Vec<Breach> {
     let out: Vec<Breach> = []
@@ -273,6 +427,8 @@ pub fn url_breaches(all: [Policy], w: Wanted) -> Vec<Breach> {
         let .Some(at) = p.deciding(w.directive) else { continue }
         let d = p.directives[at]
         if allows_url(p, d.values, w) { continue }
+        // Nobody knows yet what it is for, so whatever any kind of request may do is fine.
+        if w.directive == "prefetch-src" && p.directives.any({ x => x.name.contains("-src") && allows_url(p, x.values, w) }) { continue }
         let shown = w.url.without_fragment()
         let quoted = "\"${d.text}\"."
         let note = stand_in(w.directive, d.name)
@@ -281,15 +437,14 @@ pub fn url_breaches(all: [Policy], w: Wanted) -> Vec<Breach> {
             "connect-src" => "Connecting to '$shown' violates the following Content Security Policy directive: $quoted$note${p.outcome()}"
             "worker-src" => "Creating a worker from '$shown' violates the following Content Security Policy directive: $quoted$note${p.outcome()}"
             "base-uri" => "Setting the document's base URI to '$shown' violates the following Content Security Policy directive: $quoted${p.outcome()}"
-            "form-action" => "Sending form data to '$shown' violates the following Content Security Policy directive: $quoted The request has been blocked.\n"
+            "form-action" => if p.reports { "Sending form data to '$shown' violates the following report-only Content Security Policy directive: $quoted The violation has been logged, but no further action has been taken.\n" } else { "Sending form data to '$shown' violates the following Content Security Policy directive: $quoted The request has been blocked.\n" }
             _ => {
-                let what = match w.directive { "script-src-elem" => "script", "style-src-elem" => "stylesheet", "img-src" => "image", "font-src" => "font", "media-src" => "media", "manifest-src" => "manifest", _ => "plugin data" }
+                let what = match w.directive { "script-src-elem" => "script", "style-src-elem" => "stylesheet", "img-src" => "image", "font-src" => "font", "media-src" => "media", "manifest-src" => "manifest", "prefetch-src" => "prefetch", _ => "plugin data" }
                 "Loading the $what '$shown' violates the following Content Security Policy directive: $quoted$note${p.outcome()}"
             }
         }
-        let place = w.from ?? w.url
-        let blocked = if place.is_http() || place.scheme == "ws" || place.scheme == "wss" { place.without_fragment() } else { place.scheme.clone() }
-        out.push(Breach { directive: w.directive.clone(), policy: p.text.clone(), blocked, message, reports: p.reports })
+        let blocked = told_url(w.from ?? w.url, p.own, w.directive)
+        out.push(Breach { directive: if w.directive == "prefetch-src" { "default-src" } else { w.directive.clone() }, policy: p.text.clone(), blocked, message, reports: p.reports, to: p.listeners() })
     }
     out
 }
@@ -298,8 +453,10 @@ priv fn allows_url(p: Policy, l: [str], w: Wanted) -> bool {
     let is_script = w.directive == "script-src-elem" || w.directive == "worker-src"
     if (w.directive == "script-src-elem" || w.directive == "style-src-elem") && knows_nonce(l, w.nonce) { return true }
     if w.directive == "script-src-elem" && !w.integrity.is_empty() {
-        let all: Vec<str> = [x.clone() for x in std.text.split_whitespace(w.integrity)]
-        if !all.any({ x => !l.any({ v => hash_bits(v) != 0 && v[1..v.len() - 1] == x }) }) { return true }
+        // Each digest that the element names has to be in the list. Unknown kinds don't count.
+        let all: Vec<Digest> = []
+        for x in words_of(w.integrity) { if hash_of("'$x'") is .Some(d) { all.push(move d) } }
+        if !all.is_empty() && !all.any({ x => !l.any({ v => hash_of(v) == .Some(x.clone()) }) }) { return true }
     }
     if is_script && has_word(l, "'strict-dynamic'") { return !w.by_parser }
     for v in l { if matches_source(v, p.own, w.url, w.from.is_some()) { return true } }
@@ -401,5 +558,5 @@ test "what may stand in the document itself" {
     ] { assert inline_breaches(read_policy(policy, own), kind, nonce, "alert(1)", by_parser).len() == want }
     assert eval_error(read_policy("script-src 'self'", own)) == .Some("$EVALUATING script-src 'self'\".\n") && eval_error(read_policy("script-src 'unsafe-eval'", own)).is_none() && eval_error(read_policy("img-src *", own)).is_none()
     let told = read_policies([Header { name: "Content-Security-Policy-Report-Only", value: "script-src x" }], own)
-    assert eval_error(told).is_none() && eval_breaches(told).len() == 1 && is_strict(told) && !is_strict(read_policy("frame-ancestors x", own))
+    assert eval_error(told).is_none() && eval_breaches(told, "").len() == 1 && is_strict(told) && !is_strict(read_policy("frame-ancestors x", own))
 }

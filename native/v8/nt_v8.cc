@@ -3512,6 +3512,57 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }
 }  // extern "C"
 
+// Notes who gave code to a world that watches for it. `what` says which kind it was.
+static void note_tried(v8::Isolate *iso, World *w, std::string what) {
+  if (!w || w->barred.size() >= 100) return;
+  Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
+  Tried p;
+  if (trace->GetFrameCount()) {
+    Local<v8::StackFrame> f = trace->GetFrame(iso, 0);
+    Local<v8::String> url = f->GetScriptNameOrSourceURL();
+    p = {url.IsEmpty() ? "" : utf8(iso, url), f->GetLineNumber(), f->GetColumn(), {}};
+  }
+  p.what = std::move(what);
+  w->barred.push_back(std::move(p));
+}
+static bool wasm_allowed(Local<v8::Context> cx, Local<v8::String>) {
+  World *w = world_of(cx);
+  if (!w) return true;
+  if (w->bars_wasm || w->watches_wasm) note_tried(v8::Isolate::GetCurrent(), w, "wasm");
+  return !w->bars_wasm;
+}
+
+// `WebAssembly.compileStreaming` and `instantiateStreaming`. V8 has them only for embedders that share its C++
+// library, so these read the whole answer first. The messages are those of Blink's v8_wasm_response_extensions.cc.
+static const char kWasmStreams[] = R"js((name) => {
+  const { compile, instantiate } = WebAssembly, start = `Failed to execute '${name === 'compileStreaming' ? 'compile' : 'instantiate'}' on 'WebAssembly': `;
+  const read = async source => {
+    const r = await source;
+    if (!(r instanceof Response)) throw new TypeError(start + 'An argument must be provided, which must be a Response or Promise<Response> object');
+    if (!r.ok) throw new TypeError(start + 'HTTP status code is not ok');
+    if ((r.headers.get('content-type') ?? '').toLowerCase() !== 'application/wasm') throw new TypeError(start + "Incorrect response MIME type. Expected 'application/wasm'.");
+    if (r.bodyUsed || r.body?.locked) throw new TypeError(start + 'Cannot compile WebAssembly.Module from an already read Response');
+    return r.arrayBuffer();
+  };
+  return name === 'compileStreaming' ? { async compileStreaming(source) { return compile(await read(source)); } }[name]
+    : { async instantiateStreaming(source, imports = undefined) { return instantiate(await read(source), imports); } }[name];
+})js";
+static void wasm_stream(Local<v8::Name> name, const v8::PropertyCallbackInfo<Value> &info) {
+  v8::Isolate *iso = info.GetIsolate();
+  Local<v8::Context> cx = iso->GetCurrentContext();
+  Local<v8::Script> script;
+  Local<Value> make, made, args[] = {name};
+  if (v8::Script::Compile(cx, v8::String::NewFromUtf8Literal(iso, kWasmStreams)).ToLocal(&script) && script->Run(cx).ToLocal(&make) &&
+      make.As<v8::Function>()->Call(cx, v8::Undefined(iso), 1, args).ToLocal(&made))
+    info.GetReturnValue().Set(made);
+}
+static void add_wasm_streams(v8::Isolate *iso, Local<v8::Context> cx) {
+  Local<Value> wasm;
+  if (!cx->Global()->Get(cx, v8::String::NewFromUtf8Literal(iso, "WebAssembly")).ToLocal(&wasm) || !wasm->IsObject()) return;
+  (void)wasm.As<v8::Object>()->SetLazyDataProperty(cx, v8::String::NewFromUtf8Literal(iso, "compileStreaming"), wasm_stream);
+  (void)wasm.As<v8::Object>()->SetLazyDataProperty(cx, v8::String::NewFromUtf8Literal(iso, "instantiateStreaming"), wasm_stream);
+}
+
 // V8 asks this only about what is no string. After Blink's CodeGenerationCheckCallbackInMainThread.
 static Local<v8::Private> code_key(v8::Isolate *iso) { return v8::Private::ForApi(iso, v8::String::NewFromUtf8Literal(iso, "nt.code")); }
 static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, Local<Value> source, bool) {
@@ -3520,16 +3571,15 @@ static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, 
   bool marked = source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(iso)).ToLocal(&text) && text->IsString();
   if (!cx->IsCodeGenerationFromStringsAllowed() && (marked || source->IsString())) {
     World *w = world_of(cx);
-    if (w && w->barred.size() < 100) {
-      Local<v8::StackTrace> trace = v8::StackTrace::CurrentStackTrace(iso, 1, v8::StackTrace::kDetailed);
-      Tried p;
-      if (trace->GetFrameCount()) {
-        Local<v8::StackFrame> f = trace->GetFrame(iso, 0);
-        Local<v8::String> url = f->GetScriptNameOrSourceURL();
-        p = {url.IsEmpty() ? "" : utf8(iso, url), f->GetLineNumber(), f->GetColumn()};
-      }
-      w->barred.push_back(std::move(p));
-    }
+    // The longest sample that a report can have.
+    Local<v8::String> whole = marked ? text.As<v8::String>() : source.As<v8::String>();
+    uint16_t start[40];
+    uint32_t n = std::min(whole->Length(), 40);
+    whole->WriteV2(iso, 0, n, start);
+    if (n && (start[n - 1] & 0xfc00) == 0xd800) n--;
+    Local<v8::String> sample;
+    if (!v8::String::NewFromTwoByte(iso, start, v8::NewStringType::kNormal, int(n)).ToLocal(&sample)) sample = v8::String::Empty(iso);
+    note_tried(iso, w, "text " + utf8(iso, sample));
     if (w && w->bars_code) return {false, {}};
   }
   if (marked) return {true, text.As<v8::String>()};
@@ -3597,6 +3647,7 @@ void nt_wake(nt_v8_rt *rt) {
   rt->iso->SetSharedArrayBufferConstructorEnabledCallback(shares_memory);
   rt->iso->SetHostImportModuleDynamicallyCallback(import_dynamic);
   rt->iso->SetModifyCodeGenerationFromStringsCallback(code_of);
+  rt->iso->SetAllowWasmCodeGenerationCallback(wasm_allowed);
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
   rt->iso->SetIsJSApiWrapperNativeErrorCallback(is_error_object);
   nt_watch_add(rt);
@@ -3964,6 +4015,8 @@ static void fill_world(nt_v8_rt *rt, World *w, World *heir) {
   w->context.Reset(iso, cx);
   cx->SetAlignedPointerInEmbedderData(kWorldSlot, w, kTag);
   v8::Context::Scope cs(cx);
+  // A snapshot can't hold these.
+  if (!rt->recorder) add_wasm_streams(iso, cx);
   w->held.Reset(iso, v8::Map::New(iso));
   if (rt->snapshot && !w->worker) {
     auto *kept = reinterpret_cast<const Kept *>(rt->snapshot + 1);
@@ -4720,14 +4773,21 @@ void nt_v8_code_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t
   Local<v8::String> s;
   if (len && nt_str(iso, error, len).ToLocal(&s)) cx->SetErrorMessageForCodeGenerationFromStrings(s);
 }
+void nt_v8_wasm_limit(nt_v8_rt *rt, uint32_t world, const uint8_t *error, size_t len, int32_t watched) {
+  NT_TRY(rt, world);
+  w->bars_wasm = len > 0;
+  w->watches_wasm = watched;
+  Local<v8::String> s;
+  if (len && nt_str(iso, error, len).ToLocal(&s)) cx->SetErrorMessageForWasmCodeGeneration(s);
+}
 int32_t nt_v8_code_tried(nt_v8_rt *rt, uint32_t world, nt_v8_site *o) {
   *o = {};
   World *w = nt_world(rt, world);
   if (!w || w->barred.empty()) return 0;
   Tried t = std::move(w->barred.front());
   w->barred.erase(w->barred.begin());
-  Place &p = rt->places[0] = {std::move(t.url), ""};
-  *o = {{p.url.data(), p.url.size()}, {}, uint32_t(t.line), uint32_t(t.column)};
+  Place &p = rt->places[0] = {std::move(t.url), std::move(t.what)};
+  *o = {{p.url.data(), p.url.size()}, {p.function.data(), p.function.size()}, uint32_t(t.line), uint32_t(t.column)};
   return 1;
 }
 nt_v8_val nt_v8_from_number(nt_v8_rt *rt, double d) { Enter e(rt); return make(rt, v8::Number::New(rt->iso, d)); }

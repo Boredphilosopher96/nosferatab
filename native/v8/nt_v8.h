@@ -338,6 +338,7 @@ NT_API nt_v8_val nt_v8_from_text(nt_v8_rt *, const uint8_t *text, size_t len);
 NT_API nt_v8_val nt_v8_code(nt_v8_rt *, uint32_t world, const uint8_t *text, size_t len);
 /* What `eval`, `Function` and string timers do in this world: with `error` they throw an EvalError that says so,
    and with `watched` alone nt_v8_code_tried hears of them. */
+NT_API void nt_v8_wasm_limit(nt_v8_rt *, uint32_t world, const uint8_t *error, size_t len, int32_t watched);
 NT_API void nt_v8_code_limit(nt_v8_rt *, uint32_t world, const uint8_t *error, size_t len, int32_t watched);
 /* The place of one call since then that such a limit is about, until 0. */
 NT_API int32_t nt_v8_code_tried(nt_v8_rt *, uint32_t world, nt_v8_site *);
