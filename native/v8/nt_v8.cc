@@ -3397,10 +3397,11 @@ Group *group_at(nt_v8_rt *rt, uint32_t id) {
   v8::Context::Scope in_context(cx);            \
   v8::TryCatch tc(iso)
 
+World *nt_running_world(v8::Isolate *iso) { return iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr; }
 void nt_report_stop(nt_v8_rt *rt, uint32_t ms, const char *text) {
   v8::Isolate *iso = rt->iso;
   v8::HandleScope hs(iso);
-  World *w = iso->InContext() ? world_of(iso->GetCurrentContext()) : nullptr;
+  World *w = nt_running_world(iso);
   if (!w) return;
   Report r;
   r.kind = 3;

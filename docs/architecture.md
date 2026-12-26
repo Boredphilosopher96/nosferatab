@@ -218,7 +218,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | A page | What happens | Neighbors in the lane |
 |---|---|---|
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
-| Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Loops forever | In `mcp` a watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. Under Playwright and `serve` it runs on, as in Chromium, until its page is closed. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
 | Opens a dialog | Its script waits for the driver, or not at all when none listens | Wait, as above |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |

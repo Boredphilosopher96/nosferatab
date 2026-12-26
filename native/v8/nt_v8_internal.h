@@ -370,8 +370,11 @@ struct Watch {
   std::atomic<uint32_t> limit_ms{15000};
   std::atomic<bool> held{false};
   std::atomic<uint64_t> late{0};  // the turn to stop
+  std::atomic<uint32_t> ask_ms{0};
+  std::atomic<uint32_t> ran_ms{0};  // how long the turn that is asked about has run
+  std::atomic<bool> asking{false};  // the script hasn't come to the question yet
   uint64_t seen = 0, asked = 0;   // the watcher's
-  std::chrono::steady_clock::time_point since{};
+  std::chrono::steady_clock::time_point since{}, asked_at{};
   uint32_t depth = 0;             // the runtime's thread
   bool stopped = false;
 };
@@ -487,6 +490,8 @@ void nt_watch_add(nt_v8_rt *);
 void nt_watch_remove(nt_v8_rt *);
 // Tells the page whose script runs that it is about to be stopped.
 void nt_report_stop(nt_v8_rt *, uint32_t ms, const char *text);
+// The world of the script that runs now. The caller has a handle scope.
+World *nt_running_world(v8::Isolate *);
 // Starts V8 for a runtime that has only noted its worlds so far.
 void nt_wake(nt_v8_rt *);
 inline v8::Isolate *nt_awake(nt_v8_rt *rt) {
