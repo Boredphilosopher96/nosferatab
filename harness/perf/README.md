@@ -13,6 +13,9 @@ harness/perf/race.sh out/nosferatab                           # in rounds, on a 
 node harness/perf/react.mjs chrome lightpanda ours=out/nosferatab   # a React table of 10,000 rows, with --memory: what it takes
 ```
 
+What people and agents do with a whole Playwright suite is timed in [loop](loop/README.md): development, a check of a
+deployment, and CI.
+
 Only Apple silicon numbers count. Linux is for working on the suites.
 
 ## Suites

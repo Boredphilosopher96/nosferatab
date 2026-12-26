@@ -42,7 +42,7 @@ To give an agent the browser, register `nosferatab mcp` as a stdio server, for e
 `claude mcp add nosferatab -- /path/to/nosferatab mcp`.
 
 A script that runs for 15 s without a pause is stopped (`script_stopped`). `--script-limit MS` changes that, and 0
-turns it off.
+turns it off. Under Playwright and `serve` a script runs for as long as it wants, as in Chromium.
 
 | Tool | Answer |
 |---|---|
