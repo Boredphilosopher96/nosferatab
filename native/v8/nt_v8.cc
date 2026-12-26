@@ -3612,6 +3612,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   // V8 refuses while anyone still holds a handle.
   for (uint32_t i = 0; i < rt->slots.size(); i++)
     if (rt->slots[i].live) free_slot(rt, i);
+  rt->keys = {};
   rt->own_scripts.clear();
   rt->error_object.Reset();
   rt->trusted.Reset();
@@ -3732,6 +3733,17 @@ int32_t nt_v8_to_json(nt_v8_rt *rt, uint32_t world, nt_v8_val v, nt_v8_text *o) 
   *o = {rt->lent.data(), rt->lent.size()};
   return 0;
 }
+// The names the host asks for are nearly all constants of its program, so where one stands tells which it is.
+// To find a string in V8's table takes longer than to read the property.
+static Local<v8::String> key_named(nt_v8_rt *rt, const uint8_t *name, size_t len) {
+  Key &k = rt->keys[(reinterpret_cast<uintptr_t>(name) >> 2 ^ len) % rt->keys.size()];
+  std::string_view text(reinterpret_cast<const char *>(name), len);
+  if (k.name.IsEmpty() || k.text != text) {
+    k.name.Reset(rt->iso, nt_str(rt->iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked());
+    k.text = text;
+  }
+  return k.name.Get(rt->iso);
+}
 int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *o, nt_v8_text *text) {
   NT_TRY(rt, world);
   *o = {};
@@ -3739,7 +3751,7 @@ int32_t nt_v8_get(nt_v8_rt *rt, uint32_t world, nt_v8_val object, const uint8_t 
   Local<Value> from = value(rt, object), v;
   Local<v8::Object> target;
   if (!from->ToObject(cx).ToLocal(&target)) { caught(rt, cx, tc); return -1; }
-  if (!target->Get(cx, nt_str(iso, name, len, v8::NewStringType::kInternalized).ToLocalChecked()).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
+  if (!target->Get(cx, key_named(rt, name, len)).ToLocal(&v)) { caught(rt, cx, tc); return -1; }
   // Its ids are those of this world's page, whichever window's member is running.
   Asked asked(w);
   if (describe(iso, v, *o)) {

@@ -5,6 +5,7 @@
 // shim uses the C functions that rusty_v8 compiles into the archive (v8__*).
 #include <sys/mman.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -258,6 +259,10 @@ struct Frame {
   // What the host throws. V8 hears of it when the host is done, since asking it for anything before loses it.
   Local<Value> thrown = {};
 };
+struct Key {
+  std::string text;
+  v8::Global<v8::String> name;
+};
 struct Module {
   v8::Global<v8::Module> handle;
   uint32_t world;
@@ -361,6 +366,7 @@ struct nt_v8_rt {
   uint64_t roots = 0;
   size_t live = 0;      // bytes in the heap after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
+  std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
