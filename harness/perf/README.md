@@ -10,6 +10,7 @@ node harness/perf/perf.mjs --only campfire,many --runs 9      # some suites
 harness/perf/floor/run.sh                                     # what V8 and system fonts cost by themselves
 harness/perf/run-mac.sh                                       # all of it, for the numbers we quote
 harness/perf/race.sh out/nosferatab                           # in rounds, on a Mac that is busy or on battery
+node harness/perf/react.mjs chrome lightpanda ours=out/nosferatab   # a React table of 10,000 rows, with --memory: what it takes
 ```
 
 Only Apple silicon numbers count. Linux is for working on the suites.
@@ -29,6 +30,11 @@ Only Apple silicon numbers count. Linux is for working on the suites.
 | `steps` | Connect, open, navigate, evaluate, click, look up a style and close, each timed alone, median and 95th percentile | both, and the floor |
 | `video` | Change the page and wait until the screencast frame that shows it has arrived | Chromium |
 | `dom` | Building, walking, selecting and parsing 20,000 rows, and a loop without DOM, timed in the page | both |
+
+`react.mjs` stands apart from the suites. It adds, rerenders, changes, selects, reverses, filters and clears
+10,000 rows with production React, and gives React's time and the layout after it apart. In "add all rows",
+React's own search for the next sibling takes about 150 ms on an M1 Max in Chromium and in ours alike.
+Lightpanda has no layout.
 
 ## The floor
 
