@@ -440,6 +440,20 @@ flowchart LR
   doc -.change log.-> style
 ```
 
+### Images
+
+**What stays in memory of an image?** Its file, once for all pages that show it. Pixels are made while a
+picture is drawn, at about the size drawn, and up to 32 MB of them stay for the next picture. When nothing
+has drawn them for two seconds they go too, with what malloc still holds from the drawing. Each lane looks
+once, two seconds after its last work, when it also collects the garbage of a heavy page (`app/rest.blood`).
+So nothing keeps an idle process awake. While pictures
+follow each other within two seconds, or a video is recorded, pixels that fit the 32 MB are decoded once. The price is the first
+picture after a pause: on a 4-core Linux machine 118 ms instead of 10 for a page with eight photos, while
+the process shrinks from 31 to 17 MB. A page without photos draws as fast as before.
+
+A page lets go of image files that it no longer shows when it has 64 images or 8 MB of them, and then
+whenever either has doubled. At rest it keeps at most 8 MB that it doesn't show.
+
 ### Canvas
 
 **When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
@@ -651,6 +665,7 @@ instead of corrupting memory.
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
 | Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
+| Images with `loading=lazy` | They wait until they are less than 1250 px from what the window and the scroll containers show, as in the full Chrome. (`chrome-headless-shell`, which Playwright starts by default, takes 3000.) A frame looks for them only after a layout or a scroll (`engine/page/lazy.blood`). A picture of the full page does not load them, in either browser |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |

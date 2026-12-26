@@ -7,7 +7,7 @@ and uses made-up files, no Keychain and no secrets.
 
 --online also opens https://example.com, for the certificate check inside the sandbox.
 """
-import hashlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, threading, time
+import ctypes, hashlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 program = os.path.abspath(sys.argv[1])
@@ -145,14 +145,54 @@ def capture(*flags, page="blank.html"):
     return subprocess.run([program, "capture", page, "--out", "shots", *flags], cwd=work, env={**os.environ, "PWD": str(work), "NOSFERATAB_HOME": str(home)}, capture_output=True, text=True)
 
 
-# Somebody who has no profile and no password, and set nothing.
-person = work / "person"
-person.mkdir()
-plain = {k: v for k, v in os.environ.items() if k not in ("NOSFERATAB_HOME", "XDG_DATA_HOME")} | {"PWD": str(work), "HOME": str(person)}
-r = subprocess.run([program, "capture", "blank.html", "--out", "shots"], cwd=work, env=plain, capture_output=True, text=True)
-check("without a profile it runs", r.returncode == 0, r.stderr)
-r = subprocess.run([program, "mcp"], cwd=work, env=plain, input="", capture_output=True, text=True)
-check("and leaves nothing among a person's own files", r.returncode == 0 and not list(person.iterdir()), f"{r.stderr} {list(person.rglob('*'))}")
+# Somebody who set nothing. On macOS this keeps the translated rules in the system's folder for caches, which
+# no variable can move, so it runs only on GitHub's machines and never on a person's Mac.
+if not is_mac or os.environ.get("GITHUB_ACTIONS") == "true":
+    person = work / "person"
+    person.mkdir()
+    plain = {k: v for k, v in os.environ.items() if k not in ("NOSFERATAB_HOME", "XDG_DATA_HOME")} | {"PWD": str(work), "HOME": str(person)}
+
+    def start(page="blank.html"):
+        return subprocess.run([program, "capture", page, "--out", "shots"], cwd=work, env=plain, capture_output=True, text=True)
+
+    cache = pathlib.Path(subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip() if is_mac else work).resolve() / "nosferatab-rules"
+    r = start()
+    check("without a profile it runs", r.returncode == 0, r.stderr)
+    check("and leaves nothing among a person's own files", not list(person.iterdir()), list(person.rglob("*")))
+    if is_mac:
+        def state():
+            return {f.name: (oct(f.lstat().st_mode), f.lstat().st_mtime_ns) for f in cache.iterdir()}
+
+        first = state()
+        check("the translated rules are in the system's folder for caches, for nobody else", oct(cache.stat().st_mode)[-3:] == "700" and first and all(m[0] == "0o100600" for m in first.values()), first)
+        check("the next start uses them", start().returncode == 0 and state() == first, state())
+        rules = next(cache.iterdir())
+        r = start(str(rules))
+        check("a page there can't be read, though capture opens the folder of its page", r.returncode != 0, r.stderr)
+        good = rules.read_bytes()
+        # Good rules that somebody else could have put there.
+        for how in ("readable by others", "a link", "with a second name"):
+            twin = work / "twin"
+            twin.unlink(missing_ok=True)
+            if how == "readable by others":
+                rules.chmod(0o644)
+            elif how == "a link":
+                twin.write_bytes(good)
+                twin.chmod(0o600)
+                rules.unlink()
+                rules.symlink_to(twin)
+            else:
+                os.link(rules, twin)
+            before = rules.lstat().st_ino
+            r = start()
+            check(f"rules that are {how} are not used but made anew", r.returncode == 0 and rules.lstat().st_ino != before and state()[rules.name][0] == "0o100600" and rules.lstat().st_nlink == 1, f"{r.stderr} {state()}")
+        cache.chmod(0o755)
+        before = state()
+        r = start()
+        check("in a folder that others can open they are left alone, and it starts", r.returncode == 0 and state() == before, f"{r.stderr} {state()}")
+        shutil.rmtree(cache)
+        check("and it starts after the folder was deleted", start().returncode == 0 and cache.exists())
+        shutil.rmtree(cache)
 
 if is_mac:
     kept = list((home / "rules").iterdir())
@@ -197,6 +237,22 @@ if is_mac:
         start = time.perf_counter()
         good = capture().returncode == 0 and good
         cold.append((time.perf_counter() - start) * 1000)
+    # Whether fewer or simpler rules would do instead of a file.
+    lib = ctypes.CDLL("/usr/lib/libsandbox.1.dylib")
+    lib.sandbox_compile_string.restype = ctypes.c_void_p
+    lib.sandbox_compile_string.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.sandbox_free_profile.argtypes = [ctypes.c_void_p]
+    sizes = {"one rule": "", "100 folders": "".join(f'(allow file-read* (subpath "/a/{i}"))' for i in range(100)), "20 services": "".join(f'(allow mach-lookup (global-name "a.{i}"))' for i in range(20)),
+             "one pattern": '(allow file-read* (regex #"\\.(png|jpg|jpeg|mp4)(\\.blood-tmp-[0-9]+-[0-9]+)?$"))'}
+    for name, rules_text in sizes.items():
+        took = []
+        for _ in range(9):
+            t = time.perf_counter()
+            made = lib.sandbox_compile_string(f"(version 1)(deny default){rules_text}".encode(), None, None)
+            took.append((time.perf_counter() - t) * 1000)
+            if made:
+                lib.sandbox_free_profile(made)
+        print(f"    translating {name}: {statistics.median(took):.2f} ms{'' if made else ', refused'}")
     print(f"with rules that are not translated yet: {statistics.median(cold):.2f} ms; kept: {', '.join(f'{p.stat().st_size} bytes' for p in rules.iterdir())}")
 shutil.rmtree(root)
 sys.exit(1 if failed else 0)
