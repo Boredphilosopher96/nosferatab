@@ -1,0 +1,141 @@
+/// A timeline as the events of a Chromium trace, for the Performance panel of Chrome DevTools. Which
+/// events and arguments it reads is in DevTools' models/trace.
+namespace nt.driver
+
+/// DevTools wants a browser process beside the page's.
+priv const BROWSER: u32 = 1
+priv const RENDERER: u32 = 2
+
+priv const TIMELINE: str = "devtools.timeline"
+priv const HIDDEN_TIMELINE: str = "disabled-by-default-devtools.timeline"
+priv const MARKS: str = "loading,rail,devtools.timeline"
+
+priv struct TraceWriter { out: std.bytes.Bytes, frame: str }
+
+priv fn micros_of(ns: u64) -> u64 { ns / 1000 }
+
+/// `more` goes between the common fields and `args`, and begins with a comma.
+priv fn TraceWriter.event(mut w: TraceWriter, name: view str, category: view str, phase: view str, process: u32, at: u64, more: view str, args: view str) {
+    if !w.out.is_empty() { w.out.push_str(",\n") }
+    w.out.push_str("{\"name\":\"$name\",\"cat\":\"$category\",\"ph\":\"$phase\",\"pid\":$process,\"tid\":$process,\"ts\":${micros_of(at)}$more,\"args\":{$args}}")
+}
+
+priv fn TraceWriter.piece(mut w: TraceWriter, name: view str, category: view str, p: nt.page.Piece, args: view str) {
+    // Both ends are rounded down, so pieces nest as they did.
+    w.event(name, category, "X", RENDERER, p.start, ",\"dur\":${micros_of(p.end) - micros_of(p.start)}", args)
+}
+
+/// A point in time.
+priv fn TraceWriter.mark(mut w: TraceWriter, name: view str, category: view str, at: u64, args: view str) {
+    w.event(name, category, "R", RENDERER, at, ",\"s\":\"t\"", args)
+}
+
+priv fn place_fields(at: nt.page.Place) -> str {
+    "\"functionName\":${std.json.encode(at.function)},\"url\":${std.json.encode(at.url)},\"scriptId\":\"0\",\"lineNumber\":${at.line},\"columnNumber\":${at.column}"
+}
+
+priv fn begin_data(w: TraceWriter, stack: Vec<nt.page.Place>) -> str {
+    let out = "\"beginData\":{\"frame\":\"${w.frame}\""
+    for i in 0..stack.len() {
+        out.push(if i == 0 { ",\"stackTrace\":[" } else { "," })
+        out.push("{${place_fields(stack[i])}}")
+    }
+    if !stack.is_empty() { out.push("]") }
+    out.push("}")
+    out
+}
+
+priv fn write_trace(r: nt.page.Record, frame: str, elements: u32, samples: Option<nt.inspect.Samples>) -> Vec<u8> {
+    let w = TraceWriter { out: std.bytes.Bytes.new(), frame: frame.clone() }
+    for (kind, process, name) in [("process_name", BROWSER, "Browser"), ("thread_name", BROWSER, "CrBrowserMain"), ("process_name", RENDERER, "Renderer"), ("thread_name", RENDERER, "CrRendererMain")] {
+        w.event(kind, "__metadata", "M", process, 0, "", "\"name\":\"$name\"")
+    }
+    let main = "\"isMainFrame\":true,\"isOutermostMainFrame\":true"
+    w.event("TracingStartedInBrowser", HIDDEN_TIMELINE, "I", BROWSER, r.start, ",\"s\":\"t\"", "\"data\":{\"frameTreeNodeId\":1,\"persistentIds\":true,\"frames\":[{\"frame\":\"$frame\",\"url\":${std.json.encode(r.first_url)},\"name\":\"\",\"processId\":$RENDERER,\"isInPrimaryMainFrame\":true,\"isOutermostMainFrame\":true}]}")
+    if samples is .Some(s) {
+        let id = ",\"id\":\"0x1\""
+        w.event("Profile", "disabled-by-default-v8.cpu_profiler", "P", RENDERER, s.start, id, "\"data\":{\"startTime\":${micros_of(s.start)}}")
+        w.event("ProfileChunk", "disabled-by-default-v8.cpu_profiler", "P", RENDERER, s.start, id, "\"data\":${s.chunk}")
+    }
+
+    for p in r.pieces {
+        match p.work {
+            .Task { .. } => w.piece("RunTask", HIDDEN_TIMELINE, p, "")
+            .Parse { url } => w.piece("ParseHTML", TIMELINE, p, "\"beginData\":{\"frame\":\"$frame\",\"startLine\":0,\"url\":${std.json.encode(url)}}")
+            .Script { at } => w.piece("EvaluateScript", TIMELINE, p, "\"data\":{\"frame\":\"$frame\",${place_fields(at)}}")
+            .Call { at } => w.piece("FunctionCall", TIMELINE, p, "\"data\":{\"frame\":\"$frame\",${place_fields(at)}}")
+            .Timer { id } => w.piece("TimerFire", TIMELINE, p, "\"data\":{\"frame\":\"$frame\",\"timerId\":$id}")
+            .Frame => w.piece("FireAnimationFrame", TIMELINE, p, "\"data\":{\"frame\":\"$frame\",\"id\":1}")
+            .Event { name } => w.piece("EventDispatch", TIMELINE, p, "\"data\":{\"type\":${std.json.encode(name)}}")
+            .Style => {
+                let began = begin_data(w, p.stack)
+                w.piece("UpdateLayoutTree", "blink,devtools.timeline", p, "\"elementCount\":$elements,$began")
+            }
+            .Layout { boxes } => {
+                let began = begin_data(w, p.stack)
+                w.piece("Layout", TIMELINE, p, "$began,\"endData\":{\"totalObjects\":$boxes}")
+            }
+            .Collect { is_major, before, after } => w.piece(if is_major { "MajorGC" } else { "MinorGC" }, "devtools.timeline,v8", p, "\"usedHeapSizeBefore\":$before,\"usedHeapSizeAfter\":$after")
+            .Paint => w.piece("Paint", TIMELINE, p, "\"data\":{\"frame\":\"$frame\",\"layerId\":0,\"clip\":[0,0,0,0,0,0,0,0]}")
+        }
+    }
+
+    // What was seen belongs to the last document that began before it.
+    let document: u64 = 0
+    for (what, at) in r.moments {
+        match what {
+            .Began => {
+                document += 1
+                let url = std.json.encode(r.documents[document - 1].0)
+                w.event("CommitLoad", TIMELINE, "X", RENDERER, at, ",\"dur\":0", "\"data\":{\"frame\":\"$frame\",$main,\"name\":\"\",\"page\":\"$frame\",\"url\":$url}")
+                w.mark("navigationStart", "blink.user_timing", at, "\"frame\":\"$frame\",\"data\":{\"documentLoaderURL\":$url,\"isLoadingMainFrame\":true,\"isOutermostMainFrame\":true,\"navigationId\":\"${navigation(document)}\"}")
+            }
+            .Interactive => w.event("MarkDOMContent", TIMELINE, "I", RENDERER, at, ",\"s\":\"t\"", "\"data\":{\"frame\":\"$frame\",$main,\"page\":\"$frame\"}")
+            .Loaded => w.event("MarkLoad", TIMELINE, "I", RENDERER, at, ",\"s\":\"t\"", "\"data\":{\"frame\":\"$frame\",$main,\"page\":\"$frame\"}")
+            .FirstPaint => {
+                if document == 0 { continue }
+                for name in ["firstPaint", "firstContentfulPaint"] { w.mark(name, MARKS, at, "\"frame\":\"$frame\",\"data\":{\"navigationId\":\"${navigation(document)}\"}") }
+            }
+        }
+    }
+    let index: u64 = 0
+    for (l, name) in r.largest {
+        let of = document_at(r, l.at)
+        if of == 0 { continue }
+        index += 1
+        let kind = if l.is_image { "image" } else { "text" }
+        w.mark("largestContentfulPaint::Candidate", MARKS, l.at, "\"frame\":\"$frame\",\"data\":{\"candidateIndex\":$index,$main,\"navigationId\":\"${navigation(of)}\",\"nodeId\":${node_number(l.node)},\"nodeName\":${std.json.encode(name)},\"size\":${(l.w * l.h).to_u64()},\"type\":\"$kind\"}")
+    }
+    let sum: f64 = 0.0
+    let last: u64 = 0
+    for (s, _name) in r.shifts {
+        let of = document_at(r, s.at)
+        if of != last { sum = 0.0 }
+        last = of
+        sum += s.score
+        w.event("LayoutShift", "loading", "I", RENDERER, s.at, ",\"s\":\"t\"", "\"frame\":\"$frame\",\"data\":{\"is_main_frame\":true,\"had_recent_input\":false,\"score\":${s.score},\"weighted_score_delta\":${s.score},\"cumulative_score\":$sum,\"impacted_nodes\":[{\"node_id\":${node_number(s.node)},\"old_rect\":[${corner(s.rect.x - s.dx, s.rect.y - s.dy, s.rect)}],\"new_rect\":[${corner(s.rect.x, s.rect.y, s.rect)}]}]}")
+    }
+    copied(w.out)
+}
+
+priv fn copied(b: [u8]) -> Vec<u8> { b.to_vec() }
+
+/// As the DOM domain numbers nodes for `backendNodeId`.
+priv fn node_number(n: nt.base.NodeRef) -> u64 { n.generation.to_u64() * 4_294_967_296 + n.node.raw.to_u64() }
+
+priv fn corner(x: f64, y: f64, r: nt.page.CssRect) -> str { "${x.round().to_i64()},${y.round().to_i64()},${r.w.round().to_i64()},${r.h.round().to_i64()}" }
+
+/// 32 hexadecimal digits.
+priv fn navigation(document: u64) -> str {
+    let n = "$document"
+    let out = ""
+    for _ in 0..32 - n.len() { out.push("0") }
+    out.push(n)
+    out
+}
+
+priv fn document_at(r: nt.page.Record, at: u64) -> u64 {
+    let n: u64 = 0
+    for (_url, began) in r.documents { if began <= at { n += 1 } }
+    n
+}

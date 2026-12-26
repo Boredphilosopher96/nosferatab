@@ -72,6 +72,7 @@ pub struct LinePiece {
 @inline pub fn LinePiece.len(p: LinePiece) -> u32 { p.end - p.start }
 
 priv const ZERO_SIDES: nt.style.Sides<nt.base.Lu> = nt.style.Sides { top: nt.base.Lu { raw: 0 }, right: nt.base.Lu { raw: 0 }, bottom: nt.base.Lu { raw: 0 }, left: nt.base.Lu { raw: 0 } }
+priv const NO_LOOK: u32 = std.u32.MAX
 priv const NO_ITEM: u32 = 0xffff_ffff
 priv const NO_PIECE: u64 = 0xffff_ffff_ffff
 
@@ -118,9 +119,14 @@ pub struct LineBreaker {
     priv rtl: bool
     /// Old documents, where an inline box without content adds no height and margins alone make no line.
     priv quirks: bool
+    /// Breaks the first line, in its own styles.
+    priv is_first: bool
+    /// Row of the look that the first line ended with, if that line has styles of its own. See [[LineBreaker.carry]].
+    priv carried: u32
     /// Text of this line that was shaped again.
     pub again: Vec<Again>
     pub runs: Vec<ShapedRun>
+    pub clusters: Vec<u32>
     pub glyphs: Vec<nt.text.Glyph>
     priv shaped: nt.text.Shaped
     /// The text is not simply aligned to its start, so the exact place of its end shows.
@@ -130,6 +136,9 @@ pub struct LineBreaker {
     pub multi_pass: bool
     /// Where the line has to end, see [[Plan]].
     priv planned: Option<BreakAt>
+    /// Whether boxes with `box-decoration-break: clone` are open, and what they add where the line ends.
+    pub has_clones: bool
+    priv clone_end: nt.base.Lu
     /// The height of the container has a say in the widths of what is on the lines.
     pub by_height: bool
 }
@@ -146,14 +155,16 @@ pub fn LineBreaker.new() -> LineBreaker {
         space: LineSpace { width: zero, flow: nowhere, inside: nowhere, least_ascent: zero, needs_line: false, percent_block: .None }
         state: .Continue, available: zero, root: 0, current: 0, wraps: false
         rule: nt.text.BreakStyle {}, breaks: nt.text.LineBreaks.new(""), anywhere: false, override_anywhere: false
-        start_item: NO_ITEM, start_byte: 0, start_look: 0, rtl: false, quirks: false
-        again: [], runs: [], glyphs: [], shaped: nt.text.Shaped.new(), exact_end: false, justified: false, multi_pass: false, planned: .None, by_height: false
+        start_item: NO_ITEM, start_byte: 0, start_look: 0, rtl: false, quirks: false, is_first: false, carried: NO_LOOK
+        again: [], runs: [], clusters: [], glyphs: [], shaped: nt.text.Shaped.new(), exact_end: false, justified: false, multi_pass: false, planned: .None, has_clones: false, clone_end: zero, by_height: false
     }
 }
 
 /// Makes one ready for a paragraph. Its lists keep the memory from the last one.
 /// [[LineBreaker.begin]] sets everything that belongs to one line.
-pub fn LineBreaker.reset(mut b: LineBreaker, mode: BreakMode, container: BoxId, space: LineSpace, root: u32, rtl: bool, quirks: bool) {
+pub fn LineBreaker.reset(mut b: LineBreaker, mode: BreakMode, container: BoxId, space: LineSpace, root: u32, rtl: bool, quirks: bool, is_first: bool) {
+    b.is_first = is_first
+    b.carried = NO_LOOK
     b.mode = mode
     b.trail = .Leading
     b.placed_floats = 0
@@ -327,6 +338,7 @@ pub fn LineBreaker.begin(mut b: LineBreaker, looks: Looks, item: u32, byte: u32,
     b.pieces.clear()
     b.again.clear()
     b.runs.clear()
+    b.clusters.clear()
     b.glyphs.clear()
     // A second attempt at the same line starts from the same style.
     if b.start_item == item && b.start_byte == byte { b.current = b.start_look } else { b.start_look = b.current }
@@ -422,6 +434,14 @@ pub fn LineBreaker.can_break_inside(mut b: LineBreaker, s: Prepared, looks: Look
 /// Continues behind a block inside an inline element.
 pub fn LineBreaker.resume(mut b: LineBreaker, look: u32) { b.current = look }
 
+/// Continues after a first line with styles of its own, which ended with this look. Until another element
+/// starts or ends, Blink still spaces the letters that it shapes again as on that line: `spacing_` in
+/// LineBreaker comes from the break token's style.
+pub fn LineBreaker.carry(mut b: LineBreaker, look: u32) {
+    b.current = look
+    b.carried = look
+}
+
 /// Undoes the floats placed on this line, but not those at its very start.
 pub fn LineBreaker.undo_floats(b: LineBreaker, mut w: Work) {
     for i in 0..b.pieces.len() {
@@ -436,11 +456,44 @@ pub fn LineBreaker.undo_floats(b: LineBreaker, mut w: Work) {
 
 /// Breaks one line. Afterwards `item` and `byte` say where the next one starts.
 pub fn LineBreaker.next_line(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
+    b.has_clones = false
+    b.clone_end = nt.base.Lu.zero()
+    if w.inlines.looks.has_clones { b.add_clones(s, w.inlines.looks, input) }
     b.break_line(s, mut w, input)
     // Alignment and hanging spaces go by the real room.
     b.available = b.room.width()
-    b.remove_trailing_space(s, mut w)
+    b.remove_trailing_space(s, mut w, input)
     b.split_trailing_spaces(s)
+    if b.has_clones { b.position = b.position.add(b.clone_end) }
+}
+
+/// Makes room for the start of the boxes that go on in this line. As in Blink, room for their end isn't
+/// kept, and boxes that open on this line count twice after a rewind. Ports RecalcClonedBoxDecorations.
+priv fn LineBreaker.add_clones(mut b: LineBreaker, s: Prepared, looks: Looks, input: Input) {
+    let start = nt.base.Lu.zero()
+    let end = nt.base.Lu.zero()
+    // Boxes nest, so going backwards the ones not closed yet are open.
+    let closed: u64 = 0
+    let i = b.item.to_u64()
+    b.has_clones = false
+    while i > 0 {
+        i -= 1
+        let item = s.p.items[i]
+        if item.kind == .Close { closed += 1 }
+        if item.kind != .Open { continue }
+        if closed > 0 {
+            closed -= 1
+            continue
+        }
+        let look = looks.at(item.look)
+        if !look.clones { continue }
+        b.has_clones = true
+        start = start.add(b.start_size(input, look))
+        end = end.add(b.end_size(input, look))
+    }
+    b.clone_end = end
+    b.position = b.position.add(start)
+    b.available = b.available.max(start)
 }
 
 priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
@@ -449,7 +502,7 @@ priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, inp
     while b.state != .Done {
         if b.at_end(s) {
             if b.state == .Continue && !b.fits() {
-                b.overflow(s, mut w)
+                b.overflow(s, mut w, input)
                 if !b.at_end(s) { continue }
             }
             b.position = b.position.sub(b.remove_hyphen(s, w.inlines.looks))
@@ -460,8 +513,8 @@ priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, inp
         if b.state == .Overflow && b.pieces.len() > 0 && b.pieces[b.pieces.len() - 1].can_break_after { b.state = .Trailing }
         let item = s.p.items[b.item.to_u64()]
         match item.kind {
-            .Text => if item.len() > 0 { b.text(s, mut w, item) } else { b.empty_text(item) }
-            .Tab => b.text(s, mut w, item)
+            .Text => if item.len() > 0 { b.text(s, mut w, input, item) } else { b.empty_text(item) }
+            .Tab => b.text(s, mut w, input, item)
             .NewLine => b.new_line(s, mut w, input, item)
             .BreakHint => {
                 let at = b.add(item.end)
@@ -477,7 +530,7 @@ priv fn LineBreaker.break_line(mut b: LineBreaker, s: Prepared, mut w: Work, inp
             .BlockInside => {
                 // Before a block is like before a forced break. A line that starts with one is empty.
                 if b.pieces.len() > 0 && b.state == .Continue && !b.fits() {
-                    b.overflow(s, mut w)
+                    b.overflow(s, mut w, input)
                     continue
                 }
                 b.position = b.position.sub(b.remove_hyphen(s, w.inlines.looks))
@@ -606,7 +659,7 @@ priv fn LineBreaker.widest_word(mut b: LineBreaker, s: Prepared, looks: Looks, a
 }
 
 /// Ports HandleText.
-priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem) needs { nt.text.Shaper } {
+priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, item: InlineItem) needs { nt.text.Shaper } {
     let text: view str = s.p.text
     if b.state == .Trailing {
         b.trailing_spaces(s, w.inlines.looks, item)
@@ -628,7 +681,7 @@ priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, item: Inl
                 return
             }
         }
-        b.overflow(s, mut w)
+        b.overflow(s, mut w, input)
         return
     }
     b.position = b.position.sub(b.remove_hyphen(s, w.inlines.looks))
@@ -657,13 +710,13 @@ priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, item: Inl
         return
     }
     if piece.unmeasured {
-        b.overflow(s, mut w)
+        b.overflow(s, mut w, input)
         return
     }
     if piece.hangs {
         // Only spaces are left of it, which hang rather than wrap. Take them in again as such.
         b.state = .Trailing
-        if !w.inlines.looks.at(item.look).collapses() && is_breakable_space(text.byte(piece.end.to_u64() - 1)) { b.rewind(at, s, mut w) }
+        if !w.inlines.looks.at(item.look).collapses() && is_breakable_space(text.byte(piece.end.to_u64() - 1)) { b.rewind(at, s, mut w, input) }
         return
     }
     if b.state == .Overflow {
@@ -671,7 +724,7 @@ priv fn LineBreaker.text(mut b: LineBreaker, s: Prepared, mut w: Work, item: Inl
         return
     }
     if all_spaces(text, piece.start, piece.end) { return }
-    b.overflow(s, mut w)
+    b.overflow(s, mut w, input)
 }
 
 /// Takes text in until the planned end. Ports BreakTextAt.
@@ -699,8 +752,8 @@ priv fn LineBreaker.text_until(mut b: LineBreaker, s: Prepared, mut w: Work, at:
 /// Shapes what has to be shaped again when a line has the text `start..end`. Ports ShapeLineAt.
 priv fn LineBreaker.ends_at(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem, start: u32, end: u32) -> Ends needs { nt.text.Shaper } {
     let ends = NO_ENDS
-    let safe = if start.to_u64() == b.breaks.start { s.next_safe(start, item.end) } else { start }
-    let last = if end < item.end { s.previous_safe(end, item.start) } else { end }
+    let safe = if start.to_u64() == b.breaks.start { s.next_safe(w.glyphs, start, item.end) } else { start }
+    let last = if end < item.end { s.previous_safe(w.glyphs, end, item.start) } else { end }
     if safe != start && safe >= end || last < end && last <= safe {
         ends.head = b.reshape(s, mut w, item, start, end)
         ends.head_end = end
@@ -748,10 +801,16 @@ pub fn LineBreaker.set_align(mut b: LineBreaker, text: nt.style.TextGroup) {
 /// Shapes `start..end` apart from the text around it.
 priv fn LineBreaker.reshape(mut b: LineBreaker, s: Prepared, mut w: Work, item: InlineItem, start: u32, end: u32) -> u32 needs { nt.text.Shaper } {
     let look = w.inlines.looks.at(item.look)
-    w.text.shape(look.set, s.p.text, s.segments, start.to_u64(), end.to_u64(), options_of(look, item), mut b.shaped)
+    let options = options_of(look, item)
+    if b.current == b.carried {
+        let last = w.inlines.looks.at(b.carried)
+        options.letter_spacing = last.letter_spacing
+        options.word_spacing = last.word_spacing
+    }
+    w.text.shape(look.set, s.p.text, s.segments, start.to_u64(), end.to_u64(), options, mut b.shaped)
     let first = b.runs.len().to_u32()
     let glyph = b.glyphs.len()
-    take_shaped(b.shaped, mut w.text, mut b.runs, mut b.glyphs)
+    take_shaped(s.p, b.shaped, mut w.text, mut b.runs, mut b.clusters, mut b.glyphs)
     let width: i64 = 0
     for g in glyph..b.glyphs.len() { width += to_fixed(b.glyphs[g].advance) }
     b.again.push(Again { first, end: b.runs.len().to_u32(), width })
@@ -767,23 +826,63 @@ priv fn LineBreaker.width_of(b: LineBreaker, s: Prepared, start: u32, end: u32, 
     nt.base.Lu.zero().max(ceil_lu(b.again_width(ends.head) + middle + b.again_width(ends.tail)))
 }
 
+/// What was shaped again as row `row`, up to `end`.
+priv fn LineBreaker.cut_again(mut b: LineBreaker, row: u32, end: u32) -> u32 {
+    let old = b.again[(row - 1).to_u64()]
+    let first = b.runs.len().to_u32()
+    let width: i64 = 0
+    for i in old.first.to_u64()..old.end.to_u64() {
+        let run = b.runs[i]
+        if run.start >= end { continue }
+        let from = run.first_glyph
+        let to = from + run.glyph_count
+        while from < to && cluster_at(b.clusters, run, from.to_u64()) >= end { from += 1 }
+        while to > from && cluster_at(b.clusters, run, (to - 1).to_u64()) >= end { to -= 1 }
+        for g in from.to_u64()..to.to_u64() { width += to_fixed(b.glyphs[g].advance) }
+        // Only text from right to left loses glyphs at the front, and it is never direct.
+        let first_cluster = if run.first_cluster == DIRECT { DIRECT } else { run.first_cluster + (from - run.first_glyph) }
+        b.runs.push(ShapedRun { end: std.num.min(run.end, end), first_glyph: from, glyph_count: to - from, first_cluster, ..run })
+    }
+    b.again.push(Again { first, end: b.runs.len().to_u32(), width })
+    b.again.len().to_u32()
+}
+
+/// The last place up to `at` where what was shaped again as row `row` can be cut, or 0.
+priv fn LineBreaker.previous_safe_again(b: LineBreaker, row: u32, at: u32) -> u32 {
+    let old = b.again[(row - 1).to_u64()]
+    let best: u32 = 0
+    for i in old.first.to_u64()..old.end.to_u64() {
+        let run = b.runs[i]
+        for g in run.first_glyph..run.first_glyph + run.glyph_count {
+            let cluster = cluster_at(b.clusters, run, g.to_u64())
+            if cluster <= at && cluster > best && b.glyphs[g.to_u64()].flags & nt.text.UNSAFE_TO_BREAK == 0 { best = cluster }
+        }
+    }
+    best
+}
+
 /// The ends of a piece that is cut shorter, to `end`. Ports TruncateLineEndResult.
 priv fn LineBreaker.shorter_ends(mut b: LineBreaker, s: Prepared, mut w: Work, piece: LinePiece, end: u32) -> Ends needs { nt.text.Shaper } {
     let item = s.p.items[piece.item.to_u64()]
     let ends = piece.ends
+    let is_exact = b.exact_end || item.decorated || w.inlines.looks.at(item.look).shows_end
     if ends.head != 0 && end < ends.head_end {
-        return if end > piece.start { Ends { head: b.reshape(s, mut w, item, piece.start, end), head_end: end, tail: 0, tail_start: 0 } } else { NO_ENDS }
+        if end <= piece.start { return NO_ENDS }
+        // What was shaped again is cut as it is, or shaped once more from where that is safe.
+        let safe = if is_exact { b.previous_safe_again(ends.head, end) } else { end }
+        if safe >= end || safe <= piece.start { return Ends { head: b.cut_again(ends.head, end), head_end: end, tail: 0, tail_start: 0 } }
+        return Ends { head: b.cut_again(ends.head, safe), head_end: safe, tail: b.reshape(s, mut w, item, safe, end), tail_start: safe }
     }
     if ends.tail != 0 {
         if end > ends.tail_start {
-            ends.tail = b.reshape(s, mut w, item, ends.tail_start, end)
+            ends.tail = if is_exact { b.reshape(s, mut w, item, ends.tail_start, end) } else { b.cut_again(ends.tail, end) }
             return ends
         }
         ends.tail = 0
     }
-    if !b.exact_end && !w.inlines.looks.at(item.look).shows_end { return ends }
+    if !is_exact { return ends }
     let least = if ends.head != 0 { ends.head_end } else { piece.start }
-    let safe = s.previous_safe(end, least)
+    let safe = s.previous_safe(w.glyphs, end, least)
     if safe < end && safe > least {
         ends.tail = b.reshape(s, mut w, item, safe, end)
         ends.tail_start = safe
@@ -817,7 +916,7 @@ priv fn LineBreaker.shape_line(mut b: LineBreaker, s: Prepared, mut w: Work, ite
     let space = nt.base.Lu.zero().max(room)
     let ends = NO_ENDS
     // Text at the start of a line has nothing before it to join or kern with.
-    let safe = if start.to_u64() == b.breaks.start { s.next_safe(start, item.end) } else { start }
+    let safe = if start.to_u64() == b.breaks.start { s.next_safe(w.glyphs, start, item.end) } else { start }
     if safe != start {
         ends.head = b.reshape(s, mut w, item, start, safe)
         ends.head_end = safe
@@ -858,14 +957,14 @@ priv fn LineBreaker.shape_line(mut b: LineBreaker, s: Prepared, mut w: Work, ite
         cut = item.end
     }
     // Kerning between a letter and the spaces after it only matters when the end shows.
-    if again && hanging_space_before(text, cut.to_u64()) > 0 && !b.exact_end && !w.inlines.looks.at(item.look).shows_end { again = false }
+    if again && hanging_space_before(text, cut.to_u64()) > 0 && !b.exact_end && !item.decorated && !w.inlines.looks.at(item.look).shows_end { again = false }
     cut = b.word_end(text, start, cut, item.end)
     if safe >= cut && safe != start {
         return Cut { end: cut, overflow, ends: Ends { head: b.reshape(s, mut w, item, start, cut), head_end: cut, tail: 0, tail_start: 0 }, ..NO_CUT }
     }
     let end_at = s.place(item.start, start).add(space)
     while again {
-        let last = s.previous_safe(cut, item.start)
+        let last = s.previous_safe(w.glyphs, cut, item.start)
         if last >= cut { break }
         if last < safe || last < start {
             // Nothing in between is safe: shape the whole line again.
@@ -1021,7 +1120,7 @@ priv fn LineBreaker.trailing_spaces(mut b: LineBreaker, s: Prepared, looks: Look
 /// Ports HandleForcedLineBreak.
 priv fn LineBreaker.new_line(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input, item: InlineItem) needs { nt.text.Shaper } {
     if b.state == .Continue && !b.fits() {
-        b.overflow(s, mut w)
+        b.overflow(s, mut w, input)
         return
     }
     let at = b.add(item.end)
@@ -1060,12 +1159,25 @@ priv fn LineBreaker.open(mut b: LineBreaker, s: Prepared, looks: Looks, input: I
         if size.raw < 0 && b.state == .Trailing && !b.fits() && b.position.add(size).raw <= b.limit().raw { b.state = .Continue }
         b.position = b.position.add(size)
     }
+    if look.clones {
+        b.has_clones = true
+        b.clone_end = b.clone_end.add(b.end_size(input, look))
+    }
     let wrapped = b.wraps
     b.set_look(looks, item.look)
     b.next_item(item)
     if !wrapped && b.wraps && at > 0 && s.p.items[b.pieces[at - 1].item.to_u64()].kind == .Text {
         b.pieces[at - 1].can_break_after = b.breakable(s, b.pieces[at - 1].end)
     }
+}
+
+/// Margin, border and padding where an inline box starts.
+priv fn LineBreaker.start_size(b: LineBreaker, input: Input, look: Look) -> nt.base.Lu {
+    if !look.starts { return nt.base.Lu.zero() }
+    let margin = margins_of(input, look.style, b.space.width)
+    let border = borders_of(input, look.style)
+    let padding = padding_of(input, look.style, b.space.width)
+    if look.rtl { margin.right.add(border.right).add(padding.right) } else { margin.left.add(border.left).add(padding.left) }
 }
 
 /// Margin, border and padding where an inline box ends.
@@ -1088,7 +1200,7 @@ priv fn LineBreaker.has_end_edge(b: LineBreaker, input: Input, look: Look) -> bo
 priv fn LineBreaker.outer_look(b: LineBreaker, input: Input, looks: Looks, box: BoxId) -> u32 {
     let parent = input.boxes.get(box).parent
     if parent == b.container || parent.is_none() { return b.root }
-    looks.known(input.boxes.get(parent).style) ?? b.root
+    looks.known(if b.is_first { first_line_style(input, parent) } else { input.boxes.get(parent).style }) ?? b.root
 }
 
 /// Ports HandleCloseTag.
@@ -1099,6 +1211,7 @@ priv fn LineBreaker.close(mut b: LineBreaker, s: Prepared, looks: Looks, input: 
     let size = b.end_size(input, look)
     b.pieces[at].width = size
     b.position = b.position.add(size)
+    if look.clones { b.clone_end = b.clone_end.sub(size) }
     if look.ends && (!b.quirks || b.has_end_edge(input, look)) { b.pieces[at].makes_line = true }
     let wrapped = b.wraps
     b.set_look(looks, b.outer_look(input, looks, item.box))
@@ -1134,7 +1247,7 @@ priv fn LineBreaker.atomic(mut b: LineBreaker, s: Prepared, mut w: Work, input: 
     let remaining = b.remaining()
     if b.state == .Continue && remaining.raw < 0 {
         let here = b.item
-        b.overflow(s, mut w)
+        b.overflow(s, mut w, input)
         if !b.has_overflow || here != b.item { return }
         // Nowhere to break before it. A negative margin may still pull it into the line.
         if sides.raw >= remaining.raw { return }
@@ -1221,7 +1334,7 @@ priv fn LineBreaker.update_room(mut b: LineBreaker, floats: Exclusions) {
 
 /// The line is too long: takes it back to an opportunity that fits, or else to the earliest one.
 /// Ports HandleOverflow.
-priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work) needs { nt.text.Shaper } {
+priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
     let limit = b.limit()
     let hyphen = b.hyphen
     b.position = b.position.sub(b.remove_hyphen(s, w.inlines.looks))
@@ -1237,7 +1350,7 @@ priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work) needs
         if i + 1 < b.pieces.len() && piece.can_break_after {
             if excess.raw <= 0 {
                 b.position = limit.add(excess)
-                b.rewind_overflow(i + 1, s, mut w)
+                b.rewind_overflow(i + 1, s, mut w, input)
                 return
             }
             break_before = i + 1
@@ -1257,7 +1370,7 @@ priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work) needs
             b.pieces[i].width = b.width_of(s, piece.start, cut, b.pieces[i].ends)
             b.pieces[i].can_break_after = true
             b.state = .Trailing
-            b.rewind(i + 1, s, mut w)
+            b.rewind(i + 1, s, mut w, input)
             return
         }
         let was = b.current
@@ -1273,7 +1386,7 @@ priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work) needs
                 return
             }
             b.state = .Trailing
-            b.rewind(i + 1, s, mut w)
+            b.rewind(i + 1, s, mut w, input)
             return
         }
         b.hyphen = NO_PIECE
@@ -1287,7 +1400,7 @@ priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work) needs
         b.state = .Continue
         if b.pieces.len() > 0 {
             let look = b.look_at(0, s, w.inlines.looks)
-            b.rewind(0, s, mut w)
+            b.rewind(0, s, mut w, input)
             b.set_look(w.inlines.looks, look)
         } else { b.set_look(w.inlines.looks, b.current) }
         return
@@ -1296,14 +1409,14 @@ priv fn LineBreaker.overflow(mut b: LineBreaker, s: Prepared, mut w: Work) needs
     b.multi_pass = true
     if hyphen < b.pieces.len() { b.position = b.position.add(b.add_hyphen(s, w.inlines.looks, hyphen)) }
     if break_before > 0 {
-        b.rewind_overflow(break_before, s, mut w)
+        b.rewind_overflow(break_before, s, mut w, input)
         return
     }
     b.state = if b.pieces.len() > 0 && b.pieces[b.pieces.len() - 1].can_break_after { .Trailing } else { .Overflow }
 }
 
 /// Ends the line at piece `end`, but keeps spaces and closing tags that may stay on it.
-priv fn LineBreaker.rewind_overflow(mut b: LineBreaker, end: u64, s: Prepared, mut w: Work) needs { nt.text.Shaper } {
+priv fn LineBreaker.rewind_overflow(mut b: LineBreaker, end: u64, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
     let text: view str = s.p.text
     let first_open = end
     let opened: u64 = 0
@@ -1318,7 +1431,7 @@ priv fn LineBreaker.rewind_overflow(mut b: LineBreaker, end: u64, s: Prepared, m
                 if hanging && is_breakable_space(text.byte(piece.start.to_u64())) {
                     if !piece.unmeasured && all_spaces(text, piece.start + 1, piece.end) { continue }
                     b.state = .Trailing
-                    b.rewind(i, s, mut w)
+                    b.rewind(i, s, mut w, input)
                     return
                 }
             }
@@ -1337,12 +1450,12 @@ priv fn LineBreaker.rewind_overflow(mut b: LineBreaker, end: u64, s: Prepared, m
         }
         // Tags that open right before the overflow go to the next line with it.
         b.state = .Done
-        b.rewind(if opened > 0 { first_open } else { i }, s, mut w)
+        b.rewind(if opened > 0 { first_open } else { i }, s, mut w, input)
         return
     }
     b.state = .Done
     if opened > 0 {
-        b.rewind(first_open, s, mut w)
+        b.rewind(first_open, s, mut w, input)
         return
     }
     b.trail = .Unknown
@@ -1368,7 +1481,7 @@ priv fn LineBreaker.look_at(b: LineBreaker, at: u64, s: Prepared, looks: Looks) 
 }
 
 /// Drops pieces from `end` on and continues behind what is left.
-priv fn LineBreaker.rewind(mut b: LineBreaker, end: u64, s: Prepared, mut w: Work) {
+priv fn LineBreaker.rewind(mut b: LineBreaker, end: u64, s: Prepared, mut w: Work, input: Input) {
     let look = if end < b.pieces.len() { b.look_at(end, s, w.inlines.looks) } else { b.current }
     for i in end..b.pieces.len() {
         let piece = b.pieces[i]
@@ -1394,6 +1507,7 @@ priv fn LineBreaker.rewind(mut b: LineBreaker, end: u64, s: Prepared, mut w: Wor
     b.set_look(w.inlines.looks, look)
     if b.has_hyphen() && b.hyphen >= end { b.hyphen = NO_PIECE }
     b.position = b.width_sum()
+    if b.has_clones { b.add_clones(s, w.inlines.looks, input) }
 }
 
 // The end of the line
@@ -1451,7 +1565,7 @@ priv fn LineBreaker.collapsible_width(mut b: LineBreaker, s: Prepared, mut w: Wo
 }
 
 /// Ports RemoveTrailingCollapsibleSpace and RewindTrailingOpenTags.
-priv fn LineBreaker.remove_trailing_space(mut b: LineBreaker, s: Prepared, mut w: Work) needs { nt.text.Shaper } {
+priv fn LineBreaker.remove_trailing_space(mut b: LineBreaker, s: Prepared, mut w: Work, input: Input) needs { nt.text.Shaper } {
     if !b.forced_break {
         let end = b.pieces.len()
         while end > 0 && s.p.items[b.pieces[end - 1].item.to_u64()].kind == .Open { end -= 1 }
@@ -1462,6 +1576,7 @@ priv fn LineBreaker.remove_trailing_space(mut b: LineBreaker, s: Prepared, mut w
             b.byte = b.pieces[end].start
             b.pieces.truncate(end)
             b.position = b.width_sum()
+            if b.has_clones { b.add_clones(s, w.inlines.looks, input) }
             b.trail = .Unknown
             b.last_line = false
         }

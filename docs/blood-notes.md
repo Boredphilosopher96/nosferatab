@@ -68,6 +68,29 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   the error says there is no such method. Make `T` and `f` `pub`, or write a free `priv fn`.
 - **Integers have no `min`, `max` or `clamp` methods.** They are `std.num.min(a, b)` and so on. Floats do.
 - **`r#"..."#` strings don't interpolate** `${x}`.
+- **A nested `with` on a `std.hot` box answers `None`** and says nothing. Take what you need out of the
+  page or the realm, let go of it, and only then call what claims it again.
+- **`std.sys.Fs.write` waits until the disk has the data,** 4 to 5 ms a file on macOS, twice. Use
+  `write_atomic`, which doesn't, unless a file must survive a power cut.
+- **Nothing is inlined from one source file into another, not even with `@inline`,** unless you build with
+  `--lto thin`. `Atom.is_none` had 882 real calls. Full LTO is no better and takes three times as long.
+- **In a static library a failed check ends the exported call, not the process** (`tools/build.sh`). The
+  call returns zero. What it had open stays behind: `defer` does not run.
+- **An exported function costs 25 thread-local lookups to enter and leave on macOS,** where each one is a
+  call: 40 ns on an M1 Max, for every property that a script reads. `app/entry_mac.c` does the same steps with
+  one lookup. It knows Blood 0.0.23 from the inside, so every other version and every other system gets Blood's
+  own entry (`tools/build.sh` chooses). When you change the version of Blood, compare the two again, and run
+  `tools/crash-test.mjs --in-call`. Blood could make this file unnecessary by keeping what
+  `__blood_export_enter` saves in one thread-local struct.
+- **`--emit staticlib` refuses packages that name libraries to link.** `tools/build.sh` builds a copy
+  without the names and links them itself.
+- **An exported function has no `needs`,** so it provides its services itself.
 - **`.clone()` on a `view` gives another view.** `.to_owned()` gives a value to keep or change.
 - **Free `priv fn`s share one name space with the rest of the namespace,** so two files can't both have
   a `priv fn px`.
+- **A `bench_` function can't provide an `extern service`,** only `main` and tests can. To time native code,
+  build a small executable with `--release`. `dbg` prints nothing there, so use `std.sys.Stdio.write_out`.
+- **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
+  another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.
+- A `for` loop only lends its items, also those of a list that nobody else has. `Vec.drain_with { move x => … }`
+  gives them away, from first to last.

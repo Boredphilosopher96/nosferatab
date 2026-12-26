@@ -4,6 +4,7 @@ namespace nt.inspect
 
 /// Of our own inspector sessions, one per group, counted down from here. Drivers count up from 1.
 pub const PROFILE_SESSION: u32 = 0xffff_ffff
+priv const SAMPLES_SESSION: u32 = 0xfffe_ffff
 
 /// Between samples. V8's own 1 ms misses most of what a short interaction does.
 priv const CPU_STEP_US: u32 = 200
@@ -15,7 +16,8 @@ priv const HEAP_DEPTH: u32 = 16
 
 /// `name` is empty for code outside of functions.
 @derive(Eq, Show)
-pub struct Function { pub name: str, pub url: str, pub line: u32 }
+/// Minified scripts have all functions on a few lines, so there the column counts too. Else it is 0.
+pub struct Function { pub name: str, pub url: str, pub line: u32, pub column: u32 }
 
 pub struct Hot {
     pub function: Function
@@ -70,8 +72,92 @@ pub fn stop_profile(h: nt.script.Host) -> Option<Profile> needs { nt.script.Js }
     .Some(p)
 }
 
+/// Starts samples for a timeline, apart from any profile that runs.
+pub fn start_samples(h: nt.script.Host) needs { nt.script.Js } {
+    let session = SAMPLES_SESSION - h.group
+    nt.script.inspect(h, session, std.bytes.of_str(r#"{"id":1,"method":"Profiler.enable"}"#))
+    nt.script.inspect(h, session, std.bytes.of_str("{\"id\":2,\"method\":\"Profiler.setSamplingInterval\",\"params\":{\"interval\":$CPU_STEP_US}}"))
+    nt.script.inspect(h, session, std.bytes.of_str(r#"{"id":3,"method":"Profiler.start"}"#))
+}
+
+/// Ends them and answers the data of a `ProfileChunk`, as V8 writes it into Chromium's traces: nodes that
+/// Samples as the data of a trace's `ProfileChunk`, and when sampling began in `std.perf.now_ns`.
+pub struct Samples { pub start: u64, pub chunk: str }
+/// point to their parent, samples, and the microseconds between them. None when nothing was started.
+pub fn stop_samples(h: nt.script.Host) -> Option<Samples> needs { nt.script.Js } {
+    let session = SAMPLES_SESSION - h.group
+    let end = std.perf.now_ns()
+    nt.script.inspect(h, session, std.bytes.of_str(r#"{"id":4,"method":"Profiler.stop"}"#))
+    let answers: Vec<str> = []
+    nt.script.Js.take_inspected(session, mut answers)
+    nt.script.Js.close_session(session)
+    for a in answers {
+        if !a.starts_with("{\"id\":4,") { continue }
+        let got: Result<CpuAnswer, std.json.Bad> = try std.json.decode<CpuAnswer>(a)
+        if got is .Ok(answer) {
+            let p = answer.result.profile
+            let began = (p.start_time * 1000.0).to_u64()
+            // V8 begins to stop within microseconds, so this is close even if its clock is not ours.
+            let about = end.saturating_sub(((p.end_time - p.start_time) * 1000.0).max(0.0).to_u64())
+            let start = if std.num.max(began, about) - std.num.min(began, about) < 5_000_000 { began } else { about }
+            return .Some(Samples { start, chunk: chunk_of(p) })
+        }
+    }
+    .None
+}
+
+priv fn chunk_of(p: CpuProfile) -> str {
+    // V8 gives all our native callbacks one name, so their time goes to the script function that called.
+    let kept: std.Map<u32, u32> = std.Map.new()
+    let parents: std.Map<u32, u32> = std.Map.new()
+    let idle: u32 = 0
+    let out = "{\"cpuProfile\":{\"nodes\":["
+    // A node comes before its children.
+    for n in p.nodes {
+        let f = n.call_frame
+        let up = parents.get(n.id) ?? 0
+        let keeps = is_script(f) || f.function_name.starts_with("(")
+        let own = if keeps { n.id } else { up }
+        kept.insert(n.id, own)
+        for c in n.children ?? [] { parents.insert(c, own) }
+        if !keeps { continue }
+        if f.function_name == "(idle)" { idle = n.id }
+        if !out.ends_with("[") { out.push(",") }
+        out.push("{\"id\":${n.id},")
+        if up != 0 { out.push("\"parent\":$up,") }
+        let kind = if is_script(f) { "JS" } else { "other" }
+        out.push("\"callFrame\":{\"codeType\":\"$kind\",\"functionName\":${std.json.encode(f.function_name)},\"scriptId\":${f.script_id},\"url\":${std.json.encode(f.url)},\"lineNumber\":${f.line_number},\"columnNumber\":${f.column_number}}}")
+    }
+    let samples: Vec<u32> = []
+    let steps: Vec<i64> = []
+    let all = p.samples ?? []
+    let deltas = p.time_deltas ?? []
+    for i in 0..std.num.min(all.len(), deltas.len()) {
+        let step = deltas[i].to_i64()
+        // V8 takes one sample at the end of an idle time, and DevTools would give the time to the sample before.
+        if all[i] == idle && step > CPU_STEP_US.to_i64() * 2 {
+            samples.push(idle)
+            steps.push(CPU_STEP_US.to_i64())
+            samples.push(idle)
+            steps.push(step - CPU_STEP_US.to_i64())
+        } else {
+            samples.push(kept.get(all[i]) ?? all[i])
+            steps.push(step)
+        }
+    }
+    out.push("],\"samples\":[")
+    for i in 0..samples.len() { out.push(if i > 0 { ",${samples[i]}" } else { "${samples[i]}" }) }
+    out.push("]},\"timeDeltas\":[")
+    for i in 0..steps.len() { out.push(if i > 0 { ",${steps[i]}" } else { "${steps[i]}" }) }
+    out.push("]}")
+    out
+}
+
 /// Forgets a profile that nobody will ask for, because the page closes.
-pub fn drop_profile(h: nt.script.Host) needs { nt.script.Js } { nt.script.Js.close_session(session_of(h)) }
+pub fn drop_profile(h: nt.script.Host) needs { nt.script.Js } { 
+    nt.script.Js.close_session(session_of(h))
+    nt.script.Js.close_session(SAMPLES_SESSION - h.group)
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -111,8 +197,11 @@ priv fn index_of(mut keys: Vec<Key>, key: Key) -> u64 {
     keys.push(key)
     keys.len() - 1
 }
+/// Nobody writes lines this long.
+priv const LONG_LINE: i32 = 250
+
 priv fn function_of(f: CallFrame) -> Function {
-    Function { name: f.function_name.clone(), url: f.url.clone(), line: std.num.max(f.line_number + 1, 0).to_u32() }
+    Function { name: f.function_name.clone(), url: f.url.clone(), line: std.num.max(f.line_number + 1, 0).to_u32(), column: if f.column_number > LONG_LINE { f.column_number.to_u32() + 1 } else { 0 } }
 }
 /// Built-in functions, the engine's, and V8's own entries such as `(idle)` have no script.
 priv fn is_script(f: CallFrame) -> bool { f.script_id != "0" }

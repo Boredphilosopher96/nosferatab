@@ -28,6 +28,7 @@ typedef struct buffer { uint8_t *data; size_t len, cap; } buffer;
 typedef struct event {
   struct event *next;
   nt_net_event e;
+  uint64_t key; /* the client in the upper half, its id in the lower */
   buffer body;
 } event;
 
@@ -48,7 +49,8 @@ typedef struct job {
   curl_socket_t socket;
   /* `readable`: a read may find something, because the last one did or poll says so. */
   int is_open, readable, writable;
-  uint32_t id, status, flags;
+  uint64_t key;
+  uint32_t status, flags;
   int cancelled; /* under the lock */
   int answered, paused;
   char detail[CURL_ERROR_SIZE];
@@ -69,7 +71,6 @@ struct nt_net {
   int wake[2], has_wake;
   int started, closing, full;
   /* Of the thread that takes events. */
-  event *lent;
   char *ca_file;
 };
 
@@ -106,6 +107,8 @@ static void event_free(event *e) {
   free(e->body.data);
   free(e);
 }
+/* What nt_net_take gave this thread last. A lane and its workers share a transport. */
+static _Thread_local event *lent;
 
 /* With the lock held. */
 static void set_wake(nt_net *net, int on) {
@@ -115,10 +118,11 @@ static void set_wake(nt_net *net, int on) {
 }
 
 /* With the lock held. Takes the buffer. */
-static event *emit(nt_net *net, uint32_t id, uint32_t kind, buffer body) {
+static event *emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
   event *e = need(calloc(1, sizeof *e));
   e->e.kind = kind;
-  e->e.id = id;
+  e->key = key;
+  e->e.id = (uint32_t)key;
   e->body = body;
   net->queued += body.len;
   if (net->last) net->last->next = e;
@@ -127,11 +131,11 @@ static event *emit(nt_net *net, uint32_t id, uint32_t kind, buffer body) {
     set_wake(net, 1);
   }
   net->last = e;
-  pthread_cond_signal(&net->ready);
+  pthread_cond_broadcast(&net->ready);
   return e;
 }
 
-static void emit_failure(nt_net *net, uint32_t id, const char *name, const char *detail) {
+static void emit_failure(nt_net *net, uint64_t key, const char *name, const char *detail) {
   buffer b = {0};
   push(&b, name, strlen(name));
   if (detail && *detail) {
@@ -139,7 +143,7 @@ static void emit_failure(nt_net *net, uint32_t id, const char *name, const char 
     /* The detail may quote bytes of a server, and events hold UTF-8. */
     for (const char *p = detail; *p; p++) push(&b, *p >= ' ' && *p < 127 ? p : "?", 1);
   }
-  emit(net, id, NT_NET_FAILED, b);
+  emit(net, key, NT_NET_FAILED, b);
 }
 
 static void job_free(job *j) {
@@ -173,13 +177,13 @@ static size_t on_body(char *data, size_t size, size_t n, void *user) {
     return CURL_WRITEFUNC_PAUSE;
   }
   event *last = net->last;
-  if (last && last->e.kind == NT_NET_DATA && last->e.id == j->id && last->body.len + len <= JOIN_MAX) {
+  if (last && last->e.kind == NT_NET_DATA && last->key == j->key && last->body.len + len <= JOIN_MAX) {
     push(&last->body, data, len);
     net->queued += len;
   } else {
     buffer b = {0};
     push(&b, data, len);
-    emit(net, j->id, NT_NET_DATA, b);
+    emit(net, j->key, NT_NET_DATA, b);
   }
   pthread_mutex_unlock(&net->lock);
   return len;
@@ -264,7 +268,7 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
   read_timing(j, t);
   pthread_mutex_lock(&j->net->lock);
   if (!j->cancelled) {
-    event *e = emit(j->net, j->id, NT_NET_RESPONSE, all);
+    event *e = emit(j->net, j->key, NT_NET_RESPONSE, all);
     memcpy(e->e.timing, t, sizeof t);
     e->e.received = j->head_bytes;
     e->e.status = j->status;
@@ -319,12 +323,12 @@ static void finish(job *j, CURLcode code) {
   pthread_mutex_lock(&net->lock);
   if (!j->cancelled) {
     if (code == CURLE_OK && (j->answered || j->is_open)) {
-      event *e = emit(net, j->id, NT_NET_FINISHED, (buffer){0});
+      event *e = emit(net, j->key, NT_NET_FINISHED, (buffer){0});
       memcpy(e->e.timing, t, sizeof t);
       e->e.received = (uint64_t)received;
     }
-    else if (code == CURLE_OK) emit_failure(net, j->id, "net::ERR_EMPTY_RESPONSE", "");
-    else emit_failure(net, j->id, failure_name(j, code), j->detail[0] ? j->detail : curl.easy_strerror(code));
+    else if (code == CURLE_OK) emit_failure(net, j->key, "net::ERR_EMPTY_RESPONSE", "");
+    else emit_failure(net, j->key, failure_name(j, code), j->detail[0] ? j->detail : curl.easy_strerror(code));
   }
   for (job **at = &net->running; *at; at = &(*at)->next)
     if (*at == j) {
@@ -371,7 +375,7 @@ static int stream_step(job *j) {
   if (had && j->out_at == j->out.len) {
     j->out.len = j->out_at = 0;
     pthread_mutex_lock(&net->lock);
-    if (!j->cancelled) emit(net, j->id, NT_NET_SENT, (buffer){0})->e.received = j->sent;
+    if (!j->cancelled) emit(net, j->key, NT_NET_SENT, (buffer){0})->e.received = j->sent;
     pthread_mutex_unlock(&net->lock);
   }
   /* What the server said before it hung up still counts, so a failed write doesn't end it here. */
@@ -631,7 +635,8 @@ void nt_net_close(nt_net *net) {
     event_free(net->first);
     net->first = next;
   }
-  event_free(net->lent);
+  event_free(lent);
+  lent = NULL;
   pthread_cond_destroy(&net->ready);
   pthread_mutex_destroy(&net->lock);
   if (net->has_wake) {
@@ -676,14 +681,14 @@ static int read_headers(job *j, const uint8_t *at, size_t len) {
   return 1;
 }
 
-void nt_net_start(nt_net *net, uint32_t id, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
+void nt_net_start(nt_net *net, uint64_t key, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                   const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t flags) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   pthread_once(&once, load_curl);
   job *j = need(calloc(1, sizeof *j));
   const char *wrong = NULL, *name = "net::ERR_INVALID_ARGUMENT";
   j->net = net;
-  j->id = id;
+  j->key = key;
   j->flags = flags;
   j->method = text(method, method_len);
   j->url = text(url, url_len);
@@ -697,7 +702,7 @@ void nt_net_start(nt_net *net, uint32_t id, const uint8_t *method, size_t method
   else if (!read_headers(j, headers, headers_len)) wrong = "bad header";
   pthread_mutex_lock(&net->lock);
   if (wrong) {
-    emit_failure(net, id, name, wrong);
+    emit_failure(net, key, name, wrong);
     pthread_mutex_unlock(&net->lock);
     job_free(j);
     return;
@@ -709,13 +714,13 @@ void nt_net_start(nt_net *net, uint32_t id, const uint8_t *method, size_t method
   curl.multi_wakeup(net->multi);
 }
 
-void nt_net_send(nt_net *net, uint32_t id, const uint8_t *bytes, size_t len) {
+void nt_net_send(nt_net *net, uint64_t key, const uint8_t *bytes, size_t len) {
   int found = 0;
   pthread_mutex_lock(&net->lock);
   job *lists[] = {net->incoming, net->running};
   for (int i = 0; i < 2 && !found; i++)
     for (job *j = lists[i]; j && !found; j = j->next)
-      if (j->id == id && !j->cancelled && j->flags & NT_NET_STREAM) {
+      if (j->key == key && !j->cancelled && j->flags & NT_NET_STREAM) {
         push(&j->more, bytes, len);
         found = 1;
       }
@@ -723,17 +728,18 @@ void nt_net_send(nt_net *net, uint32_t id, const uint8_t *bytes, size_t len) {
   if (found) curl.multi_wakeup(net->multi);
 }
 
-void nt_net_cancel(nt_net *net, uint32_t id) {
+/* Cancels every request whose key, without its lowest `shift` bits, is `key`. */
+static void cancel(nt_net *net, uint64_t key, int shift) {
   pthread_mutex_lock(&net->lock);
   for (job *j = net->incoming; j; j = j->next)
-    if (j->id == id) j->cancelled = 1;
+    if (j->key >> shift == key) j->cancelled = 1;
   for (job *j = net->running; j; j = j->next)
-    if (j->id == id) j->cancelled = 1;
+    if (j->key >> shift == key) j->cancelled = 1;
   int waiting = net->first != NULL;
   net->last = NULL;
   for (event **at = &net->first; *at;) {
     event *e = *at;
-    if (e->e.id == id) {
+    if (e->key >> shift == key) {
       *at = e->next;
       net->queued -= e->body.len;
       event_free(e);
@@ -748,6 +754,9 @@ void nt_net_cancel(nt_net *net, uint32_t id) {
   if (started) curl.multi_wakeup(net->multi);
 }
 
+void nt_net_cancel(nt_net *net, uint64_t key) { cancel(net, key, 0); }
+void nt_net_leave(nt_net *net, uint32_t client) { cancel(net, client, 32); }
+
 int32_t nt_net_wake_fd(nt_net *net) {
   pthread_mutex_lock(&net->lock);
   if (!net->has_wake && !pipe(net->wake)) {
@@ -760,21 +769,29 @@ int32_t nt_net_wake_fd(nt_net *net) {
   return fd;
 }
 
-int32_t nt_net_take(nt_net *net, uint64_t wait_ns, nt_net_event *out) {
-  event_free(net->lent);
-  net->lent = NULL;
+/* Where the first event for the client hangs, or NULL. */
+static event **first_for(nt_net *net, uint32_t client) {
+  for (event **at = &net->first; *at; at = &(*at)->next)
+    if ((*at)->key >> 32 == client) return at;
+  return NULL;
+}
+
+int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event *out) {
+  event_free(lent);
+  lent = NULL;
   pthread_mutex_lock(&net->lock);
-  if (!net->first && wait_ns) {
+  event **at = first_for(net, client);
+  if (!at && wait_ns) {
     struct timespec now, until;
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (wait_ns > 86400000000000u) wait_ns = 86400000000000u;
     uint64_t end = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec + wait_ns;
-    while (!net->first) {
+    while (!(at = first_for(net, client))) {
 #ifdef __APPLE__
       clock_gettime(CLOCK_MONOTONIC, &now);
-      uint64_t at = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
-      if (at >= end) break;
-      until = (struct timespec){(time_t)((end - at) / 1000000000u), (long)((end - at) % 1000000000u)};
+      uint64_t time = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+      if (time >= end) break;
+      until = (struct timespec){(time_t)((end - time) / 1000000000u), (long)((end - time) % 1000000000u)};
       pthread_cond_timedwait_relative_np(&net->ready, &net->lock, &until);
 #else
       until = (struct timespec){(time_t)(end / 1000000000u), (long)(end % 1000000000u)};
@@ -782,21 +799,22 @@ int32_t nt_net_take(nt_net *net, uint64_t wait_ns, nt_net_event *out) {
 #endif
     }
   }
-  event *e = net->first;
+  event *e = at ? *at : NULL;
   int resume = 0;
   if (e) {
-    net->first = e->next;
-    if (!net->first) {
+    *at = e->next;
+    if (net->last == e) {
       net->last = NULL;
-      set_wake(net, 0);
+      for (event *k = net->first; k; k = k->next) net->last = k;
     }
+    if (!net->first) set_wake(net, 0);
     net->queued -= e->body.len;
     resume = net->full && net->queued <= QUEUE_MAX / 2;
   }
   pthread_mutex_unlock(&net->lock);
   if (resume) curl.multi_wakeup(net->multi);
   if (!e) return 0;
-  net->lent = e;
+  lent = e;
   *out = e->e;
   out->bytes = (nt_net_bytes){e->body.data, e->body.len};
   return 1;

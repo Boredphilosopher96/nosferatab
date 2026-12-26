@@ -1,0 +1,502 @@
+/// Where transitions and animations meet the cascade: which start and end when an element is styled,
+/// and what they put on top of its declared values. After Blink's `css_animations.cc`.
+namespace nt.style
+
+/// A set of properties.
+pub struct PropSet { bits: [u64; 11] }
+pub fn PropSet.new() -> PropSet { PropSet { bits: [0; 11] } }
+pub fn PropSet.contains(s: PropSet, p: nt.css.PropId) -> bool { s.bits[(p.raw >> 6).to_u64()] >> (p.raw & 63).to_u64() & 1 != 0 }
+pub fn PropSet.add(mut s: PropSet, p: nt.css.PropId) { s.bits[(p.raw >> 6).to_u64()] |= 1u64 << (p.raw & 63).to_u64() }
+
+/// The style of an element whose sources are in the cascade, with all that moves on it.
+priv fn compute(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above
+) -> Resolved needs { nt.text.Shaper } {
+    let base = compute_base(mut s, doc, names, mut ledger, who, above)
+    let still = base
+    if above.after != above.parent && !s.same_inherited(above.after, above.parent) {
+        still = compute_base(mut s, doc, names, mut ledger, who, Above { parent: above.after, after: above.after, blockify: above.blockify, is_root: above.is_root })
+    }
+    // A letter follows what moves around it, but nothing starts on it.
+    if !s.engine.moves && s.motion.live == 0 || who.pseudo == .FirstLetter { return Resolved { id: base, after: still } }
+
+    let kind = pseudo_kind(who.pseudo)
+    if !s.motion.only_time && !s.motion.quiet {
+        let old = if kind == .None { s.of(who.node) } else { s.pseudo_of(who.node, kind) ?? HIDDEN }
+        if kind == .None && old != HIDDEN { old = s.with_shape(doc, who.node, old) }
+        s.update_frames(doc.handle(who.node), kind, base, old)
+        if old == HIDDEN && s.wants_container_sizes() { s.motion.note_new(who.node) }
+        // What was not displayed has nothing to come from.
+        if old != HIDDEN && s.box_of(old).display != .None && !s.motion.is_new(who.node) { s.update_transitions(doc.handle(who.node), kind, old, still) }
+    }
+    if !s.collect_layers(who.node, kind, true) { return Resolved { id: base, after: still } }
+    s.motion.made += 1
+    let id = compute_moved(mut s, doc, names, mut ledger, who, above, base)
+    if s.box_of(id).display == .None {
+        if !s.motion.quiet { s.motion.cancel(who.node, .Some(kind)) }
+        return Resolved { id: base, after: still }
+    }
+    // Children inherit what transitions change from the style without them, as far as their own
+    // transitions are concerned.
+    let after = id
+    if s.same_inherited(id, still) { after = still } else if s.has_transitions(who.node, kind) {
+        after = if s.collect_layers(who.node, kind, false) {
+            compute_moved(mut s, doc, names, mut ledger, who, Above { parent: above.after, after: above.after, blockify: above.blockify, is_root: above.is_root }, still)
+        } else { still }
+    }
+    Resolved { id, after }
+}
+
+/// `base` with what moves on top, also where it falls back to other places.
+priv fn compute_moved(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, above: Above, base: nt.base.StyleId
+) -> nt.base.StyleId needs { nt.text.Shaper } {
+    let id = compute_new(mut s, doc, names, mut ledger, who, above, .Some(base), .None)
+    if s.anchored_of(base).tries.is_empty() { return id }
+    with_tries(mut s, doc, names, mut ledger, who, above, .Some(base), id)
+}
+
+/// The same for the first line. What moves on an element shows there too, but nothing starts there.
+priv fn compute_in_line(
+    mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, parent: nt.base.StyleId
+) -> nt.base.StyleId needs { nt.text.Shaper } {
+    let above = Above { parent, after: parent, blockify: false, is_root: false }
+    let base = compute_base(mut s, doc, names, mut ledger, who, above)
+    if !s.engine.moves && s.motion.live == 0 || who.pseudo == .FirstLine || !s.collect_layers(who.node, pseudo_kind(who.pseudo), true) { return base }
+    s.motion.made += 1
+    compute_moved(mut s, doc, names, mut ledger, who, above, base)
+}
+
+/// What an element shows, and what it will show once its transitions are over.
+@derive(Copy)
+pub struct Resolved { pub id: nt.base.StyleId, pub after: nt.base.StyleId }
+
+/// Whether children inherit the same from both.
+pub fn Styles.same_inherited(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId) -> bool {
+    if a == b { return true }
+    if s.engine.inherits { return false }
+    let x = s.style(a)
+    let y = s.style(b)
+    x.font == y.font && x.text == y.text && x.rare_inherited == y.rare_inherited && x.vars == y.vars
+}
+
+priv fn pseudo_kind(p: nt.css.Pseudo) -> Pseudo {
+    match p {
+        .Before => .Before
+        .After => .After
+        .Marker => .Marker
+        .Placeholder => .Placeholder
+        _ => .None
+    }
+}
+
+/// Entry `i` of a list that repeats as often as it has to.
+priv fn repeated(v: Option<view nt.css.Value>, i: u64) -> Option<nt.css.Value> {
+    match v {
+        .None => .None
+        .Some(v) => match v {
+            .List { sep, items } if sep == .Comma && items.len() != 0 => .Some(items[i % items.len()].clone())
+            _ => .Some(v.to_owned())
+        }
+    }
+}
+
+priv fn in_ms(v: Option<nt.css.Value>) -> f64 {
+    let .Some(x) = v else { return 0.0 }
+    match nt.css.fold_math(x) {
+        .Num { value, unit } => if unit == .Ms { value } else { value * 1000.0 }
+        _ => 0.0
+    }
+}
+
+priv fn easing_in(v: Option<nt.css.Value>) -> Easing { if v is .Some(x) { Easing.of(x) } else { EASE.clone() } }
+
+/// What the `animation` properties say about the `i`th animation, and whether it is paused.
+priv fn timing_at(g: RareGroup, i: u64) -> (Timing, bool) {
+    let direction = repeated(g.get(nt.css.prop.ANIMATION_DIRECTION), i) ?? .Slash
+    let fill = repeated(g.get(nt.css.prop.ANIMATION_FILL_MODE), i) ?? .Slash
+    let count = repeated(g.get(nt.css.prop.ANIMATION_ITERATION_COUNT), i)
+    let t = Timing {
+        delay: in_ms(repeated(g.get(nt.css.prop.ANIMATION_DELAY), i)), duration: std.num.max(in_ms(repeated(g.get(nt.css.prop.ANIMATION_DURATION), i)), 0.0)
+        iterations: if count is .Some(c) { if c.is_kw(nt.css.kw.INFINITE) { std.f64.INFINITY } else { std.num.max(amount_in(c), 0.0) } } else { 1.0 }
+        direction: if direction.is_kw(nt.css.kw.REVERSE) { .Reverse } else if direction.is_kw(nt.css.kw.ALTERNATE) { .Alternate }
+            else if direction.is_kw(nt.css.kw.ALTERNATE_REVERSE) { .AlternateReverse } else { .Normal }
+        fill: if fill.is_kw(nt.css.kw.FORWARDS) { .Forwards } else if fill.is_kw(nt.css.kw.BACKWARDS) { .Backwards }
+            else if fill.is_kw(nt.css.kw.BOTH) { .Both } else { .None }
+    }
+    let state = repeated(g.get(nt.css.prop.ANIMATION_PLAY_STATE), i) ?? .Slash
+    (move t, state.is_kw(nt.css.kw.PAUSED))
+}
+
+/// How many animations an element can have. A page that asks for more gets the first ones.
+priv const MAX_FRAMES: u64 = 256
+
+/// Starts, changes and ends the CSS animations of a box whose style is `base` without them. This is
+/// CalculateAnimationUpdate.
+pub fn Styles.update_frames(mut s: Styles, who: nt.base.NodeRef, pseudo: Pseudo, base: nt.base.StyleId, old: nt.base.StyleId) {
+    let node = who.node
+    let g = s.rare_of(base)
+    let list: Vec<nt.css.Value> = if g.get(nt.css.prop.ANIMATION_NAME) is .Some(v) { entries(v) } else { [] }
+    if list.is_empty() && s.motion.first(node) == 0 { return }
+    let shows = s.box_of(base).display != .None || old != HIDDEN && s.box_of(old).display != .None
+    let mode = mode_from(s.rare_inherited_of(base))
+    let rtl = s.text_of(base).rtl
+    let found: Vec<Running> = []
+    if shows {
+        for i in 0..std.num.min(list.len(), MAX_FRAMES) {
+            let name: str = match list[i] { .Ident(t) => t.clone(), .Str(t) => t.clone(), _ => continue }
+            let .Some(set) = s.engine.frame_set(mut s.motion, name, mode, rtl) else { continue }
+            let nth: u32 = 0
+            for k in 0..i { if list[k] == list[i] { nth += 1 } }
+            let g = s.rare_of(base)
+            let (timing, paused) = timing_at(g, i)
+            let easing = easing_in(repeated(g.get(nt.css.prop.ANIMATION_TIMING_FUNCTION), i))
+            let stack = if repeated(g.get(nt.css.prop.ANIMATION_COMPOSITION), i) is .Some(v) { stack_of(v) } else { Stack.Replace }
+            found.push(Running {
+                node, who, pseudo, what: .Frames { name: move name, nth, set, easing: move easing, stack }, timing: move timing, place: i.to_u32()
+                start: .None, hold: 0.0, pending: !paused, paused, shown: IDLE, told: .Idle, told_turn: .None, next: 0, used: true
+            })
+        }
+    }
+    let now = s.motion.now
+    let at = s.motion.first(node)
+    while at != 0 {
+        let next = s.motion.after(at)
+        let row = at.to_u64() - 1
+        if s.motion.rows[row].pseudo == pseudo && !s.motion.rows[row].scripted && s.motion.rows[row].what is .Frames { .. } {
+            let same: Option<u64> = .None
+            for k in 0..found.len() { if found[k].is_same(s.motion.rows[row]) { same = .Some(k) } }
+            if same is .Some(k) {
+                let f = found.remove(k) ?? return
+                let r = s.motion.rows[row]
+                f.serial = r.serial
+                f.held = r.held
+                f.steered = r.steered
+                f.off = r.off
+                f.rate = r.rate
+                if r.steered { f.paused = r.paused }
+                if f.paused != r.paused {
+                    f.hold = r.local(now)
+                } else {
+                    f.start = r.start
+                    f.hold = r.hold
+                    f.pending = r.pending
+                }
+                f.shown = r.shown
+                f.told = r.told
+                f.told_turn = r.told_turn
+                f.next = r.next
+                s.motion.unshown = s.motion.unshown || f.pending || f.timing != r.timing
+                s.motion.rows[row] = move f
+            } else { s.motion.remove(at) }
+        }
+        at = next
+    }
+    for f in move found { s.motion.add(move f) }
+}
+
+pub fn Running.is_same(a: Running, b: Running) -> bool {
+    let .Frames { name, nth, .. } = a.what else { return false }
+    b.what is .Frames { name: other, nth: k, .. } && other == name && k == nth
+}
+
+/// A value as it mixes: computed, with `currentcolor` left in.
+pub fn Styles.mixable(s: Styles, id: nt.base.StyleId, prop: nt.css.PropId) -> nt.css.Value {
+    let v = s.computed_value(id, prop, true)
+    let .Raw(text) = v else { return v }
+    let out: Vec<nt.css.PropValue> = []
+    if nt.css.parse_property(prop, text, whole(text), nt.css.ParseOptions { quirks: false }, mut out) && out.len() == 1 { return out[0].value.clone() }
+    v
+}
+
+/// Whether both styles have the same row for the group of `prop`.
+pub fn Styles.same_row(s: Styles, a: nt.base.StyleId, b: nt.base.StyleId, prop: nt.css.PropId) -> bool {
+    let x = s.style(a)
+    let y = s.style(b)
+    let same = match prop.group() {
+        .Box => x.box == y.box
+        .Surround => x.surround == y.surround
+        .Border => x.border == y.border
+        .Flex => x.flex == y.flex
+        .Font => x.font == y.font
+        .Text => x.text == y.text && x.font == y.font
+        .Paint => x.paint == y.paint
+        _ => false
+    }
+    // The exact value of a property with a field can stand in the rare groups too.
+    if prop.is_inherited() { (same || !prop.is_typed()) && x.rare_inherited == y.rare_inherited }
+    else { (same || !prop.is_typed()) && x.rare == y.rare }
+}
+
+/// Whether a CSS animation of the box has something to say about `prop`.
+pub fn Motion.animates(m: Motion, node: nt.base.NodeId, pseudo: Pseudo, prop: nt.css.PropId) -> bool {
+    let at = m.first(node)
+    while at != 0 {
+        let r = m.rows[at.to_u64() - 1]
+        if r.pseudo == pseudo && r.what is .Frames { set, .. } {
+            for t in m.sets[set.to_u64()].tracks { if t.prop == prop { return true } }
+        }
+        at = r.next
+    }
+    false
+}
+
+pub fn Styles.has_transitions(s: Styles, node: nt.base.NodeId, pseudo: Pseudo) -> bool {
+    let at = s.motion.first(node)
+    while at != 0 {
+        let r = s.motion.rows[at.to_u64() - 1]
+        if r.pseudo == pseudo && r.what is .Transition { .. } { return true }
+        at = r.next
+    }
+    false
+}
+
+/// Starts and ends transitions between the style that shows and the one that comes. This is
+/// CalculateTransitionUpdate.
+pub fn Styles.update_transitions(mut s: Styles, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId) {
+    let node = who.node
+    let running = s.has_transitions(node, pseudo)
+    let g = s.rare_of(new)
+    if !running && (old == new || g.get(nt.css.prop.TRANSITION_DURATION) is .None && g.get(nt.css.prop.TRANSITION_DELAY) is .None) { return }
+    let list: Vec<nt.css.Value> = if g.get(nt.css.prop.TRANSITION_PROPERTY) is .Some(v) { entries(v) } else { [nt.css.Value.kw(nt.css.kw.ALL)] }
+    let mode = mode_from(s.rare_inherited_of(new))
+    let rtl = s.text_of(new).rtl
+    // The last entry that names a property decides, so they come from the end.
+    let seen = PropSet.new()
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let g = s.rare_of(new)
+        let timing = Timing {
+            delay: in_ms(repeated(g.get(nt.css.prop.TRANSITION_DELAY), i)), duration: std.num.max(in_ms(repeated(g.get(nt.css.prop.TRANSITION_DURATION), i)), 0.0)
+            easing: easing_in(repeated(g.get(nt.css.prop.TRANSITION_TIMING_FUNCTION), i)), fill: .Backwards
+        }
+        let discrete = if repeated(g.get(nt.css.prop.TRANSITION_BEHAVIOR), i) is .Some(v) { v.is_kw(nt.css.kw.ALLOW_DISCRETE) } else { false }
+        if list[i].is_kw(nt.css.kw.ALL) || list[i] is .Ident(name) && name == "all" {
+            if !running && timing.delay + timing.duration <= 0.0 { continue }
+            for k in 0..nt.css.computed_prop_count() {
+                let p = nt.css.computed_prop(k)
+                if !p.is_shorthand() { s.transit(who, pseudo, old, new, p, timing, discrete, running, mut seen) }
+            }
+            continue
+        }
+        let .Ident(name) = list[i] else { continue }
+        let p = nt.css.prop_find(name) ?? continue
+        // A custom property that isn't registered only ever jumps.
+        if p == nt.css.PropId.custom() { continue }
+        if !p.is_shorthand() {
+            s.transit(who, pseudo, old, new, p.to_physical(mode, rtl), timing, discrete, running, mut seen)
+            continue
+        }
+        for k in 0..p.longhand_count() { s.transit(who, pseudo, old, new, p.longhand(k).to_physical(mode, rtl), timing, discrete, running, mut seen) }
+    }
+    if !running { return }
+    let at = s.motion.first(node)
+    while at != 0 {
+        let next = s.motion.after(at)
+        let r = s.motion.rows[at.to_u64() - 1]
+        if r.pseudo == pseudo && r.what is .Transition { prop, .. } && (!seen.contains(prop) || r.moment(s.motion.now).phase == .After) { s.motion.remove(at) }
+        at = next
+    }
+}
+
+/// Decides about one property. This is CalculateTransitionUpdateForPropertyHandle.
+pub fn Styles.transit(
+    mut s: Styles, who: nt.base.NodeRef, pseudo: Pseudo, old: nt.base.StyleId, new: nt.base.StyleId, prop: nt.css.PropId
+    timing: Timing, discrete: bool, running: bool, mut seen: PropSet
+) {
+    let node = who.node
+    if seen.contains(prop) { return }
+    seen.add(prop)
+    let how = mix_of(prop)
+    if how == .Never { return }
+    let row: Option<u32> = .None
+    if running {
+        let at = s.motion.first(node)
+        while at != 0 {
+            let r = s.motion.rows[at.to_u64() - 1]
+            if r.pseudo == pseudo && r.what is .Transition { prop: p, .. } && p == prop { row = .Some(at) }
+            at = r.next
+        }
+    }
+    if row is .None && (how.is_discrete() && !discrete || s.same_row(old, new, prop)) { return }
+    if s.motion.animates(node, pseudo, prop) { return }
+    let to = s.mixable(new, prop)
+    let before: Option<nt.css.Value> = .None
+    let back: Option<nt.css.Value> = .None
+    let share = 1.0
+    let shorter = timing.clone()
+    if row is .Some(at) {
+        let r = s.motion.rows[at.to_u64() - 1]
+        let .Transition { from, to: end, back: start, share: part, .. } = r.what else { return }
+        if end == to { return }
+        let now = r.moment(s.motion.now)
+        if now.phase != .After {
+            let p = now.progress ?? 0.0
+            before = .Some(mixed(how, from, end, p, s.text_of(old).color))
+            if start == to && now.progress.is_some() {
+                back = .Some(end.clone())
+                share = std.num.min(std.num.max(p * part + (1.0 - part), 0.0), 1.0)
+                shorter.duration = shorter.duration * share
+                if shorter.delay < 0.0 { shorter.delay = shorter.delay * share }
+            }
+        }
+        s.motion.remove(at)
+    }
+    let from = if before is .Some(v) { move v } else { s.mixable(old, prop) }
+    if from == to { return }
+    if !discrete && (how.is_discrete() || blend(how, from, to, 0.5, s.text_of(new).color) is .None) { return }
+    if shorter.delay + shorter.duration <= 0.0 { return }
+    let first = if back is .Some(v) { move v } else { from.clone() }
+    s.motion.add(Running {
+        node, who, pseudo, what: .Transition { prop, from: move from, to: move to, back: move first, share }, timing: move shorter, place: 0
+        start: .None, hold: 0.0, pending: true, paused: false, shown: IDLE, told: .Idle, told_turn: .None, next: 0, used: true
+    })
+}
+
+/// `blend`, or a jump halfway. At both ends too: `none` that mixes with a transform is one that does
+/// nothing, and still makes a stacking context.
+priv fn mixed(how: Mix, a: nt.css.Value, b: nt.css.Value, t: f64, current: nt.base.Color) -> nt.css.Value {
+    if blend(how, a, b, t, current) is .Some(v) { move v } else if t < 0.5 { a.clone() } else { b.clone() }
+}
+
+/// Finds what is on top of the declared values now, weakest first: animations in the order of their
+/// names, then transitions. False when nothing is.
+pub fn Styles.collect_layers(mut s: Styles, node: nt.base.NodeId, pseudo: Pseudo, transitions: bool) -> bool {
+    s.motion.layers.clear()
+    let now = s.motion.now
+    let order: Vec<(u32, u32)> = []
+    let at = s.motion.first(node)
+    while at != 0 {
+        let i = at.to_u64() - 1
+        let next = s.motion.rows[i].next
+        if s.motion.rows[i].pseudo == pseudo {
+            let m = s.motion.rows[i].moment(now)
+            let moves = s.motion.rows[i].what is .Transition { .. }
+            if !s.motion.quiet { s.motion.rows[i].shown = m }
+            if moves && m.phase == .After && !s.motion.quiet { s.motion.remove(at) }
+            else if m.progress is .Some(_) && (transitions || !moves) { order.push((if moves { std.u32.MAX } else { s.motion.rows[i].place }, i.to_u32())) }
+        }
+        at = next
+    }
+    if order.len() > 1 { order.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }) }
+    for (_, i) in order {
+        let r = s.motion.rows[i.to_u64()]
+        let progress = r.shown.progress ?? (r.moment(now).progress ?? 0.0)
+        match r.what {
+            // An animation of the same property hides a transition.
+            .Transition { prop, .. } => if s.motion.layers.any({ l => l.prop == prop }) { } else { s.motion.layers.push(Overlay { prop, name: nt.base.Atom.none(), row: i, track: 0, progress }) }
+            .Frames { set, .. } => {
+                let tracks = s.motion.sets[set.to_u64()].tracks
+                for k in 0..tracks.len() { s.motion.layers.push(Overlay { prop: tracks[k].prop, name: tracks[k].name, row: i, track: k.to_u32(), progress }) }
+            }
+        }
+    }
+    s.motion.layers.len() != 0
+}
+
+/// Puts what moves on top of the declared value of `prop`. `base` is the style without that.
+priv fn move_prop(
+    mut s: Styles, names: nt.base.Atoms, mut ledger: nt.base.Ledger, who: Who, mut w: Work, prop: nt.css.PropId, base: nt.base.StyleId
+) needs { nt.text.Shaper } {
+    let important = if s.engine.cascade.winner(prop) is .Some(win) { s.engine.cascade.item(s.engine.blocks, win).important } else { false }
+    let how = mix_of(prop)
+    let value: Option<nt.css.Value> = .None
+    for i in 0..s.motion.layers.len() {
+        let l = s.motion.layers[i]
+        if l.prop != prop { continue }
+        let r = s.motion.rows[l.row.to_u64()]
+        match r.what {
+            .Transition { from, to, .. } => { value = .Some(mixed(how, from, to, l.progress, w.c.text.color)) }
+            .Frames { set, easing, stack, .. } => {
+                if important { continue }
+                let track = s.motion.sets[set.to_u64()].tracks[l.track.to_u64()]
+                let block = s.motion.sets[set.to_u64()].block
+                let (k, t) = track.segment(l.progress, easing)
+                let (a, b) = (track.keys[k].item, track.keys[k + 1].item)
+                let (p, q) = (track.keys[k].stack ?? stack, track.keys[k + 1].stack ?? stack)
+                let under = move value
+                let from = key_value(mut s, names, mut w, block, a, p, how, prop, base, under)
+                let to = key_value(mut s, names, mut w, block, b, q, how, prop, base, under)
+                value = .Some(mixed(how, from, to, t, w.c.text.color))
+            }
+        }
+    }
+    if value is .Some(v) {
+        let _fits = apply(mut w.c, prop, v, w.env, mut s.calcs)
+        if !prop.is_typed() { note_gap(mut ledger, prop, v, who.node) }
+    }
+}
+
+priv fn below(s: Styles, w: Work, prop: nt.css.PropId, base: nt.base.StyleId, under: Option<nt.css.Value>) -> nt.css.Value needs { nt.text.Shaper } {
+    if under is .Some(v) { v.clone() } else { absolute(s.mixable(base, prop), w.c.font, w.c.text.line_height, w.env) }
+}
+
+/// The computed value of one key, on top of `under`, the value without its animation.
+priv fn key_value(
+    mut s: Styles, names: nt.base.Atoms, mut w: Work, block: u32, item: Option<u32>, stack: Stack, how: Mix, prop: nt.css.PropId
+    base: nt.base.StyleId, under: Option<nt.css.Value>
+) -> nt.css.Value needs { nt.text.Shaper } {
+    let .Some(i) = item else { return below(s, w, prop, base, under) }
+    let v: nt.css.Value = match s.engine.blocks[block.to_u64()].items[i.to_u64()].set {
+        .Value(row) => s.engine.blocks[block.to_u64()].values[row.to_u64()].value.clone()
+        .Pending { property, text } => {
+            let raw = s.engine.texts.row(text).to_owned()
+            let joined = Joined.new()
+            if !w.vars.substitute(names, s.engine.known, mut s.engine.texts, raw, mut joined, 0) { return below(s, w, prop, base, under) }
+            let out: Vec<nt.css.PropValue> = []
+            if !nt.css.parse_property(property, joined.text, whole(joined.text), nt.css.ParseOptions { quirks: w.env.quirks }, mut out) { return below(s, w, prop, base, under) }
+            let hit: Option<nt.css.Value> = .None
+            for x in out { if x.prop.to_physical(w.mode, w.rtl) == prop { hit = .Some(with_base(x.value, s.engine.blocks[block.to_u64()].base)) } }
+            if hit is .Some(x) { move x } else { return below(s, w, prop, base, under) }
+        }
+        .Custom { .. } => return below(s, w, prop, base, under)
+    }
+    let done = match v {
+        .Wide(k) => {
+            let id = match k {
+                .Initial => INITIAL
+                .Inherit => w.above
+                .Unset => if prop.is_inherited() { w.above } else { INITIAL }
+                .Revert | .RevertLayer | .RevertRule => return below(s, w, prop, base, under)
+            }
+            absolute(s.mixable(id, prop), w.c.font, w.c.text.line_height, w.env)
+        }
+        _ => if prop.raw == nt.css.prop.FONT_SIZE { font_size_in(v, w.parent.font, w.env) }
+            else { absolute(v, w.c.font, w.c.text.line_height, w.env) }
+    }
+    if stack == .Replace { return done }
+    if stacked(how, below(s, w, prop, base, under), done, stack == .Accumulate) is .Some(sum) { move sum } else { move done }
+}
+
+/// Fonts are sized by the parent's font.
+priv fn font_size_in(v: nt.css.Value, parent: FontGroup, env: Env) -> nt.css.Value needs { nt.text.Shaper } {
+    nt.css.fold_math(with_percent(absolute(v, parent, .Normal, env), parent.size.to_f64()))
+}
+
+/// Replaces custom properties by those of keyframes, which jump halfway. The list is sorted by name.
+priv fn move_vars(mut s: Styles) {
+    for i in 0..s.motion.layers.len() {
+        let l = s.motion.layers[i]
+        if l.name.is_none() { continue }
+        let .Frames { set, easing, .. } = s.motion.rows[l.row.to_u64()].what else { continue }
+        let track = s.motion.sets[set.to_u64()].tracks[l.track.to_u64()]
+        let (k, t) = track.segment(l.progress, easing)
+        let .Some(item) = track.keys[if t < 0.5 { k } else { k + 1 }].item else { continue }
+        let block = s.motion.sets[set.to_u64()].block
+        let .Custom { name, text, substitutes } = s.engine.blocks[block.to_u64()].items[item.to_u64()].set else { continue }
+        let at: u64 = 0
+        while at < s.engine.var_decls.len() && s.engine.var_decls[at].name.raw < name.raw { at += 1 }
+        let decl = VarDecl { name, text, substitutes }
+        if at < s.engine.var_decls.len() && s.engine.var_decls[at].name == name {
+            s.engine.var_decls[at] = decl
+            continue
+        }
+        s.engine.var_decls.push(decl)
+        let last = s.engine.var_decls.len() - 1
+        while last > at {
+            s.engine.var_decls.swap(last, last - 1)
+            last -= 1
+        }
+    }
+}

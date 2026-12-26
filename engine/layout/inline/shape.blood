@@ -1,5 +1,9 @@
 /// Shaped text of one paragraph, with the position of every character. Positions are prefix sums, so
 /// the width of any range is one subtraction and line breaking never touches glyphs.
+///
+/// The glyphs themselves lie in `Work.glyphs`, once for the paragraph and as painting wants them. The
+/// text of a line is a range of them, so that breaking lines anew writes no glyphs. Only where a line
+/// changes them, as justified text does, it gets a copy.
 namespace nt.layout
 
 /// A stretch of text shaped in one go. Items that share a font are shaped together, as in Blink's
@@ -11,19 +15,30 @@ pub struct ShapedRun {
     pub end: u32
     pub first_glyph: u32
     pub glyph_count: u32
+    /// Where the clusters of the glyphs start in `Prepared.clusters`, or [[DIRECT]].
+    pub first_cluster: u32
     pub ascent: nt.base.Lu
     pub descent: nt.base.Lu
     pub line_spacing: nt.base.Lu
 }
 
+/// Each byte of the run has one glyph, in the order of the text.
+pub const DIRECT: u32 = std.u32.MAX
+
 /// Everything about a paragraph that does not depend on its width.
 pub struct Prepared {
     pub p: Paragraph
     pub runs: Vec<ShapedRun>
-    /// `cluster` is a byte in the paragraph.
-    pub glyphs: Vec<nt.text.Glyph>
+    /// The byte in the paragraph that each glyph belongs to, for runs that aren't [[DIRECT]]. `cluster`
+    /// of the glyph itself is the byte in the text node.
+    pub clusters: Vec<u32>
+    /// Its glyphs in `Work.glyphs`.
+    pub glyphs_start: u64
+    pub glyphs_end: u64
+    /// Lines were written, which refer to the glyphs.
+    pub is_written: bool
     /// Where each byte starts, in 1/65536 px from the start of the paragraph and in logical order,
-    /// with one more entry for the end. Bytes inside a cluster have the position of its end.
+    /// with one more entry for the end. What comes after that is left from other paragraphs. Bytes inside a cluster have the position of its end.
     pub pos: Vec<i64>
     pub breaks: nt.text.LineBreaks
     pub segments: nt.text.Segments
@@ -31,7 +46,10 @@ pub struct Prepared {
 }
 
 pub fn Prepared.empty() -> Prepared {
-    Prepared { p: Paragraph { text: "", items: [], origins: [], bidi: false }, runs: [], glyphs: [], pos: [], breaks: nt.text.LineBreaks.new(""), segments: nt.text.Segments.new(""), rtl: false }
+    Prepared {
+        p: Paragraph { text: "", items: [], origins: [], bidi: false, boxed: [] }, runs: [], clusters: [], glyphs_start: 0, glyphs_end: 0, is_written: false
+        pos: [], breaks: nt.text.LineBreaks.new(""), segments: nt.text.Segments.new(""), rtl: false
+    }
 }
 
 /// Empties it but keeps its memory.
@@ -40,9 +58,12 @@ pub fn Prepared.clear(mut s: Prepared) {
     s.p.items.clear()
     s.p.origins.clear()
     s.p.bidi = false
+    s.p.boxed.clear()
     s.runs.clear()
-    s.glyphs.clear()
-    s.pos.clear()
+    s.clusters.clear()
+    s.glyphs_start = 0
+    s.glyphs_end = 0
+    s.is_written = false
     s.breaks.clear()
     s.rtl = false
 }
@@ -106,53 +127,61 @@ pub fn run_at(runs: [ShapedRun], at: u32) -> u64 {
     lo
 }
 
-/// Glyphs of the clusters that start in `start..end`, as a range of `glyphs`.
-pub fn glyph_range(glyphs: [nt.text.Glyph], r: ShapedRun, start: u32, end: u32) -> (u64, u64) {
+/// Glyphs of the clusters that start in `start..end`, as a range of the list that `r.first_glyph` counts in.
+@inline pub fn glyph_range(clusters: [u32], r: ShapedRun, start: u32, end: u32) -> (u64, u64) {
     let first = r.first_glyph.to_u64()
-    let last = first + r.glyph_count.to_u64()
+    if r.first_cluster == DIRECT { return (first + (start - r.start).to_u64(), first + (end - r.start).to_u64()) }
+    let own = clusters[r.first_cluster.to_u64()..r.first_cluster.to_u64() + r.glyph_count.to_u64()]
     // Clusters ascend left to right and descend right to left.
-    if r.run.rtl { (split(glyphs, first, last, end, true), split(glyphs, first, last, start, true)) }
-    else { (split(glyphs, first, last, start, false), split(glyphs, first, last, end, false)) }
+    if r.run.rtl { (first + split(own, end, true), first + split(own, start, true)) }
+    else { (first + split(own, start, false), first + split(own, end, false)) }
 }
 
-/// The first glyph in `lo..hi` whose cluster is at or after `at`, or before it with `down`.
-priv fn split(glyphs: [nt.text.Glyph], from: u64, to: u64, at: u32, down: bool) -> u64 {
-    let lo = from
-    let hi = to
+/// The first cluster at or after `at`, or before it with `down`.
+priv fn split(clusters: [u32], at: u32, down: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = clusters.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if (glyphs[mid].cluster < at) != down { lo = mid + 1 } else { hi = mid }
+        if (clusters[mid] < at) != down { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
-/// Whether the text can be cut at `at` without shaping either side again.
-priv fn Prepared.is_safe(s: Prepared, at: u32) -> bool {
+/// The byte in the paragraph that glyph `at` of the run belongs to.
+@inline pub fn cluster_at(clusters: [u32], r: ShapedRun, at: u64) -> u32 {
+    let k = at.to_u32() - r.first_glyph
+    if r.first_cluster == DIRECT { r.start + k } else { clusters[(r.first_cluster + k).to_u64()] }
+}
+
+/// Whether the text can be cut at `at` without shaping either side again. `glyphs` is `Work.glyphs`.
+priv fn Prepared.is_safe(s: Prepared, glyphs: [nt.text.Glyph], at: u32) -> bool {
     let i = run_at(s.runs, at)
     if i >= s.runs.len() || s.runs[i].start >= at { return true }
     let r = s.runs[i]
-    let (lo, hi) = glyph_range(s.glyphs, r, at, r.end)
+    let (lo, hi) = glyph_range(s.clusters, r, at, r.end)
     if lo == hi { return false }
     // The first glyph of its cluster in the order of the text.
     let g = if r.run.rtl { hi - 1 } else { lo }
-    while r.run.rtl && g > lo && s.glyphs[g - 1].cluster == s.glyphs[g].cluster { g -= 1 }
-    s.glyphs[g].cluster == at && s.glyphs[g].flags & nt.text.UNSAFE_TO_BREAK == 0
+    while r.run.rtl && g > lo && cluster_at(s.clusters, r, g - 1) == cluster_at(s.clusters, r, g) { g -= 1 }
+    cluster_at(s.clusters, r, g) == at && glyphs[g].flags & nt.text.UNSAFE_TO_BREAK == 0
 }
 /// The first offset from `at` on, up to `end`, where the text can be cut.
-pub fn Prepared.next_safe(s: Prepared, at: u32, end: u32) -> u32 {
+pub fn Prepared.next_safe(s: Prepared, glyphs: [nt.text.Glyph], at: u32, end: u32) -> u32 {
     let i = at
-    while i < end && !s.is_safe(i) { i += 1 }
+    while i < end && !s.is_safe(glyphs, i) { i += 1 }
     i
 }
 /// The last offset up to `at`, but not before `start`, where the text can be cut.
-pub fn Prepared.previous_safe(s: Prepared, at: u32, start: u32) -> u32 {
+pub fn Prepared.previous_safe(s: Prepared, glyphs: [nt.text.Glyph], at: u32, start: u32) -> u32 {
     let i = at
-    while i > start && !s.is_safe(i) { i -= 1 }
+    while i > start && !s.is_safe(glyphs, i) { i -= 1 }
     i
 }
 
 /// Characters that may run right to left: Hebrew, Arabic and their neighbours, and direction marks.
 pub fn has_rtl(text: view str) -> bool {
+    if !nt.text.unicode.has_above(text, 0xD5) { return false }
     let i: u64 = 0
     while i < text.len() {
         let c = text.byte(i)
@@ -251,21 +280,52 @@ pub fn options_of(look: Look, item: InlineItem) -> nt.text.ShapeOptions {
     }
 }
 
-/// Adds what was shaped to `runs` and `glyphs`. Runs go in the order of the text, while shaping gives
-/// them from left to right.
-pub fn take_shaped(shaped: nt.text.Shaped, mut fonts: nt.text.Text, mut runs: Vec<ShapedRun>, mut glyphs: Vec<nt.text.Glyph>) needs { nt.text.Shaper } {
+/// Adds what was shaped to `runs`, `clusters` and `glyphs`. Runs go in the order of the text, while shaping
+/// gives them from left to right. The glyphs name the bytes of the text node that they belong to.
+pub fn take_shaped(p: Paragraph, shaped: nt.text.Shaped, mut fonts: nt.text.Text, mut runs: Vec<ShapedRun>, mut clusters: Vec<u32>, mut glyphs: Vec<nt.text.Glyph>) needs { nt.text.Shaper } {
     let first = glyphs.len()
+    let need = first + shaped.glyphs.len()
+    if need > glyphs.cap() {
+        // Steps of a half, since this is the longest list and appending would double it.
+        let size: u64 = 1024
+        while size < need { size += size / 2 }
+        glyphs.reserve(size - first)
+    }
     glyphs.append_copy(shaped.glyphs)
     for k in 0..shaped.runs.len() {
         let r = shaped.runs[if shaped.rtl { shaped.runs.len() - 1 - k } else { k }]
         let m = fonts.run_metrics(r)
+        let first_cluster = DIRECT
+        if !is_direct(shaped, r) {
+            first_cluster = clusters.len().to_u32()
+            for g in r.glyph_start..r.glyph_end { clusters.push(shaped.glyphs[g].cluster) }
+        }
         runs.push(ShapedRun {
             run: nt.text.Run { font: r.font, size: r.size, rtl: shaped.rtl, script: nt.text.unicode.script_tag(r.script) }
             start: r.start.to_u32(), end: r.end.to_u32()
-            first_glyph: (first + r.glyph_start).to_u32(), glyph_count: (r.glyph_end - r.glyph_start).to_u32()
+            first_glyph: (first + r.glyph_start).to_u32(), glyph_count: (r.glyph_end - r.glyph_start).to_u32(), first_cluster
             ascent: nt.base.Lu.from_px(m.ascent), descent: nt.base.Lu.from_px(m.descent), line_spacing: nt.base.Lu.from_px(m.line_spacing)
         })
     }
+    let o = p.origins.view_of()
+    if o.len() == 0 || o.len() == 1 && o[0].at == o[0].source { return }
+    let origin: u64 = 0
+    for g in first..glyphs.len() {
+        // Clusters mostly stay within one stretch of the source.
+        let cluster = glyphs[g].cluster
+        if o[origin].at > cluster || origin + 1 < o.len() && o[origin + 1].at <= cluster { origin = p.origin_of(cluster) }
+        glyphs[g].cluster = o[origin].source + (cluster - o[origin].at)
+    }
+}
+
+priv fn is_direct(shaped: nt.text.Shaped, r: nt.text.ShapedRun) -> bool {
+    if shaped.rtl || r.glyph_end - r.glyph_start != r.end - r.start { return false }
+    let at = r.start.to_u32()
+    for g in r.glyph_start..r.glyph_end {
+        if shaped.glyphs[g].cluster != at { return false }
+        at += 1
+    }
+    true
 }
 
 /// Whether the symbol is one of the triangles.
@@ -274,32 +334,29 @@ pub fn is_disclosure_text(p: Paragraph, item: InlineItem) -> bool {
     s.starts_with("\u{25be}") || s.starts_with("\u{25b8}")
 }
 
-/// Shapes a paragraph into the lists of `spare`, which are empty. `shaped` is only for memory.
-pub fn prepare(move paragraph: Paragraph, move spare: Prepared, looks: Looks, rtl: bool, mut fonts: nt.text.Text, mut shaped: nt.text.Shaped) -> Prepared needs { nt.text.Shaper } {
-    let p = move paragraph
-    if rtl || p.bidi || has_rtl(p.text) {
-        p.bidi = true
-        segment_bidi(mut p, rtl)
+/// Shapes a paragraph into the lists of `spare`, which are empty, and `glyphs`, which is `Work.glyphs`.
+/// `shaped` is only for memory.
+pub fn prepare(move paragraph: Paragraph, move spare: Prepared, looks: Looks, rtl: bool, mut fonts: nt.text.Text, mut shaped: nt.text.Shaped, mut glyphs: Vec<nt.text.Glyph>) -> Prepared needs { nt.text.Shaper } {
+    let s = move spare
+    s.p = move paragraph
+    s.rtl = rtl
+    if rtl || s.p.bidi || has_rtl(s.p.text) {
+        s.p.bidi = true
+        segment_bidi(mut s.p, rtl)
     }
-    let Prepared { runs, glyphs, pos, breaks, segments, .. } = move spare
-    pos.reserve(p.text.len() + 1)
-    for _ in 0..p.text.len() + 1 { pos.push(0) }
-    segments.fill(p.text)
+    s.segments.fill(s.p.text)
+    s.glyphs_start = glyphs.len()
     let i: u64 = 0
-    while i < p.items.len() {
-        let item = p.items[i]
+    while i < s.p.items.len() {
+        let item = s.p.items[i]
         i += 1
-        if item.kind != .Text || item.len() == 0 { continue }
+        if item.kind != .Text || item.len() == 0 || item.symbol { continue }
         let look = looks.at(item.look)
-        if item.symbol {
-            pos[item.start.to_u64() + 1] += symbol_width(look, is_disclosure_text(p, item)).raw.to_i64() << 10
-            continue
-        }
         // Take in the items that follow as long as nothing separates them.
         let end = item.end
         let scan = i
-        while scan < p.items.len() {
-            let next = p.items[scan]
+        while scan < s.p.items.len() {
+            let next = s.p.items[scan]
             scan += 1
             // Edges and `vertical-align` keep letters apart. Ports ShouldBreakShapingBeforeBox and AfterBox.
             let l = looks.at(next.look)
@@ -309,15 +366,84 @@ pub fn prepare(move paragraph: Paragraph, move spare: Prepared, looks: Looks, rt
             i = scan
         }
         let options = options_of(look, item)
-        fonts.shape(look.set, p.text, segments, item.start.to_u64(), end.to_u64(), options, mut shaped)
-        let first = glyphs.len()
-        take_shaped(shaped, mut fonts, mut runs, mut glyphs)
-        for g in first..glyphs.len() { pos[glyphs[g].cluster.to_u64() + 1] += to_fixed(glyphs[g].advance) }
+        fonts.shape(look.set, s.p.text, s.segments, item.start.to_u64(), end.to_u64(), options, mut shaped)
+        take_shaped(s.p, shaped, mut fonts, mut s.runs, mut s.clusters, mut glyphs)
     }
+    s.glyphs_end = glyphs.len()
+    s.find_places(looks, glyphs)
+    s
+}
+
+/// Fills `pos` from the advances of the glyphs.
+pub fn Prepared.find_places(mut s: Prepared, looks: Looks, glyphs: [nt.text.Glyph]) {
+    let count = s.p.text.len() + 1
+    if s.pos.len() < count { s.pos = Vec.filled(count + count / 4, 0) }
+    let pos = s.pos.items.slice_mut(0, count)
     let sum: i64 = 0
-    for p in mut pos {
-        sum += p
-        p = sum
+    let is_simple = true
+    for r in s.runs { if r.first_cluster != DIRECT { is_simple = false } }
+    for item in s.p.items { if item.symbol { is_simple = false } }
+    if is_simple {
+        let at: u64 = 0
+        for r in s.runs {
+            while at <= r.start.to_u64() {
+                pos[at] = sum
+                at += 1
+            }
+            sum = add_up(glyphs[r.first_glyph.to_u64()..(r.first_glyph + r.glyph_count).to_u64()], mut pos[at..at + r.glyph_count.to_u64()], sum)
+            at += r.glyph_count.to_u64()
+        }
+        while at < count {
+            pos[at] = sum
+            at += 1
+        }
+        return
     }
-    Prepared { p: move p, runs: move runs, glyphs: move glyphs, pos: move pos, breaks: move breaks, segments: move segments, rtl }
+    for i in 0..count { pos[i] = 0 }
+    for item in s.p.items {
+        if item.symbol && item.kind == .Text && item.len() != 0 {
+            pos[item.start.to_u64() + 1] += symbol_width(looks.at(item.look), is_disclosure_text(s.p, item)).raw.to_i64() << 10
+        }
+    }
+    for r in s.runs {
+        for g in r.first_glyph.to_u64()..(r.first_glyph + r.glyph_count).to_u64() {
+            pos[cluster_at(s.clusters, r, g).to_u64() + 1] += to_fixed(glyphs[g].advance)
+        }
+    }
+    for i in 0..count {
+        sum += pos[i]
+        pos[i] = sum
+    }
+}
+
+/// Writes the sum of `start` and the advances up to and with each glyph, as [[to_fixed]] has them. Returns
+/// the last.
+@overflow(wrap)
+priv fn add_up(glyphs: [nt.text.Glyph], mut out: [i64], start: i64) -> i64 {
+    let sum = start
+    let i: u64 = 0
+    let count = std.num.min(glyphs.len(), out.len())
+    while i + 4 <= count {
+        // Times a power of two is exact, and 32 bits hold every advance but those of absurd fonts.
+        let a = (glyphs[i].advance * 65536.0).to_i32()
+        let b = (glyphs[i + 1].advance * 65536.0).to_i32()
+        let c = (glyphs[i + 2].advance * 65536.0).to_i32()
+        let d = (glyphs[i + 3].advance * 65536.0).to_i32()
+        let largest = std.num.max(std.num.max(a, b), std.num.max(c, d))
+        let least = std.num.min(std.num.min(a, b), std.num.min(c, d))
+        if largest == std.i32.MAX || least == std.i32.MIN { break }
+        let two = a.to_i64() + b.to_i64()
+        out[i] = sum + a.to_i64()
+        out[i + 1] = sum + two
+        out[i + 2] = sum + two + c.to_i64()
+        sum += two + c.to_i64() + d.to_i64()
+        out[i + 3] = sum
+        i += 4
+    }
+    while i < count {
+        sum += to_fixed(glyphs[i].advance)
+        out[i] = sum
+        i += 1
+    }
+    sum
 }

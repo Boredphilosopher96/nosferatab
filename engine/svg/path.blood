@@ -27,11 +27,16 @@ pub const UNION: u8 = 9
 /// How many coordinates follow each verb.
 pub const COORDS: [u8; 11] = [2, 2, 4, 6, 0, 4, 12, 4, 5, 1, 4]
 
-pub struct Path { pub verbs: Vec<u8>, pub coords: Vec<f32> }
+pub struct Path {
+    pub verbs: Vec<u8>
+    pub coords: Vec<f32>
+    /// The verbs, by place, that end inside an arc of the path data, which the next verb goes on with.
+    pub joints: Vec<u64> = []
+}
 
 pub fn Path.new() -> Path { Path { verbs: [], coords: [] } }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Pt { x: f32, y: f32 }
 
 priv fn Path.push(mut p: Path, verb: u8, points: [Pt]) {
@@ -258,7 +263,7 @@ priv fn Path.arc(mut p: Path, from: Pt, to: Pt, radius_x: f32, radius_y: f32, an
             stop = Pt { x: std.f32.floor(stop.x + 0.5), y: std.f32.floor(stop.y + 0.5) }
         }
         left -= 1.0
-        if !(left > 0.0) { stop = to }
+        if left > 0.0 { p.joints.push(p.verbs.len()) } else { stop = to }
         p.push(CONIC, [pull, stop])
         p.coords.push(weight)
     }
@@ -434,12 +439,27 @@ priv fn Path.corner(mut p: Path, m: Affine, cx: f32, cy: f32, x: f32, y: f32) {
     p.coords.push(std.f64.sqrt(0.5).to_f32())
 }
 
-/// SkContourMeasure::length at a scale of 1, which `pathLength` and `getTotalLength()` go by: curves count
-/// as lines that stay within half a px of them.
+/// What `pathLength` and `getTotalLength()` go by. Chromium measures quadratic and cubic curves exactly, but
+/// counts conics, which circles and round corners are made of, as lines that stay within half a px of them.
 pub fn Path.length(p: Path) -> f64 {
+    let rest = 0.0f64
+    let _ = p.walk(mut rest, true)
+    -rest
+}
+
+/// SkContourMeasure::getPosTan: the point that is `distance` along the path, or its end when the path is
+/// shorter. `None` for an empty path.
+pub fn Path.at_length(p: Path, distance: f64) -> Option<(f32, f32)> {
+    let rest = std.num.max(distance, 0.0)
+    let q = p.walk(mut rest, false)?
+    .Some((q.x, q.y))
+}
+
+/// Goes along the path until `rest` is used up, and says where that is. When it only measures, it starts
+/// from 0, goes to the end and leaves the length in `rest`, negative.
+priv fn Path.walk(p: Path, mut rest: f64, measures: bool) -> Option<Pt> {
     let flat = Path.new()
-    flat.add(p, IDENTITY)
-    let total: f64 = 0.0
+    flat.add(p.with_cubic_arcs(), IDENTITY)
     let c: u64 = 0
     let at = Pt { x: 0.0, y: 0.0 }
     let start = at
@@ -448,44 +468,116 @@ pub fn Path.length(p: Path) -> f64 {
         let n = COORDS[verb.to_u64()].to_u64()
         c += n
         if verb == UNION { continue }
-        if verb == CLOSE {
-            total += gap(at, start)
-            at = start
-            continue
+        let last = if verb == CONIC { 2 } else if n < 2 { 0 } else { n - 2 }
+        let end = if verb == CLOSE { start } else { Pt { x: v[last], y: v[last + 1] } }
+        if verb == MOVE { start = end }
+        else if verb == CONIC {
+            if walk_conic(at, v, 0, 1 << 30, at, end, measures, mut rest) is .Some(q) { return .Some(q) }
+        } else {
+            let whole = if verb == CLOSE || verb == LINE { gap(at, end) } else { arc_length(verb, at, v, 0.0, 1.0) }
+            if !measures && whole > 0.0 && rest <= whole {
+                if verb == CLOSE || verb == LINE {
+                    let t = (rest / whole).to_f32()
+                    return .Some(Pt { x: at.x + (end.x - at.x) * t, y: at.y + (end.y - at.y) * t })
+                }
+                return .Some(point_on(verb, at, v, time_at(verb, at, v, rest, whole)))
+            }
+            rest -= whole
         }
-        let last = if verb == CONIC { 2 } else { n - 2 }
-        let end = Pt { x: v[last], y: v[last + 1] }
-        if verb == MOVE { start = end } else if verb == LINE { total += gap(at, end) } else { total += curve_length(verb, at, v, 0, 1 << 30, at, end) }
         at = end
     }
-    total
+    if flat.verbs.len() == 0 { .None } else { .Some(at) }
+}
+
+/// Arcs of path data as cubic curves, which Chromium makes of them before it measures.
+priv fn Path.with_cubic_arcs(p: Path) -> Path {
+    let out = Path.new()
+    let c: u64 = 0
+    let at = Pt { x: 0.0, y: 0.0 }
+    for verb in p.verbs {
+        let n = COORDS[verb.to_u64()].to_u64()
+        let v = p.coords.view_of()[c..c + n]
+        c += n
+        if verb == CONIC {
+            let k = v[4] / (1.0 + v[4]) * 4.0 / 3.0
+            let (mid, end) = (Pt { x: v[0], y: v[1] }, Pt { x: v[2], y: v[3] })
+            out.push(CUBIC, [Pt { x: at.x + (mid.x - at.x) * k, y: at.y + (mid.y - at.y) * k }, Pt { x: end.x + (mid.x - end.x) * k, y: end.y + (mid.y - end.y) * k }, end])
+            at = end
+            continue
+        }
+        out.verbs.push(verb)
+        for x in v { out.coords.push(x) }
+        // An arc never comes right after one of the whole shapes, whose numbers aren't points.
+        if verb < CLOSE { at = Pt { x: v[n - 2], y: v[n - 1] } }
+    }
+    out
 }
 
 priv fn gap(a: Pt, b: Pt) -> f64 { std.f64.hypot((b.x - a.x).to_f64(), (b.y - a.y).to_f64()) }
 
-/// The piece from `t0` to `t1`, in parts of 2 to the 30th.
-priv fn curve_length(verb: u8, from: Pt, v: [f32], t0: u32, t1: u32, a: Pt, b: Pt) -> f64 {
+/// The piece of a conic from `t0` to `t1`, in parts of 2 to the 30th.
+priv fn walk_conic(from: Pt, v: [f32], t0: u32, t1: u32, a: Pt, b: Pt, measures: bool, mut rest: f64) -> Option<Pt> {
     let mid = (t0 + t1) / 2
-    let m = point_on(verb, from, v, mid.to_f64() / 1073741824.0)
-    let far = false
-    if verb == CUBIC {
-        // Points at a third and two thirds tell where the control points of the piece are.
-        let p = point_on(verb, from, v, (t0.to_f64() * 2.0 + t1.to_f64()) / 3221225472.0)
-        let q = point_on(verb, from, v, (t0.to_f64() + t1.to_f64() * 2.0) / 3221225472.0)
-        far = bent(a.x, p.x, q.x, b.x) || bent(a.y, p.y, q.y, b.y)
-    } else {
-        far = std.f32.abs(m.x - (a.x + b.x) * 0.5) > 0.5 || std.f32.abs(m.y - (a.y + b.y) * 0.5) > 0.5
+    let m = point_on(CONIC, from, v, mid.to_f64() / 1073741824.0)
+    let far = std.f32.abs(m.x - (a.x + b.x) * 0.5) > 0.5 || std.f32.abs(m.y - (a.y + b.y) * 0.5) > 0.5
+    if !far || t1 - t0 < 1024 {
+        let d = gap(a, b)
+        if !measures && d > 0.0 && rest <= d { return .Some(point_on(CONIC, from, v, (t0.to_f64() + (t1 - t0).to_f64() * rest / d) / 1073741824.0)) }
+        rest -= d
+        return .None
     }
-    if !far || t1 - t0 < 1024 { return gap(a, b) }
-    curve_length(verb, from, v, t0, mid, a, m) + curve_length(verb, from, v, mid, t1, m, b)
+    if walk_conic(from, v, t0, mid, a, m, measures, mut rest) is .Some(q) { return .Some(q) }
+    walk_conic(from, v, mid, t1, m, b, measures, mut rest)
 }
 
-/// Whether the control points of a cubic are more than half a px from the thirds of its chord, given
-/// its points at a third and two thirds.
-priv fn bent(a: f32, p: f32, q: f32, b: f32) -> bool {
-    let u = p - (a * 2.0 + b) / 3.0
-    let w = q - (a + b * 2.0) / 3.0
-    std.f32.abs(3.0 * u - 1.5 * w) > 0.5 || std.f32.abs(3.0 * w - 1.5 * u) > 0.5
+/// How fast a quadratic or cubic curve moves at `t`.
+priv fn speed(verb: u8, from: Pt, v: [f32], t: f64) -> f64 {
+    let u = 1.0 - t
+    let d: [f64; 2] = [0.0; 2]
+    for k in 0..2 {
+        let p0 = (if k == 0 { from.x } else { from.y }).to_f64()
+        let (p1, p2) = (v[k].to_f64(), v[2 + k].to_f64())
+        d[k] = if verb == CUBIC { 3.0 * (u * u * (p1 - p0) + 2.0 * u * t * (p2 - p1) + t * t * (v[4 + k].to_f64() - p2)) } else { 2.0 * (u * (p1 - p0) + t * (p2 - p1)) }
+    }
+    // The squares of what were `f32` can't overflow.
+    std.f64.sqrt(d[0] * d[0] + d[1] * d[1])
+}
+
+/// Gauss's rule with five points.
+priv fn arc_guess(verb: u8, from: Pt, v: [f32], a: f64, b: f64) -> f64 {
+    let (m, h) = ((a + b) / 2.0, (b - a) / 2.0)
+    let sum = 0.5688888888888889 * speed(verb, from, v, m)
+    let near = 0.5384693101056831 * h
+    let far = 0.906179845938664 * h
+    sum += 0.47862867049936647 * (speed(verb, from, v, m - near) + speed(verb, from, v, m + near))
+    sum += 0.23692688505618908 * (speed(verb, from, v, m - far) + speed(verb, from, v, m + far))
+    sum * h
+}
+
+/// The length of a quadratic or cubic curve between two times. It halves the curve until halves add up to
+/// what they are together, for curves with sharp turns.
+priv fn arc_length(verb: u8, from: Pt, v: [f32], a: f64, b: f64) -> f64 { arc_part(verb, from, v, a, b, arc_guess(verb, from, v, a, b), 0) }
+
+priv fn arc_part(verb: u8, from: Pt, v: [f32], a: f64, b: f64, whole: f64, depth: u32) -> f64 {
+    let m = (a + b) / 2.0
+    let (p, q) = (arc_guess(verb, from, v, a, m), arc_guess(verb, from, v, m, b))
+    // Written so that a NaN stops it too.
+    if depth == 12 || !(std.f64.abs(p + q - whole) > 0.0000001 * (p + q)) { return p + q }
+    arc_part(verb, from, v, a, m, p, depth + 1) + arc_part(verb, from, v, m, b, q, depth + 1)
+}
+
+/// When a curve has come `distance` far, of `whole`. Newton's method between bounds that close in.
+priv fn time_at(verb: u8, from: Pt, v: [f32], distance: f64, whole: f64) -> f64 {
+    let (low, high) = (0.0f64, 1.0f64)
+    let t = std.num.max(distance / whole, 0.0)
+    for _ in 0..40 {
+        let off = arc_length(verb, from, v, 0.0, t) - distance
+        if std.f64.abs(off) <= 0.0000001 * whole { break }
+        if off > 0.0 { high = t } else { low = t }
+        let next = t - off / speed(verb, from, v, t)
+        t = if next > low && next < high { next } else { (low + high) / 2.0 }
+    }
+    t
 }
 
 priv fn point_on(verb: u8, from: Pt, v: [f32], t: f64) -> Pt {

@@ -52,11 +52,28 @@ pub struct Arg { pub kind: u32, pub at: u32, pub len: u32, pub pad: u32, pub num
 ///
 /// - `S` text, `s` text or null, `E` text where null means empty
 /// - `N` node, `n` node or null, `f` function, `g` function or null
-/// - `d` double, `l` 32-bit integer, `b` boolean, `o` any value, not converted
+/// - `d` double, `r` double that the host refuses when it is negative, `l` 32-bit integer, `b` boolean, `o` any value, not converted
+/// - `t` `new.target`, for a constructor that takes nothing else
+///
+/// `~` in front lets calls wait, and [[WAITING_CALLS]] hands many of them over at once. Use it for a
+/// member that answers nothing, never runs JavaScript and never throws, except for a negative `r`. The
+/// shim keeps the order: every other call sends the waiting ones first, and so does the end of a script.
 ///
 /// `|` starts the optional ones, and `*` repeats the letter before it. The shim throws Chromium's
 /// TypeError for a missing or wrong argument, and for a `this` of the wrong interface. The
 /// function's `length` is the count before `|`. An absent optional argument is `Undefined`.
+///
+/// A getter may have one letter that says which answer about the tree it gives, so that the shim can
+/// give it from the nodes that [[Js.lend_tree]] lent:
+///
+/// - `T` type, `C` connected, `D` document, `P` parent, `E` parent element
+/// - `F` first child, `L` last child, `B` node before, `A` node after, and `f l b a` for elements only
+///
+/// Or `O`, for one getter of an interface of nodes: it answers with the same object for as long as the
+/// node's wrapper lives, so the shim keeps the object there and asks once.
+///
+/// A setter of a handler such as `onclick` has the letter `H`. It takes any value like `o`, and the shim
+/// leaves out calls that set what the node already has.
 pub struct Member { pub name: str, pub kind: MemberKind, pub op: u32, pub args: str, pub constant: f64 }
 
 pub struct Interface {
@@ -87,14 +104,22 @@ pub enum UncaughtKind {
     Rejected
     /// A promise reported as `Rejected` got a handler afterwards.
     HandledLater
+    /// A script ran for longer than `Js.limit` allows. The exception says where, with the function's name in
+    /// place of a stack.
+    Stopped
 }
 
 /// Whoever takes this drops `promise` and the exception's value. `promise` is `undefined` for
 /// `Error`.
-pub struct Uncaught { pub kind: UncaughtKind, pub promise: Value, pub exception: Exception }
+pub struct Uncaught { pub kind: UncaughtKind, pub promise: Value, pub exception: Exception, pub limit_ms: u32 }
 
 @derive(Copy, Eq, Show)
 pub struct HeapStats { pub used: u64, pub committed: u64, pub external: u64 }
+
+/// A garbage collection, in which scripts stood still. The times are `std.perf.now_ns`. `before` and
+/// `after` are the used bytes. A major one looks at the whole heap, the others only at new objects.
+@derive(Copy, Eq, Show)
+pub struct Collection { pub start: u64, pub end: u64, pub is_major: bool, pub before: u64, pub after: u64 }
 
 /// What an import asks for. `kind` is the import attribute `type`, or empty. `unknown` is the name of
 /// another attribute, if there is one.
@@ -118,9 +143,9 @@ pub struct Packet { pub raw: u64 }
 
 pub service Js {
     fn install(table: [Interface])
-    /// The worlds of one page are a group, whose number the caller chooses. The first is the page's
-    /// own. Ids of nodes and objects count within a group, so pages can share a runtime.
-    fn open_world(group: u32, name: view str) -> World
+    /// The worlds of one page are a group, whose number `host` names. The first is the page's own.
+    /// Each call from their scripts brings `host` along, so finding the page takes no lookup. Ids of nodes and objects count within a group, so pages can share a runtime.
+    fn open_world(host: Host, name: view str) -> World
     /// Also drops the objects of this world that are still held.
     fn close_world(world: World)
 
@@ -131,6 +156,14 @@ pub service Js {
     /// Runs JavaScript: drains the microtask queue.
     fn checkpoint()
     /// Adds a function to V8's microtask queue, behind the promise reactions already there.
+    /// How long a script can run without a pause, in real time. 0 is no limit, and at first it is 15 s. V8
+    /// stops one that runs longer, which `take_uncaught` tells.
+    fn limit(ms: u32)
+    /// From one call to the next, a host call waits for something else, and its time doesn't count.
+    fn hold(on: bool)
+    /// Runs what the engine has left for this thread, such as the end of a collection or what an inspector
+    /// asked for. True if there was something, or if threads of its own still work for a page.
+    fn pump() -> bool
     fn enqueue(world: World, function: Value)
     /// Appends what went wrong since the last call. Drain it after every checkpoint.
     fn take_uncaught(group: u32, mut out: Vec<Uncaught>)
@@ -172,6 +205,10 @@ pub service Js {
     /// The second half. `wrappers` stand for the wrappers in `transfer`, in the same order.
     fn unpack(world: World, packet: Packet, wrappers: [Value]) -> Value fails { Exception }
     fn drop_packet(packet: Packet)
+    /// Adds the bytes of a packet to `out`. `false` for one with something that bytes can't hold.
+    fn packet_bytes(packet: Packet, mut out: Vec<u8>) -> bool
+    /// A packet from such bytes, also from an older V8.
+    fn packet_of(bytes: [u8]) -> Packet
     /// Appends the bytes of an `ArrayBuffer`, `SharedArrayBuffer`, typed array or `DataView`. False
     /// for anything else.
     fn read_bytes(value: Value, mut out: Vec<u8>) -> bool
@@ -189,18 +226,24 @@ pub service Js {
     /// Whether two handles name the same value, as `Object.is` tells.
     fn same(a: Value, b: Value) -> bool
     /// The wrapper of a node in this world, made on first use. `root` is the top of its tree, whose
-    /// wrappers live and die together.
-    fn node(world: World, node: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef) -> Value
+    /// wrappers live and die together. It gets a wrapper too if it has none.
+    fn node(world: World, node: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32) -> Value
     /// The wrapper of a Blood-owned object, the same one for as long as it is alive. A constructor
     /// answers with `ret_value` of this.
     fn object(world: World, object: ObjectRef) -> Value
     /// Appends objects whose wrappers have all died, so that their rows can be freed. A row's id may
     /// be reused only after it was reported here.
     fn take_dead_objects(group: u32, mut out: Vec<ObjectRef>)
-    /// Moves the wrappers of a subtree that was attached or detached to another tree. Only inside a
-    /// host call of the page that has the nodes.
-    fn regroup(nodes: [nt.base.NodeRef], root: nt.base.NodeRef)
-    /// Appends trees that JavaScript can no longer reach.
+    /// Runs one task that the engine queued for this thread, such as finishing a garbage collection or
+    /// compiled WebAssembly. Can run JavaScript. Answers whether there was one, and unlike [[Js.pump]] never waits.
+    fn run_engine_task() -> bool
+    /// The whole tree that had `top` as its root is now part of another one, that of `root`. Only inside
+    /// a host call of the page that has the nodes.
+    fn tree_joined(top: nt.base.NodeRef, root: nt.base.NodeRef, root_interface: u32)
+    /// `nodes`, all with wrappers, are now a tree of their own with `top` as its root. No `group`
+    /// means that of the current host call.
+    fn tree_left(group: Option<u32>, nodes: [nt.base.NodeRef], top: nt.base.NodeRef, top_interface: u32)
+    /// Appends nodes that have no wrapper any more. Those of one tree come together.
     fn take_dead(group: u32, mut out: Vec<nt.base.NodeRef>)
     /// Holds a value until `drop_value`. It is a root, so never use it for something that can refer
     /// back to its holder, such as a listener.
@@ -218,6 +261,11 @@ pub service Js {
     fn ret_number(value: f64)
     fn ret_text(value: view str)
     fn ret_value(value: Value)
+    /// Answers with what `node` gives, without making a handle.
+    fn ret_node(node: nt.base.NodeRef, interface: u32, root: nt.base.NodeRef, root_interface: u32)
+    /// Lends the nodes of the call's page with the answer, for the getters that [[Member]] describes as
+    /// answers about the tree. Nothing may change the document between this and the end of the host call.
+    fn lend_tree(doc: nt.dom.Doc)
     /// From `Index`, `Named` and `NamedDelete`: there is no such property here, so look further.
     fn ret_missing()
     /// `name` is a DOMException name, such as `NotFoundError`.
@@ -227,6 +275,8 @@ pub service Js {
     fn throw_value(value: Value)
 
     fn heap() -> HeapStats
+    /// Takes the oldest collection that nobody took yet.
+    fn take_collection() -> Option<Collection>
     /// Who made the current host call. It walks the stack, so ask only when it matters.
     fn caller() -> Option<Caller>
     /// Where a function was written. None for one that isn't from a script.

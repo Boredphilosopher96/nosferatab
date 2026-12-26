@@ -14,6 +14,7 @@ priv struct Cause { ms: f64, text: str }
 priv fn push_brief(mut out: str, stages: [nt.proto.Stage], elements: u32, slow: nt.proto.Slow) {
     let total = slow.script_ms
     for s in stages { total += s.total_ms }
+    if slow.profiled { out.push("Since the profile began: ") }
     out.push("${ms(total)} ms of work")
     let parts: Vec<(str, f64)> = [("script", slow.script_ms)]
     for s in stages { parts.push((s.name.clone(), s.total_ms)) }
@@ -34,10 +35,42 @@ priv fn push_brief(mut out: str, stages: [nt.proto.Stage], elements: u32, slow: 
     causes.sort_by({ a, b => (b.ms * 1000.0).to_u64().cmp((a.ms * 1000.0).to_u64()) })
     let more = causes.len() > MAX_CAUSES
     causes.truncate(MAX_CAUSES)
-    if causes.is_empty() { out.push("\nNothing stands out.") }
+    let jumps = false
+    if slow.sights is .Some(s) {
+        if s.largest is .Some(l) {
+            out.push("\nLargest content: ")
+            push_largest(mut out, l)
+        }
+        // Up to 0.1 counts as good, as in Core Web Vitals.
+        jumps = s.score >= 0.1
+        if s.score >= 0.001 {
+            out.push("\nLayout shift ${score(s.score)}${if jumps { ", good is below 0.1" } else { "" }}. ")
+            if !s.shifts.is_empty() { push_shift(mut out, s.shifts[0], jumps) }
+        }
+        more = more || s.shifts.len() > 1
+    }
+    if causes.is_empty() && !jumps { out.push("\nNothing stands out.") }
     for i in 0..causes.len() { out.push("\n${i + 1}. ${ms(causes[i].ms)} ms ${causes[i].text}") }
+    if slow.profile is .Some(p) {
+        if !p.earlier { push_hot(mut out, p) }
+    }
     if more || slow.forced.len() > 1 || slow.long.len() > 1 || slow.profile.is_some() { out.push("\ndetail: true has the rest") }
 }
+
+/// The functions to look at first, also those that aren't causes of their own.
+priv fn push_hot(mut out: str, p: nt.proto.Profile) {
+    if p.hot.is_empty() {
+        out.push("\nThe profile of ${ms(p.ms)} ms saw no script")
+        return
+    }
+    out.push("\nOwn time in the profile of ${ms(p.ms)} ms:")
+    for i in 0..std.num.min(p.hot.len(), MAX_HOT) {
+        out.push("\n  ${ms(p.hot[i].self_ms)} ms ")
+        push_script(mut out, p.hot[i].at)
+    }
+}
+
+priv const MAX_HOT: u64 = 5
 
 priv fn push_causes(mut causes: Vec<Cause>, stages: [nt.proto.Stage], slow: nt.proto.Slow) {
     let avoidable = slow.forced_ms
@@ -63,12 +96,12 @@ priv fn push_causes(mut causes: Vec<Cause>, stages: [nt.proto.Stage], slow: nt.p
 
     let hot = false
     let told = false
-    if slow.profile is .Some(p) {
+    if slow.profile is .Some(p) && !p.earlier {
         if !p.hot.is_empty() {
             let h = p.hot[0]
             let text = "in "
             push_script(mut text, h.at)
-                        if h.native_ms * 2.0 > h.self_ms { text.push(", mostly in the DOM and built-in functions") }
+            if h.native_ms * 2.0 > h.self_ms { text.push(", mostly in the DOM and built-in functions") }
             // Its time is in the forced layouts already.
             let known = if worst is .Some(i) { slow.forced[i].reader == h.at } else { false }
             // One function that makes garbage is one cause.
@@ -97,8 +130,14 @@ priv fn push_causes(mut causes: Vec<Cause>, stages: [nt.proto.Stage], slow: nt.p
             push_script(mut text, l)
             text.push(", ${ms(t.longest_ms)} ms")
         }
+        if t.collect_ms >= LEAST_MS && t.collect_ms * 5.0 >= t.ms {
+            text.push(". ${ms(t.collect_ms)} ms of it went into collecting garbage, and a profile says what allocates")
+            told = true
+        }
         causes.push(Cause { ms: t.ms, text })
     }
+    // A profile has it by function.
+    if slow.profile.is_none() && !told { causes.push(Cause { ms: slow.collect_ms, text: "collecting garbage, ${slow.collect_count} times. A profile says what allocates" }) }
     for s in stages {
         // What scripts forced has its line already.
         let own = s.total_ms - if s.name == "style" || s.name == "layout" { slow.forced_ms } else { 0.0 }
@@ -126,9 +165,56 @@ priv fn push_forced_site(mut out: str, f: nt.proto.ForcedLayout, sampled: bool) 
     if f.count > 1 { out.push(", ${if sampled { "about " } else { "" }}${f.count} times") }
 }
 
+priv fn score(v: f64) -> str { std.text.fmt_f64_fixed(v, 3) }
+
+priv fn push_largest(mut out: str, l: nt.proto.LargestPaint) {
+    match l.element { .Some(e) => push_element(mut out, e), .None => out.push("something that is gone now") }
+    out.push(", ${if l.is_image { "image" } else { "text" }} ${num(l.w.round())}x${num(l.h.round())}, after ${ms(l.work_ms)} ms")
+    if l.ms >= 1.0 { out.push(", page time ${ms(l.ms)} ms") }
+}
+
+/// What moved, how far, why, and with `fix` what to do.
+priv fn push_shift(mut out: str, s: nt.proto.LayoutShift, fix: bool) {
+    match s.element { .Some(e) => push_element(mut out, e), .None => out.push("something that is gone now") }
+    if s.others > 0 { out.push(if s.others == 1 { " and 1 other" } else { " and ${s.others} others" }) }
+    out.push(" moved ")
+    let first = true
+    for (d, more, less) in [(s.dy, "down", "up"), (s.dx, "right", "left")] {
+        if d.abs() < 1.0 { continue }
+        if !first { out.push(" and ") }
+        out.push("${num(d.abs().round())} px ${if d > 0.0 { more } else { less }}")
+        first = false
+    }
+    let by = match s.by { .Some(e) => "${e.name} e${e.id}", .None => "something" }
+    match s.why {
+        .Appeared => {
+            out.push(", because $by was put in before it.")
+            if fix { out.push(" Reserve its space.") }
+        }
+        .ImageLoaded => {
+            out.push(", because the image $by loaded.")
+            if fix { out.push(" Give it width and height.") }
+        }
+        .Resized { by: d } => {
+            out.push(", because $by ${if d > 0.0 { "grew" } else { "shrank" }} by ${num(d.abs().round())} px.")
+            if fix { out.push(" Reserve its space.") }
+        }
+        .Font => {
+            out.push(", because a web font loaded.")
+            if fix { out.push(" Preload it, or match the fallback with size-adjust.") }
+        }
+        .Removed => out.push(", because something before it went away.")
+        .Itself => {
+            out.push(", because its own margin or position changed.")
+            if fix { out.push(" Use transform to move it.") }
+        }
+    }
+}
+
 /// The long answer.
 priv fn push_perf(mut out: str, stages: [nt.proto.Stage], elements: u32, boxes: u32, slow: nt.proto.Slow) {
     out.push("$elements elements, $boxes boxes")
+    if slow.profiled { out.push(". All times are since the profile began") }
     for s in stages {
         if s.runs == 0 { continue }
         out.push("\n${s.name} ${num(s.total_ms)} ms")
@@ -139,9 +225,22 @@ priv fn push_perf(mut out: str, stages: [nt.proto.Stage], elements: u32, boxes: 
         out.push("\nheap ${size(slow.heap.used)} used of ${size(slow.heap.committed)}")
         if slow.heap.external > 100_000 { out.push(", and ${size(slow.heap.external)} in buffers outside it") }
     }
+    if slow.collect_ms >= 1.0 { out.push("\ncollecting garbage ${num(slow.collect_ms)} ms in ${slow.collect_count} runs, longest ${num(slow.longest_collect_ms)} ms") }
     if slow.detached > 0 { out.push("\n${slow.detached} elements are not in the page but still held by scripts") }
     push_forced(mut out, slow)
     push_long(mut out, slow)
+    if slow.sights is .Some(s) {
+        if s.largest is .Some(l) {
+            out.push("\nlargest content: ")
+            push_largest(mut out, l)
+        }
+        if s.shift_count > 0 { out.push("\nlayout shift ${score(s.score)}:") }
+        for x in s.shifts {
+            out.push("\n  ${score(x.score)} at ${ms(x.ms)} ms: ")
+            push_shift(mut out, x, false)
+        }
+        if s.shift_count.to_u64() > s.shifts.len() { out.push("\n  and ${s.shift_count.to_u64() - s.shifts.len()} smaller ones") }
+    }
     if slow.profile is .Some(p) { push_profile(mut out, p) }
 }
 
@@ -174,6 +273,7 @@ priv fn push_long(mut out: str, slow: nt.proto.Slow) {
             first = false
         }
         if first { out.push(" loading and parsing") }
+        if t.collect_ms * 20.0 >= t.ms { out.push(" (garbage ${num(t.collect_ms)} of the script)") }
         if t.longest is .Some(l) {
             out.push(". Longest was ")
             push_script(mut out, l)
@@ -184,6 +284,7 @@ priv fn push_long(mut out: str, slow: nt.proto.Slow) {
 }
 
 priv fn push_profile(mut out: str, p: nt.proto.Profile) {
+    if p.earlier { out.push("\nof the document before this one:") }
     out.push("\nprofile of ${num(p.ms)} ms, ${num(p.idle_ms)} ms idle")
     if p.collector_ms >= 1.0 { out.push(", ${num(p.collector_ms)} ms collecting garbage") }
     if p.hot.is_empty() { out.push("\n  no script ran long enough to be seen") } else { out.push("\n  own time, with callees:") }
@@ -206,5 +307,6 @@ priv fn push_script(mut out: str, s: nt.proto.ScriptPlace) {
 }
 
 priv fn size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
     if bytes >= 100_000 { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_000_000.0, 1)} MB" } else { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1000.0, 1)} KB" }
 }

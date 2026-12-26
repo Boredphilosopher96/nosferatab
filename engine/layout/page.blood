@@ -1,73 +1,100 @@
 /// Layout of a whole page: boxes from the document, results from the boxes, fragments from the results.
 namespace nt.layout
 
-pub fn Tree.new() -> Tree { Tree { fragments: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], margins: [], scrollers: [], fixed: [], stuck: [], grids: [], track_ranges: [], track_sizes: [] } }
+pub fn Tree.new() -> Tree { Tree { fragments: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], first_lines: [], margins: [], scrollers: [], fixed: [], stuck: [], ranks: [], anchored: [], follows_anchors: false, grids: [], foreign: [], track_ranges: [], track_sizes: [], changes: Changes.new() } }
+
+/// Lays a page out from nothing. See [[Kept.layout]].
+pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
+    let k = Kept.new()
+    k.layout(doc, mut styles, images, viewport, mut tree, mut ledger)
+}
 
 /// Replaces the content of `tree`. Fragment 0 is the initial containing block: as big as the
 /// viewport, its node is the document, and its `scrollable` is the size of the whole page. Nothing is
 /// scrolled yet, but sticky boxes are in their place. In `by_node`, 0 means no box for every node but
-/// the document. `styles` is written only to intern the styles of anonymous boxes.
-pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
-    let boxes = build_boxes(doc, mut styles, mut ledger)
-    read_tables(doc, mut styles, images, mut boxes, viewport, mut ledger)
+/// the document. `styles` is written only to intern the styles of anonymous boxes. Goes on from the
+/// last layout where it can.
+pub fn Kept.layout(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
+    tree.note_drawn(doc, mut styles.touched)
+    // Results point into these lists.
+    k.work.pieces = std.mem.take(mut tree.pieces)
+    k.work.glyphs = std.mem.take(mut tree.glyphs)
+    k.work.track_ranges = std.mem.take(mut tree.track_ranges)
+    k.work.track_sizes = std.mem.take(mut tree.track_sizes)
+    let is_new = !k.catch_up(doc, mut styles, images, viewport, mut ledger)
     // Layout reads the styles while it shapes text, so the fonts step out of them.
-    let _ = styles.text.trim()
-    let text = std.mem.replace(mut styles.text, nt.text.Text.new(std.crypto.SipKey.from_bytes([0; 16])))
-    let input = Input { doc, styles, images, boxes, viewport }
-    let w = Work.new(boxes.rows.len(), move text, std.mem.replace(mut ledger, nt.base.Ledger.new()))
-    w.pieces = std.mem.take(mut tree.pieces)
-    w.glyphs = std.mem.take(mut tree.glyphs)
-    w.margins = std.mem.take(mut tree.margins)
-    w.margins.clear()
-    w.pieces.clear()
-    w.glyphs.clear()
+    std.mem.swap(mut styles.text, mut k.work.text)
+    std.mem.swap(mut ledger, mut k.work.ledger)
+    if is_new {
+        k.work.pieces.clear()
+        k.work.glyphs.clear()
+        k.work.track_ranges.clear()
+        k.work.track_sizes.clear()
+    }
+    run(mut k.work, Reads { doc, images, viewport }, mut styles, mut k.boxes, mut tree)
+    k.finished(is_new)
+    std.mem.swap(mut ledger, mut k.work.ledger)
+    std.mem.swap(mut styles.text, mut k.work.text)
+}
+
+priv fn run(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, mut tree: Tree) needs { nt.text.Shaper } {
+    let size = p.viewport.size
     let space = Space {
-        available_inline: viewport.size.w, available_block: .Some(viewport.size.h)
-        percent_inline: .Some(viewport.size.w), percent_block: .Some(viewport.size.h)
+        available_inline: size.w, available_block: .Some(size.h), percent_inline: .Some(size.w), percent_block: .Some(size.h)
         fixed_inline: true, fixed_block: true, ..Space.new()
     }
-    let root = layout_box(mut w, input, VIEWPORT_BOX, space, Flow.fresh()).result
-    place_positioned(mut w, input, root)
-    flatten(mut w, input, root, mut tree)
-    for i in 0..tree.tables.len() {
-        if tree.tables[i].column_lines.is_empty() { continue }
-        tree.tables[i].borders = std.mem.replace(mut boxes.tables[tree.tables[i].source.to_u64()].borders, .None)
-    }
-    tree.place_sticky(input.styles)
+    let root = layout_box(mut w, Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }, VIEWPORT_BOX, space, Flow.fresh()).result
+    tree.follows_anchors = place_positioned(mut w, p, mut styles, mut boxes, root)
+    let input = Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }
+    tree.ranks = if boxes.is_shuffled { tree_order(boxes) } else { [] }
+    let shown = std.mem.take(mut w.shown)
+    // Boxes that follow anchors, or are aligned safely, have rows of their own beside the fragments.
+    let is_plain = w.held.is_empty() && tree.anchored.is_empty()
+    if !is_plain || !patch(w, input, root, mut shown, mut tree) { flatten(w, input, root, mut shown, mut tree) }
+    w.shown = move shown
+    tree.place_sticky(styles)
     tree.pieces = std.mem.take(mut w.pieces)
-    tree.margins = std.mem.take(mut w.margins)
     tree.glyphs = std.mem.take(mut w.glyphs)
-    ledger = std.mem.replace(mut w.ledger, nt.base.Ledger.new())
-    std.mem.swap(mut styles.text, mut w.text)
+    tree.track_ranges = std.mem.take(mut w.track_ranges)
+    tree.track_sizes = std.mem.take(mut w.track_sizes)
 }
 
 /// Copies the results that `root` uses into the tree, level by level, so that the children of each
-/// fragment lie side by side. Results of abandoned attempts stay behind.
-priv fn flatten(mut w: Work, input: Input, root: ResultId, mut tree: Tree) {
+/// fragment lie side by side. Results of abandoned attempts stay behind. `results` becomes the result
+/// of every fragment.
+priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId>, mut tree: Tree) {
+    tree.changes.all()
+    // Only what the last layout wrote, because removed nodes can leave many times more slots.
+    for f in tree.fragments { if f.node.at() < tree.by_node.len() { tree.by_node[f.node.at()] = nt.base.FragmentId { raw: 0 } } }
     tree.fragments.clear()
-    tree.by_node.clear()
     tree.letters.clear()
+    tree.first_lines.clear()
     tree.scrollers.clear()
     tree.fixed.clear()
     tree.stuck.clear()
+    tree.anchored.clear()
     tree.tables.clear()
-    for _ in 0..input.doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) }
-    let results: Vec<ResultId> = [root]
+    tree.foreign.clear()
+    tree.margins.clear()
+    while tree.by_node.len() < input.doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) }
+    results.clear()
+    results.push(root)
     push_fragment(w, input, root, nt.base.Point { x: zero(), y: zero() }, 0, mut tree)
     let i: u64 = 0
     while i < tree.fragments.len() {
         let item = w.item(results[i])
         if item.kind == .Box && item.text != 0 {
-            let none = TableFrame { grid: tree.fragments[i].rect, columns: [], borders: .None, column_lines: [], row_lines: [], source: 0 }
-            tree.tables.push(std.mem.replace(mut w.frames[(item.text - 1).to_u64()], move none))
+            tree.tables.push(table_frame(w, input, item))
             tree.fragments[i].text = tree.tables.len().to_u32()
         }
+        w.list_margins(results[i], mut tree.margins)
         tree.fragments[i].first_child = tree.fragments.len().to_u32()
         for k in item.first_child..item.first_child + item.child_count {
             let p = w.placed[k.to_u64()]
             if w.item(p.result).waiting.is_some() { continue }
             results.push(p.result)
             push_fragment(w, input, p.result, p.at, i.to_u32(), mut tree)
+            if item.kind == .Image { tree.foreign.push(Foreign { fragment: tree.fragments.len().to_u32() - 1, view: view_size(input, input.boxes.get(w.item(p.result).box).node, inside(item, edges_of(input, tree.fragments[i].style, zero()))), to_root: nt.svg.IDENTITY }) }
             if p.is_hidden { tree.fragments[tree.fragments.len() - 1].edges |= CUT_OFF }
         }
         if input.boxes.get(item.box).has(POSITIONED_BELOW) {
@@ -76,39 +103,61 @@ priv fn flatten(mut w: Work, input: Input, root: ResultId, mut tree: Tree) {
                 let p = w.positioned[k]
                 results.push(p.placed.result)
                 push_fragment(w, input, p.placed.result, p.placed.at, i.to_u32(), mut tree)
+                if p.held != 0 {
+                    let held = w.held[(p.held - 1).to_u64()]
+                    let id = tree.fragments.len() - 1
+                    if held.is_hidden { tree.fragments[id].edges |= HIDDEN }
+                    tree.anchored.push(AnchoredBox { fragment: id.to_u32(), held })
+                }
             }
         }
         tree.fragments[i].child_count = tree.fragments.len().to_u32() - tree.fragments[i].first_child
         i += 1
     }
-    find_scrollers(mut w, input, results, mut tree)
-    keep_grids(mut w, input, results, mut tree)
+    find_scrollers(w, input, results, mut tree)
+    keep_grids(w, input, results, mut tree)
     let taken = overflow_taken(input)
     // Children come after their parents, so going backwards sees every box after all it contains.
     while i > 1 {
         i -= 1
-        let r = tree.fragments[i].rect
-        let ink = moved(tree.fragments[i].ink, r)
         let up = tree.fragments[i].parent.raw.to_u64()
         if is_box(tree.fragments[i].kind) {
             let s = input.styles.box_of(tree.fragments[i].style)
             if s.position == .Sticky { tree.stuck.push(Stuck { fragment: i.to_u32(), x: STILL, y: STILL }) }
             if up == 0 && s.position == .Fixed { tree.fixed.push(i.to_u32()) }
-            if w.item(results[i]).box != taken {
-                if s.overflow_x != .Visible {
-                    ink.x = r.x
-                    ink.w = r.w
-                }
-                if s.overflow_y != .Visible {
-                    ink.y = r.y
-                    ink.h = r.h
-                }
-            }
         }
+        // Its own coordinates say nothing about where it is in the `svg`, which clips it.
+        if tree.fragments[up].kind == .Image { continue }
+        let ink = ink_around(input, tree, i, w.item(results[i]).box == taken)
         tree.fragments[up].ink = joined(tree.fragments[up].ink, ink)
     }
     tree.stuck.reverse()
     tree.letters.sort_by(|a, b| if a.node != b.node { a.node.raw.cmp(b.node.raw) } else { a.fragment.cmp(b.fragment) })
+}
+
+/// What fragment `i` paints, for the one around it. `is_open` if the page took over its `overflow`.
+fn ink_around(input: Input, tree: Tree, i: u64, is_open: bool) -> nt.base.Rect {
+    let r = tree.fragments[i].rect
+    let ink = moved(tree.fragments[i].ink, r)
+    if is_open || !is_box(tree.fragments[i].kind) { return ink }
+    let s = input.styles.box_of(tree.fragments[i].style)
+    if s.overflow_x != .Visible {
+        ink.x = r.x
+        ink.w = r.w
+    }
+    if s.overflow_y != .Visible {
+        ink.y = r.y
+        ink.h = r.h
+    }
+    ink
+}
+
+fn table_frame(w: Work, input: Input, item: Item) -> TableFrame {
+    // The result can be older than the numbers of the tables.
+    let source = input.boxes.get(item.box).text - 1
+    let t = TableFrame { source, ..w.frames[(item.text - 1).to_u64()].clone() }
+    if !t.column_lines.is_empty() { t.borders = input.boxes.tables[source.to_u64()].borders.clone() }
+    t
 }
 
 priv fn push_fragment(w: Work, input: Input, result: ResultId, at: nt.base.Point, parent: u32, mut tree: Tree) {
@@ -118,10 +167,20 @@ priv fn push_fragment(w: Work, input: Input, result: ResultId, at: nt.base.Point
     let id = nt.base.FragmentId { raw: tree.fragments.len().to_u32() }
     if !box.node.is_none() && box.pseudo == .None && tree.by_node[box.node.at()].raw == 0 { tree.by_node[box.node.at()] = id }
     if box.pseudo == .FirstLetter && box.kind == .Text { tree.letters.push(LetterText { node: box.node, fragment: id.raw }) }
+    let is_line = item.is_first && item.kind == .Line
+    // Lines have no style in the tree, not even this one.
+    let own_style = box.style
+    let style = if item.is_first { first_line_style(input, if is_line { BoxId { raw: item.text } } else { item.box }) } else { box.style }
+    if is_line && w.inlines.looks.known(style) is .Some(row) {
+        // Ports PhysicalLineBoxFragment::ComputeFirstLineBoxRect.
+        let look = w.inlines.looks.at(row)
+        let top = (item.first_baseline ?? zero()).sub(look.ascent)
+        tree.first_lines.push(FirstLineBox { fragment: id.raw, style, rect: nt.base.Rect { x: zero(), y: top, w: item.size.w, h: look.ascent.add(look.descent) } })
+    }
     tree.fragments.push(Fragment {
         rect: nt.base.Rect { x: at.x, y: at.y, ..own }, ink: own, scrollable: own, node: box.node, pseudo: box.pseudo
-        style: box.style, parent: nt.base.FragmentId { raw: parent }, first_child: 0, child_count: item.child_count
-        order: item.box.raw, text: item.text, kind: item.kind, edges: item.edges
+        style: if is_line { own_style } else { style }, parent: nt.base.FragmentId { raw: parent }, first_child: 0, child_count: item.child_count
+        order: item.box.raw, text: if is_line { 0 } else { item.text }, kind: item.kind, edges: item.edges
     })
 }
 

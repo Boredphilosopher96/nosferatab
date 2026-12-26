@@ -1,0 +1,285 @@
+/// Where the lanes meet, one thread each: the sockets, the protocol's state, and who runs which browser
+/// context. A context stays in its lane.
+///
+/// Every lane sends its own answers. One lane at a time also waits for the drivers, by holding the
+/// [[Door]], so a command for that lane needs no other thread. While a lane works, the door is parked
+/// here. If that takes long, the porter takes it: a thread without pages, whose only work this is. So the
+/// browser answers and opens pages while every lane runs a long script.
+namespace nosferatab
+
+/// How long the porter leaves the door to a lane that went to work. Most commands take less, and then
+/// the next one for the same lane finds it waiting at the door again.
+const NAP_NS: u64 = 300_000
+
+/// A lane that has worked for this long without a pause takes no new context if another can.
+priv const BUSY_NS: u64 = 10_000_000
+/// Contexts that a lane without work takes before there is another. Each lane costs 2 to 4 MB, and a
+/// context can't move later, so this weighs the memory of idle pages against the speed of those that all
+/// begin to work at once.
+priv const ROOM: u64 = 64
+
+priv const NOBODY: u32 = std.u32.MAX
+/// The first lane runs on the first thread, and never ends before the browser.
+const FIRST: u32 = 0
+const PORTER: u32 = 1
+
+priv struct Seat {
+    contexts: Vec<u32>
+    commands: Vec<nt.proto.Envelope>
+    ended: Vec<u32>
+    is_asleep: bool
+    /// When it woke up last.
+    since: u64
+    /// It has commands to answer.
+    owes: bool
+    /// It has a thread for pages, or gets one.
+    is_running: bool
+    /// Ends the sleep of a lane that doesn't hold the door. `None` while its thread starts.
+    waker: Option<std.sys.Waker>
+}
+
+pub linear struct Hub {
+    front: Front
+    door: Option<Door>
+    /// Who sleeps at the door.
+    holder: u32
+    /// Who looks after the door soon.
+    napper: u32
+    door_waker: std.sys.Waker
+    seats: Vec<Seat>
+    /// How many lanes there may be.
+    most: u64
+    /// Lanes that need a thread.
+    wanted: Vec<u32>
+    is_closing: bool
+    threads: Vec<std.sys.Thread<()>>
+}
+
+/// What a lane takes with it from [[Hub.meet]].
+struct Work { commands: Vec<nt.proto.Envelope>, ended: Vec<u32>, is_closing: bool }
+
+fn Work.is_empty(w: Work) -> bool { w.commands.is_empty() && w.ended.is_empty() && !w.is_closing }
+
+fn Hub.new(move front: Front, move door: Door, move door_waker: std.sys.Waker, most: u64) -> Hub {
+    let seats: Vec<Seat> = [empty_seat(), empty_seat()]
+    seats[PORTER.to_u64()].is_running = false
+    Hub { front: move front, door: Option.Some(move door), holder: NOBODY, napper: NOBODY, door_waker: move door_waker, seats: move seats, most, wanted: [], is_closing: false, threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+priv fn empty_seat() -> Seat {
+    Seat { contexts: [], commands: [], ended: [], is_asleep: false, since: 0, owes: false, is_running: true, waker: .None }
+}
+
+fn Hub.add_seat(mut h: Hub) -> u32 {
+    h.seats.push(empty_seat())
+    (h.seats.len() - 1).to_u32()
+}
+
+/// The lane of a context. A new context goes to a lane that has nothing to do, so idle pages share
+/// lanes and save memory. If every lane is at work it gets a new one, so pages that load at the same time
+/// don't wait for each other.
+fn Hub.seat_of(mut h: Hub, context: u32, now: u64) -> u64 {
+    let free: Option<u64> = .None
+    let least: u64 = 0
+    let vacant: Option<u64> = .None
+    let running: u64 = 0
+    for i in 0..h.seats.len() {
+        if i == PORTER.to_u64() { continue }
+        if h.seats[i].contexts.contains(context) { return i }
+        if !h.seats[i].is_running {
+            vacant = .Some(i)
+            continue
+        }
+        running += 1
+        let size = h.seats[i].contexts.len()
+        if size < h.seats[least].contexts.len() { least = i }
+        if !h.is_free(i, now) || size >= ROOM { continue }
+        if size < h.seats[free ?? i].contexts.len() || free.is_none() { free = .Some(i) }
+    }
+    let best = free ?? least
+    if free.is_none() && running < h.most {
+        best = vacant ?? h.add_seat().to_u64()
+        h.seats[best].is_running = true
+        h.wanted.push(best.to_u32())
+    }
+    h.seats[best].contexts.push(context)
+    best
+}
+
+fn Hub.is_free(h: Hub, i: u64, now: u64) -> bool {
+    // Also one whose thread is still starting.
+    if h.seats[i].contexts.is_empty() { return true }
+    if !h.seats[i].commands.is_empty() || h.seats[i].owes { return false }
+    h.seats[i].is_asleep || now < h.seats[i].since.saturating_add(BUSY_NS)
+}
+
+fn Hub.wake(h: Hub, i: u64) {
+    if h.holder.to_u64() == i { h.door_waker.wake() } else if h.seats[i].waker is .Some(w) { w.wake() }
+}
+
+/// Gives each lane its commands. Answers whether that woke another than `me`.
+fn Hub.route(mut h: Hub, me: u32, now: u64) -> bool needs { std.sys.Net, std.os.Libc } {
+    let woke = false
+    for e in move h.front.server.take_commands() {
+        let i = h.seat_of(e.context, now)
+        h.seats[i].commands.push(move e)
+    }
+    for context in h.front.server.take_ended() {
+        for i in 0..h.seats.len() {
+            if !h.seats[i].contexts.contains(context) { continue }
+            h.seats[i].contexts.retain({ c => c != context })
+            h.seats[i].ended.push(context)
+        }
+    }
+    for i in 0..h.seats.len() {
+        if i == me.to_u64() || !h.seats[i].is_asleep || h.seats[i].commands.is_empty() && h.seats[i].ended.is_empty() { continue }
+        h.seats[i].is_asleep = false
+        h.wake(i)
+        woke = true
+    }
+    if (h.front.server.is_closing() || h.front.is_over) && !h.is_closing {
+        // Whoever asked for the end waits for its answer, and no lane sends anything after this.
+        h.front.flush()
+        h.end()
+    }
+    woke
+}
+
+/// Hands over what lane `me` has done, and takes what is there for it.
+fn Hub.meet(mut h: Hub, me: u32, mut replies: Vec<nt.proto.Reply>, mut events: Vec<nt.proto.Event>, owes: bool, now: u64, mut work: Work) needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    h.seats[me.to_u64()].owes = owes
+    // Replies come before the events of the same turn, as the server wants them.
+    for r in move std.mem.take(mut replies) { h.front.server.reply(r) }
+    for e in move std.mem.take(mut events) {
+        if e.kind is .Crashed { reason } { std.sys.Stdio.eprintln("nosferatab: page ${e.page} crashed: $reason") }
+        h.front.server.event(e)
+    }
+    let _ = h.route(me, now)
+    h.front.flush()
+    if h.front.is_unsettled && h.holder != NOBODY { h.door_waker.wake() }
+    h.collect(me, mut work)
+}
+
+fn Hub.collect(mut h: Hub, me: u32, mut work: Work) {
+    let i = me.to_u64()
+    for e in move std.mem.take(mut h.seats[i].commands) {
+        h.seats[i].owes = true
+        work.commands.push(move e)
+    }
+    for c in std.mem.take(mut h.seats[i].ended) { work.ended.push(c) }
+    work.is_closing = h.is_closing
+}
+
+/// Looks at the sockets between two pieces of work, unless somebody else watches them.
+fn Hub.look(mut h: Hub, me: u32, now: u64, mut work: Work) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    match std.mem.replace(mut h.door, .None) {
+        .Some(d) => {
+            // A poller that fails says so again to whoever waits for it.
+            let _ = try d.wait(me, .Some(0))
+            h.front.serve(mut d)
+            h.put_door(move d)
+            let _ = h.route(me, now)
+            h.collect(me, mut work)
+        }
+        .None => {}
+    }
+}
+
+/// There is one door, so the place for it is empty here.
+fn Hub.put_door(mut h: Hub, move d: Door) needs { std.sys.Net, std.sys.Poll } {
+    match std.mem.replace(mut h.door, .Some(move d)) { .None => {}, .Some(old) => old.close() }
+}
+
+/// Puts a lane without work to sleep. It gets the door if nobody has it and nobody comes for it.
+fn Hub.rest(mut h: Hub, me: u32) -> Option<Door> needs { std.sys.Net, std.sys.Poll } {
+    h.seats[me.to_u64()].is_asleep = true
+    if h.napper == me { return .None }
+    match std.mem.replace(mut h.door, .None) {
+        .Some(d) => {
+            h.front.settle(mut d)
+            h.holder = me
+            .Some(move d)
+        }
+        .None => .None
+    }
+}
+
+fn Hub.wake_up(mut h: Hub, me: u32, now: u64) {
+    h.seats[me.to_u64()].is_asleep = false
+    h.seats[me.to_u64()].since = now
+}
+
+/// Ends lane `me` if it has no context, to give its memory back. The first one stays.
+fn Hub.retire(mut h: Hub, me: u32) -> bool {
+    let i = me.to_u64()
+    if me == FIRST || !h.seats[i].contexts.is_empty() || !h.seats[i].commands.is_empty() || !h.seats[i].ended.is_empty() { return false }
+    h.seats[i].is_running = false
+    if h.napper == me { h.napper = NOBODY }
+    true
+}
+
+/// Lane `me` wakes up away from the door. `napped`: it wanted to look after the door then.
+fn Hub.rise(mut h: Hub, me: u32, napped: bool, now: u64, mut work: Work) {
+    h.wake_up(me, now)
+    h.collect(me, mut work)
+    if napped {
+        h.napper = NOBODY
+        if !work.is_empty() { h.call_porter() }
+    }
+}
+
+/// Lane `me` wakes up at the door and puts it back.
+fn Hub.leave_door(mut h: Hub, me: u32, move d: Door, now: u64, mut work: Work) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    h.wake_up(me, now)
+    h.holder = NOBODY
+    h.front.serve(mut d)
+    h.put_door(move d)
+    let others = h.route(me, now)
+    h.collect(me, mut work)
+    // The lane that works next comes back to the door if that doesn't take long.
+    if !work.is_empty() { h.call_porter() } else if others && h.napper == NOBODY { h.napper = me }
+}
+
+/// Asks the porter to look after the door soon, since a lane goes to work.
+fn Hub.call_porter(mut h: Hub) {
+    if h.napper != NOBODY || h.holder != NOBODY || !h.seats[PORTER.to_u64()].is_asleep { return }
+    h.napper = PORTER
+    h.wake(PORTER.to_u64())
+}
+
+/// Lane `me` has given back all it had.
+fn Hub.finish(mut h: Hub, me: u32) {
+    // Otherwise another thread may have the seat by now.
+    if !h.is_closing { return }
+    h.seats[me.to_u64()].is_running = false
+    h.wake(PORTER.to_u64())
+}
+
+/// Lane `i` has no thread. Its work goes to the first lane, and there won't be more lanes.
+fn Hub.give_up(mut h: Hub, i: u32) {
+    h.most = 1
+    let s = i.to_u64()
+    h.seats[s].is_running = false
+    for c in std.mem.take(mut h.seats[s].contexts) { h.seats[0].contexts.push(c) }
+    for e in move std.mem.take(mut h.seats[s].commands) { h.seats[0].commands.push(move e) }
+    for c in std.mem.take(mut h.seats[s].ended) { h.seats[0].ended.push(c) }
+    h.wake(0)
+}
+
+/// Ends all lanes, because the drivers can't be reached any more.
+fn Hub.end(mut h: Hub) {
+    h.is_closing = true
+    for i in 0..h.seats.len() { h.wake(i) }
+}
+
+fn Hub.close(move h: Hub) needs { std.sys.Net, std.sys.Poll } {
+    let Hub { front, door, threads, seats, door_waker, .. } = move h
+    match move door { .Some(d) => d.close(), .None => {} }
+    front.abandon()
+    Vec.drain_with(move threads) { move t => t.join() }
+    Vec.drain_with(move seats) { move s =>
+        let Seat { waker, .. } = move s
+        if move waker is .Some(w) { w.release() }
+    }
+    door_waker.release()
+}

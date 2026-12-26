@@ -1,0 +1,161 @@
+/// The HTTP cache of a browser context, in memory, by https://httpwg.org/specs/rfc9111.html.
+///
+/// It differs from Chromium's in one point on purpose: an answer that names no lifetime is asked about
+/// again each time. Chromium guesses a lifetime from `Last-Modified`, which shows an old style sheet
+/// after an edit when a simple file server doesn't say how long it holds.
+namespace nt.net
+
+/// https://fetch.spec.whatwg.org/#concept-request-cache-mode
+@derive(Copy, Eq, Show)
+pub enum CacheMode { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+
+priv struct Stored {
+    key: str
+    status: u16
+    reason: str
+    http: u8
+    remote: str
+    headers: Vec<Header>
+    body: Body
+    /// The request headers that `Vary` names, empty for one that was missing.
+    vary: Vec<Header>
+    /// The last time it was good, on the wall clock in ms, and how old it was then.
+    checked: f64
+    age: f64
+    /// Grows with each use, to find what nobody needs.
+    used: u64
+}
+
+pub struct Cache { priv entries: Vec<Stored>, priv bytes: u64, priv ticks: u64 }
+
+/// Of bodies and headers in one context.
+priv const MAX_CACHE: u64 = 32 << 20
+/// One answer may take an eighth, as in Chromium.
+priv const MAX_ENTRY: u64 = MAX_CACHE / 8
+/// What an entry costs besides its text, about.
+priv const ENTRY_COST: u64 = 512
+
+pub fn Cache.new() -> Cache { Cache { entries: [], bytes: 0, ticks: 0 } }
+
+pub fn Cache.clear(mut c: Cache) {
+    c.entries.clear()
+    c.bytes = 0
+}
+
+/// Bytes that it holds, about.
+pub fn Cache.size(c: Cache) -> u64 { c.bytes }
+
+priv fn cost(e: Stored) -> u64 {
+    let n = ENTRY_COST + e.key.len() + e.body.size
+    for h in e.headers { n += h.name.len() + h.value.len() }
+    n
+}
+
+/// Notes the rows of [[Bodies]] that it has.
+fn Cache.mark(c: Cache, mut live: [bool]) { for e in c.entries { live[e.body.row.to_u64()] = true } }
+
+fn Cache.find(c: Cache, key: view str) -> Option<u64> { c.entries.find_index({ e => e.key == key }) }
+
+fn Cache.take(mut c: Cache, key: view str) -> Option<Stored> {
+    let .Some(i) = c.find(key) else { return .None }
+    c.bytes -= cost(c.entries[i])
+    try { .Some(c.entries.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Keeps an answer in place of an older one, and forgets what was not used for the longest time.
+fn Cache.put(mut c: Cache, move e: Stored) {
+    let _ = c.take(e.key)
+    if e.body.size > MAX_ENTRY { return }
+    c.ticks += 1
+    e.used = c.ticks
+    c.bytes += cost(e)
+    c.entries.push(move e)
+    while c.bytes > MAX_CACHE {
+        let oldest: u64 = 0
+        for i in 1..c.entries.len() { if c.entries[i].used < c.entries[oldest].used { oldest = i } }
+        c.bytes -= cost(c.entries[oldest])
+        let _ = c.entries.try_remove(oldest)
+    }
+}
+
+/// The value of a directive in `Cache-Control`, empty for one without a value.
+priv fn directive(headers: [Header], name: view str) -> Option<str> {
+    let all = joined_header(headers, "cache-control") ?? ""
+    for part in all.split(",") {
+        let p: str = part.trim()
+        let cut = p.find("=") ?? p.len()
+        if !p[0..cut].trim().eq_ignore_ascii_case(name) { continue }
+        if cut == p.len() { return .Some("") }
+        let v = ""
+        for b in std.bytes.of_str(p[cut + 1..].trim()) { if b != '"' && b < 128 { v.push_byte(b) } }
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn seconds(s: view str) -> f64 { (std.text.parse_u64(s.trim()) ?? 0).to_f64() * 1000.0 }
+
+/// How long an answer is good without asking, in ms.
+priv fn lifetime(headers: [Header], now: f64) -> f64 {
+    if directive(headers, "no-cache").is_some() { return 0.0 }
+    if directive(headers, "max-age") is .Some(v) { return seconds(v) }
+    let .Some(until) = find_header(headers, "expires") else { return 0.0 }
+    // Servers write 0 to say that it is over.
+    let .Some(end) = parse_date(until) else { return 0.0 }
+    let start = parse_date(find_header(headers, "date") ?? "") ?? now
+    if end > start { end - start } else { 0.0 }
+}
+
+/// How old an answer was when it came.
+priv fn age_at(headers: [Header], started: f64, now: f64) -> f64 {
+    let apparent = match parse_date(find_header(headers, "date") ?? "") { .Some(d) => now - d, .None => 0.0 }
+    let told = seconds(find_header(headers, "age") ?? "") + (now - started)
+    if apparent > told { apparent } else if told > 0.0 { told } else { 0.0 }
+}
+
+priv fn is_fresh(e: Stored, now: f64) -> bool {
+    // A clock that went back makes everything old.
+    now >= e.checked && e.age + (now - e.checked) < lifetime(e.headers, e.checked)
+}
+
+/// Whether keeping an answer could spare anything.
+priv fn is_storable(status: u16, headers: [Header], now: f64) -> bool {
+    if status < 200 || status == 206 || status == 304 || status >= 500 { return false }
+    if directive(headers, "no-store").is_some() { return false }
+    for part in (joined_header(headers, "vary") ?? "").split(",") { if part.trim() == "*" { return false } }
+    if lifetime(headers, now) > 0.0 { return true }
+    status == 200 && (find_header(headers, "etag").is_some() || find_header(headers, "last-modified").is_some())
+}
+
+/// What `Vary` in an answer says about the request that led to it.
+priv fn varied(headers: [Header], sent: [Header]) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for part in (joined_header(headers, "vary") ?? "").split(",") {
+        let name: str = part.trim()
+        if !name.is_empty() { out.push(Header { name: name.clone(), value: joined_header(sent, name) ?? "" }) }
+    }
+    out
+}
+
+priv fn suits(e: Stored, sent: [Header]) -> bool {
+    for h in e.vary { if (joined_header(sent, h.name) ?? "") != h.value { return false } }
+    true
+}
+
+/// Takes over the headers of a 304. Those that describe the body stay.
+priv fn refresh(mut e: Stored, headers: [Header]) {
+    for h in headers {
+        if keeps_out(h.name) || std.text.ascii_lower_str(h.name).starts_with("content-") { continue }
+        e.headers.retain({ x => !x.name.eq_ignore_ascii_case(h.name) })
+    }
+    for h in headers {
+        if keeps_out(h.name) || std.text.ascii_lower_str(h.name).starts_with("content-") { continue }
+        e.headers.push(h.clone())
+    }
+}
+
+/// Headers that are about one exchange and not about the answer.
+priv fn keeps_out(name: str) -> bool {
+    for n in ["set-cookie", "connection", "keep-alive", "transfer-encoding"] { if name.eq_ignore_ascii_case(n) { return true } }
+    false
+}

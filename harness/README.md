@@ -32,6 +32,11 @@ itself renders them in one of two ways depending on timing:
 - A background color behind a rounded, opaque image. Chromium skips the background only if the image was already decoded
   when it painted, which changes the pixels along the edge.
 
+`14-frameworks` has pages built with real libraries: Bootstrap 5.3.9, Tailwind 4.3.5, MUI 9.6.0 and Ant Design 6.7.5 with
+React 19.3.1, and Svelte 5.63.0. Their code is committed as built, so nothing is fetched. All of it may be redistributed;
+[LICENSES.txt](fixtures/14-frameworks/LICENSES.txt) names each package with its version and license. The pages use the
+bundled fonts, and those drawn by a script keep `reftest-wait` until they are drawn.
+
 ## Results
 
 `run` writes to `harness/out`: `report.json` for programs, `summary.md` for CI, and `index.html` with the images side by side.
@@ -92,9 +97,10 @@ instead, and its pages look slightly different.
 The manifest records the Chromium version and a hash of each fixture with its assets and the capture code, and `run` refuses a reference that no
 longer matches. After changing a fixture, an asset, `snapshot.js`, `chromium.mjs` or the pinned version, regenerate:
 
-- macOS: push the change to a branch named `harness-refs/<anything>`. If any reference is out of date, CI regenerates them on
-  an Apple silicon runner and commits them to that branch. `harness.mjs stale --platform macos-15-arm64` shows whether it will.
-  A commit made by CI doesn't start other workflows, so push once more to get a full check.
+- macOS: commit and push the change, open the pull request, and run `harness/runner/tools/macos-refs.sh`. It has GitHub make
+  the references on an Apple silicon runner and puts them into your checkout for you to commit. Until then the conformance
+  check of the pull request fails. `harness.mjs stale --platform macos-15-arm64` lists what is out of date. The runners are
+  scarce, so change several fixtures at once. It doesn't work for pull requests from forks.
 - Linux, or a Mac's own set: `node runner/bin/harness.mjs refs`
 
 A case becomes a reference only if two captures of it are identical and the page had no script error or failed load.

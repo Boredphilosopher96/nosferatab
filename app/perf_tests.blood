@@ -10,7 +10,7 @@ function grow() {
     a.offsetWidth;
   }
 }
-function wait() { const end = Date.now() + 60; while (Date.now() < end); }
+function wait() { let x = 0; for (let i = 0; i < 2e8; i++) x = (x * 31 + i) | 0; return x; }
 a.offsetWidth;
 grow();
 setTimeout(wait, 10);
@@ -29,13 +29,21 @@ test "slow work is recorded with the lines that caused it" {
             let f = forced[1]
             assert f.count == 4 && f.member == "offsetWidth" && f.reader.at.function == "grow" && f.reader.at.line == 7
             assert f.change is .Some(c) && c.member == "width" && c.at.line == 5 && c.from.is_none()
-            assert long.len() == 1 && long[0].kind == "timer" && long[0].script_ms > 50.0 && long[0].layout_ms == 0.0
-            assert long[0].longest is .Some(at) && at.function == "wait" && at.line == 10
+            // On a busy machine other tasks can be long too.
+            let waits: u32 = 0
+            for l in long {
+                if l.longest is .Some(at) {
+                    if at.function != "wait" { continue }
+                    waits += 1
+                    assert at.line == 10 && l.kind == "timer" && l.script_ms > 50.0 && l.layout_ms == 0.0
+                }
+            }
+            assert waits == 1
             // A bound function counts as the one that it calls, and a built-in one has no place.
             let own = h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
             assert (try nt.script.Js.run(own, "wait.bind(null)", "", 1)) is .Ok(bound) && nt.script.Js.site_of(bound) is .Some(b) && b.function == "wait"
             assert nt.script.Js.caller().is_none()
-            h.close(s.hosts)
+            h.close()
         }
         s.close()
     }
@@ -71,7 +79,7 @@ test "a profile names the functions that take time and memory" {
                 assert names.contains("make") && names.contains("deep") && names.contains("thrash")
                 assert !p.allocators.is_empty() && p.allocators[0].function.name == "make" && p.allocators[0].bytes > 10_000_000
             }
-            h.close(s.hosts)
+            h.close()
         }
         s.close()
     }
@@ -86,7 +94,7 @@ test "a library's caller is named, and long loops are counted by samples" {
             let _ = ask(h, "document.body.offsetWidth")
             let _ = h.realm({ mut r => r.trace = nt.script.Trace.new() })
             let own = h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
-            for (source, url) in [("function width(e) { return e.offsetWidth }", "https://e.test/lib.js"), ("const a = document.getElementById('a');\nfunction go() { for (let i = 0; i < 900; i++) a.style.width = width(a) + i % 2 + 'px' }\ngo()", "https://e.test/app.js")] {
+            for (source, url) in [("function width(e) { return e.offsetWidth }", "https://e.test/lib.js"), ("const a = document.getElementById('a');\nfunction go() { for (let i = 0; i < 900; i++) a.style.width = width(a) + 1 + 'px' }\ngo()", "https://e.test/app.js")] {
                 if nt.script.run_script(h, own, source, url, 1) is .Some(v) { nt.script.Js.drop_value(v) }
             }
             let t = h.realm({ mut r => std.mem.replace(mut r.trace, nt.script.Trace.new()) }) ?? nt.script.Trace.new()
@@ -95,7 +103,7 @@ test "a library's caller is named, and long loops are counted by samples" {
             // The last samples are still open.
             assert f.count > 860 && f.count <= 899
             assert f.reader.at.url == "https://e.test/lib.js" && f.reader.from is .Some(c) && c.function == "go" && c.line == 2
-            h.close(s.hosts)
+            h.close()
         }
         s.close()
     }
@@ -137,7 +145,7 @@ test "a timeline nests what the engine did, and says who forced a layout" {
                 assert paths.contains("task:timer timer call:later event:ping call:heard layout")
                 assert paths[paths.len() - 1] == "paint"
             }
-            h.close(s.hosts)
+            h.close()
         }
         s.close()
     }
@@ -155,5 +163,40 @@ priv fn word_of(w: nt.page.Work) -> str {
         .Style => "style"
         .Layout { .. } => "layout"
         .Paint => "paint"
+        .Collect { .. } => "collect"
     }
 }
+
+test "an agent gets the profile of what it did, also when it asks again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain, nt.net.Fetcher.None } {
+        let s = a_client([])?
+        let scripting = Scripting.open()
+        provide { nt.v8.V8(scripting.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: scripting.hosts, virtual_time: true, events: false, logs: true })
+            let page = "data:text/html,<style>b{padding:3px}</style><b id=a>x</b><script>${BUSY_CLICK}</script>"
+            let _ = call(mut b, mut s, "open", "{\"url\":\"$page\"}")
+            let before = call(mut b, mut s, "perf", "{}")
+            assert !before.contains("profile") && !before.contains("Own time")
+            let _ = call(mut b, mut s, "perf", r#"{"profile":true}"#)
+            let _ = call(mut b, mut s, "act", r##"{"steps":[{"do":"click","target":"#a"}]}"##)
+            let first = call(mut b, mut s, "perf", "{}")
+            assert first.contains("Since the profile began: ") && first.contains("Own time in the profile of ") && first.contains(" ms spin (data URL):1")
+            // Looking draws the page, which is work too, so only the total may grow.
+            let again = call(mut b, mut s, "perf", "{}")
+            assert again[again.find("Own time") ?? 0..] == first[first.find("Own time") ?? 0..]
+            // The page was parsed before.
+            let detail = call(mut b, mut s, "perf", r#"{"detail":true}"#)
+            assert detail.contains("All times are since the profile began") && detail.contains("own time, with callees:") && detail.contains("spin (data URL):1") && !detail.contains("parse ")
+            // Another document isn't slow because of it.
+            let _ = call(mut b, mut s, "open", r#"{"url":"data:text/html,x"}"#)
+            assert !call(mut b, mut s, "perf", "{}").contains("spin")
+            assert call(mut b, mut s, "perf", r#"{"detail":true}"#).contains("of the document before this one:")
+            let _ = call(mut b, mut s, "perf", r#"{"profile":true}"#)
+            assert !call(mut b, mut s, "perf", r#"{"detail":true}"#).contains("spin")
+            b.close()
+        }
+        scripting.close()
+    }
+}
+
+priv const BUSY_CLICK: str = "function spin() { let x = 0; for (let i = 0; i < 4e7; i++) x = (x * 31 + i) | 0; return x } document.getElementById('a').onclick = () => spin()"

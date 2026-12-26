@@ -99,10 +99,11 @@ priv fn layout_flex(mut w: Work, input: Input, box: BoxId, space: Space) -> Resu
         for line in lines { content = content.add(line.cross) }
         if lines.len() > 1 { content = content.add(times(f.line_gap, lines.len() - 1)) }
     }
-    if input.styles.ignores_content_height(style) { content = zero() }
+    if input.styles.contained_height(style) is .Some(v) { content = v }
     content = content.add(down(edges)).max(fill ?? zero())
     let height = height_of(input, style, space, edges, .Some(content), .Some(width)) ?? content
     let mark = w.begin()
+    let noted = w.noted()
     let item = Item.new(.Box, box, nt.base.Size { w: width, h: height })
     item.natural_height = content
     f.place(mut w, input, items, mut lines, mut item)
@@ -110,7 +111,9 @@ priv fn layout_flex(mut w: Work, input: Input, box: BoxId, space: Space) -> Resu
     if input.boxes.get(box).has(POSITIONED_BELOW) { f.place_positioned(mut w, input, item) }
     // An inline flex container sits on the baseline of its first line, not its last.
     if space.inline_block { item.last_baseline = item.first_baseline }
-    w.finish(mark, item)
+    let result = w.finish(mark, item)
+    w.keep_margins(noted, result)
+    result
 }
 
 priv fn times(v: nt.base.Lu, by: u64) -> nt.base.Lu {
@@ -189,9 +192,9 @@ priv fn Flexbox.wanted_align(f: Flexbox, input: Input, style: nt.base.StyleId) -
 }
 
 /// The space an item is laid out in. `main` is its final main size and `line` the line's cross size,
-/// as far as they are known. BuildSpaceForLayout in Blink.
+/// as far as they are known. `asks_width` is as in [[FlexItem]]. BuildSpaceForLayout in Blink.
 priv fn Flexbox.item_space(
-    f: Flexbox, align: CrossAlign, indefinite: bool, trial_width: Option<nt.base.Lu>
+    f: Flexbox, align: CrossAlign, indefinite: bool, asks_width: bool, trial_width: Option<nt.base.Lu>
     main: Option<nt.base.Lu>, line: Option<nt.base.Lu>
 ) -> Space {
     let s = Space {
@@ -222,6 +225,8 @@ priv fn Flexbox.item_space(
         if main is .Some(v) {
             s.available_inline = v
             s.fixed_inline = true
+            // The item is as wide as it was told, so in a container of another width it is asked the same.
+            if !asks_width { s.percent_inline = main }
         }
         if fills { s.auto_block = .Stretch }
     }
@@ -297,8 +302,10 @@ priv fn Flexbox.make_item(
     let own = if f.is_column { down(edges) } else { across(edges) }
     let main_margins = if f.is_column { down(margins) } else { across(margins) }
     let frame = Frame { edges: own, border_box: s.box_sizing == .BorderBox }
+    let asks_width = pads_by_container(raw) || pads_by_container(input.styles.surround_of(c.style).padding)
+        || refers_to_container(s.width) || refers_to_container(s.min_width) || refers_to_container(s.max_width)
     let size = Sizing {
-        box: id, style: c.style, space: f.item_space(align, f.is_column, trial_width, .None, .None), edges
+        box: id, style: c.style, space: f.item_space(align, f.is_column, asks_width, trial_width, .None, .None), edges
         is_replaced: c.kind == .Replaced, room: if f.inner_width is .Some(v) { .Some(v.sub(across(margins))) } else { .None }
     }
     let specified = if f.is_column { s.height } else { s.width }
@@ -306,9 +313,15 @@ priv fn Flexbox.make_item(
     // The old flexbox lets items shrink to the room there is, instead of asking for all they want.
     if f.is_webkit && is_auto(basis) && (!f.is_column || f.align != .Stretch) { basis = .FitContent }
     let from_content = false
+    // What the content asks for, where the base size needs it anyway.
+    let content: Option<MinMax> = .None
     let base = f.main_length(input, basis, frame) ?? {
         from_content = true
-        f.content_length(mut w, input, size, basis, frame)
+        if f.is_column || is_keyword(basis) { f.content_length(mut w, input, size, basis, frame) } else {
+            let sizes = content_widths(mut w, input, id, size.space, edges)
+            content = .Some(sizes)
+            sizes.max
+        }
     }
 
     let min_length = if f.is_column { s.min_height } else { s.min_width }
@@ -326,7 +339,7 @@ priv fn Flexbox.make_item(
         // An item that can't shrink never needs to know its content, which costs a layout.
         let never_shrinks = suggested.raw <= base.raw && (shrink == 0.0
             || (f.wraps || is_alone) && early_room is .Some(r) && suggested.add(main_margins).raw <= r.raw)
-        least = if never_shrinks { suggested } else { suggested.min(f.content_minimum(mut w, input, size)) }
+        least = if never_shrinks { suggested } else { suggested.min(f.content_minimum(mut w, input, size, content)) }
         least = least.min(most).max(own)
     }
     if is_table(input.styles, c) {
@@ -347,7 +360,7 @@ priv fn Flexbox.make_item(
     FlexItem {
         box: id, edges: own, base, least, most, hypothetical, size: hypothetical, margins, main_margins
         auto_margins: (if autos.0 { 1 } else { 0 }) + (if autos.1 { 1 } else { 0 })
-        grow, shrink, align, from_content
+        grow, shrink, align, from_content, asks_width
         indefinite: f.is_column && f.inner_height.is_none() && from_content && !has_ratio_height
         trial_width, share: 0.0, state: .Free
     }
@@ -375,14 +388,14 @@ priv fn Flexbox.limit(f: Flexbox, mut w: Work, input: Input, size: Sizing, l: nt
 }
 
 /// The content size suggestion of the automatic minimum. With a ratio, the content itself still
-/// has to fit.
-priv fn Flexbox.content_minimum(f: Flexbox, mut w: Work, input: Input, size: Sizing) -> nt.base.Lu needs { nt.text.Shaper } {
+/// has to fit. `known` are the content's widths, if they were asked for already.
+priv fn Flexbox.content_minimum(f: Flexbox, mut w: Work, input: Input, size: Sizing, known: Option<MinMax>) -> nt.base.Lu needs { nt.text.Shaper } {
     let has_ratio = !size.is_replaced && input.styles.box_of(size.style).aspect_ratio > 0.0
     if f.is_column {
         let h = content_height(mut w, input, size, false)
         return if has_ratio { h.max(content_height(mut w, input, size, true)) } else { h }
     }
-    let least = content_widths(mut w, input, size.box, size.space, size.edges).min
+    let least = (known ?? content_widths(mut w, input, size.box, size.space, size.edges)).min
     if has_ratio && early_height(input, size.style, size.space, size.edges).is_some() {
         least = least.max(plain_content_widths(mut w, input, size.box, size.space, size.edges).min)
     }
@@ -392,7 +405,7 @@ priv fn Flexbox.content_minimum(f: Flexbox, mut w: Work, input: Input, size: Siz
 /// The height an item's content gives it, with padding and border. `ignores_ratio` asks for the
 /// content alone where the item has a ratio. BlockSizeFunc in Blink.
 priv fn content_height(mut w: Work, input: Input, size: Sizing, ignores_ratio: bool) -> nt.base.Lu needs { nt.text.Shaper } {
-    if size.is_replaced { return replaced_content_height(input, size.box, size.space, size.edges) }
+    if size.is_replaced { return replaced_content_height(input, w.inlines.looks, size.box, size.space, size.edges) }
     let s = input.styles.box_of(size.style)
     let is_border_box = s.box_sizing == .BorderBox
     let (x, y) = (across(size.edges), down(size.edges))
@@ -473,11 +486,11 @@ priv fn Flexbox.make_lines(f: Flexbox, mut w: Work, input: Input, mut items: Vec
 /// Cross size of an item's border box at its final main size, and the baseline it aligns by.
 priv fn Flexbox.measure_cross(f: Flexbox, mut w: Work, input: Input, i: FlexItem) -> (nt.base.Lu, Option<nt.base.Lu>) needs { nt.text.Shaper } {
     let c = input.boxes.get(i.box)
-    let space = f.item_space(i.align, i.indefinite, i.trial_width, .Some(i.border_box()), .None)
+    let space = f.item_space(i.align, i.indefinite, i.asks_width, i.trial_width, .Some(i.border_box()), .None)
     if c.kind == .Replaced || f.is_column {
         let edges = edges_of(input, c.style, f.inner_width ?? zero())
         if c.kind != .Replaced { return (width_of(mut w, input, i.box, space, edges), .None) }
-        let size = replaced_size(input, i.box, space, edges)
+        let size = replaced_size(input, w.inlines.looks, i.box, space, edges)
         return (if f.is_column { size.w } else { size.h }, .None)
     }
     let item = w.item(layout_box(mut w, input, i.box, space, Flow.fresh()).result)
@@ -549,7 +562,7 @@ priv fn Flexbox.place(f: Flexbox, mut w: Work, input: Input, items: [FlexItem], 
         for k in line.first..line.end {
             let i = items[if f.is_reversed { line.end - 1 - (k - line.first) } else { k }]
             let c = input.boxes.get(i.box)
-            let space = f.item_space(i.align, i.indefinite, .None, .Some(i.border_box()), .Some(line.cross))
+            let space = f.item_space(i.align, i.indefinite, i.asks_width, .None, .Some(i.border_box()), .Some(line.cross))
             let result = layout_box(mut w, input, i.box, space, Flow.fresh()).result
             let item = w.item(result)
             let cross = if f.is_column { item.size.w } else { item.size.h }

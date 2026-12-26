@@ -54,10 +54,12 @@ pub struct Loader {
     pub current: Option<nt.base.NodeRef>
     /// An external script runs, whose `document.write` must not replace the document.
     priv external: bool
+    /// How often `document.open` started the document over.
+    priv openings: u32
 }
 
 pub fn Loader.new() -> Loader {
-    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false }
+    Loader { phase: .Idle, parsed: Map.new(), blocking: .None, waiting: [], ordered: Map.new(), current: .None, external: false, openings: 0 }
 }
 
 pub fn Loader.is_parsing(l: Loader) -> bool { l.phase == .Parsing }
@@ -229,14 +231,19 @@ pub fn run_inserted(h: Host, node: nt.base.NodeRef) needs { Js } {
     }
 }
 
+/// Without its byte order mark.
+priv fn script_text(b: [u8]) -> str {
+    let from: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+    std.text.from_utf8_lossy(b[from..])
+}
+
 /// The answer to a request, if it was for a script.
 priv fn script_loaded(h: Host, id: nt.net.RequestId, node: nt.base.NodeRef, bytes: Option<Vec<u8>>) needs { Js } {
     let text: Option<str> = .None
     if bytes is .Some(b) {
-        let all = b.view_of()
-        let from: u64 = if all.len() >= 3 && all[0] == 0xef && all[1] == 0xbb && all[2] == 0xbf { 3 } else { 0 }
-        text = .Some(std.text.from_utf8_lossy(all[from..]))
+        text = .Some(script_text(b))
     }
+    worker_loaded(h, id, text)
     module_loaded(h, id, node, text)
     let _ = finish_imports(h)
     let _ = h.realm() { mut r =>
@@ -292,7 +299,8 @@ priv fn set_ready(h: Host, ready: nt.page.Ready) needs { Js } {
 /// Takes the load one step further when no task is ready. False when it waits for something.
 priv fn advance_load(h: Host) -> bool needs { Js, nt.text.Shaper } {
     match h.realm({ mut r => r.loader.phase }) ?? LoadPhase.Idle {
-        .Idle | .Done => false
+        .Idle => advance_worker(h)
+        .Done => false
         .Parsing => advance_parser(h)
         .Deferred => advance_deferred(h)
         .Resources => {
@@ -458,9 +466,13 @@ pub fn open_document(c: Call) needs { Js } {
         r.loader.phase = .Parsing
         r.loader.blocking = .None
         r.loader.waiting.clear()
+        r.loader.openings += 1
     }
     settle_page(h)
 }
+
+/// How often `document.open` started the document over, each time with a load of its own.
+pub fn openings(h: Host) -> u32 { h.realm({ mut r => r.loader.openings }) ?? 0 }
 
 /// `document.close`, for a document that [[open_document]] opened. The events of a finished load
 /// fire before this returns, unless something is still loading.
@@ -526,13 +538,26 @@ pub struct LoadResult {
 /// Whether the page's load has got there.
 pub fn has_reached(h: Host, until: Until) -> bool {
     let busy = h.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
+    let elsewhere = until == .Idle && (has_letters(h) || workers_are_busy(h))
     h.realm() { mut r =>
         match until {
             .Parsed => r.loader.phase == .Resources || r.loader.phase == .Done
             .Load => r.loader.phase == .Done
-            .Idle => r.loader.phase == .Done && !busy && r.jobs.is_empty()
+            .Idle => r.loader.phase == .Done && !busy && !elsewhere && r.jobs.is_empty()
         }
     } ?? true
+}
+
+/// Whether the page asks to be left alone for now with the class `reftest-wait` on its root element, as
+/// web platform tests do. See harness/CONTRACT.md.
+priv fn is_held_back(h: Host) -> bool {
+    h.page.with() { mut p =>
+        let at = p.doc.node(nt.dom.ROOT).first
+        while !at.is_none() && p.doc.kind(at) != .Element { at = p.doc.node(at).next }
+        if at.is_none() { return false }
+        let .Some(all) = p.doc.attr(at, nt.base.names.CLASS) else { return false }
+        " $all ".contains(" reftest-wait ")
+    } ?? false
 }
 
 /// Starts loading a document that is here already.
@@ -540,6 +565,9 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
     let slot = Option.Some(move url)
     let _ = h.page.with() { mut p =>
         if std.mem.replace(mut slot, .None) is .Some(u) { p.begin(u, bytes, charset) }
+        let tab = p.tab
+        let origin = origin_of(p.url)
+        let _ = p.store.with({ mut s => s.enter(tab, origin) })
         p.reached(.Began)
     }
     let _ = h.realm() { mut r =>
@@ -568,7 +596,7 @@ pub fn load(h: Host, url: view str, until: Until, timeout_ms: f64) -> LoadResult
     let clock = std.sys.Clock.now()
     let start = h.realm({ mut r => r.time.read(clock) }) ?? 0
     let limit = start + (std.num.clamp(timeout_ms, 0.0, 86_400_000.0) * 1_000_000.0).to_u64()
-    let reached = run_until(h, limit, { x => has_reached(x, until) })
+    let reached = run_until(h, limit, { x => has_reached(x, until) && !is_held_back(x) })
     LoadResult { reached, error: "", time: h.realm({ mut r => r.now_ms() }) ?? 0.0 }
 }
 
@@ -576,21 +604,33 @@ pub fn load(h: Host, url: view str, until: Until, timeout_ms: f64) -> LoadResult
 /// with [[interface_table]]. `hosts` is what the function that V8 calls looks pages up in, and
 /// `group` comes from [[Hosts.reserve]].
 pub fn Host.open(move page: nt.page.Page, hosts: Hosts, group: u32) -> Host needs { Js, std.sys.Clock } {
+    open_host(move page, hosts, group, .None)
+}
+
+/// The same for a worker, which has a `duty`.
+fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>) -> Host needs { Js, std.sys.Clock } {
+    page.styles.motion.telling = true
     let realm = Realm.new(mut page.names, Timeline.new(page.options.virtual_time, std.sys.Clock.now()))
     realm.started_ms = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
-    let web = WebState.open(WebState.new(page.key))
-    let h = Host { page: nt.page.Handle.open(move page), objects: Objects.open(), events: Realm.open(move realm), web, group }
-    hosts.set(group, .Open { host: h })
+    let state = WebState.new(page.key)
+    state.workers.hosts = hosts
+    state.duty = move duty
+    state.inbox.set_caller(hosts.caller())
+    let web = WebState.open(move state)
+    let h = Host { page: nt.page.Handle.open(move page), objects: Objects.open(), events: Realm.open(move realm), group, web }
     let _ = open_world(h, "")
     h
 }
 
 /// Closes the page's worlds and frees the page. Never inside a call from one of its scripts.
-pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
+pub fn Host.close(h: Host) needs { Js } {
+    close_workers(h)
     for a in h.realm({ mut r => r.timers.clear() }) ?? [] { drop_action(a) }
+    drop_history(h)
     let held = h.realm() { mut r =>
-        let values: Vec<Value> = [w.global for w in r.worlds]
+        let values: Vec<Value> = [w.global for w in r.worlds if w.ready]
         r.frames.held(mut values)
+        for f in r.motion_frames { values.push(f.1) }
         r.modules.held(mut values)
         r.observers.held(mut values)
         for i in 0..r.jobs.len() {
@@ -605,7 +645,17 @@ pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
         for v in values { Js.drop_value(v) }
         for w in worlds { Js.close_world(w) }
     }
-    hosts.set(h.group, .Reserved)
+    let lost: Vec<Message> = []
+    let _ = h.realm() { mut r =>
+        while r.jobs.pop_front() is .Some(j) {
+            if j is .Web { job: .WindowMessage { message, .. } } { lost.push(message) }
+        }
+    }
+    drop_messages(h, lost)
+    let ports = h.with_web({ mut w => w.ports.take_all() }) ?? []
+    close_ends(h, ports)
+    if h.with_web({ mut w => w.inbox }) is .Some(inbox) { inbox.close() }
+    if with_objects(h.objects, { mut o => std.mem.take(mut o.react) }) is .Some(.Some(r)) { Js.drop_value(r.function) }
     h.page.close()
     Objects.close(h.objects)
     Realm.close(h.events)
@@ -614,20 +664,7 @@ pub fn Host.close(h: Host, hosts: Hosts) needs { Js } {
 
 /// Opens one more world on the page, such as an isolated one for a driver.
 pub fn open_world(h: Host, name: view str) -> World needs { Js } {
-    let world = Js.open_world(h.group, name)
-    if run_script(h, world, "globalThis", "", 1) is .Some(global) {
-        let _ = h.realm({ mut r => r.worlds.push(OpenWorld { world, global }) })
-    }
-    for setup in [WORLD_SETUP, LAZY_SETUP] { if run_script(h, world, setup, "", 1) is .Some(v) { Js.drop_value(v) } }
-    open_net(h, world)
-    // Properties that a page sets on `document` must last.
-    let document = h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) })
-    if document is .Some(node) {
-        let owner = wrap_target(h, world, .Window)
-        let wrapper = wrap_node(h.page, world, node)
-        let _ = Js.keep_on(owner, wrapper)
-        Js.drop_value(wrapper)
-        Js.drop_value(owner)
-    }
+    let world = Js.open_world(h, name)
+    let _ = h.realm({ mut r => r.worlds.push(OpenWorld { world, global: Value { raw: 0 }, ready: false }) })
     world
 }

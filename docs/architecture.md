@@ -73,8 +73,9 @@ which is the worst property a testing tool can have. C keeps B's design and make
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
 
-- **Skia versions.** The prebuilt Skia is release 158, and the reference is Chromium 161. If text or
-  curves differ because of that, we build Skia at Chromium's own revision.
+- **Skia versions.** Skia is compiled from the commit and with the settings of the reference Chromium
+  (`native/deps/skia`). Both decide the last bits of curves, blurs and blending. When the reference moves,
+  `lock.txt` and `config.h` have to move with it.
 - **Font selection.** Chromium asks CoreText and then applies its own rules. Our text layer must
   apply the same rules, not just call the same API.
 
@@ -83,7 +84,7 @@ progress figure to trust. Two risks stand out:
 A GPU is faster at pixels but not at *reading them back*, and reading them back is all we do. CPU
 raster also repeats exactly from run to run, starts without a GPU context, and takes less
 memory. The reference Chromium runs the same Skia CPU code, so equality is a fair test. If large pages
-prove slow, Metal can be added behind the `Raster` service.
+prove slow, Metal can be added behind the `Raster` service, and the CPU stays beside it.
 
 ## 3. The shape of the system
 
@@ -121,7 +122,7 @@ most pages can't have their own isolate either.
 |---|---|---|---|---|---|
 | `process` | Process, thread, isolate | 83 MB | 415 MB | Itself | Nobody |
 | `thread` | Thread, isolate | 27 MB | 113 MB | Itself | Nobody |
-| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | Up to three neighbors |
+| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | The other pages of its lane |
 | *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
 | *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
@@ -130,12 +131,40 @@ own part of `shared` was then measured on the M1 Max, with a collection when a p
 compressed pointers: 5.2 MB for 1 context, 10.1 for 10 and 32 for 50. That leaves us about 6 MB at 10 and
 24 MB at 50 for everything else. The totals become a promise only when `lanes` measures them.
 
-A **lane** is one thread with one V8 isolate and at most four contexts. A context stays in its lane,
+A **lane** is one thread with one V8 isolate and up to 64 contexts. A context stays in its lane,
 since V8 objects can't move between isolates.
 
-**Which lane does a new context get?** One that is idle, has room, and has not run a task longer than
-50 ms lately. If there is none, a new lane. So ten agents that mostly think share three lanes, and
-ten that load pages at once get ten. Under full load we use more memory to stay fast.
+**Which lane does a new context get?** One that has nothing to do and holds fewer than 64. If there is
+none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
+agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
+Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
+100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+load at the same moment still take turns.
+
+### Who waits for the drivers?
+
+**Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every
+command two changes of thread?** The answer in `app/hub.blood` is that there is no thread in between. What
+lanes share is behind one lock: the sockets, the protocol's state and which lane has which context. A lane
+takes its commands there and sends its own answers.
+
+One thread at a time also waits for the sockets, by holding the `Door`. A lane without work takes it, so
+an agent that sends one command after the other always finds its own lane at the door, and nothing changes
+threads. When a lane goes to work it leaves the door behind, and three things can happen:
+
+| Meanwhile | Who takes the door |
+|---|---|
+| The work takes less than 0.3 ms, as most does | The same lane, when it is back |
+| Another lane has nothing to do | That lane, when it falls asleep |
+| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+
+So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
+being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+crash their pages or close them half way, over a socket and over the pipes of Playwright.
+
+**Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
+50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
+holds no lock, so ten pages take as long as one while there are cores.
 
 ### What if one page misbehaves?
 
@@ -144,7 +173,7 @@ Sharing must not change a test's result. Each way to misbehave has its own answe
 | A page | What happens | Neighbors in the lane |
 |---|---|---|
 | Trips a failed check in our Blood code | The command answers `crashed` with the trap. The context is closed | Go on |
-| Loops forever | The front door notices. Its script is terminated when its own command times out or its context closes, never earlier | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
+| Loops forever | A watchdog stops the script after 15 s of real time without a pause, or after `--script-limit`. The page goes on with its next task, and the agent reads which line it was | Wait. The wait does not count against their timeouts or their virtual time, and their replies report it as `stalled_ms` |
 | Fills the JavaScript heap | V8 warns near the limit. We raise the limit once, stop the running script and close its context | Go on, unless the memory isn't given back. Then the lane ends |
 | Stops at a breakpoint | Its lane waits, as Chromium's does | Wait, as above |
 | Makes V8 or Skia crash, or overflows the native stack | The process ends, and with it every context | End too |
@@ -158,8 +187,9 @@ opened (`exclusive`), which is right for measuring a page's performance.
 **How can a trap end only one context?** In a program, a failed check ends the process. In a *library*,
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
 this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
-callback, while other threads kept working. So nosferatab is a small C `main` linked with Blood built as a library, and
-every entry into a lane is an exported function.
+callback, while other threads kept working. So `tools/build.sh` links a small C `main` with Blood built as
+a library, and every turn of a context is an exported function (`app/lane.blood`). `chrome://crash` trips a
+check on purpose, and `tools/crash-test.mjs` uses it. A program from `blood build` ends at the first trap.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
   C++ frame is skipped.
@@ -170,8 +200,10 @@ every entry into a lane is an exported function.
 
 **V8 and the system's fonts start late.** A lane starts V8 when a page has script or an agent
 evaluates some, and builds each interface when a script first names it. A static page never pays for
-it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
-loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
+it. A world, which is V8's context, is only noted when it opens, and `make_ready` sets it up before its
+first script. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the
+page loads, and only if a page uses one. Nothing lists all font families, which costs 18 ms on a Mac with
+2,800 faces.
 
 **Where does the latency of a new page go?** The front door accepts connections before anything else
 starts. V8 starts on the first lane right after. An idle lane keeps one finished blank page, globals
@@ -185,38 +217,154 @@ script by its lane.
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Front door | Sockets, sessions, the list of lanes, the watchdog | Commands and replies |
-| Lane, up to four contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Porter | The sockets while lanes work | The hub, behind a lock |
+| Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
+
+### Scripts without an end
+
+**How can `while (true)` cost an agent one answer, and not the browser?** JavaScript can't be interrupted
+from its own thread. So one more thread, the watchdog (`nt_v8_watch.cc`), looks after all isolates.
+Entering and leaving V8 counts up a number, odd inside and even outside. If the watchdog finds the same odd
+number until the limit is over, it interrupts that isolate, which notes the script, line and function
+before it unwinds. This costs a script two plain writes, and the thread sleeps while nothing runs. Time at a
+breakpoint or waiting for the network doesn't count.
+
+Page time then moves on by the limit. Otherwise a timer that hangs every 10 ms could hold a command with a
+timeout of 5 s for hours.
+
+**And a loop that waits for time to pass?** With virtual time, `while (performance.now() < end);` would
+never end, because time stands still during a task. After 4,000 reads in one task, each further one moves
+page time on by 0.1 ms. That counts reads and not real time, so every run gives the same. `Date` and
+`performance` follow this one clock: V8 asks its platform for the time, and the shim asks the page. The
+price is that the `Date` of a page that nobody uses falls behind the wall clock until it loads anew.
+
+### Workers
+
+**How does a worker run without holding up its page, and still stay in step with a test's clock?** Pages
+use workers so that computing doesn't block them. A test, however, needs both to see the same time, and
+"the page has settled" must mean that its workers are done, too.
+
+So a worker shares nothing with its page. It has a global scope, an event loop, timers and requests of
+its own (`nt.script.Host`, with an empty page that only knows its address), and starts with copies of what
+it needs: address, name, viewport, key. After that the two exchange letters, which hold no JavaScript
+handle, no object number and no node:
+
+```mermaid
+flowchart LR
+    subgraph P[Page]
+        PW[Worker object] ~~~ PI[Inbox]
+    end
+    subgraph C[Channel, behind a lock]
+        Q1[Queue to the worker]
+        Q2[Queue to the page]
+    end
+    subgraph W[Worker]
+        WS[Global scope] ~~~ WI[Inbox]
+    end
+    PW -- "message: bytes and moved buffers" --> Q1 -- letter --> WI
+    WS -- message --> Q2 -- letter --> PI
+```
+
+- A message is what V8's serializer wrote, plus the buffers that moved. It belongs to no isolate.
+- A channel has two ends. Each has a queue, and knows the inbox of whoever holds it. `MessagePort` and
+  `Worker` are both such an end. Moving a port only changes the inbox. Its queue stays, so no message
+  gets lost on the way.
+- Errors, the end of a worker and gaps for the feature ledger are letters as well.
+- The clock belongs to the page. With virtual time it jumps only when the page and all of its workers
+  wait.
+
+**Where does a worker run?** That depends on the page's clock. With virtual time, runs must repeat exactly,
+so page and worker take turns in a fixed order. In real time, as for Playwright, a worker gets a thread:
+
+| | Virtual time: in the page's lane | Real time: a thread of its own |
+|---|---|---|
+| Thread and V8 isolate | The page's | Its own |
+| Memory for each worker | One V8 context, 0.5 MB | 3 MB, for pages with workers only |
+| Until its first message | 3 ms | 5 ms |
+| A worker that computes for a second | The page waits, and a test can't see its spinner turn | The page goes on, as in Chromium |
+| Turns | One task, then the other side's | Both at once |
+| `terminate()` on a loop without end | Can't be called, since the page waits. The watchdog stops the worker's script | V8 is told to stop it |
+| `SharedArrayBuffer`, `Atomics.wait` | Missing, and throws | Possible, for pages that are cross-origin isolated |
+
+The page's lane leaves what the worker needs to know as a `Seed`, and `app/crew.blood` starts a thread from
+it. Beside letters, the two sides share one small record, the `Remote`: whether the worker has something to
+do, so that "the page has settled" still covers it, and whether the page wants it to end.
+
+**Whose network is it?** The page's. A worker sends the page's cookies, and a driver sees its requests among
+the page's. So the session of a browser context is behind a lock that both threads take for some
+microseconds, never while they wait. Whoever finds an answer for the other thread wakes it.
+
+**How does a worker end when its script doesn't?** The page's lane tells V8 to stop it, from outside. A lane
+waits for its workers before it closes its connections, which they use. `tools/workers-test.mjs` closes
+pages while their workers compute, load and start.
+
+Workers that a worker makes share its thread.
 
 ### Frames: pictures, video and live view
 
 **How does video cost no more than drawing?** A full RGBA frame is 3.7 MB at 1280x720, and a recorder
 would copy it at least twice. So there is no full frame. Raster threads draw a strip into a small
-buffer and lend it to a **sink**: `band(y, rows, pixels, stride)`, called from several threads at once
-with disjoint strips, whose `y` and height are multiples of 16.
+buffer and lend it to a **sink**, called from several threads at once with disjoint strips, whose `y` and
+height are multiples of 16. For video a strip is cut into cells of 256 by 64 px, and the sink gets one
+cell at a time.
 
 | Sink | What it does with a strip | What it keeps |
 |---|---|---|
 | PNG | Compresses it as its own block | Compressed strips |
-| Video | Converts it to NV12, straight into the memory of a `CVPixelBuffer`, which VideoToolbox reads | Two or three pixel buffers of 1.4 MB, only while recording |
+| Video | Converts its cells to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
-- **Unchanged strips are found before drawing.** Each strip has a hash of the operations that touch it.
-  Equal hashes mean the sink reuses what it has. If all are equal, there is no new frame.
-- A video sink has several pixel buffers, and each holds an older frame. So it asks for the strips that
-  changed since *that buffer* was last written, not since the last frame.
+- **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
+  operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
+  new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
+- **A cell's pixels depend only on the page's state,** not on what changed before, so recordings can be
+  compared by their pixels. Skia smooths a curve a little differently next to the edge of its canvas, so
+  each cell is drawn on a canvas of its own, from a list of just the operations in its hash. Strips that a
+  `backdrop-filter` looks at are drawn and compared whole.
+- The encoder gets a copy of the strips that changed. Its own thread makes the next picture from them and
+  from the picture before, which VideoToolbox may still be reading.
 - The driver asks for a frame after a turn that changed the page, at most `fps` times a second of the
   page's own clock, and once for the last state. Frames carry that clock's time, so a page that rests
   costs nothing and a video under virtual time plays at the right speed.
-- Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
-  never waits for it.
-- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- Encoding is asynchronous. Changed strips wait for it packed: a block that equals the row above is
+  only marked. Up to 3 MB may wait, or 12 MB while the encoder starts, which takes 0.1 to 0.3 s. If more would wait, the next frame is skipped and counted, and the
+  page never waits.
+- A command's result is drawn after its answer has gone out, so an agent that pauses between two commands
+  doesn't wait for the recording. A command that takes page time gets one frame at its end, and one for what
+  was on screen long enough before that.
+- In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that
-  changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
-  from the display list.
+  changed. Up to nine small pictures are held, about 1.2 MB.
+- A recording also notes a hash of each 64x64 px cell that changed, in `uuid` boxes of the MP4 file that
+  players skip: 5 bytes a cell, 1.2 KB when all of 1280x720 changed, which takes 0.1 ms. Two recordings are
+  compared by these notes, without decoding video. They are aligned by what they show and not by when, as
+  `agent/capture/reel_compare.blood` explains. Only for the picture of a difference is one frame of each file
+  decoded, by the `VideoEncoder` service.
+- Screencasts are drawn at their own scale from the display list.
+
+### What moves without a script?
+
+How can a transition run when nobody calls anything? In a browser with a screen, a timer asks 60 times
+a second whether something moved. Here the page's clock is the only input. `Page.set_time(ms)` moves
+the document's timeline. `nt.style` works out from the time alone where each transition and animation
+is, and marks only the elements whose moment differs from the one they show. The next update styles
+those. So the same times give the same pictures, in any steps, and a page that rests costs nothing.
+
+The event loop runs a frame when a script asked for one, when a style changed on a page with moving
+styles, and when a transition or animation begins, ends or starts over with someone listening. It does
+not run one for a spinner that nobody watches. A recording asks for every frame that looks different
+(`watch_frames`). In a frame the timeline moves first, then come the events, then the callbacks of
+`requestAnimationFrame`, and the styles last. What starts there has its time 0 there. `show` does the
+same between frames, without callbacks, after each command of an agent.
+
+Moving values enter as one more step of the cascade: `compute` makes the style without them, which the
+cache shares, and then puts them on top, below `!important` for animations and above everything for
+transitions. Both kinds need the style of the element *without* them again and again, which is why the
+two steps are apart. Every frame leaves a style behind that nobody needs. `Styles.sweep` collects them
+when 2048 have piled up, so a long recording takes no more memory than a short one.
 
 Style and layout start single-threaded. JavaScript forces them to be synchronous anyway, pages in
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
@@ -233,7 +381,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies, for drivers that open many |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
@@ -302,16 +450,24 @@ flowchart LR
 
 - The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
 - A bitmap gets a new image id each time it changes. A display list that shows it then differs by
-  itself, and the strips that video compares by hash are drawn again.
+  itself, and the cells that video compares by hash are drawn again.
 - Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
   older drawing code takes only that order and rounds otherwise than its raster pipeline, and
   Chromium's canvases go through the older code.
 - `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
   while a display list is replayed.
+- **Why doesn't each `lineTo` cross into Blood?** The crossing costs more than the line. A member whose
+  `args` start with `~` in `canvas_table.blood` answers nothing and can't fail in Blood, so
+  `nt_v8.cc` checks its arguments and keeps the call. All that wait cross together, as one host call
+  with the operation `WAITING_CALLS`, before any other host call and when a script returns. Order
+  therefore stays as written, and anything that reads sees all that came before. V8 may call such
+  members straight from compiled code.
+- Charts set their font again before every label. `Styles.read_font` therefore reads the usual form,
+  such as `bold 12px "Helvetica Neue", sans-serif`, in one pass, and leaves the rest to the CSS parser.
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
 
 ### Device pixels
 
@@ -334,7 +490,18 @@ differently.
 the finished size of its containing block. So layout of the flow only leaves a placeholder at its
 static position (`Work.put_positioned`), and one walk afterwards sizes and places each box
 (`engine/layout/positioned.blood`). Its fragment is a child of its containing block, after the other
-children. `Fragment.order` keeps the document order that painting needs.
+children. `Fragment.order` keeps the document order that painting needs, with `Tree.ranks` where an
+anonymous block has changed it.
+
+**CSS anchors are found on the same walk** (`engine/layout/anchored.blood`; `engine/page/anchor.blood` is
+about scroll anchoring, which is something else). By the time that a box is placed, the walk has passed
+all that Blink lets it be anchored to, so it notes where anchors are and which scroll containers, sticky
+boxes and transforms are around them. The style of an anchored box holds its anchor functions
+unevaluated, and one more style for each `position-try-fallbacks`; layout evaluates them and tries the
+styles one after the other. The box goes to where its anchor shows now, so scrolling an anchor needs a new layout
+(`Tree.follows_anchors`), in which only anchored boxes are laid out again. Blink moves the box by a
+translation instead and lays it out later. A page without `position-anchor`, `position-area` or an anchor
+function skips all of it after one check of `Styles.anchor_use`.
 
 **What a table says beside its fragments.** The fragment of a table covers its captions too. When it has
 captions, columns or collapsed borders, `Fragment.text` points into `Tree.tables`: where the grid is,
@@ -342,7 +509,8 @@ which columns have a background and where, and one entry per edge of the grid wi
 won. That is why a cell, row or section in a table with collapsed borders has a style of its own in the
 tree: its borders have the widths that layout used and no color, so painting draws only the edges.
 `HIDDEN` in `Fragment.edges` marks rows and cells that `visibility: collapse` took out. They keep their
-place in the tree, because scripts can still ask for their rectangle.
+place in the tree, because scripts can still ask for their rectangle. `position-visibility` hides boxes
+the same way.
 
 **Scrolling needs no layout.** Layout ends with a list of scroll containers and how far each can move
 (`engine/layout/scroll.blood`). Scrolling one moves the fragments right below it, so painting, hit
@@ -350,6 +518,10 @@ testing and geometry read final positions and know nothing of offsets. The viewp
 its content stays at its place in the document and the window moves over it, because a full page
 picture and a scrolled one are then the same drawing. Fixed boxes move along with the window. Sticky
 boxes are placed again after each scroll.
+
+A layout can move what a scrolled container shows. Just before it, the page picks an anchor in the old
+boxes, and after it scrolls by as much as the anchor moved (`engine/page/anchor.blood`). Pages that are
+not scrolled down pay nothing for this.
 
 Each arrow is a function from one immutable input to one output, plus a cache. The change log is what
 makes the second frame cheap: a changed class gives a set of elements whose style may differ, their
@@ -440,10 +612,57 @@ instead of corrupting memory.
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
-| Assembly | `native/asm`, arm64, C calling convention. Each routine has a Blood version that tests compare it with, and a benchmark that justifies it |
+| Assembly | None now. Five routines were measured on the M1, and none made a whole step faster. One that does goes in `native/`, and the next section says what stands beside it |
 
 **Where assembly may pay:** scanning HTML and CSS bytes, comparing images, PNG filters, and pixel
 format conversion. Try Blood's `std.simd` first. V8 and Skia already carry their own.
+
+### What if the next machine isn't a Mac?
+
+Today we ship for one machine, an arm64 Mac, and tune only for it. Other chips and systems come later.
+How do we use everything the M1 has, without having to take the engine apart then?
+
+The expensive part of a port is never the assembly. It is the assumption nobody wrote down: a loop that
+needs a cache line of 128 bytes, or a folder name in the middle of the layout code. So we don't write
+less for the Mac. We keep it where one can find it:
+
+```mermaid
+flowchart TB
+  E["engine, agent: pure Blood, no system and no chip"] --> S["a small service or C header"]
+  S --> F["the fast one: VideoToolbox, arm64 assembly"]
+  S --> P["the portable one: Blood or plain C"]
+  T["one test"] -. "same input, same result" .-> F
+  T -.-> P
+```
+
+The portable version has three uses, which is why it isn't wasted work. It says what is correct, it lets
+Linux test everything above it, and it is the first version on the next machine.
+
+| What depends on the machine | The interface | On the Mac | The portable one | What must be equal |
+|---|---|---|---|---|
+| Assembly, once we have some | A C header in `native/` | arm64 | plain C | Every byte |
+| SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
+| Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
+| Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
+| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
+| Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
+| Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
+
+**The machine is chosen when we build**, by `Link` in `package.blood`, `@target(os: ...)`,
+`std.os.target()`, or `#if` in C, since Blood tells systems apart but not chips. So the M1 pays nothing: no
+table of functions, no question in a loop. The price is one build for each kind of machine. If one build
+must ever serve chips with different instructions, as x86-64 may need, choose once at the start, and per
+call of a whole buffer.
+
+Three things look like machine details and need care:
+
+- **What pages can see.** The user agent, default fonts and the weight of text are the Mac's on every
+  machine today, because Chromium on the Mac is the reference. On another system Chromium itself looks
+  different. So these belong in tables with one column for each system, not in conditions.
+- **Floating point.** An arm64 compiler likes to join a product and a sum into one step, which rounds
+  once instead of twice. `native/deps/build.sh` switches that off for C++, since one bit can move a pixel.
+- **What we do rely on.** 64-bit addresses, little-endian numbers and threads. The page size, the size of
+  a cache line and unused bits of addresses are not on this list.
 
 ## 7. Correctness
 
@@ -482,3 +701,5 @@ Ask these in order. They settle most arguments.
    hover is slow, because agents mostly make small changes to a loaded page.
 5. **What will an agent see when this is missing?** A ledger entry is acceptable. A wrong pixel
    without one is not.
+6. **Would I have to look for this on another machine?** If it is only true on a Mac, it belongs behind
+   an interface in `native/`, with a portable version beside it.

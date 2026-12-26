@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Builds the program that is shipped:
+#
+#   tools/build.sh [OUT]     (default: out/nosferatab)
+#
+# It is one executable: app/main.c around Blood built as a static library, so that a failed check ends
+# one page instead of the process. `blood build nosferatab.main` still makes a program for quick tries,
+# which ends at the first failed check and is a fifth slower. Run native/deps/build.sh first.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.local/blood:$PATH"
+
+out=${1:-out/nosferatab}
+mkdir -p "$(dirname "$out")"
+out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Blood makes no static library from packages that name libraries to link, because it can't carry the
+# names along. So build a copy without the names, and link here.
+{ git ls-files --cached --others --exclude-standard | grep -E '\.blood$|^(app|native)/.*\.[ch]$|\.lock$'; } | tar cf - -T - | tar xf - -C "$work"
+libs=() frameworks=()
+for p in native/*/package.blood; do
+  dir=$(dirname "$p")
+  if [ -d "$dir/lib" ]; then libs+=("$PWD/$dir"/lib/*.a); fi
+  # shellcheck disable=SC2207
+  frameworks+=($(grep -E '^ *macos: Link' "$p" | grep -oE 'frameworks: \[[^]]*\]' | grep -oE '"[^"]+"' | tr -d '"' || true))
+  sed -i.bak -E '/^ *(common|macos|linux): Link \{.*(libs|frameworks): \[/d' "$work/$p"
+done
+# For tools/crash-test.mjs --in-call: a program in which one attribute's value fails a check, deep in the DOM.
+if [ -n "${NT_TEST_TRAP:-}" ]; then
+  doc=$work/engine/dom/doc.blood
+  awk '{ print } /^pub fn Doc\.set_attr\(.*\{$/ { print "    assert value != \"crash in this call\"" }' "$doc" > "$doc.new"
+  if cmp -s "$doc" "$doc.new"; then echo "tools/build.sh: found no place for the test's failing check" >&2; exit 1; fi
+  mv "$doc.new" "$doc"
+fi
+(
+  cd "$work"
+  blood pkg fetch
+  # Without --lto, Blood inlines nothing from one source file into another.
+  blood build app --release --lto thin --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
+) >&2
+
+if [ "$(uname -s)" = Darwin ]; then
+  link=(-arch arm64 -mmacosx-version-min=15.0 -Wl,-dead_strip -lc++)
+  # shellcheck disable=SC2207
+  for f in $(printf '%s\n' "${frameworks[@]}" | sort -u); do link+=(-framework "$f"); done
+  # app/entry_mac.c knows how this version of Blood enters a call. Other versions use their own entry.
+  inner=$(nm "$work/libnosferatab.a" 2>/dev/null | awk '$2 == "T" && $3 ~ /^_blood\$nosferatab_nosferatab\.on_host_call\$[0-9a-f]+$/ { print $3 }')
+  if [[ $(blood --version) == "blood 0.0.23 "* && $inner == _blood* && $inner != *$'\n'* ]]; then
+    link+=(-DNT_QUICK_ENTRY app/entry_mac.c "-Wl,-alias,$inner,_nosferatab_on_host_call")
+  else
+    echo "tools/build.sh: this Blood has no quick entry, so property reads are slower" >&2
+  fi
+else
+  link=(-Wl,--gc-sections -lfontconfig -lstdc++ -lm -pthread -ldl)
+fi
+clang -O2 -Wall -Wextra -Werror -I"$work" app/main.c "$work/libnosferatab.a" "${libs[@]}" "${link[@]}" -o "$out"
+echo "built $out" >&2

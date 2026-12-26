@@ -1,0 +1,618 @@
+/// Mixes transforms: function by function where the two lists match, and as decomposed matrices from
+/// the first pair that does not. After Blink's `transform_operations.cc` and gfx's `matrix44.cc`,
+/// `quaternion.cc` and `transform_util.cc`.
+namespace nt.style
+
+/// Four rows of a matrix for column vectors.
+@derive(Copy)
+priv struct M4 { m: [f64; 16] }
+priv const M4_IDENTITY: M4 = M4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+
+priv fn M4.by(a: M4, b: M4) -> M4 {
+    let out = M4 { m: [0.0; 16] }
+    for r in 0..4u64 { for c in 0..4u64 { for k in 0..4u64 { out.m[r * 4 + c] += a.m[r * 4 + k] * b.m[k * 4 + c] } } }
+    out
+}
+
+priv fn M4.is_flat(a: M4) -> bool {
+    let m = a.m
+    m[2] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[10] == 1.0 && m[11] == 0.0 && m[12] == 0.0 && m[13] == 0.0 && m[14] == 0.0 && m[15] == 1.0
+}
+
+/// The determinant and, times it, the inverse.
+priv fn M4.inverse(a: M4) -> Option<M4> {
+    // Gauss-Jordan with the largest pivot.
+    let m = a.m
+    let out = M4_IDENTITY
+    for c in 0..4u64 {
+        let best = c
+        for r in c + 1..4 { if std.f64.abs(m[r * 4 + c]) > std.f64.abs(m[best * 4 + c]) { best = r } }
+        let p = m[best * 4 + c]
+        if p == 0.0 || !std.f64.is_finite(p) { return .None }
+        for k in 0..4u64 {
+            let x = m[c * 4 + k]
+            m[c * 4 + k] = m[best * 4 + k] / p
+            m[best * 4 + k] = if best == c { m[c * 4 + k] } else { x }
+            let y = out.m[c * 4 + k]
+            out.m[c * 4 + k] = out.m[best * 4 + k] / p
+            out.m[best * 4 + k] = if best == c { out.m[c * 4 + k] } else { y }
+        }
+        for r in 0..4u64 {
+            if r == c { continue }
+            let f = m[r * 4 + c]
+            for k in 0..4u64 {
+                m[r * 4 + k] -= f * m[c * 4 + k]
+                out.m[r * 4 + k] -= f * out.m[c * 4 + k]
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// gfx::DecomposedTransform.
+@derive(Copy)
+priv struct Pieces { move_by: [f64; 3], scale: [f64; 3], skew: [f64; 3], view: [f64; 4], turn: [f64; 4] }
+priv const NO_PIECES: Pieces = Pieces { move_by: [0.0; 3], scale: [1.0; 3], skew: [0.0; 3], view: [0.0, 0.0, 0.0, 1.0], turn: [0.0, 0.0, 0.0, 1.0] }
+
+priv fn M4.pieces(a: M4) -> Option<Pieces> { if a.is_flat() { flat_pieces(a) } else { deep_pieces(a) } }
+
+/// Matrix44::Decompose2d.
+priv fn flat_pieces(a: M4) -> Option<Pieces> {
+    let m11 = a.m[0]
+    let m21 = a.m[1]
+    let m12 = a.m[4]
+    let m22 = a.m[5]
+    let area = m11 * m22 - m12 * m21
+    if area == 0.0 { return .None }
+    let out = NO_PIECES
+    out.move_by = [a.m[3], a.m[7], 0.0]
+    if area < 0.0 { if m11 < m22 { out.scale[0] = -1.0 } else { out.scale[1] = -1.0 } }
+    out.scale[0] = out.scale[0] * std.f64.sqrt(m11 * m11 + m12 * m12)
+    m11 = m11 / out.scale[0]
+    m12 = m12 / out.scale[0]
+    let shear = m11 * m21 + m12 * m22
+    m21 = m21 - m11 * shear
+    m22 = m22 - m12 * shear
+    out.scale[1] = out.scale[1] * std.f64.sqrt(m21 * m21 + m22 * m22)
+    out.skew[0] = shear / out.scale[1]
+    let half = 0.5 * std.f64.atan2(m12, m11)
+    out.turn = [0.0, 0.0, std.f64.sin(half), std.f64.cos(half)]
+    .Some(out)
+}
+
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn less3(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [a[0] - b[0] * k, a[1] - b[1] * k, a[2] - b[2] * k] }
+priv fn times3(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+/// What is smaller than a float can tell from 1 counts as nothing.
+priv fn or_zero(x: f64) -> f64 { if std.f64.abs(x) < 1.1920928955078125e-7 { 0.0 } else { x } }
+
+/// Matrix44::Decompose.
+priv fn deep_pieces(a: M4) -> Option<Pieces> {
+    let w = a.m[15]
+    if w == 0.0 || !std.f64.is_finite(w) { return .None }
+    let m = a
+    for i in 0..16u64 { m.m[i] = m.m[i] / w }
+    let out = NO_PIECES
+    let view = [m.m[12], m.m[13], m.m[14], 1.0]
+    m.m[12] = 0.0
+    m.m[13] = 0.0
+    m.m[14] = 0.0
+    m.m[15] = 1.0
+    let back = m.inverse()?
+    if view[0] != 0.0 || view[1] != 0.0 || view[2] != 0.0 {
+        for c in 0..4u64 { out.view[c] = view[0] * back.m[c] + view[1] * back.m[4 + c] + view[2] * back.m[8 + c] + view[3] * back.m[12 + c] }
+    }
+    out.move_by = [m.m[3], m.m[7], m.m[11]]
+    let c0 = [m.m[0], m.m[4], m.m[8]]
+    let c1 = [m.m[1], m.m[5], m.m[9]]
+    let c2 = [m.m[2], m.m[6], m.m[10]]
+    out.scale[0] = std.f64.sqrt(dot3(c0, c0))
+    if out.scale[0] == 0.0 { return .None }
+    c0 = times3(c0, 1.0 / out.scale[0])
+    out.skew[0] = or_zero(dot3(c0, c1))
+    c1 = less3(c1, c0, out.skew[0])
+    out.scale[1] = std.f64.sqrt(dot3(c1, c1))
+    if out.scale[1] == 0.0 { return .None }
+    c1 = times3(c1, 1.0 / out.scale[1])
+    out.skew[0] = out.skew[0] / out.scale[1]
+    out.skew[1] = or_zero(dot3(c0, c2))
+    c2 = less3(c2, c0, out.skew[1])
+    out.skew[2] = or_zero(dot3(c1, c2))
+    c2 = less3(c2, c1, out.skew[2])
+    out.scale[2] = std.f64.sqrt(dot3(c2, c2))
+    if out.scale[2] == 0.0 { return .None }
+    c2 = times3(c2, 1.0 / out.scale[2])
+    out.skew[1] = out.skew[1] / out.scale[2]
+    out.skew[2] = out.skew[2] / out.scale[2]
+    let cross = [c1[1] * c2[2] - c1[2] * c2[1], c1[2] * c2[0] - c1[0] * c2[2], c1[0] * c2[1] - c1[1] * c2[0]]
+    if dot3(c0, cross) < 0.0 {
+        out.scale = times3(out.scale, -1.0)
+        c0 = times3(c0, -1.0)
+        c1 = times3(c1, -1.0)
+        c2 = times3(c2, -1.0)
+    }
+    out.turn = turn_of(c0, c1, c2)
+    .Some(out)
+}
+
+/// The quaternion of a rotation given by its columns.
+priv fn turn_of(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [f64; 4] {
+    let trace = c0[0] + c1[1] + c2[2]
+    if 1.0 + trace > 0.001 {
+        let r = std.f64.sqrt(1.0 + trace)
+        let s = 0.5 / r
+        return [(c1[2] - c2[1]) * s, (c2[0] - c0[2]) * s, (c0[1] - c1[0]) * s, 0.5 * r]
+    }
+    if c0[0] > c1[1] && c0[0] > c2[2] {
+        let r = std.f64.sqrt(1.0 + c0[0] - c1[1] - c2[2])
+        let s = 0.5 / r
+        return [0.5 * r, (c1[0] + c0[1]) * s, (c2[0] + c0[2]) * s, (c1[2] - c2[1]) * s]
+    }
+    if c1[1] > c2[2] {
+        let r = std.f64.sqrt(1.0 - c0[0] + c1[1] - c2[2])
+        let s = 0.5 / r
+        return [(c1[0] + c0[1]) * s, 0.5 * r, (c2[1] + c1[2]) * s, (c2[0] - c0[2]) * s]
+    }
+    let r = std.f64.sqrt(1.0 - c0[0] - c1[1] + c2[2])
+    let s = 0.5 / r
+    [(c2[0] + c0[2]) * s, (c2[1] + c1[2]) * s, 0.5 * r, (c0[1] - c1[0]) * s]
+}
+
+/// Quaternion::Slerp, along the shorter way.
+priv fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let from = a
+    let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    if cos < 0.0 {
+        for i in 0..4u64 { from[i] = -from[i] }
+        cos = -cos
+    }
+    if cos > 1.0 { cos = 1.0 }
+    let sin = std.f64.sqrt(1.0 - cos * cos)
+    if sin < 1.0e-5 { return a }
+    let half = std.f64.acos(cos)
+    let p = std.f64.sin((1.0 - t) * half) / sin
+    let q = std.f64.sin(t * half) / sin
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 { out[i] = p * from[i] + q * b[i] }
+    out
+}
+
+/// Transform::Compose.
+priv fn Pieces.join(p: Pieces) -> M4 {
+    let out = M4_IDENTITY
+    for i in 0..4u64 { out.m[12 + i] = p.view[i] }
+    let shift = M4_IDENTITY
+    for i in 0..3u64 { shift.m[i * 4 + 3] = p.move_by[i] }
+    let q = p.turn
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3])
+    let turn = M4 { m: [
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0
+        2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0
+        2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0
+        0.0, 0.0, 0.0, 1.0
+    ] }
+    let skew = M4_IDENTITY
+    skew.m[1] = p.skew[0]
+    skew.m[2] = p.skew[1]
+    skew.m[6] = p.skew[2]
+    let size = M4_IDENTITY
+    for i in 0..3u64 { size.m[i * 5] = p.scale[i] }
+    out.by(shift).by(turn).by(skew).by(size)
+}
+
+/// BlendDecomposedTransforms. `None` for a matrix that flattens the box.
+priv fn mix_matrix(a: M4, b: M4, t: f64) -> Option<M4> {
+    if a.inverse().is_none() || b.inverse().is_none() { return .None }
+    let x = a.pieces()?
+    let y = b.pieces()?
+    let out = NO_PIECES
+    for i in 0..3u64 {
+        out.move_by[i] = y.move_by[i] * t + x.move_by[i] * (1.0 - t)
+        out.scale[i] = y.scale[i] * t + x.scale[i] * (1.0 - t)
+        out.skew[i] = y.skew[i] * t + x.skew[i] * (1.0 - t)
+    }
+    for i in 0..4u64 { out.view[i] = y.view[i] * t + x.view[i] * (1.0 - t) }
+    out.turn = slerp(x.turn, y.turn, t)
+    .Some(out.join())
+}
+
+priv fn matrix_value(a: M4) -> nt.css.Value {
+    let args: Vec<nt.css.Value> = []
+    if a.is_flat() {
+        for i in [0u64, 4, 1, 5, 3, 7] { args.push(nt.css.Value.num(a.m[i], .Number)) }
+        return nt.css.Value.func(nt.css.kw.MATRIX, move args)
+    }
+    for c in 0..4u64 { for r in 0..4u64 { args.push(nt.css.Value.num(a.m[r * 4 + c], .Number)) } }
+    nt.css.Value.func(nt.css.kw.MATRIX3D, move args)
+}
+
+// Functions
+
+/// One transform function by its meaning.
+priv enum Step {
+    Move { x: nt.css.Value, y: nt.css.Value, z: f64 }
+    Size { x: f64, y: f64, z: f64 }
+    Turn { axis: [f64; 3], degrees: f64 }
+    Slant { x: f64, y: f64 }
+    /// 0 for `none`.
+    View { depth: f64 }
+    Matrix(M4)
+}
+
+priv fn degrees(v: nt.css.Value) -> f64 {
+    match nt.css.fold_math(v) {
+        .Num { value, unit } => if unit is .Number | .Integer { value } else { value * unit.scale() }
+        _ => 0.0
+    }
+}
+/// A number, where 50% is a half.
+priv fn factor(v: nt.css.Value) -> f64 {
+    match nt.css.fold_math(v) {
+        .Num { value, unit } => if unit == .Percent { value / 100.0 } else { value }
+        _ => 0.0
+    }
+}
+
+priv fn step_of(name: u16, args: [nt.css.Value]) -> Option<Step> {
+    let n = args.len()
+    if n == 0 { return .None }
+    let zero = nt.css.Value.px(0.0)
+    match name {
+        nt.css.kw.TRANSLATE => .Some(.Move { x: args[0].clone(), y: if n > 1 { args[1].clone() } else { move zero }, z: 0.0 })
+        nt.css.kw.TRANSLATEX => .Some(.Move { x: args[0].clone(), y: move zero, z: 0.0 })
+        nt.css.kw.TRANSLATEY => .Some(.Move { x: move zero, y: args[0].clone(), z: 0.0 })
+        nt.css.kw.TRANSLATEZ => .Some(.Move { x: zero.clone(), y: move zero, z: amount_in(args[0]) })
+        nt.css.kw.TRANSLATE3D if n == 3 => .Some(.Move { x: args[0].clone(), y: args[1].clone(), z: amount_in(args[2]) })
+        nt.css.kw.SCALE => .Some(.Size { x: factor(args[0]), y: factor(if n > 1 { args[1].clone() } else { args[0].clone() }), z: 1.0 })
+        nt.css.kw.SCALEX => .Some(.Size { x: factor(args[0]), y: 1.0, z: 1.0 })
+        nt.css.kw.SCALEY => .Some(.Size { x: 1.0, y: factor(args[0]), z: 1.0 })
+        nt.css.kw.SCALEZ => .Some(.Size { x: 1.0, y: 1.0, z: factor(args[0]) })
+        nt.css.kw.SCALE3D if n == 3 => .Some(.Size { x: factor(args[0]), y: factor(args[1]), z: factor(args[2]) })
+        nt.css.kw.ROTATE | nt.css.kw.ROTATEZ => .Some(.Turn { axis: [0.0, 0.0, 1.0], degrees: degrees(args[0]) })
+        nt.css.kw.ROTATEX => .Some(.Turn { axis: [1.0, 0.0, 0.0], degrees: degrees(args[0]) })
+        nt.css.kw.ROTATEY => .Some(.Turn { axis: [0.0, 1.0, 0.0], degrees: degrees(args[0]) })
+        nt.css.kw.ROTATE3D if n == 4 => .Some(.Turn { axis: [factor(args[0]), factor(args[1]), factor(args[2])], degrees: degrees(args[3]) })
+        nt.css.kw.SKEW => .Some(.Slant { x: degrees(args[0]), y: if n > 1 { degrees(args[1]) } else { 0.0 } })
+        nt.css.kw.SKEWX => .Some(.Slant { x: degrees(args[0]), y: 0.0 })
+        nt.css.kw.SKEWY => .Some(.Slant { x: 0.0, y: degrees(args[0]) })
+        nt.css.kw.PERSPECTIVE => .Some(.View { depth: if args[0] is .Kw(_) { 0.0 } else { std.num.max(amount_in(args[0]), 1.0) } })
+        nt.css.kw.MATRIX if n == 6 => {
+            let m = M4_IDENTITY
+            let at: [u64; 6] = [0, 4, 1, 5, 3, 7]
+            for i in 0..6u64 { m.m[at[i]] = amount_in(args[i]) }
+            .Some(.Matrix(m))
+        }
+        nt.css.kw.MATRIX3D if n == 16 => {
+            let m = M4_IDENTITY
+            for c in 0..4u64 { for r in 0..4u64 { m.m[r * 4 + c] = amount_in(args[c * 4 + r]) } }
+            .Some(.Matrix(m))
+        }
+        _ => .None
+    }
+}
+
+/// The matrix for a box of `w` by `h` px. `None` for a `calc()` that is more than a sum.
+priv fn Step.matrix(s: Step, w: f64, h: f64) -> Option<M4> {
+    let out = M4_IDENTITY
+    match s {
+        .Move { x, y, z } => {
+            out.m[3] = shift_in(x, w)?
+            out.m[7] = shift_in(y, h)?
+            out.m[11] = z
+        }
+        .Size { x, y, z } => {
+            out.m[0] = x
+            out.m[5] = y
+            out.m[10] = z
+        }
+        .Turn { axis, degrees } => {
+            let long = std.f64.sqrt(dot3(axis, axis))
+            if !(long > 0.0) { return .Some(out) }
+            let u = times3(axis, 1.0 / long)
+            let (x, y, z) = (u[0], u[1], u[2])
+            let (sin, c) = sin_cos_of(degrees)
+            let k = 1.0 - c
+            out = M4 { m: [
+                x * x * k + c, x * y * k - z * sin, x * z * k + y * sin, 0.0
+                x * y * k + z * sin, y * y * k + c, y * z * k - x * sin, 0.0
+                x * z * k - y * sin, y * z * k + x * sin, z * z * k + c, 0.0
+                0.0, 0.0, 0.0, 1.0
+            ] }
+        }
+        .Slant { x, y } => {
+            out.m[1] = std.f64.tan(x * std.f64.PI / 180.0)
+            out.m[4] = std.f64.tan(y * std.f64.PI / 180.0)
+        }
+        .View { depth } => { if depth > 0.0 { out.m[14] = -1.0 / depth } }
+        .Matrix(m) => { out = m }
+    }
+    .Some(out)
+}
+
+priv fn shift_in(v: nt.css.Value, whole: f64) -> Option<f64> {
+    if nt.css.kind_of(v) is .Percent | .LengthPercent && !(without_calc(v) is .Num { .. } | .List { .. }) { return .None }
+    match nt.css.fold_math(with_percent(v, whole)) {
+        .Num { value, .. } => .Some(value)
+        _ => .None
+    }
+}
+
+/// gfx::SinCosDegrees: exact for quarter turns.
+priv fn sin_cos_of(degrees: f64) -> (f64, f64) {
+    let d = std.f64.rem_euclid(degrees, 360.0)
+    if d == 0.0 { return (0.0, 1.0) }
+    if d == 90.0 { return (1.0, 0.0) }
+    if d == 180.0 { return (0.0, -1.0) }
+    if d == 270.0 { return (-1.0, 0.0) }
+    std.f64.sin_cos(d * std.f64.PI / 180.0)
+}
+
+/// The family of functions that mix with each other. 0 for those that only mix with themselves.
+priv fn family(name: u16) -> u8 {
+    match name {
+        nt.css.kw.TRANSLATE | nt.css.kw.TRANSLATEX | nt.css.kw.TRANSLATEY | nt.css.kw.TRANSLATEZ | nt.css.kw.TRANSLATE3D => 1
+        nt.css.kw.SCALE | nt.css.kw.SCALEX | nt.css.kw.SCALEY | nt.css.kw.SCALEZ | nt.css.kw.SCALE3D => 2
+        nt.css.kw.ROTATE | nt.css.kw.ROTATEX | nt.css.kw.ROTATEY | nt.css.kw.ROTATEZ | nt.css.kw.ROTATE3D => 3
+        _ => 0
+    }
+}
+priv fn is_deep(name: u16) -> bool {
+    name is nt.css.kw.TRANSLATEZ | nt.css.kw.TRANSLATE3D | nt.css.kw.SCALEZ | nt.css.kw.SCALE3D
+}
+
+/// The function that does nothing, of the same kind as `s`.
+priv fn Step.rest(s: Step) -> Step {
+    match s {
+        .Move { .. } => .Move { x: nt.css.Value.px(0.0), y: nt.css.Value.px(0.0), z: 0.0 }
+        .Size { .. } => .Size { x: 1.0, y: 1.0, z: 1.0 }
+        .Turn { axis, .. } => .Turn { axis, degrees: 0.0 }
+        .Slant { .. } => .Slant { x: 0.0, y: 0.0 }
+        .View { .. } => .View { depth: 0.0 }
+        .Matrix(_) => .Matrix(M4_IDENTITY)
+    }
+}
+
+priv fn mix_step(a: Step, b: Step, t: f64) -> Option<Step> {
+    match a {
+        .Move { x, y, z } => {
+            let .Move { x: x2, y: y2, z: z2 } = b else { return .None }
+            .Some(.Move { x: numbers(x, x2, t)?, y: numbers(y, y2, t)?, z: mix(z, z2, t) })
+        }
+        .Size { x, y, z } => {
+            let .Size { x: x2, y: y2, z: z2 } = b else { return .None }
+            .Some(.Size { x: mix(x, x2, t), y: mix(y, y2, t), z: mix(z, z2, t) })
+        }
+        .Turn { axis, degrees: d } => {
+            let .Turn { axis: other, degrees: e } = b else { return .None }
+            let (axis, degrees) = mix_turn(axis, d, other, e, t)
+            .Some(.Turn { axis, degrees })
+        }
+        .Slant { x, y } => {
+            let .Slant { x: x2, y: y2 } = b else { return .None }
+            .Some(.Slant { x: mix(x, x2, t), y: mix(y, y2, t) })
+        }
+        // Depths mix by what they do to the picture, which is one over them.
+        .View { depth } => {
+            let .View { depth: other } = b else { return .None }
+            .Some(.View { depth: one_over(mix(one_over(depth), one_over(other), t)) })
+        }
+        .Matrix(m) => {
+            let .Matrix(n) = b else { return .None }
+            .Some(.Matrix(mix_matrix(m, n, t)?))
+        }
+    }
+}
+
+/// 0 stands for no perspective, which is as good as infinitely far.
+priv fn one_over(x: f64) -> f64 { if x > 0.0 { 1.0 / x } else { 0.0 } }
+
+/// Rotation::Slerp: around one axis when both share it, or one does not turn at all.
+priv fn mix_turn(a: [f64; 3], d: f64, b: [f64; 3], e: f64, t: f64) -> ([f64; 3], f64) {
+    let la = std.f64.sqrt(dot3(a, a))
+    let lb = std.f64.sqrt(dot3(b, b))
+    let still_a = !(la > 0.0) || d == 0.0
+    let still_b = !(lb > 0.0) || e == 0.0
+    if still_a && still_b { return (if lb > 0.0 { b } else { [0.0, 0.0, 1.0] }, 0.0) }
+    if still_a { return (b, mix(0.0, e, t)) }
+    if still_b { return (a, mix(d, 0.0, t)) }
+    let cos = dot3(a, b) / (la * lb)
+    if std.f64.abs(std.f64.abs(cos) - 1.0) < 1.0e-4 { return (a, mix(d, if cos < 0.0 { -e } else { e }, t)) }
+    let q = slerp(turn_from(times3(a, 1.0 / la), d), turn_from(times3(b, 1.0 / lb), e), t)
+    let long = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
+    if !(long > 0.0) { return ([0.0, 0.0, 1.0], 0.0) }
+    let w = std.num.min(std.num.max(q[3], -1.0), 1.0)
+    ([q[0] / long, q[1] / long, q[2] / long], 2.0 * std.f64.acos(w) * 180.0 / std.f64.PI)
+}
+priv fn turn_from(axis: [f64; 3], degrees: f64) -> [f64; 4] {
+    let half = degrees * std.f64.PI / 360.0
+    let s = std.f64.sin(half)
+    [axis[0] * s, axis[1] * s, axis[2] * s, std.f64.cos(half)]
+}
+
+priv fn num_of(x: f64) -> nt.css.Value { nt.css.Value.num(x, .Number) }
+priv fn deg_of(x: f64) -> nt.css.Value { nt.css.Value.num(x, .Deg) }
+
+/// Writes a step under `name`, or under the general function when the two sides had different names.
+priv fn Step.value(move s: Step, name: u16, other: u16) -> nt.css.Value {
+    let same = name == other
+    let deep = is_deep(name) || is_deep(other)
+    match move s {
+        .Move { x, y, z } => {
+            if !same { return if deep { nt.css.Value.func(nt.css.kw.TRANSLATE3D, [move x, move y, nt.css.Value.px(z)]) } else { nt.css.Value.func(nt.css.kw.TRANSLATE, [move x, move y]) } }
+            match name {
+                nt.css.kw.TRANSLATEX => nt.css.Value.func(name, [move x])
+                nt.css.kw.TRANSLATEY => nt.css.Value.func(name, [move y])
+                nt.css.kw.TRANSLATEZ => nt.css.Value.func(name, [nt.css.Value.px(z)])
+                nt.css.kw.TRANSLATE3D => nt.css.Value.func(name, [move x, move y, nt.css.Value.px(z)])
+                _ => nt.css.Value.func(name, [move x, move y])
+            }
+        }
+        .Size { x, y, z } => {
+            if !same { return if deep { nt.css.Value.func(nt.css.kw.SCALE3D, [num_of(x), num_of(y), num_of(z)]) } else { nt.css.Value.func(nt.css.kw.SCALE, [num_of(x), num_of(y)]) } }
+            match name {
+                nt.css.kw.SCALEX => nt.css.Value.func(name, [num_of(x)])
+                nt.css.kw.SCALEY => nt.css.Value.func(name, [num_of(y)])
+                nt.css.kw.SCALEZ => nt.css.Value.func(name, [num_of(z)])
+                nt.css.kw.SCALE3D => nt.css.Value.func(name, [num_of(x), num_of(y), num_of(z)])
+                _ => nt.css.Value.func(name, [num_of(x), num_of(y)])
+            }
+        }
+        .Turn { axis, degrees } => {
+            if same && name != nt.css.kw.ROTATE3D { return nt.css.Value.func(name, [deg_of(degrees)]) }
+            nt.css.Value.func(nt.css.kw.ROTATE3D, [num_of(axis[0]), num_of(axis[1]), num_of(axis[2]), deg_of(degrees)])
+        }
+        .Slant { x, y } => match name {
+            nt.css.kw.SKEWX => nt.css.Value.func(name, [deg_of(x)])
+            nt.css.kw.SKEWY => nt.css.Value.func(name, [deg_of(y)])
+            _ => nt.css.Value.func(nt.css.kw.SKEW, [deg_of(x), deg_of(y)])
+        }
+        .View { depth } => nt.css.Value.func(nt.css.kw.PERSPECTIVE, [if depth > 0.0 { nt.css.Value.px(depth) } else { nt.css.Value.kw(nt.css.kw.NONE) }])
+        .Matrix(m) => matrix_value(m)
+    }
+}
+
+priv fn function_name(v: nt.css.Value) -> u16 {
+    match v {
+        .Func { name, .. } => name.raw
+        _ => 0
+    }
+}
+priv fn as_step(v: nt.css.Value) -> Option<Step> {
+    match v {
+        .Func { name, args } => step_of(name.raw, args)
+        _ => .None
+    }
+}
+
+/// TransformOperations::Blend.
+priv fn transforms(a: nt.css.Value, b: nt.css.Value, t: f64) -> Option<nt.css.Value> {
+    if a == b { return .Some(a.clone()) }
+    let xs = functions(a)
+    let ys = functions(b)
+    let shorter = std.num.min(xs.len(), ys.len())
+    let longer = std.num.max(xs.len(), ys.len())
+    let alike: u64 = 0
+    while alike < shorter {
+        let p = function_name(xs[alike])
+        let q = function_name(ys[alike])
+        if p != q && (family(p) == 0 || family(p) != family(q)) { break }
+        alike += 1
+    }
+    // A shorter list that matches so far goes on with functions that do nothing.
+    if alike == shorter { alike = longer }
+    let out: Vec<nt.css.Value> = []
+    for i in 0..alike {
+        let x: Option<Step> = if i < xs.len() { .Some(as_step(xs[i])?) } else { .None }
+        let y: Option<Step> = if i < ys.len() { .Some(as_step(ys[i])?) } else { .None }
+        let p = if i < xs.len() { function_name(xs[i]) } else { function_name(ys[i]) }
+        let q = if i < ys.len() { function_name(ys[i]) } else { p }
+        let mixed = if x is .Some(from) {
+            if y is .Some(to) { mix_step(from, to, t)? } else { mix_step(from, from.rest(), t)? }
+        } else if y is .Some(to) { mix_step(to.rest(), to, t)? } else { return .None }
+        out.push(mixed.value(p, q))
+    }
+    if alike < longer {
+        let mixed = mix_matrix(remaining(xs, alike, 0.0, 0.0)?, remaining(ys, alike, 0.0, 0.0)?, t)?
+        if percent_shift(xs, ys, alike, t)? is .Some((right, down)) {
+            // Percentages wait for the size of the box. Without depth, shifting comes first and mixes by itself.
+            if !mixed.is_flat() { return .None }
+            let x = as_calc(nt.css.add(nt.css.Value.num(right, .Percent), nt.css.Value.px(mixed.m[3])))
+            let y = as_calc(nt.css.add(nt.css.Value.num(down, .Percent), nt.css.Value.px(mixed.m[7])))
+            out.push(nt.css.Value.func(nt.css.kw.TRANSLATE, [move x, move y]))
+            mixed.m[3] = 0.0
+            mixed.m[7] = 0.0
+        }
+        out.push(matrix_value(mixed))
+    }
+    .Some(spaces(move out))
+}
+
+/// The matrix of the functions from `at` on.
+priv fn remaining(list: [nt.css.Value], at: u64, w: f64, h: f64) -> Option<M4> {
+    let out = M4_IDENTITY
+    for i in at..list.len() { out = out.by(as_step(list[i])?.matrix(w, h)?) }
+    .Some(out)
+}
+
+/// How far the mix shifts in percent of the width and of the height, if percentages matter from
+/// `alike` on. The outer `None` stands for a shift that turns one into the other.
+priv fn percent_shift(xs: [nt.css.Value], ys: [nt.css.Value], alike: u64, t: f64) -> Option<Option<(f64, f64)>> {
+    let shift: [f64; 2] = [0.0, 0.0]
+    let any = false
+    for (list, k) in [(xs, 1.0 - t), (ys, t)] {
+        let still = remaining(list, alike, 0.0, 0.0)?
+        for axis in 0..2u64 {
+            let moved = remaining(list, alike, if axis == 0 { 100.0 } else { 0.0 }, if axis == 0 { 0.0 } else { 100.0 })?
+            let along = moved.m[3 + 4 * axis] - still.m[3 + 4 * axis]
+            let across = moved.m[7 - 4 * axis] - still.m[7 - 4 * axis]
+            if std.f64.abs(across) > 1.0e-9 { return .None }
+            if along != 0.0 { any = true }
+            shift[axis] += along * k
+        }
+    }
+    .Some(if any { .Some((shift[0], shift[1])) } else { .None })
+}
+
+// The properties of their own
+
+priv fn shift_at(v: nt.css.Value, i: u64) -> nt.css.Value {
+    if v.is_kw(nt.css.kw.NONE) || i >= part_len(v) { nt.css.Value.px(0.0) } else { part_at(v, i) }
+}
+priv fn translates(a: nt.css.Value, b: nt.css.Value, t: f64) -> Option<nt.css.Value> {
+    let out: Vec<nt.css.Value> = []
+    for i in 0..3u64 { out.push(numbers(shift_at(a, i), shift_at(b, i), t)?) }
+    if out[2] == nt.css.Value.px(0.0) {
+        out.truncate(2)
+        if out[1] == nt.css.Value.px(0.0) { out.truncate(1) }
+    }
+    .Some(spaces(move out))
+}
+
+/// Up to three factors, with `scale: 2` meaning 2 both ways and `rest` in depth.
+priv fn three(v: nt.css.Value, rest: f64) -> [f64; 3] {
+    if v.is_kw(nt.css.kw.NONE) { return [rest; 3] }
+    let n = part_len(v)
+    [factor(part_at(v, 0)), factor(part_at(v, if n > 1 { 1 } else { 0 })), if n > 2 { factor(part_at(v, 2)) } else { rest }]
+}
+priv fn scale_value(x: f64, y: f64, z: f64) -> nt.css.Value {
+    let out: Vec<nt.css.Value> = [num_of(x)]
+    if x != y || z != 1.0 { out.push(num_of(y)) }
+    if z != 1.0 { out.push(num_of(z)) }
+    spaces(move out)
+}
+priv fn scales(a: nt.css.Value, b: nt.css.Value, t: f64) -> Option<nt.css.Value> {
+    let x = three(a, 1.0)
+    let y = three(b, 1.0)
+    .Some(scale_value(mix(x[0], y[0], t), mix(x[1], y[1], t), mix(x[2], y[2], t)))
+}
+
+/// `45deg`, `x 45deg` or `1 0 0 45deg`, with the angle first or last.
+priv fn turn_parts(v: nt.css.Value) -> ([f64; 3], f64) {
+    let axis: [f64; 3] = [0.0, 0.0, 1.0]
+    let angle: f64 = 0.0
+    if v.is_kw(nt.css.kw.NONE) { return (axis, angle) }
+    let seen: u64 = 0
+    for i in 0..part_len(v) {
+        match nt.css.fold_math(part_at(v, i)) {
+            .Kw(k) => { axis = [if k.raw == nt.css.kw.X { 1.0 } else { 0.0 }, if k.raw == nt.css.kw.Y { 1.0 } else { 0.0 }, if k.raw == nt.css.kw.Z { 1.0 } else { 0.0 }] }
+            .Num { value, unit } => {
+                if unit is .Number | .Integer && part_len(v) > 1 {
+                    if seen < 3 { axis[seen] = value }
+                    seen += 1
+                } else { angle = value * unit.scale() }
+            }
+            _ => { }
+        }
+    }
+    (axis, angle)
+}
+priv fn rotates(a: nt.css.Value, b: nt.css.Value, t: f64) -> Option<nt.css.Value> {
+    let (p, d) = turn_parts(a)
+    let (q, e) = turn_parts(b)
+    let (axis, angle) = mix_turn(p, d, q, e, t)
+    let (x, y, z) = (axis[0], axis[1], axis[2])
+    if x == 0.0 && y == 0.0 { return .Some(deg_of(if z < 0.0 { -angle } else { angle })) }
+    if y == 0.0 && z == 0.0 && x > 0.0 { return .Some(.List { sep: .Space, items: [nt.css.Value.kw(nt.css.kw.X), deg_of(angle)] }) }
+    if x == 0.0 && z == 0.0 && y > 0.0 { return .Some(.List { sep: .Space, items: [nt.css.Value.kw(nt.css.kw.Y), deg_of(angle)] }) }
+    .Some(.List { sep: .Space, items: [num_of(x), num_of(y), num_of(z), deg_of(angle)] })
+}
