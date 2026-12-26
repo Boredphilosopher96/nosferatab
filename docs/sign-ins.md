@@ -242,8 +242,29 @@ door, then load anything of a page.
   and `tools/check-sandbox.py` checks them from outside.
 - `compare --reference chromium` starts a program, so it runs without the sandbox and says so.
 - **Two ways it could fail to hold**, which tests must cover: a system service that does work on our behalf, and a descriptor that was open before the door closed.
-- macOS first translates the rules, which takes milliseconds: a first version added 13 ms to a blank page on GitHub's virtual
-  Mac. So a thread translates them while V8 starts, and the process enters the sandbox just before its first page.
+- `capture` gets it too. It runs a page's scripts and decoders like the server does, so a hostile page could take over
+  either. `--no-sandbox` is there for pages of one's own.
+- A process that was started inside another sandbox can't enter a second one. It says so and loads nothing without `--no-sandbox`.
+
+### How does it cost less than a millisecond?
+
+macOS starts an interpreter to translate the rules, and that took 6 to 8 ms of each start on an M1 Max, more than a third
+of what a blank page takes. The first idea was a thread that translates while V8 starts. It hid some of the time where a
+core was free, and none on a busy machine, which is where agents run.
+
+The question behind it: what of this work is the same every time? The rules, once the folders of the run are taken out of
+them. So there are two parts now:
+
+1. **Rules without folders, translated once.** The result is a file in our own folder, named by a hash of the rules and of
+   the build of macOS, so an update of either makes a new one. Chromium passes translated rules between its processes in
+   the same way (`sandbox/mac/seatbelt.cc`).
+2. **Folders as grants.** Before the door closes, the process gets a token for each folder of this run (`sandbox_extension_issue_file`).
+   Inside, it hands them in, and the rules say what a grant of that kind opens.
+
+Keeping a result always asks for two answers. *Who could change it?* Nobody from inside: the folder is closed to pages, also
+when they may read the folder around it. Another program of the same user could, but it could change our program as well.
+*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, the rules are translated again.
+There is no way around the sandbox: when that fails too, nothing is loaded.
 
 **So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's
 memory. Against machine code in the page's process it only holds together with the sandbox, which has to close
@@ -284,7 +305,7 @@ Said plainly, so that nobody relies on it:
 | `vault` commands, Keychain | Built |
 | `fill` with a secret, `sign_in` | Next |
 | Profiles | |
-| Sandbox | Written, not yet run on a Mac |
+| Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | |
 | Asking the person, hardened runtime | Before anyone stores a real password |
 | `--in-page` | |

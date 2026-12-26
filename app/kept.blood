@@ -9,6 +9,11 @@ priv const KEEPER_URL: str = "keeper:"
 /// A stand-in that went into a page, and the places where it stands for a password.
 priv struct Issued { text: str, origins: Vec<str> }
 
+/// Something that the keeper has not answered. Each browser context is a client with request numbers of
+/// its own, so the keeper gets a number that is unique among all.
+@derive(Copy, Eq)
+priv struct Pending { number: u32, client: u32, id: nt.net.RequestId }
+
 priv struct Kept {
     line: nt.guard.Line
     out: std.bytes.Bytes
@@ -17,26 +22,49 @@ priv struct Kept {
     room: Vec<u8>
     issued: Vec<Issued>
     /// Questions and requests that the keeper has not answered.
-    asked: Vec<u32>
-    away: Vec<u32>
-    /// Answers for the next poll.
-    ready: Vec<nt.net.Event>
+    asked: Vec<Pending>
+    away: Vec<Pending>
+    last_number: u32
+    /// Answers for the next poll of each client.
+    ready: Vec<Ready>
     /// Why there is no keeper any more.
     gone: Option<nt.vault.Refusal>
 }
 
+priv struct Ready { client: u32, event: nt.net.Event }
+
 priv struct KeptSlot { kept: Box<Kept> }
 priv const KEPT_KEY: std.hot.BoxKey<KeptSlot> = std.hot.box_key<KeptSlot>()
 
-/// Names the page side's end of one keeper.
+/// Names the page side's end of one keeper, or says that there is none.
 @derive(Copy)
 struct KeptRef { priv raw: u64 }
 
 fn KeptRef.open(line: nt.guard.Line) -> KeptRef {
-    KeptRef { raw: std.hot.box_new(KeptSlot { kept: Box.new(Kept { line, out: std.bytes.Bytes.new(), sent: 0, frames: nt.vault.Frames.new(), room: Vec.filled<u8>(READ_ROOM, 0), issued: [], asked: [], away: [], ready: [], gone: .None }) }) }
+    KeptRef { raw: std.hot.box_new(KeptSlot { kept: Box.new(Kept { line, out: std.bytes.Bytes.new(), sent: 0, frames: nt.vault.Frames.new(), room: Vec.filled<u8>(READ_ROOM, 0), issued: [], asked: [], away: [], last_number: 0, ready: [], gone: .None }) }) }
 }
+/// For a browser without passwords and profile.
+fn KeptRef.none() -> KeptRef { KeptRef { raw: 0 } }
+fn KeptRef.of(raw: u64) -> KeptRef { KeptRef { raw } }
+fn KeptRef.raw(k: KeptRef) -> u64 { k.raw }
+
+/// Whether somebody has an answer waiting that another client's poll brought along.
+fn KeptRef.has_news(k: KeptRef) -> bool { k.raw != 0 && (k.with({ mut s => !s.ready.is_empty() }) ?? false) }
+
+/// Ends what a client still has under way.
+fn KeptRef.leave(k: KeptRef, client: u32) needs { nt.guard.Native } {
+    if k.raw == 0 { return }
+    let _ = k.with() { mut s =>
+        for a in [a for a in s.away if a.client == client] { s.say(.Cancel { id: a.number }, []) }
+        s.away.retain({ a => a.client != client })
+        s.asked.retain({ a => a.client != client })
+        s.ready.retain({ r => r.client != client })
+    }
+}
+
 /// Closes the line too, which ends the keeper.
 fn KeptRef.close(k: KeptRef) needs { nt.guard.Native } {
+    if k.raw == 0 { return }
     let _ = k.with({ mut s => if s.gone.is_none() { s.line.close() } })
     let _ = std.hot.try_box_drop<KeptSlot>(k.raw)
 }
@@ -58,34 +86,36 @@ priv fn KeptRef.with<R>(k: KeptRef, f: (mut Kept) -> R from { f }) -> Option<R> 
 /// More stand-ins than this at once are forgotten, oldest first, as they are at the keeper.
 priv const MAX_ISSUED: u64 = 64
 
-/// `network` is what becomes readable when the network below has news.
-layer WithKeeper(k: KeptRef, network: i32): nt.net.Fetcher needs { nt.net.Fetcher, nt.guard.Native } {
+/// `network` is what becomes readable when the network below has news. Without a keeper everything goes to
+/// the network. That is decided here and not where layers are chosen, or the whole driver would be compiled twice.
+layer WithKeeper(k: KeptRef, client: u32, network: i32): nt.net.Fetcher needs { nt.net.Fetcher, nt.guard.Native } {
     fn start(move request: nt.net.Request) {
-        let mine = k.with({ mut s => s.is_for_keeper(request) }) ?? false
+        let mine = k.raw != 0 && (k.with({ mut s => s.is_for_keeper(request) }) ?? false)
         if !mine {
             nt.net.Fetcher.start(move request)
             return
         }
-        let _ = k.with({ mut s => s.hand_over(request) })
+        let _ = k.with({ mut s => s.hand_over(client, request) })
     }
     /// For requests that a script waits for. They go past the keeper, so a stand-in in one stays a stand-in.
-    fn token() -> u64 { nt.net.Fetcher.token() }
+    fn token() -> (u64, u32) { nt.net.Fetcher.token() }
     /// Web sockets go past the keeper, so a stand-in in one stays a stand-in.
     fn send(id: nt.net.RequestId, bytes: [u8]) { nt.net.Fetcher.send(id, bytes) }
     fn cancel(id: nt.net.RequestId) {
-        let mine = k.with() { mut s =>
-            let known = s.away.any({ a => a == id.raw })
-            if known {
-                s.away.retain({ a => a != id.raw })
-                s.say(.Cancel { id: id.raw }, [])
+        let mine = k.raw != 0 && (k.with() { mut s =>
+            let found: Option<Pending> = .None
+            for a in s.away { if a.client == client && a.id == id { found = .Some(a) } }
+            if found is .Some(p) {
+                s.away.retain({ a => a.number != p.number })
+                s.say(.Cancel { id: p.number }, [])
             }
-            known
-        } ?? false
+            found.is_some()
+        } ?? false)
         if !mine { nt.net.Fetcher.cancel(id) }
     }
     fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
         let before = out.len()
-        let busy = k.with({ mut s => s.take(mut out) }) ?? false
+        let busy = k.raw != 0 && (k.with({ mut s => s.take(client, mut out) }) ?? false)
         if !busy {
             nt.net.Fetcher.poll(if out.len() > before { 0 } else { wait_ns }, mut out)
             return
@@ -94,7 +124,7 @@ layer WithKeeper(k: KeptRef, network: i32): nt.net.Fetcher needs { nt.net.Fetche
         if out.len() > before || wait_ns == 0 { return }
         let _ = k.with() { mut s =>
             s.line.wait(network, s.out.len() > 0, .Some((wait_ns + 999_999) / 1_000_000))
-            s.take(mut out)
+            s.take(client, mut out)
         }
         nt.net.Fetcher.poll(0, mut out)
     }
@@ -114,15 +144,17 @@ priv fn Kept.is_for_keeper(s: Kept, r: nt.net.Request) -> bool {
     false
 }
 
-priv fn Kept.hand_over(mut s: Kept, r: nt.net.Request) needs { nt.guard.Native } {
-    let id = r.id.raw
+priv fn Kept.hand_over(mut s: Kept, client: u32, r: nt.net.Request) needs { nt.guard.Native } {
+    s.last_number += 1
+    let id = s.last_number
+    let pending = Pending { number: id, client, id: r.id }
     if r.url == KEEPER_URL {
-        s.asked.push(id)
+        s.asked.push(pending)
         if s.gone.is_some() { s.answer_all() } else { s.say(.Ask { id }, r.body) }
         return
     }
     if !nt.vault.fits(r.body) {
-        s.ready.push(.Failed { id: r.id, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: "a request with a password is larger than 64 MB" })
+        s.ready.push(Ready { client, event: .Failed { id: r.id, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: "a request with a password is larger than 64 MB" } })
         return
     }
     let headers: Vec<str> = []
@@ -130,7 +162,7 @@ priv fn Kept.hand_over(mut s: Kept, r: nt.net.Request) needs { nt.guard.Native }
         headers.push(h.name.clone())
         headers.push(h.value.clone())
     }
-    s.away.push(id)
+    s.away.push(pending)
     if s.gone.is_some() { s.answer_all() } else { s.say(.Send { id, url: r.url.clone(), method: r.method.clone(), headers: move headers, any_certificate: r.any_certificate }, r.body) }
 }
 
@@ -155,8 +187,8 @@ priv fn Kept.flush(mut s: Kept) needs { nt.guard.Native } {
     }
 }
 
-/// Moves what the keeper said to `out`. Answers whether it still owes something.
-priv fn Kept.take(mut s: Kept, mut out: Vec<nt.net.Event>) -> bool needs { nt.guard.Native } {
+/// Moves what the keeper said to a client to `out`. Answers whether it still owes that client something.
+priv fn Kept.take(mut s: Kept, client: u32, mut out: Vec<nt.net.Event>) -> bool needs { nt.guard.Native } {
     if s.gone.is_none() {
         s.flush()
         let ended = false
@@ -181,31 +213,38 @@ priv fn Kept.take(mut s: Kept, mut out: Vec<nt.net.Event>) -> bool needs { nt.gu
             s.answer_all()
         }
     }
-    for e in move std.mem.take(mut s.ready) { out.push(move e) }
-    !s.asked.is_empty() || !s.away.is_empty()
+    for r in move std.mem.take(mut s.ready) { if r.client == client { out.push(move r.event) } else { s.ready.push(move r) } }
+    s.asked.any({ a => a.client == client }) || s.away.any({ a => a.client == client })
 }
 
 /// Tells everyone who waits that there is no keeper.
 priv fn Kept.answer_all(mut s: Kept) {
     let .Some(why) = s.gone.clone() else { return }
-    for id in std.mem.take(mut s.asked) { s.reply(id, std.bytes.of_str(std.json.encode(nt.vault.Reply.Refused { refusal: why.clone() }))) }
-    for id in std.mem.take(mut s.away) { s.ready.push(.Failed { id: nt.net.RequestId { raw: id }, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: why.message.clone() }) }
+    for a in std.mem.take(mut s.asked) { s.reply(a, std.bytes.of_str(std.json.encode(nt.vault.Reply.Refused { refusal: why.clone() }))) }
+    for a in std.mem.take(mut s.away) { s.ready.push(Ready { client: a.client, event: .Failed { id: a.id, reason: "net::ERR_BLOCKED_BY_CLIENT", detail: why.message.clone() } }) }
 }
 
-priv fn Kept.reply(mut s: Kept, raw: u32, move json: Vec<u8>) {
-    let id = nt.net.RequestId { raw }
+priv fn Kept.reply(mut s: Kept, to: Pending, move json: Vec<u8>) {
+    let id = to.id
     let n = json.len()
-    s.ready.push(.Response { id, status: 200, reason: "", http: 0, remote: "", headers: [], size: 0, timing: nt.net.Timing.none() })
-    s.ready.push(.Data { id, bytes: move json })
-    s.ready.push(.Finished { id, timing: nt.net.Timing.none(), received: n })
+    s.tell(to, .Response { id, status: 200, reason: "", http: 0, remote: "", headers: [], size: 0, timing: nt.net.Timing.none() })
+    s.tell(to, .Data { id, bytes: move json })
+    s.tell(to, .Finished { id, timing: nt.net.Timing.none(), received: n })
+}
+
+priv fn Kept.tell(mut s: Kept, to: Pending, move event: nt.net.Event) { s.ready.push(Ready { client: to.client, event: move event }) }
+
+/// Takes the one with this number out of a list.
+priv fn take_pending(mut list: Vec<Pending>, number: u32) -> Option<Pending> {
+    for i in 0..list.len() { if list[i].number == number { return (try list.remove(i)).ok() } }
+    .None
 }
 
 priv fn Kept.hear(mut s: Kept, word: nt.vault.KeeperWord, move raw: Vec<u8>) {
     match word {
         .Closed { refusal } => { s.gone = .Some(refusal.clone()) }
         .Told { id } => {
-            if !s.asked.any({ a => a == id }) { return }
-            s.asked.retain({ a => a != id })
+            let .Some(to) = take_pending(mut s.asked, id) else { return }
             let reply: Result<nt.vault.Reply, std.json.Bad> = try std.json.decode<nt.vault.Reply>(std.text.from_utf8_lossy(raw))
             if move reply is .Ok(.Issued { text, origins }) {
                 if !origins.is_empty() {
@@ -213,28 +252,25 @@ priv fn Kept.hear(mut s: Kept, word: nt.vault.KeeperWord, move raw: Vec<u8>) {
                     s.issued.push(Issued { text, origins })
                 }
             }
-            s.reply(id, move raw)
+            s.reply(to, move raw)
         }
         .Answer { id, status, reason, http, remote, headers, timing: t, size, received } => {
-            if !s.away.any({ a => a == id }) { return }
-            s.away.retain({ a => a != id })
+            let .Some(to) = take_pending(mut s.away, id) else { return }
             let list: Vec<nt.net.Header> = []
             let i: u64 = 0
             while i + 1 < headers.len() {
                 list.push(nt.net.Header { name: headers[i].clone(), value: headers[i + 1].clone() })
                 i += 2
             }
-            let number = nt.net.RequestId { raw: id }
             let timing = nt.net.Timing.none()
             if t.len() == 6 { timing = nt.net.Timing { dns: t[0], connect: t[1], tls: t[2], send: t[3], first_byte: t[4], finished: t[5] } }
-            s.ready.push(.Response { id: number, status, reason: reason.clone(), http, remote: remote.clone(), headers: move list, size, timing })
-            if !raw.is_empty() { s.ready.push(.Data { id: number, bytes: move raw }) }
-            s.ready.push(.Finished { id: number, timing, received })
+            s.tell(to, .Response { id: to.id, status, reason: reason.clone(), http, remote: remote.clone(), headers: move list, size, timing })
+            if !raw.is_empty() { s.tell(to, .Data { id: to.id, bytes: move raw }) }
+            s.tell(to, .Finished { id: to.id, timing, received })
         }
         .Failed { id, reason, detail } => {
-            if !s.away.any({ a => a == id }) { return }
-            s.away.retain({ a => a != id })
-            s.ready.push(.Failed { id: nt.net.RequestId { raw: id }, reason: reason.clone(), detail: detail.clone() })
+            let .Some(to) = take_pending(mut s.away, id) else { return }
+            s.tell(to, .Failed { id: to.id, reason: reason.clone(), detail: detail.clone() })
         }
     }
 }
