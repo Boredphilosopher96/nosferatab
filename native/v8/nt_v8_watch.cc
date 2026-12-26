@@ -1,5 +1,7 @@
 // One thread that notices scripts without an end. It costs a script two plain writes, and sleeps
 // while nothing runs.
+#include <pthread.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -113,4 +115,23 @@ void nt_watch_remove(nt_v8_rt *rt) {
 extern "C" {
 void nt_v8_limit(nt_v8_rt *rt, uint32_t ms) { rt->watch.limit_ms.store(ms, std::memory_order_relaxed); }
 void nt_v8_hold(nt_v8_rt *rt, int32_t on) { rt->watch.held.store(on != 0, std::memory_order_relaxed); }
+}
+
+uintptr_t nt_stack_floor() {
+  static thread_local uintptr_t floor = 0;
+  if (floor) return floor;
+  uintptr_t end = 0;
+  size_t size = 0;
+#if defined(__APPLE__)
+  size = pthread_get_stacksize_np(pthread_self());
+  end = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pthread_self())) - size;
+#else
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void *at = nullptr;
+    if (pthread_attr_getstack(&attr, &at, &size) == 0) end = reinterpret_cast<uintptr_t>(at);
+    pthread_attr_destroy(&attr);
+  }
+#endif
+  return floor = end + std::min<size_t>(size / 4, 1024 * 1024);
 }

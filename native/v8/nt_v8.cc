@@ -4050,6 +4050,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   v8__Platform__NotifyIsolateShutdown(g_platform, rt->iso);
   delete recorder;
   rt->iso = nullptr;
+  rt->stack_limit = 0;
   g_isolates--;
 }
 

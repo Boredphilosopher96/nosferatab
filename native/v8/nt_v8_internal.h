@@ -385,6 +385,7 @@ struct nt_v8_rt {
   // The getter of `Event.isTrusted`, which every kind of event has as its own.
   v8::Global<v8::FunctionTemplate> trusted;
   std::deque<Known> known;     // the most recent last
+  uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
   v8::Isolate *iso = nullptr;  // starts with the first operation that needs it
   uint64_t heap_limit = 0;
@@ -483,11 +484,37 @@ bool nt_recording();
 v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
 void nt_count_code(const v8::ScriptCompiler::CachedData *code);
 
+// Where scripts of this thread have to stop, so that a host call at the very end still has stack.
+uintptr_t nt_stack_floor();
+
+// Gives scripts as much stack as Chromium's from where they are entered. V8 measures from where the
+// isolate was made, so our own frames would count as the page's: an event that a host call sends stands
+// on top of that call and all of its callers.
+struct Room {
+  static constexpr uintptr_t kScripts = 984 * 1024, kSlack = 128 * 1024;
+  nt_v8_rt *rt;
+  uintptr_t outer = 0;
+  explicit Room(nt_v8_rt *r) : rt(r) {
+    auto here = reinterpret_cast<uintptr_t>(this);
+    auto limit = std::max(here - kScripts, nt_stack_floor()), now = rt->stack_limit;
+    if (now && limit <= now + (rt->watch.depth ? 0 : kSlack) && now <= limit + kSlack) return;
+    if (rt->watch.depth && limit > now) return;
+    if (rt->watch.depth) outer = now;
+    set(limit);
+  }
+  ~Room() { if (outer) set(outer); }
+  Room(const Room &) = delete;
+
+ private:
+  void set(uintptr_t limit) { rt->iso->SetStackLimit(rt->stack_limit = limit); }
+};
+
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
   nt_v8_rt *rt;
-  explicit Enter(nt_v8_rt *r) : isolate(nt_awake(r)), handles(r->iso), rt(r) {
+  Room room;
+  explicit Enter(nt_v8_rt *r) : isolate(nt_awake(r)), handles(r->iso), rt(r), room(r) {
     rt->loan = {};
     if (rt->watch.depth++) return;
     turn();
