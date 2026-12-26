@@ -2665,7 +2665,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
     }
     Local<v8::FunctionTemplate> f = member_template(rt, *m, t, is_window);
     // Scripts can't replace what tells where a page is.
-    bool is_fixed = is_location || (m->name == "location" && !is_window);
+    bool is_fixed = is_location || (tells_place(*m) && k.name == "Document");
     if (m->kind == NT_V8_METHOD) {
       if (is_fixed) t->InstanceTemplate()->Set(key, f, static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete)); else holder->Set(key, f);
       continue;
