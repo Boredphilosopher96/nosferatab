@@ -1,0 +1,481 @@
+/// XPath 1.0, written in JavaScript: `document.evaluate`, `XPathEvaluator`, `XPathExpression` and
+/// `XPathResult`. After https://www.w3.org/TR/1999/REC-xpath-19991116/ and Blink's core/xml, also where
+/// Blink differs, as in the order of results that need not be sorted.
+namespace nt.script
+
+pub const XPATH_SETUP: str = r#"inside => {
+  const secret = {};
+  const version = inside.__version.bind(inside);
+  const byName = Document.prototype.getElementsByTagName, byNameInside = Element.prototype.getElementsByTagName;
+  const ELEMENT = 1, ATTRIBUTE = 2, TEXT = 3, CDATA = 4, INSTRUCTION = 7, COMMENT = 8, DOCUMENT = 9;
+  const HTML = 'http://www.w3.org/1999/xhtml', XML = 'http://www.w3.org/XML/1998/namespace', XMLNS = 'http://www.w3.org/2000/xmlns/';
+
+  // Tokens. A name or `*` after a value is an operator.
+  const TOKEN = /[ \t\r\n]*(?:(\d+(?:\.\d*)?|\.\d+)|("[^"]*"|'[^']*')|(\/\/|::|!=|<=|>=|\.\.|[()[\].@,/|+\-=<>*$])|([\p{L}_][\p{L}\p{N}_.\-\u00b7]*(?::(?!:)(?:\*|[\p{L}_][\p{L}\p{N}_.\-\u00b7]*))?))/uy;
+  const NODE_TYPES = ['node', 'text', 'comment', 'processing-instruction'];
+  const tokens = text => {
+    const out = [];
+    let at = 0, last = null;
+    const end = text.search(/[ \t\r\n]*$/);
+    while (at < end) {
+      TOKEN.lastIndex = at;
+      const m = TOKEN.exec(text);
+      if (!m) throw null;
+      at = TOKEN.lastIndex;
+      const [, number, literal, sign, name] = m;
+      const isOperator = last && !(last.kind === 'op' || last.kind === 'sign' && ['@', '::', '(', '[', ',', '/', '//', '$'].includes(last.text));
+      if (number) last = { kind: 'number', text: number };
+      else if (literal) last = { kind: 'literal', text: literal.slice(1, -1) };
+      else if (name && isOperator) {
+        if (!['and', 'or', 'mod', 'div'].includes(name)) throw null;
+        last = { kind: 'op', text: name };
+      } else if (name) last = { kind: 'name', text: name };
+      else if (sign === '*') last = isOperator ? { kind: 'op', text: '*' } : { kind: 'name', text: '*' };
+      else last = { kind: ['|', '+', '-', '=', '!=', '<', '<=', '>', '>='].includes(sign) ? 'op' : 'sign', text: sign };
+      out.push(last);
+    }
+    return out;
+  };
+
+  // Values: a number, a string, a boolean or an array of nodes. `isSorted` on an array says that it is in
+  // the order of the document.
+  const parentOf = n => n.nodeType === ATTRIBUTE ? n.ownerElement : n.parentNode;
+  const rootOf = n => { for (let p; (p = parentOf(n)); ) n = p; return n; };
+  // An attribute comes behind its element and before what is inside.
+  const isBefore = (a, b) => {
+    const x = a.nodeType === ATTRIBUTE ? a.ownerElement : a, y = b.nodeType === ATTRIBUTE ? b.ownerElement : b;
+    if (x !== y) return (x.compareDocumentPosition(y) & 4) !== 0;
+    if (x === a || y === b) return x === a;
+    const all = Array.from(x.attributes);
+    return all.indexOf(a) < all.indexOf(b);
+  };
+  const sorted = nodes => {
+    if (nodes.isSorted || nodes.length < 2) return nodes;
+    let isDone = true;
+    for (let i = 1; i < nodes.length && isDone; i++) isDone = isBefore(nodes[i - 1], nodes[i]);
+    if (!isDone) nodes.sort((a, b) => a === b ? 0 : isBefore(a, b) ? -1 : 1);
+    nodes.isSorted = true;
+    return nodes;
+  };
+  const textOf = n => n.nodeType === DOCUMENT ? n.documentElement?.textContent ?? '' : n.nodeType === ATTRIBUTE ? n.value : n.textContent ?? '';
+  const NUMBER = /^[ \t\r\n]*-?(?:\d+(?:\.\d*)?|\.\d+)[ \t\r\n]*$/;
+  const toNumber = v => {
+    if (typeof v === 'number') return v;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    const s = toText(v);
+    return NUMBER.test(s) ? Number(s) : NaN;
+  };
+  // Six digits, as WTF::String::Number() writes a double.
+  const toText = v => {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'boolean') return String(v);
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v) || v === 0) return String(v);
+      const [digits, power] = v.toPrecision(6).split('e');
+      return (digits.includes('.') ? digits.replace(/\.?0+$/, '') : digits) + (power ? 'e' + power : '');
+    }
+    return v.length ? textOf(sorted(v)[0]) : '';
+  };
+  const toBoolean = v => Array.isArray(v) ? v.length > 0 : typeof v === 'string' ? v !== '' : typeof v === 'number' ? v === v && v !== 0 : v;
+  const isSame = (op, a, b) => op === '=' ? a === b : a !== b;
+  const isOrdered = (op, a, b) => op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b;
+  const compare = (op, a, b) => {
+    const isEquality = op === '=' || op === '!=';
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (typeof a === 'boolean' || typeof b === 'boolean') return isEquality ? isSame(op, toBoolean(a), toBoolean(b)) : isOrdered(op, toNumber(toBoolean(a)), toNumber(toBoolean(b)));
+      const left = Array.isArray(a) ? a.map(textOf) : [a], right = Array.isArray(b) ? b.map(textOf) : [b];
+      const asNumbers = !isEquality || typeof a === 'number' || typeof b === 'number';
+      return left.some(x => right.some(y => asNumbers ? isEquality ? isSame(op, toNumber(x), toNumber(y)) : isOrdered(op, toNumber(x), toNumber(y)) : isSame(op, x, y)));
+    }
+    if (!isEquality) return isOrdered(op, toNumber(a), toNumber(b));
+    if (typeof a === 'boolean' || typeof b === 'boolean') return isSame(op, toBoolean(a), toBoolean(b));
+    if (typeof a === 'number' || typeof b === 'number') return isSame(op, toNumber(a), toNumber(b));
+    return isSame(op, a, b);
+  };
+  const WRONG_TYPE = {};
+  const nodesOf = v => { if (!Array.isArray(v)) throw WRONG_TYPE; return v; };
+
+  // Functions, with the least and most arguments
+  const squeeze = s => s.replace(/[ \t\r\n]+/g, ' ').replace(/^ | $/g, '');
+  const named = pick => [0, 1, (c, v) => { const n = v === undefined ? c.node : sorted(nodesOf(v))[0]; return n ? pick(n) : ''; }];
+  const FUNCTIONS = {
+    last: [0, 0, c => c.size],
+    position: [0, 0, c => c.at],
+    count: [1, 1, (c, v) => nodesOf(v).length],
+    id: [1, 1, (c, v) => {
+      const d = c.node.ownerDocument ?? c.node, out = new Set();
+      for (const id of (Array.isArray(v) ? v.map(textOf).join(' ') : toText(v)).split(/[ \t\r\n]+/)) { const e = id && d.getElementById(id); if (e) out.add(e); }
+      return [...out];
+    }],
+    'local-name': named(n => n.localName ?? (n.nodeType === INSTRUCTION ? n.target : '')),
+    'namespace-uri': named(n => n.namespaceURI ?? ''),
+    name: named(n => n.nodeType === ELEMENT ? (n.prefix ? n.prefix + ':' : '') + n.localName : n.nodeType === ATTRIBUTE ? n.name : n.nodeType === INSTRUCTION ? n.target : ''),
+    string: [0, 1, (c, v) => v === undefined ? textOf(c.node) : toText(v)],
+    concat: [2, Infinity, (c, ...all) => all.map(toText).join('')],
+    'starts-with': [2, 2, (c, a, b) => toText(a).startsWith(toText(b))],
+    contains: [2, 2, (c, a, b) => toText(a).includes(toText(b))],
+    'substring-before': [2, 2, (c, a, b) => { const s = toText(a), i = s.indexOf(toText(b)); return i < 0 ? '' : s.slice(0, i); }],
+    'substring-after': [2, 2, (c, a, b) => { const s = toText(a), t = toText(b), i = s.indexOf(t); return i < 0 ? '' : s.slice(i + t.length); }],
+    substring: [2, 3, (c, a, from, length) => {
+      const s = toText(a), start = round(toNumber(from)), end = length === undefined ? Infinity : start + round(toNumber(length));
+      if (start !== start || end !== end) return '';
+      return s.slice(Math.max(start - 1, 0), Math.max(end - 1, 0));
+    }],
+    'string-length': [0, 1, (c, v) => (v === undefined ? textOf(c.node) : toText(v)).length],
+    'normalize-space': [0, 1, (c, v) => squeeze(v === undefined ? textOf(c.node) : toText(v))],
+    translate: [3, 3, (c, a, b, d) => {
+      const from = toText(b), to = toText(d);
+      let out = '';
+      for (const ch of toText(a).split('')) { const i = from.indexOf(ch); out += i < 0 ? ch : to[i] ?? ''; }
+      return out;
+    }],
+    boolean: [1, 1, (c, v) => toBoolean(v)],
+    not: [1, 1, (c, v) => !toBoolean(v)],
+    true: [0, 0, () => true],
+    false: [0, 0, () => false],
+    lang: [1, 1, (c, v) => {
+      let e = c.node, own = null;
+      // The parser of HTML knows no `xml:lang`.
+      for (; e && own === null; e = parentOf(e)) if (e.nodeType === ELEMENT && e.namespaceURI !== HTML) own = e.getAttributeNS(XML, 'lang');
+      const wanted = toText(v).toLowerCase();
+      return own !== null && (own.toLowerCase() === wanted || own.toLowerCase().startsWith(wanted + '-'));
+    }],
+    number: [0, 1, (c, v) => toNumber(v === undefined ? textOf(c.node) : v)],
+    sum: [1, 1, (c, v) => nodesOf(v).reduce((n, x) => n + toNumber(textOf(x)), 0)],
+    floor: [1, 1, (c, v) => Math.floor(toNumber(v))],
+    ceiling: [1, 1, (c, v) => Math.ceil(toNumber(v))],
+    round: [1, 1, (c, v) => round(toNumber(v))],
+  };
+  const round = Math.round;
+  const TO_NUMBER = ['last', 'position', 'count', 'string-length', 'number', 'sum', 'floor', 'ceiling', 'round'];
+
+  // Axes, each in its own order
+  const below = (n, out) => { for (let c = n.firstChild; c; c = c.nextSibling) { out.push(c); below(c, out); } };
+  const AXES = {
+    self: (n, out) => { out.push(n); },
+    child: (n, out) => { if (n.nodeType !== ATTRIBUTE) for (let c = n.firstChild; c; c = c.nextSibling) out.push(c); },
+    descendant: (n, out) => { if (n.nodeType !== ATTRIBUTE) below(n, out); },
+    'descendant-or-self': (n, out) => { out.push(n); if (n.nodeType !== ATTRIBUTE) below(n, out); },
+    parent: (n, out) => { const p = parentOf(n); if (p) out.push(p); },
+    ancestor: (n, out) => { while ((n = parentOf(n))) out.push(n); },
+    'ancestor-or-self': (n, out) => { for (; n; n = parentOf(n)) out.push(n); },
+    'following-sibling': (n, out) => { if (n.nodeType !== ATTRIBUTE) while ((n = n.nextSibling)) out.push(n); },
+    'preceding-sibling': (n, out) => { if (n.nodeType !== ATTRIBUTE) while ((n = n.previousSibling)) out.push(n); },
+    following: (n, out) => {
+      if (n.nodeType === ATTRIBUTE) below(n = n.ownerElement, out);
+      for (; n; n = n.parentNode) for (let s = n.nextSibling; s; s = s.nextSibling) { out.push(s); below(s, out); }
+    },
+    preceding: (n, out) => {
+      if (n.nodeType === ATTRIBUTE) n = n.ownerElement;
+      const back = s => { for (let c = s.lastChild; c; c = c.previousSibling) back(c); out.push(s); };
+      for (; n; n = n.parentNode) for (let s = n.previousSibling; s; s = s.previousSibling) back(s);
+    },
+    attribute: (n, out) => { if (n.nodeType === ELEMENT) for (const a of Array.from(n.attributes)) if (a.namespaceURI !== XMLNS) out.push(a); },
+    namespace: () => {},
+  };
+  const REVERSE = ['ancestor', 'ancestor-or-self', 'preceding', 'preceding-sibling', 'parent'];
+
+  const matches = (axis, test) => {
+    if (test.type === 'node') return () => true;
+    if (test.type === 'text') return n => n.nodeType === TEXT || n.nodeType === CDATA;
+    if (test.type === 'comment') return n => n.nodeType === COMMENT;
+    if (test.type) return n => n.nodeType === INSTRUCTION && (test.name === null || n.target === test.name);
+    const { name, space } = test;
+    if (axis === 'attribute') return name === '*' ? n => space === null || n.namespaceURI === space : n => n.localName === name && n.namespaceURI === space;
+    if (name === '*') return n => n.nodeType === ELEMENT && (space === null || n.namespaceURI === space);
+    if (space !== null) return n => n.nodeType === ELEMENT && n.localName === name && n.namespaceURI === space;
+    const lower = name.toLowerCase();
+    return n => n.nodeType === ELEMENT && (n.namespaceURI === HTML ? n.localName === lower : n.localName === name && !n.namespaceURI);
+  };
+
+  // Compiles to functions of `{ node, at, size }`. A part that depends on the position says so with
+  // `isPlaced`, and one that gives a number, which as a predicate means a position, with `isNumber`.
+  const mark = (f, isNumber, ...parts) => { f.isNumber = isNumber; f.isPlaced = parts.some(p => p.isPlaced); return f; };
+  const parse = (text, spaceOf) => {
+    const all = tokens(text);
+    let i = 0;
+    const is = t => all[i]?.text === t && (all[i].kind === 'sign' || all[i].kind === 'op');
+    const take = t => is(t) && (i++, true);
+    const want = t => { if (!take(t)) throw null; };
+    const split = name => {
+      const [prefix, local] = name.includes(':') ? name.split(':') : [null, name];
+      return { name: local, space: prefix === null ? null : spaceOf(prefix) };
+    };
+    const binary = (inner, ops, make) => () => {
+      let a = inner();
+      while (all[i]?.kind === 'op' && ops.includes(all[i].text)) {
+        const op = all[i++].text;
+        a = make(op, a, inner());
+      }
+      return a;
+    };
+    const predicates = () => {
+      const out = [];
+      while (take('[')) { out.push(expression()); want(']'); }
+      return out;
+    };
+    const keep = (nodes, all) => {
+      for (const p of all) {
+        const size = nodes.length;
+        nodes = nodes.filter((node, k) => { const v = p({ node, at: k + 1, size }); return typeof v === 'number' ? v === k + 1 : toBoolean(v); });
+      }
+      return nodes;
+    };
+    const step = () => {
+      if (take('.')) return { axis: 'self', test: { type: 'node' }, all: [] };
+      if (take('..')) return { axis: 'parent', test: { type: 'node' }, all: [] };
+      let axis = 'child';
+      if (take('@')) axis = 'attribute';
+      else if (all[i]?.kind === 'name' && all[i + 1]?.text === '::' && all[i + 1].kind === 'sign') {
+        axis = all[i].text;
+        if (!Object.hasOwn(AXES, axis)) throw null;
+        i += 2;
+      }
+      const t = all[i++];
+      if (t?.kind !== 'name') throw null;
+      let test;
+      if (t.text !== '*' && take('(')) {
+        if (!NODE_TYPES.includes(t.text)) throw null;
+        test = { type: t.text, name: null };
+        if (t.text === 'processing-instruction' && all[i]?.kind === 'literal') test.name = all[i++].text;
+        want(')');
+      } else test = split(t.text);
+      return { axis, test, all: predicates() };
+    };
+    const ANY = () => ({ axis: 'descendant-or-self', test: { type: 'node' }, all: [] });
+    const steps = out => {
+      do {
+        out.push(step());
+        if (take('/')) continue;
+        if (!take('//')) return out;
+        out.push(ANY());
+      } while (true);
+    };
+    // `//p` asks for the descendants, unless a position counts within each parent.
+    const shorten = list => {
+      const out = [];
+      for (const s of list) {
+        const last = out[out.length - 1];
+        const isAny = last?.axis === 'descendant-or-self' && last.test.type === 'node' && !last.all.length;
+        if (isAny && (s.axis === 'child' || s.axis === 'descendant') && !s.all.some(p => p.isPlaced || p.isNumber)) out[out.length - 1] = { ...s, axis: 'descendant' };
+        else out.push(s);
+      }
+      for (const s of out) {
+        s.matches = matches(s.axis, s.test);
+        // Elements by their name are faster found all at once.
+        s.tag = s.axis === 'descendant' && !s.test.type && s.test.space === null ? s.test.name : null;
+      }
+      return out;
+    };
+    const follow = (nodes, list) => {
+      for (const s of list) {
+        const isOne = nodes.length < 2, out = isOne ? null : new Set();
+        let found = [];
+        for (const n of nodes) {
+          found = [];
+          if (s.tag !== null && (n.nodeType === ELEMENT || n.nodeType === DOCUMENT)) found = Array.from(Reflect.apply(n.nodeType === ELEMENT ? byNameInside : byName, n, [s.tag]));
+          else AXES[s.axis](n, found);
+          found = keep(found.filter(s.matches), s.all);
+          if (!isOne) for (const x of found) out.add(x);
+        }
+        const isInOrder = isOne && !REVERSE.includes(s.axis);
+        nodes = isOne ? found : [...out];
+        nodes.isSorted = isInOrder;
+      }
+      return nodes;
+    };
+    const path = () => {
+      const t = all[i];
+      if (!t) throw null;
+      const isCall = t.kind === 'name' && all[i + 1]?.text === '(' && !NODE_TYPES.includes(t.text);
+      if (isCall || t.kind === 'number' || t.kind === 'literal' || is('(') || is('$')) {
+        const first = primary(), own = predicates();
+        const rest = take('//') ? steps([ANY()]) : take('/') ? steps([]) : [];
+        if (!own.length && !rest.length) return first;
+        const list = shorten(rest);
+        return mark(c => {
+          let nodes = nodesOf(first(c));
+          if (own.length) nodes = keep(sorted(nodes), own);
+          return follow(nodes, list);
+        }, false, first);
+      }
+      if (take('/')) {
+        const list = shorten(all[i]?.kind === 'name' || is('.') || is('..') || is('@') ? steps([]) : []);
+        return mark(c => follow([rootOf(c.node)], list), false);
+      }
+      if (take('//')) {
+        const list = shorten(steps([ANY()]));
+        return mark(c => follow([rootOf(c.node)], list), false);
+      }
+      const list = shorten(steps([]));
+      return mark(c => follow([c.node], list), false);
+    };
+    const primary = () => {
+      const t = all[i++];
+      if (t.kind === 'number') { const n = Number(t.text); return mark(() => n, true); }
+      if (t.kind === 'literal') return mark(() => t.text, false);
+      if (t.kind === 'sign' && t.text === '$') {
+        // Nobody can set variables from a script.
+        if (all[i]?.kind !== 'name' || all[i++].text === '*') throw null;
+        return mark(() => '', false);
+      }
+      if (t.text === '(') { const e = expression(); want(')'); return mark(c => e(c), e.isNumber, e); }
+      if (!Object.hasOwn(FUNCTIONS, t.text)) throw null;
+      const [least, most, run] = FUNCTIONS[t.text], args = [];
+      want('(');
+      if (!is(')')) do args.push(expression()); while (take(','));
+      want(')');
+      if (args.length < least || args.length > most) throw null;
+      const f = mark(c => run(c, ...args.map(a => a(c))), TO_NUMBER.includes(t.text), ...args);
+      if (t.text === 'last' || t.text === 'position') f.isPlaced = true;
+      return f;
+    };
+    const union = binary(path, ['|'], (op, a, b) => mark(c => [...new Set([...nodesOf(a(c)), ...nodesOf(b(c))])], false, a, b));
+    const unary = () => {
+      if (!(all[i]?.kind === 'op' && all[i].text === '-')) return union();
+      i++;
+      const e = unary();
+      return mark(c => -toNumber(e(c)), true, e);
+    };
+    const MATH = { '*': (a, b) => a * b, div: (a, b) => a / b, mod: (a, b) => a % b, '+': (a, b) => a + b, '-': (a, b) => a - b };
+    const math = (op, a, b) => { const f = MATH[op]; return mark(c => f(toNumber(a(c)), toNumber(b(c))), true, a, b); };
+    const comparison = (op, a, b) => mark(c => compare(op, a(c), b(c)), false, a, b);
+    const product = binary(unary, ['*', 'div', 'mod'], math), sum = binary(product, ['+', '-'], math);
+    const relation = binary(sum, ['<', '<=', '>', '>='], comparison), equality = binary(relation, ['=', '!='], comparison);
+    const both = binary(equality, ['and'], (op, a, b) => mark(c => toBoolean(a(c)) && toBoolean(b(c)), false, a, b));
+    const expression = binary(both, ['or'], (op, a, b) => mark(c => toBoolean(a(c)) || toBoolean(b(c)), false, a, b));
+    const e = expression();
+    if (i < all.length) throw null;
+    return e;
+  };
+
+  const results = new WeakMap(), expressions = new WeakMap();
+  const partsOf = (all, o) => { const p = all.get(o); if (!p) throw new TypeError('Illegal invocation'); return p; };
+  const ANY = 0, NUMBER_TYPE = 1, STRING_TYPE = 2, BOOLEAN_TYPE = 3, FIRST_SNAPSHOT = 6, FIRST_SINGLE = 8;
+  class XPathResult {
+    constructor(given, node, value, type) {
+      if (given !== secret) throw new TypeError("Failed to construct 'XPathResult': Illegal constructor");
+      if (type === ANY) type = Array.isArray(value) ? 4 : typeof value === 'number' ? NUMBER_TYPE : typeof value === 'string' ? STRING_TYPE : BOOLEAN_TYPE;
+      if (type === NUMBER_TYPE) value = toNumber(value);
+      else if (type === STRING_TYPE) value = toText(value);
+      else if (type === BOOLEAN_TYPE) value = toBoolean(value);
+      else if (!Array.isArray(value)) throw new TypeError('The result is not a node set, and therefore cannot be converted to the desired type.');
+      else if (type === 5 || type === 7 || type === 9) value = sorted(value);
+      results.set(this, { type, value, at: 0, version: type === 4 || type === 5 ? version() : 0 });
+    }
+    get resultType() { return partsOf(results, this).type; }
+    get numberValue() { return read(this, 'numberValue', t => t === NUMBER_TYPE, 'a number').value; }
+    get stringValue() { return read(this, 'stringValue', t => t === STRING_TYPE, 'a string').value; }
+    get booleanValue() { return read(this, 'booleanValue', t => t === BOOLEAN_TYPE, 'a boolean').value; }
+    get singleNodeValue() { return read(this, 'singleNodeValue', t => t >= FIRST_SINGLE, 'a single node').value[0] ?? null; }
+    get invalidIteratorState() { const r = partsOf(results, this); return (r.type === 4 || r.type === 5) && r.version !== version(); }
+    get snapshotLength() { return read(this, 'snapshotLength', isSnapshot, 'a snapshot').value.length; }
+    iterateNext() {
+      const r = partsOf(results, this);
+      if (r.type !== 4 && r.type !== 5) throw new TypeError("Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.");
+      if (r.version !== version()) throw new DOMException("Failed to execute 'iterateNext' on 'XPathResult': The document has mutated since the result was returned.", 'InvalidStateError');
+      return r.value[r.at++] ?? null;
+    }
+    snapshotItem(index) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'snapshotItem' on 'XPathResult': 1 argument required, but only 0 present.");
+      const r = partsOf(results, this);
+      if (!isSnapshot(r.type)) throw new TypeError("Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.");
+      return r.value[index >>> 0] ?? null;
+    }
+  }
+  const isSnapshot = t => t === FIRST_SNAPSHOT || t === FIRST_SNAPSHOT + 1;
+  const read = (o, name, fits, what) => {
+    const r = partsOf(results, o);
+    if (!fits(r.type)) throw new TypeError(`Failed to read the '${name}' property from 'XPathResult': The result type is not ${what}.`);
+    return r;
+  };
+
+  const failure = (method, on) => (text, name) => new (name ? DOMException : TypeError)(`Failed to execute '${method}' on '${on}': ${text}`, name);
+  // Test tools ask for the same thing again and again.
+  const known = new Map();
+  const compile = (text, resolver, fail) => {
+    text = String(text);
+    if (resolver !== null && resolver !== undefined && typeof resolver !== 'object' && typeof resolver !== 'function') throw fail("parameter 2 is not of type 'Object'.");
+    const e = known.get(text);
+    if (e) return e;
+    let hasPrefix = false;
+    const spaceOf = prefix => {
+      hasPrefix = true;
+      const space = typeof resolver === 'function' ? resolver(prefix) : resolver?.lookupNamespaceURI?.(prefix);
+      if (!space) throw fail(`The string '${text}' contains unresolvable namespaces.`, 'NamespaceError');
+      return String(space);
+    };
+    let made;
+    try { made = parse(text, spaceOf); } catch (e) {
+      if (e !== null && !(e instanceof RangeError)) throw e;
+      throw fail(`The string '${text}' is not a valid XPath expression.`, 'SyntaxError');
+    }
+    if (!hasPrefix) {
+      if (known.size >= 200) known.clear();
+      known.set(text, made);
+    }
+    return made;
+  };
+  const run = (e, node, type, fail) => {
+    if (![ELEMENT, ATTRIBUTE, TEXT, CDATA, INSTRUCTION, COMMENT, DOCUMENT].includes(node.nodeType)) throw fail(`The node provided is '${node.nodeName}', which is not a valid context node type.`, 'NotSupportedError');
+    type = type & 0xffff;
+    if (type > 9) type = ANY;
+    try { return new XPathResult(secret, node, e({ node, at: 1, size: 1 }), type); } catch (problem) {
+      if (problem === WRONG_TYPE) throw fail('Type conversion failed while evaluating the expression.', 'SyntaxError');
+      if (problem instanceof TypeError && problem.message.startsWith('The result is')) throw fail(problem.message);
+      throw problem;
+    }
+  };
+  const checkNode = (node, place, fail) => { if (!(node instanceof Node)) throw fail(`parameter ${place} is not of type 'Node'.`); };
+
+  class XPathExpression {
+    constructor(given, e) {
+      if (given !== secret) throw new TypeError("Failed to construct 'XPathExpression': Illegal constructor");
+      expressions.set(this, e);
+    }
+    evaluate(node, type = ANY) {
+      const fail = failure('evaluate', 'XPathExpression'), e = partsOf(expressions, this);
+      if (!arguments.length) throw fail('1 argument required, but only 0 present.');
+      checkNode(node, 1, fail);
+      return run(e, node, type, fail);
+    }
+  }
+  const methods = on => ({
+    createExpression(expression, resolver) {
+      const fail = failure('createExpression', on);
+      if (!arguments.length) throw fail('1 argument required, but only 0 present.');
+      return new XPathExpression(secret, compile(expression, resolver, fail));
+    },
+    createNSResolver(node) {
+      const fail = failure('createNSResolver', on);
+      if (!arguments.length) throw fail('1 argument required, but only 0 present.');
+      checkNode(node, 1, fail);
+      return node;
+    },
+    evaluate(expression, node, resolver, type = ANY) {
+      const fail = failure('evaluate', on);
+      if (arguments.length < 2) throw fail(`2 arguments required, but only ${arguments.length} present.`);
+      checkNode(node, 2, fail);
+      if (resolver !== null && resolver !== undefined && typeof resolver !== 'object' && typeof resolver !== 'function') throw fail("parameter 3 is not of type 'Object'.");
+      return run(compile(expression, resolver, fail), node, type, fail);
+    },
+  });
+  class XPathEvaluator {}
+  const put = (type, all) => { for (const [name, value] of Object.entries(all)) Object.defineProperty(type.prototype, name, { value, writable: true, enumerable: true, configurable: true }); };
+  put(XPathEvaluator, methods('XPathEvaluator'));
+  const own = methods('Document');
+  put(Document, own);
+  for (const o of [XPathEvaluator.prototype, own]) Object.defineProperty(o.evaluate, 'length', { value: 2, configurable: true });
+  for (const o of [XPathEvaluator.prototype, own]) Object.defineProperty(o.createExpression, 'length', { value: 1, configurable: true });
+  for (const [i, name] of ['ANY_TYPE', 'NUMBER_TYPE', 'STRING_TYPE', 'BOOLEAN_TYPE', 'UNORDERED_NODE_ITERATOR_TYPE', 'ORDERED_NODE_ITERATOR_TYPE', 'UNORDERED_NODE_SNAPSHOT_TYPE', 'ORDERED_NODE_SNAPSHOT_TYPE', 'ANY_UNORDERED_NODE_TYPE', 'FIRST_ORDERED_NODE_TYPE'].entries()) {
+    for (const o of [XPathResult, XPathResult.prototype]) Object.defineProperty(o, name, { value: i, enumerable: true });
+  }
+  for (const [name, type] of Object.entries({ XPathEvaluator, XPathExpression, XPathResult })) {
+    for (const [member, d] of Object.entries(Object.getOwnPropertyDescriptors(type.prototype))) {
+      if (member !== 'constructor' && d.configurable) Object.defineProperty(type.prototype, member, { ...d, enumerable: true });
+    }
+    Object.defineProperty(type, 'length', { value: 0, configurable: true });
+    Object.defineProperty(type.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    Reflect.defineProperty(globalThis, name, { value: type, writable: true, configurable: true, enumerable: false });
+  }
+}"#

@@ -213,11 +213,14 @@ name everything is thrown away at the end, which is right for tests: a run must 
 | Question | Answer |
 |---|---|
 | What is kept? | Cookies, also those that end with the session, because sign-ins often live in them. `localStorage` and IndexedDB. Not `sessionStorage`, which belongs to a tab |
-| How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read when a page first goes there, so a large one costs others nothing |
+| How is it stored? | One sealed file for cookies, one for each origin's storage (`nt.store` packs it), named by a keyed hash. An origin's storage is read once, when a page first goes there and before its first script, so a large one costs others nothing |
 | When is it written? | One second after a change and at the end, only the files that changed, each replaced in one step. A crash leaves the old or the new file, never half of one |
-| Two agents with one profile? | Each works on its own copy. A save names the version of the file that it began with. If the file is another one by now, the keeper writes nothing and gives back what is there. The browser then keeps what it changed itself, takes the rest from the other, and tries again. Sites that rotate a token on each use can still sign one of them out |
+| Two agents with one profile? | Each works on its own copy. A save names the version of the file that it began with. If the file is another one by now, the keeper writes nothing and gives back what is there. The browser then keeps what it changed itself, takes the rest from the other, and tries again. That goes by cookie, by item of `localStorage`, and by whole database of IndexedDB: if both changed the same database, the one that saves last wins. Sites that rotate a token on each use can still sign one of them out |
 | Who opens the files? | The keeper. It derives the profile's key, forgets the root key, and answers only for this profile. The page process gets the cookies of its own profile and can't open another |
-| What does it cost? | The second process, and one question at the start. Saving never holds up an answer: the browser sends the cookies and goes on |
+| What if an origin stores more than 60 MB? | That is the most that a message to the keeper takes with its question. The browser says so on standard error and saves nothing more of this origin, so the file keeps what was saved last. Everything else goes on |
+| What if a file can't be read? | Damaged cookies stop the browser at its start. For an origin's storage, the browser says so once on standard error, gives the page an empty one, and never writes over the file. `profile remove` clears it away |
+| Who sees the storage? | Pages of the first context, as with the cookies. A new context and a browser without the profile begin empty. Workers have no `localStorage` or IndexedDB yet, and frames load no documents |
+| What does it cost? | The second process, one question at the start and one for each new origin, which a page waits for. For 5 MB that was about 15 ms on a Linux cloud machine. Saving never waits for the disk: the browser packs what changed, sends it and goes on. It packs an origin as a whole, though, so one that changes a large storage all the time pays for that each second. A browser without a profile does nothing of this |
 
 **A session cookie is nearly as good as a password.** So for a named profile, the values of `HttpOnly` cookies
 are left out of what a driver sees, CDP included, as they are for scripts. `storageState()` then returns them
@@ -333,7 +336,7 @@ Said plainly, so that nobody relies on it:
 | `vault` commands, Keychain | Built |
 | `fill` with a secret | Built in the driver, not yet a tool of `mcp` |
 | `sign_in` | Built in the driver and for Chrome's protocol, not yet a tool of `mcp` |
-| Profiles | Cookies are built (`app/profile.blood`, `agent/driver/profile.blood`). Storage comes with `nt.store` |
+| Profiles | Built: cookies, `localStorage` and IndexedDB (`app/profile.blood`, `agent/driver/profile.blood`, `engine/store/profile.blood`). |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | |
 | Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
@@ -345,7 +348,9 @@ a user, a password and a code, two apps behind it, and pages that attack: a look
 field elsewhere, puts it in an address, in another text or twice in one request, a `307` to a stranger, and an echo in the answer.
 It also speaks to a keeper itself, as native code in the pages' process could, with forged addresses, headers, bodies and numbers.
 Then it searches everything that the browser put out and wrote, and on Linux the memory of the pages' process, for the password. The
-same search must find it in the keeper's memory, or it would prove nothing.
+same search must find it in the keeper's memory, or it would prove nothing. For profiles, an app keeps its session in `localStorage`
+and a draft in IndexedDB: the next browser has both, two at once keep each other's items, a page after a crash finds them, a new
+context doesn't, and no file of the vault holds the session or the app's address.
 
 ## 9. How to think about this
 
