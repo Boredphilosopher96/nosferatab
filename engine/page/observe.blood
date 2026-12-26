@@ -59,12 +59,19 @@ priv fn clipped(r: CssRect, by: CssRect, on_x: bool, on_y: bool) -> (CssRect, bo
     (CssRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, true)
 }
 
-/// The padding box as it shows on the page.
+/// The part of a box that is not cut off, usually the padding box, as it shows on the page.
 priv fn inner_box(p: Page, node: nt.base.NodeId, style: nt.base.StyleId) -> CssRect {
     let .Some(at) = p.first_fragment(node) else { return CssRect.zero() }
     let r = p.document_rect(at)
-    let b = p.styles.border_of(style)
-    let (top, right, bottom, left) = (edge(b.top), edge(b.right), edge(b.bottom), edge(b.left))
+    let b = p.styles.rim_of(style)
+    let (top, right, bottom, left) = (b.top, b.right, b.bottom, b.left)
+    if nt.layout.clip_edge(p.styles, p.fragments, at.raw.to_u64()) is .Some(e) {
+        let none = nt.base.Lu.zero()
+        top = none.sub(e.top)
+        right = none.sub(e.right)
+        bottom = none.sub(e.bottom)
+        left = none.sub(e.left)
+    }
     p.shown_below(at, nt.base.Rect { x: r.x.add(left), y: r.y.add(top), w: r.w.sub(left).sub(right), h: r.h.sub(top).sub(bottom) }, nt.base.FragmentId { raw: 0 })
 }
 
@@ -86,35 +93,62 @@ priv fn clip_axes(p: Page, node: nt.base.NodeId, style: nt.base.StyleId) -> (boo
     (s.overflow_x != .Visible, s.overflow_y != .Visible)
 }
 
-/// How `target` meets `root`, or the viewport when `root` is none. `None` when it has no box or
-/// `root` doesn't contain it. After Blink's core/intersection_observer/intersection_geometry.cc.
-pub fn Page.meet(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4]) -> Option<Meeting> {
-    let first = p.first_fragment(target)?
-    let bounds = p.border_box(target)?
-    let common = bounds
-    let meets = true
+/// The rectangle with so many px more on the left and right, and above and below.
+priv fn grown(r: CssRect, x: f64, y: f64) -> CssRect { CssRect { x: r.x - x, y: r.y - y, w: r.w + x * 2.0, h: r.h + y * 2.0 } }
+
+/// Whether the element is in the viewport, or at most one and a half viewports away from it. Boxes around it
+/// that clip count too. After DisplayLockDocumentState::EnsureIntersectionObserver.
+priv fn is_close(p: Page, node: nt.base.NodeId) -> bool {
+    let area = p.window()
+    p.meet_from(node, nt.base.NodeId.none(), [Margin { px: 0.0, percent: 0.0 }; 4], area.w * 1.5, area.h * 1.5) is .Some(m) && m.meets
+}
+
+/// What the boxes around something leave of it.
+priv struct Clipping { rect: CssRect, meets: bool, is_inside: bool, end: nt.base.FragmentId }
+
+/// Clips `bounds` by every box around `first`, up to `root` or the whole page. What scrolls counts as
+/// larger by `grow_x` and `grow_y` on each side, which is IntersectionObserver's `scrollMargin`.
+priv fn clip_outward(p: Page, first: nt.base.FragmentId, bounds: CssRect, root: nt.base.NodeId, grow_x: f64, grow_y: f64) -> Clipping {
+    let out = Clipping { rect: bounds, meets: true, is_inside: root.is_none(), end: first }
     let all = p.fragments.fragments.view_of()
     let at = first
-    let is_inside = root.is_none()
     while all[at.raw.to_u64()].parent != at {
         at = all[at.raw.to_u64()].parent
         let f = all[at.raw.to_u64()]
         if f.kind != .Box || f.node.is_none() || f.pseudo != .None || p.doc.kind(f.node) != .Element { continue }
         if f.node == root {
-            is_inside = true
+            out.is_inside = true
             break
         }
         let (on_x, on_y) = clip_axes(p, f.node, f.style)
         if !on_x && !on_y { continue }
-        let (r, still) = clipped(common, inner_box(p, f.node, f.style), on_x, on_y)
-        common = r
-        meets = meets && still
+        let s = p.styles.box_of(f.style)
+        let by = inner_box(p, f.node, f.style)
+        if !(s.overflow_x is .Visible | .Clip) { by = CssRect { x: by.x - grow_x, y: by.y - grow_y, w: by.w + grow_x * 2.0, h: by.h + grow_y * 2.0 } }
+        let (r, still) = clipped(out.rect, by, on_x, on_y)
+        out.rect = r
+        out.meets = out.meets && still
     }
-    if !is_inside || root == target { return .None }
+    out.end = at
+    out
+}
+
+/// How `target` meets `root`, or the viewport when `root` is none. `None` when it has no box or
+/// `root` doesn't contain it. After Blink's core/intersection_observer/intersection_geometry.cc.
+pub fn Page.meet(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4]) -> Option<Meeting> { p.meet_from(target, root, margins, 0.0, 0.0) }
+
+/// The same with a target that is so many px larger on every side.
+priv fn Page.meet_from(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins: [Margin; 4], more_x: f64, more_y: f64) -> Option<Meeting> {
+    let first = p.first_fragment(target)?
+    let bounds = p.border_box(target)?
+    let around = clip_outward(p, first, grown(bounds, more_x, more_y), root, 0.0, 0.0)
+    let common = around.rect
+    let meets = around.meets
+    if !around.is_inside || root == target { return .None }
     let area = p.window()
     let zoom: f32 = 1.0
     if !root.is_none() && !(p.doc.node(root).parent == nt.dom.ROOT) {
-        let style = all[at.raw.to_u64()].style
+        let style = p.fragments.fragments[around.end.raw.to_u64()].style
         zoom = p.styles.zoom_of(style)
         let (on_x, on_y) = clip_axes(p, root, style)
         area = if on_x && on_y { inner_box(p, root, style) } else { p.border_box(root) ?? area }
@@ -129,4 +163,64 @@ pub fn Page.meet(p: Page, target: nt.base.NodeId, root: nt.base.NodeId, margins:
     }
     // One that they don't have stays at 0, 0.
     .Some(Meeting { target: p.in_window(bounds), root: p.in_window(area), common: if meets { p.in_window(common) } else { common }, meets })
+}
+
+@derive(Copy, Eq, Show)
+enum Gap {
+    Near
+    /// The window must move at least this far to come near, if anything but infinity does it.
+    Far { by: f64 }
+}
+
+/// Where an image is that nothing around it clips or transforms, in one way up. A page can have
+/// thousands of deferred images, and each layout asks for all of them. `flat` is the last rare group that
+/// was found to have no transform, or 0, as images mostly share theirs.
+priv fn plain_image(p: Page, first: u64, mut flat: u32) -> Option<CssRect> {
+    let all = p.fragments.fragments.view_of()
+    if all[first].kind != .Image { return .None }
+    let r = all[first].rect
+    let i = first
+    let none = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
+    while i != 0 {
+        let style = all[i].style
+        // Whether there is a transform doesn't depend on the place.
+        let rare = p.styles.style(style).rare
+        if rare != 0 && rare != flat {
+            if nt.paint.transform_of(p.styles, p.fragments, i, none, none).is_some() { return .None }
+            if all[i].kind is .Box | .Image { flat = rare }
+        }
+        if i != first && all[i].kind == .Box && !all[i].node.is_none() {
+            let s = p.styles.box_of(style)
+            if (s.overflow_x != .Visible || s.overflow_y != .Visible) && !(p.doc.kind(all[i].node) == .Element && gives_overflow_away(p, all[i].node)) { return .None }
+        }
+        i = all[i].parent.raw.to_u64()
+        r.x = r.x.add(all[i].rect.x)
+        r.y = r.y.add(all[i].rect.y)
+    }
+    .Some(p.css_rect(r))
+}
+
+/// Whether some of a node is less than `x` and `y` away from what the window and the scroll containers
+/// around it show. One without an area can also be just as far away.
+fn Page.gap_to(p: Page, node: nt.base.NodeId, x: f64, y: f64, mut flat: u32) -> Gap {
+    let never = Gap.Far { by: std.f64.INFINITY }
+    let .Some(first) = p.first_fragment(node) else { return never }
+    let i = first.raw.to_u64()
+    let r = CssRect.zero()
+    let is_empty = false
+    if plain_image(p, i, mut flat) is .Some(plain) {
+        r = plain
+        is_empty = r.w * r.h <= 0.0
+    } else {
+        let .Some(bounds) = p.border_box(node) else { return never }
+        let around = clip_outward(p, first, bounds, nt.base.NodeId.none(), x, y)
+        r = around.rect
+        is_empty = bounds.w * bounds.h <= 0.0
+        if !around.meets || !is_empty && r.w * r.h <= 0.0 { return never }
+    }
+    let w = p.window()
+    let off_x = std.num.max(r.x - right(w) - x, w.x - x - right(r))
+    let off_y = std.num.max(r.y - bottom(w) - y, w.y - y - bottom(r))
+    let off = std.num.max(off_x, off_y)
+    if off < 0.0 || is_empty && off == 0.0 { .Near } else { .Far { by: off } }
 }
