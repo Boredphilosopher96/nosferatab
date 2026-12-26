@@ -388,10 +388,11 @@ struct Kept { uint32_t tmpl, ready; };
 // page goes: a program that is tested loads the same bundle over and over. V8's own cache loses it with
 // each full collection, and has none for modules.
 // The text of a long script, see nt_v8_sources.cc.
-constexpr size_t kShareText = 32 << 10;
+constexpr size_t kShareText = 2 << 10;
 struct SharedText {
   std::string bytes;
-  size_t units;  // of UTF-16
+  size_t code;   // the first so many bytes are what V8 compiles, and after them comes at most a source map
+  size_t units;  // of UTF-16 in the code
   bool is_ascii, is_latin;
 };
 class Widened;
@@ -411,6 +412,7 @@ struct nt_v8_rt {
   v8::Global<v8::FunctionTemplate> trusted;
   std::deque<Known> known;     // the most recent last
   std::vector<Widened *> widened;
+  bool shows_sources = false;  // a driver has asked for scripts or their coverage, so V8 gets them whole
   std::vector<Ahead *> ahead;  // scripts that other threads compile, see nt_v8_ahead
   uintptr_t stack_limit = 0;   // what V8 was last told, see Room
   Watch watch;
@@ -490,7 +492,7 @@ void nt_send_waiting(nt_v8_rt *);
 void nt_ahead_forget(nt_v8_rt *);
 void nt_ahead_end(nt_v8_rt *);
 // Hands over a script that another thread has compiled. False if none has.
-bool nt_ahead_take(nt_v8_rt *, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
+bool nt_ahead_take(nt_v8_rt *, const std::shared_ptr<const SharedText> &shared, std::string_view text, bool module, const std::function<void(v8::ScriptCompiler::StreamedSource *)> &use);
 
 extern std::atomic<bool> nt_watch_awake;
 void nt_watch_wake();
@@ -596,7 +598,11 @@ inline v8::MaybeLocal<v8::String> nt_str(v8::Isolate *iso, const void *s, size_t
   return v8::String::NewFromUtf8(iso, n ? static_cast<const char *>(s) : "", t, int(n));
 }
 // The one copy of a long text, or nothing if it is short or not UTF-8. Equal texts have the same.
-std::shared_ptr<const SharedText> nt_share_text(const uint8_t *s, size_t len);
+std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *, const uint8_t *s, size_t len);
+// How much of a script is left without a source map in its last line, which development servers put there.
+size_t nt_code_length(const uint8_t *s, size_t len);
+// The address of the source map that nt_source left out, for the script's origin, or nothing.
+Local<Value> nt_source_map(nt_v8_rt *, const std::shared_ptr<const SharedText> &text);
 void nt_sources_end(nt_v8_rt *);
 // The source of a script. `text` is what nt_share_text said.
 v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *, const std::shared_ptr<const SharedText> &text, const uint8_t *s, size_t len);

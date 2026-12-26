@@ -2,6 +2,9 @@
 // used it for a while (platform/bindings/parkable_string.cc). Here the UTF-8 that came from the network stays,
 // once for all pages, workers and threads. V8 reads plain ASCII as it is. For anything else it gets Latin-1 or, for
 // a single character beyond that, two bytes for each character, which go again when V8 has stopped reading.
+//
+// A development server ends each script with its source map, as a comment of one long line that is often three
+// quarters of the file. V8 would scan it and copy it twice, so it only hears its address.
 #include <mutex>
 #include <random>
 
@@ -78,16 +81,34 @@ void widen(std::string_view s, T *out) {
   }
 }
 
+// A piece that is ASCII.
 class Plain final : public v8::String::ExternalOneByteStringResource {
  public:
-  explicit Plain(std::shared_ptr<const SharedText> text) : text_(std::move(text)) {}
-  const char *data() const override { return text_->bytes.data(); }
-  size_t length() const override { return text_->bytes.size(); }
+  Plain(std::shared_ptr<const SharedText> text, size_t from, size_t len) : text_(std::move(text)), from_(from), len_(len) {}
+  const char *data() const override { return text_->bytes.data() + from_; }
+  size_t length() const override { return len_; }
 
  private:
   std::shared_ptr<const SharedText> text_;
+  size_t from_, len_;
 };
+constexpr std::string_view kMap = "//# sourceMappingURL=";
 }  // namespace
+
+size_t nt_code_length(const uint8_t *s, size_t len) {
+  size_t end = len;
+  while (end && (s[end - 1] == '\n' || s[end - 1] == '\r')) end--;
+  size_t at = end;
+  while (at && s[at - 1] != '\n') at--;
+  if (end - at < 1024 || memcmp(s + at, kMap.data(), kMap.size())) return len;
+  // Only where all of the line is the address, whatever comes before it: nothing here ends a text or a comment.
+  uint8_t odd = 0;
+  for (size_t i = at + kMap.size(); i < end; i++) {
+    uint8_t c = s[i];
+    odd |= uint8_t((c <= ' ') | (c >= 0x7f) | (c == '"') | (c == '\'') | (c == '`') | (c == '*') | (c == '\\'));
+  }
+  return odd ? len : at;
+}
 
 // The text as V8 wants to have it, for one isolate. Only the isolate's own thread lets go of it, while no script
 // runs. Other threads of V8 that read it hold the lock meanwhile.
@@ -107,8 +128,9 @@ class Widened {
     if (p) return p;
     p = malloc(text_->units * unit_);
     if (!p) abort();
-    if (unit_ == 1) widen(text_->bytes, static_cast<uint8_t *>(p));
-    else widen(text_->bytes, static_cast<uint16_t *>(p));
+    std::string_view code(text_->bytes.data(), text_->code);
+    if (unit_ == 1) widen(code, static_cast<uint8_t *>(p));
+    else widen(code, static_cast<uint16_t *>(p));
     wide_.store(p, std::memory_order_release);
     return p;
   }
@@ -153,9 +175,10 @@ class Parked final : public Base {
 };
 }  // namespace
 
-std::shared_ptr<const SharedText> nt_share_text(const uint8_t *s, size_t len) {
+std::shared_ptr<const SharedText> nt_share_text(nt_v8_rt *rt, const uint8_t *s, size_t len) {
   if (len < kShareText || len > size_t(v8::String::kMaxLength)) return nullptr;
   std::string_view text(reinterpret_cast<const char *>(s), len);
+  size_t code = rt->shows_sources || nt_recording() ? len : nt_code_length(s, len);
   bool is_ascii;
   uint64_t key = digest(text, &is_ascii);
   {
@@ -163,14 +186,14 @@ std::shared_ptr<const SharedText> nt_share_text(const uint8_t *s, size_t len) {
     auto [i, end] = texts().equal_range(key);
     while (i != end) {
       auto known = i->second.lock();
-      if (known && known->bytes == text) return known;
+      if (known && known->code == code && known->bytes == text) return known;
       i = known ? std::next(i) : texts().erase(i);
     }
   }
   bool is_latin = true;
-  size_t units = is_ascii ? len : units_of(text, &is_latin);
+  size_t units = is_ascii ? code : units_of(text.substr(0, code), &is_latin);
   if (!units) return nullptr;
-  auto made = std::shared_ptr<const SharedText>(new SharedText{std::string(text), units, is_ascii, is_latin}, [key](const SharedText *t) {
+  auto made = std::shared_ptr<const SharedText>(new SharedText{std::string(text), code, units, is_ascii, is_latin}, [key](const SharedText *t) {
     {
       std::lock_guard<std::mutex> l(g_texts_lock);
       auto [i, end] = texts().equal_range(key);
@@ -185,7 +208,7 @@ std::shared_ptr<const SharedText> nt_share_text(const uint8_t *s, size_t len) {
 v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text, const uint8_t *s, size_t len) {
   if (!text) return nt_str(rt->iso, s, len);
   if (text->is_ascii) {
-    auto *r = new Plain(text);
+    auto *r = new Plain(text, 0, text->code);
     v8::MaybeLocal<v8::String> made = v8::String::NewExternalOneByte(rt->iso, r);
     if (made.IsEmpty()) delete r;
     return made;
@@ -199,6 +222,15 @@ v8::MaybeLocal<v8::String> nt_source(nt_v8_rt *rt, const std::shared_ptr<const S
   auto *r = new Parked<v8::String::ExternalStringResource, uint16_t>(rt, text);
   v8::MaybeLocal<v8::String> made = v8::String::NewExternalTwoByte(rt->iso, r);
   if (made.IsEmpty()) delete r;
+  return made;
+}
+
+Local<Value> nt_source_map(nt_v8_rt *rt, const std::shared_ptr<const SharedText> &text) {
+  if (!text || text->code == text->bytes.size()) return {};
+  size_t from = text->code + kMap.size(), end = text->bytes.find_first_of("\r\n", from);
+  auto *r = new Plain(text, from, std::min(end, text->bytes.size()) - from);
+  Local<v8::String> made;
+  if (!v8::String::NewExternalOneByte(rt->iso, r).ToLocal(&made)) delete r;
   return made;
 }
 
