@@ -34,7 +34,6 @@ constexpr uint32_t kDocument = 1;
 // Those of a DOMException.
 enum { kErrorName, kErrorMessage, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
-constexpr v8::ExternalPointerTypeTag kMethodTag = 1;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
 constexpr uint32_t kSelfTemp = UINT32_MAX;  // in place of an index: what the current call is made on
@@ -642,6 +641,7 @@ inline bool answer_node(const World &w, uint32_t id, const v8::FunctionCallbackI
   info.GetReturnValue().SetNonEmpty(all[id]->handle);
   return true;
 }
+static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
 constexpr uint16_t kConnected = 1;
 template <char What>
@@ -701,7 +701,8 @@ v8::FunctionCallback near_callback(char what) {
 }
 
 void interface_called(const v8::FunctionCallbackInfo<Value> &info) {
-  auto &k = *static_cast<Interface *>(info.Data().As<v8::External>()->Value(kMethodTag));
+  auto *rt = static_cast<nt_v8_rt *>(info.GetIsolate()->GetData(0));
+  Interface &k = rt->interfaces[info.Data().As<v8::Uint32>()->Value()];
   if (k.construct) called(*k.construct, info);
   else type_error(info.GetIsolate(), (info.IsConstructCall() ? "Failed to construct '" + k.name + "': " : "") + "Illegal constructor");
 }
@@ -1178,7 +1179,7 @@ Local<v8::FunctionTemplate> template_of(nt_v8_rt *rt, size_t iface) {
   if (!k.tmpl.IsEmpty()) return k.tmpl.Get(iso);
   for (int32_t i = rt->window; i >= 0 && !k.has_window; i = rt->interfaces[size_t(i)].parent) k.has_window = size_t(i) == iface;
   v8::EscapableHandleScope hs(iso);
-  Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::External::New(iso, &k, kMethodTag));
+  Local<v8::FunctionTemplate> t = v8::FunctionTemplate::New(iso, interface_called, v8::Integer::NewFromUnsigned(iso, uint32_t(iface)));
   Local<v8::ObjectTemplate> proto = t->PrototypeTemplate();
   Local<v8::String> title = literal(iso, k.name);
   t->SetClassName(title);
@@ -1620,7 +1621,7 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   for (Wrapper *&n : w->nodes) {
     if (!n) continue;
     w->group->dead_nodes.push_back({n->id, n->extra});
-    disown(rt->iso, n);
+    disown(rt, n);
     n = nullptr;
   }
   while (!w->objects.empty()) {
