@@ -5,11 +5,12 @@
 #   native/skia/lib/libnt_sk.a     Skia's CPU rasterizer and codecs, behind nt_sk_*, compiled from the
 #                                  commit and with the settings of Chromium: native/deps/skia
 #   native/text/lib/libnt_text.a   HarfBuzz and ICU, behind nt_hb_* and nt_icu_*
+#   native/crypto/lib/libnt_crypto.a  BoringSSL's keys and ciphers at the commit of Chromium, behind nt_crypto_*
 #
 # Each one is a single object file whose only visible symbols are the functions in its header. V8
 # and Skia bring different C++ runtimes and two copies of ICU, and this keeps them apart.
 #
-# Usage: native/deps/build.sh [v8] [skia] [text]     (default: all)
+# Usage: native/deps/build.sh [v8] [skia] [text] [crypto]     (default: all)
 # Needs Clang, git, curl, unzip and, for V8, cargo. Downloads go to native/deps/cache, or to
 # $NT_DEPS_CACHE. A library is rebuilt only when something it is made from has changed.
 set -euo pipefail
@@ -227,9 +228,47 @@ build_text() {
     "$tmp/nt_text.o" "$tmp/icu.o" "$(skia_libs "$sk")/libskshaper.a" "$(skia_libs "$sk")/libskunicode_icu.a"
 }
 
-[ $# -gt 0 ] || set -- v8 skia text
+# Compiles BoringSSL's crypto part and prints the path of the archive, which is kept like Skia's.
+crypto_archive() {
+  local src=$1 want out dir other
+  want=$( (grep '^boringssl' "$here/lock.txt"; declare -f crypto_archive crypto_file; "$cxx" --version) | sha256 | cut -c1-16)
+  out=$cache/libcrypto-$want.a
+  if [ -f "$out" ]; then echo "$out"; return; fi
+  echo "compile BoringSSL" >&2
+  dir=$(mktemp -d)
+  if [ $os = macos ]; then other=linux; else other=apple; fi
+  export cxx dir os
+  export -f crypto_file
+  # The parts "bcm" and "crypto" of its list. Assembly for another chip compiles to nothing.
+  if ! (cd "$src" && awk '/^  "[a-z_]+": / { part = $1 } part ~ /^"(bcm|crypto)"/ && /"(crypto|gen|third_party)\/[^"]*\.(cc|S)"/ { gsub(/[ ",]/, ""); print }' gen/sources.json \
+    | grep -vE -- "-($other|win)\.S$" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'crypto_file "$1"' _); then
+    rm -rf "$dir"
+    exit 1
+  fi
+  rm -f "$cache"/libcrypto-*.a
+  ar rc "$out.part" "$dir"/*.o
+  ranlib "$out.part" 2> /dev/null
+  mv "$out.part" "$out"
+  rm -rf "$dir"
+  echo "$out"
+}
+crypto_file() {
+  local more=(-fPIC)
+  if [ "$os" = macos ]; then more=(-arch arm64); fi
+  case $1 in *.cc) more+=(-std=c++17 -fno-exceptions -fno-rtti) ;; esac
+  "$cxx" -O2 -DNDEBUG -DBORINGSSL_IMPLEMENTATION -w -fvisibility=hidden -ffunction-sections -fdata-sections "${more[@]}" -Iinclude -c "$1" -o "$dir/${1//\//_}.o"
+}
+build_crypto() {
+  local tmp=$1 src lib
+  src=$(headers boringssl /include/ /crypto/ /gen/ /third_party/fiat/ /LICENSE)
+  lib=$(crypto_archive "$src")
+  compile "$tmp" "$native/crypto/nt_crypto.cc" -isystem "$src/include"
+  seal "$native/crypto/lib/libnt_crypto.a" "$native/crypto/nt_crypto.h" nt_crypto_ "$tmp/nt_crypto.o" "$lib"
+}
+
+[ $# -gt 0 ] || set -- v8 skia text crypto
 for lib in "$@"; do
-  case $lib in v8|skia|text) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
+  case $lib in v8|skia|text|crypto) ;; *) echo "native/deps: no library named $lib" >&2; exit 2 ;; esac
   stamp=$native/$lib/lib/stamp
   want=$( (cat "$here/lock.txt" "$here/build.sh" "$here"/temporal/Cargo.* "$here"/icu/* "$here"/skia/*.* "$here"/skia/third_party/* "$native/$lib"/*.c* "$native/$lib"/*.h "$native/skia/nt_sk.h"; "$cxx" --version) | sha256 | cut -d' ' -f1)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then echo "$lib: up to date"; continue; fi
