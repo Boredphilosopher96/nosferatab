@@ -9,6 +9,10 @@ mac_names="native/, .github/ (without the queue), workspace.blood and tools/inst
 needs_mac() { ! git diff --quiet "origin/main...$1" -- "${mac_paths[@]}"; }
 # These decide what gets merged, so a pull request that changes them doesn't go through the queue.
 changes_queue() { ! git diff --quiet "origin/main...$1" -- .github tools/merge.sh; }
+# Whether any commit that is new to main holds installed npm packages, also one that a later commit takes
+# back. Main's history was rewritten on 2026-12-26 to lose some, and an old commit would bring them back.
+holds_packages() { grep -qE ' (.*/)?node_modules(/|$)' <(git rev-list --objects "$1" ^origin/main); }
+packages_help="a commit of it holds node_modules, perhaps one from before the history was cleaned. Rebase onto the new main instead of merging the old one"
 # own_change COMMIT CONTEXT: what the branch itself changes in mac_paths up to a commit, with that many
 # unchanged lines around each change. It leaves out line numbers, which move when main changes the same
 # file. Without unchanged lines, it keeps the name of the function that git prints next to the numbers.
