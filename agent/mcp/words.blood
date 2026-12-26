@@ -7,35 +7,56 @@ priv const MAX_GAPS: u64 = 12
 
 /// Words a job. In a run, each step starts with its number and tool.
 priv fn word_job(job: Job, reply: nt.proto.Reply) -> mcp.Tool.Result {
-    let .Batch { parts } = reply.answer else { return word(job.kind, reply.answer, reply.blob) }
+    let .Batch { parts } = reply.answer else {
+        if reply.answer is .Outline { text, .. } && !job.steps.is_empty() { return word_outline(job.steps[0], "", text) }
+        return word(job.kind, reply.answer, reply.blob)
+    }
     let content: Vec<mcp.Content> = []
     let status = mcp.Tool.Status.Ok
     let from: u64 = 0
     // The outline before an action.
     let before = ""
+    let errors: u32 = 0
     let steps: u32 = if job.steps.is_empty() { 0 } else { job.steps[job.steps.len() - 1].number }
     for i in 0..std.num.min(parts.len(), job.steps.len()) {
         let step = job.steps[i]
         let blob = reply.blob.view_of()[from..from + parts[i].bytes]
         from += parts[i].bytes
         let failed = parts[i].answer is .Failed { .. }
-        if step.quiet && !failed {
-            if parts[i].answer is .Outline { text } { before = text.clone() }
+        let last = !step.quiet
+        if step.quiet && !failed && !(parts[i].answer is .Opened { .. }) {
+            if parts[i].answer is .Outline { text, errors: n } {
+                before = text.clone()
+                errors = n
+            }
             continue
         }
-        let one = if parts[i].answer is .Outline { text } && step.kind != .Snapshot { mcp.Tool.Result.text(changes(before, text)) } else { word(step.kind, parts[i].answer, blob) }
-        if job.kind == .Run { content.push(.Text("${step.number} ${tool_name(step.kind)}:")) }
+        let one = if parts[i].answer is .Outline { text, .. } { word_outline(step, before, text) } else { word(step.kind, parts[i].answer, blob) }
+        if job.kind == .Run && !(step.kind == .Open && last) { content.push(.Text("${step.number} ${tool_name(step.kind)}:")) }
         for c in move one.content { content.push(c) }
+        // Before all of its actions the page may have been another one, which had its own errors.
+        if step.kind == .Act && parts[i].answer is .Outline { errors: n, .. } && n > errors { content.push(.Text(if n - errors == 1 { "1 new error, see logs" } else { "${n - errors} new errors, see logs" })) }
         if failed {
             status = .Error
+            // The commands of `act` are a snapshot, the actions, a wait and a snapshot.
+            if step.kind == .Act && (step.at > 1 || job.steps.len() > 4) { content.push(.Text("at action ${step.at}, those before it are done")) }
             if step.number < steps { content.push(.Text("steps ${step.number + 1} to $steps did not run")) }
         }
     }
     mcp.Tool.Result { content: join_texts(move content), status }
 }
 
+/// As much of an outline as the step needs.
+priv fn word_outline(step: Step, before: view str, text: view str) -> mcp.Tool.Result {
+    mcp.Tool.Result.text(match step.kind {
+        .Act => if step.find.is_empty() { changes(before, text) } else { search(text, step.find, true) }
+        .Open => shorten(without_head(text), OPEN_OUTLINE)
+        _ => if step.find.is_empty() { shorten(text, MAX_OUTLINE) } else { search(text, step.find, false) }
+    })
+}
+
 priv fn tool_name(k: Kind) -> str {
-    match k { .Open => "open", .Snapshot => "snapshot", .Act => "act", .Advance => "advance", .Screenshot => "screenshot", .Style => "style", .Layout => "layout", .Diff => "diff", .Evaluate => "evaluate", .Logs => "logs", .Perf | .PerfDetail => "perf", .Video => "video", .Close => "close", .Run => "run" }
+    match k { .Open => "open", .Snapshot => "snapshot", .Act => "act", .Screenshot => "screenshot", .Style => "style", .Layout => "layout", .Diff => "diff", .Evaluate => "evaluate", .Logs => "logs", .Requests => "requests", .Perf | .PerfDetail => "perf", .Video => "video", .Close => "close", .Run => "run" }
 }
 
 /// Neighboring texts become one block, since each block costs an agent some tokens.
@@ -67,16 +88,21 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
             if !failure.hint.is_empty() { text.push(". Try: ${failure.hint}") }
             return mcp.Tool.Result.error(move text)
         }
-        .Opened { url, title, ms, errors, gaps } => {
+        .Opened { url, title, ms: _, status, failed, errors, gaps } => {
             text.push(if title.is_empty() { "(no title)" } else { title })
-            text.push("\n$url\nready in ${num(ms)} ms\n")
+            text.push(" $url\n")
+            if status >= 400 { text.push("status $status\n") }
+            if failed > 0 { text.push(if failed == 1 { "1 failed request, see requests\n" } else { "$failed failed requests, see requests\n" }) }
             if errors > 0 { text.push(if errors == 1 { "1 error, see logs\n" } else { "$errors errors, see logs\n" }) }
-            push_gaps(mut text, gaps)
+            // What only looks different belongs with a picture.
+            push_some(mut text, gaps, "behavior", "scripts may act differently: ")
+            text = text.trim().clone()
         }
-        .Image { path, width, height, gaps } => {
-            text.push("${width}x$height ")
-            if !path.is_empty() { text.push("saved to $path ") }
-            push_gaps(mut text, gaps)
+        .Image { path, width, height, scale, gaps } => {
+            text.push("${width}x$height")
+            if scale < 1.0 { text.push(", at ${num(scale)} of its size, detail shows all") }
+            if !path.is_empty() { text.push(" saved to $path") }
+            push_some(mut text, gaps, "visual", ", may differ from Chromium: ")
             if path.is_empty() {
                 return mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(blob, .Standard), mime_type: "image/png" }, .Text(move text)] }
             }
@@ -102,7 +128,7 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
                     push_sides(mut text, "margin", edges.margin)
                     push_sides(mut text, "border", edges.border)
                     push_sides(mut text, "padding", edges.padding)
-                    if scroll_width > b.w || scroll_height > b.h { text.push("\ncontent overflows: ${num(scroll_width)}x${num(scroll_height)}") }
+                    if scroll_width >= b.w + 1.0 || scroll_height >= b.h + 1.0 { text.push("\ncontent overflows: ${num(scroll_width)}x${num(scroll_height)}") }
                 }
             }
             for n in notes { text.push("\n$n") }
@@ -124,11 +150,12 @@ priv fn word(kind: Kind, answer: nt.proto.Answer, blob: [u8]) -> mcp.Tool.Result
                 if !explained { text.push("\nThe baseline has no record of its page, so causes are unknown. Save it again with screenshot to get them.") }
             }
         }
-        .Outline { text: outline } => { text.push(if outline.is_empty() { "nothing is on the page" } else { outline }) }
+        .Outline { text: outline, .. } => { text.push(outline) }
         .Value { text: value } => {
             text.push(cut(value, MAX_VALUE))
             if value.len() > MAX_VALUE { text.push("\ncut, it has ${value.len()} bytes") }
         }
+        .Requests { entries, next } => push_requests(mut text, entries, next)
         .Logs { entries, next, dropped } => push_logs(mut text, entries, next, dropped)
         .Perf { stages, elements, boxes, slow } => {
             if kind == .PerfDetail { push_perf(mut text, stages, elements, boxes, slow) } else { push_brief(mut text, stages, elements, slow) }
@@ -179,14 +206,6 @@ priv fn push_change(mut out: str, c: nt.proto.Change) {
         if !f.to.is_empty() { out.push(" ${f.to}") }
         if !f.why.is_empty() { out.push(", ${f.why}") }
     }
-}
-
-priv fn push_gaps(mut out: str, gaps: [nt.proto.Gap]) {
-    push_some(mut out, gaps, "visual", "may differ from Chromium: ")
-    let looks_exact = true
-    for g in gaps { if g.impact == "visual" { looks_exact = false } }
-    if gaps.is_empty() { out.push("exact") }
-    push_some(mut out, gaps, "behavior", if looks_exact { "scripts may act differently: " } else { "\nscripts may act differently: " })
 }
 
 priv fn push_some(mut out: str, gaps: [nt.proto.Gap], impact: view str, intro: view str) {
@@ -291,41 +310,39 @@ priv fn push_logs(mut out: str, entries: [nt.proto.LogEntry], next: u64, dropped
     out.push("next since: $next")
 }
 
-/// More changed lines than this are only counted.
-priv const MAX_CHANGES: u64 = 40
-
-/// The lines that an action took from the outline and those it added.
-priv fn changes(before: view str, after: view str) -> str {
-    let old = std.text.split(before.to_owned(), "\n")
-    let new = std.text.split(after.to_owned(), "\n")
-    let out = ""
-    let n = push_missing(mut out, old, new, "-", 0)
-    n = push_missing(mut out, new, old, "+", n)
-    if n == 0 { return "done, the snapshot is the same" }
-    if n > MAX_CHANGES { out.push("and ${n - MAX_CHANGES} more changed lines, see snapshot\n") }
-    out.trim().clone()
+priv fn push_requests(mut out: str, entries: [nt.proto.RequestEntry], next: u64) {
+    if entries.is_empty() {
+        out.push("no requests finished")
+        return
+    }
+    let skip = if entries.len() > MAX_ENTRIES { entries.len() - MAX_ENTRIES } else { 0 }
+    if skip > 0 { out.push("older entries left out\n") }
+    for i in skip..entries.len() {
+        let e = entries[i]
+        out.push(if e.error.is_empty() { if e.status == 0 { "ok" } else { "${e.status}" } } else { e.error.clone() })
+        if e.method != "GET" { out.push(" ${e.method}") }
+        let url = short_values(e.url)
+        out.push(" ${e.kind} ${cut(url, MAX_URL)}")
+        if url.len() > MAX_URL { out.push("…") }
+        out.push(if e.redirected { "  redirected, " } else if !e.error.is_empty() { "  " } else { "  ${size(e.bytes)}, " })
+        out.push("${num(e.ms)} ms from ${num(e.start_ms)}\n")
+    }
+    out.push("next since: $next")
 }
 
-/// Writes the lines that `others` lacks. `n` counts the lines so far.
-priv fn push_missing(mut out: str, lines: [str], others: [str], sign: view str, n: u64) -> u64 {
-    // How often each line is there. A line that only moved in or out is no change.
-    let there: std.Map<str, u32> = std.Map.new()
-    for l in others {
-        let key = l.trim().clone()
-        let count = there.get(key) ?? 0
-        there.insert(move key, count + 1)
+priv const MAX_URL: u64 = 200
+
+/// An address with only the start of long values in its query and fragment. Sign-ins hand over secrets
+/// there, and nobody reads the rest.
+priv fn short_values(url: view str) -> str {
+    let from = url.find("?") ?? url.find("#") ?? { return url.to_owned() }
+    let out: str = url[0..from].clone()
+    let n: u64 = 0
+    for c in url[from..].chars() {
+        if c is '?' | '&' | '=' | '#' { n = 0 } else { n += 1 }
+        if n <= MAX_QUERY_VALUE { out.push_char(c) } else if n == MAX_QUERY_VALUE + 1 { out.push("…") }
     }
-    let total = n
-    for l in lines {
-        let key = l.trim().clone()
-        if key.is_empty() { continue }
-        let count = there.get(key) ?? 0
-        if count > 0 {
-            there.insert(move key, count - 1)
-            continue
-        }
-        total += 1
-        if total <= MAX_CHANGES { out.push("$sign $key\n") }
-    }
-    total
+    out
 }
+
+priv const MAX_QUERY_VALUE: u64 = 12
