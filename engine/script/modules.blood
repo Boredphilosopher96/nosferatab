@@ -5,6 +5,8 @@ namespace nt.script
 @derive(Copy, Eq, Show)
 priv enum ModuleState {
     Loading
+    /// Its text is here, and nothing but a `link` asked for it so far.
+    Fetched
     Ready
     /// It could not be loaded.
     Missing
@@ -30,6 +32,10 @@ priv struct Mod {
     kind: str
     request: nt.net.RequestId
     state: ModuleState
+    /// Whether a script asked for it, and not only a `link`.
+    is_wanted: bool
+    /// The text, while it is only fetched.
+    source: str
     value: Value
     /// Why it is broken, for all that ask for it.
     problem: Option<Exception>
@@ -61,9 +67,11 @@ pub struct Modules {
     /// Promises of modules that were run. A rejection of one is an error of the page, not of a promise.
     priv runs: Vec<(Value, u32)>
     priv imports_open: Vec<OpenImport>
+    /// The `link` elements that wait to hear of their modules.
+    priv preloads: Vec<(nt.base.NodeRef, u32)>
 }
 
-pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [] } }
+pub fn Modules.new() -> Modules { Modules { rows: [], by_url: Map.new(), imports: [], scopes: [], hashes: Map.new(), bases: Map.new(), runs: [], imports_open: [], preloads: [] } }
 
 // Specifiers
 
@@ -215,7 +223,7 @@ priv fn add_module(h: Host, url: str, base: nt.net.Url, kind: str, fetch: Module
         let id = r.modules.rows.len().to_u32()
         r.modules.rows.push(Mod {
             url: url.clone(), base: base.clone(), fetch, integrity: integrity.clone(), kind: kind.clone(), request: request ?? nt.net.RequestId { raw: 0 }
-            state: .Loading, value: Value { raw: 0 }, problem: .None, thrown: .None, needs_mods: [], linked: false
+            state: .Loading, is_wanted: true, source: "", value: Value { raw: 0 }, problem: .None, thrown: .None, needs_mods: [], linked: false
         })
         if request.is_some() { r.modules.by_url.insert(key_of_module(url, kind), id) }
         id
@@ -227,10 +235,11 @@ priv fn add_module(h: Host, url: str, base: nt.net.Url, kind: str, fetch: Module
 priv struct Importer { base: nt.net.Url, fetch: ModuleFetch, is_late: bool }
 
 /// The module at a URL, which starts to load if it is new.
-priv fn module_at(h: Host, url: str, kind: str, integrity: Option<str>, by: Importer, node: nt.base.NodeRef) -> u32 {
+priv fn module_at(h: Host, url: str, kind: str, integrity: Option<str>, by: Importer, node: nt.base.NodeRef) -> u32 needs { Js } {
     let key = key_of_module(url, kind)
     let known = h.realm({ mut r => r.modules.by_url.get(key) ?? std.u32.MAX }) ?? std.u32.MAX
     if known != std.u32.MAX {
+        want_module(h, known, by, node)
         retry_missing(h, known, by, node)
         return known
     }
@@ -244,8 +253,71 @@ priv fn module_at(h: Host, url: str, kind: str, integrity: Option<str>, by: Impo
     add_module(h, url, full, kind, by.fetch, hash, .Some(request ?? nt.net.RequestId { raw: 0 }))
 }
 
+/// A script asks for a module that may have been for a `link` alone.
+priv fn want_module(h: Host, id: u32, by: Importer, node: nt.base.NodeRef) needs { Js } {
+    let found = h.realm() { mut r =>
+        let at = id.to_u64()
+        r.modules.rows[at].is_wanted = true
+        let state = r.modules.rows[at].state
+        if state == .Fetched { r.modules.rows[at].state = .Loading }
+        (state, r.modules.rows[at].request, r.modules.rows[at].base.href(), std.mem.take(mut r.modules.rows[at].source))
+    }
+    let .Some((state, request, url, source)) = move found else { return }
+    if state == .Loading && !by.is_late { let _ = h.page.with({ mut p => p.want_now(request) }) }
+    if state == .Fetched { compile(h, id, source, url, by.is_late, node) }
+}
+
+/// `<link rel=modulepreload>`: fetches a module for later. What it imports waits until a script wants it.
+fn preload_module(h: Host, node: nt.base.NodeRef) needs { Js } {
+    let asked = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return Option.None }
+        let href = (attribute(p, n, nt.base.names.HREF) ?? "").trim()
+        if href.is_empty() || !p.fits_media(n) { return Option.None }
+        let .Some(url) = nt.net.Url.parse(href, .Some(p.base_url.clone())) else { return Option.None }
+        let with_cookies = (attribute(p, n, nt.base.names.CROSSORIGIN) ?? "").eq_ignore_ascii_case("use-credentials")
+        let fetch = ModuleFetch { credentials: if with_cookies { .Include } else { .SameOrigin }, policy: p.policy_of(n) }
+        let kind = preload_kind(attribute(p, n, nt.base.names.AS) ?? "")
+        Option.Some((url.href(), kind, attribute(p, n, nt.base.names.INTEGRITY), Importer { base: p.url.clone(), fetch, is_late: true }))
+    }
+    let .Some(.Some((url, wanted, integrity, by))) = move asked else { return }
+    let .Some(kind) = wanted else { return queue(h, .Fire { target: .Node { node }, name: nt.base.names.ERROR }) }
+    let key = key_of_module(url, kind)
+    let known = h.realm({ mut r => if r.modules.by_url.contains(key) { Option.Some(r.modules.by_url.get(key) ?? 0) } else { Option.None } }) ?? .None
+    let id = known ?? module_at(h, url, kind, integrity, by, node)
+    let is_here = h.realm() { mut r =>
+        let at = id.to_u64()
+        if known.is_none() { r.modules.rows[at].is_wanted = false }
+        let is_here = r.modules.rows[at].state != .Loading
+        if !is_here { r.modules.preloads.push((node, id)) }
+        is_here
+    }
+    if is_here == .Some(true) { queue(h, .Fire { target: .Node { node }, name: nt.base.names.LOAD }) }
+}
+
+/// The kind of module that the `as` of a `link` names. None for what can't be a module. Unknown words
+/// count as scripts.
+priv fn preload_kind(word: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(word)
+    match name {
+        "style" => .Some("css")
+        "json" | "text" => .Some(name)
+        "audio" | "document" | "embed" | "fetch" | "font" | "frame" | "iframe" | "image" | "manifest" | "object" | "report" | "track" | "video" | "webidentity" | "xslt" => .None
+        _ => .Some("")
+    }
+}
+
+/// Tells the `link` elements that asked for a module what became of it.
+priv fn tell_links(h: Host, id: u32, ok: bool) {
+    let nodes = h.realm() { mut r =>
+        let nodes = [p.0 for p in r.modules.preloads if p.1 == id]
+        r.modules.preloads.retain({ p => p.1 != id })
+        nodes
+    } ?? []
+    for node in nodes { queue(h, .Fire { target: .Node { node }, name: if ok { nt.base.names.LOAD } else { nt.base.names.ERROR } }) }
+}
+
 /// Asks again for what could not be loaded, somewhere below a module that is wanted once more.
-priv fn retry_missing(h: Host, root: u32, by: Importer, node: nt.base.NodeRef) {
+priv fn retry_missing(h: Host, root: u32, by: Importer, node: nt.base.NodeRef) needs { Js } {
     let gone = h.realm() { mut r =>
         let out: Vec<(u32, u64, str, str, nt.net.Url, ModuleFetch)> = []
         if r.modules.rows[root.to_u64()].linked { return out }
@@ -406,16 +478,28 @@ pub fn module_loaded(h: Host, request: nt.net.RequestId, node: nt.base.NodeRef, 
             r.modules.rows[i].state = .Missing
             // The next script that wants it asks again.
             let _ = r.modules.by_url.remove(key_of_module(r.modules.rows[i].url, kind))
-            return Option.None
         }
-        Option.Some((i.to_u32(), r.modules.rows[i].base.clone(), kind))
+        Option.Some((i.to_u32(), r.modules.rows[i].base.clone(), kind, is_good))
     }
-    let .Some(.Some((id, base, kind))) = move found else { return }
+    let .Some(.Some((id, base, kind, is_good))) = move found else { return }
+    tell_links(h, id, is_good)
+    if !is_good { return }
     let .Some(a) = answer else { return }
     let source = script_text(a.bytes)
     let url = base.href()
     let made = match kind {
-        "" => { return compile(h, id, source, url, false, node) }
+        "" => {
+            let is_wanted = h.realm() { mut r =>
+                let at = id.to_u64()
+                if !r.modules.rows[at].is_wanted {
+                    r.modules.rows[at].state = .Fetched
+                    r.modules.rows[at].source = source.clone()
+                }
+                r.modules.rows[at].is_wanted
+            }
+            if is_wanted == .Some(true) { compile(h, id, source, url, false, node) }
+            return
+        }
         "css" => try css_module(h, source, url)
         "text" => try Js.json_module(main_world(h), std.json.encode(source), url)
         _ => try Js.json_module(main_world(h), source, url)
@@ -482,7 +566,7 @@ priv fn link(h: Host, root: u32) -> Linked needs { Js } {
         for id in ids {
             let at = id.to_u64()
             match r.modules.rows[at].state {
-                .Missing | .Loading => { missing = true }
+                .Missing | .Loading | .Fetched => { missing = true }
                 .Broken => {
                     if !broken && r.modules.rows[at].problem is .Some(e) {
                         problem = .Some(same_exception(e))
