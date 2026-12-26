@@ -37,6 +37,8 @@ pub struct RuleRow {
     pub head: str
     /// The declarations before the first rule inside.
     pub decls: str
+    /// The same as values, once a script has changed them.
+    pub set: Option<Vec<nt.style.Property>>
     pub rules: Vec<u32>
     priv has_block: bool
     priv is_open: bool
@@ -83,7 +85,7 @@ priv fn Cssom.add_sheet(mut o: Cssom, move row: SheetRow) -> u32 {
 
 priv fn Cssom.add_rule(mut o: Cssom, sheet: u32, parent: u32, kind: nt.css.RuleKind, move text: str) -> u32 {
     let row = RuleRow {
-        sheet, parent, kind, text: move text, head: "", decls: "", rules: [], has_block: true, is_open: false, is_gone: false, is_seen: false
+        sheet, parent, kind, text: move text, head: "", decls: "", set: .None, rules: [], has_block: true, is_open: false, is_gone: false, is_seen: false
     }
     if o.free_rules.try_pop() is .Some(id) {
         o.rules[id.to_u64()] = move row
@@ -240,6 +242,7 @@ priv fn frame_of(o: Cssom, parent: u32) -> str {
             .Page => { return "@page{" }
             .FontFeatureValues => { return "@font-feature-values x{" }
             .Style => { return "x{" }
+            .Scope => { return "@scope{" }
             _ => {}
         }
         at = o.rules[at.to_u64()].parent
@@ -299,9 +302,17 @@ priv fn decls_text(sheet: nt.css.Sheet, all: nt.css.Span) -> str {
     for i in all.start.to_u64()..all.end.to_u64() {
         let d = sheet.decls[i]
         if out.len() > 0 { out.push(" ") }
-        out.push(sheet.text[d.start.to_u64()..d.value.start.to_u64()])
-        // An empty value has no place of its own.
-        if !out.ends_with(":") && !std.text.trim(out).ends_with(":") { out.push(":") }
+        // Up to the colon: a comment can follow before the value.
+        let head = sheet.text[d.start.to_u64()..d.value.start.to_u64()]
+        let t = nt.css.Tokenizer.new(head)
+        let end: u64 = 0
+        while true {
+            let k = t.next()
+            if k.kind is .Colon | .Eof { break }
+            end = k.end.to_u64()
+        }
+        out.push(head[0..end])
+        out.push(": ")
         out.push(sheet.slice(d.value))
         if d.is_important() { out.push(" !important") }
         out.push(";")
@@ -379,7 +390,7 @@ priv fn flush_sheets(mut p: Page) {
     for id in p.cssom.adopted { p.cssom.sheets[id.to_u64()].is_stale = false }
     for place in p.cssom.adopted.len().to_u32()..p.cssom.placed { p.styles.drop_adopted(place) }
     p.cssom.placed = p.cssom.adopted.len().to_u32()
-    ask_imports(mut p, p.doc.handle(nt.dom.ROOT), 0)
+    note_wanted(mut p)
 }
 
 priv fn sheet_text(o: Cssom, i: u64) -> str {
@@ -399,13 +410,24 @@ pub fn Page.insert_rule(mut p: Page, sheet: u32, parent: u32, text: view str, in
     if parent == NO_ROW { split_sheet(mut p, sheet) } else { p.open_rule(parent) }
     let count = p.cssom.count(sheet, parent)
     if index > count { return .Some(.Index { most: count }) }
-    let .Some((kind, whole)) = read_one(mut p, parent, text) else { return .Some(.Syntax) }
+    let (kind, whole) = match read_one(mut p, parent, text) {
+        .Some(found) => found
+        .None => {
+            if parent == NO_ROW { return .Some(.Syntax) }
+            // Only with a style rule or a scope around it can text be declarations.
+            if frame_of(p.cssom, parent) is "x{" | "@scope{" && read_declarations(mut p, parent, text) is .Some(decls) { (nt.css.RuleKind.NestedDecls, decls) } else {
+                let is_rule = read_one(mut p, NO_ROW, text) is .Some((kind, _)) && kind != .Style
+                return .Some(if is_rule { .Order } else { .Syntax })
+            }
+        }
+    }
     if parent == NO_ROW {
         if kind == .Import && p.cssom.sheets[sheet.to_u64()].made { return .Some(.Syntax) }
         let k = rank(kind)
         let before = if index == 0 { 0u32 } else { rank(p.cssom.kind_at(sheet, index - 1)) }
         let after = if index == count { 3u32 } else { rank(p.cssom.kind_at(sheet, index)) }
-        if k != 0 && (k < before || after != 0 && k > after) { return .Some(.Order) }
+        // A layer statement can stand anywhere, but nothing else comes between imports.
+        if k != 0 && (k < before || after != 0 && k > after) || k == 3 && p.cssom.has_later_import(sheet, index) { return .Some(.Order) }
     } else if rank(kind) == 1 || rank(kind) == 2 { return .Some(.Order) }
     let id = p.cssom.add_rule(sheet, parent, kind, move whole)
     // The index was checked above.
@@ -416,6 +438,19 @@ pub fn Page.insert_rule(mut p: Page, sheet: u32, parent: u32, text: view str, in
 
 priv fn Cssom.count(o: Cssom, sheet: u32, parent: u32) -> u32 {
     (if parent == NO_ROW { o.sheets[sheet.to_u64()].rules.len() } else { o.rules[parent.to_u64()].rules.len() }).to_u32()
+}
+/// Whether an `@import` or `@namespace` stands at `from` or behind it.
+priv fn Cssom.has_later_import(o: Cssom, sheet: u32, from: u32) -> bool {
+    for i in from..o.count(sheet, NO_ROW) {
+        match rank(o.kind_at(sheet, i)) { 0 => {}, 1 | 2 => { return true }, _ => { return false } }
+    }
+    false
+}
+/// Whether a style rule can have the selector where it stands.
+pub fn Page.takes_selector(mut p: Page, id: u32, text: view str) -> bool {
+    let head = "$text{}"
+    if read_one(mut p, p.cssom.rules[id.to_u64()].parent, head) is .Some((kind, whole)) { return kind == .Style && whole.len() == head.len() }
+    false
 }
 priv fn Cssom.kind_at(o: Cssom, sheet: u32, i: u32) -> nt.css.RuleKind { o.rules[o.sheets[sheet.to_u64()].rules[i.to_u64()].to_u64()].kind }
 
@@ -430,6 +465,19 @@ priv fn read_one(mut p: Page, parent: u32, text: view str) -> Option<(nt.css.Rul
     let me: u64 = if frame.is_empty() { 0 } else { 1 }
     if parsed.rules.len() <= me || parsed.rules[me].end.to_u64() != parsed.rules.len() { return .None }
     .Some((parsed.rules[me].kind, move part.text))
+}
+
+/// The declarations in `text`, when it has nothing else and at least one is valid.
+priv fn read_declarations(mut p: Page, parent: u32, text: view str) -> Option<str> {
+    let whole = "${frame_of(p.cssom, parent)}&{}$text}"
+    let parsed = nt.css.Sheet.parse(mut p.names, move whole, nt.css.Options {})
+    if parsed.rules.len() != 3 || parsed.rules[2].kind != .NestedDecls || parsed.rules[2].decls.is_empty() { return .None }
+    let all = parsed.rules[2].decls
+    for i in all.start.to_u64()..all.end.to_u64() {
+        let d = parsed.decls[i]
+        if d.is_custom() || nt.css.supports(d.prop, parsed.text, d.value) { return .Some(decls_text(parsed, all)) }
+    }
+    .None
 }
 
 /// Takes a rule out. False when there is none at `index`.
@@ -473,6 +521,7 @@ priv fn Cssom.free_rule(mut o: Cssom, id: u32) {
     o.rules[at].text = ""
     o.rules[at].head = ""
     o.rules[at].decls = ""
+    o.rules[at].set = .None
     o.free_rules.push(id)
 }
 

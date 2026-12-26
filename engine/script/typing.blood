@@ -18,6 +18,8 @@ priv enum Way { Back, On, Up, Down }
 priv enum Edit {
     /// Types what the text parameter says.
     Insert
+    /// The same for `execCommand`, without `textInput`.
+    Command
     /// Puts it there in one go.
     Paste
     Cut
@@ -200,6 +202,27 @@ priv fn fire_input(h: Host, node: nt.base.NodeRef, name: view str, kind: view st
 const INPUT_DATA: u32 = field_key(INPUT_EVENT, "data")
 const INPUT_KIND: u32 = field_key(INPUT_EVENT, "inputType")
 
+const TEXT_DATA: u32 = field_key(TEXT_EVENT, "data")
+
+/// `textInput`, which comes between `beforeinput` and the change when text goes in. Answers whether the
+/// page canceled it. EventHandler::HandleTextInputEvent.
+priv fn fire_text_input(h: Host, node: nt.base.NodeRef, text: view str) -> bool needs { Js } {
+    let atom = find_name(h, "textInput")
+    let made = h.realm() { mut r =>
+        if !r.events.is_heard(atom) { Option.None } else {
+            let id = r.events.create(TEXT_EVENT, atom, Init { bubbles: true, cancelable: true, composed: true }, r.now_ms())
+            r.events.set_trusted(id, true)
+            r.events.set_field(id, VIEW, .Target { target: .Window })
+            r.events.set_field(id, TEXT_DATA, .Text { text: text.to_owned() })
+            Option.Some(id)
+        }
+    }
+    let .Some(.Some(id)) = made else { return false }
+    let canceled = dispatch(h, id, as_target(node))
+    let _ = h.realm({ mut r => r.events.done(id) })
+    canceled
+}
+
 /// Queues `selectionchange` at a field, and `select` before it when something is selected now. For
 /// `select()` and `setSelectionRange()` too.
 pub fn selection_changed(h: Host, node: nt.base.NodeRef) {
@@ -223,6 +246,7 @@ priv fn commit_edit(h: Host, node: nt.base.NodeRef) needs { Js } {
         if p.input.edited != node { return false }
         p.input.edited = no_node()
         let .Some(n) = p.connected(node) else { return false }
+        p.mark_interacted([n])
         p.value_of(n) != p.input.edited_from
     }
     if changed == .Some(true) { fire_change(h, node, false) }
@@ -245,7 +269,7 @@ priv fn typing_place(h: Host) -> (nt.base.NodeRef, Place) {
 
 priv fn edit_kind(e: Edit) -> str {
     match e {
-        .Insert => "insertText"
+        .Insert | .Command => "insertText"
         .Paste => "insertFromPaste"
         .Cut => "deleteByCut"
         .Break => "insertLineBreak"
@@ -262,8 +286,10 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
     let locked = h.page.with({ mut p => p.is_disabled(node.node) || deletes && is_read_only(p, node.node) }) ?? true
     if locked { return }
     let kind = edit_kind(e)
-    let data = if e is .Insert | .Paste { Option.Some(text) } else { Option<view str>.None }
+    let data = if e is .Insert | .Command | .Paste { Option.Some(text) } else { Option<view str>.None }
     if fire_input(h, node, "beforeinput", kind, data, true) { return }
+    let is_line = e is .Break && h.page.with({ mut p => p.is_html(node.node, nt.base.names.TEXTAREA) }) == .Some(true)
+    if (e is .Insert | .Paste || is_line) && fire_text_input(h, node, if is_line { "\n" } else { text.to_owned() }) { return }
     let done = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return (false, false) }
         if is_read_only(p, n) || !p.is_text_field(n) { return (false, false) }
@@ -271,7 +297,7 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
         let before = p.selection_of(n)
         let new = match e {
             .Cut => ""
-            .Insert | .Paste => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
+            .Insert | .Command | .Paste => if p.doc.input_type(n) == .Some(.Number) { number_part(text) } else { text.to_owned() }
             .Break => if p.is_html(n, nt.base.names.TEXTAREA) { "\n" } else { "" }
             .Delete { way, reach } => {
                 if before.from == before.to {
@@ -284,7 +310,7 @@ priv fn edit_field(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) need
             }
         }
         let changes = !new.is_empty() || deletes
-        let run = match e { .Insert | .Break => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Paste | .Cut => nt.page.Run.Whole }
+        let run = match e { .Insert | .Command | .Break => nt.page.Run.Typing, .Delete { .. } => nt.page.Run.Deleting, .Paste | .Cut => nt.page.Run.Whole }
         let changed = changes && p.edit(n, new, run, before)
         if changed && p.input.edited != node {
             p.input.edited = node
@@ -462,12 +488,14 @@ priv fn slide(h: Host, k: Key) -> bool needs { Js } {
 }
 
 /// Types text into the focused element, as an input method does: without key events.
-pub fn insert_text(h: Host, text: view str) needs { Js } {
+pub fn insert_text(h: Host, text: view str) needs { Js, nt.text.Shaper } { enter_text(h, .Insert, text) }
+
+priv fn enter_text(h: Host, e: Edit, text: view str) needs { Js, nt.text.Shaper } {
     if text.is_empty() { return }
     let (node, place) = typing_place(h)
     match place {
-        .Field => edit_field(h, node, .Insert, text)
-        .Region => edit_region(h, node, .Insert, text)
+        .Field => edit_field(h, node, e, text)
+        .Region => edit_region(h, node, e, text)
         .Nowhere => {
             // Dates, colors and the like take keys too, each in a way of its own.
             let known = h.page.with({ mut p => p.is_html(node.node, nt.base.names.INPUT) && !is_button(p, node.node) }) ?? false
@@ -478,11 +506,12 @@ pub fn insert_text(h: Host, text: view str) needs { Js } {
 
 /// Edits a `contenteditable` element. There is no selection in documents yet, so the caret counts as
 /// being at the end, or everything as selected after a select-all.
-priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js } {
+priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) needs { Js, nt.text.Shaper } {
     note(h, "input.rich-text-caret", node)
     let kind = if e is .Break { "insertParagraph" } else { edit_kind(e) }
-    let data = if e is .Insert { Option.Some(text) } else { Option<view str>.None }
+    let data = if e is .Insert | .Command { Option.Some(text) } else { Option<view str>.None }
     if fire_input(h, node, "beforeinput", kind, data, true) { return }
+    if e is .Insert | .Paste | .Break && fire_text_input(h, node, if e is .Break { "\n" } else { text.to_owned() }) { return }
     let changed = h.page.with() { mut p =>
         let .Some(n) = p.connected(node) else { return false }
         let before = p.doc.version()
@@ -501,7 +530,7 @@ priv fn edit_region(h: Host, node: nt.base.NodeRef, e: Edit, text: view str) nee
             at = p.doc.node(at).last
         }
         match e {
-            .Insert | .Paste => {
+            .Insert | .Command | .Paste => {
                 if !last.is_none() { p.doc.set_text(last, "${p.doc.text(last)}$text") }
                 else if (try p.doc.create_text(.Text, text.to_owned())).ok() is .Some(t) {
                     // Text goes beside an element like `img` that ends the region. A line that holds

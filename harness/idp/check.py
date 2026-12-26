@@ -370,8 +370,17 @@ if sys.platform == "linux":
     keeper = int(subprocess.run(["pgrep", "-P", str(serving.pid)], capture_output=True, text=True).stdout.split()[0])
     check("it is not in the memory of the pages' process", not memory_of(serving.pid), memory_of(serving.pid))
     # Or the search above would prove nothing.
-    check("it isn't told to write down the keys of its connections", b"SSLKEYLOGFILE" not in open(f"/proc/{keeper}/environ", "rb").read())
-    check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
+    if os.geteuid() == 0:
+        check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
+        check("the keeper isn't told to write down the keys of its connections", b"SSLKEYLOGFILE" not in open(f"/proc/{keeper}/environ", "rb").read())
+    else:
+        check("the same search finds it in this one's", bool(memory_of(os.getpid())))
+        for part in ("mem", "environ"):
+            try:
+                open(f"/proc/{keeper}/{part}", "rb").close()
+                check(f"no other program of this user reads the keeper's {part}", False, "it could")
+            except PermissionError:
+                check(f"no other program of this user reads the keeper's {part}", True)
 check("the program ends well, and its keeper with it", end(serving, d))
 
 # An agent, which has only the tools of `nosferatab mcp`
