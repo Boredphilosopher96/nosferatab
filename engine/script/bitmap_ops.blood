@@ -1,0 +1,94 @@
+/// Makes `ImageBitmap`s for [[BITMAP_SETUP]].
+namespace nt.script
+
+/// `source, kind, width, height, sx, sy, sw, sh, dw, dh, flags`. Kind 0 is something that `drawImage` can
+/// take, 1 a typed array of that many pixels, 2 the bytes of a file. A crop without a width is all of the
+/// source, and a side of 0 follows the other. Flag 1 turns it upside down, and the next two bits are the quality.
+priv fn make_bitmap(mut p: nt.page.Page, c: Call, args: [Arg]) needs { Js, nt.paint.Raster } {
+    let found: Option<Source> = .None
+    let own = nt.canvas.NO_IMAGE
+    match num(args, 1).to_u32_sat() {
+        0 => {
+            found = source_of(mut p, c, arg(args, 0))
+            if found.is_none() { return Js.throw_dom("InvalidStateError", "The source image could not be decoded.") }
+        }
+        1 => {
+            let pixels: Vec<u8> = []
+            let (w, h) = (num(args, 2).to_u32_sat(), num(args, 3).to_u32_sat())
+            let format = num(args, 11).to_u32_sat() & nt.canvas.FORMAT
+            let each: u64 = if format & nt.canvas.FLOATS != 0 { 8 } else { 4 }
+            if !Js.read_bytes(Value { raw: arg(args, 0).handle }, mut pixels) || w == 0 || h == 0 || w > 65535 || h > 65535 || pixels.len() != w.to_u64() * h.to_u64() * each {
+                return Js.throw_dom("InvalidStateError", "The source data has been detached.")
+            }
+            let x = nt.canvas.Context.new(w, h, false)
+            x.put_pixels(pixels, w.to_u64() * each, 0, 0, nt.base.PxRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }, format)
+            own = drawn(w, h, x, format)
+            found = .Some(Source { image: own, width: w.to_f64(), height: h.to_f64(), canvas: .None, can_change: true, is_tainted: false, format })
+        }
+        _ => {
+            let file: Vec<u8> = []
+            let _ = Js.read_bytes(Value { raw: arg(args, 0).handle }, mut file)
+            found = source_in_file(mut p, move file)
+            if found is .Some(s) { own = s.image }
+        }
+    }
+    let .Some(s) = found else { return Js.throw_dom("InvalidStateError", "The source image could not be decoded.") }
+    let from = [num(args, 4), num(args, 5), num(args, 6), num(args, 7)]
+    if !std.f64.is_finite(from[2]) { from = [0.0, 0.0, s.width, s.height] }
+    let (dw, dh) = (num(args, 8), num(args, 9))
+    let (w, h) = (std.f64.abs(from[2]), std.f64.abs(from[3]))
+    let (tw, th) = if dw > 0.0 && dh > 0.0 { (dw, dh) } else if dw > 0.0 { (dw, (dw * h / w).ceil()) } else if dh > 0.0 { ((dh * w / h).ceil(), dh) } else { (w, h) }
+    let (width, height) = (tw.to_u32_sat(), th.to_u32_sat())
+    // Refused before any memory is taken.
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() > 1 << 28 {
+        if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
+        return Js.throw_dom("InvalidStateError", "The ImageBitmap could not be allocated.")
+    }
+    let flags = num(args, 10).to_u32_sat()
+    let x = nt.canvas.Context.new(width, height, false)
+    x.state.quality = std.num.max(flags >> 1 & 3, 1)
+    x.state.smooth = flags >> 1 & 3 != 0
+    x.send_smoothing()
+    if flags & 1 != 0 { x.set_matrix(nt.canvas.Matrix { d: -1.0, f: th, ..nt.canvas.IDENTITY }) }
+    x.image(s.image, (s.width, s.height), from, [0.0, 0.0, tw, th])
+    let format = s.format & ~nt.canvas.OPAQUE
+    let image = drawn(width, height, x, format)
+    if own != nt.canvas.NO_IMAGE { p.canvases.old.push(own) }
+    if image == nt.canvas.NO_IMAGE { return Js.throw_dom("InvalidStateError", "The ImageBitmap could not be allocated.") }
+    forget_paints(mut p, c)
+    ret_object(c, IMAGE_BITMAP, .Bitmap { picture: nt.canvas.Picture { image, width, height, is_tainted: s.is_tainted, format } })
+    p.free_bitmaps()
+}
+
+/// A bitmap of its own with what the context recorded.
+priv fn drawn(width: u32, height: u32, x: nt.canvas.Context, format: u32) -> nt.base.ImageId needs { nt.paint.Raster } {
+    let open = nt.paint.Raster.open_canvas(width, height, format)
+    if open == nt.canvas.NO_IMAGE { return open }
+    let done = nt.paint.Raster.draw_canvas(open, x.list.bytes.view_of())
+    if done != nt.canvas.NO_IMAGE { open = done }
+    let still = nt.paint.Raster.copy_canvas(open)
+    nt.paint.Raster.close_canvas(open)
+    still
+}
+
+/// Decodes a file into a bitmap that the caller frees.
+priv fn source_in_file(mut p: nt.page.Page, move file: Vec<u8>) -> Option<Source> needs { nt.paint.Raster } {
+    let key = p.images.key_of("nt:createImageBitmap")
+    let row = p.images.add(key)?
+    let _ = p.images.arrived(row, move file, false, false, true, { _ => Option.None })
+    let image = p.images.get(row)
+    let found: Option<Source> = .None
+    if image.state == .Ready {
+        let (width, height) = image.info.natural()
+        p.send_images()
+        // What the raster has goes with the row, so the pixels move to a bitmap.
+        let x = nt.canvas.Context.new(width, height, false)
+        let all: [f64; 4] = [0.0, 0.0, width.to_f64(), height.to_f64()]
+        x.image(p.images.id(row), (width.to_f64(), height.to_f64()), all, all)
+        let own = drawn(width, height, x, 0)
+        if own != nt.canvas.NO_IMAGE { found = .Some(Source { image: own, width: width.to_f64(), height: height.to_f64(), canvas: .None, can_change: true, is_tainted: false }) }
+    }
+    p.images.forget(row)
+    p.send_images()
+    found
+}
