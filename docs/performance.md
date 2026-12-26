@@ -102,9 +102,16 @@ compare pictures with it.
 
 **Fixed costs on the Mac.** V8 from process start to the end of a small script, with 120 interfaces: 4.9 ms
 and 11.1 MB with all of them on the global object, 3.3 ms and 8.7 MB from a startup snapshot, and 2.4 ms and
-5.8 MB when each interface is built the first time a script names it. **So we build them on first use and
-don't need a snapshot.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
+5.8 MB when each interface is built the first time a script names it. **So we build them on first use.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
 costs 5.8 ms, more than V8, so it is asked for on its own thread, and only when a page uses one.
+
+**What a new page costs.** Every page needs a V8 context, and whatever is put into one is paid for by every
+page. So nothing is set up there: web APIs written in JavaScript have stand-ins in V8's template (`Late` in
+`engine/script/js.blood`), and the first use of one runs the script that makes its group. The fetch library
+finishes only the classes that a page gets to see. The shipped program also carries a snapshot of a new
+context, 0.5 MB, which `tools/build.sh` makes, so it can't differ from the program. Copying it takes 7 million
+instructions instead of 13 to build one, and V8's own bare context is 4 of these. A snapshot of a context with
+the setup scripts run costs more than the scripts it saves: 0.12 MB in each page.
 
 ## Budgets
 
