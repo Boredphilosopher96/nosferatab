@@ -3,47 +3,61 @@ namespace nt.layout
 
 pub fn Tree.new() -> Tree { Tree { fragments: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], margins: [], scrollers: [], fixed: [], stuck: [], grids: [], track_ranges: [], track_sizes: [] } }
 
+/// Lays a page out from nothing. See [[Kept.layout]].
+pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
+    let k = Kept.new()
+    k.layout(doc, mut styles, images, viewport, mut tree, mut ledger)
+}
+
 /// Replaces the content of `tree`. Fragment 0 is the initial containing block: as big as the
 /// viewport, its node is the document, and its `scrollable` is the size of the whole page. Nothing is
 /// scrolled yet, but sticky boxes are in their place. In `by_node`, 0 means no box for every node but
-/// the document. `styles` is written only to intern the styles of anonymous boxes.
-pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
-    let boxes = build_boxes(doc, mut styles, mut ledger)
-    read_tables(doc, mut styles, images, mut boxes, viewport, mut ledger)
+/// the document. `styles` is written only to intern the styles of anonymous boxes. Goes on from the
+/// last layout where it can.
+pub fn Kept.layout(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
+    // Results point into these lists.
+    k.work.pieces = std.mem.take(mut tree.pieces)
+    k.work.glyphs = std.mem.take(mut tree.glyphs)
+    k.work.track_ranges = std.mem.take(mut tree.track_ranges)
+    k.work.track_sizes = std.mem.take(mut tree.track_sizes)
+    let is_new = !k.catch_up(doc, mut styles, images, viewport, mut ledger)
     // Layout reads the styles while it shapes text, so the fonts step out of them.
-    let _ = styles.text.trim()
-    let text = std.mem.replace(mut styles.text, nt.text.Text.new(std.crypto.SipKey.from_bytes([0; 16])))
-    let input = Input { doc, styles, images, boxes, viewport }
-    let w = Work.new(boxes.rows.len(), move text, std.mem.replace(mut ledger, nt.base.Ledger.new()))
-    w.pieces = std.mem.take(mut tree.pieces)
-    w.glyphs = std.mem.take(mut tree.glyphs)
-    w.margins = std.mem.take(mut tree.margins)
-    w.margins.clear()
-    w.pieces.clear()
-    w.glyphs.clear()
+    std.mem.swap(mut styles.text, mut k.work.text)
+    std.mem.swap(mut ledger, mut k.work.ledger)
+    if is_new {
+        k.work.pieces.clear()
+        k.work.glyphs.clear()
+        k.work.track_ranges.clear()
+        k.work.track_sizes.clear()
+    }
+    run(mut k.work, Input { doc, styles, images, boxes: k.boxes, viewport }, mut tree)
+    k.finished(is_new)
+    std.mem.swap(mut ledger, mut k.work.ledger)
+    std.mem.swap(mut styles.text, mut k.work.text)
+}
+
+priv fn run(mut w: Work, input: Input, mut tree: Tree) needs { nt.text.Shaper } {
+    let size = input.viewport.size
     let space = Space {
-        available_inline: viewport.size.w, available_block: .Some(viewport.size.h)
-        percent_inline: .Some(viewport.size.w), percent_block: .Some(viewport.size.h)
+        available_inline: size.w, available_block: .Some(size.h), percent_inline: .Some(size.w), percent_block: .Some(size.h)
         fixed_inline: true, fixed_block: true, ..Space.new()
     }
     let root = layout_box(mut w, input, VIEWPORT_BOX, space, Flow.fresh()).result
     place_positioned(mut w, input, root)
-    flatten(mut w, input, root, mut tree)
-    for i in 0..tree.tables.len() {
-        if tree.tables[i].column_lines.is_empty() { continue }
-        tree.tables[i].borders = std.mem.replace(mut boxes.tables[tree.tables[i].source.to_u64()].borders, .None)
+    flatten(w, input, root, mut tree)
+    for t in mut tree.tables {
+        if !t.column_lines.is_empty() { t.borders = input.boxes.tables[t.source.to_u64()].borders.clone() }
     }
     tree.place_sticky(input.styles)
     tree.pieces = std.mem.take(mut w.pieces)
-    tree.margins = std.mem.take(mut w.margins)
     tree.glyphs = std.mem.take(mut w.glyphs)
-    ledger = std.mem.replace(mut w.ledger, nt.base.Ledger.new())
-    std.mem.swap(mut styles.text, mut w.text)
+    tree.track_ranges = std.mem.take(mut w.track_ranges)
+    tree.track_sizes = std.mem.take(mut w.track_sizes)
 }
 
 /// Copies the results that `root` uses into the tree, level by level, so that the children of each
 /// fragment lie side by side. Results of abandoned attempts stay behind.
-priv fn flatten(mut w: Work, input: Input, root: ResultId, mut tree: Tree) {
+priv fn flatten(w: Work, input: Input, root: ResultId, mut tree: Tree) {
     tree.fragments.clear()
     tree.by_node.clear()
     tree.letters.clear()
@@ -51,6 +65,7 @@ priv fn flatten(mut w: Work, input: Input, root: ResultId, mut tree: Tree) {
     tree.fixed.clear()
     tree.stuck.clear()
     tree.tables.clear()
+    tree.margins.clear()
     for _ in 0..input.doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) }
     let results: Vec<ResultId> = [root]
     push_fragment(w, input, root, nt.base.Point { x: zero(), y: zero() }, 0, mut tree)
@@ -58,10 +73,12 @@ priv fn flatten(mut w: Work, input: Input, root: ResultId, mut tree: Tree) {
     while i < tree.fragments.len() {
         let item = w.item(results[i])
         if item.kind == .Box && item.text != 0 {
-            let none = TableFrame { grid: tree.fragments[i].rect, columns: [], borders: .None, column_lines: [], row_lines: [], source: 0 }
-            tree.tables.push(std.mem.replace(mut w.frames[(item.text - 1).to_u64()], move none))
+            // The result can be older than the numbers of the tables.
+            let source = input.boxes.get(item.box).text - 1
+            tree.tables.push(TableFrame { source, ..w.frames[(item.text - 1).to_u64()].clone() })
             tree.fragments[i].text = tree.tables.len().to_u32()
         }
+        w.list_margins(results[i], mut tree.margins)
         tree.fragments[i].first_child = tree.fragments.len().to_u32()
         for k in item.first_child..item.first_child + item.child_count {
             let p = w.placed[k.to_u64()]
@@ -84,8 +101,8 @@ priv fn flatten(mut w: Work, input: Input, root: ResultId, mut tree: Tree) {
         }
         i += 1
     }
-    find_scrollers(mut w, input, results, mut tree)
-    keep_grids(mut w, input, results, mut tree)
+    find_scrollers(w, input, results, mut tree)
+    keep_grids(w, input, results, mut tree)
     let taken = overflow_taken(input)
     // Children come after their parents, so going backwards sees every box after all it contains.
     while i > 1 {

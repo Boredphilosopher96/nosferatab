@@ -231,7 +231,10 @@ void v8_inspector__V8InspectorClient__BASE__runMessageLoopOnPause(void *self, in
   auto *i = static_cast<Inspector *>(self);
   if (i->paused || !i->rt->pause) return;
   i->paused = true;
+  // A script at a breakpoint isn't one without an end.
+  bool was = i->rt->watch.held.exchange(true);
   while (i->paused) i->rt->pause(i->rt->user);
+  i->rt->watch.held.store(was);
 }
 void v8_inspector__V8InspectorClient__BASE__quitMessageLoopOnPause(void *self) { static_cast<Inspector *>(self)->paused = false; }
 void v8_inspector__V8InspectorClient__BASE__runIfWaitingForDebugger(void *, int) {}

@@ -155,7 +155,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 
 | Package | Directory | Size | Needs | Scope |
 |---|---|---|---|---|
-| `incremental` | `engine/style`, `engine/layout`, `engine/paint` | M | Wave 2 layout | Reuse on small changes, to the budgets |
+| `incremental` (layout done) | `engine/style`, `engine/layout`, `engine/paint` | M | Wave 2 layout | Reuse on small changes, to the budgets |
 | `animations` | `engine/style`, `engine/page` | M | `paint-effects` | Transitions, keyframes, Web Animations, virtual time |
 | `layout-table` | `engine/layout/table` | M | `layout-block` | `core/layout/table/` |
 | `svg` | `engine/svg`, `engine/layout`, `engine/paint` | M | `paint-effects` | Inline SVG and SVG images: shapes, paths, text, gradients, `use` |
@@ -163,7 +163,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `canvas-2d` (done) | `engine/canvas`, `engine/script`, `native/skia` | M | `script-dom` | The 2D context |
 | `perf-report` | `engine/inspect` | M | `incremental` | Forced layouts with call sites, long tasks, CPU profile, heap |
 | `writing-modes` | `engine/layout` | M | `layout-inline` | Vertical text, right-to-left layout, multi-column |
-| `workers` | `engine/script` | M | `fetch-api` | Web workers, moving objects to them |
+| `workers` (started) | `engine/script` | M | `fetch-api` | Web workers, moving objects to them |
 | `reference-check` (done) | `agent/capture`, `app` | L | `cdp` | `compare --reference chromium` |
 | `hot-spots` | `native/asm` | M | `incremental` | Assembly where a profile shows it pays |
 | `fuzzing` (started) | all parsers | L | Wave 1 | Fuzz tests for HTML, CSS, display list, CDP input |
@@ -173,6 +173,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 - **One owner per directory at a time.** When two packages share one, the first named in the notes
   owns its types.
 - **Fixtures first.** Add the harness fixtures for your package, watch them fail, then build.
-- **Integrate daily.** `main` always builds, and `capture` works on `main` from the day `cli` lands.
+- **Integrate daily.** `main` always builds, because the merge queue tests every combination first.
+  `capture` works on `main` from the day `cli` lands.
 - **Shared files are append-only in practice:** `ops.blood`, `js.blood`, `computed.blood` and
   `commands.blood` change in small pull requests of their own, merged ahead of the work that uses them.

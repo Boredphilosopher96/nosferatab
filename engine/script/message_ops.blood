@@ -21,23 +21,26 @@ priv const IDLE_MS: f64 = 50.0
 /// More than any page moves at once. Keeps a made-up `length` from holding up the engine.
 priv const TRANSFER_MAX: u64 = 10_000
 
+/// A `MessagePort` object. The channel itself is a [[ChannelEnd]], which outlives the object when the
+/// port moves elsewhere.
 priv struct Port {
-    peer: u32
     is_live: bool
-    is_started: bool
-    is_closed: bool
-    /// Messages that came before the port was started.
-    early: Vec<Value>
-    /// Keeps the wrapper while it has listeners.
+    /// `None` once the port is closed or was moved.
+    end: Option<ChannelEnd>
+    was_moved: bool
+    /// The other port of the `MessageChannel` that made it.
+    sibling: u32
+    /// Keeps the wrapper while it has listeners and a message can come.
     held: Value
+    is_silent: bool
 }
 
 pub struct Ports { priv rows: Vec<Port>, priv free: Vec<u32> }
 
 pub fn Ports.new() -> Ports { Ports { rows: [], free: [] } }
 
-priv fn Ports.add(mut s: Ports) -> u32 {
-    let port = Port { peer: 0, is_live: true, is_started: false, is_closed: false, early: [], held: Value { raw: 0 } }
+priv fn Ports.add(mut s: Ports, end: ChannelEnd) -> u32 {
+    let port = Port { is_live: true, end: .Some(end), was_moved: false, sibling: 0, held: Value { raw: 0 }, is_silent: false }
     if (try s.free.pop()).ok() is .Some(id) {
         s.rows[id.to_u64()] = move port
         return id
@@ -45,21 +48,38 @@ priv fn Ports.add(mut s: Ports) -> u32 {
     s.rows.push(move port)
     (s.rows.len() - 1).to_u32()
 }
-pub fn Ports.held(s: Ports, id: u32) -> Option<Value> { if id.to_u64() < s.rows.len() { .Some(s.rows[id.to_u64()].held) } else { .None } }
+/// `None` for a port that needs no holding, because nothing can arrive.
+pub fn Ports.held(s: Ports, id: u32) -> Option<Value> {
+    let at = id.to_u64()
+    if at < s.rows.len() && s.rows[at].end.is_some() && !s.rows[at].is_silent { .Some(s.rows[at].held) } else { .None }
+}
 pub fn Ports.hold(mut s: Ports, id: u32, v: Value) { s.rows[id.to_u64()].held = v }
 
-/// A pair of ports is freed when neither has a wrapper left, because each names the other.
-/// Messages that no one will read are added to `gone`.
-pub fn Ports.release(mut s: Ports, id: u32, mut gone: Vec<Value>) {
+priv fn Ports.end(s: Ports, id: u32) -> Option<ChannelEnd> { if id.to_u64() < s.rows.len() { s.rows[id.to_u64()].end } else { .None } }
+
+/// Takes the channel from the object, and what held the object.
+priv fn Ports.take(mut s: Ports, id: u32, moved: bool) -> (Option<ChannelEnd>, Value) {
     let at = id.to_u64()
-    if at >= s.rows.len() || !s.rows[at].is_live { return }
+    if at >= s.rows.len() { return (.None, Value { raw: 0 }) }
+    if moved { s.rows[at].was_moved = true }
+    let held = std.mem.replace(mut s.rows[at].held, Value { raw: 0 })
+    (std.mem.replace(mut s.rows[at].end, .None), held)
+}
+
+/// Frees the row of a port whose wrapper is gone. The caller closes the channel's end.
+pub fn Ports.release(mut s: Ports, id: u32) -> Option<ChannelEnd> {
+    let at = id.to_u64()
+    if at >= s.rows.len() || !s.rows[at].is_live { return .None }
     s.rows[at].is_live = false
-    for v in std.mem.take(mut s.rows[at].early) { gone.push(v) }
-    s.rows[at].is_closed = true
-    let peer = s.rows[at].peer
-    if s.rows[peer.to_u64()].is_live { return }
     s.free.push(id)
-    s.free.push(peer)
+    std.mem.replace(mut s.rows[at].end, .None)
+}
+
+/// The channels of all ports, for a page that closes.
+pub fn Ports.take_all(mut s: Ports) -> Vec<ChannelEnd> {
+    let out: Vec<ChannelEnd> = []
+    for p in mut s.rows { if std.mem.replace(mut p.end, .None) is .Some(e) { out.push(e) } }
+    out
 }
 
 priv struct IdleCallback { id: u32, world: World, function: Value, due: Option<f64> }
@@ -98,30 +118,13 @@ priv fn idle_members() -> Vec<Member> {
     t
 }
 
-/// A structured clone, or `None` after throwing. `transfer` is the array of what to move instead of
-/// copying, or an object with a property of that name. Runs JavaScript.
-priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { Js } {
-    let moved = transfer_list(c, transfer)?
-    match try copy_of(c.world, v, moved) {
-        .Ok(copy) => .Some(copy)
-        .Err(e) => {
-            rethrow(move e)
-            .None
-        }
-    }
-}
+/// What a `transfer` list names: the values themselves, and the rows of the ports among them.
+priv struct Moving { values: Vec<Value>, ports: Vec<u32> }
 
-priv fn copy_of(world: World, v: Value, moved: [Value]) -> Value needs { Js } fails { Exception } {
-    Js.unpack(world, Js.pack(world, v, moved)?, [])?
-}
-
-priv fn note_transfer(c: Call) {
-    let _ = c.host.page.with() { mut p => p.ledger.note(.Script, .Behavior, "js.api.transfer", nt.base.NodeId.none()) }
-}
-
-/// The buffers to move. Ports can't be moved yet, which the ledger tells.
-priv fn transfer_list(c: Call, given: Arg) -> Option<Vec<Value>> needs { Js } {
-    let out: Vec<Value> = []
+/// `transfer` is the array of what to move instead of copying, or an object with a property of that
+/// name. `None` after throwing.
+priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
+    let out = Moving { values: [], ports: [] }
     if given.handle == 0 { return .Some(out) }
     let bytes = std.bytes.Bytes.new()
     let list = given
@@ -134,31 +137,121 @@ priv fn transfer_list(c: Call, given: Arg) -> Option<Vec<Value>> needs { Js } {
     let i: u64 = 0
     while i < TRANSFER_MAX && i.to_f64() < length.number {
         let v = option(c, list, "$i", mut bytes)?
-        if v.kind == NODE || v.kind == OBJECT && v.len != 0 && v.len != MESSAGE_PORT + 1 {
+        let is_port = v.kind == OBJECT && v.len == MESSAGE_PORT + 1
+        if v.handle == 0 {
+            Js.throw_type("Failed to convert value to 'object'.")
+            return .None
+        }
+        if v.kind == NODE || v.kind == OBJECT && v.len != 0 && !is_port {
             Js.throw_dom("DataCloneError", "Value at index $i does not have a transferable type.")
             return .None
         }
-        if v.kind == OBJECT && v.len != 0 {
-            note_transfer(c)
-        } else if v.handle != 0 { out.push(Value { raw: v.handle }) }
+        if is_port {
+            if out.ports.find_index({ x => x == v.at }).is_some() {
+                Js.throw_dom("DataCloneError", "Message port at index $i is a duplicate of an earlier port.")
+                return .None
+            }
+            out.ports.push(v.at)
+        }
+        out.values.push(Value { raw: v.handle })
         i += 1
     }
     .Some(out)
+}
+
+/// Clones `v` and takes along what `transfer` names. `source` is the port that will send it.
+/// `None` after throwing. Runs JavaScript.
+priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> Option<Message> needs { Js } {
+    let moving = transfer_list(c, transfer)?
+    let packet = match try Js.pack(c.world, v, moving.values) {
+        .Ok(p) => p
+        .Err(e) => {
+            rethrow(move e)
+            return .None
+        }
+    }
+    for i in 0..moving.ports.len() {
+        let moved = c.host.with_web({ mut w => w.ports.rows[moving.ports[i].to_u64()].was_moved }) ?? true
+        let is_source = source == .Some(moving.ports[i])
+        if !moved && !is_source { continue }
+        Js.drop_packet(packet)
+        Js.throw_dom("DataCloneError", if is_source { "Port at index $i contains the source port." } else { "Port at index $i is already neutered." })
+        return .None
+    }
+    let ports: Vec<ChannelEnd> = []
+    for id in moving.ports {
+        let (end, held) = c.host.with_web({ mut w => w.ports.take(id, true) }) ?? (.None, Value { raw: 0 })
+        if held.raw != 0 { Js.drop_value(held) }
+        if end is .Some(e) {
+            e.detach()
+            ports.push(e)
+        } else { ports.push(closed_end()) }
+    }
+    .Some(Message { packet, ports })
+}
+
+/// A structured clone, or `None` after throwing. Runs JavaScript.
+priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { Js } {
+    let message = make_message(c, v, transfer, .None)?
+    match try open_message(c.host, c.world, message) {
+        .Ok(o) => {
+            for p in o.ports { Js.drop_value(p) }
+            .Some(o.data)
+        }
+        .Err(e) => {
+            rethrow(move e)
+            .None
+        }
+    }
+}
+
+/// An end for a port that was closed before it moved.
+priv fn closed_end() -> ChannelEnd {
+    let (a, b) = ChannelEnd.pair()
+    let none: Vec<Message> = []
+    let _ = b.close(mut none)
+    a
+}
+
+/// What a message holds, as values of a world. The caller drops them.
+priv struct Opened { data: Value, ports: Vec<Value> }
+
+/// Turns a message into values, with new objects for its ports. Runs JavaScript.
+priv fn open_message(h: Host, world: World, move message: Message) -> Opened needs { Js } fails { Exception } {
+    let ports: Vec<Value> = []
+    for e in message.ports {
+        let id = h.with_web() { mut w =>
+            let id = w.ports.add(e)
+            e.attach(w.inbox, .Port { id })
+            id
+        } ?? 0
+        ports.push(Js.object(world, ObjectRef { interface: MESSAGE_PORT, id }))
+    }
+    match try Js.unpack(world, message.packet, ports) {
+        .Ok(data) => Opened { data, ports }
+        .Err(e) => {
+            for p in ports { Js.drop_value(p) }
+            fail move e
+        }
+    }
 }
 
 priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js } {
     match c.op {
         NEW_CHANNEL => {
             let id = c.host.with_web() { mut w =>
-                let a = w.ports.add()
-                let b = w.ports.add()
-                w.ports.rows[a.to_u64()].peer = b
-                w.ports.rows[b.to_u64()].peer = a
+                let (one, two) = ChannelEnd.pair()
+                let a = w.ports.add(one)
+                let b = w.ports.add(two)
+                w.ports.rows[a.to_u64()].sibling = b
+                w.ports.rows[b.to_u64()].sibling = a
+                one.attach(w.inbox, .Port { id: a })
+                two.attach(w.inbox, .Port { id: b })
                 a
             } ?? 0
             // The channel object keeps both of its ports, and shares its id with the first.
             let channel = Js.object(c.world, ObjectRef { interface: MESSAGE_CHANNEL, id })
-            for port in [id, peer_of(c.host, id)] {
+            for port in [id, sibling_of(c.host, id)] {
                 let v = Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: port })
                 let _ = Js.keep_on(channel, v)
                 Js.drop_value(v)
@@ -166,12 +259,15 @@ priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js } {
             ret_own(channel)
         }
         CHANNEL_FIRST => ret_own(Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: c.this.at }))
-        CHANNEL_SECOND => ret_own(Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: peer_of(c.host, c.this.at) }))
+        CHANNEL_SECOND => ret_own(Js.object(c.world, ObjectRef { interface: MESSAGE_PORT, id: sibling_of(c.host, c.this.at) }))
         POST_TO_PORT => {
             let given = own_arg(arg(args, 0), text)
-            let copy = clone_value(c, given, arg(args, 1))
+            let made = make_message(c, given, arg(args, 1), .Some(c.this.at))
             Js.drop_value(given)
-            if copy is .Some(data) { post_to(c.host, peer_of(c.host, c.this.at), data) }
+            if made is .Some(m) {
+                if c.host.with_web({ mut w => w.ports.end(c.this.at) }) is .Some(.Some(end)) { send_message(c.host, end, m) }
+                else { drop_messages(c.host, [m]) }
+            }
         }
         START_PORT => start_port(c.host, c.this.at)
         CLOSE_PORT => close_port(c.host, c.this.at)
@@ -205,65 +301,116 @@ priv fn message_call(c: Call, args: [Arg], text: view str) needs { Js } {
     }
 }
 
-priv fn peer_of(h: Host, id: u32) -> u32 {
-    h.with_web({ mut w => if id.to_u64() < w.ports.rows.len() { w.ports.rows[id.to_u64()].peer } else { 0 } }) ?? 0
+priv fn sibling_of(h: Host, id: u32) -> u32 {
+    h.with_web({ mut w => if id.to_u64() < w.ports.rows.len() { w.ports.rows[id.to_u64()].sibling } else { 0 } }) ?? 0
 }
 
-/// Queues a message for a port. The port owns `data` from here on.
-priv fn post_to(h: Host, port: u32, data: Value) needs { Js } {
-    let state = h.with_web() { mut w =>
-        let at = port.to_u64()
-        if at >= w.ports.rows.len() || w.ports.rows[at].is_closed { return 0u8 }
-        if w.ports.rows[at].is_started { return 2u8 }
-        w.ports.rows[at].early.push(data)
-        1u8
+/// Posts a message from one end of a channel to the other.
+pub fn send_message(h: Host, from: ChannelEnd, move message: Message) needs { Js } {
+    // A port that goes through its own channel can never be read. Chromium loses it, too.
+    if message.ports.find_index({ e => e.raw == from.raw }).is_some() {
+        return drop_messages(h, [message])
     }
-    if state == .Some(2) { queue(h, .Web { job: .PortMessage { port, data } }) }
-    else if state != .Some(1) { Js.drop_value(data) }
+    match from.post(message) {
+        .Waiting => {}
+        .Tell { inbox, to } => tell(h, inbox, .Message { to })
+        .Refused { message: m } => drop_messages(h, [m])
+    }
 }
 
 pub fn start_port(h: Host, id: u32) {
-    let early = h.with_web() { mut w =>
-        let at = id.to_u64()
-        if at >= w.ports.rows.len() || w.ports.rows[at].is_started { return Vec.new<Value>() }
-        w.ports.rows[at].is_started = true
-        std.mem.take(mut w.ports.rows[at].early)
-    } ?? []
-    for data in early { queue(h, .Web { job: .PortMessage { port: id, data } }) }
+    if h.with_web({ mut w => w.ports.end(id) }) is .Some(.Some(end)) { start_end(h, end, .Port { id }) }
+}
+
+/// Lets messages come in, those that wait first.
+pub fn start_end(h: Host, end: ChannelEnd, to: Receiver) {
+    let (count, is_over) = end.start()
+    for _ in 0..count { queue(h, .Web { job: .Letter { letter: .Message { to } } }) }
+    if is_over { queue(h, .Web { job: .Letter { letter: .Closed { to } } }) }
+}
+
+pub fn close_ends(h: Host, ends: [ChannelEnd]) needs { Js } {
+    let unread: Vec<Message> = []
+    for e in ends { if e.close(mut unread) is .Some((inbox, to)) { tell(h, inbox, .Closed { to }) } }
+    drop_messages(h, unread)
 }
 
 priv fn close_port(h: Host, id: u32) needs { Js } {
-    let gone: Vec<Value> = []
-    let _ = h.with_web() { mut w =>
-        if id.to_u64() >= w.ports.rows.len() { return }
-        for at in [id.to_u64(), w.ports.rows[id.to_u64()].peer.to_u64()] {
-            // Messages on their way to the other port still arrive.
-            if at == id.to_u64() { for v in std.mem.take(mut w.ports.rows[at].early) { gone.push(v) } }
-            w.ports.rows[at].is_closed = true
-            if w.ports.rows[at].held.raw != 0 {
-                gone.push(w.ports.rows[at].held)
-                w.ports.rows[at].held = Value { raw: 0 }
-            }
+    let (end, held) = h.with_web({ mut w => w.ports.take(id, false) }) ?? (.None, Value { raw: 0 })
+    if held.raw != 0 { Js.drop_value(held) }
+    if end is .Some(e) { close_ends(h, [e]) }
+}
+
+/// Reads a letter.
+pub fn run_letter(h: Host, move letter: Letter) needs { Js } {
+    match move letter {
+        .Message { to } => {
+            let .Some((end, target)) = receiver_of(h, to) else { return }
+            if end.next() is .Some(m) { fire_message(h, target, m, "") }
+        }
+        .Closed { to } => {
+            if to is .Worker { id } { return stop_worker(h, id) }
+            let .Port { id } = to else { return }
+            let held = h.with_web() { mut w =>
+                if id.to_u64() >= w.ports.rows.len() { return Value { raw: 0 } }
+                w.ports.rows[id.to_u64()].is_silent = true
+                std.mem.replace(mut w.ports.rows[id.to_u64()].held, Value { raw: 0 })
+            } ?? Value { raw: 0 }
+            if held.raw != 0 { Js.drop_value(held) }
+        }
+        .Failed { worker, failure } => worker_failed(h, worker, failure)
+        .Missing { worker } => { let _ = fire(h, .Object { object: ObjectRef { interface: WORKER, id: worker } }, EVENT, nt.base.names.ERROR, Init { cancelable: true }) }
+        .Trouble { problem } => add_problem(h, problem)
+        .Gaps { gaps } => {
+            let _ = h.page.with({ mut p => for g in gaps { p.ledger.note(g.area, g.impact, g.what, nt.base.NodeId.none()) } })
         }
     }
-    for v in gone { Js.drop_value(v) }
 }
 
-priv fn deliver_to_port(h: Host, id: u32, data: Value) needs { Js } {
-    fire_message(h, .Object { object: ObjectRef { interface: MESSAGE_PORT, id } }, data, "")
+/// The end of a channel that a receiver has, and the target of its events.
+priv fn receiver_of(h: Host, to: Receiver) -> Option<(ChannelEnd, Target)> {
+    let end = h.with_web() { mut w =>
+        match to {
+            .Port { id } => w.ports.end(id)
+            .Worker { id } => if id.to_u64() < w.workers.rows.len() { w.workers.rows[id.to_u64()].end } else { Option.None }
+            .Scope => if w.duty is .Some(d) { Option.Some(d.end) } else { Option.None }
+        }
+    } ?? .None
+    let .Some(e) = end else { return .None }
+    .Some((e, match to {
+        .Port { id } => Target.Object { object: ObjectRef { interface: MESSAGE_PORT, id } }
+        .Worker { id } => .Object { object: ObjectRef { interface: WORKER, id } }
+        .Scope => .Window
+    }))
 }
 
-/// Fires `message` and lets go of `data`.
-priv fn fire_message(h: Host, target: Target, data: Value, origin: view str) needs { Js } {
-    if prepare_event(h, MESSAGE_EVENT, "message") is .Some(e) {
-        hold_field(h, e, MESSAGE_EVENT, "data", data)
+/// Fires `message`, or `messageerror` when the message can't be read.
+priv fn fire_message(h: Host, target: Target, move message: Message, origin: view str) needs { Js } {
+    let world = main_world(h)
+    let opened: Option<Opened> = .None
+    match try open_message(h, world, message) {
+        .Ok(o) => { opened = .Some(o) }
+        .Err(e) => Js.drop_value(e.value)
+    }
+    if prepare_event(h, MESSAGE_EVENT, if opened.is_some() { "message" } else { "messageerror" }) is .Some(e) {
+        if opened is .Some(o) {
+            hold_field(h, e, MESSAGE_EVENT, "data", o.data)
+            if o.ports.len() > 0 {
+                let list = Js.array(world, o.ports)
+                hold_field(h, e, MESSAGE_EVENT, "ports", list)
+                Js.drop_value(list)
+            }
+        }
         if origin.len() > 0 {
             set_event_field(h, e.id, field_key(MESSAGE_EVENT, "origin"), .Text { text: origin.to_owned() })
             set_event_field(h, e.id, field_key(MESSAGE_EVENT, "source"), .Target { target: .Window })
         }
         send_event(h, e, target)
     }
-    Js.drop_value(data)
+    if opened is .Some(o) {
+        for p in o.ports { Js.drop_value(p) }
+        Js.drop_value(o.data)
+    }
 }
 
 /// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin })`.
@@ -284,11 +431,11 @@ priv fn post_to_window(c: Call, args: [Arg], text: view str) needs { Js } {
         if origin_of(u) != own || own == "null" { return }
     }
     let given = own_arg(arg(args, 0), text)
-    let copy = clone_value(c, given, if second.kind == OBJECT { second } else { arg(args, 2) })
+    let made = make_message(c, given, if second.kind == OBJECT { second } else { arg(args, 2) }, .None)
     Js.drop_value(given)
     // A document without an origin says "null", and so does a local file.
     let origin = if own == "file://" { "null" } else { own }
-    if copy is .Some(data) { queue(c.host, .Web { job: .WindowMessage { data, origin } }) }
+    if made is .Some(message) { queue(c.host, .Web { job: .WindowMessage { message, origin } }) }
 }
 
 // Idle callbacks
