@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -70,13 +71,13 @@ struct nt_net {
   pthread_mutex_t lock;
   pthread_cond_t ready;
   pthread_t thread;
-  CURLM *multi;
+  /* Requests wait for one of a server's connections, and streams must not wait behind them. So streams
+   * have a pool of their own, as in Chromium, made by the first of them. */
+  CURLM *multi, *stream_multi;
   /* Under the lock. */
   job *incoming, *running;
   event *first, *last;
   size_t queued;
-  /* Of the network thread. */
-  long streams;
   /* A pipe that holds a byte while events wait. Made when somebody asks for it. */
   int wake[2], has_wake;
   int started, closing, full;
@@ -347,6 +348,8 @@ static const char *failure_name(job *j, CURLcode code) {
   }
 }
 
+static CURLM *multi_of(job *j) { return j->flags & NT_NET_STREAM ? j->net->stream_multi : j->net->multi; }
+
 static void finish(job *j, CURLcode code) {
   nt_net *net = j->net;
   double t[6];
@@ -370,21 +373,11 @@ static void finish(job *j, CURLcode code) {
       break;
     }
   pthread_mutex_unlock(&net->lock);
-  curl.multi_remove_handle(net->multi, j->curl);
+  curl.multi_remove_handle(multi_of(j), j->curl);
   job_free(j);
 }
 
 /* ---- Streams, on the network thread. */
-
-/* Curl counts connections of streams too, and they must not keep requests from getting one. */
-static void make_room(nt_net *net) {
-  long streams = 0;
-  for (job *j = net->running; j; j = j->next) streams += (j->flags & NT_NET_STREAM) != 0;
-  if (streams == net->streams) return;
-  net->streams = streams;
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_HOST_CONNECTIONS, HOST_CONNECTIONS + streams);
-  curl.multi_setopt(net->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS + streams);
-}
 
 /* Writes what waits and reads what is there. Returns 0 when the stream has ended, and frees it. */
 static int stream_step(job *j) {
@@ -487,10 +480,9 @@ static void begin(nt_net *net, job *j) {
   if (is_loopback(j->url)) SET(CURLOPT_PROXY, "");
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
   SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
-  /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. The
-   * connection of a stream never tells, so beside one a request would wait for good. Without TLS it never
-   * is HTTP/2, and curl would wait until the first answer comes, however slow that is. */
-  SET(CURLOPT_PIPEWAIT, net->streams || strncasecmp(j->url, "https:", 6) ? 0L : 1L);
+  /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. Without TLS it
+   * never is HTTP/2, and curl would wait until the first answer comes, however slow that is. */
+  SET(CURLOPT_PIPEWAIT, strncasecmp(j->url, "https:", 6) ? 0L : 1L);
   SET(CURLOPT_ACCEPT_ENCODING, "");
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
@@ -519,9 +511,51 @@ static void begin(nt_net *net, job *j) {
     SET(CURLOPT_CONNECT_ONLY, 1L);
     SET(CURLOPT_HTTPPROXYTUNNEL, 1L);
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    if (!net->stream_multi) {
+      net->stream_multi = need(curl.multi_init());
+      curl.multi_setopt(net->stream_multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, TOTAL_CONNECTIONS);
+    }
   }
 #undef SET
-  if (!ok || curl.multi_add_handle(net->multi, c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
+  if (!ok || curl.multi_add_handle(multi_of(j), c) != CURLM_OK) finish(j, CURLE_FAILED_INIT);
+}
+
+/* Moves the transfers of one pool on, and answers how many are under way. */
+static int perform(CURLM *multi) {
+  int active = 0, left = 0;
+  curl.multi_perform(multi, &active);
+  CURLMsg *m;
+  while ((m = curl.multi_info_read(multi, &left)))
+    if (m->msg == CURLMSG_DONE) {
+      job *j = NULL;
+      CURLcode code = m->data.result;
+      curl.easy_getinfo(m->easy_handle, CURLINFO_PRIVATE, &j);
+      if (code == CURLE_OK && j->flags & NT_NET_STREAM) stream_opened(j);
+      else finish(j, code);
+    }
+  return active;
+}
+
+/* Adds the sockets of the streams that are on their way to `to`, which has room for FD_SETSIZE, and
+ * shortens the wait to curl's own timers for them. */
+static unsigned watch_new_streams(nt_net *net, struct curl_waitfd *to, int *wait) {
+  fd_set in, out, odd;
+  FD_ZERO(&in);
+  FD_ZERO(&out);
+  FD_ZERO(&odd);
+  int last = -1;
+  long timer = -1;
+  curl.multi_fdset(net->stream_multi, &in, &out, &odd, &last);
+  curl.multi_timeout(net->stream_multi, &timer);
+  /* Curl has no socket to show while it looks up a name, or when the number is too large for a set. */
+  if (last < 0 && (timer < 0 || timer > 50)) timer = 50;
+  if (timer >= 0 && timer < *wait) *wait = (int)timer;
+  unsigned n = 0;
+  for (int fd = 0; fd <= last && fd < FD_SETSIZE; fd++) {
+    short events = (short)((FD_ISSET(fd, &in) ? CURL_WAIT_POLLIN : 0) | (FD_ISSET(fd, &out) ? CURL_WAIT_POLLOUT : 0));
+    if (events) to[n++] = (struct curl_waitfd){.fd = fd, .events = events};
+  }
+  return n;
 }
 
 static void *run(void *user) {
@@ -555,7 +589,7 @@ static void *run(void *user) {
     pthread_mutex_unlock(&net->lock);
     while (gone) {
       job *next = gone->next;
-      if (gone->curl) curl.multi_remove_handle(net->multi, gone->curl);
+      if (gone->curl) curl.multi_remove_handle(multi_of(gone), gone->curl);
       job_free(gone);
       gone = next;
     }
@@ -563,7 +597,6 @@ static void *run(void *user) {
       free(polled);
       return NULL;
     }
-    make_room(net);
     /* The list is newest first, and the oldest should get the first connection. */
     for (;;) {
       job *oldest = NULL;
@@ -577,31 +610,26 @@ static void *run(void *user) {
           j->paused = 0;
           curl.easy_pause(j->curl, CURLPAUSE_CONT);
         }
-    int active = 0, left = 0;
-    curl.multi_perform(net->multi, &active);
-    CURLMsg *m;
-    while ((m = curl.multi_info_read(net->multi, &left)))
-      if (m->msg == CURLMSG_DONE) {
-        job *j = NULL;
-        CURLcode code = m->data.result;
-        curl.easy_getinfo(m->easy_handle, CURLINFO_PRIVATE, &j);
-        if (code == CURLE_OK && j->flags & NT_NET_STREAM) stream_opened(j);
-        else finish(j, code);
-      }
+    int active = perform(net->multi);
+    if (net->stream_multi) perform(net->stream_multi);
     for (job *j = net->running, *next; j; j = next) {
       next = j->next;
       if (j->is_open) stream_step(j);
     }
-    unsigned streams = 0;
+    unsigned streams = 0, opening = 0;
+    for (job *j = net->running; j; j = j->next)
+      if (j->flags & NT_NET_STREAM) *(j->is_open ? &streams : &opening) += 1;
     int wait = active ? 1000 : 60000;
-    if (net->streams) polled = need(realloc(polled, (size_t)net->streams * sizeof *polled));
+    if (streams || opening) polled = need(realloc(polled, (streams + (opening ? FD_SETSIZE : 0)) * sizeof *polled));
+    streams = 0;
     for (job *j = net->running; j; j = j->next)
       if (j->is_open) {
         int writes = j->out_at < j->out.len;
         /* A stream that is still readable waits for room in the queue, not for its socket. */
         polled[streams++] = (struct curl_waitfd){.fd = j->socket, .events = (short)((j->readable ? 0 : CURL_WAIT_POLLIN) | (writes ? CURL_WAIT_POLLOUT : 0))};
       }
-    curl.multi_poll(net->multi, polled, streams, wait, NULL);
+    if (opening) opening = watch_new_streams(net, polled + streams, &wait);
+    curl.multi_poll(net->multi, polled, streams + opening, wait, NULL);
     streams = 0;
     for (job *j = net->running; j; j = j->next)
       if (j->is_open) {
@@ -665,6 +693,7 @@ void nt_net_close(nt_net *net) {
     curl.multi_wakeup(net->multi);
     pthread_join(net->thread, NULL);
     curl.multi_cleanup(net->multi);
+    if (net->stream_multi) curl.multi_cleanup(net->stream_multi);
   }
   while (net->first) {
     event *next = net->first->next;
