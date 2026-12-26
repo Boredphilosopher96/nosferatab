@@ -15,6 +15,8 @@ pub struct Entry {
     pub complex: u32
     /// Position of the cascade layer. Later layers win, and [[UNLAYERED]] wins over all.
     pub layer: u16
+    /// How far outside the tree of the rule is from the element's. See [[OWN_TREE]].
+    pub tree: u8 = OWN_TREE
     /// The pseudo-element it styles, or `None`.
     pub pseudo: nt.css.Pseudo
     pub asks: Asks
@@ -46,7 +48,7 @@ priv struct Bucket { entries: Vec<Entry>, starts: Vec<u32> }
 /// Where rules are looked for. What has no name to go by is mostly about the root or the element with
 /// the focus, and Blink keeps those apart too. `Foreign` ones are about SVG or MathML.
 @derive(Copy, Eq)
-priv enum Shelf { Id, Class, Attr, Tag, Root, Focus, Foreign, Any }
+priv enum Shelf { Id, Class, Attr, Tag, Root, Focus, Foreign, Any, Host, Slotted, Part }
 
 /// An entry that waits to be grouped, with the name it goes under.
 @derive(Copy)
@@ -95,19 +97,25 @@ pub struct Rules {
     priv focus: Bucket
     priv foreign: Bucket
     priv any: Bucket
+    /// What can style the host of its shadow tree, what is in a slot of it, and the parts of other trees.
+    priv hosts: Bucket
+    priv slotted: Bucket
+    priv parts: Bucket
     /// Ids and classes ignore ASCII case, and stand here in lowercase.
     priv quirks: bool
 }
 
 /// Collects rules, which [[RulesBuilder.finish]] then groups.
-pub struct RulesBuilder { priv items: Vec<Keyed>, priv order: u32, priv layers: Layers, priv quirks: bool, priv others: Vec<OtherRule> }
+pub struct RulesBuilder { priv items: Vec<Keyed>, priv order: u32, priv layers: Layers, priv quirks: bool, priv others: Vec<OtherRule>
+    /// The rules are those of a shadow tree.
+    priv in_shadow: bool }
 
 /// A rule that applies but matches no element, such as `@keyframes`.
 @derive(Copy)
 pub struct OtherRule { pub kind: nt.css.RuleKind, pub sheet: u32, pub rule: u32, priv layer: u16 }
 
-pub fn RulesBuilder.new(quirks: bool) -> RulesBuilder {
-    RulesBuilder { items: [], order: 0, layers: Layers.new(), quirks, others: [] }
+pub fn RulesBuilder.new(quirks: bool, in_shadow: bool = false) -> RulesBuilder {
+    RulesBuilder { items: [], order: 0, layers: Layers.new(), quirks, others: [], in_shadow }
 }
 
 /// Adds a sheet's style rules, except those inside a conditional rule, such as `@media`, that
@@ -131,8 +139,26 @@ pub fn RulesBuilder.add(
                 if !r.decls.is_empty() {
                     for c in r.selectors.from..r.selectors.to {
                         let x = sheet.selectors.complexes[c.to_u64()]
-                        let .Some(shelf) = shelf_of(sheet.selectors, x) else { continue }
+                        let through = through_of(sheet.selectors, x)
+                        let (fits, only) = if b.in_shadow && through == .None { nt.css.fits_host(sheet.selectors, x) } else { (false, false) }
+                        // A tree has no slots when it is the document.
+                        if through == .Slotted && !b.in_shadow { continue }
+                        let shelf: Shelf = .Slotted
+                        if through == .Part { shelf = .Part } else if through == .None {
+                            let .Some(found) = shelf_of(sheet.selectors, x) else { continue }
+                            shelf = found
+                        }
                         let name = x.key.name
+                        if through != .None || fits {
+                            b.items.push(Keyed {
+                                shelf: if fits { .Host } else { shelf }, name: nt.base.Atom.none()
+                                entry: Entry {
+                                    order: b.order, specificity: x.specificity, steps: std.u32.MAX, sheet: number, rule: i, complex: c
+                                    layer, pseudo: if x.pseudo is .Slotted | .Part { .None } else { x.pseudo }, asks: if scoped { .Scoped } else { .Selector }
+                                }
+                            })
+                            if through != .None || only { continue }
+                        }
                         if b.quirks && x.key.kind is .Id | .Class { name = fold(mut names, name) }
                         b.items.push(Keyed {
                             shelf, name: if x.key.kind == .Universal { nt.base.Atom.none() } else { name }
@@ -176,12 +202,30 @@ pub fn RulesBuilder.finish(b: RulesBuilder) -> Rules {
         ids: group(b.items, .Id, layers), classes: group(b.items, .Class, layers)
         attrs: group(b.items, .Attr, layers), tags: group(b.items, .Tag, layers)
         root: group(b.items, .Root, layers), focus: group(b.items, .Focus, layers), foreign: group(b.items, .Foreign, layers)
-        any: group(b.items, .Any, layers), quirks: b.quirks
+        any: group(b.items, .Any, layers), hosts: group(b.items, .Host, layers), slotted: group(b.items, .Slotted, layers)
+        parts: group(b.items, .Part, layers), quirks: b.quirks
     }
 }
 
 /// The pseudo-elements that get a style of their own, and the element itself.
 pub fn is_drawn(p: nt.css.Pseudo) -> bool { p is .None | .Before | .After | .Marker | .Placeholder | .FirstLetter | .FirstLine }
+
+pub fn Rules.hosts(r: Rules) -> [Entry] { r.hosts.entries.view_of() }
+pub fn Rules.slotted(r: Rules) -> [Entry] { r.slotted.entries.view_of() }
+pub fn Rules.parts(r: Rules) -> [Entry] { r.parts.entries.view_of() }
+
+/// `Slotted` or `Part` for a selector that reaches out of its tree by one of these, and then may name a
+/// pseudo-element of what it finds.
+pub fn through_of(set: nt.css.SelectorSet, x: nt.css.Complex) -> nt.css.Pseudo {
+    if x.pseudo == .None { return .None }
+    let out: nt.css.Pseudo = .None
+    for i in x.from..x.to {
+        let s = set.simples[i.to_u64()]
+        if s.kind == .PseudoElement && s.pseudo is .Slotted | .Part { out = s.pseudo }
+        if s.flags & nt.css.LAST != 0 { break }
+    }
+    out
+}
 
 /// Where to file a selector, or `None` when it can't match, or styles something that is never drawn.
 priv fn shelf_of(set: nt.css.SelectorSet, x: nt.css.Complex) -> Option<Shelf> {
@@ -348,6 +392,7 @@ pub fn sort_matches(mut list: Vec<Entry>) {
 priv const MAX_INSERTED: u64 = 24
 
 @inline priv fn is_weaker(a: Entry, b: Entry) -> bool {
+    if a.tree != b.tree { return a.tree < b.tree }
     if a.layer != b.layer { return a.layer < b.layer }
     if a.specificity != b.specificity { return a.specificity < b.specificity }
     if a.steps != b.steps { return a.steps > b.steps }
