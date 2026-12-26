@@ -1,0 +1,115 @@
+/// Pointer lock: while an element has it, every mouse event goes there, the pointer's place stands
+/// still and only `movementX` and `movementY` tell of moves. After Blink's
+/// core/page/pointer_lock_controller.cc. Where the events go is up to [[mouse]].
+namespace nt.script
+
+pub const POINTER_LOCK_ELEMENT: u32 = 0x90a
+pub const EXIT_POINTER_LOCK: u32 = 0x90b
+const POINTER_LOCK: u32 = 0x90c
+
+/// Whether an operation leaves an event, so that it must run while the page is free.
+fn is_lock_action(op: u32) -> bool { op == EXIT_POINTER_LOCK || op == POINTER_LOCK }
+
+fn lock_action(c: Call, args: [Arg]) needs { Js } {
+    if c.op == EXIT_POINTER_LOCK {
+        if c.this.kind != NODE { return Js.throw_type("Illegal invocation") }
+        let had = c.host.page.with() { mut p =>
+            let had = p.connected(p.input.locked).is_some()
+            p.input.unlock()
+            had
+        }
+        if had == .Some(true) { queue_lock_event(c.host, true) }
+        return Js.ret_undefined()
+    }
+    let node = arg_ref(arg(args, 0))
+    match arg(args, 1).number.to_u32() {
+        ASK => {
+            let answer = ask_lock(c.host, if arg(args, 0).kind == NODE { node } else { no_node() }, arg(args, 2).is_true())
+            if answer == DETACHED { queue_lock_event(c.host, false) }
+            return Js.ret_number(answer.to_f64())
+        }
+        GRANT => {
+            let _ = c.host.page.with() { mut p =>
+                // An exit in the meantime or an element that has gone leaves nobody with the lock. The event comes all the same.
+                if p.input.lock_asked && p.connected(node).is_some() { p.input.lock(node) }
+            }
+            queue_lock_event(c.host, true)
+        }
+        _ => queue_lock_event(c.host, false)
+    }
+    Js.ret_undefined()
+}
+
+// What a script asks: whether it may, then the lock itself, or else only the event.
+priv const ASK: u32 = 0
+priv const GRANT: u32 = 1
+
+// The answers of `ASK`, as the script below reads them.
+priv const FRAMELESS: u32 = 1
+priv const DETACHED: u32 = 2
+priv const NO_ELEMENT: u32 = 3
+priv const NO_GESTURE: u32 = 4
+priv const RAW: u32 = 5
+/// The same while the page has the lock, which it keeps, and no event tells of it.
+priv const RAW_AND_LOCKED: u32 = 6
+
+/// Whether an element may have the lock, or 0. It takes a press or a key, except while the page has
+/// the lock and the first time after it gave it back itself.
+priv fn ask_lock(h: Host, node: nt.base.NodeRef, is_raw: bool) -> u32 {
+    let has_gesture = is_activated(h)
+    let answer: u32 = h.page.with() { mut p =>
+        let .Some(n) = p.doc.resolve(node) else { return NO_ELEMENT }
+        if p.doc.kind(n) != .Element { return NO_ELEMENT }
+        if document_of(p, n) != nt.dom.ROOT { return FRAMELESS }
+        if p.connected(node).is_none() { return DETACHED }
+        let has_lock = p.connected(p.input.locked).is_some()
+        let may = has_gesture || has_lock || p.input.gave_lock
+        p.input.gave_lock = false
+        if !may { return NO_GESTURE }
+        if is_raw { return if has_lock { RAW_AND_LOCKED } else { RAW } }
+        p.input.lock_asked = true
+        0
+    } ?? FRAMELESS
+    answer
+}
+
+/// Takes the lock from an element that has left the document. Blink's PointerLockController::ElementRemoved.
+priv fn drop_lost_lock(mut p: nt.page.Page) -> bool {
+    if p.input.locked.node.is_none() || p.connected(p.input.locked).is_some() { return false }
+    p.input.unlock()
+    true
+}
+
+fn queue_lock_event(h: Host, changed: bool) { queue(h, .Web { job: .PointerLock { changed } }) }
+
+fn fire_lock_event(h: Host, changed: bool) needs { Js } {
+    let name = find_name(h, if changed { "pointerlockchange" } else { "pointerlockerror" })
+    let _ = fire(h, .Node { node: nt.base.NodeRef { node: nt.dom.ROOT, generation: 0 } }, EVENT, name, Init { bubbles: false })
+}
+
+pub const POINTER_LOCK_SETUP: str = r#"inside => {
+  const ask = inside.__pointerLock.bind(inside), later = inside.__dbLater.bind(inside), { defineProperty } = Object;
+  const what = "Failed to execute 'requestPointerLock' on 'Element': ";
+  const refuse = answer => {
+    if (answer === 1) throw new DOMException('PointerLock cannot be requested when there is no frame or that frame has no page.', 'WrongDocumentError');
+    if (answer === 2) throw new DOMException(`${what}Target Element removed from DOM`, 'WrongDocumentError');
+    if (answer === 3) throw new TypeError(`${what}Illegal invocation`);
+    if (answer === 4) throw new DOMException('A user gesture is required to request Pointer Lock.', 'NotAllowedError');
+    if (answer > 4) throw new DOMException('The options asked for in this request are not supported on this platform.', 'NotSupportedError');
+  };
+  const { requestPointerLock } = {
+    async requestPointerLock() {
+      const options = arguments[0];
+      if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`${what}The provided value is not of type 'PointerLockOptions'.`);
+      const answer = ask(this, 0, !!options?.unadjustedMovement);
+      if (answer > 0 && answer < 4) refuse(answer);
+      // The browser answers a moment later, and the event comes after the promise.
+      await new Promise(done => later(() => {
+        if (answer !== 6) ask(this, answer ? 2 : 1, false);
+        done();
+      }));
+      refuse(answer);
+    },
+  };
+  defineProperty(Element.prototype, 'requestPointerLock', { value: requestPointerLock, writable: true, enumerable: true, configurable: true });
+}"#
