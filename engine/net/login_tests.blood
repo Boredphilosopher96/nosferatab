@@ -1,0 +1,178 @@
+namespace nt.net
+
+fn challenge(header: str) -> Challenge { read_challenge(header) ?? Challenge { is_digest: false, realm: "none", nonce: "", opaque: "", algorithm: "", has_qop: false, is_stale: false } }
+
+test "digest answers of the standards" {
+    // RFC 2617, 3.5.
+    let c = challenge("Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"")
+    let out = digest_answer(c, "Mufasa", "Circle Of Life", "GET", "/dir/index.html", 1, "0a4f113b")
+    assert out == "Digest username=\"Mufasa\", realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", uri=\"/dir/index.html\", response=\"6629fae49393a05397450978507c4ef1\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\", qop=auth, nc=00000001, cnonce=\"0a4f113b\""
+    // RFC 7616, 3.9.1.
+    let sha = challenge("digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\"")
+    assert digest_answer(sha, "Mufasa", "Circle of Life", "GET", "/dir/index.html", 1, "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ").contains("algorithm=SHA-256, response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"")
+}
+
+test "challenges that make sense" {
+    assert challenge("Basic realm=\"a \\\"b\\\", c\", charset=\"UTF-8\"").realm == "a \"b\", c"
+    assert challenge("basic").realm == ""
+    let c = challenge("Digest realm=x , nonce=n,stale=TRUE")
+    assert c.realm == "x" && c.nonce == "n" && c.is_stale && !c.has_qop
+    for bad in ["", "Negotiate", "Digest realm=\"x\"", "Digest nonce=\"a\", algorithm=FOO"] { assert read_challenge(bad).is_none() }
+    let both = [Header { name: "WWW-Authenticate", value: "Basic realm=\"m\"" }, Header { name: "www-authenticate", value: "Digest realm=\"m\", nonce=\"1\"" }]
+    assert (best_challenge(both) ?? challenge("")).is_digest
+}
+
+/// Lets nobody in without `ann` and `s3cret`. Each request leaves a line with what it said to get in.
+layer Guard(h: u64): Fetcher {
+    fn token() -> u64 { 0 }
+    fn start(move request: Request) {
+        let at = request.url.find(".test") ?? 0
+        let path = request.url[at + 5..].clone()
+        let said = (find_header(request.headers, "authorization") ?? "-").to_owned()
+        let good = said == "Basic YW5uOnMzY3JldA=="
+        let ask = "Basic realm=\"one\""
+        if path.starts_with("/two/") {
+            ask = "Basic realm=\"two\""
+            good = said == "Basic dTpw"
+        }
+        if path.starts_with("/digest/") {
+            good = said.starts_with("Digest username=\"ann\"") && said.contains("nonce=\"new\"")
+            ask = if said == "-" { "Digest realm=\"d\", nonce=\"old\", qop=\"auth\"" } else { "Digest realm=\"d\", nonce=\"new\", qop=\"auth\", stale=true" }
+        }
+        // It never has enough.
+        if path == "/endless/" {
+            good = false
+            ask = "Digest realm=\"e\", nonce=\"1\", stale=true"
+        }
+        if path == "/free" { good = true }
+        let id = request.id
+        with_server(h) { mut s =>
+            s.asked.push("$path ${if said.starts_with("Digest") { said[said.find("nc=") ?? 0..].clone() } else { said }}${if find_header(request.headers, "cookie").is_some() { " cookie" } else { "" }}")
+            let headers = [Header { name: "Cache-Control", value: "max-age=9" }].to_vec()
+            if !good {
+                headers.push(Header { name: "WWW-Authenticate", value: ask.clone() })
+                headers.push(Header { name: "Set-Cookie", value: "no=1; Path=/" })
+            }
+            s.events.push(.Response { id, status: if good { 200 } else { 401 }, reason: "", http: 11, remote: "127.0.0.1:80", headers: move headers, size: 0, timing: Timing.none() })
+            s.events.push(.Data { id, bytes: std.bytes.of_str(if good { "in" } else { "out" }) })
+            s.events.push(.Finished { id, timing: Timing.none(), received: 2 })
+        }
+    }
+    fn send(id: RequestId, bytes: [u8]) { let _ = (id, bytes.len()) }
+    fn cancel(id: RequestId) { with_server(h, { mut s => s.events.retain({ e => event_id(e) != id }) }) }
+    fn poll(wait_ns: u64, mut out: Vec<Event>) {
+        let _ = wait_ns
+        for e in move with_server(h, { mut s => std.mem.take(mut s.events) }) { out.push(move e) }
+    }
+}
+
+test "a password in the address answers the challenge" {
+    let srv = serve([])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Guard(srv) } {
+        let s = Session.new()
+        s.observe(true)
+        assert run(mut s, load("http://app.test/a/x", .Document, "about:blank")) == "401 http://app.test/a/x Access.Basic out"
+        assert asked(srv) == "/a/x -"
+        assert run(mut s, load("http://ann:s3cret@app.test/a/x", .Document, "about:blank")) == "200 http://ann:s3cret@app.test/a/x Access.Basic in"
+        assert asked(srv) == "/a/x - cookie\n/a/x Basic YW5uOnMzY3JldA== cookie"
+        // Nearby it goes along at once, elsewhere once the server names the same realm.
+        let from = "http://app.test/a/x"
+        assert run(mut s, load("http://app.test/a/b/c", .Fetch, from)).starts_with("200")
+        assert run(mut s, load("http://app.test/z/y", .Image, from)).starts_with("200")
+        assert run(mut s, load("http://app.test/z/w", .Style, from)).starts_with("200")
+        assert asked(srv) == "/a/b/c Basic YW5uOnMzY3JldA== cookie\n/z/y - cookie\n/z/y Basic YW5uOnMzY3JldA== cookie\n/z/w Basic YW5uOnMzY3JldA== cookie"
+        // Not for another realm, another origin, a request without credentials or one with a header of its own.
+        assert run(mut s, load("http://app.test/two/x", .Fetch, from)).starts_with("401")
+        assert run(mut s, load("http://other.test/a/x", .Image, from)).starts_with("401")
+        let omit = load("http://app.test/a/o", .Fetch, from)
+        omit.credentials = .Omit
+        assert run(mut s, move omit).starts_with("401")
+        let own = load("http://app.test/a/p", .Fetch, from)
+        own.headers = [Header { name: "authorization", value: "Bearer t" }]
+        assert run(mut s, move own).starts_with("401")
+        assert asked(srv) == "/two/x - cookie\n/a/x -\n/a/o -\n/a/p Bearer t cookie"
+        // Another browser context knows nothing of it.
+        s.set_context(1, 5)
+        assert run(mut s, load("http://app.test/a/x", .Document, "about:blank")).starts_with("401")
+        for e in s.log(0) { assert !e.url.contains("s3cret") }
+    }
+}
+
+test "wrong passwords are tried once" {
+    let srv = serve([])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Guard(srv) } {
+        let s = Session.new()
+        assert run(mut s, load("http://ann:no@app.test/a/x", .Document, "about:blank")).starts_with("401")
+        assert run(mut s, load("http://app.test/a/x", .Document, "about:blank")).starts_with("401")
+        assert asked(srv) == "/a/x -\n/a/x Basic YW5uOm5v cookie\n/a/x - cookie"
+        // The driver's comes last, and counts for its origin only.
+        s.set_login(0, "http://app.test", "ann", "s3cret")
+        assert run(mut s, load("http://ann:no@app.test/a/x", .Document, "about:blank")).starts_with("200")
+        assert run(mut s, load("http://other.test/a/x", .Document, "about:blank")).starts_with("401")
+        assert asked(srv) == "/a/x - cookie\n/a/x Basic YW5uOm5v cookie\n/a/x Basic YW5uOnMzY3JldA== cookie\n/a/x -"
+        // A line break in a name would let it write headers.
+        assert run(mut s, load("http://a%0d%0ax:y@app.test/digest/x", .Fetch, "http://app.test/")).starts_with("401")
+        assert asked(srv) == "/digest/x - cookie"
+        s.clear_logins(0)
+        assert run(mut s, load("http://app.test/a/n", .Document, "about:blank")).starts_with("401")
+    }
+}
+
+test "digest counts, and takes a new nonce" {
+    let srv = serve([])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Guard(srv) } {
+        let s = Session.new()
+        assert run(mut s, load("http://ann:s3cret@app.test/digest/x", .Document, "about:blank")).starts_with("200")
+        assert run(mut s, load("http://app.test/digest/y", .Image, "http://app.test/")).starts_with("200")
+        let lines = std.text.split(asked(srv), "\n")
+        assert lines.len() == 4 && lines[0] == "/digest/x -"
+        for (i, count) in [(1u64, "x nc=00000001,"), (2, "x nc=00000001,"), (3, "y nc=00000002,")] { assert lines[i].starts_with("/digest/$count") }
+        assert run(mut s, load("http://ann:s3cret@app.test/endless/", .Document, "about:blank")).starts_with("401")
+        assert std.text.split(asked(srv), "\n").len() == 6
+    }
+}
+
+test "nobody but the server hears a password" {
+    let srv = serve([])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Guard(srv) } {
+        let s = Session.new()
+        s.observe(true)
+        let x = Settings.new(1)
+        x.patterns = [Pattern { url: "http://app.test/*", purpose: .None, stage: .Response }]
+        s.set(move x)
+        let id = s.start(load("http://ann:s3cret@app.test/a/x", .Document, "about:blank"))
+        settle_all(mut s)
+        assert s.decide(id, .Continue { url: .None, method: .None, headers: .None, body: .None })
+        s.set(Settings.new(1))
+        assert run(mut s, load("http://ann:s3cret@app.test/digest/x", .Document, "about:blank")).contains("200")
+        let said = run(mut s, load("http://ann:s3cret@app.test/a/x.png", .Image, "http://app.test/"))
+        assert said.starts_with("net::ERR_FAILED Subresource requests whose URLs contain embedded credentials")
+        let all = ""
+        for n in s.take_notes() {
+            match n {
+                .Sent { url, after, .. } => { all.push("$url $after") }
+                .Wire { headers, .. } => { all.push("$headers") }
+                .Responded { head, .. } => { all.push("$head") }
+                .Paused { url, head, .. } => { all.push("$url $head") }
+                .Failed { detail, .. } => { all.push(detail) }
+                _ => {}
+            }
+        }
+        for e in s.log(0) { all.push("${e.url} ${e.error}") }
+        assert all.contains("Basic [hidden]") && all.contains("Digest [hidden]") && all.contains("http://app.test/a/x")
+        assert !all.contains("s3cret") && !all.contains("YW5u") && !all.contains("ann:")
+    }
+}
+
+test "hostile challenges are read or refused" (seed: u64) {
+    let d = Dice { state: seed }
+    let parts = ["Basic", "Digest", " ", ",", "=", "\"", "\\", "realm", "nonce", "qop", "auth", "algorithm", "md5", "a", "\t", "\u{e9}"]
+    for _ in 0..300 {
+        let text = if d.roll(2) == 0 { "Digest " } else { "Basic " }
+        for _ in 0..d.roll(14) { text.push(parts[d.roll(parts.len())]) }
+        if read_challenge(text) is .Some(c) {
+            let out = digest_answer(c, "a\"b", "p", "GET", "/", 1, "n")
+            assert !out.contains("\n") && c.realm.len() <= text.len()
+        }
+    }
+}

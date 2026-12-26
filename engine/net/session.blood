@@ -71,6 +71,14 @@ priv struct Load {
     keeps: bool
     /// What has gone to the page in pieces, if the cache wants it.
     copy: Vec<u8>
+    /// What the current request says to get in.
+    login: Option<Used>
+    /// The current answer is a 401, and the request goes out again with a login.
+    again: bool
+    login_rounds: u32
+    /// The password in the address, or that of the driver, has had its chance.
+    spent_address: bool
+    spent_given: bool
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -113,6 +121,7 @@ pub struct Context {
     pub id: u32
     pub cookies: Jar
     pub cache: Cache
+    pub logins: Logins
     /// `ignoreHTTPSErrors`.
     pub any_certificate: bool
 }
@@ -154,7 +163,7 @@ pub fn Session.new() -> Session {
     }
 }
 
-priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), cache: Cache.new(), any_certificate: false } }
+priv fn new_context(id: u32) -> Context { Context { id, cookies: Jar.new(), cache: Cache.new(), logins: Logins.new(), any_certificate: false } }
 
 /// Puts a page into a browser context, which begins empty. Call it before the page loads anything.
 pub fn Session.set_context(mut s: Session, owner: u32, context: u32) {
@@ -199,7 +208,7 @@ pub fn Session.start(mut s: Session, move ask: Ask) -> RequestId {
     s.loads.push(Load {
         id, ask: move ask, url: move url, wire_url: .None, wire_headers: .None, state: .New, after: .None, head: .None, body: [], redirects: 0
         strayed: false, next: .None, preflighted: false, timing: Timing.none(), head_size: 0, received: 0, started: -1.0, blob: move blob
-        sent: [], stale: .None, cached: false, keeps: false, copy: []
+        sent: [], stale: .None, cached: false, keeps: false, copy: [], login: .None, again: false, login_rounds: 0, spent_address: false, spent_given: false
     })
     id
 }
@@ -353,7 +362,7 @@ pub fn Session.log(s: Session, after: u64) -> Vec<Entry> {
 pub fn Session.logged(s: Session) -> u64 { s.logged }
 
 priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: bool) {
-    let url = s.loads[i].url.without_fragment()
+    let url = shown_url(s, i)
     if url.starts_with("data:") && url.len() > 200 { url = "${url[0..std.text.floor_char_boundary(url, 200)]}…" }
     let (status, mime) = match s.loads[i].head { .Some(h) => (h.status, h.mime()), .None => (0u16, "") }
     s.add_entry(Entry {
@@ -445,7 +454,7 @@ priv fn Session.find(s: Session, id: RequestId) -> Option<u64> {
 priv fn pauses(s: Session, i: u64, stage: Stage) -> bool {
     let .Some(x) = s.settings_of(s.loads[i].ask.owner) else { return false }
     if x.patterns.is_empty() { return false }
-    let url = s.loads[i].url.without_fragment()
+    let url = shown_url(s, i)
     for p in x.patterns {
         if p.stage == stage && (p.purpose ?? s.loads[i].ask.purpose) == s.loads[i].ask.purpose && glob(p.url, url) { return true }
     }
@@ -480,6 +489,11 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         give_up(mut s, i, move refused, "")
         return
     }
+    if s.loads[i].redirects == 0 && hides_login(s.loads[i].ask, s.loads[i].url) {
+        note_sent(mut s, i, [])
+        give_up(mut s, i, "net::ERR_FAILED", HIDDEN_LOGIN)
+        return
+    }
     let agent = USER_AGENT
     let extra: Vec<Header> = []
     let offline = false
@@ -502,7 +516,7 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if fresh && pauses(s, i, .Request) {
         s.loads[i].state = .PausedRequest
         s.notes.push(.Paused {
-            id: s.loads[i].id, owner: s.loads[i].ask.owner, url: s.loads[i].url.without_fragment(), method: s.loads[i].ask.method.clone()
+            id: s.loads[i].id, owner: s.loads[i].ask.owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone()
             headers: move headers, body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: .None
         })
         return
@@ -536,19 +550,13 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         ].to_vec()
         let names = unsafe_headers(s.loads[i].ask)
         if !names.is_empty() { ask.push(Header { name: "Access-Control-Request-Headers", value: std.text.join(names, ",") }) }
-        Fetcher.start(Request { id, url: s.loads[i].url.without_fragment(), method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
+        Fetcher.start(Request { id, url: shown_url(s, i), method: "OPTIONS", headers: move ask, body: [], any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
         return
     }
     let cookies = cookies_for(s, i)
     if !cookies.is_empty() { put_header(mut headers, "Cookie", cookies) }
-    // Credentials in the address become a header, as nothing else would carry them.
-    if !s.loads[i].url.credentials.is_empty() && find_header(headers, "authorization").is_none() {
-        let plain = ""
-        std.enc.push_percent_decode_lossy(mut plain, s.loads[i].url.credentials)
-        if plain.ends_with("@") { plain = plain[0..plain.len() - 1].clone() }
-        if !plain.contains(":") { plain.push(":") }
-        put_header(mut headers, "Authorization", "Basic ${base64(plain)}")
-    }
+    let login = login_header(mut s, i)
+    if !login.is_empty() { put_header(mut headers, "Authorization", login) }
     s.loads[i].sent = headers.clone()
     if !no_cache && uses_cache(s.loads[i]) {
         if look_up(mut s, i) { return }
@@ -560,20 +568,23 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
     if s.observed {
         // The library adds this one.
         let wire = [Header { name: "Host", value: s.loads[i].url.host_port() }].to_vec()
-        for h in headers { wire.push(h.clone()) }
+        for h in without_login(headers, login) { wire.push(h.clone()) }
         s.notes.push(.Wire { id, owner: s.loads[i].ask.owner, headers: move wire })
     }
     s.loads[i].state = .Sent
-    let to = Url { credentials: "", ..s.loads[i].url.clone() }.without_fragment()
+    let to = shown_url(s, i)
     if s.loads[i].wire_url is .Some(w) { to = w.clone() }
     Fetcher.start(Request { id, url: move to, method: s.loads[i].ask.method.clone(), headers: move headers, body: s.loads[i].ask.body.clone(), any_certificate: s.contexts[s.place(s.loads[i].ask.owner)].any_certificate, stream: false })
 }
 
+/// Where a request goes, without what must stay secret.
+priv fn shown_url(s: Session, i: u64) -> str { Url { credentials: "", fragment: "", ..s.loads[i].url.clone() }.href() }
+
 priv fn note_sent(mut s: Session, i: u64, headers: Vec<Header>) {
-    let after = std.mem.take(mut s.loads[i].after)
+    let after: Option<Head> = match std.mem.take(mut s.loads[i].after) { .Some(h) => .Some(public_head(h)), .None => .None }
     if !s.observed { return }
     s.notes.push(.Sent {
-        id: s.loads[i].id, owner: s.loads[i].ask.owner, url: s.loads[i].url.href(), method: s.loads[i].ask.method.clone(), headers: headers.clone()
+        id: s.loads[i].id, owner: s.loads[i].ask.owner, url: s.loads[i].url.shown(), method: s.loads[i].ask.method.clone(), headers: headers.clone()
         body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, after: move after, by: s.loads[i].ask.by.clone(), at: s.now, wall: s.wall
     })
 }
@@ -589,6 +600,12 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                     Fetcher.cancel(id)
                     refuse_cors(mut s, i, problem)
                 }
+                return
+            }
+            if status == 401 && log_in(mut s, i, headers) {
+                keep_cookies(mut s, i, headers)
+                s.loads[i].again = true
+                s.loads[i].stale = .None
                 return
             }
             s.loads[i].timing = timing
@@ -615,7 +632,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
         }
         .Data { id, bytes } => {
             let .Some(i) = s.find(id) else { return }
-            if s.loads[i].state != .Sent || s.loads[i].next.is_some() { return }
+            if s.loads[i].state != .Sent || s.loads[i].next.is_some() || s.loads[i].again { return }
             if s.loads[i].body.len() + bytes.len() > MAX_BODY {
                 Fetcher.cancel(id)
                 give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answer is larger than 1 GB")
@@ -633,6 +650,10 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Preflight {
                 s.loads[i].preflighted = true
+                s.loads[i].state = .Ready
+                return
+            }
+            if std.mem.take(mut s.loads[i].again) {
                 s.loads[i].state = .Ready
                 return
             }
@@ -739,7 +760,7 @@ priv fn store(mut s: Session, i: u64) {
 }
 
 priv fn refuse_cors(mut s: Session, i: u64, problem: str) {
-    let url = s.loads[i].url.without_fragment()
+    let url = shown_url(s, i)
     let origin = origin_header(s.loads[i].ask)
     give_up(mut s, i, "net::ERR_FAILED", "Access to '$url' from origin '$origin' has been blocked by CORS policy: $problem")
 }
@@ -786,6 +807,10 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
                     give_up(mut s, i, "net::ERR_UNSAFE_REDIRECT", "")
                     return
                 }
+                if mode == .Cors && !next.credentials.is_empty() && is_foreign(s.loads[i].ask, next, s.loads[i].strayed) {
+                    refuse_cors(mut s, i, "Redirect location contains a username and password, which is disallowed for cross-origin requests.")
+                    return
+                }
                 if next.fragment.is_empty() { next.fragment = url.fragment.clone() }
                 s.loads[i].next = .Some(move next)
             }
@@ -805,7 +830,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
 priv fn note_response(mut s: Session, i: u64) {
     if !s.observed { return }
     if s.loads[i].head is .Some(h) {
-        s.notes.push(.Responded { id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, head: h.clone(), at: s.now })
+        s.notes.push(.Responded { id: s.loads[i].id, owner: s.loads[i].ask.owner, purpose: s.loads[i].ask.purpose, head: public_head(h), at: s.now })
     }
 }
 
@@ -820,8 +845,8 @@ priv fn conclude(mut s: Session, i: u64) {
     if s.loads[i].state != .PausedResponse && pauses(s, i, .Response) {
         s.loads[i].state = .PausedResponse
         s.notes.push(.Paused {
-            id, owner, url: s.loads[i].url.without_fragment(), method: s.loads[i].ask.method.clone(), headers: s.loads[i].ask.headers.clone()
-            body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: s.loads[i].head.clone()
+            id, owner, url: shown_url(s, i), method: s.loads[i].ask.method.clone(), headers: s.loads[i].ask.headers.clone()
+            body: s.loads[i].ask.body.clone(), purpose: s.loads[i].ask.purpose, head: match s.loads[i].head { .Some(h) => .Some(public_head(h)), .None => .None }
         })
         return
     }
@@ -886,6 +911,10 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     s.loads[i].wire_url = .None
     s.loads[i].wire_headers = .None
     s.loads[i].preflighted = false
+    s.loads[i].login = .None
+    s.loads[i].login_rounds = 0
+    s.loads[i].spent_address = false
+    s.loads[i].spent_given = false
     s.loads[i].url = next.clone()
     s.loads[i].state = .New
 }
