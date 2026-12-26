@@ -103,6 +103,8 @@ priv struct Load {
     asked_worker: bool = false
     served: bool = false
     passed: bool = false
+    /// It asks for a new copy of an answer that has just been used, and nobody waits for it.
+    renews: bool = false
     /// What drivers know the preflight by, and whether they let it go to the server.
     preflight: RequestId
     asks_preflight: bool
@@ -164,7 +166,8 @@ pub struct Entry {
     pub by_worker: bool = false
     /// The server said that the cached answer is still good.
     pub checked: bool
-    /// What the page asked for, before redirects and with the fragment. Empty when it is no server or file.
+    /// What the page asked for, before redirects and with the fragment. Empty when it is no server or file, and
+    /// for a request that `performance` doesn't show.
     pub asked: str
     pub cause: Initiator
     pub blocks: bool
@@ -236,6 +239,8 @@ pub struct Session {
     priv settings: Vec<Settings>
     /// Workers with who made them, whose settings are theirs too.
     priv helpers: Vec<(u32, u32)>
+    /// Pages that are gone while their `keepalive` requests still run.
+    priv gone: Vec<u32>
     /// What documents may ask for, where a server said so.
     priv policies: Vec<(u32, Vec<Policy>)>
     /// Documents that want something of what others put into them.
@@ -287,7 +292,7 @@ priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], policies: [], embeddings: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], gone: [], policies: [], embeddings: [], breaches: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
@@ -428,6 +433,16 @@ pub fn Session.speaker(s: Session, owner: u32) -> u32 {
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
+    if s.loads.any({ l => l.ask.owner == owner && s.outlives(l) }) {
+        s.drop_sockets(owner)
+        for i in 0..s.loads.len() { if s.loads[i].ask.owner == owner && !s.outlives(s.loads[i]) { s.stop(i) } }
+        s.mail.retain({ m => m.owner != owner })
+        s.drop_blobs_of(owner)
+        s.guard(owner, false)
+        if !s.gone.contains(owner) { s.gone.push(owner) }
+        return
+    }
+    s.gone.retain({ x => x != owner })
     // A shared worker can live longer than who made it.
     for h in s.helpers.clone() {
         if h.1 != owner { continue }
@@ -446,6 +461,14 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.embeddings.retain({ x => x.0 != owner })
     s.drop_blobs_of(owner)
     s.guard(owner, false)
+}
+
+/// Whether a request goes on without its page, as `sendBeacon()` promises. One that a driver may want to
+/// answer first doesn't, because nobody would hear its answer.
+priv fn Session.outlives(s: Session, l: Load) -> bool {
+    if !l.ask.keepalive { return false }
+    let is_watched = match s.settings_of(l.ask.owner) { .Some(x) => !x.patterns.is_empty(), .None => false }
+    l.state == .Sent || !is_watched && l.state is .New | .Ready | .Preflight
 }
 
 /// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page. False when
@@ -635,6 +658,7 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
         let _ = s.send_new()
         let _ = step_sockets(mut s)
     }
+    for owner in s.gone.clone() { if s.busy(owner) == 0 { s.close_owner(owner) } }
     s.call_off()
     s.sockets.retain({ x => x.phase != .Done })
     s.loads.retain({ l => l.state != .Done })
@@ -718,7 +742,7 @@ priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: b
         .None => (0u8, true, "", "")
     }
     let past = s.loads[i].past
-    let asked = if s.loads[i].ask.url.is_http() || s.loads[i].ask.url.scheme == "file" { s.loads[i].ask.url.href() } else { "" }
+    let asked = if s.loads[i].renews && s.loads[i].ask.cause is .Fetch | .Xhr { "" } else if s.loads[i].ask.url.is_http() || s.loads[i].ask.url.scheme == "file" { s.loads[i].ask.url.href() } else { "" }
     s.add_entry(Entry {
         number: 0, owner: s.loads[i].reader ?? s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
@@ -1267,7 +1291,7 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                     s.loads[i].copy = []
                 }
                 if s.tells(i) { keep_body(mut s, i, bytes) }
-                s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
+                deliver(mut s, i, .Piece { id, bytes: move bytes })
             } else if s.loads[i].body.is_empty() {
                 let all = announced(s.loads[i].head)
                 if all > bytes.len() {
@@ -1401,13 +1425,40 @@ priv fn look_up(mut s: Session, i: u64) -> bool {
             if s.loads[i].state != .Done { conclude(mut s, i) }
             return true
         }
-        if find_header(e.headers, "etag").is_some() || find_header(e.headers, "last-modified").is_some() { s.loads[i].stale = .Some(move e) }
+        if !ask && !s.loads[i].renews && s.loads[i].ask.mode != .Navigate && is_nearly_fresh(e, s.wall) {
+            serve_stored(mut s, i, e)
+            s.contexts[k].cache.put(move e)
+            renew(mut s, i)
+            if s.loads[i].state != .Done { conclude(mut s, i) }
+            return true
+        }
+        if find_header(e.headers, "etag").is_some() || find_header(e.headers, "last-modified").is_some() {
+            // The old one stays in use until the new one is here.
+            if s.loads[i].renews { s.contexts[k].cache.put(e.clone()) }
+            s.loads[i].stale = .Some(move e)
+        } else if s.loads[i].renews { s.contexts[k].cache.put(move e) }
     }
     if mode == .OnlyIfCached {
         give_up(mut s, i, "net::ERR_CACHE_MISS", "")
         return true
     }
     false
+}
+
+/// Asks for the answer to request `i` once more, for the next one. Drivers see it as Chromium's.
+priv fn renew(mut s: Session, i: u64) {
+    let of = s.loads[i].ask.clone()
+    let reader = of.owner
+    let cause: Initiator = if of.cause is .Fetch | .Xhr { of.cause } else { .Other }
+    let id = s.start_for(Ask { url: s.loads[i].url.clone(), purpose: .Other, cause, stream: false, keepalive: false, integrity: "", ..of }, reader)
+    let .Some(n) = s.find(id) else { return }
+    s.loads[n].renews = true
+    s.loads[n].asked_worker = true
+}
+
+/// Tells the page about its request.
+priv fn deliver(mut s: Session, i: u64, move news: News) {
+    if !s.loads[i].renews { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: move news }) }
 }
 
 priv fn serve_stored(mut s: Session, i: u64, e: Stored) {
@@ -1479,7 +1530,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let access = if !foreign { Access.Basic } else if mode == .Cors { Access.Cors } else if mode == .NoCors { Access.Opaque } else { Access.Basic }
     let head = Head {
         url: url.without_fragment(), status, reason: move reason, headers: move headers, http, remote: move remote, access, redirected: s.loads[i].redirects > 0
-        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached
+        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached, fragment: url.fragment.clone()
         arrived: if s.loads[i].cached { s.loads[i].arrived } else { s.wall }
     }
     s.loads[i].next = .None
@@ -1515,11 +1566,11 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     if brings_file(s.loads[i]) && !pauses(s, i, .Response) { become_file(mut s, i) }
     if s.loads[i].next.is_none() && streams(s, i) {
         note_response(mut s, i)
-        if s.loads[i].head is .Some(h) { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Began { id: s.loads[i].id, head: h.clone() } }) }
+        if s.loads[i].head is .Some(h) { deliver(mut s, i, .Began { id: s.loads[i].id, head: h.clone() }) }
         // What a file or a driver gave is here already.
         let first = std.mem.take(mut s.loads[i].body)
         if !first.is_empty() && s.tells(i) { keep_body(mut s, i, first) }
-        if !first.is_empty() { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id: s.loads[i].id, bytes: move first } }) }
+        if !first.is_empty() { deliver(mut s, i, .Piece { id: s.loads[i].id, bytes: move first }) }
     }
 }
 
@@ -1598,6 +1649,10 @@ priv fn conclude(mut s: Session, i: u64) {
             return
         }
     }
+    if is_barred(s.loads[i]) {
+        give_up(mut s, i, "net::ERR_BLOCKED_BY_ORB", "")
+        return
+    }
     let timing = s.loads[i].timing
     let received = s.loads[i].received
     // The driver may have answered in place of the server after pieces were held back.
@@ -1614,15 +1669,15 @@ priv fn conclude(mut s: Session, i: u64) {
         if is_empty { s.notes.push(.Failed { id, owner, purpose: .Document, url: "", by: .None, reason: "net::ERR_ABORTED", detail: "", canceled: true, at: s.now }) } else { s.notes.push(.Finished { id, owner, received, timing, at: s.now }) }
     }
     if live {
-        s.mail.push(Mail { owner, news: .Ended { id } })
+        deliver(mut s, i, .Ended { id })
         return
     }
     let .Some(head) = std.mem.take(mut s.loads[i].head) else { return }
     if s.loads[i].ask.stream {
-        s.mail.push(Mail { owner, news: .Began { id, head: move head } })
-        s.mail.push(Mail { owner, news: .Piece { id, bytes: move body } })
-        s.mail.push(Mail { owner, news: .Ended { id } })
-    } else { s.mail.push(Mail { owner, news: .Loaded { id, head: move head, body: move body } }) }
+        deliver(mut s, i, .Began { id, head: move head })
+        deliver(mut s, i, .Piece { id, bytes: move body })
+        deliver(mut s, i, .Ended { id })
+    } else { deliver(mut s, i, .Loaded { id, head: move head, body: move body }) }
 }
 
 /// What a body takes at once, so that a file that comes in pieces doesn't end in a buffer of twice its
@@ -1731,7 +1786,7 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
     s.loads[i].state = .Done
     let is_unsent = reason == BY_POLICY && s.loads[i].ask.purpose == .Fetch
     if s.tells(i) && !is_unsent { s.notes.push(.Failed { id, owner, purpose: s.loads[i].ask.purpose, url: s.loads[i].url.shown(), by: s.loads[i].ask.by.clone(), reason: reason.clone(), detail: detail.clone(), canceled: false, at: s.now }) }
-    s.mail.push(Mail { owner, news: .Failed { id, reason: move reason, detail: detail.clone() } })
+    deliver(mut s, i, .Failed { id, reason: move reason, detail: detail.clone() })
 }
 
 /// Adds to the body that [[Session.body]] answers with, and forgets old ones when there are too many.
