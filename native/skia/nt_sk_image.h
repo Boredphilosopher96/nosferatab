@@ -16,6 +16,8 @@ inline SkImageInfo pixel_info(int w, int h) {
 
 /* Where the page's pixels that this thread draws start. */
 extern thread_local SkIPoint drawing_corner;
+/* All of the picture that this thread draws a part of, in px of its canvas, or empty when more may show. */
+extern thread_local SkRect drawing_picture;
 
 /* `sampling` is 0 nearest, 1 linear, 2 linear with smaller copies. `id` is an image or a canvas, here and
  * below. */

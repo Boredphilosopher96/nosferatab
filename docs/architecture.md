@@ -341,6 +341,16 @@ Style and layout start single-threaded. JavaScript forces them to be synchronous
 tests are small, and incremental work beats parallel work. If a profile shows a large first layout
 dominating, split it by independent subtrees.
 
+### What if a picture takes too long to draw?
+
+Tiles are drawn apart, so a tile draws all that its pixels depend on, also what lies outside of it. One wide
+blur makes that a few times the work, and a page can nest hundreds. So before its tiles, a picture gets a frame
+(`Raster.open_frame`) that adds up what the filters of all tiles would draw. Up to about 3 s of work nothing
+changes, and the pixels are Chromium's. Beyond it, bands of 1024 rows are drawn once and the tiles copy from
+them, and if that is still too much, blurs reach less far. The frame also holds the time limit, 30 s or
+`--timeout`, which the threads look at between operations. A picture that is late fails with `timeout`. What
+one operation costs has to be bounded where it is drawn, because nothing can stop Skia inside of one.
+
 ## 4. Packages
 
 A package may use only those with a smaller order. `blood check` refuses the rest, since manifests
