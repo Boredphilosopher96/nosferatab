@@ -2693,7 +2693,7 @@ void nt_v8_snapshot(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   World *w = nt_world(rt, id);
   v8::SnapshotCreator *recorder = rt->recorder;
   if (!recorder || !rt->iso) nt_die("nothing was recorded");
-  for (Wrapper *n : w->nodes)
+  for (uint32_t n : w->nodes)
     if (n) nt_die("a node can't go into a snapshot");
   if (!w->objects.empty()) nt_die("an object can't go into a snapshot");
   nt_inspector_free(rt);
