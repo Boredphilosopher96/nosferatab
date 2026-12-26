@@ -40,14 +40,29 @@ Work inside your package's directory. To change another package's public types, 
 ## Before you open a pull request
 
 `blood check && blood lint && blood test`, and run the harness fixtures for your area. While you
-work, re-run only the tests that failed. Keep pull requests small and self-contained. A change that
-lowers a fixture's score says so and why.
+work, re-run only the tests that failed. Keep pull requests small and self-contained.
+
+**CI holds every match with Chromium.** The Linux job runs all fixtures and fails, with a line that
+starts with `regressions:`, when a check in `harness/expected/linux-x64.json` stops matching. To see why:
+
+```sh
+blood build nosferatab.main -o out/nosferatab
+node harness/runner/bin/harness.mjs refs   # once, and after fixtures change
+node harness/runner/bin/harness.mjs run --browser "$PWD/out/nosferatab" --tolerance-channel 2 \
+  --expectations harness/expected/linux-x64.json
+```
+
+`harness/out/index.html` then shows both pictures and the wrong elements. When your change makes more
+match, add `--update-expectations` and commit the file. Taking a check off the list needs a reason in
+the pull request.
 
 Blood is pre-alpha: `blood guide` is the authority on syntax, and
 [docs/blood-notes.md](docs/blood-notes.md) lists what we learned the hard way. Add to it.
 
 ## CI and merging
 
+- **The merge queue is switched off for now,** because its workflow doesn't start. `tools/merge.sh`
+  tests your branch with the newest `main` here and merges directly, as before. Don't use `--queue`.
 - **Merge only with `tools/merge.sh`**, run on your branch with everything committed. It waits for your
   checks, puts the pull request in the merge queue and waits for the outcome, usually a few minutes,
   so run it in the background. You don't need to merge `main` into your branch first, unless they
