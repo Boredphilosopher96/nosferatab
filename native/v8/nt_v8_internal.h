@@ -150,6 +150,8 @@ struct nt_v8_rt {
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
+  size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  bool litter = false;  // a world was closed since
   std::vector<Temp> temps;
   uint32_t serial = 0;
   Frame *frame = nullptr;

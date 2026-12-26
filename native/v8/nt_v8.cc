@@ -1204,9 +1204,24 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
 
 // ---- worlds
 
+static size_t heap_size(nt_v8_rt *rt) {
+  v8::HeapStatistics h;
+  rt->iso->GetHeapStatistics(&h);
+  return h.used_heap_size() + h.external_memory();
+}
+// V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
+// doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
+static bool collect_worlds(nt_v8_rt *rt, size_t most) {
+  if (!rt->litter || heap_size(rt) < rt->live + std::max(most, rt->live)) return false;
+  rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+  rt->live = heap_size(rt);
+  rt->litter = false;
+  return true;
+}
 int32_t nt_v8_prepare(nt_v8_rt *rt) {
   if (!rt->spare.IsEmpty()) return 0;
   Enter e(rt);
+  if (collect_worlds(rt, 4 << 20)) return 1;
   rt->spare.Reset(rt->iso, new_context(rt));
   return 1;
 }
@@ -1296,6 +1311,9 @@ void nt_v8_world_close(nt_v8_rt *rt, uint32_t id) {
   std::erase_if(w->group->imports, [&](const auto &m) { return m.world == id; });
   if (!--w->group->open) rt->groups.erase(w->group->id);
   rt->worlds[id].reset();
+  // Usually nt_v8_prepare collects, when nobody waits. This is for a program that is never idle.
+  rt->litter = true;
+  if (!rt->frame) collect_worlds(rt, 16 << 20);
 }
 
 // ---- code

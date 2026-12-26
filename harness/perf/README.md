@@ -9,6 +9,7 @@ node harness/perf/perf.mjs --browsers chrome,lightpanda,nosferatab --browser out
 node harness/perf/perf.mjs --only campfire,many --runs 9      # some suites
 harness/perf/floor/run.sh                                     # what V8 and system fonts cost by themselves
 harness/perf/run-mac.sh                                       # all of it, for the numbers we quote
+harness/perf/race.sh out/nosferatab                           # in rounds, on a Mac that is busy or on battery
 ```
 
 Only Apple silicon numbers count. Linux is for working on the suites.
@@ -47,7 +48,8 @@ many pages share an isolate.
 - **Chromium is `chrome-headless-shell`**, the lightest build there is, with the harness's flags. Full
   Chrome is slower and larger.
 - Every page comes from a local server that answers from memory. Lightpanda's published crawl goes over
-  the internet, so its published times are mostly network and don't compare with these.
+  the internet, so its published times are mostly network and don't compare with these. The crawl's pictures
+  are replaced by a local one, which Lightpanda doesn't load.
 - Memory is physical footprint on macOS and proportional set size on Linux, summed over all processes.
   `privateMB` leaves out shared and file-backed pages on Linux. On macOS both figures are the footprint.
 - A suite waits for the page's own data, not only for the load event.

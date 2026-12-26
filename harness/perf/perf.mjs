@@ -33,7 +33,10 @@ async function serve(roots) {
     if (!cache.has(p)) {
       const [, name, ...rest] = p.split('/');
       const file = roots[name] && path.join(roots[name], ...rest);
-      cache.set(p, file && !rest.includes('..') && fs.existsSync(file) ? fs.readFileSync(file) : null);
+      let body = file && !rest.includes('..') && fs.existsSync(file) ? fs.readFileSync(file) : null;
+      // The crawl's pictures are on GitHub. Only browsers that load images would wait for it.
+      if (body && name === 'demo' && rest[0] === 'amiibo' && p.endsWith('.json')) body = Buffer.from(body.toString().replace(/https:\/\/raw\.githubusercontent\.com[^"]*/g, '/demo/campfire-commerce/images/cart.png'));
+      cache.set(p, body);
     }
     const body = cache.get(p);
     res.writeHead(body ? 200 : 404, { 'content-type': TYPES[path.extname(p)] ?? 'application/octet-stream', 'content-length': body?.length ?? 0 });

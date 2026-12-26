@@ -96,7 +96,7 @@ NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int3
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
 /* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
- * there is one already. Call it while nobody waits. */
+ * nothing was left to do. Also collects closed worlds. Call it while nobody waits. */
 NT_API int32_t nt_v8_prepare(nt_v8_rt *);
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
