@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The only way to merge a pull request. Run it on the pull request's branch with everything committed:
 #
-#   tools/merge.sh [--squash] [--mac-tested COMMIT] [--direct]
+#   tools/merge.sh [--squash] [--mac-tested COMMIT] [--first] [--direct]
 #
 # It pushes the branch, waits until its checks are green, puts the pull request in the merge queue (the
 # label "queue") and waits until it is merged or dropped. The queue is .github/workflows/queue.yml: it
@@ -12,6 +12,10 @@
 # Mac. It may be an older commit of the branch as long as the branch's own change to those files is still
 # the same, so merging main into the branch doesn't lose the pass. The merge message records it. A macOS
 # job that failed always stops the merge, also on an earlier commit when macOS has not passed since.
+#
+# --first holds the queue for this pull request (the label "first"): until it is in, nothing else lands,
+# also while its tests still run. It is for a large one that others keep getting in the way of, and only
+# when the coordinator says so. The hold ends by itself after an hour, or when Linux fails.
 #
 # --direct merges without the queue, and so spoils the round that the queue is testing. It is for a
 # queue that is broken, for a broken main, and for changes to the queue itself, and only when the
@@ -28,11 +32,12 @@ export PATH="$HOME/.local/blood:$PATH"
 stop() { echo "merge: $*" >&2; exit 1; }
 say() { echo "merge: $*" >&2; }
 
-method=merge mac='' direct=''
+method=merge mac='' direct='' first=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --squash) method=squash; shift ;;
     --direct) direct=1; shift ;;
+    --first) first=1; shift ;;
     --queue) shift ;; # What happens anyway.
     --mac-tested) mac=${2:?name the commit that passed on the Mac}; shift 2 ;;
     *) stop "unknown option $1" ;;
@@ -137,8 +142,9 @@ join() {
 }
 # The queue lives on GitHub. This joins it and waits for the outcome.
 queue() {
-  local pr state idle=0 kicked='' runs body
+  local pr state idle=0 kicked='' runs body ahead told=''
   ! changes_queue "$head" || stop "this changes .github or tools/merge.sh, which the queue doesn't take. The design thread reads it and merges it"
+  if [ -n "$first" ]; then gh api "$api/issues/$number/labels" -f 'labels[]=first' --silent; fi
   passes
   if [ -n "$mac" ]; then
     body=$(gh api "$api/pulls/$number" -q '.body // ""')
@@ -161,6 +167,12 @@ queue() {
     # Still waiting is fine while the queue works. When no run is left, start one, once.
     runs=$(gh api "$api/actions/workflows/queue.yml/runs?per_page=30" -q '[.workflow_runs[] | select(.status != "completed")] | length' 2> /dev/null) || continue
     if [ "$runs" -gt 0 ]; then idle=0; continue; fi
+    ahead=$(goes_first 2> /dev/null) || continue
+    if [ -n "$ahead" ] && [ "$ahead" != "$number" ]; then
+      [ "$told" = "$ahead" ] || say "#$ahead goes first, so #$number waits for it"
+      told=$ahead idle=0
+      continue
+    fi
     idle=$((idle + 1))
     if [ $idle -lt 4 ]; then continue; fi
     [ -z "$kicked" ] || stop "the queue is broken: #$number waits and nothing runs. Tell the coordinator, who can allow --direct. See https://github.com/$repo/actions/workflows/queue.yml"
