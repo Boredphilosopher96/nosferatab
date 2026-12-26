@@ -103,6 +103,8 @@ priv struct At {
     dy: f64
     buttons: u32
     modifiers: u32
+    /// A button goes up, which presses nothing.
+    lifts: bool = false
     device: Device = .Mouse
     /// `pointerId`, which is always 1 for the mouse.
     pointer: u32 = 1
@@ -126,6 +128,8 @@ priv enum Family {
     Click
     /// The same without a pointer, from a key or `element.click()`.
     Synthetic
+    /// `click` while the pointer is locked, which names no pointer.
+    Locked
 }
 
 priv const TRAVELS: Init = Init { bubbles: true, cancelable: true, composed: true }
@@ -165,7 +169,7 @@ priv fn fire_at(
                 r.events.set_field(id, POINTER_TYPE, .Text { text: match at.device { .Mouse => "mouse", .Pen => "pen", .Touch => "touch" } })
             }
             if class == .Pointer {
-                if at.buttons != 0 { r.events.set_field(id, PRESSURE, .Number { number: at.pressure }) }
+                if at.buttons != 0 && !at.lifts { r.events.set_field(id, PRESSURE, .Number { number: at.pressure }) }
                 if at.width != 1.0 { r.events.set_field(id, POINTER_WIDTH, .Number { number: at.width }) }
                 if at.height != 1.0 { r.events.set_field(id, POINTER_HEIGHT, .Number { number: at.height }) }
                 if !at.is_extra { r.events.set_field(id, IS_PRIMARY, .Bool { on: true }) }
@@ -196,6 +200,8 @@ fn ref_of(p: nt.page.Page, n: nt.base.NodeId) -> nt.base.NodeRef {
 
 pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
     if m.kind == .Down { h.saw_input() }
+    if locked_mouse(h, m) { return hurry_frame(h) }
+    if mouse_in_frame(h, m) { return }
     if drag_takes(h, m) { return }
     if m.kind == .Down {
         let open = open_menu_of(h)
@@ -214,10 +220,7 @@ pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
     let who = pointer_of(h, m)
     let gets = settle_capture(h, At { x: m.x, y: m.y, modifiers: m.modifiers, ..who }, button)
     let found = h.page.with() { mut p =>
-        let dx = m.x.floor() - p.input.x.floor()
-        let dy = m.y.floor() - p.input.y.floor()
-        p.input.x = m.x
-        p.input.y = m.y
+        let (dx, dy) = move_pointer(mut p, m)
         // A captured pointer is over its element wherever it goes. So is one that holds a slider.
         let slider = p.connected(p.input.dragged) ?? nt.base.NodeId.none()
         if p.doc.input_type(slider) != .Some(.Range) { slider = nt.base.NodeId.none() }
@@ -235,7 +238,7 @@ pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
         let moved = m.kind == .Move && m.tapped_by == 0
         let at = At {
             x: m.x, y: m.y, dx: if moved { dx } else { 0.0 }, dy: if moved { dy } else { 0.0 }, buttons: p.input.buttons
-            modifiers: m.modifiers, ..who
+            modifiers: m.modifiers, lifts: m.kind == .Up, ..who
         }
         set_pressed(mut p, target, move parts, m.kind)
         set_spin(mut p, target)
@@ -264,6 +267,16 @@ pub fn mouse(h: Host, m: Mouse) needs { Js, nt.text.Shaper } {
         }
     }
     hurry_frame(h)
+}
+
+/// Notes where the pointer is now. Answers how far it moved, which only a move tells.
+priv fn move_pointer(mut p: nt.page.Page, m: Mouse) -> (f64, f64) {
+    let counts = m.kind == .Move && p.input.is_placed
+    let moved = if counts { (m.x.floor() - p.input.x.floor(), m.y.floor() - p.input.y.floor()) } else { (0.0, 0.0) }
+    p.input.x = m.x
+    p.input.y = m.y
+    p.input.is_placed = true
+    moved
 }
 
 /// After input a frame goes ahead of tasks, as Chromium's scheduler has it. That shows only where a
@@ -299,7 +312,7 @@ pub fn follow_pointer(h: Host) needs { Js, nt.text.Shaper } {
         if !gets.node.is_none() { return cross(h, gets, At { buttons: h.page.with({ mut p => p.input.buttons }) ?? 0, ..who }, -1, gets) }
     }
     let found = h.page.with() { mut p =>
-        if p.input.over.node.is_none() || p.input.is_away { return Option.None }
+        if p.input.over.node.is_none() || p.input.is_away || !p.input.lock.element.node.is_none() { return Option.None }
         // These keep the pointer wherever it is.
         if p.connected(p.input.captured).is_some() || p.connected(p.input.dragged).is_some() {
             p.input.moved_under = false
@@ -705,10 +718,7 @@ priv fn lift_button(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { J
     if hit.node.is_none() { return }
     if m.button != 0 {
         let canceled = fire_at(h, as_target(hit), "auxclick", .Click, at, m.button, clicks, .None, TRAVELS)
-        if m.button == 1 && !canceled {
-            let link = h.page.with({ mut p => ref_of(p, actor_of(p, p.connected(hit) ?? nt.base.NodeId.none(), TRAVELS)) }) ?? no_node()
-            if h.page.with({ mut p => is_link(p, link.node) }) == .Some(true) { follow_link(h, link, 1, at.modifiers, "") }
-        }
+        if m.button == 1 && !canceled { follow_middle_click(h, hit, at) }
         return
     }
     click_on(h, hit, .Click, at, clicks)
@@ -717,13 +727,31 @@ priv fn lift_button(h: Host, under: nt.base.NodeRef, m: Mouse, at: At) needs { J
     }
 }
 
-pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
-    let found = h.page.with() { mut p =>
-        let n = p.element_at(w.x, w.y)
-        (ref_of(p, n), p.input.buttons, p.pan(), p.zoom())
+/// The middle button follows a link that is hit or around that.
+priv fn follow_middle_click(h: Host, hit: nt.base.NodeRef, at: At) needs { Js, nt.text.Shaper } {
+    let link = h.page.with({ mut p => ref_of(p, actor_of(p, p.connected(hit) ?? nt.base.NodeId.none(), TRAVELS)) }) ?? no_node()
+    if h.page.with({ mut p => is_link(p, link.node) }) == .Some(true) { follow_link(h, link, 1, at.modifiers, "") }
+}
+
+pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } { let _ = turn_wheel(h, w) }
+
+/// Answers whether the page around must leave the wheel alone, because something here scrolled or a
+/// script said no.
+priv fn turn_wheel(h: Host, w: Wheel) -> bool needs { Js, nt.text.Shaper } {
+    if wheel_in_frame(h, w) is .Some((node, used)) {
+        if used { return true }
+        return h.page.with({ mut p => if p.connected(node) is .Some(n) { p.scroll_by_hand(n, w.dx, w.dy) } else { false } }) ?? false
     }
-    let .Some(f) = found else { return }
-    let (target, buttons, pan, zoom) = f
+    let found = h.page.with() { mut p =>
+        let under = ref_of(p, p.element_at(w.x, w.y))
+        // The event goes to the element that has the pointer locked, but what is under it scrolls.
+        let locked = p.pointer_locked()
+        if locked.is_none() { return (under, under, w.x, w.y, p.input.buttons) }
+        (under, p.doc.handle(locked), p.input.lock.x, p.input.lock.y, p.input.buttons)
+    }
+    let .Some(f) = found else { return false }
+    let (under, target, x, y, buttons) = f
+    let (pan, zoom) = h.page.with({ mut p => (p.pan(), p.zoom()) }) ?? ((0.0, 0.0), 1.0)
     let atom = nt.base.names.WHEEL
     let cancelable = can_cancel(h, target, ["wheel", "mousewheel"])
     let made = h.realm() { mut r =>
@@ -731,7 +759,7 @@ pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
             let id = r.events.create(WHEEL_EVENT, atom, Init { cancelable, ..TRAVELS }, r.now_ms())
             r.events.set_trusted(id, true)
             for pair in [
-                (CLIENT_X, w.x), (CLIENT_Y, w.y), (SCREEN_X, (w.x - pan.0) * zoom), (SCREEN_Y, (w.y - pan.1) * zoom)
+                (CLIENT_X, x), (CLIENT_Y, y), (SCREEN_X, (x - pan.0) * zoom), (SCREEN_Y, (y - pan.1) * zoom)
                 (BUTTONS, buttons.to_f64()), (DELTA_X, w.dx), (DELTA_Y, w.dy)
             ] { r.events.set_field(id, pair.0, .Number { number: pair.1 }) }
             for pair in [(MOUSE_ALT, ALT), (MOUSE_CTRL, CTRL), (MOUSE_META, META), (MOUSE_SHIFT, SHIFT)] {
@@ -744,18 +772,17 @@ pub fn wheel(h: Host, w: Wheel) needs { Js, nt.text.Shaper } {
     if made is .Some(.Some(id)) {
         let canceled = dispatch(h, id, as_target(target))
         let _ = h.realm({ mut r => r.events.done(id) })
-        if canceled { return }
+        if canceled { return true }
     }
-    if wheel_steps(h, target, w.dy) { return }
-    let _ = h.page.with() { mut p =>
+    if wheel_steps(h, under, w.dy) { return true }
+    h.page.with() { mut p =>
         // Outside the window there is nothing but the page to scroll.
-        let n = if target.node.is_none() { nt.dom.ROOT } else { p.connected(target) ?? nt.base.NodeId.none() }
-        if !n.is_none() {
-            // An area has no box, but its image does.
-            let under = if p.is_html(n, nt.base.names.AREA) { p.box_at(w.x, w.y) } else { n }
-            let _ = p.scroll_by_hand(under, w.dx, w.dy)
-        }
-    }
+        let n = if under.node.is_none() { nt.dom.ROOT } else { p.connected(under) ?? nt.base.NodeId.none() }
+        if n.is_none() { return false }
+        // An area has no box, but its image does.
+        let box = if p.is_html(n, nt.base.names.AREA) { p.box_at(w.x, w.y) } else { n }
+        p.scroll_by_hand(box, w.dx, w.dy)
+    } ?? false
 }
 
 /// Whether a listener on the way of a scrolling input could cancel it. When all are passive, the browser
@@ -1053,22 +1080,24 @@ fn tab_key() -> u32 { if std.os.target() is .MacOs { META } else { CTRL } }
 @inline(never)
 priv fn follow_link(h: Host, link: nt.base.NodeRef, button: i32, modifiers: u32, place: view str) needs { Js, nt.text.Shaper } {
     let read = h.page.with() { mut p =>
+        // One that is in no document works too, as scripts use it.
         let .Some(n) = p.doc.resolve(link) else { return Option.None }
         let own = p.doc.attr(n, nt.base.names.HREF) ?? ""
         let href = if place.is_empty() { own.to_owned() } else { "${own.trim()}$place" }
-        let target = p.doc.attr(n, p.names.find("target") ?? nt.base.Atom.none()) ?? ""
         let asked: Option<str> = match p.doc.attr(n, nt.base.names.DOWNLOAD) { .Some(d) => .Some(d.to_owned()), .None => .None }
         let rel = Rel.of(p.doc.attr(n, nt.base.names.REL) ?? "")
-        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), asked, target.to_owned(), rel))
+        Option.Some((nt.net.Url.parse(href, .Some(p.base_url.clone())), asked, p.target_of(n), rel, p.policy_of(n)))
     }
-    let .Some(.Some((parsed, asked, target, rel))) = move read else { return }
+    let .Some(.Some((parsed, asked, target, rel, policy))) = move read else { return }
     let .Some(to) = parsed else { return }
     let is_apart = button == 1 || modifiers & (tab_key() | SHIFT) != 0
-    if asked is .Some(name) && may_save(h, to) { return save_link(h, link, to, name, !rel.noreferrer) }
-    if !is_apart && modifiers & ALT != 0 && to.scheme is "http" | "https" | "data" | "blob" { return save_link(h, link, to, "", !rel.noreferrer) }
+    if asked is .Some(name) && may_save(h, to) { return save_link(h, link, to, name, policy) }
+    if !is_apart && modifiers & ALT != 0 && to.scheme is "http" | "https" | "data" | "blob" { return save_link(h, link, to, "", policy) }
+    let is_here = !is_apart && (target.is_empty() || target.eq_ignore_ascii_case("_self"))
     match to.scheme {
         "mailto" | "tel" | "sms" => {}
-        _ => show_in(h, to, Lead { has_opener: rel.gives_opener(target), target, has_referrer: !rel.noreferrer, is_apart, sent: .None, anew: false })
+        _ if is_here => follow_as(h, to, false, .Some(policy))
+        _ => show_in(h, Navigation { policy, ..navigation(h, to.href()) }, Lead { has_opener: rel.gives_opener(target), target, is_apart })
     }
 }
 
@@ -1162,6 +1191,8 @@ pub fn move_focus(h: Host, to: nt.base.NodeRef, by: FocusBy) needs { Js, nt.text
 
 /// The same, where `wanted` says whether `:focus-visible` holds, if a script asked for either.
 priv fn move_focus_shown(h: Host, to: nt.base.NodeRef, by: FocusBy, wanted: Option<bool>) needs { Js, nt.text.Shaper } {
+    if host_in(h, to).is_some() { return focus_frame(h, to) }
+    claim_focus(h, to)
     if open_menu_of(h) is .Some(menu) && menu != to { close_menu(h) }
     let .Some(from) = drop_focus(h, to) else { return }
     if to.node.is_none() { return }
@@ -1184,13 +1215,13 @@ priv fn move_focus_shown(h: Host, to: nt.base.NodeRef, by: FocusBy, wanted: Opti
         p.input.start = to
         p.radio_got_focus(n)
         // A press doesn't scroll to what it hit: MouseEventManager gives focus without Element::Focus.
-        if by is .Keyboard | .Script {
-            enter_region(mut p, h, n)
-            let _ = p.reveal_focus(n)
-        }
+        if by is .Keyboard | .Script | .ScriptInPlace { enter_region(mut p, h, n) }
+        if by is .Keyboard | .Script { let _ = p.reveal_focus(n) }
         true
     }
     if done != .Some(true) { return }
+    // Listeners already find the selection at a field.
+    if h.page.with({ mut p => p.is_text_field(to.node) }) == .Some(true) { pick_field(h, to) }
     fire_focus(h, to, from, "focus", false)
     if h.page.with({ mut p => p.states.focus == to.node }) == .Some(true) {
         fire_focus(h, to, from, "focusin", true)
@@ -1252,6 +1283,7 @@ priv fn key_target(p: nt.page.Page) -> nt.base.NodeRef {
 }
 
 pub fn key(h: Host, k: Key) needs { Js, nt.text.Shaper } {
+    if focused_frame(h) is .Some(inner) { return key(inner, k) }
     // While something is dragged, the page hears no keys.
     if h.page.with({ mut p => p.input.is_dragging }) == .Some(true) { return }
     if menu_key(h, k) { return }

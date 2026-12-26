@@ -32,10 +32,10 @@ pub enum Turn {
     Wait { until: Option<u64> }
 }
 
-/// Runs one task, one animation frame or one step of loading, of the page or of one of its workers.
+/// Runs one task, one animation frame or one step of loading, of the page or of one of its frames and workers.
 /// Then frees what scripts let go of.
 pub fn turn(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
-    if h.with_web({ mut w => w.workers.is_empty() }) == .Some(false) { take_turns(h) } else { turn_alone(h) }
+    if h.with_web({ mut w => w.workers.is_empty() && w.subframes.is_empty() }) == .Some(false) { take_turns(h) } else { turn_alone(h) }
 }
 
 priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
@@ -158,8 +158,9 @@ priv fn next_frame(mut r: Realm, wanted: bool, motion: Option<u64>) -> Option<u6
     }
     let soonest = std.num.max(from, r.time.now)
     // In real time the first frame after a pause runs at once, as Chromium's does, so that what a script
-    // puts off to it is done when a driver's next key arrives.
-    let at = if r.time.stepped { frame_after(r.last_frame, soonest) } else { std.num.max(r.last_frame + FRAME, soonest) }
+    // puts off to it is done when a driver's next key arrives. One that follows a slow frame waits for the display's beat,
+    // which leaves room for timers.
+    let at = if r.time.stepped { frame_after(r.last_frame, soonest) } else { std.num.max(std.num.max(r.last_frame + FRAME, frame_after(r.last_frame, r.framed_at)), soonest) }
     let out = match r.frame_at {
         .Some(settled) if settled >= from && settled < at => settled
         _ => at
@@ -292,7 +293,7 @@ priv fn is_test_waiting(h: Host) -> bool {
     waiting ?? false
 }
 
-priv fn run_job(h: Host, move job: Job) needs { Js, nt.text.Shaper } {
+priv fn run_job(h: Host, move job: Job) needs { Js, std.sys.Clock, nt.text.Shaper } {
     h.task_kind(match job { .Timer { .. } => "timer", .Page { .. } => "page task", .Script { .. } | .Streamed { .. } => "script", .Fire { .. } => "load event", .Rejection { .. } => "rejected promise", .Web { .. } => "web API callback" })
     match move job {
         .Timer { tick } => run_timer(h, tick)
@@ -319,6 +320,8 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
             told_selection(h, target, name)
             let _ = fire(h, .Node { node: target }, EVENT, name, Init { bubbles, cancelable })
         }
+        .Frame { node } => subframe_changed(h, node)
+        .FrameLoading { node } => loading_changed(h, node)
         .Toggle { toggle } => run_toggle(h, toggle)
         .ClosePopover { node } => popover_changed(h, node)
         .Interest { turn } => run_interest(h, turn)
@@ -335,6 +338,9 @@ priv fn run_page_task(h: Host, move task: nt.page.Task) needs { Js, nt.text.Shap
     }
 }
 
+/// Whether the document's sandbox leaves it its scripts.
+fn runs_scripts(h: Host) -> bool { h.page.with({ mut p => !p.is_denied(nt.page.NO_SCRIPTS) }) ?? false }
+
 priv fn window_of(h: Host, world: World) -> Value needs { Js } { wrap_target(h, world, .Window) }
 
 priv fn run_timer(h: Host, tick: Tick) needs { Js } {
@@ -348,8 +354,8 @@ priv fn run_timer(h: Host, tick: Tick) needs { Js } {
     let world = s.action.world
     let piece = h.begin_piece()
     let result: Option<Value> = .None
-    if is_silent(h, world) { }
-    else if s.action.source is .Some(text) {
+    // Those of a page around the document count too, though its animation frames and promises do run.
+    if is_silent(h, world) || !runs_scripts(h) {} else if s.action.source is .Some(text) {
         let url = h.page.with({ mut p => p.url.href() }) ?? ""
         result = run_script(h, world, text, url, 1)
     } else {
@@ -418,7 +424,7 @@ priv fn begin_moment(h: Host) {
 /// What the pointer is over and `scroll` events come first. Then transitions and animations move, send
 /// their events, and the callbacks run, which all get the same time. What starts in this frame is
 /// styled last, and its time begins now.
-priv fn run_frame(h: Host) needs { Js, nt.text.Shaper } {
+priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     let _ = h.realm() { mut r =>
         r.last_frame = if r.time.stepped { r.time.now / FRAME * FRAME } else { r.time.now }
         r.frame_at = .None
@@ -450,6 +456,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper } {
     }
     run_callbacks(h, time ?? 0.0)
     after_frame(h)
+    start_lazy_frames(h)
     check_focus(h)
     let _ = h.page.with({ mut p => p.end_frame() })
     if wants_motion_call(h, false) { call_motion(h, 2.0) }
