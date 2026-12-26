@@ -25,22 +25,33 @@ const FILES_COUNT: u32 = 0x5a13
 const FILES_PART: u32 = 0x5a14
 const FILES_OF: u32 = 0x5a15
 const FILES_USE: u32 = 0x5a16
-const NEW_BLOB: u32 = 0x5a18
 const NET_THING: u32 = 0x5a1a
 const INTERNALS_SAY: u32 = 0x5a20
 const INTERNALS_ROOT: u32 = 0x5a21
 /// What a form-associated custom element sends: `FormEntries`, and whether they have names of their own.
 const INTERNALS_VALUE: u32 = 0x5a22
 
+const WAIT_REQUEST: u32 = 0x5a30
+const MIME_PARTS: u32 = 0x5a31
+const PLAIN_HEADER: u32 = 0x5a32
+const LOAD_STREAMS: u32 = 0x5a33
+const FIRE_EVENT: u32 = 0x5a34
+const MARK_HOSTED: u32 = 0x5a35
+const ORIGIN_IN: u32 = 0x5a36
+const SAME_SITE: u32 = 0x5a37
+
+priv const WAIT_STEP: u64 = 1_000_000_000
+
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 26] = [
+priv const NET_FUNCTIONS: [u32; 33] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
-    OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, NEW_BLOB, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE
+    OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE
     INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE
+    WAIT_REQUEST, MIME_PARTS, PLAIN_HEADER, LOAD_STREAMS, FIRE_EVENT, ORIGIN_IN, SAME_SITE, MARK_HOSTED
 ]
 
 /// Who asks, by the number that the script gives.
-priv const BY: [nt.net.Initiator; 4] = [.Fetch, .Xhr, .Beacon, .Other]
+priv const CAUSES: [nt.net.Initiator; 4] = [.Fetch, .Xhr, .Beacon, .Other]
 
 /// How the parts of a URL follow each other in what `parseUrl` gives. `changeUrl` names them by index.
 priv const URL_PARTS: [u32; 11] = [HREF, PROTOCOL, USER_NAME, PASSWORD, HOST_PORT, HOST_NAME, PORT, PATH_NAME, SEARCH, HASH, LOCATION_ORIGIN]
@@ -122,7 +133,7 @@ priv fn files_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Sha
 }
 
 /// The first argument of each call is the function's own number, which nothing here uses.
-priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shaper } {
+priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     if c.op >= FILES_NEW && c.op <= FILES_USE { return files_call(c, args, text) }
     match c.op {
         PARSE_URL => {
@@ -137,6 +148,7 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
             let part = arg(args, 2).number.to_u64()
             let .Some(u) = nt.net.Url.parse(arg_text(args, 1, text), .None) else { return Js.ret_null() }
             if part >= URL_PARTS.len() { return Js.ret_null() }
+            if URL_PARTS[part] == HREF { return ret_url(nt.net.Url.parse(arg_text(args, 3, text), .None)) }
             // What a setter can't use it ignores.
             ret_url(.Some(with_link_part(u, URL_PARTS[part], arg_text(args, 3, text)) ?? u))
         }
@@ -163,6 +175,12 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
                     Js.ret_null()
                 }
             }
+        }
+        ORIGIN_IN => if origin_in(c, arg(args, 1)) is .Some(origin) { Js.ret_text(origin) } else { Js.ret_null() }
+        SAME_SITE => {
+            let a = nt.net.Url.parse(arg_text(args, 1, text), .None) ?? nt.net.Url.blank()
+            let b = nt.net.Url.parse(arg_text(args, 2, text), .None) ?? nt.net.Url.blank()
+            Js.ret_bool(a.scheme == b.scheme && nt.net.site_of(a.host) == nt.net.site_of(b.host))
         }
         INTERNALS_SAY => {
             let _ = c.host.page.with() { mut p =>
@@ -192,7 +210,7 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
             let bytes = Option.Some(bytes_of(args, 1))
             let b: [u8; 16] = [0; 16]
             let _ = c.host.with_web({ mut w => w.random.fill(mut b) })
-            let url = "blob:${shown_origin(page_url(c.host))}/${uuid(b)}"
+            let url = "blob:${shown_origin(c.host.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank())}/${uuid(b)}"
             let _ = c.host.page.with({ mut p => p.keep_blob(url, arg_text(args, 2, text), std.mem.take(mut bytes) ?? []) })
             Js.ret_text(url)
         }
@@ -215,7 +233,10 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
             for p in std.text.split(names, ",") { if !p.is_empty() { protocols.push(p.clone()) } }
             let random: [u8; 32] = [0; 32]
             let _ = c.host.with_web({ mut w => w.random.fill(mut random) })
-            let id = c.host.page.with({ mut p => p.connect(url, protocols, random) }) ?? nt.net.RequestId { raw: 0 }
+            let by = starter()
+            let id = c.host.page.with({ mut p => p.connect(url, protocols, random, by) }) ?? nt.net.RequestId { raw: 0 }
+            // A `WebSocketStream` that nobody reads should slow the server down.
+            if arg_bool(args, 4) { let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.websocketstream.backpressure", nt.base.NodeId.none()) }) }
             keep_call(c, args, 3, id)
         }
         SEND_SOCKET => {
@@ -234,34 +255,41 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, nt.text.Shape
             let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.end_socket(id, arg(args, 2).number.to_u16(), arg_text(args, 3, text)) }) })
             Js.ret_undefined()
         }
-        NEW_BLOB => {
-            let interface = if arg_bool(args, 1) { FILE } else { BLOB }
-            // Nothing is kept here for a blob, so a number is only used once.
-            let id = c.host.with_web() { mut w =>
-                w.last_blob += 1
-                w.last_blob
-            } ?? 0
-            ret_own(Js.object(c.world, ObjectRef { interface, id }))
+        WAIT_REQUEST => Js.ret_bool(await_answer(c.host, nt.net.RequestId { raw: arg(args, 1).number.to_u32() }, arg(args, 2).number))
+        MIME_PARTS => {
+            let given: str = arg_text(args, 1, text).to_owned()
+            match if arg_bool(args, 2) { nt.net.Mime.extract(given) } else { nt.net.Mime.parse(given) } {
+                .Some(m) => Js.ret_text("${m.essence}\n${nt.net.find_header(m.parameters, "charset") ?? ""}")
+                .None => Js.ret_null()
+            }
+        }
+        PLAIN_HEADER => Js.ret_bool(nt.net.is_simple_header(nt.net.Header { name: arg_text(args, 1, text).to_owned(), value: arg_text(args, 2, text).to_owned() }))
+        // The prototypes of what [[NET_SOURCE]] makes, for clones.
+        MARK_HOSTED => {
+            Js.mark_hosted(c.world, Value { raw: arg(args, 1).handle })
+            Js.ret_undefined()
+        }
+        FIRE_EVENT => {
+            let id = arg(args, 2).at
+            let _ = c.host.realm({ mut r => r.events.set_trusted(id, true) })
+            Js.ret_bool(!dispatch(c.host, id, arg(args, 1).target()))
+        }
+        LOAD_STREAMS => {
+            match try Js.run(c.world, STREAMS_SOURCE, "", 1) {
+                .Ok(v) => ret_own(v)
+                .Err(e) => rethrow(move e)
+            }
         }
         NET_THING => {
-            match try net_thing(c.host, c.world, arg_text(args, 0, text)) {
+            // As a function it gets its own number first.
+            let name = if arg(args, 0).kind == NUMBER { arg_text(args, 1, text) } else { arg_text(args, 0, text) }
+            match try net_thing(c.host, c.world, name) {
                 .Ok(v) => ret_own(v)
                 .Err(e) => rethrow(move e)
             }
         }
         _ => Js.throw_type("Illegal invocation")
     }
-}
-
-/// Calls a function that [[NET_SOURCE]] gives by its name. The caller drops the result.
-fn call_net(h: Host, world: World, name: view str, given: Value) -> Value needs { Js } fails { Exception } {
-    let function = net_thing(h, world, name)?
-    let this = Js.undefined()
-    defer {
-        Js.drop_value(this)
-        Js.drop_value(function)
-    }
-    Js.call(world, function, this, [given])?
 }
 
 priv fn net_thing(h: Host, world: World, name: view str) -> Value needs { Js } fails { Exception } {
@@ -287,6 +315,35 @@ priv fn bytes_of(args: [Arg], i: u64) -> Vec<u8> needs { Js } {
     out
 }
 
+/// What `Origin.from` finds in an object of the engine: a window, a link or a message. A document
+/// without an origin says `null#` and its own number. Location objects have none, as in Chromium.
+priv fn origin_in(c: Call, v: Arg) -> Option<str> {
+    if v.kind == NODE {
+        return c.host.page.with() { mut p =>
+            let .Some(n) = p.doc.resolve(node_ref_of(v)) else { return Option.None }
+            let name = p.names.text(p.doc.node(n).name)
+            if name != "a" && name != "area" { return Option.None }
+            let href = p.doc.attr(n, nt.base.names.HREF)
+            if href.is_none() { href = p.doc.attr(n, nt.base.names.XLINK_HREF) }
+            let .Some(word) = href else { return Option.None }
+            match nt.net.Url.parse(word, .Some(p.base_url.clone())) { .Some(u) => Option.Some(origin_of(u)), .None => Option.None }
+        } ?? .None
+    }
+    if v.kind != OBJECT { return .None }
+    if v.len > 0 && is_kind_of(v.len - 1, MESSAGE_EVENT) {
+        return c.host.realm() { mut r =>
+            match r.events.field(v.at, ORIGIN_KEY) { .Some(.Text { text }) => Option.Some(text.clone()), _ => Option.None }
+        } ?? .None
+    }
+    if v.len == WINDOW + 1 { .Some(full_origin(c.host)) } else { .None }
+}
+
+/// The origin of a document. One of its own differs from every other.
+fn full_origin(h: Host) -> str {
+    let own = h.page.with({ mut p => origin_of(p.asker()) }) ?? "null"
+    if own == "null" { "null#${h.group}" } else { own }
+}
+
 priv fn ret_url(u: Option<nt.net.Url>) needs { Js } {
     let .Some(url) = u else { return Js.ret_null() }
     // No part of a parsed URL can hold a line break.
@@ -296,6 +353,7 @@ priv fn ret_url(u: Option<nt.net.Url>) needs { Js } {
 /// https://encoding.spec.whatwg.org/#decode. `x-bytes` makes one character of each byte. `None` when
 /// `fatal` and something is malformed.
 priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bool) -> Option<str> {
+    if nt.html.known_charset(encoding.to_owned()) is .Some(c) && c is .Single { .. } { return single_text(c, bytes, fatal) }
     let out = match encoding {
         "x-bytes" => {
             let out = ""
@@ -328,6 +386,12 @@ priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bo
     .Some(out)
 }
 
+/// `None` when `fatal` and a byte stands for nothing.
+priv fn single_text(c: nt.html.Charset, bytes: [u8], fatal: bool) -> Option<str> {
+    let text = nt.html.text_in(c, bytes)
+    if fatal && text.contains("\u{fffd}") { .None } else { .Some(move text) }
+}
+
 /// `n\0v\0`, which no header can contain.
 priv fn read_headers(text: str) -> Vec<nt.net.Header> {
     let parts = std.text.split(text, "\0")
@@ -347,16 +411,24 @@ priv fn write_headers(headers: [nt.net.Header]) -> str {
     out
 }
 
+/// The line of the page's own script that led to this call. [[NET_SOURCE]] is always the nearest.
+priv fn starter() -> Option<nt.net.Starter> needs { Js } {
+    let .Some(c) = Js.caller() else { return .None }
+    let .Some(at) = c.from else { return .None }
+    .Some(nt.net.Starter { url: at.url.clone(), function: at.function.clone(), line: at.line, column: at.column })
+}
+
 priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
     let url = nt.net.Url.parse(arg_text(args, 1, text), .None) ?? nt.net.Url { path: "invalid", ..nt.net.Url.blank() }
     let headers = read_headers(arg_text(args, 3, text).to_owned())
     let body = bytes_of(args, 4)
     let method = arg_text(args, 2, text).to_owned()
     let slot = Option.Some((move url, move headers, move body, move method))
+    let by = starter()
     let id = c.host.page.with() { mut p =>
         let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
         let (url, headers, body, method) = move given
-        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.url)
+        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.asker())
         ask.method = move method
         ask.headers = move headers
         ask.body = move body
@@ -365,19 +437,57 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
         ask.cache = match arg(args, 8).number.to_u32() { 1 => .NoStore, 2 => .Reload, 3 => .NoCache, 4 => .ForceCache, 5 => .OnlyIfCached, _ => .Default }
         ask.stream = true
-        ask.keepalive = arg(args, 12).number != 0.0
-        ask.integrity = arg_text(args, 13, text).to_owned()
-        ask.by = BY[std.num.min(arg(args, 14).number.to_u64(), 3)]
+        ask.by = by.clone()
+        ask.integrity = arg_text(args, 12, text).to_owned()
+        ask.preflight = arg(args, 13).number == 1.0
+        ask.own_headers = arg(args, 13).number == 2.0
+        ask.keepalive = arg(args, 14).number != 0.0
+        ask.cause = CAUSES[std.num.min(arg(args, 15).number.to_u64(), 3)]
         ask.policy = nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) ?? p.policy
         let named = arg_text(args, 10, text)
         if named != "about:client" {
             let r = nt.net.Url.parse(named, .None) ?? nt.net.Url.blank()
             // A page can't speak for another origin.
-            if named.is_empty() || nt.net.same_origin(r, p.url) { ask.referrer = .Some(move r) }
+            if named.is_empty() || nt.net.same_origin(r, p.asker()) { ask.referrer = .Some(move r) }
         }
         p.start(move ask)
     } ?? nt.net.RequestId { raw: 0 }
     keep_call(c, args, 9, id)
+}
+
+/// Holds the script up until a request has ended, and tells it so meanwhile. False when `limit_ms` ran
+/// out, unless that is 0.
+priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let start = std.sys.Clock.now()
+    let seen = start
+    // The limit for scripts without an end doesn't count the wait.
+    Js.hold(true)
+    defer Js.hold(false)
+    while find_call(h, id).is_some() {
+        let left = if limit_ms > 0.0 { (limit_ms * 1_000_000.0).to_u64().saturating_sub(std.sys.Clock.now() - start) } else { WAIT_STEP }
+        if left == 0 { return false }
+        let found = h.page.with() { mut p =>
+            let news: Vec<nt.net.News> = []
+            // Answers to other requests stay where they are, for the event loop.
+            let kept: Vec<nt.page.Task> = []
+            for t in move std.mem.take(mut p.later) {
+                match move t {
+                    .Answer { news: n } => { if nt.net.news_id(n) == id { news.push(move n) } else { kept.push(.Answer { news: move n }) } }
+                    other => kept.push(move other)
+                }
+            }
+            p.later = move kept
+            if news.is_empty() { let _ = p.wait(std.num.min(left, WAIT_STEP)) }
+            news
+        }
+        let .Some(all) = move found else { return false }
+        for n in move all { run_net_task(h, move n) }
+        // Nobody can jump over a server's delay, so page time goes with the clock.
+        let now = std.sys.Clock.now()
+        let _ = h.realm({ mut r => r.time.jump(r.time.now + (now - seen)) })
+        seen = now
+    }
+    true
 }
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
@@ -415,7 +525,7 @@ priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
         }
         .Socket { id: _, what } => {
             match move what {
-                .Opened { protocol } => { args = [Js.number(0.0), Js.text(protocol)] }
+                .Opened { protocol, extensions } => { args = [Js.number(0.0), Js.text(protocol), Js.text(extensions)] }
                 .Message { is_text, bytes } => { args = [Js.number(1.0), if is_text { Js.text(std.text.from_utf8_lossy(bytes)) } else { Js.bytes(call.world, bytes) }] }
                 .Drained { bytes } => { args = [Js.number(2.0), Js.number(bytes.to_f64())] }
                 .Closed { code, reason, clean, detail } => {

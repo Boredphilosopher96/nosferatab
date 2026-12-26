@@ -1,0 +1,115 @@
+/// What agents ask about the documents in a page's frames.
+namespace nt.driver
+
+/// The document that a target is in. A selector names an element of the page itself before any in a frame.
+/// When nothing matches it is the page, which then says so.
+priv fn document_with(top: nt.script.Host, target: nt.proto.Target) -> nt.script.Host needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    match target {
+        .Ref { .. } | .Point { .. } | .Object { .. } => top
+        .FrameRef { frame, id, .. } => {
+            for h in nt.script.family(top) { if nt.script.frame_number(h) == frame { return h } }
+            fail gone(frame, id)
+        }
+        _ => {
+            let all = nt.script.family(top)
+            if all.len() == 1 { return top }
+            for h in all {
+                let sought: Result<nt.base.NodeId, nt.proto.Failure> = try found(h.page.with({ mut p => try resolve(mut p, target) }))
+                if !(sought is .Err(f) && f.code == "not_found") { return h }
+            }
+            top
+        }
+    }
+}
+
+priv fn gone(frame: u32, id: u32) -> nt.proto.Failure { failure("stale", "element f${frame}e$id is gone", "find it again with a selector") }
+
+/// Whether an action leads a frame to another document.
+fn Browser.frames_leave(b: Browser, page: u32) -> bool {
+    for t in b.tabs { if t.id == page { return nt.script.frames_leave(t.host) } }
+    false
+}
+
+/// [[layout]], and for a document in a frame also where that is in the outermost page.
+priv fn layout_in(h: nt.script.Host, target: nt.proto.Target) -> nt.proto.Answer needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let (answer, node) = found(h.page.with({ mut p => try layout_and_node(mut p, target) }))?
+    if nt.script.frame_number(h) == 0 { return answer }
+    let .Layout { element, bounds, edges, scroll_width, scroll_height, display, position, notes } = move answer else { return .Done }
+    if nt.script.seen_outside(h, node, false) is .Some(o) {
+        notes.push("in a frame, on the outermost page at ${tenth(o.box.x)},${tenth(o.box.y)} ${tenth(o.box.w)}x${tenth(o.box.h)}")
+        if o.shown.w <= 0.0 || o.shown.h <= 0.0 { notes.push("outside of what its frame shows") }
+        for x in nt.script.family(nt.script.topmost(h)) {
+            if o.by.node.is_none() || nt.script.frame_number(x) != o.by_frame { continue }
+            let by = x.page.with({ mut p => if p.connected(o.by) is .Some(n) { Option.Some(describe(p, n)) } else { Option.None } }) ?? .None
+            if by is .Some(e) { notes.push("covered on the page around by ${e.name} ${reference(e)}") }
+        }
+    }
+    .Layout { element: move element, bounds, edges: move edges, scroll_width, scroll_height, display: move display, position: move position, notes: move notes }
+}
+
+priv fn layout_and_node(mut p: nt.page.Page, target: nt.proto.Target) -> (nt.proto.Answer, nt.base.NodeRef) needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let answer = layout(mut p, target)?
+    (move answer, ref_to(mut p, target)?)
+}
+
+/// At most one decimal.
+priv fn tenth(v: f64) -> str {
+    let text = std.text.fmt_f64_fixed(v, 1)
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+/// The part of the outermost page where an element of a frame shows, with what is in front of it there.
+priv fn draw_in_frame(top: nt.script.Host, own: nt.script.Host, target: nt.proto.Target, max_pixels: u32) -> Drawn
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    let (node, name) = found(own.page.with({ mut p => try node_and_name(mut p, target) }))?
+    let .Some(o) = nt.script.seen_outside(own, node, true) else { fail no_box(name) }
+    found(top.page.with({ mut p => try draw_part(mut p, o.shown, name, max_pixels) }))?
+}
+
+priv fn node_and_name(mut p: nt.page.Page, target: nt.proto.Target) -> (nt.base.NodeRef, str) needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let n = resolve(mut p, target)?
+    (p.doc.handle(n), describe(p, n).name)
+}
+
+priv fn draw_part(mut p: nt.page.Page, part: nt.page.CssRect, name: str, max_pixels: u32) -> Drawn
+    needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.text.Shaper, nt.paint.Raster } fails { nt.proto.Failure }
+{
+    p.load_fonts()
+    p.draw_canvases()
+    p.update()
+    let area = area_of(mut p, part, name)?
+    draw_area(mut p, area, [], max_pixels)?
+}
+
+/// A document in a frame whose logs are heard. V8 keeps those of each document apart.
+priv struct FrameEar { host: nt.script.Host, problems: u64, open: bool }
+
+/// Takes what the documents in frames logged, and the errors that nothing caught there. `at` is the page's time.
+fn Browser.hear_frames(mut b: Browser, i: u64, at: f64) needs { nt.script.Js } {
+    let top = b.tabs[i].host
+    let now = nt.script.family(top)
+    if now.len() == 1 && b.tabs[i].console.frames.is_empty() { return }
+    for h in now {
+        if h == top || b.tabs[i].console.frames.any({ f => f.host == h }) { continue }
+        b.tabs[i].console.frames.push(FrameEar { host: h, problems: 0, open: false })
+    }
+    let kept: Vec<FrameEar> = []
+    for f in move std.mem.take(mut b.tabs[i].console.frames) {
+        // V8 tells what was logged before this, too.
+        if b.tabs[i].console.open && !f.open {
+            let _ = b.ask_group(i, f.host, "Runtime.enable", "{}")
+            f.open = true
+        }
+        let own = f.host.realm({ mut r => r.now_ms() })
+        b.empty_console(i, f.host, at)
+        f.problems = b.hear_problems(i, f.host, f.problems, at - (own ?? at))
+        if now.contains(f.host) { kept.push(move f) } else if f.open && !now.any({ h => h.group == f.host.group }) { nt.script.Js.close_session(OWN_SESSIONS + f.host.group) }
+    }
+    b.tabs[i].console.frames = move kept
+}
+
+/// Before the documents go away with the page around them.
+fn Browser.forget_frames(mut b: Browser, i: u64) needs { nt.script.Js } {
+    for f in std.mem.take(mut b.tabs[i].console.frames) { nt.script.Js.close_session(OWN_SESSIONS + f.host.group) }
+}
