@@ -311,7 +311,7 @@ flowchart LR
 - The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
   script first meets the interface, because running it for every page added 0.6 ms to each.
 
-Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing.
 
 ### Device pixels
 

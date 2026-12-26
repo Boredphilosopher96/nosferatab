@@ -14,6 +14,7 @@
 
 #include "nt_v8.h"
 #include "v8.h"
+#include "v8-fast-api-calls.h"
 
 using v8::Local;
 using v8::Value;
@@ -45,6 +46,9 @@ struct Method {
   uint32_t required;
   bool rest;
   double constant;
+  bool waits;      // see nt_v8_member
+  uint32_t radii;  // a bit for each argument that throws when it is negative
+  std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
 };
 struct Interface {
   std::string name;
@@ -132,6 +136,16 @@ struct nt_v8_packet {
   ~nt_v8_packet();
 };
 
+// Calls that answer nothing, kept until the host has to run anyway: a head, then the arguments, for
+// each. The head is `this`, with the number of arguments in `pad` and the operation in `handle`.
+struct Waiting {
+  static constexpr size_t kArgs = 1024, kText = 16384;
+  World *world = nullptr;
+  size_t count = 0, text_len = 0;
+  std::unique_ptr<nt_v8_arg[]> args;
+  std::unique_ptr<char[]> text;
+};
+
 struct nt_v8_rt {
   v8::Isolate *iso;
   nt_v8_host host;
@@ -159,13 +173,18 @@ struct nt_v8_rt {
   Place places[2];  // what nt_v8_caller and nt_v8_site_of lent
   Inspector *inspector = nullptr;
   nt_v8_pause pause = nullptr;
+  Waiting waiting;
 };
+void nt_send_waiting(nt_v8_rt *);
 
 // Entered around everything that is not already inside a host call of the right world.
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
-  explicit Enter(nt_v8_rt *rt) : isolate(rt->iso), handles(rt->iso) {}
+  nt_v8_rt *rt;
+  explicit Enter(nt_v8_rt *r) : isolate(r->iso), handles(r->iso), rt(r) {}
+  // The host looks at what scripts did as soon as they are done.
+  ~Enter() { if (rt->waiting.count) nt_send_waiting(rt); }
 };
 
 template <class T>
