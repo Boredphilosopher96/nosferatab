@@ -1,15 +1,15 @@
 // Writes engine/text/breaks_cases.blood: where the pinned Chromium breaks lines, for
 // engine/text/breaks_tests.blood. Run from the repository root with Playwright installed:
 //
-//   node tools/gen-break-tests.js <path to chrome-headless-shell 161.0.8219.4> [random cases] [seed]
+//   node tools/gen-break-tests.js [random cases] [seed]
 //
 // Each case is laid out at zero width, so that every opportunity is taken. Any system gives the same
 // answer: fonts don't matter. ICU's own opportunities, which the engine gets from its Shaper, come from
 // Chromium's copy of ICU too.
-const { chromium } = require('playwright');
+const { launch } = require('./pinned.js');
 const fs = require('fs');
 
-const [exe, count = '300', seedArg = '1'] = process.argv.slice(2);
+const [count = '300', seedArg = '1'] = process.argv.slice(2);
 let seed = Number(seedArg);
 const rand = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
 
@@ -58,7 +58,7 @@ function cases() {
 }
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: exe });
+  const browser = await launch();
   const page = await browser.newPage();
   await page.setContent('<!doctype html><meta charset=utf-8><div id=d lang=en style="width:0;font:10px sans-serif;line-height:60px;white-space:pre-wrap"></div>');
   const rows = await page.evaluate(({ texts, styles }) => {

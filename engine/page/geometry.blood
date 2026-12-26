@@ -27,13 +27,15 @@ pub fn Page.document_rect(p: Page, at: nt.base.FragmentId) -> nt.base.Rect {
 pub fn Page.shown_rect(p: Page, at: nt.base.FragmentId) -> CssRect { p.shown_below(at, p.document_rect(at), nt.base.FragmentId { raw: 0 }) }
 
 /// The same for `plain`, a rectangle in the document that moves along with the fragment, with only the transforms below `top`, which is around the fragment.
-fn Page.shown_below(p: Page, at: nt.base.FragmentId, plain: nt.base.Rect, top: nt.base.FragmentId) -> CssRect {
+fn Page.shown_below(p: Page, at: nt.base.FragmentId, plain: nt.base.Rect, top: nt.base.FragmentId) -> CssRect { p.shown_part(at, p.css_rect(plain), top) }
+
+/// The same for `out`, which need not lie on the 1/64 px grid.
+fn Page.shown_part(p: Page, at: nt.base.FragmentId, out: CssRect, top: nt.base.FragmentId) -> CssRect {
     let all = p.fragments.fragments.view_of()
-    let out = p.css_rect(plain)
     let from = p.document_rect(at)
     // As in Blink's TransformState: corners are floats, rounded after each transform, and count from the
     // box that the next one belongs to. What is between two transforms adds up in layout units.
-    let (x, y) = (plain.x.sub(from.x).to_f64(), plain.y.sub(from.y).to_f64())
+    let (x, y) = (out.x - from.x.to_f64(), out.y - from.y.to_f64())
     let corners = [(x, y), (x + out.w, y), (x + out.w, y + out.h), (x, y + out.h)]
     let zero = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
     let offset = zero
@@ -139,17 +141,21 @@ pub fn Page.css_rect(p: Page, r: nt.base.Rect) -> CssRect {
 priv fn Page.svg_rect(p: Page, node: nt.base.NodeId) -> Option<CssRect> {
     let .Some(all) = p.svg_boxes else { return .None }
     let .Some(b) = (try all.get(node.raw)).ok() else { return .None }
+    .Some(p.from_svg(b, [(b.own.x0, b.own.y0), (b.own.x1, b.own.y0), (b.own.x1, b.own.y1), (b.own.x0, b.own.y1)]))
+}
+
+/// The rectangle in the document around four points inside an `svg`, in the coordinates that `b` counts in.
+fn Page.from_svg(p: Page, b: nt.paint.SvgBox, own: [(f32, f32); 4]) -> CssRect {
     let root = nt.base.FragmentId { raw: b.root }
     let plain = p.document_rect(root)
     let (x, y) = (plain.x.to_f64(), plain.y.to_f64())
     let corners: [(f64, f64); 4] = [(0.0, 0.0); 4]
-    let own = [(b.own.x0, b.own.y0), (b.own.x1, b.own.y0), (b.own.x1, b.own.y1), (b.own.x0, b.own.y1)]
     for i in 0..4 {
         let (u, v) = b.to_root.map(own[i].0, own[i].1)
         corners[i] = floats((x + u.to_f64(), y + v.to_f64()))
     }
     let _ = p.move_corners(root, plain, mut corners)
-    .Some(around(corners))
+    around(corners)
 }
 
 /// The first fragment of a node's own box, or `None` when it has no box.
@@ -197,9 +203,38 @@ fn Page.boxes_below(p: Page, node: nt.base.NodeId, top: nt.base.FragmentId, mut 
     for i in start..p.end_of_pieces(start) {
         if all[i].node != node || all[i].pseudo != .None || all[i].kind == .Text && all[i].edges & nt.layout.CONTINUES != 0 { continue }
         out.push(p.rect_of(i, top))
-        // Of what is left only text breaks into several fragments.
-        if all[i].kind == .Box || all[i].kind == .Image { return }
+        if all[i].kind == .Box || all[i].kind == .Image {
+            // Only columns cut a box into several fragments.
+            let piece = p.next_piece(i)
+            while piece is .Some(k) {
+                out.push(p.rect_of(k, top))
+                piece = p.next_piece(k)
+            }
+            return
+        }
     }
+}
+
+/// The piece of a box in a later column than this one.
+fn Page.next_piece(p: Page, at: u64) -> Option<u64> {
+    let all = p.fragments.fragments.view_of()
+    if all[at].kind != .Box || all[at].edges & nt.layout.CONTINUES == 0 { return .None }
+    for i in at + 1..all.len() {
+        if all[i].order == all[at].order && all[i].kind == .Box { return .Some(i) }
+    }
+    .None
+}
+
+/// A fragment's rectangle, where the pieces in all columns count as if they were one again.
+/// StitchedSize in Blink.
+fn Page.stitched(p: Page, at: nt.base.FragmentId) -> nt.base.Rect {
+    let rect = p.fragments.fragments[at.raw.to_u64()].rect
+    let piece = p.next_piece(at.raw.to_u64())
+    while piece is .Some(k) {
+        rect.h = rect.h.add(p.fragments.fragments[k].rect.h)
+        piece = p.next_piece(k)
+    }
+    rect
 }
 
 /// From the page to the window that is scrolled over it, as `getBoundingClientRect` answers.
@@ -257,6 +292,7 @@ fn Page.end_of_pieces(p: Page, at: u64) -> u64 {
         block = all[block].parent.raw.to_u64()
         depth += 1
     }
+    while p.next_piece(block) is .Some(next) { block = next }
     let end = (all[block].first_child + all[block].child_count).to_u64()
     for _ in 0..depth {
         let last = end - 1
@@ -273,7 +309,7 @@ fn Page.rect_of(p: Page, i: u64, top: nt.base.FragmentId) -> CssRect {
 }
 
 /// The rectangle of a stretch of text. It can take several fragments, one for each font.
-priv fn Page.text_rect(p: Page, first: u64) -> nt.base.Rect {
+fn Page.text_rect(p: Page, first: u64) -> nt.base.Rect {
     let rect = p.document_rect(nt.base.FragmentId { raw: first.to_u32() })
     let all = p.fragments.fragments.view_of()
     let end = first + 1
@@ -348,26 +384,29 @@ fn edge(b: nt.style.Border) -> nt.base.Lu {
 }
 
 /// The size of an SVG `text`, the one element inside an `svg` that is a box to scripts, in its own px.
-priv fn Page.svg_text_box(p: Page, node: nt.base.NodeId, scrolls: bool) -> CssRect {
-    let .Some(all) = p.svg_boxes else { return CssRect.zero() }
-    if p.doc.node(node).name != nt.base.names.TEXT { return CssRect.zero() }
-    let .Some(b) = (try all.get(node.raw)).ok() else { return CssRect.zero() }
-    // LayoutSVGText measures from the corner of the coordinates. Scrolling reaches all of the text.
-    let least: f32 = if scrolls { 1.0 } else { 0.0 }
-    let w = nt.base.Lu.from_f64(std.num.max(b.own.x1, (b.own.x1 - b.own.x0) * least).max(0.0).to_f64())
-    let h = nt.base.Lu.from_f64(std.num.max(b.own.y1, (b.own.y1 - b.own.y0) * least).max(0.0).to_f64())
+priv fn Page.svg_text_box(mut p: Page, node: nt.base.NodeId, scrolls: bool) -> CssRect needs { nt.text.Shaper } {
+    if p.svg_boxes.is_none() || p.doc.kind(node) != .Element || p.doc.node(node).ns != .Svg || p.doc.node(node).name != nt.base.names.TEXT { return CssRect.zero() }
+    // It has one also where nothing shows it, such as in `defs`.
+    if !p.svg_is_laid(node) { return CssRect.zero() }
+    let .Some(b) = p.svg_box(node) else { return CssRect.zero() }
+    // LayoutSVGText measures from the corner of the coordinates. Scrolling also reaches the line that the
+    // letters came from.
+    let (across, down) = if scrolls { (std.num.max(b.far.0, b.line.0), std.num.max(b.far.1, b.line.1)) } else { b.far }
+    let w = nt.base.Lu.from_f64(std.num.max(across, 0.0).to_f64())
+    let h = nt.base.Lu.from_f64(std.num.max(down, 0.0).to_f64())
     CssRect { x: 0.0, y: 0.0, w: whole(w), h: whole(h) }
 }
 
 /// `clientLeft`, `clientTop`, `clientWidth` and `clientHeight`, which are whole numbers and 0 for an
 /// inline box and for `br`. The root element answers with the viewport's size.
-pub fn Page.client_box(p: Page, node: nt.base.NodeId) -> CssRect {
+pub fn Page.client_box(mut p: Page, node: nt.base.NodeId) -> CssRect needs { nt.text.Shaper } {
     let .Some(at) = p.first_fragment(node) else { return p.svg_text_box(node, false) }
     let f = p.fragments.fragments[at.raw.to_u64()]
     if f.kind is .Inline | .Text { return CssRect.zero() }
     let b = p.styles.border_of(f.style)
     let left = edge(b.left)
     let top = edge(b.top)
+    f.rect = p.stitched(at)
     // The border of a table counts as inside the box that holds it and its captions.
     // ClientWidthWithTableSpecialHandling in Blink.
     let inner = if is_viewport_element(p, node) { p.options.viewport.size } else if is_table(p, f.style) {
@@ -390,7 +429,7 @@ pub fn Page.client_box(p: Page, node: nt.base.NodeId) -> CssRect {
 }
 
 /// `scrollLeft`, `scrollTop`, `scrollWidth` and `scrollHeight`.
-pub fn Page.scroll_box(p: Page, node: nt.base.NodeId) -> CssRect {
+pub fn Page.scroll_box(mut p: Page, node: nt.base.NodeId) -> CssRect needs { nt.text.Shaper } {
     if scroller_for(p, node) is .Some(k) {
         let s = p.fragments.scrollers[k]
         let z = scroll_zoom(p, k)
@@ -404,12 +443,12 @@ pub fn Page.scroll_box(p: Page, node: nt.base.NodeId) -> CssRect {
     let .Some(at) = p.first_fragment(node) else { return p.svg_text_box(node, true) }
     let f = p.fragments.fragments[at.raw.to_u64()]
     if f.kind is .Inline | .Text { return CssRect.zero() }
-    if p.doc.input_type(node) is .Some(t) && t.is_text() { return line_scroll_box(p, node, f) }
+    if p.doc.input_type(node) is .Some(t) && t.is_text() { return line_scroll_box(mut p, node, f) }
     let b = p.styles.border_of(f.style)
     let r = p.fragments.scroll_area(p.styles, at.raw.to_u64())
     let zero = nt.base.Lu.zero()
     let inner_w = f.rect.w.sub(edge(b.left)).sub(edge(b.right)).max(zero)
-    let inner_h = f.rect.h.sub(edge(b.top)).sub(edge(b.bottom)).max(zero)
+    let inner_h = p.stitched(at).h.sub(edge(b.top)).sub(edge(b.bottom)).max(zero)
     // Content that sticks out to the left counts where text runs from right to left.
     let w = if p.styles.text_of(f.style).rtl { inner_w.sub(r.x.sub(edge(b.left)).min(zero)) } else { inner_w.max(r.x.add(r.w).sub(edge(b.left))) }
     let h = inner_h.max(r.y.add(r.h).sub(edge(b.top)))
@@ -420,9 +459,12 @@ pub fn Page.scroll_box(p: Page, node: nt.base.NodeId) -> CssRect {
 fn scroll_zoom(p: Page, k: u64) -> f32 { if k == 0 { 1.0 } else { p.styles.zoom_of(p.fragments.fragments[p.fragments.scrollers[k].fragment.raw.to_u64()].style) } }
 
 /// A line of text to edit answers with what its inner editor holds. HTMLInputElement::scrollWidth.
-priv fn line_scroll_box(p: Page, node: nt.base.NodeId, f: nt.layout.Fragment) -> CssRect {
+priv fn line_scroll_box(mut p: Page, node: nt.base.NodeId, f: nt.layout.Fragment) -> CssRect needs { nt.text.Shaper } {
     let c = p.client_box(node)
     let (w, h) = (c.w, c.h)
+    let f = f
+    // A number field has its value in a box with the buttons.
+    if f.child_count != 0 && p.fragments.fragments[f.first_child.to_u64()].pseudo == .Part { f = p.fragments.fragments[f.first_child.to_u64()] }
     for i in f.first_child.to_u64()..f.first_child.to_u64() + f.child_count.to_u64() {
         let inner = p.fragments.fragments[i]
         if inner.pseudo != .Value { continue }
@@ -453,85 +495,4 @@ pub fn Page.scrolling_element(mut p: Page) -> nt.base.NodeId needs { nt.text.Sha
     let at = p.doc.node(root).first
     while !at.is_none() && p.doc.node(at).name != nt.base.names.BODY { at = p.doc.node(at).next }
     if at.is_none() || own_scroller(p, at).is_some() { nt.base.NodeId.none() } else { at }
-}
-
-/// Appends the boxes of a range as `Range.getClientRects` lists them: elements that are in it as a
-/// whole and whose parent isn't, and the selected part of each text. After `Range::GetBorderAndTextQuads`.
-pub fn Page.range_boxes(p: Page, start: nt.dom.Point, end: nt.dom.Point, mut out: Vec<CssRect>) {
-    let d = p.doc
-    let is_text = d.kind(start.node) == .Text
-    // A place inside an element has no box.
-    if start == end && !is_text { return }
-    let top = nt.dom.ROOT
-    let at = if is_text || d.child_at(start.node, start.offset).is_none() && d.node(start.node).first.is_none() { start.node }
-        else if d.child_at(start.node, start.offset).is_none() { d.next_after(start.node, top) }
-        else { d.child_at(start.node, start.offset) }
-    let stop = if d.kind(end.node) == .Text || d.child_at(end.node, end.offset).is_none() { d.next_after(end.node, top) } else { d.child_at(end.node, end.offset) }
-    let whole: Vec<nt.base.NodeId> = []
-    while !at.is_none() && at != stop {
-        if d.kind(at) == .Text {
-            let from = if at == start.node { start.offset } else { 0 }
-            let to = if at == end.node { end.offset } else { std.u32.MAX }
-            text_boxes(p, at, from, to, mut out)
-        } else if !d.is_within(start.node, at) && !d.is_within(end.node, at) {
-            let above = d.node(at).parent
-            // Parents come first, so the nearest whole one is enough.
-            let covered = false
-            for w in whole { if w == above { covered = true } }
-            whole.push(at)
-            if !covered { p.boxes(at, mut out) }
-        }
-        at = d.next_in(at, top)
-    }
-}
-
-/// The boxes of units `from..to` of a text, one for each piece on a line. A caret has no width.
-priv fn text_boxes(p: Page, n: nt.base.NodeId, from: u32, to: u32, mut out: Vec<CssRect>) {
-    let .Some(first) = p.first_fragment(n) else { return }
-    let text = p.doc.text(n)
-    let start = byte_at(text, from)
-    let end = byte_at(text, to)
-    let all = p.fragments.fragments.view_of()
-    for i in first.raw.to_u64()..all.len() {
-        let f = all[i]
-        if f.node != n || f.kind != .Text { continue }
-        let piece = p.fragments.pieces[f.text.to_u64()]
-        let (lo, hi) = (std.num.max(start, piece.start), std.num.min(end, piece.end))
-        if lo > hi || lo == hi && start != end { continue }
-        let r = p.css_rect(p.document_rect(nt.base.FragmentId { raw: i.to_u32() }))
-        let a = place_in(p, piece, lo, f.rect.w)
-        let b = place_in(p, piece, hi, f.rect.w)
-        // Both edges round outward, and down when they are one. LayoutUnit::FromFloatEncompassRound.
-        let (left, right) = if a < b { (grid_down(a), grid_up(b)) } else if a > b { (grid_up(a), grid_down(b)) } else { (grid_down(a), grid_down(b)) }
-        out.push(CssRect { x: r.x + std.num.min(left, right), y: r.y, w: (right - left).abs(), h: r.h })
-        if start == end { return }
-    }
-}
-
-priv fn grid_down(v: f64) -> f64 { (v * 64.0).floor() / 64.0 }
-priv fn grid_up(v: f64) -> f64 { (v * 64.0).ceil() / 64.0 }
-
-/// How far from the left edge of a piece the character at a byte starts.
-priv fn place_in(p: Page, piece: nt.layout.TextPiece, at: u32, width: nt.base.Lu) -> f64 {
-    let rtl = piece.run.rtl
-    if at >= piece.end { return if rtl { 0.0 } else { width.to_f64() } }
-    if at <= piece.start { return if rtl { width.to_f64() } else { 0.0 } }
-    let x: f64 = 0.0
-    for g in p.fragments.glyphs[piece.first_glyph.to_u64()..(piece.first_glyph + piece.glyph_count).to_u64()] {
-        if (g.cluster < at) != rtl { x += g.advance.to_f64() }
-    }
-    x
-}
-
-/// The byte where a UTF-16 unit starts.
-priv fn byte_at(text: view str, units: u32) -> u32 {
-    if std.text.is_ascii(text) { return std.num.min(units.to_u64(), text.len()).to_u32() }
-    let left = units.to_i64()
-    let at: u64 = 0
-    while at < text.len() && left > 0 {
-        let b = text.byte(at)
-        left -= if b >= 0xf0 { 2 } else { 1 }
-        at += std.text.scalar_len(b)
-    }
-    at.to_u32()
 }
