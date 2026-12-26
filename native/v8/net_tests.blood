@@ -1,0 +1,170 @@
+/// `fetch` and what belongs to it, against a server that is made up here. What each script should
+/// give comes from Chromium.
+namespace nt.v8
+
+priv struct Inbox { events: Box<Vec<nt.net.Event>> }
+
+priv fn with_inbox<R>(h: u64, f: (mut Vec<nt.net.Event>) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Inbox>(h, std.hot.box_key<Inbox>()) {
+        .Claimed(t) => {
+            let (lease, slot) = std.hot.box_open(move t)
+            let v = slot.events.view_of_mut()
+            let r = f(mut v[0])
+            std.hot.box_restore(move lease, move slot)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Tells what it was asked, unless the path asks for something else.
+layer Echo(h: u64): nt.net.Fetcher {
+    fn start(move request: nt.net.Request) {
+        let id = request.id
+        let path = request.url[(request.url.find(".test") ?? 0) + 5..].clone()
+        if path == "/down" {
+            let _ = with_inbox(h, { mut q => q.push(.Failed { id, reason: "net::ERR_CONNECTION_REFUSED", detail: "" }) })
+            return
+        }
+        if path == "/slow" { return }
+        let status: u16 = 200
+        let headers = [nt.net.Header { name: "Content-Type", value: "text/plain;charset=UTF-8" }].to_vec()
+        let body: Vec<u8> = []
+        match path {
+            "/json" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "application/json" }, nt.net.Header { name: "Set-Cookie", value: "s=1; HttpOnly" }].to_vec()
+                body.push_bytes(std.bytes.of_str("{\"a\":[1,\"\u{e9}\"]}"))
+            }
+            "/gone" => {
+                status = 404
+                body.push_bytes(std.bytes.of_str("no"))
+            }
+            "/to" => {
+                status = 302
+                headers.push(nt.net.Header { name: "Location", value: "/json" })
+            }
+            "/events" => {
+                headers = [nt.net.Header { name: "Content-Type", value: "text/event-stream" }].to_vec()
+                body.push_bytes(std.bytes.of_str(": hi\nid: 7\ndata: one\ndata: two\n\nevent: ping\ndata: x\n\n"))
+            }
+            _ => {
+                if path == "/open" { headers.push(nt.net.Header { name: "Access-Control-Allow-Origin", value: "*" }) }
+                body.push_bytes(std.bytes.of_str(request.method))
+                for x in request.headers {
+                    let name = std.text.lower(x.name)
+                    if name == "content-type" || name.starts_with("x-") || name == "origin" || name == "cookie" { body.push_bytes(std.bytes.of_str(" $name=${x.value}")) }
+                }
+                body.push_bytes(std.bytes.of_str("|"))
+                body.push_bytes(request.body)
+            }
+        }
+        let _ = with_inbox(h) { mut q =>
+            q.push(.Response { id, status, reason: if status == 200 { "OK" } else { "" }, http: 11, remote: "127.0.0.1:80", headers: headers.clone() })
+            let half = body.len() / 2
+            q.push(.Data { id, bytes: body[..half].to_vec() })
+            q.push(.Data { id, bytes: body[half..].to_vec() })
+            if path != "/events" { q.push(.Finished { id, timing: nt.net.Timing.none(), received: body.len() }) }
+        }
+    }
+    fn cancel(id: nt.net.RequestId) { let _ = id }
+    fn poll(wait_ns: u64, mut out: Vec<nt.net.Event>) {
+        let _ = wait_ns
+        let events = with_inbox(h, { mut q => std.mem.take(mut q) }) ?? []
+        for e in move events { out.push(move e) }
+    }
+}
+
+/// Runs each script, which gives a promise, and compares the JSON of what that settles with.
+priv fn asks(scripts: [(str, str)]) needs { Native, WebSym } {
+    let inbox = std.hot.box_new(Inbox { events: Box.new([]) })
+    let steps_of: Vec<(str, str)> = []
+    for (source, wanted) in scripts {
+        steps_of.push(("globalThis.got = 'nothing'; (async () => $source)().then(v => { got = v }, e => { got = `$${e}` }); 0", "0"))
+        steps_of.push(("got", wanted.clone()))
+    }
+    provide { Echo(inbox), std.sys.Clock.Test } {
+        // Page time goes with this clock while a request is out, so it must move.
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000 })
+        assert run_steps("<body></body>", steps_of) == 0
+    }
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}
+
+/// Runs each script and compares the JSON of what it gives.
+priv fn gives(scripts: [(str, str)]) needs { Native, WebSym } {
+    provide { nt.net.Fetcher.None, std.sys.Clock.Test } { assert run_steps("<body></body>", scripts) == 0 }
+}
+
+test "URLs and their parameters" {
+    provide { Native, WebSym } {
+        gives([
+            ("const u = new URL('../b?x=1&y=a+b#f', 'https://me:pw@Example.com:8080/a/c/d'); [u.href, u.origin, u.protocol, u.username, u.password, u.host, u.hostname, u.port, u.pathname, u.search, u.hash]",
+                "[\"https://me:pw@example.com:8080/a/b?x=1&y=a+b#f\",\"https://example.com:8080\",\"https:\",\"me\",\"pw\",\"example.com:8080\",\"example.com\",\"8080\",\"/a/b\",\"?x=1&y=a+b\",\"#f\"]")
+            ("u.searchParams.append('z', '\u{e9}&'); u.username = 'a:b'; u.password = ''; u.port = ''; u.hash = ''; u.pathname = 'q r'; [u.href, u.searchParams.get('y'), JSON.stringify(u)]",
+                "[\"https://a%3Ab@example.com/q%20r?x=1&y=a+b&z=%C3%A9%26\",\"a b\",\"\\\"https://a%3Ab@example.com/q%20r?x=1&y=a+b&z=%C3%A9%26\\\"\"]")
+            ("u.search = '?k=v'; [[...u.searchParams], u.searchParams.size, `$${new URLSearchParams({ a: 1, b: 'x y' })}`, URL.canParse('nope'), URL.parse('nope')]", "[[[\"k\",\"v\"]],1,\"a=1&b=x+y\",false,null]")
+            ("try { new URL('nope') } catch (e) { [e.name, e.message] }", "[\"TypeError\",\"Failed to construct 'URL': Invalid URL\"]")
+            ("const q = new URLSearchParams('b=2&a=1&b=3'); q.sort(); q.delete('b', '3'); q.set('c', '4'); [`$${q}`, q.has('a'), q.getAll('b'), Object.prototype.toString.call(q)]", "[\"a=1&b=2&c=4\",true,[\"2\"],\"[object URLSearchParams]\"]")
+        ])
+    }
+}
+
+test "text encoders and decoders" {
+    provide { Native, WebSym } {
+        gives([
+            ("[[...new TextEncoder().encode('\u{e9}\u{20ac}')], new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 104, 105, 0xff])), new TextDecoder('latin1').encoding, new TextDecoder('utf-16le').decode(new Uint8Array([104, 0, 105, 0]))]",
+                "[[195,169,226,130,172],\"hi\u{fffd}\",\"windows-1252\",\"hi\"]")
+            ("const d = new TextDecoder(); [d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }), d.decode(new Uint8Array([0xac])), new TextEncoder().encodeInto('a\u{20ac}', new Uint8Array(3))]", "[\"\",\"\u{20ac}\",{\"read\":1,\"written\":1}]")
+            ("try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { e.name }", "\"TypeError\"")
+            ("try { new TextDecoder('nope') } catch (e) { [e.name, e.message] }", "[\"RangeError\",\"Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.\"]")
+        ])
+    }
+}
+
+test "fetch sends what it is given and reads what comes" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ const r = await fetch('/json'); return [r.status, r.ok, r.statusText, r.type, r.url, r.redirected, [...r.headers], await r.json(), r.bodyUsed]; }",
+                "[200,true,\"OK\",\"basic\",\"https://app.test/json\",false,[[\"content-type\",\"application/json\"]],{\"a\":[1,\"\u{e9}\"]},true]")
+            ("{ const r = await fetch('/to'); return [r.url, r.redirected]; }", "[\"https://app.test/json\",true]")
+            ("{ const r = await fetch('/gone'); return [r.status, r.ok, await r.text()]; }", "[404,false,\"no\"]")
+            ("(await fetch('/p', { method: 'post', body: JSON.stringify({ a: 1 }), headers: { 'X-A': 'b', 'Content-Type': 'application/json' } })).text()",
+                "\"POST origin=https://app.test x-a=b content-type=application/json cookie=s=1|{\\\"a\\\":1}\"")
+            ("(await fetch(new Request('/p', { method: 'PUT', body: new URLSearchParams({ q: 'a b' }) }))).text()", "\"PUT origin=https://app.test content-type=application/x-www-form-urlencoded;charset=UTF-8 cookie=s=1|q=a+b\"")
+            ("fetch('/down')", "\"TypeError: Failed to fetch\"")
+            ("fetch('https://other.test/closed')", "\"TypeError: Failed to fetch\"")
+            ("{ const r = await fetch('https://other.test/open'); return [r.type, await r.text()]; }", "[\"cors\",\"GET origin=https://app.test|\"]")
+            ("{ const c = new AbortController(); const p = fetch('/slow', { signal: c.signal }); setTimeout(() => c.abort(), 5); return p; }", "\"AbortError: signal is aborted without reason\"")
+            ("{ let n = 0, all = ''; for await (const x of (await fetch('/json')).body.pipeThrough(new TextDecoderStream())) { n++; all += x; } return [n, all]; }", "[2,\"{\\\"a\\\":[1,\\\"\u{e9}\\\"]}\"]")
+            ("{ const r = await fetch('/json'), s = r.clone(); return [await r.text() === await s.text(), (await new Response('x').blob()).type]; }", "[true,\"text/plain;charset=utf-8\"]")
+        ])
+    }
+}
+
+test "blobs, files and forms" {
+    provide { Native, WebSym } {
+        asks([
+            ("{ const b = new Blob(['a\u{e9}', new Uint8Array([98])], { type: 'Text/Plain' }); return [b.size, b.type, await b.text(), await b.slice(3).text()]; }", "[4,\"text/plain\",\"a\u{e9}b\",\"b\"]")
+            ("{ const u = URL.createObjectURL(new Blob(['hi'], { type: 'a/b' })); const p = fetch(u); URL.revokeObjectURL(u); const r = await p; return [u.startsWith('blob:https://app.test/'), new URL(u).origin, r.headers.get('content-type'), await r.text(), await fetch(u).catch(e => e.name)]; }",
+                "[true,\"https://app.test\",\"a/b\",\"hi\",\"TypeError\"]")
+            ("{ const f = new FormData(); f.append('a', '1'); f.append('f', new File(['x'], 'x.txt', { type: 'text/plain' })); const r = new Response(f), t = r.headers.get('content-type'); const g = await r.formData(); return [t.startsWith('multipart/form-data; boundary=----WebKitFormBoundary'), g.get('a'), g.get('f').name, await g.get('f').text()]; }", "[true,\"1\",\"x.txt\",\"x\"]")
+            ("new Promise(done => { const r = new FileReader(); r.onload = e => done([e.type, r.readyState, r.result]); r.readAsDataURL(new Blob(['hi'], { type: 'a/b' })); })", "[\"load\",2,\"data:a/b;base64,aGk=\"]")
+        ])
+    }
+}
+
+test "XMLHttpRequest, EventSource and sendBeacon" {
+    provide { Native, WebSym } {
+        asks([
+            ("new Promise(done => { const x = new XMLHttpRequest(), seen = []; x.onreadystatechange = () => seen.push(x.readyState); x.open('GET', '/json'); x.responseType = 'json'; x.onloadend = () => done([seen, x.status, x.statusText, x.response, x.getResponseHeader('Content-Type'), x.getAllResponseHeaders(), x.responseURL]); x.send(); })",
+                "[[1,2,3,3,4],200,\"OK\",{\"a\":[1,\"\u{e9}\"]},\"application/json\",\"content-type: application/json\\r\\n\",\"https://app.test/json\"]")
+            ("new Promise(done => { const x = new XMLHttpRequest(); x.open('POST', '/p'); x.setRequestHeader('x-b', '1'); x.setRequestHeader('X-B', '2'); x.addEventListener('load', () => done(x.responseText)); x.send('body'); })",
+                "\"POST origin=https://app.test x-b=1, 2 content-type=text/plain;charset=UTF-8 cookie=s=1|body\"")
+            ("new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', '/down'); x.onerror = e => done([e.type, x.status, x.readyState]); x.send(); })", "[\"error\",0,4]")
+            ("new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', '/slow'); x.timeout = 20; x.ontimeout = e => done([e.type, x.readyState]); x.send(); })", "[\"timeout\",4]")
+            ("new Promise(done => { const s = new EventSource('/events'), seen = []; s.onopen = e => seen.push(e.type); s.onmessage = e => seen.push([e.data, e.lastEventId, e.origin]); s.addEventListener('ping', e => { seen.push(e.data); s.close(); done([seen, s.readyState]); }); })",
+                "[[\"open\",[\"one\\ntwo\",\"7\",\"https://app.test\"],\"x\"],2]")
+            ("navigator.sendBeacon('/b', 'x')", "true")
+        ])
+    }
+}
