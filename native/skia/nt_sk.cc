@@ -982,6 +982,22 @@ class Reach {
     return out.isFinite();
   }
 
+  // The box of a line of text with its ink, which is what cc knows of it.
+  static SkRect of_text(const uint8_t *p, size_t n) {
+    auto f = fonts().get(word(p, 0));
+    if (!f) return kNowhere;
+    SkFont font = sized(*f, number(p, 1));
+    SkFontMetrics m;
+    font.getMetrics(&m);
+    Reach r;
+    for (size_t i = 3; i < n; i += 3) {
+      float x = number(p, i + 1), y = number(p, i + 2);
+      r.add(x, y - std::round(-m.fAscent)), r.add(x, y + std::round(m.fDescent));
+      if (SkRect ink = font.getBounds(SkGlyphID(word(p, i)), nullptr); !ink.isEmpty()) r.add(ink.makeOffset(x, y));
+    }
+    return r.r_;
+  }
+
  private:
   void add(float x, float y) { r_.setLTRB(std::min(r_.fLeft, x), std::min(r_.fTop, y), std::max(r_.fRight, x), std::max(r_.fBottom, y)); }
   void add(const SkRect &a) { add(a.fLeft, a.fTop), add(a.fRight, a.fBottom); }
@@ -1062,7 +1078,7 @@ struct Drawing {
     std::vector<uint32_t> open;
     // Filters bring in what is drawn elsewhere, so nothing in such a layer is left out for its place on the
     // page. This is how many groups are open, counted from the filter.
-    size_t filtered = 0;
+    size_t filtered = 0, faint = 0;  // and of those that only make things fainter
     SkMatrix m;
     SkRect clip;
     bool moved = true;
@@ -1078,6 +1094,7 @@ struct Drawing {
         case kSave: case kLayer: case kFilterLayer:
           canvas.save();
           open.push_back(me);
+          if (op == kLayer) faint++;
           if (filtered) filtered++;
           else if (op == kFilterLayer) filtered = 1, item.where = clip;
           // Other ways to blend change the picture even where the layer is empty.
@@ -1086,6 +1103,7 @@ struct Drawing {
         case kRestore: {
           Item &start = items[open.back()];
           open.pop_back();
+          if ((word(list, start.at) & 0xff) == kLayer) faint--;
           start.after = me + 1;
           canvas.restore();
           moved = true;
@@ -1098,6 +1116,8 @@ struct Drawing {
         default: {
           SkRect r;
           bool known = Reach::of(op, p, n, r);
+          // Whether a group shows a single drawing in a tile depends on where its text ends exactly.
+          if (known && op == kGlyphs && !filtered && faint) r = Reach::of_text(p, n);
           if (filtered) {
             if (known) item.where = r, item.filtered = true;
             break;
@@ -1152,7 +1172,8 @@ bool takes_alpha(uint32_t op) {
 }
 
 // Draws the part of a list that has the page's px `x`, `y` in the corner of `out`.
-bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y) {
+// Of `out`, only the first `w` by `h` px have to be right.
+bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y, int32_t w, int32_t h) {
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
   // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
 #ifdef __APPLE__
@@ -1162,12 +1183,11 @@ bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y) {
 #endif
   std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
   if (!canvas) return false;
-  drawing_corner = {int32_t(x), int32_t(y)};
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->scale(d.area.scale, d.area.scale);
   constexpr size_t kNone = SIZE_MAX;
   // Smooth edges and rounding stay within a px.
-  SkRect seen = SkRect::Make(out.bounds()).makeOffset(SkScalar(x - d.area.x), SkScalar(y - d.area.y)).makeOutset(1, 1);
+  SkRect seen = SkRect::MakeIWH(w, h).makeOffset(SkScalar(x - d.area.x), SkScalar(y - d.area.y)).makeOutset(1, 1);
   auto shows = [&](const Drawing::Item &i) {
     if (i.filtered) return !canvas->quickReject(i.where);
     return i.where.fRight > seen.fLeft && i.where.fLeft < seen.fRight && i.where.fBottom > seen.fTop && i.where.fTop < seen.fBottom;
@@ -1526,20 +1546,23 @@ void nt_sk_drawing_close(uint32_t drawing) { drawings().drop(drawing); }
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride)) return 0;
+  struct Note { ~Note() { nt_sk_drew(); } } at_the_end;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
-  // Pixels outside the tile's own size exist only as padding of the rows.
-  SkPixmap out(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride);
-  if (auto d = drawing ? drawings().get(drawing) : nullptr; d && d->is_of(list, words, *t)) return draw_part(*d, out, t->x, t->y);
+  int32_t w = t->w + std::max(t->more_x, 0), h = t->h + std::max(t->more_y, 0);
+  if (!fits(pixels, pixels_len, w, h, stride)) w = t->w, h = t->h;
+  // Pixels outside of that exist only as padding of the rows.
+  SkPixmap out(pixel_info(uint32_t(w), uint32_t(h)), pixels, stride);
+  if (auto d = drawing ? drawings().get(drawing) : nullptr; d && d->is_of(list, words, *t)) return draw_part(*d, out, t->x, t->y, t->w, t->h);
   bool looks = false;
   if (!list_is_sound(list, words, looks)) return 0;
   int64_t top = t->y, bottom = top + t->h;
   if (looks) add_seen_rows(list, words, *t, top, bottom);
-  if (bottom - top == t->h) return draw_part(Drawing(list, words, *t), out, t->x, top);
+  if (bottom - top == t->h) return draw_part(Drawing(list, words, *t), out, t->x, top, t->w, t->h);
   SkBitmap taller;
   if (!taller.tryAllocPixels(pixel_info(uint32_t(t->w), uint32_t(bottom - top)))) return 0;
   taller.eraseColor(SK_ColorTRANSPARENT);
-  if (!draw_part(Drawing(list, words, {t->x, int32_t(top), t->w, int32_t(bottom - top), t->scale}), taller.pixmap(), t->x, top)) return 0;
+  if (!draw_part(Drawing(list, words, {t->x, int32_t(top), t->w, int32_t(bottom - top), t->scale, 0, 0}), taller.pixmap(), t->x, top, t->w, int32_t(bottom - top))) return 0;
   copy_rows(taller.pixmap(), 0, int32_t(t->y - top), pixels, stride, t->w, t->h);
   return 1;
 }

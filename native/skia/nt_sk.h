@@ -21,7 +21,7 @@ typedef struct { float ascent, descent, leading, x_height, cap_height, underline
 typedef struct { float left, top, right, bottom; } nt_sk_rect;
 typedef struct { uint32_t tag; float value; } nt_sk_axis;
 /* nt.paint.Tile */
-typedef struct { int32_t x, y, w, h; float scale; } nt_sk_tile;
+typedef struct { int32_t x, y, w, h; float scale; int32_t more_x, more_y; } nt_sk_tile;
 
 /* Fonts are never removed. Asking for the same font again gives the same number. 0 is no font.
  *
@@ -61,15 +61,22 @@ NT_API size_t nt_sk_font_table(uint32_t font, uint32_t tag, uint8_t *out, size_t
 /* Keeps a copy of a PNG, JPEG, WebP, GIF, BMP or ICO file under a number that the caller picks, in
  * place of what had that number before. Returns 0 when it is none of them. `orientation` is EXIF's,
  * 1..8. Pixels are made while a list is drawn, at about the size drawn, and up to 32 MB of them stay
- * for the next drawing. */
+ * for the next drawing, until nt_sk_rest. */
 NT_API int32_t nt_sk_image_put(uint32_t image, const uint8_t *bytes, size_t len, uint32_t orientation);
 NT_API void nt_sk_image_drop(uint32_t image);
 /* Pages that share the process keep their images apart by the upper 16 bits of the number. Open gives
  * a number that no open page has, or 0 when all are taken, and close drops the images of a page. */
 NT_API uint32_t nt_sk_page_open(void);
 NT_API void nt_sk_page_close(uint32_t page);
-/* Bytes of the pixels that stay. */
+/* Bytes of the pixels that stay, with copies of canvases that were drawn as images. */
 NT_API size_t nt_sk_image_kept(void);
+/* Drops pixels that no drawing asked for in the last `quiet_ns`. They are made again when needed. With
+ * `idle`, also gives the system what malloc holds and doesn't use, unless something was drawn since. That
+ * takes some milliseconds, so it is for a moment when nobody waits. After a 1, call nt_sk_rest_thread on
+ * the threads that draw, then nt_sk_rest_end. */
+NT_API int32_t nt_sk_rest(uint64_t quiet_ns, int32_t idle);
+NT_API void nt_sk_rest_thread(void);
+NT_API void nt_sk_rest_end(void);
 
 /* Finds out what the parts of a display list, as described in engine/paint/ops.blood, have in common, so that
  * drawing many takes less time. All parts have to lie in `area`. 0 is no drawing: the list is malformed, or
