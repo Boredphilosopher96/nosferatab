@@ -81,6 +81,8 @@ pub struct SvgWork {
     /// The fragments of `foreignObject` elements by node, while drawing.
     foreign: std.Map<u32, u32>
     gaps: Vec<SvgGap>
+    /// Draws what a `clipPath` keeps: every shape and text in black, whatever its paint and effects are.
+    keeps: bool = false
 }
 
 /// The box that scripts see around an element, or a text node, inside an `svg`.
@@ -315,6 +317,8 @@ priv fn draw_element(
     let asked = node == w.asked
     if kind == .Nothing && asked { kind = .Group }
     if kind == .Nothing || w.left == 0 { return }
+    // DetermineClipStrategy: a clip is made of shapes and texts, and of a `use` of one.
+    if w.keeps && !(kind is .Shape | .Text | .Use) { return }
     w.left -= 1
     let id = w.style_of(styles, node)
     if !asked && (styles.box_of(id).display == .None || !nt.style.is_chosen(page.doc, node)) { return }
@@ -389,9 +393,9 @@ priv fn draw_element(
     if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(v) {
         if v is .Url(url) { clip = .Some(url.clone()) } else if !v.is_kw(nt.css.kw.NONE) { cut = .Some(v.to_owned()) }
     }
-    let mask = mask_for(page, styles, id, mut w, mut ledger, node)
+    let mask = if w.keeps { SvgMask.Nothing } else { mask_for(page, styles, id, mut w, mut ledger, node) }
     if mask is .By(m) && w.is_inside(m) { mask = .Nothing }
-    let filtered = rare_value(styles, id, nt.css.prop.FILTER).is_some()
+    let filtered = !w.keeps && rare_value(styles, id, nt.css.prop.FILTER).is_some()
     if !(kind is .Shape | .Text | .Image | .Foreign) && (filtered || clip.is_some() || cut.is_some() || mask != .Nothing) {
         if bounds_within(page, mut styles, mut w, mut ledger, node, kind, id, space, false) is .Some(b) { shape.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0) }
     }
@@ -404,12 +408,13 @@ priv fn draw_element(
         let rough = has_stroke(styles, id) && kind != .Group && !is_plain(tag)
         if !clip_to_shape(mut w.list, v, space, fill, whole) || rough { ledger.note(.Paint, .Visual, "svg.clip-path", node) }
     }
-    if clip is .Some(url) {
-        if clip_of(page, mut styles, mut w, mut ledger, url, shape.bounds(), space, node, nt.svg.IDENTITY) is .Some((path, rule)) {
+    let shade: Option<nt.base.NodeId> = .None
+    if clip is .Some(url) && clip_named(page, mut styles, mut w, mut ledger, url) is .Some(named) {
+        if clip_of(page, mut styles, mut w, mut ledger, named, shape.bounds(), space, nt.svg.IDENTITY) is .Some(paths) {
             if !saved { w.list.save() }
             saved = true
-            w.list.clip_shape(path, CLIP_ANTIALIAS | rule)
-        }
+            for (path, rule) in paths { w.list.clip_shape(path, CLIP_ANTIALIAS | rule) }
+        } else { shade = .Some(named) }
     }
     let filter = if filtered { svg_filter_of(page, mut styles, mut w, mut ledger, id, node, space, shape.bounds()) } else { SvgFilter.Nothing }
     let filters = false
@@ -418,15 +423,15 @@ priv fn draw_element(
         if saved { w.list.restore() }
         return
     }
-    let opacity = if styles.shape_number(page.doc, node, id, nt.css.prop.OPACITY) is .Some(v) { v.to_f32() } else { std.num.min(std.num.max(styles.paint_of(id).opacity, 0.0), 1.0) }
-    let blend = if rare_value(styles, id, nt.css.prop.MIX_BLEND_MODE) is .Some(.Kw(k)) { blend_number(k.raw) } else { BLEND_NORMAL }
+    let opacity = if w.keeps { 1.0f32 } else if styles.shape_number(page.doc, node, id, nt.css.prop.OPACITY) is .Some(v) { v.to_f32() } else { std.num.min(std.num.max(styles.paint_of(id).opacity, 0.0), 1.0) }
+    let blend = if !w.keeps && rare_value(styles, id, nt.css.prop.MIX_BLEND_MODE) is .Some(.Kw(k)) { blend_number(k.raw) } else { BLEND_NORMAL }
     let fill = if kind == .Shape { fill_of_shape(page, mut styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgInk>.None }
     let line = if kind == .Shape { line_of_shape(page, mut styles, id, node, space, shape, mut w, mut ledger) } else { Option<SvgLine>.None }
     // One operation needs no layer, as cc folds them.
     let single = if text is .Some(t) { t.runs() == 1 && !has_stroke(styles, id) } else { kind == .Image || kind == .Shape && !(fill.is_some() && line.is_some()) }
-    let marked = !is_plain(tag) && has_markers(styles, id)
-    let folds = blend == BLEND_NORMAL && single && mask == .Nothing && !marked && !filters
-    let layered = blend != BLEND_NORMAL || mask != .Nothing || opacity < 1.0 && !folds
+    let marked = !w.keeps && !is_plain(tag) && has_markers(styles, id)
+    let folds = blend == BLEND_NORMAL && single && mask == .Nothing && shade.is_none() && !marked && !filters
+    let layered = blend != BLEND_NORMAL || mask != .Nothing || shade.is_some() || opacity < 1.0 && !folds
     let around = std.mem.replace(mut w.drawn, SvgReach { box: .None, is_open: false })
     let layer = w.list.view_of().len()
     if layered { w.list.layer(opacity, blend, EVERYTHING) }
@@ -451,7 +456,7 @@ priv fn draw_element(
                 && (v.is_kw(nt.css.kw.CRISPEDGES) || v.is_kw(nt.css.kw.OPTIMIZESPEED)) { SHAPE_SHARP } else { 0 }
             for part in paint_order(styles, id) {
                 if part == nt.css.kw.FILL && fill is .Some(c) {
-                    let rule = if inherited_kw(styles, id, nt.css.prop.FILL_RULE) == nt.css.kw.EVENODD { SHAPE_EVEN_ODD } else { 0 }
+                    let rule = if inherited_kw(styles, id, if w.keeps { nt.css.prop.CLIP_RULE } else { nt.css.prop.FILL_RULE }) == nt.css.kw.EVENODD { SHAPE_EVEN_ODD } else { 0 }
                     w.list.shape(shape, c, Inking { alpha }, sharp | rule, .None)
                 }
                 if part == nt.css.kw.STROKE && line is .Some(k) {
@@ -471,6 +476,7 @@ priv fn draw_element(
     }
     if filters { w.list.restore() }
     if mask is .By(m) { draw_mask(page, mut styles, mut w, mut ledger, m, space, shape.bounds()) }
+    if shade is .Some(named) { draw_clip(page, mut styles, mut w, mut ledger, named, shape.bounds(), space) }
     if kind == .Shape && (fill.is_some() || line.is_some()) && styles.text_of(id).visibility == .Visible && shape.bounds() is .Some(b) {
         if drawn_reach(styles, id, tag, space, shape, b) is .Some(own) { w.drawn.box = .Some(own) } else { w.drawn.is_open = true }
     }
@@ -479,7 +485,7 @@ priv fn draw_element(
     let is_simple = kind == .Text && styles.rare_inherited_of(id).get(nt.css.prop.TEXT_SHADOW).is_none() && !word.is_none()
         && page.doc.node(word).next.is_none() && page.doc.kind(word) == .Text
     if is_simple && shape.bounds() is .Some(b) { w.drawn.box = .Some(whole_units(with_stroke(styles, id, space, with_stroke(styles, id, space, b)))) }
-    if !(kind is .Shape | .Group) && !is_simple || marked || filters || mask != .Nothing { w.drawn.is_open = true }
+    if !(kind is .Shape | .Group) && !is_simple || marked || filters || mask != .Nothing || shade.is_some() { w.drawn.is_open = true }
     // How much a layer keeps decides from where Skia smooths the edges in it, so it is what Chromium keeps.
     if layered && !w.drawn.is_open && w.drawn.box is .Some(b) && (b.x1 - b.x0).is_finite() && (b.y1 - b.y0).is_finite() { w.list.bound_layer(layer, RectF { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 }) }
     w.drawn = around.with(w.drawn, moved)
@@ -515,7 +521,7 @@ priv fn seek(
         if !(kind is .Shape | .Text | .Image | .Foreign) {
             if bounds_within(page, mut styles, mut w, mut ledger, node, kind, id, space, false) is .Some(b) { whole.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0) }
         }
-        if clip_of(page, mut styles, mut w, mut ledger, url, whole.bounds(), space, node, nt.svg.IDENTITY) is .Some((path, rule)) && !path.covers(x, y, rule != 0, scale) { return }
+        if clip_named(page, mut styles, mut w, mut ledger, url) is .Some(named) && !is_kept(page, mut styles, mut w, mut ledger, named, whole.bounds(), space, (x, y), scale) { return }
     }
     // The text has looked at its letters.
     if kind == .Text { return }
@@ -838,6 +844,7 @@ priv fn ink_of(
     mut w: SvgWork, mut ledger: nt.base.Ledger
 ) -> Option<SvgInk> needs { nt.text.Shaper } {
     let black = ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    if w.keeps { return if property == nt.css.prop.FILL { .Some(SvgInk { color: black }) } else { .None } }
     let color = Option<ColorF>.Some(black)
     let url: Option<str> = .None
     match styles.rare_inherited_of(id).get(property) {
@@ -876,7 +883,7 @@ priv fn fill_of_shape(
 ) -> Option<SvgInk> needs { nt.text.Shaper } {
     if page.doc.node(node).name == nt.base.names.LINE { return .None }
     let ink = ink_of(page, mut styles, id, nt.css.prop.FILL, node, space, shape, mut w, mut ledger)?
-    ink.color.a *= share(styles, id, nt.css.prop.FILL_OPACITY)
+    if !w.keeps { ink.color.a *= share(styles, id, nt.css.prop.FILL_OPACITY) }
     if ink.color.a > 0.0 { .Some(ink) } else { .None }
 }
 
@@ -1102,80 +1109,6 @@ pub fn SvgWork.style_anywhere(
     }
     w.unseen.get(node.raw) ?? id
 }
-
-/// The outline that `clip-path: url()` keeps around an element with the box `box`, as seen through `step`, and its
-/// fill rule. `None` clips nothing.
-priv fn clip_of(
-    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, url: view str, box: Option<nt.svg.Bounds>
-    space: SvgSpace, node: nt.base.NodeId, move step: nt.svg.Affine
-) -> Option<(nt.svg.Path, u32)> needs { nt.text.Shaper } {
-    let clip = w.find(page, url)?
-    if page.doc.node(clip).name != nt.base.names.CLIP_PATH_TAG { return .None }
-    let own = w.style_anywhere(page, mut styles, mut ledger, clip)
-    if styles.box_of(own).display == .None { return .None }
-    let out = nt.svg.Path.new()
-    let rule: u32 = 0
-    let empty = nt.svg.Path.new()
-    if own_transform(page, styles, own, space, empty, mut ledger, clip) is .Some(m) { step = step.then(m) }
-    if (page.doc.shown(clip, nt.base.names.CLIP_PATH_UNITS) ?? "") == "objectBoundingBox" {
-        let .Some(b) = box else {
-            ledger.note(.Paint, .Visual, "svg.clip-path", node)
-            return .None
-        }
-        step = step.then(nt.svg.Affine {
-            a: (b.x1 - b.x0).to_f64(), b: 0.0, c: 0.0, d: (b.y1 - b.y0).to_f64(), e: b.x0.to_f64(), f: b.y0.to_f64()
-        })
-    }
-    if rare_value(styles, own, nt.css.prop.CLIP_PATH).is_some() { ledger.note(.Paint, .Visual, "svg.clip-path", node) }
-    let parts: u64 = 0
-    let n = page.doc.node(clip).first
-    while !n.is_none() {
-        let kind = if page.doc.kind(n) == .Element && page.doc.node(n).ns == .Svg { kind_of(page.doc.node(n).name) } else { SvgKind.Nothing }
-        if kind != .Nothing && w.left != 0 && nt.style.is_chosen(page.doc, n) {
-            w.left -= 1
-            let id = w.style_anywhere(page, mut styles, mut ledger, n)
-            let drawn = n
-            let there = step
-            if kind == .Use && styles.box_of(id).display != .None {
-                // Only a shape can stand in for a `use` here.
-                let empty = nt.svg.Path.new()
-                if own_transform(page, styles, id, space, empty, mut ledger, n) is .Some(m) { there = there.then(m) }
-                let x = geometry(styles, id, nt.css.prop.X, space.w) ?? 0.0
-                let y = geometry(styles, id, nt.css.prop.Y, space.h) ?? 0.0
-                there = there.then(nt.svg.Affine.moving(x.to_f64(), y.to_f64()))
-                drawn = w.find(page, href_of(page, n) ?? "") ?? n
-                if drawn != n && kind_of(page.doc.node(drawn).name) == .Shape {
-                    let copies: Vec<nt.style.CopyStyle> = []
-                    styles.copy_styles(page.doc, page.names, page.states, mut ledger, drawn, id, mut copies)
-                    if copies.len() != 0 { id = copies[0].style }
-                }
-            }
-            let tag = page.doc.node(drawn).name
-            let one = nt.svg.Path.new()
-            if kind_of(tag) == .Shape {
-                if styles.box_of(id).display != .None && styles.text_of(id).visibility == .Visible && shape_of(page, styles, drawn, tag, id, space, mut one) {
-                    if own_transform(page, styles, id, space, one, mut ledger, drawn) is .Some(m) { there = there.then(m) }
-                    let even_odd = inherited_kw(styles, id, nt.css.prop.CLIP_RULE) == nt.css.kw.EVENODD
-                    if parts == 0 { rule = if even_odd { CLIP_EVEN_ODD } else { 0 } } else {
-                        out.verbs.push(nt.svg.UNION)
-                        out.coords.push(if even_odd { 1.0 } else { 0.0 })
-                    }
-                    out.add(one, there)
-                    parts += 1
-                    if parts == MAX_CLIP_SHAPES {
-                        ledger.note(.Paint, .Visual, "svg.clip-path", node)
-                        break
-                    }
-                }
-            } else { ledger.note(.Paint, .Visual, "svg.clip-path", node) }
-        }
-        n = page.doc.node(n).next
-    }
-    .Some((out, rule))
-}
-
-/// Joining shapes can take a time that grows with the square of their number. Blink's limit.
-priv const MAX_CLIP_SHAPES: u64 = 42
 
 priv fn href_of(page: SvgPage, node: nt.base.NodeId) -> Option<str> {
     let name = if page.doc.shown(node, nt.base.names.HREF).is_some() { nt.base.names.HREF } else { nt.base.names.XLINK_HREF }
