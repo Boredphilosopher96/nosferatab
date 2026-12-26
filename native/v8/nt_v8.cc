@@ -1002,6 +1002,18 @@ Local<v8::Context> new_context(nt_v8_rt *rt) {
 
 }  // namespace
 
+Local<Value> nt_value(nt_v8_rt *rt, nt_v8_val v) { return value(rt, v); }
+bool nt_node_of(const Value *v, nt_v8_node *out) {
+  if (!v) return false;
+  Local<Value> l;
+  memcpy(static_cast<void *>(&l), &v, sizeof v);
+  if (!l->IsObject() || !is_wrapper(l.As<v8::Object>())) return false;
+  const Identity *who = identity(v8::Isolate::GetCurrent(), l.As<v8::Object>());
+  if (!who || !who->is_node) return false;
+  *out = {who->id, who->extra};
+  return true;
+}
+
 void nt_die(const char *text) {
   fprintf(stderr, "nosferatab: v8 shim misused: %s\n", text);
   abort();

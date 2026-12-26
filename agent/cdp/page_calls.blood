@@ -171,6 +171,36 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Emulation.setTouchEmulationEnabled" => if flag_or(p, "enabled", false)? { fail refuse_with("Touch input is not supported yet") } else { ok() }
         "Emulation.setScriptExecutionDisabled" => if flag_or(p, "value", false)? { fail refuse_with("Pages without JavaScript are not supported yet") } else { ok() }
 
+        "DOM.enable" | "DOM.disable" => ok()
+        "DOM.describeNode" => {
+            s.ask(r, link, page, .Describe { target: s.target(i, p)? }, .Node)
+            .Later
+        }
+        "DOM.getContentQuads" => {
+            s.ask(r, link, page, .Boxes { target: s.target(i, p)? }, .Quads)
+            .Later
+        }
+        "DOM.getBoxModel" => {
+            s.ask(r, link, page, .Layout { target: s.target(i, p)? }, .Model)
+            .Later
+        }
+        "DOM.scrollIntoViewIfNeeded" => {
+            s.ask(r, link, page, .Reveal { target: s.target(i, p)? }, .Empty)
+            .Later
+        }
+        "DOM.resolveNode" => {
+            let world = ""
+            let id = number_or(p, "executionContextId", 0.0)?
+            if id != 0.0 {
+                let known: Option<str> = .None
+                for k in s.worlds { if k.page == page && k.id.to_f64() == id { known = .Some(k.name.clone()) } }
+                let .Some(name) = known else { fail refuse_with("Node with given id does not belong to the document") }
+                world = name
+            }
+            s.ask(r, link, page, .Wrap { target: s.target(i, p)?, session: s.sessions[i].number, world, group: text_or_empty(p, "objectGroup")? }, .Object)
+            .Later
+        }
+
         "Input.dispatchMouseEvent" => {
             s.ask(r, link, page, mouse(p)?, .Empty)
             .Later
@@ -188,6 +218,20 @@ fn Server.page_call(mut s: Server, link: u32, i: u64, r: Request, bytes: [u8]) -
         "Log.enable" | "Log.disable" | "Log.clear" | "Network.enable" | "Network.disable" | "Inspector.enable" => ok()
         _ => { fail no_method(r.method) }
     }
+}
+
+/// A node's number for drivers. A slot that is used again gets another one.
+priv const GENERATION: u64 = 4_294_967_296
+
+/// The node that a message of the DOM domain is about.
+fn Server.target(s: Server, i: u64, p: std.json.Cursor) -> nt.proto.Target fails { Refusal } {
+    let object = text_or_empty(p, "objectId")?
+    if !object.is_empty() { return .Object { session: s.sessions[i].number, id: object } }
+    let id = number_or(p, "backendNodeId", 0.0)?
+    // Whole numbers up to here are exact.
+    if !(id >= 1.0 && id <= 9_007_199_254_740_991.0) { fail refuse_with("Either nodeId, backendNodeId or objectId must be specified") }
+    let n = id.to_u64()
+    .Ref { id: (n % GENERATION).to_u32(), generation: (n / GENERATION).to_u32() }
 }
 
 priv fn mouse(p: std.json.Cursor) -> nt.proto.Command fails { Refusal } {
@@ -245,7 +289,7 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
     }
     match w.wanted {
         .Inspected => {}
-        .Empty => s.answer_with(w.link, w.id, w.session, "{}")
+        .Empty | .Nothing => s.answer_with(w.link, w.id, w.session, "{}")
         .Text { result } => s.answer_with(w.link, w.id, w.session, result)
         .Blob => {
             let out = std.bytes.Bytes.new()
@@ -263,10 +307,70 @@ pub fn Server.reply(mut s: Server, move r: nt.proto.Reply) {
             for k in s.worlds { if k.page == page && k.name == name { return s.answer_with(w.link, w.id, w.session, "{\"executionContextId\":${k.id}}") } }
             s.refuse(w.link, w.id, w.session, refuse_with("The world is open, but its number is known only after Runtime.enable"))
         }
+        .Node => {
+            let frame = match s.tab_at(s.page_of(w.link, w.session)) { .Some(t) => s.tabs[t].id.clone(), .None => "" }
+            if r.answer is .Node { node } { s.answer_with(w.link, w.id, w.session, "{\"node\":${node_info(node, frame)}}") }
+        }
+        .Object => {
+            if r.answer is .Object { json } { s.answer_with(w.link, w.id, w.session, "{\"object\":$json}") }
+        }
+        .Quads => {
+            if r.answer is .Boxes { boxes } {
+                if boxes.is_empty() { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute content quads.")) }
+                let out = "{\"quads\":["
+                for k in 0..boxes.len() {
+                    if k > 0 { out.push(",") }
+                    out.push(quad(boxes[k]))
+                }
+                out.push("]}")
+                s.answer_with(w.link, w.id, w.session, out)
+            }
+        }
+        .Model => {
+            if r.answer is .Layout { bounds, edges, .. } {
+                let .Some(b) = bounds else { return s.refuse(w.link, w.id, w.session, refuse_with("Could not compute box model.")) }
+                s.answer_with(w.link, w.id, w.session, box_model(b, edges))
+            }
+        }
         .Metrics => {
             if r.answer is .Metrics { viewport, content, dpr } { s.answer_with(w.link, w.id, w.session, metrics(viewport, content, dpr)) }
         }
     }
+}
+
+priv fn node_info(n: nt.proto.NodeInfo, frame: view str) -> str {
+    let id = n.generation.to_u64() * GENERATION + n.id.to_u64()
+    let out = "{\"nodeId\":0,\"backendNodeId\":$id,\"nodeType\":${n.kind},\"nodeName\":${quoted(n.name)},\"localName\":${quoted(n.local_name)},\"nodeValue\":${quoted(n.value)},\"childNodeCount\":${n.children}"
+    if n.kind == 1 {
+        out.push(",\"attributes\":[")
+        for k in 0..n.attributes.len() {
+            if k > 0 { out.push(",") }
+            out.push(quoted(n.attributes[k]))
+        }
+        out.push("]")
+    }
+    if n.is_root { out.push(",\"frameId\":\"$frame\"") }
+    out.push("}")
+    out
+}
+
+/// The corners from the top left, clockwise.
+priv fn quad(b: nt.proto.Box) -> str {
+    "[${b.x},${b.y},${b.x + b.w},${b.y},${b.x + b.w},${b.y + b.h},${b.x},${b.y + b.h}]"
+}
+
+/// `sides` are computed values in the order top, right, bottom, left. `sign` is 1 to go outwards.
+priv fn beyond(b: nt.proto.Box, sides: Vec<str>, sign: f64) -> nt.proto.Box {
+    let v: [f64; 4] = [0.0; 4]
+    for k in 0..std.num.min(sides.len(), 4) { v[k] = (std.num.parse_f64(sides[k].replace("px", "")) ?? 0.0) * sign }
+    nt.proto.Box { x: b.x - v[3], y: b.y - v[0], w: b.w + v[1] + v[3], h: b.h + v[0] + v[2] }
+}
+
+priv fn box_model(border: nt.proto.Box, e: nt.proto.Edges) -> str {
+    let padding = beyond(border, e.border, -1.0)
+    let content = beyond(padding, e.padding, -1.0)
+    let margin = beyond(border, e.margin, 1.0)
+    "{\"model\":{\"content\":${quad(content)},\"padding\":${quad(padding)},\"border\":${quad(border)},\"margin\":${quad(margin)},\"width\":${border.w.round()},\"height\":${border.h.round()}}}"
 }
 
 priv fn metrics(v: nt.proto.Box, c: nt.proto.Box, dpr: f64) -> str {
