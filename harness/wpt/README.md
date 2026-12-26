@@ -27,7 +27,8 @@ over runs, so repeat only what you changed. The tests need Python 3 for their se
 - **Limits.** 5 s for an ordinary test, 15 s for one marked long, 1 GB of memory (Linux). What a stopped page had reported counts.
 - **Pictures.** A reftest compares two pages in the same browser: the test, and a simpler page that must look alike. It says
   nothing about pixels in Chromium. The fixtures do that.
-- **Left out:** tests over HTTPS and HTTP/2, service workers, manual tests.
+- **Tests that need HTTPS** (`.https.` in their name) run only with `--https`, from `http://localhost`, which browsers trust as much.
+- **Left out:** tests over HTTP/2, service workers, manual tests.
 
 ## Holding ground
 
@@ -37,5 +38,9 @@ more times, and exits with 1 when one still falls short. After a change that mak
 ```sh
 node bin/wpt.mjs run --browser ../../out/nosferatab css/css-grid && node bin/wpt.mjs expect
 ```
+
+CI does `check --every 3` for each pull request: a third of the files, always the same ones, spread over all folders. That takes
+three minutes on four cores, and all of them take nine. Tests that need a second or more aren't listed. On a new machine,
+`./prepare.sh` downloads the tests and adds their host names.
 
 `expect` only raises numbers. Lowering one by hand needs a reason in the pull request.

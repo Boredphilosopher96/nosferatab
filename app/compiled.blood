@@ -1,0 +1,284 @@
+/// `nosferatab compile`: runs a test suite once and keeps the bytecode of the long scripts that it met, so
+/// that later runs needn't compile them. docs/compiled-scripts.md says who may write what, and why.
+namespace nosferatab
+
+/// Set for the browsers that a `compile` command starts: the folder for what they note.
+priv const RECORD_VARIABLE: str = "NOSFERATAB_RECORD"
+/// "1" makes a browser use what was compiled.
+priv const COMPILED_VARIABLE: str = "NOSFERATAB_COMPILED"
+
+priv const PACK_NAME: str = "scripts"
+priv const PACK_MAGIC: str = "NTCODE1\n"
+/// Magic, tag, count, and the seal over everything but itself and the code.
+priv const PACK_HEAD: u64 = 48
+/// A heavy app has 4 MB of code. Kept entries leave when newer ones need the room.
+priv const PACK_MAX: u64 = 64 << 20
+priv const PIECES_MAX: u64 = 512
+/// More than any script that is worth it. A larger recording is left out.
+priv const NOTE_MAX: u64 = 64 << 20
+priv const NOTES_MAX: u64 = 4096
+/// All notes of a run together, since they are in memory at once.
+priv const ALL_NOTES_MAX: u64 = 512 << 20
+
+/// One script's bytecode.
+struct Piece { key: [u8; 32], code: Vec<u8> }
+
+priv fn push_number(mut to: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { to.push((n >> (i * 8) & 255).to_u8()) } }
+priv fn number(of: [u8], at: u64, bytes: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..bytes { n = n | of[at + i].to_u64() << (i * 8) }
+    n
+}
+
+/// Proves that this program wrote the head and the table of a pack, for this build of itself and of V8.
+priv fn seal_of(secret: [u8], build: view str, bytes: [u8], table: [u8]) -> [u8; 32] {
+    let all = std.bytes.of_str("nosferatab compiled scripts\n$VERSION $build\n")
+    all.push_bytes(bytes[0..16])
+    all.push_bytes(table)
+    std.crypto.hmac_sha256(secret, all)
+}
+
+/// The file with these pieces, or with the first ones when there are too many.
+fn make_pack(secret: [u8], build: view str, tag: u32, pieces: [Piece]) -> Vec<u8> {
+    let count: u64 = 0
+    let size = PACK_HEAD
+    for p in pieces {
+        let more = size + nt.v8.CODE_ENTRY + p.code.len()
+        if count == PIECES_MAX || more > PACK_MAX { break }
+        size = more
+        count += 1
+    }
+    let head = std.bytes.of_str(PACK_MAGIC)
+    push_number(mut head, tag.to_u64(), 4)
+    push_number(mut head, count, 4)
+    let table: Vec<u8> = []
+    let at = PACK_HEAD + count * nt.v8.CODE_ENTRY
+    for p in pieces[0..count] {
+        table.push_bytes(p.key)
+        table.push_bytes(nt.v8.code_sum(p.code))
+        push_number(mut table, at, 8)
+        push_number(mut table, p.code.len(), 8)
+        at += p.code.len()
+    }
+    let seal = seal_of(secret, build, head, table)
+    head.push_bytes(seal)
+    head.push_bytes(table)
+    for p in pieces[0..count] { head.push_bytes(p.code) }
+    head
+}
+
+/// The tag and the table of a pack that begins with `head` and has `len` bytes. `None` unless this build
+/// made exactly this table with this secret. The code itself is checked against the table when it is read.
+fn check_pack(secret: [u8], build: view str, head: [u8], len: u64) -> Option<(u32, Vec<u8>)> {
+    if len > PACK_MAX || head.len() < PACK_HEAD || head[0..8] != std.bytes.of_str(PACK_MAGIC) { return .None }
+    let count = number(head, 12, 4)
+    if count > PIECES_MAX { return .None }
+    let end = PACK_HEAD + count * nt.v8.CODE_ENTRY
+    if head.len() < end { return .None }
+    let table = head[PACK_HEAD..end]
+    if seal_of(secret, build, head, table) != head[16..PACK_HEAD] { return .None }
+    for i in 0..count {
+        let (at, size) = (number(table, i * nt.v8.CODE_ENTRY + 64, 8), number(table, i * nt.v8.CODE_ENTRY + 72, 8))
+        if at < end || at > len || size > len - at { return .None }
+    }
+    .Some((number(head, 8, 4).to_u32(), table.to_vec()))
+}
+
+/// The pieces of a whole pack for V8 with this tag, without damaged ones. None if the pack is not ours.
+fn read_pack(secret: [u8], build: view str, tag: u32, bytes: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let .Some((made_for, table)) = check_pack(secret, build, bytes, bytes.len()) else { return out }
+    if made_for != tag { return out }
+    let i: u64 = 0
+    while i < table.len() {
+        let (at, size) = (number(table, i + 64, 8), number(table, i + 72, 8))
+        let code = bytes[at..at + size]
+        if nt.v8.code_sum(code) == table[i + 32..i + 64] {
+            let key: [u8; 32] = [0; 32]
+            for k in 0..32u64 { key[k] = table[i + k] }
+            out.push(Piece { key, code: code.to_vec() })
+        }
+        i += nt.v8.CODE_ENTRY
+    }
+    out
+}
+
+/// Makes nothing: a browser that finds no file and `--clear` leave no traces.
+priv fn compiled_place() -> str needs { std.sys.Env } fails { DataError } { "${data_place()?}/compiled" }
+
+/// Not the key of the vault: any program that runs as this person can read this one, and the
+/// Keychain would ask for each test run.
+priv fn compiled_secret(dir: view str, create: bool) -> Vec<u8> needs { nt.guard.Native } fails { nt.guard.GuardError } { nt.guard.root_key(.File("$dir/key"), create)? }
+
+/// Prepares a browser for compiled scripts, if its environment asks for that, before the doors close.
+/// Answers the folder that it has to write into, or an empty name. `is_personal` for a browser with a profile or
+/// secrets: sign-in pages put tokens into scripts, so nothing of its pages is kept.
+fn open_compiled(is_personal: bool) -> str needs { std.sys.Env, std.sys.Stdio, nt.guard.Native, nt.v8.Native } {
+    let notes = std.sys.Env.var(RECORD_VARIABLE) ?? ""
+    if !notes.is_empty() {
+        if is_personal { return "" }
+        nt.v8.record_code(notes)
+        return notes
+    }
+    if std.sys.Env.var(COMPILED_VARIABLE) != .Some("1") { return "" }
+    let dir = (try compiled_place()).ok() ?? ""
+    let opened: Result<(), nt.guard.GuardError> = try {
+        let secret = compiled_secret(dir, false)?
+        let f = nt.guard.open_own(dir, PACK_NAME, PACK_HEAD + PIECES_MAX * nt.v8.CODE_ENTRY)?
+        match check_pack(secret, nt.v8.code_build(), f.head, f.len) {
+            .Some((tag, table)) => nt.v8.use_code(f.fd, tag, table)
+            .None => {
+                nt.guard.close_own(f)
+                fail nt.guard.GuardError.Unsafe
+            }
+        }
+    }
+    // Everything still works without it.
+    if opened.is_err() { std.sys.Stdio.eprintln("nosferatab: there are no compiled scripts for this version, so scripts are compiled as usual. Make them with: nosferatab compile -- COMMAND") }
+    ""
+}
+
+/// Writes down which scripts this runtime met and which of their functions ran. Call it at the end of a
+/// runtime. Does nothing unless a `compile` command started this browser.
+fn note_scripts(runtime: nt.v8.Runtime) needs { nt.v8.Native, nt.guard.Native } {
+    let folder = nt.v8.recording()
+    if folder.is_empty() { return }
+    for r in runtime.recorded() {
+        let bytes = std.bytes.of_str(std.json.encode(r))
+        // The same note from many browsers is one file.
+        let _ = try nt.guard.write_own(folder, "${std.enc.hex_str(std.crypto.sha256(bytes)[0..16])}.json", bytes)
+    }
+}
+
+/// What the browsers of a run noted, as it is, and how many notes were too large or damaged. No byte of it is
+/// looked at here, because the process isn't in its sandbox yet.
+fn take_notes(folder: view str) -> (Vec<Vec<u8>>, u64) needs { std.sys.Fs, nt.guard.Native } {
+    let out: Vec<Vec<u8>> = []
+    let left_out: u64 = 0
+    let room = ALL_NOTES_MAX
+    for f in (try std.sys.Fs.list(folder.to_owned())).ok() ?? [] {
+        if !f.name.ends_with(".json") { continue }
+        let got: Result<Vec<u8>, nt.guard.GuardError> = try {
+            let note = nt.guard.open_own(folder, f.name, 0)?
+            nt.guard.close_own(note)
+            if out.len() == NOTES_MAX || note.len > std.num.min(NOTE_MAX, room) { fail nt.guard.GuardError.Failed }
+            nt.guard.read_own(folder, f.name, note.len)?
+        }
+        match move got {
+            .Ok(bytes) => {
+                room -= bytes.len()
+                out.push(move bytes)
+            }
+            .Err(_) => { left_out += 1 }
+        }
+    }
+    (out, left_out)
+}
+
+/// One note for each script, with the functions of all, and how many were damaged.
+fn join_notes(notes: [Vec<u8>]) -> (Vec<nt.v8.Recorded>, u64) {
+    let out: Vec<nt.v8.Recorded> = []
+    let keys: Vec<[u8; 32]> = []
+    let damaged: u64 = 0
+    for bytes in notes {
+        let read: Result<nt.v8.Recorded, std.json.Bad> = try std.json.decode<nt.v8.Recorded>(std.text.from_utf8(bytes) ?? "")
+        let .Ok(r) = move read else {
+            damaged += 1
+            continue
+        }
+        let key = nt.v8.code_key(r.source, r.is_module)
+        match (try keys.index_of(key)).ok() {
+            .Some(i) => {
+                out[i].functions.push(" ")
+                out[i].functions.push(r.functions)
+            }
+            .None => {
+                keys.push(key)
+                out.push(move r)
+            }
+        }
+    }
+    (out, damaged)
+}
+
+pub enum CompileArgs { Run(Vec<str>), Clear }
+
+priv fn run_compile(a: CompileArgs) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nt.guard.Native, nt.v8.Native, HostSymbol }
+{
+    let got: Result<str, DataError> = try compiled_place()
+    let dir = match move got {
+        .Ok(d) => d
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nosferatab: ${e.message}")
+            return 1
+        }
+    }
+    let .Run(command) = a else {
+        let gone: Result<(), std.sys.IoError> = try { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } }
+        if gone is .Err(e) { std.sys.Stdio.eprintln("nosferatab: can't remove $dir: $e") }
+        return if gone.is_ok() { 0 } else { 1 }
+    }
+    let above = std.sys.Env.var("TMPDIR") ?? ""
+    let id = (try random_id()).ok() ?? ""
+    let folder = "${nt.guard.real_path(if above.is_empty() { "/tmp" } else { above }) ?? "/tmp"}/nosferatab-notes-$id"
+    let made: Result<Vec<u8>, nt.guard.GuardError> = try {
+        if id.is_empty() { fail nt.guard.GuardError.Failed }
+        nt.guard.private_dir(folder)?
+        if (try data_dir()) is .Err(_) { fail nt.guard.GuardError.Failed }
+        nt.guard.private_dir(dir)?
+        compiled_secret(dir, true)?
+    }
+    let .Ok(secret) = move made else {
+        std.sys.Stdio.eprintln("nosferatab: can't make the folders $folder and $dir")
+        return 1
+    }
+    let code = run_noting(command, folder)
+    let (taken, left_out) = take_notes(folder)
+    // They have the sources of the app.
+    let _ = try std.sys.Fs.remove_tree(folder)
+    if taken.is_empty() {
+        std.sys.Stdio.eprintln("nosferatab: nothing to compile. The command started no nosferatab with scripts of 16 kB or more, or it stopped the browser without closing it")
+        return code
+    }
+    let s = Scripting.open()
+    // Starts V8, which then has its memory for code before the doors close.
+    let (build, tag) = (nt.v8.code_build(), nt.v8.code_tag())
+    // From here on foreign text is read and compiled, though none of it runs.
+    if !confine_compiler(dir) { return 1 }
+    let (notes, damaged) = join_notes(taken)
+    if left_out + damaged > 0 { std.sys.Stdio.eprintln("nosferatab: ${left_out + damaged} notes are left out, because they are damaged or too large") }
+    let old = (try nt.guard.read_own(dir, PACK_NAME, PACK_MAX)).ok() ?? []
+    let pieces: Vec<Piece> = []
+    let size: u64 = 0
+    for n in notes {
+        if s.runtime.make_code(n) is .Some(c) {
+            size += c.len()
+            pieces.push(Piece { key: nt.v8.code_key(n.source, n.is_module), code: c })
+        }
+    }
+    s.close()
+    let count = pieces.len()
+    for p in move read_pack(secret, build, tag, old) { if !pieces[0..count].any({ q => q.key == p.key }) { pieces.push(move p) } }
+    let written: Result<(), nt.guard.GuardError> = try nt.guard.write_own(dir, PACK_NAME, make_pack(secret, build, tag, pieces))
+    if written.is_err() {
+        std.sys.Stdio.eprintln("nosferatab: can't write $dir/$PACK_NAME")
+        return 1
+    }
+    std.sys.Stdio.eprintln("nosferatab: compiled $count scripts to ${(size + 1023) / 1024} kB. Browsers with $COMPILED_VARIABLE=1 in their environment use them")
+    code
+}
+
+/// Runs the command as it is, with its own input and output, and answers how it ended.
+priv fn run_noting(command: [str], folder: view str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = ["$RECORD_VARIABLE=$folder"]
+    for c in command { args.push(c.clone()) }
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command { program: "/usr/bin/env", args, cwd: "", env: .None, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0, raw_win_args: .None })
+    match done {
+        .Ok(o) => match o.status { .Code { code } => code, _ => 1 }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nosferatab: can't run ${command[0]}: $e")
+            1
+        }
+    }
+}

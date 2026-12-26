@@ -1,0 +1,487 @@
+/// Boxes for elements that came, went or changed, in the box tree of the last layout.
+///
+/// Which boxes the children of an element get depends on their siblings: text joins the anonymous block
+/// of the text before it, a space needs text before it, and a loose table row takes the anonymous table
+/// that the last one made. But what is before a block-level element with a box right in that of its parent
+/// is nothing to anything after it. So between two of those, [[Kept.refill]] can build again what is
+/// there, and leaves the rest. Every other box keeps its id, and with it all that is known about it.
+///
+/// Numbers and quotes can reach further. When some are shown, all boxes are built again, and
+/// [[Kept.adopt]] finds out which are still the same.
+namespace nt.layout
+
+/// The box of the element is another one, or it has none yet.
+priv const REMADE: u8 = 1
+/// All children have been gone through.
+priv const REFILLED: u8 = 2
+
+/// More rows without a box than this, and more than there are boxes, are cleared away.
+priv const MOST_GONE: u32 = 4096
+
+/// With more boxes in it, an element whose box changes keeps the results of those that don't, which only
+/// [[Kept.adopt]] does.
+priv const MOST_INSIDE: u64 = 256
+
+/// What one round of changes needs to remember.
+struct Mending {
+    /// By node.
+    marks: Vec<u8>
+    first_new: u32
+    /// Tables to be read again.
+    tables: Vec<BoxId>
+    /// Children gone through so far.
+    spent: u64
+    /// What was built or left shows a number that depends on others.
+    is_loose: bool
+    /// An anonymous table with collapsed borders was taken apart.
+    has_lost_borders: bool
+}
+
+/// Marks elements whose boxes [[Kept.mend]] has to make.
+fn Mending.new(doc: nt.dom.Doc, boxes: Boxes, touched: nt.style.Touched) -> Mending {
+    let m = Mending { marks: Vec.filled(doc.bound(), 0u8), first_new: boxes.rows.len().to_u32(), tables: [], spent: 0, is_loose: false, has_lost_borders: false }
+    for n in touched.inserted { m.marks[n.at()] = REMADE }
+    for n in touched.remade { m.marks[n.at()] = REMADE }
+    m
+}
+
+fn Mending.mark(mut m: Mending, n: nt.base.NodeId) { m.marks[n.at()] |= REMADE }
+fn Mending.is_marked(m: Mending, n: nt.base.NodeId) -> bool { m.marks[n.at()] & REMADE != 0 }
+
+/// Whether a box can get another style and stay, going by the table that it is a part of. Collapsed borders
+/// are worked out from all the styles, and then change them.
+fn Mending.may_restyle(mut m: Mending, boxes: Boxes, styles: nt.style.Styles, box: BoxId) -> bool {
+    let row = boxes.get(box)
+    if !is_table_part(styles, row.style) { return true }
+    let at = table_around(boxes, styles, box)
+    if at.is_none() { return true }
+    if boxes.has_collapsed(at) { return false }
+    if at == box && !m.tables.contains(at) { m.tables.push(at) }
+    true
+}
+
+/// The table that a box is, or is a part of.
+priv fn table_around(boxes: Boxes, styles: nt.style.Styles, part: BoxId) -> BoxId {
+    let at = part
+    while !at.is_none() && !is_table(styles, boxes.get(at)) { at = boxes.get(at).parent }
+    at
+}
+priv fn Boxes.has_collapsed(b: Boxes, table: BoxId) -> bool { b.get(table).text != 0 && b.tables[(b.get(table).text - 1).to_u64()].borders.is_some() }
+
+/// `false` when all boxes have to be built again. Then some may have been done already.
+fn Kept.mend(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, touched: nt.style.Touched, mut ledger: nt.base.Ledger) -> bool {
+    if touched.rebuild || k.boxes.has_split || k.boxes.is_turned() { return false }
+    // An option shows the text of a dialog in it as well.
+    for top in styles.top_layer() { if in_option(doc, top) { return false } }
+    while k.boxes.by_node.len() < doc.bound() { k.boxes.by_node.push(BoxId.none()) }
+    let m = Mending.new(doc, k.boxes, touched)
+    let others = k.restyle_boxes(doc, mut styles, touched, mut m, mut ledger)
+    if touched.inserted.is_empty() && touched.remade.is_empty() && touched.gaps.is_empty() && others.is_empty() {
+        return m.tables.is_empty() || k.read_changed_tables(doc, mut styles, images, viewport, mut ledger, mut m)
+    }
+    // The order of the boxes decides which anchors count, and their flags say where to look for them.
+    // Slots show what is somewhere else in the document.
+    if k.boxes.is_counted || doc.has_shadows() || Lists.new(styles).has_counters() || styles.anchor_use.names || styles.anchor_use.boxes { return false }
+    // What is in the top layer has its boxes in that of the page, wherever it is in the document.
+    for top in styles.top_layer() {
+        let at = top
+        while !at.is_none() {
+            if m.is_marked(at) { return false }
+            at = doc.flat_parent(at)
+        }
+    }
+    // What joined comes first, because the rest may be in it.
+    for n in touched.inserted { if !k.remake_new(doc, mut styles, images, mut ledger, mut m, n) { return false } }
+    for n in touched.remade { if !k.remake(doc, mut styles, images, mut ledger, mut m, n) { return false } }
+    for n in others { if !k.remake(doc, mut styles, images, mut ledger, mut m, n) { return false } }
+    for (parent, next) in touched.gaps {
+        // The root element is gone.
+        if parent == nt.dom.ROOT { return false }
+        if doc.kind(parent) != .Element || doc.node(parent).flags & nt.dom.CONNECTED == 0 { continue }
+        if !next.is_none() && doc.node(next).parent != parent { continue }
+        let before = if next.is_none() { doc.node(parent).last } else { doc.node(next).prev }
+        if !k.refill(doc, mut styles, images, mut ledger, mut m, parent, before, next) { return false }
+    }
+    // Now and not in the next layout, which may never come, so that an emptied page gives back its memory.
+    if k.boxes.gone > MOST_GONE && k.boxes.gone.to_u64() * 2 > k.boxes.rows.len() { return false }
+    // What `content` made for boxes that are gone goes too, and all of a page has one limit.
+    let made: u64 = 0
+    for t in k.boxes.generated { made += t.len() }
+    if made > 2 * MAX_CONTENT { return false }
+    if m.has_lost_borders || k.boxes.has_split || k.boxes.is_counted || m.is_loose && k.boxes.has_numbers { return false }
+    // The first vertical text changes how all boxes are written.
+    if has_vertical(styles, k.boxes, m.first_new.to_u64()) { return false }
+    k.read_changed_tables(doc, mut styles, images, viewport, mut ledger, mut m)
+}
+
+priv fn in_option(doc: nt.dom.Doc, n: nt.base.NodeId) -> bool {
+    let at = n
+    while doc.kind(at) == .Element && !doc.is_html(at, nt.base.names.OPTION) { at = doc.node(at).parent }
+    doc.kind(at) == .Element
+}
+
+/// Makes the box of a node again where it is now.
+priv fn Kept.remake_new(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger, mut m: Mending, n: nt.base.NodeId) -> bool {
+    // It may have been done along with something else, or be gone by now.
+    if m.marks[n.at()] & REMADE == 0 || !(doc.kind(n) is .Element | .Text) || doc.node(n).flags & nt.dom.CONNECTED == 0 { return true }
+    let node = doc.node(n)
+    k.refill(doc, mut styles, images, mut ledger, mut m, node.parent, node.prev, node.next)
+}
+
+/// The same for an element whose content can't be told from the rest, or that has a say in its boxes.
+priv fn Kept.remake_around(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger, mut m: Mending, n: nt.base.NodeId) -> bool {
+    if styles.is_on_top(n) { return false }
+    m.marks[n.at()] |= REMADE
+    m.marks[doc.node(n).parent.at()] &= ~REFILLED
+    k.remake(doc, mut styles, images, mut ledger, mut m, n)
+}
+
+/// The same for one that was there before.
+priv fn Kept.remake(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger, mut m: Mending, n: nt.base.NodeId) -> bool {
+    if m.marks[n.at()] & REMADE != 0 && !k.is_small(k.boxes.of(n)) { return false }
+    k.remake_new(doc, mut styles, images, mut ledger, mut m, n)
+}
+
+priv fn Kept.is_small(k: Kept, box: BoxId) -> bool {
+    if box.is_none() { return true }
+    let count: u64 = 0
+    let at = k.boxes.get(box).first
+    while !at.is_none() && count < MOST_INSIDE {
+        count += 1
+        let next = k.boxes.get(at).first
+        while next.is_none() && at != box {
+            next = k.boxes.get(at).next
+            at = k.boxes.get(at).parent
+        }
+        at = next
+    }
+    count < MOST_INSIDE
+}
+
+/// Makes the boxes again for the children of `parent` after `before` and before `after`, and for those
+/// around that depend on them.
+priv fn Kept.refill(
+    mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger, mut m: Mending
+    parent: nt.base.NodeId, before: nt.base.NodeId, after: nt.base.NodeId
+) -> bool {
+    // The boxes of the page and of the root element are special.
+    if parent.is_none() || doc.kind(parent) != .Element || doc.node(parent).parent == nt.dom.ROOT { return false }
+    // A letter can come from far inside.
+    if styles.pseudo_of(parent, .FirstLetter).is_some() { return false }
+    // An option shows all text in it as its label.
+    let option = nt.base.NodeId.none()
+    let up = parent
+    while doc.kind(up) == .Element {
+        if doc.is_html(up, nt.base.names.SELECT) { return false }
+        if doc.is_html(up, nt.base.names.OPTION) { option = up }
+        up = doc.node(up).parent
+    }
+    if !option.is_none() { return k.remake_around(doc, mut styles, images, mut ledger, mut m, option) }
+    let drawing = k.drawing_around(doc, parent)
+    if !drawing.is_none() { return k.redraw(doc, mut styles, images, mut ledger, mut m, drawing) }
+    if m.marks[parent.at()] & REFILLED != 0 { return true }
+    // Its box can hold a text in place of the image, but not what is in the element.
+    if doc.is_html(parent, nt.base.names.IMG) { return true }
+    // The boxes in these aren't those of their children one by one. A picker is somewhere else.
+    if doc.is_html(parent, nt.base.names.DETAILS) || doc.is_html(parent, nt.base.names.OPTGROUP) { return k.remake_around(doc, mut styles, images, mut ledger, mut m, parent) }
+    let home = k.boxes.of(parent)
+    if home.is_none() {
+        // Nothing in it has a box, unless the element is only transparent.
+        if styles.box_of(styles.of(parent)).display == .None { return true }
+        return k.remake_around(doc, mut styles, images, mut ledger, mut m, parent)
+    }
+    let row = k.boxes.get(home)
+    // Everything in a new block is as it is now.
+    if home.raw >= m.first_new && row.kind != .Inline { return true }
+    if row.kind == .Replaced || row.kind == .Break || row.kind == .WordBreak { return true }
+    // These show parts of their own in place of what is in the element.
+    if row.widget is .Plain | .Check | .Slider | .File | .Date { return true }
+    let style = styles.of(parent)
+    if row.kind == .Inline || row.widget.has_editor() || row.widget == .Button && doc.is_html(parent, nt.base.names.INPUT) || !k.has_plain_start(styles, parent, row) {
+        return k.remake_around(doc, mut styles, images, mut ledger, mut m, parent)
+    }
+    // A box of its own can hold the items of a fieldset, see fieldset.blood.
+    if doc.is_html(parent, nt.base.names.FIELDSET) && has_items(styles, style) { return k.remake_around(doc, mut styles, images, mut ledger, mut m, parent) }
+    let holds_items = styles.box_of(row.style).display is .Flex | .InlineFlex | .Grid | .InlineGrid
+    let in_table = holder_of(styles, row) != .Any
+    if in_table {
+        let table = table_around(k.boxes, styles, home)
+        if !table.is_none() {
+            if k.boxes.has_collapsed(table) { return false }
+            if !m.tables.contains(table) { m.tables.push(table) }
+        }
+    }
+    let left = nt.base.NodeId.none()
+    let right = nt.base.NodeId.none()
+    if !row.has(INLINE_CHILDREN) {
+        // Without anonymous boxes no child depends on another.
+        let is_simple = !row.is_mixed && !in_table
+        if is_simple {
+            left = k.next_fixed(doc, mut m, home, before, false, false)
+            right = k.next_fixed(doc, mut m, home, after, true, false)
+            let at = if left.is_none() { doc.node(parent).first } else { doc.node(left).next }
+            is_simple = !(left.is_none() && styles.pseudo_of(parent, .Before).is_some() || right.is_none() && styles.pseudo_of(parent, .After).is_some())
+            while at != right && is_simple {
+                is_simple = stays_alone(doc, styles, mut ledger, at, style, holds_items)
+                at = doc.node(at).next
+            }
+        }
+        if !is_simple {
+            left = k.next_fixed(doc, mut m, home, before, false, true)
+            right = k.next_fixed(doc, mut m, home, after, true, true)
+        }
+    }
+    if m.spent > 2 * k.boxes.rows.len() + 10000 { return false }
+    if left.is_none() && right.is_none() { m.marks[parent.at()] |= REFILLED }
+    let around = k.flags_around(home)
+    k.fill(doc, mut styles, images, mut ledger, mut m, parent, home, left, right)
+    k.work.grow(k.boxes.rows.len())
+    k.work.forget_grid(home)
+    k.work.drop_around(k.boxes, home)
+    // Boxes further out can only have other flags.
+    let at = k.boxes.get(home).parent
+    for flags in around {
+        if k.boxes.get(at).flags != flags { k.work.drop_around(k.boxes, at) }
+        at = k.boxes.get(at).parent
+    }
+    true
+}
+
+/// Makes the box of a drawing again if it has HTML in it, or had some. Shapes have no boxes.
+priv fn Kept.redraw(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger, mut m: Mending, svg: nt.base.NodeId) -> bool {
+    if m.marks[svg.at()] & REFILLED != 0 { return true }
+    m.marks[svg.at()] |= REFILLED
+    let home = k.boxes.of(svg)
+    let has_boxes = !home.is_none() && !k.boxes.get(home).first.is_none()
+    if home.raw >= m.first_new || !has_boxes && !holds_objects(doc, svg) { return true }
+    k.remake_around(doc, mut styles, images, mut ledger, mut m, svg)
+}
+
+priv fn holds_objects(doc: nt.dom.Doc, svg: nt.base.NodeId) -> bool {
+    let at = doc.next_in(svg, svg)
+    while !at.is_none() {
+        if doc.kind(at) == .Element && doc.node(at).name == nt.base.names.FOREIGN_OBJECT { return true }
+        at = doc.next_in(at, svg)
+    }
+    false
+}
+
+/// Whether the content of a list item starts after a marker in a box beside it, or without one.
+priv fn Kept.has_plain_start(k: Kept, styles: nt.style.Styles, node: nt.base.NodeId, row: BoxNode) -> bool {
+    if !styles.box_of(row.style).display.is_list_item() || styles.pseudo_of(node, .Marker).is_none() { return true }
+    if !row.first.is_none() && k.boxes.get(row.first).has(OUTSIDE_MARKER) { return true }
+    // `list-style: none` and no `content`.
+    let kind = styles.rare_inherited_of(row.style).get(nt.css.prop.LIST_STYLE_TYPE)
+    let has_none = match kind { .Some(v) => v.is_kw(nt.css.kw.NONE), .None => false }
+    has_none && styles.rare_of(styles.pseudo_of(node, .Marker) ?? row.style).get(nt.css.prop.CONTENT).is_none()
+}
+
+/// The nearest sibling from `from` on whose box is right in `home` and stays. If `is_strict`, one in flow, so
+/// that no child after it depends on one before.
+priv fn Kept.next_fixed(k: Kept, doc: nt.dom.Doc, mut m: Mending, home: BoxId, from: nt.base.NodeId, forward: bool, is_strict: bool) -> nt.base.NodeId {
+    let at = from
+    while !at.is_none() {
+        m.spent += 1
+        if doc.kind(at) == .Element && m.marks[at.at()] & REMADE == 0 {
+            let box = k.boxes.of(at)
+            if !box.is_none() && k.boxes.get(box).parent == home && (!is_strict || k.boxes.get(box).in_flow()) { return at }
+        }
+        at = if forward { doc.node(at).next } else { doc.node(at).prev }
+    }
+    at
+}
+
+/// Whether a child gets a box right in that of its parent, or none, whatever is before it.
+priv fn stays_alone(doc: nt.dom.Doc, styles: nt.style.Styles, mut ledger: nt.base.Ledger, n: nt.base.NodeId, parent: nt.base.StyleId, has_items: bool) -> bool {
+    if doc.kind(n) == .Text { return doc.text(n).is_empty() || has_only_spaces(doc.text(n)) && styles.text_of(parent).white_space is .Normal | .NoWrap }
+    if doc.kind(n) != .Element { return true }
+    let style = styles.of(n)
+    let display = styles.box_of(style).display
+    if display == .None { return true }
+    let name = doc.node(n).name
+    if display == .Contents || name == nt.base.names.BR || name == nt.base.names.WBR { return false }
+    let row = element_row(styles, mut ledger, n, style)
+    if has_items { return !styles.box_of(parent).is_webkit_box }
+    !row.has(INLINE_LEVEL) && part_of(styles, row) == .None
+}
+
+/// The flags of the boxes around a box, innermost first.
+priv fn Kept.flags_around(k: Kept, box: BoxId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = k.boxes.get(box).parent
+    while !at.is_none() {
+        out.push(k.boxes.get(at).flags)
+        at = k.boxes.get(at).parent
+    }
+    out
+}
+
+/// Replaces the children of `home` between the boxes of `left` and `right`, which stay. None stand for
+/// the ends.
+priv fn Kept.fill(
+    mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, mut ledger: nt.base.Ledger, mut m: Mending
+    parent: nt.base.NodeId, home: BoxId, left: nt.base.NodeId, right: nt.base.NodeId
+) {
+    let row = k.boxes.get(home)
+    let start = if left.is_none() { row.first } else { k.boxes.of(left) }
+    let has_marker = left.is_none() && !start.is_none() && k.boxes.get(start).has(OUTSIDE_MARKER)
+    let end = k.boxes.of(right)
+    let at = if left.is_none() && !has_marker { start } else { k.boxes.get(start).next }
+    let old: Vec<BoxId> = []
+    let flags: u32 = 0
+    while at != end {
+        let next = k.boxes.get(at).next
+        flags |= k.take_out(mut m, at, mut old)
+        at = next
+    }
+    // Then building goes on from the last child that stays.
+    let last = if left.is_none() && !has_marker { BoxId.none() } else { start }
+    k.boxes.rows[home.at()].first = last
+    k.boxes.rows[home.at()].last = last
+    if !last.is_none() { k.boxes.rows[last.at()].next = BoxId.none() }
+    if left.is_none() {
+        k.boxes.rows[home.at()].flags = row.flags & ~INLINE_CHILDREN
+        if right.is_none() { k.boxes.rows[home.at()].is_mixed = false }
+    }
+    let b = Builder {
+        boxes: std.mem.replace(mut k.boxes, Boxes.new()), previous: if left.is_none() { BoxId.none() } else { start }, images, lists: Lists.empty()
+        raised: nt.base.NodeId.none(), picker: nt.base.NodeId.none(), first_new: m.first_new, may_reuse: true, again: BoxId.none(), marks: std.mem.take(mut m.marks), content_left: MAX_CONTENT
+    }
+    let depth: u32 = 0
+    let up = doc.node(parent).parent
+    while up != nt.dom.ROOT {
+        depth += 1
+        up = doc.node(up).parent
+    }
+    let from = if left.is_none() { doc.node(parent).first } else { doc.node(left).next }
+    if left.is_none() { add_generated(mut b, doc, mut styles, mut ledger, parent, .Before, home) }
+    add_nodes(mut b, doc, mut styles, mut ledger, parent, from, right, styles.of(parent), home, depth, nt.base.NodeId.none())
+    if right.is_none() { add_generated(mut b, doc, mut styles, mut ledger, parent, .After, home) }
+    else {
+        if b.boxes.get(home).has(INLINE_CHILDREN) { wrap_lines(mut b, mut styles, home) }
+        let before = b.boxes.get(home).last
+        if before.is_none() { b.boxes.rows[home.at()].first = end } else { b.boxes.rows[before.at()].next = end }
+        b.boxes.rows[home.at()].last = row.last
+    }
+    if !left.is_none() { b.boxes.rows[home.at()].first = row.first }
+    k.boxes = std.mem.replace(mut b.boxes, Boxes.new())
+    // New boxes have the highest numbers wherever they are.
+    k.boxes.is_shuffled = true
+    k.boxes.is_moved = true
+    m.marks = std.mem.take(mut b.marks)
+    let n = from
+    while n != right {
+        m.marks[n.at()] &= ~REMADE
+        m.spent += 1
+        n = doc.node(n).next
+    }
+    if b.lists.is_loose { m.is_loose = true }
+    for id in old { if k.boxes.get(id).parent == TAKEN { k.free(styles, mut m, id) } }
+    k.renew_flags(home, flags)
+}
+
+/// Takes a box out of its parent. Those that can be used again go into `list`, along with those that are
+/// left over. Returns what the box told those around it.
+priv fn Kept.take_out(mut k: Kept, mut m: Mending, id: BoxId, mut list: Vec<BoxId>) -> u32 {
+    let row = k.boxes.get(id)
+    let flags = row.flags & (PERCENT_HEIGHT | OUT_OF_FLOW | POSITIONED_BELOW)
+    let is_through = row.kind == .Inline || row.has(ANONYMOUS)
+    if is_through {
+        // Collapsed borders are in the styles of the cells, which may stay.
+        if row.text != 0 && row.kind == .Block && k.boxes.has_collapsed(id) { m.has_lost_borders = true }
+        // What is in it can stand elsewhere now, but it can't itself.
+        let at = row.first
+        while !at.is_none() {
+            let next = k.boxes.get(at).next
+            flags |= k.take_out(mut m, at, mut list)
+            at = next
+        }
+        k.boxes.rows[id.at()].first = BoxId.none()
+    }
+    k.boxes.rows[id.at()].parent = TAKEN
+    list.push(id)
+    flags
+}
+
+/// Forgets a box and all in it.
+priv fn Kept.free(mut k: Kept, styles: nt.style.Styles, mut m: Mending, top: BoxId) {
+    let at = top
+    while true {
+        let row = k.boxes.get(at)
+        if !row.first.is_none() {
+            // Going down, its first child is taken off, so that it is empty when the walk comes back.
+            k.boxes.rows[at.at()].first = k.boxes.get(row.first).next
+            at = row.first
+            continue
+        }
+        if styles.box_of(row.style).display.is_list_item() { m.is_loose = true }
+        if !row.node.is_none() && k.boxes.by_node[row.node.at()] == at { k.boxes.by_node[row.node.at()] = BoxId.none() }
+        if row.text != 0 && row.kind == .Block { k.boxes.tables[(row.text - 1).to_u64()] = TableGrid.empty() }
+        k.boxes.rows[at.at()] = empty_box()
+        k.boxes.gone += 1
+        k.work.drop(at)
+        k.work.forget_grid(at)
+        if at == top { return }
+        at = row.parent
+    }
+}
+
+/// Works out again what `home` and the boxes around it know of their content, after a box with `flags`
+/// was taken out.
+priv fn Kept.renew_flags(mut k: Kept, home: BoxId, flags: u32) {
+    if flags & PERCENT_HEIGHT != 0 && !k.boxes.has_percent_inside(home) { k.boxes.rows[home.at()].flags &= ~PERCENT_INSIDE }
+    if flags & (OUT_OF_FLOW | POSITIONED_BELOW) == 0 { return }
+    let up = home
+    while !up.is_none() {
+        let at = k.boxes.get(up).first
+        while !at.is_none() {
+            if k.boxes.get(at).has(OUT_OF_FLOW | POSITIONED_BELOW) { return }
+            at = k.boxes.get(at).next
+        }
+        k.boxes.rows[up.at()].flags &= ~POSITIONED_BELOW
+        up = k.boxes.get(up).parent
+    }
+}
+
+/// Whether [[PERCENT_INSIDE]] holds for a box. Inline and anonymous boxes pass it on.
+priv fn Boxes.has_percent_inside(b: Boxes, id: BoxId) -> bool {
+    let at = b.get(id).first
+    while !at.is_none() {
+        let c = b.get(at)
+        if c.has(PERCENT_HEIGHT) || (c.kind == .Inline || c.has(ANONYMOUS)) && b.has_percent_inside(at) { return true }
+        at = c.next
+    }
+    false
+}
+
+/// Reads the new tables, and those whose parts changed. `false` with collapsed borders.
+priv fn Kept.read_changed_tables(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut ledger: nt.base.Ledger, mut m: Mending) -> bool {
+    for i in m.first_new.to_u64()..k.boxes.rows.len() {
+        let row = k.boxes.rows[i]
+        if row.kind == .Block && !row.parent.is_none() && is_table(styles, row) { m.tables.push(BoxId { raw: i.to_u32() }) }
+    }
+    for id in m.tables {
+        // It can be gone since.
+        if k.boxes.get(id).parent.is_none() { continue }
+        let g = read_table(Input { doc, styles, images, boxes: k.boxes, viewport }, mut ledger, id)
+        let old = k.boxes.get(id).text
+        if old != 0 && g.borders.is_some() { return false }
+        use_borders(mut styles, mut k.boxes, g)
+        if old != 0 {
+            k.boxes.tables[(old - 1).to_u64()] = move g
+            continue
+        }
+        k.boxes.tables.push(move g)
+        k.boxes.rows[id.at()].text = k.boxes.tables.len().to_u32()
+    }
+    true
+}
+
+/// Where the boxes that [[Fragment.order]] names stand in the document, by that number.
+pub fn Kept.places(k: Kept) -> Vec<u32> { k.boxes.places(VIEWPORT_BOX) }
+
+/// The same for the boxes in that of `node`. Others are at 0, and the list may be too short for them.
+pub fn Kept.places_in(k: Kept, node: nt.base.NodeId) -> Vec<u32> {
+    let top = k.boxes.of(node)
+    if top.is_none() { [] } else { k.boxes.places(top) }
+}
