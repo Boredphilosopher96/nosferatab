@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { getEncoding } from 'js-tiktoken';
 import { TASKS } from './tasks.mjs';
+import '../runner/lib/paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const { values: o } = parseArgs({ options: {

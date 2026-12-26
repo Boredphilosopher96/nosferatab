@@ -21,12 +21,14 @@ priv struct Open {
     files: SvgFiles
     /// Input state, for the look of form controls.
     states: view nt.css.States
+    /// The selection or caret to draw.
+    marks: view Option<Marks>
 }
 
 /// Replaces `list` with the drawing of the whole page, in device px.
 pub fn paint_page(
     doc: nt.dom.Doc, names: nt.base.Atoms, states: view nt.css.States, mut styles: nt.style.Styles, images: nt.image.Images, mut files: SvgFiles, tree: nt.layout.Tree
-    viewport: nt.layout.Viewport, mut list: List, mut ledger: nt.base.Ledger
+    viewport: nt.layout.Viewport, mut list: List, mut ledger: nt.base.Ledger, marks: Option<Marks>
 ) needs { nt.text.Shaper } {
     list.clear()
     files.begin(viewport.dpr)
@@ -53,7 +55,7 @@ pub fn paint_page(
     list.fill_rect(RectF.from_px(page.pixel_snapped()), ground)
     if tree.fragments.len() == 0 { return }
     if !p.canvas.is_none() && !inside { paint_canvas_images(mut list, mut files, mut ledger, images, styles, tree, p) }
-    let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, too_deep: false, states }
+    let open = Open { doc, images, files: std.mem.replace(mut files, SvgFiles.new(files.key)), rows: [], base: 0, too_deep: false, states, marks }
     paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
     switch_clip(mut list, mut open, p, 0)
     files = std.mem.replace(mut open.files, SvgFiles.new(files.key))
@@ -340,6 +342,8 @@ priv fn paint_below(
         open.too_deep = true
         return
     }
+    let edits = phase == .Foreground && is_edited(open, i)
+    if edits { paint_selection(mut l, mut open, p, i, styles.text_of(tree.fragments[i].style).dark) }
     let first = tree.fragments[i].first_child.to_u64()
     for c in first..first + tree.fragments[i].child_count.to_u64() {
         let at = p.places[c]
@@ -380,6 +384,7 @@ priv fn paint_below(
             }
         }
     }
+    if edits { paint_caret(mut l, mut open, p, i) }
     if phase == .Backgrounds { paint_collapsed_borders(mut l, mut open, styles, tree, p, i) }
 }
 
@@ -417,8 +422,13 @@ priv fn paint_own_box(mut l: List, mut open: Open, mut ledger: nt.base.Ledger, d
     if i == 0 || kind == .Line || kind == .Text || styles.text_of(id).visibility != .Visible { return }
     let node = tree.fragments[i].node
     let own = !node.is_none() && tree.fragments[i].pseudo == .None
-    let is_control = own && kind != .Inline && paint_own_control(mut l, mut open, mut ledger, doc, styles, tree, p, i)
+    let is_control = (own || tree.fragments[i].pseudo == .Part && kind == .Box) && kind != .Inline && paint_own_control(mut l, mut open, mut ledger, doc, styles, tree, p, i)
     if !is_control { paint_own_decoration(mut l, mut open, mut ledger, doc, styles, tree, p, i) }
+    if own && kind == .Box && styles.box_of(id).appearance is .Menulist | .MenulistButton {
+        switch_clip(mut l, mut open, p, p.places[i].clip)
+        let b = styles.border_of(id)
+        paint_arrow(mut l, rect_at(p.places[i], tree.fragments[i].rect).pixel_snapped(), b.left.width, b.right.width, styles.text_of(id).rtl, styles.text_of(id).color)
+    }
     paint_columns(mut l, mut open, mut ledger, styles, tree, p, i)
     // Blink paints this over the text, which only shows when text runs below it.
     if own && kind == .Box && is_resizable(styles, id) {
@@ -482,7 +492,7 @@ priv fn paint_own_control(
     let look = styles.box_of(id).appearance
     if look == .None { return false }
     if !is_themed(look) {
-        if !(look is .Listbox | .MenulistButton) { ledger.note(.Paint, .Visual, "paint.native-control", tree.fragments[i].node) }
+        if !(look is .Listbox | .MenulistButton | .Meter) { ledger.note(.Paint, .Visual, "paint.native-control", tree.fragments[i].node) }
         return false
     }
     switch_clip(mut l, mut open, p, p.places[i].clip)
@@ -490,9 +500,54 @@ priv fn paint_own_control(
     if box_shadow_of(styles, id) is .Some(v) {
         paint_outer_shadows(mut l, styles, id, v, border_box(styles, id, at, nt.layout.ALL_EDGES).outer, nt.layout.ALL_EDGES, true)
     }
-    paint_control(mut l, at.pixel_snapped(), control_at(doc, open.states, styles, id, tree.fragments[i].node, look))
+    let node = tree.fragments[i].node
+    let c = control_at(doc, open.states, styles, id, node, look, tree.fragments[i].pseudo == .Part)
+    let rtl = styles.text_of(id).rtl
+    match look {
+        .Slider => {
+            paint_ticks(mut l, at.pixel_snapped(), styles, tree, p, i, styles.ticks_of(node), doc.range_of(node))
+            paint_track(mut l, at.pixel_snapped(), thumb_place(tree, i), rtl, c)
+        }
+        .InnerSpinButton => paint_spin_buttons(mut l, at.pixel_snapped(), c, if open.states.hover == node { open.states.spin } else { .None })
+        .Progress => paint_progress(mut l, at.pixel_snapped(), doc.progress_of(node), rtl, c)
+        _ => paint_control(mut l, at.pixel_snapped(), c)
+    }
     l.has_controls = true
     true
+}
+
+/// The values of a slider's `list` as marks below its middle. ThemePainter::PaintSliderTicks.
+priv fn paint_ticks(mut l: List, at: nt.base.PxRect, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, i: u64, values: [f64], r: nt.dom.Range) {
+    if values.is_empty() || r.min >= r.max { return }
+    let track = i
+    for _depth in 0..2u32 {
+        if tree.fragments[track].child_count == 0 { return }
+        track = tree.fragments[track].first_child.to_u64()
+    }
+    let place = rect_at(p.places[track], tree.fragments[track].rect)
+    let thumb: f64 = if tree.fragments[track].child_count == 0 { 0.0 } else { tree.fragments[tree.fragments[track].first_child.to_u64()].rect.w.to_f64().floor() }
+    let start = (place.x.to_f64().ceil() + (thumb - 1.0) / 2.0).trunc()
+    let room = place.w.to_f64().floor() - thumb
+    let y = (at.y.to_f64() + at.h.to_f64() / 2.0 + 7.0).floor()
+    let id = tree.fragments[i].style
+    for v in values {
+        let share = (v - r.min) / (r.max - r.min)
+        if styles.text_of(id).rtl { share = 1.0 - share }
+        l.fill_rect(RectF { x: (start + room * share).round().to_f32(), y: y.to_f32(), w: 1.0, h: 4.0 }, styles.text_of(id).color)
+    }
+}
+
+/// Where the thumb of the slider in fragment `i` starts along its track, counted from the edge of the slider.
+priv fn thumb_place(tree: nt.layout.Tree, i: u64) -> f32 {
+    let at = i
+    // The container, the track and the thumb.
+    for _depth in 0..3u32 {
+        if tree.fragments[at].child_count == 0 { return 0.0 }
+        at = tree.fragments[at].first_child.to_u64()
+    }
+    // The track's own place counts as the slider's border and padding, as in ThemePainterDefault::PaintSliderTrack.
+    let box = tree.fragments[tree.fragments[i].first_child.to_u64()].rect.x
+    tree.fragments[at].rect.x.add(box).to_f64().round().to_f32()
 }
 
 /// PaintTextClipMask: all text in fragment `i` as black shapes. Clips, opacity and transforms further
@@ -549,7 +604,7 @@ priv fn paint_replaced(
             return
         }
         let is_canvas = open.doc.node(node).name == nt.base.names.CANVAS
-        if !is_canvas && open.doc.node(node).name != nt.base.names.IMG {
+        if !is_canvas && !open.doc.shows_image(node) {
             ledger.note(.Paint, .Visual, "paint.replaced", node)
             return
         }
