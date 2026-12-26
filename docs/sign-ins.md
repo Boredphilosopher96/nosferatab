@@ -75,6 +75,10 @@ sign-in needs one more connection than usual. The targets are at most 2 MB and n
 for, because it starts beside V8. On a Linux cloud machine the keeper has 1.3 MB of its own memory, and answers its first
 question 4 ms after it was started.
 
+The socket is for one thread. So a browser with secrets runs all its contexts in one lane, one after the other,
+while others use every fast core. When someone signs in as many users at once and that is too slow, each lane
+gets a socket of its own: contexts never change their lane, so nothing else would have to be shared.
+
 ### Where the idea ends
 
 - **Some pages transform the password in the browser**: hashing, SRP, encryption with a public key. The
