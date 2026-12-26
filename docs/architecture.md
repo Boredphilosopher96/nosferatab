@@ -68,7 +68,7 @@ which is the worst property a testing tool can have. C keeps B's design and make
 | Milestone 1 | Static pages with block and inline layout: every box exact, plain fills exact, text exact or with a small, recorded tolerance |
 | Wave 2 done | Typical app pages: flex, grid, positioning, web fonts, images, forms, gradients, shadows, transforms |
 | Wave 3 done | Most of what component libraries use: tables, SVG icons, transitions, shadow DOM, canvas 2D |
-| Not planned | WebGL, WebGPU, video playback, PDF, printing. The ledger reports them |
+| Not planned | WebGL, WebGPU, video playback. PDF files (`page.pdf`) work, `window.print` does nothing. The ledger reports them |
 
 We give no dates, since we haven't measured our own pace yet. The share of harness fixtures that pass is the
 progress figure to trust. Two risks stand out:
@@ -158,7 +158,7 @@ the same `nt.driver.Browser` and the same isolate. Three things follow from that
   up each global in the other page's own context, or refuses if the origins differ. Nobody holds the table
   while a script runs, and microtasks wait until no script of any page is on the stack.
 
-A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
+A browser has at most 256 pages. After that `window.open` answers `null`, and the ledger says why.
 
 ### Where do downloads go?
 
@@ -234,7 +234,7 @@ opened (`exclusive`), which is right for measuring a page's performance.
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
 this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
 callback, while other threads kept working. So `tools/build.sh` links a small C `main` with Blood built as
-a library, and every turn of a context is an exported function (`app/lane.blood`). `chrome://crash` trips a
+a library, and every turn of a context is an exported function (`program/calls.blood`). `chrome://crash` trips a
 check on purpose, and `tools/crash-test.mjs` uses it. A program from `blood build` ends at the first trap.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
@@ -593,7 +593,9 @@ list dependencies.
 | 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
-| 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
+| 11 | `nosferatab` | `app/run.blood` | Front door, lanes, command line |
+| 12 | `nosferatab.program` | `program/main.blood` | The executable: real layers, and what V8 and the lanes call through C |
+| 12 | `nosferatab.tests` | `tests/host_tests.blood` | Tests of the whole browser with stand-ins |
 
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
@@ -602,7 +604,7 @@ A command goes behind the tasks that its page has ready when it arrives (`nt.scr
 them, as in Chromium. Tests rely on it without knowing: what they ask one after the other sees a busy page some
 tasks later each time.
 
-`native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` connects
+`native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` and `program` connect
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
 `Shaper.Boxes`, whose characters are all squares. Expected layouts can then be worked out by hand.
 
@@ -686,6 +688,7 @@ flowchart LR
   script first meets the interface, because running it for every page added 0.6 ms to each.
 - An `OffscreenCanvas` is a row of `Objects` that owns a canvas element which no script sees, so both
   kinds of canvas share all code. After `transferControlToOffscreen` it owns the element on the page.
+  Its clips have hard edges, though (`Context.hard_clips`), as in Blink.
 - An `ImageBitmap` owns a bitmap number. Bitmaps are Skia's and belong to no thread, so a message to a
   worker carries the number. V8 is told how many bytes hang on wrappers (`Js.weigh`), or a script that
   drops big bitmaps would never make it collect.
@@ -703,6 +706,19 @@ in a canvas through its SVG effects, which round otherwise. So both read the sam
 
 Not there yet, and in the ledger when a page uses them: `url()` in `filter`, WebGL, WebP output, and font
 properties other than spacing and `fontVariantCaps`.
+
+### Documents that arrive slowly
+
+**A server renders a page in steps and sends each as it is ready. When do its scripts run?** As in Chromium,
+as soon as they are here. A navigation asks for its answer in pieces (`Ask.stream`), and the session gives them
+when it is certain that they are HTML and no driver may replace them.
+
+- `nt.page.arrived` sorts what came so far. When all of it is here, which is the usual case, nothing differs
+  from a document that came whole.
+- Otherwise the page begins with the parser left open (`Page.expect_rest`). It takes the rest from the network
+  by itself, between tasks, so timers and frames run in the gaps.
+- A script that writes in such a gap starts a new document, and one that calls `stop()` ends the old one.
+- If the connection breaks, the document stays "loading" for ever (`Progress.Cut`), as it does in Chromium.
 
 ### Markup from scripts
 

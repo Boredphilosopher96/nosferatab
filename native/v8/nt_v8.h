@@ -148,6 +148,7 @@ NT_API void nt_v8_give_back(nt_v8_rt *);
 // thread. The next work takes new ones, about 0.2 ms for each MB, so call it when a page is idle.
 NT_API void nt_v8_empty_pool(nt_v8_rt *);
 // Whether pages are opening documents. V8 then puts off collections of the whole heap, for 7 s at most.
+NT_API void nt_v8_start_marking(nt_v8_rt *);
 NT_API void nt_v8_set_loading(nt_v8_rt *, int32_t on);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 /* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
@@ -198,7 +199,7 @@ NT_API void nt_v8_bequeath(nt_v8_rt *, uint32_t world);  // what scripts add to 
 NT_API void nt_v8_set_token(nt_v8_rt *, uint32_t world, const uint8_t *token, size_t len);  // of a page that has an own `document.domain`
 /* The page of the script that made the current host call, which is not always that of the function it
  * called. Returns 0 when there is none or no worlds share. */
-NT_API int32_t nt_v8_incumbent(nt_v8_rt *, nt_v8_page *);
+NT_API int32_t nt_v8_incumbent(nt_v8_rt *, int32_t first, nt_v8_page *);
 // The page and world whose ids name this object of ours, and what it is there. 0 for anything else, and
 // while no pages share their objects.
 NT_API int32_t nt_v8_home(nt_v8_rt *, nt_v8_val, nt_v8_page *page, uint32_t *world, nt_v8_arg *);

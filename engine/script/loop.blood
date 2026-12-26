@@ -79,12 +79,27 @@ priv fn turn_alone(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.ne
     result
 }
 
+/// How often a page with tasks to run looks for answers from the network.
+priv const HEAR_EVERY: u64 = 1_000_000
+
+/// Takes in what arrived while the last tasks ran, so that it stands in line before what they lead to. In
+/// Chromium other threads put it there at once.
+priv fn hear_beside_tasks(h: Host) needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let is_due = h.realm() { mut r =>
+        if r.time.stepped || r.jobs.is_empty() || r.time.now < r.heard_at + HEAR_EVERY { return false }
+        r.heard_at = r.time.now
+        true
+    }
+    if is_due == .Some(true) { let _ = h.page.with({ mut p => p.pump_answers() }) }
+}
+
 priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
     let clock = std.sys.Clock.now()
     let at = h.realm() { mut r =>
         let _ = r.time.read(clock)
         r.now_ms()
     } ?? 0.0
+    hear_beside_tasks(h)
     let later = h.page.with() { mut p =>
         p.now_ms = at
         std.mem.take(mut p.later)
@@ -99,6 +114,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     let owes_layout = h.page.with({ mut p => p.owes_layout() }) == .Some(true)
     let wanted = others || checks
     let held = frames_are_held(h)
+    let compiling = count_compiling(h)
     let frame = h.realm() { mut r =>
         let now = r.time.read(clock)
         r.task_from = .Some(now)
@@ -114,7 +130,7 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         let due: Vec<Tick> = []
         r.timers.take_due(now, mut due)
         for tick in due { r.jobs.push_back(.Timer { tick }) }
-        is_due && (r.frame_place == .Some(0) || r.jobs.is_empty() || now >= r.framed_at + FRAME_PATIENCE)
+        is_due && ((r.frame_place ?? compiling + 1) <= compiling || r.jobs.is_empty() || now >= r.framed_at + FRAME_PATIENCE)
     }
     if frame == .Some(true) {
         h.task_kind("animation frame")
@@ -136,13 +152,17 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
         return .Wait { until: at }
     }
     if run_idle(h, true) { return .Ran }
+    // An entry in `performance` comes before the events of what was loaded, also when timers never rest.
+    if hear_resources(h) { return .Ran }
+    // Whether nothing else is there, or time is stepped, which waits for the compiler.
     let compiles = waits_for_compiler(h, 0)
-    let job: Option<Option<Job>> = if compiles { .None } else { h.realm({ mut r => r.next_job() }) }
+    let is_stuck = compiles && (compiling == 0 || h.realm({ mut r => r.jobs.len() <= compiling }) != .Some(false))
+    let job: Option<Option<Job>> = if is_stuck { .None } else { h.realm({ mut r => r.next_job(if compiles { compiling } else { 0 }) }) }
     if job is .Some(.Some(j)) {
         run_job(h, j)
         return .Ran
     }
-    if hear_storage(h) || hear_databases(h) || hear_resources(h) || settle_fonts(h) || advance_load(h) { return .Ran }
+    if hear_storage(h) || hear_databases(h) || settle_fonts(h) || advance_load(h) { return .Ran }
     // Chromium shows what is there while it waits.
     h.look()
     let waits = h.realm({ mut r => r.puts_off_check() }) == .Some(true)
@@ -154,7 +174,9 @@ priv fn step(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetc
     // What the load didn't wait for.
     if !waits && h.page.with({ mut p => p.lay_out_owed() }) == .Some(true) { return .Ran }
     if compiles {
-        let _ = waits_for_compiler(h, COMPILE_STEP)
+        // Service workers, frames and workers have their turns meanwhile.
+        let is_alone = !is_fleet_awake(h) && h.with_web({ mut w => w.workers.is_empty() && w.subframes.is_empty() }) != .Some(false)
+        let _ = waits_for_compiler(h, if is_alone { COMPILE_STEP } else { COMPILE_STEP / 10 })
         return .Ran
     }
     if run_idle(h, false) { return .Ran }
@@ -321,6 +343,7 @@ priv fn send(h: Host, move x: nt.style.Happening) needs { Js } {
     let .Some(.Some(id)) = made else { return }
     let pseudo = pseudo_text(x.pseudo)
     set_event_field(h, id, field_key(interface, if moves { "propertyName" } else { "animationName" }), .Text { text: x.name })
+    set_event_field(h, id, field_key(interface, "animation"), .Number { number: x.row.to_f64() * 4_294_967_296.0 + x.serial.to_f64() })
     set_event_field(h, id, field_key(interface, "elapsedTime"), .Number { number: x.elapsed / 1000.0 })
     set_event_field(h, id, field_key(interface, "pseudoElement"), .Text { text: pseudo })
     let _ = dispatch(h, id, .Node { node: x.who })
@@ -525,10 +548,7 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
         if first is .Some(.Some(j)) { run_job(h, j) }
         let _ = fire(h, .Node { node: n }, EVENT, find_name(h, "select"), Init { bubbles: true })
     }
-    let time = h.realm() { mut r =>
-        r.frames.begin()
-        r.now_ms()
-    }
+    let time = h.realm({ mut r => r.now_ms() })
     before_frame(h)
     // Chromium looks where the selection ends before anything moves, which brings styles up to date.
     // So what a task changed starts to move in this frame, also with the caret in a field.
@@ -541,6 +561,8 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
     let rest: Vec<nt.style.Happening> = []
     while happened.len() > begun { if (try happened.pop()) is .Ok(x) { rest.push(x) } }
     rest.reverse()
+    let has_news = h.page.with({ mut p => p.styles.motion.asked || p.styles.motion.calls }) == .Some(true)
+    if has_news || !happened.is_empty() { call_motion(h, 6.0) }
     for x in move happened { send(h, x) }
     if h.page.with({ mut p => p.styles.motion.asked || p.styles.motion.calls }) == .Some(true) { call_motion(h, 1.0) }
     // Promises settle before any event of the frame.
@@ -557,6 +579,8 @@ priv fn run_frame(h: Host) needs { Js, nt.text.Shaper, std.sys.Clock } {
 }
 
 priv fn run_callbacks(h: Host, time: f64) needs { Js } {
+    // Those that listeners of this frame's events have asked for are in time.
+    let _ = h.realm({ mut r => r.frames.begin() })
     while true {
         let next = h.realm({ mut r => r.frames.next() })
         let .Some(.Some(c)) = next else { return }
@@ -659,9 +683,7 @@ pub fn loop_members() -> Vec<Member> {
 }
 
 pub fn performance_members() -> Vec<Member> {
-    let t = [method("now", PERFORMANCE_NOW, ""), getter("timeOrigin", PERFORMANCE_ORIGIN)].to_vec()
-    handler_pair(mut t, "resourcetimingbufferfull")
-    t
+    [method("now", PERFORMANCE_NOW, ""), getter("timeOrigin", PERFORMANCE_ORIGIN)].to_vec()
 }
 
 /// Answers every operation from [[EVENT_OPS]] up.

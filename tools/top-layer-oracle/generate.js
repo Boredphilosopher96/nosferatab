@@ -1,5 +1,5 @@
 // Asks real Chromium what happens in each case and writes the answers as a Blood table, which
-// app/top_layer_tests.blood plays back on our engine. Run from the repository root:
+// tests/top_layer_tests.blood plays back on our engine. Run from the repository root:
 //
 //     NODE_PATH=$(npm root -g) node tools/top-layer-oracle/generate.js
 //
@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const { LOG, cases } = require('./cases.js');
 
-const OUT = 'app/top_layer_cases_tests.blood';
+const OUT = 'tests/top_layer_cases_tests.blood';
 const quoted = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\$/g, '$$$$') + '"';
 // The value of the last expression, as text.
 const wrapped = x => `(()=>{const v=(()=>{${x.replace(/^([\s\S]*;)?([^;]*)$/, (_, a, z) => (a || '') + 'return ' + (z || '""'))}})();return v===undefined?'':String(v)})()`;
