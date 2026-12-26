@@ -88,6 +88,8 @@ NT_API void nt_v8_rt_free(nt_v8_rt *);
 NT_API void nt_v8_set_user(nt_v8_rt *, uint64_t user);
 /* Runs up to `max` of V8's own foreground tasks and returns how many ran. */
 NT_API int32_t nt_v8_pump(nt_v8_rt *, int32_t max);
+// The same for one task, but never waits for threads that still work.
+NT_API int32_t nt_v8_run_task(nt_v8_rt *);
 /* Stops the running script from any thread. It fails with "execution was terminated". */
 NT_API void nt_v8_terminate(nt_v8_rt *);
 /* A script that runs for longer than this without a pause is stopped, and the page reads of it from
@@ -98,6 +100,8 @@ NT_API void nt_v8_hold(nt_v8_rt *, int32_t on);
 /* The group whose host call returned 0 last, once. Otherwise -1. */
 NT_API int64_t nt_v8_take_broken(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
+// Collects if the heap is large and has grown by half since the last full collection.
+NT_API void nt_v8_tidy(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 /* Takes the oldest garbage collection that nobody took yet. Returns 0 if there is none. */
 NT_API int32_t nt_v8_take_collection(nt_v8_rt *, nt_v8_collection *out);
