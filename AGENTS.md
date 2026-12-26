@@ -111,7 +111,8 @@ Blood is pre-alpha: `blood guide` is the authority on syntax, and
   `.github/`, for any pull request labeled `macos`, and on `main`. Its runners are scarce, so a change to
   `native/` that wants to merge without a train needs that label first, and
   everything else is confirmed on macOS after the merge. A newer push cancels the older run of the
-  same pull request, and so does merging or closing it.
+  same pull request, and so does merging or closing it. The macOS tests run as three parallel jobs, whose
+  folders `.github/actions/test/part.sh` lists, beside a fourth that builds and tries the program.
 - On `main`, Linux runs after every batch. macOS runs one job at a time, always finishes it, and tests
   the newest `main` at the moment it starts, which its summary names. So one macOS run can cover
   several merges.
