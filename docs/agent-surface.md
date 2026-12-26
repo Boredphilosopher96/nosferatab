@@ -120,6 +120,12 @@ form "Payment" e27
 paragraph e61: No account yet? | link "Join" e63 url=/join
 ```
 
+What is in an `iframe` stands indented below it, whatever its origin. Its references start with the number of
+the document, such as `f2e12`, and work wherever `e12` does. The number belongs to the document, so once the
+frame shows another one, the reference is refused. Selectors look into frames when nothing on the page itself
+matches. `act` scrolls all pages around the element and says `covered` when something on any of them is in
+front. `logs` has what all documents logged. `evaluate` runs in the page itself.
+
 `diff` is the one that no other tool can answer well, because only the engine knows both the pixels
 and their cause:
 

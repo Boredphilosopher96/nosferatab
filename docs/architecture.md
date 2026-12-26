@@ -439,7 +439,7 @@ list dependencies.
 | 2 | `nt.dom` | `engine/dom/doc.blood` | Document tree and its change log |
 | 2 | `nt.text` | `engine/text/shaper.blood` | Font matching, shaping cache, line breaks |
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
-| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old |
+| 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies and HTTP cache, for drivers that open many. The cache is in memory, keyed by site and address, holds 32 MB and goes with its context. It asks about answers without a lifetime each time, where Chromium guesses one, so an edited file never looks old. Passwords for Basic and Digest come from the address, from `Session.set_login`, or from what the server has taken before. The log and the notes never show them |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
 | 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
@@ -450,8 +450,8 @@ list dependencies.
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
 | 6 | `nt.paint` | `engine/paint/ops.blood` | Fragments to a display list |
-| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness |
-| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs |
+| 7 | `nt.page` | `engine/page/page.blood` | One page: what is stale, frames, input, readiness, and the pictures of the documents in its `iframe` elements |
+| 8 | `nt.script` | `engine/script/js.blood` | Bindings, event loop, web APIs. The document in an `iframe` is a `Host` of its own with its own page and realm, on the runtime of the page around it (`subframes.blood`). The outermost page runs the turns of all of them and hands input down (`frame_input.blood`). Windows of one origin share their objects, and another origin gets a stand-in (`windows.blood`). They all live in one process, so this keeps to Chromium's rules but is no process boundary |
 | 9 | `nt.inspect` | `engine/inspect/inspect.blood` | Answers for agents |
 | 10 | `nt.driver` | `agent/driver/browser.blood` | Holds the open pages of one context and runs commands on them |
 | 11 | `nosferatab` | `app/main.blood` | Front door, lanes, command line |
@@ -653,9 +653,12 @@ at its styles, and the lists below stay empty.
 - **Paint reads the page's own styles.** Layout sees `BoxNode.style`, which is turned. The fragments get
   the style from `Boxes.upright`. `Boxes.on_first` holds turned styles for `::first-line`.
 - **Lines have a central baseline** in `vertical-rl` and `vertical-lr`, unless `text-orientation` is
-  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Shapes are those of horizontal text,
-  and paint turns them. Letters that should stand upright, as in Japanese, lie on their side for now, and
-  the ledger notes `layout.text.upright`.
+  `sideways` (`centered` and `centered_font` in `inline/line.blood`). Paint turns
+  the text with the page.
+- **Upright letters** are a matter of the font set (`nt.text.Orientation`), as in Blink, so shaped words
+  are kept apart by it. Text is split where the letters begin to stand (`orientation_run`), and such a run
+  (`Run.upright`) is shaped from top to bottom with the font's vertical metrics, or its height if it has
+  none. Paint turns these letters back.
 
 When something changes on such a page, results are reused as always, but the tree is written anew
 instead of patched.
