@@ -720,12 +720,9 @@ class Later {
     if (who->is_node || who->extra != who->iface) return false;
     World *w = rt->worlds[who->world].get();
     Waiting &q = rt->waiting;
-    if (q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
+    if (q.notes || q.world != w || Waiting::kRecords - q.count < 1 + kValues / 4 || Waiting::kText - q.text_len < text) {
       if (q.count) nt_send_waiting(rt);
-      if (!q.records) {
-        q.records.reset(new nt_v8_arg[Waiting::kRecords]);
-        q.text.reset(new char[Waiting::kText]);
-      }
+      q.prepare();
       q.world = w;
     }
     q_ = &q;
@@ -777,6 +774,7 @@ void stop_broken(World *w) {
 bool call_host(World *w, const Method *m, uint32_t op, Local<Value> self, v8::ReturnValue<Value> *rv, Local<v8::Object> fresh, uint32_t iface, const nt_v8_arg *args, size_t argc, const Text &text) {
   nt_v8_rt *rt = w->rt;
   if (rt->waiting.count) nt_send_waiting(rt);
+  rt->fresh.count = 0;
   Frame f{m, w, rv, fresh, iface, false, {}, {}, 0, rt->frame};
   nt_v8_call call{rt, rt->user, w->group->page, w->id, op, {}};
   // V8 has checked the receiver of a member against its interface.
@@ -1138,13 +1136,15 @@ inline bool quick_node(const World *w, Local<Value> v, uint32_t *id) {
 }
 // The texts of such a call. What doesn't fit goes the ordinary way.
 struct QuickText {
-  uint32_t size = 0;
-  char at[1024];
+  static constexpr size_t kMost = 1024;
+  char *at;  // the waiting texts, with room for as many more
+  uint32_t size, end;
+  QuickText(char *all, size_t used) : at(all), size(uint32_t(used)), end(uint32_t(used + kMost)) {}
   bool add(v8::Isolate *iso, Local<Value> v, nt_v8_arg &a) {
     a.kind = NT_V8_TEXT;
     a.at = size;
     if (v->IsInt32()) {
-      auto done = std::to_chars(at + size, at + sizeof at, v.As<v8::Int32>()->Value());
+      auto done = std::to_chars(at + size, at + end, v.As<v8::Int32>()->Value());
       if (done.ec != std::errc()) return false;
       a.len = uint32_t(done.ptr - at) - size;
       size += a.len;
@@ -1152,7 +1152,7 @@ struct QuickText {
     }
     if (!v->IsString()) return false;
     Local<v8::String> s = v.As<v8::String>();
-    size_t n = size_t(s->Length()), room = sizeof at - size;
+    size_t n = size_t(s->Length()), room = end - size;
     if (n + 8 > room) return false;
     if (s->IsOneByte() && add_ascii(iso, s, n)) a.len = uint32_t(n);
     else if (n * 3 > room) return false;
@@ -1187,17 +1187,58 @@ struct QuickText {
     return !(all & 0x8080808080808080);
   }
 };
+// A name that no part of the engine knows, and that is valid as it is.
+bool is_data_name(const char *s, size_t n) {
+  if (n < 6 || memcmp(s, "data-", 5)) return false;
+  for (size_t i = 5; i < n; i++) if (!(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= '0' && s[i] <= '9') && s[i] != '-') return false;
+  return true;
+}
+// Lets a change to a node of Fresh wait. `args` are where its record goes.
+bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const QuickText &text, Waiting &q) {
+  nt_v8_rt *rt = w->rt;
+  Fresh::One *to = rt->fresh.find(w, self);
+  if (!to) return false;
+  nt_v8_arg first = args[0], second = args[1];
+  switch (m.note) {
+    case NT_V8_NOTE_ATTRIBUTE: if (!is_data_name(text.at + first.at, first.len)) return false; break;
+    case NT_V8_NOTE_TEXT:
+      if (to->filled) return false;
+      to->filled = true;
+      break;
+    case NT_V8_NOTE_APPEND: {
+      Fresh::One *child = rt->fresh.find(w, first.at);
+      // Without elements of its own the child can't be around its new parent.
+      if (!child || child == to || child->placed || child->parent) return false;
+      v8::HandleScope hs(rt->iso);
+      join(rt, &rt->wrappers[w->nodes[self]], &rt->wrappers[w->nodes[first.at]]);
+      child->placed = to->filled = to->parent = true;
+      break;
+    }
+  }
+  nt_v8_arg &r = args[0];
+  r = {m.op | NT_V8_QUICK, self, first.at, first.len, 0, uint64_t(second.at) | uint64_t(second.len) << 32};
+  q.count++;
+  q.text_len = text.size;
+  q.world = w;
+  q.notes = true;
+  rt->loan = {};
+  return true;
+}
 bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) {
   nt_v8_rt *rt = m.rt;
   World *w = calling_world(rt);
-  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required) return false;
+  size_t argc = m.args.size();
+  if (!w || w->id >= kNoWorld || uint32_t(info.Length()) < m.required || argc > 2) return false;
   nt_v8_call call{rt, rt->user, w->group->page, w->id, m.op | NT_V8_QUICK, {}};
   // V8 has checked that the receiver is an object of ours.
   if (!quick_id(w, info.This(), &call.self.at)) return false;
-  nt_v8_arg args[2] = {};
-  QuickText text;
-  size_t argc = m.args.size();
-  if (argc > 2) return false;
+  Waiting &q = rt->waiting;
+  q.prepare();
+  if (q.count && (!q.notes || q.world != w || Waiting::kRecords - q.count < 2 || Waiting::kText - q.text_len < QuickText::kMost)) nt_send_waiting(rt);
+  nt_v8_arg *args = &q.records[q.count];
+  args[0] = args[1] = {};
+  QuickText text(q.text.get(), q.text_len);
+  bool moves = false;
   for (size_t i = 0; i < argc; i++) {
     Local<Value> v = info[int(i)];
     switch (m.args[i]) {
@@ -1206,6 +1247,7 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         break;
       case 'N':
         if (!quick_node(w, v, &args[i].at)) return false;
+        moves = true;
         break;
       case 'n':
         if (!v->IsNullOrUndefined() && !quick_node(w, v, &args[i].at)) return false;
@@ -1214,14 +1256,23 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
         if (!v->IsUndefined()) return false;
     }
   }
-  if (rt->waiting.count) nt_send_waiting(rt);
+  if (m.note && take_note(m, w, call.self.at, args, text, q)) {
+    if (m.note == NT_V8_NOTE_APPEND) info.GetReturnValue().Set(info[0]);
+    return true;
+  }
+  // What a node gets below it can be one of these.
+  if (moves) rt->fresh.count = 0;
+  call.self.pad = uint32_t(q.count);
+  size_t records = q.count + argc;
+  q.count = q.text_len = 0;
+  q.notes = false;
   rt->short_world = w;
   rt->changed = 0;
   rt->loan = {};
-  bool whole = rt->host(&call, args, argc, reinterpret_cast<const uint8_t *>(text.at), text.size);
+  bool whole = rt->host(&call, q.records.get(), records, reinterpret_cast<const uint8_t *>(text.at), text.size);
   rt->short_world = nullptr;
   if (!whole) { stop_broken(w); return true; }
-  switch (rt->changed & ~uint32_t(NT_V8_MORE)) {
+  switch (rt->changed & ~uint32_t(NT_V8_MORE | NT_V8_PLAIN)) {
     case NT_V8_CHANGED: break;
     case NT_V8_CHANGED_FIRST: info.GetReturnValue().Set(info[0]); break;
     case NT_V8_MADE:
@@ -1229,7 +1280,10 @@ bool quick_answer(const Method &m, const v8::FunctionCallbackInfo<Value> &info) 
       {
         // An object whose constructor is still running is not for this node.
         Frame *outer = std::exchange(rt->frame, nullptr);
-        if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) info.GetReturnValue().SetNonEmpty(made->handle);
+        if (Wrapper *made = wrap_alone(w, rt->made, rt->made_iface)) {
+          info.GetReturnValue().SetNonEmpty(made->handle);
+          if (rt->changed & NT_V8_PLAIN) rt->fresh.add(w, made->id);
+        }
         rt->frame = outer;
       }
       return true;
@@ -3103,6 +3157,7 @@ void nt_send_waiting(nt_v8_rt *rt) {
   size_t n = q.count, text_len = q.text_len;
   // The host runs no script now, so nothing is added while it reads.
   q.count = q.text_len = 0;
+  q.notes = false;
   nt_v8_call call{rt, rt->user, q.world->group->page, q.world->id, NT_V8_WAITING, {}};
   Frame *outer = rt->frame;
   rt->frame = nullptr;  // nobody waits for an answer
@@ -3480,7 +3535,7 @@ void nt_v8_interface_worker(nt_v8_rt *rt, uint32_t iface) {
 }
 int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant) {
   if (!rt->worlds.empty() || iface >= rt->interfaces.size() || kind > NT_V8_LATE) return -1;
-  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, false};
+  Method m{rt, uint32_t(rt->methods.size()), kind, op, iface, std::string(reinterpret_cast<const char *>(name), len), {}, 0, false, constant, false, 0, {}, 0, false, 0, false};
   if (kind == NT_V8_LATE) {
     if (!(constant >= 0 && constant < 64)) return -1;
     std::string_view how(reinterpret_cast<const char *>(args), args_len);
@@ -3529,8 +3584,9 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
   else k.members.push_back(kept);
   return 0;
 }
-void nt_v8_quicken(nt_v8_rt *rt) {
+void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
   Method &m = rt->methods.back();
+  m.note = note;
   if (!m.near && (m.kind == NT_V8_METHOD || m.kind == NT_V8_SETTER)) m.near = 'q';
 }
 
@@ -4275,7 +4331,9 @@ static Group *calling_group(nt_v8_rt *rt) {
 void nt_v8_tree_joined(nt_v8_rt *rt, int64_t group, nt_v8_node top, nt_v8_node root, uint32_t root_iface) {
   Group *g = group < 0 ? calling_group(rt) : group_at(rt, uint32_t(group));
   if (!g) return;
-  Enter e(rt);
+  // A change in short form comes from inside of V8, and what it had lent is taken back already.
+  std::optional<Enter> e;
+  if (!rt->short_world) e.emplace(rt);
   for (World *w : g->worlds) {
     v8::HandleScope hs(rt->iso);
     Wrapper *moved = wrapper_at(w, top);
