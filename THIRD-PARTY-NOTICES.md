@@ -20,4 +20,6 @@
   google/woff2 (both MIT, https://opensource.org/license/mit).
 - `engine/text/woff_tests.blood` has three glyphs of the Inter typeface, SIL Open Font License 1.1
   (https://openfontlicense.org).
+- `engine/net/suffixes.blood` is generated from the Public Suffix List (Mozilla Public License 2.0,
+  https://mozilla.org/MPL/2.0/) as Chromium has it.
 - The native libraries that the program links, such as V8 and Skia: see `native/deps/LICENSES.md`.

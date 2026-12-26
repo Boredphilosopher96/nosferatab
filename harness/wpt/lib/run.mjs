@@ -23,7 +23,7 @@ const SETTLE = `(async () => {
 class Stopped extends Error {}
 
 export class Runner {
-  // options: exe (Nosferatab's path, or null for Chromium), origin, jobs, seconds (per ordinary test; a
+  // options: exe (Nosferatab's path, or null for Chromium), origin, secure (that of secure tests, if it is another), jobs, seconds (per ordinary test; a
   // long one gets three times that), memory in MB.
   constructor(options) { Object.assign(this, options, { pictures: new Map() }); }
 
@@ -102,7 +102,7 @@ export class Runner {
   async testharness(page, test) {
     const report = this.drive(page);
     await this.bind(page);
-    page.navigate(originFor(test.url, this.origin) + test.url).catch(() => {});
+    page.navigate(originFor(test.url, this) + test.url).catch(() => {});
     return unpack(await report);
   }
 
@@ -111,7 +111,7 @@ export class Runner {
   }
 
   async picture(page, url) {
-    await page.navigate(url.startsWith('about:') ? url : originFor(url, this.origin) + url);
+    await page.navigate(url.startsWith('about:') ? url : originFor(url, this) + url);
     await page.evaluate(SETTLE);
     return Buffer.from((await page.call('Page.captureScreenshot', { format: 'png' })).data, 'base64');
   }

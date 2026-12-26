@@ -82,7 +82,13 @@ struct Registration {
     is_gone: bool
     preloads: bool
     preload_header: str
+    /// What `registration.cookies` subscribed to.
+    cookie_calls: Vec<CookieCall>
 }
+
+/// Wants to hear of the cookie of this name, or of all, that `url` would have.
+@derive(std.Json, Eq, Show)
+struct CookieCall { name: Option<str>, url: str }
 
 /// A page or dedicated worker.
 struct FleetClient {
@@ -159,6 +165,8 @@ pub struct Fleet {
     visits: Vec<Visit>
     /// Requests that wait for the answer of a version.
     fetches: Vec<(nt.net.RequestId, u32)>
+    /// How many changes of cookies went to registrations, once one wants them.
+    cookies_heard: u64
     /// Which worker's turn is next.
     next: u64
     /// Scopes or pages changed, so [[Fleet.settle]] has to look.
@@ -184,7 +192,7 @@ pub fn FleetRef.open(context: u32, net: nt.net.SessionRef, key: std.crypto.SipKe
     let loader = LOADER_OWNER + context
     let _ = net.with({ mut s => s.set_context(loader, context) })
     let fleet = Fleet {
-        context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], visits: [], fetches: [], next: 0, is_stale: false
+        context, net, dice: Dice.new(key), now: 0, last_id: 0, told: 0, registrations: [], crews: [], clients: [], errands: [], visits: [], fetches: [], cookies_heard: std.u64.MAX, next: 0, is_stale: false
         is_watched: false, holds: false, hosts: Hosts { raw: 0 }, news: []
     }
     FleetRef { raw: std.hot.box_new(FleetSlot { inner: Box.new(move fleet) }) }
@@ -590,6 +598,11 @@ priv fn Fleet.begin_errand(mut f: Fleet, i: u64) {
         return f.end_errand(i)
     }
     if e.kind == .Update && !is_here { return f.refuse(i, "TypeError", "Not found") }
+    // One that nobody uses any more doesn't come back.
+    if at is .Some(k) && !is_here && !f.has_clients(f.registrations[k].active) {
+        f.remove(k)
+        at = .None
+    }
     if e.kind == .Register && at is .Some(k) {
         // What was only waiting for its last page to go comes back.
         f.registrations[k].is_gone = false
@@ -726,7 +739,7 @@ priv fn Fleet.install(mut f: Fleet, i: u64, k: u64) {
     if at == f.registrations.len() {
         let id = f.new_id()
         f.registrations.push(Registration {
-            id, origin: url.origin(), scope, via: via.clone(), installing: 0, waiting: 0, active: 0, is_gone: false, preloads: false, preload_header: "true"
+            id, origin: url.origin(), scope, via: via.clone(), installing: 0, waiting: 0, active: 0, is_gone: false, preloads: false, preload_header: "true", cookie_calls: []
         })
     }
     f.registrations[at].via = via
@@ -764,6 +777,13 @@ priv fn Fleet.end_install(mut f: Fleet, i: u64, ok: bool) {
 
 priv fn Fleet.has_clients(f: Fleet, crew: u32) -> bool { crew != 0 && f.clients.any({ c => c.crew == crew }) }
 
+priv fn Fleet.remove(mut f: Fleet, i: u64) {
+    let r = f.registrations[i]
+    for id in [r.installing, r.waiting, r.active] { f.set_state(id, .Redundant) }
+    let _ = f.registrations.try_remove(i)
+    f.listen_for_cookies()
+}
+
 /// Lets waiting versions take over and gone registrations go, now that something changed. Answers
 /// whether anything moved.
 priv fn Fleet.settle(mut f: Fleet) -> bool {
@@ -774,8 +794,7 @@ priv fn Fleet.settle(mut f: Fleet) -> bool {
         let (scope, waiting, active) = (r.scope.clone(), r.waiting, r.active)
         if r.is_gone {
             if f.has_clients(active) || f.errands.any({ e => e.scope == scope }) { continue }
-            for id in [r.installing, waiting, active] { f.set_state(id, .Redundant) }
-            let _ = f.registrations.try_remove(i)
+            f.remove(i)
             f.is_stale = true
             return true
         }
@@ -919,6 +938,47 @@ priv fn Fleet.fetch_json(f: Fleet, x: nt.net.Handed, client: Option<u64>, k: u64
     "{\"k\":\"fetch\",\"id\":${x.id.raw},\"client\":\"$from\",\"resulting\":\"$resulting\",\"reload\":$reloads,\"preload\":$preload,\"headers\":[${std.text.join(headers, ",")}],\"request\":{$request}}"
 }
 
+/// Has changes of cookies kept while a registration wants to hear of them.
+fn Fleet.listen_for_cookies(mut f: Fleet) {
+    let is_heard = f.registrations.any({ r => !r.cookie_calls.is_empty() })
+    if is_heard == (f.cookies_heard != std.u64.MAX) { return }
+    f.cookies_heard = if is_heard { f.net.with({ mut s => s.with_context(f.context, { mut x => x.cookies.watch() }) ?? 0 }) ?? 0 } else { std.u64.MAX }
+}
+
+/// Orders `cookiechange` events, one for each change. Answers whether there were any changes.
+priv fn Fleet.take_cookies(mut f: Fleet) -> bool {
+    let from = f.cookies_heard
+    if from == std.u64.MAX { return false }
+    let all = f.net.with({ mut s => s.with_context(f.context, { mut x => x.cookies.changes_from(from).to_vec() }) ?? [] }) ?? []
+    if all.is_empty() { return false }
+    f.cookies_heard = f.net.with({ mut s => s.with_context(f.context, { mut x => x.cookies.count_changes() }) ?? 0 }) ?? 0
+    for i in 0..f.registrations.len() {
+        let r = f.registrations[i]
+        if r.is_gone || r.cookie_calls.is_empty() { continue }
+        let .Some(k) = f.find_crew(r.active) else { continue }
+        let calls = [(x.name.clone(), nt.net.Url.parse(x.url, .None) ?? nt.net.Url.blank()) for x in r.cookie_calls]
+        let own = nt.net.own_partition(calls[0].1)
+        for x in all {
+            if x.cookie.partition.is_some() && x.cookie.partition != own { continue }
+            if !calls.any({ c => (c.0.is_none() || c.0 == .Some(x.cookie.name.clone())) && x.cookie.is_for(c.1) }) { continue }
+            f.order(k, "{\"k\":\"cookies\",${change_json(x)}}")
+        }
+    }
+    true
+}
+
+/// What the item of an event has. One that is gone has no value left, and says only what it was given.
+fn change_json(x: nt.net.CookieChange) -> str {
+    let c = x.cookie
+    let same = match c.same_site { .Strict => "strict", .Lax => "lax", .None => "none", .Unset => if x.is_gone { "" } else { "lax" } }
+    let domain = if c.host_only { "null" } else { std.json.encode(c.domain) }
+    let life = if x.is_gone { "" } else { ",\"expires\":${if c.expires is .Some(at) { "$at" } else { "null" }}" }
+    let value = if x.is_gone { "" } else { ",\"value\":${std.json.encode(c.value)}" }
+    let how = if same == "" { "" } else { ",\"sameSite\":\"$same\"" }
+    let list = if x.is_gone { "deleted" } else { "changed" }
+    "\"$list\":[{\"domain\":$domain$life,\"name\":${std.json.encode(c.name)},\"partitioned\":${c.partition.is_some()},\"path\":${std.json.encode(c.path)}$how,\"secure\":${c.secure}$value}]"
+}
+
 /// Forgets requests that nobody waits for any more.
 priv fn Fleet.drop_requests(mut f: Fleet) {
     if f.fetches.is_empty() { return }
@@ -948,7 +1008,7 @@ fn is_fleet_awake(h: Host) -> bool {
 fn fleet_is_busy(h: Host) -> bool {
     if !is_fleet_awake(h) { return false }
     let fleet = fleet_of(h)
-    let is_due = fleet.with({ mut f => f.is_stale || f.errands.any({ e => e.due <= f.now }) || f.net.with({ mut s => s.has_handed_for(f.context) }) == .Some(true) || f.crews.any({ c => !c.queue.is_empty() || c.state == .Activating }) }) ?? false
+    let is_due = fleet.with({ mut f => f.is_stale || f.errands.any({ e => e.due <= f.now }) || f.net.with({ mut s => s.has_handed_for(f.context) || (s.with_context(f.context, { mut x => x.cookies.count_changes() }) ?? 0) > f.cookies_heard }) == .Some(true) || f.crews.any({ c => !c.queue.is_empty() || c.state == .Activating }) }) ?? false
     if is_due { return true }
     for w in crew_hosts(h) {
         let loading = w.page.with({ mut p => p.loads_pending() > 0 || !p.later.is_empty() }) ?? false
@@ -985,7 +1045,7 @@ fn turn_fleet(h: Host) -> Turn needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fet
     let moved = fleet.with() { mut f =>
         f.now += passed
         f.drop_requests()
-        f.hear() || f.take_requests() || f.advance() || f.settle()
+        f.hear() || f.take_requests() || f.take_cookies() || f.advance() || f.settle()
     }
     if moved == .Some(true) { return .Ran }
     let until: Option<u64> = .None

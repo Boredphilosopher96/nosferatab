@@ -11,7 +11,7 @@ export class Browser {
     pinFontRendering();
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'wpt-profile-'));
     const flags = chromiumFlags(profile).filter((f) => !f.startsWith('--host-resolver-rules'));
-    return new Browser(await fetchChromium(), [...flags, '--disable-popup-blocking', '--remote-debugging-pipe', 'about:blank'], { profile });
+    return new Browser(await fetchChromium(), [...flags, '--disable-popup-blocking', '--ignore-certificate-errors', '--remote-debugging-pipe', 'about:blank'], { profile });
   }
 
   // `memory` is the most that the process may hold, in MB.
@@ -87,6 +87,8 @@ export class Browser {
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true });
     const page = new Page(this, sessionId, browserContextId);
     await Promise.all([page.call('Page.enable'), page.call('Runtime.enable'),
+      // The other hosts of the tests have a certificate that nobody signed.
+      page.call('Security.setIgnoreCertificateErrors', { ignore: true }),
       page.call('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false }),
       page.call('Emulation.setFocusEmulationEnabled', { enabled: true })]);
     return page;
