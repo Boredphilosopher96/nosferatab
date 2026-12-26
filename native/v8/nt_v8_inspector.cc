@@ -1,5 +1,6 @@
 // The inspector, and the callbacks that rusty_v8's binding object expects its embedder to define.
 #include "nt_v8_internal.h"
+#include "nt_v8_cbor.h"
 
 #include "v8-inspector.h"
 
@@ -29,11 +30,9 @@ void v8_inspector__RemoteObject__DELETE(void *);
 unsigned v8_inspector__V8Inspector__exceptionThrown(vi::V8Inspector *, const v8::Context &, vi::StringView message, const Value &, vi::StringView detailed, vi::StringView url, unsigned line, unsigned column, void *stack, int script);
 void *v8_inspector__V8Inspector__createStackTrace(vi::V8Inspector *, const v8::StackTrace &);
 // Byte vectors of V8's own C++ library.
-void *crdtp__vec_u8__new();
 void crdtp__vec_u8__DELETE(void *);
 size_t crdtp__vec_u8__size(const void *);
 void crdtp__vec_u8__copy(const void *, uint8_t *to);
-bool crdtp__json__ConvertCBORToJSON(const uint8_t *cbor, size_t len, void *json);
 }
 
 // A channel or client is a C++ object of one pointer (its vtable) that rusty_v8 constructs in
@@ -60,16 +59,6 @@ static_assert(sizeof(vi::V8InspectorClient) == sizeof(void *));
 
 vi::StringView view(const void *s, size_t n) { return {static_cast<const uint8_t *>(s), n}; }
 
-void append(std::string &r, uint32_t c) {
-  if (c < 0x80) { r += char(c); return; }
-  if (c < 0x800) { r += char(0xc0 | c >> 6); }
-  else {
-    if (c < 0x10000) r += char(0xe0 | c >> 12);
-    else { r += char(0xf0 | c >> 18); r += char(0x80 | (c >> 12 & 63)); }
-    r += char(0x80 | (c >> 6 & 63));
-  }
-  r += char(0x80 | (c & 63));
-}
 std::string bytes_of(void *v) {
   std::string r(crdtp__vec_u8__size(v), '\0');
   if (!r.empty()) crdtp__vec_u8__copy(v, reinterpret_cast<uint8_t *>(r.data()));
@@ -101,17 +90,10 @@ void deliver(void *channel, vi::StringBuffer *b) {
   vi::StringView v;
   static_assert(sizeof v == sizeof raw);
   memcpy(static_cast<void *>(&v), &raw, sizeof v);
+  // Always 8 bits wide. The session speaks JSON, all in ASCII, until its first message in CBOR.
   std::string r;
-  r.reserve(v.length());
-  for (size_t k = 0; k < v.length(); k++) {
-    uint32_t c = v.is8Bit() ? v.characters8()[k] : v.characters16()[k];
-    if (!v.is8Bit() && c >= 0xd800 && c < 0xe000) {
-      uint32_t d = k + 1 < v.length() ? v.characters16()[k + 1] : 0;
-      if (c < 0xdc00 && d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); k++; }
-      else c = 0xfffd;
-    }
-    append(r, c);
-  }
+  if (v.characters8()[0] != nt_cbor::kEnvelope) r.assign(reinterpret_cast<const char *>(v.characters8()), v.length());
+  else if (!nt_cbor::to_json(v.characters8(), v.length(), r)) nt_die("V8's inspector said something unreadable");
   v8_inspector__StringBuffer__DELETE(b);
   static_cast<Session *>(channel)->replies.push_back(std::move(r));
 }
@@ -157,6 +139,8 @@ void nt_v8_inspect(nt_v8_rt *rt, uint32_t group, uint32_t id, const uint8_t *jso
     v8_inspector__V8Inspector__Channel__BASE__CONSTRUCT(&s->channel);
     s->session = v8_inspector__V8Inspector__connect(i->inspector, number(group), reinterpret_cast<vi::V8Inspector::Channel *>(&s->channel), {}, vi::V8Inspector::kFullyTrusted);
   }
+  std::string cbor;
+  if (nt_cbor::from_json(json, len, cbor)) return v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, view(cbor.data(), cbor.size()));
   Wide text(iso, json, len);
   v8_inspector__V8InspectorSession__dispatchProtocolMessage(s->session, text.text);
 }
@@ -202,10 +186,8 @@ int32_t nt_v8_inspected_object(nt_v8_rt *rt, uint32_t session, uint32_t world, n
   if (!made) return 0;
   std::string cbor = bytes_of(v8_inspector__RemoteObject__toBytes(made));
   v8_inspector__RemoteObject__DELETE(made);
-  void *json = crdtp__vec_u8__new();
-  bool ok = crdtp__json__ConvertCBORToJSON(reinterpret_cast<const uint8_t *>(cbor.data()), cbor.size(), json);
-  rt->lent = bytes_of(json);
-  if (!ok) return 0;
+  rt->lent.clear();
+  if (!nt_cbor::to_json(reinterpret_cast<const uint8_t *>(cbor.data()), cbor.size(), rt->lent)) return 0;
   *o = {rt->lent.data(), rt->lent.size()};
   return 1;
 }
