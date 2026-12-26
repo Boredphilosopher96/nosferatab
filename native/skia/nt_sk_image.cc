@@ -65,6 +65,8 @@ std::unique_lock<std::mutex> large_turn(uint32_t id, SkISize size) {
   return !is_canvas(id) && is_large(size) ? std::unique_lock(*turn) : std::unique_lock<std::mutex>();
 }
 
+constexpr uint32_t kAsStored = 0x8000;
+
 struct File {
   sk_sp<SkData> bytes;
   SkEncodedOrigin origin;
@@ -647,12 +649,25 @@ int32_t nt_sk_image_put(uint32_t id, const uint8_t *p, size_t n, uint32_t orient
   }
   s.pages_with[same->number]++;
   drop(s, id);
+  if (!(id & kAsStored)) drop(s, id | kAsStored);
+  // The same file without its turn, for `image-orientation: none`: AS_STORED in engine/image/images.blood.
+  if (origin != kTopLeft_SkEncodedOrigin && !(id & kAsStored)) {
+    std::shared_ptr<const File> &plain = s.files[id | kAsStored] = same_file(s, digest, p, n, kTopLeft_SkEncodedOrigin);
+    if (!plain) {
+      File f{same->bytes, kTopLeft_SkEncodedOrigin, same->own_size(), digest, 0};
+      do f.number = ++s.last_number; while (s.pages_with.count(f.number) || is_canvas(f.number));
+      plain = std::make_shared<const File>(std::move(f));
+      s.contents.emplace(digest, plain);
+    }
+    s.pages_with[plain->number]++;
+  }
   s.files[id] = std::move(same);
   return 1;
 }
 void nt_sk_image_drop(uint32_t id) {
   std::lock_guard l(store().lock);
   drop(store(), id);
+  if (!is_canvas(id) && !(id & kAsStored)) drop(store(), id | kAsStored);
 }
 uint32_t nt_sk_page_open(void) {
   Store &s = store();
