@@ -236,15 +236,18 @@ NT_API void nt_v8_packet_free(nt_v8_packet *);
 /* Objects that the host wrote in JavaScript are plain ones to V8, which would copy them as `{}`. The
  * array names the prototypes of those that have clones. The function that makes the late member `Blob`
  * also makes `clone`: `clone(object)` answers with an array that describes one, or with undefined when
- * it can't be cloned, and `clone(undefined, description)` makes the copy. An `ImageData`, which is the
- * engine's, comes as `clone(object, undefined, true)`. */
+ * it can't be cloned, and `clone(undefined, description)` makes the copy. */
 NT_API void nt_v8_mark_hosted(nt_v8_rt *, uint32_t world, nt_v8_val prototypes);
 /* The bytes of a packet, which it keeps. 0 when it holds more than bytes. */
 NT_API int32_t nt_v8_packet_bytes(const nt_v8_packet *, nt_v8_text *);
-/* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
-// Another like it, or null if it holds what only one can have, such as moved buffers.
+/* Another like it, or NULL if it holds what only one can have, such as moved buffers. */
 NT_API nt_v8_packet *nt_v8_packet_copy(const nt_v8_packet *);
+/* A packet from such bytes, which are copied. They may come from a file: V8 checks them. */
 NT_API nt_v8_packet *nt_v8_packet_of(const uint8_t *bytes, size_t len);
+/* A function of JavaScript, `(name, C, save, make)`, that lets structured clones keep objects of the class
+ * `C`. `save(object)` answers with what to clone in its place and throws for an object that only looks like
+ * one, and `make` turns that into an object again. */
+NT_API nt_v8_val nt_v8_clone_maker(nt_v8_rt *, uint32_t world);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

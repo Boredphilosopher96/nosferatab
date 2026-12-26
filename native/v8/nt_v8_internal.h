@@ -163,6 +163,8 @@ struct Slot {
 struct OwnScript { std::string source; v8::Global<v8::UnboundScript> script; };
 struct Temp { uint32_t serial; const void *where; };
 
+// A class written in JavaScript whose objects a structured clone keeps, see nt_v8_clone_maker.
+struct Clonable { std::string name; v8::Global<v8::Object> prototype; v8::Global<v8::Function> save, make; };
 struct World {
   nt_v8_rt *rt;
   Group *group;
@@ -176,6 +178,7 @@ struct World {
   v8::Global<v8::Function> dom_exception;
   v8::Global<v8::Function> cloner;  // see nt_v8_mark_hosted
   v8::Global<v8::Function> stand_in;  // asks the host for what a window of another origin shows here
+  std::vector<Clonable> clonable;
   std::vector<bool> ready;  // interfaces that were set up here
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
@@ -319,7 +322,7 @@ struct nt_v8_rt {
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
   int32_t window = -1;
-  bool hosted = false;         // nt_v8_mark_hosted was called
+  bool hosted = false;         // some objects need IsHostObject: nt_v8_mark_hosted or nt_v8_clone_maker was used
   int32_t location = -1;
   uint32_t class_name = 0;     // the atom of `class`, the same in every page
   v8::Global<v8::String> node_names[9];  // by nt.dom.Kind, of nodes without a name of their own
