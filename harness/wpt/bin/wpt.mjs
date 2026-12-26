@@ -39,6 +39,8 @@ const { values: opt, positionals } = parseArgs({ allowPositionals: true, options
 const [command, ...places] = positionals;
 const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, ''));
 const SLOW = 1000;
+// Needs a font with Japanese glyphs, which GitHub's machines don't have: there it compares empty boxes.
+const NEEDS_FONTS = ['/html/semantics/text-level-semantics/the-ruby-element/ruby-usage.html'];
 const EXPECTED = path.join(HERE, 'expected.json');
 const file = (name) => path.join(opt.out, `${name}.json`);
 const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(withoutPorts(fs.readFileSync(file(name), 'utf8'))) : {});
@@ -123,7 +125,7 @@ else if (command === 'run') {
     const n = passes(r).filter((k) => both.has(k)).length;
     // A test that was stopped passes some checks only when the machine is fast enough.
     // One that takes seconds holds up everyone who waits for the check.
-    if (n && ['OK', 'PASS'].includes(r.status) && r.ms < SLOW) expected[url] = Math.max(n, expected[url] ?? 0);
+    if (n && !NEEDS_FONTS.includes(url) && ['OK', 'PASS'].includes(r.status) && r.ms < SLOW) expected[url] = Math.max(n, expected[url] ?? 0);
   }
   const lines = Object.keys(expected).sort().map((k) => `${JSON.stringify(k)}: ${expected[k]}`);
   fs.writeFileSync(EXPECTED, `{\n${lines.join(',\n')}\n}\n`);
