@@ -158,7 +158,7 @@ the same `nt.driver.Browser` and the same isolate. Three things follow from that
   up each global in the other page's own context, or refuses if the origins differ. Nobody holds the table
   while a script runs, and microtasks wait until no script of any page is on the stack.
 
-A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
+A browser has at most 256 pages. After that `window.open` answers `null`, and the ledger says why.
 
 ### Where do downloads go?
 

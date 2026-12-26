@@ -3902,10 +3902,10 @@ void nt_v8_set_token(nt_v8_rt *rt, uint32_t world, const uint8_t *token, size_t 
   Enter e(rt);
   nt_world(rt, world)->context.Get(rt->iso)->SetSecurityToken(literal(rt->iso, std::string(reinterpret_cast<const char *>(token), len)));
 }
-int32_t nt_v8_incumbent(nt_v8_rt *rt, nt_v8_page *o) {
+int32_t nt_v8_incumbent(nt_v8_rt *rt, int32_t first, nt_v8_page *o) {
   if (!rt->shares || !rt->frame) return 0;
   Enter e(rt);
-  Local<v8::Context> cx = rt->iso->GetIncumbentContext();
+  Local<v8::Context> cx = first ? rt->iso->GetEnteredOrMicrotaskContext() : rt->iso->GetIncumbentContext();
   World *w = cx.IsEmpty() ? nullptr : world_of(cx);
   if (w) *o = w->group->page;
   return w != nullptr;

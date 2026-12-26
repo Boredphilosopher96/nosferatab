@@ -232,6 +232,8 @@ pub struct Session {
     priv settings: Vec<Settings>
     /// Workers with who made them, whose settings are theirs too.
     priv helpers: Vec<(u32, u32)>
+    /// Pages that are gone while their `keepalive` requests still run.
+    priv gone: Vec<u32>
     /// Canceled requests that the network has not been told about.
     priv doomed: Vec<RequestId>
     /// Requests whose bodies shall wait or go on, which the network has not been told either.
@@ -277,7 +279,7 @@ priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], helpers: [], gone: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
@@ -402,6 +404,16 @@ pub fn Session.speaker(s: Session, owner: u32) -> u32 {
 
 /// Forgets a page and its settings.
 pub fn Session.close_owner(mut s: Session, owner: u32) {
+    if s.loads.any({ l => l.ask.owner == owner && s.outlives(l) }) {
+        s.drop_sockets(owner)
+        for i in 0..s.loads.len() { if s.loads[i].ask.owner == owner && !s.outlives(s.loads[i]) { s.stop(i) } }
+        s.mail.retain({ m => m.owner != owner })
+        s.drop_blobs_of(owner)
+        s.guard(owner, false)
+        if !s.gone.contains(owner) { s.gone.push(owner) }
+        return
+    }
+    s.gone.retain({ x => x != owner })
     // A shared worker can live longer than who made it.
     for h in s.helpers.clone() {
         if h.1 != owner { continue }
@@ -417,6 +429,14 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.homes.retain({ h => h.0 != owner })
     s.drop_blobs_of(owner)
     s.guard(owner, false)
+}
+
+/// Whether a request goes on without its page, as `sendBeacon()` promises. One that a driver may want to
+/// answer first doesn't, because nobody would hear its answer.
+priv fn Session.outlives(s: Session, l: Load) -> bool {
+    if !l.ask.keepalive { return false }
+    let is_watched = match s.settings_of(l.ask.owner) { .Some(x) => !x.patterns.is_empty(), .None => false }
+    l.state == .Sent || !is_watched && l.state is .New | .Ready | .Preflight
 }
 
 /// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page. False when
@@ -600,6 +620,7 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
         let _ = s.send_new()
         let _ = step_sockets(mut s)
     }
+    for owner in s.gone.clone() { if s.busy(owner) == 0 { s.close_owner(owner) } }
     s.call_off()
     s.sockets.retain({ x => x.phase != .Done })
     s.loads.retain({ l => l.state != .Done })
@@ -1412,7 +1433,7 @@ priv fn take_head(mut s: Session, i: u64, status: u16, move reason: str, http: u
     let access = if !foreign { Access.Basic } else if mode == .Cors { Access.Cors } else if mode == .NoCors { Access.Opaque } else { Access.Basic }
     let head = Head {
         url: url.without_fragment(), status, reason: move reason, headers: move headers, http, remote: move remote, access, redirected: s.loads[i].redirects > 0
-        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached
+        referrer: referrer_of(s.loads[i].ask, url), size: s.loads[i].head_size, timing: s.loads[i].timing, cached: s.loads[i].cached, fragment: url.fragment.clone()
     }
     s.loads[i].next = .None
     let target = escaped_location(find_header(head.headers, "location") ?? "")
@@ -1522,6 +1543,10 @@ priv fn conclude(mut s: Session, i: u64) {
             give_up(mut s, i, "net::ERR_FAILED", problem)
             return
         }
+    }
+    if is_barred(s.loads[i]) {
+        give_up(mut s, i, "net::ERR_BLOCKED_BY_ORB", "")
+        return
     }
     let timing = s.loads[i].timing
     let received = s.loads[i].received
