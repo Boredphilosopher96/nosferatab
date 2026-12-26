@@ -1,0 +1,239 @@
+/// One thread's pages: browser contexts that share a JavaScript runtime. A context whose code fails a
+/// check loses its pages, and the others go on.
+namespace nosferatab
+
+/// What the exported function takes out of `std.hot`. A failed check leaves it taken for ever, so
+/// nothing sees a half changed context again.
+priv struct Room { browser: Box<nt.driver.Browser> }
+
+priv const ROOM_KEY: std.hot.BoxKey<Room> = std.hot.box_key<Room>()
+
+/// A context as its lane sees it from outside, where its failure can't reach.
+priv struct Home {
+    context: u32
+    /// The [[Room]].
+    room: u64
+    /// Tells its requests from those of other contexts. Never used again.
+    client: u32
+    pages: Vec<u32>
+    /// Pages that a failed check ended and nobody has closed yet.
+    dead: Vec<u32>
+    /// Commands without an answer yet.
+    asked: Vec<Asked>
+}
+
+@derive(Copy)
+priv struct Asked { id: u64, page: u32 }
+
+/// Give it commands with [[Lane.submit]], call [[Lane.turn]] while there is something to do, and
+/// collect the replies.
+pub struct Lane {
+    scripting: Scripting
+    net: nt.tls.Transport
+    last_client: u32
+    /// Where relative paths start.
+    cwd: str
+    virtual_time: bool
+    homes: Vec<Home>
+    /// The context that runs next.
+    next: u64
+    /// How many contexts a failed check ended. Their memory is lost.
+    pub broken: u32
+    replies: Vec<nt.proto.Reply>
+    events: Vec<nt.proto.Event>
+}
+
+pub fn Lane.open(scripting: Scripting, net: nt.tls.Transport, move cwd: str, virtual_time: bool) -> Lane {
+    Lane { scripting, net, last_client: 0, cwd: move cwd, virtual_time, homes: [], next: 0, broken: 0, replies: [], events: [] }
+}
+
+/// Hands over the replies since the last call, oldest first.
+pub fn Lane.take_replies(mut l: Lane) -> Vec<nt.proto.Reply> { std.mem.take(mut l.replies) }
+/// Hands over the events since the last call, oldest first. They follow the replies of the same turn.
+pub fn Lane.take_events(mut l: Lane) -> Vec<nt.proto.Event> { std.mem.take(mut l.events) }
+
+/// Queues a command. The first one of a context opens it.
+pub fn Lane.submit(mut l: Lane, move e: nt.proto.Envelope) {
+    let i = l.home(e.context)
+    if l.homes[i].dead.contains(e.page) {
+        let answer: nt.proto.Answer = .Done
+        if e.command == .Close { l.homes[i].dead.retain({ p => p != e.page }) } else { answer = .Failed { failure: crashed() } }
+        l.replies.push(nt.proto.Reply { id: e.id, answer: move answer, blob: [] })
+        return
+    }
+    if e.command == .Close { l.homes[i].pages.retain({ p => p != e.page }) } else if !l.homes[i].pages.contains(e.page) { l.homes[i].pages.push(e.page) }
+    l.homes[i].asked.push(Asked { id: e.id, page: e.page })
+    let given: Vec<nt.proto.Envelope> = []
+    given.push(move e)
+    let _ = with_room(l.homes[i].room) { mut b => for one in move std.mem.take(mut given) { b.submit(move one) } }
+}
+
+priv fn Lane.finish(l: Lane, room: u64, client: u32) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+    let _ = LaneSymbol.turn(l.scripting.runtime, l.net, client, room, 1)
+    l.net.leave(client)
+}
+
+/// Closes a context with its pages.
+pub fn Lane.end(mut l: Lane, context: u32) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+    for h in l.homes {
+        if h.context == context { l.finish(h.room, h.client) }
+    }
+    l.homes.retain({ h => h.context != context })
+}
+
+/// Whether a command has no answer yet.
+fn Lane.owes(l: Lane) -> bool { l.homes.any({ h => !h.asked.is_empty() }) }
+
+/// Queues what the hub has for this lane.
+fn Lane.take(mut l: Lane, mut work: Work) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+    for e in move std.mem.take(mut work.commands) { l.submit(move e) }
+    for context in std.mem.take(mut work.ended) { l.end(context) }
+}
+
+/// Closes every context. The runtime can close after this.
+pub fn Lane.close(mut l: Lane) needs { nt.v8.Native, nt.tls.Native, LaneSymbol } {
+    for h in l.homes { l.finish(h.room, h.client) }
+    l.homes.clear()
+}
+
+/// Does one piece of work in one context, and gives each its turn.
+pub fn Lane.turn(mut l: Lane) -> nt.driver.Turn needs { nt.v8.Native, nt.tls.Native, LaneSymbol, std.sys.Clock } {
+    let wake: Option<u64> = .None
+    let count = l.homes.len()
+    for k in 0..count {
+        let i = (l.next + k) % count
+        let did = LaneSymbol.turn(l.scripting.runtime, l.net, l.homes[i].client, l.homes[i].room, 0)
+        if did == FAILED {
+            l.lose(i, why())
+            return .Ran
+        }
+        l.collect(i)
+        if l.scripting.runtime.take_broken() is .Some(group) {
+            let reason = why()
+            // A script of one page can run while another has its turn, when a promise brings it there.
+            for j in 0..count { if with_room(l.homes[j].room, { mut b => b.owns(group) }) ?? false { l.lose(j, reason) } }
+            return .Ran
+        }
+        if did == RAN {
+            l.next = i + 1
+            return .Ran
+        }
+        if did != IDLE { wake = .Some(std.num.min(wake ?? did, did)) }
+    }
+    match wake { .Some(until) => .Wait { until, network: true }, .None => .Idle }
+}
+
+/// What [[context_turn]] answers. Anything else is the time to wait for.
+priv const FAILED: u64 = 0
+priv const RAN: u64 = 1
+priv const IDLE: u64 = 2
+
+/// The exported function below, as C sees it. A call through C is what a failed check stops at.
+pub shareable extern service LaneSymbol {
+    fn turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, client: u32, room: u64, last: u32) -> u64 = "nosferatab_context_turn"
+    /// Which check ended the last call, right after it.
+    fn why(mut out: [u8]) -> u64 = "nosferatab_trap_text"
+}
+
+/// One turn of one context, or its end when it is the `last` one. In a library, a failed check inside
+/// ends this call, which then returns 0. In a program it ends the process.
+@c_fn("nosferatab_context_turn")
+pub fn context_turn(runtime: nt.v8.Runtime, net: nt.tls.Transport, client: u32, room: u64, last: u32) -> u64 {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.skia.Native, nt.skia.Skia, nt.shape.Native, nt.shape.System, nt.v8.Native, nt.tls.Native, nt.video.Native } {
+        provide { nt.v8.V8(runtime), nt.tls.Curl(net, client) } {
+            // Videos are compressed by the media hardware. Other systems than macOS get a plain
+            // encoder, with large files, so that everything can be tested there.
+            if std.os.target() is .MacOs {
+                provide { nt.video.Toolbox } { turn_room(room, last != 0) }
+            } else {
+                provide { nt.capture.VideoEncoder.Plain } { turn_room(room, last != 0) }
+            }
+        }
+    }
+}
+
+priv fn turn_room(raw: u64, last: bool) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, nt.net.Fetcher, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder }
+{
+    if last {
+        let _ = with_room(raw) { mut b => b.close() }
+        let _ = std.hot.try_box_drop<Room>(raw)
+        return IDLE
+    }
+    match with_room(raw, { mut b => b.turn() }) {
+        .Some(.Ran) => RAN
+        .Some(.Wait { until, network: _ }) => std.num.max(until, IDLE + 1)
+        .Some(.Idle) => IDLE
+        .None => FAILED
+    }
+}
+
+priv fn with_room<R>(raw: u64, f: (mut nt.driver.Browser) -> R from { f }) -> Option<R> {
+    match std.hot.try_box_ticket<Room>(raw, ROOM_KEY) {
+        .Claimed(ticket) => {
+            let (lease, room) = std.hot.box_open(move ticket)
+            let b = room.browser.view_of_mut()
+            let r = f(mut b[0])
+            std.hot.box_restore(move lease, move room)
+            .Some(r)
+        }
+        .Busy => .None
+        .Invalid => .None
+    }
+}
+
+fn Lane.home(mut l: Lane, context: u32) -> u64 {
+    for i in 0..l.homes.len() { if l.homes[i].context == context { return i } }
+    let room = l.new_room()
+    let client = l.new_client()
+    l.homes.push(Home { context, room, client, pages: [], dead: [], asked: [] })
+    l.homes.len() - 1
+}
+
+fn Lane.new_client(mut l: Lane) -> u32 {
+    l.last_client += 1
+    l.last_client
+}
+
+fn Lane.new_room(l: Lane) -> u64 {
+    let options = nt.driver.Options { cwd: l.cwd.clone(), hosts: l.scripting.hosts, virtual_time: l.virtual_time, events: true }
+    std.hot.box_new(Room { browser: Box.new(nt.driver.Browser.new(options)) })
+}
+
+fn Lane.collect(mut l: Lane, i: u64) {
+    let got = with_room(l.homes[i].room) { mut b => (b.take_replies(), b.take_events()) }
+    let .Some((replies, events)) = move got else { return }
+    for r in move replies {
+        let id = r.id
+        l.homes[i].asked.retain({ a => a.id != id })
+        l.replies.push(move r)
+    }
+    for e in move events { l.events.push(move e) }
+}
+
+/// Reports a context's pages as crashed and gives it an empty room, as Chromium starts a new renderer
+/// for the next page. What the old one held stays behind.
+fn Lane.lose(mut l: Lane, i: u64, reason: view str) needs { std.sys.Clock, nt.tls.Native } {
+    l.broken += 1
+    for a in std.mem.take(mut l.homes[i].asked) {
+        l.replies.push(nt.proto.Reply { id: a.id, answer: .Failed { failure: crashed() }, blob: [] })
+    }
+    let at = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+    for page in std.mem.take(mut l.homes[i].pages) {
+        l.events.push(nt.proto.Event { page, at, kind: .Crashed { reason: reason.to_owned() }, blob: [] })
+        l.homes[i].dead.push(page)
+    }
+    l.homes[i].room = l.new_room()
+    l.net.leave(l.homes[i].client)
+    l.homes[i].client = l.new_client()
+}
+
+priv fn why() -> str needs { LaneSymbol } {
+    let bytes = Vec.filled<u8>(1024, 0)
+    let n = LaneSymbol.why(mut bytes)
+    if n == 0 { "a check in the engine failed" } else { std.text.from_utf8_lossy(bytes[0..n]) }
+}
+
+priv fn crashed() -> nt.proto.Failure {
+    nt.driver.failure("crashed", "a check in the engine failed and ended the page", "close it and open a new one")
+}

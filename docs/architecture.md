@@ -83,7 +83,7 @@ progress figure to trust. Two risks stand out:
 A GPU is faster at pixels but not at *reading them back*, and reading them back is all we do. CPU
 raster also repeats exactly from run to run, starts without a GPU context, and takes less
 memory. The reference Chromium runs the same Skia CPU code, so equality is a fair test. If large pages
-prove slow, Metal can be added behind the `Raster` service.
+prove slow, Metal can be added behind the `Raster` service, and the CPU stays beside it.
 
 ## 3. The shape of the system
 
@@ -121,7 +121,7 @@ most pages can't have their own isolate either.
 |---|---|---|---|---|---|
 | `process` | Process, thread, isolate | 83 MB | 415 MB | Itself | Nobody |
 | `thread` | Thread, isolate | 27 MB | 113 MB | Itself | Nobody |
-| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | Up to three neighbors |
+| **`shared`, the default** | Its page and its JavaScript globals | **16 MB** | **56 MB** | Itself | The other pages of its lane |
 | *Lightpanda, measured* | *Process* | *35 MB* | *136 MB* | | |
 | *Chromium, measured* | *Process, partly shared* | *432 MB* | *1,974 MB* | | |
 
@@ -130,12 +130,40 @@ own part of `shared` was then measured on the M1 Max, with a collection when a p
 compressed pointers: 5.2 MB for 1 context, 10.1 for 10 and 32 for 50. That leaves us about 6 MB at 10 and
 24 MB at 50 for everything else. The totals become a promise only when `lanes` measures them.
 
-A **lane** is one thread with one V8 isolate and at most four contexts. A context stays in its lane,
+A **lane** is one thread with one V8 isolate and up to 64 contexts. A context stays in its lane,
 since V8 objects can't move between isolates.
 
-**Which lane does a new context get?** One that is idle, has room, and has not run a task longer than
-50 ms lately. If there is none, a new lane. So ten agents that mostly think share three lanes, and
-ten that load pages at once get ten. Under full load we use more memory to stay fast.
+**Which lane does a new context get?** One that has nothing to do and holds fewer than 64. If there is
+none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
+agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
+Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
+100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+load at the same moment still take turns.
+
+### Who waits for the drivers?
+
+**Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every
+command two changes of thread?** The answer in `app/hub.blood` is that there is no thread in between. What
+lanes share is behind one lock: the sockets, the protocol's state and which lane has which context. A lane
+takes its commands there and sends its own answers.
+
+One thread at a time also waits for the sockets, by holding the `Door`. A lane without work takes it, so
+an agent that sends one command after the other always finds its own lane at the door, and nothing changes
+threads. When a lane goes to work it leaves the door behind, and three things can happen:
+
+| Meanwhile | Who takes the door |
+|---|---|
+| The work takes less than 0.3 ms, as most does | The same lane, when it is back |
+| Another lane has nothing to do | That lane, when it falls asleep |
+| The work goes on | The **porter**, a thread without pages, after 0.3 ms |
+
+So the browser answers and opens pages while every lane runs a long script, and it ends within 0.3 s of
+being told to. The porter costs a stack. `tools/lanes-test.mjs` runs twelve agents at once, some of whom
+crash their pages or close them half way, over a socket and over the pipes of Playwright.
+
+**Why not one thread for the sockets?** It is simpler, and each command would wait for two wake-ups, 10 to
+50 µs each. An evaluation takes about 200 µs in all. **Why not a lock around everything?** A page's work
+holds no lock, so ten pages take as long as one while there are cores.
 
 ### What if one page misbehaves?
 
@@ -158,8 +186,9 @@ opened (`exclusive`), which is right for measuring a page's performance.
 **How can a trap end only one context?** In a program, a failed check ends the process. In a *library*,
 Blood catches it at the exported function, which returns zero to C and leaves the trap's code. We tested
 this on Linux and on the M1 Max: 200 of 200 traps were caught, also inside the thread pool and under a C
-callback, while other threads kept working. So nosferatab is a small C `main` linked with Blood built as a library, and
-every entry into a lane is an exported function.
+callback, while other threads kept working. So `tools/build.sh` links a small C `main` with Blood built as
+a library, and every turn of a context is an exported function (`app/lane.blood`). `chrome://crash` trips a
+check on purpose, and `tools/crash-test.mjs` uses it. A program from `blood build` ends at the first trap.
 
 - Under V8, a trap inside `host_call` returns to the C++ callback, which terminates the script. No
   C++ frame is skipped.
@@ -170,8 +199,10 @@ every entry into a lane is an exported function.
 
 **V8 and the system's fonts start late.** A lane starts V8 when a page has script or an agent
 evaluates some, and builds each interface when a script first names it. A static page never pays for
-it. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the page
-loads, and only if a page uses one. Nothing lists all font families, which costs 12.4 ms.
+it. A world, which is V8's context, is only noted when it opens, and `make_ready` sets it up before its
+first script. The first system font costs 5.8 ms, so the text layer asks for it on its own thread while the
+page loads, and only if a page uses one. Nothing lists all font families, which costs 18 ms on a Mac with
+2,800 faces.
 
 **Where does the latency of a new page go?** The front door accepts connections before anything else
 starts. V8 starts on the first lane right after. An idle lane keeps one finished blank page, globals
@@ -185,8 +216,8 @@ script by its lane.
 
 | Thread | Owns | Talks by |
 |---|---|---|
-| Front door | Sockets, sessions, the list of lanes, the watchdog | Commands and replies |
-| Lane, up to four contexts | Their pages, V8, style, layout, building display lists | Calls |
+| Porter | The sockets while lanes work | The hub, behind a lock |
+| Lane, up to 64 contexts | Their pages, V8, style, layout, building display lists | Calls |
 | Raster, one per performance core, shared by all lanes | One strip of pixels. Each reads the finished display list, draws a strip and hands it to a sink | `PoolTasks`, disjoint slices |
 | Network, one per context that uses it | libcurl's handles. Written in C (`native/tls`) | A queue of `nt.net.Event`, bounded so that a fast download waits for the page |
 
@@ -528,10 +559,57 @@ instead of corrupting memory.
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
-| Assembly | `native/asm`, arm64, C calling convention. Each routine has a Blood version that tests compare it with, and a benchmark that justifies it |
+| Assembly | `native/asm`, C calling convention. The next section says what stands beside it |
 
 **Where assembly may pay:** scanning HTML and CSS bytes, comparing images, PNG filters, and pixel
 format conversion. Try Blood's `std.simd` first. V8 and Skia already carry their own.
+
+### What if the next machine isn't a Mac?
+
+Today we ship for one machine, an arm64 Mac, and tune only for it. Other chips and systems come later.
+How do we use everything the M1 has, without having to take the engine apart then?
+
+The expensive part of a port is never the assembly. It is the assumption nobody wrote down: a loop that
+needs a cache line of 128 bytes, or a folder name in the middle of the layout code. So we don't write
+less for the Mac. We keep it where one can find it:
+
+```mermaid
+flowchart TB
+  E["engine, agent: pure Blood, no system and no chip"] --> S["a small service or C header"]
+  S --> F["the fast one: VideoToolbox, arm64 assembly"]
+  S --> P["the portable one: Blood or plain C"]
+  T["one test"] -. "same input, same result" .-> F
+  T -.-> P
+```
+
+The portable version has three uses, which is why it isn't wasted work. It says what is correct, it lets
+Linux test everything above it, and it is the first version on the next machine.
+
+| What depends on the machine | The interface | On the Mac | The portable one | What must be equal |
+|---|---|---|---|---|
+| Assembly | `native/asm/nt_asm.h` | arm64 | plain C | Every byte |
+| SIMD | `std.simd`, up to 32 bytes wide | NEON, by the compiler | A loop over single values | Every byte |
+| Raster | `nt.paint.Raster` | Skia on the CPU | The same. `Raster.Plain` only fills rectangles, for tests | Every pixel, also from a GPU that joins later |
+| Video | `nt.capture.VideoEncoder` | VideoToolbox | `VideoEncoder.Plain`, which doesn't compress | Size, times and number of frames. Lossy pictures differ |
+| HTTP and TLS | `nt.net.Fetcher` | The system's libcurl | The system's libcurl | What the page gets |
+| Installed fonts | The font calls in `nt_sk.h` | CoreText | fontconfig and FreeType | Only the rules. The fonts are others |
+| Sandbox, key store, folders | `native/guard` | Seatbelt, Keychain | None, and a key in a file | Nothing. It must say what is missing |
+
+**The machine is chosen when we build**, by `Link` in `package.blood`, `@target(os: ...)`,
+`std.os.target()`, or `#if` in C, since Blood tells systems apart but not chips. So the M1 pays nothing: no
+table of functions, no question in a loop. The price is one build for each kind of machine. If one build
+must ever serve chips with different instructions, as x86-64 may need, choose once at the start, and per
+call of a whole buffer.
+
+Three things look like machine details and need care:
+
+- **What pages can see.** The user agent, default fonts and the weight of text are the Mac's on every
+  machine today, because Chromium on the Mac is the reference. On another system Chromium itself looks
+  different. So these belong in tables with one column for each system, not in conditions.
+- **Floating point.** An arm64 compiler likes to join a product and a sum into one step, which rounds
+  once instead of twice. `native/deps/build.sh` switches that off for C++, since one bit can move a pixel.
+- **What we do rely on.** 64-bit addresses, little-endian numbers and threads. The page size, the size of
+  a cache line and unused bits of addresses are not on this list.
 
 ## 7. Correctness
 
@@ -570,3 +648,5 @@ Ask these in order. They settle most arguments.
    hover is slow, because agents mostly make small changes to a loaded page.
 5. **What will an agent see when this is missing?** A ledger entry is acceptable. A wrong pixel
    without one is not.
+6. **Would I have to look for this on another machine?** If it is only true on a Mac, it belongs behind
+   an interface in `native/`, with a portable version beside it.

@@ -5,8 +5,10 @@
 /// such as an inserted script, runs in [[settle]] after the page is back.
 namespace nt.script
 
-/// What the C++ side carries for one page: handles, so that nested calls can claim them in turn.
+/// What the C++ side carries for one page, and gives back with each call from its scripts: handles, so
+/// that nested calls can claim them in turn.
 @derive(Copy, Eq, Show)
+@repr(C)
 pub struct Host {
     pub page: nt.page.Handle
     /// [[Objects]], in `std.hot`.
@@ -19,51 +21,36 @@ pub struct Host {
     pub group: u32
 }
 
-/// The pages that share a JavaScript runtime. `raw` can travel through C, so that the function that
-/// V8 calls finds the page of a call again.
+/// What the pages that share a JavaScript runtime have in common. `raw` can travel through C, to the
+/// function that V8 calls.
 @derive(Copy, Eq, Show)
 pub struct Hosts { pub raw: u64 }
 
-/// One entry per group. A page that changes its document has no host for a moment.
-@derive(Copy)
-priv enum HostEntry { Free, Reserved, Open { host: Host } }
-
-priv struct HostsSlot { entries: Vec<HostEntry>, fetcher: u64 }
+/// `taken` says which group numbers are in use.
+priv struct HostsSlot { taken: Vec<bool>, fetcher: (u64, u32) }
 
 priv const HOSTS_KEY: std.hot.BoxKey<HostsSlot> = std.hot.box_key<HostsSlot>()
 
-pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new(HostsSlot { entries: [], fetcher: 0 }) } }
+pub fn Hosts.open() -> Hosts { Hosts { raw: std.hot.box_new_shared(HostsSlot { taken: [], fetcher: (0, 0) }) } }
 pub fn Hosts.close(s: Hosts) { let _ = std.hot.try_box_drop<HostsSlot>(s.raw) }
 
 /// The lowest free group number, which a page keeps through all its documents.
 pub fn Hosts.reserve(s: Hosts) -> u32 {
-    let at = with_hosts(s) { mut all =>
+    let at = with_slot(s) { mut all =>
         let at = 0
-        while at < all.len() && !(all[at] is .Free) { at += 1 }
-        if at == all.len() { all.push(.Reserved) } else { all[at] = .Reserved }
+        while at < all.taken.len() && all.taken[at] { at += 1 }
+        if at == all.taken.len() { all.taken.push(true) } else { all.taken[at] = true }
         at.to_u32()
     }
     at ?? 0
 }
 /// Keeps what [[nt.net.Fetcher.token]] says, for calls from JavaScript that wait for the network.
-pub fn Hosts.set_fetcher(s: Hosts, token: u64) { let _ = with_slot(s, { mut all => all.fetcher = token }) }
-pub fn Hosts.fetcher(s: Hosts) -> u64 { with_slot(s, { mut all => all.fetcher }) ?? 0 }
+pub fn Hosts.set_fetcher(s: Hosts, token: (u64, u32)) { let _ = with_slot(s, { mut all => all.fetcher = token }) }
+pub fn Hosts.fetcher(s: Hosts) -> (u64, u32) { with_slot(s, { mut all => all.fetcher }) ?? (0, 0) }
 /// Close the page's host first.
-pub fn Hosts.release(s: Hosts, group: u32) { s.set(group, .Free) }
-
-pub fn Hosts.find(s: Hosts, group: u32) -> Option<Host> {
+pub fn Hosts.release(s: Hosts, group: u32) {
     let at = group.to_u64()
-    let entry = with_hosts(s, { mut all => if at < all.len() { all[at] } else { HostEntry.Free } }) ?? .Free
-    match entry { .Open { host } => .Some(host), _ => .None }
-}
-
-fn Hosts.set(s: Hosts, group: u32, entry: HostEntry) {
-    let at = group.to_u64()
-    let _ = with_hosts(s) { mut all => if at < all.len() { all[at] = entry } }
-}
-
-priv fn with_hosts<R>(s: Hosts, f: (mut Vec<HostEntry>) -> R from { f }) -> Option<R> {
-    with_slot(s, { mut all => f(mut all.entries) })
+    let _ = with_slot(s) { mut all => if at < all.taken.len() { all.taken[at] = false } }
 }
 
 priv fn with_slot<R>(s: Hosts, f: (mut HostsSlot) -> R from { f }) -> Option<R> {
@@ -121,24 +108,25 @@ pub fn connected_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.
     if !let_focus_go(c, args) { return }
     let impact = Impact.Nothing
     let pieces: u64 = 0
-    let changed = c.host.page.with() { mut p =>
+    let has_more = c.host.page.with() { mut p =>
         let was = before(p)
         pieces = p.pieces()
-        let changed = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else { dom_call(mut p, c, args, text) }
+        let has_more = if c.op == ATTACH_SHADOW { attach_shadow(mut p, c, flags) } else { dom_call(mut p, c, args, text) }
         impact = was.impact(p)
-        changed
+        // What is left can run scripts that change the tree.
+        if !has_more { Js.lend_tree(p.doc) }
+        has_more
     }
     blame(c.host, impact, pieces, arg_text(args, 0, text))
-    match changed {
+    match has_more {
         .Some(true) => settle(c)
         .Some(false) => {}
         .None => Js.throw_dom("InvalidStateError", "The page is busy or closed.")
     }
 }
 
-/// Runs one DOM operation and says whether it changed the document.
+/// Runs one DOM operation and says whether it left something to do once the page is back.
 priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> bool needs { Js, nt.text.Shaper, nt.paint.Raster } {
-    let before = p.doc.version()
     let queued = p.now.len()
     if c.op & REFLECTED != 0 { reflect_call(mut p, c, args, text) }
     else if c.op & ~SETS >= CANVAS_OPS && c.op & ~SETS < CANVAS_OPS_END { canvas_call(mut p, c, args, text) }
@@ -160,9 +148,8 @@ priv fn dom_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) -> b
             _ => Js.throw_type("Illegal invocation")
         }
     }
-    let changed = p.doc.version() != before
-    if changed { p.settle() }
-    changed || p.now.len() > queued
+    p.settle()
+    p.now.len() > queued || !p.mutations.is_empty()
 }
 
 /// The `SHADOW_*` flags of `attachShadow({mode, ...})`, or `None` after throwing. Runs JavaScript.

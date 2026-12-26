@@ -88,3 +88,16 @@ merge() {
   done
   return 1
 }
+
+# The pull request that goes before all others: the open one that got the label "first" before any
+# other. While its tests still run, nothing lands, so that nothing can get in its way. This ends after an
+# hour or when Linux fails on it, so that nobody waits for a pull request that can't land.
+goes_first() {
+  local n at sha
+  for n in $(gh api "$api/issues?labels=first&state=open&per_page=100" -q '.[] | select(.pull_request) | .number'); do
+    at=$(gh api --paginate "$api/issues/$n/events?per_page=100" -q '.[] | select(.event == "labeled" and .label.name == "first") | .created_at' | tail -1)
+    if [[ "$at" < "$(date -u -d '1 hour ago' +%FT%TZ 2> /dev/null || date -u -v-1H +%FT%TZ)" ]]; then continue; fi
+    sha=$(gh api "$api/pulls/$n" -q .head.sha)
+    if [ "$(linux_state "$sha")" != red ]; then printf '%s\t%s\n' "$at" "$n"; fi
+  done | sort | head -1 | cut -f2
+}
