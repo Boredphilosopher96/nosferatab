@@ -85,7 +85,7 @@ class Buffers final : public v8::ArrayBuffer::Allocator {
   }
 
  private:
-  // The most that V8's allocator gives at once, which is Chromium's limit as well, and the most for all pages.
+  // The most that V8's allocator gives at once, and the most for all pages. Chromium gives 8 GB and more.
   static constexpr size_t kMostAtOnce = (size_t(1) << 31) - (size_t(1) << 21), kMost = size_t(4) << 30;
   // V8 can't go on without these, such as the bytes of a small array that move out of its heap.
   static constexpr size_t kSmall = 64 << 10;

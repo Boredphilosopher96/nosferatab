@@ -45,19 +45,20 @@ void stop_here(v8::Isolate *iso, void *data) {
 void stop_full(v8::Isolate *iso, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   if (rt->watch.stopped || !rt->watch.depth) return;
-  // V8 also asks when a buffer outside of its heap was too large, which is a RangeError and no reason to stop.
-  v8::HeapStatistics now;
-  iso->GetHeapStatistics(&now);
-  if (now.used_heap_size() < rt->watch.most / 4 * 3) return;
   rt->watch.stopped = true;
   nt_report_stop(rt, 0, "script needed more memory than a page can have and was stopped");
   iso->TerminateExecution();
 }
 // V8 ends the process when a heap is full. It asks here first, inside a collection, where no script can
 // be stopped yet, so the heap gets an eighth more to reach the point where it can.
+//
+// It also asks when a buffer was refused, which is outside of the heap. The script gets an error for that and
+// goes on. Nothing in the heap is larger than 1 GB, so with more than that to spare it isn't full.
 size_t near_limit(void *data, size_t now, size_t first) {
   auto *rt = static_cast<nt_v8_rt *>(data);
-  rt->watch.most = first;
+  v8::HeapStatistics heap;
+  rt->iso->GetHeapStatistics(&heap);
+  if (heap.used_heap_size() + (size_t(5) << 28) < now) return now;
   rt->iso->RequestInterrupt(stop_full, rt);
   return std::min(now + first / 8, std::max(now, size_t(15) << 28));
 }
