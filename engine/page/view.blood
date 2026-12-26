@@ -1,0 +1,426 @@
+/// View transitions: which elements take part, their pictures, and where the groups are. After Blink's
+/// `view_transition_style_tracker.cc`. `nt.script` says when each step comes. The boxes and their styles are made in
+/// `nt.style` and `nt.layout`, and `nt.paint` draws the pictures.
+namespace nt.page
+
+pub struct Views {
+    priv all: Vec<Showing>
+    /// Styles or boxes have changed since [[follow_views]].
+    priv due: bool
+    /// Numbers for elements that ask for a name of their own.
+    priv token: u32
+}
+
+pub fn Views.new() -> Views { Views { all: [], due: false, token: 0 } }
+
+/// A transition whose old state has been captured.
+priv struct Showing {
+    host: nt.base.NodeRef
+    groups: Vec<Taking>
+    /// The size of the window, and its scale, when that was.
+    size: (f64, f64)
+    dpr: f32
+    /// The new state shows.
+    is_started: bool
+    /// Something about an element changed that ends the transition.
+    has_failed: bool
+}
+
+/// What takes part under one name.
+priv struct Taking {
+    name: str
+    classes: Vec<str>
+    around: Option<u32>
+    /// The element that is captured now, or none.
+    live: Option<nt.base.NodeRef>
+    /// How it looked before.
+    old: Option<Pose>
+    now: Option<Pose>
+    image: Option<nt.base.ImageId>
+    clips: (bool, bool)
+}
+
+/// ElementData in Blink.
+@derive(Eq)
+priv struct Pose {
+    matrix: nt.paint.Matrix
+    /// Width and height of the border box, and the edges of the ink from its corner.
+    box: [f32; 6]
+    border: (f64, f64)
+    /// Declarations of the group, those of them that move, and those of `::view-transition-group-children()`.
+    group: str
+    moving: str
+    inner: str
+}
+
+priv const CAPTURED: [u16; 5] = [nt.css.prop.BACKDROP_FILTER, nt.css.prop.COLOR_SCHEME, nt.css.prop.MIX_BLEND_MODE, nt.css.prop.TEXT_ORIENTATION, nt.css.prop.WRITING_MODE]
+priv const CAPTURED_INSIDE: [u16; 12] = [
+    nt.css.prop.BORDER_TOP_LEFT_RADIUS, nt.css.prop.BORDER_TOP_RIGHT_RADIUS, nt.css.prop.BORDER_BOTTOM_LEFT_RADIUS, nt.css.prop.BORDER_BOTTOM_RIGHT_RADIUS
+    nt.css.prop.BORDER_TOP_WIDTH, nt.css.prop.BORDER_RIGHT_WIDTH, nt.css.prop.BORDER_BOTTOM_WIDTH, nt.css.prop.BORDER_LEFT_WIDTH
+    nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE, nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE
+]
+
+/// Lets `:active-view-transition` match on `host`, with these types, until [[Page.leave_view]].
+pub fn Page.name_view(mut p: Page, host: nt.base.NodeId, list: str) {
+    let types: Vec<str> = [l.trim() for l in list.split(",") if !l.is_empty()]
+    if p.states.transition_of(host) is .Some(i) {
+        if p.states.transitions[i].types == types { return }
+        p.states.transitions[i].types = move types
+    } else { p.states.transitions.push(nt.css.Transition { host, types: move types }) }
+    p.invalidate(.Style)
+}
+
+/// Captures what takes part in a transition of `host` as it is now. Answers with what is wrong, or with nothing.
+pub fn Page.capture_view(mut p: Page, host: nt.base.NodeId, trees: [nt.base.NodeId]) -> str needs { nt.paint.Raster, nt.text.Shaper } {
+    p.draw_canvases()
+    p.send_images()
+    p.bring_to(.Paint)
+    let _ = p.drop_view(host)
+    let map = p.view_map()
+    let found = match p.names_of_view(map, host, trees) { .Ok(v) => v, .Err(why) => { p.input.hits = .Some(move map); return why } }
+    let window = p.window_px()
+    let v = Showing { host: p.doc.handle(host), groups: [], size: (window.w.to_f64(), window.h.to_f64()), dpr: p.options.viewport.dpr, is_started: false, has_failed: false }
+    let nodes: Vec<nt.base.NodeId> = []
+    let inks: Vec<nt.paint.RectF> = []
+    for f in found {
+        let .Some((look, ink)) = p.look_of(mut map, f.node, window) else { p.input.hits = .Some(move map); return "no box" }
+        nodes.push(f.node)
+        inks.push(ink)
+        v.groups.push(Taking { clips: p.clips_of(host, f.node), name: f.name.clone(), classes: f.classes.clone(), around: f.around, live: .None, old: .Some(look), now: .None, image: .None })
+    }
+    if !nodes.is_empty() {
+        let lists = nt.paint.paint_elements(p.doc, p.names, p.states, mut p.styles, p.images, mut p.files, p.fragments, p.options.viewport, p.emulated.ground, mut map, mut p.display.insets, mut p.ledger, nodes)
+        let dpr = p.options.viewport.dpr
+        for i in 0..std.num.min(lists.len(), v.groups.len()) {
+            let at = nt.paint.Tile {
+                x: (inks[i].x * dpr).floor().to_i32(), y: (inks[i].y * dpr).floor().to_i32()
+                w: (inks[i].w * dpr).ceil().to_i32(), h: (inks[i].h * dpr).ceil().to_i32(), scale: dpr
+            }
+            if at.w <= 0 || at.h <= 0 { continue }
+            let id = nt.paint.Raster.keep_picture(lists[i].view_of(), at)
+            if id != nt.canvas.NO_IMAGE { v.groups[i].image = .Some(id) }
+        }
+    }
+    // Painting has used it up.
+    p.views.all.push(move v)
+    p.invalidate(.Paint)
+    ""
+}
+
+/// Shows the pictures of the old state and the new state. Answers with what is wrong, or with nothing.
+pub fn Page.start_view(mut p: Page, host: nt.base.NodeId, trees: [nt.base.NodeId]) -> str needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(at) = p.view_of(host) else { return "not captured" }
+    if !p.fits_view(at) { return "the window has another size" }
+    let map = p.view_map()
+    let found = match p.names_of_view(map, host, trees) { .Ok(v) => v, .Err(why) => { p.input.hits = .Some(move map); return why } }
+    p.input.hits = .Some(move map)
+    // By place in `found`, the group.
+    let rows: Vec<u32> = []
+    for f in found {
+        let i = p.views.all[at].groups.find_index({ g => g.name == f.name }) ?? {
+            p.views.all[at].groups.push(Taking { name: f.name.clone(), classes: [], around: .None, live: .None, old: .None, now: .None, image: .None, clips: (false, false) })
+            p.views.all[at].groups.len() - 1
+        }
+        rows.push(i.to_u32())
+        let clips = p.clips_of(host, f.node)
+        let live = p.doc.handle(f.node)
+        let g = p.views.all[at].groups[i].clips
+        p.views.all[at].groups[i].clips = (clips.0 || g.0, clips.1 || g.1)
+        p.views.all[at].groups[i].classes = f.classes.clone()
+        p.views.all[at].groups[i].around = if f.around is .Some(k) { .Some(rows[k.to_u64()]) } else { .None }
+        p.views.all[at].groups[i].live = .Some(live)
+    }
+    // Groups of the old state can lie around those of the new one the other way.
+    for i in 0..p.views.all[at].groups.len() {
+        let up = p.views.all[at].groups[i].around
+        let steps: u64 = 0
+        while up is .Some(k) && steps <= p.views.all[at].groups.len() {
+            if k.to_u64() == i { p.views.all[at].groups[i].around = .None; break }
+            up = p.views.all[at].groups[k.to_u64()].around
+            steps += 1
+        }
+    }
+    p.views.all[at].is_started = true
+    let _ = p.measure_view(at)
+    if p.views.all[at].has_failed { return "no box" }
+    let tree = nt.style.ViewTree { host, groups: p.view_groups(at) }
+    p.styles.start_view(p.doc, mut p.names, move tree)
+    p.invalidate(.Style)
+    ""
+}
+
+/// What became of the transition of `host`.
+@derive(Copy, Eq, Show)
+pub enum ViewState { Gone, Failed, Moves, Ended }
+
+/// `Ended` once none of its animations runs or is paused.
+pub fn Page.view_state(mut p: Page, host: nt.base.NodeId) -> ViewState needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let .Some(at) = p.view_of(host) else { return .Gone }
+    if p.views.all[at].has_failed || !p.fits_view(at) { return .Failed }
+    if !p.views.all[at].is_started || p.styles.view_moves(host) { .Moves } else { .Ended }
+}
+
+/// Ends the transition of `host`, if there is one.
+pub fn Page.leave_view(mut p: Page, host: nt.base.NodeId) {
+    let was_named = p.states.transition_of(host)
+    if was_named is .Some(i) { let _ = p.states.transitions.try_remove(i) }
+    if p.drop_view(host) || was_named.is_some() { p.invalidate(.Style) }
+}
+
+priv fn Page.drop_view(mut p: Page, host: nt.base.NodeId) -> bool {
+    let .Some(at) = p.view_of(host) else { return false }
+    let .Some(v) = p.views.all.try_remove(at) else { return false }
+    for g in v.groups { if g.image is .Some(id) { p.canvases.old.push(id) } }
+    let _ = p.styles.end_view(p.doc, host)
+    p.fragments.changes.all()
+    true
+}
+
+priv fn Page.view_of(p: Page, host: nt.base.NodeId) -> Option<u64> { p.views.all.find_index({ v => v.host.node == host }) }
+
+/// Whether a transition holds the page still for this script callback.
+pub fn Page.shows_view(p: Page) -> bool { p.views.all.any({ v => v.is_started }) }
+
+priv fn Page.view_map(mut p: Page) -> nt.paint.HitMap { std.mem.replace(mut p.input.hits, .None) ?? nt.paint.HitMap.new(p.svg_page(), p.styles, p.fragments) }
+
+/// The part of the page that the window shows. ViewTransitionStyleTracker::GetSnapshotRootSize.
+priv fn Page.window_px(p: Page) -> nt.base.Rect {
+    let at = p.fragments.window()
+    let size = p.options.viewport.size
+    nt.base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }
+}
+
+/// SnapshotRootDidChangeSize allows one px.
+priv fn Page.fits_view(p: Page, at: u64) -> bool {
+    let now = p.window_px()
+    let was = p.views.all[at].size
+    std.f64.abs(now.w.to_f64() - was.0) <= 1.0 && std.f64.abs(now.h.to_f64() - was.1) <= 1.0 && p.options.viewport.dpr == p.views.all[at].dpr
+}
+
+priv struct Found { node: nt.base.NodeId, name: str, classes: Vec<str>, around: Option<u32> }
+
+/// FlattenAndVerifyElements. `trees` are the shadow roots whose elements take part too.
+priv fn Page.names_of_view(mut p: Page, map: nt.paint.HitMap, host: nt.base.NodeId, trees: [nt.base.NodeId]) -> Result<Vec<Found>, str> {
+    let out: Vec<Found> = []
+    let all = map.view_names(p.doc, p.styles, p.fragments, host)
+    // By place in `all`, the place in `out`.
+    let rows: Vec<Option<u32>> = []
+    let seen = std.SecureMap.with_key<str, bool>(p.key)
+    for n in all {
+        let root = p.doc.tree_root(n.node)
+        if root != nt.dom.ROOT && !trees.any({ t => t == root }) { rows.push(.None); continue }
+        let id = p.doc.attr(n.node, nt.base.names.ID) ?? ""
+        let is_own = !id.is_empty() && root == nt.dom.ROOT && n.name == "auto"
+        let name = if n.name is "auto" | "match-element" {
+            if is_own { "-ua-auto-id-$id" } else {
+                let h = p.doc.handle(n.node)
+                "-ua-auto-${h.node.raw}-${h.generation}"
+            }
+        } else { n.name.clone() }
+        if seen.contains(name) { return .Err("Unexpected duplicate view-transition-name: $name") }
+        seen.insert(name.clone(), true)
+        // Those that don't take part have no group of their own.
+        let up = n.around
+        while up is .Some(k) && rows[k].is_none() { up = all[k].around }
+        rows.push(.Some(out.len().to_u32()))
+        out.push(Found { node: n.node, name: move name, classes: p.view_classes(n.node), around: if up is .Some(k) { rows[k] } else { .None } })
+    }
+    .Ok(out)
+}
+
+priv fn Page.view_classes(p: Page, node: nt.base.NodeId) -> Vec<str> {
+    let id = p.styles.of(node)
+    if p.styles.style(id).rare == 0 { return [] }
+    match p.styles.rare_of(id).get(nt.css.prop.VIEW_TRANSITION_CLASS) {
+        .Some(.List { items, .. }) => {
+            let out: Vec<str> = []
+            for i in items { match i { .Ident(n) => out.push(n.clone()), .Kw(k) => out.push(k.name()), _ => {} } }
+            out
+        }
+        .Some(_) => if nt.paint.word_of(p.styles, id, nt.css.prop.VIEW_TRANSITION_CLASS) is .Some(n) { [n] } else { [] }
+        .None => []
+    }
+}
+
+/// UpdateScopeOverflowClip.
+priv fn Page.clips_of(p: Page, host: nt.base.NodeId, node: nt.base.NodeId) -> (bool, bool) {
+    if node != host || p.doc.node(node).parent == nt.dom.ROOT { return (false, false) }
+    let id = p.styles.of(node)
+    let holds = p.styles.box_containment(id) & nt.style.CONTAINS_PAINT != 0
+    let b = p.styles.box_of(id)
+    (holds || b.overflow_x != .Visible, holds || b.overflow_y != .Visible)
+}
+
+/// ComputeLiveElementGeometry, and the styles that the group takes over.
+priv fn Page.look_of(p: Page, mut map: nt.paint.HitMap, node: nt.base.NodeId, window: nt.base.Rect) -> Option<(Pose, nt.paint.RectF)> {
+    let seen = map.view_place(p.doc, p.styles, p.fragments, node, window)?
+    let id = p.styles.of(node)
+    let group = ""
+    let moving = ""
+    let inner = ""
+    p.push_captured(id, CAPTURED, mut group)
+    p.push_captured(id, CAPTURED[0..1], mut moving)
+    p.push_captured(id, CAPTURED_INSIDE, mut inner)
+    let b = p.styles.border_of(id)
+    let s = seen.shot
+    .Some((Pose { matrix: seen.matrix, box: [s.w, s.h, s.x, s.y, s.right, s.bottom], border: (b.left.width.to_f64(), b.top.width.to_f64()), group, moving, inner }, seen.ink))
+}
+
+priv fn Page.push_captured(p: Page, id: nt.base.StyleId, all: [u16], mut out: str) {
+    for raw in all {
+        let q = nt.css.PropId { raw }
+        out.push(q.name())
+        out.push(":")
+        p.styles.write_computed(id, q, mut out)
+        out.push(";")
+    }
+}
+
+/// Finds out where the elements are now, and whether anything about them changed. RunPostPrePaintSteps.
+priv fn Page.measure_view(mut p: Page, at: u64) -> bool {
+    let window = p.window_px()
+    let map = p.view_map()
+    let changed = false
+    for i in 0..p.views.all[at].groups.len() {
+        let .Some(live) = p.views.all[at].groups[i].live else {
+            changed = p.keep_inside(at, i) || changed
+            continue
+        }
+        let there = p.doc.resolve(live)
+        let look: Option<(Pose, nt.paint.RectF)> = if there is .Some(n) { p.look_of(mut map, n, window) } else { .None }
+        let .Some((now, _)) = look else {
+            p.views.all[at].has_failed = true
+            break
+        }
+        if p.views.all[at].groups[i].now is .Some(had) && had == now { continue }
+        p.views.all[at].groups[i].now = .Some(now)
+        changed = true
+    }
+    p.input.hits = .Some(move map)
+    changed
+}
+
+/// An element that is gone keeps its place in the group around it. RemapSnapshotMatrixToNewParentSpace.
+priv fn Page.keep_inside(mut p: Page, at: u64, i: u64) -> bool {
+    let .Some(up) = p.views.all[at].groups[i].around else { return false }
+    let g = p.views.all[at].groups[up.to_u64()]
+    let (.Some(was), .Some(now)) = (g.old, g.now) else { return false }
+    let .Some(back) = was.matrix.inverse() else { return false }
+    let .Some(own) = p.views.all[at].groups[i].old else { return false }
+    let matrix = now.matrix.then(back).then(own.matrix)
+    let next = Pose { matrix, group: own.group.clone(), moving: own.moving.clone(), inner: own.inner.clone(), ..own }
+    if p.views.all[at].groups[i].now is .Some(had) && had == next { return false }
+    p.views.all[at].groups[i].now = .Some(next)
+    true
+}
+
+/// Moves the groups of all transitions to where their elements are. Answers whether styles have to be made again.
+fn follow_views(mut p: Page) -> bool {
+    p.views.due = false
+    let changed = false
+    for at in 0..p.views.all.len() {
+        if !p.views.all[at].is_started || p.views.all[at].has_failed { continue }
+        p.fragments.changes.all()
+        if !p.measure_view(at) || p.views.all[at].has_failed { continue }
+        let host = p.views.all[at].host.node
+        let groups = p.view_groups(at)
+        if p.styles.change_view(p.doc, host, move groups) { p.invalidate(.Layout) }
+        changed = true
+    }
+    if changed { p.invalidate(.Style) }
+    changed
+}
+
+/// AddContainerStyles, AddKeyframes and AddGroupChildrenKeyframes in Blink's view_transition_style_builder.cc.
+priv fn Page.view_groups(p: Page, at: u64) -> Vec<nt.style.ViewGroup> {
+    let all = p.views.all[at].groups
+    let out: Vec<nt.style.ViewGroup> = []
+    for i in 0..all.len() {
+        let g = all[i]
+        let place = ""
+        let frames = ""
+        let inner = ""
+        let inner_frames = ""
+        let holds = all.any({ o => o.around == .Some(i.to_u32()) })
+        let own: Option<view Pose> = if g.now is .Some(n) { .Some(n) } else if g.old is .Some(o) { .Some(o) } else { .None }
+        if own is .Some(look) {
+            let around: Option<nt.paint.Matrix> = if g.around is .Some(k) {
+                let o = all[k.to_u64()]
+                if o.now is .Some(n) { .Some(inside_of(n)) } else if o.old is .Some(w) { .Some(inside_of(w)) } else { .None }
+            } else { .None }
+            push_place(mut place, look, around)
+            place.push(look.group)
+            if holds {
+                inner.push(look.inner)
+                if g.clips.0 { inner.push("overflow-x:clip;") }
+                if g.clips.1 { inner.push("overflow-y:clip;") }
+            }
+        }
+        if g.old is .Some(old) {
+            if g.live.is_some() {
+                let around: Option<nt.paint.Matrix> = if g.around is .Some(k) && all[k.to_u64()].old is .Some(w) { .Some(inside_of(w)) } else { .None }
+                frames.push("{from{")
+                push_place(mut frames, old, around)
+                frames.push(old.moving)
+                frames.push("}}")
+            }
+            if holds { inner_frames = "{from{${old.inner}}}" }
+        }
+        let made = nt.style.ViewGroup.new(g.name.clone(), g.classes.clone(), g.around)
+        if g.old is .Some(o) { made.old = .Some(shot_of(o)) }
+        if g.live is .Some(r) && g.now is .Some(n) {
+            made.new = .Some(shot_of(n))
+            made.live = r.node
+        }
+        made.image = g.image
+        made.place = move place
+        made.frames = move frames
+        made.inner = move inner
+        made.inner_frames = move inner_frames
+        out.push(move made)
+    }
+    out
+}
+
+priv fn shot_of(l: Pose) -> nt.style.ViewShot { nt.style.ViewShot { w: l.box[0], h: l.box[1], x: l.box[2], y: l.box[3], right: l.box[4], bottom: l.box[5] } }
+
+priv fn inside_of(l: Pose) -> nt.paint.Matrix { l.matrix.then(moved(l.border.0, l.border.1)) }
+
+priv fn moved(x: f64, y: f64) -> nt.paint.Matrix { nt.paint.Matrix { m: [1.0, 0.0, x, 0.0, 1.0, y, 0.0, 0.0, 1.0] } }
+
+/// Size and transform of a group, whose origin is its middle. ComputeRelativeTransformWithCenterOrigin.
+priv fn push_place(mut out: str, l: Pose, around: Option<nt.paint.Matrix>) {
+    let m = l.matrix
+    if around is .Some(up) && up.inverse() is .Some(back) { m = back.then(m) }
+    let (x, y) = (l.box[0].to_f64() / 2.0, l.box[1].to_f64() / 2.0)
+    m = moved(-x, -y).then(m).then(moved(x, y))
+    out.push("width:")
+    push_thousandths(mut out, l.box[0].to_f64())
+    out.push("px;height:")
+    push_thousandths(mut out, l.box[1].to_f64())
+    out.push("px;transform:")
+    let is_flat = m.is_affine()
+    out.push(if is_flat { "matrix(" } else { "matrix3d(" })
+    let first = true
+    for c in 0..4u64 {
+        if is_flat && c == 2 { continue }
+        for r in 0..4u64 {
+            if is_flat && r >= 2 { break }
+            if !first { out.push(",") }
+            first = false
+            nt.css.push_g6(mut out, if c == 2 || r == 2 { if c == r { 1.0 } else { 0.0 } } else { m.m[(if r == 3 { 2 } else { r }) * 3 + if c == 3 { 2 } else { c }] })
+        }
+    }
+    out.push(");")
+}
+
+/// `%.3f` of a length.
+priv fn push_thousandths(mut out: str, v: f64) {
+    let all = (v * 1000.0).round().to_i64()
+    std.text.push_i64(mut out, all / 1000)
+    let rest = std.num.max(all % 1000, 0)
+    out.push(if rest < 10 { ".00" } else if rest < 100 { ".0" } else { "." })
+    std.text.push_i64(mut out, rest)
+}

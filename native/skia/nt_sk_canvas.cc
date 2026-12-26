@@ -729,6 +729,20 @@ uint32_t nt_sk_canvas_copy(uint32_t id) {
   c->still = std::move(now);
   return add(std::move(c));
 }
+uint32_t nt_sk_canvas_picture(const uint8_t *list, size_t len, const nt_sk_tile *tile) {
+  if (tile->w <= 0 || tile->h <= 0 || tile->w > 1 << 14 || tile->h > 1 << 14) return 0;
+  SkBitmap px;
+  if (!px.tryAllocPixels(SkImageInfo::Make(tile->w, tile->h, kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB()))) return 0;
+  px.eraseColor(SK_ColorTRANSPARENT);
+  nt_sk_grid whole{};
+  if (!nt_sk_replay(list, len, tile, 0, &whole, static_cast<uint8_t *>(px.getPixels()), px.computeByteSize(), uint32_t(px.rowBytes()))) return 0;
+  px.setImmutable();
+  auto c = std::make_shared<Canvas>();
+  auto now = px.asImage();
+  if (!now || !bytes().share(*now)) return 0;
+  c->still = std::move(now);
+  return add(std::move(c));
+}
 void nt_sk_canvas_close(uint32_t id) {
   std::shared_ptr<Canvas> last;  // freed after the lock
   std::lock_guard l(canvases().lock);
