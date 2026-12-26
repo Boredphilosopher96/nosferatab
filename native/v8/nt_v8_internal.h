@@ -370,6 +370,7 @@ struct nt_v8_rt {
   std::deque<nt_v8_collection> collections;  // not taken yet, with times of steady_ns
   nt_v8_collection collecting = {};
   bool dropped_much = false;  // since the last nt_v8_give_back
+  bool has_pool = false;  // a collection since the last nt_v8_empty_pool
   Waiting waiting;
 };
 void nt_send_waiting(nt_v8_rt *);

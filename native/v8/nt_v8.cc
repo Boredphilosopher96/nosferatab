@@ -15,6 +15,9 @@
 #endif
 #include <unistd.h>
 
+// From native/deps/v8/patches/release-pool.patch.
+namespace v8 { void ReleasePooledMemoryInBackground(Isolate *); }
+
 extern "C" {
 v8::Platform *v8__Platform__NewUnprotectedDefaultPlatform(int workers, bool idle_tasks);
 bool v8__Platform__PumpMessageLoop(v8::Platform *, v8::Isolate *, bool wait);
@@ -3032,6 +3035,7 @@ static void collection_ends(v8::Isolate *iso, v8::GCType, v8::GCCallbackFlags, v
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting.after = used_bytes(iso);
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
+  rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
   rt->collecting.ended = steady_ns();
   rt->collections.push_back(rt->collecting);
@@ -3070,7 +3074,9 @@ void nt_wake(nt_v8_rt *rt) {
   // Nothing goes straight to the old generation because its like lived long before. An app's data does
   // until the next update. Once old, dead rows keep the new ones that they point to, and those get old
   // too. V8 has dropped this by 16.1, so the flag goes at that pin.
-  static const char flags[] = "--min-semi-space-size=4 --no-allocation-site-pretenuring";
+  // Pages that a collection empties go back to the system after 2 to 4 s, not 8 to 16. A busy page
+  // collects every few seconds and would hold as many empty pages as full ones. See also nt_v8_empty_pool.
+  static const char flags[] = "--min-semi-space-size=4 --no-allocation-site-pretenuring --memory-pool-timeout=2";
   nt_v8_init(reinterpret_cast<const uint8_t *>(flags), sizeof flags - 1, 0);
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = g_allocator;
@@ -3180,6 +3186,9 @@ void nt_v8_tidy(nt_v8_rt *rt) {
   v8::Isolate::Scope is(rt->iso);
   size_t now = heap_size(rt);
   if (now > 64 << 20 && now > rt->live + rt->live / 2) nt_v8_collect(rt);
+}
+void nt_v8_empty_pool(nt_v8_rt *rt) {
+  if (rt->iso && std::exchange(rt->has_pool, false)) v8::ReleasePooledMemoryInBackground(rt->iso);
 }
 void nt_v8_give_back(nt_v8_rt *rt) {
   if (!std::exchange(rt->dropped_much, false)) return;
