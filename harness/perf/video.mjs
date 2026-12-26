@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromiumFlags, fetchChromium, PIN } from '../runner/lib/chromium.mjs';
 import { tool } from './browsers.mjs';
+import { Peer } from './cdp.mjs';
 
 const { values: o } = parseArgs({ options: {
   browser: { type: 'string' }, only: { type: 'string', default: 'latency,start,memory' }, changes: { type: 'string', default: '120' },
@@ -21,19 +22,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const at = (sorted, share) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * share))];
 
 // Messages that end with `end` on two streams of a program.
-class Peer {
+class Piped extends Peer {
   constructor(cmd, args, stdio, [input, output], end) {
+    super();
     this.child = spawn(cmd, args, { stdio, cwd: dir, env: { ...process.env, PWD: dir } });
     this.exited = new Promise((r) => { this.child.on('exit', r); });
     this.input = this.child.stdio[input];
     this.input.on('error', () => {});
     this.end = end;
-    this.pending = new Map();
-    this.waiters = new Map();
-    this.nextId = 0;
-    const fail = (why) => { for (const p of this.pending.values()) p.reject(why); };
-    this.child.on('error', fail);
-    this.child.on('exit', (code) => fail(new Error(`${cmd} stopped with ${code}`)));
+    this.child.on('error', (e) => this.fail(e));
+    this.child.on('exit', (code) => this.fail(new Error(`${cmd} stopped with ${code}`)));
     let parts = [];
     this.child.stdio[output].on('data', (d) => {
       for (let i; (i = d.indexOf(end)) >= 0; d = d.subarray(i + 1)) {
@@ -43,26 +41,13 @@ class Peer {
       if (d.length) parts.push(d);
     });
   }
-  take(m) {
-    const p = m.id === undefined ? undefined : this.pending.get(m.id);
-    if (!p) { this.waiters.get(m.method)?.(m.params); return; }
-    this.pending.delete(m.id);
-    if (m.error) p.reject(new Error(`${p.method}: ${m.error.message}`)); else p.resolve(m.result);
-  }
   tell(message) { this.input.write(JSON.stringify(message) + this.end); }
-  send(method, params = {}, more = {}) {
-    const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.tell({ id, method, params, ...more });
-    });
-  }
   async stop() { this.child.kill('SIGKILL'); await this.exited; }
 }
 
 // From sending the script that changes a color until the frame that shows it is here.
 async function latency(name, cmd, args, format) {
-  const b = new Peer(cmd, [...args, '--remote-debugging-pipe'], ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], [3, 4], '\0');
+  const b = new Piped(cmd, [...args, '--remote-debugging-pipe'], ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], [3, 4], '\0');
   try {
     const { browserContextId } = await b.send('Target.createBrowserContext');
     const { targetId } = await b.send('Target.createTarget', { url: 'about:blank', browserContextId });
@@ -108,7 +93,7 @@ function changing() {
 
 // The MCP server and a function that calls its tools.
 async function agent() {
-  const b = new Peer(own, ['mcp'], ['pipe', 'pipe', 'ignore'], [0, 1], '\n');
+  const b = new Piped(own, ['mcp'], ['pipe', 'pipe', 'ignore'], [0, 1], '\n');
   await b.send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'perf', version: '1' } }, { jsonrpc: '2.0' });
   b.tell({ jsonrpc: '2.0', method: 'notifications/initialized' });
   const call = async (name, args) => {

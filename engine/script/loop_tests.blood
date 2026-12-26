@@ -36,3 +36,123 @@ test "without work the loop ends at once in virtual time" {
         close_page(h)
     }
 }
+
+/// Real time that stands still, except while a function takes some or [[order]] waits.
+priv fn real_clock(h: Host) {
+    let _ = h.realm() { mut r =>
+        r.time.stepped = false
+        r.time.origin = std.u64.MAX
+    }
+}
+
+/// Starts with function 1 as a timer after `at` ms, and answers the numbers of the functions in the order in
+/// which they ran, with the ms at which each frame began.
+priv fn turns_of(at: i32, acts: [(u32, Act)], until: u64 = 300) -> str needs { Js, FakeControl, std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    let h = open_page()
+    real_clock(h)
+    let out = ""
+    FakeControl.forget()
+    for a in acts { FakeControl.script(a.0, a.1) }
+    let first = FakeControl.make(.Function { number: 1 })
+    let _ = add_timer(h, at, false, Action { world: MAIN, function: first, args: [], source: .None })
+    while true {
+        let now = h.realm({ mut r => r.time.now }) ?? 0
+        if now >= until * MS { break }
+        let went = turn(h)
+        for line in FakeControl.take_log() {
+            if !out.is_empty() { out.push(" ") }
+            let name = line[1..line.find("(") ?? line.len()]
+            out.push(name)
+            if line.contains("(undefined;") { out.push("@${(now + MS / 2) / MS}") }
+        }
+        if went is .Wait { until: next } {
+            let .Some(at) = next else { break }
+            let _ = h.realm({ mut r => r.time.now = std.num.max(at, r.time.now) })
+        }
+    }
+    close_page(h)
+    out
+}
+
+priv fn joined_acts(a: [(u32, Act)], b: [(u32, Act)]) -> Vec<(u32, Act)> {
+    let out = [x for x in a]
+    for x in b { out.push(x) }
+    out
+}
+
+// What these expect was measured in Chromium 161 with the same steps.
+test "a frame that became due in a long task goes before the timers set after it" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        assert turns_of(1, [(1, .Frame { number: 9 }), (1, .Take { ms: 20 }), (1, .Timer { number: 2, ms: 0 }), (1, .Timer { number: 3, ms: 0 })]) == "1 9@21 2 3"
+        // Also before timers whose time came during the task, whatever their age.
+        assert turns_of(1, [(1, .Frame { number: 9 }), (1, .Timer { number: 2, ms: 2 }), (1, .Timer { number: 3, ms: 1 }), (1, .Take { ms: 20 })]) == "1 9@21 3 2"
+        // The frame is due from the beginning of the task, even if it asks at its end.
+        assert turns_of(1, [(1, .Take { ms: 20 }), (1, .Frame { number: 9 }), (1, .Timer { number: 2, ms: 0 })]) == "1 9@21 2"
+    }
+}
+
+test "timers that were in line before a frame was due go first" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let slow: Vec<(u32, Act)> = [(n, Act.Take { ms: 3 }) for n in 2u32..8]
+        // Set before the display was ready, although the task then went on past that.
+        let early: Vec<(u32, Act)> = [(1, .Frame { number: 9 }), (1, .Timer { number: 2, ms: 0 }), (1, .Timer { number: 3, ms: 0 }), (1, .Take { ms: 20 }), (1, .Timer { number: 4, ms: 0 })]
+        assert turns_of(1, joined_acts(early, slow)) == "1 2 3 9@27 4"
+        // Not due yet when the task ends, so all of them run.
+        let short: Vec<(u32, Act)> = joined_acts([(1u32, Act.Frame { number: 9 }), (1u32, Act.Take { ms: 5 })], [(1u32, Act.Timer { number: n, ms: 0 }) for n in 2u32..8])
+        assert turns_of(1, joined_acts(short, slow)) == "1 2 3 4 5 6 7 9@24"
+        // One that sets the next one lets the frame in between.
+        assert turns_of(1, [(1, .Frame { number: 9 }), (1, .Take { ms: 10 }), (1, .Timer { number: 2, ms: 0 }), (2, .Take { ms: 10 }), (2, .Timer { number: 3, ms: 0 }), (3, .Timer { number: 4, ms: 0 })]) == "1 2 9@21 3 4"
+    }
+}
+
+test "a page without a frame for 100 ms gets one before all else" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let many: Vec<(u32, Act)> = joined_acts([(2u32, Act.Take { ms: 10 })], [(1u32, Act.Timer { number: 2, ms: 0 }) for _ in 0u32..40])
+        let got = turns_of(1, joined_acts([(1u32, Act.Frame { number: 9 })], many), 600)
+        // From 1 ms on, the tenth timer ends at 101 ms.
+        assert got.starts_with("1 2 2 2 2 2 2 2 2 2 2 9@101 2 2 ")
+        // The next frame can wait as long again.
+        let again = turns_of(1, joined_acts([(1u32, Act.Frame { number: 9 }), (9u32, Act.Frame { number: 8 })], many), 600)
+        assert again.starts_with("1 2 2 2 2 2 2 2 2 2 2 9@101 2 2 2 2 2 2 2 2 2 2 8@201 2 2 ")
+    }
+}
+
+test "frames that take longer than the display's beat leave room for timers" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let got = turns_of(1, [(1, .Frame { number: 9 }), (9, .Take { ms: 40 }), (9, .Frame { number: 9 }), (1, .Timer { number: 2, ms: 30 })])
+        assert got == "1 9@17 2 9@67 9@117 9@167 9@217 9@267"
+        // Without long tasks they stay on the beat.
+        assert turns_of(1, [(1, .Frame { number: 9 }), (9, .Frame { number: 9 }), (9, .Take { ms: 1 })], 80) == "1 9@17 9@33 9@50 9@67"
+    }
+}
+
+test "a frame that a driver's script asks for waits for the next beat, behind timers" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let h = open_page()
+        assert !run_until(h, 105 * MS, { _ => false })
+        let _ = call_window(h, "requestAnimationFrame", [a_function(1)], "")
+        let _ = call_window(h, "setTimeout", [a_function(2)], "")
+        assert !run_until(h, 200 * MS, { _ => false })
+        assert FakeControl.take_log() == ["f2(window;)", "f1(undefined;116.6)"]
+        close_page(h)
+    }
+}
+
+test "a frame that became due goes before the messages of the same task, but not before older jobs" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let h = open_page()
+        let place = h.realm() { mut r =>
+            r.jobs.push_back(.Web { job: .SelectionChange })
+            r.push_letter(.Missing { worker: 0 })
+            r.push_letter(.Missing { worker: 0 })
+            r.want_frame()
+            let early = r.frame_place
+            r.time.now = 20 * MS
+            r.place_frame()
+            let _ = r.next_job()
+            (early, r.frame_place)
+        }
+        assert place == .Some((.None, .Some(0)))
+        close_page(h)
+    }
+}
