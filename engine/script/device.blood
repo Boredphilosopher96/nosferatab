@@ -1,0 +1,332 @@
+/// `navigator.permissions`, `navigator.geolocation` and `Notification`. A page without a window never
+/// asks a person, so a permission is what the driver said, and otherwise a question that nobody answers.
+/// After Blink's modules/geolocation, modules/permissions and modules/notifications, and
+/// services/device/geolocation. The interfaces are JavaScript, which only the first use of one compiles.
+namespace nt.script
+
+const DEVICE_LOAD: u32 = 0x5b00
+const PERMISSION_STATE: u32 = 0x5b01
+const POSITION: u32 = 0x5b02
+const ON_DEVICE: u32 = 0x5b03
+const HAS_ORIGIN_TRUST: u32 = 0x5b04
+
+/// The first parameters of [[DEVICE_SOURCE]].
+priv const DEVICE_FUNCTIONS: [u32; 4] = [PERMISSION_STATE, POSITION, ON_DEVICE, HAS_ORIGIN_TRUST]
+
+/// Compiles [[DEVICE_SOURCE]] and answers with what it makes.
+priv fn load_device(c: Call, args: [Arg]) needs { Js } {
+    let factory = match try Js.run(c.world, DEVICE_SOURCE, "", 1) {
+        .Ok(v) => v
+        .Err(e) => { return rethrow(move e) }
+    }
+    let given = [Js.host_function(c.world, op, 0.0) for op in DEVICE_FUNCTIONS]
+    for i in 1..args.len() { given.push(Js.keep(Value { raw: args[i].handle })) }
+    let this = Js.undefined()
+    match try Js.call(c.world, factory, this, given) {
+        .Ok(v) => ret_own(v)
+        .Err(e) => rethrow(move e)
+    }
+    Js.drop_value(this)
+    Js.drop_value(factory)
+    for v in given { Js.drop_value(v) }
+}
+
+priv fn device_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    match c.op {
+        DEVICE_LOAD => load_device(c, args)
+        PERMISSION_STATE => {
+            let state = c.host.page.with({ mut p => p.permission(arg_text(args, 1, text)) }) ?? .Prompt
+            Js.ret_text(match state { .Granted => "granted", .Denied => "denied", .Prompt => "prompt" })
+        }
+        POSITION => match c.host.page.with({ mut p => p.emulated.position }) ?? .Real {
+            // Nothing here knows where the machine is.
+            .Real => Js.ret_undefined()
+            .Unknown => Js.ret_null()
+            .At { numbers } => {
+                let values = [Js.number(n) for n in numbers]
+                let list = Js.array(c.world, values)
+                for v in values { Js.drop_value(v) }
+                ret_own(list)
+            }
+        }
+        ON_DEVICE => {
+            let f = Js.keep(Value { raw: arg(args, 1).handle })
+            let _ = c.host.realm({ mut r => r.on_device.push((c.world, f)) })
+            Js.ret_undefined()
+        }
+        HAS_ORIGIN_TRUST => Js.ret_bool(is_trusted_place(c.host))
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+priv fn is_trusted_place(h: Host) -> bool { h.page.with({ mut p => is_secure(p.url) }) ?? false }
+
+/// Tells scripts that `what` changed: `permissions` or `position`.
+priv fn tell_device(h: Host, what: view str) needs { Js } {
+    let told = h.realm({ mut r => [(f.0, Js.keep(f.1)) for f in r.on_device] }) ?? []
+    for f in told {
+        let (word, this) = (Js.text(what), Js.undefined())
+        if invoke(h, f.0, f.1, this, [word]) is .Some(v) { Js.drop_value(v) }
+        Js.drop_value(word)
+        Js.drop_value(this)
+        Js.drop_value(f.1)
+    }
+}
+
+/// Moves the person to another place.
+pub fn set_position(h: Host, at: nt.page.Position) needs { Js } {
+    let _ = h.page.with({ mut p => p.emulated.position = at })
+    tell_device(h, if at is .Real { "nothing" } else { "position" })
+}
+
+/// Replaces what the person allowed, in a page and its workers.
+pub fn set_permissions(h: Host, rules: Vec<nt.page.Permission>) needs { Js } {
+    let _ = h.page.with({ mut p => p.emulated.permissions = rules.clone() })
+    tell_device(h, "permissions")
+    for w in worker_hosts(h) { set_permissions(w, rules) }
+}
+
+/// Called with the functions of [[DEVICE_FUNCTIONS]] and the page's timers.
+pub const DEVICE_SOURCE: str = r#"(stateOf, positionNow, listen, isSecure, setTimeout, clearTimeout) => {
+'use strict';
+const key = {}, now = Date.now, { defineProperty, getOwnPropertyDescriptors, keys } = Object;
+const illegal = (k, name) => { if (k !== key) throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+const later = f => setTimeout(f, 0);
+const expose = C => {
+  for (const [of, all] of [[C.prototype, getOwnPropertyDescriptors(C.prototype)], [C, getOwnPropertyDescriptors(C)]]) {
+    for (const k of Reflect.ownKeys(all)) {
+      if (typeof k === 'symbol' || k === 'constructor' || of === C && (k === 'prototype' || k === 'name' || k === 'length') || !all[k].configurable) continue;
+      defineProperty(of, k, { enumerable: true });
+    }
+  }
+  defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  return C;
+};
+const handlers = (C, names) => {
+  for (const name of names) {
+    const held = new WeakMap(), key = `on${name}`;
+    defineProperty(C.prototype, key, {
+      get() { return held.get(this)?.f ?? null; },
+      set(f) {
+        let h = held.get(this);
+        if (!h) {
+          if (typeof f !== 'function' && typeof f !== 'object' || f === null) return;
+          held.set(this, h = { f: null });
+          this.addEventListener(name, e => { if (typeof h.f === 'function' && h.f.call(e.currentTarget, e) === false) e.preventDefault(); });
+        }
+        h.f = typeof f === 'function' || typeof f === 'object' ? f : null;
+      },
+      enumerable: true, configurable: true,
+    });
+  }
+};
+
+// Permissions. A query's name, what the DevTools protocol calls it, and what the status says.
+const known = new Map(`geolocation geolocation geolocation
+notifications notifications notifications
+push notifications notifications
+camera videoCapture video_capture
+microphone audioCapture audio_capture
+clipboard-read clipboardReadWrite clipboard_read
+clipboard-write clipboardSanitizedWrite clipboard_write
+midi midi midi
+persistent-storage durableStorage durable_storage
+background-sync backgroundSync background_sync
+background-fetch backgroundFetch background_fetch
+periodic-background-sync periodicBackgroundSync periodic_background_sync
+accelerometer sensors sensors
+gyroscope sensors sensors
+magnetometer sensors sensors
+payment-handler paymentHandler payment_handler
+screen-wake-lock wakeLockScreen screen_wake_lock
+storage-access storageAccess storage-access
+window-management windowManagement window-management
+local-fonts localFonts local_fonts
+idle-detection idleDetection idle_detection
+display-capture displayCapture display_capture
+captured-surface-control capturedSurfaceControl captured-surface-control
+keyboard-lock keyboardLock keyboard-lock
+pointer-lock pointerLock pointer-lock
+fullscreen fullscreen fullscreen
+web-app-installation webAppInstallation web-app-installation
+local-network-access localNetworkAccess local-network-access
+local-network localNetwork local-network
+loopback-network loopbackNetwork loopback-network`.split('\n').map(l => l.split(' ')).map(([n, ...rest]) => [n, rest]));
+const off = { 'ambient-light-sensor': 'GenericSensorExtraClasses flag is not enabled.', nfc: 'Web NFC is not enabled.',
+  'speaker-selection': 'The Speaker Selection API is not enabled.', 'system-wake-lock': 'System Wake Lock is not enabled.' };
+// Of those that a page forgot, only so many are told of changes.
+const statuses = new Set(), MAX = 1000;
+class PermissionStatus extends EventTarget {
+  #kind; #name; #state;
+  constructor(k, kind, name) {
+    illegal(k, 'PermissionStatus');
+    super();
+    this.#kind = kind, this.#name = name, this.#state = stateOf(kind);
+    statuses.add(this);
+    if (statuses.size > MAX) statuses.delete(statuses.values().next().value);
+  }
+  get name() { return this.#name; }
+  get state() { return this.#state; }
+  static look(s) {
+    const state = stateOf(s.#kind);
+    if (state === s.#state) return;
+    s.#state = state;
+    s.dispatchEvent(new Event('change'));
+  }
+}
+const { look } = PermissionStatus;
+delete PermissionStatus.look;
+handlers(PermissionStatus, ['change']);
+class Permissions {
+  constructor(k) { illegal(k, 'Permissions'); }
+  async query(permission) {
+    const fail = why => { throw new TypeError(`Failed to execute 'query' on 'Permissions': ${why}`); };
+    if (!arguments.length) fail('1 argument required, but only 0 present.');
+    if (permission === null || typeof permission !== 'object' && typeof permission !== 'function') fail("parameter 1 is not of type 'object'.");
+    const start = "Failed to read the 'name' property from 'PermissionDescriptor': ";
+    let { name } = permission;
+    if (name === undefined) fail(`${start}Required member is undefined.`);
+    name = `${name}`;
+    if (Object.hasOwn(off, name)) fail(off[name]);
+    const found = known.get(name);
+    if (!found) fail(`${start}The provided value '${name}' is not a valid enum value of type PermissionName.`);
+    if (name === 'push' && !permission.userVisibleOnly) throw new DOMException("Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError');
+    if (name === 'fullscreen' && !permission.allowWithoutGesture) fail('Fullscreen Permission only supports allowWithoutGesture:true');
+    return new PermissionStatus(key, name === 'midi' && permission.sysex ? 'midiSysex' : found[0], found[1]);
+  }
+}
+
+// Geolocation
+
+class GeolocationCoordinates {
+  #v;
+  constructor(k, v) { illegal(k, 'GeolocationCoordinates'); this.#v = v; }
+  get latitude() { return this.#v[0]; }
+  get longitude() { return this.#v[1]; }
+  get altitude() { return this.#v[3]; }
+  get accuracy() { return this.#v[2]; }
+  get altitudeAccuracy() { return this.#v[4]; }
+  get heading() { return this.#v[5]; }
+  get speed() { return this.#v[6]; }
+  toJSON() { const { accuracy, latitude, longitude, altitude, altitudeAccuracy, heading, speed } = this; return { accuracy, latitude, longitude, altitude, altitudeAccuracy, heading, speed }; }
+}
+class GeolocationPosition {
+  #coords; #timestamp;
+  constructor(k, coords, timestamp) { illegal(k, 'GeolocationPosition'); this.#coords = coords, this.#timestamp = timestamp; }
+  get coords() { return this.#coords; }
+  get timestamp() { return this.#timestamp; }
+  toJSON() { return { timestamp: this.timestamp, coords: this.coords.toJSON() }; }
+}
+class GeolocationPositionError {
+  #code; #message;
+  constructor(k, code, message) { illegal(k, 'GeolocationPositionError'); this.#code = code, this.#message = message; }
+  get code() { return this.#code; }
+  get message() { return this.#message; }
+}
+for (const [name, value] of [['PERMISSION_DENIED', 1], ['POSITION_UNAVAILABLE', 2], ['TIMEOUT', 3]]) {
+  for (const to of [GeolocationPositionError, GeolocationPositionError.prototype]) defineProperty(to, name, { value, enumerable: true });
+}
+let last = null, watches = 0, others = 0;
+/** Requests that wait for a position, by number. A watch stays after its first one. */
+const open = new Map();
+const refused = () => stateOf('geolocation') === 'granted' ? null : 'User denied Geolocation';
+const stop = r => { clearTimeout(r.timer); open.delete(r.id); };
+const fail = (r, code, message) => {
+  // Only a refusal is for good.
+  if (!r.watch || code === 1) stop(r);
+  r.error?.(new GeolocationPositionError(key, code, message));
+};
+const arm = r => {
+  clearTimeout(r.timer);
+  if (r.timeout < Infinity) r.timer = setTimeout(() => fail(r, 3, 'Timeout expired'), r.timeout);
+};
+const give = r => {
+  const at = positionNow();
+  if (at === undefined) return;
+  if (at === null) return fail(r, 2, '');
+  last = new GeolocationPosition(key, new GeolocationCoordinates(key, at.map(n => n === n ? n : null)), now());
+  if (r.watch) clearTimeout(r.timer); else stop(r);
+  r.success(last);
+};
+const begin = r => {
+  if (!open.has(r.id)) return;
+  const why = isSecure() ? refused() : 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).';
+  if (why) return fail(r, 1, why);
+  if (last && now() - last.timestamp < r.age) {
+    if (!r.watch) stop(r);
+    r.success(last);
+    if (!r.watch) return;
+  }
+  if (r.timeout === 0) return fail(r, 3, 'Timeout expired');
+  arm(r);
+  later(() => { if (open.has(r.id)) give(r); });
+};
+const ask = (name, watch, args) => {
+  const wrong = why => { throw new TypeError(`Failed to execute '${name}' on 'Geolocation': ${why}`); };
+  const [success, error, options] = args;
+  if (!args.length) wrong('1 argument required, but only 0 present.');
+  if (typeof success !== 'function') wrong("parameter 1 is not of type 'Function'.");
+  if (error !== undefined && error !== null && typeof error !== 'function') wrong("parameter 2 is not of type 'Function'.");
+  if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') wrong("The provided value is not of type 'PositionOptions'.");
+  const long = (v, none) => v === undefined ? none : Math.min(Math.max(+v || 0, 0), 4294967295);
+  const r = { id: watch ? ++watches : --others, watch, success, error, age: long(options?.maximumAge, 0), timeout: long(options?.timeout, Infinity), timer: 0 };
+  open.set(r.id, r);
+  later(() => begin(r));
+  return r.id;
+};
+class Geolocation {
+  constructor(k) { illegal(k, 'Geolocation'); }
+  clearWatch(watchId) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'clearWatch' on 'Geolocation': 1 argument required, but only 0 present.");
+    const r = open.get(watchId | 0);
+    if (r?.watch) stop(r);
+  }
+  getCurrentPosition(successCallback) { ask('getCurrentPosition', false, arguments); }
+  watchPosition(successCallback) { return ask('watchPosition', true, arguments); }
+}
+
+listen(what => {
+  if (what === 'permissions') {
+    for (const s of [...statuses]) look(s);
+    if (open.size && refused()) for (const r of [...open.values()]) fail(r, 1, refused());
+  } else if (what === 'position') {
+    // GeolocationImpl::SetOverride first ends the question that is open, and then has the new place.
+    for (const r of [...open.values()]) { fail(r, 2, ''); if (open.has(r.id)) later(() => { if (open.has(r.id)) give(r); }); }
+  }
+});
+
+// Notifications, which nobody sees.
+
+const allowed = () => isSecure() && stateOf('notifications') === 'granted';
+const shown = new WeakMap(), fact = (n, name) => shown.get(n)[name];
+const Notice = class Notification extends EventTarget {
+  constructor(title, options) {
+    if (!arguments.length) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
+    super();
+    const o = options ?? {}, text = v => v === undefined ? '' : `${v}`, url = v => v === undefined ? '' : new URL(v, globalThis.document?.baseURI ?? location.href).href;
+    shown.set(this, {
+      title: `${title}`, dir: o.dir ?? 'auto', lang: text(o.lang), body: text(o.body), tag: text(o.tag), image: url(o.image), icon: url(o.icon), badge: url(o.badge),
+      vibrate: Object.freeze([].concat(o.vibrate ?? [])), timestamp: o.timestamp ?? now(), renotify: !!o.renotify, silent: o.silent === undefined ? false : o.silent, requireInteraction: !!o.requireInteraction,
+      data: o.data === undefined ? null : structuredClone(o.data), actions: Object.freeze([...o.actions ?? []]),
+    });
+    if (!allowed()) later(() => this.dispatchEvent(new Event('error')));
+  }
+  static get permission() { return allowed() ? 'granted' : 'denied'; }
+  static get maxActions() { return 2; }
+  static async requestPermission(callback) {
+    const state = isSecure() ? stateOf('notifications') : 'denied', answer = state === 'prompt' ? 'default' : state;
+    if (typeof callback === 'function') callback(answer);
+    return answer;
+  }
+  close() {}
+};
+handlers(Notice, ['click', 'show', 'error', 'close']);
+for (const name of ['title', 'dir', 'lang', 'body', 'tag', 'icon', 'badge', 'vibrate', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'data', 'actions', 'image']) {
+  defineProperty(Notice.prototype, name, { get: getOwnPropertyDescriptors({ get [name]() { return fact(this, name); } })[name].get, enumerable: true, configurable: true });
+}
+
+const interfaces = { Geolocation, GeolocationCoordinates, GeolocationPosition, GeolocationPositionError, Permissions, PermissionStatus, Notification: Notice };
+for (const name of keys(interfaces)) expose(interfaces[name]);
+for (const [C, n] of [[Geolocation, 0], [GeolocationCoordinates, 0], [GeolocationPosition, 0], [GeolocationPositionError, 0], [Permissions, 0], [PermissionStatus, 0], [Permissions.prototype.query, 1], [Notice, 1]]) defineProperty(C, 'length', { value: n, configurable: true });
+return { __proto__: null, ...interfaces, permissions: new Permissions(key), geolocation: new Geolocation(key) };
+}"#
