@@ -1148,7 +1148,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
-constexpr uint16_t kConnected = 1, kCdata = 4096, kPrefixed = 8192;  // of nt.dom
+constexpr uint16_t kConnected = 1, kCdata = 8, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
