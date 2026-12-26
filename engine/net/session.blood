@@ -25,6 +25,8 @@ priv struct Mail { owner: u32, news: News }
 priv enum State {
     /// Goes out with the next step.
     New
+    /// At a service worker, see [[Session.take_handed]].
+    Handed
     PausedRequest
     /// The driver has decided, so it doesn't pause again.
     Ready
@@ -71,6 +73,10 @@ priv struct Load {
     keeps: bool
     /// What has gone to the page in pieces, if the cache wants it.
     copy: Vec<u8>
+    /// A service worker was asked, answered, or passed it on.
+    asked_worker: bool = false
+    served: bool = false
+    passed: bool = false
 }
 
 /// What `URL.createObjectURL` made an address for.
@@ -99,6 +105,8 @@ pub struct Entry {
     /// Whether the answer led on to another request.
     pub redirected: bool
     pub cached: bool
+    /// A service worker answered.
+    pub by_worker: bool = false
 }
 
 /// How many entries stay.
@@ -134,6 +142,12 @@ pub struct Session {
     priv blobs: Vec<Blob>
     priv log: std.VecDeque<Entry>
     priv logged: u64
+    /// Where service workers want to see visits, by context, and the pages and workers whose requests
+    /// they get.
+    priv scopes: Vec<(u32, str)>
+    priv guarded: Vec<u32>
+    /// Some request may wait for [[Session.take_handed]].
+    priv has_handed: bool
     /// Of the current step.
     priv now: f64
     priv wall: f64
@@ -148,7 +162,7 @@ priv const MAX_KEPT: u64 = 100 << 20
 pub fn Session.new() -> Session {
     Session {
         contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
-        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, now: 0.0, wall: 0.0
+        kept: [], kept_bytes: 0, blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, now: 0.0, wall: 0.0
     }
 }
 
@@ -177,6 +191,7 @@ pub fn Session.with_context<R>(mut s: Session, context: u32, f: (mut Context) ->
 /// Forgets a context and what it knows. Its pages have to be gone.
 pub fn Session.close_context(mut s: Session, context: u32) {
     s.homes.retain({ h => h.1 != context })
+    s.scopes.retain({ x => x.0 != context })
     if context == 0 { s.contexts[0] = new_context(0) } else { s.contexts.retain({ c => c.id != context }) }
 }
 
@@ -231,6 +246,7 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.settings.retain({ x => x.owner != owner })
     s.homes.retain({ h => h.0 != owner })
     s.blobs.retain({ b => b.owner != owner })
+    s.guard(owner, false)
 }
 
 /// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page.
@@ -276,10 +292,11 @@ pub fn Session.busy(s: Session, owner: u32) -> u64 {
 }
 
 /// Requests of a page that are not finished, without sockets that are open and server-sent events that
-/// have begun. Those stay open for good, and must not keep a page from being idle.
+/// have begun. Those stay open for good, and must not keep a page from being idle. What a service worker
+/// has is up to scripts, so page time need not go with the clock for it.
 pub fn Session.awaited(s: Session, owner: u32) -> u64 {
     let n: u64 = 0
-    for l in s.loads { if l.ask.owner == owner && l.state != .Done && !is_endless(l) { n += 1 } }
+    for l in s.loads { if l.ask.owner == owner && l.state != .Done && l.state != .Handed && !is_endless(l) { n += 1 } }
     for x in s.sockets { if x.ask.owner == owner && (x.phase == .New || x.phase == .Handshake) { n += 1 } }
     n
 }
@@ -357,7 +374,7 @@ priv fn Session.write_log(mut s: Session, i: u64, error: view str, redirected: b
     s.add_entry(Entry {
         number: 0, owner: s.loads[i].ask.owner, url: move url, method: s.loads[i].ask.method.clone(), purpose: s.loads[i].ask.purpose
         status, error: error.to_owned(), mime: move mime, received: s.loads[i].received, started: if s.loads[i].started < 0.0 { s.now } else { s.loads[i].started }
-        ended: s.now, redirected, cached: s.loads[i].cached
+        ended: s.now, redirected, cached: s.loads[i].cached, by_worker: s.loads[i].served
     })
 }
 
@@ -435,12 +452,14 @@ pub fn Session.decide(mut s: Session, id: RequestId, move d: Decision) -> bool {
 // The way of a request
 
 /// Ended loads don't count, though events for them may still be on their way.
-priv fn Session.find(s: Session, id: RequestId) -> Option<u64> {
+fn Session.find(s: Session, id: RequestId) -> Option<u64> {
     for i in 0..s.loads.len() { if s.loads[i].id == id && s.loads[i].state != .Done { return .Some(i) } }
     .None
 }
 
 priv fn pauses(s: Session, i: u64, stage: Stage) -> bool {
+    // As in Chromium, a driver sees only what goes to the network.
+    if s.loads[i].served { return false }
     let .Some(x) = s.settings_of(s.loads[i].ask.owner) else { return false }
     if x.patterns.is_empty() { return false }
     let url = s.loads[i].url.without_fragment()
@@ -496,7 +515,14 @@ priv fn send(mut s: Session, i: u64) needs { Fetcher, std.sys.Fs } {
         for h in cache_headers(s.loads[i].ask.cache, no_cache) { if find_header(headers, h.name).is_none() { headers.push(h.clone()) } }
     }
     let fresh = s.loads[i].state == .New
-    if fresh { note_sent(mut s, i, headers) }
+    if fresh && !s.loads[i].passed {
+        note_sent(mut s, i, headers)
+        if wants_worker(s, i) {
+            s.loads[i].state = .Handed
+            s.has_handed = true
+            return
+        }
+    }
     if fresh && pauses(s, i, .Request) {
         s.loads[i].state = .PausedRequest
         s.notes.push(.Paused {
@@ -884,6 +910,10 @@ priv fn follow(mut s: Session, i: u64, next: Url) {
     s.loads[i].wire_url = .None
     s.loads[i].wire_headers = .None
     s.loads[i].preflighted = false
+    s.loads[i].served = false
+    s.loads[i].passed = false
+    // Only a visit asks again, as each stop of it can have another worker.
+    if s.loads[i].ask.mode == .Navigate { s.loads[i].asked_worker = false }
     s.loads[i].url = next.clone()
     s.loads[i].state = .New
 }

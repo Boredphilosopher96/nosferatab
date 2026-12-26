@@ -1,0 +1,157 @@
+/// Requests that a service worker may answer. A session hands them out before they reach the network,
+/// and whoever runs the workers answers or passes them on. Without service workers there is only the
+/// question whether two lists are empty. After https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+/// and Chromium's content/browser/service_worker/service_worker_main_resource_loader.cc.
+namespace nt.net
+
+/// A request that waits for a service worker.
+pub struct Handed {
+    pub id: RequestId
+    /// Where it goes after redirects.
+    pub url: Url
+    pub ask: Ask
+}
+
+/// What a service worker answers with, without the body.
+pub struct Served {
+    pub access: Access
+    /// Where the worker got it, or empty for an answer that it made itself.
+    pub url: str
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<Header>
+    pub redirected: bool
+}
+
+/// Pages of context `context` whose address begins with one of `scopes` go through a service worker.
+pub fn Session.set_scopes(mut s: Session, context: u32, scopes: Vec<str>) {
+    s.scopes.retain({ x => x.0 != context })
+    for scope in scopes { s.scopes.push((context, scope.clone())) }
+}
+
+/// Whether requests of a page or worker go through a service worker.
+pub fn Session.guard(mut s: Session, owner: u32, on: bool) {
+    s.guarded.retain({ x => x != owner })
+    if on { s.guarded.push(owner) }
+}
+
+/// Whether a scope covers an address.
+pub fn covers(scope: view str, url: Url) -> bool { url.without_fragment().starts_with(scope) }
+
+priv fn wants_worker(s: Session, i: u64) -> bool {
+    if s.scopes.is_empty() && s.guarded.is_empty() || s.loads[i].asked_worker || !s.loads[i].url.is_http() { return false }
+    let owner = s.loads[i].ask.owner
+    if s.loads[i].ask.mode != .Navigate { return s.guarded.contains(owner) }
+    let context = s.context_of(owner)
+    if !s.loads[i].url.is_trustworthy() { return false }
+    for x in s.scopes { if x.0 == context && covers(x.1, s.loads[i].url) { return true } }
+    false
+}
+
+/// Gives a worker the context and the settings of whoever started it, but not what a driver wants paused.
+pub fn Session.adopt(mut s: Session, owner: u32, from: u32) {
+    s.inherit(owner, from)
+    for x in mut s.settings { if x.owner == owner { x.patterns = [] } }
+}
+
+/// The requests of a context that wait for an answer, each once.
+pub fn Session.take_handed(mut s: Session, context: u32) -> Vec<Handed> {
+    let out: Vec<Handed> = []
+    if !s.has_handed { return out }
+    let more = false
+    for i in 0..s.loads.len() {
+        if s.loads[i].state != .Handed || s.loads[i].asked_worker { continue }
+        if s.context_of(s.loads[i].ask.owner) != context {
+            more = true
+            continue
+        }
+        s.loads[i].asked_worker = true
+        out.push(Handed { id: s.loads[i].id, url: s.loads[i].url.clone(), ask: s.loads[i].ask.clone() })
+    }
+    s.has_handed = more
+    out
+}
+
+/// Whether a context has requests for [[Session.take_handed]].
+pub fn Session.has_handed_for(s: Session, context: u32) -> bool {
+    s.has_handed && s.loads.any({ l => l.state == .Handed && !l.asked_worker && s.context_of(l.ask.owner) == context })
+}
+
+priv fn Session.at_worker(s: Session, id: RequestId) -> Option<u64> {
+    let i = s.find(id)?
+    if s.loads[i].state == .Handed { .Some(i) } else { .None }
+}
+
+/// The worker leaves the request to the network.
+pub fn Session.pass_on(mut s: Session, id: RequestId) {
+    let .Some(i) = s.at_worker(id) else { return }
+    s.loads[i].passed = true
+    s.loads[i].state = .New
+}
+
+/// The worker has no answer, or one that isn't allowed.
+pub fn Session.refuse(mut s: Session, id: RequestId, why: str) {
+    if s.at_worker(id) is .Some(i) { give_up(mut s, i, "net::ERR_FAILED", why) }
+}
+
+/// Why a page may not have the answer of a worker, or empty.
+/// https://fetch.spec.whatwg.org/#concept-http-fetch
+priv fn served_problem(ask: Ask, a: Served) -> str {
+    let url = ask.url.without_fragment()
+    let start = "The FetchEvent for \"$url\" resulted in a network error response: "
+    if a.access == .Opaque && ask.mode != .NoCors { return "${start}an \"opaque\" response was used for a request whose type is not no-cors" }
+    if a.access == .OpaqueRedirect && ask.on_redirect != .Manual && ask.mode != .Navigate { return "${start}an \"opaqueredirect\" type response was used for a request whose redirect mode is not \"manual\"." }
+    if a.redirected && (ask.on_redirect != .Follow || ask.mode == .Navigate) { return "${start}a redirected response was used for a request whose redirect mode is not \"follow\"." }
+    if a.access == .Cors && ask.mode == .SameOrigin { return "${start}a \"cors\" type response was used for a request whose mode is \"same-origin\"." }
+    ""
+}
+
+/// The head of a worker's answer. False when nobody waits for it any more. Its body follows.
+pub fn Session.serve(mut s: Session, id: RequestId, move a: Served) -> bool {
+    let .Some(i) = s.at_worker(id) else { return false }
+    let problem = served_problem(s.loads[i].ask, a)
+    if !problem.is_empty() {
+        give_up(mut s, i, "net::ERR_FAILED", problem)
+        return false
+    }
+    let url = s.loads[i].url.clone()
+    s.loads[i].next = .None
+    // A redirect that the worker itself did not follow. A visitor of the page does.
+    let follows = a.access != .OpaqueRedirect && s.loads[i].ask.on_redirect == .Follow || s.loads[i].ask.mode == .Navigate
+    if is_redirect(a.status) && follows && find_header(a.headers, "location") is .Some(target) {
+        let next: Option<Url> = Url.parse(target, .Some(url.clone()))
+        if next is .Some(to) && to.is_http() { s.loads[i].next = .Some(to.clone()) } else {
+            give_up(mut s, i, "net::ERR_INVALID_REDIRECT", "")
+            return false
+        }
+    }
+    s.loads[i].served = true
+    let Served { access, url: from, status, reason, headers, redirected } = move a
+    s.loads[i].head = .Some(Head {
+        url: if from.is_empty() { url.without_fragment() } else { from }, status, reason, headers, http: 0, remote: "", access
+        redirected: redirected || s.loads[i].redirects > 0, referrer: referrer_of(s.loads[i].ask, url), size: 0, timing: Timing.none(), cached: false, by_worker: true
+    })
+    if s.loads[i].next.is_none() && streams(s, i) {
+        note_response(mut s, i)
+        if s.loads[i].head is .Some(h) { s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Began { id, head: h.clone() } }) }
+    }
+    true
+}
+
+/// More of the body. False when nobody waits for it any more.
+pub fn Session.serve_piece(mut s: Session, id: RequestId, move bytes: Vec<u8>) -> bool {
+    let .Some(i) = s.at_worker(id) else { return false }
+    if s.loads[i].next.is_some() || bytes.is_empty() { return true }
+    if s.loads[i].body.len() + bytes.len() > MAX_BODY {
+        give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answer is larger than 1 GB")
+        return false
+    }
+    if s.observed { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
+    if streams(s, i) {
+        if s.observed { keep_body(mut s, id, bytes) }
+        s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
+    } else if s.loads[i].body.is_empty() { s.loads[i].body = move bytes } else { s.loads[i].body.push_bytes(bytes) }
+    true
+}
+
+pub fn Session.serve_end(mut s: Session, id: RequestId) { if s.at_worker(id) is .Some(i) { conclude(mut s, i) } }
