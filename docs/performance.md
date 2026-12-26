@@ -243,7 +243,9 @@ ordinary pages first, then the one for the page made for it.
 | Shaped words (`text/words.blood`) | 2,048 words | Never: the key has the fonts and the text | 1.4% more; 8% for labels on a canvas |
 | Shared styles (`style/resolve.blood`) | Emptied with the style tables, when they have grown | The viewport, the root's font size or a sheet changes | 2.5% more; 73% for 2,000 cards that use `var()` |
 | Values after `var()` (`style/sheets.blood`) | 128 | Never: the key is the text | Nothing; 6% for the same cards |
-| Selector answers (`css/matcher.blood`) | 256 | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
+| Selector answers (`css/matcher.blood`) | 256, and up to 65,536 when they push each other out | Lives for one pass over an unchanged document | Nothing; 9 times as much for `main:has(.last) .t` with 2,000 cards, since each card would search all of `main`. Plain `:has()` and `:nth-child()` gain nothing |
+| Positions among siblings (`css/matcher.blood`) | 262,144, only for walks past more than 16 siblings | As above | Not measured for the four. 60 `:nth-child(of)` rules over 2,000 siblings: from 0.5 s to over 12 s |
+| Container queries (`style/containers.blood`) | 262,144 answers | An update's walk ends | Not measured for the four. 500 rules over 200 siblings, repeated: from 0.4 s to over 8 s |
 | Parsed selectors of `querySelector`, `matches` and `closest` (`css/finder.blood`) | 64 | Never: the key is the text | 83% more for 45,000 calls with three selectors |
 | Names that scripts looked up (`dom/index.blood`) | 128 | Each change of the document updates it | 12% more for a page full of queries |
 | Live lists such as `children` (`script/lists.blood`) | One list for each collection | The document's version changes | 9% more for the same page |
