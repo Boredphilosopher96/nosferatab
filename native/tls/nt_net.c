@@ -51,13 +51,16 @@ static void event_free(event *e) {
 /* What nt_net_take gave this thread last. A lane and its workers share a transport. */
 static _Thread_local event *lent;
 
+/* What an event counts for in the queue. A server can also send any number of empty ones. */
+static size_t weight(const event *e) { return sizeof *e + e->body.len; }
+
 event *nt_emit(nt_net *net, uint64_t key, uint32_t kind, buffer body) {
   event *e = nt_need(calloc(1, sizeof *e));
   e->e.kind = kind;
   e->key = key;
   e->e.id = (uint32_t)key;
   e->body = body;
-  net->queued += body.len;
+  net->queued += weight(e);
   if (net->last) net->last->next = e;
   else net->first = e;
   net->last = e;
@@ -178,8 +181,9 @@ void nt_deliver(job *j, const uint8_t *data, size_t len, uint64_t more) {
 static size_t on_body(char *data, size_t size, size_t n, void *user) {
   job *j = user;
   nt_net *net = j->net;
-  if (net->queued >= QUEUE_MAX) {
-    net->full = 1;
+  if (net->queued >= QUEUE_MAX || j->held) {
+    /* A held one must not keep the others waiting. */
+    if (!j->held) net->full = 1;
     j->paused = 1;
     return CURL_WRITEFUNC_PAUSE;
   }
@@ -281,7 +285,10 @@ void nt_header_line(job *j, const char *line, size_t len) {
 }
 
 static size_t on_header(char *line, size_t size, size_t n, void *user) {
-  nt_header_line(user, line, size * n);
+  job *j = user;
+  j->all_head_bytes += size * n;
+  if (j->all_head_bytes > HEAD_MAX) return 0;
+  nt_header_line(j, line, size * n);
   return size * n;
 }
 
@@ -290,6 +297,7 @@ static size_t on_header(char *line, size_t size, size_t n, void *user) {
 /* The names that Chromium reports, which tests and agents know. */
 static const char *failure_name(job *j, CURLcode code) {
   long os = 0;
+  if (j->all_head_bytes > HEAD_MAX) return "net::ERR_RESPONSE_HEADERS_TOO_BIG";
   switch (code) {
     case CURLE_COULDNT_RESOLVE_HOST: return "net::ERR_NAME_NOT_RESOLVED";
     case CURLE_COULDNT_RESOLVE_PROXY:
@@ -825,7 +833,7 @@ static void cancel(nt_net *net, uint64_t key, int shift) {
     event *e = *at;
     if (e->key >> shift == key) {
       *at = e->next;
-      net->queued -= e->body.len;
+      net->queued -= weight(e);
       event_free(e);
     } else {
       net->last = e;
@@ -853,16 +861,33 @@ static event **first_for(nt_net *net, uint32_t client) {
   return NULL;
 }
 
+static void go_on(job *j) {
+  j->paused = 0;
+  if (j->http) nt_http_resume(j);
+  else curl.easy_pause(j->curl, CURLPAUSE_CONT);
+}
+
 /* Lets downloads go on that wait for room in the queue. */
 static void resume(nt_net *net) {
   net->full = 0;
   for (job *j = net->running; j; j = j->next)
-    if (j->paused) {
-      j->paused = 0;
-      if (j->http) nt_http_resume(j);
-      else curl.easy_pause(j->curl, CURLPAUSE_CONT);
-    }
+    if (j->paused && !j->held) go_on(j);
   settle(net);
+}
+
+void nt_net_hold(nt_net *net, uint64_t key, uint32_t on) {
+  pthread_mutex_lock(&net->lock);
+  for (job *j = net->running; j; j = j->next)
+    if (j->key == key && !(j->flags & NT_NET_STREAM)) {
+      j->held = on != 0;
+      if (!on && j->paused && !net->full) {
+        go_on(j);
+        settle(net);
+      }
+      break;
+    }
+  tell(net);
+  pthread_mutex_unlock(&net->lock);
 }
 
 int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event *out) {
@@ -896,7 +921,7 @@ int32_t nt_net_take(nt_net *net, uint32_t client, uint64_t wait_ns, nt_net_event
       net->last = NULL;
       for (event *k = net->first; k; k = k->next) net->last = k;
     }
-    net->queued -= e->body.len;
+    net->queued -= weight(e);
     if (net->full && net->queued <= QUEUE_MAX / 2) resume(net);
   } else tell(net);
   pthread_mutex_unlock(&net->lock);

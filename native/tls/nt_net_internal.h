@@ -46,7 +46,8 @@ typedef struct job {
   uint8_t *body;
   size_t body_len;
   buffer head, reason;
-  size_t head_bytes;
+  /* Of the last head, and of all with their trailers. */
+  size_t head_bytes, all_head_bytes;
   /* Of a stream: `out` from `out_at` waits for the socket. */
   buffer out;
   size_t out_at;
@@ -56,7 +57,7 @@ typedef struct job {
   int is_open, readable, writable;
   uint64_t key;
   uint32_t status, flags;
-  int answered, paused;
+  int answered, paused, held;
   int64_t started; /* In ns. */
   char detail[CURL_ERROR_SIZE];
 } job;

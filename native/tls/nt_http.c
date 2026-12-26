@@ -650,8 +650,10 @@ static void read_some(nt_conn *c) {
   job *j = c->job;
   if (!net->scratch) net->scratch = nt_need(malloc(SCRATCH));
   for (int i = 0; i < READS; i++) {
-    if (net->queued >= QUEUE_MAX) {
-      net->full = 1;
+    int is_held = j->held && j->answered;
+    if (net->queued >= QUEUE_MAX || is_held) {
+      /* A held one must not keep the others waiting. */
+      if (!is_held) net->full = 1;
       j->paused = 1;
       nt_want(net, c->fd, c->out_at < c->out.len ? NT_POLL_WRITE : 0);
       return;
