@@ -106,6 +106,7 @@ priv fn style_paints_alone(styles: nt.style.Styles, id: nt.base.StyleId) -> bool
     let rare = styles.style(id).rare
     if rare == 0 { return false }
     let g = styles.rare_of(id)
+    if g.get(nt.css.prop.WILL_CHANGE) is .Some(v) && nt.style.announced(v).stacks { return true }
     // ComputedStyle::HasStackingGroupingProperty.
     for p in [
         nt.css.prop.FILTER, nt.css.prop.BACKDROP_FILTER, nt.css.prop.CLIP_PATH, nt.css.prop.MASK_IMAGE
@@ -114,6 +115,13 @@ priv fn style_paints_alone(styles: nt.style.Styles, id: nt.base.StyleId) -> bool
         if g.get(p) is .Some(v) && !v.is_kw(nt.css.kw.NONE) && !v.is_kw(nt.css.kw.NORMAL) && !v.is_kw(nt.css.kw.AUTO) { return true }
     }
     false
+}
+
+/// Whether a box with this style has a PaintLayer in Blink.
+pub fn has_layer(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
+    let b = styles.box_of(id)
+    b.position != .Static || b.overflow_x != .Visible || b.overflow_y != .Visible || styles.paint_of(id).opacity < 1.0
+        || style_paints_alone(styles, id) || is_transformed(styles, id)
 }
 
 /// Properties that only a box can have, not an inline.
@@ -232,11 +240,9 @@ priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i
         .Some(m) => { own = m }
         .None => if !always { return .None }
     }
-    let m = own.m
-    let straight = m[1] == 0.0 && m[2] == 0.0 && m[4] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[12] == 0.0
-        && m[13] == 0.0 && m[14] == 0.0
-    if !straight || m[0] != 1.0 { here.x = nt.base.Lu.from_px(here.x.round()) }
-    if !straight || m[5] != 1.0 { here.y = nt.base.Lu.from_px(here.y.round()) }
+    let at = snapped_place(own, nt.base.Point { x: here.x, y: here.y })
+    here.x = at.x
+    here.y = at.y
     let up = p.places[tree.fragments[i].parent.raw.to_u64()]
     let corner = nt.base.Point { x: nt.base.Lu.from_px(here.x.round()), y: nt.base.Lu.from_px(here.y.round()) }
     // A PaintOffsetTranslation: the px come out as in Chromium only when the numbers inside are as small.
@@ -244,6 +250,25 @@ priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i
     here.y = here.y.sub(corner.y)
     let whole = placed(styles, tree, i, own, corner, nt.base.Point { x: up.x, y: up.y })
     .Some(scene.then(whole))
+}
+
+/// Where a box that `own` transforms starts, given where it would: CanPropagateSubpixelAccumulation.
+priv fn snapped_place(own: Matrix4, here: nt.base.Point) -> nt.base.Point {
+    let m = own.m
+    let straight = m[1] == 0.0 && m[2] == 0.0 && m[4] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[12] == 0.0
+        && m[13] == 0.0 && m[14] == 0.0
+    nt.base.Point {
+        x: if straight && m[0] == 1.0 { here.x } else { nt.base.Lu.from_px(here.x.round()) }
+        y: if straight && m[5] == 1.0 { here.y } else { nt.base.Lu.from_px(here.y.round()) }
+    }
+}
+
+/// Where painting puts fragment `i`, which would start at `here`, before its own transform moves it. `None`
+/// when it has no transform.
+pub fn place_transformed(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, here: nt.base.Point) -> Option<nt.base.Point> {
+    let f = tree.fragments[i]
+    if f.kind is .Inline | .Text | .Line { return .None }
+    .Some(snapped_place(own_matrix(styles, f.style, f.rect.w.to_f64().to_f32(), f.rect.h.to_f64().to_f32())?, here))
 }
 
 /// PaintLayer::HasNonIsolatedDescendantWithBlendMode. The page itself needs no mark.
@@ -311,7 +336,11 @@ priv fn Plan.find_inks(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tr
         let id = tree.fragments[l.fragment.to_u64()].style
         if l.keeps_depth || l.isolates || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_) { any = true }
     }
-    if !any { return }
+    if any { join_inks(mut p, doc, styles, tree) }
+}
+
+/// Fills [[Plan.inks]].
+priv fn join_inks(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree) {
     p.inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     for i in 0..p.places.len() { p.inks[i] = own_ink(doc, styles, tree, p.places[i], i) }
     // Children come after their parents.
@@ -373,6 +402,16 @@ priv fn own_ink(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, 
         if text_shadow_of(styles, id) is .Some(v) { return with_shadows(styles, id, v, out) }
         return out
     }
+    shown_ink(styles, tree, at, i)
+}
+
+/// The same without the room for glyphs.
+priv fn shown_ink(styles: nt.style.Styles, tree: nt.layout.Tree, at: Place, i: u64) -> RectF {
+    let r = tree.fragments[i].rect
+    let out = RectF { x: at.x.to_f64().to_f32(), y: at.y.to_f64().to_f32(), w: r.w.to_f64().to_f32(), h: r.h.to_f64().to_f32() }
+    let id = tree.fragments[i].style
+    if tree.fragments[i].kind == .Line { return out }
+    if tree.fragments[i].kind == .Text { return if text_shadow_of(styles, id) is .Some(v) { with_shadows(styles, id, v, out) } else { out } }
     let o = styles.paint_of(id).outline
     // A focus ring is 3 px wide, 2 of them outside, whatever the width says.
     let width = if o.auto { nt.base.Lu.from_px(2) } else { o.width }
