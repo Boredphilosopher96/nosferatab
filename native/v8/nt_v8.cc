@@ -1221,7 +1221,7 @@ bool take_note(const Method &m, World *w, uint32_t self, nt_v8_arg *args, const 
       // Without elements of its own the child can't be around its new parent.
       if (!child || child == to || child->placed || child->parent) return false;
       v8::HandleScope hs(rt->iso);
-      join(rt, &rt->wrappers[w->nodes[self]], &rt->wrappers[w->nodes[first.at]]);
+      join(rt, wrapper_in(rt, w->nodes[self]), wrapper_in(rt, w->nodes[first.at]));
       child->placed = to->filled = to->parent = true;
       break;
     }
