@@ -2,7 +2,8 @@
 namespace nt.cdp
 
 priv fn target_info(t: Tab, attached: bool) -> str {
-    "{\"targetId\":\"${t.id}\",\"type\":\"page\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"attached\":$attached,\"canAccessOpener\":false,\"browserContextId\":\"${t.context}\"}"
+    let opener = if t.opener.is_empty() { "" } else { "\"openerId\":\"${t.opener}\",\"openerFrameId\":\"${t.opener}\"," }
+    "{\"targetId\":\"${t.id}\",\"type\":\"page\",\"title\":${quoted(t.title)},\"url\":${quoted(t.url)},\"attached\":$attached,$opener\"canAccessOpener\":${t.can_access_opener},\"browserContextId\":\"${t.context}\"}"
 }
 
 fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json.Cursor) -> Reply fails { Refusal } {
@@ -12,8 +13,11 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             s.closing = true
             ok()
         }
-        // Nothing can be downloaded yet, so any behavior is kept.
-        "Browser.setDownloadBehavior" => ok()
+        "Browser.setDownloadBehavior" => s.set_downloads(link, i, r, s.context_for(i, p)?, flag_or(p, "eventsEnabled", false)?, p)?
+        "Browser.cancelDownload" => {
+            s.ask_context(r, link, s.context_for(i, p)?, .CancelDownload { guid: text_param(p, "guid")? }, .Empty)
+            .Later
+        }
         "Browser.getWindowForTarget" => {
             let page = s.sessions[i].page
             let id = text_or_empty(p, "targetId")?
@@ -33,6 +37,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             if on && !flag_or(p, "flatten", false)? { fail refuse_with("Only flat sessions are supported") }
             let was = s.sessions[i].auto_attach
             s.sessions[i].auto_attach = on
+            s.sessions[i].holds_pages = on && flag_or(p, "waitForDebuggerOnStart", false)?
             // Pages have no targets below them yet. The browser has its pages.
             if on && !was && s.sessions[i].page == 0 {
                 for t in 0..s.tabs.len() {
@@ -170,27 +175,73 @@ fn Server.attach(mut s: Server, link: u32, tab: u64, parent: u64, waiting: bool)
     id
 }
 
-fn Server.create_tab(mut s: Server, context: str, url: str, width: u32, height: u32) -> str {
-    s.last_page += 1
-    let page = s.last_page
-    let id = s.make_id('T', page)
-    s.tabs.push(Tab {
-        page, id: id.clone(), context: context.clone(), context_number: s.number_of(context), url: "about:blank", title: "", mime: "text/html", document: 0, loading: 0
-        reached: [], width, height, dpr: 1.0, scripts: 0, network: NetworkState.new(), dialog: .None
-    })
-    s.observe_contexts()
-    s.command(page, .Create)
-    s.command(page, .SetViewport { width, height, dpr: 1.0 })
-    let t = s.tabs.len() - 1
+fn Tab.new(page: u32, id: str, context: str, context_number: u32, width: u32, height: u32) -> Tab {
+    Tab {
+        page, id: id.clone(), context: context.clone(), context_number, url: "about:blank", title: "", mime: "text/html", document: 0, loading: 0
+        reached: [], width, height, dpr: 1.0, scripts: 0, network: NetworkState.new(), dialog: .None, opener: "", can_access_opener: false, held: false
+    }
+}
+
+/// Tells the browser's sessions of a new page.
+fn Server.announce(mut s: Server, t: u64) {
+    let held = s.tabs[t].held
     for i in 0..s.sessions.len() {
         if s.sessions[i].page != 0 { continue }
         if s.sessions[i].discover {
             let about = target_info(s.tabs[t], false)
             s.emit(i, "Target.targetCreated", "{\"targetInfo\":$about}")
         }
-        // Nothing runs in an empty page, so waiting for the driver costs nothing.
-        if s.sessions[i].auto_attach { let _ = s.attach(s.sessions[i].link, t, i, true) }
+        // Nothing runs in an empty page that a driver made, so waiting for the driver costs nothing.
+        if s.sessions[i].auto_attach {
+            let waits = held && s.sessions[i].holds_pages
+            let _ = s.attach(s.sessions[i].link, t, i, waits || !held)
+            s.sessions[s.sessions.len() - 1].waits = waits
+        }
     }
+}
+
+/// A page opened another one, which its lane has already.
+fn Server.open_tab(mut s: Server, t: u64, move o: nt.proto.EventKind) {
+    let .Opened { page, url, name, features, is_related, has_opener, width, height } = move o else { return }
+    let (opener, number, id) = (s.tabs[t].page, s.tabs[t].context_number, s.make_id('T', page))
+    // The numbers of an earlier page of a crashed context can come back.
+    if s.tab_at(page).is_some() { return s.command_in(number, page, .Close) }
+    if is_related {
+        let words: Vec<str> = []
+        for f in features { words.push(quoted(f)) }
+        s.emit_page(opener, "Page.windowOpen", "{\"url\":${quoted(url)},\"windowName\":${quoted(name)},\"windowFeatures\":[${std.text.join(words, ",")}],\"userGesture\":true}")
+    }
+    let tab = Tab.new(page, id, s.tabs[t].context.clone(), number, width, height)
+    // As in Chromium, the empty page before the first navigation has no address.
+    tab.url = ""
+    tab.dpr = s.tabs[t].dpr
+    tab.held = true
+    if is_related {
+        tab.opener = s.tabs[t].id.clone()
+        tab.can_access_opener = has_opener
+    }
+    s.tabs.push(move tab)
+    s.announce(s.tabs.len() - 1)
+    s.let_go(page)
+}
+
+/// Lets a page go on that no session holds any more.
+fn Server.let_go(mut s: Server, page: u32) {
+    let .Some(t) = s.tab_at(page) else { return }
+    if !s.tabs[t].held || s.sessions.any({ x => x.page == page && x.waits }) { return }
+    s.tabs[t].held = false
+    s.command(page, .Release)
+}
+
+fn Server.create_tab(mut s: Server, context: str, url: str, width: u32, height: u32) -> str {
+    s.last_page += 1
+    let page = s.last_page
+    let id = s.make_id('T', page)
+    s.tabs.push(Tab.new(page, id.clone(), context.clone(), s.number_of(context), width, height))
+    s.observe_contexts()
+    s.command(page, .Create)
+    s.command(page, .SetViewport { width, height, dpr: 1.0 })
+    s.announce(s.tabs.len() - 1)
     if url != "about:blank" && !url.is_empty() { s.command(page, .Navigate { url: url.clone(), referrer: "" }) }
     id
 }
@@ -210,6 +261,7 @@ fn Server.tell_detached(mut s: Server, k: u64) {
 
 fn Server.close_tab(mut s: Server, t: u64) {
     let page = s.tabs[t].page
+    s.tabs[t].held = false
     // Whoever still waits for this page must not wait for ever.
     let left: Vec<Waiting> = []
     let refused: Vec<Waiting> = []
@@ -245,5 +297,7 @@ fn Server.dispose_context(mut s: Server, id: view str) {
     while t < s.tabs.len() { if s.tabs[t].context == id { s.close_tab(t) } else { t += 1 } }
     let number = s.number_of(id)
     s.contexts.retain({ c => c.id != id })
+    s.downloads.retain({ d => d.1 != number })
+    for x in mut s.sessions { x.downloads.retain({ d => d.0 != number }) }
     s.ended.push(number)
 }

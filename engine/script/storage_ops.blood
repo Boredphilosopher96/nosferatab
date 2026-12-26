@@ -19,8 +19,8 @@ const COOKIE_ENABLED: u32 = 0x5011
 /// Bytes of UTF-16 that one origin may store, keys included.
 pub const STORAGE_QUOTA: u64 = 10 * 1024 * 1024
 
-/// What one origin stored.
-pub struct Area { pub origin: str, pub is_session: bool, pub items: std.SecureMap<str, str>, priv used: u64 }
+/// What one origin stored. `window` is the one whose `sessionStorage` it is, or 0 for `localStorage`.
+pub struct Area { pub origin: str, pub window: u32, pub items: std.SecureMap<str, str>, priv used: u64 }
 
 /// The storage areas of a browser context. An area's index is the id of its `Storage` object.
 pub struct Stores { pub areas: Vec<Area>, priv key: std.crypto.SipKey }
@@ -28,10 +28,29 @@ pub struct Stores { pub areas: Vec<Area>, priv key: std.crypto.SipKey }
 pub fn Stores.new(key: std.crypto.SipKey) -> Stores { Stores { areas: [], key } }
 
 /// The area of an origin, made on first use.
-pub fn Stores.area(mut s: Stores, origin: view str, is_session: bool) -> u32 {
-    for i in 0..s.areas.len() { if s.areas[i].is_session == is_session && s.areas[i].origin == origin { return i.to_u32() } }
-    s.areas.push(Area { origin: origin.to_owned(), is_session, items: std.SecureMap.with_key(s.key), used: 0 })
+pub fn Stores.area(mut s: Stores, origin: view str, window: u32) -> u32 {
+    for i in 0..s.areas.len() { if s.areas[i].window == window && s.areas[i].origin == origin { return i.to_u32() } }
+    s.areas.push(Area { origin: origin.to_owned(), window, items: std.SecureMap.with_key(s.key), used: 0 })
     (s.areas.len() - 1).to_u32()
+}
+
+/// Gives a new window a copy of what the one that opened it has.
+fn Stores.copy_session(mut s: Stores, from: u32, to: u32) {
+    for i in 0..s.areas.len() {
+        if s.areas[i].window != from { continue }
+        let (items, used) = (s.areas[i].items.clone(), s.areas[i].used)
+        s.areas.push(Area { origin: s.areas[i].origin.clone(), window: to, items, used })
+    }
+}
+
+/// A closed window needs nothing any more. Its places stay taken, because objects of scripts name them.
+fn Stores.forget(mut s: Stores, window: u32) {
+    for a in mut s.areas {
+        if a.window != window { continue }
+        a.clear()
+        a.origin = ""
+        a.window = std.u32.MAX
+    }
 }
 
 priv fn stored_size(s: view str) -> u64 { utf16_len(s) * 2 }
@@ -79,19 +98,35 @@ priv fn storage_members() -> Vec<Member> {
 }
 
 priv fn open_storage(c: Call) needs { Js } {
-    let origin = c.host.page.with({ mut p => origin_of(p.url) }) ?? "null"
+    let origin = own_origin(c.host)
     if origin == "null" { return Js.throw_dom("SecurityError", "Access is denied for this document.") }
-    let id = c.host.with_web({ mut w => w.stores.area(origin, c.op == SESSION_STORAGE) })
+    let (ws, own) = c.host.windows()
+    let window = if c.op != SESSION_STORAGE { 0 } else if ws.raw == 0 { 1u32 } else { own }
+    let id = if ws.raw != 0 { ws.with({ mut t => t.stores.area(origin, window) }) } else { c.host.with_web({ mut w => w.stores.area(origin, window) }) }
     ret_single(c, STORAGE, id ?? 0)
 }
 
 /// Runs `f` on the area that `this` names.
 priv fn with_area<R>(c: Call, f: (mut Area) -> R from { f }) -> Option<R> {
+    let id = c.this.at.to_u64()
+    let ws = c.host.windows().0
+    // The pages of a browser context share what they store, and it outlives each of them.
+    if ws.raw != 0 {
+        return match std.hot.try_box_ticket<Table>(ws.raw, WINDOWS_KEY) {
+            .Claimed(ticket) => {
+                let (lease, table) = std.hot.box_open(move ticket)
+                let r = if id < table.stores.areas.len() { Option.Some(f(mut table.stores.areas[id])) } else { Option.None }
+                std.hot.box_restore(move lease, move table)
+                r
+            }
+            .Busy => .None
+            .Invalid => .None
+        }
+    }
     match std.hot.try_box_ticket<WebSlot>(c.host.web, WEB_KEY) {
         .Claimed(ticket) => {
             let (lease, slot) = std.hot.box_open(move ticket)
             let s = slot.inner.view_of_mut()
-            let id = c.this.at.to_u64()
             let r = if id < s[0].stores.areas.len() { Option.Some(f(mut s[0].stores.areas[id])) } else { Option.None }
             std.hot.box_restore(move lease, move slot)
             r

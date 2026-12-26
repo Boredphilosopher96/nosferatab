@@ -140,6 +140,36 @@ Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One wit
 100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
 
+### What happens when a page opens a page?
+
+`window.open`, a link with a `target` or a form makes a page in the same context, so in the same lane,
+the same `nt.driver.Browser` and the same isolate. Three things follow from that:
+
+- **Who numbers it?** Drivers number the pages that they make, and nobody can ask them in the middle of
+  a script. So each context has 16,384 numbers of its own above `0x8000_0000` (`own_pages` in
+  `app/lane.blood`), and the browser tells the front end about the new page with the event `Opened`.
+  Agents count their pages in the order in which they see them, so there it simply takes the next number.
+- **When may it run?** At once for an agent. For a CDP client the page is `held`: it loads nothing until
+  the command `Release` comes, which the server sends when every session that waits for the debugger has
+  let go. Routes and init scripts are in place by then.
+- **What do two windows see of each other?** They share one table, `nt.script.Windows`: names, openers,
+  origins and storage. A window of another page is an object with the interface `OtherWindow`, which looks
+  up each global in the other page's own context, or refuses if the origins differ. Nobody holds the table
+  while a script runs, and microtasks wait until no script of any page is on the stack.
+
+A context has at most 64 pages. After that `window.open` answers `null`, and the ledger says why.
+
+### Where do downloads go?
+
+An answer that Chromium would save (`nt.net.Head.is_file`) turns into a stream as soon as its headers are
+here, however large it is. It leaves its page and becomes a `Download` of the `Browser`, which writes the
+pieces as they come and goes on when the page closes. Links with `download` start such a request themselves.
+
+**A page chooses the name, the driver chooses the folder.** `nt.net.file_name` cuts everything out of the
+name that could lead elsewhere, by Chromium's rules, and the file is called by a random number until it is
+complete. Without `Browser.setDownloadBehavior` nothing is written: the driver hears of the download, and that
+it was canceled.
+
 ### Who waits for the drivers?
 
 **Ten lanes and one port: how does a command reach its lane, without a thread in between that costs every

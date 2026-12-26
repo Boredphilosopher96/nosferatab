@@ -88,3 +88,6 @@ Checked with Blood 0.0.23. Add what you learn, with how you checked it.
   a `priv fn px`.
 - **`blood test` skips most tests that passed before on the same code,** but only in the same directory:
   another checkout of the same commit runs them all again. `BLOOD_NO_VERDICT_CACHE=1` runs every test.
+- **A list comprehension only lends its elements,** also over `move v`. To keep whole structs, use
+  `v.retain(...)`, or a loop with `out.push(move e)`.
+- **`assert [a, b] == [...]` doesn't print the texts when it fails.** Compare one `str` to see them.
