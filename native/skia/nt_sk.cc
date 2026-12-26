@@ -13,6 +13,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <functional>
+class SkCanvas;
+void study(const std::function<void(SkCanvas &, int top)> &page, int w, int h, const char *name);
 
 #include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
@@ -72,7 +75,7 @@ SkFontMgr *system_fonts() {
     // first font. Only its functions that name families need the list, and we don't call those.
     CFArrayRef none = CFArrayCreate(nullptr, nullptr, 0, &kCFTypeArrayCallBacks);
     CTFontCollectionRef empty = CTFontCollectionCreateWithFontDescriptors(none, nullptr);
-    SkFontMgr *made = SkFontMgr_New_CoreText(empty).release();
+    SkFontMgr *made = SkFontMgr_New_CoreText(nullptr).release();
     CFRelease(empty);
     CFRelease(none);
     return made;
@@ -981,6 +984,7 @@ bool takes_alpha(uint32_t op) {
 
 // Draws a list with the page's px `x`, `y` in the corner of `out`. With `kept`, only the operations that
 // start at these words.
+thread_local SkCanvas *study_canvas = nullptr;
 bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x, int64_t y, float scale, const std::vector<uint32_t> *kept) {
   // No pixel geometry, so text is never colored at its edges: Chromium on macOS does the same. The
   // contrast and gamma of text are those of Chromium's skia/BUILD.gn, where a gamma of 0 is sRGB.
@@ -989,7 +993,8 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
 #else
   SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.2f, 1.2f);
 #endif
-  std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
+  std::unique_ptr<SkCanvas> own = study_canvas ? nullptr : SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
+  SkCanvas *canvas = study_canvas ? study_canvas : own.get();
   if (!canvas) return false;
   drawing_corner = {int32_t(x), int32_t(y)};
   canvas->translate(SkScalar(-x), SkScalar(-y));
@@ -1028,7 +1033,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
     if (cull.skips(op, p, head >> 8)) continue;
     if (size_t only, end; op == kLayer && word(p, 1) == 0 && (end = fold(i, only)) != kNone) {
       if (only != kNone) {
-        Fainter fainter(canvas.get(), number(p, 0));
+        Fainter fainter(canvas, number(p, 0));
         draw(fainter, word(list, only) & 0xff, list + (only + 1) * 4, word(list, only) >> 8);
       }
       i = end;
@@ -1036,7 +1041,7 @@ bool draw_part(const uint8_t *list, size_t words, const SkPixmap &out, int64_t x
       draw(*canvas, op, p, head >> 8);
     }
   }
-  canvas->restoreToCount(1);
+  if (!study_canvas) canvas->restoreToCount(1);
   return true;
 }
 
@@ -1363,6 +1368,17 @@ int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint3
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride) || !list_is_sound(list, words, looks)) return 0;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
+  static std::mutex studying;
+  if (const char *size = getenv("NT_GPU_STUDY")) {
+    std::lock_guard<std::mutex> alone(studying);
+    int w = 0, h = 0; char name[40] = "page";
+    sscanf(size, "%dx%d,%39s", &w, &h, name);
+    study([&](SkCanvas &c, int top) {
+      study_canvas = &c;
+      draw_part(list, words, SkPixmap(pixel_info(uint32_t(w), uint32_t(h)), pixels, stride), 0, top, t->scale, nullptr);
+      study_canvas = nullptr;
+    }, w, h, name);
+  }
   // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
   if (!looks && across > 2) return draw_tiles(list, words, *t, int32_t(std::min(across, 1u << 20)), pixels, stride);
   if (across) SkPixmap(pixel_info(uint32_t(t->w), uint32_t(t->h)), pixels, stride).erase(SK_ColorTRANSPARENT);

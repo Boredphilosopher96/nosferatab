@@ -201,8 +201,8 @@ skia_file() {
 build_skia() {
   local tmp=$1 src lib
   src=$(headers skia-source /include/ /src/ /modules/skcms/ /LICENSE)
-  lib=$(skia_archive "$src" "$(skia_libs "$(unpacked_skia)")/libskia.a")
-  for file in "$native"/skia/*.cc; do compile "$tmp" "$file" -include "$here/skia/config.h" -isystem "$src"; done
+  lib=$(echo "$(unpacked_skia)"/mac-gpu/lib/Release/arm64/libskia.a); src=$(unpacked_skia)/include
+  for file in "$native"/skia/*.cc; do more=(); case $file in *gpu.cc) more=(-x objective-c++ -fobjc-arc -Wno-everything);; esac; compile "$tmp" "$file" -DSK_GANESH -DSK_GRAPHITE -DSK_METAL -Wno-everything -Wno-error -isystem "$src" ${more[@]+"${more[@]}"}; done
   seal "$native/skia/lib/libnt_sk.a" "$native/skia/nt_sk.h" nt_sk_ "$tmp"/nt_sk*.o "$lib"
 }
 build_text() {
