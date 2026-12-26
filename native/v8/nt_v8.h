@@ -83,12 +83,16 @@ NT_API int32_t nt_v8_site_of(nt_v8_rt *, nt_v8_val function, nt_v8_site *out);
 /* Copies lent text to `out` and returns the bytes written. */
 NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 
-/* The table of interfaces, complete before the first world opens. A parent comes before its
+/* The table of interfaces, complete before the first world
+ * is opened or prepared. A parent comes before its
  * children, or is -1. The interface called Window is the class of the global objects. `args` is
  * described at nt.script.Member; a bad letter returns -1. */
 NT_API int32_t nt_v8_interface(nt_v8_rt *, const uint8_t *name, size_t len, int32_t parent);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
+/* Makes a global object ahead of time, which is most of the work of opening a world. Returns 0 if
+ * there is one already. Call it while nobody waits. */
+NT_API int32_t nt_v8_prepare(nt_v8_rt *);
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, uint32_t group, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
@@ -197,6 +201,13 @@ NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const ui
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
+/* The node whose wrapper a RemoteObjectId of the session names. Returns 0 when it names none. */
+NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t *id, size_t len, nt_v8_node *out);
+/* A value as the JSON of a Runtime.RemoteObject, held by the session under an object group. Returns 0
+ * without a session. */
+NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);
+/* Tells every session of the world's group about an exception that nothing caught. */
+NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column);
 
 #ifdef __cplusplus
 }

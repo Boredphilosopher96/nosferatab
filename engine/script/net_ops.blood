@@ -1,0 +1,276 @@
+/// What [[NET_SOURCE]] needs from the engine: URLs, text encodings, requests and `blob:` addresses.
+/// The interfaces themselves are JavaScript, because most of what they do is to juggle promises and
+/// JavaScript values.
+namespace nt.script
+
+const NET_LOAD: u32 = 0x5a00
+const PARSE_URL: u32 = 0x5a01
+const CHANGE_URL: u32 = 0x5a02
+const UNESCAPE: u32 = 0x5a03
+const NET_ENCODE: u32 = 0x5a04
+const NET_DECODE: u32 = 0x5a05
+const NET_ENCODING_OF: u32 = 0x5a06
+const START_REQUEST: u32 = 0x5a07
+const CANCEL_REQUEST: u32 = 0x5a08
+const KEEP_BLOB: u32 = 0x5a09
+const DROP_BLOB: u32 = 0x5a0a
+const BASE_URL: u32 = 0x5a0b
+const RANDOM: u32 = 0x5a0c
+
+/// The first parameters of [[NET_SOURCE]].
+priv const NET_FUNCTIONS: [u32; 12] = [
+    PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
+]
+
+/// How the parts of a URL follow each other in what `parseUrl` gives. `changeUrl` names them by index.
+priv const URL_PARTS: [u32; 11] = [HREF, PROTOCOL, USER_NAME, PASSWORD, HOST_PORT, HOST_NAME, PORT, PATH_NAME, SEARCH, HASH, LOCATION_ORIGIN]
+
+/// A request of a script, and the function that hears of its answer.
+@derive(Copy)
+pub struct NetCall { pub id: nt.net.RequestId, pub world: World, pub function: Value }
+
+/// Announces the names in a new world.
+priv fn open_net(h: Host, world: World) needs { Js } {
+    let .Some(setup) = run_script(h, world, NET_SETUP, "", 1) else { return }
+    let load = Js.host_function(world, NET_LOAD, 0.0)
+    let this = Js.undefined()
+    if invoke(h, world, setup, this, [load]) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(load)
+    Js.drop_value(setup)
+}
+
+/// Compiles [[NET_SOURCE]] and answers with what it makes. `args` are the functions that
+/// [[NET_SETUP]] saved before the page could replace them.
+priv fn load_net(c: Call, args: [Arg]) needs { Js } {
+    let factory = match try Js.run(c.world, NET_SOURCE, "", 1) {
+        .Ok(v) => v
+        .Err(e) => { return rethrow(move e) }
+    }
+    let given = [Js.host_function(c.world, op, 0.0) for op in NET_FUNCTIONS]
+    for i in 1..args.len() { given.push(Js.keep(Value { raw: args[i].handle })) }
+    let this = Js.undefined()
+    match try Js.call(c.world, factory, this, given) {
+        .Ok(v) => ret_own(v)
+        .Err(e) => rethrow(move e)
+    }
+    Js.drop_value(this)
+    Js.drop_value(factory)
+    for v in given { Js.drop_value(v) }
+}
+
+/// The first argument of each call is the function's own number, which nothing here uses.
+priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
+    match c.op {
+        NET_LOAD => load_net(c, args)
+        PARSE_URL => {
+            let base: Option<nt.net.Url> = .None
+            if is_a(arg(args, 2), .Text) {
+                base = nt.net.Url.parse(arg_text(args, 2, text), .None)
+                if base.is_none() { return Js.ret_null() }
+            }
+            ret_url(nt.net.Url.parse(arg_text(args, 1, text), base))
+        }
+        CHANGE_URL => {
+            let part = arg(args, 2).number.to_u64()
+            let .Some(u) = nt.net.Url.parse(arg_text(args, 1, text), .None) else { return Js.ret_null() }
+            if part >= URL_PARTS.len() { return Js.ret_null() }
+            // Unlike `location`, these leave no lone mark behind.
+            if arg_text(args, 3, text).is_empty() && URL_PARTS[part] == HASH { return ret_url(.Some(nt.net.Url { fragment: "", ..u })) }
+            if arg_text(args, 3, text).is_empty() && URL_PARTS[part] == SEARCH { return ret_url(.Some(nt.net.Url { query: "", ..u })) }
+            // What a setter can't use it ignores.
+            ret_url(.Some(with_part(u, URL_PARTS[part], arg_text(args, 3, text)) ?? u))
+        }
+        UNESCAPE => {
+            let out = ""
+            std.enc.push_percent_decode_lossy(mut out, arg_text(args, 1, text))
+            Js.ret_text(out)
+        }
+        NET_ENCODE => ret_own(Js.bytes(c.world, std.bytes.of_str(arg_text(args, 1, text))))
+        NET_DECODE => {
+            let bytes = bytes_of(args, 1)
+            let flags = arg(args, 3).number.to_u32()
+            match decode_text(bytes, arg_text(args, 2, text), flags & 1 != 0, flags & 2 != 0) {
+                .Some(s) => Js.ret_text(s)
+                .None => Js.ret_null()
+            }
+        }
+        NET_ENCODING_OF => {
+            let label = arg_text(args, 1, text)
+            match nt.html.encoding_name(label) {
+                .Some(name) => Js.ret_text(name)
+                .None => {
+                    let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "js.encoding.other", nt.base.NodeId.none()) })
+                    Js.ret_null()
+                }
+            }
+        }
+        START_REQUEST => start_request(c, args, text)
+        CANCEL_REQUEST => {
+            let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
+            let _ = c.host.page.with({ mut p => p.cancel(id) })
+            forget_call(c.host, id)
+            Js.ret_undefined()
+        }
+        KEEP_BLOB => {
+            let bytes = Option.Some(bytes_of(args, 1))
+            let b: [u8; 16] = [0; 16]
+            let _ = c.host.with_web({ mut w => w.random.fill(mut b) })
+            let url = "blob:${origin_of(page_url(c.host))}/${uuid(b)}"
+            let _ = c.host.page.with({ mut p => p.keep_blob(url, arg_text(args, 2, text), std.mem.take(mut bytes) ?? []) })
+            Js.ret_text(url)
+        }
+        DROP_BLOB => {
+            let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.drop_blob(arg_text(args, 1, text)) }) })
+            Js.ret_undefined()
+        }
+        BASE_URL => Js.ret_text((c.host.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()).href())
+        RANDOM => {
+            let bytes = Vec.filled<u8>(std.num.min(arg(args, 1).number.to_u64(), 65536), 0)
+            let _ = c.host.with_web({ mut w => w.random.fill(mut bytes) })
+            ret_own(Js.bytes(c.world, bytes))
+        }
+        _ => Js.throw_type("Illegal invocation")
+    }
+}
+
+priv fn bytes_of(args: [Arg], i: u64) -> Vec<u8> needs { Js } {
+    let out: Vec<u8> = []
+    if arg(args, i).handle != 0 { let _ = Js.read_bytes(Value { raw: arg(args, i).handle }, mut out) }
+    out
+}
+
+priv fn ret_url(u: Option<nt.net.Url>) needs { Js } {
+    let .Some(url) = u else { return Js.ret_null() }
+    // No part of a parsed URL can hold a line break.
+    Js.ret_text(std.text.join([url_part(url, op) for op in URL_PARTS], "\n"))
+}
+
+/// https://encoding.spec.whatwg.org/#decode. `x-bytes` makes one character of each byte. `None` when
+/// `fatal` and something is malformed.
+priv fn decode_text(bytes: [u8], encoding: view str, keeps_mark: bool, fatal: bool) -> Option<str> {
+    let out = match encoding {
+        "x-bytes" => {
+            let out = ""
+            for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }
+            return .Some(out)
+        }
+        "windows-1252" => { return .Some(std.text.from_windows_1252(bytes)) }
+        "utf-16le" | "utf-16be" => {
+            let low: u64 = if encoding == "utf-16le" { 0 } else { 1 }
+            let units: Vec<u16> = []
+            for i in 0..bytes.len() / 2 { units.push(bytes[i * 2 + low].to_u16() | (bytes[i * 2 + 1 - low].to_u16() << 8)) }
+            if bytes.len() % 2 != 0 {
+                if fatal { return .None }
+                units.push(0xfffd)
+            }
+            let made = std.utf16.utf16_to_utf8_lossy(units)
+            // Only a lone surrogate doesn't survive the way there and back.
+            if fatal && std.utf16.utf8_to_utf16(made) != units { return .None }
+            made
+        }
+        _ => match try std.bytes.to_str(bytes) {
+            .Ok(s) => s
+            .Err(_) => {
+                if fatal { return .None }
+                std.text.from_utf8_lossy(bytes)
+            }
+        }
+    }
+    if !keeps_mark && out.starts_with("\u{feff}") { return .Some(out[3..].clone()) }
+    .Some(out)
+}
+
+/// `n\0v\0`, which no header can contain.
+priv fn read_headers(text: str) -> Vec<nt.net.Header> {
+    let parts = std.text.split(text, "\0")
+    let out: Vec<nt.net.Header> = []
+    for i in 0..parts.len() / 2 { out.push(nt.net.Header { name: parts[i * 2].clone(), value: parts[i * 2 + 1].clone() }) }
+    out
+}
+
+priv fn write_headers(headers: [nt.net.Header]) -> str {
+    let out = ""
+    for h in headers {
+        out.push(h.name)
+        out.push("\0")
+        out.push(h.value)
+        out.push("\0")
+    }
+    out
+}
+
+priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
+    let url = nt.net.Url.parse(arg_text(args, 1, text), .None) ?? nt.net.Url { path: "invalid", ..nt.net.Url.blank() }
+    let headers = read_headers(arg_text(args, 3, text).to_owned())
+    if arg_bool(args, 8) {
+        if nt.net.find_header(headers, "cache-control").is_none() { headers.push(nt.net.Header { name: "Cache-Control", value: "no-cache" }) }
+        if nt.net.find_header(headers, "pragma").is_none() { headers.push(nt.net.Header { name: "Pragma", value: "no-cache" }) }
+    }
+    let body = bytes_of(args, 4)
+    let method = arg_text(args, 2, text).to_owned()
+    let slot = Option.Some((move url, move headers, move body, move method))
+    let id = c.host.page.with() { mut p =>
+        let .Some(given) = std.mem.replace(mut slot, .None) else { return nt.net.RequestId { raw: 0 } }
+        let (url, headers, body, method) = move given
+        let ask = nt.net.Ask.get(url, .Fetch, p.net_owner, p.url)
+        ask.method = move method
+        ask.headers = move headers
+        ask.body = move body
+        ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 => .SameOrigin, _ => .Cors }
+        ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
+        ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
+        ask.stream = true
+        p.start(move ask)
+    } ?? nt.net.RequestId { raw: 0 }
+    let function = Js.keep(Value { raw: arg(args, 9).handle })
+    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function }) })
+    Js.ret_number(id.raw.to_f64())
+}
+
+priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
+    h.with_web() { mut w =>
+        for x in w.calls { if x.id == id { return Option.Some(x) } }
+        Option.None
+    } ?? .None
+}
+
+priv fn forget_call(h: Host, id: nt.net.RequestId) needs { Js } {
+    let .Some(x) = find_call(h, id) else { return }
+    let _ = h.with_web({ mut w => w.calls.retain({ x => x.id != id }) })
+    Js.drop_value(x.function)
+}
+
+/// Tells a script what became of its request. Each piece of news is a task.
+priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
+    let id = nt.net.news_id(news)
+    // The script may have given up meanwhile.
+    let .Some(call) = find_call(h, id) else { return }
+    let last = false
+    let args: Vec<Value> = []
+    match move news {
+        .Began { id: _, head } => {
+            let access = match head.access { .Basic => 0.0, .Cors => 1.0, .Opaque => 2.0, .OpaqueRedirect => 3.0 }
+            args = [
+                Js.number(0.0), Js.number(access), Js.number(head.status.to_f64()), Js.text(head.reason), Js.text(head.url)
+                Js.text(write_headers(head.headers)), Js.boolean(head.redirected)
+            ]
+        }
+        .Piece { id: _, bytes } => { args = [Js.number(1.0), Js.bytes(call.world, bytes)] }
+        .Ended { .. } => {
+            args = [Js.number(2.0)]
+            last = true
+        }
+        .Failed { .. } | .Loaded { .. } => {
+            args = [Js.number(3.0)]
+            last = true
+        }
+    }
+    let function = call.function
+    if last { let _ = h.with_web({ mut w => w.calls.retain({ x => x.id != id }) }) } else { function = Js.keep(call.function) }
+    let this = Js.undefined()
+    if invoke(h, call.world, function, this, args) is .Some(v) { Js.drop_value(v) }
+    Js.drop_value(this)
+    Js.drop_value(function)
+    for v in args { Js.drop_value(v) }
+}
