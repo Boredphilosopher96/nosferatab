@@ -5,7 +5,9 @@
 #
 # Usage: native/deps/v8/build.sh DIR [plain|lto]
 #   DIR    where to put about 15 GB of sources and objects. The result is DIR/out.
+#          All that is written goes there, Rust's own files included. Delete it afterwards.
 #   plain  without Chrome's profile of its C++ code; lto  with link-time optimization (Linux only)
+# JOBS says how many cores to use, and is all of them by default.
 # Needs git, curl, python3 and rustup, and Xcode on a Mac.
 #
 # At the next Chromium pin, take the rusty_v8 tag with the same milestone and change the block below.
@@ -27,10 +29,12 @@ case $(uname -s)-$(uname -m) in
   *) echo "native/deps/v8: no build for this system" >&2; exit 2 ;;
 esac
 
-[ $# -ge 1 ] || { sed -n '6,9p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '6,12p' "$0" >&2; exit 2; }
 kind=${2:-}
 mkdir -p "$1"
 cd "$1"
+export RUSTUP_HOME=$PWD/rustup CARGO_HOME=$PWD/cargo TMPDIR=$PWD/tmp
+mkdir -p "$TMPDIR"
 if [ ! -d src/.git ]; then
   git init -q src
   git -C src remote add origin https://github.com/denoland/rusty_v8
@@ -66,7 +70,7 @@ at=target/$target/release
 lib=$at/gn_out/obj/librusty_v8.a
 rm -f "$lib"
 # After the library come Rust bindings, which nobody needs here and which may fail.
-cargo build -vv --locked --release --target "$target" --features v8_enable_sandbox > ../build.log 2>&1 || true
+cargo build ${JOBS:+-j "$JOBS"} -vv --locked --release --target "$target" --features v8_enable_sandbox > ../build.log 2>&1 || true
 if [ ! -f "$lib" ]; then
   grep -vE 'Running|CARGO|\] \[[0-9]+/|cargo:' ../build.log | cut -c1-400 | tail -150 >&2
   exit 1
