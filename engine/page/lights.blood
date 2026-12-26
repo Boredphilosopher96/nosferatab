@@ -1,0 +1,384 @@
+/// What is highlighted on the page: the selection, custom highlights and what a text fragment of the URL
+/// names. Turns their places into marks for paint. After Blink's layout_selection.cc, highlight_registry.cc
+/// and text_fragment_finder.cc.
+namespace nt.page
+
+/// Where a custom highlight is.
+@derive(Copy)
+pub enum LitSpot {
+    /// A live range of the document.
+    Live { id: u32 }
+    Fixed { start: nt.dom.Point, end: nt.dom.Point }
+}
+
+/// One entry of `CSS.highlights`.
+pub struct CustomLight { pub name: nt.base.Atom, pub priority: i32, pub spots: Vec<LitSpot> }
+
+pub struct Lights {
+    priv customs: Vec<CustomLight>
+    /// The text directives of the URL that are not found yet.
+    priv sought: Vec<Directive>
+    /// Live ranges of those that are.
+    priv targets: Vec<u32>
+    /// The last frame showed some.
+    priv shown: bool
+}
+
+fn Lights.new() -> Lights { Lights { customs: [], sought: [], targets: [], shown: false } }
+
+fn Lights.is_dark(l: Lights) -> bool { l.customs.is_empty() && l.sought.is_empty() && l.targets.is_empty() }
+
+pub fn Page.set_picked(mut p: Page, range: Option<u32>) {
+    if range.is_none() && p.selected.is_none() { return }
+    p.selected = range
+    p.invalidate(.Paint)
+}
+
+pub fn Page.clear_customs(mut p: Page) {
+    if p.lights.customs.is_empty() { return }
+    p.lights.customs.clear()
+    p.invalidate(.Paint)
+}
+
+/// They come in the order in which they were registered.
+pub fn Page.add_custom(mut p: Page, name: view str, priority: i32) {
+    let atom = p.names.intern(as_ident(name))
+    p.lights.customs.push(CustomLight { name: atom, priority, spots: [] })
+    p.invalidate(.Paint)
+}
+
+/// As a selector must write the name, which is how rules keep it.
+priv fn as_ident(name: view str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 128 && !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95) { out.push("\\") }
+        if b < 128 || name.is_char_boundary(i) { out.push(name[i..i + std.text.scalar_len(b)]) }
+    }
+    out
+}
+
+pub fn Page.add_spot(mut p: Page, spot: LitSpot) {
+    let n = p.lights.customs.len()
+    if n != 0 { p.lights.customs[n - 1].spots.push(spot) }
+}
+
+/// A script moved a range, which may be highlighted.
+pub fn Page.range_moved(mut p: Page) { if p.selected.is_some() || !p.lights.is_dark() { p.invalidate(.Paint) } }
+
+/// Together the highlights walk over this many nodes and mark this many texts in a frame.
+priv const MAX_LIT_STEPS: u64 = 1_000_000
+priv const MAX_MARKS: u64 = 200_000
+
+/// All that paint must highlight. `in_field` says that a text control shows its own selection, so the page has none.
+priv fn gather_lights(mut p: Page, in_field: bool) -> nt.paint.Highlights needs { nt.text.Shaper } {
+    let out = nt.paint.Highlights.none()
+    if p.lights.is_dark() && (in_field || p.selected.is_none()) {
+        if p.lights.shown { p.fragments.changes.all() }
+        p.lights.shown = false
+        return out
+    }
+    if !p.lights.sought.is_empty() { seek_targets(mut p) }
+    let left = MAX_LIT_STEPS
+    let order: Vec<u64> = [i for i in 0..p.lights.customs.len()]
+    let customs: view Vec<CustomLight> = p.lights.customs
+    order.sort_by({ (a: u64, b: u64) -> Ordering => customs[a].priority.cmp(customs[b].priority) })
+    for i in order {
+        let places: Vec<(nt.dom.Point, nt.dom.Point)> = []
+        let name = p.lights.customs[i].name
+        for s in p.lights.customs[i].spots {
+            match s {
+                .Live { id } => places.push(p.doc.range(id))
+                .Fixed { start, end } => if is_place(p.doc, start) && is_place(p.doc, end) { places.push((start, end)) }
+            }
+        }
+        light_places(mut p, mut out, .Highlight, name, places, mut left)
+    }
+    if !p.lights.targets.is_empty() {
+        let places = [p.doc.range(id) for id in p.lights.targets]
+        light_places(mut p, mut out, .TargetText, nt.base.Atom.none(), places, mut left)
+    }
+    if !in_field && p.selected is .Some(id) {
+        light_places(mut p, mut out, .Selection, nt.base.Atom.none(), [p.doc.range(id)], mut left)
+    }
+    out.sort()
+    if p.lights.shown || !out.spans.is_empty() { p.fragments.changes.all() }
+    p.lights.shown = !out.spans.is_empty()
+    out
+}
+
+/// Whether a place that nothing keeps up to date is still one.
+priv fn is_place(d: nt.dom.Doc, at: nt.dom.Point) -> bool {
+    if at.node.is_none() || d.node(at.node).flags & nt.dom.CONNECTED == 0 && at.node != nt.dom.ROOT { return false }
+    if d.kind(at.node) is .Text | .Comment | .Instruction { return at.offset.to_u64() <= utf16_len(d.text(at.node)) }
+    at.offset == 0 || !d.child_at(at.node, at.offset - 1).is_none()
+}
+
+/// Where the last piece of a text on a line ends. Collapsed spaces may follow.
+priv fn shown_end(p: Page, n: nt.base.NodeId) -> u32 {
+    let first = (p.first_fragment(n) ?? nt.base.FragmentId { raw: 0 }).raw.to_u64()
+    let out: u32 = 0
+    for f in p.fragments.fragments[first..p.end_of_pieces(first)] {
+        if f.node == n && f.kind == .Text { out = std.num.max(out, p.fragments.pieces[f.text.to_u64()].end) }
+    }
+    out
+}
+
+/// Marks everything between the places as one layer.
+priv fn light_places(
+    mut p: Page, mut out: nt.paint.Highlights, kind: nt.css.Pseudo, name: nt.base.Atom, places: [(nt.dom.Point, nt.dom.Point)], mut left: u64
+) needs { nt.text.Shaper } {
+    let layer = out.kinds.len().to_u32()
+    out.kinds.push(kind)
+    let found: Vec<nt.paint.Mark> = []
+    let top = nt.dom.ROOT
+    for (start, end) in places {
+        if start == end { continue }
+        if p.doc.node(start.node).flags & nt.dom.CONNECTED == 0 && start.node != top || p.doc.compare_points(start, end) != .Some(-1) { continue }
+        let d = p.doc
+        let has_text = d.kind(start.node) == .Text
+        let child = if has_text { nt.base.NodeId.none() } else { d.child_at(start.node, start.offset) }
+        let at = if has_text { start.node } else if !child.is_none() { child } else { d.next_after(start.node, top) }
+        let is_in = !(d.kind(end.node) is .Element | .Document | .Fragment)
+        let stop = if is_in { d.next_after(end.node, top) } else {
+            let c = d.child_at(end.node, end.offset)
+            if c.is_none() { d.next_after(end.node, top) } else { c }
+        }
+        let before = found.len()
+        while !at.is_none() && at != stop && left > 0 && found.len() + out.spans.len() < MAX_MARKS {
+            left -= 1
+            if p.first_fragment(at) is .Some(f) {
+                let mark = nt.paint.Mark { node: at, layer, from: 0, to: std.u32.MAX, goes_on: true, light: nt.style.PLAIN_LIGHT, space: 0.0 }
+                if p.doc.kind(at) == .Text {
+                    let text = p.doc.text(at)
+                    if at == start.node { mark.from = byte_at(text, start.offset, false) }
+                    mark.to = if at == end.node { byte_at(text, end.offset, true) } else { text.len().to_u32() }
+                    found.push(mark)
+                } else if p.fragments.fragments[f.raw.to_u64()].kind == .Image || p.doc.is_html(at, nt.base.names.BR) { found.push(mark) }
+            }
+            at = p.doc.next_in(at, top)
+        }
+        if found.len() > before {
+            let k = found.len() - 1
+            found[k].goes_on = false
+            if p.doc.kind(found[k].node) == .Text { found[k].to = std.num.min(found[k].to, shown_end(p, found[k].node)) }
+        }
+    }
+    found.sort_by({ (a: nt.paint.Mark, b: nt.paint.Mark) -> Ordering => if a.node != b.node { a.node.raw.cmp(b.node.raw) } else { a.from.cmp(b.from) } })
+    let known: std.Map<u32, nt.style.Light> = std.Map.new()
+    let first = out.spans.len()
+    for m in mut found {
+        let k = out.spans.len()
+        if k > first && out.spans[k - 1].node == m.node && m.from <= out.spans[k - 1].to {
+            out.spans[k - 1].to = std.num.max(out.spans[k - 1].to, m.to)
+            continue
+        }
+        if m.from >= m.to { continue }
+        // A break and a text have no style of their own.
+        let is_own = p.doc.kind(m.node) != .Text && !p.doc.is_html(m.node, nt.base.names.BR)
+        let whose = if is_own { m.node } else { p.doc.parent_or_host(m.node) }
+        let id = p.styles.of(whose)
+        if kind == .Selection {
+            if !p.styles.is_selectable(id) { continue }
+            m.space = p.styles.space_width(id)
+        }
+        m.light = p.styles.light_of(p.doc, p.names, p.states, whose, kind, name, mut known)
+        if kind == .Highlight && m.light.style.is_none() { continue }
+        out.spans.push(m)
+    }
+}
+
+/// `text=[before-,]start[,end][,-after]` of a URL.
+priv struct Directive { before: str, start: str, end: str, after: str }
+
+/// TextDirective::Create.
+priv fn directive_of(raw: view str) -> Option<Directive> {
+    let d = Directive { before: "", start: "", end: "", after: "" }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at <= raw.len() {
+        let next = at
+        while next < raw.len() && raw.byte(next) != 44 { next += 1 }
+        parts.push(raw[at..next].clone())
+        at = next + 1
+    }
+    let (from, to) = (0u64, parts.len())
+    if to > 4 { return .None }
+    if to > 1 && parts[0].ends_with("-") {
+        d.before = plain_word(parts[0][0..parts[0].len() - 1])
+        from = 1
+    }
+    if to > from + 1 && parts[to - 1].starts_with("-") {
+        d.after = plain_word(parts[to - 1][1..])
+        to -= 1
+    }
+    if to <= from || to > from + 2 { return .None }
+    for k in from..to { if parts[k].is_empty() || parts[k].starts_with("-") || parts[k].ends_with("-") { return .None } }
+    d.start = plain_word(parts[from])
+    if to == from + 2 { d.end = plain_word(parts[from + 1]) }
+    if d.start.is_empty() { .None } else { .Some(d) }
+}
+
+/// Decoded, with small letters and single spaces.
+priv fn plain_word(raw: view str) -> str {
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, raw)
+    let out = ""
+    for c in plain.chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\u{a0}' { if !out.is_empty() && !out.ends_with(" ") { out.push(" ") } }
+        else { push_small(mut out, c) }
+    }
+    out
+}
+
+priv fn push_small(mut out: str, c: std.text.Char) {
+    let one = ""
+    std.text.push_char(mut one, c)
+    out.push(one.lower())
+}
+
+/// Takes the fragment directive, which starts with `:~:`, off a URL. Scripts never see it.
+pub fn take_directive(mut url: nt.net.Url) -> Option<str> {
+    let at = (try url.fragment.find(":~:")).ok()?
+    let rest = url.fragment[at + 3..].clone()
+    url.fragment = url.fragment[0..at].clone()
+    .Some(rest)
+}
+
+/// Looks for the texts that a directive names from now on, and forgets the last ones.
+pub fn Page.set_directive(mut p: Page, directive: Option<str>) {
+    for id in std.mem.take(mut p.lights.targets) { p.doc.drop_range(id) }
+    p.lights.sought.clear()
+    if directive is .Some(all) {
+        for part in all.split("&") {
+            if part.starts_with("text=") && p.lights.sought.len() < MAX_DIRECTIVES && directive_of(part[5..]) is .Some(d) { p.lights.sought.push(d) }
+        }
+    }
+    if p.lights.shown || !p.lights.sought.is_empty() { p.invalidate(.Paint) }
+}
+priv const MAX_DIRECTIVES: u64 = 50
+
+/// The text of the page as a reader sees it, in small letters. A line feed stands between blocks.
+priv struct Reading {
+    text: str
+    /// For each byte, its text node in `nodes` and the byte there.
+    places: Vec<(u32, u32)>
+    nodes: Vec<nt.base.NodeId>
+}
+
+priv fn read_page(p: Page) -> Reading {
+    let out = Reading { text: "", places: [], nodes: [] }
+    let at = p.doc.next_in(nt.dom.ROOT, nt.dom.ROOT)
+    let block = nt.base.NodeId.none()
+    // The last one collapses at the end of a line.
+    let is_soft = false
+    while !at.is_none() {
+        let has_box = p.first_fragment(at) is .Some(_)
+        if p.doc.kind(at) == .Text && has_box {
+            let up = p.doc.node(at).parent
+            while !up.is_none() && up != nt.dom.ROOT && p.styles.box_of(p.styles.of(up)).display is .Inline | .Contents { up = p.doc.node(up).parent }
+            let row = out.nodes.len().to_u32()
+            if up != block && !out.text.is_empty() {
+                if is_soft && out.text.ends_with(" ") {
+                    out.text = out.text[0..out.text.len() - 1].clone()
+                    out.places.truncate(out.text.len())
+                }
+                out.text.push("\n")
+                out.places.push((row, 0))
+            }
+            block = up
+            out.nodes.push(at)
+            let from: u32 = 0
+            let all = p.doc.text(at)
+            while from.to_u64() < all.len() {
+                let next = from.to_u64() + std.text.scalar_len(all.byte(from.to_u64()))
+                let c = all[from.to_u64()..next]
+                let is_space = c is " " | "\n" | "\t" | "\r" | "\u{a0}"
+                if is_space {
+                    if !out.text.is_empty() && !out.text.ends_with(" ") && !out.text.ends_with("\n") { out.text.push(" ") }
+                    is_soft = c != "\u{a0}"
+                } else { out.text.push(c.lower()) }
+                while out.places.len() < out.text.len() { out.places.push((row, from)) }
+                from = next.to_u32()
+            }
+        }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    out
+}
+
+/// Whether a word can start or end at the byte.
+priv fn is_edge(text: view str, at: u64) -> bool {
+    if at == 0 || at >= text.len() { return true }
+    let (a, b) = (text.byte(at - 1), text.byte(at))
+    !(is_word_byte(a) && is_word_byte(b))
+}
+priv fn is_word_byte(b: u8) -> bool { b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b >= 0xc3 && b < 0xe0 }
+
+/// The next place of `word` from byte `from` on, with whole words.
+priv fn find_word(text: view str, word: view str, from: u64) -> Option<u64> {
+    let at = from
+    while at <= text.len() {
+        let k = at + (try text[at..].find(word)).ok()?
+        if is_edge(text, k) && is_edge(text, k + word.len()) { return .Some(k) }
+        at = k + 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    .None
+}
+
+/// TextFragmentFinder::FindMatch.
+priv fn match_of(text: view str, d: Directive) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    // Each round starts at a later match, and a page can't make them many.
+    for _ in 0..10_000 {
+        let start = from
+        if !d.before.is_empty() {
+            let k = find_word(text, d.before, from)?
+            from = k + 1
+            while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+            start = k + d.before.len()
+            while start < text.len() && (text.byte(start) == 32 || text.byte(start) == 10) { start += 1 }
+            if !text[start..].starts_with(d.start) || !is_edge(text, start + d.start.len()) { continue }
+        } else {
+            start = find_word(text, d.start, from)?
+            from = start + 1
+            while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+        }
+        let end = start + d.start.len()
+        loop {
+            if !d.end.is_empty() { end = find_word(text, d.end, end)? + d.end.len() }
+            if d.after.is_empty() { return .Some((start, end)) }
+            let k = end
+            while k < text.len() && (text.byte(k) == 32 || text.byte(k) == 10) { k += 1 }
+            if text[k..].starts_with(d.after) && is_edge(text, k + d.after.len()) { return .Some((start, end)) }
+            if d.end.is_empty() { break }
+        }
+    }
+    .None
+}
+
+/// Looks for the texts that the URL names, until the page has loaded.
+priv fn seek_targets(mut p: Page) {
+    let r = read_page(p)
+    let found: Vec<(nt.dom.Point, nt.dom.Point)> = []
+    let kept: Vec<Directive> = []
+    for d in move std.mem.take(mut p.lights.sought) {
+        match match_of(r.text, d) {
+            .Some((from, to)) if to > from => {
+                let (a, b) = (r.places[from], r.places[to - 1])
+                let (first, last) = (r.nodes[a.0.to_u64()], r.nodes[b.0.to_u64()])
+                let (one, other) = (p.doc.text(first), p.doc.text(last))
+                let end = b.1.to_u64() + std.text.scalar_len(other.byte(b.1.to_u64()))
+                found.push((nt.dom.Point { node: first, offset: utf16_len(one[0..a.1.to_u64()]).to_u32() }, nt.dom.Point { node: last, offset: utf16_len(other[0..end]).to_u32() }))
+            }
+            _ => if p.ready != .Complete { kept.push(move d) }
+        }
+    }
+    p.lights.sought = kept
+    for (start, end) in found {
+        let id = p.doc.add_range()
+        p.doc.set_range(id, start, end)
+        p.lights.targets.push(id)
+    }
+}
