@@ -1,0 +1,234 @@
+/// `clip-path`, `mask` and `filter` of an HTML element that name an element of an `svg` in the page, after
+/// Blink's `clip_path_clipper.cc`, `svg_mask_painter.cc` and `filter_effect_builder.cc`.
+///
+/// What they name draws with the styles of the page, so this happens before anything is painted.
+namespace nt.paint
+
+/// What one layer of the page takes from the elements it names.
+priv struct Reference {
+    row: u32
+    /// The outline that `clip-path` keeps, on the page, and its fill rule.
+    cut: Option<(nt.svg.Path, u32)>
+    /// By layer of `mask-image`.
+    masks: Vec<MaskContent>
+    /// What `filter` does, first to last. Empty without a reference in it.
+    passes: Vec<FilterPass>
+    /// Where the results of these filters can be.
+    area: Option<RectF>
+}
+
+/// What a `mask` element draws, on the page. Nothing for a name that leads nowhere.
+priv struct MaskContent { layer: u32, list: List, by_lightness: bool }
+
+priv enum FilterPass {
+    Functions(Vec<Filter>)
+    /// The steps of a `filter` element, how its coordinates lie on the page, and the area it draws in.
+    Steps { words: Vec<u32>, to_page: nt.svg.Affine, whole: RectF }
+}
+
+/// The reference of a layer, if it has any.
+priv fn reference_of(all: Vec<Reference>, row: u64) -> Option<view Reference> {
+    let from: u64 = 0
+    let to = all.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if all[middle].row.to_u64() < row { from = middle + 1 } else { to = middle }
+    }
+    if from < all.len() && all[from].row.to_u64() == row { .Some(all[from]) } else { .None }
+}
+
+/// Whether a value of `filter` or `mask-image` names an element of the page.
+priv fn names_element(v: Option<view nt.css.Value>) -> bool {
+    let .Some(v) = v else { return false }
+    if is_page_reference(v) { return true }
+    if v is .List { items, .. } {
+        for x in items { if is_page_reference(x) { return true } }
+    }
+    false
+}
+
+/// Draws and measures all that the layers of the page refer to, or only finds the clips.
+priv fn find_references(
+    page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, mut ledger: nt.base.Ledger, only_clips: bool
+) -> Vec<Reference> needs { nt.text.Shaper } {
+    let out: Vec<Reference> = []
+    let w = SvgWork.new()
+    // What each layer and all in it can draw on, for the regions of filters.
+    let seen: Vec<RectF> = []
+    for row in 1..p.layers.len() {
+        let i = p.layers[row].fragment.to_u64()
+        let id = tree.fragments[i].style
+        if styles.style(id).rare == 0 { continue }
+        let clips = names_element(rare_value(styles, id, nt.css.prop.CLIP_PATH))
+        let masks = !only_clips && names_element(rare_value(styles, id, nt.css.prop.MASK_IMAGE))
+        let filters = !only_clips && names_element(rare_value(styles, id, nt.css.prop.FILTER))
+        if !(clips || masks || filters) { continue }
+        let ground = ground_of(p, styles, tree, i)
+        let zoom = styles.zoom_of(id)
+        let at = unsnapped_rect(ground.at)
+        let to_page = nt.svg.Affine.moving(at.x.to_f64(), at.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
+        // Everything in the elements has its lengths without the zoom.
+        let box = nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: at.w / zoom, y1: at.h / zoom }
+        let one = Reference { row: row.to_u32(), cut: .None, masks: [], passes: [], area: .None }
+        let node = tree.fragments[i].node
+        if clips {
+            // All pieces of an inline box have the clip of the first.
+            let first = unsnapped_rect(clip_ground(p, styles, tree, i).at)
+            let from = nt.svg.Affine.moving(first.x.to_f64(), first.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
+            one.cut = page_clip(page, mut styles, mut w, mut ledger, tree, id, node, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: first.w / zoom, y1: first.h / zoom }, from)
+        }
+        if masks { one.masks = page_masks(page, mut styles, mut w, mut ledger, tree, ground, zoom) }
+        if filters {
+            // PaintLayer::UpdateFilterReferenceBox: shares count from all that is drawn, but from the corner of the box.
+            if seen.is_empty() { seen = all_seen(p, page.doc, styles, tree) }
+            let whole = if seen[i].is_empty() { at } else { at.union(seen[i]) }
+            let around = nt.svg.Bounds { x0: (whole.x - at.x) / zoom, y0: (whole.y - at.y) / zoom, x1: (whole.right() - at.x) / zoom, y1: (whole.bottom() - at.y) / zoom }
+            let space = SvgSpace { w: box.x1, h: box.y1, to_box: to_page, depth: 0 }
+            one.passes = page_filters(page, mut styles, mut w, mut ledger, id, node, around, space)
+            one.area = passes_area(one.passes, if p.inks.len() > 0 { p.inks[i] } else { at })
+        }
+        out.push(move one)
+    }
+    if w.left == 0 { ledger.note(.Paint, .Visual, "svg.too-many", nt.dom.ROOT) }
+    out
+}
+
+/// SVGViewportResolver: the size that percentages in a resource refer to, which is that of the `svg` around it.
+priv fn space_around(page: SvgPage, styles: nt.style.Styles, tree: nt.layout.Tree, node: nt.base.NodeId) -> SvgSpace {
+    let out = SvgSpace { w: 0.0, h: 0.0, to_box: nt.svg.IDENTITY, depth: 0 }
+    let n = page.doc.node(node).parent
+    while !n.is_none() && !(page.doc.node(n).name == nt.base.names.SVG && page.doc.node(n).ns == .Svg) { n = page.doc.node(n).parent }
+    if n.is_none() { return out }
+    if nt.svg.parse_view_box(page.doc.shown(n, nt.base.names.VIEW_BOX) ?? "") is .Some(b) {
+        out.w = b.w
+        out.h = b.h
+        return out
+    }
+    for f in tree.fragments {
+        if f.node != n || f.kind != .Image { continue }
+        let inset = svg_insets(styles, f.style, f.rect.w, f.edges)
+        let zoom = styles.zoom_of(f.style)
+        out.w = (f.rect.w.to_f64() - inset[1] - inset[3]).to_f32() / zoom
+        out.h = (f.rect.h.to_f64() - inset[0] - inset[2]).to_f32() / zoom
+        break
+    }
+    out
+}
+
+priv fn page_clip(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, tree: nt.layout.Tree, id: nt.base.StyleId, node: nt.base.NodeId
+    box: nt.svg.Bounds, to_page: nt.svg.Affine
+) -> Option<(nt.svg.Path, u32)> needs { nt.text.Shaper } {
+    let url = ""
+    if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(.Url(u)) { url = u.clone() }
+    let clip = w.find(page, url)?
+    let space = space_around(page, styles, tree, clip)
+    clip_of(page, mut styles, mut w, mut ledger, url, .Some(box), space, node, to_page)
+}
+
+priv fn page_masks(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, tree: nt.layout.Tree, ground: Ground, zoom: f32
+) -> Vec<MaskContent> needs { nt.text.Shaper } {
+    let out: Vec<MaskContent> = []
+    let named: Vec<(u32, str, Area)> = []
+    if rare_value(styles, ground.style, nt.css.prop.MASK_IMAGE) is .Some(v) {
+        for k in 0..entry_count(v) {
+            if entry(v, k) is .Url(u) && u.starts_with("#") { named.push((k.to_u32(), u.clone(), mask_fill_of(styles.rare_of(ground.style), k).origin)) }
+        }
+    }
+    for (layer, url, origin) in named {
+        let one = MaskContent { layer, list: List.new(), by_lightness: false }
+        if w.find(page, url) is .Some(mask) && page.doc.node(mask).name == nt.base.names.MASK && page.doc.node(mask).ns == .Svg {
+            let inset = match origin {
+                .Padding => edges_in(ground.border, -1.0)
+                .Content => edges_in(summed(ground.border, ground.padding), -1.0)
+                _ => EdgesF { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+            }
+            let at = unsnapped_rect(ground.at).outset(inset)
+            let to_page = nt.svg.Affine.moving(at.x.to_f64(), at.y.to_f64()).then(nt.svg.Affine.scaling(zoom.to_f64(), zoom.to_f64()))
+            let own = w.style_anywhere(page, mut styles, mut ledger, mask)
+            let matches = true
+            if layer_value(styles.rare_of(ground.style), nt.css.prop.MASK_MODE, layer.to_u64()) is .Some(m) { matches = !(m.is_kw(nt.css.kw.LUMINANCE) || m.is_kw(nt.css.kw.ALPHA)) }
+            one.by_lightness = matches && is_bright_mask(styles, own)
+            w.list.save()
+            w.list.transform(matrix_from(to_page))
+            let space = SvgSpace { to_box: to_page, ..space_around(page, styles, tree, mask) }
+            draw_mask_content(page, mut styles, mut w, mut ledger, mask, own, space, nt.svg.Bounds { x0: 0.0, y0: 0.0, x1: at.w / zoom, y1: at.h / zoom })
+            w.list.restore()
+            one.list = std.mem.replace(mut w.list, List.new())
+        }
+        out.push(move one)
+    }
+    out
+}
+
+/// BuildFilterOperations. Colors stay linear between two `filter` elements, and also in the functions after one.
+priv fn page_filters(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, id: nt.base.StyleId, node: nt.base.NodeId, box: nt.svg.Bounds
+    space: SvgSpace
+) -> Vec<FilterPass> needs { nt.text.Shaper } {
+    let out: Vec<FilterPass> = []
+    let .Some(all) = rare_value(styles, id, nt.css.prop.FILTER) else { return out }
+    let value = all.to_owned()
+    let is_linear = false
+    let functions: Vec<Filter> = []
+    for i in 0..part_count(value) {
+        match part(value, i) {
+            .Func { name, args } => { if filter_in(styles, id, name.raw, args) is .Some(f) { functions.push(f) } }
+            .Url(u) => {
+                let .Some(filter) = w.find(page, u) else { continue }
+                if page.doc.node(filter).name != nt.base.names.FILTER || page.doc.node(filter).ns != .Svg { continue }
+                if functions.len() > 0 { out.push(.Functions(std.mem.take(mut functions))) }
+                if filter_steps(page, mut styles, mut w, mut ledger, filter, node, space, box, is_linear) is .Some(g) {
+                    is_linear = g.ends_linear
+                    if g.count > 0 { out.push(.Steps { words: g.words, to_page: space.to_box, whole: g.whole }) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if functions.len() > 0 { out.push(.Functions(move functions)) }
+    if is_linear {
+        out.push(.Steps { words: steps_to_srgb(), to_page: nt.svg.IDENTITY, whole: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+    }
+    out
+}
+
+/// Where the last of the filters can draw, for a picture within `ink`.
+priv fn passes_area(passes: Vec<FilterPass>, ink: RectF) -> Option<RectF> {
+    if passes.len() == 0 { return .None }
+    let out = ink
+    for pass in passes {
+        match pass {
+            .Functions(all) => { out = filtered_ink(all.view_of(), out) }
+            .Steps { whole, to_page, .. } => {
+                if whole.is_empty() { continue }
+                let b = nt.svg.Bounds { x0: whole.x, y0: whole.y, x1: whole.right(), y1: whole.bottom() }.seen_through(to_page)
+                out = out.union(RectF { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 })
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Starts the layers for all passes, the last one outermost. [[end_passes]] ends them.
+priv fn start_passes(mut l: List, passes: Vec<FilterPass>, bounds: RectF) {
+    for back in 1..passes.len() + 1 {
+        match passes[passes.len() - back] {
+            .Functions(all) => l.filter_layer(bounds, all.view_of())
+            .Steps { words, to_page, .. } => {
+                l.save()
+                l.transform(matrix_from(to_page))
+                l.graph_layer(EVERYTHING, words.view_of())
+                if to_page.inverse() is .Some(m) { l.transform(matrix_from(m)) }
+            }
+        }
+    }
+}
+
+priv fn end_passes(mut l: List, passes: Vec<FilterPass>) {
+    for pass in passes {
+        l.restore()
+        if pass is .Steps { .. } { l.restore() }
+    }
+}
