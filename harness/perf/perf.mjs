@@ -242,7 +242,8 @@ const suites = {
     }
     return Object.fromEntries(Object.entries(t).flatMap(([k, v]) => { const [m, p] = spread(v); return [[`${k}Ms`, m], [`${k}P95Ms`, p]]; }));
   }),
-  // Video: change the page, and wait until the frame that shows it has arrived over the screencast.
+  // Video: change the page, and wait until the frame that shows it has arrived over the screencast. Without a
+  // rest in between this finds the limit of 60 frames a second, which both keep, and not the work of a frame.
   video: (s, base) => (s.pixels ? withServer(s, async (server) => {
     const page = await Page.open(server), t = [];
     await page.create();
@@ -254,15 +255,21 @@ const suites = {
     await ack();
     // Frames that show nothing new may follow the first one.
     await new Promise((r) => setTimeout(r, 300));
-    for (let i = 0; i < 120; i++) {
+    const change = async (i, blue) => {
       const t0 = performance.now();
-      await page.eval(`document.querySelector('.card').style.background = 'rgb(${i + 1}, 200, 200)'`);
+      await page.eval(`document.querySelector('.card').style.background = 'rgb(${i + 1}, 200, ${blue})'`);
       await ack();
-      t.push(performance.now() - t0);
+      return performance.now() - t0;
+    };
+    for (let i = 0; i < 120; i++) t.push(await change(i, 200));
+    const rested = [];
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      rested.push(await change(i, 100));
     }
     page.close();
-    const [m, p] = spread(t);
-    return { frameMs: m, frameP95Ms: p, framesPerSecond: round(1000 / m) };
+    const [m, p] = spread(t), [one, oneP95] = spread(rested);
+    return { frameMs: m, frameP95Ms: p, framesPerSecond: round(1000 / m), changeToFrameMs: one, changeToFrameP95Ms: oneP95 };
   }) : null),
   // DOM and script work inside the page, with nothing drawn. Best of 5.
   dom: (s, base) => withServer(s, async (server) => {
