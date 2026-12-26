@@ -3486,9 +3486,10 @@ static void collection_begins(v8::Isolate *iso, v8::GCType type, v8::GCCallbackF
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting = {steady_ns(), 0, used_bytes(iso), 0, type == v8::kGCTypeMarkSweepCompact, 0};
 }
-static void collection_ends(v8::Isolate *iso, v8::GCType, v8::GCCallbackFlags, void *data) {
+static void collection_ends(v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags, void *data) {
   auto *rt = static_cast<nt_v8_rt *>(data);
   rt->collecting.after = used_bytes(iso);
+  if (type == v8::kGCTypeMarkSweepCompact) rt->live = heap_size(rt);
   if (rt->collecting.before >= rt->collecting.after + kMuch) rt->dropped_much = true;
   rt->has_pool = true;
   if (rt->collections.size() >= kMaxCollections) return;
@@ -3665,11 +3666,15 @@ void nt_v8_collect(nt_v8_rt *rt) {
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
 // on a heavy page a second of processor time, and a quarter more for the next steps. So for a short pause V8
 // marks on its other threads and tidies up in its own tasks.
-void nt_v8_tidy(nt_v8_rt *rt, int32_t fully) {
+// In a gap between two commands the next one comes before that is done, so there it has to be quick. V8's threads
+// mark about 1 MB per ms, and the next command is slower by as much as 80 ms when it takes longer than the gap.
+void nt_v8_tidy(nt_v8_rt *rt, int32_t how) {
+  bool fully = how == NT_V8_TIDY_FULLY;
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   size_t now = heap_size(rt), before = fully ? rt->cleaned : rt->live;
   if (now <= 64 << 20 || now <= before + before / 2) return;
+  if (how == NT_V8_TIDY_GAP && rt->live > 256 << 20) return;
   if (fully) return nt_v8_collect(rt);
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
   rt->live = now;
