@@ -493,7 +493,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     case 's':
       if (nothing) { a.kind = NT_V8_NULL; return true; }
       break;
-    case 'T': case 'E':
+    case 'T': case 'E': case 'M':
       if (letter == 'T' ? nothing : v->IsNull()) { a.kind = NT_V8_TEXT; a.at = uint32_t(text.size()); return true; }
       break;
     case 'n': case 'g':
@@ -502,10 +502,11 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     default: break;
   }
   switch (letter) {
-    case 'S': case 's': case 'E': case 'T': {
+    case 'S': case 's': case 'E': case 'T': case 'm': case 'M': {
       Local<v8::String> s;
       if (!v->ToString(cx).ToLocal(&s)) return false;
       text.add(iso, s, a);
+      if ((letter == 'm' || letter == 'M') && v->IsObject()) a.handle = lend(rt, v);
       return true;
     }
     case 'N': case 'n':
@@ -1719,6 +1720,15 @@ nt_v8_rt *nt_v8_rt_new(nt_v8_host host, uint64_t user, uint64_t heap_limit) {
 }
 }  // extern "C"
 
+// V8 asks this only about what is no string. After Blink's CodeGenerationCheckCallbackInMainThread.
+static Local<v8::Private> code_key(v8::Isolate *iso) { return v8::Private::ForApi(iso, v8::String::NewFromUtf8Literal(iso, "nt.code")); }
+static v8::ModifyCodeGenerationFromStringsResult code_of(Local<v8::Context> cx, Local<Value> source, bool) {
+  Local<Value> text;
+  if (source->IsObject() && source.As<v8::Object>()->GetPrivate(cx, code_key(v8::Isolate::GetCurrent())).ToLocal(&text) && text->IsString())
+    return {true, text.As<v8::String>()};
+  return {true, {}};
+}
+
 static void fill_world(nt_v8_rt *rt, World *w);
 void nt_wake(nt_v8_rt *rt) {
   nt_v8_init(nullptr, 0, 0);
@@ -1740,6 +1750,7 @@ void nt_wake(nt_v8_rt *rt) {
   // No page may block, and a worker shares the thread of its page.
   rt->iso->SetAllowAtomicsWait(false);
   rt->iso->SetHostImportModuleDynamicallyCallback(import_dynamic);
+  rt->iso->SetModifyCodeGenerationFromStringsCallback(code_of);
   rt->iso->SetHostInitializeImportMetaObjectCallback(import_meta);
   rt->iso->SetIsJSApiWrapperNativeErrorCallback(is_error_object);
   nt_watch_add(rt);
@@ -1903,7 +1914,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsETNnfgdrlbot", c)) return -1;
+    if (!c || !strchr("SsETmMNnfgdrlbot", c)) return -1;
     if (c == 'r') m.radii |= 1u << m.args.size();
     m.args += c;
     if (!optional) m.required++;
@@ -2377,6 +2388,13 @@ nt_v8_val nt_v8_from_text(nt_v8_rt *rt, const uint8_t *text, size_t len) {
   Enter e(rt);
   Local<v8::String> s;
   return nt_str(rt->iso, text, len).ToLocal(&s) ? make(rt, s) : nt_v8_undefined(rt);
+}
+nt_v8_val nt_v8_code(nt_v8_rt *rt, uint32_t world, const uint8_t *text, size_t len) {
+  NT_TRY(rt, world);
+  Local<v8::Object> o = v8::Object::New(iso);
+  Local<v8::String> s;
+  if (!nt_str(iso, text, len).ToLocal(&s) || o->SetPrivate(cx, code_key(iso), s).IsNothing()) return nt_v8_undefined(rt);
+  return make(rt, o);
 }
 nt_v8_val nt_v8_from_number(nt_v8_rt *rt, double d) { Enter e(rt); return make(rt, v8::Number::New(rt->iso, d)); }
 nt_v8_val nt_v8_from_bool(nt_v8_rt *rt, int32_t b) { Enter e(rt); return make(rt, v8::Boolean::New(rt->iso, b != 0)); }

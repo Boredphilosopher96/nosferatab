@@ -37,6 +37,14 @@ const CASES = [
   `go(async () => { const d = div(); await new ReadableStream({ start(c) { for (const x of ['<p>a', 'b</p>', '<!--c-->']) c.enqueue(x); c.close() } }).pipeTo(d.streamHTML()); return d.innerHTML })`,
   `go(async () => { log = []; const w = d.streamHTMLUnsafe().getWriter(); await w.write('<x-a>1'); log.push('-'); await w.write('<x-a></x-a>'); await w.abort('no'); return [log, d.innerHTML] })`,
   `go(async () => { const w = div().streamHTML().getWriter(); await w.close(); await w.write('x') })`,
+  // Trusted types, without and with a policy that asks for them.
+  `tt = trustedTypes; p = tt.createPolicy('p', { createHTML: (...a) => a.join(), createScript: s => s, createParserOptions: o => o }); h = p.createHTML('<b>1', 2); [h + '', JSON.stringify(h), h instanceof TrustedHTML, tt.isHTML(h), tt.isScript(h), tt.emptyHTML + '', p.name, tt.defaultPolicy, T(() => p.createScriptURL('')), T(() => new TrustedHTML)]`,
+  `k = 3; [eval(p.createScript('k + 1')), (() => { const k = 5; return eval(p.createScript('k + 1')) })(), typeof eval(h), new Function(p.createScript('return 7'))()]`,
+  `d.setHTMLUnsafe(p.createHTML('<i>1</i><u>2</u>'), p.createParserOptions({ sanitizer: { removeElements: ['u'] } })); d.innerHTML`,
+  `[tt.getAttributeType('script', 'src'), tt.getAttributeType('a', 'onclick'), tt.getAttributeType('a', 'href'), tt.getPropertyType('div', 'innerHTML'), tt.getPropertyType('iframe', 'srcdoc')]`,
+  `meta = document.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = "img-src *; require-trusted-types-for 'script'"; document.head.append(meta); meta.remove(); d = document.createElement('div'); document.body.append(d); [T(() => { d.innerHTML = '1' }), T(() => { d.outerHTML = null }), T(() => d.insertAdjacentHTML('beforeend', '1')), T(() => d.appendHTMLUnsafe('1')), T(() => d.streamHTMLUnsafe()), T(() => d.setHTMLUnsafe('1', { runScripts: true })), T(() => d.setHTML('2')), d.innerHTML]`,
+  `d.innerHTML = p.createHTML('<b>3</b>'); d.appendHTMLUnsafe('4', p.createParserOptions()); d.innerHTML`,
+  `log = []; ran = []; options = o => o; tt.createPolicy('default', { createHTML: (...a) => (log.push(a), a[0] + '!'), createParserOptions: (o, ...a) => (log.push([o.runScripts, 'sanitizer' in o, ...a]), options(o)) }); d.innerHTML = '5'; d.firstChild.beforeHTMLUnsafe('6', { sanitizer: 'default' }); options = o => ({ runScripts: true }); d.innerHTML = '<script>ran.push(7)</script>'; options = () => null; [T(() => { d.innerHTML = '8' }), d.innerHTML, ran, log]`,
 ];
 (async () => {
   const browser = await chromium.launch(process.argv[2] ? { executablePath: process.argv[2] } : {});

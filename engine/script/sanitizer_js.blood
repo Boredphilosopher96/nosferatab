@@ -152,11 +152,18 @@ const run = (method, args, convert, f) => guard(`execute '${method}' on 'Sanitiz
 });
 const presets = v => { const s = text(v); if (s !== 'default') wrong(`The provided value '${s}' is not a valid enum value of type SanitizerPresets.`); return usual(); };
 
+/** Carries a state to the constructor, for a sanitizer that the page didn't make. */
+class Made {
+  #state;
+  constructor(state) { this.#state = state; }
+  static of(v) { return #state in v ? v.#state : null; }
+}
 class Sanitizer {
   #s;
   constructor() {
     const config = arguments[0];
-    this.#s = guard("construct 'Sanitizer'", () => config === undefined ? usual() : config === null || isObject(config) ? build(readConfig(config), true) : presets(config));
+    const made = isObject(config) && Made.of(config);
+    this.#s = made || guard("construct 'Sanitizer'", () => config === undefined ? usual() : config === null || isObject(config) ? build(readConfig(config), true) : presets(config));
   }
   static of(v) { return #s in v ? v.#s : null; }
   allowAttribute(attribute_) {
@@ -314,23 +321,62 @@ const words = s => {
   return out;
 };
 
-/** What the options of a method ask for: whether scripts run, and the words of the sanitizer, if any. */
+/** Reads the options of a method. `state` is the sanitizer's, if there is one, or '!' if its configuration
+ * contradicts itself, which counts only once there is a place to insert at. */
 const readOptions = (options, isSafe, type) => {
-  const how = { runs: false, words: isSafe ? defaults : null };
+  const how = { runs: false, state: undefined, isPlain: true };
   if (options === undefined || options === null) return how;
-  if (!isObject(options)) wrong(isSafe ? `The provided value is not of type '${type}'.` : type === 'ParseHTMLUnsafeOptions' ? 'Overload resolution failed.' : `The provided value is not of type '(${type} or TrustedHTMLParserOptions)'.`);
+  if (!isObject(options)) wrong(isSafe || type === 'SetHTMLUnsafeOptions' ? `The provided value is not of type '${type}'.` : 'Overload resolution failed.');
   if (!isSafe && type !== 'ParseHTMLUnsafeOptions') how.runs = !!options.runScripts;
   const v = options.sanitizer;
-  if (v !== undefined) {
-    how.words = from('sanitizer', type, () => {
-      const known = v !== null && (isObject(v) ? stateOf(v) : presets(v));
-      if (known) return words(known);
-      const config = v === null ? {} : readConfig(v);
-      // What is wrong as a whole counts only once there is a place to insert at.
-      try { return words(build(config, !isSafe)); } catch (e) { if (e instanceof Wrong && e.why === invalid) return '!'; throw e; }
-    });
-  }
+  if (v !== undefined) from('sanitizer', type, () => {
+    how.state = v !== null && (isObject(v) ? stateOf(v) : presets(v)) || undefined;
+    if (how.state) return how.isPlain = false;
+    const config = v === null ? {} : readConfig(v);
+    how.isPlain = !Object.keys(config).length;
+    try { how.state = build(config, !isSafe); } catch (e) { if (e instanceof Wrong && e.why === invalid) how.state = '!'; else throw e; }
+  });
   return how;
+};
+/** What the engine needs to know: whether scripts run, and the words of the sanitizer, if any. */
+const told = ({ runs, state }, isSafe) => ({ runs, words: state === undefined ? isSafe ? defaults : null : state === '!' ? '!' : words(state) });
+
+const copyMap = (map, give = x => x) => map && new Map([...map].map(([k, x]) => [k, give(x)]));
+const copy = s => ({
+  ...s, elements: copyMap(s.elements, e => ({ ...e, attributes: copyMap(e.attributes), removeAttributes: copyMap(e.removeAttributes) })),
+  removeElements: copyMap(s.removeElements), replaced: copyMap(s.replaced), attributes: copyMap(s.attributes),
+  removeAttributes: copyMap(s.removeAttributes), instructions: copyMap(s.instructions), removeInstructions: copyMap(s.removeInstructions),
+});
+/** The options as the `createParserOptions` of a policy gets them. */
+const shown = ({ runs, state }) => {
+  if (state === '!') wrong(invalid);
+  return state ? { runScripts: runs, sanitizer: new Sanitizer(new Made(copy(state))) } : { runScripts: runs };
+};
+/** What such a function gave. */
+const vetted = given => {
+  const how = readOptions(given, false, 'SetHTMLUnsafeOptions');
+  if (how.state === '!') wrong(invalid);
+  return told(how, false);
+};
+/** What a page that requires trusted types makes of text for the place `sink`. After Blink's
+ * core/trustedtypes/trusted_types_util.cc. `trust` is the function that `trusted_js.blood` makes. */
+const vet = (sink, trust, how, markup, isTrusted, isStream, isXml) => {
+  const policy = trust?.('policy'), type = 'TrustedHTMLParserOptions', must = isStream || how.runs || !how.isPlain;
+  if (!policy) return !must && isTrusted ? { markup, ...told(how, false) } : wrong(`This document requires '${must ? type : 'TrustedHTML'}' assignment.`);
+  const { createHTML, createParserOptions } = policy;
+  if (createParserOptions && !isXml) {
+    const given = createParserOptions(shown(how), type, sink);
+    if (given == null) wrong(`The ${type} parser options transform failed and the 'default' policy failed to execute.`);
+    return { markup, ...vetted(given) };
+  }
+  if (must) wrong(`The ${type} parser options transform failed and no 'default' policy for '${type}' has been defined.`);
+  if (!isTrusted) {
+    if (!createHTML) wrong(`This document requires 'TrustedHTML' assignment and no 'default' policy for 'TrustedHTML' has been defined.`);
+    const given = createHTML(markup, 'TrustedHTML', sink);
+    if (given == null) wrong(`This document requires 'TrustedHTML' assignment and the 'default' policy failed to execute.`);
+    markup = text(given);
+  }
+  return { markup, ...told(how, false) };
 };
 
 /** Ends streams that nobody can write to any more. */
@@ -381,16 +427,32 @@ return (what, ...args) => {
       });
     }
     case 1: {
-      const [method, on, value, options] = args;
+      // `markup` is the text of `value`. Without `mustVet` the page requires no trusted types.
+      const [method, on, markup, value, options, trust, mustVet] = args;
       return guard(`execute '${method}' on '${on}'`, () => {
-        const isSafe = !method.endsWith('Unsafe');
-        const isStream = method.startsWith('stream');
-        const markup = isStream ? '' : text(value);
-        const type = isSafe ? 'SetHTMLOptions' : on === 'Document' ? 'ParseHTMLUnsafeOptions' : 'SetHTMLUnsafeOptions';
-        if (method === 'setHTMLUnsafe' && options != null && !isObject(options)) wrong('Overload resolution failed.');
-        return { markup, ...readOptions(options, isSafe, type) };
+        const isSafe = !method.endsWith('Unsafe'), isStream = method.startsWith('stream');
+        if (!isSafe) {
+          if (method === 'setHTMLUnsafe' && options != null && !isObject(options)) wrong('Overload resolution failed.');
+          if (options != null && !isObject(options) && on !== 'Document') wrong("The provided value is not of type '(SetHTMLUnsafeOptions or TrustedHTMLParserOptions)'.");
+          const known = trust?.('options', options);
+          if (known) return { markup, ...known, runs: known.runs && on !== 'Document' };
+        }
+        const how = readOptions(options, isSafe, isSafe ? 'SetHTMLOptions' : on === 'Document' ? 'ParseHTMLUnsafeOptions' : 'SetHTMLUnsafeOptions');
+        if (isSafe || !mustVet) return { markup, ...told(how, isSafe) };
+        const place = /before|after|replace/i.test(method) ? 'Node' : on;
+        const done = vet(`${place} ${method}`, trust, how, markup, trust?.('html', value) !== undefined, isStream);
+        return on === 'Document' ? { ...done, runs: false } : done;
       });
     }
+    // `innerHTML` and its relatives in a page that requires trusted types.
+    case 4: {
+      const [name, on, markup, value, trust, isXml] = args;
+      return guard(name === 'insertAdjacentHTML' ? `execute '${name}' on '${on}'` : `set the '${name}' property on '${on}'`, () =>
+        vet(`${on} ${name}`, trust, { runs: false, isPlain: true }, markup, trust?.('html', value) !== undefined, false, isXml));
+    }
+    // For `createParserOptions` of a policy: its argument, and what is made of its answer.
+    case 5: return guard("execute 'createParserOptions' on 'TrustedTypePolicy'", () => shown(readOptions(args[0], false, 'SetHTMLUnsafeOptions')));
+    case 6: return guard("execute 'createParserOptions' on 'TrustedTypePolicy'", () => vetted(args[0]));
     case 3: return streamInto(args[0]);
   }
 };
