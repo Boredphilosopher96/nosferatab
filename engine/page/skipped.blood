@@ -1,0 +1,163 @@
+/// Which content `content-visibility: auto` skips, and what size that had. After
+/// core/display_lock/display_lock_document_state.cc in Blink.
+namespace nt.page
+
+/// By what the last look can tell that nothing has changed.
+@derive(Copy, Eq)
+struct Looked { places: u64, version: u64, focus: nt.base.NodeId, count: u64 }
+fn Looked.new() -> Looked { Looked { places: 0, version: 0, focus: nt.base.NodeId.none(), count: 0 } }
+
+/// Opening one box moves others. In Chromium every round is a frame of its own.
+priv const LOOKS: u32 = 8
+
+priv fn looked_now(p: Page) -> Looked { Looked { places: p.places_version(), version: p.doc.version(), focus: p.states.focus, count: p.styles.locks.len() } }
+
+/// Whether the next frame may have to open or close something.
+pub fn Page.wants_look(p: Page) -> bool { (p.styles.can_lock() || !p.styles.locks.is_empty()) && (p.stale > .Paint || looked_now(p) != p.looked_around) }
+
+/// Opens what has come near the viewport and closes what has gone, until nothing changes, and remembers the
+/// sizes of what is open. A part of every frame.
+pub fn Page.look_around(mut p: Page) needs { nt.text.Shaper } {
+    if !p.wants_look() { return }
+    p.bring_to(.Paint)
+    for _ in 0..LOOKS {
+        p.styles.locks.sweep(p.doc)
+        if !settle_locks(mut p, true) {
+            remember_sizes(mut p)
+            if !settle_locks(mut p, false) { break }
+        }
+        p.invalidate(.Style)
+        p.bring_to(.Paint)
+    }
+    p.looked_around = looked_now(p)
+}
+
+/// With `only_new`, those that nobody has looked at yet. Whether any opened or closed.
+priv fn settle_locks(mut p: Page, only_new: bool) -> bool {
+    let changes = false
+    for i in 0..p.styles.locks.len() {
+        let row = p.styles.locks.get(i)
+        if !row.is_auto || only_new && row.is_seen { continue }
+        let .Some(n) = p.doc.resolve(row.node) else { continue }
+        let is_inside = p.is_in_skipped(n)
+        // Nobody can tell where it would be, so it stays as it is.
+        if is_inside && row.is_seen { continue }
+        p.styles.saw_lock(i)
+        if p.styles.set_lock(p.doc, i, !is_inside && (is_close(p, n) || holds_anchor(p, n)), row.is_held) { changes = true }
+    }
+    changes
+}
+
+/// Whether something outside of `n` stands by an anchor in it.
+priv fn holds_anchor(p: Page, n: nt.base.NodeId) -> bool {
+    for a in p.fragments.anchored {
+        if !a.held.anchor.is_none() && a.held.anchor != n && has_within(p, n, a.held.anchor) && !has_within(p, n, p.fragments.fragments[a.fragment.to_u64()].node) { return true }
+    }
+    false
+}
+
+/// What keeps content open however far away it is, as it was at the last look.
+struct Holds { version: u64, count: u64, focus: nt.base.NodeId, on_top: Vec<nt.base.NodeId>, range: Option<(nt.dom.Point, nt.dom.Point)> }
+fn Holds.new() -> Holds { Holds { version: 0, count: 0, focus: nt.base.NodeId.none(), on_top: [], range: .None } }
+
+/// Opens at once what holds the focus, a part of the selection or something in the top layer, and lets go
+/// of what doesn't any more. Scripts see that in the next size they ask for.
+fn hold_open(mut p: Page) {
+    let range: Option<(nt.dom.Point, nt.dom.Point)> = .None
+    if p.selected is .Some(id) {
+        let (start, end) = p.doc.range(id)
+        if start != end { range = .Some((start, end)) }
+    }
+    let h = p.holds_content
+    if h.version == p.doc.version() && h.count == p.styles.locks.len() && h.focus == p.states.focus && h.on_top == p.states.on_top && h.range == range { return }
+    p.holds_content = Holds { version: p.doc.version(), count: p.styles.locks.len(), focus: p.states.focus, on_top: p.states.on_top.clone(), range }
+    let changes = false
+    for i in 0..p.styles.locks.len() {
+        let row = p.styles.locks.get(i)
+        if !row.is_auto { continue }
+        let .Some(n) = p.doc.resolve(row.node) else { continue }
+        let held = has_within(p, n, p.states.focus) || holds_layer(p, n) || range is .Some(r) && is_selected(p, n, r.0, r.1)
+        if p.styles.set_lock(p.doc, i, row.is_near, held) { changes = true }
+    }
+    if changes { p.invalidate(.Style) }
+}
+
+priv fn has_within(p: Page, n: nt.base.NodeId, inner: nt.base.NodeId) -> bool {
+    let at = inner
+    while !at.is_none() {
+        if at == n { return true }
+        at = p.doc.flat_parent(at)
+    }
+    false
+}
+
+priv fn holds_layer(p: Page, n: nt.base.NodeId) -> bool {
+    for x in p.states.on_top { if has_within(p, n, x) { return true } }
+    false
+}
+
+priv fn is_selected(p: Page, n: nt.base.NodeId, start: nt.dom.Point, end: nt.dom.Point) -> bool {
+    let up = p.doc.node(n).parent
+    if up.is_none() { return false }
+    let i = p.doc.child_index(n)
+    p.doc.compare_points(nt.dom.Point { node: up, offset: i }, end) == .Some(-1) && p.doc.compare_points(nt.dom.Point { node: up, offset: i + 1 }, start) == .Some(1)
+}
+
+/// Whether something around the node skips its content.
+pub fn Page.is_in_skipped(p: Page, n: nt.base.NodeId) -> bool {
+    let at = p.doc.flat_parent(n)
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element && p.styles.hides_content(p.styles.of(at)) { return true }
+        at = p.doc.flat_parent(at)
+    }
+    false
+}
+
+/// Lets everything around the node take part until the next look, since scrolling to it needs its place.
+/// `content-visibility: hidden` stays closed.
+fn Page.open_around(mut p: Page, n: nt.base.NodeId) needs { nt.text.Shaper } {
+    if p.styles.locks.is_empty() { return }
+    let changes = false
+    for i in 0..p.styles.locks.len() {
+        let row = p.styles.locks.get(i)
+        if !row.is_auto || row.is_open() { continue }
+        let .Some(at) = p.doc.resolve(row.node) else { continue }
+        if at == n || !has_within(p, at, n) { continue }
+        if p.styles.set_lock(p.doc, i, true, row.is_held) { changes = true }
+    }
+    if !changes { return }
+    p.invalidate(.Style)
+    p.bring_to(.Paint)
+}
+
+/// Whether some element has yet to hear that its content is skipped, or that it isn't.
+pub fn Page.has_lock_news(p: Page) -> bool {
+    for i in 0..p.styles.locks.len() {
+        let row = p.styles.locks.get(i)
+        if row.is_auto && row.is_seen && row.told != .Some(!row.is_open()) { return true }
+    }
+    false
+}
+
+/// Those elements, each with whether its content is skipped.
+pub fn Page.take_lock_news(mut p: Page) -> Vec<(nt.base.NodeRef, bool)> {
+    let out: Vec<(nt.base.NodeRef, bool)> = []
+    for i in 0..p.styles.locks.len() {
+        let row = p.styles.locks.get(i)
+        if !row.is_auto || !row.is_seen || row.told == .Some(!row.is_open()) { continue }
+        p.styles.told_lock(i, !row.is_open())
+        if p.doc.resolve(row.node) is .Some(n) && p.doc.node(n).flags & nt.dom.CONNECTED != 0 { out.push((row.node, !row.is_open())) }
+    }
+    out
+}
+
+/// Element::LastRememberedSizeChanged, for everything that takes part.
+priv fn remember_sizes(mut p: Page) {
+    for i in 0..p.styles.locks.len() {
+        let row = p.styles.locks.get(i)
+        if !row.wants_width && !row.wants_height { continue }
+        let .Some(n) = p.doc.resolve(row.node) else { continue }
+        if p.styles.hides_content(p.styles.of(n)) || p.is_in_skipped(n) { continue }
+        if p.measure(n) is .Some(m) { p.styles.remember_size(i, m.content.w, m.content.h) }
+    }
+}

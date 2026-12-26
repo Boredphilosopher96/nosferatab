@@ -32,7 +32,16 @@ const SCROLL_RESTORATION: u32 = 0x5218
 priv const HISTORY_MAX: u64 = 50
 
 /// One entry of the session history. `state` is a copy that belongs to the entry.
-priv struct Entry { url: nt.net.Url, state: Value }
+priv struct Entry {
+    url: nt.net.Url
+    state: Value
+    /// Where the window was when the page left the entry, or `None` if that is not known.
+    window: Option<(f64, f64)>
+    /// `history.scrollRestoration` was `manual`.
+    manual_scroll: bool
+}
+
+priv fn Entry.new(move url: nt.net.Url, state: Value) -> Entry { Entry { url: move url, state, window: .None, manual_scroll: false } }
 
 /// Another document that the page asked for.
 pub struct Navigation {
@@ -61,14 +70,18 @@ pub struct History {
     /// Empty until the page changes something. Then the first entry is the URL it began with.
     priv entries: Vec<Entry>
     priv at: u64
+    /// Of the current entry, and of those that follow it.
     priv manual_scroll: bool
+    /// The document put the window back once. Until then Blink also scrolls to the fragment on the way
+    /// back, which can move the focus. `did_restore_from_history`.
+    priv has_restored: bool
     priv wanted: Option<Navigation>
     /// Entries of other documents.
     priv before: u64
     priv after: u64
 }
 
-pub fn History.new() -> History { History { entries: [], at: 0, manual_scroll: false, wanted: .None, before: 0, after: 0 } }
+pub fn History.new() -> History { History { entries: [], at: 0, manual_scroll: false, has_restored: false, wanted: .None, before: 0, after: 0 } }
 
 /// The document that the page wants to be replaced by, once.
 pub fn take_navigation(h: Host) -> Option<Navigation> {
@@ -90,7 +103,7 @@ pub fn trail(h: Host) -> Trail {
 /// states are lost.
 pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64) {
     let entries: Vec<Entry> = []
-    for url in trail.urls { entries.push(Entry { url: nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), state: Value { raw: 0 } }) }
+    for url in trail.urls { entries.push(Entry.new(nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), Value { raw: 0 })) }
     let _ = h.with_web() { mut w =>
         w.history.before = before
         w.history.after = after
@@ -102,7 +115,7 @@ pub fn set_trail(h: Host, trail: Trail, before: u64, after: u64) {
 }
 
 /// Goes to another entry of the same document.
-pub fn go_within(h: Host, delta: i32) needs { Js } { traverse(h, delta) }
+pub fn go_within(h: Host, delta: i32) needs { Js, nt.text.Shaper } { traverse(h, delta) }
 
 priv fn location_members() -> Vec<Member> {
     let t: Vec<Member> = []
@@ -289,7 +302,7 @@ priv fn without_mark(value: view str, mark: view str) -> str {
     if value.starts_with(mark) { value[1..].clone() } else { value.to_owned() }
 }
 
-priv fn location_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
+priv fn location_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js, nt.text.Shaper } {
     let word = arg_text(args, 0, text)
     if c.op & SETS != 0 && c.op & ~SETS != SCROLL_RESTORATION {
         let u = page_url(c.host)
@@ -345,7 +358,7 @@ priv fn want(h: Host, move n: Navigation) {
 
 /// Follows `to` inside the document when only the fragment differs. Other documents are for the
 /// driver to load.
-pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js } {
+pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js, nt.text.Shaper } {
     if to.scheme == "javascript" {
         let source = ""
         std.enc.push_percent_decode_lossy(mut source, to.href()["javascript:".len()..])
@@ -362,8 +375,8 @@ pub fn follow(h: Host, move to: nt.net.Url, replaces: bool) needs { Js } {
     let new_hash = to.href()
     let old = record(h, move to, Value { raw: 0 }, replaces || same)
     drop_states(old)
-    set_target(h)
     fire_pop_state(h)
+    go_to_fragment(h, true)
     if !same { queue(h, .Web { job: .HashChange { from: from.href(), to: new_hash } }) }
 }
 
@@ -393,17 +406,19 @@ fn run_url_script(h: Host, source: str) needs { Js } {
 priv fn record(h: Host, move to: nt.net.Url, state: Value, replaces: bool) -> Vec<Value> {
     let from = page_url(h)
     show_url(h, to)
-    let slot = Option.Some(Entry { url: move to, state })
+    let window = window_place(h)
+    let slot = Option.Some(Entry.new(move to, state))
     h.with_web() { mut w =>
         let gone: Vec<Value> = []
         let .Some(entry) = std.mem.replace(mut slot, .None) else { return gone }
         let s = w.history.entries.len()
-        if s == 0 { w.history.entries.push(Entry { url: from.clone(), state: Value { raw: 0 } }) }
+        if s == 0 { w.history.entries.push(Entry.new(from.clone(), Value { raw: 0 })) }
         if replaces {
             gone.push(w.history.entries[w.history.at].state)
             w.history.entries[w.history.at] = entry
             return gone
         }
+        leave_entry(mut w.history, window)
         // A new entry cuts off the ones ahead.
         w.history.after = 0
         for i in w.history.at + 1..w.history.entries.len() { gone.push(w.history.entries[i].state) }
@@ -433,22 +448,15 @@ priv fn show_url(h: Host, to: nt.net.Url) {
     }
 }
 
-/// `:target` follows the fragment.
-priv fn set_target(h: Host) {
-    let _ = h.page.with() { mut p =>
-        let n = nt.base.NodeId.none()
-        if p.url.fragment.len() > 1 {
-            let raw = p.url.fragment[1..].clone()
-            n = element_by_id(mut p, nt.dom.ROOT, raw)
-            if n.is_none() {
-                let plain = ""
-                std.enc.push_percent_decode_lossy(mut plain, raw)
-                n = element_by_id(mut p, nt.dom.ROOT, plain)
-            }
-        }
-        if n != p.states.target { p.set_states({ mut s => s.target = n }) }
-        p.expand_details(n)
-    }
+/// Where the window is, for the entry that the page leaves. FrameLoader::SaveScrollState.
+priv fn window_place(h: Host) -> Option<(f64, f64)> {
+    let at = h.page.with({ mut p => p.window() })?
+    .Some((at.x, at.y))
+}
+
+priv fn leave_entry(mut history: History, window: Option<(f64, f64)>) {
+    history.entries[history.at].window = window
+    history.entries[history.at].manual_scroll = history.manual_scroll
 }
 
 /// CanChangeToUrlForHistoryApi of core/frame/history_util.cc.
@@ -483,8 +491,9 @@ priv fn change_state(c: Call, args: [Arg], text: view str) needs { nt.paint.Rast
 }
 
 /// Goes to another entry. One of another document is for the driver to load.
-priv fn traverse(h: Host, delta: i32) needs { Js } {
+priv fn traverse(h: Host, delta: i32) needs { Js, nt.text.Shaper } {
     let from = page_url(h)
+    let window = window_place(h)
     let to = h.with_web() { mut w =>
         let at = w.history.at.to_i64() + delta.to_i64()
         let last = std.num.max(w.history.entries.len(), 1).to_i64() - 1
@@ -494,13 +503,18 @@ priv fn traverse(h: Host, delta: i32) needs { Js } {
             return Option.None
         }
         if w.history.entries.is_empty() { return Option.None }
+        leave_entry(mut w.history, window)
         w.history.at = at.to_u64()
-        Option.Some(w.history.entries[w.history.at].url.clone())
+        let now = w.history.at
+        w.history.manual_scroll = w.history.entries[now].manual_scroll
+        Option.Some((w.history.entries[now].url.clone(), w.history.entries[now].window, w.history.manual_scroll, std.mem.replace(mut w.history.has_restored, true)))
     }
-    let .Some(.Some(url)) = to else { return }
+    let .Some(.Some(found)) = to else { return }
+    let (url, place, manual, has_restored) = found
     show_url(h, url)
-    set_target(h)
     fire_pop_state(h)
+    go_to_fragment(h, !manual && !has_restored)
+    if !manual && place is .Some(at) { let _ = h.page.with({ mut p => p.restore_window(at.0, at.1) }) }
     if from.fragment != url.fragment && from.without_fragment() == url.without_fragment() { fire_hash_change(h, from.href(), url.href()) }
 }
 
