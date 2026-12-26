@@ -138,9 +138,9 @@ NT_API void nt_v8_interface_worker(nt_v8_rt *, uint32_t iface);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
 /* Makes a global object ahead of time, which is most of the work before a world's first script. Without
- * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. Also collects
- * closed worlds. Call it while nobody waits. */
-NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure);
+ * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. With `has_time`
+ * it also collects closed worlds, which takes longer. Call it while nobody waits. */
+NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure, int32_t has_time);
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len);
 /* Drops every object of the world that is still held. Other worlds may keep its functions, which then
  * no longer reach the host. */
