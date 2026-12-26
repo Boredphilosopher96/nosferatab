@@ -140,6 +140,8 @@ priv fn is_chart_layer(p: nt.page.Page, canvas: nt.base.NodeId, hit: nt.base.Nod
 priv fn is_reached(p: nt.page.Page, n: nt.base.NodeId, hit: nt.base.NodeId) -> bool {
     if hit.is_none() { return false }
     if p.doc.is_within_host(hit, n) || is_chart_layer(p, n, hit) { return true }
+    // An area is part of its image. Playwright asks for the boxes at the point, which are no areas.
+    if p.is_html(hit, nt.base.names.AREA) { return is_reached(p, n, p.image_of_area(hit)) }
     let up = n
     if !p.is_text_field(n) && !p.is_html(n, nt.base.names.INPUT) && !p.is_html(n, nt.base.names.SELECT) {
         let role = p.names.find("role") ?? nt.base.Atom.none()
@@ -265,6 +267,72 @@ priv fn do_at(h: Host, x: f64, y: f64, action: Gesture, modifiers: u32) needs { 
     }
 }
 
+/// How long the page can react between two steps of a drag, in page time, and in how many tasks at most.
+priv const DRAG_PAUSE_MS: u64 = 20
+priv const DRAG_TASKS: u32 = 200
+
+/// Drags from where [[Attempt.step]] put the pointer to the element that `find` gives, or to the point
+/// `to`. The page can react between the steps, since libraries change it once a drag has begun. If there
+/// is no way to the element, lets go where the drag began.
+pub fn drag_from(h: Host, x: f64, y: f64, to: Option<(f64, f64)>, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
+    needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
+{
+    hand_over_drags(h, false)
+    let at = Mouse { kind: .Move, x, y, button: 0, clicks: 1, modifiers: 0 }
+    mouse(h, at)
+    mouse(h, Mouse { kind: .Down, ..at })
+    react(h)
+    mouse(h, Mouse { x: x + THRESHOLD, ..at })
+    react(h)
+    let spot = Spot { node: no_node(), x: 0.0, y: 0.0 }
+    // The element can move out of the way, or another one can take its place.
+    for i in 0..3 {
+        if to is .Some(point) {
+            spot.x = point.0
+            spot.y = point.1
+        } else {
+            let node = find(h)
+            let l = h.page.with({ mut p => examine(mut p, node, .Hover) }) ?? Look { trouble: .Some(.Missing), by: no_node(), x: 0.0, y: 0.0, box: nt.page.CssRect.zero() }
+            // Later, what is dragged can be in front of it, as in a list that sorts itself.
+            if i > 0 && l.trouble.is_some() { break }
+            if l.trouble is .Some(why) {
+                mouse(h, at)
+                mouse(h, Mouse { kind: .Up, ..at })
+                return .Err(Stuck { why, node, by: l.by })
+            }
+            spot = Spot { node, x: l.x, y: l.y }
+        }
+        mouse(h, Mouse { x: spot.x, y: spot.y, ..at })
+        react(h)
+    }
+    mouse(h, Mouse { x: spot.x, y: spot.y, ..at })
+    mouse(h, Mouse { kind: .Up, x: spot.x, y: spot.y, ..at })
+    .Ok(spot)
+}
+
+/// Runs what is due by now while something is dragged. In Chromium each step of a drag goes through other
+/// processes, so a timer without delay that `dragstart` sets always runs before the next step.
+pub fn catch_up_drag(h: Host) needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    if h.page.with({ mut p => p.input.is_dragging }) != .Some(true) { return }
+    for _ in 0..DRAG_TASKS { if turn(h) is .Wait { .. } { return } }
+}
+
+/// Lets the page do what is due soon.
+priv fn react(h: Host) needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let limit = (h.realm({ mut r => r.time.now }) ?? 0) + DRAG_PAUSE_MS * 1_000_000
+    for _ in 0..DRAG_TASKS {
+        let .Wait { until } = turn(h) else { continue }
+        let .Some(next) = until else { return }
+        let now = h.realm({ mut r => r.time.now }) ?? limit
+        if next > limit || now >= limit { return }
+        let stepped = h.realm() { mut r =>
+            r.time.jump(next)
+            r.time.stepped
+        }
+        if stepped != .Some(true) && next > now { std.sys.Clock.sleep(std.time.Duration { ns: (next - now).to_i64() }) }
+    }
+}
+
 /// Runs the page until the action could be done, or until page time `limit` in ns.
 pub fn act_when_ready(h: Host, limit: u64, action: Gesture, modifiers: u32, find: Host -> nt.base.NodeRef) -> Result<Spot, Stuck>
     needs { Js, nt.text.Shaper, std.sys.Fs, std.sys.Clock, nt.net.Fetcher }
@@ -288,6 +356,8 @@ priv fn fill_now(h: Host, node: nt.base.NodeRef, text: view str) -> bool needs {
             for o in p.doc.options_of(n) {
                 if p.doc.option_value(o) != text && p.doc.option_label(o).trim() != text.trim() { continue }
                 p.choose(n, [o])
+                p.user_edited(n)
+                p.open_picker(nt.base.NodeId.none())
                 return Fill.Picked
             }
             return Fill.Refused
@@ -296,14 +366,16 @@ priv fn fill_now(h: Host, node: nt.base.NodeRef, text: view str) -> bool needs {
         // Chromium turns a value it can't read into another one or into nothing.
         if p.doc.clean_value(n, t, text) != text.trim() { return Fill.Refused }
         p.set_value(n, text.trim())
+        // MultipleFieldsTemporalInputTypeView::PickerIndicatorChooseValue.
+        if p.is_date(n) { p.user_edited(n) }
         Fill.Picked
     } ?? Fill.Refused
     match kind {
         .Refused => { return false }
         .Picked => fire_change(h, node, true)
         .Region => {
-            let _ = h.page.with({ mut p => p.input.region_selected = true })
-            insert_text(h, text)
+            let _ = h.page.with({ mut p => select_all_in(mut p, h, node.node) })
+            if text.is_empty() { let _ = press_keys(h, "Delete") } else { insert_text(h, text) }
         }
         .Typed => {
             let _ = select_all(h, node)

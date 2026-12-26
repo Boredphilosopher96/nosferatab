@@ -1,7 +1,7 @@
 """A server for tests over http and https. It starts listening in the background and prints a folder with
 its certificates and three ports: http, https with a certificate for localhost, and https with a
 certificate for another name. After two minutes it ends and deletes the folder."""
-import gzip, http.server, json, os, shutil, socket, ssl, subprocess, tempfile, threading, time
+import gzip, http.server, json, os, shutil, socket, ssl, subprocess, tempfile, threading, time, urllib.parse, zlib
 
 BIG = 20 << 20
 
@@ -35,6 +35,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def handle_any(self):
         if self.path == "/raw": return self.raw()
+        # The rest of the path is the whole answer, headers included. `say` leaves the connection open, `last` closes it
+        # afterwards, `drop` before the next request, and `drip` sends single bytes.
+        kind, _, answer = self.path[1:].partition("/")
+        if kind in ("say", "last", "drop", "drip"):
+            answer = urllib.parse.unquote_to_bytes(answer)
+            for piece in ([bytes([b]) for b in answer] if kind == "drip" else [answer]): self.connection.sendall(piece)
+            self.close_connection = kind != "say"
+            return
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path = self.path.split("?")[0]
         if path == "/echo":
@@ -42,6 +50,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(json.dumps(sent).encode(), headers=[("Content-Type", "application/json")])
         elif path == "/redirect": self.answer(b"moved", 302, [("Location", "/hello"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
         elif path == "/gzip": self.answer(gzip.compress(b"x" * 10000), headers=[("Content-Encoding", "gzip")])
+        elif path == "/deflate": self.answer(zlib.compress(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
+        elif path == "/bare": self.answer(bare_deflate(b"x" * 10000), headers=[("Content-Encoding", "deflate")])
+        elif path == "/unasked": self.answer(b"packed?", headers=[("Content-Encoding", "made-up")])
         elif path == "/big": self.answer(b"0123456789abcdef" * (BIG // 16))
         elif path == "/slow":
             time.sleep(1)
@@ -58,6 +69,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else: self.answer(b"hello", headers=[("Content-Type", "text/plain"), ("X-Name", "caf\u00e9")])
 
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_OPTIONS = handle_any
+
+def bare_deflate(data):
+    # zlib.compress takes no wbits before Python 3.11, and macOS has 3.9.
+    c = zlib.compressobj(wbits=-15)
+    return c.compress(data) + c.flush()
+
 
 def certificate(folder, name, alt):
     config = os.path.join(folder, name + ".cnf")

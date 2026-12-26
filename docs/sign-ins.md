@@ -166,6 +166,8 @@ Touch ID or the Mac's password. This is built, and not yet tried with a person:
 But a shell could load a library into ours (`DYLD_INSERT_LIBRARIES`) and read the key as if it were us. The hardened
 runtime of macOS stops that. `tools/sign-mac.sh` signs a build with it, and gives up only what V8's compiler needs.
 A build without it refuses to use the Keychain and says why.
+On a Mac whose System Integrity Protection was switched off, macOS takes such orders for every program, so there the
+signature doesn't help, and we don't notice it. Don't keep real passwords in the vault of such a Mac.
 
 ### Can one signature stop the prompt after each build?
 
@@ -319,13 +321,17 @@ them. So there are two parts now:
 2. **Folders as grants.** Before the door closes, the process gets a token for each folder of this run (`sandbox_extension_issue_file`).
    Inside, it hands them in, and the rules say what a grant of that kind opens.
 
-*When is it kept?* Only when this start uses a profile or a password, or `NOSFERATAB_HOME` names a folder. A plain start finds a file that
-is already there, but it never makes one, because a `capture` should leave nothing in a person's Library. It pays for that with
-the 6 to 8 ms of translating, some of them hidden behind the start of V8.
+*Where is it?* In the folder that macOS gives each user for what can be made again: `nosferatab-rules` in the folder that
+`getconf DARWIN_USER_CACHE_DIR` prints, about 2 KB. Not in the Library, so a `capture` leaves nothing among a person's own files.
+Deleting it is safe at any time, and the system does so too. The next start then takes 6 ms longer and makes it again. With
+`NOSFERATAB_HOME` it is in `rules` below that folder instead.
 
 Keeping a result always asks for two answers. *Who could change it?* Nobody from inside: the folder is closed to pages, also
-when they may read the folder around it. Another program of the same user could, but it could change our program as well.
-*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, the rules are translated again.
+when they may read the folder around it. No other user either: the file counts only if it is ours, a plain file with one name and
+mode 0600, in a folder of ours with mode 0700, and it is opened without following a link. Another program of the same user could
+change it, but that one could change our program as well.
+*What if it is wrong?* The file carries a hash of its content. If that doesn't fit, or macOS refuses it, or any of the above
+isn't so, the rules are translated again.
 There is no way around the sandbox: when that fails too, nothing is loaded.
 
 **So the keeper alone is not enough.** It keeps passwords from scripts, from the agent and out of the page's
@@ -388,7 +394,7 @@ Said plainly, so that nobody relies on it:
 | Profiles | Built: cookies, `localStorage` and IndexedDB (`app/profile.blood`, `agent/driver/profile.blood`, `engine/store/profile.blood`). |
 | Sandbox | Built (`native/guard/sandbox.blood`, `app/sandbox.blood`) |
 | `login` with a live view | Built, and tried with Chromium on Linux. Not yet tried on a Mac |
-| Hardened runtime | Written (`tools/sign-mac.sh`), not yet run on a Mac |
+| Hardened runtime | Built (`tools/sign-mac.sh`), and checked on an M1: its loader takes no orders. GitHub's machines can't check that if their System Integrity Protection is off |
 | Asking the person | Built (`app/keeper.blood`, `nt_guard_ask`), not yet tried with a person on a Mac |
 | `--in-page` | |
 
