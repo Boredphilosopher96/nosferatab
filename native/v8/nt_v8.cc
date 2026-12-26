@@ -53,6 +53,8 @@ constexpr uint32_t kDocument = 1;
 // The last two are those of a QuotaExceededError, a number or null, and undefined in others.
 enum { kErrorName, kErrorMessage, kErrorQuota, kErrorRequested, kErrorFields };
 constexpr v8::EmbedderDataTypeTag kTag = 1;
+// The inspector shows what a script threw only if its origin says so.
+constexpr bool kOpen = true;
 constexpr int kWorldSlot = 1;
 constexpr nt_v8_val kTemp = 1ull << 63;
 // What nt.script.quick_style calls the name of any custom property.
@@ -1347,7 +1349,7 @@ inline bool answer_node(const World &w, uint32_t id, const Info &info) {
 }
 static_assert(sizeof(nt_v8_tree_node) == 32 && offsetof(nt_v8_tree_node, kind) == 28 && offsetof(nt_v8_tree_node, flags) == 30);
 constexpr uint8_t kDocumentKind = 1, kElementKind = 3;  // of nt.dom.Kind
-constexpr uint16_t kConnected = 1, kCdata = 4096, kPrefixed = 8192;  // of nt.dom
+constexpr uint16_t kConnected = 1, kCdata = 8, kPrefixed = 16384;  // of nt.dom
 template <char What>
 bool near_answer(const v8::FunctionCallbackInfo<Value> &info) {
   uint32_t self;
@@ -2277,6 +2279,7 @@ void describe_failure(nt_v8_rt *rt, Local<v8::Context> cx, Local<Value> thrown, 
   f = Failure();
   f.value.Reset(iso, thrown);
   if (!m.IsEmpty()) {
+    f.script = uint32_t(std::max(m->GetScriptOrigin().ScriptId(), 0));
     f.message = utf8(iso, m->Get());
     if (f.message.rfind("Uncaught ", 0) == 0) f.message.erase(0, 9);
     f.line = uint32_t(m->GetLineNumber(cx).FromMaybe(0));
@@ -2318,7 +2321,7 @@ nt_v8_val caught(nt_v8_rt *rt, Local<v8::Context> cx, v8::TryCatch &tc) {
 void lend_failure(nt_v8_rt *rt, Failure &f, nt_v8_failure *o) {
   Enter e(rt);
   *o = {f.value.IsEmpty() ? 0 : make(rt, f.value.Get(rt->iso)),
-        {f.message.data(), f.message.size()}, {f.url.data(), f.url.size()}, {f.stack.data(), f.stack.size()}, f.line, f.column};
+        {f.message.data(), f.message.size()}, {f.url.data(), f.url.size()}, {f.stack.data(), f.stack.size()}, f.line, f.column, f.script, 0};
   f.value.Reset();
 }
 
@@ -3275,6 +3278,7 @@ Local<v8::Context> new_context(nt_v8_rt *rt, v8::MaybeLocal<Value> window = {}, 
 }  // namespace
 
 Local<Value> nt_value(nt_v8_rt *rt, nt_v8_val v) { return value(rt, v); }
+bool nt_is_dom_exception(Local<Value> v) { return v->IsObject() && !is_wrapper(v.As<v8::Object>()) && v.As<v8::Object>()->InternalFieldCount() == kErrorFields; }
 bool nt_node_of(const Value *v, nt_v8_node *out) {
   if (!v) return false;
   Local<Value> l;
@@ -4061,7 +4065,7 @@ nt_v8_val nt_v8_run(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size_t 
     if (own && o.source == text) return o.script.Get(iso)->BindToCurrentContext()->Run(cx).ToLocal(&r) ? make(rt, r) : caught(rt, cx, tc);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the script is too large"); return 0; }
-  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0);
+  v8::ScriptOrigin origin = own ? own_origin(iso) : v8::ScriptOrigin(n, line ? int(line) - 1 : 0, 0, kOpen);
   Local<v8::Script> script;
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   if (Known *k = own ? nullptr : find_known(rt, s, from, line, false)) {
@@ -4085,7 +4089,7 @@ nt_v8_val nt_v8_compile_handler(nt_v8_rt *rt, uint32_t world, const uint8_t *nam
   size_t count = 0;
   for (size_t i = 0; i < scope_count && count < 4; i++)
     if (Local<Value> v = value(rt, scopes[i]); v->IsObject()) around[count++] = v.As<v8::Object>();
-  v8::ScriptCompiler::Source source(s, v8::ScriptOrigin(n));
+  v8::ScriptCompiler::Source source(s, v8::ScriptOrigin(n, 0, 0, kOpen));
   Local<v8::Function> f;
   if (!v8::ScriptCompiler::CompileFunction(cx, &source, on_error ? 5 : 1, params, count, around).ToLocal(&f)) return caught(rt, cx, tc);
   f->SetName(title);
@@ -4193,7 +4197,7 @@ nt_v8_val nt_v8_module(nt_v8_rt *rt, uint32_t world, const uint8_t *source, size
   NT_TRY(rt, world);
   Local<v8::String> s, n;
   if (!nt_str(iso, source, len).ToLocal(&s) || !nt_str(iso, url, url_len).ToLocal(&n)) { fail_with(rt, "RangeError: the module is too large"); return 0; }
-  v8::ScriptOrigin origin(n, 0, 0, false, -1, {}, false, false, true);
+  v8::ScriptOrigin origin(n, 0, 0, kOpen, -1, {}, false, false, true);
   std::string_view from(reinterpret_cast<const char *>(url), url_len);
   v8::ScriptCompiler::CachedData *code = nullptr;  // V8 deletes it
   // A copy from its code would keep to itself which functions ran.

@@ -102,6 +102,7 @@ typedef struct {
   nt_v8_val value;
   nt_v8_text message, url, stack;
   uint32_t line, column; /* from 1, or 0 when unknown */
+  uint32_t script, pad; /* V8's number of the script, or 0 */
 } nt_v8_failure;
 /* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
 typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
@@ -413,6 +414,9 @@ NT_API void nt_v8_throw_value(nt_v8_rt *, nt_v8_val);
 typedef void (*nt_v8_pause)(uint64_t user);
 NT_API void nt_v8_on_pause(nt_v8_rt *, nt_v8_pause pause);
 NT_API void nt_v8_inspect(nt_v8_rt *, uint32_t group, uint32_t session, const uint8_t *json, size_t len); /* (js) */
+/* Before the first world of a document in a frame: its worlds belong to the sessions of the group `root`,
+ * which hear of them with the frame's number in `auxData`. */
+NT_API void nt_v8_inspect_frame(nt_v8_rt *, uint32_t group, uint32_t root, uint32_t frame);
 NT_API void nt_v8_inspect_close(nt_v8_rt *, uint32_t session);
 /* Takes the session's oldest reply or event. Returns 0 when there is none. */
 NT_API int32_t nt_v8_take_inspected(nt_v8_rt *, uint32_t session, nt_v8_text *out);
@@ -422,7 +426,7 @@ NT_API int32_t nt_v8_inspected_node(nt_v8_rt *, uint32_t session, const uint8_t 
  * without a session. */
 NT_API int32_t nt_v8_inspected_object(nt_v8_rt *, uint32_t session, uint32_t world, nt_v8_val value, const uint8_t *group, size_t len, nt_v8_text *out);
 /* Tells every session of the world's group about an exception that nothing caught. */
-NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column);
+NT_API void nt_v8_inspect_error(nt_v8_rt *, uint32_t world, nt_v8_val error, const uint8_t *message, size_t len, const uint8_t *url, size_t url_len, uint32_t line, uint32_t column, uint32_t script);
 
 #ifdef __cplusplus
 }
