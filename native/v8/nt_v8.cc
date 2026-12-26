@@ -1,6 +1,7 @@
 #include "nt_v8_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
@@ -43,6 +44,34 @@ constexpr uint32_t kSelfTemp = UINT32_MAX;  // in place of an index: what the cu
 
 v8::Platform *g_platform;
 v8::ArrayBuffer::Allocator *g_allocator;
+
+// V8's allocator aborts the process where it should answer with null, so this one refuses first. Scripts
+// then get a RangeError. V8 frees buffers on other threads too.
+class Buffers final : public v8::ArrayBuffer::Allocator {
+ public:
+  explicit Buffers(v8::ArrayBuffer::Allocator *of) : of_(of) {}
+  void *Allocate(size_t n) override { return take(n) ? of_->Allocate(n) : nullptr; }
+  void *AllocateUninitialized(size_t n) override { return take(n) ? of_->AllocateUninitialized(n) : nullptr; }
+  void Free(void *at, size_t n) override {
+    of_->Free(at, n);
+    held_.fetch_sub(n, std::memory_order_relaxed);
+  }
+
+ private:
+  // The most that V8's allocator gives at once, which is Chromium's limit as well, and the most for all pages.
+  static constexpr size_t kMostAtOnce = (size_t(1) << 31) - (size_t(1) << 21), kMost = size_t(4) << 30;
+  // V8 can't go on without these, such as the bytes of a small array that move out of its heap.
+  static constexpr size_t kSmall = 64 << 10;
+  bool take(size_t n) {
+    if (n > kMostAtOnce) return false;
+    size_t before = held_.fetch_add(n, std::memory_order_relaxed);
+    if (n <= kSmall || before + n <= kMost) return true;
+    held_.fetch_sub(n, std::memory_order_relaxed);
+    return false;
+  }
+  v8::ArrayBuffer::Allocator *of_;
+  std::atomic<size_t> held_{0};
+};
 
 uint64_t key_of(nt_v8_object o) { return uint64_t(o.iface) << 32 | o.id; }
 
@@ -1409,7 +1438,7 @@ void nt_v8_init(const uint8_t *flags, size_t flags_len, int32_t workers) {
     take_over_clock(g_platform);
     v8::V8::InitializePlatform(g_platform);
     v8::V8::Initialize();
-    g_allocator = v8__ArrayBuffer__Allocator__NewDefaultAllocator();
+    g_allocator = new Buffers(v8__ArrayBuffer__Allocator__NewDefaultAllocator());
   });
 }
 
@@ -2001,7 +2030,8 @@ nt_v8_val nt_v8_from_bytes(nt_v8_rt *rt, uint32_t world, const uint8_t *bytes, s
   Enter e(rt);
   v8::Context::Scope cs(nt_world(rt, world)->context.Get(rt->iso));
   if (n > v8::TypedArray::kMaxByteLength) return nt_v8_undefined(rt);
-  Local<v8::ArrayBuffer> b = v8::ArrayBuffer::New(rt->iso, n);
+  Local<v8::ArrayBuffer> b;
+  if (!v8::ArrayBuffer::MaybeNew(rt->iso, n).ToLocal(&b)) return nt_v8_undefined(rt);
   if (n) memcpy(b->Data(), bytes, n);
   return make(rt, v8::Uint8Array::New(b, 0, n));
 }
