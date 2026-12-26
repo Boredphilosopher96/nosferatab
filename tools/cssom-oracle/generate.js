@@ -16,7 +16,7 @@ const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g
   const tables = [['CSSOM_STYLE', await ask(STYLE)], ['CSSOM_SHEETS', await ask(SHEETS)]];
   const version = browser.version();
   await browser.close();
-  fs.writeFileSync('app/cssom_data_tests.blood', [
+  fs.writeFileSync('tests/cssom_data_tests.blood', [
     `/// What scripts see of styles and sheets, from Chromium ${version}. Written by`,
     '/// tools/cssom-oracle/generate.js. Do not edit.', 'namespace nosferatab', '', `priv const CSSOM_PAGE: str = ${q(PAGE)}`,
     ...tables.flatMap(([name, rows]) => [`priv const ${name}: [(str, str); ${rows.length}] = [`, ...rows.map(r => `    (${q(r[0])}, ${q(r[1])})`), ']']), ''].join('\n'));

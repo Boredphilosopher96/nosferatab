@@ -42,7 +42,7 @@ pub enum Progress {
         /// The line of the source on which the script's text starts, from 1.
         line: u32
     }
-    /// Everything given so far is parsed. Only after [[Page.write]] and for a written document, as others arrive whole.
+    /// Everything given so far is parsed: what [[Page.write]] added, or what has arrived.
     NeedInput
     /// The page makes the next element, if [[Page.asked_custom]] has a definition for it. Tell [[Page.answer_custom]].
     Custom
@@ -50,6 +50,8 @@ pub enum Progress {
     Placed
     /// The document is complete. Answered once.
     Parsed
+    /// The connection broke in the middle of the document, which stays as it is.
+    Cut
 }
 
 /// Starts parsing a document. `charset` is what the server said, or empty.
@@ -65,14 +67,39 @@ pub fn Page.begin(mut p: Page, move url: nt.net.Url, bytes: [u8], charset: view 
     p.doc.set_xml(is_xml)
     p.styles.keep_case(is_xml)
     let coding = if is_xml && charset == "" { xml_encoding(bytes) } else { charset.to_owned() }
-    let parser = nt.html.Parser.new(nt.html.Options { charset: move coding, scripting: p.has_scripts(), is_local: url.scheme == "file", is_srcdoc: url.scheme == "about" && url.path == "srcdoc", is_xml, hint: if p.mime.ends_with("json") { .Some(.Utf8) } else { p.hint } })
+    let parser = nt.html.Parser.new(nt.html.Options { charset: move coding, scripting: p.has_scripts(), is_local: url.scheme == "file", is_srcdoc: url.scheme == "about" && url.path == "srcdoc" || gets_a_page(p.mime), is_xml, hint: if p.mime.ends_with("json") { .Some(.Utf8) } else { p.hint } })
     p.url = move url
     parser.push(bytes)
-    parser.close()
+    if p.arriving.is_none() { parser.close() }
     p.parser = .Some(move parser)
     p.open_scripts = 0
     p.ahead = .None
+    p.is_starved = false
     p.written = false
+}
+
+/// Says before [[Page.begin]] that `id` still brings more of the document. The page takes it by itself.
+/// `is_cut` when that has failed already.
+pub fn Page.expect_rest(mut p: Page, id: nt.net.RequestId, is_cut: bool) {
+    p.arriving = .Some(id)
+    p.is_cut = is_cut
+}
+
+/// Whether the parser has read all that arrived, and more is to come. After a script that wrote, there may be text behind it.
+pub fn Page.is_starved(p: Page) -> bool { p.is_starved && p.open_scripts == 0 }
+
+/// Gives the parser the next piece of the document, or tells it that this was all.
+priv fn take_rest(mut p: Page, bytes: [u8], is_over: bool) {
+    // `document.open` threw the old text away.
+    if !p.written && std.mem.replace(mut p.parser, .None) is .Some(parser) {
+        parser.push(bytes)
+        if is_over { parser.close() }
+        p.parser = .Some(move parser)
+        // Whoever asks how far it came must go on from there.
+        if p.ahead == .Some(.NeedInput) { p.ahead = .None }
+        p.is_starved = false
+    }
+    if is_over { p.arriving = .None }
 }
 
 /// Like [[Page.begin]], and parses to the first script. For a document that no script can see before: what it
@@ -129,6 +156,8 @@ pub fn Page.begin_written(mut p: Page) {
     p.doc.set_mode(.NoQuirks)
     p.parser = .Some(nt.html.Parser.new(nt.html.Options { charset: "utf-8", scripting: p.has_scripts(), is_local: false, is_xml: false }))
     p.open_scripts = 0
+    p.ahead = .None
+    p.is_starved = false
     p.written = true
 }
 
@@ -136,12 +165,14 @@ pub fn Page.begin_written(mut p: Page) {
 pub fn Page.append_written(mut p: Page, text: view str) {
     if std.mem.replace(mut p.parser, .None) is .Some(parser) {
         parser.push(std.bytes.of_str(text))
+        p.is_starved = false
         p.parser = .Some(move parser)
     }
 }
 
 /// `document.close`: nothing more will be written.
 pub fn Page.end_written(mut p: Page) {
+    p.is_starved = false
     if std.mem.replace(mut p.parser, .None) is .Some(parser) {
         parser.close()
         p.parser = .Some(move parser)
@@ -224,7 +255,9 @@ priv fn step(mut p: Page) -> Progress {
             .Script { node: p.doc.handle(node), line }
         }
         .Ok(.NeedInput) => {
+            if p.is_cut && !p.written { return .Cut }
             p.parser = .Some(move parser)
+            p.is_starved = true
             .NeedInput
         }
         .Ok(.Custom) => {
@@ -1056,6 +1089,21 @@ pub fn Page.start(mut p: Page, move ask: nt.net.Ask) -> nt.net.RequestId {
 /// Gives up on a request of [[Page.start]].
 pub fn Page.cancel(mut p: Page, id: nt.net.RequestId) { let _ = p.net.with({ mut s => s.cancel(id) }) }
 
+/// `window.stop()` before the page has loaded: nothing more of the document comes, nor of what it asked for.
+pub fn Page.abandon(mut p: Page) {
+    p.parser = .None
+    p.ahead = .None
+    p.is_starved = false
+    if std.mem.replace(mut p.arriving, .None) is .Some(id) { p.cancel(id) }
+    p.open_scripts = 0
+    p.holds.clear()
+    p.marked.clear()
+    let ids = [x.id for x in p.pending]
+    let _ = p.net.with({ mut s => for id in ids { s.cancel(id) } })
+    for x in p.pending.clone() { if x.goal is .Image { .. } | .Font { .. } { finish(mut p, x.id, .None, []) } }
+    p.pending.clear()
+}
+
 /// Opens a WebSocket in this page's name.
 pub fn Page.connect(mut p: Page, url: nt.net.Url, protocols: Vec<str>, random: [u8; 32], by: Option<nt.net.Starter>) -> nt.net.RequestId {
     let ask = Option.Some(nt.net.Connect { url: url.clone(), protocols: protocols.clone(), owner: p.net_owner, from: p.asker(), random, by: by.clone() })
@@ -1088,7 +1136,14 @@ pub fn Page.join(mut p: Page, net: nt.net.SessionRef, owner: u32) {
     p.net_owner = owner
 }
 
-/// Gives up on all requests. The page can go away afterwards.
+/// The page's last call, before it goes away. Frees what it holds by number, which nothing else would.
+pub fn Page.end(mut p: Page) {
+    p.leave()
+    p.drop_bubble()
+    p.boxes.close()
+}
+
+/// Gives up on all requests.
 pub fn Page.leave(mut p: Page) {
     let owner = p.net_owner
     let _ = p.net.with({ mut s => s.close_owner(owner) })
@@ -1179,6 +1234,13 @@ priv fn hear(mut p: Page, wait_ns: u64, had_asked: bool) -> bool needs { std.sys
     for n in move news {
         match move n {
             .Loaded { id, head, body } => { finish(mut p, id, .Some(head), move body) }
+            .Piece { id, bytes } if p.arriving == .Some(id) => { take_rest(mut p, bytes, false) }
+            .Ended { id } if p.arriving == .Some(id) => { take_rest(mut p, [], true) }
+            .Failed { id, .. } if p.arriving == .Some(id) => {
+                p.is_cut = true
+                take_rest(mut p, [], false)
+                p.arriving = .None
+            }
             .Failed { id, reason, detail } => {
                 if detail == nt.net.HIDDEN_LOGIN { p.ledger.note(.Script, .Behavior, "net.login-in-address", nt.base.NodeId.none()) }
                 if p.pending.find_index({ x => x.id == id }).is_some() { finish(mut p, id, .None, []) }
@@ -1454,7 +1516,7 @@ pub fn Page.is_online(p: Page) -> bool {
 /// Requests that hold back the `load` event.
 pub fn Page.loads_pending(p: Page) -> u64 {
     let n = p.marked.len()
-    for x in p.pending { if !(x.is_late && x.goal is .Image { .. }) && x.goal != .Preload { n += 1 } }
+    for x in p.pending { if !(x.is_late && x.goal is .Image { .. }) && x.goal != .Preload && x.goal != .Prefetch { n += 1 } }
     n
 }
 
@@ -1473,7 +1535,7 @@ pub fn Page.loads_lazy(p: Page) -> bool {
 /// The same without those that the `load` event doesn't wait for.
 pub fn Page.holds_load(p: Page) -> bool {
     if !p.marked.is_empty() { return true }
-    for x in p.pending { if !x.is_late && x.goal != .Preload { return true } }
+    for x in p.pending { if !x.is_late && x.goal != .Preload && x.goal != .Prefetch { return true } }
     false
 }
 

@@ -37,11 +37,21 @@ priv struct Pane {
     host: Host
     /// The window that `opener` gives, or 0.
     opener: u32
+    /// The frame in it that asked, or 0.
+    opener_frame: u32 = 0
     /// Windows find each other by name only if one led to the other.
     family: u32
     /// Scripts may close it.
     by_script: bool
     is_closing: bool
+    /// What the sandbox of the page that opened it takes from every document in it.
+    sandbox: u32 = 0
+    /// Without the bars of a browser around it. Only these move and change their size.
+    is_popup: bool = false
+    x: i32 = 0
+    y: i32 = 0
+    /// The size with its frame, once a script has set it. The page's own is up to the driver.
+    outer: Option<(i32, i32)> = .None
 }
 
 /// What the driver has to do for the pages, in this order.
@@ -52,7 +62,8 @@ pub enum WindowAsk {
     Made { window: u32, opening: Opening }
     Close { window: u32 }
     /// A link leads to a file. The network session has a request for it under `owner`. `from` is the page.
-    Save { window: u32, owner: u32, url: str, name: str, from: str }
+    /// `news` is what has come of it.
+    Save { window: u32, owner: u32, url: str, name: str, from: str, news: Vec<nt.net.News> }
 }
 
 /// A wish for a new window.
@@ -71,8 +82,24 @@ pub struct Opening {
     pub way: Navigation
     pub width: Option<u32>
     pub height: Option<u32>
+    pub is_popup: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
     /// What CDP calls `windowFeatures`.
     pub features: Vec<str>
+    /// Of the page that asks, which can be in a frame.
+    pub heir: Option<Heir> = .None
+    /// That frame, or 0.
+    pub frame: u32 = 0
+    pub sandbox: u32 = 0
+}
+
+/// Whether a new window shows this at once, whatever is behind `about:blank`.
+priv fn is_empty_start(u: nt.net.Url) -> bool { u.scheme == "about" && u.path == "blank" }
+
+priv fn sandbox_for_popups(h: Host) -> u32 {
+    let denied = h.page.with({ mut p => p.sandbox }) ?? 0
+    if denied & nt.page.HOLDS_POPUPS == 0 { 0 } else { denied }
 }
 
 /// How new windows are made.
@@ -151,6 +178,18 @@ pub fn Windows.show(w: Windows, id: u32, h: Host) {
     h.join_windows(w, id)
 }
 
+/// The outermost documents of all windows that one led to, or that led to it. Each can hold the window of another.
+fn Windows.relatives(w: Windows, id: u32) -> Vec<Host> {
+    w.with() { mut t =>
+        let out: Vec<Host> = []
+        if t.at(id) is .Some(i) {
+            let family = t.rows[i].family
+            for r in t.rows { if r.family == family { out.push(r.host) } }
+        }
+        out
+    } ?? []
+}
+
 /// Whether another page opened the window, which keeps its name wherever it goes.
 pub fn Windows.has_opener(w: Windows, id: u32) -> bool { w.with({ mut t => match t.at(id) { .Some(i) => t.rows[i].opener != 0, .None => false } }) ?? false }
 
@@ -215,6 +254,10 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
     let key: [u8; 16] = [0; 16]
     let _ = from.with_web({ mut w => w.random.fill(mut key) })
     let (seen, home, base, store) = from.page.with({ mut p => (p.options, p.maker(), p.base_url.clone(), p.store) })?
+    if o.heir is .Some(x) {
+        home = x.home.clone()
+        base = x.base.clone()
+    }
     let size = nt.base.Size { w: side_of(o.width, seen.viewport.size.w), h: side_of(o.height, seen.viewport.size.h) }
     let page = nt.page.Page.new(std.crypto.SipKey.from_bytes(key), nt.page.Options { viewport: nt.layout.Viewport { size, dpr: seen.viewport.dpr }, virtual_time, media: seen.media })
     page.join(net, owner)
@@ -230,7 +273,8 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
         let id = t.last_window
         let family = match t.at(o.from) { .Some(i) if o.has_opener => t.rows[i].family, _ => id }
         t.rows.push(Pane {
-            id, host: h, opener: if o.has_opener { o.from } else { 0 }, family, by_script: o.is_related, is_closing: false
+            sandbox: o.sandbox, is_popup: o.is_popup, x: place_of_side(o.x, seen.viewport.size.w, size.w), y: place_of_side(o.y, seen.viewport.size.h, size.h)
+            id, host: h, opener: if o.has_opener { o.from } else { 0 }, opener_frame: o.frame, family, by_script: o.is_related, is_closing: false
         })
         id
     } ?? 0
@@ -240,14 +284,68 @@ pub fn make_window(ws: Windows, o: Opening) -> Option<u32> needs { Js, std.sys.C
     if o.name != "_blank" { let _ = h.with_web({ mut w => w.subframes.name = o.name.clone() }) }
     if o.has_opener { let _ = store.with({ mut s => s.copy_session(o.from, id) }) }
     // The empty page is complete before the script that opened it goes on.
-    begin_load(h, nt.net.Url.blank(), [], "utf-8")
+    if o.has_opener { set_giver(h, match o.heir { .Some(x) => x.key, .None => origin_key(from) }) }
+    confine_window(h, ws, id)
+    let start = nt.net.Url.parse(o.url, .None) ?? nt.net.Url.blank()
+    let is_script = start.scheme == "javascript"
+    let is_there = is_script || is_empty_start(start)
+    begin_load(h, if is_there && !is_script { start.clone() } else { nt.net.Url.blank() }, [], "utf-8")
     join_family(h)
     let steps: u32 = 0
     while steps < 16 && !has_reached(h, .Load) && advance_load(h) { steps += 1 }
-    if !o.url.is_empty() {
+    // In Chromium a window gets its size after its empty page.
+    if is_there { queue(h, .Fire { target: .Window, name: nt.base.names.RESIZE }) }
+    if is_script && o.has_opener { queue_script_url(h, .None, start) }
+    if !is_there {
         want(h, Navigation { replaces: true, ..o.way.clone() })
     }
     .Some(id)
+}
+
+/// Puts a document of a window into the sandbox of the page that opened the window, if there is one.
+pub fn confine_window(h: Host, ws: Windows, id: u32) {
+    let denied = ws.with({ mut t => match t.at(id) { .Some(i) => t.rows[i].sandbox, .None => 0u32 } }) ?? 0
+    if denied == 0 { return }
+    let _ = h.page.with({ mut p => p.confine(denied, nobody(h.group)) })
+    if denied & nt.page.NO_ORIGIN != 0 { set_giver(h, 0) }
+}
+
+/// Where a side of a window goes that a script wants at `at`. The window stays on the screen.
+priv fn place_of_side(at: i32, screen: nt.base.Lu, size: nt.base.Lu) -> i32 { std.num.max(std.num.min(at, (screen.raw - size.raw) >> 6), 0) }
+
+/// Whether the window of a page has bars, as `BarProp.visible` tells.
+fn has_bars(h: Host) -> bool {
+    let (ws, id) = h.windows()
+    !(ws.with({ mut t => match t.at(id) { .Some(i) => t.rows[i].is_popup, .None => false } }) ?? false)
+}
+
+/// `screenX`, `screenY`, `outerWidth` and `outerHeight`.
+fn window_place(h: Host) -> (i32, i32, i32, i32) {
+    let (ws, id) = h.windows()
+    let own = topmost(h).page.with({ mut p => p.screen().0.size }) ?? nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }
+    let (x, y, outer) = ws.with({ mut t => match t.at(id) { .Some(i) => (t.rows[i].x, t.rows[i].y, t.rows[i].outer), .None => (0i32, 0i32, Option.None<(i32, i32)>) } }) ?? (0i32, 0i32, Option.None<(i32, i32)>)
+    let (w, tall) = outer ?? (own.w.raw >> 6, own.h.raw >> 6)
+    (x, y, w, tall)
+}
+
+/// `moveTo`, `moveBy`, `resizeTo` and `resizeBy`. Like Chromium, not for frames and for windows with bars.
+fn place_window(h: Host, op: u32, a: f64, b: f64) {
+    if around(h).is_some() || has_bars(h) { return }
+    let (ws, id) = h.windows()
+    let (x, y, w, tall) = window_place(h)
+    // The screen is as large as that of the window which opened this one.
+    let screen = ws.with({ mut t => match t.at(id) { .Some(i) => Option.Some(t.rows[t.at(t.rows[i].opener) ?? i].host), .None => Option.None } }) ?? .None
+    let size = (screen ?? h).page.with({ mut p => p.screen().0.size }) ?? nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }
+    let (da, db) = (std.num.clamp(a, -100_000.0, 100_000.0).to_i32(), std.num.clamp(b, -100_000.0, 100_000.0).to_i32())
+    let _ = ws.with() { mut t =>
+        let .Some(i) = t.at(id) else { return }
+        if op == MOVE_TO || op == MOVE_BY {
+            t.rows[i].x = place_of_side(if op == MOVE_TO { da } else { x + da }, size.w, nt.base.Lu.from_px(w))
+            t.rows[i].y = place_of_side(if op == MOVE_TO { db } else { y + db }, size.h, nt.base.Lu.from_px(tall))
+        } else {
+            t.rows[i].outer = .Some((std.num.max(if op == RESIZE_TO { da } else { w + da }, 100), std.num.max(if op == RESIZE_TO { db } else { tall + db }, 100)))
+        }
+    }
 }
 
 priv fn side_of(asked: Option<u32>, given: nt.base.Lu) -> nt.base.Lu { match asked { .Some(n) => nt.base.Lu.from_px(std.num.clamp(n, 100, 16_384).to_i32()), .None => given } }
@@ -294,7 +392,7 @@ priv fn show_in(h: Host, n: Navigation, a: Lead) needs { Js, nt.text.Shaper } {
     if ws.raw == 0 { return note(h, "input.link-to-new-window", no_node()) }
     let opening = Opening {
         from: own, url: to.href(), name: if a.is_apart { "_blank" } else { a.target.clone() }, has_opener: a.has_opener && !a.is_apart, is_related: !a.is_apart, way: n.clone()
-        width: .None, height: .None, features: plain_features(a.has_opener)
+        width: .None, height: .None, features: plain_features(a.has_opener), heir: .Some(heir_of(h)), sandbox: sandbox_for_popups(h), frame: h.with_web({ mut w => w.subframes.key }) ?? 0
     }
     let slot = Option.Some(move opening)
     let _ = ws.with() { mut t =>
@@ -341,7 +439,14 @@ fn save_link(h: Host, link: nt.base.NodeRef, to: nt.net.Url, asked: view str, po
         }
     }
     let end = asked.floor_char_boundary(MAX_ASKED)
-    let ask = Option.Some(WindowAsk.Save { window: own, owner, url: to.without_fragment(), name: asked[0..end].clone(), from: from.href() })
+    let ask = Option.Some(WindowAsk.Save { window: own, owner, url: to.without_fragment(), name: asked[0..end].clone(), from: from.href(), news: [] })
+    let _ = ws.with({ mut t => if std.mem.replace(mut ask, .None) is .Some(a) { t.asks.push(a) } })
+}
+
+/// Saves a file that a frame was sent to. The document of the frame stays.
+fn save_from_frame(h: Host, owner: u32, url: nt.net.Url, move news: Vec<nt.net.News>) {
+    let (ws, own) = h.windows()
+    let ask = Option.Some(WindowAsk.Save { window: own, owner, url: url.without_fragment(), name: "", from: "", news: move news })
     let _ = ws.with({ mut t => if std.mem.replace(mut ask, .None) is .Some(a) { t.asks.push(a) } })
 }
 
@@ -353,12 +458,27 @@ priv fn plain_features(has_opener: bool) -> Vec<str> {
 
 /// The words and sizes of `window.open`'s third argument. After Blink's
 /// core/page/create_window.cc, GetWindowFeaturesFromString.
-priv struct Features { all: Vec<str>, noopener: bool, noreferrer: bool, width: Option<u32>, height: Option<u32> }
+priv struct Features { all: Vec<str>, noopener: bool, noreferrer: bool, width: Option<u32>, height: Option<u32>, is_popup: bool, x: i32, y: i32 }
 
-priv fn is_gap(b: u8) -> bool { b <= ' ' || b == ',' || b == '=' }
+priv fn is_gap(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 && b != 11 || b == ',' || b == '=' }
+
+/// The number that `text` begins with, or 0.
+priv fn whole_number(text: view str) -> i32 {
+    let i: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let n: i32 = 0
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' && n < 1_000_000 {
+        n = n * 10 + (text.byte(i) - '0').to_i32()
+        i += 1
+    }
+    if text.starts_with("-") { -n } else { n }
+}
 
 priv fn features_of(given: view str) -> Features {
-    let f = Features { all: [], noopener: false, noreferrer: false, width: .None, height: .None }
+    let f = Features { all: [], noopener: false, noreferrer: false, width: .None, height: .None, is_popup: false, x: 0, y: 0 }
+    let popup: Option<bool> = .None
+    let is_empty = true
+    // Which bars were asked for, and whether the size may change.
+    let (location, toolbar, menubar, status, scrollbars, resizable) = (false, false, false, false, false, true)
     let i: u64 = 0
     while i < given.len() {
         while i < given.len() && is_gap(given.byte(i)) { i += 1 }
@@ -373,17 +493,31 @@ priv fn features_of(given: view str) -> Features {
             while i < given.len() && !is_gap(given.byte(i)) { i += 1 }
             value = given[start..i].lower()
         }
-        let number = std.num.parse_f64(value) ?? 0.0
-        let is_on = value.is_empty() || value is "yes" | "true" || number != 0.0
-        let size: Option<u32> = if number >= 1.0 { .Some(std.num.min(number, 16_384.0).to_u32()) } else { .None }
+        if word.is_empty() { continue }
+        let number = whole_number(value)
+        let is_on = value.is_empty() || value is "yes" | "true" || number != 0
+        // A window has at least 100 px, also one that asks for less than nothing.
+        let size: Option<u32> = if number != 0 { .Some(std.num.clamp(number, 1, 16_384).to_u32()) } else { .None }
+        if !(word is "noopener" | "noreferrer") { is_empty = false }
         match word {
             "noopener" => { f.noopener = is_on }
             "noreferrer" => { f.noreferrer = is_on }
             "width" | "innerwidth" => { f.width = size }
             "height" | "innerheight" => { f.height = size }
+            "left" | "screenx" => { f.x = number }
+            "top" | "screeny" => { f.y = number }
+            "popup" => { popup = .Some(is_on) }
+            "location" => { location = is_on }
+            "toolbar" => { toolbar = is_on }
+            "menubar" => { menubar = is_on }
+            "status" => { status = is_on }
+            "scrollbars" => { scrollbars = is_on }
+            "resizable" => { resizable = is_on }
             _ => {}
         }
     }
+    // https://html.spec.whatwg.org/#popup-window-is-requested
+    f.is_popup = popup ?? (!is_empty && !((location || toolbar) && menubar && resizable && scrollbars && status))
     f.all = plain_features(!(f.noopener || f.noreferrer))
     if f.width is .Some(n) { f.all.push("width=$n") }
     if f.height is .Some(n) { f.all.push("height=$n") }
@@ -399,7 +533,7 @@ priv fn open_window(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Cl
     let f = features_of(arg_text(args, 2, text))
     let to: Option<nt.net.Url> = .None
     if !word.is_empty() {
-        let base = h.page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
+        let base = entry_of(c).page.with({ mut p => p.base_url.clone() }) ?? nt.net.Url.blank()
         to = nt.net.Url.parse(word, .Some(base))
         if to.is_none() { return Js.throw_dom("SyntaxError", "Unable to open a window with invalid URL '$word'.\n") }
     }
@@ -407,25 +541,25 @@ priv fn open_window(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Cl
     let apart = f.noopener || f.noreferrer
     let way = navigation(h, match to { .Some(u) => u.href(), .None => "" })
     if f.noreferrer { way.policy = .NoReferrer }
-    let there: Option<Host> = if apart && !name.starts_with("_") { .None } else { frame_named(h, name) }
+    // `noopener` is for new windows. One that is there stays what it was.
+    let there = frame_named(h, name)
     if there is .Some(x) {
         if to is .Some(u) { if x.group == h.group && u.scheme != "javascript" { follow_as(h, u.clone(), false, .Some(way.policy)) } else if may_send(h, x, u) { move_other(x, way) } else { note(h, "navigate.blocked", no_node()) } }
-        return if apart { Js.ret_null() } else { ret_window(c, there) }
+        return if apart && !is_in(["_self", "_parent", "_top"], name.lower()) { Js.ret_null() } else { ret_window(c, there) }
     }
-    if to is .Some(u) && !may_lead(h, u) || h.page.with({ mut p => p.is_denied(nt.page.NO_POPUPS) }) == .Some(true) { return Js.ret_null() }
+    if to is .Some(u) && u.scheme != "javascript" && !may_lead(h, u) || h.page.with({ mut p => p.is_denied(nt.page.NO_POPUPS) }) == .Some(true) { return Js.ret_null() }
     let (ws, own) = h.windows()
     if ws.raw == 0 {
         note(h, "js.window.open", no_node())
         return Js.ret_null()
     }
-    if !apart && !name.eq_ignore_ascii_case("_blank") && named_window(h, name) is .Some(id) {
+    if !name.eq_ignore_ascii_case("_blank") && named_window(h, name) is .Some(id) {
         if to.is_some() && ws.host(id) is .Some(x) { move_other(x, way) }
-        return ret_popup(c, id)
+        return if apart { Js.ret_null() } else { ret_popup(c, id) }
     }
-    let is_empty = match to { .Some(u) => u.href() == "about:blank", .None => true }
     let opening = Opening {
-        from: own, url: if is_empty { "" } else { match to { .Some(u) => u.href(), .None => "" } }, name, has_opener: !apart, is_related: true, way
-        width: f.width, height: f.height, features: f.all.clone()
+        from: own, url: if to.is_none() || to is .Some(u) && u.href() == "about:blank" { "" } else { match to { .Some(u) => u.href(), .None => "" } }, name, has_opener: !apart, is_related: true, way
+        width: f.width, height: f.height, is_popup: f.is_popup && !apart, x: f.x, y: f.y, features: f.all.clone(), heir: .Some(heir_of(h)), sandbox: sandbox_for_popups(h), frame: h.with_web({ mut w => w.subframes.key }) ?? 0
     }
     let .Some(id) = make_window(ws, opening) else {
         note(h, "js.window.open.too-many", no_node())
@@ -433,6 +567,7 @@ priv fn open_window(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Cl
     }
     let slot = Option.Some(move opening)
     let _ = ws.with({ mut t => if std.mem.replace(mut slot, .None) is .Some(o) { t.asks.push(.Made { window: id, opening: o }) } })
+    spend_activation(h)
     if apart { Js.ret_null() } else { ret_popup(c, id) }
 }
 
@@ -549,7 +684,7 @@ priv fn window_op(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Cloc
         OTHER_LOCATION => if is_same_origin(c, id) { peek(c, id, "location") } else { ret_own(Js.object(c.world, ObjectRef { interface: OTHER_PLACE, id })) }
         OTHER_NAMED => {
             let name = arg_text(args, 0, text)
-            if is_same_origin(c, id) { peek(c, id, name) } else if name == "then" || ws.host(id).is_none() { Js.ret_missing() } else { throw_blocked(c, name, "Window", false) }
+            if is_same_origin(c, id) { if name == "globalThis" { ret_popup(c, id) } else { peek(c, id, name) } } else if name == "then" || ws.host(id).is_none() { Js.ret_missing() } else { throw_blocked(c, name, "Window", false) }
         }
         OTHER_NAMED_SET => {
             let name = arg_text(args, 0, text)
@@ -568,12 +703,14 @@ priv fn is_same_origin(c: Call, id: u32) -> bool { c.host.windows().0.host(id) i
 
 priv fn ret_opener(c: Call, id: u32) needs { Js } {
     let (ws, _) = c.host.windows()
-    let opener = ws.with() { mut t =>
-        let .Some(i) = t.at(id) else { return 0u32 }
+    let (opener, frame) = ws.with() { mut t =>
+        let .Some(i) = t.at(id) else { return (0u32, 0u32) }
         // One that is gone is no opener any more.
-        if t.at(t.rows[i].opener).is_none() { 0u32 } else { t.rows[i].opener }
-    } ?? 0
-    if opener == 0 { Js.ret_null() } else { ret_popup(c, opener) }
+        if t.at(t.rows[i].opener).is_none() { (0u32, 0u32) } else { (t.rows[i].opener, t.rows[i].opener_frame) }
+    } ?? (0u32, 0u32)
+    if opener == 0 { return Js.ret_null() }
+    if frame == 0 { return ret_popup(c, opener) }
+    ret_window(c, match ws.host(opener) { .Some(x) => family(x).find({ y => y.with_web({ mut w => w.subframes.key }) == .Some(frame) }), .None => .None })
 }
 
 /// `null` cuts the tie. Any other value stands in for it, as an ordinary property.

@@ -20,7 +20,7 @@ const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g
   const tables = [['DOM_MEMBERS', await ask(MEMBERS)], ['DOM_IMAGES', await ask(IMAGES)], ['DOM_DOCUMENTS', await ask(DOCUMENTS)], ['DOM_XPATH', await ask(XPATH)]];
   const version = browser.version();
   await browser.close();
-  fs.writeFileSync('app/dom_data_tests.blood', [
+  fs.writeFileSync('tests/dom_data_tests.blood', [
     `/// What members of elements answer, from Chromium ${version}. Written by`,
     '/// tools/dom-oracle/generate.js. Do not edit.', 'namespace nosferatab', '', `priv const DOM_PAGE: str = ${q(PAGE)}`, `priv const XPATH_PAGE: str = ${q(XPATH_PAGE)}`,
     ...tables.flatMap(([name, rows]) => [`priv const ${name}: [(str, str); ${rows.length}] = [`, ...rows.map(r => `    (${q(r[0])}, ${q(r[1])})`), ']']), ''].join('\n'));
