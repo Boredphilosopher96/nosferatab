@@ -1,0 +1,776 @@
+Makes a context from a copy of the first one, which halves what going to a simple page costs.
+
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 2168c19..68527fd 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -2692,7 +2692,9 @@ filegroup(
+         "src/snapshot/code-serializer.cc",
+         "src/snapshot/code-serializer.h",
+         "src/snapshot/context-deserializer.cc",
++        "src/snapshot/context-image.cc",
+         "src/snapshot/context-deserializer.h",
++        "src/snapshot/context-image.h",
+         "src/snapshot/context-serializer.cc",
+         "src/snapshot/context-serializer.h",
+         "src/snapshot/deserializer.cc",
+diff --git a/BUILD.gn b/BUILD.gn
+index bf88bc3..988bc1c 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -5174,6 +5174,7 @@ v8_header_set("v8_internal_headers") {
+     "src/sandbox/trusted-pointer.h",
+     "src/snapshot/code-serializer.h",
+     "src/snapshot/context-deserializer.h",
++    "src/snapshot/context-image.h",
+     "src/snapshot/context-serializer.h",
+     "src/snapshot/deserializer.h",
+     "src/snapshot/embedded/embedded-data-inl.h",
+@@ -6881,6 +6882,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     "src/sandbox/trusted-pointer-table.cc",
+     "src/snapshot/code-serializer.cc",
+     "src/snapshot/context-deserializer.cc",
++    "src/snapshot/context-image.cc",
+     "src/snapshot/context-serializer.cc",
+     "src/snapshot/deserializer.cc",
+     "src/snapshot/embedded/embedded-data.cc",
+diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
+index 61e238e..2a9043a 100644
+--- a/src/execution/isolate.cc
++++ b/src/execution/isolate.cc
+@@ -116,6 +116,7 @@
+ #include "src/roots/roots.h"
+ #include "src/roots/static-roots.h"
+ #include "src/sandbox/js-dispatch-table-inl.h"
++#include "src/snapshot/context-image.h"
+ #include "src/snapshot/embedded/embedded-data-inl.h"
+ #include "src/snapshot/embedded/embedded-file-writer-interface.h"
+ #include "src/snapshot/read-only-deserializer.h"
+diff --git a/src/execution/isolate.h b/src/execution/isolate.h
+index c191781..a98619e 100644
+--- a/src/execution/isolate.h
++++ b/src/execution/isolate.h
+@@ -132,6 +132,7 @@ class Logger;
+ class CodeTracer;
+ class CommonFrame;
+ class CompilationCache;
++struct ContextImages;
+ class CompilationStatistics;
+ class Counters;
+ class Debug;
+@@ -1935,6 +1936,8 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
+   // Detach the environment from its outer global object.
+   void DetachGlobal(DirectHandle<NativeContext> env);
+ 
++  std::unique_ptr<ContextImages>& context_images() { return context_images_; }
++
+   std::vector<Tagged<Object>>* startup_object_cache() {
+     return &startup_object_cache_;
+   }
+@@ -3022,6 +3025,8 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
+ 
+   bool is_frozen_ = false;
+ 
++  std::unique_ptr<ContextImages> context_images_;
++
+   friend class HandleScopeImplementer;
+   friend class GlobalSafepoint;
+   friend class heap::HeapTester;
+diff --git a/src/snapshot/context-deserializer.cc b/src/snapshot/context-deserializer.cc
+index ab6afe5..583c227 100644
+--- a/src/snapshot/context-deserializer.cc
++++ b/src/snapshot/context-deserializer.cc
+@@ -7,7 +7,10 @@
+ #include "src/api/api-inl.h"
+ #include "src/base/logging.h"
+ #include "src/common/assert-scope.h"
++#include "src/heap/heap.h"
++#include "src/heap/incremental-marking.h"
+ #include "src/logging/counters-scopes.h"
++#include "src/snapshot/context-image.h"
+ #include "src/snapshot/serializer-deserializer.h"
+ 
+ namespace v8 {
+@@ -25,9 +28,24 @@ MaybeDirectHandle<Context> ContextDeserializer::DeserializeContext(
+   NestedTimedHistogramScope histogram_timer(
+       isolate->counters()->snapshot_deserialize_context());
+ 
++  std::unique_ptr<ContextImages>& images = isolate->context_images();
++  if (!images) images = std::make_unique<ContextImages>();
++  ContextImages::Entry& entry = images->entries[context_index];
++  if (entry.image) {
++    // The same objects that the deserializer calls attached.
++    const DirectHandle<HeapObject> attached[ContextImage::kAttachedCount] = {
++        global_proxy, direct_handle(global_proxy->map(), isolate)};
++    DirectHandle<NativeContext> context;
++    if (entry.image->Instantiate(isolate, attached).ToHandle(&context)) {
++      return context;
++    }
++  }
++
+   ContextDeserializer d(isolate, data, can_rehash);
+   MaybeDirectHandle<Object> maybe_result =
+-      d.Deserialize(isolate, global_proxy, embedder_fields_deserializer);
++      d.Deserialize(isolate, global_proxy, embedder_fields_deserializer,
++                    entry.seen && !entry.done ? &entry : nullptr);
++  entry.seen = true;
+ 
+   if (V8_UNLIKELY(v8_flags.profile_deserialization)) {
+     // ATTENTION: The Memory.json benchmark greps for this exact output. Do not
+@@ -46,7 +64,10 @@ MaybeDirectHandle<Context> ContextDeserializer::DeserializeContext(
+ 
+ MaybeDirectHandle<Object> ContextDeserializer::Deserialize(
+     Isolate* isolate, DirectHandle<JSGlobalProxy> global_proxy,
+-    DeserializeEmbedderFieldsCallback embedder_fields_deserializer) {
++    DeserializeEmbedderFieldsCallback embedder_fields_deserializer,
++    ContextImages::Entry* entry) {
++  const GCEpoch gc_count = isolate->heap()->gc_count();
++  bool has_embedder_data = false;
+   // Replace serialized references to the global proxy and its map with the
+   // given global proxy and its map.
+   AddAttachedObject(global_proxy);
+@@ -62,6 +83,9 @@ MaybeDirectHandle<Object> ContextDeserializer::Deserialize(
+     result = ReadObject();
+     DCHECK(IsNativeContext(*result));
+     DeserializeDeferredObjects();
++    has_embedder_data = source()->HasMore() &&
++                        (source()->Peek() == kEmbedderFieldsData ||
++                         source()->Peek() == kApiWrapperFieldsData);
+     DeserializeEmbedderFields(Cast<NativeContext>(result),
+                               embedder_fields_deserializer);
+     DeserializeApiWrapperFields(
+@@ -72,6 +96,23 @@ MaybeDirectHandle<Object> ContextDeserializer::Deserialize(
+ 
+   if (should_rehash()) Rehash();
+ 
++  // The embedder fills in its data for each context, and a GC may already have
++  // written into the objects. In the second case, the next context tries again.
++  if (entry && (has_embedder_data ||
++                (gc_count == isolate->heap()->gc_count() &&
++                 !isolate->heap()->incremental_marking()->IsMarking()))) {
++    entry->done = true;
++    if (!has_embedder_data) {
++      const DirectHandle<HeapObject> attached[ContextImage::kAttachedCount] = {
++          global_proxy, direct_handle(global_proxy->map(), isolate)};
++      entry->image = ContextImage::Take(isolate, new_objects(), attached,
++                                        Cast<NativeContext>(result));
++      if (v8_flags.profile_deserialization) {
++        PrintF("[%s an image of the context]\n", entry->image ? "Took" : "No");
++      }
++    }
++  }
++
+   return result;
+ }
+ 
+diff --git a/src/snapshot/context-deserializer.h b/src/snapshot/context-deserializer.h
+index 11256bd..71b2e56 100644
+--- a/src/snapshot/context-deserializer.h
++++ b/src/snapshot/context-deserializer.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SNAPSHOT_CONTEXT_DESERIALIZER_H_
+ #define V8_SNAPSHOT_CONTEXT_DESERIALIZER_H_
+ 
++#include "src/snapshot/context-image.h"
+ #include "src/snapshot/deserializer.h"
+ #include "src/snapshot/snapshot-data.h"
+ 
+@@ -31,10 +32,12 @@ class V8_EXPORT_PRIVATE ContextDeserializer final
+                      data->GetMagicNumber(),
+                      /* deserializing_user_code */ false, can_rehash) {}
+ 
+-  // Deserialize a single object and the objects reachable from it.
++  // Deserialize a single object and the objects reachable from it. Takes their
++  // image if there is an entry for it.
+   MaybeDirectHandle<Object> Deserialize(
+       Isolate* isolate, DirectHandle<JSGlobalProxy> global_proxy,
+-      DeserializeEmbedderFieldsCallback embedder_fields_deserializer);
++      DeserializeEmbedderFieldsCallback embedder_fields_deserializer,
++      ContextImages::Entry* entry);
+ 
+   void DeserializeEmbedderFields(
+       DirectHandle<NativeContext> context,
+diff --git a/src/snapshot/context-image.cc b/src/snapshot/context-image.cc
+new file mode 100644
+index 0000000..1ac6232
+--- /dev/null
++++ b/src/snapshot/context-image.cc
+@@ -0,0 +1,402 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/snapshot/context-image.h"
++
++#include <unordered_map>
++
++#include "src/base/bits.h"
++#include "src/builtins/builtins.h"
++#include "src/execution/isolate-inl.h"
++#include "src/heap/heap-allocator-inl.h"
++#include "src/heap/heap-inl.h"
++#include "src/heap/heap-layout-inl.h"
++#include "src/heap/incremental-marking.h"
++#include "src/heap/visit-object.h"
++#include "src/objects/contexts-inl.h"
++#include "src/objects/objects-body-descriptors-inl.h"
++#include "src/objects/objects-inl.h"
++#include "src/objects/shared-function-info-inl.h"
++#include "src/objects/slots-inl.h"
++#include "src/objects/visitors-inl.h"
++#include "src/roots/roots-inl.h"
++#include "src/sandbox/js-dispatch-table-inl.h"
++
++namespace v8::internal {
++
++#ifdef V8_COMPRESS_POINTERS
++
++namespace {
++
++// Objects that own something outside of the heap, that are in a list of the
++// isolate, or that the deserializer completes in ways an image doesn't.
++bool IsPlain(InstanceType type) {
++  return !(InstanceTypeChecker::IsJSArrayBuffer(type) ||
++           InstanceTypeChecker::IsJSArrayBufferView(type) ||
++           InstanceTypeChecker::IsJSDate(type) ||
++           InstanceTypeChecker::IsJSWeakRef(type) ||
++           InstanceTypeChecker::IsJSFinalizationRegistry(type) ||
++           InstanceTypeChecker::IsWeakCell(type) ||
++           InstanceTypeChecker::IsAllocationSite(type) ||
++           InstanceTypeChecker::IsExternalString(type) ||
++           InstanceTypeChecker::IsInternalizedString(type) ||
++           InstanceTypeChecker::IsScript(type) ||
++           InstanceTypeChecker::IsCode(type) ||
++           InstanceTypeChecker::IsInstructionStream(type) ||
++           InstanceTypeChecker::IsTrustedObject(type));
++}
++
++// Tables that have their keys where the identity hash says. The global proxy
++// has another one in each context.
++bool HasKeysByIdentity(Tagged<HeapObject> object) {
++  return IsEphemeronHashTable(object) || IsObjectHashTable(object) ||
++         IsObjectHashSet(object) || IsOrderedHashMap(object) ||
++         IsOrderedHashSet(object);
++}
++
++}  // namespace
++
++class ContextImage::Builder final : public ObjectVisitorWithCageBases {
++ public:
++  Builder(Isolate* isolate, ContextImage* image, Attached attached)
++      : ObjectVisitorWithCageBases(isolate), isolate_(isolate), image_(image) {
++    // The first to name an object wins, so attached objects come first.
++    for (int i = 0; i < kAttachedCount; i++) {
++      Name(*attached[i], {0, static_cast<uint32_t>(i), Outside::kAttached});
++    }
++    for (size_t i = 0; i < RootsTable::kEntriesCount; i++) {
++      RootIndex root = static_cast<RootIndex>(i);
++      if (!RootsTable::IsImmortalImmovable(root)) continue;
++      Name(isolate->root(root), {0, static_cast<uint32_t>(i), Outside::kRoot});
++    }
++    const std::vector<Tagged<Object>>& cache = *isolate->startup_object_cache();
++    for (size_t i = 0; i < cache.size(); i++) {
++      Name(cache[i],
++           {0, static_cast<uint32_t>(i), Outside::kStartupObjectCache});
++    }
++  }
++
++  bool Build(const std::vector<IndirectHandle<HeapObject>>& objects,
++             DirectHandle<NativeContext> context) {
++    for (const IndirectHandle<HeapObject>& object : objects) {
++      if (!Place(*object)) return false;
++    }
++    const uint32_t slots = total_ / kTaggedSize;
++    image_->slots_ = std::make_unique<Tagged_t[]>(slots);
++    image_->inside_ = std::make_unique<uint64_t[]>((slots + 63) / 64);
++    for (const IndirectHandle<HeapObject>& object : objects) {
++      place_ = places_[object->address()];
++      MemCopy(At(place_), reinterpret_cast<void*>(object->address()),
++              object->Size());
++      if (IsSharedFunctionInfo(*object)) {
++        image_->shared_function_infos_.push_back(place_);
++      }
++      keys_by_identity_ = HasKeysByIdentity(*object);
++      VisitObject(isolate_, *object, this);
++      if (failed_) return false;
++    }
++    image_->context_ = places_[context->address()];
++    return true;
++  }
++
++  void VisitMapPointer(Tagged<HeapObject> host) override {
++    Visit(host, host->map_slot().address());
++  }
++  void VisitPointers(Tagged<HeapObject> host, ObjectSlot start,
++                     ObjectSlot end) override {
++    VisitPointers(host, MaybeObjectSlot(start), MaybeObjectSlot(end));
++  }
++  void VisitPointers(Tagged<HeapObject> host, MaybeObjectSlot start,
++                     MaybeObjectSlot end) override {
++    for (MaybeObjectSlot slot = start; slot < end; ++slot) {
++      Visit(host, slot.address());
++    }
++  }
++  void VisitCustomWeakPointers(Tagged<HeapObject> host, ObjectSlot start,
++                               ObjectSlot end) override {
++    // The list of native contexts, which a new context isn't in yet.
++    if (!IsNativeContext(host)) return Fail();
++    for (ObjectSlot slot = start; slot < end; ++slot) {
++      *At(PlaceOf(host, slot.address())) =
++          V8HeapCompressionScheme::CompressObject(
++              ReadOnlyRoots(isolate_).undefined_value().ptr());
++    }
++  }
++  void VisitInstructionStreamPointer(Tagged<Code> host,
++                                     InstructionStreamSlot slot) override {
++    Fail();
++  }
++  void VisitExternalPointer(Tagged<HeapObject> host,
++                            ExternalPointerSlot slot) override {
++#ifdef V8_ENABLE_SANDBOX
++    if (slot.Relaxed_LoadHandle() == kNullExternalPointerHandle) return;
++    ExternalPointerTag tag = slot.load_tag(isolate_);
++    if (IsManagedExternalPointerType(tag)) return Fail();
++    image_->external_pointers_.push_back(
++        {PlaceOf(host, slot.address()), tag, slot.load(isolate_)});
++#endif
++    // Without the sandbox the address itself is in the object.
++  }
++  void VisitCppHeapPointer(Tagged<HeapObject> host,
++                           CppHeapPointerSlot slot) override {
++    if (slot.Relaxed_LoadHandle() != kNullCppHeapPointerHandle) Fail();
++  }
++  void VisitTrustedPointer(Tagged<HeapObject> host, TrustedPointerSlot slot,
++                           TrustedPointerMode mode) override {
++#ifdef V8_ENABLE_SANDBOX
++    if (slot.Relaxed_LoadHandle() != kNullTrustedPointerHandle) Fail();
++#else
++    Visit(host, slot.address());
++#endif
++  }
++  void VisitProtectedPointer(Tagged<TrustedObject> host,
++                             ProtectedPointerSlot slot) override {
++    Fail();
++  }
++  void VisitProtectedPointer(Tagged<TrustedObject> host,
++                             ProtectedMaybeObjectSlot slot) override {
++    Fail();
++  }
++  void VisitTrustedPointerTableEntry(Tagged<HeapObject> host,
++                                     TrustedPointerSlot slot) override {
++    Fail();
++  }
++  void VisitJSDispatchTableEntry(Tagged<HeapObject> host,
++                                 JSDispatchHandle handle) override {
++    if (handle == kNullJSDispatchHandle) return;
++    if (!IsJSFunction(host)) return Fail();
++    JSDispatchTable& table = isolate_->js_dispatch_table();
++    auto [it, is_new] = entries_.try_emplace(
++        handle.value(), static_cast<uint32_t>(entries_.size()));
++    if (is_new) {
++      Tagged<Code> code = table.GetCode(handle);
++      if (!code->is_builtin() ||
++          code != isolate_->builtins()->code(code->builtin_id())) {
++        return Fail();
++      }
++      image_->dispatch_entries_.push_back(
++          {code->builtin_id(), table.GetParameterCount(handle)});
++    }
++    Address slot =
++        host->address() + JSFunction::BodyDescriptor::kDispatchHandleOffset;
++    image_->dispatch_slots_.push_back({PlaceOf(host, slot), it->second});
++  }
++
++ private:
++  void Fail() { failed_ = true; }
++
++  void Name(Tagged<Object> object, Outside outside) {
++    if (IsHeapObject(object)) outside_.try_emplace(object.ptr(), outside);
++  }
++
++  Tagged_t* At(uint32_t place) {
++    return &image_->slots_[image_->chunks_[place >> kOffsetBits].start +
++                           (place & kOffsetMask) / kTaggedSize];
++  }
++
++  uint32_t PlaceOf(Tagged<HeapObject> host, Address slot) {
++    return place_ + static_cast<uint32_t>(slot - host->address());
++  }
++
++  bool Place(Tagged<HeapObject> object) {
++    if (!isolate_->heap()->old_space()->Contains(object) ||
++        !IsPlain(object->map()->instance_type()) ||
++        HeapObject::RequiredAlignment(InSharedSpace{false}, object->map()) !=
++            kTaggedAligned) {
++      return false;
++    }
++    const uint32_t size = object->Size();
++    if (size > kOffsetMask) return false;
++    std::vector<Chunk>& chunks = image_->chunks_;
++    if (chunks.empty() || chunks.back().size + size > kChunkSize) {
++      chunks.push_back({total_ / kTaggedSize, 0});
++    }
++    const uint32_t chunk = static_cast<uint32_t>(chunks.size() - 1);
++    places_[object->address()] = chunk << kOffsetBits | chunks.back().size;
++    chunks.back().size += size;
++    total_ += size;
++    // A place has to fit into a slot.
++    return chunk < 1u << (31 - kOffsetBits);
++  }
++
++  void Visit(Tagged<HeapObject> host, Address address) {
++    Tagged<MaybeObject> value =
++        MaybeObjectSlot(address).Relaxed_Load(cage_base());
++    Tagged<HeapObject> target;
++    if (!value.GetHeapObject(&target)) return;
++    if (HeapLayout::InReadOnlySpace(target)) return;
++    const uint32_t place = PlaceOf(host, address);
++    if (auto it = places_.find(target->address()); it != places_.end()) {
++      const Tagged_t tag =
++          static_cast<Tagged_t>(value.ptr()) & kHeapObjectTagMask;
++      Tagged_t* slot = At(place);
++      *slot = it->second | tag;
++      const size_t index = slot - image_->slots_.get();
++      image_->inside_[index / 64] |= uint64_t{1} << (index % 64);
++      return;
++    }
++    auto it = outside_.find(target.ptr());
++    if (it == outside_.end() || HeapLayout::InYoungGeneration(target)) {
++      return Fail();
++    }
++    Outside outside = it->second;
++    if (outside.kind == Outside::kAttached && keys_by_identity_) return Fail();
++    outside.place = place;
++    outside.weak = value.IsWeak();
++    image_->outside_.push_back(outside);
++  }
++
++  Isolate* const isolate_;
++  ContextImage* const image_;
++  std::unordered_map<Address, Outside> outside_;
++  std::unordered_map<Address, uint32_t> places_;
++  std::unordered_map<uint32_t, uint32_t> entries_;
++  uint32_t total_ = 0;
++  uint32_t place_ = 0;
++  bool keys_by_identity_ = false;
++  bool failed_ = false;
++};
++
++// static
++std::unique_ptr<ContextImage> ContextImage::Take(
++    Isolate* isolate, const std::vector<IndirectHandle<HeapObject>>& objects,
++    Attached attached, DirectHandle<NativeContext> context) {
++  DisallowGarbageCollection no_gc;
++  if (isolate->has_shared_space()) return {};
++  std::unique_ptr<ContextImage> image(new ContextImage());
++  if (!Builder(isolate, image.get(), attached).Build(objects, context)) {
++    return {};
++  }
++  return image;
++}
++
++MaybeDirectHandle<NativeContext> ContextImage::Instantiate(
++    Isolate* isolate, Attached attached) const {
++  Heap* heap = isolate->heap();
++  // Allocating here never collects garbage, so nobody sees the objects before
++  // they are complete. But it can start marking, and then their pointers would
++  // need write barriers.
++  if (heap->incremental_marking()->IsMarking()) return {};
++  for (int i = 0; i < kAttachedCount; i++) {
++    if (HeapLayout::InYoungGeneration(*attached[i])) return {};
++  }
++  DisallowGarbageCollection no_gc;
++  base::SmallVector<Address, 32> bases;
++  bool complete = true;
++  for (const Chunk& chunk : chunks_) {
++    Tagged<HeapObject> memory;
++    if (!heap->allocator()
++             ->AllocateRaw(chunk.size, AllocationType::kOld,
++                           AllocationOrigin::kRuntime, kTaggedAligned)
++             .To(&memory)) {
++      complete = false;
++      break;
++    }
++    // Leaves the heap iterable, also if this ends early.
++    heap->CreateFillerObjectAt(memory->address(), chunk.size);
++    bases.push_back(memory->address());
++  }
++  JSDispatchTable& table = isolate->js_dispatch_table();
++  JSDispatchTable::Space* space = heap->js_dispatch_table_space();
++  base::SmallVector<JSDispatchHandle, 1024> handles;
++  if (complete) {
++    Builtins* builtins = isolate->builtins();
++    for (const DispatchEntry& entry : dispatch_entries_) {
++      std::optional<JSDispatchHandle> handle =
++          table.TryAllocateAndInitializeEntry(space, entry.parameter_count,
++                                              builtins->code(entry.builtin));
++      if (!handle) {
++        complete = false;
++        break;
++      }
++      handles.push_back(*handle);
++    }
++  }
++  if (!complete || heap->incremental_marking()->IsMarking()) return {};
++
++  auto at = [&](uint32_t place) {
++    return bases[place >> kOffsetBits] + (place & kOffsetMask);
++  };
++  auto slot_at = [&](uint32_t place) {
++    return reinterpret_cast<Tagged_t*>(at(place));
++  };
++  base::SmallVector<Tagged_t, 32> compressed;
++  for (Address base : bases) {
++    compressed.push_back(V8HeapCompressionScheme::CompressObject(base));
++  }
++  for (size_t i = 0; i < chunks_.size(); i++) {
++    const Chunk& chunk = chunks_[i];
++    Tagged_t* to = reinterpret_cast<Tagged_t*>(bases[i]);
++    const uint32_t end = chunk.start + chunk.size / kTaggedSize;
++    MemCopy(to, &slots_[chunk.start], chunk.size);
++    for (uint32_t word = chunk.start / 64; word * 64 < end; word++) {
++      uint64_t bits = inside_[word];
++      if (word * 64 < chunk.start) {
++        bits &= ~uint64_t{0} << (chunk.start % 64);
++      }
++      for (; bits != 0; bits &= bits - 1) {
++        const uint32_t slot = word * 64 + base::bits::CountTrailingZeros(bits);
++        if (slot >= end) break;
++        const Tagged_t place = slots_[slot];
++        to[slot - chunk.start] =
++            compressed[place >> kOffsetBits] + (place & kOffsetMask);
++      }
++    }
++  }
++  for (const Outside& outside : outside_) {
++    Tagged<Object> target;
++    switch (outside.kind) {
++      case Outside::kAttached:
++        target = *attached[outside.index];
++        break;
++      case Outside::kRoot:
++        target = isolate->root(static_cast<RootIndex>(outside.index));
++        break;
++      case Outside::kStartupObjectCache:
++        target = (*isolate->startup_object_cache())[outside.index];
++        break;
++    }
++    DCHECK(!HeapLayout::InYoungGeneration(target));
++    *slot_at(outside.place) =
++        V8HeapCompressionScheme::CompressObject(target.ptr()) |
++        (outside.weak ? kWeakHeapObjectMask : 0);
++  }
++  for (const DispatchSlot& slot : dispatch_slots_) {
++    *reinterpret_cast<JSDispatchHandle::underlying_type*>(at(slot.place)) =
++        handles[slot.entry].value();
++  }
++  for (const ExternalPointer& pointer : external_pointers_) {
++    const Address address = at(pointer.place);
++    // Only a table with young entries would want to know the object.
++    ExternalPointerSlot(address, pointer.tag)
++        .init(isolate, HeapObject::FromAddress(bases[0]), pointer.value,
++              pointer.tag);
++  }
++  for (uint32_t place : shared_function_infos_) {
++    Cast<SharedFunctionInfo>(HeapObject::FromAddress(at(place)))
++        ->set_unique_id(isolate->GetAndIncNextUniqueSfiId());
++  }
++  Tagged<NativeContext> context =
++      Cast<NativeContext>(HeapObject::FromAddress(at(context_)));
++  heap->AddToWeakNativeContextList(context);
++  return direct_handle(context, isolate);
++}
++
++#else  // V8_COMPRESS_POINTERS
++
++// static
++std::unique_ptr<ContextImage> ContextImage::Take(
++    Isolate*, const std::vector<IndirectHandle<HeapObject>>&, Attached,
++    DirectHandle<NativeContext>) {
++  return {};
++}
++
++MaybeDirectHandle<NativeContext> ContextImage::Instantiate(Isolate*,
++                                                           Attached) const {
++  return {};
++}
++
++#endif  // V8_COMPRESS_POINTERS
++
++}  // namespace v8::internal
+diff --git a/src/snapshot/context-image.h b/src/snapshot/context-image.h
+new file mode 100644
+index 0000000..4644789
+--- /dev/null
++++ b/src/snapshot/context-image.h
+@@ -0,0 +1,108 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_SNAPSHOT_CONTEXT_IMAGE_H_
++#define V8_SNAPSHOT_CONTEXT_IMAGE_H_
++
++#include <map>
++#include <memory>
++#include <vector>
++
++#include "src/builtins/builtins.h"
++#include "src/common/globals.h"
++#include "src/handles/handles.h"
++
++namespace v8::internal {
++
++class HeapObject;
++class Isolate;
++class NativeContext;
++
++// The objects of one context snapshot as they are in this isolate's heap right
++// after deserialization, and where each pointer in them is. An isolate that
++// makes many contexts from the same snapshot copies them and moves the
++// pointers, instead of reading the snapshot object by object.
++//
++// An image is never written after it was taken, and contexts made from it share
++// exactly what contexts from the deserializer share. It holds no pointers to
++// objects that the GC could move or free: those are found through the roots and
++// the startup object cache each time.
++class ContextImage {
++ public:
++  using Attached = const DirectHandle<HeapObject>*;
++  static constexpr int kAttachedCount = 2;
++
++  // Returns null if the objects have anything that a plain copy can't have.
++  static std::unique_ptr<ContextImage> Take(
++      Isolate* isolate, const std::vector<IndirectHandle<HeapObject>>& objects,
++      Attached attached, DirectHandle<NativeContext> context);
++
++  // Returns an empty handle, without a trace in the heap other than garbage, if
++  // the GC is marking or there is no room. The caller then deserializes.
++  MaybeDirectHandle<NativeContext> Instantiate(Isolate* isolate,
++                                               Attached attached) const;
++
++ private:
++  class Builder;
++
++  // An object's place is the number of its chunk and the offset in there.
++  // Chunks are small enough to fit into what the free list has.
++  static constexpr int kOffsetBits = 16;
++  static constexpr uint32_t kOffsetMask = (1u << kOffsetBits) - 1;
++  static constexpr uint32_t kChunkSize = 16 * KB;
++
++  struct Chunk {
++    uint32_t start;  // In slots_.
++    uint32_t size;   // In bytes.
++  };
++  // A pointer to an object outside of the image that the GC can move.
++  struct Outside {
++    enum Kind : uint8_t { kAttached, kRoot, kStartupObjectCache };
++    uint32_t place;
++    uint32_t index;
++    Kind kind;
++    bool weak;
++  };
++  struct DispatchEntry {
++    Builtin builtin;
++    uint16_t parameter_count;
++  };
++  struct DispatchSlot {
++    uint32_t place;
++    uint32_t entry;
++  };
++  struct ExternalPointer {
++    uint32_t place;
++    ExternalPointerTag tag;
++    Address value;
++  };
++
++  std::unique_ptr<Tagged_t[]> slots_;
++  // One bit for each slot that points into the image. Such a slot has the
++  // object's place instead of its address, and the tag as usual.
++  std::unique_ptr<uint64_t[]> inside_;
++  std::vector<Chunk> chunks_;
++  std::vector<Outside> outside_;
++  std::vector<DispatchEntry> dispatch_entries_;
++  std::vector<DispatchSlot> dispatch_slots_;
++  std::vector<ExternalPointer> external_pointers_;
++  std::vector<uint32_t> shared_function_infos_;
++  uint32_t context_ = 0;
++};
++
++// The images of an isolate, by the index of the context in the snapshot.
++struct ContextImages {
++  struct Entry {
++    // Isolates with a single context should not pay for an image.
++    bool seen = false;
++    // Whether an image was taken, or can't be.
++    bool done = false;
++    std::unique_ptr<ContextImage> image;
++  };
++  std::map<size_t, Entry> entries;
++};
++
++}  // namespace v8::internal
++
++#endif  // V8_SNAPSHOT_CONTEXT_IMAGE_H_
+diff --git a/src/snapshot/deserializer.h b/src/snapshot/deserializer.h
+index a94e622..165d668 100644
+--- a/src/snapshot/deserializer.h
++++ b/src/snapshot/deserializer.h
+@@ -115,6 +115,11 @@ class Deserializer : public SerializerDeserializer {
+             new_exposed_trusted_objects_.size()};
+   }
+ 
++  // Every object that was read, in the order of the snapshot.
++  const std::vector<IndirectHandle<HeapObject>>& new_objects() const {
++    return back_refs_;
++  }
++
+   std::shared_ptr<BackingStore> backing_store(size_t i) {
+     DCHECK_LT(i, backing_stores_.size());
+     return backing_stores_[i];
+diff --git a/test/cctest/test-serialize.cc b/test/cctest/test-serialize.cc
+index 5d0f0f1..076bfc3 100644
+--- a/test/cctest/test-serialize.cc
++++ b/test/cctest/test-serialize.cc
+@@ -765,6 +765,41 @@ UNINITIALIZED_TEST(CustomSnapshotDataBlob1) {
+   FreeCurrentEmbeddedBlob();
+ }
+ 
++// From the third one on, contexts of an isolate are copies of an image.
++UNINITIALIZED_TEST(ContextsFromImage) {
++  DisableEmbeddedBlobRefcounting();
++  v8::StartupData data = CreateSnapshotDataBlob(nullptr);
++  v8::Isolate::CreateParams params;
++  params.snapshot_blob = &data;
++  params.array_buffer_allocator = CcTest::array_buffer_allocator();
++  v8::Isolate* isolate = TestSerializer::NewIsolate(params);
++  {
++    v8::Isolate::Scope i_scope(isolate);
++    v8::HandleScope h_scope(isolate);
++    for (int i = 0; i < 10; i++) {
++      v8::HandleScope inner(isolate);
++      v8::Local<v8::Context> context = v8::Context::New(isolate);
++      v8::Context::Scope c_scope(context);
++      // Nothing that another context did shows in this one.
++      ExpectString(
++          "const all = Object.getOwnPropertyNames(Array.prototype).join();"
++          "[typeof seen, all.includes('map'), all.includes('added'),"
++          " [3, 1, 2].sort().map(x => x * 2), new Map([[1, 2]]).get(1),"
++          " /b+/.exec('abbc')[0], class extends Array {}.of(1).length].join()",
++          "undefined,true,false,2,4,6,2,bb,1");
++      CompileRun(
++          "globalThis.seen = 1; Array.prototype.added = 1;"
++          "delete Array.prototype.map; Map.prototype.get = () => 0;"
++          "Object.prototype.x = {}; Math.sort = function() {};");
++      if (i % 3 == 0) i::heap::InvokeMajorGC(
++            reinterpret_cast<i::Isolate*>(isolate)->heap());
++    }
++  }
++  isolate->Dispose();
++  delete[] data.data;
++  FreeCurrentEmbeddedBlob();
++}
++
+ static void UnreachableCallback(const FunctionCallbackInfo<Value>& info) {
+   UNREACHABLE();
+ }
