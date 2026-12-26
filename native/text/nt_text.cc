@@ -93,12 +93,15 @@ hb_font_funcs_t *funcs(bool own_advances) {
 
 // One face per font, which also caches the shaping plans. It holds copies of tables, and a page can animate
 // a font along its axes, so all positions share one.
+struct Faces {
+  std::mutex lock;
+  std::unordered_map<uint32_t, hb_face_t *> all;
+};
+Faces &faces() { static auto *f = new Faces; return *f; }
 hb_face_t *face_of(uint32_t font) {
   font = nt_sk_font_base(font);
-  static std::mutex lock;
-  static auto *all = new std::unordered_map<uint32_t, hb_face_t *>;
-  std::lock_guard l(lock);
-  hb_face_t *&f = (*all)[font];
+  std::lock_guard l(faces().lock);
+  hb_face_t *&f = faces().all[font];
   if (!f) {
     f = hb_face_create_for_tables(table, reinterpret_cast<void *>(uintptr_t(font)), nullptr);
     nt_sk_metrics m;
@@ -126,8 +129,8 @@ struct SizedFont {
   Sized sized;
   Owned<hb_font_t> font;
 };
+thread_local std::unordered_map<uint64_t, std::unique_ptr<SizedFont>> cache;
 SizedFont &font_of(uint32_t font, float size) {
-  thread_local std::unordered_map<uint64_t, std::unique_ptr<SizedFont>> cache;
   uint32_t bits;
   memcpy(&bits, &size, 4);
   uint64_t key = uint64_t(font) << 32 | bits;
@@ -176,6 +179,16 @@ struct Runs {
 }  // namespace
 
 extern "C" {
+
+void nt_hb_forget_fonts(void) {
+  std::erase_if(cache, [](const auto &c) { return !nt_sk_font_lives(c.second->sized.font); });
+  std::lock_guard l(faces().lock);
+  std::erase_if(faces().all, [](const auto &f) {
+    if (nt_sk_font_lives(f.first)) return false;
+    hb_face_destroy(f.second);
+    return true;
+  });
+}
 
 int64_t nt_hb_shape(const nt_hb_run *run, const uint8_t *text, size_t len, const uint8_t *lang, size_t lang_len, const nt_hb_feature *features, size_t nf,
                     nt_hb_glyph *o, size_t cap) {

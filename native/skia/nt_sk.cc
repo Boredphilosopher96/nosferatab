@@ -104,16 +104,25 @@ struct Table {
     rows.emplace(next, std::make_shared<const T>(std::move(row)));
     return next++;
   }
+  void drop(const std::vector<uint32_t> &ids) {
+    std::unique_lock l(lock);
+    for (uint32_t id : ids) rows.erase(id);
+  }
 };
 // Never destroyed, because threads may still draw while the process exits.
 Table<Font> &fonts() { static auto *t = new Table<Font>; return *t; }
 
+// The numbers of typefaces, by their own id and how they are drawn.
+struct Numbers {
+  std::mutex lock;
+  std::unordered_map<uint64_t, uint32_t> known;
+};
+Numbers &numbers() { static auto *n = new Numbers; return *n; }
 uint32_t number_of(sk_sp<SkTypeface> face, bool bold, bool slanted) {
   if (!face) return 0;
-  static std::mutex lock;
-  static auto *known = new std::unordered_map<uint64_t, uint32_t>;
-  std::lock_guard l(lock);
-  uint32_t &id = (*known)[uint64_t(face->uniqueID()) << 2 | uint64_t(bold) << 1 | uint64_t(slanted)];
+  Numbers &n = numbers();
+  std::lock_guard l(n.lock);
+  uint32_t &id = n.known[uint64_t(face->uniqueID()) << 2 | uint64_t(bold) << 1 | uint64_t(slanted)];
   if (!id) id = fonts().add({std::move(face), bold, slanted});
   return id;
 }
@@ -190,15 +199,23 @@ sk_sp<SkTypeface> system_ui(uint32_t weight, float stretch, uint32_t slant) {
   return system_fonts()->legacyMakeTypeface(nullptr, font_style(weight, stretch, slant));
 }
 #endif
+// Fonts that were moved along their axes: their numbers, and the typefaces of those used last.
+struct MovedFonts {
+  struct Made { std::shared_ptr<const Font> font; uint64_t used; };
+  std::mutex lock;
+  std::unordered_map<std::string, uint32_t> known;  // the key starts with the number of the base
+  std::unordered_map<uint32_t, Made> made;
+  uint64_t now = 0;
+};
+MovedFonts &moved_fonts() { static auto *m = new MovedFonts; return *m; }
 // Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers.
 uint32_t moved(uint32_t base, Position at, bool bold, bool slanted) {
   std::string key(reinterpret_cast<const char *>(&base), sizeof base);
   key += char(bold << 1 | int(slanted));
   key.append(reinterpret_cast<const char *>(at.data()), at.size() * sizeof at[0]);
-  static std::mutex lock;
-  static auto *known = new std::unordered_map<std::string, uint32_t>;
-  std::lock_guard l(lock);
-  uint32_t &id = (*known)[key];
+  MovedFonts &m = moved_fonts();
+  std::lock_guard l(m.lock);
+  uint32_t &id = m.known[key];
   if (!id) id = fonts().add({nullptr, bold, slanted, base, std::move(at)});
   return id;
 }
@@ -211,15 +228,12 @@ std::shared_ptr<const Font> font_of(uint32_t id) {
   if (id && id == last) return last_font;
   auto f = fonts().get(id);
   if (!f || f->face) return f;
-  struct Moved { std::shared_ptr<const Font> font; uint64_t used; };
-  static std::mutex lock;
-  static auto *made = new std::unordered_map<uint32_t, Moved>;
-  static uint64_t now = 0;
+  MovedFonts &all = moved_fonts();
   std::shared_ptr<const Font> r;
   {
-    std::lock_guard l(lock);
-    if (auto m = made->find(id); m != made->end()) {
-      m->second.used = ++now;
+    std::lock_guard l(all.lock);
+    if (auto m = all.made.find(id); m != all.made.end()) {
+      m->second.used = ++all.now;
       r = m->second.font;
     }
   }
@@ -227,15 +241,15 @@ std::shared_ptr<const Font> font_of(uint32_t id) {
     auto base = fonts().get(f->base);
     if (!base || !base->face) return nullptr;
     sk_sp<SkTypeface> face = base->face->makeClone(SkFontArguments().setVariationDesignPosition({f->at.data(), int(f->at.size())}));
-    std::lock_guard l(lock);
-    Moved &m = (*made)[id];
+    std::lock_guard l(all.lock);
+    MovedFonts::Made &m = all.made[id];
     if (!m.font) m.font = std::make_shared<const Font>(Font{face ? std::move(face) : base->face, f->bold, f->slanted, f->base, f->at});
-    m.used = ++now;
+    m.used = ++all.now;
     r = m.font;
-    if (made->size() > kMostMoved) {
-      auto oldest = made->begin();
-      for (auto i = made->begin(); i != made->end(); ++i) if (i->second.used < oldest->second.used) oldest = i;
-      made->erase(oldest);
+    if (all.made.size() > kMostMoved) {
+      auto oldest = all.made.begin();
+      for (auto i = all.made.begin(); i != all.made.end(); ++i) if (i->second.used < oldest->second.used) oldest = i;
+      all.made.erase(oldest);
     }
   }
   last = id;
@@ -274,9 +288,9 @@ struct Early {
   int loading = 0;
 };
 Early &early() { static auto *e = new Early; return *e; }
-// The files of web fonts with the faces made from them. Faces last as long as the process.
+// The files of web fonts with the faces made from them, and how many hold each.
 struct WebFonts {
-  struct Row { sk_sp<SkData> served; uint32_t font; size_t bytes; };
+  struct Row { sk_sp<SkData> served; uint32_t font; size_t bytes; uint32_t uses; };
   std::mutex lock;
   std::unordered_multimap<size_t, Row> rows;  // by the hash of the file
   size_t all = 0;
@@ -1077,7 +1091,8 @@ uint32_t nt_sk_font_known(const uint8_t *file, size_t n) {
   size_t hash = WebFonts::hash(file, n);
   std::lock_guard l(w.lock);
   auto [from, to] = w.rows.equal_range(hash);
-  for (auto r = from; r != to; ++r) if (r->second.served->size() == n && !memcmp(r->second.served->data(), file, n)) return r->second.font;
+  for (auto r = from; r != to; ++r)
+    if (r->second.served->size() == n && !memcmp(r->second.served->data(), file, n)) return r->second.uses++, r->second.font;
   return 0;
 }
 uint32_t nt_sk_font_add(const uint8_t *file, size_t n, const uint8_t *plain, size_t plain_len) {
@@ -1087,17 +1102,58 @@ uint32_t nt_sk_font_add(const uint8_t *file, size_t n, const uint8_t *plain, siz
   size_t bytes = same ? n : n + plain_len, hash = WebFonts::hash(file, n);
   {
     std::lock_guard l(w.lock);
-    if (bytes > kMostWebFonts - w.all) return 0;
+    if (w.all > kMostWebFonts || bytes > kMostWebFonts - w.all) return 0;
   }
   sk_sp<SkData> served = SkData::MakeWithCopy(file, n);
   uint32_t font = number_of(system_fonts()->makeFromData(same ? served : SkData::MakeWithCopy(plain, plain_len)), false, false);
   if (font) {
     std::lock_guard l(w.lock);
-    w.rows.emplace(hash, WebFonts::Row{std::move(served), font, bytes});
+    w.rows.emplace(hash, WebFonts::Row{std::move(served), font, bytes, 1});
     w.all += bytes;
   }
   return font;
 }
+void nt_sk_font_drop(uint32_t font) {
+  // Skia's glyphs keep their font alive, and leave only one by one. Drawing them again costs less than files.
+  static size_t kept = 0;
+  bool purge;
+  WebFonts &w = web_fonts();
+  {
+    std::lock_guard l(w.lock);
+    auto r = std::find_if(w.rows.begin(), w.rows.end(), [&](const auto &row) { return row.second.font == font; });
+    if (r == w.rows.end() || --r->second.uses) return;
+    w.all -= r->second.bytes;
+    purge = (kept += r->second.bytes) > (4u << 20);
+    if (purge) kept = 0;
+    w.rows.erase(r);
+  }
+  auto f = fonts().get(font);
+  if (!f) return;
+  // Its bold and slanted forms have the same typeface, and the moved ones name it as their base.
+  std::vector<uint32_t> gone;
+  {
+    Numbers &n = numbers();
+    std::lock_guard l(n.lock);
+    for (uint64_t style = 0; style < 4; style++)
+      if (auto k = n.known.find(uint64_t(f->face->uniqueID()) << 2 | style); k != n.known.end()) {
+        gone.push_back(k->second);
+        n.known.erase(k);
+      }
+  }
+  {
+    MovedFonts &m = moved_fonts();
+    std::lock_guard l(m.lock);
+    std::erase_if(m.known, [&](const auto &k) {
+      if (memcmp(k.first.data(), &font, sizeof font)) return false;
+      gone.push_back(k.second);
+      m.made.erase(k.second);
+      return true;
+    });
+  }
+  fonts().drop(gone);
+  if (purge) SkGraphics::PurgeFontCache();
+}
+int32_t nt_sk_font_lives(uint32_t font) { return fonts().get(font) != nullptr; }
 uint32_t nt_sk_font_base(uint32_t font) {
   auto f = fonts().get(font);
   return f && f->base ? f->base : font;

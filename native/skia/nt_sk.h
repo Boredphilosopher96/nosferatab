@@ -36,9 +36,12 @@ NT_API uint32_t nt_sk_font_fallback(uint32_t codepoint, uint32_t base, uint32_t 
                                     const uint8_t *locale, size_t locale_len);
 /* Copies the bytes of an OpenType font. */
 // `file` is the font as it was served, by which every page finds it again, and `plain` the same as OpenType.
-// The same file gives the same number. 0 also when the process has 1 GB of them.
+// The same file gives the same number, until nt_sk_font_drop was called once for each answer of the two. 0 also when the process has 1 GB of them.
 NT_API uint32_t nt_sk_font_known(const uint8_t *file, size_t len);
 NT_API uint32_t nt_sk_font_add(const uint8_t *file, size_t len, const uint8_t *plain, size_t plain_len);
+/* Gives a web font back. With the last one its varied and tuned fonts go too. Other fonts stay. */
+NT_API void nt_sk_font_drop(uint32_t font);
+NT_API int32_t nt_sk_font_lives(uint32_t font);
 /* The installed font with this full name or PostScript name. Always 0 on Linux. */
 NT_API uint32_t nt_sk_font_local(const uint8_t *name, size_t len);
 /* A web font as an element asks for it: `nt.text.Instance`, with NT_SK_* in `flags`. */
