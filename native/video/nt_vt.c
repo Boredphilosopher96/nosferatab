@@ -10,8 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-// More waiting frames than this would only hold memory: the next frame shows everything anyway.
-#define MAX_WAITING 3
+// What changed may wait for the encoder up to this many bytes. A small change takes a strip or two, 60 KB
+// each at 1280 px, a new page at that size 1.4 MB. An encoder needs about 0.1 s to start, and until then more
+// may wait, so that starting a recording holds nothing up.
+#define MAX_HELD (4u << 20)
+#define MAX_HELD_AT_START (16u << 20)
 #define TICKS 90000
 
 typedef struct unit {
@@ -26,6 +29,8 @@ typedef struct {
     // Used only on the queue.
     VTCompressionSessionRef session;
     CVPixelBufferPoolRef pool;
+    // The newest picture handed to the session.
+    CVPixelBufferRef shown;
     // Everything below is guarded by the lock.
     pthread_mutex_t lock;
     // Signaled when a frame is done.
@@ -33,7 +38,11 @@ typedef struct {
     unit *first, *last;
     uint8_t *header;
     size_t header_len;
+    // Frames not finished yet, and the bytes of those the session has not got.
     uint32_t waiting;
+    size_t held;
+    // The session has started, and it has finished a frame.
+    int32_t started, running;
     int32_t broken, hardware;
 } encoder;
 
@@ -46,6 +55,7 @@ static void settle(encoder *e, unit *u, int failed) {
     if (u) {
         if (e->last) e->last->next = u; else e->first = u;
         e->last = u;
+        e->running = 1;
     }
     pthread_cond_signal(&e->done);
     pthread_mutex_unlock(&e->lock);
@@ -168,58 +178,126 @@ uint64_t nt_vt_open(uint32_t width, uint32_t height, uint32_t fps) {
     // The page has the fast cores. This work can wait for the others.
     e->queue = dispatch_queue_create("nosferatab.video", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     dispatch_async(e->queue, ^{
-        if (start(e)) return;
+        int ok = start(e);
         pthread_mutex_lock(&e->lock);
-        e->broken = 1;
+        if (ok) e->started = 1; else e->broken = 1;
         pthread_mutex_unlock(&e->lock);
     });
     return (uint64_t)(uintptr_t)e;
 }
 
-static void copy_rows(uint8_t *to, size_t to_stride, const uint8_t *from, size_t width, size_t rows) {
-    if (to_stride == width) {
-        memcpy(to, from, width * rows);
+static void copy_rows(uint8_t *to, size_t to_stride, const uint8_t *from, size_t from_stride, size_t width, size_t rows) {
+    if (to_stride == from_stride) {
+        memcpy(to, from, to_stride * (rows - 1) + width);
         return;
     }
-    for (size_t y = 0; y < rows; y++) memcpy(to + y * to_stride, from + y * width, width);
+    for (size_t y = 0; y < rows; y++) memcpy(to + y * to_stride, from + y * from_stride, width);
 }
 
-int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, uint32_t strip_rows, uint64_t at) {
-    encoder *e = of(h);
-    size_t w = e->width;
-    if (len != w * e->height * 3 / 2 || strip_rows == 0 || (strip_rows & 1)) return 0;
-    pthread_mutex_lock(&e->lock);
-    int full = e->broken || e->waiting >= MAX_WAITING;
-    if (!full) e->waiting++;
-    pthread_mutex_unlock(&e->lock);
-    if (full) return 0;
-    CVPixelBufferRef buffer = NULL;
-    if (CVPixelBufferPoolCreatePixelBuffer(NULL, e->pool, &buffer) != kCVReturnSuccess || CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
-        if (buffer) CVPixelBufferRelease(buffer);
-        settle(e, NULL, 1);
-        return 0;
-    }
-    uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(buffer, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(buffer, 1);
-    size_t luma_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), chroma_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
-    for (size_t y = 0; y < e->height; y += strip_rows) {
-        size_t rows = e->height - y < strip_rows ? e->height - y : strip_rows;
-        copy_rows(luma + y * luma_stride, luma_stride, planes, w, rows);
-        copy_rows(chroma + y / 2 * chroma_stride, chroma_stride, planes + w * rows, w, rows / 2);
-        planes += w * rows * 3 / 2;
-    }
-    CVPixelBufferUnlockBaseAddress(buffer, 0);
+// The changed strips of one picture, one after the other.
+typedef struct {
+    size_t size;
+    uint64_t at;
+    uint32_t strip_rows, strips;
+    // First a byte per strip that says whether it is here, then the strips.
+    uint8_t bytes[];
+} patch;
+
+static size_t rows_of(const encoder *e, uint32_t strip_rows, uint32_t k) {
+    size_t left = e->height - (size_t)k * strip_rows;
+    return left < strip_rows ? left : strip_rows;
+}
+
+static void describe_colors(CVPixelBufferRef buffer) {
     CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    dispatch_async(e->queue, ^{
-        pthread_mutex_lock(&e->lock);
-        int broken = e->broken;
-        pthread_mutex_unlock(&e->lock);
-        if (broken || VTCompressionSessionEncodeFrame(e->session, buffer, CMTimeMake((int64_t)at, TICKS), kCMTimeInvalid, NULL, NULL, NULL) != noErr) {
-            settle(e, NULL, 1);
+}
+
+// Makes the next picture from the last one and what changed, and keeps it as the last one. The encoder may
+// still be reading the last one, so it can't be changed in place. Runs on the queue.
+static CVPixelBufferRef assemble(encoder *e, const patch *p) {
+    CVPixelBufferRef next = NULL, last = e->shown;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, e->pool, &next) != kCVReturnSuccess) return NULL;
+    if (CVPixelBufferLockBaseAddress(next, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(next);
+        return NULL;
+    }
+    if (last && CVPixelBufferLockBaseAddress(last, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(next, 0);
+        CVPixelBufferRelease(next);
+        return NULL;
+    }
+    const uint8_t *strip = p->bytes + p->strips;
+    for (uint32_t k = 0; k < p->strips; k++) {
+        size_t rows = rows_of(e, p->strip_rows, k);
+        for (int plane = 0; plane < 2; plane++) {
+            size_t stride = CVPixelBufferGetBytesPerRowOfPlane(next, plane), n = plane ? rows / 2 : rows;
+            size_t at = (size_t)k * p->strip_rows / (plane ? 2 : 1);
+            uint8_t *to = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(next, plane) + at * stride;
+            if (p->bytes[k]) {
+                copy_rows(to, stride, strip, e->width, e->width, n);
+                strip += e->width * n;
+            } else if (last) {
+                size_t from = CVPixelBufferGetBytesPerRowOfPlane(last, plane);
+                copy_rows(to, stride, (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(last, plane) + at * from, from, e->width, n);
+            }
         }
-        CVPixelBufferRelease(buffer);
-    });
+    }
+    if (last) {
+        CVPixelBufferUnlockBaseAddress(last, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(last);
+    }
+    CVPixelBufferUnlockBaseAddress(next, 0);
+    describe_colors(next);
+    e->shown = next;
+    return next;
+}
+
+// Compresses one picture. Runs on the queue.
+static void encode(encoder *e, patch *p) {
+    pthread_mutex_lock(&e->lock);
+    int broken = e->broken;
+    pthread_mutex_unlock(&e->lock);
+    CVPixelBufferRef picture = broken ? NULL : assemble(e, p);
+    CMTime at = CMTimeMake((int64_t)p->at, TICKS);
+    pthread_mutex_lock(&e->lock);
+    e->held -= p->size;
+    pthread_mutex_unlock(&e->lock);
+    free(p);
+    if (!picture || VTCompressionSessionEncodeFrame(e->session, picture, at, kCMTimeInvalid, NULL, NULL, NULL) != noErr) settle(e, NULL, 1);
+}
+
+int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_t *changed, size_t strips, uint32_t strip_rows, uint64_t at) {
+    encoder *e = of(h);
+    size_t w = e->width;
+    if (len != w * e->height * 3 / 2 || strip_rows == 0 || (strip_rows & 1) || strips != (e->height + strip_rows - 1) / strip_rows) return 0;
+    size_t size = 0;
+    for (uint32_t k = 0; k < strips; k++) if (changed[k]) size += w * rows_of(e, strip_rows, k) * 3 / 2;
+    pthread_mutex_lock(&e->lock);
+    // One is always taken, however large it is.
+    int full = e->broken || (e->held > 0 && e->held + size > (e->running ? MAX_HELD : MAX_HELD_AT_START));
+    if (!full) {
+        e->waiting++;
+        e->held += size;
+    }
+    pthread_mutex_unlock(&e->lock);
+    if (full) return 0;
+    patch *p = malloc(sizeof(patch) + strips + size);
+    if (!p) {
+        settle(e, NULL, 1);
+        return 0;
+    }
+    *p = (patch){ .size = size, .at = at, .strip_rows = strip_rows, .strips = (uint32_t)strips };
+    uint8_t *to = p->bytes + strips;
+    for (uint32_t k = 0; k < strips; k++) {
+        p->bytes[k] = changed[k] != 0;
+        if (!changed[k]) continue;
+        size_t n = w * rows_of(e, strip_rows, k) * 3 / 2;
+        memcpy(to, planes + (size_t)k * w * strip_rows * 3 / 2, n);
+        to += n;
+    }
+    dispatch_async(e->queue, ^{ encode(e, p); });
     return 1;
 }
 
@@ -231,7 +309,7 @@ int32_t nt_vt_next(uint64_t h, int32_t wait, nt_vt_frame *out) {
     int late = 0;
     while (wait && !late && !e->first && e->waiting > 0) {
         struct timespec patience = { 0, 40 * 1000 * 1000 };
-        late = pthread_cond_timedwait_relative_np(&e->done, &e->lock, &patience) != 0;
+        late = pthread_cond_timedwait_relative_np(&e->done, &e->lock, &patience) != 0 && e->started;
     }
     if (wait && !e->first && e->waiting > 0) {
         pthread_mutex_unlock(&e->lock);
@@ -291,6 +369,10 @@ int32_t nt_vt_is_hardware(uint64_t h) {
 
 void nt_vt_close(uint64_t h) {
     encoder *e = of(h);
+    // What still waits is dropped.
+    pthread_mutex_lock(&e->lock);
+    e->broken = 1;
+    pthread_mutex_unlock(&e->lock);
     dispatch_sync(e->queue, ^{
         if (!e->session) return;
         // After this no callback comes.
@@ -298,6 +380,7 @@ void nt_vt_close(uint64_t h) {
         CFRelease(e->session);
     });
     dispatch_release(e->queue);
+    if (e->shown) CVPixelBufferRelease(e->shown);
     CVPixelBufferPoolRelease(e->pool);
     for (unit *u = e->first, *next; u; u = next) {
         next = u->next;
@@ -312,8 +395,8 @@ void nt_vt_close(uint64_t h) {
 #else
 
 uint64_t nt_vt_open(uint32_t width, uint32_t height, uint32_t fps) { (void)width; (void)height; (void)fps; return 0; }
-int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, uint32_t strip_rows, uint64_t at) {
-    (void)h; (void)planes; (void)len; (void)strip_rows; (void)at;
+int32_t nt_vt_submit(uint64_t h, const uint8_t *planes, size_t len, const uint8_t *changed, size_t strips, uint32_t strip_rows, uint64_t at) {
+    (void)h; (void)planes; (void)len; (void)changed; (void)strips; (void)strip_rows; (void)at;
     return 0;
 }
 int32_t nt_vt_next(uint64_t h, int32_t wait, nt_vt_frame *out) { (void)h; (void)wait; (void)out; return 0; }

@@ -200,20 +200,21 @@ with disjoint strips, whose `y` and height are multiples of 16.
 | Sink | What it does with a strip | What it keeps |
 |---|---|---|
 | PNG | Compresses it as its own block | Compressed strips |
-| Video | Converts it to NV12, straight into the memory of a `CVPixelBuffer`, which VideoToolbox reads | Two or three pixel buffers of 1.4 MB, only while recording |
+| Video | Converts it to NV12 in the recording's own copy | That copy and two or three pixel buffers, 1.4 MB each, only while recording |
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
 - **Unchanged strips are found before drawing.** Each strip has a hash of the operations that touch it.
   Equal hashes mean the sink reuses what it has. If all are equal, there is no new frame.
-- A video sink has several pixel buffers, and each holds an older frame. So it asks for the strips that
-  changed since *that buffer* was last written, not since the last frame.
+- The encoder gets a copy of the strips that changed. Its own thread makes the next picture from them and
+  from the picture before, which VideoToolbox may still be reading.
 - The driver asks for a frame after a turn that changed the page, at most `fps` times a second of the
   page's own clock, and once for the last state. Frames carry that clock's time, so a page that rests
   costs nothing and a video under virtual time plays at the right speed.
-- Encoding is asynchronous. If the encoder falls behind, the next frame is skipped and counted. The page
-  never waits for it.
-- In virtual time the page's clock stands still while a frame is encoded, so there no frame is skipped.
+- Encoding is asynchronous. Changed strips may wait for it up to 4 MB, and up to 16 MB while the encoder
+  starts, which takes about 0.1 s. If more would wait, the next frame is skipped and counted, and the
+  page never waits.
+- In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that
   changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
   from the display list.
