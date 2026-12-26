@@ -76,6 +76,19 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_STAND_IN 0x5f54u
 // The name with which a worker's world opens. No page or driver can give it.
 #define NT_V8_WORKER "\x01worker"
+/* The short way for what scripts do most, setting one property of a node's inline style: by its JavaScript name, or by
+ * its CSS name as `setProperty` does. `self` is the node, the arguments are the name and the value. The name comes
+ * with what the host said of it before in `pad`, or 0. This call may answer nothing and call nothing back. It returns
+ * NT_V8_STYLE_DONE, or 1 when the operation itself has to run, plus four times what the name means. */
+#define NT_V8_STYLE_PUT 0x51du
+#define NT_V8_STYLE_SET 0x51eu
+#define NT_V8_STYLE_DONE 2
+/* The operation that the second stands for, and the one that reads `style` of a node. On that object, which the shim
+ * makes, `self` is the node. */
+#define NT_V8_STYLE 0x500u
+/* `classList` of an element, which the shim makes too. */
+#define NT_V8_CLASS_LIST 0x204u
+#define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
  * finish. The scripts that run are then stopped, up to the outermost call into V8. */

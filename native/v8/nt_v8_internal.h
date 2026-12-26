@@ -103,6 +103,26 @@ class Wrappers {
   std::vector<uint32_t> roomy_;
   uint32_t current_ = 0;
 };
+// What names of style properties mean to the host, by the string itself: the name in `e.style.width = x` is the
+// same string each time. Only its number is kept, never a value.
+class StyleNames {
+ public:
+  struct Name { v8::Global<v8::String> string; uint32_t means[2] = {0, 0}; };
+  // One of the two places of a string, which another one may have. Strings that the collector moved are learned
+  // again.
+  Name &at(Local<v8::String> s) {
+    if (!all_) all_.reset(new Name[kCount]);
+    size_t i = size_t(uint64_t(v8::internal::ValueHelper::ValueAsAddress(*s)) * 0x9e3779b97f4a7c15u >> 56);
+    if (all_[i].string == s) return all_[i];
+    size_t other = i ^ 1;
+    return all_[other].string == s || all_[other].string.IsEmpty() || (++turn_ & 1) ? all_[other] : all_[i];
+  }
+
+ private:
+  static constexpr size_t kCount = 256;
+  std::unique_ptr<Name[]> all_;
+  uint32_t turn_ = 0;
+};
 // How many worlds hold something, and whether its death was already queued.
 struct Holders { uint32_t worlds; bool queued; };
 
@@ -183,6 +203,7 @@ struct World {
   uint64_t loaded = 0;      // the groups of late members that are here, one bit each
   std::unordered_map<uint32_t, v8::Global<v8::Function>> makers;  // by group, see Method::each
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
+  v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
   std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
   std::unordered_map<uint64_t, Wrapper *> objects;
@@ -321,6 +342,8 @@ struct nt_v8_rt {
   // The world that called last, since it nearly always calls again.
   v8::Global<v8::Context> last_context;
   World *last_world = nullptr;
+  StyleNames style_names;
+  uint32_t own_iface[2] = {UINT32_MAX, UINT32_MAX};  // CSSStyleDeclaration and DOMTokenList, once a node has one
   int32_t window = -1;
   bool hosted = false;         // nt_v8_mark_hosted was called
   int32_t location = -1;
