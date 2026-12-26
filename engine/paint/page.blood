@@ -602,10 +602,13 @@ priv fn raster_tile(width: u32, height: u32) -> (u32, u32) {
     (if height < 256 { 512 } else { 256 }, if width < 256 { 512 } else { 256 })
 }
 
+/// Rows of tiles that are drawn before their px go to the picture.
+priv const ROWS_AT_ONCE: u32 = 8
+
 /// Draws the top left `width` by `height` px of the page. Answers false when the raster refused, or
-/// `pixels` is too small. The px come from the same tiles as in Chromium, which overlap: a row of tiles
-/// starts 2 px above the end of the one before, and of those 2 px each row shows its own. So every other
-/// row of tiles is drawn at the same time, straight into its place, and the rest after that.
+/// `pixels` is too small. The px come from the same tiles as in Chromium's compositor
+/// (cc/tiles/picture_layer_tiling.cc): each is drawn by itself, and overlaps its neighbors by 2 px, of
+/// which it shows one. Skia draws a curve a little differently when the edge of a tile cuts it.
 pub fn raster_page(list: List, width: u32, height: u32, scale: f32, mut pixels: [u8], stride: u32) -> bool needs { Raster, std.tasks.Tasks } {
     raster_from(list, 0, 0, width, height, scale, mut pixels, stride)
 }
@@ -620,29 +623,75 @@ pub fn raster_from(list: List, x: i32, y: i32, width: u32, height: u32, scale: f
     let need = (height.to_u64() - 1) * stride.to_u64() + line
     if stride.to_u64() < line || pixels.len() < need || width > 0x7fff_ffff || height.to_i64() + y.to_i64() > 0x7fff_ffff { return false }
     let bytes = list.view_of()
-    ready_images(list, Tile { x, y, w: width.to_i32(), h: height.to_i32(), scale })
-    let (across, down) = raster_tile(width, height)
-    let step = down - 2
+    let area = Tile { x, y, w: width.to_i32(), h: height.to_i32(), scale }
+    ready_images(list, area)
+    let g = TileRows.of(bytes, area)
     let refused = std.sync.Atomic.new(false)
-    for turn in 0..2u32 {
-        let first = turn * step
-        // The last row of tiles shows its lower edge too, so 1 px more doesn't need another.
-        if turn > 0 && first + 1 >= height { break }
-        std.tasks.par_for_chunks_mut(mut pixels[first.to_u64() * stride.to_u64()..need], (2 * step).to_u64() * stride.to_u64(), |k, mut strip| {
-            let from = first + k.to_u32() * 2 * step
-            if from > 0 && from + 1 >= height { return }
-            let h = std.num.min(down, height - from)
-            // The rows that the tiles above and below show.
-            let above: Vec<u8> = if turn > 0 { row_of(strip, 0, line) } else { [] }
-            let below: Vec<u8> = if turn > 0 && from + down <= height { row_of(strip, (down - 1).to_u64() * stride.to_u64(), line) } else { [] }
-            let tile = Tile { x, y: y + from.to_i32(), w: width.to_i32(), h: h.to_i32(), scale }
-            if !Raster.replay_tiles(bytes, tile, across, mut strip, stride) { refused.store(true, .Relaxed) }
-            for i in 0..above.len() { strip[i] = above[i] }
-            let at = (down - 1).to_u64() * stride.to_u64()
-            for i in 0..below.len() { strip[at + i] = below[i] }
+    let drawing = Raster.open_drawing(bytes, area)
+    let row: u32 = 0
+    while row < g.rows {
+        let count = std.num.min(ROWS_AT_ONCE, g.rows - row)
+        let tiles = Vec.filled(count.to_u64() * g.columns.to_u64() * g.tile_size(), 0u8)
+        if !g.draw(drawing, bytes, row, mut tiles) { refused.store(true, .Relaxed) }
+        let (first, end) = (g.first_of(row), g.first_of(row + count))
+        let to = std.num.min((end - 1).to_u64() * stride.to_u64() + line, need)
+        std.tasks.par_for_chunks_mut(mut pixels[first.to_u64() * stride.to_u64()..to], (g.down - 2).to_u64() * stride.to_u64(), |k, mut strip| {
+            g.show(tiles, row, first + k.to_u32() * (g.down - 2), end, stride, mut strip)
         })
+        row += count
     }
+    if drawing != 0 { Raster.close_drawing(drawing) }
     !refused.load(.Relaxed)
+}
+
+/// The tiles of a picture: `columns` by `rows`, each `across` by `down` px, of which 2 are its neighbor's too.
+@derive(Copy)
+priv struct TileRows { area: Tile, across: u32, down: u32, columns: u32, rows: u32 }
+
+priv fn TileRows.of(list: [u8], area: Tile) -> TileRows {
+    let (width, height) = (area.w.to_u32(), area.h.to_u32())
+    let (across, down) = raster_tile(width, height)
+    // Backdrop filters look further than a tile, and Chromium applies them after it has joined its tiles.
+    if has_backdrop(list) || across > width { across = width }
+    TileRows { area, across, down, columns: tiles_in(width, across), rows: tiles_in(height, down) }
+}
+
+priv fn TileRows.tile_size(g: TileRows) -> u64 { g.across.to_u64() * 4 * g.down.to_u64() }
+
+/// The first px row that this row of tiles shows. The first tile shows its first px too, and the last its last.
+priv fn TileRows.first_of(g: TileRows, row: u32) -> u32 { if row == 0 { 0 } else if row == g.rows { g.area.h.to_u32() } else { row * (g.down - 2) + 1 } }
+
+/// Draws as many rows of tiles as fit into `tiles`, from `row` on.
+priv fn TileRows.draw(g: TileRows, drawing: u32, list: [u8], row: u32, mut tiles: [u8]) -> bool needs { Raster, std.tasks.Tasks } {
+    let refused = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut tiles, g.tile_size(), |k, mut part| {
+        let left = (k.to_u32() % g.columns * g.across.saturating_sub(2)).to_i32()
+        let top = ((row + k.to_u32() / g.columns) * (g.down - 2)).to_i32()
+        let tile = Tile {
+            x: g.area.x + left, y: g.area.y + top, w: std.num.min(g.across.to_i32(), g.area.w - left), h: std.num.min(g.down.to_i32(), g.area.h - top)
+            scale: g.area.scale
+        }
+        if !Raster.replay_part(drawing, list, tile, mut part, g.across * 4) { refused.store(true, .Relaxed) }
+    })
+    !refused.load(.Relaxed)
+}
+
+/// Copies the px rows from `from` on, but none from `end` on, out of tiles that begin with row `row` of them.
+priv fn TileRows.show(g: TileRows, tiles: [u8], row: u32, from: u32, end: u32, stride: u32, mut out: [u8]) {
+    let tile_line = g.across.to_u64() * 4
+    let at = from
+    while at < end && (at - from).to_u64() * stride.to_u64() < out.len() {
+        let r = tile_of(at, g.rows, g.down)
+        for c in 0..g.columns {
+            let left = c * g.across.saturating_sub(2)
+            let a: u64 = if c == 0 { 0 } else { 4 }
+            let b = (if c + 1 == g.columns { g.area.w.to_u32() - left } else { g.across - 1 }).to_u64() * 4
+            let source = ((r - row) * g.columns + c).to_u64() * g.tile_size() + (at - r * (g.down - 2)).to_u64() * tile_line
+            let target = (at - from).to_u64() * stride.to_u64() + left.to_u64() * 4
+            copy_px(tiles[source + a..source + b], mut out[target + a..target + b])
+        }
+        at += 1
+    }
 }
 
 /// The rows that a [[Sink]] of [[raster_parts]] gets at a time.
@@ -651,9 +700,7 @@ priv const PART_ROWS: u32 = 32
 /// How many items [[raster_parts]] fills for a picture of this size.
 pub fn parts_of(width: u32, height: u32) -> u64 {
     let (_, down) = raster_tile(width, height)
-    // As in [[raster_from]], another row of tiles begins when more than 1 px is left for it.
-    let tiles = height.saturating_sub(2) / (down - 2) + 1
-    tiles.to_u64() * (down / PART_ROWS).to_u64()
+    tiles_in(height, down).to_u64() * (down / PART_ROWS).to_u64()
 }
 
 /// The pixels of [[raster_from]], which never exist all at once. Each row of tiles is drawn apart and lent
@@ -667,33 +714,44 @@ pub fn raster_parts<T: std.Portable, S: Sink<T> + std.Shareable>(list: List, are
     if out.len() != parts_of(width, height) || height.to_i64() + area.y.to_i64() > 0x7fff_ffff { return false }
     let bytes = list.view_of()
     ready_images(list, area)
-    let (across, down) = raster_tile(width, height)
-    let step = down - 2
+    let g = TileRows.of(bytes, area)
     let line = width.to_u64() * 4
     let refused = std.sync.Atomic.new(false)
-    std.tasks.par_for_chunks_mut(mut out, (down / PART_ROWS).to_u64(), |k, mut parts| {
-        let from = k.to_u32() * step
-        let h = std.num.min(down, height - from)
-        let pixels = Vec.filled(line * h.to_u64(), 0u8)
-        if !Raster.replay_tiles(bytes, Tile { y: area.y + from.to_i32(), h: h.to_i32(), ..area }, across, mut pixels, width * 4) {
+    let drawing = Raster.open_drawing(bytes, area)
+    std.tasks.par_for_chunks_mut(mut out, (g.down / PART_ROWS).to_u64(), |k, mut parts| {
+        let row = k.to_u32()
+        let tiles = Vec.filled(g.columns.to_u64() * g.tile_size(), 0u8)
+        if !g.draw(drawing, bytes, row, mut tiles) {
             refused.store(true, .Relaxed)
             return
         }
-        // Of the 2 px that two tiles share, each shows its own.
-        let first: u64 = if from > 0 { 1 } else { 0 }
-        let end: u64 = if from + down <= height { h.to_u64() - 1 } else { h.to_u64() }
-        let shown = pixels.view_of()[first * line..end * line]
+        let end = g.first_of(row + 1)
         std.tasks.par_for_chunks_mut(mut parts, 1, |i, mut part| {
-            let at = i * PART_ROWS.to_u64() * line
-            if at < shown.len() { sink.cell(k.to_u32() * (down / PART_ROWS) + i.to_u32(), 0, shown[at..std.num.min(at + PART_ROWS.to_u64() * line, shown.len())], width, mut part) }
+            let from = g.first_of(row) + i.to_u32() * PART_ROWS
+            if from >= end { return }
+            let pixels = Vec.filled(std.num.min(end - from, PART_ROWS).to_u64() * line, 0u8)
+            g.show(tiles, row, from, end, width * 4, mut pixels)
+            sink.cell(row * (g.down / PART_ROWS) + i.to_u32(), 0, pixels, width, mut part)
         })
     })
+    if drawing != 0 { Raster.close_drawing(drawing) }
     !refused.load(.Relaxed)
 }
 
-priv fn row_of(pixels: [u8], at: u64, line: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.reserve(line)
-    for i in at..at + line { out.push(pixels[i]) }
-    out
+@inline priv fn copy_px(from: [u8], mut to: [u8]) { for i in 0..from.len() { to[i] = from[i] } }
+
+/// ComputeNumTiles in cc/base/tiling_data.cc: how many tiles cover `length` px.
+priv fn tiles_in(length: u32, tile: u32) -> u32 { if length <= tile { 1 } else { (length - 2 + tile - 3) / (tile - 2) } }
+
+/// Which of `count` tiles shows the px `at`.
+priv fn tile_of(at: u32, count: u32, tile: u32) -> u32 { std.num.min(std.num.max(at, 1) - 1, (count - 1) * (tile - 2)) / (tile - 2) }
+
+priv fn has_backdrop(list: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 4 <= list.len() {
+        let head = word(list, at)
+        if head & 255 == OP_BACKDROP { return true }
+        at += 4 + (head >> 8).to_u64() * 4
+    }
+    false
 }
