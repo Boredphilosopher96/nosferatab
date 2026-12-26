@@ -13,15 +13,15 @@ fn start_server() -> Server needs { std.sys.Process } fails { std.sys.IoError } 
     Server { dir: said[0].clone(), http: "http://localhost:${said[1]}", https: "https://localhost:${said[2]}", elsewhere: "https://localhost:${said[3]}" }
 }
 
-struct Got { status: u16, said: str, remote: str, http: u8, headers: Vec<nt.net.Header>, body: Vec<u8>, reason: str, detail: str, timing: nt.net.Timing, received: u64, events: u64 }
+struct Got { status: u16, said: str, remote: str, http: u8, headers: Vec<nt.net.Header>, body: Vec<u8>, reason: str, detail: str, timing: nt.net.Timing, received: u64, size: u64, events: u64 }
 
 fn plain(id: u32, method: str, url: str) -> nt.net.Request {
-    nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: [], body: [], any_certificate: false }
+    nt.net.Request { id: nt.net.RequestId { raw: id }, url: url.clone(), method: method.clone(), headers: [], body: [], any_certificate: false, stream: false }
 }
 
 /// Waits for the end of one request, for ten seconds at most.
 fn finish(id: u32) -> Got needs { nt.net.Fetcher } {
-    let got = Got { status: 0, said: "", remote: "", http: 0, headers: [], body: [], reason: "", detail: "", timing: nt.net.Timing.none(), received: 0, events: 0 }
+    let got = Got { status: 0, said: "", remote: "", http: 0, headers: [], body: [], reason: "", detail: "", timing: nt.net.Timing.none(), received: 0, size: 0, events: 0 }
     let limit = std.perf.now_ns() + 10_000_000_000
     while std.perf.now_ns() < limit {
         let events: Vec<nt.net.Event> = []
@@ -29,7 +29,9 @@ fn finish(id: u32) -> Got needs { nt.net.Fetcher } {
         for e in move events {
             got.events += 1
             match move e {
-                .Response { id: at, status, reason, http, remote, headers } => {
+                .Response { id: at, status, reason, http, remote, headers, size, timing } => {
+                    got.size = size
+                    got.timing = timing
                     assert at.raw == id
                     got.status = status
                     got.http = http
@@ -38,6 +40,7 @@ fn finish(id: u32) -> Got needs { nt.net.Fetcher } {
                     got.headers = move headers
                 }
                 .Data { id: _, bytes } => { got.body.push_bytes(bytes) }
+                .Sent { .. } => {}
                 .Finished { id: _, timing, received } => {
                     got.timing = timing
                     got.received = received
@@ -79,6 +82,10 @@ test "http" {
             assert t.wake_fd() >= 0
             assert hello.body == std.bytes.of_str("hello")
             assert hello.received == 5
+            let size = "HTTP/1.1 200 OK\r\n".len() + 2
+            // The test server's names are ASCII, and one value has a letter that takes a byte there and two here.
+            for h in hello.headers { size += h.name.len() + h.value.len() + 4 }
+            assert hello.size == size - 1
             assert header(hello, "x-name") == "café"
             assert hello.timing.connect >= 0.0 && hello.timing.finished >= hello.timing.first_byte
             // The second request reuses the connection.
@@ -171,6 +178,64 @@ test "a canceled request says nothing more" {
         let start = std.perf.now_ns()
         t.close()
         assert std.perf.now_ns() - start < 500_000_000
+    }
+}
+
+/// Waits until a stream has said `n` bytes.
+fn hear(n: u64) -> str needs { nt.net.Fetcher } {
+    let said: Vec<u8> = []
+    let limit = std.perf.now_ns() + 10_000_000_000
+    while said.len() < n && std.perf.now_ns() < limit {
+        let events: Vec<nt.net.Event> = []
+        nt.net.Fetcher.poll(100_000_000, mut events)
+        for e in move events {
+            match move e {
+                .Data { id: _, bytes } => { said.push_bytes(bytes) }
+                .Failed { id: _, reason, detail } => { return "$reason $detail" }
+                _ => {}
+            }
+        }
+    }
+    std.text.from_utf8_lossy(said)
+}
+
+test "a stream carries bytes both ways" {
+    provide { std.sys.Host, Native } {
+        let server = start_server()?
+        let t = Transport.open("${server.dir}/localhost.pem")
+        provide { Curl(t) } {
+            let ask = "GET /raw HTTP/1.1\r\nHost: x\r\n\r\n"
+            for (id, base) in [(1u32, server.http.clone()), (2u32, server.https.clone())] {
+                let open = plain(id, "GET", "$base/raw")
+                open.stream = true
+                open.body = std.bytes.of_str(ask)
+                nt.net.Fetcher.start(move open)
+                assert hear(6) == "ready:"
+                nt.net.Fetcher.send(nt.net.RequestId { raw: id }, std.bytes.of_str("abc"))
+                assert hear(3) == "ABC"
+                // More than sockets hold, so writing has to wait for reading.
+                nt.net.Fetcher.send(nt.net.RequestId { raw: id }, Vec.filled<u8>(12 << 20, 'x'))
+                assert hear(12 << 20).len() == 12 << 20
+                // Streams take no connection from requests.
+                assert get(9, "$base/hello").reason == ""
+                nt.net.Fetcher.send(nt.net.RequestId { raw: id }, std.bytes.of_str("end"))
+                assert finish(id).reason == ""
+            }
+            let none = plain(3, "GET", "http://localhost:1/")
+            none.stream = true
+            nt.net.Fetcher.start(move none)
+            assert finish(3).reason == "net::ERR_CONNECTION_REFUSED"
+            for id in 10u32..20 {
+                let open = plain(id, "GET", "${server.http}/raw")
+                open.stream = true
+                open.body = std.bytes.of_str(ask)
+                nt.net.Fetcher.start(move open)
+            }
+            assert hear(60).len() == 60
+            assert get(21, "${server.http}/hello").status == 200
+            nt.net.Fetcher.cancel(nt.net.RequestId { raw: 10 })
+        }
+        t.close()
     }
 }
 

@@ -19,7 +19,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
 
+    def raw(self):
+        """Gives back what the connection carries in upper case, after a greeting, until it reads `end`."""
+        self.close_connection = True
+        self.connection.sendall(b"ready:")
+        while True:
+            got = self.connection.recv(1 << 16)
+            if not got or got == b"end": return
+            self.connection.sendall(got.upper())
+
     def handle_any(self):
+        if self.path == "/raw": return self.raw()
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path = self.path.split("?")[0]
         if path == "/echo":
