@@ -5,7 +5,7 @@
 #
 # It is one executable: app/main.c around Blood built as a static library, so that a failed check ends
 # one page instead of the process. `blood build nosferatab.main` still makes a program for quick tries,
-# which ends at the first failed check. Run native/deps/build.sh first.
+# which ends at the first failed check and is a fifth slower. Run native/deps/build.sh first.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export PATH="$HOME/.local/blood:$PATH"
@@ -37,7 +37,8 @@ fi
 (
   cd "$work"
   blood pkg fetch
-  blood build app --release --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
+  # Without --lto, Blood inlines nothing from one source file into another.
+  blood build app --release --lto thin --emit staticlib --emit-header nosferatab.h -o libnosferatab.a
 ) >&2
 
 if [ "$(uname -s)" = Darwin ]; then

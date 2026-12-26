@@ -27,6 +27,8 @@ pub struct Sheet {
     /// The newest picture.
     now: Vec<u8>
     shots: Vec<Shot>
+    /// Scratch for [[shrink]].
+    sums: Vec<u16>
 }
 
 pub fn Sheet.new(planes: Planes) -> Sheet {
@@ -34,25 +36,44 @@ pub fn Sheet.new(planes: Planes) -> Sheet {
     let k = std.num.min(1.0f32, std.num.min(SHOT_WIDTH.to_f32() / w, SHOT_HEIGHT.to_f32() / h))
     let width = std.num.max((w * k).round().to_u32() & ~1u32, 2)
     let height = std.num.max((h * k).round().to_u32() & ~1u32, 2)
-    Sheet { width, height, now: Vec.filled(width.to_u64() * height.to_u64() * 3 / 2, 128u8), shots: [] }
+    Sheet { width, height, now: Vec.filled(width.to_u64() * height.to_u64() * 3 / 2, 128u8), shots: [], sums: [] }
 }
 
-/// Takes over the strips of the frame that changed.
-pub fn Sheet.update(mut s: Sheet, planes: Planes, changed: [bool]) {
+/// Takes over the cells of the frame that changed. They are [[CELL_WIDTH]] by [[STRIP_ROWS]] px, and
+/// `cells` has them row by row.
+pub fn Sheet.update(mut s: Sheet, planes: Planes, cells: [bool]) {
     let w = s.width.to_u64()
     let luma = w * s.height.to_u64()
     for y in 0..s.height {
         let (from, to) = span(y, s.height, planes.height)
-        if !touches(changed, from, to) { continue }
+        let wanted = s.touched(planes, cells, from, to)
         let at = y.to_u64() * w
-        shrink(planes, from, to, 1, mut s.now[at..at + w])
+        if wanted.0 < wanted.1 { shrink(planes, 0, planes.width, from, to, 1, wanted, mut s.sums, mut s.now[at..at + w]) }
     }
     for y in 0..s.height / 2 {
         let (from, to) = span(y, s.height / 2, planes.height / 2)
-        if !touches(changed, from * 2, to * 2) { continue }
+        let wanted = s.touched(planes, cells, from * 2, to * 2)
         let at = luma + y.to_u64() * w
-        shrink(planes, from, to, 2, mut s.now[at..at + w])
+        if wanted.0 < wanted.1 { shrink(planes, 0, planes.width, from, to, 2, (wanted.0 / 2, (wanted.1 + 1) / 2), mut s.sums, mut s.now[at..at + w]) }
     }
+}
+
+/// Which columns of the small picture show something of the changed cells in rows `from..to`: from the
+/// first to the one after the last.
+priv fn Sheet.touched(s: Sheet, planes: Planes, cells: [bool], from: u32, to: u32) -> (u64, u64) {
+    let across = ((planes.width - 1) / CELL_WIDTH + 1).to_u64()
+    let (first, last) = (across, 0u64)
+    for k in from / STRIP_ROWS..(to - 1) / STRIP_ROWS + 1 {
+        for c in 0..across {
+            let i = k.to_u64() * across + c
+            if i >= cells.len() || !cells[i] { continue }
+            first = std.num.min(first, c)
+            last = std.num.max(last, c + 1)
+        }
+    }
+    let (count, size, step) = (s.width.to_u64(), planes.width.to_u64(), CELL_WIDTH.to_u64())
+    if first >= last { return (0, 0) }
+    (first * step * count / size, std.num.min((last * step * count + size - 1) / size, count))
 }
 
 /// The part of `size` that belongs to `i` of `count`. At least one long.
@@ -62,32 +83,53 @@ priv fn span(i: u32, count: u32, size: u32) -> (u32, u32) {
     (from, std.num.max(to, from + 1))
 }
 
-priv fn touches(changed: [bool], from: u32, to: u32) -> bool {
-    for k in from / STRIP_ROWS..(to - 1) / STRIP_ROWS + 1 { if k.to_u64() < changed.len() && changed[k.to_u64()] { return true } }
-    false
-}
-
-/// Averages rows `from..to` into one row. With `parts` 2 they are rows of color.
-priv fn shrink(planes: Planes, from: u32, to: u32, parts: u32, mut out: [u8]) {
-    let count = out.len().to_u32() / parts
-    let size = planes.width / parts
-    for x in 0..count {
-        let (a, b) = span(x, count, size)
-        let all = (b - a) * (to - from)
-        for c in 0..parts {
-            let sum = all / 2
-            for y in from..to {
-                let row = if parts == 1 { planes.luma_row(y) } else { planes.chroma_row(y) }
-                let i = a
-                while i < b {
-                    sum += planes.bytes[row + (i * parts + c).to_u64()].to_u32()
-                    i += 1
-                }
-            }
-            out[(x * parts + c).to_u64()] = (sum / all).to_u8()
+/// Averages rows `from..to` into one row, of the `wide` px that begin at `left`. With `parts` 2 they are
+/// rows of color. Only the columns `wanted` of the result are made. `sums` is scratch: first the rows are
+/// added up, which the compiler does many px at once.
+priv fn shrink(planes: Planes, left: u32, wide: u32, from: u32, to: u32, parts: u32, wanted: (u64, u64), mut sums: Vec<u16>, mut out: [u8]) {
+    let n = wide.to_u64()
+    let step = parts.to_u64()
+    let count = out.len() / step
+    let size = n / step
+    if sums.len() != n { sums = Vec.filled(n, 0u16) }
+    let first = wanted.0 * size / count
+    // A column is at least one px wide, even where there are fewer px than columns.
+    let end = std.num.min(std.num.max(wanted.1 * size / count, first + 1), size)
+    for i in first * step..end * step { sums[i] = 0 }
+    for y in from..to {
+        let start = (if parts == 1 { planes.luma_row(y) } else { planes.chroma_row(y) }) + left.to_u64()
+        add_row(planes.bytes[start + first * step..start + end * step], mut sums[first * step..end * step])
+    }
+    // Walks through the same columns as `span`, without a division for each.
+    let (more, rest) = (size / count, size % count)
+    let (a, over) = (first, wanted.0 * size % count)
+    for x in wanted.0..wanted.1 {
+        over += rest
+        let b = a + more
+        if over >= count {
+            over -= count
+            b += 1
         }
+        let last = std.num.max(b, a + 1)
+        let all = (last - a) * (to - from).to_u64()
+        // One over `all`, rounded up. Exact here, because the sums are below 2^17.
+        let part = (1u64 << 32) / all + 1
+        for c in 0..step {
+            let sum = all / 2
+            let i = a * step + c
+            while i < last * step {
+                sum += sums[i].to_u64()
+                i += step
+            }
+            out[x * step + c] = (sum * part >> 32).to_u8()
+        }
+        a = b
     }
 }
+
+/// At most 16 rows are added, so the sums can't overflow.
+@overflow(wrap)
+priv fn add_row(row: [u8], mut sums: [u16]) { for i in 0..std.num.min(row.len(), sums.len()) { sums[i] += row[i].to_u16() } }
 
 /// Remembers the newest picture, which appeared at time `at`. Any clock will do.
 pub fn Sheet.keep(mut s: Sheet, at: u64) {

@@ -1,7 +1,7 @@
 /// Layout of a whole page: boxes from the document, results from the boxes, fragments from the results.
 namespace nt.layout
 
-pub fn Tree.new() -> Tree { Tree { fragments: [], extents: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], first_lines: [], margins: [], scrollers: [], fixed: [], stuck: [], grids: [], track_ranges: [], track_sizes: [], changes: Changes.new() } }
+pub fn Tree.new() -> Tree { Tree { fragments: [], extents: [], pieces: [], glyphs: [], tables: [], by_node: [], letters: [], first_lines: [], margins: [], scrollers: [], fixed: [], stuck: [], ranks: [], anchored: [], follows_anchors: false, grids: [], foreign: [], track_ranges: [], track_sizes: [], changes: Changes.new() } }
 
 /// Lays a page out from nothing. See [[Kept.layout]].
 pub fn layout_page(doc: nt.dom.Doc, mut styles: nt.style.Styles, images: nt.image.Images, viewport: Viewport, mut tree: Tree, mut ledger: nt.base.Ledger) needs { nt.text.Shaper } {
@@ -31,25 +31,29 @@ pub fn Kept.layout(mut k: Kept, doc: nt.dom.Doc, mut styles: nt.style.Styles, im
         k.work.track_ranges.clear()
         k.work.track_sizes.clear()
     }
-    run(mut k.work, Input { doc, styles, images, boxes: k.boxes, viewport }, mut tree)
+    run(mut k.work, Reads { doc, images, viewport }, mut styles, mut k.boxes, mut tree)
     k.finished(is_new, mut tree)
     hand_over(mut k.work, mut tree)
     std.mem.swap(mut ledger, mut k.work.ledger)
     std.mem.swap(mut styles.text, mut k.work.text)
 }
 
-priv fn run(mut w: Work, input: Input, mut tree: Tree) needs { nt.text.Shaper } {
-    let size = input.viewport.size
+priv fn run(mut w: Work, p: Reads, mut styles: nt.style.Styles, mut boxes: Boxes, mut tree: Tree) needs { nt.text.Shaper } {
+    let size = p.viewport.size
     let space = Space {
         available_inline: size.w, available_block: .Some(size.h), percent_inline: .Some(size.w), percent_block: .Some(size.h)
         fixed_inline: true, fixed_block: true, ..Space.new()
     }
-    let root = layout_box(mut w, input, VIEWPORT_BOX, space, Flow.fresh()).result
-    place_positioned(mut w, input, root)
+    let root = layout_box(mut w, Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }, VIEWPORT_BOX, space, Flow.fresh()).result
+    tree.follows_anchors = place_positioned(mut w, p, mut styles, mut boxes, root)
+    let input = Input { doc: p.doc, styles, images: p.images, boxes, viewport: p.viewport }
+    tree.ranks = if boxes.is_shuffled { tree_order(boxes) } else { [] }
     let shown = std.mem.take(mut w.shown)
-    if !patch(w, input, root, mut shown, mut tree) { flatten(w, input, root, mut shown, mut tree) }
+    // Boxes that follow anchors, or are aligned safely, have rows of their own beside the fragments.
+    let is_plain = w.held.is_empty() && tree.anchored.is_empty()
+    if !is_plain || !patch(w, input, root, mut shown, mut tree) { flatten(w, input, root, mut shown, mut tree) }
     w.shown = move shown
-    tree.place_sticky(input.styles)
+    tree.place_sticky(styles)
 }
 
 /// The tree gets the lists that its fragments point into.
@@ -65,18 +69,21 @@ priv fn hand_over(mut w: Work, mut tree: Tree) {
 /// of every fragment.
 priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId>, mut tree: Tree) {
     tree.changes.all()
+    // Only what the last layout wrote, because removed nodes can leave many times more slots.
+    for f in tree.fragments { if f.node.at() < tree.by_node.len() { tree.by_node[f.node.at()] = nt.base.FragmentId { raw: 0 } } }
     tree.fragments.clear()
     tree.extents.clear()
     tree.fragments.reserve(w.items.len())
-    tree.by_node.clear()
     tree.letters.clear()
     tree.first_lines.clear()
     tree.scrollers.clear()
     tree.fixed.clear()
     tree.stuck.clear()
+    tree.anchored.clear()
     tree.tables.clear()
+    tree.foreign.clear()
     tree.margins.clear()
-    for _ in 0..input.doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) }
+    while tree.by_node.len() < input.doc.bound() { tree.by_node.push(nt.base.FragmentId { raw: 0 }) }
     results.clear()
     results.push(root)
     push_fragment(w, input, root, nt.base.Point { x: zero(), y: zero() }, 0, mut tree)
@@ -88,14 +95,13 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
             tree.fragments[i].text = tree.tables.len().to_u32()
         }
         w.list_margins(results[i], mut tree.margins)
-        let skips = item.kind == .Box && !item.box.is_none() && input.styles.skips_contents(input.boxes.get(item.box).style)
         tree.fragments[i].first_child = tree.fragments.len().to_u32()
         for k in item.first_child..item.first_child + item.child_count {
             let p = w.child(k)
             if w.item(p.result).waiting.is_some() { continue }
             results.push(p.result)
             push_fragment(w, input, p.result, p.at, i.to_u32(), mut tree)
-            if skips { tree.fragments[tree.fragments.len() - 1].edges |= HIDDEN }
+            if item.kind == .Image { tree.foreign.push(Foreign { fragment: tree.fragments.len().to_u32() - 1, view: view_size(input, input.boxes.get(w.item(p.result).box).node, inside(item, edges_of(input, tree.fragments[i].style, zero()))), to_root: nt.svg.IDENTITY }) }
             if p.is_hidden { tree.fragments[tree.fragments.len() - 1].edges |= CUT_OFF }
         }
         if input.boxes.get(item.box).has(POSITIONED_BELOW) {
@@ -104,10 +110,18 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
                 let p = w.positioned[k]
                 results.push(p.placed.result)
                 push_fragment(w, input, p.placed.result, p.placed.at, i.to_u32(), mut tree)
-                if skips { tree.fragments[tree.fragments.len() - 1].edges |= HIDDEN }
+                if p.held != 0 {
+                    let held = w.held[(p.held - 1).to_u64()]
+                    let id = tree.fragments.len() - 1
+                    if held.is_hidden { tree.fragments[id].edges |= HIDDEN }
+                    tree.anchored.push(AnchoredBox { fragment: id.to_u32(), held })
+                }
             }
         }
         tree.fragments[i].child_count = tree.fragments.len().to_u32() - tree.fragments[i].first_child
+        if item.kind == .Box && input.styles.hides_content(tree.fragments[i].style) {
+            for k in tree.fragments[i].first_child.to_u64()..tree.fragments.len() { tree.fragments[k].edges |= HIDDEN }
+        }
         i += 1
     }
     find_scrollers(w, input, results, mut tree)
@@ -122,8 +136,10 @@ priv fn flatten(w: Work, input: Input, root: ResultId, mut results: Vec<ResultId
             if s.position == .Sticky { tree.stuck.push(Stuck { fragment: i.to_u32(), x: STILL, y: STILL }) }
             if up == 0 && s.position == .Fixed { tree.fixed.push(i.to_u32()) }
         }
+        // Its own coordinates say nothing about where it is in the `svg`, which clips it.
+        if tree.fragments[up].kind == .Image { continue }
         let ink = ink_around(input, tree, i, w.item(results[i]).box == taken)
-        tree.set_ink(up, joined(tree.ink(up), ink))
+        if tree.fragments[i].edges & HIDDEN == 0 { tree.set_ink(up, joined(tree.ink(up), ink)) }
     }
     tree.stuck.reverse()
     tree.letters.sort_by(|a, b| if a.node != b.node { a.node.raw.cmp(b.node.raw) } else { a.fragment.cmp(b.fragment) })
