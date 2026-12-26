@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // The web platform tests in Nosferatab and in Chromium. See ../README.md.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,7 @@ const USAGE = `usage: wpt.mjs <command> [directory or test URL ...]
   --memory N            most MB that a test may use (default 1024)
   --out DIR             where results go (default harness/out/wpt)
   --match TEXT          only tests whose URL contains the text
+  --every N             check: only every Nth test file, always the same ones
   --type TYPE           only testharness, reftest or crashtest
   --https               also run the tests that need a secure page, from http://localhost
   --verbose             print each failure
@@ -33,9 +35,10 @@ Without directories: ${FIRST.join(', ')}.`;
 const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
   browser: { type: 'string' }, chromium: { type: 'boolean' }, jobs: { type: 'string' }, seconds: { type: 'string' },
   memory: { type: 'string', default: '1024' }, out: { type: 'string', default: path.join(HARNESS, 'out', 'wpt') },
-  match: { type: 'string' }, type: { type: 'string' }, verbose: { type: 'boolean' }, https: { type: 'boolean' }, help: { type: 'boolean' } } });
+  match: { type: 'string' }, every: { type: 'string', default: '1' }, type: { type: 'string' }, verbose: { type: 'boolean' }, https: { type: 'boolean' }, help: { type: 'boolean' } } });
 const [command, ...places] = positionals;
 const dirs = (places.length ? places : FIRST).map((d) => d.replace(/^\/|\/$/g, ''));
+const SLOW = 1000;
 const EXPECTED = path.join(HERE, 'expected.json');
 const file = (name) => path.join(opt.out, `${name}.json`);
 const load = (name) => (fs.existsSync(file(name)) ? JSON.parse(fs.readFileSync(file(name), 'utf8')) : {});
@@ -90,7 +93,11 @@ else if (command === 'run') {
   // expected.json holds how many checks of each file must pass.
   fetchTests();
   const expected = JSON.parse(fs.readFileSync(EXPECTED, 'utf8'));
-  let tests = pick(listTests(FIRST, true)).filter((t) => t.url in expected && inPlaces(t.url));
+  const areas = [...new Set(Object.keys(expected).map((url) => url.split('/')[1]))];
+  // Neighbours test much the same thing, so a fixed share spread by address still notices most of what breaks.
+  const isChosen = (url) => createHash('sha1').update(url).digest().readUInt32BE() % Number(opt.every) === 0;
+  let tests = pick(listTests(areas, true)).filter((t) => t.url in expected && inPlaces(t.url) && isChosen(t.url));
+  const asked = tests.length;
   const enough = (t, r) => passes(r).length >= expected[t.url];
   let bad = [], results = {};
   // A busy machine can stop a test that passes, so what fails runs again, with fewer at once.
@@ -101,7 +108,7 @@ else if (command === 'run') {
     if (!bad.length || (jobs === undefined && bad.length > 300)) break;
     tests = bad;
   }
-  console.log(`${bad.length ? 'regressions' : 'no regressions'}: ${bad.length} of ${Object.keys(expected).length} test files`);
+  console.log(`${bad.length ? 'regressions' : 'no regressions'}: ${bad.length} of ${asked} test files`);
   for (const t of bad) {
     const r = results[t.url], lost = Object.entries(r.tests ?? {}).filter(([, s]) => s !== 'PASS');
     console.log(`  ${t.url}: ${passes(r).length} of ${expected[t.url]} checks pass, ${r.status} ${r.message ?? ''}`);
@@ -115,7 +122,8 @@ else if (command === 'run') {
     const both = new Set(passes(theirs[url]));
     const n = passes(r).filter((k) => both.has(k)).length;
     // A test that was stopped passes some checks only when the machine is fast enough.
-    if (n && ['OK', 'PASS'].includes(r.status)) expected[url] = Math.max(n, expected[url] ?? 0);
+    // One that takes seconds holds up everyone who waits for the check.
+    if (n && ['OK', 'PASS'].includes(r.status) && r.ms < SLOW) expected[url] = Math.max(n, expected[url] ?? 0);
   }
   const lines = Object.keys(expected).sort().map((k) => `${JSON.stringify(k)}: ${expected[k]}`);
   fs.writeFileSync(EXPECTED, `{\n${lines.join(',\n')}\n}\n`);
