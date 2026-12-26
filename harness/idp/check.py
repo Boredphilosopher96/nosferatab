@@ -367,6 +367,96 @@ if sys.platform == "linux":
     check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
 check("the program ends well, and its keeper with it", end(serving, d))
 
+# An agent, which has only the tools of `nosferatab mcp`
+
+
+class Agent:
+    """Speaks MCP, and counts what a model would have to write and read."""
+
+    def __init__(self, *flags):
+        self.p = subprocess.Popen([program, "mcp", *flags], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        self.n = self.calls = self.bytes = 0
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.tools = [t["name"] for t in self.ask("tools/list", {})["tools"]]
+
+    def send(self, m):
+        self.p.stdin.write(json.dumps(m).encode() + b"\n")
+        self.p.stdin.flush()
+
+    def ask(self, method, params):
+        self.n += 1
+        self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        line = self.p.stdout.readline()
+        if not line:
+            sys.exit(f"nosferatab mcp ended during {method}, code {self.p.wait()}")
+        outputs.append(line)
+        return json.loads(line).get("result") or {"content": [{"text": line.decode()}]}
+
+    def tool(self, name, **args):
+        text = "\n".join(c.get("text", "") for c in self.ask("tools/call", {"name": name, "arguments": args})["content"])
+        self.calls += 1
+        self.bytes += len(name) + len(json.dumps(args)) + len(text.encode())
+        return text
+
+    def bill(self, what):
+        print(f"--    {what}: {self.calls} calls, {self.bytes} bytes")
+
+    def end(self):
+        self.p.stdin.close()
+        return self.p.wait(10) == 0
+
+
+def field(outline, label):
+    """The reference of the text field with this label."""
+    return re.search(rf'textbox "{label}" (e[\d.]+)', outline)[1]
+
+
+plain = Agent()
+check("without secrets the tools don't speak of signing in", "sign_in" not in plain.tools and "sign_in" not in plain.tool("open", url=own["shop"].url + "/"))
+said = plain.tool("run", steps=[{"tool": "sign_in"}])
+check("and a try says who can grant them", "no_secrets" in said and "--secrets" in said, said)
+plain.end()
+
+a = Agent("--secrets", "okta")
+sent = len(idp.seen)
+said = a.tool("open", url=own["shop"].url + "/")
+check("open says that a secret fits", said.endswith("sign_in fits this page, secret: okta"), said)
+said = a.tool("sign_in")
+check("one sign_in is all an agent needs", said == f'signed in, now at {own["shop"].url}/ "shop"', said)
+a.bill("a sign-in with sign_in took")
+check("the password went out once", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
+said = a.tool("open", url=stranger.url + "/")
+check("a look-alike gets no hint", "sign_in" not in said, said)
+said = a.tool("sign_in")
+check("and no secret", said.startswith("wrong_origin: ") and "Try: " in said, said)
+said = a.tool("act", steps=[{"do": "fill", "target": "#who", "secret": "okta", "part": "user"}])
+check("nor with a step of act", said.startswith("wrong_origin: "), said)
+said = a.tool("open", url=idp.url + "/sso?refuse=1") + a.tool("sign_in")
+check("a refused password keeps its code and the page's words", "refused: " in said and "Wrong password." in said, said)
+check("this agent's browser ends well", a.end())
+
+a = Agent("--secrets", "okta")
+who = field(a.tool("open", url=own["shop"].url + "/"), "Email or name")
+a.tool("act", steps=[{"do": "fill", "target": who, "secret": "okta", "part": "user"}, {"do": "press", "key": "Enter"}])
+# The password field has no label.
+said = a.tool("act", steps=[{"do": "fill", "target": "#pass", "secret": "okta"}, {"do": "press", "key": "Enter"}])
+said = a.tool("act", steps=[{"do": "fill", "target": field(said, "Verification code"), "secret": "okta", "part": "code"}, {"do": "press", "key": "Enter"}])
+check("steps of act sign in too", own["shop"].url in said and "Hello Sam" in said, said)
+a.bill("the same with steps of act took")
+
+# What the other tools tell of a filled field.
+a.tool("open", url=idp.url + "/steal")
+said = a.tool("act", steps=[{"do": "fill", "target": "#pass", "secret": "okta"}])
+check("the outline shows dots", "•" in said and "Nt1-" not in said, said)
+said = a.tool("evaluate", source="document.querySelector('#pass').value")
+check("a script reads the stand-in", said.startswith('"Nt1-'), said)
+for name, args in {"snapshot": {}, "layout": {"target": "#pass"}, "style": {"target": "#pass"}, "screenshot": {"detail": True}, "logs": {}, "requests": {}}.items():
+    a.tool(name, **args)
+if sys.platform == "linux":
+    check("it is not in the memory of this agent's browser", not memory_of(a.p.pid), memory_of(a.p.pid))
+check("this one ends well too", a.end())
+
 # Tomorrow: the same profile, and no password granted.
 posts = sum(x.startswith("POST") for x in idp.seen)
 everything = f"signed in | {TOKEN} | draft of {TOKEN} | "
@@ -425,6 +515,11 @@ if sys.platform != "darwin" or "--ask" in sys.argv:
     print(f"--    the agent hears: {r.get('error')}")
     check("the provider never got it", not any("pass=" in x for x in idp.seen[-3:]) and sum("pass=" in x for x in idp.seen) == passes, idp.seen[-3:])
     check("a browser that waits for a person ends well", end(asking, d))
+    a = Agent("--secrets", "careful")
+    a.tool("open", url=own["wiki"].url + "/")
+    said = a.tool("sign_in")
+    check("an agent with tools hears it too", said.startswith("needs_person: ") and "Try: " in said, said)
+    a.end()
 
 
 class Line:
@@ -499,7 +594,7 @@ origin = notes.url.removeprefix("http://")
 files = [f for f in (root / "vault").rglob("*")]
 check("no file of the vault has the app's session or its address, not even as a name", len(kept) == 3 and not any(w in str(f.relative_to(root)) or f.is_file() and w.encode() in f.read_bytes() for f in files for w in (TOKEN, origin, "drafts", "localhost")), files)
 code, log = in_terminal(["vault", "log"], [])
-check("the log names each use and place", log.count("okta  password filled") >= 4 and log.count("  sent") >= 3, log)
+check("the log names each use and place", log.count("okta  password filled") >= 8 and log.count("  sent") >= 3, log)
 errors.close()
 check("nothing that was put out holds it", not holds(b"".join(outputs)) and not holds((root / "errors").read_bytes()))
 check("no file holds it", not any(holds(f.read_bytes()) for f in root.rglob("*") if f.is_file()))
