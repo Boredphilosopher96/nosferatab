@@ -34,6 +34,8 @@ esac
 
 [ $# -ge 1 ] || { sed -n '6,12p' "$0" >&2; exit 2; }
 kind=${2:-}
+# Changes of ours to V8, in the order of their names. Each says at its top why it exists.
+patches=$(cd "$(dirname "$0")" && pwd)/patches
 mkdir -p "$1"
 cd "$1"
 export RUSTUP_HOME=$PWD/rustup CARGO_HOME=$PWD/cargo TMPDIR=$PWD/tmp
@@ -45,7 +47,11 @@ fi
 cd src
 git fetch -q --depth 1 origin "$rusty_v8"
 git checkout -q --force "$rusty_v8"
+[ ! -d v8/.git ] && [ ! -f v8/.git ] || { git -C v8 checkout -q --force . && git -C v8 clean -fdq src; }
 ./tools/clone_submodules.sh
+for p in "$patches"/*.patch; do
+  [ ! -f "$p" ] || git -C v8 apply --whitespace=nowarn "$p"
+done
 
 get() { # path, address in Google's storage, checksum
   [ -f "$1" ] || curl -fsSL --retry 4 -o "$1" "https://storage.googleapis.com/$2"

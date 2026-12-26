@@ -127,8 +127,11 @@ build_v8() {
   inc=$(headers v8-headers /include/ '/LICENSE*')/include
   gunzip -c "$(file v8-lib)" > "$tmp/libv8.a"
   # The archive is built with compressed pointers, and the headers must know: heaps are a third smaller.
+  # The rest is as in the library's own arguments, which are next to it with .gn at the end of the name.
+  local defs=(-DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_SHARED_CAGE -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_SANDBOX
+    -DV8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT=0 -DV8_ARRAY_BUFFER_VIEW_INTERNAL_FIELD_COUNT=0 -DV8_PROMISE_INTERNAL_FIELD_COUNT=0)
   for src in nt_v8 nt_v8_inspector nt_v8_watch; do
-    compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" -DV8_COMPRESS_POINTERS -DV8_31BIT_SMIS_ON_64BIT_ARCH
+    compile "$tmp" "$native/v8/$src.cc" -isystem "$inc" "${defs[@]}"
   done
   # V8's Temporal is a Rust library that rusty_v8 leaves to its embedder.
   CARGO_TARGET_DIR=$cache/cargo cargo build --quiet --release --locked --target $rust_target --manifest-path "$here/temporal/Cargo.toml"
