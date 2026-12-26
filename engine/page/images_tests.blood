@@ -96,6 +96,63 @@ test "images that nobody shows are forgotten" {
     }
 }
 
+/// Large files that end in nothing.
+priv fn big_gifs(count: u32) needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher } fails { std.sys.IoError } {
+    for i in 0..count {
+        gif("big$i.gif", 9, 9)?
+        let file = std.sys.Fs.read("/s/big$i.gif")?
+        for _ in 0..3u32 << 17 { file.push_bytes([0u8; 8]) }
+        std.sys.Fs.write("/s/big$i.gif", file)?
+    }
+}
+
+test "large files that nobody shows go before there are many, and more of them when the page rests" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
+        big_gifs(12)?
+        let p = with_gifs("<!doctype html><img src=big0.gif><img src=a.gif>")?
+        let one = p.images.bytes
+        assert one > 3 << 20 && one < 4 << 20
+        let n = p.doc.create_element(nt.base.names.IMG, .Html)?
+        let most: u64 = 0
+        for i in 1..12u32 {
+            p.doc.set_attr(mut p.names, n, nt.base.names.SRC, "big$i.gif")
+            p.settle()
+            while p.pump() { }
+            most = std.num.max(most, p.images.bytes)
+        }
+        assert most <= 5 * one
+        // The one that shows and the last one stay.
+        p.send_images()
+        p.rest()
+        assert p.images.bytes <= 8 << 20 && p.images.count() <= 3
+        assert sizes(p) == "9x9 40x20 " && p.images.natural(p.doc.handle(n)).is_some()
+        // Little is not worth another request.
+        p.doc.set_attr(mut p.names, n, nt.base.names.SRC, "a.gif")
+        p.settle()
+        let left = p.images.bytes
+        p.rest()
+        assert p.images.bytes == left
+    }
+}
+
+test "canvases without a node go, also when nobody looks at the page" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes, nt.paint.Raster.Plain } {
+        let p = with_gifs("<!doctype html><canvas></canvas>")?
+        let kept = p.doc.create_element(nt.base.names.CANVAS, .Html)?
+        let _ = p.open_canvas(kept, false)
+        for _ in 0..500u32 {
+            let n = p.doc.create_element(nt.base.names.CANVAS, .Html)?
+            let _ = p.open_canvas(n, false)
+            p.doc.free(n)
+            // Something else gets its place.
+            let _ = p.doc.create_element(nt.base.names.P, .Html)?
+        }
+        assert p.canvases.all.len() < 130
+        p.rest()
+        assert p.canvases.all.len() == 1 && p.canvases.find(kept) == .Some(0) && p.canvases.old.is_empty()
+    }
+}
+
 test "sizes takes the first entry that holds" {
     let m = nt.css.Media { width: 1000.0, height: 500.0 }
     for c in [
@@ -242,5 +299,139 @@ test "a page is not styled for its images when no style can name one" {
             let q = with_gifs(source)?
             assert q.images.count() == 1
         }
+    }
+}
+
+/// Reads the next frames of a page with scripts, until nothing loads.
+priv fn look_for_lazy(mut p: Page) needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } {
+    for _ in 0..8 {
+        while p.pump() { }
+        p.load_near()
+    }
+}
+
+/// The ids of the `img` elements whose files are here, in order.
+priv fn images_here(mut p: Page) -> str {
+    let out = ""
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.doc.node(at).name == nt.base.names.IMG && p.images.natural(p.doc.handle(at)).is_some() && p.image_of(at).is_complete { out.push("${p.doc.attr(at, nt.base.names.ID) ?? "?"} ") }
+        at = p.doc.next_in(at, nt.dom.ROOT)
+    }
+    out
+}
+
+/// The same page as if scripts ran, before its first frame.
+priv fn lazy_page(html: str) -> Page needs { std.sys.Fs, std.sys.Clock, nt.net.Fetcher, nt.text.Shaper } fails { std.sys.IoError, LoadFailed } {
+    let p = page()
+    for f in 0..10u32 { gif("l$f.gif", 30, 20)? }
+    p.defers_images = true
+    std.sys.Fs.write("/s/t.html", std.bytes.of_str("<!doctype html><style>body{margin:0;height:20000px} img{position:absolute;width:10px;height:10px}</style>$html"))?
+    p.load_static("file:///s/t.html")?
+    p
+}
+
+// What loads was compared with the pinned Chrome 161, for a window of 800 by 600.
+test "a lazy image loads less than 1250 px below and 625 px beside what shows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let p = lazy_page("<img id=a loading=lazy src=l0.gif style='top:1849px'><img id=b loading=LAZY src=l1.gif style='top:1850px'><img id=c loading=lazy src=l2.gif style='left:1424px'><img id=d loading=lazy src=l3.gif style='left:1425px'><img id=e loading=lazy src=l4.gif style='top:1850px;width:0;height:0'><img id=f loading=lazy src=l5.gif style='display:none'><img id=g loading=lazy src=l6.gif style='visibility:hidden'><img id=h loading=eager src=l7.gif style='top:9000px'>")?
+        // Nothing waited for them.
+        assert images_here(mut p) == "h " && p.loads_pending() == 0 && p.lazy_due()
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "a c e g h " && !p.lazy_due() && !p.is_loading()
+        // A twin of one that is here has no reason to wait.
+        let n = p.doc.create_element(nt.base.names.IMG, .Html)?
+        p.doc.set_attr(mut p.names, n, nt.base.names.LOADING, "lazy")
+        p.doc.set_attr(mut p.names, n, nt.base.names.SRC, "l0.gif")
+        p.settle()
+        while p.pump() { }
+        assert p.image_of(n).is_complete
+        // Without scripts all load at once.
+        let q = with_gifs("<!doctype html><img src=a.gif loading=lazy style='position:absolute;top:9000px'>")?
+        assert sizes(q) == "40x20 "
+    }
+}
+
+test "scroll containers around a lazy image show 1250 px more too, and clip does not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let html = ""
+        let i: u32 = 0
+        for o in ["auto", "hidden", "clip"] {
+            html.push("<div id=$o style='overflow:$o;position:absolute;top:0;left:0;width:100px;height:100px'><img id=$o-near loading=lazy src=l$i.gif style='top:1349px'><img id=$o-far loading=lazy src=l${i + 1}.gif style='top:1350px'></div>")
+            i += 2
+        }
+        let p = lazy_page(html)?
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "auto-near hidden-near "
+        assert p.scroll_to(by_id(p, "auto"), .None, .Some(50.0)) && p.lazy_due()
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "auto-near auto-far hidden-near "
+    }
+}
+
+test "scrolling the window looks for lazy images only once it went far enough" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let p = lazy_page("<img id=a loading=lazy src=l0.gif style='top:4000px'><img id=b loading=lazy src=l1.gif style='top:9000px'>")?
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "" && !p.lazy_due()
+        assert p.scroll_to(nt.dom.ROOT, .None, .Some(2149.0)) && !p.lazy_due()
+        assert p.scroll_to(nt.dom.ROOT, .None, .Some(2151.0)) && p.lazy_due()
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "a "
+        assert p.scroll_to(nt.dom.ROOT, .None, .Some(5000.0)) && !p.lazy_due()
+        assert p.scroll_to(nt.dom.ROOT, .None, .Some(7151.0)) && p.lazy_due()
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "a b "
+        assert p.lazy.waiting.is_empty()
+    }
+}
+
+test "a lazy image loads at once when it stops being lazy, and once it was near" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let p = lazy_page("<img id=a loading=lazy src=l0.gif style='top:9000px'><img id=b loading=lazy src=l1.gif style='top:9000px'><img id=c loading=lazy src=l2.gif style='top:9000px'><img id=d loading=lazy src=l3.gif>")?
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "d "
+        let (a, b, c, d) = (by_id(p, "a"), by_id(p, "b"), by_id(p, "c"), by_id(p, "d"))
+        p.doc.set_attr(mut p.names, a, nt.base.names.LOADING, "eager")
+        p.doc.remove_attr(b, nt.base.names.LOADING)
+        p.doc.set_attr(mut p.names, c, nt.base.names.SRC, "l4.gif")
+        p.doc.set_attr(mut p.names, d, nt.base.names.STYLE, "top:9000px")
+        p.doc.set_attr(mut p.names, d, nt.base.names.SRC, "l5.gif")
+        p.settle()
+        while p.pump() { }
+        assert images_here(mut p) == "a b d " && p.image_of(d).url.ends_with("l5.gif")
+        // An empty address starts over.
+        p.doc.set_attr(mut p.names, d, nt.base.names.SRC, "")
+        p.settle()
+        while p.pump() { }
+        p.doc.set_attr(mut p.names, d, nt.base.names.SRC, "l6.gif")
+        p.settle()
+        look_for_lazy(mut p)
+        assert images_here(mut p) == "a b "
+    }
+}
+
+test "the list of deferred images forgets those that no longer wait" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let p = lazy_page("")?
+        let n = p.doc.create_element(nt.base.names.IMG, .Html)?
+        p.doc.set_attr(mut p.names, n, nt.base.names.LOADING, "lazy")
+        for i in 0..500u32 {
+            p.doc.set_attr(mut p.names, n, nt.base.names.SRC, "")
+            p.settle()
+            while p.pump() { }
+            p.doc.set_attr(mut p.names, n, nt.base.names.SRC, "x$i.gif")
+            p.settle()
+            while p.pump() { }
+        }
+        assert p.lazy.waiting.len() <= 65 && p.images.count() < 70
+    }
+}
+
+test "sizes=auto of a lazy image is in the ledger" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let p = lazy_page("<img loading=lazy sizes='auto, 100px' srcset='l0.gif 100w'>")?
+        look_for_lazy(mut p)
+        assert [g.what.clone() for g in p.ledger.gaps()].contains("image.sizes-auto")
     }
 }
