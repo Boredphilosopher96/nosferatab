@@ -13,9 +13,12 @@ pub const NET_SETUP: str = r#"load => {
     'ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamDefaultController', 'WritableStream',
     'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController',
     'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream',
-    'XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload', 'EventSource', 'WebSocket', 'CloseEvent', 'fetch'];
+    'XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload', 'EventSource', 'WebSocket', 'CloseEvent', 'FileList', 'fetch'];
+  if (typeof document !== 'undefined') names.push('DataTransferItem', 'DataTransferItemList');
+  // The engine's own list of what a transfer holds, which `types` below adds files to.
+  const kinds = typeof DataTransfer === 'undefined' ? null : Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'types').get;
   let made = null;
-  const get = name => (made ??= load(setTimeout, clearTimeout, complain, FormEntries))[name];
+  const get = name => (made ??= load(setTimeout, clearTimeout, complain, FormEntries, kinds))[name];
   for (const name of names) {
     const enumerable = name === 'fetch';
     const put = value => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable });
@@ -35,13 +38,27 @@ pub const NET_SETUP: str = r#"load => {
       configurable: true, enumerable: true,
     });
   }
+  if (typeof HTMLInputElement !== 'undefined') {
+    // The files of forms. A page that never asks for them loads nothing.
+    const getter = (C, name) => Object.getOwnPropertyDescriptor(C.prototype, name).get;
+    const typeOf = getter(HTMLInputElement, 'type');
+    Object.defineProperty(HTMLInputElement.prototype, 'files', {
+      get: function files() { return typeOf.call(this) === 'file' ? get('filesOf')(this) : null; },
+      set: function files(value) { typeOf.call(this); if (value != null) get('useFiles')(this, value, typeOf.call(this) === 'file'); },
+      configurable: true, enumerable: true });
+    for (const [name, ask] of [['files', 'filesIn'], ['items', 'itemsOf'], ['types', 'typesOf']]) {
+      Object.defineProperty(DataTransfer.prototype, name, {
+        get() { const k = kinds.call(this); return name === 'types' && !made ? Object.freeze(k) : get(ask)(this, k); },
+        configurable: true, enumerable: true });
+    }
+  }
   if (typeof Navigator !== 'undefined') Object.defineProperty(Navigator.prototype, 'sendBeacon', { value: function sendBeacon(url, data) {
     return get('beacon')(url, data);
   }, writable: true, configurable: true, enumerable: true });
 }"#
 
 /// Called with the functions of [[net_call]], in the order of [[NET_FUNCTIONS]].
-pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, setTimeout, clearTimeout, complain, FormEntries) => {
+pub const NET_SOURCE: str = r#"(parseUrl, changeUrl, unescape, encode, decode, encodingOf, start, cancel, keepBlob, dropBlob, documentUrl, random, openSocket, sendSocket, closeSocket, newFiles, addFile, clearFiles, countFiles, partOf, listOf, giveList, isOpen, setTimeout, clearTimeout, complain, FormEntries, kinds) => {
 'use strict';
 const text = v => `${v}`.toWellFormed();
 const later = f => setTimeout(f, 0);
@@ -773,6 +790,150 @@ class File extends Blob {
 }
 expose(File);
 
+// Blink's core/fileapi/file_list.cc. The engine keeps the names and bytes of a list once a form can send
+// it, under a number, and can empty it when a form is reset. So a list looks there before it answers.
+let numberOf, filesIn, itemsOf, typesOf, makeList, setList;
+const lists = new Map(), forgotten = new FinalizationRegistry(id => lists.delete(id));
+class FileList {
+  #files = []; #id = 0;
+  constructor(key) { if (key !== lists) throw new TypeError("Failed to construct 'FileList': Illegal constructor"); }
+  static {
+    const register = l => { lists.set(l.#id, new WeakRef(l)); forgotten.register(l, l.#id); };
+    numberOf = l => {
+      if (!l.#id) {
+        l.#id = newFiles();
+        register(l);
+        for (const f of l.#files) addFile(l.#id, f.name, f.type, rawBytes(f));
+      }
+      return l.#id;
+    };
+    makeList = (files, id = 0) => { const l = new FileList(lists); l.#show(files); if (id) { l.#id = id; register(l); } return l; };
+    setList = (l, files) => {
+      l.#show(files);
+      if (l.#id) { clearFiles(l.#id); for (const f of files) addFile(l.#id, f.name, f.type, rawBytes(f)); }
+    };
+  }
+  #now() { if (this.#id && this.#files.length && !countFiles(this.#id)) this.#show([]); return this.#files; }
+  #show(files) {
+    for (let i = files.length; i < this.#files.length; i++) delete this[i];
+    for (let i = this.#files.length; i < files.length; i++) Object.defineProperty(this, i, { get: () => this.#now()[i], enumerable: true, configurable: true });
+    this.#files = files;
+  }
+  get length() { return this.#now().length; }
+  item(i) { need(arguments, 1, "execute 'item' on 'FileList'"); return this.#now()[i >>> 0] ?? null; }
+}
+Object.defineProperty(FileList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+expose(FileList);
+const fileAt = (id, i) => lists.get(id)?.deref()?.item(i)
+  ?? new File([partOf(id, i, 2) ?? ''], partOf(id, i, 0) ?? '', { type: partOf(id, i, 1) ?? 'application/octet-stream' });
+const chosen = new WeakMap();
+const filesOf = input => {
+  const id = listOf(input), had = chosen.get(input);
+  if (had && had.id === id) return had.list;
+  let list = id ? lists.get(id)?.deref() : null;
+  if (!list) {
+    const files = [];
+    for (let i = 0, n = id ? countFiles(id) : 0; i < n; i++) files.push(fileAt(id, i));
+    list = makeList(files, id);
+  }
+  chosen.set(input, { id, list });
+  return list;
+};
+const useFiles = (input, list, isFile) => {
+  if (!(list instanceof FileList)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.");
+  if (!isFile) return;
+  const id = numberOf(list);
+  giveList(input, id);
+  chosen.set(input, { id, list });
+};
+
+// Blink's core/clipboard/data_transfer.cc and data_transfer_item_list.cc. The engine keeps the texts.
+let DataTransferItem, DataTransferItemList;
+if (typeof DataTransfer !== 'undefined') {
+  const held = new WeakMap();
+  const { getData, setData, clearData } = DataTransfer.prototype;
+  let makeItem, makeItems;
+  const stateOf = t => { let s = held.get(t); if (!s) held.set(t, s = { files: [], list: makeList([]), order: [] }); return s; };
+  // What it holds, in the order in which it came: files, and the types of texts.
+  const parts = t => {
+    const s = stateOf(t), texts = kinds.call(t).filter(k => k !== 'Files');
+    s.order = s.order.filter(x => typeof x !== 'string' || texts.includes(x));
+    for (const k of texts) if (!s.order.includes(k)) s.order.push(k);
+    return s.order;
+  };
+  const change = (t, order) => { const s = stateOf(t); s.order = order; setList(s.list, order.filter(x => typeof x !== 'string')); };
+  DataTransferItem = class DataTransferItem {
+    #of; #what; #text;
+    constructor(key) { if (key !== lists) throw new TypeError("Failed to construct 'DataTransferItem': Illegal constructor"); }
+    static { makeItem = (of, what) => { const i = new DataTransferItem(lists); i.#of = of; i.#what = what; return i; }; }
+    get kind() { return parts(this.#of).includes(this.#what) ? typeof this.#what === 'string' ? 'string' : 'file' : ''; }
+    get type() { return !this.kind ? '' : typeof this.#what === 'string' ? this.#what : this.#what.type; }
+    getAsFile() { return this.kind === 'file' ? this.#what : null; }
+    getAsString(callback) {
+      need(arguments, 1, "execute 'getAsString' on 'DataTransferItem'");
+      if (callback === null || this.kind !== 'string') return;
+      const s = getData.call(this.#of, this.#what);
+      later(() => callback(s));
+    }
+  };
+  expose(DataTransferItem);
+  DataTransferItemList = class DataTransferItemList {
+    #of;
+    constructor(key) { if (key !== lists) throw new TypeError("Failed to construct 'DataTransferItemList': Illegal constructor"); }
+    static {
+      makeItems = of => {
+        const l = new DataTransferItemList(lists);
+        l.#of = of;
+        l.#show();
+        return l;
+      };
+    }
+    #show() {
+      const n = this.length;
+      for (let i = 0; i < n; i++) if (!(i in this)) Object.defineProperty(this, i, { get: () => { const x = parts(this.#of)[i]; return x === undefined ? x : makeItem(this.#of, x); }, enumerable: true, configurable: true });
+      for (let i = n; i in this; i++) delete this[i];
+    }
+    get length() { return parts(this.#of).length; }
+    add(data, type) {
+      need(arguments, 1, "execute 'add' on 'DataTransferItemList'");
+      const order = parts(this.#of);
+      if (arguments.length > 1) {
+        const k = text(type).toLowerCase();
+        if (!isOpen(this.#of)) return null;
+        if (order.includes(k)) throw new DOMException(`Failed to execute 'add' on 'DataTransferItemList': An item already exists for type '${k}'.`, 'NotSupportedError');
+        setData.call(this.#of, k, text(data));
+        this.#show();
+        return makeItem(this.#of, k);
+      }
+      if (!(data instanceof File)) throw new TypeError("Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.");
+      if (!isOpen(this.#of)) return null;
+      change(this.#of, [...order, data]);
+      this.#show();
+      return makeItem(this.#of, data);
+    }
+    remove(i) {
+      need(arguments, 1, "execute 'remove' on 'DataTransferItemList'");
+      if (!isOpen(this.#of)) throw new DOMException("Failed to execute 'remove' on 'DataTransferItemList': The list is not writable.", 'InvalidStateError');
+      const order = parts(this.#of), x = order[i >>> 0];
+      if (x === undefined) return;
+      if (typeof x === 'string') clearData.call(this.#of, x);
+      change(this.#of, order.filter((_, k) => k !== i >>> 0));
+      this.#show();
+    }
+    clear() {
+      if (!isOpen(this.#of)) return;
+      clearData.call(this.#of);
+      change(this.#of, []);
+      this.#show();
+    }
+  };
+  Object.defineProperty(DataTransferItemList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  expose(DataTransferItemList);
+  filesIn = t => stateOf(t).list;
+  itemsOf = t => makeItems(t);
+  typesOf = (t, texts) => Object.freeze(parts(t).some(x => typeof x !== 'string') ? [...texts, 'Files'] : texts);
+}
+
 let entriesOf, dataOf;
 class FormData {
   #list = [];
@@ -798,10 +959,13 @@ class FormData {
   #read(entries) {
     for (let i = 0, name; (name = entries.entryAt(i, 0)) !== undefined; i++) {
       const value = entries.entryAt(i, 1);
-      this.#list.push([name, entries.entryAt(i, 2) ? new File([], value, { type: 'application/octet-stream' }) : value]);
+      this.#list.push([name, entries.entryAt(i, 2) ? fileAt(entries.entryAt(i, 3), entries.entryAt(i, 4)) : value]);
     }
   }
-  #send([name, value]) { this.#sent?.append(name, typeof value === 'string' ? value : value.name, typeof value !== 'string'); }
+  #send([name, value]) {
+    if (typeof value === 'string') this.#sent?.append(name, value, false);
+    else this.#sent?.append(name, value.name, true, numberOf(makeList([value])), 0);
+  }
   #change(list) {
     this.#list = list;
     if (!this.#sent) return;
@@ -1688,7 +1852,7 @@ handlers(WebSocket, ['open', 'message', 'error', 'close']);
 expose(WebSocket);
 
 return {
-  URL, URLSearchParams, Headers, Request, Response, Blob, File, FileReader, FormData, ReadableStream, ReadableStreamDefaultReader,
+  URL, URLSearchParams, Headers, Request, Response, Blob, File, FileList, DataTransferItem, DataTransferItemList, filesOf, useFiles, filesIn, itemsOf, typesOf, FileReader, FormData, ReadableStream, ReadableStreamDefaultReader,
   ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream,
   TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextEncoderStream,
   TextDecoderStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, WebSocket, CloseEvent, fetch, beacon, dataOf,
