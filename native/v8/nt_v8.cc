@@ -489,6 +489,11 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
       text.add(iso, s, a);
       return true;
     }
+    case 'P':  // an object of ours, or else its text
+      if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
+      if (a.kind == NT_V8_OBJECT && a.len) { a.handle = lend(rt, v); return true; }
+      a = {NT_V8_UNDEFINED, 0, 0, 0, 0, 0};
+      return convert(m, cx, i, 'S', v, text, a);
     case 'N': case 'n':
       if (v->IsObject()) describe_object(iso, v.As<v8::Object>(), a);
       if (a.kind != NT_V8_NODE && !is_like_node(rt, a)) { wrong_type(m, i, "Node"); return false; }
@@ -1690,7 +1695,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsETNnfgdlbot", c)) return -1;
+    if (!c || !strchr("SsETNnfgdlbotP", c)) return -1;
     m.args += c;
     if (!optional) m.required++;
   }

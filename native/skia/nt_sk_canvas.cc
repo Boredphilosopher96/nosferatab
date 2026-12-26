@@ -50,11 +50,24 @@ constexpr SkBlendMode kBlends[] = {
     SkBlendMode::kDstOut, SkBlendMode::kDstATop, SkBlendMode::kPlus, SkBlendMode::kSrc, SkBlendMode::kXor, SkBlendMode::kMultiply,
     SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten, SkBlendMode::kColorDodge,
     SkBlendMode::kColorBurn, SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference, SkBlendMode::kExclusion,
-    SkBlendMode::kHue, SkBlendMode::kSaturation, SkBlendMode::kColor, SkBlendMode::kLuminosity};
+    SkBlendMode::kHue, SkBlendMode::kSaturation, SkBlendMode::kColor, SkBlendMode::kLuminosity, SkBlendMode::kClear};
 
 uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4); return v; }
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
 SkRect rect_at(const uint8_t *p, size_t i) { return SkRect::MakeXYWH(number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)); }
+// Bits 1 and 2 of a format name one of these, bit 3 says that channels are half floats.
+constexpr uint32_t kFloat = 8;
+sk_sp<SkColorSpace> space_of(uint32_t format) {
+  switch (format >> 1 & 3) {
+    case 0: return SkColorSpace::MakeSRGB();
+    case 1: return SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3);
+    case 2: return SkColorSpace::MakeSRGBLinear();
+    default: return SkColorSpace::MakeRGB(SkNamedTransferFn::kLinear, SkNamedGamut::kDisplayP3);
+  }
+}
+SkImageInfo page_info(uint32_t w, uint32_t h, uint32_t format) {  // pixels as scripts have them
+  return SkImageInfo::Make(int(w), int(h), format & kFloat ? kRGBA_F16_SkColorType : kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, space_of(format));
+}
 SkColor4f color_at(const uint8_t *p, size_t i) { return {number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)}; }
 SkMatrix matrix_at(const uint8_t *p, size_t i) {  // a b c d e f
   return SkMatrix::MakeAll(number(p, i), number(p, i + 2), number(p, i + 4), number(p, i + 1), number(p, i + 3), number(p, i + 5), 0, 0, 1);
@@ -83,7 +96,7 @@ struct Canvas {
   sk_sp<SkSurface> surface;
   sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
   sk_sp<SkImage> still;  // a copy, which has no surface
-  bool opaque = false;
+  bool opaque = false, floats = false;
   std::vector<State> states{State{}};
 };
 struct Canvases {
@@ -133,8 +146,8 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kStrokePath: if (!path_is_sound(p, 0, n)) return false; break;
       case kGlyphs: if ((n - kWords[op]) % 3) return false; break;
       case kPixels: {
-        uint64_t w = word(p, 2), h = word(p, 3);
-        if (w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h != n - 4) return false;
+        uint64_t w = word(p, 2) & 0xffffff, h = word(p, 3), each = word(p, 2) >> 24 & kFloat ? 2 : 1;
+        if (w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h * each != n - 4) return false;
         break;
       }
       default: break;
@@ -236,7 +249,7 @@ class Resampler {
     SkMatrix local = SkMatrix::RectToRectOrIdentity(from, to), ctm = k.getTotalMatrix(), back;
     SkIRect area = ctm.mapRect(to).roundOut();
     SkPixmap px;
-    if (old_ && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
+    if (old_ && image_.colorType() != kRGBA_F16_SkColorType && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
       if (!area.intersect(k.getDeviceClipBounds())) return;
       if (sk_sp<SkImage> ready = sampled(px, SkMatrix::Concat(ctm, local), area, {0, 0}, kTopLeft_SkEncodedOrigin, blends_, false)) {
         back.preTranslate(float(area.left()), float(area.top()));
@@ -361,7 +374,7 @@ void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
   if (s.shadows() && is_image) return filtered(shadow_filter(false), s.blend);
   if (s.shadows()) {  // as cc's DrawLooper
     SkPaint below = paint;
-    below.setAlpha(paint.getAlpha());  // in 8 bits
+    if (!c.floats) below.setAlpha(paint.getAlpha());  // in 8 bits
     if (s.shadow_sigma > 0) below.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, s.shadow_sigma, false));
     below.setColorFilter(SkColorFilters::Blend(s.shadow, SkColorSpace::MakeSRGB(), SkBlendMode::kSrcIn));
     k.save();
@@ -394,9 +407,10 @@ void reset(Canvas &c) {
   k.clear(c.opaque ? SkColors::kBlack : SkColors::kTransparent);
   c.states.assign(1, State{});
 }
-std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
-  // Blink's limits.
-  if (w == 0 || h == 0 || w > 65535 || h > 65535 || uint64_t(w) * h > 16384ull * 16384) return nullptr;
+std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, uint32_t format) {
+  bool opaque = format & 1;
+  // Blink's limits, though half as many pixels when they take twice the memory.
+  if (w == 0 || h == 0 || w > 65535 || h > 65535 || uint64_t(w) * h * (format & kFloat ? 2 : 1) > 16384ull * 16384) return nullptr;
 #ifdef __APPLE__
   SkSurfaceProps props(0, kUnknown_SkPixelGeometry, 0.0f, 0.0f);
 #else
@@ -404,6 +418,7 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
 #endif
   auto c = std::make_shared<Canvas>();
   c->opaque = opaque;
+  c->floats = format & kFloat;
   // Chromium's canvases are in Skia's native order, which the older drawing code asks for. It rounds
   // otherwise than the raster pipeline. The archive for Linux is built with SK_R32_SHIFT=16, the one
   // for macOS is not, and the headers don't tell.
@@ -412,7 +427,7 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
 #else
   constexpr SkColorType kNative = kBGRA_8888_SkColorType;
 #endif
-  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kNative, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
+  c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), c->floats ? kRGBA_F16_SkColorType : kNative, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, space_of(format)), &props);
   return c->surface ? c : nullptr;
 }
 void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
@@ -439,7 +454,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       break;
     case kAlpha: s.alpha = number(p, 0); break;
     case kBlend: s.blend = kBlends[word(p, 0)]; break;
-    case kShadow: s.shadow = SkColor4f::FromColor(color_at(p, 0).toSkColor()); s.shadow_at = {number(p, 4), number(p, 5)}; s.shadow_sigma = number(p, 6); break;
+    case kShadow: s.shadow = c.floats ? color_at(p, 0) : SkColor4f::FromColor(color_at(p, 0).toSkColor()); s.shadow_at = {number(p, 4), number(p, 5)}; s.shadow_sigma = number(p, 6); break;
     case kSmoothing: s.smoothing = word(p, 0); break;
     case kClear: {
       SkPaint e;
@@ -505,7 +520,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
-      SkImageInfo info = SkImageInfo::Make(int(word(p, 2)), int(word(p, 3)), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+      SkImageInfo info = page_info(word(p, 2) & 0xffffff, word(p, 3), word(p, 2) >> 24);
       c.surface->writePixels(SkPixmap(info, p + 16, info.minRowBytes()), int32_t(word(p, 0)), int32_t(word(p, 1)));
       break;
     }
@@ -554,8 +569,8 @@ sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t id) {
 
 extern "C" {
 
-uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, int32_t opaque) {
-  auto c = blank(w, h, opaque != 0);
+uint32_t nt_sk_canvas_open(uint32_t w, uint32_t h, uint32_t format) {
+  auto c = blank(w, h, format);
   if (!c) return 0;
   reset(*c);
   return add(std::move(c));
@@ -589,13 +604,13 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
   nt_sk_canvas_close(id);
   return next;
 }
-int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t len) {
+int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t format, uint8_t *out, size_t len) {
   auto c = canvas_of(id);
-  if (!c || !c->surface || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * 4) return 0;
+  uint64_t each = format & kFloat ? 8 : 4;
+  if (!c || !c->surface || w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || len != uint64_t(w) * h * each) return 0;
   std::lock_guard l(c->lock);
   memset(out, 0, len);
-  SkImageInfo info = SkImageInfo::Make(int(w), int(h), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
-  c->surface->readPixels(info, out, w * 4, x, y);
+  c->surface->readPixels(page_info(w, h, format), out, w * each, x, y);
   return 1;
 }
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
@@ -611,6 +626,8 @@ size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *o
     SkJpegEncoder::Options o;
     o.fQuality = quality >= 0 && quality <= 1 ? int(quality * 100 + 0.5f) : 92;
     o.fAlphaOption = SkJpegEncoder::AlphaOption::kBlendOnBlack;
+    SkBitmap b;
+    if (c->floats && b.tryAllocPixels(px.info().makeColorType(kN32_SkColorType)) && px.readPixels(b.pixmap())) px = b.pixmap();
     done = SkJpegEncoder::Encode(&to, px, o);
   } else {
     SkPngEncoder::Options o;
