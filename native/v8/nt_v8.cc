@@ -3670,7 +3670,7 @@ void nt_v8_collect(nt_v8_rt *rt) {
   if (!rt->iso) return;
   v8::Isolate::Scope is(rt->iso);
   rt->iso->LowMemoryNotification();
-  rt->live = rt->cleaned = heap_size(rt);
+  rt->live = rt->cleaned = rt->unlittered = heap_size(rt);
 }
 // A collection takes as long as marking what is alive, so there has to be enough to gain. The one of
 // nt_v8_collect repeats that until nothing more is found, and drops what V8 had learned about the running code:
@@ -3871,14 +3871,17 @@ void nt_v8_quicken(nt_v8_rt *rt, uint32_t note) {
 
 // How much closed worlds may pile up while nobody waits. All isolates together keep to 8 MB, down to 1 MB
 // for each, so that a browser with many threads stays small. Less costs more time than it saves memory.
+static constexpr size_t kMuchLitter = 128 << 20;
 static size_t litter_limit() { return std::clamp((size_t(8) << 20) / std::max<size_t>(g_isolates, 1), size_t(1) << 20, size_t(4) << 20); }
-static bool has_grown(nt_v8_rt *rt, size_t most) { return heap_size(rt) >= rt->live + std::max(most, rt->live); }
 // V8 lets closed worlds pile up to some 50 MB. This collects them once the heap has grown by `most` or
-// doubled, whichever is more, which takes 1 to 3 ms with a few pages open.
+// doubled, whichever is more, which takes 1 to 3 ms with a few pages open. A large heap needs less than that,
+// kMuchLitter. It has grown since the last collection here: others keep the pages that were open then.
 static bool collect_worlds(nt_v8_rt *rt, size_t most) {
-  if (!rt->litter || !has_grown(rt, most)) return false;
+  if (!rt->litter) return false;
+  size_t now = heap_size(rt), grown = now > rt->unlittered ? now - rt->unlittered : 0;
+  if (grown < std::max(most, std::min(rt->unlittered, kMuchLitter))) return false;
   rt->iso->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
-  rt->live = heap_size(rt);
+  rt->live = rt->unlittered = heap_size(rt);
   rt->litter = false;
   return true;
 }

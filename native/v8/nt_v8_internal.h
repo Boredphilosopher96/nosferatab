@@ -451,7 +451,8 @@ struct nt_v8_rt {
   std::deque<Slot> slots;
   std::vector<uint32_t> free_slots;
   uint64_t roots = 0;
-  size_t live = 0;      // bytes in the heap after the last collection of closed worlds
+  size_t live = 0;      // bytes in the heap at the last collection that was started here
+  size_t unlittered = 0;  // the heap's size after the last collection of closed worlds
   size_t cleaned = 0;   // the heap's size after the last nt_v8_collect
   std::array<Key, 256> keys;  // names of properties that the host has read lately
   bool litter = false;  // a world was closed since
