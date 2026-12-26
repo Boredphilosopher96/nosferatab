@@ -107,14 +107,16 @@ priv fn Touched.trim(mut t: Touched, bound: u64) {
     t.nodes.truncate(kept)
 }
 
-/// The nodes from `bound` on are gone. New ones in their place get rows in the next update.
-pub fn Styles.cut(mut s: Styles, bound: u64) {
+/// The document has cut its nodes. New ones after its end get rows in the next update.
+pub fn Styles.cut(mut s: Styles, doc: nt.dom.Doc) {
+    let bound = doc.bound()
     if s.nodes.len() > bound { nt.base.resize(mut s.nodes, bound, HIDDEN) }
     if s.tracking.nodes.len() > bound { nt.base.resize(mut s.tracking.nodes, bound, CLEAN) }
     s.touched.nodes.retain({ n => n.at() < bound })
     s.touched.texts.retain({ n => n.at() < bound })
     s.touched.inserted.retain({ n => n.at() < bound })
     s.motion.cut(bound)
+    s.inline.cut(doc)
 }
 
 /// Per-node facts that only updates need, by node id.
@@ -222,10 +224,11 @@ priv const MAX_SIBLINGS: u32 = 256
 priv fn Tracking.mark_anchors(mut t: Tracking, doc: nt.dom.Doc, f: Features, n: nt.base.NodeId) {
     if f.anchors.is_empty() { return }
     let up = n
+    // Out of a shadow tree too, since `:host:has()` looks into it.
     while !up.is_none() && up != nt.dom.ROOT && t.nodes[nt.dom.ROOT.at()].marks & TREE == 0 {
         for a in f.anchors { if is_anchor(doc, a, up) { t.mark_reach(doc, f, up, any_reach(a.reach)) } }
         t.mark_anchors_before(doc, f, doc.node(up).prev)
-        up = doc.node(up).parent
+        up = doc.parent_or_host(up)
     }
 }
 
@@ -352,7 +355,7 @@ priv fn Styles.mark_changed(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms
     if s.engine.changed.some && !s.engine.changed.all {
         let n = nt.dom.ROOT
         while !n.is_none() {
-            if doc.kind(n) == .Element && s.engine.changed.has(doc, n, nt.css.tag_key(doc, names, n)) { s.tracking.mark(doc, n, SELF) }
+            if doc.kind(n) == .Element && (s.engine.changed.has(doc, n, nt.css.tag_key(doc, names, n)) || s.engine.changed.has_mixed(doc, names, n)) { s.tracking.mark(doc, n, SELF) }
             n = doc.next_linked(n, nt.dom.ROOT, false)
         }
     }
@@ -454,6 +457,7 @@ pub fn Styles.update(
     // The features may be others than last time.
     s.tracking.below = 0
     s.tracking.looks = doc.bound() * MAX_LOOKS
+    s.engine.counted = (nt.base.NodeId.none(), 0, 0)
     s.asked = .None
     let damage: Damage = .None
     if (doc.mode() == .Quirks) != s.engine.quirks { s.engine.set_quirks(doc.mode() == .Quirks, mut names) }
@@ -670,6 +674,11 @@ pub fn Styles.update(
         }
         damage = std.num.max(damage, s.walk(doc, names, states, mut ledger))
     }
+    if s.engine.uses_root_units && s.engine.env.root.is_none() {
+        // The first value with such a unit came after the root element.
+        s.tracking.mark(doc, nt.dom.ROOT, TREE)
+        damage = std.num.max(damage, s.walk(doc, names, states, mut ledger))
+    }
     s.settle_shapes(doc)
     if s.find_raised() {
         damage = .Rebuild
@@ -726,6 +735,7 @@ priv fn Styles.mark_children(
     s.tracking.mark_anchors(doc, f, parent)
     s.tracking.mark_anchors_before(doc, f, if known { prev } else { doc.node(parent).last })
     if doc.kind(parent) == .Element { s.tracking.mark_reach(doc, f, parent, f.of_pseudo(.Empty)) }
+    if s.engine.uses_siblings { s.tracking.mark_places(doc, f, doc.node(parent).first, true, REACH_SELF) }
     let p = f.places
     if !known {
         let reach = p.after_change | p.later | p.before_change | p.earlier
@@ -805,6 +815,7 @@ priv fn Styles.attr_changed(
         s.tracking.mark(doc, n, SELF)
     }
     if name == nt.base.names.PART || name == nt.base.names.EXPORTPARTS { s.tracking.mark(doc, n, TREE) }
+    if s.engine.queries_attrs { s.tracking.mark(doc, n, TREE) }
     if name == nt.base.names.OPEN && doc.is_html(n, nt.base.names.DETAILS) { s.tracking.mark(doc, n, SELF) }
     // `:lang()` and `:dir()` look at ancestors, and cells take hints from their table.
     if name == nt.base.names.LANG || name == nt.base.names.DIR { s.tracking.mark(doc, n, TREE) }
@@ -1025,7 +1036,7 @@ priv fn way_up(doc: nt.dom.Doc, n: nt.base.NodeId) -> Vec<nt.base.NodeId> {
     let up = n
     while !up.is_none() && up.at() < doc.bound() {
         out.push(up)
-        up = doc.parent_or_host(up)
+        up = doc.shown_in(up)
     }
     out
 }
@@ -1035,13 +1046,13 @@ priv fn Styles.mark_chain(mut s: Styles, doc: nt.dom.Doc, from: nt.base.NodeId, 
     if !lives(doc, from) { return }
     let n = from
     let top = nt.base.NodeId.none()
-    while !n.is_none() && n != nt.dom.ROOT && !(lives(doc, other) && doc.is_within_host(other, n)) {
+    while !n.is_none() && n != nt.dom.ROOT && !(lives(doc, other) && doc.is_shown_in(other, n)) {
         // A shadow root lies between a shadow tree and its host.
         if doc.kind(n) == .Element {
             s.tracking.mark_reach(doc, s.engine.features, n, Reach { bits: reach.bits & ~REACH_BELOW, below: reach.below })
             top = n
         }
-        n = doc.parent_or_host(n)
+        n = doc.shown_in(n)
     }
     // Below the highest one are the others and all that is below them.
     if reach.bits & REACH_BELOW != 0 && !top.is_none() { s.tracking.mark_reach(doc, s.engine.features, top, Reach { bits: REACH_BELOW, below: reach.below }) }
@@ -1111,13 +1122,15 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
             s.motion.only_time = false
             if line.style.is_some() { force |= TREE }
             let old_picker = s.picker_of(n)
-            let made = s.replace_pseudos(n, mut pseudos)
+            // Also a change that costs nothing, such as of the cursor.
+            let is_changed = new != old
+            let made = s.replace_pseudos(n, mut pseudos, mut is_changed)
             // What is in a picker inherits from it.
             if s.engine.has_base && doc.is_html(n, nt.base.names.SELECT) { force |= s.picker_changed(old, new, old_picker, s.picker_of(n)) }
             let most: Damage = if s.only_draws(doc, up.node) { .Paint } else { .Rebuild }
             // Text in a slot has the style of the slot, which can change without any damage.
             let slot_now = s.pseudo_of(n, .DetailsContent) ?? new
-            let is_changed = made != .None || new != old || slot_now != slot
+            is_changed = is_changed || made != .None || slot_now != slot
             if is_changed { s.note_drawn(doc, n) }
             if most == .Rebuild {
                 if is_changed { s.touched.nodes.push(n) }
@@ -1132,23 +1145,19 @@ priv fn Styles.walk(mut s: Styles, doc: nt.dom.Doc, names: nt.base.Atoms, states
                 if s.children_differ(old, new) { force |= SELF }
                 if s.containers_differ(old, new) { force |= TREE }
             }
-            if is_root {
-                let before = s.engine.root
-                s.engine.root = .Some(new)
-                s.engine.root_font = .None
-                if s.engine.uses_root_font && before is .Some(b) {
-                    let (x, y) = (s.style(b), s.style(new))
-                    if x.font != y.font || x.text != y.text || x.rare_inherited != y.rare_inherited {
-                        s.engine.forget()
-                        force |= TREE
-                    }
-                }
-            }
             if is_root && s.font_of(new).plain_size != s.engine.env.root_font_size {
                 // `rem` now means something else everywhere.
                 s.engine.env.root_font_size = s.font_of(new).plain_size
                 s.engine.forget()
                 force |= TREE
+            }
+            if is_root && s.engine.uses_root_units {
+                let units = s.units_of(new)
+                if s.engine.env.root != .Some(units) {
+                    s.engine.env.root = .Some(units)
+                    s.engine.forget()
+                    force |= TREE
+                }
             }
         }
         let display = s.box_of(new).display
@@ -1181,7 +1190,8 @@ priv fn Styles.hide_below(mut s: Styles, doc: nt.dom.Doc, top: nt.base.NodeId) {
         if s.nodes[n.at()] != HIDDEN {
             s.nodes[n.at()] = HIDDEN
             s.motion.cancel(n, .None)
-            let _damage = s.replace_pseudos(n, mut none)
+            let had_any = false
+            let _damage = s.replace_pseudos(n, mut none, mut had_any)
         }
         n = doc.flat_next_in(n, top)
     }
@@ -1359,8 +1369,9 @@ priv fn cost(prop: u16) -> Damage {
     }
 }
 
-/// Puts `list` in place of the generated boxes of `node`, and empties it.
-priv fn Styles.replace_pseudos(mut s: Styles, node: nt.base.NodeId, mut list: Vec<PseudoStyle>) -> Damage {
+/// Puts `list` in place of the generated boxes of `node`, and empties it. Sets `is_changed` when one of
+/// them has another style, which may cost nothing.
+priv fn Styles.replace_pseudos(mut s: Styles, node: nt.base.NodeId, mut list: Vec<PseudoStyle>, mut is_changed: bool) -> Damage {
     let from = lower_bound(s.pseudos.view_of(), node.raw)
     let count: u64 = 0
     while from + count < s.pseudos.len() && s.pseudos[from + count].node == node { count += 1 }
@@ -1374,7 +1385,10 @@ priv fn Styles.replace_pseudos(mut s: Styles, node: nt.base.NodeId, mut list: Ve
         damage = std.num.max(damage, s.difference(s.pseudos[from + i].style, list[i].style))
     }
     if same {
-        for i in 0..list.len() { s.pseudos[from + i].style = list[i].style }
+        for i in 0..list.len() {
+            is_changed = is_changed || s.pseudos[from + i].style != list[i].style
+            s.pseudos[from + i].style = list[i].style
+        }
         list.clear()
         return damage
     }
