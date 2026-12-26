@@ -1,0 +1,124 @@
+/// `nosferatab vault`: how a person stores what agents may use but never see.
+namespace nosferatab
+
+pub enum VaultArgs {
+    Add { name: str, origins: Vec<str>, user: str, path: str }
+    List
+    Remove { name: str }
+    Log
+}
+
+pub fn parse_vault_args(args: [str]) -> VaultArgs fails { BadArgs } {
+    if args.len() == 0 { fail BadArgs { message: "vault needs add, list, remove or log" } }
+    let named = args.len() >= 2 && !args[1].starts_with("--")
+    match args[0] {
+        "list" | "log" => {
+            if args.len() > 1 { fail BadArgs { message: "vault ${args[0]} takes no arguments" } }
+            if args[0] == "list" { .List } else { .Log }
+        }
+        "remove" => {
+            if !named || args.len() != 2 { fail BadArgs { message: "vault remove needs the name of a secret" } }
+            .Remove { name: args[1].clone() }
+        }
+        "add" => {
+            if !named { fail BadArgs { message: "vault add needs a name, such as okta" } }
+            let origins: Vec<str> = []
+            let user = ""
+            let path = ""
+            let i: u64 = 2
+            while i < args.len() {
+                if i + 1 == args.len() { fail BadArgs { message: "${args[i]} needs a value" } }
+                let value = args[i + 1].clone()
+                match args[i] {
+                    "--origin" => origins.push(move value)
+                    "--user" => { user = move value }
+                    "--path" => { path = move value }
+                    "--password" => { fail BadArgs { message: "a password in a command stays in the shell's history; leave it out, and you are asked for it" } }
+                    _ => { fail BadArgs { message: "unknown option: ${args[i]}" } }
+                }
+                i += 2
+            }
+            if origins.is_empty() { fail BadArgs { message: "vault add needs --origin, the address of the page that asks for the password" } }
+            .Add { name: args[1].clone(), origins: move origins, user: move user, path: move path }
+        }
+        _ => { fail BadArgs { message: "vault can add, list, remove and log, not ${args[0]}" } }
+    }
+}
+
+priv fn hidden(prompt: view str, optional: bool) -> str needs { nt.guard.Native } fails { DataError } {
+    try { nt.guard.ask_hidden(prompt)? } catch {
+        nt.guard.GuardError.None => {
+            if !optional { fail DataError { message: "nothing was typed, so nothing is saved" } }
+            ""
+        }
+        nt.guard.GuardError.Unsupported => { fail DataError { message: "a person has to type the password in a terminal; there is none here" } }
+        _ => { fail DataError { message: "stopped, nothing is saved" } }
+    }
+}
+
+pub fn run_vault(a: VaultArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, nt.guard.Native } {
+    let done: Result<str, DataError> = try vault_answer(a)
+    match move done {
+        .Ok(text) => {
+            let _ = try std.sys.Stdio.write_out(text)
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nosferatab: ${e.message}")
+            1
+        }
+    }
+}
+
+priv fn vault_answer(a: VaultArgs) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, nt.guard.Native } fails { DataError } {
+    let dir = data_dir()?
+    match a {
+        .List => {
+            let v = read_vault(dir, data_key(dir, false)?)?
+            let out = ""
+            for s in v.secrets {
+                let more = "${if s.code_key.is_empty() { "" } else { ", one-time codes" }}${if s.path.is_empty() { "" } else { ", only to ${s.path}" }}"
+                out.push("${s.name}  ${std.text.join(s.origins, " ")}  ${if s.user.is_empty() { "no user name" } else { s.user.clone() }}$more\n")
+            }
+            if out.is_empty() { "The vault is empty.\n" } else { out }
+        }
+        .Log => {
+            let out = ""
+            for u in read_uses(dir) { out.push("${std.time.format_rfc3339(std.time.Timestamp { ns: (u.at * 1_000_000.0).to_i64() })}  ${u.secret}  ${u.what}  ${u.place}\n") }
+            if out.is_empty() { "No secret was used yet.\n" } else { out }
+        }
+        .Remove { name } => {
+            let key = data_key(dir, false)?
+            let v = read_vault(dir, key)?
+            if !v.remove(name) { fail DataError { message: "there is no secret named $name" } }
+            write_vault(dir, key, v)?
+            "Removed $name.\n"
+        }
+        .Add { name, origins, user, path } => {
+            // Everything that can be wrong without the password is said before asking for it.
+            let s = nt.vault.Secret { name: name.clone(), origins: origins.clone(), user: user.clone(), password: "x", code_key: "", path: path.clone(), made: std.sys.Clock.wall().ns.to_f64() / 1_000_000.0 }
+            let trial = match read_known(dir)? { .Some(v) => v, .None => nt.vault.Vault.new() }
+            put(mut trial, s)?
+            s.password = hidden("Password for $name (not shown): ", false)?
+            s.code_key = hidden("Key for one-time codes, or Enter for none (not shown): ", true)?
+            let key = data_key(dir, true)?
+            let v = read_vault(dir, key)?
+            put(mut v, s)?
+            write_vault(dir, key, v)?
+            let at = v.secrets[v.secrets.len() - 1].origins.clone()
+            "Saved. Agents can use it as \"$name\" on ${std.text.join(at, " and ")} only.\n${key_note(dir)}\n"
+        }
+    }
+}
+
+/// The vault if there is a key already.
+priv fn read_known(dir: view str) -> Option<nt.vault.Vault> needs { std.sys.Env, std.sys.Fs, nt.guard.Native } fails { DataError } {
+    let sealed = std.sys.Fs.exists("$dir/${nt.vault.VAULT_FILE}") ?? false
+    if !sealed { return .None }
+    .Some(read_vault(dir, data_key(dir, false)?)?)
+}
+
+priv fn put(mut v: nt.vault.Vault, s: nt.vault.Secret) fails { DataError } {
+    let r: Result<(), nt.vault.BadSecret> = try v.add(s.clone())
+    if move r is .Err(b) { fail DataError { message: b.message() } }
+}

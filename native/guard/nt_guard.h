@@ -1,0 +1,55 @@
+/* Strings are UTF-8 with a length and no zero inside. */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define NT_GUARD_KEY_LEN 32
+
+enum {
+  NT_GUARD_OK = 0,
+  /* There is no key yet, or the person gave nothing. */
+  NT_GUARD_NONE = 1,
+  /* The person or the system said no. */
+  NT_GUARD_DENIED = 2,
+  /* The file can be read by others, or is no key. */
+  NT_GUARD_UNSAFE = 3,
+  /* This system has no such thing. */
+  NT_GUARD_UNSUPPORTED = 4,
+  NT_GUARD_FAILED = 5,
+};
+
+/* The 32 bytes that everything on disk is sealed with. `create` makes them if there are none. */
+int32_t nt_guard_key_file(const uint8_t *path, size_t path_len, int32_t create, uint8_t *out, size_t out_len);
+/* The same in the login Keychain, as a generic password that only this program may read unasked. */
+int32_t nt_guard_key_keychain(const uint8_t *account, size_t account_len, int32_t create, uint8_t *out, size_t out_len);
+
+/* Makes a folder that only its owner can open, or checks that it is one. */
+int32_t nt_guard_private_dir(const uint8_t *path, size_t path_len);
+
+/* Asks on the terminal itself, not on standard input, and shows nothing of what is typed. Writes the
+ * number of bytes to `len`. */
+int32_t nt_guard_prompt(const uint8_t *text, size_t text_len, uint8_t *out, size_t out_len, uint64_t *len);
+
+/* Starts this same program with other arguments, each ended by a zero. It gets one end of a socket as
+ * descriptor 3 and nothing else that is open here, besides standard error. Returns the other end, or -1. */
+int32_t nt_guard_pair(int32_t *a, int32_t *b);
+int32_t nt_guard_start(const uint8_t *args, size_t args_len, int32_t *pid);
+/* Waits for a process of nt_guard_start whose socket is closed. */
+void nt_guard_reap(int32_t pid);
+
+/* Sends as much as fits without waiting, or all of it with `wait`. Returns the number of bytes, or -1 when
+ * the other side is gone. */
+int64_t nt_guard_send(int32_t fd, const uint8_t *data, size_t len, int32_t wait);
+/* Takes what is there. Returns 0 when that is nothing yet, and -1 when the other side is gone. */
+int64_t nt_guard_receive(int32_t fd, uint8_t *out, size_t out_len);
+void nt_guard_close(int32_t fd);
+/* Waits until `a` or `b` can be read, or `a` written if `to_write`, or the time is over. Below 0 there is
+ * no `b`, and no end to the time. */
+void nt_guard_wait(int32_t a, int32_t b, int32_t to_write, int64_t timeout_ms);
+/* A descriptor that is readable while `a` or `b` is, or -1. */
+int32_t nt_guard_either(int32_t a, int32_t b);
+
+/* Keeps debuggers away, and memory out of crash files. Can't be undone. */
+void nt_guard_harden(void);
+/* Overwrites memory in a way that a compiler can't leave out. */
+void nt_guard_wipe(uint8_t *data, size_t len);
