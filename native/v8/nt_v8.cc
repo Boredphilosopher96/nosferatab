@@ -2981,6 +2981,11 @@ static void close_world(nt_v8_rt *rt, uint32_t id) {
     if (f->world == w) nt_die("a world was closed inside one of its host calls");
   nt_inspector_world(rt, w, false);
   drop_values(rt, w);
+  // Its functions can still run, for example when V8 finishes a promise of theirs.
+  if (rt->last_world == w) {
+    rt->last_world = nullptr;
+    rt->last_context.Reset();
+  }
   // Scripts of another world may still hold functions of this one. They then find no host.
   w->context.Get(rt->iso)->SetAlignedPointerInEmbedderData(kWorldSlot, nullptr, kTag);
   for (uint32_t &at : w->nodes) {
