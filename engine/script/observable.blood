@@ -1,0 +1,490 @@
+/// `Observable`, `Subscriber` and `EventTarget.when`, which load when a script first names them. After the
+/// algorithms of https://wicg.github.io/observable/, as Blink's core/dom/observable.cc has them.
+namespace nt.script
+
+const OBSERVABLE_SETUP: str = r#"inside => {
+  const key = {}, { apply, defineProperty, ownKeys } = Reflect, { trunc } = Math;
+  const { AbortController, AbortSignal, reportError, TypeError, RangeError, Promise, String } = globalThis;
+  const listen = EventTarget.prototype.addEventListener, unlisten = EventTarget.prototype.removeEventListener;
+  const then = Promise.prototype.then, any = AbortSignal.any.bind(AbortSignal);
+  const read = name => { const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, name); return s => apply(get, s, []); };
+  const isAborted = read('aborted'), reasonOf = read('reason');
+  const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
+
+  // Runs `f` when the signal is aborted, before listeners of the page.
+  const once = { once: true, capture: true };
+  const onAbort = (signal, f) => { apply(listen, signal, ['abort', f, once]); };
+  const offAbort = (signal, f) => { apply(unlisten, signal, ['abort', f, once]); };
+  // Calls a function of the page and reports what it throws.
+  const invoke = (f, ...args) => { try { apply(f, undefined, args); } catch (e) { reportError(e); } };
+
+  // Conversions of Web IDL
+  const failed = (method, why) => new TypeError(`Failed to execute '${method}' on 'Observable': ${why}`);
+  const needs = (method, args, count = 1) => {
+    if (args.length < count) throw failed(method, `${count} argument${count > 1 ? 's' : ''} required, but only ${args.length} present.`);
+  };
+  const callable = (method, f, at = 1) => {
+    if (typeof f !== 'function') throw failed(method, `parameter ${at} is not of type 'Function'.`);
+    return f;
+  };
+  const dictionary = (method, d, type) => {
+    if (d !== undefined && !isObject(d) && d !== null) throw failed(method, `The provided value is not of type '${type}'.`);
+    return d ?? {};
+  };
+  const signalOf = (method, options) => {
+    const { signal } = dictionary(method, options, 'SubscribeOptions');
+    if (signal === undefined) return undefined;
+    try { isAborted(signal); } catch { throw failed(method, "Failed to read the 'signal' property from 'SubscribeOptions': Failed to convert value to 'AbortSignal'."); }
+    return signal;
+  };
+  const members = (method, d, type, names) => {
+    const out = {};
+    for (const name of names) {
+      const f = d[name];
+      if (f === undefined) continue;
+      if (typeof f !== 'function') throw failed(method, `Failed to read the '${name}' property from '${type}': The given value is not a function.`);
+      out[name] = f;
+    }
+    return out;
+  };
+  const whole = v => {
+    v = trunc(+v);
+    if (v !== v || v === Infinity || v === -Infinity) return 0;
+    v %= 2 ** 64;
+    return v < 0 ? v + 2 ** 64 : v + 0;
+  };
+
+  class Subscriber {
+    #controller = new AbortController(); #isActive = true; #teardowns = []; #observers = [];
+    constructor(secret) { if (secret !== key) throw new TypeError("Failed to construct 'Subscriber': Illegal constructor"); }
+    static join(s, observer, signal) {
+      s.#observers.push(observer);
+      if (!signal) return;
+      const leave = () => {
+        const at = s.#observers.indexOf(observer);
+        if (at >= 0) s.#observers.splice(at, 1);
+        if (!s.#observers.length) s.#close([reasonOf(signal)]);
+      };
+      if (isAborted(signal)) leave();
+      else {
+        onAbort(signal, leave);
+        // A subscription that ends by itself needs no more from the signal.
+        s.#teardowns.unshift({ own: () => offAbort(signal, leave) });
+      }
+    }
+    static isOpen(s) { return s.#isActive; }
+    #close(reason) {
+      if (!this.#isActive) return;
+      this.#isActive = false;
+      this.#controller.abort(...reason);
+      for (let f; f = this.#teardowns.pop();) typeof f === 'function' ? invoke(f) : f.own();
+    }
+    next(value) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'next' on 'Subscriber': 1 argument required, but only 0 present.");
+      if (!this.#isActive) return;
+      for (const o of [...this.#observers]) o.next(value);
+    }
+    error(error) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'error' on 'Subscriber': 1 argument required, but only 0 present.");
+      if (!this.#isActive) return void reportError(error);
+      this.#close([error]);
+      for (const o of [...this.#observers]) o.error(error);
+    }
+    complete() {
+      if (!this.#isActive) return;
+      this.#close([]);
+      for (const o of [...this.#observers]) o.complete();
+    }
+    addTeardown(teardown) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'addTeardown' on 'Subscriber': 1 argument required, but only 0 present.");
+      if (typeof teardown !== 'function') throw new TypeError("Failed to execute 'addTeardown' on 'Subscriber': parameter 1 is not of type 'Function'.");
+      if (this.#isActive) this.#teardowns.push(teardown); else invoke(teardown);
+    }
+    get active() { return this.#isActive; }
+    get signal() { return this.#controller.signal; }
+  }
+  const { join, isOpen } = Subscriber;
+  delete Subscriber.join;
+  delete Subscriber.isOpen;
+  // The page can change the prototype.
+  const { next: next_, error: error_, complete: complete_, addTeardown } = Subscriber.prototype;
+  const next = (s, v) => apply(next_, s, [v]), error = (s, e) => apply(error_, s, [e]), complete = s => apply(complete_, s, []);
+  const signal_ = Object.getOwnPropertyDescriptor(Subscriber.prototype, 'signal').get;
+  const own = s => apply(signal_, s, []);
+
+  let start;
+  class Observable {
+    #callback; #current = null;
+    constructor(callback) {
+      if (!arguments.length) throw new TypeError("Failed to construct 'Observable': 1 argument required, but only 0 present.");
+      if (typeof callback !== 'function') throw new TypeError("Failed to construct 'Observable': parameter 1 is not of type 'Function'.");
+      this.#callback = callback;
+    }
+    static {
+      // Subscribes with an observer that has all three functions, none of which throws.
+      start = (o, observer, signal) => {
+        const open = o.#current?.deref();
+        if (open && isOpen(open)) return join(open, observer, signal);
+        const s = new Subscriber(key);
+        o.#current = new WeakRef(s);
+        join(s, observer, signal);
+        try { apply(o.#callback, undefined, [s]); } catch (e) { error(s, e); }
+      };
+    }
+    static is(o) { return isObject(o) && #callback in o; }
+    subscribe(observer = {}, options = {}) {
+      this.#callback;
+      const f = typeof observer === 'function' ? { next: observer }
+        : members('subscribe', dictionary('subscribe', observer, 'SubscriptionObserver'), 'SubscriptionObserver', ['complete', 'error', 'next']);
+      const signal = signalOf('subscribe', options);
+      start(this, {
+        next(v) { if (f.next) invoke(f.next, v); },
+        error(e) { if (f.error) invoke(f.error, e); else reportError(e); },
+        complete() { if (f.complete) invoke(f.complete); },
+      }, signal);
+    }
+    static from(value) { needs('from', arguments); return convert('from', value); }
+    takeUntil(value) {
+      needs('takeUntil', arguments);
+      const notifier = convert('takeUntil', value);
+      return derive(this, s => {
+        const end = () => complete(s);
+        start(notifier, { next: end, error: end, complete() {} }, own(s));
+        return isOpen(s) && pass(s);
+      });
+    }
+    map(mapper) {
+      needs('map', arguments);
+      callable('map', mapper);
+      return derive(this, s => {
+        let index = 0;
+        return pass(s, v => {
+          try { v = mapper(v, index++); } catch (e) { return error(s, e); }
+          next(s, v);
+        });
+      });
+    }
+    filter(predicate) {
+      needs('filter', arguments);
+      callable('filter', predicate);
+      return derive(this, s => {
+        let index = 0;
+        return pass(s, v => {
+          let isIn;
+          try { isIn = predicate(v, index++); } catch (e) { return error(s, e); }
+          if (isIn) next(s, v);
+        });
+      });
+    }
+    take(amount) {
+      needs('take', arguments);
+      const count = whole(amount);
+      return derive(this, s => {
+        let left = count;
+        if (!left) return void complete(s);
+        return pass(s, v => {
+          next(s, v);
+          if (!--left) complete(s);
+        });
+      });
+    }
+    drop(amount) {
+      needs('drop', arguments);
+      const count = whole(amount);
+      return derive(this, s => {
+        let left = count;
+        return pass(s, v => { if (left) left--; else next(s, v); });
+      });
+    }
+    flatMap(mapper) {
+      needs('flatMap', arguments);
+      callable('flatMap', mapper);
+      return derive(this, s => {
+        const queue = [];
+        let index = 0, isBusy = false, isOver = false;
+        const run = v => {
+          let inner;
+          try { inner = convert('flatMap', mapper(v, index++)); } catch (e) { return error(s, e); }
+          start(inner, pass(s, undefined, () => {
+            if (queue.length) return run(queue.shift());
+            isBusy = false;
+            if (isOver) complete(s);
+          }), own(s));
+        };
+        return pass(s, v => {
+          if (isBusy) return void queue.push(v);
+          isBusy = true;
+          run(v);
+        }, () => {
+          isOver = true;
+          if (!isBusy && !queue.length) complete(s);
+        });
+      });
+    }
+    switchMap(mapper) {
+      needs('switchMap', arguments);
+      callable('switchMap', mapper);
+      return derive(this, s => {
+        let index = 0, isOver = false, controller = null;
+        return pass(s, v => {
+          controller?.abort();
+          const mine = controller = new AbortController();
+          let inner;
+          try { inner = convert('switchMap', mapper(v, index++)); } catch (e) { return error(s, e); }
+          start(inner, pass(s, undefined, () => {
+            if (controller === mine) controller = null;
+            if (isOver && !controller) complete(s);
+          }), any([mine.signal, own(s)]));
+        }, () => {
+          isOver = true;
+          if (!controller) complete(s);
+        });
+      });
+    }
+    inspect(inspectorUnion = {}) {
+      const f = typeof inspectorUnion === 'function' ? { next: inspectorUnion }
+        : members('inspect', dictionary('inspect', inspectorUnion, 'ObservableInspector'), 'ObservableInspector', ['abort', 'complete', 'error', 'next', 'subscribe']);
+      return derive(this, s => {
+        const signal = own(s), aborted = () => invoke(f.abort, reasonOf(signal));
+        const calm = () => { if (f.abort) offAbort(signal, aborted); };
+        // Answers whether the subscription goes on.
+        const tell = (name, ...args) => {
+          if (!f[name]) return true;
+          try { apply(f[name], undefined, args); } catch (e) { calm(); error(s, e); return false; }
+          return true;
+        };
+        if (!tell('subscribe')) return undefined;
+        if (f.abort) { if (isAborted(signal)) aborted(); else onAbort(signal, aborted); }
+        return {
+          next(v) { if (tell('next', v)) next(s, v); },
+          error(e) { calm(); if (tell('error', e)) error(s, e); },
+          complete() { calm(); if (tell('complete')) complete(s); },
+        };
+      });
+    }
+    catch(callback) {
+      needs('catch', arguments);
+      callable('catch', callback);
+      return derive(this, s => ({ ...pass(s), error(e) {
+        let inner;
+        try { inner = convert('catch', callback(e)); } catch (e) { return error(s, e); }
+        start(inner, pass(s), own(s));
+      } }));
+    }
+    finally(callback) {
+      needs('finally', arguments);
+      callable('finally', callback);
+      return derive(this, s => {
+        apply(addTeardown, s, [callback]);
+        return pass(s);
+      });
+    }
+    #end(method, options, make) {
+      const signal = signalOf(method, options);
+      return new Promise((resolve, reject) => {
+        // `toArray` and `last` never leave by themselves: they subscribe with the signal of the page.
+        const controller = new AbortController(), isWhole = method === 'toArray' || method === 'last';
+        const all = !signal ? controller.signal : isWhole ? signal : any([controller.signal, signal]);
+        if (isAborted(all)) return reject(reasonOf(all));
+        onAbort(all, () => reject(reasonOf(all)));
+        // Settles the promise and leaves the source.
+        const stop = v => { resolve(v); controller.abort(); };
+        const fail = e => { reject(e); controller.abort(e); };
+        start(this, { error: reject, ...make(resolve, reject, stop, fail) }, all);
+      });
+    }
+    toArray(options = {}) {
+      const list = [];
+      return ending(() => this.#end('toArray', options, resolve => ({ next(v) { list.push(v); }, complete() { resolve(list); } })));
+    }
+    forEach(callback, options = {}) {
+      return ending(() => {
+        needs('forEach', arguments);
+        callable('forEach', callback);
+        let index = 0;
+        return this.#end('forEach', options, (resolve, reject, stop, fail) => ({
+          next(v) { try { callback(v, index++); } catch (e) { fail(e); } },
+          complete() { resolve(); },
+        }));
+      });
+    }
+    #search(method, args, predicate, options, wanted, answer, otherwise) {
+      return ending(() => {
+        needs(method, args);
+        callable(method, predicate);
+        let index = 0;
+        return this.#end(method, options, (resolve, reject, stop, fail) => ({
+          next(v) {
+            let is;
+            try { is = predicate(v, index++); } catch (e) { return fail(e); }
+            if (!is === !wanted) stop(answer(v));
+          },
+          complete() { resolve(otherwise); },
+        }));
+      });
+    }
+    every(predicate, options = {}) { return this.#search('every', arguments, predicate, options, false, () => false, true); }
+    some(predicate, options = {}) { return this.#search('some', arguments, predicate, options, true, () => true, false); }
+    find(predicate, options = {}) { return this.#search('find', arguments, predicate, options, true, v => v, undefined); }
+    first(options = {}) {
+      return ending(() => this.#end('first', options, (resolve, reject, stop) => ({
+        next: stop, complete() { reject(new RangeError('No values in Observable')); },
+      })));
+    }
+    last(options = {}) {
+      let has = false, last;
+      return ending(() => this.#end('last', options, (resolve, reject) => ({
+        next(v) { has = true; last = v; },
+        complete() { if (has) resolve(last); else reject(new RangeError('No values in Observable')); },
+      })));
+    }
+    reduce(reducer, initialValue = undefined, options = {}) {
+      return ending(() => {
+        needs('reduce', arguments);
+        callable('reduce', reducer);
+        let index = 0, has = initialValue !== undefined, sum = initialValue;
+        return this.#end('reduce', options, (resolve, reject, stop, fail) => ({
+          next(v) {
+            if (!has) { has = true; sum = v; index++; return; }
+            try { sum = reducer(sum, v, index++); } catch (e) { fail(e); }
+          },
+          complete() { if (has) resolve(sum); else reject(new TypeError('Reduce of empty array with no initial value')); },
+        }));
+      });
+    }
+  }
+  const { is } = Observable;
+  delete Observable.is;
+
+  // What throws before a promise is there rejects it, as Web IDL says.
+  const ending = f => { try { return f(); } catch (e) { return Promise.reject(e); } };
+  // Hands everything on, but for what the caller takes itself.
+  const pass = (s, onNext = v => next(s, v), onComplete = () => complete(s)) => ({ next: onNext, error(e) { error(s, e); }, complete: onComplete });
+  // An observable that subscribes to `source` with the observer that `make` answers with, if any.
+  const derive = (source, make) => {
+    if (!is(source)) throw new TypeError('Illegal invocation');
+    return new Observable(s => {
+      const observer = make(s);
+      if (observer) start(source, observer, own(s));
+    });
+  };
+
+  const method = (value, symbol) => {
+    const f = value[symbol];
+    if (f === undefined || f === null) return undefined;
+    if (typeof f !== 'function') throw new TypeError(`${String(symbol)} is not a function`);
+    return f;
+  };
+  const iteratorOf = (value, symbol) => {
+    const f = method(value, symbol);
+    if (!f) {
+      if (symbol === Symbol.asyncIterator && method(value, Symbol.iterator)) return settled(iteratorOf(value, Symbol.iterator));
+      throw new TypeError('The object no longer has an iterator method');
+    }
+    const iterator = apply(f, value, []);
+    if (!isObject(iterator)) throw new TypeError('Result of the iterator method is not an object');
+    return { iterator, next: iterator.next };
+  };
+  // An async iterator over a sync one, whose values can be promises.
+  const settled = record => {
+    const wait = r => apply(then, Promise.resolve(r.value), [value => ({ value, done: r.done })]);
+    return { iterator: { return: v => {
+      const f = method(record.iterator, 'return');
+      return f ? wait(apply(f, record.iterator, [v])) : { value: v, done: true };
+    } }, next: () => wait(step(record)) };
+  };
+  const step = ({ iterator, next }) => {
+    const result = apply(next, iterator, []);
+    return result;
+  };
+  const convert = (name, value) => {
+    if (is(value)) return value;
+    if (!isObject(value)) throw failed(name, 'Cannot convert value to an Observable. Value must be an object.');
+    if (method(value, Symbol.asyncIterator)) return new Observable(s => {
+      const signal = own(s);
+      if (isAborted(signal)) return;
+      let record, isDone = false;
+      try { record = iteratorOf(value, Symbol.asyncIterator); } catch (e) { return error(s, e); }
+      if (isAborted(signal)) return;
+      const fail = e => { isDone = true; error(s, e); };
+      onAbort(signal, () => {
+        if (isDone) return;
+        let f;
+        try {
+          f = method(record.iterator, 'return');
+          if (!f) return;
+          const answer = apply(f, record.iterator, [reasonOf(signal)]);
+          if (!isObject(answer)) throw new TypeError('Expected return() to answer with an Object');
+        } catch (e) { Promise.reject(e); }
+      });
+      const go = () => {
+        if (isAborted(signal)) return;
+        let promise;
+        try { promise = Promise.resolve(step(record)); } catch (e) { promise = Promise.reject(e); }
+        apply(then, promise, [result => {
+          if (!isObject(result)) return fail(new TypeError('Expected next() Promise to resolve to an Object'));
+          let v;
+          try {
+            if (result.done) { isDone = true; return complete(s); }
+            v = result.value;
+          } catch (e) { return fail(e); }
+          next(s, v);
+          go();
+        }, fail]);
+      };
+      go();
+    });
+    if (method(value, Symbol.iterator)) return new Observable(s => {
+      const signal = own(s);
+      if (isAborted(signal)) return;
+      let record, isDone = false;
+      try { record = iteratorOf(value, Symbol.iterator); } catch (e) { return error(s, e); }
+      if (isAborted(signal)) return;
+      onAbort(signal, () => {
+        if (isDone) return;
+        isDone = true;
+        const f = method(record.iterator, 'return');
+        if (f && !isObject(apply(f, record.iterator, [reasonOf(signal)]))) throw new TypeError('Expected return() to answer with an Object');
+      });
+      while (!isAborted(signal)) {
+        let v;
+        try {
+          const result = step(record);
+          if (!isObject(result)) throw new TypeError(`Iterator result ${String(result)} is not an object`);
+          if (result.done) { isDone = true; return complete(s); }
+          v = result.value;
+        } catch (e) { isDone = true; return error(s, e); }
+        next(s, v);
+      }
+    });
+    if (value instanceof Promise) return new Observable(s => {
+      apply(then, value, [v => { next(s, v); complete(s); }, e => error(s, e)]);
+    });
+    throw failed(name, 'Cannot convert value to an Observable. Input value must be an Observable, async iterable, iterable, or Promise.');
+  };
+
+  const { when } = { when(type, options = {}) {
+    const target = this ?? globalThis;
+    apply(listen, target, ['', null]);
+    if (!arguments.length) throw new TypeError("Failed to execute 'when' on 'EventTarget': 1 argument required, but only 0 present.");
+    type = String(type);
+    if (options !== null && !isObject(options)) throw new TypeError("Failed to execute 'when' on 'EventTarget': The provided value is not of type 'ObservableEventListenerOptions'.");
+    const { capture = false, passive } = options ?? {};
+    return new Observable(s => {
+      const how = { capture: !!capture, signal: own(s) };
+      if (passive !== undefined) how.passive = !!passive;
+      if (!isAborted(how.signal)) apply(listen, target, [type, e => next(s, e), how]);
+    });
+  } };
+  const put = (holder, name, value, enumerable) => defineProperty(holder, name, { value, writable: true, configurable: true, enumerable });
+  put(EventTarget.prototype, 'when', when, true);
+  for (const type of [Subscriber, Observable]) {
+    for (const holder of [type, type.prototype]) for (const name of ownKeys(holder)) {
+      if (['constructor', 'prototype', 'name', 'length'].includes(name)) continue;
+      defineProperty(holder, name, { ...Object.getOwnPropertyDescriptor(holder, name), enumerable: true });
+    }
+    defineProperty(type.prototype, Symbol.toStringTag, { value: type.name, configurable: true });
+    put(globalThis, type.name, type, false);
+  }
+  defineProperty(Subscriber, 'length', { value: 0, configurable: true });
+}"#

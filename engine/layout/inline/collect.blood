@@ -169,10 +169,14 @@ priv fn Paragraphs.unpack(p: Paragraphs, r: Packed, looks: Looks, glyphs: [nt.te
     s.find_places(looks, glyphs)
 }
 
-/// Moves the rows together once more than half of the lists is waste.
+/// Shifts the rows together once more than half of the lists is waste.
 priv fn Paragraphs.tidy(mut p: Paragraphs) {
     let size = p.text.len() + p.items.len() + p.origins.len() + p.runs.len() + p.clusters.len() + p.breaks.len()
-    if p.waste < 65536 || p.waste * 2 < size { return }
+    if p.waste >= 65536 && p.waste * 2 >= size { p.pack_tightly() }
+}
+
+priv fn Paragraphs.pack_tightly(mut p: Paragraphs) {
+    if p.waste == 0 { return }
     let old = std.mem.replace(mut p, Paragraphs.new())
     for box in 0..old.by_box.len() {
         let row = old.by_box[box]
@@ -303,14 +307,25 @@ priv fn is_decorated(input: Input, block: BoxId) -> bool {
     false
 }
 
-/// Walks the container's content in tree order. Ports InlineNode::CollectInlines.
 priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs { nt.text.Shaper } {
-    let root = w.inlines.looks.find(input.styles, mut w.text, input.boxes.get(container).style)
-    let rtl = w.inlines.looks.at(root).rtl
     let spare = w.inlines.paragraphs.spare.pop() ?? Prepared.empty()
+    let p = gather(mut w.inlines, mut w.text, mut w.ledger, input, container, mut spare)
+    let rtl = w.inlines.looks.at(w.inlines.looks.find(input.styles, mut w.text, input.boxes.get(container).style)).rtl
+    let done = prepare(move p, move spare, w.inlines.looks, rtl, mut w.text, mut w.inlines.paragraphs.shaped, mut w.glyphs)
+    // Boxes stand in the text too, but need no font.
+    if done.runs.is_empty() && !done.p.text.trim().is_empty() && done.p.items.any({ i => i.kind == .Text }) { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
+    done
+}
+
+/// Walks the container's content in tree order. Ports InlineNode::CollectInlines. Uses the memory of
+/// `spare`.
+priv fn gather(
+    mut s: InlineState, mut fonts: nt.text.Text, mut ledger: nt.base.Ledger, input: Input, container: BoxId, mut spare: Prepared
+) -> Paragraph needs { nt.text.Shaper } {
+    let root = s.looks.find(input.styles, mut fonts, input.boxes.get(container).style)
     let b = ItemsBuilder.reusing(std.mem.take(mut spare.p.items), std.mem.take(mut spare.p.origins))
     let at = input.boxes.get(container).first
-    let around = std.mem.take(mut w.inlines.paragraphs.around)
+    let around = std.mem.take(mut s.paragraphs.around)
     around.clear()
     around.push(Around { look: root, style: input.boxes.get(container).style, item: NO_OPEN, decorated: is_decorated(input, container) })
     // Of an anonymous block, the block around it decides, as Blink hands `unicode-bidi` on.
@@ -320,7 +335,7 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
     b.enter_bidi(marks, container, root)
     while !at.is_none() {
         let row = input.boxes.get(at)
-        let look = w.inlines.looks.find(input.styles, mut w.text, row.style)
+        let look = s.looks.find(input.styles, mut fonts, row.style)
         let mark = InlineKind.Atomic
         if row.has(FLOATING) { mark = .Float }
         else if row.has(OUTSIDE_MARKER) { mark = .Ignored }
@@ -337,9 +352,9 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
         match mark {
             .Text => {
                 b.start_at(input.boxes.text_start(row))
-                if w.inlines.looks.at(look).transform == .Capitalize { b.follow(character_before(input, at)) }
+                if s.looks.at(look).transform == .Capitalize { b.follow(character_before(input, at)) }
                 let first = b.count()
-                b.text(input.text(row), w.inlines.looks, at, look)
+                b.text(input.text(row), s.looks, at, look)
                 if around[around.len() - 1].decorated { b.mark_decorated(first) }
                 if row.kind == .Symbol { b.mark_symbol() }
             }
@@ -359,20 +374,20 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
                     let marks = bidi_marks(input.styles, row.style)
                     b.enter_bidi(marks, at, look)
                     let up = around[around.len() - 1]
-                    if up.item != NO_OPEN && needs_box(input.styles, w.inlines.looks.at(up.look), w.inlines.looks.at(look), row.style) {
+                    if up.item != NO_OPEN && needs_box(input.styles, s.looks.at(up.look), s.looks.at(look), row.style) {
                         b.mark_boxed(up.item)
                     }
                     item = b.count()
                     b.open(at, look)
                     // Blink gives these a box so that they can be hit. Ports CanBeHitTestTargetPseudoNodeStyle.
                     if row.pseudo is .Before | .After | .FirstLetter { b.mark_boxed(item) }
-                } else { w.ledger.note(.Layout, .Visual, "layout.inline.depth", row.node) }
+                } else { ledger.note(.Layout, .Visual, "layout.inline.depth", row.node) }
                 around.push(Around { look, style: row.style, item, decorated: around[around.len() - 1].decorated || has_decoration(input.styles, row.style) })
                 if !row.first.is_none() {
                     at = row.first
                     continue
                 }
-                end_inline(mut b, w.inlines.looks, input.styles, mut around, at)
+                end_inline(mut b, s.looks, input.styles, mut around, at)
             }
             _ => {
                 b.mark_boxed(around[around.len() - 1].item)
@@ -381,15 +396,12 @@ priv fn collect(mut w: Work, input: Input, container: BoxId) -> Prepared needs {
         }
         while !at.is_none() && input.boxes.get(at).next.is_none() {
             at = input.boxes.get(at).parent
-            if at == container { at = BoxId.none() } else { end_inline(mut b, w.inlines.looks, input.styles, mut around, at) }
+            if at == container { at = BoxId.none() } else { end_inline(mut b, s.looks, input.styles, mut around, at) }
         }
         if !at.is_none() { at = input.boxes.get(at).next }
     }
-    w.inlines.paragraphs.around = move around
-    // Boxes stand in the text too, but need no font.
-    let done = prepare(b.finish(marks, container, root), move spare, w.inlines.looks, rtl, mut w.text, mut w.inlines.paragraphs.shaped, mut w.glyphs)
-    if done.runs.is_empty() && !done.p.text.trim().is_empty() && done.p.items.any({ i => i.kind == .Text }) { w.ledger.note(.Text, .Visual, "text.no-font", input.boxes.get(container).node) }
-    done
+    s.paragraphs.around = move around
+    b.finish(marks, container, root)
 }
 
 /// What stands around an element in the bidi algorithm: up to two characters before it and as many
@@ -444,4 +456,47 @@ priv fn end_inline(mut b: ItemsBuilder, looks: Looks, styles: nt.style.Styles, m
     if a.item != NO_OPEN { b.mark_empty(a.item, looks) }
     b.close(box, a.look)
     b.exit_bidi(bidi_marks(styles, a.style), box, a.look)
+}
+
+/// Paragraphs whose block wasn't laid out to its end go to the others.
+fn Work.keep_open(mut w: Work) {
+    while !w.inlines.paragraphs.open.is_empty() {
+        let box = w.inlines.paragraphs.open[0].0
+        if w.inlines.paragraphs.take_open(box) is .Some(s) { w.keep_paragraph(box, move s) }
+    }
+}
+
+/// Notes the pieces of texts that wait for the next layout. See compact.blood.
+fn Paragraphs.use_pieces(mut p: Paragraphs, mut pieces: Shifts) {
+    // Only rows that a box still points to, so that the others can go.
+    let shorts: Vec<Short> = []
+    for row in mut p.by_box {
+        if !is_short(row) { continue }
+        let s = p.shorts[(row & ~SHORT).to_u64()]
+        if s.piece != NO_PIECE_YET { pieces.use(s.piece) }
+        row = shorts.len().to_u32() | SHORT
+        shorts.push(s)
+    }
+    p.shorts = move shorts
+}
+
+fn Paragraphs.use_glyphs(mut p: Paragraphs, mut glyphs: Shifts) {
+    p.pack_tightly()
+    for r in p.runs { glyphs.use_range(r.first_glyph, r.glyph_count) }
+}
+
+fn Paragraphs.move_rows(mut p: Paragraphs, pieces: Shifts, glyphs: Shifts) {
+    for s in mut p.shorts { if s.piece != NO_PIECE_YET { s.piece = pieces.of(s.piece) } }
+    for r in mut p.runs { r.first_glyph = glyphs.start(r.first_glyph, r.glyph_count) }
+}
+
+fn Paragraphs.settle(mut p: Paragraphs) {
+    nt.base.settle(mut p.rows)
+    nt.base.settle(mut p.by_box)
+    nt.base.settle(mut p.items)
+    nt.base.settle(mut p.origins)
+    nt.base.settle(mut p.runs)
+    nt.base.settle(mut p.clusters)
+    nt.base.settle(mut p.breaks)
+    nt.base.settle(mut p.shorts)
 }

@@ -47,6 +47,8 @@ priv fn match_state(m: Matcher, s: Simple, n: nt.base.NodeId) -> bool {
             (node.name == nt.base.names.DETAILS || node.name == nt.base.names.DIALOG) && has_attr(m, n, nt.base.names.OPEN)
         }
         .PopoverOpen => f & POPOVER_OPEN != 0
+        .InterestSource => f & INTEREST_SOURCE != 0
+        .InterestTarget => f & INTEREST_TARGET != 0
         .Modal => f & (MODAL | FULLSCREEN) != 0
         .Fullscreen => f & FULLSCREEN != 0
         .Defined => !html || !m.names.text(node.name).contains("-") || node.flags & nt.dom.CUSTOM != 0
@@ -60,8 +62,10 @@ priv fn match_state(m: Matcher, s: Simple, n: nt.base.NodeId) -> bool {
         .Paused => is_media(m, n) && f & PLAYING == 0
         .Muted => is_media(m, n) && has_attr(m, n, nt.base.names.MUTED)
         .Internal => {
-            let want = m.names.text(s.name)
-            if want == "-internal-list-box" { is_list_box(m, n) } else { want == "-internal-is-html" }
+            if s.name == nt.base.names.INTERNAL_LIST_BOX { return is_list_box(m, n) }
+            if s.name == nt.base.names.INTERNAL_DIALOG_IN_TOP_LAYER { return f & MODAL != 0 && m.states.is_on_top(n) || m.states.is_leaving(n) }
+            if s.name == nt.base.names.INTERNAL_POPOVER_IN_TOP_LAYER { return f & POPOVER_OPEN != 0 && m.states.is_on_top(n) || m.states.is_leaving(n) }
+            s.name == nt.base.names.INTERNAL_IS_HTML
         }
         // Shadow hosts, scrollbars, view transitions and captions, none of which exist yet.
         _ => false
@@ -101,8 +105,18 @@ priv fn is_list_box(m: Matcher, n: nt.base.NodeId) -> bool {
 @derive(Copy, Eq)
 priv enum Verdict { Unasked, Valid, Invalid }
 
-/// Whether `inner` is `n` or below it.
-priv fn holds(m: Matcher, n: nt.base.NodeId, inner: nt.base.NodeId) -> bool { !inner.is_none() && m.doc.is_within_host(inner, n) }
+/// Whether `inner` is in `n` or in a shadow tree of it, not counting what is above the page as part of
+/// what it is written in. UserActionElementTraversal::Next in Blink.
+priv fn holds(m: Matcher, n: nt.base.NodeId, inner: nt.base.NodeId) -> bool {
+    if inner.is_none() || !m.doc.is_within_host(inner, n) { return false }
+    if m.states.on_top.is_empty() { return true }
+    let at = inner
+    while at != n {
+        if m.states.is_on_top(at) { return false }
+        at = m.doc.parent_or_host(at)
+    }
+    true
+}
 priv fn has_attr(m: Matcher, n: nt.base.NodeId, name: nt.base.Atom) -> bool { m.doc.attr(n, name).is_some() }
 priv fn is_html(m: Matcher, n: nt.base.NodeId, name: nt.base.Atom) -> bool {
     let node = m.doc.node(n)
@@ -307,15 +321,33 @@ priv fn range_state(m: Matcher, n: nt.base.NodeId) -> Verdict {
 priv fn match_lang(m: Matcher, n: nt.base.NodeId, want: nt.base.Atom) -> bool {
     let at = n
     while !at.is_none() {
-        if m.doc.attr(at, nt.base.names.LANG) is .Some(v) {
-            let have: [u8] = v
-            let range: [u8] = m.names.text(want)
-            if have.len() < range.len() || range.len() == 0 { return false }
-            return same_bytes(have[0..range.len()], range, true) && (have.len() == range.len() || have[range.len()] == '-')
-        }
+        let have = xml_lang(m, at) ?? m.doc.attr(at, nt.base.names.LANG)
+        if have is .Some(v) { return lang_matches(v, m.names.text(want)) }
         at = parent_element(m, at)
     }
     false
+}
+
+/// `xml:lang`, which counts before `lang`.
+priv fn xml_lang(m: Matcher, n: nt.base.NodeId) -> Option<Option<view str>> {
+    if !m.doc.is_xml(n) { return .None }
+    let name = m.doc.attr_in(m.names, n, nt.dom.XML_URI, "lang")
+    if m.doc.attr(n, name) is .Some(v) { .Some(.Some(v)) } else { .None }
+}
+
+priv fn lang_matches(have: [u8], range: [u8]) -> bool {
+    // `:lang("")` asks for elements without a language.
+    if range.len() == 0 { return have.len() == 0 }
+    if have.len() < range.len() || !same_bytes(have[0..range.len()], range, true) { return false }
+    if have.len() == range.len() { return true }
+    if have[range.len()] != '-' { return false }
+    // No part of a language tag has more than 8 characters.
+    let run: u64 = 0
+    for c in have {
+        run = if c == '-' { 0 } else { run + 1 }
+        if run > 8 { return false }
+    }
+    true
 }
 
 priv fn is_rtl(m: Matcher, n: nt.base.NodeId) -> bool {
@@ -325,7 +357,11 @@ priv fn is_rtl(m: Matcher, n: nt.base.NodeId) -> bool {
             .Ltr => { return false }
             .Rtl => { return true }
             .Auto => { return text_is_rtl(m.doc, at) }
-            .Inherit => { at = parent_element(m, at) }
+            .Inherit => {
+                // Telephone numbers go from left to right.
+                if m.doc.input_type(at) == .Some(.Tel) { return false }
+                at = parent_element(m, at)
+            }
         }
     }
     false
@@ -349,6 +385,13 @@ pub fn dir_of(doc: nt.dom.Doc, n: nt.base.NodeId) -> Dir {
 /// Whether the text below `top` starts right to left: Blink's ResolveAutoDirectionality. Elements with
 /// a direction of their own don't count.
 pub fn text_is_rtl(doc: nt.dom.Doc, top: nt.base.NodeId) -> bool {
+    if doc.is_html(top, nt.base.names.TEXTAREA) || doc.input_type(top) is .Some(t) && (t is .Text | .Search | .Tel | .Url | .Email | .Password | .Submit | .Reset | .Button | .Hidden) {
+        for c in doc.value_of(top).chars() {
+            if runs_rtl(c) { return true }
+            if runs_ltr(c) { return false }
+        }
+        return false
+    }
     let at = doc.next_in(top, top)
     while !at.is_none() {
         let n = doc.node(at)

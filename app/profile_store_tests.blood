@@ -1,0 +1,112 @@
+/// What pages store, kept in a profile: real JavaScript, a keeper behind a real socket, and real files.
+namespace nosferatab
+
+priv const APP: str = "https://shop.example/app"
+priv const KEEP_RECORD: str = "new Promise(r => { const q = indexedDB.open('d', 1); q.onupgradeneeded = () => q.result.createObjectStore('s'); q.onsuccess = () => { const t = q.result.transaction('s', 'readwrite'); t.objectStore('s').put(VALUE, 'k'); t.oncomplete = () => r('put') } })"
+priv const READ_RECORD: str = "new Promise(r => { const q = indexedDB.open('d', 1); q.onupgradeneeded = () => q.transaction.abort(); q.onerror = () => r('no database'); q.onsuccess = () => { q.result.transaction('s').objectStore('s').get('k').onsuccess = e => r(e.target.result.byteLength ?? e.target.result) } })"
+
+/// Starts a browser with the profile in `data`, runs a script at each address, and ends the browser. `during`
+/// happens in another browser before this one saves. Answers the values, then the warnings.
+priv fn visit(s: Scripting, data: view str, steps: [(str, str)], during: [(str, str)]) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, std.tasks.Tasks, nt.guard.Native, nt.v8.Native } fails { nt.guard.GuardError, DataError, nt.vault.Refusal, nt.proto.Failure }
+{
+    provide { nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.capture.VideoEncoder.Plain } {
+        let (near, far) = nt.guard.Line.pair()?
+        let files = ProfileFiles.open(data, Vec.filled<u8>(32, 5), "acme")?
+        let keeping = Keeping.new(far, nt.vault.Keeper.new(nt.vault.Vault.new(), [])?, .Some(move files), data.to_owned())
+        let k = std.hot.box_new(KeepingSlot { keeping: Box.new(move keeping) })
+        let page = KeptRef.open(near)
+        let out: Vec<str> = []
+        provide { nt.v8.V8(s.runtime), PagesNet(wire(), k, wire()) } {
+            provide { WithKeeper(page, 0, -1) } {
+                let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: true, events: false, logs: false })
+                b.open_profile()?
+                for (url, source) in steps {
+                    let opened = told(mut b, .Open { url: url.clone(), until: .Load, timeout_ms: 1000 })
+                    out.push(if opened == "ok" { told(mut b, .Evaluate { source: source.clone() }) } else { move opened })
+                }
+                if !during.is_empty() { for x in visit(s, data, during, [])? { out.push(x.clone()) } }
+                b.close()
+                for w in b.take_warnings() { out.push(w.clone()) }
+            }
+        }
+        page.close()
+        let _ = std.hot.try_box_drop<KeepingSlot>(k)
+        far.close()
+        out
+    }
+}
+
+/// The files of origins, by name.
+priv fn stored_files(data: view str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ["$data/profiles/acme/${f.name}" for f in std.sys.Fs.list("$data/profiles/acme")? if f.name != "cookies" && f.name != "lock"]
+    out.sort()
+    out
+}
+
+priv fn step(source: view str) -> (str, str) { (APP, source.to_owned()) }
+
+test "what an origin stored is there again before its first script, and its file says nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.guard.Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-stored")?
+        defer dir.close_quiet()
+        let data = dir.join("data")?
+        nt.guard.private_dir(data)?
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        let first = visit(s, data, [step("localStorage.token = 'secret-1'; early"), step(KEEP_RECORD.replace("VALUE", "'record-1'")), step("localStorage.more = '2'; early")], [])?
+        // It is brought once, so the third page finds what the first one left and nobody saved yet.
+        assert first == ["\"none\"", "\"put\"", "\"secret-1\""]
+        let files = stored_files(data)?
+        assert files.len() == 1
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(files[0])?)
+        assert !files[0].contains("shop") && !text.contains("secret") && !text.contains("record") && !text.contains("shop")
+
+        let elsewhere = ("https://login.example/plain", "localStorage.length + ' ' + (localStorage.own = 'x')")
+        let second = visit(s, data, [elsewhere.clone(), step("early + localStorage.more"), step(READ_RECORD), elsewhere], [])?
+        assert second == ["\"0 x\"", "\"secret-12\"", "\"record-1\"", "\"1 x\""]
+        assert stored_files(data)?.len() == 2
+        s.close()
+    }
+}
+
+test "two browsers with one profile keep each other's items and databases" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.guard.Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-both")?
+        defer dir.close_quiet()
+        let data = dir.join("data")?
+        nt.guard.private_dir(data)?
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        let _ = visit(s, data, [step("localStorage.old = '0'")], [])?
+        // The second one ends first, so the first finds another file than it began with.
+        let got = visit(s, data, [step("localStorage.mine = '1'"), step(KEEP_RECORD.replace("VALUE", "'one'").replace("'d'", "'other'"))], [step("localStorage.theirs = '2'; delete localStorage.old"), step(KEEP_RECORD.replace("VALUE", "'two'"))])?
+        assert got.len() == 4
+        let last = visit(s, data, [step("Object.keys(localStorage).sort().join()"), step(READ_RECORD), step(READ_RECORD.replace("'d'", "'other'"))], [])?
+        assert last == ["\"mine,theirs\"", "\"two\"", "\"one\""]
+        s.close()
+    }
+}
+
+test "a part that can't be read or is too large leaves its file alone and says so once" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.guard.Native } {
+        let dir = std.r#test.TempDir.with_prefix("nt-damaged")?
+        defer dir.close_quiet()
+        let data = dir.join("data")?
+        nt.guard.private_dir(data)?
+        let s = provide { nt.net.Fetcher.None } { Scripting.open() }
+        let _ = visit(s, data, [step("localStorage.token = 'a'")], [])?
+        let large = visit(s, data, [step(KEEP_RECORD.replace("VALUE", "new Uint8Array(61 << 20)")), step("localStorage.token = 'b'"), step("early")], [])?
+        assert large.len() == 4 && large[3].contains("what https://shop.example stores") && large[3].contains("larger than 60 MB")
+        assert visit(s, data, [step("early")], [])? == ["\"a\""]
+
+        let file = stored_files(data)?[0].clone()
+        let bytes = std.sys.Fs.read(file)?
+        bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1
+        std.sys.Fs.write(file, bytes)?
+        let got = visit(s, data, [step("early"), step("localStorage.token = 'c'"), step("early"), ("https://login.example/plain", "localStorage.fine = 'yes'")], [])?
+        assert got[..4] == ["\"none\"", "\"c\"", "\"c\"", "\"yes\""] && got.len() == 5
+        assert got[4].contains("what https://shop.example stores") && got[4].contains("damaged")
+        assert std.sys.Fs.read(file)? == bytes
+        assert visit(s, data, [("https://login.example/plain", "localStorage.fine")], [])? == ["\"yes\""]
+        s.close()
+    }
+}
