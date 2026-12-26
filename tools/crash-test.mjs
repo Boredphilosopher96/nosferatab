@@ -63,6 +63,18 @@ for (let i = 0; i < Number(times); i++) {
 }
 assert.equal((await evaluate(neighbor, 'kept + 1')).result.result.value, 42)
 if (inCall) assert.equal((await evaluate(neighbor, "document.body.setAttribute('x', 'y'); document.body.getAttribute('x')")).result.result.value, 'y')
+if (inCall) {
+  // A worker has a thread and a runtime of its own. Its page only hears of the end.
+  const WORKER = "onmessage = () => postMessage('still here'); try { URL.createObjectURL(new Blob([], { type: 'crash/in-this-call' })) } catch {}"
+  const heard = await ask('Runtime.evaluate', { awaitPromise: true, returnByValue: true, expression: `new Promise((done) => {
+    const w = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(WORKER)}])))
+    w.onerror = (e) => { e.preventDefault(); done(e.message) }
+    w.onmessage = (e) => done(e.data)
+    w.postMessage(0)
+  })` }, neighbor)
+  assert.match(heard.result.result.value, /The worker crashed/)
+  assert.equal((await evaluate(neighbor, 'kept + 1')).result.result.value, 42)
+}
 isEnding = true
 ask('Browser.close')
 assert.equal(await ended, 0)
