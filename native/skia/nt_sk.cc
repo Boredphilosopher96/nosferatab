@@ -2,6 +2,7 @@
 #include "nt_sk_canvas.h"
 #include "nt_sk_image.h"
 
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -206,6 +207,7 @@ struct MovedFonts {
   std::unordered_map<std::string, uint32_t> known;  // the key starts with the number of the base
   std::unordered_map<uint32_t, Made> made;
   uint64_t now = 0;
+  std::atomic<uint32_t> drops{0};  // changes when fonts go
 };
 MovedFonts &moved_fonts() { static auto *m = new MovedFonts; return *m; }
 // Moving a font along its axes makes a new typeface each time, but equal positions must give equal numbers.
@@ -225,10 +227,12 @@ constexpr size_t kMostMoved = 256;
 std::shared_ptr<const Font> font_of(uint32_t id) {
   thread_local uint32_t last = 0;
   thread_local std::shared_ptr<const Font> last_font;
-  if (id && id == last) return last_font;
+  thread_local uint32_t last_drops = 0;
+  MovedFonts &all = moved_fonts();
+  uint32_t drops = all.drops.load(std::memory_order_acquire);
+  if (id && id == last && drops == last_drops) return last_font;
   auto f = fonts().get(id);
   if (!f || f->face) return f;
-  MovedFonts &all = moved_fonts();
   std::shared_ptr<const Font> r;
   {
     std::lock_guard l(all.lock);
@@ -254,6 +258,7 @@ std::shared_ptr<const Font> font_of(uint32_t id) {
   }
   last = id;
   last_font = r;
+  last_drops = drops;
   return r;
 }
 // The same font, drawn bolder or slanted.
@@ -1151,6 +1156,7 @@ void nt_sk_font_drop(uint32_t font) {
     });
   }
   fonts().drop(gone);
+  moved_fonts().drops.fetch_add(1, std::memory_order_release);
   if (purge) SkGraphics::PurgeFontCache();
 }
 int32_t nt_sk_font_lives(uint32_t font) { return fonts().get(font) != nullptr; }
