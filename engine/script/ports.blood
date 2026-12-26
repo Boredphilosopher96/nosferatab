@@ -1,0 +1,188 @@
+/// What pages and workers use to talk to each other: channels, inboxes and the messages in them.
+/// None of it belongs to a thread or to a JavaScript runtime, so a worker can move to a thread of
+/// its own without a change here. After Blink's core/messaging/message_port.cc.
+namespace nt.script
+
+/// A structured clone with the ports that move along with it.
+pub struct Message { pub packet: Packet, pub ports: Vec<ChannelEnd> }
+
+/// Which object of a host a letter is for.
+@derive(Copy, Eq, Show)
+pub enum Receiver {
+    Port { id: u32 }
+    /// A `Worker` object, on the side that made it.
+    Worker { id: u32 }
+    /// The global scope of a worker.
+    Scope
+}
+
+/// News from another host. Each is a task of the event loop.
+pub enum Letter {
+    /// A message waits at the receiver's end of a channel.
+    Message { to: Receiver }
+    /// Nobody can send to the receiver any more. Comes behind the last message.
+    Closed { to: Receiver }
+    /// A worker did not handle an error.
+    Failed { worker: u32, failure: Failure }
+    /// The script of a worker could not be loaded.
+    Missing { worker: u32 }
+    /// For agents: what went wrong in a worker, handled or not, and what it asked for in vain.
+    Trouble { problem: Problem }
+    Gaps { gaps: Vec<nt.base.Gap> }
+}
+
+/// Where a host gets its letters.
+@derive(Copy, Eq, Show)
+pub struct Inbox { pub raw: u64 }
+
+priv struct InboxSlot { letters: Vec<Letter> }
+
+priv const INBOX_KEY: std.hot.BoxKey<InboxSlot> = std.hot.box_key<InboxSlot>()
+
+pub fn Inbox.open() -> Inbox { Inbox { raw: std.hot.box_new_shared(InboxSlot { letters: [] }) } }
+/// Letters that come later are lost.
+pub fn Inbox.close(b: Inbox) { let _ = with_shared(b.raw, INBOX_KEY, { mut s => s.letters.clear() }); let _ = std.hot.try_box_drop<InboxSlot>(b.raw) }
+pub fn Inbox.put(b: Inbox, move letter: Letter) {
+    let slot = Option.Some(move letter)
+    let _ = with_shared(b.raw, INBOX_KEY) { mut s =>
+        if std.mem.replace(mut slot, .None) is .Some(l) { s.letters.push(l) }
+    }
+}
+pub fn Inbox.is_empty(b: Inbox) -> bool { with_shared(b.raw, INBOX_KEY, { mut s => s.letters.is_empty() }) ?? true }
+pub fn Inbox.take(b: Inbox) -> Vec<Letter> { with_shared(b.raw, INBOX_KEY, { mut s => std.mem.take(mut s.letters) }) ?? [] }
+
+/// One of the two ends of a channel. Whoever has it can post to the other end. It ends with
+/// [[ChannelEnd.close]].
+@derive(Copy, Eq, Show)
+pub struct ChannelEnd { pub raw: u64, pub side: u32 }
+
+priv struct EndState {
+    /// Messages for this end that nobody has read. They stay when the end moves to another host.
+    queue: std.VecDeque<Message>
+    /// The host that has the end, or `None` while it is on its way.
+    owner: Option<(Inbox, Receiver)>
+    is_started: bool
+    is_closed: bool
+}
+
+priv struct ChannelSlot { ends: Vec<EndState> }
+
+priv const CHANNEL_KEY: std.hot.BoxKey<ChannelSlot> = std.hot.box_key<ChannelSlot>()
+
+/// Lends what is in a box that threads share. Another thread holds it for a few instructions at
+/// most, so waiting means trying again. `None` when it is gone. `f` must not open the same box.
+priv fn with_shared<T: std.Storable + ?Discard, R>(raw: u64, key: std.hot.BoxKey<T>, f: (mut T) -> R from { f }) -> Option<R> {
+    while true {
+        match std.hot.try_box_ticket<T>(raw, key) {
+            .Claimed(ticket) => {
+                let (lease, slot) = std.hot.box_open(move ticket)
+                let r = f(mut slot)
+                std.hot.box_restore(move lease, move slot)
+                return .Some(r)
+            }
+            .Busy => {}
+            .Invalid => { return .None }
+        }
+    }
+    .None
+}
+
+priv fn EndState.new() -> EndState { EndState { queue: std.VecDeque.new(), owner: .None, is_started: false, is_closed: false } }
+
+/// A new channel.
+pub fn ChannelEnd.pair() -> (ChannelEnd, ChannelEnd) {
+    let raw = std.hot.box_new_shared(ChannelSlot { ends: [EndState.new(), EndState.new()] })
+    (ChannelEnd { raw, side: 0 }, ChannelEnd { raw, side: 1 })
+}
+
+/// Gives the end to an object of a host. It gets no letters before [[ChannelEnd.start]].
+pub fn ChannelEnd.attach(e: ChannelEnd, inbox: Inbox, to: Receiver) {
+    let _ = with_shared(e.raw, CHANNEL_KEY) { mut c =>
+        c.ends[e.side.to_u64()].owner = .Some((inbox, to))
+        c.ends[e.side.to_u64()].is_started = false
+    }
+}
+
+/// Takes the end away from its host, to send it to another.
+pub fn ChannelEnd.detach(e: ChannelEnd) {
+    let _ = with_shared(e.raw, CHANNEL_KEY) { mut c =>
+        c.ends[e.side.to_u64()].owner = .None
+        c.ends[e.side.to_u64()].is_started = false
+    }
+}
+
+/// From now on every message comes with a letter. Answers how many wait already, whose letters the
+/// caller queues itself, and whether the other end is closed.
+pub fn ChannelEnd.start(e: ChannelEnd) -> (u64, bool) {
+    with_shared(e.raw, CHANNEL_KEY) { mut c =>
+        if c.ends[e.side.to_u64()].is_started { return (0u64, false) }
+        c.ends[e.side.to_u64()].is_started = true
+        (c.ends[e.side.to_u64()].queue.len(), c.ends[(1 - e.side).to_u64()].is_closed)
+    } ?? (0, false)
+}
+
+pub enum Posted {
+    /// It waits until the other end is started.
+    Waiting
+    /// The caller tells the receiver.
+    Tell { inbox: Inbox, to: Receiver }
+    /// The other end is closed. The caller drops the message.
+    Refused { message: Message }
+}
+
+/// Puts a message at the other end.
+pub fn ChannelEnd.post(e: ChannelEnd, move message: Message) -> Posted {
+    let slot = Option.Some(move message)
+    let answer = with_shared(e.raw, CHANNEL_KEY) { mut c =>
+        let other = (1 - e.side).to_u64()
+        if c.ends[other].is_closed { return Posted.Waiting }
+        if std.mem.replace(mut slot, .None) is .Some(m) { c.ends[other].queue.push_back(m) }
+        if c.ends[other].is_started && c.ends[other].owner is .Some((inbox, to)) { Posted.Tell { inbox, to } } else { Posted.Waiting }
+    }
+    if slot is .Some(m) { return .Refused { message: m } }
+    answer ?? .Waiting
+}
+
+/// The oldest message at this end.
+pub fn ChannelEnd.next(e: ChannelEnd) -> Option<Message> {
+    with_shared(e.raw, CHANNEL_KEY, { mut c => c.ends[e.side.to_u64()].queue.pop_front() }) ?? .None
+}
+
+/// Ends this side for good. Messages that it sent before still arrive. Adds those it did not read to
+/// `unread`, for the caller to drop, and answers whom to tell.
+pub fn ChannelEnd.close(e: ChannelEnd, mut unread: Vec<Message>) -> Option<(Inbox, Receiver)> {
+    let left: Vec<Message> = []
+    let answer = with_shared(e.raw, CHANNEL_KEY) { mut c =>
+        let at = e.side.to_u64()
+        if c.ends[at].is_closed { return (Option.None<(Inbox, Receiver)>, false) }
+        c.ends[at].is_closed = true
+        c.ends[at].owner = .None
+        while c.ends[at].queue.pop_front() is .Some(m) { left.push(m) }
+        let other = 1 - at
+        (if c.ends[other].is_started { c.ends[other].owner } else { Option.None }, c.ends[other].is_closed)
+    }
+    for m in move left { unread.push(m) }
+    let .Some((owner, is_last)) = answer else { return .None }
+    if is_last { let _ = std.hot.try_box_drop<ChannelSlot>(e.raw) }
+    owner
+}
+
+/// Drops messages that no one will read, and closes the ports in them.
+pub fn drop_messages(h: Host, move messages: Vec<Message>) needs { Js } {
+    let all = move messages
+    while (try all.pop()).ok() is .Some(m) {
+        Js.drop_packet(m.packet)
+        for e in m.ports { if e.close(mut all) is .Some((inbox, to)) { tell(h, inbox, .Closed { to }) } }
+    }
+}
+
+/// Whether another host sent something that this one has not looked at.
+pub fn has_letters(h: Host) -> bool {
+    match h.with_web({ mut w => w.inbox }) { .Some(b) => !b.is_empty(), .None => false }
+}
+
+/// Sends a letter. One for the host itself goes straight into its queue, among the other work that
+/// the running script caused.
+pub fn tell(h: Host, inbox: Inbox, move letter: Letter) {
+    if h.with_web({ mut w => w.inbox == inbox }) == .Some(true) { queue(h, .Web { job: .Letter { letter } }) } else { inbox.put(letter) }
+}
