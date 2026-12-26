@@ -101,6 +101,63 @@ test "contexts share a runtime, and one can close" {
     }
 }
 
+/// What stands between `before` and the next quote.
+priv fn quoted_after(lines: Vec<str>, before: view str) -> str {
+    for l in lines {
+        if l.contains(before) {
+            let from = (l.find(before) ?? 0) + before.len()
+            let end = from
+            while end < l.len() && l.byte(end) != '"' { end += 1 }
+            return l[from..end].clone()
+        }
+    }
+    ""
+}
+
+test "objects of a session name nodes, and errors reach the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: "/", hosts: s.hosts, virtual_time: false, events: true })
+            send(mut b, 1, .Create)
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":1,\"method\":\"Runtime.enable\",\"params\":{}}" })
+            send(mut b, 1, .Navigate { url: "data:text/html,<style>div{position:absolute;left:10px;top:20px;width:30px;height:40px}</style><div id=d>x</div><script>setTimeout(() => { throw new Error('boom') })</script>", referrer: "" })
+            let seen = run_all(mut b)
+            assert has(seen, "Runtime.exceptionThrown")
+            assert has(seen, "Error: boom")
+            assert !has(seen, "\"timestamp\":0,")
+
+            let _ = b.take_replies()
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"d\"}}" })
+            let got = run_all(mut b)
+            assert has(got, "\"subtype\":\"node\"")
+            let id = quoted_after(got, "\"objectId\":\"")
+            let _ = b.take_replies()
+            send(mut b, 1, .Boxes { target: .Object { session: 5, id: id.clone() } })
+            send(mut b, 1, .Describe { target: .Object { session: 5, id: id.clone() } })
+            send(mut b, 1, .Boxes { target: .Object { session: 6, id: id.clone() } })
+            send(mut b, 1, .World { name: "tools" })
+            send(mut b, 1, .Wrap { target: .Object { session: 5, id: id.clone() }, session: 5, world: "tools", group: "g" })
+            let _ = run_all(mut b)
+            let r = b.take_replies()
+            assert r[0].answer == .Boxes { boxes: [nt.proto.Box { x: 10.0, y: 20.0, w: 30.0, h: 40.0 }] }
+            assert r[1].answer is .Node { node: n } && n.name == "DIV" && n.attributes == ["id", "d"] && n.children == 1
+            assert r[2].answer is .Failed { .. }
+            assert r[4].answer is .Object { json: made } && made.contains("\"subtype\":\"node\"") && !made.contains(id)
+
+            // The node is gone with its document, and the old name finds nothing.
+            send(mut b, 1, .Navigate { url: "data:text/html,<p>", referrer: "" })
+            send(mut b, 1, .Boxes { target: .Object { session: 5, id: id.clone() } })
+            let _ = run_all(mut b)
+            let after = b.take_replies()
+            assert after[1].answer is .Failed { .. }
+            b.close()
+            assert s.runtime.roots() == 0
+        }
+        s.close()
+    }
+}
+
 priv fn reply_of(mut b: nt.driver.Browser, move command: nt.proto.Command) -> nt.proto.Answer
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
 {
@@ -187,6 +244,54 @@ test "scripts see what an agent clicks and types" {
     }
 }
 
+test "pages and keys share a clipboard that outlives the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        let dir = std.r#test.TempDir.with_prefix("nt-clip")?
+        let wrote = try std.sys.write_text("${dir.path()}/a.html", """
+            <input id=a value="hello world"><script>
+            const a = document.querySelector('input'), log = [];
+            const run = async () => {
+                a.focus(); document.execCommand('selectAll');
+                log.push(document.execCommand('copy'), await navigator.clipboard.readText());
+                a.addEventListener('copy', e => { e.clipboardData.setData('Text', 'mine'); log.push(String(e.clipboardData.types), e.isTrusted); e.preventDefault() }, { once: true });
+                log.push(document.execCommand('copy'), await navigator.clipboard.readText());
+                const d = new DataTransfer(); d.setData('text/html', '<b>');
+                const e = new ClipboardEvent('paste', { clipboardData: d });
+                log.push(e.clipboardData === d, d.getData('text/html'), new ClipboardEvent('x').clipboardData, d.files.length);
+                log.push(document.execCommand('insertText', false, 'new'), a.value, document.execCommand('undo'), a.value, document.execCommand('paste'));
+                await navigator.clipboard.writeText('kept');
+                window.said = log.join();
+            };
+            run().catch(e => window.said = log.join() + e);
+            </script>
+            """)
+        let wrote_too = try std.sys.write_text("${dir.path()}/b.html", "<input>")
+        assert wrote.is_ok() && wrote_too.is_ok()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path().clone(), hosts: s.hosts, virtual_time: true, events: true, logs: false })
+            send(mut b, 1, .Open { url: "a.html", until: .Load, timeout_ms: 1000 })
+            let _ = answer(mut b)
+            let _ = b.take_events()
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"window.said\"}}" })
+            let said = std.text.join(run_all(mut b), " ")
+            assert said.contains("true,hello world,text/plain,true,true,mine,true,<b>,,0,true,new,true,hello world,false")
+            send(mut b, 1, .Open { url: "b.html", until: .Load, timeout_ms: 1000 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Click { target: .Selector { css: "input" }, button: .Left, count: 1 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Press { key: "Meta+v" })
+            let _ = answer(mut b)
+            let _ = b.take_events()
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":3,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.querySelector('input').value\"}}" })
+            assert std.text.join(run_all(mut b), " ").contains("kept")
+            b.close()
+        }
+        dir.close()?
+        s.close()
+    }
+}
+
 priv fn outline_of(mut b: nt.driver.Browser) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder, nt.net.Fetcher }
 {
@@ -251,6 +356,42 @@ test "a recording in virtual time shows each step when the page saw it" {
                 assert last.answer is .Video { seconds, frames, .. } && frames >= 11 && frames <= 13 && seconds >= 1.0 && seconds < 1.5
                 b.close()
             }
+        }
+        dir.close()?
+        s.close()
+    }
+}
+
+test "scrolling tells observers what comes into view" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nt.v8.Native, HostSymbol, nt.text.Shaper.Boxes, nt.paint.Raster.Plain, nt.net.Fetcher.None, nt.capture.VideoEncoder.Plain } {
+        let s = Scripting.open()
+        let dir = std.r#test.TempDir.with_prefix("nt-seen")?
+        let wrote = try std.sys.write_text("${dir.path()}/a.html", """
+            <body style="margin: 0"><div style="height: 2000px"></div><button style="display: block; height: 100px">x</button><div style="height: 2000px"></div><script>
+            const b = document.querySelector('button'), log = [];
+            new IntersectionObserver(l => l.forEach(e => log.push(e.isIntersecting, e.boundingClientRect.y + scrollY, e.rootBounds.y))).observe(b);
+            b.onclick = () => {
+                const r = document.createRange(); r.selectNode(b);
+                log.push(scrollY > 1000, r.getBoundingClientRect().y === b.getBoundingClientRect().y);
+            };
+            </script>
+            """)
+        assert wrote.is_ok()
+        provide { nt.v8.V8(s.runtime) } {
+            let b = nt.driver.Browser.new(nt.driver.Options { cwd: dir.path().clone(), hosts: s.hosts, virtual_time: true, events: true, logs: false })
+            send(mut b, 1, .Open { url: "a.html", until: .Load, timeout_ms: 1000 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Advance { ms: 100.0 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Click { target: .Selector { css: "button" }, button: .Left, count: 1 })
+            let _ = answer(mut b)
+            send(mut b, 1, .Advance { ms: 100.0 })
+            let _ = answer(mut b)
+            let _ = b.take_events()
+            send(mut b, 1, .Inspect { session: 5, message: "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"log.join()\"}}" })
+            let said = std.text.join(run_all(mut b), " ")
+            assert said.contains("false,2000,0,") && said.contains("true,2000,0") && said.contains("true,true")
+            b.close()
         }
         dir.close()?
         s.close()
