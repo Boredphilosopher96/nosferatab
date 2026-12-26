@@ -1,0 +1,170 @@
+/// Scrolling until a text shows. A virtual table has only the rows that show in the document, so a row
+/// further down can't be looked up. It has to be scrolled to, and each step gives the page time to draw.
+namespace nt.driver
+
+/// Page time in which scripts draw what a step brought up: two frames.
+priv const STEP_MS: u32 = 34
+/// Page time at the end, in which lists that grow load more.
+priv const END_MS: u32 = 1000
+/// Time on the clock for all of it.
+priv const SEEK_NS: u64 = 20_000_000_000
+/// A gap in the text of this part of what shows is where rows are missing, and not a margin.
+priv const GAP: f64 = 0.5
+
+/// How far a [[nt.proto.Command.Seek]] got.
+priv struct Seek {
+    page: u32
+    node: nt.base.NodeRef
+    name: str
+    /// Where it was at first.
+    start: i32
+    /// Has been at the end, and goes on from the top.
+    wrapped: bool
+    /// Has waited at the end.
+    waited: bool
+    steps: u32
+}
+
+/// Looks for the text, and scrolls on when it isn't there. `is_due` says that the page has had its time
+/// since the last step.
+priv fn seek(mut b: Browser, page: u32, target: Option<nt.proto.Target>, text: str, since: u64, is_due: bool) -> Step
+    needs { std.sys.Clock, nt.text.Shaper } fails { nt.proto.Failure }
+{
+    if text.trim().is_empty() { fail failure("bad_argument", "there is no text to scroll to", "") }
+    let h = b.tabs[b.tab(page)?].host
+    let known: Option<u64> = .None
+    for i in 0..b.seeks.len() { if b.seeks[i].page == page { known = .Some(i) } }
+    if !is_due && known.is_some() { return .Later { within_ms: STEP_MS } }
+    let at: u64 = 0
+    match known {
+        .Some(k) => { at = k }
+        .None => {
+            let made = found(h.page.with({ mut p => try start_seek(mut p, page, target) }))?
+            at = b.seeks.len()
+            b.seeks.push(move made)
+        }
+    }
+    let s = b.seeks[at]
+    let (node, start) = (s.node, s.start)
+    let looked: Option<Look> = h.page.with() { mut p =>
+        // What is on its way can be the row.
+        if known.is_some() && p.awaited() > 0 { return .Wait }
+        let .Some(top) = p.doc.resolve(node) else { return .Gone }
+        let (hit, end) = find_text(mut p, top, text)
+        if !hit.is_none() {
+            let _ = p.reveal(hit, nt.page.TO_NEAREST, nt.page.CENTER_IF_HIDDEN, false, false)
+            return .Found
+        }
+        let .Some(v) = p.scroll_range(top) else { return .Gone }
+        .Missing(v, end)
+    }
+    let (v, end): (nt.page.ScrollRange, i32) = match looked ?? .Gone {
+        .Found => {
+            b.end_seek(page)
+            // What the last step left to draw.
+            return .Done { answer: .Done }
+        }
+        .Wait => if std.sys.Clock.now() - since < SEEK_NS { return .Later { within_ms: STEP_MS } } else { (nt.page.ScrollRange { y: 0, least: 0, most: 0, shown: 0 }, 0) }
+        .Gone => {
+            b.end_seek(page)
+            fail failure("stale", "what was scrolled is gone", "take a snapshot")
+        }
+        .Missing(r, end) => (r, end)
+    }
+    if std.sys.Clock.now() - since >= SEEK_NS {
+        let name = b.seeks[at].name.clone()
+        b.end_seek(page)
+        fail failure("timeout", "\"$text\" did not show in $name within 20 s, now at ${v.y} of ${v.most} px", "a filter or search on the page, or the same call again, which goes on from here")
+    }
+    // On to where the rows that were drawn end, which is often further than what shows.
+    let to = std.num.max(end - 2, v.y + std.num.max(v.shown / 4, 1))
+    if !b.seeks[at].wrapped && v.y >= v.most {
+        if !b.seeks[at].waited {
+            b.seeks[at].waited = true
+            return .Later { within_ms: END_MS }
+        }
+        b.seeks[at].wrapped = true
+        to = v.least
+    } else { b.seeks[at].waited = false }
+    if b.seeks[at].wrapped && (to >= start && (to != v.least || start <= v.least)) {
+        let name = b.seeks[at].name.clone()
+        b.end_seek(page)
+        let _ = h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { let _ = p.scroll_to(n, .None, .Some(start.to_f64())) } })
+        fail failure("not_found", "\"$text\" is nowhere in $name, all ${v.most - v.least + v.shown} px of it were scrolled through", "a shorter part of the text, since it must be within one element, or a filter on the page")
+    }
+    b.seeks[at].steps += 1
+    let _ = h.page.with({ mut p => if p.doc.resolve(node) is .Some(n) { let _ = p.scroll_to(n, .None, .Some(to.to_f64())) } })
+    .Later { within_ms: STEP_MS }
+}
+
+priv enum Look { Found, Wait, Gone, Missing(nt.page.ScrollRange, i32) }
+
+fn Browser.end_seek(mut b: Browser, page: u32) { b.seeks.retain({ s => s.page != page }) }
+
+priv fn start_seek(mut p: nt.page.Page, page: u32, target: Option<nt.proto.Target>) -> Seek needs { nt.text.Shaper } fails { nt.proto.Failure } {
+    let near: Option<nt.base.NodeId> = match target { .Some(t) => .Some(resolve(mut p, t)?), .None => .None }
+    // Nothing may scroll there, but the text can be in it all the same.
+    let node = p.main_scroller(near) ?? near ?? nt.dom.ROOT
+    let r = p.scroll_range(node) ?? nt.page.ScrollRange { y: 0, least: 0, most: 0, shown: 0 }
+    let name = if node == nt.dom.ROOT { "the page" } else { describe(p, node).name }
+    Seek { page, node: p.doc.handle(node), name, start: r.y, wrapped: false, waited: false, steps: 0 }
+}
+
+/// The innermost visible element that holds a text, in any case, or none. And how far down there is text
+/// without a gap from what shows, as an offset to scroll to.
+priv fn find_text(mut p: nt.page.Page, top: nt.base.NodeId, text: str) -> (nt.base.NodeId, i32) needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let wanted = nt.inspect.ax.simplify(text).lower()
+    // All text in one string, since a sentence can go over several elements, and where each part starts.
+    let all = ""
+    let parts: Vec<(u64, nt.base.NodeId)> = []
+    let rows: Vec<(f64, f64)> = []
+    let n = p.doc.next_in(top, top)
+    while !n.is_none() {
+        if p.doc.kind(n) == .Text {
+            let parent = p.doc.node(n).parent
+            if p.border_box(parent) is .Some(r) {
+                rows.push((r.y, r.y + r.h))
+                parts.push((all.len(), n))
+                all.push(p.doc.text(n).lower())
+            }
+        }
+        n = p.doc.next_in(n, top)
+    }
+    let .Some(from) = find_whole(all, wanted) else {
+        let v = p.scroll_range(top) ?? nt.page.ScrollRange { y: 0, least: 0, most: 0, shown: 0 }
+        let start = if top == nt.dom.ROOT { p.window().y } else { (p.border_box(top) ?? nt.page.CssRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }).y }
+        rows.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        let end = start
+        for (a, b) in rows { if a <= end + v.shown.to_f64() * GAP { end = std.f64.max(end, b) } }
+        return (nt.base.NodeId.none(), v.y + (end - start).to_i32_sat())
+    }
+    let first = nt.base.NodeId.none()
+    let last = first
+    for (at, node) in parts {
+        if at <= from { first = node }
+        if at < from + wanted.len() { last = node }
+    }
+    // The innermost element around both ends.
+    let e = p.doc.node(first).parent
+    while !e.is_none() && !nt.page.is_within(p.doc, last, e) { e = p.doc.node(e).parent }
+    (e, 0)
+}
+
+/// Where a text is. A number at either end of it is not a part of a longer one, so that row 3 is not
+/// row 30.
+priv fn find_whole(all: str, wanted: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < all.len() {
+        let at = from + (all[from..].find(wanted) ?? { return .None })
+        let end = at + wanted.len()
+        let cuts_front = at > 0 && is_digit(wanted.byte(0)) && is_digit(all.byte(at - 1))
+        let cuts_back = end < all.len() && is_digit(wanted.byte(wanted.len() - 1)) && is_digit(all.byte(end))
+        if !cuts_front && !cuts_back { return .Some(at) }
+        // A digit is one byte, so this starts a character.
+        from = if cuts_front { at + 1 } else { end }
+    }
+    .None
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
