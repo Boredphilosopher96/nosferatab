@@ -1,5 +1,6 @@
 /// `caches`: what it asks of the store, and its objects. After Blink's modules/cache_storage/cache.cc and
-/// cache_storage.cc. The store finds entries by address; the rest of the rules is in [[CACHE_SETUP]].
+/// cache_storage.cc. The store finds entries by address, `Vary` is checked here, and the rest of the rules
+/// is in [[CACHE_SETUP]]. What the page may not know of an answer never gets there: see truths.blood.
 namespace nt.script
 
 const CACHE_OPEN: u32 = 0x5c40
@@ -7,7 +8,7 @@ const CACHE_HAS: u32 = 0x5c41
 const CACHE_DROP: u32 = 0x5c42
 const CACHE_NAMES: u32 = 0x5c43
 const CACHE_FIND: u32 = 0x5c44
-const CACHE_BODY: u32 = 0x5c45
+const CACHE_ANSWER: u32 = 0x5c45
 const CACHE_PUT: u32 = 0x5c46
 const CACHE_ERASE: u32 = 0x5c47
 
@@ -16,52 +17,99 @@ priv fn cache_members_inside(mut t: Vec<Member>) {
     m(mut t, "__cacheHas", "S", CACHE_HAS)
     m(mut t, "__cacheDrop", "S", CACHE_DROP)
     m(mut t, "__cacheNames", "", CACHE_NAMES)
-    m(mut t, "__cacheFind", "lsb", CACHE_FIND)
-    m(mut t, "__cacheBody", "ll", CACHE_BODY)
-    m(mut t, "__cachePut", "lSSo", CACHE_PUT)
+    m(mut t, "__cacheFind", "lsbs", CACHE_FIND)
+    m(mut t, "__cacheAnswer", "ll", CACHE_ANSWER)
+    m(mut t, "__cachePut", "lSSllSSbob", CACHE_PUT)
     m(mut t, "__cacheErase", "ll", CACHE_ERASE)
 }
 
 priv fn cache_call(c: Call, args: [Arg], text: view str) needs { Js } {
     let h = c.host
+    let origin = h.page.with() { mut p =>
+        let _ = p.storage()
+        origin_of(p.url)
+    } ?? "null"
+    if origin == "null" { return Js.throw_dom("SecurityError", "Access to storage is denied because the context is sandboxed and lacks the 'allow-same-origin' flag.") }
+    let cache = arg_u32(args, 0)
     match c.op {
-        CACHE_OPEN | CACHE_HAS | CACHE_DROP | CACHE_NAMES => {
-            let origin = h.page.with() { mut p =>
-                let _ = p.storage()
-                origin_of(p.url)
-            } ?? "null"
-            if origin == "null" { return Js.throw_dom("SecurityError", "Access to storage is denied because the context is sandboxed and lacks the 'allow-same-origin' flag.") }
-            let name = arg_text(args, 0, text)
-            match c.op {
-                CACHE_OPEN => Js.ret_number((with_store(h, { mut s => s.open_cache(origin, name) }) ?? 0).to_f64())
-                CACHE_HAS => Js.ret_bool(with_store(h, { mut s => s.has_cache(origin, name) }) ?? false)
-                CACHE_DROP => Js.ret_bool(with_store(h, { mut s => s.drop_cache(origin, name) }) ?? false)
-                _ => ret_texts(c, with_store(h, { mut s => s.cache_names(origin) }) ?? [])
-            }
-        }
+        CACHE_OPEN => Js.ret_number((with_store(h, { mut s => s.open_cache(origin, arg_text(args, 0, text)) }) ?? 0).to_f64())
+        CACHE_HAS => Js.ret_bool(with_store(h, { mut s => s.has_cache(origin, arg_text(args, 0, text)) }) ?? false)
+        CACHE_DROP => Js.ret_bool(with_store(h, { mut s => s.drop_cache(origin, arg_text(args, 0, text)) }) ?? false)
+        CACHE_NAMES => ret_texts(c, with_store(h, { mut s => s.cache_names(origin) }) ?? [])
         CACHE_FIND => {
+            // Without the headers of a request, `Vary` doesn't count.
             let url: Option<str> = if arg(args, 1).kind == TEXT { Option.Some(arg_text(args, 1, text).to_owned()) } else { Option.None }
+            let now: Option<Vec<nt.net.Header>> = if arg(args, 3).kind == TEXT { Option.Some(read_headers(arg_text(args, 3, text).to_owned())) } else { Option.None }
+            let found = with_store(h) { mut s =>
+                s.find_cached(origin, cache, url, arg_bool(args, 2)) { e =>
+                    let (of, headers) = asked_of(e.asked)
+                    if now is .Some(n) && !suits_vary(unpack_head(e.head).head, headers, n) { return Option.None }
+                    Option.Some((e.id, of, write_headers(headers)))
+                }
+            } ?? []
             let out: Vec<Value> = []
-            for (id, about) in with_store(h, { mut s => s.find_cached(arg_u32(args, 0), url, arg_bool(args, 2)) }) ?? [] {
+            for (id, of, headers) in found {
                 out.push(Js.number(id.to_f64()))
-                out.push(Js.text(about))
+                out.push(Js.text(of))
+                out.push(Js.text(headers))
             }
             ret_values(c, out)
         }
-        CACHE_BODY => ret_own(Js.bytes(c.world, with_store(h, { mut s => s.cached_body(arg_u32(args, 0), arg_u32(args, 1)) }) ?? []))
-        CACHE_PUT => {
-            let body = bytes_of(args, 3)
-            Js.ret_bool(with_store(h, { mut s => s.put_cached(arg_u32(args, 0), arg_text(args, 1, text), arg_text(args, 2, text), std.mem.take(mut body)) }) ?? false)
+        CACHE_ANSWER => {
+            let found = with_store(h, { mut s => s.cached_answer(origin, cache, arg_u32(args, 1)) })
+            let .Some(.Some((packed, body))) = move found else { return Js.ret_null() }
+            let PackedHead { head, is_made, with_cookies, has_body } = unpack_head(packed)
+            let hidden = is_hidden_kind(head.access)
+            let number: u32 = if is_made { 0 } else { keep_truth(h, nt.net.RequestId { raw: 0 }, head, with_cookies, body[..if hidden { body.len() } else { 0 }]) }
+            let out = shown_values(head, with_cookies, number)
+            out.push(if has_body && !hidden { Js.bytes(c.world, body) } else { Js.null() })
+            ret_values(c, out)
         }
-        CACHE_ERASE => Js.ret_bool(with_store(h, { mut s => s.erase_cached(arg_u32(args, 0), arg_u32(args, 1)) }) ?? false)
+        CACHE_PUT => {
+            // The arguments after the address are the request, the number of the answer or 0, then what the
+            // script itself has of it: status, words, headers, whether there is a body, and the body. At
+            // the end is whether nobody else needs a hidden body.
+            let number = arg_u32(args, 3)
+            let given = read_headers(arg_text(args, 6, text).to_owned())
+            let (head, is_made, with_cookies) = if number == 0 { (made_head(arg_u32(args, 4), arg_text(args, 5, text), given), true, false) } else {
+                let .Some((t, with_cookies)) = true_head(h, number, given) else { return Js.ret_bool(false) }
+                (t, false, with_cookies)
+            }
+            let hidden = is_hidden_kind(head.access)
+            let url = arg_text(args, 1, text).to_owned()
+            let new = nt.store.Cached {
+                id: 0, asked: arg_text(args, 2, text).to_owned(), head: pack_head(head, is_made, with_cookies, hidden || arg_bool(args, 7))
+                body: if hidden { hidden_body(h, number, arg_bool(args, 9)) } else { bytes_of(args, 8) }, padding: if hidden { padding_for(h, url) } else { 0 }, url
+            }
+            let slot = Option.Some(move new)
+            Js.ret_bool(with_store(h, { mut s => if std.mem.replace(mut slot, .None) is .Some(n) { s.put_cached(origin, cache, n) } else { false } }) ?? false)
+        }
+        CACHE_ERASE => Js.ret_bool(with_store(h, { mut s => s.erase_cached(origin, cache, arg_u32(args, 1)) }) ?? false)
         _ => Js.throw_type("Illegal invocation")
     }
 }
 
+/// The address and the headers of a request that a cache keeps.
+priv fn asked_of(s: str) -> (str, Vec<nt.net.Header>) {
+    let end = s.find("\0") ?? s.len()
+    (s[..end].clone(), if end < s.len() { read_headers(s[end + 1..].clone()) } else { [] })
+}
+
+/// Bytes that hide the length of an opaque answer. The same address always gets the same, or a page could
+/// average them out.
+priv const MOST_PADDING: u32 = 512 << 10
+priv fn padding_for(h: Host, url: str) -> u32 {
+    let fresh: [u8; 32] = [0; 32]
+    let _ = h.with_web({ mut w => w.random.fill(mut fresh) })
+    let secret = with_store(h, { mut s => s.cache_secret(fresh) }) ?? fresh
+    let x = std.crypto.hmac_sha256(secret, std.bytes.of_str(url))
+    (x[0].to_u32() | (x[1].to_u32() << 8) | (x[2].to_u32() << 16)) % MOST_PADDING
+}
+
 pub const CACHE_SETUP: str = r#"inside => {
-  const secret = {}, net = name => inside.__net(name), { states, answer, takeAll, headerList } = net('inner'), send = net('fetch');
-  const [openCache, hasCache, dropCache, namesOf, find, bodyOf, putEntry, erase, later] =
-    ['__cacheOpen', '__cacheHas', '__cacheDrop', '__cacheNames', '__cacheFind', '__cacheBody', '__cachePut', '__cacheErase', '__dbLater'].map(name => inside[name].bind(inside));
+  const secret = {}, net = name => inside.__net(name), { states, takeAll, headerList, revive, lastOf } = net('inner'), send = net('fetch');
+  const [openCache, hasCache, dropCache, namesOf, find, answerOf, putEntry, erase, later] =
+    ['__cacheOpen', '__cacheHas', '__cacheDrop', '__cacheNames', '__cacheFind', '__cacheAnswer', '__cachePut', '__cacheErase', '__dbLater'].map(name => inside[name].bind(inside));
   const Request = net('Request'), Response = net('Response'), Headers = net('Headers');
   // Each step is a task, so steps run in the order in which scripts asked for them.
   const turn = () => new Promise(resolve => later(resolve));
@@ -86,47 +134,26 @@ pub const CACHE_SETUP: str = r#"inside => {
     return r;
   };
   const pairs = list => { const all = list.split('\0'), out = []; for (let i = 0; i + 1 < all.length; i += 2) out.push([all[i], all[i + 1]]); return out; };
-  // The headers that the server sent, also where scripts may not see them.
-  const sentBy = a => new Headers(pairs((a.veiled ?? a).raw ?? a.headers));
-  const varies = a => (sentBy(a).get('vary') ?? '').split(',').map(n => n.trim()).filter(n => n);
-  const suits = (r, kept) => {
-    const names = varies(kept.answer);
-    if (!names.length) return true;
-    const old = new Headers(kept.headers);
-    return names.every(n => n !== '*' && r.headers.get(n) === old.get(n));
-  };
   const matching = (cache, r, how) => {
     if (r && r.method !== 'GET' && !how.ignoreMethod) return [];
-    const out = [], all = find(cache, r ? bare(r.url) : null, !!how.ignoreSearch);
-    for (let i = 0; i < all.length; i += 2) {
-      const kept = JSON.parse(all[i + 1]);
-      if (!r || how.ignoreVary || suits(r, kept)) out.push({ id: all[i], kept });
-    }
+    const out = [], all = find(cache, r ? bare(r.url) : null, !!how.ignoreSearch, r && !how.ignoreVary ? headerList(r.headers) : null);
+    for (let i = 0; i < all.length; i += 3) out.push({ id: all[i], url: all[i + 1], headers: all[i + 2] });
     return out;
   };
-  const revive = (cache, { id, kept }) => {
-    const a = kept.answer, body = a.hasBody ? { bytes: bodyOf(cache, id), type: null } : null;
-    const r = answer(a.type, a.url, a.status, a.statusText, new Headers(pairs(a.headers)), null, a.redirected), s = states.get(r);
-    s.raw = a.raw;
-    if (a.veiled) s.veiled = { ...a.veiled, body }; else s.body = body;
-    return r;
-  };
-  const describe = (request, s) => {
-    const { type, url, status, statusText, redirected, raw } = s, v = s.veiled;
-    return JSON.stringify({ url: request.url, headers: [...request.headers], answer: {
-      type, url, status, statusText, redirected, raw, headers: headerList(s.headers), hasBody: !!(v ?? s).body,
-      veiled: v && { status: v.status, statusText: v.statusText, raw: v.raw },
-    } });
-  };
+  const given = (cache, { id }) => { const a = answerOf(cache, id); return a ? revive(...a) : undefined; };
   const check = response => {
     const s = states.get(response);
-    if (varies({ headers: headerList(s.headers), raw: s.raw, veiled: s.veiled }).includes('*')) throw new TypeError('Vary header contains *');
-    if ((s.veiled ?? s).status === 206) throw new TypeError('Partial response (status code 206) is unsupported');
+    if ((s.headers.get('vary') ?? '').split(',').some(n => n.trim() === '*')) throw new TypeError('Vary header contains *');
+    if (s.status === 206) throw new TypeError('Partial response (status code 206) is unsupported');
     if (response.bodyUsed || s.body?.stream?.locked) throw new TypeError('Response body is already used');
     return s;
   };
-  const keep = (cache, request, about, bytes) => {
-    if (!putEntry(cache, bare(request.url), about, bytes)) throw new DOMException('Quota exceeded.', 'QuotaExceededError');
+  const askedAs = r => r.url + '\0' + headerList(r.headers);
+  // The body of an answer that this page may not read is no part of `bytes`.
+  const keep = (cache, request, asked, s, bytes) => {
+    if (!putEntry(cache, bare(request.url), asked, s.truth?.id ?? 0, s.status, s.statusText, headerList(s.headers), bytes !== null, bytes ?? undefined, lastOf(s))) {
+      throw new DOMException('Quota exceeded.', 'QuotaExceededError');
+    }
   };
 
   const addTo = async (id, requests) => {
@@ -140,9 +167,9 @@ pub const CACHE_SETUP: str = r#"inside => {
         const init = new Request(r.url, { headers: r.headers, signal: stop.signal });
         Object.assign(states.get(init), { mode: r.mode, credentials: r.credentials, cache: r.cache, redirect: r.redirect, referrer: r.referrer, referrerPolicy: r.referrerPolicy });
         const response = await send(init);
-        const s = check(response), { status } = s.veiled ?? s;
+        const s = check(response), { status } = s;
         if (status < 200 || status > 299) throw new TypeError('Request failed');
-        return [r, describe(r, s), await takeAll(s)];
+        return [r, askedAs(r), s, await takeAll(s)];
       }));
       const seen = new Set();
       for (const [r] of got) {
@@ -151,7 +178,7 @@ pub const CACHE_SETUP: str = r#"inside => {
         seen.add(url);
       }
       await turn();
-      for (const [r, about, bytes] of got) keep(id, r, about, bytes);
+      for (const [r, asked, s, bytes] of got) keep(id, r, asked, s, bytes);
     } catch (e) {
       stop.abort();
       throw e;
@@ -165,12 +192,12 @@ pub const CACHE_SETUP: str = r#"inside => {
       const r = requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
       await turn();
       const first = matching(id, r, how)[0];
-      return first && revive(id, first);
+      return first && given(id, first);
     }
     async matchAll(request, options) {
       const r = request === undefined ? null : requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
       await turn();
-      return matching(id, r, how).map(x => revive(id, x));
+      return matching(id, r, how).map(x => given(id, x));
     }
     async add(request) { await addTo(idOf.get(this), [requestOf(request)]); }
     async addAll(requests) {
@@ -179,11 +206,11 @@ pub const CACHE_SETUP: str = r#"inside => {
     }
     async put(request, response) {
       if (!(response instanceof Response)) throw new TypeError("parameter 2 is not of type 'Response'.");
-      const r = usable(requestOf(request)), s = check(response), about = describe(r, s), id = idOf.get(this);
+      const r = usable(requestOf(request)), s = check(response), asked = askedAs(r), id = idOf.get(this);
       let bytes;
       try { bytes = await takeAll(s); } catch { throw new DOMException('Cache.put() encountered a network error', 'NetworkError'); }
       await turn();
-      keep(id, r, about, bytes);
+      keep(id, r, asked, s, bytes);
     }
     async delete(request, options) {
       const r = requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
@@ -195,8 +222,8 @@ pub const CACHE_SETUP: str = r#"inside => {
     async keys(request, options) {
       const r = request === undefined ? null : requestOf(request), how = rules(options, 'CacheQueryOptions'), id = idOf.get(this);
       await turn();
-      return matching(id, r, how).map(({ kept }) => {
-        const k = new Request(kept.url, { headers: kept.headers });
+      return matching(id, r, how).map(({ url, headers }) => {
+        const k = new Request(url, { headers: pairs(headers) });
         Object.assign(states.get(k), { mode: 'no-cors', credentials: 'omit', referrer: '' });
         return k;
       });
@@ -216,7 +243,7 @@ pub const CACHE_SETUP: str = r#"inside => {
       await turn();
       for (const each of only === null ? namesOf() : hasCache(only) ? [only] : []) {
         const id = openCache(each), first = matching(id, r, how)[0];
-        if (first) return revive(id, first);
+        if (first) return given(id, first);
       }
     }
   }

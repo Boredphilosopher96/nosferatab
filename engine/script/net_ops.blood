@@ -26,6 +26,8 @@ const FILES_PART: u32 = 0x5a14
 const FILES_OF: u32 = 0x5a15
 const FILES_USE: u32 = 0x5a16
 const NET_THING: u32 = 0x5a1a
+/// Lets the rest of an answer wait at its server, or go on.
+const HOLD_REQUEST: u32 = 0x5a1c
 const INTERNALS_SAY: u32 = 0x5a20
 const INTERNALS_ROOT: u32 = 0x5a21
 /// What a form-associated custom element sends: `FormEntries`, and whether they have names of their own.
@@ -43,11 +45,11 @@ const SAME_SITE: u32 = 0x5a37
 priv const WAIT_STEP: u64 = 1_000_000_000
 
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 33] = [
+priv const NET_FUNCTIONS: [u32; 36] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
     OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, FILES_NEW, FILES_ADD, FILES_CLEAR, FILES_COUNT, FILES_PART, FILES_OF, FILES_USE
     INTERNALS_SAY, INTERNALS_ROOT, INTERNALS_VALUE
-    WAIT_REQUEST, MIME_PARTS, PLAIN_HEADER, LOAD_STREAMS, FIRE_EVENT, ORIGIN_IN, SAME_SITE, MARK_HOSTED
+    WAIT_REQUEST, HOLD_REQUEST, TRUTH_DROP, TRUTH_WANT, MIME_PARTS, PLAIN_HEADER, LOAD_STREAMS, FIRE_EVENT, ORIGIN_IN, SAME_SITE, MARK_HOSTED
 ]
 
 /// Who asks, by the number that the script gives.
@@ -58,7 +60,17 @@ priv const URL_PARTS: [u32; 11] = [HREF, PROTOCOL, USER_NAME, PASSWORD, HOST_POR
 
 /// A request or WebSocket of a script, and the function that hears of its answer.
 @derive(Copy)
-pub struct NetCall { pub id: nt.net.RequestId, pub world: World, pub function: Value }
+pub struct NetCall {
+    pub id: nt.net.RequestId
+    pub world: World
+    pub function: Value
+    /// With cookies `*` in `Access-Control-Expose-Headers` is a name like any other.
+    pub with_cookies: bool = false
+    /// The page may not know what the answer says.
+    pub is_hidden: bool = false
+    /// It is for `fetch`, whose answers can go on to a cache or a page of a service worker.
+    pub is_fetch: bool = false
+}
 
 /// Runs [[NET_SOURCE]], and answers with what it does. The library keeps its own timers, and its errors go to
 /// the console as it was before a page could replace them.
@@ -214,8 +226,9 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
             let b: [u8; 16] = [0; 16]
             let _ = c.host.with_web({ mut w => w.random.fill(mut b) })
             let url = "blob:${shown_origin(c.host.page.with({ mut p => p.asker() }) ?? nt.net.Url.blank())}/${uuid(b)}"
-            let _ = c.host.page.with({ mut p => p.keep_blob(url, arg_text(args, 2, text), std.mem.take(mut bytes) ?? []) })
-            Js.ret_text(url)
+            let kept = c.host.page.with({ mut p => p.keep_blob(url, arg_text(args, 2, text), std.mem.take(mut bytes) ?? []) })
+            // The space says that nothing is behind it.
+            Js.ret_text(if kept == .Some(true) { url } else { "$url " })
         }
         DROP_BLOB => {
             // A page may drop the address of a module right after it called `import()` for it.
@@ -251,6 +264,19 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, s
                 let bytes = bytes_of(args, 2)
                 let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.send_message(id, false, bytes) }) })
             }
+            Js.ret_undefined()
+        }
+        TRUTH_DROP => {
+            drop_truth(c.host, arg(args, 1).number.to_u32())
+            Js.ret_undefined()
+        }
+        TRUTH_WANT => {
+            want_truth(c.host, arg(args, 1).number.to_u32())
+            Js.ret_undefined()
+        }
+        HOLD_REQUEST => {
+            let id = nt.net.RequestId { raw: arg(args, 1).number.to_u32() }
+            let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.hold(id, arg(args, 2).number != 0.0) }) })
             Js.ret_undefined()
         }
         CLOSE_SOCKET => {
@@ -328,8 +354,62 @@ priv fn net_thing(h: Host, world: World, name: view str) -> Value needs { Js } f
 /// Lets the function in argument `at` hear of `id`, and gives the script its number.
 priv fn keep_call(c: Call, args: [Arg], at: u64, id: nt.net.RequestId) needs { Js } {
     let function = Js.keep(Value { raw: arg(args, at).handle })
-    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function }) })
+    let with_cookies = c.op == START_REQUEST && arg(args, 6).number == 2.0
+    let is_fetch = c.op == START_REQUEST && arg(args, 16).number == 1.0
+    let _ = c.host.with_web({ mut w => w.calls.push(NetCall { id, world: c.world, function, with_cookies, is_fetch }) })
     Js.ret_number(id.raw.to_f64())
+}
+
+/// https://fetch.spec.whatwg.org/#forbidden-request-header. `Headers` refuses these too, but a page can
+/// change what the JavaScript of [[NET_SOURCE]] calls.
+priv const FORBIDDEN: [str; 22] = [
+    "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "access-control-request-private-network"
+    "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer"
+    "transfer-encoding", "upgrade", "via"
+]
+
+priv fn is_forbidden(h: nt.net.Header) -> bool {
+    let n = std.text.ascii_lower_str(h.name)
+    if n.starts_with("proxy-") || n.starts_with("sec-") { return true }
+    for f in FORBIDDEN { if f == n { return true } }
+    if n != "x-http-method" && n != "x-http-method-override" && n != "x-method-override" { return false }
+    for m in std.text.split(std.text.ascii_lower_str(h.value), ",") { if m.trim() == "connect" || m.trim() == "trace" || m.trim() == "track" { return true } }
+    false
+}
+
+/// What an `EventSource` sends of its own accord.
+priv fn is_own_header(name: view str) -> bool { name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("cache-control") || name.eq_ignore_ascii_case("last-event-id") }
+
+/// https://fetch.spec.whatwg.org/#extract-header-list-values for a list of names. Nonsense makes all of it void.
+priv fn exposed_names(headers: [nt.net.Header]) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case("access-control-expose-headers") { continue }
+        for n in std.text.split(h.value, ",") {
+            let name = std.text.ascii_lower_str(n.trim())
+            for b in std.bytes.of_str(name) { if !std.text.is_ascii_alnum(b) && !"!#$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([b])) { return [] } }
+            out.push(move name)
+        }
+    }
+    out
+}
+
+/// What a page may see of an answer's headers. https://fetch.spec.whatwg.org/#concept-filtered-response-cors
+priv fn seen_headers(head: nt.net.Head, with_cookies: bool) -> Vec<nt.net.Header> {
+    let out: Vec<nt.net.Header> = []
+    if head.access is .Opaque | .OpaqueRedirect { return out }
+    let shown: Vec<str> = []
+    if head.access == .Cors {
+        for n in ["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"] { shown.push(n.clone()) }
+        for n in exposed_names(head.headers) { shown.push(n.clone()) }
+    }
+    let all = head.access != .Cors || !with_cookies && shown.contains("*")
+    for h in head.headers {
+        let n = std.text.ascii_lower_str(h.name)
+        if n == "set-cookie" || n == "set-cookie2" || !all && !shown.contains(n) { continue }
+        out.push(h.clone())
+    }
+    out
 }
 
 priv fn bytes_of(args: [Arg], i: u64) -> Vec<u8> needs { Js } {
@@ -456,6 +536,8 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         ask.headers = move headers
         ask.body = move body
         ask.mode = match arg(args, 5).number.to_u32() { 0 => .NoCors, 2 | 3 => .SameOrigin, _ => .Cors }
+        // A page can change what its JavaScript calls, so nothing there decides what may go out.
+        ask.headers.retain({ h => !is_forbidden(h) && (ask.mode != .NoCors || nt.net.is_no_cors_header(h)) })
         ask.credentials = match arg(args, 6).number.to_u32() { 0 => .Omit, 2 => .Include, _ => .SameOrigin }
         ask.on_redirect = match arg(args, 7).number.to_u32() { 1 => .Error, 2 => .Manual, _ => .Follow }
         ask.cache = match arg(args, 8).number.to_u32() { 1 => .NoStore, 2 => .Reload, 3 => .NoCache, 4 => .ForceCache, 5 => .OnlyIfCached, _ => .Default }
@@ -463,7 +545,7 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         ask.by = by.clone()
         ask.integrity = arg_text(args, 12, text).to_owned()
         ask.preflight = arg(args, 13).number == 1.0
-        ask.own_headers = arg(args, 13).number == 2.0
+        ask.own_headers = arg(args, 13).number == 2.0 && !ask.headers.any({ h => !is_own_header(h.name) })
         ask.keepalive = arg(args, 14).number != 0.0
         ask.cause = CAUSES[std.num.min(arg(args, 15).number.to_u64(), 3)]
         ask.policy = nt.net.ReferrerPolicy.parse(arg_text(args, 11, text)) ?? p.policy
@@ -535,13 +617,16 @@ priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
     let args: Vec<Value> = []
     match move news {
         .Began { id: _, head } => {
-            let access = match head.access { .Basic => 0.0, .Cors => 1.0, .Opaque => 2.0, .OpaqueRedirect => 3.0 }
-            args = [
-                Js.number(0.0), Js.number(access), Js.number(head.status.to_f64()), Js.text(head.reason), Js.text(head.url)
-                Js.text(write_headers(head.headers)), Js.boolean(head.redirected)
-            ]
+            // All that the page may not have stays here, since it can change what the JavaScript calls.
+            if is_hidden_kind(head.access) { let _ = h.with_web({ mut w => for x in mut w.calls { if x.id == id { x.is_hidden = true } } }) }
+            let number = if call.is_fetch { keep_truth(h, id, head, call.with_cookies, []) } else { 0 }
+            args = [Js.number(0.0)]
+            for v in shown_values(head, call.with_cookies, number) { args.push(v) }
         }
-        .Piece { id: _, bytes } => { args = [Js.number(1.0), Js.bytes(call.world, bytes)] }
+        .Piece { id: _, bytes } => {
+            if call.is_hidden { return hear_hidden(h, id, bytes) }
+            args = [Js.number(1.0), Js.bytes(call.world, bytes)]
+        }
         .Ended { .. } => {
             args = [Js.number(2.0)]
             last = true
@@ -558,7 +643,10 @@ priv fn run_net_task(h: Host, move news: nt.net.News) needs { Js } {
             }
         }
         .Failed { id: _, reason: _, detail } => {
-            args = [Js.number(3.0), Js.text(detail)]
+            // Both go straight to the console. One is for `fetch` and one for the others.
+            let why = if detail.starts_with("Access to ") { detail[10..].clone() } else { "" }
+            let digest = if detail.contains(" digest ") || detail.contains(" Integrity: ") { detail } else { "" }
+            args = [Js.number(3.0), Js.text(if why.is_empty() { digest } else { "Access to fetch at $why" }), Js.text(if why.is_empty() { digest } else { "Access to XMLHttpRequest at $why" })]
             last = true
         }
         .Loaded { .. } => {

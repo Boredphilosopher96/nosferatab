@@ -43,6 +43,7 @@ struct Session {
   vi::V8InspectorSession *session = nullptr;
   uint32_t group = 0;
   std::deque<std::string> replies;
+  size_t logged = 0;  // bytes of replies that are logs
   std::string taken;
 };
 struct Inspector {
@@ -96,6 +97,29 @@ std::string json_of(const uint8_t *cbor, size_t len) {
   r = bytes_of(v);
   return ok ? r : std::string();
 }
+// A script that logs in a loop is not heard until it ends, so the oldest of its logs go.
+constexpr size_t kLogBytes = 64 << 20;
+bool is_log(const std::string &r) { return r.rfind("{\"method\":\"Runtime.consoleAPICalled\"", 0) == 0; }
+void queue(Session &s, std::string r) {
+  if (is_log(r)) {
+    s.logged += r.size();
+    for (auto i = s.replies.begin(); s.logged > kLogBytes && i != s.replies.end();) {
+      if (!is_log(*i)) { ++i; continue; }
+      s.logged -= i->size();
+      i = s.replies.erase(i);
+    }
+  }
+  s.replies.push_back(std::move(r));
+}
+// What a client hears in place of one log longer than all that are kept. Empty for other messages.
+std::string short_log(std::string_view all) {
+  if (!is_log(std::string(all.substr(0, 64)))) return {};
+  // The fields after the arguments. Quotes inside a text are escaped.
+  size_t from = all.rfind("],\"executionContextId\":");
+  if (from == all.npos) return {};
+  return "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":\"A log of " +
+         std::to_string(all.size() >> 20) + " MB was left out.\"}" + std::string(all.substr(from));
+}
 void deliver(void *channel, vi::StringBuffer *b) {
   Words3 raw = v8_inspector__StringBuffer__string(*b);
   vi::StringView v;
@@ -109,7 +133,10 @@ void deliver(void *channel, vi::StringBuffer *b) {
     for (size_t k = 0; k < v.length(); k++) r += char(v.is8Bit() ? v.characters8()[k] : v.characters16()[k]);
   }
   v8_inspector__StringBuffer__DELETE(b);
-  if (!r.empty()) static_cast<Session *>(channel)->replies.push_back(std::move(r));
+  if (r.size() > kLogBytes) {
+    if (std::string less = short_log(r); !less.empty()) r = std::move(less);
+  }
+  if (!r.empty()) queue(*static_cast<Session *>(channel), std::move(r));
 }
 }  // namespace
 
@@ -181,6 +208,7 @@ int32_t nt_v8_take_inspected(nt_v8_rt *rt, uint32_t id, nt_v8_text *o) {
   if (!s || s->replies.empty()) return 0;
   s->taken = std::move(s->replies.front());
   s->replies.pop_front();
+  if (is_log(s->taken)) s->logged -= s->taken.size();
   *o = {s->taken.data(), s->taken.size()};
   return 1;
 }

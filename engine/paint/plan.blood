@@ -17,6 +17,9 @@ priv struct Place {
     clip: u32
     /// Row that applies to what is below it. Differs when the box clips its overflow.
     inner: u32
+    /// Rows in `Plan.spaces` for the same two.
+    space: u32
+    within: u32
     /// Row in `Plan.layers` if the fragment starts a layer, or 0. The page itself is row 0.
     layer: u32
     /// Row in `Plan.decors` of the innermost decoration, or 0.
@@ -41,7 +44,15 @@ priv const SPILLS: u8 = 8
 
 /// A clip and the one it lies in. Row 0 clips nothing.
 @derive(Copy, Eq, Show)
-priv struct Clip { parent: u32, depth: u32, shape: RRect }
+priv struct Clip {
+    parent: u32
+    depth: u32
+    shape: RRect
+    /// Row in `Plan.spaces` of what the clip moves with.
+    space: u32
+    /// Where contents that the user can scroll begin, if the compositor moves them.
+    origin: Option<PointF>
+}
 
 /// A fragment that paints in z-order instead of tree order: Blink's self-painting PaintLayer.
 @derive(Copy, Eq, Show)
@@ -59,7 +70,7 @@ priv struct Layer {
     /// Row in `Plan.matrices` that applies to the box and all that is in it, or 0. `clip` lies
     /// outside of it; clips below `clip` are inside.
     matrix: u32
-    /// Row in `Plan.solids`: how the box maps to the page with its depth, or 0 outside of 3D scenes. It
+    /// Row in `Plan.solids`: how the box maps to the page with its depth, or 0 without depth. It
     /// includes the boxes around it that share the scene, and so does `matrix`.
     solid: u32
     /// It shares the space of the layer around it.
@@ -68,6 +79,12 @@ priv struct Layer {
     keeps_depth: bool
     /// Something in it blends with what is below, but not beyond this stacking context.
     isolates: bool
+    /// The compositor moves something in it.
+    holds_scroller: bool
+    /// The compositor draws it or something in it, so it is what carries out `clip-path` too.
+    holds_plane: bool
+    /// Its transform only makes it larger or smaller.
+    scales: bool
 }
 
 /// One element's `text-decoration`, and its place in the chain of those around it.
@@ -101,12 +118,26 @@ priv struct Plan {
     inks: Vec<RectF>
     /// How far anything draws beyond its box at most: shadows, outlines, letters.
     reach: f32
+    /// The same for the bounds of the sheets, if there are any. Boxes that show nothing count here.
+    seen: Vec<RectF>
+    /// The page, the window, and what scrolls or sticks on its own.
+    spaces: Vec<Space>
+    /// Chromium draws some boxes apart from the page.
+    has_sheets: bool
+    /// Something sticks, is fixed or scrolls, even if it can't go anywhere now.
+    has_corners: bool = false
     /// What is inside each `svg`, by fragment. The caller fills it in.
     svgs: Vec<SvgDrawing>
+    /// `text-emphasis`, in the order of fragments. The caller fills it in.
+    accents: Vec<Accents>
     /// Where the window is on the page. The caller fills it in.
     view: nt.base.Rect
     /// All that can be scrolled to. The caller fills it in.
     page: nt.base.Rect
+    /// Highlighted text. The caller fills it in.
+    lights: Highlights
+    /// Device px in a CSS px. The caller fills it in.
+    dpr: f32
     /// The element that paints its background on the canvas instead of its box, or none.
     canvas: nt.base.NodeId
     /// The root element, or none.
@@ -130,7 +161,7 @@ priv fn style_paints_alone(styles: nt.style.Styles, id: nt.base.StyleId) -> bool
 /// Properties that only a box can have, not an inline.
 priv fn is_transformed(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
     if styles.style(id).rare == 0 { return false }
-    for p in [nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE, nt.css.prop.PERSPECTIVE] {
+    for p in [nt.css.prop.TRANSFORM, nt.css.prop.TRANSLATE, nt.css.prop.ROTATE, nt.css.prop.SCALE, nt.css.prop.PERSPECTIVE, nt.css.prop.OFFSET_PATH] {
         if rare_value(styles, id, p) is .Some(_) { return true }
     }
     if styles.rare_of(id).get(nt.css.prop.TRANSFORM_STYLE) is .Some(v) && v.is_kw(nt.css.kw.PRESERVE_3D) { return true }
@@ -144,7 +175,7 @@ priv fn hides_back(styles: nt.style.Styles, id: nt.base.StyleId) -> bool {
 /// Whether a box is laid out like one but painted as a unit, as if it were a layer without z-index.
 priv fn is_atomic(display: nt.style.Display) -> bool {
     match display {
-        .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => true
+        .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .InlineFlowRootListItem => true
         _ => false
     }
 }
@@ -188,13 +219,13 @@ priv fn context_in_document(doc: nt.dom.Doc, tree: nt.layout.Tree, p: Plan, from
 
 priv fn plan(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, mut ledger: nt.base.Ledger) -> Plan {
     let zero = nt.base.Lu.zero()
-    let nowhere = Place { x: zero, y: zero, frame: zero, clip: 0, inner: 0, layer: 0, decor: 0, baseline: .None, start: zero, below: UNSEEN }
+    let nowhere = Place { x: zero, y: zero, frame: zero, clip: 0, inner: 0, space: 0, within: 0, layer: 0, decor: 0, baseline: .None, start: zero, below: UNSEEN }
     let open = RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     let p = Plan {
         cuts: false
-        places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open }]
-        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false }]
-        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None, start: .None }], order: [], lists: [], matrices: [Matrix.identity()], solids: [nt.style.IDENTITY], inks: [], reach: 0.0, svgs: [], view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
+        places: Vec.filled<Place>(tree.fragments.len(), nowhere), clips: [Clip { parent: 0, depth: 0, shape: open, space: WINDOW_SPACE, origin: .None }]
+        layers: [Layer { fragment: 0, context: 0, z: 0, stacks: true, clip: 0, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false, holds_scroller: false, holds_plane: false, scales: false }]
+        decors: [Decor { outer: 0, style: nt.style.INITIAL, top: .None, start: .None }], order: [], lists: [], matrices: [Matrix.identity()], solids: [nt.style.IDENTITY], inks: [], reach: 0.0, seen: [], spaces: first_spaces(), has_sheets: false, svgs: [], accents: [], lights: Highlights.none(), view: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, page: nt.base.Rect { x: zero, y: zero, w: zero, h: zero }, dpr: 1.0, canvas: nt.base.NodeId.none(), root: nt.base.NodeId.none()
     }
     p.places[0].below = 0
     let root = nt.base.NodeId.none()
@@ -244,13 +275,26 @@ priv fn box_around(tree: nt.layout.Tree, i: u64) -> u64 {
     at
 }
 
+/// Everything that transforms fragment `i`, without the origin.
+priv fn moved_matrix(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64) -> Option<nt.style.Matrix4> {
+    let id = tree.fragments[i].style
+    let r = tree.fragments[i].rect
+    let (w, h) = (r.w.to_f64().to_f32(), r.h.to_f64().to_f32())
+    if rare_value(styles, id, nt.css.prop.OFFSET_PATH) is .None { return nt.style.own_matrix(styles, id, w, h) }
+    let (ox, oy, _) = position_in(styles, id, nt.css.prop.TRANSFORM_ORIGIN, w, h)
+    nt.style.own_matrix_with(styles, id, w, h, motion_of(styles, tree, i, ox, oy))
+}
+
 /// The matrix of a transformed box within `scene`, if it has any or `always`. Moves the box to whole px unless the
 /// transform only moves it: Blink's CanPropagateSubpixelAccumulation.
 priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, mut here: Place, scene: nt.style.Matrix4, always: bool) -> Option<nt.style.Matrix4> {
-    let id = tree.fragments[i].style
-    let r = tree.fragments[i].rect
+    // kPreventingSubpixelAccumulationReasons.
+    if will_move(styles, tree, i) || is_pinned(styles, tree, i) {
+        here.x = nt.base.Lu.from_px(here.x.round())
+        here.y = nt.base.Lu.from_px(here.y.round())
+    }
     let own = nt.style.IDENTITY
-    match nt.style.own_matrix(styles, id, r.w.to_f64().to_f32(), r.h.to_f64().to_f32()) {
+    match moved_matrix(styles, tree, i) {
         .Some(m) => { own = m }
         .None => if !always { return .None }
     }
@@ -268,12 +312,34 @@ priv fn Plan.matrix_of(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, i
     .Some(scene.then(whole))
 }
 
-/// PaintLayer::HasNonIsolatedDescendantWithBlendMode. The page itself needs no mark.
+/// PaintLayer::HasNonIsolatedDescendantWithBlendMode. The page itself needs no mark. One with a backdrop
+/// filter in it is no group just for being scaled.
 priv fn Plan.find_isolation(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree) {
     for i in 1..p.layers.len() {
         let l = p.layers[i]
+        if rare_value(styles, tree.fragments[l.fragment.to_u64()].style, nt.css.prop.BACKDROP_FILTER) is .Some(_) {
+            let at = i.to_u32()
+            while at != 0 && at != IN_DRAWING {
+                p.layers[at.to_u64()].scales = false
+                at = p.layers[at.to_u64()].context
+            }
+        }
+        if rare_value(styles, tree.fragments[l.fragment.to_u64()].style, nt.css.prop.BACKDROP_FILTER) is .Some(_) || mix_of(styles, tree.fragments[l.fragment.to_u64()].style) != BLEND_NORMAL {
+            // It has to see what is below the contents, so these stay in the picture around them.
+            let at = l.clip.to_u64()
+            while at != 0 {
+                p.clips[at].origin = .None
+                at = p.clips[at].parent.to_u64()
+            }
+        }
         if l.context != 0 && l.context != IN_DRAWING && mix_of(styles, tree.fragments[l.fragment.to_u64()].style) != BLEND_NORMAL { p.layers[l.context.to_u64()].isolates = true }
     }
+}
+
+/// Whether all that a transform does is in the four numbers of a gfx::AxisTransform2d.
+priv fn is_axis_aligned(m: nt.style.Matrix4) -> bool {
+    for k in 0..16u64 { if k != 0 && k != 3 && k != 5 && k != 7 && m.m[k] != nt.style.IDENTITY.m[k] { return false } }
+    true
 }
 
 /// The transform `own` of fragment `i` about its origin, with its parent's perspective. `at` and `up`
@@ -284,9 +350,9 @@ priv fn placed(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, own: nt.st
     let id = tree.fragments[i].style
     let r = tree.fragments[i].rect
     let (ox, oy, oz) = position_in(styles, id, nt.css.prop.TRANSFORM_ORIGIN, r.w.to_f64().to_f32(), r.h.to_f64().to_f32())
-    // Blink keeps these numbers as f32.
-    let inside = nt.style.IDENTITY
-    for k in 0..16u64 { inside.m[k] = own.m[k].to_f32().to_f64() }
+    // gfx::Transform keeps the numbers as f32 as long as it only scales and moves.
+    let inside = own
+    if is_axis_aligned(own) { for k in 0..16u64 { inside.m[k] = own.m[k].to_f32().to_f64() } }
     let whole = nt.style.moving(at.x.to_f64(), at.y.to_f64(), 0.0).then(nt.style.about(inside, ox, oy, oz))
     // The perspective of the box around it acts on this box's depth.
     let k = tree.fragments[i].parent.raw.to_u64()
@@ -313,7 +379,7 @@ pub fn transform_of(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, at: n
         let (x, y) = foreign_corner(styles, tree, i)
         return .Some(matrix_from(nt.svg.Affine.moving(up.x.to_f64(), up.y.to_f64()).then(t.to_root).then(nt.svg.Affine.moving(x - up.x.to_f64(), y - up.y.to_f64()))))
     }
-    let own = nt.style.own_matrix(styles, f.style, f.rect.w.to_f64().to_f32(), f.rect.h.to_f64().to_f32())?
+    let own = moved_matrix(styles, tree, i)?
     .Some(flat(placed(styles, tree, i, own, at, up).then(nt.style.moving(-at.x.to_f64(), -at.y.to_f64(), 0.0))))
 }
 
@@ -342,30 +408,38 @@ pub fn way_out(styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, x: f32, y:
 
 /// Fills [[Plan.inks]] if a group will need the bounds of what is in it.
 priv fn Plan.find_inks(mut p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree) {
-    let any = false
+    let any = p.solids.len() > 1
     for l in p.layers {
         let id = tree.fragments[l.fragment.to_u64()].style
-        if l.keeps_depth || l.isolates || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_) { any = true }
+        if l.keeps_depth || l.isolates || l.scales || is_group(styles, id) || rare_value(styles, id, nt.css.prop.FILTER) is .Some(_) { any = true }
     }
-    if !any { return }
-    p.inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
-    for i in 0..p.places.len() { if p.places[i].below & UNSEEN == 0 { p.inks[i] = own_ink(doc, styles, tree, p.places[i], i) } }
+    if any { p.inks = p.inks_of(doc, styles, tree, false) }
+    if p.has_sheets { p.seen = p.inks_of(doc, styles, tree, true) }
+}
+
+priv fn Plan.inks_of(p: Plan, doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, for_sheets: bool) -> Vec<RectF> {
+    let inks = Vec.filled<RectF>(p.places.len(), RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    for i in 0..p.places.len() {
+        if p.places[i].below & UNSEEN != 0 { continue }
+        inks[i] = if for_sheets { visual_rect(styles, tree, p.places[i], i) } else { own_ink(doc, styles, tree, p.places[i], i) }
+    }
     // Children come after their parents.
     for back in 1..p.places.len() {
         let i = p.places.len() - back
-        p.join_ink(styles, tree, tree.fragments[i].parent.raw.to_u64(), i, false)
+        p.join_ink(styles, tree, mut inks, tree.fragments[i].parent.raw.to_u64(), i, false, for_sheets)
     }
     // A box taken out of the flow can hang elsewhere than the group that it is drawn in.
     for back in 1..p.layers.len() {
         let l = p.layers[p.layers.len() - back]
         if l.context == IN_DRAWING { continue }
-        p.join_ink(styles, tree, p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64(), true)
+        p.join_ink(styles, tree, mut inks, p.layers[l.context.to_u64()].fragment.to_u64(), l.fragment.to_u64(), true, for_sheets)
     }
+    inks
 }
 
-priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, into: u64, from: u64, by_context: bool) {
+priv fn Plan.join_ink(p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree, mut inks: Vec<RectF>, into: u64, from: u64, by_context: bool, clips: bool) {
     let to = into
-    let b = p.inks[from]
+    let b = inks[from]
     let row = p.places[from].layer.to_u64()
     if row != 0 && p.layers[row].context == IN_DRAWING { return }
     if p.layers[row].in_scene {
@@ -374,9 +448,10 @@ priv fn Plan.join_ink(mut p: Plan, styles: nt.style.Styles, tree: nt.layout.Tree
         to = if by_context { p.layers[p.layers[row].context.to_u64()].fragment.to_u64() } else { tree.fragments[p.layers[row].fragment.to_u64()].parent.raw.to_u64() }
         row = p.places[from].layer.to_u64()
     }
-    let a = p.inks[to]
+    let a = inks[to]
     if row != 0 { b = p.matrices[p.layers[row].matrix.to_u64()].bounds(filtered_ink(filters_of(styles, tree.fragments[from].style).view_of(), b)) }
-    if !b.is_empty() { p.inks[to] = if a.is_empty() { b } else { a.union(b) } }
+    if clips && !by_context && p.places[to].inner != p.places[to].clip { b = b.overlap(p.clips[p.places[to].inner.to_u64()].shape.rect) }
+    if !b.is_empty() { inks[to] = if a.is_empty() { b } else { a.union(b) } }
 }
 
 /// Whether fragment `i` certainly draws nothing but its children. Chromium makes a group no larger than
@@ -404,7 +479,7 @@ priv fn own_ink(doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, 
         // Spaces between boxes have no letters that need the room.
         let node = tree.fragments[i].node
         let empty = !node.is_none() && tree.fragments[i].pseudo == .None && doc.text(node).trim().len() == 0
-        let room = if empty { 0.0 } else { 2.0 * styles.font_of(id).size }
+        let room = if empty { 0.0 } else { 2.0 * styles.font_of(id).size + 2.0 * stroke_width(styles, id) }
         out = out.outset(EdgesF { top: room, right: room, bottom: room, left: room })
         if text_shadow_of(styles, id) is .Some(v) { return with_shadows(styles, id, v, out) }
         return out
@@ -435,6 +510,26 @@ priv fn style_reach(styles: nt.style.Styles, id: nt.base.StyleId) -> f32 {
     8.0 + maxf(maxf(-all.x, all.right() - side), maxf(maxf(-all.y, all.bottom() - side), ring))
 }
 
+/// What Blink records as the visual rectangle of a box or a text. A box without anything to see counts,
+/// because it can be hit. BoxPainter::VisualRect and ObjectPainter::RecordHitTestData.
+priv fn visual_rect(styles: nt.style.Styles, tree: nt.layout.Tree, at: Place, i: u64) -> RectF {
+    let f = tree.fragments[i]
+    if i == 0 || f.kind == .Line || styles.text_of(f.style).visibility != .Visible { return RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let out = unsnapped_rect(rect_at(at, f.rect))
+    // The replayer adds what glyphs show outside of the box.
+    if f.kind == .Text {
+        let pen = stroke_width(styles, f.style)
+        if pen > 0.0 { out = out.outset(EdgesF { top: pen, right: pen, bottom: pen, left: pen }) }
+        return whole_px(if text_shadow_of(styles, f.style) is .Some(v) { with_shadows(styles, f.style, v, out) } else { out })
+    }
+    let o = styles.paint_of(f.style).outline
+    // OutlinePainter::OutlineOutsetExtent.
+    let more = if o.width.raw > 0 { maxf((if o.auto { nt.base.Lu.from_px(2) } else { o.width }).add(o.offset).to_f64().to_f32(), 0.0) } else { 0.0 }
+    let all = out.outset(EdgesF { top: more, right: more, bottom: more, left: more })
+    if box_shadow_of(styles, f.style) is .Some(v) { all = all.union(with_shadows(styles, f.style, v, out)) }
+    if is_blank(styles, tree, i) { snapped_rect(rect_at(at, f.rect)) } else { whole_px(all) }
+}
+
 priv fn with_shadows(styles: nt.style.Styles, id: nt.base.StyleId, all: nt.css.Value, box: RectF) -> RectF {
     let out = box
     for k in 0..entry_count(all) {
@@ -457,12 +552,12 @@ priv fn Plan.place(
     let own = node.is_none() == false && tree.fragments[i].pseudo == .None
     let id = tree.fragments[i].style
     let here = Place {
-        x: up.x.add(rect.x), y: up.y.add(rect.y), frame: up.frame, clip: up.inner, inner: up.inner, layer: 0, decor: up.decor
+        x: up.x.add(rect.x), y: up.y.add(rect.y), frame: up.frame, clip: up.inner, inner: up.inner, space: up.within, within: up.within, layer: 0, decor: up.decor
         baseline: up.baseline, start: up.start, below: 0
     }
     // `position-visibility` hides the box with all that is in it, which can stand in layers of its own.
     if tree.fragments[i].edges & nt.layout.HIDDEN != 0 && kind == .Box {
-        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape: RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) })
+        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape: RRect.sharp(RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }), space: here.space, origin: .None })
         here.clip = (p.clips.len() - 1).to_u32()
         here.inner = here.clip
     }
@@ -505,16 +600,29 @@ priv fn Plan.place(
     }
     // PaintLayerStackingNode appends these after all other layers, whatever their z-index.
     let on_top = parent == 0 && !node.is_none() && node != root && (styles.is_on_top(node) || tree.fragments[i].pseudo == .Picker)
-    let stacks = on_top || will_stack || transforms || own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
+    // HasCurrentOpacityAnimation and the like: whatever the value is now.
+    let animated = kind != .Inline && styles.motion.on_compositor(node, tree.fragments[i].pseudo) != 0
+    let stacks = on_top || will_stack || animated || transforms || own && node == root || box.position == .Fixed || box.position == .Sticky || has_z || look.opacity < 1.0
         || contained & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0 || style_paints_alone(styles, id)
     if is_isolated(contained) || kind != .Inline && will & nt.style.WILL_SNAP != 0 {
         here.x = nt.base.Lu.from_px(here.x.round())
         here.y = nt.base.Lu.from_px(here.y.round())
     }
+    if box.position is .Fixed | .Sticky || tree.scrollers.len() > 1 { p.has_corners = true }
+    if box.position == .Fixed && parent == 0 {
+        here.space = WINDOW_SPACE
+        p.has_sheets = true
+    } else if box.position == .Sticky && kind != .Inline {
+        let (x, y) = tree.sticking(styles, i)
+        if x.is_some() || y.is_some() {
+            here.space = add_space(mut p, Space { around: up.within, motion: .Sticky, fragment: i.to_u32(), ..p.spaces[0] })
+        }
+    }
+    here.within = here.space
     if is_foreign {
         here.layer = p.layers.len().to_u32()
         within = here.layer
-        p.layers.push(Layer { fragment: i.to_u32(), context: IN_DRAWING, z: 0, stacks: true, clip: here.clip, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false })
+        p.layers.push(Layer { fragment: i.to_u32(), context: IN_DRAWING, z: 0, stacks: true, clip: here.clip, cut: 0, matrix: 0, solid: 0, in_scene: false, keeps_depth: false, isolates: false, holds_scroller: false, holds_plane: false, scales: false })
     } else if positioned || stacks {
         let row = p.layers.len().to_u32()
         if on_top { within = 0 }
@@ -528,11 +636,11 @@ priv fn Plan.place(
         let outer = p.places[box_around(tree, i)].layer.to_u64()
         let in_scene = transforms && p.layers[outer].keeps_depth && outer.to_u32() == within
         let keeps_depth = kind != .Inline && !(own && node == root) && preserves_depth(styles, id)
-        if transforms && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth) is .Some(m) {
+        if (transforms || will_move(styles, tree, i)) && kind != .Inline && p.matrix_of(styles, tree, i, mut here, if in_scene { p.solids[p.layers[outer].solid.to_u64()] } else { nt.style.IDENTITY }, in_scene || keeps_depth) is .Some(m) {
             let shown = flat(m)
             // A box that keeps depth hides its own back alone, when it is drawn.
             if hides_back(styles, id) && shows_back(m) && !keeps_depth { shown = Matrix { m: [0.0; 9] } }
-            if in_scene || keeps_depth {
+            if in_scene || keeps_depth || is_deep(styles, id) || is_apart(styles, tree, i) || is_pinned(styles, tree, i) {
                 solid = p.solids.len().to_u32()
                 p.solids.push(m)
             }
@@ -541,7 +649,14 @@ priv fn Plan.place(
                 p.matrices.push(shown)
             }
         }
-        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false })
+        p.layers.push(Layer { fragment: i.to_u32(), context: within, z, stacks, clip: here.clip, cut: 0, matrix, solid, in_scene, keeps_depth, isolates: false, holds_scroller: false, holds_plane: false, scales: transforms && kind != .Image && only_scales(styles, id, will_move(styles, tree, i), rect.w.to_f64().to_f32(), rect.h.to_f64().to_f32()) })
+        if kind != .Inline && (is_apart(styles, tree, i) || transforms && is_deep(styles, id)) {
+            let at = row.to_u64()
+            while at != 0 && at != IN_DRAWING.to_u64() && !p.layers[at].holds_plane {
+                p.layers[at].holds_plane = true
+                at = p.layers[at].context.to_u64()
+            }
+        }
         p.widen_clips(within, here.clip)
         here.layer = row
         if p.cuts && box.position == .Fixed { p.cut_like_ancestors(doc, tree, i, mut here) }
@@ -551,11 +666,6 @@ priv fn Plan.place(
             p.cuts = true
         }
         if stacks { within = row }
-    }
-    if (box.position == .Absolute || box.position == .Fixed) && css_clip(styles, id, rect_at(here, rect)) is .Some(shape) {
-        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
-        here.clip = (p.clips.len() - 1).to_u32()
-        here.inner = here.clip
     }
     // StopPropagateTextDecorations.
     if box.float != .None || box.position == .Absolute || box.position == .Fixed || is_atomic(box.display) { here.decor = 0 }
@@ -586,8 +696,19 @@ priv fn Plan.place(
         // `clip` can apply to one axis alone.
         if box.overflow_x == .Visible && !contains { shape = RRect.sharp(RectF { x: -FAR, w: 2.0 * FAR, ..shape.rect }) }
         if box.overflow_y == .Visible && !contains { shape = RRect.sharp(RectF { y: -FAR, h: 2.0 * FAR, ..shape.rect }) }
-        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
+        p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape, space: here.space, origin: .None })
         here.inner = (p.clips.len() - 1).to_u32()
+        if tree.scroller_at(nt.base.FragmentId { raw: i.to_u32() }) is .Some(k) && scrolls_apart(doc, tree, k, node, box) {
+            here.within = add_contents(mut p, tree, k, here.space, shape.rect)
+            let s = tree.scrollers[k]
+            p.clips[here.inner.to_u64()].origin = .Some(PointF { x: (here.x.round() - s.x).to_f32(), y: (here.y.round() - s.y).to_f32() })
+            let at = within.to_u64()
+            while at != 0 && at != IN_DRAWING.to_u64() {
+                p.layers[at].holds_scroller = true
+                p.layers[at].holds_plane = true
+                at = p.layers[at].context.to_u64()
+            }
+        }
     }
     // The first can draw all over the page. Of the second, layout cuts off what painting doesn't.
     if kind == .Image && (box.overflow_x == .Visible || box.overflow_y == .Visible)
@@ -600,7 +721,7 @@ priv fn Plan.place(
 }
 
 priv fn Plan.cut(mut p: Plan, mut here: Place, shape: RRect) {
-    p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape })
+    p.clips.push(Clip { parent: here.clip, depth: p.clips[here.clip.to_u64()].depth + 1, shape, space: here.space, origin: .None })
     here.clip = (p.clips.len() - 1).to_u32()
     here.inner = here.clip
 }
@@ -689,24 +810,6 @@ priv fn whole_step(at: nt.base.Lu, by: nt.base.Lu) -> nt.base.Lu {
 
 priv const FAR: f32 = 16777216.0
 
-/// The `clip` property of a box at `at`. LayoutBox::ClipRect in Blink.
-priv fn css_clip(styles: nt.style.Styles, id: nt.base.StyleId, at: nt.base.Rect) -> Option<RRect> {
-    if styles.style(id).rare == 0 { return .None }
-    let .Some(v) = styles.rare_of(id).get(nt.css.prop.CLIP) else { return .None }
-    let .Func { name, args } = v else { return .None }
-    if name.raw != nt.css.kw.RECT { return .None }
-    let sides: Vec<Option<nt.base.Lu>> = []
-    for a in args {
-        if a is .List { items, .. } { for x in items { sides.push(clip_edge(x)) } } else { sides.push(clip_edge(a)) }
-    }
-    if sides.len() != 4 { return .None }
-    let top = at.y.add(sides[0] ?? ZERO)
-    let right = if sides[1] is .Some(x) { at.x.add(x) } else { at.x.add(at.w) }
-    let bottom = if sides[2] is .Some(y) { at.y.add(y) } else { at.y.add(at.h) }
-    let left = at.x.add(sides[3] ?? ZERO)
-    .Some(RRect.sharp(snapped_rect(nt.base.Rect { x: left, y: top, w: right.sub(left).max(ZERO), h: bottom.sub(top).max(ZERO) })))
-}
-
 /// `None` for `auto`.
 priv fn clip_edge(v: nt.css.Value) -> Option<nt.base.Lu> {
     if v.is_kw(nt.css.kw.AUTO) { return .None }
@@ -766,7 +869,8 @@ priv fn Plan.sort_layers(mut p: Plan, tree: nt.layout.Tree) {
 
 /// Whose background covers the canvas: the root's, or the body's if the root has none.
 priv fn canvas_source(doc: nt.dom.Doc, styles: nt.style.Styles, root: nt.base.NodeId) -> nt.base.NodeId {
-    if root.is_none() || has_background(styles, styles.of(root)) { return root }
+    // An image in place of the root leaves no box for the body.
+    if root.is_none() || has_background(styles, styles.of(root)) || styles.is_replaced(styles.of(root)) { return root }
     open_body(doc, styles, root)
 }
 
@@ -792,19 +896,12 @@ priv fn note_gaps(styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.No
 
 priv fn note_group(g: nt.style.RareGroup, node: nt.base.NodeId, mut ledger: nt.base.Ledger) {
     for v in g.values {
-        if v.prop.raw == nt.css.prop.BACKGROUND_CLIP && has_border_area(v.value) { ledger.note(.Paint, .Visual, "paint.background-clip", node) }
         if v.prop.raw == nt.css.prop.FILTER && has_url(v.value) { ledger.note(.Paint, .Visual, "paint.filter-url", node) }
+        if v.prop.raw == nt.css.prop.OFFSET_PATH && v.value is .Url(_) { ledger.note(.Paint, .Visual, "paint.property.offset-path", node) }
         if v.prop.raw == nt.css.prop.MASK_IMAGE && has_page_reference(v.value) { ledger.note(.Paint, .Visual, "paint.mask-image", node) }
         if !is_gap(v.prop.raw) || v.value.is_kw(nt.css.kw.NONE) || v.value.is_kw(nt.css.kw.NORMAL) || v.value.is_kw(nt.css.kw.AUTO) { continue }
         ledger.note(.Paint, .Visual, "paint.property.${v.prop.name()}", node)
     }
-}
-
-priv fn has_border_area(v: nt.css.Value) -> bool {
-    for i in 0..entry_count(v) {
-        if entry(v, i).is_kw(nt.css.kw.BORDER_AREA) || part_count(entry(v, i)) > 1 { return true }
-    }
-    false
 }
 
 priv fn has_page_reference(v: nt.css.Value) -> bool {
@@ -831,9 +928,7 @@ priv fn is_gap(property: u16) -> bool {
     for p in [
         nt.css.prop.CORNER_TOP_LEFT_SHAPE, nt.css.prop.CORNER_TOP_RIGHT_SHAPE, nt.css.prop.CORNER_BOTTOM_LEFT_SHAPE
         nt.css.prop.CORNER_BOTTOM_RIGHT_SHAPE
-        nt.css.prop.OFFSET_PATH
-        nt.css.prop.TEXT_EMPHASIS_STYLE, nt.css.prop.TEXT_UNDERLINE_POSITION
-        nt.css.prop.WEBKIT_TEXT_STROKE_WIDTH
+        nt.css.prop.TEXT_UNDERLINE_POSITION
     ] {
         if p == property { return true }
     }

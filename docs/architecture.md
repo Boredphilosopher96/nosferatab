@@ -1,7 +1,7 @@
 # Architecture
 
-Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [performance](performance.md),
-[work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
+Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [compiled scripts](compiled-scripts.md),
+[warm starts](warm-starts.md) (a design only), [performance](performance.md), [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
 named below, and the code wins where this text lags.
 
 ## 1. The problem
@@ -138,7 +138,7 @@ since V8 objects can't move between isolates.
 none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
 agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
 Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
-100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+a second, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
 
 ### What happens when a page opens a page?
@@ -455,6 +455,11 @@ cell at a time.
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
+- **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,
+  and so does what lies over them. `engine/paint/sheets.blood` deals the list out like its compositor, for which
+  `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
+  A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
+  an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
   new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
@@ -935,6 +940,10 @@ Pages under test are mostly the user's own, but they load third-party code, so t
   [Sign-ins](sign-ins.md) has the design and what is built.
 - Page-derived keys use `std.SecureMap`. Nesting, node counts and list lengths have limits.
 - Arithmetic on page data saturates (`Lu`) or wraps on purpose. An overflow trap ends the context.
+- A page can replace every function that our JavaScript calls, so what it may not know never gets there.
+  The real head and body of an answer from another site stay in `engine/script/truths.blood`. A `Response`
+  has only a number for them, which the Cache API and service workers hand back. For the same reason each
+  operation checks by itself whose cache, registration or request a number means.
 - V8 comes prebuilt with pointer compression, as in Chromium, and without its own sandbox. The
   process boundary is the only strong defense. A hostile page can reach the other contexts of its
   process, so contexts that must not trust each other need `--isolation process`.

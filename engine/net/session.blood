@@ -182,6 +182,8 @@ priv struct Kept {
     /// While it still comes in.
     parts: Vec<u8>
     body: Body
+    /// It was too long, so nothing of it is here.
+    too_long: bool
 }
 
 /// What the pages of one browser context share. Every session has context 0, where owners begin.
@@ -213,6 +215,8 @@ pub struct Session {
     priv settings: Vec<Settings>
     /// Canceled requests that the network has not been told about.
     priv doomed: Vec<RequestId>
+    /// Requests whose bodies shall wait or go on, which the network has not been told either.
+    priv holds: Vec<(RequestId, bool)>
     priv next_id: u32
     priv observed: bool
     priv notes: Vec<Note>
@@ -243,13 +247,18 @@ pub struct Session {
 
 /// Chromium stops here too.
 priv const MAX_REDIRECTS: u32 = 20
-priv const MAX_BODY: u64 = 1 << 30
+/// For all answers that are under way.
+const MAX_BODY: u64 = 1 << 30
+/// How many unfinished requests a page can have in Chromium.
+priv const MAX_LOADS: u64 = 2650
 /// How much a driver can look at afterwards.
 priv const MAX_KEPT: u64 = 100 << 20
+/// Bytes behind the `blob:` addresses of one page.
+priv const MAX_BLOBS: u64 = 512 << 20
 
 pub fn Session.new() -> Session {
     Session {
-        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], next_id: 1, observed: false, notes: []
+        contexts: [new_context(0)], homes: [], loads: [], sockets: [], mail: [], settings: [], doomed: [], holds: [], next_id: 1, observed: false, notes: []
         kept: [], kept_bytes: 0, bodies: Bodies.new(), blobs: [], log: std.VecDeque.new(), logged: 0, scopes: [], guarded: [], has_handed: false, letters: [], now: 0.0, wall: 0.0, away: [], home: Caller.none()
     }
 }
@@ -359,8 +368,15 @@ pub fn Session.close_owner(mut s: Session, owner: u32) {
     s.guard(owner, false)
 }
 
-/// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page.
-pub fn Session.keep_blob(mut s: Session, move b: Blob) { s.blobs.push(move b) }
+/// Lets requests find `b` at its address until [[Session.drop_blob]] or the end of its page. False when
+/// the addresses of that page hold too much already. The new one then leads nowhere.
+pub fn Session.keep_blob(mut s: Session, move b: Blob) -> bool {
+    let held = b.bytes.len()
+    for x in s.blobs { if x.owner == b.owner { held += x.bytes.len() } }
+    if held > MAX_BLOBS { return false }
+    s.blobs.push(move b)
+    true
+}
 pub fn Session.drop_blob(mut s: Session, url: view str, owner: u32) { s.blobs.retain({ b => b.url != url || !b.is_open_to(owner) }) }
 
 /// A copy of what `url` stands for, if `owner` can load it. It outlives the address.
@@ -482,7 +498,7 @@ pub fn Session.has_news(s: Session, owner: u32) -> bool { s.mail.any({ m => m.ow
 /// Whether [[Session.step]] has something to do without waiting for the network.
 pub fn Session.is_ready(s: Session) -> bool {
     for l in s.loads { if l.state == .New || l.state == .Ready { return true } }
-    !s.mail.is_empty() || !s.doomed.is_empty() || sockets_ready(s)
+    !s.mail.is_empty() || !s.doomed.is_empty() || !s.holds.is_empty() || sockets_ready(s)
 }
 
 /// Whether an answer is due from the network, so that waiting in [[Session.step]] makes sense.
@@ -493,7 +509,13 @@ pub fn Session.is_waiting(s: Session) -> bool {
 
 /// Tells the network about requests that were given up. A step does that too, but the pages that asked
 /// for them can all be gone, and then nobody takes a step.
-pub fn Session.call_off(mut s: Session) needs { Fetcher } { for id in std.mem.take(mut s.doomed) { Fetcher.cancel(id) } }
+pub fn Session.call_off(mut s: Session) needs { Fetcher } {
+    for h in std.mem.take(mut s.holds) { Fetcher.hold(h.0, h.1) }
+    for id in std.mem.take(mut s.doomed) { Fetcher.cancel(id) }
+}
+
+/// Lets the rest of a body wait at the server, or go on. For one that nobody reads.
+pub fn Session.hold(mut s: Session, id: RequestId, on: bool) { if s.find(id).is_some() { s.holds.push((id, on)) } }
 
 /// Sends what is new and takes what has arrived. Waits up to `wait_ns` for something when there is
 /// nothing else to do. Answers whether any request got further.
@@ -505,11 +527,22 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
     moved = step_sockets(mut s) || moved
     if s.is_waiting() {
         let events: Vec<Event> = []
-        Fetcher.poll(if moved || !s.mail.is_empty() { 0 } else { wait_ns }, mut events)
+        let left = std.num.min(wait_ns, s.patience(std.sys.Clock.now()) ?? wait_ns)
+        Fetcher.poll(if moved || !s.mail.is_empty() { 0 } else { left }, mut events)
         s.now = std.sys.Clock.now().to_f64() / 1_000_000.0
         for e in move events {
             moved = true
             take_event(mut s, move e)
+        }
+        // Where a redirect or a preflight leads is known before its body ends, which may be never.
+        for i in 0..s.loads.len() {
+            if s.loads[i].state == .Sent && s.loads[i].next.is_some() {
+                Fetcher.cancel(s.loads[i].id)
+                conclude(mut s, i)
+            } else if s.loads[i].state == .Preflight && s.loads[i].preflighted {
+                Fetcher.cancel(s.loads[i].id)
+                s.loads[i].state = .Ready
+            }
         }
         // A redirect goes on at once.
         let _ = s.send_new()
@@ -524,7 +557,19 @@ pub fn Session.step(mut s: Session, wait_ns: u64) -> bool needs { Fetcher, std.s
 fn Session.send_new(mut s: Session) -> bool needs { Fetcher, std.sys.Fs } {
     let moved = false
     let i: u64 = 0
+    // Unfinished requests before the one at `i` by page, once there are enough to look.
+    let is_crowded = s.loads.len() > MAX_LOADS
+    let open: Vec<(u32, u64)> = []
     while i < s.loads.len() {
+        if is_crowded {
+            let owner = s.loads[i].ask.owner
+            let at = open.find_index({ o => o.0 == owner }) ?? open.len()
+            if at == open.len() { open.push((owner, 0)) }
+            if s.loads[i].state == .New && open[at].1 >= MAX_LOADS {
+                moved = true
+                give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the page has $MAX_LOADS unfinished requests")
+            } else if s.loads[i].state != .Done { open[at].1 += 1 }
+        }
         // A redirect to a `data:` URL or a fulfilled one leaves a new request in the same place.
         while s.loads[i].state == .New || s.loads[i].state == .Ready {
             moved = true
@@ -617,7 +662,7 @@ pub fn Session.settings_of(s: Session, owner: u32) -> Option<view Settings> from
 /// The body of an answer, while its request is paused or if the log was on.
 pub fn Session.body(s: Session, id: RequestId) -> Option<Vec<u8>> {
     for l in s.loads { if l.id == id && l.state == .PausedResponse { return .Some(l.body.clone()) } }
-    for k in s.kept { if k.id == id { return .Some(if k.parts.is_empty() { s.bodies.get(k.body).to_vec() } else { k.parts.clone() }) } }
+    for k in s.kept { if k.id == id && !k.too_long { return .Some(if k.parts.is_empty() { s.bodies.get(k.body).to_vec() } else { k.parts.clone() }) } }
     .None
 }
 
@@ -863,7 +908,10 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
                 if !problem.is_empty() {
                     Fetcher.cancel(id)
                     refuse_cors(mut s, i, problem)
-                } else { permit(mut s, i, headers) }
+                } else {
+                    permit(mut s, i, headers)
+                    s.loads[i].preflighted = true
+                }
                 return
             }
             if status == 401 && log_in(mut s, i, headers) {
@@ -905,14 +953,21 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             }
             if s.loads[i].state != .Sent || s.loads[i].next.is_some() || s.loads[i].again { return }
             s.loads[i].past.decoded += bytes.len()
-            if s.loads[i].body.len() + bytes.len() > MAX_BODY {
+            // Together, since many small bombs weigh as much as a large one.
+            let held = bytes.len()
+            for l in s.loads { held += l.body.len() }
+            if held > MAX_BODY {
                 Fetcher.cancel(id)
-                give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answer is larger than 1 GB")
+                give_up(mut s, i, "net::ERR_INSUFFICIENT_RESOURCES", "the answers under way are larger than 1 GB")
                 return
             }
             if s.tells(i) { s.notes.push(.Received { id, owner: s.loads[i].ask.owner, bytes: bytes.len(), at: s.now }) }
             if streams(s, i) {
                 if s.loads[i].keeps { s.loads[i].copy.push_bytes(bytes) }
+                if s.loads[i].copy.len() > MAX_ENTRY {
+                    s.loads[i].keeps = false
+                    s.loads[i].copy = []
+                }
                 if s.tells(i) { keep_body(mut s, id, bytes) }
                 s.mail.push(Mail { owner: s.loads[i].ask.owner, news: .Piece { id, bytes: move bytes } })
             } else if s.loads[i].body.is_empty() {
@@ -928,7 +983,6 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
             let .Some(i) = s.find(id) else { return }
             if s.loads[i].state == .Ready { return }
             if s.loads[i].state == .Preflight {
-                s.loads[i].preflighted = true
                 s.loads[i].state = .Ready
                 return
             }
@@ -950,7 +1004,8 @@ priv fn take_event(mut s: Session, move e: Event) needs { Fetcher } {
         }
         .Failed { id, reason, detail } => {
             let .Some(i) = s.find(id) else { return }
-            if s.loads[i].state == .Ready { return }
+            // [[Session.step]] goes on without the rest of the body.
+            if s.loads[i].state == .Ready || s.loads[i].next.is_some() || s.loads[i].state == .Preflight && s.loads[i].preflighted { return }
             give_up(mut s, i, move reason, detail)
         }
     }
@@ -1348,18 +1403,20 @@ priv fn give_up(mut s: Session, i: u64, move reason: str, detail: str) {
 
 /// Adds to the body that [[Session.body]] answers with, and forgets old ones when there are too many.
 priv fn keep_body(mut s: Session, id: RequestId, bytes: [u8]) {
-    if bytes.len() > MAX_KEPT { return }
+    let at = s.kept.len()
+    for k in 0..at { if s.kept[k].id == id { at = k } }
+    if at == s.kept.len() { s.kept.push(Kept { id, parts: [], body: Body { row: 0, size: 0 }, too_long: false }) }
+    if s.kept[at].too_long { return }
+    if s.kept[at].parts.len() + bytes.len() > MAX_KEPT {
+        s.kept_bytes -= s.kept[at].parts.len()
+        s.kept[at] = Kept { id, parts: [], body: Body { row: 0, size: 0 }, too_long: true }
+        return
+    }
     s.kept_bytes += bytes.len()
-    let last = s.kept.len()
-    let known = false
-    for k in 0..last { if s.kept[k].id == id {
-        s.kept[k].parts.push_bytes(bytes)
-        known = true
-    } }
-    if !known { s.kept.push(Kept { id, parts: bytes.to_vec(), body: Body { row: 0, size: 0 } }) }
+    s.kept[at].parts.push_bytes(bytes)
     while s.kept_bytes > MAX_KEPT && s.kept.len() > 1 {
-        s.kept_bytes -= s.kept[0].body.size + s.kept[0].parts.len()
-        let _ = s.kept.remove(0) ?? Kept { id, parts: [], body: Body { row: 0, size: 0 } }
+        let old = s.kept.remove(0) ?? break
+        s.kept_bytes -= old.body.size + old.parts.len()
     }
 }
 

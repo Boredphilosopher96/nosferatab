@@ -4,17 +4,22 @@
 /// has one entry for each address.
 namespace nt.store
 
-/// Bytes that the caches of one origin may take. Chromium goes by the disk, but these are in memory.
-pub const CACHE_QUOTA: u64 = 256 * 1024 * 1024
+/// Bytes that the caches of one origin may take, with padding. Chromium goes by the disk, but these are in memory.
+pub const CACHE_QUOTA: u64 = 512 * 1024 * 1024
 
 /// One request with its answer.
 pub struct Cached {
     pub id: u32
     /// The address without its fragment.
     pub url: str
-    /// All about both but the body, in a form that `nt.script` knows.
-    pub about: str
+    /// Address and headers of the request, in a form that `nt.script` knows.
+    pub asked: str
+    /// Status, headers and more of the answer. Scripts get only what `nt.script` takes out for them.
+    pub head: str
     pub body: Vec<u8>
+    /// Counts as bytes too. It hides how long an answer is that the page may not read, which a page could
+    /// find out by filling the rest of its quota.
+    pub padding: u32
 }
 
 struct Cache {
@@ -40,9 +45,11 @@ struct Shed {
     gone: Vec<(str, str)>
     /// Those that the last pack left out, for [[Store.take_back]].
     gone_sent: Vec<(str, str)>
+    /// See [[Store.cache_secret]].
+    secret: Option<[u8; 32]>
 }
 
-fn Shed.new() -> Shed { Shed { caches: [], last: 0, gone: [], gone_sent: [] } }
+fn Shed.new() -> Shed { Shed { caches: [], last: 0, gone: [], gone_sent: [], secret: .None } }
 
 fn Shed.next_id(mut s: Shed) -> u32 {
     s.last += 1
@@ -50,9 +57,17 @@ fn Shed.next_id(mut s: Shed) -> u32 {
 }
 
 fn Shed.named(s: Shed, origin: view str, name: view str) -> Option<u64> { s.caches.find_index({ c => !c.is_gone && c.origin == origin && c.name == name }) }
-priv fn Shed.at(s: Shed, id: u32) -> Option<u64> { s.caches.find_index({ c => c.id == id }) }
+/// The number alone is not enough, because a page can make one up.
+priv fn Shed.at(s: Shed, origin: view str, id: u32) -> Option<u64> { s.caches.find_index({ c => c.id == id && c.origin == origin }) }
 
-fn Cached.size(e: Cached) -> u64 { e.url.len() + e.about.len() + e.body.len() }
+fn Cached.size(e: Cached) -> u64 { e.url.len() + e.asked.len() + e.head.len() + e.body.len() + e.padding.to_u64() }
+
+/// What [[Cached.padding]] is made with. The first one that is offered stays.
+pub fn Store.cache_secret(mut s: Store, fresh: [u8; 32]) -> [u8; 32] {
+    if s.shed.secret is .Some(k) { return k }
+    s.shed.secret = .Some(fresh)
+    fresh
+}
 
 /// The cache of this name, made on first use.
 pub fn Store.open_cache(mut s: Store, origin: view str, name: view str) -> u32 {
@@ -79,24 +94,29 @@ pub fn Store.cache_names(s: Store, origin: view str) -> Vec<str> { [c.name.clone
 /// What is before the query.
 priv fn before_query(url: view str) -> view str from { url } { url[0..url.find("?") ?? url.len()] }
 
-/// The id and `about` of the entries at an address, oldest first, or of all without one.
-pub fn Store.find_cached(s: Store, cache: u32, url: Option<str>, any_query: bool) -> Vec<(u32, str)> {
-    let i = s.shed.at(cache) ?? return []
-    let .Some(want) = url else { return [(e.id, e.about.clone()) for e in s.shed.caches[i].entries] }
-    [(e.id, e.about.clone()) for e in s.shed.caches[i].entries if e.url == want || any_query && before_query(e.url) == before_query(want)]
+/// The entries at an address, oldest first, or all without one. `f` gets each and says what to keep of it.
+pub fn Store.find_cached<R>(s: Store, origin: view str, cache: u32, url: Option<str>, any_query: bool, f: view Cached -> Option<R>) -> Vec<R> {
+    let out: Vec<R> = []
+    let i = s.shed.at(origin, cache) ?? return out
+    for e in s.shed.caches[i].entries {
+        let fits = match url { .Some(want) => e.url == want || any_query && before_query(e.url) == before_query(want), .None => true }
+        if fits && f(e) is .Some(r) { out.push(r) }
+    }
+    out
 }
 
-/// The body of an answer. Nothing for an entry that is gone.
-pub fn Store.cached_body(s: Store, cache: u32, entry: u32) -> Vec<u8> {
-    let i = s.shed.at(cache) ?? return []
-    for e in s.shed.caches[i].entries { if e.id == entry { return e.body.clone() } }
-    []
+/// The head and the body of an answer. Nothing for an entry that is gone.
+pub fn Store.cached_answer(s: Store, origin: view str, cache: u32, entry: u32) -> Option<(str, Vec<u8>)> {
+    let i = s.shed.at(origin, cache)?
+    for e in s.shed.caches[i].entries { if e.id == entry { return .Some((e.head.clone(), e.body.clone())) } }
+    .None
 }
 
 /// Puts an answer in place of what was at its address. False, and no change, over the quota.
-pub fn Store.put_cached(mut s: Store, cache: u32, url: view str, about: view str, move body: Vec<u8>) -> bool {
-    let i = s.shed.at(cache) ?? return true
-    let new = Cached { id: s.shed.next_id(), url: url.to_owned(), about: about.to_owned(), body: move body }
+pub fn Store.put_cached(mut s: Store, origin: view str, cache: u32, move new: Cached) -> bool {
+    let i = s.shed.at(origin, cache) ?? return true
+    new.id = s.shed.next_id()
+    let url = new.url.clone()
     let used = new.size()
     for c in s.shed.caches { if c.origin == s.shed.caches[i].origin { for e in c.entries { if c.id != cache || e.url != url { used += e.size() } } } }
     if used > CACHE_QUOTA { return false }
@@ -106,8 +126,8 @@ pub fn Store.put_cached(mut s: Store, cache: u32, url: view str, about: view str
     true
 }
 
-pub fn Store.erase_cached(mut s: Store, cache: u32, entry: u32) -> bool {
-    let i = s.shed.at(cache) ?? return false
+pub fn Store.erase_cached(mut s: Store, origin: view str, cache: u32, entry: u32) -> bool {
+    let i = s.shed.at(origin, cache) ?? return false
     let before = s.shed.caches[i].entries.len()
     s.shed.caches[i].entries.retain({ e => e.id != entry })
     if s.shed.caches[i].entries.len() == before { return false }
@@ -140,8 +160,10 @@ fn put_cache(mut out: Vec<u8>, c: Cache) {
     put_number(mut out, c.entries.len())
     for e in c.entries {
         put_bytes(mut out, std.bytes.of_str(e.url))
-        put_bytes(mut out, std.bytes.of_str(e.about))
+        put_bytes(mut out, std.bytes.of_str(e.asked))
+        put_bytes(mut out, std.bytes.of_str(e.head))
         put_bytes(mut out, e.body)
+        put_number(mut out, e.padding.to_u64())
     }
 }
 
@@ -149,7 +171,7 @@ fn put_cache(mut out: Vec<u8>, c: Cache) {
 fn read_cache(b: [u8], mut at: u64, origin: view str) -> Option<Cache> {
     let c = Cache { id: 0, origin: origin.to_owned(), name: read_text(b, mut at)?, entries: [], is_gone: false, dirty: false, sent: false }
     let n = read_number(b, mut at)?
-    for _ in 0..n { c.entries.push(Cached { id: 0, url: read_text(b, mut at)?, about: read_text(b, mut at)?, body: read_blob(b, mut at)? }) }
+    for _ in 0..n { c.entries.push(Cached { id: 0, url: read_text(b, mut at)?, asked: read_text(b, mut at)?, head: read_text(b, mut at)?, body: read_blob(b, mut at)?, padding: read_number(b, mut at)?.to_u32() }) }
     .Some(c)
 }
 

@@ -76,6 +76,19 @@ enum { NT_V8_VALUE_NONE, NT_V8_VALUE_BOOL, NT_V8_VALUE_NUMBER, NT_V8_VALUE_TEXT 
 #define NT_V8_STAND_IN 0x5f54u
 // The name with which a worker's world opens. No page or driver can give it.
 #define NT_V8_WORKER "\x01worker"
+/* The short way for what scripts do most, setting one property of a node's inline style: by its JavaScript name, or by
+ * its CSS name as `setProperty` does. `self` is the node, the arguments are the name and the value. The name comes
+ * with what the host said of it before in `pad`, or 0. This call may answer nothing and call nothing back. It returns
+ * NT_V8_STYLE_DONE, or 1 when the operation itself has to run, plus four times what the name means. */
+#define NT_V8_STYLE_PUT 0x51du
+#define NT_V8_STYLE_SET 0x51eu
+#define NT_V8_STYLE_DONE 2
+/* The operation that the second stands for, and the one that reads `style` of a node. On that object, which the shim
+ * makes, `self` is the node. */
+#define NT_V8_STYLE 0x500u
+/* `classList` of an element, which the shim makes too. */
+#define NT_V8_CLASS_LIST 0x204u
+#define NT_V8_SET_PROPERTY 0x508u
 /* The one entry into the host. Answer with one nt_v8_ret_* or nt_v8_throw_*. No answer means
  * undefined, or for a property handler that there is no such property. Returns 0 when it could not
  * finish. The scripts that run are then stopped, up to the outermost call into V8. */
@@ -154,9 +167,9 @@ NT_API void nt_v8_interface_worker(nt_v8_rt *, uint32_t iface);
 NT_API int32_t nt_v8_member(nt_v8_rt *, uint32_t iface, uint32_t kind, uint32_t op, const uint8_t *name, size_t len, const uint8_t *args, size_t args_len, double constant);
 
 /* Makes a global object ahead of time, which is most of the work before a world's first script. Without
- * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. Also collects
- * closed worlds. Call it while nobody waits. */
-NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure);
+ * `sure`, only when an open world still needs one. Returns 0 if nothing was left to do. With `has_time`
+ * it also collects closed worlds, which takes longer. Call it while nobody waits. */
+NT_API int32_t nt_v8_prepare(nt_v8_rt *, int32_t sure, int32_t has_time);
 /* `heir` is a world whose window goes on as that of the new one, as when a frame gets another document,
  * or UINT32_MAX. */
 NT_API uint32_t nt_v8_world_open(nt_v8_rt *, const nt_v8_page *page, const uint8_t *name, size_t len, uint32_t heir);
@@ -190,7 +203,7 @@ NT_API void nt_v8_snapshot(nt_v8_rt *, uint32_t world, nt_v8_text *out);
  * than the one it was made with does without. */
 NT_API void nt_v8_use_snapshot(const uint8_t *data, size_t len);
 
-NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line); /* (js) */
+NT_API nt_v8_val nt_v8_run(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, uint32_t line, const uint8_t *code, size_t code_len); /* (js) */
 /* The text of an `on...` attribute as a function. The last scope is the innermost. */
 NT_API nt_v8_val nt_v8_compile_handler(nt_v8_rt *, uint32_t world, const uint8_t *name, size_t name_len, int32_t on_error, const uint8_t *body, size_t len, const uint8_t *url, size_t url_len, const nt_v8_val *scopes, size_t scope_count);
 /* A value that is no longer alive is not called, and the result is `undefined`. */
@@ -206,8 +219,36 @@ NT_API int32_t nt_v8_to_json(nt_v8_rt *, uint32_t world, nt_v8_val, nt_v8_text *
  * it when it is not 0. */
 NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uint8_t *name, size_t len, nt_v8_arg *out, nt_v8_text *text); /* (js) */
 
+/* Bytecode from earlier runs: docs/compiled-scripts.md. `code` of nt_v8_run and nt_v8_module is what
+ * nt_v8_code_make answered for the same source, or empty. V8 compiles as ever when it doesn't fit.
+ * nt_v8_code_record and nt_v8_code_open come before the threads of pages. */
+#define NT_V8_LONG_SCRIPT 16384 /* shorter ones compile fast enough */
+/* V8's version and settings as one number. Starts V8. */
+NT_API uint32_t nt_v8_code_tag(void);
+/* Names V8's archive and the files that it was built with. */
+NT_API void nt_v8_code_build(nt_v8_text *out);
+/* From now on V8 notes which functions of long scripts run. What the runtimes noted belongs into `folder`,
+ * and an empty one ends this. */
+NT_API void nt_v8_code_record(const uint8_t *folder, size_t len);
+NT_API void nt_v8_code_recording(nt_v8_text *out);
+/* Takes over `fd`. Each entry has 80 bytes: the key of its source, SHA-256 of the code, and where in the
+ * file it is, as an offset and a size of 8 bytes each. */
+NT_API void nt_v8_code_open(int32_t fd, uint32_t tag, const uint8_t *entries, size_t len);
+/* Whether to look for the code of a script before it runs: not while the runtime still has it. */
+NT_API int32_t nt_v8_code_wanted(nt_v8_rt *, size_t len, const uint8_t *url, size_t url_len, uint32_t line, int32_t module);
+/* The size of the code for a key, or 0. */
+NT_API uint64_t nt_v8_code_find(const uint8_t *key, size_t key_len, uint8_t *sum, size_t sum_len, uint64_t *at);
+NT_API int32_t nt_v8_code_read(uint64_t at, uint8_t *out, size_t len);
+/* How often V8 took code in this process, and how often it didn't fit. */
+NT_API void nt_v8_code_counts(uint32_t *used, uint32_t *refused);
+/* The i-th long script that a recording runtime has: its source, where the functions begin that ran after
+ * the script itself, as numbers with spaces, and whether it is a module. 0 after the last one. */
+NT_API int32_t nt_v8_code_recorded(nt_v8_rt *, size_t i, nt_v8_text *source, nt_v8_text *functions, int32_t *module);
+/* Compiles a source with these functions and runs nothing. 0 when it has a syntax error. */
+NT_API int32_t nt_v8_code_make(nt_v8_rt *, const uint8_t *source, size_t len, const uint8_t *functions, size_t functions_len, int32_t module, nt_v8_text *out);
+
 /* Modules. Link every module of a graph before evaluating its root. */
-NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
+NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len, const uint8_t *code, size_t code_len);
 /* A module without imports, whose default export is the value of a JSON text. */
 NT_API nt_v8_val nt_v8_json_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);
@@ -270,6 +311,8 @@ NT_API nt_v8_val nt_v8_undefined(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_null(nt_v8_rt *);
 NT_API nt_v8_val nt_v8_array(nt_v8_rt *, uint32_t world, const nt_v8_val *items, size_t len);
 NT_API int32_t nt_v8_same(nt_v8_rt *, nt_v8_val, nt_v8_val);
+// An object's own hash, which it keeps for life. 0 for other values.
+uint32_t nt_v8_hash(nt_v8_rt *, nt_v8_val);
 
 /* Wrappers. A world has one per node or object for as long as scripts can reach it. All wrappers
  * of a tree keep each other alive. `root` is the top of the node's tree, which gets a wrapper too,
@@ -318,13 +361,19 @@ enum { NT_V8_XML_APART = 1, NT_V8_XML_SHOWN = 2, NT_V8_SPACED = 4 };
 /* The answer to a call with NT_V8_QUICK in its operation, which the shim makes for members that
  * nt_v8_quicken names. Its arguments are bare: a node has only its id, and a text was a string already.
  * Without this answer the host must have changed nothing, and the shim makes the ordinary call. */
-enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE };
+enum { NT_V8_CHANGED = 1, NT_V8_CHANGED_FIRST, NT_V8_MADE, NT_V8_MORE, NT_V8_PLAIN = 8 };
+/* PLAIN comes with a made element that nothing in the host follows. Members with a note can wait then:
+ * ATTRIBUTE sets the one of its first text, VALUE and TEXT take a text, and APPEND a node. Records of
+ * NT_V8_WAITING with NT_V8_QUICK in `kind` are such calls: `at` is `this`, `len` and `pad` are the first
+ * argument's `at` and `len`, and `handle` has those of the second as TEXT does. A call in short form also
+ * brings the waiting ones along, before its own arguments, with their number in `pad` of `self`. */
+enum { NT_V8_NOTE_NONE, NT_V8_NOTE_ATTRIBUTE, NT_V8_NOTE_VALUE, NT_V8_NOTE_TEXT, NT_V8_NOTE_APPEND };
 #define NT_V8_QUICK 0x20000000u
 NT_API void nt_v8_ret_changed(nt_v8_rt *, uint32_t answer, nt_v8_node node, uint32_t iface, const nt_v8_tree_node *nodes, size_t count,
                                const nt_v8_element *elements, size_t element_count, const nt_v8_attr *attrs, size_t attr_count,
                                const uint8_t *values, size_t len, uint32_t rules);
 /* Of the member that was added last. */
-NT_API void nt_v8_quicken(nt_v8_rt *);
+NT_API void nt_v8_quicken(nt_v8_rt *, uint32_t note);
 /* Also beside the answer, and for as long: the nodes of the list that the call was made on. */
 NT_API void nt_v8_lend_list(nt_v8_rt *, const uint32_t *ids, size_t count);
 NT_API void nt_v8_lend_refs(nt_v8_rt *, const nt_v8_node *nodes, size_t count);
