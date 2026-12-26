@@ -386,8 +386,8 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     case 's':
       if (nothing) { a.kind = NT_V8_NULL; return true; }
       break;
-    case 'E':
-      if (v->IsNull()) { a.kind = NT_V8_TEXT; a.at = uint32_t(text.size()); return true; }
+    case 'T': case 'E':
+      if (letter == 'T' ? nothing : v->IsNull()) { a.kind = NT_V8_TEXT; a.at = uint32_t(text.size()); return true; }
       break;
     case 'n': case 'g':
       if (nothing) { a.kind = NT_V8_NULL; return true; }
@@ -395,7 +395,7 @@ bool convert(const Method &m, Local<v8::Context> cx, uint32_t i, char letter, Lo
     default: break;
   }
   switch (letter) {
-    case 'S': case 's': case 'E': {
+    case 'S': case 's': case 'E': case 'T': {
       Local<v8::String> s;
       if (!v->ToString(cx).ToLocal(&s)) return false;
       text.add(iso, s, a);
@@ -1389,7 +1389,7 @@ int32_t nt_v8_member(nt_v8_rt *rt, uint32_t iface, uint32_t kind, uint32_t op, c
       if (!optional) m.required--;
       continue;
     }
-    if (!c || !strchr("SsENnfgdlbot", c)) return -1;
+    if (!c || !strchr("SsETNnfgdlbot", c)) return -1;
     m.args += c;
     if (!optional) m.required++;
   }

@@ -109,17 +109,23 @@ priv fn takes_removed(g: Group, n: nt.base.NodeId, next: nt.base.NodeId) -> bool
     g.next == n
 }
 
+priv fn is_in_space(p: nt.page.Page, target: nt.base.NodeId, name: nt.base.Atom) -> bool {
+    nt.dom.attr_name(p.doc.node(target).ns, p.names.text(name)).uri.len() > 0
+}
+
 /// Who wants a change at `target`, and whether with the old value.
-priv fn interested(d: nt.dom.Doc, o: Observers, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom) -> Vec<(u32, bool)> {
+priv fn interested(p: nt.page.Page, o: Observers, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom) -> Vec<(u32, bool)> {
     let out: Vec<(u32, bool)> = []
+    // A filter means names in no namespace.
+    let is_spaced = kind == .Attributes && is_in_space(p, target, name)
     let at = target
     while !at.is_none() {
-        if o.watched.get_view(at.raw) is .Some(w) && w.generation == d.handle(at).generation {
+        if o.watched.get_view(at.raw) is .Some(w) && w.generation == p.doc.handle(at).generation {
             for x in w.list {
                 if at != target && !x.subtree { continue }
                 let wants = match kind {
                     .ChildList => x.kinds[0]
-                    .Attributes => x.kinds[1] && (x.filter.is_none() || has_atom(x.filter ?? [], name))
+                    .Attributes => x.kinds[1] && (x.filter.is_none() || !is_spaced && has_atom(x.filter ?? [], name))
                     .CharacterData => x.kinds[2]
                 }
                 if !wants { continue }
@@ -130,7 +136,7 @@ priv fn interested(d: nt.dom.Doc, o: Observers, target: nt.base.NodeId, kind: Mu
                 }
             }
         }
-        at = d.node(at).parent
+        at = p.doc.node(at).parent
     }
     out
 }
@@ -146,7 +152,7 @@ priv fn put_record(mut o: Observers, move r: Record, wanted: [u32]) {
 
 /// One record without old value and one with it, for those who asked.
 priv fn add_records(p: nt.page.Page, mut o: Observers, mut objects: Objects, target: nt.base.NodeId, kind: MutationKind, name: nt.base.Atom, old: Option<str>, g: Option<Group>) {
-    let who = interested(p.doc, o, target, kind, name)
+    let who = interested(p, o, target, kind, name)
     for with_old in [false, true] {
         let wanted = [w.0 for w in who if w.1 == with_old]
         if wanted.is_empty() { continue }
@@ -211,6 +217,13 @@ priv fn flush(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut open:
     }
 }
 
+/// Writes the record of one group, which goes on empty.
+priv fn flush_one(p: nt.page.Page, mut o: Observers, mut objects: Objects, mut g: Group) {
+    let parent = g.parent
+    let full = std.mem.replace(mut g, Group { parent, added: [], removed: [], next: nt.base.NodeId.none() })
+    add_records(p, mut o, mut objects, parent, .ChildList, nt.base.Atom.none(), .None, .Some(move full))
+}
+
 priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, batch: [nt.page.Mutation]) {
     // One operation can move nodes from one parent to another, one by one.
     let open: Vec<Group> = []
@@ -250,23 +263,18 @@ priv fn record_changes(p: nt.page.Page, mut o: Observers, mut objects: Objects, 
                 }
                 if parent.is_none() || p.doc.kind(node) == .ShadowRoot { continue }
                 let i = open_group(p.doc, mut open, parent)
-                if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) {
-                    flush(p, mut o, mut objects, mut open)
-                    i = open_group(p.doc, mut open, parent)
-                }
+                if !is_fresh(open[i]) && !moved && !takes_added(p.doc, open[i], batch, node) { flush_one(p, mut o, mut objects, mut open[i]) }
                 open[i].added.push(node)
             }
             .Removed { parent, node, next } => {
                 let i = open_group(p.doc, mut open, parent)
-                if !is_fresh(open[i]) && !takes_removed(open[i], node, next) {
-                    flush(p, mut o, mut objects, mut open)
-                    i = open_group(p.doc, mut open, parent)
-                }
+                if !is_fresh(open[i]) && !takes_removed(open[i], node, next) { flush_one(p, mut o, mut objects, mut open[i]) }
                 open[i].removed.push(node)
                 open[i].next = next
                 follow_removed(p.doc, mut o, parent, node)
             }
-            .HandlerSet { .. } => {}
+            // From [[nt.page.Page.end_records]].
+            .HandlerSet { .. } => flush(p, mut o, mut objects, mut open)
         }
     }
     flush(p, mut o, mut objects, mut open)
@@ -498,7 +506,7 @@ pub fn mutation_call(c: Call, args: [Arg]) needs { Js } {
     }
 }
 
-priv enum RecordAnswer { Null, Text { text: str }, Name { name: nt.base.Atom }, Node { node: nt.base.NodeRef }, List { id: u32, first: bool } }
+priv enum RecordAnswer { Null, Text { text: str }, Name { name: nt.base.Atom, target: nt.base.NodeRef }, Node { node: nt.base.NodeRef }, List { id: u32, first: bool } }
 
 priv fn get_record(c: Call, id: u32) needs { Js } {
     let answer = c.host.realm() { mut r =>
@@ -508,7 +516,7 @@ priv fn get_record(c: Call, id: u32) needs { Js } {
             RECORD_TARGET => RecordAnswer.Node { node: x.target }
             RECORD_PREVIOUS => if x.prev is .Some(node) { RecordAnswer.Node { node } } else { RecordAnswer.Null }
             RECORD_NEXT => if x.next is .Some(node) { RecordAnswer.Node { node } } else { RecordAnswer.Null }
-            RECORD_NAME => if x.kind == .Attributes { RecordAnswer.Name { name: x.name } } else { RecordAnswer.Null }
+            RECORD_NAME | RECORD_NAMESPACE => if x.kind == .Attributes { RecordAnswer.Name { name: x.name, target: x.target } } else { RecordAnswer.Null }
             RECORD_OLD => if x.old is .Some(text) { RecordAnswer.Text { text: text.clone() } } else { RecordAnswer.Null }
             RECORD_ADDED => RecordAnswer.List { id: x.added, first: !x.shows_added }
             RECORD_REMOVED => RecordAnswer.List { id: x.removed, first: !x.shows_removed }
@@ -518,7 +526,11 @@ priv fn get_record(c: Call, id: u32) needs { Js } {
     match answer ?? RecordAnswer.Null {
         .Null => Js.ret_null()
         .Text { text } => Js.ret_text(text)
-        .Name { name } => Js.ret_text(c.host.page.with({ mut p => p.names.text(name).to_owned() }) ?? "")
+        .Name { name, target } => {
+            let parts = c.host.page.with({ mut p => nt.dom.attr_name(p.doc.node(target.node).ns, p.names.text(name)) })
+            let .Some(full) = parts else { return }
+            if c.op == RECORD_NAME { Js.ret_text(full.local) } else if full.uri.len() > 0 { Js.ret_text(full.uri) } else { Js.ret_null() }
+        }
         .Node { node } => ret_owned(wrap_node(c.host.page, c.world, node))
         .List { id: list, first } => show_list(c, id, list, first)
     }
@@ -549,7 +561,6 @@ priv fn show_list(c: Call, record: u32, list: u32, first: bool) needs { Js } {
 }
 
 priv fn observe(c: Call, args: [Arg]) needs { Js } {
-    let start = "Failed to execute 'observe' on 'MutationObserver': "
     let dict = arg(args, 1)
     let x = Watch {
         observer: c.this.at, kinds: [false, false, false], subtree: false, old_attribute: false, old_text: false
@@ -557,6 +568,8 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
     }
     let attributes: Option<bool> = .None
     let text: Option<bool> = .None
+    // Saying `false` is enough.
+    let tells_old: [bool; 2] = [false, false]
     if dict.handle != 0 {
         // In the order of the dictionary's members, since getters can see it.
         let bytes = std.bytes.Bytes.new()
@@ -567,18 +580,20 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
         }
         let .Some(old_attribute) = get_property(c, dict, "attributeOldValue", mut bytes) else { return }
         x.old_attribute = old_attribute.is_true()
+        tells_old[0] = !is_a(old_attribute, .Undefined)
         let .Some(a) = get_property(c, dict, "attributes", mut bytes) else { return }
         if !is_a(a, .Undefined) { attributes = .Some(a.is_true()) }
         let .Some(t) = get_property(c, dict, "characterData", mut bytes) else { return }
         if !is_a(t, .Undefined) { text = .Some(t.is_true()) }
         let .Some(old_text) = get_property(c, dict, "characterDataOldValue", mut bytes) else { return }
         x.old_text = old_text.is_true()
+        tells_old[1] = !is_a(old_text, .Undefined)
         let .Some(children) = get_property(c, dict, "childList", mut bytes) else { return }
         x.kinds[0] = children.is_true()
         let .Some(subtree) = get_property(c, dict, "subtree", mut bytes) else { return }
         x.subtree = subtree.is_true()
-        x.kinds[1] = attributes ?? (x.old_attribute || x.filter.is_some())
-        x.kinds[2] = text ?? x.old_text
+        x.kinds[1] = attributes ?? (tells_old[0] || x.filter.is_some())
+        x.kinds[2] = text ?? tells_old[1]
     }
     let wrong = if !x.kinds[0] && !x.kinds[1] && !x.kinds[2] && !x.old_attribute && !x.old_text && x.filter.is_none() {
         "The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."
@@ -589,7 +604,7 @@ priv fn observe(c: Call, args: [Arg]) needs { Js } {
     } else if x.old_text && !x.kinds[2] {
         "The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present."
     } else { "" }
-    if !wrong.is_empty() { return Js.throw_type("$start$wrong") }
+    if !wrong.is_empty() { return Js.throw_type(wrong) }
     let target = nt.base.NodeRef { node: nt.base.NodeId { raw: arg(args, 0).at }, generation: arg(args, 0).len }
     let held = Js.keep(Value { raw: c.this.handle })
     let slot = Option.Some(move x)
