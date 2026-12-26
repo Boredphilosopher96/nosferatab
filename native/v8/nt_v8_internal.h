@@ -154,6 +154,7 @@ struct Method {
   std::vector<v8::CFunction> fast;  // what optimized code calls, which V8 reads from here
   char near;  // which calls the shim answers alone, see near_callback
   bool enumerable;  // of a late member
+  uint32_t note;    // which NT_V8_NOTE it can wait as
   bool each;        // the group has a function that makes its members one by one
 };
 // What a call that waits needs of its method.
@@ -219,7 +220,9 @@ struct World {
   std::vector<v8::Global<v8::Object>> patterns;  // by interface: an object to copy, which no script sees
   v8::Global<v8::Object> own[2];  // the same for the `style` and the `classList` of a node
   size_t ended = 0;  // wrappers of nodes that went since give_back made `nodes` smaller
-  std::vector<uint32_t> nodes;  // the places of their wrappers or 0, by node id
+  // By node id: the slot that V8 keeps for the wrapper's handle, or null. So a getter goes from a node to
+  // its object without the row, whose place the object knows.
+  std::vector<v8::internal::Address *> nodes;
   std::unordered_map<uint64_t, Wrapper *> objects;
 };
 struct Failure {
@@ -303,6 +306,34 @@ struct Waiting {
   size_t count = 0, text_len = 0;
   std::unique_ptr<nt_v8_arg[]> records;
   std::unique_ptr<char[]> text;
+  // All of them are changes to nodes of Fresh, which the next call in short form can take along.
+  bool notes = false;
+  void prepare() {
+    if (records) return;
+    records.reset(new nt_v8_arg[kRecords]);
+    text.reset(new char[kText]);
+  }
+};
+// Elements that a script made last, while nothing else could learn of them: no other call reached the host
+// since, so nothing observes them, and only the shim's own calls gave them a parent or children. What the
+// script does to them then can't fail or run a script, and waits until the host is needed.
+struct Fresh {
+  static constexpr uint32_t kMost = 4;
+  // Whether it has a parent, anything below it, and an element below it.
+  struct One { uint32_t id; bool placed, filled, parent; };
+  World *world = nullptr;
+  uint32_t count = 0;  // of all since the list was empty, and the last kMost are kept
+  One all[kMost];
+  void add(World *w, uint32_t id) {
+    if (world != w) count = 0;
+    world = w;
+    all[count++ % kMost] = {id, false, false, false};
+  }
+  One *find(const World *w, uint32_t id) {
+    if (w != world) return nullptr;
+    for (uint32_t i = 0; i < std::min(count, kMost); i++) if (all[i].id == id) return &all[i];
+    return nullptr;
+  }
 };
 
 // What nt_v8_watch.cc knows of a runtime. Other threads read the atomic parts, the watcher's own
@@ -388,6 +419,7 @@ struct nt_v8_rt {
   World *short_world = nullptr;
   uint32_t changed = 0, made_iface = 0;
   nt_v8_node made{};
+  Fresh fresh;
   std::vector<OwnScript> own_scripts;
   int64_t broken = -1;  // the group whose host call failed last
   bool shares = false;        // scripts of one page reach into another, as with frames
@@ -432,6 +464,11 @@ inline void nt_go_on(nt_v8_rt *rt) {
 }
 
 // Entered around everything that is not already inside a host call of the right world.
+// nt_v8_code.cc. The bytes are borrowed until V8 has compiled.
+bool nt_recording();
+v8::ScriptCompiler::CachedData *nt_saved_code(const uint8_t *code, size_t len);
+void nt_count_code(const v8::ScriptCompiler::CachedData *code);
+
 struct Enter {
   v8::Isolate::Scope isolate;
   v8::HandleScope handles;
@@ -445,6 +482,7 @@ struct Enter {
   ~Enter() {
     // The host looks at what scripts did as soon as they are done.
     if (rt->waiting.count) nt_send_waiting(rt);
+    rt->fresh.count = 0;
     if (--rt->watch.depth) {
       // The scripts further out end as well, or they could call the next one that never does.
       if (rt->watch.stopped) rt->iso->TerminateExecution();

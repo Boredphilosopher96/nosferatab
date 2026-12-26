@@ -140,7 +140,7 @@ pub fn Features.of_pseudo(f: Features, p: nt.css.Pseudo) -> Reach {
 pub fn Features.of_states(f: Features) -> Vec<Reach> { [x.reach for x in f.pseudos if nt.css.is_state(x.pseudo)] }
 
 /// Adds every selector of a sheet that styles something.
-pub fn Features.add(mut f: Features, sheet: nt.css.Sheet) { f.add_rules(sheet, 0, sheet.rules.len()) }
+pub fn Features.add(mut f: Features, sheet: nt.css.Sheet, key: std.crypto.SipKey) { f.add_rules(sheet, 0, sheet.rules.len(), key) }
 
 /// Whether selectors ask about places or look into elements, which makes changes of the document slow.
 pub fn Features.is_costly(f: Features) -> bool {
@@ -148,15 +148,27 @@ pub fn Features.is_costly(f: Features) -> bool {
     !f.anchors.is_empty() || p.after_change | p.later | p.before_change | p.earlier != 0 || !p.firsts.is_empty() || !p.lasts.is_empty()
 }
 
-pub fn Features.add_rules(mut f: Features, sheet: nt.css.Sheet, from: u64, to: u64) {
+pub fn Features.add_rules(mut f: Features, sheet: nt.css.Sheet, from: u64, to: u64, key: std.crypto.SipKey) {
+    let seen: std.SecureMap<Visit, bool> = std.SecureMap.with_key(key)
     for r in sheet.rules[from..to] {
-        if r.kind is .Style | .NestedDecls { f.add_list(sheet.selectors, r.selectors, REACH_SELF, ANY, NO_SUBJECT, 0) }
+        if r.kind is .Style | .NestedDecls { f.add_list(mut seen, sheet.selectors, r.selectors, REACH_SELF, ANY, NO_SUBJECT, 0) }
         if r.kind == .Scope {
-            f.add_list(sheet.selectors, r.selectors, REACH_ALL, ANY, NO_SUBJECT, 0)
-            f.add_list(sheet.selectors, r.limits, REACH_ALL, ANY, NO_SUBJECT, 0)
+            f.add_list(mut seen, sheet.selectors, r.selectors, REACH_ALL, ANY, NO_SUBJECT, 0)
+            f.add_list(mut seen, sheet.selectors, r.limits, REACH_ALL, ANY, NO_SUBJECT, 0)
         }
     }
 }
+
+/// How `&` led to the list of the rule around. The same way again adds nothing new, and without this
+/// `& &` in twenty rules inside each other would lead there a million times.
+@derive(Copy, Eq)
+priv struct Visit { list: u64, name: u64, subject: u64 }
+
+impl std.SipHash for Visit {
+    fn sip_hash(x: Visit, key: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x.subject ^ std.SipHash.sip_hash(x.name ^ std.SipHash.sip_hash(x.list, key), key), key) }
+}
+
+priv fn kind_number(k: nt.css.KeyKind) -> u64 { match k { .Universal => 0, .Tag => 1, .Id => 2, .Class => 3, .Attr => 4, .Host => 5, .Slotted => 6, .Part => 7 } }
 
 /// Stands for: the subject is that of the selector itself.
 priv const NO_SUBJECT: Option<nt.css.Key> = .None
@@ -214,7 +226,7 @@ priv fn has_combinator(set: nt.css.SelectorSet, list: nt.css.List) -> bool {
 
 /// `reach` is the reach of the compound that the list stands in, `around` its name, and `within` the
 /// key of the subject of the whole selector.
-priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, within: Option<nt.css.Key>, depth: u32) {
+priv fn Features.add_list(mut f: Features, mut seen: std.SecureMap<Visit, bool>, set: nt.css.SelectorSet, list: nt.css.List, reach: u8, around: Name, within: Option<nt.css.Key>, depth: u32) {
     if depth > MAX_LISTS { return }
     for c in list.from..list.to {
         let x = set.complexes[c.to_u64()]
@@ -226,9 +238,9 @@ priv fn Features.add_list(mut f: Features, set: nt.css.SelectorSet, list: nt.css
         let name = name_of(set, x.from, x.to, around)
         for i in x.from..x.to {
             let s = set.simples[i.to_u64()]
-            f.add_simple(set, s, here, name, subject, depth)
+            f.add_simple(mut seen, set, s, here, name, subject, depth)
             // What follows `::part(x)` or `::slotted(x)`, as in `::part(x):hover`, is about what is styled.
-            if x.key.kind is .Slotted | .Part && s.kind == .PseudoClass { f.add_simple(set, s, REACH_SELF, name, subject, depth) }
+            if x.key.kind is .Slotted | .Part && s.kind == .PseudoClass { f.add_simple(mut seen, set, s, REACH_SELF, name, subject, depth) }
             if s.flags & nt.css.LAST == 0 { continue }
             if s.comb == .None { continue }
             let is_far = here == REACH_ALL || here == REACH_HAS
@@ -274,14 +286,22 @@ priv fn Features.add_anchor(mut f: Features, set: nt.css.SelectorSet, list: nt.c
     f.anchors.push(new)
 }
 
-priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, subject: nt.css.Key, depth: u32) {
+priv fn Features.add_simple(mut f: Features, mut seen: std.SecureMap<Visit, bool>, set: nt.css.SelectorSet, s: nt.css.Simple, reach: u8, name: Name, subject: nt.css.Key, depth: u32) {
     match s.kind {
         .Class => { note_name(mut f.below, mut f.classes, s.name, reach, subject) }
         .Id => { note_name(mut f.below, mut f.ids, s.name, reach, subject) }
         .Attr => { note_name(mut f.below, mut f.attrs, s.name, reach, subject) }
         .Parent => {
             let list = nt.css.List { from: s.a, to: s.b }
-            f.add_list(set, list, if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }, name, .Some(subject), depth + 1)
+            let far = if reach == REACH_HAS && has_combinator(set, list) { REACH_ALL } else { reach }
+            let visit = Visit {
+                list: list.from.to_u64() << 8 | far.to_u64()
+                name: name.name.raw.to_u64() << 32 | name.tag.raw.to_u64()
+                subject: subject.name.raw.to_u64() << 16 | kind_number(subject.kind) << 8 | kind_number(name.kind)
+            }
+            if seen.contains(visit) { return }
+            seen.insert(visit, true)
+            f.add_list(mut seen, set, list, far, name, .Some(subject), depth + 1)
         }
         .PseudoClass => {
             let p = s.pseudo
@@ -313,7 +333,7 @@ priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.
                 _ => { }
             }
             if p is .NthChild | .NthLastChild || p != .Has && reach == REACH_HAS && has_combinator(set, list) { inner = REACH_ALL }
-            if !list.is_empty() { f.add_list(set, list, inner, if p == .Has { ANY } else { name }, .Some(subject), depth + 1) }
+            if !list.is_empty() { f.add_list(mut seen, set, list, inner, if p == .Has { ANY } else { name }, .Some(subject), depth + 1) }
             for x in mut f.pseudos {
                 if x.pseudo == p {
                     x.reach = note(mut f.below, x.reach, reach, subject)
@@ -323,7 +343,7 @@ priv fn Features.add_simple(mut f: Features, set: nt.css.SelectorSet, s: nt.css.
             let first = note(mut f.below, NO_REACH, reach, subject)
             f.pseudos.push(PseudoReach { pseudo: p, reach: first })
         }
-        .PseudoElement if s.pseudo == .Slotted => { f.add_list(set, nt.css.List { from: s.a, to: s.b }, if reach == REACH_ALL { reach } else { REACH_SELF }, ANY, .Some(subject), depth + 1) }
+        .PseudoElement if s.pseudo == .Slotted => { f.add_list(mut seen, set, nt.css.List { from: s.a, to: s.b }, if reach == REACH_ALL { reach } else { REACH_SELF }, ANY, .Some(subject), depth + 1) }
         .Tag | .Universal | .PseudoElement | .Anchor => { }
     }
 }

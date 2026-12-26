@@ -1,7 +1,7 @@
 # Architecture
 
-Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [performance](performance.md),
-[work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
+Companions: [agent surface](agent-surface.md), [sign-ins and the sandbox](sign-ins.md), [compiled scripts](compiled-scripts.md),
+[warm starts](warm-starts.md) (a design only), [performance](performance.md), [work packages](work-packages.md). The interfaces themselves are code: each package's contract file is
 named below, and the code wins where this text lags.
 
 ## 1. The problem
@@ -138,7 +138,7 @@ since V8 objects can't move between isolates.
 none, a new lane, up to one for each performance core, and then the one with the fewest contexts. So ten
 agents that mostly think share one lane, and ten that open pages at once get up to eight on an M1 Max.
 Under full load we use more memory to stay fast: a lane costs 2 to 4 MB. One without contexts ends after
-100 ms, except the first. A context can't change its lane, so pages that opened one by one and then all
+a second, except the first. A context can't change its lane, so pages that opened one by one and then all
 load at the same moment still take turns.
 
 ### What happens when a page opens a page?
@@ -414,6 +414,11 @@ cell at a time.
 | JPEG, for CDP's screencast, which Playwright records from | Compresses it with its own restart interval | Compressed strips |
 | Compare | Compares it with the same rows of the baseline | The differences |
 
+- **Sticky and fixed boxes and what a box scrolls have tiles of their own.** Chromium draws them apart from the page,
+  and so does what lies over them. `engine/paint/sheets.blood` deals the list out like its compositor, for which
+  `nt.layout` tells when a box sticks (`Tree.sticking`). The raster starts new tiles at the corner of each `Sheet`.
+  A box with an animation of a transform, opacity or filter that runs, is paused or still fills is a plane of its own, and
+  an image in a sticky, fixed or scrolled box counts from that box's corner (`List.corner`).
 - **Unchanged cells are found before drawing** (`engine/paint/strips.blood`). Each cell has a hash of the
   operations that touch it. Equal hashes mean the sink reuses what it has. If all are equal, there is no
   new frame. For JPEG a cell is a whole strip, because it compresses whole strips.
