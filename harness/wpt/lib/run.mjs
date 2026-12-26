@@ -23,8 +23,8 @@ const SETTLE = `(async () => {
 class Stopped extends Error {}
 
 export class Runner {
-  // options: exe (Nosferatab's path, or null for Chromium), origin, secure (that of secure tests, if it is another), jobs, seconds (per ordinary test; a
-  // long one gets three times that), memory in MB.
+  // options: exe (Nosferatab's path, or null for Chromium), origin, secure (that of secure tests, if it is another),
+  // jobs, seconds (per ordinary test), long (how many times that a long one gets), memory in MB.
   constructor(options) { Object.assign(this, options, { pictures: new Map() }); }
 
   async all(tests, done) {
@@ -55,7 +55,7 @@ export class Runner {
 
   async one(browser, test) {
     let page, timer;
-    const limit = this.seconds * (test.long ? 3 : 1) * 1000 * (test.type === 'reftest' ? 1.5 : 1);
+    const limit = this.seconds * (test.long ? this.long : 1) * 1000 * (test.type === 'reftest' ? 1.5 : 1);
     const stop = new Promise((_, reject) => { timer = setTimeout(() => reject(new Stopped()), limit); });
     stop.catch(() => {});
     try {
