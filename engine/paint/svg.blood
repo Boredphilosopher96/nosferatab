@@ -54,6 +54,10 @@ pub struct SvgWork {
     /// While measuring, the box of every element that isn't a copy.
     boxes: Vec<SvgBox>
     keeps_boxes: bool
+    /// Draws nothing and looks for what is at a point, in the coordinates of the root's border box.
+    seeks: Option<(f32, f32)>
+    /// What is there, back to front.
+    hits: Vec<nt.base.NodeId>
 }
 
 /// The box that scripts see around an element, or a text node, inside an `svg`.
@@ -71,7 +75,7 @@ pub struct SvgBox {
 pub fn SvgWork.new() -> SvgWork {
     SvgWork {
         list: List.new(), ids: std.Map.new(), has_ids: false, unseen: std.Map.new(), copies: [], next_copy: 0, in_copy: false, targets: [], left: MAX_SVG_ELEMENTS
-        around: [.None, .None], tiles: 0, measuring: false, stroked: false, bounds: .None, stand_in: .None, boxes: [], keeps_boxes: false
+        around: [.None, .None], tiles: 0, measuring: false, stroked: false, bounds: .None, stand_in: .None, boxes: [], keeps_boxes: false, seeks: .None, hits: []
     }
 }
 
@@ -120,6 +124,25 @@ pub fn svg_boxes(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tre
         for b in std.mem.take(mut w.boxes) { out.push(SvgBox { root: i.to_u32(), ..b }) }
     }
     out
+}
+
+/// The elements at a point of the `svg` that fragment `i` shows, front to back, without the `svg` itself.
+/// The point counts from the corner of the border box. After Blink's `HitTestShape`.
+pub fn svg_elements_at(page: SvgPage, mut styles: nt.style.Styles, tree: nt.layout.Tree, i: u64, x: f64, y: f64) -> Vec<nt.base.NodeId> needs { nt.text.Shaper } {
+    let w = SvgWork.new()
+    w.seeks = .Some((x.to_f32(), y.to_f32()))
+    let quiet = nt.base.Ledger.new()
+    let f = tree.fragments[i]
+    draw_root(page, mut styles, mut w, mut quiet, f.node, f.style, f.rect, f.edges)
+    w.hits.reverse()
+    w.hits
+}
+
+/// The point that is looked for, where `to_box` leads from.
+pub fn SvgWork.sought(w: SvgWork, to_box: nt.svg.Affine) -> Option<(f64, f64)> {
+    let (x, y) = w.seeks?
+    let (u, v) = to_box.inverse()?.map(x, y)
+    .Some((u.to_f64(), v.to_f64()))
 }
 
 /// Notes the box of an element. Copies have none that a script could ask for.
@@ -258,6 +281,7 @@ priv fn draw_element(
     }
     let space = SvgSpace { depth: outer.depth + 1, ..outer }
     let shape = nt.svg.Path.new()
+    let hits = w.hits.len()
     if kind == .Shape && !shape_of(page, styles, node, tag, id, space, mut shape) && !w.measuring { return }
     let saved = false
     let moved = nt.svg.IDENTITY
@@ -286,6 +310,16 @@ priv fn draw_element(
         let own = std.mem.replace(mut w.bounds, before)
         if kind != .Shape && kind != .Text { w.keep_box(node, own, space.to_box) }
         if own is .Some(b) { w.reach(b, moved) }
+        if saved { w.list.restore() }
+        return
+    }
+    if w.seeks.is_some() {
+        seek(page, mut styles, mut w, mut ledger, node, kind, id, space, shape)
+        // Copies answer for the `use` that made them.
+        if kind == .Use && !w.in_copy && w.hits.len() > hits {
+            w.hits.truncate(hits)
+            w.hits.push(node)
+        }
         if saved { w.list.restore() }
         return
     }
@@ -371,6 +405,67 @@ priv fn draw_element(
     if mask is .By(m) { draw_mask(page, mut styles, mut w, mut ledger, m, space, shape.bounds()) }
     if layered { w.list.restore() }
     if saved { w.list.restore() }
+}
+
+/// Looks for the point in one element. What it holds comes after it.
+priv fn seek(
+    page: SvgPage, mut styles: nt.style.Styles, mut w: SvgWork, mut ledger: nt.base.Ledger, node: nt.base.NodeId, kind: SvgKind, id: nt.base.StyleId, space: SvgSpace
+    shape: nt.svg.Path
+) needs { nt.text.Shaper } {
+    let .Some((x, y)) = w.sought(space.to_box) else { return }
+    let m = space.to_box
+    let scale = std.f64.sqrt((m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d) / 2.0)
+    let clip: Option<str> = if rare_value(styles, id, nt.css.prop.CLIP_PATH) is .Some(.Url(url)) { .Some(url.clone()) } else { .None }
+    if clip is .Some(url) {
+        let whole = nt.svg.Path.new()
+        whole.add(shape, nt.svg.IDENTITY)
+        if kind != .Shape && kind != .Text {
+            if bounds_within(page, mut styles, mut w, mut ledger, node, kind, id, space, false) is .Some(b) { whole.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0) }
+        }
+        if clip_of(page, mut styles, mut w, mut ledger, url, whole, space, node) is .Some((path, rule)) && !path.covers(x, y, rule != 0, scale) { return }
+    }
+    // The text has looked at its letters.
+    if kind == .Text { return }
+    if kind != .Shape { return draw_inside(page, mut styles, mut w, mut ledger, node, kind, id, space) }
+    let want = pointer_of(styles, id)
+    if !want.fill && !want.line && !want.box { return }
+    let even_odd = inherited_kw(styles, id, nt.css.prop.FILL_RULE) == nt.css.kw.EVENODD
+    let hit = want.fill && shape.covers(x, y, even_odd, scale)
+    if !hit && want.line {
+        // A line without a color is as wide as one with a color.
+        let pen = pen_of(page, styles, id, node, space, shape)
+        let line = nt.svg.Line {
+            width: pen.width.to_f64(), cap: pen.cap, join: pen.join, miter: pen.miter.to_f64(), offset: pen.offset.to_f64(), dashes: [d.to_f64() for d in pen.dashes]
+        }
+        hit = line.width > 0.0 && shape.line_covers(x, y, line, scale)
+    }
+    if !hit && want.box && shape.bounds() is .Some(b) { hit = x >= b.x0.to_f64() && x <= b.x1.to_f64() && y >= b.y0.to_f64() && y <= b.y1.to_f64() }
+    if hit { w.hits.push(node) }
+}
+
+/// Which parts of a shape take part in finding what is under the mouse, after Blink's PointerEventsHitRules.
+@derive(Copy, Eq)
+priv struct Pointer { fill: bool, line: bool, box: bool }
+
+priv fn pointer_of(styles: nt.style.Styles, id: nt.base.StyleId) -> Pointer {
+    let filled = if styles.rare_inherited_of(id).get(nt.css.prop.FILL) is .Some(v) { !v.is_kw(nt.css.kw.NONE) } else { true }
+    let lined = has_stroke(styles, id)
+    let seen = styles.text_of(id).visibility == .Visible
+    let out = Pointer { fill: seen && filled, line: seen && lined, box: false }
+    let .Some(v) = styles.rare_inherited_of(id).get(nt.css.prop.POINTER_EVENTS) else { return out }
+    let k = match v { .Kw(k) => k.raw, _ => 0 }
+    match k {
+        nt.css.kw.NONE => Pointer { fill: false, line: false, box: false }
+        nt.css.kw.VISIBLE => Pointer { fill: seen, line: seen, box: false }
+        nt.css.kw.VISIBLEFILL => Pointer { fill: seen, line: false, box: false }
+        nt.css.kw.VISIBLESTROKE => Pointer { fill: false, line: seen, box: false }
+        nt.css.kw.PAINTED => Pointer { fill: filled, line: lined, box: false }
+        nt.css.kw.FILL => Pointer { fill: true, line: false, box: false }
+        nt.css.kw.STROKE => Pointer { fill: false, line: true, box: false }
+        nt.css.kw.ALL => Pointer { fill: true, line: true, box: false }
+        nt.css.kw.BOUNDING_BOX => Pointer { fill: false, line: false, box: true }
+        _ => out
+    }
 }
 
 /// Where a shape without an area is. Containers don't count it.
@@ -626,12 +721,18 @@ priv fn line_of_shape(
     mut w: SvgWork, mut ledger: nt.base.Ledger
 ) -> Option<SvgLine> needs { nt.text.Shaper } {
     let ink = ink_of(page, mut styles, id, nt.css.prop.STROKE, node, space, shape, mut w, mut ledger)?
-    let g = styles.rare_inherited_of(id)
     ink.color.a *= share(styles, id, nt.css.prop.STROKE_OPACITY)
+    let pen = pen_of(page, styles, id, node, space, shape)
+    if !(ink.color.a > 0.0 && pen.width > 0.0) { return .None }
+    .Some(SvgLine { ink: move ink, pen: move pen })
+}
+
+/// How the line of a shape is drawn, whether it has a color or not.
+priv fn pen_of(page: SvgPage, styles: nt.style.Styles, id: nt.base.StyleId, node: nt.base.NodeId, space: SvgSpace, shape: nt.svg.Path) -> Pen {
+    let g = styles.rare_inherited_of(id)
     let base = space.diagonal()
     let width: f32 = 1.0
     if g.get(nt.css.prop.STROKE_WIDTH) is .Some(v) { width = length_in(v, base) ?? 1.0 }
-    if !(ink.color.a > 0.0 && width > 0.0) { return .None }
     let miter: f64 = 4.0
     if g.get(nt.css.prop.STROKE_MITERLIMIT) is .Some(v) { miter = number_in(v) ?? 4.0 }
     let cap = inherited_kw(styles, id, nt.css.prop.STROKE_LINECAP)
@@ -651,7 +752,7 @@ priv fn line_of_shape(
             pen.offset *= k
         }
     }
-    .Some(SvgLine { ink: move ink, pen: move pen })
+    pen
 }
 
 /// StrokeData::SetLineDash: an odd list counts twice, and one without a length is a whole line.
@@ -734,6 +835,7 @@ priv fn draw_inner(
     let step = nt.svg.Affine.moving(x.to_f64(), y.to_f64())
     inside.to_box = space.to_box.then(step)
     let clips = styles.box_of(id).overflow_x != .Visible || styles.box_of(id).overflow_y != .Visible
+    if clips && w.sought(space.to_box) is .Some((u, v)) && (u < x.to_f64() || v < y.to_f64() || u > (x + inside.w).to_f64() || v > (y + inside.h).to_f64()) { return }
     if clips {
         w.list.save()
         w.list.clip_rect(RectF { x, y, w: inside.w, h: inside.h }, CLIP_ANTIALIAS)
