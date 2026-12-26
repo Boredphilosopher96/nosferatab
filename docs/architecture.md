@@ -295,8 +295,13 @@ cell at a time.
   was on screen long enough before that.
 - In virtual time no frame is skipped. The page's clock stands still until there is room for the frame.
 - A contact sheet is made from the video's own frames while recording, by averaging only the strips that
-  changed. Up to nine small pictures are held, about 1.2 MB. Screencasts are drawn at their own scale
-  from the display list.
+  changed. Up to nine small pictures are held, about 1.2 MB.
+- A recording also notes a hash of each 64x64 px cell that changed, in `uuid` boxes of the MP4 file that
+  players skip: 5 bytes a cell, 1.2 KB when all of 1280x720 changed, which takes 0.1 ms. Two recordings are
+  compared by these notes, without decoding video. They are aligned by what they show and not by when, as
+  `agent/capture/reel_compare.blood` explains. Only for the picture of a difference is one frame of each file
+  decoded, by the `VideoEncoder` service.
+- Screencasts are drawn at their own scale from the display list.
 
 ### What moves without a script?
 
