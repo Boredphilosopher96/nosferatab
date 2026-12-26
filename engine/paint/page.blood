@@ -30,6 +30,8 @@ priv struct Open {
     splits: bool
     /// The next operation starts a new chunk.
     is_fresh: bool
+    /// The group that comes next only fades, so its contents may go on sheets inside it.
+    nests: bool = false
     chunks: Vec<Chunk>
     /// What new chunks take over. See [[Chunk]].
     apart: u32 = 0
@@ -136,7 +138,7 @@ priv fn paint_planned(
     paint_layer(mut list, mut open, mut ledger, doc, styles, tree, p, 0, 0)
     if splits {
         end_chunk(mut list, mut open)
-        if open.chunks.len() > 1 { list = into_sheets(list, p, styles, tree, open.chunks) }
+        if open.chunks.len() > 1 { list = into_sheets(list, p, open.chunks, deal_out(p, styles, tree, open.chunks), 0, .Page) }
     } else { switch_clip(mut list, mut open, p, 0) }
     if blinks {
         p.has_sheets = false
@@ -370,10 +372,16 @@ priv fn paint_layer(
         let is_drawn_apart = is_own && is_plane(styles, layer, id, place)
         let way: Way = if mixes { .Blends } else if bare || is_drawn_apart { .Bare } else { .Shared }
         start_chunk(mut l, mut open, p.places[i].space, layer.clip, m.bounds(filtered_ink(filters.view_of(), if layer.wraps.is_some() { ink_around(p, row, p.seen) } else { p.seen[i] })), way)
-        if way == .Shared && layer.matrix != 0 && is_plane(styles, layer, id, solid_of(m)) { open.chunks[open.chunks.len() - 1].matrix = layer.matrix }
+        // One that is only moved gives the move to its layer, which then covers whole px.
+        if way == .Shared && layer.matrix != 0 && !m.moves() && is_plane(styles, layer, id, solid_of(m)) { open.chunks[open.chunks.len() - 1].matrix = layer.matrix }
         open.splits = false
+        // What comes after a caret and touches it, as the ring of its field does, is on a layer of its own.
+        let is_split = if layer.matrix == 0 { !is_own && styles.paint_of(id).opacity < 1.0 } else { !m.moves_whole_px() && !is_group(styles, id) && !layer.holds_scroller && holds_caret(open, tree, i) }
+        open.nests = way == .Shared && is_split && !layer.isolates && !layer.wraps.is_some() && filters.is_empty() && !clips && mask_of(styles, id) is .None
     }
     paint_whole_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    // One that isn't seen leaves it.
+    open.nests = false
     open.apart = outer.0
     open.flies = outer.1
     open.splits = true
@@ -527,6 +535,7 @@ priv fn paint_whole_layer(
     }
     // ClipPathMask: everything in the box is drawn aside, and then the picture of what stays.
     let shaded: u32 = 0
+    let group_at: u64 = 0
     if reference is .Some(r) && r.shade is .Some(_) {
         switch_clip(mut l, mut open, p, layer.clip)
         l.layer(1.0, BLEND_NORMAL, EVERYTHING)
@@ -563,6 +572,7 @@ priv fn paint_whole_layer(
             groups += 1
         }
         let tight = whole_px(filtered_ink(filters.view_of(), p.tight[i]))
+        group_at = l.bytes.len()
         if reference is .Some(_) || holds_canvas || tight == outside || p.tight[i].is_empty() { l.layer(opacity, mix_of(styles, id), outside) } else { l.text_layer(opacity, mix_of(styles, id), outside, tight) }
         open.turn = .None
         open.base = open.rows.len()
@@ -591,7 +601,8 @@ priv fn paint_whole_layer(
         open.is_soft = true
     }
     if groups > 0 { open.nested += 1 }
-    paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    if std.mem.replace(mut open.nests, false) { paint_nested(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth, if opacity < 1.0 { group_at } else { l.bytes.len() }, opacity) }
+    else { paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth) }
     if soft is .Some(_) { end_soft_clip(mut l, mut open, p) }
     if groups > 0 {
         open.nested -= 1
@@ -620,6 +631,35 @@ priv fn paint_whole_layer(
             l.transform(around)
         }
         open.turn = turn
+    }
+}
+
+/// The insides of a group that only fades and whose operation is at `group_at`, or of a box that is only moved,
+/// on sheets if Chromium has several layers for them.
+priv fn paint_nested(
+    mut l: List, mut open: Open, mut ledger: nt.base.Ledger
+    doc: nt.dom.Doc, styles: nt.style.Styles, tree: nt.layout.Tree, p: Plan, row: u64, depth: u32, group_at: u64, opacity: f32
+) needs { nt.text.Shaper } {
+    let clip = p.layers[row].clip
+    let from = l.bytes.len()
+    let outer = (std.mem.replace(mut open.chunks, []), std.mem.replace(mut open.rows, []), open.base, open.next_box)
+    open.chunks.push(Chunk { from, to: from, space: p.places[p.layers[row].fragment.to_u64()].space, clip, bounds: NO_RECT, drawn: NO_RECT, way: .Shared, matrix: 0, apart: open.apart, flies: open.flies })
+    if clip != 0 { open.rows.push(clip) }
+    open.base = open.rows.len()
+    open.drawn_to = from
+    open.is_fresh = true
+    open.splits = true
+    paint_in_layer(mut l, mut open, mut ledger, doc, styles, tree, p, row, depth)
+    end_chunk(mut l, mut open)
+    open.splits = false
+    let chunks = std.mem.replace(mut open.chunks, outer.0)
+    open.rows = outer.1
+    open.base = outer.2
+    open.next_box = outer.3
+    open.drawn_to = group_at
+    if split_group(mut l, p, styles, tree, group_at, from, opacity, chunks) is .Some(reach) {
+        let last = open.chunks.len() - 1
+        open.chunks[last] = Chunk { way: .Bare, bounds: reach, ..open.chunks[last] }
     }
 }
 
@@ -1082,7 +1122,8 @@ priv fn paint_own_control(
     }
     switch_clip(mut l, mut open, p, p.places[i].clip)
     let at = rect_at(p.places[i], tree.fragments[i].rect)
-    if box_shadow_of(styles, id) is .Some(v) {
+    let shadows = box_shadow_of(styles, id)
+    if shadows is .Some(v) {
         paint_outer_shadows(mut l, styles, id, v, border_box(styles, id, at, nt.layout.ALL_EDGES).outer, nt.layout.ALL_EDGES, true)
     }
     let node = tree.fragments[i].node
@@ -1105,6 +1146,7 @@ priv fn paint_own_control(
         _ => paint_control(mut l, box, c)
     }
     l.restore()
+    if shadows is .Some(v) { paint_inner_shadows(mut l, styles, id, v, border_box(styles, id, at, nt.layout.ALL_EDGES).inner(), nt.layout.ALL_EDGES) }
     l.has_controls = true
     true
 }
