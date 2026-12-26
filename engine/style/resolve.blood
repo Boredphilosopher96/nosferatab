@@ -221,6 +221,34 @@ pub fn tree_of(doc: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
     if doc.kind(at) == .ShadowRoot { at } else { nt.base.NodeId.none() }
 }
 
+/// The tree of the rules at `level` for an element. The level says how these trees lie, see [[match_rules]].
+pub fn tree_at(doc: nt.dom.Doc, n: nt.base.NodeId, level: u8) -> nt.base.NodeId {
+    if !doc.has_shadows() { return nt.base.NodeId.none() }
+    if level == FROM_HOST { return doc.shadow(n) }
+    if level < OWN_TREE {
+        let slot = n
+        for _ in level..OWN_TREE {
+            slot = doc.assigned_slot(slot)
+            if slot.is_none() { return slot }
+        }
+        return tree_of(doc, slot)
+    }
+    let tree = tree_of(doc, n)
+    for _ in OWN_TREE..level {
+        if tree.is_none() { return tree }
+        tree = tree_of(doc, doc.host(tree))
+    }
+    tree
+}
+
+/// The level of the tree that is around the one at `level`.
+fn level_around(level: u8) -> u8 { if level == FROM_HOST { OWN_TREE } else { std.num.min(level, std.u8.MAX - 1) + 1 } }
+
+/// A number that only elements share whose rules come from the same trees at each level.
+priv fn trees_around(doc: nt.dom.Doc, n: nt.base.NodeId) -> u32 {
+    if !doc.shadow(n).is_none() || !doc.assigned_slot(n).is_none() { n.raw } else { tree_of(doc, n).raw }
+}
+
 fn Engine.has_match(e: Engine, pseudo: nt.css.Pseudo) -> bool {
     for m in e.matched { if m.pseudo == pseudo { return true } }
     false
@@ -312,7 +340,9 @@ priv const BY_PARENT: u32 = 4
 priv const BY_CONTAINER: u32 = 16
 priv const BY_BASE: u32 = 1 << 14
 /// See [[Cascade.is_starting]].
-priv const BY_STARTING: u32 = 1 << 25
+priv const BY_STARTING: u32 = 1 << 26
+/// Which `@position-try` rules a name stands for depends on the tree.
+priv const BY_TREE: u32 = 1 << 27
 
 /// In the last number of a source: it is the `style` attribute.
 priv const BY_ATTRIBUTE: u32 = 1 << 31
@@ -321,7 +351,7 @@ priv const BY_START: u32 = 1 << 30
 
 /// Where in a key the tag stands.
 priv fn tag_at(flags: u32) -> u64 {
-    1 + (if flags & BY_CONTAINER != 0 { 2 } else { 0 }) + (if flags & BY_BASE != 0 { 1 } else { 0 }) + (if flags & BY_PARENT != 0 { 1 } else { 4 })
+    1 + (if flags & BY_CONTAINER != 0 { 2 } else { 0 }) + (if flags & BY_TREE != 0 { 1 } else { 0 }) + (if flags & BY_BASE != 0 { 1 } else { 0 }) + (if flags & BY_PARENT != 0 { 1 } else { 4 })
 }
 
 /// Begins the key of a style with what it takes from around the element. The tag and the sources follow.
@@ -329,7 +359,7 @@ priv fn Styles.start_key(mut s: Styles, doc: nt.dom.Doc, who: Who, above: Above)
     s.engine.key.clear()
     s.engine.key.push((match above.turns { .Keep => 0u32, .ToBlock => 2, .ToInline => 0x0200_0000 }) | (if above.is_root { 1u32 } else { 0 }) | (if s.engine.inherits { BY_PARENT } else { 0 }) | (if is_marker(who.pseudo) { if s.box_of(above.parent).display == .InlineListItem { 0x0100_0008u32 } else { 8 } } else { 0 }) | (if s.engine.uses_container_units { BY_CONTAINER } else { 0 }) | (if who.pseudo == .FirstLetter { 32u32 } else { 0 }) | (if above.in_svg { 64u32 } else { 0 }) | (if who.pseudo == .FirstLine { 128u32 } else { 0 })
         | (if who.pseudo == .Backdrop || who.pseudo == .None && s.layers.contains(who.node) { 256u32 } else { 0 }) | (if who.pseudo == .ScrollMarkerGroup { 512u32 } else { 0 })
-        | (who.svg.key() * 2048) | (if who.look == .None { 0u32 } else { 8192 }) | (if above.base != HIDDEN { BY_BASE } else { 0 }) | (if s.engine.cascade.is_starting { BY_STARTING } else { 0 })
+        | (who.svg.key() * 2048) | (if who.look == .None { 0u32 } else { 8192 }) | (if above.base != HIDDEN { BY_BASE } else { 0 }) | (if s.engine.cascade.is_starting { BY_STARTING } else { 0 }) | (if s.engine.has_scope_tries { BY_TREE } else { 0 })
         | (if s.engine.asked != .None { special_pseudo(who.pseudo) } else { 0 }))
     if s.engine.uses_container_units {
         let base = s.container_base(doc, if who.pseudo == .None { doc.flat_parent(who.node) } else { who.node })
@@ -338,6 +368,7 @@ priv fn Styles.start_key(mut s: Styles, doc: nt.dom.Doc, who: Who, above: Above)
         s.engine.key.push(base.h.raw.to_u32())
     }
     if above.base != HIDDEN { s.engine.key.push(above.base.raw) }
+    if s.engine.has_scope_tries { s.engine.key.push(trees_around(doc, who.node)) }
     // Without an explicit `inherit`, all that a parent gives is in its inherited groups.
     if s.engine.inherits { s.engine.key.push(above.parent.raw) } else {
         let parent = s.style(above.parent)
@@ -497,6 +528,8 @@ struct Work {
     trying: Option<Trying>
     /// The parent's style.
     above: nt.base.StyleId
+    /// The tree of the rule that is applied, as [[OWN_TREE]] says.
+    level: u8 = OWN_TREE
 }
 
 /// With `base`, the style without them, this puts what moves on top.
@@ -820,8 +853,15 @@ priv fn apply_winner(
         }
         if is_strong { w.trying = .Some(Trying { flip: 0, ..t }) }
     }
+    w.level = OWN_TREE
     apply_from(mut s, names, mut ledger, who, mut w, prop, from, at)
+    if w.level != OWN_TREE && has_scoped_names(prop) { w.c.rare.set_level(prop, w.level) }
     w.trying = trying
+}
+
+/// Whether the names in a value are those of the tree of its rule.
+priv fn has_scoped_names(prop: nt.css.PropId) -> bool {
+    prop.raw is nt.css.prop.ANCHOR_NAME | nt.css.prop.ANCHOR_SCOPE | nt.css.prop.POSITION_ANCHOR | nt.css.prop.POSITION_TRY_FALLBACKS
 }
 
 /// Applies the declarations of `from`, strongest first from `at`, to `prop`.
@@ -833,6 +873,7 @@ priv fn apply_from(
     while at is .Some(win) {
         let source = s.engine.cascade.sources[win.source.to_u64()]
         if is_marker(who.pseudo) && source.origin != UA && !prop.fits_marker() { return }
+        w.level = if source.origin == AUTHOR { source.level } else { OWN_TREE }
         let wide: Option<nt.css.Wide> = match s.engine.cascade.item(s.engine.blocks, win).set {
             .Value(row) => {
                 let v = s.engine.blocks[source.block.to_u64()].values[row.to_u64()].value
@@ -883,6 +924,7 @@ priv fn apply_from(
                 return
             }
             .Inherit => {
+                w.level = OWN_TREE
                 copy_prop(mut w.c, prop, w.parent)
                 return
             }
@@ -970,7 +1012,7 @@ priv fn apply_moved(mut s: Styles, mut w: Work, prop: nt.css.PropId, from: nt.cs
 /// Applies a value that holds an anchor function.
 priv fn apply_anchored(mut s: Styles, mut w: Work, prop: nt.css.PropId, v: nt.css.Value) needs { nt.text.Shaper } {
     let whole = absolute(v, w.c.font, w.c.text.line_height, w.env)
-    w.anchored.push(nt.css.PropValue { prop, value: whole.clone() })
+    w.anchored.push(nt.css.PropValue { prop, value: whole.clone(), level: w.level })
     // Without any anchor the fallbacks count, and without those nothing does.
     if with_anchors(whole, { _n, _a, _s => .None }) is .Some(plain) { let _ = apply(mut w.c, prop, plain, w.env, mut s.calcs) } else { copy_prop(mut w.c, prop, w.initial) }
 }
