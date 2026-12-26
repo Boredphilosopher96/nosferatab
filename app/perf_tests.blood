@@ -1,0 +1,159 @@
+/// The performance record and the timeline against real scripts.
+namespace nosferatab
+
+priv const SLOW: str = "<div id=a>text</div><script>
+const a = document.getElementById('a');
+function grow() {
+  for (let i = 1; i < 5; i++) {
+    a.style.width = i * 10 + 'px';
+    a.style.height = '5px';
+    a.offsetWidth;
+  }
+}
+function wait() { const end = Date.now() + 60; while (Date.now() < end); }
+a.offsetWidth;
+grow();
+setTimeout(wait, 10);
+</script>"
+
+test "slow work is recorded with the lines that caused it" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,$SLOW", .Load, 5000.0).reached
+            let _ = nt.script.run_until(h, 1_000_000_000, { _h => false })
+            let (forced, long) = h.realm({ mut r => (std.mem.take(mut r.trace.forced), std.mem.take(mut r.trace.long)) }) ?? ([], [])
+            // The first read finds a page without layout, which no script is to blame for.
+            assert forced.len() == 2 && forced[0].change.is_none() && forced[0].reader.at.line == 11
+            let f = forced[1]
+            assert f.count == 4 && f.member == "offsetWidth" && f.reader.at.function == "grow" && f.reader.at.line == 7
+            assert f.change is .Some(c) && c.member == "width" && c.at.line == 5 && c.from.is_none()
+            assert long.len() == 1 && long[0].kind == "timer" && long[0].script_ms > 50.0 && long[0].layout_ms == 0.0
+            assert long[0].longest is .Some(at) && at.function == "wait" && at.line == 10
+            // A bound function counts as the one that it calls, and a built-in one has no place.
+            let own = h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+            assert (try nt.script.Js.run(own, "wait.bind(null)", "", 1)) is .Ok(bound) && nt.script.Js.site_of(bound) is .Some(b) && b.function == "wait"
+            assert nt.script.Js.caller().is_none()
+            h.close(s.hosts)
+        }
+        s.close()
+    }
+}
+
+priv const BUSY: str = "<div id=a>x</div><script>
+function make() { const l = []; for (let i = 0; i < 40000; i++) l.push({i}); return l }
+function deep(n) { return n ? deep(n - 1) : make().length }
+function thrash() { const a = document.getElementById('a'); for (let i = 0; i < 300; i++) { a.style.width = i + 'px'; a.offsetWidth } }
+for (let i = 0; i < 20; i++) deep(200);
+thrash();
+</script>"
+
+test "a profile names the functions that take time and memory" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.inspect.stop_profile(h).is_none()
+            nt.inspect.start_profile(h)
+            assert nt.script.load(h, "data:text/html,$BUSY", .Load, 5000.0).reached
+            let made = nt.inspect.stop_profile(h)
+            assert made.is_some()
+            if made is .Some(p) {
+                let names: Vec<str> = []
+                for x in p.hot {
+                    names.push(x.function.name.clone())
+                    // Recursion counts once, and nothing takes longer than the whole.
+                    assert x.self_ms <= x.total_ms + 0.001 && x.total_ms <= p.ms && x.native_ms <= x.self_ms
+                    if x.function.name == "thrash" { assert x.function.line == 4 && x.native_ms > x.self_ms / 2.0 }
+                    if x.function.name == "deep" { assert x.total_ms > x.self_ms }
+                }
+                assert names.contains("make") && names.contains("deep") && names.contains("thrash")
+                assert !p.allocators.is_empty() && p.allocators[0].function.name == "make" && p.allocators[0].bytes > 10_000_000
+            }
+            h.close(s.hosts)
+        }
+        s.close()
+    }
+}
+
+test "a library's caller is named, and long loops are counted by samples" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            assert nt.script.load(h, "data:text/html,<p id=a>x</p>", .Load, 5000.0).reached
+            let _ = ask(h, "document.body.offsetWidth")
+            let _ = h.realm({ mut r => r.trace = nt.script.Trace.new() })
+            let own = h.realm({ mut r => r.worlds[0].world }) ?? nt.script.World { raw: 0 }
+            for (source, url) in [("function width(e) { return e.offsetWidth }", "https://e.test/lib.js"), ("const a = document.getElementById('a');\nfunction go() { for (let i = 0; i < 900; i++) a.style.width = width(a) + i % 2 + 'px' }\ngo()", "https://e.test/app.js")] {
+                if nt.script.run_script(h, own, source, url, 1) is .Some(v) { nt.script.Js.drop_value(v) }
+            }
+            let t = h.realm({ mut r => std.mem.replace(mut r.trace, nt.script.Trace.new()) }) ?? nt.script.Trace.new()
+            assert t.forced_count == 899 && t.forced.len() == 1
+            let f = t.forced[0]
+            // The last samples are still open.
+            assert f.count > 860 && f.count <= 899
+            assert f.reader.at.url == "https://e.test/lib.js" && f.reader.from is .Some(c) && c.function == "go" && c.line == 2
+            h.close(s.hosts)
+        }
+        s.close()
+    }
+}
+
+priv const TIMED: str = "<div id=a>x</div><script>
+const a = document.getElementById('a');
+function size() { a.style.width = '9px'; return a.offsetWidth }
+a.addEventListener('ping', function heard() { size() });
+setTimeout(function later() { a.dispatchEvent(new Event('ping')) }, 5);
+</script>"
+
+test "a timeline nests what the engine did, and says who forced a layout" {
+    provide { std.sys.Host, nt.v8.Native, HostSymbol, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let s = Scripting.open()
+        provide { nt.v8.V8(s.runtime) } {
+            let h = nt.script.Host.open(a_page(), s.hosts, s.hosts.reserve())
+            let _ = h.page.with({ mut p => p.start_record() })
+            assert nt.script.load(h, "data:text/html,$TIMED", .Load, 5000.0).reached
+            let _ = nt.script.run_until(h, 1_000_000_000, { _h => false })
+            let _ = h.page.with({ mut p => p.update() })
+            let took = h.page.with({ mut p => p.take_record() }) ?? .None
+            assert took.is_some() && h.page.with({ mut p => p.take_record().is_none() }) == .Some(true)
+            if took is .Some(r) {
+                assert r.dropped == 0 && r.moments.len() == 4 && r.moments[0].0 == .Began && r.moments[1].0 == .Interactive && r.moments[2].0 == .Loaded && r.moments[3].0 == .FirstPaint
+                // The path from the outside to each piece.
+                let open: Vec<u64> = []
+                let paths: Vec<str> = []
+                for i in 0..r.pieces.len() {
+                    let p = r.pieces[i]
+                    assert p.start >= r.start && p.end >= p.start && p.end <= r.end
+                    while !open.is_empty() && r.pieces[open[open.len() - 1]].end <= p.start { open.truncate(open.len() - 1) }
+                    if !open.is_empty() { assert p.end <= r.pieces[open[open.len() - 1]].end }
+                    open.push(i)
+                    paths.push(std.text.join([word_of(r.pieces[k].work) for k in open], " "))
+                    if p.work is .Layout { .. } && !p.stack.is_empty() { assert p.stack[0].function == "size" && p.stack[0].line == 3 }
+                }
+                assert paths.contains("task:load parse") && paths.contains("task:load script")
+                assert paths.contains("task:timer timer call:later event:ping call:heard layout")
+                assert paths[paths.len() - 1] == "paint"
+            }
+            h.close(s.hosts)
+        }
+        s.close()
+    }
+}
+
+priv fn word_of(w: nt.page.Work) -> str {
+    match w {
+        .Task { kind } => "task:$kind"
+        .Parse { .. } => "parse"
+        .Script { .. } => "script"
+        .Call { at } => "call:${at.function}"
+        .Timer { .. } => "timer"
+        .Frame => "frame"
+        .Event { name } => "event:$name"
+        .Style => "style"
+        .Layout { .. } => "layout"
+        .Paint => "paint"
+    }
+}

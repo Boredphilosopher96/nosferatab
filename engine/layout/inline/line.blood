@@ -41,6 +41,8 @@ priv struct OpenBox {
     margin: nt.style.Sides<nt.base.Lu>
     border: nt.style.Sides<nt.base.Lu>
     padding: nt.style.Sides<nt.base.Lu>
+    /// See [[InlineItem.boxed]].
+    boxed: bool
 }
 
 /// Bits that are aligned once the box `target` knows its height.
@@ -68,6 +70,8 @@ priv struct LineBox {
     closed: bool
     /// Has something in it on this line.
     full: bool
+    /// See [[makes_box]].
+    plain: bool
     /// Pieces in visual order, when text of both directions tears the box apart.
     pieces: u32
     done: u32
@@ -99,7 +103,14 @@ priv struct Bit {
 
 /// A box being written, with its place on the line.
 @derive(Copy)
-priv struct LineFrame { row: u32, mark: u64, x: nt.base.Lu, y: nt.base.Lu }
+priv struct LineFrame {
+    row: u32
+    mark: u64
+    x: nt.base.Lu
+    y: nt.base.Lu
+    /// How far the box is moved without what is in it.
+    by: nt.base.Point
+}
 
 /// The buffers are kept from line to line, and so are the elements that stay open at a line's end.
 pub struct LineMaker {
@@ -117,8 +128,10 @@ pub struct LineMaker {
     priv gaps: Gaps
     /// What each bit starts with. Empty when the line isn't justified.
     priv spread: Vec<Gaps>
-    /// Boxes get height only from text in them.
+    /// Boxes get height only from text in them, or from padding or borders before and after it.
     priv quirks: bool
+    /// Lines of a list item have at least the height of the item's own text even in quirks mode.
+    priv is_list_item: bool
     priv shaped: nt.text.Shaped
     /// For lines that may be cut: where each bit was written, which ones are cut off, and the text
     /// that is left of one.
@@ -126,14 +139,40 @@ pub struct LineMaker {
     priv spots: Vec<BitSpot>
     priv hidden: Vec<bool>
     priv left: Option<Shown>
+    /// The bit that the ellipsis follows.
+    priv last_shown: u64
 }
 
-pub fn LineMaker.new(root: Look, space: LineSpace, quirks: bool) -> LineMaker {
+/// Only [[LineMaker.reset]] makes it ready.
+pub fn LineMaker.new(root: Look) -> LineMaker {
     LineMaker {
         root, stack: [], saved: [], pending: [], boxes: [], bits: [], order: [], frames: []
-        percent_block: space.percent_block, width: space.width, gaps: NO_GAPS, spread: [], quirks, shaped: nt.text.Shaped.new()
-        notes_spots: false, spots: [], hidden: [], left: .None
+        percent_block: .None, width: nt.base.Lu.zero(), gaps: NO_GAPS, spread: [], quirks: false, is_list_item: false, shaped: nt.text.Shaped.new()
+        notes_spots: false, spots: [], hidden: [], left: .None, last_shown: 0
     }
+}
+
+/// Makes one ready for a paragraph. Its lists keep the memory from the last one.
+pub fn LineMaker.reset(mut m: LineMaker, root: Look, space: LineSpace, quirks: bool, is_list_item: bool) {
+    m.root = root
+    m.percent_block = space.percent_block
+    m.width = space.width
+    m.gaps = NO_GAPS
+    m.quirks = quirks
+    m.is_list_item = is_list_item
+    m.notes_spots = false
+    m.left = .None
+    m.stack.clear()
+    m.saved.clear()
+    m.pending.clear()
+    m.boxes.clear()
+    m.bits.clear()
+    m.order.clear()
+    m.frames.clear()
+    m.spread.clear()
+    m.spots.clear()
+    m.hidden.clear()
+    m.shaped.clear()
 }
 
 @inline priv fn font_height(l: Look) -> Height { Height { over: l.ascent, under: l.descent } }
@@ -157,6 +196,8 @@ pub fn LineMaker.reopen(mut m: LineMaker, input: Input, looks: Looks, container:
             m.stack.push(OpenBox {
                 look: looks.at(row), box: b, row, first: 0, metrics: NOTHING, margin: margins_of(input, style, m.width)
                 border: borders_of(input, style), padding: padding_of(input, style, m.width)
+                // Of the elements around a block, Blink gives a box to the innermost.
+                boxed: b == innermost
             })
         }
     }
@@ -175,7 +216,7 @@ pub fn LineMaker.restore(mut m: LineMaker) {
 priv fn LineMaker.push_root(mut m: LineMaker) {
     let zero = nt.base.Lu.zero()
     let none = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
-    m.stack.push(OpenBox { look: m.root, box: BoxId.none(), row: 0, first: 0, metrics: NOTHING, margin: none, border: none, padding: none })
+    m.stack.push(OpenBox { look: m.root, box: BoxId.none(), row: 0, first: 0, metrics: NOTHING, margin: none, border: none, padding: none, boxed: false })
 }
 
 /// Row plus one in `boxes` of the innermost open element.
@@ -199,11 +240,12 @@ priv fn LineMaker.start_box(mut m: LineMaker, at: u64, looks: Looks, starts: boo
     m.boxes.push(LineBox {
         parent, box: m.stack[at].box, look: looks.known(look.style) ?? 0, starts, ends: false
         margin: m.stack[at].margin, border, padding, mark: m.bits.len(), height
-        edge: look.align == .Top || look.align == .Bottom, line_height: look.line_height, closed: false, full: false, pieces: 0, done: 0
+        edge: look.align == .Top || look.align == .Bottom, line_height: look.line_height, closed: false, full: false, plain: !look.makes_box && !m.stack[at].boxed, pieces: 0, done: 0
     })
     m.stack[at].row = row
     m.stack[at].first = m.bits.len()
-    m.stack[at].metrics = if m.quirks { NOTHING } else { text_height(look) }
+    let is_bare = border.left.raw == 0 && border.right.raw == 0 && padding.left.raw == 0 && padding.right.raw == 0
+    m.stack[at].metrics = if m.quirks && is_bare { NOTHING } else { text_height(look) }
     let bit = m.add_bit(.Mark, 0, 0)
     m.bits[bit].owner = row + 1
     if !empty { m.bits[bit].y = nt.base.Lu.zero().sub(look.ascent).sub(sides) }
@@ -218,8 +260,12 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
     m.pending.clear()
     if m.stack.len() == 0 { m.push_root() }
     m.stack[0].first = 0
-    m.stack[0].metrics = if m.quirks { NOTHING } else { text_height(m.root) }
+    m.stack[0].metrics = if m.quirks && m.is_list_item { m.item_height(input) } else if m.quirks { NOTHING } else { text_height(m.root) }
     for i in 1..m.stack.len() { m.start_box(i, w.inlines.looks, false, empty) }
+    // The inline element that a list item's line starts in already gave its font to `item_height`.
+    // Blink then never looks at that element's own `line-height` on this line.
+    let counted: u64 = if m.quirks && m.is_list_item { m.stack.len() - 1 } else { 0 }
+    if counted > 0 { m.stack[counted].metrics = NOTHING }
     for i in 0..b.pieces.len() {
         let piece = b.pieces[i]
         let item = s.p.items[piece.item.to_u64()]
@@ -228,7 +274,7 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
             .Text | .Tab | .NewLine | .BreakHint => {
                 if piece.len() == 0 || item.generated { continue }
                 let look = m.stack[top].look
-                if m.quirks { m.stack[top].metrics = m.stack[top].metrics.with(text_height(look)) }
+                if m.quirks && (top == 0 || top != counted) { m.stack[top].metrics = m.stack[top].metrics.with(text_height(look)) }
                 // `<wbr>` has no box that scripts can see.
                 if item.kind == .BreakHint { continue }
                 let kind = if item.kind == .Text { BitKind.Text } else { BitKind.Blank }
@@ -255,7 +301,7 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
                 let look = w.inlines.looks.at(item.look)
                 m.stack.push(OpenBox {
                     look, box: item.box, row: 0, first: 0, metrics: NOTHING
-                    margin: piece.margin, border: piece.border, padding: piece.padding
+                    margin: piece.margin, border: piece.border, padding: piece.padding, boxed: item.boxed
                 })
                 m.start_box(top + 1, w.inlines.looks, true, empty)
             }
@@ -264,6 +310,7 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
                 m.boxes[m.stack[top].row.to_u64()].ends = true
                 m.end_box(top, input)
                 m.stack.truncate(top)
+                if top == counted { counted = 0 }
             }
             .Atomic => m.atomic(piece, item, w, input)
             .OutOfFlow => { let _ = m.add_bit(.OutOfFlow, piece.item, item.level) }
@@ -278,6 +325,18 @@ pub fn LineMaker.build(mut m: LineMaker, b: LineBreaker, s: Prepared, w: Work, i
         m.end_box(i, input)
     }
     if empty || m.stack[0].metrics.is_nothing() { FLAT } else { m.stack[0].metrics }
+}
+
+/// The least height of a list item's line in quirks mode: the item's `line-height` with its font, or
+/// with the font of the inline element that the line starts in.
+priv fn LineMaker.item_height(m: LineMaker, input: Input) -> Height {
+    if m.stack.len() == 1 { return text_height(m.root) }
+    let inner = m.stack[m.stack.len() - 1].look
+    font_height(inner).led(match input.styles.text_of(m.root.style).line_height {
+        .Normal => inner.line_spacing
+        .Number(n) => nt.base.Lu.from_f64((n * inner.size).to_f64())
+        .Px(v) => v
+    })
 }
 
 /// With `line-height: normal`, fallback fonts can make the line taller. Ports AccumulateUsedFonts.
@@ -312,7 +371,7 @@ priv fn LineMaker.atomic(mut m: LineMaker, piece: LinePiece, item: InlineItem, w
     let top = m.stack.len()
     let zero = nt.base.Lu.zero()
     let none = nt.style.Sides { top: zero, right: zero, bottom: zero, left: zero }
-    m.stack.push(OpenBox { look: w.inlines.looks.at(item.look), box: item.box, row: 0, first: at, metrics, margin: none, border: none, padding: none })
+    m.stack.push(OpenBox { look: w.inlines.looks.at(item.look), box: item.box, row: 0, first: at, metrics, margin: none, border: none, padding: none, boxed: false })
     m.align_box(top, input)
     m.stack.truncate(top)
 }
@@ -473,7 +532,9 @@ priv fn LineMaker.reorder(mut m: LineMaker, bidi: bool, rtl: bool) {
     // Text of both directions can tear a box into pieces. Count them, to know which is the last.
     let at: u32 = 0
     for i in 0..m.order.len() {
-        let owner = m.bits[m.order[i].to_u64()].owner
+        let bit = m.bits[m.order[i].to_u64()]
+        if m.is_culled(bit) { continue }
+        let owner = bit.owner
         let now = owner
         while now != 0 && !m.contains(now, at) {
             m.boxes[(now - 1).to_u64()].pieces += 1
@@ -481,6 +542,11 @@ priv fn LineMaker.reorder(mut m: LineMaker, bidi: bool, rtl: bool) {
         }
         at = owner
     }
+}
+
+/// The start of a box that Blink doesn't make. Unlike other starts it can't tear the boxes in it.
+@inline priv fn LineMaker.is_culled(m: LineMaker, bit: Bit) -> bool {
+    bit.kind == .Mark && m.boxes[(bit.owner - 1).to_u64()].plain
 }
 
 /// Whether box `outer` is `inner` or around it. Both are rows plus one, and 0 is the line.
@@ -529,7 +595,9 @@ pub fn LineMaker.write_cut(
     m.hidden.clear()
     m.left = .None
     let .Some(x) = place else { return end }
-    m.write_ellipsis(mut w, dots.text, container, look, s.rtl, nt.base.Point { x, y: baseline.sub(look.ascent) })
+    let next_to = m.bits[m.last_shown]
+    let after = if next_to.kind == .Text || next_to.kind == .Blank { s.p.items[next_to.item.to_u64()].box.raw } else { 0 }
+    m.write_ellipsis(mut w, dots.text, after, container, look, s.rtl, nt.base.Point { x, y: baseline.sub(look.ascent) })
     end.max(x.add(dots.width).add(if s.rtl { nt.base.Lu.zero() } else { hang }))
 }
 
@@ -568,6 +636,7 @@ priv fn LineMaker.cut(mut m: LineMaker, w: Work, rtl: bool, line: nt.base.Lu, ro
         if bit.kind == .Mark || !m.has_place(bit) { continue }
         let spot = m.spots[at]
         let is_first = i == start
+        m.last_shown = at
         let left = room.sub(if rtl { line.sub(spot.x.add(spot.width)) } else { spot.x })
         if left.raw <= 0 {
             if !is_first { m.hidden[at] = true }
@@ -623,7 +692,7 @@ priv fn LineMaker.write_left(mut m: LineMaker, mut w: Work, s: Prepared, bit: Bi
 }
 
 /// The ellipsis has the style of the block, not that of the text it follows.
-priv fn LineMaker.write_ellipsis(mut m: LineMaker, mut w: Work, text: view str, container: BoxId, look: Look, rtl: bool, at: nt.base.Point) needs { nt.text.Shaper } {
+priv fn LineMaker.write_ellipsis(mut m: LineMaker, mut w: Work, text: view str, after: u32, container: BoxId, look: Look, rtl: bool, at: nt.base.Point) needs { nt.text.Shaper } {
     w.text.shape(look.set, text, nt.text.Segments.new(text), 0, text.len(), nt.text.ShapeOptions { rtl }, mut m.shaped)
     let x: i64 = 0
     for r in m.shaped.runs {
@@ -638,7 +707,7 @@ priv fn LineMaker.write_ellipsis(mut m: LineMaker, mut w: Work, text: view str, 
         let row = w.pieces.len().to_u32()
         w.pieces.push(TextPiece {
             run: nt.text.Run { font: r.font, size: r.size, rtl, script: nt.text.unicode.script_tag(r.script) }
-            first_glyph: first.to_u32(), glyph_count: (w.glyphs.len() - first).to_u32(), baseline: look.ascent, start: 0, end: 0
+            first_glyph: first.to_u32(), glyph_count: (w.glyphs.len() - first).to_u32(), baseline: look.ascent, start: after, end: 0
         })
         let size = nt.base.Size { w: ceil_lu(width), h: look.ascent.add(look.descent) }
         let place = nt.base.Point { x: at.x.add(nt.base.Lu { raw: (x >> 10).to_i32() }), y: at.y }
@@ -652,14 +721,15 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
     let zero = nt.base.Lu.zero()
     let x = start
     m.frames.clear()
-    m.frames.push(LineFrame { row: 0, mark: 0, x: zero, y: zero.sub(baseline) })
+    m.frames.push(LineFrame { row: 0, mark: 0, x: zero, y: zero.sub(baseline), by: nt.base.Point { x: zero, y: zero } })
     for i in 0..m.order.len() {
         let which = m.order[i].to_u64()
         let bit = m.bits[which]
+        if m.is_culled(bit) { continue }
         while !m.contains(m.frames[m.frames.len() - 1].row, bit.owner) { x = m.end_frame(mut w, input, x) }
-        x = m.begin_frames(w, bit.owner, x)
+        x = m.begin_frames(w, input, bit.owner, x)
         let frame = m.frames[m.frames.len() - 1]
-        let at = nt.base.Point { x: x.sub(frame.x), y: bit.y.sub(frame.y) }
+        let at = nt.base.Point { x: x.sub(frame.x).sub(frame.by.x), y: bit.y.sub(frame.y).sub(frame.by.y) }
         let (before, piece, glyph) = (x, w.pieces.len(), w.glyphs.len())
         let mark = w.begin()
         match bit.kind {
@@ -709,29 +779,39 @@ priv fn LineMaker.write_bits(mut m: LineMaker, b: LineBreaker, s: Prepared, mut 
         if m.notes_spots { m.spots[which] = BitSpot { x: before, width: x.sub(before), first: glyph, end: w.glyphs.len() } }
         if m.is_hidden(which) { for k in mark..w.open.len() { w.open[k].is_hidden = true } }
         if m.left is .Some(shown) {
-            if shown.bit == which { m.write_left(mut w, s, bit, nt.base.Point { x: shown.x.sub(frame.x), y: at.y }, piece, glyph, shown) }
+            if shown.bit == which { m.write_left(mut w, s, bit, nt.base.Point { x: shown.x.sub(frame.x).sub(frame.by.x), y: at.y }, piece, glyph, shown) }
         }
     }
     while m.frames.len() > 1 { x = m.end_frame(mut w, input, x) }
     x
 }
 
+priv fn LineMaker.relative(m: LineMaker, input: Input, box: BoxId) -> nt.base.Point {
+    let row = input.boxes.get(box)
+    if !row.has(RELATIVE) { return nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() } }
+    relative_offset(input, row.style, m.width, m.percent_block, m.root.rtl)
+}
+
 /// Adds the offset of `position: relative`.
 priv fn LineMaker.shifted(m: LineMaker, input: Input, box: BoxId, at: nt.base.Point) -> nt.base.Point {
-    let row = input.boxes.get(box)
-    if !row.has(RELATIVE) { return at }
-    let by = relative_offset(input, row.style, m.width, m.percent_block, m.root.rtl)
+    let by = m.relative(input, box)
     nt.base.Point { x: at.x.add(by.x), y: at.y.add(by.y) }
 }
 
 /// Opens the boxes between the innermost open one and `owner`.
-priv fn LineMaker.begin_frames(mut m: LineMaker, w: Work, owner: u32, from: nt.base.Lu) -> nt.base.Lu {
+///
+/// Blink moves a box as far as the first thing in it on the line, which in text from left to right is the
+/// box's own start. When the order is reversed, a box around a relatively positioned one moves along with
+/// it. Ports InlineLayoutStateStack::ApplyRelativePositioning.
+priv fn LineMaker.begin_frames(mut m: LineMaker, w: Work, input: Input, owner: u32, from: nt.base.Lu) -> nt.base.Lu {
     let x = from
     let top = m.frames[m.frames.len() - 1].row
     let base = m.frames.len()
     let at = owner
+    let by = nt.base.Point { x: nt.base.Lu.zero(), y: nt.base.Lu.zero() }
     while at != top {
-        m.frames.push(LineFrame { row: at, mark: 0, x: nt.base.Lu.zero(), y: nt.base.Lu.zero() })
+        m.frames.push(LineFrame { row: at, mark: 0, x: nt.base.Lu.zero(), y: nt.base.Lu.zero(), by })
+        by = m.shifted(input, m.boxes[(at - 1).to_u64()].box, by)
         at = m.boxes[(at - 1).to_u64()].parent
     }
     // They were found from the inside out.
@@ -774,7 +854,9 @@ priv fn LineMaker.end_frame(mut m: LineMaker, mut w: Work, input: Input, from: n
     if right { edges += 2 }
     let size = nt.base.Size { w: nt.base.Lu.zero().max(x.sub(frame.x)), h: b.height }
     let result = w.finish(frame.mark, Item { edges, ..Item.new(.Inline, b.box, size) })
-    w.put(result, m.shifted(input, b.box, nt.base.Point { x: frame.x.sub(outer.x), y: frame.y.sub(outer.y) }))
+    w.put(result, m.shifted(input, b.box, nt.base.Point {
+        x: frame.x.add(frame.by.x).sub(outer.x).sub(outer.by.x), y: frame.y.add(frame.by.y).sub(outer.y).sub(outer.by.y)
+    }))
     if right { x.add(b.margin.right) } else { x }
 }
 

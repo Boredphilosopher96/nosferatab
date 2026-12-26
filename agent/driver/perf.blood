@@ -1,0 +1,125 @@
+/// What the `perf` tool answers: where time and memory went, and which script lines to look at.
+namespace nt.driver
+
+/// An agent fixes the worst first and asks again, so longer lists only cost it tokens.
+priv const MAX_SHOWN: u64 = 5
+priv const MAX_HOT: u64 = 8
+
+/// Starts a timeline of this page, which goes on over navigations. Answers whether there is such a page.
+pub fn Browser.start_record(b: Browser, page: u32) -> bool {
+    for t in b.tabs {
+        if t.id == page { return t.host.page.with({ mut p => p.start_record() }).is_some() }
+    }
+    false
+}
+
+/// Ends the timeline and hands it over. None if none was running.
+pub fn Browser.take_record(b: Browser, page: u32) -> Option<nt.page.Record> {
+    for t in b.tabs {
+        if t.id == page { return t.host.page.with({ mut p => p.take_record() }) ?? .None }
+    }
+    .None
+}
+
+priv fn stage(name: view str, t: nt.page.StageTime) -> nt.proto.Stage {
+    nt.proto.Stage { name: name.to_owned(), total_ms: t.total_ms, last_ms: t.last_ms, runs: t.runs }
+}
+
+priv fn start_profile(h: nt.script.Host) needs { nt.script.Js } {
+    let _ = h.realm({ mut r => r.trace = nt.script.Trace.new() })
+    nt.inspect.start_profile(h)
+}
+
+priv fn perf(h: nt.script.Host) -> nt.proto.Answer needs { nt.script.Js } {
+    // Both ask V8, so they come before the page is taken.
+    let profile = nt.inspect.stop_profile(h)
+    let heap = nt.script.Js.heap()
+    let trace = h.realm({ mut r => std.mem.replace(mut r.trace, nt.script.Trace.new()) }) ?? nt.script.Trace.new()
+    let answer = h.page.with({ mut p => tell(p, trace, profile, heap) }) ?? .Done
+    // Asking twice gives the same answer.
+    let slot = Option.Some(move trace)
+    let _ = h.realm({ mut r => if std.mem.take(mut slot) is .Some(t) { r.trace = t } })
+    answer
+}
+
+priv fn tell(p: nt.page.Page, trace: nt.script.Trace, profile: Option<nt.inspect.Profile>, heap: nt.script.HeapStats) -> nt.proto.Answer {
+    let t = p.times
+    let (elements, detached) = count_elements(p.doc)
+    let stages: Vec<nt.proto.Stage> = [stage("load", t.load), stage("parse", t.parse), stage("style", t.style), stage("layout", t.layout), stage("paint", t.paint)]
+    let forced: Vec<nt.proto.ForcedLayout> = []
+    for f in trace.forced {
+        forced.push(nt.proto.ForcedLayout {
+            count: f.count, ms: f.style_ms + f.layout_ms, member: f.member.clone(), reader: site(p, f.reader.at)
+            caller: match f.reader.from { .Some(s) => .Some(site(p, s)), .None => .None }
+            changed: match f.change { .Some(c) => c.member.clone(), .None => "" }
+            change: match f.change { .Some(c) => .Some(site(p, c.from ?? c.at)), .None => .None }
+        })
+    }
+    forced.sort_by({ a, b => micros(b.ms).cmp(micros(a.ms)) })
+    forced.truncate(MAX_SHOWN)
+    let long: Vec<nt.proto.LongTask> = [nt.proto.LongTask {
+        kind: l.kind.clone(), ms: l.ms, script_ms: l.script_ms, style_ms: l.style_ms, layout_ms: l.layout_ms, paint_ms: l.paint_ms
+        longest: match l.longest { .Some(s) => .Some(site(p, s)), .None => .None }, longest_ms: l.longest_ms
+    } for l in trace.long]
+    long.sort_by({ a, b => micros(b.ms).cmp(micros(a.ms)) })
+    long.truncate(MAX_SHOWN)
+    .Perf {
+        stages, elements, boxes: p.fragments.fragments.len().to_u32()
+        slow: nt.proto.Slow {
+            script_ms: trace.script_ms, forced, forced_count: trace.forced_count, forced_ms: trace.forced_ms, sampled: trace.forced_count > nt.script.ALL_TRACED, long, long_count: trace.long.len().to_u32() + trace.more_long
+            heap: nt.proto.Heap { used: heap.used, committed: heap.committed, external: heap.external }, detached
+            profile: match profile { .Some(x) => .Some(summary(p, x)), .None => .None }
+        }
+    }
+}
+
+priv fn micros(ms: f64) -> u64 { (ms * 1000.0).max(0.0).to_u64() }
+
+priv fn summary(p: nt.page.Page, x: nt.inspect.Profile) -> nt.proto.Profile {
+    let hot: Vec<nt.proto.HotFunction> = []
+    for f in x.hot {
+        // Less than a hundredth of the work isn't worth a line.
+        if hot.len() == MAX_HOT || f.self_ms * 100.0 < x.ms - x.idle_ms { break }
+        hot.push(nt.proto.HotFunction { at: function_site(p, f.function), self_ms: f.self_ms, native_ms: f.native_ms, total_ms: f.total_ms })
+    }
+    let allocators: Vec<nt.proto.Allocator> = []
+    for a in x.allocators {
+        if allocators.len() == MAX_SHOWN { break }
+        allocators.push(nt.proto.Allocator { at: function_site(p, a.function), bytes: a.bytes })
+    }
+    nt.proto.Profile { ms: x.ms, idle_ms: x.idle_ms, collector_ms: x.collector_ms, hot, allocators }
+}
+
+priv fn site(p: nt.page.Page, s: nt.script.Site) -> nt.proto.ScriptPlace {
+    nt.proto.ScriptPlace { place: script_place(p, s.url, s.line), function: s.function.clone() }
+}
+priv fn function_site(p: nt.page.Page, f: nt.inspect.Function) -> nt.proto.ScriptPlace {
+    nt.proto.ScriptPlace { place: script_place(p, f.url, f.line), function: f.name.clone() }
+}
+
+priv fn script_place(p: nt.page.Page, url: view str, line: u32) -> str {
+    let short = if url.is_empty() { "(evaluated)" } else if url.starts_with("data:") { "(data URL)" } else { near(p, url.to_owned()) }
+    if line == 0 { short } else { "$short:$line" }
+}
+
+/// Those in the page, and those outside of it that a script or the parser still holds. What is in a
+/// `template` belongs to the page.
+priv fn count_elements(d: nt.dom.Doc) -> (u32, u32) {
+    let elements: u32 = 0
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if d.kind(at) == .Element { elements += 1 }
+        at = d.next_in(at, nt.dom.ROOT)
+    }
+    let detached: u32 = 0
+    for i in 1..d.slots() {
+        let top = nt.base.NodeId { raw: i }
+        if d.kind(top) != .Element || !d.node(top).parent.is_none() || d.node(top).flags & nt.dom.CONNECTED != 0 { continue }
+        let at = top
+        while !at.is_none() {
+            if d.kind(at) == .Element { detached += 1 }
+            at = d.next_in(at, top)
+        }
+    }
+    (elements, detached)
+}

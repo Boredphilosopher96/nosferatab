@@ -127,7 +127,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | Package | Directory | Size | Needs | Scope |
 |---|---|---|---|---|
 | `layout-flex` | `engine/layout/flex` | M | `layout-block` | Full flexbox, `gap`, baselines. `core/layout/flex/` |
-| `layout-grid` | `engine/layout/grid` | M | `layout-block` | Track sizing, placement, areas, `minmax`, `auto-fit`, subgrid later. `core/layout/grid/` |
+| `layout-grid` | `engine/layout/grid` | M | `layout-block` | Track sizing, placement, areas, `minmax`, `auto-fit`, subgrid. `core/layout/grid/` |
 | `layout-positioned` | `engine/layout` | M | `layout-block` | Absolute, fixed, sticky. `out_of_flow_layout_part.cc` |
 | `scrolling` | `engine/layout`, `engine/page` | M | `layout-positioned` | Scroll containers, offsets, overlay scrollbars, `scrollIntoView`, scroll events |
 | `images` | `engine/page`, `engine/paint` | M | `paint` | `<img>`, `srcset`, background images, sizing, `object-fit` |
@@ -164,7 +164,7 @@ included. Knows when the page is `load`, `idle` and `stable`. Measures each stag
 | `perf-report` | `engine/inspect` | M | `incremental` | Forced layouts with call sites, long tasks, CPU profile, heap |
 | `writing-modes` | `engine/layout` | M | `layout-inline` | Vertical text, right-to-left layout, multi-column |
 | `workers` | `engine/script` | M | `fetch-api` | Web workers, moving objects to them |
-| `reference-check` | `agent/capture`, `app` | L | `cdp` | `compare --reference chromium` |
+| `reference-check` (done) | `agent/capture`, `app` | L | `cdp` | `compare --reference chromium` |
 | `hot-spots` | `native/asm` | M | `incremental` | Assembly where a profile shows it pays |
 | `fuzzing` (started) | all parsers | L | Wave 1 | Fuzz tests for HTML, CSS, display list, CDP input |
 

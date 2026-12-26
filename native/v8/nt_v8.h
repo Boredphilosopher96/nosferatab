@@ -55,6 +55,8 @@ typedef struct {
   nt_v8_text message, url, stack;
   uint32_t line, column; /* from 1, or 0 when unknown */
 } nt_v8_failure;
+/* A place in a script. `line` and `column` count from 1, and are 0 when unknown. */
+typedef struct { nt_v8_text url, function; uint32_t line, column; } nt_v8_site;
 /* `kind` is the order of nt.script.UncaughtKind. */
 typedef struct { uint32_t kind, world; nt_v8_val promise; nt_v8_failure failure; } nt_v8_uncaught;
 
@@ -73,6 +75,11 @@ NT_API void nt_v8_terminate(nt_v8_rt *);
 NT_API void nt_v8_collect(nt_v8_rt *);
 NT_API void nt_v8_heap_stats(nt_v8_rt *, nt_v8_heap *out);
 NT_API void nt_v8_error(nt_v8_rt *, nt_v8_failure *out);
+/* Who made the current host call: the name of the member, the innermost place in a script, and the
+ * nearest caller in another file, if any. Walks the stack, so ask only when it matters. Returns 0 outside of a call. */
+NT_API int32_t nt_v8_caller(nt_v8_rt *, nt_v8_text *member, nt_v8_site *at, nt_v8_site *from);
+/* Where a function was written. Returns 0 for one that is not from a script. */
+NT_API int32_t nt_v8_site_of(nt_v8_rt *, nt_v8_val function, nt_v8_site *out);
 /* Copies lent text to `out` and returns the bytes written. */
 NT_API size_t nt_v8_copy(const nt_v8_text *from, uint8_t *out, size_t cap);
 
@@ -102,21 +109,32 @@ NT_API int32_t nt_v8_get(nt_v8_rt *, uint32_t world, nt_v8_val object, const uin
 
 /* Modules. Link every module of a graph before evaluating its root. */
 NT_API nt_v8_val nt_v8_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
+/* A module without imports, whose default export is the value of a JSON text. */
+NT_API nt_v8_val nt_v8_json_module(nt_v8_rt *, uint32_t world, const uint8_t *source, size_t len, const uint8_t *url, size_t url_len);
 NT_API uint32_t nt_v8_module_requests(nt_v8_rt *, nt_v8_val module);
-NT_API void nt_v8_module_request(nt_v8_rt *, nt_v8_val module, uint32_t index, nt_v8_text *out);
+/* What an import asks for. `type` is the import attribute of that name, or empty, and `unknown` the
+ * name of the first other one. */
+typedef struct { nt_v8_text specifier, type, unknown; } nt_v8_request;
+NT_API void nt_v8_module_request(nt_v8_rt *, nt_v8_val module, uint32_t index, nt_v8_request *out);
 NT_API int32_t nt_v8_module_link(nt_v8_rt *, nt_v8_val module, const nt_v8_val *resolved, size_t len);
 NT_API nt_v8_val nt_v8_module_evaluate(nt_v8_rt *, uint32_t world, nt_v8_val root); /* (js) */
 
 /* The group's calls of import(), in order. Returns 0 when there is none. The texts are lent until the next call.
  * `request` is a value that the next two take over: link the module's graph and finish, or fail. */
-typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text specifier, referrer; } nt_v8_import;
+typedef struct { uint32_t world, pad; nt_v8_val request; nt_v8_text referrer; nt_v8_request wanted; } nt_v8_import;
 NT_API int32_t nt_v8_take_import(nt_v8_rt *, uint32_t group, nt_v8_import *out);
 NT_API void nt_v8_finish_import(nt_v8_rt *, nt_v8_val request, nt_v8_val module); /* (js) */
 NT_API void nt_v8_fail_import(nt_v8_rt *, nt_v8_val request, nt_v8_val error);
 
-/* A structured clone. The ArrayBuffers in `transfer` move into it, which leaves the originals
- * detached. Inside a host call, its error names that operation. */
-NT_API nt_v8_val nt_v8_clone(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
+/* A structured clone in two halves. A packet belongs to no runtime, so any thread may unpack or free
+ * it. The ArrayBuffers in `transfer` move into it, which leaves the originals detached. Wrappers may
+ * be in `transfer` too. nt_v8_unpack then takes the wrappers that stand for them, in the same order.
+ * Returns NULL and records an error, which names the running operation, when a value can't be cloned. */
+typedef struct nt_v8_packet nt_v8_packet;
+NT_API nt_v8_packet *nt_v8_pack(nt_v8_rt *, uint32_t world, nt_v8_val, const nt_v8_val *transfer, size_t len); /* (js) */
+/* Frees the packet too, also when it fails. */
+NT_API nt_v8_val nt_v8_unpack(nt_v8_rt *, uint32_t world, nt_v8_packet *, const nt_v8_val *wrappers, size_t len); /* (js) */
+NT_API void nt_v8_packet_free(nt_v8_packet *);
 /* The bytes of an ArrayBuffer, a SharedArrayBuffer or a view, lent until JavaScript runs. Returns 0
  * for any other value. */
 NT_API int32_t nt_v8_buffer(nt_v8_rt *, nt_v8_val, nt_v8_text *out);

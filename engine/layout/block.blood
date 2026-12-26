@@ -45,6 +45,10 @@ priv struct Block {
     /// As [[fills_viewport]] and [[is_quirky_container]] say.
     fills: bool
     is_quirky: bool
+    /// The outside marker of a list item, until the first baseline to put it beside is found.
+    marker: Marker
+    /// Floats from here on were placed inside this box.
+    own_floats: u64
 }
 
 /// The origin of `y` in the formatting context.
@@ -141,6 +145,8 @@ priv fn reuse(mut w: Work, input: Input, box: BoxId, space: Space) -> Option<Res
         if (passes_percentages(input, row) || fills_viewport(input, row)) && (old.percent_block != space.percent_block || old.available_block != space.available_block) { continue }
         let height = height_of(input, row.style, space, edges, .Some(item.natural_height), .Some(width)) ?? item.natural_height
         if height == item.size.h { return .Some(result) }
+        // A list marker without a line beside it makes room for itself in any height.
+        if !row.first.is_none() && input.boxes.get(row.first).has(OUTSIDE_MARKER) { continue }
         if !deals_height && !aligns_content(input, row) && !has_percents && row.widget == .None { return .Some(w.with_height(result, height)) }
     }
     .None
@@ -206,8 +212,9 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
         inner_height, percent_block: if is_anonymous || inner_height.is_none() && passes_percentages(input, row) { space.percent_block } else { inner_height }
         top: .None, pushed_by_floats: false, adjoining: flow.adjoining, is_committed: flow.adjoining != 0
         y: zero(), strut: flow.strut, collapsed_after_clear: false, natural_height: zero(), first_baseline: .None, last_baseline: .None, clamped: .None
-        fills, is_quirky: is_quirky_container(input, row)
+        fills, is_quirky: is_quirky_container(input, row), marker: no_marker(), own_floats: w.floats.mark()
     }
+    if !row.first.is_none() { f.marker = marker_of(mut w, input, row.first, f.inner_width, f.percent_block) }
     let start = f
     let is_done = layout_children(mut w, input, mut f, row)
     if row.widget == .Area && needs_bar(mut w, input, f, row) {
@@ -234,11 +241,10 @@ priv fn try_block(mut w: Work, input: Input, box: BoxId, space: Space, flow: Flo
     item.natural_height = f.natural_height
     // The baseline of an inline block that scrolls is its bottom margin edge, which the line works out.
     let scrolls = hides_baseline(input, row)
-    if !(space.inline_block && scrolls) {
-        item.first_baseline = f.first_baseline
-        item.last_baseline = f.last_baseline
-        if scrolls && space.cell == .None { item.keep_baselines_inside() }
-    }
+    // A list marker outside still looks for the first one.
+    item.first_baseline = f.first_baseline
+    if !(space.inline_block && scrolls) { item.last_baseline = f.last_baseline }
+    if scrolls && space.cell == .None { item.keep_baselines_inside() }
     let result = w.finish(mark, item)
     Laid {
         result, top: f.top, strut: f.strut, adjoining: if is_open { f.adjoining } else { 0 }
@@ -253,15 +259,19 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         f.y = f.edges.top
     }
     if f.is_quirky { f.strut.drops_quirky = true }
-    if row.has(INLINE_CHILDREN) {
+    // The marker gives a list item a first line, even without content.
+    if has_lines(input, row) {
         let cursor = LineCursor.start()
         while true {
             let .Some(out) = add_lines(mut w, input, mut f, cursor) else { return false }
             if out.block.is_none() { return true }
             let lines = w.floats.lines_left()
+            let before = f.y
             if !add_child(mut w, input, mut f, out.block) { return false }
             f.clamp_child(mut w, lines)
             cursor = out.cursor
+            // The next line is still the first one if this block takes no room.
+            if f.y != before { cursor.line += 1 }
         }
     }
     let at = row.first
@@ -270,10 +280,7 @@ priv fn layout_children(mut w: Work, input: Input, mut f: Block, row: BoxNode) -
         let c = input.boxes.get(id)
         at = c.next
         let lines = w.floats.lines_left()
-        let is_fine = if c.has(OUTSIDE_MARKER) {
-            w.ledger.note(.Layout, .Visual, "layout.list-marker", c.node)
-            true
-        } else if c.pseudo == .Placeholder {
+        let is_fine = if c.has(OUTSIDE_MARKER) && !takes_line(input, c) { true } else if c.pseudo == .Placeholder {
             add_placeholder(mut w, input, mut f, id)
             true
         } else if c.has(OUT_OF_FLOW) {
@@ -337,6 +344,14 @@ priv fn finish_height(mut w: Work, input: Input, mut f: Block, known: Option<nt.
     }
     // A height of its own keeps the last child's margin away from what follows.
     if f.top.is_some() && (height != content || known.is_some()) { last = MarginStrut.new() }
+    if !f.marker.result.is_none() {
+        // Without any line the marker goes to the top and has room even in a box with a height.
+        if f.top.is_none() && !f.fix_top_here() { return .None }
+        let least = w.item(f.marker.result).size.h
+        put_marker(mut w, input, mut f, zero(), false)
+        f.natural_height = content.max(least)
+        height = height.max(least)
+    }
     f.strut = last
     if aligns_content(input, input.boxes.get(f.box)) { align_content(mut w, input, mut f, height.sub(unaligned)) }
     .Some(height)
@@ -396,7 +411,10 @@ priv fn add_lines(mut w: Work, input: Input, mut f: Block, from: LineCursor) -> 
             out = lines_at(mut w, input, f, from, f.top ?? edge, inside)
         }
     }
-    if f.first_baseline.is_none() && out.first_baseline is .Some(b) { f.first_baseline = .Some(b.add(inside)) }
+    if out.first_baseline is .Some(b) {
+        if !f.marker.result.is_none() { put_marker(mut w, input, mut f, inside.add(b).sub(f.marker.baseline), true) }
+        if f.first_baseline.is_none() { f.first_baseline = .Some(b.add(inside)) }
+    }
     if out.last_baseline is .Some(b) { f.last_baseline = .Some(b.add(inside)) }
     f.y = inside.add(out.height)
     if f.clamped.is_none() && out.clamped is .Some(y) { f.clamped = .Some(inside.add(y)) }
@@ -409,6 +427,7 @@ priv fn lines_at(mut w: Work, input: Input, f: Block, from: LineCursor, edge: nt
     layout_lines(mut w, input, f.box, LineSpace {
         width: f.inner_width, flow: nt.base.Point { x: f.flow.at.x.add(f.edges.left), y: edge }
         inside: nt.base.Point { x: f.edges.left, y: inside }, percent_block: f.percent_block
+        least_ascent: f.marker.baseline, needs_line: !f.marker.result.is_none()
     }, from)
 }
 
@@ -441,23 +460,40 @@ priv fn child_space(input: Input, f: Block, c: BoxNode) -> Space {
 }
 
 /// Puts a finished child at a place in the border box, moved by `position: relative`. `end_margin`
-/// is `bottom_margin` with the margins that reach through the child's bottom edge. `is_cut` says that
-/// it comes after the last line of `-webkit-line-clamp`.
-priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: ResultId, at: nt.base.Point, bottom_margin: nt.base.Lu, end_margin: nt.base.Lu, is_cut: bool) {
+/// is `bottom_margin` with the margins that reach through the child's bottom edge. Returns the top
+/// edge without that move, which a list marker may have pushed down. `is_cut` says that it comes
+/// after the last line of `-webkit-line-clamp`.
+priv fn put_child(mut w: Work, input: Input, mut f: Block, c: BoxNode, result: ResultId, place: nt.base.Point, bottom_margin: nt.base.Lu, end_margin: nt.base.Lu, is_cut: bool) -> nt.base.Lu {
+    let at = place
+    if !f.marker.result.is_none() && !c.has(OUTSIDE_MARKER) && item_baseline(input, w.item(result), false) is .Some(b) {
+        at.y = at.y.add(at_least_zero(f.marker.baseline.sub(b)))
+        put_marker(mut w, input, mut f, at.y.add(b).sub(f.marker.baseline), true)
+    }
     let moved = if c.has(RELATIVE) { relative_offset(input, c.style, f.inner_width, f.percent_block, input.styles.text_of(f.style).rtl) } else { nt.base.Point { x: zero(), y: zero() } }
+    // A block in an inline element moves along with it.
+    let around = c.parent
+    while c.has(ANONYMOUS) && !around.is_none() && input.boxes.get(around).kind == .Inline {
+        let up = input.boxes.get(around)
+        if up.has(RELATIVE) {
+            let by = relative_offset(input, up.style, f.inner_width, f.percent_block, input.styles.text_of(f.style).rtl)
+            moved = nt.base.Point { x: moved.x.add(by.x), y: moved.y.add(by.y) }
+        }
+        around = up.parent
+    }
     w.put(result, nt.base.Point { x: at.x.add(moved.x), y: at.y.add(moved.y) })
     if (end_margin != bottom_margin || moved.x.raw != 0 || moved.y.raw != 0) && clips(input.styles.box_of(f.style)) {
         w.tails.push(Tail { child: result, margin: end_margin, moved })
     }
     let item = w.item(result)
     // PropagateBaselineFromBlockChild in Blink.
-    if is_cut { return }
+    if is_cut { return at.y }
     let s = input.styles.box_of(c.style)
-    if f.space.inline_block && s.display == .Table { return }
+    if f.space.inline_block && s.display == .Table { return at.y }
     if f.first_baseline.is_none() && item_baseline(input, item, false) is .Some(b) { f.first_baseline = .Some(b.add(at.y)) }
     if f.space.inline_block && c.kind != .Replaced && hides_baseline(input, c) && !(s.display is .Flex | .Grid) {
         f.last_baseline = .Some(at.y.add(item.size.h).add(bottom_margin))
     } else if item_baseline(input, item, true) is .Some(b) { f.last_baseline = .Some(b.add(at.y)) }
+    at.y
 }
 
 /// Margins with `auto` worked out, given the free room. ResolveInlineAutoMargins in Blink.
@@ -612,7 +648,7 @@ priv fn add_child(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool ne
         _ => zero()
     }
     let end = laid.strut.with(margins.bottom, bottom_quirk || laid.self_collapsing && top_quirk).sum()
-    put_child(
+    y = put_child(
         mut w, input, mut f, c, laid.result, nt.base.Point { x: f.edges.left.add(shift).add(margins.left), y }, margins.bottom
         if laid.self_collapsing { end.sub(laid.strut.sum()) } else { end }, is_cut
     )
@@ -677,7 +713,7 @@ priv fn add_context(mut w: Work, input: Input, mut f: Block, id: BoxId) -> bool 
     }
     let .Some(s) = spot else { return false }
     let y = s.at.y.sub(f.top ?? zero())
-    put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom, margins.bottom, w.floats.is_clamped())
+    y = put_child(mut w, input, mut f, c, s.result, nt.base.Point { x: s.at.x.sub(f.flow.at.x), y }, margins.bottom, margins.bottom, w.floats.is_clamped())
     f.y = y.add(w.item(s.result).size.h)
     f.strut = MarginStrut.new().with(margins.bottom, has_quirk(input, c.style, nt.style.QUIRKY_BOTTOM))
     f.collapsed_after_clear = false
@@ -717,7 +753,13 @@ priv fn find_spot(
         }
         let result = layout_box(mut w, input, id, space, Flow.fresh()).result
         let size = w.item(result).size
-        let used = if has_auto { auto_margins(input, f.style, c.style, margins, available, size.w) } else { margins }
+        let used = if c.has(OUTSIDE_MARKER) {
+            // It has a line of its own, and sits there as far outside as beside a line.
+            let line = w.item(result)
+            let wide = if line.child_count == 0 { zero() } else { w.item(w.placed[line.first_child.to_u64()].result).size.w }
+            let start = marker_start(input, w.inlines.looks, c, wide)
+            nt.style.Sides { left: if rtl { zero() } else { start }, right: if rtl { start } else { zero() }, ..margins }
+        } else if has_auto { auto_margins(input, f.style, c.style, margins, available, size.w) } else { margins }
         let moved = if has_auto { zero() } else { aligned_shift(input, f.style, room.width().sub(size.w).sub(across(margins))) }
         let x = if rtl { right.sub(moved).sub(used.right.sub(margins.right)).sub(size.w) } else { left.add(moved).add(used.left.sub(margins.left)) }
         let fits = size.h.raw <= room.bottom.sub(room.top).raw

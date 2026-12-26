@@ -164,6 +164,15 @@ display list 40, everything else 20. Each package tests its own share.
   the Linux ones above, for both browsers.
 - **In the product:** stage times are always on, since a clock read per stage costs nothing. `perf`
   reports the same figures to agents.
+- **What scripts cost** is always recorded too (`engine/script/trace.blood`): which line forced a layout, which
+  line had changed the page before it, and tasks of 50 ms or more. A stack walk takes 1 to 2 us, so after the
+  first 100 forced layouts only a random one in 16 is traced. Setting a width and reading it back 20,000 times
+  took 146 ms without the record, 196 ms with every layout traced, and no more than without it when sampled
+  (Linux x64, three runs each).
+- **A timeline** (`engine/page/record.blood`) has every task, parse, script, call, timer, frame, event, style, layout and
+  paint with its start and end, and the calling lines of each forced layout. It runs only between
+  `Browser.start_record` and `Browser.take_record`, and goes on over navigations. It doesn't know layout shifts,
+  the largest contentful paint, garbage collection, raster or network times.
 
 ## Where the time should go, and what we do about it
 
