@@ -6,6 +6,10 @@ const SUBTLE_GET: u32 = 0x5501
 const RANDOM_VALUES: u32 = 0x5502
 const RANDOM_UUID: u32 = 0x5503
 const DIGEST: u32 = 0x5504
+const MAC: u32 = 0x5505
+const STRETCH: u32 = 0x5506
+const GCM: u32 = 0x5507
+const CRYPTO_GAP: u32 = 0x5508
 
 /// Unpredictable bytes, expanded from a secret that the system made for the page.
 pub struct Dice { priv secret: [u8; 32], priv drawn: u64 }
@@ -44,6 +48,75 @@ priv fn crypto_members() -> Vec<Member> {
     t
 }
 
+/// What `crypto_js.blood` calls.
+priv fn crypto_members_inside(mut t: Vec<Member>) {
+    m(mut t, "__random", "o", RANDOM_VALUES)
+    m(mut t, "__digest", "So", DIGEST)
+    m(mut t, "__mac", "Soo", MAC)
+    m(mut t, "__stretch", "Soodd", STRETCH)
+    m(mut t, "__gcm", "oooodb", GCM)
+    m(mut t, "__cryptoGap", "", CRYPTO_GAP)
+}
+
+priv fn bytes_at(args: [Arg], i: u64) -> Vec<u8> needs { Js } {
+    let out: Vec<u8> = []
+    let _ = Js.read_bytes(Value { raw: arg(args, i).handle }, mut out)
+    out
+}
+
+/// HMAC, RFC 2104.
+priv fn mac_of(hash: view str, key: [u8], data: [u8]) -> Vec<u8> {
+    match hash {
+        "SHA-1" => std.crypto.hmac_sha1(key, data).to_vec()
+        "SHA-256" => std.crypto.hmac_sha256(key, data).to_vec()
+        "SHA-384" => std.crypto.hmac_sha384(key, data).to_vec()
+        _ => std.crypto.hmac_sha512(key, data).to_vec()
+    }
+}
+
+/// PBKDF2, RFC 8018. The library has the usual hash, with the key's part done once.
+priv fn stretched(hash: view str, password: [u8], salt: [u8], rounds: u64, len: u64) -> Vec<u8> {
+    if len == 0 { return [] }
+    if hash == "SHA-256" && (try std.crypto.pbkdf2_hmac_sha256(password, salt, rounds.to_u32(), len)) is .Ok(out) { return out }
+    let out: Vec<u8> = []
+    let block: u64 = 1
+    while out.len() < len {
+        let first = salt.to_vec()
+        for shift in [24u32, 16, 8, 0] { first.push((block >> shift & 0xff).to_u8()) }
+        let last = mac_of(hash, password, first)
+        let sum = last.clone()
+        for _ in 1..rounds {
+            last = mac_of(hash, password, last)
+            for i in 0..sum.len() { sum[i] = sum[i] ^ last[i] }
+        }
+        for b in sum { if out.len() < len { out.push(b) } }
+        block += 1
+    }
+    out
+}
+
+/// AES-GCM with a tag of `tag` bytes at the end. None when the tag is wrong.
+priv fn gcm(key: [u8], iv: [u8], extra: [u8], data: [u8], tag: u64, opens: bool) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    if !opens {
+        if (try std.crypto.aes_gcm_seal(key, iv, extra, data, mut out)).is_err() { return .None }
+        return .Some(out.view_of()[0..data.len + tag].to_vec())
+    }
+    if data.len < tag { return .None }
+    let body = data[0..data.len - tag]
+    if tag == std.crypto.AEAD_TAG_LEN {
+        if (try std.crypto.aes_gcm_open(key, iv, extra, data, mut out)).is_err() { return .None }
+        return .Some(out.view_of().to_vec())
+    }
+    // The library opens only whole tags. Sealing the text again gives the whole one to compare with, and
+    // encrypting what is encrypted gives the text, since the key stream is the same.
+    if (try std.crypto.aes_gcm_seal(key, iv, extra, body, mut out)).is_err() { return .None }
+    let plain = out.view_of()[0..body.len].to_vec()
+    let again = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_seal(key, iv, extra, plain, mut again)).is_err() { return .None }
+    if std.crypto.ct_eq(again.view_of()[body.len..body.len + tag], data[body.len..]) { .Some(plain) } else { .None }
+}
+
 /// Version 4 of RFC 9562.
 priv fn uuid(move b: [u8; 16]) -> str {
     b[6] = b[6] & 0x0f | 0x40
@@ -79,19 +152,28 @@ priv fn crypto_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let _ = Js.write_bytes(first, bytes)
             Js.ret_value(first)
         }
-        // The setup script wraps this in the promise that `crypto.subtle.digest` returns.
+        // The rest is for `crypto_js.blood`, which has checked what it gives.
         DIGEST => {
-            let bytes: Vec<u8> = []
-            if !Js.read_bytes(Value { raw: arg(args, 1).handle }, mut bytes) { return Js.throw_type("parameter 2 is not of type 'BufferSource'.") }
-            let out: Vec<u8> = []
-            match arg_text(args, 0, text) {
-                "SHA-1" => out.push_bytes(std.crypto.sha1(bytes))
-                "SHA-256" => out.push_bytes(std.crypto.sha256(bytes))
-                "SHA-384" => out.push_bytes(std.crypto.sha384(bytes))
-                "SHA-512" => out.push_bytes(std.crypto.sha512(bytes))
-                _ => { return Js.throw_dom("NotSupportedError", "Unrecognized name.") }
-            }
+            let data = bytes_at(args, 1)
+            ret_own(Js.bytes(c.world, match arg_text(args, 0, text) {
+                "SHA-1" => std.crypto.sha1(data).to_vec()
+                "SHA-256" => std.crypto.sha256(data).to_vec()
+                "SHA-384" => std.crypto.sha384(data).to_vec()
+                _ => std.crypto.sha512(data).to_vec()
+            }))
+        }
+        MAC => ret_own(Js.bytes(c.world, mac_of(arg_text(args, 0, text), bytes_at(args, 1), bytes_at(args, 2))))
+        STRETCH => {
+            let out = stretched(arg_text(args, 0, text), bytes_at(args, 1), bytes_at(args, 2), arg(args, 3).number.to_u64(), arg(args, 4).number.to_u64())
             ret_own(Js.bytes(c.world, out))
+        }
+        GCM => {
+            let done = gcm(bytes_at(args, 0), bytes_at(args, 1), bytes_at(args, 2), bytes_at(args, 3), arg(args, 4).number.to_u64(), arg_bool(args, 5))
+            if done is .Some(out) { ret_own(Js.bytes(c.world, out)) } else { Js.ret_null() }
+        }
+        CRYPTO_GAP => {
+            let _ = c.host.page.with({ mut p => p.ledger.note(.Script, .Behavior, "crypto.subtle.algorithm", nt.dom.ROOT) })
+            Js.ret_undefined()
         }
         _ => Js.throw_type("Illegal invocation")
     }
