@@ -462,8 +462,9 @@ static void begin(nt_net *net, job *j) {
   SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
   SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
   /* One HTTP/2 connection carries all requests to a server, so wait to see whether it does. The
-   * connection of a stream never tells, so beside one a request would wait for good. */
-  SET(CURLOPT_PIPEWAIT, net->streams ? 0L : 1L);
+   * connection of a stream never tells, so beside one a request would wait for good. Without TLS there
+   * is no HTTP/2, and waiting would only put a slow answer in the way of all others. */
+  SET(CURLOPT_PIPEWAIT, net->streams || !strncasecmp(j->url, "http:", 5) ? 0L : 1L);
   SET(CURLOPT_ACCEPT_ENCODING, "");
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   SET(CURLOPT_CONNECTTIMEOUT, 60L);
