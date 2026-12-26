@@ -117,6 +117,7 @@ struct Canvas {
   std::recursive_mutex lock;  // a canvas can be drawn into itself
   sk_sp<SkSurface> surface;
   sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
+  uint64_t used = 0;  // when `pixels` were asked for last
   sk_sp<SkImage> still;  // a copy, which has no surface
   bool opaque = false, floats = false;
   std::vector<State> states{State{}};
@@ -267,40 +268,17 @@ SkSamplingOptions sampling(uint32_t quality) {
     default: return SkSamplingOptions(SkCubicResampler::Mitchell());
   }
 }
-// How `drawImage` samples. Unlike images on a page, those on a canvas are not scaled down beforehand.
-class Resampler {
- public:
-  Resampler(SkImage &image, uint32_t quality, const SkMatrix &all) : image_(image), how_(sampling(quality)), blends_(quality != 0), old_(quality < 2) {
-    if (quality < 2) return;
-    float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
-    // The cubic filter is only for making images larger, and smaller copies only for making them smaller.
-    if (area < 1) how_ = sampling(2); else if (quality == 2 || all.getMinScale() <= 1) how_ = sampling(1);
-  }
-  void draw(SkCanvas &k, const SkRect &from, const SkRect &to, const SkPaint &paint) const {
-    SkMatrix local = SkMatrix::RectToRectOrIdentity(from, to), ctm = k.getTotalMatrix(), back;
-    SkIRect area = ctm.mapRect(to).roundOut();
-    SkPixmap px;
-    if (old_ && image_.colorType() != kRGBA_F16_SkColorType && (!image_.colorSpace() || image_.colorSpace()->isSRGB()) && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
-      if (!area.intersect(k.getDeviceClipBounds())) return;
-      if (sk_sp<SkImage> ready = sampled(px, SkMatrix::Concat(ctm, local), area, {0, 0}, kTopLeft_SkEncodedOrigin, blends_, false)) {
-        back.preTranslate(float(area.left()), float(area.top()));
-        SkPaint p = paint;
-        p.setShader(ready->makeShader(SkSamplingOptions(SkFilterMode::kNearest), back));
-        return k.drawRect(to, p);
-      }
-    }
-    k.drawImageRect(&image_, from, to, how_, &paint, SkCanvas::kFast_SrcRectConstraint);
-  }
-
- private:
-  SkImage &image_;
-  SkSamplingOptions how_;
-  bool blends_, old_;
-};
 // An image or canvas for drawing it on a canvas. `picture_of` has 8-bit sRGB, which is less than some hold.
 sk_sp<SkImage> full_picture(uint32_t id) {
   sk_sp<SkImage> i = id >> 31 ? nt_sk_canvas_image(id) : nullptr;
   return i && (i->colorType() == kRGBA_F16_SkColorType || (i->colorSpace() && !i->colorSpace()->isSRGB())) ? i : picture_of(id);
+}
+// How `drawImage` samples a canvas, or an image that it makes larger with the cubic filter. The cubic
+// filter is only for making images larger, and smaller copies only for making them smaller.
+SkSamplingOptions sampling_for(uint32_t quality, const SkMatrix &all) {
+  if (quality < 2) return sampling(quality);
+  float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
+  return sampling(area < 1 ? 2 : quality == 2 || all.getMinScale() <= 1 ? 1 : quality);
 }
 // which, kind, six numbers, then offset r g b a of every stop. Linear: x0 y0 x1 y1. Radial: x0 y0 r0
 // x1 y1 r1. Conic: angle, x, y.
@@ -492,7 +470,8 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, uint32_t format) {
   auto c = std::make_shared<Canvas>();
   c->opaque = opaque;
   c->floats = format & kFloat;
-  // Skia's native order (native/deps/skia/config.h), as in Chromium, or it rounds by other code.
+  // In Skia's native order, which the older drawing code asks for. It rounds otherwise than the raster
+  // pipeline, as in Chromium's canvases.
   c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), c->floats ? kRGBA_F16_SkColorType : kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, space_of(format)), &props);
   return c->surface ? c : nullptr;
 }
@@ -582,15 +561,20 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kImage: {
       c.now = c.pixels = nullptr;
-      sk_sp<SkImage> i = full_picture(word(p, 0));
-      if (!i) break;
+      uint32_t id = word(p, 0);
       SkRect from = rect_at(p, 1), to = rect_at(p, 5);
       SkPaint q = paint_of(s, Style{});
       SkMatrix m = k.getTotalMatrix();
       // Whole pixels, unless the image is turned or thinner than one.
       if (m.isScaleTranslate() && std::fabs(to.width() * m.getScaleX()) >= 1 && std::fabs(to.height() * m.getScaleY()) >= 1) q.setAntiAlias(false);
-      Resampler how(*i, s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
-      shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { how.draw(k, from, to, q); });
+      SkSamplingOptions how = sampling_for(s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
+      if (is_canvas(id) || how.useCubic) {
+        sk_sp<SkImage> i = full_picture(id);
+        if (i) shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { k.drawImageRect(i, from, to, how, &q, SkCanvas::kFast_SrcRectConstraint); });
+      } else {
+        // Files are made smaller beforehand, as on a page.
+        shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { draw_image(k, id, from, to, s.smoothing, &q); });
+      }
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
@@ -638,7 +622,30 @@ sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t id) {
     b.setImmutable();
     c->pixels = b.asImage();
   }
+  c->used = nt_sk_now();
   return c->pixels;
+}
+
+static std::vector<std::shared_ptr<Canvas>> all_canvases() {
+  std::vector<std::shared_ptr<Canvas>> all;
+  std::lock_guard l(canvases().lock);
+  for (auto &c : canvases().rows) all.push_back(c.second);
+  return all;
+}
+size_t nt_sk_canvas_kept() {
+  size_t sum = 0;
+  for (auto &c : all_canvases()) {
+    std::lock_guard l(c->lock);
+    if (c->pixels) sum += c->pixels->imageInfo().computeMinByteSize();
+  }
+  return sum;
+}
+void nt_sk_canvas_rest(uint64_t now, uint64_t quiet_ns) {
+  for (auto &c : all_canvases()) {
+    // One that is in use isn't at rest.
+    std::unique_lock l(c->lock, std::try_to_lock);
+    if (l && now >= c->used && now - c->used >= quiet_ns) c->pixels = nullptr;
+  }
 }
 
 extern "C" {
@@ -674,6 +681,7 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
     }
     c->now = c->pixels = nullptr;
   }
+  nt_sk_drew();
   uint32_t next = add(std::move(c));
   nt_sk_canvas_close(id);
   return next;

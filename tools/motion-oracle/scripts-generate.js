@@ -1,12 +1,12 @@
 // Asks real Chromium what scripts over the Web Animations API answer, and writes it as Blood data.
-// Run from the repository root with Playwright's Chromium: node tools/motion-oracle/scripts-generate.js
-const { chromium } = require('playwright');
+// Run from the repository root with Playwright installed: node tools/motion-oracle/scripts-generate.js
+const { launch } = require('../pinned.js');
 const fs = require('fs');
 const scripts = require('./scripts.js');
 const q = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\$/g, '$$$$') + '"';
 const PAGE = '<!doctype html><style>@keyframes k{from{height:10px}to{height:110px}}#a{width:80px;height:5px}#a::before{content:"x"}#a.run{animation:k 200ms linear}#a.spin{animation:k 200ms linear infinite}#b{position:relative;left:0px;height:4px;transition:left 60s}</style><body><div><div id=a></div></div><div id=b></div>';
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await launch();
   const rows = await Promise.all(scripts.map(async source => {
     const page = await (await browser.newContext()).newPage();
     await page.setContent(PAGE);

@@ -35,6 +35,7 @@ priv struct Tab {
     /// The URL that was reported last.
     url: nt.net.Url
     console: Console
+    workers: TabWorkers
     /// The numbers of its documents in the network session, oldest first.
     owners: Vec<u32>
     /// The document that is on its way.
@@ -203,8 +204,8 @@ pub fn Browser.take_replies(mut b: Browser) -> Vec<nt.proto.Reply> { std.mem.tak
 /// Hands over the events since the last call, oldest first. They follow the replies of the same turn.
 pub fn Browser.take_events(mut b: Browser) -> Vec<nt.proto.Event> { std.mem.take(mut b.events) }
 
-/// Whether a page of this context has this group number.
-pub fn Browser.owns(b: Browser, group: u32) -> bool { b.tabs.any({ t => t.host.group == group }) }
+/// Whether a page of this context, or a worker of one, has this group number.
+pub fn Browser.owns(b: Browser, group: u32) -> bool { b.tabs.any({ t => nt.script.has_group(t.host, group) }) }
 
 /// Closes all pages and completes their recordings. The runtime can close after this.
 pub fn Browser.close(mut b: Browser) needs { nt.net.Fetcher, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, nt.script.Js, nt.text.Shaper, nt.paint.Raster, nt.capture.VideoEncoder } {
@@ -217,6 +218,11 @@ pub fn Browser.close(mut b: Browser) needs { nt.net.Fetcher, std.sys.Fs, std.sys
 
 /// Whether the keeper took all that [[Browser.close]] saved. Without it the browser went on and forgot.
 pub fn Browser.is_saved(b: Browser) -> bool { match b.profile { .Some(p) => !p.parts.any({ x => x.is_lost || x.letter.is_some() }), .None => false } }
+
+/// Frees what the pages can do without. For a moment when nobody waits.
+pub fn Browser.rest(b: Browser) needs { nt.paint.Raster } {
+    for t in b.tabs { let _ = t.host.page.with({ mut p => p.rest() }) }
+}
 
 /// Sleeps after [[Turn.Wait]] until something can happen. For a caller that waits for nothing else.
 /// Others poll the transport's descriptor beside their own.
@@ -659,6 +665,7 @@ priv fn Browser.report_phases(mut b: Browser, i: u64) needs { std.sys.Clock } {
 priv fn Browser.collect_inspected(mut b: Browser) -> bool needs { std.sys.Clock, nt.script.Js } {
     let any = false
     for i in 0..b.tabs.len() {
+        any = b.hear_workers(i) || any
         for k in 0..b.tabs[i].sessions.len() {
             let session = b.tabs[i].sessions[k]
             let page = b.tabs[i].id
@@ -799,6 +806,22 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
             nt.script.Js.close_session(session)
             .Done
         }
+        .WatchWorkers { on, hold } => {
+            b.watch_workers(i, on, hold)
+            .Done
+        }
+        .InspectWorker { worker, session, message } => {
+            nt.script.order(b.worker(i, worker)?, .Inspect { session, message: message.clone() })
+            .Done
+        }
+        .DetachWorker { worker, session } => {
+            nt.script.order(b.worker(i, worker)?, .Detach { session })
+            .Done
+        }
+        .ReleaseWorker { worker } => {
+            nt.script.order(b.worker(i, worker)?, .Release)
+            .Done
+        }
         .World { name } => {
             let _ = b.world(i, name)
             .Done
@@ -816,9 +839,13 @@ priv fn execute(mut b: Browser, page: u32, command: nt.proto.Command, mut blob: 
         .Media { kind, features } => {
             let (media, known) = emulated(kind, features)
             let _ = h.page.with() { mut p =>
-                p.emulate(media)
+                p.emulate(nt.css.Media { touch: p.options.media.touch, ..media })
                 if !known { p.ledger.note(.Css, .Visual, "emulated-media", nt.dom.ROOT) }
             }
+            .Done
+        }
+        .Touch { points } => {
+            let _ = h.page.with({ mut p => p.emulate(nt.css.Media { touch: points, ..p.options.media }) })
             .Done
         }
         .Mouse { kind, x, y, button, count, modifiers, dx, dy } => {
@@ -955,7 +982,7 @@ priv fn Browser.tab_or_new(mut b: Browser, id: u32) -> u64 needs { std.sys.Rando
     let page = b.new_page(id, viewport(1280, 720, 1.0)?, nt.css.Media { width: 0.0, height: 0.0 }, owner)?
     let host = nt.script.Host.open(move page, b.options.hosts, b.options.hosts.reserve())
     nt.script.begin_load(host, nt.net.Url.blank(), [], "utf-8")
-    b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", given_up: 0, extended: false, online_since: 0, console: Console.new(), owners: [owner], profile: .None })
+    b.tabs.push(Tab { id, host, document: 0, last_document: 0, followed: 0, reported: 0, openings: 0, worlds: [], scripts: [], sessions: [], past: Past.new(), url: nt.net.Url.blank(), loading: .None, error: "", given_up: 0, extended: false, online_since: 0, console: Console.new(), workers: TabWorkers.new(), owners: [owner], profile: .None })
     if b.options.logs { b.listen(b.tabs.len() - 1) }
     b.tabs.len() - 1
 }
@@ -1141,7 +1168,10 @@ priv fn Browser.advance_document(mut b: Browser, i: u64) -> bool
                     b.commit(i, document, how, move next, file, nt.net.Url.parse(url, .None) ?? nt.net.Url.blank(), move mime)
                     return true
                 }
-                .Err(e) => { reason = e.reason.clone() }
+                .Err(e) => {
+                    reason = e.reason.clone()
+                    next.close_images()
+                }
             }
         }
         .Some(.Failed { id: _, reason: why, detail: _ }) => { reason = move why }
@@ -1168,6 +1198,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move
     b.hear(i)
     b.tabs[i].console.problems = 0
     b.tabs[i].console.errors = 0
+    b.forget_workers(i)
     old.close()
     let url = nt.page.with_fragment(file.url, asked)
     b.tell(page, .Committed { document, url: url.href(), mime })
@@ -1182,6 +1213,7 @@ priv fn Browser.commit(mut b: Browser, i: u64, document: u32, how: Arrival, move
         if b.waiting[k].attempt.is_some() { b.waiting[k].attempt = .Some(Try.new(false)) }
     }
     b.tabs[i].host = host
+    b.tune(i)
     b.tabs[i].document = document
     b.tabs[i].reported = 0
     b.tabs[i].openings = 0

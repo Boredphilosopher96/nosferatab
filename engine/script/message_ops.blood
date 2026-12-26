@@ -171,16 +171,33 @@ priv fn transfer_list(c: Call, given: Arg) -> Option<Moving> needs { Js } {
 /// `None` after throwing. Runs JavaScript.
 priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> Option<Message> needs { nt.paint.Raster, Js } {
     let moving = transfer_list(c, transfer)?
+    let blobs: Option<Packet> = .None
     let packet = match try Js.pack(c.world, v, moving.values) {
         .Ok(p) => p
         .Err(e) => {
-            rethrow(move e)
-            return .None
+            if !is_about_blob(e) {
+                rethrow(move e)
+                return .None
+            }
+            // Only now is it worth to look for them.
+            match try pack_with_blobs(c, v, moving.values) {
+                .Ok((whole, inside)) => {
+                    Js.drop_value(e.value)
+                    blobs = .Some(inside)
+                    whole
+                }
+                .Err(second) => {
+                    Js.drop_value(e.value)
+                    rethrow(move second)
+                    return .None
+                }
+            }
         }
     }
     for i in 0..moving.objects.len() {
         if refusal(c.host, moving.objects[i], i, source, true) is .Some((name, why)) {
             Js.drop_packet(packet)
+            if blobs is .Some(p) { Js.drop_packet(p) }
             Js.throw_dom(name, why)
             return .None
         }
@@ -189,6 +206,7 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> O
     for id in copied {
         if refusal(c.host, ObjectRef { interface: IMAGE_BITMAP, id }, 0, source, false) is .Some((name, why)) {
             Js.drop_packet(packet)
+            if blobs is .Some(p) { Js.drop_packet(p) }
             Js.throw_dom(name, why)
             return .None
         }
@@ -199,7 +217,7 @@ priv fn make_message(c: Call, v: Value, transfer: Arg, source: Option<u32>) -> O
         let from = bitmap_of(c, Arg { kind: OBJECT, at: id, len: IMAGE_BITMAP + 1, ..Arg.undefined() })
         moved.push(.Bitmap { picture: nt.canvas.Picture { image: nt.paint.Raster.copy_canvas(from.image), ..from } })
     }
-    .Some(Message { packet, moved })
+    .Some(Message { packet, moved, given: moving.objects.len(), blobs })
 }
 
 /// Why an object can't move: the name of the exception and its text.
@@ -286,6 +304,40 @@ priv fn arrive(h: Host, world: World, x: Moved) -> Value needs { Js } {
     }
 }
 
+/// Whether a value could not be cloned because of a blob in it, which V8 knows nothing about.
+priv fn is_about_blob(e: Exception) -> bool { e.message.ends_with("Blob object could not be cloned.") || e.message.ends_with("File object could not be cloned.") }
+
+/// Clones `v` with stand-ins for the blobs in it, which come second. Runs JavaScript.
+priv fn pack_with_blobs(c: Call, v: Value, moving: [Value]) -> (Packet, Packet) needs { Js } fails { Exception } {
+    let found = call_net(c.host, c.world, "findBlobs", v)?
+    defer Js.drop_value(found)
+    let all: Vec<Value> = [x for x in moving]
+    let own = items_of(c.world, found)?
+    defer drop_all(own)
+    for x in own { all.push(x) }
+    let plain = call_net(c.host, c.world, "packBlobs", found)?
+    defer Js.drop_value(plain)
+    let blobs = Js.pack(c.world, plain, [])?
+    match try Js.pack(c.world, v, all) {
+        .Ok(p) => (p, blobs)
+        .Err(e) => {
+            Js.drop_packet(blobs)
+            fail move e
+        }
+    }
+}
+
+priv fn drop_all(values: [Value]) needs { Js } { for v in values { Js.drop_value(v) } }
+
+/// The items of an array of ours. The caller drops them.
+priv fn items_of(world: World, list: Value) -> Vec<Value> needs { Js } fails { Exception } {
+    let bytes = std.bytes.Bytes.new()
+    let count = Js.get(world, list, "length", mut bytes)?.number.to_u64()
+    let out: Vec<Value> = []
+    for i in 0..count { out.push(Value { raw: Js.get(world, list, "$i", mut bytes)?.handle }) }
+    out
+}
+
 /// A structured clone, or `None` after throwing. Runs JavaScript.
 priv fn clone_value(c: Call, v: Value, transfer: Arg) -> Option<Value> needs { nt.paint.Raster, Js } {
     let message = make_message(c, v, transfer, .None)?
@@ -316,19 +368,44 @@ priv struct Opened { data: Value, moved: Vec<Value>, ports: Vec<Value> }
 /// Turns a message into values, with new objects for its ports. Runs JavaScript.
 priv fn open_message(h: Host, world: World, move message: Message) -> Opened needs { Js } fails { Exception } {
     let moved: Vec<Value> = []
+    let blobs: Vec<Value> = []
+    if message.blobs is .Some(p) {
+        match try unpack_blobs(h, world, p) {
+            .Ok(all) => { blobs = move all }
+            .Err(e) => {
+                message.blobs = .None
+                drop_messages(h, [message])
+                fail move e
+            }
+        }
+    }
+    defer drop_all(blobs)
     let ports: Vec<Value> = []
     for x in message.moved {
         let v = arrive(h, world, x)
         moved.push(v)
         if x is .Port { .. } { ports.push(v) }
     }
-    match try Js.unpack(world, message.packet, moved) {
+    // In the order in which [[pack_with_blobs]] had them.
+    let wrappers: Vec<Value> = []
+    for v in moved[..message.given] { wrappers.push(v) }
+    for b in blobs { wrappers.push(b) }
+    for v in moved[message.given..] { wrappers.push(v) }
+    match try Js.unpack(world, message.packet, wrappers) {
         .Ok(data) => Opened { data, moved, ports }
         .Err(e) => {
             for v in moved { Js.drop_value(v) }
             fail move e
         }
     }
+}
+
+priv fn unpack_blobs(h: Host, world: World, packet: Packet) -> Vec<Value> needs { Js } fails { Exception } {
+    let plain = Js.unpack(world, packet, [])?
+    defer Js.drop_value(plain)
+    let made = call_net(h, world, "unpackBlobs", plain)?
+    defer Js.drop_value(made)
+    items_of(world, made)?
 }
 
 priv fn message_call(c: Call, args: [Arg], text: view str) needs { nt.paint.Raster, Js } {
@@ -456,6 +533,8 @@ pub fn run_letter(h: Host, move letter: Letter) needs { Js } {
         .Failed { worker, failure } => worker_failed(h, worker, failure)
         .Missing { worker } => { let _ = fire(h, .Object { object: ObjectRef { interface: WORKER, id: worker } }, EVENT, nt.base.names.ERROR, Init { cancelable: true }) }
         .Trouble { problem } => add_problem(h, problem)
+        .News { news } => hear_news(h, news)
+        .Order { order } => follow_order(h, order)
         .Gaps { gaps } => {
             let _ = h.page.with({ mut p => for g in gaps { p.ledger.note(g.area, g.impact, g.what, nt.base.NodeId.none()) } })
         }

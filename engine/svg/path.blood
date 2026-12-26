@@ -32,6 +32,8 @@ pub struct Path {
     pub coords: Vec<f32>
     /// The verbs, by place, that end inside an arc of the path data, which the next verb goes on with.
     pub joints: Vec<u64> = []
+    /// Whether [[Path.data]] makes cubic curves of arcs, as Blink does before a `path` element is measured.
+    pub cubic: bool = false
 }
 
 pub fn Path.new() -> Path { Path { verbs: [], coords: [] } }
@@ -216,6 +218,7 @@ priv fn Path.arc(mut p: Path, from: Pt, to: Pt, radius_x: f32, radius_y: f32, an
     let rx = std.f32.abs(radius_x)
     let ry = std.f32.abs(radius_y)
     if rx == 0.0 || ry == 0.0 || from.x == to.x && from.y == to.y { return false }
+    if p.cubic { return p.arc_as_cubics(from, to, rx, ry, angle, large, sweep) }
     let back = Turn.new(-angle)
     let half = back.on(Pt { x: (from.x - to.x) * 0.5, y: (from.y - to.y) * 0.5 })
     // Radii too small to reach the end grow.
@@ -270,6 +273,51 @@ priv fn Path.arc(mut p: Path, from: Pt, to: Pt, radius_x: f32, radius_y: f32, an
     true
 }
 
+/// SVGPathNormalizer::DecomposeArcToCubic
+priv fn Path.arc_as_cubics(mut p: Path, from: Pt, to: Pt, radius_x: f32, radius_y: f32, angle: f32, large: bool, sweep: bool) -> bool {
+    let (rx, ry) = (radius_x, radius_y)
+    let back = Affine.turning(-angle.to_f64())
+    let (hx, hy) = back.map((from.x - to.x) * 0.5, (from.y - to.y) * 0.5)
+    let need = hx * hx / (rx * rx) + hy * hy / (ry * ry)
+    if need > 1.0 {
+        rx *= std.f32.sqrt(need)
+        ry *= std.f32.sqrt(need)
+    }
+    let to_circle = Affine.scaling((1.0 / rx).to_f64(), (1.0 / ry).to_f64()).then(back)
+    let (ax, ay) = to_circle.map(from.x, from.y)
+    let (bx, by) = to_circle.map(to.x, to.y)
+    let (dx, dy) = (bx - ax, by - ay)
+    let k = std.f64.sqrt(std.num.max(1.0 / (dx.to_f64() * dx.to_f64() + dy.to_f64() * dy.to_f64()) - 0.25, 0.0)).to_f32()
+    if sweep == large { k = -k }
+    let (cx, cy) = ((ax + bx) * 0.5 - dy * k, (ay + by) * 0.5 + dx * k)
+    let first = std.f64.atan2((ay - cy).to_f64(), (ax - cx).to_f64()).to_f32()
+    let turn = std.f64.atan2((by - cy).to_f64(), (bx - cx).to_f64()).to_f32() - first
+    let pi = std.f64.PI.to_f32()
+    if turn < 0.0 && sweep { turn += 2.0 * pi } else if turn > 0.0 && !sweep { turn -= 2.0 * pi }
+    let from_circle = Affine.turning(angle.to_f64()).then(Affine.scaling(rx.to_f64(), ry.to_f64()))
+    let n = std.f32.ceil(std.f32.abs(turn / (pi / 2.0 + 0.001)))
+    // Not a number, for radii out of all proportion, makes no curve.
+    if !(n <= 4.0) { return false }
+    let i: f32 = 0.0
+    while i < n {
+        let (a, b) = (first + i * turn / n, first + (i + 1.0) * turn / n)
+        let t = 8.0f32 / 6.0 * std.f64.tan((0.25 * (b - a)).to_f64()).to_f32()
+        if !t.is_finite() { return false }
+        let (sa, ca) = std.f64.sin_cos(a.to_f64())
+        let (sb, cb) = std.f64.sin_cos(b.to_f64())
+        let (s0, c0, s1, c1) = (sa.to_f32(), ca.to_f32(), sb.to_f32(), cb.to_f32())
+        let (ex, ey) = (c1 + cx, s1 + cy)
+        let points: [Pt; 3] = [Pt { x: c0 - t * s0 + cx, y: s0 + t * c0 + cy }, Pt { x: ex + t * s1, y: ey - t * c1 }, Pt { x: ex, y: ey }]
+        for q in mut points {
+            let (x, y) = from_circle.map(q.x, q.y)
+            q = Pt { x, y }
+        }
+        p.push(CUBIC, points)
+        i += 1.0
+    }
+    true
+}
+
 priv fn sin_cos(v: f32) -> (f32, f32) {
     let (s, c) = std.f64.sin_cos(v.to_f64())
     // SkScalarSinSnapToZero and its cosine.
@@ -316,7 +364,8 @@ pub fn Path.bounds(p: Path) -> Option<Bounds> {
         if verb == MOVE {
             start = end
             at = end
-            if i + 1 == p.verbs.len() && i > 0 { continue }
+            // Another move takes the place of one that nothing was drawn from.
+            if i + 1 < p.verbs.len() && p.verbs[i + 1] == MOVE || i + 1 == p.verbs.len() && out.is_some() { continue }
         }
         let box = out ?? Bounds { x0: end.x, y0: end.y, x1: end.x, y1: end.y }
         box.reach(end.x, end.y)
@@ -439,27 +488,45 @@ priv fn Path.corner(mut p: Path, m: Affine, cx: f32, cy: f32, x: f32, y: f32) {
     p.coords.push(std.f64.sqrt(0.5).to_f32())
 }
 
-/// What `pathLength` and `getTotalLength()` go by. Chromium measures quadratic and cubic curves exactly, but
-/// counts conics, which circles and round corners are made of, as lines that stay within half a px of them.
-pub fn Path.length(p: Path) -> f64 {
+/// What a `path` element answers to `getTotalLength()`. Blink's PathTraversalState measures lines and curves
+/// exactly, and [[Path.cubic]] is set for arcs. All else goes by [[Path.length]].
+pub fn Path.true_length(p: Path) -> f64 {
     let rest = 0.0f64
     let _ = p.walk(mut rest, true)
     -rest
 }
 
-/// SkContourMeasure::getPosTan: the point that is `distance` along the path, or its end when the path is
-/// shorter. `None` for an empty path.
+/// What a `path` element answers to `getPointAtLength()`: the point that is `distance` along the path, or its
+/// end when the path is shorter. `None` for an empty path.
 pub fn Path.at_length(p: Path, distance: f64) -> Option<(f32, f32)> {
     let rest = std.num.max(distance, 0.0)
     let q = p.walk(mut rest, false)?
     .Some((q.x, q.y))
 }
 
+/// Where each part of the path ends.
+pub fn Path.stops(p: Path) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let c: u64 = 0
+    let start: (f32, f32) = (0.0, 0.0)
+    for verb in p.verbs {
+        let v = p.coords.view_of()[c..]
+        let n = COORDS[verb.to_u64()].to_u64()
+        c += n
+        if verb == CLOSE { out.push(start) } else if verb < CLOSE || verb == CONIC {
+            let last = if verb == CONIC { 2 } else { n - 2 }
+            out.push((v[last], v[last + 1]))
+            if verb == MOVE { start = (v[0], v[1]) }
+        }
+    }
+    out
+}
+
 /// Goes along the path until `rest` is used up, and says where that is. When it only measures, it starts
 /// from 0, goes to the end and leaves the length in `rest`, negative.
 priv fn Path.walk(p: Path, mut rest: f64, measures: bool) -> Option<Pt> {
     let flat = Path.new()
-    flat.add(p.with_cubic_arcs(), IDENTITY)
+    flat.add(p, IDENTITY)
     let c: u64 = 0
     let at = Pt { x: 0.0, y: 0.0 }
     let start = at
@@ -468,12 +535,9 @@ priv fn Path.walk(p: Path, mut rest: f64, measures: bool) -> Option<Pt> {
         let n = COORDS[verb.to_u64()].to_u64()
         c += n
         if verb == UNION { continue }
-        let last = if verb == CONIC { 2 } else if n < 2 { 0 } else { n - 2 }
+        let last = if n < 2 { 0 } else { n - 2 }
         let end = if verb == CLOSE { start } else { Pt { x: v[last], y: v[last + 1] } }
-        if verb == MOVE { start = end }
-        else if verb == CONIC {
-            if walk_conic(at, v, 0, 1 << 30, at, end, measures, mut rest) is .Some(q) { return .Some(q) }
-        } else {
+        if verb == MOVE { start = end } else {
             let whole = if verb == CLOSE || verb == LINE { gap(at, end) } else { arc_length(verb, at, v, 0.0, 1.0) }
             if !measures && whole > 0.0 && rest <= whole {
                 if verb == CLOSE || verb == LINE {
@@ -489,49 +553,15 @@ priv fn Path.walk(p: Path, mut rest: f64, measures: bool) -> Option<Pt> {
     if flat.verbs.len() == 0 { .None } else { .Some(at) }
 }
 
-/// Arcs of path data as cubic curves, which Chromium makes of them before it measures.
-priv fn Path.with_cubic_arcs(p: Path) -> Path {
-    let out = Path.new()
-    let c: u64 = 0
-    let at = Pt { x: 0.0, y: 0.0 }
-    for verb in p.verbs {
-        let n = COORDS[verb.to_u64()].to_u64()
-        let v = p.coords.view_of()[c..c + n]
-        c += n
-        if verb == CONIC {
-            let k = v[4] / (1.0 + v[4]) * 4.0 / 3.0
-            let (mid, end) = (Pt { x: v[0], y: v[1] }, Pt { x: v[2], y: v[3] })
-            out.push(CUBIC, [Pt { x: at.x + (mid.x - at.x) * k, y: at.y + (mid.y - at.y) * k }, Pt { x: end.x + (mid.x - end.x) * k, y: end.y + (mid.y - end.y) * k }, end])
-            at = end
-            continue
-        }
-        out.verbs.push(verb)
-        for x in v { out.coords.push(x) }
-        // An arc never comes right after one of the whole shapes, whose numbers aren't points.
-        if verb < CLOSE { at = Pt { x: v[n - 2], y: v[n - 1] } }
-    }
-    out
-}
-
 priv fn gap(a: Pt, b: Pt) -> f64 { std.f64.hypot((b.x - a.x).to_f64(), (b.y - a.y).to_f64()) }
-
-/// The piece of a conic from `t0` to `t1`, in parts of 2 to the 30th.
-priv fn walk_conic(from: Pt, v: [f32], t0: u32, t1: u32, a: Pt, b: Pt, measures: bool, mut rest: f64) -> Option<Pt> {
-    let mid = (t0 + t1) / 2
-    let m = point_on(CONIC, from, v, mid.to_f64() / 1073741824.0)
-    let far = std.f32.abs(m.x - (a.x + b.x) * 0.5) > 0.5 || std.f32.abs(m.y - (a.y + b.y) * 0.5) > 0.5
-    if !far || t1 - t0 < 1024 {
-        let d = gap(a, b)
-        if !measures && d > 0.0 && rest <= d { return .Some(point_on(CONIC, from, v, (t0.to_f64() + (t1 - t0).to_f64() * rest / d) / 1073741824.0)) }
-        rest -= d
-        return .None
-    }
-    if walk_conic(from, v, t0, mid, a, m, measures, mut rest) is .Some(q) { return .Some(q) }
-    walk_conic(from, v, mid, t1, m, b, measures, mut rest)
-}
 
 /// How fast a quadratic or cubic curve moves at `t`.
 priv fn speed(verb: u8, from: Pt, v: [f32], t: f64) -> f64 {
+    let d = velocity(verb, from, v, t)
+    // The squares of what were `f32` can't overflow.
+    std.f64.sqrt(d.0 * d.0 + d.1 * d.1)
+}
+priv fn velocity(verb: u8, from: Pt, v: [f32], t: f64) -> (f64, f64) {
     let u = 1.0 - t
     let d: [f64; 2] = [0.0; 2]
     for k in 0..2 {
@@ -539,8 +569,7 @@ priv fn speed(verb: u8, from: Pt, v: [f32], t: f64) -> f64 {
         let (p1, p2) = (v[k].to_f64(), v[2 + k].to_f64())
         d[k] = if verb == CUBIC { 3.0 * (u * u * (p1 - p0) + 2.0 * u * t * (p2 - p1) + t * t * (v[4 + k].to_f64() - p2)) } else { 2.0 * (u * (p1 - p0) + t * (p2 - p1)) }
     }
-    // The squares of what were `f32` can't overflow.
-    std.f64.sqrt(d[0] * d[0] + d[1] * d[1])
+    (d[0], d[1])
 }
 
 /// Gauss's rule with five points.
@@ -590,7 +619,7 @@ priv fn point_on(verb: u8, from: Pt, v: [f32], t: f64) -> Pt {
         d = t * t * t
     } else if verb != LINE {
         a = u * u
-        b = 2.0 * u * t * if verb == CONIC { v[4].to_f64() } else { 1.0 }
+        b = 2.0 * u * t
         c = t * t
     }
     let sum = a + b + c + d

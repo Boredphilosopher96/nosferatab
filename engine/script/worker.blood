@@ -22,6 +22,13 @@ priv struct Birth {
     is_module: bool
     end: ChannelEnd
     creator: Inbox
+    is_secure: bool
+    /// What a `blob:` address stood for, which the page may drop before the worker starts.
+    blob: Option<nt.net.Blob>
+    /// The script may not load, though the address is fine.
+    is_refused: bool
+    /// Of the page, also when a worker is the creator.
+    top: Inbox
 }
 
 /// A `Worker` object, on the side of its creator.
@@ -65,10 +72,18 @@ priv enum DutyPhase {
 pub struct Duty {
     pub end: ChannelEnd
     pub creator: Inbox
+    /// Of the page at the top.
+    pub top: Inbox
+    /// Inspector sessions of clients.
+    pub sessions: Vec<u32>
+    /// The script waits for [[WorkerOrder.Release]].
+    pub is_held: bool
     /// The `Worker` object.
     pub worker: u32
     pub name: str
     priv is_module: bool
+    /// Whether its creator has a trustworthy origin.
+    priv is_secure: bool
     priv phase: DutyPhase
     /// `close()` was called or the script is missing, so no task runs any more.
     priv is_over: bool
@@ -92,6 +107,9 @@ priv fn with_duty<R>(h: Host, f: (mut Duty) -> R from { f }) -> Option<R> {
         Option.Some(r)
     } ?? .None
 }
+
+/// Whether a worker counts as a secure context. `None` for a page.
+fn worker_trust(h: Host) -> Option<bool> { with_duty(h, { mut d => d.is_secure }) }
 
 /// Whether this host is a worker's.
 pub fn is_worker(h: Host) -> bool { h.with_web({ mut w => w.duty.is_some() }) ?? false }
@@ -125,6 +143,7 @@ priv fn import_script(c: Call, word: view str) needs { Js, std.sys.Fs, std.sys.C
     let href = url.href()
     let id = c.host.page.with({ mut p => p.request(href, .Script, p.doc.handle(nt.dom.ROOT)) }) ?? nt.net.RequestId { raw: 0 }
     let source: Option<str> = .None
+    let came_from: Option<nt.net.Head> = .None
     Js.hold(true)
     // Answers to other requests stay where they are, for the event loop.
     while true {
@@ -133,8 +152,11 @@ priv fn import_script(c: Call, word: view str) needs { Js, std.sys.Fs, std.sys.C
             let kept: Vec<nt.page.Task> = []
             for t in move std.mem.take(mut p.later) {
                 match move t {
-                    .Loaded { id: got, node, bytes, ok } => {
-                        if got == id { answer = .Some(if ok { .Some(script_text(bytes)) } else { .None }) } else { kept.push(.Loaded { id: got, node, bytes, ok }) }
+                    .Loaded { id: got, node, head, bytes, ok } => {
+                        if got == id {
+                            if head is .Some(x) { came_from = .Some(x) }
+                            answer = .Some(if ok { .Some(script_text(bytes)) } else { .None })
+                        } else { kept.push(.Loaded { id: got, node, head, bytes, ok }) }
                     }
                     other => kept.push(other)
                 }
@@ -155,6 +177,7 @@ priv fn import_script(c: Call, word: view str) needs { Js, std.sys.Fs, std.sys.C
     }
     Js.hold(false)
     let .Some(code) = source else { return Js.throw_dom("NetworkError", "The script at '$href' failed to load.") }
+    if came_from is .Some(head) { let _ = c.host.realm({ mut r => r.modules.note_base(href, head) }) }
     match try Js.run(c.world, code, href, 1) {
         .Ok(v) => Js.drop_value(v)
         .Err(e) => rethrow(move e)
@@ -195,8 +218,11 @@ priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     let .Some(url) = nt.net.Url.parse(word, .Some(base)) else {
         return Js.throw_dom("SyntaxError", "'$word' is not a valid URL.")
     }
-    if url.scheme != "data" && origin_of(url) != origin_of(own) {
-        let from = if own.scheme == "file" { "null" } else { origin_of(own) }
+    let from = shown_origin(own)
+    // An origin of its own shows as `null`, like any other. So only who has the blob tells whose it is.
+    let blob = c.host.page.with({ mut p => p.network().with({ mut s => s.copy_blob(url, p.net_owner) }) ?? .None }) ?? .None
+    let is_own = if url.scheme == "blob" && from == "null" { blob.is_some() } else { url.scheme == "data" || origin_of(url) == origin_of(own) }
+    if !is_own {
         return Js.throw_dom("SecurityError", "Script at '${url.href()}' cannot be accessed from origin '$from'.")
     }
     if url.scheme == "file" {
@@ -205,8 +231,12 @@ priv fn new_worker(c: Call, args: [Arg], text: view str) needs { Js } {
     }
     let (ours, theirs) = ChannelEnd.pair()
     let slot = Option.Some(url)
+    let is_safe = is_secure_host(c.host, own)
+    // Blink fetches a module from the worker, whose origin is not that of who made the blob if that is `null`.
+    let is_refused = kind == "module" && from == "null" && blob.is_some()
     let id = c.host.with_web() { mut w =>
-        let birth = Birth { url: std.mem.replace(mut slot, .None) ?? nt.net.Url.blank(), name: name.clone(), is_module: kind == "module", end: theirs, creator: w.inbox }
+        let top = match w.duty { .Some(d) => d.top, .None => w.inbox }
+        let birth = Birth { url: std.mem.replace(mut slot, .None) ?? nt.net.Url.blank(), name: name.clone(), is_module: kind == "module", end: theirs, creator: w.inbox, is_secure: is_safe, blob: std.mem.replace(mut blob, .None), is_refused, top }
         let made = WorkerRow { is_live: true, end: .Some(ours), held: Value { raw: 0 }, birth: .Some(birth), host: .None, remote: .None, since: 0 }
         if (try w.workers.free.pop()).ok() is .Some(id) {
             w.workers.rows[id.to_u64()] = move made
@@ -327,20 +357,24 @@ priv fn stop_remote(h: Host, r: Remote) {
 priv fn open_worker(h: Host, id: u32, move birth: Birth) needs { Js, std.sys.Clock } {
     let clock = std.sys.Clock.now()
     let since = h.realm({ mut r => r.time.read(clock) }) ?? 0
-    let given = h.page.with({ mut p => (p.key, p.options.viewport, p.options.virtual_time, p.network()) })
-    let hosts = h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }
-    let .Some((key, viewport, virtual_time, net)) = given else { return }
+    let given = h.page.with({ mut p => (p.options.viewport, p.options.virtual_time, p.network()) })
+    // With the page's own, a worker would draw the page's random numbers again, and its `blob:` addresses.
+    let dice: [u8; 16] = [0; 16]
+    let _ = h.with_web({ mut w => w.random.fill(mut dice) })
+    let key = std.crypto.SipKey.from_bytes(dice)
+    let (hosts, ears) = h.with_web({ mut w => (w.workers.hosts, w.ears) }) ?? (Hosts { raw: 0 }, Ears { })
+    let .Some((viewport, virtual_time, net)) = given else { return }
     if !virtual_time && hosts.has_threads() {
         let owner = hosts.new_owners()
-        let remote = Remote.open(hosts.caller(), birth.creator, id)
-        hosts.plant(Seed { birth, worker: id, key, viewport, net, owner, home: hosts.caller(), fetcher: hosts.fetcher(), remote })
+        let remote = Remote.open(hosts.caller(), birth.creator, id, birth.top)
+        hosts.plant(Seed { birth, worker: id, key, viewport, net, owner, home: hosts.caller(), fetcher: hosts.fetcher(), remote, ears })
         let _ = h.with_web({ mut w => w.workers.rows[id.to_u64()].remote = .Some(remote) })
         return
     }
     let page = nt.page.Page.new(key, nt.page.Options { viewport, virtual_time })
     let group = hosts.reserve()
     page.join(net, hosts.owner_of(group))
-    let host = open_worker_host(move page, hosts, group, id, birth)
+    let host = open_worker_host(move page, hosts, group, id, birth, ears)
     let _ = h.with_web() { mut w =>
         w.workers.rows[id.to_u64()].host = .Some(host)
         w.workers.rows[id.to_u64()].since = since
@@ -348,21 +382,31 @@ priv fn open_worker(h: Host, id: u32, move birth: Birth) needs { Js, std.sys.Clo
 }
 
 /// Opens a worker on a page that belongs to a browser context already.
-fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, move birth: Birth) -> Host needs { Js, std.sys.Clock } {
-    let Birth { url, name, is_module, end, creator } = move birth
+fn open_worker_host(move page: nt.page.Page, hosts: Hosts, group: u32, id: u32, move birth: Birth, ears: Ears) -> Host needs { Js, std.sys.Clock } {
+    let Birth { url, name, is_module, end, creator, is_secure, blob, is_refused, top } = move birth
+    let (net, owner) = (page.network(), page.net_owner)
+    if blob is .Some(b) {
+        let slot = Option.Some(nt.net.Blob { owner, is_private: true, ..b })
+        let _ = net.with({ mut s => if std.mem.replace(mut slot, .None) is .Some(b) { s.keep_blob(b) } })
+    }
     page.base_url = url.clone()
     let href = url.href()
     page.url = move url
     let request = nt.net.RequestId { raw: 0 }
     let none = page.doc.handle(nt.dom.ROOT)
     if !is_module { request = page.request(href, .Script, none) }
-    let duty = Duty { end, creator, worker: id, name, is_module, phase: .Loading { request }, is_over: false }
+    let phase: DutyPhase = if is_refused { .Loaded { text: .None } } else { .Loading { request } }
+    let duty = Duty { end, creator, top, sessions: [], is_held: ears.sessions && ears.holds, worker: id, name, is_module, is_secure, phase, is_over: false }
     let host = open_host(move page, hosts, group, .Some(duty))
     if host.with_web({ mut w => w.inbox }) is .Some(inbox) { end.attach(inbox, .Scope) }
-    if is_module {
-        let root = start_module(host, none, .None, href)
+    let _ = host.with_web({ mut w => w.ears = ears })
+    announce_worker(host, ears)
+    if is_module && !is_refused {
+        let root = start_module(host, none, ModuleStart { source: .None, url: href, line: 1, fetch: plain_fetch(host), integrity: .None })
         set_phase(host, .Module { root })
     }
+    // The request has its own copy now.
+    let _ = net.with({ mut s => s.drop_blobs_of(owner) })
     host
 }
 
@@ -383,6 +427,7 @@ pub fn close_workers(h: Host) needs { Js } {
         if r.host is .Some(w) { end_worker(h, w) }
         if r.remote is .Some(x) { stop_remote(h, x) }
     }
+    part(h)
     if h.with_web({ mut w => std.mem.replace(mut w.duty, .None) }) is .Some(.Some(d)) { close_ends(h, [d.end]) }
 }
 
@@ -416,10 +461,18 @@ pub fn worker_hosts(h: Host) -> Vec<Host> {
     } ?? []
 }
 
+/// Whether a page, or a worker on its thread, however deep, has this group number.
+pub fn has_group(h: Host, group: u32) -> bool {
+    if h.group == group { return true }
+    for w in worker_hosts(h) { if has_group(w, group) { return true } }
+    false
+}
+
 /// Whether a page or its workers wait for an answer that must come, and whether they have any request
 /// open.
 pub fn network_state(h: Host) -> (bool, bool) {
     let (awaited, online) = h.page.with({ mut p => (p.awaited() > 0, p.is_online()) }) ?? (false, false)
+    awaited = awaited || is_held(h)
     for w in worker_hosts(h) {
         let (a, o) = network_state(w)
         awaited = awaited || a
@@ -448,16 +501,27 @@ priv fn set_phase(h: Host, move phase: DutyPhase) {
     let _ = with_duty(h, { mut d => if std.mem.replace(mut slot, .None) is .Some(p) { d.phase = p } })
 }
 
-/// The answer to a request, if it was for the worker's script.
-priv fn worker_loaded(h: Host, id: nt.net.RequestId, text: Option<str>) {
+/// Takes the answer to a request, if it was for the worker's script.
+priv fn worker_loaded(h: Host, id: nt.net.RequestId, answer: Option<ScriptAnswer>) -> bool {
     let is_it = with_duty(h, { mut d => if d.phase is .Loading { request } { request == id } else { false } })
-    if is_it == .Some(true) { set_phase(h, .Loaded { text: text.clone() }) }
+    if is_it != .Some(true) { return false }
+    if answer is .Some(a) && a.head is .Some(head) && nt.net.Url.parse(head.url, .None) is .Some(u) { live_at(h, u) }
+    set_phase(h, .Loaded { text: if answer is .Some(a) { .Some(script_text(a.bytes)) } else { .None } })
+    true
+}
+
+/// A worker lives where its script came from, after redirects.
+priv fn live_at(h: Host, to: nt.net.Url) {
+    let _ = h.page.with() { mut p =>
+        p.url = nt.page.with_fragment(to, p.url)
+        p.base_url = p.url.clone()
+    }
 }
 
 /// Runs the worker's script once it is here. Answers whether it did.
 priv fn advance_worker(h: Host) -> bool needs { Js } {
     let slot: Option<DutyPhase> = with_duty(h) { mut d =>
-        if d.phase is .Loaded { .. } || d.phase is .Module { .. } { Option.Some(std.mem.replace(mut d.phase, .Running)) } else { Option.None }
+        if !d.is_held && (d.phase is .Loaded { .. } || d.phase is .Module { .. }) { Option.Some(std.mem.replace(mut d.phase, .Running)) } else { Option.None }
     } ?? .None
     let .Some(phase) = move slot else { return false }
     let ran = match move phase {
@@ -473,16 +537,20 @@ priv fn advance_worker(h: Host) -> bool needs { Js } {
                 set_phase(h, .Module { root })
                 return false
             }
+            if h.realm({ mut r => r.modules.base_of(root) }) is .Some(u) { live_at(h, u) }
             run_module(h, root)
         }
         .Loading { .. } | .Running => true
     }
     let own = with_duty(h) { mut d =>
         if !ran { d.is_over = true }
-        (d.end, d.creator, d.worker)
+        (d.end, d.creator, d.worker, d.top)
     }
-    if own is .Some((end, creator, worker)) {
-        if ran { start_end(h, end, .Scope) } else { tell(h, creator, .Missing { worker }) }
+    if own is .Some((end, creator, worker, top)) {
+        if ran {
+            top.put(.News { news: .Began { worker: worker_id(h) } })
+            start_end(h, end, .Scope)
+        } else { tell(h, creator, .Missing { worker }) }
     }
     true
 }
