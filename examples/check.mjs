@@ -157,7 +157,7 @@ async function install(dir) {
   // Installed already, for exactly this lock file.
   const stamp = path.join(dir, 'node_modules/.package-lock.json');
   if (fs.existsSync(stamp) && fs.statSync(stamp).mtimeMs >= fs.statSync(path.join(dir, 'package-lock.json')).mtimeMs) return;
-  const { ok, err } = await command('npm', ['ci', '--no-audit', '--no-fund'], { cwd: dir, timeout: 300_000 });
+  const { ok, err } = await command('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: dir, timeout: 300_000 });
   if (!ok) throw new Error(`npm ci in ${dir}:\n${err}`);
 }
 
