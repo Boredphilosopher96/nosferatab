@@ -107,6 +107,7 @@ struct State {
   SkColor4f shadow = SkColors::kTransparent;
   SkVector shadow_at = {0, 0};
   float shadow_sigma = 0;
+  bool exact = false;  // floats all the way
   bool filters = false;  // `filter` is null for one that does nothing, which is drawn in a layer all the same
   sk_sp<SkImageFilter> filter;
   uint32_t smoothing = 1;  // 0 none, 1 low, 2 medium, 3 high
@@ -353,7 +354,8 @@ SkPaint paint_of(const State &s, const Style &style) {
   p.setDither(style.gradient);
   SkColor4f c = style.shader ? SkColors::kBlack : style.color;
   // As ScaleAlpha, in 8 bits.
-  if (s.alpha != 1) c.fA = std::floor(std::floor(c.fA * 255 + 0.5f) * s.alpha + 0.5f) / 255;
+  if (s.exact) c.fA *= s.alpha;
+  else if (s.alpha != 1) c.fA = std::floor(std::floor(c.fA * 255 + 0.5f) * s.alpha + 0.5f) / 255;
   p.setColor4f(c);
   p.setShader(style.shader);
   p.setBlendMode(s.blend);
@@ -522,7 +524,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
       s.dash.clear();
       for (size_t i = 1; i < n; i++) s.dash.push_back(number(p, i));
       break;
-    case kAlpha: s.alpha = number(p, 0); break;
+    case kAlpha: s.alpha = number(p, 0); s.exact = c.floats; break;
     case kBlend: s.blend = kBlends[word(p, 0)]; break;
     case kShadow: s.shadow = c.floats ? color_at(p, 0) : SkColor4f::FromColor(color_at(p, 0).toSkColor()); s.shadow_at = {number(p, 4), number(p, 5)}; s.shadow_sigma = number(p, 6); break;
     case kFilter: s.filters = n > 0; s.filter = filter_at(p, n); break;
