@@ -1,0 +1,251 @@
+Two savings for pages that make a lot of data at once. When nearly all new objects have survived a
+collection, the next three turn their pages into old ones as they are, instead of copying what lives.
+The dead fifth at most waits for the next full collection. And while a page loads, no full collection
+starts below 512 MB, since what a first render makes mostly stays.
+
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index 3e4b076..822bbb4 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -555,6 +555,16 @@ DEFINE_MAX_VALUE_IMPLICATION(scavenger_high_survival_threshold, 100u)
+ DEFINE_BOOL(scavenger_high_survival_promotion, true,
+             "Scavenger promotes all surviving young objects to old space if "
+             "the previous scavenge had a high survival rate")
++DEFINE_UINT(scavenger_in_place_threshold, 80,
++            "Percentage of the young generation capacity that has to survive a "
++            "scavenge for the next ones to keep all pages in place")
++DEFINE_MAX_VALUE_IMPLICATION(scavenger_in_place_threshold, 100u)
++DEFINE_UINT(scavenger_in_place_rounds, 3,
++            "Number of scavenges in a row that turn all pages of the young "
++            "generation into old ones instead of copying what survives")
++DEFINE_SIZE_T(loading_old_generation_size, 512,
++              "Size of the old generation in MB up to which full garbage "
++              "collections wait while the embedder is loading")
+ DEFINE_BOOL(scavenger_fast_growth, false,
+             "Grow the young generation right away and by twice the growth "
+             "factor if a scavenge had a high survival rate")
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index 7f5fa1c..d80f905 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -5468,7 +5468,13 @@ bool Heap::AllocationLimitOvershotByFixedMargin(
+ }
+ 
+ bool Heap::ShouldOptimizeForLoadTime() const {
+-  return IsLoading() && !AllocationLimitOvershotByLargeMargin();
++  if (!IsLoading()) return false;
++  // What a page makes while it loads mostly stays, so that a full GC costs a
++  // lot and frees next to nothing.
++  if (GlobalConsumedBytes() < v8_flags.loading_old_generation_size * MB) {
++    return true;
++  }
++  return !AllocationLimitOvershotByLargeMargin();
+ }
+ 
+ bool Heap::ShouldOptimizeForInputHandlingResponsiveness() const {
+diff --git a/src/heap/scavenger.cc b/src/heap/scavenger.cc
+index 6cc8fba..5da8d28 100644
+--- a/src/heap/scavenger.cc
++++ b/src/heap/scavenger.cc
+@@ -35,6 +35,7 @@
+ #include "src/heap/mutable-page-inl.h"
+ #include "src/heap/new-spaces.h"
+ #include "src/heap/normal-page.h"
++#include "src/heap/paged-spaces-inl.h"
+ #include "src/heap/parallel-work-item.h"
+ #include "src/heap/pretenuring-handler-inl.h"
+ #include "src/heap/remembered-set-inl.h"
+@@ -1653,14 +1654,159 @@ size_t HandleSurvivingNewLargeObjects(
+   return surviving_size;
+ }
+ 
++// Visits objects that become old where they are. Their entries in the external
++// pointer table have to become old, too. Nothing else depends on the age.
++class InPlaceObjectVisitor final : public HeapVisitor<InPlaceObjectVisitor> {
++ public:
++  explicit InPlaceObjectVisitor(Heap* heap)
++      : HeapVisitor<InPlaceObjectVisitor>(heap),
++        isolate_(heap->isolate()) {}
++
++  V8_INLINE static constexpr bool ShouldVisitMapPointer() { return false; }
++
++  void VisitPointers(Tagged<HeapObject>, ObjectSlot, ObjectSlot) final {}
++  void VisitPointers(Tagged<HeapObject>, MaybeObjectSlot,
++                     MaybeObjectSlot) final {}
++  void VisitMapPointer(Tagged<HeapObject>) final { UNREACHABLE(); }
++  // Code is never young.
++  void VisitInstructionStreamPointer(Tagged<Code>,
++                                     InstructionStreamSlot) final {
++    UNREACHABLE();
++  }
++  void VisitCodeTarget(Tagged<InstructionStream>, RelocInfo*) final {
++    UNREACHABLE();
++  }
++  void VisitEmbeddedPointer(Tagged<InstructionStream>, RelocInfo*) final {
++    UNREACHABLE();
++  }
++
++  // As in ScavengerObjectVisitorBase for promoted objects.
++  void VisitExternalPointer(Tagged<HeapObject> host,
++                            ExternalPointerSlot slot) final {
++#ifdef V8_COMPRESS_POINTERS
++    DCHECK(!slot.tag_range().IsEmpty());
++    DCHECK(!IsSharedExternalPointerType(slot.tag_range()));
++    if (!slot.HasExternalPointerHandle()) return;
++    ExternalPointerTable& table = isolate_->external_pointer_table();
++    ExternalPointerHandle handle = table.Evacuate(
++        isolate_->heap()->young_external_pointer_space(),
++        isolate_->heap()->old_external_pointer_space(), slot.Relaxed_LoadHandle(),
++        slot.address(), ExternalPointerTable::EvacuateMarkMode::kTransferMark,
++        slot.tag_range());
++    ArrayBufferExtension* array_buffer_extension =
++        slot.tag_range() == kArrayBufferExtensionTag
++            ? reinterpret_cast<ArrayBufferExtension*>(
++                  table.Get(handle, kArrayBufferExtensionTag))
++            : nullptr;
++    if (array_buffer_extension) array_buffer_extension->YoungMarkPromoted();
++#else
++    UNREACHABLE();
++#endif  // V8_COMPRESS_POINTERS
++  }
++
++ private:
++  Isolate* const isolate_;
++};
++
+ }  // namespace
+ 
++bool ScavengerCollector::TryKeepPagesInPlace() {
++#ifndef V8_COMPRESS_POINTERS
++  // The young array buffers would have to be marked in another way.
++  return false;
++#else
++  if (in_place_rounds_left_ == 0) return false;
++  Isolate* const isolate = heap_->isolate();
++  SemiSpaceNewSpace* new_space = SemiSpaceNewSpace::From(heap_->new_space());
++  const size_t size = new_space->Size();
++  // Somebody asked for a scavenge early, and may count on what it frees.
++  if (size < new_space->Capacity() / 4 * 3) return false;
++  if (heap_->ShouldReduceMemory() || heap_->ShouldOptimizeForMemoryUsage() ||
++      v8_flags.scavenger_chaos_mode || isolate->has_shared_space() ||
++      v8_flags.always_use_string_forwarding_table ||
++      new_space->QuarantinedSize() > 0 ||
++      !heap_->CanPromoteYoungAndExpandOldGeneration(size)) {
++    in_place_rounds_left_ = 0;
++    return false;
++  }
++  NormalPage* const last_page = new_space->to_space().current_page();
++  if (!last_page) return false;
++  in_place_rounds_left_--;
++
++  TRACE_GC(heap_->tracer(), GCTracer::Scope::SCAVENGER_SCAVENGE_FINALIZE);
++  DCHECK(!heap_->incremental_marking()->IsMarking());
++  DCHECK(!heap_->allocator()->new_space_allocator()->IsLabValid());
++  new_space->GarbageCollectionPrologue();
++  new_space->SwapSemiSpaces();
++  heap_->new_lo_space()->Flip();
++
++  // Without entries in the young part of the table, no young object has any,
++  // and there are no young array buffers.
++  const bool has_external_pointers =
++      heap_->young_external_pointer_space()->NumSegmentsForTesting() != 0;
++  DCHECK_IMPLIES(!has_external_pointers,
++                 heap_->array_buffer_sweeper()->young().IsEmpty());
++  InPlaceObjectVisitor visitor(heap_);
++
++  // Unused parts of pages hold fillers, see Heap::FreeLinearAllocationAreas().
++  // Pages after the last one are unused and stay. Slots in old objects that
++  // still are in OLD_TO_NEW point to old objects from now on. The next
++  // scavenge that visits them drops them.
++  for (NormalPage* page = new_space->from_space().first_page();;) {
++    CHECK_NOT_NULL(page);
++    NormalPage* const next_page = page->next_page();
++    const bool is_last = page == last_page;
++    page->set_will_be_promoted(true);
++    new_space->PromotePageToOldSpace(page, FreeMode::kLinkCategory);
++    DCHECK(page->marking_bitmap()->IsClean());
++    if (has_external_pointers) {
++      for (Tagged<HeapObject> object : HeapObjectRange(page)) {
++        visitor.Visit(object->map(), object);
++      }
++    }
++    if (is_last) break;
++    page = next_page;
++  }
++  size_t large_objects_size = 0;
++  for (LargePage* page = heap_->new_lo_space()->first_page(); page;) {
++    LargePage* const next_page = page->next_page();
++    Tagged<HeapObject> object = page->GetObject();
++    large_objects_size += static_cast<size_t>(object->Size());
++    heap_->lo_space()->PromoteNewLargeObject(page);
++    if (has_external_pointers) visitor.Visit(object->map(), object);
++    page = next_page;
++  }
++  if (has_external_pointers) {
++    isolate->external_pointer_table().Sweep(
++        heap_->young_external_pointer_space(), isolate->counters());
++  }
++
++  // Nothing is left there. This also hands on pages that were freed earlier.
++  heap_->new_lo_space()->FreeDeadObjects(
++      [](Tagged<HeapObject>) -> bool { UNREACHABLE(); });
++  new_space->GarbageCollectionEpilogue();
++  heap_->tracer()->SampleConcurrencyEsimate(1);
++  heap_->tracer()->NotifyYoungSweepingCompleted();
++
++  SweepArrayBufferExtensions(heap_);
++  isolate->global_handles()->UpdateListOfYoungNodes();
++  isolate->traced_handles()->UpdateListOfYoungNodes();
++
++  heap_->IncrementPromotedObjectsSize(size + large_objects_size);
++  heap_->IncrementYoungSurvivorsCounter(heap_->SurvivedYoungObjectSize());
++  heap_->ResizeNewSpace();
++  return true;
++#endif  // V8_COMPRESS_POINTERS
++}
++
+ void ScavengerCollector::CollectGarbage() {
+   Isolate* const isolate = heap_->isolate();
+   ScopedFullHeapCrashKey collect_full_heap_dump_if_crash(isolate);
+ 
+   DCHECK(!quarantined_page_sweeper_->IsSweeping());
+ 
++  if (TryKeepPagesInPlace()) return;
++
+   SemiSpaceNewSpace* new_space = SemiSpaceNewSpace::From(heap_->new_space());
+   new_space->GarbageCollectionPrologue();
+   new_space->SwapSemiSpaces();
+@@ -1920,6 +2066,12 @@ void ScavengerCollector::CollectGarbage() {
+   DCHECK_LE(surviving_new_large_objects_size, heap_->SurvivedYoungObjectSize());
+   heap_->UpdateHighYoungGenerationSurvivalRate(
+       heap_->SurvivedYoungObjectSize() - surviving_new_large_objects_size);
++  in_place_rounds_left_ =
++      (heap_->SurvivedYoungObjectSize() - surviving_new_large_objects_size) *
++                  100 >=
++              new_space->Capacity() * v8_flags.scavenger_in_place_threshold
++          ? v8_flags.scavenger_in_place_rounds.value()
++          : 0u;
+ 
+   {
+     TRACE_GC(heap_->tracer(), GCTracer::Scope::SCAVENGER_RESIZE_NEW_SPACE);
+diff --git a/src/heap/scavenger.h b/src/heap/scavenger.h
+index 68ec937..3a52dcc 100644
+--- a/src/heap/scavenger.h
++++ b/src/heap/scavenger.h
+@@ -30,7 +30,16 @@ class ScavengerCollector {
+  private:
+   class QuarantinedPageSweeper;
+ 
++  // Turns all pages of the young generation into old ones, with all that is on
++  // them, and returns whether it did. This copies nothing and visits next to
++  // nothing, but keeps dead objects until the next full GC. So it only follows
++  // a scavenge that nearly everything has survived.
++  bool TryKeepPagesInPlace();
++
+   Heap* const heap_;
++  // How often TryKeepPagesInPlace() may still succeed before the next scavenge
++  // has to measure again how much survives.
++  uint32_t in_place_rounds_left_ = 0;
+   std::unique_ptr<QuarantinedPageSweeper> quarantined_page_sweeper_;
+ };
+ 
