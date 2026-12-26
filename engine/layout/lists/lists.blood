@@ -1,9 +1,11 @@
 /// What is counted in document order while boxes are made: the numbers of list items, the counters of
 /// `counter()` and the nesting of quotes. Ports ListItemOrdinal (core/html/list_item_ordinal.cc),
-/// CountersAttachmentContext (core/css/counters_attachment_context.cc) and LayoutQuote.
+/// CountersAttachmentContext (core/css/counters_attachment_context.cc), LayoutQuote and
+/// StyleContainmentScope (core/css/style_containment_scope.cc).
 namespace nt.layout
 
-/// Items that are numbered together: those of a list or, outside lists, those with the same parent.
+/// Items that are numbered together: those of a list or of an element that contains style and, outside
+/// of both, those with the same parent.
 @derive(Copy)
 priv struct ListScope {
     node: nt.base.NodeId
@@ -18,7 +20,7 @@ priv struct ListScope {
 priv struct Counted { node: nt.base.NodeId, pseudo: nt.style.Pseudo }
 
 @derive(Copy)
-priv struct CounterEntry { of: Counted, value: i32 }
+priv struct CounterEntry { of: Counted, value: i32, scope: u32 }
 priv struct Counter { name: str, open: Vec<CounterEntry> }
 
 /// `counter-reset`, `counter-increment` and `counter-set` of one element for one counter.
@@ -30,6 +32,11 @@ pub struct Lists {
     priv counts: bool
     priv counters: Vec<Counter>
     priv quotes: i32
+    /// How many of the elements around contain style. Only `counter()` and `counters()` see the counters
+    /// of outer scopes. Blink puts a null on every stack instead.
+    priv scope: u32
+    /// Where each piece of the last text of [[Lists.content]] ends, and whether a triangle stands for it.
+    ends: Vec<(u64, bool)>
 }
 
 priv const LIST_ITEM: str = "list-item"
@@ -39,7 +46,7 @@ pub fn Lists.new(styles: nt.style.Styles) -> Lists {
     for i in 0..styles.rare_count() {
         if styles.rare_row(i).get(nt.css.prop.CONTENT) is .Some(v) { counts = counts || reads_counters(v) }
     }
-    Lists { scopes: [], counts, counters: [], quotes: 0 }
+    Lists { scopes: [], counts, counters: [], quotes: 0, scope: 0, ends: [] }
 }
 
 priv fn reads_counters(v: nt.css.Value) -> bool {
@@ -64,7 +71,7 @@ priv fn is_reversed(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
     doc.node(node).name == nt.base.names.OL && doc.attr(node, nt.base.names.REVERSED) is .Some(_)
 }
 priv fn integer_of(doc: nt.dom.Doc, node: nt.base.NodeId, name: nt.base.Atom) -> Option<i64> {
-    match doc.attr(node, name) { .Some(v) => nt.style.parse_integer(v), .None => .None }
+    match doc.attr(node, name) { .Some(v) => nt.style.parse_list_number(v), .None => .None }
 }
 /// `value` of a `<li>`.
 priv fn explicit_value(doc: nt.dom.Doc, node: nt.base.NodeId) -> Option<i64> {
@@ -78,31 +85,32 @@ priv fn initial_counter(doc: nt.dom.Doc, styles: nt.style.Styles, list: nt.base.
     if !is_reversed(doc, list) { return 1 }
     // A reversed list counts down from the number of its items. Lists in it count for themselves.
     let count: i64 = 0
-    let at = doc.node(list).first
+    let at = doc.flat_first(list)
     while !at.is_none() {
         let n = doc.node(at)
         let below = nt.base.NodeId.none()
         if doc.kind(at) == .Element {
             let display = styles.box_of(styles.of(at)).display
-            if display != .None && (display == .Contents || !is_list(n)) {
+            let owns = is_list(n) || contains_style(styles, styles.of(at))
+            if display != .None && (display == .Contents || !owns) {
                 if display == .ListItem { count += 1 }
-                below = n.first
+                below = doc.flat_first(at)
             }
         }
         if !below.is_none() {
             at = below
             continue
         }
-        while at != list && doc.node(at).next.is_none() { at = doc.node(at).parent }
+        while at != list && doc.flat_next(at).is_none() { at = doc.flat_parent(at) }
         if at == list { break }
-        at = doc.node(at).next
+        at = doc.flat_next(at)
     }
     count
 }
 
 /// The number of a list item. Call this for each in document order, before what is in it.
 pub fn Lists.number(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, style: nt.base.StyleId) -> i32 {
-    let parent = doc.node(node).parent
+    let parent = doc.flat_parent(node)
     if l.scopes.is_empty() || !l.scopes[l.scopes.len() - 1].is_list && l.scopes[l.scopes.len() - 1].node != parent {
         l.scopes.push(list_scope(doc, styles, parent, false))
     }
@@ -119,10 +127,28 @@ pub fn Lists.number(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node
     number
 }
 
+/// Whether counters and quotes in the element stay in it. ComputedStyle::ContainsStyle.
+@inline pub fn contains_style(styles: nt.style.Styles, style: nt.base.StyleId) -> bool { styles.containment(style) & nt.style.CONTAINS_STYLE != 0 }
+
+/// The depth of quotes, for [[Lists.end_quotes]].
+@inline pub fn Lists.quote_depth(l: Lists) -> i32 { l.quotes }
+
+/// Leaves an element, with or without a box, that was entered at a depth of quotes. Those in it don't
+/// count after it when it contains style.
+pub fn Lists.end_quotes(mut l: Lists, styles: nt.style.Styles, style: nt.base.StyleId, before: i32) {
+    if l.quotes != before && contains_style(styles, style) { l.quotes = before }
+}
+
 /// Enters an element that has a box. A list without one doesn't own the items in it.
 pub fn Lists.enter(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, style: nt.base.StyleId) {
-    if is_list(doc.node(node)) { l.scopes.push(list_scope(doc, styles, node, true)) }
-    if l.counts { l.enter_counters(doc, styles, Counted { node, pseudo: .None }, style) }
+    if is_list(doc.node(node)) || contains_style(styles, style) { l.scopes.push(list_scope(doc, styles, node, true)) }
+    if !l.counts { return }
+    let c = Counted { node, pseudo: .None }
+    l.enter_counters(doc, styles, c, style)
+    if !contains_style(styles, style) { return }
+    // `counters()` in the element sees what is left on the stacks, so nothing stale may stay there.
+    for at in 0..l.counters.len() { l.drop_stale(doc, styles, c, at) }
+    l.scope += 1
 }
 
 priv fn list_scope(doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, owns: bool) -> ListScope {
@@ -182,16 +208,16 @@ priv fn directives_of(styles: nt.style.Styles, style: nt.base.StyleId, name: vie
 /// The element around `c` in the box tree, which `display: contents` is not part of.
 priv fn parent_of(doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted) -> nt.base.NodeId {
     if c.pseudo != .None { return c.node }
-    let at = doc.node(c.node).parent
-    while !at.is_none() && doc.kind(at) == .Element && styles.box_of(styles.of(at)).display == .Contents { at = doc.node(at).parent }
+    let at = doc.flat_parent(c.node)
+    while !at.is_none() && doc.kind(at) == .Element && styles.box_of(styles.of(at)).display == .Contents { at = doc.flat_parent(at) }
     at
 }
 
 priv fn is_above(doc: nt.dom.Doc, ancestor: nt.base.NodeId, c: Counted) -> bool {
-    let at = if c.pseudo != .None { c.node } else { doc.node(c.node).parent }
+    let at = if c.pseudo != .None { c.node } else { doc.flat_parent(c.node) }
     while !at.is_none() {
         if at == ancestor { return true }
-        at = doc.node(at).parent
+        at = doc.flat_parent(at)
     }
     false
 }
@@ -201,24 +227,34 @@ priv fn Lists.counter(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c:
     let at: u64 = 0
     while at < l.counters.len() && l.counters[at].name != name { at += 1 }
     if at == l.counters.len() { l.counters.push(Counter { name: name.to_owned(), open: [] }) }
-    while !l.counters[at].open.is_empty() {
+    l.drop_stale(doc, styles, c, at)
+    at
+}
+
+priv fn Lists.drop_stale(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64) {
+    while l.reaches(at) {
         let parent = parent_of(doc, styles, l.counters[at].open[l.counters[at].open.len() - 1].of)
         if parent.is_none() || is_above(doc, parent, c) { break }
         l.counters[at].open.truncate(l.counters[at].open.len() - 1)
     }
-    at
+}
+
+/// Whether the innermost counter of a name belongs to the scope of now.
+@inline priv fn Lists.reaches(l: Lists, at: u64) -> bool {
+    let count = l.counters[at].open.len()
+    count > 0 && l.counters[at].open[count - 1].scope == l.scope
 }
 
 priv fn Lists.create(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64, value: i32) {
     let count = l.counters[at].open.len()
-    if count > 0 && parent_of(doc, styles, l.counters[at].open[count - 1].of) == parent_of(doc, styles, c) { l.counters[at].open.truncate(count - 1) }
-    l.counters[at].open.push(CounterEntry { of: c, value })
+    if l.reaches(at) && parent_of(doc, styles, l.counters[at].open[count - 1].of) == parent_of(doc, styles, c) { l.counters[at].open.truncate(count - 1) }
+    l.counters[at].open.push(CounterEntry { of: c, value, scope: l.scope })
 }
 
 /// Sets or raises the innermost counter, or makes one.
 priv fn Lists.update(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, at: u64, value: i32, sets: bool) {
     let count = l.counters[at].open.len()
-    if count == 0 {
+    if !l.reaches(at) {
         l.create(doc, styles, c, at, value)
         return
     }
@@ -270,6 +306,7 @@ priv fn Lists.leave_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Sty
     for k in 0..l.counters.len() {
         let count = l.counters[k].open.len()
         if count < 2 || l.counters[k].open[count - 1].of != c { continue }
+        if l.counters[k].open[count - 2].scope != l.scope { continue }
         let before = l.counters[k].open[count - 2].of
         let parent = parent_of(doc, styles, before)
         if before.pseudo == .None && is_above(doc, before.node, c)
@@ -280,8 +317,19 @@ priv fn Lists.leave_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Sty
 }
 
 /// Leaves an element that has a box.
-pub fn Lists.leave_box(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId) {
-    if l.counts { l.leave_counters(doc, styles, Counted { node, pseudo: .None }) }
+pub fn Lists.leave_box(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, style: nt.base.StyleId) {
+    // Not all elements have children that were looked at.
+    l.leave(node)
+    if !l.counts { return }
+    if contains_style(styles, style) {
+        for k in 0..l.counters.len() {
+            let count = l.counters[k].open.len()
+            while count > 0 && l.counters[k].open[count - 1].scope == l.scope { count -= 1 }
+            l.counters[k].open.truncate(count)
+        }
+        l.scope -= 1
+    }
+    l.leave_counters(doc, styles, Counted { node, pseudo: .None })
 }
 
 // Generated content
@@ -291,6 +339,7 @@ pub fn Lists.leave_box(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, n
 pub fn Lists.content(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, node: nt.base.NodeId, which: nt.style.Pseudo, style: nt.base.StyleId) -> Option<str> {
     let c = Counted { node, pseudo: which }
     if l.counts { l.enter_counters(doc, styles, c, style) }
+    l.ends.clear()
     let out: Option<str> = .None
     if styles.rare_of(style).get(nt.css.prop.CONTENT) is .Some(v) {
         if depends_on_order(v) {
@@ -301,6 +350,11 @@ pub fn Lists.content(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, nod
     }
     if l.counts { l.leave_counters(doc, styles, c) }
     out
+}
+
+/// Whether what a generated box shows depends on the boxes before it, as counters and quotes do.
+pub fn counts_boxes(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
+    styles.rare_of(style).get(nt.css.prop.CONTENT) is .Some(v) && depends_on_order(v)
 }
 
 priv fn is_quote(k: nt.css.Kw) -> bool {
@@ -325,8 +379,14 @@ priv fn Lists.push_content(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Style
             for i in items {
                 // What follows a slash is for screen readers.
                 if i is .Slash { return }
-                if !(i is .List { .. }) { l.push_content(doc, styles, c, style, i, mut out) }
+                if i is .List { .. } { continue }
+                // Strings and attributes that follow each other share a text box, so letters kern from one to
+                // the next. Each counter and each quote has its own.
+                if !(i is .Str(_)) { l.end_piece(out.len(), false) }
+                l.push_content(doc, styles, c, style, i, mut out)
+                if !(i is .Str(_)) { l.end_piece(out.len(), false) }
             }
+            l.end_piece(out.len(), false)
         }
         .Kw(k) => {
             if k.raw == nt.css.kw.OPEN_QUOTE { push_quote(mut out, styles, style, l.quotes, true) }
@@ -345,22 +405,62 @@ priv fn Lists.push_content(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Style
 
 /// `counter(name, style)` or `counters(name, separator, style)`. Ports GenerateCounterText.
 priv fn Lists.push_counters(mut l: Lists, doc: nt.dom.Doc, styles: nt.style.Styles, c: Counted, all: bool, args: [nt.css.Value], mut out: str) {
-    let words: Vec<str> = []
-    let separator = ""
-    for a in args {
-        if a is .Str(t) { separator = t.clone() }
-        if name_of(a) is .Some(n) { words.push(move n) }
-    }
-    if words.is_empty() { return }
-    let style = if words.len() > 1 { words[1].clone() } else { "decimal" }
-    let at = l.counter(doc, styles, c, words[0])
+    if args.is_empty() { return }
+    let .Some(name) = name_of(args[0]) else { return }
+    let separator = if all && args.len() > 1 && args[1] is .Str(t) { t.clone() } else { "" }
+    let decimal = nt.css.Value.kw(nt.css.kw.DECIMAL)
+    let last: u64 = if all { 2 } else { 1 }
+    let style = if args.len() > last { args[last] } else { decimal }
+    let is_none = style.is_kw(nt.css.kw.NONE)
+    let at = l.counter(doc, styles, c, name)
     let open = l.counters[at].open.view_of()
     let from = if all || open.is_empty() { 0 } else { open.len() - 1 }
-    if open.is_empty() && style != "none" { push_counter(mut out, style, 0) }
+    let text = ""
+    if open.is_empty() && !is_none { styles.push_counter(mut text, style, 0, false) }
     for i in from..open.len() {
-        if i > from { out.push(separator) }
-        if style != "none" { push_counter(mut out, style, open[i].value) }
+        if i > from { text.push(separator) }
+        if !is_none { styles.push_counter(mut text, style, open[i].value, false) }
     }
+    let shape = styles.marker_shape(style)
+    if !nt.style.is_triangle(shape) {
+        out.push(text)
+        return
+    }
+    // Every character that is not of a separator is a triangle, also when the style wrote others.
+    l.end_piece(out.len(), false)
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.floor_char_boundary(std.num.min(at + 4, text.len()))
+        if next == at { break }
+        for k in at + 1..next { if text.is_char_boundary(k) { next = k; break } }
+        out.push(text[at..next])
+        l.end_piece(out.len(), true)
+        at = text.floor_char_boundary(std.num.min(next + separator.len(), text.len()))
+        if at > next {
+            out.push(text[next..at])
+            l.end_piece(out.len(), false)
+        }
+    }
+}
+
+/// A part of a generated text, and whether it is drawn as a triangle.
+struct TextPart { text: str, is_symbol: bool }
+
+priv fn Lists.end_piece(mut l: Lists, at: u64, is_symbol: bool) {
+    let last: u64 = if l.ends.is_empty() { 0 } else { l.ends[l.ends.len() - 1].0 }
+    if at > last { l.ends.push((at, is_symbol)) }
+}
+
+/// Splits the last text of [[Lists.content]] into its pieces.
+fn Lists.parts(l: Lists, move text: str) -> Vec<TextPart> {
+    if l.ends.is_empty() || l.ends[0].0 >= text.len() && !l.ends[0].1 { return [TextPart { text, is_symbol: false }] }
+    let out: Vec<TextPart> = []
+    let at: u64 = 0
+    for (to, is_symbol) in l.ends {
+        out.push(TextPart { text: text[at..to].clone(), is_symbol })
+        at = to
+    }
+    out
 }
 
 priv fn push_quote(mut out: str, styles: nt.style.Styles, style: nt.base.StyleId, depth: i32, opens: bool) {
@@ -374,8 +474,7 @@ priv fn push_quote(mut out: str, styles: nt.style.Styles, style: nt.base.StyleId
         }
         .Some(.Kw(k)) if k.raw == nt.css.kw.NONE => {}
         _ => {
-            let marks = if level == 0 { ["\u{201c}", "\u{201d}"] } else { ["\u{2018}", "\u{2019}"] }
-            out.push(marks[side])
+            push_language_quote(mut out, styles.font_of(style).locale, std.num.min(level, 1) * 2 + side)
         }
     }
 }

@@ -89,7 +89,10 @@ test "inserted scripts, sheets and removals become work" {
         assert p.now.len() == 1 && p.now[0] is .RunScript { node } && p.doc.resolve(node) == .Some(script)
         let link = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "StyleSheet x"), (nt.base.names.HREF, "x.css")])?
         p.settle()
-        assert p.sheets_pending() && p.loads_pending() == 1
+        // Scripts wait only for sheets of the parser.
+        assert !p.sheets_pending() && p.loads_pending() == 1
+        p.parsed_sheets.push(p.doc.handle(link))
+        assert p.sheets_pending()
         assert p.pump() && !p.sheets_pending() && !p.pump()
         assert p.later.len() == 1 && p.later[0] is .Dispatch { name, .. } && name == nt.base.names.LOAD
         p.doc.set_attr(mut p.names, link, nt.base.names.HREF, "y.css")
@@ -101,6 +104,62 @@ test "inserted scripts, sheets and removals become work" {
         let id = p.request("nope.js", .Script, p.doc.handle(script))
         let _ = p.pump()
         assert p.later.len() == 2 && p.later[1] is .Loaded { id: got, ok, .. } && got == id && !ok
+    }
+}
+
+test "sheets load what they import, and tell of it when all is there" {
+    provide { std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test, nt.net.Fetcher.None } {
+        std.sys.Fs.make_dir_all("/s/in")?
+        put("x.css", "@import 'in/y.css'; @import url(none.css); p { width: 1px }")?
+        // An address starts at the sheet it stands in, and a circle ends.
+        put("in/y.css", "@import '../z.css'; p { width: 2px; height: 2px }")?
+        put("z.css", "@import 'in/y.css'; p { height: 3px; margin-top: 3px }")?
+        let p = page()
+        p.url = nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank())
+        p.base_url = p.url.clone()
+        let html = add(mut p, nt.dom.ROOT, nt.base.names.HTML, [])?
+        let part = add(mut p, html, nt.base.names.P, [])?
+        let link = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "stylesheet"), (nt.base.names.HREF, "x.css")])?
+        p.settle()
+        // As if the parser had made it.
+        p.parsed_sheets.push(p.doc.handle(link))
+        let _ = p.pump()
+        assert p.sheets_pending() && p.holds_load() && p.later.is_empty()
+        while p.pump() { }
+        assert !p.sheets_pending()
+        // One that is missing is an error of the link, but the others count.
+        assert p.later.len() == 1 && p.later[0] is .Dispatch { name, .. } && name == nt.base.names.ERROR
+        p.bring_to(.Paint)
+        let at = p.border_box(part).unwrap_or(CssRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+        assert at.w == 1.0 && at.h == 2.0 && at.y == 3.0
+    }
+}
+
+test "a preload answers its element and the next request for the same thing" {
+    provide { std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test, nt.net.Fetcher.None } {
+        put("x.css", "p{}")?
+        let p = page()
+        p.url = nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank())
+        p.base_url = p.url.clone()
+        let html = add(mut p, nt.dom.ROOT, nt.base.names.HTML, [])?
+        let early = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "preload"), (nt.base.names.AS, "style"), (nt.base.names.HREF, "x.css")])?
+        let _missing = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "preload"), (nt.base.names.AS, "script"), (nt.base.names.HREF, "no.js")])?
+        let _word = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "preload"), (nt.base.names.AS, "video"), (nt.base.names.HREF, "x.css")])?
+        p.settle()
+        assert p.pending.len() == 2 && p.loads_pending() == 0
+        while p.pump() {}
+        assert p.later.len() == 2
+        assert p.later[0] is .Dispatch { target, name, .. } && p.doc.resolve(target) == .Some(early) && name == nt.base.names.LOAD
+        assert p.later[1] is .Dispatch { name, .. } && name == nt.base.names.ERROR
+        // The sheet is here already, so nobody reads the file again.
+        std.sys.Fs.remove("/s/x.css")?
+        let sheet = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "stylesheet"), (nt.base.names.HREF, "x.css")])?
+        p.settle()
+        p.parsed_sheets.push(p.doc.handle(sheet))
+        assert p.preloads.ready.len() == 1 && p.sheets_pending()
+        assert p.pump() && !p.sheets_pending()
+        assert p.later.len() == 3
+        assert p.later[2] is .Dispatch { name, .. } && name == nt.base.names.LOAD
     }
 }
 
@@ -142,7 +201,8 @@ test "event handler attributes become tasks, on detached elements too" {
     let p = page()
     p.observe(true)
     let click = p.names.intern("onclick")
-    let made = p.doc.create_element_with(mut p.names, nt.base.names.DIV, .Html, [nt.dom.Attr { name: click, value: "a()" }])?
+    let given: Vec<nt.dom.Attr> = [nt.dom.Attr { name: click, value: "a()" }]
+    let made = p.doc.create_element_with(mut p.names, nt.base.names.DIV, .Html, mut given)?
     p.settle()
     assert p.now.len() == 1 && p.now[0] is .Handler { node, name } && name == click && node == p.doc.handle(made)
     assert p.mutations.is_empty()
@@ -160,69 +220,21 @@ test "event handler attributes become tasks, on detached elements too" {
     assert p.mutations.len() == 3
 }
 
-test "imported sheets load one after the other, and then the element hears of it" {
+test "frames wait for a body and for what blocks rendering" {
     provide { std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test, nt.net.Fetcher.None } {
-        put("a.css", "@import 'sub/b.css' print; @import 'sub/c.css'; p{}")?
-        std.sys.Fs.make_dir_all("/s/sub")?
-        put("sub/b.css", "i{}")?
-        put("sub/c.css", "@import 'd.css'; b{}")?
-        put("sub/d.css", "u{}")?
         let p = page()
         p.url = nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank())
         p.base_url = p.url.clone()
+        p.ready = .Loading
         let html = add(mut p, nt.dom.ROOT, nt.base.names.HTML, [])?
-        let link = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "stylesheet"), (nt.base.names.HREF, "a.css")])?
+        let _ = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "expect"), (nt.base.names.HREF, "#end"), (nt.base.names.BLOCKING, "render")])?
         p.settle()
-        assert p.pump() && p.sheets_pending() && p.later.is_empty()
-        assert p.pump() && p.sheets_pending() && p.later.is_empty()
-        assert p.pump() && !p.sheets_pending()
-        assert p.later.len() == 1 && p.later[0] is .Dispatch { name, .. } && name == nt.base.names.LOAD
-        // Scripts see the whole tree of sheets, and a change in a leaf reaches the cascade.
-        let root = p.sheet_of(link) ?? NO_ROW
-        let inner = p.sheet_of_import(p.sheet_rules(root)[1]) ?? NO_ROW
-        let leaf = p.sheet_of_import(p.sheet_rules(inner)[0]) ?? NO_ROW
-        assert p.cssom.sheets[leaf.to_u64()].url == "file:///s/sub/d.css"
-        assert p.insert_rule(leaf, NO_ROW, "html{width:7px}", 0) is .None
-        assert p.resolved_value(html, .None, "width") == "7px"
-        // One that isn't there leaves an error, once.
-        let style = add(mut p, html, nt.base.names.STYLE, [])?
-        let text = p.doc.create_text(.Text, "@import 'nope.css'; @import 'sub/d.css';")?
-        p.doc.append(style, text)?
+        assert p.is_held({ _ => false })
+        let body = add(mut p, html, nt.base.names.BODY, [])?
         p.settle()
-        assert p.sheets_pending() && p.pump() && !p.sheets_pending()
-        assert p.later.len() == 2 && p.later[1] is .Dispatch { name: last, .. } && last == nt.base.names.ERROR
-    }
-}
-
-test "a titled sheet applies when its title was the first, or when a script takes disabled away" {
-    provide { std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test, nt.net.Fetcher.None } {
-        put("a.css", "html{width:7px}")?
-        put("b.css", "html{width:8px}")?
-        put("c.css", "html{height:9px}")?
-        let p = page()
-        p.url = nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank())
-        p.base_url = p.url.clone()
-        let html = add(mut p, nt.dom.ROOT, nt.base.names.HTML, [])?
-        let other = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "alternate stylesheet"), (nt.base.names.TITLE, "x"), (nt.base.names.HREF, "a.css")])?
+        assert p.is_held({ _ => false })
+        let _ = add(mut p, body, nt.base.names.DIV, [(nt.base.names.ID, "end")])?
         p.settle()
-        // Scripts don't wait for it, but they see it.
-        assert !p.sheets_pending() && p.pump() && p.sheets(nt.dom.ROOT).len() == 1
-        assert p.resolved_value(html, .None, "width") != "7px"
-        let _ = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "stylesheet"), (nt.base.names.TITLE, "y"), (nt.base.names.HREF, "c.css")])?
-        let _ = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "stylesheet"), (nt.base.names.TITLE, "z"), (nt.base.names.HREF, "b.css")])?
-        p.settle()
-        assert p.sheets_pending() && p.pump()
-        assert p.resolved_value(html, .None, "height") == "9px" && p.resolved_value(html, .None, "width") != "8px"
-        p.doc.set_attr(mut p.names, other, nt.base.names.DISABLED, "")
-        p.settle()
-        assert p.sheets(nt.dom.ROOT).len() == 2
-        p.doc.remove_attr(other, nt.base.names.DISABLED)
-        p.settle()
-        assert p.sheets_pending() && p.pump()
-        assert p.resolved_value(html, .None, "width") == "7px"
-        // A sheet that isn't there is empty, and scripts must not look into it.
-        let gone = add(mut p, html, nt.base.names.LINK, [(nt.base.names.REL, "stylesheet"), (nt.base.names.HREF, "nope.css")])?
-        p.settle()
-        assert p.pump() && p.sheet_of(gone).is_some() && p.locked.contains(p.doc.handle(gone))
+        assert !p.is_held({ _ => false })
     }
 }

@@ -18,9 +18,18 @@ pub struct Loaded {
     /// For an imported sheet, the text of the import and the sheet that has it.
     pub import_base: str
     pub import_url: str
-    /// Its place among `document.adoptedStyleSheets`, which come after all others.
-    pub adopted: Option<u32>
+    /// What the page calls a sheet that a script made. See [[Adoption]].
+    pub made: Option<u32>
 }
+
+/// The `adoptedStyleSheets` of the document or a shadow root, by the names that [[Loaded.made]] has.
+/// They come after the other sheets of the tree.
+priv struct Adoption { root: nt.base.NodeRef, sheets: Vec<u32> }
+
+/// Where the rules of a shadow tree are in `Engine.scopes`. Ids of nodes are used again, so this
+/// says which node it was.
+@derive(Copy)
+pub struct Scope { pub generation: u32, pub at: u32 }
 
 /// What the cascade needs besides the groups: sheets, rules, caches and space to work in.
 pub struct Engine {
@@ -29,6 +38,16 @@ pub struct Engine {
     pub blocks: Vec<Block>
     pub ua: Rules
     pub author: Rules
+    /// The rules of each shadow tree that has sheets, and the place of each by its root.
+    pub scopes: Vec<Rules>
+    pub scope_at: std.Map<u32, Scope>
+    priv adoptions: Vec<Adoption>
+    /// The place in `adoptions` of each root, by node id.
+    priv adopted_at: std.Map<u32, u32>
+    /// Lists of adopted sheets that shadow trees without other sheets have, and the scope of each. A
+    /// thousand instances of a component share one. Row 0 is the empty list.
+    priv shared: Table<Vec<u32>>
+    priv shared_scopes: Vec<u32>
     pub features: Features
     /// The rules must be collected again before the next use, and every style made again.
     pub stale: bool
@@ -36,21 +55,29 @@ pub struct Engine {
     pub resheeted: bool = false
     /// The blocks of the sheets that apply, in order. A block belongs to one sheet for good.
     priv applied: Vec<u32>
+    /// The same for each shadow tree that has sheets, by its root.
+    priv scope_blocks: std.Map<u32, Vec<u32>>
+    /// Blocks of sheets whose rules changed in place.
+    priv edited: Vec<u32>
     pub changed: Subjects
-    /// The title that the sheets of the page's chosen set have: that of the first one with a title. Other
-    /// titled ones don't apply. After `CSSStyleSheet::CanBeActivated` in Blink's css_style_sheet.cc.
-    preferred: str
-    /// The `link` elements that a script switched on by taking `disabled` away. These apply whatever their title.
-    enabled: Vec<nt.base.NodeRef>
+    /// The roots of shadow trees whose own rules changed, for the next [[Styles.update]].
+    pub changed_trees: Vec<u32>
+    priv has_scope_frames: bool = false
     /// The keyframes rules that apply, in order.
     pub keyframes: Vec<NamedFrames>
     /// Some block has transitions or animations.
     pub moves: bool
+    /// Some block may have `content-visibility`.
+    pub locks: bool = false
     /// Some block may name an image to load.
     pub has_images: bool
+    /// The same for `position-try`, see [[Styles.can_retry]].
+    pub retries: bool
+    /// Some block may have `scroll-snap-type`.
+    pub can_snap: bool
     pub quirks: bool
-    /// Matching keeps the rules for every pseudo-element, not only for those that get a box.
-    all_parts: bool
+    /// Selectors keep the case of their names.
+    pub is_xml: bool
     pub media: nt.css.Media
     /// The document's base address, for style attributes.
     pub base: Option<nt.net.Url>
@@ -58,8 +85,20 @@ pub struct Engine {
     pub inherits: bool
     /// Some block uses `attr()`.
     pub uses_attr: bool
+    /// Some block may say `appearance: base-select`. See base_select.blood.
+    pub has_base: bool = false
+    /// What is styled now looks that way.
+    pub takes_base: bool = false
+    /// For each of Blink's HTML rules, one more than the rule of BASE_SHEET that stands for it then, or 0.
+    pub base_twins: Vec<u32> = []
     /// Some length was relative to the metrics of a font.
     pub uses_metrics: bool
+    /// Some length was relative to the root element's font, apart from its size.
+    pub uses_root_font: bool = false
+    /// The root element's style.
+    pub root: Option<nt.base.StyleId> = .None
+    /// Its font, once something asked for it.
+    pub root_font: Option<RootFont> = .None
     /// A `meta` element came or changed.
     pub metas_changed: bool = false
     /// The one that sets the page's color scheme.
@@ -68,19 +107,33 @@ pub struct Engine {
     pub uses_container_units: bool
     /// Some sheet has `@container`.
     pub has_containers: bool
+    /// And some of these ask about styles.
+    pub has_style_queries: bool
     /// The `@font-face` rules that apply, until the page's fonts take them.
     pub faces: Vec<nt.text.FaceRule>
     /// The `@position-try` rules that apply, weakest first.
     pub tries: Vec<TryRule>
+    /// What `@font-feature-values` and `@font-palette-values` say.
+    pub names: nt.text.Names
     /// Texts of custom properties and of values with `var()`.
     pub texts: Table<str>
     pub vars: Table<Vars>
     pub known: Registry
+    pub counters: CounterStyles
+    /// The pseudo-element that [[Styles.style_of]] is after, which the page itself has no use for.
+    pub asked: nt.css.Pseudo = .None
+    pub asked_arg: nt.base.Atom = nt.base.Atom.none()
+    /// The last [[Engine.refresh]] changed `counters`.
+    pub recounts: bool = false
     /// Style attributes and attribute hints by their text, and the block of each.
     pub inline: Table<str>
     pub inline_blocks: Vec<u32>
+    /// The same for the declarations that scripts have set.
+    pub sets: Table<Vec<Property>>
+    pub set_blocks: Vec<u32>
     pub hints: Table<str>
     pub hint_blocks: Vec<u32>
+    pub details: DetailsBlocks
     /// Everything that a style is computed from, as numbers, and the style that came of it. After
     /// Blink's matched properties cache. Row 0 is a key that no element has.
     pub seen: Table<Vec<u32>>
@@ -100,9 +153,10 @@ pub struct Engine {
 
 pub fn Engine.new(mut names: nt.base.Atoms) -> Engine {
     Engine {
-        sheets: [], blocks: [Block.new()], ua: RulesBuilder.new(false).finish(), author: RulesBuilder.new(false).finish()
-        features: Features.new(), stale: true, preferred: "", enabled: [], applied: [], changed: Subjects.new(), keyframes: [], moves: false, has_images: false, all_parts: false, quirks: false, media: nt.css.Media { width: 0.0, height: 0.0 }, base: .None, inherits: false, uses_attr: false, uses_metrics: false, uses_container_units: false, has_containers: false, faces: [], tries: []
-        texts: Table.new(""), vars: Table.new(Vars.initial()), known: Registry.new(), inline: Table.new(""), inline_blocks: [0]
+        sheets: [], blocks: [Block.new()], ua: RulesBuilder.new(false).finish(), author: RulesBuilder.new(false).finish(), scopes: [], scope_at: std.Map.new()
+        adoptions: [], adopted_at: std.Map.new(), shared: Table.new([]), shared_scopes: [0]
+        features: Features.new(), stale: true, applied: [], scope_blocks: std.Map.new(), edited: [], changed: Subjects.new(), changed_trees: [], keyframes: [], moves: false, has_images: false, retries: false, can_snap: false, quirks: false, media: nt.css.Media { width: 0.0, height: 0.0 }, base: .None, inherits: false, uses_attr: false, uses_metrics: false, uses_container_units: false, has_containers: false, has_style_queries: false, is_xml: false, faces: [], tries: [], names: nt.text.Names.new()
+        texts: new_texts(), vars: Table.new(Vars.initial()), known: Registry.new(), counters: CounterStyles.new(), inline: Table.new(""), inline_blocks: [0], sets: Table.new([]), set_blocks: [0], details: DetailsBlocks.none()
         hints: Table.new(""), hint_blocks: [0], seen: Table.new([]), answers: [HIDDEN]
         env: Env { viewport: nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }, container: nt.base.Size { w: nt.base.Lu.zero(), h: nt.base.Lu.zero() }, root_font_size: 16.0, is_root: false, parent_rtl: false, quirks: false, text: nt.base.Color { rgba: 255 }, link: .None }
         cascade: Cascade.new(), candidates: [], matched: [], key: [], parsed: [], replaced: [], var_decls: []
@@ -134,25 +188,37 @@ pub fn Engine.reparse(mut e: Engine, property: nt.css.PropId, text: view str) ->
 pub fn Engine.start(mut e: Engine) {
     if e.sheets.len() != 0 { return }
     let none = nt.base.NodeId.none()
-    for i in 0..UA_SHEETS { e.push(none, ua_sheet(i), "", "", UA) }
+    for i in 0..BASE.to_u64() {
+        let OwnValues { block, items, .. } = ua_values(i)
+        e.sheets.push(Loaded {
+            owner: none, sheet: ua_sheet(i), url: "", media: "", origin: UA, block: e.blocks.len().to_u32(), items: move items
+            import_base: "", import_url: "", made: .None
+        })
+        e.blocks.push(move block)
+    }
+    e.push(none, ua_sheet(BASE.to_u64()), "", "", UA)
 }
 
 /// Parses a sheet and adds it to the end of `sheets`.
 pub fn Engine.load(mut e: Engine, mut names: nt.base.Atoms, owner: nt.base.NodeId, move text: str, url: view str, media: view str, origin: u8) {
     e.start()
-    let sheet = nt.css.Sheet.parse(mut names, move text, nt.css.Options { quirks: e.quirks, internal: false })
+    let sheet = nt.css.Sheet.parse(mut names, move text, nt.css.Options { quirks: e.quirks, keeps_case: e.is_xml })
     e.push(owner, move sheet, url, media, origin)
 }
 
 priv fn Engine.push(mut e: Engine, owner: nt.base.NodeId, move sheet: nt.css.Sheet, url: view str, media: view str, origin: u8) {
     if !e.moves && origin != UA { e.moves = tells_of_motion(sheet.text) }
+    if !e.locks && origin != UA { e.locks = tells_of_locks(sheet.text) }
     if !e.has_images && origin != UA { e.has_images = tells_of_images(sheet.text) }
+    if !e.retries && origin != UA { e.retries = tells_of_retries(sheet.text) }
+    if !e.can_snap && origin != UA { e.can_snap = tells_of_snapping(sheet.text) }
+    if origin != UA { e.look_for_base(sheet.text, sheet.decls) }
     let b = Block.new()
     b.base = nt.net.Url.parse(url, .None)
     let items: Vec<nt.css.Span> = Vec.filled(sheet.rules.len(), NOT_READY)
     e.sheets.push(Loaded {
         owner, sheet: move sheet, url: url.to_owned(), media: media.to_owned(), origin, block: e.blocks.len().to_u32()
-        items: move items, import_base: "", import_url: "", adopted: .None
+        items: move items, import_base: "", import_url: "", made: .None
     })
     e.blocks.push(move b)
     e.resheeted = true
@@ -173,7 +239,7 @@ pub fn Engine.read_frames(mut e: Engine, mut names: nt.base.Atoms, move text: st
         }
         items.push(nt.css.Span { start: from, end: b.items.len().to_u32() })
     }
-    let l = Loaded { owner: nt.base.NodeId.none(), sheet: move sheet, url: "", media: "", origin: AUTHOR, block: 0, items: move items, import_base: "", import_url: "", adopted: .None }
+    let l = Loaded { owner: nt.base.NodeId.none(), sheet: move sheet, url: "", media: "", origin: AUTHOR, block: 0, items: move items, import_base: "", import_url: "", made: .None }
     (move l, move b)
 }
 
@@ -185,18 +251,18 @@ priv const NOT_READY: nt.css.Span = nt.css.Span { start: 1, end: 0 }
 pub fn Engine.items_of(mut e: Engine, sheet: u32, rule: u32) -> nt.css.Span {
     let at = sheet.to_u64()
     let known = e.sheets[at].items[rule.to_u64()]
+    if at < BASE.to_u64() && !e.inherits { e.inherits = own_inherits(at, rule.to_u64()) }
     if known != NOT_READY { return known }
-    let ua = e.sheets[at].origin == UA
-    let quirks = e.quirks && !ua
     let row = e.sheets[at].block.to_u64()
     let from = e.blocks[row].items.len().to_u32()
     let base = e.blocks[row].base.clone()
     let r = e.sheets[at].sheet.rules[rule.to_u64()]
     // So that `Item.decl` is a row of `sheet.decls`.
     e.blocks[row].decls = r.decls.start
+    let is_own = e.sheets[at].origin == UA
     e.blocks[row].add(
         e.sheets[at].sheet.text, e.sheets[at].sheet.decls.view_of()[r.decls.start.to_u64()..r.decls.end.to_u64()]
-        mut e.texts, quirks, ua, base, mut e.parsed
+        mut e.texts, e.quirks && !is_own, is_own, base, mut e.parsed
     )
     if e.blocks[row].inherits { e.inherits = true }
     if e.blocks[row].uses_attr { e.uses_attr = true }
@@ -214,7 +280,7 @@ pub fn Styles.put_sheet(
     mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger
     owner: nt.base.NodeId, text: view str, url: view str, media: view str
 ) {
-    let sheet = nt.css.Sheet.parse(mut names, text.to_owned(), nt.css.Options { quirks: s.engine.quirks, internal: false })
+    let sheet = nt.css.Sheet.parse(mut names, text.to_owned(), nt.css.Options { quirks: s.engine.quirks, keeps_case: s.engine.is_xml })
     for i in 0..s.engine.sheets.len() {
         let l = s.engine.sheets[i]
         if owner.is_none() || l.owner != owner { continue }
@@ -226,6 +292,7 @@ pub fn Styles.put_sheet(
         if has_frames { break }
         // The block still holds the values of rules that went.
         if s.engine.blocks[l.block.to_u64()].items.len() > 1000 + 4 * sheet.decls.len() { break }
+        s.engine.look_for_base(sheet.text, sheet.decls)
         s.engine.edit(i, move sheet, same)
         s.after_load(mut ledger, owner, i, same.head, same.now)
         return
@@ -237,9 +304,10 @@ pub fn Styles.put_sheet(
 }
 
 /// Adds a sheet that `take_wanted` asked for with kind `Import`. `base` and `url` are the ones it
-/// gave, and `from` is where the text came from in the end.
+/// gave, and `from` is where the text came from in the end. What it imports itself is asked for in the
+/// name of `owner`.
 pub fn Styles.put_import(
-    mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, base: view str, url: view str, text: view str, from: view str
+    mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, owner: nt.base.NodeId, base: view str, url: view str, text: view str, from: view str
 ) {
     s.engine.load(mut names, nt.base.NodeId.none(), text.to_owned(), from, "", AUTHOR)
     let at = s.engine.sheets.len() - 1
@@ -247,29 +315,7 @@ pub fn Styles.put_import(
     s.engine.sheets[at].import_url = url.to_owned()
     // Sheets that import it are not in the list of changes.
     s.engine.stale = true
-    s.after_push(mut ledger, nt.base.NodeId.none())
-}
-
-pub fn Styles.has_import(s: Styles, base: view str, url: view str) -> bool { find_import(s.engine.sheets, base, url).is_some() }
-
-/// The parsed sheet that `put_import` added.
-pub fn Styles.import_sheet(s: Styles, base: view str, url: view str) -> Option<view nt.css.Sheet> {
-    let at = find_import(s.engine.sheets, base, url)?
-    .Some(s.engine.sheets[at].sheet)
-}
-
-/// Where that sheet came from.
-pub fn Styles.import_source(s: Styles, base: view str, url: view str) -> Option<str> {
-    let at = find_import(s.engine.sheets, base, url)?
-    .Some(s.engine.sheets[at].url.clone())
-}
-
-/// Gives an imported sheet another text, after a script changed it.
-pub fn Styles.change_import(mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, base: view str, url: view str, text: view str) {
-    let .Some(at) = find_import(s.engine.sheets, base, url) else { return }
-    let from = s.engine.sheets[at].url.clone()
-    s.engine.drop_at(at)
-    s.put_import(mut names, mut ledger, base, url, text, from)
+    s.after_push(mut ledger, owner)
 }
 
 pub fn Styles.drop_sheet(mut s: Styles, owner: nt.base.NodeId) {
@@ -282,24 +328,80 @@ pub fn Styles.drop_sheet(mut s: Styles, owner: nt.base.NodeId) {
     }
 }
 
-/// Puts a sheet at `place` in the list of adopted ones, or replaces the one there.
-pub fn Styles.put_adopted(
-    mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, place: u32, text: view str, url: view str, media: view str
+/// Adds the sheet that a script made as `id`, or gives it a new text. It applies where it is adopted.
+pub fn Styles.put_made(
+    mut s: Styles, mut names: nt.base.Atoms, mut ledger: nt.base.Ledger, id: u32, text: view str, url: view str, media: view str
 ) {
-    s.drop_adopted(place)
+    s.drop_made(id)
     s.engine.load(mut names, nt.base.NodeId.none(), text.to_owned(), url, media, AUTHOR)
     let at = s.engine.sheets.len() - 1
-    s.engine.sheets[at].adopted = .Some(place)
+    s.engine.sheets[at].made = .Some(id)
     s.after_push(mut ledger, nt.base.NodeId.none())
 }
 
-pub fn Styles.drop_adopted(mut s: Styles, place: u32) {
-    for i in 0..s.engine.sheets.len() {
-        if s.engine.sheets[i].adopted == .Some(place) {
-            s.engine.drop_at(i)
-            return
-        }
+pub fn Styles.drop_made(mut s: Styles, id: u32) { if s.engine.place_of(id) is .Some(i) { s.engine.drop_at(i) } }
+
+priv fn Engine.place_of(e: Engine, id: u32) -> Option<u64> { e.sheets.find_index({ l => l.made == .Some(id) }) }
+
+/// The adopted sheets of the document or a shadow root.
+pub fn Styles.adopted_by(s: Styles, doc: nt.dom.Doc, root: nt.base.NodeId) -> Vec<u32> {
+    let at = s.engine.adopted_at.get(root.raw) ?? std.u32.MAX
+    if at == std.u32.MAX || s.engine.adoptions[at.to_u64()].root != doc.handle(root) { [] } else { s.engine.adoptions[at.to_u64()].sheets.clone() }
+}
+
+/// Sets the adopted sheets of the document or a shadow root. Answers whether only the tree of `root`
+/// needs new styles, and not the whole document.
+pub fn Styles.adopt(mut s: Styles, doc: nt.dom.Doc, root: nt.base.NodeId, sheets: [u32]) -> bool { s.engine.adopt(doc, root, sheets) }
+
+priv fn Engine.adopt(mut e: Engine, doc: nt.dom.Doc, root: nt.base.NodeId, sheets: [u32]) -> bool {
+    let list = sheets.to_vec()
+    let r = doc.handle(root)
+    let known = e.adopted_at.get(root.raw) ?? std.u32.MAX
+    let is_new = known == std.u32.MAX || e.adoptions[known.to_u64()].root != r
+    if !is_new && same_list(e.adoptions[known.to_u64()].sheets, list) || is_new && list.is_empty() { return true }
+    let shared = if is_new && !e.stale && !e.resheeted && root != nt.dom.ROOT && e.scope_of(doc, root).is_none() { e.shared.find(list) } else { Option.None<u32> }
+    if !is_new { e.adoptions[known.to_u64()].sheets = move list } else {
+        e.adopted_at.insert(root.raw, e.adoptions.len().to_u32())
+        e.adoptions.push(Adoption { root: r, sheets: move list })
     }
+    if shared is .Some(row) {
+        // Other trees have the same sheets, so nothing about the rules changes.
+        e.scope_blocks.insert(root.raw, e.blocks_of(sheets))
+        e.scope_at.insert(root.raw, Scope { generation: r.generation, at: e.shared_scopes[row.to_u64()] })
+        return true
+    }
+    e.resheeted = true
+    false
+}
+
+/// The blocks of the sheets that scripts made as `ids`. Those that are disabled are not here.
+priv fn Engine.blocks_of(e: Engine, ids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in ids { if e.place_of(id) is .Some(at) { out.push(e.sheets[at].block) } }
+    out
+}
+
+priv fn same_list(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Forgets the lists of shadow trees that are gone. Answers the sheets in them, with repeats.
+pub fn Styles.sweep_adoptions(mut s: Styles, doc: nt.dom.Doc) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let old = std.mem.take(mut s.engine.adoptions)
+    s.engine.adopted_at = std.Map.new()
+    for a in move old {
+        if doc.resolve(a.root).is_none() {
+            for id in a.sheets { out.push(id) }
+            continue
+        }
+        if a.sheets.is_empty() { continue }
+        s.engine.adopted_at.insert(a.root.node.raw, s.engine.adoptions.len().to_u32())
+        s.engine.adoptions.push(move a)
+    }
+    out
 }
 
 /// The parsed sheet of a `style` or `link` element.
@@ -314,12 +416,17 @@ pub fn Styles.sheet_source(s: Styles, owner: nt.base.NodeId) -> Option<(str, str
     .None
 }
 
+/// Says whether the document is XML. Before any sheet is loaded.
+pub fn Styles.keep_case(mut s: Styles, on: bool) { s.engine.is_xml = on }
+
 /// The document's base address, which style attributes start from.
 pub fn Styles.set_base(mut s: Styles, url: view str) {
     s.engine.base = nt.net.Url.parse(url, .None)
     // Blocks hold absolute addresses, so they are made again.
     s.engine.inline = Table.new("")
     s.engine.inline_blocks = [0]
+    s.engine.sets = Table.new([])
+    s.engine.set_blocks = [0]
     s.engine.hints = Table.new("")
     s.engine.hint_blocks = [0]
     s.engine.stale = true
@@ -389,12 +496,16 @@ priv fn is_same_tail(a: nt.css.Sheet, b: nt.css.Sheet, i: u64, k: u64, from: u32
 priv fn Engine.edit(mut e: Engine, i: u64, move sheet: nt.css.Sheet, same: Same) {
     e.changed.add_rules(e.sheets[i].sheet, same.head, same.was)
     e.changed.add_rules(sheet, same.head, same.now)
+    e.edited.push(e.sheets[i].block)
     if e.quirks { e.changed.all = true }
-    if (!e.moves || !e.has_images) && same.head < same.now {
+    if (!e.moves || !e.has_images || !e.retries || !e.can_snap || !e.locks) && same.head < same.now {
         let end = if same.now < sheet.rules.len() { sheet.rules[same.now].start.to_u64() } else { sheet.text.len() }
         let fresh = sheet.text[sheet.rules[same.head].start.to_u64()..end]
         e.moves = e.moves || tells_of_motion(fresh)
+        e.locks = e.locks || tells_of_locks(fresh)
         e.has_images = e.has_images || tells_of_images(fresh)
+        e.retries = e.retries || tells_of_retries(fresh)
+        e.can_snap = e.can_snap || tells_of_snapping(fresh)
     }
     let items = e.sheets[i].items[..same.head].to_vec()
     for _ in same.head..same.now { items.push(NOT_READY) }
@@ -432,10 +543,8 @@ priv fn Styles.after_load(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.b
                 ""
             }
             .Container => {
-                let asks = nt.css.container_asks(l.sheet.text, l.sheet.rules[i].prelude)
-                if asks.is_partial { "css.rule.container.style" } else { "" }
+                if l.sheet.slice(l.sheet.rules[i].prelude).contains("scroll-state(") { "css.rule.container.scroll-state" } else { "" }
             }
-            .CounterStyle => "css.rule.counter-style"
             .Function => "css.rule.function"
             _ => ""
         }
@@ -444,8 +553,8 @@ priv fn Styles.after_load(mut s: Styles, mut ledger: nt.base.Ledger, owner: nt.b
     for r in l.sheet.rules[from..to] {
         if !(r.kind is .Style | .NestedDecls) { continue }
         for x in l.sheet.selectors.complexes[r.selectors.from.to_u64()..r.selectors.to.to_u64()] {
-            if x.pseudo is .Selection | .Backdrop | .FileSelectorButton | .WebkitScrollbar
-                | .WebkitScrollbarThumb | .Vendor { ledger.note(.Css, .Visual, "css.pseudo.${x.pseudo}", owner) }
+            if x.pseudo is .Selection | .WebkitScrollbar
+                | .WebkitScrollbarThumb || x.pseudo == .Vendor && !is_part(x.pseudo_arg) { ledger.note(.Css, .Visual, "css.pseudo.${x.pseudo}", owner) }
         }
     }
     for w in move wanted { s.wanted.push(move w) }
@@ -469,11 +578,13 @@ pub fn Engine.forget(mut e: Engine) {
 /// again when a rule matches. Only the blocks that keyframes point into stay, with their texts.
 pub fn Engine.renew(mut e: Engine, mut m: Motion) {
     e.forget()
-    let texts = std.mem.replace(mut e.texts, Table.new(""))
+    let texts = std.mem.replace(mut e.texts, new_texts())
     e.vars = Table.new(Vars.initial())
     e.known.renew(mut e.texts)
     e.inline = Table.new("")
     e.inline_blocks = [0]
+    e.sets = Table.new([])
+    e.set_blocks = [0]
     e.hints = Table.new("")
     e.hint_blocks = [0]
     let blocks: Vec<Block> = [Block.new()]
@@ -502,6 +613,13 @@ pub fn Engine.renew(mut e: Engine, mut m: Motion) {
             e.sheets[i].block = stays
             continue
         }
+        if i < BASE.to_u64() {
+            row_now[e.sheets[i].block.to_u64()] = blocks.len().to_u32()
+            e.sheets[i].block = blocks.len().to_u32()
+            let OwnValues { block, .. } = ua_values(i)
+            blocks.push(move block)
+            continue
+        }
         let b = Block.new()
         b.base = e.blocks[e.sheets[i].block.to_u64()].base.clone()
         row_now[e.sheets[i].block.to_u64()] = blocks.len().to_u32()
@@ -519,52 +637,22 @@ pub fn Engine.set_quirks(mut e: Engine, on: bool, mut names: nt.base.Atoms) {
     e.stale = true
     e.inline = Table.new("")
     e.inline_blocks = [0]
+    e.sets = Table.new([])
+    e.set_blocks = [0]
     let count = std.num.max(e.sheets.len(), UA_SHEETS)
     for _ in UA_SHEETS..count {
         // Each one is taken from the front and comes back at the end, so the order stays.
         let l = e.sheets.remove(UA_SHEETS) ?? return
         e.blocks[l.block.to_u64()] = Block.new()
-        let Loaded { owner, sheet, url, media, origin, import_base, import_url, adopted, .. } = move l
+        let Loaded { owner, sheet, url, media, origin, import_base, import_url, made, .. } = move l
         let nt.css.Sheet { text, .. } = move sheet
         e.load(mut names, owner, move text, url, media, origin)
         let at = e.sheets.len() - 1
         e.sheets[at].import_base = move import_base
         e.sheets[at].import_url = move import_url
-        e.sheets[at].adopted = adopted
+        e.sheets[at].made = made
     }
 }
-
-/// Whether the sheet of this element belongs to those that apply, going by titles.
-priv fn Engine.is_chosen(e: Engine, doc: nt.dom.Doc, owner: nt.base.NodeId) -> bool {
-    let title: view str = doc.attr(owner, nt.base.names.TITLE) ?? ""
-    let other = is_alternate(doc, owner)
-    if title.is_empty() && !other || e.enabled.contains(doc.handle(owner)) { return true }
-    !title.is_empty() && title == e.preferred
-}
-
-/// Whether a `media` attribute suits the window.
-pub fn Styles.fits_media(s: Styles, media: view str) -> bool { nt.css.media_matches(media, whole(media), s.engine.media) }
-
-/// Whether it is a `link` with `rel="alternate stylesheet"`.
-pub fn is_alternate(doc: nt.dom.Doc, node: nt.base.NodeId) -> bool {
-    if doc.node(node).name != nt.base.names.LINK { return false }
-    for word in std.text.split_whitespace(doc.attr(node, nt.base.names.REL) ?? "") { if word.eq_ignore_ascii_case("alternate") { return true } }
-    false
-}
-
-/// The element has a sheet or a title that it had not before. The first title of all chooses a set.
-pub fn Styles.see_title(mut s: Styles, doc: nt.dom.Doc, owner: nt.base.NodeId) {
-    let title: view str = doc.attr(owner, nt.base.names.TITLE) ?? ""
-    if title.is_empty() { return }
-    s.engine.stale = true
-    if s.engine.preferred.is_empty() && !is_alternate(doc, owner) && doc.is_within(owner, nt.dom.ROOT) { s.engine.preferred = title.to_owned() }
-}
-
-pub fn Styles.enable_link(mut s: Styles, link: nt.base.NodeRef) {
-    if !s.engine.enabled.contains(link) { s.engine.enabled.push(link) }
-}
-
-pub fn Styles.is_enabled(s: Styles, link: nt.base.NodeRef) -> bool { s.engine.enabled.contains(link) }
 
 /// Takes the new list of sheets that apply, and notes in `changed` which rules came and went.
 priv fn Engine.apply(mut e: Engine, order: [u64]) {
@@ -593,65 +681,183 @@ priv fn Engine.apply(mut e: Engine, order: [u64]) {
     e.applied = move next
 }
 
+/// The same for the shadow trees. Names inside them aren't told apart, a tree changes as a whole.
+priv fn Engine.apply_scopes(mut e: Engine, move next: std.Map<u32, Vec<u32>>) {
+    for tree in next.keys_view() {
+        let blocks: [u32] = (try next.get(tree)).ok() ?? []
+        let same = match try e.scope_blocks.get(tree) { .Ok(b) => b == blocks, .Err(_) => false }
+        for b in blocks { if e.edited.contains(b) { same = false } }
+        if !same { e.changed_trees.push(tree) }
+    }
+    for tree in e.scope_blocks.keys_view() { if !next.contains(tree) { e.changed_trees.push(tree) } }
+    e.scope_blocks = move next
+    e.edited.clear()
+}
+
+/// The place in `scopes` of the rules of a shadow tree that has sheets.
+pub fn Engine.scope_of(e: Engine, doc: nt.dom.Doc, root: nt.base.NodeId) -> Option<u64> {
+    match try e.scope_at.get(root.raw) {
+        .Ok(s) => if s.generation == doc.handle(root).generation { .Some(s.at.to_u64()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
 /// Collects the rules that apply under the current conditions. Answers whether values that were computed
-/// before may differ now, because of registered properties.
+/// before may differ now, because of registered properties counter styles or `@position-try`.
 pub fn Engine.refresh(mut e: Engine, doc: nt.dom.Doc, mut names: nt.base.Atoms) -> bool needs { nt.text.Shaper } {
     e.start()
     e.stale = false
     e.resheeted = false
     e.has_containers = false
-    for l in e.sheets { for r in l.sheet.rules { if r.kind == .Container { e.has_containers = true } } }
+    e.has_style_queries = false
+    for l in e.sheets {
+        for r in l.sheet.rules {
+            if r.kind != .Container { continue }
+            e.has_containers = true
+            if std.text.ascii_lower_str(l.sheet.slice(r.prelude).to_owned()).contains("style(") { e.has_style_queries = true }
+        }
+    }
     let Own { rules, features } = own_of(e.quirks)
     e.ua = move rules
     e.features = move features
-    let found = Found { faces: [], properties: [], tries: [] }
-    let author = RulesBuilder.new(e.quirks)
-    // Sheets of elements that are not in the document do not apply.
-    let order: Vec<u64> = []
+    // Sheets of elements that are not in the document do not apply. Each tree has its own.
+    let order: Vec<(nt.base.NodeId, u64)> = []
     if e.sheets.len() > UA_SHEETS {
+        let owners: std.Map<u32, u32> = std.Map.new()
+        for i in UA_SHEETS..e.sheets.len() { if !e.sheets[i].owner.is_none() { let _ = owners.insert(e.sheets[i].owner.raw, i.to_u32()) } }
         let n = nt.dom.ROOT
         while !n.is_none() {
             if doc.node(n).name == nt.base.names.STYLE || doc.node(n).name == nt.base.names.LINK {
-                for i in UA_SHEETS..e.sheets.len() { if e.sheets[i].owner == n && e.is_chosen(doc, n) { order.push(i) } }
+                if (try owners.get(n.raw)).ok() is .Some(i) { order.push((tree_of(doc, n), i.to_u64())) }
             }
-            n = doc.next_in(n, nt.dom.ROOT)
+            n = doc.next_linked(n, nt.dom.ROOT, false)
         }
     }
-    for place in 0..e.sheets.len().to_u32() {
-        for i in UA_SHEETS..e.sheets.len() { if e.sheets[i].adopted == .Some(place) { order.push(i) } }
-    }
-    e.apply(order)
-    for i in order {
-        let media: view str = e.sheets[i].media
-        if nt.css.media_matches(media, whole(media), e.media) {
-            add_sheet(mut author, mut e.features, mut found, e.sheets, i, 0, e.media, mut names, 0)
+    let own: Vec<u64> = []
+    let in_scopes: std.Map<u32, Vec<u32>> = std.Map.new()
+    for (tree, i) in order {
+        if tree.is_none() {
+            own.push(i)
+            continue
         }
+        let blocks = in_scopes.remove(tree.raw) ?? []
+        blocks.push(e.sheets[i].block)
+        in_scopes.insert(tree.raw, move blocks)
     }
-    e.keyframes = std.mem.take(mut author.keyframes)
-    e.author = author.finish()
-    let Found { faces, properties, tries } = move found
-    e.faces = move faces
-    e.tries = move tries
+    for a in e.adoptions {
+        if a.sheets.is_empty() || doc.resolve(a.root).is_none() { continue }
+        if a.root.node == nt.dom.ROOT {
+            for id in a.sheets { if e.place_of(id) is .Some(at) { own.push(at) } }
+            continue
+        }
+        let blocks = in_scopes.remove(a.root.node.raw) ?? []
+        for b in e.blocks_of(a.sheets) { blocks.push(b) }
+        in_scopes.insert(a.root.node.raw, move blocks)
+    }
+    e.apply(own)
+    e.apply_scopes(move in_scopes)
+    let had_frames = e.has_scope_frames
+    let author = RulesBuilder.new(e.quirks)
+    let scopes: Vec<RulesBuilder> = []
+    e.scope_at = std.Map.new()
+    for (tree, i) in order {
+        if tree.is_none() {
+            e.put_in(mut author, i, mut names)
+            continue
+        }
+        let at = match e.scope_of(doc, tree) {
+            .Some(known) => known
+            .None => {
+                scopes.push(RulesBuilder.new(e.quirks))
+                e.scope_at.insert(tree.raw, Scope { generation: doc.handle(tree).generation, at: (scopes.len() - 1).to_u32() })
+                scopes.len() - 1
+            }
+        }
+        e.put_in(mut scopes[at], i, mut names)
+    }
+    e.shared = Table.new([])
+    e.shared_scopes = [0]
+    for i in 0..e.adoptions.len() {
+        let r = e.adoptions[i].root
+        if doc.resolve(r).is_none() || e.adoptions[i].sheets.is_empty() { continue }
+        // Sheets that are disabled are not here.
+        let places: Vec<u64> = []
+        for id in e.adoptions[i].sheets { if e.place_of(id) is .Some(at) { places.push(at) } }
+        if r.node == nt.dom.ROOT {
+            for at in places { e.put_in(mut author, at, mut names) }
+            continue
+        }
+        // A tree with sheets of its own has a scope already.
+        if e.scope_of(doc, r.node) is .Some(own) {
+            for at in places { e.put_in(mut scopes[own], at, mut names) }
+            continue
+        }
+        let scope: u32 = if e.shared.find(e.adoptions[i].sheets) is .Some(row) { e.shared_scopes[row.to_u64()] } else {
+            scopes.push(RulesBuilder.new(e.quirks))
+            let last = scopes.len() - 1
+            for at in places { e.put_in(mut scopes[last], at, mut names) }
+            e.shared.put(e.adoptions[i].sheets.clone())
+            e.shared_scopes.push(last.to_u32())
+            last.to_u32()
+        }
+        e.scope_at.insert(r.node.raw, Scope { generation: r.generation, at: scope })
+    }
+    // Names of keyframes aren't kept apart by tree yet, so the document's own come last and win.
+    e.keyframes = []
+    e.faces = []
+    // The styles that `@position-try` rules made are part of the answers.
+    let had_tries = !e.tries.is_empty()
+    e.tries = []
+    // Chromium ignores `@font-face` and `@property` inside shadow trees.
+    for b in mut scopes {
+        for x in b.take_others() { if x.kind == .Keyframes { e.keyframes.push(named_frames(e.sheets[x.sheet.to_u64()].sheet, x.sheet, x.rule)) } }
+    }
+    e.has_scope_frames = !e.keyframes.is_empty()
+    // Any element of the page may use them.
+    if !e.changed_trees.is_empty() && (had_frames || e.has_scope_frames) { e.changed.all = true }
+    e.scopes = [b.finish() for b in scopes]
+    e.names = nt.text.Names.new()
     let known: Vec<Registered> = []
-    for (sheet, rule) in properties {
-        if read_property(e.sheets[sheet.to_u64()].sheet, rule, mut names, e.env) is .Some(x) { known.push(move x) }
+    let named: Vec<NamedCounter> = []
+    let palettes: Vec<(u32, nt.text.PaletteRule)> = []
+    for x in author.take_others() {
+        let l = e.sheets[x.sheet.to_u64()]
+        match x.kind {
+            .Keyframes => e.keyframes.push(named_frames(l.sheet, x.sheet, x.rule))
+            .PositionTry => {
+                let name = std.text.trim(l.sheet.slice(l.sheet.rules[x.rule.to_u64()].prelude))
+                e.tries.push(TryRule { name: "${name}", sheet: x.sheet, rule: x.rule })
+            }
+            .CounterStyle => {
+                let r = l.sheet.rules[x.rule.to_u64()]
+                let rule = nt.css.CounterRule.read(l.sheet.text, l.sheet.decls.view_of()[r.decls.start.to_u64()..r.decls.end.to_u64()])
+                if rule.has_symbols() { named.push(NamedCounter { name: counter_rule_name(l.sheet.text, r.prelude), rule, layer: x.layer }) }
+            }
+            .FontFeatureValues => { if feature_rule(l.sheet, x.rule) is .Some(r) { e.names.features.push(move r) } }
+            .FontPaletteValues => { if palette_rule(l.sheet, x.rule) is .Some(r) { palettes.push((x.order, r)) } }
+            .FontFace => { if font_face(l.sheet, x.rule, nt.net.Url.parse(l.url, .None)) is .Some(face) { e.faces.push(move face) } }
+            _ => { if read_property(l.sheet, x.rule, mut names, e.env) is .Some(k) { known.push(move k) } }
+        }
     }
-    e.known.set(move known, mut e.texts)
+    // Blink orders these as if there were no layers.
+    palettes.sort_by({ a, b => a.0.cmp(b.0) })
+    e.names.palettes = [p.1.clone() for p in palettes]
+    e.author = author.finish()
+    e.recounts = e.counters.set(move named)
+    e.known.set(move known, mut e.texts) || e.recounts || had_tries || !e.tries.is_empty()
+}
+
+/// Adds the rules of a sheet that applies now.
+priv fn Engine.put_in(mut e: Engine, mut to: RulesBuilder, i: u64, mut names: nt.base.Atoms) {
+    let media: view str = e.sheets[i].media
+    if nt.css.media_matches(media, whole(media), e.media) { add_sheet(mut to, mut e.features, e.sheets, i, 0, e.media, mut names, 0) }
 }
 
 pub fn whole(text: view str) -> nt.css.Span { nt.css.Span { start: 0, end: text.len().to_u32() } }
 
-/// The rules of the sheets that apply but match no element.
-pub struct Found {
-    pub faces: Vec<nt.text.FaceRule>
-    /// Each `@property`, as a sheet and a rule.
-    pub properties: Vec<(u32, u32)>
-    pub tries: Vec<TryRule>
-}
-
 /// Adds a sheet after the ones it imports.
 pub fn add_sheet(
-    mut b: RulesBuilder, mut f: Features, mut found: Found, sheets: Vec<Loaded>, at: u64, within: u16, media: nt.css.Media
+    mut b: RulesBuilder, mut f: Features, sheets: Vec<Loaded>, at: u64, within: u16, media: nt.css.Media
     mut names: nt.base.Atoms, depth: u32
 ) {
     let l = sheets[at]
@@ -668,29 +874,12 @@ pub fn add_sheet(
                 .Named(name) => b.layer(within, name)
             }
             if depth >= MAX_IMPORTS || !nt.css.media_matches(sheet.text, x.media, media) { continue }
-            if !x.supports.is_empty() && !(nt.css.supports_condition(sheet.text, x.supports) ?? false) { continue }
-            if find_import(sheets, l.url, x.url) is .Some(k) { add_sheet(mut b, mut f, mut found, sheets, k, layer, media, mut names, depth + 1) }
+            if !x.supports.is_empty() && !(nt.css.import_supports(sheet.text, x.supports) ?? false) { continue }
+            if find_import(sheets, l.url, x.url) is .Some(k) { add_sheet(mut b, mut f, sheets, k, layer, media, mut names, depth + 1) }
         } else { break }
     }
     f.add(sheet)
-    collect_frames(mut b.keyframes, sheet, at.to_u32(), { i => holds(sheet, i, media) })
     b.add(sheet, at.to_u32(), within, mut names, { i => holds(sheet, i, media) })
-    // Cascade layers do not reorder these yet.
-    for i in 0..sheet.rules.len() {
-        let kind = sheet.rules[i].kind
-        if !(kind is .FontFace | .Property | .PositionTry) { continue }
-        let applies = true
-        let up = sheet.rules[i].parent
-        while up != nt.css.NO_RULE && applies {
-            applies = holds(sheet, up, media)
-            up = sheet.rules[up.to_u64()].parent
-        }
-        if applies && kind == .PositionTry {
-            let name = std.text.trim(sheet.slice(sheet.rules[i].prelude))
-            found.tries.push(TryRule { name: "${name}", sheet: at.to_u32(), rule: i.to_u32() })
-        } else if applies && kind == .Property { found.properties.push((at.to_u32(), i.to_u32())) }
-        else if applies && font_face(sheet, i.to_u32(), l.url) is .Some(face) { found.faces.push(move face) }
-    }
 }
 
 /// Whether some sheet has an `@font-face` rule, whatever its conditions say.
@@ -721,6 +910,21 @@ pub fn Engine.inline_block(mut e: Engine, text: view str, mut names: nt.base.Ato
     at
 }
 
+/// The block for declarations that a script has set, or read.
+pub fn Engine.set_block(mut e: Engine, all: [Property], names: nt.base.Atoms) -> u32 {
+    if all.len() == 0 { return 0 }
+    let key = all.to_vec()
+    if e.sets.find(key) is .Some(row) { return e.set_blocks[row.to_u64()] }
+    let b = Block.new()
+    b.base = e.base.clone()
+    b.is_set = true
+    b.add_set(all, names, mut e.texts, e.base)
+    let _row = e.sets.put(move key)
+    let at = e.push_block(move b)
+    e.set_blocks.push(at)
+    at
+}
+
 /// The block for attribute hints, as [[push_hints]] writes them.
 pub fn Engine.hint_block(mut e: Engine, text: view str, mut names: nt.base.Atoms) -> u32 {
     if e.hints.find(text) is .Some(row) { return e.hint_blocks[row.to_u64()] }
@@ -732,9 +936,14 @@ pub fn Engine.hint_block(mut e: Engine, text: view str, mut names: nt.base.Atoms
 
 pub fn Engine.add_block(mut e: Engine, text: view str, mut names: nt.base.Atoms, internal: bool) -> u32 {
     let parsed = nt.css.Block.parse(mut names, text.to_owned())
+    e.look_for_base(parsed.text, parsed.decls)
     let b = Block.new()
     b.base = e.base.clone()
     b.add(parsed.text, parsed.decls, mut e.texts, e.quirks, internal, e.base, mut e.parsed)
+    e.push_block(move b)
+}
+
+priv fn Engine.push_block(mut e: Engine, move b: Block) -> u32 {
     if b.inherits { e.inherits = true }
     if b.uses_attr { e.uses_attr = true }
     if b.uses_container_units { e.uses_container_units = true }

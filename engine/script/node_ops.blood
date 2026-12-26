@@ -57,26 +57,15 @@ pub fn node_type(kind: nt.dom.Kind) -> u32 {
 }
 
 /// `Node.nodeName`: a tag in capitals for HTML elements.
-/// Whether the node hangs in a document that a script made. Template contents hang nowhere.
-priv fn in_other_document(p: nt.page.Page, n: nt.base.NodeId) -> bool {
-    let top = root_of(p, n)
-    while p.doc.kind(top) == .ShadowRoot { top = root_of(p, p.doc.host(top)) }
-    top != nt.dom.ROOT && p.doc.kind(top) == .Document
-}
-
-priv fn in_xml(p: nt.page.Page, n: nt.base.NodeId) -> bool {
-    p.doc.node(n).flags & nt.dom.CONNECTED == 0 && is_xml(p, document_of(p, n))
-}
-
 pub fn node_name(p: nt.page.Page, n: nt.base.NodeId) -> str {
     let node = p.doc.node(n)
     match node.kind {
-        .Element => if node.ns == .Html && !in_xml(p, n) {
-            let own = p.names.text(node.name).to_owned()
-            std.text.ascii_upper_str(own)
-        } else { p.names.text(node.name).to_owned() }
+        .Element => {
+            let own = p.doc.qualified(p.names, n)
+            if node.ns == .Html && !p.doc.is_xml(n) { std.text.ascii_upper_str(own) } else { own }
+        }
         .Doctype | .Instruction => p.names.text(node.name).to_owned()
-        .Text => "#text"
+        .Text => if node.flags & nt.dom.CDATA != 0 { "#cdata-section" } else { "#text" }
         .Comment => "#comment"
         .Document => "#document"
         .Fragment | .ShadowRoot => "#document-fragment"
@@ -94,61 +83,84 @@ pub fn set_text_content(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, value: 
     if kind != .Element && kind != .Fragment && kind != .ShadowRoot { return }
     // Blink keeps the text node when it is the only child and already says this.
     let first = p.doc.node(n).first
-    // Not while somebody observes mutations, who is to hear of it.
-    if !p.is_observed() && !first.is_none() && p.doc.node(first).next.is_none() && p.doc.kind(first) == .Text && p.doc.text(first) == value && value.len() > 0 { return }
+    if !first.is_none() && p.doc.node(first).next.is_none() && is_plain_text(p.doc, first) && p.doc.text(first) == value && value.len() > 0 && !p.is_observed() { return }
     remove_children(mut p, c, n)
     if value.len() == 0 { return }
     let made = new_text(mut p, value.to_owned())
     if made.is_none() { throw_full() } else { place(mut p, n, made, nt.base.NodeId.none()) }
 }
 
-/// Joins each run of text nodes into its first one, and drops empty ones. Text above goes before text that
-/// follows, as in Blink's Node::normalize.
+/// The node after `n` when children come before their parent, up to `top` itself.
+priv fn next_up(d: nt.dom.Doc, n: nt.base.NodeId) -> nt.base.NodeId {
+    let at = d.node(n).next
+    if at.is_none() { return d.node(n).parent }
+    while !d.node(at).first.is_none() { at = d.node(at).first }
+    at
+}
+
+priv fn is_plain_text(d: nt.dom.Doc, n: nt.base.NodeId) -> bool { d.kind(n) == .Text && d.node(n).flags & nt.dom.CDATA == 0 }
+
+/// Node::normalize and Text::MergeNextSiblingNodes. An observer sees every step.
 priv fn normalize(mut p: nt.page.Page, c: Call, top: nt.base.NodeId) needs { Js } {
-    let at = p.doc.next_in(top, top)
-    while !at.is_none() {
-        let next = p.doc.next_in(at, top)
-        if p.doc.kind(at) == .Text {
-            if p.doc.text(at).len() == 0 {
-                take_out(mut p, c, at)
-                at = next
-                continue
-            }
-            let more = p.doc.node(at).next
-            if !more.is_none() && p.doc.kind(more) == .Text {
-                let joined = p.doc.text(at).to_owned()
-                let is_open = false
-                while !more.is_none() && p.doc.kind(more) == .Text {
-                    let after = p.doc.node(more).next
-                    if p.doc.text(more).len() > 0 {
-                        p.doc.ranges_joined(at, utf16_len(joined).to_u32(), more)
-                        joined.push(p.doc.text(more))
-                        is_open = true
-                        // An observer hears of each step.
-                        if p.is_observed() {
-                            p.doc.edit_text(at, joined.clone(), std.u32.MAX, 0, 0)
-                            is_open = false
-                        }
-                    }
-                    take_out(mut p, c, more)
-                    more = after
-                }
-                if is_open { p.doc.edit_text(at, move joined, std.u32.MAX, 0, 0) }
-                next = p.doc.next_in(at, top)
-            }
+    let at = top
+    while !p.doc.node(at).first.is_none() { at = p.doc.node(at).first }
+    while !at.is_none() && at != top {
+        if !is_plain_text(p.doc, at) {
+            at = next_up(p.doc, at)
+            continue
         }
-        at = next
+        if p.doc.text(at).len() == 0 {
+            let gone = at
+            at = next_up(p.doc, at)
+            take_out(mut p, c, gone)
+            continue
+        }
+        merge_next(mut p, c, at)
+        at = next_up(p.doc, at)
     }
+}
+
+/// Takes the text of the siblings after `n` into it.
+priv fn merge_next(mut p: nt.page.Page, c: Call, n: nt.base.NodeId) needs { Js } {
+    let joined = ""
+    let len: u32 = 0
+    let is_changed = false
+    loop {
+        let more = p.doc.node(n).next
+        if !is_plain_text(p.doc, more) { break }
+        if p.doc.text(more).len() > 0 {
+            if len == 0 {
+                joined = p.doc.text(n).to_owned()
+                len = utf16_len(joined).to_u32()
+            }
+            p.doc.ranges_joined(n, len, more)
+            joined.push(p.doc.text(more))
+            len += utf16_len(p.doc.text(more)).to_u32()
+            is_changed = true
+            // Without an observer once at the end is enough, however many there are.
+            if p.is_observed() { p.doc.edit_text(n, joined.clone(), std.u32.MAX, 0, 0) }
+        }
+        take_out(mut p, c, more)
+        p.end_records()
+    }
+    if is_changed && !p.is_observed() { p.doc.edit_text(n, move joined, std.u32.MAX, 0, 0) }
 }
 
 priv fn is_equal_one(p: nt.page.Page, a: nt.base.NodeId, b: nt.base.NodeId) -> bool {
     let x = p.doc.node(a)
     let y = p.doc.node(b)
     if x.kind != y.kind || x.name != y.name || x.ns != y.ns || p.doc.text(a) != p.doc.text(b) { return false }
+    if (x.flags ^ y.flags) & nt.dom.CDATA != 0 || p.doc.spelling(a) != p.doc.spelling(b) { return false }
+    if x.kind == .Doctype && (p.doc.public_id(a) != p.doc.public_id(b) || p.doc.system_id(a) != p.doc.system_id(b)) { return false }
     if p.doc.attrs(a).len() != p.doc.attrs(b).len() { return false }
     for i in 0..p.doc.attrs(a).len() {
         let same = false
-        if p.doc.attr(b, p.doc.attrs(a)[i].name) is .Some(v) { same = v == p.doc.attrs(a)[i].value }
+        let name = p.doc.attrs(a)[i].name
+        if p.doc.has_spaced() {
+            let parts = nt.dom.attr_name(x.ns, p.names.text(name))
+            name = p.doc.attr_in(p.names, b, parts.uri, parts.local)
+        }
+        if p.doc.attr(b, name) is .Some(v) { same = v == p.doc.attrs(a)[i].value }
         if !same { return false }
     }
     true
@@ -196,28 +208,23 @@ priv fn place_beside(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Arg
     if parent.is_none() { return }
     let .Some(nodes) = nodes_from(mut p, args, text) else { return }
     if c.op == BEFORE {
-        let _ = place_all(mut p, c, parent, nodes, n, nt.base.NodeId.none())
+        let _ = place_all(mut p, parent, nodes, n, nt.base.NodeId.none())
         return
     }
     let next = p.doc.node(n).next
     if c.op == AFTER {
-        let _ = place_all(mut p, c, parent, nodes, next, nt.base.NodeId.none())
+        let _ = place_all(mut p, parent, nodes, next, nt.base.NodeId.none())
         return
     }
     while !next.is_none() && nodes.contains(next) { next = p.doc.node(next).next }
-    let _ = place_all(mut p, c, parent, nodes, next, n)
+    if place_all(mut p, parent, nodes, next, n) && !nodes.contains(n) { take_out(mut p, c, n) }
 }
 
 priv fn insert_child(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Arg]) needs { Js } {
     let child = arg_node(p, arg(args, 0))
     let before = if c.op == INSERT_BEFORE { arg_node(p, arg(args, 1)) } else { nt.base.NodeId.none() }
     if !can_insert(p, n, child, before, nt.base.NodeId.none()) { return }
-    // In front of itself: Blink takes it out and puts it back.
-    if before == child {
-        before = p.doc.node(child).next
-        p.doc.detach(child)
-    }
-    place(mut p, n, child, before)
+    if before != child { place(mut p, n, child, before) }
     Js.ret_value(arg_value(args, 0))
 }
 
@@ -227,28 +234,29 @@ priv fn arg_value(args: [Arg], i: u64) -> Value { Value { raw: arg(args, i).hand
 priv fn replace_child(mut p: nt.page.Page, c: Call, n: nt.base.NodeId, args: [Arg]) needs { Js } {
     let child = arg_node(p, arg(args, 0))
     let old = arg_node(p, arg(args, 1))
-    if !can_insert(p, n, child, nt.base.NodeId.none(), old) { return }
+    if !can_insert(p, n, child, old, old) { return }
     if old.is_none() || p.doc.node(old).parent != n {
         Js.throw_dom("NotFoundError", "The node to be replaced is not a child of this node.")
         return
     }
     let next = p.doc.node(old).next
     if next == child { next = p.doc.node(child).next }
-    if p.doc.kind(child) != .Fragment { p.doc.detach(child) }
-    if child != old { take_out_replaced(mut p, c, old) }
-    place(mut p, n, child, next)
+    if p.is_observed() && p.doc.node(child).parent == n {
+        // Blink takes the new child out before it starts the record of the replacement.
+        p.doc.detach(child)
+        p.end_records()
+    }
+    if child != old { take_out(mut p, c, old) }
+    if child != old || p.doc.node(child).parent.is_none() { place(mut p, n, child, next) }
     Js.ret_value(arg_value(args, 1))
 }
 
 priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) needs { Js } {
     let n = arg_node(p, c.this)
-    if n.is_none() {
-        Js.throw_type("Illegal invocation")
-        return
-    }
+    if n.is_none() { return attr_as_node(mut p, c, args, text) }
     let node = p.doc.node(n)
     match c.op & ~SETS {
-        NODE_TYPE => Js.ret_number(node_type(node.kind).to_f64())
+        NODE_TYPE => Js.ret_number(if node.flags & nt.dom.CDATA != 0 && node.kind == .Text { 4.0 } else { node_type(node.kind).to_f64() })
         NODE_NAME => Js.ret_text(node_name(p, n))
         NODE_VALUE => {
             let is_text = node.kind is .Text | .Comment | .Instruction
@@ -276,9 +284,9 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         PREVIOUS_SIBLING => ret_node(mut p, c, node.prev)
         NEXT_SIBLING => ret_node(mut p, c, node.next)
         CHILD_NODES => ret_live(p, c, n, .ChildNodes)
-        OWNER_DOCUMENT => ret_node(mut p, c, if node.kind == .Document { nt.base.NodeId.none() } else { document_of(p, n) })
-        IS_CONNECTED => Js.ret_bool(node.flags & nt.dom.CONNECTED != 0 || in_other_document(p, n))
-        BASE_URI => Js.ret_text(p.base_url.href())
+        OWNER_DOCUMENT => ret_node(mut p, c, if node.kind == .Document { nt.base.NodeId.none() } else { p.doc.owner(n) })
+        IS_CONNECTED => Js.ret_bool(node.flags & nt.dom.CONNECTED != 0 || p.doc.has_documents() && p.doc.kind(p.doc.group_root(n)) == .Document)
+        BASE_URI => Js.ret_text(base_of(p, p.doc.owner(n)))
         APPEND_CHILD | INSERT_BEFORE => insert_child(mut p, c, n, args)
         REMOVE_CHILD => {
             let child = arg_node(p, arg(args, 0))
@@ -296,19 +304,20 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         }
         HAS_CHILD_NODES => Js.ret_bool(!node.first.is_none())
         CLONE_NODE => {
-            if node.kind == .Document || node.kind == .ShadowRoot {
-                Js.throw_dom("NotSupportedError", "This node can't be cloned.")
-                return
-            }
+            if node.kind == .ShadowRoot { return Js.throw_dom("NotSupportedError", "ShadowRoot nodes are not clonable.") }
+            if node.kind == .Document { return ret_new(mut p, c, clone_document(mut p, n, arg_bool(args, 0))) }
             let made = clone_tree(mut p, n, arg_bool(args, 0))
             if made.is_none() { return throw_full() }
-            upgrade_copy(mut p, n, made)
+            p.doc.set_owner(made, p.doc.owner(n))
+            if !p.doc.is_inert(n) { upgrade_copy(mut p, n, made) }
             ret_node(mut p, c, made)
         }
         GET_ROOT_NODE => ret_node(mut p, c, root_of(p, n))
-        COMPARE_POSITION => Js.ret_number(position(p, n, arg_node(p, arg(args, 0))).to_f64())
+        COMPARE_POSITION => if arg(args, 0).kind == OBJECT { Js.ret_number(attr_position(p, c, c.this, arg(args, 0)).to_f64()) } else { Js.ret_number(position(p, n, arg_node(p, arg(args, 0))).to_f64()) }
         IS_EQUAL_NODE => {
             let other = arg_node(p, arg(args, 0))
+            p.sync_styles_in(n)
+            if !other.is_none() { p.sync_styles_in(other) }
             Js.ret_bool(!other.is_none() && is_equal(p, n, other))
         }
         IS_SAME_NODE => Js.ret_bool(arg_node(p, arg(args, 0)) == n)
@@ -328,17 +337,15 @@ priv fn node_call(mut p: nt.page.Page, c: Call, args: [Arg], text: view str) nee
         APPEND | PREPEND => {
             let .Some(nodes) = nodes_from(mut p, args, text) else { return }
             let before = if c.op == PREPEND { p.doc.node(n).first } else { nt.base.NodeId.none() }
-            let _ = place_all(mut p, c, n, nodes, before, nt.base.NodeId.none())
+            let _ = place_all(mut p, n, nodes, before, nt.base.NodeId.none())
         }
         REPLACE_CHILDREN => {
             let .Some(nodes) = nodes_from(mut p, args, text) else { return }
             for i in 0..nodes.len() {
-                if !can_insert(p, n, nodes[i], nt.base.NodeId.none(), element_child(p, n, true)) { return }
+                if !can_insert_all(p, n, nodes[i]) { return }
             }
-            // One node that is a child already goes together with the others.
-            if p.is_observed() && !(nodes.len() == 1 && p.doc.node(nodes[0]).parent == n) { lift_nodes(mut p, nodes) }
             remove_children(mut p, c, n)
-            let _ = place_all(mut p, c, n, nodes, nt.base.NodeId.none(), nt.base.NodeId.none())
+            let _ = place_all(mut p, n, nodes, nt.base.NodeId.none(), nt.base.NodeId.none())
         }
         BEFORE | AFTER | REPLACE_WITH => place_beside(mut p, c, n, args, text)
         REMOVE => take_out(mut p, c, n)

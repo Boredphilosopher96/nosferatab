@@ -159,7 +159,7 @@ kw_at.append(len(kws))
 # The grammar, compiled to words that engine/css/grammar.blood interprets. A node is an operation
 # number followed by its operands; children are given by their position in the array.
 TYPES = """length lengthq lp lpq lpu lpn ln pct num np int alpha ap angle angle0 time resolution flex ratio
-weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize""".split()
+weight color colorq url string ident dashed family tag counter names display any lpanchor lpsize palette""".split()
 KWS, TYPE, SEQ, ALT, ANY, ALL, OPT, REP, REPC, FUNC, EMIT, SKIP, SLASH, SKIP_COMMA, PUT_COMMA, COMMA, WRITTEN = range(1, 18)
 code, nodes = [0], {}
 
@@ -262,13 +262,32 @@ for line in pathlib.Path("tools/css-grammar.txt").read_text().splitlines():
         for n in left.split(", "):
             if n not in ident: raise SystemExit(f"grammar: no property {n!r}")
             grammar[ident[n]] = SHORT[right] if right[0] == "!" else Grammar(right, rules).whole()
-named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track", "image", "transform-fn")}
+named = {n: Grammar(rules[n], rules).whole() for n in ("color-fn", "bg-position", "bg-size", "tracks", "lines", "track", "image", "transform-fn", "palette")}
 grammar_at = [0, 0]
 for n in names:
     i = ident[n]
     if i not in grammar and n not in short and kw_at[i] == kw_at[i + 1] and not n.startswith("-internal-visited"):
         print("no grammar for", n)
     grammar_at.append(grammar.get(i, 0))
+
+
+def lows(n):
+    """The limits of the numbers under a node, whose sign the parser can't check when they are math."""
+    op, kids = code[n], []
+    if op == TYPE:
+        name = TYPES[code[n + 1]]
+        if name == "weight": return {2}
+        return {code[n + 2]} if TYPES.index(name) < TYPES.index("weight") and name not in ("alpha", "ratio") else set()
+    if op in (SEQ, ALT, ANY, ALL, WRITTEN): kids = code[n + 2:n + 2 + code[n + 1]]
+    elif op == OPT: kids = [code[n + 1]]
+    elif op in (REP, REPC): kids = [code[n + 3]]
+    elif op == FUNC: kids = [code[n + 2]]
+    return set().union(*map(lows, kids))
+
+
+limits = {n: lows(at) for n, at in grammar.items() if at > 3}
+at_least_0 = sorted(n for n, k in limits.items() if k and 0 not in k and k != {2})
+at_least_1 = sorted(n for n, k in limits.items() if k == {2})
 
 light, dark = [0] * (len(keywords) + 1), []
 for line in pathlib.Path("tools/css-colors.txt").read_text().splitlines():
@@ -321,5 +340,7 @@ out += array("Their dark values.", "DARK_COLORS", "u32", [f"0x{c:08x}" for _, c 
 out += array("The compiled grammar of tools/css-grammar.txt.", "GRAMMAR", "u16", nums(code))
 out += array("Where each property's grammar starts. For a shorthand, 1 is `!sides`, 2 `!pair`, 3 `!any`.",
              "GRAMMAR_AT", "u16", nums(grammar_at))
+out += array("Properties whose numbers are never negative, ascending. `calc()` is held to that too.", "AT_LEAST_0", "u16", nums(at_least_0))
+out += array("Those whose numbers are 1 or more.", "AT_LEAST_1", "u16", nums(at_least_1))
 (OUT / "prop_table.blood").write_text("\n".join(out).rstrip() + "\n")
 print(len(code), "grammar words,", len(names), "properties,", len(aliases), "aliases,", len(keywords), "keywords")

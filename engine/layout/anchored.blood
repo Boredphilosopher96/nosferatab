@@ -20,6 +20,8 @@ priv struct Anchor {
     corners: [f64; 8]
     /// How far scroll containers around it have moved it to the left and up, less what sticky boxes moved it back.
     moved: (f64, f64)
+    /// The part of it that sticky boxes make.
+    by_sticky: (f64, f64)
     /// Left, top, right and bottom of what the boxes around it show of it, where it is after all scrolling.
     shown: [f64; 4]
     is_unseen: bool
@@ -73,6 +75,33 @@ priv fn tree_order(boxes: Boxes) -> Vec<u32> {
     out
 }
 
+/// The same with the items of flex containers and grids by `order`, as they are painted. An item out of
+/// the flow counts as 0. OrderLessThan in Blink's paint_layer_stacking_node.cc.
+priv fn painted_order(boxes: Boxes, styles: nt.style.Styles) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(boxes.rows.len(), 0)
+    let open: Vec<BoxId> = [VIEWPORT_BOX]
+    let count: u32 = 0
+    let items: Vec<(i32, BoxId)> = []
+    while !open.is_empty() {
+        let at = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        count += 1
+        out[at.at()] = count
+        let row = boxes.get(at)
+        let is_mixed = row.kind == .Block && styles.box_of(row.style).holds_items()
+        items.clear()
+        let c = row.first
+        while !c.is_none() {
+            let kid = boxes.get(c)
+            items.push((if !is_mixed || kid.has(ANONYMOUS | OUT_OF_FLOW) { 0 } else { styles.flex_of(kid.style).order }, c))
+            c = kid.next
+        }
+        if is_mixed { items.sort_by({ (a: (i32, BoxId), b: (i32, BoxId)) -> Ordering => a.0.cmp(b.0) }) }
+        for i in 0..items.len() { open.push(items[items.len() - 1 - i].1) }
+    }
+    out
+}
+
 /// How far one node's content or, for a sticky box, the box itself was moved.
 @derive(Copy, Eq, Show)
 pub struct Move { pub node: nt.base.NodeId, pub x: nt.base.Lu, pub y: nt.base.Lu }
@@ -105,6 +134,9 @@ priv struct AnchoredRow {
     /// last while it fits, but what a layout chose counts only from the end of the frame.
     last: Option<u8>
     chosen: Option<u8>
+    /// The one in this layout, whether it fits or not, and the direction of the containing block.
+    used: u8
+    rtl: bool
     fallbacks: Option<nt.css.Value>
 }
 
@@ -120,6 +152,12 @@ pub struct Held {
     pub is_hidden: bool
     /// It has a default anchor, and hides boxes that have theirs in it when it is hidden itself.
     pub is_linked: bool
+    /// It goes with an anchor that scrolling the page moves, though it may be fixed.
+    pub is_carried: bool
+    /// How far it went with a sticky anchor, which doesn't count for what can be scrolled to.
+    pub carried: nt.base.Point
+    /// The element of its default anchor.
+    pub anchor: nt.base.NodeId = nt.base.NodeId.none()
 }
 
 @derive(Copy, Eq, Show)
@@ -143,14 +181,52 @@ fn Kept.forget_anchored(mut k: Kept) {
     for r in k.work.anchored { if r.box.at() < k.boxes.rows.len() { k.boxes.rows[r.box.at()].style = r.base } }
 }
 
-/// Forgets elements that joined the document: they may have got the id of another.
+/// Forgets elements that joined the document: they may have got the id of another. Boxes with a fallback
+/// from a `@position-try` rule that changed choose again.
 fn Kept.follow_anchored(mut k: Kept, touched: nt.style.Touched) {
-    if k.work.anchored.is_empty() || touched.inserted.is_empty() { return }
+    if k.work.anchored.is_empty() { return }
+    if !touched.tries.is_empty() {
+        for r in mut k.work.anchored { if r.fallbacks is .Some(v) && names_one(v, touched.tries) { r.last = .None } }
+    }
+    if touched.inserted.is_empty() { return }
     k.work.anchored.retain({ r => !touched.inserted.contains(r.node) })
+}
+
+priv fn names_one(v: nt.css.Value, names: [str]) -> bool {
+    match v {
+        .Ident(name) => {
+            for n in names { if n == name { return true } }
+            false
+        }
+        .List { items, .. } => {
+            for i in items { if names_one(i, names) { return true } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// The end of a frame: the fallbacks in use are the ones to keep.
 pub fn Kept.keep_fallbacks(mut k: Kept) { for r in mut k.work.anchored { r.last = r.chosen } }
+
+/// The fallbacks that `anchored()` queries can ask for, by node.
+pub fn Kept.fallbacks_in_use(k: Kept, styles: nt.style.Styles) -> Vec<nt.style.FallbackInUse> {
+    let out: Vec<nt.style.FallbackInUse> = []
+    for r in k.work.anchored {
+        if r.used == 0 || r.pseudo != .None || !styles.tells_fallback(r.base) { continue }
+        let places = styles.anchored_of(r.base).places.view_of()
+        let i = r.used.to_u64() - 1
+        if i >= places.len() { continue }
+        let value: Option<nt.css.Value> = match r.fallbacks {
+            .Some(.List { sep: .Comma, items }) => .Some(items[places[i].to_u64()].clone())
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        }
+        if value is .Some(v) { out.push(nt.style.FallbackInUse { node: r.node, value: v.clone(), container_rtl: r.rtl, own_rtl: styles.text_of(r.base).rtl }) }
+    }
+    out.sort_by(|a, b| a.node.raw.cmp(b.node.raw))
+    out
+}
 
 /// Tells the next layout what is scrolled how far. Answers whether that changes the last one.
 pub fn Kept.set_moves(mut k: Kept, tree: Tree, move scrolled: Vec<Move>) -> bool {
@@ -216,7 +292,7 @@ fn Walk.note_anchor(mut s: Walk, input: Input, box: BoxId, size: nt.base.Size, a
     s.anchors.of_box[box.at()] = id + 1
     let none = BoxId.none()
     let order = s.anchors.order[box.at()]
-    s.anchors.spots.push(Anchor { box, corners: c, moved: (0.0, 0.0), shown: [c[0], c[1], c[4], c[5]], is_unseen: false, scroll_x: none, scroll_y: none, is_fixed: false })
+    s.anchors.spots.push(Anchor { box, corners: c, moved: (0.0, 0.0), by_sticky: (0.0, 0.0), shown: [c[0], c[1], c[4], c[5]], is_unseen: false, scroll_x: none, scroll_y: none, is_fixed: false })
     let row = input.boxes.get(box)
     let .Some(v) = nt.style.rare_value(input.styles, row.style, nt.css.prop.ANCHOR_NAME) else { return }
     for name in nt.style.names_in(v) {
@@ -260,12 +336,12 @@ fn Walk.leave_box(mut s: Walk, w: Work, input: Input, item: Item, at: nt.base.Po
     let b = input.styles.box_of(row.style)
     if is_inside && item.box != s.anchors.taken && row.kind == .Block {
         let is_scroller = clips(b)
-        let hides = contains_paint(input.styles, row.style)
+        let hides = input.styles.box_containment(row.style) & nt.style.CONTAINS_PAINT != 0
         let x_clips = hides || b.overflow_x != .Visible
         let y_clips = hides || b.overflow_y != .Visible
         if is_scroller || x_clips || y_clips {
             let (dx, dy) = if is_scroller { move_of(w.moves.scrolled, row.node) } else { (0.0f64, 0.0f64) }
-            let e = borders_of(input, row.style)
+            let e = rim_of(input, row.style)
             let left = as_px(at.x) + as_px(e.left)
             let top = as_px(at.y) + as_px(e.top)
             let right = left + as_px(at_least_zero(item.size.w.sub(across(e))))
@@ -314,6 +390,8 @@ fn Walk.leave_box(mut s: Walk, w: Work, input: Input, item: Item, at: nt.base.Po
             let o = matrix.point(0.0, 0.0)
             let to = matrix.point(p.moved.0, p.moved.1)
             p.moved = (to.0 - o.0, to.1 - o.1)
+            let stuck = matrix.point(p.by_sticky.0, p.by_sticky.1)
+            p.by_sticky = (stuck.0 - o.0, stuck.1 - o.1)
             let v = [p.shown[0] - as_px(at.x), p.shown[1] - as_px(at.y), p.shown[2] - as_px(at.x), p.shown[3] - as_px(at.y)]
             let (a, c, d, e) = (matrix.point(v[0], v[1]), matrix.point(v[2], v[1]), matrix.point(v[2], v[3]), matrix.point(v[0], v[3]))
             let r = bounds_of([a.0, a.1, c.0, c.1, d.0, d.1, e.0, e.1])
@@ -333,6 +411,7 @@ fn Walk.leave_box(mut s: Walk, w: Work, input: Input, item: Item, at: nt.base.Po
         for i in from..now {
             let p = s.anchors.spots[i]
             p.moved = (p.moved.0 - by.0, p.moved.1 - by.1)
+            p.by_sticky = (p.by_sticky.0 - by.0, p.by_sticky.1 - by.1)
             p.shown = [p.shown[0] + dx, p.shown[1] + dy, p.shown[2] + dx, p.shown[3] + dy]
             s.anchors.spots[i] = p
         }
@@ -348,6 +427,8 @@ priv const MAX_LOOKS: u32 = 4096
 priv struct Setting {
     box: BoxId
     owner: Owner
+    /// The inline element that is the containing block, in `owner`, or none.
+    inline: BoxId
     /// The containing block of a box without a default anchor.
     c: Containing
     /// The same before a grid took its area out of it.
@@ -361,11 +442,34 @@ priv struct Setting {
     window: Option<(f64, f64)>
 }
 
+priv fn is_box_in(boxes: Boxes, box: BoxId, outer: BoxId) -> bool {
+    let at = boxes.get(box).parent
+    while !at.is_none() && at != outer { at = boxes.get(at).parent }
+    at == outer
+}
+
+/// Whether nothing that skips the anchor `box` lets `other` take part.
+priv fn shows_to(input: Input, box: BoxId, other: BoxId) -> bool {
+    if !input.styles.can_lock() { return true }
+    let at = input.boxes.get(box).parent
+    while !at.is_none() {
+        if input.styles.hides_content(input.boxes.get(at).style) {
+            let up = input.boxes.get(other).parent
+            while !up.is_none() && up != at { up = input.boxes.get(up).parent }
+            if up.is_none() { return false }
+        }
+        at = input.boxes.get(at).parent
+    }
+    true
+}
+
 /// PhysicalAnchorReference::AcceptableAnchor: anchors inside the containing block, and among those out of the
 /// flow in it only the ones that come before.
-fn Walk.accepts(s: Walk, g: Setting, spot: u32) -> bool {
+fn Walk.accepts(s: Walk, input: Input, g: Setting, spot: u32) -> bool {
     let box = s.anchors.spots[spot.to_u64()].box
-    spot >= g.owner.spots && box != g.box && (spot < g.owner.late || s.anchors.order[box.at()] < s.anchors.order[g.box.at()])
+    if !g.inline.is_none() && !is_box_in(input.boxes, box, g.inline) { return false }
+    // What is skipped is an anchor only for what is skipped along with it.
+    shows_to(input, box, g.box) && spot >= g.owner.spots && box != g.box && (spot < g.owner.late || s.anchors.order[box.at()] < s.anchors.order[g.box.at()])
 }
 
 fn Walk.find_named(s: Walk, input: Input, g: Setting, name: view str) -> Option<u32> {
@@ -378,7 +482,7 @@ fn Walk.find_named(s: Walk, input: Input, g: Setting, name: view str) -> Option<
     while i > 0 && looks < MAX_LOOKS {
         i -= 1
         looks += 1
-        if list[i].scope == scope && s.accepts(g, list[i].spot) { return .Some(list[i].spot) }
+        if list[i].scope == scope && s.accepts(input, g, list[i].spot) { return .Some(list[i].spot) }
     }
     .None
 }
@@ -394,7 +498,7 @@ fn Walk.find_default(s: Walk, input: Input, g: Setting, style: nt.base.StyleId) 
             let up = input.boxes.of(row.node)
             if up.is_none() || s.anchors.of_box[up.at()] == 0 { return .None }
             let spot = s.anchors.of_box[up.at()] - 1
-            if s.accepts(g, spot) { .Some(spot) } else { .None }
+            if s.accepts(input, g, spot) { .Some(spot) } else { .None }
         }
     }
 }
@@ -511,8 +615,8 @@ priv struct Attempt {
     zero_x: bool
     zero_y: bool
     default: Option<u32>
-    /// Some length follows the default anchor.
-    follows: bool
+    /// By axis, whether some length follows the default anchor.
+    follows: (bool, bool)
 }
 
 /// What an anchored box asks for by name and the anchor it gets.
@@ -578,8 +682,14 @@ priv fn attempt(
                 else { .Some(anchor_size_value(prop.raw, side, a)) }
         }
     })
-    let follows = anchor.is_some() && (area.is_some() || styles.asks_anchor_by(raw, .None))
-    for a in asked { if (a.follows.0 || a.follows.1) && styles.asks_anchor_by(raw, .Some("${a.name}")) { follows = true } }
+    // By axis, whether the box moves along with the default anchor.
+    let follows = (false, false)
+    if anchor.is_some() { follows = if area.is_some() { (true, true) } else { styles.asks_anchor_by(raw, .None) } }
+    for a in asked {
+        if !(a.follows.0 || a.follows.1) { continue }
+        let by = styles.asks_anchor_by(raw, .Some("${a.name}"))
+        follows = (follows.0 || a.follows.0 && by.0, follows.1 || a.follows.1 && by.1)
+    }
     if area is .Some((_, x, y)) {
         let inset = styles.surround_of(style).inset
         if is_normal(extra.x.how) {
@@ -597,12 +707,12 @@ priv fn attempt(
         if extra.x.by_anchor {
             extra.zero_x = true
             extra.center_x = .Some(a.x.sub(c.rect.x).add(rounded(as_px(a.w) * 0.5)))
-            follows = true
+            follows.0 = true
         }
         if extra.y.by_anchor {
             extra.zero_y = true
             extra.center_y = .Some(a.y.sub(c.rect.y).add(rounded(as_px(a.h) * 0.5)))
-            follows = true
+            follows.1 = true
         }
     }
     let l = c.limits
@@ -675,21 +785,32 @@ priv fn place_anchored(
     let keeps = if best.is_some() { Option.Some(chosen) } else { last }
     if known is .Some(k) {
         w.anchored[k].chosen = keeps
+        w.anchored[k].used = chosen
+        w.anchored[k].rtl = g.c.rtl
         w.anchored[k].last = last
         w.anchored[k].laid = laid
         if w.anchored[k].fallbacks != fallbacks { w.anchored[k].fallbacks = move fallbacks }
         s.used_rows[k] = true
     } else {
-        w.anchored.push(AnchoredRow { node: row.node, pseudo: row.pseudo, box: g.box, base, laid, last: .None, chosen: keeps, fallbacks: move fallbacks })
+        w.anchored.push(AnchoredRow { node: row.node, pseudo: row.pseudo, box: g.box, base, laid, last: .None, chosen: keeps, used: chosen, rtl: g.c.rtl, fallbacks: move fallbacks })
         s.used_rows.push(true)
     }
     let is_hidden = uses & nt.style.HIDES_OVERFLOW != 0 && overflows
     if uses & nt.style.NEEDS_VALID_ANCHOR != 0 && a.default.is_none() && refers_to_default(styles, a.style) { is_hidden = true }
-    if a.follows && a.default is .Some(d) && shows_with_anchor(styles, a.style) {
+    let follows = a.follows.0 || a.follows.1
+    if follows && a.default is .Some(d) && shows_with_anchor(styles, a.style) {
         let spot = s.anchors.spots[d.to_u64()]
         if spot.is_unseen || styles.text_of(boxes.get(spot.box).style).visibility != .Visible { is_hidden = true }
     }
+    let anchor = nt.base.NodeId.none()
+    if a.default is .Some(d) { anchor = boxes.get(s.anchors.spots[d.to_u64()].box).node }
     // NeedsAnchorPositionScrollData in Blink.
+    let is_carried = follows && a.default is .Some(d) && !s.anchors.spots[d.to_u64()].is_fixed
+    let carried = nt.base.Point { x: zero(), y: zero() }
+    if a.default is .Some(d) {
+        let (dx, dy) = s.anchors.spots[d.to_u64()].by_sticky
+        carried = nt.base.Point { x: nt.base.Lu.from_f64(if a.follows.0 { -dx } else { 0.0 }), y: nt.base.Lu.from_f64(if a.follows.1 { -dy } else { 0.0 }) }
+    }
     let is_linked = a.default.is_some() || styles.default_anchor(a.style) is .Named(_)
     if g.window.is_some() && !s.anchors.spots.is_empty() { s.follows = true }
     let around_ = nt.base.Rect { x: zero().sub(a.done.at.x), y: zero().sub(a.done.at.y), w: a.rect.w, h: a.rect.h }
@@ -697,12 +818,12 @@ priv fn place_anchored(
     let insets = a.done.insets
     if a.zero_x { insets = nt.style.Sides { left: zero(), right: zero(), ..insets } }
     if a.zero_y { insets = nt.style.Sides { top: zero(), bottom: zero(), ..insets } }
-    (a.done.result, nt.base.Point { x: a.rect.x.add(a.done.at.x), y: a.rect.y.add(a.done.at.y) }, Held { around: around_, insets, margins: a.done.margins, is_hidden, is_linked })
+    (a.done.result, nt.base.Point { x: a.rect.x.add(a.done.at.x), y: a.rect.y.add(a.done.at.y) }, Held { around: around_, insets, margins: a.done.margins, is_hidden, is_linked, is_carried, carried, anchor })
 }
 
 /// ReferencesDefaultAnchor in Blink: a style that counts on the default anchor.
 priv fn refers_to_default(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
-    styles.anchored_of(style).uses & (nt.style.USES_AREA | nt.style.USES_CENTER) != 0 || styles.asks_anchor_by(style, .None)
+    styles.anchored_of(style).uses & (nt.style.USES_AREA | nt.style.USES_CENTER) != 0 || styles.asks_default_anchor(style)
 }
 
 /// `anchors-visible`, which is where `position-visibility` starts.

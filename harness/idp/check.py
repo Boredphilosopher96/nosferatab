@@ -8,9 +8,9 @@ included. All accounts are made up. The vault is a folder below ./out with a key
 --ask also uses a password that a person has to allow. On macOS that opens a question on the screen, so it is
 for machines with nobody there. Other systems can't ask, and check it always.
 """
-import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, socket, struct, subprocess, sys, threading, time
+import base64, binascii, hashlib, hmac, json, os, pathlib, pty, re, select, shutil, signal, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 PASSWORD = "Correct-Horse/7 battery&staple"
 USER, CODE_KEY = "sam@acme.test", "JBSWY3DPEHPK3PXP"
@@ -22,7 +22,7 @@ failed = []
 
 
 def check(name, good, detail=""):
-    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"))
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else f": {detail}"), flush=True)
     if not good:
         failed.append(name)
 
@@ -58,6 +58,45 @@ $('form').onsubmit = async e => {
     $('#' + step).hidden = true; step = said.next; $('#' + step).hidden = false;
 };
 </script>"""
+
+# The same provider without a script, as most of them are. The last page is how SAML brings the answer to an app.
+PLAIN = """<!doctype html><title>Acme sign-in</title><p role=alert>ALERT</p>
+<form method=post action="PATH"><input type=hidden name=csrf value=c5rf>FIELDS<button name=go value=1>Continue</button></form>"""
+WHO = "<label>Email <input name=user autocomplete=username></label>"
+WORD = "<label>Password <input name=pass type=password></label>"
+CODE = "<label>Verification code <input name=code autocomplete=one-time-code></label>"
+CARRY = """<!doctype html><title>One moment</title><body onload="document.forms[0].submit()"><form method=post action="PLACE/acs">
+<input type=hidden name=SAMLResponse value="PHNhbWw+"><input type=hidden name=RelayState value="/"><noscript><button>Continue</button></noscript></form>"""
+
+
+def bare(method, path, query, form, raw):
+    to = query.get("to", [""])[0]
+    where = "?to=" + quote(to, safe="")
+    page = lambda at, fields, alert="": (PLAIN.replace("PATH", at + where).replace("FIELDS", fields).replace("ALERT", alert), {}, 200)
+    if method == "GET":
+        return {"/bare": page("/bare/in", WHO + WORD), "/bare/long": page("/bare/who", WHO), "/bare/code": page("/bare/code", CODE)}[path]
+    if form.get("csrf") != ["c5rf"]:
+        return "<p>stale", {}, 403
+    if path == "/bare/who":
+        return page("/bare/in", f'<input type=hidden name=user value="{form["user"][0]}">' + WORD)
+    if path == "/bare/in":
+        if form.get("user") == [USER] and form.get("pass") == [PASSWORD] and "refuse" not in to:
+            return "", {"Location": "/bare/code" + where}, 303
+        return page("/bare/in", WHO + WORD, "Wrong password.")
+    if path == "/bare/code" and form.get("code", [""])[0] in codes():
+        return CARRY.replace("PLACE", to), {}, 200
+    return "<p>no", {}, 403
+
+
+# Forms that somebody put into the provider's page.
+FORMS = {
+    "to a stranger": '<form method=post action="STRANGER/form"><input name=pass type=password><button>Go</button></form>',
+    "in an address": '<form action="/get"><input name=pass type=password><button>Go</button></form>',
+    "as plain text": '<form method=post action="/text" enctype="text/plain"><input name=pass type=password><button>Go</button></form>',
+    "twice": '<form method=post action="/twice"><input name=pass type=password><input type=hidden name=b><button onclick="form.b.value = form.pass.value">Go</button></form>',
+    "inside another text": '<form method=post action="/note"><input name=pass type=password><input type=hidden name=b><button onclick="form.b.value = `it is ${form.pass.value}`; form.pass.name = ``">Go</button></form>',
+    "past a redirect": '<form method=post action="/away"><input name=pass type=password><button>Go</button></form>',
+}
 
 # What a script would do that got into the provider's own page.
 STEAL = """<!doctype html><title>Acme sign-in</title><style>input,button{display:block;width:240px;height:24px}</style>
@@ -114,6 +153,10 @@ def provider(method, path, query, form, raw, cookie):
     to = query.get("to", [""])[0]
     if method == "GET" and path == "/sso":
         return ("", {"Location": to + "/back?ticket=1"}, 302) if "provider=1" in cookie and to else (FORM, {}, 200)
+    if path.startswith("/bare"):
+        return bare(method, path, query, form, raw)
+    if path == "/forms":
+        return "<!doctype html><title>forms</title>" + FORMS[query["kind"][0]].replace("STRANGER", stranger.url), {}, 200
     if path == "/who":
         return json.dumps({"next": "pass"} if form["who"] == [USER] else {"error": "Who?"}), {}, 200
     if path == "/pass":
@@ -157,9 +200,11 @@ def app(name):
     def answer(method, path, query, form, raw, cookie):
         if path == "/back":
             return "", {"Location": "/", "Set-Cookie": f"{name}=1; Path=/"}, 302
+        if path == "/acs" and form.get("SAMLResponse") == ["PHNhbWw+"]:
+            return "", {"Location": form["RelayState"][0], "Set-Cookie": f"{name}=1; Path=/"}, 303
         if f"{name}=1" in cookie:
             return f"<title>{name}</title><p>Hello Sam", {}, 200
-        return "", {"Location": f"{idp.url}/sso?to={quote(own[name].url, safe='')}"}, 302
+        return "", {"Location": f"{idp.url}{WAYS.get(name, '/sso')}?to={quote(own[name].url, safe='')}"}, 302
 
     return answer
 
@@ -167,7 +212,9 @@ def app(name):
 stranger = Site("localhost", lambda method, path, *_: (FORM if path == "/" else "{}", {"Access-Control-Allow-Origin": "*"}, 200))
 idp = Site("127.0.0.1", provider)
 own = {}
-for name in ("shop", "wiki"):
+# Apps whose way in has no script.
+WAYS = {"mail": "/bare", "chat": "/bare/long"}
+for name in ("shop", "wiki", *WAYS):
     own[name] = Site("localhost", app(name))
 notes = Site("localhost", lambda *_: (KEEPER, {}, 200))
 
@@ -185,11 +232,16 @@ outputs = []
 
 
 def in_terminal(args, answers):
+    """Runs a command that asks a person, and types the answers. Their terminal can deliver a question in
+    pieces, one of which may end like a question, so this waits for the whole of its last words."""
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(program, [program, *args], env)
-    said = b""
+    said, given, end = b"", 0, time.monotonic() + 30
     while True:
+        if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+            os.kill(pid, signal.SIGKILL)
+            sys.exit(f"nosferatab {args[0]} {args[1]} did not end within 30 s, after {given} answers. It said:\n{said.decode()}")
         try:
             more = os.read(fd, 4096)
         except OSError:
@@ -197,9 +249,9 @@ def in_terminal(args, answers):
         if not more:
             break
         said += more
-        if answers and said.rstrip().endswith(b":"):
-            os.write(fd, answers.pop(0).encode() + b"\n")
-            said += b"\n"
+        while given < len(answers) and said.count(b"(not shown):") > given:
+            os.write(fd, answers[given].encode() + b"\n")
+            given += 1
     outputs.append(said)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), said.decode()
 
@@ -261,6 +313,14 @@ class Driver:
         return r
 
 
+def give_up():
+    print("FAIL  no end after 5 minutes, see the last line above. The programs said:\n" + (root / "errors").read_bytes()[-2000:].decode(errors="replace"), flush=True)
+    os._exit(1)
+
+
+watch = threading.Timer(300, give_up)
+watch.daemon = True
+watch.start()
 code, said = in_terminal(["vault", "add", "okta", "--origin", idp.url, "--user", USER], [PASSWORD, CODE_KEY])
 check("the password is stored", code == 0, said)
 errors = open(root / "errors", "w+b")
@@ -304,6 +364,32 @@ d.go(idp.url + "/sso?refuse=1")
 r = d.sign_in()
 check("a refused password is not repeated, and the page's words come back", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
 check("it went out once here too", sum("pass=" in x for x in idp.seen) == 2, idp.seen)
+
+for name, words in (("mail", "a provider without scripts, and an app that gets the answer in a form (SAML)"), ("chat", "the same with a page for each answer")):
+    d.go(own[name].url + "/")
+    sent = len(idp.seen)
+    r = d.sign_in()
+    check(f"one call signs in through {words}", r.get("url") == own[name].url + "/" and r.get("title") == name and not r.get("stays"), (r, idp.seen[sent:]))
+    print(f"--    it took {r['ms']:.0f} ms")
+    check("the password went out once in it", sum("pass=" in x for x in idp.seen[sent:]) == 1, idp.seen[sent:])
+d.go(idp.url + "/bare?to=refuse")
+r = d.sign_in()
+check("a form that comes back with a complaint is not sent again", "refused" in r.get("error", "") and "Wrong password." in r["error"], r)
+got = {}
+for kind in FORMS:
+    d.go(idp.url + "/forms?kind=" + quote(kind))
+    strangers, ours = len(stranger.seen), len(idp.seen)
+    d.send("Nosferatab.fillSecret", secret="okta", selector="[type=password]")
+    d.value("document.querySelector('button').click()")
+    for _ in range(100):
+        if len(stranger.seen) + len(idp.seen) > strangers + ours:
+            break
+        time.sleep(0.005)
+    time.sleep(0.05)
+    got[kind] = "\n".join(stranger.seen[strangers:] + ["ours " + x for x in idp.seen[ours:]])
+said = "\n".join(stranger.seen)
+check("a form on the provider's page doesn't bring it to a stranger", "Correct" not in unquote(said) and "Nt1-" in got["to a stranger"], got)
+check("nor into an address, as text, twice or inside another", not any(got[k] for k in ("in an address", "as plain text", "twice", "inside another text")), got)
 
 d.go(stranger.url + "/")
 r = d.sign_in()
@@ -370,8 +456,17 @@ if sys.platform == "linux":
     keeper = int(subprocess.run(["pgrep", "-P", str(serving.pid)], capture_output=True, text=True).stdout.split()[0])
     check("it is not in the memory of the pages' process", not memory_of(serving.pid), memory_of(serving.pid))
     # Or the search above would prove nothing.
-    check("it isn't told to write down the keys of its connections", b"SSLKEYLOGFILE" not in open(f"/proc/{keeper}/environ", "rb").read())
-    check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
+    if os.geteuid() == 0:
+        check("it is in the keeper's, where the same search finds it", bool(memory_of(keeper)))
+        check("the keeper isn't told to write down the keys of its connections", b"SSLKEYLOGFILE" not in open(f"/proc/{keeper}/environ", "rb").read())
+    else:
+        check("the same search finds it in this one's", bool(memory_of(os.getpid())))
+        for part in ("mem", "environ"):
+            try:
+                open(f"/proc/{keeper}/{part}", "rb").close()
+                check(f"no other program of this user reads the keeper's {part}", False, "it could")
+            except PermissionError:
+                check(f"no other program of this user reads the keeper's {part}", True)
 check("the program ends well, and its keeper with it", end(serving, d))
 
 # An agent, which has only the tools of `nosferatab mcp`
@@ -394,9 +489,12 @@ class Agent:
     def ask(self, method, params):
         self.n += 1
         self.send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        late = threading.Timer(60, self.p.kill)
+        late.start()
         line = self.p.stdout.readline()
+        late.cancel()
         if not line:
-            sys.exit(f"nosferatab mcp ended during {method}, code {self.p.wait()}")
+            sys.exit(f"nosferatab mcp ended during {method}, or was ended after 60 s without an answer, code {self.p.wait()}. The last it said: {outputs[-1][-2000:]!r}")
         outputs.append(line)
         return json.loads(line).get("result") or {"content": [{"text": line.decode()}]}
 

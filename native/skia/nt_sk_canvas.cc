@@ -2,6 +2,7 @@
 // and Path. A command list holds the calls of one context in order: nt.canvas writes it.
 #include "nt_sk_canvas.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -34,15 +35,19 @@ namespace {
 // The numbers of engine/canvas/ops.blood.
 enum Op : uint32_t {
   kReset = 1, kSave, kRestore, kMatrix, kColor, kGradient, kPattern, kLine, kDash, kAlpha, kBlend, kShadow, kSmoothing,
-  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kOps
+  kClear, kFillRect, kStrokeRect, kFillPath, kStrokePath, kClip, kGlyphs, kImage, kPixels, kErase, kFilter, kOps
 };
 // Words of each operation. Those with an open end have at least this many.
-constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 5, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4};
+constexpr uint32_t kWords[kOps] = {0, 0, 0, 0, 6, 2, 8, 9, 4, 1, 1, 1, 7, 1, 4, 4, 4, 1, 0, 1, 3, 9, 4, 0, 0};
 constexpr bool open_ended(uint32_t op) {
-  return op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels;
+  return op == kGradient || op == kDash || op == kFillPath || op == kStrokePath || op == kClip || op == kGlyphs || op == kPixels || op == kFilter;
 }
 enum Verb : uint32_t { kMove, kLineTo, kQuad, kCubic, kClose, kRRect, kEllipse, kArcTo, kTransform, kConic, kVerbs };
 constexpr uint32_t kVerbWords[kVerbs] = {2, 2, 4, 6, 0, 12, 7, 5, 6, 5};
+
+// The parts of a filter, as nt.paint.canvas_filter writes them.
+enum Part : uint32_t { kMatrixPart, kBlurPart, kShadowPart, kSlopePart, kStepsPart, kFadePart, kParts };
+constexpr uint32_t kPartWords[kParts] = {20, 1, 4, 2, 2, 2};
 
 // In the order of nt.canvas.BLENDS.
 constexpr SkBlendMode kBlends[] = {
@@ -56,6 +61,20 @@ uint32_t word(const uint8_t *p, size_t i) { uint32_t v; memcpy(&v, p + i * 4, 4)
 float number(const uint8_t *p, size_t i) { float v; memcpy(&v, p + i * 4, 4); return v; }
 SkRect rect_at(const uint8_t *p, size_t i) { return SkRect::MakeXYWH(number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)); }
 SkColor4f color_at(const uint8_t *p, size_t i) { return {number(p, i), number(p, i + 1), number(p, i + 2), number(p, i + 3)}; }
+// R G B A, red the highest. Alpha is a byte here, while Blink keeps the 0.3 that a page wrote. A byte
+// stands for at most one number of two decimals, and pages write those far more often than others.
+SkColor4f plain_color(uint32_t rgba) {
+  static const auto *alphas = [] {
+    auto *t = new float[256];
+    for (int i = 0; i < 256; i++) {
+      double two = std::floor(i / 2.55 + 0.5) / 100;
+      t[i] = float(std::floor(two * 255 + 0.5) == i ? two : i / 255.0);
+    }
+    return t;
+  }();
+  auto part = [&](int shift) { return float(rgba >> shift & 255) / 255.f; };
+  return {part(24), part(16), part(8), alphas[rgba & 255]};
+}
 SkMatrix matrix_at(const uint8_t *p, size_t i) {  // a b c d e f
   return SkMatrix::MakeAll(number(p, i), number(p, i + 2), number(p, i + 4), number(p, i + 1), number(p, i + 3), number(p, i + 5), 0, 0, 1);
 }
@@ -75,6 +94,8 @@ struct State {
   SkColor4f shadow = SkColors::kTransparent;
   SkVector shadow_at = {0, 0};
   float shadow_sigma = 0;
+  bool filters = false;  // `filter` is null for one that does nothing, which is drawn in a layer all the same
+  sk_sp<SkImageFilter> filter;
   uint32_t smoothing = 1;  // 0 none, 1 low, 2 medium, 3 high
   bool shadows() const { return shadow.fA > 0 && (shadow_sigma > 0 || shadow_at.fX != 0 || shadow_at.fY != 0); }
 };
@@ -82,6 +103,7 @@ struct Canvas {
   std::recursive_mutex lock;  // a canvas can be drawn into itself
   sk_sp<SkSurface> surface;
   sk_sp<SkImage> now, pixels;  // dropped before drawing, or Skia would copy the pixels first
+  uint64_t used = 0;  // when `pixels` were asked for last
   sk_sp<SkImage> still;  // a copy, which has no surface
   bool opaque = false;
   std::vector<State> states{State{}};
@@ -116,6 +138,14 @@ bool path_is_sound(const uint8_t *p, size_t i, size_t n) {
   }
   return true;
 }
+bool filter_is_sound(const uint8_t *p, size_t n) {
+  for (size_t i = 0; i < n;) {
+    uint32_t part = word(p, i++);
+    if (part >= kParts || kPartWords[part] > n - i) return false;
+    i += kPartWords[part];
+  }
+  return true;
+}
 bool list_is_sound(const uint8_t *list, size_t words) {
   for (size_t at = 0; at < words;) {
     uint32_t head = word(list, at++), op = head & 0xff;
@@ -132,6 +162,7 @@ bool list_is_sound(const uint8_t *list, size_t words) {
       case kFillPath: case kClip: if (word(p, 0) > 1 || !path_is_sound(p, 1, n)) return false; break;
       case kStrokePath: if (!path_is_sound(p, 0, n)) return false; break;
       case kGlyphs: if ((n - kWords[op]) % 3) return false; break;
+      case kFilter: if (!filter_is_sound(p, n)) return false; break;
       case kPixels: {
         uint64_t w = word(p, 2), h = word(p, 3);
         if (w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h != n - 4) return false;
@@ -223,36 +254,13 @@ SkSamplingOptions sampling(uint32_t quality) {
     default: return SkSamplingOptions(SkCubicResampler::Mitchell());
   }
 }
-// How `drawImage` samples. Unlike images on a page, those on a canvas are not scaled down beforehand.
-class Resampler {
- public:
-  Resampler(SkImage &image, uint32_t quality, const SkMatrix &all) : image_(image), how_(sampling(quality)), blends_(quality != 0), old_(quality < 2) {
-    if (quality < 2) return;
-    float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
-    // The cubic filter is only for making images larger, and smaller copies only for making them smaller.
-    if (area < 1) how_ = sampling(2); else if (quality == 2 || all.getMinScale() <= 1) how_ = sampling(1);
-  }
-  void draw(SkCanvas &k, const SkRect &from, const SkRect &to, const SkPaint &paint) const {
-    SkMatrix local = SkMatrix::RectToRectOrIdentity(from, to), ctm = k.getTotalMatrix(), back;
-    SkIRect area = ctm.mapRect(to).roundOut();
-    SkPixmap px;
-    if (old_ && ctm.isScaleTranslate() && ctm.invert(&back) && image_.peekPixels(&px)) {
-      if (!area.intersect(k.getDeviceClipBounds())) return;
-      if (sk_sp<SkImage> ready = sampled(px, SkMatrix::Concat(ctm, local), area, {0, 0}, kTopLeft_SkEncodedOrigin, blends_, false)) {
-        back.preTranslate(float(area.left()), float(area.top()));
-        SkPaint p = paint;
-        p.setShader(ready->makeShader(SkSamplingOptions(SkFilterMode::kNearest), back));
-        return k.drawRect(to, p);
-      }
-    }
-    k.drawImageRect(&image_, from, to, how_, &paint, SkCanvas::kFast_SrcRectConstraint);
-  }
-
- private:
-  SkImage &image_;
-  SkSamplingOptions how_;
-  bool blends_, old_;
-};
+// How `drawImage` samples a canvas, or an image that it makes larger with the cubic filter. The cubic
+// filter is only for making images larger, and smaller copies only for making them smaller.
+SkSamplingOptions sampling_for(uint32_t quality, const SkMatrix &all) {
+  if (quality < 2) return sampling(quality);
+  float area = std::fabs(all.getScaleX() * all.getScaleY() - all.getSkewX() * all.getSkewY());
+  return sampling(area < 1 ? 2 : quality == 2 || all.getMinScale() <= 1 ? 1 : quality);
+}
 // which, kind, six numbers, then offset r g b a of every stop. Linear: x0 y0 x1 y1. Radial: x0 y0 r0
 // x1 y1 r1. Conic: angle, x, y.
 Style gradient_at(const uint8_t *p, size_t n) {
@@ -301,7 +309,8 @@ SkPaint paint_of(const State &s, const Style &style) {
   p.setAntiAlias(true);
   p.setDither(style.gradient);
   SkColor4f c = style.shader ? SkColors::kBlack : style.color;
-  c.fA *= s.alpha;
+  // As ScaleAlpha, in 8 bits.
+  if (s.alpha != 1) c.fA = std::floor(std::floor(c.fA * 255 + 0.5f) * s.alpha + 0.5f) / 255;
   p.setColor4f(c);
   p.setShader(style.shader);
   p.setBlendMode(s.blend);
@@ -317,6 +326,34 @@ SkPaint line_of(const State &s) {
   if (!s.dash.empty()) p.setPathEffect(SkDashPathEffect::Make({s.dash.data(), s.dash.size()}, s.dash_offset));
   return p;
 }
+// FilterEffectBuilder::BuildFilterEffect with the effects' CreateImageFilter. FEComponentTransfer works with
+// tables of 8 bits, and cuts off fractions.
+sk_sp<SkImageFilter> filter_at(const uint8_t *p, size_t n) {
+  sk_sp<SkImageFilter> f;
+  for (size_t i = 0; i < n;) {
+    uint32_t part = word(p, i++);
+    float v[20];
+    memcpy(v, p + i * 4, kPartWords[part] * 4);
+    switch (part) {
+      case kMatrixPart: f = SkImageFilters::ColorFilter(SkColorFilters::Matrix(v), std::move(f)); break;
+      case kBlurPart: f = SkImageFilters::Blur(v[0], v[0], SkTileMode::kDecal, std::move(f)); break;
+      case kShadowPart: f = SkImageFilters::DropShadow(v[0], v[1], v[2], v[2], plain_color(word(p, i + 3)), SkColorSpace::MakeSRGB(), std::move(f)); break;
+      default: {
+        uint8_t table[256];
+        for (int k = 0; k < 256; k++) {
+          double one = k / 255.0, x = part == kSlopePart ? v[0] * float(k) + 255 * v[1] : 255 * (v[0] + one * (double(v[1]) - v[0]));
+          table[k] = uint8_t(std::clamp(x, 0.0, 255.0));
+        }
+        bool fade = part == kFadePart;
+        const uint8_t *color = fade ? nullptr : table;
+        f = SkImageFilters::ColorFilter(SkColorFilters::TableARGB(fade ? table : nullptr, color, color, color), std::move(f));
+      }
+    }
+    i += kPartWords[part];
+  }
+  return f;
+}
+
 // Modes in which what is not drawn on changes too.
 bool whole(SkBlendMode m) { return m == SkBlendMode::kSrcIn || m == SkBlendMode::kSrcOut || m == SkBlendMode::kDstIn || m == SkBlendMode::kDstATop; }
 
@@ -344,6 +381,10 @@ void shape(Canvas &c, SkPaint paint, bool is_image, F draw) {
     return alone ? SkImageFilters::DropShadowOnly(x, y, sigma, sigma, s.shadow, SkColorSpace::MakeSRGB(), nullptr)
                  : SkImageFilters::DropShadow(x, y, sigma, sigma, s.shadow, SkColorSpace::MakeSRGB(), nullptr);
   };
+  if (s.filters) {  // CompositedDraw
+    if (s.shadows()) filtered(SkImageFilters::Compose(shadow_filter(true), s.filter), s.blend);
+    return filtered(s.filter, s.blend);
+  }
   if (whole(s.blend)) {
     if (s.shadows()) filtered(shadow_filter(true), s.blend);
     SkPaint layer;
@@ -404,7 +445,8 @@ std::shared_ptr<Canvas> blank(uint32_t w, uint32_t h, bool opaque) {
 #endif
   auto c = std::make_shared<Canvas>();
   c->opaque = opaque;
-  // Skia's native order (native/deps/skia/config.h), as in Chromium, or it rounds by other code.
+  // In Skia's native order, which the older drawing code asks for. It rounds otherwise than the raster
+  // pipeline, as in Chromium's canvases.
   c->surface = SkSurfaces::Raster(SkImageInfo::Make(int(w), int(h), kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), &props);
   return c->surface ? c : nullptr;
 }
@@ -413,10 +455,16 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
   State &s = c.states.back();
   switch (op) {
     case kReset: reset(c); break;
+    case kErase: {
+      SkPixmap px;
+      c.surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+      if (c.surface->peekPixels(&px)) px.erase(c.opaque ? SkColors::kBlack : SkColors::kTransparent);
+      break;
+    }
     case kSave: if (c.states.size() < kMaxStates) { c.states.push_back(State(s)); k.save(); } break;
     case kRestore: if (c.states.size() > 1) { c.states.pop_back(); k.restore(); } break;
     case kMatrix: k.setMatrix(matrix_at(p, 0)); break;
-    case kColor: { Style &t = word(p, 0) ? s.stroke : s.fill; t = Style{}; t.color = color_at(p, 1); break; }
+    case kColor: { Style &t = word(p, 0) ? s.stroke : s.fill; t = Style{}; t.color = plain_color(word(p, 1)); break; }
     case kGradient: (word(p, 0) ? s.stroke : s.fill) = gradient_at(p, n); break;
     case kPattern: (word(p, 0) ? s.stroke : s.fill) = pattern_at(p, s.smoothing); break;
     case kLine:
@@ -433,6 +481,7 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     case kAlpha: s.alpha = number(p, 0); break;
     case kBlend: s.blend = kBlends[word(p, 0)]; break;
     case kShadow: s.shadow = SkColor4f::FromColor(color_at(p, 0).toSkColor()); s.shadow_at = {number(p, 4), number(p, 5)}; s.shadow_sigma = number(p, 6); break;
+    case kFilter: s.filters = n > 0; s.filter = filter_at(p, n); break;
     case kSmoothing: s.smoothing = word(p, 0); break;
     case kClear: {
       SkPaint e;
@@ -485,15 +534,20 @@ void run(Canvas &c, uint32_t op, const uint8_t *p, size_t n) {
     }
     case kImage: {
       c.now = c.pixels = nullptr;
-      sk_sp<SkImage> i = picture_of(word(p, 0));
-      if (!i) break;
+      uint32_t id = word(p, 0);
       SkRect from = rect_at(p, 1), to = rect_at(p, 5);
       SkPaint q = paint_of(s, Style{});
       SkMatrix m = k.getTotalMatrix();
       // Whole pixels, unless the image is turned or thinner than one.
       if (m.isScaleTranslate() && std::fabs(to.width() * m.getScaleX()) >= 1 && std::fabs(to.height() * m.getScaleY()) >= 1) q.setAntiAlias(false);
-      Resampler how(*i, s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
-      shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { how.draw(k, from, to, q); });
+      SkSamplingOptions how = sampling_for(s.smoothing, SkMatrix::Concat(m, SkMatrix::RectToRectOrIdentity(from, to)));
+      if (is_canvas(id) || how.useCubic) {
+        sk_sp<SkImage> i = picture_of(id);
+        if (i) shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { k.drawImageRect(i, from, to, how, &q, SkCanvas::kFast_SrcRectConstraint); });
+      } else {
+        // Files are made smaller beforehand, as on a page.
+        shape(c, q, true, [&](SkCanvas &k, const SkPaint &q) { draw_image(k, id, from, to, s.smoothing, &q); });
+      }
       break;
     }
     case kPixels: {  // x y w h, then R G B A that is not premultiplied
@@ -541,7 +595,30 @@ sk_sp<SkImage> nt_sk_canvas_pixels(uint32_t id) {
     b.setImmutable();
     c->pixels = b.asImage();
   }
+  c->used = nt_sk_now();
   return c->pixels;
+}
+
+static std::vector<std::shared_ptr<Canvas>> all_canvases() {
+  std::vector<std::shared_ptr<Canvas>> all;
+  std::lock_guard l(canvases().lock);
+  for (auto &c : canvases().rows) all.push_back(c.second);
+  return all;
+}
+size_t nt_sk_canvas_kept() {
+  size_t sum = 0;
+  for (auto &c : all_canvases()) {
+    std::lock_guard l(c->lock);
+    if (c->pixels) sum += c->pixels->imageInfo().computeMinByteSize();
+  }
+  return sum;
+}
+void nt_sk_canvas_rest(uint64_t now, uint64_t quiet_ns) {
+  for (auto &c : all_canvases()) {
+    // One that is in use isn't at rest.
+    std::unique_lock l(c->lock, std::try_to_lock);
+    if (l && now >= c->used && now - c->used >= quiet_ns) c->pixels = nullptr;
+  }
 }
 
 extern "C" {
@@ -577,6 +654,7 @@ uint32_t nt_sk_canvas_draw(uint32_t id, const uint8_t *list, size_t len) {
     }
     c->now = c->pixels = nullptr;
   }
+  nt_sk_drew();
   uint32_t next = add(std::move(c));
   nt_sk_canvas_close(id);
   return next;
@@ -593,9 +671,9 @@ int32_t nt_sk_canvas_read(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_
 size_t nt_sk_canvas_encode(uint32_t id, uint32_t kind, float quality, uint8_t *out, size_t cap) {
   auto c = canvas_of(id);
   SkPixmap px;
-  if (!c || !c->surface) return 0;
+  if (!c) return 0;
   std::lock_guard l(c->lock);
-  if (!c->surface->peekPixels(&px)) return 0;
+  if (!(c->surface ? c->surface->peekPixels(&px) : c->still->peekPixels(&px))) return 0;
   Capped to(out, cap);
   bool done;
   // 92 is what ImageEncoder takes when the page names no quality.

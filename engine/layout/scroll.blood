@@ -27,9 +27,15 @@ pub struct Scroller {
     pub scrolls_y: bool
 }
 
-/// A sticky fragment and how far it is from its place in the flow.
+/// A sticky fragment and how far it is from its place in the flow. The pieces of an inline box on several
+/// lines move together.
 @derive(Copy, Eq, Show)
 priv struct Stuck { fragment: u32, x: StuckAxis, y: StuckAxis }
+
+/// A block, a float or a positioned box that moves with the sticky inline box around it, though it isn't
+/// below one of its pieces. `by` is the [[Fragment.order]] of the innermost such box.
+@derive(Copy, Eq, Show)
+priv struct Carried { fragment: u32, by: u32, dx: nt.base.Lu, dy: nt.base.Lu }
 
 /// Rows of axes without an inset stay at `STILL`.
 @derive(Copy, Eq, Show)
@@ -61,7 +67,9 @@ priv fn body_box(input: Input, root: BoxId) -> BoxId {
     let at = input.boxes.get(root).first
     while !at.is_none() {
         let c = input.boxes.get(at)
-        if !c.node.is_none() && c.pseudo == .None && input.doc.kind(c.node) == .Element && input.doc.node(c.node).name == nt.base.names.BODY { return at }
+        if !c.node.is_none() && c.pseudo == .None && input.doc.kind(c.node) == .Element && input.doc.node(c.node).name == nt.base.names.BODY {
+            return if is_contained_page(input.styles, input.boxes.get(root).style, c.style) { BoxId.none() } else { at }
+        }
         at = c.next
     }
     at
@@ -72,6 +80,8 @@ priv fn body_box(input: Input, root: BoxId) -> BoxId {
 priv struct Reach {
     left: nt.base.Lu, top: nt.base.Lu, right: nt.base.Lu, bottom: nt.base.Lu
     pad: nt.base.Rect
+    /// Both ends of the line whose spaces hang, while its text is looked at.
+    line: Option<(nt.base.Lu, nt.base.Lu)> = .None
     is_scroller: bool
     /// Content can be scrolled to on the left, not the right. Likewise for the top.
     from_right: bool
@@ -111,7 +121,7 @@ priv fn Reach.join_within(mut r: Reach, left: nt.base.Lu, top: nt.base.Lu, right
     if even_empty || e > l && b > t { r.join(l, t, e, b) }
 }
 
-/// Fills `Fragment.scrollable` and lists the scroll containers. After Blink's ScrollableOverflowCalculator.
+/// Sets [[Tree.scrollable]] and lists the scroll containers. After Blink's ScrollableOverflowCalculator.
 priv fn find_scrollers(w: Work, input: Input, results: Vec<ResultId>, mut tree: Tree) {
     let taken = overflow_taken(input)
     // Children come after their parents.
@@ -124,7 +134,7 @@ priv fn find_scrollers(w: Work, input: Input, results: Vec<ResultId>, mut tree: 
     tree.scrollers.reverse()
 }
 
-/// Fills `scrollable` of box `i`, once all below it have theirs.
+/// Sets [[Tree.scrollable]] of box `i`, once all below it have theirs.
 fn measure_scrolling(w: Work, input: Input, results: Vec<ResultId>, mut tree: Tree, i: u64, taken: BoxId) -> Option<Scroller> {
     let id = w.item(results[i]).box
     let box = input.boxes.get(id)
@@ -132,15 +142,17 @@ fn measure_scrolling(w: Work, input: Input, results: Vec<ResultId>, mut tree: Tr
     let is_page = i == 0
     let is_scroller = is_page || box.kind == .Block && id != taken && !box.has(ANONYMOUS) && clips(s)
     let size = tree.fragments[i].rect
-    let b = borders_of(input, box.style)
+    let b = rim_of(input, box.style)
     let pad = nt.base.Rect { x: b.left, y: b.top, w: at_least_zero(size.w.sub(across(b))), h: at_least_zero(size.h.sub(down(b))) }
     let (from_right, from_bottom) = if is_page { (input.styles.text_of(box.style).rtl, false) } else if is_scroller { starts_far(input, box.style) } else { (false, false) }
     let r = Reach { left: pad.x, top: pad.y, right: pad.x.add(pad.w), bottom: pad.y.add(pad.h), pad, is_scroller, from_right, from_bottom }
-    // AddTableSelfRect in Blink, for the half of its collapsed borders that is outside of the cells.
+    // AddTableSelfRect in Blink.
     if is_table(input.styles, box) && has_keyword(input.styles.rare_inherited_of(box.style), nt.css.prop.BORDER_COLLAPSE, nt.css.kw.COLLAPSE) { r.join(zero(), zero(), size.w, size.h) }
-    if tree.fragments[i].kind != .Image { reach_below(input, w, results, tree, mut r, i, nt.base.Point { x: zero(), y: zero() }, i, taken) }
-    if is_scroller && box.kind == .Block { reach_padding(w, input, results, tree, mut r, i, box.style, is_page) }
-    tree.fragments[i].scrollable = nt.base.Rect { x: r.left, y: r.top, w: r.right.sub(r.left), h: r.bottom.sub(r.top) }
+    // What is skipped can't be scrolled to.
+    let skips = box.kind == .Block && input.styles.hides_content(box.style)
+    if !skips && box.kind != .Replaced { reach_below(input, w, results, tree, mut r, i, nt.base.Point { x: zero(), y: zero() }, i, taken) }
+    if !skips && is_scroller && box.kind == .Block { reach_padding(w, input, results, tree, mut r, i, box.style, is_page) }
+    tree.set_scrollable(i, nt.base.Rect { x: r.left, y: r.top, w: r.right.sub(r.left), h: r.bottom.sub(r.top) })
     if is_scroller && (r.right.raw <= r.left.raw || r.bottom.raw <= r.top.raw) {
         r = Reach { left: pad.x, top: pad.y, right: pad.x.add(pad.w), bottom: pad.y.add(pad.h), ..r }
     }
@@ -191,23 +203,46 @@ priv fn reach_below(input: Input, w: Work, results: Vec<ResultId>, tree: Tree, m
         match tree.fragments[k].kind {
             .Line => {
                 if own.w.raw > 0 && own.h.raw > 0 { r.join(x, y, right, bottom) }
+                r.line = if tree.fragments[k].edges & HANGS != 0 { .Some((x, right)) } else { .None }
                 reach_below(input, w, results, tree, mut r, k, nt.base.Point { x, y }, box, taken)
+                r.line = .None
             }
             .Inline => {
-                r.join_within(x, y, right, bottom, false)
+                let (x_seen, right) = r.without_hang(x, right)
+                r.join_within(x_seen, y, right, bottom, false)
                 reach_below(input, w, results, tree, mut r, k, nt.base.Point { x, y }, box, taken)
             }
-            .Text | .Marker => { r.join_within(x, y, right, bottom, false) }
+            .Text | .Marker => {
+                let (x, right) = r.without_hang(x, right)
+                r.join_within(x, y, right, bottom, false)
+            }
             .Box | .Image => {
                 let style = tree.fragments[k].style
                 let s = input.styles.box_of(style)
                 // A box fixed to the viewport moves along with it, so it can't be scrolled to.
                 if box == 0 && s.position == .Fixed { continue }
-                let c = tree.fragments[k].scrollable
+                if tree.follows_anchors && tree.anchored_at(nt.base.FragmentId { raw: k.to_u32() }) is .Some(h) {
+                    x = x.sub(h.carried.x)
+                    y = y.sub(h.carried.y)
+                }
+                let c = tree.scrollable(k)
                 let is_open = w.item(results[k]).box == taken
                 let clip_x = !is_open && s.overflow_x != .Visible
                 let clip_y = !is_open && s.overflow_y != .Visible
-                let hides = clip_x && clip_y || contains_layout(input.styles, style)
+                let hides = clip_x && clip_y || input.styles.box_containment(style) & (nt.style.CONTAINS_LAYOUT | nt.style.CONTAINS_PAINT) != 0
+                if hides && !is_open && input.styles.box_containment(style) & nt.style.CONTAINS_LAYOUT == 0 && c != (nt.base.Rect { x: zero(), y: zero(), w: own.w, h: own.h }) && clip_edge(input.styles, tree, k) is .Some(edge) {
+                    // It ends at an edge farther out, or inside.
+                    hides = false
+                    let x_end = c.x.add(c.w).min(own.w.add(edge.right))
+                    let y_end = c.y.add(c.h).min(own.h.add(edge.bottom))
+                    c.x = c.x.max(zero().sub(edge.left))
+                    c.y = c.y.max(zero().sub(edge.top))
+                    c.w = x_end.sub(c.x)
+                    c.h = y_end.sub(c.y)
+                    if c.w.raw <= 0 || c.h.raw <= 0 { hides = true }
+                    clip_x = false
+                    clip_y = false
+                }
                 // From the corner of the box itself.
                 let l = if hides || clip_x { zero() } else { zero().min(c.x) }
                 let t = if hides || clip_y { zero() } else { zero().min(c.y) }
@@ -227,6 +262,11 @@ priv fn reach_below(input: Input, w: Work, results: Vec<ResultId>, tree: Tree, m
     }
 }
 
+/// AdjustOverflowForHanging in Blink.
+@inline priv fn Reach.without_hang(r: Reach, left: nt.base.Lu, right: nt.base.Lu) -> (nt.base.Lu, nt.base.Lu) {
+    if r.line is .Some((from, to)) { (left.max(from), right.min(to)) } else { (left, right) }
+}
+
 /// Whether `up` comes from the element right around that of `box`: only its perspective counts, and not
 /// that of a containing block farther out.
 priv fn is_parent(input: Input, box: BoxId, up: BoxId) -> bool {
@@ -239,37 +279,53 @@ priv fn is_parent(input: Input, box: BoxId, up: BoxId) -> bool {
 /// Rounds up to a layout unit, then multiplies by `sign`. PhysicalRect::EnclosingRect in Blink.
 priv fn outward(v: f32, sign: f64) -> nt.base.Lu { nt.base.Lu.from_f64((v.to_f64() * 64.0).ceil() / 64.0 * sign) }
 
-/// Whether the baselines inside stay unknown outside. Not for inline boxes.
-fn suppresses_baseline(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
-    if styles.style(style).rare == 0 { return false }
-    let g = styles.rare_of(style)
-    if g.get(nt.css.prop.CONTAIN) is .Some(v) && (names_word(v, nt.css.kw.LAYOUT) || names_word(v, nt.css.kw.STRICT) || names_word(v, nt.css.kw.CONTENT)) { return true }
-    g.get(nt.css.prop.CONTENT_VISIBILITY) is .Some(v) && !v.is_kw(nt.css.kw.VISIBLE)
+/// Where a box cuts off what is inside, as seen from its border edge and outwards. `None` where
+/// `overflow-clip-margin` has no say: then that is the padding edge, if it does so at all.
+pub fn clip_edge(styles: nt.style.Styles, tree: Tree, i: u64) -> Option<nt.style.Sides<nt.base.Lu>> {
+    let id = tree.fragments[i].style
+    if styles.style(id).rare == 0 || styles.rare_of(id).get(nt.css.prop.OVERFLOW_CLIP_MARGIN).is_none() { return .None }
+    let p = padding_at(styles, tree, i, true)
+    let edges = tree.fragments[i].edges
+    clip_edge_of(
+        styles, id, tree.fragments[i].kind == .Image
+        on_edges(styles.rim_of(id), edges)
+        on_edges(p, edges)
+    )
 }
 
-/// Whether nothing inside can reach out by layout or by painting. Not for inline boxes.
-pub fn contains_layout(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
-    if styles.style(style).rare == 0 { return false }
-    let g = styles.rare_of(style)
-    if g.get(nt.css.prop.CONTAIN) is .Some(v) {
-        for name in [nt.css.kw.LAYOUT, nt.css.kw.PAINT, nt.css.kw.STRICT, nt.css.kw.CONTENT] {
-            if names_word(v, name) { return true }
-        }
+/// Zero on the edges where the box goes on.
+priv fn on_edges(s: nt.style.Sides<nt.base.Lu>, edges: u8) -> nt.style.Sides<nt.base.Lu> {
+    nt.style.Sides {
+        top: if edges & 1 != 0 { s.top } else { zero() }, right: if edges & 2 != 0 { s.right } else { zero() }
+        bottom: if edges & 4 != 0 { s.bottom } else { zero() }, left: if edges & 8 != 0 { s.left } else { zero() }
     }
-    g.get(nt.css.prop.CONTENT_VISIBILITY) is .Some(v) && !v.is_kw(nt.css.kw.VISIBLE)
 }
 
-/// Whether the box cuts off at its padding edge what is drawn inside, whatever its `overflow`. Not for
-/// inline boxes.
-pub fn contains_paint(styles: nt.style.Styles, style: nt.base.StyleId) -> bool {
-    if styles.style(style).rare == 0 { return false }
-    let g = styles.rare_of(style)
-    if g.get(nt.css.prop.CONTAIN) is .Some(v) {
-        for name in [nt.css.kw.PAINT, nt.css.kw.STRICT, nt.css.kw.CONTENT] {
-            if names_word(v, name) { return true }
+/// The same for a box with this border and padding. `is_replaced` for images and the like, which clip
+/// whatever their `overflow` hides. LayoutObject::ShouldApplyOverflowClipMargin and
+/// LayoutBox::BorderOutsetsForClipping.
+pub fn clip_edge_of(
+    styles: nt.style.Styles, id: nt.base.StyleId, is_replaced: bool, border: nt.style.Sides<nt.base.Lu>, padding: nt.style.Sides<nt.base.Lu>
+) -> Option<nt.style.Sides<nt.base.Lu>> {
+    if styles.style(id).rare == 0 { return .None }
+    let .Some(v) = styles.rare_of(id).get(nt.css.prop.OVERFLOW_CLIP_MARGIN) else { return .None }
+    let s = styles.box_of(id)
+    let clips = if is_replaced { s.overflow_x != .Visible && s.overflow_y != .Visible } else { s.overflow_x == .Clip && s.overflow_y == .Clip }
+    if !is_replaced && (scrolls(s.overflow_x) || scrolls(s.overflow_y)) || !clips && styles.box_containment(id) & nt.style.CONTAINS_PAINT == 0 { return .None }
+    let by = zero()
+    let from = nt.css.kw.PADDING_BOX
+    for k in 0..nt.style.part_count(v) {
+        match nt.style.part(v, k) {
+            .Kw(word) => { from = word.raw }
+            other => { by = nt.base.Lu.from_f64((nt.style.length_in(other, 0.0) ?? 0.0).to_f64()) }
         }
     }
-    g.get(nt.css.prop.CONTENT_VISIBILITY) is .Some(v) && !v.is_kw(nt.css.kw.VISIBLE)
+    if from == nt.css.kw.PADDING_BOX && by.raw == 0 { return .None }
+    let b = if from == nt.css.kw.BORDER_BOX { no_sides() } else { border }
+    let p = if from == nt.css.kw.CONTENT_BOX { padding } else { no_sides() }
+    .Some(nt.style.Sides {
+        top: by.sub(b.top).sub(p.top), right: by.sub(b.right).sub(p.right), bottom: by.sub(b.bottom).sub(p.bottom), left: by.sub(b.left).sub(p.left)
+    })
 }
 
 /// What only block layout knows about a child of a scroll container: the margin below it, joined with
@@ -300,7 +356,7 @@ priv fn inflow_bounds(w: Work, input: Input, result: ResultId, r: Reach, p: nt.s
     let bounds: Option<Reach> = .None
     let item = w.item(result)
     for k in item.first_child..item.first_child + item.child_count {
-        let placed = w.placed[k.to_u64()]
+        let placed = w.child(k)
         let child = w.item(placed.result)
         if child.waiting.is_some() { continue }
         let own = nt.base.Rect { x: placed.at.x, y: placed.at.y, w: child.size.w, h: child.size.h }
@@ -316,7 +372,7 @@ priv fn inflow_bounds(w: Work, input: Input, result: ResultId, r: Reach, p: nt.s
                 own.x = own.x.sub(tail.moved.x)
                 own.y = own.y.sub(tail.moved.y)
             } else if c.has(RELATIVE) {
-                let by = relative_offset(input, c.style, inner_width, height, rtl)
+                let by = relative_offset(input.styles, c.style, inner_width, height, rtl)
                 own.x = own.x.sub(by.x)
                 own.y = own.y.sub(by.y)
             }
@@ -379,9 +435,9 @@ priv fn padding_at(styles: nt.style.Styles, tree: Tree, i: u64, by_area: bool) -
         // An out-of-flow box refers to the padding box around it.
         if by_area && tree.anchored_at(nt.base.FragmentId { raw: f.to_u32() }) is .Some(held) { width = held.around.w }
         else if styles.box_of(style).position is .Absolute | .Fixed { width = width.add(across(used)) }
-        used = resolve_sides(styles, styles.surround_of(style).padding, width)
-        let b = styles.border_of(style)
-        width = at_least_zero(tree.fragments[f].rect.w.sub(border_width(b.left)).sub(border_width(b.right)).sub(across(used)))
+        used = padding_sides(styles, styles.surround_of(style).padding, width)
+        let b = styles.rim_of(style)
+        width = at_least_zero(tree.fragments[f].rect.w.sub(b.left).sub(b.right).sub(across(used)))
     }
     used
 }
@@ -405,12 +461,12 @@ pub fn Tree.scroller_at(t: Tree, fragment: nt.base.FragmentId) -> Option<u64> {
 }
 
 /// The scroll container that moves a fragment: the next one around it that scrolls in either axis.
-/// `None` for a box fixed to the viewport, which nothing moves.
+/// `None` for a box fixed to the viewport, which nothing moves unless it goes with an anchor.
 pub fn Tree.scroller_around(t: Tree, styles: nt.style.Styles, fragment: nt.base.FragmentId) -> Option<u64> {
     let at = fragment
     while at.raw != 0 {
         let up = t.fragments[at.raw.to_u64()].parent
-        if up.raw == 0 && styles.box_of(t.fragments[at.raw.to_u64()].style).position == .Fixed && is_box(t.fragments[at.raw.to_u64()].kind) { return .None }
+        if up.raw == 0 && styles.box_of(t.fragments[at.raw.to_u64()].style).position == .Fixed && is_box(t.fragments[at.raw.to_u64()].kind) && !(t.anchored_at(at) is .Some(h) && h.is_carried) { return .None }
         if t.scroller_at(up) is .Some(k) { return .Some(k) }
         at = up
     }
@@ -449,9 +505,9 @@ priv fn Tree.shift(mut t: Tree, i: u64, dx: nt.base.Lu, dy: nt.base.Lu) {
     let at = i
     while at != 0 {
         let up = t.fragments[at].parent.raw.to_u64()
-        let grown = joined(t.fragments[up].ink, moved(t.fragments[at].ink, t.fragments[at].rect))
-        if grown == t.fragments[up].ink { return }
-        t.fragments[up].ink = grown
+        let grown = joined(t.ink(up), moved(t.ink(at), t.fragments[at].rect))
+        if grown == t.ink(up) { return }
+        t.set_ink(up, grown)
         at = up
     }
 }
@@ -467,24 +523,107 @@ pub fn Tree.window(t: Tree) -> nt.base.Point {
 
 /// Puts every sticky box where the scroll offsets ask for it, from the outside in.
 pub fn Tree.place_sticky(mut t: Tree, styles: nt.style.Styles) {
+    t.unstick()
+    let from: u64 = 0
+    while from < t.stuck_order.len() {
+        let to = from + 1
+        while to < t.stuck_order.len() && t.order_of(to) == t.order_of(from) { to += 1 }
+        let (x, y) = sticky_offsets(t, styles, from, to)
+        for k in from..to {
+            let row = t.stuck_order[k].to_u64()
+            t.stuck[row].x = x
+            t.stuck[row].y = y
+            t.shift(t.stuck[row].fragment.to_u64(), x.by, y.by)
+        }
+        from = to
+    }
+    for i in 0..t.carried.len() {
+        let c = t.carried[i]
+        let at = t.first_piece(c.by)
+        while t.fragments[at].kind == .Inline {
+            if t.stuck_at(styles, at) is .Some(s) {
+                c.dx = c.dx.add(s.x.by)
+                c.dy = c.dy.add(s.y.by)
+            }
+            at = t.fragments[at].parent.raw.to_u64()
+        }
+        t.shift(c.fragment.to_u64(), c.dx, c.dy)
+        t.carried[i] = c
+    }
+}
+
+priv fn Tree.unstick(mut t: Tree) {
     for i in 0..t.stuck.len() {
         let s = t.stuck[i]
         t.shift(s.fragment.to_u64(), zero().sub(s.x.by), zero().sub(s.y.by))
         t.stuck[i] = Stuck { fragment: s.fragment, x: STILL, y: STILL }
     }
-    for i in 0..t.stuck.len() {
-        let f = t.stuck[i].fragment.to_u64()
-        let (x, y) = sticky_offsets(t, styles, f)
-        t.stuck[i].x = x
-        t.stuck[i].y = y
-        t.shift(f, x.by, y.by)
+    for i in 0..t.carried.len() {
+        let c = t.carried[i]
+        t.shift(c.fragment.to_u64(), zero().sub(c.dx), zero().sub(c.dy))
+        t.carried[i] = Carried { dx: zero(), dy: zero(), ..c }
     }
+}
+
+/// Takes back all scrolling, and what sticks because of it, as if after a layout.
+fn Tree.scroll_back(mut t: Tree) {
+    t.unstick()
+    for k in 0..t.scrollers.len() { let _ = t.scroll_to(k, 0, 0) }
+}
+
+fn can_stick(styles: nt.style.Styles, f: Fragment) -> bool {
+    (is_box(f.kind) || f.kind == .Inline) && styles.box_of(f.style).position == .Sticky
+}
+
+/// Fills `stuck_order` and answers whether there are inline boxes among them.
+fn Tree.order_stuck(mut t: Tree) -> bool {
+    let has_inline = false
+    for i in 0..t.stuck.len() {
+        t.stuck_order.push(i.to_u32())
+        if t.fragments[t.stuck[i].fragment.to_u64()].kind == .Inline { has_inline = true }
+    }
+    if !has_inline { return false }
+    let keys: Vec<u64> = []
+    for i in 0..t.stuck.len() { keys.push(t.order_of(i).to_u64() << 32 | i) }
+    keys.sort()
+    for i in 0..keys.len() { t.stuck_order[i] = (keys[i] & 0xffff_ffff).to_u32() }
+    true
+}
+
+/// Of the box at place `at` of `stuck_order`.
+@inline priv fn Tree.order_of(t: Tree, at: u64) -> u32 { t.fragments[t.stuck[t.stuck_order[at].to_u64()].fragment.to_u64()].order }
+
+/// The first fragment of a sticky box, or 0.
+priv fn Tree.first_piece(t: Tree, order: u32) -> u64 {
+    let low: u64 = 0
+    let high = t.stuck_order.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.order_of(middle) < order { low = middle + 1 } else { high = middle }
+    }
+    if low < t.stuck_order.len() && t.order_of(low) == order { t.stuck[t.stuck_order[low].to_u64()].fragment.to_u64() } else { 0 }
+}
+
+priv fn Tree.carried_at(t: Tree, i: u64) -> Option<Carried> {
+    let low: u64 = 0
+    let high = t.carried.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.carried[middle].fragment.to_u64() < i { low = middle + 1 } else { high = middle }
+    }
+    if low < t.carried.len() && t.carried[low].fragment.to_u64() == i { .Some(t.carried[low]) } else { .None }
+}
+
+/// The next fragment outwards that can move this one.
+priv fn Tree.around_stuck(t: Tree, i: u64) -> u64 {
+    let piece = if t.carried_at(i) is .Some(c) { t.first_piece(c.by) } else { 0 }
+    if piece != 0 { piece } else { t.fragments[i].parent.raw.to_u64() }
 }
 
 /// The row of a fragment that sticks in some axis.
 priv fn Tree.stuck_at(t: Tree, styles: nt.style.Styles, i: u64) -> Option<Stuck> {
     let style = t.fragments[i].style
-    if !is_box(t.fragments[i].kind) || styles.box_of(style).position != .Sticky { return .None }
+    if !can_stick(styles, t.fragments[i]) { return .None }
     let inset = styles.surround_of(style).inset
     if is_auto(inset.left) && is_auto(inset.right) && is_auto(inset.top) && is_auto(inset.bottom) { return .None }
     let low: u64 = 0
@@ -496,12 +635,19 @@ priv fn Tree.stuck_at(t: Tree, styles: nt.style.Styles, i: u64) -> Option<Stuck>
     if low < t.stuck.len() && t.stuck[low].fragment.to_u64() == i { .Some(t.stuck[low]) } else { .None }
 }
 
-/// The innermost sticky box from `i` outwards, up to but without `end`. FindFirstStickyContainer in Blink.
+/// How far fragment `i` is from its place in the flow because it sticks, or `None` if it can't stick.
+pub fn Tree.sticky_offset(t: Tree, styles: nt.style.Styles, i: u64) -> Option<nt.base.Point> {
+    if t.stuck.is_empty() { return .None }
+    let s = t.stuck_at(styles, i)?
+    .Some(nt.base.Point { x: s.x.by, y: s.y.by })
+}
+
+/// The innermost sticky box from `at` outwards, up to but without `end`. FindFirstStickyContainer in Blink.
 priv fn Tree.stuck_around(t: Tree, styles: nt.style.Styles, i: u64, end: u64) -> Option<Stuck> {
     let at = i
     while at != end && at != 0 {
         if t.stuck_at(styles, at) is .Some(s) { return .Some(s) }
-        at = t.fragments[at].parent.raw.to_u64()
+        at = t.around_stuck(at)
     }
     .None
 }
@@ -518,20 +664,38 @@ priv fn place_in(t: Tree, styles: nt.style.Styles, i: u64, outer: u64) -> nt.bas
             x = x.sub(s.x.by)
             y = y.sub(s.y.by)
         }
+        if t.carried_at(at) is .Some(c) {
+            x = x.sub(c.dx)
+            y = y.sub(c.dy)
+        }
         at = t.fragments[at].parent.raw.to_u64()
     }
     nt.base.Point { x, y }
 }
 
-/// ComputeStickyPositionConstraints in Blink. Sticky boxes around this one have their place already.
+/// Where all pieces of a box are in the border box of `outer`, if nothing stuck.
+priv fn stuck_rect(t: Tree, styles: nt.style.Styles, from: u64, to: u64, outer: u64) -> nt.base.Rect {
+    let all: Option<nt.base.Rect> = .None
+    for k in from..to {
+        let i = t.stuck[t.stuck_order[k].to_u64()].fragment.to_u64()
+        let p = place_in(t, styles, i, outer)
+        let r = nt.base.Rect { x: p.x, y: p.y, w: t.fragments[i].rect.w, h: t.fragments[i].rect.h }
+        all = .Some(match all { .Some(a) => around(a, r), .None => r })
+    }
+    all ?? nt.base.Rect { x: zero(), y: zero(), w: zero(), h: zero() }
+}
+
+/// ComputeStickyPositionConstraints in Blink, for the box whose pieces are at `from` to `to` of `stuck_order`.
+/// Sticky boxes around this one have their place already.
 ///
 /// Each box asks only the innermost sticky box around it how far the outer ones moved. If that one
 /// has no inset in the axis, Chromium takes it as not moved at all, and so do we.
-priv fn sticky_offsets(t: Tree, styles: nt.style.Styles, i: u64) -> (StuckAxis, StuckAxis) {
+priv fn sticky_offsets(t: Tree, styles: nt.style.Styles, from: u64, to: u64) -> (StuckAxis, StuckAxis) {
+    let i = t.stuck[t.stuck_order[from].to_u64()].fragment.to_u64()
     let inset = styles.surround_of(t.fragments[i].style).inset
-    let holder = box_around(t, i)
+    let holder = sticky_holder(t, styles, i)
     let parent = t.fragments[i].parent.raw.to_u64()
-    let between = t.stuck_around(styles, parent, holder)
+    let between = t.stuck_around(styles, t.around_stuck(i), holder)
     let x = STILL
     let y = STILL
     if !is_auto(inset.left) || !is_auto(inset.right) {
@@ -540,9 +704,10 @@ priv fn sticky_offsets(t: Tree, styles: nt.style.Styles, i: u64) -> (StuckAxis, 
         let mine = if between is .Some(s) { s.x.whole } else { zero() }
         let around_ = if holds is .Some(s) { s.x.in_between } else { zero() }
         let seen = window_of(t, styles, outer)
+        let own = stuck_rect(t, styles, from, to, outer)
         let room = sticky_room(t, styles, i, holder, outer)
         x = stick(StickyAxis {
-            at: place_in(t, styles, i, outer).x, size: t.fragments[i].rect.w, seen: seen.x, seen_size: seen.w, room: room.x, room_size: room.w
+            at: own.x, size: own.w, seen: seen.x, seen_size: seen.w, room: room.x, room_size: room.w
             start: unless_auto(styles, inset.left, seen.w), end: unless_auto(styles, inset.right, seen.w)
             flips: styles.text_of(t.fragments[holder].style).rtl
         }, mine, around_)
@@ -553,13 +718,30 @@ priv fn sticky_offsets(t: Tree, styles: nt.style.Styles, i: u64) -> (StuckAxis, 
         let mine = if between is .Some(s) { s.y.whole } else { zero() }
         let around_ = if holds is .Some(s) { s.y.in_between } else { zero() }
         let seen = window_of(t, styles, outer)
+        let own = stuck_rect(t, styles, from, to, outer)
         let room = sticky_room(t, styles, i, holder, outer)
         y = stick(StickyAxis {
-            at: place_in(t, styles, i, outer).y, size: t.fragments[i].rect.h, seen: seen.y, seen_size: seen.h, room: room.y, room_size: room.h
+            at: own.y, size: own.h, seen: seen.y, seen_size: seen.h, room: room.y, room_size: room.h
             start: unless_auto(styles, inset.top, seen.h), end: unless_auto(styles, inset.bottom, seen.h), flips: false
         }, mine, around_)
     }
     (x, y)
+}
+
+/// What percentages in the insets of sticky fragment `i` refer to, in one axis.
+pub fn Tree.sticky_base(t: Tree, styles: nt.style.Styles, i: u64, is_x: bool) -> nt.base.Lu {
+    let seen = window_of(t, styles, scroller_of_axis(t, t.fragments[i].parent.raw.to_u64(), is_x))
+    if is_x { seen.w } else { seen.h }
+}
+
+/// The box that a sticky box stays in: the one around it, but the whole table for a row or a cell.
+/// `StickyContainer` in Blink.
+priv fn sticky_holder(t: Tree, styles: nt.style.Styles, i: u64) -> u64 {
+    let up = box_around(t, i)
+    if !(styles.box_of(t.fragments[i].style).display is .TableRow | .TableCell) { return up }
+    let at = up
+    while at != 0 && !(styles.box_of(t.fragments[at].style).display is .Table | .InlineTable) { at = box_around(t, at) }
+    if at == 0 { up } else { at }
 }
 
 /// The two axes can scroll in different boxes.
@@ -580,17 +762,14 @@ priv fn contracted(r: nt.base.Rect, by: nt.style.Sides<nt.base.Lu>) -> nt.base.R
 }
 
 priv fn padding_box(t: Tree, styles: nt.style.Styles, i: u64) -> nt.base.Rect {
-    let b = styles.border_of(t.fragments[i].style)
     let r = t.fragments[i].rect
-    contracted(nt.base.Rect { x: zero(), y: zero(), w: r.w, h: r.h }, nt.style.Sides {
-        top: border_width(b.top), right: border_width(b.right), bottom: border_width(b.bottom), left: border_width(b.left)
-    })
+    contracted(nt.base.Rect { x: zero(), y: zero(), w: r.w, h: r.h }, styles.rim_of(t.fragments[i].style))
 }
 
 /// What `scrollWidth` and `scrollHeight` measure, in the box's own coordinates and as if it was not
 /// scrolled: the padding box, and the content outside of it if both together have an area.
 pub fn Tree.scroll_area(t: Tree, styles: nt.style.Styles, i: u64) -> nt.base.Rect {
-    let r = t.fragments[i].scrollable
+    let r = t.scrollable(i)
     if r.w.raw > 0 && r.h.raw > 0 { r } else { padding_box(t, styles, i) }
 }
 

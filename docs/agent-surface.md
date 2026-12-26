@@ -38,13 +38,13 @@ turns it off.
 | Tool | Answer |
 |---|---|
 | `open` | Title, address, an outline of the page, and what went wrong: status, console errors, failed requests |
-| `act` | Clicks, hovers, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
+| `act` | Clicks, hovers, drags, fills, key presses, scrolls and waits, several in one call. Waits until each target can be used, as Playwright does, and then until the page has reacted. Answers what changed |
 | `snapshot` | The accessibility tree as an indented outline with references such as `e12`, of the page or one element, or only what `find` finds in it, for a heading with its section |
 | `screenshot` | A PNG of the viewport, page or one element, with the list of gaps if there are any |
 | `style` | Computed values, and for each the winning rule with file and line, and the rules it beat |
 | `layout` | Box model, position, the rules that moved it, what clips it, what covers it, and why it has this size |
 | `diff` | Compares with a baseline: changed regions, the elements in them, and the style values that changed |
-| `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new |
+| `logs`, `requests` | Console, exceptions with stacks, network with timing. Filtered, and only what is new. Lines of a web worker carry its URL |
 | `perf` | The one or two causes that cost the most, each with its script line and what to do, in 25 to 100 tokens. With `profile`, functions that took time and memory count too, the first five by time are listed, all times are since the profile began, and it says what the largest content was and what jumped, how far and why. Asking again tells the same profile. `detail` gives everything: time by stage, all forced layouts, long tasks, heap, garbage collection, profile (up to about 550 tokens) |
 | `video` | An MP4 file, plus one picture of up to nine key moments with their times, because an agent can read that and not a video. With `baseline`, tells when and where the recording first differs from an earlier one, with that part of both as one small picture |
 | `evaluate` | Runs JavaScript in the page, awaits it, and answers JSON |

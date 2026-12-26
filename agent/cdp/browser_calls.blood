@@ -33,8 +33,14 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             if on && !flag_or(p, "flatten", false)? { fail refuse_with("Only flat sessions are supported") }
             let was = s.sessions[i].auto_attach
             s.sessions[i].auto_attach = on
-            // Pages have no targets below them yet. The browser has its pages.
-            if on && !was && s.sessions[i].page == 0 {
+            s.sessions[i].auto_wait = on && flag_or(p, "waitForDebuggerOnStart", false)?
+            // Below a page are its workers, and below a worker those that it makes.
+            if s.sessions[i].page != 0 {
+                if s.sessions[i].worker == 0 { s.watch_workers(s.sessions[i].page) }
+                if on && !was { s.attach_workers(i) }
+                return ok()
+            }
+            if on && !was {
                 for t in 0..s.tabs.len() {
                     let page = s.tabs[t].page
                     if !s.is_attached(link, page) { s.attach(link, t, i, false) }
@@ -51,6 +57,10 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
                     let about = target_info(s.tabs[t], s.has_session(s.tabs[t].page))
                     s.emit(i, "Target.targetCreated", "{\"targetInfo\":$about}")
                 }
+                for w in 0..s.workers.len() {
+                    let about = worker_info(s.workers[w], s.is_heard(s.workers[w]))
+                    s.emit(i, "Target.targetCreated", "{\"targetInfo\":$about}")
+                }
             }
             ok()
         }
@@ -60,11 +70,15 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
                 if t > 0 { out.push(",") }
                 out.push(target_info(s.tabs[t], s.has_session(s.tabs[t].page)))
             }
+            for w in s.workers { out.push(",${worker_info(w, s.is_heard(w))}") }
             out.push("]}")
             .Now { result: move out }
         }
         "Target.getTargetInfo" => {
             let id = text_or_empty(p, "targetId")?
+            let own = s.sessions[i].worker
+            let known = if id.is_empty() && own != 0 { s.worker_at(s.sessions[i].page, own) } else { s.worker_named(id) }
+            if known is .Some(w) { return .Now { result: "{\"targetInfo\":${worker_info(s.workers[w], s.is_heard(s.workers[w]))}}" } }
             let at = if id.is_empty() { s.tab_at(s.sessions[i].page) } else { s.tab_named(id) }
             match at {
                 .Some(t) => .Now { result: "{\"targetInfo\":${target_info(s.tabs[t], true)}}" }
@@ -111,6 +125,11 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
         }
         "Target.activateTarget" => if s.tab_named(text_param(p, "targetId")?).is_some() { ok() } else { fail refuse_with("No target with given id found") }
         "Target.attachToTarget" => {
+            if s.worker_named(text_param(p, "targetId")?) is .Some(w) {
+                if !flag_or(p, "flatten", false)? { fail refuse_with("Only flat sessions are supported") }
+                let id = s.attach_worker(link, w, i)
+                return .Now { result: "{\"sessionId\":\"$id\"}" }
+            }
             let .Some(t) = s.tab_named(text_param(p, "targetId")?) else { fail refuse_with("No target with given id found") }
             if !flag_or(p, "flatten", false)? { fail refuse_with("Only flat sessions are supported") }
             let id = s.attach(link, t, i, false)
@@ -128,7 +147,7 @@ fn Server.browser_call(mut s: Server, link: u32, i: u64, r: Request, p: std.json
             for k in 0..s.sessions.len() {
                 if s.sessions[k].link == link && s.sessions[k].id == id && !id.is_empty() {
                     s.answer_with(link, r.id, r.session, "{}")
-                    s.tell_detached(k)
+                    if s.sessions[k].worker == 0 { s.tell_detached(k) } else if s.worker_at(s.sessions[k].page, s.sessions[k].worker) is .Some(w) { s.announce_end(k, s.workers[w].id) }
                     s.end_session(k)
                     return .Later
                 }
@@ -150,11 +169,11 @@ fn Server.number_of(s: Server, context: view str) -> u32 {
     DEFAULT_CONTEXT
 }
 fn Server.has_session(s: Server, page: u32) -> bool {
-    for x in s.sessions { if x.page == page { return true } }
+    for x in s.sessions { if x.page == page && x.worker == 0 { return true } }
     false
 }
 fn Server.is_attached(s: Server, link: u32, page: u32) -> bool {
-    for x in s.sessions { if x.link == link && x.page == page { return true } }
+    for x in s.sessions { if x.link == link && x.page == page && x.worker == 0 { return true } }
     false
 }
 
@@ -173,7 +192,7 @@ fn Server.create_tab(mut s: Server, context: str, url: str, width: u32, height: 
     let id = s.make_id('T', page)
     s.tabs.push(Tab {
         page, id: id.clone(), context: context.clone(), context_number: s.number_of(context), url: "about:blank", title: "", mime: "text/html", document: 0, loading: 0
-        reached: [], width, height, dpr: 1.0, scripts: 0
+        reached: [], width, height, dpr: 1.0, scripts: 0, watched: (false, false)
     })
     s.command(page, .Create)
     s.command(page, .SetViewport { width, height, dpr: 1.0 })
@@ -187,7 +206,12 @@ fn Server.create_tab(mut s: Server, context: str, url: str, width: u32, height: 
         // Nothing runs in an empty page, so waiting for the driver costs nothing.
         if s.sessions[i].auto_attach { let _ = s.attach(s.sessions[i].link, t, i, true) }
     }
-    if url != "about:blank" && !url.is_empty() { s.command(page, .Navigate { url: url.clone(), referrer: "" }) }
+    if url != "about:blank" && !url.is_empty() {
+        s.command(page, .Navigate { url: url.clone(), referrer: "" })
+    } else {
+        // The page doesn't tell of its empty document, which was there before any session.
+        for name in [Name.Commit, .Parsed, .Loaded, .AlmostIdle, .Idle] { s.tabs[s.tabs.len() - 1].reached.push(Milestone { name, at: 0.0 }) }
+    }
     id
 }
 
@@ -214,6 +238,10 @@ fn Server.close_tab(mut s: Server, t: u64) {
         } else { left.push(move w) }
     }
     s.waiting = move left
+    // The page takes its workers along, and has nothing more to tell of them.
+    s.drop_workers(page)
+    s.tabs[t].watched = (false, false)
+    for x in mut s.sessions { if x.page == page { x.auto_attach = false } }
     let k: u64 = 0
     while k < s.sessions.len() {
         if s.sessions[k].page == page {

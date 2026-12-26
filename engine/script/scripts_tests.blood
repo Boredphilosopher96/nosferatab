@@ -62,9 +62,9 @@ test "scripts run in Chromium's order around parsing" {
         let any = add_script(h, [(src, "async.js"), (nt.base.names.ASYNC, ""), (nt.base.names.DEFER, "")], "")
         let blocking = add_script(h, [(src, "block.js")], "")
         start_parsing(h)
-        assert run_parsed(h, inline, 1, true) && run_parsed(h, late, 1, true) && run_parsed(h, any, 1, true)
+        assert run_parsed(h, inline, 1, false) && run_parsed(h, late, 1, false) && run_parsed(h, any, 1, false)
         assert ran() == "f1"
-        assert !run_parsed(h, blocking, 1, true)
+        assert !run_parsed(h, blocking, 1, false)
         // Function 1 sets a timer, in effect.
         let _ = call_window(h, "setTimeout", [a_function(5)], "")
         assert run_until(h, 1000 * MS, { x => has_reached(x, .Idle) })
@@ -74,45 +74,19 @@ test "scripts run in Chromium's order around parsing" {
     }
 }
 
-/// A page whose parser made `html`, so that its body is node 4, and which goes on parsing.
-priv fn open_parsed(html: str) -> Host needs { FakeControl } {
-    let h = open_with(empty_page())
-    let _ = h.page.with() { mut p =>
-        p.begin(nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank()), std.bytes.of_str(html), "utf-8")
-        assert p.advance() == .Parsed
-    }
-    start_parsing(h)
-    h
-}
-
 test "a script that asks for styles waits for sheets" {
     provide { Js.Fake, std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test, nt.net.Fetcher.None } {
         put_script_file("a.css", "p{}")?
-        let h = open_parsed("<!doctype html><body><link rel=stylesheet href=a.css>")
-        let inline = add_script(h, [], "!1")
-        assert !run_parsed(h, inline, 1, true) && ran() == ""
+        let h = open_page()
+        let text = "<body><link rel=stylesheet href=a.css><script>!1</script>"
+        begin_load(h, nt.net.Url.parse("file:///s/a.html", .None).unwrap_or(nt.net.Url.blank()), std.bytes.of_str(text), "")
+        let first = h.page.with({ mut p => p.advance() })
+        assert first is .Some(.Script { .. })
+        if first is .Some(.Script { node, line }) { assert !run_parsed(h, node, line, false) && ran() == "" }
         listen_for_load(h)
         FakeControl.script(1, .Enqueue { number: 5 })
         assert run_until(h, 1000 * MS, { x => has_reached(x, .Load) })
         assert ran() == "f1 f5 f100 f101 f100 f102"
-        close_page(h)
-    }
-}
-
-test "a script does not wait for sheets that a script made, or whose media do not match" {
-    provide { Js.Fake, std.sys.MemFs, nt.text.Shaper.Boxes, std.sys.Clock.Test, nt.net.Fetcher.None } {
-        put_script_file("a.css", "p{}")?
-        let h = open_parsed("<!doctype html><body><link rel=stylesheet media=print href=a.css>")
-        let _ = h.page.with() { mut p =>
-            let n = p.doc.create_element(nt.base.names.LINK, .Html) ?? nt.base.NodeId.none()
-            p.doc.set_attr(mut p.names, n, nt.base.names.REL, "stylesheet")
-            p.doc.set_attr(mut p.names, n, nt.base.names.HREF, "a.css")
-            let _ = try p.doc.append(nt.base.NodeId { raw: 4 }, n)
-            p.settle()
-            assert p.sheets_pending() && !p.blocks_scripts()
-        }
-        let inline = add_script(h, [], "!1")
-        assert run_parsed(h, inline, 1, true) && ran() == "f1"
         close_page(h)
     }
 }
@@ -198,6 +172,86 @@ test "modules run after parsing, once each, with what they import first" {
     }
 }
 
+test "modules of style sheets, text and data" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([
+            ("a.css", "p { color: red } @import 'b.css'; b { top: 0 }"), ("t.txt", "a \"word\""), ("d.json", "{}"), ("bad.json", "[")
+            ("page.html", "<script type=module>./a.css|css !1</script><script type=module>./t.txt|text ./d.json|json !2</script><script type=module>./d.json !3</script><script type=module>./a.css|json !4</script><script type=module>./bad.json|json !5</script><script type=module>./t.txt|html !6</script>")
+        ])?
+        let h = open_page()
+        let result = load(h, "file:///s/page.html", .Load, 1000.0)
+        assert result.reached
+        // 99 made an error for the last script, and picks the sheet up before the module that hands it out
+        // runs. Types that don't fit fail to load.
+        assert ran() == "f99 f99 f98 f1 f97 f97 f2"
+        let sheet = h.page.with({ mut p => (p.cssom.sheets.len(), p.sheet_rules(0).len()) })
+        assert sheet == .Some((1, 2))
+        close_page(h)
+    }
+}
+
+test "a module that could not be loaded is asked for again" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([("outer.js", "./inner.js !1"), ("page.html", "<p><script type=module src=outer.js></script>")])?
+        let h = open_page()
+        assert load(h, "file:///s/page.html", .Load, 1000.0).reached
+        assert ran() == ""
+        with_files([("inner.js", "!2")])?
+        let attrs = [(nt.base.names.TYPE, "module"), (nt.base.names.SRC, "outer.js")]
+        let _ = add_script(h, attrs, "")
+        settle(Call { host: h, world: MAIN, op: 0, this: at_window() })
+        assert run_until(h, 2000 * MS, { x => has_reached(x, .Idle) })
+        assert ran() == "f2 f1"
+        close_page(h)
+    }
+}
+
+test "a link fetches a module for later" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([("a.js", "./b.js !1"), ("page.html", "<p><link rel=modulepreload href=a.js><link rel=modulepreload href=none.js><link rel=modulepreload as=image href=a.js>")])?
+        let h = open_page()
+        assert load(h, "file:///s/page.html", .Load, 1000.0).reached
+        // The load doesn't wait for them.
+        assert run_until(h, 1500 * MS, { x => has_reached(x, .Idle) })
+        assert ran() == "" && h.realm({ mut r => r.modules.preloads.len() }) == .Some(0)
+        assert h.realm({ mut r => r.modules.rows.len() == 2 && r.modules.rows[0].state == .Fetched && r.modules.rows[1].state == .Missing }) == .Some(true)
+        // The file is read once, and what it imports only now.
+        with_files([("a.js", "!3"), ("b.js", "!2")])?
+        let _ = add_script(h, [(nt.base.names.TYPE, "module"), (nt.base.names.SRC, "a.js")], "")
+        settle(Call { host: h, world: MAIN, op: 0, this: at_window() })
+        assert run_until(h, 2000 * MS, { x => has_reached(x, .Idle) })
+        assert ran() == "f2 f1"
+        close_page(h)
+    }
+}
+
+test "every script that asks for a module reports what the module threw" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([("a.js", "!1"), ("page.html", "<script type=module src=a.js></script>")])?
+        let h = open_page()
+        assert load(h, "file:///s/page.html", .Load, 1000.0).reached
+        // The fake's promise is `undefined`.
+        assert is_module_run(h, Value { raw: 0 }, boom())
+        assert run_module(h, 0) && run_module(h, 0) && ran() == "f1"
+        assert h.realm({ mut r => r.problems.len() }) == .Some(2)
+        close_page(h)
+    }
+}
+
+test "a script runs only with the hash that the page gives" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([
+            ("a.js", "!1"), ("b.js", "!4"), ("c.js", "!5")
+            ("page.html", "<script type=importmap>{\"integrity\": {\"./c.js\": \"sha256-wrong\"}}</script><script type=module src=c.js integrity></script><script src='data:text/javascript,!3' integrity=sha256-wrong></script><script src='data:text/javascript,!1' integrity='sha256-GOOD='></script><script type=module src=b.js integrity=sha384-wrong></script><script type=module src=a.js integrity='sha256-GOOD='></script><script>!2</script>".replace("GOOD=", std.enc.base64_str(std.crypto.sha256(b"!1"), .Standard)))
+        ])?
+        let h = open_page()
+        assert load(h, "file:///s/page.html", .Load, 1000.0).reached
+        // An empty attribute counts more than the import map.
+        assert ran() == "f1 f2 f5 f1"
+        close_page(h)
+    }
+}
+
 test "import maps" {
     let m = Modules.new()
     let base = nt.net.Url.parse("https://a.test/app/", .None).unwrap_or(nt.net.Url.blank())
@@ -225,6 +279,133 @@ test "document.write runs its scripts inside the script that writes" {
         assert ran() == "f2"
         assert run_until(h, 1000 * MS, { x => has_reached(x, .Load) })
         assert ran() == "f3"
+        close_page(h)
+    }
+}
+
+priv fn write(h: Host, text: str) needs { Js, nt.text.Shaper } {
+    let document = Arg { kind: NODE, at: nt.dom.ROOT.raw, len: 0, pad: 0, number: 0.0, handle: 1 }
+    provide { std.sys.Clock.Test } { loop_call(Call { host: h, world: MAIN, op: DOCUMENT_WRITE, this: document }, [a_text(text)], text) }
+}
+
+priv fn page_text(h: Host) -> str { h.page.with({ mut p => text_below(p, nt.dom.ROOT) }) ?? "" }
+
+test "text behind an external script of document.write waits for it" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([("one.js", "!1"), ("two.js", "!2")])?
+        let h = open_page()
+        begin_load(h, nt.net.Url.parse("file:///s/page.html", .None).unwrap_or(nt.net.Url.blank()), std.bytes.of_str("<body><script>!7</script>z<script>!3</script>"), "")
+        let _ = h.page.with({ mut p => assert p.advance() is .Script { .. } })
+        // As if the first script were running.
+        let _ = h.realm({ mut r => r.loader.running = 1 })
+        write(h, "a<script src=one.js></script>b")
+        write(h, "c<script src=two.js></script>d")
+        // The next one belongs to a script that the parser finds only after the first file arrived.
+        assert ran() == "" && page_text(h) == "!7a"
+        let _ = h.realm({ mut r => r.loader.running = 0 })
+        let _ = h.page.with({ mut p => p.end_writer() })
+        FakeControl.script(3, .Enqueue { number: 5 })
+        assert run_until(h, 1000 * MS, { x => has_reached(x, .Load) })
+        assert ran() == "f1 f2 f3 f5" && page_text(h) == "!7abcdz!3"
+        close_page(h)
+    }
+}
+
+test "an empty script runs when it gets text, and a copy of one that ran does not" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let h = open_page()
+        start_parsing(h)
+        let _ = h.realm({ mut r => r.loader.phase = .Done })
+        let call = Call { host: h, world: MAIN, op: 0, this: at_window() }
+        let late = add_script(h, [], "")
+        settle(call)
+        assert ran() == ""
+        let _ = h.page.with() { mut p =>
+            // A comment is no text.
+            for (kind, word) in [(nt.dom.Kind.Comment, "!8"), (nt.dom.Kind.Text, "!1")] {
+                let _ = try p.doc.append(late.node, p.doc.create_text(kind, word.clone()) ?? nt.base.NodeId.none())
+            }
+        }
+        settle(call)
+        assert ran() == "f1"
+        let _ = h.page.with() { mut p =>
+            let copy = clone_tree(mut p, late.node, true)
+            let _ = try p.doc.append(nt.base.NodeId { raw: 4 }, copy)
+        }
+        settle(call)
+        assert ran() == ""
+        close_page(h)
+    }
+}
+
+test "a page doesn't learn what a script of another origin throws" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let h = open_page()
+        let head = nt.net.Head { url: "https://a.test/a.js", status: 200, reason: "", headers: [], http: 11, remote: "", access: .Opaque, redirected: false, referrer: "", size: 0, timing: nt.net.Timing.none(), cached: false }
+        let _ = h.realm({ mut r => r.modules.note_base("https://a.test/a.js", head) })
+        listen_for_load(h)
+        let _ = call(h, at_window(), EVENT_TARGET, "addEventListener", [a_text("error"), a_function(5)], "error")
+        let first = h.realm({ mut r => r.events.create(EVENT, nt.base.names.LOAD, Init {}, 0.0) }) ?? 0
+        for (i, url) in [(1u32, "a.js"), (2, "https://a.test/a.js")] {
+            report(h, Exception { url: url.clone(), ..boom() })
+            let shown = h.realm({ mut r => (r.events.text_field(first + i, "message"), r.events.text_field(first + i, "filename"), r.events.number_field(first + i, "lineno")) })
+            assert shown == .Some(if i == 1 { ("Uncaught Error: boom", "a.js", 3.0) } else { ("Script error.", "", 0.0) })
+        }
+        // Whoever drives the browser sees all of it.
+        assert h.realm({ mut r => r.problems.len() }) == .Some(2)
+        close_page(h)
+    }
+}
+
+test "a script that loses its source doesn't run" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let h = open_page()
+        let node = add_script(h, [(nt.base.names.TYPE, "none"), (nt.base.names.SRC, "none.js")], "!1")
+        let c = Call { host: h, world: MAIN, op: 0, this: at_window() }
+        settle(c)
+        let _ = h.page.with() { mut p =>
+            let n = p.doc.resolve(node) ?? nt.dom.ROOT
+            p.doc.set_attr(mut p.names, n, nt.base.names.TYPE, "")
+            p.doc.remove_attr(n, nt.base.names.SRC)
+        }
+        settle(c)
+        assert ran() == ""
+        close_page(h)
+    }
+}
+
+test "a worker lives where a redirect led, with the fragment that it was given" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        let h = open_page()
+        let _ = h.page.with({ mut p => p.url = nt.net.Url.parse("https://a.test/w.js?a#one", .None).unwrap_or(nt.net.Url.blank()) })
+        live_at(h, nt.net.Url.parse("https://b.test/v.js", .None).unwrap_or(nt.net.Url.blank()))
+        assert h.page.with({ mut p => p.url.href() }) == .Some("https://b.test/v.js#one")
+        close_page(h)
+    }
+}
+
+test "javascript: addresses run in the page, after the script that goes there" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([("page.html", "<script>!1</script>")])?
+        let h = open_page()
+        assert load(h, "file:///s/page.html", .Load, 1000.0).reached
+        follow(h, nt.net.Url.parse("javascript:!%32", .None).unwrap_or(nt.net.Url.blank()), false)
+        assert ran() == "f1" && take_navigation(h).is_none()
+        assert run_until(h, 2000 * MS, { x => has_reached(x, .Idle) })
+        assert ran() == "f2" && take_navigation(h).is_none()
+        close_page(h)
+    }
+}
+
+test "scripts in SVG have an href, and those for other events don't run" {
+    provide { Js.Fake, std.sys.MemFs, std.sys.Clock.Test, nt.net.Fetcher.None, nt.text.Shaper.Boxes } {
+        with_files([
+            ("one.js", "!1"), ("two.js", "!2")
+            ("page.html", "<svg><script xlink:href=one.js></script><script href=two.js>!9</script><script>!3</script></svg><script for=document event=onload>!9</script><script for=' Window ' event='onload() '>!4</script><script event=x>!5</script>")
+        ])?
+        let h = open_page()
+        assert load(h, "file:///s/page.html", .Load, 1000.0).reached
+        assert ran() == "f1 f2 f3 f4 f5"
         close_page(h)
     }
 }

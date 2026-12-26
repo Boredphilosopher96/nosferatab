@@ -103,9 +103,16 @@ compare pictures with it.
 
 **Fixed costs on the Mac.** V8 from process start to the end of a small script, with 120 interfaces: 4.9 ms
 and 11.1 MB with all of them on the global object, 3.3 ms and 8.7 MB from a startup snapshot, and 2.4 ms and
-5.8 MB when each interface is built the first time a script names it. **So we build them on first use and
-don't need a snapshot.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
+5.8 MB when each interface is built the first time a script names it. **So we build them on first use.** V8's memory switches save at most 0.3 MB and are left alone. The first system font
 costs 5.8 ms, more than V8, so it is asked for on its own thread, and only when a page uses one.
+
+**What a new page costs.** Every page needs a V8 context, and whatever is put into one is paid for by every
+page. So nothing is set up there: web APIs written in JavaScript have stand-ins in V8's template (`Late` in
+`engine/script/js.blood`), and the first use of one runs the script that makes its group. The fetch library
+finishes only the classes that a page gets to see. The shipped program also carries a snapshot of a new
+context, 0.5 MB, which `tools/build.sh` makes, so it can't differ from the program. Copying it takes 7 million
+instructions instead of 13 to build one, and V8's own bare context is 4 of these. A snapshot of a context with
+the setup scripts run costs more than the scripts it saves: 0.12 MB in each page.
 
 ## Budgets
 
@@ -230,6 +237,7 @@ Layout results, HTTP answers, images and glyphs are kept too, and are still to b
 | Matching selectors | Rules bucketed by rightmost id, class or tag; ancestor filter as in Blink; style sharing between like siblings |
 | Recomputing after a change | Invalidation sets built from the selectors, so that `.open` touches only what it can affect |
 | Layout | Results cached by constraint space, and kept from one layout to the next. Only changed boxes and those around them are laid out again, with the same result as a full layout (`engine/layout/kept.blood`). Only what changed is copied into the fragment tree while every fragment keeps its row (`patch.blood`) |
+| `@scope` | The roots of each scope for the element asked about and its ancestors, by sheet and rule. An element takes over its parent's. They last for one matcher, so for one unchanged document |
 | Shaping | A cache by word, font and size, as in Blink |
 | Painting | Display list pieces kept per stacking context. Only tiles whose content changed are drawn |
 | Encoding | PNG bands compressed separately and in parallel. A band that did not change is not compressed again |

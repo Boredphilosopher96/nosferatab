@@ -22,7 +22,13 @@ pub fn Vars.get(v: Vars, name: nt.base.Atom) -> Option<u32> {
 
 /// The winning declaration of one custom property on one element.
 @derive(Copy)
-pub struct VarDecl { pub name: nt.base.Atom, pub text: u32, pub substitutes: bool }
+pub struct VarDecl {
+    pub name: nt.base.Atom
+    pub text: u32
+    pub substitutes: bool
+    /// One more than a row in `Cascade.backs`, or 0.
+    pub backs: u32 = 0
+}
 
 @derive(Copy, Eq)
 priv enum Progress { Waiting, Running, Valid, Invalid }
@@ -57,6 +63,10 @@ pub struct Substitution {
     pub font: Option<FontGroup>
     pub line: LineHeight
     pub env: Env
+    /// What `media()` in `if()` asks about.
+    pub media: nt.css.Media
+    /// Some `if()` had a `style()` with more than one property.
+    pub is_partial: bool
     /// The font above is the parent's until the element has its own. Values that need it are invalid
     /// until then, as Blink makes them when `font-size` refers to one.
     pub has_font: bool
@@ -68,8 +78,12 @@ pub struct Substitution {
     priv running: u32
     /// The attributes of the element, for `attr()`. Empty when nothing on the element uses it.
     pub attrs: Vec<nt.dom.Attr>
+    /// What a value that comes out as `revert` stands for, by `VarDecl.backs`.
+    pub backs: Vec<Backs>
     /// The lowest position of the cycles found so far that are not closed, or `NO_CYCLE`.
     priv cycle: u32
+    /// How many properties were being resolved when the last of them was found. What starts later is no part of it.
+    priv cycle_end: u32
 }
 priv const NO_CYCLE: u32 = 0xffff_ffff
 
@@ -77,12 +91,13 @@ priv const NO_CYCLE: u32 = 0xffff_ffff
 pub fn Substitution.new(
     move parent: Vars, decls: [VarDecl], known: Registry, env: Env
 ) -> Substitution {
+    let media = nt.css.Media { width: env.viewport.w.to_f64(), height: env.viewport.h.to_f64() }
     let own: Vec<OwnVar> = []
     for d in decls { own.push(OwnVar { decl: d, progress: .Waiting, text: 0, position: 0, known: known.find(d.name) }) }
     own.sort_by({ (a: OwnVar, b: OwnVar) -> Ordering => a.decl.name.raw.cmp(b.decl.name.raw) })
     Substitution {
-        parent: move parent, whole: .None, font: .None, line: .Normal, env, has_font: false, waits: false
-        own: move own, running: 0, attrs: [], cycle: NO_CYCLE
+        parent: move parent, whole: .None, font: .None, line: .Normal, env, media, is_partial: false, has_font: false, waits: false
+        own: move own, running: 0, attrs: [], backs: [], cycle: NO_CYCLE, cycle_end: 0
     }
 }
 
@@ -149,18 +164,29 @@ priv fn resolve_own(mut s: Substitution, names: nt.base.Atoms, known: Registry, 
     s.own[i].position = position
     s.running += 1
     let row: Option<u32> = .Some(decl.text)
-    if decl.substitutes {
+    let at_most: u32 = 0
+    while decl.substitutes {
         let raw = texts.row(decl.text).to_owned()
         let joined = Joined.new()
         row = if s.substitute(names, known, mut texts, raw, mut joined, depth + 1) {
             .Some(texts.put(std.mem.take(mut joined.text)))
         } else { .None }
+        let .Some(r) = row else { break }
+        if decl.backs == 0 || at_most > MAX_DEPTH { break }
+        let to = s.backs[decl.backs.to_u64() - 1]
+        let next = match wide_keyword(texts.row(r)) { .Some(.Revert) => to.revert, .Some(.RevertLayer) => to.layer, .Some(.RevertRule) => to.rule, _ => { break } }
+        // Without a next one the keyword stays, and counts as `unset`.
+        let .Some(d) = next else { break }
+        decl = d
+        row = .Some(d.text)
+        at_most += 1
     }
+    // Every property from the start of a cycle to its end is part of it, and all are invalid.
+    if s.in_cycle() { row = .None }
     s.running = position
-    // Every property from the start of a cycle up to here is part of it, and all are invalid.
-    if s.cycle <= position {
-        row = .None
-        if s.cycle == position { s.cycle = NO_CYCLE }
+    if position <= s.cycle {
+        s.cycle = NO_CYCLE
+        s.cycle_end = 0
     }
     let at = s.own[i].known
     let is_typed = if at is .Some(k) { known.all[k].syntax.is_some() } else { false }
@@ -208,11 +234,15 @@ priv fn Substitution.typed(mut s: Substitution, known: Registry, at: u64, mut te
     .Some(texts.put(computed_text(syntax, value, font, s.line, s.env)))
 }
 
+/// Whether the property being resolved is part of a cycle.
+priv fn Substitution.in_cycle(s: Substitution) -> bool { s.running > s.cycle && s.running <= s.cycle_end }
+
 /// The value `var(name)` stands for.
 priv fn lookup(mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, name: nt.base.Atom, depth: u32) -> Option<u32> needs { nt.text.Shaper } {
     let .Some(i) = find_own(s, name) else { return s.parent.get(name) }
     if s.own[i].progress == .Running {
         s.cycle = std.num.min(s.cycle, s.own[i].position)
+        s.cycle_end = s.running
         return .None
     }
     resolve_own(mut s, names, known, mut texts, i, depth)
@@ -234,7 +264,7 @@ pub fn Substitution.substitute(
         if k.kind == .Eof { return ok }
         if k.kind == .Function && is_substitution(src, k) {
             let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
-            if !s.replace(names, known, mut texts, source, k, args, mut out, depth) { ok = false }
+            if !s.replace(names, known, mut texts, source, k, args, mut out, depth, ok) { ok = false }
         } else if !append(mut out, source, k) { return false }
     }
     false
@@ -243,12 +273,12 @@ pub fn Substitution.substitute(
 /// Appends what one substitution function stands for.
 priv fn Substitution.replace(
     mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, k: nt.css.Token
-    span: nt.css.Span, mut out: Joined, depth: u32
+    span: nt.css.Span, mut out: Joined, depth: u32, ok: bool
 ) -> bool needs { nt.text.Shaper } {
     let src: [u8] = source
     let is_var = nt.css.text_is(src, k, "var")
     if nt.css.text_is(src, k, "attr") { return s.replace_attr(names, known, mut texts, source, span, mut out, depth) }
-    // `if()` is not built, and counts as invalid.
+    if nt.css.text_is(src, k, "if") { return s.replace_if(names, known, mut texts, source, span, mut out, depth) }
     if !is_var && !nt.css.text_is(src, k, "env") { return false }
     let args = nt.css.Tokenizer.over(src, span)
     let first = next_solid(mut args)
@@ -259,27 +289,107 @@ priv fn Substitution.replace(
             let value = lookup(mut s, names, known, mut texts, atom, depth)
             // Inside a cycle not even a fallback helps. Outside it, the property that started the
             // cycle has already closed it.
-            if s.cycle != NO_CYCLE { return false }
+            if s.in_cycle() { return false }
             if value is .Some(row) { return append_all(mut out, texts.row(row)) }
         }
     }
-    if !is_var && environment(nt.css.text_of(src, first)) is .Some(value) { return append_all(mut out, value) }
+    // Once the whole is invalid, no fallback is looked at.
+    if !ok { return false }
     let comma = next_solid(mut args)
+    // Only a variable with two dimensions takes numbers, and those are there on foldable screens only.
+    let plain = comma.kind != .Number
     while !is_var && comma.kind == .Number { comma = next_solid(mut args) }
+    if !is_var && plain && env_text(nt.css.text_of(src, first)) is .Some(value) { return append_all(mut out, value) }
     if comma.kind != .Comma { return false }
     let fallback = Joined.new()
     if !s.substitute(names, known, mut texts, trim(source, comma.end, span.end), mut fallback, depth + 1) { return false }
     append_all(mut out, fallback.text)
 }
 
-/// What `env()` knows on a desktop, where nothing covers the window. For other names it gives its fallback.
-priv fn environment(name: view str) -> Option<str> {
-    if name == "preferred-text-scale" { return .Some("1") }
-    if name.starts_with("safe-area-inset-") || name.starts_with("safe-area-max-inset-") || name.starts_with("keyboard-inset-") {
-        for side in ["-top", "-right", "-bottom", "-left"] { if name.ends_with(side) { return .Some("0px") } }
-        if name == "keyboard-inset-width" || name == "keyboard-inset-height" { return .Some("0px") }
+/// `if(condition: value; …)`: the value of the first branch whose condition holds. ResolveIfInto in Blink.
+priv fn Substitution.replace_if(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span
+    mut out: Joined, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    let at = span.start
+    while at < span.end {
+        let colon = find_outside(source, nt.css.Span { start: at, end: span.end }, .Colon)
+        if colon == span.end { return false }
+        let end = find_outside(source, nt.css.Span { start: colon + 1, end: span.end }, .Semicolon)
+        let asked = nt.css.Span { start: at, end: colon }
+        let styles = s.style_tests(names, known, mut texts, source, asked, depth)
+        if s.cycle != NO_CYCLE { return false }
+        let .Some(holds) = nt.css.if_matches(source, asked, s.media, styles) else { return false }
+        if holds {
+            let value = Joined.new()
+            return s.substitute(names, known, mut texts, trim(source, colon + 1, end), mut value, depth + 1) && append_all(mut out, value.text)
+        }
+        at = end + 1
     }
-    .None
+    false
+}
+
+/// The answers of the `style()` functions in a condition, for [[nt.css.if_matches]].
+priv fn Substitution.style_tests(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> u64 needs { nt.text.Shaper } {
+    let src: [u8] = source
+    let t = nt.css.Tokenizer.over(src, span)
+    let answers: u64 = 0
+    for bit in 0..64u32 {
+        let k = t.next()
+        while k.kind != .Eof && !(k.kind == .Function && nt.css.text_is(src, k, "style")) { k = t.next() }
+        if k.kind == .Eof { break }
+        let args = nt.css.Span { start: k.end, end: skip_block(mut t) }
+        if s.style_holds(names, known, mut texts, source, args, depth) { answers |= 1u64 << bit }
+    }
+    answers
+}
+
+/// `style(--name)` and `style(--name: value)`. EvalIfStyleFeature in Blink.
+priv fn Substitution.style_holds(
+    mut s: Substitution, names: nt.base.Atoms, known: Registry, mut texts: Table<str>, source: view str, span: nt.css.Span, depth: u32
+) -> bool needs { nt.text.Shaper } {
+    let src: [u8] = source
+    let args = nt.css.Tokenizer.over(src, span)
+    let first = next_solid(mut args)
+    let then = next_solid(mut args)
+    let name = if first.kind == .Ident { nt.css.text_of(src, first) } else { "" }
+    if !name.starts_with("--") || !(then.kind is .Colon | .Eof) {
+        s.is_partial = true
+        return false
+    }
+    let .Some(atom) = names.find(name) else { return false }
+    let .Some(row) = lookup(mut s, names, known, mut texts, atom, depth + 1) else { return false }
+    if then.kind == .Eof { return true }
+    let have = texts.row(row).trim()
+    let want = Joined.new()
+    s.substitute(names, known, mut texts, trim(source, then.end, span.end), mut want, depth + 1) && want.text.trim() == have
+}
+
+/// Where the first token of a kind stands that is in no block, or the end of the span.
+priv fn find_outside(source: view str, span: nt.css.Span, kind: nt.css.Tok) -> u32 {
+    let t = nt.css.Tokenizer.over(source, span)
+    while true {
+        let k = t.next()
+        if k.kind == .Eof { return span.end }
+        if k.kind == kind { return k.start }
+        if k.kind is .Function | .LParen | .LBracket | .LBrace { let _end = skip_block(mut t) }
+    }
+    span.end
+}
+
+/// What the browser itself sets for `env()`: SetDefaultEnvironmentVariables in Blink's
+/// core/css/style_environment_variables.cc. The names tell capitals apart.
+priv fn env_text(name: str) -> Option<str> {
+    match name {
+        "safe-area-inset-top" | "safe-area-inset-right" | "safe-area-inset-bottom" | "safe-area-inset-left"
+        | "safe-area-max-inset-top" | "safe-area-max-inset-right" | "safe-area-max-inset-bottom" | "safe-area-max-inset-left"
+        | "keyboard-inset-top" | "keyboard-inset-right" | "keyboard-inset-bottom" | "keyboard-inset-left"
+        | "keyboard-inset-width" | "keyboard-inset-height" => .Some("0px")
+        "preferred-text-scale" => .Some("1")
+        _ => .None
+    }
 }
 
 /// `attr(name type?, fallback?)`. A value for `type()` goes in as it is, without a check of its syntax.

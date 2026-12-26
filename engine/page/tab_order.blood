@@ -1,0 +1,175 @@
+/// Where Tab goes. An open popover isn't a stop at its place in the document: it comes right after the
+/// button that opened it. Follows Blink's core/page/focus_controller.cc, without
+/// frames. The stops of a shadow tree stand where its host is.
+namespace nt.page
+
+/// An element that Tab may stop at, or one that leads to such elements.
+@derive(Copy)
+priv struct Stop {
+    node: nt.base.NodeId
+    /// The invoker of the open popover that it is in, or none. FocusNavigation::FindOwner.
+    owner: nt.base.NodeId
+    /// FocusController::AdjustedTabIndex.
+    index: i32
+    /// Element::IsKeyboardFocusableSlow.
+    is_real: bool
+    /// Whether the search may answer with it. The place it starts from may be no stop.
+    counts: bool
+}
+
+/// An open popover and the button that opened it.
+@derive(Copy)
+priv struct Invoked { popover: nt.base.NodeId, invoker: nt.base.NodeId }
+
+/// All stops in tree order.
+priv struct TabOrder { stops: Vec<Stop>, invoked: Vec<Invoked>, backward: bool }
+
+/// InvokerForOpenPopover, for all that are open. A popover that holds its own invoker has none.
+priv fn invoked_popovers(p: Page) -> Vec<Invoked> {
+    let out: Vec<Invoked> = []
+    for popover in p.states.on_top {
+        if !p.is_popover_open(popover) { continue }
+        let .Some(i) = find_overlay(p, popover) else { continue }
+        let .Some(invoker) = p.connected(p.overlays.rows[i].invoker) else { continue }
+        if p.doc.is_within_host(invoker, popover) { continue }
+        // The last popover that a button opened is its own.
+        out.retain({ x => x.invoker != invoker })
+        out.push(Invoked { popover, invoker })
+    }
+    out
+}
+
+/// Element::GetOpenPopoverTarget.
+priv fn TabOrder.popover_of(t: TabOrder, invoker: nt.base.NodeId) -> nt.base.NodeId {
+    for x in t.invoked { if x.invoker == invoker { return x.popover } }
+    nt.base.NodeId.none()
+}
+
+priv fn owner_of(p: Page, invoked: [Invoked], n: nt.base.NodeId) -> nt.base.NodeId {
+    if invoked.len() == 0 { return nt.base.NodeId.none() }
+    let at = n
+    while !at.is_none() {
+        for x in invoked { if x.popover == at { return x.invoker } }
+        at = p.doc.parent_or_host(at)
+    }
+    at
+}
+
+/// The next element that Tab stops at, or none past the last. Positive `tabindex` values come first,
+/// in order, then the rest in tree order.
+pub fn Page.tab_stop(mut p: Page, backward: bool) -> nt.base.NodeId needs { nt.text.Shaper } {
+    p.bring_to(.Paint)
+    let none = nt.base.NodeId.none()
+    let began = if p.states.focus.is_none() { p.connected(p.input.start) ?? none } else { p.states.focus }
+    let t = TabOrder { stops: [], invoked: invoked_popovers(p), backward }
+    let radios = radio_stops(p)
+    let lists: Vec<(nt.base.NodeId, nt.base.NodeId)> = []
+    let start: Option<u64> = .None
+    let at = nt.dom.ROOT
+    while !at.is_none() {
+        if p.doc.kind(at) == .Element {
+            let is_real = is_tab_stop(p, mut radios, at) && is_list_stop(mut lists, p, at)
+            // One that can't have focus itself leads to its popover.
+            let leads = !is_real && !t.popover_of(at).is_none()
+            if is_real || leads || at == began {
+                let given = p.tab_index(at) ?? 0
+                // From a point that is not a stop, the stop at that very point counts as ahead.
+                if at == began && p.states.focus.is_none() && !backward {
+                    start = .Some(t.stops.len())
+                    t.stops.push(Stop { node: none, owner: owner_of(p, t.invoked, at), index: 0, is_real: false, counts: false })
+                } else if at == began { start = .Some(t.stops.len()) }
+                t.stops.push(Stop {
+                    node: at, owner: owner_of(p, t.invoked, at), index: if leads || p.states.focus.is_none() && at == began { 0 } else { given }
+                    is_real, counts: is_real || leads
+                })
+            }
+        }
+        at = p.doc.flat_next_in(at, nt.dom.ROOT)
+    }
+    if start is .Some(i) { t.across(i) } else { t.within(none, .None, 0) }
+}
+
+/// The next stop of one scope after the one at `from`, or its first. ScopedFocusNavigation's
+/// NextFocusableElement and PreviousFocusableElement.
+priv fn TabOrder.next(t: TabOrder, owner: nt.base.NodeId, from: Option<u64>) -> Option<u64> {
+    let count = t.stops.len()
+    let index = if from is .Some(i) { t.stops[i].index } else { 0 }
+    let best: Option<u64> = .None
+    for k in 0..count {
+        let i = if t.backward { count - 1 - k } else { k }
+        let s = t.stops[i]
+        if s.owner != owner || !s.counts || s.index < 0 { continue }
+        let past = from is .Some(f) && if t.backward { i < f } else { i > f }
+        // What is not in the cycle goes on in tree order.
+        if index < 0 {
+            if past { return .Some(i) }
+            continue
+        }
+        if s.index == index && (past || from.is_none()) && (index != 0 || t.backward || from.is_some()) { return .Some(i) }
+        if t.backward {
+            // The highest index below this one, or the highest of all after 0.
+            if s.index > 0 && (index == 0 || s.index < index) && !(best is .Some(b) && t.stops[b].index >= s.index) { best = .Some(i) }
+        } else if s.index > index && (index != 0 || from.is_none()) && !(best is .Some(b) && t.stops[b].index <= s.index) { best = .Some(i) }
+    }
+    if best.is_some() || index < 0 || t.backward || index == 0 && from.is_some() { return best }
+    t.stops.find_index({ s => s.owner == owner && s.counts && s.index == 0 })
+}
+
+/// The next stop of a scope and those inside of it. FindFocusableElementRecursively. `depth` ends the
+/// search when two popovers hold each other's invoker.
+priv fn TabOrder.within(t: TabOrder, owner: nt.base.NodeId, from: Option<u64>, depth: u64) -> nt.base.NodeId {
+    let at = t.next(owner, from)
+    while at is .Some(i) {
+        let s = t.stops[i]
+        if s.is_real { return s.node }
+        let inner = if depth < t.invoked.len() { t.within(s.node, .None, depth + 1) } else { nt.base.NodeId.none() }
+        if !inner.is_none() { return inner }
+        at = t.next(owner, at)
+    }
+    nt.base.NodeId.none()
+}
+
+/// The next stop after the one at `from`, wherever it is. FindFocusableElementAcrossFocusScopes.
+priv fn TabOrder.across(t: TabOrder, from: u64) -> nt.base.NodeId {
+    let here = t.stops[from]
+    let found = nt.base.NodeId.none()
+    if !t.backward && !t.popover_of(here.node).is_none() { found = t.within(here.node, .None, 0) }
+    if found.is_none() { found = t.within(here.owner, .Some(from), 0) }
+    if t.backward {
+        // A button comes after what is in its popover, going back.
+        for _ in 0..t.invoked.len() {
+            if found.is_none() || t.popover_of(found).is_none() { break }
+            let inner = t.within(found, .None, 0)
+            if inner.is_none() { break }
+            found = inner
+        }
+    }
+    // Past the end of a popover it goes on at the button.
+    let owner = here.owner
+    for _ in 0..t.invoked.len() {
+        if !found.is_none() || owner.is_none() { break }
+        let .Some(i) = t.stops.find_index({ s => s.node == owner }) else { break }
+        if t.backward && t.stops[i].is_real { return owner }
+        owner = t.stops[i].owner
+        found = t.within(owner, .Some(i), 0)
+    }
+    found
+}
+
+priv fn is_tab_stop(p: Page, mut radios: RadioStops, n: nt.base.NodeId) -> bool {
+    if (p.tab_index(n) ?? 0) < 0 || !p.is_focusable(n) { return false }
+    // A dialog takes focus when it opens, but Tab skips it.
+    if p.is_dialog(n) && p.tab_index(n).is_none() { return false }
+    // A group of radio buttons is one stop.
+    !is_radio(p.doc, n) || is_radio_stop(mut radios, p, n)
+}
+
+/// Whether Tab may go to `n` as far as a list box around it goes. `lists` has the option of each `select`
+/// that was met, last one last, which keeps long lists from being gone through for each option.
+priv fn is_list_stop(mut lists: Vec<(nt.base.NodeId, nt.base.NodeId)>, p: Page, n: nt.base.NodeId) -> bool {
+    if !p.doc.is_html(n, nt.base.names.OPTION) { return true }
+    let .Some(o) = p.base_option(n) else { return true }
+    if !o.in_list { return true }
+    if lists.is_empty() || lists[lists.len() - 1].0 != o.select { lists.push((o.select, stop_in_list(p, o.select))) }
+    lists[lists.len() - 1].1 == n
+}

@@ -12,12 +12,16 @@ pub enum Filter {
     /// `getElementsByTagName`. HTML elements match `lower`, others `exact`.
     Tag { lower: nt.base.Atom, exact: nt.base.Atom }
     AllTags
-    /// `getElementsByTagNameNS`. No namespace and no name mean any.
-    TagIn { ns: Option<nt.dom.Ns>, name: nt.base.Atom }
+    /// `getElementsByTagNameNS`. `None` for `*`.
+    TagIn { uri: Option<str>, name: Option<nt.base.Atom> }
     /// Elements with all of these classes.
     Classes(Vec<nt.base.Atom>)
     /// `getElementsByName`.
     Named(str)
+    /// Elements that are this property of the document.
+    Exposed { name: str, atom: nt.base.Atom }
+    /// `a` with a `name`, for `document.anchors`.
+    Anchors
     /// HTML elements with one of these tags, for `document.forms` and its relatives.
     AnyOf(Vec<nt.base.Atom>)
     /// `a` and `area` with an `href`.
@@ -34,6 +38,8 @@ pub enum Filter {
     Controls
     /// The labels of the root.
     Labels
+    /// A `RadioNodeList`: the form's controls, or its images, with this id or name.
+    Group { name: nt.base.Atom, images: bool }
 }
 
 pub enum What {
@@ -44,6 +50,12 @@ pub enum What {
     Tokens { owner: nt.base.NodeRef, attr: nt.base.Atom }
     Attrs { owner: nt.base.NodeRef }
     Attr { owner: nt.base.NodeRef, name: nt.base.Atom }
+    /// An attribute that no element has. Its name is spelled as on an HTML element.
+    LooseAttr { name: nt.base.Atom, value: str, document: nt.base.NodeRef }
+    /// `document.implementation`.
+    Implementation { owner: nt.base.NodeRef }
+    /// An object without state, such as a `DOMParser`.
+    Tool
     Data { owner: nt.base.NodeRef }
     /// `computed` is what `getComputedStyle` returned, otherwise the `style` attribute.
     Style { owner: nt.base.NodeRef, computed: bool, pseudo: str }
@@ -52,7 +64,13 @@ pub enum What {
     Rect { x: f64, y: f64, width: f64, height: f64 }
     Rects { rects: Vec<[f64; 4]> }
     Validity { owner: nt.base.NodeRef }
+    FormData { entries: Vec<nt.page.FormEntry> }
     Context2d { owner: nt.base.NodeRef }
+    /// An `OffscreenCanvas`. Its pixels and size are those of a canvas element that no script sees, or
+    /// of the one on the page that it draws for. No owner once it moved to another host.
+    Offscreen { owner: nt.base.NodeRef }
+    /// An `ImageBitmap`, which owns its bitmap. None once it is closed or moved.
+    Bitmap { picture: nt.canvas.Picture }
     /// A gradient or pattern, by its row in `Page.canvases`.
     CanvasPaint { row: u32 }
     Path { path: nt.canvas.Path }
@@ -60,9 +78,8 @@ pub enum What {
 
 pub struct Row {
     pub what: What
-    /// The nodes of a live collection, as they were at this version of the document. For a list of
-    /// rectangles, the numbers of their objects, or 0 for those that no script has read.
-    pub nodes: Vec<nt.base.NodeId>
+    /// The nodes of a live collection, as they were at this version of the document.
+    priv nodes: Vec<nt.base.NodeId>
     priv version: u64
 }
 
@@ -85,8 +102,20 @@ pub struct Objects {
     /// Detached trees without wrappers, to be freed between tasks.
     pub loose: Vec<nt.base.NodeRef>
     pub react: Option<React>
+    /// What `markup_helper` made, for each world that needed it.
+    pub markup: Vec<React>
+    /// What [[TRUSTED_SOURCE]] made, for each world that has used `trustedTypes`.
+    pub trusted: Vec<React>
+    /// The sanitizer of `setHTML` without options, which takes a while to make.
+    pub usual_rules: Option<nt.html.Sanitizer>
     /// Gradients and patterns without wrappers, for `Page.canvases`.
     pub dropped_paints: Vec<u32>
+    /// Bitmaps of `ImageBitmap` objects without wrappers, for `Page.canvases`.
+    pub dropped_images: Vec<nt.base.ImageId>
+    /// Bytes of the bitmaps that `ImageBitmap` objects own.
+    priv bitmap_bytes: u64
+    /// What V8 was told last about bitmaps, with those of canvases.
+    pub told_bytes: u64
 }
 
 /// Boxed twice, like the page, so that taking it moves one word.
@@ -95,7 +124,7 @@ pub struct ObjectsSlot { priv inner: Box<Objects> }
 priv const OBJECTS_KEY: std.hot.BoxKey<ObjectsSlot> = std.hot.box_key<ObjectsSlot>()
 
 pub fn Objects.open() -> u64 {
-    let empty = Objects { rows: [row_of(.Free)], free: [], known: std.Map.new(), pins: [], pinned: 0, loose: [], react: .None, dropped_paints: [] }
+    let empty = Objects { rows: [row_of(.Free)], free: [], known: std.Map.new(), pins: [], pinned: 0, loose: [], react: .None, markup: [], trusted: [], usual_rules: .None, dropped_paints: [], dropped_images: [], bitmap_bytes: 0, told_bytes: 0 }
     std.hot.box_new_shared(ObjectsSlot { inner: Box.new(move empty) })
 }
 pub fn Objects.close(raw: u64) { let _ = std.hot.try_box_drop<ObjectsSlot>(raw) }
@@ -133,14 +162,22 @@ pub fn with_row<R>(c: Call, f: (mut Row) -> R from { f }) -> Option<R> {
     }
 }
 
+priv fn Objects.pin(mut o: Objects, r: nt.base.NodeRef) {
+    while o.pins.len() <= r.node.at() { o.pins.push(0) }
+    o.pins[r.node.at()] += 1
+    o.pinned += 1
+}
+priv fn Objects.unpin(mut o: Objects, r: nt.base.NodeRef) {
+    o.pins[r.node.at()] -= 1
+    o.loose.push(r)
+    o.pinned -= 1
+    if o.pinned == 0 { o.pins = [] }
+}
+
 pub fn Objects.add(mut o: Objects, move what: What) -> u32 {
-    if what is .Static { nodes } {
-        for r in nodes {
-            while o.pins.len() <= r.node.at() { o.pins.push(0) }
-            o.pins[r.node.at()] += 1
-        }
-        o.pinned += nodes.len()
-    }
+    if what is .Static { nodes } { for r in nodes { o.pin(r) } }
+    if what is .Offscreen { owner } { o.pin(owner) }
+    if what is .Bitmap { picture } { o.bitmap_bytes += picture.width.to_u64() * picture.height.to_u64() * 4 }
     if (try o.free.pop()).ok() is .Some(id) {
         o.rows[id.to_u64()] = row_of(move what)
         return id
@@ -149,20 +186,23 @@ pub fn Objects.add(mut o: Objects, move what: What) -> u32 {
     (o.rows.len() - 1).to_u32()
 }
 
+/// A copy of what a `FormData` holds.
+pub fn Objects.form_entries(o: Objects, id: u32) -> Vec<nt.page.FormEntry> {
+    if o.rows[id.to_u64()].what is .FormData { entries } { [nt.page.FormEntry { name: e.name.clone(), value: e.value.clone(), is_file: e.is_file, list: e.list, place: e.place } for e in entries] } else { [] }
+}
+
 /// Forgets an object whose wrapper is gone. Its nodes may now be free to go too.
 pub fn Objects.release(mut o: Objects, id: u32) {
     if id == 0 || id.to_u64() >= o.rows.len() || o.rows[id.to_u64()].what is .Free { return }
     let old = std.mem.replace(mut o.rows[id.to_u64()], row_of(.Free)).what
     if known_key(old) is .Some(key) { if (o.known.get(key) ?? 0) == id { let _ = o.known.remove(key) } }
     if old is .CanvasPaint { row } { o.dropped_paints.push(row) }
-    if old is .Static { nodes } {
-        for r in nodes {
-            o.pins[r.node.at()] -= 1
-            o.loose.push(r)
-        }
-        o.pinned -= nodes.len()
-        if o.pinned == 0 { o.pins = [] }
+    if old is .Bitmap { picture } && picture.image != nt.canvas.NO_IMAGE {
+        o.dropped_images.push(picture.image)
+        o.bitmap_bytes -= picture.width.to_u64() * picture.height.to_u64() * 4
     }
+    if old is .Static { nodes } { for r in nodes { o.unpin(r) } }
+    if old is .Offscreen { owner } && !owner.node.is_none() { o.unpin(owner) }
     o.free.push(id)
     if o.free.len() > 1024 && o.free.len() > o.rows.len() / 4 * 3 { cut_off(mut o) }
 }
@@ -179,11 +219,72 @@ priv fn cut_off(mut o: Objects) {
     nt.base.settle(mut o.free)
 }
 
+/// Whether an `OffscreenCanvas` stands for this element.
+pub fn Objects.has_offscreen(o: Objects, owner: nt.base.NodeRef) -> bool {
+    let id = o.known.get(owner.node.raw.to_u64() * 0x1_0000_0000 + OFFSCREEN_KIND) ?? 0
+    id != 0 && owner_of(o.rows[id.to_u64()].what) == owner
+}
+
+/// Leaves an `OffscreenCanvas` detached, and answers with the canvas it had.
+pub fn Objects.take_canvas(mut o: Objects, id: u32) -> Option<nt.base.NodeRef> {
+    if o.rows[id.to_u64()].what is .Offscreen { owner } && !owner.node.is_none() {
+        o.unpin(owner)
+        let _ = o.known.remove(owner.node.raw.to_u64() * 0x1_0000_0000 + OFFSCREEN_KIND)
+        o.rows[id.to_u64()].what = .Offscreen { owner: NO_NODE }
+        return .Some(owner)
+    }
+    .None
+}
+/// Leaves an `ImageBitmap` closed, and answers with its picture.
+pub fn Objects.take_bitmap(mut o: Objects, id: u32) -> nt.canvas.Picture {
+    let .Bitmap { picture } = o.rows[id.to_u64()].what else { return nt.canvas.NO_PICTURE }
+    o.bitmap_bytes -= picture.width.to_u64() * picture.height.to_u64() * 4
+    o.rows[id.to_u64()].what = .Bitmap { picture: nt.canvas.NO_PICTURE }
+    picture
+}
+/// Every bitmap that these objects own, for a host that closes.
+pub fn Objects.take_images(mut o: Objects) -> Vec<nt.base.ImageId> {
+    let out = std.mem.take(mut o.dropped_images)
+    for i in 0..o.rows.len() {
+        let image = o.take_bitmap(i.to_u32()).image
+        if image != nt.canvas.NO_IMAGE { out.push(image) }
+    }
+    out
+}
+
 /// How many objects JavaScript still holds, as far as V8 has told.
 pub fn Objects.count(o: Objects) -> u64 { o.rows.len() - 1 - o.free.len() }
 
 pub fn Objects.has_pins(o: Objects) -> bool { o.pinned > 0 }
 pub fn Objects.pins_node(o: Objects, n: nt.base.NodeId) -> bool { n.at() < o.pins.len() && o.pins[n.at()] > 0 }
+
+priv const OFFSCREEN_KIND: u64 = 6 * KEYS + 2
+priv const NO_NODE: nt.base.NodeRef = nt.base.NodeRef { node: nt.base.NodeId { raw: 0 }, generation: 0 }
+
+/// How far apart the keys of lists with a name in them are. Atoms are below it.
+priv const KEYS: u64 = 0x2000_0000
+
+/// Where [[known_key]] keeps an `Attr`.
+priv fn attr_key(name: nt.base.Atom) -> u64 { 7 * KEYS + name.raw.to_u64() }
+
+/// The object of an attribute that is about to go, if there is one, becomes `loose`.
+pub fn Objects.loosen_attr(mut o: Objects, owner: nt.base.NodeRef, name: nt.base.Atom, move loose: What) {
+    let key = owner.node.raw.to_u64() * 0x1_0000_0000 + attr_key(name)
+    let id = (o.known.get(key) ?? 0).to_u64()
+    if id == 0 || owner_of(o.rows[id].what) != owner { return }
+    let _ = o.known.remove(key)
+    o.rows[id].what = move loose
+}
+
+/// An `Attr` without an element is now `owner`'s.
+pub fn Objects.fasten_attr(mut o: Objects, id: u32, owner: nt.base.NodeRef, name: nt.base.Atom) {
+    o.rows[id.to_u64()].what = .Attr { owner, name }
+    o.known.insert(owner.node.raw.to_u64() * 0x1_0000_0000 + attr_key(name), id)
+}
+
+pub fn Row.set_attr_value(mut r: Row, move value: str) {
+    if r.what is .LooseAttr { name, document, .. } { r.what = .LooseAttr { name, value: move value, document } }
+}
 
 /// The key under which an object is found again, if it is one that must stay the same.
 priv fn known_key(row: What) -> Option<u64> {
@@ -196,18 +297,28 @@ priv fn known_key(row: What) -> Option<u64> {
             .SelectedOptions => (root, 8)
             .Controls => (root, 9)
             .Labels => (root, 10)
-            .AllTags => (root, 12)
-            // Atoms are far below 2^30, and so are attributes in `Tokens`.
-            .Tag { lower, exact } => if lower == exact { (root, 0x4000_0000 | lower.raw.to_u64()) } else { return .None }
-            .Classes(wanted) => if wanted.len() == 1 { (root, 0x8000_0000 | wanted[0].raw.to_u64()) } else { return .None }
+            // The low numbers end long before the first name.
+            .Group { name, images } => (root, (if images { 32 } else { 6 * KEYS }) + name.raw.to_u64())
+            .Links => (root, 12)
+            .Anchors => (root, 13)
+            .AnyOf(tags) => (root, if tags.is_empty() { 14 } else { 5 * KEYS + tags[0].raw.to_u64() })
+            .ChildrenOf(tags) => (root, if tags.is_empty() { 15 } else { 4 * KEYS + tags[0].raw.to_u64() })
+            .AllTags => (root, 16)
+            // The exact name decides the lowercase one.
+            .Tag { exact, .. } => (root, 3 * KEYS + exact.raw.to_u64())
+            .Exposed { atom, .. } => (root, 2 * KEYS + atom.raw.to_u64())
+            .Classes(wanted) => if wanted.len() == 1 { (root, KEYS + wanted[0].raw.to_u64()) } else { return .None }
             _ => { return .None }
         }
         .Tokens { owner, attr } => (owner, 16 + attr.raw.to_u64())
         .Attrs { owner } => (owner, 4)
         .Data { owner } => (owner, 5)
+        .Implementation { owner } => (owner, 6 * KEYS + 1)
+        .Attr { owner, name } => (owner, attr_key(name))
         .Validity { owner } => (owner, 11)
         .Style { owner, computed, .. } => if computed { return .None } else { (owner, 6) }
         .Context2d { owner } => (owner, 8)
+        .Offscreen { owner } => (owner, OFFSCREEN_KIND)
         // No node has this kind, so the rule can stand in its place.
         .RuleStyle { rule } => (nt.base.NodeRef { node: nt.base.NodeId { raw: rule }, generation: 0 }, 7)
         _ => { return .None }
@@ -225,15 +336,20 @@ priv fn owner_of(row: What) -> nt.base.NodeRef {
         .RuleStyle { rule } => nt.base.NodeRef { node: nt.base.NodeId { raw: rule }, generation: 0 }
         .Style { owner, .. } => owner
         .Attr { owner, .. } => owner
+        .Implementation { owner } => owner
         .Context2d { owner } => owner
+        .Offscreen { owner } => owner
         _ => nt.base.NodeRef { node: nt.base.NodeId.none(), generation: 0 }
     }
 }
 
 /// The object for `what`, reusing the one made before where the platform promises the same object.
-pub fn ret_object(c: Call, interface: u32, move what: What) needs { Js } {
+pub fn ret_object(c: Call, interface: u32, move what: What) needs { Js } { ret_own(object_for(c.host, c.world, interface, what)) }
+
+/// The same as a value, which the caller drops.
+pub fn object_for(h: Host, world: World, interface: u32, move what: What) -> Value needs { Js } {
     let slot = Option.Some(move what)
-    let id = with_objects(c.host.objects) { mut o =>
+    let id = with_objects(h.objects) { mut o =>
         let .Some(row) = std.mem.take(mut slot) else { return 0u32 }
         match known_key(row) {
             .Some(key) => {
@@ -247,11 +363,11 @@ pub fn ret_object(c: Call, interface: u32, move what: What) needs { Js } {
             .None => o.add(move row)
         }
     }
-    ret_own(Js.object(c.world, ObjectRef { interface, id: id ?? 0 }))
+    Js.object(world, ObjectRef { interface, id: id ?? 0 })
 }
 
 /// `style` of a CSS rule, which keeps the rule.
-pub fn ret_rule_style(c: Call, rule: u32) needs { Js } {
+pub fn ret_rule_style(c: Call, rule: u32, interface: u32) needs { Js } {
     let id = with_objects(c.host.objects) { mut o =>
         let key = rule.to_u64() * 0x1_0000_0000 + 7
         let old = o.known.get(key) ?? 0
@@ -260,7 +376,7 @@ pub fn ret_rule_style(c: Call, rule: u32) needs { Js } {
         o.known.insert(key, made)
         made
     }
-    let v = Js.object(c.world, ObjectRef { interface: STYLE_DECLARATION, id: id ?? 0 })
+    let v = Js.object(c.world, ObjectRef { interface, id: id ?? 0 })
     let _ = Js.keep_on(v, Value { raw: c.this.handle })
     ret_own(v)
 }
@@ -291,8 +407,11 @@ priv fn selects(p: nt.page.Page, filter: Filter, n: nt.base.NodeId) -> bool {
     if node.kind != .Element { return filter is .ChildNodes }
     match filter {
         .ChildNodes | .Children | .AllTags => true
-        .Tag { lower, exact } => node.name == (if node.ns == .Html { lower } else { exact })
-        .TagIn { ns, name } => (ns.is_none() || ns == .Some(node.ns)) && (name.is_none() || node.name == name)
+        .Tag { lower, exact } => {
+            let wanted = if node.ns == .Html { lower } else { exact }
+            if p.doc.spelling(n).prefix.is_none() { node.name == wanted } else { p.doc.qualified(p.names, n) == p.names.text(wanted) }
+        }
+        .TagIn { uri, name } => (name is .None || name == .Some(node.name)) && (uri is .None || p.doc.uri(p.names, n) == (uri ?? ""))
         .Classes(wanted) => {
             let have = p.doc.classes(n)
             for w in wanted { if !has_atom(have, w) { return false } }
@@ -300,9 +419,11 @@ priv fn selects(p: nt.page.Page, filter: Filter, n: nt.base.NodeId) -> bool {
         }
         .Named(name) => node.ns == .Html && p.doc.attr(n, nt.base.names.NAME) is .Some(v) && v == name
         .AnyOf(tags) | .ChildrenOf(tags) => is_html(p, n, tags)
+        .Exposed { name, .. } => is_document_name(p, n, name)
+        .Anchors => is_html(p, n, [nt.base.names.A]) && p.doc.attr(n, nt.base.names.NAME).is_some()
         .Links => is_html(p, n, [nt.base.names.A, nt.base.names.AREA]) && p.doc.attr(n, nt.base.names.HREF).is_some()
         .Options => is_html(p, n, [nt.base.names.OPTION])
-        .TableRows | .SelectedOptions | .Controls | .Labels => false
+        .TableRows | .SelectedOptions | .Controls | .Labels | .Group { .. } => false
     }
 }
 
@@ -353,8 +474,14 @@ priv fn refresh(mut p: nt.page.Page, mut row: Row) {
         row.nodes.clear()
         let .Some(top) = p.doc.resolve(root) else { return }
         if filter is .TableRows { return add_table_rows(p, top, mut row.nodes) }
-        if filter is .Controls | .Labels | .SelectedOptions {
-            let all = if filter is .Controls { listed_controls(p, top) } else if filter is .Labels { labels_of(p, top) } else { p.selected_options(top) }
+        if filter is .Group { name, images } {
+            row.nodes = p.form_group(top, p.names.text(name), images)
+            return
+        }
+        // A `datalist` lists all options below it, a `select` only its own.
+        let of_select = filter is .Options && p.doc.is_html(top, nt.base.names.SELECT)
+        if of_select || filter is .Controls | .Labels | .SelectedOptions {
+            let all = if filter is .Controls { listed_controls(p, top) } else if filter is .Labels { labels_of(p, top) } else if of_select { p.doc.options_of(top) } else { p.selected_options(top) }
             for x in all { row.nodes.push(x) }
             if filter is .SelectedOptions { row.version = std.u64.MAX }
             return

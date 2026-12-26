@@ -28,6 +28,8 @@ pub const SHADOW_DELEGATES_FOCUS: u16 = 16
 pub const SHADOW_SERIALIZABLE: u16 = 32
 pub const SHADOW_CLONABLE: u16 = 64
 pub const SHADOW_MANUAL_SLOTS: u16 = 128
+/// The parser made this shadow root, and no script asked for it yet.
+pub const SHADOW_DECLARATIVE: u16 = 512
 
 /// The parser will still refer to this node, so freeing it must wait, like for `WRAPPED`.
 pub const HELD: u16 = 256
@@ -37,6 +39,10 @@ pub const STARTED: u16 = 512
 pub const CUSTOM: u16 = 1024
 /// The constructor of its custom element class threw. It is never tried again.
 pub const FAILED: u16 = 2048
+/// A child of a shadow host that a slot shows.
+priv const SLOTTED: u16 = 4096
+/// A slot that shows children of its host.
+priv const FILLED: u16 = 8192
 
 /// Its layout is shared with `nt_v8_tree_node`, which reads the links of a lent document.
 @derive(Copy)
@@ -61,13 +67,30 @@ pub struct Attr { pub name: nt.base.Atom, pub value: str }
 
 /// Only elements that have attributes, template contents or a shadow root get one of these. A
 /// doctype keeps its two identifiers in `attrs`.
+@derive(Copy)
 pub struct ElementData {
-    priv attrs: Vec<Attr>
+    priv attrs: Span
     /// Parsed from `id` and `class` when they are set, because selector matching reads them most.
     priv id: nt.base.Atom
-    priv classes: Vec<nt.base.Atom>
+    /// A row in `Doc.classes`.
+    priv classes: u32
     priv contents: nt.base.NodeId
     priv shadow: nt.base.NodeId
+    priv style: StyleState
+    /// Whether a script has changed `style` since the attribute was new.
+    priv was_styled: bool
+}
+
+/// Where the style of an element is said. Scripts set many properties before anything reads the text,
+/// so it is written only then. After `style_attribute_is_dirty_` of Blink's core/dom/element_data.h.
+@derive(Copy, Eq, Show)
+pub enum StyleState {
+    /// The `style` attribute has it, as text.
+    Text
+    /// A script's declarations have it, and the text says the same with fewer digits.
+    Same
+    /// The text is older than the declarations, or not there yet.
+    Ahead
 }
 
 /// One entry of the log that drives style invalidation, script execution, resource loading and
@@ -85,25 +108,19 @@ pub enum Change {
     /// A new element came with an event handler attribute such as `onclick`. Other attributes of a new
     /// element need no entry, because `Inserted` covers them.
     HandlerSet { node: nt.base.NodeId, name: nt.base.Atom }
+    /// Children of this host moved to another slot. The page adds it from [[Doc.assign_slots]].
+    Reslotted { host: nt.base.NodeId }
     /// Matches `:defined` or a `:state()` that it didn't before, or the other way round.
     StateSet { node: nt.base.NodeId }
+    /// An animation gave the attribute another value for drawing. See [[Doc.shown]].
+    Shown { node: nt.base.NodeId, name: nt.base.Atom }
     /// An element of the document gained or lost a class or an id. Follows its `AttrSet`.
     Renamed { node: nt.base.NodeId, name: nt.base.Atom, is_id: bool }
 }
 
 /// What an attribute or a text was before the change at place `at` of the log. `None` when the
 /// attribute was not there.
-pub struct Old { pub at: u64, pub value: Option<str>, pub place: Option<Spot> = .None }
-
-/// Between which siblings the node of an `Inserted` or `Removed` entry came or went, at that time.
-@derive(Copy, Eq, Show)
-pub struct Spot {
-    pub parent: nt.base.NodeId
-    pub prev: nt.base.NodeId
-    pub next: nt.base.NodeId
-    /// The node made way for what comes next, so that both are one change. See [[Doc.set_replacing]].
-    pub makes_way: bool
-}
+pub struct Old { pub at: u64, pub value: Option<str> }
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -121,27 +138,46 @@ pub struct Doc {
     priv nodes: Vec<Node>
     priv generations: Vec<u32>
     priv elements: Vec<ElementData>
+    priv attrs: AttrStore
+    priv classes: ClassStore
     priv texts: Vec<str>
     priv free_nodes: Vec<nt.base.NodeId>
     priv free_elements: Vec<u32>
     priv free_texts: Vec<u32>
+    /// The generation of slots that are new. [[Doc.cut]] raises it past all handles to slots it dropped.
+    priv floor: u32
+    /// How many nodes were free at the last cut, or fewer.
+    priv spare: u64
+    /// Nodes freed since the document began.
+    priv freed: u64
     priv log: Vec<Change>
+    /// Set while a tree is made that nobody has seen. Its insertion will cover all of it.
+    priv is_quiet: bool
     /// Changes already handed over by [[Doc.take_log]].
     priv taken: u64
     /// The version at the last change of what is where.
     priv shaped: u64
     /// Set while something wants to know what an attribute or text was before it changed.
     priv keeps_old: bool
-    /// See [[Doc.set_replacing]].
-    priv replaces: bool = false
     priv old: Vec<Old>
     priv mode: Mode
     /// Sorted by node. Only controls whose value or selection has changed have a row.
     priv controls: Vec<Control>
+    priv slots: Slots
+    /// Lists of files, by the number that fields and scripts know them by. The first is for those without one.
+    priv files: Vec<Vec<HeldFile>>
+    priv owners: Vec<ParserOwner>
+    priv orphans: Vec<nt.base.NodeId>
     /// Sorted by node.
     priv internals: Vec<Said>
     priv ranges: Ranges
     priv index: Index
+    priv shows: Shows
+    priv markers: Markers
+    /// Trees that the parser took out, see [[Doc.let_go]].
+    priv loose: Vec<nt.base.NodeRef>
+    /// Documents that scripts made, see `documents.blood`.
+    pub others: Others
 }
 
 pub const ROOT: nt.base.NodeId = nt.base.NodeId { raw: 1 }
@@ -156,10 +192,10 @@ priv fn blank(kind: Kind) -> Node {
 
 priv fn empty_element() -> ElementData {
     let none = nt.base.NodeId.none()
-    ElementData { attrs: [], id: nt.base.Atom.none(), classes: [], contents: none, shadow: none }
+    ElementData { attrs: Span { from: 0, len: 0, room: 0 }, id: nt.base.Atom.none(), classes: 0, contents: none, shadow: none, style: .Text, was_styled: false }
 }
 
-/// One more than the highest node id so far, for a walk over all nodes, attached or not. Free ones
+/// One more than the highest node id, for a walk over all nodes, attached or not. Free ones
 /// have the kind `Free`.
 pub fn Doc.slots(d: Doc) -> u32 { d.nodes.len().to_u32() }
 
@@ -170,16 +206,17 @@ pub fn Doc.new() -> Doc {
     let elements: Vec<ElementData> = []
     elements.push(empty_element())
     Doc {
-        nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, texts: [""]
-        free_nodes: [], free_elements: [], free_texts: [], log: [], taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], internals: [], ranges: Ranges.new(), index: Index.new()
+        nodes: [blank(.Free), root], generations: [0, 0], elements: move elements, attrs: AttrStore.new(), classes: ClassStore.new(), texts: [""]
+        free_nodes: [], free_elements: [], free_texts: [], floor: 0, spare: 0, freed: 0, log: [], is_quiet: false, taken: 0, shaped: 0, keeps_old: false, old: [], mode: .NoQuirks, controls: [], files: [[]], owners: [], orphans: [], slots: Slots.new(), internals: [], ranges: Ranges.new(), index: Index.new(), shows: Shows.new(), markers: Markers.new(), loose: [], others: Others.new()
     }
 }
 
-/// A copy of the node's links and flags. Reading a freed node gives `Kind.Free`.
-@inline pub fn Doc.node(d: Doc, n: nt.base.NodeId) -> Node { d.nodes[n.at()] }
+/// A copy of the node's links and flags. Reading a freed node gives `Kind.Free`, also when its slot is
+/// gone, so an old id is as harmless after [[Doc.cut]] as before.
+@inline pub fn Doc.node(d: Doc, n: nt.base.NodeId) -> Node { if n.at() < d.nodes.len() { d.nodes[n.at()] } else { d.nodes[0] } }
 /// Every node, with its id as its place.
 pub fn Doc.all(d: Doc) -> [Node] { d.nodes.view_of() }
-@inline pub fn Doc.kind(d: Doc, n: nt.base.NodeId) -> Kind { d.nodes[n.at()].kind }
+@inline pub fn Doc.kind(d: Doc, n: nt.base.NodeId) -> Kind { if n.at() < d.nodes.len() { d.nodes[n.at()].kind } else { .Free } }
 
 pub fn Doc.mode(d: Doc) -> Mode { d.mode }
 pub fn Doc.set_mode(mut d: Doc, mode: Mode) { d.mode = mode }
@@ -187,8 +224,8 @@ pub fn Doc.set_mode(mut d: Doc, mode: Mode) { d.mode = mode }
 /// One more than the largest id in use, for sizing side columns.
 pub fn Doc.bound(d: Doc) -> u64 { d.nodes.len() }
 
-/// Ids that wait for a new node.
-pub fn Doc.free_count(d: Doc) -> u64 { d.free_nodes.len() }
+/// How many nodes were freed so far, for whoever keeps something by node and looks for those that are gone.
+pub fn Doc.freed(d: Doc) -> u64 { d.freed }
 
 pub fn Doc.handle(d: Doc, n: nt.base.NodeId) -> nt.base.NodeRef {
     nt.base.NodeRef { node: n, generation: d.generations[n.at()] }
@@ -210,7 +247,7 @@ priv fn add(mut d: Doc, node: Node) -> nt.base.NodeId fails { Error } {
     if d.nodes.len() >= MAX_NODES { fail .TooLarge }
     let id = nt.base.NodeId { raw: d.nodes.len().to_u32() }
     d.nodes.push(node)
-    d.generations.push(0)
+    d.generations.push(d.floor)
     if d.index.is_on { note_node(mut d, id) }
     id
 }
@@ -226,20 +263,77 @@ pub fn Doc.create_element(mut d: Doc, name: nt.base.Atom, ns: Ns) -> nt.base.Nod
 }
 
 /// Whether an attribute of this name is an event handler, such as `onclick`.
-@inline pub fn is_handler_name(name: nt.base.Atom) -> bool { name >= nt.base.names.ONABORT && name <= nt.base.names.ONWHEEL }
+@inline pub fn is_handler_name(name: nt.base.Atom) -> bool {
+    name >= nt.base.names.ONABORT && (name <= nt.base.names.ONWHEEL || name >= nt.base.names.ONBEFOREMATCH && name <= nt.base.names.ONUNHANDLEDREJECTION)
+        || name == nt.base.names.ONBEGIN || name == nt.base.names.ONEND || name == nt.base.names.ONREPEAT
+}
 
 /// For the parser: takes all attributes at once and logs no `AttrSet`, only `HandlerSet`, since the element is not in the
-/// tree yet. No two attributes may have the same name.
-pub fn Doc.create_element_with(mut d: Doc, mut names: nt.base.Atoms, name: nt.base.Atom, ns: Ns, move attrs: Vec<Attr>) -> nt.base.NodeId fails { Error } {
+/// tree yet. No two attributes may have the same name. `attrs` is empty afterwards and keeps its memory.
+pub fn Doc.create_element_with(mut d: Doc, mut names: nt.base.Atoms, name: nt.base.Atom, ns: Ns, mut attrs: Vec<Attr>) -> nt.base.NodeId fails { Error } {
     let id = d.create_element(name, ns)?
-    if attrs.len() == 0 { return id }
-    let row = element_row(mut d, id)
-    for i in 0..attrs.len() {
-        parse_attr(mut d.elements[row], mut names, attrs[i].name, attrs[i].value)
-        if is_handler_name(attrs[i].name) { d.log.push(.HandlerSet { node: id, name: attrs[i].name }) }
-    }
-    d.elements[row].attrs = move attrs
+    if !attrs.is_empty() { take_attrs(mut d, mut names, id, mut attrs) }
     id
+}
+
+priv fn take_attrs(mut d: Doc, mut names: nt.base.Atoms, id: nt.base.NodeId, mut attrs: Vec<Attr>) {
+    let row = element_row(mut d, id)
+    let e = d.elements[row]
+    for i in 0..attrs.len() {
+        let name = attrs[i].name
+        if name == nt.base.names.ID { e.id = names.intern(attrs[i].value) }
+        else if name == nt.base.names.CLASS { e.classes = d.classes.hold(mut names, attrs[i].value) }
+        else if is_handler_name(name) { d.log.push(.HandlerSet { node: id, name }) }
+    }
+    e.attrs = d.attrs.put(mut attrs)
+    d.elements[row] = e
+}
+
+/// For the parser: a new element as the last child of `parent`. Like [[Doc.create_element_with]] and
+/// [[Doc.append]], without looking at what a new node can't have.
+pub fn Doc.append_element(mut d: Doc, mut names: nt.base.Atoms, parent: nt.base.NodeId, name: nt.base.Atom, ns: Ns, mut attrs: Vec<Attr>) -> nt.base.NodeId fails { Error } {
+    let n = blank(.Element)
+    n.name = name
+    n.ns = ns
+    let id = append_new(mut d, parent, n)?
+    if name == nt.base.names.TEMPLATE && ns == .Html { add_contents(mut d, id)? }
+    if !attrs.is_empty() { take_attrs(mut d, mut names, id, mut attrs) }
+    note_new(mut d, parent, id)
+    id
+}
+
+/// For the parser: a new text or comment as the last child of `parent`.
+pub fn Doc.append_text(mut d: Doc, parent: nt.base.NodeId, kind: Kind, text: view str) -> nt.base.NodeId fails { Error } {
+    let n = blank(kind)
+    n.data = store_new_text(mut d, text.to_owned())
+    let id = append_new(mut d, parent, n)?
+    note_new(mut d, parent, id)
+    id
+}
+
+/// Whether `n` can have children.
+@inline priv fn holds_children(kind: Kind) -> bool { kind is .Element | .Document | .Fragment | .ShadowRoot }
+
+/// Links a new node as the last child of `parent`. [[note_new]] follows once it has its attributes.
+@inline priv fn append_new(mut d: Doc, parent: nt.base.NodeId, node: Node) -> nt.base.NodeId fails { Error } {
+    let n = node
+    let p = d.nodes[parent.at()]
+    if !holds_children(p.kind) { fail .Hierarchy }
+    n.parent = parent
+    n.prev = p.last
+    n.flags = p.flags & CONNECTED
+    let id = add(mut d, n)?
+    if p.last.is_none() { d.nodes[parent.at()].first = id } else { d.nodes[p.last.at()].next = id }
+    d.nodes[parent.at()].last = id
+    id
+}
+
+@inline priv fn note_new(mut d: Doc, parent: nt.base.NodeId, id: nt.base.NodeId) {
+    if d.is_quiet { return }
+    range_inserted(mut d, parent, id)
+    if d.index.is_on { note_inserted(mut d, parent, id, 1) }
+    d.log.push(.Inserted { node: id })
+    d.shaped = d.version()
 }
 
 /// `kind` is `Fragment`. A shadow root comes from [[Doc.attach_shadow]].
@@ -255,8 +349,8 @@ pub fn Doc.create_doctype(mut d: Doc, name: nt.base.Atom, move public_id: str, m
     let id = add(mut d, n)?
     if public_id.len() + system_id.len() > 0 {
         let row = element_row(mut d, id)
-        d.elements[row].attrs.push(Attr { name: nt.base.Atom.none(), value: move public_id })
-        d.elements[row].attrs.push(Attr { name: nt.base.Atom.none(), value: move system_id })
+        let both: Vec<Attr> = [Attr { name: nt.base.Atom.none(), value: move public_id }, Attr { name: nt.base.Atom.none(), value: move system_id }]
+        d.elements[row].attrs = d.attrs.put(mut both)
     }
     id
 }
@@ -268,7 +362,7 @@ pub fn Doc.system_id(d: Doc, n: nt.base.NodeId) -> view str { doctype_id(d, n, 1
 priv fn doctype_id(d: Doc, n: nt.base.NodeId, which: u64) -> view str {
     let node = d.nodes[n.at()]
     if node.kind == .Doctype && node.data != 0 {
-        d.elements[node.data.to_u64()].attrs[which].value
+        d.attrs.view(d.elements[node.data.to_u64()].attrs)[which].value
     } else {
         d.texts[0]
     }
@@ -286,14 +380,24 @@ priv fn has_text(kind: Kind) -> bool { kind is .Text | .Comment | .Instruction }
 /// `kind` is `Text` or `Comment`.
 pub fn Doc.create_text(mut d: Doc, kind: Kind, move text: str) -> nt.base.NodeId fails { Error } {
     let n = blank(kind)
+    n.data = store_new_text(mut d, move text)
+    add(mut d, n)?
+}
+
+@inline priv fn store_new_text(mut d: Doc, move text: str) -> u32 {
     if (try d.free_texts.pop()).ok() is .Some(row) {
         d.texts[row.to_u64()] = move text
-        n.data = row
-    } else {
-        n.data = d.texts.len().to_u32()
-        d.texts.push(move text)
+        return row
     }
-    add(mut d, n)?
+    d.texts.push(move text)
+    d.texts.len().to_u32() - 1
+}
+
+/// A CDATA section, which is a text in every other way.
+pub fn Doc.create_cdata(mut d: Doc, move text: str) -> nt.base.NodeId fails { Error } {
+    let id = d.create_text(.Text, move text)?
+    d.set_flag(id, CDATA, true)
+    id
 }
 
 pub fn Doc.text(d: Doc, n: nt.base.NodeId) -> view str {
@@ -310,14 +414,20 @@ priv fn store_text(mut d: Doc, n: nt.base.NodeId, move text: str) {
     let node = d.nodes[n.at()]
     if !has_text(node.kind) { return }
     let before = std.mem.replace(mut d.texts[node.data.to_u64()], move text)
+    if node.kind == .Instruction { note_instruction(mut d, n) }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(move before) }) }
     d.log.push(.TextSet { node: n })
+    cut_selection(mut d, node.parent)
 }
 
 /// Appends during parsing, where the parser merges adjacent text.
 pub fn Doc.push_text(mut d: Doc, n: nt.base.NodeId, more: str) {
     let node = d.nodes[n.at()]
     if node.kind != .Text { return }
+    if d.is_quiet {
+        d.texts[node.data.to_u64()].push(more)
+        return
+    }
     if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.texts[node.data.to_u64()].clone()) }) }
     d.texts[node.data.to_u64()].push(more)
     // One entry covers a run of appends, also the one for the insertion.
@@ -333,7 +443,7 @@ pub fn Doc.push_text(mut d: Doc, n: nt.base.NodeId, more: str) {
 pub fn Doc.attrs(d: Doc, n: nt.base.NodeId) -> [Attr] {
     let node = d.nodes[n.at()]
     let row: u64 = if node.kind == .Element { node.data.to_u64() } else { 0 }
-    d.elements[row].attrs.view_of()
+    d.attrs.view(d.elements[row].attrs)
 }
 
 pub fn Doc.attr(d: Doc, n: nt.base.NodeId, name: nt.base.Atom) -> Option<view str> {
@@ -352,8 +462,18 @@ pub fn Doc.id_name(d: Doc, n: nt.base.NodeId) -> nt.base.Atom {
 pub fn Doc.classes(d: Doc, n: nt.base.NodeId) -> [nt.base.Atom] {
     let node = d.nodes[n.at()]
     let row: u64 = if node.kind == .Element { node.data.to_u64() } else { 0 }
-    d.elements[row].classes.view_of()
+    d.classes.names(d.elements[row].classes)
 }
+
+/// The number of the element's class list. Elements with the same number have the same classes, and 0
+/// means none. A number is only good until the document changes.
+@inline pub fn Doc.class_list(d: Doc, n: nt.base.NodeId) -> u32 {
+    let node = d.nodes[n.at()]
+    if node.kind == .Element { d.elements[node.data.to_u64()].classes } else { 0 }
+}
+/// The names in list `list`, and one more than the highest number.
+pub fn Doc.class_names(d: Doc, list: u32) -> [nt.base.Atom] { d.classes.names(list) }
+pub fn Doc.class_lists(d: Doc) -> u64 { d.classes.rows.len() }
 
 fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
 
@@ -385,70 +505,140 @@ priv fn element_row(mut d: Doc, n: nt.base.NodeId) -> u64 {
     row.to_u64()
 }
 
-priv fn parse_attr(mut e: ElementData, mut names: nt.base.Atoms, name: nt.base.Atom, value: str) {
-    if name == nt.base.names.ID { e.id = names.intern(value) }
-    if name == nt.base.names.CLASS { e.classes = split_classes(mut names, value) }
+pub fn Doc.style_state(d: Doc, n: nt.base.NodeId) -> StyleState {
+    let node = d.nodes[n.at()]
+    if node.kind != .Element { return .Text }
+    d.elements[node.data.to_u64()].style
 }
 
+pub fn Doc.set_style_state(mut d: Doc, n: nt.base.NodeId, state: StyleState) {
+    let row = element_row(mut d, n)
+    d.elements[row].style = state
+    d.elements[row].was_styled = true
+}
+
+/// Whether a script had changed the declarations before the present text of the attribute was set. Blink
+/// then has a mutable set, which it fills in another order.
+pub fn Doc.was_styled(d: Doc, n: nt.base.NodeId) -> bool {
+    let node = d.nodes[n.at()]
+    node.kind == .Element && d.elements[node.data.to_u64()].was_styled
+}
+
+/// Brings the `style` attribute up to date with the declarations, which is no change of the document.
+pub fn Doc.write_style(mut d: Doc, n: nt.base.NodeId, move text: str) {
+    let row = element_row(mut d, n)
+    d.elements[row].style = .Same
+    let span = d.elements[row].attrs
+    match d.attrs.view(span).find_index({ a => a.name == nt.base.names.STYLE }) {
+        .Some(i) => { d.attrs.slots[span.from.to_u64() + i].value = move text }
+        .None => {
+            if d.index.is_on { note_old_attr(mut d, n, nt.base.names.STYLE) }
+            d.attrs.add(mut span, nt.base.names.STYLE, move text)
+            d.elements[row].attrs = span
+            if d.index.is_on { note_attr(mut d, n, nt.base.names.STYLE) }
+        }
+    }
+}
+
+/// Logs a change of the declarations. `old` is for observers.
+pub fn Doc.log_style(mut d: Doc, n: nt.base.NodeId, move old: Option<str>) {
+    if d.keeps_old { d.old.push(Old { at: d.log.len(), value: move old }) }
+    d.log.push(.AttrSet { node: n, name: nt.base.names.STYLE, same: false })
+}
 pub fn Doc.set_attr(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId, name: nt.base.Atom, move value: str) {
     let node = d.nodes[n.at()]
     if node.kind != .Element { return }
-    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { type_changes(mut d, mut names, n, value) }
+    if name == nt.base.names.FORM && node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.IMG { forget_parser_owner(mut d, n) }
+    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT && type_changes(mut d, n, type_named(value)) is .Some(kept) {
+        d.set_attr(mut names, n, nt.base.names.VALUE, move kept)
+    }
+    if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
     let row = element_row(mut d, n)
     if d.index.is_on { note_old_attr(mut d, n, name) }
-    let had_id = d.elements[row].id
-    let had = if name == nt.base.names.CLASS { std.mem.take(mut d.elements[row].classes) } else { [] }
-    parse_attr(mut d.elements[row], mut names, name, value)
-    let at = d.elements[row].attrs.find_index({ a => a.name == name })
+    let had = d.elements[row]
+    if name == nt.base.names.ID { d.elements[row].id = names.intern(value) }
+    if name == nt.base.names.CLASS { d.elements[row].classes = d.classes.hold(mut names, value) }
+    let at = d.attrs.view(had.attrs).find_index({ a => a.name == name })
+    if name == nt.base.names.STYLE {
+        // The same text again keeps the declarations, and with them all digits of their numbers.
+        let is_same = if at is .Some(i) { had.style == .Same && d.attrs.view(had.attrs)[i].value == value } else { false }
+        if !is_same { d.elements[row].style = .Text }
+    }
     if d.keeps_old {
-        let before: Option<str> = if at is .Some(i) { .Some(d.elements[row].attrs[i].value.clone()) } else { .None }
+        let before: Option<str> = if at is .Some(i) { .Some(d.attrs.view(had.attrs)[i].value.clone()) } else { .None }
         d.old.push(Old { at: d.log.len(), value: move before })
     }
-    let same = at is .Some(i) && name != nt.base.names.STYLE && d.elements[row].attrs[i].value == value
+    let same = at is .Some(i) && name != nt.base.names.STYLE && d.attrs.view(had.attrs)[i].value == value
     match at {
-        .Some(i) => { d.elements[row].attrs[i].value = move value }
-        .None => { d.elements[row].attrs.push(Attr { name, value: move value }) }
+        .Some(i) => { d.attrs.slots[had.attrs.from.to_u64() + i].value = move value }
+        .None => {
+            let span = had.attrs
+            d.attrs.add(mut span, name, move value)
+            d.elements[row].attrs = span
+        }
     }
     if d.index.is_on { note_attr(mut d, n, name) }
+    touch_slot_attr(mut d, n, name)
     d.log.push(.AttrSet { node: n, name, same })
-    if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had_id, had) }
+    if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had) }
+    if name == nt.base.names.CLASS { d.classes.release(had.classes) }
 }
 
 pub fn Doc.remove_attr(mut d: Doc, n: nt.base.NodeId, name: nt.base.Atom) {
     let node = d.nodes[n.at()]
     if node.kind != .Element || node.data == 0 { return }
     let row = node.data.to_u64()
-    let .Some(i) = d.elements[row].attrs.find_index({ a => a.name == name }) else { return }
-    if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.elements[row].attrs[i].value.clone()) }) }
+    let had = d.elements[row]
+    let .Some(i) = d.attrs.view(had.attrs).find_index({ a => a.name == name }) else { return }
+    // The new type is `text`, which never moves a value into the attribute.
+    if name == nt.base.names.TYPE && node.name == nt.base.names.INPUT { let _ = type_changes(mut d, n, .Text) }
+    if name == nt.base.names.COMMANDFOR { forget_target(mut d, n) }
+    if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .Some(d.attrs.view(had.attrs)[i].value.clone()) }) }
     if d.index.is_on { note_old_attr(mut d, n, name) }
-    d.elements[row].attrs.retain({ a => a.name != name })
-    let had_id = d.elements[row].id
-    let had = if name == nt.base.names.CLASS { std.mem.take(mut d.elements[row].classes) } else { [] }
+    let span = had.attrs
+    d.attrs.remove(mut span, i)
+    d.elements[row].attrs = span
+    if name == nt.base.names.STYLE {
+        d.elements[row].style = .Text
+        d.elements[row].was_styled = false
+    }
     if name == nt.base.names.ID { d.elements[row].id = nt.base.Atom.none() }
+    if name == nt.base.names.CLASS { d.elements[row].classes = 0 }
     if d.index.is_on { note_attr(mut d, n, name) }
+    touch_slot_attr(mut d, n, name)
     d.log.push(.AttrSet { node: n, name, same: false })
-    if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had_id, had) }
+    if node.flags & CONNECTED != 0 { log_names(mut d, n, name, had) }
+    if name == nt.base.names.CLASS { d.classes.release(had.classes) }
 }
 
 /// Above this many comparisons all names count as changed, so that two long lists cost no square.
 priv const MAX_COMPARED: u64 = 4096
 
 /// Logs the names that the attribute gave or took, so that styling looks only at what they reach.
-priv fn log_names(mut d: Doc, n: nt.base.NodeId, attr: nt.base.Atom, had_id: nt.base.Atom, had: Vec<nt.base.Atom>) {
+/// `had` is the element before the change.
+priv fn log_names(mut d: Doc, n: nt.base.NodeId, attr: nt.base.Atom, had: ElementData) {
+    let now = d.elements[d.nodes[n.at()].data.to_u64()]
     if attr == nt.base.names.ID {
-        let id = d.id_name(n)
-        if id == had_id { return }
-        for name in [had_id, id] { if !name.is_none() { d.log.push(.Renamed { node: n, name, is_id: true }) } }
-    } else if attr == nt.base.names.CLASS {
-        let row = d.nodes[n.at()].data.to_u64()
-        let count = d.elements[row].classes.len()
-        let all = had.len() * count > MAX_COMPARED
-        for name in had { if all || !d.elements[row].classes.contains(name) { d.log.push(.Renamed { node: n, name, is_id: false }) } }
-        for i in 0..count {
-            let name = d.elements[row].classes[i]
-            if all || !had.contains(name) { d.log.push(.Renamed { node: n, name, is_id: false }) }
-        }
+        if now.id == had.id { return }
+        for name in [had.id, now.id] { if !name.is_none() { d.log.push(.Renamed { node: n, name, is_id: true }) } }
+    } else if attr == nt.base.names.CLASS && now.classes != had.classes {
+        let (old, new) = (d.classes.names(had.classes), d.classes.names(now.classes))
+        let all = old.len() * new.len() > MAX_COMPARED
+        for name in old { if all || !new.any({ x => x == name }) { d.log.push(.Renamed { node: n, name, is_id: false }) } }
+        for name in new { if all || !old.any({ x => x == name }) { d.log.push(.Renamed { node: n, name, is_id: false }) } }
     }
+}
+
+/// Takes the classes of `n` from what is shown of the attribute.
+fn show_classes(mut d: Doc, mut names: nt.base.Atoms, n: nt.base.NodeId) {
+    let text = (d.shown(n, nt.base.names.CLASS) ?? "").to_owned()
+    let row = element_row(mut d, n)
+    if d.index.is_on { note_old_attr(mut d, n, nt.base.names.CLASS) }
+    let had = d.elements[row]
+    d.elements[row].classes = d.classes.hold(mut names, text)
+    if d.index.is_on { note_attr(mut d, n, nt.base.names.CLASS) }
+    if d.nodes[n.at()].flags & CONNECTED != 0 { log_names(mut d, n, nt.base.names.CLASS, had) }
+    d.classes.release(had.classes)
 }
 
 // Template contents and shadow roots: trees of their own that belong to a host element
@@ -489,6 +679,7 @@ pub fn Doc.attach_shadow(mut d: Doc, host: nt.base.NodeId, flags: u16) -> nt.bas
     let id = add(mut d, s)?
     let row = element_row(mut d, host)
     d.elements[row].shadow = id
+    touch_root(mut d, id)
     d.log.push(.Inserted { node: id })
     id
 }
@@ -538,22 +729,65 @@ pub fn Doc.next_linked(d: Doc, n: nt.base.NodeId, top: nt.base.NodeId, contents:
     nt.base.NodeId.none()
 }
 
+// Copies
+
+/// A copy of one node without what is below it, as the last child of `parent` if that isn't none. A
+/// `template` gets new and empty contents. No shadow root is copied. Logs only event handlers and what
+/// has work to do outside of the document too.
+pub fn Doc.copy_node(mut d: Doc, of: nt.base.NodeId, parent: nt.base.NodeId) -> nt.base.NodeId fails { Error } {
+    let from = d.nodes[of.at()]
+    let n = blank(from.kind)
+    n.name = from.name
+    n.ns = from.ns
+    // A script that ran does not run again in a copy.
+    n.flags = from.flags & (STARTED | CDATA)
+    if has_text(from.kind) { n.data = store_new_text(mut d, d.texts[from.data.to_u64()].clone()) }
+    let id = add(mut d, n)?
+    if !parent.is_none() {
+        let last = d.nodes[parent.at()].last
+        d.nodes[id.at()].parent = parent
+        d.nodes[id.at()].prev = last
+        if last.is_none() { d.nodes[parent.at()].first = id } else { d.nodes[last.at()].next = id }
+        d.nodes[parent.at()].last = id
+        if from.kind == .Instruction { note_instruction(mut d, id) }
+    }
+    if from.kind is .Element | .Doctype && from.data != 0 {
+        let e = d.elements[from.data.to_u64()]
+        let row = element_row(mut d, id)
+        d.classes.share(e.classes)
+        let attrs = d.attrs.duplicate(e.attrs)
+        d.elements[row] = ElementData { attrs, id: e.id, classes: e.classes, contents: nt.base.NodeId.none(), shadow: nt.base.NodeId.none(), style: .Text, was_styled: false }
+        for a in d.attrs.view(attrs) { if is_handler_name(a.name) { d.log.push(.HandlerSet { node: id, name: a.name }) } }
+    }
+    if from.kind == .Element && d.others.spelled.len() > 0 {
+        if (try d.others.spelled.get(of.raw)).ok() is .Some(spelling) { d.others.spelled.insert(id.raw, spelling) }
+    }
+    if from.kind == .Element && from.ns == .Html {
+        if from.name == nt.base.names.TEMPLATE { add_contents(mut d, id)? }
+        if !parent.is_none() && (from.name == nt.base.names.IMG || from.name == nt.base.names.SOURCE || from.name == nt.base.names.DETAILS) { d.log.push(.Inserted { node: id }) }
+    }
+    id
+}
+
 // Tree
 
 /// The node after `n` in document order, staying inside `root`. It never enters a shadow root or
 /// template contents.
+///
+/// Lookups by id walk the whole document with this. The compiler sometimes leaves the call of `is_none`
+/// in place, which makes them take more than twice as long, so the loops compare the number.
 pub fn Doc.next_in(d: Doc, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
     let node = d.nodes[n.at()]
-    if !node.first.is_none() { return node.first }
+    if node.first.raw != 0 { return node.first }
     d.next_after(n, root)
 }
 
 /// The node after `n` and everything below it, staying inside `root`.
 pub fn Doc.next_after(d: Doc, n: nt.base.NodeId, root: nt.base.NodeId) -> nt.base.NodeId {
     let at = n
-    while at != root && !at.is_none() {
+    while at != root && at.raw != 0 {
         let node = d.nodes[at.at()]
-        if !node.next.is_none() { return node.next }
+        if node.next.raw != 0 { return node.next }
         at = node.parent
     }
     nt.base.NodeId.none()
@@ -588,24 +822,34 @@ priv fn unlink(mut d: Doc, n: nt.base.NodeId) {
     d.nodes[n.at()].next = nt.base.NodeId.none()
 }
 
-priv fn set_connected(mut d: Doc, top: nt.base.NodeId, on: bool) {
+/// Answers how many nodes it went over.
+priv fn set_connected(mut d: Doc, top: nt.base.NodeId, on: bool) -> u32 {
     let at = top
+    let count: u32 = 0
     while !at.is_none() {
+        count += 1
         let flags = d.nodes[at.at()].flags
         d.nodes[at.at()].flags = if on { flags | CONNECTED } else { flags & ~CONNECTED }
-        at = d.next_linked(at, top, false)
+        at = if d.has_shadows() { d.next_linked(at, top, false) } else { d.next_in(at, top) }
     }
+    count
+}
+
+/// Whether nothing is below `n`, be it a child, a shadow tree or the contents of a template.
+@inline pub fn Doc.is_leaf(d: Doc, n: nt.base.NodeId) -> bool {
+    let node = d.nodes[n.at()]
+    node.first.is_none() && (node.kind != .Element || node.data == 0 || d.contents(n).is_none() && d.shadow(n).is_none())
 }
 
 /// Moves `child` before `before`, or to the end when `before` is none. Moving a fragment moves its
 /// children. Detaches `child` from its old parent first.
 pub fn Doc.insert(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, before: nt.base.NodeId) fails { Error } {
     let p = d.nodes[parent.at()]
-    if p.kind != .Element && p.kind != .Document && p.kind != .Fragment && p.kind != .ShadowRoot { fail .Hierarchy }
+    if !holds_children(p.kind) { fail .Hierarchy }
     let c = d.nodes[child.at()]
     if c.kind == .Free || c.kind == .Document || c.kind == .ShadowRoot { fail .Hierarchy }
     if parent == child { fail .Hierarchy }
-    let is_leaf = c.first.is_none() && (c.kind != .Element || c.data == 0 || (d.contents(child).is_none() && d.shadow(child).is_none()))
+    let is_leaf = d.is_leaf(child)
     if !is_leaf && d.is_within_host(parent, child) { fail .Hierarchy }
     if !before.is_none() && d.nodes[before.at()].parent != parent { fail .NotFound }
     if c.kind == .Fragment {
@@ -617,19 +861,56 @@ pub fn Doc.insert(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId, bef
     }
     if before == child { return }
     if !c.parent.is_none() { d.detach(child) }
+    touch_slots(mut d, parent, child)
+    if d.has_documents() { forget_owner(mut d, child) }
     let prev = if before.is_none() { d.nodes[parent.at()].last } else { d.nodes[before.at()].prev }
     d.nodes[child.at()].parent = parent
     d.nodes[child.at()].prev = prev
     d.nodes[child.at()].next = before
     if prev.is_none() { d.nodes[parent.at()].first = child } else { d.nodes[prev.at()].next = child }
     if before.is_none() { d.nodes[parent.at()].last = child } else { d.nodes[before.at()].prev = child }
+    if c.kind == .Instruction { note_instruction(mut d, child) } else if !c.first.is_none() { d.markers.moves += 1 }
+    let count: u32 = 1
     if p.flags & CONNECTED != 0 {
-        if is_leaf { d.set_flag(child, CONNECTED, true) } else { set_connected(mut d, child, true) }
+        if is_leaf { d.set_flag(child, CONNECTED, true) } else { count = set_connected(mut d, child, true) }
     }
     range_inserted(mut d, parent, child)
-    if d.index.is_on { note_inserted(mut d, parent, child, is_leaf) }
-    if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .None, place: .Some(Spot { parent, prev, next: before, makes_way: false }) }) }
+    if d.is_quiet { return }
+    if d.index.is_on { note_inserted(mut d, parent, child, count) }
     d.log.push(.Inserted { node: child })
+    d.shaped = d.version()
+}
+
+/// Moves all children of the fragment `from` before `before`, or to the end when that is none. The same
+/// as inserting the fragment, but asks once for all of them what is only about the parent.
+pub fn Doc.insert_children(mut d: Doc, parent: nt.base.NodeId, from: nt.base.NodeId, before: nt.base.NodeId) fails { Error } {
+    if d.ranges.count != 0 { return d.insert(parent, from, before)? }
+    let is_connected = d.nodes[parent.at()].flags & CONNECTED != 0
+    if !holds_children(d.nodes[parent.at()].kind) || d.is_within_host(parent, from) { fail .Hierarchy }
+    if !before.is_none() && d.nodes[before.at()].parent != parent { fail .NotFound }
+    let child = d.nodes[from.at()].first
+    d.nodes[from.at()].first = nt.base.NodeId.none()
+    d.nodes[from.at()].last = nt.base.NodeId.none()
+    while !child.is_none() {
+        let c = d.nodes[child.at()]
+        touch_slots(mut d, parent, child)
+        if d.has_documents() { forget_owner(mut d, child) }
+        let prev = if before.is_none() { d.nodes[parent.at()].last } else { d.nodes[before.at()].prev }
+        d.nodes[child.at()].parent = parent
+        d.nodes[child.at()].prev = prev
+        d.nodes[child.at()].next = before
+        if prev.is_none() { d.nodes[parent.at()].first = child } else { d.nodes[prev.at()].next = child }
+        if before.is_none() { d.nodes[parent.at()].last = child } else { d.nodes[before.at()].prev = child }
+        if c.kind == .Instruction { note_instruction(mut d, child) } else if !c.first.is_none() { d.markers.moves += 1 }
+        let count = if is_connected { set_connected(mut d, child, true) } else { 1 }
+        if !d.is_quiet {
+            if d.index.is_on { note_inserted(mut d, parent, child, count) }
+            // Only an observer of the fragment could care.
+            if d.keeps_old { d.log.push(.Removed { parent: from, node: child, next: c.next }) }
+            d.log.push(.Inserted { node: child })
+        }
+        child = c.next
+    }
     d.shaped = d.version()
 }
 
@@ -641,15 +922,20 @@ pub fn Doc.append(mut d: Doc, parent: nt.base.NodeId, child: nt.base.NodeId) fai
 pub fn Doc.detach(mut d: Doc, n: nt.base.NodeId) {
     let node = d.nodes[n.at()]
     if node.parent.is_none() { return }
+    touch_slots(mut d, node.parent, n)
     range_removing(mut d, node.parent, n)
+    let owner = d.owner(n)
     unlink(mut d, n)
+    if owner != ROOT { d.set_owner(n, owner) }
     if node.flags & CONNECTED != 0 {
-        set_connected(mut d, n, false)
+        if d.is_leaf(n) { d.set_flag(n, CONNECTED, false) } else { let _ = set_connected(mut d, n, false) }
         if d.index.is_on { note_removed(mut d, n) }
     }
-    if d.keeps_old { d.old.push(Old { at: d.log.len(), value: .None, place: .Some(Spot { parent: node.parent, prev: node.prev, next: node.next, makes_way: d.replaces }) }) }
+    if d.owners.len() > 0 { part_from_forms(mut d, n) }
+    if d.is_quiet { return }
     d.log.push(.Removed { parent: node.parent, node: n, next: node.next })
     d.shaped = d.version()
+    cut_selection(mut d, node.parent)
 }
 
 pub fn Doc.set_wrapped(mut d: Doc, n: nt.base.NodeId, on: bool) { d.set_flag(n, WRAPPED, on) }
@@ -677,26 +963,33 @@ pub fn Doc.has_wrapper(d: Doc, top: nt.base.NodeId) -> bool {
 /// a host, or that JavaScript or the parser can reach.
 pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
     let t = d.nodes[top.at()]
-    if t.kind == .Free || top == ROOT || !d.parent_or_host(top).is_none() || d.has_wrapper(top) { return }
+    if top == ROOT || t.kind == .Free || t.kind == .Document && owns_trees(d, top) || !d.parent_or_host(top).is_none() || d.has_wrapper(top) { return }
     let all: Vec<nt.base.NodeId> = []
     let at = top
     while !at.is_none() {
         all.push(at)
         at = d.next_linked(at, top, true)
     }
+    d.freed += all.len()
     for id in all {
         let node = d.nodes[id.at()]
         if has_text(node.kind) {
             d.texts[node.data.to_u64()] = ""
             d.free_texts.push(node.data)
         } else if (node.kind == .Element || node.kind == .Doctype) && node.data != 0 {
+            let e = d.elements[node.data.to_u64()]
+            d.attrs.drop(e.attrs)
+            d.classes.release(e.classes)
             d.elements[node.data.to_u64()] = empty_element()
             d.free_elements.push(node.data)
         }
+        if node.flags & PARSER_OWNED != 0 && node.name != nt.base.names.FORM { forget_parser_owner(mut d, id) }
         if node.kind == .Element {
             drop_control(mut d, id)
             drop_said(mut d, id)
+            d.shows.drop(id)
         }
+        forget_beside(mut d, id, node.kind)
         d.nodes[id.at()] = blank(.Free)
         // A slot whose generation would wrap is retired, so that an old handle never matches.
         if d.generations[id.at()] < std.u32.MAX {
@@ -705,6 +998,19 @@ pub fn Doc.free(mut d: Doc, top: nt.base.NodeId) {
         }
     }
 }
+
+/// Marks a tree that the parser detached, to be freed between tasks unless something can still reach it.
+pub fn Doc.let_go(mut d: Doc, n: nt.base.NodeId) {
+    let r = d.handle(n)
+    d.loose.push(r)
+}
+
+/// What [[Doc.let_go]] was given since the last call.
+pub fn Doc.take_loose(mut d: Doc) -> Vec<nt.base.NodeRef> { std.mem.take(mut d.loose) }
+
+/// While this is on, changes of nodes that come, go or move are not logged. For making a detached tree
+/// that no script has seen: its insertion covers it. Answers what it was before.
+pub fn Doc.set_quiet(mut d: Doc, on: bool) -> bool { std.mem.replace(mut d.is_quiet, on) }
 
 /// Hands over the changes since the last call.
 pub fn Doc.take_log(mut d: Doc) -> Vec<Change> {
@@ -728,10 +1034,6 @@ pub fn Doc.keep_old(mut d: Doc, on: bool) {
     d.keeps_old = on
     d.old.clear()
 }
-
-/// While on, nodes that go make way for others: a mutation observer hears of all of them and of what comes
-/// in their place at once, not of each.
-pub fn Doc.set_replacing(mut d: Doc, on: bool) { d.replaces = on }
 
 /// Hands over old values for the log that [[Doc.take_log]] hands over next, in its order.
 pub fn Doc.take_old(mut d: Doc) -> Vec<Old> { std.mem.take(mut d.old) }

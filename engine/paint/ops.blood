@@ -28,7 +28,9 @@ pub const OP_FILL_RECT: u32 = 6
 pub const OP_FILL_RRECT: u32 = 7
 /// 25 words: outer rect and radii, inner rect and radii, color. The ring between the two.
 pub const OP_FILL_DRRECT: u32 = 8
-/// 3 + 3n words: font, size, color, then glyph id, x, y for each glyph.
+/// 3 + 3n words: font, size, color, then glyph id, x, y for each glyph. The top two bits of a font say
+/// how to smooth it, here and wherever glyphs are drawn: 0 as usual, 1 `-webkit-font-smoothing: antialiased`,
+/// 2 not at all, 3 `text-rendering: geometricPrecision`. Only macOS makes a difference.
 pub const OP_GLYPHS: u32 = 9
 /// 10 words: image, source x y w h, target x y w h, sampling (0 nearest, 1 linear, 2 mipmap).
 /// The source counts the pixels of the file, after EXIF has turned them.
@@ -63,6 +65,8 @@ pub const FILL_NONZERO: u32 = 0
 pub const FILL_EVEN_ODD: u32 = 1
 /// Everything the path does not cover.
 pub const FILL_OUTSIDE: u32 = 2
+/// Added to one of the others: whole pixels, by where their centers lie, without smoothed edges.
+pub const FILL_SHARP: u32 = 4
 
 /// 5 words and glyphs as in `Glyphs`: font, size, top, bottom, reach. Where the outline of one of the
 /// glyphs crosses the band from `top` to `bottom`, the clip loses that stretch of the band, `reach`
@@ -115,8 +119,8 @@ pub const SHAPE_TEXT: u32 = 16
 pub const SHAPE_PATTERN: u32 = 32
 /// Lists in lists go no deeper.
 pub const MAX_LIST_DEPTH: u32 = 8
-/// Beside `spread`: mixes colors in linear light.
-pub const SPREAD_LINEAR: u32 = 4
+/// Above `spread` stands the number of the space where the colors mix.
+pub const SPREAD_BITS: u32 = 2
 /// Puts what was drawn so far in the innermost layer through filters and draws it again:
 /// `backdrop-filter`. The box whose drawing they see, x y w h, a round rectangle to draw in, opacity,
 /// then filters as above. Beyond the box they see its mirror image.
@@ -124,6 +128,10 @@ pub const SPREAD_LINEAR: u32 = 4
 /// It is the one operation whose pixels depend on others, up to the filters' reach away. The replayer
 /// takes care of that when it draws a page in parts.
 pub const OP_BACKDROP: u32 = 26
+/// A wavy line: the rectangle it fills, how far into a wave that starts, the length of a wave, how far its
+/// control points lie from the middle, the width of the line, where the rectangle starts above the middle
+/// and the color.
+pub const OP_WAVE: u32 = 27
 
 /// 20 words: image, sampling as in `Image`, target x y w h and radii, corner x y of the first copy,
 /// px per pixel of the file across and down, room between copies across and down. An axis repeats
@@ -246,6 +254,9 @@ pub struct List {
     pub has_controls: bool = false
     /// Something drawn stays in place when the window scrolls, as `background-attachment: fixed` does.
     pub follows_window: bool = false
+    /// How far the page goes that it shows, in px of CSS. 0 when that isn't known.
+    pub page_w: f32 = 0.0
+    pub page_h: f32 = 0.0
 }
 
 pub fn List.new() -> List { List { bytes: std.bytes.Bytes.new() } }
@@ -253,6 +264,8 @@ pub fn List.clear(mut l: List) {
     l.bytes.clear()
     l.has_controls = false
     l.follows_window = false
+    l.page_w = 0.0
+    l.page_h = 0.0
 }
 /// Adds what `other` draws.
 pub fn List.append(mut l: List, other: List) { l.append_part(other, 0, other.bytes.len()) }
@@ -374,6 +387,13 @@ pub fn List.line(mut l: List, from: PointF, to: PointF, s: Stroke, color: nt.bas
     put_stroke(mut l, s, color)
 }
 
+pub fn List.wave(mut l: List, r: RectF, shift: f32, length: f32, height: f32, width: f32, top: f32, color: nt.base.Color) {
+    head(mut l, OP_WAVE, 10)
+    put_rect(mut l, r)
+    for v in [shift, length, height, width, top] { put(mut l, v) }
+    put_word(mut l, color.rgba)
+}
+
 /// Starts a group that is drawn with one opacity. Close it with [[List.restore]].
 pub fn List.layer(mut l: List, opacity: f32, blend: u32, bounds: RectF) {
     head(mut l, OP_LAYER, 6)
@@ -429,7 +449,7 @@ pub fn List.box_shadow(mut l: List, r: RRect, offset: PointF, sigma: f32, color:
 
 /// Fills `target` with tiles of a gradient. `tile` is one of them on the page.
 pub fn List.gradient(mut l: List, target: RRect, tile: RectF, step: PointF, g: Gradient) {
-    let words: u64 = 28 + 5 * g.stops.len()
+    let words: u64 = 28 + 5 * g.shown.len()
     if words > 0xff_ffff { return }
     head(mut l, OP_GRADIENT, words.to_u32())
     put_rrect(mut l, target)
@@ -450,7 +470,7 @@ pub fn List.gradient(mut l: List, target: RRect, tile: RectF, step: PointF, g: G
         .Decreasing => 3
     })
     for v in g.geometry { put(mut l, v) }
-    for s in g.stops {
+    for s in g.shown {
         for v in [s.at, s.color.r, s.color.g, s.color.b, s.color.a] { put(mut l, v) }
     }
 }
@@ -592,7 +612,7 @@ priv fn List.put_ink(mut l: List, more: u64, ink: SvgInk, by: Inking, flags: u32
     }
     if ink.gradient is .Some(g) {
         put_word(mut l, if g.radial { 1 } else { 0 })
-        put_word(mut l, g.spread | if g.linear { SPREAD_LINEAR } else { 0 })
+        put_word(mut l, g.spread | space_number(g.space) << SPREAD_BITS)
         for v in g.geometry { put(mut l, v) }
         put_affine(mut l, by.matrix.then(g.matrix))
         put_word(mut l, g.stops.len().to_u32())
@@ -766,6 +786,26 @@ pub fn List.fill_rects(mut l: List, rects: [RectF], color: nt.base.Color) {
     }
 }
 
+/// Fills without smoothing the edges.
+pub fn List.fill_rrect_sharp(mut l: List, r: RRect, color: nt.base.Color) {
+    head(mut l, OP_FILL_PATH, 2 + 13)
+    put_word(mut l, color.rgba)
+    put_word(mut l, FILL_SHARP)
+    put_word(mut l, PATH_RRECT)
+    put_rrect(mut l, r)
+}
+
+/// Fills what is in `outer` and not in `inner`, without smoothing the edges.
+pub fn List.fill_ring_sharp(mut l: List, outer: RRect, inner: RRect, color: nt.base.Color) {
+    head(mut l, OP_FILL_PATH, 2 + 13 + 13)
+    put_word(mut l, color.rgba)
+    put_word(mut l, FILL_EVEN_ODD | FILL_SHARP)
+    put_word(mut l, PATH_RRECT)
+    put_rrect(mut l, outer)
+    put_word(mut l, PATH_RRECT)
+    put_rrect(mut l, inner)
+}
+
 /// Fills everything the clip allows outside `r`.
 pub fn List.fill_outside(mut l: List, r: RRect, color: nt.base.Color) {
     head(mut l, OP_FILL_PATH, 2 + 13)
@@ -782,23 +822,15 @@ pub fn List.stroke_outline(mut l: List, r: RRect, s: Stroke, color: nt.base.Colo
     put_rrect(mut l, r)
 }
 
-/// Strokes the curves through `points`: a start, then two control points and an end for each curve.
-pub fn List.stroke_curves(mut l: List, points: [PointF], s: Stroke, color: nt.base.Color) {
-    if points.len() == 0 { return }
-    let curves = (points.len() - 1) / 3
-    head(mut l, OP_STROKE_PATH, (5 + 3 + 7 * curves).to_u32())
-    put_stroke(mut l, s, color)
-    for i in 0..1 + 3 * curves {
-        if i == 0 { put_word(mut l, PATH_MOVE) } else if i % 3 == 1 { put_word(mut l, PATH_CUBIC) }
-        put(mut l, points[i].x)
-        put(mut l, points[i].y)
-    }
-}
-
 /// The rectangle of the page that one buffer covers, in pixels of that buffer, so after `scale`.
 @derive(Copy, Eq, Show)
 @repr(C)
-pub struct Tile { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub scale: f32 }
+pub struct Tile {
+    pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub scale: f32
+    /// So many columns and rows more has the tile in which Chromium draws this part. Skia smooths a shape a
+    /// little differently when the edge of its bitmap cuts it. What the buffer has there may change, too.
+    pub more_x: i32 = 0, pub more_y: i32 = 0
+}
 
 /// Pixels. `native/skia` answers with Skia's CPU backend, the one the reference Chromium uses.
 pub shareable service Raster {

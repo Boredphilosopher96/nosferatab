@@ -20,10 +20,6 @@ pub fn invoke(h: Host, world: World, function: Value, this: Value, args: [Value]
 /// Runs a script and reports what it throws, with microtasks afterwards.
 pub fn run_script(h: Host, world: World, source: view str, url: view str, line: u32) -> Option<Value> needs { Js } {
     make_ready(h, world)
-    run_now(h, world, source, url, line)
-}
-
-priv fn run_now(h: Host, world: World, source: view str, url: view str, line: u32) -> Option<Value> needs { Js } {
     let piece = h.begin_piece()
     enter(h)
     let result: Option<Value> = .None
@@ -50,31 +46,21 @@ pub fn make_ready(h: Host, world: World) needs { Js } {
         found
     }
     if first != .Some(true) { return }
-    if run_now(h, world, "globalThis", "", 1) is .Some(global) {
-        let _ = h.realm({ mut r => for i in 0..r.worlds.len() { if r.worlds[i].world == world { r.worlds[i].global = global } } })
-    }
-    // Properties that a page sets on `document` must last. Before this, scripts see no document.
+    let global = Js.object(world, ObjectRef { interface: WINDOW, id: world.raw })
+    let _ = h.realm({ mut r => for i in 0..r.worlds.len() { if r.worlds[i].world == world { r.worlds[i].global = global } } })
+    // The global object holds the document from its first use on, so properties that a page sets on it
+    // last. Before this, scripts see no document.
     let document = h.page.with({ mut p => p.doc.handle(nt.dom.ROOT) })
-    if document is .Some(node) {
-        let owner = wrap_target(h, world, .Window)
-        let wrapper = wrap_node(h.page, world, node)
-        let _ = Js.keep_on(owner, wrapper)
-        Js.drop_value(wrapper)
-        Js.drop_value(owner)
-    }
+    if document is .Some(node) { Js.drop_value(wrap_node(h.page, world, node)) }
     if is_worker(h) {
         make_worker_world(h, world)
-        open_net(h, world)
+        if h.page.with({ mut p => is_secure_host(h, p.url) }) != .Some(true) { hide_secure(world, h) }
         if crew_of(h) != 0 { open_service_scope(h, world) }
         return
     }
-    if run_now(h, world, WORLD_SETUP, "", 1) is .Some(v) { Js.drop_value(v) }
-    open_parts(h, world, true)
-    set_up_motion(h, world)
-    open_net(h, world)
-    // V8 asked for each name that the setups define. [[note_missing]] would read them all and so load
-    // every part that is meant to wait for its first use.
-    let _ = h.realm({ mut r => r.missing.retain({ m => m.world != world }) })
+    if touch_points(h) != 0 { show_touch(world, h) }
+    if h.page.with({ mut p => is_secure_host(h, p.url) }) != .Some(true) { hide_secure(world, h) }
+    wake_media(h)
 }
 
 /// Goes around everything that runs JavaScript, with [[leave]].
@@ -136,7 +122,7 @@ pub fn checkpoint(h: Host) needs { Js } {
                     again = true
                 }
                 .Rejected | .HandledLater => {
-                    if u.kind == .Rejected && is_module_run(h, u.promise) {
+                    if u.kind == .Rejected && is_module_run(h, u.promise, u.exception) {
                         Js.drop_value(u.promise)
                         let Uncaught { exception, .. } = move u
                         report(h, move exception)
@@ -182,6 +168,7 @@ priv fn keep_problem(h: Host, e: Exception) {
 /// Keeps a problem for agents, who look at the page. A worker sends its problems there.
 fn add_problem(h: Host, move p: Problem) {
     if creator_of(h) is .Some(up) {
+        if p.worker.is_empty() { p.worker = h.page.with({ mut q => q.url.href() }) ?? "" }
         let _ = h.realm({ mut r => r.reports += 1 })
         return up.put(.Trouble { problem: p })
     }
@@ -205,15 +192,17 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
     e.message = "Uncaught ${e.message}"
     keep_problem(h, e)
     if h.realm({ mut r => if r.worlds.is_empty() { Option.None } else { Option.Some(r.worlds[0].world) } }) is .Some(.Some(world)) { Js.inspect_error(world, e) }
+    // What a script of a stranger throws can tell the page what the stranger knows about the user.
+    let is_hidden = !is_worker(h) && h.realm({ mut r => r.modules.is_foreign(e.url) }) == .Some(true)
     let event = h.realm() { mut r =>
         if r.reporting || !r.events.is_heard(nt.base.names.ERROR) || r.worlds.is_empty() { Option.None } else {
             r.reporting = true
             let id = r.events.create(ERROR_EVENT, nt.base.names.ERROR, Init { cancelable: true }, r.now_ms())
             r.events.set_trusted(id, true)
-            r.events.set_field(id, field_key(ERROR_EVENT, "message"), .Text { text: if e.message.starts_with("Uncaught ") { e.message.clone() } else { "Uncaught ${e.message}" } })
-            r.events.set_field(id, field_key(ERROR_EVENT, "filename"), .Text { text: e.url.clone() })
-            r.events.set_field(id, field_key(ERROR_EVENT, "lineno"), .Number { number: e.line.to_f64() })
-            r.events.set_field(id, field_key(ERROR_EVENT, "colno"), .Number { number: e.column.to_f64() })
+            r.events.set_field(id, field_key(ERROR_EVENT, "message"), .Text { text: if is_hidden { "Script error." } else if e.message.starts_with("Uncaught ") { e.message.clone() } else { "Uncaught ${e.message}" } })
+            r.events.set_field(id, field_key(ERROR_EVENT, "filename"), .Text { text: if is_hidden { "" } else { e.url.clone() } })
+            r.events.set_field(id, field_key(ERROR_EVENT, "lineno"), .Number { number: if is_hidden { 0.0 } else { e.line.to_f64() } })
+            r.events.set_field(id, field_key(ERROR_EVENT, "colno"), .Number { number: if is_hidden { 0.0 } else { e.column.to_f64() } })
             Option.Some((id, r.worlds[0].world))
         }
     }
@@ -222,7 +211,9 @@ pub fn report(h: Host, move e: Exception) needs { Js } {
     if event is .Some(.Some(made)) {
         let (id, world) = made
         let wrapper = wrap_event(h, world, id)
-        let held = Js.keep_on(wrapper, e.value)
+        let nothing: Option<Value> = if is_hidden { (try Js.run(world, "null", "", 1)).ok() } else { Option.None }
+        let held = Js.keep_on(wrapper, nothing ?? e.value)
+        if nothing is .Some(v) { Js.drop_value(v) }
         let _ = h.realm() { mut r => r.events.set_field(id, field_key(ERROR_EVENT, "error"), .Held { value: held }) }
         canceled = dispatch(h, id, .Window)
         let _ = h.realm({ mut r => r.events.done(id) })
@@ -264,7 +255,8 @@ priv fn shows_document(name: nt.base.Atom) -> bool {
 }
 
 /// The way from a target to the window. Empty when the target is gone.
-priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, composed: bool) -> Vec<Step> {
+/// `related` is the event's `relatedTarget`. Empty also when the event stays inside one shadow tree.
+priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, composed: bool, related: Target) -> Vec<Step> {
     let out: Vec<Step> = []
     let .Node { node } = target else {
         if target == .Window && shows_document(name) {
@@ -282,22 +274,85 @@ priv fn path_of(mut p: nt.page.Page, target: Target, name: nt.base.Atom, compose
         else if at.parent.is_none() { .Top }
         else { .Parent { node: at.parent } }
     }, mut nodes)
+    let other = if related is .Node { node: r } { p.doc.resolve(r) ?? nt.base.NodeId.none() } else { nt.base.NodeId.none() }
+    let is_form_event = name == nt.base.names.SUBMIT || p.names.text(name) == "reset"
+    let was_shown = nt.base.NodeId.none()
+    let seen = related
     for pair in nodes {
-        out.push(Step { target: .Node { node: p.doc.handle(pair.0) }, shown: .Node { node: p.doc.handle(pair.1) } })
+        if !other.is_none() {
+            let own = retarget(p, other, pair.0)
+            // Seen from out here, the event moves from an element to itself.
+            if pair.1 != was_shown && own == pair.1 && other != from { break }
+            was_shown = pair.1
+            seen = .Node { node: p.doc.handle(own) }
+        }
+        out.push(Step { target: .Node { node: p.doc.handle(pair.0) }, shown: .Node { node: p.doc.handle(pair.1) }, related: seen })
+        // HTMLFormElement::HandleLocalEvents: a form's own events don't reach forms around it.
+        if is_form_event && pair.0 != from && is_html(p, pair.0, [nt.base.names.FORM]) { out[out.len() - 1].is_end = true }
     }
+    if out.is_empty() { return out }
+    if out.len() < nodes.len() {
+        nodes.truncate(out.len())
+        out[out.len() - 1].clears = true
+        return out
+    }
+    // The way ends in the outermost tree, so all up to the last shadow root is inside one.
+    if nodes[nodes.len() - 1].1 != from || p.doc.kind(nodes[nodes.len() - 1].0) == .ShadowRoot {
+        let inside = false
+        for back in 0..nodes.len() {
+            let i = nodes.len() - 1 - back
+            if p.doc.kind(nodes[i].0) == .ShadowRoot { inside = true }
+            out[i].in_shadow = inside
+        }
+    }
+    if p.doc.kind(nodes[nodes.len() - 1].0) == .ShadowRoot || !other.is_none() && p.doc.kind(root_of(p, retarget(p, other, nodes[nodes.len() - 1].0))) == .ShadowRoot { out[out.len() - 1].clears = true }
     let last = out[out.len() - 1]
     // `load` of a resource inside the document does not reach the window.
     if nodes[nodes.len() - 1].0 == nt.dom.ROOT && name != nt.base.names.LOAD {
-        out.push(Step { target: .Window, shown: last.shown })
+        out.push(Step { target: .Window, shown: last.shown, related: last.related })
     }
     out
 }
 
+priv fn tell_animations(mut p: nt.page.Page, path: Vec<Step>, name: nt.base.Atom) {
+    let nodes: Vec<nt.base.NodeId> = []
+    for s in path { if s.target is .Node { node } { nodes.push(node.node) } }
+    p.smil_hear(nodes, name)
+}
+
+/// The path ends where the event and its `source` look the same, since outside nothing seems to happen.
+/// An event for the shadow host of its own source still arrives there. EventPath::AdjustForReferenceTarget.
+priv fn shrink(p: nt.page.Page, mut path: Vec<Step>, source: nt.base.NodeRef) {
+    if path.is_empty() { return }
+    let (.Node { node: first }, Some(other)) = (path[0].target, p.doc.resolve(source)) else { return }
+    let .Some(from) = p.doc.resolve(first) else { return }
+    if p.doc.kind(root_of(p, from)) != .ShadowRoot && p.doc.kind(root_of(p, other)) != .ShadowRoot { return }
+    if retarget(p, other, from) == from { other = from }
+    for i in 0..path.len() {
+        let (.Node { node: at }, .Node { node: shown }) = (path[i].target, path[i].shown) else { continue }
+        let (Some(here), Some(seen)) = (p.doc.resolve(at), p.doc.resolve(shown)) else { continue }
+        if retarget(p, other, here) != seen { continue }
+        if root_of(p, seen) == root_of(p, from) && root_of(p, seen) == root_of(p, other) { continue }
+        path.truncate(i)
+        return
+    }
+}
+
 /// Dispatches an event that exists already. Answers whether it was canceled.
 pub fn dispatch(h: Host, id: u32, target: Target) -> bool needs { Js } {
-    let about = h.realm() { mut r => (r.events.event(id).name, r.events.event(id).init.composed) }
+    let about = h.realm() { mut r =>
+        let related = Target.None
+        if related_key(r.events.event(id).interface) is .Some(key) { if r.events.field(id, key) is .Some(.Target { target: t }) { related = t } }
+        (r.events.event(id).name, r.events.event(id).init.composed, related, source_node(r.events, id))
+    }
     let .Some(what) = about else { return false }
-    dispatch_along(h, id, h.page.with({ mut p => path_of(mut p, target, what.0, what.1) }) ?? [])
+    let path = h.page.with() { mut p =>
+        let out = path_of(mut p, target, what.0, what.1, what.2)
+        if p.smil_listens(what.0) { tell_animations(mut p, out, what.0) }
+        if what.3 is .Some(other) { shrink(p, mut out, other) }
+        out
+    } ?? []
+    dispatch_along(h, id, move path)
 }
 
 /// The same with the way that the event takes, from the target up.
@@ -340,7 +395,16 @@ pub fn fire(h: Host, target: Target, interface: u32, name: nt.base.Atom, init: I
             Option.Some(id)
         }
     }
-    let .Some(.Some(id)) = made else { return false }
+    let .Some(.Some(id)) = made else {
+        // Animations of SVG can wait for it all the same.
+        let _ = h.page.with() { mut p =>
+            if p.smil_listens(name) {
+                let way = path_of(mut p, target, name, init.composed, .None)
+                tell_animations(mut p, if init.bubbles || way.len() < 2 { way } else { [way[0]] }, name)
+            }
+        }
+        return false
+    }
     let canceled = dispatch(h, id, target)
     let _ = h.realm({ mut r => r.events.done(id) })
     canceled
@@ -350,14 +414,17 @@ priv fn call_listener(h: Host, id: u32, event: Value, hit: Hit) needs { Js } {
     let l = hit.listener
     let this = wrap_target(h, l.world, hit.target)
     let callback = l.callback
+    // Microtasks after the listener still see the event, by which React tells how urgent an update is.
+    let before = h.realm({ mut r => std.mem.replace(mut r.current, .Some(Current { world: l.world, event, target: hit.target })) }) ?? .None
     if l.kind == .Attribute { callback = compile_attribute(h, hit, this) ?? Value { raw: 0 } }
-    if callback.raw != 0 || l.kind != .Attribute {
+    if callback.raw != 0 || !l.kind.is_handler() {
         match l.kind {
             .Function => drop_some(invoke(h, l.world, callback, this, [event]))
             .Object => call_object(h, l.world, callback, event)
             .Handler | .Attribute => call_handler(h, id, l.world, callback, this, event, hit.target)
         }
     }
+    let _ = h.realm({ mut r => r.current = before })
     if l.once && callback.raw != 0 { Js.drop_value(callback) }
     Js.drop_value(this)
 }
@@ -411,42 +478,6 @@ priv fn call_handler(h: Host, id: u32, world: World, function: Value, this: Valu
     if Js.same(got, answer) { let _ = h.realm({ mut r => r.events.cancel(id) }) }
     Js.drop_value(answer)
     Js.drop_value(got)
-}
-
-/// Turns `onclick="..."` into a function the first time it is needed. Names in it resolve to the
-/// element first, then the document. `None` when the attribute is gone or doesn't compile.
-pub fn compile_attribute(h: Host, hit: Hit, this: Value) -> Option<Value> needs { Js } {
-    let l = hit.listener
-    let source = h.page.with() { mut p =>
-        let name = "on"
-        name.push(p.names.text(l.name))
-        let holder = match hit.target {
-            .Node { node } => p.doc.resolve(node)
-            _ => body_of(p.doc)
-        }
-        let body: Option<str> = .None
-        if holder is .Some(n) && p.names.find(name) is .Some(a) {
-            if p.doc.attr(n, a) is .Some(text) { body = .Some(text.to_owned()) }
-        }
-        match move body {
-            .Some(text) => {
-                let on_window = hit.target == .Window
-                let args = if on_window && l.name == nt.base.names.ERROR { "event, source, lineno, colno, error" } else { "event" }
-                let open = if on_window { "(function(){{{" } else { "(function(){with(this.ownerDocument||this){with(this){" }
-                Option.Some("${open}return function ${name}(${args}) {\n${text}\n}}}})")
-            }
-            .None => Option.None
-        }
-    }
-    let .Some(.Some(code)) = move source else { return .None }
-    let .Some(maker) = run_script(h, l.world, code, "", 0) else { return .None }
-    let made = invoke(h, l.world, maker, this, [])
-    Js.drop_value(maker)
-    let .Some(function) = made else { return .None }
-    let held = Js.keep_on(this, function)
-    Js.drop_value(function)
-    let _ = h.realm({ mut r => r.events.replace_callback(hit.target, l.id, held, .Handler) })
-    .Some(held)
 }
 
 /// The document's body, whose handlers for some events belong to the window.

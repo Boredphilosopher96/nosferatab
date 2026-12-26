@@ -6,6 +6,20 @@
 
 #include "nosferatab.h"
 
+void nt_v8_use_snapshot(const uint8_t *data, size_t len);
+/* From tools/build.sh. The first of its two builds has none. */
+#ifdef NOSFERATAB_SNAPSHOT
+__asm__(
+#ifdef __APPLE__
+    ".const_data\n"
+#else
+    ".section .rodata\n"
+#endif
+    ".balign 16\n.globl _nt_snapshot\n.globl _nt_snapshot_end\n"
+    "_nt_snapshot: .incbin \"" NOSFERATAB_SNAPSHOT "\"\n_nt_snapshot_end:\n.text\n");
+extern const uint8_t snapshot[] __asm__("_nt_snapshot"), snapshot_end[] __asm__("_nt_snapshot_end");
+#endif
+
 void nosferatab_trap_source(const char *(*f)(void));
 #ifdef NT_QUICK_ENTRY
 typedef int32_t host_call(const void *, const void *, size_t, const uint8_t *, size_t);
@@ -25,6 +39,9 @@ int main(int argc, char **argv) {
     at += n;
   }
   nosferatab_trap_source(blood_last_trap_msg);
+#ifdef NOSFERATAB_SNAPSHOT
+  nt_v8_use_snapshot(snapshot, (size_t)(snapshot_end - snapshot));
+#endif
 #ifdef NT_QUICK_ENTRY
   nosferatab_enter_by(nosferatab_quick_host_call);
 #endif

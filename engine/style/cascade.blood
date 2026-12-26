@@ -30,6 +30,8 @@ pub struct Block {
     pub uses_container_units: bool = false
     /// Where its addresses start from, for values that are parsed only once `var()` is replaced.
     pub base: Option<nt.net.Url> = .None
+    /// It holds what a script set, so `Item.decl` is a place in that and not in a text.
+    pub is_set: bool = false
 }
 pub fn Block.new() -> Block { Block { items: [], values: [] } }
 
@@ -39,10 +41,17 @@ pub const UA: u8 = 1
 pub const HINT: u8 = 3
 pub const AUTHOR: u8 = 4
 
+/// The tree of the element itself. Outer trees count more: the rules of a shadow tree for its host
+/// and for slotted nodes are below, and rules for its parts from around it are above.
+pub const OWN_TREE: u8 = 128
+pub const FROM_HOST: u8 = 1
+
 /// A run of items that apply together: one matched rule, a style attribute, or attribute hints.
 @derive(Copy)
 pub struct Source {
     pub origin: u8
+    /// Which tree it comes from, as [[OWN_TREE]] says.
+    pub level: u8
     pub inline: bool
     pub layer: u16
     /// Row in the page's list of blocks.
@@ -57,18 +66,20 @@ pub struct Source {
 
 /// The un-flipped rank of a source. `revert` and `revert-layer` go to what is below one.
 @inline pub fn Source.rank(s: Source) -> u32 {
-    (s.origin.to_u32() << 18) | (if s.is_try { 1u32 << 17 } else { 0 }) | (if s.inline { 1u32 << 16 } else { 0 }) | s.layer.to_u32()
+    (s.origin.to_u32() << 26) | (if s.is_try { 1u32 << 25 } else { 0 }) | (s.level.to_u32() << 17) | (if s.inline { 1u32 << 16 } else { 0 }) | s.layer.to_u32()
 }
 
-/// Bits from the top: 4 origin and importance, 1 `@position-try`, 1 style attribute, 16 layer, 42 position.
+/// Bits from the top: 4 origin and importance, 1 `@position-try`, 8 tree, 1 style attribute, 16 layer, 34 position.
 @inline priv fn priority(s: Source, important: bool, position: u64) -> u64 {
     let origin = s.origin.to_u64()
     let layer = s.layer.to_u64()
+    let level = s.level.to_u64()
     if important {
         origin = origin ^ 15
         layer = layer ^ 0xffff
+        level = level ^ 0xff
     }
-    (origin << 60) | (if s.is_try { 1u64 << 59 } else { 0 }) | (if s.inline { 1u64 << 58 } else { 0 }) | (layer << 42) | position
+    (origin << 60) | (if s.is_try { 1u64 << 59 } else { 0 }) | (level << 51) | (if s.inline { 1u64 << 50 } else { 0 }) | (layer << 34) | position
 }
 
 /// The place of a declaration: `sources[source]` and the item in its block.
@@ -89,10 +100,19 @@ pub struct Cascade {
     /// Properties with a winner.
     pub set: Vec<nt.css.PropId>
     priv custom: Vec<CustomWinner>
+    /// Where custom properties go when `var()` turns their value into a `revert`.
+    pub backs: Vec<Backs>
 }
 
+/// The declarations that `revert`, `revert-layer` and `revert-rule` stand for in one place. None is `unset`.
+@derive(Copy)
+pub struct Backs { priv at: Winner, pub revert: Option<VarDecl>, pub layer: Option<VarDecl>, pub rule: Option<VarDecl> }
+
+/// More than this on one element means a page that is up to something.
+priv const MAX_BACKS: u64 = 64
+
 pub fn Cascade.new() -> Cascade {
-    Cascade { sources: [], slots: Vec.filled(nt.css.PROP_COUNT.to_u64(), NOTHING), set: [], custom: [] }
+    Cascade { sources: [], slots: Vec.filled(nt.css.PROP_COUNT.to_u64(), NOTHING), set: [], custom: [], backs: [] }
 }
 
 /// Starts over with no sources.
@@ -174,10 +194,12 @@ priv fn Cascade.search(c: Cascade, blocks: [Block], from: Winner, wide: nt.css.W
                 let item = blocks[s.block.to_u64()].items[i.to_u64()]
                 let p = priority(s, item.important, position)
                 position += 1
-                if by_rule && (p >= from.priority || si.to_u32() == from.source) { continue }
+                // What is stronger has had its turn. Without this, `revert-rule !important` and a weaker `revert`
+                // would send each other around forever.
+                if p >= from.priority || by_rule && si.to_u32() == from.source { continue }
                 if p > best.priority && wanted(item) { best = Winner { priority: p, source: si.to_u32(), item: i } }
             }
-        }
+        } else { position += (s.to - s.from).to_u64() }
     }
     if best.priority == 0 { .None } else { .Some(best) }
 }
@@ -187,12 +209,13 @@ priv fn Cascade.revert_limit(c: Cascade, source: u32, layer_only: bool) -> u32 {
     let s = c.sources[source.to_u64()]
     if layer_only { return s.rank() }
     // From the author's rules, hints included, back to the user agent's. From there, to nothing.
-    if s.origin > UA { (UA.to_u32() + 1) << 18 } else { 0 }
+    if s.origin > UA { (UA.to_u32() + 1) << 26 } else { 0 }
 }
 
 /// The winning declarations of custom properties, one per name.
 pub fn Cascade.custom_winners(mut c: Cascade, blocks: [Block], texts: Table<str>, mut out: Vec<VarDecl>) {
     out.clear()
+    c.backs.clear()
     if c.custom.len() == 0 { return }
     c.custom.sort_by({ (a: CustomWinner, b: CustomWinner) -> Ordering =>
         if a.name != b.name { a.name.raw.cmp(b.name.raw) } else { a.winner.priority.cmp(b.winner.priority) }
@@ -200,19 +223,42 @@ pub fn Cascade.custom_winners(mut c: Cascade, blocks: [Block], texts: Table<str>
     for i in 0..c.custom.len() {
         let name = c.custom[i].name
         if i + 1 < c.custom.len() && c.custom[i + 1].name == name { continue }
-        let at: Option<Winner> = .Some(c.custom[i].winner)
-        while at is .Some(w) {
-            let item = c.item(blocks, w)
-            let .Custom { text, substitutes, .. } = item.set else { break }
-            let wide: Option<nt.css.Wide> = if substitutes { .None } else { wide_keyword(texts.row(text)) }
-            if wide is .Some(.Revert | .RevertLayer | .RevertRule) {
-                at = c.search(blocks, w, wide ?? .Revert, { other => is_custom(other, name) })
-            } else {
-                out.push(VarDecl { name, text, substitutes })
-                break
-            }
-        }
+        if c.settle_custom(blocks, texts, name, c.custom[i].winner) is .Some(d) { out.push(d) }
     }
+}
+
+/// The declaration that counts when `from` won: itself, or what its `revert` leads to. None is `unset`,
+/// which a circle of reverts is as well.
+priv fn Cascade.settle_custom(mut c: Cascade, blocks: [Block], texts: Table<str>, name: nt.base.Atom, from: Winner) -> Option<VarDecl> {
+    let at = from
+    let seen: Vec<u64> = []
+    while true {
+        let .Custom { text, substitutes, .. } = c.item(blocks, at).set else { return .None }
+        if substitutes {
+            let backs = if texts.row(text).contains("revert") { c.backs_of(blocks, texts, name, at) } else { 0 }
+            return .Some(VarDecl { name, text, substitutes, backs })
+        }
+        let wide = wide_keyword(texts.row(text))
+        if !(wide is .Some(.Revert | .RevertLayer | .RevertRule)) { return .Some(VarDecl { name, text, substitutes, backs: 0 }) }
+        if seen.contains(at.priority) { return .None }
+        seen.push(at.priority)
+        at = c.search(blocks, at, wide ?? .Revert, { other => is_custom(other, name) })?
+    }
+    .None
+}
+
+/// One more than the row in `backs` for the declaration at `from`, or 0.
+priv fn Cascade.backs_of(mut c: Cascade, blocks: [Block], texts: Table<str>, name: nt.base.Atom, from: Winner) -> u32 {
+    for i in 0..c.backs.len() { if c.backs[i].at.source == from.source && c.backs[i].at.item == from.item { return i.to_u32() + 1 } }
+    let row = c.backs.len()
+    if row >= MAX_BACKS { return 0 }
+    c.backs.push(Backs { at: from, revert: .None, layer: .None, rule: .None })
+    for wide in [nt.css.Wide.Revert, nt.css.Wide.RevertLayer, nt.css.Wide.RevertRule] {
+        let .Some(next) = c.search(blocks, from, wide, { other => is_custom(other, name) }) else { continue }
+        let to = c.settle_custom(blocks, texts, name, next)
+        match wide { .Revert => { c.backs[row].revert = to }, .RevertLayer => { c.backs[row].layer = to }, _ => { c.backs[row].rule = to } }
+    }
+    row.to_u32() + 1
 }
 
 priv fn is_custom(item: Item, want: nt.base.Atom) -> bool {

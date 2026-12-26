@@ -30,6 +30,8 @@ pub struct Options {
     pub scripting: bool
     /// For `file:` pages, where Chromium recognizes UTF-8 that nothing declares.
     pub is_local: bool
+    /// Whether the document is XML, by its type.
+    pub is_xml: bool
 }
 
 pub struct Parser {
@@ -45,6 +47,13 @@ pub struct Parser {
     /// Nodes marked for the caller while no step runs.
     priv marked: Vec<nt.base.NodeId>
     priv is_done: bool
+    /// Set for XML documents, which use the decoder and the buffer of `tokens` but have their own grammar.
+    priv xml: Option<XmlParser>
+    /// Whether [[Parser.add]] ended with a carriage return.
+    priv after_cr: bool
+    /// Whether [[Parser.add]] leaves U+0000 out, and what its last piece ended in.
+    priv drops_nul: bool
+    priv after_angle: Angle
 }
 
 /// A parser for the document of the sink that the steps will get.
@@ -53,6 +62,7 @@ pub fn Parser.new(move options: Options) -> Parser {
     Parser {
         decoder: new_decoder(move options.charset, options.is_local), bytes: [], closed: false, tokens: new_tokenizer()
         builder: new_builder(nt.base.NodeId.none(), scripting), after: [], marked: [], is_done: false
+        xml: if options.is_xml { .Some(new_xml(nt.dom.ROOT)) } else { .None }, after_cr: false, drops_nul: false, after_angle: .No
     }
 }
 
@@ -65,6 +75,8 @@ pub fn Parser.close(mut p: Parser) { p.closed = true }
 /// `document.write`: adds text right after the script that runs, before the rest of the input.
 /// Outside of a script it goes after all input so far.
 pub fn Parser.insert(mut p: Parser, text: view str) {
+    // Writing into an XML document isn't allowed.
+    if p.xml.is_some() { return }
     let level = p.after.len()
     if level > 0 {
         if p.after[level - 1].is_none() {
@@ -79,6 +91,22 @@ pub fn Parser.insert(mut p: Parser, text: view str) {
     let cr = false
     push_lines(mut cr, text, mut lines)
     feed(mut p.tokens, lines)
+}
+
+/// `document.write` after a script that was written before has stopped the parser: adds text behind what
+/// is written already, but before the rest of the input.
+pub fn Parser.insert_later(mut p: Parser, text: view str) {
+    let lines = ""
+    let cr = false
+    push_lines(mut cr, text, mut lines)
+    feed(mut p.tokens, lines)
+}
+
+/// Ends the script that wrote the last one, while that one still stops the parser.
+pub fn Parser.end_writer(mut p: Parser) {
+    if p.after.len() < 2 { return }
+    let level = p.after.remove(p.after.len() - 2) ?? Option.None
+    if level is .Some(rest) { feed(mut p.tokens, rest) }
 }
 
 /// Goes on behind the script that the last [[Step.Script]] named.
@@ -98,10 +126,36 @@ pub fn Parser.step(mut p: Parser, mut sink: Sink) -> Step fails { nt.dom.Error }
     for n in move std.mem.take(mut p.marked) { sink.doc.set_flag(n, nt.dom.HELD | nt.dom.PARSING, false) }
     if p.builder.root.is_none() { p.builder.root = nt.dom.ROOT }
     read_input(mut p, mut sink)
+    if std.mem.replace(mut p.xml, .None) is .Some(x) {
+        // XML has no use for a part of a document, so it waits for the whole.
+        let step: Result<Step, nt.dom.Error> = if p.tokens.closed { try step_xml(mut p, mut x, mut sink) } else { .Ok(.NeedInput) }
+        p.xml = .Some(move x)
+        return step?
+    }
     let step = run(mut p.tokens, mut p.builder, mut sink)?
     if step is .Script { p.after.push(.None) }
     if step == .Done { p.is_done = true } else { mark(mut p, mut sink) }
     step
+}
+
+priv fn step_xml(mut p: Parser, mut x: XmlParser, mut sink: Sink) -> Step fails { nt.dom.Error } {
+    match xml_step(mut x, mut sink, mut p.tokens.buf)? {
+        .Script(node) => {
+            let line: u32 = 1
+            for i in 0..std.num.min(x.at, p.tokens.buf.len()) { if p.tokens.buf.byte(i) == '\n' { line += 1 } }
+            for c in sink.doc.text(sink.doc.node(node).first).chars() { if c == '\n' && line > 1 { line -= 1 } }
+            for o in x.open {
+                sink.doc.set_flag(o.node, nt.dom.HELD | nt.dom.PARSING, true)
+                p.marked.push(o.node)
+            }
+            p.after.push(.None)
+            return .Script { node, line }
+        }
+        .Done => {}
+        .Wrong(why) => { report_xml_error(mut x, mut sink, p.tokens.buf, why)? }
+    }
+    p.is_done = true
+    .Done
 }
 
 priv fn read_input(mut p: Parser, mut sink: Sink) {
@@ -119,14 +173,24 @@ priv fn read_input(mut p: Parser, mut sink: Sink) {
 /// Protects what the parser refers to while the caller may change the document.
 priv fn mark(mut p: Parser, mut sink: Sink) {
     for o in p.builder.open {
-        sink.doc.set_flag(o.node, nt.dom.HELD | nt.dom.PARSING, true)
+        // What a stream was given is no element that the parser has begun.
+        let flags = if o.node == p.builder.root { nt.dom.HELD } else { nt.dom.HELD | nt.dom.PARSING }
+        sink.doc.set_flag(o.node, flags, true)
         p.marked.push(o.node)
     }
+    hold_places(mut p, mut sink.doc)
     for a in mut p.builder.active {
         if !a.node.is_none() {
             if a.saved.is_none() { a.saved = .Some(sink.doc.attrs(a.node).to_vec()) }
             sink.doc.set_flag(a.node, nt.dom.HELD, true)
             p.marked.push(a.node)
+        }
+    }
+    for x in p.builder.patches {
+        for n in [x.parent, x.end] {
+            if n.is_none() { continue }
+            sink.doc.set_flag(n, nt.dom.HELD, true)
+            p.marked.push(n)
         }
     }
     for n in [p.builder.head, p.builder.body, p.builder.form] {
@@ -139,25 +203,38 @@ priv fn mark(mut p: Parser, mut sink: Sink) {
 
 priv fn run(mut t: Tokenizer, mut b: Builder, mut s: Sink) -> Step fails { nt.dom.Error } {
     loop {
-        t.allow_cdata = b.open.len() > 0 && adjusted_top(b).ns != .Html
+        let foreign = in_foreign(b)
+        t.allow_cdata = foreign
         match next_token(mut t, mut s.names) {
             .More => { return .NeedInput }
             .Eof => {
                 on_eof(mut b, mut s)?
                 return .Done
             }
-            .Text => { on_text(mut b, mut s, token_text(t))? }
+            .Text => {
+                if !foreign && !b.skip_newline && in_body(b) { on_body_text(mut b, mut s, token_text(t))? } else { on_text(mut b, mut s, token_text(t), foreign)? }
+            }
             .Nul => { on_nul(mut b, mut s)? }
-            .Start => { on_start(mut b, mut s, mut t.tag)? }
-            .End => { on_end(mut b, mut s, t.tag.name)? }
+            .Start => { on_start(mut b, mut s, mut t.tag, foreign)? }
+            .End => { on_end(mut b, mut s, t.tag.name, foreign)? }
             .Comment => { on_comment(mut b, mut s, token_text(t))? }
             .Instruction => { on_instruction(mut b, mut s, t.tag.name, token_text(t))? }
             .Doctype => { on_doctype(mut b, mut s, mut t.doctype)? }
         }
+        if b.ended.len() > 0 { end_patches(mut b, mut s) }
         if b.next_state is .Some(state) {
             t.state = state
             if state == .Script { b.script_line = count_lines(mut t) }
             b.next_state = .None
+        }
+        if b.extra.is_live {
+            if b.extra.is_lost { return .Done }
+            if b.extra.has_custom && t.tag.name != nt.base.Atom.none() && t.tag.name.raw.to_u64() >= NAMES && s.names.text(t.tag.name).contains("-") {
+                // The page's constructor runs before the parser goes on.
+                t.tag.name = nt.base.Atom.none()
+                b.extra.is_paused = true
+                return .NeedInput
+            }
         }
         if !b.script.is_none() {
             let node = b.script
@@ -168,48 +245,82 @@ priv fn run(mut t: Tokenizer, mut b: Builder, mut s: Sink) -> Step fails { nt.do
 }
 
 /// Parses what is set as the `innerHTML` of `context` and returns it in a detached fragment. Scripts
-/// in it are not run: the caller marks them as already started.
+/// in it are marked as already started. The log has nothing of it but event handlers: the insertion of
+/// the fragment's children covers the rest.
 pub fn parse_fragment(mut sink: Sink, context: nt.base.NodeId, text: view str, scripting: bool) -> nt.base.NodeId fails { nt.dom.Error } {
+    parse_fragment_with(mut sink, context, text, scripting, mut Treatment { shadow_roots: false, run_scripts: false, sanitizer: .None })?.root
+}
+
+/// [[parse_fragment]] as `setHTML` and its relatives want it. Takes the sanitizer for the time of the parse.
+pub fn parse_fragment_with(mut sink: Sink, context: nt.base.NodeId, text: view str, scripting: bool, mut how: Treatment) -> Parsed fails { nt.dom.Error } {
+    let was = sink.doc.set_quiet(true)
+    let made = try parse_quietly(mut sink, context, text, scripting, mut how)
+    let _ = sink.doc.set_quiet(was)
+    made?
+}
+
+priv fn parse_quietly(mut sink: Sink, context: nt.base.NodeId, text: view str, scripting: bool, mut how: Treatment) -> Parsed fails { nt.dom.Error } {
     let root = sink.doc.create_plain(.Fragment, nt.base.Atom.none())?
+    let b = fragment_builder(sink.doc, root, context, scripting, mut how)
+    let t = new_tokenizer()
+    let around = sink.doc.node(context)
+    if around.ns == .Html { t.state = content_state(around.name, scripting) }
+    let cr = false
+    push_lines(mut cr, text, mut t.buf)
+    let angle = Angle.No
+    if t.state == .Rcdata { drop_nuls(mut angle, mut t.buf) }
+    t.closed = true
+    let result: Result<(), nt.dom.Error> = try { while run(mut t, mut b, mut sink)? != .Done {} }
+    how.sanitizer = std.mem.take(mut b.extra.sanitizer)
+    result?
+    let waste = gather_waste(mut b, mut sink)?
+    Parsed { root, waste }
+}
+
+/// How far the text is into something like an end tag.
+@derive(Copy, Eq)
+priv enum Angle { No, Open, Slash, Name }
+
+/// Blink drops U+0000 in a fragment of a `title` or `textarea`, but replaces it in one that the parser opened
+/// itself, and where an end tag could be. See ShouldSkipNullCharacters in html_tokenizer.cc.
+priv fn drop_nuls(mut angle: Angle, mut text: str) {
+    if !text.contains("\0") && !text.contains("<") && angle == .No { return }
+    let out = ""
+    let raw: [u8] = text
+    let from: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == 0 {
+            out.push(text[from..i])
+            from = i + 1
+            if angle != .No { out.push("\u{FFFD}") }
+        }
+        let is_letter = (c | 32) >= 'a' && (c | 32) <= 'z'
+        angle = if c == '<' { .Open } else if c == '/' && angle == .Open { .Slash } else if is_letter && angle is .Slash | .Name { .Name } else { .No }
+    }
+    if from > 0 {
+        out.push(text[from..])
+        text = out
+    }
+}
+
+/// A builder for what goes into `context`. Its nodes become children of `root`.
+priv fn fragment_builder(d: nt.dom.Doc, root: nt.base.NodeId, context: nt.base.NodeId, scripting: bool, mut how: Treatment) -> Builder {
     let b = new_builder(root, scripting)
-    let around = opened(sink.doc, context, sink.doc.node(context).name, sink.doc.node(context).ns)
+    let around = opened(d, context, d.node(context).name, d.node(context).ns)
     b.context = .Some(around)
-    b.shadow_roots = false
+    treat(mut b, mut how)
     push(mut b, Open { node: root, into: root, name: nt.base.Atom.none(), ns: .Html, facts: SPECIAL | SCOPE | TABLE_SCOPE | ROOT_FRAGMENT })
     if is_html(around, nt.base.names.TEMPLATE) { b.template_modes.push(.InTemplate) }
     reset_mode(mut b)
     let at = context
     while !at.is_none() {
-        if sink.doc.kind(at) == .Element {
-            if sink.doc.node(at).name == nt.base.names.FORM && sink.doc.node(at).ns == .Html { b.form = at; break }
+        if d.kind(at) == .Element {
+            if d.node(at).name == nt.base.names.FORM && d.node(at).ns == .Html { b.form = at; break }
         }
-        at = sink.doc.node(at).parent
+        at = d.node(at).parent
     }
-    let t = new_tokenizer()
-    if around.ns == .Html { t.state = content_state(around.name, scripting) }
-    let cr = false
-    push_lines(mut cr, text, mut t.buf)
-    // Blink drops U+0000 here, but replaces it in a `title` or `textarea` that the parser opened itself.
-    if t.state == .Rcdata && t.buf.contains("\0") { t.buf = t.buf.replace("<\0", "<\u{FFFD}").replace("\0", "") }
-    t.closed = true
-    while run(mut t, mut b, mut sink)? != .Done {}
-    root
-}
-
-/// Parses a whole page into the document `root`, which is not the one that the window shows. Its
-/// scripts never run.
-pub fn parse_document(mut sink: Sink, root: nt.base.NodeId, text: view str) fails { nt.dom.Error } {
-    // How the page itself is laid out stays as it is.
-    let mode = sink.doc.mode()
-    let b = new_builder(root, false)
-    b.shadow_roots = false
-    let t = new_tokenizer()
-    let cr = false
-    push_lines(mut cr, text, mut t.buf)
-    t.closed = true
-    let done = try { while run(mut t, mut b, mut sink)? != .Done {} }
-    sink.doc.set_mode(mode)
-    done?
+    b
 }
 
 /// How the content of an element is tokenized.
@@ -219,4 +330,28 @@ priv fn content_state(name: nt.base.Atom, scripting: bool) -> State {
     if name == nt.base.names.PLAINTEXT { return .Plaintext }
     if name == nt.base.names.STYLE || name == nt.base.names.XMP || name == nt.base.names.IFRAME || name == nt.base.names.NOEMBED || name == nt.base.names.NOFRAMES || (name == nt.base.names.NOSCRIPT && scripting) { return .Rawtext }
     .Data
+}
+
+/// Parses a whole document below `root`, an empty document other than the page's. Scripts are not
+/// handed out.
+pub fn parse_document(mut sink: Sink, root: nt.base.NodeId, text: view str) fails { nt.dom.Error } {
+    let _ = parse_document_with(mut sink, root, text, mut Treatment { shadow_roots: false, run_scripts: false, sanitizer: .None })?
+}
+
+/// [[parse_document]] as `parseHTML` wants it. Answers what [[Parsed.waste]] is.
+pub fn parse_document_with(mut sink: Sink, root: nt.base.NodeId, text: view str, mut how: Treatment) -> nt.base.NodeId fails { nt.dom.Error } {
+    let mode = sink.doc.mode()
+    let b = new_builder(root, false)
+    treat(mut b, mut how)
+    let t = new_tokenizer()
+    let cr = false
+    push_lines(mut cr, text, mut t.buf)
+    t.closed = true
+    let result: Result<(), nt.dom.Error> = try { while run(mut t, mut b, mut sink)? != .Done {} }
+    // The parser says how old the document is in the only place it knows.
+    sink.doc.set_mode_of(root, sink.doc.mode())
+    sink.doc.set_mode(mode)
+    how.sanitizer = std.mem.take(mut b.extra.sanitizer)
+    result?
+    gather_waste(mut b, mut sink)?
 }
