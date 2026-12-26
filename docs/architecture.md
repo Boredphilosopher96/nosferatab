@@ -235,9 +235,11 @@ list dependencies.
 | 2 | `nt.image` | `engine/image/images.blood` | Image headers, `srcset`, and which image an element shows |
 | 2 | `nt.net` | `engine/net/types.blood`, `engine/net/session.blood` | URLs, cookies, redirects, cross-origin rules, WebSocket, interception, request log, `blob:` addresses. One `Session` per browser context; its pages share it through a `SessionRef`, and each takes only the news for its own number. A session can hold several contexts, each with its own cookies, for drivers that open many |
 | 2 | `nt.proto` | `agent/proto/commands.blood`, `results.blood` | Commands and results |
+| 2 | `nt.svg` | `engine/svg/path.blood` | SVG attributes: path data, transforms, view boxes |
 | 3 | `nt.html` | `engine/html/parser.blood` | Bytes to document |
 | 3 | `nt.css` | `engine/css/values.blood` | Style sheets, selectors, value types |
 | 3 | `nt.capture`, `nt.cdp`, `nt.mcp` | in each | PNG, video, compare; protocol servers |
+| 3 | `nt.canvas` | `engine/canvas/context.blood` | What 2D contexts are set to and have recorded |
 | 3 | `nt.vault` | `engine/vault/vault.blood` | Secrets and profiles on disk, and the stand-ins that pages get in place of passwords |
 | 4 | `nt.style` | `engine/style/computed.blood` | Cascade, computed styles, invalidation |
 | 5 | `nt.layout` | `engine/layout/fragment.blood` | Styles to a fragment tree |
@@ -281,6 +283,35 @@ flowchart LR
   js[JavaScript] <-->|nt.script| doc
   doc -.change log.-> style
 ```
+
+### Canvas
+
+**When does `fillRect` on a canvas touch pixels?** Drawing at once costs a call into Skia for every
+line of script, and a chart makes thousands of them between two pictures. Keeping all calls until
+someone looks costs memory without end. So a context records its calls as a list, as Blink does, and
+Skia runs the list over the canvas's bitmap when something needs the pixels: a picture of the page,
+`getImageData`, `drawImage` from that canvas, or a list that grew past 8 MB.
+
+```mermaid
+flowchart LR
+  js["fillRect, arc, fillText"] -->|nt.script| rec["List in nt.canvas"]
+  rec -->|"draw_canvas"| bmp[Bitmap in Skia]
+  bmp -->|"as an image"| list[Display list]
+  bmp --> read["getImageData, toDataURL"]
+```
+
+- The bitmap keeps its state between lists, so `clip` and `save` cross from one list to the next.
+- A bitmap gets a new image id each time it changes. A display list that shows it then differs by
+  itself, and the strips that video compares by hash are drawn again.
+- Bitmaps are in the native order of the Skia archive, R G B A on macOS and B G R A on Linux. Skia's
+  older drawing code takes only that order and rounds otherwise than its raster pipeline, and
+  Chromium's canvases go through the older code.
+- `Page.draw_canvases` comes before `Page.update` for every picture. Nothing may draw on a canvas
+  while a display list is replayed.
+- The JavaScript half, such as `ImageData`, is `Interface.setup` in `canvas_table.blood`. It runs when a
+  script first meets the interface, because running it for every page added 0.6 ms to each.
+
+Not there yet, and in the ledger when a page uses them: `filter`, WebGL, WebP output, and font properties other than spacing. `toBlob` needs `Blob`.
 
 ### Device pixels
 
@@ -405,6 +436,7 @@ instead of corrupting memory.
 | Page handle | A `u64` from `std.hot`, checked for type, thread and reuse. It costs about 20 ns a call on our Linux test machine |
 | Skia | One call per tile with the whole display list as bytes. No call per shape |
 | Fonts and images | Skia and HarfBuzz own them. Blood holds ids |
+| Pixels of images | Skia's side keeps the files, and decodes while it draws, at about the size drawn. Up to 32 MB of pixels stay for the next drawing |
 | TLS and HTTP | macOS's own libcurl with the system's trust store, loaded by the first request so that a page from a file pays nothing. It follows no redirects and keeps no cookies: `nt.net` does, because interception and the request log need every step. Blood's TLS is unaudited, so page traffic never uses it |
 | Memory | Whoever allocates frees. Buffers are lent for one call |
 | Unsafe | `std.Unsafe` only in `native/*`, C and C++ only there too |
