@@ -1156,7 +1156,6 @@ bool draw_part(const Drawing &d, const SkPixmap &out, int64_t x, int64_t y) {
 #endif
   std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(out.info(), out.writable_addr(), out.rowBytes(), &props);
   if (!canvas) return false;
-  drawing_corner = {int32_t(x), int32_t(y)};
   canvas->translate(SkScalar(-x), SkScalar(-y));
   canvas->scale(d.area.scale, d.area.scale);
   constexpr size_t kNone = SIZE_MAX;
@@ -1520,6 +1519,7 @@ void nt_sk_drawing_close(uint32_t drawing) { drawings().drop(drawing); }
 int32_t nt_sk_replay(const uint8_t *list, size_t len, const nt_sk_tile *t, uint32_t drawing, uint8_t *pixels, size_t pixels_len, uint32_t stride) {
   size_t words = len / 4;
   if (len % 4 || !(t->scale > 0) || !fits(pixels, pixels_len, t->w, t->h, stride)) return 0;
+  struct Note { ~Note() { nt_sk_drew(); } } at_the_end;
   static std::once_flag once;
   std::call_once(once, SkGraphics::Init);
   // Pixels outside the tile's own size exist only as padding of the rows.
