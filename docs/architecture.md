@@ -600,6 +600,9 @@ list dependencies.
 The front ends `nt.cdp` and `nt.mcp` only translate: bytes in, commands out, replies in, bytes out.
 They can't name `nt.driver`; `app` connects the two. `Browser.submit` never
 waits, and `Browser.turn` does one piece of work, so a page that is loading holds up no other.
+A command goes behind the tasks that its page has ready when it arrives (`nt.script.line_up`), and input before
+them, as in Chromium. Tests rely on it without knowing: what they ask one after the other sees a busy page some
+tasks later each time.
 
 `native/*` implements the services `Js`, `Raster`, `Shaper` and `Fetcher`, and only `app` and `program` connect
 the two. So every engine package builds and tests on Linux with pure Blood layers, such as
