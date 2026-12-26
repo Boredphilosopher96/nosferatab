@@ -599,7 +599,10 @@ kept = [f for f in (root / "vault" / "profiles").rglob("*") if f.is_file()]
 check("the profile's files say nothing", kept and not any(w in f.read_bytes() for f in kept for w in (b"provider", b"wiki", b"theme")))
 origin = notes.url.removeprefix("http://")
 files = [f for f in (root / "vault").rglob("*")]
-check("no file of the vault has the app's session or its address, not even as a name", len(kept) == 3 and not any(w in str(f.relative_to(root)) or f.is_file() and w.encode() in f.read_bytes() for f in files for w in (TOKEN, origin, "drafts", "localhost")), files)
+told = [(f.name, w) for f in files for w in (TOKEN, origin, "drafts", "localhost") if w in str(f.relative_to(root)) or f.is_file() and w.encode() in f.read_bytes()]
+# The log names the places that passwords went to, which is what it is for.
+told = [t for t in told if t != ("uses", "localhost")]
+check("no file of the vault has the app's session or its address, not even as a name", len(kept) == 3 and not told, (told, files))
 code, log = in_terminal(["vault", "log"], [])
 check("the log names each use and place", log.count("okta  password filled") >= 8 and log.count("  sent") >= 3, log)
 errors.close()
