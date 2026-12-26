@@ -1,0 +1,145 @@
+/// Markup that scripts write piece by piece into some place of the tree: `streamHTML` and its relatives.
+/// The scripts in it are the caller's, as those of the document are. See `stream_ops.blood` in engine/script.
+namespace nt.page
+
+priv struct MarkupStream {
+    id: u32
+    parser: nt.html.Parser
+    /// What was written while a script ran or was waited for.
+    waiting: str
+    is_ending: bool
+    is_closed: bool
+    is_in_script: bool
+    /// Whether there is more to parse once custom elements are upgraded.
+    is_paused: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamStep {
+    /// Everything written so far is in the tree.
+    Idle
+    /// The markup of a script is complete. Run it, or don't, and step again.
+    Script { node: nt.base.NodeRef, line: u32 }
+    /// The stream is closed and all of it is in the tree.
+    Done
+    /// The node that the markup goes in front of has moved away.
+    Lost
+    /// There is no such stream any more.
+    Gone
+}
+
+/// Streams at a time, so that a page can't hold on to any number of parsers.
+priv const MAX_STREAMS: u64 = 4096
+
+/// Opens a stream whose nodes become children of `root` in front of `before`, or its last ones if that
+/// is none. 0 if there are too many. See [[nt.html.Parser.into_tree]].
+pub fn Page.open_stream(mut p: Page, root: nt.base.NodeId, before: nt.base.NodeId, context: nt.base.NodeId, scripting: bool, mut how: nt.html.Treatment) -> u32 {
+    if p.streams.len() >= MAX_STREAMS { return 0 }
+    p.last_stream = p.last_stream % (std.u32.MAX - 1) + 1
+    let parser = nt.html.Parser.into_tree(mut p.doc, root, before, context, scripting, mut how)
+    p.streams.push(MarkupStream { id: p.last_stream, parser: move parser, waiting: "", is_ending: false, is_closed: false, is_in_script: false, is_paused: false })
+    p.last_stream
+}
+
+priv fn stream_at(p: Page, id: u32) -> Option<u64> { p.streams.find_index({ s => s.id == id }) }
+
+pub fn Page.has_stream(p: Page, id: u32) -> bool { stream_at(p, id).is_some() }
+
+/// Adds text for the next [[Page.step_stream]]s. False if the place of the stream is gone, which Blink
+/// asks about at each piece, even an empty one.
+pub fn Page.feed_stream(mut p: Page, id: u32, text: view str) -> bool {
+    let .Some(i) = stream_at(p, id) else { return true }
+    if p.streams[i].parser.is_misplaced(p.doc) { return false }
+    p.streams[i].waiting.push(text)
+    true
+}
+
+/// Whether [[Page.step_stream]] has something to do.
+pub fn Page.stream_can_go(p: Page, id: u32) -> bool {
+    match stream_at(p, id) { .Some(i) => p.streams[i].is_in_script || p.streams[i].is_paused || p.streams[i].is_ending || !p.streams[i].waiting.is_empty(), .None => false }
+}
+
+/// Says that nothing more comes.
+pub fn Page.end_stream(mut p: Page, id: u32) { if stream_at(p, id) is .Some(i) { p.streams[i].is_ending = true } }
+
+/// Goes on with a stream until there is something to do for the caller. After [[StreamStep.Done]] and
+/// [[StreamStep.Lost]] it is gone.
+pub fn Page.step_stream(mut p: Page, id: u32) -> StreamStep {
+    let .Some(i) = stream_at(p, id) else { return .Gone }
+    let .Some(s) = (try p.streams.remove(i)).ok() else { return .Gone }
+    p.settle()
+    let start = std.perf.now_ns()
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    if s.is_in_script {
+        s.parser.end_script()
+        s.is_in_script = false
+    }
+    let next = StreamStep.Idle
+    let has_custom = !p.custom.is_empty()
+    let _ = s.parser.take_pause(has_custom)
+    s.is_paused = false
+    loop {
+        match try s.parser.step(mut sink) {
+            .Ok(.Script { node, line }) => {
+                s.is_in_script = true
+                next = .Script { node: sink.doc.handle(node), line }
+                break
+            }
+            .Ok(.NeedInput) => {
+                if s.parser.take_pause(has_custom) {
+                    s.is_paused = true
+                    break
+                }
+                if !s.waiting.is_empty() { s.parser.add(std.mem.take(mut s.waiting)) }
+                else if s.is_ending && !s.is_closed {
+                    s.is_closed = true
+                    s.parser.close()
+                } else { break }
+            }
+            .Ok(.Done) => {
+                next = if s.parser.is_lost() { .Lost } else { .Done }
+                break
+            }
+            .Err(_) => {
+                sink.ledger.note(.Html, .Visual, "html.document-too-large", nt.dom.ROOT)
+                next = .Done
+                break
+            }
+        }
+    }
+    let waste = nt.base.NodeId.none()
+    let is_over = next is .Done | .Lost
+    if is_over { waste = (try s.parser.stop(mut sink)).ok() ?? waste }
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    settle(mut p, true)
+    if !waste.is_none() { p.doc.free(waste) }
+    if !is_over { p.streams.push(move s) }
+    hold_all(mut p)
+    count(mut p.times.parse, start)
+    next
+}
+
+/// Ends a stream and forgets what it has not parsed.
+pub fn Page.drop_stream(mut p: Page, id: u32) {
+    let .Some(i) = stream_at(p, id) else { return }
+    let .Some(s) = (try p.streams.remove(i)).ok() else { return }
+    p.settle()
+    let sink = nt.html.Sink { doc: move p.doc, names: move p.names, ledger: move p.ledger }
+    let waste = (try s.parser.stop(mut sink)).ok() ?? nt.base.NodeId.none()
+    let nt.html.Sink { doc, names, ledger } = move sink
+    p.doc = move doc
+    p.names = move names
+    p.ledger = move ledger
+    p.settle()
+    if !waste.is_none() { p.doc.free(waste) }
+    hold_all(mut p)
+}
+
+/// Each parser takes its marks off when it goes on, also from nodes that others still refer to.
+priv fn hold_all(mut p: Page) {
+    if p.parser is .Some(parser) { parser.hold(mut p.doc) }
+    for s in p.streams { s.parser.hold(mut p.doc) }
+}
