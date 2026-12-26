@@ -654,7 +654,7 @@ pub struct LoadResult {
 /// Whether the page's load has got there.
 pub fn has_reached(h: Host, until: Until) -> bool {
     let busy = h.page.with({ mut p => p.is_loading() || !p.later.is_empty() }) ?? false
-    let elsewhere = until == .Idle && (has_letters(h) || others_are_busy(h))
+    let elsewhere = until == .Idle && (has_letters(h) || others_are_busy(h) || fleet_is_busy(h))
     h.realm() { mut r =>
         match until {
             .Parsed => r.loader.phase == .Resources || r.loader.phase == .Done
@@ -685,7 +685,7 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
             p.reached(.Began)
         }
         let tab = p.tab
-        let origin = origin_of(p.url)
+        let origin = origin_of(p.asker())
         let _ = p.store.with({ mut s => s.enter(tab, origin) })
         nt.page.call_waiting(p.store)
     }
@@ -693,6 +693,7 @@ pub fn begin_load(h: Host, move url: nt.net.Url, bytes: [u8], charset: view str)
         r.loader = Loader.new()
         r.loader.phase = .Parsing
     }
+    enter_fleet(h, 0)
 }
 
 /// Loads a page and runs it until it is where `until` says, or until `timeout_ms` of page time
@@ -723,12 +724,24 @@ pub fn load(h: Host, url: view str, until: Until, timeout_ms: f64) -> LoadResult
 /// with [[interface_table]]. `hosts` is what the function that V8 calls looks pages up in, and
 /// `group` comes from [[Hosts.reserve]].
 pub fn Host.open(move page: nt.page.Page, hosts: Hosts, group: u32) -> Host needs { Js, std.sys.Clock } {
-    open_host(move page, hosts, group, .None, .None)
+    open_host(move page, hosts, group, .None, .None, FleetRef.none())
+}
+
+/// Lets the page's time begin when somebody asked for its document, as `performance` has it, and not when
+/// that was here. Virtual time takes no notice of the wait, so that a run repeats.
+pub fn start_from(h: Host, clock: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let _ = h.realm() { mut r =>
+        if r.time.stepped || clock >= r.time.origin { return }
+        r.started_ms -= (r.time.origin - clock).to_f64() / 1_000_000.0
+        r.time.origin = clock
+        let _ = r.time.read(now)
+    }
 }
 
 /// The same for a worker, which has a `duty`, or for a frame that had another document, whose window has
 /// an `heir`.
-fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>, heir: Option<World>) -> Host needs { Js, std.sys.Clock } {
+fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Option<Duty>, heir: Option<World>, fleet: FleetRef) -> Host needs { Js, std.sys.Clock } {
     page.styles.motion.telling = true
     page.defers_images = true
     let realm = Realm.new(mut page.names, Timeline.new(page.options.virtual_time, std.sys.Clock.now()))
@@ -736,6 +749,7 @@ fn open_host(move page: nt.page.Page, hosts: Hosts, group: u32, move duty: Optio
     let state = WebState.new(page.key)
     state.workers.hosts = hosts
     state.duty = move duty
+    state.fleet = fleet
     state.inbox.set_caller(hosts.caller())
     let web = WebState.open(move state)
     let h = Host { page: nt.page.Handle.open(move page), objects: Objects.open(), events: Realm.open(move realm), group, web }
@@ -749,6 +763,7 @@ pub fn Host.close(h: Host) needs { Js } {
     close_subframes(h)
     close_broadcasters(h)
     close_workers(h)
+    leave_fleet(h)
     for a in h.realm({ mut r => r.timers.clear() }) ?? [] { drop_action(a) }
     drop_history(h)
     let held = h.realm() { mut r =>
@@ -780,7 +795,11 @@ pub fn Host.close(h: Host) needs { Js } {
     let lost: Vec<Message> = []
     let _ = h.realm() { mut r =>
         while r.jobs.pop_front() is .Some(j) {
-            if j is .Web { job: .WindowMessage { message, .. } | .Letter { letter: .Heard { message, .. } } } { lost.push(message) }
+            match move j {
+                .Web { job: .WindowMessage { message, .. } | .Letter { letter: .Heard { message, .. } } } => lost.push(message)
+                .Web { job: .Letter { letter: .Fleet { news } } } => { if news.message is .Some(m) { lost.push(m) } }
+                _ => {}
+            }
         }
     }
     let unread = h.with_web({ mut w => w.inbox.take() }) ?? []
@@ -788,7 +807,13 @@ pub fn Host.close(h: Host) needs { Js } {
     drop_messages(h, lost)
     let ports = h.with_web({ mut w => w.ports.take_all() }) ?? []
     close_ends(h, ports)
-    if h.with_web({ mut w => w.inbox }) is .Some(inbox) { inbox.close() }
+    let mail = h.with_web({ mut w => std.mem.take(mut w.fleet_mail) }) ?? []
+    if h.with_web({ mut w => w.inbox }) is .Some(inbox) {
+        for l in move inbox.take() { match move l { .Fleet { news } => mail.push(news), _ => {} } }
+        inbox.close()
+    }
+    for n in move mail { if n.message is .Some(m) { drop_messages(h, [m]) } }
+    if h.with_web({ mut w => w.owns_fleet }) == .Some(true) { fleet_of(h).close(h.with_web({ mut w => w.workers.hosts }) ?? Hosts { raw: 0 }) }
     if with_objects(h.objects, { mut o => std.mem.take(mut o.react) }) is .Some(.Some(r)) { Js.drop_value(r.function) }
     for r in with_objects(h.objects, { mut o => std.mem.take(mut o.markup) }) ?? [] { Js.drop_value(r.function) }
     for r in with_objects(h.objects, { mut o => std.mem.take(mut o.trusted) }) ?? [] { Js.drop_value(r.function) }

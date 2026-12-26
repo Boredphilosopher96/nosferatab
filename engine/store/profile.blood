@@ -2,10 +2,11 @@
 /// whoever keeps them encrypts them. `sessionStorage` is never part of it, as in Chromium.
 namespace nt.store
 
-/// Origins that have something in `localStorage` or IndexedDB.
+/// Origins that have something in `localStorage`, IndexedDB or `caches`.
 pub fn Store.origins(s: Store) -> Vec<str> {
     let out = [p.origin.clone() for p in s.places if p.tab == 0 && !p.origin.is_empty() && !p.area.items.is_empty()]
     for d in s.library.databases { if !out.contains(d.origin) { out.push(d.origin.clone()) } }
+    for c in s.shed.caches { if !c.is_gone && !out.contains(c.origin) { out.push(c.origin.clone()) } }
     out
 }
 
@@ -15,12 +16,15 @@ pub fn Store.changed(s: Store) -> Vec<str> {
     let out = [p.origin.clone() for p in s.places if p.tab == 0 && p.area.version != p.saved]
     for d in s.library.databases { if d.dirty && !out.contains(d.origin) { out.push(d.origin.clone()) } }
     for g in s.library.gone { if !out.contains(g.0) { out.push(g.0.clone()) } }
+    for c in s.shed.caches { if c.dirty && !c.is_gone && !out.contains(c.origin) { out.push(c.origin.clone()) } }
+    for g in s.shed.gone { if !out.contains(g.0) { out.push(g.0.clone()) } }
     out
 }
 
 /// Deletes what the origin stored. Its pages keep working and find nothing. Later, [[Store.changed]] has it.
 pub fn Store.remove(mut s: Store, origin: view str) {
     if s.find(origin, 0) is .Some(i) { let _ = s.change(i.to_u32(), { mut a => a.clear() }) }
+    s.drop_caches(origin)
     let i: u64 = 0
     while i < s.library.databases.len() {
         let (is_own, id) = (s.library.databases[i].origin == origin, s.library.databases[i].id)
@@ -85,6 +89,15 @@ pub fn Store.pack(mut s: Store, origin: view str) -> Vec<u8> {
         for x in s.library.deals { if x.database == id { for u in 0..x.undo.len() { old.undo(copy_undo(x.undo[x.undo.len() - 1 - u])) } } }
         put_database(mut out, old)
     }
+    s.shed.gone_sent.retain({ g => g.0 != origin })
+    for g in s.shed.gone { if g.0 == origin { s.shed.gone_sent.push(g.clone()) } }
+    s.shed.gone.retain({ g => g.0 != origin })
+    for i in 0..s.shed.caches.len() {
+        if s.shed.caches[i].is_gone || s.shed.caches[i].origin != origin { continue }
+        s.shed.caches[i].sent = s.shed.caches[i].dirty
+        s.shed.caches[i].dirty = false
+        put_cache(mut out, s.shed.caches[i])
+    }
     out
 }
 
@@ -104,6 +117,13 @@ pub fn Store.take_back(mut s: Store, origin: view str) {
         s.library.databases[i].dirty = s.library.databases[i].dirty || s.library.databases[i].sent
         s.library.databases[i].sent = false
     }
+    for g in s.shed.gone_sent { if g.0 == origin { s.shed.gone.push(g.clone()) } }
+    s.shed.gone_sent.retain({ g => g.0 != origin })
+    for i in 0..s.shed.caches.len() {
+        if s.shed.caches[i].origin != origin { continue }
+        s.shed.caches[i].dirty = s.shed.caches[i].dirty || s.shed.caches[i].sent
+        s.shed.caches[i].sent = false
+    }
 }
 
 priv fn copy_undo(u: Undo) -> Undo {
@@ -113,7 +133,7 @@ priv fn copy_undo(u: Undo) -> Undo {
     }
 }
 
-priv struct Packed { items: Vec<(str, str)>, databases: Vec<Database> }
+priv struct Packed { items: Vec<(str, str)>, databases: Vec<Database>, caches: Vec<Cache> }
 
 /// What [[Store.pack]] put into bytes, or `None` for others.
 priv fn read_pack(bytes: [u8], origin: view str) -> Option<Packed> {
@@ -121,19 +141,21 @@ priv fn read_pack(bytes: [u8], origin: view str) -> Option<Packed> {
     for want in std.bytes.of_str(MAGIC) { if read_byte(bytes, mut at) != .Some(want) { return .None } }
     let items: Option<Vec<(str, str)>> = .None
     let databases: Vec<Database> = []
+    let caches: Vec<Cache> = []
     while at < bytes.len() {
         let kind = read_byte(bytes, mut at)?
         if kind == DATABASE { databases.push(read_database(bytes, mut at, origin)?) }
+        else if kind == CACHE { caches.push(read_cache(bytes, mut at, origin)?) }
         else if kind == ITEMS && items.is_none() { items = .Some(read_items(bytes, mut at)?) }
         else { return .None }
     }
-    .Some(Packed { items: items ?? [], databases })
+    .Some(Packed { items: items ?? [], databases, caches })
 }
 
 /// Puts back what [[Store.pack]] gave, in place of what is there. Do it before the origin's scripts
 /// run: a database that one has open stays as it is. False, and no change, for other bytes.
 pub fn Store.unpack(mut s: Store, origin: view str, bytes: [u8]) -> bool {
-    let Packed { items, databases } = read_pack(bytes, origin) ?? return false
+    let Packed { items, databases, caches } = read_pack(bytes, origin) ?? return false
     let i = s.place(origin, 0).to_u64()
     let area = Area.new(s.key)
     for (k, v) in items { if !area.set(k, v) { return false } }
@@ -147,6 +169,9 @@ pub fn Store.unpack(mut s: Store, origin: view str, bytes: [u8]) -> bool {
         if !s.library.has_links(d) && s.library.database(d) is .Some(k) { let _ = try s.library.databases.remove(k) }
     }
     for d in move databases { if s.library.named(origin, d.name).is_none() { s.library.add(move d) } }
+    s.shed.gone.retain({ g => g.0 != origin })
+    s.shed.caches.retain({ c => c.is_gone || c.origin != origin })
+    for c in move caches { s.shed.add(move c) }
     true
 }
 
@@ -156,10 +181,10 @@ priv fn Library.add(mut l: Library, move d: Database) {
 }
 
 /// Takes over what another browser packed in the meantime, and keeps the changes made here since the last
-/// pack or unpack: each item of `localStorage`, and whole databases. False, and no change, for bytes
+/// pack or unpack: each item of `localStorage`, whole databases and whole caches. False, and no change, for bytes
 /// that [[Store.pack]] didn't give.
 pub fn Store.absorb(mut s: Store, origin: view str, bytes: [u8]) -> bool {
-    let Packed { items, databases } = read_pack(bytes, origin) ?? return false
+    let Packed { items, databases, caches } = read_pack(bytes, origin) ?? return false
     let i = s.place(origin, 0).to_u64()
     let area = Area.new(s.key)
     for (k, v) in items { if !area.set(k, v) { return false } }
@@ -185,6 +210,14 @@ pub fn Store.absorb(mut s: Store, origin: view str, bytes: [u8]) -> bool {
             .None => s.library.add(move d)
             .Some(k) => s.library.databases[k].take_rows(move d, s.library.deals)
         }
+    }
+    // The same for caches.
+    let theirs = [c.name.clone() for c in caches]
+    s.shed.caches.retain({ c => c.is_gone || c.origin != origin || c.dirty || theirs.contains(c.name) })
+    for c in move caches {
+        if s.shed.gone.any({ g => g.0 == origin && g.1 == c.name }) { continue }
+        if s.shed.named(origin, c.name) is .Some(k) && s.shed.caches[k].dirty { continue }
+        s.shed.add(move c)
     }
     true
 }
