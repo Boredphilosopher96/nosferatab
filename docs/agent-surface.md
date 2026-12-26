@@ -29,12 +29,12 @@ All of them translate to `nt.proto.Command`.
 
 ## Commands for agents
 
-A script that runs for 15 s without a pause is stopped (`script_stopped`). `--script-limit MS` changes that, and 0
-turns it off.
-
 To give an agent the browser, register `nosferatab mcp` as a stdio server, for example with
 `claude mcp add nosferatab -- /path/to/nosferatab mcp`. `requests` follows
 as the engine learns it.
+
+A script that runs for 15 s without a pause is stopped (`script_stopped`). `--script-limit MS` changes that, and 0
+turns it off.
 
 | Tool | Answer |
 |---|---|
