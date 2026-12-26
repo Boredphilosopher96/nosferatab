@@ -66,7 +66,18 @@ struct Font {
 SkFontMgr *system_fonts() {
   static SkFontMgr *mgr = [] {
 #ifdef __APPLE__
-    return SkFontMgr_New_CoreText(nullptr).release();
+    // Skia's manager begins by listing the families of its collection, only to number them. For all
+    // installed fonts that takes 18 ms, so it gets a collection of one. Matching by name and falling
+    // back ask the system either way.
+    CFStringRef key = kCTFontFamilyNameAttribute, family = CFSTR("Helvetica");
+    CFDictionaryRef named = CFDictionaryCreate(nullptr, reinterpret_cast<const void **>(&key), reinterpret_cast<const void **>(&family), 1,
+                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTFontDescriptorRef one = CTFontDescriptorCreateWithAttributes(named);
+    CFArrayRef all = CFArrayCreate(nullptr, reinterpret_cast<const void **>(&one), 1, &kCFTypeArrayCallBacks);
+    CTFontCollectionRef collection = CTFontCollectionCreateWithFontDescriptors(all, nullptr);
+    SkFontMgr *mgr = SkFontMgr_New_CoreText(collection).release();
+    for (CFTypeRef r : {CFTypeRef(named), CFTypeRef(one), CFTypeRef(all), CFTypeRef(collection)}) CFRelease(r);
+    return mgr;
 #else
     return SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType()).release();
 #endif
@@ -227,6 +238,12 @@ struct Early {
   int loading = 0;
 };
 Early &early() { static auto *e = new Early; return *e; }
+// The files of web fonts with the faces made from them. Faces last as long as the process.
+struct WebFonts {
+  std::mutex lock;
+  std::vector<std::pair<sk_sp<SkData>, uint32_t>> rows;
+};
+WebFonts &web_fonts() { static auto *w = new WebFonts; return *w; }
 // The one place that decides how glyphs look, for measuring and for drawing.
 SkFont sized(const Font &f, float size) {
   SkFont r(f.face, size, 1, f.slanted ? -0.25f : 0);
@@ -964,7 +981,23 @@ uint32_t nt_sk_font_fallback(uint32_t cp, uint32_t base, uint32_t weight, float 
   const char *tags[] = {tag.c_str()};
   return with_style(system_fonts()->matchFamilyStyleCharacter(name.isEmpty() ? nullptr : name.c_str(), want, tags, locale_len ? 1 : 0, SkUnichar(cp)), weight, slant);
 }
-uint32_t nt_sk_font_add(const uint8_t *p, size_t n) { return number_of(system_fonts()->makeFromData(SkData::MakeWithCopy(p, n)), false, false); }
+uint32_t nt_sk_font_known(const uint8_t *file, size_t n) {
+  WebFonts &w = web_fonts();
+  std::lock_guard l(w.lock);
+  for (const auto &[bytes, id] : w.rows) if (bytes->size() == n && !memcmp(bytes->data(), file, n)) return id;
+  return 0;
+}
+uint32_t nt_sk_font_add(const uint8_t *file, size_t n, const uint8_t *plain, size_t plain_len) {
+  sk_sp<SkData> served = SkData::MakeWithCopy(file, n);
+  bool same = file == plain && n == plain_len;
+  uint32_t id = number_of(system_fonts()->makeFromData(same ? served : SkData::MakeWithCopy(plain, plain_len)), false, false);
+  if (id) {
+    WebFonts &w = web_fonts();
+    std::lock_guard l(w.lock);
+    w.rows.emplace_back(std::move(served), id);
+  }
+  return id;
+}
 uint32_t nt_sk_font_local(const uint8_t *p, size_t n) {
 #ifdef __APPLE__
   // As MatchUniqueFont in font_matcher_mac.mm. CoreText always answers with something.
