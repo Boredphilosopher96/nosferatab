@@ -19,11 +19,14 @@ const RANDOM: u32 = 0x5a0c
 const OPEN_SOCKET: u32 = 0x5a0d
 const SEND_SOCKET: u32 = 0x5a0e
 const CLOSE_SOCKET: u32 = 0x5a0f
+const WAIT_REQUEST: u32 = 0x5a10
 
 /// The first parameters of [[NET_SOURCE]].
-priv const NET_FUNCTIONS: [u32; 15] = [
+priv const WAIT_STEP: u64 = 1_000_000_000
+
+priv const NET_FUNCTIONS: [u32; 16] = [
     PARSE_URL, CHANGE_URL, UNESCAPE, NET_ENCODE, NET_DECODE, NET_ENCODING_OF, START_REQUEST, CANCEL_REQUEST, KEEP_BLOB, DROP_BLOB, BASE_URL, RANDOM
-    OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET
+    OPEN_SOCKET, SEND_SOCKET, CLOSE_SOCKET, WAIT_REQUEST
 ]
 
 /// How the parts of a URL follow each other in what `parseUrl` gives. `changeUrl` names them by index.
@@ -67,7 +70,7 @@ priv fn load_net(c: Call, args: [Arg]) needs { Js } {
 }
 
 /// The first argument of each call is the function's own number, which nothing here uses.
-priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
+priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
     match c.op {
         NET_LOAD => load_net(c, args)
         PARSE_URL => {
@@ -164,6 +167,7 @@ priv fn net_call(c: Call, args: [Arg], text: view str) needs { Js } {
             let _ = c.host.page.with({ mut p => p.network().with({ mut s => s.end_socket(id, arg(args, 2).number.to_u16(), arg_text(args, 3, text)) }) })
             Js.ret_undefined()
         }
+        WAIT_REQUEST => Js.ret_bool(await_answer(c.host, nt.net.RequestId { raw: arg(args, 1).number.to_u32() }, arg(args, 2).number))
         _ => Js.throw_type("Illegal invocation")
     }
 }
@@ -278,6 +282,33 @@ priv fn start_request(c: Call, args: [Arg], text: view str) needs { Js } {
         p.start(move ask)
     } ?? nt.net.RequestId { raw: 0 }
     keep_call(c, args, 9, id)
+}
+
+/// Holds the script up until a request has ended, and tells it so meanwhile. False when `limit_ms` ran
+/// out, unless that is 0.
+priv fn await_answer(h: Host, id: nt.net.RequestId, limit_ms: f64) -> bool needs { Js, std.sys.Fs, std.sys.Clock, nt.net.Fetcher } {
+    let start = std.sys.Clock.now()
+    while find_call(h, id).is_some() {
+        let left = if limit_ms > 0.0 { (limit_ms * 1_000_000.0).to_u64().saturating_sub(std.sys.Clock.now() - start) } else { WAIT_STEP }
+        if left == 0 { return false }
+        let found = h.page.with() { mut p =>
+            let news: Vec<nt.net.News> = []
+            // Answers to other requests stay where they are, for the event loop.
+            let kept: Vec<nt.page.Task> = []
+            for t in move std.mem.take(mut p.later) {
+                match move t {
+                    .Answer { news: n } => { if nt.net.news_id(n) == id { news.push(move n) } else { kept.push(.Answer { news: move n }) } }
+                    other => kept.push(move other)
+                }
+            }
+            p.later = move kept
+            if news.is_empty() { let _ = p.wait(std.num.min(left, WAIT_STEP)) }
+            news
+        }
+        let .Some(all) = move found else { return false }
+        for n in move all { run_net_task(h, move n) }
+    }
+    true
 }
 
 priv fn find_call(h: Host, id: nt.net.RequestId) -> Option<NetCall> {
