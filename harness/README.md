@@ -109,6 +109,9 @@ longer matches. After changing a fixture, an asset, `snapshot.js`, `chromium.mjs
   scarce, so change several fixtures at once. It doesn't work for pull requests from forks.
 - Linux, or a Mac's own set: `node runner/bin/harness.mjs refs`
 
+To see how our browser does on a Mac without having one, run `harness/runner/tools/macos-compare.sh` on the branch of an open pull
+request. GitHub builds and compares it there, and the report and every picture that differs come into `harness/out/macos`.
+
 A case becomes a reference only if two captures of it are identical and the page had no script error or failed load.
 
 ## Benchmarks
